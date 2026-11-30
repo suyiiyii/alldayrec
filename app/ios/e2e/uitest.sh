@@ -87,7 +87,7 @@ print(next((p['processIdentifier'] for p in json.load(open(sys.argv[2]))['result
 }
 settings() {  # the app's settings for testLaunch: the test server, and $1 (more JSON keys)
   python3 -c 'import json,sys; s,t,more=sys.argv[1:]; d={"server": s, "token": t, "device": "iphone-uitest", "archive": False,
-    "foreground": 1, "background": 20, "flutter.server": s, "flutter.token": t, "flutter.archive": False}; d.update(json.loads(more)); print(json.dumps(d))' \
+    "foreground": 1, "background": 20, "flutter.server": s, "flutter.token": t, "flutter.archive": False, "flutter.consented": True}; d.update(json.loads(more)); print(json.dumps(d))' \
     "$(cat "$W/url")" "$(cat "$W/token")" "$1"
 }
 IDLE='{"source": "mic", "active": false, "flutter.source": "mic"}'  # bound or not, the link stays off

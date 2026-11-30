@@ -1,6 +1,6 @@
 ---
 type: reference
-description: "Privacy policy of the AllDayRec phone app: the developer collects no data, and recordings and transcripts go only to your own server."
+description: "Privacy policy of the AllDayRec phone app: the developer collects no data, and recordings and the app's logs go only to your own server."
 ---
 
 # App privacy policy
@@ -11,7 +11,7 @@ This page covers the AllDayRec phone app. For what the server does with your dat
 
 ## The developer collects no data
 
-The app connects to no server of the developer's. It has no accounts, ads, analytics or tracking. The developer receives none of your recordings, transcripts, device information or usage.
+Apart from the privacy policy and documentation links you open yourself (hosted on GitHub Pages / GitHub), the app connects to no server of the developer's. It has no accounts, ads, analytics or tracking. The developer receives none of your recordings, transcripts, device information or usage.
 
 ## Data goes only to your server
 

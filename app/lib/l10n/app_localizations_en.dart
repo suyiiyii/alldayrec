@@ -1447,7 +1447,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get consentServer =>
-      'Recordings and transcripts go only to the server you set up.';
+      'Recordings and the app\'s logs go only to the server you set up.';
 
   @override
   String get consentEngines =>

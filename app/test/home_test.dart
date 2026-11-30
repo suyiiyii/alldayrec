@@ -38,6 +38,7 @@ void main() {
     app.main();
     await tester.pumpAndSettle();
     expect(find.byType(Home), findsNothing);  // first launch: nothing records before the consent page is agreed to
+    expect(find.widgetWithText(TextButton, 'Privacy policy'), findsOneWidget);  // App Store 5.1.1(i), before agreeing too
     await tester.tap(find.text('Agree and continue'));
     await tester.pumpAndSettle();
     expect(find.byType(Home), findsOneWidget);

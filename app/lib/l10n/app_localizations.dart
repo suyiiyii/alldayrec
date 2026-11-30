@@ -2429,7 +2429,7 @@ abstract class AppLocalizations {
   /// No description provided for @consentServer.
   ///
   /// In zh, this message translates to:
-  /// **'录音和转写只发到你自己填的服务器。'**
+  /// **'录音和运行日志只发到你自己填的服务器。'**
   String get consentServer;
 
   /// No description provided for @consentEngines.

@@ -7,12 +7,14 @@ import AppHeader from "../components/AppHeader.vue";
 import Icon from "../components/Icon.vue";
 import { lang, t } from "../i18n";
 import { get, post, type Status } from "../lib/api";
-import { inApp } from "../lib/app";
 
 // Three steps for a new user: the app, the QR, the first caption. A step is ticked when the server can tell: a
 // device appears once an app uploads (so it is installed and logged in), /api/days once a sentence is in
 const REPO = "https://github.com/suyiiyii/alldayrec";
 const DOCS = "https://suyiiyii.github.io/alldayrec";
+// in the AllDayRec app (/me › AI 助手 opens /connect#ai) it is installed: no install step, no other platform's app
+// (App Store 2.3.10). Its own mark only: lib/app.ts's inApp also takes any Android WebView (WeChat's browser)
+const ourApp = /AllDayRecApp\//.test(navigator.userAgent);
 // building the iOS app, on the docs site
 const IOS_DOCS = { zh: `${DOCS}/how-to/install-app.html#ios`, en: `${DOCS}/en/how-to/install-app.html#ios` };
 const apk = ref(false),
@@ -221,14 +223,13 @@ async function copy(c: (typeof CLIENTS)[number]) {
   <main>
     <h1>{{ t("title.connect") }}</h1>
     <ol class="steps">
-      <li class="card step" :class="{ done: phone }">
+      <li v-if="!ourApp" class="card step" :class="{ done: phone }">
         <span class="num"
           ><Icon v-if="phone" name="check" :size="16" /><template v-else>1</template></span
         >
         <div class="body">
           <h2>{{ t("connect.install") }}</h2>
-          <!-- in the app (/me › AI 助手 opens /connect#ai) it is installed: no download, no other platform's app (App Store 2.3.10) -->
-          <p v-if="!inApp">
+          <p>
             <a v-if="apk" class="btn btn-primary" href="/app.apk">{{ t("connect.apk") }}</a>
             <a
               v-else
@@ -239,7 +240,7 @@ async function copy(c: (typeof CLIENTS)[number]) {
               >{{ t("connect.apkGithub") }}</a
             >
           </p>
-          <I18nT v-if="!inApp" keypath="connect.ios" tag="p" class="muted" scope="global">
+          <I18nT keypath="connect.ios" tag="p" class="muted" scope="global">
             <template #link
               ><a :href="IOS_DOCS[lang()]" target="_blank" rel="noopener">{{
                 t("connect.iosLink")

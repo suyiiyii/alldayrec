@@ -136,7 +136,7 @@ SERVER=$!
 tunnel
 settings() {  # the test server and $1 (more JSON keys)
   python3 -c 'import json,sys; s,t,more=sys.argv[1:]; d={"server": s, "token": t, "device": "iphone-e2e", "archive": False,
-    "foreground": 1, "background": 20, "flutter.server": s, "flutter.token": t, "flutter.archive": False}; d.update(json.loads(more)); print(json.dumps(d))' \
+    "foreground": 1, "background": 20, "flutter.server": s, "flutter.token": t, "flutter.archive": False, "flutter.consented": True}; d.update(json.loads(more)); print(json.dumps(d))' \
     "$URL" "$TOKEN" "$1"
 }
 

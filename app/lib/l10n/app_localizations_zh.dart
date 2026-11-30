@@ -1390,7 +1390,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get consentTitle => '开始之前';
 
   @override
-  String get consentServer => '录音和转写只发到你自己填的服务器。';
+  String get consentServer => '录音和运行日志只发到你自己填的服务器。';
 
   @override
   String get consentEngines => '这台服务器可能按它的配置，把音频交给语音识别服务、把文字交给大模型服务处理。';
