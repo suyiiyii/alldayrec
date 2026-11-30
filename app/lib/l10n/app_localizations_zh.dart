@@ -1400,4 +1400,11 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get consentAgree => '同意并继续';
+
+  @override
+  String get privacyPolicy => '隐私政策';
+
+  @override
+  String get privacyPolicyUrl =>
+      'https://suyiiyii.github.io/alldayrec/reference/app-privacy.html';
 }

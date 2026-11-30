@@ -885,5 +885,7 @@
   "consentServer": "录音和转写只发到你自己填的服务器。",
   "consentEngines": "这台服务器可能按它的配置，把音频交给语音识别服务、把文字交给大模型服务处理。",
   "consentPeople": "录音前请告知身边的人。",
-  "consentAgree": "同意并继续"
+  "consentAgree": "同意并继续",
+  "privacyPolicy": "隐私政策",
+  "privacyPolicyUrl": "https://suyiiyii.github.io/alldayrec/reference/app-privacy.html"
 }

@@ -393,5 +393,7 @@
   "consentServer": "Recordings and transcripts go only to the server you set up.",
   "consentEngines": "That server may send the audio to the speech recognition service and the text to the language model it is configured with.",
   "consentPeople": "Tell the people around you before you record.",
-  "consentAgree": "Agree and continue"
+  "consentAgree": "Agree and continue",
+  "privacyPolicy": "Privacy policy",
+  "privacyPolicyUrl": "https://suyiiyii.github.io/alldayrec/en/reference/app-privacy.html"
 }

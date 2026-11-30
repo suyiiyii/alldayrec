@@ -2449,6 +2449,18 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'同意并继续'**
   String get consentAgree;
+
+  /// No description provided for @privacyPolicy.
+  ///
+  /// In zh, this message translates to:
+  /// **'隐私政策'**
+  String get privacyPolicy;
+
+  /// No description provided for @privacyPolicyUrl.
+  ///
+  /// In zh, this message translates to:
+  /// **'https://suyiiyii.github.io/alldayrec/reference/app-privacy.html'**
+  String get privacyPolicyUrl;
 }
 
 class _AppLocalizationsDelegate

@@ -16,6 +16,11 @@ void main() {
         [const Locale('zh'), const Locale('zh'), const Locale('zh'), const Locale('en'), const Locale('en'), const Locale('en')]);
   });
 
+  test('the privacy policy in the app\'s language', () {
+    expect(lookupAppLocalizations(const Locale('zh')).privacyPolicyUrl, 'https://suyiiyii.github.io/alldayrec/reference/app-privacy.html');
+    expect(lookupAppLocalizations(const Locale('en')).privacyPolicyUrl, 'https://suyiiyii.github.io/alldayrec/en/reference/app-privacy.html');
+  });
+
   // flutter test's locale is en_US: the pages in English
   testWidgets('application pages remain navigable and dispose their polling', (tester) async {
     SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1'});
@@ -58,6 +63,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(ActionChip), findsOneWidget);  // the status is on every tab
     expect(find.text('1.0.0+1'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, 'Privacy policy'), findsOneWidget);  // App Store 5.1.1(i)
     for (final entry in <String, Type>{'Settings': SettingsPage, 'Upload': UploadPage, 'Recorder': RecorderPage}.entries) {
       await tester.tap(find.widgetWithText(ListTile, entry.key));
       await tester.pumpAndSettle();

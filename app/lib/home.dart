@@ -501,6 +501,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       entry(Icons.settings_outlined, l.settings, _openSettings),
       entry(Icons.info_outline, l.about, () => showAboutDialog(context: context, applicationName: 'AllDayRec', applicationVersion: version),
           version),
+      // the docs site's page in the app's language (App Store 5.1.1(i): findable in the app)
+      entry(Icons.privacy_tip_outlined, l.privacyPolicy, () => _open(l.privacyPolicy, WebViewWidget(
+          controller: WebViewController()..setJavaScriptMode(JavaScriptMode.unrestricted)..loadRequest(Uri.parse(l.privacyPolicyUrl))))),
       entry(Icons.system_update_outlined, l.checkUpdate, () => updates.currentState?.checkNow(version)),
     ]);
   }

@@ -1458,4 +1458,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get consentAgree => 'Agree and continue';
+
+  @override
+  String get privacyPolicy => 'Privacy policy';
+
+  @override
+  String get privacyPolicyUrl =>
+      'https://suyiiyii.github.io/alldayrec/en/reference/app-privacy.html';
 }
