@@ -4,6 +4,7 @@
 // background modes). This side is settings, status and the pages in a WebView.
 import 'package:flutter/material.dart';
 
+import 'consent.dart';
 import 'home.dart';
 import 'l10n/app_localizations.dart';
 import 'recorder.dart';
@@ -23,7 +24,7 @@ void main() {
     return false;  // not handled here: the engine reports it as before
   };
   runApp(MaterialApp(
-    home: const Home(),
+    home: const Consent(child: Home()),
     localizationsDelegates: AppLocalizations.localizationsDelegates,
     supportedLocales: AppLocalizations.supportedLocales,
     localeResolutionCallback: (system, _) => appLocale(system),

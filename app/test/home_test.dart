@@ -32,7 +32,11 @@ void main() {
     final platformHandler = tester.binding.platformDispatcher.onError;
     app.main();
     await tester.pumpAndSettle();
+    expect(find.byType(Home), findsNothing);  // first launch: nothing records before the consent page is agreed to
+    await tester.tap(find.text('Agree and continue'));
+    await tester.pumpAndSettle();
     expect(find.byType(Home), findsOneWidget);
+    expect((await SharedPreferences.getInstance()).getBool('consented'), isTrue);  // once: not shown again
     final start = find.widgetWithText(FilledButton, 'Start recording');
     expect(start, findsNothing);  // in the status sheet, behind the top bar's chip
     await tester.tap(find.byTooltip('Not recording'));

@@ -7,6 +7,7 @@ import AppHeader from "../components/AppHeader.vue";
 import Icon from "../components/Icon.vue";
 import { lang, t } from "../i18n";
 import { get, post, type Status } from "../lib/api";
+import { inApp } from "../lib/app";
 
 // Three steps for a new user: the app, the QR, the first caption. A step is ticked when the server can tell: a
 // device appears once an app uploads (so it is installed and logged in), /api/days once a sentence is in
@@ -226,7 +227,8 @@ async function copy(c: (typeof CLIENTS)[number]) {
         >
         <div class="body">
           <h2>{{ t("connect.install") }}</h2>
-          <p>
+          <!-- in the app (/me › AI 助手 opens /connect#ai) it is installed: no download, no other platform's app (App Store 2.3.10) -->
+          <p v-if="!inApp">
             <a v-if="apk" class="btn btn-primary" href="/app.apk">{{ t("connect.apk") }}</a>
             <a
               v-else
@@ -237,7 +239,7 @@ async function copy(c: (typeof CLIENTS)[number]) {
               >{{ t("connect.apkGithub") }}</a
             >
           </p>
-          <I18nT keypath="connect.ios" tag="p" class="muted" scope="global">
+          <I18nT v-if="!inApp" keypath="connect.ios" tag="p" class="muted" scope="global">
             <template #link
               ><a :href="IOS_DOCS[lang()]" target="_blank" rel="noopener">{{
                 t("connect.iosLink")

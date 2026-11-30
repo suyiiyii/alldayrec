@@ -1655,14 +1655,8 @@ abstract class AppLocalizations {
   /// No description provided for @iosUpdateHow.
   ///
   /// In zh, this message translates to:
-  /// **'当前版本 {version}。iPhone 版通过 TestFlight 更新'**
+  /// **'当前版本 {version}。iPhone 版在 App Store 更新'**
   String iosUpdateHow(Object version);
-
-  /// No description provided for @openTestFlight.
-  ///
-  /// In zh, this message translates to:
-  /// **'打开 TestFlight'**
-  String get openTestFlight;
 
   /// No description provided for @resume.
   ///
@@ -2425,6 +2419,36 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'补完约 {time}'**
   String beanEta(Object time);
+
+  /// No description provided for @consentTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'开始之前'**
+  String get consentTitle;
+
+  /// No description provided for @consentServer.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音和转写只发到你自己填的服务器。'**
+  String get consentServer;
+
+  /// No description provided for @consentEngines.
+  ///
+  /// In zh, this message translates to:
+  /// **'这台服务器可能按它的配置，把音频交给语音识别服务、把文字交给大模型服务处理。'**
+  String get consentEngines;
+
+  /// No description provided for @consentPeople.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音前请告知身边的人。'**
+  String get consentPeople;
+
+  /// No description provided for @consentAgree.
+  ///
+  /// In zh, this message translates to:
+  /// **'同意并继续'**
+  String get consentAgree;
 }
 
 class _AppLocalizationsDelegate
