@@ -10,7 +10,7 @@ import re
 import numpy as np
 
 from alldayrec import db
-from alldayrec.conversations import GAP_S, IGNORE, MAX_S, split
+from alldayrec.conversations import GAP_S, IGNORE, MAX_S, participants, speech, split
 from alldayrec.diarist import TH
 from alldayrec.tenant import T
 
@@ -341,9 +341,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                 early["start"] = min([early["start"]] + [c["start"] for c in later] + [r["start"] for r in rs])
                 early["end"] = max([early["end"]] + [c["end"] for c in later] + [r["end"] for r in rs])
                 all_rows = db.sentences(early["start"], early["end"], True, device)
-                early.update(sentences=len(all_rows), speech_s=round(sum(db.seconds(r)
-                             for r in all_rows if r.get("speaker") not in IGNORE), 1),
-                             participants=sorted({r["speaker"] for r in all_rows if r.get("speaker") and r["speaker"] not in IGNORE}))
+                early.update(sentences=len(all_rows), speech_s=round(speech(all_rows), 1), participants=participants(all_rows))
                 db.insert_conversation(t, early)
                 for label in early["participants"]:
                     labeled = [r for r in all_rows if r.get("speaker") == label and not r.get("music")]

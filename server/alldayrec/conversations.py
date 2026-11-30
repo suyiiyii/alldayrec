@@ -12,11 +12,23 @@ The state is one open conversation; the caller stores `open` so a restart contin
 import datetime as dt
 import time
 
+from alldayrec import db
+
 # GAP_S: gpt-6-luna judged 180 pauses from 112 days of history: 2-5 min apart 62 % were still the same
 # conversation, 5-10 min 45 %, 10-20 min 43 % (artifacts/record/history/gap_judge-*.jsonl)
 GAP_S, MIN_S, MAX_S, IDLE_S = 300, 10, 4 * 3600, 20 * 60
 IGNORE = {"远处", "far", "不确定", "未知", "unknown", "S?", "外放媒体"}  # S?: too short for a voiceprint; 外放媒体: old history labels
 P = dt.datetime.fromisoformat
+
+
+def speech(rows: list[dict]) -> float:
+    """Seconds of speech in rows; an ignored speaker's rows do not count."""
+    return sum(db.seconds(r) for r in rows if r.get("speaker") not in IGNORE)
+
+
+def participants(rows: list[dict]) -> list[str]:
+    """The speakers in rows, sorted, without the ignored ones."""
+    return sorted({r["speaker"] for r in rows if r.get("speaker") and r["speaker"] not in IGNORE}, key=str)
 
 
 class Grouper:
@@ -58,7 +70,7 @@ class Grouper:
         c, self.open = self.open, None
         if c["speech_s"] < self.min:
             return []
-        c["participants"] = sorted({x.get("speaker") for x in c["sentences"] if x.get("speaker") and x["speaker"] not in IGNORE}, key=str)
+        c["participants"] = participants(c["sentences"])
         c["state"] = "closed"
         return [c]
 
