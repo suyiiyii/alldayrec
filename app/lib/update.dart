@@ -1,7 +1,8 @@
 // The Android app's own updates: the server's /app.apk (server/apk.py reads its version) offered at the top of the home
 // page when its build number is higher than this build's, downloaded by the system's DownloadManager (MainActivity
 // "download": it carries on with the app closed and resumes after a drop) and handed to the system installer. Checked at
-// start and, back in front, once a day, and at once from 我的 › 检查更新; iPhone builds come through TestFlight.
+// start and, back in front, once a day, and at once from 我的 › 检查更新; iPhone builds come through the App Store (TestFlight
+// builds too: the TestFlight app tells its testers itself, and an App Store build may not name it, guideline 2.2).
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
@@ -113,10 +114,7 @@ class UpdateBannerState extends State<UpdateBanner> with WidgetsBindingObserver 
       return showDialog(context: context, builder: (c) => AlertDialog(
             title: Text(l.checkUpdate),
             content: Text(l.iosUpdateHow(version)),
-            actions: [
-              TextButton(onPressed: () => _ch.invokeMethod('testflight').ignore(), child: Text(l.openTestFlight)),
-              TextButton(onPressed: () => Navigator.pop(c), child: Text(l.ok)),
-            ],
+            actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text(l.ok))],
           ));
     }
     final found = _check(now: true);

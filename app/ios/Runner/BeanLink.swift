@@ -137,7 +137,10 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     return true
   }
 
-  private func mono() -> Int64 { Int64(ProcessInfo.processInfo.systemUptime * 1000) }
+  // ms since this link was made: only time between its own events leaves the phone (atElapsedMs in the device log),
+  // never the boot time itself (the privacy manifest's SystemBootTime 35F9.1)
+  private let born = ProcessInfo.processInfo.systemUptime
+  private func mono() -> Int64 { Int64((ProcessInfo.processInfo.systemUptime - born) * 1000) }
 
   /// The bean, by a connect request for the identifier it last had or a scan for its service (its address, so the
   /// identifier, may have changed), whichever comes first. The request has no timeout: iOS keeps it while the app is

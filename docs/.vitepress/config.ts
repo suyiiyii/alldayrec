@@ -63,6 +63,7 @@ const SECTIONS: [zh: string, en: string, pages: [string, string, string][]][] = 
       ["数据目录", "Data layout", "reference/data"],
       ["模型文件", "Model files", "reference/models"],
       ["录音设备硬件", "Recorder hardware", "reference/hardware"],
+      ["App 隐私政策", "App privacy policy", "reference/app-privacy"],
     ],
   ],
   [

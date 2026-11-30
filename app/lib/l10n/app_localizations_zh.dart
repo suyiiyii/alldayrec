@@ -917,11 +917,8 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String iosUpdateHow(Object version) {
-    return '当前版本 $version。iPhone 版通过 TestFlight 更新';
+    return '当前版本 $version。iPhone 版在 App Store 更新';
   }
-
-  @override
-  String get openTestFlight => '打开 TestFlight';
 
   @override
   String get resume => '继续';
@@ -1388,4 +1385,26 @@ class AppLocalizationsZh extends AppLocalizations {
   String beanEta(Object time) {
     return '补完约 $time';
   }
+
+  @override
+  String get consentTitle => '开始之前';
+
+  @override
+  String get consentServer => '录音和运行日志只发到你自己填的服务器。';
+
+  @override
+  String get consentEngines => '这台服务器可能按它的配置，把音频交给语音识别服务、把文字交给大模型服务处理。';
+
+  @override
+  String get consentPeople => '录音前请告知身边的人。';
+
+  @override
+  String get consentAgree => '同意并继续';
+
+  @override
+  String get privacyPolicy => '隐私政策';
+
+  @override
+  String get privacyPolicyUrl =>
+      'https://suyiiyii.github.io/alldayrec/reference/app-privacy.html';
 }

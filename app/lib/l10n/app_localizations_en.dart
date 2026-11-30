@@ -948,11 +948,8 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String iosUpdateHow(Object version) {
-    return 'This is version $version. The iPhone app updates through TestFlight';
+    return 'This is version $version. The iPhone app updates through the App Store';
   }
-
-  @override
-  String get openTestFlight => 'Open TestFlight';
 
   @override
   String get resume => 'Resume';
@@ -1444,4 +1441,28 @@ class AppLocalizationsEn extends AppLocalizations {
   String beanEta(Object time) {
     return 'about $time to fetch';
   }
+
+  @override
+  String get consentTitle => 'Before you start';
+
+  @override
+  String get consentServer =>
+      'Recordings and the app\'s logs go only to the server you set up.';
+
+  @override
+  String get consentEngines =>
+      'That server may send the audio to the speech recognition service and the text to the language model it is configured with.';
+
+  @override
+  String get consentPeople => 'Tell the people around you before you record.';
+
+  @override
+  String get consentAgree => 'Agree and continue';
+
+  @override
+  String get privacyPolicy => 'Privacy policy';
+
+  @override
+  String get privacyPolicyUrl =>
+      'https://suyiiyii.github.io/alldayrec/en/reference/app-privacy.html';
 }

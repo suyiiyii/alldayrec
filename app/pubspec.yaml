@@ -66,6 +66,13 @@ flutter:
   # the material Icons class.
   uses-material-design: true
   generate: true  # lib/l10n: app_zh.arb (template) and app_en.arb → AppLocalizations
+  # into the licenses page (我的 › 关于) with the Dart packages': the iOS Swift packages and the code ported into Runner
+  # (THIRD_PARTY_NOTICES.md); each file is its name, a blank line, then the license
+  licenses:
+    - licenses/NordicDFU.txt
+    - licenses/ZIPFoundation.txt
+    - licenses/soundcore.txt
+    - licenses/open-feishu-recording-bean.txt
 
   # To add assets to your application, add an assets section, like this:
   # assets:

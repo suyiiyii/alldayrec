@@ -12,6 +12,9 @@ import { get, post, type Status } from "../lib/api";
 // device appears once an app uploads (so it is installed and logged in), /api/days once a sentence is in
 const REPO = "https://github.com/suyiiyii/alldayrec";
 const DOCS = "https://suyiiyii.github.io/alldayrec";
+// in the AllDayRec app (/me › AI 助手 opens /connect#ai) it is installed: no install step, no other platform's app
+// (App Store 2.3.10). Its own mark only: lib/app.ts's inApp also takes any Android WebView (WeChat's browser)
+const ourApp = /AllDayRecApp\//.test(navigator.userAgent);
 // building the iOS app, on the docs site
 const IOS_DOCS = { zh: `${DOCS}/how-to/install-app.html#ios`, en: `${DOCS}/en/how-to/install-app.html#ios` };
 const apk = ref(false),
@@ -220,7 +223,7 @@ async function copy(c: (typeof CLIENTS)[number]) {
   <main>
     <h1>{{ t("title.connect") }}</h1>
     <ol class="steps">
-      <li class="card step" :class="{ done: phone }">
+      <li v-if="!ourApp" class="card step" :class="{ done: phone }">
         <span class="num"
           ><Icon v-if="phone" name="check" :size="16" /><template v-else>1</template></span
         >
