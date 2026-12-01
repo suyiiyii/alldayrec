@@ -403,7 +403,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     if flags != advFlags || connectable != advConnectable {
       advFlags = flags; advConnectable = connectable
       DeviceLog.app(name, "bean_adv", String(format: "豆子在广播：标志 0x%02X（%@），%@，信号 %d dBm", max(flags, 0),
-                                             flags >= 0 && flags & 0x80 != 0 ? "已绑定飞书" : "未绑定飞书", connectable ? "可连接" : "不可连接", dbm.intValue),
+                                             flags >= 0 && flags & 0x80 != 0 ? "已绑定厂商 App" : "未绑定厂商 App", connectable ? "可连接" : "不可连接", dbm.intValue),
                     fields: ["flags": flags, "connectable": connectable, "rssi": dbm.intValue])
     }
     if !wifiHeard && (wifi != nil) { wifiHeard = true; wifiBle("discover") }
