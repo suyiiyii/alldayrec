@@ -32,13 +32,12 @@ void main() {
       expect(go(u), NavigationDecision.navigate, reason: u);
     }
     expect(opened, isEmpty);
-    // a link out (target=_blank: iOS loads it in the same WebView, a main-frame request), another port, http
+    // a link out, another port, http
     for (final u in ['https://github.com/x/y/releases', 'https://rec.example.com:8443/', 'http://rec.example.com/live']) {
       expect(go(u), NavigationDecision.prevent, reason: u);
     }
-    expect(opened, ['https://github.com/x/y/releases', 'https://rec.example.com:8443/', 'http://rec.example.com/live']);
-    // another site in a frame inside a page: kept out, no browser opened for it
-    expect(go('https://ads.example.net/', main: false), NavigationDecision.prevent);
-    expect(opened, hasLength(3));
+    // a target=_blank link: iOS asks with no target frame, so not the main frame
+    expect(go('https://example.org/docs/', main: false), NavigationDecision.prevent);
+    expect(opened, ['https://github.com/x/y/releases', 'https://rec.example.com:8443/', 'http://rec.example.com/live', 'https://example.org/docs/']);
   });
 }

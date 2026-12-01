@@ -68,10 +68,11 @@ bool sameOrigin(String? url, String server) {
 }
 
 /// The WebViews' navigations: the server's pages, and what is no other site (about:blank, data:, blob:), load in the app;
-/// a main-frame link anywhere else (target=_blank too: iOS loads it in the same WebView) opens in the system browser.
+/// a link anywhere else opens in the system browser. Any frame: iOS asks for a target=_blank link with no target frame
+/// (isMainFrame false); the server's pages frame no other site.
 NavigationDecision navigation(NavigationRequest r, String server, void Function(String url) open) {
   if (sameOrigin(r.url, server) || const {'about', 'data', 'blob'}.contains(Uri.tryParse(r.url)?.scheme)) return NavigationDecision.navigate;
-  if (r.isMainFrame) open(r.url);
+  open(r.url);
   return NavigationDecision.prevent;
 }
 
