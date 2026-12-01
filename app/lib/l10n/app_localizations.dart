@@ -1847,13 +1847,13 @@ abstract class AppLocalizations {
   /// No description provided for @beanFeishuBound.
   ///
   /// In zh, this message translates to:
-  /// **'已绑定飞书'**
+  /// **'已绑定厂商 App'**
   String get beanFeishuBound;
 
   /// No description provided for @beanFeishuNotBound.
   ///
   /// In zh, this message translates to:
-  /// **'未绑定飞书'**
+  /// **'未绑定厂商 App'**
   String get beanFeishuNotBound;
 
   /// No description provided for @beanRecorderHelp.
@@ -2117,7 +2117,7 @@ abstract class AppLocalizations {
   /// No description provided for @beanUnbindBody.
   ///
   /// In zh, this message translates to:
-  /// **'只是这台手机忘掉这颗录音豆、改用手机麦克风。录音豆本身什么也不改：按键照样录音，飞书照常能连。还没取回的录音留在豆子里。'**
+  /// **'只是这台手机忘掉这颗录音豆、改用手机麦克风。录音豆本身什么也不改：按键照样录音，厂商 App 照常能连。还没取回的录音留在豆子里。'**
   String get beanUnbindBody;
 
   /// No description provided for @linkError.

@@ -1028,10 +1028,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get linkBeanWifi => 'Wi-Fi 快传中';
 
   @override
-  String get beanFeishuBound => '已绑定飞书';
+  String get beanFeishuBound => '已绑定厂商 App';
 
   @override
-  String get beanFeishuNotBound => '未绑定飞书';
+  String get beanFeishuNotBound => '未绑定厂商 App';
 
   @override
   String get beanRecorderHelp =>
@@ -1192,7 +1192,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get beanUnbindBody =>
-      '只是这台手机忘掉这颗录音豆、改用手机麦克风。录音豆本身什么也不改：按键照样录音，飞书照常能连。还没取回的录音留在豆子里。';
+      '只是这台手机忘掉这颗录音豆、改用手机麦克风。录音豆本身什么也不改：按键照样录音，厂商 App 照常能连。还没取回的录音留在豆子里。';
 
   @override
   String linkError(Object detail) {

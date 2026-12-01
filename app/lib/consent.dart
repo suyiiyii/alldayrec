@@ -2,18 +2,13 @@
 // until agreed, once; the home page, which starts recording and asks for the microphone, is built only after.
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:webview_flutter/webview_flutter.dart';
 
 import 'l10n/app_localizations.dart';
+import 'recorder.dart';
 
-/// The docs site's privacy policy in the app's language (App Store 5.1.1(i): findable in the app), over the page.
-void openPrivacyPolicy(BuildContext context) {
-  final l = AppLocalizations.of(context);
-  Navigator.push(context, MaterialPageRoute(builder: (_) => Scaffold(appBar: AppBar(title: Text(l.privacyPolicy)),
-      body: WebViewWidget(controller: WebViewController()
-        ..setJavaScriptMode(JavaScriptMode.unrestricted)
-        ..loadRequest(Uri.parse(l.privacyPolicyUrl))))));
-}
+/// The docs site's privacy policy in the app's language (App Store 5.1.1(i): findable in the app), in the system browser:
+/// its links lead on to other sites, and the app's WebViews show only the server's pages.
+void openPrivacyPolicy(BuildContext context) => Recorder.open(AppLocalizations.of(context).privacyPolicyUrl).ignore();
 
 class Consent extends StatefulWidget {
   const Consent({super.key, required this.child});

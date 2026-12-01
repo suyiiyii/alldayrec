@@ -44,6 +44,9 @@ enum Recorder {
         let b = bean, step = b?.wifiStep
         result(["wifi": step != nil && step?["step"] as? String != "done", "wifiStep": step ?? NSNull(), "wifiNote": b?.wifiNote ?? NSNull(),
                 "syncDone": b?.syncDoneKb ?? 0, "syncTotal": b?.syncTotalKb ?? 0, "sync": b?.ledger ?? NSNull()] as [String: Any])
+      case "open":  // a link out of the server's pages, the privacy policy: Safari
+        if let s = a["url"] as? String, let u = URL(string: s) { UIApplication.shared.open(u) }
+        result(nil)
       case "version": result(DeviceLog.version)  // 我的 › 关于
       case "error":  // an error the Flutter side did not catch: its type and first frames, no message
         DeviceLog.app(DeviceLog.mine(), "app_error", "界面出错：\(a["type"] as? String ?? "?") \(a["stack"] as? String ?? "")", level: "error")

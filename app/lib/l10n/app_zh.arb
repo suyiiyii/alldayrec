@@ -619,8 +619,8 @@
   "linkConnected": "已连接 · 实时上传",
   "linkBeanIdle": "录音豆已连上 · 没在录音",
   "linkBeanWifi": "Wi-Fi 快传中",
-  "beanFeishuBound": "已绑定飞书",
-  "beanFeishuNotBound": "未绑定飞书",
+  "beanFeishuBound": "已绑定厂商 App",
+  "beanFeishuNotBound": "未绑定厂商 App",
   "beanRecorderHelp": "手机连上录音豆就让它开始录音，按一下按键停止，到这次连接断开为止：再连上时手机会让它重新开始录音。手机在附近时边录边传。手机不在时录的：正在录的文件边录边补，已经录完的文件按键停下后补传。服务端收全的录音会从豆子上删掉。",
   "beanFetching": "正在取回录音豆里的录音",
   "beanSyncHelp": "录音豆没在录音时，取回它录下而这台手机还没有的部分",
@@ -720,7 +720,7 @@
   "wifiEndNone": "录音都在手机上了，不用快传",
   "wifiEndFail": "Wi‑Fi 快传没成，已回到蓝牙",
   "beanUnbindAfterSync": "正在取回录音豆里的录音，取完再解除",
-  "beanUnbindBody": "只是这台手机忘掉这颗录音豆、改用手机麦克风。录音豆本身什么也不改：按键照样录音，飞书照常能连。还没取回的录音留在豆子里。",
+  "beanUnbindBody": "只是这台手机忘掉这颗录音豆、改用手机麦克风。录音豆本身什么也不改：按键照样录音，厂商 App 照常能连。还没取回的录音留在豆子里。",
   "linkError": "录音设备出错：{detail}",
   "@linkError": {
     "placeholders": {

@@ -1062,10 +1062,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get linkBeanWifi => 'Fetching over the bean\'s Wi-Fi';
 
   @override
-  String get beanFeishuBound => 'Bound to Feishu';
+  String get beanFeishuBound => 'Bound to its maker\'s app';
 
   @override
-  String get beanFeishuNotBound => 'Not bound to Feishu';
+  String get beanFeishuNotBound => 'Not bound to its maker\'s app';
 
   @override
   String get beanRecorderHelp =>
@@ -1244,7 +1244,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get beanUnbindBody =>
-      'Only this phone forgets the bean and switches to its own microphone. Nothing changes on the bean: its button still records and Feishu can still connect. Recordings not fetched yet stay on the bean.';
+      'Only this phone forgets the bean and switches to its own microphone. Nothing changes on the bean: its button still records and its maker\'s app can still connect. Recordings not fetched yet stay on the bean.';
 
   @override
   String linkError(Object detail) {

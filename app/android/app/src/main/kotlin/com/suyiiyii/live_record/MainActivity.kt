@@ -124,6 +124,10 @@ class MainActivity : FlutterActivity() {
                     result.success(mapOf("wifi" to (step != null && step["step"] != "done"), "wifiStep" to step, "wifiNote" to b?.wifiNote,
                         "syncDone" to (b?.syncDoneKb ?: 0L), "syncTotal" to (b?.syncTotalKb ?: 0L), "sync" to b?.ledger))
                 }
+                "open" -> {  // a link out of the server's pages, the privacy policy: the default browser
+                    try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(call.argument<String>("url")))) } catch (e: Exception) { Log.w("live-record", "open: $e") }
+                    result.success(null)
+                }
                 "version" -> result.success(DeviceLog.version)  // 我的 › 关于
                 "error" -> {  // an error the Flutter side did not catch: its type and first frames, no message
                     DeviceLog.app(DeviceLog.mine(), "app_error", "界面出错：${call.argument<String>("type")} ${call.argument<String>("stack")}", "error")

@@ -60,6 +60,21 @@ Map cannedStatus(String name) {
   };
 }
 
+/// Whether [url] is a page of [server] itself: scheme, host and port the same. Only such a page gets the AllDayRec bridge
+/// and the microphone, and the WebViews go nowhere else (App Store age rating: no unrestricted web access).
+bool sameOrigin(String? url, String server) {
+  final u = Uri.tryParse(url ?? ''), s = Uri.tryParse(server);
+  return u != null && s != null && u.host.isNotEmpty && u.scheme == s.scheme && u.host == s.host && u.port == s.port;
+}
+
+/// The WebViews' navigations: the server's pages, and what is no other site (about:blank, data:, blob:), load in the app;
+/// a main-frame link anywhere else (target=_blank too: iOS loads it in the same WebView) opens in the system browser.
+NavigationDecision navigation(NavigationRequest r, String server, void Function(String url) open) {
+  if (sameOrigin(r.url, server) || const {'about', 'data', 'blob'}.contains(Uri.tryParse(r.url)?.scheme)) return NavigationDecision.navigate;
+  if (r.isMainFrame) open(r.url);
+  return NavigationDecision.prevent;
+}
+
 /// A tab's page load. All three tabs stayed blank after a first sign-in, most likely their first loads failed under a
 /// system prompt (国行 「允许使用无线数据」), and refresh's reload() does nothing for a page never loaded: such a tab is
 /// loaded again from its address, by itself with a backoff, on coming back to the front, or by a tap on its cover.
@@ -246,13 +261,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     // the web pages play audio from script (the conversation player's next window, a seek): no tap needed for that
     // the microphone for a page's getUserMedia (问 AI's hold-to-talk, /record) once the app has it: Android's WebView
     // refuses without this, iOS's would ask again for each page on top of the app's own prompt
-    final c = WebViewController.fromPlatformCreationParams(
+    late final WebViewController c;
+    c = WebViewController.fromPlatformCreationParams(
         WebViewPlatform.instance is WebKitWebViewPlatform
             ? WebKitWebViewControllerCreationParams(allowsInlineMediaPlayback: true, mediaTypesRequiringUserAction: const {})
             : const PlatformWebViewControllerCreationParams(),
         onPermissionRequest: (r) async {
+          final own = sameOrigin(await c.currentUrl(), settings?.server ?? '');
           final rec = AudioRecorder();
-          final ok = r.types.difference({WebViewPermissionResourceType.microphone}).isEmpty && await rec.hasPermission();
+          final ok = own && r.types.difference({WebViewPermissionResourceType.microphone}).isEmpty && await rec.hasPermission();
           rec.dispose();
           ok ? r.grant() : r.deny();
         });
@@ -270,9 +287,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..clearCache()  // the page changes with server deploys
       // the app's own pages from a page's button (web lib/app.ts openNative)
-      ..addJavaScriptChannel('AllDayRec', onMessageReceived: (m) => _native(m.message))
+      ..addJavaScriptChannel('AllDayRec', onMessageReceived: (m) async {
+        if (sameOrigin(await c.currentUrl(), settings?.server ?? '')) _native(m.message);
+      })
       // the web page hides its own navigation in the app: it reads ua; an older server's page only Android's own mark
       ..setNavigationDelegate(NavigationDelegate(
+          onNavigationRequest: (r) => navigation(r, settings?.server ?? '', (u) => Recorder.open(u).ignore()),
           onPageStarted: tab == null ? null : (_) => loads[tab].started(),
           onPageFinished: (_) {
             c.runJavaScript("document.documentElement.classList.add('in-app')").ignore();
