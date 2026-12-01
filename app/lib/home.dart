@@ -338,8 +338,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   Future<void> _loadWeb() async {
     if (settings!.token.isEmpty) return;
     if (ua == null) {
-      // the system's own (iOS reads it from a script in the page): without it, no mark rather than tabs that never load
-      final base = await (webs[0] ??= _web(tab: 0)).getUserAgent().timeout(const Duration(seconds: 3)).catchError((_) => null);
+      // the system's own (iOS reads it from a script in the page): without it, no mark rather than tabs that never load.
+      // '' not null on a timeout: Android's future is a Future<String>, so a null from catchError throws (and no tab loads)
+      final base = await (webs[0] ??= _web(tab: 0)).getUserAgent().timeout(const Duration(seconds: 3)).catchError((_) => '');
       if (base != null && base.isNotEmpty) {
         ua = '$base AllDayRecApp/${await Recorder.version()} (${defaultTargetPlatform == TargetPlatform.iOS ? 'ios' : 'android'})';
       }
