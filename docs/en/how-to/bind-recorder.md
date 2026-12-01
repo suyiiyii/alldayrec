@@ -31,7 +31,7 @@ The iPhone app and the Android app (1.5.5 and later) both connect to a Feishu re
 First finish syncing in Feishu, then quit the Feishu app or turn off its Bluetooth permission. The bean connects to one phone at a time: while Feishu holds it, it is missing from the list or marked "正连着其他手机" (Connected to another phone). Recordings Feishu syncs are deleted from the bean, too.
 
 1. Open **添加录音设备** (Add recorder) and allow the permissions, as in steps 1 and 2 of [Bind](#bind).
-2. The bean shows up in the list as `D3200-XXXX`, marked "已绑定飞书" (Bound to Feishu) or "未绑定飞书" (Not bound to Feishu). Tap **绑定** (Bind) next to it.
+2. The bean shows up in the list as `D3200-XXXX`, marked "已绑定厂商 App" (Bound to its maker's app) or "未绑定厂商 App" (Not bound to its maker's app). Tap **绑定** (Bind) next to it.
 
 The binding is kept on this phone only. From then on:
 
