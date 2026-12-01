@@ -40,6 +40,13 @@ void main() {
     }
   });
 
+  test('a first load sent off the server: failed, and its interrupted load and any page finished after it do not clear that', () {
+    final w = WebLoad()..started()..blocked();
+    expect(w.error(const WebResourceError(errorCode: 102, description: 'frame load interrupted', isForMainFrame: true)), isFalse);
+    w.finished();  // Android may finish the page it was on
+    expect([w.failed, w.loaded, w.unsettled], [true, false, true]);
+  });
+
   test('a page never loaded is loaded from its address, a loaded one reloaded', () {
     final w = WebLoad(), calls = <String>[];
     void load() => w.load(reload: () => calls.add('reload'), fromStart: () => calls.add('fromStart'));

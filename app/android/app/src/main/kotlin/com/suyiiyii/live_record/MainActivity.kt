@@ -125,7 +125,7 @@ class MainActivity : FlutterActivity() {
                         "syncDone" to (b?.syncDoneKb ?: 0L), "syncTotal" to (b?.syncTotalKb ?: 0L), "sync" to b?.ledger))
                 }
                 "open" -> {  // a link out of the server's pages, the privacy policy: the default browser
-                    try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(call.argument<String>("url")))) } catch (e: Exception) { Log.w("live-record", "open: $e") }
+                    try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(call.argument<String>("url"))).addCategory(Intent.CATEGORY_BROWSABLE)) } catch (e: Exception) { Log.w("live-record", "open: $e") }
                     result.success(null)
                 }
                 "version" -> result.success(DeviceLog.version)  // 我的 › 关于

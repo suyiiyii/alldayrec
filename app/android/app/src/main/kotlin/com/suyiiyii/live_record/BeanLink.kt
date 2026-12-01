@@ -429,7 +429,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
             if (flags != advFlags || r.isConnectable != advConnectable) {
                 advFlags = flags; advConnectable = r.isConnectable
                 DeviceLog.app(name, "bean_adv", "豆子在广播：标志 0x%02X（%s），%s，信号 %d dBm".format(flags,
-                    if (flags >= 0 && flags and 0x80 != 0) "已绑定飞书" else "未绑定飞书", if (r.isConnectable) "可连接" else "不可连接", r.rssi),
+                    if (flags >= 0 && flags and 0x80 != 0) "已绑定厂商 App" else "未绑定厂商 App", if (r.isConnectable) "可连接" else "不可连接", r.rssi),
                     fields = mapOf("flags" to flags, "connectable" to r.isConnectable, "rssi" to r.rssi))
             }
             if (discovery.deliver(id, n, r.isConnectable, r.device) && !scan.retrying) {

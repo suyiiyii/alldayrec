@@ -62,17 +62,30 @@ Map cannedStatus(String name) {
 
 /// Whether [url] is a page of [server] itself: scheme, host and port the same. Only such a page gets the AllDayRec bridge
 /// and the microphone, and the WebViews go nowhere else (App Store age rating: no unrestricted web access).
+/// One more: a server given as http://H whose pages are at https://H (it redirects there), on 443 or the server's port.
+/// Who trusts http://H already trusts what answers for H; other hosts and ports stay out.
 bool sameOrigin(String? url, String server) {
   final u = Uri.tryParse(url ?? ''), s = Uri.tryParse(server);
-  return u != null && s != null && u.host.isNotEmpty && u.scheme == s.scheme && u.host == s.host && u.port == s.port;
+  if (u == null || s == null || u.host.isEmpty || u.host != s.host) return false;
+  if (u.scheme == s.scheme) return u.port == s.port;
+  return s.scheme == 'http' && u.scheme == 'https' && (u.port == 443 || u.port == s.port);
 }
 
 /// The WebViews' navigations: the server's pages, and what is no other site (about:blank, data:, blob:), load in the app;
 /// a link anywhere else opens in the system browser. Any frame: iOS asks for a target=_blank link with no target frame
 /// (isMainFrame false); the server's pages frame no other site.
-NavigationDecision navigation(NavigationRequest r, String server, void Function(String url) open) {
-  if (sameOrigin(r.url, server) || const {'about', 'data', 'blob'}.contains(Uri.tryParse(r.url)?.scheme)) return NavigationDecision.navigate;
-  open(r.url);
+/// - A tab whose page never [loaded] sent elsewhere (the server redirects off itself): [failed], its 加载失败 cover, and
+///   not the browser, which coming back to the front would open again and again.
+/// - Only web, mail and phone links go to the browser, and never an address with the sign-in token.
+NavigationDecision navigation(NavigationRequest r, String server, void Function(String url) open,
+    {bool loaded = true, void Function()? failed}) {
+  final scheme = Uri.tryParse(r.url)?.scheme;
+  if (sameOrigin(r.url, server) || const {'about', 'data', 'blob'}.contains(scheme)) return NavigationDecision.navigate;
+  if (!loaded && r.isMainFrame) {
+    failed?.call();
+  } else if (const {'http', 'https', 'mailto', 'tel'}.contains(scheme) && !r.url.contains('token=')) {
+    open(r.url);
+  }
   return NavigationDecision.prevent;
 }
 
@@ -88,6 +101,9 @@ class WebLoad {
   static const maxAttempts = 6;  // 2+4+...+64 s ≈ 2 min, then only coming back to the front or a tap
 
   void started() => _error = false;
+
+  /// Its load was sent off the server (navigation()): failed, as a load error.
+  void blocked() => _error = failed = true;
 
   /// A main-frame error; false for one that is no failed load: a navigation cut short by another (iOS -999 cancelled,
   /// WebKit 102 interrupted) or iOS ending the web process (handled on its own).
@@ -293,7 +309,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       })
       // the web page hides its own navigation in the app: it reads ua; an older server's page only Android's own mark
       ..setNavigationDelegate(NavigationDelegate(
-          onNavigationRequest: (r) => navigation(r, settings?.server ?? '', (u) => Recorder.open(u).ignore()),
+          onNavigationRequest: (r) => navigation(r, settings?.server ?? '', (u) => Recorder.open(u).ignore(),
+              loaded: tab == null || loads[tab].loaded,
+              failed: tab == null ? null : () {
+                loads[tab].blocked();
+                if (mounted) _failed(tab);
+              }),
           onPageStarted: tab == null ? null : (_) => loads[tab].started(),
           onPageFinished: (_) {
             c.runJavaScript("document.documentElement.classList.add('in-app')").ignore();
