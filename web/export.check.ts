@@ -1,0 +1,113 @@
+// node --experimental-strip-types export.check.ts: toTxt, toSrt and fileName (src/lib/export.ts), both languages
+import assert from "node:assert/strict";
+import { i18n } from "./src/i18n.ts";
+import type { Row } from "./src/lib/api.ts";
+import { fileName, toSrt, toTxt, type Conv } from "./src/lib/export.ts";
+
+const row = (start: string, end: string, speaker: string, text: string, more: Partial<Row> = {}): Row => ({
+  id: start,
+  start: `2026-12-01T${start}`,
+  end: `2026-12-01T${end}`,
+  speaker,
+  text,
+  state: "final",
+  source: "dev-a",
+  ...more,
+});
+const conv: Conv = {
+  start: "2026-12-01T14:05:00.000",
+  end: "2026-12-01T15:10:02.000",
+  media_view: true,
+  summary: {
+    media_spans: [{ from: "2026-12-01T14:05:09.000", to: "2026-12-01T14:05:09.000" }],
+    broadcast_spans: [{ from: "2026-12-01T14:05:20.000", to: "2026-12-01T14:05:20.000" }],
+  } as Conv["summary"],
+  rows: [
+    row("14:05:00.000", "14:05:04.500", "我", "今天先看排期"),
+    row("14:05:03.120", "14:05:06.000", "S2", " 好的 "), // overlaps the one before
+    row("14:05:09.000", "14:05:12.000", "S1", "视频里的台词"),
+    row("14:05:15.000", "14:05:15.000", "S?", "一段旋律", { music: 1 }), // ends as it starts: 1 s
+    row("14:05:20.000", "14:05:21.000", "S3", "前方路口右转"),
+    row("14:05:30.000", "14:05:31.000", "我", "提醒我买牛奶", { dictation: "备忘录" }),
+    row("14:05:40.000", "14:05:41.000", "同事A", "   "), // no words: left out
+    row("15:10:00.250", "15:10:02.000", "同事A", "散会"), // past the hour
+  ],
+};
+
+assert.equal(
+  toTxt(conv),
+  `2026-12-01 14:05–15:10
+
+14:05:00 我：今天先看排期
+14:05:03 说话人 2：好的
+14:05:09 说话人 1：（外放）视频里的台词
+14:05:15 未识别：（音乐）一段旋律
+14:05:20 说话人 3：（广播）前方路口右转
+14:05:30 我：（口述→备忘录）提醒我买牛奶
+15:10:00 同事A：散会
+`,
+);
+const srt = toSrt(conv);
+assert.ok(srt.startsWith("1\n00:00:00,000 --> 00:00:04,500\n我：今天先看排期\n\n2\n00:00:03,120 --> 00:00:06,000\n说话人 2：好的\n"));
+assert.ok(srt.includes("4\n00:00:15,000 --> 00:00:16,000\n未识别：（音乐）一段旋律\n"));
+assert.ok(srt.endsWith("7\n01:05:00,250 --> 01:05:02,000\n同事A：散会\n"));
+assert.equal(srt.split("\n\n").length, 7);
+for (const cue of srt.split("\n\n"))
+  assert.match(cue, /^\d+\n\d\d:\d\d:\d\d,\d{3} --> \d\d:\d\d:\d\d,\d{3}\n.+\n?$/);
+
+// media_view off: only 外放 is told apart (the page's fold), a broadcast run reads as said
+assert.ok(toTxt({ ...conv, media_view: false }).includes("14:05:20 说话人 3：前方路口右转"));
+
+// a conversation over midnight: the SRT keeps counting, the TXT names both days
+const late: Conv = {
+  start: "2026-12-01T23:59:58.000",
+  end: "2026-12-02T00:00:03.000",
+  rows: [{ id: "x", start: "2026-12-02T00:00:01.5", end: "2026-12-02T00:00:03", speaker: "S1", text: "晚安" }],
+};
+assert.equal(toSrt(late), "1\n00:00:03,500 --> 00:00:05,000\n说话人 1：晚安\n");
+assert.ok(toTxt(late).startsWith("2026-12-01 23:59–2026-12-02 00:00\n"));
+
+// an old conversation (no device) with two devices' rows: each device apart in the TXT, each cue marked in the SRT
+const two: Conv = {
+  ...conv,
+  summary: null,
+  rows: [
+    row("14:05:00.000", "14:05:02.000", "我", "早", { source: "dev-b" }),
+    row("14:05:00.200", "14:05:02.000", "我", "早", { source: "dev-a" }),
+    row("14:05:03.000", "14:05:04.000", "S1", "早上好", { source: "dev-b" }),
+  ],
+};
+assert.equal(
+  toTxt(two),
+  "2026-12-01 14:05–15:10\n\n[设备 1]\n14:05:00 我：早\n14:05:03 说话人 1：早上好\n\n[设备 2]\n14:05:00 我：早\n",
+);
+assert.equal(
+  toSrt(two),
+  "1\n00:00:00,000 --> 00:00:02,000\n[设备 1] 我：早\n\n2\n00:00:00,200 --> 00:00:02,000\n[设备 2] 我：早\n\n3\n00:00:03,000 --> 00:00:04,000\n[设备 1] 说话人 1：早上好\n",
+);
+
+// nothing said: the TXT is its time line, the SRT empty
+const empty: Conv = { ...conv, rows: [] };
+assert.equal(toTxt(empty), "2026-12-01 14:05–15:10\n\n");
+assert.equal(toSrt(empty), "");
+
+// the file name: when it started, nothing else
+assert.equal(fileName(conv, "txt"), "AllDayRec-2026-12-01-1405.txt");
+assert.equal(fileName(late, "srt"), "AllDayRec-2026-12-01-2359.srt");
+
+// English: the page's names for speakers and the marks; a name given stays
+i18n.global.locale.value = "en";
+assert.equal(
+  toTxt(conv).split("\n").slice(2, 9).join("\n"),
+  `14:05:00 Me: 今天先看排期
+14:05:03 Speaker 2: 好的
+14:05:09 Speaker 1: (played aloud) 视频里的台词
+14:05:15 Unidentified: (music) 一段旋律
+14:05:20 Speaker 3: (announcement) 前方路口右转
+14:05:30 Me: (dictation → 备忘录) 提醒我买牛奶
+15:10:00 同事A: 散会`,
+);
+assert.ok(toSrt(two).includes("\n[Device 2] Me: 早\n"));
+assert.ok(toTxt(two).includes("\n[Device 2]\n"));
+i18n.global.locale.value = "zh";
+console.log("export ok");

@@ -22,6 +22,14 @@ export interface Span {
 }
 export const inSpans = (r: Row, spans?: Span[]) =>
   !!spans?.some((x) => x.from <= r.start && r.start <= x.to);
+// a row played aloud (media) or, in a tenant that tells them apart (media_view), broadcast; the conversation page folds
+// these, its export marks them
+export const mediaKind = (c: Pick<Conversation, "summary" | "media_view">, r: Row) =>
+  inSpans(r, c.summary?.media_spans)
+    ? ("media" as const)
+    : c.media_view && inSpans(r, c.summary?.broadcast_spans)
+      ? ("broadcast" as const)
+      : false;
 export const MOSTLY_MEDIA = 0.8; // a conversation this much media is greyed as a whole
 export const MIN_SPEECH_S = 60; // server summary.MIN_SPEECH_S: a conversation is analyzed by itself from this much speech on
 // a fragment: too little speech for a summary (its title is its first sentence); the time line folds a day's away

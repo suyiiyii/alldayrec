@@ -1195,5 +1195,21 @@
     "marked": "Noted: not “{what}” here",
     "open": "Open the conversation",
     "play": "Play this minute"
+  },
+  "export": {
+    "menu": "Export transcript",
+    "copyAll": "Copy all",
+    "txt": "Export TXT",
+    "srt": "Export SRT subtitles",
+    "hint": "Final sentences only. TXT: a sentence a line, with its time and speaker. SRT: subtitles timed from the start of the conversation.",
+    "media": "(played aloud) ",
+    "broadcast": "(announcement) ",
+    "music": "(music) ",
+    "dictation": "(dictation → {to}) ",
+    "device": "Device {n}",
+    "cue": "{who}: {text}",
+    "copied": "Copied the whole transcript",
+    "copyFailed": "Couldn't copy to the clipboard",
+    "copiedInstead": "The app can't save files: copied the whole transcript instead, paste it into Notes or a chat"
   }
 }
