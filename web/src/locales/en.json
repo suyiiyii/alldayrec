@@ -1210,6 +1210,8 @@
     "cue": "{who}: {text}",
     "copied": "Copied the whole transcript",
     "copyFailed": "Couldn't copy to the clipboard",
-    "copiedInstead": "The app can't save files: copied the whole transcript instead, paste it into Notes or a chat"
+    "copiedInstead": "The app can't save files: copied the whole transcript instead, paste it into Notes or a chat",
+    "copiedSrtInstead": "The app can't save files: copied the SRT subtitles (numbered and timed) instead, paste them into Notes or a chat",
+    "nothing": "Nothing to export in this conversation yet"
   }
 }

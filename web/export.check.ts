@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { i18n } from "./src/i18n.ts";
 import type { Row } from "./src/lib/api.ts";
-import { fileName, toSrt, toTxt, type Conv } from "./src/lib/export.ts";
+import { fileName, hasWords, toSrt, toTxt, type Conv } from "./src/lib/export.ts";
 
 const row = (start: string, end: string, speaker: string, text: string, more: Partial<Row> = {}): Row => ({
   id: start,
@@ -86,8 +86,20 @@ assert.equal(
   "1\n00:00:00,000 --> 00:00:02,000\n[设备 1] 我：早\n\n2\n00:00:00,200 --> 00:00:02,000\n[设备 2] 我：早\n\n3\n00:00:03,000 --> 00:00:04,000\n[设备 1] 说话人 1：早上好\n",
 );
 
-// nothing said: the TXT is its time line, the SRT empty
+// line breaks inside a sentence: one line in the TXT, one text line in the cue
+const broken: Conv = {
+  ...conv,
+  summary: null,
+  rows: [row("14:05:00.000", "14:05:02.000", "S1", " 第一行 \r\n\n  第二行\n第三行 ")],
+};
+assert.equal(toTxt(broken), "2026-12-01 14:05–15:10\n\n14:05:00 说话人 1：第一行 第二行 第三行\n");
+assert.equal(toSrt(broken), "1\n00:00:00,000 --> 00:00:02,000\n说话人 1：第一行 第二行 第三行\n");
+
+// nothing said: the TXT is its time line, the SRT empty, the panel's buttons off
 const empty: Conv = { ...conv, rows: [] };
+assert.equal(hasWords(empty), false);
+assert.equal(hasWords({ rows: [row("14:05:00.000", "14:05:01.000", "S1", " \n ")] }), false);
+assert.equal(hasWords(conv), true);
 assert.equal(toTxt(empty), "2026-12-01 14:05–15:10\n\n");
 assert.equal(toSrt(empty), "");
 
