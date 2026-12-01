@@ -53,7 +53,7 @@ import {
 } from "../lib/api";
 import { player, track, trackClose, trackOpen, trackSeek } from "../lib/audio";
 import { dayLabel } from "../lib/calendar";
-import { copyAll, fileName, save, toSrt, toTxt } from "../lib/export";
+import { copyAll, fileName, hasWords, save, toSrt, toTxt } from "../lib/export";
 import { useDismiss } from "../lib/dismiss";
 import { useSocket } from "../lib/socket";
 import { useMutation } from "../lib/mutation";
@@ -491,14 +491,16 @@ function edit(label: string) {
           <h3>{{ t("export.menu") }}</h3>
           <button class="btn-ghost x" :aria-label="t('conv.close')" @click="panel = ''"><Icon name="x" /></button>
         </div>
-        <button class="btn-primary" @click="copyAll(toTxt(c))"><Icon name="copy" :size="18" />{{ t("export.copyAll") }}</button>
-        <button class="btn" @click="save(fileName(c, 'txt'), toTxt(c))">
+        <button class="btn-primary" :disabled="!hasWords(c)" @click="copyAll(toTxt(c))">
+          <Icon name="copy" :size="18" />{{ t("export.copyAll") }}
+        </button>
+        <button class="btn" :disabled="!hasWords(c)" @click="save(fileName(c, 'txt'), toTxt(c))">
           <Icon name="upload" :size="18" />{{ t("export.txt") }}
         </button>
-        <button class="btn" @click="save(fileName(c, 'srt'), toSrt(c))">
+        <button class="btn" :disabled="!hasWords(c)" @click="save(fileName(c, 'srt'), toSrt(c))">
           <Icon name="captions" :size="18" />{{ t("export.srt") }}
         </button>
-        <p class="muted">{{ t("export.hint") }}</p>
+        <p class="muted">{{ t(hasWords(c) ? "export.hint" : "export.nothing") }}</p>
       </section>
 
       <section v-if="panel === 'note'" class="card panel note">

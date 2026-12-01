@@ -10,12 +10,16 @@ import { toast } from "./toast.ts";
 
 export type Conv = Pick<Conversation, "start" | "end" | "summary" | "media_view"> & { rows: Row[] };
 
-// a row's words with what the page shows by them: （外放）/（广播） (the page's fold, mediaKind), （音乐）, （口述→X）
+// a row's words with what the page shows by them: （外放）/（广播） (the page's fold, mediaKind), （音乐）, （口述→X）.
+// One line: a line break inside a sentence would end an SRT cue early and leave a TXT line with no time
 const words = (c: Conv, r: Row) =>
   (mediaKind(c, r) ? t(`export.${mediaKind(c, r)}`) : "") +
   (r.music ? t("export.music") : "") +
   (r.dictation ? t("export.dictation", { to: r.dictation }) : "") +
-  r.text!.trim();
+  r.text!.trim().replace(/\s*\n\s*/g, " ");
+
+// whether any sentence has words: with none the panel's buttons are off
+export const hasWords = (c: Pick<Conv, "rows">) => c.rows.some((r) => r.text?.trim());
 
 // the rows with words, each with its device's number: a conversation from before per-device pipelines (no device) has
 // every device's rows, the same talk heard twice; they are told apart by source, 设备 1, 2 in the order they first speak
@@ -90,7 +94,8 @@ export async function copyAll(text: string) {
 // 导出 TXT / SRT, inside the tap (nothing awaited before it: the share sheet needs the tap). A browser downloads the
 // file (octet-stream: iOS Safari opens a text/plain blob as a page). The app's WebViews download nothing
 // (webview_flutter handles no downloads): there the system share sheet takes the file (iOS over https; navigator.share
-// is https only, Android's WebView has none), else the text is copied, said so. Cancelling the sheet does nothing
+// is https only, Android's WebView has none), else the text is copied, said so (an SRT's toast says it is the
+// subtitles that were copied). Cancelling the sheet does nothing
 export async function save(name: string, text: string) {
   if (!inApp) {
     const url = URL.createObjectURL(new Blob([text], { type: "application/octet-stream" }));
@@ -111,7 +116,7 @@ export async function save(name: string, text: string) {
   }
   try {
     await copyText(text);
-    toast(t("export.copiedInstead"), { ms: 6000 });
+    toast(t(name.endsWith(".srt") ? "export.copiedSrtInstead" : "export.copiedInstead"), { ms: 6000 });
   } catch {
     toast(t("export.copyFailed"));
   }
