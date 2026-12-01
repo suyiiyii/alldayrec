@@ -3,6 +3,7 @@ import { computed, nextTick, ref, useTemplateRef } from "vue";
 import { useRoute } from "vue-router";
 import { t } from "../i18n";
 import { get, hhmm, hhmmss, post, type Row } from "../lib/api";
+import { copyText } from "../lib/clipboard";
 import { anonymous, speakerLabel } from "../lib/speakers";
 import { setStar, starred } from "../lib/stars";
 import { toast } from "../lib/toast";
@@ -55,8 +56,7 @@ defineExpose({ open });
 const head = computed(() => [...(row.value?.text ?? "")].slice(0, 40).join(""));
 const more = computed(() => [...(row.value?.text ?? "")].length > 40);
 
-// 复制: 「14:05 说话人 2：……」. A page over plain http (the app's) has no navigator.clipboard: a selected textarea and
-// execCommand, inside the tap, in the dialog (outside it everything is inert while it is open)
+// 复制: 「14:05 说话人 2：……」, inside the tap, in the dialog (outside it everything is inert while it is open)
 async function copy() {
   const r = row.value!;
   const text = t("rowMenu.line", {
@@ -65,19 +65,7 @@ async function copy() {
     text: r.text ?? "",
   });
   try {
-    if (navigator.clipboard) await navigator.clipboard.writeText(text);
-    else {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.readOnly = true;
-      ta.className = "clip";
-      dlg.value!.append(ta);
-      ta.select();
-      ta.setSelectionRange(0, text.length);
-      const ok = document.execCommand("copy");
-      ta.remove();
-      if (!ok) throw new Error();
-    }
+    await copyText(text, dlg.value!);
     toast(t("rowMenu.copied"));
   } catch {
     toast(t("rowMenu.copyFailed"));
@@ -418,11 +406,5 @@ async function undo(r: Row, id: string, from: string, music?: number) {
 }
 .pop .acts button {
   min-height: 36px;
-}
-/* 复制's textarea over plain http: in the dialog, out of sight */
-:deep(.clip) {
-  position: fixed;
-  top: 0;
-  opacity: 0;
 }
 </style>

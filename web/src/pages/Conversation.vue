@@ -7,8 +7,8 @@
 // view. The tab is in the query (?tab=transcript) so back and forward step through it; ?at=<time> or #<time> from
 // another page opens 原文 there. A tap on a speaker's name (the header, 各人要点, a sentence's) opens their sheet: who
 // they may be, a bit of their voice, a name to give them; ⋯ 改名 opens it from a list of them. The speaker
-// suggestions, a new summary and a correction are in the ⋯ menu; a long press on a sentence copies it, stars it or
-// fixes its speaker (RowMenu)
+// suggestions, a new summary, 导出原文 (copy it all, a TXT or an SRT: lib/export.ts) and a correction are in the ⋯
+// menu; a long press on a sentence copies it, stars it or fixes its speaker (RowMenu)
 import {
   computed,
   nextTick,
@@ -39,10 +39,10 @@ import {
   errorTitle,
   fold,
   get,
-  inSpans,
   hhmm,
   hhmmss,
   labelSuggestions,
+  mediaKind,
   minutes,
   post,
   type Conversation,
@@ -53,6 +53,7 @@ import {
 } from "../lib/api";
 import { player, track, trackClose, trackOpen, trackSeek } from "../lib/audio";
 import { dayLabel } from "../lib/calendar";
+import { copyAll, fileName, save, toSrt, toTxt } from "../lib/export";
 import { useDismiss } from "../lib/dismiss";
 import { useSocket } from "../lib/socket";
 import { useMutation } from "../lib/mutation";
@@ -75,8 +76,7 @@ const s = computed(() => c.value?.summary ?? null);
 // tenant media_view: a run played aloud (外放) or broadcast (广播/提示音) folded whatever its length, with 改回现场;
 // else media rows as before
 const view = computed(() => !!c.value?.media_view);
-const kind = (r: Row) =>
-  inSpans(r, s.value?.media_spans) ? "media" : view.value && inSpans(r, s.value?.broadcast_spans) ? "broadcast" : false;
+const kind = (r: Row) => (c.value ? mediaKind(c.value, r) : false);
 const media = (r: Row) => !!kind(r);
 const segs = computed(() => (view.value ? fold(c.value?.rows ?? [], kind, 1) : fold(c.value?.rows ?? [], media)));
 // 改回现场 (on: the run's kind, media or broadcast) or its undo, 恢复为外放 (off: DELETE the mark), from..to the run's
@@ -243,7 +243,7 @@ const sugCount = computed(() =>
 
 // the ⋯ menu and the panel it opened
 const menu = ref(false),
-  panel = ref<"" | "sug" | "note">("");
+  panel = ref<"" | "sug" | "note" | "export">("");
 useDismiss(menu, useTemplateRef("more"));
 function open(p: typeof panel.value) {
   menu.value = false;
@@ -366,6 +366,9 @@ function edit(label: string) {
           <button role="menuitem" :disabled="regenerating" :title="made" @click="regen">
             <Icon name="sparkles" :size="18" />{{ t("conv.regen") }}
           </button>
+          <button role="menuitem" @click="open('export')">
+            <Icon name="upload" :size="18" />{{ t("export.menu") }}
+          </button>
           <button role="menuitem" @click="open('note')">
             <Icon name="alert-circle" :size="18" />{{ t("conv.note") }}
           </button>
@@ -481,6 +484,21 @@ function edit(label: string) {
             </button>
           </li>
         </ul>
+      </section>
+
+      <section v-if="panel === 'export'" class="card panel export">
+        <div class="phead">
+          <h3>{{ t("export.menu") }}</h3>
+          <button class="btn-ghost x" :aria-label="t('conv.close')" @click="panel = ''"><Icon name="x" /></button>
+        </div>
+        <button class="btn-primary" @click="copyAll(toTxt(c))"><Icon name="copy" :size="18" />{{ t("export.copyAll") }}</button>
+        <button class="btn" @click="save(fileName(c, 'txt'), toTxt(c))">
+          <Icon name="upload" :size="18" />{{ t("export.txt") }}
+        </button>
+        <button class="btn" @click="save(fileName(c, 'srt'), toSrt(c))">
+          <Icon name="captions" :size="18" />{{ t("export.srt") }}
+        </button>
+        <p class="muted">{{ t("export.hint") }}</p>
       </section>
 
       <section v-if="panel === 'note'" class="card panel note">
@@ -889,6 +907,23 @@ button.person,
   width: 36px;
   padding: 0;
   color: var(--muted);
+}
+.export {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.export .btn,
+.export .btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: 44px;
+}
+.export p {
+  margin: 0;
+  font-size: var(--fs-xs);
 }
 .note textarea {
   display: block;

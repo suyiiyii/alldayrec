@@ -1195,5 +1195,21 @@
     "marked": "记下了：这里不是「{what}」",
     "open": "看这段对话",
     "play": "听这一分钟"
+  },
+  "export": {
+    "menu": "导出原文",
+    "copyAll": "复制全文",
+    "txt": "导出 TXT",
+    "srt": "导出 SRT 字幕",
+    "hint": "只含已定稿的句子。TXT 每句一行，带时间和说话人；SRT 字幕的时间从对话开始算。",
+    "media": "（外放）",
+    "broadcast": "（广播）",
+    "music": "（音乐）",
+    "dictation": "（口述→{to}）",
+    "device": "设备 {n}",
+    "cue": "{who}：{text}",
+    "copied": "已复制全文",
+    "copyFailed": "没能复制到剪贴板",
+    "copiedInstead": "App 里存不了文件，已复制全文，可以粘贴到备忘录或微信"
   }
 }
