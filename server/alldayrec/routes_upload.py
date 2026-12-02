@@ -148,6 +148,11 @@ async def device_status_report(device: str, hw: dict):
     db.add_device_status(device, iso(now), hw)
     if "mic_gain_db" in hw:
         gain.report(device, int(now.timestamp() * 1000), hw["mic_gain_db"])
+    # A bean's phone lacks none of its recording (BeanSync.owe() leaves backlog_s out at 0) and has no piece left to
+    # send: the late audio in now is all there is, so it need not wait LATE_SETTLE_S for more. Without queue_n (older
+    # apps) or for a recorder (its backlog has the hold), the settle stays.
+    if hw.get("model") == "D3200" and "backlog_s" not in hw and hw.get("queue_n") == 0:
+        late_store.release(device)
     return {"ok": True}
 
 
