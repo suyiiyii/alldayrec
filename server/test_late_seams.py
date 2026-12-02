@@ -233,3 +233,28 @@ def test_three_part_backlog_every_seam_quiet(store, monkeypatch, search_s, secon
     assert [r[2] for r in rs] == [str(i+1) for i in range(len(tones))], (jobs, rs)
     assert utt == [10_000] * len(tones)
     assert sum(b-a for job in jobs for a,b in job) == seconds
+
+
+def test_quiet_windows_after_speech_skip_the_engine(store, monkeypatch):
+    # The VAD buffer still holds the first tone's speech while later windows are silent.
+    monkeypatch.setattr(infer, "StreamVad", EnergyVad)
+    monkeypatch.setitem(core.state, "embed", lambda x: E1)
+    np.savez(store / "owner-redimnet2.npz", owner=E2)
+    x = np.zeros(150 * audio.SR, np.int16)
+    x[5 * audio.SR:10 * audio.SR] = tone(1, 5)
+    x[100 * audio.SR:105 * audio.SR] = tone(2, 5)
+    audio.save(D, ms(0), flac(x), "audio/flac")
+    span(0, 150)
+    calls = []
+
+    async def engine(x, speech, **kw):
+        calls.append(speech)
+        assert all(0 <= a < b <= len(x) / audio.SR for a, b in speech)
+        return [{**g, "engine": "test"} for g in heard(x)]
+
+    monkeypatch.setattr(late.asr, "engine_segs", engine)
+    rows, _, _ = anyio.run(late.transcribe, late_store.claim())
+    lines = [json.loads(l) for f in store.glob("*.passes.jsonl") for l in f.read_text().splitlines()]
+    assert len(lines) > 3  # one line per window: the silent ones were cut too
+    assert len(calls) == 2  # only the two windows with a tone in them
+    assert [r["text"] for r in rows] == ["1", "2"]
