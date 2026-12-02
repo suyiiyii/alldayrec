@@ -133,6 +133,30 @@ def test_settle_defer_release_and_final_commit_barrier(store, monkeypatch):
     assert late_store.claim(s["last_ms"])["ready"] == 1
 
 
+def test_bean_status_with_nothing_left_releases_late_audio(store):
+    """A bean's status saying its phone lacks nothing and sends nothing releases the late audio in by then."""
+    bean = {"model": "D3200", "battery": 90, "recording": True, "queue_n": 0, "queue_kb": 0}
+    ready = lambda: [r[0] for r in db.conn().execute("SELECT ready FROM late_spans ORDER BY id")]
+    report = lambda hw: anyio.run(routes_upload.device_status_report, D, hw)
+    span(0, 30, ready=False)
+    # fields missing or saying more is coming: the settle stays
+    for hw in ({**bean, "backlog_s": 5389, "backlog_held": "recording"},  # the bean has audio the phone lacks
+               {**bean, "queue_n": 3},                                    # the phone has pieces still to send
+               {k: v for k, v in bean.items() if k != "queue_n"},         # an older app: no queue in its status
+               {**bean, "model": "LR-X1"}):                               # a recorder: its backlog goes by the hold
+        report(hw)
+        assert ready() == [0]
+    report(bean)
+    assert ready() == [1]
+    assert late_store.claim(round(time.time() * 1000))["start_ms"] == ms(0)
+    # a late status: audio arriving after it was not in its view, and waits for the settle (or the next status)
+    time.sleep(0.002)  # a later millisecond than the release's
+    s = span(100, 130, ready=False)
+    assert ready() == [1, 0]
+    assert late_store.claim(s["last_ms"]) is None
+    assert late_store.claim(s["last_ms"] + late_store.LATE_SETTLE_S * 1000)["start_ms"] == ms(100)
+
+
 def test_retry_backoff_failed_and_restart(store):
     span(0, 20)
     for i in range(1, 4):
