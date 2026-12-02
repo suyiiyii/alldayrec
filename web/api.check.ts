@@ -1,7 +1,7 @@
 // node --experimental-strip-types web/api.check.ts: a failed call says its HTTP status, 0 when nothing answered. The
 // conversation page shows 找不到这段对话 on a 404 only; any other failure is a load to try again.
 import assert from "node:assert/strict";
-import { ApiError, beanBehind, card, caseText, fold, get, holdLeft, micGap, type DeviceStatus, type Row } from "./src/lib/api.ts";
+import { ApiError, beanBehind, card, caseText, fold, get, holdLeft, lateBehind, micGap, type DeviceStatus, type Row } from "./src/lib/api.ts";
 import { i18n } from "./src/i18n.ts";
 
 async function failure(answer: () => Promise<Response>) {
@@ -74,3 +74,29 @@ const media = (r: Row) => !!r.text;
 assert.deepEqual(fold(rs, media).map((g) => (g.k === "fold" ? `F${g.rows.length}` : g.media ? "g" : "r")), ["F3", "r", "g", "g"]);
 const kind = (r: Row) => (r.text === "m" ? "media" : r.text === "b" ? "broadcast" : false);
 assert.deepEqual(fold(rs, kind, 1).map((g) => (g.k === "fold" ? `${g.kind}${g.rows.length}` : "r")), ["media3", "r", "broadcast1", "media1"]);
+// late audio on the server not transcribed yet: its stretches, and about how long; no number when unknown
+const late = (p: DeviceStatus["late_pending"]) => lateBehind({ device: "D3200-0000", late_pending: p });
+i18n.global.locale.value = "zh";
+assert.equal(
+  late({ spans: [["2026-12-02T19:08:36", "2026-12-02T20:06:30"]], eta_s: 250, deferred: false }),
+  "补传音频转写中：D3200-0000 19:08–20:06，约还要 4 分钟",
+);
+assert.equal(
+  late({ spans: [["2026-12-02T09:00:00", "2026-12-02T09:30:00"], ["2026-12-02T19:08:36", "2026-12-02T20:06:30"]], eta_s: 20, deferred: false }),
+  "补传音频转写中：D3200-0000 09:00–09:30、19:08–20:06，约还要 1 分钟",
+);
+assert.equal(
+  late({ spans: [["2026-12-02T19:08:36", "2026-12-02T20:06:30"]], eta_s: null, deferred: false }),
+  "补传音频转写中：D3200-0000 19:08–20:06",
+);
+assert.equal(
+  late({ spans: [["2026-12-02T19:08:36", "2026-12-02T20:06:30"]], eta_s: null, deferred: true }),
+  "补传音频已收到：D3200-0000 19:08–20:06，等当前对话结束后转写",
+);
+assert.equal(late(null), "");
+assert.equal(late(undefined), "");
+i18n.global.locale.value = "en";
+assert.equal(
+  late({ spans: [["2026-12-02T19:08:36", "2026-12-02T20:06:30"]], eta_s: 250, deferred: false }),
+  "Transcribing late audio: D3200-0000 19:08–20:06, about 4 min left",
+);

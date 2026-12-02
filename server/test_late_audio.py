@@ -423,3 +423,87 @@ def test_legacy_pass_row_crossing_hole_does_not_hide_audio_received_after_pass(s
     (store/f"{day}.passes.jsonl").write_text(json.dumps(trace)+"\n")
     found, _ = late_backfill.candidates(1)
     assert found[D] == [[[base+20_000, base+30_000]]]
+
+
+def test_pending_spans_and_eta_for_the_pages(store):
+    assert late_store.pending(D) is None
+    a = span(0, 600)
+    span(630, 1200)  # 30 s on: one stretch with the first
+    span(4000, 4060)
+    now = round(time.time() * 1000)
+    p = late_store.pending(D, now)
+    assert p["spans"] == [[iso(0)[:19], iso(1200)[:19]], [iso(4000)[:19], iso(4060)[:19]]]
+    assert p["eta_s"] is None and not p["deferred"], "no pace after a restart: no number"
+    T().late_pace = [(600_000, 60.0)]  # 10 min of audio in a minute
+    assert late_store.pending(D, now)["eta_s"] == round((600 + 570 + 60) / 10)
+    db.conn().execute("UPDATE late_spans SET status='processing' WHERE id=?", (a["id"],))
+    T().late_claim = (a["id"], now / 1000 - 30)
+    assert late_store.pending(D, now)["eta_s"] == round((600 / 10 - 30) + (570 + 60) / 10), "what it has had of its turn"
+    T().late_claim = (a["id"], now / 1000 - 600)
+    assert late_store.pending(D, now)["eta_s"] == round((570 + 60) / 10), "an overdue span counts none, not less than none"
+    db.conn().execute("UPDATE late_spans SET status='deferred' WHERE id=?", (a["id"],))
+    assert late_store.pending(D, now)["eta_s"] is None and late_store.pending(D, now)["deferred"]
+    db.conn().execute("UPDATE late_spans SET status='done', done_ms=? WHERE status != 'done'", (now,))
+    assert late_store.pending(D, now) is None and monitor.status()["devices"][0]["late_pending"] is None
+
+
+def test_pending_waits_out_the_settle(store):
+    s = span(0, 60, ready=False)
+    T().late_pace = [(60_000, 6.0)]
+    assert late_store.pending(D, s["last_ms"] + 30_000)["eta_s"] == round(6 + late_store.LATE_SETTLE_S - 30)
+
+
+def test_processor_keeps_its_pace_of_spans_done(store, monkeypatch):
+    first, second = span(0, 20), span(100, 160)
+    async def run():
+        async def process(s):
+            if s["id"] == second["id"]:
+                db.conn().execute("UPDATE late_spans SET status='done' WHERE id=?", (s["id"],))
+                tg.cancel_scope.cancel()
+            else:
+                db.conn().execute("UPDATE late_spans SET status='deferred' WHERE id=?", (s["id"],))
+                db.conn().execute("UPDATE late_spans SET next_ms=? WHERE id=?", (10**16, s["id"]))
+        monkeypatch.setattr(late, "process", process)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(late.processor)
+            with anyio.fail_after(2):
+                await anyio.sleep_forever()
+    anyio.run(run)
+    assert [a for a, _ in T().late_pace] == [60_000], "a span deferred again is no measure"
+
+
+def test_pending_says_no_number_while_the_processor_cannot_take_it(store):
+    s = span(0, 600)
+    T().late_pace = [(600_000, 60.0)]
+    now = round(time.time() * 1000)
+    assert late_store.pending(D, now)["eta_s"] == 60
+    db.conn().execute("UPDATE late_spans SET next_ms=? WHERE id=?", (now + 60_000, s["id"]))
+    assert late_store.pending(D, now)["eta_s"] is None, "a retry's backoff"
+    db.conn().execute("UPDATE late_spans SET next_ms=0 WHERE id=?", (s["id"],))
+    db.put_kv(f"finalized_to:{D}", iso(300))
+    p = late_store.pending(D, now)
+    assert p["eta_s"] is None and p["spans"], "the final reader short of it: shown, with no number that would not go down"
+
+
+def test_processor_pace_leaves_out_the_infer_outage(store, monkeypatch):
+    from alldayrec import compute
+    span(0, 60)
+    monkeypatch.setattr(compute, "REMOTE", type("R", (), {"up": lambda self: True, "down_since": None})())
+    async def hold(limit):  # the infer service down the whole span: hold() pushed the deadline on by all of it
+        limit.deadline += 0.3
+        await anyio.sleep_forever()
+    monkeypatch.setattr(late, "hold", hold)
+    async def run():
+        async def process(s):
+            await anyio.sleep(0.3)
+            db.conn().execute("UPDATE late_spans SET status='done' WHERE id=?", (s["id"],))
+        monkeypatch.setattr(late, "process", process)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(late.processor)
+            with anyio.fail_after(2):
+                while not T().late_pace:
+                    await anyio.sleep(0.01)
+            tg.cancel_scope.cancel()
+    anyio.run(run)
+    [(audio_ms, wall)] = T().late_pace
+    assert audio_ms == 60_000 and wall < 0.15, wall

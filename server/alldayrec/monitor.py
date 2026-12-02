@@ -81,7 +81,8 @@ def device_status(device: str, st: PipelineState) -> dict:
             # how far behind what one reads now is: its newest sentence's end to its showing; the median a diagnosis
             "latency_s": lat[-1] if lat else None, "latency_med_s": sorted(lat)[len(lat) // 2] if lat else None,
             "final_latency_s": fin[-1] if fin else None,
-            "arrival": arrived, "sound": sound(device, received_to), "late": late_store.status(device)}
+            "arrival": arrived, "sound": sound(device, received_to), "late": late_store.status(device),
+            "late_pending": late_store.pending(device)}  # the pages' 补传音频转写中 line
 
 
 def sound(device: str, end: dt.datetime | None) -> dict | None:
