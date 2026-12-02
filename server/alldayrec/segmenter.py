@@ -162,7 +162,7 @@ def next_cut(utts: list[tuple[float, float]], end: float, speaking: bool, force:
 
 
 def speech_in(seg: Segmenter, a0: int, n: int) -> list[tuple[float, float]]:
-    """The loose VAD's speech (SQUEEZE_VAD) in the n samples from stream sample a0, in seconds into them, the speech
-    still running too."""
+    """The loose VAD's speech (SQUEEZE_VAD) in the buffer, in seconds from stream sample a0, the speech still running
+    too (to a0 + n). Not clipped to the n samples: squeeze() pads x from speech just outside it, and clips itself."""
     o = seg.open_speech()
     return [((a - a0) / SR, (b - a0) / SR) for a, b in seg.speech + ([(o, a0 + n)] if o is not None else [])]

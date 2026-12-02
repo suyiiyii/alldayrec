@@ -121,7 +121,8 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
                         break
                     x = seg.audio[done - seg.audio_base:done - seg.audio_base + n]
                     base = at0 + dt.timedelta(seconds=done / SR)
-                    speech = speech_in(seg, done, n)
+                    # speech_in has all the buffer's speech, not just this window's: the earlier speech sent every quiet window after it
+                    speech = [(max(0.0, lo), min(n / SR, hi)) for lo, hi in speech_in(seg, done, n) if hi > 0 and lo < n / SR]
                     segs = await asr.engine_segs(x, speech, kind="late", device=span["device"]) if speech and n >= SR // 40 else []
                     raw = [dict(s) for s in segs]
                     marks = await anyio.to_thread.run_sync(label_sentences, dia, state["embed"], segs, x, state["music"], state["turns"], limiter=threads.INFER)
