@@ -117,6 +117,11 @@
       "live": "{n} min of {device}'s audio is still only on the bean: while this page is open only live audio comes; close it to fetch the rest{eta}",
       "recording": "{n} min of {device}'s audio is still only on the bean; fetched once it stops recording",
       "reading": "{n} min of {device}'s audio is still only on the bean; fetching it{eta}"
+    },
+    "lateBehind": {
+      "plain": "Transcribing late audio: {device} {spans}{eta}",
+      "deferred": "Late audio received: {device} {spans}; transcribed once the current conversation ends",
+      "eta": ", about {n} min left"
     }
   },
   "calendar": {

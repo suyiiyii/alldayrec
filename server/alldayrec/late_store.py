@@ -329,6 +329,38 @@ def summary_done(cid: str, t):
             db.put_kv(key, None, t)
 
 
+def pending(device: str, now_ms: int | None = None) -> dict | None:
+    """What the pages say of the device's late audio not transcribed yet (waiting, deferred, processing; failed is the
+    progress page's): its stretches (spans under a minute apart as one), and about how many seconds until the tenant's
+    one late processor is through all it can take now, at its pace over its last spans done (T().late_pace). No
+    seconds after a restart (no pace yet), nor while one of the device's waits for what the processor does not take now:
+    a conversation to end (deferred), the final reader to pass it (final_passed), its retry's backoff (next_ms)."""
+    now_ms = round(time.time() * 1000) if now_ms is None else now_ms
+    rows = db.conn().execute("SELECT id, device, status, start_ms, end_ms, ranges, ready, last_ms, next_ms FROM late_spans "
+                             "WHERE status IN ('waiting', 'deferred', 'processing') ORDER BY start_ms").fetchall()
+    mine = [r for r in rows if r["device"] == device]
+    if not mine:
+        return None
+    spans = []
+    for r in mine:
+        if spans and r["start_ms"] - spans[-1][1] < 60_000:
+            spans[-1][1] = max(spans[-1][1], r["end_ms"])
+        else:
+            spans.append([r["start_ms"], r["end_ms"]])
+    deferred, pace, eta = any(r["status"] == "deferred" for r in mine), T().late_pace, None
+    idle = any(r["status"] == "waiting" and (r["next_ms"] > now_ms or not final_passed(r)) for r in mine)  # a number that would not go down
+    if pace and not deferred and not idle:
+        rate = sum(a for a, _ in pace) / max(sum(w for _, w in pace), 0.001)  # audio ms a wall second
+        claim = T().late_claim
+        took = lambda r: now_ms / 1000 - claim[1] if r["status"] == "processing" and claim and claim[0] == r["id"] else 0
+        # every device's (the processor takes them by start), less what the span being processed has had
+        work = sum(max(0.0, sum(b - a for a, b in json.loads(r["ranges"])) / rate - took(r)) for r in rows if r["status"] != "deferred")
+        settle = max([r["last_ms"] / 1000 + LATE_SETTLE_S - now_ms / 1000 for r in mine if r["status"] == "waiting" and not r["ready"]], default=0)
+        eta = round(work + max(0, settle))
+    ts = lambda ms: dt.datetime.fromtimestamp(ms / 1000).isoformat(timespec="seconds")
+    return {"spans": [[ts(a), ts(b)] for a, b in spans], "eta_s": eta, "deferred": deferred}
+
+
 def status(device: str, now_ms: int | None = None) -> dict:
     now = dt.datetime.fromtimestamp((now_ms or time.time() * 1000) / 1000)
     midnight = round(dt.datetime.combine(now.date(), dt.time()).timestamp() * 1000)

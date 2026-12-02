@@ -157,6 +157,8 @@ export interface LiveState {
 
 export interface DeviceStatus {
   late?: Partial<Record<"waiting" | "deferred" | "processing" | "failed" | "done", { spans: number; minutes: number; note?: string }>>;
+  // late audio on the server not transcribed yet (late_store.pending): eta_s none when unknown (lateBehind)
+  late_pending?: { spans: [string, string][]; eta_s: number | null; deferred: boolean } | null;
   device: string;
   import_progress?: { done_s: number; total_s: number } | null; // stored audio, overlaps once and gaps excluded
   audio_end: string | null;
@@ -594,6 +596,17 @@ export const beanBehind = (d: Pick<DeviceStatus, "device" | "hw">, now = Date.no
     device: d.device,
     n: Math.round(h.backlog_s / 60),
     eta,
+  });
+};
+// late audio the server has and transcribes in turn (late_store.pending): its stretches, and about how long till its
+// sentences show; no number when the server cannot tell (after a restart, or one waits for a conversation to end)
+export const lateBehind = (d: Pick<DeviceStatus, "device" | "late_pending">) => {
+  const p = d.late_pending;
+  if (!p?.spans.length) return "";
+  return t(`api.lateBehind.${p.deferred ? "deferred" : "plain"}`, {
+    device: d.device,
+    spans: p.spans.map(([a, b]) => `${hhmm(a)}–${hhmm(b)}`).join(t("common.list")),
+    eta: p.eta_s ? t("api.lateBehind.eta", { n: Math.max(1, Math.round(p.eta_s / 60)) }) : "",
   });
 };
 // a closed conversation's link text: its summary's title, or how the summary is going

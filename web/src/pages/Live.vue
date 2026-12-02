@@ -20,6 +20,7 @@ import {
   hhmmss,
   holdLeft,
   labelSuggestions,
+  lateBehind,
   type Conversation,
   type LabelSuggestions,
   type Row,
@@ -103,9 +104,12 @@ const catchups = computed(() =>
     return [{ s: from, it }];
   }),
 );
-// a bean with its recording not all on the phone: this page open is likely why it waits (the app reads only live then)
+// a bean with its recording not all on the phone: this page open is likely why it waits (the app reads only live then);
+// late audio on the server, its sentences still to come
 const behind = computed(() =>
-  (live.value ? (status.value?.devices ?? []) : []).map((d) => beanBehind(d)).filter(Boolean),
+  (live.value ? (status.value?.devices ?? []) : [])
+    .flatMap((d) => [beanBehind(d), lateBehind(d)])
+    .filter(Boolean),
 );
 const timeline = computed(() => {
   const ev = [

@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 from contextlib import nullcontext
 
 import anyio
@@ -265,13 +266,20 @@ async def processor():
             late_store.queue_summaries()
             await anyio.sleep(2)
             continue
+        T().late_claim = (span["id"], time.time())
         try:
             with anyio.fail_after(LATE_PROCESS_TIMEOUT_S) as limit:
+                deadline = limit.deadline
                 async with anyio.create_task_group() as tg:
                     if compute.REMOTE is not None:  # INFER_URL; without it as before
                         tg.start_soon(hold, limit)
                     await process(span)
                     tg.cancel_scope.cancel()
+            if db.conn().execute("SELECT 1 FROM late_spans WHERE id=? AND status='done'", (span["id"],)).fetchone():
+                # its pace for the pages' 约还要 N 分钟 (late_store.pending), less the infer service's outages (what hold()
+                # pushed the deadline on by); a span deferred again is no measure
+                took = time.time() - T().late_claim[1] - (limit.deadline - deadline)
+                T().late_pace = [*T().late_pace[-9:], (sum(b - a for a, b in json.loads(span["ranges"])), max(took, 0.001))]
         except Exception as e:
             e = threads.first(e)
             if isinstance(e, store.Unreachable):  # STORAGE=s3, the store down: not a try; again once it may be back

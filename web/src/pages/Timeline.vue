@@ -19,6 +19,7 @@ import {
   get,
   getWithHeaders,
   isFragment,
+  lateBehind,
   micGap,
   post,
   type Conversation,
@@ -72,6 +73,8 @@ let seq = 0;
 const top = computed(() => !q.value && !tag.value && !sound.value && !day.value);
 const sounds = computed(() => !!status.value?.sound_events);
 const going = computed(() => !!status.value?.devices?.some((d) => d.recording && d.conversation));
+// late audio on the server, its conversations still to come (as /live says it)
+const late = computed(() => (status.value?.devices ?? []).map(lateBehind).filter(Boolean));
 // a new user's next steps instead of the feed (lib/app.ts stage), until the first conversation; not while one goes on
 const next = computed(() =>
   ready.value && !failed.value && !going.value
@@ -468,6 +471,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
     <template v-else>
       <template v-if="top">
         <LiveCard v-if="going" />
+        <p v-for="l in late" :key="l" class="late">{{ l }}</p>
         <DueTodos :due="due" />
       </template>
       <div ref="mark" />
@@ -664,6 +668,12 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
 </template>
 
 <style scoped>
+.late {
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  text-align: center;
+  margin: 0 0 var(--space-3);
+}
 /* sticky under the header on a wide screen (AppHeader: 45 px), a hairline under it so cards pass under an edge; --lift:
    up under the header, the day picker out of sight */
 .find {
