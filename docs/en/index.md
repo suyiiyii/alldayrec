@@ -1,7 +1,7 @@
 ---
 layout: home
 # Keep the SEO title aligned with the README hook; the hero uses the brand tagline.
-title: "An open-source Plaud for your whole day, so your agent knows you"
+title: "An open-source, self-hosted recorder for your whole day, so your agent knows you"
 titleTemplate: "AllDayRec — :title"
 hero:
   name: AllDayRec（全天录）

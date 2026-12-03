@@ -77,7 +77,8 @@ Then the user opens the web page **at the address the phone will use** (not `127
 a phone, `/connect`), and in the app taps 我的 › 设置 › 扫码登录 (Me › Settings › Scan to sign in) to scan the QR code:
 the QR code carries the address picked under 手机用哪个地址 (Address for the phone). In Docker the server can't list the
 computer's addresses, so open the page at the computer's LAN or Tailscale IP, or type it under 自己填 (Enter it
-yourself). App install (APK from the GitHub Releases, iOS built with Xcode):
+yourself). App install (APK from the GitHub Releases, iOS from the App Store,
+or built with Xcode in mainland China and the EU):
 [Install and connect the phone app](en/how-to/install-app.md). Network details:
 [Reach the server from a phone](en/how-to/remote-access.md).
 

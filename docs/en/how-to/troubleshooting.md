@@ -43,7 +43,7 @@ After you upload a batch of files, call `POST /api/chunks/end` once. See [Import
 
 ## The app on the iPhone no longer opens
 
-An app installed with a free Apple ID stops working after 7 days. Install it again from Xcode. A paid developer account doesn't have this limit.
+An app you built with Xcode and installed with a free Apple ID stops working after 7 days. Install it again from Xcode. A paid developer account doesn't have this limit.
 
 ## Importing a file returns 413 behind an nginx reverse proxy
 

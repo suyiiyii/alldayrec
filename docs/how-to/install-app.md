@@ -1,6 +1,6 @@
 ---
 type: how-to
-description: "安装 AllDayRec 手机 App（安卓 APK，或用 Xcode 构建 iOS 版）并连上你的服务器。App 录手机麦克风或蓝牙录音设备，把音频上传到服务器。"
+description: "安装 AllDayRec 手机 App（安卓 APK，iOS 从 App Store 安装）并连上你的服务器。App 录手机麦克风或蓝牙录音设备，把音频上传到服务器。"
 ---
 
 # 如何安装并连接手机 App
@@ -32,7 +32,9 @@ App 录手机麦克风或蓝牙录音设备，把音频上传到你的服务器�
 
 ### iOS
 
-App 不在 App Store 上，需要用 Xcode 从源码构建安装：
+从 [App Store](https://apps.apple.com/app/id6838781769) 安装 AllDayRec。
+
+目前中国大陆和欧盟区没有上架，这些地区的 Apple ID 搜不到。这时用 Xcode 从源码构建安装：
 
 1. 把 `app/ios/Flutter/Signing.local.xcconfig.example` 复制成 `app/ios/Flutter/Signing.local.xcconfig`。
 2. 在里面填你的 Team ID（`DEVELOPMENT_TEAM`）。Bundle id 默认是作者的，用别的 Team 时取消注释 `LR_TEST_ID` 一行，填一个你自己的后缀。

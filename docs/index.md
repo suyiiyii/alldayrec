@@ -1,7 +1,7 @@
 ---
 layout: home
 # Keep the SEO title aligned with the README hook; the hero uses the brand tagline.
-title: 开源心力球，让 Agent 更懂你
+title: 开源的全天录音，让 Agent 更懂你
 titleTemplate: "AllDayRec（全天录）：:title"
 hero:
   name: AllDayRec（全天录）

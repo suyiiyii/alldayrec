@@ -1,8 +1,8 @@
 ---
 type: explanation
-title: "AllDayRec: an open-source alternative to OPPO's 心力球 (Xinliqiu) and the Feishu recorder bean"
+title: "AllDayRec vs OPPO's 心力球 (Xinliqiu) and the Feishu recorder bean"
 titleTemplate: false
-description: "AllDayRec, the open-source 心力球 (开源心力球), compared with OPPO's AI 心力球 (Xinliqiu) and the Feishu recorder bean: price, hardware, audio, data, MCP, self-hosting."
+description: "AllDayRec, an open-source, self-hosted all-day recorder, compared with OPPO's AI 心力球 (Xinliqiu) and the Feishu recorder bean: price, hardware, audio, data, MCP, self-hosting."
 ---
 
 # AllDayRec vs OPPO's 心力球 (Xinliqiu) and the Feishu recorder bean
@@ -23,7 +23,7 @@ All three do the same job: they record what you say during the day and turn it i
 |---|---|---|---|
 | **Price / subscription** | Free software; ASR paid by use to the service you pick, default Qwen about ¥0.05 per hour of audio; LLM extra | ¥499 early-adopter price, bought with an invite code by people picked for the early-adopter program, with 60 days of the Ultra plan[^xlq-buy]; formal software pricing expected at the end of November 2026[^xlq-plan] | ¥899 with 6 months of device AI credits; after that 300 free transcription minutes a month, or the AI Premium membership at ¥69/month with 3000 minutes a month[^lrd] |
 | **Hardware** | None to buy: the phone or a browser records; also connects a Feishu recorder bean, or build the open-source recorder `LR-P3` | 9.8 g collar clip, 24 h of continuous recording, 5 m pickup[^xlq] | 10 g button, worn on a magnet or a lanyard; 8 h per charge, 32 h with the charging case[^lrd] |
-| **Phones and platforms** | Android app, iPhone app (built from source with Xcode), browser | The current version needs an OPPO, OnePlus or realme phone[^xlq] | Bound in the Feishu app; recordings sync to Feishu Minutes[^lrd2] |
+| **Phones and platforms** | Android app, iPhone app (App Store; built from source with Xcode in mainland China and the EU), browser | The current version needs an OPPO, OnePlus or realme phone[^xlq] | Bound in the Feishu app; recordings sync to Feishu Minutes[^lrd2] |
 | **Original audio** | Kept: every line plays back and can be transcribed again | Text only, no original audio[^xlq] | Deleted from the device after it reaches the phone; the audio downloads only from the Minutes web page[^lrd] |
 | **Where the data lives** | Your own server | OPPO's AI PCC private cloud[^xlq] | Feishu cloud[^lrd] |
 | **Speakers** | Local voiceprints: knows your voice, remembers the names you give others | Voiceprint tells the wearer apart[^xlq] | Voiceprints tell speakers apart[^lrd2] |
@@ -47,7 +47,7 @@ As of 2026-10-26. "No" means no published source code or way to host it yourself
 
 - <a href="../../demo/" target="_self">Try the demo</a>: made-up data; the timeline, conversations and the Live page open right away.
 - [Your first transcript](../tutorial/first-run.md): run the server with Docker and see the first transcript on the web page.
-- [How to install and connect the phone app](../how-to/install-app.md): the Android APK, or an iOS build with Xcode.
+- [How to install and connect the phone app](../how-to/install-app.md): the Android APK, or the iOS app from the App Store.
 - For DingTalk A1, Plaud, Bee and Omi, see [What AllDayRec is](./intro.md#how-it-compares).
 
 [^xlq]: [GeekPark, OPPO AI 心力球 hands-on (2026-10-16; weight, battery, pickup, voiceprint, Today / Projects / Awareness, text only, PCC private cloud, WeChat and Feishu Q&A, MCP, supported phones), Chinese](https://www.geekpark.net/news/372428)

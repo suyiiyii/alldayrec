@@ -43,7 +43,7 @@ type: how-to
 
 ## iPhone 上的 App 打不开了
 
-用免费 Apple ID 装的 App 7 天后会失效，用 Xcode 重新安装一次。付费开发者账号没有这个限制。
+用 Xcode 构建、用免费 Apple ID 装的 App 7 天后会失效，用 Xcode 重新安装一次。付费开发者账号没有这个限制。
 
 ## 用 nginx 反向代理时导入文件返回 413
 

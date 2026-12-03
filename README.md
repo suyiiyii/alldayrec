@@ -9,7 +9,7 @@
 
 读作 **all day rec**。
 
-### 开源心力球，让 Agent 更懂你。
+### 开源的全天录音，让 Agent 更懂你。
 
 用你已有的设备记录每一天：戴着录、用手机录，或导入其他设备的录音，都整理成你自己服务器上、Agent 能查询的个人记忆。
 
@@ -105,7 +105,7 @@ cd server && uv sync && set -a && . ../.env && set +a && uv run alldayrec
 ### 开始录音
 
 - 安卓：在 [Releases](https://github.com/suyiiyii/alldayrec/releases) 下载最新的 `apk-v*` APK。
-- iPhone：用 Xcode 从源码构建安装。
+- iPhone：从 [App Store](https://apps.apple.com/app/id6838781769) 安装。中国大陆和欧盟区暂未上架，这些地区用 Xcode 从源码构建安装。
 - 浏览器：打开网页的 `/record` 页。
 
 App 的安装和连接见[安装并连接手机 App](https://suyiiyii.github.io/alldayrec/how-to/install-app.html)，从别的设备访问服务器见[让手机连上服务器](https://suyiiyii.github.io/alldayrec/how-to/remote-access.html)。

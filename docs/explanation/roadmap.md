@@ -6,7 +6,7 @@ type: explanation
 
 ## 现在的局限
 
-- **iOS 要自己构建。** App 不在 App Store 上；用免费 Apple ID 装的 App 7 天后要重装。
+- **中国大陆和欧盟区的 iPhone 要自己构建。** App Store 版在这些地区没有上架；用 Xcode 构建、用免费 Apple ID 装的 App 7 天后要重装。
 - **大模型和默认的语音识别在云上。** 全本地需要 `ENGINE=local`（远场录音比千问差，见[语音识别评测](./asr-benchmark.md)）加上你自己运行的大模型服务。
 - **短对话没有摘要。** 说话不到 60 秒的对话不调大模型，标题取第一句；进行中时点「立即总结」的除外。
 
