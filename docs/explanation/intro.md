@@ -1,6 +1,6 @@
 ---
 type: explanation
-description: "AllDayRec（全天录）：开源心力球，让 Agent 更懂你。界面一览、能做什么，以及和录音豆、心力球、Plaud 等产品的对比。"
+description: "AllDayRec（全天录）：开源的全天录音，让 Agent 更懂你。界面一览、能做什么，以及和录音豆、心力球、Plaud 等产品的对比。"
 ---
 
 # 简介与定位
@@ -54,7 +54,7 @@ description: "AllDayRec（全天录）：开源心力球，让 Agent 更懂你�
 
 截至 2026-10-25。「否」指没有公开的设计文件或源码，「未知」指没查到可靠资料。
 
-和 OPPO 心力球、飞书录音豆的逐项对比和怎么选，见[开源心力球：和心力球、录音豆对比](./vs-xinliqiu.md)。
+和 OPPO 心力球、飞书录音豆的逐项对比和怎么选，见[AllDayRec 和心力球、录音豆对比](./vs-xinliqiu.md)。
 
 Limitless 2025-12-05 被 Meta 收购后停售[^limitless]。
 

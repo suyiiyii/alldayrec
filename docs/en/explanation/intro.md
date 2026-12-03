@@ -1,6 +1,6 @@
 ---
 type: explanation
-description: "AllDayRec: an open-source Plaud for your whole day, so your agent knows you. Screenshots, features, how it compares."
+description: "AllDayRec: an open-source, self-hosted recorder for your whole day, so your agent knows you. Screenshots, features, how it compares."
 ---
 
 # What AllDayRec is

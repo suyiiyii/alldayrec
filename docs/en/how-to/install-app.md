@@ -1,6 +1,6 @@
 ---
 type: how-to
-description: "Install the AllDayRec phone app (Android APK, or build for iOS in Xcode) and connect it to your server. It records the phone's mic or a BLE recorder."
+description: "Install the AllDayRec phone app (Android APK, or iOS from the App Store) and connect it to your server. It records the phone's mic or a BLE recorder."
 ---
 
 # How to install and connect the phone app
@@ -32,7 +32,9 @@ The APK the server offers is the file `live-record.apk` in the first tenant's da
 
 ### iOS
 
-The app is not on the App Store. Build and install it from source with Xcode:
+Install [AllDayRec from the App Store](https://apps.apple.com/app/id6838781769).
+
+The app isn't offered in mainland China or the EU for now, so Apple IDs from there can't find it. In that case build and install it from source with Xcode:
 
 1. Copy `app/ios/Flutter/Signing.local.xcconfig.example` to `app/ios/Flutter/Signing.local.xcconfig`.
 2. Fill in your Team ID (`DEVELOPMENT_TEAM`) there. The bundle id defaults to the author's; with another team, uncomment the `LR_TEST_ID` line and put in a suffix of your own.

@@ -6,7 +6,7 @@ type: explanation
 
 ## Current limitations
 
-- **You build the iOS app yourself.** The app isn't on the App Store; an app installed with a free Apple ID has to be installed again after 7 days.
+- **In mainland China and the EU you build the iOS app yourself.** The App Store version isn't offered there; an app built with Xcode and installed with a free Apple ID has to be installed again after 7 days.
 - **The LLM and the default ASR run in the cloud.** Running fully local needs `ENGINE=local` (worse than Qwen on far-field audio, see [ASR benchmark](./asr-benchmark.md)) plus an LLM server you run yourself.
 - **Short conversations get no summary.** A conversation with under 60 seconds of speech doesn't go to the LLM, and its first sentence becomes the title, unless 「立即总结」 (Summarize now) was tapped while it was going on.
 

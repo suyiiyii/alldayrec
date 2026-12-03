@@ -16,7 +16,7 @@ const OG_IMAGE = {
   en: "https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/og-card-agent-en-20261026e.png",
 };
 // SEO hook shared with the English README and home title; the hero uses the brand tagline.
-const EN_TAGLINE = "An open-source Plaud for your whole day, so your agent knows you";
+const EN_TAGLINE = "An open-source, self-hosted recorder for your whole day, so your agent knows you";
 
 type Item = [text: string, link: string];
 const group = (text: string, items: Item[]): DefaultTheme.SidebarItem => ({
@@ -92,7 +92,7 @@ const nav = (en: boolean): DefaultTheme.NavItem[] =>
   SECTIONS.map(([zh, e, pages]) => ({ text: en ? e : zh, link: `${en ? "/en/" : "/"}${pages[0][2]}` }));
 
 const KEYWORDS =
-  "AllDayRec, 全天录, self-hosted all-day recorder, lifelog, speech-to-text, speaker diarization, MCP, open-source Plaud alternative, Limitless alternative, 录音豆, 心力球, 开源心力球";
+  "AllDayRec, 全天录, self-hosted all-day recorder, lifelog, speech-to-text, speaker diarization, MCP, 全天录音, open-source";
 
 // withMermaid: ```mermaid blocks render as diagrams (docs/explanation/domain-model.md)
 export default withMermaid(defineConfig({
@@ -170,7 +170,7 @@ export default withMermaid(defineConfig({
       title: "AllDayRec 文档",
       titleTemplate: "AllDayRec（全天录）：自己部署的全天录音", // the bare name is ambiguous in search: say what it is
       description:
-        "AllDayRec（全天录）：开源心力球，让 Agent 更懂你。用你已有的设备记录每一天，整理成 Agent 能查询的个人记忆。",
+        "AllDayRec（全天录）：开源的全天录音，让 Agent 更懂你。用你已有的设备记录每一天，整理成 Agent 能查询的个人记忆。",
       themeConfig: {
         nav: nav(false),
         sidebar: sidebar(false),
