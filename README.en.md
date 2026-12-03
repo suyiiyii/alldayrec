@@ -107,7 +107,7 @@ Details: [How to run from source](https://suyiiyii.github.io/alldayrec/en/how-to
 ### Start recording
 
 - Android: download the latest `apk-v*` APK from [Releases](https://github.com/suyiiyii/alldayrec/releases).
-- iPhone: install [AllDayRec from the App Store](https://apps.apple.com/app/id6838781769). It isn't offered in mainland China or the EU; there, build it from source with Xcode.
+- iPhone: install [AllDayRec from the App Store](https://apps.apple.com/app/id6838781769). It isn't offered in mainland China or the EU for now; there, build it from source with Xcode.
 - Browser: open the web UI's `/record` page.
 
 Installing and connecting the app: [Install and connect the phone app](https://suyiiyii.github.io/alldayrec/en/how-to/install-app.html). Reaching the server from other devices: [Reach the server from a phone](https://suyiiyii.github.io/alldayrec/en/how-to/remote-access.html).

@@ -1,6 +1,6 @@
 ---
 type: explanation
-title: "AllDayRec: an open-source alternative to OPPO's 心力球 (Xinliqiu) and the Feishu recorder bean"
+title: "AllDayRec vs OPPO's 心力球 (Xinliqiu) and the Feishu recorder bean"
 titleTemplate: false
 description: "AllDayRec, an open-source, self-hosted all-day recorder, compared with OPPO's AI 心力球 (Xinliqiu) and the Feishu recorder bean: price, hardware, audio, data, MCP, self-hosting."
 ---

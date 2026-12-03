@@ -8,7 +8,7 @@ description: "让手机连上你的 AllDayRec 服务器：在同一个 Tailscale
 用 uvx、pip 或源码运行时，服务器默认只在本机的 `127.0.0.1:8770` 上监听；用 Docker Compose 时端口发布在所有网卡上。手机要上传录音，就得能访问到它。这篇按网络情况分两种做法。
 
 ::: warning App 版本
-App 从 `apk-v1.5.1` 起能连 `http://` 地址：在 Tailscale 或局域网里直接填 `http://` 地址即可（iOS 自己构建的 App 同样，见[如何安装并连接手机 App](./install-app.md)）。更早的 APK（1.5.0 及之前）只能连 `https://`，请升级，或按下面的[手机要从公网访问](#手机要从公网访问)做。
+App 从 `apk-v1.5.1` 起能连 `http://` 地址：在 Tailscale 或局域网里直接填 `http://` 地址即可（iOS App 同样，见[如何安装并连接手机 App](./install-app.md)）。更早的 APK（1.5.0 及之前）只能连 `https://`，请升级，或按下面的[手机要从公网访问](#手机要从公网访问)做。
 
 :::
 
