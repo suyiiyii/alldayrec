@@ -1,10 +1,11 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:live_record/consent.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 
-// micPermission: the system's microphone prompt only right after the page that says it records in the background too
+// micPermission (Android): the system's microphone prompt only right after the page that says it records in the background too
 // (Google Play's prominent disclosure), and none of it once granted.
 void main() {
   late List<bool> asked;  // the `request` of each hasPermission the record plugin got
@@ -56,5 +57,14 @@ void main() {
     expect(await run(tester), isTrue);
     expect(find.byType(MicDisclosure), findsNothing);
     expect(asked, [false]);
+  });
+
+  testWidgets('iOS: no page, the system prompt as before', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final r = await run(tester);
+    debugDefaultTargetPlatformOverride = null;
+    expect(r, isTrue);
+    expect(find.byType(MicDisclosure), findsNothing);
+    expect(asked, [true]);
   });
 }

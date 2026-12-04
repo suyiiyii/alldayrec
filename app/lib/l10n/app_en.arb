@@ -204,7 +204,7 @@
   "recordingSection": "Recording",
   "keepRecordings": "Keep recordings on the phone",
   "keepRecordingsIos": "Kept after upload in the Files app › On My iPhone › AllDayRec › recordings › date",
-  "keepRecordingsAndroid": "Kept after upload in Android/data/com.suyiiyii.live_record/files/recordings/<date>/",
+  "keepRecordingsAndroid": "Kept after upload in Android/data/{dir}/files/recordings/<date>/",
   "pieceLength": "Piece length (set by the server)",
   "piecesIos": "Foreground {foreground} s · background {background} s",
   "piecesAndroid": "Foreground {foreground} s · background {background} s · screen off {screenOff} s",

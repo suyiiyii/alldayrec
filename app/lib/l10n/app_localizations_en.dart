@@ -733,8 +733,9 @@ class AppLocalizationsEn extends AppLocalizations {
       'Kept after upload in the Files app › On My iPhone › AllDayRec › recordings › date';
 
   @override
-  String get keepRecordingsAndroid =>
-      'Kept after upload in Android/data/com.suyiiyii.live_record/files/recordings/<date>/';
+  String keepRecordingsAndroid(Object dir) {
+    return 'Kept after upload in Android/data/$dir/files/recordings/<date>/';
+  }
 
   @override
   String get pieceLength => 'Piece length (set by the server)';

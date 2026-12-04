@@ -1325,8 +1325,8 @@ abstract class AppLocalizations {
   /// No description provided for @keepRecordingsAndroid.
   ///
   /// In zh, this message translates to:
-  /// **'上传后存到 Android/data/com.suyiiyii.live_record/files/recordings/日期/'**
-  String get keepRecordingsAndroid;
+  /// **'上传后存到 Android/data/{dir}/files/recordings/日期/'**
+  String keepRecordingsAndroid(Object dir);
 
   /// No description provided for @pieceLength.
   ///

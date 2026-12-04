@@ -1,5 +1,6 @@
 // First launch: where the recordings go, and that the people around should know (App Store 5.1.2(i), 2.5.14). Shown
 // until agreed, once; the home page, which starts recording and asks for the microphone, is built only after.
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:record/record.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -13,10 +14,12 @@ void openPrivacyPolicy(BuildContext context) => Recorder.open(AppLocalizations.o
 
 /// The microphone: when not granted yet, the system's prompt comes right after a page that says it records on and on,
 /// in the background too (Google Play's prominent disclosure, which must immediately precede the request). True once
-/// granted; false when the person declines here or at the system's prompt.
+/// granted; false when the person declines here or at the system's prompt. Android only: iOS asks as before, its own
+/// prompt carrying the purpose string (Apple's HIG allows no pre-alert page with a way to decline).
 Future<bool> micPermission(BuildContext context) async {
   final rec = AudioRecorder();
   try {
+    if (defaultTargetPlatform != TargetPlatform.android) return await rec.hasPermission();
     if (await rec.hasPermission(request: false)) return true;
     if (!context.mounted) return false;
     final go = await showDialog<bool>(context: context, barrierDismissible: false, builder: (_) => const MicDisclosure());

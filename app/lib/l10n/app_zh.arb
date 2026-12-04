@@ -416,7 +416,12 @@
   "recordingSection": "录音",
   "keepRecordings": "本地保留录音",
   "keepRecordingsIos": "上传后存到「文件」App › 我的 iPhone › AllDayRec › recordings › 日期",
-  "keepRecordingsAndroid": "上传后存到 Android/data/com.suyiiyii.live_record/files/recordings/日期/",
+  "keepRecordingsAndroid": "上传后存到 Android/data/{dir}/files/recordings/日期/",
+  "@keepRecordingsAndroid": {
+    "placeholders": {
+      "dir": {}
+    }
+  },
   "pieceLength": "切片长度（服务端下发）",
   "piecesIos": "前台 {foreground} 秒 · 后台 {background} 秒",
   "@piecesIos": {

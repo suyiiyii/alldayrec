@@ -713,8 +713,9 @@ class AppLocalizationsZh extends AppLocalizations {
       '上传后存到「文件」App › 我的 iPhone › AllDayRec › recordings › 日期';
 
   @override
-  String get keepRecordingsAndroid =>
-      '上传后存到 Android/data/com.suyiiyii.live_record/files/recordings/日期/';
+  String keepRecordingsAndroid(Object dir) {
+    return '上传后存到 Android/data/$dir/files/recordings/日期/';
+  }
 
   @override
   String get pieceLength => '切片长度（服务端下发）';
