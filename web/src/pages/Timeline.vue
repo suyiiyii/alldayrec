@@ -14,6 +14,7 @@ import SoundBar from "../components/SoundBar.vue";
 import Skeleton from "../components/Skeleton.vue";
 import VoiceCheck from "../components/VoiceCheck.vue";
 import { t } from "../i18n";
+import { reportMail, reportTo } from "../lib/app";
 import {
   errorTitle,
   get,
@@ -556,6 +557,18 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
             ><template v-else>{{ p.t }}</template></template
           >
         </div>
+        <a
+          v-if="reportTo && reply && !asking && !askErr"
+          class="report"
+          :href="
+            reportMail(
+              reportTo,
+              t('timeline.reportSubject'),
+              t('timeline.reportBody', { q: question, a: reply.answer }),
+            )
+          "
+          >{{ t("timeline.report") }}</a
+        >
       </div>
       <SelfVoice v-if="top" ref="selfCard" />
       <VoiceCheck v-if="top" ref="checkCard" />
@@ -800,6 +813,14 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
 .answer {
   white-space: pre-wrap;
   margin-top: 4px;
+}
+/* 举报: under the answer, quiet, only in an app built with a report address */
+.report {
+  display: block;
+  width: fit-content;
+  margin: var(--space-2) 0 0 auto;
+  font-size: var(--fs-xs);
+  color: var(--muted);
 }
 /* the question, as a bubble on the right */
 .said {

@@ -5,6 +5,24 @@ export const platformOf = (ua: string): "android" | "ios" | null =>
   (/; wv\)/.test(ua) ? "android" : null);
 export const inApp = platformOf(navigator.userAgent);
 
+// Where an AI answer can be reported (Google Play: apps with AI-generated content take reports in the app): an app built
+// with LR_REPORT_EMAIL adds ` AllDayRecReport/<the address, URI-encoded>` after its mark; none (a browser, the other
+// builds) or not an address: no report link
+export const reportOf = (ua: string): string | null => {
+  const m = /AllDayRecReport\/(\S+)/.exec(ua);
+  try {
+    const a = m ? decodeURIComponent(m[1]!) : "";
+    return /^[^\s@?&#/]+@[^\s@?&#/]+$/.test(a) ? a : null;
+  } catch {
+    return null; // malformed %
+  }
+};
+export const reportTo = reportOf(navigator.userAgent);
+// the report as a mail in the phone's own mail app (the app opens mailto: links outside it): nothing is sent from here.
+// shortcut: the body is cut to 1500 characters, as some mail apps drop longer mailto: links; a form on a site would take all
+export const reportMail = (to: string, subject: string, body: string) =>
+  `mailto:${to}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body.slice(0, 1500))}`;
+
 // The app's own pages, opened from a page in it through its WebViews' AllDayRec channel (home.dart: the same apps that
 // add AllDayRecApp to the user agent). add-recorder: 添加录音设备; record: this phone's microphone starts, its panel opens
 type Native = "add-recorder" | "record";

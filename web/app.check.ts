@@ -1,6 +1,6 @@
 // node --experimental-strip-types app.check.ts: platformOf and stage (src/lib/app.ts)
 import assert from "node:assert/strict";
-import { platformOf, stage } from "./src/lib/app.ts";
+import { platformOf, reportMail, reportOf, stage } from "./src/lib/app.ts";
 
 const android =
   "Mozilla/5.0 (Linux; Android 14; K; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/130.0 Mobile Safari/537.36";
@@ -16,6 +16,19 @@ assert.equal(
   ),
   null,
 );
+
+// the report address an app built with LR_REPORT_EMAIL adds; the mark before it still reads as before
+const reporting = `${android} AllDayRecApp/1.6.5+42 (android) AllDayRecReport/abuse%40example.com`;
+assert.equal(platformOf(reporting), "android");
+assert.equal(reportOf(reporting), "abuse@example.com");
+assert.equal(reportOf(`${android} AllDayRecApp/1.6.5+42 (android)`), null); // the GitHub build, iOS, a browser
+assert.equal(reportOf(`${android} AllDayRecReport/%E0%A4%A`), null); // malformed
+assert.equal(reportOf(`${android} AllDayRecReport/javascript%3Aalert(1)`), null); // not an address
+assert.equal(
+  reportMail("abuse@example.com", "Report", "Q & A?"),
+  "mailto:abuse@example.com?subject=Report&body=Q%20%26%20A%3F",
+);
+assert.equal(reportMail("a@example.com", "s", "x".repeat(5000)).length, "mailto:a@example.com?subject=s&body=".length + 1500);
 
 // (talked, recorders, in the app)
 assert.equal(stage(false, 0, false), "connect"); // a browser, nothing sent yet: install the app, scan
