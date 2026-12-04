@@ -102,7 +102,7 @@ watch([address, token], async ([a, tok]) => {
 });
 const tokenCopied = ref(false);
 async function copyToken() {
-  await navigator.clipboard.writeText(token.value);
+  await copyText(token.value);
   tokenCopied.value = true;
   setTimeout(() => (tokenCopied.value = false), 2000);
 }
@@ -162,7 +162,7 @@ async function createLink() {
 }
 async function copyLink() {
   try {
-    await navigator.clipboard.writeText(freshUrl.value);
+    await copyText(freshUrl.value);
     linkCopied.value = true;
   } catch {
     linkError.value = t("connect.linkCopyError");
@@ -228,7 +228,7 @@ const openAi = useRoute().hash === "#ai";
 const shown = ref(false),
   copied = ref("");
 async function copy(c: (typeof CLIENTS)[number]) {
-  await navigator.clipboard.writeText(c.text(token.value));
+  await copyText(c.text(token.value));
   copied.value = c.name;
   setTimeout(() => copied.value === c.name && (copied.value = ""), 2000);
 }
@@ -365,7 +365,7 @@ async function copy(c: (typeof CLIENTS)[number]) {
       <section class="guide" aria-labelledby="guide-title">
         <h2 id="guide-title">{{ t("connect.guideTitle") }}</h2>
         <p class="muted">{{ t("connect.guideHow") }}</p>
-        <pre>{{ guide(token) }}</pre>
+        <pre :class="{ full: guideError }">{{ guide(token) }}</pre>
         <div class="bar">
           <button class="btn btn-primary" @click="copyGuide">
             {{ guideCopied ? t("connect.copied") : t("connect.guideCopy") }}
@@ -470,6 +470,9 @@ async function copy(c: (typeof CLIENTS)[number]) {
 .guide pre {
   max-height: 160px; /* the first lines; 复制 copies it all */
   overflow-y: auto;
+}
+.guide pre.full {
+  max-height: none; /* 复制 failed: all of it, to select by hand */
 }
 .links {
   margin: var(--space-3) 0;
