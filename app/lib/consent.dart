@@ -1,6 +1,7 @@
 // First launch: where the recordings go, and that the people around should know (App Store 5.1.2(i), 2.5.14). Shown
 // until agreed, once; the home page, which starts recording and asks for the microphone, is built only after.
 import 'package:flutter/material.dart';
+import 'package:record/record.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'l10n/app_localizations.dart';
@@ -9,6 +10,39 @@ import 'recorder.dart';
 /// The docs site's privacy policy in the app's language (App Store 5.1.1(i): findable in the app), in the system browser:
 /// its links lead on to other sites, and the app's WebViews show only the server's pages.
 void openPrivacyPolicy(BuildContext context) => Recorder.open(AppLocalizations.of(context).privacyPolicyUrl).ignore();
+
+/// The microphone: when not granted yet, the system's prompt comes right after a page that says it records on and on,
+/// in the background too (Google Play's prominent disclosure, which must immediately precede the request). True once
+/// granted; false when the person declines here or at the system's prompt.
+Future<bool> micPermission(BuildContext context) async {
+  final rec = AudioRecorder();
+  try {
+    if (await rec.hasPermission(request: false)) return true;
+    if (!context.mounted) return false;
+    final go = await showDialog<bool>(context: context, barrierDismissible: false, builder: (_) => const MicDisclosure());
+    return go == true && await rec.hasPermission();
+  } finally {
+    rec.dispose();
+  }
+}
+
+/// What the microphone is for, before the system asks for it (micPermission): pops true to go on to that prompt.
+class MicDisclosure extends StatelessWidget {
+  const MicDisclosure({super.key});
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context);
+    return AlertDialog(
+      icon: const Icon(Icons.mic_rounded),
+      title: Text(l.micDisclosureTitle),
+      content: Text(l.micDisclosureBody),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context, false), child: Text(l.notNow)),
+        FilledButton(onPressed: () => Navigator.pop(context, true), child: Text(l.micDisclosureGo)),
+      ],
+    );
+  }
+}
 
 class Consent extends StatefulWidget {
   const Consent({super.key, required this.child});
@@ -45,6 +79,7 @@ class _ConsentState extends State<Consent> {
           const SizedBox(height: 24),
           point(Icons.dns_outlined, l.consentServer),
           point(Icons.graphic_eq_rounded, l.consentEngines),
+          point(Icons.mic_none_rounded, l.consentBackground),
           point(Icons.record_voice_over_outlined, l.consentPeople),
           const SizedBox(height: 16),
           Align(alignment: AlignmentDirectional.centerStart,

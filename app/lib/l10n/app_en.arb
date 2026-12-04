@@ -262,6 +262,7 @@
   "updateOffline": "Can't reach the server; check the network and retry ({error})",
   "updateCheckFailed": "Check failed: {error}",
   "iosUpdateHow": "This is version {version}. The iPhone app updates through the App Store",
+  "storeUpdateHow": "This is version {version}. It updates through the app store you installed it from",
   "resume": "Resume",
   "pause15Min": "Pause 15 min",
   "oneHour": "1 hour",
@@ -392,8 +393,13 @@
   "consentTitle": "Before you start",
   "consentServer": "Recordings and the app's logs go only to the server you set up.",
   "consentEngines": "That server may send the audio to the speech recognition service and the text to the language model it is configured with.",
+  "consentBackground": "Once started, it keeps recording, also while the app is in the background or the screen is locked, until you stop it.",
   "consentPeople": "Tell the people around you before you record.",
   "consentAgree": "Agree and continue",
   "privacyPolicy": "Privacy policy",
-  "privacyPolicyUrl": "https://suyiiyii.github.io/alldayrec/en/reference/app-privacy.html"
+  "privacyPolicyUrl": "https://suyiiyii.github.io/alldayrec/en/reference/app-privacy.html",
+  "micDisclosureTitle": "Recording all the time",
+  "micDisclosureBody": "AllDayRec uses this phone's microphone to record continuously: once started it keeps recording, also while the app is in the background or the screen is locked, until you stop it. Recordings go only to the server you set up.\n\nThe system asks for the microphone next.",
+  "micDisclosureGo": "Continue",
+  "notNow": "Not now"
 }

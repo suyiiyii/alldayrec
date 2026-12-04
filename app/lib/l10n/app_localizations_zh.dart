@@ -921,6 +921,11 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String storeUpdateHow(Object version) {
+    return '当前版本 $version。这个版本在你安装它的应用商店更新';
+  }
+
+  @override
   String get resume => '继续';
 
   @override
@@ -1396,6 +1401,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get consentEngines => '这台服务器可能按它的配置，把音频交给语音识别服务、把文字交给大模型服务处理。';
 
   @override
+  String get consentBackground => '开始录音后会一直录：App 在后台、锁屏时也在录，直到你停止。';
+
+  @override
   String get consentPeople => '录音前请告知身边的人。';
 
   @override
@@ -1407,4 +1415,17 @@ class AppLocalizationsZh extends AppLocalizations {
   @override
   String get privacyPolicyUrl =>
       'https://suyiiyii.github.io/alldayrec/reference/app-privacy.html';
+
+  @override
+  String get micDisclosureTitle => '用麦克风持续录音';
+
+  @override
+  String get micDisclosureBody =>
+      'AllDayRec 会用这台手机的麦克风持续录音：开始后一直录，App 在后台、锁屏时也在录，直到你停止。录音只发到你自己填的服务器。\n\n接下来系统会询问麦克风权限。';
+
+  @override
+  String get micDisclosureGo => '继续';
+
+  @override
+  String get notNow => '暂不';
 }

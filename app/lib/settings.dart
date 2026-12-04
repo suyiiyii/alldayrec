@@ -6,6 +6,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'recorder.dart';
 
+/// An app-store build (`--dart-define=LR_STORE=true`, read by build.gradle.kts too): its store updates it (no
+/// /app.apk offer), and pieces left over go up from 上传's button, not by themselves.
+const store = bool.fromEnvironment('LR_STORE');
+
+/// Where the web pages' 问 AI answers can be reported (`--dart-define=LR_REPORT_EMAIL=abuse@example.com`): the pages
+/// show 举报 only when it is set (they read it from the user agent, home.dart).
+const reportEmail = String.fromEnvironment('LR_REPORT_EMAIL');
+
 // piece seconds per app state; the server's /api/client-config overrides these (kept from its last answer)
 const defaultSlices = {'foreground': 1, 'background': 20, 'screenOff': 60};
 

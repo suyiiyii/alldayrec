@@ -552,6 +552,12 @@
       "version": {}
     }
   },
+  "storeUpdateHow": "当前版本 {version}。这个版本在你安装它的应用商店更新",
+  "@storeUpdateHow": {
+    "placeholders": {
+      "version": {}
+    }
+  },
   "resume": "继续",
   "pause15Min": "暂停 15 分钟",
   "oneHour": "1 小时",
@@ -884,8 +890,13 @@
   "consentTitle": "开始之前",
   "consentServer": "录音和运行日志只发到你自己填的服务器。",
   "consentEngines": "这台服务器可能按它的配置，把音频交给语音识别服务、把文字交给大模型服务处理。",
+  "consentBackground": "开始录音后会一直录：App 在后台、锁屏时也在录，直到你停止。",
   "consentPeople": "录音前请告知身边的人。",
   "consentAgree": "同意并继续",
   "privacyPolicy": "隐私政策",
-  "privacyPolicyUrl": "https://suyiiyii.github.io/alldayrec/reference/app-privacy.html"
+  "privacyPolicyUrl": "https://suyiiyii.github.io/alldayrec/reference/app-privacy.html",
+  "micDisclosureTitle": "用麦克风持续录音",
+  "micDisclosureBody": "AllDayRec 会用这台手机的麦克风持续录音：开始后一直录，App 在后台、锁屏时也在录，直到你停止。录音只发到你自己填的服务器。\n\n接下来系统会询问麦克风权限。",
+  "micDisclosureGo": "继续",
+  "notNow": "暂不"
 }
