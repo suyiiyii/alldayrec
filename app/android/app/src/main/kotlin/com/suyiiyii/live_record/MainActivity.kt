@@ -151,8 +151,10 @@ class MainActivity : FlutterActivity() {
                     when (call.argument<String>("which")) {
                         "bluetooth" -> requestPermissions(Ble.permissions.toTypedArray(), 2)
                         "notifications" -> if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-                        // the link lives in the background all day: without this, the system stops it
-                        "battery" -> startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                        // the link lives in the background all day: without this, the system stops it. A store build may not
+                        // ask for it directly (Play's Doze rules): the system's list, where the person picks the app
+                        "battery" -> startActivity(if (BuildConfig.STORE) Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                            else Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
                         // Xiaomi's own pages: without autostart the system may not start the service again, a power saving
                         // other than 无限制 stops it in the background; a system without them gets the app's details
                         "autostart" -> xiaomiPage(Intent().setClassName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"))

@@ -733,8 +733,9 @@ class AppLocalizationsEn extends AppLocalizations {
       'Kept after upload in the Files app › On My iPhone › AllDayRec › recordings › date';
 
   @override
-  String get keepRecordingsAndroid =>
-      'Kept after upload in Android/data/com.suyiiyii.live_record/files/recordings/<date>/';
+  String keepRecordingsAndroid(Object dir) {
+    return 'Kept after upload in Android/data/$dir/files/recordings/<date>/';
+  }
 
   @override
   String get pieceLength => 'Piece length (set by the server)';
@@ -949,6 +950,11 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String iosUpdateHow(Object version) {
     return 'This is version $version. The iPhone app updates through the App Store';
+  }
+
+  @override
+  String storeUpdateHow(Object version) {
+    return 'This is version $version. It updates through the app store you installed it from';
   }
 
   @override
@@ -1454,6 +1460,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'That server may send the audio to the speech recognition service and the text to the language model it is configured with.';
 
   @override
+  String get consentBackground =>
+      'Once started, it keeps recording, also while the app is in the background or the screen is locked, until you stop it.';
+
+  @override
   String get consentPeople => 'Tell the people around you before you record.';
 
   @override
@@ -1465,4 +1475,17 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get privacyPolicyUrl =>
       'https://suyiiyii.github.io/alldayrec/en/reference/app-privacy.html';
+
+  @override
+  String get micDisclosureTitle => 'Recording all the time';
+
+  @override
+  String get micDisclosureBody =>
+      'AllDayRec uses this phone\'s microphone to record continuously: once started it keeps recording, also while the app is in the background or the screen is locked, until you stop it. Recordings go only to the server you set up.\n\nThe system asks for the microphone next.';
+
+  @override
+  String get micDisclosureGo => 'Continue';
+
+  @override
+  String get notNow => 'Not now';
 }

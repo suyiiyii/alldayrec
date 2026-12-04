@@ -160,7 +160,7 @@ watch(
   },
 );
 // an app older than the newest build any phone runs or /app.apk has (both platforms share the build number): the
-// iPhone that stayed on 1.3.0 for days
+// iPhone that stayed on 1.3.0 for days. Not an app-store build: its store decides when it gets the next one
 const apk = ref(0);
 onMounted(async () => {
   apk.value = await get<{ versionCode: number }>("/api/app/latest").then(
@@ -169,7 +169,7 @@ onMounted(async () => {
   );
 });
 const newest = computed(() => Math.max(apk.value, ...devices.value.map((d) => build(d.hw?.app))));
-const outdated = (d: DeviceStatus) => !!d.hw?.app && build(d.hw.app) < newest.value;
+const outdated = (d: DeviceStatus) => !!d.hw?.app && !d.hw.store_build && build(d.hw.app) < newest.value;
 const at = (iso: string | null) => (iso ? `${iso.slice(5, 10)} ${iso.slice(11, 16)}` : "—");
 function span(s: number) {
   const m = Math.round(s / 60);
