@@ -6,7 +6,9 @@ import { useRoute } from "vue-router";
 import AppHeader from "../components/AppHeader.vue";
 import Icon from "../components/Icon.vue";
 import { lang, t } from "../i18n";
+import { aiGuide } from "../lib/aiGuide";
 import { get, post, type Status } from "../lib/api";
+import { copyText } from "../lib/clipboard";
 
 // Three steps for a new user: the app, the QR, the first caption. A step is ticked when the server can tell: a
 // device appears once an app uploads (so it is installed and logged in), /api/days once a sentence is in
@@ -208,6 +210,20 @@ const CLIENTS: { name: string; where: string; text: (tok: string) => string }[] 
       json({ type: "streamableHttp", url: mcp.value, headers: { Authorization: `Bearer ${tok}` } }),
   },
 ];
+// 引导语: one message to paste to any AI; shown with the token hidden, copied with the real one
+const guide = (tok: string) => aiGuide(lang(), address.value || here, tok);
+const guideCopied = ref(false),
+  guideError = ref(false);
+async function copyGuide() {
+  try {
+    await copyText(guide(token.value));
+    guideCopied.value = true;
+    guideError.value = false;
+    setTimeout(() => (guideCopied.value = false), 2000);
+  } catch {
+    guideError.value = true;
+  }
+}
 const openAi = useRoute().hash === "#ai";
 const shown = ref(false),
   copied = ref("");
@@ -346,6 +362,17 @@ async function copy(c: (typeof CLIENTS)[number]) {
         <Icon name="sparkles" :size="18" />{{ t("connect.ai")
         }}<Icon class="chev" name="chevron-down" :size="18" />
       </summary>
+      <section class="guide" aria-labelledby="guide-title">
+        <h2 id="guide-title">{{ t("connect.guideTitle") }}</h2>
+        <p class="muted">{{ t("connect.guideHow") }}</p>
+        <pre>{{ guide(shown || guideError ? token : "••••••••••••") }}</pre>
+        <div class="bar">
+          <button class="btn btn-primary" @click="copyGuide">
+            {{ guideCopied ? t("connect.copied") : t("connect.guideCopy") }}
+          </button>
+        </div>
+        <p v-if="guideError" role="alert" class="link-error">{{ t("connect.guideCopyError") }}</p>
+      </section>
       <p>{{ t("connect.aiWhat") }}</p>
       <section class="links" aria-labelledby="link-title">
         <h2 id="link-title">{{ t("connect.linkTitle") }}</h2>
@@ -435,6 +462,15 @@ async function copy(c: (typeof CLIENTS)[number]) {
 </template>
 
 <style scoped>
+.guide {
+  margin: var(--space-3) 0;
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--line);
+}
+.guide pre {
+  max-height: 160px; /* the first lines; 复制 copies it all */
+  overflow-y: auto;
+}
 .links {
   margin: var(--space-3) 0;
   padding-bottom: var(--space-3);
