@@ -1,6 +1,6 @@
 ---
 type: reference
-description: "Privacy policy of the AllDayRec phone app: the developer collects no data, and recordings and the app's logs go only to your own server."
+description: "Privacy policy of the AllDayRec phone app: the developer receives none of your data, and recordings and the app's logs go only to your own server."
 ---
 
 # App privacy policy
@@ -9,7 +9,7 @@ Effective: 2026-12-05
 
 This page covers the AllDayRec phone app. For what the server does with your data, see [Privacy: where your data goes](../explanation/privacy.md).
 
-## The developer collects no data
+## The developer receives none of your data
 
 Apart from the privacy policy and documentation links you open yourself (hosted on GitHub Pages / GitHub), the app connects to no server of the developer's. It has no accounts or ads, and does no analytics or tracking of its own. The developer receives none of your recordings, transcripts, device information or usage.
 
@@ -20,7 +20,12 @@ One exception is scanning on Android: the Google ML Kit component that reads the
 The app sends data only to the server you set up in Settings, by typing its address or scanning its QR code:
 
 - recordings;
-- the state and logs of the phone and the recorder, including how the app ran and crashed.
+- the state and logs of the phone and the recorder, including how the app ran and crashed;
+- what you type or say in the server's pages: searches, questions to Ask AI, names you give people.
+
+Whether this data is encrypted depends on the server address: `https://` encrypts it, `http://` does not.
+
+Google Play counts data sent to your own server as collected by the app, so the store listing's Data safety section lists these types.
 
 That server is run by you or someone you trust. What it keeps, for how long, and which speech recognition and language model services it hands the audio and text to are all up to its configuration.
 
