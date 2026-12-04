@@ -1,7 +1,11 @@
-// Text to the clipboard, called inside the tap. A page over plain http (the app's) has no navigator.clipboard: a
-// selected textarea and execCommand, put in host (an open modal <dialog> makes everything outside it inert)
+// Text to the clipboard, called inside the tap. A page over plain http (the app's) has no navigator.clipboard, and a
+// WebView may refuse writeText: then a selected textarea and execCommand, put in host (an open modal <dialog> makes
+// everything outside it inert)
 export async function copyText(text: string, host: Element = document.body) {
-  if (navigator.clipboard) return navigator.clipboard.writeText(text);
+  if (navigator.clipboard)
+    try {
+      return await navigator.clipboard.writeText(text);
+    } catch {}
   const ta = document.createElement("textarea");
   ta.value = text;
   ta.readOnly = true;
