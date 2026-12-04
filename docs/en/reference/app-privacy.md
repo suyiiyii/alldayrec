@@ -15,13 +15,15 @@ Apart from the privacy policy and documentation links you open yourself (hosted 
 
 One exception is scanning on Android: the Google ML Kit component that reads the sign-in QR code sends diagnostic data (device and app information, an installation ID, performance metrics, error codes and the like) to Google over an encrypted connection, for diagnostics and usage analytics; see Google's [ML Kit data disclosure](https://developers.google.com/ml-kit/android-data-disclosure). The iPhone app does not use it.
 
+In store builds, Report this answer under an Ask AI answer opens your mail app with the question and the answer filled in; the developer receives them only if you send that email.
+
 ## Data goes only to your server
 
 The app sends data only to the server you set up in Settings, by typing its address or scanning its QR code:
 
 - recordings;
 - the state and logs of the phone and the recorder, including how the app ran and crashed;
-- what you type or say in the server's pages: searches, questions to Ask AI, names you give people.
+- what you type or say in the server's pages, such as searches, questions to Ask AI and names you give people.
 
 Whether this data is encrypted depends on the server address: `https://` encrypts it, `http://` does not.
 
