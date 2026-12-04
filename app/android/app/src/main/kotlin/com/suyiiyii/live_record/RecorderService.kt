@@ -226,7 +226,8 @@ class RecorderService : Service() {
             uploader?.apply { server = prefs.getString("server", "")!!; token = prefs.getString("token", "")!!; haltedAt = 0 }  // a start tries a refused queue again
             prefs.edit().remove("haltedAt").apply()
         } else if (!prefs.getBoolean("active", false)) {  // restarted after a kill while only uploading, or nothing to do
-            uploadOnly(prefs, dir)
+            // a store build uploads only when the person starts it (上传's 立即上传, a stop): the pieces wait for that
+            if (BuildConfig.STORE) { background(); stopSelf() } else uploadOnly(prefs, dir)
             return START_STICKY
         }
         prefs.edit().putBoolean("active", true).putInt("pid", Process.myPid()).apply()

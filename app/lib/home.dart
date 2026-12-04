@@ -4,7 +4,6 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:record/record.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
@@ -186,8 +185,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (++ticks % 150 == 0) _slices();  // every 5 min: the server may have changed the lengths
       final s = await Recorder.status();
       if (!mounted) return;
-      // uploading does not wait for recording: pieces left over (a stop, a kill, a lost network) go now
-      if (s['running'] != true && s['uploading'] != true && (s['pending'] ?? 0) > 0 && settings?.token.isNotEmpty == true) {
+      // uploading does not wait for recording: pieces left over (a stop, a kill, a lost network) go now. Not in a store
+      // build: its data-sync service must be one the person starts (Play's foreground-service rules), 上传's 立即上传
+      if (!store && s['running'] != true && s['uploading'] != true && (s['pending'] ?? 0) > 0 && settings?.token.isNotEmpty == true) {
         await Recorder.upload();
       }
       if (mounted) {
@@ -285,9 +285,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             : const PlatformWebViewControllerCreationParams(),
         onPermissionRequest: (r) async {
           final own = sameOrigin(await c.currentUrl(), settings?.server ?? '');
-          final rec = AudioRecorder();
-          final ok = own && r.types.difference({WebViewPermissionResourceType.microphone}).isEmpty && await rec.hasPermission();
-          rec.dispose();
+          final ok = own && r.types.difference({WebViewPermissionResourceType.microphone}).isEmpty && mounted && await micPermission(context);
           ok ? r.grant() : r.deny();
         });
     c.setBackgroundColor(Colors.transparent);  // the scaffold shows through until the page paints (no white flash in dark mode)
@@ -342,7 +340,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       // '' not null on a timeout: Android's future is a Future<String>, so a null from catchError throws (and no tab loads)
       final base = await (webs[0] ??= _web(tab: 0)).getUserAgent().timeout(const Duration(seconds: 3)).catchError((_) => '');
       if (base != null && base.isNotEmpty) {
-        ua = '$base AllDayRecApp/${await Recorder.version()} (${defaultTargetPlatform == TargetPlatform.iOS ? 'ios' : 'android'})';
+        ua = '$base AllDayRecApp/${await Recorder.version()} (${defaultTargetPlatform == TargetPlatform.iOS ? 'ios' : 'android'})'
+            '${reportEmail.isEmpty ? '' : ' AllDayRecReport/${Uri.encodeComponent(reportEmail)}'}';  // web lib/app.ts reportOf
       }
     }
     for (var i = 0; i < webs.length; i++) {
@@ -463,7 +462,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   Future<void> _start() async {
     final l = AppLocalizations.of(context);
-    if (settings!.source == 'mic' && !await AudioRecorder().hasPermission()) return setState(() => note = l.noMicPermission);
+    if (settings!.source == 'mic' && !await micPermission(context)) return setState(() => note = l.noMicPermission);
     note = '';
     try {
       final s = settings!;

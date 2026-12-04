@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -13,6 +15,15 @@ if (ciSigningMode != null) {
     require(ciSigningMode in listOf("test", "release")) { "Unknown CI signing mode" }
 }
 
+// Distribution switches, all given as --dart-define (the Dart side reads the same ones; Flutter hands them to Gradle as
+// base64 in -Pdart-defines). None given: the GitHub APK as before.
+// - LR_STORE=true: an app-store build: no self-update, no REQUEST_INSTALL_PACKAGES or REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+//   (src/store/AndroidManifest.xml), leftovers uploaded only from 上传's button.
+// - LR_APPLICATION_ID=com.example.app: the package name in place of com.suyiiyii.live_record.
+val dartDefines = (findProperty("dart-defines") as String?).orEmpty().split(",").filter { it.isNotEmpty() }
+    .map { String(Base64.getDecoder().decode(it)) }.associate { it.substringBefore("=") to it.substringAfter("=") }
+val store = dartDefines["LR_STORE"] == "true"
+
 android {
     namespace = "com.suyiiyii.live_record"
     compileSdk = 37
@@ -25,8 +36,7 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.suyiiyii.live_record"
+        applicationId = dartDefines["LR_APPLICATION_ID"]?.takeIf { it.isNotBlank() } ?: "com.suyiiyii.live_record"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = 29
@@ -37,7 +47,15 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        buildConfigField("boolean", "STORE", "$store")
     }
+
+    buildFeatures {
+        buildConfig = true  // BuildConfig.STORE
+    }
+
+    // the store build's manifest takes the two permissions out: a build type's manifest outranks main's and the plugins'
+    if (store) sourceSets.configureEach { if (name in setOf("debug", "profile", "release")) manifest.srcFile("src/store/AndroidManifest.xml") }
 
     signingConfigs {
         // The installed app was first signed with another Mac's debug key; an update must carry the same key or it

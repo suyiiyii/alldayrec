@@ -1325,8 +1325,8 @@ abstract class AppLocalizations {
   /// No description provided for @keepRecordingsAndroid.
   ///
   /// In zh, this message translates to:
-  /// **'上传后存到 Android/data/com.suyiiyii.live_record/files/recordings/日期/'**
-  String get keepRecordingsAndroid;
+  /// **'上传后存到 Android/data/{dir}/files/recordings/日期/'**
+  String keepRecordingsAndroid(Object dir);
 
   /// No description provided for @pieceLength.
   ///
@@ -1657,6 +1657,12 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'当前版本 {version}。iPhone 版在 App Store 更新'**
   String iosUpdateHow(Object version);
+
+  /// No description provided for @storeUpdateHow.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前版本 {version}。这个版本在你安装它的应用商店更新'**
+  String storeUpdateHow(Object version);
 
   /// No description provided for @resume.
   ///
@@ -2438,6 +2444,12 @@ abstract class AppLocalizations {
   /// **'这台服务器可能按它的配置，把音频交给语音识别服务、把文字交给大模型服务处理。'**
   String get consentEngines;
 
+  /// No description provided for @consentBackground.
+  ///
+  /// In zh, this message translates to:
+  /// **'开始录音后会一直录：App 在后台、锁屏时也在录，直到你停止。'**
+  String get consentBackground;
+
   /// No description provided for @consentPeople.
   ///
   /// In zh, this message translates to:
@@ -2461,6 +2473,30 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'https://suyiiyii.github.io/alldayrec/reference/app-privacy.html'**
   String get privacyPolicyUrl;
+
+  /// No description provided for @micDisclosureTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'用麦克风持续录音'**
+  String get micDisclosureTitle;
+
+  /// No description provided for @micDisclosureBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'AllDayRec 会用这台手机的麦克风持续录音：开始后一直录，App 在后台、锁屏时也在录，直到你停止。录音只发到你自己填的服务器。\n\n接下来系统会询问麦克风权限。'**
+  String get micDisclosureBody;
+
+  /// No description provided for @micDisclosureGo.
+  ///
+  /// In zh, this message translates to:
+  /// **'继续'**
+  String get micDisclosureGo;
+
+  /// No description provided for @notNow.
+  ///
+  /// In zh, this message translates to:
+  /// **'暂不'**
+  String get notNow;
 }
 
 class _AppLocalizationsDelegate

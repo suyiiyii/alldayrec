@@ -173,6 +173,7 @@ object DeviceLog {
             "low_power" to pm.isPowerSaveMode,
             "thermal" to listOf("none", "light", "moderate", "severe", "critical", "emergency", "shutdown").getOrNull(pm.currentThermalStatus),
             "app_mb" to Debug.getPss() / 1024)  // proportional set size, as iOS's phys_footprint counts against the app
+            .let { if (BuildConfig.STORE) it + ("store_build" to true) else it }  // updated by its store: not behind /app.apk (Progress.vue)
             .also { permissions() }  // with each status: a change while the app runs
     }
 

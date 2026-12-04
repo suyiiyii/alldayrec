@@ -2,7 +2,8 @@
 // page when its build number is higher than this build's, downloaded by the system's DownloadManager (MainActivity
 // "download": it carries on with the app closed and resumes after a drop) and handed to the system installer. Checked at
 // start and, back in front, once a day, and at once from 我的 › 检查更新; iPhone builds come through the App Store (TestFlight
-// builds too: the TestFlight app tells its testers itself, and an App Store build may not name it, guideline 2.2).
+// builds too: the TestFlight app tells its testers itself, and an App Store build may not name it, guideline 2.2), and
+// so does an Android app-store build (settings.dart store): stores allow no other updates.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
@@ -58,7 +59,7 @@ class UpdateBannerState extends State<UpdateBanner> with WidgetsBindingObserver 
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (Platform.isAndroid) _check();
+    if (Platform.isAndroid && !store) _check();
   }
 
   @override
@@ -72,7 +73,7 @@ class UpdateBannerState extends State<UpdateBanner> with WidgetsBindingObserver 
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) return watch?.cancel();
     if (offer != null) _watch();
-    if (Platform.isAndroid && DateTime.now().difference(checked).inHours >= 24) _check();
+    if (Platform.isAndroid && !store && DateTime.now().difference(checked).inHours >= 24) _check();
   }
 
   /// The offer from the server's answer, its closing ignored when asked for [now]. What it found is for 我的 › 检查更新
@@ -110,10 +111,10 @@ class UpdateBannerState extends State<UpdateBanner> with WidgetsBindingObserver 
   /// banner too and downloads from here as from there.
   Future<void> checkNow(String version) async {
     final l = AppLocalizations.of(context);
-    if (!Platform.isAndroid) {
+    if (!Platform.isAndroid || store) {
       return showDialog(context: context, builder: (c) => AlertDialog(
             title: Text(l.checkUpdate),
-            content: Text(l.iosUpdateHow(version)),
+            content: Text(store ? l.storeUpdateHow(version) : l.iosUpdateHow(version)),
             actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text(l.ok))],
           ));
     }

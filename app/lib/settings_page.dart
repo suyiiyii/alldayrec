@@ -76,7 +76,7 @@ class _SettingsPageState extends State<SettingsPage> {
         child: Column(children: [
           SwitchListTile(
             title: Text(l.keepRecordings),
-            subtitle: Text(Platform.isIOS ? l.keepRecordingsIos : l.keepRecordingsAndroid),
+            subtitle: Text(Platform.isIOS ? l.keepRecordingsIos : l.keepRecordingsAndroid(applicationId)),
             value: archive,
             onChanged: (v) => setState(() => archive = v),
           ),

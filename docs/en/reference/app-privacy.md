@@ -5,13 +5,15 @@ description: "Privacy policy of the AllDayRec phone app: the developer collects 
 
 # App privacy policy
 
-Effective: 2026-11-30
+Effective: 2026-12-05
 
 This page covers the AllDayRec phone app. For what the server does with your data, see [Privacy: where your data goes](../explanation/privacy.md).
 
 ## The developer collects no data
 
-Apart from the privacy policy and documentation links you open yourself (hosted on GitHub Pages / GitHub), the app connects to no server of the developer's. It has no accounts, ads, analytics or tracking. The developer receives none of your recordings, transcripts, device information or usage.
+Apart from the privacy policy and documentation links you open yourself (hosted on GitHub Pages / GitHub), the app connects to no server of the developer's. It has no accounts or ads, and does no analytics or tracking of its own. The developer receives none of your recordings, transcripts, device information or usage.
+
+One exception is scanning on Android: the Google ML Kit component that reads the sign-in QR code sends diagnostic data (device and app information, an installation ID, performance metrics, error codes and the like) to Google over an encrypted connection, for diagnostics and usage analytics; see Google's [ML Kit data disclosure](https://developers.google.com/ml-kit/android-data-disclosure). The iPhone app does not use it.
 
 ## Data goes only to your server
 
@@ -32,10 +34,10 @@ Deleting the app deletes all of the above.
 
 ## Permissions
 
-- Microphone: to record with the phone.
+- Microphone: to record with the phone. Once started, it keeps recording, also while the app is in the background or the screen is locked, until you stop it.
 - Bluetooth: to connect to the recorder and fetch what it recorded.
 - Local network: to reach a server on your local network, and to join the recorder's hotspot and fetch audio faster.
-- Camera: to scan the QR code that signs you in.
+- Camera: to scan the QR code that signs you in. On Android, Google ML Kit reads the code on the phone; see above.
 
 ## People around you
 

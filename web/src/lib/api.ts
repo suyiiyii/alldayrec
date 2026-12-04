@@ -216,6 +216,7 @@ export interface RecorderStatus {
   // its phone (App 1.4.6 on): the build (1.4.6+21), system, model identifier; its battery, power saving and heat
   // (the system slows or ends apps then), the app's memory; this recorder's pieces waiting to go up and how uploads go
   app?: string;
+  store_build?: boolean; // an app-store build (App LR_STORE): its store updates it, not /app.apk
   os?: string;
   phone?: string;
   phone_battery?: number | null;
