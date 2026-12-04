@@ -210,7 +210,7 @@ const CLIENTS: { name: string; where: string; text: (tok: string) => string }[] 
       json({ type: "streamableHttp", url: mcp.value, headers: { Authorization: `Bearer ${tok}` } }),
   },
 ];
-// 引导语: one message to paste to any AI; shown with the token hidden, copied with the real one
+// 引导语: one message to paste to any AI, shown and copied with the real token, so it can also be selected by hand
 const guide = (tok: string) => aiGuide(lang(), address.value || here, tok);
 const guideCopied = ref(false),
   guideError = ref(false);
@@ -365,7 +365,7 @@ async function copy(c: (typeof CLIENTS)[number]) {
       <section class="guide" aria-labelledby="guide-title">
         <h2 id="guide-title">{{ t("connect.guideTitle") }}</h2>
         <p class="muted">{{ t("connect.guideHow") }}</p>
-        <pre>{{ guide(shown || guideError ? token : "••••••••••••") }}</pre>
+        <pre>{{ guide(token) }}</pre>
         <div class="bar">
           <button class="btn btn-primary" @click="copyGuide">
             {{ guideCopied ? t("connect.copied") : t("connect.guideCopy") }}
