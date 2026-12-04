@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -19,7 +21,7 @@ if (ciSigningMode != null) {
 //   (src/store/AndroidManifest.xml), leftovers uploaded only from 上传's button.
 // - LR_APPLICATION_ID=com.example.app: the package name in place of com.suyiiyii.live_record.
 val dartDefines = (findProperty("dart-defines") as String?).orEmpty().split(",").filter { it.isNotEmpty() }
-    .map { String(java.util.Base64.getDecoder().decode(it)) }.associate { it.substringBefore("=") to it.substringAfter("=") }
+    .map { String(Base64.getDecoder().decode(it)) }.associate { it.substringBefore("=") to it.substringAfter("=") }
 val store = dartDefines["LR_STORE"] == "true"
 
 android {
