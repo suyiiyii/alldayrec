@@ -18,10 +18,15 @@ export const reportOf = (ua: string): string | null => {
   }
 };
 export const reportTo = reportOf(navigator.userAgent);
-// the report as a mail in the phone's own mail app (the app opens mailto: links outside it): nothing is sent from here.
-// shortcut: the body is cut to 1500 characters, as some mail apps drop longer mailto: links; a form on a site would take all
+// the report as a mail in the phone's own mail app (the app opens mailto: links outside it): nothing is sent from here
 export const reportMail = (to: string, subject: string, body: string) =>
-  `mailto:${to}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body.slice(0, 1500))}`;
+  `mailto:${to}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+// the answer in it, cut by code point (an emoji is never split: encodeURIComponent throws on half of one).
+// shortcut: 500 characters keep the link short enough for mail apps; a form on a site would take the whole answer
+export const clipAnswer = (a: string) => {
+  const c = Array.from(a);
+  return c.length > 500 ? c.slice(0, 500).join("") + "…" : a;
+};
 
 // The app's own pages, opened from a page in it through its WebViews' AllDayRec channel (home.dart: the same apps that
 // add AllDayRecApp to the user agent). add-recorder: 添加录音设备; record: this phone's microphone starts, its panel opens

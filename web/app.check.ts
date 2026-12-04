@@ -1,6 +1,6 @@
 // node --experimental-strip-types app.check.ts: platformOf and stage (src/lib/app.ts)
 import assert from "node:assert/strict";
-import { platformOf, reportMail, reportOf, stage } from "./src/lib/app.ts";
+import { clipAnswer, platformOf, reportMail, reportOf, stage } from "./src/lib/app.ts";
 
 const android =
   "Mozilla/5.0 (Linux; Android 14; K; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/130.0 Mobile Safari/537.36";
@@ -28,7 +28,12 @@ assert.equal(
   reportMail("abuse@example.com", "Report", "Q & A?"),
   "mailto:abuse@example.com?subject=Report&body=Q%20%26%20A%3F",
 );
-assert.equal(reportMail("a@example.com", "s", "x".repeat(5000)).length, "mailto:a@example.com?subject=s&body=".length + 1500);
+assert.equal(clipAnswer("短回答"), "短回答");
+assert.equal(clipAnswer("x".repeat(501)), "x".repeat(500) + "…");
+const emoji = "a" + "😀".repeat(600); // the 500th code point is an emoji, its halves either side of a UTF-16 cut
+assert.equal(clipAnswer(emoji), "a" + "😀".repeat(499) + "…");
+assert.doesNotThrow(() => reportMail("a@example.com", "s", `Q\n\n${clipAnswer(emoji)}\n\nWhy:`));
+assert.ok(decodeURIComponent(reportMail("a@example.com", "s", `Q ${clipAnswer(emoji)} Why:`)).endsWith("… Why:"));
 
 // (talked, recorders, in the app)
 assert.equal(stage(false, 0, false), "connect"); // a browser, nothing sent yet: install the app, scan

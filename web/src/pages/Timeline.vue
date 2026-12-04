@@ -14,7 +14,7 @@ import SoundBar from "../components/SoundBar.vue";
 import Skeleton from "../components/Skeleton.vue";
 import VoiceCheck from "../components/VoiceCheck.vue";
 import { t } from "../i18n";
-import { reportMail, reportTo } from "../lib/app";
+import { clipAnswer, reportMail, reportTo } from "../lib/app";
 import {
   errorTitle,
   get,
@@ -564,7 +564,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
             reportMail(
               reportTo,
               t('timeline.reportSubject'),
-              t('timeline.reportBody', { q: question, a: reply.answer }),
+              t('timeline.reportBody', { q: question, a: clipAnswer(reply.answer) }),
             )
           "
           >{{ t("timeline.report") }}</a
