@@ -43,6 +43,8 @@
 	<string>录音并上传到 AllDayRec 服务端转写</string>
 	<key>NSCameraUsageDescription</key>
 	<string>扫码登录需要使用摄像头</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>从相册选择登录二维码图片</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
