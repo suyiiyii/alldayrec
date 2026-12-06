@@ -1358,6 +1358,18 @@ abstract class AppLocalizations {
   /// **'不是登录二维码，请在网页的「连接手机」里扫'**
   String get notSignInQr;
 
+  /// No description provided for @pickFromAlbum.
+  ///
+  /// In zh, this message translates to:
+  /// **'从相册选择'**
+  String get pickFromAlbum;
+
+  /// No description provided for @noQrInPhoto.
+  ///
+  /// In zh, this message translates to:
+  /// **'图片里没找到二维码'**
+  String get noQrInPhoto;
+
   /// No description provided for @onBattery.
   ///
   /// In zh, this message translates to:
