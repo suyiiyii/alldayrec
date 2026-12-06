@@ -758,6 +758,12 @@ class AppLocalizationsEn extends AppLocalizations {
       'Not a sign-in QR code: scan the one under “Connect phone” on the web page';
 
   @override
+  String get pickFromAlbum => 'From album';
+
+  @override
+  String get noQrInPhoto => 'No QR code found in this image';
+
+  @override
   String get onBattery => 'On battery';
 
   @override

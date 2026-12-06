@@ -737,6 +737,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get notSignInQr => '不是登录二维码，请在网页的「连接手机」里扫';
 
   @override
+  String get pickFromAlbum => '从相册选择';
+
+  @override
+  String get noQrInPhoto => '图片里没找到二维码';
+
+  @override
   String get onBattery => '用电池';
 
   @override
