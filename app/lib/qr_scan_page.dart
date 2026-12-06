@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:image_picker_android/image_picker_android.dart';
 import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
@@ -44,40 +47,56 @@ class QrScanPage extends StatefulWidget {
 class _QrScanPageState extends State<QrScanPage> {
   final controller = MobileScannerController();
   String? lastRaw;
+  bool _done = false;  // popped already: the camera and the album path must not pop twice
 
   void _onDetect(BarcodeCapture capture) {
-    if (!mounted) return;  // a stray detection after the page is already popping
+    if (!mounted || _done) return;  // a stray detection after the page is already popping
     final raw = capture.barcodes.isEmpty ? null : capture.barcodes.first.rawValue;
     if (raw == null || raw == lastRaw) return;
     lastRaw = raw;
     final r = parseSignInQr(raw);
     if (r == null) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(AppLocalizations.of(context).notSignInQr), behavior: SnackBarBehavior.floating));
+      _hint(AppLocalizations.of(context).notSignInQr);
       return;
     }
+    _done = true;
     Navigator.pop(context, r);
   }
 
+  void _hint(String text) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text), behavior: SnackBarBehavior.floating));
+
   Future<void> _pickPhoto() async {
+    if (_done) return;
     final picker = ImagePickerPlatform.instance;
     if (picker is ImagePickerAndroid) picker.useAndroidPhotoPicker = true;  // below Android 16 too: no storage permission
     // requestFullMetadata false: iOS's PHPicker then needs no photo library permission
-    final file = await ImagePicker().pickImage(source: ImageSource.gallery, requestFullMetadata: false);
-    if (file == null || !mounted) return;  // cancelled, or the camera already signed in meanwhile
+    final XFile? file;
+    try {
+      file = await ImagePicker().pickImage(source: ImageSource.gallery, requestFullMetadata: false);
+    } on PlatformException catch (e) {
+      if (e.code == 'multiple_request' || e.code == 'already_active') return;  // a second tap while the picker is up
+      if (mounted && !_done) _hint(AppLocalizations.of(context).noQrInPhoto);  // e.g. an iCloud photo that failed to download
+      return;
+    }
+    if (file == null) return;  // cancelled
     BarcodeCapture? capture;
     try {
       capture = await controller.analyzeImage(file.path, formats: const [BarcodeFormat.qrCode]);
     } on MobileScannerBarcodeException {  // not a readable image
+    } finally {
+      try {
+        await File(file.path).delete();  // image_picker's copy; a sign-in QR in it carries the token
+      } on FileSystemException {
+        // best effort: it sits in the app's temp directory anyway
+      }
     }
-    if (!mounted) return;
+    if (!mounted || _done) return;  // the camera signed in meanwhile
     final result = photoQrResult(
         capture?.barcodes.map((b) => b.rawValue).whereType<String>() ?? const [], AppLocalizations.of(context));
-    if (result.signIn != null) {
-      Navigator.pop(context, result.signIn);
-      return;
-    }
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(result.hint!), behavior: SnackBarBehavior.floating));
+    if (result.signIn == null) return _hint(result.hint!);
+    _done = true;
+    Navigator.pop(context, result.signIn);
   }
 
   @override
