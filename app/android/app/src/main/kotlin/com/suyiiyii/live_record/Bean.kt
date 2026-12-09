@@ -417,8 +417,8 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     /** Files deleted here, or taken as had though the bean gives none of them (unreadable()): kept in the state file, out
      *  of the listing if the bean lists them again (iOS 12-09: one deleted, listed again 2 h on, its header answered and
      *  never a unit: the backlog held at 0 KB on it for 7 h, the fast transfer and unbinding too); those listed (`ghosts`)
-     *  are deleted once more an app run (prune()). Each with its listed ms: one listed longer is a new file of that id
-     *  (list()). A file of its own (`goneFile`), so an older build reading the state file keeps its records. */
+     *  are deleted once more an app run (prune()). Each with its listed ms: one listed at another length is a new file of
+     *  that id (list()). A file of its own (`goneFile`), so an older build reading the state file keeps its records. */
     private val gone = mutableMapOf<Long, Long>()
     private val goneFile = File(stateFile.path.removeSuffix(".json") + ".gone.json")
     private val ghosts = sortedSetOf<Long>()
@@ -921,9 +921,10 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             if (all.size == n) break
         }
         needList = false; listedAt = io.now()
-        // listed longer than when it went: the bean's clock gave a new file that id (a reset clock), read as any other
-        for ((id, ms) in all) gone[id]?.takeIf { ms > it }?.let { was ->
-            io.log("bean_reuse", "文件 $id 删过（当时 ${was / 1000} s），现在列出 ${ms / 1000} s，更长：当新文件照常读", "warn",
+        // listed at another length than when it went: the bean's clock gave a new file that id (a reset clock), read as any
+        // other; one that holds no unit goes by the server's coverage after TRIES reads (unreadable())
+        for ((id, ms) in all) gone[id]?.takeIf { ms != it }?.let { was ->
+            io.log("bean_reuse", "文件 $id 删过（当时 ${was / 1000} s），现在列出 ${ms / 1000} s，长度不同：当新文件照常读", "warn",
                 mapOf("file" to id, "was_ms" to was, "ms" to ms))
             gone.remove(id); saveGone()
         }
