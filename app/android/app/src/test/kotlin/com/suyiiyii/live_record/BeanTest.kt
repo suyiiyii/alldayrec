@@ -2269,20 +2269,24 @@ class BeanTest {
         assertTrue(bean.logs.any { "补传文件 $g 连着 3 次没读出单元" in it.second })
     }
 
-    /** An id deleted here listed longer than it was: the bean's clock gave a new file that id; read as any other, not deleted. */
-    @Test fun goneIdListedLongerIsRead() {
-        val dir = Files.createTempDirectory("bean").toFile()
-        val bean = FakeBean(wt0); val a = wt0 / 1000 - 600; val n = 6000L
-        File(dir, "state.gone.json").writeText("[[$a,60000]]")
-        bean.listed[a] = n * 20
-        bean.onTransfer = { file, from, _ -> bean.header(file, n * Bean.UNIT); bean.units(file, (from until n).toList(), last = n - 1, ms = 1); bean.complete(file) }
-        val sync = wifiSync(bean, dir)
-        repeat(20) { bean.script += {} }
-        runCatching { sync.session(wt0 - 3_600_000, "") }
-        assertEquals("read", listOf(Triple(a, 0L, false)), bean.transfers)
-        assertEquals("not deleted: its pieces not up yet", emptyList<Long>(), bean.deleted)
-        assertEquals("all of it here", null, sync.gap(sync.files[a]!!))
-        assertTrue(bean.logs.any { it.first == "bean_reuse" && "当时 60 s" in it.second && "现在列出 120 s" in it.second })
+    /** An id deleted here listed longer or shorter than it was, none of it on the server: the bean's clock gave a new file
+     *  that id; read as any other, not deleted. */
+    @Test fun goneIdListedAtAnotherLengthIsRead() {
+        for (n in listOf(6000L, 1500L)) {
+            val dir = Files.createTempDirectory("bean").toFile()
+            val bean = FakeBean(wt0); val a = wt0 / 1000 - 600
+            File(dir, "state.gone.json").writeText("[[$a,60000]]")
+            bean.listed[a] = n * 20
+            bean.cover = { _, _ -> (wt0 - 3_600_000) to emptyList() }
+            bean.onTransfer = { file, from, _ -> bean.header(file, n * Bean.UNIT); bean.units(file, (from until n).toList(), last = n - 1, ms = 1); bean.complete(file) }
+            val sync = wifiSync(bean, dir)
+            repeat(20) { bean.script += {} }
+            runCatching { sync.session(wt0 - 3_600_000, "") }
+            assertEquals("$n: read", listOf(Triple(a, 0L, false)), bean.transfers)
+            assertEquals("$n: not deleted, its pieces not up yet", emptyList<Long>(), bean.deleted)
+            assertEquals("$n: all of it here", null, sync.gap(sync.files[a]!!))
+            assertTrue("$n", bean.logs.any { it.first == "bean_reuse" && "当时 60 s" in it.second && "现在列出 ${n / 50} s" in it.second })
+        }
     }
 
     /** A fast transfer's code 4s (the bean busy over Wi-Fi) are not the next BLE read's: 19 of its own there and then
