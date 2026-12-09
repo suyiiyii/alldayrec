@@ -1447,7 +1447,8 @@ class AppLocalizationsEn extends AppLocalizations {
   String get beanHeldRecording => 'fetched once the bean stops';
 
   @override
-  String get beanStuck => 'the bean would not give it; tried again tomorrow';
+  String get beanStuck =>
+      'a file on the bean cannot be read; tried again tomorrow';
 
   @override
   String beanEta(Object time) {
