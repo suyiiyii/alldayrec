@@ -2429,7 +2429,7 @@ abstract class AppLocalizations {
   /// No description provided for @beanStuck.
   ///
   /// In zh, this message translates to:
-  /// **'豆子上有文件读不出来，明天再试'**
+  /// **'有文件读不出来，明天再试'**
   String get beanStuck;
 
   /// No description provided for @beanEta.

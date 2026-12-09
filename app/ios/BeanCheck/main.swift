@@ -1035,16 +1035,19 @@ do {
   check(bean.deleted, [a, a, a], "deleted once more in the new run")
 }
 
-/// A closed file the bean gives no unit of (its header, then none in 30 s; or code 4 on and on), never deleted here: after
-/// `tries` such reads the server's spans say. Here they lack 1.4 s of it (the server's own gap, under marginUnits): had,
-/// deleted once, not read again, the next file read; lacking all of it: a day's wait, the summary 读不出来 (stuck), the
-/// next file read, and the day after it is asked for again.
-for (server, how) in [(true, "silent"), (false, "silent"), (false, "busy")] {
+/// A closed file the bean gives no unit of (its header, then none in 30 s; or code 4 on and on: 20 a read, then a new
+/// connection), never deleted here: after `tries` such reads the server's spans say. They lack 1.4 s of it (the server's
+/// own gap, within marginUnits): had, deleted once, not read again, the next file read. They lack 5 s, 10 s, all of it, or
+/// no coverage came: a day's wait, the summary 读不出来 (stuck), nothing deleted, the next file read, and the day after it
+/// is asked for again.
+for (gap, how, had) in [(Int64(1400), "silent", true), (5000, "silent", false), (10000, "silent", false), (-1, "silent", false),
+                        (-2, "silent", false), (1400, "busy", true), (-1, "busy", false)] {
   let dir = tmp()
   let bean = FakeBean(t0)
   let n: Int64 = 3000, g = (t0 - 900_000) / 1000, b = (t0 - 600_000) / 1000
   bean.list(g, n * 20); bean.list(b, n * 20)
-  bean.cover = { _, _ in (t0 - 3_600_000, server ? [(g * 1000, g * 1000 + 30_000), (g * 1000 + 31_400, g * 1000 + n * 20 + 60_000)] : []) }
+  // gap: ms the server lacks after the file's first 30 s; -1: none of it; -2: no coverage at all (offline)
+  bean.cover = { _, _ in gap == -2 ? nil : (t0 - 3_600_000, gap < 0 ? [] : [(g * 1000, g * 1000 + 30_000), (g * 1000 + 30_000 + gap, g * 1000 + n * 20 + 60_000)]) }
   bean.onTransfer = { file, from, _ in
     if file == b { bean.header(file, n * Int64(Bean.unit)); bean.units(file, Array(from..<n), last: n - 1, ms: 1); bean.complete(file) }
     else if how == "busy" { bean.header(file, 0, code: 4) } else { bean.header(file, n * Int64(Bean.unit)) }
@@ -1053,18 +1056,75 @@ for (server, how) in [(true, "silent"), (false, "silent"), (false, "busy")] {
   bean.confirmed = { sync.deletable }
   var said: [String: Any] = [:]
   for _ in 0..<6 { bean.script = Array(repeating: {}, count: 100) + [{ said = sync.sync }]; _ = try? sync.session(since: t0 - 3_600_000, steps: "") }
-  let what = "\(server) \(how)"
+  let what = "\(gap) \(how)", s = gap < 0 ? 60 : gap / 1000
   check(bean.transfers.filter { $0[0] == g }.count, how == "busy" ? 60 : BeanSync.tries, what)
   check(bean.transfers.last?[0], b, "\(what): the next file read after it")
-  check(bean.deleted, server ? [g] : [], "\(what): b's pieces still queued here")
-  check(bean.logs.contains { $0.1.contains("补传文件 \(g) 连着 3 次没读出单元，" + (server ? "服务端都有（只缺 1 s）" : "服务端还缺 60 s：豆子上这个文件读不出来")) }, true, what)
-  check(said["phase"] as? String, server ? "synced" : "stuck", what)
-  check(said["stuck_s"] as? Int64, server ? 0 : 60, what)
+  check(bean.deleted, had ? [g] : [], "\(what): b's pieces still queued here")
+  check(bean.logs.contains { $0.1.contains("补传文件 \(g) 连着 3 次没读出单元，" + (had ? "服务端都有（只缺 1 s）" : "服务端还缺 \(s) s：豆子上这个文件读不出来")) }, true, what)
+  check(said["phase"] as? String, had ? "synced" : "stuck", what)
+  check((said["stuck_s"] as? Int64 ?? -1) > 0, !had, what)
   let asked = bean.transfers.count
   bean.t += 86_400_000
   bean.script = Array(repeating: {}, count: 5)
   _ = try? sync.session(since: t0 - 3_600_000, steps: "")
-  check(bean.transfers.count > asked, !server, "\(what): asked again the next day only while the server lacks it")
+  check(bean.transfers.count > asked, !had, "\(what): asked again the next day only while the server lacks it")
+}
+
+/// The empty reads are kept in the state file: killed after two, the third after the relaunch gives the file its day's wait.
+do {
+  let dir = tmp(), state = dir.appendingPathComponent("state.json"), chunks = dir.appendingPathComponent("chunks")
+  let bean = FakeBean(t0)
+  let g = (t0 - 900_000) / 1000
+  bean.list(g, 60_000)
+  bean.onTransfer = { file, _, _ in bean.header(file, 3000 * Int64(Bean.unit)) }
+  var sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: chunks, io: bean)
+  for _ in 0..<2 { bean.script = Array(repeating: {}, count: 40); _ = try? sync.session(since: t0 - 3_600_000, steps: "") }
+  check(bean.transfers.count, 2)
+  sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: chunks, io: bean)
+  for _ in 0..<3 { bean.script = Array(repeating: {}, count: 40); _ = try? sync.session(since: t0 - 3_600_000, steps: "") }
+  check(bean.transfers.count, 3, "the third read the last before the wait")
+  check(bean.logs.contains { $0.1.contains("补传文件 \(g) 连着 3 次没读出单元") }, true)
+}
+
+/// An id deleted here listed longer than it was: the bean's clock gave a new file that id; read as any other, not deleted.
+do {
+  let dir = tmp(), state = dir.appendingPathComponent("state.json")
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000, n: Int64 = 6000
+  try "[[\(a),60000]]".write(to: dir.appendingPathComponent("state.gone.json"), atomically: true, encoding: .utf8)
+  bean.list(a, n * 20)
+  bean.onTransfer = { file, from, _ in bean.header(file, n * Int64(Bean.unit)); bean.units(file, Array(from..<n), last: n - 1, ms: 1); bean.complete(file) }
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: dir.appendingPathComponent("chunks"), io: bean)
+  bean.confirmed = { sync.deletable }
+  bean.script = Array(repeating: {}, count: 20)
+  _ = try? sync.session(since: t0 - 3_600_000, steps: "")
+  check(bean.transfers, [[a, 0, 0]], "read")
+  check(bean.deleted, [], "not deleted: its pieces not up yet")
+  check(sync.files[a].map { sync.gap($0) == nil } ?? false, true, "all of it here")
+  check(bean.logs.contains { $0.0 == "bean_reuse" && $0.1.contains("当时 60 s") && $0.1.contains("现在列出 120 s") }, true)
+}
+
+/// A fast transfer's code 4s (the bean busy over Wi-Fi) are not the next BLE read's: 19 of its own there and then the
+/// file, in the same connection (no new one for 20).
+do {
+  let dir = tmp()
+  let bean = FakeBean(t0)
+  let g = (t0 - 600_000) / 1000, n: Int64 = 3000
+  bean.list(g, n * 20); bean.wifiAsk = true
+  var ble = 0
+  bean.onTransfer = { file, from, _ in
+    if bean.onWifi { bean.header(file, 0, code: 4); return }
+    ble += 1
+    if ble < 20 { bean.header(file, 0, code: 4) } else { bean.header(file, n * Int64(Bean.unit)); bean.units(file, Array(from..<n), last: n - 1, ms: 1); bean.complete(file) }
+  }
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  bean.script = Array(repeating: {}, count: 200)
+  let wifi = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(wifi.description.contains("一直忙"), true, wifi.description)
+  bean.script = Array(repeating: {}, count: 100)
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(ble, 20)
+  check(sync.files[g].map { sync.gap($0) == nil } ?? false, true, "read whole after its own 19")
 }
 
 /// BLE gone before the bean answered 1A/02 after a fast transfer (#262 reviews P3-2, P3-3): the next session sends it

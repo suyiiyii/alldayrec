@@ -43,7 +43,7 @@
     <string name="notice_catching_up">Catching up</string>
     <string name="notice_bean_held_live">the live page is open; fetched once it closes</string>
     <string name="notice_bean_held_recording">fetched once the bean stops</string>
-    <string name="notice_bean_stuck">a file on the bean cannot be read; tried again tomorrow</string>
+    <string name="notice_bean_stuck">a file cannot be read; tried again tomorrow</string>
     <string name="notice_bean_eta">about %1$s to fetch</string>
     <string name="notice_minutes">%1$d min</string>
     <string name="notice_hours_minutes">%1$d h %2$d min</string>

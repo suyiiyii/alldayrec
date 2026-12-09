@@ -390,7 +390,7 @@
   "beanBehind": "{time} still only on the bean",
   "beanHeldLive": "the live page is open; fetched once it closes",
   "beanHeldRecording": "fetched once the bean stops",
-  "beanStuck": "a file on the bean cannot be read; tried again tomorrow",
+  "beanStuck": "a file cannot be read; tried again tomorrow",
   "beanEta": "about {time} to fetch",
   "consentTitle": "Before you start",
   "consentServer": "Recordings and the app's logs go only to the server you set up.",
