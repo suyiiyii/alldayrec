@@ -459,7 +459,7 @@ final class BeanSync {
   /// Files deleted here, or taken as had though the bean gives none of them (unreadable()): kept in the state file, out of
   /// the listing if the bean lists them again (12-09: one deleted, listed again 2 h on, its header answered and never a
   /// unit: the backlog held at 0 KB on it for 7 h, the fast transfer and unbinding too); those listed (`ghosts`) are
-  /// deleted once more an app run (prune()). Each with its listed ms: one listed longer is a new file of that id (list()).
+  /// deleted once more an app run (prune()). Each with its listed ms: one listed at another length is a new file of that id (list()).
   /// A file of its own (`goneFile`), so an older build reading the state file keeps its records
   private var gone: [Int64: Int64] = [:], ghosts: Set<Int64> = []
   private let goneFile: URL
@@ -518,8 +518,11 @@ final class BeanSync {
   init(tag: String, stateFile: URL, chunks: URL, io: BeanIo) {
     self.tag = tag; self.stateFile = stateFile; self.chunks = chunks; self.io = io
     goneFile = stateFile.deletingPathExtension().appendingPathExtension("gone.json")
-    if let g = (try? JSONSerialization.jsonObject(with: Data(contentsOf: goneFile))) as? [[NSNumber]] {
-      for e in g where e.count == 2 { gone[e[0].int64Value] = e[1].int64Value }
+    if FileManager.default.fileExists(atPath: goneFile.path) {
+      do {
+        guard let g = try JSONSerialization.jsonObject(with: Data(contentsOf: goneFile)) as? [[NSNumber]] else { throw Bean.Fail("not a list") }
+        for e in g where e.count == 2 { gone[e[0].int64Value] = e[1].int64Value }
+      } catch { log("bean_state", "手机上删过的录音豆文件记录读不了（\(error)），从头记", "warn") }
     }
     // the report's 6 (11-19 23:53): killed with a hotspot on, the app never closed it; killed in a fast transfer, the bean
     // was started on the next connection. Now 1A/02 first, and that start held as on the app's own reconnect (Q4)
@@ -973,9 +976,10 @@ final class BeanSync {
       if all.count == n { break }
     }
     needList = false; listedAt = io.now()
-    // listed longer than when it went: the bean's clock gave a new file that id (a reset clock), read as any other
-    for id in order where gone[id].map({ all[id]! > $0 }) == true {
-      log("bean_reuse", "文件 \(id) 删过（当时 \(gone[id]! / 1000) s），现在列出 \(all[id]! / 1000) s，更长：当新文件照常读", "warn",
+    // listed at another length than when it went: the bean's clock gave a new file that id (a reset clock), read as any
+    // other; one that holds no unit goes by the server's coverage after `tries` reads (unreadable())
+    for id in order where gone[id].map({ all[id]! != $0 }) == true {
+      log("bean_reuse", "文件 \(id) 删过（当时 \(gone[id]! / 1000) s），现在列出 \(all[id]! / 1000) s，长度不同：当新文件照常读", "warn",
           ["file": id, "was_ms": gone[id]!, "ms": all[id]!])
       gone[id] = nil; saveGone()
     }

@@ -1086,22 +1086,32 @@ do {
   check(bean.logs.contains { $0.1.contains("补传文件 \(g) 连着 3 次没读出单元") }, true)
 }
 
-/// An id deleted here listed longer than it was: the bean's clock gave a new file that id; read as any other, not deleted.
-do {
+/// An id deleted here listed longer or shorter than it was, none of it on the server: the bean's clock gave a new file
+/// that id; read as any other, not deleted.
+for n: Int64 in [6000, 1500] {
   let dir = tmp(), state = dir.appendingPathComponent("state.json")
   let bean = FakeBean(t0)
-  let a = (t0 - 600_000) / 1000, n: Int64 = 6000
+  let a = (t0 - 600_000) / 1000
   try "[[\(a),60000]]".write(to: dir.appendingPathComponent("state.gone.json"), atomically: true, encoding: .utf8)
   bean.list(a, n * 20)
+  bean.cover = { _, _ in (t0 - 3_600_000, []) }
   bean.onTransfer = { file, from, _ in bean.header(file, n * Int64(Bean.unit)); bean.units(file, Array(from..<n), last: n - 1, ms: 1); bean.complete(file) }
   let sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: dir.appendingPathComponent("chunks"), io: bean)
   bean.confirmed = { sync.deletable }
   bean.script = Array(repeating: {}, count: 20)
   _ = try? sync.session(since: t0 - 3_600_000, steps: "")
-  check(bean.transfers, [[a, 0, 0]], "read")
-  check(bean.deleted, [], "not deleted: its pieces not up yet")
-  check(sync.files[a].map { sync.gap($0) == nil } ?? false, true, "all of it here")
-  check(bean.logs.contains { $0.0 == "bean_reuse" && $0.1.contains("当时 60 s") && $0.1.contains("现在列出 120 s") }, true)
+  check(bean.transfers, [[a, 0, 0]], "\(n): read")
+  check(bean.deleted, [], "\(n): not deleted, its pieces not up yet")
+  check(sync.files[a].map { sync.gap($0) == nil } ?? false, true, "\(n): all of it here")
+  check(bean.logs.contains { $0.0 == "bean_reuse" && $0.1.contains("当时 60 s") && $0.1.contains("现在列出 \(n / 50) s") }, true, "\(n)")
+}
+
+/// A gone file that cannot be read: said, and started anew (as Android).
+do {
+  let dir = tmp(), bean = FakeBean(t0)
+  try "{".write(to: dir.appendingPathComponent("state.gone.json"), atomically: true, encoding: .utf8)
+  _ = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  check(bean.logs.contains { $0.0 == "bean_state" && $0.1.contains("删过的录音豆文件记录读不了") }, true)
 }
 
 /// A fast transfer's code 4s (the bean busy over Wi-Fi) are not the next BLE read's: 19 of its own there and then the
