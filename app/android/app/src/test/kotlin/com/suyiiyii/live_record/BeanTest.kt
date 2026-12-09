@@ -2187,6 +2187,126 @@ class BeanTest {
         }
     }
 
+    /** A file deleted here that the bean lists again (iOS 12-09: its header answered, never a unit; the backlog held at
+     *  0 KB on it for 7 h, the fast transfer and unbinding with it): not read, not counted, deleted once more an app run;
+     *  bean_list says it. */
+    @Test fun deletedListedAgainIsNotRead() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = FakeBean(wt0); val a = wt0 / 1000 - 600
+        File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":3000,"h":[[0,3000]]}}""")
+        bean.listed[a] = 60_000
+        bean.onTransfer = { file, _, _ -> bean.header(file, 3000L * Bean.UNIT) }  // a header, never a unit
+        var sync = wifiSync(bean, dir)
+        fun run(steps: Int = 40) { repeat(steps) { bean.script += {} }; assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") } }
+        run(10)
+        assertEquals("whole on the server: deleted", listOf(a), bean.deleted)
+        var said = emptyMap<String, Any?>()
+        repeat(2) {
+            bean.listed[a] = 60_000  // listed again, the bean confirming each delete
+            run(); bean.script += { said = sync.sync }; runCatching { sync.session(wt0 - 3_600_000, "") }
+        }
+        assertEquals("never read", 0, bean.transfers.size)
+        assertEquals("deleted once more, once a run", listOf(a, a), bean.deleted)
+        assertEquals("nothing lacking", "synced", said["phase"])
+        assertTrue(bean.logs.any { it.first == "bean_list" && "$a 60 s（删过又列出）" in it.second })
+        assertEquals("said when the listing changed only", 3, bean.logs.count { it.first == "bean_list" })
+        bean.listed[a] = 60_000
+        sync = wifiSync(bean, dir)  // the app restarted: kept in the state file
+        run()
+        assertEquals("never read after a restart", 0, bean.transfers.size)
+        assertEquals("deleted once more in the new run", listOf(a, a, a), bean.deleted)
+    }
+
+    /** A closed file the bean gives no unit of (its header, then none in 30 s; or code 4 on and on: 20 a read, then a new
+     *  connection), never deleted here: after TRIES such reads the server's spans say. They lack 1.4 s of it (the
+     *  server's own gap, within MARGIN_UNITS): had, deleted once, not read again, the next file read. They lack 5 s, 10 s,
+     *  all of it, or no coverage came: a day's wait, the summary 读不出来 (stuck), nothing deleted, the next file read, and
+     *  the day after it is asked for again. */
+    @Test fun unreadableFileIsHadOrWaits() {
+        // gap: ms the server lacks after the file's first 30 s; -1: none of it; -2: no coverage at all (offline)
+        for ((gap, how, had) in listOf(Triple(1400L, "silent", true), Triple(5000L, "silent", false), Triple(10000L, "silent", false),
+                Triple(-1L, "silent", false), Triple(-2L, "silent", false), Triple(1400L, "busy", true), Triple(-1L, "busy", false))) {
+            val what = "$gap $how"
+            val dir = Files.createTempDirectory("bean").toFile()
+            val bean = FakeBean(wt0); val n = 3000L; val g = wt0 / 1000 - 900; val b = wt0 / 1000 - 600
+            bean.listed[g] = n * 20; bean.listed[b] = n * 20
+            bean.cover = { _, _ -> if (gap == -2L) null else (wt0 - 3_600_000) to
+                if (gap < 0) emptyList() else listOf(longArrayOf(g * 1000, g * 1000 + 30_000), longArrayOf(g * 1000 + 30_000 + gap, g * 1000 + n * 20 + 60_000)) }
+            bean.onTransfer = { file, from, _ ->
+                if (file == b) { bean.header(file, n * Bean.UNIT); bean.units(file, (from until n).toList(), last = n - 1, ms = 1); bean.complete(file) }
+                else if (how == "busy") bean.header(file, 0, code = 4) else bean.header(file, n * Bean.UNIT)
+            }
+            val sync = wifiSync(bean, dir)
+            var said = emptyMap<String, Any?>()
+            repeat(6) { repeat(100) { bean.script += {} }; bean.script += { said = sync.sync }; runCatching { sync.session(wt0 - 3_600_000, "") } }
+            val s = if (gap < 0) 60 else gap / 1000
+            assertEquals(what, if (how == "busy") 60 else BeanSync.TRIES, bean.transfers.count { it.first == g })
+            assertEquals("$what: the next file read after it", b, bean.transfers.last().first)
+            assertEquals("$what: b's pieces still queued here", if (had) listOf(g) else emptyList(), bean.deleted)
+            assertTrue(what, bean.logs.any { "补传文件 $g 连着 3 次没读出单元，" + (if (had) "服务端都有（只缺 1 s）" else "服务端还缺 $s s：豆子上这个文件读不出来") in it.second })
+            assertEquals(what, if (had) "synced" else "stuck", said["phase"])
+            assertEquals(what, !had, ((said["stuck_s"] as? Long) ?: -1L) > 0)
+            val asked = bean.transfers.size
+            bean.now += 86_400_000
+            repeat(5) { bean.script += {} }
+            runCatching { sync.session(wt0 - 3_600_000, "") }
+            assertEquals("$what: asked again the next day only while the server lacks it", !had, bean.transfers.size > asked)
+        }
+    }
+
+    /** The empty reads are kept in the state file: killed after two, the third after the relaunch gives the file its day's wait. */
+    @Test fun emptyReadsSurviveARelaunch() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = FakeBean(wt0); val g = wt0 / 1000 - 900
+        bean.listed[g] = 60_000
+        bean.onTransfer = { file, _, _ -> bean.header(file, 3000L * Bean.UNIT) }
+        var sync = wifiSync(bean, dir)
+        repeat(2) { repeat(40) { bean.script += {} }; runCatching { sync.session(wt0 - 3_600_000, "") } }
+        assertEquals(2, bean.transfers.size)
+        sync = wifiSync(bean, dir)
+        repeat(3) { repeat(40) { bean.script += {} }; runCatching { sync.session(wt0 - 3_600_000, "") } }
+        assertEquals("the third read the last before the wait", 3, bean.transfers.size)
+        assertTrue(bean.logs.any { "补传文件 $g 连着 3 次没读出单元" in it.second })
+    }
+
+    /** An id deleted here listed longer than it was: the bean's clock gave a new file that id; read as any other, not deleted. */
+    @Test fun goneIdListedLongerIsRead() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = FakeBean(wt0); val a = wt0 / 1000 - 600; val n = 6000L
+        File(dir, "state.gone.json").writeText("[[$a,60000]]")
+        bean.listed[a] = n * 20
+        bean.onTransfer = { file, from, _ -> bean.header(file, n * Bean.UNIT); bean.units(file, (from until n).toList(), last = n - 1, ms = 1); bean.complete(file) }
+        val sync = wifiSync(bean, dir)
+        repeat(20) { bean.script += {} }
+        runCatching { sync.session(wt0 - 3_600_000, "") }
+        assertEquals("read", listOf(Triple(a, 0L, false)), bean.transfers)
+        assertEquals("not deleted: its pieces not up yet", emptyList<Long>(), bean.deleted)
+        assertEquals("all of it here", null, sync.gap(sync.files[a]!!))
+        assertTrue(bean.logs.any { it.first == "bean_reuse" && "当时 60 s" in it.second && "现在列出 120 s" in it.second })
+    }
+
+    /** A fast transfer's code 4s (the bean busy over Wi-Fi) are not the next BLE read's: 19 of its own there and then
+     *  the file, in the same connection (no new one for 20). */
+    @Test fun wifiBusyIsNotTheNextRead() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = FakeBean(wt0); val g = wt0 / 1000 - 600; val n = 3000L
+        bean.listed[g] = n * 20; bean.wifiAsk = true
+        var ble = 0
+        bean.onTransfer = { file, from, _ ->
+            if (bean.onWifi) bean.header(file, 0, code = 4)
+            else if (++ble < 20) bean.header(file, 0, code = 4)
+            else { bean.header(file, n * Bean.UNIT); bean.units(file, (from until n).toList(), last = n - 1, ms = 1); bean.complete(file) }
+        }
+        val sync = wifiSync(bean, dir)
+        repeat(200) { bean.script += {} }
+        val wifi = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertTrue(wifi.message, "一直忙" in wifi.message!!)
+        bean.script.clear(); repeat(100) { bean.script += {} }
+        assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertEquals(20, ble)
+        assertEquals("read whole after its own 19", null, sync.gap(sync.files[g]!!))
+    }
+
     /** A closed file read live only, its length never come (11-19: four code 2s asked at the unit the phone had it to,
      *  then given up; the review: past its end): asked from a unit the phone has, the header says its length, all of
      *  it is here, and it goes off the bean as a whole one. */

@@ -337,6 +337,8 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         var fromStart = false  // its length unknown, the unit before the phone's end refused: asked from unit 0 (header())
         var raw: List<LongArray> = emptyList()  // the units the server's spans hold, their margins too (cover()); not saved
         var pausedMs = 0L  // paused this long while recorded, the anchor not past it yet (edge()); not saved
+        var empty = 0  // reads of it in a row that brought no unit (unreadable()), saved: a relaunch goes on counting
+        var busy = 0  // code 4s in a row to its BLE reads (header()); not saved
     }
 
     /** live: the file being recorded (pieces of the app's slice, the stall guard); realtime: the wire's flag (plan());
@@ -412,6 +414,15 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     @Volatile var hotspot = false
         private set
     private val kept = mutableSetOf<Long>()  // a delete the bean did not confirm: not asked again until the app restarts
+    /** Files deleted here, or taken as had though the bean gives none of them (unreadable()): kept in the state file, out
+     *  of the listing if the bean lists them again (iOS 12-09: one deleted, listed again 2 h on, its header answered and
+     *  never a unit: the backlog held at 0 KB on it for 7 h, the fast transfer and unbinding too); those listed (`ghosts`)
+     *  are deleted once more an app run (prune()). Each with its listed ms: one listed longer is a new file of that id
+     *  (list()). A file of its own (`goneFile`), so an older build reading the state file keeps its records. */
+    private val gone = mutableMapOf<Long, Long>()
+    private val goneFile = File(stateFile.path.removeSuffix(".json") + ".gone.json")
+    private val ghosts = sortedSetOf<Long>()
+    private var listSaid: List<List<Long>> = emptyList()  // the listing bean_list said last (list())
     val files = sortedMapOf<Long, F>()
     private var key = ByteArray(0)
     private var reader = Bean.Reader()
@@ -470,6 +481,10 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
 
     init {
         chunks.mkdirs()
+        if (goneFile.exists()) try {
+            val g = JSONArray(goneFile.readText())
+            for (i in 0 until g.length()) g.getJSONArray(i).let { gone[it.getLong(0)] = it.getLong(1) }
+        } catch (e: Exception) { io.log("bean_state", "手机上删过的录音豆文件记录读不了（$e），从头记", "warn") }
         if (stateFile.exists()) try {
             val o = JSONObject(stateFile.readText())
             for (k in o.keys()) {
@@ -478,7 +493,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                 fun pairs(a: JSONArray) = MutableList(a.length()) { longArrayOf(a.getJSONArray(it).getLong(0), a.getJSONArray(it).getLong(1)) }
                 // "r", before: tries for good (11-19's file, given up), not read: such a file is read again
                 files[k.toLong()] = F(f.getLong("a"), pairs(f.getJSONArray("h")), f.getLong("t"), f.optInt("n"), f.optLong("w"),
-                    pairs(f.optJSONArray("p") ?: JSONArray()))
+                    pairs(f.optJSONArray("p") ?: JSONArray())).also { it.empty = f.optInt("e") }
             }
         } catch (e: Exception) { io.log("bean_state", "手机上的录音豆文件记录读不了（$e），从头记", "warn") }
         // the report's 6 (11-19 23:53): killed with a hotspot on, the app never closed it; killed in a fast transfer, the
@@ -492,13 +507,21 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
 
     private fun save() {
         val o = JSONObject()
-        for ((id, f) in files) o.put("$id", JSONObject().put("a", f.anchor).put("t", f.total).put("n", f.tries).put("w", f.wait)
+        for ((id, f) in files) o.put("$id", JSONObject().put("a", f.anchor).put("t", f.total).put("n", f.tries).put("w", f.wait).put("e", f.empty)
             .put("h", JSONArray(f.have.map { JSONArray(listOf(it[0], it[1])) })).put("p", JSONArray(f.anchors.map { JSONArray(listOf(it[0], it[1])) })))
         if (pendingEnd > 0) o.put("end", pendingEnd)
         stateFile.parentFile?.mkdirs()
         val tmp = File(stateFile.path + ".tmp")
         tmp.writeText(o.toString())
         tmp.renameTo(stateFile)
+    }
+
+    private fun saveGone() {
+        val g = JSONArray(gone.keys.sorted().takeLast(500).map { JSONArray(listOf(it, gone[it])) })  // shortcut: the newest 500; a bean lists far fewer
+        goneFile.parentFile?.mkdirs()
+        val tmp = File(goneFile.path + ".tmp")
+        tmp.writeText(g.toString())
+        tmp.renameTo(goneFile)
     }
 
     /** One connection, from the key exchange until the link goes (io.receive throws). `steps`: the link's own, for the log. */
@@ -633,6 +656,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                 // off: the review's window, a read from behind not yet within 10 s of live at the stop)
                 else if ((!x.live || liveFile == 0L) && now - x.seen > 30_000) {
                     complete(x, -1, "；30 s 没收到单元，断开重连")
+                    if (x.units == 0) unreadable(x)
                     throw Again("file ${x.file}: no audio for 30 s")
                 }
             }
@@ -897,6 +921,21 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             if (all.size == n) break
         }
         needList = false; listedAt = io.now()
+        // listed longer than when it went: the bean's clock gave a new file that id (a reset clock), read as any other
+        for ((id, ms) in all) gone[id]?.takeIf { ms > it }?.let { was ->
+            io.log("bean_reuse", "文件 $id 删过（当时 ${was / 1000} s），现在列出 ${ms / 1000} s，更长：当新文件照常读", "warn",
+                mapOf("file" to id, "was_ms" to was, "ms" to ms))
+            gone.remove(id); saveGone()
+        }
+        ghosts.clear(); ghosts += all.keys.filter { it in gone && it != open }
+        // the files as listed, each time that changes (iOS 12-09: a deleted file listed again went unseen); the one recorded by its id
+        val said = all.map { (id, ms) -> if (id == open) listOf(id) else listOf(id, ms) }
+        if (said != listSaid) {
+            listSaid = said
+            io.log("bean_list", if (all.isEmpty()) "豆子上没有文件" else "豆子上的文件：" + all.entries.joinToString("，") { (id, ms) ->
+                "$id ${ms / 1000} s" + if (id == open) "（在录）" else if (id in ghosts) "（删过又列出）" else "" },
+                fields = mapOf("files" to all.map { (id, ms) -> listOf(id, ms) }, "open" to open, "again" to ghosts.toList()))
+        }
         // A just-closed file can be absent briefly. Keep its ranges until the server has every piece.
         val q = Uploader.queue(chunks).filter { Uploader.deviceOf(it) == tag }.map(Uploader::startMs) + io.refused()
         for (id in files.filter { (id, f) -> id !in all && id != open && (f.have.isEmpty() ||
@@ -909,7 +948,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             }
         }
         save()
-        return Bean.Listing(all.toList(), open)
+        return Bean.Listing(all.toList().filter { it.first !in ghosts }, open)
     }
 
     /** What the server has of the bean's closed files (GET /api/coverage; the owner, 11-23: only the first bind starts the
@@ -1159,15 +1198,24 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     /** The files the server has whole go off the bean, one at a time, each once (the owner, 10-25: what stays on it can
      *  be read by anyone near while no phone is connected; Feishu deletes too). An unclear answer leaves the file. */
     private fun prune() {
-        for (id in confirmed() - kept) {
-            val f = files[id]!!
+        for (id in confirmed() + ghosts.toList() - kept) {
+            val again = id in ghosts
+            if (again) kept += id  // listed again after it went: once an app run, whatever the answer
             deletable = setOf(id)
             try { ask(Bean.delete(id, deletable), Bean.DELETE, 3000) }  // the SDK's 3 s
             catch (e: Exception) {
                 kept += id
-                io.log("bean_delete", "豆子上的文件 $id 没删掉（${e.message}），留在豆子上", "warn", mapOf("file" to id))
+                io.log("bean_delete", if (again) "豆子上又列出的文件 $id 没删掉（${e.message}），不再要它" else "豆子上的文件 $id 没删掉（${e.message}），留在豆子上",
+                    "warn", mapOf("file" to id, "again" to again))
                 continue
             } finally { deletable = emptySet() }
+            if (again) {
+                ghosts -= id
+                io.log("bean_delete", "豆子上又列出的文件 $id 再删了一次：服务端都有了", fields = mapOf("file" to id, "again" to true))
+                continue
+            }
+            val f = files[id]!!
+            gone[id] = listing.files.firstOrNull { it.first == id }?.second ?: (f.total * Bean.FRAME_MS); saveGone()
             files.remove(id)
             listing = Bean.Listing(listing.files.filter { it.first != id }, listing.open)
             save()
@@ -1247,7 +1295,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         if (h.file != x.file) return failed(x, "it answered with file ${h.file}")
         when (h.code) {
             0 -> {
-                x.key = h.key; x.nonce = h.nonce; if (!x.live) busy = 0
+                x.key = h.key; x.nonce = h.nonce; if (!x.live) { busy = 0; files[x.file]?.busy = 0 }
                 if (x.live) liveSeen = io.now()
                 if (!x.live || h.size != 0xFFFFFFFFL) {
                     if (h.size % Bean.UNIT != 0L) return failed(x, "file of ${h.size} B")
@@ -1272,6 +1320,11 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                 if (busy++ == 0) io.log("bean_xfer", "${if (x.live) "实时" else "补传"}文件 ${x.file} 豆子还忙（code 4），稍后再要", fields = mapOf("file" to x.file))
                 quietUntil = io.now() + minOf(5000L, PACE_MS * busy)
                 xfer = null
+                // its own 20 in a row over BLE (about a minute and more; Wi-Fi's and live reads' not counted): a read that
+                // brought nothing, and a new connection, the bean perhaps stuck in a transfer before
+                if (!x.live && !overWifi) file(x.file, x.file * 1000).let { f ->
+                    if (++f.busy >= 20) { f.busy = 0; unreadable(x); throw Again("file ${x.file}: busy (code 4) 20 times") }
+                }
             }
             else -> failed(x, "code ${h.code}")
         }
@@ -1282,6 +1335,32 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             mapOf("file" to x.file, "from" to x.from, "realtime" to x.realtime))
         if (x.live) { liveAgain = io.now() + 30_000; missed(x) } else tried(x.file, file(x.file, x.file * 1000))
         xfer = null
+        save()
+    }
+
+    /** A read of a closed file over BLE that brought no unit (its header and none in 30 s, 20 code 4s in a row). TRIES in
+     *  a row: the bean does not give it. The server's spans lacking at most MARGIN_UNITS of it: had (gone), deleted once
+     *  more, never read or counted again; else it waits a day (as tried()), the device page saying the bean's file cannot
+     *  be read, the backlog, the fast transfer and unbinding not held by it. */
+    private fun unreadable(x: Xfer) {
+        if (x.live || overWifi) return
+        val f = file(x.file, x.file * 1000)
+        if (++f.empty < TRIES) return save()
+        f.empty = 0
+        val n = if (f.total >= 0) f.total else (listing.files.firstOrNull { it.first == x.file }?.second ?: 0L) / Bean.FRAME_MS
+        val lack = maxOf(0L, n - f.raw.sumOf { it[1] - it[0] })
+        val s = lack * Bean.FRAME_MS / 1000
+        if (n > 0 && f.raw.isNotEmpty() && lack <= MARGIN_UNITS) {
+            gone[x.file] = listing.files.firstOrNull { it.first == x.file }?.second ?: (n * Bean.FRAME_MS); saveGone()
+            ghosts += x.file; files.remove(x.file)
+            listing = Bean.Listing(listing.files.filter { it.first != x.file }, listing.open)
+            io.log("bean_xfer", "补传文件 ${x.file} 连着 $TRIES 次没读出单元，服务端都有（只缺 $s s）：当作已有，删一次，不再要它", "warn",
+                mapOf("file" to x.file, "lack_s" to s, "gone" to true))
+        } else {
+            f.tries = 0; f.wait = io.now() + 86_400_000
+            io.log("bean_xfer", "补传文件 ${x.file} 连着 $TRIES 次没读出单元，服务端还缺 $s s：豆子上这个文件读不出来，明天再试", "error",
+                mapOf("file" to x.file, "lack_s" to s, "gone" to false))
+        }
         save()
     }
 
@@ -1420,6 +1499,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             if (x.realtime) io.log("bean_clock", "文件 ${x.file} 的起点按${if (phone) "手机" else "豆子"}的钟：豆子的钟比手机${if (est >= byId) "慢" else "快"} ${kotlin.math.abs(est - byId)} ms",
                 fields = mapOf("file" to x.file, "ms" to est - byId))
         }
+        files[x.file]!!.empty = 0
         io.log("bean_xfer", "${if (x.live) "实时" else "补传"}文件 ${x.file} 开始：首单元 ${s.seq}（请求从 ${x.from} 起），Opus 配置 ${(audio.getOrNull(0)?.toInt() ?: 0) and 255 shr 3}",
             fields = mapOf("file" to x.file, "seq" to s.seq, "from" to x.from, "realtime" to x.realtime, "toc" to ((audio.getOrNull(0)?.toInt() ?: 0) and 255)))
         if (x.live) { state = say("connected"); io.liveFrom(files[x.file]!!.at(s.seq) - HOLD_MARGIN_MS) }
