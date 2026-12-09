@@ -376,6 +376,8 @@ final class BeanSync {
     var fromStart = false  // its length unknown, the unit before the phone's end refused: asked from unit 0 (header())
     var raw: [(Int64, Int64)] = []  // the units the server's spans hold, their margins too (cover()); not saved
     var pausedMs: Int64 = 0  // paused this long while recorded, the anchor not past it yet (edge()); not saved
+    var empty = 0  // reads of it in a row that brought no unit (unreadable()), saved: a relaunch goes on counting
+    var busy = 0  // code 4s in a row to its BLE reads (header()); not saved
     init(_ anchor: Int64, have: [(Int64, Int64)] = [], total: Int64 = -1, tries: Int = 0, wait: Int64 = 0, anchors: [(Int64, Int64)] = []) {
       self.anchor = anchor; self.have = have; self.total = total; self.tries = tries; self.wait = wait; self.anchors = anchors
     }
@@ -454,6 +456,14 @@ final class BeanSync {
   /// The file being deleted, while it is: the one id a 1A/10 may carry (Bean.allowed).
   @Shared private(set) var deletable: Set<Int64> = []
   private var kept: Set<Int64> = []  // a delete the bean did not confirm: not asked again until the app restarts
+  /// Files deleted here, or taken as had though the bean gives none of them (unreadable()): kept in the state file, out of
+  /// the listing if the bean lists them again (12-09: one deleted, listed again 2 h on, its header answered and never a
+  /// unit: the backlog held at 0 KB on it for 7 h, the fast transfer and unbinding too); those listed (`ghosts`) are
+  /// deleted once more an app run (prune()). Each with its listed ms: one listed longer is a new file of that id (list()).
+  /// A file of its own (`goneFile`), so an older build reading the state file keeps its records
+  private var gone: [Int64: Int64] = [:], ghosts: Set<Int64> = []
+  private let goneFile: URL
+  private var listSaid: [[Int64]] = []  // the listing bean_list said last (list())
   private(set) var files: [Int64: F] = [:]
   private let tag: String, stateFile: URL, chunks: URL
   private unowned let io: BeanIo  // BeanLink owns this
@@ -507,6 +517,10 @@ final class BeanSync {
 
   init(tag: String, stateFile: URL, chunks: URL, io: BeanIo) {
     self.tag = tag; self.stateFile = stateFile; self.chunks = chunks; self.io = io
+    goneFile = stateFile.deletingPathExtension().appendingPathExtension("gone.json")
+    if let g = (try? JSONSerialization.jsonObject(with: Data(contentsOf: goneFile))) as? [[NSNumber]] {
+      for e in g where e.count == 2 { gone[e[0].int64Value] = e[1].int64Value }
+    }
     // the report's 6 (11-19 23:53): killed with a hotspot on, the app never closed it; killed in a fast transfer, the bean
     // was started on the next connection. Now 1A/02 first, and that start held as on the app's own reconnect (Q4)
     let k = io.wifiKept()
@@ -525,6 +539,7 @@ final class BeanSync {
                       total: (f["t"] as? NSNumber)?.int64Value ?? -1, tries: (f["n"] as? NSNumber)?.intValue ?? 0,
                       wait: (f["w"] as? NSNumber)?.int64Value ?? 0,
                       anchors: (f["p"] as? [[NSNumber]] ?? []).map { ($0[0].int64Value, $0[1].int64Value) })
+        files[id]!.empty = (f["e"] as? NSNumber)?.intValue ?? 0
       }
     } catch { log("bean_state", "手机上的录音豆文件记录读不了（\(error)），从头记", "warn") }
   }
@@ -540,11 +555,17 @@ final class BeanSync {
   private func save() {
     var o: [String: Any] = [:]
     for (id, f) in files {
-      o["\(id)"] = ["a": f.anchor, "t": f.total, "n": f.tries, "w": f.wait, "h": f.have.map { [$0.0, $0.1] }, "p": f.anchors.map { [$0.0, $0.1] }]
+      o["\(id)"] = ["a": f.anchor, "t": f.total, "n": f.tries, "w": f.wait, "e": f.empty, "h": f.have.map { [$0.0, $0.1] }, "p": f.anchors.map { [$0.0, $0.1] }]
     }
     if pendingEnd > 0 { o["end"] = pendingEnd }
     try? FileManager.default.createDirectory(at: stateFile.deletingLastPathComponent(), withIntermediateDirectories: true)
     try? JSONSerialization.data(withJSONObject: o).write(to: stateFile, options: .atomic)
+  }
+
+  private func saveGone() {
+    let g = gone.keys.sorted().suffix(500).map { [$0, gone[$0]!] }  // shortcut: the newest 500; a bean lists far fewer
+    try? FileManager.default.createDirectory(at: goneFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? JSONSerialization.data(withJSONObject: g).write(to: goneFile, options: .atomic)
   }
 
   /// One connection, from the key exchange until the link goes (io.receive throws). `steps`: the link's own, for the log.
@@ -672,6 +693,7 @@ final class BeanSync {
           // window, a read from behind not yet within 10 s of live at the stop)
           else if (!x.live || liveFile == 0) && now - x.seen > 30_000 {
             complete(x, -1, "；30 s 没收到单元，断开重连")
+            if x.units == 0 { unreadable(x) }
             throw Again(description: "file \(x.file): no audio for 30 s")
           }
         }
@@ -951,6 +973,21 @@ final class BeanSync {
       if all.count == n { break }
     }
     needList = false; listedAt = io.now()
+    // listed longer than when it went: the bean's clock gave a new file that id (a reset clock), read as any other
+    for id in order where gone[id].map({ all[id]! > $0 }) == true {
+      log("bean_reuse", "文件 \(id) 删过（当时 \(gone[id]! / 1000) s），现在列出 \(all[id]! / 1000) s，更长：当新文件照常读", "warn",
+          ["file": id, "was_ms": gone[id]!, "ms": all[id]!])
+      gone[id] = nil; saveGone()
+    }
+    ghosts = Set(order.filter { gone[$0] != nil && $0 != open })
+    // the files as listed, each time that changes (12-09: a deleted file listed again went unseen); the one recorded by its id
+    let said = order.map { $0 == open ? [$0] : [$0, all[$0]!] }
+    if said != listSaid {
+      listSaid = said
+      log("bean_list", order.isEmpty ? "豆子上没有文件" : "豆子上的文件：" + order.map {
+        "\($0) \(all[$0]! / 1000) s" + ($0 == open ? "（在录）" : ghosts.contains($0) ? "（删过又列出）" : "") }.joined(separator: "，"),
+          fields: ["files": order.map { [$0, all[$0]!] }, "open": open, "again": ghosts.sorted()])
+    }
     // A just-closed file can be absent briefly. Keep its ranges until the server has every piece.
     let q = queued() + io.refused()
     for (id, f) in files where all[id] == nil && id != open &&
@@ -962,7 +999,7 @@ final class BeanSync {
       }
     }
     save()
-    return Bean.Listing(files: order.map { (id: $0, ms: all[$0]!) }, open: open)
+    return Bean.Listing(files: order.filter { !ghosts.contains($0) }.map { (id: $0, ms: all[$0]!) }, open: open)
   }
 
   /// What the server has of the bean's closed files (GET /api/coverage; the owner, 11-23: only the first bind starts the
@@ -1249,8 +1286,9 @@ final class BeanSync {
   /// The files the server has whole go off the bean, one at a time, each once (the owner, 10-25: what stays on it can
   /// be read by anyone near while no phone is connected; Feishu deletes too). An unclear answer leaves the file.
   private func prune() throws {
-    for id in confirmed() where !kept.contains(id) {
-      let f = files[id]!
+    for id in confirmed() + ghosts.sorted() where !kept.contains(id) {
+      let again = ghosts.contains(id)
+      if again { kept.insert(id) }  // listed again after it went: once an app run, whatever the answer
       deletable = [id]
       do { _ = try ask(Bean.delete(id, deletable), Bean.deleteCmd, 3000) }  // the SDK's 3 s
       catch let e as Gone { deletable = []; throw e }
@@ -1258,10 +1296,18 @@ final class BeanSync {
       catch {
         deletable = []
         kept.insert(id)
-        log("bean_delete", "豆子上的文件 \(id) 没删掉（\(error)），留在豆子上", "warn", ["file": id])
+        log("bean_delete", again ? "豆子上又列出的文件 \(id) 没删掉（\(error)），不再要它" : "豆子上的文件 \(id) 没删掉（\(error)），留在豆子上", "warn",
+            ["file": id, "again": again])
         continue
       }
       deletable = []
+      if again {
+        ghosts.remove(id)
+        log("bean_delete", "豆子上又列出的文件 \(id) 再删了一次：服务端都有了", fields: ["file": id, "again": true])
+        continue
+      }
+      let f = files[id]!
+      gone[id] = listing.files.first { $0.id == id }?.ms ?? f.total * Bean.frameMs; saveGone()
       files[id] = nil
       listing.files.removeAll { $0.id == id }
       save()
@@ -1345,7 +1391,7 @@ final class BeanSync {
     if h.file != x.file { return failed(x, "it answered with file \(h.file)") }
     switch h.code {
     case 0:
-      x.key = h.key; x.nonce = h.nonce; if !x.live { busy = 0 }
+      x.key = h.key; x.nonce = h.nonce; if !x.live { busy = 0; files[x.file]?.busy = 0 }
       if x.live { liveSeen = io.now() }
       if !x.live || h.size != 0xFFFF_FFFF {
         if h.size % Int64(Bean.unit) != 0 { return failed(x, "file of \(h.size) B") }
@@ -1372,6 +1418,13 @@ final class BeanSync {
       busy += 1
       quietUntil = io.now() + min(5000, BeanSync.paceMs * busy)
       xfer = nil
+      // its own 20 in a row over BLE (about a minute and more; Wi-Fi's and live reads' not counted): a read that brought
+      // nothing, and a new connection, the bean perhaps stuck in a transfer before
+      if !x.live && !overWifi {
+        let f = file(x.file, x.file * 1000)
+        f.busy += 1
+        if f.busy >= 20 { f.busy = 0; unreadable(x); throw Again(description: "file \(x.file): busy (code 4) 20 times") }
+      }
     default: failed(x, "code \(h.code)")
     }
   }
@@ -1381,6 +1434,31 @@ final class BeanSync {
     if x.live { liveAgain = io.now() + 30_000; missed(x) } else { tried(x.file, file(x.file, x.file * 1000)) }
     xfer = nil
     save()
+  }
+
+  /// A read of a closed file over BLE that brought no unit (its header and none in 30 s, 20 code 4s in a row). `tries` in
+  /// a row: the bean does not give it. The server's spans lacking at most marginUnits of it: had (gone), deleted once
+  /// more, never read or counted again; else it waits a day (as tried()), the device page saying the bean's file cannot
+  /// be read, the backlog, the fast transfer and unbinding not held by it.
+  private func unreadable(_ x: Xfer) {
+    guard !x.live && !overWifi else { return }
+    defer { save() }
+    let f = file(x.file, x.file * 1000)
+    f.empty += 1
+    guard f.empty >= BeanSync.tries else { return }
+    f.empty = 0
+    let n = f.total >= 0 ? f.total : (listing.files.first { $0.id == x.file }?.ms ?? 0) / Bean.frameMs
+    let lack = max(0, n - f.raw.reduce(0) { $0 + $1.1 - $1.0 }), s = lack * Bean.frameMs / 1000
+    if n > 0 && !f.raw.isEmpty && lack <= BeanSync.marginUnits {
+      gone[x.file] = listing.files.first { $0.id == x.file }?.ms ?? n * Bean.frameMs; saveGone()
+      ghosts.insert(x.file); files[x.file] = nil; listing.files.removeAll { $0.id == x.file }
+      log("bean_xfer", "补传文件 \(x.file) 连着 \(BeanSync.tries) 次没读出单元，服务端都有（只缺 \(s) s）：当作已有，删一次，不再要它", "warn",
+          ["file": x.file, "lack_s": s, "gone": true])
+    } else {
+      f.tries = 0; f.wait = io.now() + 86_400_000
+      log("bean_xfer", "补传文件 \(x.file) 连着 \(BeanSync.tries) 次没读出单元，服务端还缺 \(s) s：豆子上这个文件读不出来，明天再试", "error",
+          ["file": x.file, "lack_s": s, "gone": false])
+    }
   }
 
   /// A read of a closed file that left it short: a try. Over Wi-Fi one of its own for this fast transfer, so Wi-Fi
@@ -1531,6 +1609,7 @@ final class BeanSync {
             fields: ["file": x.file, "ms": est - byId])
       }
     }
+    files[x.file]!.empty = 0
     let toc = Int(audio.first ?? 0)
     log("bean_xfer", "\(x.live ? "实时" : "补传")文件 \(x.file) 开始：首单元 \(s.seq)（请求从 \(x.from) 起），Opus 配置 \(toc >> 3)",
         fields: ["file": x.file, "seq": s.seq, "from": x.from, "realtime": x.realtime, "toc": toc])

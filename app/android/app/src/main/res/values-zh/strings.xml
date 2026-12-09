@@ -41,7 +41,7 @@
     <string name="notice_catching_up">补传中</string>
     <string name="notice_bean_held_live">实时页开着，关掉后自动补</string>
     <string name="notice_bean_held_recording">豆子停录后补</string>
-    <string name="notice_bean_stuck">取不到，明天再试</string>
+    <string name="notice_bean_stuck">有文件读不出来，明天再试</string>
     <string name="notice_bean_eta">补完约 %1$s</string>
     <string name="notice_minutes">%1$d 分钟</string>
     <string name="notice_hours_minutes">%1$d 小时 %2$d 分</string>
