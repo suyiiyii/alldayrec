@@ -47,6 +47,12 @@ LIVE_EVERY_S = int(os.environ.get("LIVE_EVERY_S", "120"))  # new speech in the o
 # (10-25: "request timeout after 23 seconds" between the 60 s pieces of a phone with its screen off). Far above the
 # gaps between 1 s pieces in front (~2 s: audio.stream polls each second), 11 s below the server's limit
 STREAM_IDLE_S = 12
+# qwen-stream: a session that failed (not one ended idle, by the page going or by the server) hands the drafts to
+# draft passes by ENGINE_FALLBACK alone and is tried again this long after: a fault that lasts (11-29: an account in
+# arrears, hours of a failure every 4 s and no drafts) costs one failed try a minute, one that passes (a network blip,
+# a server restart) a minute of window drafts at most. Not ENGINE first: the final layer's qwen is on the stream's
+# account, in arrears with it, and a qwen timing out would hold every draft pass up by its timeout
+STREAM_RETRY_S = 60
 # a backlog's final pieces of one device on their way at once (cut ahead, labelled and committed in order): engine
 # calls, and of them taking voiceprints (each a threads.INFER call, INFER_THREADS threads). Realtime has one piece
 FINAL_ASR_CONCURRENCY = int(os.environ.get("FINAL_ASR_CONCURRENCY", "4"))
@@ -598,9 +604,11 @@ async def pipeline(device: str):
         show_open()
         maybe_live()
 
-    async def draft_pass(end: dt.datetime | None = None) -> bool:
+    async def draft_pass(end: dt.datetime | None = None, engine: str | None = None) -> bool:
         """One draft pass; True when more remains. Timer (end None): [draft_to - margin, + window], rows near its end
-        left open; VAD: from 1 s before the first undrafted utterance to `end`, a point in the pause after one."""
+        left open; VAD: from 1 s before the first undrafted utterance to `end`, a point in the pause after one. By
+        `engine`, else window_engine(), then ENGINE_FALLBACK (engine_segs)."""
+        engine = engine or asr.window_engine()
         dto = st.draft_to
         t_run = time.perf_counter()
         if end is None:
@@ -647,7 +655,7 @@ async def pipeline(device: str):
 
         async def call():
             with send, perf.timed(dcost, "asr_ms"):  # closed when the call ends, and with it the answers
-                got.append(await asr.engine_segs(x, speech_in(dseg, a0, len(x)), send.send_nowait, asr.DRAFT_ENGINE, "draft", device))
+                got.append(await asr.engine_segs(x, speech_in(dseg, a0, len(x)), send.send_nowait, engine, "draft", device))
         m0 = ddia.mark()
         try:
             with answers:
@@ -676,7 +684,7 @@ async def pipeline(device: str):
         with open(T().data / f"{lo.date()}.passes.jsonl", "a") as f:
             f.write(json.dumps({"at": dt.datetime.now().isoformat(timespec="seconds"), "layer": "draft", "t0": iso(t0), "since": since,
                                 "early_to": sent, "from": iso(at(since)), "to": iso(hi), "segs": raw}, ensure_ascii=False) + "\n")
-        engine = raw[0]["engine"] if raw else asr.DRAFT_ENGINE
+        engine = raw[0]["engine"] if raw else engine
         await publish(rows, hi, engine)
         perf.piece(device, "draft", len(x) / SR, n_rows, dcost)
         st.draft = {"at": dt.datetime.now().isoformat(timespec="seconds"), "ms": round((time.perf_counter() - t_run) * 1000),
@@ -698,22 +706,27 @@ async def pipeline(device: str):
         ws.note(f"{device}：页面在看，开始出初稿（{how}从 {st.draft_to.strftime('%H:%M:%S')} 起）", "state")
         return True
 
+    async def draft_round(engine: str | None = None):
+        """The draft passes after the next pause, or REFINE_EVERY_S without one, while drafting(); by `engine`, else
+        window_engine(), then ENGINE_FALLBACK (engine_segs)."""
+        with anyio.move_on_after(REFINE_EVERY_S):  # a pause after speech drafts at once; the timer covers pause-less speech
+            await st.wake.wait()
+        by_vad = st.take_draft_wake()
+        if not drafting():
+            return
+        if catch_up(""):
+            while await draft_pass(engine=engine):  # what came before the page opened, in windows
+                pass
+        if by_vad:
+            while st.vad_to and st.vad_to > st.draft_to and await draft_pass(st.vad_to, engine):
+                pass
+        else:
+            while await draft_pass(engine=engine):
+                pass
+
     async def draft_loop():
         while True:
-            with anyio.move_on_after(REFINE_EVERY_S):  # a pause after speech drafts at once; the timer covers pause-less speech
-                await st.wake.wait()
-            by_vad = st.take_draft_wake()
-            if not drafting():
-                continue
-            if catch_up(""):
-                while await draft_pass():  # what came before the page opened, in windows
-                    pass
-            if by_vad:
-                while st.vad_to and st.vad_to > st.draft_to and await draft_pass(st.vad_to):
-                    pass
-            else:
-                while await draft_pass():
-                    pass
+            await draft_round()
 
     async def stream_sentence(g: dict, base: int):
         """A sentence of the streaming session that began at stream sample `base`: one still being said goes to the
@@ -741,9 +754,21 @@ async def pipeline(device: str):
         point and is finished once STREAM_IDLE_S pass without new audio (a phone with its screen off sends a minute at
         once: a session a minute). A session that ends (idle, the page went, the server closed it, it failed) is one
         call in the calls table; the next starts again at the end of the last draft row, or of the audio a finished
-        session heard."""
+        session heard. One that failed hands the drafts to draft passes (draft_round) by ENGINE_FALLBACK (window_engine
+        when there is none) for STREAM_RETRY_S, then the next session is tried: one that hears a sentence or ends takes
+        them back."""
+        down, retry_at = None, 0.0  # since when sessions fail (monotonic; None: they work), and when to try the next
+
+        def up():
+            nonlocal down
+            if down is not None:
+                log.info("%s draft stream back after %.0f s of draft passes", device, time.monotonic() - down)
+                down = None
         while True:
             await anyio.sleep(1)
+            if time.monotonic() < retry_at:
+                await draft_round(asr.ENGINE_FALLBACK or asr.window_engine())
+                continue
             if not drafting():
                 continue
             catch_up("实时流，")
@@ -766,8 +791,10 @@ async def pipeline(device: str):
                         finished = True
                     tg.start_soon(pump)
                     async for g in s.results():
+                        up()
                         await stream_sentence(g, base)
                     tg.cancel_scope.cancel()  # the task finished: no more audio into it
+                up()
                 if finished:  # every sentence of what it heard is a draft row, after the last one no speech: not sent again
                     st.draft_to = max(st.draft_to, dseg.time_at(sent))
                     db.put_kv(f"draft_to:{device}", iso(st.draft_to))
@@ -776,6 +803,11 @@ async def pipeline(device: str):
                 err = threads.first(e)
                 log.warning("%s draft stream failed after %.0f s: %r", device, time.perf_counter() - t, err)
                 st.draft = {"error": str(err)[:200]}
+                if down is None:
+                    down = time.monotonic()
+                    log.warning("%s draft stream down: draft passes by %s until a session works, one tried every %d s",
+                                device, asr.ENGINE_FALLBACK or asr.window_engine(), STREAM_RETRY_S)
+                retry_at = time.monotonic() + STREAM_RETRY_S
             db.add_call("draft", "qwen-stream", device, round((time.perf_counter() - t) * 1000), err and asr.failure(err), (sent - base) / SR, (sent - base) / SR)
             st.partial = None
             await ws.broadcast({"type": "partial", "device": device, "row": None})
