@@ -1302,7 +1302,8 @@ do {
   }
   check(sync.wifiStep?["end"] as? String, "part")
   check(sync.wifiStep?["s"] as? Int64, Int64(500 * (1 + BeanSync.reopens)) * Bean.frameMs / 1000)
-  check(bean.joins.count, 1 + BeanSync.reopens, "the tap's hotspot and `reopens` new ones")
+  check(BeanSync.reopens, 8, "the cap the device page says (recorder_status.dart wifiReopens)")
+  check(bean.joins.count, 9, "the tap's hotspot and 8 new ones")
   check(bean.logFields.filter { $0["reopen"] as? Bool == true }.count, BeanSync.reopens)
   check(bean.logFields.last { $0["reopen"] != nil }?["reopen"] as? Bool, false, "the last stop ends it")
   bean.script = Array(repeating: {}, count: 5)
@@ -1345,9 +1346,36 @@ do {
   check(bean.transfers.last!, [a, 500, 0], "BLE from where Wi-Fi stopped")
 }
 
+/// A hotspot that sends only units the phone has (units, none new: a file read live only, its length unknown, is asked
+/// from the phone's last unit, which the bean sends and then stops): the fast transfer ends, no new hotspot.
+do {
+  let dir = tmp(), chunks = dir.appendingPathComponent("chunks")
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000
+  bean.list(a, 60_000); bean.wifiAsk = true
+  let state = ["\(a)": ["a": a * 1000, "t": -1, "r": 0, "h": [[0, 500]], "p": [[Int64]]()] as [String: Any]]
+  try! JSONSerialization.data(withJSONObject: state).write(to: dir.appendingPathComponent("state.json"))
+  bean.onTransfer = { file, from, _ in
+    bean.header(file, 3000 * Int64(Bean.unit))
+    if bean.onWifi { bean.units(file, [from], ms: 1) } else { bean.units(file, Array(from..<3000), last: 2999, ms: 1); bean.complete(file) }
+  }
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: chunks, io: bean)
+  bean.script = Array(repeating: {}, count: 60)
+  let stop = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(stop.description.contains("10 s 没收到单元"), true, stop.description)
+  check(bean.transfers.first, [a, 499, 0], "asked from the unit the phone has last")
+  let stall = bean.logFields[bean.logs.lastIndex { $0.0 == "bean_wifi_stall" }!]
+  check([stall["units"] as? Int, stall["new"] as? Int], [1, 0], "a unit, none new")
+  check(stall["reopen"] as? Bool, false)
+  check(sync.wifiStep?["step"] as? String, "back", "it ends: no new hotspot")
+  check(bean.joins.count, 1)
+}
+
 /// The app to the background mid fast transfer (12-09: iOS suspended it, the bean's hotspot on 6 h): the transfer ends
 /// at once, no new hotspot, back to BLE (which turns the hotspot off); BLE back with the app still in the background
-/// after a stop (a new hotspot due): none opened, the fast transfer ends.
+/// after a stop (a new hotspot due): none opened, the fast transfer ends; gone while the bean opened its hotspot: not
+/// joined, back to BLE. Each time the page says the app left, and the bean records again (nobody there to tap): part
+/// and fail alike, as one that got all.
 do {
   let dir = tmp(), chunks = dir.appendingPathComponent("chunks")
   let bean = FakeBean(t0)
@@ -1367,10 +1395,13 @@ do {
   check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["back", "part"], "no new hotspot: back to BLE")
   check(bean.logs.contains { $0.0 == "bean_wifi_stall" }, false, "not waited out as a stop")
   check(bean.joins.count, 1)
+  check(sync.wifiNote?["code"] as? String, "beanWifiLeft", "units came, the page still says the app left")
+  var starts = bean.starts
   bean.back = false; bean.script = Array(repeating: {}, count: 5)
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(bean.sent.contains { $0[5] == 0x1A && $0[6] == 0x02 }, true, "BLE back: the hotspot off")
   check(bean.joins.count, 1, "no more hotspots")
+  check(bean.starts, starts + 1, "part: the bean records again")
   // a stop, then BLE back with the app in the background
   bean.list(a + 100, 60_000); bean.wifiAsk = true
   bean.onTransfer = { file, from, _ in
@@ -1382,11 +1413,28 @@ do {
   _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(sync.wifiStep?["step"] as? String, "reopen")
   bean.back = true; bean.script = Array(repeating: {}, count: 5)
+  starts = bean.starts
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(bean.joins.count, 2, "no hotspot opened in the background")
   check(bean.sent.filter { $0[5] == 0x1A && $0[6] == 0x05 }.count, 2)
   check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["done", "part"])
-  check(sync.wifiNote == nil, true, "units came: no failure for the page")
+  check(sync.wifiNote?["code"] as? String, "beanWifiLeft")
+  check(bean.starts, starts + 1, "the bean records again")
+  // to the background while the bean opens its hotspot: not joined, back to BLE
+  bean.back = false; bean.list(a + 200, 60_000); bean.wifiAsk = true
+  bean.onSend = { cmd in if cmd == 0x1A05 { bean.back = true } }
+  bean.script = Array(repeating: {}, count: 60)
+  let gone = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(gone.description.contains("background"), true, gone.description)
+  check(bean.joins.count, 2, "not joined")
+  check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["back", "fail"])
+  check(sync.wifiNote?["code"] as? String, "beanWifiLeft")
+  bean.onSend = { _ in }; bean.back = false; bean.script = Array(repeating: {}, count: 5)
+  starts = bean.starts
+  let offs = bean.sent.filter { $0[5] == 0x1A && $0[6] == 0x02 }.count
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(bean.sent.filter { $0[5] == 0x1A && $0[6] == 0x02 }.count, offs + 1, "BLE back: the hotspot off")
+  check(bean.starts, starts + 1, "fail: the bean records again")
 }
 
 /// Over Wi-Fi a hole before a long stretch the phone has (11-11 14:01: a 6 h file mostly read live, 589,543 of 677,496

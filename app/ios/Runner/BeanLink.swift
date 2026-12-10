@@ -103,7 +103,8 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
 
   private func wifiDone() {
-    DispatchQueue.main.async { [self] in if wifiTask != .invalid { UIApplication.shared.endBackgroundTask(wifiTask); wifiTask = .invalid } }
+    let end = { [self] in if wifiTask != .invalid { UIApplication.shared.endBackgroundTask(wifiTask); wifiTask = .invalid } }
+    if Thread.isMainThread { end() } else { DispatchQueue.main.async(execute: end) }  // on expiry: ended before the handler returns
   }
 
   func stop() {

@@ -323,6 +323,7 @@ String nativeText(BuildContext context, Object? v) {
     'beanWifiDenied' => l.beanWifiDenied,
     'beanWifiUnavailable' => l.beanWifiUnavailable,
     'beanWifiBackground' => l.beanWifiBackground,
+    'beanWifiLeft' => l.beanWifiLeft,
     'beanWifiNoJoin' => l.beanWifiNoJoin,
     'beanWifiJoinLate' => l.beanWifiJoinLate,
     'beanWifiNoAsk' => l.beanWifiNoAsk,

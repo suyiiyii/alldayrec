@@ -196,9 +196,10 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     final wifiNote = st['wifiNote'] == null ? null : nativeText(context, st['wifiNote']);
     // how it ended: what the hotspots got first (the last of them may have got nothing, its note), else why it failed
     // Bluetooth not back after it (beanWifiNoBle): what it got, then that
-    final noBle = (st['wifiNote'] as Map?)?['code'] == 'beanWifiNoBle';
+    // said with what Wi-Fi got: BLE not back, or the app left for the background (the transfer ended for that)
+    final said = const ['beanWifiNoBle', 'beanWifiLeft'].contains((st['wifiNote'] as Map?)?['code']);
     final wifiEnd = const ['all', 'part'].contains(wifiStep?['end'])
-        ? [wifiEndText(l, wifiStep), if (noBle) wifiNote].join(' · ') : wifiNote ?? wifiEndText(l, wifiStep);
+        ? [wifiEndText(l, wifiStep), if (said) wifiNote].join(' · ') : wifiNote ?? wifiEndText(l, wifiStep);
     final fetching = syncing || wifi != null;  // from a fast transfer's tap to Bluetooth back too: unbinding then strands the bean's hotspot
 
     // connection chip: what the link is doing, in one colour

@@ -72,6 +72,7 @@ void main() {
     expect(wifiEndText(zh, {'end': 'none'}), '录音都在手机上了，不用快传');
     expect(wifiEndText(zh, {'end': 'fail'}), 'Wi‑Fi 快传没成，已回到蓝牙');
     expect(wifiEndText(en, {'end': 'all', 's': 2100, 'ms': 16400}), 'Done: 35 min of recording in 16 s');
+    expect(wifiReopens, 8, reason: 'BeanSync.reopens (iOS), WIFI_REOPENS (Android)');
     // the eight new hotspots used up: what Wi-Fi got, Bluetooth the rest; fewer, the usual half way
     expect(wifiEndText(zh, {'end': 'part', 's': 40, 'ms': 41000, 'reopen': 8}), '热点重开了 8 次：Wi‑Fi 传了 40 秒录音，用时 41 秒；剩下的改用蓝牙');
     expect(wifiEndText(en, {'end': 'part', 's': 40, 'ms': 41000, 'reopen': 8}),
@@ -350,6 +351,14 @@ void main() {
     await tester.pump(const Duration(seconds: 2));  // Bluetooth back: the 2 s status
     await tester.pump();
     expect(find.text('热点重开了 8 次：Wi‑Fi 传了 40 秒录音，用时 41 秒；剩下的改用蓝牙'), findsOneWidget);
+
+    // the app left for the background mid-transfer: what Wi-Fi got, and why it ended
+    await tester.pumpWidget(const SizedBox());
+    await open(tester, at: {'step': 'done', 'end': 'part', 's': 720, 'ms': 16000, 'reopen': 0}, locale: const Locale('zh'));
+    note = {'code': 'beanWifiLeft'};
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(find.text('停在半路：取回 12 分钟录音，用时 16 秒；剩下的由蓝牙接着取 · App 进了后台，快传已结束；回到这个页面再点一次'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 
