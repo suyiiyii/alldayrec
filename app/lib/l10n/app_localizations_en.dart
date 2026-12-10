@@ -1147,6 +1147,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'The last Wi‑Fi fast transfer failed: the phone joins no hotspot for an app in the background; stay on this page meanwhile';
 
   @override
+  String get beanWifiLeft =>
+      'The app went to the background, so the fast transfer ended; come back to this page and tap again';
+
+  @override
   String get beanWifiNoJoin =>
       'The last Wi‑Fi fast transfer failed: the phone did not get onto the bean\'s hotspot in 4 tries; back on Bluetooth, tap again to retry';
 

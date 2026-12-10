@@ -52,18 +52,20 @@ final class BeanWifi {
     // iOS joins once the person taps 加入 on its question; joined before about 4.5 s after the bean's answer it often
     // says joined and is not (its own 「无法加入网络」 then, the phone still on the Wi-Fi before; 11-08 to 11-10: 4 of
     // 6 such, none of 4 later), the hotspot not up yet; a second try, asking nothing, joined each time: wait for it
-    Thread.sleep(forTimeInterval: 5)
+    if BeanWifi.inFront() { Thread.sleep(forTimeInterval: 5) }  // in the background: on to the try that says so
     var joinedOnce = false
     var away: Int64 = 0  // this fast transfer's waits for the app to come to the front, all of them
     for (n, wait) in [0.0, 2, 4, 8].enumerated() {
       if wait > 0 { Thread.sleep(forTimeInterval: wait) }
       onStep("join", n + 1)
       // iOS joins nothing for an app in the background (14 applicationIsNotInForeground: 11-11 14:00, gone 8 s before and
-      // back 32 s later): a minute in all for it to come back, the hotspot open meanwhile. Inactive (iOS's own join
-      // question, Control Center) is in front still: the question of the try before must not hold up this one
-      if !BeanWifi.inFront() && away < 60_000 {
+      // back 32 s later): 10 s in all for it to come back, then the try, whose answer ends it (beanWifiBackground). Not
+      // longer: iOS suspends the app soon after, its background task (BeanLink.wentBack()) lasting 30 s at most, and the
+      // bean's hotspot stays on meanwhile (12-09: 6 h). Inactive (iOS's own join question, Control Center) is in front
+      // still: the question of the try before must not hold up this one
+      if !BeanWifi.inFront() && away < 10_000 {
         let w0 = BeanWifi.mono()
-        while !BeanWifi.inFront() && away + BeanWifi.mono() - w0 < 60_000 { Thread.sleep(forTimeInterval: 0.5) }
+        while !BeanWifi.inFront() && away + BeanWifi.mono() - w0 < 10_000 { Thread.sleep(forTimeInterval: 0.5) }
         let waited = BeanWifi.mono() - w0
         away += waited
         let back = BeanWifi.inFront()
@@ -126,6 +128,10 @@ final class BeanWifi {
     // tries of 15 s went while it was unanswered, most likely)
     while BeanWifi.mono() - t0 < 90_000 + joined {
       tries += 1
+      guard BeanWifi.inFront() else {  // iOS leaves a joinOnce hotspot 15 s into the background, and suspends the app
+        log("bean_wifi_fail", "App 进了后台，不再连豆子的 WebSocket，回蓝牙", "warn", ["step": "socket", "tries": tries - 1].merging(BeanWifi.context()) { $1 })
+        throw Bean.Fail("socket: the app in the background", note: "beanWifiLeft")
+      }
       onStep("socket", tries)
       do { try connect(); break } catch {
         why = "\(error)"
