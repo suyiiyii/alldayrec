@@ -1103,7 +1103,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get beanWifiBackground => '上次 Wi‑Fi 快传没成：App 不在前台，手机不让加入热点；快传期间留在这个页面';
 
   @override
-  String get beanWifiLeft => 'App 进了后台，快传已结束；回到这个页面再点一次';
+  String get beanWifiLeft => 'App 进了后台，快传已结束，豆子已恢复录音；要接着传，先在豆子上停录再点一次';
 
   @override
   String get beanWifiNoJoin => '上次 Wi‑Fi 快传没成：手机试了 4 次都没连上豆子的热点，已回到蓝牙，可以再点一次';

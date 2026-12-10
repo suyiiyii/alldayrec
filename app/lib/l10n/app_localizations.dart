@@ -1979,7 +1979,7 @@ abstract class AppLocalizations {
   /// No description provided for @beanWifiLeft.
   ///
   /// In zh, this message translates to:
-  /// **'App 进了后台，快传已结束；回到这个页面再点一次'**
+  /// **'App 进了后台，快传已结束，豆子已恢复录音；要接着传，先在豆子上停录再点一次'**
   String get beanWifiLeft;
 
   /// No description provided for @beanWifiNoJoin.
