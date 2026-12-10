@@ -232,7 +232,7 @@ async def ask_voice(request: Request):
 def voice_engine() -> str:
     """Who hears a spoken question whole: the draft layer's engine when it takes a whole window (fast, text alone;
     qwen-stream is a session), else the final layer's; ENGINE_FALLBACK after it as ever (engine_segs)."""
-    return asr.DRAFT_ENGINE if asr.DRAFT_ENGINE in asr.PROVIDERS else asr.ENGINE
+    return asr.window_engine()
 
 
 @router.websocket("/api/ask/voice/ws")
