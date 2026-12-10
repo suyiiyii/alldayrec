@@ -233,8 +233,10 @@ final class BeanWifi {
     return scoped.keys.contains { k in ["utun", "ipsec", "ppp", "tap", "tun"].contains { k.hasPrefix($0) } }
   }
 
+  /// VPN, the app in front, the phone locked (protected data gone: a passcode set, some seconds after the lock).
   static func context() -> [String: Any] {
-    ["vpn": vpn(), "front": Thread.isMainThread ? Recorder.foregroundApp : DispatchQueue.main.sync { Recorder.foregroundApp }]
+    let main = { ["front": Recorder.foregroundApp, "locked": !UIApplication.shared.isProtectedDataAvailable] }
+    return ["vpn": vpn()].merging(Thread.isMainThread ? main() : DispatchQueue.main.sync(execute: main)) { $1 }
   }
 
   /// Not in the background (active or inactive): what iOS asks of a hotspot join.
@@ -296,11 +298,11 @@ final class BeanWifi {
 
   /// The socket's state and path, the phone's Wi-Fi address (still the hotspot's 192.168.43.x?), what came, and
   /// keepalive false (no UDP keep-alive since 12-10, an A/B test of iOS stops; before, its state) and the screen kept on or
-  /// not: for the log of a read that stopped (BeanSync.wifiLoop()).
+  /// not, and context() (in front, locked): for the log of a read that stopped (BeanSync.wifiLoop()).
   func state() -> [String: Any] {
     let s = { (c: NWConnection?) in c.map { "\($0.state)" } ?? "none" }
     return ["socket": s(ws), "socket_path": BeanWifi.why(ws?.currentPath), "keepalive": false, "screen_on": Awake.on,
-            "ip": BeanWifi.wifiAddress() ?? "", "bytes": bytes]
+            "ip": BeanWifi.wifiAddress() ?? "", "bytes": bytes].merging(BeanWifi.context()) { $1 }
   }
 
   /// Each message as it comes: binary frames, or frames as hex text (OK, ACK and the like are not).

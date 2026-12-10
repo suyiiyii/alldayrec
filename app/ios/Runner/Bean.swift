@@ -757,10 +757,12 @@ final class BeanSync {
                  "backlog_s": owed["backlog_s"] ?? 0, "files": listing.files.count])
     wifiNote = nil
     if needList {  // a file just closed: its length
-      do { listing = try list() } catch let e as Gone {  // the page's step ends, not stuck at asked with its button off
-        log("bean_wifi_fail", "读文件列表时蓝牙断了（\(e)），没开热点", "warn", ["step": "list"])
-        wifiNote = ["code": "beanWifiGone"]; wifiEnd("done", "fail")
-        throw e
+      do { listing = try list() } catch {  // whatever it was, the page's step ends (not stuck at asked, its button off, the screen held)
+        let gone = error is Gone
+        log("bean_wifi_fail", gone ? "读文件列表时蓝牙断了（\(error)），没开热点" : "读文件列表没成（\(error)），没开热点", "warn",
+            ["step": "list", "error": "\(error)"])
+        wifiNote = gone ? ["code": "beanWifiGone"] : ["code": "beanWifiFailed", "detail": "\(error)"]; wifiEnd("done", "fail")
+        throw error
       }
     }
     owe()

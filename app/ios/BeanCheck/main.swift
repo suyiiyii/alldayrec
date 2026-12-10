@@ -177,6 +177,7 @@ final class FakeBean: BeanIo {
     case 0x1A0A: check(onWifi, true, "1A/0A answered over Wi-Fi only")
     case 0x1A0E:
       if dropOnList { script.insert({ throw BeanSync.Gone("gone while listing") }, at: 0); break }  // BLE goes before the answer
+      if silentList { break }  // no answer at all: ask() times out
       let page: [UInt8] = Bean.u16(p, 0) > 0 ? Bean.u16le(0) : listed.reduce(Bean.u16le(listed.count)) { $0 + Bean.le32($1.0) + Bean.le32($1.1) }
       push(0x1A0E, [page, Bean.le32(open), [0, 0, 0, 0]].flatMap { $0 })
     case 0x1A10:
@@ -233,7 +234,7 @@ final class FakeBean: BeanIo {
   }
   var holdCover = false, coverWork: [() -> Void] = []  // detach()'s work kept until run (a slow server), else run at once
   func detach(_ work: @escaping () -> Void) { if holdCover { coverWork.append(work) } else { work() } }
-  var wifiAsk = false, onWifi = false, dropOnWifi = false, dropOnWifiOff = 0, dropOnList = false
+  var wifiAsk = false, onWifi = false, dropOnWifi = false, dropOnWifiOff = 0, dropOnList = false, silentList = false
   var onSend: (Int) -> Void = { _ in }  // after the bean's answer to each command
   var hotspot: [UInt8]? = [1, 0x2B, 0xA8, 0xC0, 0xBB, 1]  // 1A/05's answer (nil: none)
   var ssids: Set<String> = []  // the names 1A/05 had: a repeated one gets an empty answer (Bean.wifiOn)
@@ -952,6 +953,31 @@ do {
   check(bean.sent.contains { $0[5] == 0x1A && $0[6] == 0x05 }, false)
   check(sync.wifiNote?["code"] as? String, "beanWifiGone")
   check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["done", "fail"])
+}
+
+/// The same, the list unanswered (1A/0E timing out, SU-666 review): any error there ends the fast transfer, the step
+/// done and the screen let go, not held while the page waits.
+do {
+  let dir = tmp()
+  let bean = FakeBean(t0)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  let b = t0 / 1000
+  bean.recording = true; bean.open = b; bean.list(b, 0)
+  bean.onTransfer = { file, _, _ in
+    bean.header(file, 0xFFFF_FFFF); bean.units(file, Array(0...99))
+    bean.push(0x1882, [0]); bean.complete(file)
+    bean.recording = false; bean.open = 0; bean.list(file, 100 * Bean.frameMs)
+    bean.onSend = { cmd in
+      if cmd == 0x0101 { bean.wifiAsk = true; bean.silentList = true; sync.wifiStep = ["step": "asked"]; check(Awake.on, true, "held from the tap") }
+    }
+  }
+  bean.script = Array(repeating: {}, count: 40)
+  do { try sync.session(since: t0 - 3_600_000, steps: "") } catch {}
+  check(bean.silentList, true, "the tap came")
+  check(bean.sent.contains { $0[5] == 0x1A && $0[6] == 0x05 }, false, "no hotspot")
+  check(sync.wifiNote?["code"] as? String, "beanWifiFailed")
+  check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["done", "fail"])
+  check(Awake.on, false, "the screen let go")
 }
 
 /// The bean answering no 1A/07 over Wi-Fi, tapped four times (#262 review P2-1): those misses are Wi-Fi's, not the
