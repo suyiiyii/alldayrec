@@ -1,9 +1,12 @@
 // The BLE recorder's record stream (firmware src/lr_store.h, reference client firmware/devkit/lr_sync.py), port of the
 // Android app's Store.kt: files of 'A' records (consecutive 10 ms Opus frames from `first`) and 'T' records (frame
 // `frame` was at the phone's `epochMs`), named boot << 16 | segment. A frame's wall time is its boot's nearest 'T' +
-// the frames since at the boot's rate (Store.bootRate, ~10 ms). Foundation only: app/ios/StoreCheck runs it on a Mac
-// and in CI (Linux).
+// the frames since at the boot's rate (Store.bootRate, ~10 ms). Foundation only (UIKit for Awake, where there is one):
+// app/ios/StoreCheck runs it on a Mac and in CI (Linux).
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 #if !canImport(ObjectiveC)
 /// Linux (StoreCheck in CI) has no autorelease pools: the body as is.
@@ -123,6 +126,22 @@ enum Store {
   var wrappedValue: T {
     get { l.lock(); defer { l.unlock() }; return v }
     set { l.lock(); v = newValue; l.unlock() }
+  }
+}
+
+/// Who keeps the screen on (iOS's idle timer off): the microphone's recording (Recorder), a bean's fast transfer
+/// (BeanSync.wifiStep). One set for both: the one ending leaves the screen on for the other.
+enum Awake {
+  private static var who: Set<String> = []
+  private static let l = NSLock()
+  static var on: Bool { l.lock(); defer { l.unlock() }; return !who.isEmpty }
+  static func hold(_ w: String, _ keep: Bool) {
+    l.lock()
+    if keep { who.insert(w) } else { who.remove(w) }
+    l.unlock()
+    #if canImport(UIKit)
+    DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = Awake.on }  // read on main: the last hold wins
+    #endif
   }
 }
 

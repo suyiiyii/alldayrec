@@ -2,7 +2,7 @@
 // person each time, the name being new each time), then a WebSocket over TLS to the bean, the one certificate the bean
 // has pinned (expired and not for its address: only for this endpoint, nothing else trusts it). Requests go as hex text,
 // answers come as binary 09 FF frames (ws/soundcore wifi.py, 0BSD; Eliqi797/open-feishu-recording-bean
-// PinnedRecorderLink.swift, MIT, for the endpoint, the pin, the keep-alive and the request headers; see
+// PinnedRecorderLink.swift, MIT, for the endpoint, the pin and the request headers; see
 // THIRD_PARTY_NOTICES.md). BeanSync (Bean.swift) does the rest, as over BLE; BeanLink carries its bytes here meanwhile.
 import CryptoKit
 import Foundation
@@ -18,11 +18,9 @@ final class BeanWifi {
   private let device: String, ssid: String, password: String
   private let q = DispatchQueue(label: "bean.wifi")
   @Shared private var ws: NWConnection?  // set once it is up: what goes after that ends receive()
-  private var udp: NWConnection?, keepAlive: DispatchSourceTimer?
   private let inbox = Inbox<[UInt8]?>()  // nil: the socket went
   @Shared private var seen: String?  // the certificate's pin, as it came
   @Shared private(set) var bytes: Int64 = 0
-  @Shared private var keptFailed = 0  // keep-alives iOS did not send (state())
   @Shared private var trail = ""  // a try's states, for its log
   @Shared private var lastVia = "?"  // a try's interfaces
   @Shared private var waitingWhy = ""  // why the socket's path is not there (localNetworkDenied: the permission refused)
@@ -96,8 +94,8 @@ final class BeanWifi {
         continue
       }
       if let mine = onHotspot() {
-        log("bean_wifi_join", "加入了豆子的热点（第 \(n + 1) 次，iOS 答复 \(applied) ms\(failure != nil ? "，本来就连着" : "")，再 \(BeanWifi.mono() - t1 - applied) ms 手机拿到了热点的地址 \(mine)），开始发 UDP 保活", nil,
-            ["ms": BeanWifi.mono() - t1, "apply_ms": applied, "try": n + 1, "ip": mine].merging(BeanWifi.context()) { $1 })
+        log("bean_wifi_join", "加入了豆子的热点（第 \(n + 1) 次，iOS 答复 \(applied) ms\(failure != nil ? "，本来就连着" : "")，再 \(BeanWifi.mono() - t1 - applied) ms 手机拿到了热点的地址 \(mine)），不发 UDP 保活，屏幕\(Awake.on ? "常亮" : "没设常亮")", nil,
+            ["ms": BeanWifi.mono() - t1, "apply_ms": applied, "try": n + 1, "ip": mine, "keepalive": false, "screen_on": Awake.on].merging(BeanWifi.context()) { $1 })
         joinedOnce = true
         break
       } else {
@@ -122,7 +120,6 @@ final class BeanWifi {
       throw Bean.Fail("join: not on the hotspot after 4 tries", note: "beanWifiNoJoin")
     }
     let joined = BeanWifi.mono() - t0
-    keep()
     var tries = 0, why = ""
     // up to 90 s: the hotspot's address coming up, and the first time iOS's local network question (21:25 11-08: three
     // tries of 15 s went while it was unanswered, most likely)
@@ -205,25 +202,6 @@ final class BeanWifi {
     pump(c)
   }
 
-  /// The keep-alive, every 100 ms from the join on, the socket not waited for (ws/soundcore, Eliqi797: before the
-  /// WebSocket; 11-24 a hotspot joined and never up had none at all), until close().
-  private func keep() {
-    let u = NWConnection(host: .init(BeanWifi.host), port: 32003, using: {
-      let p = NWParameters.udp
-      p.requiredInterfaceType = .wifi
-      return p
-    }())
-    u.start(queue: q)
-    udp = u
-    let timer = DispatchSource.makeTimerSource(queue: q)
-    timer.schedule(deadline: .now(), repeating: 0.1)  // ws/soundcore's 100 ms (1 s till 45)
-    timer.setEventHandler { [weak self, weak u] in
-      u?.send(content: Data("soundcore-keep-alive-unicast".utf8), completion: .contentProcessed { if $0 != nil { self?.keptFailed += 1 } })
-    }
-    timer.resume()
-    keepAlive = timer
-  }
-
   /// The phone's address on the hotspot (its DHCP gives 192.168.43.x), within 10 s of iOS's answer; nil: iOS said joined
   /// and is not. No entitlement needed, unlike NEHotspotNetwork.fetchCurrent. Waiting longer does not help: 11-10 the
   /// phone stayed on the Wi-Fi before for all of 20 s, as for 8 s twice on 11-08/09; the second try asks nothing
@@ -255,8 +233,10 @@ final class BeanWifi {
     return scoped.keys.contains { k in ["utun", "ipsec", "ppp", "tap", "tun"].contains { k.hasPrefix($0) } }
   }
 
+  /// VPN, the app in front, the phone locked (protected data gone: a passcode set, some seconds after the lock).
   static func context() -> [String: Any] {
-    ["vpn": vpn(), "front": Thread.isMainThread ? Recorder.foregroundApp : DispatchQueue.main.sync { Recorder.foregroundApp }]
+    let main = { ["front": Recorder.foregroundApp, "locked": !UIApplication.shared.isProtectedDataAvailable] }
+    return ["vpn": vpn()].merging(Thread.isMainThread ? main() : DispatchQueue.main.sync(execute: main)) { $1 }
   }
 
   /// Not in the background (active or inactive): what iOS asks of a hotspot join.
@@ -316,12 +296,13 @@ final class BeanWifi {
     UploadPath.device = device
   }
 
-  /// The socket's and the keep-alive's states and paths, the phone's Wi-Fi address (still the hotspot's 192.168.43.x?),
-  /// what came: for the log of a read that stopped (BeanSync.wifiLoop()).
+  /// The socket's state and path, the phone's Wi-Fi address (still the hotspot's 192.168.43.x?), what came, and
+  /// keepalive false (no UDP keep-alive since 12-10, an A/B test of iOS stops; before, its state) and the screen kept on or
+  /// not, and context() (in front, locked): for the log of a read that stopped (BeanSync.wifiLoop()).
   func state() -> [String: Any] {
     let s = { (c: NWConnection?) in c.map { "\($0.state)" } ?? "none" }
-    return ["socket": s(ws), "socket_path": BeanWifi.why(ws?.currentPath), "keepalive": s(udp), "keepalive_path": BeanWifi.why(udp?.currentPath),
-            "keepalive_failed": keptFailed, "ip": BeanWifi.wifiAddress() ?? "", "bytes": bytes]
+    return ["socket": s(ws), "socket_path": BeanWifi.why(ws?.currentPath), "keepalive": false, "screen_on": Awake.on,
+            "ip": BeanWifi.wifiAddress() ?? "", "bytes": bytes].merging(BeanWifi.context()) { $1 }
   }
 
   /// Each message as it comes: binary frames, or frames as hex text (OK, ACK and the like are not).
@@ -377,8 +358,6 @@ final class BeanWifi {
   /// FINISH (the SDK's goodbye), the socket closed and the hotspot forgotten: iOS goes back to the Wi-Fi it had.
   func close() {
     try? text("FINISH")
-    keepAlive?.cancel(); keepAlive = nil
-    udp?.cancel(); udp = nil
     ws?.cancel(); ws = nil
     NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
     monitor?.cancel(); monitor = nil
