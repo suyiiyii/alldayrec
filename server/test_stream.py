@@ -20,7 +20,7 @@ from alldayrec import device_pipeline
 from alldayrec import qwen_stream
 from alldayrec import ws
 from alldayrec.tenant import T
-from test_backlog import DEVICE, SR, flac, heard, rig, save, st, tone
+from test_backlog import DEVICE, SR, flac, hear, heard, rig, save, st, tone
 
 
 class FakeSession:
@@ -150,6 +150,132 @@ def test_stream_idle(tmp_path, monkeypatch):
             assert [c["error"] for c in calls] == [None] * 3, calls
             assert len(st().latency) == 4, "counted over the watch, not per session"
             tg.cancel_scope.cancel()
+
+    anyio.run(run)
+
+
+class DownSession(FakeSession):
+    """FakeSession that fails to open while `down` (the first `down` sessions; math.inf: all), as an account in arrears
+    does (11-29)."""
+    down = math.inf
+
+    async def __aenter__(self):
+        await super().__aenter__()
+        if len(FakeSession.opened) <= self.down:
+            raise RuntimeError("qwen stream: Arrearage Access denied, please make sure your account is in good standing.")
+        return self
+
+
+def stream_down(tmp_path, monkeypatch, caplog, window):
+    """test_stream_drafts' world with DownSession: the final layer's engine (window drafts try it first) and
+    ENGINE_FALLBACK `fb` as given (window: [engine, fb]), sessions retried after 3 s; the tones and their times."""
+    rig(tmp_path, monkeypatch, window[0])
+    monkeypatch.setattr(asr, "DRAFT_ENGINE", "qwen-stream")
+    monkeypatch.setattr(asr, "ENGINE_FALLBACK", "fb")
+    monkeypatch.setitem(asr.PROVIDERS, "fb", window[1])
+    monkeypatch.setattr(qwen_stream, "Session", DownSession)
+    monkeypatch.setattr(FakeSession, "ends_first", False)
+    monkeypatch.setattr(device_pipeline, "STREAM_RETRY_S", 3)
+    FakeSession.opened = []
+    caplog.set_level("INFO", "live")
+
+    async def broadcast(msg):
+        pass
+    monkeypatch.setattr(ws, "broadcast", broadcast)
+    n = 4
+    now = np.concatenate([np.concatenate([tone(7 + j, 2), np.zeros(3 * SR, np.int16)]) for j in range(n)])
+    return [flac(now[k * SR:(k + 1) * SR]) for k in range(len(now) // SR)], dt.datetime.fromtimestamp(round(time.time()) + 2)
+
+
+async def feed(pieces, live0):
+    for k, body in enumerate(pieces):
+        await anyio.sleep(live0.timestamp() + k + 1 - time.time())
+        await anyio.to_thread.run_sync(save, live0 + dt.timedelta(seconds=k), body)
+
+
+def draft_calls() -> list[tuple[str, bool]]:
+    return [(c["engine"], c["error"] is None) for c in db.conn().execute("SELECT engine, error FROM calls WHERE kind = 'draft' ORDER BY rowid")]
+
+
+def logged(caplog, words: str) -> int:
+    return sum(words in r.getMessage() for r in caplog.records)
+
+
+async def arrears(x, partial=None):
+    raise RuntimeError("qwen HTTP 402: Arrearage")
+
+
+def test_stream_down_drafts_by_window(tmp_path, monkeypatch, caplog):
+    """Sessions failing (the account in arrears): the drafts come from draft passes, the final layer's engine failing
+    as well and ENGINE_FALLBACK hearing them, every try in the calls table; a session tried again every
+    STREAM_RETRY_S, not every second; the switch said once in the log."""
+    pieces, live0 = stream_down(tmp_path, monkeypatch, caplog, [arrears, hear])
+
+    async def run():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(device_pipeline.pipeline, DEVICE)
+            await feed(pieces, live0)
+            for _ in range(20):
+                if len(db.drafts("", None, DEVICE)) >= 4:
+                    break
+                await anyio.sleep(0.5)
+            drafts = db.drafts("", None, DEVICE)
+            assert [r["text"] for r in drafts] == ["7", "8", "9", "10"], drafts
+            assert all(r["engine"] == "fb" and r["state"] == "draft" for r in drafts), drafts
+            calls = draft_calls()
+            stream = [ok for e, ok in calls if e == "qwen-stream"]
+            assert stream and not any(stream) and len(stream) <= 1 + 25 // 3, calls  # every 3 s, not every second
+            assert (asr.ENGINE, False) in calls and ("fb", True) in calls, calls
+            assert {e for e, _ in calls} == {"qwen-stream", asr.ENGINE, "fb"}, calls
+            assert logged(caplog, "draft stream down") == 1 and logged(caplog, "draft stream back") == 0
+            tg.cancel_scope.cancel()
+
+    anyio.run(run)
+
+
+def test_stream_back_takes_drafts_back(tmp_path, monkeypatch, caplog):
+    """The first session fails: draft passes draft until the next session, STREAM_RETRY_S later, works and takes the
+    drafts back; every tone a draft once, in order; down and back once each in the log."""
+    pieces, live0 = stream_down(tmp_path, monkeypatch, caplog, [arrears, hear])
+    monkeypatch.setattr(DownSession, "down", 1)
+
+    async def run():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(device_pipeline.pipeline, DEVICE)
+            await feed(pieces, live0)
+            for _ in range(20):
+                if len(db.drafts("", None, DEVICE)) >= 4:
+                    break
+                await anyio.sleep(0.5)
+            drafts = db.drafts("", None, DEVICE)
+            assert [r["text"] for r in drafts] == ["7", "8", "9", "10"], drafts
+            engines = [r["engine"] for r in drafts]
+            assert engines[0] == "fb" and engines[-1] == "qwen-stream" and engines == sorted(engines), engines  # fb ... then qwen-stream
+            assert len(FakeSession.opened) >= 2
+            assert logged(caplog, "draft stream down") == 1 and logged(caplog, "draft stream back") == 1
+            tg.cancel_scope.cancel()
+
+    anyio.run(run)
+
+
+def test_stream_and_window_down(tmp_path, monkeypatch, caplog):
+    """Sessions and both window engines failing: no drafts, the pipeline goes on, sessions and draft passes tried
+    again and again, the error in the device's draft state; down said once."""
+    pieces, live0 = stream_down(tmp_path, monkeypatch, caplog, [arrears, arrears])
+
+    async def run():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(device_pipeline.pipeline, DEVICE)
+            await feed(pieces, live0)
+            await anyio.sleep(3)
+            assert db.drafts("", None, DEVICE) == []
+            calls = draft_calls()
+            assert not any(ok for _, ok in calls), calls
+            assert sum(e == "qwen-stream" for e, _ in calls) >= 3, calls
+            assert sum(e == "fb" for e, _ in calls) >= 2 and sum(e == asr.ENGINE for e, _ in calls) >= 2, calls
+            assert "Arrearage" in st().draft["error"], st().draft
+            assert logged(caplog, "draft stream down") == 1
+            tg.cancel_scope.cancel()  # the pipeline still runs: a part that ended would have ended it, and this test
 
     anyio.run(run)
 

@@ -177,6 +177,12 @@ async def local(x: np.ndarray, partial=None) -> list[dict]:
 PROVIDERS = {"volc": volc, "qwen": qwen, "stepfun": stepfun, "stepfun-sse": stepfun_sse, "stepfun-file": stepfun_file, "local": local}
 
 
+def window_engine() -> str:
+    """Who hears a whole window for the draft layer (draft passes, a spoken question): DRAFT_ENGINE when it takes one,
+    else (qwen-stream is a session) the final layer's; ENGINE_FALLBACK after it as ever (engine_segs)."""
+    return DRAFT_ENGINE if DRAFT_ENGINE in PROVIDERS else ENGINE
+
+
 async def upload(data: bytes, content_type: str) -> str:
     """A file up through the upload bridge (ASR_UPLOAD_BRIDGE_URL: POST {filename, content_type} -> {upload_url,
     download_url}, then a presigned PUT); its download URL, for a provider to fetch."""
