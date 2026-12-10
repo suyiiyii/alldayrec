@@ -65,8 +65,9 @@ String progressText(num doneKb, num totalKb) => '${sizeText(doneKb, 2)} / ${size
 /// The steps of a bean's Wi-Fi fast transfer the device page counts: hotspot, join, socket, transfer, back to Bluetooth.
 const wifiSteps = 5;
 
-/// The hotspots a fast transfer opens anew at most after the bean stopped sending, since the tap (BeanSync.tries).
-const wifiReopens = 3;
+/// The hotspots a fast transfer opens anew at most after the bean stopped sending, since the tap, each after one that
+/// brought audio new to the phone (BeanSync.reopens).
+const wifiReopens = 8;
 
 /// A fast transfer's step (BeanSync.wifiStep) on the device page: what goes on, its number of [wifiSteps] (null: before
 /// the first), the bytes while it transfers and which hotspot anew it is on (null: the tap's own); null once it is over

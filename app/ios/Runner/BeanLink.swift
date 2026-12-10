@@ -54,6 +54,9 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   @Shared var wifiWanted = false
   @Shared private var wifi: BeanWifi?  // while there is one, BeanSync's bytes go over it
   private var wifiHeard = false  // on q: an advertisement of the bean logged in this fast transfer (bean_wifi_ble)
+  @Shared private var back = false  // the app in the background (away())
+  private var wifiTask = UIBackgroundTaskIdentifier.invalid  // on main: wentBack()'s, until find() asks for the bean again
+  private var observers: [NSObjectProtocol] = []  // on main
 
   /// What the link does, as a code the app words (recorder_status.dart): the session's while one runs.
   var state: [String: Any] { inSession ? sync.state : linkState }
@@ -82,10 +85,31 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     _ = BeanLink.path  // start the monitor now: one started on the first read still reports [] unsatisfied
     q.sync { central = CBCentralManager(delegate: self, queue: q, options: [CBCentralManagerOptionRestoreIdentifierKey: BeanLink.restoreId]) }
     Thread.detachNewThread { self.loop() }
+    DispatchQueue.main.async { [self] in
+      back = UIApplication.shared.applicationState == .background
+      let c = NotificationCenter.default
+      observers = [c.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in self?.wentBack(true) },
+                   c.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in self?.wentBack(false) }]
+    }
+  }
+
+  /// The app to the background or back. Mid fast transfer iOS suspends it within seconds and the transfer with it (12-09:
+  /// 6 h, the bean's hotspot on, BLE not asked for): BeanSync ends it (away()), the time to leave the hotspot and ask for
+  /// the bean again (find()) a background task's.
+  private func wentBack(_ on: Bool) {
+    back = on
+    guard on, wifiTask == .invalid, ["hotspot", "join", "socket", "transfer"].contains(sync.wifiStep?["step"] as? String ?? "") else { return }
+    wifiTask = UIApplication.shared.beginBackgroundTask(withName: "wifi") { [weak self] in self?.wifiDone() }  // not ended on expiry = killed
+  }
+
+  private func wifiDone() {
+    DispatchQueue.main.async { [self] in if wifiTask != .invalid { UIApplication.shared.endBackgroundTask(wifiTask); wifiTask = .invalid } }
   }
 
   func stop() {
     on = false
+    DispatchQueue.main.async { [self] in observers.forEach { NotificationCenter.default.removeObserver($0) }; observers = [] }
+    wifiDone()
     notes.put(nil)
     q.sync {
       abort()
@@ -167,6 +191,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
       return held
     }
     scanTiming(["phase": id, "event": "registration_returned", "reason": reason, "request": known != nil, "held": held])
+    wifiDone()  // a fast transfer the app went to the background in is over: iOS wakes it for the bean
     var p: (CBPeripheral, String)?
     while p == nil && on && poweredOn && prefs.string(forKey: "bleName") == name && mono() - t0 < budget { sync.wifiWait(); p = found.poll(1) }
     // time up, or an app suspended past it woken by the request completing: what woke it comes in now
@@ -321,6 +346,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
   func piece() { files += 1 }
   func wifiAsked() -> Bool { defer { wifiWanted = false }; return wifiWanted }
+  func away() -> Bool { back }
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws {
     q.sync { wifiHeard = false }
     let w = BeanWifi(device: name, ssid: ssid, password: password)

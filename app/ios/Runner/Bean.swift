@@ -32,7 +32,7 @@ enum Bean {
   }
   /// wifiLoop()'s ends that, nothing read, the device page says (BeanSync.wifiNote)
   static let wifiEnds = ["豆子没回音": "beanWifiNoAnswer", "豆子开始录音，回蓝牙": "beanWifiRecording",
-                         "豆子一直忙（code 4）": "beanWifiBusy", "30 s 没收到单元": "beanWifiNoUnits"]
+                         "豆子一直忙（code 4）": "beanWifiBusy", "30 s 没收到单元": "beanWifiNoUnits", "App 进了后台": "beanWifiBackground"]
 
   static func isBean(_ name: String?) -> Bool { name?.range(of: "^D3200-[0-9A-F]{4}$", options: .regularExpression) != nil }
 
@@ -309,6 +309,8 @@ protocol BeanIo: AnyObject {
   func notifications() -> [String: Any]
   /// The fast transfer was asked for (once: reading it clears it).
   func wifiAsked() -> Bool
+  /// The app is in the background (iOS suspends it within seconds): a fast transfer ends (wifiLoop(), wifi()).
+  func away() -> Bool
   /// prefs wifiOpen:<tag>, a hotspot asked for (the next session sends 1A/02), and wifiAt:<tag>, when the fast transfer
   /// under way began (0: none): across the app being killed; unbinding forgets the second.
   func wifiKeep(_ open: Bool, _ fastAt: Int64)
@@ -351,6 +353,9 @@ final class BeanSync {
   struct Again: Error, CustomStringConvertible { let description: String; var naturalRollover = false }
 
   static let tries = 3
+  /// Hotspots opened anew after a stop since the tap, each after one that brought units new to the phone (wifiLoop()):
+  /// 12-10 every hotspot sent 3–8 min of audio and stopped, and `tries` of them left the rest to BLE
+  static let reopens = 8
   static let dayTries = 10  // reads of a closed file that left it short before it waits a day (tried())
   static let paceMs: Int64 = 200  // between transfers (ws/soundcore: the SDK's 200 ms)
   static let wifiDoneMs: Int64 = 600  // over Wi-Fi after a file's 1A/0A answered, before the next 1A/07 (Feishu's SDK)
@@ -737,6 +742,12 @@ final class BeanSync {
   /// it is on still.
   private func wifi() throws {
     if recording { return wifiRecording() }
+    if io.away() {  // a new hotspot after a stop, BLE back with the app in the background: iOS would join none
+      log("bean_wifi_skip", "App 在后台，不开新热点，结束快传，接着用蓝牙", fields: ["away": true, "reopens": wifiReopens])
+      if wifiGot == 0 { wifiNote = ["code": "beanWifiBackground"] }
+      wifiEnd("done", "fail")
+      return
+    }
     let battery = hw["battery"] as? Int
     log("bean_wifi_start", "开始 Wi-Fi 快传（\(wifiReopens > 0 ? "重开热点，第 \(wifiReopens) 次" : "手动")）：" +
         "电量 \(battery.map { "\($0)%" } ?? "?")，没在录音，积压 \(owed["backlog_s"] ?? 0) s",
@@ -840,6 +851,9 @@ final class BeanSync {
         at = t; was = wifiUnits
       }
       let why: String? = try autoreleasepool {
+        // 12-09: the app in the background mid-transfer, iOS suspended it, the bean's hotspot on 6 h and no BLE: the
+        // hotspot left now, while BeanLink's background task lasts, and BLE asked for again
+        if io.away() { return "App 进了后台" }
         if recording { return "豆子开始录音，回蓝牙" }  // its button: it answers nothing over Wi-Fi then (wifiRecording())
         if xfer == nil {
           if io.now() < quietUntil { if let f = try next(quietUntil - io.now()) { try take(f) }; return nil }
@@ -870,12 +884,14 @@ final class BeanSync {
         // the bean's, not iOS's: 11-23 the phone still on the hotspot (its address, the socket ready) and the same socket's
         // ask unanswered; 11-19/20 a new socket on the same hotspot 0 of 5 (TLS errors, or up and no 1A/07 answered); a new
         // hotspot right after a stop sent each time (6 of 6, by hand). So the hotspot off and a new one (the next session:
-        // 1A/02, then wifi(); iOS asks the person again, the name being new), up to `tries` times since the last tap
-        let reopen = x.last >= 0 && wifiReopens < BeanSync.tries
+        // 1A/02, then wifi(); iOS asks the person again, the name being new), while each hotspot brings units new to
+        // the phone (none: it ends), up to `reopens` since the last tap
+        let reopen = wifiUnits > wifiDupes && wifiReopens < BeanSync.reopens
         if reopen { wifiReopens += 1; wifiNext = true }
         log("bean_wifi_stall", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后 \(idle / 1000) s 没收到单元，" +
             (reopen ? "关掉热点，新开一个再要（第 \(wifiReopens) 次）" : "结束快传"), "warn",
-            ["file": x.file, "seq": x.last, "units": x.units, "reopen": reopen, "reopens": wifiReopens].merging(io.wifiState()) { $1 })
+            ["file": x.file, "seq": x.last, "units": x.units, "new": wifiUnits - wifiDupes, "reopen": reopen, "reopens": wifiReopens]
+              .merging(io.wifiState()) { $1 })
         return "\(idle / 1000) s 没收到单元"
       }
       if let why { return why }

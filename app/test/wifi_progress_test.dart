@@ -52,14 +52,14 @@ void main() {
         {'step': 'transfer', 'reopen': 3}, {'step': 'back', 'end': 'part', 'reopen': 3}, {'step': 'transfer', 'reopen': 0},
       ]) line(zh, w)
     ], [
-      '正在让录音豆换个新热点（第 1/3 次），系统问要不要加入时请马上点「加入」…',
+      '正在让录音豆换个新热点（第 1/8 次），系统问要不要加入时请马上点「加入」…',
       '正在让录音豆开热点… | 第 1/5 步 | 第 1 次重开',
       '正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入）… | 第 2/5 步 | 第 2 次重开',
       '正在传输 | 21.30 MB / 66.3 MB | 第 4/5 步 | 第 3 次重开',
       '正在连回蓝牙… | 第 5/5 步 | 第 3 次重开',
       '正在传输 | 21.30 MB / 66.3 MB | 第 4/5 步',
     ]);
-    expect(line(en, {'step': 'reopen', 'reopen': 2}), 'Asking the bean for a new hotspot (2 of 3); answer Join right away when asked…');
+    expect(line(en, {'step': 'reopen', 'reopen': 2}), 'Asking the bean for a new hotspot (2 of 8); answer Join right away when asked…');
     expect(line(en, {'step': 'join', 'try': 2, 'reopen': 1}), 'Joining the bean\'s Wi‑Fi… (try 2) | Step 2 of 5 | hotspot reopened (1)');
     expect(line(en, {'step': 'socket', 'try': 2}), 'Connecting to the bean… (try 2) | Step 3 of 5');
     expect(line(en, {'step': 'transfer'}), 'Transferring | 21.30 MB / 66.3 MB | Step 4 of 5');
@@ -72,11 +72,11 @@ void main() {
     expect(wifiEndText(zh, {'end': 'none'}), '录音都在手机上了，不用快传');
     expect(wifiEndText(zh, {'end': 'fail'}), 'Wi‑Fi 快传没成，已回到蓝牙');
     expect(wifiEndText(en, {'end': 'all', 's': 2100, 'ms': 16400}), 'Done: 35 min of recording in 16 s');
-    // the three new hotspots used up: what Wi-Fi got, Bluetooth the rest; fewer, the usual half way
-    expect(wifiEndText(zh, {'end': 'part', 's': 40, 'ms': 41000, 'reopen': 3}), '热点重开了 3 次：Wi‑Fi 传了 40 秒录音，用时 41 秒；剩下的改用蓝牙');
-    expect(wifiEndText(en, {'end': 'part', 's': 40, 'ms': 41000, 'reopen': 3}),
-        'Hotspot reopened 3 times: Wi‑Fi got 40 s of recording in 41 s; Bluetooth fetches the rest');
-    expect(wifiEndText(zh, {'end': 'part', 's': 720, 'ms': 16000, 'reopen': 1}), '停在半路：取回 12 分钟录音，用时 16 秒；剩下的由蓝牙接着取');
+    // the eight new hotspots used up: what Wi-Fi got, Bluetooth the rest; fewer, the usual half way
+    expect(wifiEndText(zh, {'end': 'part', 's': 40, 'ms': 41000, 'reopen': 8}), '热点重开了 8 次：Wi‑Fi 传了 40 秒录音，用时 41 秒；剩下的改用蓝牙');
+    expect(wifiEndText(en, {'end': 'part', 's': 40, 'ms': 41000, 'reopen': 8}),
+        'Hotspot reopened 8 times: Wi‑Fi got 40 s of recording in 41 s; Bluetooth fetches the rest');
+    expect(wifiEndText(zh, {'end': 'part', 's': 720, 'ms': 16000, 'reopen': 3}), '停在半路：取回 12 分钟录音，用时 16 秒；剩下的由蓝牙接着取');
     expect(wifiEndText(zh, null), isNull);
   });
 
@@ -326,7 +326,7 @@ void main() {
     }
     expect(seen, [
       '正在传输 | 第 4/5 步',
-      '正在让录音豆换个新热点（第 1/3 次），系统问要不要加入时请马上点「加入」… | ',
+      '正在让录音豆换个新热点（第 1/8 次），系统问要不要加入时请马上点「加入」… | ',
       '正在让录音豆开热点… | 第 1/5 步 · 第 1 次重开',
       '正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入）… | 第 2/5 步 · 第 1 次重开',
       '正在连接录音豆… | 第 3/5 步 · 第 1 次重开',
@@ -339,17 +339,17 @@ void main() {
     expect(find.text('传完了：35 分钟录音，用时 30 秒'), findsOneWidget);
     expect(tile('Wi‑Fi 快传').onTap, isNotNull);
 
-    // the three used up: back over Bluetooth with what Wi-Fi got, the last hotspot's failure not the summary
+    // the eight used up: back over Bluetooth with what Wi-Fi got, the last hotspot's failure not the summary
     await tester.pumpWidget(const SizedBox());
-    await open(tester, at: {'step': 'back', 'end': 'part', 's': 40, 'ms': 41000, 'reopen': 3}, locale: const Locale('zh'));
+    await open(tester, at: {'step': 'back', 'end': 'part', 's': 40, 'ms': 41000, 'reopen': 8}, locale: const Locale('zh'));
     note = {'code': 'beanWifiNoUnits'};
     await tester.pump(fastEvery);
     await tester.pump();
-    expect(find.text('第 5/5 步 · 第 3 次重开 · 热点重开了 3 次：Wi‑Fi 传了 40 秒录音，用时 41 秒；剩下的改用蓝牙'), findsOneWidget);
+    expect(find.text('第 5/5 步 · 第 8 次重开 · 热点重开了 8 次：Wi‑Fi 传了 40 秒录音，用时 41 秒；剩下的改用蓝牙'), findsOneWidget);
     step = {...step!, 'step': 'done'};
     await tester.pump(const Duration(seconds: 2));  // Bluetooth back: the 2 s status
     await tester.pump();
-    expect(find.text('热点重开了 3 次：Wi‑Fi 传了 40 秒录音，用时 41 秒；剩下的改用蓝牙'), findsOneWidget);
+    expect(find.text('热点重开了 8 次：Wi‑Fi 传了 40 秒录音，用时 41 秒；剩下的改用蓝牙'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 
