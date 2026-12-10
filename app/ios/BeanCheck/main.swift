@@ -177,6 +177,7 @@ final class FakeBean: BeanIo {
     case 0x1A0A: check(onWifi, true, "1A/0A answered over Wi-Fi only")
     case 0x1A0E:
       if dropOnList { script.insert({ throw BeanSync.Gone("gone while listing") }, at: 0); break }  // BLE goes before the answer
+      if silentList { break }  // no answer at all: ask() times out
       let page: [UInt8] = Bean.u16(p, 0) > 0 ? Bean.u16le(0) : listed.reduce(Bean.u16le(listed.count)) { $0 + Bean.le32($1.0) + Bean.le32($1.1) }
       push(0x1A0E, [page, Bean.le32(open), [0, 0, 0, 0]].flatMap { $0 })
     case 0x1A10:
@@ -233,7 +234,7 @@ final class FakeBean: BeanIo {
   }
   var holdCover = false, coverWork: [() -> Void] = []  // detach()'s work kept until run (a slow server), else run at once
   func detach(_ work: @escaping () -> Void) { if holdCover { coverWork.append(work) } else { work() } }
-  var wifiAsk = false, onWifi = false, dropOnWifi = false, dropOnWifiOff = 0, dropOnList = false
+  var wifiAsk = false, onWifi = false, dropOnWifi = false, dropOnWifiOff = 0, dropOnList = false, silentList = false
   var onSend: (Int) -> Void = { _ in }  // after the bean's answer to each command
   var hotspot: [UInt8]? = [1, 0x2B, 0xA8, 0xC0, 0xBB, 1]  // 1A/05's answer (nil: none)
   var ssids: Set<String> = []  // the names 1A/05 had: a repeated one gets an empty answer (Bean.wifiOn)
@@ -954,6 +955,31 @@ do {
   check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["done", "fail"])
 }
 
+/// The same, the list unanswered (1A/0E timing out, SU-666 review): any error there ends the fast transfer, the step
+/// done and the screen let go, not held while the page waits.
+do {
+  let dir = tmp()
+  let bean = FakeBean(t0)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  let b = t0 / 1000
+  bean.recording = true; bean.open = b; bean.list(b, 0)
+  bean.onTransfer = { file, _, _ in
+    bean.header(file, 0xFFFF_FFFF); bean.units(file, Array(0...99))
+    bean.push(0x1882, [0]); bean.complete(file)
+    bean.recording = false; bean.open = 0; bean.list(file, 100 * Bean.frameMs)
+    bean.onSend = { cmd in
+      if cmd == 0x0101 { bean.wifiAsk = true; bean.silentList = true; sync.wifiStep = ["step": "asked"]; check(Awake.on, true, "held from the tap") }
+    }
+  }
+  bean.script = Array(repeating: {}, count: 40)
+  do { try sync.session(since: t0 - 3_600_000, steps: "") } catch {}
+  check(bean.silentList, true, "the tap came")
+  check(bean.sent.contains { $0[5] == 0x1A && $0[6] == 0x05 }, false, "no hotspot")
+  check(sync.wifiNote?["code"] as? String, "beanWifiFailed")
+  check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["done", "fail"])
+  check(Awake.on, false, "the screen let go")
+}
+
 /// The bean answering no 1A/07 over Wi-Fi, tapped four times (#262 review P2-1): those misses are Wi-Fi's, not the
 /// file's BLE tries, so BLE still reads all of it after.
 do {
@@ -1170,7 +1196,8 @@ for drops in [1, BeanSync.tries] {
 
 /// Over Wi-Fi units came, then none, and none for the rest of that hotspot whatever is asked (11-23: the phone still on it,
 /// the same socket's ask unanswered): 10 s on, the hotspot off (1A/02) and a
-/// new one asked for (1A/05, a new name) in the next session, where the rest comes over Wi-Fi.
+/// new one asked for (1A/05, a new name) in the next session, where the rest comes over Wi-Fi. The screen kept on
+/// (Awake) from the tap to done, the new hotspot's wait included, then left to the microphone's hold.
 do {
   let dir = tmp(), chunks = dir.appendingPathComponent("chunks")
   let bean = FakeBean(t0)
@@ -1184,7 +1211,11 @@ do {
   bean.script = Array(repeating: {}, count: 60)
   let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: chunks, io: bean)
   var steps: [String] = []  // the device page's steps (wifiStep) and their hotspot anew, in order
-  func step() { steps.append("\(sync.wifiStep?["step"] as? String ?? "nil")/\(sync.wifiStep?["reopen"] as? Int ?? -1)") }
+  var awake: [Bool] = []  // Awake.on at each step
+  func step() { steps.append("\(sync.wifiStep?["step"] as? String ?? "nil")/\(sync.wifiStep?["reopen"] as? Int ?? -1)"); awake.append(Awake.on) }
+  Awake.hold("bean", false)  // whatever a check before left
+  sync.wifiStep = ["step": "asked"]  // the tap (Recorder)
+  check(Awake.on, true, "the screen on from the tap")
   bean.onJoin = step
   bean.onSend = { cmd in if cmd == 0x1A02 || cmd == 0x1A05 { step() } }
   let stop = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
@@ -1216,6 +1247,13 @@ do {
   bean.script = Array(repeating: {}, count: 5)
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["done", "all"], "Bluetooth back")
+  check(awake, steps.map { !$0.hasPrefix("done/") }, "the screen on till done, the new hotspot's wait too: \(steps)")
+  check(Awake.on, false, "the screen left to iOS once done")
+  Awake.hold("mic", true)  // the microphone recording: a fast transfer ending does not turn its screen off
+  sync.wifiStep = ["step": "asked"]; sync.wifiStep = ["step": "done", "end": "none"]
+  check(Awake.on, true, "the microphone's hold kept")
+  Awake.hold("mic", false)
+  check(Awake.on, false)
 }
 
 /// BeanWifi.open()'s tries iOS said joined, the phone not on the hotspot, as they came (apply ms, ms from the hotspot up
