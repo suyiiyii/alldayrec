@@ -1976,6 +1976,12 @@ abstract class AppLocalizations {
   /// **'上次 Wi‑Fi 快传没成：App 不在前台，手机不让加入热点；快传期间留在这个页面'**
   String get beanWifiBackground;
 
+  /// No description provided for @beanWifiLeft.
+  ///
+  /// In zh, this message translates to:
+  /// **'App 进了后台，快传已结束；回到这个页面再点一次'**
+  String get beanWifiLeft;
+
   /// No description provided for @beanWifiNoJoin.
   ///
   /// In zh, this message translates to:

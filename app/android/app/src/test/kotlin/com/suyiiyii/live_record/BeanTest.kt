@@ -1997,42 +1997,96 @@ class BeanTest {
         assertEquals("Bluetooth back", listOf("done", "all"), listOf(sync.wifiStep?.get("step"), sync.wifiStep?.get("end")))
     }
 
-    /** A bean that stops on every hotspot: TRIES new ones since the tap, then the fast transfer ends and BLE reads the
-     *  rest; a tap after it starts the count again. */
+    /** A bean that stops on every hotspot, each one having sent units new to the phone: WIFI_REOPENS new ones since the
+     *  tap (12-10: 3 were not enough), then the fast transfer ends and BLE reads the rest; a tap after it starts the
+     *  count again. */
     @Test fun wifiStopsOnEveryHotspot() {
         val dir = Files.createTempDirectory("bean").toFile()
-        val bean = wifiBean(); val a = wt0 / 1000 - 600
-        bean.wifiAsk = true
+        val bean = wifiBean(); val a = wt0 / 1000 - 600; val total = 6000L
+        bean.listed[a] = total * 20; bean.wifiAsk = true
         val heard = mutableSetOf<Int>()  // the hotspots that sent: each one once, then silent
         bean.onTransfer = { file, from, _ ->
             if (!(bean.onWifi && bean.joins.size in heard)) {
-                bean.header(file, 3000L * Bean.UNIT)
+                bean.header(file, total * Bean.UNIT)
                 if (bean.onWifi) { heard += bean.joins.size; bean.units(file, (from until from + 500).toList(), ms = 1) }
-                else { bean.units(file, (from until 3000L).toList(), last = 2999, ms = 1); bean.complete(file) }
+                else { bean.units(file, (from until total).toList(), last = total - 1, ms = 1); bean.complete(file) }
             }
         }
         val sync = wifiSync(bean, dir)
-        repeat(1 + BeanSync.TRIES) { n ->
+        val n = BeanSync.WIFI_REOPENS
+        repeat(1 + n) { i ->
             bean.script.clear(); repeat(60) { bean.script += {} }
             val stop = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
             assertTrue(stop.message, "10 s 没收到单元" in stop.message!!)
-            // a new hotspot next, its number; the last: back, part, all four hotspots' audio (500 units each)
-            assertEquals(if (n < BeanSync.TRIES) listOf("reopen", n + 1) else listOf("back", BeanSync.TRIES),
+            // a new hotspot next, its number; the last: back, part, all nine hotspots' audio (500 units each)
+            assertEquals(if (i < n) listOf("reopen", i + 1) else listOf("back", n),
                 listOf(sync.wifiStep?.get("step"), sync.wifiStep?.get("reopen")))
         }
         assertEquals("part", sync.wifiStep?.get("end"))
-        assertEquals(500L * (1 + BeanSync.TRIES) * Bean.FRAME_MS / 1000, sync.wifiStep?.get("s"))
-        assertEquals("the tap's hotspot and TRIES new ones", 1 + BeanSync.TRIES, bean.joins.size)
-        assertEquals(BeanSync.TRIES, bean.logFields.count { it["reopen"] == true })
+        assertEquals(500L * (1 + n) * Bean.FRAME_MS / 1000, sync.wifiStep?.get("s"))
+        assertEquals("the cap the device page says (recorder_status.dart wifiReopens)", 8, BeanSync.WIFI_REOPENS)
+        assertEquals("the tap's hotspot and 8 new ones", 9, bean.joins.size)
+        assertEquals(n, bean.logFields.count { it["reopen"] == true })
         assertEquals("the last stop ends it", false, bean.logFields.last { it["reopen"] != null }["reopen"])
         bean.script.clear(); repeat(5) { bean.script += {} }
         assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
-        assertEquals("no more hotspots", 1 + BeanSync.TRIES, bean.joins.size)
-        assertEquals("then BLE from where Wi-Fi stopped", Triple(a, 500L * (1 + BeanSync.TRIES), false), bean.transfers.last())
-        assertEquals("each unit once", (0L until 3000L).toList(), seqs(File(dir, "chunks")))
+        assertEquals("no more hotspots", 1 + n, bean.joins.size)
+        assertEquals("then BLE from where Wi-Fi stopped", Triple(a, 500L * (1 + n), false), bean.transfers.last())
+        assertEquals("each unit once", (0L until total).toList(), seqs(File(dir, "chunks")))
         bean.listed[a + 100] = 60_000; bean.wifiAsk = true; bean.script.clear(); repeat(60) { bean.script += {} }
         assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
         assertEquals("a tap: new hotspots again", true, bean.logFields.last { it["reopen"] != null }["reopen"])
+    }
+
+    /** A hotspot that brings nothing new (the one after the tap's answers and sends no unit): the fast transfer ends
+     *  there, no third hotspot; what the first got is kept and BLE reads the rest. */
+    @Test fun wifiEndsOnAHotspotWithNothingNew() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = wifiBean(); val a = wt0 / 1000 - 600
+        bean.wifiAsk = true
+        bean.onTransfer = { file, from, _ ->
+            bean.header(file, 3000L * Bean.UNIT)
+            if (!bean.onWifi) { bean.units(file, (from until 3000L).toList(), last = 2999, ms = 1); bean.complete(file) }
+            else if (bean.joins.size == 1) bean.units(file, (from until from + 500).toList(), ms = 1)  // the new hotspot: not a unit
+        }
+        val sync = wifiSync(bean, dir)
+        bean.script.clear(); repeat(60) { bean.script += {} }
+        assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertEquals("500 new units: a new hotspot", "reopen", sync.wifiStep?.get("step"))
+        bean.script.clear(); repeat(60) { bean.script += {} }
+        val stop = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertTrue(stop.message, "30 s 没收到单元" in stop.message!!)
+        assertEquals("nothing new: it ends", listOf("back", 1, "part"),
+            listOf(sync.wifiStep?.get("step"), sync.wifiStep?.get("reopen"), sync.wifiStep?.get("end")))
+        val last = bean.logFields.last { it["reopen"] != null }
+        assertEquals(listOf(false, 0), listOf(last["reopen"], last["new"]))
+        bean.script.clear(); repeat(5) { bean.script += {} }
+        assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertEquals("no third hotspot", 2, bean.joins.size)
+        assertEquals("BLE from where Wi-Fi stopped", Triple(a, 500L, false), bean.transfers.last())
+    }
+
+    /** A hotspot that sends only units the phone has (units, none new: a file read live only, its length unknown, is
+     *  asked from the phone's last unit, which the bean sends and then stops): the fast transfer ends, no new hotspot. */
+    @Test fun wifiEndsOnAHotspotWithOnlyUnitsHad() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = wifiBean(); val a = wt0 / 1000 - 600
+        File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":-1,"r":0,"h":[[0,500]]}}""")
+        bean.wifiAsk = true
+        bean.onTransfer = { file, from, _ ->
+            bean.header(file, 3000L * Bean.UNIT)
+            if (bean.onWifi) bean.units(file, listOf(from), ms = 1)
+            else { bean.units(file, (from until 3000L).toList(), last = 2999, ms = 1); bean.complete(file) }
+        }
+        val sync = wifiSync(bean, dir)
+        bean.script.clear(); repeat(60) { bean.script += {} }
+        val stop = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertTrue(stop.message, "10 s 没收到单元" in stop.message!!)
+        assertEquals("asked from the unit the phone has last", Triple(a, 499L, false), bean.transfers.first())
+        val stall = bean.logFields[bean.logs.indexOfLast { it.first == "bean_wifi_stall" }]
+        assertEquals("a unit, none new", listOf(1, 0, false), listOf(stall["units"], stall["new"], stall["reopen"]))
+        assertEquals("it ends: no new hotspot", "back", sync.wifiStep?.get("step"))
+        assertEquals(1, bean.joins.size)
     }
 
     /** Writing the last piece fails as the fast transfer ends (a full disk): the hotspot is left all the same, so BLE
@@ -2116,7 +2170,6 @@ class BeanTest {
         val dir = Files.createTempDirectory("bean").toFile()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 60
         bean.recording = true; bean.open = a; bean.listed[a] = 0; bean.startable = true
-        val heard = mutableSetOf<Int>()  // part: each hotspot sends 500 units once, then silent
         bean.onTransfer = { file, from, _ ->
             if (!bean.onWifi) {
                 // none: BLE gets the closed file itself; else live over BLE, nothing until the stop, then busy (code 4)
@@ -2125,7 +2178,7 @@ class BeanTest {
             } else {
                 bean.header(file, 3000L * Bean.UNIT)
                 if (kind != "part") { bean.units(file, (from until 3000L).toList(), last = 2999, ms = 1); bean.complete(file) }
-                else if (heard.add(bean.joins.size)) bean.units(file, (from until from + 500).toList(), ms = 1)
+                else if (bean.joins.size == 1) bean.units(file, (from until from + 500).toList(), ms = 1)  // part: 500 units, the next hotspot none
             }
         }
         if (kind == "none") bean.confirmed = { setOf(a) }
@@ -2143,7 +2196,7 @@ class BeanTest {
             val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
             assertTrue(again.message, (mapOf("fail" to "BLE went", "part" to "10 s 没收到单元")[kind] ?: "都取到了") in again.message!!)
             assertEquals("it was recording: no start", 0, bean.starts)
-            while (kind == "part" && sync.wifiStep?.get("step") == "reopen") {  // a new hotspot, TRIES in all, then back
+            while (kind == "part" && sync.wifiStep?.get("step") == "reopen") {  // new hotspots while each brings units, then back
                 bean.script.clear(); repeat(60) { bean.script += {} }
                 assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
             }

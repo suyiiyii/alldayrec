@@ -467,7 +467,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     private var wifiOpen = false  // a hotspot was asked for: the next session closes it (1A/02), the app killed too
         set(value) { field = value; keep() }
     private var wifiOffs = 0  // 1A/02s BLE went before the answer of, in a row: given up at TRIES (wifiOff())
-    private var wifiUnits = 0
+    private var wifiUnits = 0; private var wifiDupes = 0  // over Wi-Fi: units come, and those the phone had already
     private var wifiReopens = 0  // hotspots opened anew after a read stopped mid-file, since the last tap (wifiLoop())
     private var wifiGot = 0; private var wifiTook = 0L  // since the last tap, all its hotspots: units over Wi-Fi, ms they took (wifiEnd())
     private var wifiEnded = 0L
@@ -748,7 +748,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         }
         io.log("bean_wifi_hotspot", "豆子开了热点 $ssid（$opened ms）：回复 ${Bean.hex(a.payload)}，地址 $at",
             fields = mapOf("ms" to opened, "reply" to Bean.hex(a.payload), "endpoint" to at, "ssid" to ssid))
-        overWifi = true; wifiUnits = 0
+        overWifi = true; wifiUnits = 0; wifiDupes = 0
         files.values.forEach { it.wifiTries = 0 }
         state = say("beanWifi")
         wifiAt(mapOf("step" to "join", "try" to 1))  // io.wifiJoin says its tries and the socket's
@@ -824,12 +824,12 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             complete(x, -1, "；${idle / 1000} s 没收到单元")
             // the bean's (iOS 11-19..23, as on iOS: Bean.swift): neither the same socket nor a new one on the same hotspot
             // got it going again, a new hotspot did each time. So the hotspot off and a new one (the next session: 1A/02,
-            // then wifi()), up to TRIES times since the last tap
-            val reopen = x.last >= 0 && wifiReopens < TRIES
+            // then wifi()), while each hotspot brings units new to the phone (none: it ends), up to WIFI_REOPENS since the last tap
+            val reopen = wifiUnits > wifiDupes && wifiReopens < WIFI_REOPENS
             if (reopen) { wifiReopens++; wifiNext = true }
             io.log("bean_wifi_stall", "Wi-Fi 上文件 ${x.file} 到单元 ${x.last} 后 ${idle / 1000} s 没收到单元，" +
                 (if (reopen) "关掉热点，新开一个再要（第 $wifiReopens 次）" else "结束快传"), "warn",
-                mapOf("file" to x.file, "seq" to x.last, "units" to x.units, "reopen" to reopen, "reopens" to wifiReopens))
+                mapOf("file" to x.file, "seq" to x.last, "units" to x.units, "new" to wifiUnits - wifiDupes, "reopen" to reopen, "reopens" to wifiReopens))
             return "${idle / 1000} s 没收到单元"
         }
     }
@@ -1438,7 +1438,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         if (mark && !marked && !dupe) io.log("mark", "双击标记", fields = mapOf("file" to x.file, "seq" to s.seq), at = f.at(s.seq))
         marked = mark  // also on units had already: a mark that goes on past them is not a new one
         if (x.until in 1..s.seq + 1) x.cut = true
-        if (dupe) { x.dupes++; return }
+        if (dupe) { x.dupes++; if (overWifi) wifiDupes++; return }
         val n = run.size  // a piece is dated by one anchor
         if (run.isNotEmpty() && (runFile != x.file || s.seq != runFrom + n || f.at(s.seq) != f.at(runFrom) + n * Bean.FRAME_MS)) flush()
         if (run.isEmpty()) { runFile = x.file; runFrom = s.seq; if (x.live) step(x, f, s.seq) }
@@ -1616,6 +1616,9 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
 
     companion object {
         const val TRIES = 3
+        /** Hotspots opened anew after a stop since the tap, each after one that brought units new to the phone (wifiLoop()):
+         *  12-10 (iOS) every hotspot sent 3–8 min of audio and stopped, and TRIES of them left the rest to BLE */
+        const val WIFI_REOPENS = 8
         const val DAY_TRIES = 10  // reads of a closed file that left it short before it waits a day (tried())
         /** wifiLoop()'s ends that, nothing read, the device page says (wifiNote), as on iOS */
         val WIFI_ENDS = mapOf("豆子没回音" to "beanWifiNoAnswer", "豆子开始录音，回蓝牙" to "beanWifiRecording",
