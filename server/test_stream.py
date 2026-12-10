@@ -206,10 +206,11 @@ async def arrears(x, partial=None):
 
 
 def test_stream_down_drafts_by_window(tmp_path, monkeypatch, caplog):
-    """Sessions failing (the account in arrears): the drafts come from draft passes, the final layer's engine failing
-    as well and ENGINE_FALLBACK hearing them, every try in the calls table; a session tried again every
-    STREAM_RETRY_S, not every second; the switch said once in the log."""
+    """Sessions failing (the account in arrears): the drafts come from draft passes by ENGINE_FALLBACK alone, never
+    the final layer's engine first (the same account), every try in the calls table; no session tried again before
+    STREAM_RETRY_S, however many passes ran; the switch said once in the log."""
     pieces, live0 = stream_down(tmp_path, monkeypatch, caplog, [arrears, hear])
+    monkeypatch.setattr(device_pipeline, "STREAM_RETRY_S", 100)
 
     async def run():
         async with anyio.create_task_group() as tg:
@@ -224,9 +225,8 @@ def test_stream_down_drafts_by_window(tmp_path, monkeypatch, caplog):
             assert all(r["engine"] == "fb" and r["state"] == "draft" for r in drafts), drafts
             calls = draft_calls()
             stream = [ok for e, ok in calls if e == "qwen-stream"]
-            assert stream and not any(stream) and len(stream) <= 1 + 25 // 3, calls  # every 3 s, not every second
-            assert (asr.ENGINE, False) in calls and ("fb", True) in calls, calls
-            assert {e for e, _ in calls} == {"qwen-stream", asr.ENGINE, "fb"}, calls
+            assert stream == [False], calls  # the one that failed: none again within STREAM_RETRY_S
+            assert ("fb", True) in calls and {e for e, _ in calls} == {"qwen-stream", "fb"}, calls
             assert logged(caplog, "draft stream down") == 1 and logged(caplog, "draft stream back") == 0
             tg.cancel_scope.cancel()
 
@@ -259,8 +259,8 @@ def test_stream_back_takes_drafts_back(tmp_path, monkeypatch, caplog):
 
 
 def test_stream_and_window_down(tmp_path, monkeypatch, caplog):
-    """Sessions and both window engines failing: no drafts, the pipeline goes on, sessions and draft passes tried
-    again and again, the error in the device's draft state; down said once."""
+    """Sessions and ENGINE_FALLBACK failing: no drafts, the pipeline goes on, sessions and draft passes tried again
+    and again (by the fallback alone), the error in the device's draft state; down said once."""
     pieces, live0 = stream_down(tmp_path, monkeypatch, caplog, [arrears, arrears])
 
     async def run():
@@ -272,7 +272,7 @@ def test_stream_and_window_down(tmp_path, monkeypatch, caplog):
             calls = draft_calls()
             assert not any(ok for _, ok in calls), calls
             assert sum(e == "qwen-stream" for e, _ in calls) >= 3, calls
-            assert sum(e == "fb" for e, _ in calls) >= 2 and sum(e == asr.ENGINE for e, _ in calls) >= 2, calls
+            assert sum(e == "fb" for e, _ in calls) >= 2 and {e for e, _ in calls} == {"qwen-stream", "fb"}, calls
             assert "Arrearage" in st().draft["error"], st().draft
             assert logged(caplog, "draft stream down") == 1
             tg.cancel_scope.cancel()  # the pipeline still runs: a part that ended would have ended it, and this test
