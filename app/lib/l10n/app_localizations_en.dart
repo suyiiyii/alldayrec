@@ -1148,7 +1148,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get beanWifiLeft =>
-      'The app went to the background, so the fast transfer ended; come back to this page and tap again';
+      'The app went to the background, so the fast transfer ended; the bean records again once it is back on Bluetooth. To go on, stop it on the bean first, then tap again';
 
   @override
   String get beanWifiNoJoin =>
