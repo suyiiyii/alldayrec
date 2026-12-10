@@ -358,7 +358,7 @@ void main() {
     note = {'code': 'beanWifiLeft'};
     await tester.pump(const Duration(seconds: 2));
     await tester.pump();
-    expect(find.text('停在半路：取回 12 分钟录音，用时 16 秒；剩下的由蓝牙接着取 · App 进了后台，快传已结束，豆子已恢复录音；要接着传，先在豆子上停录再点一次'), findsOneWidget);
+    expect(find.text('停在半路：取回 12 分钟录音，用时 16 秒；剩下的由蓝牙接着取 · App 进了后台，快传已结束；豆子连回蓝牙后会恢复录音。要接着传，先在豆子上停录再点一次'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 

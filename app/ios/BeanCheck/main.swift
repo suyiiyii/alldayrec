@@ -1479,6 +1479,7 @@ do {
   bean.script = Array(repeating: {}, count: 60)
   let dropped = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(dropped.description.contains("BLE went"), true, dropped.description)
+  check(bean.logFields[bean.logs.lastIndex { $0.0 == "bean_wifi_fail" }!]["away"] as? Bool, true, "the log says the app left")
   check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["back", "fail"])
   check(sync.wifiNote?["code"] as? String, "beanWifiLeft")
   bean.onSend = { _ in }; bean.dropOnWifi = false; bean.back = false; bean.script = Array(repeating: {}, count: 5)

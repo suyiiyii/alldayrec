@@ -788,7 +788,7 @@ final class BeanSync {
     do { a = try ask(Bean.wifiOn(ssid, password), 0x1A05, 45_000) }
     catch let e as Gone {  // the bean dropped BLE for its hotspot before the answer came: not a link lost (a stop by hand holds)
       wifiOpen = true
-      log("bean_wifi_fail", "问热点时蓝牙先断了（\(e)），没拿到地址，回蓝牙", "warn", ["step": "hotspot"])
+      log("bean_wifi_fail", "问热点时蓝牙先断了（\(e)），没拿到地址，回蓝牙", "warn", ["step": "hotspot", "away": io.away()])
       wifiNote = ["code": "beanWifiNoHotspot"]
       if io.away() { wifiAway = true; wifiNote = ["code": "beanWifiLeft"] }  // nobody to tap again: BLE back starts the bean
       wifiEnd("back", "fail")  // the next session's wifiOff() says done
