@@ -450,7 +450,7 @@ final class BeanSync {
     // under way from the tap to done, kept in the prefs (io.wifiKeep) with when it began: a kill meanwhile is seen (init)
     didSet {
       let on = wifiStep.map { $0["step"] as? String != "done" } ?? false
-      if on != (fastAt > 0) { fastAt = on ? io.now() : 0; keep() }
+      if on != (fastAt > 0) { fastAt = on ? io.now() : 0; keep(); Awake.hold("bean", on) }  // the screen on meanwhile
     }
   }
   private var fastAt: Int64 = 0  // when the fast transfer under way began (wifiStep), 0: none

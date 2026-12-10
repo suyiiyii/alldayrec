@@ -1170,7 +1170,8 @@ for drops in [1, BeanSync.tries] {
 
 /// Over Wi-Fi units came, then none, and none for the rest of that hotspot whatever is asked (11-23: the phone still on it,
 /// the same socket's ask unanswered): 10 s on, the hotspot off (1A/02) and a
-/// new one asked for (1A/05, a new name) in the next session, where the rest comes over Wi-Fi.
+/// new one asked for (1A/05, a new name) in the next session, where the rest comes over Wi-Fi. The screen kept on
+/// (Awake) from the tap to done, the new hotspot's wait included, then left to the microphone's hold.
 do {
   let dir = tmp(), chunks = dir.appendingPathComponent("chunks")
   let bean = FakeBean(t0)
@@ -1184,7 +1185,11 @@ do {
   bean.script = Array(repeating: {}, count: 60)
   let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: chunks, io: bean)
   var steps: [String] = []  // the device page's steps (wifiStep) and their hotspot anew, in order
-  func step() { steps.append("\(sync.wifiStep?["step"] as? String ?? "nil")/\(sync.wifiStep?["reopen"] as? Int ?? -1)") }
+  var awake: [Bool] = []  // Awake.on at each step
+  func step() { steps.append("\(sync.wifiStep?["step"] as? String ?? "nil")/\(sync.wifiStep?["reopen"] as? Int ?? -1)"); awake.append(Awake.on) }
+  Awake.hold("bean", false)  // whatever a check before left
+  sync.wifiStep = ["step": "asked"]  // the tap (Recorder)
+  check(Awake.on, true, "the screen on from the tap")
   bean.onJoin = step
   bean.onSend = { cmd in if cmd == 0x1A02 || cmd == 0x1A05 { step() } }
   let stop = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
@@ -1216,6 +1221,13 @@ do {
   bean.script = Array(repeating: {}, count: 5)
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["done", "all"], "Bluetooth back")
+  check(awake, steps.map { !$0.hasPrefix("done/") }, "the screen on till done, the new hotspot's wait too: \(steps)")
+  check(Awake.on, false, "the screen left to iOS once done")
+  Awake.hold("mic", true)  // the microphone recording: a fast transfer ending does not turn its screen off
+  sync.wifiStep = ["step": "asked"]; sync.wifiStep = ["step": "done", "end": "none"]
+  check(Awake.on, true, "the microphone's hold kept")
+  Awake.hold("mic", false)
+  check(Awake.on, false)
 }
 
 /// BeanWifi.open()'s tries iOS said joined, the phone not on the hotspot, as they came (apply ms, ms from the hotspot up

@@ -198,7 +198,7 @@ enum Recorder {
       s.foreground = foregroundApp
       do { try s.start() } catch { return "\(error)" }
       slicer = s
-      UIApplication.shared.isIdleTimerDisabled = true  // the page is meant to be watched
+      Awake.hold("mic", true)  // the page is meant to be watched
     }
     interruptedAt = nil
     defaults.set(true, forKey: "active")
@@ -227,7 +227,8 @@ enum Recorder {
     if defaults.object(forKey: "endAt") == nil {  // set already: the recording stopped earlier, at a gap (gap(from:))
       defaults.set(now(), forKey: "endAt")  // sent after the last piece, also by a later launch if this one is killed first
     }
-    UIApplication.shared.isIdleTimerDisabled = false
+    Awake.hold("mic", false)
+    Awake.hold("bean", false)  // a fast transfer stopped with it never reaches done
     slicer?.stop(); slicer = nil
     if let l = link { defaults.set(l.tag, forKey: "endDevice"); l.stop(); link = nil }  // the end goes under the recorder's name
     if let b = bean { defaults.set(b.name, forKey: "endDevice"); b.stop(); bean = nil }
