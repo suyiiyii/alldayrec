@@ -66,12 +66,11 @@ const when = (iso?: string | null) =>
     : iso.slice(0, 10) === new Date().toLocaleDateString("sv")
       ? hhmm(iso)
       : `${iso.slice(5, 10)} ${hhmm(iso)}`;
-const topQueued = computed(
-  () =>
-    status.value?.devices?.find((d) => d.device === status.value?.device)?.queued ??
-    status.value?.queued ??
-    0,
+// behind_s grows during pauses. left_s counts received audio past this device's finalization cursor.
+const topDevice = computed(() =>
+  status.value?.devices?.find((d) => d.device === status.value?.device),
 );
+const topQueued = computed(() => topDevice.value?.queued ?? status.value?.queued ?? 0);
 
 // what transcription and the AI calls did today, and the money left for them; every minute
 const calls = ref<Calls | null>(null);
@@ -270,8 +269,8 @@ const retryLate = (device: string) =>
               : t("progress.draftOff")
           }}</span>
           <span>{{ t("progress.final") }}</span
-          ><span :class="{ bad: (status.behind_s ?? 0) > 30 }">{{
-            t("progress.finalVal", { v: sec(status.final_latency_s), b: sec(status.behind_s) })
+          ><span :class="{ bad: topDevice && !caughtUp(topDevice) }">{{
+            t("progress.finalVal", { v: sec(status.final_latency_s), b: sec(topDevice?.left_s) })
           }}</span>
         </template>
         <span>{{ t("progress.queued") }}</span
