@@ -180,7 +180,7 @@ enum Recorder {
       let step = bean?.wifiStep?["step"] as? String
       let under = ["hotspot", "join", "socket", "transfer"].contains(step ?? "")
       if under { BeanDebug.stopWifi = true }
-      return ["stopping": under, "step": step ?? NSNull()]
+      return ["stopping": under, "step": step.map { $0 as Any } ?? NSNull()]
     case "flags": return BeanDebug.set(a["flags"] as? [String: Any] ?? [:])
     default: return ["error": "unknown"]
     }
