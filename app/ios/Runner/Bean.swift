@@ -18,7 +18,7 @@ enum Bean {
 
   /// The commands a bean is sent: its info (01/01), its clock (01/A6), the key exchange (2E/01), its files (1A/0E), a
   /// file's audio (1A/07); a delete (1A/10, DELETE) only of a file the server has whole (delete()); and the start of a
-  /// recording (18/82 01, START: start()), never its stop (00) or pause (02); its Wi-Fi hotspot on (1A/05) and off (1A/02)
+  /// recording (18/82 01, START: start()), never its stop (00: only an agent's ask, BeanDebug) or pause (02); its Wi-Fi hotspot on (1A/05) and off (1A/02)
   /// for the fast transfer (BeanSync.wifi()). Nothing that binds or unbinds (0B/xx), resets, updates firmware (FF/xx, and
   /// never the OTA service) or reads device logs.
   static let sends: Set<Int> = [0x0101, 0x01A6, 0x2E01, 0x1A0E, 0x1A07, 0x1A05, 0x1A02]
@@ -72,11 +72,12 @@ enum Bean {
   /// right before the write (BeanSync.send, BeanLink.write).
   /// `wifi`: over the hotspot's WebSocket, where Feishu's SDK also sends a file's 1A/0A answered (01) and ends a 1A/07
   /// with 0x1B, no sum (wifiTransfer, wifiDone): those two there only, never over BLE.
-  static func allowed(_ f: [UInt8], _ confirmed: Set<Int64> = [], wifi: Bool = false) -> Bool {
+  /// `stop`: the debug interface's stop of a recording (BeanSync.debug(), SU-710) may go now, 18/82 00 then too.
+  static func allowed(_ f: [UInt8], _ confirmed: Set<Int64> = [], wifi: Bool = false, stop: Bool = false) -> Bool {
     guard f.count >= 10, f[0] == 0x08, f[1] == 0xEE else { return false }
     let c = Int(f[5]) << 8 | Int(f[6])
     let ok = sends.contains(c) || c == deleteCmd && f.count == 14 && confirmed.contains(u32(f, 9)) || c == startCmd && f.count == 11 && f[9] == 1
-      || wifi && c == 0x1A0A && f.count == 11 && f[9] == 1
+      || wifi && c == 0x1A0A && f.count == 11 && f[9] == 1 || stop && c == startCmd && f.count == 11 && f[9] == 0
     let tail = f[f.count - 1] == sum(f, 0, f.count - 1) || wifi && c == 0x1A07 && f.count == 18 && f[17] == 0x1B
     return ok && u16(f, 7) == f.count && tail
   }
@@ -139,6 +140,8 @@ enum Bean {
   }
   /// Starts recording, as a press of the button does when the bean is idle, but silently (10-25: no vibration).
   static func startFrame() -> [UInt8] { build(0x18, 0x82, [1]) }
+  /// Stops recording (18/82 00): only an agent's ask through the debug interface (BeanSync.debug()), never the sync's own.
+  static func stopFrame() -> [UInt8] { build(0x18, 0x82, [0]) }
 
   /// Frames out of notifications: one may span several, junk before one is skipped, as is a frame whose sum is off.
   final class Reader {
@@ -277,6 +280,38 @@ enum Bean {
   static func hex(_ b: [UInt8]) -> String { b.map { String(format: "%02x", $0) }.joined() }
 }
 
+/// The app's debug interface (SU-710, app/lib/debug_server.dart): what an agent on a computer asks of the bean's session
+/// (a read from a unit of a file, the recording on or off, a delete: BeanSync.debug(); the fast transfer stopped) and
+/// the knobs it turns, from the main thread; the session's thread takes them. All of it while the interface is open:
+/// reset() when it closes, so nothing of it outlives the debugging.
+enum BeanDebug {
+  private static let lock = NSLock()
+  private static var asks: [[String: Any]] = []
+  @Shared static var on = false  // BeanSync.snap() keeps `snapshot` for /state while it is
+  @Shared static var snapshot: [String: Any] = [:]
+  @Shared static var stopWifi = false  // the fast transfer under way ends (wifiLoop())
+  @Shared static var stallMs: Int64 = 10_000  // over Wi-Fi no unit this long after some came: the read stopped (wifiLoop())
+  @Shared static var reopens = BeanSync.reopens  // new hotspots after such stops since the tap
+  @Shared static var autoStart = true  // the bean started when nobody stopped it (BeanSync.start())
+
+  static func ask(_ a: [String: Any]) { lock.lock(); asks.append(a); lock.unlock() }
+  static func peek() -> [String: Any]? { lock.lock(); defer { lock.unlock() }; return asks.first }
+  static func pop() { lock.lock(); if !asks.isEmpty { asks.removeFirst() }; lock.unlock() }
+  static var queued: Int { lock.lock(); defer { lock.unlock() }; return asks.count }
+  static var flags: [String: Any] { ["stall_s": stallMs / 1000, "reopens": reopens, "auto_start": autoStart] }
+  /// What /flags sets (stall_s, reopens, auto_start): the knobs as they are now.
+  static func set(_ f: [String: Any]) -> [String: Any] {
+    if let v = f["stall_s"] as? NSNumber { stallMs = max(1, v.int64Value) * 1000 }
+    if let v = f["reopens"] as? NSNumber { reopens = max(0, v.intValue) }
+    if let v = f["auto_start"] as? Bool { autoStart = v }
+    return flags
+  }
+  static func reset() {
+    lock.lock(); asks = []; lock.unlock()
+    snapshot = [:]; stopWifi = false; stallMs = 10_000; reopens = BeanSync.reopens; autoStart = true
+  }
+}
+
 /// What carries a session's bytes (BeanLink.swift, or the checks' fake bean).
 protocol BeanIo: AnyObject {
   func send(_ frame: [UInt8]) throws
@@ -411,6 +446,9 @@ final class BeanSync {
     var resent = false  // live, the bean went back in the file: what comes after is late by the resend, no clock
     var lag: Int64?  // live, once within 10 s: how long after its end its last unit came (report(), bean_lag)
     var gainAt: Int64 = 0, gainBehind: Int64 = 0, gainLast: Int64 = 0  // slow(): this minute's start, behind and last unit
+    /// The debug interface's read (debugXfer()): from its unit whatever the phone or the server has, to its `until`; no
+    /// try counted. keep false: its units counted only, nothing written, so nothing uploaded
+    var debug = false, keep = true
     init(_ file: Int64, _ live: Bool, _ from: Int64, realtime: Bool = false, watched: Bool = false) {
       self.file = file; self.live = live; self.from = from; self.realtime = realtime; self.watched = watched
     }
@@ -520,6 +558,10 @@ final class BeanSync {
                                  // pressed): a stop by hand holds until the link goes (Gone), not across the app's own
                                  // reconnects (a cut re-pull, a stalled transfer)
   private var killedAt: Int64 = 0  // the fast transfer the app was killed in began then (init), 0: none; the next start only
+  /// The debug interface's read over Wi-Fi (debug()): wifi() reads it alone, then ends; begun once its 1A/07 went
+  private var debugRead: (file: Int64, from: Int64, to: Int64, keep: Bool)?, debugBegun = false
+  @Shared private(set) var stopping = false  // the debug interface's stop on its way: 18/82 00 may go (Bean.allowed)
+  private var snapAt: Int64 = 0
 
   init(tag: String, stateFile: URL, chunks: URL, io: BeanIo) {
     self.tag = tag; self.stateFile = stateFile; self.chunks = chunks; self.io = io
@@ -630,6 +672,8 @@ final class BeanSync {
       // a pool per pass: this thread lives as long as the link, and what Foundation autoreleases here (the queue listed
       // every 5 s, each piece and the state written) would stay until it ends (Ble.swift's session loop, 10-06)
       try autoreleasepool {
+        snap()
+        if let a = BeanDebug.peek() { try debug(a) }
         if io.wifiAsked() {  // a transfer cannot be stopped but by the link going: Wi-Fi first in the next session
           wifiReopens = 0; wifiGot = 0; wifiTook = 0; wifiAway = false
           if recording { wifiRecording() } else {
@@ -724,7 +768,9 @@ final class BeanSync {
   /// The owner, 10-26: a bean connected records. Its answer only echoes the command (01 9c, 10-25); it has started once
   /// its new file comes (1A/06, 850 ms on, 10-25) or its button's state says so (take()). Not asked again in the
   /// connection; never stopped or paused by the app.
-  private func start() throws {
+  /// auto false: an agent's ask (debug()), whatever BeanDebug.autoStart says.
+  private func start(auto: Bool = true) throws {
+    if auto && !BeanDebug.autoStart { return log("bean_start", "调试接口关了自动开始录音：这次不开始", fields: ["auto_start": false]) }
     let why: String
     do {
       _ = try ask(Bean.startFrame(), Bean.startCmd, 3000)
@@ -736,12 +782,87 @@ final class BeanSync {
     log("bean_start", "自动开始录音没成功（\(why)），这次连接不再试", "warn")
   }
 
+  /// An ask of the debug interface (BeanDebug, SU-710), taken once no transfer is under way: one under way stops first
+  /// (the link goes, as for Wi-Fi; the next session takes the ask). read: a file from a unit (to `to`, -1 its end) over
+  /// BLE now, or over Wi-Fi (wifi() with it alone), what the phone or the server has not looked at, its units uploaded
+  /// unless upload is false; record: the bean's recording on or off; delete: a file off the bean, whatever the server
+  /// has. The agent asked for each: nothing is put back after it. Each one's outcome in the log (bean_debug).
+  private func debug(_ a: [String: Any]) throws {
+    let what = a["do"] as? String ?? ""
+    if let x = xfer { flush(); xfer = nil; throw Again(description: "debug \(what): the transfer of file \(x.file) stops") }
+    BeanDebug.pop()
+    func n(_ k: String) -> Int64? { (a[k] as? NSNumber)?.int64Value }
+    func said(_ text: String, _ level: String? = nil, _ more: [String: Any] = [:]) {
+      log("bean_debug", "调试接口：" + text, level, a.merging(more) { $1 })
+    }
+    do {
+      switch what {
+      case "read":
+        guard let file = n("file") else { return said("读文件没给文件号", "warn") }
+        let from = max(0, n("from") ?? 0), to = n("to") ?? -1, keep = a["upload"] as? Bool ?? true
+        let range = "文件 \(file) 单元 \(from) 起" + (to >= from ? "到 \(to)" : "到结尾") + (keep ? "" : "，不上传")
+        if a["via"] as? String == "ble" {
+          try begin(debugXfer(file, from, to, keep))
+          said("蓝牙读\(range)")
+        } else {
+          debugRead = (file, from, to, keep); wifiNext = true
+          wifiReopens = 0; wifiGot = 0; wifiTook = 0; wifiAway = false
+          said("Wi-Fi 读\(range)" + (recording ? "；豆子在录音，Wi-Fi 快传要停录后才行" : ""), recording ? "warn" : nil)
+        }
+      case "record":
+        if a["on"] as? Bool == true { try start(auto: false); return said("开始录音：\(recording ? "在录" : "没开始")") }
+        stopping = true
+        defer { stopping = false }
+        let f = try ask(Bean.stopFrame(), Bean.startCmd, 3000)
+        startDone = true  // stopped by hand: the app's own start waits for the link to go
+        said("停止录音：豆子答了（\(Bean.hex(f.payload))）")
+      case "delete":
+        guard let file = n("file") else { return said("删文件没给文件号", "warn") }
+        deletable = [file]
+        defer { deletable = [] }
+        let f = try ask(Bean.delete(file, deletable), Bean.deleteCmd, 3000)
+        needList = true
+        said("删了豆子上的文件 \(file)（\(Bean.hex(f.payload))）")
+      default: said("不认识的动作 \(what)", "warn")
+      }
+    } catch let e as Gone { said("\(what) 途中蓝牙断了（\(e)）", "warn"); throw e }
+    catch let e as Again { throw e }
+    catch { said("\(what) 没成（\(error)）", "warn") }
+  }
+
+  private func debugXfer(_ file: Int64, _ from: Int64, _ to: Int64, _ keep: Bool) -> Xfer {
+    let x = Xfer(file, false, from)
+    x.debug = true; x.keep = keep
+    if to >= from { x.until = to + 1 }  // cut once unit `to` is in (unit())
+    return x
+  }
+
+  /// The session as the debug interface's /state shows it, at most once a second, while the interface is open.
+  private func snap() {
+    let t = io.monotonicNow()
+    guard BeanDebug.on, t - snapAt >= 1000 else { return }
+    snapAt = t
+    BeanDebug.snapshot = [
+      "at": io.now(), "state": state, "recording": recording, "open": listing.open, "over_wifi": overWifi,
+      "listing": listing.files.map { ["file": $0.id, "ms": $0.ms] },
+      "files": files.keys.sorted().map { id -> [String: Any] in
+        let f = files[id]!
+        return ["file": id, "total": f.total, "have": f.have.map { [$0.0, $0.1] }, "tries": f.tries, "wait": f.wait, "wifi_tries": f.wifiTries]
+      },
+      "xfer": xfer.map { ["file": $0.file, "from": $0.from, "first": $0.first, "last": $0.last, "units": $0.units, "dupes": $0.dupes,
+                          "live": $0.live, "realtime": $0.realtime, "debug": $0.debug, "upload": $0.keep] as [String: Any] } ?? NSNull(),
+      "wifi": overWifi ? io.wifiState() : [:], "wifi_reopens": wifiReopens,
+    ]
+  }
+
   /// Wi-Fi fast transfer (#431; by hand: the device page's button). The bean opens a hotspot of a new
   /// name (1A/05; its BLE goes, ws/soundcore), the phone joins it (io.wifiJoin) and reads what it lacks over its
   /// WebSocket as over BLE, into the same pieces (the same units, dated the same): the backlog, only while the bean is
   /// not recording (wifiRecording()). Then back to BLE (Again), whose next session turns the hotspot off (1A/02) in case
   /// it is on still.
   private func wifi() throws {
+    defer { debugRead = nil }  // read once, whatever came of it
+    debugBegun = false; BeanDebug.stopWifi = false
     if recording { return wifiRecording() }
     if io.away() {  // a new hotspot after a stop, BLE back with the app in the background: iOS would join none
       log("bean_wifi_skip", "App 在后台，不开新热点，结束快传，接着用蓝牙", fields: ["away": true, "reopens": wifiReopens])
@@ -766,7 +887,7 @@ final class BeanSync {
       }
     }
     owe()
-    if owed.isEmpty {  // nothing lacking (a minute or less behind live is none: owe()): 11-08 a second tap did one for nothing
+    if owed.isEmpty && debugRead == nil {  // nothing lacking (a minute or less behind live is none: owe()): 11-08 a second tap did one for nothing
       log("bean_wifi_skip", "没有积压，不开热点", fields: ["battery": battery ?? NSNull(), "recording": recording])
       wifiEnd("done", "none")
       if !recording { try start() }  // the owner, 11-27: nothing to fetch ends the stop the tap needed, as one that got all
@@ -829,7 +950,7 @@ final class BeanSync {
     } catch let e as Again { why = "豆子换了文件"; rollover = e.naturalRollover } catch { why = "\(error)"; note = (error as? Bean.Fail)?.note ?? "beanWifiFailed" }
     // joined late (BeanWifi.open()): a new hotspot, the page told nothing till they are all done. It counts in
     // wifiReopens with the reopens after a stop: one late past `tries` hotspots ends the transfer, BLE reads the rest
-    if note == "beanWifiJoinLate" && wifiReopens < BeanSync.tries { wifiReopens += 1; wifiNext = true }
+    if note == "beanWifiJoinLate" && wifiReopens < BeanSync.tries && debugRead == nil { wifiReopens += 1; wifiNext = true }
     else if wifiUnits == 0, let code = note ?? Bean.wifiEnds[why] { wifiNote = ["code": code, "detail": why] }
     // ended for the app in the background: the page says so even with units, and the bean records again once BLE is back
     if why == "App 进了后台" || ["beanWifiLeft", "beanWifiBackground"].contains(note ?? "") {
@@ -871,16 +992,25 @@ final class BeanSync {
         // 12-09: the app in the background mid-transfer, iOS suspended it, the bean's hotspot on 6 h and no BLE: the
         // hotspot left now, while BeanLink's background task lasts, and BLE asked for again
         if io.away() { return "App 进了后台" }
-        if recording { return "豆子开始录音，回蓝牙" }  // its button: it answers nothing over Wi-Fi then (wifiRecording())
+        if recording { return "豆子开始录音，回蓝牙" }
+        if BeanDebug.stopWifi { BeanDebug.stopWifi = false; return "调试接口停了快传" }
+        snap()  // its button: it answers nothing over Wi-Fi then (wifiRecording())
         if xfer == nil {
           if io.now() < quietUntil { if let f = try next(quietUntil - io.now()) { try take(f) }; return nil }
           if busy > 20 { return "豆子一直忙（code 4）" }
+          if let r = debugRead {  // the debug interface's read alone (debug())
+            if debugBegun { return "调试读完" }
+            debugBegun = true
+            try begin(debugXfer(r.file, r.from, r.to, r.keep))
+            return nil
+          }
           // a file Wi-Fi gave up on (tried()) is not had: BLE reads it after
           guard let x = backlog() else { return files.values.contains { $0.wifiTries > BeanSync.tries && gap($0) != nil } ? "Wi-Fi 上有文件取不全，留给蓝牙" : "都取到了" }
           try begin(x)
         }
         if let f = try next(1000) { try take(f) }
         guard let x = xfer else { return nil }
+        if x.cut { complete(x, 0); return "调试读到了单元 \(x.until - 1)" }  // only a debug read has an `until` over Wi-Fi
         let now = io.now()
         if x.key == nil && now - x.at > 8000 {  // ws/soundcore: 3 asks 8 s apart
           if x.asked < 3 {
@@ -895,7 +1025,7 @@ final class BeanSync {
         }
         // units came, then none: over Wi-Fi the bean sends far faster than real time, and 11-09 it stopped 16 units
         // short of the end, sending no 1A/0A either; a new hotspot or BLE fills what is left (no 30 s wait for nothing)
-        let idle: Int64 = x.last >= 0 ? 10_000 : 30_000
+        let idle: Int64 = x.last >= 0 ? BeanDebug.stallMs : 30_000
         guard now - x.seen > idle else { return nil }
         complete(x, -1, "；\(idle / 1000) s 没收到单元")
         // the bean's, not iOS's: 11-23 the phone still on the hotspot (its address, the socket ready) and the same socket's
@@ -903,7 +1033,7 @@ final class BeanSync {
         // hotspot right after a stop sent each time (6 of 6, by hand). So the hotspot off and a new one (the next session:
         // 1A/02, then wifi(); iOS asks the person again, the name being new), while each hotspot brings units new to
         // the phone (none: it ends), up to `reopens` since the last tap
-        let reopen = wifiUnits > wifiDupes && wifiReopens < BeanSync.reopens
+        let reopen = debugRead == nil && wifiUnits > wifiDupes && wifiReopens < BeanDebug.reopens
         if reopen { wifiReopens += 1; wifiNext = true }
         log("bean_wifi_stall", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后 \(idle / 1000) s 没收到单元，" +
             (reopen ? "关掉热点，新开一个再要（第 \(wifiReopens) 次）" : "结束快传"), "warn",
@@ -1436,9 +1566,9 @@ final class BeanSync {
         f.total = h.size / Int64(Bean.unit)
         // over Wi-Fi read through what the phone has (5,000–10,000 units/s): after its first socket closed the bean sent
         // nothing more on its hotspot (11-19, 11-20: 3 of 3 new sockets failed or got no answer to 1A/07), Wi-Fi ended
-        if !x.live && !overWifi { x.until = rest(f, x.from) }
+        if !x.live && !overWifi && !x.debug { x.until = rest(f, x.from) }
         // the phone has it all (a length-unknown file shorter on the bean, 11-08): cut now, not all of it sent again
-        if !x.live && !overWifi && gap(f) == nil { x.until = x.from; x.cut = true }
+        if !x.live && !overWifi && !x.debug && gap(f) == nil { x.until = x.from; x.cut = true }
       }
     case 3 where x.live: failed(x, "code 3")  // the file being recorded goes on: never its end
     case 3:  // nothing after `from`: all of it is here
@@ -1468,7 +1598,7 @@ final class BeanSync {
 
   private func failed(_ x: Xfer, _ why: String) {
     log("bean_xfer", "\(x.live ? "实时" : "补传")文件 \(x.file) 没开始：\(why)", "warn", ["file": x.file, "from": x.from, "realtime": x.realtime])
-    if x.live { liveAgain = io.now() + 30_000; missed(x) } else { tried(x.file, file(x.file, x.file * 1000)) }
+    if x.live { liveAgain = io.now() + 30_000; missed(x) } else if !x.debug { tried(x.file, file(x.file, x.file * 1000)) }
     xfer = nil
     save()
   }
@@ -1478,7 +1608,7 @@ final class BeanSync {
   /// more, never read or counted again; else it waits a day (as tried()), the device page saying the bean's file cannot
   /// be read, the backlog, the fast transfer and unbinding not held by it.
   private func unreadable(_ x: Xfer) {
-    guard !x.live && !overWifi else { return }
+    guard !x.live && !overWifi && !x.debug else { return }
     defer { save() }
     let f = file(x.file, x.file * 1000)
     f.empty += 1
@@ -1541,6 +1671,7 @@ final class BeanSync {
           ["file": x.file, "seq": s.seq, "from": x.from])
       throw Bean.Fail("首单元 \(s.seq) 不是要的 \(x.from)，回蓝牙")
     }
+    if x.debug && x.until >= 1 && s.seq >= x.until { return }  // past the debug read's `to`, in the same notification
     let audio = try Bean.opus(x.key!, x.nonce, s)
     if x.first < 0 { first(x, s, audio) }
     let f = files[x.file]!
@@ -1586,6 +1717,7 @@ final class BeanSync {
     if mark && !marked && !dupe { log("mark", "双击标记", fields: ["file": x.file, "seq": s.seq], at: f.at(s.seq)) }
     marked = mark  // also on units had already: a mark that goes on past them is not a new one
     if x.until >= 1 && x.until <= s.seq + 1 { x.cut = true }
+    if !x.keep { return }
     if dupe { x.dupes += 1; if overWifi { wifiDupes += 1 }; return }
     let n = Int64(run.count)  // a piece is dated by one anchor
     if !run.isEmpty && (runFile != x.file || s.seq != runFrom + n || f.at(s.seq) != f.at(runFrom) + n * Bean.frameMs) { flush() }
@@ -1666,7 +1798,7 @@ final class BeanSync {
       listing.open = 0; needList = true; askedAt = 0  // recording on? the info says
       if x.units == 0 { liveAgain = io.now() + 30_000 }
     }
-    guard let f else { return }
+    guard let f, !x.debug else { return }  // a debug read is no try
     if x.live {
       if x.last >= 0 { pendingEnd = max(pendingEnd, f.at(x.last + 1)) }
     } else if gap(f) == nil {
@@ -1735,7 +1867,7 @@ final class BeanSync {
   private func rest(_ f: F, _ from: Int64) -> Int64 { f.have.first { $0.0 > from && $0.1 - $0.0 >= BeanSync.restUnits }?.0 ?? -1 }
 
   private func send(_ frame: [UInt8]) throws {
-    guard Bean.allowed(frame, deletable, wifi: overWifi) else { throw Bean.Fail("not sent: \(Bean.hex(frame))") }  // the last check before the radio
+    guard Bean.allowed(frame, deletable, wifi: overWifi, stop: stopping) else { throw Bean.Fail("not sent: \(Bean.hex(frame))") }  // the last check before the radio
     try io.send(frame)
   }
 

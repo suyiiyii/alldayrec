@@ -581,7 +581,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
     /** To the bean's command characteristic only (never the OTA service), and only what BeanSync lets through. */
     @Suppress("DEPRECATION")
     private fun write(g: BluetoothGatt, v: ByteArray) {
-        check(Bean.allowed(v, sync.deletable, sync.hotspot) && v.size <= mtu - 3) { "not sent: ${v.size} B" }
+        check(Bean.allowed(v, sync.deletable, sync.hotspot, stop = sync.stopping) && v.size <= mtu - 3) { "not sent: ${v.size} B" }
         val ch = cmd ?: throw Gone()
         op("write") {
             if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(ch, v, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
