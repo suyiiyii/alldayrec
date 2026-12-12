@@ -306,6 +306,13 @@ enum BeanDebug {
     if let v = f["auto_start"] as? Bool { autoStart = v }
     return flags
   }
+  /// The fast transfer under way stopped (POST /bean/wifi {on: false}): only one whose step on the device page
+  /// (BeanSync.wifiStep) says it is under way; whether there was one.
+  static func halt(step: String?) -> Bool {
+    let under = ["hotspot", "join", "socket", "transfer"].contains(step ?? "")
+    if under { stopWifi = true }
+    return under
+  }
   static func reset() {
     lock.lock(); asks = []; lock.unlock()
     snapshot = [:]; stopWifi = false; stallMs = 10_000; reopens = BeanSync.reopens; autoStart = true

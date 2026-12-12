@@ -57,12 +57,7 @@ class MainActivity : FlutterActivity() {
             @Suppress("UNCHECKED_CAST") BeanDebug.ask(a["ask"] as? Map<String, Any?> ?: emptyMap())
             mapOf("queued" to BeanDebug.queued())
         }
-        "stopWifi" -> {  // only a fast transfer under way (its step on the device page) is stopped
-            val step = RecorderService.bean?.wifiStep?.get("step") as? String
-            val under = step in listOf("hotspot", "join", "socket", "transfer")
-            if (under) BeanDebug.stopWifi = true
-            mapOf("stopping" to under, "step" to step)
-        }
+        "stopWifi" -> (RecorderService.bean?.wifiStep?.get("step") as? String).let { mapOf("stopping" to BeanDebug.halt(it), "step" to it) }
         "flags" -> BeanDebug.set(a["flags"] as? Map<*, *> ?: emptyMap<String, Any?>())
         else -> mapOf("error" to "unknown")
     }
@@ -96,6 +91,13 @@ class MainActivity : FlutterActivity() {
         updates.getLong("id", -1).let { if (it >= 0) downloads.remove(it) }
         updates.edit().clear().apply()
         File(getExternalFilesDir(null), "update.apk").delete()  // one left by a download forgotten: the next would be update-1.apk
+    }
+
+    /** The page gone for good (back, or the system took it), not turned: the debug interface (Dart's) went with its
+     *  engine, so the native side's goes too; the recorder service may live on (debugReset() covers a new engine). */
+    override fun onDestroy() {
+        if (!isChangingConfigurations) debug(mapOf("action" to "on", "on" to false))
+        super.onDestroy()
     }
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
