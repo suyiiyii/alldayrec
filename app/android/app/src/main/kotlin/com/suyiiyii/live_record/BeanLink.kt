@@ -327,6 +327,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
             try { w.open(endpoint) } catch (e: Exception) { wifiLeave(); throw e }
         }
         override fun wifiLeave() { wifi?.close(); wifi = null }
+        override fun wifiReconnect() { (wifi ?: throw IOException("no Wi-Fi socket")).reconnect() }
         override fun trace(what: String, v: Map<String, Any?>) {
             val w = capture ?: return
             val line = JSONObject(v + mapOf("t" to System.currentTimeMillis(), "what" to what)).toString()

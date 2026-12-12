@@ -158,6 +158,25 @@ class BeanWifiTest {
     private val server = ServerSocket(0, 4, InetAddress.getLoopbackAddress())
     @org.junit.After fun closeServer() = server.close()
 
+    /** reconnect() (SU-722): the socket let go puts no end in the inbox, the new one's messages come; its own end is the
+     *  Wi-Fi's, as ever. */
+    @Test fun reconnectKeepsTheInbox() {
+        val answer = byteArrayOf(0x09, 0xFF.toByte()) + ByteArray(12) { it.toByte() }
+        val done = java.util.concurrent.CountDownLatch(1)
+        val bean = thread {
+            serve(server) { i, _ -> try { while (i.read() >= 0) {} } catch (_: IOException) {} }  // till the phone lets it go
+            serve(server) { _, o -> o.write(BeanWifi.frame(0x2, answer, null)); o.flush(); done.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+        }
+        val w = wifi(Net(true, server.localPort))
+        w.open(endpoint)
+        w.reconnect()
+        org.junit.Assert.assertArrayEquals("the new socket's message", answer, w.receive(5000))
+        org.junit.Assert.assertNull("no end from the one let go", w.receive(500))
+        done.countDown()
+        assertThrows(IOException::class.java) { w.receive(5000) }
+        w.close(); bean.join(5000)
+    }
+
     /** An answer whose Sec-WebSocket-Accept is not of the phone's key: not that socket, the next one taken. */
     @Test fun anotherAcceptIsRefused() {
         val bean = thread { serve(server, badAccept = true); serve(server) { _, _ -> Thread.sleep(300) } }

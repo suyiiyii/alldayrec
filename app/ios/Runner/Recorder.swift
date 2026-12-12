@@ -180,6 +180,7 @@ enum Recorder {
       let step = bean?.wifiStep?["step"] as? String
       return ["stopping": BeanDebug.halt(step: step), "step": step.map { $0 as Any } ?? NSNull()]
     case "flags": return BeanDebug.set(a["flags"] as? [String: Any] ?? [:])
+    case "frames": return BeanDebug.framesKept
     default: return ["error": "unknown"]
     }
   }
