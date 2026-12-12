@@ -1707,7 +1707,7 @@ class BeanTest {
             assertEquals("from the unit after each stop, twice", listOf(Triple(a, 100L, false), Triple(a, 300L, false), Triple(a, 500L, false)), bean.transfers)
             assertEquals(2, bean.logs.count { it.first == "bean_debug" && "在同一个 WebSocket 上从单元" in it.second })
             val stall = bean.logs.indexOfLast { it.first == "bean_wifi_stall" }.let { bean.logFields[it] }
-            assertEquals("each answer's units taken", listOf(699L, 600), listOf(stall["seq"], stall["units"]))
+            assertEquals("each answer's units taken", listOf("699", "600"), listOf(stall["seq"], stall["units"]).map { "$it" })
         } finally { BeanDebug.on = false; BeanDebug.reset() }
         assertEquals(listOf(0, 0), listOf(BeanDebug.flags()["max_kbps"], BeanDebug.flags()["reasks"]))
     }
