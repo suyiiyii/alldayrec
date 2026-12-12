@@ -1722,6 +1722,32 @@ class BeanTest {
         } finally { BeanDebug.on = false; BeanDebug.reset() }
     }
 
+    /** The interface closed mid Wi-Fi read (SU-717 review): the read ends there. */
+    @Test fun debugReadClosedMidway() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = wifiBean(); val a = wt0 / 1000 - 600
+        val sync = wifiSync(bean, dir)
+        BeanDebug.on = true
+        bean.onTransfer = { file, from, _ -> BeanDebug.on = false; bean.header(file, 3000L * Bean.UNIT); bean.units(file, (from until 1200L).toList(), ms = 1) }
+        BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 100, "via" to "wifi"))
+        try {
+            val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertTrue(again.message, "调试接口关了" in again.message!!)
+            assertEquals(1, bean.joins.size)
+        } finally { BeanDebug.on = false; BeanDebug.reset() }
+    }
+
+    /** The fast transfer stopped only while one is under way (POST /bean/wifi {on: false}). */
+    @Test fun debugHalt() {
+        try {
+            assertEquals(listOf(false, false, false, false), listOf(null, "done", "back").map { BeanDebug.halt(it) } + BeanDebug.stopWifi)
+            for (step in listOf("hotspot", "join", "socket", "transfer")) {
+                BeanDebug.reset()
+                assertEquals(step, listOf(true, true), listOf(BeanDebug.halt(step), BeanDebug.stopWifi))
+            }
+        } finally { BeanDebug.reset() }
+    }
+
     /** A Wi-Fi read the session took as the interface closed (SU-710 review): not done after it. */
     @Test fun debugReadAfterClose() {
         val dir = Files.createTempDirectory("bean").toFile()

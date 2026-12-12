@@ -311,6 +311,13 @@ object BeanDebug {
         (f["keepalive"] as? Boolean)?.let { keepalive = it }
         return flags()
     }
+    /** The fast transfer under way stopped (POST /bean/wifi {on: false}): only one whose step on the device page
+     *  (BeanSync.wifiStep) says it is under way; whether there was one. */
+    fun halt(step: String?): Boolean {
+        val under = step in listOf("hotspot", "join", "socket", "transfer")
+        if (under) stopWifi = true
+        return under
+    }
     fun reset() {
         synchronized(this) { asks.clear() }
         snapshot = emptyMap(); stopWifi = false; stallMs = 10_000L; reopens = BeanSync.WIFI_REOPENS; autoStart = true; keepalive = true
