@@ -16,7 +16,7 @@
 //                             connect either (auto_start false) until the interface closes
 //   POST /bean/delete         {file}: that file off the bean, whatever the server has of it
 //   POST /bean/unbind         as the recorder page's 解除绑定
-//   POST /flags               {stall_s 1–3600, reopens ≥ 0, auto_start, keepalive (Android)}: until the interface
+//   POST /flags               {stall_s 1–3600, reopens 0–20, auto_start, keepalive (Android)}: until the interface
 //                             closes; any other key or kind of value 400
 //   POST /off                 closes it
 //
@@ -208,11 +208,11 @@ class DebugServer {
         for (final MapEntry(:key, :value) in p.entries) {
           final ok = switch (key) {
             'stall_s' => value is int && value >= 1 && value <= 3600,
-            'reopens' => value is int && value >= 0,
+            'reopens' => value is int && value >= 0 && value <= 20,
             'auto_start' || 'keepalive' => value is bool,
             _ => throw _Bad('no such flag: $key'),
           };
-          if (!ok) throw _Bad('$key: ${key == 'stall_s' ? 'a whole number, 1 to 3600' : key == 'reopens' ? 'a whole number ≥ 0' : 'true or false'}');
+          if (!ok) throw _Bad('$key: ${key == 'stall_s' ? 'a whole number, 1 to 3600' : key == 'reopens' ? 'a whole number, 0 to 20' : 'true or false'}');
         }
         return Recorder.debug('flags', {'flags': p});
       case 'POST /off':
@@ -257,10 +257,11 @@ class DebugServer {
     try { await r.close(); } catch (_) {}
   }
 
-  /// Caller and path as sent, cut to 200 characters: one without the token may send any (a refused call is logged too).
+  /// Caller, method and path as sent, cut to 200 characters: one without the token may send any (a refused call is
+  /// logged too).
   Future<void> _log(String caller, String method, String path, Object? params, int status, Object? result) {
     String cut(String s) => s.length <= 200 ? s : '${s.substring(0, 200)}…';
-    return Recorder.debug('log', {'caller': cut(caller), 'method': method, 'path': cut(path), 'params': params,
+    return Recorder.debug('log', {'caller': cut(caller), 'method': cut(method), 'path': cut(path), 'params': params,
         'status': status, 'result': result}).catchError((_) => null);
   }
 }

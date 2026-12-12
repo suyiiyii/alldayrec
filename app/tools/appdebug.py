@@ -17,11 +17,12 @@ A scenario is a JSON list of steps, run in order, each one's outcome a line:
 What it does is not put back after: a stop of the recording (POST /bean/record {"on": false}) also keeps the app from
 starting it again on the next connect (auto_start false) until the interface closes; /flags {"auto_start": true} or
 POST /bean/record {"on": true} to have it record again.
-A Wi-Fi read that stalls opens a new hotspot again and again (up to `reopens`, 8): to stop that loop, POST /flags
-{"reopens": 0} first.
+A fast transfer (POST /bean/wifi {"on": true}) that stalls opens a new hotspot again and again (up to `reopens`, 8):
+to stop that loop, POST /flags {"reopens": 0} first. A debug read (/bean/read) opens none again.
 The token: --token or APPDEBUG_TOKEN. Who calls (the device log's caller): --caller, else "appdebug".
 """
 import argparse
+import http.client
 import json
 import os
 import socket
@@ -77,9 +78,9 @@ class Phone:
         with r:
             while time.monotonic() < end:
                 try:
-                    line = r.readline()
-                except OSError as e:  # TimeoutError: not even a ping for 5 s
-                    raise SystemExit(f"events: the stream stopped ({e})")
+                    line = r.readline()  # TimeoutError: not even a ping for 5 s
+                except (OSError, http.client.HTTPException) as e:
+                    raise SystemExit(f"events: the stream ended (the interface closed?): {e!r}")
                 if not line:
                     raise SystemExit("events: the stream ended (the interface closed?)")
                 if not line.startswith(b"data: "):

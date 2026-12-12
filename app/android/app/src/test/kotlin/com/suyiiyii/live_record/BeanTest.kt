@@ -1741,7 +1741,10 @@ class BeanTest {
     @Test fun debugHalt() {
         try {
             assertEquals(listOf(false, false, false, false), listOf(null, "done", "back").map { BeanDebug.halt(it) } + BeanDebug.stopWifi)
-            assertEquals(listOf(true, true), listOf(BeanDebug.halt("transfer"), BeanDebug.stopWifi))
+            for (step in listOf("hotspot", "join", "socket", "transfer")) {
+                BeanDebug.reset()
+                assertEquals(step, listOf(true, true), listOf(BeanDebug.halt(step), BeanDebug.stopWifi))
+            }
         } finally { BeanDebug.reset() }
     }
 

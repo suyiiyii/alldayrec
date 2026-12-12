@@ -2929,7 +2929,10 @@ do {
 
 // the fast transfer stopped only while one is under way (POST /bean/wifi {on: false})
 check([nil, "done", "back"].map { BeanDebug.halt(step: $0) } + [BeanDebug.stopWifi], [false, false, false, false])
-check([BeanDebug.halt(step: "transfer"), BeanDebug.stopWifi], [true, true])
+for step in ["hotspot", "join", "socket", "transfer"] {
+  BeanDebug.reset()
+  check([BeanDebug.halt(step: step), BeanDebug.stopWifi], [true, true], step)
+}
 BeanDebug.reset()
 
 print("bean check: all passed")
