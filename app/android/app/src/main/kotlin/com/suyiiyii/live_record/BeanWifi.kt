@@ -65,6 +65,7 @@ class BeanWifi(private val ssid: String, private val password: String, private v
     private val threads = mutableListOf<Thread>()
     private val inbox = LinkedBlockingQueue<ByteArray>()
     @Volatile private var bytes = 0L
+    private var firstAt = 0L  // when the first message came (BeanDebug.hold()), pump()'s thread only
     /** The step open() is at, for the device page (BeanSync.wifiStep): join or socket, and its try. */
     var onStep: (String, Int) -> Unit = { _, _ -> }
 
@@ -221,9 +222,12 @@ class BeanWifi(private val ssid: String, private val password: String, private v
                         message += f.data
                         if (message.size > MAX) throw IOException("a message over 4 MB")
                         if (!f.fin) continue
+                        if (firstAt == 0L) firstAt = mono()
                         bytes += message.size
                         if (type == 2) inbox.put(message) else unhex(String(message, Charsets.US_ASCII))?.let(inbox::put)
                         message = ByteArray(0); type = 0
+                        // max_kbps (SU-722): the socket read later, so its buffer fills and TCP slows the bean down
+                        BeanDebug.hold(bytes, mono() - firstAt).let { if (it > 0) Thread.sleep(it) }
                     }
                 }
             }

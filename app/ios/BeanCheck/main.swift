@@ -2862,6 +2862,32 @@ do {
   check(BeanDebug.flags["stall_s"] as? Int64, 10)
 }
 
+/// The pace and the asks again (SU-722): max_kbps holds the next socket read by what came beyond its pace; a debug read
+/// stalled over Wi-Fi asked again on the same socket from the unit after the last, `reasks` times, then it ends.
+do {
+  check(BeanDebug.hold(1_000_000, 0), 0, "no pace by default")
+  check(BeanDebug.set(["max_kbps": 300, "stall_s": 2, "reasks": 2])["max_kbps"] as? Int, 300)
+  check(BeanDebug.hold(307_200, 400), 600, "300 KB in 0.4 s at 300 KB/s: 0.6 s more")
+  check(BeanDebug.hold(307_200, 1500), 0, "behind the pace: none")
+  let dir = tmp()
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000
+  bean.list(a, 60_000)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  bean.onTransfer = { file, from, _ in bean.header(file, 3000 * Int64(Bean.unit)); bean.units(file, Array(from..<(from + 200)), ms: 1) }
+  BeanDebug.ask(["do": "read", "file": a, "from": 100, "via": "wifi", "upload": false])
+  bean.script = Array(repeating: {}, count: 40)
+  let again = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(again.description.contains("2 s 没收到单元"), true, again.description)
+  check(bean.transfers, [[a, 100, 0], [a, 300, 0], [a, 500, 0]], "from the unit after each stop, twice")
+  check(bean.joins.count, 1, "the same hotspot")
+  check(bean.logs.filter { $0.0 == "bean_debug" && $0.1.contains("在同一个 WebSocket 上从单元") }.count, 2)
+  let stall = bean.logFields[bean.logs.lastIndex { $0.0 == "bean_wifi_stall" }!]
+  check([stall["seq"] as? Int64, Int64(stall["units"] as? Int ?? -1)], [699, 600], "each answer's units taken")
+  BeanDebug.reset()
+  check([BeanDebug.flags["max_kbps"] as? Int, BeanDebug.flags["reasks"] as? Int], [0, 0])
+}
+
 /// The asks that change the bean (SU-710): no start of its own with auto_start off; the delete of a file the server has
 /// not confirmed, the start and the stop, each as asked, and nothing put back after.
 do {

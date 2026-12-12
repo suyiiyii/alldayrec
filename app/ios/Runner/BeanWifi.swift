@@ -21,6 +21,7 @@ final class BeanWifi {
   private let inbox = Inbox<[UInt8]?>()  // nil: the socket went
   @Shared private var seen: String?  // the certificate's pin, as it came
   @Shared private(set) var bytes: Int64 = 0
+  @Shared private var firstAt: Int64 = 0  // when the first message came (BeanDebug.hold())
   @Shared private var trail = ""  // a try's states, for its log
   @Shared private var lastVia = "?"  // a try's interfaces
   @Shared private var waitingWhy = ""  // why the socket's path is not there (localNetworkDenied: the permission refused)
@@ -312,6 +313,7 @@ final class BeanWifi {
       if error != nil { self.inbox.put(nil); return }
       let meta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
       if let data {
+        if self.firstAt == 0 { self.firstAt = BeanWifi.mono() }
         self.bytes += Int64(data.count)
         switch meta?.opcode {
         case .binary: self.inbox.put([UInt8](data))
@@ -320,7 +322,9 @@ final class BeanWifi {
         default: break
         }
       }
-      self.pump(c)
+      // max_kbps (SU-722): the next message asked for later, so the socket fills and TCP slows the bean down
+      let hold = BeanDebug.hold(self.bytes, BeanWifi.mono() - self.firstAt)
+      if hold > 0 { self.q.asyncAfter(deadline: .now() + .milliseconds(Int(hold))) { self.pump(c) } } else { self.pump(c) }
     }
   }
 

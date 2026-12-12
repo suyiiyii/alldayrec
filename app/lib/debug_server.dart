@@ -16,8 +16,10 @@
 //                             connect either (auto_start false) until the interface closes
 //   POST /bean/delete         {file}: that file off the bean, whatever the server has of it
 //   POST /bean/unbind         as the recorder page's 解除绑定
-//   POST /flags               {stall_s 1–3600, reopens 0–20, auto_start, keepalive (Android)}: until the interface
-//                             closes; any other key or kind of value 400
+//   POST /flags               {stall_s 1–3600, reopens 0–20, auto_start, keepalive (Android), max_kbps 0–100000
+//                             (Wi-Fi reads paced to that many KB/s, 0: as fast as they come), reasks 0–20 (a debug
+//                             read stalled over Wi-Fi asked again on the same socket from the next unit)}: until the
+//                             interface closes; any other key or kind of value 400
 //   POST /off                 closes it
 //
 // The bean's asks are queued for its session (BeanSync.debug(), on the link's own thread): the answer says they are
@@ -208,11 +210,18 @@ class DebugServer {
         for (final MapEntry(:key, :value) in p.entries) {
           final ok = switch (key) {
             'stall_s' => value is int && value >= 1 && value <= 3600,
-            'reopens' => value is int && value >= 0 && value <= 20,
+            'reopens' || 'reasks' => value is int && value >= 0 && value <= 20,
+            'max_kbps' => value is int && value >= 0 && value <= 100000,
             'auto_start' || 'keepalive' => value is bool,
             _ => throw _Bad('no such flag: $key'),
           };
-          if (!ok) throw _Bad('$key: ${key == 'stall_s' ? 'a whole number, 1 to 3600' : key == 'reopens' ? 'a whole number, 0 to 20' : 'true or false'}');
+          final kind = switch (key) {
+            'stall_s' => 'a whole number, 1 to 3600',
+            'reopens' || 'reasks' => 'a whole number, 0 to 20',
+            'max_kbps' => 'a whole number, 0 to 100000',
+            _ => 'true or false',
+          };
+          if (!ok) throw _Bad('$key: $kind');
         }
         return Recorder.debug('flags', {'flags': p});
       case 'POST /off':

@@ -19,6 +19,8 @@ starting it again on the next connect (auto_start false) until the interface clo
 POST /bean/record {"on": true} to have it record again.
 A fast transfer (POST /bean/wifi {"on": true}) that stalls opens a new hotspot again and again (up to `reopens`, 8):
 to stop that loop, POST /flags {"reopens": 0} first. A debug read (/bean/read) opens none again.
+POST /flags {"max_kbps": 300} paces Wi-Fi reads to about 300 KB/s (0: as fast as they come); {"reasks": 2} has a
+debug read that stalls over Wi-Fi ask again on the same socket, from the next unit, up to twice before it ends.
 The token: --token or APPDEBUG_TOKEN. Who calls (the device log's caller): --caller, else "appdebug".
 """
 import argparse

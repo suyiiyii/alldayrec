@@ -297,20 +297,27 @@ object BeanDebug {
     @Volatile var reopens = BeanSync.WIFI_REOPENS  // new hotspots after such stops since the tap
     @Volatile var autoStart = true  // the bean started when nobody stopped it (BeanSync.start())
     @Volatile var keepalive = true  // BeanWifi's UDP keep-alive (iOS has none since 12-10)
+    @Volatile var maxKbps = 0  // over Wi-Fi the socket read no faster than this, KB/s as bean_wifi_progress says; 0: as it comes
+    @Volatile var reasks = 0  // a debug read stalled over Wi-Fi: asked again on the same socket from the next unit, this often
 
     @Synchronized fun ask(a: Map<String, Any?>) { asks.addLast(a) }
     @Synchronized fun peek(): Map<String, Any?>? = asks.firstOrNull()
     @Synchronized fun pop() { asks.removeFirstOrNull() }
     @Synchronized fun queued() = asks.size
-    fun flags() = mapOf("stall_s" to stallMs / 1000, "reopens" to reopens, "auto_start" to autoStart, "keepalive" to keepalive)
-    /** What /flags sets (stall_s, reopens, auto_start, keepalive): the knobs as they are now. */
+    fun flags() = mapOf("stall_s" to stallMs / 1000, "reopens" to reopens, "auto_start" to autoStart, "keepalive" to keepalive,
+        "max_kbps" to maxKbps, "reasks" to reasks)
+    /** What /flags sets (stall_s, reopens, auto_start, keepalive, max_kbps, reasks): the knobs as they are now. */
     fun set(f: Map<*, *>): Map<String, Any?> {
         (f["stall_s"] as? Int)?.let { stallMs = maxOf(1L, it.toLong()) * 1000 }
         (f["reopens"] as? Int)?.let { reopens = maxOf(0, it) }
         (f["auto_start"] as? Boolean)?.let { autoStart = it }
         (f["keepalive"] as? Boolean)?.let { keepalive = it }
+        (f["max_kbps"] as? Int)?.let { maxKbps = maxOf(0, it) }
+        (f["reasks"] as? Int)?.let { reasks = maxOf(0, it) }
         return flags()
     }
+    /** How long the next socket read waits, `bytes` having come in the `ms` since the first: max_kbps's pace (0: none). */
+    fun hold(bytes: Long, ms: Long) = if (maxKbps > 0) maxOf(0L, bytes * 1000 / (maxKbps * 1024L) - ms) else 0L
     /** The fast transfer under way stopped (POST /bean/wifi {on: false}): only one whose step on the device page
      *  (BeanSync.wifiStep) says it is under way; whether there was one. */
     fun halt(step: String?): Boolean {
@@ -320,7 +327,7 @@ object BeanDebug {
     }
     fun reset() {
         synchronized(this) { asks.clear() }
-        snapshot = emptyMap(); stopWifi = false; stallMs = 10_000L; reopens = BeanSync.WIFI_REOPENS; autoStart = true; keepalive = true
+        snapshot = emptyMap(); stopWifi = false; stallMs = 10_000L; reopens = BeanSync.WIFI_REOPENS; autoStart = true; keepalive = true; maxKbps = 0; reasks = 0
     }
 }
 
@@ -391,6 +398,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
          *  no try counted. keep false: its units counted only, nothing written, so nothing uploaded */
         var debug = false
         var keep = true
+        var rekey = false  // asked again after a stall (BeanDebug.reasks): its answer's header taken again
         var until = -1L  // the phone has the rest of the file from here: the link goes once this unit is in (rest())
         var cut = false
         var key: ByteArray? = null
@@ -467,6 +475,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     private class DebugRead(val file: Long, val from: Long, val to: Long, val keep: Boolean)
     private var debugRead: DebugRead? = null
     private var debugBegun = false
+    private var debugReasked = 0
     private var snapAt = 0L
     private val kept = mutableSetOf<Long>()  // a delete the bean did not confirm: not asked again until the app restarts
     /** Files deleted here, or taken as had though the bean gives none of them (unreadable()): kept in the state file, out
@@ -828,7 +837,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     }
 
     private fun wifiOn() {
-        debugBegun = false; BeanDebug.stopWifi = false
+        debugBegun = false; debugReasked = 0; BeanDebug.stopWifi = false
         if (debugRead != null && !BeanDebug.on) return io.log("bean_debug", "调试接口关了：这次 Wi-Fi 读不做了")
         if (recording) return wifiRecording()
         val battery = hw["battery"] as Int?
@@ -968,6 +977,14 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             // units short of the end, sending no 1A/0A either; a new hotspot or BLE fills what is left (no 30 s wait for nothing)
             val idle = if (x.last >= 0) BeanDebug.stallMs else 30_000L
             if (now - x.seen <= idle) continue
+            if (x.debug && debugReasked < BeanDebug.reasks) {  // SU-722: does the bean go on, asked again on the same socket?
+                debugReasked++
+                x.rekey = true; x.seen = now
+                io.log("bean_debug", "Wi-Fi 上文件 ${x.file} 到单元 ${x.last} 后 ${idle / 1000} s 没收到单元，在同一个 WebSocket 上从单元 ${x.last + 1} 再要（第 $debugReasked 次）",
+                    "warn", mapOf("file" to x.file, "seq" to x.last, "from" to x.last + 1, "reask" to debugReasked))
+                send(Bean.wifiTransfer(x.file, (x.last + 1) * Bean.UNIT))
+                continue
+            }
             complete(x, -1, "；${idle / 1000} s 没收到单元")
             // the bean's (iOS 11-19..23, as on iOS: Bean.swift): neither the same socket nor a new one on the same hotspot
             // got it going again, a new hotspot did each time. So the hotspot off and a new one (the next session: 1A/02,
@@ -1383,7 +1400,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         val x = xfer
         val p = f.payload
         when (f.cmd) {
-            0x1A07 -> if (x != null && x.key == null) header(x, f)
+            0x1A07 -> if (x != null && (x.key == null || x.rekey)) { x.rekey = false; header(x, f) }
             0x1A08, 0x1A12 -> if (x?.key != null) Bean.slices(p).forEach { unit(x, it) }
             0x1A0A -> if (x != null && (p.size < 9 || Bean.u32(p, 5).let { it == 0L || it == x.file })) {
                 val result = p.getOrNull(0)?.toInt()?.and(255) ?: 0

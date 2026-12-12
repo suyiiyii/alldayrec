@@ -171,12 +171,12 @@ void main() {
     final s = DebugServer(port: 0);
     await s.start();
     final t = s.token.value;
-    for (final b in [{'nope': 1}, {'stall_s': true}, {'stall_s': 0}, {'stall_s': 3601}, {'reopens': -1}, {'reopens': 21}, {'auto_start': 1}, {'keepalive': 'no'}]) {
+    for (final b in [{'nope': 1}, {'stall_s': true}, {'stall_s': 0}, {'stall_s': 3601}, {'reopens': -1}, {'reopens': 21}, {'auto_start': 1}, {'keepalive': 'no'}, {'max_kbps': -1}, {'max_kbps': 100001}, {'max_kbps': 1.5}, {'reasks': 21}]) {
       expect((await call(s, 'POST', '/flags', token: t, body: b)).$1, 400, reason: '$b');
     }
     expect(calls.where((c) => c['action'] == 'flags'), isEmpty);
     answer = (a) => a['action'] == 'flags' ? {'stall_s': 2} : null;
-    final (code, got) = await call(s, 'POST', '/flags', token: t, body: {'stall_s': 2, 'reopens': 0, 'auto_start': false, 'keepalive': true});
+    final (code, got) = await call(s, 'POST', '/flags', token: t, body: {'stall_s': 2, 'reopens': 0, 'auto_start': false, 'keepalive': true, 'max_kbps': 300, 'reasks': 2});
     expect([code, got], [200, {'stall_s': 2}]);
     await s.stop();
   });

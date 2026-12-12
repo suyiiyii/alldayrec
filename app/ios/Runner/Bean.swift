@@ -293,19 +293,27 @@ enum BeanDebug {
   @Shared static var stallMs: Int64 = 10_000  // over Wi-Fi no unit this long after some came: the read stopped (wifiLoop())
   @Shared static var reopens = BeanSync.reopens  // new hotspots after such stops since the tap
   @Shared static var autoStart = true  // the bean started when nobody stopped it (BeanSync.start())
+  @Shared static var maxKbps = 0  // over Wi-Fi the socket read no faster than this, KB/s as bean_wifi_progress says; 0: as it comes
+  @Shared static var reasks = 0  // a debug read stalled over Wi-Fi: asked again on the same socket from the next unit, this often
 
   static func ask(_ a: [String: Any]) { lock.lock(); asks.append(a); lock.unlock() }
   static func peek() -> [String: Any]? { lock.lock(); defer { lock.unlock() }; return asks.first }
   static func pop() { lock.lock(); if !asks.isEmpty { asks.removeFirst() }; lock.unlock() }
   static var queued: Int { lock.lock(); defer { lock.unlock() }; return asks.count }
-  static var flags: [String: Any] { ["stall_s": stallMs / 1000, "reopens": reopens, "auto_start": autoStart] }
-  /// What /flags sets (stall_s, reopens, auto_start): the knobs as they are now.
+  static var flags: [String: Any] {
+    ["stall_s": stallMs / 1000, "reopens": reopens, "auto_start": autoStart, "max_kbps": maxKbps, "reasks": reasks]
+  }
+  /// What /flags sets (stall_s, reopens, auto_start, max_kbps, reasks): the knobs as they are now.
   static func set(_ f: [String: Any]) -> [String: Any] {
     if let v = f["stall_s"] as? Int { stallMs = Int64(max(1, v)) * 1000 }
     if let v = f["reopens"] as? Int { reopens = max(0, v) }
     if let v = f["auto_start"] as? Bool { autoStart = v }
+    if let v = f["max_kbps"] as? Int { maxKbps = max(0, v) }
+    if let v = f["reasks"] as? Int { reasks = max(0, v) }
     return flags
   }
+  /// How long the next socket read waits, `bytes` having come in the `ms` since the first: max_kbps's pace (0: none).
+  static func hold(_ bytes: Int64, _ ms: Int64) -> Int64 { maxKbps > 0 ? max(0, bytes * 1000 / (Int64(maxKbps) * 1024) - ms) : 0 }
   /// The fast transfer under way stopped (POST /bean/wifi {on: false}): only one whose step on the device page
   /// (BeanSync.wifiStep) says it is under way; whether there was one.
   static func halt(step: String?) -> Bool {
@@ -315,7 +323,7 @@ enum BeanDebug {
   }
   static func reset() {
     lock.lock(); asks = []; lock.unlock()
-    snapshot = [:]; stopWifi = false; stallMs = 10_000; reopens = BeanSync.reopens; autoStart = true
+    snapshot = [:]; stopWifi = false; stallMs = 10_000; reopens = BeanSync.reopens; autoStart = true; maxKbps = 0; reasks = 0
   }
 }
 
@@ -456,6 +464,7 @@ final class BeanSync {
     /// The debug interface's read (debugXfer()): from its unit whatever the phone or the server has, to its `until`; no
     /// try counted. keep false: its units counted only, nothing written, so nothing uploaded
     var debug = false, keep = true
+    var rekey = false  // asked again after a stall (BeanDebug.reasks): its answer's header taken again
     init(_ file: Int64, _ live: Bool, _ from: Int64, realtime: Bool = false, watched: Bool = false) {
       self.file = file; self.live = live; self.from = from; self.realtime = realtime; self.watched = watched
     }
@@ -566,7 +575,7 @@ final class BeanSync {
                                  // reconnects (a cut re-pull, a stalled transfer)
   private var killedAt: Int64 = 0  // the fast transfer the app was killed in began then (init), 0: none; the next start only
   /// The debug interface's read over Wi-Fi (debug()): wifi() reads it alone, then ends; begun once its 1A/07 went
-  private var debugRead: (file: Int64, from: Int64, to: Int64, keep: Bool)?, debugBegun = false
+  private var debugRead: (file: Int64, from: Int64, to: Int64, keep: Bool)?, debugBegun = false, debugReasked = 0
   @Shared private(set) var stopping = false  // the debug interface's stop on its way: 18/82 00 may go (Bean.allowed)
   private var snapAt: Int64 = 0
 
@@ -871,7 +880,7 @@ final class BeanSync {
   /// it is on still.
   private func wifi() throws {
     defer { debugRead = nil }  // read once, whatever came of it
-    debugBegun = false; BeanDebug.stopWifi = false
+    debugBegun = false; debugReasked = 0; BeanDebug.stopWifi = false
     if debugRead != nil && !BeanDebug.on { return log("bean_debug", "调试接口关了：这次 Wi-Fi 读不做了") }
     if recording { return wifiRecording() }
     if io.away() {  // a new hotspot after a stop, BLE back with the app in the background: iOS would join none
@@ -1038,6 +1047,14 @@ final class BeanSync {
         // short of the end, sending no 1A/0A either; a new hotspot or BLE fills what is left (no 30 s wait for nothing)
         let idle: Int64 = x.last >= 0 ? BeanDebug.stallMs : 30_000
         guard now - x.seen > idle else { return nil }
+        if x.debug && debugReasked < BeanDebug.reasks {  // SU-722: does the bean go on, asked again on the same socket?
+          debugReasked += 1
+          x.rekey = true; x.seen = now
+          log("bean_debug", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后 \(idle / 1000) s 没收到单元，在同一个 WebSocket 上从单元 \(x.last + 1) 再要（第 \(debugReasked) 次）",
+              "warn", ["file": x.file, "seq": x.last, "from": x.last + 1, "reask": debugReasked].merging(io.wifiState()) { $1 })
+          try send(Bean.wifiTransfer(x.file, (x.last + 1) * Int64(Bean.unit)))
+          return nil
+        }
         complete(x, -1, "；\(idle / 1000) s 没收到单元")
         // the bean's, not iOS's: 11-23 the phone still on the hotspot (its address, the socket ready) and the same socket's
         // ask unanswered; 11-19/20 a new socket on the same hotspot 0 of 5 (TLS errors, or up and no 1A/07 answered); a new
@@ -1504,7 +1521,7 @@ final class BeanSync {
   private func take(_ f: Bean.Frame) throws {
     let x = xfer, p = f.payload
     switch f.cmd {
-    case 0x1A07: if let x, x.key == nil { try header(x, f) }
+    case 0x1A07: if let x, x.key == nil || x.rekey { x.rekey = false; try header(x, f) }
     case 0x1A08, 0x1A12: if let x, x.key != nil { for s in try Bean.slices(p) { try unit(x, s) } }
     case 0x1A0A:
       guard let x, p.count < 9 || Bean.u32(p, 5) == 0 || Bean.u32(p, 5) == x.file else { break }

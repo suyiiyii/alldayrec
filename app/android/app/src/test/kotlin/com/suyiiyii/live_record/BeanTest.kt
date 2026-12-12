@@ -1688,6 +1688,30 @@ class BeanTest {
         assertEquals(10L, BeanDebug.flags()["stall_s"]); assertTrue(BeanDebug.keepalive)
     }
 
+    /** The pace and the asks again (SU-722): max_kbps holds the next socket read by what came beyond its pace; a debug
+     *  read stalled over Wi-Fi asked again on the same socket from the unit after the last, `reasks` times, then it ends. */
+    @Test fun debugPaceAndReask() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = wifiBean(); val a = wt0 / 1000 - 600
+        val sync = wifiSync(bean, dir)
+        BeanDebug.on = true
+        try {
+            assertEquals("no pace by default", 0L, BeanDebug.hold(1_000_000, 0))
+            assertEquals(300, BeanDebug.set(mapOf("max_kbps" to 300, "stall_s" to 2, "reasks" to 2))["max_kbps"])
+            assertEquals("300 KB in 0.4 s at 300 KB/s: 0.6 s more", 600L, BeanDebug.hold(307_200, 400))
+            assertEquals("behind the pace: none", 0L, BeanDebug.hold(307_200, 1500))
+            bean.onTransfer = { file, from, _ -> bean.header(file, 3000L * Bean.UNIT); bean.units(file, (from until from + 200).toList(), ms = 1) }
+            BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 100, "via" to "wifi", "upload" to false))
+            val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertTrue(again.message, "2 s 没收到单元" in again.message!!)
+            assertEquals("from the unit after each stop, twice", listOf(Triple(a, 100L, false), Triple(a, 300L, false), Triple(a, 500L, false)), bean.transfers)
+            assertEquals(2, bean.logs.count { it.first == "bean_debug" && "在同一个 WebSocket 上从单元" in it.second })
+            val stall = bean.logs.indexOfLast { it.first == "bean_wifi_stall" }.let { bean.logFields[it] }
+            assertEquals("each answer's units taken", listOf(699L, 600), listOf(stall["seq"], stall["units"]))
+        } finally { BeanDebug.on = false; BeanDebug.reset() }
+        assertEquals(listOf(0, 0), listOf(BeanDebug.flags()["max_kbps"], BeanDebug.flags()["reasks"]))
+    }
+
     /** The asks that change the bean (SU-710): no start of its own with auto_start off; the delete of a file the server
      *  has not confirmed, the start and the stop, each as asked, and nothing put back after. */
     @Test fun debugRecordAndDelete() {
