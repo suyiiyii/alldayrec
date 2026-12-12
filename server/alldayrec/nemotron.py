@@ -15,11 +15,11 @@ from alldayrec.segmenter import SR
 log = logging.getLogger(__name__)
 BASE = "https://huggingface.co/DimQ1/nemotron-3-diarization-onnx/resolve/abdef3b34628e38018558aeb701478c9a67458f8/fp32/"
 FRONT, STEP, CONFIG = "diar_frontend.onnx", "diar_step.onnx", "diar_config.json"
-FILES = {
-    FRONT: "d989c70605b36e3a1ccbf9c49d50f4c6e7ef9cb70a9a4688531f47e29619751b",
-    STEP: "68554eace8707f3138f619652c2410cf85e57ef4475e0c7ea875f5bd8f0f71fb",
-    CONFIG: "c9ca962306f145b4ddd7f74399cbbae6c37f4435364a6489a97b4ba1056791e3",
-}
+FILES = (
+    (FRONT, "d989c70605b36e3a1ccbf9c49d50f4c6e7ef9cb70a9a4688531f47e29619751b"),
+    (STEP, "68554eace8707f3138f619652c2410cf85e57ef4475e0c7ea875f5bd8f0f71fb"),
+    (CONFIG, "c9ca962306f145b4ddd7f74399cbbae6c37f4435364a6489a97b4ba1056791e3"),
+)
 # Offline geometry of this export. One encoder frame covers eight 10 ms mel frames.
 CHUNK, RIGHT, FIFO, CACHE = 340, 40, 40, 264
 
@@ -31,7 +31,7 @@ def load(segment):
         return None
     if engine != "nemotron":
         raise SystemExit("DIAR_ENGINE must be legacy or nemotron")
-    for name, sha in FILES.items():
+    for name, sha in FILES:
         path = infer.DIR / name
         if not path.is_file():
             log.info("models: downloading %s", name)

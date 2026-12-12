@@ -241,10 +241,10 @@ def test_model_fetch_is_opt_in_and_checked_on_reuse(tmp_path, monkeypatch):
     import hashlib
     monkeypatch.setenv("DIAR_ENGINE", "nemotron")
     monkeypatch.setattr(infer, "DIR", tmp_path)
-    bodies = {k: k.encode() for k in nemotron.FILES}
+    bodies = {k: k.encode() for k, _ in nemotron.FILES}
     bodies[nemotron.CONFIG] = json.dumps({"silence_embed": [0.] * 512}).encode()
     digests = {k: hashlib.sha256(v).hexdigest() for k, v in bodies.items()}
-    monkeypatch.setattr(nemotron, "FILES", digests)
+    monkeypatch.setattr(nemotron, "FILES", tuple(digests.items()))
     calls = []
 
     def download(url, path, sha):
