@@ -361,8 +361,11 @@ object BeanDebug {
     }
     /** GET /bean/frames: those kept, oldest first, and how many went for room. */
     @Synchronized fun framesKept() = mapOf("frames" to frames.toList(), "dropped" to dropped)
-    /** How long the next socket read waits, `bytes` having come in the `ms` since the first: max_kbps's pace (0: none). */
-    fun hold(bytes: Long, ms: Long) = if (maxKbps > 0) maxOf(0L, bytes * 1000 / (maxKbps * 1024L) - ms) else 0L
+    /** How long the next socket read still waits, a message of `size` bytes having come and `ms` gone since the read
+     *  before it: max_kbps's pace for that message alone (0: none), so a pace set mid-way, a pause or the knob off take
+     *  effect at the next message. Waited HOLD_PIECE at a time, each asking anew. */
+    fun hold(size: Long, ms: Long) = if (maxKbps > 0) maxOf(0L, size * 1000 / (maxKbps * 1024L) - ms) else 0L
+    const val HOLD_PIECE = 200L
     /** The fast transfer under way stopped (POST /bean/wifi {on: false}): only one whose step on the device page
      *  (BeanSync.wifiStep) says it is under way; whether there was one. */
     fun halt(step: String?): Boolean {
@@ -1050,21 +1053,23 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             if (!lost && x.debug && debugReasked < BeanDebug.reasks) {  // SU-722: does the bean go on, asked again on the same socket?
                 debugReasked++
                 x.rekey = true; x.seen = now
-                io.log("bean_debug", "Wi-Fi 上文件 ${x.file} 到单元 ${x.last} 后 ${idle / 1000} s 没收到单元，在同一个 WebSocket 上从单元 ${x.last + 1} 再要（第 $debugReasked 次）",
-                    "warn", mapOf("file" to x.file, "seq" to x.last, "from" to x.last + 1, "reask" to debugReasked))
-                send(Bean.wifiTransfer(x.file, (x.last + 1) * Bean.UNIT))
+                val from = maxOf(x.last + 1, x.from)  // none came: from where it was asked, not unit 0
+                io.log("bean_debug", "Wi-Fi 上文件 ${x.file} 到单元 ${x.last} 后 ${idle / 1000} s 没收到单元，在同一个 WebSocket 上从单元 $from 再要（第 $debugReasked 次）",
+                    "warn", mapOf("file" to x.file, "seq" to x.last, "from" to from, "reask" to debugReasked))
+                send(Bean.wifiTransfer(x.file, from * Bean.UNIT))
                 continue
             }
-            complete(x, -1, "；${idle / 1000} s 没收到单元")
+            val waited = (if (lost) now - x.seen else idle) / 1000  // a new socket that did not come up: as long as it was
+            complete(x, -1, "；$waited s 没收到单元")
             // the bean's (iOS 11-19..23, as on iOS: Bean.swift): neither the same socket nor a new one on the same hotspot
             // got it going again, a new hotspot did each time. So the hotspot off and a new one (the next session: 1A/02,
             // then wifi()), while each hotspot brings units new to the phone (none: it ends), up to WIFI_REOPENS since the last tap
             val reopen = debugRead == null && wifiUnits > wifiDupes && wifiReopens < BeanDebug.reopens
             if (reopen) { wifiReopens++; wifiNext = true }
-            io.log("bean_wifi_stall", "Wi-Fi 上文件 ${x.file} 到单元 ${x.last} 后 ${idle / 1000} s 没收到单元，" +
+            io.log("bean_wifi_stall", "Wi-Fi 上文件 ${x.file} 到单元 ${x.last} 后 $waited s 没收到单元，" +
                 (if (reopen) "关掉热点，新开一个再要（第 $wifiReopens 次）" else "结束快传"), "warn",
                 mapOf("file" to x.file, "seq" to x.last, "units" to x.units, "new" to wifiUnits - wifiDupes, "reopen" to reopen, "reopens" to wifiReopens))
-            return "${idle / 1000} s 没收到单元"
+            return "$waited s 没收到单元"
         }
     }
 
@@ -1470,7 +1475,14 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         val x = xfer
         val p = f.payload
         when (f.cmd) {
-            0x1A07 -> if (x != null && (x.key == null || x.rekey)) { x.rekey = false; header(x, f) }
+            0x1A07 -> if (x != null && (x.key == null || x.rekey)) {
+                val again = x.rekey
+                x.rekey = false
+                header(x, f)
+                // asked again (reconnect_s, reasks) and not answered 0 (code 4: busy still): it ends here, not read through
+                if (again && xfer !== x) io.log("bean_wifi_reask", "Wi-Fi 上再要文件 ${x.file} 时豆子没给（状态 ${f.status}，回复 ${Bean.hex(f.payload.takeLast(1).toByteArray())}），这次读到单元 ${x.last} 为止，不是读完",
+                    "warn", mapOf("file" to x.file, "seq" to x.last, "status" to f.status, "code" to (f.payload.lastOrNull()?.toInt()?.and(255) ?: -1)))
+            }
             0x1A08, 0x1A12 -> if (x?.key != null) Bean.slices(p).forEach { unit(x, it) }
             0x1A0A -> if (x != null && (p.size < 9 || Bean.u32(p, 5).let { it == 0L || it == x.file })) {
                 val result = p.getOrNull(0)?.toInt()?.and(255) ?: 0

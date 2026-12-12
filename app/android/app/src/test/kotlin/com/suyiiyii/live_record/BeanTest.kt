@@ -1698,8 +1698,14 @@ class BeanTest {
         try {
             assertEquals("no pace by default", 0L, BeanDebug.hold(1_000_000, 0))
             assertEquals(300, BeanDebug.set(mapOf("max_kbps" to 300, "stall_s" to 2, "reasks" to 2))["max_kbps"])
-            assertEquals("300 KB in 0.4 s at 300 KB/s: 0.6 s more", 600L, BeanDebug.hold(307_200, 400))
-            assertEquals("behind the pace: none", 0L, BeanDebug.hold(307_200, 1500))
+            assertEquals("a 300 KB message 0.4 s after the read before it, at 300 KB/s: 0.6 s more", 600L, BeanDebug.hold(307_200, 400))
+            assertEquals("set mid-way, 50 MB in already: a message waits its own pace only, not minutes", 13L, BeanDebug.hold(4096, 0))
+            assertEquals("after a pause: that message at once", 0L, BeanDebug.hold(4096, 60_000))
+            assertEquals("and the next as paced: no rush to catch up", 13L, BeanDebug.hold(4096, 0))
+            BeanDebug.set(mapOf("max_kbps" to 0))
+            assertEquals("the knob off: no more wait, asked a piece (HOLD_PIECE) at a time", 0L, BeanDebug.hold(307_200, 0))
+            assertEquals(200L, BeanDebug.HOLD_PIECE)
+            BeanDebug.set(mapOf("max_kbps" to 300))
             bean.onTransfer = { file, from, _ -> bean.header(file, 3000L * Bean.UNIT); bean.units(file, (from until from + 200).toList(), ms = 1) }
             BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 100, "via" to "wifi", "upload" to false))
             val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
@@ -1747,7 +1753,7 @@ class BeanTest {
      *  taken again, up to `reconnects` times; then reasks; then the stall ends it. reconnect_s at or above stall_s: never.
      *  A new socket that does not come up: the stall at once. */
     @Test fun debugReconnect() {
-        fun run(flags: Map<String, Any>, fails: Boolean = false): Pair<FakeBean, Long> {
+        fun run(flags: Map<String, Any>, fails: Boolean = false, answer: ((FakeBean, Long, Long) -> Unit)? = null): Pair<FakeBean, Long> {
             val dir = Files.createTempDirectory("bean").toFile()
             val bean = wifiBean(); val a = wt0 / 1000 - 600
             bean.reconnectFails = fails
@@ -1755,10 +1761,15 @@ class BeanTest {
             val sync = wifiSync(bean, dir)
             BeanDebug.reset(); BeanDebug.on = true
             BeanDebug.set(flags)
-            bean.onTransfer = { file, from, _ -> bean.header(file, 3000L * Bean.UNIT); bean.units(file, (from until from + 200).toList(), ms = 1) }
+            bean.onTransfer = { file, from, _ ->
+                if (answer != null) answer(bean, file, from) else {
+                    bean.header(file, 3000L * Bean.UNIT); bean.units(file, (from until from + 200).toList(), ms = 1)
+                    // the old socket stopped mid-frame: not read on into the new one
+                    if (from == 100L) bean.raw(byteArrayOf(0x09, 0xFF.toByte(), 0, 0, 1, 0x1A, 0x08, 0xFF.toByte(), 0xFF.toByte()))
+                }
+            }
             BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 100, "via" to "wifi", "upload" to false))
-            val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
-            assertTrue(again.message, "s 没收到单元" in again.message!!)
+            assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
             return bean to a
         }
         try {
@@ -1773,10 +1784,23 @@ class BeanTest {
             run(mapOf("stall_s" to 5, "reconnect_s" to 5)).let { (b, _) -> bean = b }
             assertEquals("reconnect_s at stall_s: the stall first", listOf(0, 1), listOf(bean.reconnected, bean.transfers.size))
 
-            run(mapOf("stall_s" to 10, "reconnect_s" to 2), fails = true).let { (b, _) -> bean = b }
-            assertEquals("one try, no ask after it", listOf(1, 1), listOf(bean.reconnected, bean.transfers.size))
+            run(mapOf("stall_s" to 10, "reconnect_s" to 2, "reasks" to 1), fails = true).let { (b, _) -> bean = b }
+            assertEquals("one try, no ask after it, reasks or not", listOf(1, 1), listOf(bean.reconnected, bean.transfers.size))
+            assertTrue("as long as it waited (over 2 s), not stall_s", bean.logs.any { it.first == "bean_wifi_stall" && "后 3 s 没收到单元" in it.second })
             assertTrue(bean.logs.any { it.first == "bean_wifi_reconnect" && "没成" in it.second })
             assertTrue("the stall at once, as ever", bean.logs.any { it.first == "bean_wifi_stall" })
+
+            // reasks with no unit come yet: asked again from where it was asked, not unit 0
+            run(mapOf("reasks" to 1)) { b, file, _ -> b.header(file, 3000L * Bean.UNIT) }.let { (b, a2) ->
+                assertEquals("from 100 again, not 0", listOf(Triple(a2, 100L, false), Triple(a2, 100L, false)), b.transfers)
+            }
+            // asked again and the bean says busy (code 4): said so, not as a read that got through
+            run(mapOf("stall_s" to 2, "reasks" to 1)) { b, file, from ->
+                if (from == 100L) { b.header(file, 3000L * Bean.UNIT); b.units(file, (100L until 300L).toList(), ms = 1) } else b.header(file, 0, code = 4)
+            }.let { (b, _) ->
+                assertEquals(listOf(100L, 300L), b.transfers.map { it.second })
+                assertTrue("${b.logs}", b.logs.any { it.first == "bean_wifi_reask" && "读到单元 299 为止，不是读完" in it.second })
+            }
         } finally { BeanDebug.on = false; BeanDebug.reset() }
     }
 
@@ -3072,6 +3096,8 @@ class FakeBean(var now: Long) : BeanSync.Io {
     }
 
     /** A frame from the bean (status 1: done), in notifications of up to 200 B. */
+    /** Bytes as they are, a frame's start without its rest: a socket that stopped mid-frame. */
+    fun raw(b: ByteArray) { out += b to 0L }
     fun push(cmd: Int, payload: ByteArray, wait: Long = 0, status: Int = 1) {
         val n = payload.size + 10
         val f = byteArrayOf(0x09, 0xFF.toByte(), 0, 0, status.toByte(), (cmd shr 8).toByte(), cmd.toByte(), n.toByte(), (n shr 8).toByte()) + payload
@@ -3080,7 +3106,8 @@ class FakeBean(var now: Long) : BeanSync.Io {
     }
 
     fun header(file: Long, size: Long, code: Int = 0) {
-        val (k, n) = fileKeys.getOrPut(file) { ByteArray(32).also(rnd::nextBytes) to ByteArray(16).also(rnd::nextBytes) }
+        // a new nonce each answer, as a bean may
+        val (k, n) = ((fileKeys[file]?.first ?: ByteArray(32).also(rnd::nextBytes)) to ByteArray(16).also(rnd::nextBytes)).also { fileKeys[file] = it }
         val sn = ByteArray(16).also(rnd::nextBytes)
         push(0x1A07, Bean.le32(file) + Bean.le32(size) + n + Bean.ctr(session, sn, "soundcored3200".toByteArray() + k) + sn + byteArrayOf(code.toByte()))
     }

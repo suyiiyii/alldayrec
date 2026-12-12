@@ -23,9 +23,11 @@ POST /flags {"max_kbps": 300} paces Wi-Fi reads to about 300 KB/s (0: as fast as
 debug read that stalls over Wi-Fi ask again on the same socket, from the next unit, up to twice before it ends.
 {"reconnect_s": 3} (0-60, 0: off) has a Wi-Fi read with no unit for 3 s close its socket and open a new one on
 the same hotspot, from the next unit, up to "reconnects" (0-20, 3) times a hotspot; it must be below stall_s, which
-comes first otherwise. {"ecn": false} / {"ack_stretch": false}: iOS only (400 on Android), the bean's TCP without ECN
-or without stretched ACKs, from its next socket. {"frame_log": true} keeps the latest 5000 WebSocket frames (on iOS
-the app answers pings itself then): `call GET /bean/frames > frames.json` takes them, {frames, dropped}.
+comes first otherwise. A new socket takes up to about 5 s on iOS, about 15 s on Android (TCP, TLS and the WebSocket
+handshake 5 s each). {"ecn": false} / {"ack_stretch": false}: iOS only (400 on Android), the bean's TCP without ECN
+or without stretched ACKs, from its next socket. {"frame_log": true} keeps the latest 5000 WebSocket frames:
+`call GET /bean/frames > frames.json` takes them, {frames, dropped}. Turn it on before the socket opens: on iOS only
+a socket opened with it on has the app answer pings itself, so pings and pongs show (the others' pings never reach it).
 The token: --token or APPDEBUG_TOKEN. Who calls (the device log's caller): --caller, else "appdebug".
 """
 import argparse

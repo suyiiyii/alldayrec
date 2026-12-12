@@ -52,6 +52,7 @@ class DebugServer {
   /// Android keeps it, and the computer's event stream with it.
   @visibleForTesting
   bool rebindOnResume = Platform.isIOS;
+  @visibleForTesting
   bool ios = Platform.isIOS;  // the knobs only iOS has (POST /flags: ecn, ack_stretch)
   /// The token while on, null off: what the phone shows (DebugBanner).
   final token = ValueNotifier<String?>(null);

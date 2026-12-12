@@ -65,7 +65,8 @@ class BeanWifi(private val ssid: String, private val password: String, private v
     private val threads = mutableListOf<Thread>()
     private val inbox = LinkedBlockingQueue<ByteArray>()
     @Volatile private var bytes = 0L
-    private var firstAt = 0L  // when the first message came (BeanDebug.hold()), pump()'s thread only
+    private var readAt = 0L  // when the last read began (BeanDebug.hold()), pump()'s thread only
+    @Volatile private var retired: Socket? = null  // the one reconnect() let go: its end is not the Wi-Fi's
     /** The step open() is at, for the device page (BeanSync.wifiStep): join or socket, and its try. */
     var onStep: (String, Int) -> Unit = { _, _ -> }
 
@@ -202,10 +203,22 @@ class BeanWifi(private val ssid: String, private val password: String, private v
         if (accept != accept(key)) throw IOException("WebSocket handshake: accept $accept")
     }
 
+    /** After a message of `size` bytes, max_kbps's pace: HOLD_PIECE at a time, each asking BeanDebug.hold() anew (the
+     *  knob changed or the interface closed: at once). */
+    private fun pace(size: Long) {
+        while (true) {
+            val h = BeanDebug.hold(size, mono() - readAt)
+            if (h <= 0) break
+            Thread.sleep(minOf(h, BeanDebug.HOLD_PIECE))
+        }
+        readAt = mono()
+    }
+
     /** reconnect_s (SU-722): the socket closed and a new one on the same hotspot, no join, up to 5 s; it throws if none. */
     fun reconnect() {
         val old = socket
-        socket = null; out = null  // its pump puts no end in the inbox (pump())
+        retired = old  // its pump puts no end in the inbox (pump())
+        socket = null; out = null
         try { old?.close() } catch (_: Exception) {}
         connect(5_000)
         log("bean_wifi_socket", "同一个热点上新开了 WebSocket", null, mapOf("reconnect" to true) + net.context())
@@ -232,20 +245,20 @@ class BeanWifi(private val ssid: String, private val password: String, private v
                         message += f.data
                         if (message.size > MAX) throw IOException("a message over 4 MB")
                         if (!f.fin) continue
-                        if (firstAt == 0L) firstAt = mono()
                         BeanDebug.frame(mono(), "in", OPS[type] ?: "other", message)
                         bytes += message.size
                         if (type == 2) inbox.put(message) else unhex(String(message, Charsets.US_ASCII))?.let(inbox::put)
+                        val size = message.size.toLong()
                         message = ByteArray(0); type = 0
                         // max_kbps (SU-722): the socket read later, so its buffer fills and TCP slows the bean down
-                        BeanDebug.hold(bytes, mono() - firstAt).let { if (it > 0) Thread.sleep(it) }
+                        pace(size)
                     }
                 }
             }
         } catch (_: Throwable) {  // an Error too: on this thread it would end the app
         } finally {
             try { s.close() } catch (_: Exception) {}
-            if (socket === s) inbox.put(GONE)  // not one reconnect() or close() let go
+            if (s !== retired) inbox.put(GONE)  // not the one reconnect() let go
         }
     }
 
