@@ -5,6 +5,7 @@
 import 'package:flutter/material.dart';
 
 import 'consent.dart';
+import 'debug_server.dart';
 import 'home.dart';
 import 'l10n/app_localizations.dart';
 import 'recorder.dart';
@@ -25,6 +26,7 @@ void main() {
   };
   runApp(MaterialApp(
     home: const Consent(child: Home()),
+    builder: (_, child) => DebugBanner(child: child!),  // while the debug interface is on: that it is, on every page
     localizationsDelegates: AppLocalizations.localizationsDelegates,
     supportedLocales: AppLocalizations.supportedLocales,
     localeResolutionCallback: (system, _) => appLocale(system),

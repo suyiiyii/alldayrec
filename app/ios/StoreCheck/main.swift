@@ -717,6 +717,21 @@ do {
   check(DeviceLog.changed(UserDefaults(suiteName: suite)!, "logLast:capture:phone", "a"), false, "same value after a relaunch")
   check(DeviceLog.changed(UserDefaults(suiteName: suite)!, "logLast:capture:phone", "b"), true, "a new value")
   UserDefaults.standard.removePersistentDomain(forName: suite)
+
+  // the debug interface's /events (SU-710): only while it is open, numbered, from a number on; closed, none kept
+  DeviceLog.app("phone", "before", "开之前")
+  DeviceLog.tap = true
+  DeviceLog.app("phone", "debug_call", "调试接口：agent GET /state → 200", fields: ["caller": "agent", "status": 200])
+  DeviceLog.app("D3200-0A0B", "bean_wifi_stall", "停了")
+  var t = DeviceLog.tapped(after: 0)
+  check(t.events.map { ($0["data"] as! [String: Any])["kind"] as! String }, ["debug_call", "bean_wifi_stall"], "tapped while open")
+  check(t.events.map { $0["n"] as! Int }, [1, 2], "numbered"); check(t.next, 2, "next")
+  check((t.events[0]["data"] as! [String: Any])["caller"] as? String, "agent", "the call's fields in the device log")
+  check(DeviceLog.tapped(after: 1).events.count, 1, "from a number on")
+  DeviceLog.tap = false
+  DeviceLog.app("phone", "after", "关之后")
+  t = DeviceLog.tapped(after: 0)
+  check(t.events.isEmpty, true, "closed: none kept")
 }
 
 // ACK (StoreTest.kt UsbDiskTest.ack's case): only to a board that says it takes one; the file and how much of it the

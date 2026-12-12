@@ -1438,4 +1438,23 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get notNow => '暂不';
+
+  @override
+  String debugBanner(String token, int port, String until) {
+    return '调试中 · 口令 $token · 端口 $port · $until 自动关闭';
+  }
+
+  @override
+  String get debugStop => '关闭';
+
+  @override
+  String get debugTitle => '打开调试接口？';
+
+  @override
+  String debugBody(int hours) {
+    return '电脑经 USB 连着这台手机时，电脑上的 Agent 可以操控 App 和录音豆：读文件、开关热点、开始和停止录音、删豆子上的文件、解除绑定。只在这台手机本机上监听，要用屏幕上显示的口令；$hours 小时后自动关闭。';
+  }
+
+  @override
+  String get debugTurnOn => '打开';
 }

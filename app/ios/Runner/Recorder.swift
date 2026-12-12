@@ -145,8 +145,40 @@ enum Recorder {
           Dfu.log?.fail(nil, "固件包打不开：\(error)")
           result(FlutterError(code: "zip", message: "\(error)", details: nil))
         }
+      case "debug": result(debug(a))  // the debug interface (app/lib/debug_server.dart, SU-710)
       default: result(FlutterMethodNotImplemented)
       }
+    }
+  }
+
+  /// The debug interface's native side: on (or off: what it asked dropped, its knobs back), the log of each call
+  /// (debug_call), the events since a number (DeviceLog.tap), the bean's session (BeanDebug.snapshot), an ask of it, the
+  /// fast transfer stopped, the knobs.
+  static func debug(_ a: [String: Any]) -> Any? {
+    switch a["action"] as? String {
+    case "on":
+      let on = a["on"] as? Bool == true
+      DeviceLog.tap = on; BeanDebug.on = on
+      if !on { BeanDebug.reset() }
+      return nil
+    case "log":
+      let what = "\(a["method"] as? String ?? "") \(a["path"] as? String ?? "")"
+      DeviceLog.app(bean?.name ?? DeviceLog.mine(), "debug_call", "调试接口：\(a["caller"] as? String ?? "?") \(what) → \(a["status"] ?? "?")",
+                    fields: ["caller": a["caller"] ?? NSNull(), "method": a["method"] ?? NSNull(), "path": a["path"] ?? NSNull(),
+                             "params": a["params"] ?? NSNull(), "status": a["status"] ?? NSNull(), "result": a["result"] ?? NSNull()])
+      return nil
+    case "events":
+      let t = DeviceLog.tapped(after: a["after"] as? Int ?? 0)
+      return ["next": t.next, "events": t.events]
+    case "state":
+      return ["bean": BeanDebug.snapshot, "flags": BeanDebug.flags, "queued": BeanDebug.queued, "phone": BeanWifi.context()]
+    case "ask":
+      guard bean != nil else { return ["error": "notStarted"] }
+      BeanDebug.ask(a["ask"] as? [String: Any] ?? [:])
+      return ["queued": BeanDebug.queued]
+    case "stopWifi": BeanDebug.stopWifi = true; return nil
+    case "flags": return BeanDebug.set(a["flags"] as? [String: Any] ?? [:])
+    default: return ["error": "unknown"]
     }
   }
 

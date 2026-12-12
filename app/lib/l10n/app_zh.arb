@@ -906,5 +906,12 @@
   "micDisclosureTitle": "用麦克风持续录音",
   "micDisclosureBody": "AllDayRec 会用这台手机的麦克风持续录音：开始后一直录，App 在后台、锁屏时也在录，直到你停止。录音只发到你自己填的服务器。\n\n接下来系统会询问麦克风权限。",
   "micDisclosureGo": "继续",
-  "notNow": "暂不"
+  "notNow": "暂不",
+  "debugBanner": "调试中 · 口令 {token} · 端口 {port} · {until} 自动关闭",
+  "@debugBanner": {"placeholders": {"token": {"type": "String"}, "port": {"type": "int"}, "until": {"type": "String"}}},
+  "debugStop": "关闭",
+  "debugTitle": "打开调试接口？",
+  "debugBody": "电脑经 USB 连着这台手机时，电脑上的 Agent 可以操控 App 和录音豆：读文件、开关热点、开始和停止录音、删豆子上的文件、解除绑定。只在这台手机本机上监听，要用屏幕上显示的口令；{hours} 小时后自动关闭。",
+  "@debugBody": {"placeholders": {"hours": {"type": "int"}}},
+  "debugTurnOn": "打开"
 }

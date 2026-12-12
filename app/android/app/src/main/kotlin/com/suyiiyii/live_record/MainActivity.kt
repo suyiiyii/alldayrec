@@ -33,6 +33,35 @@ class MainActivity : FlutterActivity() {
 
     private fun granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
+    /** The debug interface's native side, as on iOS (Recorder.debug): on (or off: what it asked dropped, its knobs back),
+     *  the log of each call (debug_call), the events since a number (DeviceLog.tap), the bean's session
+     *  (BeanDebug.snapshot), an ask of it, the fast transfer stopped, the knobs. */
+    private fun debug(a: Map<*, *>): Any? = when (a["action"]) {
+        "on" -> {
+            val on = a["on"] == true
+            DeviceLog.tap = on; BeanDebug.on = on
+            if (!on) BeanDebug.reset()
+            null
+        }
+        "log" -> {
+            DeviceLog.app(RecorderService.bean?.name ?: DeviceLog.mine(), "debug_call",
+                "调试接口：${a["caller"] ?: "?"} ${a["method"] ?: ""} ${a["path"] ?: ""} → ${a["status"] ?: "?"}",
+                fields = mapOf("caller" to a["caller"], "method" to a["method"], "path" to a["path"], "params" to a["params"],
+                    "status" to a["status"], "result" to a["result"]))
+            null
+        }
+        "events" -> DeviceLog.tapped((a["after"] as? Number)?.toInt() ?: 0).let { (n, e) -> mapOf("next" to n, "events" to e) }
+        "state" -> mapOf("bean" to BeanDebug.snapshot, "flags" to BeanDebug.flags(), "queued" to BeanDebug.queued(),
+            "phone" to mapOf("vpn" to AndroidNet.vpn(this), "front" to RecorderService.foregroundApp))
+        "ask" -> if (RecorderService.bean == null) mapOf("error" to "notStarted") else {
+            @Suppress("UNCHECKED_CAST") BeanDebug.ask(a["ask"] as? Map<String, Any?> ?: emptyMap())
+            mapOf("queued" to BeanDebug.queued())
+        }
+        "stopWifi" -> { BeanDebug.stopWifi = true; null }
+        "flags" -> BeanDebug.set(a["flags"] as? Map<*, *> ?: emptyMap<String, Any?>())
+        else -> mapOf("error" to "unknown")
+    }
+
     // The app's own update (update.dart), downloaded by the system's DownloadManager: it goes on with the app in the
     // background, closed or killed, and resumes after a drop (the server's ETag). Its id and versionCode in "update".
     private val updates get() = getSharedPreferences("update", MODE_PRIVATE)
@@ -295,6 +324,7 @@ class MainActivity : FlutterActivity() {
                         result.success(emptyList<String>())
                     }
                 }
+                "debug" -> result.success(debug(call.arguments as? Map<*, *> ?: emptyMap<String, Any?>()))  // the debug interface (SU-710)
                 else -> result.notImplemented()
             }
         }
