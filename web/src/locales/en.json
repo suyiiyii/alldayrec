@@ -612,7 +612,7 @@
     "draftVal": "latest {v} · median {m} over the last 10 (speech to draft on screen)",
     "draftOff": "not drafting (only while a page shows today)",
     "final": "Finals",
-    "finalVal": "latest {v} (finals trail the newest audio by {b})",
+    "finalVal": "latest {v} ({b} of received audio awaiting finalization)",
     "queued": "To transcribe",
     "queuedVal": "{n} piece of audio (from the device recording now) | {n} pieces of audio (from the device recording now)",
     "speakers": "Speakers",
