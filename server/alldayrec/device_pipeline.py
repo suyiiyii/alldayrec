@@ -25,7 +25,7 @@ from alldayrec import qwen_stream
 from alldayrec import summary
 from alldayrec import threads
 from alldayrec import ws
-from alldayrec.conversations import IGNORE, Grouper
+from alldayrec.conversations import Grouper, participants, speech
 from alldayrec.core import iso, owner_npz, queue_summary, state
 from alldayrec.pipeline_state import PipelineState
 from alldayrec.segmenter import BUFFER_S, MERGE_GAP_S, SR, Segmenter, next_cut, speech_in
@@ -161,10 +161,9 @@ async def pipeline(device: str):
             o = None  # the drafts begin after the open conversation's gap: a new one
         if not o and not ds:
             return None
-        speech = sum(db.seconds(r) for r in ds if r.get("speaker") not in IGNORE)
         rows = (o["sentences"] if o else []) + ds
         return {"start": o["start"] if o else ds[0]["start"], "end": max(r["end"] for r in rows),
-                "sentences": rows, "speech_s": (o["speech_s"] if o else 0.0) + speech}
+                "sentences": rows, "speech_s": (o["speech_s"] if o else 0.0) + speech(ds)}
 
     def show_open():
         v = open_view()
@@ -224,7 +223,7 @@ async def pipeline(device: str):
             for rec in recs:
                 if (rl := relabel_rows(rec)) and rl[1]:  # every label again, with the whole conversation in view
                     t.executemany("UPDATE sentences SET speaker = ? WHERE source = ? AND id = ?", [(r["speaker"], device, r["id"]) for r in rl[0]])
-                    rec["participants"] = sorted({r["speaker"] for r in rl[0] if r.get("speaker") and r["speaker"] not in IGNORE}, key=str)
+                    rec["participants"] = participants(rl[0])
                     relabelled.append((rec, rl[0], rl[1]))
                     if lv and overlaps(lv, rec):
                         lv = {**lv, "drafted": True}  # its agent saw other labels: the closing turn resends the final transcript

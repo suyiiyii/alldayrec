@@ -49,6 +49,12 @@ def test_cut_rules():
     assert split.plan({"parts": "x"}, rows) == [] and split.plan({}, rows) == []
 
 
+def test_part_counts_only_real_speakers():
+    rows = rows_at([0], "S2") + rows_at([30], "远处") + rows_at([60], None) + rows_at([90], "我") + rows_at([120], "S2", 5)
+    p = split.part(rows)
+    assert (p["speech_s"], p["participants"]) == (65.0, ["S2", "我"]), "an ignored speaker is neither speech nor a participant"
+    assert (p["start"], p["end"]) == (iso(0), iso(125))
+
 def test_snap_reach():
     rows = rows_at(range(0, 300, 30)) + rows_at(range(400, 1300, 30))
     i = next(k for k, r in enumerate(rows) if r["start"] == iso(400))

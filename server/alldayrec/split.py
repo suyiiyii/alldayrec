@@ -46,7 +46,7 @@ import urllib.request
 import anyio
 
 from alldayrec import db, late_merge, late_store, summary, threads, ws
-from alldayrec.conversations import IGNORE
+from alldayrec.conversations import participants, speech
 from alldayrec.core import conversation_rows, enqueue_summary
 from alldayrec.tenant import T
 
@@ -144,10 +144,6 @@ def snap(rows: list[dict], cuts: list[dict]) -> list[dict]:
     return sorted(out.values(), key=lambda c: c["i"])
 
 
-def speech(rows: list[dict]) -> float:
-    return sum(db.seconds(r) for r in rows if r.get("speaker") not in IGNORE)
-
-
 def keep(rows: list[dict], cuts: list[dict]) -> list[dict]:
     """Only cuts that leave every part PART_S of speech: from the end, a short part joins the one before it; then a short
     first part joins the next."""
@@ -183,7 +179,7 @@ async def ask(rows: list[dict]) -> list[dict]:
 def part(rows: list[dict]) -> dict:
     """A part's conversation fields; its end covers all its rows, so conversation_rows gives exactly them back."""
     return {"start": rows[0]["start"], "end": max(r["end"] for r in rows), "sentences": rows, "speech_s": round(speech(rows), 1),
-            "participants": sorted({r["speaker"] for r in rows if r.get("speaker") and r["speaker"] not in IGNORE}, key=str)}
+            "participants": participants(rows)}
 
 
 def relink(value, cid: str, where, owner: dict):
