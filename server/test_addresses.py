@@ -35,6 +35,14 @@ def test_parse_and_pick():
                                                          {"ip": "10.0.0.7", "kind": "lan"}, {"ip": "1.2.3.4", "kind": "public"}]
 
 
+def test_loopback_aliases():
+    # A private address on the loopback interface (e.g. WSL) can come before the LAN address.
+    linux = "1: lo    inet 10.255.255.254/32 scope global lo\n2: eth0    inet 192.168.1.20/24 scope global eth0"
+    mac = "lo0: flags=8049<UP,LOOPBACK>\n\tinet 10.0.0.1\nen0: flags=8863<UP>\n\tinet 10.0.0.7"
+    assert pick(parse_ip_addr(linux), "0.0.0.0") == [{"ip": "192.168.1.20", "kind": "lan"}]
+    assert pick(parse_ifconfig(mac), "0.0.0.0") == [{"ip": "10.0.0.7", "kind": "lan"}]
+
+
 def test_bind():
     ifaces = parse_ip_addr(IP_ADDR)
     assert pick(ifaces, "127.0.0.1") == [], "listening on loopback only: no phone gets in"
