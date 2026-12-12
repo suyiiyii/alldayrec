@@ -280,9 +280,35 @@ object DeviceLog {
     private fun event(device: String, src: String, seq: Long, at: Long?, data: JSONObject) =
         JSONObject().put("device", device).put("src", src).put("seq", seq).put("at", at ?: JSONObject.NULL).put("data", data)
 
+    /** The debug interface's /events (app/lib/debug_server.dart, SU-710), as on iOS: while it is open (tap), each event
+     *  also kept here as JSON, numbered (n), the newest 2000; what an agent on the computer reads while the phone's own
+     *  sending cannot get out. */
+    private val tapped = ArrayDeque<String>()
+    private var tapN = 0
+    private var tapOn = false
+    var tap: Boolean
+        get() = synchronized(lock) { tapOn }
+        set(on) = synchronized(lock) { tapOn = on; if (!on) tapped.clear() }
+
+    /** The events tapped after number `n` (JSON), and the number to ask after next time. */
+    fun tapped(after: Int): Pair<Int, List<String>> = synchronized(lock) {
+        tapN to tapped.drop((after - (tapN - tapped.size)).coerceIn(0, tapped.size))  // numbered one after another: the oldest is tapN - size + 1
+    }
+
     private fun add(events: List<JSONObject>) {
         if (events.isEmpty()) return
-        synchronized(lock) { file.appendText(events.joinToString("") { "$it\n" }) }
+        synchronized(lock) {
+            file.appendText(events.joinToString("") { "$it\n" })
+            tap(events)
+        }
+    }
+
+    internal fun tap(events: List<JSONObject>) {
+        synchronized(lock) {
+            if (!tapOn) return
+            for (e in events) tapped.addLast(JSONObject(e.toString()).put("n", ++tapN).toString())
+            while (tapped.size > 2000) tapped.removeFirst()
+        }
     }
 
     /** The queue moved aside (new events start a new file) and sent per device; kept for the next round while a

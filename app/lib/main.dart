@@ -5,6 +5,7 @@
 import 'package:flutter/material.dart';
 
 import 'consent.dart';
+import 'debug_server.dart';
 import 'home.dart';
 import 'l10n/app_localizations.dart';
 import 'recorder.dart';
@@ -14,6 +15,7 @@ Locale appLocale(Locale? system) => system?.languageCode == 'zh' ? const Locale(
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  debugReset();  // the debug interface is off in a new engine: the native side too
   // errors nothing caught go into the device log too; Flutter reports them as before
   FlutterError.onError = (d) {
     FlutterError.presentError(d);
@@ -25,6 +27,7 @@ void main() {
   };
   runApp(MaterialApp(
     home: const Consent(child: Home()),
+    builder: (_, child) => DebugBanner(child: child!),  // while the debug interface is on: that it is, on every page
     localizationsDelegates: AppLocalizations.localizationsDelegates,
     supportedLocales: AppLocalizations.supportedLocales,
     localeResolutionCallback: (system, _) => appLocale(system),

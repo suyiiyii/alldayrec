@@ -1589,7 +1589,7 @@ class BeanTest {
         repeat(40) { bean.script += {} }
     }
     private fun wifiSync(bean: FakeBean, dir: File) = BeanSync("D3200-0A0B", File(dir, "state.json"), File(dir, "chunks"), bean).also { s ->
-        bean.confirmed = { s.deletable }; bean.hotspot = { s.hotspot }
+        bean.confirmed = { s.deletable }; bean.hotspot = { s.hotspot }; bean.stopping = { s.stopping }
     }
     private fun seqs(chunks: File) = Uploader.queue(chunks).flatMap { f -> packets(f).drop(2).map { ByteBuffer.wrap(it, 1, 4).int.toLong() } }.sorted()
     private fun FakeBean.sentCmds() = sent.map { (it[5].toInt() and 255) shl 8 or (it[6].toInt() and 255) }
@@ -1636,6 +1636,101 @@ class BeanTest {
         assertEquals("the tap during it dropped", 1, bean.sentCmds().count { it == 0x1A05 })
         assertTrue(bean.logs.any { it.first == "bean_wifi_ask" })
         assertEquals("all of it here: nothing more over BLE", 1, bean.transfers.size)
+    }
+
+    /** The debug interface's reads (SU-710), as on iOS: over Wi-Fi from a unit the phone has, to a unit, nothing uploaded,
+     *  though nothing of it lacks; over BLE from a unit to a unit, what the phone lacked of it uploaded; neither a try. */
+    @Test fun debugReads() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = wifiBean(); val a = wt0 / 1000 - 600
+        File(dir, "state.json").writeText("{\"$a\":{\"a\":${a * 1000},\"t\":3000,\"h\":[[0,2000]],\"p\":[]}}")
+        val sync = wifiSync(bean, dir)
+        BeanDebug.on = true  // the interface open (MainActivity's debug("on"))
+        try {
+            BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 1000, "to" to 1999, "via" to "wifi", "upload" to false))
+            var again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertTrue(again.message, "调试读到了单元 1999" in again.message!!)
+            assertEquals("from the unit asked for, not the phone's first lack (2000)", listOf(Triple(a, 1000L, false)), bean.transfers)
+            assertEquals(1, bean.joins.size)
+            assertEquals("upload false: nothing written", emptyList<Long>(), seqs(File(dir, "chunks")))
+            assertEquals(listOf(listOf(0L, 2000L)), sync.files[a]!!.have.map { it.toList() })
+            assertEquals("not all: nothing starts the bean after it", "part", sync.wifiStep?.get("end"))
+            assertTrue(bean.logs.any { it.first == "bean_debug" && "Wi-Fi 读文件 $a 单元 1000 起到 1999，不上传" in it.second })
+            assertEquals(0, BeanDebug.queued())
+
+            BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 1500, "to" to 2499, "via" to "ble"))
+            repeat(40) { bean.script += {} }
+            again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertTrue(again.message, "the rest is here already" in again.message!!)
+            assertEquals("over BLE from the unit asked for, before the backlog's own", Triple(a, 1500L, false), bean.transfers.last())
+            assertEquals("what the phone lacked of it, once", (2000L until 2500L).toList(), seqs(File(dir, "chunks")))
+            assertEquals("no try", 0, sync.files[a]!!.tries)
+            assertFalse(bean.logs.any { "仍不全" in it.second })
+        } finally { BeanDebug.on = false; BeanDebug.reset() }
+    }
+
+    /** The knobs (SU-710): a stall after 2 s over Wi-Fi, no new hotspot after it whatever `reopens` says. */
+    @Test fun debugStallNoReopen() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = wifiBean(); val a = wt0 / 1000 - 600
+        val sync = wifiSync(bean, dir)
+        BeanDebug.on = true  // the interface open (MainActivity's debug("on"))
+        try {
+            assertEquals(2L, BeanDebug.set(mapOf("stall_s" to 2, "reopens" to 3, "keepalive" to false))["stall_s"])
+            assertFalse(BeanDebug.keepalive)
+            bean.onTransfer = { file, from, _ -> bean.header(file, 3000L * Bean.UNIT); bean.units(file, (from until 1200L).toList(), ms = 1) }
+            BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 100, "via" to "wifi"))
+            val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertTrue(again.message, "2 s 没收到单元" in again.message!!)
+            assertTrue("no new hotspot for a debug read", bean.logs.any { it.first == "bean_wifi_stall" && "结束快传" in it.second })
+            assertEquals("back", sync.wifiStep?.get("step"))
+        } finally { BeanDebug.on = false; BeanDebug.reset() }
+        assertEquals(10L, BeanDebug.flags()["stall_s"]); assertTrue(BeanDebug.keepalive)
+    }
+
+    /** The asks that change the bean (SU-710): no start of its own with auto_start off; the delete of a file the server
+     *  has not confirmed, the start and the stop, each as asked, and nothing put back after. */
+    @Test fun debugRecordAndDelete() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = wifiBean(); val a = wt0 / 1000 - 600
+        bean.startable = true
+        val sync = wifiSync(bean, dir)
+        fun made(type: Int, id: Int, vararg p: Byte) = byteArrayOf(0x08, 0xEE.toByte(), 0, 0, 0, type.toByte(), id.toByte(), (10 + p.size).toByte(), 0)
+            .plus(p).let { it + it.sum().toByte() }
+        assertFalse(Bean.allowed(Bean.stop())); assertTrue(Bean.allowed(Bean.stop(), stop = true))
+        assertFalse("never a pause", Bean.allowed(made(0x18, 0x82, 2), stop = true))
+        BeanDebug.on = true  // the interface open (MainActivity's debug("on"))
+        try {
+            BeanDebug.set(mapOf("auto_start" to false))
+            BeanDebug.ask(mapOf("do" to "delete", "file" to a))
+            BeanDebug.ask(mapOf("do" to "record", "on" to true))
+            BeanDebug.ask(mapOf("do" to "record", "on" to false))
+            val stop = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertEquals("the live read the start began goes first", "debug record: the transfer of file ${bean.open} stops", stop.message)
+            assertTrue(bean.recording)
+            bean.script.clear(); repeat(10) { bean.script += {} }
+            assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertEquals(listOf(a), bean.deleted)
+            assertEquals("the start asked for, then its stop (the same command); none of the session's own", 2, bean.starts)
+            assertArrayEquals(Bean.stop(), bean.sent.last { it[5] == 0x18.toByte() })
+            assertFalse("stopped, and not started again", bean.recording)
+            assertEquals(3, bean.logs.count { it.first == "bean_debug" })
+            assertTrue(bean.logs.any { it.first == "bean_start" && "调试接口关了自动开始录音" in it.second })
+            assertNull("deleted: out of what the phone keeps", sync.files[a])
+            assertEquals("noted as gone, as prune() does: listed again later, it is no backlog", "[[$a,60000]]", File(dir, "state.gone.json").readText())
+            assertFalse("stopped by hand: the app's own start stays off after it", BeanDebug.autoStart)
+        } finally { BeanDebug.on = false; BeanDebug.reset() }
+    }
+
+    /** A Wi-Fi read the session took as the interface closed (SU-710 review): not done after it. */
+    @Test fun debugReadAfterClose() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = wifiBean(); val a = wt0 / 1000 - 600
+        val sync = wifiSync(bean, dir)
+        BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 100, "via" to "wifi"))
+        try { sync.session(wt0 - 3_600_000, "") } catch (_: Exception) {} finally { BeanDebug.reset() }
+        assertEquals("no hotspot", 0, bean.joins.size)
+        assertTrue(bean.logs.any { it.first == "bean_debug" && "调试接口关了" in it.second })
     }
 
     /** The report's 6 (11-19 23:53): the app killed in a fast transfer, then relaunched (a new BeanSync, the prefs kept).
@@ -2742,6 +2837,7 @@ class FakeBean(var now: Long) : BeanSync.Io {
     var starts = 0  // each 18/82 asked
     var onSend: (Int) -> Unit = {}  // after the bean's answer to each command
     var hotspot: () -> Boolean = { false }  // BeanSync.hotspot: 1A/05 and 1A/02 only while it is set
+    var stopping: () -> Boolean = { false }  // BeanSync.stopping: 18/82 00 only while the debug interface asks for it
     var battery: Byte = 7  // 80% (Bean.pct)
     var wifiAsk = false  // the device page's button (Io.wifiAsked)
     var onJoin: () -> Unit = {}
@@ -2768,7 +2864,7 @@ class FakeBean(var now: Long) : BeanSync.Io {
 
     override fun send(frame: ByteArray) {
         assertTrue("only the five commands, a delete of a confirmed file, the start and the hotspot while asked for reach the bean",
-            Bean.allowed(frame, confirmed(), hotspot(), onWifi))
+            Bean.allowed(frame, confirmed(), hotspot(), onWifi, stopping()))
         if (frame[5] == 0x1A.toByte() && frame[6] == 0x0A.toByte()) assertTrue("1A/0A answered over Wi-Fi only", onWifi)
         sent += frame; sentAt += now
         val p = frame.copyOfRange(9, frame.size - 1)
@@ -2791,7 +2887,8 @@ class FakeBean(var now: Long) : BeanSync.Io {
             0x1882 -> {  // as the owner's bean (10-25): the command echoed (01 9c) whatever it does, the new file 850 ms on
                 starts++
                 push(0x1882, byteArrayOf(p[0], frame.last()))
-                if (startable) { recording = true; open = now / 1000; rotation(open, wait = 850) }
+                if (p[0] == 0.toByte()) { recording = false; open = 0; push(0x1882, byteArrayOf(0)) }  // the debug interface's stop
+                else if (startable) { recording = true; open = now / 1000; rotation(open, wait = 850) }
             }
             0x1A05 -> if (dropOnWifi) script.addFirst { throw IOException("dropped for the hotspot") }  // BLE goes before the answer
                 else push(0x1A05, byteArrayOf(1, 0x2B, 0xA8.toByte(), 0xC0.toByte(), 0xBB.toByte(), 1))  // 192.168.43.1:443 (ws/soundcore's capture)

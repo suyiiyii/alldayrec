@@ -96,11 +96,12 @@ object Bean {
      *  right before the write (BeanSync.send, BeanLink.write). `wifi`: over the hotspot's WebSocket, where Feishu's SDK
      *  also sends a file's 1A/0A answered (01) and ends a 1A/07 with 0x1B, no sum (wifiTransfer, wifiDone): those two
      *  there only, never over BLE. */
-    fun allowed(f: ByteArray, confirmed: Set<Long> = emptySet(), hotspot: Boolean = false, wifi: Boolean = false): Boolean {
+    fun allowed(f: ByteArray, confirmed: Set<Long> = emptySet(), hotspot: Boolean = false, wifi: Boolean = false, stop: Boolean = false): Boolean {
         if (f.size < 10 || f[0] != 0x08.toByte() || f[1] != 0xEE.toByte()) return false
         val c = (f[5].toInt() and 255) shl 8 or (f[6].toInt() and 255)
         val ok = c in SENDS || hotspot && c in HOTSPOT || c == DELETE && f.size == 14 && u32(f, 9) in confirmed ||
-            c == START && f.size == 11 && f[9] == 1.toByte() || wifi && c == 0x1A0A && f.size == 11 && f[9] == 1.toByte()
+            c == START && f.size == 11 && f[9] == 1.toByte() || wifi && c == 0x1A0A && f.size == 11 && f[9] == 1.toByte() ||
+            stop && c == START && f.size == 11 && f[9] == 0.toByte()  // the debug interface's stop (BeanSync.debug(), SU-710)
         val tail = f.last() == sum(f, 0, f.size - 1) || wifi && c == 0x1A07 && f.size == 18 && f[17] == 0x1B.toByte()
         return ok && u16(f, 7) == f.size && tail
     }
@@ -139,6 +140,8 @@ object Bean {
     }
     /** Starts recording, as a press of the button does when the bean is idle, but silently (10-25: no vibration). */
     fun start() = build(0x18, 0x82, byteArrayOf(1))
+    /** Stops recording (18/82 00): only an agent's ask through the debug interface (BeanSync.debug()), never the sync's own. */
+    fun stop() = build(0x18, 0x82, byteArrayOf(0))
 
     /** Frames out of notifications: one may span several, junk before one is skipped, as is a frame whose sum is off. */
     class Reader {
@@ -281,6 +284,39 @@ object Bean {
  * its pieces are up. A file the server has whole is then deleted on the
  * bean (prune()); nothing else is.
  */
+/** The app's debug interface (SU-710, app/lib/debug_server.dart), as on iOS (Bean.swift): what an agent on a computer
+ *  asks of the bean's session (a read from a unit of a file, the recording on or off, a delete: BeanSync.debug(); the
+ *  fast transfer stopped) and the knobs it turns, from the main thread; the session's thread takes them. All of it while
+ *  the interface is open: reset() when it closes, so nothing of it outlives the debugging. */
+object BeanDebug {
+    private val asks = ArrayDeque<Map<String, Any?>>()
+    @Volatile var on = false  // BeanSync.snap() keeps `snapshot` for /state while it is
+    @Volatile var snapshot: Map<String, Any?> = emptyMap()
+    @Volatile var stopWifi = false  // the fast transfer under way ends (wifiLoop())
+    @Volatile var stallMs = 10_000L  // over Wi-Fi no unit this long after some came: the read stopped (wifiLoop())
+    @Volatile var reopens = BeanSync.WIFI_REOPENS  // new hotspots after such stops since the tap
+    @Volatile var autoStart = true  // the bean started when nobody stopped it (BeanSync.start())
+    @Volatile var keepalive = true  // BeanWifi's UDP keep-alive (iOS has none since 12-10)
+
+    @Synchronized fun ask(a: Map<String, Any?>) { asks.addLast(a) }
+    @Synchronized fun peek(): Map<String, Any?>? = asks.firstOrNull()
+    @Synchronized fun pop() { asks.removeFirstOrNull() }
+    @Synchronized fun queued() = asks.size
+    fun flags() = mapOf("stall_s" to stallMs / 1000, "reopens" to reopens, "auto_start" to autoStart, "keepalive" to keepalive)
+    /** What /flags sets (stall_s, reopens, auto_start, keepalive): the knobs as they are now. */
+    fun set(f: Map<*, *>): Map<String, Any?> {
+        (f["stall_s"] as? Int)?.let { stallMs = maxOf(1L, it.toLong()) * 1000 }
+        (f["reopens"] as? Int)?.let { reopens = maxOf(0, it) }
+        (f["auto_start"] as? Boolean)?.let { autoStart = it }
+        (f["keepalive"] as? Boolean)?.let { keepalive = it }
+        return flags()
+    }
+    fun reset() {
+        synchronized(this) { asks.clear() }
+        snapshot = emptyMap(); stopWifi = false; stallMs = 10_000L; reopens = BeanSync.WIFI_REOPENS; autoStart = true; keepalive = true
+    }
+}
+
 class BeanSync(private val tag: String, private val stateFile: File, private val chunks: File, private val io: Io) {
     interface Io {
         fun send(frame: ByteArray)
@@ -344,6 +380,10 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     /** live: the file being recorded (pieces of the app's slice, the stall guard); realtime: the wire's flag (plan());
      *  watched: begun for the live page (tail_short, live_now): ended when the page closes or opens (loop()). */
     private class Xfer(val file: Long, val live: Boolean, val from: Long, val realtime: Boolean = false, val watched: Boolean = false) {
+        /** The debug interface's read (debugXfer()): from its unit whatever the phone or the server has, to its `until`;
+         *  no try counted. keep false: its units counted only, nothing written, so nothing uploaded */
+        var debug = false
+        var keep = true
         var until = -1L  // the phone has the rest of the file from here: the link goes once this unit is in (rest())
         var cut = false
         var key: ByteArray? = null
@@ -413,6 +453,14 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     /** While the fast transfer asks for the hotspot on or off: the only time a 1A/05 or 1A/02 may go (Bean.allowed). */
     @Volatile var hotspot = false
         private set
+    /** The debug interface's stop on its way: 18/82 00 may go (Bean.allowed). */
+    @Volatile var stopping = false
+        private set
+    /** The debug interface's read over Wi-Fi (debug()): wifi() reads it alone, then ends; begun once its 1A/07 went */
+    private class DebugRead(val file: Long, val from: Long, val to: Long, val keep: Boolean)
+    private var debugRead: DebugRead? = null
+    private var debugBegun = false
+    private var snapAt = 0L
     private val kept = mutableSetOf<Long>()  // a delete the bean did not confirm: not asked again until the app restarts
     /** Files deleted here, or taken as had though the bean gives none of them (unreadable()): kept in the state file, out
      *  of the listing if the bean lists them again (iOS 12-09: one deleted, listed again 2 h on, its header answered and
@@ -578,6 +626,8 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         var reported = io.now()
         var settled = 0L
         while (true) {
+            snap()
+            BeanDebug.peek()?.let { debug(it) }
             if (io.wifiAsked()) {  // a transfer cannot be stopped but by the link going: Wi-Fi first in the next session
                 wifiReopens = 0; wifiGot = 0; wifiTook = 0
                 if (recording) wifiRecording() else {
@@ -677,7 +727,9 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     /** The owner, 10-26: a bean connected records. Its answer only echoes the command (01 9c, 10-25); it has started
      *  once its new file comes (1A/06, 850 ms on, 10-25) or its button's state says so (take()). Not asked again in the
      *  connection; never stopped or paused by the app. */
-    private fun start() {
+    /** auto false: an agent's ask (debug()), whatever BeanDebug.autoStart says. */
+    private fun start(auto: Boolean = true) {
+        if (auto && !BeanDebug.autoStart) return io.log("bean_start", "调试接口关了自动开始录音：这次不开始", fields = mapOf("auto_start" to false))
         val why = try {
             ask(Bean.start(), Bean.START, 3000)
             val until = io.now() + 3000
@@ -688,12 +740,89 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         io.log("bean_start", "自动开始录音没成功（$why），这次连接不再试", "warn")
     }
 
+    /** An ask of the debug interface (BeanDebug, SU-710), as on iOS (Bean.swift): taken once no transfer is under way (one
+     *  under way stops first: the link goes, the next session takes the ask). read: a file from a unit (to `to`, -1 its
+     *  end) over BLE now, or over Wi-Fi (wifi() with it alone), what the phone or the server has not looked at, its units
+     *  uploaded unless upload is false; record: the bean's recording on or off; delete: a file off the bean, whatever the
+     *  server has. The agent asked for each: nothing is put back after it. Each one's outcome in the log (bean_debug). */
+    private fun debug(a: Map<String, Any?>) {
+        val what = a["do"] as? String ?: ""
+        xfer?.let { x -> flush(); xfer = null; throw Again("debug $what: the transfer of file ${x.file} stops") }
+        BeanDebug.pop()
+        fun n(k: String) = (a[k] as? Number)?.toLong()
+        fun said(text: String, level: String? = null, more: Map<String, Any?> = emptyMap()) = io.log("bean_debug", "调试接口：$text", level, a + more)
+        try {
+            when (what) {
+                "read" -> {
+                    val file = n("file") ?: return said("读文件没给文件号", "warn")
+                    val from = maxOf(0L, n("from") ?: 0L); val to = n("to") ?: -1L; val keep = a["upload"] as? Boolean ?: true
+                    val range = "文件 $file 单元 $from 起" + (if (to >= from) "到 $to" else "到结尾") + if (keep) "" else "，不上传"
+                    if (a["via"] == "ble") {
+                        begin(debugXfer(file, from, to, keep))
+                        said("蓝牙读$range")
+                    } else {
+                        debugRead = DebugRead(file, from, to, keep); wifiNext = true
+                        wifiReopens = 0; wifiGot = 0; wifiTook = 0
+                        said("Wi-Fi 读$range" + if (recording) "；豆子在录音，Wi-Fi 快传要停录后才行" else "", if (recording) "warn" else null)
+                    }
+                }
+                "record" -> {
+                    if (a["on"] == true) { start(auto = false); return said("开始录音：${if (recording) "在录" else "没开始"}") }
+                    stopping = true
+                    val f = try { ask(Bean.stop(), Bean.START, 3000) } finally { stopping = false }
+                    startDone = true  // stopped by hand: the app's own start waits for the link to go
+                    BeanDebug.autoStart = false  // and after it, until the interface closes (the owner: nothing put back after)
+                    said("停止录音：豆子答了（${Bean.hex(f.payload)}）")
+                }
+                "delete" -> {
+                    val file = n("file") ?: return said("删文件没给文件号", "warn")
+                    deletable = setOf(file)
+                    val f = try { ask(Bean.delete(file, deletable), Bean.DELETE, 3000) } finally { deletable = emptySet() }
+                    forget(file)
+                    needList = true
+                    said("删了豆子上的文件 $file（${Bean.hex(f.payload)}）")
+                }
+                else -> said("不认识的动作 $what", "warn")
+            }
+        } catch (e: Bean.Fail) { said("$what 没成（${e.message}）", "warn") }
+        catch (e: IOException) { said("$what 途中蓝牙断了（$e）", "warn"); throw e }
+        catch (e: Again) { throw e } catch (e: InterruptedException) { throw e }
+        catch (e: Exception) { said("$what 没成（${e.message}）", "warn") }
+    }
+
+    private fun debugXfer(file: Long, from: Long, to: Long, keep: Boolean) = Xfer(file, false, from).also {
+        it.debug = true; it.keep = keep
+        if (to >= from) it.until = to + 1  // cut once unit `to` is in (unit())
+    }
+
+    /** The session as the debug interface's /state shows it, at most once a second, while the interface is open. */
+    private fun snap() {
+        val t = io.monotonicNow()
+        if (!BeanDebug.on || t - snapAt < 1000) return
+        snapAt = t
+        BeanDebug.snapshot = mapOf(
+            "at" to io.now(), "state" to state, "recording" to recording, "open" to listing.open, "over_wifi" to overWifi,
+            "listing" to listing.files.map { (id, ms) -> mapOf("file" to id, "ms" to ms) },
+            "files" to files.keys.sorted().map { id -> files[id]!!.let { f ->
+                mapOf("file" to id, "total" to f.total, "have" to f.have.map { listOf(it[0], it[1]) }, "tries" to f.tries, "wait" to f.wait, "wifi_tries" to f.wifiTries)
+            } },
+            "xfer" to xfer?.let { mapOf("file" to it.file, "from" to it.from, "first" to it.first, "last" to it.last, "units" to it.units,
+                "dupes" to it.dupes, "live" to it.live, "realtime" to it.realtime, "debug" to it.debug, "upload" to it.keep) },
+            "wifi_reopens" to wifiReopens)
+    }
+
     /** Wi-Fi fast transfer (#431; by hand: the device page's button), as on iOS (Bean.swift). The bean opens a hotspot of
      *  a new name (1A/05; its BLE goes, ws/soundcore), the phone joins it (io.wifiJoin) and reads what it lacks over its
      *  WebSocket as over BLE, into the same pieces (the same units, dated the same): the backlog, only while the bean is
      *  not recording (wifiRecording()). Then back to BLE (Again), whose next session turns the hotspot off (1A/02) in case
      *  it is on still. */
     private fun wifi() {
+        try { wifiOn() } finally { debugRead = null }  // read once, whatever came of it
+    }
+
+    private fun wifiOn() {
+        debugBegun = false; BeanDebug.stopWifi = false
+        if (debugRead != null && !BeanDebug.on) return io.log("bean_debug", "调试接口关了：这次 Wi-Fi 读不做了")
         if (recording) return wifiRecording()
         val battery = hw["battery"] as Int?
         io.log("bean_wifi_start", "开始 Wi-Fi 快传（${if (wifiReopens > 0) "断流后重开热点，第 $wifiReopens 次" else "手动"}）：" +
@@ -707,7 +836,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             throw e
         }
         owe()
-        if (owed.isEmpty()) {  // nothing lacking (a minute or less behind live is none: owe()): 11-08 a second tap did one for nothing
+        if (owed.isEmpty() && debugRead == null) {  // nothing lacking (a minute or less behind live is none: owe()): 11-08 a second tap did one for nothing
             io.log("bean_wifi_skip", "没有积压，不开热点", fields = mapOf("battery" to battery, "recording" to recording))
             wifiEnd("done", "none")
             if (!recording) start()  // the owner, 11-27: nothing to fetch ends the stop the tap needed, as one that got all
@@ -798,13 +927,24 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                 at = t; was = wifiUnits
             }
             if (recording) return "豆子开始录音，回蓝牙"  // its button: it answers nothing over Wi-Fi then (wifiRecording())
+            if (BeanDebug.stopWifi) { BeanDebug.stopWifi = false; return "调试接口停了快传" }
+            if (debugRead != null && !BeanDebug.on) return "调试接口关了"
+            snap()
             if (xfer == null) {
                 if (io.now() < quietUntil) { next(quietUntil - io.now())?.let(::take); continue }
                 if (busy > 20) return "豆子一直忙（code 4）"
+                val r = debugRead
+                if (r != null) {  // the debug interface's read alone (debug())
+                    if (debugBegun) return "调试读完"
+                    debugBegun = true
+                    begin(debugXfer(r.file, r.from, r.to, r.keep))
+                    continue
+                }
                 begin(backlog() ?: return "都取到了")
             }
             next(1000)?.let(::take)
             val x = xfer ?: continue
+            if (x.cut) { complete(x, 0); return "调试读到了单元 ${x.until - 1}" }  // only a debug read has an `until` over Wi-Fi
             val now = io.now()
             if (x.key == null && now - x.at > 8000) {  // ws/soundcore: 3 asks 8 s apart
                 if (x.asked < 3) {
@@ -819,13 +959,13 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             }
             // units came, then none: over Wi-Fi the bean sends far faster than real time, and 11-09 (iOS) it stopped 16
             // units short of the end, sending no 1A/0A either; a new hotspot or BLE fills what is left (no 30 s wait for nothing)
-            val idle = if (x.last >= 0) 10_000L else 30_000L
+            val idle = if (x.last >= 0) BeanDebug.stallMs else 30_000L
             if (now - x.seen <= idle) continue
             complete(x, -1, "；${idle / 1000} s 没收到单元")
             // the bean's (iOS 11-19..23, as on iOS: Bean.swift): neither the same socket nor a new one on the same hotspot
             // got it going again, a new hotspot did each time. So the hotspot off and a new one (the next session: 1A/02,
             // then wifi()), while each hotspot brings units new to the phone (none: it ends), up to WIFI_REOPENS since the last tap
-            val reopen = wifiUnits > wifiDupes && wifiReopens < WIFI_REOPENS
+            val reopen = debugRead == null && wifiUnits > wifiDupes && wifiReopens < BeanDebug.reopens
             if (reopen) { wifiReopens++; wifiNext = true }
             io.log("bean_wifi_stall", "Wi-Fi 上文件 ${x.file} 到单元 ${x.last} 后 ${idle / 1000} s 没收到单元，" +
                 (if (reopen) "关掉热点，新开一个再要（第 $wifiReopens 次）" else "结束快传"), "warn",
@@ -1216,14 +1356,20 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                 continue
             }
             val f = files[id]!!
-            gone[id] = listing.files.firstOrNull { it.first == id }?.second ?: (f.total * Bean.FRAME_MS); saveGone()
-            files.remove(id)
-            listing = Bean.Listing(listing.files.filter { it.first != id }, listing.open)
-            save()
+            forget(id)
             val other = id in served  // some of it from the server's coverage: another phone's, or this one's before
             io.log("bean_delete", "豆子上的文件 $id 删了：服务端都有了${if (other) "（有的是服务端原有的）" else ""}（${f.total} 个单元，${f.total * Bean.FRAME_MS / 1000} 秒）",
                 fields = mapOf("file" to id, "units" to f.total, "s" to f.total * Bean.FRAME_MS / 1000, "coverage" to other))
         }
+    }
+
+    /** A file deleted off the bean (prune(), debug()): noted as gone, as a bean lists such a file again hours after
+     *  (list()), and out of what the phone keeps. */
+    private fun forget(id: Long) {
+        (listing.files.firstOrNull { it.first == id }?.second ?: files[id]?.let { it.total * Bean.FRAME_MS })?.let { gone[id] = it; saveGone() }
+        files.remove(id)
+        listing = Bean.Listing(listing.files.filter { it.first != id }, listing.open)
+        save()
     }
 
     private fun take(f: Bean.Frame) {
@@ -1302,9 +1448,9 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                     if (h.size % Bean.UNIT != 0L) return failed(x, "file of ${h.size} B")
                     file(x.file, x.file * 1000).let { f ->
                         f.total = h.size / Bean.UNIT
-                        if (!x.live && !overWifi) x.until = rest(f, x.from)  // over Wi-Fi a cut would cost more than the rest
+                        if (!x.live && !overWifi && !x.debug) x.until = rest(f, x.from)  // over Wi-Fi a cut would cost more than the rest
                         // the phone has it all (a length-unknown file shorter on the bean, 11-08): cut now, not all of it sent again
-                        if (!x.live && !overWifi && gap(f) == null) { x.until = x.from; x.cut = true }
+                        if (!x.live && !overWifi && !x.debug && gap(f) == null) { x.until = x.from; x.cut = true }
                     }
                 }
                 io.trace("file", mapOf("file" to x.file, "key" to Bean.hex(h.key!!), "nonce" to Bean.hex(h.nonce), "size" to h.size))
@@ -1334,7 +1480,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     private fun failed(x: Xfer, why: String) {
         io.log("bean_xfer", "${if (x.live) "实时" else "补传"}文件 ${x.file} 没开始：$why", "warn",
             mapOf("file" to x.file, "from" to x.from, "realtime" to x.realtime))
-        if (x.live) { liveAgain = io.now() + 30_000; missed(x) } else tried(x.file, file(x.file, x.file * 1000))
+        if (x.live) { liveAgain = io.now() + 30_000; missed(x) } else if (!x.debug) tried(x.file, file(x.file, x.file * 1000))
         xfer = null
         save()
     }
@@ -1344,7 +1490,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
      *  more, never read or counted again; else it waits a day (as tried()), the device page saying the bean's file cannot
      *  be read, the backlog, the fast transfer and unbinding not held by it. */
     private fun unreadable(x: Xfer) {
-        if (x.live || overWifi) return
+        if (x.live || overWifi || x.debug) return
         val f = file(x.file, x.file * 1000)
         if (++f.empty < TRIES) return save()
         f.empty = 0
@@ -1392,6 +1538,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     private fun file(id: Long, anchor: Long) = files.getOrPut(id) { F(anchor) }
 
     private fun unit(x: Xfer, s: Bean.Slice) {
+        if (x.debug && x.until >= 1 && s.seq >= x.until) return  // past the debug read's `to`, in the same notification
         val audio = Bean.opus(x.key!!, x.nonce, s)
         io.trace("unit", mapOf("file" to x.file, "seq" to s.seq, "flags" to s.flags, "enc" to Bean.hex(s.data), "opus" to Bean.hex(audio)))
         if (x.first < 0) first(x, s, audio)
@@ -1438,6 +1585,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         if (mark && !marked && !dupe) io.log("mark", "双击标记", fields = mapOf("file" to x.file, "seq" to s.seq), at = f.at(s.seq))
         marked = mark  // also on units had already: a mark that goes on past them is not a new one
         if (x.until in 1..s.seq + 1) x.cut = true
+        if (!x.keep) return
         if (dupe) { x.dupes++; if (overWifi) wifiDupes++; return }
         val n = run.size  // a piece is dated by one anchor
         if (run.isNotEmpty() && (runFile != x.file || s.seq != runFrom + n || f.at(s.seq) != f.at(runFrom) + n * Bean.FRAME_MS)) flush()
@@ -1519,7 +1667,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             listing = Bean.Listing(listing.files, 0); needList = true; askedAt = 0  // recording on? the info says
             if (x.units == 0) liveAgain = io.now() + 30_000
         }
-        if (f == null) return
+        if (f == null || x.debug) return  // a debug read is no try
         if (x.live) {
             if (x.last >= 0) pendingEnd = maxOf(pendingEnd, f.at(x.last + 1))
         } else if (gap(f) == null) {
@@ -1585,7 +1733,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     class Again(why: String, val naturalRollover: Boolean = false) : Exception(why)
 
     private fun send(frame: ByteArray) {
-        check(Bean.allowed(frame, deletable, hotspot, overWifi)) { "not sent: ${Bean.hex(frame)}" }  // the last check before the radio
+        check(Bean.allowed(frame, deletable, hotspot, overWifi, stopping)) { "not sent: ${Bean.hex(frame)}" }  // the last check before the radio
         io.trace("tx", mapOf("hex" to Bean.hex(frame)))
         io.send(frame)
     }

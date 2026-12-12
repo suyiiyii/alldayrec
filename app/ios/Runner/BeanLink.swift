@@ -308,7 +308,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   /// To the bean's command characteristic only (never the OTA service), and only what BeanSync lets through.
   func send(_ frame: [UInt8]) throws {
     if let w = wifi { guard Bean.allowed(frame, sync.deletable, wifi: true) else { throw Bean.Fail("not sent: \(Bean.hex(frame))") }; return try w.send(frame) }
-    guard Bean.allowed(frame, sync.deletable), frame.count <= mtu - 3 else { throw Bean.Fail("not sent: \(frame.count) B") }
+    guard Bean.allowed(frame, sync.deletable, stop: sync.stopping), frame.count <= mtu - 3 else { throw Bean.Fail("not sent: \(frame.count) B") }
     guard let p = peripheral, let ch = cmd else { throw BeanSync.Gone() }
     _ = try op("write") { p.writeValue(Data(frame), for: ch, type: .withResponse) }
   }

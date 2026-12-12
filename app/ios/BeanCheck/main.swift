@@ -148,6 +148,7 @@ final class FakeBean: BeanIo {
   var refuseDelete: Set<Int64> = []
   var confirmed: () -> Set<Int64> = { [] }
   var startable = false
+  var debugDeletes: Set<Int64> = [], debugStop = false  // what the debug interface may send besides (SU-710)
   var starts = 0
   var reports: [[String: Any]] = []
 
@@ -157,7 +158,8 @@ final class FakeBean: BeanIo {
   func sentOf(_ cmd: Int) -> [UInt8] { Array(sent.last { Int($0[5]) << 8 | Int($0[6]) == cmd }!.dropFirst(9).dropLast()) }
 
   func send(_ frame: [UInt8]) throws {
-    check(Bean.allowed(frame, confirmed(), wifi: onWifi), true, "only the five commands, a delete of a confirmed file and the start reach the bean")
+    check(Bean.allowed(frame, confirmed().union(debugDeletes), wifi: onWifi, stop: debugStop), true,
+          "only the five commands, a delete of a confirmed file and the start reach the bean (and what the debug interface asks)")
     sent.append(frame); sentAt.append(t)
     let p = Array(frame[9..<(frame.count - 1)])
     switch Int(frame[5]) << 8 | Int(frame[6]) {
@@ -187,7 +189,8 @@ final class FakeBean: BeanIo {
     case 0x1882:  // as the owner's bean (10-25): the command echoed (01 9c) whatever it does, the new file 850 ms on
       starts += 1
       push(0x1882, [p[0], frame.last!])
-      if startable { recording = true; open = t / 1000; rotation(open, wait: 850) }
+      if p[0] == 0 { recording = false; open = 0; push(0x1882, [0]) }  // the debug interface's stop: the button's state after
+      else if startable { recording = true; open = t / 1000; rotation(open, wait: 850) }
     case 0x1A07:
       check(p.count == 8, onWifi, "1A/07 over Wi-Fi has no realtime flag, over BLE it has")
       let t = [Bean.u32(p, 4), Bean.u32(p, 0) / Int64(Bean.unit), p.count > 8 && p[8] == 1 ? 1 : 0]
@@ -2798,6 +2801,113 @@ do {
   again = relaunch((true, bean.t - BeanSync.fastMs - 1)); bean.script = [{}]  // one begun over 30 min ago
   _ = error(BeanSync.Gone.self) { try again.session(since: since, steps: "") }
   check(bean.starts, 1, "over 30 min: started"); check(cmds().contains(0x1A02), true, "the hotspot still off first")
+}
+
+// the debug interface (SU-710): the stop of a recording only while it is asked for (BeanSync.stopping)
+check(Bean.hex(Bean.stopFrame()), "08ee00000018820b00009b")
+check([Bean.allowed(Bean.stopFrame()), Bean.allowed(Bean.stopFrame(), stop: true)], [false, true])
+check(Bean.allowed(made(0x18, 0x82, [2]), stop: true), false, "never a pause")
+
+BeanDebug.on = true  // the interface open (Recorder's debug("on")) for what follows
+
+/// The debug interface's reads (SU-710): over Wi-Fi from a unit the phone has, to a unit, nothing uploaded, though
+/// nothing of it lacks; over BLE from a unit to a unit, what the phone lacked of it uploaded; neither a try.
+do {
+  let dir = tmp(), chunks = dir.appendingPathComponent("chunks"), state = dir.appendingPathComponent("state.json")
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000
+  bean.list(a, 60_000)
+  try! "{\"\(a)\":{\"a\":\(a * 1000),\"t\":3000,\"h\":[[0,2000]],\"p\":[]}}".write(to: state, atomically: true, encoding: .utf8)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: chunks, io: bean)
+  bean.onTransfer = { file, from, _ in bean.header(file, 3000 * Int64(Bean.unit)); bean.units(file, Array(from..<3000), last: 2999, ms: 1); bean.complete(file) }
+  BeanDebug.ask(["do": "read", "file": a, "from": 1000, "to": 1999, "via": "wifi", "upload": false])
+  bean.script = Array(repeating: {}, count: 40)
+  var again = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(again.description.contains("调试读到了单元 1999"), true, again.description)
+  check(bean.transfers, [[a, 1000, 0]], "from the unit asked for, not the phone's first lack (2000)")
+  check(bean.joins.count, 1)
+  check(queue(chunks).isEmpty, true, "upload false: nothing written")
+  check(sync.files[a]!.have.map { [$0.0, $0.1] }, [[0, 2000]])
+  check(sync.wifiStep?["end"] as? String, "part", "not all: nothing starts the bean after it")
+  check(bean.logs.contains { $0.0 == "bean_debug" && $0.1.contains("Wi-Fi 读文件 \(a) 单元 1000 起到 1999，不上传") }, true)
+  check(BeanDebug.queued, 0)
+
+  BeanDebug.ask(["do": "read", "file": a, "from": 1500, "to": 2499, "via": "ble"])
+  bean.script = Array(repeating: {}, count: 40)
+  again = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(again.description.contains("the rest is here already"), true, again.description)
+  check(bean.transfers.last!, [a, 1500, 0], "over BLE from the unit asked for, before the backlog's own")
+  let got = queue(chunks).flatMap { packets($0).dropFirst(2) }.map(seqOf)
+  check(got == Array(2000..<2500), true, "what the phone lacked of it, once: \(got.first ?? -1)..\(got.last ?? -1)")
+  check(sync.files[a]!.tries, 0, "no try")
+  check(bean.logs.contains { $0.1.contains("仍不全") }, false)
+}
+
+/// The knobs (SU-710): a stall after 2 s over Wi-Fi, no new hotspot after it whatever `reopens` says.
+do {
+  let dir = tmp()
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000
+  bean.list(a, 60_000)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  check(BeanDebug.set(["stall_s": 2, "reopens": 3])["stall_s"] as? Int64, 2)
+  bean.onTransfer = { file, from, _ in bean.header(file, 3000 * Int64(Bean.unit)); bean.units(file, Array(from..<1200), ms: 1) }
+  BeanDebug.ask(["do": "read", "file": a, "from": 100, "via": "wifi"])
+  bean.script = Array(repeating: {}, count: 40)
+  let again = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(again.description.contains("2 s 没收到单元"), true, again.description)
+  check(bean.logs.contains { $0.0 == "bean_wifi_stall" && $0.1.contains("结束快传") }, true, "no new hotspot for a debug read")
+  check(sync.wifiStep?["step"] as? String, "back")
+  BeanDebug.reset()
+  check(BeanDebug.flags["stall_s"] as? Int64, 10)
+}
+
+/// The asks that change the bean (SU-710): no start of its own with auto_start off; the delete of a file the server has
+/// not confirmed, the start and the stop, each as asked, and nothing put back after.
+do {
+  let dir = tmp()
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000
+  bean.list(a, 60_000); bean.startable = true; bean.debugStop = true; bean.debugDeletes = [a]
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  _ = BeanDebug.set(["auto_start": false])
+  BeanDebug.ask(["do": "delete", "file": a])
+  BeanDebug.ask(["do": "record", "on": true])
+  BeanDebug.ask(["do": "record", "on": false])
+  bean.script = Array(repeating: {}, count: 10)
+  let stop = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(stop.description, "debug record: the transfer of file \(bean.open) stops", "the live read the start began goes first")
+  check(bean.recording, true)
+  bean.script = Array(repeating: {}, count: 10)
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(bean.deleted, [a])
+  check(bean.starts, 2, "the start asked for, then its stop (the same command); none of the session's own")
+  check(bean.sent.last { $0[5] == 0x18 }!, Bean.stopFrame())
+  check(bean.recording, false, "stopped, and not started again")
+  check(bean.logs.filter { $0.0 == "bean_debug" }.count, 3)
+  check(bean.logs.contains { $0.0 == "bean_start" && $0.1.contains("调试接口关了自动开始录音") }, true)
+  check(sync.files[a] == nil, true, "deleted: out of what the phone keeps")
+  check(try! String(contentsOf: dir.appendingPathComponent("state.gone.json"), encoding: .utf8), "[[\(a),60000]]",
+        "noted as gone, as prune() does: listed again later, it is no backlog")
+  check(BeanDebug.autoStart, false, "stopped by hand: the app's own start stays off after it")
+  BeanDebug.reset()
+  check(BeanDebug.autoStart, true, "until the interface closes")
+}
+
+/// A Wi-Fi read the session took as the interface closed (SU-710 review): not done after it.
+do {
+  let dir = tmp()
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000
+  bean.list(a, 60_000)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  BeanDebug.ask(["do": "read", "file": a, "from": 100, "via": "wifi"])
+  BeanDebug.on = false
+  bean.script = Array(repeating: {}, count: 10)
+  do { try sync.session(since: t0 - 3_600_000, steps: "") } catch {}
+  check(bean.joins.count, 0, "no hotspot")
+  check(bean.logs.contains { $0.0 == "bean_debug" && $0.1.contains("调试接口关了") }, true)
+  BeanDebug.reset()
 }
 
 print("bean check: all passed")
