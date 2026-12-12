@@ -26,11 +26,11 @@ from alldayrec import summary
 from alldayrec import threads
 from alldayrec import ws
 from alldayrec.conversations import IGNORE, Grouper
-from alldayrec.core import iso, owner_npz, queue_summary, state
+from alldayrec.core import diarizer, iso, owner_npz, queue_summary, state
 from alldayrec.pipeline_state import PipelineState
 from alldayrec.segmenter import BUFFER_S, MERGE_GAP_S, SR, Segmenter, next_cut, speech_in
 from alldayrec.tenant import T
-from alldayrec.transcript import EDGE_S, clip_turns, final_rows, label, label_sentences, overlaps, voices
+from alldayrec.transcript import EDGE_S, clip_turns, final_rows, group_key, label, label_sentences, overlaps, track_key, voices
 
 log = logging.getLogger("live")
 
@@ -73,7 +73,7 @@ def seg_embs(device: str, segs: list[dict], vs: list, at) -> list[tuple]:
              np.asarray(e, np.float16).tobytes(), gain.offset_db(device, ts(p["start_ms"])) or 0.0, r, i)
             # gain_db: the offset x (as voices() embeds it; lift: the engine's) has at the segment's start; one over a
             # since_ms of the offset (gain.py) is recorded at its start's, the later part's not said
-            for i, v in enumerate(vs) if v for k, (p, e) in enumerate(v, 1) if (r := row(p)) is not None]
+            for i, v in enumerate(vs) if v for k, (p, e) in enumerate(v, 1) if e is not None and (r := row(p)) is not None]
 
 
 async def pipeline(device: str):
@@ -101,6 +101,7 @@ async def pipeline(device: str):
     # or nothing is on its way: cut_to), so each piece is cut from the audio one at a time had fed (plan)
     gate_at, waiting = done0, False
     embeds = anyio.CapacityLimiter(FINAL_EMBED_CONCURRENCY)
+    diarize = diarizer()
 
     def full() -> bool:
         """BUFFER_S - 300 s of audio fed past gate_at: the buffer must not drop audio before it is cut."""
@@ -194,11 +195,15 @@ async def pipeline(device: str):
         rows = db.sentences(rec["start"], rec["end"], inclusive=True, source=device)
         if not vs or not rows:
             return None
+        # Tracked parts can touch exactly. Use the row assigned by final_rows so
+        # the next speaker's first word never votes for the preceding row.
         labels = relabel([v["e"] for v in vs], [v["dur"] for v in vs], owner,
-                         [v["key"] or ("alone", i) for i, v in enumerate(vs)], people=dia.people)
+                         [v["key"] or ("alone", i) for i, v in enumerate(vs)], people=dia.people,
+                         tracks=[v["track"] for v in vs])
         changed, missing = 0, 0
         for r in rows:
-            mine = [(v["dur"], lab) for v, lab in zip(vs, labels) if r["start"] <= v["start"] <= r["end"]]
+            mine = [(v["dur"], lab) for v, lab in zip(vs, labels)
+                    if (v["row"] == r["start"] if diarize else r["start"] <= v["start"] <= r["end"])]
             if not mine:
                 missing += 1
                 continue
@@ -425,7 +430,8 @@ async def pipeline(device: str):
                 segs = await asr.engine_segs(j["x"], j["speech"], device=device)
             async with embeds:
                 with perf.timed(j["cost"], "embed_ms"):  # with music.py's YAMNet when on
-                    j["vs"] = await anyio.to_thread.run_sync(voices, embed, segs, j["x"], state["music"], state["turns"], limiter=threads.INFER)
+                    j["vs"] = await anyio.to_thread.run_sync(
+                        voices, embed, segs, j["x"], state["music"], state["turns"], diarize, limiter=threads.INFER)
             j["segs"] = segs
         except Exception as e:
             j["error"] = e
@@ -470,7 +476,8 @@ async def pipeline(device: str):
         lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, base, len(x) / SR, by_label, 0.0, at, 0.0)
         st.voiced += [{"start": iso(at(g["start_ms"] / 1000)), "dur": (g["end_ms"] - g["start_ms"]) / 1000,
                           "e": dia.E[m[0] - 1] if m else None,  # music: no turn mates, so relabel keeps it S?
-                          "key": (iso(base), g["engine_speaker"]) if g.get("engine_speaker") and not g.get("music") and not g.get("split") else None}
+                          "key": group_key(g, iso(base)), "track": track_key(g, iso(base)),
+                          "row": rows[g["row"]]["start"] if diarize and g["row"] is not None else None}
                          for g, m in zip(segs, marks)]
         with open(T().data / f"{lo.date()}.passes.jsonl", "a") as f:  # every piece's raw engine output, for tracing lost rows
             ranges = [[iso(dt.datetime.fromtimestamp(x / 1000)) for x in r] for r in heard]

@@ -41,6 +41,7 @@ from alldayrec import db
 from alldayrec import firmware
 from alldayrec import infer
 from alldayrec import local_asr
+from alldayrec import nemotron
 from alldayrec import monitor
 from alldayrec import music
 from alldayrec import perf
@@ -236,6 +237,7 @@ def main():
     state["embed"] = c.embed
     state["music"] = c.music if music.ON else None
     state["turns"] = functools.partial(transcript.turns, segment=c.segment) if transcript.SPLIT_TURNS else None
+    state["diarize"] = nemotron.load(c.segment)
     if not tenant.FILE.exists():
         token = tenant.create()
         log.info("first start: %s made, one tenant; on this machine open http://127.0.0.1:%d/connect?token=%s",

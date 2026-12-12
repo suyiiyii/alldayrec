@@ -1,6 +1,7 @@
 """What the server's modules share: the process's tenants and state, and the current tenant's conversations as the
 pages, the summaries and the speakers read them. A name a test replaces (TENANTS) is read as core.TENANTS."""
 import datetime as dt
+import os
 import time
 from pathlib import Path
 
@@ -13,8 +14,17 @@ TENANTS: list[tenant.Tenant] = []  # every tenant of this process (tenant.load a
                                    # firmware, the APK and the StepFun balance, shared by all
 
 
-state = {"commit": "", "embed": None, "music": None, "turns": None}  # the process's: what runs, the voiceprint model
-# every tenant uses, music.heard (None: MUSIC_DETECT=0) and transcript.turns (None: SPLIT_TURNS=0)
+state = {"commit": "", "embed": None, "music": None, "turns": None, "diarize": None}  # the process's: what runs, the voiceprint model
+# every tenant uses, music.heard, transcript.turns and optionally Nemotron for word-timed finals.
+
+
+def diarizer():
+    """The optional final-layer engine, restricted to the configured tenants."""
+    engine = state["diarize"]
+    ids = os.environ.get("DIAR_TENANTS")
+    if engine is not None and ids and T().id not in {k.strip() for k in ids.split(",")}:
+        return None
+    return engine
 
 
 NO_CACHE = {"Cache-Control": "no-cache"}  # pages change with deploys; revalidate by etag instead of heuristic caching
