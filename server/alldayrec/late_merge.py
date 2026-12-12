@@ -9,7 +9,7 @@ import re
 
 import numpy as np
 
-from alldayrec import db
+from alldayrec import core, db
 from alldayrec.conversations import GAP_S, IGNORE, MAX_S, split
 from alldayrec.diarist import TH
 from alldayrec.tenant import T
@@ -25,19 +25,26 @@ def unit(e):
 def label_map(labels, vectors: dict, target: dict, used: set) -> dict:
     """Diarist's cosine distance and threshold; reserve every occupied label before assigning new ones."""
     out = {}
-    for label in sorted(set(labels)):
+    # With tracked speakers, two distinct labels of the same source must not both
+    # adopt the same voice of the target (including a voice just added by this pass).
+    labels = set(labels)
+    separate = core.diarizer() is not None
+    claimed = {l for l in labels if not ANON.fullmatch(l)} if separate else set()
+    for label in sorted(labels):
         if not ANON.fullmatch(label):
             out[label] = label
             continue
         e = vectors.get(label)
         score, near = max(((float(unit(e) @ unit(v)), k) for k, v in target.items() if v is not None),
                           default=(-1.0, None)) if e is not None else (-1.0, None)
-        if near is not None and score > 1 - TH:
+        if near is not None and near not in claimed and score > 1 - TH:
             out[label] = near
         else:
             n = max([int(x[1:]) for x in used if ANON.fullmatch(x)] or [0]) + 1
             out[label] = f"S{n}"
             used.add(out[label])
+        if separate:
+            claimed.add(out[label])
         if e is not None:
             target.setdefault(out[label], e)
     return out

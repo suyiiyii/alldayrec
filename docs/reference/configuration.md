@@ -214,7 +214,7 @@ uv run python -m alldayrec.sounds backfill --db <副本>/live.db --recordings <�
 | `FINAL_ASR_CONCURRENCY`、`FINAL_EMBED_CONCURRENCY` | `4`、`2` | 按设备算：一个设备积压时，同时送引擎的定稿块数，和其中同时算声纹的块数。两个设备同时积压，各送各的，合计可到两倍；全进程的声纹计算仍共用 `INFER_CALLS` 名额。块照旧按时间顺序认人、切对话、写库，结果和逐块处理一样。不积压时始终只有一块，延迟不变；同一时段还有别的录音设备有音频，或本设备正给它当备用（同处备用）时，也是一块一块来 | `device_pipeline.py` |
 | `INFER_THREADS` | `4` | 每次声纹计算用的 onnxruntime 线程数 | `infer.py` |
 | `INFER_GRAPH_OPT` | `all` | onnxruntime 图优化级别：`all` 或 `extended`（不用 NCHWc 卷积布局；部分 Intel CPU 上快数倍，AMD 上慢约 10 %） | `infer.py` |
-| `INFER_URL` | 空 | 独立推理服务（`alldayrec --infer` 启动）的地址，例如 `https://infer.example.com`。设了以后声纹、音乐检测和换人检测只在那里算，服务器不下载、也不加载这三个模型；服务失败时调用等它恢复，按 2 秒起、翻倍到 60 秒的间隔一直重试。空：在服务器进程里算 | `compute.py` |
+| `INFER_URL` | 空 | 独立推理服务（`alldayrec --infer` 启动）的地址，例如 `https://infer.example.com`。设了以后声纹、音乐检测和 pyannote只在那里算，服务器不下载、也不加载这三个模型；服务失败时调用等它恢复，按 2 秒起、翻倍到 60 秒的间隔一直重试。空：在服务器进程里算 | `compute.py` |
 | `INFER_TOKEN` | 空 | 推理服务的令牌。设了 `INFER_URL` 时必填，服务器和 `alldayrec --infer` 两边设成同一个值 | `compute.py`、`infer_server.py` |
 | `INFER_TIMEOUT` | `30` | 每次尝试等推理服务回答的秒数（连接：2 秒） | `compute.py` |
 | `INFER_HOST`、`INFER_PORT` | `127.0.0.1`、`8771` | `alldayrec --infer` 监听的地址和端口（`--port` 也只改它的端口；它自己的变量，共用 `.env` 时不会拿到服务器的 `HOST`、`PORT`） | `infer_server.py` |
@@ -225,6 +225,8 @@ uv run python -m alldayrec.sounds backfill --db <副本>/live.db --recordings <�
 | `DEHUM` | `1` | 读取录音设备的音频时去掉它 10 ms 周期的哼声；0 关闭 | `audio.py` |
 | `PLAY_GAIN_DB` | `12` | 网页回放和实时收听时，自家录音豆（设备名 `LR-` 开头）的音频调响这么多 dB，峰值限制在 −1 dBFS 以下，不削波；手机、飞书/安克录音豆和导入的录音不变。只影响播放，不影响存储、转写和声纹；0 关闭。登记了标定偏移（`device_gain`）的那段音频（从它的 `since_ms` 起）不再加它，回放只用偏移；等所有录音豆都登记了偏移，这一项就可以删掉 | `audio.py` |
 | `SPEAKER_LINK`、`SPEAKER_SUGGEST`、`MERGE_SUGGEST` | `0.5`、`0.6`、`0.45` | 人物页的声纹相似度阈值：并入匿名组、建议给名字、建议合并同一段对话里的两个标签 | `routes_speakers.py` |
+| `DIAR_ENGINE` | `legacy` | 设成 `nemotron` 后，定稿和补传会按词分配说话人。即使配置了 `INFER_URL`，[FP32 模型](./models.md)也在服务器本机运行。首次启用会下载约 399 MB 的文件，校验失败会阻止启动。置信度低时用 pyannote 复核，收尾重标时保留不同轨道的独立标签。草稿、无词时间戳的句子和推理失败的片段沿用原流程。改回 `legacy` 并重启即可关闭，不改历史字幕。 | `nemotron.py` |
+| `DIAR_TENANTS` | 空 | 用逗号分隔启用 `nemotron` 的租户 ID。留空表示所选引擎适用于所有租户。 | `core.py` |
 | `SPLIT_TURNS` | `1` | 引擎把两个人的话并成一句时（快速的一问一答），先用 pyannote segmentation-3.0 听出句子里换人的地方，在最近的字边界切开，切点前后各 ≤3 s 的声纹不像才保留，每段各自认人；只对带字级时间的句子（`qwen` 引擎）生效；0 关闭，只按 `SPLIT_COS` 切 | `transcript.py` |
 | `SPLIT_COS` | `0.35` | `SPLIT_TURNS=0` 时，在句子里每 0.5 s 取一个 1.5 s 窗的声纹，切点前、后各 3 s 内的窗口相似度低于这个值就在最近的字边界切开，每段各自认人；只对 3 s 以上、带字级时间的句子（`qwen` 引擎）生效；0 关闭 | `transcript.py` |
 | `DIAR_TH`、`DIAR_JOIN`、`DIAR_GUARD`、`PEOPLE_MIN` | `0.5`、`0.35`、`0.6`、`0.7` | 一段对话内区分说话人的阈值 | `diarist.py` |

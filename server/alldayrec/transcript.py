@@ -1,14 +1,18 @@
 """A window's engine sentences become rows: the turns already final clipped off, speakers labelled by the diarist, the
 final rows of a span, and how drafts and live analyses line up with them."""
 import datetime as dt
+import logging
 import os
 from functools import cache
 
 import numpy as np
 
 from alldayrec import infer
+from alldayrec.diarist import distinct_tracks
 from alldayrec.segmenter import SR
 
+
+log = logging.getLogger("live")
 
 TURN_GAP_S = float(os.environ.get("TURN_GAP_S", "1.0"))  # same speaker, closer than this: one final row; 0 keeps the engine's sentences as rows
 EDGE_S = 3.0                               # rows touching the window edges may be cut: left to the next pass
@@ -164,26 +168,103 @@ def split_voice(g: dict, x: np.ndarray, embed, cos: float = None) -> list[dict]:
     return split_voice(l, x, embed, cos) + split_voice(r, x, embed, cos)
 
 
-def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None) -> list:
+def _word_bounds(g, limit_ms):
+    words = g.get("words")
+    if not words or not all(isinstance(w.get("text"), str) for w in words):
+        return None
+    if "".join(w["text"] for w in words) != g["text"]:
+        return None
+    bounds = [(w.get("start_ms"), w.get("end_ms")) for w in words]
+    if not all(isinstance(a, (int, float)) and isinstance(b, (int, float)) and
+               0 <= a < b <= limit_ms for a, b in bounds):
+        return None
+    if any(a < end for (_, end), (a, _) in zip(bounds, bounds[1:])):
+        return None
+    return bounds
+
+
+def _tracked_parts(segs, x, diarize):
+    """Run once on the original piece clock (ASR has already undone silence squeezing).
+    Skip sentences without usable word times. Never replace an engine's text with different words.
+    """
+    offsets, times = {}, []
+    for i, g in enumerate(segs):
+        bounds = _word_bounds(g, len(x) * 1000 / SR)
+        if not bounds:
+            continue
+        offsets[i] = len(times)
+        times.extend(bounds)
+    if not times or len(x) < SR // 10:
+        return {}
+    try:
+        tracks = diarize(x, np.asarray(times))
+    except Exception as exc:
+        log.warning("diarization unavailable (%s); using legacy splitting for this piece", type(exc).__name__)
+        return {}
+    if tracks is None:
+        return {}
+    out = {}
+    for i, start in offsets.items():
+        g = segs[i]
+        parts = []
+        # Keep whitespace with a neighbouring word so no blank turn disappears in final_rows.
+        words = g["words"]
+        left = 0
+        track = None
+        for j, word in enumerate(words):
+            if not word["text"].strip():
+                continue
+            new = tracks[start + j]
+            if track is not None and new != track:
+                parts.append(dict(_part(g, words[left:j]), track=track))
+                left = j
+            track = new
+        if track is not None:
+            parts.append(dict(_part(g, words[left:]), track=track))
+            out[i] = parts
+    return out
+
+
+def track_key(g, piece):
+    return (piece, g["track"]) if "track" in g else None
+
+
+def group_key(g, piece):
+    if "track" in g:
+        return ("track", piece, g["track"])
+    if g.get("engine_speaker") and not g.get("music") and not g.get("split"):
+        return (piece, g["engine_speaker"])
+    return None
+
+
+def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diarize=None) -> list:
     """label_sentences' voiceprints, the diarist untouched: per sentence None (too short to embed, or music: music 1)
     or its parts (split_speakers) each with the voiceprint dia.add takes. Nothing here depends on another piece: the
     final layer runs it for several pieces at once and labels them in order (label)."""
     out = []
     for g in segs:
-        a, b = g["start_ms"] / 1000, g["end_ms"] / 1000
         g["engine_speaker"] = g.get("speaker")
+    tracks = _tracked_parts(segs, x, diarize) if diarize else {}
+    for i, g in enumerate(segs):
+        a, b = g["start_ms"] / 1000, g["end_ms"] / 1000
         y = x[int(a * SR):int(min(b, a + 15) * SR)]
         if b - a >= 0.3 and music and music(y):
             g["music"] = 1
-        if b - a < 0.3 or g.get("music"):
+        if (b - a < 0.3 and i not in tracks) or g.get("music"):
             out.append(None)
             continue
-        parts, es = split_speakers(g, x, embed, turns), []
+        if i in tracks:
+            parts = tracks[i]
+        elif diarize and g.get("words") and not _word_bounds(g, len(x) * 1000 / SR):
+            parts = [g]  # no usable boundaries: keep the engine text intact
+        else:
+            parts = split_speakers(g, x, embed, turns)
+        es = []
         for p in parts:
-            if len(parts) > 1:
+            if len(parts) > 1 or i in tracks:
                 pa, pb = p["start_ms"] / 1000, p["end_ms"] / 1000
                 y = x[int(pa * SR):int(min(pb, pa + 15) * SR)]
-            es.append(embed(y))
+            es.append(None if i in tracks and len(y) < SR // 10 else embed(y))
         out.append(list(zip(parts, es)))
     return out
 
@@ -202,26 +283,39 @@ def label(dia, segs: list[dict], vs: list) -> list:
             continue
         done = []
         for p, e in v:
-            p["speaker"], p["confidence"] = dia.add(e, (p["end_ms"] - p["start_ms"]) / 1000)
-            if done and done[-1][0]["speaker"] == p["speaker"]:  # the diarist hears one person after all: one part
+            if e is None:
+                p["speaker"], p["confidence"] = "S?", 0.
+            else:
+                p["speaker"], p["confidence"] = dia.add(e, (p["end_ms"] - p["start_ms"]) / 1000)
+            if done and "track" not in p and done[-1][0]["speaker"] == p["speaker"]:  # the diarist hears one person after all: one part
                 q = done[-1][0]
                 p = {**_part(q, q["words"] + p["words"]), "confidence": max(q["confidence"], p["confidence"])}
             else:
                 done.append(None)
-            done[-1] = (p, dia.mark())
+            done[-1] = (p, dia.mark() if e is not None else None)
         for k, (p, m) in enumerate(done, 1):
             if len(done) > 1:
                 p["split"] = k
             out.append(p)
             marks.append(m)
+    if any("track" in g for g in out):
+        names = [g["speaker"] for g in out]
+        durations = [(g["end_ms"] - g["start_ms"]) / 1000 for g in out]
+        dia.nid = distinct_tracks(names, durations, [track_key(g, 0) for g in out], dia.nid)
+        for g, name, mark in zip(out, names, marks):
+            if "track" in g:
+                if g["speaker"] != name:
+                    g["speaker"], g["confidence"] = name, 0.
+                if mark:
+                    dia.ids[mark[0] - 1] = name
     segs[:] = out
     return marks
 
 
-def label_sentences(dia, embed, segs: list[dict], x: np.ndarray, music=None, turns=None) -> list:
+def label_sentences(dia, embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diarize=None) -> list:
     """voices() then label(): music (music.heard, the final layer's) hears a sentence as music; turns (the final
     layer's, SPLIT_TURNS) finds where speakers change in one."""
-    return label(dia, segs, voices(embed, segs, x, music, turns))
+    return label(dia, segs, voices(embed, segs, x, music, turns, diarize))
 
 
 def final_rows(segs: list[dict], names: dict, t0: dt.datetime, win_s: float, conf: dict | None = None,
