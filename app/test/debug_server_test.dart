@@ -31,7 +31,11 @@ void main() {
       final q = await c.openUrl(method, Uri.parse('http://127.0.0.1:${s.boundPort}$path'));
       q.headers.set('x-debug-caller', 'test');
       if (token != null) q.headers.set('authorization', 'Bearer $token');
-      if (body != null) q.write(jsonEncode(body));
+      if (body is String) {
+        q.write(body);
+      } else if (body != null) {
+        q.write(jsonEncode(body));
+      }
       final r = await q.close();
       final text = await utf8.decoder.bind(r).join();
       await Future.delayed(const Duration(milliseconds: 20));  // the call's log goes after the answer
@@ -44,8 +48,13 @@ void main() {
   test('off until started, then on 127.0.0.1 only, with its token; stop closes it', () async {
     final s = DebugServer(port: 0);
     expect(s.on, false);
-    expect(s.address, InternetAddress.loopbackIPv4);
     await s.start();
+    final other = [
+      for (final i in await NetworkInterface.list(type: InternetAddressType.IPv4)) ...i.addresses,
+    ].where((a) => !a.isLoopback).firstOrNull;
+    if (other != null) {
+      await expectLater(Socket.connect(other, s.boundPort), throwsA(isA<SocketException>()), reason: 'the phone\'s own address only');
+    }
     expect(calls.first, {'action': 'on', 'on': true});
     final t = s.token.value!;
     expect(t, matches(RegExp(r'^[a-z2-9]{8}$')));
@@ -85,6 +94,7 @@ void main() {
     final l = logs().skip(1).toList();  // the first: turned on
     expect(l.map((c) => [c['caller'], c['method'], c['path'], c['status']]).toList(),
         [['test', 'POST', '/bean/read', 401], ['test', 'POST', '/bean/read', 200]]);
+    expect([l[0]['params'], l[0]['result']], [null, null], reason: 'refused: what it sent is not kept');
     expect(l[1]['params'], {'file': 1797057139, 'from': 138019});
     expect(l[1]['result'], {'queued': 1});
     await s.stop();
@@ -126,5 +136,78 @@ void main() {
     await s.start();
     expect((await call(s, 'POST', '/off', token: s.token.value)).$1, 200);
     expect(s.on, false);
+  });
+
+  test('the token never in the log: ?token= on a read, the poll and the event stream', () async {
+    final s = DebugServer(port: 0);
+    await s.start();
+    final t = s.token.value!;
+    answer = (a) => a['action'] == 'events' ? {'next': 0, 'events': []} : null;
+    expect((await call(s, 'GET', '/state?token=$t')).$1, 200);
+    expect((await call(s, 'GET', '/events?poll=1&kinds=bean_&token=$t')).$1, 200);
+    final c = HttpClient();
+    final r = await (await c.getUrl(Uri.parse('http://127.0.0.1:${s.boundPort}/events?token=$t'))).close();
+    expect(r.statusCode, 200);
+    await r.first;
+    c.close(force: true);
+    final l = logs().skip(1).toList();
+    expect(l.map((c) => c['status']), [200, 200, 200]);
+    expect(l.map((c) => c['params']), [null, {'poll': '1', 'kinds': 'bean_'}, {}]);
+    expect(jsonEncode(calls), isNot(contains(t)));
+    await s.stop();
+  });
+
+  test('the token before the body: a bad one with bad JSON is 401; a body over 64 KB is 413', () async {
+    final s = DebugServer(port: 0);
+    await s.start();
+    expect((await call(s, 'POST', '/bean/read', token: 'wrong', body: '{nope')).$1, 401);
+    expect((await call(s, 'POST', '/bean/read', token: s.token.value, body: '{nope')).$1, 400);
+    expect((await call(s, 'POST', '/flags', token: s.token.value, body: {'x': 'y' * (DebugServer.maxBody + 1)})).$1, 413);
+    expect(calls.where((c) => c['action'] == 'flags'), isEmpty);
+    await s.stop();
+  });
+
+  test('flags: known ones of the right kind only', () async {
+    final s = DebugServer(port: 0);
+    await s.start();
+    final t = s.token.value;
+    for (final b in [{'nope': 1}, {'stall_s': true}, {'stall_s': 0}, {'reopens': -1}, {'auto_start': 1}, {'keepalive': 'no'}]) {
+      expect((await call(s, 'POST', '/flags', token: t, body: b)).$1, 400, reason: '$b');
+    }
+    expect(calls.where((c) => c['action'] == 'flags'), isEmpty);
+    answer = (a) => a['action'] == 'flags' ? {'stall_s': 2} : null;
+    final (code, got) = await call(s, 'POST', '/flags', token: t, body: {'stall_s': 2, 'reopens': 0, 'auto_start': false, 'keepalive': true});
+    expect([code, got], [200, {'stall_s': 2}]);
+    await s.stop();
+  });
+
+  test('the fast transfer stopped: what the native side says of it', () async {
+    final s = DebugServer(port: 0);
+    await s.start();
+    answer = (a) => a['action'] == 'stopWifi' ? {'stopping': false, 'step': null} : null;
+    final (code, got) = await call(s, 'POST', '/bean/wifi', token: s.token.value, body: {'on': false});
+    expect([code, got], [200, {'stopping': false, 'step': null}]);
+    await s.stop();
+  });
+
+  test('back in front: past its time it closes; closed while listening anew, nothing is left open', () async {
+    final s = DebugServer(port: 0)..rebindOnResume = true;
+    await s.start();
+    s.until = DateTime.now().subtract(const Duration(seconds: 1));
+    await s.resume();
+    expect(s.on, false);
+
+    final p = DebugServer(port: 0)..rebindOnResume = true;
+    await p.start();
+    final again = p.resume();
+    await p.stop();  // its time up as the app came back: between closing and listening anew
+    await again;
+    expect(p.on, false);
+    await expectLater(Socket.connect('127.0.0.1', p.boundPort), throwsA(isA<SocketException>()));
+  });
+
+  test('a new engine starts with the native side off', () async {
+    await debugReset();
+    expect(calls, [{'action': 'on', 'on': false}]);
   });
 }

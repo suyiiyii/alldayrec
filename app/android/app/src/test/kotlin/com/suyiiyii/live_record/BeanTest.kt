@@ -1645,6 +1645,7 @@ class BeanTest {
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         File(dir, "state.json").writeText("{\"$a\":{\"a\":${a * 1000},\"t\":3000,\"h\":[[0,2000]],\"p\":[]}}")
         val sync = wifiSync(bean, dir)
+        BeanDebug.on = true  // the interface open (MainActivity's debug("on"))
         try {
             BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 1000, "to" to 1999, "via" to "wifi", "upload" to false))
             var again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
@@ -1665,7 +1666,7 @@ class BeanTest {
             assertEquals("what the phone lacked of it, once", (2000L until 2500L).toList(), seqs(File(dir, "chunks")))
             assertEquals("no try", 0, sync.files[a]!!.tries)
             assertFalse(bean.logs.any { "仍不全" in it.second })
-        } finally { BeanDebug.reset() }
+        } finally { BeanDebug.on = false; BeanDebug.reset() }
     }
 
     /** The knobs (SU-710): a stall after 2 s over Wi-Fi, no new hotspot after it whatever `reopens` says. */
@@ -1673,6 +1674,7 @@ class BeanTest {
         val dir = Files.createTempDirectory("bean").toFile()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         val sync = wifiSync(bean, dir)
+        BeanDebug.on = true  // the interface open (MainActivity's debug("on"))
         try {
             assertEquals(2L, BeanDebug.set(mapOf("stall_s" to 2, "reopens" to 3, "keepalive" to false))["stall_s"])
             assertFalse(BeanDebug.keepalive)
@@ -1682,7 +1684,7 @@ class BeanTest {
             assertTrue(again.message, "2 s 没收到单元" in again.message!!)
             assertTrue("no new hotspot for a debug read", bean.logs.any { it.first == "bean_wifi_stall" && "结束快传" in it.second })
             assertEquals("back", sync.wifiStep?.get("step"))
-        } finally { BeanDebug.reset() }
+        } finally { BeanDebug.on = false; BeanDebug.reset() }
         assertEquals(10L, BeanDebug.flags()["stall_s"]); assertTrue(BeanDebug.keepalive)
     }
 
@@ -1697,6 +1699,7 @@ class BeanTest {
             .plus(p).let { it + it.sum().toByte() }
         assertFalse(Bean.allowed(Bean.stop())); assertTrue(Bean.allowed(Bean.stop(), stop = true))
         assertFalse("never a pause", Bean.allowed(made(0x18, 0x82, 2), stop = true))
+        BeanDebug.on = true  // the interface open (MainActivity's debug("on"))
         try {
             BeanDebug.set(mapOf("auto_start" to false))
             BeanDebug.ask(mapOf("do" to "delete", "file" to a))
@@ -1713,7 +1716,21 @@ class BeanTest {
             assertFalse("stopped, and not started again", bean.recording)
             assertEquals(3, bean.logs.count { it.first == "bean_debug" })
             assertTrue(bean.logs.any { it.first == "bean_start" && "调试接口关了自动开始录音" in it.second })
-        } finally { BeanDebug.reset() }
+            assertNull("deleted: out of what the phone keeps", sync.files[a])
+            assertEquals("noted as gone, as prune() does: listed again later, it is no backlog", "[[$a,60000]]", File(dir, "state.gone.json").readText())
+            assertFalse("stopped by hand: the app's own start stays off after it", BeanDebug.autoStart)
+        } finally { BeanDebug.on = false; BeanDebug.reset() }
+    }
+
+    /** A Wi-Fi read the session took as the interface closed (SU-710 review): not done after it. */
+    @Test fun debugReadAfterClose() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = wifiBean(); val a = wt0 / 1000 - 600
+        val sync = wifiSync(bean, dir)
+        BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 100, "via" to "wifi"))
+        try { sync.session(wt0 - 3_600_000, "") } catch (_: Exception) {} finally { BeanDebug.reset() }
+        assertEquals("no hotspot", 0, bean.joins.size)
+        assertTrue(bean.logs.any { it.first == "bean_debug" && "调试接口关了" in it.second })
     }
 
     /** The report's 6 (11-19 23:53): the app killed in a fast transfer, then relaunched (a new BeanSync, the prefs kept).

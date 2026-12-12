@@ -305,8 +305,8 @@ object BeanDebug {
     fun flags() = mapOf("stall_s" to stallMs / 1000, "reopens" to reopens, "auto_start" to autoStart, "keepalive" to keepalive)
     /** What /flags sets (stall_s, reopens, auto_start, keepalive): the knobs as they are now. */
     fun set(f: Map<*, *>): Map<String, Any?> {
-        (f["stall_s"] as? Number)?.let { stallMs = maxOf(1L, it.toLong()) * 1000 }
-        (f["reopens"] as? Number)?.let { reopens = maxOf(0, it.toInt()) }
+        (f["stall_s"] as? Int)?.let { stallMs = maxOf(1L, it.toLong()) * 1000 }
+        (f["reopens"] as? Int)?.let { reopens = maxOf(0, it) }
         (f["auto_start"] as? Boolean)?.let { autoStart = it }
         (f["keepalive"] as? Boolean)?.let { keepalive = it }
         return flags()
@@ -771,12 +771,14 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                     stopping = true
                     val f = try { ask(Bean.stop(), Bean.START, 3000) } finally { stopping = false }
                     startDone = true  // stopped by hand: the app's own start waits for the link to go
+                    BeanDebug.autoStart = false  // and after it, until the interface closes (the owner: nothing put back after)
                     said("停止录音：豆子答了（${Bean.hex(f.payload)}）")
                 }
                 "delete" -> {
                     val file = n("file") ?: return said("删文件没给文件号", "warn")
                     deletable = setOf(file)
                     val f = try { ask(Bean.delete(file, deletable), Bean.DELETE, 3000) } finally { deletable = emptySet() }
+                    forget(file)
                     needList = true
                     said("删了豆子上的文件 $file（${Bean.hex(f.payload)}）")
                 }
@@ -820,6 +822,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
 
     private fun wifiOn() {
         debugBegun = false; BeanDebug.stopWifi = false
+        if (debugRead != null && !BeanDebug.on) return io.log("bean_debug", "调试接口关了：这次 Wi-Fi 读不做了")
         if (recording) return wifiRecording()
         val battery = hw["battery"] as Int?
         io.log("bean_wifi_start", "开始 Wi-Fi 快传（${if (wifiReopens > 0) "断流后重开热点，第 $wifiReopens 次" else "手动"}）：" +
@@ -925,6 +928,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             }
             if (recording) return "豆子开始录音，回蓝牙"  // its button: it answers nothing over Wi-Fi then (wifiRecording())
             if (BeanDebug.stopWifi) { BeanDebug.stopWifi = false; return "调试接口停了快传" }
+            if (debugRead != null && !BeanDebug.on) return "调试接口关了"
             snap()
             if (xfer == null) {
                 if (io.now() < quietUntil) { next(quietUntil - io.now())?.let(::take); continue }
@@ -1352,14 +1356,20 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                 continue
             }
             val f = files[id]!!
-            gone[id] = listing.files.firstOrNull { it.first == id }?.second ?: (f.total * Bean.FRAME_MS); saveGone()
-            files.remove(id)
-            listing = Bean.Listing(listing.files.filter { it.first != id }, listing.open)
-            save()
+            forget(id)
             val other = id in served  // some of it from the server's coverage: another phone's, or this one's before
             io.log("bean_delete", "豆子上的文件 $id 删了：服务端都有了${if (other) "（有的是服务端原有的）" else ""}（${f.total} 个单元，${f.total * Bean.FRAME_MS / 1000} 秒）",
                 fields = mapOf("file" to id, "units" to f.total, "s" to f.total * Bean.FRAME_MS / 1000, "coverage" to other))
         }
+    }
+
+    /** A file deleted off the bean (prune(), debug()): noted as gone, as a bean lists such a file again hours after
+     *  (list()), and out of what the phone keeps. */
+    private fun forget(id: Long) {
+        (listing.files.firstOrNull { it.first == id }?.second ?: files[id]?.let { it.total * Bean.FRAME_MS })?.let { gone[id] = it; saveGone() }
+        files.remove(id)
+        listing = Bean.Listing(listing.files.filter { it.first != id }, listing.open)
+        save()
     }
 
     private fun take(f: Bean.Frame) {

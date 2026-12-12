@@ -57,7 +57,12 @@ class MainActivity : FlutterActivity() {
             @Suppress("UNCHECKED_CAST") BeanDebug.ask(a["ask"] as? Map<String, Any?> ?: emptyMap())
             mapOf("queued" to BeanDebug.queued())
         }
-        "stopWifi" -> { BeanDebug.stopWifi = true; null }
+        "stopWifi" -> {  // only a fast transfer under way (its step on the device page) is stopped
+            val step = RecorderService.bean?.wifiStep?.get("step") as? String
+            val under = step in listOf("hotspot", "join", "socket", "transfer")
+            if (under) BeanDebug.stopWifi = true
+            mapOf("stopping" to under, "step" to step)
+        }
         "flags" -> BeanDebug.set(a["flags"] as? Map<*, *> ?: emptyMap<String, Any?>())
         else -> mapOf("error" to "unknown")
     }

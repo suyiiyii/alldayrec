@@ -301,8 +301,8 @@ enum BeanDebug {
   static var flags: [String: Any] { ["stall_s": stallMs / 1000, "reopens": reopens, "auto_start": autoStart] }
   /// What /flags sets (stall_s, reopens, auto_start): the knobs as they are now.
   static func set(_ f: [String: Any]) -> [String: Any] {
-    if let v = f["stall_s"] as? NSNumber { stallMs = max(1, v.int64Value) * 1000 }
-    if let v = f["reopens"] as? NSNumber { reopens = max(0, v.intValue) }
+    if let v = f["stall_s"] as? Int { stallMs = Int64(max(1, v)) * 1000 }
+    if let v = f["reopens"] as? Int { reopens = max(0, v) }
     if let v = f["auto_start"] as? Bool { autoStart = v }
     return flags
   }
@@ -815,12 +815,14 @@ final class BeanSync {
         defer { stopping = false }
         let f = try ask(Bean.stopFrame(), Bean.startCmd, 3000)
         startDone = true  // stopped by hand: the app's own start waits for the link to go
+        BeanDebug.autoStart = false  // and after it, until the interface closes (the owner: nothing put back after)
         said("停止录音：豆子答了（\(Bean.hex(f.payload))）")
       case "delete":
         guard let file = n("file") else { return said("删文件没给文件号", "warn") }
         deletable = [file]
         defer { deletable = [] }
         let f = try ask(Bean.delete(file, deletable), Bean.deleteCmd, 3000)
+        forget(file)
         needList = true
         said("删了豆子上的文件 \(file)（\(Bean.hex(f.payload))）")
       default: said("不认识的动作 \(what)", "warn")
@@ -863,6 +865,7 @@ final class BeanSync {
   private func wifi() throws {
     defer { debugRead = nil }  // read once, whatever came of it
     debugBegun = false; BeanDebug.stopWifi = false
+    if debugRead != nil && !BeanDebug.on { return log("bean_debug", "调试接口关了：这次 Wi-Fi 读不做了") }
     if recording { return wifiRecording() }
     if io.away() {  // a new hotspot after a stop, BLE back with the app in the background: iOS would join none
       log("bean_wifi_skip", "App 在后台，不开新热点，结束快传，接着用蓝牙", fields: ["away": true, "reopens": wifiReopens])
@@ -992,9 +995,10 @@ final class BeanSync {
         // 12-09: the app in the background mid-transfer, iOS suspended it, the bean's hotspot on 6 h and no BLE: the
         // hotspot left now, while BeanLink's background task lasts, and BLE asked for again
         if io.away() { return "App 进了后台" }
-        if recording { return "豆子开始录音，回蓝牙" }
+        if recording { return "豆子开始录音，回蓝牙" }  // its button: it answers nothing over Wi-Fi then (wifiRecording())
         if BeanDebug.stopWifi { BeanDebug.stopWifi = false; return "调试接口停了快传" }
-        snap()  // its button: it answers nothing over Wi-Fi then (wifiRecording())
+        if debugRead != nil && !BeanDebug.on { return "调试接口关了" }
+        snap()
         if xfer == nil {
           if io.now() < quietUntil { if let f = try next(quietUntil - io.now()) { try take(f) }; return nil }
           if busy > 20 { return "豆子一直忙（code 4）" }
@@ -1474,14 +1478,20 @@ final class BeanSync {
         continue
       }
       let f = files[id]!
-      gone[id] = listing.files.first { $0.id == id }?.ms ?? f.total * Bean.frameMs; saveGone()
-      files[id] = nil
-      listing.files.removeAll { $0.id == id }
-      save()
+      forget(id)
       let other = served.contains(id)  // some of it from the server's coverage: another phone's, or this one's before
       log("bean_delete", "豆子上的文件 \(id) 删了：服务端都有了\(other ? "（有的是服务端原有的）" : "")（\(f.total) 个单元，\(f.total * Bean.frameMs / 1000) 秒）",
           fields: ["file": id, "units": f.total, "s": f.total * Bean.frameMs / 1000, "coverage": other])
     }
+  }
+
+  /// A file deleted off the bean (prune(), debug()): noted as gone, as a bean lists such a file again hours after
+  /// (list()), and out of what the phone keeps.
+  private func forget(_ id: Int64) {
+    if let ms = listing.files.first(where: { $0.id == id })?.ms ?? files[id].map({ $0.total * Bean.frameMs }) { gone[id] = ms; saveGone() }
+    files[id] = nil
+    listing.files.removeAll { $0.id == id }
+    save()
   }
 
   private func take(_ f: Bean.Frame) throws {

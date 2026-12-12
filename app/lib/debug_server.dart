@@ -11,10 +11,13 @@
 //   POST /bean/read           {file, from, to?, via: wifi|ble, upload: true}: from that unit on, what the phone or the
 //                             server has not looked at; upload false: counted only, nothing kept
 //   POST /bean/wifi           {on}: the fast transfer as the device page's button, or the one under way stopped
-//   POST /bean/record         {on}: the bean records, or stops
+//                             (off: {stopping: whether one was under way, step})
+//   POST /bean/record         {on}: the bean records, or stops; stopped, the app does not start it again on the next
+//                             connect either (auto_start false) until the interface closes
 //   POST /bean/delete         {file}: that file off the bean, whatever the server has of it
 //   POST /bean/unbind         as the recorder page's 解除绑定
-//   POST /flags               {stall_s, reopens, auto_start, keepalive (Android)}: until the interface closes
+//   POST /flags               {stall_s ≥ 1, reopens ≥ 0, auto_start, keepalive (Android)}: until the interface
+//                             closes; any other key or kind of value 400
 //   POST /off                 closes it
 //
 // The bean's asks are queued for its session (BeanSync.debug(), on the link's own thread): the answer says they are
@@ -32,12 +35,15 @@ import 'recorder.dart';
 import 'settings.dart';
 
 class DebugServer {
-  DebugServer({this.port = 8724, this.life = const Duration(hours: 2), InternetAddress? address})
-      : address = address ?? InternetAddress.loopbackIPv4;
+  DebugServer({this.port = 8724, this.life = const Duration(hours: 2)});
 
   final int port;
   final Duration life;
-  final InternetAddress address;
+  static const maxBody = 64 * 1024;
+  /// Back in front, listening anew (resume()): iOS suspends the app in the background, its socket may not survive that;
+  /// Android keeps it, and the computer's event stream with it.
+  @visibleForTesting
+  bool rebindOnResume = Platform.isIOS;
   /// The token while on, null off: what the phone shows (DebugBanner).
   final token = ValueNotifier<String?>(null);
   DateTime? until;
@@ -51,11 +57,16 @@ class DebugServer {
 
   Future<void> start() async {
     if (on) return;
-    await _bind();
     final r = Random.secure();
-    until = DateTime.now().add(life);
-    _off = Timer(life, stop);
     token.value = List.generate(8, (_) => 'abcdefghjkmnpqrstuvwxyz23456789'[r.nextInt(31)]).join();
+    until = DateTime.now().add(life);
+    try {
+      await _bind();
+    } catch (_) {
+      token.value = null;
+      rethrow;
+    }
+    _off = Timer(life, stop);
     await Recorder.debug('on', {'on': true});
     await _log('phone', 'ON', '/', null, 200, {'until': until!.toIso8601String()});
   }
@@ -63,52 +74,72 @@ class DebugServer {
   Future<void> stop() async {
     if (!on) return;
     _off?.cancel();
+    token.value = null;
     await _http?.close(force: true);
     _http = null;
-    token.value = null;
     await _log('phone', 'OFF', '/', null, 200, null);
     await Recorder.debug('on', {'on': false});
   }
 
-  /// Back in front (iOS suspends the app in the background, its listening socket may not survive that): listening anew.
+  /// Back in front: past its time (its timer did not run while suspended), closed; on iOS listening anew.
   Future<void> resume() async {
     if (!on) return;
+    if (!DateTime.now().isBefore(until!)) return stop();
+    if (!rebindOnResume) return;
     await _http?.close(force: true);
     await _bind();
   }
 
   Future<void> _bind() async {
-    _http = await HttpServer.bind(address, port);
-    _http!.listen((q) => _handle(q).catchError((_) {}));
+    final h = await HttpServer.bind(InternetAddress.loopbackIPv4, port);
+    if (!on) return h.close(force: true);  // closed while it bound (its time up as the app came back): not left open
+    _http = h;
+    h.listen((q) => _handle(q).catchError((_) {}));
   }
 
   bool _authorized(HttpRequest q) {
     final t = token.value;
     final said = q.headers.value('x-debug-token') ?? q.uri.queryParameters['token'] ??
         q.headers.value(HttpHeaders.authorizationHeader)?.replaceFirst(RegExp(r'^Bearer\s+'), '');
-    return t != null && said == t;
+    if (t == null || said == null || said.length != t.length) return false;
+    var d = 0;  // every character compared, however early one differs
+    for (var i = 0; i < t.length; i++) {
+      d |= t.codeUnitAt(i) ^ said.codeUnitAt(i);
+    }
+    return d == 0;
   }
 
   Future<void> _handle(HttpRequest q) async {
     final caller = q.headers.value('x-debug-caller') ?? 'unknown';
     final path = q.uri.path, r = q.response;
+    // the token never goes into the log (?token=: an EventSource sets no header)
+    final query = Map.of(q.uri.queryParameters)..remove('token');
+    if (!_authorized(q)) {  // what it sent is neither read nor kept
+      r.statusCode = 401;
+      r.headers.contentType = ContentType.json;
+      r.write(jsonEncode({'error': 'token'}));
+      await r.close();
+      return _log(caller, q.method, path, null, 401, null);
+    }
     Map<String, dynamic>? params;
     var status = 200;
     Object? result;
     try {
       if (q.method == 'POST') {
-        final body = await utf8.decoder.bind(q).join();
-        params = body.trim().isEmpty ? {} : (jsonDecode(body) as Map).cast<String, dynamic>();
+        final body = <int>[];
+        await for (final c in q) {
+          body.addAll(c);
+          if (body.length > maxBody) throw _Bad('body over ${maxBody ~/ 1024} KB', 413);
+        }
+        final text = utf8.decode(body);
+        params = text.trim().isEmpty ? {} : (jsonDecode(text) as Map).cast<String, dynamic>();
       }
-      if (!_authorized(q)) {
-        status = 401; result = {'error': 'token'};
-      } else if (q.method == 'GET' && path == '/events' && q.uri.queryParameters['poll'] != '1') {
-        await _log(caller, q.method, path, q.uri.queryParameters, 200, 'stream');
+      if (q.method == 'GET' && path == '/events' && query['poll'] != '1') {
+        await _log(caller, q.method, path, query, 200, 'stream');
         return await _stream(q);
-      } else {
-        result = await _route(q.method, path, params ?? {}, q.uri.queryParameters);
-        if (result is Map && result['error'] != null) status = 409;
       }
+      result = await _route(q.method, path, params ?? {}, query);
+      if (result is Map && result['error'] != null) status = 409;
     } on _Bad catch (e) {
       status = e.status; result = {'error': e.message};
     } on PlatformException catch (e) {
@@ -123,7 +154,7 @@ class DebugServer {
     r.write(jsonEncode(result));
     await r.close();
     // what came back from a read of the state or the log is not logged again: only that it was asked for
-    await _log(caller, q.method, path, params ?? (q.uri.queryParameters.isEmpty ? null : q.uri.queryParameters), status,
+    await _log(caller, q.method, path, params ?? (query.isEmpty ? null : query), status,
         q.method == 'GET' && status == 200 ? 'ok' : result);
     if (path == '/off' && status == 200) await stop();
   }
@@ -161,8 +192,7 @@ class DebugServer {
             'upload': flag('upload', or: true)});
       case 'POST /bean/wifi':
         if (flag('on')) return {'asked': await Recorder.beanWifi()};
-        await Recorder.debug('stopWifi');
-        return {'stopping': true};
+        return Recorder.debug('stopWifi');  // {stopping: whether one was under way, step}
       case 'POST /bean/record':
         return ask({'do': 'record', 'on': flag('on')});
       case 'POST /bean/delete':
@@ -174,6 +204,15 @@ class DebugServer {
         if (name != null) await releaseHold(name);
         return {'unbound': name, 'recorderForgot': forgot};
       case 'POST /flags':
+        for (final MapEntry(:key, :value) in p.entries) {
+          final ok = switch (key) {
+            'stall_s' => value is int && value >= 1,
+            'reopens' => value is int && value >= 0,
+            'auto_start' || 'keepalive' => value is bool,
+            _ => throw _Bad('no such flag: $key'),
+          };
+          if (!ok) throw _Bad('$key: ${key == 'stall_s' ? 'a whole number ≥ 1' : key == 'reopens' ? 'a whole number ≥ 0' : 'true or false'}');
+        }
         return Recorder.debug('flags', {'flags': p});
       case 'POST /off':
         return {'off': true};
@@ -230,6 +269,10 @@ class _Bad implements Exception {
 
 /// The app's one debug interface.
 final debugServer = DebugServer();
+
+/// The native side's debug state (BeanDebug's knobs and asks, DeviceLog.tap) off as the engine starts: on Android the
+/// process, its recorder service, outlives an engine closed with the interface on, and this one starts with it off.
+Future<void> debugReset() => Recorder.debug('on', {'on': false}).then((_) {}, onError: (_) {});
 
 /// 我的 › 关于, long press: the debug interface on, once the person says so; off when it is on.
 Future<void> toggleDebug(BuildContext context) async {

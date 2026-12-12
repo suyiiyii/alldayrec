@@ -15,6 +15,7 @@ Locale appLocale(Locale? system) => system?.languageCode == 'zh' ? const Locale(
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  debugReset();  // the debug interface is off in a new engine: the native side too
   // errors nothing caught go into the device log too; Flutter reports them as before
   FlutterError.onError = (d) {
     FlutterError.presentError(d);

@@ -14,6 +14,9 @@ A scenario is a JSON list of steps, run in order, each one's outcome a line:
                                                           too: "bean_wifi_"), each event a line; "match": {"why": ...}
                                                           its data must have those values too
   {"sleep": 5}
+What it does is not put back after: a stop of the recording (POST /bean/record {"on": false}) also keeps the app from
+starting it again on the next connect (auto_start false) until the interface closes; /flags {"auto_start": true} or
+POST /bean/record {"on": true} to have it record again.
 The token: --token or APPDEBUG_TOKEN. Who calls (the device log's caller): --caller, else "appdebug".
 """
 import argparse
@@ -56,16 +59,28 @@ class Phone:
         return got["next"], got["events"]
 
     def wait(self, kind, timeout, after, kinds=None, match=None):
-        """Prints each event until one of `kind` (a prefix) with `match` in its data: that one, or None at the timeout."""
+        """Prints each event until one of `kind` (a prefix) with `match` in its data: that one, or None at the timeout.
+        One event stream (SSE) for it, so one call in the device log however long it waits."""
         end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            after, events = self.events(after, kinds)
-            for e in events:
+        q = urllib.request.Request(self.base + f"/events?after={after}" + (f"&kinds={kinds}" if kinds else ""),
+                                   headers={"Authorization": f"Bearer {self.token}", "X-Debug-Caller": self.caller})
+        try:
+            r = urllib.request.urlopen(q, timeout=5)  # the phone sends a ping each second or so while there is nothing
+        except urllib.error.HTTPError as e:
+            raise SystemExit(f"events: {e.code} {e.read().decode(errors='replace')}")
+        with r:
+            while time.monotonic() < end:
+                line = r.readline()
+                if not line:
+                    raise SystemExit("events: the stream ended (the interface closed?)")
+                if not line.startswith(b"data: "):
+                    continue
+                e = json.loads(line[6:])
+                after = max(after, e.get("n", after))
                 out({"event": e})
                 d = e.get("data") or {}
                 if str(d.get("kind", "")).startswith(kind) and all(d.get(k) == v for k, v in (match or {}).items()):
                     return e, after
-            time.sleep(0.5)
         return None, after
 
 

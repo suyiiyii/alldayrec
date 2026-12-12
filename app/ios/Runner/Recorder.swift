@@ -176,7 +176,11 @@ enum Recorder {
       guard bean != nil else { return ["error": "notStarted"] }
       BeanDebug.ask(a["ask"] as? [String: Any] ?? [:])
       return ["queued": BeanDebug.queued]
-    case "stopWifi": BeanDebug.stopWifi = true; return nil
+    case "stopWifi":  // only a fast transfer under way (its step on the device page) is stopped
+      let step = bean?.wifiStep?["step"] as? String
+      let under = ["hotspot", "join", "socket", "transfer"].contains(step ?? "")
+      if under { BeanDebug.stopWifi = true }
+      return ["stopping": under, "step": step ?? NSNull()]
     case "flags": return BeanDebug.set(a["flags"] as? [String: Any] ?? [:])
     default: return ["error": "unknown"]
     }

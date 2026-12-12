@@ -292,17 +292,22 @@ object DeviceLog {
 
     /** The events tapped after number `n` (JSON), and the number to ask after next time. */
     fun tapped(after: Int): Pair<Int, List<String>> = synchronized(lock) {
-        tapN to tapped.filter { JSONObject(it).optInt("n") > after }
+        tapN to tapped.drop((after - (tapN - tapped.size)).coerceIn(0, tapped.size))  // numbered one after another: the oldest is tapN - size + 1
     }
 
     private fun add(events: List<JSONObject>) {
         if (events.isEmpty()) return
         synchronized(lock) {
             file.appendText(events.joinToString("") { "$it\n" })
-            if (tapOn) {
-                for (e in events) tapped.addLast(JSONObject(e.toString()).put("n", ++tapN).toString())
-                while (tapped.size > 2000) tapped.removeFirst()
-            }
+            tap(events)
+        }
+    }
+
+    internal fun tap(events: List<JSONObject>) {
+        synchronized(lock) {
+            if (!tapOn) return
+            for (e in events) tapped.addLast(JSONObject(e.toString()).put("n", ++tapN).toString())
+            while (tapped.size > 2000) tapped.removeFirst()
         }
     }
 
