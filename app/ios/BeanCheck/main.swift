@@ -259,6 +259,11 @@ final class FakeBean: BeanIo {
     onWifi = true
   }
   func wifiLeave() { onWifi = false }
+  var reconnected = 0, reconnectFails = false  // wifiReconnect()'s calls; true: none comes up
+  func wifiReconnect() throws {
+    reconnected += 1
+    if reconnectFails { throw Bean.Fail("no answer in 5 s") }
+  }
 
   func info() -> [UInt8] {
     var b = [UInt8](repeating: 0, count: 57)
@@ -2886,6 +2891,73 @@ do {
   check([stall["seq"] as? Int64, Int64(stall["units"] as? Int ?? -1)], [699, 600], "each answer's units taken")
   BeanDebug.reset()
   check([BeanDebug.flags["max_kbps"] as? Int, BeanDebug.flags["reasks"] as? Int], [0, 0])
+}
+
+/// The frame log (SU-722): nothing while off; on, each message's bean frames (the first's command, the first and last
+/// units of those with audio, a request's hex too), the oldest gone once there are frameCap; nothing after the reset.
+do {
+  func beanFrame(_ type: UInt8, _ id: UInt8, _ p: [UInt8]) -> [UInt8] {
+    let n = p.count + 10
+    let b: [UInt8] = [0x09, 0xFF, 0, 0, 1, type, id, UInt8(n & 255), UInt8(n >> 8)] + p
+    return b + [b.reduce(0, &+)]
+  }
+  func units(_ seqs: [UInt8]) -> [UInt8] { seqs.flatMap { [$0, 0, 0, 0] + [UInt8](repeating: 0, count: Bean.unit - 4) } }
+  func kept() -> [[String: Any]] { BeanDebug.framesKept["frames"] as! [[String: Any]] }
+  BeanDebug.frame(1, "in", "binary", beanFrame(0x1A, 0x08, units([7])))
+  check(kept().count, 0, "off: nothing kept")
+  _ = BeanDebug.set(["frame_log": true])
+  BeanDebug.frame(2, "in", "binary", beanFrame(0x1A, 0x08, units([7, 8])) + beanFrame(0x1A, 0x08, units([9])))
+  BeanDebug.frame(3, "out", "text", Array(Bean.hex(Bean.wifiTransfer(5, 0)).utf8))
+  BeanDebug.frame(4, "in", "ping", [])
+  let f = kept()
+  check(f.map { $0["cmd"] as? String }, ["1A08", "1A07", nil])
+  check([f[0]["first"] as? Int64, f[0]["last"] as? Int64, f[0]["len"] as? Int64 ?? Int64(f[0]["len"] as? Int ?? -1)], [7, 9, Int64(3 * Bean.unit + 20)])
+  check([f[1]["first"] is NSNull, f[2]["first"] is NSNull], [true, true], "no audio: null")
+  check(f.map { "\($0["ms"]!) \($0["dir"]!) \($0["op"]!)" }, ["2 in binary", "3 out text", "4 in ping"])
+  for i in 0..<BeanDebug.frameCap { BeanDebug.frame(Int64(10 + i), "in", "pong", []) }
+  check(kept().count, BeanDebug.frameCap)
+  check(BeanDebug.framesKept["dropped"] as? Int, 3, "the three oldest gone")
+  check(kept().first?["ms"] as? Int64, 10)
+  BeanDebug.reset()
+  check([kept().count, BeanDebug.framesKept["dropped"] as? Int ?? -1], [0, 0])
+  check(BeanDebug.frameLog, false)
+}
+
+/// The new sockets (SU-722): units stopped reconnect_s: a new socket on the same hotspot from the next unit, its header
+/// taken again, up to `reconnects` times; then reasks; then the stall ends it. reconnect_s at or above stall_s: never.
+/// A new socket that does not come up: the stall at once.
+do {
+  func run(_ flags: [String: Any], fails: Bool = false) -> (FakeBean, BeanSync, BeanSync.Again, Int64) {
+    let dir = tmp()
+    let bean = FakeBean(t0)
+    let a = (t0 - 600_000) / 1000
+    bean.list(a, 60_000); bean.reconnectFails = fails
+    let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+    BeanDebug.reset()
+    _ = BeanDebug.set(flags)
+    bean.onTransfer = { file, from, _ in bean.header(file, 3000 * Int64(Bean.unit)); bean.units(file, Array(from..<(from + 200)), ms: 1) }
+    BeanDebug.ask(["do": "read", "file": a, "from": 100, "via": "wifi", "upload": false])
+    bean.script = Array(repeating: {}, count: 80)
+    let again = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+    return (bean, sync, again, a)
+  }
+  var (bean, _, again, a) = run(["stall_s": 10, "reconnect_s": 2, "reconnects": 2, "reasks": 1])
+  check(again.description.contains("10 s 没收到单元"), true, again.description)
+  check(bean.transfers, [[a, 100, 0], [a, 300, 0], [a, 500, 0], [a, 700, 0]], "two new sockets, then the ask again")
+  check([bean.reconnected, bean.joins.count], [2, 1], "the same hotspot")
+  check(bean.logs.filter { $0.0 == "bean_wifi_reconnect" }.map { $0.1.contains("从单元 \($0.1.contains("第 1 次") ? 300 : 500) 再要") }, [true, true])
+  check(bean.logs.filter { $0.0 == "bean_debug" && $0.1.contains("在同一个 WebSocket 上从单元 700") }.count, 1)
+  let stall = bean.logFields[bean.logs.lastIndex { $0.0 == "bean_wifi_stall" }!]
+  check(stall["seq"] as? Int64, 899, "each answer's units taken")
+
+  (bean, _, again, a) = run(["stall_s": 5, "reconnect_s": 5])
+  check([bean.reconnected, bean.transfers.count], [0, 1], "reconnect_s at stall_s: the stall first")
+
+  (bean, _, again, a) = run(["stall_s": 10, "reconnect_s": 2], fails: true)
+  check([bean.reconnected, bean.transfers.count], [1, 1], "one try, no ask after it")
+  check(bean.logs.contains { $0.0 == "bean_wifi_reconnect" && $0.1.contains("没成") }, true)
+  check(bean.logs.contains { $0.0 == "bean_wifi_stall" }, true, "the stall at once, as ever")
+  BeanDebug.reset()
 }
 
 /// The asks that change the bean (SU-710): no start of its own with auto_start off; the delete of a file the server has

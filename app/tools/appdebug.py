@@ -21,6 +21,11 @@ A fast transfer (POST /bean/wifi {"on": true}) that stalls opens a new hotspot a
 to stop that loop, POST /flags {"reopens": 0} first. A debug read (/bean/read) opens none again.
 POST /flags {"max_kbps": 300} paces Wi-Fi reads to about 300 KB/s (0: as fast as they come); {"reasks": 2} has a
 debug read that stalls over Wi-Fi ask again on the same socket, from the next unit, up to twice before it ends.
+{"reconnect_s": 3} (0-60, 0: off) has a Wi-Fi read with no unit for 3 s close its socket and open a new one on
+the same hotspot, from the next unit, up to "reconnects" (0-20, 3) times a hotspot; it must be below stall_s, which
+comes first otherwise. {"ecn": false} / {"ack_stretch": false}: iOS only (400 on Android), the bean's TCP without ECN
+or without stretched ACKs, from its next socket. {"frame_log": true} keeps the latest 5000 WebSocket frames (on iOS
+the app answers pings itself then): `call GET /bean/frames > frames.json` takes them, {frames, dropped}.
 The token: --token or APPDEBUG_TOKEN. Who calls (the device log's caller): --caller, else "appdebug".
 """
 import argparse

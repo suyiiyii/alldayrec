@@ -275,6 +275,32 @@ enum Bean {
 
   static func u32(_ b: [UInt8], _ i: Int) -> Int64 { Int64(b[i]) | Int64(b[i + 1]) << 8 | Int64(b[i + 2]) << 16 | Int64(b[i + 3]) << 24 }
   static func u16(_ b: [UInt8], _ i: Int) -> Int { Int(b[i]) | Int(b[i + 1]) << 8 }
+  /// Hex text as bytes (a request sent over Wi-Fi); empty where it is not hex.
+  static func unhex(_ m: [UInt8]) -> [UInt8] {
+    guard m.count % 2 == 0 else { return [] }
+    var out: [UInt8] = []
+    for i in stride(from: 0, to: m.count, by: 2) {
+      guard let b = UInt8(String(decoding: m[i..<(i + 2)], as: UTF8.self), radix: 16) else { return [] }
+      out.append(b)
+    }
+    return out
+  }
+  /// The bean frames a WebSocket message holds, for the frame log (BeanDebug.frame): the first one's command (1A08), and
+  /// the first and last units of those with audio (1A08, 1A12); nil where there are none.
+  static func peek(_ m: [UInt8]) -> (cmd: String?, first: Int64?, last: Int64?) {
+    var i = 0, cmd: String?, first: Int64?, last: Int64?
+    while m.count - i >= 10, m[i] == 0x09 && m[i + 1] == 0xFF || m[i] == 0x08 && m[i + 1] == 0xEE {
+      let n = u16(m, i + 7), c = String(format: "%02X%02X", m[i + 5], m[i + 6])
+      guard n >= 10, i + n <= m.count else { break }
+      if cmd == nil { cmd = c }
+      if (c == "1A08" || c == "1A12") && n - 10 >= unit && (n - 10) % unit == 0 {
+        if first == nil { first = u32(m, i + 9) }
+        last = u32(m, i + n - 1 - unit)
+      }
+      i += n
+    }
+    return (cmd, first, last)
+  }
   static func le32(_ v: Int64) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: v >> (8 * $0)) } }
   static func u16le(_ v: Int) -> [UInt8] { [UInt8(truncatingIfNeeded: v), UInt8(truncatingIfNeeded: v >> 8)] }
   static func hex(_ b: [UInt8]) -> String { b.map { String(format: "%02x", $0) }.joined() }
@@ -295,23 +321,52 @@ enum BeanDebug {
   @Shared static var autoStart = true  // the bean started when nobody stopped it (BeanSync.start())
   @Shared static var maxKbps = 0  // over Wi-Fi the socket read no faster than this, KB/s as bean_wifi_progress says; 0: as it comes
   @Shared static var reasks = 0  // a debug read stalled over Wi-Fi: asked again on the same socket from the next unit, this often
+  // SU-722, iOS's TCP to the bean (BeanWifi.connect()): ECN asked for in its SYN, ACKs stretched over several segments
+  @Shared static var ecn = true
+  @Shared static var ackStretch = true
+  /// Over Wi-Fi no unit this long after some came (0: never): the socket closed and a new one on the same hotspot, from
+  /// the next unit, up to `reconnects` times a hotspot; before reasks and the stall (wifiLoop()), so only below stall_s
+  @Shared static var reconnectMs: Int64 = 0
+  @Shared static var reconnects = 3
+  @Shared static var frameLog = false  // each WebSocket frame kept (frame()), the latest frameCap; pings answered by hand
+  static let frameCap = 5000
+  private static var frames: [[String: Any]] = [], dropped = 0
 
   static func ask(_ a: [String: Any]) { lock.lock(); asks.append(a); lock.unlock() }
   static func peek() -> [String: Any]? { lock.lock(); defer { lock.unlock() }; return asks.first }
   static func pop() { lock.lock(); if !asks.isEmpty { asks.removeFirst() }; lock.unlock() }
   static var queued: Int { lock.lock(); defer { lock.unlock() }; return asks.count }
   static var flags: [String: Any] {
-    ["stall_s": stallMs / 1000, "reopens": reopens, "auto_start": autoStart, "max_kbps": maxKbps, "reasks": reasks]
+    ["stall_s": stallMs / 1000, "reopens": reopens, "auto_start": autoStart, "max_kbps": maxKbps, "reasks": reasks,
+     "ecn": ecn, "ack_stretch": ackStretch, "reconnect_s": reconnectMs / 1000, "reconnects": reconnects, "frame_log": frameLog]
   }
-  /// What /flags sets (stall_s, reopens, auto_start, max_kbps, reasks): the knobs as they are now.
+  /// What /flags sets (debug_server.dart says which and their ranges): the knobs as they are now.
   static func set(_ f: [String: Any]) -> [String: Any] {
     if let v = f["stall_s"] as? Int { stallMs = Int64(max(1, v)) * 1000 }
     if let v = f["reopens"] as? Int { reopens = max(0, v) }
     if let v = f["auto_start"] as? Bool { autoStart = v }
     if let v = f["max_kbps"] as? Int { maxKbps = max(0, v) }
     if let v = f["reasks"] as? Int { reasks = max(0, v) }
+    if let v = f["ecn"] as? Bool { ecn = v }
+    if let v = f["ack_stretch"] as? Bool { ackStretch = v }
+    if let v = f["reconnect_s"] as? Int { reconnectMs = Int64(max(0, v)) * 1000 }
+    if let v = f["reconnects"] as? Int { reconnects = max(0, v) }
+    if let v = f["frame_log"] as? Bool { frameLog = v }
     return flags
   }
+  /// A WebSocket frame (`ms`: monotonic, `dir`: in or out, `op`: binary, text, ping, pong, close) while frame_log is on:
+  /// its length, and the bean frames in it (Bean.peek). The oldest goes once there are frameCap.
+  static func frame(_ ms: Int64, _ dir: String, _ op: String, _ m: [UInt8]) {
+    guard frameLog else { return }
+    let p = Bean.peek(op == "text" ? Bean.unhex(m) : m)
+    let f: [String: Any] = ["ms": ms, "dir": dir, "op": op, "len": m.count, "cmd": p.cmd ?? NSNull(),
+                            "first": p.first ?? NSNull(), "last": p.last ?? NSNull()]
+    lock.lock(); frames.append(f)
+    if frames.count > frameCap { frames.removeFirst(); dropped += 1 }
+    lock.unlock()
+  }
+  /// GET /bean/frames: those kept, oldest first, and how many went for room.
+  static var framesKept: [String: Any] { lock.lock(); defer { lock.unlock() }; return ["frames": frames, "dropped": dropped] }
   /// How long the next socket read waits, `bytes` having come in the `ms` since the first: max_kbps's pace (0: none).
   static func hold(_ bytes: Int64, _ ms: Int64) -> Int64 { maxKbps > 0 ? max(0, bytes * 1000 / (Int64(maxKbps) * 1024) - ms) : 0 }
   /// The fast transfer under way stopped (POST /bean/wifi {on: false}): only one whose step on the device page
@@ -322,8 +377,9 @@ enum BeanDebug {
     return under
   }
   static func reset() {
-    lock.lock(); asks = []; lock.unlock()
+    lock.lock(); asks = []; frames = []; dropped = 0; lock.unlock()
     snapshot = [:]; stopWifi = false; stallMs = 10_000; reopens = BeanSync.reopens; autoStart = true; maxKbps = 0; reasks = 0
+    ecn = true; ackStretch = true; reconnectMs = 0; reconnects = 3; frameLog = false
   }
 }
 
@@ -369,6 +425,8 @@ protocol BeanIo: AnyObject {
   /// until wifiLeave() (FINISH, the hotspot forgotten).
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws
   func wifiLeave()
+  /// reconnect_s (SU-722): the WebSocket closed and a new one on the same hotspot, within about 5 s, or it throws
+  func wifiReconnect() throws
   /// The socket's and the hotspot's state now, for the log of a Wi-Fi read that stopped (BeanWifi.state()).
   func wifiState() -> [String: Any]
   /// GET /api/coverage for this bean over [since, until) (unix ms): its first bind and the spans [from, to) of its audio
@@ -382,6 +440,7 @@ extension BeanIo {  // a link without Wi-Fi (the checks' fakes unless they say o
   func wifiAsked() -> Bool { false }
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws { throw Bean.Fail("no Wi-Fi") }
   func wifiLeave() {}
+  func wifiReconnect() throws { throw Bean.Fail("no Wi-Fi") }
   func wifiState() -> [String: Any] { [:] }
 }
 extension BeanIo { func phoneState() -> [String: Any] { [:] }; func notifications() -> [String: Any] { [:] } }
@@ -576,6 +635,7 @@ final class BeanSync {
   private var killedAt: Int64 = 0  // the fast transfer the app was killed in began then (init), 0: none; the next start only
   /// The debug interface's read over Wi-Fi (debug()): wifi() reads it alone, then ends; begun once its 1A/07 went
   private var debugRead: (file: Int64, from: Int64, to: Int64, keep: Bool)?, debugBegun = false, debugReasked = 0
+  private var wifiReconnected = 0  // this hotspot's new sockets after units stopped (BeanDebug.reconnectMs)
   @Shared private(set) var stopping = false  // the debug interface's stop on its way: 18/82 00 may go (Bean.allowed)
   private var snapAt: Int64 = 0
 
@@ -880,7 +940,7 @@ final class BeanSync {
   /// it is on still.
   private func wifi() throws {
     defer { debugRead = nil }  // read once, whatever came of it
-    debugBegun = false; debugReasked = 0; BeanDebug.stopWifi = false
+    debugBegun = false; debugReasked = 0; wifiReconnected = 0; BeanDebug.stopWifi = false
     if debugRead != nil && !BeanDebug.on { return log("bean_debug", "调试接口关了：这次 Wi-Fi 读不做了") }
     if recording { return wifiRecording() }
     if io.away() {  // a new hotspot after a stop, BLE back with the app in the background: iOS would join none
@@ -1046,8 +1106,29 @@ final class BeanSync {
         // units came, then none: over Wi-Fi the bean sends far faster than real time, and 11-09 it stopped 16 units
         // short of the end, sending no 1A/0A either; a new hotspot or BLE fills what is left (no 30 s wait for nothing)
         let idle: Int64 = x.last >= 0 ? BeanDebug.stallMs : 30_000
-        guard now - x.seen > idle else { return nil }
-        if x.debug && debugReasked < BeanDebug.reasks {  // SU-722: does the bean go on, asked again on the same socket?
+        var lost = false  // a new socket did not come up: the stop as ever, now
+        // SU-722: a new socket on the same hotspot, from the next unit (its header taken again), before reasks and the
+        // stall; at or above stall_s the stall comes first, so never
+        let r = BeanDebug.reconnectMs
+        if x.last >= 0 && r > 0 && r < idle && now - x.seen > r && wifiReconnected < BeanDebug.reconnects {
+          wifiReconnected += 1
+          let at = io.monotonicNow()
+          do {
+            try io.wifiReconnect()
+            let ms = io.monotonicNow() - at
+            x.rekey = true; x.seen = io.now(); reader = Bean.Reader()
+            log("bean_wifi_reconnect", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后 \(r / 1000) s 没收到单元，同一个热点上新开 WebSocket（第 \(wifiReconnected) 次，\(ms) ms），从单元 \(x.last + 1) 再要",
+                "warn", ["file": x.file, "seq": x.last, "from": x.last + 1, "reconnect": wifiReconnected, "ms": ms])
+            try send(Bean.wifiTransfer(x.file, (x.last + 1) * Int64(Bean.unit)))
+            return nil
+          } catch {
+            log("bean_wifi_reconnect", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后新开 WebSocket 没成（第 \(wifiReconnected) 次，\(io.monotonicNow() - at) ms）：\(error)",
+                "warn", ["file": x.file, "seq": x.last, "reconnect": wifiReconnected, "ms": io.monotonicNow() - at, "error": "\(error)"])
+            lost = true
+          }
+        }
+        guard lost || now - x.seen > idle else { return nil }
+        if !lost && x.debug && debugReasked < BeanDebug.reasks {  // SU-722: does the bean go on, asked again on the same socket?
           debugReasked += 1
           x.rekey = true; x.seen = now
           log("bean_debug", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后 \(idle / 1000) s 没收到单元，在同一个 WebSocket 上从单元 \(x.last + 1) 再要（第 \(debugReasked) 次）",

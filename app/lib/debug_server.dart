@@ -16,9 +16,15 @@
 //                             connect either (auto_start false) until the interface closes
 //   POST /bean/delete         {file}: that file off the bean, whatever the server has of it
 //   POST /bean/unbind         as the recorder page's 解除绑定
+//   GET  /bean/frames         {frames, dropped}: the WebSocket frames frame_log kept (the latest 5000: ms monotonic,
+//                             dir in|out, op, len, cmd, first and last unit), and how many went for room
 //   POST /flags               {stall_s 1–3600, reopens 0–20, auto_start, keepalive (Android), max_kbps 0–100000
 //                             (Wi-Fi reads paced to that many KB/s, 0: as fast as they come), reasks 0–20 (a debug
-//                             read stalled over Wi-Fi asked again on the same socket from the next unit)}: until the
+//                             read stalled over Wi-Fi asked again on the same socket from the next unit), ecn and
+//                             ack_stretch (iOS only, else 400: the bean's TCP without ECN, without stretched ACKs),
+//                             reconnect_s 0–60 (0: off; below stall_s, no unit this long: a new socket on the same
+//                             hotspot from the next unit, up to reconnects 0–20 times a hotspot, 3), frame_log (the
+//                             frames kept for /bean/frames; on iOS pings answered by the app then)}: until the
 //                             interface closes; any other key or kind of value 400
 //   POST /off                 closes it
 //
@@ -46,6 +52,7 @@ class DebugServer {
   /// Android keeps it, and the computer's event stream with it.
   @visibleForTesting
   bool rebindOnResume = Platform.isIOS;
+  bool ios = Platform.isIOS;  // the knobs only iOS has (POST /flags: ecn, ack_stretch)
   /// The token while on, null off: what the phone shows (DebugBanner).
   final token = ValueNotifier<String?>(null);
   DateTime? until;
@@ -210,20 +217,26 @@ class DebugServer {
         for (final MapEntry(:key, :value) in p.entries) {
           final ok = switch (key) {
             'stall_s' => value is int && value >= 1 && value <= 3600,
-            'reopens' || 'reasks' => value is int && value >= 0 && value <= 20,
+            'reopens' || 'reasks' || 'reconnects' => value is int && value >= 0 && value <= 20,
+            'reconnect_s' => value is int && value >= 0 && value <= 60,
             'max_kbps' => value is int && value >= 0 && value <= 100000,
-            'auto_start' || 'keepalive' => value is bool,
+            'auto_start' || 'keepalive' || 'frame_log' => value is bool,
+            // NWProtocolTCP's options: Android's sockets have no such knob
+            'ecn' || 'ack_stretch' => ios ? value is bool : throw _Bad('$key: iOS only'),
             _ => throw _Bad('no such flag: $key'),
           };
           final kind = switch (key) {
             'stall_s' => 'a whole number, 1 to 3600',
-            'reopens' || 'reasks' => 'a whole number, 0 to 20',
+            'reopens' || 'reasks' || 'reconnects' => 'a whole number, 0 to 20',
+            'reconnect_s' => 'a whole number, 0 to 60',
             'max_kbps' => 'a whole number, 0 to 100000',
             _ => 'true or false',
           };
           if (!ok) throw _Bad('$key: $kind');
         }
         return Recorder.debug('flags', {'flags': p});
+      case 'GET /bean/frames':
+        return Recorder.debug('frames');
       case 'POST /off':
         return {'off': true};
     }

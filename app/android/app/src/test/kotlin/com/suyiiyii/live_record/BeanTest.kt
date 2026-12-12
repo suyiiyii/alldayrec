@@ -1712,6 +1712,74 @@ class BeanTest {
         assertEquals(listOf(0, 0), listOf(BeanDebug.flags()["max_kbps"], BeanDebug.flags()["reasks"]))
     }
 
+    /** The frame log (SU-722): nothing while off; on, each message's bean frames (the first's command, the first and
+     *  last units of those with audio, a request's hex too), the oldest gone once there are FRAME_CAP; none after reset. */
+    @Test fun debugFrameLog() {
+        fun beanFrame(type: Int, id: Int, p: ByteArray): ByteArray {
+            val n = p.size + 10
+            val b = byteArrayOf(0x09, 0xFF.toByte(), 0, 0, 1, type.toByte(), id.toByte(), n.toByte(), (n shr 8).toByte()) + p
+            return b + byteArrayOf(b.fold(0) { a, x -> a + x }.toByte())
+        }
+        fun units(vararg seqs: Int) = seqs.fold(ByteArray(0)) { a, q -> a + byteArrayOf(q.toByte(), 0, 0, 0) + ByteArray(Bean.UNIT - 4) }
+        @Suppress("UNCHECKED_CAST") fun kept() = BeanDebug.framesKept()["frames"] as List<Map<String, Any?>>
+        try {
+            BeanDebug.frame(1, "in", "binary", beanFrame(0x1A, 0x08, units(7)))
+            assertEquals("off: nothing kept", 0, kept().size)
+            BeanDebug.set(mapOf("frame_log" to true))
+            BeanDebug.frame(2, "in", "binary", beanFrame(0x1A, 0x08, units(7, 8)) + beanFrame(0x1A, 0x08, units(9)))
+            BeanDebug.frame(3, "out", "text", Bean.hex(Bean.wifiTransfer(5, 0)).toByteArray())
+            BeanDebug.frame(4, "in", "ping", ByteArray(0))
+            val f = kept()
+            assertEquals(listOf("1A08", "1A07", null), f.map { it["cmd"] })
+            assertEquals(listOf(7L, 9L, 3 * Bean.UNIT + 20), listOf(f[0]["first"], f[0]["last"], f[0]["len"]))
+            assertEquals("no audio: null", listOf(null, null), listOf(f[1]["first"], f[2]["first"]))
+            assertEquals(listOf("2 in binary", "3 out text", "4 in ping"), f.map { "${it["ms"]} ${it["dir"]} ${it["op"]}" })
+            repeat(BeanDebug.FRAME_CAP) { BeanDebug.frame(10L + it, "in", "pong", ByteArray(0)) }
+            assertEquals(BeanDebug.FRAME_CAP, kept().size)
+            assertEquals("the three oldest gone", 3, BeanDebug.framesKept()["dropped"])
+            assertEquals(10L, kept().first()["ms"])
+        } finally { BeanDebug.reset() }
+        assertEquals(listOf(0, 0), listOf(kept().size, BeanDebug.framesKept()["dropped"]))
+        assertFalse(BeanDebug.frameLog)
+    }
+
+    /** The new sockets (SU-722): units stopped reconnect_s: a new socket on the same hotspot from the next unit, its header
+     *  taken again, up to `reconnects` times; then reasks; then the stall ends it. reconnect_s at or above stall_s: never.
+     *  A new socket that does not come up: the stall at once. */
+    @Test fun debugReconnect() {
+        fun run(flags: Map<String, Any>, fails: Boolean = false): Pair<FakeBean, Long> {
+            val dir = Files.createTempDirectory("bean").toFile()
+            val bean = wifiBean(); val a = wt0 / 1000 - 600
+            bean.reconnectFails = fails
+            repeat(40) { bean.script += {} }
+            val sync = wifiSync(bean, dir)
+            BeanDebug.reset(); BeanDebug.on = true
+            BeanDebug.set(flags)
+            bean.onTransfer = { file, from, _ -> bean.header(file, 3000L * Bean.UNIT); bean.units(file, (from until from + 200).toList(), ms = 1) }
+            BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 100, "via" to "wifi", "upload" to false))
+            val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertTrue(again.message, "s 没收到单元" in again.message!!)
+            return bean to a
+        }
+        try {
+            var (bean, a) = run(mapOf("stall_s" to 10, "reconnect_s" to 2, "reconnects" to 2, "reasks" to 1))
+            assertEquals("two new sockets, then the ask again", listOf(100L, 300L, 500L, 700L).map { Triple(a, it, false) }, bean.transfers)
+            assertEquals("the same hotspot", listOf(2, 1), listOf(bean.reconnected, bean.joins.size))
+            assertEquals(listOf(true, true), bean.logs.filter { it.first == "bean_wifi_reconnect" }.mapIndexed { i, l -> "从单元 ${300 + 200 * i} 再要" in l.second })
+            assertEquals(1, bean.logs.count { it.first == "bean_debug" && "在同一个 WebSocket 上从单元 700" in it.second })
+            val stall = bean.logFields[bean.logs.indexOfLast { it.first == "bean_wifi_stall" }]
+            assertEquals("each answer's units taken", 899L, stall["seq"])
+
+            run(mapOf("stall_s" to 5, "reconnect_s" to 5)).let { (b, _) -> bean = b }
+            assertEquals("reconnect_s at stall_s: the stall first", listOf(0, 1), listOf(bean.reconnected, bean.transfers.size))
+
+            run(mapOf("stall_s" to 10, "reconnect_s" to 2), fails = true).let { (b, _) -> bean = b }
+            assertEquals("one try, no ask after it", listOf(1, 1), listOf(bean.reconnected, bean.transfers.size))
+            assertTrue(bean.logs.any { it.first == "bean_wifi_reconnect" && "没成" in it.second })
+            assertTrue("the stall at once, as ever", bean.logs.any { it.first == "bean_wifi_stall" })
+        } finally { BeanDebug.on = false; BeanDebug.reset() }
+    }
+
     /** The asks that change the bean (SU-710): no start of its own with auto_start off; the delete of a file the server
      *  has not confirmed, the start and the stop, each as asked, and nothing put back after. */
     @Test fun debugRecordAndDelete() {
@@ -2909,6 +2977,12 @@ class FakeBean(var now: Long) : BeanSync.Io {
         onWifi = true
     }
     override fun wifiLeave() { onWifi = false }
+    var reconnected = 0  // wifiReconnect()'s calls
+    var reconnectFails = false  // none comes up
+    override fun wifiReconnect() {
+        reconnected++
+        if (reconnectFails) throw java.io.IOException("no answer in 5 s")
+    }
 
     fun sentOf(cmd: Int) = sent.last { (it[5].toInt() and 255) shl 8 or (it[6].toInt() and 255) == cmd }.let { it.copyOfRange(9, it.size - 1) }
 

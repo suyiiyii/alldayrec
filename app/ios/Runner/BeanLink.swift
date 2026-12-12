@@ -356,6 +356,10 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     do { try w.open(endpoint) } catch { wifiLeave(); throw error }
   }
   func wifiLeave() { wifi?.close(); wifi = nil }
+  func wifiReconnect() throws {
+    guard let w = wifi else { throw BeanSync.Gone("no Wi-Fi socket") }
+    try w.reconnect()
+  }
   /// With the bean's BLE as iOS has it now: a link to it held (this app's or another's, a reconnect), its peripheral's state.
   func wifiState() -> [String: Any] {
     let ble = q.sync { () -> [String: Any] in
