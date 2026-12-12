@@ -134,19 +134,29 @@ def split_speakers(g: dict, x: np.ndarray, embed, turns=None) -> list[dict]:
 def split_voice(g: dict, x: np.ndarray, embed, cos: float = None) -> list[dict]:
     """g cut where two people's voices meet (SPLIT_COS, or cos), each part cut again while it is long enough; [g] when
     it has no words to cut at."""
-    cos = SPLIT_COS if cos is None else cos
+    return _split_voice(g, x, embed, SPLIT_COS if cos is None else cos, {})
+
+
+def _split_voice(g: dict, x: np.ndarray, embed, cos: float, windows: dict[int, np.ndarray]) -> list[dict]:
     words = g.get("words") or []
     a, b = g["start_ms"] / 1000, g["end_ms"] / 1000
     if cos <= 0 or len(words) < 2 or b - a < 2 * SPLIT_WIN_S or not all(w.get("text") for w in words):
         return [g]
-    y = x[int(a * SR):int(b * SR)]
+    start, stop, _ = slice(int(a * SR), int(b * SR)).indices(len(x))
+    y = x[start:stop]
     w, h = int(SPLIT_WIN_S * SR), int(SPLIT_HOP_S * SR)
     starts = list(range(0, len(y) - w + 1, h))
     if not starts:
         return [g]
     if starts[-1] != len(y) - w:
         starts.append(len(y) - w)
-    es = [(s / SR, embed(y[s:s + w])) for s in starts]
+    # A cut can revisit a parent's fixed-width windows. Reuse only exact sample offsets in this sentence.
+    es = []
+    for s in starts:
+        at = start + s
+        if at not in windows:
+            windows[at] = embed(y[s:s + w])
+        es.append((s / SR, windows[at]))
     unit = lambda v: v / np.linalg.norm(v)
     best = None
     for t in np.arange(SPLIT_WIN_S, len(y) / SR - SPLIT_WIN_S + 1e-6, SPLIT_HOP_S):
@@ -161,7 +171,7 @@ def split_voice(g: dict, x: np.ndarray, embed, cos: float = None) -> list[dict]:
     l, r = _part(g, words[:i]), _part(g, words[i:])
     if min(p["end_ms"] - p["start_ms"] for p in (l, r)) < SPLIT_MIN_S * 1000:
         return [g]
-    return split_voice(l, x, embed, cos) + split_voice(r, x, embed, cos)
+    return _split_voice(l, x, embed, cos, windows) + _split_voice(r, x, embed, cos, windows)
 
 
 def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None) -> list:

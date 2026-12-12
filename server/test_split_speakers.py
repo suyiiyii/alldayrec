@@ -2,7 +2,7 @@
 Fake words and fake voiceprints: a sample's sign says who spoke it, a window's voiceprint is the mix it holds."""
 import numpy as np
 
-from alldayrec import qwen_asr, transcript
+from alldayrec import transcript
 from alldayrec.segmenter import SR
 from alldayrec.transcript import final_rows, label_sentences
 
@@ -58,6 +58,20 @@ def test_back_and_forth_cut_each_turn():
     assert "".join(s["text"] for s in segs) == g["text"]
 
 
+def test_split_voice_reuses_windows():
+    x, g = audio((A, 3), (B, 3), (A, 3))
+    calls = []
+
+    def counted(y):
+        calls.append((y.ctypes.data - x.ctypes.data, len(y)))
+        return embed(y)
+
+    parts = transcript.split_voice(g, x, counted)
+    assert [p["text"] for p in parts] == ["甲" * 6, "乙" * 6, "甲" * 6 + "。"]
+    assert len(calls) == len(set(calls))
+    assert transcript.split_voice(g, x, lambda y: A) == [g], "no reuse across calls"
+
+
 def test_one_person_not_cut():
     x, g = audio((A, 9))
     segs = [g]
@@ -84,6 +98,8 @@ def test_off_and_without_words(monkeypatch):
 
 
 def test_sentence_ends_at_its_last_word():
+    from alldayrec import qwen_asr
+
     tr = [{"sentences": [
         {"begin_time": 0, "end_time": 9000, "text": "你好吗？", "speaker_id": 0, "words": [
             {"begin_time": 100, "end_time": 400, "text": "你好", "punctuation": ""}, {"begin_time": 400, "end_time": 700, "text": "吗", "punctuation": "？"}]},
