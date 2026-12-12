@@ -21,6 +21,8 @@ final class BeanWifi {
   private let inbox = Inbox<[UInt8]?>()  // nil: the socket went
   @Shared private var seen: String?  // the certificate's pin, as it came
   @Shared private(set) var bytes: Int64 = 0
+  @Shared private var readAt: Int64 = 0  // when the last read was asked for (BeanDebug.hold())
+  @Shared private var pongByHand = false  // the socket's pings answered here, not by Network.framework (frame_log)
   @Shared private var trail = ""  // a try's states, for its log
   @Shared private var lastVia = "?"  // a try's interfaces
   @Shared private var waitingWhy = ""  // why the socket's path is not there (localNetworkDenied: the permission refused)
@@ -149,11 +151,26 @@ final class BeanWifi {
     }
     let ms = BeanWifi.mono() - t0 - joined
     let via = ws?.currentPath?.availableInterfaces.map { "\($0.name)(\($0.type))" }.joined(separator: ",") ?? "?"
-    log("bean_wifi_socket", "连上豆子的 WebSocket（第 \(tries) 次，\(ms) ms，走 \(via)），证书指纹对上 \(seen ?? "")", nil,
-        ["ms": ms, "tries": tries, "pin": seen ?? "", "via": via].merging(BeanWifi.context()) { $1 })
+    log("bean_wifi_socket", "连上豆子的 WebSocket（第 \(tries) 次，\(ms) ms，走 \(via)），证书指纹对上 \(seen ?? "")" + BeanWifi.tcpSaid(), nil,
+        ["ms": ms, "tries": tries, "pin": seen ?? "", "via": via, "ecn": BeanDebug.ecn, "ack_stretch": BeanDebug.ackStretch].merging(BeanWifi.context()) { $1 })
   }
 
-  private func connect() throws {
+  /// The debug interface's TCP knobs (SU-722), said only when one is off: as ever otherwise.
+  private static func tcpSaid() -> String {
+    BeanDebug.ecn && BeanDebug.ackStretch ? "" : "；调试接口：ECN \(BeanDebug.ecn ? "开" : "关")，ACK 合并 \(BeanDebug.ackStretch ? "开" : "关")"
+  }
+
+  /// reconnect_s (SU-722): the socket closed and a new one on the same hotspot, no join, up to 5 s; it throws if none.
+  func reconnect() throws {
+    let old = ws
+    ws = nil  // its cancel puts no end in the inbox, its pump stops (pump())
+    old?.cancel()
+    try connect(5)
+    log("bean_wifi_socket", "同一个热点上新开了 WebSocket" + BeanWifi.tcpSaid(), nil,
+        ["reconnect": true, "ecn": BeanDebug.ecn, "ack_stretch": BeanDebug.ackStretch].merging(BeanWifi.context()) { $1 })
+  }
+
+  private func connect(_ wait: Double = 15) throws {
     let tls = NWProtocolTLS.Options()
     sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { [weak self] _, trust, finish in
       let t = sec_trust_copy_ref(trust).takeRetainedValue()
@@ -162,11 +179,18 @@ final class BeanWifi {
       self?.seen = pin
       finish(pin == BeanWifi.pin)
     }, q)
-    let p = NWParameters(tls: tls)
+    let p: NWParameters
+    if BeanDebug.ecn && BeanDebug.ackStretch { p = NWParameters(tls: tls) } else {  // SU-722: only with a knob off
+      let tcp = NWProtocolTCP.Options()
+      tcp.disableECN = !BeanDebug.ecn
+      tcp.disableAckStretching = !BeanDebug.ackStretch
+      p = NWParameters(tls: tls, tcp: tcp)
+    }
     p.requiredInterfaceType = .wifi  // the hotspot, never the cellular route
     p.prohibitedInterfaceTypes = [.other]  // nor a VPN's tunnel (Shadowrocket on the owner's iPhone)
     let w = NWProtocolWebSocket.Options()
-    w.autoReplyPing = true
+    pongByHand = BeanDebug.frameLog  // frame_log: each ping and its pong in it (pump())
+    w.autoReplyPing = !pongByHand
     w.maximumMessageSize = 4 << 20
     w.setAdditionalHeaders([("User-Agent", "okhttp/3.12.13.18")])  // the SDK's, as the bean knows it
     p.defaultProtocolStack.applicationProtocols.insert(w, at: 0)
@@ -182,21 +206,21 @@ final class BeanWifi {
       }
       switch s {
       case .ready: ready.signal()
-      case .failed(let e): failure = e; ready.signal(); if self?.ws != nil { self?.inbox.put(nil) }
+      case .failed(let e): failure = e; ready.signal(); if let c, self?.ws === c { self?.inbox.put(nil) }  // not one reconnect() let go
       case .waiting(let e):  // no route yet, or the local network question unanswered or refused: wait on
         failure = e
         self?.waitingWhy = BeanWifi.why(c?.currentPath)
         // once up, the socket's path gone (iOS off the hotspot?): units stop, the loop's idle check ends it
         if self?.ws === c { self?.log("bean_wifi_socket", "豆子的 WebSocket 没了路：\(e)（\(BeanWifi.why(c?.currentPath))）", "warn", ["state": "waiting", "error": "\(e)"]) }
-      case .cancelled: if self?.ws != nil { self?.inbox.put(nil) }
+      case .cancelled: if let c, self?.ws === c { self?.inbox.put(nil) }
       default: break
       }
     }
     c.start(queue: q)
-    guard ready.wait(timeout: .now() + 15) == .success, failure == nil || c.state == .ready else {
+    guard ready.wait(timeout: .now() + wait) == .success, failure == nil || c.state == .ready else {
       c.stateUpdateHandler = nil
       c.cancel()
-      throw failure ?? Bean.Fail("no answer in 15 s")
+      throw failure ?? Bean.Fail("no answer in \(Int(wait)) s")
     }
     ws = c
     pump(c)
@@ -311,6 +335,15 @@ final class BeanWifi {
       guard let self, self.ws === c else { return }  // a socket close() closed: nothing of it any more
       if error != nil { self.inbox.put(nil); return }
       let meta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
+      if let op = meta?.opcode, BeanDebug.frameLog || self.pongByHand {  // no copy of each message otherwise
+        let b = data.map { [UInt8]($0) } ?? []
+        BeanDebug.frame(BeanWifi.mono(), "in", BeanWifi.opName(op), b)
+        if op == .ping && self.pongByHand {
+          let ctx = NWConnection.ContentContext(identifier: "pong", metadata: [NWProtocolWebSocket.Metadata(opcode: .pong)])
+          c.send(content: data ?? Data(), contentContext: ctx, isComplete: true, completion: .idempotent)
+          BeanDebug.frame(BeanWifi.mono(), "out", "pong", b)
+        }
+      }
       if let data {
         self.bytes += Int64(data.count)
         switch meta?.opcode {
@@ -320,7 +353,28 @@ final class BeanWifi {
         default: break
         }
       }
-      self.pump(c)
+      // max_kbps (SU-722): the next message asked for later, so the socket fills and TCP slows the bean down
+      self.paced(c, Int64(data?.count ?? 0))
+    }
+  }
+
+  /// The next read after a message of `size` bytes, once max_kbps's pace allows it: a piece at a time, each asking
+  /// BeanDebug.hold() anew (the knob changed or the interface closed: at once).
+  private func paced(_ c: NWConnection, _ size: Int64) {
+    let hold = BeanDebug.hold(size, BeanWifi.mono() - readAt)
+    guard hold > 0, ws === c else { readAt = BeanWifi.mono(); return pump(c) }
+    q.asyncAfter(deadline: .now() + .milliseconds(Int(min(hold, BeanDebug.holdPiece)))) { self.paced(c, size) }
+  }
+
+  static func opName(_ op: NWProtocolWebSocket.Opcode) -> String {
+    switch op {
+    case .binary: return "binary"
+    case .text: return "text"
+    case .ping: return "ping"
+    case .pong: return "pong"
+    case .close: return "close"
+    case .cont: return "cont"
+    @unknown default: return "other"
     }
   }
 
@@ -342,6 +396,7 @@ final class BeanWifi {
   private func text(_ s: String) throws {
     guard let c = ws else { throw BeanSync.Gone("Wi-Fi socket closed") }
     let ctx = NWConnection.ContentContext(identifier: "text", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
+    BeanDebug.frame(BeanWifi.mono(), "out", "text", Array(s.utf8))
     let sent = DispatchSemaphore(value: 0)
     var failure: Error?
     c.send(content: Data(s.utf8), contentContext: ctx, isComplete: true, completion: .contentProcessed { failure = $0; sent.signal() })
