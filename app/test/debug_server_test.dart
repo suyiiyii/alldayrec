@@ -171,7 +171,7 @@ void main() {
     final s = DebugServer(port: 0);
     await s.start();
     final t = s.token.value;
-    for (final b in [{'nope': 1}, {'stall_s': true}, {'stall_s': 0}, {'reopens': -1}, {'auto_start': 1}, {'keepalive': 'no'}]) {
+    for (final b in [{'nope': 1}, {'stall_s': true}, {'stall_s': 0}, {'stall_s': 3601}, {'reopens': -1}, {'auto_start': 1}, {'keepalive': 'no'}]) {
       expect((await call(s, 'POST', '/flags', token: t, body: b)).$1, 400, reason: '$b');
     }
     expect(calls.where((c) => c['action'] == 'flags'), isEmpty);
@@ -204,6 +204,29 @@ void main() {
     await again;
     expect(p.on, false);
     await expectLater(Socket.connect('127.0.0.1', p.boundPort), throwsA(isA<SocketException>()));
+  });
+
+  test('a refused call with a long caller and path: both cut in the log', () async {
+    final s = DebugServer(port: 0);
+    await s.start();
+    final c = HttpClient();
+    final q = await c.getUrl(Uri.parse('http://127.0.0.1:${s.boundPort}/${'p' * 1000}'));
+    q.headers.set('x-debug-caller', 'c' * 1000);
+    expect((await q.close()).statusCode, 401);
+    c.close(force: true);
+    await Future.delayed(const Duration(milliseconds: 20));
+    final l = logs().last;
+    expect([(l['caller'] as String).length, (l['path'] as String).length], [201, 201]);
+    await s.stop();
+  });
+
+  test('closed while it binds: it stays closed, the native side too', () async {
+    final s = DebugServer(port: 0);
+    final starting = s.start();
+    await s.stop();
+    await starting;
+    expect(s.on, false);
+    expect(calls.where((c) => c['action'] == 'on').toList(), [{'action': 'on', 'on': false}]);
   });
 
   test('a new engine starts with the native side off', () async {

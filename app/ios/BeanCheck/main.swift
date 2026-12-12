@@ -2910,4 +2910,26 @@ do {
   BeanDebug.reset()
 }
 
+/// The interface closed mid Wi-Fi read (SU-717 review): the read ends there.
+do {
+  let dir = tmp()
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000
+  bean.list(a, 60_000)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  BeanDebug.on = true
+  bean.onTransfer = { file, from, _ in BeanDebug.on = false; bean.header(file, 3000 * Int64(Bean.unit)); bean.units(file, Array(from..<1200), ms: 1) }
+  BeanDebug.ask(["do": "read", "file": a, "from": 100, "via": "wifi"])
+  bean.script = Array(repeating: {}, count: 40)
+  let again = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(again.description.contains("调试接口关了"), true, again.description)
+  check(bean.joins.count, 1)
+  BeanDebug.reset()
+}
+
+// the fast transfer stopped only while one is under way (POST /bean/wifi {on: false})
+check([nil, "done", "back"].map { BeanDebug.halt(step: $0) } + [BeanDebug.stopWifi], [false, false, false, false])
+check([BeanDebug.halt(step: "transfer"), BeanDebug.stopWifi], [true, true])
+BeanDebug.reset()
+
 print("bean check: all passed")
