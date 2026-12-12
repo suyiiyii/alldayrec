@@ -24,6 +24,9 @@ enum DeviceLog {
   private static var src = ""    // this install's app events: "app:<id made at the first start>"
   private static var lastSeq: Int64 = 0  // an app event's seq: its time in ms, kept increasing (also across restarts)
   private static var steps: [String] = []  // the connection's steps so far, for its connect event
+  /// The debug interface's /events (app/lib/debug_server.dart, SU-710): while it is open (tap), each event also kept
+  /// here, numbered, the newest 2000; what an agent on the computer reads while the phone's own sending cannot get out.
+  private static var tapped: [[String: Any]] = [], tapN = 0, tapOn = false
   /// This build, 1.4.6+21: in every app event and status.
   static let version = "\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "?")+\(Bundle.main.infoDictionary?["CFBundleVersion"] ?? "?")"
 
@@ -195,12 +198,27 @@ enum DeviceLog {
     ["device": device, "src": src, "seq": seq, "at": at ?? NSNull(), "data": data]
   }
 
+  static var tap: Bool {
+    get { lock.lock(); defer { lock.unlock() }; return tapOn }
+    set { lock.lock(); tapOn = newValue; if !newValue { tapped = [] }; lock.unlock() }
+  }
+
+  /// The events tapped after number `n`, and the number to ask after next time.
+  static func tapped(after n: Int) -> (next: Int, events: [[String: Any]]) {
+    lock.lock(); defer { lock.unlock() }
+    return (tapN, tapped.filter { ($0["n"] as? Int ?? 0) > n })
+  }
+
   private static func add(_ events: [[String: Any]]) {
     guard !events.isEmpty else { return }
     var lines = Data()
     for e in events { if let j = try? JSONSerialization.data(withJSONObject: e) { lines.append(j); lines.append(0x0a) } }
     lock.lock()
     defer { lock.unlock() }
+    if tapOn {
+      for e in events { tapN += 1; tapped.append(e.merging(["n": tapN]) { $1 }) }
+      if tapped.count > 2000 { tapped.removeFirst(tapped.count - 2000) }
+    }
     guard let f = file else { return }
     if !FileManager.default.fileExists(atPath: f.path) { _ = FileManager.default.createFile(atPath: f.path, contents: nil) }
     if let h = FileHandle(forWritingAtPath: f.path) { _ = try? h.seekToEnd(); try? h.write(contentsOf: lines); try? h.close() }

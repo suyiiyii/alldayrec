@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""The app's debug interface from a Mac (app/lib/debug_server.dart, SU-710): forwards the port over USB (Android: adb
+forward, iOS: iproxy), sends the token the phone shows, and prints JSON lines an agent reads. Python's standard library
+only. Turn the interface on first on the phone: 我的 › 关于, long press.
+
+  appdebug.py --android --token abcd2345 state
+  appdebug.py --ios --token abcd2345 call POST /bean/read '{"file": 1797057139, "from": 138019}'
+  appdebug.py --ios --token abcd2345 events --kinds bean_ --until bean_wifi_done --timeout 300
+  appdebug.py --android --token abcd2345 run scenario.json
+
+A scenario is a JSON list of steps, run in order, each one's outcome a line:
+  {"call": "POST /bean/read", "body": {...}}             a call; "expect": 200 stops the run on another status
+  {"wait": "bean_wifi_done", "timeout": 300}             the device log's events until one of that kind (a prefix
+                                                          too: "bean_wifi_"), each event a line; "match": {"why": ...}
+                                                          its data must have those values too
+  {"sleep": 5}
+What it does is not put back after: a stop of the recording (POST /bean/record {"on": false}) also keeps the app from
+starting it again on the next connect (auto_start false) until the interface closes; /flags {"auto_start": true} or
+POST /bean/record {"on": true} to have it record again.
+The token: --token or APPDEBUG_TOKEN. Who calls (the device log's caller): --caller, else "appdebug".
+"""
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+PHONE_PORT = 8724
+
+
+def out(o):
+    print(json.dumps(o, ensure_ascii=False), flush=True)
+
+
+class Phone:
+    def __init__(self, port, token, caller):
+        self.base, self.token, self.caller = f"http://127.0.0.1:{port}", token, caller
+
+    def call(self, method, path, body=None, timeout=30):
+        data = None if body is None else json.dumps(body).encode()
+        q = urllib.request.Request(self.base + path, data=data, method=method,
+                                   headers={"Authorization": f"Bearer {self.token}", "X-Debug-Caller": self.caller,
+                                            "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(q, timeout=timeout) as r:
+                return r.status, json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"null")
+
+    def events(self, after, kinds=None):
+        q = f"/events?poll=1&after={after}" + (f"&kinds={kinds}" if kinds else "")
+        status, got = self.call("GET", q)
+        if status != 200:
+            raise SystemExit(f"events: {status} {got}")
+        return got["next"], got["events"]
+
+    def wait(self, kind, timeout, after, kinds=None, match=None):
+        """Prints each event until one of `kind` (a prefix) with `match` in its data: that one, or None at the timeout.
+        One event stream (SSE) for it, so one call in the device log however long it waits."""
+        end = time.monotonic() + timeout
+        q = urllib.request.Request(self.base + f"/events?after={after}" + (f"&kinds={kinds}" if kinds else ""),
+                                   headers={"Authorization": f"Bearer {self.token}", "X-Debug-Caller": self.caller})
+        try:
+            r = urllib.request.urlopen(q, timeout=5)  # the phone sends a ping each second or so while there is nothing
+        except urllib.error.HTTPError as e:
+            raise SystemExit(f"events: {e.code} {e.read().decode(errors='replace')}")
+        with r:
+            while time.monotonic() < end:
+                line = r.readline()
+                if not line:
+                    raise SystemExit("events: the stream ended (the interface closed?)")
+                if not line.startswith(b"data: "):
+                    continue
+                e = json.loads(line[6:])
+                after = max(after, e.get("n", after))
+                out({"event": e})
+                d = e.get("data") or {}
+                if str(d.get("kind", "")).startswith(kind) and all(d.get(k) == v for k, v in (match or {}).items()):
+                    return e, after
+        return None, after
+
+
+def forward(args):
+    """The phone's port on this Mac's `args.port`: the process to stop after (iproxy), or None."""
+    if args.android:
+        subprocess.run(["adb"] + (["-s", args.serial] if args.serial else []) +
+                       ["forward", f"tcp:{args.port}", f"tcp:{PHONE_PORT}"], check=True, stdout=subprocess.DEVNULL)
+        return None
+    if args.ios:
+        p = subprocess.Popen(["iproxy", f"{args.port}:{PHONE_PORT}"] + (["-u", args.serial] if args.serial else []),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(50):  # listening within 5 s
+            try:
+                socket.create_connection(("127.0.0.1", args.port), timeout=0.2).close()
+                return p
+            except OSError:
+                time.sleep(0.1)
+        p.terminate()
+        raise SystemExit("iproxy did not listen: is the iPhone on USB (idevice_id -l)?")
+    return None
+
+
+def run(phone, steps):
+    after, _ = phone.events(0)  # what came before the run is not waited for
+    for i, s in enumerate(steps):
+        if "call" in s:
+            method, path = s["call"].split(" ", 1)
+            status, got = phone.call(method, path, s.get("body"))
+            out({"step": i, "call": s["call"], "status": status, "result": got})
+            if "expect" in s and status != s["expect"]:
+                return 1
+        elif "wait" in s:
+            e, after = phone.wait(s["wait"], s.get("timeout", 120), after, s.get("kinds"), s.get("match"))
+            out({"step": i, "wait": s["wait"], "got": e is not None})
+            if e is None and s.get("required", True):
+                return 1
+        elif "sleep" in s:
+            time.sleep(s["sleep"])
+            out({"step": i, "slept": s["sleep"]})
+        else:
+            raise SystemExit(f"step {i}: call, wait or sleep")
+    return 0
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    where = a.add_mutually_exclusive_group()
+    where.add_argument("--android", action="store_true", help="adb forward first")
+    where.add_argument("--ios", action="store_true", help="iproxy while this runs")
+    a.add_argument("--serial", help="adb serial or the iPhone's UDID")
+    a.add_argument("--port", type=int, default=PHONE_PORT, help="this Mac's port")
+    a.add_argument("--token", default=os.environ.get("APPDEBUG_TOKEN"))
+    a.add_argument("--caller", default="appdebug")
+    sub = a.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("state")
+    c = sub.add_parser("call")
+    c.add_argument("method"); c.add_argument("path"); c.add_argument("body", nargs="?")
+    e = sub.add_parser("events")
+    e.add_argument("--after", type=int, default=0); e.add_argument("--kinds")
+    e.add_argument("--until", default=""); e.add_argument("--timeout", type=float, default=60)
+    r = sub.add_parser("run")
+    r.add_argument("scenario")
+    args = a.parse_args()
+    if not args.token:
+        raise SystemExit("the token the phone shows: --token or APPDEBUG_TOKEN")
+    proxy = forward(args)
+    try:
+        phone = Phone(args.port, args.token, args.caller)
+        if args.cmd == "state":
+            status, got = phone.call("GET", "/state")
+            out({"status": status, "result": got})
+            return 0 if status == 200 else 1
+        if args.cmd == "call":
+            status, got = phone.call(args.method.upper(), args.path, json.loads(args.body) if args.body else None)
+            out({"status": status, "result": got})
+            return 0 if status == 200 else 1
+        if args.cmd == "events":
+            if args.until:
+                return 0 if phone.wait(args.until, args.timeout, args.after, args.kinds)[0] else 1
+            for ev in phone.events(args.after, args.kinds)[1]:
+                out({"event": ev})
+            return 0
+        with open(args.scenario) as f:
+            return run(phone, json.load(f))
+    finally:
+        if proxy:
+            proxy.terminate()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

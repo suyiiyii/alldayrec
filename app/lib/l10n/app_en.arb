@@ -404,5 +404,10 @@
   "micDisclosureTitle": "Recording all the time",
   "micDisclosureBody": "AllDayRec uses this phone's microphone to record continuously: once started it keeps recording, also while the app is in the background or the screen is locked, until you stop it. Recordings go only to the server you set up.\n\nThe system asks for the microphone next.",
   "micDisclosureGo": "Continue",
-  "notNow": "Not now"
+  "notNow": "Not now",
+  "debugBanner": "Debugging · token {token} · port {port} · off at {until}",
+  "debugStop": "Stop",
+  "debugTitle": "Turn on the debug interface?",
+  "debugBody": "With this phone on a computer's USB, an agent on the computer can drive the app and the recorder: read files, turn the hotspot on and off, start and stop recording, delete files on the bean, unbind. It listens on this phone only and wants the token shown on screen; it turns off after {hours} h.",
+  "debugTurnOn": "Turn on"
 }

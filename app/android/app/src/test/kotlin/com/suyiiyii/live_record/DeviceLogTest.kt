@@ -116,4 +116,20 @@ class DeviceLogTest {
                      DeviceLog.changed(prefs(), "logLast:capture:phone", mapOf("audio_source" to "MIC", "capture_gain_db" to 0).toSortedMap().toString()))
         assertEquals("a value changed", true, DeviceLog.changed(prefs(), "logLast:capture:phone", mapOf("capture_gain_db" to 3, "audio_source" to "MIC").toSortedMap().toString()))
     }
+
+    /** The debug interface's /events (SU-710): the newest 2000 while it is open, by number, none kept once it closes. */
+    @Test fun tapped() {
+        DeviceLog.tap = true
+        val base = DeviceLog.tapped(0).first
+        DeviceLog.tap((1..2500).map { JSONObject().put("i", it) })
+        fun ns(after: Int) = DeviceLog.tapped(after).second.map { JSONObject(it).getInt("n") - base }
+        assertEquals(base + 2500, DeviceLog.tapped(0).first)
+        assertEquals((501..2500).toList(), ns(0))
+        assertEquals((2401..2500).toList(), ns(base + 2400))
+        assertEquals(emptyList<Int>(), ns(base + 2500))
+        assertEquals(2400, JSONObject(DeviceLog.tapped(base + 2399).second.first()).getInt("i"))
+        DeviceLog.tap = false
+        DeviceLog.tap(listOf(JSONObject()))
+        assertEquals(emptyList<String>(), DeviceLog.tapped(0).second)
+    }
 }

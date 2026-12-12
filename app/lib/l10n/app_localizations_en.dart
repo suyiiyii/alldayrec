@@ -1498,4 +1498,23 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get notNow => 'Not now';
+
+  @override
+  String debugBanner(String token, int port, String until) {
+    return 'Debugging · token $token · port $port · off at $until';
+  }
+
+  @override
+  String get debugStop => 'Stop';
+
+  @override
+  String get debugTitle => 'Turn on the debug interface?';
+
+  @override
+  String debugBody(int hours) {
+    return 'With this phone on a computer\'s USB, an agent on the computer can drive the app and the recorder: read files, turn the hotspot on and off, start and stop recording, delete files on the bean, unbind. It listens on this phone only and wants the token shown on screen; it turns off after $hours h.';
+  }
+
+  @override
+  String get debugTurnOn => 'Turn on';
 }

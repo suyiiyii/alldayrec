@@ -102,8 +102,8 @@ class BeanWifi(private val ssid: String, private val password: String, private v
             }
             val mine = onHotspot()
             if (mine != null) {
-                log("bean_wifi_join", "加入了豆子的热点（第 ${n + 1} 次，${mono() - t1} ms，手机拿到了热点的地址 $mine），开始发 UDP 保活", null,
-                    mapOf("ms" to mono() - t1, "try" to n + 1, "ip" to mine) + net.context())
+                log("bean_wifi_join", "加入了豆子的热点（第 ${n + 1} 次，${mono() - t1} ms，手机拿到了热点的地址 $mine），" + if (BeanDebug.keepalive) "开始发 UDP 保活" else "调试接口关了 UDP 保活", null,
+                    mapOf("ms" to mono() - t1, "try" to n + 1, "ip" to mine, "keepalive" to BeanDebug.keepalive) + net.context())
                 joined = true
                 break
             }
@@ -116,7 +116,7 @@ class BeanWifi(private val ssid: String, private val password: String, private v
             throw Bean.Fail("join: not on the hotspot after 4 tries", "beanWifiNoJoin")
         }
         val joinedAt = mono()
-        try { keep() } catch (e: Exception) {  // bindSocket refused (a VPN): each socket's try asks for it again (connect())
+        if (BeanDebug.keepalive) try { keep() } catch (e: Exception) {  // bindSocket refused (a VPN): each socket's try asks for it again (connect())
             log("bean_wifi_keepalive", "加入热点后 UDP 保活没开起来：$e", "warn", mapOf("error" to "$e") + net.context())
         }
         var tries = 0
@@ -176,7 +176,7 @@ class BeanWifi(private val ssid: String, private val password: String, private v
             s.soTimeout = 15_000
             handshake(s.getInputStream(), s.getOutputStream())
             s.soTimeout = readMs
-            if (udp == null) keep()
+            if (udp == null && BeanDebug.keepalive) keep()
         } catch (e: Exception) { s.close(); throw e }
         out = s.getOutputStream()
         threads += Thread({ pump(s) }, "bean-wifi-ws").apply { isDaemon = true; start() }

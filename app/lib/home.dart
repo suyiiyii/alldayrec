@@ -9,6 +9,7 @@ import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
 import 'consent.dart';
+import 'debug_server.dart';
 import 'l10n/app_localizations.dart';
 import 'page_widgets.dart';
 import 'add_recorder_page.dart';
@@ -169,6 +170,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   @override
   void initState() {
     super.initState();
+    debugServer.onUnbound = () => _setSource('mic');  // as the recorder page's unbinding
     WidgetsBinding.instance.addObserver(this);
     Settings.load().then((s) {
       if (!mounted) return;
@@ -223,6 +225,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     Recorder.foreground(state == AppLifecycleState.resumed);
     if (state == AppLifecycleState.resumed) {
       _slices();
+      debugServer.resume();
       for (final c in dropped) {
         c.reload();
       }
@@ -527,8 +530,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// 我的: this phone, and the native pages.
   Widget _me(ColorScheme cs) {
     final s = settings!, l = AppLocalizations.of(context);
-    Widget entry(IconData icon, String title, VoidCallback onTap, [String? sub]) => ListTile(
-        leading: Icon(icon), title: Text(title), subtitle: sub == null ? null : Text(sub), onTap: onTap,
+    Widget entry(IconData icon, String title, VoidCallback onTap, [String? sub, VoidCallback? onLongPress]) => ListTile(
+        leading: Icon(icon), title: Text(title), subtitle: sub == null ? null : Text(sub), onTap: onTap, onLongPress: onLongPress,
         trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant));
     return ListView(children: [
       ListTile(
@@ -543,7 +546,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       entry(Icons.cloud_upload_outlined, l.upload, () => _open(l.upload, UploadPage(settings: s))),
       entry(Icons.settings_outlined, l.settings, _openSettings),
       entry(Icons.info_outline, l.about, () => showAboutDialog(context: context, applicationName: 'AllDayRec', applicationVersion: version),
-          version),
+          version, () => toggleDebug(context)),  // the debug interface (debug_server.dart)
       entry(Icons.privacy_tip_outlined, l.privacyPolicy, () => openPrivacyPolicy(context)),
       entry(Icons.system_update_outlined, l.checkUpdate, () => updates.currentState?.checkNow(version)),
     ]);

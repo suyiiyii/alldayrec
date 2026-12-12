@@ -53,6 +53,9 @@ class Recorder {
       return const [];
     }
   }
+  /// The debug interface's native side (debug_server.dart, SU-710): on, log, events, state, ask, stopWifi, flags.
+  static Future<Object?> debug(String action, [Map<String, Object?> a = const {}]) =>
+      _ch.invokeMethod('debug', {'action': action, ...a});
   static bool hold = false;  // the link is taken down on purpose (unbind, firmware update): do not bring it back meanwhile
   static final _errors = <String>{};
 

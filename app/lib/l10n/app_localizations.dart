@@ -2515,6 +2515,36 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'暂不'**
   String get notNow;
+
+  /// No description provided for @debugBanner.
+  ///
+  /// In zh, this message translates to:
+  /// **'调试中 · 口令 {token} · 端口 {port} · {until} 自动关闭'**
+  String debugBanner(String token, int port, String until);
+
+  /// No description provided for @debugStop.
+  ///
+  /// In zh, this message translates to:
+  /// **'关闭'**
+  String get debugStop;
+
+  /// No description provided for @debugTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'打开调试接口？'**
+  String get debugTitle;
+
+  /// No description provided for @debugBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'电脑经 USB 连着这台手机时，电脑上的 Agent 可以操控 App 和录音豆：读文件、开关热点、开始和停止录音、删豆子上的文件、解除绑定。只在这台手机本机上监听，要用屏幕上显示的口令；{hours} 小时后自动关闭。'**
+  String debugBody(int hours);
+
+  /// No description provided for @debugTurnOn.
+  ///
+  /// In zh, this message translates to:
+  /// **'打开'**
+  String get debugTurnOn;
 }
 
 class _AppLocalizationsDelegate
