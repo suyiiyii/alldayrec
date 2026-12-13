@@ -46,8 +46,9 @@
 //                             (Wi-Fi reads paced to that many KB/s, 0: as fast as they come), reasks 0–20 (a debug
 //                             read stalled over Wi-Fi asked again on the same socket from the next unit), ecn and
 //                             ack_stretch (iOS only, else 400: the bean's TCP without ECN, without stretched ACKs),
-//                             reconnect_s 0–60 (0: off; below stall_s, no unit this long: a new socket on the same
-//                             hotspot from the next unit, up to reconnects 0–20 times a hotspot, 3), frame_log (the
+//                             reconnect_s 0–60 (3; 0: off; below stall_s, any Wi-Fi read with no unit this long, 8 s
+//                             at least for an ask's first: a new socket on the same hotspot from the next unit, up to
+//                             reconnects 0–20 times a hotspot, 3), frame_log (the
 //                             frames kept for /bean/frames, emptied when it turns on and when a /bean/read begins),
 //                             keep_files (the app deletes no file off the bean itself, the server's whole ones too;
 //                             each left logged once as bean_delete), wire_log (for /bean/wire), read_gap_ms 0–10000
