@@ -3023,10 +3023,11 @@ do {
   every = 20
   let d = UdpKeep(host: "127.0.0.1", port: deaf, ifname: nil, q: q)!
   d.start { every }
-  Thread.sleep(forTimeInterval: 0.4)
+  let until = Date().addingTimeInterval(3)  // not by time: a slow CI machine sends fewer; a connected socket has some fail (ECONNREFUSED)
+  while d.sent + d.failed < 5 && Date() < until { Thread.sleep(forTimeInterval: 0.02) }
   d.stop()
   Thread.sleep(forTimeInterval: 0.05)
-  check(d.sent >= 8 && d.failed == 0 && !d.on, true, "to a port nobody listens on: sent \(d.sent), failed \(d.failed) (errno \(d.lastError))")
+  check(d.sent >= 5 && d.failed == 0 && !d.on, true, "to a port nobody listens on: sent \(d.sent), failed \(d.failed) (errno \(d.lastError))")
   let f = UdpKeep(host: "255.255.255.255", port: 9, ifname: nil, q: q)!  // broadcast, not allowed on the socket: each send refused
   f.start { 20 }
   Thread.sleep(forTimeInterval: 0.15)
