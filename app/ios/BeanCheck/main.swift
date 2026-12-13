@@ -3104,8 +3104,9 @@ do {
   for cut in 1..<min(stream.count, 200) + 1 {  // each cut in the first frames' heads and bodies
     check(read([Array(stream[..<cut]), Array(stream[cut...])]).frames, whole.frames, "cut at \(cut)")
   }
-  for cut in [first.count + ping.count + last.count + 1, first.count + ping.count + last.count + 9, stream.count - masked.count - 1,
-              stream.count - masked.count + 2, stream.count - masked.count + 5, stream.count - 1] {  // in the 64-bit length, before and in a mask
+  let bigAt: Int = first.count + ping.count + last.count, maskedAt: Int = stream.count - masked.count
+  let cuts: [Int] = [bigAt + 1, bigAt + 9, maskedAt - 1, maskedAt + 2, maskedAt + 5, stream.count - 1]
+  for cut in cuts {  // in the 64-bit length, before and in a mask
     check(read([Array(stream[..<cut]), Array(stream[cut...])]).frames, whole.frames, "cut at \(cut)")
   }
   check(read(stream.map { [$0] }).frames, whole.frames, "a byte at a time")
