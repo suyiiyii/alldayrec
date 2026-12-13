@@ -1,0 +1,114 @@
+{
+ "_": "SU-722: the debug interface's wire log (GET /bean/wire). Each call, made of BeanDebug on iOS (BeanCheck) and on Android (BeanTest), gives the event below it: one format on both. data: the frame's bytes as hex, null: not known.",
+ "calls": [
+  {
+   "t": "frame",
+   "ms": 5,
+   "dir": "in",
+   "op": "binary",
+   "fin": true,
+   "masked": false,
+   "data": "09ff0000011a08000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627"
+  },
+  {
+   "t": "frame",
+   "ms": 6,
+   "dir": "out",
+   "op": "text",
+   "fin": null,
+   "masked": null,
+   "data": "46494e495348"
+  },
+  {
+   "t": "frame",
+   "ms": 7,
+   "dir": "in",
+   "op": "pong",
+   "fin": null,
+   "masked": null,
+   "data": null
+  },
+  {
+   "t": "tls",
+   "ms": 8,
+   "got": {
+    "min": "1.2",
+    "max": "default",
+    "ciphers": [
+     "c030"
+    ],
+    "alpn": "http/1.1",
+    "version": "1.2",
+    "cipher": "c030"
+   }
+  },
+  {
+   "t": "tcp",
+   "ms": 108,
+   "got": {
+    "win_ms": 100,
+    "rx_app": 150000,
+    "srtt_ms": 3.5,
+    "rcvbuf": 131072
+   }
+  }
+ ],
+ "events": [
+  {
+   "t": "frame",
+   "ms": 5,
+   "dir": "in",
+   "op": "binary",
+   "fin": true,
+   "masked": false,
+   "len": 47,
+   "head": "09ff0000011a08000102030405060708090a0b0c0d0e0f101112131415161718"
+  },
+  {
+   "t": "frame",
+   "ms": 6,
+   "dir": "out",
+   "op": "text",
+   "fin": null,
+   "masked": null,
+   "len": 6,
+   "head": "46494e495348"
+  },
+  {
+   "t": "frame",
+   "ms": 7,
+   "dir": "in",
+   "op": "pong",
+   "fin": null,
+   "masked": null,
+   "len": null,
+   "head": null
+  },
+  {
+   "t": "tls",
+   "ms": 8,
+   "min": "1.2",
+   "max": "default",
+   "ciphers": [
+    "c030"
+   ],
+   "alpn": "http/1.1",
+   "version": "1.2",
+   "cipher": "c030",
+   "alpn_got": null
+  },
+  {
+   "t": "tcp",
+   "ms": 108,
+   "win_ms": 100,
+   "rx_app": 150000,
+   "rx_tcp": null,
+   "rx_dup": null,
+   "rx_ooo": null,
+   "retx": null,
+   "srtt_ms": 3.5,
+   "rcv_avail": null,
+   "rcvbuf": 131072
+  }
+ ]
+}

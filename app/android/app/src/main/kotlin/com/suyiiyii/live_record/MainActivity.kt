@@ -60,6 +60,7 @@ class MainActivity : FlutterActivity() {
         "stopWifi" -> (RecorderService.bean?.wifiStep?.get("step") as? String).let { mapOf("stopping" to BeanDebug.halt(it), "step" to it) }
         "flags" -> BeanDebug.set(a["flags"] as? Map<*, *> ?: emptyMap<String, Any?>())
         "frames" -> BeanDebug.framesKept()
+        "wire" -> BeanDebug.wireKept()
         else -> mapOf("error" to "unknown")
     }
 

@@ -335,6 +335,16 @@ object BeanDebug {
      *  one again and again; /bean/delete still deletes. */
     @Volatile var keepFiles = false
     private val keptSaid = mutableSetOf<Long>()
+    @Volatile var readGapMs = 0  // the next socket read at least this long after the one before (hold())
+    /** The wire log (GET /bean/wire, as iOS's): each WebSocket frame's head, the TLS agreed, the TCP every 100 ms; the
+     *  latest WIRE_CAP, emptied as a /bean/read begins. (The TLS and TCP knobs are iOS's: debug_server.dart refuses them.) */
+    @Volatile var wireLog = false
+    const val WIRE_CAP = 20_000
+    const val WIRE_HEAD = 32
+    val TLS_KEYS = listOf("min", "max", "ciphers", "alpn", "version", "cipher", "alpn_got")
+    val TCP_KEYS = listOf("win_ms", "rx_app", "rx_tcp", "rx_dup", "rx_ooo", "retx", "srtt_ms", "rcv_avail", "rcvbuf")
+    private val wire = ArrayDeque<Map<String, Any?>>()
+    private var wireDropped = 0
 
     @Synchronized fun ask(a: Map<String, Any?>) { asks.addLast(a) }
     @Synchronized fun peek(): Map<String, Any?>? = asks.firstOrNull()
@@ -342,7 +352,10 @@ object BeanDebug {
     @Synchronized fun queued() = asks.size
     fun flags() = mapOf("stall_s" to stallMs / 1000, "reopens" to reopens, "auto_start" to autoStart, "keepalive" to keepalive,
         "max_kbps" to maxKbps, "reasks" to reasks, "reconnect_s" to reconnectMs / 1000, "reconnects" to reconnects, "frame_log" to frameLog,
-        "keep_files" to keepFiles)
+        "keep_files" to keepFiles,
+        "read_gap_ms" to readGapMs, "wire_log" to wireLog)
+    /** What a socket was opened with (bean_wifi_socket): each knob it reads, as it was. */
+    fun socketFlags() = mapOf("keepalive" to keepalive, "read_gap_ms" to readGapMs, "max_kbps" to maxKbps, "frame_log" to frameLog, "wire_log" to wireLog)
     /** What /flags sets (debug_server.dart says which and their ranges): the knobs as they are now. */
     fun set(f: Map<*, *>): Map<String, Any?> {
         (f["stall_s"] as? Int)?.let { stallMs = maxOf(1L, it.toLong()) * 1000 }
@@ -355,6 +368,8 @@ object BeanDebug {
         (f["reconnects"] as? Int)?.let { reconnects = maxOf(0, it) }
         (f["frame_log"] as? Boolean)?.let { if (it && !frameLog) clearFrames(); frameLog = it }
         (f["keep_files"] as? Boolean)?.let { keepFiles = it }
+        (f["read_gap_ms"] as? Int)?.let { readGapMs = maxOf(0, it) }
+        (f["wire_log"] as? Boolean)?.let { wireLog = it }
         return flags()
     }
     /** A WebSocket frame (`ms`: monotonic, `dir`: in or out, `op`: binary, text, ping, pong, close) while frame_log is on:
@@ -369,12 +384,31 @@ object BeanDebug {
     @Synchronized fun clearFrames() { frames.clear(); dropped = 0 }
     /** Whether file `id`, left on the bean by keep_files, is said for the first time since the interface opened. */
     @Synchronized fun firstKept(id: Long) = keptSaid.add(id)
+    /** A WebSocket frame for the wire log: its opcode, FIN and mask bit (null: not known), its length (null: not known)
+     *  and its first WIRE_HEAD bytes as hex, unmasked. */
+    fun wireFrame(ms: Long, dir: String, op: String, fin: Boolean?, masked: Boolean?, m: ByteArray?) {
+        if (!wireLog) return
+        wired(mapOf("t" to "frame", "ms" to ms, "dir" to dir, "op" to op, "fin" to fin, "masked" to masked, "len" to m?.size,
+            "head" to m?.let { Bean.hex(it.copyOf(minOf(it.size, WIRE_HEAD))) }))
+    }
+    /** The TLS a socket asked for and agreed on (TLS_KEYS; null: not known). */
+    fun wireTls(ms: Long, got: Map<String, Any?>) = wired(mapOf("t" to "tls", "ms" to ms) + TLS_KEYS.associateWith { got[it] })
+    /** The TCP over the last win_ms (TCP_KEYS; null: not known). */
+    fun wireTcp(ms: Long, got: Map<String, Any?>) = wired(mapOf("t" to "tcp", "ms" to ms) + TCP_KEYS.associateWith { got[it] })
+    private fun wired(e: Map<String, Any?>) {
+        if (!wireLog) return
+        synchronized(this) { wire.addLast(e); if (wire.size > WIRE_CAP) { wire.removeFirst(); wireDropped++ } }
+    }
+    /** GET /bean/wire: the events kept, oldest first, and how many went for room. */
+    @Synchronized fun wireKept() = mapOf("platform" to "android", "events" to wire.toList(), "dropped" to wireDropped)
+    /** The wire log emptied: a debug read begun (BeanSync.debug()), so none of before mixes in. */
+    @Synchronized fun clearWire() { wire.clear(); wireDropped = 0 }
     /** GET /bean/frames: those kept, oldest first, and how many went for room. */
     @Synchronized fun framesKept() = mapOf("frames" to frames.toList(), "dropped" to dropped)
     /** How long the next socket read still waits, a message of `size` bytes having come and `ms` gone since the read
      *  before it: max_kbps's pace for that message alone (0: none), so a pace set mid-way, a pause or the knob off take
      *  effect at the next message. Waited HOLD_PIECE at a time, each asking anew. */
-    fun hold(size: Long, ms: Long) = if (maxKbps > 0) maxOf(0L, size * 1000 / (maxKbps * 1024L) - ms) else 0L
+    fun hold(size: Long, ms: Long) = maxOf(0L, (if (maxKbps > 0) size * 1000 / (maxKbps * 1024L) else 0L) - ms, readGapMs - ms)  // read_gap_ms too
     const val HOLD_PIECE = 200L
     /** The fast transfer under way stopped (POST /bean/wifi {on: false}): only one whose step on the device page
      *  (BeanSync.wifiStep) says it is under way; whether there was one. */
@@ -384,9 +418,9 @@ object BeanDebug {
         return under
     }
     fun reset() {
-        synchronized(this) { asks.clear(); frames.clear(); dropped = 0; keptSaid.clear() }
+        synchronized(this) { asks.clear(); frames.clear(); dropped = 0; keptSaid.clear(); wire.clear(); wireDropped = 0 }
         snapshot = emptyMap(); stopWifi = false; stallMs = 10_000L; reopens = BeanSync.WIFI_REOPENS; autoStart = true; keepalive = true; maxKbps = 0; reasks = 0
-        reconnectMs = 0L; reconnects = 3; frameLog = false; keepFiles = false
+        reconnectMs = 0L; reconnects = 3; frameLog = false; keepFiles = false; readGapMs = 0; wireLog = false
     }
 }
 
@@ -834,6 +868,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                 "read" -> {
                     val file = n("file") ?: return said("读文件没给文件号", "warn")
                     BeanDebug.clearFrames()
+                    BeanDebug.clearWire()
                     val from = maxOf(0L, n("from") ?: 0L); val to = n("to") ?: -1L; val keep = a["upload"] as? Boolean ?: true
                     val range = "文件 $file 单元 $from 起" + (if (to >= from) "到 $to" else "到结尾") + if (keep) "" else "，不上传"
                     if (a["via"] == "ble") {

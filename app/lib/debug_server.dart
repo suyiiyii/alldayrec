@@ -18,16 +18,27 @@
 //   POST /bean/unbind         as the recorder page's 解除绑定
 //   GET  /bean/frames         {frames, dropped}: the WebSocket frames frame_log kept (the latest 5000: ms monotonic,
 //                             dir in|out, op, len, cmd, first and last unit), and how many went for room
+//   GET  /bean/wire           {platform, events, dropped}: what wire_log kept (the latest 20000, oldest first), the
+//                             same on iOS and Android: {t: frame, ms, dir, op, fin, masked, len, head (the first 32
+//                             bytes, hex)}, {t: tls, ms, min, max, ciphers, alpn, version, cipher, alpn_got}, {t: tcp,
+//                             ms, win_ms, rx_app, rx_tcp, rx_dup, rx_ooo, retx, srtt_ms, rcv_avail, rcvbuf}; null:
+//                             what that platform does not give. Emptied when a /bean/read begins
 //   POST /flags               {stall_s 1–3600, reopens 0–20, auto_start, keepalive (Android), max_kbps 0–100000
 //                             (Wi-Fi reads paced to that many KB/s, 0: as fast as they come), reasks 0–20 (a debug
 //                             read stalled over Wi-Fi asked again on the same socket from the next unit), ecn and
 //                             ack_stretch (iOS only, else 400: the bean's TCP without ECN, without stretched ACKs),
 //                             reconnect_s 0–60 (0: off; below stall_s, no unit this long: a new socket on the same
 //                             hotspot from the next unit, up to reconnects 0–20 times a hotspot, 3), frame_log (the
-//                             frames kept for /bean/frames, emptied when it turns on and when a /bean/read begins;
-//                             on iOS pings answered by the app then), keep_files (the app deletes no file off the bean
-//                             itself, the server's whole ones too; each left logged once as bean_delete)}: until the
-//                             interface closes; any other key or kind of value 400
+//                             frames kept for /bean/frames, emptied when it turns on and when a /bean/read begins),
+//                             keep_files (the app deletes no file off the bean itself, the server's whole ones too;
+//                             each left logged once as bean_delete), wire_log (for /bean/wire), read_gap_ms 0–10000
+//                             (the next socket read at least this long after the one before); iOS only (else 400):
+//                             nodelay, tls_min and tls_max (default, 1.2, 1.3), tls_ciphers (IANA codes, 4 hex digits,
+//                             at most 32; none: iOS's own), alpn (default, http/1.1), udp_keepalive_ms (0, or
+//                             20–10000: UDP to the bean's port 32003 as Android sends), ping_ms (0, or 100–60000:
+//                             WebSocket pings from the phone), pong (auto, manual: the bean's pings answered by the
+//                             app, and only then seen)}: each socket's from its opening; until the interface
+//                             closes; any other key or kind of value 400
 //   POST /off                 closes it
 //
 // The bean's asks are queued for its session (BeanSync.debug(), on the link's own thread): the answer says they are
@@ -222,16 +233,31 @@ class DebugServer {
             'stall_s' => value is int && value >= 1 && value <= 3600,
             'reopens' || 'reasks' || 'reconnects' => value is int && value >= 0 && value <= 20,
             'reconnect_s' => value is int && value >= 0 && value <= 60,
+            'read_gap_ms' => value is int && value >= 0 && value <= 10000,
             'max_kbps' => value is int && value >= 0 && value <= 100000,
-            'auto_start' || 'keepalive' || 'frame_log' || 'keep_files' => value is bool,
-            // NWProtocolTCP's options: Android's sockets have no such knob
-            'ecn' || 'ack_stretch' => ios ? value is bool : throw _Bad('$key: iOS only'),
+            'auto_start' || 'keepalive' || 'frame_log' || 'keep_files' || 'wire_log' => value is bool,
+            // NWProtocolTCP's, NWProtocolTLS's and NWProtocolWebSocket's options, and what Android does already
+            // (UDP keep-alive) or not at all (pings): none of them a knob on Android
+            'ecn' || 'ack_stretch' || 'nodelay' => ios ? value is bool : throw _Bad('$key: iOS only'),
+            'tls_min' || 'tls_max' => ios ? _tlsVersions.contains(value) : throw _Bad('$key: iOS only'),
+            'tls_ciphers' => ios ? value is List && value.length <= 32 && value.every((c) => c is String && _suite.hasMatch(c)) : throw _Bad('$key: iOS only'),
+            'alpn' => ios ? value == 'default' || value == 'http/1.1' : throw _Bad('$key: iOS only'),
+            'udp_keepalive_ms' => ios ? value is int && (value == 0 || value >= 20 && value <= 10000) : throw _Bad('$key: iOS only'),
+            'ping_ms' => ios ? value is int && (value == 0 || value >= 100 && value <= 60000) : throw _Bad('$key: iOS only'),
+            'pong' => ios ? value == 'auto' || value == 'manual' : throw _Bad('$key: iOS only'),
             _ => throw _Bad('no such flag: $key'),
           };
           final kind = switch (key) {
             'stall_s' => 'a whole number, 1 to 3600',
             'reopens' || 'reasks' || 'reconnects' => 'a whole number, 0 to 20',
             'reconnect_s' => 'a whole number, 0 to 60',
+            'read_gap_ms' => 'a whole number, 0 to 10000',
+            'tls_min' || 'tls_max' => 'one of ${_tlsVersions.join(', ')}',
+            'tls_ciphers' => 'a list of at most 32 IANA codes, 4 hex digits each (c030)',
+            'alpn' => 'default or http/1.1',
+            'udp_keepalive_ms' => '0, or a whole number 20 to 10000',
+            'ping_ms' => '0, or a whole number 100 to 60000',
+            'pong' => 'auto or manual',
             'max_kbps' => 'a whole number, 0 to 100000',
             _ => 'true or false',
           };
@@ -240,6 +266,8 @@ class DebugServer {
         return Recorder.debug('flags', {'flags': p});
       case 'GET /bean/frames':
         return Recorder.debug('frames');
+      case 'GET /bean/wire':
+        return Recorder.debug('wire');
       case 'POST /off':
         return {'off': true};
     }
@@ -290,6 +318,9 @@ class DebugServer {
         'status': status, 'result': result}).catchError((_) => null);
   }
 }
+
+const _tlsVersions = ['default', '1.2', '1.3'];
+final _suite = RegExp(r'^[0-9a-f]{4}$');
 
 class _Bad implements Exception {
   _Bad(this.message, [this.status = 400]);

@@ -1705,7 +1705,11 @@ class BeanTest {
             BeanDebug.set(mapOf("max_kbps" to 0))
             assertEquals("the knob off: no more wait, asked a piece (HOLD_PIECE) at a time", 0L, BeanDebug.hold(307_200, 0))
             assertEquals(200L, BeanDebug.HOLD_PIECE)
+            BeanDebug.set(mapOf("read_gap_ms" to 50))
+            assertEquals("read_gap_ms: from the read before", listOf(50L, 30L, 0L), listOf(BeanDebug.hold(4096, 0), BeanDebug.hold(4096, 20), BeanDebug.hold(4096, 80)))
             BeanDebug.set(mapOf("max_kbps" to 300))
+            assertEquals("with max_kbps: the longer of the two", listOf(1000L, 50L), listOf(BeanDebug.hold(307_200, 0), BeanDebug.hold(1024, 0)))
+            BeanDebug.set(mapOf("read_gap_ms" to 0))
             bean.onTransfer = { file, from, _ -> bean.header(file, 3000L * Bean.UNIT); bean.units(file, (from until from + 200).toList(), ms = 1) }
             BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 100, "via" to "wifi", "upload" to false))
             val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
@@ -1720,6 +1724,52 @@ class BeanTest {
 
     /** The frame log (SU-722): nothing while off; on, each message's bean frames (the first's command, the first and
      *  last units of those with audio, a request's hex too), the oldest gone once there are FRAME_CAP; none after reset. */
+    /** The wire log (SU-722): fixtures/wire-log.json's calls give its events, as on iOS; nothing while off, the oldest
+     *  gone once there are WIRE_CAP, nothing after the reset. */
+    @Test fun debugWireLog() {
+        val w = JSONObject(javaClass.getResource("/wire-log.json")!!.readText())
+        fun canon(o: Any?): String = when (o) {
+            null, JSONObject.NULL -> "null"
+            is Map<*, *> -> o.keys.map { "$it" }.sorted().joinToString(",", "{", "}") { "\"$it\":" + canon(o[it]) }
+            is JSONObject -> canon(o.keys().asSequence().associateWith { o.get(it) })
+            is List<*> -> o.joinToString(",", "[", "]") { canon(it) }
+            is org.json.JSONArray -> canon(List(o.length()) { o.get(it) })
+            is Number -> if (o.toDouble() % 1.0 == 0.0) "${o.toLong()}" else "${o.toDouble()}"
+            is String -> "\"$o\""
+            else -> "$o"
+        }
+        fun map(o: JSONObject) = o.keys().asSequence().associateWith { k -> o.get(k).let { v -> if (v is org.json.JSONArray) List(v.length()) { v.get(it) } else v } }
+        fun play() {
+            val calls = w.getJSONArray("calls")
+            for (n in 0 until calls.length()) {
+                val c = calls.getJSONObject(n); val ms = c.getLong("ms")
+                when (c.getString("t")) {
+                    "frame" -> BeanDebug.wireFrame(ms, c.getString("dir"), c.getString("op"), if (c.isNull("fin")) null else c.getBoolean("fin"),
+                        if (c.isNull("masked")) null else c.getBoolean("masked"), if (c.isNull("data")) null else hex(c.getString("data")))
+                    "tls" -> BeanDebug.wireTls(ms, map(c.getJSONObject("got")))
+                    else -> BeanDebug.wireTcp(ms, map(c.getJSONObject("got")))
+                }
+            }
+        }
+        @Suppress("UNCHECKED_CAST") fun events() = BeanDebug.wireKept()["events"] as List<Map<String, Any?>>
+        try {
+            BeanDebug.reset()
+            play()
+            assertEquals("off: nothing kept", 0, events().size)
+            BeanDebug.set(mapOf("wire_log" to true))
+            play()
+            assertEquals("the same events as iOS's", canon(w.getJSONArray("events")), canon(events()))
+            assertEquals("android", BeanDebug.wireKept()["platform"])
+            repeat(BeanDebug.WIRE_CAP) { BeanDebug.wireTcp(1000L + it, emptyMap()) }
+            assertEquals(listOf(BeanDebug.WIRE_CAP, 5), listOf(events().size, BeanDebug.wireKept()["dropped"]))
+            BeanDebug.clearWire()
+            assertEquals(listOf(0, 0), listOf(events().size, BeanDebug.wireKept()["dropped"]))
+            play()
+            assertEquals(mapOf("keepalive" to true, "read_gap_ms" to 0, "max_kbps" to 0, "frame_log" to false, "wire_log" to true), BeanDebug.socketFlags())
+        } finally { BeanDebug.reset() }
+        assertEquals(listOf(0, false, 0), listOf(events().size, BeanDebug.wireLog, BeanDebug.readGapMs))
+    }
+
     @Test fun debugFrameLog() {
         fun beanFrame(type: Int, id: Int, p: ByteArray): ByteArray {
             val n = p.size + 10
@@ -1767,6 +1817,7 @@ class BeanTest {
             BeanDebug.reset(); BeanDebug.on = true
             BeanDebug.set(flags)
             repeat(BeanDebug.FRAME_CAP + 2) { BeanDebug.frame(it.toLong(), "in", "pong", ByteArray(0)) }  // a read before (frame_log on)
+            BeanDebug.wireTcp(1, emptyMap())  // a read before this one's (wire_log on)
             bean.onTransfer = { file, from, _ ->
                 if (answer != null) answer(bean, file, from) else {
                     bean.header(file, 3000L * Bean.UNIT); bean.units(file, (from until from + 200).toList(), ms = 1)
@@ -1800,15 +1851,16 @@ class BeanTest {
             run(mapOf("reasks" to 1)) { b, file, _ -> b.header(file, 3000L * Bean.UNIT) }.let { (b, a2) ->
                 assertEquals("from 100 again, not 0", listOf(Triple(a2, 100L, false), Triple(a2, 100L, false)), b.transfers)
             }
-            // asked again and the bean says busy (code 4): said so, not as a read that got through. The frames of a read
-            // before it (frame_log on) gone once this one begins: the fake bean has no socket to log any
-            run(mapOf("stall_s" to 2, "reasks" to 1, "frame_log" to true)) { b, file, from ->
+            // asked again and the bean says busy (code 4): said so, not as a read that got through. The frames and the wire
+            // log of a read before it (frame_log, wire_log on) gone once this one begins: the fake bean has no socket to log any
+            run(mapOf("stall_s" to 2, "reasks" to 1, "frame_log" to true, "wire_log" to true)) { b, file, from ->
                 if (from == 100L) { b.header(file, 3000L * Bean.UNIT); b.units(file, (100L until 300L).toList(), ms = 1) } else b.header(file, 0, code = 4)
             }.let { (b, _) ->
                 assertEquals(listOf(100L, 300L), b.transfers.map { it.second })
                 assertTrue("${b.logs}", b.logs.any { it.first == "bean_wifi_reask" && "读到单元 299 为止，不是读完" in it.second })
                 assertEquals("a debug read begun: the frames before it gone", listOf(0, 0),
                     listOf((BeanDebug.framesKept()["frames"] as List<*>).size, BeanDebug.framesKept()["dropped"]))
+                assertEquals("a debug read begun: the wire log emptied", 0, (BeanDebug.wireKept()["events"] as List<*>).size)
             }
         } finally { BeanDebug.on = false; BeanDebug.reset() }
     }

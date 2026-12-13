@@ -181,6 +181,7 @@ enum Recorder {
       return ["stopping": BeanDebug.halt(step: step), "step": step.map { $0 as Any } ?? NSNull()]
     case "flags": return BeanDebug.set(a["flags"] as? [String: Any] ?? [:])
     case "frames": return BeanDebug.framesKept
+    case "wire": return BeanDebug.wireKept
     default: return ["error": "unknown"]
     }
   }

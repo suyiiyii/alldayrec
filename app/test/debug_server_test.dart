@@ -171,7 +171,7 @@ void main() {
     final s = DebugServer(port: 0);
     await s.start();
     final t = s.token.value;
-    for (final b in [{'nope': 1}, {'stall_s': true}, {'stall_s': 0}, {'stall_s': 3601}, {'reopens': -1}, {'reopens': 21}, {'auto_start': 1}, {'keepalive': 'no'}, {'max_kbps': -1}, {'max_kbps': 100001}, {'max_kbps': 1.5}, {'reasks': 21}, {'reconnect_s': -1}, {'reconnect_s': 61}, {'reconnects': 21}, {'frame_log': 1}, {'keep_files': 'yes'}]) {
+    for (final b in [{'nope': 1}, {'stall_s': true}, {'stall_s': 0}, {'stall_s': 3601}, {'reopens': -1}, {'reopens': 21}, {'auto_start': 1}, {'keepalive': 'no'}, {'max_kbps': -1}, {'max_kbps': 100001}, {'max_kbps': 1.5}, {'reasks': 21}, {'reconnect_s': -1}, {'reconnect_s': 61}, {'reconnects': 21}, {'frame_log': 1}, {'keep_files': 'yes'}, {'read_gap_ms': -1}, {'read_gap_ms': 10001}, {'wire_log': 'yes'}]) {
       expect((await call(s, 'POST', '/flags', token: t, body: b)).$1, 400, reason: '$b');
     }
     expect(calls.where((c) => c['action'] == 'flags'), isEmpty);
@@ -179,7 +179,7 @@ void main() {
     final (code, got) = await call(s, 'POST', '/flags', token: t, body: {'stall_s': 2, 'reopens': 0, 'auto_start': false, 'keepalive': true, 'max_kbps': 300, 'reasks': 2});
     expect([code, got], [200, {'stall_s': 2}]);
     calls.clear();
-    final all = {'reconnect_s': 3, 'reconnects': 2, 'frame_log': true, 'keep_files': true};
+    final all = {'reconnect_s': 3, 'reconnects': 2, 'frame_log': true, 'keep_files': true, 'read_gap_ms': 10000, 'wire_log': true};
     expect((await call(s, 'POST', '/flags', token: t, body: all)).$1, 200);
     expect(calls.firstWhere((c) => c['action'] == 'flags')['flags'], all);
     await s.stop();
@@ -198,6 +198,41 @@ void main() {
     expect((await call(s, 'POST', '/flags', token: t, body: {'ecn': 1})).$1, 400);
     expect((await call(s, 'POST', '/flags', token: t, body: {'ecn': false, 'ack_stretch': false})).$1, 200);
     expect(calls.where((c) => c['action'] == 'flags').single['flags'], {'ecn': false, 'ack_stretch': false});
+    await s.stop();
+  });
+
+  test('flags: the TLS, TCP, keep-alive and ping knobs on iOS only, and their ranges', () async {
+    final s = DebugServer(port: 0)..ios = false;
+    await s.start();
+    final t = s.token.value;
+    final good = {'nodelay': true, 'tls_min': '1.2', 'tls_max': '1.3', 'tls_ciphers': ['c030', '1301'], 'alpn': 'http/1.1',
+      'udp_keepalive_ms': 100, 'ping_ms': 100, 'pong': 'manual'};
+    for (final MapEntry(:key, :value) in good.entries) {
+      final (code, got) = await call(s, 'POST', '/flags', token: t, body: {key: value});
+      expect([code, (got as Map)['error']], [400, '$key: iOS only'], reason: key);
+    }
+    expect(calls.where((c) => c['action'] == 'flags'), isEmpty);
+    s.ios = true;
+    for (final b in [{'nodelay': 1}, {'tls_min': '1.4'}, {'tls_min': '1.1'}, {'tls_max': 1.2}, {'tls_ciphers': 'c030'}, {'tls_ciphers': ['C030']},
+        {'tls_ciphers': ['c03']}, {'tls_ciphers': List.filled(33, 'c030')}, {'alpn': 'h2'}, {'udp_keepalive_ms': 19},
+        {'udp_keepalive_ms': 10001}, {'ping_ms': 99}, {'ping_ms': 60001}, {'pong': 'none'}]) {
+      expect((await call(s, 'POST', '/flags', token: t, body: b)).$1, 400, reason: '$b');
+    }
+    expect(calls.where((c) => c['action'] == 'flags'), isEmpty);
+    expect((await call(s, 'POST', '/flags', token: t, body: good)).$1, 200);
+    final off = {'tls_min': 'default', 'tls_ciphers': <String>[], 'alpn': 'default', 'udp_keepalive_ms': 0, 'ping_ms': 0, 'pong': 'auto'};
+    expect((await call(s, 'POST', '/flags', token: t, body: off)).$1, 200, reason: 'back to the defaults');
+    expect(calls.where((c) => c['action'] == 'flags').map((c) => c['flags']), [good, off]);
+    await s.stop();
+  });
+
+  test('wire: what the native side kept', () async {
+    final s = DebugServer(port: 0);
+    await s.start();
+    final kept = {'platform': 'ios', 'events': [{'t': 'frame', 'ms': 5, 'dir': 'in', 'op': 'binary', 'fin': null, 'masked': null, 'len': 2, 'head': '09ff'}], 'dropped': 0};
+    answer = (a) => a['action'] == 'wire' ? kept : null;
+    final (code, got) = await call(s, 'GET', '/bean/wire', token: s.token.value);
+    expect([code, got], [200, kept]);
     await s.stop();
   });
 
