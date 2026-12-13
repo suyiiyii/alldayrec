@@ -278,7 +278,8 @@ class BeanWifi(private val ssid: String, private val password: String, private v
                         if (!f.fin) continue
                         BeanDebug.frame(mono(), "in", OPS[type] ?: "other", message)
                         bytes += message.size
-                        if (type == 2) inbox.put(message) else unhex(String(message, Charsets.US_ASCII))?.let(inbox::put)
+                        // offer, not put: close() interrupts this thread, and put would throw (inbox unbounded: offer always takes it)
+                        if (type == 2) inbox.offer(message) else unhex(String(message, Charsets.US_ASCII))?.let(inbox::offer)
                         val size = message.size.toLong()
                         message = ByteArray(0); type = 0
                         // max_kbps (SU-722): the socket read later, so its buffer fills and TCP slows the bean down
@@ -289,7 +290,7 @@ class BeanWifi(private val ssid: String, private val password: String, private v
         } catch (_: Throwable) {  // an Error too: on this thread it would end the app
         } finally {
             try { s.close() } catch (_: Exception) {}
-            if (s !== retired) inbox.put(GONE)  // not the one reconnect() let go
+            if (s !== retired) inbox.offer(GONE)  // not the one reconnect() let go; offer: interrupted by close(), put throws and ends the app
         }
     }
 
@@ -309,7 +310,7 @@ class BeanWifi(private val ssid: String, private val password: String, private v
     /** The next message, null after `ms` without one; throws once the socket is gone. */
     fun receive(ms: Long): ByteArray? {
         val m = inbox.poll(ms, TimeUnit.MILLISECONDS) ?: return null
-        if (m === GONE) { inbox.put(GONE); throw IOException("Wi-Fi socket closed") }
+        if (m === GONE) { inbox.offer(GONE); throw IOException("Wi-Fi socket closed") }
         return m
     }
 
