@@ -5,6 +5,7 @@
 //   cd app/ios && swiftc -o /tmp/beancheck Runner/Bean.swift Runner/Store.swift "$PWD/BeanCheck/main.swift" && /tmp/beancheck
 import CryptoKit
 import Foundation
+import Network
 
 func check<T: Equatable>(_ got: T, _ want: T, _ what: String = "", line: Int = #line) {
   if got != want { print("FAIL line \(line) \(what): got \(got), want \(want)"); exit(1) }
@@ -1101,6 +1102,23 @@ do {
   check(bean.logs.last { $0.0 == "bean_delete" }?.1.hasPrefix("豆子上的文件 \(b) 删了"), true)
   BeanDebug.reset()
   check(BeanDebug.keepFiles, false)
+}
+
+/// keep_files on and the interface closed (reset()) while it is (SU-732's gap): off, and the next prune() deletes.
+do {
+  let dir = tmp(), state = dir.appendingPathComponent("state.json"), chunks = dir.appendingPathComponent("chunks")
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000
+  try "{\"\(a)\":{\"a\":\(a * 1000),\"t\":3000,\"h\":[[0,3000]]}}".write(to: state, atomically: true, encoding: .utf8)
+  bean.list(a, 60_000)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: chunks, io: bean)
+  bean.confirmed = { sync.deletable }
+  _ = BeanDebug.set(["keep_files": true])
+  BeanDebug.reset()
+  check(BeanDebug.keepFiles, false, "the reset: keep_files off")
+  bean.script = Array(repeating: {}, count: 10)
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(bean.deleted, [a], "and the next prune() deletes")
 }
 
 /// A closed file the bean gives no unit of (its header, then none in 30 s; or code 4 on and on: 20 a read, then a new
@@ -2911,7 +2929,12 @@ do {
   _ = BeanDebug.set(["max_kbps": 0])
   check(BeanDebug.hold(307_200, 0), 0, "the knob off: no more wait, asked a piece (holdPiece) at a time")
   check(BeanDebug.holdPiece, 200)
+  _ = BeanDebug.set(["read_gap_ms": 50])
+  check([BeanDebug.hold(4096, 0), BeanDebug.hold(4096, 20), BeanDebug.hold(4096, 80)], [50, 30, 0], "read_gap_ms: from the read before")
   _ = BeanDebug.set(["max_kbps": 300])
+  check(BeanDebug.hold(307_200, 0), 1000, "with max_kbps: the longer of the two")
+  check(BeanDebug.hold(1024, 0), 50)
+  _ = BeanDebug.set(["read_gap_ms": 0])
   let dir = tmp()
   let bean = FakeBean(t0)
   let a = (t0 - 600_000) / 1000
@@ -2929,6 +2952,125 @@ do {
   check([stall["seq"] as? Int64, Int64(stall["units"] as? Int ?? -1)], [699, 600], "each answer's units taken")
   BeanDebug.reset()
   check([BeanDebug.flags["max_kbps"] as? Int, BeanDebug.flags["reasks"] as? Int], [0, 0])
+}
+
+/// The wire log (SU-722): fixtures/wire-log.json's calls give its events, as on Android; nothing while off, the oldest
+/// gone once there are wireCap, nothing after the reset.
+do {
+  let w = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL.deletingLastPathComponent().appendingPathComponent("wire-log.json"))) as! [String: Any]
+  func json(_ o: Any) -> String { String(decoding: try! JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]), as: UTF8.self) }
+  func events() -> [[String: Any]] { BeanDebug.wireKept["events"] as! [[String: Any]] }
+  func play() {
+    for c in w["calls"] as! [[String: Any]] {
+      let ms = (c["ms"] as! NSNumber).int64Value
+      switch c["t"] as! String {
+      case "frame": BeanDebug.wireFrame(ms, c["dir"] as! String, c["op"] as! String, fin: c["fin"] as? Bool, masked: c["masked"] as? Bool, (c["data"] as? String).map(hex))
+      case "tls": BeanDebug.wireTls(ms, c["got"] as! [String: Any])
+      default: BeanDebug.wireTcp(ms, c["got"] as! [String: Any])
+      }
+    }
+  }
+  BeanDebug.reset()
+  play()
+  check(events().count, 0, "off: nothing kept")
+  _ = BeanDebug.set(["wire_log": true])
+  play()
+  check(json(events()), json(w["events"]!), "the same events as Android's")
+  check(BeanDebug.wireKept["platform"] as? String, "ios")
+  for i in 0..<BeanDebug.wireCap { BeanDebug.wireTcp(Int64(1000 + i), [:]) }
+  check([events().count, BeanDebug.wireKept["dropped"] as? Int ?? -1], [BeanDebug.wireCap - BeanDebug.wireDrop + 5, BeanDebug.wireDrop],
+        "full: the oldest wireDrop gone at once")
+  check(events().first?["ms"] as? Int64, Int64(1000 + BeanDebug.wireDrop - 5))
+  _ = BeanDebug.set(["wire_log": true])
+  check(events().count > 0, true, "on already: kept")
+  _ = BeanDebug.set(["wire_log": false]); _ = BeanDebug.set(["wire_log": true])
+  check([events().count, BeanDebug.wireKept["dropped"] as? Int ?? -1], [0, 0], "turned on: emptied, as frame_log")
+  play()
+  BeanDebug.clearWire()
+  check([events().count, BeanDebug.wireKept["dropped"] as? Int ?? -1], [0, 0])
+  play()
+  BeanDebug.reset()
+  check([events().count, BeanDebug.wireLog ? 1 : 0], [0, 0])
+}
+
+/// udp_keepalive_ms's sender (SU-722): every so many ms, each send counted; to a port nobody listens on (ICMP port
+/// unreachable, as the bean answers) it goes on sending, none failed, as Android's unconnected DatagramSocket; 0 or
+/// stop() ends it.
+do {
+  func udp() -> (Int32, UInt16) {
+    let s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    var a = sockaddr_in(); a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); a.sin_family = sa_family_t(AF_INET); a.sin_addr.s_addr = inet_addr("127.0.0.1")
+    var n = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, n); return getsockname(s, $0, &n) } }
+    return (s, UInt16(bigEndian: a.sin_port))
+  }
+  let q = DispatchQueue(label: "keep")
+  let (rx, port) = udp()
+  var tv = timeval(tv_sec: 0, tv_usec: 300_000)
+  setsockopt(rx, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+  @Shared var every = 20
+  let k = UdpKeep(host: "127.0.0.1", port: port, ifname: nil, q: q)!
+  k.start { every }
+  var got = 0, last = [UInt8]()
+  for _ in 0..<5 { var b = [UInt8](repeating: 0, count: 64); let n = recv(rx, &b, 64, 0); if n > 0 { got += 1; last = Array(b[0..<n]) } }
+  check(got, 5, "every 20 ms")
+  check(last, UdpKeep.hello, "Android's payload")
+  every = 0
+  Thread.sleep(forTimeInterval: 0.1)
+  check([k.on ? 1 : 0, k.failed], [0, 0], "0: ended")
+  close(rx)
+  let (gone, deaf) = udp(); close(gone)  // nobody on that port: each send answered ICMP port unreachable
+  every = 20
+  let d = UdpKeep(host: "127.0.0.1", port: deaf, ifname: nil, q: q)!
+  d.start { every }
+  let until = Date().addingTimeInterval(3)  // not by time: a slow CI machine sends fewer; a connected socket has some fail (ECONNREFUSED)
+  while d.sent + d.failed < 5 && Date() < until { Thread.sleep(forTimeInterval: 0.02) }
+  d.stop()
+  Thread.sleep(forTimeInterval: 0.05)
+  check(d.sent >= 5 && d.failed == 0 && !d.on, true, "to a port nobody listens on: sent \(d.sent), failed \(d.failed) (errno \(d.lastError))")
+  let f = UdpKeep(host: "255.255.255.255", port: 9, ifname: nil, q: q)!  // broadcast: refused (EACCES, or no route on CI)
+  f.start { 20 }
+  Thread.sleep(forTimeInterval: 0.15)
+  f.stop()
+  Thread.sleep(forTimeInterval: 0.05)
+  check([f.sent, f.failed >= 3 ? 1 : 0, f.lastError != 0 ? 1 : 0], [0, 1, 1], "a send refused: counted as failed (errno \(f.lastError)), and it goes on")
+  check(UdpKeep(host: "nope", port: 1, ifname: nil, q: q) == nil, true, "no such address: none")
+  check(UdpKeep(host: "127.0.0.1", port: 1, ifname: "no-such-if0", q: q) == nil, true, "no such interface: none")
+}
+
+/// The socket's knobs (SU-722): all as by default, the parameters as ever (Network.framework's TCP, pings answered by
+/// it, said nothing of in the log's text); each set, the parameters say it; the reset puts them back.
+do {
+  BeanDebug.reset()
+  func params() -> (tcp: NWProtocolTCP.Options, ws: NWProtocolWebSocket.Options) {
+    let p = Bean.wifiParameters(NWProtocolTLS.Options())
+    check(p.defaultProtocolStack.applicationProtocols.first is NWProtocolWebSocket.Options, true, "the WebSocket over the TLS")
+    return (p.defaultProtocolStack.transportProtocol as! NWProtocolTCP.Options, Bean.wifiWebSocket())
+  }
+  var p = params()
+  check([p.tcp.noDelay, p.tcp.disableECN, p.tcp.disableAckStretching, p.ws.autoReplyPing], [false, false, false, true], "by default: as ever")
+  check(p.ws.maximumMessageSize, 4 << 20)
+  check(BeanDebug.socketSaid, "")
+  check(BeanDebug.tlsVersion("default") == nil && BeanDebug.tlsSuites().isEmpty, true, "iOS's own TLS")
+  _ = BeanDebug.set(["nodelay": true, "pong": "manual", "ecn": false, "tls_min": "1.2", "tls_max": "1.3", "tls_ciphers": ["C030", "1301"],
+                     "alpn": "http/1.1", "udp_keepalive_ms": 100, "ping_ms": 1000, "wire_log": true])
+  p = params()
+  check([p.tcp.noDelay, p.tcp.disableECN, p.tcp.disableAckStretching, p.ws.autoReplyPing], [true, true, false, false], "set: nodelay, no ECN, pongs by hand")
+  check([BeanDebug.tlsVersion(BeanDebug.tlsMin), BeanDebug.tlsVersion(BeanDebug.tlsMax)], [.TLSv12, .TLSv13])
+  check(BeanDebug.tlsSuites().map(\.rawValue), [0xC030, 0x1301], "the suites as given, in order")
+  check([BeanDebug.tlsName(.TLSv12), BeanDebug.tlsName(.TLSv13)], ["1.2", "1.3"])
+  check(BeanDebug.socketSaid, "；调试接口：alpn=http/1.1 ecn=false nodelay=true ping_ms=1000 pong=manual tls_ciphers=[\"c030\", \"1301\"] tls_max=1.3 tls_min=1.2 udp_keepalive_ms=100 wire_log=true")
+  check(BeanDebug.socketFlags.count, 14, "each knob a socket reads, in bean_wifi_socket")
+  BeanDebug.reset()
+  p = params()
+  check([p.tcp.noDelay, p.tcp.disableECN, p.ws.autoReplyPing], [false, false, true], "the reset: as ever")
+  _ = BeanDebug.set(["nodelay": true])
+  check(params().tcp.noDelay, true, "nodelay alone")
+  BeanDebug.reset()
+  check(json(BeanDebug.flags.filter { ["nodelay", "tls_min", "tls_max", "tls_ciphers", "alpn", "udp_keepalive_ms", "ping_ms", "pong", "read_gap_ms", "wire_log"].contains($0.key) }),
+        json(["nodelay": false, "tls_min": "default", "tls_max": "default", "tls_ciphers": [String](), "alpn": "default", "udp_keepalive_ms": 0,
+              "ping_ms": 0, "pong": "auto", "read_gap_ms": 0, "wire_log": false] as [String: Any]))
+  func json(_ o: Any) -> String { String(decoding: try! JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]), as: UTF8.self) }
 }
 
 /// The frame log (SU-722): nothing while off; on, each message's bean frames (the first's command, the first and last
@@ -3029,8 +3171,9 @@ do {
     bean.list(a, 60_000)
     let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
     BeanDebug.reset()
-    _ = BeanDebug.set(["stall_s": 2, "reasks": 1, "frame_log": true])
+    _ = BeanDebug.set(["stall_s": 2, "reasks": 1, "frame_log": true, "wire_log": true])
     for i in 0..<(BeanDebug.frameCap + 2) { BeanDebug.frame(Int64(i), "in", "pong", []) }  // a read before this one's
+    BeanDebug.wireTcp(1, [:])
     bean.onTransfer = { file, from, _ in
       if from == 100 { bean.header(file, 3000 * Int64(Bean.unit)); bean.units(file, Array(100..<300), ms: 1) } else { bean.header(file, 0, code: 4) }
     }
@@ -3041,6 +3184,7 @@ do {
           "a debug read begun: the frames before it gone (the fake bean has no socket to log any)")
     check(bean.transfers.map { $0[1] }, [100, 300])
     check(bean.logs.contains { $0.0 == "bean_wifi_reask" && $0.1.contains("读到单元 299 为止，不是读完") }, true, "\(bean.logs.filter { $0.0.hasPrefix("bean_wifi") || $0.0 == "bean_xfer" })")
+    check((BeanDebug.wireKept["events"] as! [Any]).count, 0, "a debug read begun: the wire log emptied (the fake bean has no socket to log any)")
   }
   BeanDebug.reset()
 }
