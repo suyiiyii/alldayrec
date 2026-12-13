@@ -226,6 +226,8 @@ final class FakeBean: BeanIo {
   func report(_ hw: [String: Any]) { reports.append(hw) }
   func phoneState() -> [String: Any] { ["foreground": false, "locked": true, "net": ["wifi"]] }
   var heatNow: [String: Any] = [:]  // BeanIo.heat()'s
+  var slept: Int64 = 0  // what bootNow() has more than monotonicNow(): the phone's sleep
+  func bootNow() -> Int64 { t + slept }
   func heat() -> [String: Any] { heatNow }
   func notifications() -> [String: Any] { ["ble_notes_s": 33.0] }
   func hold(_ at: Int64?) { holds.append(at); heldAt = at }
@@ -820,6 +822,7 @@ do {
   tl.closed(10_000, 10_000); tl.opened(12_000, 12_000)
   check([tl.gapMs == 2000, tl.unclosed], [true, false], "closed again: a gap")
   bean.heatNow = ["thermal": "fair", "low_power": false]
+  bean.slept = 1_000_000  // monotonicNow() would not do: the gap counts the phone's sleep
   var atJoin: [[String: Any]] = []
   bean.onJoin = { atJoin.append(Bean.Timeline.atJoin) }
   bean.onTransfer = { file, from, _ in
@@ -848,7 +851,7 @@ do {
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(sync.timeline.fields(bean.t, [:])["ble_sessions"] as? Int, 2)
   check(sync.timeline.fields(bean.t, [:])["hotspot_closed_at"] as? Int64, closed1, "closed already: kept")
-  bean.t += 120_000
+  bean.t += 120_000; bean.slept += 600_000  // two minutes, ten more asleep
   bean.list((bean.t - 300_000) / 1000, 60_000); bean.wifiAsk = true
   bean.joinFails = [Bean.Fail("join: not on the hotspot after 4 tries", note: "beanWifiNoJoin")]
   bean.script = Array(repeating: {}, count: 40)
@@ -857,8 +860,8 @@ do {
   _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(atJoin.count, 2)
   let gap = atJoin[1]["hotspot_gap_ms"] as! Int64, opened2 = atJoin[1]["hotspot_opened_at"] as! Int64
-  check(gap, opened2 - closed1, "this open after the close before")
-  check(gap >= 120_000 && opened2 >= s2, true)
+  check(gap, opened2 - closed1 + 600_000, "this open after the close before, its sleep too")
+  check(opened2 >= s2, true)
   check([atJoin[1]["ble_sessions"] as? Int, atJoin[1]["hotspot_opens"] as? Int], [3, 2])
   check(atJoin[1]["last_read"] as? String, "all", "at the join: the round before's")
   check(atJoin[1]["hotspot_closed_at"] as? Int64, closed1)
