@@ -324,6 +324,36 @@ class BeanWifiTest {
         done.countDown(); w.close(); bean.join(5000)
     }
 
+    /** SU-748: close() interrupts the reader while it is blocked on the socket (a socket read ignores interrupts, so the
+     *  flag stays set). The messages after that and the end still reach the inbox, and nothing goes uncaught on the
+     *  reader's thread. With inbox.put the reader threw InterruptedException, which ended the app. */
+    @Test fun interruptedReaderStillEnds() {
+        val answer = byteArrayOf(0x09, 0xFF.toByte()) + ByteArray(12) { it.toByte() }
+        val go = CountDownLatch(1)
+        val bean = thread {
+            serve(server) { _, o ->
+                go.await(5, TimeUnit.SECONDS)
+                o.write(BeanWifi.frame(0x2, answer, null))  // binary
+                o.write(BeanWifi.frame(0x1, Bean.hex(answer).toByteArray(), null))  // a frame as hex text
+            }  // then closed: the reader sees the end
+        }
+        val before = Thread.getAllStackTraces().keys
+        val w = wifi(Net(true, server.localPort))
+        w.open(endpoint)
+        val reader = (Thread.getAllStackTraces().keys - before).single { it.name == "bean-wifi-ws" }
+        var uncaught: Throwable? = null
+        reader.setUncaughtExceptionHandler { _, e -> uncaught = e }
+        reader.interrupt()
+        go.countDown()
+        assertArrayEquals("binary after the interrupt", answer, w.receive(5000))
+        assertArrayEquals("hex text after the interrupt", answer, w.receive(5000))
+        assertThrows("the end reached the inbox", IOException::class.java) { w.receive(5000) }
+        assertThrows("and stays there", IOException::class.java) { w.receive(100) }
+        reader.join(5000)
+        assertNull("nothing uncaught on the reader", uncaught)
+        w.close(); bean.join(5000)
+    }
+
     /** A write stuck on a bean that reads nothing (small buffers: stuck at once), pinged once it is or not: the reader
      *  still ends readMs on (the pong not on its thread), closing the socket, and the stuck write ends with it. */
     @Test fun stuckWriteEndsWithTheReader() {
