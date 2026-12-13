@@ -896,6 +896,17 @@ final class BeanSync {
     var nonce = [UInt8](repeating: 0, count: 16)
     var first: Int64 = -1, last: Int64 = -1
     var units = 0, dupes = 0
+    var again = 0  // units the bean sent again in this transfer (seq ≤ the highest before: 12-13 one frame ~1750 times)
+    /// The holes its jumps left (`lost` counts them all, for complete()'s try): a unit that comes late into one is
+    /// `filled`, not again; what is lacking at the end, for the logs, is lost − filled.
+    var holes: [(Int64, Int64)] = [], filled: Int64 = 0
+    func fill(_ seq: Int64) -> Bool {
+      guard let i = holes.firstIndex(where: { seq >= $0.0 && seq < $0.1 }) else { return false }
+      let (a, b) = holes.remove(at: i)
+      if seq + 1 < b { holes.insert((seq + 1, b), at: i) }
+      if a < seq { holes.insert((a, seq), at: i) }
+      return true
+    }
     var lost: Int64 = 0, at: Int64 = 0
     var asked = 1  // over Wi-Fi: how often its 1A/07 went (the bean may ignore the first on a fresh socket, ws/soundcore)
     var seen: Int64 = 0  // when its last unit came
@@ -1010,6 +1021,11 @@ final class BeanSync {
   private var wifiOpen = false { didSet { keep() } }  // a hotspot was asked for: the next session closes it (1A/02), the app killed too
   private var wifiOffs = 0  // 1A/02s BLE went before the answer of, in a row: given up at BeanSync.tries (wifiOff())
   private var wifiUnits = 0, wifiDupes = 0  // over Wi-Fi: units come, and those the phone had already
+  /// Over Wi-Fi, this round's: units sent again (Xfer.again), new to the phone (neither had nor again), skipped by the
+  /// bean and not sent later (Xfer.lost − filled), and not come by a transfer's end (complete()'s `short`; not counted
+  /// when it ends failed, by BLE going or by the debug interface): bean_wifi_done, /state. Uploading, wifiDupes has the
+  /// units sent again too (they are had by then); it stays as it is, for reopen and tries.
+  private var wifiAgain = 0, wifiNew = 0, wifiLost: Int64 = 0, wifiShort: Int64 = 0
   private var wifiReopens = 0  // hotspots opened anew after a read stopped mid-file or a late join, since the last tap
   private var wifiAway = false  // the tap's fast transfer ended for the app in the background: BLE back starts the bean (wifiOff())
   private var wifiGot = 0, wifiTook: Int64 = 0  // since the last tap, all its hotspots: units over Wi-Fi, ms they took (wifiEnd())
@@ -1324,7 +1340,9 @@ final class BeanSync {
         let f = files[id]!
         return ["file": id, "total": f.total, "have": f.have.map { [$0.0, $0.1] }, "tries": f.tries, "wait": f.wait, "wifi_tries": f.wifiTries]
       },
+      "wifi_read": ["units": wifiUnits, "dupes": wifiDupes, "again": wifiAgain, "new": wifiNew, "lost": wifiLost, "short": wifiShort],
       "xfer": xfer.map { ["file": $0.file, "from": $0.from, "first": $0.first, "last": $0.last, "units": $0.units, "dupes": $0.dupes,
+                          "again": $0.again, "lost": $0.lost - $0.filled, "filled": $0.filled,
                           "live": $0.live, "realtime": $0.realtime, "debug": $0.debug, "upload": $0.keep] as [String: Any] } ?? NSNull(),
       "wifi": overWifi ? io.wifiState() : [:], "wifi_reopens": wifiReopens, "timeline": timeline.fields(io.bootNow(), io.heat())
         .merging(["info_raw": timeline.infoRaw ?? NSNull(), "info_raw_ms": timeline.infoAt ?? NSNull()]) { $1 },
@@ -1418,7 +1436,7 @@ final class BeanSync {
       wifiEnd("back", "fail")
       throw Again(description: "the app in the background: back to BLE")
     }
-    overWifi = true; wifiUnits = 0; wifiDupes = 0
+    overWifi = true; wifiUnits = 0; wifiDupes = 0; wifiAgain = 0; wifiNew = 0; wifiLost = 0; wifiShort = 0
     files.values.forEach { $0.wifiTries = 0 }
     state = ["code": "beanWifi"]
     wifiAt(["step": "join", "try": 1])  // io.wifiJoin says its tries and the socket's
@@ -1447,11 +1465,13 @@ final class BeanSync {
     timeline.closed(io.bootNow(), io.now())
     let ms = max(1, wifiEnded - t1), kb = Int64(wifiUnits) * Int64(Bean.unit) / 1024
     let audio = Int64(wifiUnits) * Bean.frameMs, x = Double(audio) / Double(ms)
-    let fresh = Int64(wifiUnits - wifiDupes) * Bean.frameMs / 1000  // what the backlog went down by (11-11 14:01: 87% had)
+    let fresh = Int64(wifiNew) * Bean.frameMs / 1000  // what the backlog went down by (11-11 14:01: 87% had)
     let q = queued().count  // what is still to go up: the bean gives faster than the phone uploads (11-08: 200× vs 40×)
-    log("bean_wifi_done", "Wi-Fi 快传结束（\(why)）：\(wifiUnits) 个单元（\(audio / 1000) s 音频，手机没有的 \(fresh) s，已有的 \(wifiDupes) 个），\(kb) KB，用时 \(ms / 1000) s，" +
+    log("bean_wifi_done", "Wi-Fi 快传结束（\(why)）：\(wifiUnits) 个单元（\(audio / 1000) s 音频，手机没有的 \(fresh) s，已有的 \(wifiDupes) 个，" +
+        "豆子重发的 \(wifiAgain) 个，跳过没补的 \(wifiLost) 个，没来的 \(wifiShort) 个），\(kb) KB，用时 \(ms / 1000) s，" +
         String(format: "%.0f KB/s，%.1f 倍实时", Double(kb) * 1000 / Double(ms), x) + "；上传队列还有 \(q) 块", wifiUnits == 0 ? "warn" : nil,
-        ["why": why, "units": wifiUnits, "dupes": wifiDupes, "new_s": fresh, "kb": kb, "ms": ms, "kbps": Double(kb) * 1000 / Double(ms), "x": x, "queued": q])
+        // uploading, dupes has the units sent again too; lost: skipped and not sent later; short: complete()'s only
+        ["why": why, "units": wifiUnits, "dupes": wifiDupes, "again": wifiAgain, "new": wifiNew, "lost": wifiLost, "short": wifiShort, "new_s": fresh, "kb": kb, "ms": ms, "kbps": Double(kb) * 1000 / Double(ms), "x": x, "queued": q])
     if wifiUnits > 0 { wifiGot += wifiUnits; wifiTook += ms }
     timeline.ended(wifiUnits == 0 ? "fail" : why == "都取到了" ? "all" : "part", why)
     // a new hotspot next (wifiLoop()): not over yet, the page goes on (the next session's wifiOff() leaves it)
@@ -1554,7 +1574,7 @@ final class BeanSync {
         if reopen { wifiReopens += 1; wifiNext = true }
         log("bean_wifi_stall", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后 \(waited) s 没收到单元，" +
             (reopen ? "关掉热点，新开一个再要（第 \(wifiReopens) 次）" : "结束快传"), "warn",
-            ["file": x.file, "seq": x.last, "units": x.units, "new": wifiUnits - wifiDupes, "reopen": reopen, "reopens": wifiReopens]
+            ["file": x.file, "seq": x.last, "units": x.units, "new": wifiNew, "reopen": reopen, "reopens": wifiReopens]
               .merging(io.wifiState()) { $1 })
         return "\(waited) s 没收到单元"
       }
@@ -2215,6 +2235,8 @@ final class BeanSync {
     let f = files[x.file]!
     if x.last >= 0 && s.seq > x.last + 1 {  // units the bean did not send: the file has a hole, asked for again later
       x.lost += s.seq - x.last - 1
+      x.holes.append((x.last + 1, s.seq))
+      if overWifi { wifiLost += s.seq - x.last - 1 }
       log("bean_gap", "文件 \(x.file) 缺单元 \(x.last + 1)..\(s.seq - 1)（\((s.seq - x.last - 1) * Bean.frameMs) ms）", "warn",
           ["file": x.file, "from": x.last + 1, "to": s.seq])
     }
@@ -2231,8 +2253,13 @@ final class BeanSync {
       log("bean_xfer", "实时文件 \(x.file) 豆子从单元 \(x.last) 退回到 \(s.seq) 重发：这次传输之后的单元不再用来对钟", "warn",
           ["file": x.file, "from": x.last, "to": s.seq])
     }
+    let back = x.last >= 0 && s.seq <= x.last
+    let filled = back && x.fill(s.seq)  // into a hole it skipped: sent late, not again
+    let again = back && !filled
+    if filled { x.filled += 1; if overWifi { wifiLost -= 1 } }
     x.units += 1; x.last = max(x.last, s.seq); x.seen = now; linkUnits += 1
     if overWifi { wifiUnits += 1 }
+    if again { x.again += 1; if overWifi { wifiAgain += 1 } }
     if x.live {
       liveSeen = now; liveStalled = false; busy = 0
       // the link can slow to a fraction of real time and stay up (iOS in the background, 10-28): how far behind, once
@@ -2255,8 +2282,9 @@ final class BeanSync {
     if mark && !marked && !dupe { log("mark", "双击标记", fields: ["file": x.file, "seq": s.seq], at: f.at(s.seq)) }
     marked = mark  // also on units had already: a mark that goes on past them is not a new one
     if x.until >= 1 && x.until <= s.seq + 1 { x.cut = true }
-    if !x.keep { return }
-    if dupe { x.dupes += 1; if overWifi { wifiDupes += 1 }; return }
+    // counted kept or not: a debug read with no upload (12-13 N5) said 0 of ~42,000 sent again
+    if dupe { x.dupes += 1; if overWifi { wifiDupes += 1 } } else if !again && overWifi { wifiNew += 1 }
+    if !x.keep || dupe { return }
     let n = Int64(run.count)  // a piece is dated by one anchor
     if !run.isEmpty && (runFile != x.file || s.seq != runFrom + n || f.at(s.seq) != f.at(runFrom) + n * Bean.frameMs) { flush() }
     if run.isEmpty { runFile = x.file; runFrom = s.seq; if x.live { step(x, f, s.seq) } }
@@ -2328,10 +2356,18 @@ final class BeanSync {
     xfer = nil
     quietUntil = io.now() + BeanSync.paceMs
     let f = files[x.file]
+    // what of it never came, to where it was to end (the debug read's `to`, rest()'s cut, else the file's end): nil unknown
+    let end = x.until >= 1 ? x.until : f?.total ?? -1
+    let short: Int64? = x.cut ? 0 : end > 0 ? max(0, end - max(x.last + 1, x.from)) : nil
+    if overWifi, let short { wifiShort += short }
     log("bean_xfer", "\(x.live ? "实时" : "补传")文件 \(x.file) \(x.cut ? "缺的取到了" : "传完（结果 \(result)）")：\(x.units) 个单元，seq \(x.first)..\(x.last)，" +
-        "重复 \(x.dupes)，缺 \(x.lost)，用时 \((io.now() - x.at) / 1000) s" +
-        (x.cut ? "；单元 \(x.until) 起的一段手机已有，断开连接让豆子停下，缺的再从各自的位置要" : "") + why, result == 0 && x.lost == 0 ? nil : "warn",
-        ["file": x.file, "units": x.units, "first": x.first, "last": x.last, "dupes": x.dupes, "lost": x.lost, "result": result, "cut": x.cut])
+        "重复 \(x.dupes)，豆子重发 \(x.again)，缺 \(x.lost - x.filled)" + (x.filled > 0 ? "（跳过后补回 \(x.filled)）" : "") +
+        (short.map { "，没来 \($0)" } ?? "") + "，用时 \((io.now() - x.at) / 1000) s" +
+        (x.cut ? "；单元 \(x.until) 起的一段手机已有，断开连接让豆子停下，缺的再从各自的位置要" : "") + why,
+        result == 0 && x.lost == 0 && x.again == 0 ? nil : "warn",
+        // lost: skipped and not sent later; filled: skipped, sent later. Uploading, dupes has the units sent again too
+        ["file": x.file, "units": x.units, "first": x.first, "last": x.last, "dupes": x.dupes, "again": x.again, "lost": x.lost - x.filled, "filled": x.filled,
+         "short": short ?? NSNull(), "result": result, "cut": x.cut])
     if x.live {
       listing.open = 0; needList = true; askedAt = 0  // recording on? the info says
       if x.units == 0 { liveAgain = io.now() + 30_000 }
