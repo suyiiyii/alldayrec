@@ -9,7 +9,7 @@ import re
 
 import numpy as np
 
-from alldayrec import db
+from alldayrec import core, db
 from alldayrec.conversations import GAP_S, IGNORE, MAX_S, split
 from alldayrec.diarist import TH
 from alldayrec.tenant import T
@@ -22,22 +22,30 @@ def unit(e):
     return e / max(float(np.linalg.norm(e)), 1e-12)
 
 
-def label_map(labels, vectors: dict, target: dict, used: set) -> dict:
+def label_map(labels, vectors: dict, target: dict, used: set, *, tracked=()) -> dict:
     """Diarist's cosine distance and threshold; reserve every occupied label before assigning new ones."""
     out = {}
-    for label in sorted(set(labels)):
+    # Only new late rows carry track provenance. In particular, merging existing
+    # conversations or undoing a split must not reinterpret historical labels.
+    labels = set(labels)
+    protected = labels.intersection(tracked) if tracked and core.diarizer() is not None else set()
+    claimed = {l for l in protected if not ANON.fullmatch(l)}
+    # A new alias created to keep tracks apart must not become a candidate for an old label.
+    for label in sorted(labels, key=lambda k: (k in protected, k)):
         if not ANON.fullmatch(label):
             out[label] = label
             continue
         e = vectors.get(label)
         score, near = max(((float(unit(e) @ unit(v)), k) for k, v in target.items() if v is not None),
                           default=(-1.0, None)) if e is not None else (-1.0, None)
-        if near is not None and score > 1 - TH:
+        if near is not None and score > 1 - TH and (label not in protected or near not in claimed):
             out[label] = near
         else:
             n = max([int(x[1:]) for x in used if ANON.fullmatch(x)] or [0]) + 1
             out[label] = f"S{n}"
             used.add(out[label])
+        if label in protected:
+            claimed.add(out[label])
         if e is not None:
             target.setdefault(out[label], e)
     return out
@@ -330,7 +338,8 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                     # merge() does reference migration; rows have already been remapped simultaneously.
                     merge(t, early, c, lm)
                     removed.append(c["id"])
-                lm = label_map({r.get("speaker", "S?") for r in rs}, vectors, target, used)
+                tracked = {r["speaker"] for r in rs if r.get("_tracked")}
+                lm = label_map({r.get("speaker", "S?") for r in rs}, vectors, target, used, tracked=tracked)
                 for r in rs:
                     r["speaker"] = lm.get(r.get("speaker"), r.get("speaker"))
                     t.execute("UPDATE sentences SET speaker = ? WHERE id = ? AND source = ?", (r["speaker"], r["id"], device))

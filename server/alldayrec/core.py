@@ -1,6 +1,8 @@
 """What the server's modules share: the process's tenants and state, and the current tenant's conversations as the
 pages, the summaries and the speakers read them. A name a test replaces (TENANTS) is read as core.TENANTS."""
 import datetime as dt
+import logging
+import os
 import time
 from pathlib import Path
 
@@ -13,8 +15,33 @@ TENANTS: list[tenant.Tenant] = []  # every tenant of this process (tenant.load a
                                    # firmware, the APK and the StepFun balance, shared by all
 
 
-state = {"commit": "", "embed": None, "music": None, "turns": None}  # the process's: what runs, the voiceprint model
-# every tenant uses, music.heard (None: MUSIC_DETECT=0) and transcript.turns (None: SPLIT_TURNS=0)
+state = {"commit": "", "embed": None, "music": None, "turns": None, "diarize": None}  # the process's: what runs, the voiceprint model
+# every tenant uses, music.heard, transcript.turns and optionally Nemotron for word-timed finals.
+
+
+def _diar_tenants():
+    ids = os.environ.get("DIAR_TENANTS")
+    return {k.strip() for k in ids.split(",") if k.strip()} if ids else None
+
+
+def diarizer():
+    """The optional final-layer engine, restricted to the configured tenants."""
+    engine = state["diarize"]
+    if engine is not None and (ids := _diar_tenants()) is not None and T().id not in ids:
+        return None
+    return engine
+
+
+def log_diarization():
+    """Report the same selection that gates live and late pieces, after loading tenants."""
+    log = logging.getLogger("live")
+    known = {t.id for t in TENANTS}
+    ids = _diar_tenants()
+    if ids is not None and (unknown := ids - known):
+        log.warning("DIAR_TENANTS: unknown tenant IDs: %s", ", ".join(sorted(unknown)))
+    if state["diarize"] is not None:
+        enabled = known if ids is None else known & ids
+        log.info("Nemotron diarization enabled for tenants: %s", ", ".join(sorted(enabled)) or "(none)")
 
 
 NO_CACHE = {"Cache-Control": "no-cache"}  # pages change with deploys; revalidate by etag instead of heuristic caching

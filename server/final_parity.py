@@ -120,6 +120,8 @@ def run(snap: Path, out: Path, cache_path: Path | None, latency: bool):
     core.state["embed"] = load_embedder()
     core.state["music"] = music.heard if music.ON else None
     core.state["turns"] = transcript.turns if transcript.SPLIT_TURNS else None
+    from alldayrec import nemotron
+    core.state["diarize"] = nemotron.load(transcript.segment)
 
     t0, c0, peak = time.monotonic(), sum(os.times()[:2]), [0.0]
 
