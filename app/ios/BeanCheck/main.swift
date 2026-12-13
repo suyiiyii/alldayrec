@@ -286,6 +286,14 @@ final class FakeBean: BeanIo {
   /// A frame from the bean (status 1: done), in notifications of up to 200 B.
   /// Bytes as they are, a frame's start without its rest: a socket that stopped mid-frame.
   func raw(_ b: [UInt8]) { out.append((b, 0)) }
+  /// What `send` queues, in one read (a message of several frames: BeanSync parses all of them at once), as late
+  func together(_ send: () -> Void) {
+    let n = out.count
+    send()
+    let m = out[n...]
+    out.removeSubrange(n...)
+    out.append((m.flatMap { $0.0 }, m.reduce(0) { $0 + $1.1 }))
+  }
   func push(_ cmd: Int, _ payload: [UInt8], wait: Int64 = 0, status: UInt8 = 1) {
     let n = payload.count + 10
     let head: [UInt8] = [0x09, 0xFF, 0, 0, status, UInt8(cmd >> 8), UInt8(cmd & 255), UInt8(n & 255), UInt8(n >> 8)]
@@ -1408,6 +1416,9 @@ do {
   check(bean.transfers, [[a, 0, 0]] + Array(repeating: [a, 2000, 0], count: 3), "nothing asked again on that socket, three new ones")
   check([bean.reconnected, bean.joins.count], [3, 1])
   check(stall["reconnects"] as? Int, 3); check(bean.logs.first { $0.0 == "bean_wifi_stall" }!.1.contains("同热点重连已用 3 次"), true)
+  // the first ask answered; the new sockets' not at all (this bean is silent there): the header did not come
+  check(bean.logs.indices.filter { bean.logs[$0].0 == "bean_wifi_reconnect" }.map { bean.logFields[$0]["head"] as? Bool }, [true, false, false])
+  check(stall["head"] as? Bool, false)
   check(bean.logs.contains { $0.0 == "bean_wifi_resumed" }, false, "none brought a unit")
   bean.script = Array(repeating: {}, count: 60)
   let n = bean.sent.count
@@ -1554,6 +1565,7 @@ do {
   f = bean.logFields[bean.logs.firstIndex { $0.0 == "bean_wifi_reconnect" }!]
   check([f["seq"] as? Int64, f["from"] as? Int64], [-1, 0])
   check((f["waited_ms"] as? Int64).map { (8001...9000).contains($0) }, true, "over 8 s: \(f)")
+  check(f["head"] as? Bool, true, "its header came, no unit")
   check(bean.logFields[bean.logs.firstIndex { $0.0 == "bean_wifi_resumed" }!]["seq"] as? Int64, 0)
 
   // stuck sending one frame again and again (units 1176–1199): no unit new to it for 3 s, a new socket from 1200, though
@@ -1585,7 +1597,58 @@ do {
     check((f["again_since"] as? Int).map { $0 > 0 }, true, "only units sent again since: \(f)")
     check((f["waited_ms"] as? Int64).map { (3001...4000).contains($0) }, true, "3 s after the last new unit: \(f)")
     check(bean.logs.first { $0.0 == "bean_wifi_reconnect" }!.1.contains("只有重发的"), true)
+    check(f["head"] as? Bool, true, "its ask's header came")
     check(bean.logs.contains { $0.0 == "bean_wifi_stall" }, false)
+  }
+
+  // the old socket's last message, taken in with its first frame, has a frame of new units still to take (1200–1202)
+  // when the new socket goes; the new socket's bean sends the stuck frame again first, its next units 4 s on: neither
+  // is the new socket going on (no bean_wifi_resumed, the 8 s kept), so one new socket, from 1200, and all read
+  do {
+    let dir = tmp(), chunks = dir.appendingPathComponent("chunks")
+    let bean = FakeBean(t0)
+    let a = (t0 - 600_000) / 1000
+    bean.list(a, 60_000); bean.wifiAsk = true
+    bean.onTransfer = { file, from, _ in
+      bean.header(file, 3000 * Int64(Bean.unit))
+      if bean.reconnected == 0 {
+        bean.units(file, Array(0..<1200), ms: 1)
+        for _ in 0..<12 { bean.units(file, Array(1176..<1200), ms: 10) }  // 2.9 s
+        bean.together { bean.units(file, [1197, 1198, 1199], wait: 400, ms: 10); bean.units(file, [1200, 1201, 1202], ms: 10) }
+        return
+      }
+      bean.units(file, Array(1176..<1200), ms: 1)
+      bean.units(file, Array(from..<3000), last: 2999, wait: 4000, ms: 1); bean.complete(file)
+    }
+    BeanDebug.reset()
+    bean.script = Array(repeating: {}, count: 60)
+    let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: chunks, io: bean)
+    let again = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+    check(again.description.contains("都取到了"), true, again.description)
+    check([bean.reconnected, bean.joins.count], [1, 1], "one new socket: \(bean.logs.filter { $0.0.hasPrefix("bean_wifi_re") })")
+    check(bean.transfers, [[a, 0, 0], [a, 1200, 0]])
+    let got = queue(chunks).flatMap { packets($0).dropFirst(2) }.map(seqOf)
+    check(got == Array(0..<3000), true, "each unit once: \(got.count)")
+    let r = bean.logFields[bean.logs.firstIndex { $0.0 == "bean_wifi_resumed" }!]
+    check((r["seq"] as? Int64).map { $0 >= 1200 }, true, "a unit new to it, of the new socket: \(r)")
+    check((r["ms"] as? Int64).map { $0 >= 4000 }, true, "4 s on, not the old socket's at once: \(r)")
+    check(bean.logs.filter { $0.0 == "bean_wifi_resumed" }.count, 1)
+  }
+
+  // read to its end, no 1A/0A: no new socket (it would be answered 3, said as a read cut short); the stall as ever
+  do {
+    let dir = tmp()
+    let bean = FakeBean(t0)
+    let a = (t0 - 600_000) / 1000
+    bean.list(a, 60_000); bean.wifiAsk = true
+    bean.onTransfer = { file, from, _ in bean.header(file, 3000 * Int64(Bean.unit)); bean.units(file, Array(from..<3000), last: 2999, ms: 1) }
+    BeanDebug.reset()
+    bean.script = Array(repeating: {}, count: 60)
+    let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+    _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+    check(bean.reconnected, 0, "\(bean.logs.filter { $0.0.hasPrefix("bean_wifi_re") })")
+    check(bean.transfers, [[a, 0, 0]])
+    check(bean.logs.contains { $0.0 == "bean_wifi_reask" }, false)
   }
   (bean, sync, why, got, a) = run(nil, stopAt: 1200)
   check((bean.logFields[bean.logs.firstIndex { $0.0 == "bean_wifi_reconnect" }!]["again_since"] as? Int), 0, "nothing came: none sent again")
@@ -1938,8 +2001,9 @@ do {
 }
 
 /// Over Wi-Fi the bean may let a 1A/07 go unanswered (ws/soundcore: "the first request on a fresh socket is sometimes
-/// ignored"): asked again every 8 s, three times in all; by default (SU-758) each on a new socket on the same hotspot.
-do {
+/// ignored"): asked again every 8 s, three times in all; by default (SU-758) each on a new socket on the same hotspot,
+/// with reconnect_s 0 on the same socket as before.
+for reconnectS in [3, 0] {
   let dir = tmp(), chunks = dir.appendingPathComponent("chunks")
   let bean = FakeBean(t0)
   let a = (t0 - 120_000) / 1000
@@ -1947,17 +2011,24 @@ do {
   bean.onTransfer = { file, from, _ in
     bean.header(file, 3000 * Int64(Bean.unit)); bean.units(file, Array(from..<3000), last: 2999, ms: 1); bean.complete(file)
   }
+  BeanDebug.reset(); _ = BeanDebug.set(["reconnect_s": reconnectS])
   bean.script = Array(repeating: {}, count: 40)
   let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: chunks, io: bean)
   let again = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(again.description.hasPrefix("Wi-Fi transfer over"), true, again.description)
   check(bean.transfers, [[a, 0, 0], [a, 0, 0], [a, 0, 0]], "asked three times")
   check(queue(chunks).flatMap { packets($0).dropFirst(2) }.count, 3000, "all it sent on the third")
+  if reconnectS == 0 {
+    check([bean.logs.filter { $0.1.contains("次再要") }.count, bean.reconnected], [2, 0], "the same socket asked again, answered")
+    continue
+  }
   check([bean.logs.filter { $0.1.contains("次再要") }.count, bean.reconnected], [0, 2])
   // over 8 s from each ask (the fake bean's steps are a second), not reconnect_s's 3: the bean answers 2 s after one
   check(bean.logs.filter { $0.0 == "bean_wifi_reconnect" }.map { $0.1.contains("到单元 -1 后 9 s 没收到单元") && $0.1.contains("从单元 0 再要") }, [true, true])
+  check(bean.logs.indices.filter { bean.logs[$0].0 == "bean_wifi_reconnect" }.map { bean.logFields[$0]["head"] as? Bool }, [false, false], "no header came")
   check(bean.logs.filter { $0.0 == "bean_wifi_resumed" }.count, 1, "the second new socket's units")
 }
+BeanDebug.reset()
 
 /// The bean starts recording during a fast transfer (its button): Wi-Fi ends there, back to BLE for live.
 do {

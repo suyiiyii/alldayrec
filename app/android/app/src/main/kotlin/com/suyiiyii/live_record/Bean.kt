@@ -1147,21 +1147,25 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             // for 8 s at least: the bean answers 2 s after an ask and its first unit came 2.3–4.3 s on (12-14 frame logs)
             val r = BeanDebug.reconnectMs
             val wait = if (x.last < 0 || x.reconnected > 0) maxOf(r, 8000L) else r
-            if (r > 0 && wait < idle && now - x.fresh > wait && wifiReconnected < BeanDebug.reconnects) {
+            // read to its end (no 1A/0A yet): nothing to ask a new socket for (it would answer 3, said as a read cut short)
+            val end = files[x.file]?.let { it.total >= 0 && x.last + 1 >= it.total } ?: false
+            if (r > 0 && !end && wait < idle && now - x.fresh > wait && wifiReconnected < BeanDebug.reconnects) {
                 wifiReconnected++
                 val at = io.monotonicNow(); val from = maxOf(x.last + 1, x.from); val waited = now - x.fresh; val again = x.againSince
+                val head = x.key != null && !x.rekey  // the last ask's header came (the first, or the last new socket's)
                 try {
                     io.wifiReconnect()
                     val ms = io.monotonicNow() - at
-                    x.rekey = true; x.seen = io.now(); x.fresh = x.seen; x.againSince = 0; x.reconnected = x.seen; reader = Bean.Reader()
+                    x.rekey = true; x.seen = io.now(); x.fresh = x.seen; x.againSince = 0; x.reconnected = x.seen
+                    reader = Bean.Reader(); inbox.clear()  // what the old socket sent and was not taken yet: not the new one's
                     if (x.key == null) x.at = x.seen  // unanswered: asked again 8 s after this ask, not the first
                     io.log("bean_wifi_reconnect", "Wi-Fi 上文件 ${x.file} 到单元 ${x.last} 后 ${waited / 1000} s 没收到" + (if (again > 0) "新单元（只有重发的 $again 个）" else "单元") + "，同一个热点上新开 WebSocket（第 $wifiReconnected 次，$ms ms），从单元 $from 再要",
-                        "warn", mapOf("file" to x.file, "seq" to x.last, "from" to from, "reconnect" to wifiReconnected, "ms" to ms, "waited_ms" to waited, "again_since" to again, "ok" to true))
+                        "warn", mapOf("file" to x.file, "seq" to x.last, "from" to from, "reconnect" to wifiReconnected, "ms" to ms, "waited_ms" to waited, "again_since" to again, "head" to head, "ok" to true))
                     send(Bean.wifiTransfer(x.file, from * Bean.UNIT))
                     continue
                 } catch (e: InterruptedException) { throw e } catch (e: Exception) {
                     io.log("bean_wifi_reconnect", "Wi-Fi 上文件 ${x.file} 到单元 ${x.last} 后新开 WebSocket 没成（第 $wifiReconnected 次，${io.monotonicNow() - at} ms）：$e",
-                        "warn", mapOf("file" to x.file, "seq" to x.last, "reconnect" to wifiReconnected, "ms" to io.monotonicNow() - at, "waited_ms" to waited, "again_since" to again, "ok" to false, "error" to "$e"))
+                        "warn", mapOf("file" to x.file, "seq" to x.last, "reconnect" to wifiReconnected, "ms" to io.monotonicNow() - at, "waited_ms" to waited, "again_since" to again, "head" to head, "ok" to false, "error" to "$e"))
                     lost = true
                 }
             }
@@ -1195,7 +1199,8 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             if (reopen) { wifiReopens++; wifiNext = true }
             io.log("bean_wifi_stall", "Wi-Fi 上文件 ${x.file} 到单元 ${x.last} 后 $waited s 没收到单元（同热点重连已用 $wifiReconnected 次），" +
                 (if (reopen) "关掉热点，新开一个再要（第 $wifiReopens 次）" else "结束快传"), "warn",
-                mapOf("file" to x.file, "seq" to x.last, "units" to x.units, "new" to wifiNew, "reopen" to reopen, "reopens" to wifiReopens, "reconnects" to wifiReconnected))
+                mapOf("file" to x.file, "seq" to x.last, "units" to x.units, "new" to wifiNew, "reopen" to reopen, "reopens" to wifiReopens, "reconnects" to wifiReconnected,
+                    "head" to (x.key != null && !x.rekey)))
             return "$waited s 没收到单元"
         }
     }
@@ -1805,7 +1810,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         val again = back && !filled
         if (filled) { x.filled++; if (overWifi) wifiLost-- }
         if (again) x.againSince++ else { x.fresh = now; x.againSince = 0 }
-        if (x.reconnected > 0) {  // the new socket brought units (SU-758: does the bean go on on the same hotspot?)
+        if (x.reconnected > 0 && !again) {  // the new socket brought units new to it (SU-758: does the bean go on there?)
             io.log("bean_wifi_resumed", "Wi-Fi 上同一个热点新开 WebSocket（第 $wifiReconnected 次）后 ${now - x.reconnected} ms 收到单元 ${s.seq}",
                 fields = mapOf("file" to x.file, "seq" to s.seq, "reconnect" to wifiReconnected, "ms" to now - x.reconnected))
             x.reconnected = 0

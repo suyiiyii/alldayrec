@@ -1533,21 +1533,25 @@ final class BeanSync {
         // neither), so with no unit yet too. An ask's first unit (none yet, or none since a new socket) waited for 8 s at
         // least: the bean answers 2 s after an ask and its first unit came 2.3–4.3 s on (12-14 frame logs)
         let r = BeanDebug.reconnectMs, wait = x.last < 0 || x.reconnected > 0 ? max(r, 8000) : r
-        if r > 0 && wait < idle && now - x.fresh > wait && wifiReconnected < BeanDebug.reconnects {
+        // read to its end (no 1A/0A yet): nothing to ask a new socket for (it would answer 3, said as a read cut short)
+        let end = files[x.file].map { $0.total >= 0 && x.last + 1 >= $0.total } ?? false
+        if r > 0 && !end && wait < idle && now - x.fresh > wait && wifiReconnected < BeanDebug.reconnects {
           wifiReconnected += 1
           let at = io.monotonicNow(), from = max(x.last + 1, x.from), waited = now - x.fresh, again = x.againSince
+          let head = x.key != nil && !x.rekey  // the last ask's header came (the first, or the last new socket's)
           do {
             try io.wifiReconnect()
             let ms = io.monotonicNow() - at
-            x.rekey = true; x.seen = io.now(); x.fresh = x.seen; x.againSince = 0; x.reconnected = x.seen; reader = Bean.Reader()
+            x.rekey = true; x.seen = io.now(); x.fresh = x.seen; x.againSince = 0; x.reconnected = x.seen
+            reader = Bean.Reader(); inbox = []  // what the old socket sent and was not taken yet: not the new one's
             if x.key == nil { x.at = x.seen }  // unanswered: asked again 8 s after this ask, not the first
             log("bean_wifi_reconnect", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后 \(waited / 1000) s 没收到" + (again > 0 ? "新单元（只有重发的 \(again) 个）" : "单元") + "，同一个热点上新开 WebSocket（第 \(wifiReconnected) 次，\(ms) ms），从单元 \(from) 再要",
-                "warn", ["file": x.file, "seq": x.last, "from": from, "reconnect": wifiReconnected, "ms": ms, "waited_ms": waited, "again_since": again, "ok": true])
+                "warn", ["file": x.file, "seq": x.last, "from": from, "reconnect": wifiReconnected, "ms": ms, "waited_ms": waited, "again_since": again, "head": head, "ok": true])
             try send(Bean.wifiTransfer(x.file, from * Int64(Bean.unit)))
             return nil
           } catch {
             log("bean_wifi_reconnect", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后新开 WebSocket 没成（第 \(wifiReconnected) 次，\(io.monotonicNow() - at) ms）：\(error)",
-                "warn", ["file": x.file, "seq": x.last, "reconnect": wifiReconnected, "ms": io.monotonicNow() - at, "waited_ms": waited, "again_since": again, "ok": false, "error": "\(error)"])
+                "warn", ["file": x.file, "seq": x.last, "reconnect": wifiReconnected, "ms": io.monotonicNow() - at, "waited_ms": waited, "again_since": again, "head": head, "ok": false, "error": "\(error)"])
             lost = true
           }
         }
@@ -1583,7 +1587,8 @@ final class BeanSync {
         if reopen { wifiReopens += 1; wifiNext = true }
         log("bean_wifi_stall", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后 \(waited) s 没收到单元（同热点重连已用 \(wifiReconnected) 次），" +
             (reopen ? "关掉热点，新开一个再要（第 \(wifiReopens) 次）" : "结束快传"), "warn",
-            ["file": x.file, "seq": x.last, "units": x.units, "new": wifiNew, "reopen": reopen, "reopens": wifiReopens, "reconnects": wifiReconnected]
+            ["file": x.file, "seq": x.last, "units": x.units, "new": wifiNew, "reopen": reopen, "reopens": wifiReopens, "reconnects": wifiReconnected,
+             "head": x.key != nil && !x.rekey]
               .merging(io.wifiState()) { $1 })
         return "\(waited) s 没收到单元"
       }
@@ -2267,7 +2272,7 @@ final class BeanSync {
     let again = back && !filled
     if filled { x.filled += 1; if overWifi { wifiLost -= 1 } }
     if again { x.againSince += 1 } else { x.fresh = now; x.againSince = 0 }
-    if x.reconnected > 0 {  // the new socket brought units (SU-758: does the bean go on on the same hotspot?)
+    if x.reconnected > 0 && !again {  // the new socket brought units new to it (SU-758: does the bean go on there?)
       log("bean_wifi_resumed", "Wi-Fi 上同一个热点新开 WebSocket（第 \(wifiReconnected) 次）后 \(now - x.reconnected) ms 收到单元 \(s.seq)",
           fields: ["file": x.file, "seq": s.seq, "reconnect": wifiReconnected, "ms": now - x.reconnected])
       x.reconnected = 0

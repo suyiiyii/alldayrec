@@ -2391,20 +2391,31 @@ class BeanTest {
     }
 
     /** A 1A/07 unanswered over Wi-Fi (ws/soundcore: the first on a fresh socket is sometimes ignored): asked again every
-     *  8 s, three times in all; by default (SU-758) each on a new socket on the same hotspot. */
+     *  8 s, three times in all; by default (SU-758) each on a new socket on the same hotspot, with reconnect_s 0 on the
+     *  same socket as before. */
     @Test fun wifiAsksThreeTimes() {
-        val dir = tmp.newFolder()
-        val bean = wifiBean(); val a = wt0 / 1000 - 600
-        bean.wifiAsk = true; bean.wifiIgnore[a] = 2
-        val sync = wifiSync(bean, dir)
-        val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
-        assertTrue(again.message, again.message!!.startsWith("Wi-Fi transfer over"))
-        assertEquals("asked three times", List(3) { Triple(a, 0L, false) }, bean.transfers)
-        assertEquals(3000, seqs(File(dir, "chunks")).size)
-        assertEquals(listOf(0, 2), listOf(bean.logs.count { "次再要" in it.second }, bean.reconnected))
-        // over 8 s from each ask (the fake bean's steps are a second), not reconnect_s's 3: the bean answers 2 s after one
-        assertEquals(listOf(true, true), bean.logs.filter { it.first == "bean_wifi_reconnect" }.map { "到单元 -1 后 9 s 没收到单元" in it.second && "从单元 0 再要" in it.second })
-        assertEquals("the second new socket's units", 1, bean.logs.count { it.first == "bean_wifi_resumed" })
+        try {
+            for (reconnectS in listOf(3, 0)) {
+                val dir = tmp.newFolder()
+                val bean = wifiBean(); val a = wt0 / 1000 - 600
+                bean.wifiAsk = true; bean.wifiIgnore[a] = 2
+                BeanDebug.reset(); BeanDebug.set(mapOf("reconnect_s" to reconnectS))
+                val sync = wifiSync(bean, dir)
+                val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+                assertTrue(again.message, again.message!!.startsWith("Wi-Fi transfer over"))
+                assertEquals("asked three times", List(3) { Triple(a, 0L, false) }, bean.transfers)
+                assertEquals(3000, seqs(File(dir, "chunks")).size)
+                if (reconnectS == 0) {
+                    assertEquals("the same socket asked again, answered", listOf(2, 0), listOf(bean.logs.count { "次再要" in it.second }, bean.reconnected))
+                    continue
+                }
+                assertEquals(listOf(0, 2), listOf(bean.logs.count { "次再要" in it.second }, bean.reconnected))
+                // over 8 s from each ask (the fake bean's steps are a second), not reconnect_s's 3: the bean answers 2 s after one
+                assertEquals(listOf(true, true), bean.logs.filter { it.first == "bean_wifi_reconnect" }.map { "到单元 -1 后 9 s 没收到单元" in it.second && "从单元 0 再要" in it.second })
+                assertEquals("no header came", listOf(false, false), bean.logs.indices.filter { bean.logs[it].first == "bean_wifi_reconnect" }.map { bean.logFields[it]["head"] })
+                assertEquals("the second new socket's units", 1, bean.logs.count { it.first == "bean_wifi_resumed" })
+            }
+        } finally { BeanDebug.reset() }
     }
 
     /** SU-758: by default an ordinary fast transfer (not the debug interface's) whose units stop for 3 s closes its socket
@@ -2460,6 +2471,7 @@ class BeanTest {
             f = r.bean.logFields[r.bean.logs.indexOfFirst { it.first == "bean_wifi_reconnect" }]
             assertEquals(listOf(-1L, 0L), listOf(f["seq"], f["from"]))
             assertTrue("over 8 s: $f", (f["waited_ms"] as Long) in 8001L..9000L)
+            assertEquals("its header came, no unit", true, f["head"])
             assertEquals(0L, r.bean.logFields[r.bean.logs.indexOfFirst { it.first == "bean_wifi_resumed" }]["seq"])
 
             // stuck sending one frame again and again (units 1176–1199): no unit new to it for 3 s, a new socket from 1200,
@@ -2487,9 +2499,60 @@ class BeanTest {
                 assertTrue("only units sent again since: $f", (f["again_since"] as Int) > 0)
                 assertTrue("3 s after the last new unit: $f", (f["waited_ms"] as Long) in 3001L..4000L)
                 assertTrue("只有重发的" in bean.logs.first { it.first == "bean_wifi_reconnect" }.second)
+                assertEquals("its ask's header came", true, f["head"])
                 assertFalse(bean.logs.any { it.first == "bean_wifi_stall" })
             }
             stuck()
+
+            // the old socket's last message, taken in with its first frame, has a frame of new units still to take
+            // (1200–1202) when the new socket goes; the new socket's bean sends the stuck frame again first, its next units
+            // 4 s on: neither is the new socket going on (no bean_wifi_resumed, the 8 s kept), so one new socket, from
+            // 1200, and all read
+            fun oldFrames() {
+                val dir = tmp.newFolder()
+                val bean = wifiBean(); val a = wt0 / 1000 - 600
+                bean.wifiAsk = true
+                bean.onTransfer = { file, from, _ ->
+                    bean.header(file, 3000L * Bean.UNIT)
+                    if (bean.reconnected == 0) {
+                        bean.units(file, (0L until 1200L).toList(), ms = 1)
+                        repeat(12) { bean.units(file, (1176L until 1200L).toList(), ms = 10) }  // 2.9 s
+                        bean.together { bean.units(file, listOf(1197L, 1198L, 1199L), wait = 400, ms = 10); bean.units(file, listOf(1200L, 1201L, 1202L), ms = 10) }
+                    } else {
+                        bean.units(file, (1176L until 1200L).toList(), ms = 1)
+                        bean.units(file, (from until 3000L).toList(), last = 2999, wait = 4000, ms = 1); bean.complete(file)
+                    }
+                }
+                bean.script.clear(); repeat(60) { bean.script += {} }
+                BeanDebug.reset()
+                val sync = wifiSync(bean, dir)
+                val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+                assertTrue(again.message, "都取到了" in again.message!!)
+                assertEquals("one new socket: ${bean.logs.filter { it.first.startsWith("bean_wifi_re") }}", listOf(1, 1), listOf(bean.reconnected, bean.joins.size))
+                assertEquals(listOf(Triple(a, 0L, false), Triple(a, 1200L, false)), bean.transfers)
+                assertEquals("each unit once", (0L until 3000L).toList(), seqs(File(dir, "chunks")))
+                val r = bean.logFields[bean.logs.indexOfFirst { it.first == "bean_wifi_resumed" }]
+                assertTrue("a unit new to it, of the new socket: $r", (r["seq"] as Long) >= 1200L)
+                assertTrue("4 s on, not the old socket's at once: $r", (r["ms"] as Long) >= 4000L)
+                assertEquals(1, bean.logs.count { it.first == "bean_wifi_resumed" })
+            }
+            oldFrames()
+
+            // read to its end, no 1A/0A: no new socket (it would be answered 3, said as a read cut short); the stall as ever
+            fun atTheEnd() {
+                val dir = tmp.newFolder()
+                val bean = wifiBean(); val a = wt0 / 1000 - 600
+                bean.wifiAsk = true
+                bean.onTransfer = { file, from, _ -> bean.header(file, 3000L * Bean.UNIT); bean.units(file, (from until 3000L).toList(), last = 2999, ms = 1) }
+                bean.script.clear(); repeat(60) { bean.script += {} }
+                BeanDebug.reset()
+                val sync = wifiSync(bean, dir)
+                assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+                assertEquals("${bean.logs.filter { it.first.startsWith("bean_wifi_re") }}", 0, bean.reconnected)
+                assertEquals(listOf(Triple(a, 0L, false)), bean.transfers)
+                assertFalse(bean.logs.any { it.first == "bean_wifi_reask" })
+            }
+            atTheEnd()
             r = run(null, 1200L)
             assertEquals("nothing came: none sent again", 0, r.bean.logFields[r.bean.logs.indexOfFirst { it.first == "bean_wifi_reconnect" }]["again_since"])
 
@@ -2533,6 +2596,9 @@ class BeanTest {
         assertEquals("nothing asked again on that socket, three new ones", listOf(Triple(a, 0L, false)) + List(3) { Triple(a, 2000L, false) }, bean.transfers)
         assertEquals(listOf(3, 1), listOf(bean.reconnected, bean.joins.size))
         assertEquals(3, stall["reconnects"]); assertTrue("同热点重连已用 3 次" in bean.logs.first { it.first == "bean_wifi_stall" }.second)
+        // the first ask answered; the new sockets' not at all (this bean is silent there): the header did not come
+        assertEquals(listOf(true, false, false), bean.logs.indices.filter { bean.logs[it].first == "bean_wifi_reconnect" }.map { bean.logFields[it]["head"] })
+        assertEquals(false, stall["head"])
         assertFalse("none brought a unit", bean.logs.any { it.first == "bean_wifi_resumed" })
         bean.script.clear(); repeat(60) { bean.script += {} }
         val n = bean.sent.size
@@ -3469,6 +3535,14 @@ class FakeBean(var now: Long) : BeanSync.Io {
     /** A frame from the bean (status 1: done), in notifications of up to 200 B. */
     /** Bytes as they are, a frame's start without its rest: a socket that stopped mid-frame. */
     fun raw(b: ByteArray) { out += b to 0L }
+    /** What `send` queues, in one read (a message of several frames: BeanSync parses all of them at once), as late */
+    fun together(send: () -> Unit) {
+        val n = out.size
+        send()
+        val m = out.drop(n)
+        repeat(m.size) { out.removeLast() }
+        out += m.fold(ByteArray(0)) { acc, p -> acc + p.first } to m.sumOf { it.second }
+    }
     fun push(cmd: Int, payload: ByteArray, wait: Long = 0, status: Int = 1) {
         val n = payload.size + 10
         val f = byteArrayOf(0x09, 0xFF.toByte(), 0, 0, status.toByte(), (cmd shr 8).toByte(), cmd.toByte(), n.toByte(), (n shr 8).toByte()) + payload
