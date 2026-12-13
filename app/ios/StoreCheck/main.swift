@@ -34,8 +34,10 @@ func a(_ first: Int, _ n: Int) -> Data {
   Data([0x41, UInt8(n)] + Store.le(UInt32(first)) + (0..<n).flatMap { [2, UInt8($0), UInt8($0)] })
 }
 func t(_ frame: Int, _ epoch: Int64) -> Data { Data([0x54] + Store.le(UInt32(frame)) + Store.le(UInt64(epoch))) }
+let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("storecheck-\(UUID().uuidString)")
+atexit { try? FileManager.default.removeItem(at: tmpRoot) }  // every tmp() of the run, also after a FAIL's exit(1)
 func tmp() -> URL {
-  let d = FileManager.default.temporaryDirectory.appendingPathComponent("storecheck-\(UUID().uuidString)")
+  let d = tmpRoot.appendingPathComponent(UUID().uuidString)
   try! FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
   return d
 }

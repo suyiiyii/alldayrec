@@ -4,7 +4,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -14,6 +16,7 @@ import org.json.JSONObject
 /** The record stream as the phone takes it: mirror (LIVE with holes READ again), pieces dated by the nearest 'T',
  *  frames held for a boot without one, closed files finished and deletable once their pieces are uploaded. */
 class StoreTest {
+    @get:Rule val folder = TemporaryFolder()  // deleted after each test, failed or not
     private val fixture = JSONObject(javaClass.getResource("/record-stream.json")!!.readText())
     private fun hex(s: String) = s.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
     private fun frames(file: File): Long {
@@ -99,7 +102,7 @@ class StoreTest {
     private fun a(first: Int, n: Int) = le(6) { put('A'.code.toByte()); put(n.toByte()); putInt(first) } +
         (0 until n).flatMap { listOf<Byte>(2, it.toByte(), it.toByte()) }.toByteArray()
     private fun t(frame: Int, epoch: Long) = le(13) { put('T'.code.toByte()); putInt(frame); putLong(epoch) }
-    private fun tmp() = Files.createTempDirectory("lr").toFile()
+    private fun tmp() = folder.newFolder()
     private fun names(out: File) = out.list()!!.filter { it.endsWith(".ogg") }.sortedBy { it.substringBefore("@").toLong() }
 
     @Test fun mirror() {

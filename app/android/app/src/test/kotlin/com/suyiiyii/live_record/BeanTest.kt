@@ -9,13 +9,14 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.math.BigInteger
 import java.nio.ByteBuffer
-import java.nio.file.Files
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.interfaces.ECPublicKey
@@ -24,6 +25,7 @@ import java.security.spec.ECPrivateKeySpec
 /** The bean's protocol against ws/soundcore's byte vectors (fixtures/bean-crypto.json, 0BSD), and BeanSync against a
  *  fake bean (FakeBean below: synthetic keys, files and audio, a made-up serial and MAC; nothing of a real bean). */
 class BeanTest {
+    @get:Rule val tmp = TemporaryFolder()  // deleted after each test, failed or not
     private val v = JSONObject(javaClass.getResource("/bean-crypto.json")!!.readText())
     private fun hex(s: String) = s.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
     private fun field(o: String, k: String) = hex(v.getJSONObject(o).getString(k))
@@ -127,7 +129,7 @@ class BeanTest {
      *  offset, a hole asked for again once the recording stops, then the end after everything uploads. A file from
      *  before the bean was added is never asked for. */
     @Test fun sync() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val chunks = File(dir, "chunks"); val state = File(dir, "state.json")
         val t0 = 1_793_000_000_000L
         val since = t0 - 3_600_000
@@ -209,7 +211,7 @@ class BeanTest {
     @Test fun rolloverWithLateComplete() = rollover(true)
 
     @Test fun handStopThenRecordDoesNotStallOldFile() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val a = t0 / 1000; val b = a + 60
         val bean = FakeBean(t0)
@@ -242,7 +244,7 @@ class BeanTest {
      *  10 s), the status says how far behind it is (live_lag_s), and bean_lag is logged once past a minute and once back
      *  within 10 s, not for every unit. Before that it is filling a tail: not live audio running late. */
     @Test fun slowLiveLinkReportsLag() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         bean.recording = true; bean.open = t0 / 1000; bean.listed[t0 / 1000] = 0
@@ -267,7 +269,7 @@ class BeanTest {
     }
 
     @Test fun tailFillIsNotLag() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0 + 120_000)  // recording for 2 min: its tail read from unit 0 with realtime=0
         bean.recording = true; bean.open = t0 / 1000; bean.listed[t0 / 1000] = 0
@@ -290,7 +292,7 @@ class BeanTest {
      *  fast, then goes on live as far behind as that took, steadily: those units come late by the resend, not by the bean's
      *  clock, so they date nothing (the file went 41 s late for 2.5 h, and the fix at 19:05 overlapped 39 s). */
     @Test fun liveReadTakenBackDatesNothing() {
-        val dir = Files.createTempDirectory("bean").toFile(); val chunks = File(dir, "chunks")
+        val dir = tmp.newFolder(); val chunks = File(dir, "chunks")
         val t0 = 1_793_000_000_000L
         val openAt = t0 - 600_000; val a = openAt / 1000
         val bean = FakeBean(t0)
@@ -313,7 +315,7 @@ class BeanTest {
     }
 
     @Test fun reconnectAfterMissedResumeRestoresLiveGuard() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val id = t0 / 1000
         val bean = FakeBean(t0)
@@ -340,7 +342,7 @@ class BeanTest {
     }
 
     @Test fun vanishedFilesDropOnlyServerConfirmedRanges() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val whole = t0 / 1000 - 600; val queued = whole + 1; val refused = whole + 2; val hole = whole + 3
         val open = t0 / 1000
@@ -366,7 +368,7 @@ class BeanTest {
     }
 
     @Test fun reconnectListingKeepsClosedFileRanges() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val chunks = File(dir, "chunks")
         val t0 = 1_793_000_000_000L
         val a = t0 / 1000; val b = a + 1
@@ -408,7 +410,7 @@ class BeanTest {
     @Test fun pausedFileChangeDoesNotQualifyAsNaturalRollover() = rollover(false, paused = true)
 
     private fun rollover(late: Boolean, manual: Boolean = false, paused: Boolean = false) {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val chunks = File(dir, "chunks")
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
@@ -477,7 +479,7 @@ class BeanTest {
      *  session ends at once, not 30 s on and not a try of that file; the next goes live in the new file from its unit 0,
      *  and once the recording stops the old file goes on from where it stopped. */
     @Test fun recordingMidCatchUpGoesLiveAtOnce() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         val a = t0 / 1000 - 600; val b = t0 / 1000 + 10
@@ -519,7 +521,7 @@ class BeanTest {
     }
 
     @Test fun silentLiveStallReconnects() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val chunks = File(dir, "chunks")
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
@@ -554,7 +556,7 @@ class BeanTest {
     }
 
     @Test fun liveHeaderWithoutUnitsReconnects() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         val id = t0 / 1000
@@ -571,7 +573,7 @@ class BeanTest {
     }
 
     @Test fun rolloverCode4LoopReconnects() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val chunks = File(dir, "chunks")
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
@@ -599,7 +601,7 @@ class BeanTest {
 
     @Test fun pausedLiveDoesNotStall() {
         for (audio in listOf(false, true)) {
-            val dir = Files.createTempDirectory("bean").toFile()
+            val dir = tmp.newFolder()
             val t0 = 1_793_000_000_000L
             val bean = FakeBean(t0)
             val id = t0 / 1000
@@ -627,7 +629,7 @@ class BeanTest {
      *  sets a hold for it, and a previous app's persisted hold is released after its queued older pieces upload. */
     @Test fun closedBacklogWhileRecordingDoesNotHold() {
         for (persisted in listOf(false, true)) {
-            val dir = Files.createTempDirectory("bean").toFile()
+            val dir = tmp.newFolder()
             val t0 = 1_793_000_000_000L
             val bean = FakeBean(t0)
             val open = t0 / 1000
@@ -657,7 +659,7 @@ class BeanTest {
     /** Live starts half a second into a file, then resumes past holes on reconnect. None of these holes should block
      *  finals while it records. */
     @Test fun openFileHolesDoNotHold() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         val id = t0 / 1000
@@ -680,7 +682,7 @@ class BeanTest {
     /** An old app's persisted hold must go after upgrading, once its already-cut older pieces are uploaded,
      *  even though the open file still has a hole. */
     @Test fun oldOpenFileHoldIsReleased() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val chunks = File(dir, "chunks")
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
@@ -701,7 +703,7 @@ class BeanTest {
     /** A transfer asked for right after the one before ended got code 4 (10-25): the next waits 200 ms as the SDK does,
      *  and a code 4 is asked again after a moment without counting as a try. */
     @Test fun paced() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         val p = t0 / 1000 - 600; val q = p + 100
@@ -727,7 +729,7 @@ class BeanTest {
      *  re-pull from 0 is cut once unit 35 is in (the link goes: the bean cannot be stopped otherwise), not 7287 more
      *  units; the next connection asks from the tail's offset. */
     @Test fun headAndTail() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         val c = t0 / 1000 - 600
@@ -750,7 +752,7 @@ class BeanTest {
      *  on to live, the bean stops; the tail on the same connection; then the app is killed before the pieces are up.
      *  The recording's end still goes to the server, once, after all of it is up. */
     @Test fun endAfterDropFillsAndKill() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val chunks = File(dir, "chunks")
         val state = File(dir, "state.json")
         val t0 = 1_793_000_000_000L
@@ -795,7 +797,7 @@ class BeanTest {
     /** A double tap is logged once, not again when a re-pull reads its units; a realtime unit far later on the wall
      *  clock than its seq says is logged (a pause would date what follows early). */
     @Test fun marksOnceAndTimeJumps() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         val d = t0 / 1000
@@ -822,7 +824,7 @@ class BeanTest {
      *  nor in the reconnect that cuts the head's re-pull; the next connection starts it again (here the bean only echoes:
      *  logged, not asked again). */
     @Test fun autoStart() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val since = t0 - 3_600_000
         val bean = FakeBean(t0)
@@ -854,7 +856,7 @@ class BeanTest {
 
     /** A live transfer never polls info: reports must follow the new file, stop, and battery/charge pushes. */
     @Test fun liveStatusFollowsPushes() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         bean.startable = true
@@ -891,7 +893,7 @@ class BeanTest {
 
     /** A button's record push updates status even before a file notification. */
     @Test fun buttonStatusFollowsPushes() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         val sync = BeanSync("D3200-0A0B", File(dir, "state.json"), File(dir, "chunks"), bean)
@@ -915,7 +917,7 @@ class BeanTest {
 
     /** A one-byte charge notification updates the bean alone; an empty push changes nothing. */
     @Test fun shortChargePushKeepsCaseStatus() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         bean.recording = true; bean.open = t0 / 1000
@@ -941,7 +943,7 @@ class BeanTest {
     /** The bean echoes the start and records nothing (03.44 does, per ws/soundcore): not taken for a start; logged,
      *  not asked again, and the backlog goes on. */
     @Test fun startEchoedOnly() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         val p = t0 / 1000 - 600
@@ -960,7 +962,7 @@ class BeanTest {
     /** Recording at connect, its button pressed to stop it during the handshake (after the info, before the start is
      *  settled): that stop holds, no start. */
     @Test fun stopInHandshake() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         bean.recording = true; bean.open = t0 / 1000
@@ -976,7 +978,7 @@ class BeanTest {
     /** A transfer stalled 30 s ends the session (the link is let go), as a cut does: no new connection either, so a
      *  stop by hand still holds. */
     @Test fun stopHoldsAfterAStall() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val since = t0 - 3_600_000
         val bean = FakeBean(t0)
@@ -1003,7 +1005,7 @@ class BeanTest {
     /** Off the bean go only files the server has whole: not one with a hole, one with a piece the server refused or
      *  still queued, the file being recorded, or one from before the bean was added here; a whole one, once. */
     @Test fun prune() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val chunks = File(dir, "chunks").apply { mkdirs() }; val state = File(dir, "state.json")
         val t0 = 1_793_000_000_000L
         val since = t0 - 3_600_000
@@ -1036,7 +1038,7 @@ class BeanTest {
 
     @Test fun timingIoFailuresDoNotChangeAuthenticationAudioOrTransportFailure() {
         for (failTransport in listOf(false, true)) {
-            val dir = Files.createTempDirectory("bean-timing").toFile()
+            val dir = tmp.newFolder()
             val chunks = File(dir, "chunks")
             val t0 = 1_793_000_000_000L
             val id = t0 / 1000
@@ -1225,7 +1227,7 @@ class BeanTest {
     }
     private fun rec(s: Long, have: List<Pair<Long, Long>>, watched: Boolean, units: Int = 600, total: Long = -1,
                     anchors: List<Pair<Long, Long>> = emptyList()): Rec {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         bean.openAt = t0 - s * 1000; bean.open = bean.openAt / 1000; bean.recording = true; bean.listed[bean.open] = 0
@@ -1501,7 +1503,7 @@ class BeanTest {
      *  (audio.before()); bean_clock at most once in 10 min. */
     @Test fun driftingBeanIsDatedAnew() { for (slice in listOf(50, 1000, 3000)) drifting(slice) }
     private fun drifting(slice: Int) {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val chunks = File(dir, "chunks"); val state = File(dir, "state.json")
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
@@ -1598,7 +1600,7 @@ class BeanTest {
      *  over the WebSocket the file from unit 0 (1A/07, no realtime flag) into pieces as over BLE, a tap meanwhile ignored;
      *  then back to BLE (Again), whose next session turns the hotspot off (1A/02). */
     @Test fun wifiFastTransfer() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         bean.wifiAsk = true
         val sync = wifiSync(bean, dir)
@@ -1641,7 +1643,7 @@ class BeanTest {
     /** The debug interface's reads (SU-710), as on iOS: over Wi-Fi from a unit the phone has, to a unit, nothing uploaded,
      *  though nothing of it lacks; over BLE from a unit to a unit, what the phone lacked of it uploaded; neither a try. */
     @Test fun debugReads() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         File(dir, "state.json").writeText("{\"$a\":{\"a\":${a * 1000},\"t\":3000,\"h\":[[0,2000]],\"p\":[]}}")
         val sync = wifiSync(bean, dir)
@@ -1671,7 +1673,7 @@ class BeanTest {
 
     /** The knobs (SU-710): a stall after 2 s over Wi-Fi, no new hotspot after it whatever `reopens` says. */
     @Test fun debugStallNoReopen() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         val sync = wifiSync(bean, dir)
         BeanDebug.on = true  // the interface open (MainActivity's debug("on"))
@@ -1691,7 +1693,7 @@ class BeanTest {
     /** The pace and the asks again (SU-722): max_kbps holds the next socket read by what came beyond its pace; a debug
      *  read stalled over Wi-Fi asked again on the same socket from the unit after the last, `reasks` times, then it ends. */
     @Test fun debugPaceAndReask() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         val sync = wifiSync(bean, dir)
         BeanDebug.on = true
@@ -1816,7 +1818,7 @@ class BeanTest {
      *  A new socket that does not come up: the stall at once. */
     @Test fun debugReconnect() {
         fun run(flags: Map<String, Any>, fails: Boolean = false, answer: ((FakeBean, Long, Long) -> Unit)? = null): Pair<FakeBean, Long> {
-            val dir = Files.createTempDirectory("bean").toFile()
+            val dir = tmp.newFolder()
             val bean = wifiBean(); val a = wt0 / 1000 - 600
             bean.reconnectFails = fails
             repeat(40) { bean.script += {} }
@@ -1875,7 +1877,7 @@ class BeanTest {
     /** The asks that change the bean (SU-710): no start of its own with auto_start off; the delete of a file the server
      *  has not confirmed, the start and the stop, each as asked, and nothing put back after. */
     @Test fun debugRecordAndDelete() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         bean.startable = true
         val sync = wifiSync(bean, dir)
@@ -1908,7 +1910,7 @@ class BeanTest {
 
     /** The interface closed mid Wi-Fi read (SU-717 review): the read ends there. */
     @Test fun debugReadClosedMidway() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         val sync = wifiSync(bean, dir)
         BeanDebug.on = true
@@ -1934,7 +1936,7 @@ class BeanTest {
 
     /** A Wi-Fi read the session took as the interface closed (SU-710 review): not done after it. */
     @Test fun debugReadAfterClose() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         val sync = wifiSync(bean, dir)
         BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 100, "via" to "wifi"))
@@ -1947,7 +1949,7 @@ class BeanTest {
      *  Its first connection turns the hotspot off (1A/02) and does not start the bean; the next one does, a link lost or
      *  not. A fast transfer that ends keeps nothing; one begun 30 min or more before the connection holds no start. */
     @Test fun wifiKilledMidTransferRelaunch() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val since = wt0 - 3_600_000
         bean.wifiAsk = true
         val sync = wifiSync(bean, dir)
@@ -1999,7 +2001,7 @@ class BeanTest {
     /** Over Wi-Fi the widest hole first (11-24): an older file lacking only its first 200 units, a newer one 2500 units
      *  from 500. The bean sends to the end of each, so the newer one goes first, from 500, and the older from 0 after it. */
     @Test fun wifiWidestHoleFirst() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600; val b = wt0 / 1000 - 300
         bean.listed[b] = 60_000
         File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":3000,"r":0,"h":[[200,3000]]},"$b":{"a":${b * 1000},"t":3000,"r":0,"h":[[0,500]]}}""")
@@ -2019,7 +2021,7 @@ class BeanTest {
 
     /** A file's 1A/0A with a failure code over Wi-Fi: not answered (Feishu answers only a file read whole). */
     @Test fun wifiFailedFileNotAnswered() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); bean.wifiAsk = true
         val sync = wifiSync(bean, dir)
         bean.onTransfer = { file, from, _ ->
@@ -2034,7 +2036,7 @@ class BeanTest {
     /** Over Wi-Fi holes wider the later in the file (#426 review): each read to its end brings the widest, none is a try,
      *  so all of them come over Wi-Fi, none left to BLE. */
     @Test fun wifiWiderHolesLaterNoTries() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":3000,"r":0,"h":[[100,200],[400,500],[800,900],[1300,1400]]}}""")
         bean.wifiAsk = true
@@ -2048,7 +2050,7 @@ class BeanTest {
     /** A file of unknown length over Wi-Fi from its widest hole, after a unit the phone has (backlog()), and nothing after
      *  it (code 3, #426 review): as long as that unit and the ones before, not one short. */
     @Test fun wifiCode3LengthAfterUnitHad() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         bean.listed[a] = 1000L * 20
         File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":-1,"r":0,"h":[[0,100],[200,300]]}}""")
@@ -2071,7 +2073,7 @@ class BeanTest {
      *  step ends (back: how it ended kept), the page says why, a device_log line; the next session an ordinary one, the
      *  hotspot off (1A/02) and no new one. */
     @Test fun wifiWaitEnds() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         bean.wifiAsk = true
         val sync = wifiSync(bean, dir)
@@ -2130,7 +2132,7 @@ class BeanTest {
 
     /** No fast transfer asked for: no 1A/05 ever, whatever the backlog (the plain BLE read). */
     @Test fun noHotspotUnasked() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean()
         val sync = wifiSync(bean, dir)
         assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
@@ -2142,7 +2144,7 @@ class BeanTest {
     /** The join fails (the person cancels Android's dialog, or it times out): back to BLE, which reads all of the file,
      *  none of its tries used, and turns the hotspot off. */
     @Test fun wifiJoinRefusedBackToBle() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         bean.wifiAsk = true; bean.joinFails = Bean.Fail("join: unavailable", "beanWifiUnavailable")
         val sync = wifiSync(bean, dir)
@@ -2164,7 +2166,7 @@ class BeanTest {
     /** Asked for while the bean records (iOS 11-08/09: over Wi-Fi it answered no 1A/07): no hotspot, the live read over
      *  BLE goes on, not cut. */
     @Test fun wifiWhileRecordingRefused() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 600; val b = wt0 / 1000 - 900
         bean.recording = true; bean.open = a; bean.listed[b] = 60_000; bean.listed[a] = 0
         bean.onTransfer = { file, _, _ ->
@@ -2187,7 +2189,7 @@ class BeanTest {
     /** BLE gone as the fast transfer lists a file just closed, before the hotspot (#405 review): the device page's step
      *  ends with why, not stuck at asked (its button off, read every 0.05 s); no hotspot asked for. */
     @Test fun wifiGoneWhileListing() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0)
         val b = wt0 / 1000  // its 100 units come as recorded: caught up when the button stops it
         bean.recording = true; bean.open = b; bean.listed[b] = 0
@@ -2208,7 +2210,7 @@ class BeanTest {
 
     /** Nothing lacking: no hotspot. */
     @Test fun wifiNothingLacking() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0)
         bean.wifiAsk = true
         repeat(5) { bean.script += {} }
@@ -2222,7 +2224,7 @@ class BeanTest {
     /** The bean answering no 1A/07 over Wi-Fi, tapped four times (iOS #262 review): those misses are Wi-Fi's, not the
      *  file's BLE tries, so BLE still reads all of it after. */
     @Test fun wifiMissesLeaveBleTries() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         bean.wifiIgnore[a] = 1000
         val sync = wifiSync(bean, dir)
@@ -2243,7 +2245,7 @@ class BeanTest {
     /** A 1A/07 unanswered over Wi-Fi (ws/soundcore: the first on a fresh socket is sometimes ignored): asked again every
      *  8 s, three times in all. */
     @Test fun wifiAsksThreeTimes() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         bean.wifiAsk = true; bean.wifiIgnore[a] = 2
         val sync = wifiSync(bean, dir)
@@ -2258,7 +2260,7 @@ class BeanTest {
      *  the same socket's ask unanswered): 10 s on, the hotspot off (1A/02) and a new one (1A/05, a new name) in the next
      *  session, where the rest comes over Wi-Fi. */
     @Test fun wifiStopReopensTheHotspot() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         bean.wifiAsk = true
         bean.onTransfer = { file, from, _ ->
@@ -2306,7 +2308,7 @@ class BeanTest {
      *  tap (12-10: 3 were not enough), then the fast transfer ends and BLE reads the rest; a tap after it starts the
      *  count again. */
     @Test fun wifiStopsOnEveryHotspot() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600; val total = 6000L
         bean.listed[a] = total * 20; bean.wifiAsk = true
         val heard = mutableSetOf<Int>()  // the hotspots that sent: each one once, then silent
@@ -2346,7 +2348,7 @@ class BeanTest {
     /** A hotspot that brings nothing new (the one after the tap's answers and sends no unit): the fast transfer ends
      *  there, no third hotspot; what the first got is kept and BLE reads the rest. */
     @Test fun wifiEndsOnAHotspotWithNothingNew() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         bean.wifiAsk = true
         bean.onTransfer = { file, from, _ ->
@@ -2374,7 +2376,7 @@ class BeanTest {
     /** A hotspot that sends only units the phone has (units, none new: a file read live only, its length unknown, is
      *  asked from the phone's last unit, which the bean sends and then stops): the fast transfer ends, no new hotspot. */
     @Test fun wifiEndsOnAHotspotWithOnlyUnitsHad() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val a = wt0 / 1000 - 600
         File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":-1,"r":0,"h":[[0,500]]}}""")
         bean.wifiAsk = true
@@ -2397,7 +2399,7 @@ class BeanTest {
     /** Writing the last piece fails as the fast transfer ends (a full disk): the hotspot is left all the same, so BLE
      *  does not go on over a dead Wi-Fi. */
     @Test fun wifiLeftWhenTheLastPieceFails() {
-        val dir = Files.createTempDirectory("bean").toFile(); val chunks = File(dir, "chunks")
+        val dir = tmp.newFolder(); val chunks = File(dir, "chunks")
         val bean = wifiBean()
         bean.wifiAsk = true
         bean.onTransfer = { file, from, _ ->
@@ -2411,7 +2413,7 @@ class BeanTest {
 
     /** The bean starts recording during a fast transfer (its button): Wi-Fi ends there, what came is kept. */
     @Test fun wifiEndsWhenTheBeanRecords() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean()
         bean.wifiAsk = true
         bean.onTransfer = { file, _, _ -> bean.header(file, 3000L * Bean.UNIT); bean.units(file, (0L until 1500L).toList(), ms = 1); bean.push(0x1882, byteArrayOf(1)) }
@@ -2426,7 +2428,7 @@ class BeanTest {
     /** The bean below 30% (it opens no hotspot then): no 1A/05, the device page says so; at 30% it is asked for. */
     @Test fun wifiLowBattery() {
         for ((byte, pct) in listOf(1 to 20, 2 to 30)) {
-            val dir = Files.createTempDirectory("bean").toFile()
+            val dir = tmp.newFolder()
             val bean = wifiBean(); bean.battery = byte.toByte(); bean.wifiAsk = true
             val sync = wifiSync(bean, dir)
             try { sync.session(wt0 - 3_600_000, "") } catch (_: Exception) {}
@@ -2446,7 +2448,7 @@ class BeanTest {
      *  the owner 11-27). */
     @Test fun wifiOffRetried() { for (drops in listOf(1, BeanSync.TRIES)) wifiOff(drops) }
     private fun wifiOff(drops: Int) {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = wifiBean(); val b = wt0 / 1000 - 300
         bean.wifiAsk = true
         val sync = wifiSync(bean, dir)
@@ -2472,7 +2474,7 @@ class BeanTest {
      *  fetch. */
     @Test fun wifiKeepsAStopByHand() { for (kind in listOf("all", "fail", "late", "part", "none")) stopByHand(kind) }
     private fun stopByHand(kind: String) {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 60
         bean.recording = true; bean.open = a; bean.listed[a] = 0; bean.startable = true
         bean.onTransfer = { file, from, _ ->
@@ -2525,7 +2527,7 @@ class BeanTest {
      *  day it is asked for again. */
     @Test fun givingUpIsSaid() {
         for ((code, asks) in listOf(2 to BeanSync.DAY_TRIES, 0 to BeanSync.DAY_TRIES, 1 to 1)) {
-            val dir = Files.createTempDirectory("bean").toFile()
+            val dir = tmp.newFolder()
             val bean = FakeBean(wt0)
             bean.listed[wt0 / 1000 - 600] = 60_000
             bean.onTransfer = { file, _, _ -> bean.header(file, 3000L * Bean.UNIT, code = code); if (code == 0) bean.complete(file) }
@@ -2549,7 +2551,7 @@ class BeanTest {
      *  0 KB on it for 7 h, the fast transfer and unbinding with it): not read, not counted, deleted once more an app run;
      *  bean_list says it. */
     @Test fun deletedListedAgainIsNotRead() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 600
         File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":3000,"h":[[0,3000]]}}""")
         bean.listed[a] = 60_000
@@ -2578,7 +2580,7 @@ class BeanTest {
     /** keep_files (SU-722): while it is on, prune() sends no delete at all, each file it leaves said once; /bean/delete
      *  still deletes; off again, prune() deletes as before (nothing about the files left was noted). */
     @Test fun keepFiles() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 600; val b = wt0 / 1000 - 500
         File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":3000,"h":[[0,3000]]},"$b":{"a":${b * 1000},"t":3000,"h":[[0,3000]]}}""")
         bean.listed[a] = 60_000; bean.listed[b] = 60_000
@@ -2605,7 +2607,7 @@ class BeanTest {
 
     /** keep_files on and the interface closed (reset()) while it is (SU-732's gap): off, and the next prune() deletes. */
     @Test fun keepFilesGoesWithTheReset() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 600
         File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":3000,"h":[[0,3000]]}}""")
         bean.listed[a] = 60_000
@@ -2628,7 +2630,7 @@ class BeanTest {
         for ((gap, how, had) in listOf(Triple(1400L, "silent", true), Triple(5000L, "silent", false), Triple(10000L, "silent", false),
                 Triple(-1L, "silent", false), Triple(-2L, "silent", false), Triple(1400L, "busy", true), Triple(-1L, "busy", false))) {
             val what = "$gap $how"
-            val dir = Files.createTempDirectory("bean").toFile()
+            val dir = tmp.newFolder()
             val bean = FakeBean(wt0); val n = 3000L; val g = wt0 / 1000 - 900; val b = wt0 / 1000 - 600
             bean.listed[g] = n * 20; bean.listed[b] = n * 20
             bean.cover = { _, _ -> if (gap == -2L) null else (wt0 - 3_600_000) to
@@ -2657,7 +2659,7 @@ class BeanTest {
 
     /** The empty reads are kept in the state file: killed after two, the third after the relaunch gives the file its day's wait. */
     @Test fun emptyReadsSurviveARelaunch() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val g = wt0 / 1000 - 900
         bean.listed[g] = 60_000
         bean.onTransfer = { file, _, _ -> bean.header(file, 3000L * Bean.UNIT) }
@@ -2674,7 +2676,7 @@ class BeanTest {
      *  that id; read as any other, not deleted. */
     @Test fun goneIdListedAtAnotherLengthIsRead() {
         for (n in listOf(6000L, 1500L)) {
-            val dir = Files.createTempDirectory("bean").toFile()
+            val dir = tmp.newFolder()
             val bean = FakeBean(wt0); val a = wt0 / 1000 - 600
             File(dir, "state.gone.json").writeText("[[$a,60000]]")
             bean.listed[a] = n * 20
@@ -2693,7 +2695,7 @@ class BeanTest {
     /** A fast transfer's code 4s (the bean busy over Wi-Fi) are not the next BLE read's: 19 of its own there and then
      *  the file, in the same connection (no new one for 20). */
     @Test fun wifiBusyIsNotTheNextRead() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val g = wt0 / 1000 - 600; val n = 3000L
         bean.listed[g] = n * 20; bean.wifiAsk = true
         var ble = 0
@@ -2716,7 +2718,7 @@ class BeanTest {
      *  then given up; the review: past its end): asked from a unit the phone has, the header says its length, all of
      *  it is here, and it goes off the bean as a whole one. */
     @Test fun lengthUnknownIsAskedFromALastUnit() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 600; val n = 3000L
         bean.listed[a] = n * 20
         File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":-1,"r":0,"h":[[0,$n]]}}""")
@@ -2736,7 +2738,7 @@ class BeanTest {
      *  file 12,000): the unit before the phone's end is refused (code 2), not a try; asked from unit 0, the header says
      *  its length, the phone has it all: cut at once, whole, off the bean. */
     @Test fun shorterOnTheBeanIsWhole() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 600; val had = 3000L; val n = 2000L
         bean.listed[a] = n * 20
         File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":-1,"h":[[0,$had]]}}""")
@@ -2757,7 +2759,7 @@ class BeanTest {
     /** A read that brings units new to the phone clears its tries (the review: ten slow reads, each with some, made a
      *  file wait a day): 9 tries saved, a short read with new units, then the rest the same day. */
     @Test fun newUnitsClearTries() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 600; val n = 3000L
         bean.listed[a] = n * 20
         File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":$n,"n":9,"h":[[0,1000]]}}""")
@@ -2777,7 +2779,7 @@ class BeanTest {
     /** A closed file the bean refuses (code 2) four times running, then gives (11-19: four in 0.27 s, then never asked
      *  for again): each ask waits longer than the one before, and it is read whole after. */
     @Test fun refusedFourTimesIsReadAfter() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 600; val n = 3000L
         bean.listed[a] = n * 20
         var refusals = 4; val asked = mutableListOf<Long>()
@@ -2796,7 +2798,7 @@ class BeanTest {
 
     /** A state file from before, a file given up for good in it ("r": 4, 11-19's): read again after the update. */
     @Test fun oldGivenUpIsReadAgain() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 600; val n = 3000L
         bean.listed[a] = n * 20
         File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":$n,"r":4,"h":[[0,1000]]}}""")
@@ -2812,7 +2814,7 @@ class BeanTest {
      *  30 s at a stretch the phone had, so no read was long enough to be measured): the estimate is how fast the backlog
      *  went down over the last minutes on BLE, reconnects and all. */
     @Test fun etaAfterWifiIsBles() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 2000; val b = wt0 / 1000 - 1000; val n = 50_000L
         bean.listed[a] = 3000L * 20; bean.listed[b] = n * 20; bean.wifiAsk = true; bean.wifiIgnore[b] = 3
         // b: holes of 1,000 units (20 s), each before a stretch of 1,500 the phone has
@@ -2843,7 +2845,7 @@ class BeanTest {
      *  the bean; one it has half of is read from where it lacks; one begun before the first bind is not read, though after
      *  this phone's own bind; two another phone dated 2 s later and 2 s earlier: only their ends read again, 4 s in from the spans. */
     @Test fun coverageSkipsAndDeletes() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val n = 3000L; val ms = n * 20
         val old = (wt0 - 3_500_000) / 1000; val a = (wt0 - 3_000_000) / 1000; val b = (wt0 - 2_000_000) / 1000
         val c = (wt0 - 1_000_000) / 1000; val d = (wt0 - 500_000) / 1000
@@ -2868,7 +2870,7 @@ class BeanTest {
     /** No coverage (offline, or a server without GET /api/coverage: 404): as before, every file since this phone's bind
      *  read whole, none deleted while its pieces wait to go up; said once. */
     @Test fun noCoverageAsBefore() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val n = 3000L; val a = (wt0 - 3_000_000) / 1000
         bean.listed[a] = n * 20
         bean.onTransfer = { file, from, _ -> bean.header(file, n * Bean.UNIT); bean.units(file, (from until n).toList(), last = n - 1, ms = 1); bean.complete(file) }
@@ -2887,7 +2889,7 @@ class BeanTest {
      *  the file deleted unread): 3 s missing mid-file, 3.5 s at each end, a 7 s file of which it has 0.2 s (3 %), 3.9 s
      *  of every 10 s (61 %), 3.9 s of every 5 s (22 %). */
     @Test fun coverageHolesRead() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0)
         val f = (0 until 5L).map { (wt0 - 3_000_000 + it * 100_000) / 1000 }
         val ms = listOf(60_000L, 60_000L, 7000L, 60_000L, 60_000L)
@@ -2909,7 +2911,7 @@ class BeanTest {
 
     /** Files over 31 days apart: asked in parts of 31 days at most (the server's limit, a 400 past it), both had. */
     @Test fun coverageOver31Days() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val n = 3000L; val ms = n * 20
         val a = (wt0 - 40 * 86_400_000L) / 1000; val b = (wt0 - 3_000_000) / 1000
         for (x in listOf(a, b)) bean.listed[x] = ms
@@ -2927,7 +2929,7 @@ class BeanTest {
      *  the file being recorded is read live while it is asked; the backlog waits for its first answer (what the server
      *  has is not read), then the file the server has whole is read for its length only and goes off the bean. */
     @Test fun coverageOffTheLink() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); bean.holdCover = true
         val n = 3000L; val ms = n * 20; val a = (wt0 - 3_000_000) / 1000; val o = (wt0 - 10_000) / 1000
         bean.listed[a] = ms; bean.listed[o] = 0; bean.recording = true; bean.open = o
@@ -2956,7 +2958,7 @@ class BeanTest {
      *  lacked): x lacks only those, y a hole mid-file too. y's hole is read first (x only for its length), then, nothing
      *  else lacking, the margins on BLE; once those pieces are up, both whole: off the bean. */
     @Test fun coverageMarginsLast() {
-        val dir = Files.createTempDirectory("bean").toFile(); val chunks = File(dir, "chunks")
+        val dir = tmp.newFolder(); val chunks = File(dir, "chunks")
         val bean = FakeBean(wt0); val n = 6000L; val ms = n * 20
         val x = (wt0 - 3_000_000) / 1000; val y = (wt0 - 2_000_000) / 1000
         bean.listed[x] = ms; bean.listed[y] = ms
@@ -2976,7 +2978,7 @@ class BeanTest {
     /** Over Wi-Fi cover()'s margins are not read (the bean sends on to the end): a lacks only its first and last 200
      *  units, which the server has, b a hole of 500 it lacks. b is read, then Wi-Fi ends, a's margins left to BLE. */
     @Test fun wifiSkipsMargins() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 600; val b = wt0 / 1000 - 300
         bean.listed[a] = 60_000; bean.listed[b] = 60_000
         File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":3000,"r":0,"h":[[200,2800]]},"$b":{"a":${b * 1000},"t":3000,"r":0,"h":[[500,3000]]}}""")
@@ -2997,7 +2999,7 @@ class BeanTest {
     /** Wi-Fi waits for the first coverage too (the review of #428: tapped while it was asked, the hotspot went on a file the
      *  server had whole): nothing read meanwhile; once it is in, nothing over Wi-Fi, then on BLE its length only, off the bean. */
     @Test fun wifiWaitsForCoverage() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); bean.holdCover = true
         val n = 3000L; val ms = n * 20; val a = (wt0 - 3_000_000) / 1000
         bean.listed[a] = ms
@@ -3021,7 +3023,7 @@ class BeanTest {
     /** Over Wi-Fi no margins of a file of unknown length either (the review of #428: hole() has one in it always, so Wi-Fi
      *  went on the oldest file from its start): a and u lack only the margins the server has; nothing over Wi-Fi. */
     @Test fun wifiSkipsUnknownMargins() {
-        val dir = Files.createTempDirectory("bean").toFile()
+        val dir = tmp.newFolder()
         val bean = FakeBean(wt0); val a = wt0 / 1000 - 600; val u = wt0 / 1000 - 300
         bean.listed[a] = 60_000; bean.listed[u] = 60_000
         File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":3000,"r":0,"h":[[200,2800]]},"$u":{"a":${u * 1000},"t":-1,"r":0,"h":[[200,2800]]}}""")

@@ -6,7 +6,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -17,7 +19,6 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.nio.file.Files
 import java.security.KeyStore
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -30,6 +31,7 @@ import kotlin.concurrent.thread
 /** BeanWifi against a fake Net (no Android): the join's outcomes, and its WebSocket against one served here (plain TCP on
  *  127.0.0.1 in place of the bean's pinned TLS, which AndroidNet does). */
 class BeanWifiTest {
+    @get:Rule val tmp = TemporaryFolder()  // deleted after each test, failed or not
     private val endpoint = byteArrayOf(1, 0x2B, 0xA8.toByte(), 0xC0.toByte(), 0xBB.toByte(), 1)  // 192.168.43.1:443
 
     private class Net(val joined: Boolean?, val port: Int = 0, val pin: String? = null, var udpFails: Int = 0,
@@ -276,7 +278,7 @@ class BeanWifiTest {
 
     /** A certificate of its own, made here (keytool): refused as not the bean's (Pin, what it is), taken when it is the pin. */
     @Test fun tlsPinsTheCertificate() {
-        val dir = Files.createTempDirectory("tls").toFile(); val ks = File(dir, "k.p12")
+        val dir = tmp.newFolder(); val ks = File(dir, "k.p12")
         val keytool = File(System.getProperty("java.home"), "bin/keytool").path
         val p = ProcessBuilder(keytool, "-genkeypair", "-keyalg", "RSA", "-keysize", "2048", "-alias", "bean", "-dname", "CN=bean",
             "-validity", "2", "-storetype", "PKCS12", "-keystore", ks.path, "-storepass", "testpass", "-keypass", "testpass")
