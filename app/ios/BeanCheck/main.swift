@@ -825,7 +825,8 @@ do {
   check([f["hotspot_on"] as? Bool, f["last_read"] as? String == "all", f["last_read_why"] as? String == "都取到了"], [false, true, true], "left: closed; the round's end")
   let closed1 = f["hotspot_closed_at"] as! Int64
   check(closed1 >= opened1, true)
-  // BLE back (1A/02 answered: closed already, kept), two minutes, then another tap whose join fails
+  // BLE back 5 s on (1A/02 answered: closed already, kept), two minutes, then another tap whose join fails
+  bean.t += 5_000
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(sync.timeline.fields(bean.t, [:])["ble_sessions"] as? Int, 2)
   check(sync.timeline.fields(bean.t, [:])["hotspot_closed_at"] as? Int64, closed1, "closed already: kept")

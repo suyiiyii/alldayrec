@@ -1667,7 +1667,8 @@ class BeanTest {
         assertEquals("left: closed; the round's end", listOf(false, "all", "都取到了"), listOf(f["hotspot_on"], f["last_read"], f["last_read_why"]))
         val closed1 = f["hotspot_closed_at"] as Long
         assertTrue(closed1 >= opened1)
-        // BLE back (1A/02 answered: closed already, kept), two minutes, then another tap whose join fails
+        // BLE back 5 s on (1A/02 answered: closed already, kept), two minutes, then another tap whose join fails
+        bean.now += 5_000
         assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
         assertEquals(2, sync.timeline.fields(bean.now, emptyMap())["ble_sessions"])
         assertEquals("closed already: kept", closed1, sync.timeline.fields(bean.now, emptyMap())["hotspot_closed_at"])
