@@ -3028,12 +3028,12 @@ do {
   d.stop()
   Thread.sleep(forTimeInterval: 0.05)
   check(d.sent >= 5 && d.failed == 0 && !d.on, true, "to a port nobody listens on: sent \(d.sent), failed \(d.failed) (errno \(d.lastError))")
-  let f = UdpKeep(host: "255.255.255.255", port: 9, ifname: nil, q: q)!  // broadcast, not allowed on the socket: each send refused
+  let f = UdpKeep(host: "255.255.255.255", port: 9, ifname: nil, q: q)!  // broadcast: refused (EACCES, or no route on CI)
   f.start { 20 }
   Thread.sleep(forTimeInterval: 0.15)
   f.stop()
   Thread.sleep(forTimeInterval: 0.05)
-  check([f.sent, f.failed >= 3 ? 1 : 0, Int(f.lastError)], [0, 1, Int(EACCES)], "a send refused: counted as failed, and it goes on")
+  check([f.sent, f.failed >= 3 ? 1 : 0, f.lastError != 0 ? 1 : 0], [0, 1, 1], "a send refused: counted as failed (errno \(f.lastError)), and it goes on")
   check(UdpKeep(host: "nope", port: 1, ifname: nil, q: q) == nil, true, "no such address: none")
   check(UdpKeep(host: "127.0.0.1", port: 1, ifname: "no-such-if0", q: q) == nil, true, "no such interface: none")
 }
