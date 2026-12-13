@@ -148,7 +148,7 @@ class BeanWifi(private val ssid: String, private val password: String, private v
             throw Bean.Fail("socket: $why", "beanWifiNoSocket")
         }
         log("bean_wifi_socket", "连上豆子的 WebSocket（第 $tries 次，${mono() - joinedAt} ms），证书指纹对上 $PIN", null,
-            mapOf("ms" to mono() - joinedAt, "tries" to tries, "pin" to PIN) + socketFields() + net.context())
+            mapOf("ms" to mono() - joinedAt, "tries" to tries, "pin" to PIN) + socketFields() + net.context() + Bean.Timeline.atJoin)
     }
 
     /** The phone's address on the hotspot (its DHCP gives 192.168.43.x), within 20 s; null: said joined and is not. */
@@ -251,7 +251,7 @@ class BeanWifi(private val ssid: String, private val password: String, private v
         socket = null; out = null
         try { old?.close() } catch (_: Exception) {}
         connect(5_000)
-        log("bean_wifi_socket", "同一个热点上新开了 WebSocket", null, mapOf("reconnect" to true) + socketFields() + net.context())
+        log("bean_wifi_socket", "同一个热点上新开了 WebSocket", null, mapOf("reconnect" to true) + socketFields() + net.context() + Bean.Timeline.atJoin)
     }
 
     /** Each message as it comes: binary frames, or frames as hex text (OK, ACK and the like are not); pings answered.

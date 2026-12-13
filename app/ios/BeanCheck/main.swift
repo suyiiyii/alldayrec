@@ -790,6 +790,66 @@ do {
   check(bean.transfers.count, 1, "all of it here: nothing more over BLE")
 }
 
+/// The timeline (SU-722): BLE connections, each hotspot's open and close (the close: the phone left it), the gap from
+/// the close before, the round before's end, the phone's heat and low power mode; in /state and, as at the join, for
+/// bean_wifi_socket (Bean.Timeline.atJoin); null where not known yet.
+do {
+  let dir = tmp(), chunks = dir.appendingPathComponent("chunks")
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000
+  bean.list(a, 60_000); bean.wifiAsk = true
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: chunks, io: bean)
+  check(json(sync.timeline.fields(bean.t, [:])),
+        json(["ble_sessions": 0, "ble_ms": NSNull(), "hotspot_opens": 0, "hotspot_on": false, "hotspot_opened_at": NSNull(), "hotspot_closed_at": NSNull(),
+              "hotspot_gap_ms": NSNull(), "last_read": NSNull(), "last_read_why": NSNull(), "thermal": NSNull(), "low_power": NSNull()] as [String: Any]),
+        "nothing yet, no phone state: null")
+  let hot = sync.timeline.fields(bean.t, ["thermal": "serious", "low_power": true, "call": false])
+  check([hot["thermal"] as? String, "\(hot["low_power"]!)"], ["serious", "true"], "the phone's heat and low power mode, as phoneState() says")
+  check(hot["call"] == nil, true, "nothing else of it")
+  var atJoin: [[String: Any]] = []
+  bean.onJoin = { atJoin.append(Bean.Timeline.atJoin) }
+  bean.onTransfer = { file, from, _ in
+    bean.header(file, 3000 * Int64(Bean.unit)); bean.units(file, Array(from..<3000), last: 2999, ms: 1); bean.complete(file)
+  }
+  bean.script = Array(repeating: {}, count: 40)
+  let s0 = bean.t
+  _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(atJoin.count, 1)
+  check([atJoin[0]["ble_sessions"] as? Int, atJoin[0]["hotspot_opens"] as? Int], [1, 1])
+  check([atJoin[0]["hotspot_on"] as? Bool, atJoin[0]["hotspot_gap_ms"] is NSNull, atJoin[0]["last_read"] is NSNull, atJoin[0]["hotspot_closed_at"] is NSNull],
+        [true, true, true, true], "the first hotspot: no close before it, no round before it")
+  let opened1 = atJoin[0]["hotspot_opened_at"] as! Int64
+  check(opened1 >= s0, true)
+  check((atJoin[0]["ble_ms"] as! Int64) == opened1 - s0, true, "BLE's connection to the join")
+  var f = sync.timeline.fields(bean.t, [:])
+  check([f["hotspot_on"] as? Bool, f["last_read"] as? String == "all", f["last_read_why"] as? String == "都取到了"], [false, true, true], "left: closed; the round's end")
+  let closed1 = f["hotspot_closed_at"] as! Int64
+  check(closed1 >= opened1, true)
+  // BLE back (1A/02 answered: closed already, kept), two minutes, then another tap whose join fails
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(sync.timeline.fields(bean.t, [:])["ble_sessions"] as? Int, 2)
+  check(sync.timeline.fields(bean.t, [:])["hotspot_closed_at"] as? Int64, closed1, "closed already: kept")
+  bean.t += 120_000
+  bean.list((bean.t - 300_000) / 1000, 60_000); bean.wifiAsk = true
+  bean.joinFails = [Bean.Fail("join: not on the hotspot after 4 tries", note: "beanWifiNoJoin")]
+  bean.script = Array(repeating: {}, count: 40)
+  BeanDebug.on = true
+  let s2 = bean.t
+  _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(atJoin.count, 2)
+  let gap = atJoin[1]["hotspot_gap_ms"] as! Int64, opened2 = atJoin[1]["hotspot_opened_at"] as! Int64
+  check(gap, opened2 - closed1, "this open after the close before")
+  check(gap >= 120_000 && opened2 >= s2, true)
+  check([atJoin[1]["ble_sessions"] as? Int, atJoin[1]["hotspot_opens"] as? Int], [3, 2])
+  check(atJoin[1]["last_read"] as? String, "all", "at the join: the round before's")
+  check(atJoin[1]["hotspot_closed_at"] as? Int64, closed1)
+  f = sync.timeline.fields(bean.t, [:])
+  check([f["last_read"] as? String, f["hotspot_on"] as? Bool == false ? "closed" : "on"], ["fail", "closed"], "the failed join: fail, left")
+  check((BeanDebug.snapshot["timeline"] as? [String: Any]).map { Set($0.keys) }, Set(f.keys), "in /state (as at its last second)")
+  BeanDebug.reset(); BeanDebug.on = false
+  func json(_ o: Any) -> String { String(decoding: try! JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]), as: UTF8.self) }
+}
+
 /// Over Wi-Fi the widest hole first (11-24): an older file lacking only its first 200 units, a newer one 2500 units from
 /// 500. The bean sends to the end of each, so the newer one goes first, from 500, and the older from 0 after it.
 do {

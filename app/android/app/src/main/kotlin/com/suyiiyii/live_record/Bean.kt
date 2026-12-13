@@ -236,6 +236,34 @@ object Bean {
 
     fun opus(key: ByteArray, nonce: ByteArray, s: Slice) = ctr(key, iv(nonce, s.seq), s.data)
 
+    /** The bean's hotspots and BLE connections since the app started, the round before's end, and the phone's heat and
+     *  power saver (DeviceLog.phone(), by Io.phoneState()) (SU-722), as on iOS (Bean.swift): for /state (BeanSync.snap())
+     *  and each socket's bean_wifi_socket (`atJoin`), to see where a run of stopped reads began. The bean's own uptime is
+     *  not here: its protocol has none (01/01 nor its pushes). */
+    class Timeline {
+        var bleSessions = 0; var bleAt = 0L  // connections since the app started; the latest's start (monotonic)
+        var opens = 0; var on = false
+        var openedAt: Long? = null; var closedAt: Long? = null; var closedMono: Long? = null  // wall clock, and the close's monotonic
+        var gapMs: Long? = null  // the latest open after the close before it
+        var lastEnd: String? = null; var lastWhy: String? = null  // the round before's: all, part, fail; and why it ended
+
+        fun connected(mono: Long) { bleSessions++; bleAt = mono }
+        fun opened(mono: Long, wall: Long) { gapMs = closedMono?.let { mono - it }; opens++; on = true; openedAt = wall }
+        /** The phone left it or the bean said it off (1A/02): the first of them, once an open. */
+        fun closed(mono: Long, wall: Long) { if (!on) return; on = false; closedMono = mono; closedAt = wall }
+        fun ended(end: String, why: String) { lastEnd = end; lastWhy = why }
+        /** `phone`: Io.phoneState(), its thermal and low_power taken (null without them). */
+        fun fields(mono: Long, phone: Map<String, Any?>): Map<String, Any?> = mapOf(
+            "ble_sessions" to bleSessions, "ble_ms" to (if (bleSessions > 0) mono - bleAt else null), "hotspot_opens" to opens, "hotspot_on" to on,
+            "hotspot_opened_at" to openedAt, "hotspot_closed_at" to closedAt, "hotspot_gap_ms" to gapMs,
+            "last_read" to lastEnd, "last_read_why" to lastWhy, "thermal" to phone["thermal"], "low_power" to phone["low_power"])
+
+        companion object {
+            /** The fields as they were when the socket's hotspot was joined (BeanWifi's bean_wifi_socket). */
+            @Volatile var atJoin: Map<String, Any?> = emptyMap()
+        }
+    }
+
     /** 01/01: battery (a level 0-9, or a percent above), charging, firmware, card, the case, recording now. */
     fun info(p: ByteArray): Map<String, Any?> {
         require(p.size >= 45) { "device info of ${p.size} B" }
@@ -632,6 +660,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     private var wifiReopens = 0  // hotspots opened anew after a read stopped mid-file, since the last tap (wifiLoop())
     private var wifiGot = 0; private var wifiTook = 0L  // since the last tap, all its hotspots: units over Wi-Fi, ms they took (wifiEnd())
     private var wifiEnded = 0L
+    val timeline = Bean.Timeline()  // since the app started (SU-722): /state, bean_wifi_socket
     private var wifiBattery: Any? = null  // for the log of the way back (wifiOff())
     @Volatile private var waiting: Pair<String, Long>? = null  // wifiWait(): the step BLE is waited for at, since when
     @Volatile private var startDone = false  // this connection's start is settled (sent, the bean was recording, or its
@@ -688,6 +717,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     /** One connection, from the key exchange until the link goes (io.receive throws). `steps`: the link's own, for the log. */
     fun session(since: Long, steps: String) {
         this.since = bind ?: since
+        timeline.connected(io.monotonicNow())
         reader = Bean.Reader(); inbox.clear(); xfer = null; needList = true; askedAt = io.now(); liveFile = 0; paused = false
         waiting = null
         val t = StringBuilder(steps)
@@ -923,7 +953,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             } },
             "xfer" to xfer?.let { mapOf("file" to it.file, "from" to it.from, "first" to it.first, "last" to it.last, "units" to it.units,
                 "dupes" to it.dupes, "live" to it.live, "realtime" to it.realtime, "debug" to it.debug, "upload" to it.keep) },
-            "wifi_reopens" to wifiReopens)
+            "wifi_reopens" to wifiReopens, "timeline" to timeline.fields(t, io.phoneState()))
     }
 
     /** Wi-Fi fast transfer (#431; by hand: the device page's button), as on iOS (Bean.swift). The bean opens a hotspot of
@@ -971,6 +1001,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         val a = try { hotspot = true; ask(Bean.wifiOn(ssid, password), 0x1A05, 45_000) }
         catch (e: IOException) {  // the bean dropped BLE for its hotspot before the answer came: not a link lost (a stop by hand holds)
             wifiOpen = true
+            timeline.opened(io.monotonicNow(), io.now())  // most likely: its BLE went for it
             io.log("bean_wifi_fail", "问热点时蓝牙先断了（$e），没拿到地址，回蓝牙", "warn", mapOf("step" to "hotspot"))
             wifiNote = say("beanWifiNoHotspot")
             wifiEnd("back", "fail")  // the next session's wifiOff() says done
@@ -990,13 +1021,15 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             wifiNote = say("beanWifiNoHotspot"); wifiEnd("done", "fail")
             return
         }
+        timeline.opened(io.monotonicNow(), io.now())
         io.log("bean_wifi_hotspot", "豆子开了热点 $ssid（$opened ms）：回复 ${Bean.hex(a.payload)}，地址 $at",
-            fields = mapOf("ms" to opened, "reply" to Bean.hex(a.payload), "endpoint" to at, "ssid" to ssid))
+            fields = mapOf("ms" to opened, "reply" to Bean.hex(a.payload), "endpoint" to at, "ssid" to ssid) + timeline.fields(io.monotonicNow(), io.phoneState()))
         overWifi = true; wifiUnits = 0; wifiDupes = 0
         files.values.forEach { it.wifiTries = 0 }
         state = say("beanWifi")
         wifiAt(mapOf("step" to "join", "try" to 1))  // io.wifiJoin says its tries and the socket's
         var t1 = io.monotonicNow(); var why: String; var rollover = false; var note: String? = null
+        Bean.Timeline.atJoin = timeline.fields(io.monotonicNow(), io.phoneState())
         try {
             try {
                 io.wifiJoin(ssid, password, a.payload)
@@ -1014,6 +1047,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             io.wifiLeave()
         }
         wifiEnded = io.monotonicNow()
+        timeline.closed(wifiEnded, io.now())
         val ms = maxOf(1L, wifiEnded - t1); val kb = wifiUnits.toLong() * Bean.UNIT / 1024
         val audio = wifiUnits * Bean.FRAME_MS; val x = audio.toDouble() / ms
         val q = queued().size  // what is still to go up: the bean gives faster than the phone uploads (11-08: 200× vs 40×)
@@ -1021,6 +1055,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             "%.0f KB/s，%.1f 倍实时".format(Locale.US, kb * 1000.0 / ms, x) + "；上传队列还有 $q 块", if (wifiUnits == 0) "warn" else null,
             mapOf("why" to why, "units" to wifiUnits, "kb" to kb, "ms" to ms, "kbps" to kb * 1000.0 / ms, "x" to x, "queued" to q))
         if (wifiUnits > 0) { wifiGot += wifiUnits; wifiTook += ms }
+        timeline.ended(if (wifiUnits == 0) "fail" else if (why == "都取到了") "all" else "part", why)
         // a new hotspot next (wifiLoop()): not over yet, the page goes on (the next session's wifiOff() leaves it)
         if (wifiNext) wifiAt(mapOf("step" to "reopen")) else wifiEnd("back", if (wifiUnits == 0) "fail" else if (why == "都取到了") "all" else "part")
         throw Again("Wi-Fi transfer over: $why", rollover)
@@ -1171,6 +1206,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         }
         try {
             val f = try { hotspot = true; ask(Bean.wifiOff(), 0x1A02, 5000) } finally { hotspot = false }
+            timeline.closed(io.monotonicNow(), io.now())  // if the phone had not left it (the app went before the join)
             io.log("bean_wifi_off", "关了热点（1A/02，状态 ${f.status}，" + (if (f.payload.isEmpty()) "回复不带数据）" else "回复 ${Bean.hex(f.payload)}）"),
                 fields = mapOf("reply" to Bean.hex(f.payload), "status" to f.status))
         } catch (e: IOException) {  // the next session sends it again, up to TRIES in all: a bean that never answers blocks no BLE sync

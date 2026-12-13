@@ -1640,6 +1640,56 @@ class BeanTest {
         assertEquals("all of it here: nothing more over BLE", 1, bean.transfers.size)
     }
 
+    /** The timeline (SU-722), as on iOS: BLE connections, each hotspot's open and close (the close: the phone left it), the
+     *  gap from the close before, the round before's end, the phone's heat and power saver; in /state and, as at the
+     *  join, for bean_wifi_socket (Bean.Timeline.atJoin); null where not known yet. */
+    @Test fun wifiTimeline() {
+        val dir = tmp.newFolder()
+        val bean = wifiBean()
+        bean.wifiAsk = true
+        val sync = wifiSync(bean, dir)
+        assertEquals("nothing yet, no phone state: null", mapOf("ble_sessions" to 0, "ble_ms" to null, "hotspot_opens" to 0, "hotspot_on" to false,
+            "hotspot_opened_at" to null, "hotspot_closed_at" to null, "hotspot_gap_ms" to null, "last_read" to null, "last_read_why" to null,
+            "thermal" to null, "low_power" to null), sync.timeline.fields(bean.now, emptyMap()))
+        val hot = sync.timeline.fields(bean.now, mapOf("thermal" to "severe", "low_power" to true, "call" to false))
+        assertEquals("the phone's heat and power saver, as phoneState() says", listOf("severe", true, false), listOf(hot["thermal"], hot["low_power"], "call" in hot))
+        val atJoin = mutableListOf<Map<String, Any?>>()
+        bean.onJoin = { atJoin += Bean.Timeline.atJoin }
+        val s0 = bean.now
+        assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertEquals(1, atJoin.size)
+        assertEquals(listOf(1, 1, true, null, null, null), listOf(atJoin[0]["ble_sessions"], atJoin[0]["hotspot_opens"], atJoin[0]["hotspot_on"],
+            atJoin[0]["hotspot_gap_ms"], atJoin[0]["last_read"], atJoin[0]["hotspot_closed_at"]))
+        val opened1 = atJoin[0]["hotspot_opened_at"] as Long
+        assertTrue(opened1 >= s0)
+        assertEquals("BLE's connection to the join", opened1 - s0, atJoin[0]["ble_ms"])
+        var f = sync.timeline.fields(bean.now, emptyMap())
+        assertEquals("left: closed; the round's end", listOf(false, "all", "都取到了"), listOf(f["hotspot_on"], f["last_read"], f["last_read_why"]))
+        val closed1 = f["hotspot_closed_at"] as Long
+        assertTrue(closed1 >= opened1)
+        // BLE back (1A/02 answered: closed already, kept), two minutes, then another tap whose join fails
+        assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertEquals(listOf(2, closed1), sync.timeline.fields(bean.now, emptyMap()).let { listOf(it["ble_sessions"], it["hotspot_closed_at"]) })
+        bean.now += 120_000
+        bean.listed[bean.now / 1000 - 300] = 60_000; bean.wifiAsk = true
+        bean.joinFails = IOException("join: not on the hotspot")
+        repeat(40) { bean.script += {} }
+        BeanDebug.on = true
+        try {
+            val s2 = bean.now
+            assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertEquals(2, atJoin.size)
+            val gap = atJoin[1]["hotspot_gap_ms"] as Long; val opened2 = atJoin[1]["hotspot_opened_at"] as Long
+            assertEquals("this open after the close before", opened2 - closed1, gap)
+            assertTrue(gap >= 120_000 && opened2 >= s2)
+            assertEquals("at the join: the round before's", listOf(3, 2, "all", closed1),
+                listOf(atJoin[1]["ble_sessions"], atJoin[1]["hotspot_opens"], atJoin[1]["last_read"], atJoin[1]["hotspot_closed_at"]))
+            f = sync.timeline.fields(bean.now, emptyMap())
+            assertEquals("the failed join: fail, left", listOf("fail", false), listOf(f["last_read"], f["hotspot_on"]))
+            assertEquals("in /state (as at its last second)", f.keys, (BeanDebug.snapshot["timeline"] as Map<*, *>).keys)
+        } finally { BeanDebug.on = false; BeanDebug.reset(); bean.joinFails = null }
+    }
+
     /** The debug interface's reads (SU-710), as on iOS: over Wi-Fi from a unit the phone has, to a unit, nothing uploaded,
      *  though nothing of it lacks; over BLE from a unit to a unit, what the phone lacked of it uploaded; neither a try. */
     @Test fun debugReads() {

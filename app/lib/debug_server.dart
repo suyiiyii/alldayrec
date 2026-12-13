@@ -5,7 +5,13 @@
 // What it does is not undone after: the agent asked for it (the owner, 12-12).
 //
 //   GET  /state               the link, the fast transfer's step, the backlog, the bean's files and the read under way,
-//                             the knobs, the phone (Recorder.status() and recorder() with the native debug state)
+//                             the knobs, the phone (Recorder.status() and recorder() with the native debug state);
+//                             its timeline (SU-722): ble_sessions since the app started, ble_ms of this connection,
+//                             hotspot_opens, hotspot_on, hotspot_opened_at and hotspot_closed_at (wall ms; closed: the
+//                             phone left it or the bean said it off), hotspot_gap_ms (the latest open after the close
+//                             before), last_read and last_read_why (the round before's: all, part, fail), thermal and
+//                             low_power; null: not known yet. Each socket's bean_wifi_socket has them as at its join.
+//                             The bean's own uptime is not there: its protocol has none
 //   GET  /events?after=N      the device log's events from number N on, as they come (SSE; poll=1: those so far as
 //                             JSON; kinds=bean_,debug_: by the start of their kind)
 //   POST /bean/read           {file, from, to?, via: wifi|ble, upload: true}: from that unit on, what the phone or the
