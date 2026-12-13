@@ -165,19 +165,22 @@ class BeanWifiTest {
     private val server = ServerSocket(0, 4, InetAddress.getLoopbackAddress())
     @org.junit.After fun closeServer() = server.close()
 
-    /** reconnect() (SU-722): the socket let go puts no end in the inbox, the new one's messages come; its own end is the
-     *  Wi-Fi's, as ever. */
+    /** reconnect() (SU-722): the socket let go puts no end in the inbox, what it put and was not read is gone (SU-758),
+     *  the new one's messages come; its own end is the Wi-Fi's, as ever. */
     @Test fun reconnectKeepsTheInbox() {
         val answer = byteArrayOf(0x09, 0xFF.toByte()) + ByteArray(12) { it.toByte() }
+        val stale = byteArrayOf(0x09, 0xFF.toByte()) + ByteArray(12) { 7 }
         val done = java.util.concurrent.CountDownLatch(1)
         val bean = thread {
-            serve(server) { i, _ -> try { while (i.read() >= 0) {} } catch (_: IOException) {} }  // till the phone lets it go
+            // a message the phone took in and nobody read (SU-758: not the new socket's), then on till the phone lets it go
+            serve(server) { i, o -> o.write(BeanWifi.frame(0x2, stale, null)); o.flush(); try { while (i.read() >= 0) {} } catch (_: IOException) {} }
             serve(server) { _, o -> o.write(BeanWifi.frame(0x2, answer, null)); o.flush(); done.await(5, java.util.concurrent.TimeUnit.SECONDS) }
         }
         val w = wifi(Net(true, server.localPort))
         w.open(endpoint)
+        Thread.sleep(500)  // the old socket's message in the inbox
         w.reconnect()
-        org.junit.Assert.assertArrayEquals("the new socket's message", answer, w.receive(5000))
+        org.junit.Assert.assertArrayEquals("the new socket's message, not the old one's", answer, w.receive(5000))
         org.junit.Assert.assertNull("no end from the one let go", w.receive(500))
         done.countDown()
         assertThrows(IOException::class.java) { w.receive(5000) }
