@@ -1073,6 +1073,36 @@ do {
   check(bean.deleted, [a, a, a], "deleted once more in the new run")
 }
 
+/// keep_files (SU-722): while it is on, prune() sends no delete at all, each file it leaves said once; /bean/delete still
+/// deletes; off again, prune() deletes as before (nothing about the files left was noted).
+do {
+  let dir = tmp(), state = dir.appendingPathComponent("state.json"), chunks = dir.appendingPathComponent("chunks")
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000, b = (t0 - 500_000) / 1000
+  try "{\"\(a)\":{\"a\":\(a * 1000),\"t\":3000,\"h\":[[0,3000]]},\"\(b)\":{\"a\":\(b * 1000),\"t\":3000,\"h\":[[0,3000]]}}"
+    .write(to: state, atomically: true, encoding: .utf8)
+  bean.list(a, 60_000); bean.list(b, 60_000)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: chunks, io: bean)
+  bean.confirmed = { sync.deletable }
+  func run(_ steps: Int = 30) { bean.script = Array(repeating: {}, count: steps); _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") } }
+  BeanDebug.reset()
+  _ = BeanDebug.set(["keep_files": true])
+  run(); run()
+  check(bean.sent.contains { $0[5] == 0x1A && $0[6] == 0x10 }, false, "keep_files: no delete sent")
+  check(bean.logs.filter { $0.0 == "bean_delete" }.map(\.1), ["keep_files 开着，豆子上的文件 \(a) 没删", "keep_files 开着，豆子上的文件 \(b) 没删"],
+        "each file said once over two connections")
+  check(bean.transfers, [], "whole on the server: not read either")
+  BeanDebug.ask(["do": "delete", "file": a])
+  run(10)
+  check(bean.deleted, [a], "/bean/delete deletes with keep_files on")
+  _ = BeanDebug.set(["keep_files": false])
+  run(10)
+  check(bean.deleted, [a, b], "off: prune() deletes again")
+  check(bean.logs.last { $0.0 == "bean_delete" }?.1.hasPrefix("豆子上的文件 \(b) 删了"), true)
+  BeanDebug.reset()
+  check(BeanDebug.keepFiles, false)
+}
+
 /// A closed file the bean gives no unit of (its header, then none in 30 s; or code 4 on and on: 20 a read, then a new
 /// connection), never deleted here: after `tries` such reads the server's spans say. They lack 1.4 s of it (the server's
 /// own gap, within marginUnits): had, deleted once, not read again, the next file read. They lack 5 s, 10 s, all of it, or
@@ -2926,6 +2956,11 @@ do {
   check(kept().count, BeanDebug.frameCap)
   check(BeanDebug.framesKept["dropped"] as? Int, 3, "the three oldest gone")
   check(kept().first?["ms"] as? Int64, 10)
+  _ = BeanDebug.set(["frame_log": true])
+  check(kept().count, BeanDebug.frameCap, "on already: kept")
+  _ = BeanDebug.set(["frame_log": false]); _ = BeanDebug.set(["frame_log": true])
+  check([kept().count, BeanDebug.framesKept["dropped"] as? Int ?? -1], [0, 0], "turned on: emptied")
+  for i in 0..<(BeanDebug.frameCap + 2) { BeanDebug.frame(Int64(i), "in", "pong", []) }
   BeanDebug.reset()
   check([kept().count, BeanDebug.framesKept["dropped"] as? Int ?? -1], [0, 0])
   check(BeanDebug.frameLog, false)
@@ -2994,13 +3029,16 @@ do {
     bean.list(a, 60_000)
     let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
     BeanDebug.reset()
-    _ = BeanDebug.set(["stall_s": 2, "reasks": 1])
+    _ = BeanDebug.set(["stall_s": 2, "reasks": 1, "frame_log": true])
+    for i in 0..<(BeanDebug.frameCap + 2) { BeanDebug.frame(Int64(i), "in", "pong", []) }  // a read before this one's
     bean.onTransfer = { file, from, _ in
       if from == 100 { bean.header(file, 3000 * Int64(Bean.unit)); bean.units(file, Array(100..<300), ms: 1) } else { bean.header(file, 0, code: 4) }
     }
     BeanDebug.ask(["do": "read", "file": a, "from": 100, "via": "wifi", "upload": false])
     bean.script = Array(repeating: {}, count: 80)
     _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+    check([(BeanDebug.framesKept["frames"] as! [Any]).count, BeanDebug.framesKept["dropped"] as? Int ?? -1], [0, 0],
+          "a debug read begun: the frames before it gone (the fake bean has no socket to log any)")
     check(bean.transfers.map { $0[1] }, [100, 300])
     check(bean.logs.contains { $0.0 == "bean_wifi_reask" && $0.1.contains("读到单元 299 为止，不是读完") }, true, "\(bean.logs.filter { $0.0.hasPrefix("bean_wifi") || $0.0 == "bean_xfer" })")
   }

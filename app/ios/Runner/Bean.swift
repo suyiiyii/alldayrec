@@ -331,6 +331,10 @@ enum BeanDebug {
   @Shared static var frameLog = false  // each WebSocket frame kept (frame()), the latest frameCap; pings answered by hand
   static let frameCap = 5000
   private static var frames: [[String: Any]] = [], dropped = 0
+  /// The bean's files left on it, whatever the server has (prune(): each said once, in `keptSaid`), so a test reads one
+  /// again and again; /bean/delete still deletes.
+  @Shared static var keepFiles = false
+  private static var keptSaid: Set<Int64> = []
 
   static func ask(_ a: [String: Any]) { lock.lock(); asks.append(a); lock.unlock() }
   static func peek() -> [String: Any]? { lock.lock(); defer { lock.unlock() }; return asks.first }
@@ -338,7 +342,8 @@ enum BeanDebug {
   static var queued: Int { lock.lock(); defer { lock.unlock() }; return asks.count }
   static var flags: [String: Any] {
     ["stall_s": stallMs / 1000, "reopens": reopens, "auto_start": autoStart, "max_kbps": maxKbps, "reasks": reasks,
-     "ecn": ecn, "ack_stretch": ackStretch, "reconnect_s": reconnectMs / 1000, "reconnects": reconnects, "frame_log": frameLog]
+     "ecn": ecn, "ack_stretch": ackStretch, "reconnect_s": reconnectMs / 1000, "reconnects": reconnects, "frame_log": frameLog,
+     "keep_files": keepFiles]
   }
   /// What /flags sets (debug_server.dart says which and their ranges): the knobs as they are now.
   static func set(_ f: [String: Any]) -> [String: Any] {
@@ -351,7 +356,8 @@ enum BeanDebug {
     if let v = f["ack_stretch"] as? Bool { ackStretch = v }
     if let v = f["reconnect_s"] as? Int { reconnectMs = Int64(max(0, v)) * 1000 }
     if let v = f["reconnects"] as? Int { reconnects = max(0, v) }
-    if let v = f["frame_log"] as? Bool { frameLog = v }
+    if let v = f["frame_log"] as? Bool { if v && !frameLog { clearFrames() }; frameLog = v }
+    if let v = f["keep_files"] as? Bool { keepFiles = v }
     return flags
   }
   /// A WebSocket frame (`ms`: monotonic, `dir`: in or out, `op`: binary, text, ping, pong, close) while frame_log is on:
@@ -365,6 +371,10 @@ enum BeanDebug {
     if frames.count > frameCap { frames.removeFirst(); dropped += 1 }
     lock.unlock()
   }
+  /// The frames kept so far gone: frame_log turned on, a debug read begun (BeanSync.debug()), so none of before mixes in.
+  static func clearFrames() { lock.lock(); frames = []; dropped = 0; lock.unlock() }
+  /// Whether file `id`, left on the bean by keep_files, is said for the first time since the interface opened.
+  static func firstKept(_ id: Int64) -> Bool { lock.lock(); defer { lock.unlock() }; return keptSaid.insert(id).inserted }
   /// GET /bean/frames: those kept, oldest first, and how many went for room.
   static var framesKept: [String: Any] { lock.lock(); defer { lock.unlock() }; return ["frames": frames, "dropped": dropped] }
   /// How long the next socket read still waits, a message of `size` bytes having come and `ms` gone since the read
@@ -380,9 +390,9 @@ enum BeanDebug {
     return under
   }
   static func reset() {
-    lock.lock(); asks = []; frames = []; dropped = 0; lock.unlock()
+    lock.lock(); asks = []; frames = []; dropped = 0; keptSaid = []; lock.unlock()
     snapshot = [:]; stopWifi = false; stallMs = 10_000; reopens = BeanSync.reopens; autoStart = true; maxKbps = 0; reasks = 0
-    ecn = true; ackStretch = true; reconnectMs = 0; reconnects = 3; frameLog = false
+    ecn = true; ackStretch = true; reconnectMs = 0; reconnects = 3; frameLog = false; keepFiles = false
   }
 }
 
@@ -878,6 +888,7 @@ final class BeanSync {
       switch what {
       case "read":
         guard let file = n("file") else { return said("读文件没给文件号", "warn") }
+        BeanDebug.clearFrames()
         let from = max(0, n("from") ?? 0), to = n("to") ?? -1, keep = a["upload"] as? Bool ?? true
         let range = "文件 \(file) 单元 \(from) 起" + (to >= from ? "到 \(to)" : "到结尾") + (keep ? "" : "，不上传")
         if a["via"] as? String == "ble" {
@@ -1568,6 +1579,10 @@ final class BeanSync {
   /// be read by anyone near while no phone is connected; Feishu deletes too). An unclear answer leaves the file.
   private func prune() throws {
     for id in confirmed() + ghosts.sorted() where !kept.contains(id) {
+      if BeanDebug.keepFiles {  // SU-722: nothing noted, so with it off the next prune() deletes as ever
+        if BeanDebug.firstKept(id) { log("bean_delete", "keep_files 开着，豆子上的文件 \(id) 没删", fields: ["file": id, "keep_files": true]) }
+        continue
+      }
       let again = ghosts.contains(id)
       if again { kept.insert(id) }  // listed again after it went: once an app run, whatever the answer
       deletable = [id]

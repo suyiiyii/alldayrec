@@ -14,7 +14,7 @@
 //                             (off: {stopping: whether one was under way, step})
 //   POST /bean/record         {on}: the bean records, or stops; stopped, the app does not start it again on the next
 //                             connect either (auto_start false) until the interface closes
-//   POST /bean/delete         {file}: that file off the bean, whatever the server has of it
+//   POST /bean/delete         {file}: that file off the bean, whatever the server has of it (keep_files or not)
 //   POST /bean/unbind         as the recorder page's 解除绑定
 //   GET  /bean/frames         {frames, dropped}: the WebSocket frames frame_log kept (the latest 5000: ms monotonic,
 //                             dir in|out, op, len, cmd, first and last unit), and how many went for room
@@ -24,7 +24,9 @@
 //                             ack_stretch (iOS only, else 400: the bean's TCP without ECN, without stretched ACKs),
 //                             reconnect_s 0–60 (0: off; below stall_s, no unit this long: a new socket on the same
 //                             hotspot from the next unit, up to reconnects 0–20 times a hotspot, 3), frame_log (the
-//                             frames kept for /bean/frames; on iOS pings answered by the app then)}: until the
+//                             frames kept for /bean/frames, emptied when it turns on and when a /bean/read begins;
+//                             on iOS pings answered by the app then), keep_files (the app deletes no file off the bean
+//                             itself, the server's whole ones too; each left logged once as bean_delete)}: until the
 //                             interface closes; any other key or kind of value 400
 //   POST /off                 closes it
 //
@@ -221,7 +223,7 @@ class DebugServer {
             'reopens' || 'reasks' || 'reconnects' => value is int && value >= 0 && value <= 20,
             'reconnect_s' => value is int && value >= 0 && value <= 60,
             'max_kbps' => value is int && value >= 0 && value <= 100000,
-            'auto_start' || 'keepalive' || 'frame_log' => value is bool,
+            'auto_start' || 'keepalive' || 'frame_log' || 'keep_files' => value is bool,
             // NWProtocolTCP's options: Android's sockets have no such knob
             'ecn' || 'ack_stretch' => ios ? value is bool : throw _Bad('$key: iOS only'),
             _ => throw _Bad('no such flag: $key'),
