@@ -17,7 +17,13 @@
 //                             none to shutdown); null: not known yet. bean_wifi_hotspot and each socket's
 //                             bean_wifi_socket have them as at the open. info_raw and info_raw_ms, here only: the
 //                             bean's latest 01/01 answer (hex) and when (monotonic). Its uptime is in none of 01/01's
-//                             named fields: whether bytes 56-57 or 62 on, unnamed upstream, count up shows there
+//                             named fields: whether bytes 56-57 or 62 on, unnamed upstream, count up shows there.
+//                             wifi_read, this (or the last) Wi-Fi round's units: units come, dupes the phone had
+//                             (uploading, those sent again too: they are had by then), again (sent again by the
+//                             bean; one skipped and sent later is not), new, lost (skipped and not sent later),
+//                             short (not come by a transfer's end; not counted when one ends failed, by BLE going or
+//                             by the debug interface); xfer's again, lost and filled (skipped, sent later) so far.
+//                             bean_xfer and bean_wifi_done say the same
 //   GET  /events?after=N      the device log's events from number N on, as they come (SSE; poll=1: those so far as
 //                             JSON; kinds=bean_,debug_: by the start of their kind)
 //   POST /bean/read           {file, from, to?, via: wifi|ble, upload: true}: from that unit on, what the phone or the
