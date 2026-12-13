@@ -1744,6 +1744,11 @@ class BeanTest {
             assertEquals(BeanDebug.FRAME_CAP, kept().size)
             assertEquals("the three oldest gone", 3, BeanDebug.framesKept()["dropped"])
             assertEquals(10L, kept().first()["ms"])
+            BeanDebug.set(mapOf("frame_log" to true))
+            assertEquals("on already: kept", BeanDebug.FRAME_CAP, kept().size)
+            BeanDebug.set(mapOf("frame_log" to false)); BeanDebug.set(mapOf("frame_log" to true))
+            assertEquals("turned on: emptied", listOf(0, 0), listOf(kept().size, BeanDebug.framesKept()["dropped"]))
+            repeat(BeanDebug.FRAME_CAP + 2) { BeanDebug.frame(it.toLong(), "in", "pong", ByteArray(0)) }
         } finally { BeanDebug.reset() }
         assertEquals(listOf(0, 0), listOf(kept().size, BeanDebug.framesKept()["dropped"]))
         assertFalse(BeanDebug.frameLog)
@@ -1761,6 +1766,7 @@ class BeanTest {
             val sync = wifiSync(bean, dir)
             BeanDebug.reset(); BeanDebug.on = true
             BeanDebug.set(flags)
+            repeat(BeanDebug.FRAME_CAP + 2) { BeanDebug.frame(it.toLong(), "in", "pong", ByteArray(0)) }  // a read before (frame_log on)
             bean.onTransfer = { file, from, _ ->
                 if (answer != null) answer(bean, file, from) else {
                     bean.header(file, 3000L * Bean.UNIT); bean.units(file, (from until from + 200).toList(), ms = 1)
@@ -1794,12 +1800,15 @@ class BeanTest {
             run(mapOf("reasks" to 1)) { b, file, _ -> b.header(file, 3000L * Bean.UNIT) }.let { (b, a2) ->
                 assertEquals("from 100 again, not 0", listOf(Triple(a2, 100L, false), Triple(a2, 100L, false)), b.transfers)
             }
-            // asked again and the bean says busy (code 4): said so, not as a read that got through
-            run(mapOf("stall_s" to 2, "reasks" to 1)) { b, file, from ->
+            // asked again and the bean says busy (code 4): said so, not as a read that got through. The frames of a read
+            // before it (frame_log on) gone once this one begins: the fake bean has no socket to log any
+            run(mapOf("stall_s" to 2, "reasks" to 1, "frame_log" to true)) { b, file, from ->
                 if (from == 100L) { b.header(file, 3000L * Bean.UNIT); b.units(file, (100L until 300L).toList(), ms = 1) } else b.header(file, 0, code = 4)
             }.let { (b, _) ->
                 assertEquals(listOf(100L, 300L), b.transfers.map { it.second })
                 assertTrue("${b.logs}", b.logs.any { it.first == "bean_wifi_reask" && "读到单元 299 为止，不是读完" in it.second })
+                assertEquals("a debug read begun: the frames before it gone", listOf(0, 0),
+                    listOf((BeanDebug.framesKept()["frames"] as List<*>).size, BeanDebug.framesKept()["dropped"]))
             }
         } finally { BeanDebug.on = false; BeanDebug.reset() }
     }
@@ -2505,6 +2514,34 @@ class BeanTest {
         run()
         assertEquals("never read after a restart", 0, bean.transfers.size)
         assertEquals("deleted once more in the new run", listOf(a, a, a), bean.deleted)
+    }
+
+    /** keep_files (SU-722): while it is on, prune() sends no delete at all, each file it leaves said once; /bean/delete
+     *  still deletes; off again, prune() deletes as before (nothing about the files left was noted). */
+    @Test fun keepFiles() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = FakeBean(wt0); val a = wt0 / 1000 - 600; val b = wt0 / 1000 - 500
+        File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":3000,"h":[[0,3000]]},"$b":{"a":${b * 1000},"t":3000,"h":[[0,3000]]}}""")
+        bean.listed[a] = 60_000; bean.listed[b] = 60_000
+        val sync = wifiSync(bean, dir)
+        fun run(steps: Int = 30) { repeat(steps) { bean.script += {} }; assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") } }
+        BeanDebug.reset()
+        try {
+            BeanDebug.set(mapOf("keep_files" to true))
+            run(); run()
+            assertFalse("keep_files: no delete sent", bean.sent.any { it[5] == 0x1A.toByte() && it[6] == 0x10.toByte() })
+            assertEquals("each file said once over two connections", listOf("keep_files 开着，豆子上的文件 $a 没删", "keep_files 开着，豆子上的文件 $b 没删"),
+                bean.logs.filter { it.first == "bean_delete" }.map { it.second })
+            assertEquals("whole on the server: not read either", 0, bean.transfers.size)
+            BeanDebug.ask(mapOf("do" to "delete", "file" to a))
+            run(10)
+            assertEquals("/bean/delete deletes with keep_files on", listOf(a), bean.deleted)
+            BeanDebug.set(mapOf("keep_files" to false))
+            run(10)
+            assertEquals("off: prune() deletes again", listOf(a, b), bean.deleted)
+            assertTrue(bean.logs.last { it.first == "bean_delete" }.second.startsWith("豆子上的文件 $b 删了"))
+        } finally { BeanDebug.reset() }
+        assertFalse(BeanDebug.keepFiles)
     }
 
     /** A closed file the bean gives no unit of (its header, then none in 30 s; or code 4 on and on: 20 a read, then a new

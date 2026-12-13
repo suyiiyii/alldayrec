@@ -28,6 +28,10 @@ handshake 5 s each). {"ecn": false} / {"ack_stretch": false}: iOS only (400 on A
 or without stretched ACKs, from its next socket. {"frame_log": true} keeps the latest 5000 WebSocket frames:
 `call GET /bean/frames > frames.json` takes them, {frames, dropped}. Turn it on before the socket opens: on iOS only
 a socket opened with it on has the app answer pings itself, so pings and pongs show (the others' pings never reach it).
+The frames (and "dropped") are emptied when frame_log turns on and when each /bean/read begins: take them before the
+next read. {"keep_files": true}: the app deletes nothing off the bean by itself, not even the files the server has
+whole, so one file can be read again and again; each file it leaves is logged once (bean_delete). POST /bean/delete
+still deletes. Off again (or the interface closed), the next check deletes as before.
 The token: --token or APPDEBUG_TOKEN. Who calls (the device log's caller): --caller, else "appdebug".
 """
 import argparse

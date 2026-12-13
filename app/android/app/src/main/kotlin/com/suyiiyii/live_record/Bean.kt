@@ -331,13 +331,18 @@ object BeanDebug {
     const val FRAME_CAP = 5000
     private val frames = ArrayDeque<Map<String, Any?>>()
     private var dropped = 0
+    /** The bean's files left on it, whatever the server has (prune(): each said once, in `keptSaid`), so a test reads
+     *  one again and again; /bean/delete still deletes. */
+    @Volatile var keepFiles = false
+    private val keptSaid = mutableSetOf<Long>()
 
     @Synchronized fun ask(a: Map<String, Any?>) { asks.addLast(a) }
     @Synchronized fun peek(): Map<String, Any?>? = asks.firstOrNull()
     @Synchronized fun pop() { asks.removeFirstOrNull() }
     @Synchronized fun queued() = asks.size
     fun flags() = mapOf("stall_s" to stallMs / 1000, "reopens" to reopens, "auto_start" to autoStart, "keepalive" to keepalive,
-        "max_kbps" to maxKbps, "reasks" to reasks, "reconnect_s" to reconnectMs / 1000, "reconnects" to reconnects, "frame_log" to frameLog)
+        "max_kbps" to maxKbps, "reasks" to reasks, "reconnect_s" to reconnectMs / 1000, "reconnects" to reconnects, "frame_log" to frameLog,
+        "keep_files" to keepFiles)
     /** What /flags sets (debug_server.dart says which and their ranges): the knobs as they are now. */
     fun set(f: Map<*, *>): Map<String, Any?> {
         (f["stall_s"] as? Int)?.let { stallMs = maxOf(1L, it.toLong()) * 1000 }
@@ -348,7 +353,8 @@ object BeanDebug {
         (f["reasks"] as? Int)?.let { reasks = maxOf(0, it) }
         (f["reconnect_s"] as? Int)?.let { reconnectMs = maxOf(0, it) * 1000L }
         (f["reconnects"] as? Int)?.let { reconnects = maxOf(0, it) }
-        (f["frame_log"] as? Boolean)?.let { frameLog = it }
+        (f["frame_log"] as? Boolean)?.let { if (it && !frameLog) clearFrames(); frameLog = it }
+        (f["keep_files"] as? Boolean)?.let { keepFiles = it }
         return flags()
     }
     /** A WebSocket frame (`ms`: monotonic, `dir`: in or out, `op`: binary, text, ping, pong, close) while frame_log is on:
@@ -359,6 +365,10 @@ object BeanDebug {
         val f = mapOf("ms" to ms, "dir" to dir, "op" to op, "len" to m.size, "cmd" to cmd, "first" to first, "last" to last)
         synchronized(this) { frames.addLast(f); if (frames.size > FRAME_CAP) { frames.removeFirst(); dropped++ } }
     }
+    /** The frames kept so far gone: frame_log turned on, a debug read begun (BeanSync.debug()), so none of before mixes in. */
+    @Synchronized fun clearFrames() { frames.clear(); dropped = 0 }
+    /** Whether file `id`, left on the bean by keep_files, is said for the first time since the interface opened. */
+    @Synchronized fun firstKept(id: Long) = keptSaid.add(id)
     /** GET /bean/frames: those kept, oldest first, and how many went for room. */
     @Synchronized fun framesKept() = mapOf("frames" to frames.toList(), "dropped" to dropped)
     /** How long the next socket read still waits, a message of `size` bytes having come and `ms` gone since the read
@@ -374,9 +384,9 @@ object BeanDebug {
         return under
     }
     fun reset() {
-        synchronized(this) { asks.clear(); frames.clear(); dropped = 0 }
+        synchronized(this) { asks.clear(); frames.clear(); dropped = 0; keptSaid.clear() }
         snapshot = emptyMap(); stopWifi = false; stallMs = 10_000L; reopens = BeanSync.WIFI_REOPENS; autoStart = true; keepalive = true; maxKbps = 0; reasks = 0
-        reconnectMs = 0L; reconnects = 3; frameLog = false
+        reconnectMs = 0L; reconnects = 3; frameLog = false; keepFiles = false
     }
 }
 
@@ -823,6 +833,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             when (what) {
                 "read" -> {
                     val file = n("file") ?: return said("读文件没给文件号", "warn")
+                    BeanDebug.clearFrames()
                     val from = maxOf(0L, n("from") ?: 0L); val to = n("to") ?: -1L; val keep = a["upload"] as? Boolean ?: true
                     val range = "文件 $file 单元 $from 起" + (if (to >= from) "到 $to" else "到结尾") + if (keep) "" else "，不上传"
                     if (a["via"] == "ble") {
@@ -1439,6 +1450,10 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
      *  be read by anyone near while no phone is connected; Feishu deletes too). An unclear answer leaves the file. */
     private fun prune() {
         for (id in confirmed() + ghosts.toList() - kept) {
+            if (BeanDebug.keepFiles) {  // SU-722: nothing noted, so with it off the next prune() deletes as ever
+                if (BeanDebug.firstKept(id)) io.log("bean_delete", "keep_files 开着，豆子上的文件 $id 没删", fields = mapOf("file" to id, "keep_files" to true))
+                continue
+            }
             val again = id in ghosts
             if (again) kept += id  // listed again after it went: once an app run, whatever the answer
             deletable = setOf(id)
