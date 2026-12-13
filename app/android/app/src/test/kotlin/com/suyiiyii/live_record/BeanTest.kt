@@ -2462,6 +2462,37 @@ class BeanTest {
             assertTrue("over 8 s: $f", (f["waited_ms"] as Long) in 8001L..9000L)
             assertEquals(0L, r.bean.logFields[r.bean.logs.indexOfFirst { it.first == "bean_wifi_resumed" }]["seq"])
 
+            // stuck sending one frame again and again (units 1176–1199): no unit new to it for 3 s, a new socket from 1200,
+            // though units still come (the stall goes by any unit: not decided yet, unchanged)
+            fun stuck() {
+                val dir = tmp.newFolder()
+                val bean = wifiBean(); val a = wt0 / 1000 - 600
+                bean.wifiAsk = true
+                bean.onTransfer = { file, from, _ ->
+                    bean.header(file, 3000L * Bean.UNIT)
+                    if (bean.reconnected == 0) {  // 0–1199, then that frame again for 14 s, past stall_s
+                        bean.units(file, (0L until 1200L).toList(), ms = 1)
+                        repeat(60) { bean.units(file, (1176L until 1200L).toList(), ms = 10) }
+                    } else { bean.units(file, (from until 3000L).toList(), last = 2999, ms = 1); bean.complete(file) }
+                }
+                bean.script.clear(); repeat(60) { bean.script += {} }
+                BeanDebug.reset()
+                val sync = wifiSync(bean, dir)
+                val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+                assertTrue(again.message, "都取到了" in again.message!!)
+                assertEquals(listOf(1, 1), listOf(bean.reconnected, bean.joins.size))
+                assertEquals("from the unit after the frame sent again", listOf(Triple(a, 0L, false), Triple(a, 1200L, false)), bean.transfers)
+                assertEquals("each unit once", (0L until 3000L).toList(), seqs(File(dir, "chunks")))
+                val f = bean.logFields[bean.logs.indexOfFirst { it.first == "bean_wifi_reconnect" }]
+                assertTrue("only units sent again since: $f", (f["again_since"] as Int) > 0)
+                assertTrue("3 s after the last new unit: $f", (f["waited_ms"] as Long) in 3001L..4000L)
+                assertTrue("只有重发的" in bean.logs.first { it.first == "bean_wifi_reconnect" }.second)
+                assertFalse(bean.logs.any { it.first == "bean_wifi_stall" })
+            }
+            stuck()
+            r = run(null, 1200L)
+            assertEquals("nothing came: none sent again", 0, r.bean.logFields[r.bean.logs.indexOfFirst { it.first == "bean_wifi_reconnect" }]["again_since"])
+
             // reconnect_s 0: as before, no new socket; the stall after 10 s, a new hotspot reads the rest
             r = run(mapOf("reconnect_s" to 0), 1200L)
             assertTrue(r.why, "10 s 没收到单元" in r.why)
@@ -3345,6 +3376,7 @@ class FakeBean(var now: Long) : BeanSync.Io {
     override fun wifiReconnect() {
         reconnected++
         if (reconnectFails) throw java.io.IOException("no answer in 5 s")
+        out.clear()  // what the old socket had on its way never comes
     }
 
     fun sentOf(cmd: Int) = sent.last { (it[5].toInt() and 255) shl 8 or (it[6].toInt() and 255) == cmd }.let { it.copyOfRange(9, it.size - 1) }

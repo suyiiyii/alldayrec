@@ -270,6 +270,7 @@ final class FakeBean: BeanIo {
   func wifiReconnect() throws {
     reconnected += 1
     if reconnectFails { throw Bean.Fail("no answer in 5 s") }
+    out.removeAll()  // what the old socket had on its way never comes
   }
 
   func info() -> [UInt8] {
@@ -1554,6 +1555,40 @@ do {
   check([f["seq"] as? Int64, f["from"] as? Int64], [-1, 0])
   check((f["waited_ms"] as? Int64).map { (8001...9000).contains($0) }, true, "over 8 s: \(f)")
   check(bean.logFields[bean.logs.firstIndex { $0.0 == "bean_wifi_resumed" }!]["seq"] as? Int64, 0)
+
+  // stuck sending one frame again and again (units 1176–1199): no unit new to it for 3 s, a new socket from 1200, though
+  // units still come (the stall goes by any unit: not decided yet, unchanged)
+  do {
+    let dir = tmp(), chunks = dir.appendingPathComponent("chunks")
+    let bean = FakeBean(t0)
+    let a = (t0 - 600_000) / 1000
+    bean.list(a, 60_000); bean.wifiAsk = true
+    bean.onTransfer = { file, from, _ in
+      bean.header(file, 3000 * Int64(Bean.unit))
+      if bean.reconnected == 0 {  // 0–1199, then that frame again for 14 s, past stall_s
+        bean.units(file, Array(0..<1200), ms: 1)
+        for _ in 0..<60 { bean.units(file, Array(1176..<1200), ms: 10) }
+        return
+      }
+      bean.units(file, Array(from..<3000), last: 2999, ms: 1); bean.complete(file)
+    }
+    BeanDebug.reset()
+    bean.script = Array(repeating: {}, count: 60)
+    let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: chunks, io: bean)
+    let again = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+    check(again.description.contains("都取到了"), true, again.description)
+    check([bean.reconnected, bean.joins.count], [1, 1])
+    check(bean.transfers, [[a, 0, 0], [a, 1200, 0]], "from the unit after the frame sent again")
+    let got = queue(chunks).flatMap { packets($0).dropFirst(2) }.map(seqOf)
+    check(got == Array(0..<3000), true, "each unit once: \(got.count)")
+    let f = bean.logFields[bean.logs.firstIndex { $0.0 == "bean_wifi_reconnect" }!]
+    check((f["again_since"] as? Int).map { $0 > 0 }, true, "only units sent again since: \(f)")
+    check((f["waited_ms"] as? Int64).map { (3001...4000).contains($0) }, true, "3 s after the last new unit: \(f)")
+    check(bean.logs.first { $0.0 == "bean_wifi_reconnect" }!.1.contains("只有重发的"), true)
+    check(bean.logs.contains { $0.0 == "bean_wifi_stall" }, false)
+  }
+  (bean, sync, why, got, a) = run(nil, stopAt: 1200)
+  check((bean.logFields[bean.logs.firstIndex { $0.0 == "bean_wifi_reconnect" }!]["again_since"] as? Int), 0, "nothing came: none sent again")
 
   // reconnect_s 0: as before, no new socket; the stall after 10 s, a new hotspot reads the rest
   (bean, sync, why, got, a) = run(["reconnect_s": 0], stopAt: 1200)
