@@ -3032,12 +3032,105 @@ do {
   check(d.sent >= 5 && d.failed == 0 && !d.on, true, "to a port nobody listens on: sent \(d.sent), failed \(d.failed) (errno \(d.lastError))")
   let f = UdpKeep(host: "255.255.255.255", port: 9, ifname: nil, q: q)!  // broadcast: refused (EACCES, or no route on CI)
   f.start { 20 }
-  Thread.sleep(forTimeInterval: 0.15)
+  let refusedBy = Date().addingTimeInterval(3)  // not by time, as above
+  while f.sent + f.failed < 3 && Date() < refusedBy { Thread.sleep(forTimeInterval: 0.02) }
   f.stop()
   Thread.sleep(forTimeInterval: 0.05)
   check([f.sent, f.failed >= 3 ? 1 : 0, f.lastError != 0 ? 1 : 0], [0, 1, 1], "a send refused: counted as failed (errno \(f.lastError)), and it goes on")
   check(UdpKeep(host: "nope", port: 1, ifname: nil, q: q) == nil, true, "no such address: none")
   check(UdpKeep(host: "127.0.0.1", port: 1, ifname: "no-such-if0", q: q) == nil, true, "no such interface: none")
+}
+
+/// ws_impl nw's WebSocket (SU-722, Ws): the handshake as Android's; frames the phone sends, masked with the key given,
+/// split by frame_max; frames the bean sends read whole however the bytes are cut, each into its message.
+do {
+  check(Ws.accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455's example")
+  check(Data(base64Encoded: Ws.key())?.count, 16)
+  check(String(decoding: Ws.request("k==", "192.168.43.1", 443), as: UTF8.self),
+        "GET / HTTP/1.1\r\nHost: 192.168.43.1:443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: k==\r\n" +
+        "Sec-WebSocket-Version: 13\r\nUser-Agent: okhttp/3.12.13.18\r\n\r\n", "Android's headers")
+  let key = "dGhlIHNhbXBsZSBub25jZQ=="
+  let ok = Array("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n".utf8)
+  for cut in 0..<ok.count { check(try! Ws.answer(Array(ok[..<cut]), key: key) == nil, true, "the head not all in: wait (\(cut) B)") }
+  check(try! Ws.answer(ok + [0x82, 0x01, 0x07], key: key), [0x82, 0x01, 0x07], "what came after it: frames")
+  check(try! Ws.answer(ok, key: key), [])
+  throwsError("not 101") { _ = try Ws.answer(Array("HTTP/1.1 400 Bad Request\r\n\r\n".utf8), key: key) }
+  throwsError("the accept another key's") { _ = try Ws.answer(ok, key: "a2V5a2V5a2V5a2V5a2V5aw==") }
+  throwsError("no end in 8 KB") { _ = try Ws.answer([UInt8](repeating: 0x41, count: 8193), key: key) }
+
+  // out: RFC 6455's masked "Hello", the key fixed
+  let k: [UInt8] = [0x37, 0xfa, 0x21, 0x3d]
+  let hello = Ws.frames(1, Array("Hello".utf8))
+  check(hello, [Ws.Frame(fin: true, op: 1, data: Array("Hello".utf8), masked: true)])
+  check(Ws.encode(hello[0], k), [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58], "RFC 6455 5.7")
+  check(Ws.encode(hello[0], nil), [0x81, 0x05] + Array("Hello".utf8), "unmasked, as a server's")
+  check(Ws.encode(Ws.frames(9, [])[0], [0, 0, 0, 0]), [0x89, 0x80, 0, 0, 0, 0], "an empty ping")
+  for (n, head) in [(125, [0x82, 0x7D]), (126, [0x82, 0x7E, 0x00, 0x7E]), (65535, [0x82, 0x7E, 0xFF, 0xFF]),
+                    (65536, [0x82, 0x7F, 0, 0, 0, 0, 0, 1, 0, 0])] as [(Int, [UInt8])] {
+    check(Array(Ws.encode(Ws.frames(2, [UInt8](repeating: 1, count: n))[0], nil).prefix(head.count)), head, "the length of \(n) B")
+  }
+  // frame_max: a message over it in frames of at most that, the first its opcode, the rest continuations, FIN on the last
+  let split = Ws.frames(1, Array("0123456789".utf8), max: 4)
+  check(split.map { "\($0.op) \($0.fin) \(String(decoding: $0.data, as: UTF8.self))" }, ["1 false 0123", "0 false 4567", "0 true 89"])
+  check(Ws.frames(1, Array("01234567".utf8), max: 4).map(\.data.count), [4, 4], "exactly two")
+  check(Ws.frames(1, Array("0123".utf8), max: 4).count, 1, "not over: one")
+  check(Ws.frames(9, Array("0123456789".utf8), max: 4).count, 1, "a control frame never split")
+  check(Ws.frames(1, Array("0123456789".utf8)).count, 1, "frame_max 0: one")
+
+  // in: the bean's frames however the bytes come, cut at each point
+  let ping = Ws.encode(Ws.Frame(fin: true, op: 9, data: [7], masked: false), nil)
+  let first = Ws.encode(Ws.Frame(fin: false, op: 2, data: [1, 2, 3], masked: false), nil)
+  let last = Ws.encode(Ws.Frame(fin: true, op: 0, data: [4, 5], masked: false), nil)
+  let big = Ws.encode(Ws.Frame(fin: true, op: 2, data: (0..<70000).map { UInt8($0 & 255) }, masked: false), nil)  // 64-bit length
+  let mid = Ws.encode(Ws.Frame(fin: true, op: 1, data: [UInt8](repeating: 0x61, count: 300), masked: false), nil)  // 16-bit length
+  let masked = Ws.encode(hello[0], k)  // a masked one (a client's) read unmasked
+  let stream = first + ping + last + big + mid + masked
+  func read(_ pieces: [[UInt8]]) -> (frames: [Ws.Frame], messages: [String]) {
+    let r = Ws.Reader()
+    var frames: [Ws.Frame] = [], messages: [String] = []
+    for p in pieces {
+      for f in try! r.feed(p) {
+        frames.append(f)
+        if f.op < 8, let m = try! r.message(f) { messages.append("\(m.op):\(m.data.count):\(m.data.prefix(5).map(String.init).joined(separator: ","))") }
+      }
+    }
+    return (frames, messages)
+  }
+  let whole = read([stream])
+  check(whole.frames.map { "\($0.op) \($0.fin) \($0.masked) \($0.data.count)" }, ["2 false false 3", "9 true false 1", "0 true false 2", "2 true false 70000",
+                                                                            "1 true false 300", "1 true true 5"])
+  check(whole.frames.last?.data, Array("Hello".utf8), "unmasked")
+  check(whole.messages, ["2:5:1,2,3,4,5", "2:70000:0,1,2,3,4", "1:300:97,97,97,97,97", "1:5:72,101,108,108,111"], "a ping between a message's frames")
+  for cut in 1..<min(stream.count, 200) + 1 {  // each cut in the first frames' heads and bodies
+    check(read([Array(stream[..<cut]), Array(stream[cut...])]).frames, whole.frames, "cut at \(cut)")
+  }
+  for cut in [first.count + ping.count + last.count + 1, first.count + ping.count + last.count + 9, stream.count - masked.count - 1,
+              stream.count - masked.count + 2, stream.count - masked.count + 5, stream.count - 1] {  // in the 64-bit length, before and in a mask
+    check(read([Array(stream[..<cut]), Array(stream[cut...])]).frames, whole.frames, "cut at \(cut)")
+  }
+  check(read(stream.map { [$0] }).frames, whole.frames, "a byte at a time")
+  check(read(stride(from: 0, to: stream.count, by: 4096).map { Array(stream[$0..<min($0 + 4096, stream.count)]) }).messages, whole.messages, "read_chunk 4096")
+  let r = Ws.Reader()
+  throwsError("a continuation of no message") { _ = try r.message(Ws.Frame(fin: true, op: 0, data: [1], masked: false)) }
+  throwsError("a frame over 4 MB") { _ = try Ws.Reader().feed([0x82, 0x7F, 0, 0, 0, 0, 0, 0x40, 0, 1]) }
+  throwsError("a 64-bit length's top bit") { _ = try Ws.Reader().feed([0x82, 0x7F, 0x80, 0, 0, 0, 0, 0, 0, 0]) }
+  let r2 = Ws.Reader()
+  _ = try! r2.message(Ws.Frame(fin: false, op: 2, data: [UInt8](repeating: 0, count: Ws.maxMessage), masked: false))
+  throwsError("a message over 4 MB") { _ = try r2.message(Ws.Frame(fin: true, op: 0, data: [1], masked: false)) }
+  // take(): what BeanWifi does with them: pings to answer, messages whole, nothing after a close
+  let r3 = Ws.Reader()
+  let close = Ws.encode(Ws.Frame(fin: true, op: 8, data: [0x03, 0xE8], masked: false), nil)
+  let pong = Ws.encode(Ws.Frame(fin: true, op: 10, data: [], masked: false), nil)
+  var t = try! r3.take(Array((first + ping).prefix(first.count + 2)))
+  check([t.frames.count, t.messages.count, t.pings.count, t.closed ? 1 : 0], [1, 0, 0, 0], "a message's first frame, a ping cut")
+  t = try! r3.take(Array((ping + last + pong + mid + close + big).dropFirst(2)))
+  check(t.pings, [[7]], "the ping, its payload for the pong")
+  check(t.messages.map { "\($0.op):\($0.data.count)" }, ["2:5", "1:300"])
+  check([t.frames.count, t.closed ? 1 : 0], [5, 1], "up to the close, nothing of after it")
+  check(t.frames.map(\.op), [9, 0, 10, 1, 8])
+  check([t.frames.last?.data ?? []], [[0x03, 0xE8]])
+  check([Ws.opName(0), Ws.opName(1), Ws.opName(2), Ws.opName(8), Ws.opName(9), Ws.opName(10), Ws.opName(3)],
+        ["cont", "text", "binary", "close", "ping", "pong", "other"], "as Android's OPS")
 }
 
 /// The socket's knobs (SU-722): all as by default, the parameters as ever (Network.framework's TCP, pings answered by
@@ -3062,16 +3155,30 @@ do {
   check(BeanDebug.tlsSuites().map(\.rawValue), [0xC030, 0x1301], "the suites as given, in order")
   check([BeanDebug.tlsName(.TLSv12), BeanDebug.tlsName(.TLSv13)], ["1.2", "1.3"])
   check(BeanDebug.socketSaid, "；调试接口：alpn=http/1.1 ecn=false nodelay=true ping_ms=1000 pong=manual tls_ciphers=[\"c030\", \"1301\"] tls_max=1.3 tls_min=1.2 udp_keepalive_ms=100 wire_log=true")
-  check(BeanDebug.socketFlags.count, 14, "each knob a socket reads, in bean_wifi_socket")
+  check(BeanDebug.socketFlags.count, 18, "each knob a socket reads, in bean_wifi_socket")
   BeanDebug.reset()
   p = params()
   check([p.tcp.noDelay, p.tcp.disableECN, p.ws.autoReplyPing], [false, false, true], "the reset: as ever")
   _ = BeanDebug.set(["nodelay": true])
   check(params().tcp.noDelay, true, "nodelay alone")
   BeanDebug.reset()
-  check(json(BeanDebug.flags.filter { ["nodelay", "tls_min", "tls_max", "tls_ciphers", "alpn", "udp_keepalive_ms", "ping_ms", "pong", "read_gap_ms", "wire_log"].contains($0.key) }),
+  check(json(BeanDebug.flags.filter { ["nodelay", "tls_min", "tls_max", "tls_ciphers", "alpn", "udp_keepalive_ms", "ping_ms", "pong", "read_gap_ms", "wire_log",
+                                        "ws_impl", "read_chunk", "mask", "frame_max"].contains($0.key) }),
         json(["nodelay": false, "tls_min": "default", "tls_max": "default", "tls_ciphers": [String](), "alpn": "default", "udp_keepalive_ms": 0,
-              "ping_ms": 0, "pong": "auto", "read_gap_ms": 0, "wire_log": false] as [String: Any]))
+              "ping_ms": 0, "pong": "auto", "read_gap_ms": 0, "wire_log": false, "ws_impl": "default", "read_chunk": 65536, "mask": "random",
+              "frame_max": 0] as [String: Any]))
+  // ws_impl nw: TLS and TCP only, the WebSocket the app's (Ws); the other knobs on those as before
+  _ = BeanDebug.set(["ws_impl": "nw", "nodelay": true, "read_chunk": 4096, "mask": "0A0B0C0D", "frame_max": 8])
+  let nw = Bean.wifiParameters(NWProtocolTLS.Options())
+  check(nw.defaultProtocolStack.applicationProtocols.count, 1, "nw: no WebSocket of Network.framework's")
+  check(nw.defaultProtocolStack.applicationProtocols.first is NWProtocolTLS.Options, true, "nw: the TLS")
+  check((nw.defaultProtocolStack.transportProtocol as! NWProtocolTCP.Options).noDelay, true)
+  check([BeanDebug.readChunk, BeanDebug.frameMax], [4096, 8])
+  check(BeanDebug.maskKey(), [0x0A, 0x0B, 0x0C, 0x0D], "a fixed mask, as set")
+  check(BeanDebug.socketSaid, "；调试接口：frame_max=8 mask=0a0b0c0d nodelay=true read_chunk=4096 ws_impl=nw")
+  BeanDebug.reset()
+  check(Bean.wifiParameters(NWProtocolTLS.Options()).defaultProtocolStack.applicationProtocols.count, 2, "the reset: the WebSocket back")
+  check(BeanDebug.maskKey() == BeanDebug.maskKey(), false, "random: a new key each frame")
   func json(_ o: Any) -> String { String(decoding: try! JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]), as: UTF8.self) }
 }
 

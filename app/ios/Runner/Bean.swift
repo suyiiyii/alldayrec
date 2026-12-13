@@ -120,7 +120,7 @@ enum Bean {
     }
     p.requiredInterfaceType = .wifi  // the hotspot, never the cellular route
     p.prohibitedInterfaceTypes = [.other]  // nor a VPN's tunnel (Shadowrocket on the owner's iPhone)
-    p.defaultProtocolStack.applicationProtocols.insert(wifiWebSocket(), at: 0)
+    if BeanDebug.wsImpl != "nw" { p.defaultProtocolStack.applicationProtocols.insert(wifiWebSocket(), at: 0) }  // nw: Ws, by the app
     return p
   }
   /// wifiParameters()'s WebSocket (apart: NWParameters gives back a copy of it that reads as new).
@@ -337,6 +337,124 @@ enum Bean {
   static func hex(_ b: [UInt8]) -> String { b.map { String(format: "%02x", $0) }.joined() }
 }
 
+/// ws_impl nw (SU-722): the WebSocket (RFC 6455) done here over NWConnection's TLS and TCP, as Android's BeanWifi.kt
+/// does it (handshake, frames, the same headers): each frame's FIN and mask then seen, and what the phone sends set
+/// by the knobs (BeanDebug.mask, frameMax).
+enum Ws {
+  static let maxMessage = 4 << 20  // as Network.framework's maximumMessageSize, and Android's MAX
+  struct Frame: Equatable {
+    let fin: Bool, op: UInt8, data: [UInt8], masked: Bool
+  }
+  struct Bad: Error, CustomStringConvertible { let description: String }
+
+  static func key() -> String { Data((0..<16).map { _ in UInt8.random(in: 0...255) }).base64EncodedString() }
+  static func accept(_ key: String) -> String {
+    Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString()
+  }
+  /// The client's opening handshake, as Android's (okhttp's User-Agent, as the bean knows it).
+  static func request(_ key: String, _ host: String, _ port: UInt16) -> [UInt8] {
+    Array(("GET / HTTP/1.1\r\nHost: \(host):\(port)\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: \(key)\r\n" +
+      "Sec-WebSocket-Version: 13\r\nUser-Agent: okhttp/3.12.13.18\r\n\r\n").utf8)
+  }
+  /// The answer to request(`key`) in `b`, the bytes come so far: nil while its head is not all in; else what came after
+  /// it (frames already). Throws if not 101 or its accept is not the key's.
+  static func answer(_ b: [UInt8], key: String) throws -> [UInt8]? {
+    let end: [UInt8] = [13, 10, 13, 10]
+    guard let at = b.indices.dropLast(3).first(where: { b[$0..<($0 + 4)].elementsEqual(end) }) else {
+      if b.count > 8192 { throw Bad(description: "WebSocket handshake: no end in 8 KB") }
+      return nil
+    }
+    let lines = String(decoding: b[..<at], as: UTF8.self).components(separatedBy: "\r\n")
+    guard lines[0].split(separator: " ").dropFirst().first == "101" else { throw Bad(description: "WebSocket handshake: \(lines[0])") }
+    let got = lines.first { $0.lowercased().hasPrefix("sec-websocket-accept:") }.map { $0.dropFirst(21).trimmingCharacters(in: .whitespaces) }
+    guard got == accept(key) else { throw Bad(description: "WebSocket handshake: accept \(got ?? "none")") }
+    return Array(b[(at + 4)...])
+  }
+
+  /// The phone's message `data` as frames of opcode `op`: one, or (a data message over `max` bytes, max > 0) frames of at
+  /// most `max`, the first `op`, the rest continuations, FIN on the last; masked, as a client's are (encode()).
+  static func frames(_ op: UInt8, _ data: [UInt8], max: Int = 0) -> [Frame] {
+    let size = max > 0 && op < 8 ? max : Swift.max(data.count, 1)
+    let parts = stride(from: 0, to: Swift.max(data.count, 1), by: size).map { Array(data[$0..<Swift.min($0 + size, data.count)]) }
+    return parts.enumerated().map { i, d in Frame(fin: i == parts.count - 1, op: i == 0 ? op : 0, data: d, masked: true) }
+  }
+  /// A frame's bytes, masked with `key` (nil: unmasked).
+  static func encode(_ f: Frame, _ key: [UInt8]?) -> [UInt8] {
+    let m: UInt8 = key == nil ? 0 : 0x80, n = f.data.count
+    let len: [UInt8] = n < 126 ? [m | UInt8(n)] : n < 65536 ? [m | 126, UInt8(n >> 8), UInt8(n & 255)]
+      : [m | 127] + (0..<8).map { UInt8(truncatingIfNeeded: UInt64(n) >> (56 - 8 * $0)) }
+    let body = key.map { k in f.data.enumerated().map { $1 ^ k[$0 & 3] } } ?? f.data
+    return [(f.fin ? 0x80 : 0) | f.op] + len + (key ?? []) + body
+  }
+
+  /// The frames in the bytes as they come, a frame cut at any point kept for the next read; then each data frame into
+  /// its message (message()). Throws on what Android's readFrame/pump end the socket on.
+  final class Reader {
+    private var buf: [UInt8] = [], at = 0
+    private var type: UInt8 = 0, message: [UInt8] = []  // the message under way's; 0 between messages
+
+    func feed(_ b: [UInt8]) throws -> [Frame] {
+      if at > 0 && at * 2 >= buf.count { buf.removeFirst(at); at = 0 }  // what was read gone, now and then
+      buf += b
+      var out: [Frame] = []
+      while let f = try next() { out.append(f) }
+      return out
+    }
+    private func next() throws -> Frame? {
+      let left = buf.count - at
+      guard left >= 2 else { return nil }
+      let b0 = buf[at], b1 = buf[at + 1]
+      var head = 2, n = UInt64(b1 & 0x7F)
+      if n == 126 {
+        guard left >= 4 else { return nil }
+        n = UInt64(buf[at + 2]) << 8 | UInt64(buf[at + 3]); head = 4
+      } else if n == 127 {
+        guard left >= 10 else { return nil }
+        n = buf[(at + 2)..<(at + 10)].reduce(0) { $0 << 8 | UInt64($1) }; head = 10
+      }
+      guard n <= UInt64(Ws.maxMessage) else { throw Bad(description: "a frame of \(n) B") }
+      let masked = b1 & 0x80 != 0
+      let start = at + head + (masked ? 4 : 0)
+      guard buf.count - start >= Int(n) else { return nil }
+      var d = Array(buf[start..<(start + Int(n))])
+      if masked { let k = Array(buf[(at + head)..<(at + head + 4)]); for i in d.indices { d[i] ^= k[i & 3] } }
+      at = start + Int(n)
+      return Frame(fin: b0 & 0x80 != 0, op: b0 & 0x0F, data: d, masked: masked)
+    }
+    /// What the bean's bytes `b` come to with those before: each frame whole (for the logs), the data messages whole,
+    /// a ping's payload to answer with a pong, and whether it closed (nothing after its close frame).
+    struct Took {
+      var frames: [Frame] = [], messages: [(op: UInt8, data: [UInt8])] = [], pings: [[UInt8]] = [], closed = false
+    }
+    func take(_ b: [UInt8]) throws -> Took {
+      var t = Took()
+      for f in try feed(b) {
+        t.frames.append(f)
+        switch f.op {
+        case 8: t.closed = true; return t
+        case 9: t.pings.append(f.data)
+        case 0, 1, 2: if let m = try message(f) { t.messages.append(m) }
+        default: break  // a pong, or an opcode of none
+        }
+      }
+      return t
+    }
+    /// A data frame (0, 1, 2) added to its message: the message's opcode and bytes once its last frame came, else nil.
+    func message(_ f: Frame) throws -> (op: UInt8, data: [UInt8])? {
+      if f.op != 0 { type = f.op; message = [] } else if type == 0 { throw Bad(description: "a continuation of no message") }
+      message += f.data
+      if message.count > Ws.maxMessage { throw Bad(description: "a message over 4 MB") }
+      guard f.fin else { return nil }
+      defer { type = 0; message = [] }
+      return (type, message)
+    }
+  }
+
+  static func opName(_ op: UInt8) -> String {
+    [0: "cont", 1: "text", 2: "binary", 8: "close", 9: "ping", 10: "pong"][op] ?? "other"
+  }
+}
+
 /// udp_keepalive_ms (SU-722): the keep-alive Android sends the bean, from an unconnected UDP socket as Android's
 /// DatagramSocket is: the bean answers it with ICMP port unreachable, which ends nothing here (a connected socket,
 /// NWConnection's, would fail its next sends). Bound to the interface `ifname` (the hotspot's) when given. Each send
@@ -429,6 +547,12 @@ enum BeanDebug {
   @Shared static var pingMs = 0  // a WebSocket ping from the phone every so many ms; 0: none, as ever
   @Shared static var pong = "auto"  // the bean's pings answered by Network.framework, or by the app (manual): only then seen
   @Shared static var readGapMs = 0  // the next socket read at least this long after the one before (hold())
+  // ws_impl nw: the WebSocket done by the app (Ws) over NWConnection's TLS and TCP, as Android does; the three below
+  // only then (Network.framework's own frames otherwise)
+  @Shared static var wsImpl = "default"  // or nw
+  @Shared static var readChunk = 65536  // the most bytes one socket read takes
+  @Shared static var mask = "random"  // each frame the phone sends masked with a new random key, or this one (8 hex digits)
+  @Shared static var frameMax = 0  // a message the phone sends split into frames of at most this many bytes; 0: one frame
   /// The wire log (GET /bean/wire, as Android's): each WebSocket frame's head, the TLS asked for and agreed, the TCP
   /// every 100 ms; the latest wireCap, emptied as a /bean/read begins.
   @Shared static var wireLog = false
@@ -446,19 +570,22 @@ enum BeanDebug {
      "ecn": ecn, "ack_stretch": ackStretch, "reconnect_s": reconnectMs / 1000, "reconnects": reconnects, "frame_log": frameLog,
      "keep_files": keepFiles,
      "nodelay": nodelay, "tls_min": tlsMin, "tls_max": tlsMax, "tls_ciphers": tlsCiphers, "alpn": alpn,
-     "udp_keepalive_ms": udpKeepaliveMs, "ping_ms": pingMs, "pong": pong, "read_gap_ms": readGapMs, "wire_log": wireLog]
+     "udp_keepalive_ms": udpKeepaliveMs, "ping_ms": pingMs, "pong": pong, "read_gap_ms": readGapMs, "wire_log": wireLog,
+     "ws_impl": wsImpl, "read_chunk": readChunk, "mask": mask, "frame_max": frameMax]
   }
   /// What a socket was opened with (bean_wifi_socket): each knob it reads, as it was.
   static var socketFlags: [String: Any] {
     ["ecn": ecn, "ack_stretch": ackStretch, "nodelay": nodelay, "tls_min": tlsMin, "tls_max": tlsMax, "tls_ciphers": tlsCiphers,
      "alpn": alpn, "udp_keepalive_ms": udpKeepaliveMs, "ping_ms": pingMs, "pong": pong, "read_gap_ms": readGapMs,
-     "max_kbps": maxKbps, "frame_log": frameLog, "wire_log": wireLog]
+     "max_kbps": maxKbps, "frame_log": frameLog, "wire_log": wireLog, "ws_impl": wsImpl, "read_chunk": readChunk, "mask": mask,
+     "frame_max": frameMax]
   }
   /// Those of socketFlags not as by default, for the log's text: empty when none.
   static var socketSaid: String {
     let d: [String: Any] = ["ecn": true, "ack_stretch": true, "nodelay": false, "tls_min": "default", "tls_max": "default", "tls_ciphers": [String](),
                             "alpn": "default", "udp_keepalive_ms": 0, "ping_ms": 0, "pong": "auto", "read_gap_ms": 0, "max_kbps": 0,
-                            "frame_log": false, "wire_log": false]
+                            "frame_log": false, "wire_log": false, "ws_impl": "default", "read_chunk": 65536, "mask": "random",
+                            "frame_max": 0]
     let s = socketFlags
     let set = s.keys.sorted().filter { "\(s[$0]!)" != "\(d[$0]!)" }.map { "\($0)=\(s[$0]!)" }
     return set.isEmpty ? "" : "；调试接口：" + set.joined(separator: " ")
@@ -486,6 +613,10 @@ enum BeanDebug {
     if let v = f["pong"] as? String { pong = v }
     if let v = f["read_gap_ms"] as? Int { readGapMs = max(0, v) }
     if let v = f["wire_log"] as? Bool { if v && !wireLog { clearWire() }; wireLog = v }
+    if let v = f["ws_impl"] as? String { wsImpl = v }
+    if let v = f["read_chunk"] as? Int { readChunk = max(1, v) }
+    if let v = f["mask"] as? String { mask = v.lowercased() }
+    if let v = f["frame_max"] as? Int { frameMax = max(0, v) }
     return flags
   }
   /// A WebSocket frame (`ms`: monotonic, `dir`: in or out, `op`: binary, text, ping, pong, close) while frame_log is on:
@@ -559,7 +690,13 @@ enum BeanDebug {
     snapshot = [:]; stopWifi = false; stallMs = 10_000; reopens = BeanSync.reopens; autoStart = true; maxKbps = 0; reasks = 0
     ecn = true; ackStretch = true; reconnectMs = 0; reconnects = 3; frameLog = false; keepFiles = false
     nodelay = false; tlsMin = "default"; tlsMax = "default"; tlsCiphers = []; alpn = "default"; udpKeepaliveMs = 0; pingMs = 0
-    pong = "auto"; readGapMs = 0; wireLog = false
+    pong = "auto"; readGapMs = 0; wireLog = false; wsImpl = "default"; readChunk = 65536; mask = "random"; frameMax = 0
+  }
+  /// The key the next frame the phone sends is masked with (mask): a new random one, or the one set.
+  static func maskKey() -> [UInt8] {
+    let m = mask
+    guard m.count == 8, let v = UInt32(m, radix: 16) else { return (0..<4).map { _ in UInt8.random(in: 0...255) } }
+    return [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: v >> $0) }
   }
 }
 

@@ -24,6 +24,7 @@ final class BeanWifi {
   @Shared private(set) var bytes: Int64 = 0
   @Shared private var readAt: Int64 = 0  // when the last read was asked for (BeanDebug.hold())
   @Shared private var pongByHand = false  // the socket's pings answered here, not by Network.framework (pong: manual)
+  @Shared private var ownFrames = false  // the socket's WebSocket done here (ws_impl nw: Ws), not by Network.framework
   @Shared private var udp: UdpKeep?  // udp_keepalive_ms's, from the join to close()
   @Shared private var trail = ""  // a try's states, for its log
   @Shared private var lastVia = "?"  // a try's interfaces
@@ -181,10 +182,12 @@ final class BeanWifi {
   private func pinging(_ c: NWConnection) {
     let ms = BeanDebug.pingMs
     guard ws === c, ms > 0 else { return }
-    let m = NWProtocolWebSocket.Metadata(opcode: .ping)
-    m.setPongHandler(q) { e in if e == nil { BeanDebug.wireFrame(BeanWifi.mono(), "in", "pong", fin: nil, masked: nil, nil) } }
-    c.send(content: Data(), contentContext: NWConnection.ContentContext(identifier: "ping", metadata: [m]), isComplete: true, completion: .idempotent)
-    BeanDebug.wireFrame(BeanWifi.mono(), "out", "ping", fin: nil, masked: nil, [])
+    if ownFrames { c.send(content: framed(9, []), completion: .idempotent) } else {  // its pong in pumpOwn()
+      let m = NWProtocolWebSocket.Metadata(opcode: .ping)
+      m.setPongHandler(q) { e in if e == nil { BeanDebug.wireFrame(BeanWifi.mono(), "in", "pong", fin: nil, masked: nil, nil) } }
+      c.send(content: Data(), contentContext: NWConnection.ContentContext(identifier: "ping", metadata: [m]), isComplete: true, completion: .idempotent)
+      BeanDebug.wireFrame(BeanWifi.mono(), "out", "ping", fin: nil, masked: nil, [])
+    }
     q.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in self?.pinging(c) }
   }
 
@@ -246,7 +249,9 @@ final class BeanWifi {
     }, q)
     let p = Bean.wifiParameters(tls)
     pongByHand = BeanDebug.pong == "manual"  // each ping and its pong then in frame_log and wire_log (pump())
-    let c = NWConnection(to: .url(URL(string: "wss://\(BeanWifi.host):\(BeanWifi.port)/")!), using: p)
+    let own = BeanDebug.wsImpl == "nw"  // TLS and TCP only (wifiParameters()), the WebSocket here (Ws)
+    let c = own ? NWConnection(host: Network.NWEndpoint.Host(BeanWifi.host), port: Network.NWEndpoint.Port(rawValue: BeanWifi.port)!, using: p)
+      : NWConnection(to: .url(URL(string: "wss://\(BeanWifi.host):\(BeanWifi.port)/")!), using: p)
     let ready = DispatchSemaphore(value: 0)
     var failure: Error?
     trail = ""
@@ -274,12 +279,36 @@ final class BeanWifi {
       c.cancel()
       throw failure ?? Bean.Fail("no answer in \(Int(wait)) s")
     }
+    var rest: [UInt8] = []
+    if own {
+      do { rest = try handshake(c, wait) } catch { c.stateUpdateHandler = nil; c.cancel(); throw error }
+    }
+    ownFrames = own
     ws = c
     tlsGot = BeanWifi.tls(c)
     BeanDebug.wireTls(BeanWifi.mono(), tlsGot)
-    pump(c)
+    if own { q.async { self.pumpOwn(c, Ws.Reader(), rest) } } else { pump(c) }
     sampling(c)
     pinging(c)
+  }
+
+  /// ws_impl nw: the opening handshake on `c` (Ws.request), its answer within `wait` s; what came after it (frames).
+  private func handshake(_ c: NWConnection, _ wait: Double) throws -> [UInt8] {
+    let key = Ws.key(), until = Date().addingTimeInterval(wait)
+    try write(c, Data(Ws.request(key, BeanWifi.host, BeanWifi.port)))
+    var got: [UInt8] = []
+    while true {
+      let came = DispatchSemaphore(value: 0)
+      var data: Data?, failure: NWError?, closed = false
+      c.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data = $0; closed = $2; failure = $3; came.signal() }
+      guard came.wait(timeout: .now() + max(0, until.timeIntervalSinceNow)) == .success else {
+        throw Bean.Fail("WebSocket handshake: no answer in \(Int(wait)) s")
+      }
+      if let failure { throw failure }
+      got += data.map { [UInt8]($0) } ?? []
+      if let rest = try Ws.answer(got, key: key) { return rest }
+      if closed { throw Bean.Fail("WebSocket handshake: closed after \(got.count) B") }
+    }
   }
 
   /// The phone's address on the hotspot (its DHCP gives 192.168.43.x), within 10 s of iOS's answer; nil: iOS said joined
@@ -425,16 +454,71 @@ final class BeanWifi {
       }
       // max_kbps, read_gap_ms (SU-722): the next message asked for later, so the socket fills and TCP slows the bean
       // down; after a data message only, as on Android
-      if meta?.opcode == .binary || meta?.opcode == .text { self.paced(c, Int64(data?.count ?? 0)) } else { self.pump(c) }
+      if meta?.opcode == .binary || meta?.opcode == .text { self.paced(c, Int64(data?.count ?? 0)) { self.pump(c) } } else { self.pump(c) }
+    }
+  }
+
+  /// ws_impl nw: the bytes as they come, read_chunk at most a read (`first`: those come with the handshake's answer),
+  /// into frames (Ws.Reader), each in the wire log with its FIN and mask; pings answered at once, as Android does
+  /// (pong: either); messages into the inbox as pump() puts them, the next read paced after data as there.
+  private func pumpOwn(_ c: NWConnection, _ r: Ws.Reader, _ first: [UInt8]? = nil) {
+    let got = { [weak self] (b: [UInt8], closed: Bool) in
+      guard let self, self.ws === c, let size = self.took(c, r, b) else { return }
+      if closed { return self.inbox.put(nil) }
+      let next = { self.pumpOwn(c, r) }
+      if size > 0 { self.paced(c, size, next) } else { next() }
+    }
+    if let first { return got(first, false) }
+    c.receive(minimumIncompleteLength: 1, maximumLength: BeanDebug.readChunk) { [weak self] data, _, closed, error in
+      if error != nil { if let self, self.ws === c { self.inbox.put(nil) }; return }
+      got(data.map { [UInt8]($0) } ?? [], closed)
+    }
+  }
+
+  /// The frames whole in `b` with what came before: the data messages' bytes among them; nil: the socket ends (a bad
+  /// frame, the bean's close).
+  private func took(_ c: NWConnection, _ r: Ws.Reader, _ b: [UInt8]) -> Int64? {
+    let t: Ws.Reader.Took
+    do { t = try r.take(b) } catch {
+      log("bean_wifi_socket", "豆子发来的 WebSocket 帧不对：\(error)，断开", "warn", ["error": "\(error)"])
+      inbox.put(nil)
+      return nil
+    }
+    let ms = BeanWifi.mono()
+    for f in t.frames {
+      BeanDebug.wireFrame(ms, "in", Ws.opName(f.op), fin: f.fin, masked: f.masked, f.data)
+      if f.op >= 8 { BeanDebug.frame(ms, "in", Ws.opName(f.op), f.data) }  // a message's below, once whole
+    }
+    for p in t.pings {
+      c.send(content: framed(10, p), completion: .idempotent)
+      BeanDebug.frame(ms, "out", "pong", p)
+    }
+    var size: Int64 = 0
+    for m in t.messages {
+      BeanDebug.frame(ms, "in", Ws.opName(m.op), m.data)
+      bytes += Int64(m.data.count)
+      size += Int64(m.data.count)
+      if m.op == 2 { inbox.put(m.data) } else if let u = BeanWifi.unhex(String(decoding: m.data, as: UTF8.self)) { inbox.put(u) }
+    }
+    if t.closed { inbox.put(nil); return nil }
+    return size
+  }
+
+  /// ws_impl nw: the phone's message as its frames' bytes (Ws.frames: frame_max; each masked as `mask` says), each frame
+  /// in the wire log.
+  private func framed(_ op: UInt8, _ data: [UInt8]) -> Data {
+    Ws.frames(op, data, max: BeanDebug.frameMax).reduce(into: Data()) { out, f in
+      BeanDebug.wireFrame(BeanWifi.mono(), "out", Ws.opName(f.op), fin: f.fin, masked: true, f.data)
+      out.append(contentsOf: Ws.encode(f, BeanDebug.maskKey()))
     }
   }
 
   /// The next read after a message of `size` bytes, once max_kbps's pace allows it: a piece at a time, each asking
   /// BeanDebug.hold() anew (the knob changed or the interface closed: at once).
-  private func paced(_ c: NWConnection, _ size: Int64) {
+  private func paced(_ c: NWConnection, _ size: Int64, _ next: @escaping () -> Void) {
     let hold = BeanDebug.hold(size, BeanWifi.mono() - readAt)
-    guard hold > 0, ws === c else { readAt = BeanWifi.mono(); return pump(c) }
-    q.asyncAfter(deadline: .now() + .milliseconds(Int(min(hold, BeanDebug.holdPiece)))) { self.paced(c, size) }
+    guard hold > 0, ws === c else { readAt = BeanWifi.mono(); return next() }
+    q.asyncAfter(deadline: .now() + .milliseconds(Int(min(hold, BeanDebug.holdPiece)))) { self.paced(c, size, next) }
   }
 
   static func opName(_ op: NWProtocolWebSocket.Opcode) -> String {
@@ -466,12 +550,18 @@ final class BeanWifi {
 
   private func text(_ s: String) throws {
     guard let c = ws else { throw BeanSync.Gone("Wi-Fi socket closed") }
-    let ctx = NWConnection.ContentContext(identifier: "text", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
-    BeanDebug.frame(BeanWifi.mono(), "out", "text", Array(s.utf8))
-    BeanDebug.wireFrame(BeanWifi.mono(), "out", "text", fin: nil, masked: nil, Array(s.utf8))
+    let b = Array(s.utf8)
+    BeanDebug.frame(BeanWifi.mono(), "out", "text", b)
+    if ownFrames { return try write(c, framed(1, b)) }
+    BeanDebug.wireFrame(BeanWifi.mono(), "out", "text", fin: nil, masked: nil, b)
+    try write(c, Data(b), NWConnection.ContentContext(identifier: "text", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)]))
+  }
+
+  /// `d` sent on `c` (`ctx`: a WebSocket message's; none: bytes on the TLS stream), once Network.framework took it.
+  private func write(_ c: NWConnection, _ d: Data, _ ctx: NWConnection.ContentContext = .defaultMessage) throws {
     let sent = DispatchSemaphore(value: 0)
     var failure: Error?
-    c.send(content: Data(s.utf8), contentContext: ctx, isComplete: true, completion: .contentProcessed { failure = $0; sent.signal() })
+    c.send(content: d, contentContext: ctx, isComplete: true, completion: .contentProcessed { failure = $0; sent.signal() })
     guard sent.wait(timeout: .now() + 10) == .success else { throw Bean.Fail("Wi-Fi send: no answer in 10 s") }
     if let failure { throw BeanSync.Gone("Wi-Fi send: \(failure)") }
   }

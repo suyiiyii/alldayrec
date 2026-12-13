@@ -201,6 +201,29 @@ void main() {
     await s.stop();
   });
 
+  test('flags: ws_impl and the own frames\' knobs on iOS only, and their ranges', () async {
+    final s = DebugServer(port: 0)..ios = false;
+    await s.start();
+    final t = s.token.value;
+    final good = {'ws_impl': 'nw', 'read_chunk': 4096, 'mask': '0A0b0c0d', 'frame_max': 8};
+    for (final MapEntry(:key, :value) in good.entries) {
+      final (code, got) = await call(s, 'POST', '/flags', token: t, body: {key: value});
+      expect([code, (got as Map)['error']], [400, '$key: iOS only'], reason: key);
+    }
+    s.ios = true;
+    for (final b in [{'ws_impl': 'okhttp'}, {'ws_impl': true}, {'read_chunk': 0}, {'read_chunk': 1048577}, {'read_chunk': '4096'},
+        {'mask': 'fixed'}, {'mask': '0a0b0c'}, {'mask': '0a0b0c0d0e'}, {'mask': 'zzzzzzzz'}, {'mask': 1}, {'frame_max': -1}, {'frame_max': 65537}]) {
+      expect((await call(s, 'POST', '/flags', token: t, body: b)).$1, 400, reason: '$b');
+    }
+    expect(calls.where((c) => c['action'] == 'flags'), isEmpty);
+    expect((await call(s, 'POST', '/flags', token: t, body: good)).$1, 200);
+    final edges = {'ws_impl': 'default', 'read_chunk': 1, 'mask': 'random', 'frame_max': 0};
+    expect((await call(s, 'POST', '/flags', token: t, body: edges)).$1, 200);
+    expect((await call(s, 'POST', '/flags', token: t, body: {'read_chunk': 1048576, 'frame_max': 65536})).$1, 200);
+    expect(calls.where((c) => c['action'] == 'flags').map((c) => c['flags']), [good, edges, {'read_chunk': 1048576, 'frame_max': 65536}]);
+    await s.stop();
+  });
+
   test('flags: the TLS, TCP, keep-alive and ping knobs on iOS only, and their ranges', () async {
     final s = DebugServer(port: 0)..ios = false;
     await s.start();
