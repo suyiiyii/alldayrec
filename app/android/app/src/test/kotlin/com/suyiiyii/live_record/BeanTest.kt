@@ -1649,10 +1649,21 @@ class BeanTest {
         bean.wifiAsk = true
         val sync = wifiSync(bean, dir)
         assertEquals("nothing yet, no phone state: null", mapOf("ble_sessions" to 0, "ble_ms" to null, "hotspot_opens" to 0, "hotspot_on" to false,
-            "hotspot_opened_at" to null, "hotspot_closed_at" to null, "hotspot_gap_ms" to null, "last_read" to null, "last_read_why" to null,
-            "thermal" to null, "low_power" to null), sync.timeline.fields(bean.now, emptyMap()))
+            "hotspot_opened_at" to null, "hotspot_closed_at" to null, "hotspot_gap_ms" to null, "hotspot_unclosed" to false, "last_read" to null,
+            "last_read_why" to null, "thermal" to null, "low_power" to null), sync.timeline.fields(bean.now, emptyMap()))
         val hot = sync.timeline.fields(bean.now, mapOf("thermal" to "severe", "low_power" to true, "call" to false))
-        assertEquals("the phone's heat and power saver, as phoneState() says", listOf("severe", true, false), listOf(hot["thermal"], hot["low_power"], "call" in hot))
+        assertEquals("the phone's heat and power saver, as heat() says", listOf("severe", true, false), listOf(hot["thermal"], hot["low_power"], "call" in hot))
+        // opened again with no close seen (1A/02 never answered): no gap, unclosed; closed, opened: a gap again
+        val tl = Bean.Timeline()
+        tl.opened(1000, 1000); tl.closed(2000, 2000); tl.opened(5000, 5000)
+        assertEquals("closed, opened: the gap", 3000L, tl.gapMs); assertFalse(tl.unclosed)
+        tl.opened(9000, 9000)
+        assertEquals("opened again with no close seen: no gap, unclosed", listOf(null, true, true, null),
+            listOf(tl.gapMs, tl.unclosed, tl.fields(9000, emptyMap())["hotspot_unclosed"], tl.fields(9000, emptyMap())["hotspot_gap_ms"]))
+        assertEquals(3, tl.opens)
+        tl.closed(10_000, 10_000); tl.opened(12_000, 12_000)
+        assertEquals("closed again: a gap", 2000L, tl.gapMs); assertFalse(tl.unclosed)
+        bean.heatNow = mapOf("thermal" to "light", "low_power" to false)
         val atJoin = mutableListOf<Map<String, Any?>>()
         bean.onJoin = { atJoin += Bean.Timeline.atJoin }
         val s0 = bean.now
@@ -1662,7 +1673,11 @@ class BeanTest {
             atJoin[0]["hotspot_gap_ms"], atJoin[0]["last_read"], atJoin[0]["hotspot_closed_at"]))
         val opened1 = atJoin[0]["hotspot_opened_at"] as Long
         assertTrue(opened1 >= s0)
-        assertEquals("BLE's connection to the join", opened1 - s0, atJoin[0]["ble_ms"])
+        assertEquals("BLE's session to the open", opened1 - s0, atJoin[0]["ble_ms"])
+        assertEquals("heat()'s", listOf("light", false), listOf(atJoin[0]["thermal"], atJoin[0]["low_power"]))
+        val hotspotLog = bean.logFields[bean.logs.indexOfLast { it.first == "bean_wifi_hotspot" }]
+        assertEquals("bean_wifi_hotspot: the open's, as at the join", atJoin[0], hotspotLog.filterKeys { it in atJoin[0] })
+        assertNull("the debug server off: no 01/01 kept", sync.timeline.infoRaw)
         var f = sync.timeline.fields(bean.now, emptyMap())
         assertEquals("left: closed; the round's end", listOf(false, "all", "都取到了"), listOf(f["hotspot_on"], f["last_read"], f["last_read_why"]))
         val closed1 = f["hotspot_closed_at"] as Long
@@ -1687,10 +1702,36 @@ class BeanTest {
             assertEquals(listOf(3, 2), listOf(atJoin[1]["ble_sessions"], atJoin[1]["hotspot_opens"]))
             assertEquals("at the join: the round before's", "all", atJoin[1]["last_read"])
             assertEquals(closed1, atJoin[1]["hotspot_closed_at"])
+            assertEquals("closed before; the 01/01 raw in no log", listOf(false, false), listOf(atJoin[1]["hotspot_unclosed"], "info_raw" in atJoin[1]))
+            assertEquals("the debug server on: the latest 01/01, raw", Bean.hex(bean.info()), sync.timeline.infoRaw)
+            assertTrue(sync.timeline.infoAt!! >= s2)
             f = sync.timeline.fields(bean.now, emptyMap())
             assertEquals("the failed join: fail, left", listOf("fail", false), listOf(f["last_read"], f["hotspot_on"]))
-            assertEquals("in /state (as at its last second)", f.keys, (BeanDebug.snapshot["timeline"] as Map<*, *>).keys)
+            val shown = BeanDebug.snapshot["timeline"] as Map<*, *>
+            assertEquals("in /state (as at its last second)", f.keys + setOf("info_raw", "info_raw_ms"), shown.keys)
+            assertEquals(Bean.hex(bean.info()), shown["info_raw"])
         } finally { BeanDebug.on = false; BeanDebug.reset(); bean.joinFails = null }
+        // a tap whose BLE goes before 1A/05's answer: an open, a round with no join (fail); BLE back 5 s on, 1A/02
+        // answered with the phone never on it: that is the close
+        val closed2 = f["hotspot_closed_at"] as Long
+        bean.now += 60_000
+        bean.listed[bean.now / 1000 - 300] = 60_000; bean.wifiAsk = true; bean.dropOnWifi = true
+        repeat(40) { bean.script += {} }
+        assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+        bean.dropOnWifi = false
+        f = sync.timeline.fields(bean.now, emptyMap())
+        assertEquals("BLE gone at 1A/05: an open", listOf(3, 4, true, false),
+            listOf(f["hotspot_opens"], f["ble_sessions"], f["hotspot_on"], f["hotspot_unclosed"]))
+        assertEquals("after the failed join's close", f["hotspot_opened_at"] as Long - closed2, f["hotspot_gap_ms"])
+        assertEquals("a round with no join: fail", listOf("fail", "问热点时蓝牙先断了"), listOf(f["last_read"], f["last_read_why"]))
+        assertEquals(2, atJoin.size)
+        bean.now += 5_000
+        val back = bean.now
+        bean.script.clear(); repeat(5) { bean.script += {} }
+        assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
+        f = sync.timeline.fields(bean.now, emptyMap())
+        assertEquals("1A/02 answered, the phone never on it: closed", false, f["hotspot_on"])
+        assertTrue(f["hotspot_closed_at"] as Long >= back)
     }
 
     /** The debug interface's reads (SU-710), as on iOS: over Wi-Fi from a unit the phone has, to a unit, nothing uploaded,
@@ -3152,6 +3193,8 @@ class FakeBean(var now: Long) : BeanSync.Io {
     var onWifi = false  // joined (wifiJoin) and not left yet
     var dropOnWifi = false
     var dropOnWifiOff = 0
+    var heatNow: Map<String, Any?> = emptyMap()  // Io.heat()'s
+    override fun heat() = heatNow
     var dropOnList = false
     val wifiIgnore = mutableMapOf<Long, Int>()  // 1A/07s over Wi-Fi left unanswered: so many
     var joinFails: Exception? = null  // what wifiJoin throws: the person cancelling the system's dialog, no answer
