@@ -4,7 +4,9 @@ import android.content.SharedPreferences
 import com.suyiiyii.live_record.Uploader.Companion.Answer as A
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.lang.reflect.Proxy
 import java.net.ServerSocket
@@ -14,6 +16,7 @@ import java.util.concurrent.TimeUnit
 /** One request is one stretch from its first piece's start: the backlog queued after what is said now is older
  *  and must not ride along in its batch (the emulator run lost 2 min of backlog that way). */
 class UploaderTest {
+    @get:Rule val tmp = TemporaryFolder()  // deleted after each test, failed or not
     private fun f(start: Long, dev: String = "LR-EMU-BEEF") = File("$start@$dev.ogg")
 
     @Test fun batch() {
@@ -26,7 +29,7 @@ class UploaderTest {
 
     /** A recorder's queue in its status: only its own finished pieces, the oldest's age from its start. */
     @Test fun queued() {
-        val dir = kotlin.io.path.createTempDirectory().toFile()
+        val dir = tmp.newFolder()
         File(dir, "1000@LR-EMU-BEEF.ogg").writeBytes(ByteArray(2048))
         File(dir, "2000@LR-EMU-BEEF.ogg").writeBytes(ByteArray(1024))
         File(dir, "500@LR-P1-BDAE.ogg").writeBytes(ByteArray(4096))   // another recorder's
@@ -40,7 +43,7 @@ class UploaderTest {
     /** A recorder that stopped with its backlog all up sends nothing more to say the hold is gone: the uploader tells the
      *  server on its own, once, after the upload that carried it (10-25: the bean's hold stayed until unbind). */
     @Test fun letGo() {
-        val dir = kotlin.io.path.createTempDirectory().toFile()
+        val dir = tmp.newFolder()
         File(dir, "1000@D3200-0A0B.ogg").writeBytes(ByteArray(64))
         val kv = java.util.concurrent.ConcurrentHashMap<String, Long>(mapOf("hold:D3200-0A0B" to 500L))
         val prefs = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
@@ -70,7 +73,7 @@ class UploaderTest {
     /** A bean's pieces from where its live transfer began (`live:<device>`) go up first, without a hold; the backlog
      *  queued before them (11-20: a Wi-Fi fast transfer's, the live page waited 4 min behind it) goes after, oldest first. */
     @Test fun liveFirst() {
-        val dir = kotlin.io.path.createTempDirectory().toFile()
+        val dir = tmp.newFolder()
         for (start in listOf(1000L, 61_000L, 900_000L)) File(dir, "$start@D3200-0A0B.ogg").writeBytes(ByteArray(64))
         val kv = mapOf("live:D3200-0A0B" to 840_000L)
         val prefs = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
@@ -99,7 +102,7 @@ class UploaderTest {
      *  until the server takes it (10-25: T2's end never reached the server); none when that device records again before
      *  it went (it carries on). */
     @Test fun ends() {
-        val dir = kotlin.io.path.createTempDirectory().toFile()
+        val dir = tmp.newFolder()
         File(dir, "1000@D3200-0A0B.ogg").writeBytes(ByteArray(64))  // the recording's last piece, still queued
         File(dir, "9500@D3200-0C0D.ogg").writeBytes(ByteArray(64))  // recording again since its end at 9000
         File(dir, "2000.ogg").writeBytes(ByteArray(64))  // the microphone's last piece before a stop at 3000
@@ -147,7 +150,7 @@ class UploaderTest {
     /** The piece lengths in an upload's answer (shorter while the live page is open) go to the running slicer and to the
      *  prefs a restart reads; an answer without them changes nothing. Its `watched` is what BeanSync asks (Io.watched). */
     @Test fun slices() {
-        val dir = kotlin.io.path.createTempDirectory().toFile()
+        val dir = tmp.newFolder()
         val kv = java.util.concurrent.ConcurrentHashMap<String, Int>(mapOf("foreground" to 1, "background" to 20, "screenOff" to 60))
         lateinit var edit: SharedPreferences.Editor
         edit = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences.Editor::class.java)) { _, m, a ->
@@ -209,7 +212,7 @@ class UploaderTest {
     /** A proxy's 400 leaves the piece in the queue and stops the uploads (it was deleted, and the LR-P3's card file
      *  with it); half an hour on the refusal is over (settings saved or a start end it at once) and it tries once more, a lost network then is only that. The server's "not audio" drops it and the next goes. */
     @Test fun refusedKeeps() {
-        val dir = kotlin.io.path.createTempDirectory().toFile()
+        val dir = tmp.newFolder()
         val kept = File(dir, "1000.ogg").apply { writeBytes(ByteArray(64)) }
         lateinit var edit: SharedPreferences.Editor
         val saved = mutableMapOf<String, Any?>()
