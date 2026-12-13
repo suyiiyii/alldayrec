@@ -38,8 +38,14 @@
 //                             at most 32; none: iOS's own), alpn (default, http/1.1), udp_keepalive_ms (0, or
 //                             20–10000: UDP to the bean's port 32003 as Android sends), ping_ms (0, or 100–60000:
 //                             WebSocket pings from the phone), pong (auto, manual: the bean's pings answered by the
-//                             app, and only then seen)}: each socket's from its opening; until the interface
-//                             closes; any other key or kind of value 400
+//                             app, and only then seen), ws_impl (default: Network.framework's WebSocket; nw: the
+//                             app's over its TLS and TCP, as Android's, each frame's FIN and mask then in the wire
+//                             log), and with nw only: read_chunk 1–1048576 (the most bytes a socket read takes,
+//                             65536), mask (random: a new key each frame; or a fixed key, 8 hex digits), frame_max
+//                             0–65536 (a message from the phone split into frames of at most that many bytes; 0: one
+//                             frame)}: each socket's from its opening (read_chunk, mask and frame_max: at each read
+//                             or send, as they are then); until the interface closes; any other key or kind of value
+//                             400
 //   POST /off                 closes it
 //
 // The bean's asks are queued for its session (BeanSync.debug(), on the link's own thread): the answer says they are
@@ -249,6 +255,10 @@ class DebugServer {
             'udp_keepalive_ms' => ios ? value is int && (value == 0 || value >= 20 && value <= 10000) : throw _Bad('$key: iOS only'),
             'ping_ms' => ios ? value is int && (value == 0 || value >= 100 && value <= 60000) : throw _Bad('$key: iOS only'),
             'pong' => ios ? value == 'auto' || value == 'manual' : throw _Bad('$key: iOS only'),
+            'ws_impl' => ios ? value == 'default' || value == 'nw' : throw _Bad('$key: iOS only'),
+            'read_chunk' => ios ? value is int && value >= 1 && value <= 1048576 : throw _Bad('$key: iOS only'),
+            'mask' => ios ? value == 'random' || value is String && _mask.hasMatch(value) : throw _Bad('$key: iOS only'),
+            'frame_max' => ios ? value is int && value >= 0 && value <= 65536 : throw _Bad('$key: iOS only'),
             _ => throw _Bad('no such flag: $key'),
           };
           final kind = switch (key) {
@@ -262,6 +272,10 @@ class DebugServer {
             'udp_keepalive_ms' => '0, or a whole number 20 to 10000',
             'ping_ms' => '0, or a whole number 100 to 60000',
             'pong' => 'auto or manual',
+            'ws_impl' => 'default or nw',
+            'read_chunk' => 'a whole number, 1 to 1048576',
+            'mask' => 'random, or 8 hex digits',
+            'frame_max' => 'a whole number, 0 to 65536',
             'max_kbps' => 'a whole number, 0 to 100000',
             _ => 'true or false',
           };
@@ -331,6 +345,7 @@ class DebugServer {
 
 const _tlsVersions = ['default', '1.2', '1.3'];
 final _suite = RegExp(r'^[0-9a-f]{4}$');
+final _mask = RegExp(r'^[0-9a-fA-F]{8}$');
 
 class _Bad implements Exception {
   _Bad(this.message, [this.status = 400]);
