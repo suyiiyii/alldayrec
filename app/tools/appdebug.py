@@ -39,7 +39,7 @@ bytes as hex), the TLS each socket asked for and agreed on (t tls: min, max, cip
 code such as c030, alpn_got), the TCP every 100 ms (t tcp: win_ms; rx_app, the bytes the app read, on both; rx_stack,
 what Network.framework handed up (iOS); rx_tcp, rx_dup, rx_ooo, retx, srtt_ms, rcv_avail (iOS); rcvbuf (Android);
 udp_ok, udp_fail: the keep-alive's sends so far). null: what that platform does not give (iOS: a message, not its
-frames, so no fin or mask; no SO_RCVBUF. Android: no RTT, retransmits or window). Full, the oldest 2000 go at once.
+frames, so no fin or mask, unless ws_impl nw; no SO_RCVBUF. Android: no RTT, retransmits or window). Full, the oldest 2000 go at once.
 Emptied when wire_log turns on and when each /bean/read begins: take it before the next read. Turn it on before the
 socket opens (the TCP's sampling starts with the socket).
 {"read_gap_ms": 50} (both): the next socket read at least 50 ms after the one before, after data messages only (with
@@ -52,6 +52,14 @@ socket as Android sends every 100 ms; 0 none, as by default; its sends counted i
 {"tls_max": "1.2"} has the ClientHello carry no post-quantum group and no GREASE (inferred from BoringSSL; a capture
 says for sure); what is agreed does not change, both phones agree on 1.2 / c030 anyway. Setting the groups alone takes
 a private API: not done.
+{"ws_impl": "nw"} (iOS only): the WebSocket done by the app over Network.framework's TLS and TCP, as Android does it
+(the same handshake headers; pings answered by the app whatever pong says); each frame both ways in the wire log with
+its FIN and mask. Then only: {"read_chunk": 4096} (the most bytes a socket read takes, 1-1048576; 65536);
+{"mask": "00000000"} (each frame from the phone masked with that key, 8 hex digits; "random", as by default: a new key
+each frame); {"frame_max": 8} (a message from the phone split into frames of at most 8 bytes, 0-65536; 0: one frame,
+as Android). These three act at each read or send, as they are then; ws_impl from the next socket. Each message is
+paced (read_gap_ms, max_kbps) on its own, as without nw. The bean's close or a bad frame: a close frame back, the
+socket ended. The receive buffer (rcvbuf) is not a knob: NWConnection has no such option, nw or not.
 Each socket's knobs, and the TLS version and suite agreed, are in its bean_wifi_socket event.
 The token: --token or APPDEBUG_TOKEN. Who calls (the device log's caller): --caller, else "appdebug".
 """
