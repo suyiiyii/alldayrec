@@ -232,7 +232,9 @@ final class BeanWifi {
   /// reconnect_s (SU-722): the socket closed and a new one on the same hotspot, no join, up to 5 s; it throws if none.
   func reconnect() throws {
     let old = ws
-    ws = nil  // its cancel puts no end in the inbox, its pump stops (pump())
+    // its cancel puts no end in the inbox, its pump stops (pump()); what it put and was not read goes too, on q so no
+    // callback of it is half way (SU-758: an answer to the new socket's ask is the new socket's)
+    q.sync { ws = nil; inbox.clear() }
     old?.cancel()
     try connect(5)
     log("bean_wifi_socket", "同一个热点上新开了 WebSocket" + BeanDebug.socketSaid, nil,

@@ -25,11 +25,15 @@ A fast transfer (POST /bean/wifi {"on": true}) that stalls opens a new hotspot a
 to stop that loop, POST /flags {"reopens": 0} first. A debug read (/bean/read) opens none again.
 POST /flags {"max_kbps": 300} paces Wi-Fi reads to about 300 KB/s (0: as fast as they come); {"reasks": 2} has a
 debug read that stalls over Wi-Fi ask again on the same socket, from the next unit, up to twice before it ends.
-{"reconnect_s": 3} (0-60, 0: off) has a Wi-Fi read with no unit for 3 s close its socket and open a new one on
-the same hotspot, from the next unit, up to "reconnects" (0-20, 3) times a hotspot; it must be below stall_s, which
-comes first otherwise. A new socket takes up to about 5 s on iOS, about 15 s on Android (TCP, TLS and the WebSocket
-handshake 5 s each). {"ecn": false} / {"ack_stretch": false}: iOS only (400 on Android), the bean's TCP without ECN
-or without stretched ACKs, from its next socket. {"frame_log": true} keeps the latest 5000 WebSocket frames:
+{"reconnect_s": 3} (0-60, 3 by default, 0: off) has any Wi-Fi read, a fast transfer too, with no new unit for 3 s
+(units sent again do not count; 8 s at least while it waits for an ask's first unit; none once read to the end)
+close its socket and open a new one on the same hotspot, from the next unit, up to "reconnects" (0-20, 3) times a
+hotspot; it must be below stall_s, which comes first otherwise.
+Each new socket logs bean_wifi_reconnect, its first new unit bean_wifi_resumed. A new socket takes up to about 5 s on
+iOS, about 15 s on Android (TCP, TLS and the WebSocket handshake 5 s each). With "read_gap_ms" 3000 or more, a very
+low "max_kbps" (about 1), or "stall_s" 8 or less, set {"reconnect_s": 0} first: a read going as it should would get
+new sockets too. {"ecn": false} / {"ack_stretch": false}: iOS only (400 on Android), the bean's TCP without ECN or
+without stretched ACKs, from its next socket. {"frame_log": true} keeps the latest 5000 WebSocket frames:
 `call GET /bean/frames > frames.json` takes them, {frames, dropped}. On iOS pings and pongs show only with
 {"pong": "manual"} set before the socket opens (the app answers them itself then; Network.framework takes them
 otherwise and the app never sees them).

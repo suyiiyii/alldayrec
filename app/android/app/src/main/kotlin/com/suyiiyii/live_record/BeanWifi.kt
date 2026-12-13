@@ -247,7 +247,9 @@ class BeanWifi(private val ssid: String, private val password: String, private v
     /** reconnect_s (SU-722): the socket closed and a new one on the same hotspot, no join, up to 5 s; it throws if none. */
     fun reconnect() {
         val old = socket
-        retired = old  // its pump puts no end in the inbox (pump())
+        // its pump puts nothing more in the inbox, no end either (pump()); what it put and was not read goes too (SU-758:
+        // an answer to the new socket's ask is the new socket's)
+        synchronized(inbox) { retired = old; inbox.clear() }
         socket = null; out = null
         try { old?.close() } catch (_: Exception) {}
         connect(5_000)
@@ -279,7 +281,7 @@ class BeanWifi(private val ssid: String, private val password: String, private v
                         BeanDebug.frame(mono(), "in", OPS[type] ?: "other", message)
                         bytes += message.size
                         // offer, not put: close() interrupts this thread, and put would throw (inbox unbounded: offer always takes it)
-                        if (type == 2) inbox.offer(message) else unhex(String(message, Charsets.US_ASCII))?.let(inbox::offer)
+                        (if (type == 2) message else unhex(String(message, Charsets.US_ASCII)))?.let { m -> synchronized(inbox) { if (s !== retired) inbox.offer(m) } }
                         val size = message.size.toLong()
                         message = ByteArray(0); type = 0
                         // max_kbps (SU-722): the socket read later, so its buffer fills and TCP slows the bean down
@@ -290,7 +292,7 @@ class BeanWifi(private val ssid: String, private val password: String, private v
         } catch (_: Throwable) {  // an Error too: on this thread it would end the app
         } finally {
             try { s.close() } catch (_: Exception) {}
-            if (s !== retired) inbox.offer(GONE)  // not the one reconnect() let go; offer: interrupted by close(), put throws and ends the app
+            synchronized(inbox) { if (s !== retired) inbox.offer(GONE) }  // not the one reconnect() let go; offer: interrupted by close(), put throws and ends the app
         }
     }
 
