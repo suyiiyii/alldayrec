@@ -26,8 +26,10 @@ func hex(_ s: String) -> [UInt8] {
   return stride(from: 0, to: c.count, by: 2).map { UInt8(String(c[$0...($0 + 1)]), radix: 16)! }
 }
 func field(_ o: String, _ k: String) -> [UInt8] { hex((v[o] as! [String: Any])[k] as! String) }
+let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("beancheck-\(UUID().uuidString)")
+atexit { try? FileManager.default.removeItem(at: tmpRoot) }  // every tmp() of the run, also after a FAIL's exit(1)
 func tmp() -> URL {
-  let d = FileManager.default.temporaryDirectory.appendingPathComponent("beancheck-\(UUID().uuidString)")
+  let d = tmpRoot.appendingPathComponent(UUID().uuidString)
   try! FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
   return d
 }

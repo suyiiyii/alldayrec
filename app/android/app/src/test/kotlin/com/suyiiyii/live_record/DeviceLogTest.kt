@@ -2,7 +2,9 @@ package com.suyiiyii.live_record
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -11,6 +13,7 @@ import org.json.JSONObject
 /** The event log case of firmware/devkit/lr_sync.py --selftest: boot 7's TIME fell out of the log, boot 8's frames
  *  are dated by its TIME at frame 1000; LOG packets out of order, one sent twice. */
 class DeviceLogTest {
+    @get:Rule val tmp = TemporaryFolder()  // deleted after each test, failed or not
     private val T = 1_700_000_000_000L
     private fun r(boot: Int, t: Int, code: Int, x: Int = 0, a: Long = 0, b: Long = 0) = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
         .putShort(boot.toShort()).putInt(t).put(code.toByte()).put(x.toByte()).putInt(a.toInt()).putInt(b.toInt()).array()
@@ -67,7 +70,7 @@ class DeviceLogTest {
 
     /** A queue past the cap loses its oldest files first, never the newest; under it nothing goes. */
     @Test fun trim() {
-        val dir = kotlin.io.path.createTempDirectory().toFile()
+        val dir = tmp.newFolder()
         val q = (1..4).map { File(dir, "devlog-$it.send").apply { writeBytes(ByteArray(400)) } }
         assertEquals(0L, DeviceLog.trim(q, 1600))
         assertEquals(800L, DeviceLog.trim(q, 1000))
