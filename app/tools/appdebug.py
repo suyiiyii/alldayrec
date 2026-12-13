@@ -57,7 +57,9 @@ a private API: not done.
 its FIN and mask. Then only: {"read_chunk": 4096} (the most bytes a socket read takes, 1-1048576; 65536);
 {"mask": "00000000"} (each frame from the phone masked with that key, 8 hex digits; "random", as by default: a new key
 each frame); {"frame_max": 8} (a message from the phone split into frames of at most 8 bytes, 0-65536; 0: one frame,
-as Android). The receive buffer (rcvbuf) is not a knob: NWConnection has no such option, nw or not.
+as Android). These three act at each read or send, as they are then; ws_impl from the next socket. Each message is
+paced (read_gap_ms, max_kbps) on its own, as without nw. The bean's close or a bad frame: a close frame back, the
+socket ended. The receive buffer (rcvbuf) is not a knob: NWConnection has no such option, nw or not.
 Each socket's knobs, and the TLS version and suite agreed, are in its bean_wifi_socket event.
 The token: --token or APPDEBUG_TOKEN. Who calls (the device log's caller): --caller, else "appdebug".
 """

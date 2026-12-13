@@ -247,9 +247,9 @@ final class BeanWifi {
       self?.seen = pin
       finish(pin == BeanWifi.pin)
     }, q)
-    let p = Bean.wifiParameters(tls)
+    let own = BeanDebug.wsImpl == "nw"  // TLS and TCP only (wifiParameters()), the WebSocket here (Ws): read once
+    let p = Bean.wifiParameters(tls, webSocket: !own)
     pongByHand = BeanDebug.pong == "manual"  // each ping and its pong then in frame_log and wire_log (pump())
-    let own = BeanDebug.wsImpl == "nw"  // TLS and TCP only (wifiParameters()), the WebSocket here (Ws)
     let c = own ? NWConnection(host: Network.NWEndpoint.Host(BeanWifi.host), port: Network.NWEndpoint.Port(rawValue: BeanWifi.port)!, using: p)
       : NWConnection(to: .url(URL(string: "wss://\(BeanWifi.host):\(BeanWifi.port)/")!), using: p)
     let ready = DispatchSemaphore(value: 0)
@@ -460,48 +460,58 @@ final class BeanWifi {
 
   /// ws_impl nw: the bytes as they come, read_chunk at most a read (`first`: those come with the handshake's answer),
   /// into frames (Ws.Reader), each in the wire log with its FIN and mask; pings answered at once, as Android does
-  /// (pong: either); messages into the inbox as pump() puts them, the next read paced after data as there.
+  /// (pong: either); each message into the inbox as pump() puts it and paced after it as there (Ws.each), the next read
+  /// after the last's pace; the bean's close or a bad frame ends the socket (end()).
   private func pumpOwn(_ c: NWConnection, _ r: Ws.Reader, _ first: [UInt8]? = nil) {
-    let got = { [weak self] (b: [UInt8], closed: Bool) in
-      guard let self, self.ws === c, let size = self.took(c, r, b) else { return }
-      if closed { return self.inbox.put(nil) }
-      let next = { self.pumpOwn(c, r) }
-      if size > 0 { self.paced(c, size, next) } else { next() }
+    let got = { [weak self] (b: [UInt8], eof: Bool) in
+      guard let self, self.ws === c else { return }
+      let t = self.took(c, r, b)
+      Ws.each(t.messages, put: { self.put(c, $0) }, pace: { self.paced(c, Int64($0.data.count), $1) }) {
+        guard self.ws === c else { return }
+        if let code = t.end { self.end(c, code) } else if eof { self.inbox.put(nil) } else { self.pumpOwn(c, r) }
+      }
     }
     if let first { return got(first, false) }
-    c.receive(minimumIncompleteLength: 1, maximumLength: BeanDebug.readChunk) { [weak self] data, _, closed, error in
+    c.receive(minimumIncompleteLength: 1, maximumLength: BeanDebug.readChunk) { [weak self] data, _, eof, error in
       if error != nil { if let self, self.ws === c { self.inbox.put(nil) }; return }
-      got(data.map { [UInt8]($0) } ?? [], closed)
+      got(data.map { [UInt8]($0) } ?? [], eof)
     }
   }
 
-  /// The frames whole in `b` with what came before: the data messages' bytes among them; nil: the socket ends (a bad
-  /// frame, the bean's close).
-  private func took(_ c: NWConnection, _ r: Ws.Reader, _ b: [UInt8]) -> Int64? {
-    let t: Ws.Reader.Took
-    do { t = try r.take(b) } catch {
-      log("bean_wifi_socket", "豆子发来的 WebSocket 帧不对：\(error)，断开", "warn", ["error": "\(error)"])
-      inbox.put(nil)
-      return nil
-    }
-    let ms = BeanWifi.mono()
+  /// The frames whole in `b` with what came before, each in the logs (those before a bad one too); pings answered.
+  /// The data messages among them, and the close code to end with: the bean's close, its code back; a bad frame, 1002.
+  private func took(_ c: NWConnection, _ r: Ws.Reader, _ b: [UInt8]) -> (messages: [(op: UInt8, data: [UInt8])], end: [UInt8]?) {
+    let t = r.take(b), ms = BeanWifi.mono()
     for f in t.frames {
       BeanDebug.wireFrame(ms, "in", Ws.opName(f.op), fin: f.fin, masked: f.masked, f.data)
-      if f.op >= 8 { BeanDebug.frame(ms, "in", Ws.opName(f.op), f.data) }  // a message's below, once whole
+      if f.op >= 8 { BeanDebug.frame(ms, "in", Ws.opName(f.op), f.data) }  // a message's in put(), once whole
+    }
+    if let bad = t.bad {
+      log("bean_wifi_socket", "豆子发来的 WebSocket 帧不对：\(bad)，断开", "warn", ["error": bad])
+      return (t.messages, [0x03, 0xEA])
     }
     for p in t.pings {
       c.send(content: framed(10, p), completion: .idempotent)
       BeanDebug.frame(ms, "out", "pong", p)
     }
-    var size: Int64 = 0
-    for m in t.messages {
-      BeanDebug.frame(ms, "in", Ws.opName(m.op), m.data)
-      bytes += Int64(m.data.count)
-      size += Int64(m.data.count)
-      if m.op == 2 { inbox.put(m.data) } else if let u = BeanWifi.unhex(String(decoding: m.data, as: UTF8.self)) { inbox.put(u) }
-    }
-    if t.closed { inbox.put(nil); return nil }
-    return size
+    return (t.messages, t.close.map { Array($0.prefix(2)) })
+  }
+
+  /// A message of the socket's into the inbox, as pump() puts it (binary, or 09 FF frames as hex text).
+  private func put(_ c: NWConnection, _ m: (op: UInt8, data: [UInt8])) {
+    guard ws === c else { return }
+    BeanDebug.frame(BeanWifi.mono(), "in", Ws.opName(m.op), m.data)
+    bytes += Int64(m.data.count)
+    if m.op == 2 { inbox.put(m.data) } else if let u = BeanWifi.unhex(String(decoding: m.data, as: UTF8.self)) { inbox.put(u) }
+  }
+
+  /// ws_impl nw: the socket ended here, as Android closes it: a close frame back with `code`, then cancelled; let go
+  /// first, so nothing else goes on it (no ping, no FINISH) and the session sees it gone.
+  private func end(_ c: NWConnection, _ code: [UInt8]) {
+    guard ws === c else { return }
+    ws = nil
+    inbox.put(nil)
+    c.send(content: framed(8, code), completion: .contentProcessed { _ in c.cancel() })
   }
 
   /// ws_impl nw: the phone's message as its frames' bytes (Ws.frames: frame_max; each masked as `mask` says), each frame

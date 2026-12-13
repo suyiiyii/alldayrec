@@ -104,7 +104,8 @@ enum Bean {
   }
   /// The parameters of the WebSocket to the bean (BeanWifi.connect()), `tls` carrying the pin's check: as ever while
   /// every knob of the debug interface is as by default (SU-722: the TCP's options, the TLS offered, the pongs).
-  static func wifiParameters(_ tls: NWProtocolTLS.Options) -> NWParameters {
+  /// `webSocket`: Network.framework's WebSocket on top (false: ws_impl nw, the app's), as the caller read the knob once.
+  static func wifiParameters(_ tls: NWProtocolTLS.Options, webSocket: Bool = BeanDebug.wsImpl != "nw") -> NWParameters {
     let o = tls.securityProtocolOptions
     if let v = BeanDebug.tlsVersion(BeanDebug.tlsMin) { sec_protocol_options_set_min_tls_protocol_version(o, v) }
     if let v = BeanDebug.tlsVersion(BeanDebug.tlsMax) { sec_protocol_options_set_max_tls_protocol_version(o, v) }
@@ -120,7 +121,7 @@ enum Bean {
     }
     p.requiredInterfaceType = .wifi  // the hotspot, never the cellular route
     p.prohibitedInterfaceTypes = [.other]  // nor a VPN's tunnel (Shadowrocket on the owner's iPhone)
-    if BeanDebug.wsImpl != "nw" { p.defaultProtocolStack.applicationProtocols.insert(wifiWebSocket(), at: 0) }  // nw: Ws, by the app
+    if webSocket { p.defaultProtocolStack.applicationProtocols.insert(wifiWebSocket(), at: 0) }  // nw: Ws, by the app
     return p
   }
   /// wifiParameters()'s WebSocket (apart: NWParameters gives back a copy of it that reads as new).
@@ -342,6 +343,7 @@ enum Bean {
 /// by the knobs (BeanDebug.mask, frameMax).
 enum Ws {
   static let maxMessage = 4 << 20  // as Network.framework's maximumMessageSize, and Android's MAX
+  static let headMax = 8192  // the handshake's answer's head, at most (as Android's)
   struct Frame: Equatable {
     let fin: Bool, op: UInt8, data: [UInt8], masked: Bool
   }
@@ -359,9 +361,9 @@ enum Ws {
   /// The answer to request(`key`) in `b`, the bytes come so far: nil while its head is not all in; else what came after
   /// it (frames already). Throws if not 101 or its accept is not the key's.
   static func answer(_ b: [UInt8], key: String) throws -> [UInt8]? {
-    let end: [UInt8] = [13, 10, 13, 10]
-    guard let at = b.indices.dropLast(3).first(where: { b[$0..<($0 + 4)].elementsEqual(end) }) else {
-      if b.count > 8192 { throw Bad(description: "WebSocket handshake: no end in 8 KB") }
+    let end: [UInt8] = [13, 10, 13, 10], room = b.prefix(headMax)  // never more searched, however much came
+    guard let at = room.indices.dropLast(3).first(where: { room[$0..<($0 + 4)].elementsEqual(end) }) else {
+      if b.count >= headMax { throw Bad(description: "WebSocket handshake: no end in 8 KB") }
       return nil
     }
     let lines = String(decoding: b[..<at], as: UTF8.self).components(separatedBy: "\r\n")
@@ -394,11 +396,14 @@ enum Ws {
     private var type: UInt8 = 0, message: [UInt8] = []  // the message under way's; 0 between messages
 
     func feed(_ b: [UInt8]) throws -> [Frame] {
-      if at > 0 && at * 2 >= buf.count { buf.removeFirst(at); at = 0 }  // what was read gone, now and then
-      buf += b
+      add(b)
       var out: [Frame] = []
       while let f = try next() { out.append(f) }
       return out
+    }
+    private func add(_ b: [UInt8]) {
+      if at > 0 && at * 2 >= buf.count { buf.removeFirst(at); at = 0 }  // what was read gone, now and then
+      buf += b
     }
     private func next() throws -> Frame? {
       let left = buf.count - at
@@ -412,7 +417,7 @@ enum Ws {
         guard left >= 10 else { return nil }
         n = buf[(at + 2)..<(at + 10)].reduce(0) { $0 << 8 | UInt64($1) }; head = 10
       }
-      guard n <= UInt64(Ws.maxMessage) else { throw Bad(description: "a frame of \(n) B") }
+      guard n <= UInt64(Ws.maxMessage) else { throw Bad(description: "a frame of \(n) B (head \(Bean.hex(Array(buf[at..<(at + head)]))))") }
       let masked = b1 & 0x80 != 0
       let start = at + head + (masked ? 4 : 0)
       guard buf.count - start >= Int(n) else { return nil }
@@ -422,21 +427,26 @@ enum Ws {
       return Frame(fin: b0 & 0x80 != 0, op: b0 & 0x0F, data: d, masked: masked)
     }
     /// What the bean's bytes `b` come to with those before: each frame whole (for the logs), the data messages whole,
-    /// a ping's payload to answer with a pong, and whether it closed (nothing after its close frame).
+    /// a ping's payload to answer with a pong, its close frame's payload if it closed (nothing read after it), and what
+    /// was bad if something was (the frames before it, and a bad one read whole, still in `frames`; nothing after).
     struct Took {
-      var frames: [Frame] = [], messages: [(op: UInt8, data: [UInt8])] = [], pings: [[UInt8]] = [], closed = false
+      var frames: [Frame] = [], messages: [(op: UInt8, data: [UInt8])] = [], pings: [[UInt8]] = []
+      var close: [UInt8]?, bad: String?
     }
-    func take(_ b: [UInt8]) throws -> Took {
+    func take(_ b: [UInt8]) -> Took {
       var t = Took()
-      for f in try feed(b) {
-        t.frames.append(f)
-        switch f.op {
-        case 8: t.closed = true; return t
-        case 9: t.pings.append(f.data)
-        case 0, 1, 2: if let m = try message(f) { t.messages.append(m) }
-        default: break  // a pong, or an opcode of none
+      add(b)
+      do {
+        while let f = try next() {
+          t.frames.append(f)
+          switch f.op {
+          case 8: t.close = f.data; return t
+          case 9: t.pings.append(f.data)
+          case 0, 1, 2: if let m = try message(f) { t.messages.append(m) }
+          default: break  // a pong, or an opcode of none
+          }
         }
-      }
+      } catch { t.bad = "\(error)" }
       return t
     }
     /// A data frame (0, 1, 2) added to its message: the message's opcode and bytes once its last frame came, else nil.
@@ -448,6 +458,24 @@ enum Ws {
       defer { type = 0; message = [] }
       return (type, message)
     }
+  }
+
+  /// The messages one read brought, one at a time: each handed on (`put`), then the pace for it (`pace`, which calls
+  /// back once it has passed, at once or later), and after the last's `next` (the next read): a hold per message, as
+  /// Network.framework's path and Android have, not one per read.
+  static func each<T>(_ items: [T], from i: Int = 0, put: @escaping (T) -> Void, pace: @escaping (T, @escaping () -> Void) -> Void,
+                      next: @escaping () -> Void) {
+    var i = i
+    while i < items.count {
+      put(items[i])
+      var now = true, passed = false
+      let at = i
+      pace(items[i]) { if now { passed = true } else { each(items, from: at + 1, put: put, pace: pace, next: next) } }
+      now = false
+      guard passed else { return }  // later: its callback goes on from the next
+      i += 1  // at once: on here, no deeper stack for each of many small messages
+    }
+    next()
   }
 
   static func opName(_ op: UInt8) -> String {

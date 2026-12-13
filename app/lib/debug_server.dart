@@ -43,8 +43,9 @@
 //                             log), and with nw only: read_chunk 1–1048576 (the most bytes a socket read takes,
 //                             65536), mask (random: a new key each frame; or a fixed key, 8 hex digits), frame_max
 //                             0–65536 (a message from the phone split into frames of at most that many bytes; 0: one
-//                             frame)}: each socket's from its opening; until the interface closes; any other key or
-//                             kind of value 400
+//                             frame)}: each socket's from its opening (read_chunk, mask and frame_max: at each read
+//                             or send, as they are then); until the interface closes; any other key or kind of value
+//                             400
 //   POST /off                 closes it
 //
 // The bean's asks are queued for its session (BeanSync.debug(), on the link's own thread): the answer says they are

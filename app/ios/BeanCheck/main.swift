@@ -3018,7 +3018,8 @@ do {
   check(got, 5, "every 20 ms")
   check(last, UdpKeep.hello, "Android's payload")
   every = 0
-  Thread.sleep(forTimeInterval: 0.1)
+  let endedBy = Date().addingTimeInterval(3)  // not by time: its next send sees the 0
+  while k.on && Date() < endedBy { Thread.sleep(forTimeInterval: 0.02) }
   check([k.on ? 1 : 0, k.failed], [0, 0], "0: ended")
   close(rx)
   let (gone, deaf) = udp(); close(gone)  // nobody on that port: each send answered ICMP port unreachable
@@ -3056,7 +3057,9 @@ do {
   check(try! Ws.answer(ok, key: key), [])
   throwsError("not 101") { _ = try Ws.answer(Array("HTTP/1.1 400 Bad Request\r\n\r\n".utf8), key: key) }
   throwsError("the accept another key's") { _ = try Ws.answer(ok, key: "a2V5a2V5a2V5a2V5a2V5aw==") }
-  throwsError("no end in 8 KB") { _ = try Ws.answer([UInt8](repeating: 0x41, count: 8193), key: key) }
+  throwsError("no end in 8 KB") { _ = try Ws.answer([UInt8](repeating: 0x41, count: 8192), key: key) }
+  check(try! Ws.answer([UInt8](repeating: 0x41, count: 8191), key: key) == nil, true, "under 8 KB: wait")
+  throwsError("the end past 8 KB not looked for") { _ = try Ws.answer([UInt8](repeating: 0x41, count: 8200) + ok, key: key) }
 
   // out: RFC 6455's masked "Hello", the key fixed
   let k: [UInt8] = [0x37, 0xfa, 0x21, 0x3d]
@@ -3122,14 +3125,41 @@ do {
   let r3 = Ws.Reader()
   let close = Ws.encode(Ws.Frame(fin: true, op: 8, data: [0x03, 0xE8], masked: false), nil)
   let pong = Ws.encode(Ws.Frame(fin: true, op: 10, data: [], masked: false), nil)
-  var t = try! r3.take(Array((first + ping).prefix(first.count + 2)))
-  check([t.frames.count, t.messages.count, t.pings.count, t.closed ? 1 : 0], [1, 0, 0, 0], "a message's first frame, a ping cut")
-  t = try! r3.take(Array((ping + last + pong + mid + close + big).dropFirst(2)))
+  var t = r3.take(Array((first + ping).prefix(first.count + 2)))
+  check([t.frames.count, t.messages.count, t.pings.count, t.close == nil ? 0 : 1, t.bad == nil ? 0 : 1], [1, 0, 0, 0, 0], "a message's first frame, a ping cut")
+  t = r3.take(Array((ping + last + pong + mid + close + big).dropFirst(2)))
   check(t.pings, [[7]], "the ping, its payload for the pong")
   check(t.messages.map { "\($0.op):\($0.data.count)" }, ["2:5", "1:300"])
-  check([t.frames.count, t.closed ? 1 : 0], [5, 1], "up to the close, nothing of after it")
+  check(t.frames.count, 5, "up to the close, nothing of after it")
   check(t.frames.map(\.op), [9, 0, 10, 1, 8])
-  check([t.frames.last?.data ?? []], [[0x03, 0xE8]])
+  check(t.close, [0x03, 0xE8], "the close's payload: its code, sent back")
+  // a bad frame: the frames before it kept (the wire log shows what the bean sent), and a bad one read whole too
+  let stray = Ws.encode(Ws.Frame(fin: true, op: 0, data: [9, 9], masked: false), nil)
+  t = Ws.Reader().take(mid + ping + stray + big)
+  check(t.frames.map(\.op), [1, 9, 0], "up to the continuation of no message, it too")
+  check([t.messages.count, t.pings.count], [1, 1])
+  check(t.bad, "a continuation of no message")
+  t = Ws.Reader().take(mid + [0x82, 0x7F, 0, 0, 0, 0, 0, 0x40, 0, 1] + big)
+  check(t.frames.map(\.op), [1], "the frame before one too big")
+  check(t.bad, "a frame of 4194305 B (head 827f0000000000400001)", "its head said")
+  // each(): a read's messages paced one by one, the next read after the last's: as many holds as messages
+  var did: [String] = []
+  Ws.each([3, 5, 7], put: { did.append("put \($0)") }, pace: { did.append("pace \($0)"); $1() }) { did.append("read") }
+  check(did, ["put 3", "pace 3", "put 5", "pace 5", "put 7", "pace 7", "read"], "a hold per message")
+  did = []
+  Ws.each([Int](), put: { did.append("put \($0)") }, pace: { _, on in on() }) { did.append("read") }
+  check(did, ["read"], "none: read on")
+  did = []
+  var later: [() -> Void] = []
+  Ws.each([1, 2], put: { did.append("put \($0)") }, pace: { did.append("pace \($0)"); later.append($1) }) { did.append("read") }
+  check(did, ["put 1", "pace 1"], "held: nothing more until its pace passed")
+  later.removeFirst()()
+  check(did, ["put 1", "pace 1", "put 2", "pace 2"])
+  later.removeFirst()()
+  check(did, ["put 1", "pace 1", "put 2", "pace 2", "read"])
+  var n = 0
+  Ws.each([Int](repeating: 1, count: 200_000), put: { n += $0 }, pace: { _, on in on() }) { n += 1 }
+  check(n, 200_001, "many at once: no deeper stack each")
   check([Ws.opName(0), Ws.opName(1), Ws.opName(2), Ws.opName(8), Ws.opName(9), Ws.opName(10), Ws.opName(3)],
         ["cont", "text", "binary", "close", "ping", "pong", "other"], "as Android's OPS")
 }
@@ -3169,6 +3199,7 @@ do {
               "ping_ms": 0, "pong": "auto", "read_gap_ms": 0, "wire_log": false, "ws_impl": "default", "read_chunk": 65536, "mask": "random",
               "frame_max": 0] as [String: Any]))
   // ws_impl nw: TLS and TCP only, the WebSocket the app's (Ws); the other knobs on those as before
+  check(Bean.wifiParameters(NWProtocolTLS.Options(), webSocket: false).defaultProtocolStack.applicationProtocols.count, 1, "as the caller read it")
   _ = BeanDebug.set(["ws_impl": "nw", "nodelay": true, "read_chunk": 4096, "mask": "0A0B0C0D", "frame_max": 8])
   let nw = Bean.wifiParameters(NWProtocolTLS.Options())
   check(nw.defaultProtocolStack.applicationProtocols.count, 1, "nw: no WebSocket of Network.framework's")
