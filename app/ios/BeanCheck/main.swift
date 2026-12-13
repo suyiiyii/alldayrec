@@ -3037,6 +3037,54 @@ do {
   check(BeanDebug.flags["stall_s"] as? Int64, 10)
 }
 
+/// What a Wi-Fi read says it got (SU-722, 12-13 N5: one frame ~1750 times, logged as 0 again, 0 lacking): a frame sent
+/// again and again, whole frames skipped, a stop mid-way; kept (upload) or not, the same counts, what is written as ever;
+/// the units the phone had already counted though not kept.
+for (name, seqs, last, upload) in [
+  ("again", Array(Int64(0)..<300) + Array(repeating: [Int64(297), 298, 299], count: 50).flatMap { $0 }, Int64(-1), true),
+  ("again", Array(Int64(0)..<300) + Array(repeating: [Int64(297), 298, 299], count: 50).flatMap { $0 }, -1, false),
+  ("skip", Array(Int64(0)..<300) + Array(Int64(600)..<3000), 2999, true),
+  ("skip", Array(Int64(0)..<300) + Array(Int64(600)..<3000), 2999, false),
+  ("stop", Array(Int64(0)..<1200), -1, true),
+  ("stop", Array(Int64(0)..<1200), -1, false),
+  ("had", Array(Int64(0)..<1200), -1, false),
+] {
+  let dir = tmp(), chunks = dir.appendingPathComponent("chunks")
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000
+  bean.list(a, 60_000)
+  if name == "had" {  // the phone has units 0..<600 of it
+    try! "{\"\(a)\":{\"a\":\(a * 1000),\"t\":3000,\"h\":[[0,600]],\"p\":[]}}".write(to: dir.appendingPathComponent("state.json"), atomically: true, encoding: .utf8)
+  }
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: chunks, io: bean)
+  _ = BeanDebug.set(["stall_s": 2])  // BeanDebug.on: the interface open since above
+  bean.onTransfer = { file, _, _ in
+    bean.header(file, 3000 * Int64(Bean.unit)); bean.units(file, seqs, last: last, ms: 1)
+    if last >= 0 { bean.complete(file) }
+  }
+  BeanDebug.ask(["do": "read", "file": a, "from": 0, "via": "wifi", "upload": upload])
+  bean.script = Array(repeating: {}, count: 40)
+  _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  let want: [String: Int64] = [
+    "again": ["again": 150, "lost": 0, "short": 2700, "new": 300, "dupes": upload ? 150 : 0, "units": 450],
+    "skip": ["again": 0, "lost": 300, "short": 0, "new": 2700, "dupes": 0, "units": 2700],
+    "stop": ["again": 0, "lost": 0, "short": 1800, "new": 1200, "dupes": 0, "units": 1200],
+    "had": ["again": 0, "lost": 0, "short": 1800, "new": 600, "dupes": 600, "units": 1200],
+  ][name]!
+  let xf = bean.logFields[bean.logs.lastIndex { $0.0 == "bean_xfer" }!]
+  func n(_ v: Any?) -> Int64 { (v as? Int).map(Int64.init) ?? v as? Int64 ?? -1 }
+  for k in ["again", "lost", "short", "dupes", "units"] { check(n(xf[k]), want[k]!, "\(name) upload \(upload): bean_xfer \(k)") }
+  let done = bean.logFields[bean.logs.lastIndex { $0.0 == "bean_wifi_done" }!]
+  for k in ["again", "lost", "short", "new", "dupes", "units"] { check(n(done[k]), want[k]!, "\(name) upload \(upload): bean_wifi_done \(k)") }
+  check(n(done["new_s"]), want["new"]! * Bean.frameMs / 1000, "\(name): new to the phone, not all that came")
+  check(bean.logs.last { $0.0 == "bean_xfer" }!.1.contains("豆子重发 \(want["again"]!)，缺 \(want["lost"]!)，没来 \(want["short"]!)"), true, "\(name): said")
+  let got = queue(chunks).flatMap { packets($0).dropFirst(2) }.map(seqOf)
+  let distinct = Array(Set(seqs)).sorted()
+  check(got.count == (upload ? distinct.count : 0) && (!upload || got == distinct), true, "\(name) upload \(upload): each unit written once, as before (\(got.count))")
+  check((BeanDebug.snapshot["wifi_read"] as? [String: Any]).map { Set($0.keys) }, ["units", "dupes", "again", "new", "lost", "short"], "in /state")
+  BeanDebug.reset()
+}
+
 /// The pace and the asks again (SU-722): max_kbps holds the next socket read by what came beyond its pace; a debug read
 /// stalled over Wi-Fi asked again on the same socket from the unit after the last, `reasks` times, then it ends.
 do {

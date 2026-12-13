@@ -1784,6 +1784,49 @@ class BeanTest {
         assertEquals(10L, BeanDebug.flags()["stall_s"]); assertTrue(BeanDebug.keepalive)
     }
 
+    /** What a Wi-Fi read says it got (SU-722, 12-13 N5 on iOS: one frame ~1750 times, logged as 0 again, 0 lacking), as
+     *  in BeanCheck: a frame sent again and again, whole frames skipped, a stop mid-way; kept (upload) or not, the same
+     *  counts, what is written as ever; the units the phone had already counted though not kept. */
+    @Test fun wifiReadCounts() {
+        val repeat = (0L until 300L).toList() + List(50) { listOf(297L, 298L, 299L) }.flatten()
+        val skip = (0L until 300L).toList() + (600L until 3000L).toList()
+        val stop = (0L until 1200L).toList()
+        for ((name, seqs, last, upload) in listOf(
+            listOf("again", repeat, -1L, true), listOf("again", repeat, -1L, false),
+            listOf("skip", skip, 2999L, true), listOf("skip", skip, 2999L, false),
+            listOf("stop", stop, -1L, true), listOf("stop", stop, -1L, false), listOf("had", stop, -1L, false))) {
+            name as String; seqs as List<*>; last as Long; upload as Boolean
+            val dir = tmp.newFolder()
+            val bean = wifiBean(); val a = wt0 / 1000 - 600
+            if (name == "had") File(dir, "state.json").writeText("{\"$a\":{\"a\":${a * 1000},\"t\":3000,\"h\":[[0,600]],\"p\":[]}}")
+            val sync = wifiSync(bean, dir)
+            BeanDebug.on = true
+            try {
+                BeanDebug.set(mapOf("stall_s" to 2))
+                bean.onTransfer = { file, _, _ ->
+                    bean.header(file, 3000L * Bean.UNIT); bean.units(file, seqs.map { it as Long }, last = last, ms = 1)
+                    if (last >= 0) bean.complete(file)
+                }
+                BeanDebug.ask(mapOf("do" to "read", "file" to a, "from" to 0, "via" to "wifi", "upload" to upload))
+                assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
+                val want = mapOf(
+                    "again" to mapOf("again" to 150L, "lost" to 0L, "short" to 2700L, "new" to 300L, "dupes" to if (upload) 150L else 0L, "units" to 450L),
+                    "skip" to mapOf("again" to 0L, "lost" to 300L, "short" to 0L, "new" to 2700L, "dupes" to 0L, "units" to 2700L),
+                    "stop" to mapOf("again" to 0L, "lost" to 0L, "short" to 1800L, "new" to 1200L, "dupes" to 0L, "units" to 1200L),
+                    "had" to mapOf("again" to 0L, "lost" to 0L, "short" to 1800L, "new" to 600L, "dupes" to 600L, "units" to 1200L))[name]!!
+                val xf = bean.logFields[bean.logs.indexOfLast { it.first == "bean_xfer" }]
+                for (k in listOf("again", "lost", "short", "dupes", "units")) assertEquals("$name upload $upload: bean_xfer $k", want[k], (xf[k] as Number).toLong())
+                val done = bean.logFields[bean.logs.indexOfLast { it.first == "bean_wifi_done" }]
+                for (k in listOf("again", "lost", "short", "new", "dupes", "units")) assertEquals("$name upload $upload: bean_wifi_done $k", want[k], (done[k] as Number).toLong())
+                assertEquals("$name: new to the phone, not all that came", want["new"]!! * Bean.FRAME_MS / 1000, (done["new_s"] as Number).toLong())
+                assertTrue("$name: said", "豆子重发 ${want["again"]}，缺 ${want["lost"]}，没来 ${want["short"]}" in bean.logs.last { it.first == "bean_xfer" }.second)
+                val distinct = seqs.map { it as Long }.distinct().sorted()
+                assertEquals("$name upload $upload: each unit written once, as before", if (upload) distinct else emptyList(), seqs(File(dir, "chunks")))
+                assertEquals("in /state", setOf("units", "dupes", "again", "new", "lost", "short"), (BeanDebug.snapshot["wifi_read"] as Map<*, *>).keys)
+            } finally { BeanDebug.on = false; BeanDebug.reset() }
+        }
+    }
+
     /** The pace and the asks again (SU-722): max_kbps holds the next socket read by what came beyond its pace; a debug
      *  read stalled over Wi-Fi asked again on the same socket from the unit after the last, `reasks` times, then it ends. */
     @Test fun debugPaceAndReask() {
