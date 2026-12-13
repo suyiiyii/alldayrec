@@ -30,7 +30,7 @@ from alldayrec.core import diarizer, iso, owner_npz, queue_summary, state
 from alldayrec.pipeline_state import PipelineState
 from alldayrec.segmenter import BUFFER_S, MERGE_GAP_S, SR, Segmenter, next_cut, speech_in
 from alldayrec.tenant import T
-from alldayrec.transcript import EDGE_S, clip_turns, final_rows, group_key, label, label_sentences, overlaps, track_key, voices
+from alldayrec.transcript import EDGE_S, TrackTrace, clip_turns, final_rows, group_key, label, label_sentences, overlaps, track_key, voices
 
 log = logging.getLogger("live")
 
@@ -430,8 +430,9 @@ async def pipeline(device: str):
                 segs = await asr.engine_segs(j["x"], j["speech"], device=device)
             async with embeds:
                 with perf.timed(j["cost"], "embed_ms"):  # with music.py's YAMNet when on
+                    j["trace"] = TrackTrace()
                     j["vs"] = await anyio.to_thread.run_sync(
-                        voices, embed, segs, j["x"], state["music"], state["turns"], diarize, limiter=threads.INFER)
+                        voices, embed, segs, j["x"], state["music"], state["turns"], diarize, j["trace"], limiter=threads.INFER)
             j["segs"] = segs
         except Exception as e:
             j["error"] = e
@@ -482,7 +483,8 @@ async def pipeline(device: str):
         with open(T().data / f"{lo.date()}.passes.jsonl", "a") as f:  # every piece's raw engine output, for tracing lost rows
             ranges = [[iso(dt.datetime.fromtimestamp(x / 1000)) for x in r] for r in heard]
             f.write(json.dumps({"at": dt.datetime.now().isoformat(timespec="seconds"), "layer": "final", "device": device, "t0": iso(base), "since": 0.0,
-                                "from": iso(lo), "to": iso(hi), "audio_ranges": ranges, "segs": segs}, ensure_ascii=False) + "\n")
+                                "from": iso(lo), "to": iso(hi), "audio_ranges": ranges, "segs": segs,
+                                **j["trace"].fields()}, ensure_ascii=False) + "\n")
         shown = dt.datetime.now()
         for r in rows:
             r["source"], r["engine"], r["shown_at"] = device, engine, iso(shown)

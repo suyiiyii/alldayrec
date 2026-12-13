@@ -144,7 +144,8 @@ class Diarist:
 def distinct_tracks(labels, durations, tracks, nid=0):
     """Keep local track IDs one-to-one with labels inside each piece, including during
     conversation-wide relabelling. Cluster votes from long speech can name a track.
-    A short interruption without an anchor gets its own anonymous ID, never its neighbour's.
+    A track without long votes may keep its short segments' voiceprint match, but only
+    after every long track has claimed its label.
     """
     pieces = {}
     for i, key in enumerate(tracks):
@@ -153,16 +154,19 @@ def distinct_tracks(labels, durations, tracks, nid=0):
             pieces.setdefault(piece, {}).setdefault(track, []).append(i)
     used = set(labels)
     for members in pieces.values():
-        votes = {}
+        long_votes, short_votes = {}, {}
         for track, indices in members.items():
-            for i in indices:
-                if durations[i] >= MIN_DUR and labels[i] != "S?":
-                    pair = track, labels[i]
-                    votes[pair] = votes.get(pair, 0.) + durations[i]
+            known = [i for i in indices if labels[i] not in (None, "S?")]
+            anchors = [i for i in known if durations[i] >= MIN_DUR]
+            votes = long_votes if anchors else short_votes
+            for i in anchors or known:
+                pair = track, labels[i]
+                votes[pair] = votes.get(pair, 0.) + durations[i]
         chosen = {}
-        for track, name in sorted(votes, key=votes.get, reverse=True):
-            if track not in chosen and name not in chosen.values():
-                chosen[track] = name
+        for votes in (long_votes, short_votes):
+            for track, name in sorted(votes, key=votes.get, reverse=True):
+                if track not in chosen and name not in chosen.values():
+                    chosen[track] = name
         for track, indices in members.items():
             if track not in chosen:
                 nid += 1
@@ -231,7 +235,11 @@ def relabel(E: list, dur: list[float], bank: dict[str, np.ndarray], groups: list
     cents = {k: _unit(np.mean(v, 0)) for k, v in cents.items()}
     for i, k in enumerate(keys):
         if out[i] is None:
-            mates = [out[j] for j, kk in enumerate(keys) if kk == k and out[j]] if groups is not None else []
+            # Without a long anchor, each tracked reply must cast its own vote.
+            # A preceding short reply may have no embedding or a weaker match.
+            tracked = bool(tracks) and tracks[i] is not None
+            mates = [out[j] for j, kk in enumerate(keys) if kk == k and out[j]
+                     and (not tracked or dur[j] >= MIN_DUR)] if groups is not None else []
             if mates:
                 out[i] = max(set(mates), key=mates.count)  # its turn mates' label
             elif E[i] is not None and cents:

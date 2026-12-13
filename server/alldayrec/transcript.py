@@ -3,6 +3,7 @@ final rows of a span, and how drafts and live analyses line up with them."""
 import datetime as dt
 import logging
 import os
+from dataclasses import dataclass
 from functools import cache
 
 import numpy as np
@@ -183,7 +184,20 @@ def _word_bounds(g, limit_ms):
     return bounds
 
 
-def _tracked_parts(segs, x, diarize):
+@dataclass
+class TrackTrace:
+    """Per piece, never on the shared engine. The scores are stored on the words in passes.jsonl."""
+    top2: list[list[tuple[int, float]]] | None = None
+    pyannote_reviewed: bool = False
+    adjusted: bool = False
+
+    def fields(self):
+        if self.top2 is None:
+            return {}
+        return {"diarization": {"pyannote_reviewed": self.pyannote_reviewed, "adjusted": self.adjusted}}
+
+
+def _tracked_parts(segs, x, diarize, trace=None):
     """Run once on the original piece clock (ASR has already undone silence squeezing).
     Skip sentences without usable word times. Never replace an engine's text with different words.
     """
@@ -197,10 +211,15 @@ def _tracked_parts(segs, x, diarize):
     if not times or len(x) < SR // 10:
         return {}
     try:
-        tracks = diarize(x, np.asarray(times))
+        bounds = np.asarray(times)
+        tracks = diarize(x, bounds, trace=trace) if trace is not None else diarize(x, bounds)
     except Exception as exc:
         log.warning("diarization unavailable (%s); using legacy splitting for this piece", type(exc).__name__)
-        return {}
+        tracks = None
+    if trace is not None and trace.top2 is not None:
+        for i, start in offsets.items():
+            for j, word in enumerate(segs[i]["words"]):
+                word["track_top2"] = trace.top2[start + j]
     if tracks is None:
         return {}
     out = {}
@@ -237,14 +256,14 @@ def group_key(g, piece):
     return None
 
 
-def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diarize=None) -> list:
+def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diarize=None, trace=None) -> list:
     """label_sentences' voiceprints, the diarist untouched: per sentence None (too short to embed, or music: music 1)
     or its parts (split_speakers) each with the voiceprint dia.add takes. Nothing here depends on another piece: the
     final layer runs it for several pieces at once and labels them in order (label)."""
     out = []
     for g in segs:
         g["engine_speaker"] = g.get("speaker")
-    tracks = _tracked_parts(segs, x, diarize) if diarize else {}
+    tracks = _tracked_parts(segs, x, diarize, trace) if diarize else {}
     for i, g in enumerate(segs):
         a, b = g["start_ms"] / 1000, g["end_ms"] / 1000
         y = x[int(a * SR):int(min(b, a + 15) * SR)]
@@ -304,18 +323,18 @@ def label(dia, segs: list[dict], vs: list) -> list:
         dia.nid = distinct_tracks(names, durations, [track_key(g, 0) for g in out], dia.nid)
         for g, name, mark in zip(out, names, marks):
             if "track" in g:
-                if g["speaker"] != name:
-                    g["speaker"], g["confidence"] = name, 0.
+                # Confidence is the original voiceprint score, even if this track lost a name conflict.
+                g["speaker"] = name
                 if mark:
                     dia.ids[mark[0] - 1] = name
     segs[:] = out
     return marks
 
 
-def label_sentences(dia, embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diarize=None) -> list:
+def label_sentences(dia, embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diarize=None, trace=None) -> list:
     """voices() then label(): music (music.heard, the final layer's) hears a sentence as music; turns (the final
     layer's, SPLIT_TURNS) finds where speakers change in one."""
-    return label(dia, segs, voices(embed, segs, x, music, turns, diarize))
+    return label(dia, segs, voices(embed, segs, x, music, turns, diarize, trace))
 
 
 def final_rows(segs: list[dict], names: dict, t0: dt.datetime, win_s: float, conf: dict | None = None,

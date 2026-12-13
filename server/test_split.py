@@ -316,3 +316,20 @@ def test_recheck_keeps_two_people_with_one_label_apart(long_conv):
     assert voices["S2"] == E1.tolist() and voices["S3"] == E2.tolist(), "neither voiceprint averaged with the other"
     assert db.conversation(A)["participants"] == ["S1", "S2", "S3", "我"]
     assert json.loads(db.conn().execute("SELECT labels FROM conversation_aliases WHERE old = ?", (P2,)).fetchone()[0])["S2"] == "S3"
+
+
+def test_recheck_does_not_reserve_historical_labels_when_diarization_is_enabled(long_conv, monkeypatch):
+    anyio.run(split.check, db.conversation(A), None)
+    # Two old labels in the later part have the same voice. Enabling the engine
+    # between split and undo must not turn them into distinct local tracks.
+    monkeypatch.setitem(core.state, "diarize", object())
+    monkeypatch.delenv("DIAR_TENANTS", raising=False)
+    with db.tx() as t:
+        db.insert_sentences(t, rows_at([621], "S3", length=8))
+        db.insert_voices(t, [{"conv": P2, "label": "S3", "device": "live", "e": E2, "k": 1}])
+        t.execute("UPDATE conversations SET participants=? WHERE id=?", (json.dumps(["S2", "S3", "我"]), P2))
+    long_conv["mp"].reply = WHOLE
+    anyio.run(split.recheck, "2026-10-20", True)
+    speakers = {r["id"]: r["speaker"] for r in db.sentences(iso(0), iso(1100), True, D)}
+    assert db.resolve_conversation(P2) == A
+    assert speakers["r621"] == speakers["r630"] == "S2"

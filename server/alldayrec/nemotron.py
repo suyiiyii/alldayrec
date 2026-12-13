@@ -2,6 +2,7 @@
 boundary here: the conversation diarist matches the local tracks to names and earlier speakers.
 NVIDIA Nemotron 3 Diarization, DimQ1 ONNX export (OpenMDW-1.1). See THIRD_PARTY_NOTICES.md.
 """
+import http.client
 import itertools
 import json
 import logging
@@ -37,7 +38,7 @@ def load(segment):
             log.info("models: downloading %s", name)
             try:
                 infer.download(BASE + name, path, sha)
-            except (OSError, RuntimeError) as exc:
+            except (OSError, RuntimeError, http.client.IncompleteRead) as exc:
                 raise SystemExit(f"could not fetch {name} from {BASE}{name} ({type(exc).__name__}). "
                                  f"Place the pinned model in {infer.DIR} or set DIAR_ENGINE=legacy.") from None
         if infer.sha(path) != sha:
@@ -101,17 +102,24 @@ class Engine:
             raise ValueError("invalid Nemotron frame probabilities")
         return q
 
-    def __call__(self, x, times):
+    def __call__(self, x, times, trace=None):
         """times: ordered word bounds in ms, on the unsqueezed audio clock."""
         q = self.frames(x)
         t = np.arange(len(q)) * 10 + 5
-        if np.mean(_means(t, q, times).max(1) < .5) >= .5:
+        raw = _means(t, q, times)
+        review = bool(np.mean(raw.max(1) < .5) >= .5)
+        if trace is not None:
+            # Keep the original word scores even if the second pass abstains or fails.
+            top = np.argsort(-raw, axis=1, kind="stable")[:, :2]
+            trace.top2 = [[(int(k), round(float(scores[k]), 3)) for k in ids] for scores, ids in zip(raw, top)]
+            trace.pyannote_reviewed = review
+        if review:
             t, q = _review(x, self.segment)
             if not np.isfinite(q).all() or q.max() < .5:
                 return None
         else:
             q = _smooth(q)
-        return assign(t, q, times)
+        return assign(t, q, times, trace)
 
 
 def _review(x, segment):
@@ -166,7 +174,7 @@ def _means(t, q, times):
     return values
 
 
-def assign(t, q, times):
+def assign(t, q, times, trace=None):
     """Project tracks onto whole words. A competing voice in overlap must have some solo speech
     to take a word from the continuing speaker at an uninterrupted word boundary.
     """
@@ -181,4 +189,7 @@ def assign(t, q, times):
         prev, cur = q[lo:hi, tracks[i - 1]], q[lo:hi, tracks[i]]
         if len(prev) and prev.mean() >= .50 and np.count_nonzero((cur > .5) & (prev < .30)) * (t[1] - t[0]) < 80:
             out[i:j] = tracks[i - 1]
+    if trace is not None:
+        smoothed = not trace.pyannote_reviewed and any(k != scores[0][0] for k, scores in zip(tracks, trace.top2 or []))
+        trace.adjusted = smoothed or not np.array_equal(tracks, out)
     return out.tolist()

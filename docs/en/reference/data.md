@@ -32,6 +32,10 @@ Each tenant has two directories, both set in `tenants.json`: `data` (the databas
 | `firmware/` | Recorder firmware packages (only in the first tenant's directory) |
 | `live-record.apk` | The Android app the server offers at `/app.apk` (only in the first tenant's directory) |
 
+With [Nemotron](./configuration.md) enabled, the final and late passes in `passes.jsonl` save `track_top2` for words with valid timestamps. This lists two `[track, probability]` pairs in descending order of raw probability. Each probability is the mean over the word’s frames, rounded to three decimal places. Track numbers are local to a piece.
+
+Each piece with raw scores also records two flags. `diarization.pyannote_reviewed` indicates whether pyannote ran. `diarization.adjusted` indicates whether smoothing or overlap handling changed any word’s assignment. These steps leave the original scores intact. A final segment retains its original voiceprint score in `confidence` even if a track conflict changes its label.
+
 ## The recordings directory
 
 | Path | Content |

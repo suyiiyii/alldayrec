@@ -17,7 +17,7 @@ from alldayrec.core import conversation_rows, diarizer, iso, owner_npz, state
 from alldayrec.diarist import MIN_DUR, Diarist, relabel
 from alldayrec.segmenter import CHUNK_S, CUT_SEARCH_S, SR, Segmenter, next_cut, speech_in
 from alldayrec.tenant import T
-from alldayrec.transcript import final_rows, group_key, label_sentences, track_key
+from alldayrec.transcript import TrackTrace, final_rows, group_key, label_sentences, track_key
 
 log = logging.getLogger("live")
 LATE_PROCESS_TIMEOUT_S = float(os.environ.get("LATE_PROCESS_TIMEOUT_S", "1800"))
@@ -125,9 +125,11 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
                     # speech_in has all the buffer's speech, not just this window's: the earlier speech sent every quiet window after it
                     speech = [(max(0.0, lo), min(n / SR, hi)) for lo, hi in speech_in(seg, done, n) if hi > 0 and lo < n / SR]
                     segs = await asr.engine_segs(x, speech, kind="late", device=span["device"]) if speech and n >= SR // 40 else []
+                    # Preserve the provider's sentences, sharing word dicts for the raw track scores.
                     raw = [dict(s) for s in segs]
+                    trace = TrackTrace()
                     marks = await anyio.to_thread.run_sync(
-                        label_sentences, dia, state["embed"], segs, x, state["music"], state["turns"], diarizer(), limiter=threads.INFER)
+                        label_sentences, dia, state["embed"], segs, x, state["music"], state["turns"], diarizer(), trace, limiter=threads.INFER)
                     # Clamp providers' edge jitter to this exact uncovered range before final_rows.
                     for g in segs:
                         g["start_ms"] = max(0, min(n * 1000 / SR, g["start_ms"]))
@@ -136,7 +138,8 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
                     lo, hi = base, base + dt.timedelta(seconds=n / SR)
                     with open(T().data / f"{lo.date()}.passes.jsonl", "a") as f:
                         f.write(json.dumps({"at": iso(dt.datetime.now()), "layer": "late", "device": span["device"],
-                                            "span": span["id"], "from": iso(lo), "to": iso(hi), "segs": raw}, ensure_ascii=False) + "\n")
+                                            "span": span["id"], "from": iso(lo), "to": iso(hi), "segs": raw,
+                                            **trace.fields()}, ensure_ascii=False) + "\n")
                     done += n
                 if pos >= b and seg.samples - done <= SR // 20:
                     break
@@ -155,6 +158,9 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
                 embeddings.setdefault(g["speaker"], []).append(e)
         for base, n, segs, _ in windows:
             rs = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, base, n / SR, since=0, edge=0)[2]
+            for g in segs:
+                if "track" in g and g["row"] is not None:
+                    rs[g["row"]]["_tracked"] = True  # only for attach(), never persisted
             for r in rs:
                 r.update(source=span["device"], engine=segs[0]["engine"], shown_at=iso(dt.datetime.now()))
             rows += rs

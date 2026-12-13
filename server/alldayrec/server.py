@@ -243,6 +243,7 @@ def main():
         log.info("first start: %s made, one tenant; on this machine open http://127.0.0.1:%d/connect?token=%s",
                  tenant.FILE, args.port, token)
     core.TENANTS[:] = tenant.load()
+    core.log_diarization()
     for t in core.TENANTS:
         tenant.call(t, db.init)
     firmware.DIR = core.TENANTS[0].data / "firmware"  # every tenant's: the first one's

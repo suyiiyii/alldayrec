@@ -32,6 +32,10 @@ type: reference
 | `firmware/` | 录音设备的固件包（只在第一个租户的目录里） |
 | `live-record.apk` | 服务器在 `/app.apk` 提供的安卓 App（只在第一个租户的目录里） |
 
+启用 [Nemotron](./configuration.md) 后，定稿和补传的 `passes.jsonl` 会为时间戳有效的词保存 `track_top2`。它按原始概率从高到低列出前两组 `[轨道号, 概率]`。概率取词内各帧的平均值，保留三位小数。轨道号只在当前切块内有效。
+
+每个成功取得原始分数的切块另存两个标记。`diarization.pyannote_reviewed` 表示是否调用了 pyannote 复核，`diarization.adjusted` 表示平滑或重叠处理是否改变了词的归属。复核、平滑和重叠处理都不会改写原始分数。定稿片段的 `confidence` 保留声纹匹配时的分数，即使轨道冲突导致标签改变。
+
 ## recordings 目录
 
 | 路径 | 内容 |
