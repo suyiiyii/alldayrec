@@ -26,12 +26,33 @@ the same hotspot, from the next unit, up to "reconnects" (0-20, 3) times a hotsp
 comes first otherwise. A new socket takes up to about 5 s on iOS, about 15 s on Android (TCP, TLS and the WebSocket
 handshake 5 s each). {"ecn": false} / {"ack_stretch": false}: iOS only (400 on Android), the bean's TCP without ECN
 or without stretched ACKs, from its next socket. {"frame_log": true} keeps the latest 5000 WebSocket frames:
-`call GET /bean/frames > frames.json` takes them, {frames, dropped}. Turn it on before the socket opens: on iOS only
-a socket opened with it on has the app answer pings itself, so pings and pongs show (the others' pings never reach it).
+`call GET /bean/frames > frames.json` takes them, {frames, dropped}. On iOS pings and pongs show only with
+{"pong": "manual"} set before the socket opens (the app answers them itself then; Network.framework takes them
+otherwise and the app never sees them).
 The frames (and "dropped") are emptied when frame_log turns on and when each /bean/read begins: take them before the
 next read. {"keep_files": true}: the app deletes nothing off the bean by itself, not even the files the server has
 whole, so one file can be read again and again; each file it leaves is logged once (bean_delete). POST /bean/delete
 still deletes. Off again (or the interface closed), the next check deletes as before.
+{"wire_log": true} (iOS and Android, one format): `call GET /bean/wire > wire.json` takes {platform, events,
+dropped}, the latest 20000 events: each WebSocket frame (t frame: dir, op, fin, masked, len, head = its first 32
+bytes as hex), the TLS each socket asked for and agreed on (t tls: min, max, ciphers, alpn, version, cipher as an IANA
+code such as c030, alpn_got), the TCP every 100 ms (t tcp: win_ms; rx_app, the bytes the app read, on both; rx_stack,
+what Network.framework handed up (iOS); rx_tcp, rx_dup, rx_ooo, retx, srtt_ms, rcv_avail (iOS); rcvbuf (Android);
+udp_ok, udp_fail: the keep-alive's sends so far). null: what that platform does not give (iOS: a message, not its
+frames, so no fin or mask; no SO_RCVBUF. Android: no RTT, retransmits or window). Full, the oldest 2000 go at once.
+Emptied when wire_log turns on and when each /bean/read begins: take it before the next read. Turn it on before the
+socket opens (the TCP's sampling starts with the socket).
+{"read_gap_ms": 50} (both): the next socket read at least 50 ms after the one before, after data messages only (with
+max_kbps: the longer).
+iOS only (400 on Android), each from the next socket: {"nodelay": true}; {"tls_min"/"tls_max": "1.2"} (default,
+1.2, 1.3); {"tls_ciphers": ["c030", ...]} (IANA codes offered in that order; [] iOS's own); {"alpn": "http/1.1"}
+(default: none added); {"udp_keepalive_ms": 100} (UDP to the bean's port 32003 from the join, from an unconnected
+socket as Android sends every 100 ms; 0 none, as by default; its sends counted in the wire log and the stall's log);
+{"ping_ms": 1000} (a WebSocket ping from the phone; 0 none); {"pong": "manual"}. tls_min may not be above tls_max.
+{"tls_max": "1.2"} has the ClientHello carry no post-quantum group and no GREASE (inferred from BoringSSL; a capture
+says for sure); what is agreed does not change, both phones agree on 1.2 / c030 anyway. Setting the groups alone takes
+a private API: not done.
+Each socket's knobs, and the TLS version and suite agreed, are in its bean_wifi_socket event.
 The token: --token or APPDEBUG_TOKEN. Who calls (the device log's caller): --caller, else "appdebug".
 """
 import argparse

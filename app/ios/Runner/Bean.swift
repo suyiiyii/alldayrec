@@ -6,6 +6,8 @@
 import CommonCrypto
 import CryptoKit
 import Foundation
+import Network
+import Security
 
 enum Bean {
   static let service = "020cf5da-0000-1000-8000-00805f9b34fb"
@@ -99,6 +101,35 @@ enum Bean {
     var b = build(0x1A, 0x07, le32(offset) + le32(file))
     b[b.count - 1] = 0x1B
     return b
+  }
+  /// The parameters of the WebSocket to the bean (BeanWifi.connect()), `tls` carrying the pin's check: as ever while
+  /// every knob of the debug interface is as by default (SU-722: the TCP's options, the TLS offered, the pongs).
+  static func wifiParameters(_ tls: NWProtocolTLS.Options) -> NWParameters {
+    let o = tls.securityProtocolOptions
+    if let v = BeanDebug.tlsVersion(BeanDebug.tlsMin) { sec_protocol_options_set_min_tls_protocol_version(o, v) }
+    if let v = BeanDebug.tlsVersion(BeanDebug.tlsMax) { sec_protocol_options_set_max_tls_protocol_version(o, v) }
+    for s in BeanDebug.tlsSuites() { sec_protocol_options_append_tls_ciphersuite(o, s) }
+    if BeanDebug.alpn != "default" { sec_protocol_options_add_tls_application_protocol(o, BeanDebug.alpn) }
+    let p: NWParameters
+    if BeanDebug.ecn && BeanDebug.ackStretch && !BeanDebug.nodelay { p = NWParameters(tls: tls) } else {
+      let tcp = NWProtocolTCP.Options()
+      tcp.disableECN = !BeanDebug.ecn
+      tcp.disableAckStretching = !BeanDebug.ackStretch
+      tcp.noDelay = BeanDebug.nodelay
+      p = NWParameters(tls: tls, tcp: tcp)
+    }
+    p.requiredInterfaceType = .wifi  // the hotspot, never the cellular route
+    p.prohibitedInterfaceTypes = [.other]  // nor a VPN's tunnel (Shadowrocket on the owner's iPhone)
+    p.defaultProtocolStack.applicationProtocols.insert(wifiWebSocket(), at: 0)
+    return p
+  }
+  /// wifiParameters()'s WebSocket (apart: NWParameters gives back a copy of it that reads as new).
+  static func wifiWebSocket() -> NWProtocolWebSocket.Options {
+    let w = NWProtocolWebSocket.Options()
+    w.autoReplyPing = BeanDebug.pong != "manual"
+    w.maximumMessageSize = 4 << 20
+    w.setAdditionalHeaders([("User-Agent", "okhttp/3.12.13.18")])  // the SDK's, as the bean knows it
+    return w
   }
   /// A file's 1A/0A answered, over the hotspot's WebSocket only (Feishu's SDK: on a file read whole, 600 ms before the next).
   static func wifiDone() -> [UInt8] { build(0x1A, 0x0A, [1]) }
@@ -306,6 +337,59 @@ enum Bean {
   static func hex(_ b: [UInt8]) -> String { b.map { String(format: "%02x", $0) }.joined() }
 }
 
+/// udp_keepalive_ms (SU-722): the keep-alive Android sends the bean, from an unconnected UDP socket as Android's
+/// DatagramSocket is: the bean answers it with ICMP port unreachable, which ends nothing here (a connected socket,
+/// NWConnection's, would fail its next sends). Bound to the interface `ifname` (the hotspot's) when given. Each send
+/// counted, sent or failed, for the wire log and BeanWifi.state().
+final class UdpKeep {
+  static let hello = Array("soundcore-keep-alive-unicast".utf8)  // Android's
+  @Shared private(set) var sent = 0
+  @Shared private(set) var failed = 0
+  @Shared private(set) var lastError: Int32 = 0
+  @Shared private var fd: Int32 = -1
+  private var to = sockaddr_in()
+  private let q: DispatchQueue
+
+  init?(host: String, port: UInt16, ifname: String?, q: DispatchQueue) {
+    self.q = q
+    to.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    to.sin_family = sa_family_t(AF_INET)
+    to.sin_port = port.bigEndian
+    guard inet_pton(AF_INET, host, &to.sin_addr) == 1 else { return nil }
+    let s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    guard s >= 0 else { return nil }
+    if let ifname {
+      var i = if_nametoindex(ifname)
+      if i == 0 || setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &i, socklen_t(MemoryLayout<UInt32>.size)) != 0 { close(s); return nil }
+    }
+    fd = s
+  }
+
+  /// Sending, every `ms()` ms (asked at each), until that is 0 or stop().
+  var on: Bool { fd >= 0 }
+
+  func start(_ ms: @escaping () -> Int) {
+    let s = fd
+    guard s >= 0 else { return }
+    let n = withUnsafePointer(to: &to) { p in
+      p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(s, UdpKeep.hello, UdpKeep.hello.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    if n == UdpKeep.hello.count { sent += 1 } else { failed += 1; lastError = errno }
+    let every = ms()
+    guard every > 0 else { return stop() }
+    q.asyncAfter(deadline: .now() + .milliseconds(every)) { [weak self] in
+      guard let self, self.fd == s else { return }
+      self.start(ms)
+    }
+  }
+
+  func stop() {
+    let s = fd
+    fd = -1
+    if s >= 0 { q.async { close(s) } }  // after a send under way on q
+  }
+}
+
 /// The app's debug interface (SU-710, app/lib/debug_server.dart): what an agent on a computer asks of the bean's session
 /// (a read from a unit of a file, the recording on or off, a delete: BeanSync.debug(); the fast transfer stopped) and
 /// the knobs it turns, from the main thread; the session's thread takes them. All of it while the interface is open:
@@ -335,6 +419,23 @@ enum BeanDebug {
   /// again and again; /bean/delete still deletes.
   @Shared static var keepFiles = false
   private static var keptSaid: Set<Int64> = []
+  // SU-722, what the phone sends the bean and how it reads (Bean.wifiParameters(), BeanWifi): each as ever unless set
+  @Shared static var nodelay = false  // the TCP's Nagle off
+  @Shared static var tlsMin = "default"  // 1.2 or 1.3, or iOS's own
+  @Shared static var tlsMax = "default"
+  @Shared static var tlsCiphers: [String] = []  // IANA codes, 4 hex digits, in the order offered; none: iOS's own
+  @Shared static var alpn = "default"  // or http/1.1, offered in the ClientHello
+  @Shared static var udpKeepaliveMs = 0  // UDP to the bean's port 32003 every so many ms from the join, as Android does; 0: none, as ever
+  @Shared static var pingMs = 0  // a WebSocket ping from the phone every so many ms; 0: none, as ever
+  @Shared static var pong = "auto"  // the bean's pings answered by Network.framework, or by the app (manual): only then seen
+  @Shared static var readGapMs = 0  // the next socket read at least this long after the one before (hold())
+  /// The wire log (GET /bean/wire, as Android's): each WebSocket frame's head, the TLS asked for and agreed, the TCP
+  /// every 100 ms; the latest wireCap, emptied as a /bean/read begins.
+  @Shared static var wireLog = false
+  static let wireCap = 20_000, wireHead = 32, wireDrop = 2000
+  static let tlsKeys = ["min", "max", "ciphers", "alpn", "version", "cipher", "alpn_got"]
+  static let tcpKeys = ["win_ms", "rx_app", "rx_stack", "rx_tcp", "rx_dup", "rx_ooo", "retx", "srtt_ms", "rcv_avail", "rcvbuf", "udp_ok", "udp_fail"]
+  private static var wire: [[String: Any]] = [], wireDropped = 0
 
   static func ask(_ a: [String: Any]) { lock.lock(); asks.append(a); lock.unlock() }
   static func peek() -> [String: Any]? { lock.lock(); defer { lock.unlock() }; return asks.first }
@@ -343,7 +444,24 @@ enum BeanDebug {
   static var flags: [String: Any] {
     ["stall_s": stallMs / 1000, "reopens": reopens, "auto_start": autoStart, "max_kbps": maxKbps, "reasks": reasks,
      "ecn": ecn, "ack_stretch": ackStretch, "reconnect_s": reconnectMs / 1000, "reconnects": reconnects, "frame_log": frameLog,
-     "keep_files": keepFiles]
+     "keep_files": keepFiles,
+     "nodelay": nodelay, "tls_min": tlsMin, "tls_max": tlsMax, "tls_ciphers": tlsCiphers, "alpn": alpn,
+     "udp_keepalive_ms": udpKeepaliveMs, "ping_ms": pingMs, "pong": pong, "read_gap_ms": readGapMs, "wire_log": wireLog]
+  }
+  /// What a socket was opened with (bean_wifi_socket): each knob it reads, as it was.
+  static var socketFlags: [String: Any] {
+    ["ecn": ecn, "ack_stretch": ackStretch, "nodelay": nodelay, "tls_min": tlsMin, "tls_max": tlsMax, "tls_ciphers": tlsCiphers,
+     "alpn": alpn, "udp_keepalive_ms": udpKeepaliveMs, "ping_ms": pingMs, "pong": pong, "read_gap_ms": readGapMs,
+     "max_kbps": maxKbps, "frame_log": frameLog, "wire_log": wireLog]
+  }
+  /// Those of socketFlags not as by default, for the log's text: empty when none.
+  static var socketSaid: String {
+    let d: [String: Any] = ["ecn": true, "ack_stretch": true, "nodelay": false, "tls_min": "default", "tls_max": "default", "tls_ciphers": [String](),
+                            "alpn": "default", "udp_keepalive_ms": 0, "ping_ms": 0, "pong": "auto", "read_gap_ms": 0, "max_kbps": 0,
+                            "frame_log": false, "wire_log": false]
+    let s = socketFlags
+    let set = s.keys.sorted().filter { "\(s[$0]!)" != "\(d[$0]!)" }.map { "\($0)=\(s[$0]!)" }
+    return set.isEmpty ? "" : "；调试接口：" + set.joined(separator: " ")
   }
   /// What /flags sets (debug_server.dart says which and their ranges): the knobs as they are now.
   static func set(_ f: [String: Any]) -> [String: Any] {
@@ -358,6 +476,16 @@ enum BeanDebug {
     if let v = f["reconnects"] as? Int { reconnects = max(0, v) }
     if let v = f["frame_log"] as? Bool { if v && !frameLog { clearFrames() }; frameLog = v }
     if let v = f["keep_files"] as? Bool { keepFiles = v }
+    if let v = f["nodelay"] as? Bool { nodelay = v }
+    if let v = f["tls_min"] as? String { tlsMin = v }
+    if let v = f["tls_max"] as? String { tlsMax = v }
+    if let v = f["tls_ciphers"] as? [String] { tlsCiphers = v.map { $0.lowercased() } }
+    if let v = f["alpn"] as? String { alpn = v }
+    if let v = f["udp_keepalive_ms"] as? Int { udpKeepaliveMs = max(0, v) }
+    if let v = f["ping_ms"] as? Int { pingMs = max(0, v) }
+    if let v = f["pong"] as? String { pong = v }
+    if let v = f["read_gap_ms"] as? Int { readGapMs = max(0, v) }
+    if let v = f["wire_log"] as? Bool { if v && !wireLog { clearWire() }; wireLog = v }
     return flags
   }
   /// A WebSocket frame (`ms`: monotonic, `dir`: in or out, `op`: binary, text, ping, pong, close) while frame_log is on:
@@ -375,12 +503,49 @@ enum BeanDebug {
   static func clearFrames() { lock.lock(); frames = []; dropped = 0; lock.unlock() }
   /// Whether file `id`, left on the bean by keep_files, is said for the first time since the interface opened.
   static func firstKept(_ id: Int64) -> Bool { lock.lock(); defer { lock.unlock() }; return keptSaid.insert(id).inserted }
+  /// A WebSocket frame for the wire log: its opcode, FIN and mask bit (nil: Network.framework does not say), its length
+  /// (nil: not known) and its first wireHead bytes as hex, unmasked.
+  static func wireFrame(_ ms: Int64, _ dir: String, _ op: String, fin: Bool?, masked: Bool?, _ m: [UInt8]?) {
+    guard wireLog else { return }
+    wired(["t": "frame", "ms": ms, "dir": dir, "op": op, "fin": fin ?? NSNull(), "masked": masked ?? NSNull(),
+           "len": m?.count ?? NSNull(), "head": m.map { Bean.hex(Array($0.prefix(wireHead))) } ?? NSNull()])
+  }
+  /// The TLS a socket asked for and agreed on (tlsKeys; null: not known).
+  static func wireTls(_ ms: Int64, _ got: [String: Any]) { wired(keyed("tls", ms, tlsKeys, got)) }
+  /// The TCP over the last win_ms (tcpKeys; null: not known).
+  static func wireTcp(_ ms: Int64, _ got: [String: Any]) { wired(keyed("tcp", ms, tcpKeys, got)) }
+  private static func keyed(_ t: String, _ ms: Int64, _ keys: [String], _ got: [String: Any]) -> [String: Any] {
+    keys.reduce(into: ["t": t, "ms": ms]) { $0[$1] = got[$1] ?? NSNull() }
+  }
+  private static func wired(_ e: [String: Any]) {
+    guard wireLog else { return }
+    lock.lock(); wire.append(e)
+    if wire.count > wireCap { wire.removeFirst(wireDrop); wireDropped += wireDrop }  // a tenth at once: no shifting each time
+    lock.unlock()
+  }
+  /// GET /bean/wire: the events kept, oldest first, and how many went for room.
+  static var wireKept: [String: Any] { lock.lock(); defer { lock.unlock() }; return ["platform": "ios", "events": wire, "dropped": wireDropped] }
+  /// The wire log emptied: a debug read begun (BeanSync.debug()), so none of before mixes in.
+  static func clearWire() { lock.lock(); wire = []; wireDropped = 0; lock.unlock() }
+  /// "1.2" and the like as iOS's; nil: its own (default) or none such.
+  static func tlsVersion(_ s: String) -> tls_protocol_version_t? {
+    ["1.2": .TLSv12, "1.3": .TLSv13][s]
+  }
+  static func tlsName(_ v: tls_protocol_version_t) -> String {
+    [tls_protocol_version_t.TLSv12: "1.2", .TLSv13: "1.3"][v] ?? String(format: "%04x", v.rawValue)
+  }
+  /// tls_ciphers as iOS's type, in order. iOS says nothing of a code it lacks (whether it still offers it: a capture of
+  /// the ClientHello says); the suite agreed is in the wire log.
+  static func tlsSuites() -> [tls_ciphersuite_t] { tlsCiphers.compactMap { UInt16($0, radix: 16).flatMap(tls_ciphersuite_t.init(rawValue:)) } }
   /// GET /bean/frames: those kept, oldest first, and how many went for room.
   static var framesKept: [String: Any] { lock.lock(); defer { lock.unlock() }; return ["frames": frames, "dropped": dropped] }
   /// How long the next socket read still waits, a message of `size` bytes having come and `ms` gone since the read
   /// before it: max_kbps's pace for that message alone (0: none), so a pace set mid-way, a pause or the knob off take
   /// effect at the next message. Waited a piece (holdPiece) at a time, each asking anew.
-  static func hold(_ size: Int64, _ ms: Int64) -> Int64 { maxKbps > 0 ? max(0, size * 1000 / (Int64(maxKbps) * 1024) - ms) : 0 }
+  /// read_gap_ms holds it too: whichever is longer.
+  static func hold(_ size: Int64, _ ms: Int64) -> Int64 {
+    max(0, (maxKbps > 0 ? size * 1000 / (Int64(maxKbps) * 1024) : 0) - ms, Int64(readGapMs) - ms)
+  }
   static let holdPiece: Int64 = 200
   /// The fast transfer under way stopped (POST /bean/wifi {on: false}): only one whose step on the device page
   /// (BeanSync.wifiStep) says it is under way; whether there was one.
@@ -390,9 +555,11 @@ enum BeanDebug {
     return under
   }
   static func reset() {
-    lock.lock(); asks = []; frames = []; dropped = 0; keptSaid = []; lock.unlock()
+    lock.lock(); asks = []; frames = []; dropped = 0; keptSaid = []; wire = []; wireDropped = 0; lock.unlock()
     snapshot = [:]; stopWifi = false; stallMs = 10_000; reopens = BeanSync.reopens; autoStart = true; maxKbps = 0; reasks = 0
     ecn = true; ackStretch = true; reconnectMs = 0; reconnects = 3; frameLog = false; keepFiles = false
+    nodelay = false; tlsMin = "default"; tlsMax = "default"; tlsCiphers = []; alpn = "default"; udpKeepaliveMs = 0; pingMs = 0
+    pong = "auto"; readGapMs = 0; wireLog = false
   }
 }
 
@@ -889,6 +1056,7 @@ final class BeanSync {
       case "read":
         guard let file = n("file") else { return said("读文件没给文件号", "warn") }
         BeanDebug.clearFrames()
+        BeanDebug.clearWire()
         let from = max(0, n("from") ?? 0), to = n("to") ?? -1, keep = a["upload"] as? Bool ?? true
         let range = "文件 \(file) 单元 \(from) 起" + (to >= from ? "到 \(to)" : "到结尾") + (keep ? "" : "，不上传")
         if a["via"] as? String == "ble" {

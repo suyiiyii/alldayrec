@@ -177,6 +177,46 @@ class BeanWifiTest {
         w.close(); bean.join(5000)
     }
 
+    /** wire_log (SU-722): each frame as it was on the wire, the bean's (FIN off then a continuation, unmasked) and the
+     *  phone's (one, masked); the TLS (none here: a plain socket); the TCP every 100 ms. Off: nothing. */
+    @Test fun wireLog() {
+        val answer = byteArrayOf(0x09, 0xFF.toByte()) + ByteArray(40) { it.toByte() }
+        val done = CountDownLatch(1)
+        val bean = thread {
+            serve(server) { i, o ->
+                BeanWifi.readFrame(i)
+                o.write(byteArrayOf(0x02, 4) + answer.copyOfRange(0, 4)); o.write(byteArrayOf(0x80.toByte(), 38) + answer.copyOfRange(4, 42)); o.flush()
+                done.await(5, TimeUnit.SECONDS)
+            }
+        }
+        @Suppress("UNCHECKED_CAST") fun events() = BeanDebug.wireKept()["events"] as List<Map<String, Any?>>
+        try {
+            BeanDebug.set(mapOf("wire_log" to true))
+            val w = wifi(Net(true, server.localPort))
+            w.open(endpoint)
+            w.send(Bean.wifiDone())
+            assertArrayEquals(answer, w.receive(5000))
+            Thread.sleep(350)
+            done.countDown()
+            val e = events()
+            val frames = e.filter { it["t"] == "frame" }.map { listOf(it["dir"], it["op"], it["fin"], it["masked"], it["len"]) }
+            assertEquals(listOf(listOf("out", "text", true, true, Bean.hex(Bean.wifiDone()).length), listOf("in", "binary", false, false, 4), listOf("in", "cont", true, false, 38)), frames)
+            assertEquals("the first 32 bytes, unmasked", Bean.hex(answer.copyOfRange(4, 36)), e.last { it["t"] == "frame" }["head"])
+            val tls = e.single { it["t"] == "tls" }
+            assertEquals(listOf("default", null), listOf(tls["min"], tls["version"]))
+            val tcp = e.filter { it["t"] == "tcp" }
+            assertTrue("about every 100 ms: ${tcp.size}", tcp.size >= 2)
+            assertEquals("the message's bytes in one window", 42L, tcp.sumOf { it["rx_app"] as Long })
+            assertTrue(tcp.all { (it["rcvbuf"] as Int) > 0 && it["srtt_ms"] == null && it["rx_stack"] == null && it.keys.containsAll(BeanDebug.TCP_KEYS) })
+            assertEquals("the keep-alive's sends counted (the test's socket is closed: none)", listOf(0, 0), listOf(tcp.last()["udp_ok"], tcp.last()["udp_fail"]))
+            w.close(); bean.join(5000)
+        } finally { BeanDebug.reset() }
+        val off = thread { serve(server) { i, _ -> try { BeanWifi.readFrame(i) } catch (_: IOException) {} } }
+        val w = wifi(Net(true, server.localPort))
+        w.open(endpoint); w.send(Bean.wifiDone()); w.close(); off.join(5000)
+        assertEquals("off: nothing", 0, events().size)
+    }
+
     /** An answer whose Sec-WebSocket-Accept is not of the phone's key: not that socket, the next one taken. */
     @Test fun anotherAcceptIsRefused() {
         val bean = thread { serve(server, badAccept = true); serve(server) { _, _ -> Thread.sleep(300) } }
