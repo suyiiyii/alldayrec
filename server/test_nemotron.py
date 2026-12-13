@@ -1,0 +1,444 @@
+"""Optional word-level diarization. Model-free tests, including the two real SQLite writers."""
+import datetime as dt
+import http.client
+import io
+import json
+import logging
+import time
+
+import anyio
+import numpy as np
+import pytest
+
+from alldayrec import audio, core, db, device_pipeline, diarist, infer, late, late_merge, nemotron, tenant, transcript
+from test_backlog import DEVICE, SR, flac, rig, save, tone
+from test_late_audio import A, D, conv, ms, row, span
+
+
+def sentence(start, words):
+    tokens = []
+    for text, duration in words:
+        tokens.append(dict(start_ms=start, end_ms=start + duration, text=text))
+        start += duration
+    return dict(text="".join(w["text"] for w in tokens), words=tokens, speaker="same",
+                start_ms=tokens[0]["start_ms"], end_ms=start)
+
+
+def example(length=280):
+    return sentence(500, [("Red", 5200), ("!", length), ("Blue", 5500)])
+
+
+def aba(x, bounds, trace=None):
+    assert len(bounds) == 3
+    return [0, 1, 0]
+
+
+def test_disabled_by_default_and_pinned_when_enabled(tmp_path, monkeypatch):
+    monkeypatch.delenv("DIAR_ENGINE", raising=False)
+    monkeypatch.setattr(infer, "DIR", tmp_path)
+    monkeypatch.setattr(infer, "download", lambda *a: pytest.fail("unexpected model download"))
+    assert nemotron.load(None) is None
+    monkeypatch.setenv("DIAR_ENGINE", "other")
+    with pytest.raises(SystemExit, match="DIAR_ENGINE"):
+        nemotron.load(None)
+    monkeypatch.setenv("DIAR_ENGINE", "nemotron")
+    (tmp_path / nemotron.FRONT).write_bytes(b"bad file")
+    with pytest.raises(SystemExit, match="sha256"):
+        nemotron.load(None)
+
+
+def test_opt_in_can_be_limited_to_one_tenant(tmp_path, monkeypatch):
+    monkeypatch.setitem(core.state, "diarize", aba)
+    monkeypatch.setenv("DIAR_TENANTS", "sample, beta")
+    for key in ("beta", "beta2"):
+        t = tenant.Tenant(key, "", tmp_path, tmp_path)
+        assert tenant.call(t, core.diarizer) is (aba if key == "beta" else None)
+
+
+@pytest.mark.parametrize("duration", [60, 280, 1300])
+def test_distinct_even_with_identical_voiceprints_and_no_bank(duration):
+    dia = diarist.Diarist({})
+    segs = [example(duration)]
+    x = np.ones(13 * SR, np.int16)
+    marks = transcript.label_sentences(dia, lambda y: np.array([1., 0.]), segs, x, diarize=aba)
+    a, b, c = [g["speaker"] for g in segs]
+    assert a == c != b and "S?" not in (a, b)
+    assert [g["text"] for g in segs] == ["Red", "!", "Blue"]
+    assert [g["engine_speaker"] for g in segs] == ["same"] * 3
+    assert (marks[1] is None) == (duration < 100)
+    assert not dia.people
+    dia.rollback((0, 0))
+    assert not dia.E and not dia.ids and dia.nid == 0
+
+
+def test_close_can_share_a_name_across_pieces_but_not_across_tracks():
+    voice = np.array([1., 0.])
+    # Track numbers swap on the second piece. An unembeddable token belongs to the second track.
+    tracks = [(1, 0), (1, 1), (1, 0), (2, 1), (2, 0), (2, 1)]
+    vectors = [voice, voice, voice, voice, None, voice]
+    out = diarist.relabel(vectors, [3., .28, 4., 3., .08, 4.], {"owner": voice}, tracks, tracks=tracks)
+    assert out[0] == out[2] == out[3] == out[5] == "我"
+    assert all(s.startswith("S") and s != "S?" for s in (out[1], out[4]))
+
+
+def test_unusable_words_fallback_and_music(caplog):
+    x = np.ones(3 * SR, np.int16)
+    embed = lambda y: np.array([1., 0.])
+    g = sentence(0, [("hello", 500), (" world", 500)])
+    other = dict(g, text="no times")
+    other.pop("words")
+    d = diarist.Diarist({})
+    # No model invocation without word timestamps. Inference failure keeps the old pipeline.
+    transcript.label_sentences(d, embed, [other], x, diarize=lambda *_: pytest.fail("no words"))
+    def fail(*args):
+        raise RuntimeError("private input")
+    transcript.label_sentences(d, embed, [g], x, diarize=fail)
+    assert "track" not in g and "legacy splitting" in caplog.text and "private input" not in caplog.text
+    s = [dict(g)]
+    transcript.label_sentences(d, embed, s, x, music=lambda y: True, diarize=lambda *_: [0, 1])
+    assert len(s) == 1 and s[0]["music"] and s[0]["speaker"] == "S?"
+
+
+def test_space_and_original_timing():
+    x = np.ones(3 * SR, np.int16)
+    g = sentence(0, [("one", 900), (" ", 200), ("two", 900)])
+    parts = transcript._tracked_parts([g], x, lambda *a: [1, 2, 3])[0]
+    assert [p["text"] for p in parts] == ["one ", "two"]
+    assert [p["start_ms"] for p in parts] == [0, 1100]
+    assert [p["track"] for p in parts] == [1, 3]
+    assert not transcript._tracked_parts([dict(g, text="corrected")], x, aba)
+
+
+def test_weak_island_and_overlap_are_not_strong_interjections():
+    q = np.zeros((300, 8))
+    q[:, 0] = .97
+    q[120:170, :2] = [.1, .65]
+    assert nemotron._smooth(q).argmax(1).max() == 0
+    q[120:170, 1] = .9
+    assert nemotron._smooth(q).argmax(1)[140] == 1
+    t = np.arange(300) * 10 + 5
+    words = np.array([[0, 1200], [1200, 1700], [1700, 3000]])
+    assert nemotron.assign(t, q, words) == [0, 1, 0]
+    q[120:170, 0] = .75
+    assert nemotron.assign(t, q, words) == [0, 0, 0]
+
+
+def test_weak_piece_uses_local_channel_alignment(monkeypatch):
+    # Same physical speaker changes the local index across two 10-second windows.
+    order = iter([1, 2])
+    def segment(x):
+        logits = np.full((transcript.SEG_FRAMES, 7), -100., dtype=np.float32)
+        logits[:, next(order)] = 0.
+        return logits
+    model = nemotron.Engine(None, None, None, segment)
+    monkeypatch.setattr(model, "frames", lambda x: np.zeros((1500, 8)))
+    assert model(np.ones(15 * SR, np.int16), np.array([[20, 920], [14000, 14600]])) == [0, 0]
+    assert next(order, None) is None
+
+
+def test_lookahead_appears_only_once_and_cache_is_per_call():
+    calls = []
+    class Front:
+        def run(self, _, feed):
+            n = (feed["audio"].shape[1] - 512) // 160
+            return [np.zeros((1, n, 128), np.float32)]
+
+    class Step:
+        def run(self, _, feed):
+            cache, n = feed["cache_embeds"].shape[1], feed["features"].shape[1] // 8
+            calls.append((cache, n))
+            p = np.zeros((1, (cache + n) * 8, 8), np.float32)
+            p[:, cache * 8:, (len(calls) - 1) % 3] = 1.
+            return np.zeros((1, n, 512), np.float32), p, p[:, ::8]
+    m = nemotron.Engine(Front(), Step(), np.zeros(512), None)
+    x = np.zeros(60 * SR, np.int16)
+    for _ in range(2):
+        p = m.frames(x)
+        assert p.shape == (6000, 8)
+        assert [int(p[i].argmax()) for i in (0, 2719, 2720, 5439, 5440)] == [0, 0, 1, 1, 2]
+    assert calls == [(0, 380), (304, 380), (304, 70)] * 2
+    calls.clear()
+    assert m.frames(x[:35 * SR]).shape == (3500, 8)
+    assert calls == [(0, 438)]  # no cache boundary on a piece under 40 seconds
+
+
+@pytest.mark.parametrize("backfill", [False, True], ids=["live", "late"])
+@pytest.mark.parametrize("enabled", [True, False], ids=["allowed", "excluded"])
+def test_identical_voices_through_storage_close_and_replay(tmp_path, monkeypatch, backfill, enabled):
+    async def provider(x, partial=None):
+        return [example()]
+    rig(tmp_path, monkeypatch, provider)
+    tenant.T().watch_until = 0
+    tenant.T().seg_emb = True
+    def frames(x):
+        if not enabled:
+            pytest.fail("unlisted tenant reached Nemotron")
+        q = np.zeros((len(x) // 160, 8))
+        q[:, 3], q[:, 1] = .9326, .1432
+        q[570:598, 3], q[570:598, 1] = .1234, .9567
+        return q
+
+    model = nemotron.Engine(None, None, None, None)
+    monkeypatch.setattr(model, "frames", frames)
+    monkeypatch.setitem(core.state, "diarize", model)
+    monkeypatch.setenv("DIAR_TENANTS", tenant.T().id if enabled else "another")
+    body = flac(tone(1, 13))
+    if backfill:
+        audio.save(D, ms(0), body, "audio/flac")
+        job = span(0, 13)
+        anyio.run(late.process, job)
+        anyio.run(late.process, job)
+    else:
+        base = dt.datetime.fromtimestamp(round(time.time()) - 60)
+        save(base, body)
+        db.put_kv(f"end_at:{DEVICE}", core.iso(base + dt.timedelta(seconds=13)))
+        async def run():
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(device_pipeline.pipeline, DEVICE)
+                with anyio.fail_after(20):
+                    while db.kv(f"end_at:{DEVICE}") or not db.sentences("", "z"):
+                        await anyio.sleep(.05)
+                tg.cancel_scope.cancel()
+        anyio.run(run)
+    trace = json.loads(next(tmp_path.glob("*.passes.jsonl")).read_text().splitlines()[0])
+    rows = db.sentences("", "z")
+    words = [w for g in trace["segs"] for w in g["words"]]
+    if not enabled:
+        assert "diarization" not in trace and all("track_top2" not in w for w in words)
+        assert [r["text"] for r in rows] == ["Red!Blue"]
+        return
+    assert trace["diarization"] == {"pyannote_reviewed": False, "adjusted": False}
+    assert [w["track_top2"] for w in words] == [
+        [[3, .933], [1, .143]], [[1, .957], [3, .123]], [[3, .933], [1, .143]]]
+    if not backfill:
+        assert len(trace["segs"]) == db.conn().execute("SELECT count(*) FROM seg_emb").fetchone()[0] == 3
+    assert [r["text"] for r in rows] == ["Red", "!", "Blue"]
+    a, b, c = [r["speaker"] for r in rows]
+    assert a == c != b and "S?" not in (a, b)
+    assert len(db.conversations()) == 1
+    assert set(db.conversations()[0]["participants"]) == {a, b}
+
+
+def test_attaching_late_tracks_reserves_each_target_once(monkeypatch):
+    monkeypatch.setitem(core.state, "diarize", aba)
+    monkeypatch.delenv("DIAR_TENANTS", raising=False)
+    e = np.array([1., 0.])
+    m = late_merge.label_map(["S1", "S2"], {"S1": e, "S2": e}, {"S1": e}, {"S1"}, tracked={"S1", "S2"})
+    assert m["S1"] != m["S2"]
+    m = late_merge.label_map(["S1", "我"], {"S1": e}, {"我": e}, {"我"}, tracked={"S1", "我"})
+    assert m["S1"] != "我"
+
+
+def test_invalid_word_timestamp_preserves_text_and_bypasses_both_splitters():
+    g = example()
+    g["words"][0].pop("end_ms")
+    g["text"] = "corrected text"
+    ss = [g]
+    def fail(*args):
+        pytest.fail("must not split malformed words")
+    transcript.label_sentences(diarist.Diarist({}), lambda x: np.ones(2), ss, np.ones(12 * SR), turns=fail, diarize=fail)
+    assert [z["text"] for z in ss] == ["corrected text"]
+
+
+def test_no_weak_merge_with_an_uncertain_neighbour_or_long_interruption():
+    q = np.zeros((300, 8))
+    q[:, 0] = .96
+    q[110:200, :2] = [.1, .67]
+    assert nemotron._smooth(q)[150].argmax() == 1
+    q[180:, :2] = [.78, .04]
+    assert nemotron._smooth(q)[150].argmax() == 1
+
+
+def test_bad_frame_scores_do_not_reach_tracks():
+    class Front:
+        def run(self, _, feed):
+            return [np.zeros((1, 100, 128), np.float32)]
+
+    class Step:
+        def run(self, _, feed):
+            return None, np.full((1, 104, 8), np.nan), None
+
+    m = nemotron.Engine(Front(), Step(), None, None)
+    with pytest.raises(ValueError, match="invalid Nemotron"):
+        m.frames(np.ones(SR, np.int16))
+
+
+def test_model_fetch_is_opt_in_and_checked_on_reuse(tmp_path, monkeypatch):
+    import hashlib
+    monkeypatch.setenv("DIAR_ENGINE", "nemotron")
+    monkeypatch.setattr(infer, "DIR", tmp_path)
+    bodies = {k: k.encode() for k, _ in nemotron.FILES}
+    bodies[nemotron.CONFIG] = json.dumps({"silence_embed": [0.] * 512}).encode()
+    digests = {k: hashlib.sha256(v).hexdigest() for k, v in bodies.items()}
+    monkeypatch.setattr(nemotron, "FILES", tuple(digests.items()))
+    calls = []
+
+    def download(url, path, sha):
+        calls.append(path.name)
+        assert sha == digests[path.name] and url == nemotron.BASE + path.name
+        path.write_bytes(bodies[path.name])
+
+    monkeypatch.setattr(infer, "download", download)
+    monkeypatch.setattr(infer, "session", lambda name, threads: name)
+    for _ in range(2):
+        engine = nemotron.load(None)
+        assert engine.step == nemotron.STEP and engine.silence.shape == (512,)
+    assert sorted(calls) == sorted(bodies)
+    (tmp_path / nemotron.STEP).write_bytes(b"truncated")
+    with pytest.raises(SystemExit, match="sha256"):
+        nemotron.load(None)
+
+
+@pytest.mark.parametrize("owner", [False, True])
+def test_short_replies_keep_their_match_across_pieces(owner):
+    voice = np.array([1., 0.])
+    other = np.array([0., 1.])
+    bank = {"mic": voice} if owner else {}
+    dia = diarist.Diarist(bank)
+    # The first two sentences still carry the provisional name. Make the third
+    # a closer match to the replies to avoid a tie between that name and the owner.
+    for v in (np.array([.96, .28]), np.array([.96, .28]), voice):
+        dia.add(v, 2.)
+    expected = "我" if owner else "S1"
+    assert dia.ids[-1] == expected
+    tracks = [None] * 3
+    for piece in range(3):
+        segs = [sentence(0, [("question", 2000), ("yes", 600)])]
+        transcript.label_sentences(dia, lambda x: other if len(x) > SR else voice, segs,
+                                   np.ones(3 * SR, np.int16), diarize=lambda *_: [0, 1])
+        assert segs[1]["speaker"] == expected and segs[0]["speaker"] != expected
+        tracks.extend([(piece, 0), (piece, 1)])
+    labels = diarist.relabel(dia.E, dia.dur, bank, groups=[("alone", i) if t is None else t for i, t in enumerate(tracks)],
+                             tracks=tracks)
+    assert labels[4::2] == [expected] * 3
+
+
+def test_short_track_votes_use_each_individual_voiceprint():
+    owner, other = np.eye(2)
+    tracks = [None] * 4 + [(1, 0)] * 3
+    groups = ["a", "b", "c", "d", "reply", "reply", "reply"]
+    # Neither a missing voiceprint nor a brief wrong match should dictate the whole track.
+    labels = diarist.relabel([owner] * 3 + [other, None, other, owner], [2.] * 4 + [.06, .2, .8],
+                             {"mic": owner}, groups, tracks=tracks)
+    assert labels[-3:] == ["我"] * 3
+
+
+def test_long_votes_win_even_when_short_segments_add_up_to_more():
+    labels = ["我", "我", "S?", "我", "S5", "S?"]
+    tracks = [(1, 0), (1, 0), (1, 0), (1, 1), (1, 2), (1, 3)]
+    diarist.distinct_tracks(labels, [.8, .8, .6, 1., .6, .5], tracks)
+    assert labels[0] == labels[1] == labels[2]
+    assert labels[3:5] == ["我", "S5"]
+    assert len(set(labels)) == 4 and "S?" not in labels
+
+
+def test_reassigned_track_keeps_its_original_confidence():
+    voice = np.array([1., 0.])
+    dia = diarist.Diarist({"mic": voice})
+    for v in (np.array([.96, .28]), np.array([.96, .28]), voice):
+        dia.add(v, 2.)
+    segs = [example()]
+    transcript.label_sentences(dia, lambda y: voice, segs, np.ones(13 * SR, np.int16), diarize=aba)
+    assert [g["speaker"] for g in segs][::2] == ["我", "我"]
+    assert segs[1]["speaker"] != "我" and segs[1]["confidence"] == 1.
+
+
+def test_trace_is_before_smoothing_overlap_and_review(monkeypatch):
+    q = np.zeros((300, 8))
+    q[:, 0] = .98
+    q[120:170, :2] = [.1, .65]
+    model = nemotron.Engine(None, None, None, None)
+    monkeypatch.setattr(model, "frames", lambda x: q)
+    x = np.ones(3 * SR, np.int16)
+    times = np.array([[0, 1200], [1200, 1700], [1700, 3000]])
+    first = transcript.TrackTrace()
+    assert model(x, times, first) == [0, 0, 0]
+    assert first.top2[1] == [(1, .65), (0, .1)]
+    assert first.adjusted and not first.pyannote_reviewed
+    q[120:170, :2] = [.85, .96]
+    second = transcript.TrackTrace()
+    assert model(x, times, second) == [0, 0, 0]
+    assert second.adjusted and second.top2[1] == [(1, .96), (0, .85)]
+    # Exactly 80 ms of solo speech is enough to keep the interruption.
+    q[120:128, 0] = .1
+    third = transcript.TrackTrace()
+    assert model(x, times, third) == [0, 1, 0]
+    assert not third.adjusted and first.top2[1] == [(1, .65), (0, .1)]
+    q[:] = 0.
+    q[:, 4], q[:, 7] = .4078, .201
+    monkeypatch.setattr(nemotron, "_review", lambda *_: (np.arange(5, 3000, 10), np.zeros((300, 3))))
+    review = transcript.TrackTrace()
+    g = sentence(0, [("a", 1200), ("b", 500), ("c", 1300)])
+    assert not transcript._tracked_parts([g], x, model, review)
+    assert review.pyannote_reviewed and not review.adjusted
+    assert all(w["track_top2"] == [(4, .408), (7, .201)] for w in g["words"])
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_attach_only_protects_tracked_labels_of_opted_in_tenant(tmp_path, monkeypatch, enabled):
+    db.open_db(tmp_path / "live.db")
+    monkeypatch.setitem(core.state, "diarize", aba)
+    monkeypatch.setenv("DIAR_TENANTS", tenant.T().id if enabled else "another")
+    voice = np.array([1., 0.])
+    with db.tx() as t:
+        conv(t, A, 0, 20)
+    rows = [row(25, 28, "S2"), row(29, 30, "S3"), row(31, 35, "S4")]
+    rows[0]["_tracked"] = rows[1]["_tracked"] = True
+    late_merge.attach(span(25, 35), rows, {l: voice for l in ("S2", "S3", "S4")}, {A: {"S1": voice}})
+    original, first, second, old = db.sentences("", "z")
+    assert original["speaker"] == first["speaker"] == old["speaker"] == "S1"
+    assert (first["speaker"] != second["speaker"]) == enabled
+    assert not any("_tracked" in r for r in (first, second, old))
+
+
+def test_late_tracks_have_provenance_when_attached_to_existing_conversation(tmp_path, monkeypatch):
+    async def provider(x, partial=None):
+        return [example(1300)]
+
+    rig(tmp_path, monkeypatch, provider)
+    monkeypatch.setitem(core.state, "diarize", aba)
+    monkeypatch.delenv("DIAR_TENANTS", raising=False)
+    with db.tx() as t:
+        conv(t, A, 0, 20)
+    audio.save(D, ms(25), flac(tone(1, 13)), "audio/flac")
+    job = span(25, 38)
+    rows, vectors, bad = anyio.run(late.transcribe, job)
+    assert len(rows) == 3 and len(vectors) == 2 and not bad
+    late_merge.attach(job, rows, vectors, {A: {"S1": core.state["embed"](None)}})
+    original, first, reply, last = db.sentences("", "z")
+    assert original["speaker"] == first["speaker"] == last["speaker"] != reply["speaker"]
+
+
+def test_historical_labels_have_no_track_reservation(monkeypatch):
+    monkeypatch.setitem(core.state, "diarize", aba)
+    monkeypatch.delenv("DIAR_TENANTS", raising=False)
+    e = np.array([1., 0.])
+    assert late_merge.label_map(["S2", "S3"], {"S2": e, "S3": e}, {"S1": e}, {"S1"}) == {"S2": "S1", "S3": "S1"}
+
+
+@pytest.mark.parametrize("ids,expected", [("", "blue, red"), ("red, other, red", "red"), ("other", "(none)"), (" , ", "(none)")])
+def test_startup_reports_effective_tenants(tmp_path, monkeypatch, caplog, ids, expected):
+    monkeypatch.setattr(core, "TENANTS", [tenant.Tenant(k, "private", tmp_path, tmp_path) for k in ("red", "blue")])
+    monkeypatch.setenv("DIAR_TENANTS", ids)
+    monkeypatch.setitem(core.state, "diarize", aba)
+    with caplog.at_level(logging.INFO, logger="live"):
+        core.log_diarization()
+    assert f"Nemotron diarization enabled for tenants: {expected}" in caplog.messages
+    assert ("DIAR_TENANTS: unknown tenant IDs: other" in caplog.messages) == ("other" in ids)
+    assert "private" not in caplog.text
+
+
+def test_interrupted_download_is_a_startup_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(infer, "DIR", tmp_path)
+    monkeypatch.setenv("DIAR_ENGINE", "nemotron")
+
+    class Interrupted(io.BytesIO):
+        def read(self, n=-1):
+            if self.tell():
+                raise http.client.IncompleteRead(b"", 4096)
+            return super().read(n)
+
+    monkeypatch.setattr(infer.urllib.request, "urlopen", lambda *a, **kw: Interrupted(b"partial"))
+    with pytest.raises(SystemExit, match="IncompleteRead"):
+        nemotron.load(None)
+    assert not list(tmp_path.iterdir())  # no model or partial file remains
