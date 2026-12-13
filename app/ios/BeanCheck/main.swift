@@ -225,6 +225,10 @@ final class FakeBean: BeanIo {
   func log(_ kind: String, _ text: String, _ level: String?, _ fields: [String: Any], _ at: Int64?) { logs.append((kind, text)); logFields.append(fields) }
   func report(_ hw: [String: Any]) { reports.append(hw) }
   func phoneState() -> [String: Any] { ["foreground": false, "locked": true, "net": ["wifi"]] }
+  var heatNow: [String: Any] = [:]  // BeanIo.heat()'s
+  var slept: Int64 = 0  // what bootNow() has more than monotonicNow(): the phone's sleep
+  func bootNow() -> Int64 { t + slept }
+  func heat() -> [String: Any] { heatNow }
   func notifications() -> [String: Any] { ["ble_notes_s": 33.0] }
   func hold(_ at: Int64?) { holds.append(at); heldAt = at }
   func held() -> Int64? { heldAt }
@@ -788,6 +792,120 @@ do {
   check(bean.sent.filter { $0[5] == 0x1A && $0[6] == 0x05 }.count, 1, "the tap during it dropped")
   check(bean.logs.contains { $0.0 == "bean_wifi_ask" }, true)
   check(bean.transfers.count, 1, "all of it here: nothing more over BLE")
+}
+
+/// The timeline (SU-722): BLE connections, each hotspot's open and close (the close: the phone left it), the gap from
+/// the close before, the round before's end, the phone's heat and low power mode; in /state and, as at the join, for
+/// bean_wifi_socket (Bean.Timeline.atJoin); null where not known yet.
+do {
+  let dir = tmp(), chunks = dir.appendingPathComponent("chunks")
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000
+  bean.list(a, 60_000); bean.wifiAsk = true
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: chunks, io: bean)
+  check(json(sync.timeline.fields(bean.t, [:])),
+        json(["ble_sessions": 0, "ble_ms": NSNull(), "hotspot_opens": 0, "hotspot_on": false, "hotspot_opened_at": NSNull(), "hotspot_closed_at": NSNull(),
+              "hotspot_gap_ms": NSNull(), "hotspot_unclosed": false, "last_read": NSNull(), "last_read_why": NSNull(), "thermal": NSNull(),
+              "low_power": NSNull()] as [String: Any]),
+        "nothing yet, no phone state: null")
+  let hot = sync.timeline.fields(bean.t, ["thermal": "serious", "low_power": true, "call": false])
+  check([hot["thermal"] as? String, "\(hot["low_power"]!)"], ["serious", "true"], "the phone's heat and low power mode, as heat() says")
+  check(hot["call"] == nil, true, "nothing else of it")
+  // opened again with no close seen (1A/02 never answered): no gap, unclosed; closed, opened: a gap again
+  var tl = Bean.Timeline()
+  tl.opened(1000, 1000); tl.closed(2000, 2000); tl.opened(5000, 5000)
+  check([tl.gapMs, tl.unclosed ? 1 : 0], [3000, 0], "closed, opened: the gap")
+  tl.opened(9000, 9000)
+  check([tl.gapMs == nil, tl.unclosed, tl.fields(9000, [:])["hotspot_unclosed"] as? Bool == true, tl.fields(9000, [:])["hotspot_gap_ms"] is NSNull],
+        [true, true, true, true], "opened again with no close seen: no gap, unclosed")
+  check(tl.opens, 3)
+  tl.closed(10_000, 10_000); tl.opened(12_000, 12_000)
+  check([tl.gapMs == 2000, tl.unclosed], [true, false], "closed again: a gap")
+  bean.heatNow = ["thermal": "fair", "low_power": false]
+  bean.slept = 1_000_000  // monotonicNow() would not do: the gap counts the phone's sleep
+  var atJoin: [[String: Any]] = []
+  bean.onJoin = { atJoin.append(Bean.Timeline.atJoin) }
+  bean.onTransfer = { file, from, _ in
+    bean.header(file, 3000 * Int64(Bean.unit)); bean.units(file, Array(from..<3000), last: 2999, ms: 1); bean.complete(file)
+  }
+  bean.script = Array(repeating: {}, count: 40)
+  let s0 = bean.t
+  _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(atJoin.count, 1)
+  check([atJoin[0]["ble_sessions"] as? Int, atJoin[0]["hotspot_opens"] as? Int], [1, 1])
+  check([atJoin[0]["hotspot_on"] as? Bool, atJoin[0]["hotspot_gap_ms"] is NSNull, atJoin[0]["last_read"] is NSNull, atJoin[0]["hotspot_closed_at"] is NSNull],
+        [true, true, true, true], "the first hotspot: no close before it, no round before it")
+  let opened1 = atJoin[0]["hotspot_opened_at"] as! Int64
+  check(opened1 >= s0, true)
+  check((atJoin[0]["ble_ms"] as! Int64) == opened1 - s0, true, "BLE's session to the open")
+  check([atJoin[0]["thermal"] as? String, "\(atJoin[0]["low_power"]!)"], ["fair", "false"], "heat()'s")
+  let hotspotLog = bean.logFields[bean.logs.lastIndex { $0.0 == "bean_wifi_hotspot" }!]
+  check(json(hotspotLog.filter { atJoin[0][$0.key] != nil }), json(atJoin[0]), "bean_wifi_hotspot: the open's, as at the join")
+  check(sync.timeline.infoRaw == nil, true, "the debug server off: no 01/01 kept")
+  var f = sync.timeline.fields(bean.t, [:])
+  check([f["hotspot_on"] as? Bool, f["last_read"] as? String == "all", f["last_read_why"] as? String == "都取到了"], [false, true, true], "left: closed; the round's end")
+  let closed1 = f["hotspot_closed_at"] as! Int64
+  check(closed1 >= opened1, true)
+  // BLE back 5 s on (1A/02 answered: closed already, kept), two minutes, then another tap whose join fails
+  bean.t += 5_000
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(sync.timeline.fields(bean.t, [:])["ble_sessions"] as? Int, 2)
+  check(sync.timeline.fields(bean.t, [:])["hotspot_closed_at"] as? Int64, closed1, "closed already: kept")
+  bean.t += 120_000; bean.slept += 600_000  // two minutes, ten more asleep
+  bean.list((bean.t - 300_000) / 1000, 60_000); bean.wifiAsk = true
+  bean.joinFails = [Bean.Fail("join: not on the hotspot after 4 tries", note: "beanWifiNoJoin")]
+  bean.script = Array(repeating: {}, count: 40)
+  BeanDebug.on = true
+  let s2 = bean.t
+  _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(atJoin.count, 2)
+  let gap = atJoin[1]["hotspot_gap_ms"] as! Int64, opened2 = atJoin[1]["hotspot_opened_at"] as! Int64
+  check(gap, opened2 - closed1 + 600_000, "this open after the close before, its sleep too")
+  check(opened2 >= s2, true)
+  check([atJoin[1]["ble_sessions"] as? Int, atJoin[1]["hotspot_opens"] as? Int], [3, 2])
+  check(atJoin[1]["last_read"] as? String, "all", "at the join: the round before's")
+  check(atJoin[1]["hotspot_closed_at"] as? Int64, closed1)
+  check([atJoin[1]["hotspot_unclosed"] as? Bool, atJoin[1]["info_raw"] == nil], [false, true], "closed before; the 01/01 raw in no log")
+  check(sync.timeline.infoRaw, Bean.hex(bean.info()), "the debug server on: the latest 01/01, raw")
+  check(sync.timeline.infoAt.map { $0 >= s2 }, true)
+  f = sync.timeline.fields(bean.t, [:])
+  check([f["last_read"] as? String, f["hotspot_on"] as? Bool == false ? "closed" : "on"], ["fail", "closed"], "the failed join: fail, left")
+  let shown = BeanDebug.snapshot["timeline"] as? [String: Any]
+  check(shown.map { Set($0.keys) }, Set(f.keys).union(["info_raw", "info_raw_ms"]), "in /state (as at its last second)")
+  check(shown?["info_raw"] as? String, Bean.hex(bean.info()))
+  // a tap whose BLE goes before 1A/05's answer: an open, a round with no join (fail); BLE back 5 s on, 1A/02 answered
+  // with the phone never on it: that is the close
+  let closed2 = f["hotspot_closed_at"] as! Int64
+  bean.t += 60_000
+  bean.list((bean.t - 300_000) / 1000, 60_000); bean.wifiAsk = true; bean.dropOnWifi = true
+  bean.script = Array(repeating: {}, count: 40)
+  _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  bean.dropOnWifi = false
+  f = sync.timeline.fields(bean.t, [:])
+  check([f["hotspot_opens"] as? Int, f["ble_sessions"] as? Int], [3, 4], "BLE gone at 1A/05: an open")
+  check([f["hotspot_on"] as? Bool, f["hotspot_unclosed"] as? Bool], [true, false])
+  check(f["hotspot_gap_ms"] as? Int64, (f["hotspot_opened_at"] as! Int64) - closed2, "after the failed join's close")
+  check([f["last_read"] as? String, f["last_read_why"] as? String], ["fail", "问热点时蓝牙先断了"], "a round with no join: fail")
+  bean.t += 5_000
+  let back = bean.t
+  bean.script = Array(repeating: {}, count: 5)
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  f = sync.timeline.fields(bean.t, [:])
+  check(f["hotspot_on"] as? Bool, false, "1A/02 answered, the phone never on it: closed")
+  check((f["hotspot_closed_at"] as! Int64) >= back, true)
+  // to the background while the bean opens it: an open, no join, fail
+  let closed3 = f["hotspot_closed_at"] as! Int64
+  bean.list((bean.t - 300_000) / 1000, 60_000); bean.wifiAsk = true
+  bean.onSend = { cmd in if cmd == 0x1A05 { bean.back = true } }
+  bean.script = Array(repeating: {}, count: 40)
+  _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  bean.onSend = { _ in }; bean.back = false
+  f = sync.timeline.fields(bean.t, [:])
+  check([f["hotspot_opens"] as? Int, atJoin.count], [4, 2], "opened, not joined")
+  check(f["hotspot_gap_ms"] as? Int64, (f["hotspot_opened_at"] as! Int64) - closed3)
+  check([f["last_read"] as? String, f["last_read_why"] as? String], ["fail", "热点开了，App 已在后台"], "the app gone: fail")
+  BeanDebug.reset(); BeanDebug.on = false
+  func json(_ o: Any) -> String { String(decoding: try! JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]), as: UTF8.self) }
 }
 
 /// Over Wi-Fi the widest hole first (11-24): an older file lacking only its first 200 units, a newer one 2500 units from

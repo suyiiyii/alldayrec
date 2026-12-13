@@ -166,15 +166,19 @@ object DeviceLog {
      *  (the system slows or stops apps then), and this app's memory. */
     fun phone(): Map<String, Any?> {
         val bm = ctx.getSystemService(BatteryManager::class.java)
-        val pm = ctx.getSystemService(PowerManager::class.java)
-        return mapOf("app" to version, "os" to "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+        return (mapOf("app" to version, "os" to "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
             "phone" to "${Build.MANUFACTURER} ${Build.MODEL}",
             "phone_battery" to bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY), "phone_charging" to bm.isCharging,
-            "low_power" to pm.isPowerSaveMode,
-            "thermal" to listOf("none", "light", "moderate", "severe", "critical", "emergency", "shutdown").getOrNull(pm.currentThermalStatus),
-            "app_mb" to Debug.getPss() / 1024)  // proportional set size, as iOS's phys_footprint counts against the app
+            "app_mb" to Debug.getPss() / 1024) + heat())  // proportional set size, as iOS's phys_footprint counts against the app
             .let { if (BuildConfig.STORE) it + ("store_build" to true) else it }  // updated by its store: not behind /app.apk (Progress.vue)
             .also { permissions() }  // with each status: a change while the app runs
+    }
+
+    /** Whether the phone saves power or runs hot: PowerManager's, cheap. */
+    fun heat(): Map<String, Any?> {
+        val pm = ctx.getSystemService(PowerManager::class.java)
+        return mapOf("low_power" to pm.isPowerSaveMode,
+            "thermal" to listOf("none", "light", "moderate", "severe", "critical", "emergency", "shutdown").getOrNull(pm.currentThermalStatus))
     }
 
     /** Why the app's processes before this one ended (Android 11+; not the WebView's sandboxed ones), each once, at the

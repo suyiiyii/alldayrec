@@ -393,8 +393,13 @@ enum Recorder {
     let p = ProcessInfo.processInfo, v = p.operatingSystemVersion
     return ["app": DeviceLog.version, "os": "iOS \(v.majorVersion).\(v.minorVersion).\(v.patchVersion)", "phone": machine,
             "phone_battery": level >= 0 ? Int((level * 100).rounded()) : NSNull(),
-            "phone_charging": battery == .unknown ? NSNull() : battery != .unplugged, "low_power": p.isLowPowerModeEnabled,
-            "thermal": ["nominal", "fair", "serious", "critical"][min(p.thermalState.rawValue, 3)], "app_mb": footprintMB()]
+            "phone_charging": battery == .unknown ? NSNull() : battery != .unplugged, "app_mb": footprintMB()].merging(heat()) { $1 }
+  }
+
+  /// Whether the phone saves power or runs hot: ProcessInfo's, any thread, not the main one's.
+  static func heat() -> [String: Any] {
+    let p = ProcessInfo.processInfo
+    return ["low_power": p.isLowPowerModeEnabled, "thermal": ["nominal", "fair", "serious", "critical"][min(p.thermalState.rawValue, 3)]]
   }
 
   /// What the app may do, logged when it changes and the first time: Bluetooth, without which nothing connects;

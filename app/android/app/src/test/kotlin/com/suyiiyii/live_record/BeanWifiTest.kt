@@ -54,8 +54,9 @@ class BeanWifiTest {
     }
 
     private val logs = mutableListOf<Pair<String, String>>()
+    private val logFields = mutableListOf<Map<String, Any?>>()  // each log's fields, as `logs`
     private fun wifi(net: Net, readMs: Int = BeanWifi.READ_MS) =
-        BeanWifi("LR-00000000", "0123456789abcdef", net, readMs) { k, t, _, _ -> synchronized(logs) { logs += k to t } }
+        BeanWifi("LR-00000000", "0123456789abcdef", net, readMs) { k, t, _, f -> synchronized(logs) { logs += k to t; logFields += f } }
 
     @Test fun onlyTheBeansEndpoint() {
         val net = Net(true)
@@ -115,7 +116,11 @@ class BeanWifiTest {
         }
         val net = Net(true, server.localPort)
         val w = wifi(net)
-        w.open(endpoint)
+        Bean.Timeline.atJoin = mapOf("hotspot_opens" to 3, "hotspot_gap_ms" to 120_000L, "last_read" to "part", "thermal" to null)  // BeanSync's, at the join
+        try { w.open(endpoint) } finally { Bean.Timeline.atJoin = emptyMap() }
+        val said = synchronized(logs) { logFields[logs.indexOfFirst { it.first == "bean_wifi_socket" && "连上" in it.second }] }
+        assertEquals("the timeline in bean_wifi_socket (SU-722)", listOf(3, 120_000L, "part", true, null),
+            listOf(said["hotspot_opens"], said["hotspot_gap_ms"], said["last_read"], "thermal" in said, said["thermal"]))
         w.send(request)
         repeat(3) { assertArrayEquals(answer, w.receive(5000)) }
         assertThrows(IOException::class.java) { while (true) w.receive(5000) ?: break }
