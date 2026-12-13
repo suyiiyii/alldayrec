@@ -3040,15 +3040,14 @@ do {
 /// What a Wi-Fi read says it got (SU-722, 12-13 N5: one frame ~1750 times, logged as 0 again, 0 lacking): a frame sent
 /// again and again, whole frames skipped, a stop mid-way; kept (upload) or not, the same counts, what is written as ever;
 /// the units the phone had already counted though not kept.
-for (name, seqs, last, upload) in [
-  ("again", Array(Int64(0)..<300) + Array(repeating: [Int64(297), 298, 299], count: 50).flatMap { $0 }, Int64(-1), true),
-  ("again", Array(Int64(0)..<300) + Array(repeating: [Int64(297), 298, 299], count: 50).flatMap { $0 }, -1, false),
-  ("skip", Array(Int64(0)..<300) + Array(Int64(600)..<3000), 2999, true),
-  ("skip", Array(Int64(0)..<300) + Array(Int64(600)..<3000), 2999, false),
-  ("stop", Array(Int64(0)..<1200), -1, true),
-  ("stop", Array(Int64(0)..<1200), -1, false),
-  ("had", Array(Int64(0)..<1200), -1, false),
-] {
+let head: [Int64] = Array(0..<300), frame: [Int64] = [297, 298, 299]
+let repeated: [Int64] = head + Array(Array(repeating: frame, count: 50).joined())
+let skipped: [Int64] = head + Array(600..<3000), stopped: [Int64] = Array(0..<1200)
+let readCases: [(String, [Int64], Int64, Bool)] = [
+  ("again", repeated, -1, true), ("again", repeated, -1, false), ("skip", skipped, 2999, true), ("skip", skipped, 2999, false),
+  ("stop", stopped, -1, true), ("stop", stopped, -1, false), ("had", stopped, -1, false),
+]
+for (name, seqs, last, upload) in readCases {
   let dir = tmp(), chunks = dir.appendingPathComponent("chunks")
   let bean = FakeBean(t0)
   let a = (t0 - 600_000) / 1000
@@ -3065,12 +3064,14 @@ for (name, seqs, last, upload) in [
   BeanDebug.ask(["do": "read", "file": a, "from": 0, "via": "wifi", "upload": upload])
   bean.script = Array(repeating: {}, count: 40)
   _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
-  let want: [String: Int64] = [
-    "again": ["again": 150, "lost": 0, "short": 2700, "new": 300, "dupes": upload ? 150 : 0, "units": 450],
+  let kept: Int64 = upload ? 150 : 0
+  let wants: [String: [String: Int64]] = [
+    "again": ["again": 150, "lost": 0, "short": 2700, "new": 300, "dupes": kept, "units": 450],
     "skip": ["again": 0, "lost": 300, "short": 0, "new": 2700, "dupes": 0, "units": 2700],
     "stop": ["again": 0, "lost": 0, "short": 1800, "new": 1200, "dupes": 0, "units": 1200],
     "had": ["again": 0, "lost": 0, "short": 1800, "new": 600, "dupes": 600, "units": 1200],
-  ][name]!
+  ]
+  let want = wants[name]!
   let xf = bean.logFields[bean.logs.lastIndex { $0.0 == "bean_xfer" }!]
   func n(_ v: Any?) -> Int64 { (v as? Int).map(Int64.init) ?? v as? Int64 ?? -1 }
   for k in ["again", "lost", "short", "dupes", "units"] { check(n(xf[k]), want[k]!, "\(name) upload \(upload): bean_xfer \(k)") }
