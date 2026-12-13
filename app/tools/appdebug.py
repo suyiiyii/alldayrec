@@ -8,6 +8,10 @@ only. Turn the interface on first on the phone: 我的 › 关于, long press.
   appdebug.py --ios --token abcd2345 events --kinds bean_ --until bean_wifi_done --timeout 300
   appdebug.py --android --token abcd2345 run scenario.json
 
+`state` has a timeline (SU-722; its fields: debug_server.dart): the bean's hotspot opens and closes and the gap
+between, its BLE sessions, the round before's end, the phone's heat; info_raw: the bean's latest 01/01 (hex), to see
+whether its unnamed bytes count up (an uptime?).
+
 A scenario is a JSON list of steps, run in order, each one's outcome a line:
   {"call": "POST /bean/read", "body": {...}}             a call; "expect": 200 stops the run on another status
   {"wait": "bean_wifi_done", "timeout": 300}             the device log's events until one of that kind (a prefix

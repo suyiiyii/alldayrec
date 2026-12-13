@@ -5,7 +5,19 @@
 // What it does is not undone after: the agent asked for it (the owner, 12-12).
 //
 //   GET  /state               the link, the fast transfer's step, the backlog, the bean's files and the read under way,
-//                             the knobs, the phone (Recorder.status() and recorder() with the native debug state)
+//                             the knobs, the phone (Recorder.status() and recorder() with the native debug state);
+//                             its timeline (SU-722), counted since recording (the bean link) started: ble_sessions,
+//                             ble_ms (since this BLE session began: it runs on after the bean drops BLE for its
+//                             hotspot), hotspot_opens, hotspot_on, hotspot_opened_at and hotspot_closed_at (wall ms;
+//                             closed: the phone left it or the bean said it off, the first of them), hotspot_gap_ms
+//                             (the latest open after the close before; monotonic, sleep included on both phones),
+//                             hotspot_unclosed (opened again with no close seen: no gap), last_read and last_read_why
+//                             (the round before's: all, part, fail; a round that opened a hotspot and never joined it
+//                             fails), thermal and low_power (each phone's own names: iOS nominal to critical, Android
+//                             none to shutdown); null: not known yet. bean_wifi_hotspot and each socket's
+//                             bean_wifi_socket have them as at the open. info_raw and info_raw_ms, here only: the
+//                             bean's latest 01/01 answer (hex) and when (monotonic). Its uptime is in none of 01/01's
+//                             named fields: whether bytes 56-57 or 62 on, unnamed upstream, count up shows there
 //   GET  /events?after=N      the device log's events from number N on, as they come (SSE; poll=1: those so far as
 //                             JSON; kinds=bean_,debug_: by the start of their kind)
 //   POST /bean/read           {file, from, to?, via: wifi|ble, upload: true}: from that unit on, what the phone or the

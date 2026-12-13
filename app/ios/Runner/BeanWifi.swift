@@ -158,7 +158,8 @@ final class BeanWifi {
     let ms = BeanWifi.mono() - t0 - joined
     let via = ws?.currentPath?.availableInterfaces.map { "\($0.name)(\($0.type))" }.joined(separator: ",") ?? "?"
     log("bean_wifi_socket", "连上豆子的 WebSocket（第 \(tries) 次，\(ms) ms，走 \(via)），证书指纹对上 \(seen ?? "")" + BeanDebug.socketSaid, nil,
-        ["ms": ms, "tries": tries, "pin": seen ?? "", "via": via].merging(socketFields) { $1 }.merging(BeanWifi.context()) { $1 })
+        ["ms": ms, "tries": tries, "pin": seen ?? "", "via": via].merging(socketFields) { $1 }.merging(BeanWifi.context()) { $1 }
+          .merging(Bean.Timeline.atJoin) { $1 })
   }
 
   /// The knobs the socket was opened with (SU-722), and the TLS it agreed on.
@@ -235,7 +236,7 @@ final class BeanWifi {
     old?.cancel()
     try connect(5)
     log("bean_wifi_socket", "同一个热点上新开了 WebSocket" + BeanDebug.socketSaid, nil,
-        ["reconnect": true].merging(socketFields) { $1 }.merging(BeanWifi.context()) { $1 })
+        ["reconnect": true].merging(socketFields) { $1 }.merging(BeanWifi.context()) { $1 }.merging(Bean.Timeline.atJoin) { $1 })
   }
 
   private func connect(_ wait: Double = 15) throws {

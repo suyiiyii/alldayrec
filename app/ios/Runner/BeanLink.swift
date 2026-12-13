@@ -325,6 +325,8 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
 
   func now() -> Int64 { Recorder.now() }
   func monotonicNow() -> Int64 { mono() }
+  func bootNow() -> Int64 { Uploader.monoMs() }
+  func heat() -> [String: Any] { Recorder.heat() }
   func liveUnits() -> Int { sliceS() * 50 }
   func watched() -> Bool { Uploader.monoMs() < Uploader.watchedUntil }
 
