@@ -66,7 +66,9 @@ class BeanWifi(private val ssid: String, private val password: String, private v
     private val inbox = LinkedBlockingQueue<ByteArray>()
     @Volatile private var bytes = 0L
     private var readAt = 0L  // when the last read began (BeanDebug.hold()), pump()'s thread only
-    @Volatile private var retired: Socket? = null  // the one reconnect() let go: its end is not the Wi-Fi's
+    @Volatile private var retired: Socket? = null
+    @Volatile private var udpOk = 0  // the keep-alive's sends, done and failed (keep())
+    @Volatile private var udpFail = 0  // the one reconnect() let go: its end is not the Wi-Fi's
     /** The step open() is at, for the device page (BeanSync.wifiStep): join or socket, and its try. */
     var onStep: (String, Int) -> Unit = { _, _ -> }
 
@@ -166,7 +168,13 @@ class BeanWifi(private val ssid: String, private val password: String, private v
         threads += Thread({  // ws/soundcore's 100 ms (1 s till 45)
             val p = "soundcore-keep-alive-unicast".toByteArray()
             val to = InetSocketAddress(HOST, 32003)
-            try { while (!u.isClosed) { u.send(DatagramPacket(p, p.size, to)); Thread.sleep(100) } } catch (_: Exception) {}
+            try {
+                while (!u.isClosed) {
+                    // each send counted (the wire log, SU-722); a failed one does not end it
+                    try { u.send(DatagramPacket(p, p.size, to)); udpOk++ } catch (e: IOException) { if (u.isClosed) break; udpFail++ }
+                    Thread.sleep(100)
+                }
+            } catch (_: Exception) {}
         }, "bean-wifi-keepalive").apply { isDaemon = true; start() }
     }
 
@@ -200,7 +208,8 @@ class BeanWifi(private val ssid: String, private val password: String, private v
             while (socket === s && BeanDebug.wireLog) {
                 Thread.sleep(100)
                 val now = mono(); val got = bytes
-                BeanDebug.wireTcp(now, mapOf("win_ms" to now - at, "rx_app" to got - had, "rcvbuf" to runCatching { s.receiveBufferSize }.getOrNull()))
+                BeanDebug.wireTcp(now, mapOf("win_ms" to now - at, "rx_app" to got - had, "rcvbuf" to runCatching { s.receiveBufferSize }.getOrNull()) +
+                    if (udp != null) mapOf("udp_ok" to udpOk, "udp_fail" to udpFail) else emptyMap())
                 at = now; had = got
             }
         } catch (_: InterruptedException) {}

@@ -36,15 +36,22 @@ still deletes. Off again (or the interface closed), the next check deletes as be
 {"wire_log": true} (iOS and Android, one format): `call GET /bean/wire > wire.json` takes {platform, events,
 dropped}, the latest 20000 events: each WebSocket frame (t frame: dir, op, fin, masked, len, head = its first 32
 bytes as hex), the TLS each socket asked for and agreed on (t tls: min, max, ciphers, alpn, version, cipher as an IANA
-code such as c030, alpn_got), the TCP every 100 ms (t tcp: win_ms, rx_app, rx_tcp, rx_dup, rx_ooo, retx, srtt_ms,
-rcv_avail, rcvbuf). null: what that platform does not give (iOS: a message, not its frames, so no fin or mask; no
-SO_RCVBUF. Android: no RTT, retransmits or window). Emptied when each /bean/read begins: take it before the next read.
-Turn it on before the socket opens (the TCP's sampling starts with the socket).
-{"read_gap_ms": 50} (both): the next socket read at least 50 ms after the one before (with max_kbps: the longer).
+code such as c030, alpn_got), the TCP every 100 ms (t tcp: win_ms; rx_app, the bytes the app read, on both; rx_stack,
+what Network.framework handed up (iOS); rx_tcp, rx_dup, rx_ooo, retx, srtt_ms, rcv_avail (iOS); rcvbuf (Android);
+udp_ok, udp_fail: the keep-alive's sends so far). null: what that platform does not give (iOS: a message, not its
+frames, so no fin or mask; no SO_RCVBUF. Android: no RTT, retransmits or window). Full, the oldest 2000 go at once.
+Emptied when wire_log turns on and when each /bean/read begins: take it before the next read. Turn it on before the
+socket opens (the TCP's sampling starts with the socket).
+{"read_gap_ms": 50} (both): the next socket read at least 50 ms after the one before, after data messages only (with
+max_kbps: the longer).
 iOS only (400 on Android), each from the next socket: {"nodelay": true}; {"tls_min"/"tls_max": "1.2"} (default,
 1.2, 1.3); {"tls_ciphers": ["c030", ...]} (IANA codes offered in that order; [] iOS's own); {"alpn": "http/1.1"}
-(default: none added); {"udp_keepalive_ms": 100} (UDP to the bean's port 32003 from the join, as Android sends every
-100 ms; 0 none, as by default); {"ping_ms": 1000} (a WebSocket ping from the phone; 0 none); {"pong": "manual"}.
+(default: none added); {"udp_keepalive_ms": 100} (UDP to the bean's port 32003 from the join, from an unconnected
+socket as Android sends every 100 ms; 0 none, as by default; its sends counted in the wire log and the stall's log);
+{"ping_ms": 1000} (a WebSocket ping from the phone; 0 none); {"pong": "manual"}. tls_min may not be above tls_max.
+{"tls_max": "1.2"} has the ClientHello carry no post-quantum group and no GREASE (inferred from BoringSSL; a capture
+says for sure); what is agreed does not change, both phones agree on 1.2 / c030 anyway. Setting the groups alone takes
+a private API: not done.
 Each socket's knobs, and the TLS version and suite agreed, are in its bean_wifi_socket event.
 The token: --token or APPDEBUG_TOKEN. Who calls (the device log's caller): --caller, else "appdebug".
 """

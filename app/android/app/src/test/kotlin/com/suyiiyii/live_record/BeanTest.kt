@@ -1761,7 +1761,14 @@ class BeanTest {
             assertEquals("the same events as iOS's", canon(w.getJSONArray("events")), canon(events()))
             assertEquals("android", BeanDebug.wireKept()["platform"])
             repeat(BeanDebug.WIRE_CAP) { BeanDebug.wireTcp(1000L + it, emptyMap()) }
-            assertEquals(listOf(BeanDebug.WIRE_CAP, 5), listOf(events().size, BeanDebug.wireKept()["dropped"]))
+            assertEquals("full: the oldest WIRE_DROP gone at once", listOf(BeanDebug.WIRE_CAP - BeanDebug.WIRE_DROP + 5, BeanDebug.WIRE_DROP),
+                listOf(events().size, BeanDebug.wireKept()["dropped"]))
+            assertEquals(1000L + BeanDebug.WIRE_DROP - 5, events().first()["ms"])
+            BeanDebug.set(mapOf("wire_log" to true))
+            assertTrue("on already: kept", events().isNotEmpty())
+            BeanDebug.set(mapOf("wire_log" to false)); BeanDebug.set(mapOf("wire_log" to true))
+            assertEquals("turned on: emptied, as frame_log", listOf(0, 0), listOf(events().size, BeanDebug.wireKept()["dropped"]))
+            play()
             BeanDebug.clearWire()
             assertEquals(listOf(0, 0), listOf(events().size, BeanDebug.wireKept()["dropped"]))
             play()
@@ -2594,6 +2601,21 @@ class BeanTest {
             assertTrue(bean.logs.last { it.first == "bean_delete" }.second.startsWith("豆子上的文件 $b 删了"))
         } finally { BeanDebug.reset() }
         assertFalse(BeanDebug.keepFiles)
+    }
+
+    /** keep_files on and the interface closed (reset()) while it is (SU-732's gap): off, and the next prune() deletes. */
+    @Test fun keepFilesGoesWithTheReset() {
+        val dir = Files.createTempDirectory("bean").toFile()
+        val bean = FakeBean(wt0); val a = wt0 / 1000 - 600
+        File(dir, "state.json").writeText("""{"$a":{"a":${a * 1000},"t":3000,"h":[[0,3000]]}}""")
+        bean.listed[a] = 60_000
+        val sync = wifiSync(bean, dir)
+        BeanDebug.set(mapOf("keep_files" to true))
+        BeanDebug.reset()
+        assertFalse("the reset: keep_files off", BeanDebug.keepFiles)
+        repeat(10) { bean.script += {} }
+        assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
+        assertEquals("and the next prune() deletes", listOf(a), bean.deleted)
     }
 
     /** A closed file the bean gives no unit of (its header, then none in 30 s; or code 4 on and on: 20 a read, then a new

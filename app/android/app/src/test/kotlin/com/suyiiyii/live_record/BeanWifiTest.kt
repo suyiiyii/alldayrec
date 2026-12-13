@@ -207,7 +207,8 @@ class BeanWifiTest {
             val tcp = e.filter { it["t"] == "tcp" }
             assertTrue("about every 100 ms: ${tcp.size}", tcp.size >= 2)
             assertEquals("the message's bytes in one window", 42L, tcp.sumOf { it["rx_app"] as Long })
-            assertTrue(tcp.all { (it["rcvbuf"] as Int) > 0 && it["srtt_ms"] == null && it.keys.containsAll(BeanDebug.TCP_KEYS) })
+            assertTrue(tcp.all { (it["rcvbuf"] as Int) > 0 && it["srtt_ms"] == null && it["rx_stack"] == null && it.keys.containsAll(BeanDebug.TCP_KEYS) })
+            assertEquals("the keep-alive's sends counted (the test's socket is closed: none)", listOf(0, 0), listOf(tcp.last()["udp_ok"], tcp.last()["udp_fail"]))
             w.close(); bean.join(5000)
         } finally { BeanDebug.reset() }
         val off = thread { serve(server) { i, _ -> try { BeanWifi.readFrame(i) } catch (_: IOException) {} } }

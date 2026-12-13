@@ -12,7 +12,7 @@ import UIKit
 
 final class BeanWifi {
   static let host = "192.168.43.1", port: UInt16 = 443  // the bean's, whatever else it answers
-  static let keepPort: Network.NWEndpoint.Port = 32003  // the keep-alive's (udp_keepalive_ms), as Android's keep()
+  static let keepPort: UInt16 = 32003  // the keep-alive's (udp_keepalive_ms), as Android's keep()
   /// SHA-256 of the bean's certificate (DER), as Eliqi797 found it
   static let pin = "3f2667135cafff135614944392d6b3bc0e991b2ca55dbe9e469caca44d5a0125"
 
@@ -24,7 +24,7 @@ final class BeanWifi {
   @Shared private(set) var bytes: Int64 = 0
   @Shared private var readAt: Int64 = 0  // when the last read was asked for (BeanDebug.hold())
   @Shared private var pongByHand = false  // the socket's pings answered here, not by Network.framework (pong: manual)
-  @Shared private var udp: NWConnection?  // udp_keepalive_ms's, from the join to close()
+  @Shared private var udp: UdpKeep?  // udp_keepalive_ms's, from the join to close()
   @Shared private var trail = ""  // a try's states, for its log
   @Shared private var lastVia = "?"  // a try's interfaces
   @Shared private var waitingWhy = ""  // why the socket's path is not there (localNetworkDenied: the permission refused)
@@ -166,23 +166,14 @@ final class BeanWifi {
     BeanDebug.socketFlags.merging(["tls_version": tlsGot["version"] ?? NSNull(), "tls_cipher": tlsGot["cipher"] ?? NSNull()]) { $1 }
   }
 
-  /// udp_keepalive_ms (SU-722): the bean's keep-alive as Android sends it, to its port 32003 over the hotspot alone,
-  /// every so many ms (as it is at each), until the knob is 0 or close().
+  /// udp_keepalive_ms (SU-722): the bean's keep-alive as Android sends it (UdpKeep), over the hotspot's interface,
+  /// from the join until the knob is 0 or close(). Not started: said so.
   private func keep() {
-    let p = NWParameters.udp
-    p.requiredInterfaceType = .wifi
-    p.prohibitedInterfaceTypes = [.other]
-    let u = NWConnection(host: Network.NWEndpoint.Host(BeanWifi.host), port: BeanWifi.keepPort, using: p)
-    udp = u
-    u.start(queue: q)
-    let hello = Data("soundcore-keep-alive-unicast".utf8)  // Android's
-    func tick() {
-      let ms = BeanDebug.udpKeepaliveMs
-      guard udp === u, ms > 0 else { return }
-      u.send(content: hello, completion: .idempotent)
-      q.asyncAfter(deadline: .now() + .milliseconds(ms)) { tick() }
+    guard let u = UdpKeep(host: BeanWifi.host, port: BeanWifi.keepPort, ifname: BeanWifi.wifiInterface(), q: q) else {
+      return log("bean_wifi_keepalive", "调试接口要的 UDP 保活没开起来（errno \(errno)）", "warn", ["errno": errno])
     }
-    tick()
+    udp = u
+    u.start { BeanDebug.udpKeepaliveMs }
   }
 
   /// ping_ms (SU-722): a WebSocket ping every so many ms (as it is at each) while the socket is the one; its pong in
@@ -199,20 +190,25 @@ final class BeanWifi {
 
   /// wire_log (SU-722), every 100 ms while the socket is the one and the log on: what Network.framework says of the TCP
   /// over that time (its data transfer report) and the receive buffer left. No window or SO_RCVBUF: not given.
-  private func sampling(_ c: NWConnection) {
+  private func sampling(_ c: NWConnection, _ had: Int64? = nil) {
     guard ws === c, BeanDebug.wireLog else { return }
+    let had = had ?? bytes
     let r = c.startDataTransferReport()
     q.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
       guard let self, self.ws === c else { return }
-      r.collect(queue: self.q) { r in
+      let got = self.bytes
+      r.collect(queue: self.q) { [weak self] r in
         let a = r.aggregatePathReport
         let tcp = c.metadata(definition: NWProtocolTCP.definition) as? NWProtocolTCP.Metadata
-        BeanDebug.wireTcp(BeanWifi.mono(), ["win_ms": Int64(r.duration * 1000), "rx_app": Int64(a.receivedApplicationByteCount),
+        let u = self?.udp
+        // rx_app: what the app read, as on Android; rx_stack: what Network.framework handed up meanwhile
+        BeanDebug.wireTcp(BeanWifi.mono(), ["win_ms": Int64(r.duration * 1000), "rx_app": got - had, "rx_stack": Int64(a.receivedApplicationByteCount),
           "rx_tcp": Int64(a.receivedTransportByteCount), "rx_dup": Int64(a.receivedTransportDuplicateByteCount),
           "rx_ooo": Int64(a.receivedTransportOutOfOrderByteCount), "retx": Int64(a.retransmittedTransportByteCount),
-          "srtt_ms": a.transportSmoothedRTT * 1000, "rcv_avail": tcp.map { Int64($0.availableReceiveBuffer) } ?? NSNull()])
+          "srtt_ms": a.transportSmoothedRTT * 1000, "rcv_avail": tcp.map { Int64($0.availableReceiveBuffer) } ?? NSNull(),
+          "udp_ok": u?.sent ?? NSNull(), "udp_fail": u?.failed ?? NSNull()])
       }
-      self.sampling(c)
+      self.sampling(c, got)
     }
   }
 
@@ -297,18 +293,28 @@ final class BeanWifi {
     return nil
   }
 
+  /// The interface with the hotspot's address (192.168.43.x), if any: what the keep-alive is bound to.
+  static func wifiInterface() -> String? { ipv4s().first { $0.1.hasPrefix("192.168.43.") }?.0 }
+
   /// The IPv4 address of a Wi-Fi interface (en*), if any.
   static func wifiAddress() -> String? {
-    var list: UnsafeMutablePointer<ifaddrs>?
-    guard getifaddrs(&list) == 0, let first = list else { return nil }
-    defer { freeifaddrs(list) }
-    var found: [String] = []
-    for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
-      guard let sa = p.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET), String(cString: p.pointee.ifa_name).hasPrefix("en") else { continue }
-      var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-      if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 { found.append(String(cString: host)) }
-    }
+    let found = ipv4s().map(\.1)
     return found.first { $0.hasPrefix("192.168.43.") } ?? found.first
+  }
+
+  /// Each Wi-Fi interface (en*) and its IPv4 address.
+  private static func ipv4s() -> [(String, String)] {
+    var list: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&list) == 0, let first = list else { return [] }
+    defer { freeifaddrs(list) }
+    var found: [(String, String)] = []
+    for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+      let name = String(cString: p.pointee.ifa_name)
+      guard let sa = p.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET), name.hasPrefix("en") else { continue }
+      var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+      if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 { found.append((name, String(cString: host))) }
+    }
+    return found
   }
 
   /// A VPN up (its tunnel among the system's scoped proxies: utun/ipsec/ppp/tap/tun), and the app in front or not.
@@ -385,7 +391,9 @@ final class BeanWifi {
   /// not, and context() (in front, locked): for the log of a read that stopped (BeanSync.wifiLoop()).
   func state() -> [String: Any] {
     let s = { (c: NWConnection?) in c.map { "\($0.state)" } ?? "none" }
-    return ["socket": s(ws), "socket_path": BeanWifi.why(ws?.currentPath), "keepalive": udp != nil, "screen_on": Awake.on,
+    let u = udp
+    return ["socket": s(ws), "socket_path": BeanWifi.why(ws?.currentPath), "keepalive": u?.on == true && BeanDebug.udpKeepaliveMs > 0,
+            "keepalive_sent": u?.sent ?? 0, "keepalive_failed": u?.failed ?? 0, "screen_on": Awake.on,
             "ip": BeanWifi.wifiAddress() ?? "", "bytes": bytes].merging(BeanWifi.context()) { $1 }
   }
 
@@ -415,8 +423,9 @@ final class BeanWifi {
         default: break
         }
       }
-      // max_kbps (SU-722): the next message asked for later, so the socket fills and TCP slows the bean down
-      self.paced(c, Int64(data?.count ?? 0))
+      // max_kbps, read_gap_ms (SU-722): the next message asked for later, so the socket fills and TCP slows the bean
+      // down; after a data message only, as on Android
+      if meta?.opcode == .binary || meta?.opcode == .text { self.paced(c, Int64(data?.count ?? 0)) } else { self.pump(c) }
     }
   }
 
@@ -477,7 +486,7 @@ final class BeanWifi {
   func close() {
     try? text("FINISH")
     ws?.cancel(); ws = nil
-    udp?.cancel(); udp = nil
+    udp?.stop(); udp = nil
     NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
     monitor?.cancel(); monitor = nil
     UploadPath.device = nil

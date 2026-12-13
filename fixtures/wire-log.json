@@ -49,7 +49,10 @@
     "win_ms": 100,
     "rx_app": 150000,
     "srtt_ms": 3.5,
-    "rcvbuf": 131072
+    "rcvbuf": 131072,
+    "rx_stack": 149000,
+    "udp_ok": 3,
+    "udp_fail": 0
    }
   }
  ],
@@ -102,13 +105,16 @@
    "ms": 108,
    "win_ms": 100,
    "rx_app": 150000,
+   "rx_stack": 149000,
    "rx_tcp": null,
    "rx_dup": null,
    "rx_ooo": null,
    "retx": null,
    "srtt_ms": 3.5,
    "rcv_avail": null,
-   "rcvbuf": 131072
+   "rcvbuf": 131072,
+   "udp_ok": 3,
+   "udp_fail": 0
   }
  ]
 }

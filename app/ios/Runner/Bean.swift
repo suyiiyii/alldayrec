@@ -337,6 +337,59 @@ enum Bean {
   static func hex(_ b: [UInt8]) -> String { b.map { String(format: "%02x", $0) }.joined() }
 }
 
+/// udp_keepalive_ms (SU-722): the keep-alive Android sends the bean, from an unconnected UDP socket as Android's
+/// DatagramSocket is: the bean answers it with ICMP port unreachable, which ends nothing here (a connected socket,
+/// NWConnection's, would fail its next sends). Bound to the interface `ifname` (the hotspot's) when given. Each send
+/// counted, sent or failed, for the wire log and BeanWifi.state().
+final class UdpKeep {
+  static let hello = Array("soundcore-keep-alive-unicast".utf8)  // Android's
+  @Shared private(set) var sent = 0
+  @Shared private(set) var failed = 0
+  @Shared private(set) var lastError: Int32 = 0
+  @Shared private var fd: Int32 = -1
+  private var to = sockaddr_in()
+  private let q: DispatchQueue
+
+  init?(host: String, port: UInt16, ifname: String?, q: DispatchQueue) {
+    self.q = q
+    to.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    to.sin_family = sa_family_t(AF_INET)
+    to.sin_port = port.bigEndian
+    guard inet_pton(AF_INET, host, &to.sin_addr) == 1 else { return nil }
+    let s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    guard s >= 0 else { return nil }
+    if let ifname {
+      var i = if_nametoindex(ifname)
+      if i == 0 || setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &i, socklen_t(MemoryLayout<UInt32>.size)) != 0 { close(s); return nil }
+    }
+    fd = s
+  }
+
+  /// Sending, every `ms()` ms (asked at each), until that is 0 or stop().
+  var on: Bool { fd >= 0 }
+
+  func start(_ ms: @escaping () -> Int) {
+    let s = fd
+    guard s >= 0 else { return }
+    let n = withUnsafePointer(to: &to) { p in
+      p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(s, UdpKeep.hello, UdpKeep.hello.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    if n == UdpKeep.hello.count { sent += 1 } else { failed += 1; lastError = errno }
+    let every = ms()
+    guard every > 0 else { return stop() }
+    q.asyncAfter(deadline: .now() + .milliseconds(every)) { [weak self] in
+      guard let self, self.fd == s else { return }
+      self.start(ms)
+    }
+  }
+
+  func stop() {
+    let s = fd
+    fd = -1
+    if s >= 0 { q.async { close(s) } }  // after a send under way on q
+  }
+}
+
 /// The app's debug interface (SU-710, app/lib/debug_server.dart): what an agent on a computer asks of the bean's session
 /// (a read from a unit of a file, the recording on or off, a delete: BeanSync.debug(); the fast transfer stopped) and
 /// the knobs it turns, from the main thread; the session's thread takes them. All of it while the interface is open:
@@ -379,9 +432,9 @@ enum BeanDebug {
   /// The wire log (GET /bean/wire, as Android's): each WebSocket frame's head, the TLS asked for and agreed, the TCP
   /// every 100 ms; the latest wireCap, emptied as a /bean/read begins.
   @Shared static var wireLog = false
-  static let wireCap = 20_000, wireHead = 32
+  static let wireCap = 20_000, wireHead = 32, wireDrop = 2000
   static let tlsKeys = ["min", "max", "ciphers", "alpn", "version", "cipher", "alpn_got"]
-  static let tcpKeys = ["win_ms", "rx_app", "rx_tcp", "rx_dup", "rx_ooo", "retx", "srtt_ms", "rcv_avail", "rcvbuf"]
+  static let tcpKeys = ["win_ms", "rx_app", "rx_stack", "rx_tcp", "rx_dup", "rx_ooo", "retx", "srtt_ms", "rcv_avail", "rcvbuf", "udp_ok", "udp_fail"]
   private static var wire: [[String: Any]] = [], wireDropped = 0
 
   static func ask(_ a: [String: Any]) { lock.lock(); asks.append(a); lock.unlock() }
@@ -432,7 +485,7 @@ enum BeanDebug {
     if let v = f["ping_ms"] as? Int { pingMs = max(0, v) }
     if let v = f["pong"] as? String { pong = v }
     if let v = f["read_gap_ms"] as? Int { readGapMs = max(0, v) }
-    if let v = f["wire_log"] as? Bool { wireLog = v }
+    if let v = f["wire_log"] as? Bool { if v && !wireLog { clearWire() }; wireLog = v }
     return flags
   }
   /// A WebSocket frame (`ms`: monotonic, `dir`: in or out, `op`: binary, text, ping, pong, close) while frame_log is on:
@@ -467,7 +520,7 @@ enum BeanDebug {
   private static func wired(_ e: [String: Any]) {
     guard wireLog else { return }
     lock.lock(); wire.append(e)
-    if wire.count > wireCap { wire.removeFirst(); wireDropped += 1 }
+    if wire.count > wireCap { wire.removeFirst(wireDrop); wireDropped += wireDrop }  // a tenth at once: no shifting each time
     lock.unlock()
   }
   /// GET /bean/wire: the events kept, oldest first, and how many went for room.

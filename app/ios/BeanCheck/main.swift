@@ -1104,6 +1104,23 @@ do {
   check(BeanDebug.keepFiles, false)
 }
 
+/// keep_files on and the interface closed (reset()) while it is (SU-732's gap): off, and the next prune() deletes.
+do {
+  let dir = tmp(), state = dir.appendingPathComponent("state.json"), chunks = dir.appendingPathComponent("chunks")
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000
+  try "{\"\(a)\":{\"a\":\(a * 1000),\"t\":3000,\"h\":[[0,3000]]}}".write(to: state, atomically: true, encoding: .utf8)
+  bean.list(a, 60_000)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: chunks, io: bean)
+  bean.confirmed = { sync.deletable }
+  _ = BeanDebug.set(["keep_files": true])
+  BeanDebug.reset()
+  check(BeanDebug.keepFiles, false, "the reset: keep_files off")
+  bean.script = Array(repeating: {}, count: 10)
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(bean.deleted, [a], "and the next prune() deletes")
+}
+
 /// A closed file the bean gives no unit of (its header, then none in 30 s; or code 4 on and on: 20 a read, then a new
 /// connection), never deleted here: after `tries` such reads the server's spans say. They lack 1.4 s of it (the server's
 /// own gap, within marginUnits): had, deleted once, not read again, the next file read. They lack 5 s, 10 s, all of it, or
@@ -2961,12 +2978,63 @@ do {
   check(json(events()), json(w["events"]!), "the same events as Android's")
   check(BeanDebug.wireKept["platform"] as? String, "ios")
   for i in 0..<BeanDebug.wireCap { BeanDebug.wireTcp(Int64(1000 + i), [:]) }
-  check([events().count, BeanDebug.wireKept["dropped"] as? Int ?? -1], [BeanDebug.wireCap, 5])
+  check([events().count, BeanDebug.wireKept["dropped"] as? Int ?? -1], [BeanDebug.wireCap - BeanDebug.wireDrop + 5, BeanDebug.wireDrop],
+        "full: the oldest wireDrop gone at once")
+  check(events().first?["ms"] as? Int64, Int64(1000 + BeanDebug.wireDrop - 5))
+  _ = BeanDebug.set(["wire_log": true])
+  check(events().count > 0, true, "on already: kept")
+  _ = BeanDebug.set(["wire_log": false]); _ = BeanDebug.set(["wire_log": true])
+  check([events().count, BeanDebug.wireKept["dropped"] as? Int ?? -1], [0, 0], "turned on: emptied, as frame_log")
+  play()
   BeanDebug.clearWire()
   check([events().count, BeanDebug.wireKept["dropped"] as? Int ?? -1], [0, 0])
   play()
   BeanDebug.reset()
   check([events().count, BeanDebug.wireLog ? 1 : 0], [0, 0])
+}
+
+/// udp_keepalive_ms's sender (SU-722): every so many ms, each send counted; to a port nobody listens on (ICMP port
+/// unreachable, as the bean answers) it goes on sending, none failed, as Android's unconnected DatagramSocket; 0 or
+/// stop() ends it.
+do {
+  func udp() -> (Int32, UInt16) {
+    let s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    var a = sockaddr_in(); a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); a.sin_family = sa_family_t(AF_INET); a.sin_addr.s_addr = inet_addr("127.0.0.1")
+    var n = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, n); return getsockname(s, $0, &n) } }
+    return (s, UInt16(bigEndian: a.sin_port))
+  }
+  let q = DispatchQueue(label: "keep")
+  let (rx, port) = udp()
+  var tv = timeval(tv_sec: 0, tv_usec: 300_000)
+  setsockopt(rx, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+  @Shared var every = 20
+  let k = UdpKeep(host: "127.0.0.1", port: port, ifname: nil, q: q)!
+  k.start { every }
+  var got = 0, last = [UInt8]()
+  for _ in 0..<5 { var b = [UInt8](repeating: 0, count: 64); let n = recv(rx, &b, 64, 0); if n > 0 { got += 1; last = Array(b[0..<n]) } }
+  check(got, 5, "every 20 ms")
+  check(last, UdpKeep.hello, "Android's payload")
+  every = 0
+  Thread.sleep(forTimeInterval: 0.1)
+  check([k.on ? 1 : 0, k.failed], [0, 0], "0: ended")
+  close(rx)
+  let (gone, deaf) = udp(); close(gone)  // nobody on that port: each send answered ICMP port unreachable
+  every = 20
+  let d = UdpKeep(host: "127.0.0.1", port: deaf, ifname: nil, q: q)!
+  d.start { every }
+  Thread.sleep(forTimeInterval: 0.4)
+  d.stop()
+  Thread.sleep(forTimeInterval: 0.05)
+  check(d.sent >= 8 && d.failed == 0 && !d.on, true, "to a port nobody listens on: sent \(d.sent), failed \(d.failed) (errno \(d.lastError))")
+  let f = UdpKeep(host: "255.255.255.255", port: 9, ifname: nil, q: q)!  // broadcast, not allowed on the socket: each send refused
+  f.start { 20 }
+  Thread.sleep(forTimeInterval: 0.15)
+  f.stop()
+  Thread.sleep(forTimeInterval: 0.05)
+  check([f.sent, f.failed >= 3 ? 1 : 0, Int(f.lastError)], [0, 1, Int(EACCES)], "a send refused: counted as failed, and it goes on")
+  check(UdpKeep(host: "nope", port: 1, ifname: nil, q: q) == nil, true, "no such address: none")
+  check(UdpKeep(host: "127.0.0.1", port: 1, ifname: "no-such-if0", q: q) == nil, true, "no such interface: none")
 }
 
 /// The socket's knobs (SU-722): all as by default, the parameters as ever (Network.framework's TCP, pings answered by

@@ -223,6 +223,18 @@ void main() {
     final off = {'tls_min': 'default', 'tls_ciphers': <String>[], 'alpn': 'default', 'udp_keepalive_ms': 0, 'ping_ms': 0, 'pong': 'auto'};
     expect((await call(s, 'POST', '/flags', token: t, body: off)).$1, 200, reason: 'back to the defaults');
     expect(calls.where((c) => c['action'] == 'flags').map((c) => c['flags']), [good, off]);
+    calls.clear();
+    for (final b in [{'tls_min': '1.3', 'tls_max': '1.2'}]) {
+      final (code, got) = await call(s, 'POST', '/flags', token: t, body: b);
+      expect([code, (got as Map)['error']], [400, 'tls_min 1.3 above tls_max 1.2']);
+    }
+    expect((await call(s, 'POST', '/flags', token: t, body: {'tls_max': '1.2'})).$1, 200);
+    expect((await call(s, 'POST', '/flags', token: t, body: {'tls_min': '1.3'})).$1, 400, reason: 'above the tls_max set before');
+    expect((await call(s, 'POST', '/flags', token: t, body: {'tls_min': '1.2'})).$1, 200);
+    expect(calls.where((c) => c['action'] == 'flags').map((c) => c['flags']), [{'tls_max': '1.2'}, {'tls_min': '1.2'}]);
+    await s.stop();
+    await s.start();
+    expect((await call(s, 'POST', '/flags', token: s.token.value, body: {'tls_min': '1.3'})).$1, 200, reason: 'closed: the native side reset, so is this');
     await s.stop();
   });
 

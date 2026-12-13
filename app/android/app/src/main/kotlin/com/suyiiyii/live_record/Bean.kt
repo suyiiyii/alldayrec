@@ -341,8 +341,9 @@ object BeanDebug {
     @Volatile var wireLog = false
     const val WIRE_CAP = 20_000
     const val WIRE_HEAD = 32
+    const val WIRE_DROP = 2000  // a tenth at once once full, as on iOS
     val TLS_KEYS = listOf("min", "max", "ciphers", "alpn", "version", "cipher", "alpn_got")
-    val TCP_KEYS = listOf("win_ms", "rx_app", "rx_tcp", "rx_dup", "rx_ooo", "retx", "srtt_ms", "rcv_avail", "rcvbuf")
+    val TCP_KEYS = listOf("win_ms", "rx_app", "rx_stack", "rx_tcp", "rx_dup", "rx_ooo", "retx", "srtt_ms", "rcv_avail", "rcvbuf", "udp_ok", "udp_fail")
     private val wire = ArrayDeque<Map<String, Any?>>()
     private var wireDropped = 0
 
@@ -369,7 +370,7 @@ object BeanDebug {
         (f["frame_log"] as? Boolean)?.let { if (it && !frameLog) clearFrames(); frameLog = it }
         (f["keep_files"] as? Boolean)?.let { keepFiles = it }
         (f["read_gap_ms"] as? Int)?.let { readGapMs = maxOf(0, it) }
-        (f["wire_log"] as? Boolean)?.let { wireLog = it }
+        (f["wire_log"] as? Boolean)?.let { if (it && !wireLog) clearWire(); wireLog = it }
         return flags()
     }
     /** A WebSocket frame (`ms`: monotonic, `dir`: in or out, `op`: binary, text, ping, pong, close) while frame_log is on:
@@ -397,7 +398,7 @@ object BeanDebug {
     fun wireTcp(ms: Long, got: Map<String, Any?>) = wired(mapOf("t" to "tcp", "ms" to ms) + TCP_KEYS.associateWith { got[it] })
     private fun wired(e: Map<String, Any?>) {
         if (!wireLog) return
-        synchronized(this) { wire.addLast(e); if (wire.size > WIRE_CAP) { wire.removeFirst(); wireDropped++ } }
+        synchronized(this) { wire.addLast(e); if (wire.size > WIRE_CAP) { repeat(WIRE_DROP) { wire.removeFirst() }; wireDropped += WIRE_DROP } }
     }
     /** GET /bean/wire: the events kept, oldest first, and how many went for room. */
     @Synchronized fun wireKept() = mapOf("platform" to "android", "events" to wire.toList(), "dropped" to wireDropped)

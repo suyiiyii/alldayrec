@@ -21,8 +21,9 @@
 //   GET  /bean/wire           {platform, events, dropped}: what wire_log kept (the latest 20000, oldest first), the
 //                             same on iOS and Android: {t: frame, ms, dir, op, fin, masked, len, head (the first 32
 //                             bytes, hex)}, {t: tls, ms, min, max, ciphers, alpn, version, cipher, alpn_got}, {t: tcp,
-//                             ms, win_ms, rx_app, rx_tcp, rx_dup, rx_ooo, retx, srtt_ms, rcv_avail, rcvbuf}; null:
-//                             what that platform does not give. Emptied when a /bean/read begins
+//                             ms, win_ms, rx_app, rx_stack, rx_tcp, rx_dup, rx_ooo, retx, srtt_ms, rcv_avail, rcvbuf,
+//                             udp_ok, udp_fail}; null: what that platform does not give. Emptied when wire_log turns
+//                             on and when a /bean/read begins
 //   POST /flags               {stall_s 1–3600, reopens 0–20, auto_start, keepalive (Android), max_kbps 0–100000
 //                             (Wi-Fi reads paced to that many KB/s, 0: as fast as they come), reasks 0–20 (a debug
 //                             read stalled over Wi-Fi asked again on the same socket from the next unit), ecn and
@@ -33,7 +34,7 @@
 //                             keep_files (the app deletes no file off the bean itself, the server's whole ones too;
 //                             each left logged once as bean_delete), wire_log (for /bean/wire), read_gap_ms 0–10000
 //                             (the next socket read at least this long after the one before); iOS only (else 400):
-//                             nodelay, tls_min and tls_max (default, 1.2, 1.3), tls_ciphers (IANA codes, 4 hex digits,
+//                             nodelay, tls_min and tls_max (default, 1.2, 1.3; min not above max), tls_ciphers (IANA codes, 4 hex digits,
 //                             at most 32; none: iOS's own), alpn (default, http/1.1), udp_keepalive_ms (0, or
 //                             20–10000: UDP to the bean's port 32003 as Android sends), ping_ms (0, or 100–60000:
 //                             WebSocket pings from the phone), pong (auto, manual: the bean's pings answered by the
@@ -74,6 +75,8 @@ class DebugServer {
   Future<void> Function()? onUnbound;
   HttpServer? _http;
   Timer? _off;
+  /// tls_min and tls_max as set while on (the native side's are reset as it closes): one above the other is a 400.
+  final _tls = {'tls_min': 'default', 'tls_max': 'default'};
 
   bool get on => token.value != null;
   int get boundPort => _http?.port ?? port;
@@ -81,6 +84,7 @@ class DebugServer {
   Future<void> start() async {
     if (on) return;
     final r = Random.secure();
+    _tls.updateAll((_, _) => 'default');
     token.value = List.generate(8, (_) => 'abcdefghjkmnpqrstuvwxyz23456789'[r.nextInt(31)]).join();
     until = DateTime.now().add(life);
     try {
@@ -263,7 +267,13 @@ class DebugServer {
           };
           if (!ok) throw _Bad('$key: $kind');
         }
-        return Recorder.debug('flags', {'flags': p});
+        final tls = {..._tls, for (final k in _tls.keys) if (p[k] != null) k: p[k] as String};
+        if (tls.values.every((v) => v != 'default') && tls['tls_min']!.compareTo(tls['tls_max']!) > 0) {
+          throw _Bad('tls_min ${tls['tls_min']} above tls_max ${tls['tls_max']}');
+        }
+        final r = await Recorder.debug('flags', {'flags': p});
+        _tls.addAll(tls);
+        return r;
       case 'GET /bean/frames':
         return Recorder.debug('frames');
       case 'GET /bean/wire':
