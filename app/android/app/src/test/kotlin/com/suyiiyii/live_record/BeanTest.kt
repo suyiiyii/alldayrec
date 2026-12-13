@@ -1669,7 +1669,8 @@ class BeanTest {
         assertTrue(closed1 >= opened1)
         // BLE back (1A/02 answered: closed already, kept), two minutes, then another tap whose join fails
         assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
-        assertEquals(listOf(2, closed1), sync.timeline.fields(bean.now, emptyMap()).let { listOf(it["ble_sessions"], it["hotspot_closed_at"]) })
+        assertEquals(2, sync.timeline.fields(bean.now, emptyMap())["ble_sessions"])
+        assertEquals("closed already: kept", closed1, sync.timeline.fields(bean.now, emptyMap())["hotspot_closed_at"])
         bean.now += 120_000
         bean.listed[bean.now / 1000 - 300] = 60_000; bean.wifiAsk = true
         bean.joinFails = IOException("join: not on the hotspot")
@@ -1682,8 +1683,9 @@ class BeanTest {
             val gap = atJoin[1]["hotspot_gap_ms"] as Long; val opened2 = atJoin[1]["hotspot_opened_at"] as Long
             assertEquals("this open after the close before", opened2 - closed1, gap)
             assertTrue(gap >= 120_000 && opened2 >= s2)
-            assertEquals("at the join: the round before's", listOf(3, 2, "all", closed1),
-                listOf(atJoin[1]["ble_sessions"], atJoin[1]["hotspot_opens"], atJoin[1]["last_read"], atJoin[1]["hotspot_closed_at"]))
+            assertEquals(listOf(3, 2), listOf(atJoin[1]["ble_sessions"], atJoin[1]["hotspot_opens"]))
+            assertEquals("at the join: the round before's", "all", atJoin[1]["last_read"])
+            assertEquals(closed1, atJoin[1]["hotspot_closed_at"])
             f = sync.timeline.fields(bean.now, emptyMap())
             assertEquals("the failed join: fail, left", listOf("fail", false), listOf(f["last_read"], f["hotspot_on"]))
             assertEquals("in /state (as at its last second)", f.keys, (BeanDebug.snapshot["timeline"] as Map<*, *>).keys)
