@@ -276,8 +276,7 @@ class MainActivity : FlutterActivity() {
                     result.success(if (recording) "recording" else if (vpn) "vpn" else "ok")
                 }
                 "pause" -> {  // the connected recorder (an LR board or a bean) keeps nothing for s seconds (0: records again)
-                    try { if (RecorderService.pause(call.argument<Int>("s")!!)) result.success(null) else result.error("notConnected", null, null) }
-                    catch (e: Exception) { result.error("notConnected", null, null) }
+                    if (RecorderService.pause(call.argument<Int>("s")!!)) result.success(null) else result.error("notConnected", null, null)
                 }
                 "glance" -> {  // 设置 › 锁屏显示对话内容 (SU-776): the conversation on the lock screen too; uploads ask for its topic
                     RecorderService.glance = call.argument<Boolean>("on")!!

@@ -58,10 +58,10 @@ class RecorderService : Service() {
         const val PAUSE_S = 300  // the notification's and the lock screen's 暂停 5 分钟
 
         /** 暂停 the connected recorder for `s` seconds (0: go on now): an LR board, or a bean (BeanLink.pause); false:
-         *  none to pause (the microphone, nothing connected). */
+         *  none to pause (the microphone, nothing connected: a bean's ask would wait for its next session). */
         fun pause(s: Int): Boolean {
-            link?.let { it.pause(s); return true }
-            bean?.let { it.pause(s); return true }
+            link?.let { return runCatching { it.pause(s) }.isSuccess }  // throws when the board is out of reach
+            bean?.takeIf { it.connected }?.let { it.pause(s); return true }
             return false
         }
 
@@ -369,17 +369,18 @@ class RecorderService : Service() {
 
     /** What the notification says: notice()'s title and text, the title over it when there is one (headline()), the
      *  conversation line (talkLine()), the mark's feedback, and whether to show the conversation on the lock screen. */
-    private data class Shown(val title: String, val text: String, val talk: String?, val marked: String?, val glance: Boolean,
+    private data class Shown(val title: String, val text: String, val talk: String?, val marked: String?,
                              val paused: Boolean, val pausable: Boolean)
 
     private fun shownNow(): Shown {
         val s = status(File(filesDir, "chunks")); val now = System.currentTimeMillis()
         val str = { id: Int, a: Array<out Any?> -> getString(id, *a) }
         val (title, text) = notice(s, now, str)
-        return Shown(headline(s, now, str) ?: title, text, talkLine(talk, talkAt, now, str),
+        // the conversation only when the person turned it on: a private notification still shows in full on a lock
+        // screen unless the system's 隐藏敏感内容 is on, so leaving it out is the only sure way
+        return Shown(headline(s, now, str) ?: title, text, if (glance) talkLine(talk, talkAt, now, str) else null,
             markedAt.takeIf { now - it < 60_000 }?.let { getString(R.string.notice_marked, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(it))) },
-            glance,
-            (s["pausedUntil"] as Long? ?: 0L) > now, slicer != null && (link != null || bean != null))
+            (s["pausedUntil"] as Long? ?: 0L) > now, slicer != null && s["connected"] == true)
     }
 
     private fun foreground(type: Int) = synchronized(this) {
@@ -397,35 +398,30 @@ class RecorderService : Service() {
 
     private fun background() = synchronized(this) { shown = null; stopForeground(STOP_FOREGROUND_REMOVE) }
 
-    /** The status for anyone who sees the phone: the conversation line only in the notification shade, unless the
-     *  person turned on showing it on the lock screen (设置 › 锁屏显示对话内容, off by default: the lock screen gets the
-     *  public version without it). While recording from a recorder: 暂停 5 分钟 (继续录音 when paused) and 标记这一刻. */
+    /** The status for anyone who sees the phone, with the conversation line when the person turned it on (设置 ›
+     *  锁屏显示对话内容, off by default). While a recorder is connected: 暂停 5 分钟 (继续录音 when paused) and 标记这一刻. */
     private fun notification(n: Shown): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        fun build(talk: String?): Notification.Builder {
-            val text = listOfNotNull(talk, n.marked, n.text.ifEmpty { null }).joinToString("\n")
-            return Notification.Builder(this, CHANNEL).setContentTitle(n.title).setContentText(text)
-                .setStyle(Notification.BigTextStyle().bigText(text))  // a long upload error in full when expanded
-                .setSmallIcon(if (slicer == null) android.R.drawable.stat_sys_upload else android.R.drawable.ic_btn_speak_now)
-                .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).apply {
-                    if (slicer != null && startedAt > 0) setWhen(startedAt).setShowWhen(true).setUsesChronometer(true)  // recorded so long
-                    if (android.os.Build.VERSION.SDK_INT >= 36 && slicer != null) {  // Android 16: a Live Update chip in the status bar
-                        setRequestPromotedOngoing(true)
-                        setShortCriticalText(getString(if (n.paused) R.string.chip_paused else R.string.chip_recording))
-                    }
+        val text = listOfNotNull(n.talk, n.marked, n.text.ifEmpty { null }).joinToString("\n")
+        return Notification.Builder(this, CHANNEL).setContentTitle(n.title).setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))  // a long upload error in full when expanded
+            .setSmallIcon(if (slicer == null) android.R.drawable.stat_sys_upload else android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).apply {
+                if (slicer != null && startedAt > 0) setWhen(startedAt).setShowWhen(true).setUsesChronometer(true)  // recorded so long
+                if (android.os.Build.VERSION.SDK_INT >= 36 && slicer != null) {  // Android 16: a Live Update chip in the status bar
+                    setRequestPromotedOngoing(true)
+                    setShortCriticalText(getString(if (n.paused) R.string.chip_paused else R.string.chip_recording))
                 }
-        }
-        fun action(what: String, label: Int, s: Int = PAUSE_S) = Notification.Action.Builder(null, getString(label),
-            PendingIntent.getService(this, what.hashCode() + s, Intent(this, RecorderService::class.java).setAction(what).putExtra("s", s),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)).build()
-        val actions = if (!n.pausable) emptyList() else listOf(
-            if (n.paused) action("pause", R.string.action_resume, 0) else action("pause", R.string.action_pause), action("mark", R.string.action_mark))
-        val public = build(null).apply { actions.forEach(::addAction) }.build()
-        return build(n.talk).apply {
-            actions.forEach(::addAction)
-            if (n.glance) setVisibility(Notification.VISIBILITY_PUBLIC) else setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(public)
-        }.build()
+                if (n.pausable) {
+                    addAction(action(if (n.paused) R.string.action_resume else R.string.action_pause, "pause", if (n.paused) 0 else PAUSE_S))
+                    addAction(action(R.string.action_mark, "mark", 0))
+                }
+            }.build()
     }
+
+    private fun action(label: Int, what: String, s: Int) = Notification.Action.Builder(null, getString(label),
+        PendingIntent.getService(this, what.hashCode() + s, Intent(this, RecorderService::class.java).setAction(what).putExtra("s", s),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)).build()
 
     override fun onDestroy() {
         Log.w("live-record", "onDestroy slicer=${slicer != null}")

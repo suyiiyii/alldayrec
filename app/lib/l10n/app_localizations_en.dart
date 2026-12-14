@@ -730,7 +730,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get lockScreenTalkHelp =>
-      'On: the lock screen and the Dynamic Island also show a conversation going on (people, minutes, topic) and its notes and to-dos; the topic needs the server\'s live summary while the phone is locked. Off: they show only the recording\'s state';
+      'On: the lock screen, the Dynamic Island and the notification also show a conversation going on (people, minutes, topic) and its notes and to-dos; the topic needs the server\'s live summary while the phone is locked. Off: they show only the recording\'s state';
 
   @override
   String get keepRecordings => 'Keep recordings on the phone';

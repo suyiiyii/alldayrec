@@ -212,7 +212,7 @@ enum Recorder {
   /// to pause (the microphone, nothing connected).
   @discardableResult static func pause(_ s: Int) -> Bool {
     if let l = link { return (try? l.pause(s)) != nil }
-    if let b = bean { b.pause(s); return true }
+    if let b = bean, b.connected { b.pause(s); return true }  // not connected: the ask would wait for its next session
     return false
   }
 
@@ -956,6 +956,7 @@ enum Glance {
   static let talkMs: Int64 = 180_000  // an answer older than this (no uploads: offline, stopped) is not shown
   private static var timer: DispatchSourceTimer?
   private static var shown: RecordingAttributes.ContentState?
+  private static var shownAt = Date.distantPast
   private static var refusedSaid = false
 
   static func run() {  // at launch, on main
@@ -1005,11 +1006,13 @@ enum Glance {
     }
     let content = ActivityContent(state: st, staleDate: Date().addingTimeInterval(600))  // no update in 10 min: 状态未更新
     if let live {
-      if st != shown { shown = st; Task { await live.update(content) } }
+      if st != shown || shownAt.timeIntervalSinceNow < -300 {  // also now and then: an unchanged state is not a stale one
+        shown = st; shownAt = Date(); Task { await live.update(content) }
+      }
     } else if UIApplication.shared.applicationState == .active, ActivityAuthorizationInfo().areActivitiesEnabled {  // foregroundApp lags a cold launch
       do {
         _ = try Activity.request(attributes: RecordingAttributes(), content: content, pushType: nil)
-        shown = st
+        shown = st; shownAt = Date()
       } catch where !refusedSaid {
         refusedSaid = true  // once a launch: iOS refuses while it is off for the app, or too many are on
         DeviceLog.app(DeviceLog.mine(), "live_activity", "锁屏实时活动没开起来：\(error)", level: "warn")

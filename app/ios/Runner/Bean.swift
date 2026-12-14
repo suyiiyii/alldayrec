@@ -1167,7 +1167,7 @@ final class BeanSync {
       let ago = io.now() - killedAt, skip = killedAt > 0 && (0..<BeanSync.fastMs).contains(ago)
       if skip { log("bean_start", "App 在 Wi-Fi 快传途中被关掉后重新拉起：这次连上不自动开始录音", fields: ["since_ms": ago]) }
       killedAt = 0
-      if !startDone && !skip { startDone = true; if !recording { try start() } }
+      if !startDone && !skip { startDone = true; if !recording && pausedUntil <= io.now() { try start() } }  // a pause of the person's: loop() ends it
       try loop()
     } catch let e as Gone {
       startDone = false  // the link went: the next connection starts the bean again
@@ -1304,21 +1304,31 @@ final class BeanSync {
     do {
       if s > 0 {
         guard recording else { return log("pause", "豆子没在录音，不暂停", "warn") }
+        keepPause(io.now() + Int64(s) * 1000)  // first: an answer lost after the bean paused still has it resumed
         pausing = true
         defer { pausing = false }
         _ = try ask(Bean.pauseFrame(), Bean.startCmd, 3000)
-        keepPause(io.now() + Int64(s) * 1000)
+        pausedNow(true)  // ask() took the answer: no button state comes for it
         log("pause", "暂停录音 \(s % 60 == 0 ? "\(s / 60) 分钟" : "\(s) 秒")", fields: ["s": s])
       } else if pausedUntil > 0 || paused {
         let due = pausedUntil > 0 && pausedUntil <= io.now()
         _ = try ask(Bean.startFrame(), Bean.startCmd, 3000)
+        pausedNow(false)
         keepPause(0)
         log("resume", due ? "暂停到时，恢复录音" : "恢复录音")
       }
     } catch let e as Gone { throw e } catch let e as Again { throw e } catch {
+      if s > 0 { keepPause(io.now()) }  // it may have paused all the same: START in 10 s, harmless if it records
       pauseTryAt = io.now() + 10_000
       log("pause", "\(s > 0 ? "暂停" : "恢复录音")没成（\(error)）", "warn")
     }
+  }
+
+  /// The bean paused (true) or records again (false): its button's state, or the app's pause and its end.
+  private func pausedNow(_ on: Bool) {
+    if on && !paused { pausedAt = io.now() }
+    if !on && paused { liveSeen = io.now(); files[listing.open]?.pausedMs += io.now() - pausedAt }
+    paused = on
   }
 
   private func keepPause(_ until: Int64) { if pausedUntil != until { pausedUntil = until; io.pauseKeep(until) } }
@@ -1417,7 +1427,7 @@ final class BeanSync {
       log("bean_wifi_skip", "App 在后台，不开新热点，结束快传，接着用蓝牙", fields: ["away": true, "reopens": wifiReopens])
       wifiNote = ["code": "beanWifiLeft"]
       wifiEnd("done", "fail")
-      if !recording { try start() }  // nobody on the page: the bean records again, as after a transfer that got all
+      if !recording && pausedUntil <= io.now() { try start() }  // nobody on the page: the bean records again, as after a transfer that got all
       return
     }
     let battery = hw["battery"] as? Int
@@ -1439,7 +1449,7 @@ final class BeanSync {
     if owed.isEmpty && debugRead == nil {  // nothing lacking (a minute or less behind live is none: owe()): 11-08 a second tap did one for nothing
       log("bean_wifi_skip", "没有积压，不开热点", fields: ["battery": battery ?? NSNull(), "recording": recording])
       wifiEnd("done", "none")
-      if !recording { try start() }  // the owner, 11-27: nothing to fetch ends the stop the tap needed, as one that got all
+      if !recording && pausedUntil <= io.now() { try start() }  // the owner, 11-27: nothing to fetch ends the stop the tap needed, as one that got all
       return
     }
     if let battery, battery < 30 {  // the bean opens no hotspot below 30% (Feishu's manual), and it costs power
@@ -2156,10 +2166,9 @@ final class BeanSync {
         }
       case 1:
         if !recording { needList = true }
-        if paused { liveSeen = io.now(); files[listing.open]?.pausedMs += io.now() - pausedAt }
-        paused = false; recording = true; log("bean_record", "豆子开始录音")
+        pausedNow(false); recording = true; log("bean_record", "豆子开始录音")
         keepPause(0)  // going on (the pause's end, or the button)
-      case 2: if !paused { pausedAt = io.now() }; paused = true; startDone = true; log("bean_pause", "豆子暂停录音")
+      case 2: pausedNow(true); startDone = true; log("bean_pause", "豆子暂停录音")
       default: break
       }
     case 0x0103: if p.count >= 2 { var h = hw; h["battery"] = Bean.pct(p[0]); h["case_battery"] = Bean.pct(p[1]); hw = h }

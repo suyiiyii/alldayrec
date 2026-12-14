@@ -155,6 +155,7 @@ final class FakeBean: BeanIo {
   var pausing: () -> Bool = { false }  // BeanSync.pausing: 18/82 02 only while the person's pause goes (SU-776)
   var pauseAsk: Int?  // the lock screen's 暂停 (BeanIo.pauseAsked)
   var keptPause: Int64 = 0  // defaults pause:<tag> (BeanIo.pauseKeep)
+  var pauseLost = false  // 18/82 02 gets no answer
   var starts = 0
   var reports: [[String: Any]] = []
 
@@ -193,6 +194,7 @@ final class FakeBean: BeanIo {
       deleted.append(id)
       if refuseDelete.contains(id) { push(0x1A10, [], status: 2) } else { listed.removeAll { $0.0 == id }; push(0x1A10, []) }
     case 0x1882:  // as the owner's bean (10-25): the command echoed (01 9c) whatever it does, the new file 850 ms on
+      if pauseLost && p[0] == 2 { break }
       starts += 1
       push(0x1882, [p[0], frame.last!])
       if p[0] == 0 { recording = false; open = 0; push(0x1882, [0]) }  // the debug interface's stop: the button's state after
@@ -3795,7 +3797,8 @@ do {
   bean.pausing = { [unowned sync] in sync.pausing }
   check(sync.pausedUntil, until)
   bean.script = Array(repeating: {}, count: 90)
-  _ = error(BeanSync.Gone.self) { try sync.session(since: t1 - 1000, steps: "") }
+  // the end of the script, or the stall guard back on after the resume (this fake sends no live audio after it)
+  _ = error((any Error).self) { try sync.session(since: t1 - 1000, steps: "") }
   check(bean.logs.contains { $0 == ("resume", "暂停到时，恢复录音") }, true, "\(bean.logs)")
   check(bean.sentAt[bean.sent.lastIndex { $0 == Bean.startFrame() }!] >= until, true, "started after the end")
   check([sync.pausedUntil, bean.keptPause], [0, 0])
@@ -3807,6 +3810,16 @@ do {
   _ = error(BeanSync.Gone.self) { try sync.session(since: t1 - 1000, steps: "") }
   check(bean.sent.dropFirst(before).contains { $0 == Bean.pauseFrame() }, false, "not recording: no pause")
   check(bean.logs.contains { $0.0 == "pause" && $0.1.contains("没在录音") }, true)
+
+  // the pause's answer lost (it may have paused): START 10 s on, so it never stays paused for good
+  bean.recording = true; bean.open = id; bean.list(id, 0); bean.pauseLost = true
+  let sent = bean.sent.count
+  bean.script = Array(repeating: {}, count: 30)
+  bean.pauseAsk = 300
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t1 - 1000, steps: "") }
+  check(bean.logs.contains { $0.0 == "pause" && $0.1.contains("暂停没成") }, true, "\(bean.logs)")
+  check(bean.sent.dropFirst(sent).contains { $0 == Bean.startFrame() }, true, "started again")
+  check(sync.pausedUntil, 0)
 }
 
 print("bean check: all passed")

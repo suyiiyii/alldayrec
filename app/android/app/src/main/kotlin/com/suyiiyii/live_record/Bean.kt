@@ -804,7 +804,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             val skip = killedAt > 0 && ago in 0 until FAST_MS
             if (skip) io.log("bean_start", "App 在 Wi-Fi 快传途中被关掉后重新拉起：这次连上不自动开始录音", fields = mapOf("since_ms" to ago))
             killedAt = 0
-            if (!startDone && !skip) { startDone = true; if (!recording) start() }
+            if (!startDone && !skip) { startDone = true; if (!recording && pausedUntil <= io.now()) start() }  // a pause of the person's: loop() ends it
             loop()
         } catch (e: IOException) {
             startDone = false  // the link went: the next connection starts the bean again
@@ -946,21 +946,31 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         try {
             if (s > 0) {
                 if (!recording) return io.log("pause", "豆子没在录音，不暂停", "warn")
+                keepPause(io.now() + s * 1000L)  // first: an answer lost after the bean paused still has it resumed
                 pausing = true
                 try { ask(Bean.pause(), Bean.START, 3000) } finally { pausing = false }
-                keepPause(io.now() + s * 1000L)
+                pausedNow(true)  // ask() took the answer: no button state comes for it
                 io.log("pause", "暂停录音 ${if (s % 60 == 0) "${s / 60} 分钟" else "$s 秒"}", fields = mapOf("s" to s))
             } else if (pausedUntil > 0 || paused) {
                 val due = pausedUntil in 1..io.now()
                 ask(Bean.start(), Bean.START, 3000)
+                pausedNow(false)
                 keepPause(0)
                 io.log("resume", if (due) "暂停到时，恢复录音" else "恢复录音")
             }
         } catch (e: IOException) { throw e } catch (e: InterruptedException) { throw e } catch (e: Again) { throw e }
         catch (e: Exception) {
+            if (s > 0) keepPause(io.now())  // it may have paused all the same: START in 10 s, harmless if it records
             pauseTryAt = io.now() + 10_000
             io.log("pause", "${if (s > 0) "暂停" else "恢复录音"}没成（${e.message}）", "warn")
         }
+    }
+
+    /** The bean paused (true) or records again (false): its button's state, or the app's pause and its end. */
+    private fun pausedNow(on: Boolean) {
+        if (on && !paused) pausedAt = io.now()
+        if (!on && paused) { liveSeen = io.now(); files[listing.open]?.let { it.pausedMs += io.now() - pausedAt } }
+        paused = on
     }
 
     private fun keepPause(until: Long) { if (pausedUntil != until) { pausedUntil = until; io.pauseKeep(until) } }
@@ -1067,7 +1077,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         if (owed.isEmpty() && debugRead == null) {  // nothing lacking (a minute or less behind live is none: owe()): 11-08 a second tap did one for nothing
             io.log("bean_wifi_skip", "没有积压，不开热点", fields = mapOf("battery" to battery, "recording" to recording))
             wifiEnd("done", "none")
-            if (!recording) start()  // the owner, 11-27: nothing to fetch ends the stop the tap needed, as one that got all
+            if (!recording && pausedUntil <= io.now()) start()  // the owner, 11-27: nothing to fetch ends the stop the tap needed, as one that got all
             return
         }
         if (battery != null && battery < 30) {  // the bean opens no hotspot below 30% (Feishu's manual), and it costs power
@@ -1715,11 +1725,10 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                 }
                 1 -> {
                     if (!recording) needList = true
-                    if (paused) { liveSeen = io.now(); files[listing.open]?.let { it.pausedMs += io.now() - pausedAt } }
-                    paused = false; recording = true; io.log("bean_record", "豆子开始录音")
+                    pausedNow(false); recording = true; io.log("bean_record", "豆子开始录音")
                     keepPause(0)  // going on (the pause's end, or the button)
                 }
-                2 -> { if (!paused) pausedAt = io.now(); paused = true; startDone = true; io.log("bean_pause", "豆子暂停录音") }
+                2 -> { pausedNow(true); startDone = true; io.log("bean_pause", "豆子暂停录音") }
             }
             0x0103 -> if (p.size >= 2) hw = hw + mapOf("battery" to Bean.pct(p[0]), "case_battery" to Bean.pct(p[1]))
             0x0104 -> if (p.isNotEmpty()) {

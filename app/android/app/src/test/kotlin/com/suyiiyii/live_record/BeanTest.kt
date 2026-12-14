@@ -387,6 +387,16 @@ class BeanTest {
         assertThrows(Exception::class.java) { sync.session(t0 - 1000, "") }
         assertFalse(bean.sent.drop(before).any { it.contentEquals(Bean.pause()) })
         assertTrue(bean.logs.any { it.first == "pause" && "没在录音" in it.second })
+
+        // the pause's answer lost (it may have paused): START 10 s on, so it never stays paused for good
+        bean.recording = true; bean.open = id; bean.listed[id] = 0; bean.pauseLost = true
+        val sent = bean.sent.size
+        repeat(30) { bean.script += {} }
+        bean.pauseAsk = 300
+        assertThrows(Exception::class.java) { sync.session(t0 - 1000, "") }
+        assertTrue("${bean.logs}", bean.logs.any { it.first == "pause" && "暂停没成" in it.second })
+        assertTrue("started again", bean.sent.drop(sent).any { it.contentEquals(Bean.start()) })
+        assertEquals(0L, sync.pausedUntil)
     }
 
     @Test fun vanishedFilesDropOnlyServerConfirmedRanges() {
@@ -3465,6 +3475,7 @@ class FakeBean(var now: Long) : BeanSync.Io {
     var pausing: () -> Boolean = { false }  // BeanSync.pausing: 18/82 02 only while the person's pause goes
     var pauseAsk: Int? = null  // the notification's 暂停 (Io.pauseAsked)
     var pauseKept = 0L  // prefs pause:<tag> (Io.pauseKeep)
+    var pauseLost = false  // 18/82 02 gets no answer
     var battery: Byte = 7  // 80% (Bean.pct)
     var wifiAsk = false  // the device page's button (Io.wifiAsked)
     var onJoin: () -> Unit = {}
@@ -3523,7 +3534,7 @@ class FakeBean(var now: Long) : BeanSync.Io {
                 deleted += it
                 if (it in refuseDelete) push(0x1A10, ByteArray(0), status = 2) else { listed.remove(it); push(0x1A10, ByteArray(0)) }
             }
-            0x1882 -> {  // as the owner's bean (10-25): the command echoed (01 9c) whatever it does, the new file 850 ms on
+            0x1882 -> if (pauseLost && p[0] == 2.toByte()) Unit else {  // as the owner's bean (10-25): the command echoed (01 9c) whatever it does, the new file 850 ms on
                 starts++
                 push(0x1882, byteArrayOf(p[0], frame.last()))
                 if (p[0] == 0.toByte()) { recording = false; open = 0; push(0x1882, byteArrayOf(0)) }  // the debug interface's stop

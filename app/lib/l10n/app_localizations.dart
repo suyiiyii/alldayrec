@@ -1319,7 +1319,7 @@ abstract class AppLocalizations {
   /// No description provided for @lockScreenTalkHelp.
   ///
   /// In zh, this message translates to:
-  /// **'打开后锁屏和灵动岛上还显示正在进行的对话（人数、已说时长、话题）和纪要、待办数；话题要服务端在手机锁屏时也做实时总结。关闭时锁屏和灵动岛只显示录音状态'**
+  /// **'打开后锁屏、灵动岛和通知上还显示正在进行的对话（人数、已说时长、话题）和纪要、待办数；话题要服务端在手机锁屏时也做实时总结。关闭时它们只显示录音状态'**
   String get lockScreenTalkHelp;
 
   /// No description provided for @keepRecordings.
