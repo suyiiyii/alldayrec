@@ -98,7 +98,9 @@ def test_m4a(two, tmp_path):
     f.write_bytes(r.content)
     x = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-i", str(f), "-f", "s16le", "pipe:1"], capture_output=True,
                                      check=True).stdout, np.int16)
-    assert abs(len(x) - LEN) < 0.01 * SR, "the encoder's priming dropped (edit list): on time with the transcript"
+    # the encoder's 1024 samples of priming dropped (edit list): on time with the transcript. Older ffmpeg (Debian's)
+    # decodes up to half a frame of the last one's padding too
+    assert abs(len(x) - LEN) < 1024, len(x) - LEN
     rms = lambda a, b: np.sqrt(np.mean(x[int(a * SR):int(b * SR)].astype(np.float64) ** 2))
     assert rms(1, 59) > 2000 and rms(61, 119) < 50 and rms(121, 179) > 2000
 
@@ -149,14 +151,14 @@ def test_m4a_leaves_nothing(tmp_path, monkeypatch):
         if m["type"] == "http.response.body":
             raise OSError("client gone")
 
-    async def run(pcm, send, error):
+    async def run(pcm, send, error, limit=None):
         with pytest.raises(error) if error else contextlib.nullcontext():
-            with anyio.move_on_after(2):  # the slow case: cancelled as a disconnect is
+            with anyio.move_on_after(limit):  # the slow case: cancelled while it encodes, as a disconnect is
                 await routes_audio.Encoded(pcm, {}).stream_response(send)
-    cases = [(windows(), send_ok, None), (windows(), gone, OSError), (windows(slow=True), send_ok, None),
+    cases = [(windows(), send_ok, None), (windows(), gone, OSError), (windows(slow=True), send_ok, None, 2),
              (windows(fail=True), send_ok, RuntimeError)]
-    for pcm, send, error in cases:
-        anyio.run(run, pcm, send, error)
+    for case in cases:
+        anyio.run(run, *case)
     monkeypatch.setattr(routes_audio, "M4A", tuple(x if x != "aac" else "no-such-codec" for x in routes_audio.M4A))
     anyio.run(run, windows(), send_ok, (RuntimeError, anyio.BrokenResourceError))
     assert len(procs) == 5 and all(p.returncode is not None for p in procs), "no ffmpeg left"
