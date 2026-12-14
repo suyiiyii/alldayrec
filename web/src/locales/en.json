@@ -1224,7 +1224,8 @@
     "copyFailed": "Couldn't copy to the clipboard",
     "copiedInstead": "The app can't save files: copied the whole transcript instead, paste it into Notes or a chat",
     "copiedSrtInstead": "The app can't save files: copied the SRT subtitles (numbered and timed) instead, paste them into Notes or a chat",
-    "nothing": "Nothing to export in this conversation yet"
+    "nothing": "Nothing to export in this conversation yet",
+    "openInBrowser": "Files can't be saved here: open this page in a browser to export"
   },
   "exportAudio": {
     "menu": "Export audio",
@@ -1234,6 +1235,7 @@
     "ready": "Ready: tap here to share",
     "hint": "The whole conversation's recording, silent where nothing was recorded. M4A is small and plays on phones; WAV is lossless but much larger (about 115 MB an hour). Up to 3 hours.",
     "tooLong": "This conversation is too long: audio can be exported for up to 3 hours",
-    "failed": "Couldn't export the audio, try again later"
+    "failed": "Couldn't export the audio, try again later",
+    "update": "Update the app, or open this page in a browser to export"
   }
 }

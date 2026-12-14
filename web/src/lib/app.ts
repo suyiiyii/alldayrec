@@ -4,6 +4,9 @@ export const platformOf = (ua: string): "android" | "ios" | null =>
   (/AllDayRecApp\/\S+ \((android|ios)\)/.exec(ua)?.[1] as "android" | "ios" | undefined) ??
   (/; wv\)/.test(ua) ? "android" : null);
 export const inApp = platformOf(navigator.userAgent);
+// Another app's WebView (WeChat's browser: Android's `; wv)` mark, no AllDayRec channel): no file is saved or shared
+// there, the page says to open it in a browser (导出原文, 导出音频)
+export const foreignWebView = (ua: string, channel: boolean) => !!platformOf(ua) && !channel;
 
 // Where an AI answer can be reported (Google Play: apps with AI-generated content take reports in the app): an app built
 // with LR_REPORT_EMAIL adds ` AllDayRecReport/<the address, URI-encoded>` after its mark; none (a browser, the other

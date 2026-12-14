@@ -3,7 +3,7 @@
 // and fileName under plain node
 import { t } from "../i18n.ts";
 import { hhmm, hhmmss, mediaKind, type Conversation, type Row } from "./api.ts";
-import { inApp } from "./app.ts";
+import { foreignWebView, hasNative, inApp, platformOf } from "./app.ts";
 import { copyText } from "./clipboard.ts";
 import { speakerLabel } from "./speakers.ts";
 import { toast } from "./toast.ts";
@@ -98,6 +98,7 @@ export async function copyAll(text: string) {
 // is https only, Android's WebView has none), else the text is copied, said so (an SRT's toast says it is the
 // subtitles that were copied). Cancelling the sheet does nothing
 export async function save(name: string, text: string) {
+  if (foreignWebView(navigator.userAgent, hasNative())) return toast(t("export.openInBrowser"), { ms: 6000 });
   if (!inApp) {
     const url = URL.createObjectURL(new Blob([text], { type: "application/octet-stream" }));
     download(url, name);
@@ -128,11 +129,23 @@ export function download(url: string, name: string) {
 }
 
 // 导出音频 (the ⋯ menu): the conversation's recording as a file the server makes (routes_audio.py), m4a or wav, at
-// most 3 hours. A browser downloads it (the token's cookie goes along). The iOS app over https fetches it first, then a
-// second tap shares it (navigator.share needs a tap, and a fetch of megabytes outlives the first). Elsewhere in the app
-// (Android's WebView has no share, iOS's none over http) the app downloads and shares it itself (app.ts shareAudio)
+// most 3 hours. How it reaches the person (ua: the user agent, channel: the app's AllDayRec channel is there):
+// - download: a browser (the token's cookie goes along);
+// - app: an app from NATIVE_AUDIO on downloads it to a file and shares it itself (app.ts shareAudio, home.dart);
+// - share: an older iOS app over https fetches it into the page, then a second tap shares it (navigator.share needs a
+//   tap, which a fetch of megabytes outlives); m4a only: a WAV of hours in the WebView's memory can bring the page down;
+// - update: any other older app (Android's WebView has no share, iOS's none over http), which ignores share-audio;
+// - browser: another app's WebView (foreignWebView)
 export type AudioFmt = "m4a" | "wav";
 export const AUDIO_MAX_MS = 3 * 3600_000; // the server's EXPORT_MAX_S
 export const audioUrl = (id: string, fmt: AudioFmt) => `/api/conversation/${encodeURIComponent(id)}/audio?fmt=${fmt}`;
-export const audioWay = (app: "android" | "ios" | null, https: boolean) =>
-  !app ? "download" : app === "ios" && https ? "share" : "app";
+const NATIVE_AUDIO = 1_006_041; // 1.6.41: the first app with share-audio
+export function audioWay(ua: string, https: boolean, channel: boolean) {
+  const app = platformOf(ua);
+  if (!app) return "download";
+  if (foreignWebView(ua, channel)) return "browser";
+  const [a = 0, b = 0, c = 0] = (/AllDayRecApp\/(\d+)\.(\d+)\.(\d+)/.exec(ua) ?? []).slice(1).map(Number);
+  if (a * 1_000_000 + b * 1000 + c >= NATIVE_AUDIO) return "app";
+  return app === "ios" && https ? "share" : "update";
+}
+export const AUDIO_TIMEOUT_MS = 15 * 60_000; // the page's fetch (way share), and the app's download: then it failed

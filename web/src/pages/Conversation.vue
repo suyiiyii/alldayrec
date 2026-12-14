@@ -53,9 +53,10 @@ import {
 } from "../lib/api";
 import { player, track, trackClose, trackOpen, trackSeek } from "../lib/audio";
 import { dayLabel } from "../lib/calendar";
-import { hasNative, inApp, shareAudio } from "../lib/app";
+import { hasNative, shareAudio } from "../lib/app";
 import {
   AUDIO_MAX_MS,
+  AUDIO_TIMEOUT_MS,
   audioUrl,
   audioWay,
   copyAll,
@@ -265,19 +266,21 @@ function open(p: typeof panel.value) {
 
 const speaker = useTemplateRef("speaker"); // a speaker's sheet (SpeakerSheet)
 
-// 导出音频 (lib/export.ts audioWay): in the iOS app over https the file is fetched first (audio.file), then shared
+// 导出音频 (lib/export.ts audioWay): in an older iOS app over https the file is fetched first (audio.file), then shared
+const audioTo = audioWay(navigator.userAgent, location.protocol === "https:", hasNative());
 const audio = ref<{ fmt: AudioFmt; file?: File } | null>(null);
 async function exportAudio(fmt: AudioFmt) {
   const x = c.value!;
   if (import.meta.env.MODE === "demo") return toast(t("err.code.demo")); // the online demo has no recordings
   if (Date.parse(x.end) - Date.parse(x.start) > AUDIO_MAX_MS) return toast(t("exportAudio.tooLong"));
-  const url = audioUrl(x.id, fmt),
-    way = audioWay(inApp, location.protocol === "https:");
-  if (way === "download") return download(url, fileName(x, fmt));
-  if (way === "app") return hasNative() ? shareAudio(x.id, fmt) : toast(t("exportAudio.failed"));
+  const url = audioUrl(x.id, fmt);
+  if (audioTo === "download") return download(url, fileName(x, fmt));
+  if (audioTo === "app") return shareAudio(x.id, fmt);
+  if (audioTo === "browser") return toast(t("export.openInBrowser"), { ms: 6000 });
+  if (audioTo === "update") return toast(t("exportAudio.update"), { ms: 6000 });
   audio.value = { fmt };
   try {
-    const r = await fetch(url);
+    const r = await fetch(url, { signal: AbortSignal.timeout(AUDIO_TIMEOUT_MS) });
     if (!r.ok) throw new Error(String(r.status));
     const file = new File([await r.blob()], fileName(x, fmt), { type: r.headers.get("content-type") ?? "" });
     if (audio.value?.fmt === fmt && x.id === c.value?.id) audio.value = { fmt, file };
@@ -562,7 +565,7 @@ function edit(label: string) {
           <button class="btn-primary" :disabled="!!audio" @click="exportAudio('m4a')">
             <Icon name="music" :size="18" />{{ t(audio?.fmt === "m4a" ? "exportAudio.preparing" : "exportAudio.m4a") }}
           </button>
-          <button class="btn" :disabled="!!audio" @click="exportAudio('wav')">
+          <button v-if="audioTo !== 'share'" class="btn" :disabled="!!audio" @click="exportAudio('wav')">
             {{ t(audio?.fmt === "wav" ? "exportAudio.preparing" : "exportAudio.wav") }}
           </button>
         </template>

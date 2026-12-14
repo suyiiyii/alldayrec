@@ -124,11 +124,21 @@ assert.ok(toTxt(two).includes("\n[Device 2]\n"));
 i18n.global.locale.value = "zh";
 console.log("export ok");
 
-// 导出音频: the server's file, named as the text's; a browser downloads it, the iOS app over https shares it from the
-// page, any other app shares it itself
+// 导出音频: the server's file, named as the text's; which way it reaches the person (export.ts audioWay), by the
+// user agent, http or https and whether the app's channel is there
 assert.equal(fileName(conv, "m4a"), "AllDayRec-2026-12-01-1405.m4a");
 assert.equal(audioUrl("c 1/2", "wav"), "/api/conversation/c%201%2F2/audio?fmt=wav");
-assert.deepEqual(
-  [audioWay(null, false), audioWay(null, true), audioWay("ios", true), audioWay("ios", false), audioWay("android", true)],
-  ["download", "download", "share", "app", "app"],
-);
+const ua = (app: string) => `Mozilla/5.0 (Linux; Android 15; wv) AppleWebKit/537.36 Mobile Safari/537.36 ${app}`;
+const ios = (v: string) => `Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 AllDayRecApp/${v} (ios)`;
+const ways: [string, boolean, boolean, string][] = [
+  ["Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15", true, false, "download"], // a browser
+  [ua("AllDayRecApp/1.6.41+85 (android)"), false, true, "app"], // from 1.6.41: the app shares it, http or https
+  [ios("1.6.41+85"), true, true, "app"],
+  [ios("1.10.0+90"), false, true, "app"],
+  [ios("1.6.40+84"), true, true, "share"], // older iOS over https: fetched by the page, m4a only
+  [ios("1.6.40+84"), false, true, "update"], // older iOS over http, older Android: no share there
+  [ua("AllDayRecApp/1.6.40+84 (android)"), true, true, "update"],
+  [ua(""), true, true, "update"], // an Android app from before the mark
+  [ua("MicroMessenger/8.0"), true, false, "browser"], // WeChat's browser: no channel
+];
+for (const [agent, https, channel, way] of ways) assert.equal(audioWay(agent, https, channel), way, agent);
