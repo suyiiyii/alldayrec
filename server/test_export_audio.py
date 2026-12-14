@@ -1,8 +1,10 @@
 """导出音频 (GET /api/conversation/{id}/audio): a conversation's audio as the player plays it, its gaps silence, across
 hour files, only its own tenant's and device's, refused over 3 hours, cut and encoded window by window."""
+import contextlib
 import datetime as dt
 import io
 import subprocess
+import tempfile
 import wave
 
 import anyio
@@ -81,20 +83,22 @@ def test_wav(two):
 
 
 def test_m4a(two, tmp_path):
-    """The default: AAC mono in an M4A that ffmpeg reads to the conversation's length, silent in DEV's gap."""
+    """The default: AAC mono in an M4A whose index is at the front with the conversation's length: read as it downloads
+    (a pipe, no seeking back), as a player reads it, it says 300 s; silent in DEV's gap."""
     r = TestClient(server.app).get("/api/conversation/c1/audio", headers=A)
     assert r.status_code == 200 and r.headers["content-type"] == "audio/mp4"
     assert r.headers["content-disposition"] == f'attachment; filename="AllDayRec-{DAY}-1058.m4a"'
-    assert r.content[4:12] == b"ftypM4A ", "M4A brand"
+    assert int(r.headers["content-length"]) == len(r.content)
+    assert r.content[4:12] == b"ftypM4A " and r.content.index(b"moov") < r.content.index(b"mdat"), "M4A, index first"
+    probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,channels,sample_rate:format=duration",
+                            "-of", "default=nw=1", "-i", "pipe:0"], input=r.content, capture_output=True, check=True).stdout.decode().split()
+    assert probe[:3] == ["codec_name=aac", "sample_rate=16000", "channels=1"], probe
+    assert abs(float(probe[3].split("=")[1]) - 300) < 0.01, probe
     f = tmp_path / "x.m4a"
     f.write_bytes(r.content)
-    probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,channels,sample_rate:format=duration",
-                            "-of", "default=nw=1", str(f)], capture_output=True, text=True, check=True).stdout.split()
-    assert probe[:3] == ["codec_name=aac", "sample_rate=16000", "channels=1"], probe
-    assert abs(float(probe[3].split("=")[1]) - 300) < 0.1, probe
     x = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-i", str(f), "-f", "s16le", "pipe:1"], capture_output=True,
                                      check=True).stdout, np.int16)
-    assert abs(len(x) - LEN) < 0.1 * SR
+    assert abs(len(x) - LEN) < 0.01 * SR, "the encoder's priming dropped (edit list): on time with the transcript"
     rms = lambda a, b: np.sqrt(np.mean(x[int(a * SR):int(b * SR)].astype(np.float64) ** 2))
     assert rms(1, 59) > 2000 and rms(61, 119) < 50 and rms(121, 179) > 2000
 
@@ -110,32 +114,50 @@ def test_refused(two):
 
 
 def test_windows(two, monkeypatch):
-    """Cut WINDOW_MS at a time, and the M4A's bytes go out while windows are still to come, not once the whole of it is
-    encoded: what is held is about a window, whatever the length."""
-    cuts, seen = [], []
+    """Cut WINDOW_MS at a time: what is held is about a window, whatever the length."""
+    cuts = []
     real = routes_audio.window
     monkeypatch.setattr(routes_audio, "window", lambda at, n, d: cuts.append((at, n, d)) or real(at, n, d))
     TestClient(server.app).get("/api/conversation/c1/audio", params={"fmt": "wav"}, headers=A)
     assert [(at - ms("10:58:00"), n, d) for at, n, d in cuts] == [(0, 110_000, DEV), (110_000, 110_000, DEV), (220_000, 80_000, DEV)]
 
-    sent = anyio.Event()
 
-    async def windows():  # the last one only once the first bytes went out: a whole-file encoder would wait forever
-        for k in range(3):
-            if k == 2:
-                await sent.wait()
-            seen.append(k)
+def test_m4a_leaves_nothing(tmp_path, monkeypatch):
+    """The temporary file and ffmpeg go however an M4A ends: sent, the client gone mid-send, the request cancelled
+    (Starlette, on a disconnect while it encodes), a window failing, ffmpeg failing."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))  # where its temporary directory goes
+    procs = []
+    real = anyio.open_process
+
+    async def spy(*a, **kw):
+        procs.append(await real(*a, **kw))
+        return procs[-1]
+    monkeypatch.setattr(anyio, "open_process", spy)
+
+    async def windows(n=3, fail=False, slow=False):
+        for k in range(n):
+            if slow and k:
+                await anyio.sleep(60)
+            if fail and k:
+                raise RuntimeError("cut failed")
             yield tone(k, 110).tobytes()
 
-    async def run():
-        body = []
+    async def send_ok(m):
+        pass
 
-        async def send(m):
-            if m.get("body"):
-                body.append(m["body"])
-                sent.set()
-        with anyio.fail_after(30):
-            await routes_audio.Encoded(windows(), {}).stream_response(send)
-        out = b"".join(body)
-        assert seen == [0, 1, 2] and out[4:12] == b"ftypM4A " and len(out) < 3 * 110 * 48_000 / 8 * 1.2, "about 48 kbps"
-    anyio.run(run)
+    async def gone(m):
+        if m["type"] == "http.response.body":
+            raise OSError("client gone")
+
+    async def run(pcm, send, error):
+        with pytest.raises(error) if error else contextlib.nullcontext():
+            with anyio.move_on_after(2):  # the slow case: cancelled as a disconnect is
+                await routes_audio.Encoded(pcm, {}).stream_response(send)
+    cases = [(windows(), send_ok, None), (windows(), gone, OSError), (windows(slow=True), send_ok, None),
+             (windows(fail=True), send_ok, RuntimeError)]
+    for pcm, send, error in cases:
+        anyio.run(run, pcm, send, error)
+    monkeypatch.setattr(routes_audio, "M4A", tuple(x if x != "aac" else "no-such-codec" for x in routes_audio.M4A))
+    anyio.run(run, windows(), send_ok, (RuntimeError, anyio.BrokenResourceError))
+    assert len(procs) == 5 and all(p.returncode is not None for p in procs), "no ffmpeg left"
+    assert not list(tmp_path.iterdir()), "no temporary file left"

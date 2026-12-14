@@ -4,7 +4,9 @@ import io
 import logging
 import struct
 import subprocess
+import tempfile
 import wave
+from pathlib import Path
 
 import anyio.to_thread
 from fastapi import APIRouter, HTTPException
@@ -35,19 +37,19 @@ async def audio_wav(start: str, end: str, device: str | None = None):
 
 EXPORT_MAX_S = 3 * 3600  # 导出音频: a longer conversation is refused (its m4a about 65 MB, its WAV 345 MB)
 WINDOW_MS = 110_000  # one audio.cut() at a time, as the conversation player's windows (web lib/track.ts)
-# AAC in fragmented MP4 (the M4A brand): its moov comes first and empty, each 10 s of audio a fragment after it, the
-# index of them (mfra) last, so it is sent while ffmpeg encodes. Plays in browsers, iOS (AVFoundation) and Android's
-# MediaPlayer; an ADTS .aac would too, but is no .m4a to iOS 文件 or WeChat
+# AAC in an M4A whose index (moov: the duration, the edit list that drops the encoder's 1024 samples of priming) is at
+# the front (faststart), where a player reads it before anything else. A fragmented one, sent while it was encoded, had
+# duration 0 there: read as it downloads (a pipe), 10 s, the first fragment; ExoPlayer trusts only that (no seeking)
 M4A = ("ffmpeg", "-nostdin", "-v", "error", "-f", "s16le", "-ar", str(audio.SR), "-ac", "1", "-i", "pipe:0", "-c:a", "aac",
-       "-b:a", "48k", "-movflags", "+empty_moov+default_base_moof", "-frag_duration", "10000000", "-f", "ipod", "pipe:1")
+       "-b:a", "48k", "-movflags", "+faststart", "-f", "ipod")  # then the file it writes
 
 
 @router.get("/api/conversation/{conv_id}/audio")
 async def conversation_audio(conv_id: str, fmt: str = "m4a"):
     """导出音频: a conversation's [start, end] of its device's audio as the conversation player plays it (its gain;
     a conversation without a device: its first row's device, as the page's player), silence where none was kept, as a
-    file: m4a (AAC mono 48 kbps) or wav (16 kHz mono 16 bit). Cut WINDOW_MS at a time and sent as it is encoded: memory
-    does not grow with its length. AllDayRec-<date>-<HHMM>.<fmt>, as 导出原文's names (web lib/export.ts fileName)."""
+    file: m4a (AAC mono 48 kbps, sent once encoded) or wav (16 kHz mono 16 bit, sent as it is cut). Cut WINDOW_MS at a
+    time: memory does not grow with its length. AllDayRec-<date>-<HHMM>.<fmt>, as 导出原文's names (web lib/export.ts fileName)."""
     if fmt not in ("m4a", "wav"):
         raise HTTPException(400, "fmt: m4a or wav")
     c = find_conversation(conv_id)
@@ -87,35 +89,36 @@ async def wav_file(n: int, pcm):
 
 
 class Encoded(StreamingResponse):
-    """M4A of pcm (s16le windows, an async iterator) sent as ffmpeg encodes it: one task feeds it the windows while
-    this one sends what it puts out (a window's AAC is more than a pipe holds: fed alone, ffmpeg would stop reading).
-    A slow client holds up ffmpeg, and it the next window's cut: what is held is a window, whatever the length."""
+    """M4A of pcm (s16le windows, an async iterator): encoded into a temporary file first (faststart moves the index to
+    the front once the audio is all there), then sent with its length. ffmpeg is fed a window at a time and writes to
+    disk, so memory does not grow with the length; the disk holds the AAC (3 h: about 65 MB). The file goes whatever
+    happens: sent, the client gone (Starlette cancels this), a window failing, ffmpeg failing."""
 
     def __init__(self, pcm, headers: dict):
         super().__init__((), media_type="audio/mp4", headers=headers)
         self.pcm = pcm
 
     async def stream_response(self, send):
-        p = await anyio.open_process(M4A, stderr=subprocess.DEVNULL)
-        try:
-            await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
-
-            async def feed():
+        with tempfile.TemporaryDirectory(prefix="alldayrec-export-") as d:
+            out = Path(d) / "audio.m4a"
+            p = await anyio.open_process([*M4A, str(out)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
                 async with p.stdin:
                     async for x in self.pcm:
                         await p.stdin.send(x)
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(feed)
-                async for x in p.stdout:
+                if await p.wait():
+                    raise RuntimeError(f"m4a encoder exited with {p.returncode}")
+            finally:  # ffmpeg stops with it
+                with anyio.CancelScope(shield=True):
+                    if p.returncode is None:
+                        p.kill()
+                    await p.aclose()
+            await send({"type": "http.response.start", "status": self.status_code,
+                        "headers": [*self.raw_headers, (b"content-length", str(out.stat().st_size).encode())]})
+            async with await anyio.open_file(out, "rb") as f:
+                while x := await f.read(1 << 16):
                     await send({"type": "http.response.body", "body": x, "more_body": True})
-            if await p.wait():
-                raise RuntimeError(f"m4a encoder exited with {p.returncode}")
             await send({"type": "http.response.body", "body": b"", "more_body": False})
-        finally:  # the client gone, a window failing: the encoder stops with it
-            with anyio.CancelScope(shield=True):
-                if p.returncode is None:
-                    p.kill()
-                await p.aclose()
 
 
 @router.get("/api/listen")
