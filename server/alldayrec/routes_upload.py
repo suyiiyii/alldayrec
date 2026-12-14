@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from alldayrec import audio
 from alldayrec import db
+from alldayrec import device_pipeline
 from alldayrec import gain
 from alldayrec import late_store
 from alldayrec import perf
@@ -24,6 +25,7 @@ from alldayrec import threads
 from alldayrec import ws
 from alldayrec.core import iso
 from alldayrec.tenant import T
+from alldayrec.conversations import GAP_S
 from alldayrec.transcript import overlaps
 
 log = logging.getLogger("live")
@@ -67,19 +69,18 @@ TALK_DONE_S = 30 * 60  # a closed conversation stays on the phone's lock screen 
 GLANCE_S = 60  # a phone that shows conversations on its lock screen keeps the live analysis on this long after an upload
 
 
-def talk(device: str, glance: bool) -> dict | None:
-    """What the phone's lock screen and notification say about the device's conversation (SU-776): the one going on
-    (its speech, its people, the live analysis' newest topic), else for TALK_DONE_S the one that closed (summarized,
-    its to-dos). glance: the phone shows the topic on its lock screen: the live analysis runs without a page in front
+def talk(device: str) -> dict | None:
+    """What the phone's lock screen and notification say about the device's conversation (SU-776), for a phone that
+    shows it there: the one going on (its speech, its people, the live analysis' newest topic), else for TALK_DONE_S
+    the one that closed (summarized, its to-dos). The live analysis runs for its topic without a page in front
     (glance_until), at its sparser pace."""
-    if glance:
-        T().glance_until = time.time() + GLANCE_S
+    T().glance_until = time.time() + GLANCE_S
     st = T().devices.get(device)
-    if st and (c := st.conversation):
+    if st and (c := st.conversation) and device_pipeline.present(st, c, GAP_S):  # not the old one a backlog's final layer is on
         lv = st.live if st.live and overlaps(st.live, c) else None
         return {"state": "going", "start": c["start"], "speech_s": c["speech_s"], "people": c.get("people", 0),
                 "topic": (lv["topics"][-1].get("title") or None) if lv and lv.get("topics") else None}
-    c = db.last_conversation(device)
+    c = db.last_conversation(device, (dt.datetime.now() - dt.timedelta(days=1)).isoformat())
     if not c or (dt.datetime.now() - dt.datetime.fromisoformat(c["end"])).total_seconds() > TALK_DONE_S:
         return None
     s = c["summary"] or {}
@@ -101,7 +102,7 @@ async def chunk(request: Request, device: str, start: int, n: int | None = None,
     without it lets go. The answer has the piece's seconds and the piece lengths now (`slice`, slices()): the apps'
     native uploaders take them from here, as Dart does not run in the background to ask /api/client-config.
     `capture_gain_db`: the gain the phone gave its audio before the encoder (gain.report: a row when it changed).
-    `talk` (when there is one): the device's conversation for the phone's lock screen, talk(); `glance` as there."""
+    `glance`: the phone shows the conversation on its lock screen; the answer has it as `talk` (when there is one)."""
     released = hold is None and db.kv(f"hold:{device}") is not None
     audio.hold(device, hold)  # before the piece is in: the queue must not hand it out ahead of the older audio
     saved = {}
@@ -138,8 +139,12 @@ async def chunk(request: Request, device: str, start: int, n: int | None = None,
             if saved.get("late") else "")
     ws.note(f"收到 {device} 的块 {seconds:.1f} s，起于 {dt.datetime.fromtimestamp(start / 1000).strftime('%H:%M:%S')}{late}", "warn" if late else "info")
     out = {"seconds": round(seconds, 2), "slice": slices()}
-    if t := await anyio.to_thread.run_sync(talk, device, glance, limiter=threads.DB):
-        out["talk"] = t
+    if glance:  # only a phone with 设置 › 锁屏显示对话内容 on: the others pay nothing for it
+        try:
+            if t := await anyio.to_thread.run_sync(talk, device, limiter=threads.DB):
+                out["talk"] = t
+        except Exception:  # the lock screen's line is no reason to have the piece sent again
+            log.exception("talk %s", device)
     return out
 
 

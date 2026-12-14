@@ -1,5 +1,5 @@
-"""The device's conversation in every upload's answer (`talk`), for the phone's lock screen and notification (SU-776):
-the one going on with the live analysis' newest topic, the one that closed for half an hour, and nothing otherwise;
+"""The device's conversation in the upload answers of a phone that shows it on its lock screen (`glance`, SU-776):
+the one going on now with the live analysis' newest topic, the one that closed for half an hour, and nothing otherwise;
 `glance` keeps the live analysis going for the lock screen."""
 import datetime as dt
 import json
@@ -19,21 +19,23 @@ def test_talk(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "TENANTS", [t])
     monkeypatch.setattr(audio, "save_file", lambda *a: 2.0)
     c = TestClient(server.app)
-    up = lambda **kw: c.post("/api/chunks", params={"device": "bean", "start": 1_000, **kw}, content=b"x",
-                             headers={"content-type": "audio/ogg"}).json()
+    up = lambda glance="true": c.post("/api/chunks", params={"device": "bean", "start": 1_000, "glance": glance}, content=b"x",
+                                      headers={"content-type": "audio/ogg"}).json()
 
+    assert "talk" not in up(glance="false") and t.glance_until == 0, "a phone that does not show it: not asked"
     assert "talk" not in up(), "no conversation: nothing"
-    assert t.glance_until == 0
+    assert t.glance_until > time.time()
 
     now = dt.datetime.now()
     iso = lambda d: d.isoformat(timespec="milliseconds")
     st = t.devices["bean"] = pipeline_state.PipelineState()
     st.conversation = {"start": iso(now - dt.timedelta(minutes=5)), "end": iso(now), "sentences": 9, "speech_s": 130, "people": 2,
                        "device": "bean"}
+    assert "talk" not in up(), "no audio of now: the conversation a backlog's final layer is on"
+    st.edge_end = now
     assert up()["talk"] == {"state": "going", "start": st.conversation["start"], "speech_s": 130, "people": 2, "topic": None}
     st.live = {"start": st.conversation["start"], "upto": iso(now), "topics": [{"title": "周五上线"}, {"title": "排期"}]}
-    assert up(glance="true")["talk"]["topic"] == "排期", "the newest topic"
-    assert t.glance_until > time.time()
+    assert up()["talk"]["topic"] == "排期", "the newest topic"
     st.live = {"start": iso(now - dt.timedelta(hours=2)), "upto": iso(now - dt.timedelta(hours=1)), "topics": [{"title": "旧的"}]}
     assert up()["talk"]["topic"] is None, "an analysis of an earlier conversation"
 

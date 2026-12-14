@@ -60,6 +60,14 @@ FINAL_ASR_CONCURRENCY = int(os.environ.get("FINAL_ASR_CONCURRENCY", "4"))
 FINAL_EMBED_CONCURRENCY = int(os.environ.get("FINAL_EMBED_CONCURRENCY", "2"))
 
 
+def present(st, o: dict, gap: float) -> bool:
+    """The device is recording now and o is the conversation going on: during a backlog the drafts of what is said
+    now (open_view starts one of them after the gap), not the old conversation the final layer is still on."""
+    edge = st.edge_end
+    return bool(edge) and (dt.datetime.now() - edge).total_seconds() <= LIVE_AUDIO_S and \
+        (edge - dt.datetime.fromisoformat(o["end"])).total_seconds() <= gap
+
+
 def seg_embs(device: str, segs: list[dict], vs: list, at) -> list[tuple]:
     """seg_emb's rows of a final piece: the voiceprint voices() took of each engine segment or of each of its parts
     (vs), with its own span, as float16, the row it went in (its place in final_rows' rows; segs: as label() and
@@ -277,13 +285,6 @@ async def pipeline(device: str):
             st.live = None
             await ws.broadcast({"type": "live", "device": device, "live": None})
 
-    def present(o: dict) -> bool:
-        """The device is recording now and o is the conversation going on: during a backlog the drafts of what is said
-        now (open_view starts one of them after the gap), not the old conversation the final layer is still on."""
-        edge = st.edge_end
-        return bool(edge) and (dt.datetime.now() - edge).total_seconds() <= LIVE_AUDIO_S and \
-            (edge - dt.datetime.fromisoformat(o["end"])).total_seconds() <= grouper.gap
-
     def live_due() -> bool:
         """A page is in front (or a phone's lock screen shows the conversation: glance_until), the conversation going on
         has a minute of speech and is the present, and LIVE_EVERY_S of new speech came (GLANCE_EVERY_S for the lock
@@ -291,7 +292,7 @@ async def pipeline(device: str):
         o, lv, now = open_view(), st.live, time.time()
         watched = now <= T().watch_until
         if not o or o["speech_s"] < summary.MIN_SPEECH_S or not (watched or now <= T().glance_until) \
-                or now - live_failed < 120 or not present(o):
+                or now - live_failed < 120 or not present(st, o, grouper.gap):
             return False
         if not lv or not overlaps(lv, o):
             return True
@@ -347,7 +348,7 @@ async def pipeline(device: str):
         o, lv = open_view(), st.live
         if st.analyzing:
             return "[analyzing] 正在分析"
-        if not o or not present(o):
+        if not o or not present(st, o, grouper.gap):
             return "[no_open_conversation] 没有进行中的对话"
         if o["speech_s"] <= (lv["speech_s"] if lv and overlaps(lv, o) else 0):
             return "[no_new_speech] 没有新的语音"
