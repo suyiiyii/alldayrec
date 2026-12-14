@@ -55,6 +55,20 @@ enum Recorder {
         if let s = a["url"] as? String, let u = URL(string: s) { UIApplication.shared.open(u) }
         result(nil)
       case "version": result(DeviceLog.version)  // 我的 › 关于
+      case "cacheDir": result(NSTemporaryDirectory())
+      case "share":  // 导出音频: a file to the system share sheet, answered as it opens (as Android's): no way out of the sheet
+        // can leave the page waiting; the file stays until the next export clears it (home.dart _shareAudio)
+        let scene = UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene
+        guard let path = a["path"] as? String, var top = scene?.keyWindow?.rootViewController else { return result(nil) }
+        while let p = top.presentedViewController { top = p }
+        let sheet = UIActivityViewController(activityItems: [URL(fileURLWithPath: path)], applicationActivities: nil)
+        if let pop = sheet.popoverPresentationController {  // an iPad's sheet is a popover: in the middle, no arrow
+          pop.sourceView = top.view
+          pop.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 0, height: 0)
+          pop.permittedArrowDirections = []
+        }
+        top.present(sheet, animated: true)
+        result(nil)
       case "error":  // an error the Flutter side did not catch: its type and first frames, no message
         DeviceLog.app(DeviceLog.mine(), "app_error", "界面出错：\(a["type"] as? String ?? "?") \(a["stack"] as? String ?? "")", level: "error")
         result(nil)

@@ -192,6 +192,7 @@ REQUESTS = {
     ("GET", "/api/voice-check"): ("GET", "/api/voice-check", {}),
     ("POST", "/api/voice-check"): ("POST", "/api/voice-check", dict(json={"answer": "later"})),
     ("GET", "/api/audio"): ("GET", "/api/audio", dict(params={"start": AT, "end": f"{TODAY}T10:00:06.000", "device": DEV})),
+    ("GET", "/api/conversation/{conv_id}/audio"): ("GET", f"/api/conversation/{CID}/audio", dict(params={"fmt": "wav"})),  # a's device's
     ("GET", "/api/listen"): ("GET", "/api/listen", dict(params={"device": DEV})),
     ("GET", "/api/device-gain"): ("GET", "/api/device-gain", {}),
     ("PUT", "/api/sentences/{sid}/star"): ("PUT", "/api/sentences/f1/star", dict(json={"device": DEV})),

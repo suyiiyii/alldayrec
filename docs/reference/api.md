@@ -88,7 +88,7 @@ type: reference
 
 | 方法 | 说明 | 参数 |
 |---|---|---|
-| `POST` | One self-contained audio file (the apps' Opus or AAC pieces), `start` its device time in unix ms, `n` the 16 kHz samples the client wrote into it (the iPhone's AAC: the decoder adds some at both ends). | `device` (query, string)<br>`start` (query, integer)<br>`n?` (query, integer)<br>`hold?` (query, integer)<br>`capture_gain_db?` (query, number) |
+| `POST` | One self-contained audio file (the apps' Opus or AAC pieces), `start` its device time in unix ms, `n` the 16 kHz samples the client wrote into it (the iPhone's AAC: the decoder adds some at both ends). | `device` (query, string)<br>`start` (query, integer)<br>`n?` (query, integer)<br>`hold?` (query, integer)<br>`capture_gain_db?` (query, number)<br>`glance?` (query, boolean) |
 
 ### `/api/chunks/end`
 
@@ -509,6 +509,12 @@ type: reference
 | 方法 | 说明 | 参数 |
 |---|---|---|
 | `GET` | WAV of [start, end] (+0.2 s each side) cut from the uploaded pieces of `device` (any when not given) covering it; X-Gain-Db (with a device): the gain its first sample of audio has over the stored audio (audio.play_db); a later since_ms of the device's offset inside the WAV changes it from there on, which this one number does not say. | `start` (query, string)<br>`end` (query, string)<br>`device?` (query, string) |
+
+### `/api/conversation/{conv_id}/audio`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `GET` | 导出音频: a conversation's [start, end] of its device's audio as the conversation player plays it (its gain; a conversation without a device: its first row's device, as the page's player), silence where none was kept, as a file: m4a (AAC mono 48 kbps) or wav (16 kHz mono 16 bit). | `conv_id` (path, string)<br>`fmt?` (query, string) |
 
 ### `/api/listen`
 

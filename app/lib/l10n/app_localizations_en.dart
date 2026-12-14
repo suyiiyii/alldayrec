@@ -1524,4 +1524,16 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get debugTurnOn => 'Turn on';
+
+  @override
+  String audioPreparing(Object mb) {
+    return 'Preparing the audio… $mb MB';
+  }
+
+  @override
+  String get audioTooLong =>
+      'This conversation is too long: audio can be exported for up to 3 hours';
+
+  @override
+  String get audioFailed => 'Couldn\'t export the audio, try again later';
 }
