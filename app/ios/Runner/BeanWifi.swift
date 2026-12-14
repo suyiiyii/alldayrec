@@ -4,6 +4,7 @@
 // answers come as binary 09 FF frames (ws/soundcore wifi.py, 0BSD; Eliqi797/open-feishu-recording-bean
 // PinnedRecorderLink.swift, MIT, for the endpoint, the pin and the request headers; see
 // THIRD_PARTY_NOTICES.md). BeanSync (Bean.swift) does the rest, as over BLE; BeanLink carries its bytes here meanwhile.
+import BackgroundTasks
 import CryptoKit
 import Foundation
 import Network
@@ -51,6 +52,7 @@ final class BeanWifi {
       throw Bean.Fail("hotspot at \(at), not the bean's", note: "beanWifiNoHotspot")
     }
     watch()
+    BeanWifi.forget(but: ssid)
     let t0 = BeanWifi.mono()
     // iOS joins once the person taps 加入 on its question; joined before about 4.5 s after the bean's answer it often
     // says joined and is not (its own 「无法加入网络」 then, the phone still on the Wi-Fi before; 11-08 to 11-10: 4 of
@@ -77,7 +79,10 @@ final class BeanWifi {
       }
       let t1 = BeanWifi.mono()
       let c = NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
-      c.joinOnce = true  // iOS leaves it when the app leaves the front
+      // not joinOnce: iOS leaves such a hotspot 15 s into the background (12-14 BG2: its deauth at 15.9 s) and sends it
+      // to the paired Apple Watch, whose joining or leaving mid-transfer stops the bean (12-14: 0 of 7 with the watch on;
+      // not joinOnce 5 of 5, the watch never on it). close() removes it, forget() what a killed app left
+      c.joinOnce = false
       let done = DispatchSemaphore(value: 0)
       var failure: NSError?
       NEHotspotConfigurationManager.shared.apply(c) { failure = $0 as NSError?; done.signal() }
@@ -133,7 +138,7 @@ final class BeanWifi {
     // tries of 15 s went while it was unanswered, most likely)
     while BeanWifi.mono() - t0 < 90_000 + joined {
       tries += 1
-      guard BeanWifi.inFront() else {  // iOS leaves a joinOnce hotspot 15 s into the background, and suspends the app
+      guard BeanWifi.inFront() || FastTask.kept == .running else {  // iOS suspends the app in the background soon (FastTask: not)
         log("bean_wifi_fail", "App 进了后台，不再连豆子的 WebSocket，回蓝牙", "warn", ["step": "socket", "tries": tries - 1].merging(BeanWifi.context()) { $1 })
         throw Bean.Fail("socket: the app in the background", note: "beanWifiLeft")
       }
@@ -599,6 +604,103 @@ final class BeanWifi {
     _ = listed.wait(timeout: .now() + 5)
     log("bean_wifi_leave", "离开豆子的热点（收到 \(bytes / 1024) KB）：配置" + (still == nil ? "查不到" : still! ? "还在" : "已移除"),
         still == true ? "warn" : nil, ["bytes": bytes, "configured": still ?? NSNull()])
+  }
+}
+
+extension BeanWifi {
+  /// Hotspots of the bean this app added and did not remove (killed on one: not joinOnce, iOS keeps it), all but `ssid`
+  static func forget(but ssid: String) {
+    let listed = DispatchSemaphore(value: 0)
+    var ssids: [String] = []
+    NEHotspotConfigurationManager.shared.getConfiguredSSIDs { ssids = $0; listed.signal() }
+    _ = listed.wait(timeout: .now() + 5)
+    for s in ssids where s.hasPrefix("LR-") && s != ssid { NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: s) }
+  }
+}
+
+/// SU-722: the fast transfer from the tap to its end (BeanSync.wifiStep, its hotspots anew included) as one iOS 26
+/// continued-processing task, so iOS keeps the app running in the background for all of it (12-14 P2: 140 s, L2: 4.6
+/// min locked), its progress on the Lock Screen, where the person can stop it. Begun at the tap (the app in front: iOS
+/// starts it then or not at all, strategy fail); ended 20 s after the transfer (P1: at once, iOS suspended the app
+/// before BLE was asked for, the bean's hotspot on and nothing recorded for 4.7 min). Below iOS 26 nothing:
+/// BeanSync.awayMs.
+enum FastTask {
+  private static let lock = NSLock()
+  private static var task: AnyObject?  // the BGContinuedProcessingTask, once iOS runs it
+  private static var submitted = false, wanted = false, registered = false, stopped = false, gen = 0
+  private static var device = "", onStop: () -> Void = {}
+  private static var id: String { (Bundle.main.bundleIdentifier ?? "alldayrec") + ".wifi" }  // Info.plist BGTaskSchedulerPermittedIdentifiers
+  private static let title = "Wi-Fi 快传"
+
+  static var kept: BeanSync.Kept { lock.lock(); defer { lock.unlock() }; return stopped ? .stopped : task != nil ? .running : .none }
+
+  private static func log(_ text: String, _ level: String? = nil, _ fields: [String: Any] = [:]) {
+    lock.lock(); let d = device; lock.unlock()  // never called holding it
+    Ble.log("bean bean_wifi_task: \(text)"); DeviceLog.app(d, "bean_wifi_task", text, level: level, fields: fields)
+  }
+
+  /// `stopped`: iOS ended it (the person, or resources) mid-transfer
+  static func begin(_ device: String, stopped: @escaping () -> Void) {
+    lock.lock(); self.device = device; onStop = stopped; lock.unlock()
+    guard #available(iOS 26.0, *) else { return log("iOS 26 以下没有持续后台任务：App 进了后台快传最多再走 \(BeanSync.awayMs / 1000) s") }
+    lock.lock()
+    gen += 1; wanted = true; self.stopped = false
+    let had = submitted  // one still on (ending 20 s after the last transfer), or not started yet: kept
+    if !registered {
+      registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: nil) { t in
+        guard let t = t as? BGContinuedProcessingTask else { return }
+        t.progress.totalUnitCount = 1000
+        t.expirationHandler = { expired(t) }
+        lock.lock(); let late = !wanted; if late { submitted = false } else { task = t }; lock.unlock()
+        if late { t.setTaskCompleted(success: true); log("快传在持续后台任务开始前就结束了") } else { log("持续后台任务开始运行") }
+      }
+    }
+    let ok = registered
+    lock.unlock()
+    guard ok else { return log("持续后台任务注册失败（Info.plist 没有这个标识？）", "warn", ["id": id]) }
+    if had { return log("快传又开始了：接着用还没结束的持续后台任务") }
+    let r = BGContinuedProcessingTaskRequest(identifier: id, title: title, subtitle: "正在从录音豆取音频")
+    r.strategy = .fail  // now or not at all: the app is in front only now
+    do {
+      lock.lock(); submitted = true; lock.unlock()
+      try BGTaskScheduler.shared.submit(r)
+      log("提交了持续后台任务", nil, ["id": id])
+    } catch {
+      lock.lock(); submitted = false; lock.unlock()
+      log("持续后台任务提交失败：\(error)；App 进了后台快传最多再走 \(BeanSync.awayMs / 1000) s", "warn", ["id": id, "error": "\(error)"])
+    }
+  }
+
+  @available(iOS 26.0, *)
+  private static func expired(_ t: BGContinuedProcessingTask) {
+    lock.lock(); let ours = task === t; if ours { task = nil; submitted = false; stopped = wanted }; let s = onStop; lock.unlock()
+    // the background time (BeanLink.wentBack()) before completing: iOS may suspend the app at once, the hotspot kept
+    if ours { s() }
+    t.setTaskCompleted(success: false)
+    guard ours else { return }
+    log("系统停了持续后台任务（锁屏上取消，或资源紧张）：快传按 App 进了后台结束，回蓝牙", "warn")
+  }
+
+  static func progress(_ doneKb: Int64, _ totalKb: Int64) {
+    guard #available(iOS 26.0, *) else { return }
+    lock.lock(); let t = task as? BGContinuedProcessingTask; lock.unlock()
+    guard let t, totalKb > 0 else { return }
+    t.progress.completedUnitCount = min(999, doneKb * 1000 / totalKb)  // the whole only at the end
+    t.updateTitle(title, subtitle: String(format: "已取 %.1f / %.1f MB", Double(doneKb) / 1024, Double(totalKb) / 1024))
+  }
+
+  static func end() {
+    guard #available(iOS 26.0, *) else { return }
+    lock.lock(); wanted = false; stopped = false; let g = gen, t = task as? BGContinuedProcessingTask
+    if t == nil { submitted = false }  // submitted and never launched (no handler call): the next tap submits anew
+    lock.unlock()
+    guard let t else { return }
+    t.progress.completedUnitCount = t.progress.totalUnitCount
+    t.updateTitle(title, subtitle: "快传结束")
+    DispatchQueue.global().asyncAfter(deadline: .now() + 20) {  // a tap meanwhile keeps it (gen)
+      lock.lock(); let still = gen == g && task === t; if still { task = nil; submitted = false }; lock.unlock()
+      if still { t.setTaskCompleted(success: true); log("持续后台任务结束") }
+    }
   }
 }
 

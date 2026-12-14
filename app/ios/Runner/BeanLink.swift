@@ -101,8 +101,8 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
 
   /// The app to the background or back. Mid fast transfer iOS suspends it within seconds and the transfer with it (12-09:
-  /// 6 h, the bean's hotspot on, BLE not asked for): BeanSync ends it (away()), the time to leave the hotspot and ask for
-  /// the bean again (find()) a background task's.
+  /// 6 h, the bean's hotspot on, BLE not asked for): BeanSync ends it (away(); iOS 26's FastTask keeps it running), the
+  /// time to leave the hotspot and ask for the bean again (find()) a background task's.
   private func wentBack(_ on: Bool) {
     back = on
     guard on, wifiTask == .invalid, ["hotspot", "join", "socket", "transfer"].contains(sync.wifiStep?["step"] as? String ?? "") else { return }
@@ -360,6 +360,16 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   func pauseKeep(_ until: Int64) { if until > 0 { prefs.set(until, forKey: "pause:\(name)") } else { prefs.removeObject(forKey: "pause:\(name)") } }
   func pauseKept() -> Int64 { (prefs.object(forKey: "pause:\(name)") as? NSNumber)?.int64Value ?? 0 }
   func away() -> Bool { back }
+  func fastHold(_ on: Bool) {
+    if !on { return FastTask.end() }
+    // iOS stopped it: the background task wentBack() gives, for the hotspot left and BLE asked for (the transfer ends)
+    FastTask.begin(name) { [weak self] in
+      let get = { if let self { self.wentBack(self.back) } }
+      if Thread.isMainThread { get() } else { DispatchQueue.main.sync(execute: get) }  // had before FastTask completes
+    }
+  }
+  func fastKept() -> BeanSync.Kept { FastTask.kept }
+  func fastProgress(_ doneKb: Int64, _ totalKb: Int64) { FastTask.progress(doneKb, totalKb) }
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws {
     q.sync { wifiHeard = false }
     let w = BeanWifi(device: name, ssid: ssid, password: password)
