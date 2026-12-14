@@ -152,6 +152,9 @@ final class FakeBean: BeanIo {
   var confirmed: () -> Set<Int64> = { [] }
   var startable = false
   var debugDeletes: Set<Int64> = [], debugStop = false  // what the debug interface may send besides (SU-710)
+  var pausing: () -> Bool = { false }  // BeanSync.pausing: 18/82 02 only while the person's pause goes (SU-776)
+  var pauseAsk: Int?  // the lock screen's 暂停 (BeanIo.pauseAsked)
+  var keptPause: Int64 = 0  // defaults pause:<tag> (BeanIo.pauseKeep)
   var starts = 0
   var reports: [[String: Any]] = []
 
@@ -161,7 +164,7 @@ final class FakeBean: BeanIo {
   func sentOf(_ cmd: Int) -> [UInt8] { Array(sent.last { Int($0[5]) << 8 | Int($0[6]) == cmd }!.dropFirst(9).dropLast()) }
 
   func send(_ frame: [UInt8]) throws {
-    check(Bean.allowed(frame, confirmed().union(debugDeletes), wifi: onWifi, stop: debugStop), true,
+    check(Bean.allowed(frame, confirmed().union(debugDeletes), wifi: onWifi, stop: debugStop, pause: pausing()), true,
           "only the five commands, a delete of a confirmed file and the start reach the bean (and what the debug interface asks)")
     sent.append(frame); sentAt.append(t)
     let p = Array(frame[9..<(frame.count - 1)])
@@ -252,6 +255,9 @@ final class FakeBean: BeanIo {
   var wifiIgnore: [Int64: Int] = [:]  // 1A/07s over Wi-Fi left unanswered: so many
   var joins: [(String, String, [UInt8])] = []
   func wifiAsked() -> Bool { defer { wifiAsk = false }; return wifiAsk }
+  func pauseAsked() -> Int? { defer { pauseAsk = nil }; return pauseAsk }
+  func pauseKeep(_ until: Int64) { keptPause = until }
+  func pauseKept() -> Int64 { keptPause }
   var back = false  // the app in the background (BeanIo.away)
   func away() -> Bool { back }
   var kept: (open: Bool, fastAt: Int64) = (false, 0)  // the prefs (wifiOpen:, wifiAt:): kept across a BeanSync made anew
@@ -3761,5 +3767,46 @@ for step in ["hotspot", "join", "socket", "transfer"] {
   check([BeanDebug.halt(step: step), BeanDebug.stopWifi], [true, true], step)
 }
 BeanDebug.reset()
+
+/// 暂停 5 分钟 from the lock screen (SU-776), as BeanTest.personPausesTheBean: the bean's own pause (18/82 02, only
+/// then), the end kept across a kill, and the start (18/82 01) from the session that sees it pass; not paused when not
+/// recording.
+do {
+  check(Bean.hex(Bean.pauseFrame()), Bean.hex(made(0x18, 0x82, [2])))
+  check([Bean.allowed(Bean.pauseFrame()), Bean.allowed(Bean.pauseFrame(), pause: true), Bean.allowed(Bean.stopFrame(), pause: true)],
+        [false, true, false])
+  let dir = tmp(), chunks = dir.appendingPathComponent("chunks"), state = dir.appendingPathComponent("state.json")
+  let t1: Int64 = 1_793_000_000_000, id = t1 / 1000
+  let bean = FakeBean(t1)
+  bean.recording = true; bean.open = id; bean.list(id, 0)
+  bean.onTransfer = { file, _, _ in bean.header(file, 0xFFFF_FFFF); bean.units(file, Array(0...24)) }
+  bean.script = Array(repeating: {}, count: 8)
+  var sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: chunks, io: bean)
+  bean.pausing = { [unowned sync] in sync.pausing }
+  bean.pauseAsk = 60
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t1 - 1000, steps: "") }
+  check(bean.sent.filter { $0 == Bean.pauseFrame() }.count, 1, "one pause sent")
+  check(bean.logs.contains { $0 == ("pause", "暂停录音 1 分钟") }, true, "\(bean.logs)")
+  let until = sync.pausedUntil
+  check(until > t1 && until == bean.keptPause, true)
+  check(bean.sent.filter { $0 == Bean.startFrame() }.count, 0, "no start of its own: the bean was recording")
+
+  sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: chunks, io: bean)  // the app killed meanwhile
+  bean.pausing = { [unowned sync] in sync.pausing }
+  check(sync.pausedUntil, until)
+  bean.script = Array(repeating: {}, count: 90)
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t1 - 1000, steps: "") }
+  check(bean.logs.contains { $0 == ("resume", "暂停到时，恢复录音") }, true, "\(bean.logs)")
+  check(bean.sentAt[bean.sent.lastIndex { $0 == Bean.startFrame() }!] >= until, true, "started after the end")
+  check([sync.pausedUntil, bean.keptPause], [0, 0])
+
+  bean.recording = false; bean.open = 0; bean.listed = []
+  let before = bean.sent.count
+  bean.script = Array(repeating: {}, count: 4)
+  bean.pauseAsk = 300
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t1 - 1000, steps: "") }
+  check(bean.sent.dropFirst(before).contains { $0 == Bean.pauseFrame() }, false, "not recording: no pause")
+  check(bean.logs.contains { $0.0 == "pause" && $0.1.contains("没在录音") }, true)
+}
 
 print("bean check: all passed")
