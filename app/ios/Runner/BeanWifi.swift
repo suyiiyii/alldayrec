@@ -674,10 +674,11 @@ enum FastTask {
   @available(iOS 26.0, *)
   private static func expired(_ t: BGContinuedProcessingTask) {
     lock.lock(); let ours = task === t; if ours { task = nil; submitted = false; stopped = wanted }; let s = onStop; lock.unlock()
+    // the background time (BeanLink.wentBack()) before completing: iOS may suspend the app at once, the hotspot kept
+    if ours { s() }
     t.setTaskCompleted(success: false)
     guard ours else { return }
     log("系统停了持续后台任务（锁屏上取消，或资源紧张）：快传按 App 进了后台结束，回蓝牙", "warn")
-    s()
   }
 
   static func progress(_ doneKb: Int64, _ totalKb: Int64) {
@@ -685,12 +686,14 @@ enum FastTask {
     lock.lock(); let t = task as? BGContinuedProcessingTask; lock.unlock()
     guard let t, totalKb > 0 else { return }
     t.progress.completedUnitCount = min(999, doneKb * 1000 / totalKb)  // the whole only at the end
-    t.updateTitle(title, subtitle: "已取 \(doneKb / 1024) / \(totalKb / 1024) MB")
+    t.updateTitle(title, subtitle: String(format: "已取 %.1f / %.1f MB", Double(doneKb) / 1024, Double(totalKb) / 1024))
   }
 
   static func end() {
     guard #available(iOS 26.0, *) else { return }
-    lock.lock(); wanted = false; stopped = false; let g = gen, t = task as? BGContinuedProcessingTask; lock.unlock()
+    lock.lock(); wanted = false; stopped = false; let g = gen, t = task as? BGContinuedProcessingTask
+    if t == nil { submitted = false }  // submitted and never launched (no handler call): the next tap submits anew
+    lock.unlock()
     guard let t else { return }
     t.progress.completedUnitCount = t.progress.totalUnitCount
     t.updateTitle(title, subtitle: "快传结束")

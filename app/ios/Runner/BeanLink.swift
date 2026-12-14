@@ -363,7 +363,10 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   func fastHold(_ on: Bool) {
     if !on { return FastTask.end() }
     // iOS stopped it: the background task wentBack() gives, for the hotspot left and BLE asked for (the transfer ends)
-    FastTask.begin(name) { [weak self] in DispatchQueue.main.async { if let self { self.wentBack(self.back) } } }
+    FastTask.begin(name) { [weak self] in
+      let get = { if let self { self.wentBack(self.back) } }
+      if Thread.isMainThread { get() } else { DispatchQueue.main.sync(execute: get) }  // had before FastTask completes
+    }
   }
   func fastKept() -> BeanSync.Kept { FastTask.kept }
   func fastProgress(_ doneKb: Int64, _ totalKb: Int64) { FastTask.progress(doneKb, totalKb) }
