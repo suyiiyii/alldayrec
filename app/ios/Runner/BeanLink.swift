@@ -52,6 +52,8 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   private var sync: BeanSync!
   /// Wi-Fi fast transfer asked for (Recorder's beanWifi, the device page): BeanSync's next pass takes it
   @Shared var wifiWanted = false
+  /// 暂停 asked for (pause()): BeanSync's next pass takes it
+  @Shared private var pauseWanted: Int? = nil
   @Shared private var wifi: BeanWifi?  // while there is one, BeanSync's bytes go over it
   private var wifiHeard = false  // on q: an advertisement of the bean logged in this fast transfer (bean_wifi_ble)
   @Shared private var back = false  // the app in the background (away())
@@ -72,6 +74,11 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   var syncTotalKb: Int64 { sync.syncTotalKb }
   /// The sync summary (BeanSync.ledger()): the status's `sync`
   var ledger: [String: Any] { sync.sync }
+  /// When the person's pause ends (wall ms), as the status's pausedUntil; 0: none
+  var pausedUntil: Int64 { sync.pausedUntil }
+
+  /// 暂停 for `s` seconds (0: go on now): the session takes it within a second (BeanSync.pause()); none: the next one
+  func pause(_ s: Int) { pauseWanted = s }
 
   init(chunks: URL, state: URL, sliceS: @escaping () -> Int, report: @escaping (String, [String: Any]) -> Void) {
     name = Recorder.defaults.string(forKey: "bleName") ?? ""
@@ -349,6 +356,9 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
   func piece() { files += 1 }
   func wifiAsked() -> Bool { defer { wifiWanted = false }; return wifiWanted }
+  func pauseAsked() -> Int? { defer { pauseWanted = nil }; return pauseWanted }
+  func pauseKeep(_ until: Int64) { if until > 0 { prefs.set(until, forKey: "pause:\(name)") } else { prefs.removeObject(forKey: "pause:\(name)") } }
+  func pauseKept() -> Int64 { (prefs.object(forKey: "pause:\(name)") as? NSNumber)?.int64Value ?? 0 }
   func away() -> Bool { back }
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws {
     q.sync { wifiHeard = false }

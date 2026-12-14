@@ -706,6 +706,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String get recordingSection => '录音';
 
   @override
+  String get lockScreenTalk => '锁屏显示对话内容';
+
+  @override
+  String get lockScreenTalkHelp =>
+      '打开后锁屏、灵动岛和通知上还显示正在进行的对话（人数、已说时长、话题）和纪要、待办数；话题要服务端在手机锁屏时也做实时总结。关闭时它们只显示录音状态';
+
+  @override
   String get keepRecordings => '本地保留录音';
 
   @override

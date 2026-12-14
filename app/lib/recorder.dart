@@ -35,6 +35,8 @@ class Recorder {
   static Future<void> bind(String name, String address, bool force) =>
       _ch.invokeMethod('bind', {'name': name, 'address': address, 'force': force});
   static Future<void> pause(int s) => _ch.invokeMethod('pause', {'s': s});  // 0: record again
+  /// 设置 › 锁屏显示对话内容: the conversation on the lock screen and the notification's public version too.
+  static Future<void> glance(bool on) => _ch.invokeMethod('glance', {'on': on});
   static Future<void> usbDisk(bool on) => _ch.invokeMethod('usbDisk', {'on': on});
   /// A bean's Wi-Fi fast transfer: on still (wifi), and its syncDone / syncTotal KB, without status()'s queue listing.
   static Future<Map> progress() async => (await _ch.invokeMethod('progress')) as Map;

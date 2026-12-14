@@ -17,7 +17,7 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   late final server = TextEditingController(text: widget.settings.server),
       token = TextEditingController(text: widget.settings.token);
-  late bool archive = widget.settings.archive;
+  late bool archive = widget.settings.archive, glance = widget.settings.glance;
   bool showToken = false;
 
   Future<void> _save() async {
@@ -26,6 +26,7 @@ class _SettingsPageState extends State<SettingsPage> {
     s.server = server.text.trim().replaceFirst(RegExp(r'/$'), '');
     s.token = token.text.trim();
     s.archive = archive;
+    s.glance = glance;
     await widget.onSaved();
   }
 
@@ -79,6 +80,13 @@ class _SettingsPageState extends State<SettingsPage> {
             subtitle: Text(Platform.isIOS ? l.keepRecordingsIos : l.keepRecordingsAndroid(applicationId)),
             value: archive,
             onChanged: (v) => setState(() => archive = v),
+          ),
+          const Divider(height: 1),
+          SwitchListTile(
+            title: Text(l.lockScreenTalk),
+            subtitle: Text(l.lockScreenTalkHelp),
+            value: glance,
+            onChanged: (v) => setState(() => glance = v),
           ),
           const Divider(height: 1),
           FutureBuilder<Map<String, int>>(

@@ -59,4 +59,19 @@
     <string name="card_error">存储卡出错</string>
     <string name="card_blank">存储卡未格式化</string>
     <string name="card_foreign">存储卡无法识别，请接到电脑上处理</string>
+    <!-- the conversation and the buttons on the notification and the lock screen (SU-776): neutral words, others may see the screen -->
+    <string name="talk_going">对话中</string>
+    <string name="talk_people">%1$d 人</string>
+    <string name="talk_said">已说 %1$d 分钟</string>
+    <string name="talk_done">已生成纪要</string>
+    <string name="talk_todos">%1$d 条待办</string>
+    <string name="talk_summarizing">对话已结束 · 纪要生成中</string>
+    <string name="notice_paused_title">已暂停录音 · 还剩 %1$d 分钟</string>
+    <string name="notice_battery_low">录音设备电量低 %1$s%%</string>
+    <string name="notice_marked">已标记 %1$s</string>
+    <string name="action_pause">暂停 5 分钟</string>
+    <string name="action_resume">继续录音</string>
+    <string name="action_mark">标记这一刻</string>
+    <string name="chip_recording">录音中</string>
+    <string name="chip_paused">已暂停</string>
 </resources>

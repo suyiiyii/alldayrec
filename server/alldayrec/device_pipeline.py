@@ -43,6 +43,7 @@ DRAFT_BACK_S = 300                         # a page that opens gets drafts this 
 LIVE_AUDIO_S = 120                         # a device whose audio came this recently is recording now: drafts and live analysis
 DRAFT_NEAR_S = 10                          # draft layer: how often it looks for another recorder drafting in the same place
 LIVE_EVERY_S = int(os.environ.get("LIVE_EVERY_S", "120"))  # new speech in the open conversation before the live analysis is redone
+GLANCE_EVERY_S = int(os.environ.get("GLANCE_EVERY_S", "300"))  # ... when only a phone's lock screen shows it (glance_until)
 # qwen-stream: a session given no new audio this long is finished by us; the server fails one after 23 s without audio
 # (10-25: "request timeout after 23 seconds" between the 60 s pieces of a phone with its screen off). Far above the
 # gaps between 1 s pieces in front (~2 s: audio.stream polls each second), 11 s below the server's limit
@@ -57,6 +58,14 @@ STREAM_RETRY_S = 60
 # calls, and of them taking voiceprints (each a threads.INFER call, INFER_THREADS threads). Realtime has one piece
 FINAL_ASR_CONCURRENCY = int(os.environ.get("FINAL_ASR_CONCURRENCY", "4"))
 FINAL_EMBED_CONCURRENCY = int(os.environ.get("FINAL_EMBED_CONCURRENCY", "2"))
+
+
+def present(st, o: dict, gap: float) -> bool:
+    """The device is recording now and o is the conversation going on: during a backlog the drafts of what is said
+    now (open_view starts one of them after the gap), not the old conversation the final layer is still on."""
+    edge = st.edge_end
+    return bool(edge) and (dt.datetime.now() - edge).total_seconds() <= LIVE_AUDIO_S and \
+        (edge - dt.datetime.fromisoformat(o["end"])).total_seconds() <= gap
 
 
 def seg_embs(device: str, segs: list[dict], vs: list, at) -> list[tuple]:
@@ -164,13 +173,15 @@ async def pipeline(device: str):
             return None
         speech = sum(db.seconds(r) for r in ds if r.get("speaker") not in IGNORE)
         rows = (o["sentences"] if o else []) + ds
+        # people from one layer: the drafts' own clustering labels the same voice apart from the final rows
+        said = {r["speaker"] for r in (o["sentences"] if o and o["sentences"] else ds) if r.get("speaker") and r["speaker"] not in IGNORE}
         return {"start": o["start"] if o else ds[0]["start"], "end": max(r["end"] for r in rows),
-                "sentences": rows, "speech_s": (o["speech_s"] if o else 0.0) + speech}
+                "sentences": rows, "speech_s": (o["speech_s"] if o else 0.0) + speech, "people": len(said)}
 
     def show_open():
         v = open_view()
         st.conversation = {"start": v["start"], "end": v["end"], "sentences": len(v["sentences"]), "speech_s": round(v["speech_s"]),
-                              "device": device} if v else None
+                              "people": v["people"], "device": device} if v else None
 
     if (lv := db.kv(f"live:{device}")) and "messages" in lv and (v := open_view()) and overlaps(lv, v):
         st.live = lv
@@ -274,23 +285,19 @@ async def pipeline(device: str):
             st.live = None
             await ws.broadcast({"type": "live", "device": device, "live": None})
 
-    def present(o: dict) -> bool:
-        """The device is recording now and o is the conversation going on: during a backlog the drafts of what is said
-        now (open_view starts one of them after the gap), not the old conversation the final layer is still on."""
-        edge = st.edge_end
-        return bool(edge) and (dt.datetime.now() - edge).total_seconds() <= LIVE_AUDIO_S and \
-            (edge - dt.datetime.fromisoformat(o["end"])).total_seconds() <= grouper.gap
-
     def live_due() -> bool:
-        """A page is in front, the conversation going on has a minute of speech and is the present, and LIVE_EVERY_S of
-        new speech came (or any, when a page just came to the front)."""
+        """A page is in front (or a phone's lock screen shows the conversation: glance_until), the conversation going on
+        has a minute of speech and is the present, and LIVE_EVERY_S of new speech came (GLANCE_EVERY_S for the lock
+        screen alone; or any, when a page just came to the front)."""
         o, lv, now = open_view(), st.live, time.time()
-        if not o or o["speech_s"] < summary.MIN_SPEECH_S or now > T().watch_until or now - live_failed < 120 or not present(o):
+        watched = now <= T().watch_until
+        if not o or o["speech_s"] < summary.MIN_SPEECH_S or not (watched or now <= T().glance_until) \
+                or now - live_failed < 120 or not present(st, o, grouper.gap):
             return False
         if not lv or not overlaps(lv, o):
             return True
         grown = o["speech_s"] - lv["speech_s"]
-        return grown >= LIVE_EVERY_S or (grown > 0 and T().wake_at > lv["wall"])
+        return grown >= (LIVE_EVERY_S if watched else GLANCE_EVERY_S) or (grown > 0 and T().wake_at > lv["wall"])
 
     async def live_update(asked: bool = False):
         nonlocal live_failed
@@ -341,7 +348,7 @@ async def pipeline(device: str):
         o, lv = open_view(), st.live
         if st.analyzing:
             return "[analyzing] 正在分析"
-        if not o or not present(o):
+        if not o or not present(st, o, grouper.gap):
             return "[no_open_conversation] 没有进行中的对话"
         if o["speech_s"] <= (lv["speech_s"] if lv and overlaps(lv, o) else 0):
             return "[no_new_speech] 没有新的语音"

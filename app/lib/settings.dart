@@ -27,12 +27,14 @@ class Settings {
   String device = 'phone';  // the phone's own name from the system settings, not set here (BLE audio goes up as the board's name)
   String source = 'mic';  // 'mic' or 'ble' (the BLE recorder)
   bool archive = true;
+  bool glance = false;  // 锁屏显示对话内容 (SU-776): the conversation on the lock screen too; off, only the recording's state
   static Future<Settings> load() async {
     final p = await SharedPreferences.getInstance(), s = Settings();
     s.server = p.getString('server') ?? s.server;
     s.token = p.getString('token') ?? '';
     s.device = (await Recorder.deviceName()).replaceAll(RegExp(r'[^\p{L}\p{N}._-]+', unicode: true), '_');
     s.archive = p.getBool('archive') ?? true;
+    s.glance = p.getBool('glance') ?? false;
     s.source = p.getString('source') ?? 'mic';
     return s;
   }
@@ -42,6 +44,8 @@ class Settings {
     await p.setString('server', server);
     await p.setString('token', token);
     await p.setBool('archive', archive);
+    await p.setBool('glance', glance);
+    await Recorder.glance(glance);  // the native side shows it and asks the server for the topic
     await p.setString('source', source);
   }
 }
