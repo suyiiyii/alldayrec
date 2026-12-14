@@ -22,7 +22,7 @@ class Recorder {
   static Future<String> deviceName() async => (await _ch.invokeMethod('deviceName')) as String;
   static Future<void> open(String url) => _ch.invokeMethod('open', {'url': url});  // in the system browser (Safari)
   static Future<String> cacheDir() async => (await _ch.invokeMethod('cacheDir')) as String;  // the app's own, shareable (share)
-  /// A file of cacheDir() to the system share sheet (导出音频); iOS answers once the sheet is closed, Android at once.
+  /// A file of cacheDir() to the system share sheet (导出音频), answered as it opens: the file is the app's to read after.
   static Future<void> share(String path, String type) => _ch.invokeMethod('share', {'path': path, 'type': type});
   static Future<String> version() async => (await _ch.invokeMethod('version')) as String;  // this build: 1.4.9+24
   // the BLE recorder: which one is bound, what it last said, how a firmware update goes (firmware.dart)

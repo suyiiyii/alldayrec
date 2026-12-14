@@ -379,35 +379,38 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   /// 导出音频 from a page that cannot share a file itself (web lib/export.ts audioWay: Android, iOS over http): the
   /// conversation's audio from the server with the app's token, into the cache under the server's name for it, then the
-  /// system share sheet. A snack bar says it is coming (the MB so far) and when it failed. The file goes once the sheet
-  /// is closed on iOS; Android's answers at once, while the app shared to may still be reading it: there at the next one.
+  /// system share sheet. A snack bar says it is coming (the MB so far) and when it failed, also after 15 minutes without
+  /// the whole file. The sheet answers as it opens while the app shared to may still be reading the file: it goes at the
+  /// next export.
   Future<void> _shareAudio(String id, String fmt) async {
     if (_sharing || !mounted || (fmt != 'm4a' && fmt != 'wav')) return;
     _sharing = true;
     final l = AppLocalizations.of(context), bar = ScaffoldMessenger.of(context), got = ValueNotifier(0);
-    bar.showSnackBar(SnackBar(behavior: SnackBarBehavior.floating, duration: const Duration(hours: 1), content: ValueListenableBuilder<int>(
+    bar.showSnackBar(SnackBar(behavior: SnackBarBehavior.floating, duration: const Duration(minutes: 16), content: ValueListenableBuilder<int>(
         valueListenable: got, builder: (_, n, _) => Text(l.audioPreparing((n / 1e6).toStringAsFixed(1))))));
     final client = http.Client();
     try {
       final dir = Directory('${await Recorder.cacheDir()}/share');
       if (dir.existsSync()) dir.deleteSync(recursive: true);
       dir.createSync(recursive: true);
-      final r = await client.send(http.Request('GET', Uri.parse('${settings!.server}/api/conversation/${Uri.encodeComponent(id)}/audio?fmt=$fmt'))
-        ..headers['Authorization'] = 'Bearer ${settings!.token}');
-      if (r.statusCode != 200) throw HttpException('${r.statusCode}');
-      final name = RegExp(r'filename="([\w.-]+)"').firstMatch(r.headers['content-disposition'] ?? '')?.group(1) ?? 'AllDayRec.$fmt';
-      final file = File('${dir.path}/$name'), sink = file.openWrite();
-      try {
-        await for (final x in r.stream) {
-          sink.add(x);
-          got.value += x.length;
+      final file = await () async {  // closing the client on a timeout ends the download under way
+        final r = await client.send(http.Request('GET', Uri.parse('${settings!.server}/api/conversation/${Uri.encodeComponent(id)}/audio?fmt=$fmt'))
+          ..headers['Authorization'] = 'Bearer ${settings!.token}');
+        if (r.statusCode != 200) throw HttpException('${r.statusCode}');
+        final name = RegExp(r'filename="([\w.-]+)"').firstMatch(r.headers['content-disposition'] ?? '')?.group(1) ?? 'AllDayRec.$fmt';
+        final file = File('${dir.path}/$name'), sink = file.openWrite();
+        try {
+          await for (final x in r.stream) {
+            sink.add(x);
+            got.value += x.length;
+          }
+        } finally {
+          await sink.close();
         }
-      } finally {
-        await sink.close();
-      }
+        return file;
+      }().timeout(const Duration(minutes: 15));  // web lib/export.ts AUDIO_TIMEOUT_MS
       bar.hideCurrentSnackBar();
       await Recorder.share(file.path, fmt == 'wav' ? 'audio/wav' : 'audio/mp4');
-      if (Platform.isIOS) dir.deleteSync(recursive: true);
     } catch (e) {
       bar.hideCurrentSnackBar();
       bar.showSnackBar(SnackBar(behavior: SnackBarBehavior.floating,
