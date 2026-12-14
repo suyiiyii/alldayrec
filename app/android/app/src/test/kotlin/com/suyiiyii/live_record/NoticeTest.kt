@@ -99,4 +99,28 @@ class NoticeTest {
         assertEquals("AllDayRec 正在录音" to "", RecorderService.notice(mapOf("running" to true, "source" to "mic", "pending" to 0), now, zh))
         assertEquals("AllDayRec 正在上传 · 剩 7 块" to "", RecorderService.notice(mapOf("running" to false, "pending" to 7), now, zh))
     }
+
+    /** The conversation line and what goes over the title (SU-776): in the phone's language, gone once the answer is old. */
+    @Test fun talkAndHeadline() {
+        val going = JSONObject(mapOf("state" to "going", "speech_s" to 190, "people" to 2, "topic" to null))
+        assertEquals("对话中 · 2 人 · 已说 3 分钟", RecorderService.talkLine(going, now - 10_000, now, zh))
+        assertEquals("In a conversation · 2 people · 3 min of speech", RecorderService.talkLine(going, now, now, en))
+        going.put("topic", "周五上线的排期").put("people", 0).put("speech_s", 20)
+        assertEquals("对话中 · 已说 1 分钟\n周五上线的排期", RecorderService.talkLine(going, now, now, zh))
+        assertEquals("an old answer: not shown", null, RecorderService.talkLine(going, now - RecorderService.TALK_MS - 1, now, zh))
+        val done = JSONObject(mapOf("state" to "done", "summarized" to false, "todos" to 0))
+        assertEquals("对话已结束 · 纪要生成中", RecorderService.talkLine(done, now, now, zh))
+        done.put("summarized", true)
+        assertEquals("已生成纪要", RecorderService.talkLine(done, now, now, zh))
+        done.put("todos", 2)
+        assertEquals("已生成纪要 · 2 条待办", RecorderService.talkLine(done, now, now, zh))
+        assertEquals(null, RecorderService.talkLine(null, now, now, zh))
+
+        val s = mapOf("running" to true, "source" to "ble", "connected" to true, "hw" to mapOf("battery" to 68))
+        assertEquals(null, RecorderService.headline(s, now, zh))
+        assertEquals("已暂停录音 · 还剩 5 分钟", RecorderService.headline(s + ("pausedUntil" to now + 4 * 60_000 + 1), now, zh))
+        assertEquals("录音设备电量低 15%", RecorderService.headline(s + ("hw" to mapOf("battery" to 15)), now, zh))
+        assertEquals("not connected: the last read is stale", null,
+            RecorderService.headline(s + ("hw" to mapOf("battery" to 15)) + ("connected" to false), now, zh))
+    }
 }

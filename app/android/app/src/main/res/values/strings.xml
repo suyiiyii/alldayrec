@@ -61,4 +61,19 @@
     <string name="card_error">Card error</string>
     <string name="card_blank">Card not formatted</string>
     <string name="card_foreign">Card not readable: sort it out on a computer</string>
+    <!-- the conversation and the buttons on the notification and the lock screen (SU-776): neutral words, others may see the screen -->
+    <string name="talk_going">In a conversation</string>
+    <string name="talk_people">%1$d people</string>
+    <string name="talk_said">%1$d min of speech</string>
+    <string name="talk_done">Notes ready</string>
+    <string name="talk_todos">%1$d to-dos</string>
+    <string name="talk_summarizing">Conversation over · notes on the way</string>
+    <string name="notice_paused_title">Recording paused · %1$d min left</string>
+    <string name="notice_battery_low">Recorder battery low %1$s%%</string>
+    <string name="notice_marked">Marked %1$s</string>
+    <string name="action_pause">Pause 5 min</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_mark">Mark this moment</string>
+    <string name="chip_recording">Recording</string>
+    <string name="chip_paused">Paused</string>
 </resources>

@@ -47,7 +47,8 @@ object Bean {
 
     /** The commands a bean is sent: its info (01/01), its clock (01/A6), the key exchange (2E/01), its files (1A/0E),
      *  a file's audio (1A/07); a delete (1A/10, DELETE) only of a file the server has whole (delete()); and the start of
-     *  a recording (18/82 01, START: start()), never its stop (00) or pause (02); its Wi-Fi hotspot on (1A/05) and off
+     *  a recording (18/82 01, START: start()), its pause (02) only when the person asks for one (BeanSync.pause(), SU-776),
+     *  never its stop (00); its Wi-Fi hotspot on (1A/05) and off
      *  (1A/02, HOTSPOT) only while the fast transfer asks for them (BeanSync.hotspot). Nothing that binds or unbinds
      *  (0B/xx), resets, updates firmware (FF/xx, and never the OTA service) or reads device logs. */
     val SENDS = setOf(0x0101, 0x01A6, 0x2E01, 0x1A0E, 0x1A07)
@@ -96,12 +97,14 @@ object Bean {
      *  right before the write (BeanSync.send, BeanLink.write). `wifi`: over the hotspot's WebSocket, where Feishu's SDK
      *  also sends a file's 1A/0A answered (01) and ends a 1A/07 with 0x1B, no sum (wifiTransfer, wifiDone): those two
      *  there only, never over BLE. */
-    fun allowed(f: ByteArray, confirmed: Set<Long> = emptySet(), hotspot: Boolean = false, wifi: Boolean = false, stop: Boolean = false): Boolean {
+    fun allowed(f: ByteArray, confirmed: Set<Long> = emptySet(), hotspot: Boolean = false, wifi: Boolean = false, stop: Boolean = false,
+                pause: Boolean = false): Boolean {
         if (f.size < 10 || f[0] != 0x08.toByte() || f[1] != 0xEE.toByte()) return false
         val c = (f[5].toInt() and 255) shl 8 or (f[6].toInt() and 255)
         val ok = c in SENDS || hotspot && c in HOTSPOT || c == DELETE && f.size == 14 && u32(f, 9) in confirmed ||
             c == START && f.size == 11 && f[9] == 1.toByte() || wifi && c == 0x1A0A && f.size == 11 && f[9] == 1.toByte() ||
-            stop && c == START && f.size == 11 && f[9] == 0.toByte()  // the debug interface's stop (BeanSync.debug(), SU-710)
+            stop && c == START && f.size == 11 && f[9] == 0.toByte() ||  // the debug interface's stop (BeanSync.debug(), SU-710)
+            pause && c == START && f.size == 11 && f[9] == 2.toByte()  // the person's 暂停 (BeanSync.pause(), SU-776)
         val tail = f.last() == sum(f, 0, f.size - 1) || wifi && c == 0x1A07 && f.size == 18 && f[17] == 0x1B.toByte()
         return ok && u16(f, 7) == f.size && tail
     }
@@ -142,6 +145,8 @@ object Bean {
     fun start() = build(0x18, 0x82, byteArrayOf(1))
     /** Stops recording (18/82 00): only an agent's ask through the debug interface (BeanSync.debug()), never the sync's own. */
     fun stop() = build(0x18, 0x82, byteArrayOf(0))
+    /** Pauses recording (18/82 02), as the button does: only the person's 暂停 (BeanSync.pause()); start() goes on. */
+    fun pause() = build(0x18, 0x82, byteArrayOf(2))
 
     /** Frames out of notifications: one may span several, junk before one is skipped, as is a frame whose sum is off. */
     class Reader {
@@ -491,6 +496,11 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         fun heat(): Map<String, Any?> = emptyMap()
         /** The fast transfer was asked for (once: reading it clears it). */
         fun wifiAsked(): Boolean = false
+        /** The person's 暂停 (seconds; 0: go on now), once: reading it clears it (BeanSync.pause()). */
+        fun pauseAsked(): Int? = null
+        /** prefs pause:<tag>: when the person's pause ends (0: none), across a kill. */
+        fun pauseKeep(until: Long) {}
+        fun pauseKept(): Long = 0L
         /** prefs wifiOpen:<tag>, a hotspot asked for (the next session sends 1A/02), and wifiAt:<tag>, when the fast
          *  transfer under way began (0: none): across the app being killed; unbinding forgets the second. */
         fun wifiKeep(open: Boolean, fastAt: Long) {}
@@ -620,6 +630,14 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     /** The debug interface's stop on its way: 18/82 00 may go (Bean.allowed). */
     @Volatile var stopping = false
         private set
+    /** The person's pause on its way: 18/82 02 may go (Bean.allowed). */
+    @Volatile var pausing = false
+        private set
+    /** When the person's pause ends (wall ms; 0: none): the session sends the start then (pause()). Kept by the Io
+     *  (pauseKeep) across a kill: the bean keeps no time and would stay paused. */
+    @Volatile var pausedUntil = io.pauseKept()
+        private set
+    private var pauseTryAt = 0L  // a start at the pause's end that failed: not tried again before
     /** The debug interface's read over Wi-Fi (debug()): wifi() reads it alone, then ends; begun once its 1A/07 went */
     private class DebugRead(val file: Long, val from: Long, val to: Long, val keep: Boolean)
     private var debugRead: DebugRead? = null
@@ -750,7 +768,9 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     fun session(since: Long, steps: String) {
         this.since = bind ?: since
         timeline.connected(io.monotonicNow())
-        reader = Bean.Reader(); inbox.clear(); xfer = null; needList = true; askedAt = io.now(); liveFile = 0; paused = false
+        reader = Bean.Reader(); inbox.clear(); xfer = null; needList = true; askedAt = io.now(); liveFile = 0
+        // the person's pause still on (pause()): paused as the bean's own would be, its guards with it (after a kill from now)
+        if (pausedUntil > io.now()) { if (!paused) pausedAt = io.now(); paused = true } else paused = false
         waiting = null
         val t = StringBuilder(steps)
         fun <T> step(code: String, what: String, block: () -> T): T {
@@ -804,6 +824,8 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         while (true) {
             snap()
             BeanDebug.peek()?.let { debug(it) }
+            io.pauseAsked()?.let(::pause)
+            if (pausedUntil in 1..io.now() && io.now() >= pauseTryAt) pause(0)  // its time is up
             if (io.wifiAsked()) {  // a transfer cannot be stopped but by the link going: Wi-Fi first in the next session
                 wifiReopens = 0; wifiGot = 0; wifiTook = 0
                 if (recording) wifiRecording() else {
@@ -902,7 +924,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
 
     /** The owner, 10-26: a bean connected records. Its answer only echoes the command (01 9c, 10-25); it has started
      *  once its new file comes (1A/06, 850 ms on, 10-25) or its button's state says so (take()). Not asked again in the
-     *  connection; never stopped or paused by the app. */
+     *  connection; never stopped by the app, paused only when the person asks (pause()). */
     /** auto false: an agent's ask (debug()), whatever BeanDebug.autoStart says. */
     private fun start(auto: Boolean = true) {
         if (auto && !BeanDebug.autoStart) return io.log("bean_start", "调试接口关了自动开始录音：这次不开始", fields = mapOf("auto_start" to false))
@@ -915,6 +937,33 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         } catch (e: IOException) { throw e } catch (e: InterruptedException) { throw e } catch (e: Exception) { e.message }
         io.log("bean_start", "自动开始录音没成功（$why），这次连接不再试", "warn")
     }
+
+    /** 暂停 from the notification or the lock screen (SU-776): the bean's own pause (18/82 02) for `s` seconds, then its
+     *  start (18/82 01) from the session that sees the time pass (loop()); `s` 0: the start now. Only a recording bean
+     *  pauses. The bean keeps no time: a connection after a kill starts it as ever (startDone); a failed start at the end
+     *  is tried again every 10 s (more recorded rather than less). Its 18/82 state answer clears the time (take()). */
+    private fun pause(s: Int) {
+        try {
+            if (s > 0) {
+                if (!recording) return io.log("pause", "豆子没在录音，不暂停", "warn")
+                pausing = true
+                try { ask(Bean.pause(), Bean.START, 3000) } finally { pausing = false }
+                keepPause(io.now() + s * 1000L)
+                io.log("pause", "暂停录音 ${if (s % 60 == 0) "${s / 60} 分钟" else "$s 秒"}", fields = mapOf("s" to s))
+            } else if (pausedUntil > 0 || paused) {
+                val due = pausedUntil in 1..io.now()
+                ask(Bean.start(), Bean.START, 3000)
+                keepPause(0)
+                io.log("resume", if (due) "暂停到时，恢复录音" else "恢复录音")
+            }
+        } catch (e: IOException) { throw e } catch (e: InterruptedException) { throw e } catch (e: Again) { throw e }
+        catch (e: Exception) {
+            pauseTryAt = io.now() + 10_000
+            io.log("pause", "${if (s > 0) "暂停" else "恢复录音"}没成（${e.message}）", "warn")
+        }
+    }
+
+    private fun keepPause(until: Long) { if (pausedUntil != until) { pausedUntil = until; io.pauseKeep(until) } }
 
     /** An ask of the debug interface (BeanDebug, SU-710), as on iOS (Bean.swift): taken once no transfer is under way (one
      *  under way stops first: the link goes, the next session takes the ask). read: a file from a unit (to `to`, -1 its
@@ -1655,6 +1704,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                 0 -> {
                     if (paused) x?.let { it.seen += io.now() - maxOf(pausedAt, it.seen) }  // stopped from a pause: the pause is no silence of the read's 30 s
                     liveFile = 0; paused = false; recording = false; startDone = true; io.log("bean_stop", "豆子停止录音")
+                    keepPause(0)  // stopped from the button: nothing to start at the pause's end
                     needList = true  // the file just closed: a catch-up now, though no read is on (a refused live read's wait)
                     // 11-23: a live read still behind (realtime=0 from unit 0, 3.6 h) went on after the stop unseen: no
                     // syncTotal, no log, no stall guard. The file is closed now: the rest as its catch-up on a new connection.
@@ -1667,6 +1717,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                     if (!recording) needList = true
                     if (paused) { liveSeen = io.now(); files[listing.open]?.let { it.pausedMs += io.now() - pausedAt } }
                     paused = false; recording = true; io.log("bean_record", "豆子开始录音")
+                    keepPause(0)  // going on (the pause's end, or the button)
                 }
                 2 -> { if (!paused) pausedAt = io.now(); paused = true; startDone = true; io.log("bean_pause", "豆子暂停录音") }
             }
@@ -1999,7 +2050,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     class Again(why: String, val naturalRollover: Boolean = false) : Exception(why)
 
     private fun send(frame: ByteArray) {
-        check(Bean.allowed(frame, deletable, hotspot, overWifi, stopping)) { "not sent: ${Bean.hex(frame)}" }  // the last check before the radio
+        check(Bean.allowed(frame, deletable, hotspot, overWifi, stopping, pausing)) { "not sent: ${Bean.hex(frame)}" }  // the last check before the radio
         io.trace("tx", mapOf("hex" to Bean.hex(frame)))
         io.send(frame)
     }

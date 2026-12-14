@@ -275,9 +275,14 @@ class MainActivity : FlutterActivity() {
                         fields = mapOf("vpn" to vpn, "recording" to recording))
                     result.success(if (recording) "recording" else if (vpn) "vpn" else "ok")
                 }
-                "pause" -> {  // the connected recorder keeps nothing for s seconds (0: records again)
-                    try { RecorderService.link!!.pause(call.argument<Int>("s")!!); result.success(null) }
+                "pause" -> {  // the connected recorder (an LR board or a bean) keeps nothing for s seconds (0: records again)
+                    try { if (RecorderService.pause(call.argument<Int>("s")!!)) result.success(null) else result.error("notConnected", null, null) }
                     catch (e: Exception) { result.error("notConnected", null, null) }
+                }
+                "glance" -> {  // 设置 › 锁屏显示对话内容 (SU-776): the conversation on the lock screen too; uploads ask for its topic
+                    RecorderService.glance = call.argument<Boolean>("on")!!
+                    getSharedPreferences("recorder", MODE_PRIVATE).edit().putBoolean("glance", RecorderService.glance).apply()
+                    result.success(null)
                 }
                 "dfu" -> {  // a package from the server for `model`: only onto a recorder that said it is that model
                     val p = getSharedPreferences("recorder", MODE_PRIVATE)
