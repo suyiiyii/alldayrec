@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { i18n } from "./src/i18n.ts";
 import type { Row } from "./src/lib/api.ts";
-import { fileName, hasWords, toSrt, toTxt, type Conv } from "./src/lib/export.ts";
+import { audioUrl, audioWay, fileName, hasWords, toSrt, toTxt, type Conv } from "./src/lib/export.ts";
 
 const row = (start: string, end: string, speaker: string, text: string, more: Partial<Row> = {}): Row => ({
   id: start,
@@ -123,3 +123,12 @@ assert.ok(toSrt(two).includes("\n[Device 2] Me: 早\n"));
 assert.ok(toTxt(two).includes("\n[Device 2]\n"));
 i18n.global.locale.value = "zh";
 console.log("export ok");
+
+// 导出音频: the server's file, named as the text's; a browser downloads it, the iOS app over https shares it from the
+// page, any other app shares it itself
+assert.equal(fileName(conv, "m4a"), "AllDayRec-2026-12-01-1405.m4a");
+assert.equal(audioUrl("c 1/2", "wav"), "/api/conversation/c%201%2F2/audio?fmt=wav");
+assert.deepEqual(
+  [audioWay(null, false), audioWay(null, true), audioWay("ios", true), audioWay("ios", false), audioWay("android", true)],
+  ["download", "download", "share", "app", "app"],
+);

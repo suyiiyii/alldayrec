@@ -34,6 +34,8 @@ type Native = "add-recorder" | "record";
 const channel = () => (globalThis as { AllDayRec?: { postMessage(m: string): void } }).AllDayRec;
 export const hasNative = () => !!channel();
 export const openNative = (page: Native) => channel()?.postMessage(page);
+// 导出音频 where the page cannot share a file (export.ts audioWay): the app downloads it and opens the share sheet
+export const shareAudio = (id: string, fmt: string) => channel()?.postMessage(`share-audio:${id}:${fmt}`);
 
 // What a new user does next, from what the server has seen; null once they have a conversation (or one goes on).
 // connect: no device has sent audio, in a browser: install the app, scan the QR on 连接手机 (/connect).

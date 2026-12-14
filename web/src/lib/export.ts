@@ -77,8 +77,9 @@ export function toSrt(c: Conv) {
     .join("\n");
 }
 
-// AllDayRec-2026-12-01-1405.txt: the date and time it started, no title or names (they go wherever the file is sent)
-export const fileName = (c: Pick<Conv, "start">, ext: "txt" | "srt") =>
+// AllDayRec-2026-12-01-1405.txt: the date and time it started, no title or names (they go wherever the file is sent);
+// the server names the audio so too (routes_audio.py conversation_audio)
+export const fileName = (c: Pick<Conv, "start">, ext: "txt" | "srt" | AudioFmt) =>
   `AllDayRec-${c.start.slice(0, 10)}-${c.start.slice(11, 13)}${c.start.slice(14, 16)}.${ext}`;
 
 // 复制全文, inside the tap
@@ -99,10 +100,7 @@ export async function copyAll(text: string) {
 export async function save(name: string, text: string) {
   if (!inApp) {
     const url = URL.createObjectURL(new Blob([text], { type: "application/octet-stream" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = name;
-    a.click();
+    download(url, name);
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
     return;
   }
@@ -121,3 +119,20 @@ export async function save(name: string, text: string) {
     toast(t("export.copyFailed"));
   }
 }
+
+export function download(url: string, name: string) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+}
+
+// 导出音频 (the ⋯ menu): the conversation's recording as a file the server makes (routes_audio.py), m4a or wav, at
+// most 3 hours. A browser downloads it (the token's cookie goes along). The iOS app over https fetches it first, then a
+// second tap shares it (navigator.share needs a tap, and a fetch of megabytes outlives the first). Elsewhere in the app
+// (Android's WebView has no share, iOS's none over http) the app downloads and shares it itself (app.ts shareAudio)
+export type AudioFmt = "m4a" | "wav";
+export const AUDIO_MAX_MS = 3 * 3600_000; // the server's EXPORT_MAX_S
+export const audioUrl = (id: string, fmt: AudioFmt) => `/api/conversation/${encodeURIComponent(id)}/audio?fmt=${fmt}`;
+export const audioWay = (app: "android" | "ios" | null, https: boolean) =>
+  !app ? "download" : app === "ios" && https ? "share" : "app";

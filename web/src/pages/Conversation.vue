@@ -53,7 +53,20 @@ import {
 } from "../lib/api";
 import { player, track, trackClose, trackOpen, trackSeek } from "../lib/audio";
 import { dayLabel } from "../lib/calendar";
-import { copyAll, fileName, hasWords, save, toSrt, toTxt } from "../lib/export";
+import { hasNative, inApp, shareAudio } from "../lib/app";
+import {
+  AUDIO_MAX_MS,
+  audioUrl,
+  audioWay,
+  copyAll,
+  download,
+  fileName,
+  hasWords,
+  save,
+  toSrt,
+  toTxt,
+  type AudioFmt,
+} from "../lib/export";
 import { useDismiss } from "../lib/dismiss";
 import { useSocket } from "../lib/socket";
 import { useMutation } from "../lib/mutation";
@@ -243,7 +256,7 @@ const sugCount = computed(() =>
 
 // the ⋯ menu and the panel it opened
 const menu = ref(false),
-  panel = ref<"" | "sug" | "note" | "export">("");
+  panel = ref<"" | "sug" | "note" | "export" | "audio">("");
 useDismiss(menu, useTemplateRef("more"));
 function open(p: typeof panel.value) {
   menu.value = false;
@@ -251,6 +264,36 @@ function open(p: typeof panel.value) {
 }
 
 const speaker = useTemplateRef("speaker"); // a speaker's sheet (SpeakerSheet)
+
+// 导出音频 (lib/export.ts audioWay): in the iOS app over https the file is fetched first (audio.file), then shared
+const audio = ref<{ fmt: AudioFmt; file?: File } | null>(null);
+async function exportAudio(fmt: AudioFmt) {
+  const x = c.value!;
+  if (import.meta.env.MODE === "demo") return toast(t("err.code.demo")); // the online demo has no recordings
+  if (Date.parse(x.end) - Date.parse(x.start) > AUDIO_MAX_MS) return toast(t("exportAudio.tooLong"));
+  const url = audioUrl(x.id, fmt),
+    way = audioWay(inApp, location.protocol === "https:");
+  if (way === "download") return download(url, fileName(x, fmt));
+  if (way === "app") return hasNative() ? shareAudio(x.id, fmt) : toast(t("exportAudio.failed"));
+  audio.value = { fmt };
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(String(r.status));
+    const file = new File([await r.blob()], fileName(x, fmt), { type: r.headers.get("content-type") ?? "" });
+    if (audio.value?.fmt === fmt && x.id === c.value?.id) audio.value = { fmt, file };
+  } catch (e) {
+    audio.value = null;
+    toast(t((e as Error).message === "413" ? "exportAudio.tooLong" : "exportAudio.failed"));
+  }
+}
+async function shareFile(file: File) {
+  try {
+    await navigator.share({ files: [file] });
+    audio.value = null;
+  } catch (e) {
+    if ((e as Error).name !== "AbortError") toast(t("exportAudio.failed"));
+  }
+}
 
 watch(
   () => props.id,
@@ -265,6 +308,7 @@ watch(
     sug.value = null;
     allMerges.value = false;
     panel.value = "";
+    audio.value = null;
     speaker.value?.close();
     void loadSug();
     await load();
@@ -368,6 +412,9 @@ function edit(label: string) {
           </button>
           <button role="menuitem" @click="open('export')">
             <Icon name="upload" :size="18" />{{ t("export.menu") }}
+          </button>
+          <button role="menuitem" @click="open('audio')">
+            <Icon name="music" :size="18" />{{ t("exportAudio.menu") }}
           </button>
           <button role="menuitem" @click="open('note')">
             <Icon name="alert-circle" :size="18" />{{ t("conv.note") }}
@@ -501,6 +548,25 @@ function edit(label: string) {
           <Icon name="captions" :size="18" />{{ t("export.srt") }}
         </button>
         <p class="muted">{{ t(hasWords(c) ? "export.hint" : "export.nothing") }}</p>
+      </section>
+
+      <section v-if="panel === 'audio'" class="card panel export">
+        <div class="phead">
+          <h3>{{ t("exportAudio.menu") }}</h3>
+          <button class="btn-ghost x" :aria-label="t('conv.close')" @click="panel = ''"><Icon name="x" /></button>
+        </div>
+        <button v-if="audio?.file" class="btn-primary" @click="shareFile(audio.file)">
+          <Icon name="upload" :size="18" />{{ t("exportAudio.ready") }}
+        </button>
+        <template v-else>
+          <button class="btn-primary" :disabled="!!audio" @click="exportAudio('m4a')">
+            <Icon name="music" :size="18" />{{ t(audio?.fmt === "m4a" ? "exportAudio.preparing" : "exportAudio.m4a") }}
+          </button>
+          <button class="btn" :disabled="!!audio" @click="exportAudio('wav')">
+            {{ t(audio?.fmt === "wav" ? "exportAudio.preparing" : "exportAudio.wav") }}
+          </button>
+        </template>
+        <p class="muted">{{ t("exportAudio.hint") }}</p>
       </section>
 
       <section v-if="panel === 'note'" class="card panel note">
