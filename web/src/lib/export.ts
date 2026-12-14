@@ -98,7 +98,15 @@ export async function copyAll(text: string) {
 // is https only, Android's WebView has none), else the text is copied, said so (an SRT's toast says it is the
 // subtitles that were copied). Cancelling the sheet does nothing
 export async function save(name: string, text: string) {
-  if (foreignWebView(navigator.userAgent, hasNative())) return toast(t("export.openInBrowser"), { ms: 6000 });
+  if (foreignWebView(navigator.userAgent, hasNative())) {
+    // another app's WebView saves nothing: keep the copy, and say where a file can be had
+    try {
+      await copyText(text);
+      return toast(t("export.copiedOpenInBrowser"), { ms: 6000 });
+    } catch {
+      return toast(t("export.openInBrowser"), { ms: 6000 });
+    }
+  }
   if (!inApp) {
     const url = URL.createObjectURL(new Blob([text], { type: "application/octet-stream" }));
     download(url, name);

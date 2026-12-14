@@ -274,13 +274,16 @@ async function exportAudio(fmt: AudioFmt) {
   if (import.meta.env.MODE === "demo") return toast(t("err.code.demo")); // the online demo has no recordings
   if (Date.parse(x.end) - Date.parse(x.start) > AUDIO_MAX_MS) return toast(t("exportAudio.tooLong"));
   const url = audioUrl(x.id, fmt);
-  if (audioTo === "download") return download(url, fileName(x, fmt));
+  if (audioTo === "download") {
+    toast(t("exportAudio.downloading"), { ms: 6000 }); // the m4a is encoded whole before the first byte: nothing shows meanwhile
+    return download(url, fileName(x, fmt));
+  }
   if (audioTo === "app") return shareAudio(x.id, fmt);
   if (audioTo === "browser") return toast(t("export.openInBrowser"), { ms: 6000 });
   if (audioTo === "update") return toast(t("exportAudio.update"), { ms: 6000 });
   audio.value = { fmt };
   try {
-    const r = await fetch(url, { signal: AbortSignal.timeout(AUDIO_TIMEOUT_MS) });
+    const r = await fetch(url, { signal: AbortSignal.timeout?.(AUDIO_TIMEOUT_MS) });
     if (!r.ok) throw new Error(String(r.status));
     const file = new File([await r.blob()], fileName(x, fmt), { type: r.headers.get("content-type") ?? "" });
     if (audio.value?.fmt === fmt && x.id === c.value?.id) audio.value = { fmt, file };
