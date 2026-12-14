@@ -1464,4 +1464,15 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get debugTurnOn => '打开';
+
+  @override
+  String audioPreparing(Object mb) {
+    return '正在准备音频… $mb MB';
+  }
+
+  @override
+  String get audioTooLong => '对话太长，超过 3 小时的不能导出音频';
+
+  @override
+  String get audioFailed => '没能导出音频，稍后再试';
 }

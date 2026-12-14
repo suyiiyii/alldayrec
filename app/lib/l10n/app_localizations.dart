@@ -2557,6 +2557,24 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'打开'**
   String get debugTurnOn;
+
+  /// No description provided for @audioPreparing.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在准备音频… {mb} MB'**
+  String audioPreparing(Object mb);
+
+  /// No description provided for @audioTooLong.
+  ///
+  /// In zh, this message translates to:
+  /// **'对话太长，超过 3 小时的不能导出音频'**
+  String get audioTooLong;
+
+  /// No description provided for @audioFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'没能导出音频，稍后再试'**
+  String get audioFailed;
 }
 
 class _AppLocalizationsDelegate

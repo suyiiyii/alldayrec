@@ -59,6 +59,11 @@
         <service android:name=".RecorderService" android:foregroundServiceType="microphone|dataSync|connectedDevice" android:exported="false" />
         <receiver android:name=".BeanScanReceiver" android:exported="false" />
         <service android:name=".DfuService" android:foregroundServiceType="connectedDevice" android:exported="false" />
+        <!-- 导出音频: a downloaded conversation's audio (cache/share) handed to the share sheet's apps (MainActivity "share") -->
+        <provider android:name=".ShareProvider" android:authorities="${applicationId}.share" android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/share_paths" />
+        </provider>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and
