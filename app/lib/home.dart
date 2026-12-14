@@ -1,9 +1,11 @@
 // Application navigation and shared recording lifecycle; pages receive the live settings/status.
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
@@ -367,6 +369,52 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     } else if (page == 'record') {
       if (!ble && !running) await _start();
       if (mounted) _statusSheet();
+    } else if (page.startsWith('share-audio:')) {  // share-audio:<conversation id>:<m4a|wav>
+      final i = page.lastIndexOf(':');
+      await _shareAudio(page.substring('share-audio:'.length, i), page.substring(i + 1));
+    }
+  }
+
+  bool _sharing = false;  // one 导出音频 at a time: each starts by clearing the last one's file
+
+  /// 导出音频 from a page that cannot share a file itself (web lib/export.ts audioWay: Android, iOS over http): the
+  /// conversation's audio from the server with the app's token, into the cache under the server's name for it, then the
+  /// system share sheet. A snack bar says it is coming (the MB so far) and when it failed. The file goes once the sheet
+  /// is closed on iOS; Android's answers at once, while the app shared to may still be reading it: there at the next one.
+  Future<void> _shareAudio(String id, String fmt) async {
+    if (_sharing || !mounted || (fmt != 'm4a' && fmt != 'wav')) return;
+    _sharing = true;
+    final l = AppLocalizations.of(context), bar = ScaffoldMessenger.of(context), got = ValueNotifier(0);
+    bar.showSnackBar(SnackBar(behavior: SnackBarBehavior.floating, duration: const Duration(hours: 1), content: ValueListenableBuilder<int>(
+        valueListenable: got, builder: (_, n, _) => Text(l.audioPreparing((n / 1e6).toStringAsFixed(1))))));
+    final client = http.Client();
+    try {
+      final dir = Directory('${await Recorder.cacheDir()}/share');
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+      dir.createSync(recursive: true);
+      final r = await client.send(http.Request('GET', Uri.parse('${settings!.server}/api/conversation/${Uri.encodeComponent(id)}/audio?fmt=$fmt'))
+        ..headers['Authorization'] = 'Bearer ${settings!.token}');
+      if (r.statusCode != 200) throw HttpException('${r.statusCode}');
+      final name = RegExp(r'filename="([\w.-]+)"').firstMatch(r.headers['content-disposition'] ?? '')?.group(1) ?? 'AllDayRec.$fmt';
+      final file = File('${dir.path}/$name'), sink = file.openWrite();
+      try {
+        await for (final x in r.stream) {
+          sink.add(x);
+          got.value += x.length;
+        }
+      } finally {
+        await sink.close();
+      }
+      bar.hideCurrentSnackBar();
+      await Recorder.share(file.path, fmt == 'wav' ? 'audio/wav' : 'audio/mp4');
+      if (Platform.isIOS) dir.deleteSync(recursive: true);
+    } catch (e) {
+      bar.hideCurrentSnackBar();
+      bar.showSnackBar(SnackBar(behavior: SnackBarBehavior.floating,
+          content: Text(e is HttpException && e.message == '413' ? l.audioTooLong : l.audioFailed)));
+    } finally {
+      client.close();
+      _sharing = false;
     }
   }
 
