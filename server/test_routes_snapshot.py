@@ -115,6 +115,7 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("GET", "/api/voiceprint/compare", "voiceprint_compare"),
     ("GET", "/api/voiceprint/nearest", "voiceprint_nearest"),
     ("GET", "/api/audio", "audio_wav"),
+    ("GET", "/api/conversation/{conv_id}/audio", "conversation_audio"),
     ("GET", "/api/listen", "listen"),
     ("GET", "/api/device-gain", "device_gain"),
     ("GET", "/api/stars", "stars"),

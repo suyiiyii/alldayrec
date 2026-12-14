@@ -1,16 +1,23 @@
-"""The recordings: a stretch of a device's audio as WAV, and listening in on a device."""
+"""The recordings: a stretch of a device's audio as WAV, a conversation's as a file, and listening in on a device."""
 import datetime as dt
+import io
 import logging
+import struct
+import subprocess
+import wave
 
 import anyio.to_thread
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
+from fastapi.responses import StreamingResponse
 
 from alldayrec import audio
 from alldayrec import gain
 from alldayrec import store
 from alldayrec import threads
 from alldayrec.core import NO_CACHE
+from alldayrec.core import conversation_rows
+from alldayrec.core import find_conversation
 
 router = APIRouter()
 log = logging.getLogger("live")
@@ -24,6 +31,91 @@ async def audio_wav(start: str, end: str, device: str | None = None):
     placed = {}
     wav = await cut(start, end, "wav", device, placed)
     return Response(wav, media_type="audio/wav", headers={"X-Gain-Db": f"{audio.play_db(device, placed['first_ms']):g}"} if device else None)
+
+
+EXPORT_MAX_S = 3 * 3600  # 导出音频: a longer conversation is refused (its m4a about 65 MB, its WAV 345 MB)
+WINDOW_MS = 110_000  # one audio.cut() at a time, as the conversation player's windows (web lib/track.ts)
+# AAC in fragmented MP4 (the M4A brand): its moov comes first and empty, each 10 s of audio a fragment after it, the
+# index of them (mfra) last, so it is sent while ffmpeg encodes. Plays in browsers, iOS (AVFoundation) and Android's
+# MediaPlayer; an ADTS .aac would too, but is no .m4a to iOS 文件 or WeChat
+M4A = ["ffmpeg", "-nostdin", "-v", "error", "-f", "s16le", "-ar", str(audio.SR), "-ac", "1", "-i", "pipe:0", "-c:a", "aac",
+       "-b:a", "48k", "-movflags", "+empty_moov+default_base_moof", "-frag_duration", "10000000", "-f", "ipod", "pipe:1"]
+
+
+@router.get("/api/conversation/{conv_id}/audio")
+async def conversation_audio(conv_id: str, fmt: str = "m4a"):
+    """导出音频: a conversation's [start, end] of its device's audio as the conversation player plays it (its gain;
+    a conversation without a device: its first row's device, as the page's player), silence where none was kept, as a
+    file: m4a (AAC mono 48 kbps) or wav (16 kHz mono 16 bit). Cut WINDOW_MS at a time and sent as it is encoded: memory
+    does not grow with its length. AllDayRec-<date>-<HHMM>.<fmt>, as 导出原文's names (web lib/export.ts fileName)."""
+    if fmt not in ("m4a", "wav"):
+        raise HTTPException(400, "fmt: m4a or wav")
+    c = find_conversation(conv_id)
+    if not c:
+        raise HTTPException(404, "no such conversation")
+    a_ms, b_ms = (round(dt.datetime.fromisoformat(c[k]).timestamp() * 1000) for k in ("start", "end"))
+    if b_ms - a_ms > EXPORT_MAX_S * 1000:
+        raise HTTPException(413, "Conversation too long to export: over 3 hours")
+    device = c.get("device") or next((r["source"] for r in conversation_rows(c) if r.get("source")), None)
+
+    async def pcm():
+        for t in range(a_ms, b_ms, WINDOW_MS):
+            yield await anyio.to_thread.run_sync(window, t, min(WINDOW_MS, b_ms - t), device, limiter=threads.MEDIA)
+    n = (b_ms - a_ms) * audio.SR // 1000
+    name = f"AllDayRec-{c['start'][:10]}-{c['start'][11:13]}{c['start'][14:16]}.{fmt}"
+    head = {"Content-Disposition": f'attachment; filename="{name}"', **NO_CACHE}
+    if fmt == "wav":
+        return StreamingResponse(wav_file(n, pcm()), media_type="audio/wav", headers={**head, "Content-Length": str(44 + 2 * n)})
+    return Encoded(pcm(), head)
+
+
+def window(at_ms: int, ms: int, device: str | None) -> bytes:
+    """ms of the audio from at_ms as /api/audio plays it (its WAV without the 0.2 s it adds before), s16le; silence
+    where there is none."""
+    a = dt.datetime.fromtimestamp((at_ms + 200) / 1000)
+    n = ms * audio.SR // 1000
+    w = audio.cut(a, a + dt.timedelta(milliseconds=ms), "wav", device)
+    return bytes(2 * n) if w is None else wave.open(io.BytesIO(w)).readframes(n)
+
+
+async def wav_file(n: int, pcm):
+    """n samples of pcm behind a WAV header that says so."""
+    yield b"RIFF" + struct.pack("<I", 36 + 2 * n) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, audio.SR, 2 * audio.SR, 2, 16) + \
+        b"data" + struct.pack("<I", 2 * n)
+    async for x in pcm:
+        yield x
+
+
+class Encoded(StreamingResponse):
+    """M4A of pcm (s16le windows, an async iterator) sent as ffmpeg encodes it: one task feeds it the windows while
+    this one sends what it puts out (a window's AAC is more than a pipe holds: fed alone, ffmpeg would stop reading).
+    A slow client holds up ffmpeg, and it the next window's cut: what is held is a window, whatever the length."""
+
+    def __init__(self, pcm, headers: dict):
+        super().__init__((), media_type="audio/mp4", headers=headers)
+        self.pcm = pcm
+
+    async def stream_response(self, send):
+        p = await anyio.open_process(M4A, stderr=subprocess.DEVNULL)
+        try:
+            await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+
+            async def feed():
+                async with p.stdin:
+                    async for x in self.pcm:
+                        await p.stdin.send(x)
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(feed)
+                async for x in p.stdout:
+                    await send({"type": "http.response.body", "body": x, "more_body": True})
+            if await p.wait():
+                raise RuntimeError(f"m4a encoder exited with {p.returncode}")
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+        finally:  # the client gone, a window failing: the encoder stops with it
+            with anyio.CancelScope(shield=True):
+                if p.returncode is None:
+                    p.kill()
+                await p.aclose()
 
 
 @router.get("/api/listen")
