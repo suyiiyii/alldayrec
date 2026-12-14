@@ -341,6 +341,64 @@ class BeanTest {
         assertEquals(0, bean.starts)
     }
 
+    /** 暂停 5 分钟 from the notification or the lock screen (SU-776): the bean's own pause (18/82 02, only then), the end
+     *  kept across a kill, and the start (18/82 01) from the session that sees it pass; not paused when not recording,
+     *  nothing started at the end once the button stopped it. */
+    @Test fun personPausesTheBean() {
+        val dir = tmp.newFolder()
+        val t0 = 1_793_000_000_000L
+        val id = t0 / 1000
+        fun made(type: Int, id: Int, vararg p: Byte) = byteArrayOf(0x08, 0xEE.toByte(), 0, 0, 0, type.toByte(), id.toByte(), (10 + p.size).toByte(), 0)
+            .plus(p).let { it + it.sum().toByte() }
+        assertFalse(Bean.allowed(Bean.pause())); assertTrue(Bean.allowed(Bean.pause(), pause = true))
+        assertArrayEquals(made(0x18, 0x82, 2), Bean.pause())
+        assertFalse("never a stop", Bean.allowed(Bean.stop(), pause = true))
+
+        val bean = FakeBean(t0)
+        bean.recording = true; bean.open = id; bean.listed[id] = 0
+        bean.onTransfer = { file, _, _ -> bean.header(file, 0xFFFFFFFFL); bean.units(file, (0L..24L).toList()) }
+        repeat(8) { bean.script += {} }
+        var sync = BeanSync("D3200-0A0B", File(dir, "state.json"), File(dir, "chunks"), bean)
+        bean.pausing = { sync.pausing }
+        bean.pauseAsk = 60
+        assertThrows(Exception::class.java) { sync.session(t0 - 1000, "") }
+        val paused = bean.sent.filter { it.contentEquals(Bean.pause()) }
+        assertEquals("one pause sent", 1, paused.size)
+        assertTrue("${bean.logs}", bean.logs.any { it == "pause" to "暂停录音 1 分钟" })
+        val until = sync.pausedUntil
+        assertTrue(until > t0 && until == bean.pauseKept)
+        assertEquals("no start of its own: the bean was recording", 0, bean.sent.count { it.contentEquals(Bean.start()) })
+
+        // the app killed meanwhile: a new sync reads the end back and starts the bean once the time is up
+        sync = BeanSync("D3200-0A0B", File(dir, "state.json"), File(dir, "chunks"), bean)
+        bean.pausing = { sync.pausing }
+        assertEquals(until, sync.pausedUntil)
+        repeat(90) { bean.script += {} }
+        assertThrows(Exception::class.java) { sync.session(t0 - 1000, "") }
+        assertTrue("${bean.logs}", bean.logs.any { it == "resume" to "暂停到时，恢复录音" })
+        assertTrue("started after the end", bean.sentAt[bean.sent.indexOfLast { it.contentEquals(Bean.start()) }] >= until)
+        assertEquals(0L, sync.pausedUntil); assertEquals(0L, bean.pauseKept)
+
+        // not recording: no pause
+        bean.recording = false; bean.open = 0; bean.listed.clear()
+        val before = bean.sent.size
+        repeat(4) { bean.script += {} }
+        bean.pauseAsk = 300
+        assertThrows(Exception::class.java) { sync.session(t0 - 1000, "") }
+        assertFalse(bean.sent.drop(before).any { it.contentEquals(Bean.pause()) })
+        assertTrue(bean.logs.any { it.first == "pause" && "没在录音" in it.second })
+
+        // the pause's answer lost (it may have paused): START 10 s on, so it never stays paused for good
+        bean.recording = true; bean.open = id; bean.listed[id] = 0; bean.pauseLost = true
+        val sent = bean.sent.size
+        repeat(30) { bean.script += {} }
+        bean.pauseAsk = 300
+        assertThrows(Exception::class.java) { sync.session(t0 - 1000, "") }
+        assertTrue("${bean.logs}", bean.logs.any { it.first == "pause" && "暂停没成" in it.second })
+        assertTrue("started again", bean.sent.drop(sent).any { it.contentEquals(Bean.start()) })
+        assertEquals(0L, sync.pausedUntil)
+    }
+
     @Test fun vanishedFilesDropOnlyServerConfirmedRanges() {
         val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
@@ -3414,6 +3472,10 @@ class FakeBean(var now: Long) : BeanSync.Io {
     var onSend: (Int) -> Unit = {}  // after the bean's answer to each command
     var hotspot: () -> Boolean = { false }  // BeanSync.hotspot: 1A/05 and 1A/02 only while it is set
     var stopping: () -> Boolean = { false }  // BeanSync.stopping: 18/82 00 only while the debug interface asks for it
+    var pausing: () -> Boolean = { false }  // BeanSync.pausing: 18/82 02 only while the person's pause goes
+    var pauseAsk: Int? = null  // the notification's 暂停 (Io.pauseAsked)
+    var pauseKept = 0L  // prefs pause:<tag> (Io.pauseKeep)
+    var pauseLost = false  // 18/82 02 gets no answer
     var battery: Byte = 7  // 80% (Bean.pct)
     var wifiAsk = false  // the device page's button (Io.wifiAsked)
     var onJoin: () -> Unit = {}
@@ -3427,6 +3489,9 @@ class FakeBean(var now: Long) : BeanSync.Io {
     var joinFails: Exception? = null  // what wifiJoin throws: the person cancelling the system's dialog, no answer
     val joins = mutableListOf<Triple<String, String, ByteArray>>()
     override fun wifiAsked() = wifiAsk.also { wifiAsk = false }
+    override fun pauseAsked() = pauseAsk.also { pauseAsk = null }
+    override fun pauseKeep(until: Long) { pauseKept = until }
+    override fun pauseKept() = pauseKept
     var kept = false to 0L  // the prefs (wifiOpen:, wifiAt:): kept across a BeanSync made anew
     override fun wifiKeep(open: Boolean, fastAt: Long) { kept = open to fastAt }
     override fun wifiKept() = kept
@@ -3449,7 +3514,7 @@ class FakeBean(var now: Long) : BeanSync.Io {
 
     override fun send(frame: ByteArray) {
         assertTrue("only the five commands, a delete of a confirmed file, the start and the hotspot while asked for reach the bean",
-            Bean.allowed(frame, confirmed(), hotspot(), onWifi, stopping()))
+            Bean.allowed(frame, confirmed(), hotspot(), onWifi, stopping(), pausing()))
         if (frame[5] == 0x1A.toByte() && frame[6] == 0x0A.toByte()) assertTrue("1A/0A answered over Wi-Fi only", onWifi)
         sent += frame; sentAt += now
         val p = frame.copyOfRange(9, frame.size - 1)
@@ -3469,7 +3534,7 @@ class FakeBean(var now: Long) : BeanSync.Io {
                 deleted += it
                 if (it in refuseDelete) push(0x1A10, ByteArray(0), status = 2) else { listed.remove(it); push(0x1A10, ByteArray(0)) }
             }
-            0x1882 -> {  // as the owner's bean (10-25): the command echoed (01 9c) whatever it does, the new file 850 ms on
+            0x1882 -> if (pauseLost && p[0] == 2.toByte()) Unit else {  // as the owner's bean (10-25): the command echoed (01 9c) whatever it does, the new file 850 ms on
                 starts++
                 push(0x1882, byteArrayOf(p[0], frame.last()))
                 if (p[0] == 0.toByte()) { recording = false; open = 0; push(0x1882, byteArrayOf(0)) }  // the debug interface's stop

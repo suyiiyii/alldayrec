@@ -202,6 +202,8 @@
   "deviceName": "Device name",
   "deviceNameHelp": "The phone's name from the system settings; a BLE recorder's audio uploads under its own name",
   "recordingSection": "Recording",
+  "lockScreenTalk": "Show conversations on the lock screen",
+  "lockScreenTalkHelp": "On: the lock screen, the Dynamic Island and the notification also show a conversation going on (people, minutes, topic) and its notes and to-dos; the topic needs the server's live summary while the phone is locked. Off: they show only the recording's state",
   "keepRecordings": "Keep recordings on the phone",
   "keepRecordingsIos": "Kept after upload in the Files app › On My iPhone › AllDayRec › recordings › date",
   "keepRecordingsAndroid": "Kept after upload in Android/data/{dir}/files/recordings/<date>/",

@@ -3,6 +3,7 @@
 // iOS has no START_STICKY: after a kill, the next launch uploads what was left and the owner restarts by hand.
 // With the BLE recorder as the source (Ble.swift) the microphone stays off: the link makes the pieces, and it comes back
 // by itself at launch, also when iOS relaunches the app in the background for the recorder.
+import ActivityKit
 import AVFoundation
 import CoreBluetooth
 import Flutter
@@ -18,6 +19,11 @@ enum Recorder {
   static var uploader: Uploader?
   static var interruptedAt: Int64?
   static var foregroundApp = true
+  static var startedAt: Int64 = 0  // this recording's start (wall ms): the lock screen's elapsed time
+  /// The device's conversation from the latest upload's answer (`talk`, SU-776), and when it came (wall ms).
+  @Shared static var talk: [String: Any]? = nil
+  @Shared static var talkAt: Int64 = 0
+  static var markedAt: Int64 = 0  // 标记这一刻, last pressed (wall ms)
   static let defaults = UserDefaults(suiteName: "recorder")!
   static let dir: URL = {
     let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("chunks")
@@ -37,6 +43,7 @@ enum Recorder {
         foregroundApp = on
         slicer?.foreground = foregroundApp
         if foregroundApp { slicer?.resume() }  // a recording the system stopped and did not give back (from the background iOS may refuse)
+        if #available(iOS 17.0, *), on { Glance.tick() }  // the lock screen's Live Activity begins only from the front
         result(nil)
       case "slices": slices(a); result(nil)
       case "status": result(status())
@@ -125,12 +132,12 @@ enum Recorder {
         DeviceLog.app(b.name, "bean_wifi_ask", "要 Wi-Fi 快传（手动）" + (vpn ? "；开着 VPN" : "") + (recording ? "；豆子在录音" : ""),
                       fields: ["vpn": vpn, "recording": recording])
         result(recording ? "recording" : vpn ? "vpn" : "ok")
-      case "pause":  // the connected recorder keeps nothing for s seconds (0: records again)
-        do {
-          guard let l = link else { throw CocoaError(.featureUnsupported) }
-          try l.pause(a["s"] as? Int ?? 0)
-          result(nil)
-        } catch { result(FlutterError(code: "notConnected", message: nil, details: nil)) }
+      case "pause":  // the connected recorder (an LR board or a bean) keeps nothing for s seconds (0: records again)
+        result(pause(a["s"] as? Int ?? 0) ? nil : FlutterError(code: "notConnected", message: nil, details: nil))
+      case "glance":  // 设置 › 锁屏显示对话内容 (SU-776): the conversation on the lock screen too; uploads ask for its topic
+        defaults.set(a["on"] as? Bool == true, forKey: "glance")
+        if #available(iOS 17.0, *) { Glance.tick() }
+        result(nil)
       case "dfu":  // a package from the server for `model`: only onto a recorder that said it is that model (DfuRun.swift)
         let zip = (a["zip"] as? FlutterStandardTypedData)?.data ?? Data(), id = defaults.string(forKey: "bleId")
         if let no = Dfu.refusal(want: a["model"] as? String, model: defaults.string(forKey: "bleModel"), id: id,
@@ -197,8 +204,22 @@ enum Recorder {
             "source": (slicer != nil ? "mic" : l != nil || b != nil ? "ble" : nil) ?? NSNull(), "link": l?.state ?? b?.state ?? NSNull(),
             "connected": l?.state["code"] as? String == "connected" || b?.connected == true, "tag": l?.tag ?? b?.name ?? NSNull(),
             "hw": l?.hw ?? b?.hw ?? NSNull(), "usbNote": l?.usbNote ?? NSNull(), "wifiNote": b?.wifiNote ?? NSNull(), "wifiStep": b?.wifiStep ?? NSNull(), "lastSync": l?.syncNote ?? NSNull(),
-            "syncDone": l?.syncDoneKb ?? b?.syncDoneKb ?? NSNull(), "syncTotal": l?.syncTotalKb ?? b?.syncTotalKb ?? NSNull(), "syncLive": l?.syncLiveKb ?? NSNull(), "sync": l?.ledger ?? b?.ledger ?? NSNull(), "pausedUntil": l?.pausedUntil ?? NSNull(),
+            "syncDone": l?.syncDoneKb ?? b?.syncDoneKb ?? NSNull(), "syncTotal": l?.syncTotalKb ?? b?.syncTotalKb ?? NSNull(), "syncLive": l?.syncLiveKb ?? NSNull(), "sync": l?.ledger ?? b?.ledger ?? NSNull(), "pausedUntil": l?.pausedUntil ?? b?.pausedUntil ?? NSNull(),
             "dfu": Dfu.state ?? NSNull(), "dfuBusy": Dfu.busy, "listen": l?.listening?.lines ?? NSNull()]
+  }
+
+  /// 暂停 the connected recorder for `s` seconds (0: go on now): an LR board, or a bean (BeanLink.pause); false: none
+  /// to pause (the microphone, nothing connected).
+  @discardableResult static func pause(_ s: Int) -> Bool {
+    if let l = link { return (try? l.pause(s)) != nil }
+    if let b = bean, b.connected { b.pause(s); return true }  // not connected: the ask would wait for its next session
+    return false
+  }
+
+  /// 标记这一刻 (the lock screen's button): a mark in the device log at this moment, as a bean's double tap is.
+  static func mark() {
+    markedAt = now()
+    DeviceLog.app(DeviceLog.mine(), "mark", "手机上标记", fields: ["from": "live_activity"], at: markedAt)
   }
 
   /// A firmware update ended (DfuRun.swift): the BLE link back at once, set up as the last start left it. The home
@@ -237,6 +258,7 @@ enum Recorder {
       Awake.hold("mic", true)  // the page is meant to be watched
     }
     interruptedAt = nil
+    startedAt = now()
     defaults.set(true, forKey: "active")
     defaults.removeObject(forKey: "endAt")  // a new recording carries on: no end for the last stop
     defaults.removeObject(forKey: "endDevice")
@@ -341,7 +363,9 @@ enum Recorder {
         try? fm.moveItem(at: f, to: dir.appendingPathComponent(f.lastPathComponent.replacingOccurrences(of: ".part.", with: ".")))
       }
     }
+    if #available(iOS 17.0, *) { Glance.run() }
     if defaults.bool(forKey: "active") && defaults.string(forKey: "source") == "ble" {
+      startedAt = now()
       startLink()
       upload()
       return
@@ -707,11 +731,16 @@ final class Uploader: Thread {
     do {
       var got: Data?
       let code = try post("\(server)/api/chunks?device=\(enc(p.device ?? device))&start=\(p.start)" + (p.n.map { "&n=\($0)" } ?? "") + hold
-                          + (p.gainDb.map { String(format: "&capture_gain_db=%g", $0) } ?? ""),
+                          + (p.gainDb.map { String(format: "&capture_gain_db=%g", $0) } ?? "")
+                          + (Recorder.defaults.bool(forKey: "glance") ? "&glance=1" : ""),
                           try b.reduce(Data()) { $0 + (try Data(contentsOf: $1)) }, f.pathExtension == "ogg" ? "audio/ogg" : "audio/aac",
                           reply: { got = $0 })
       let answer = UploadAnswer.of(code, got)
-      if answer == .ok, let got { Uploader.slices(got) }
+      if answer == .ok, let got {
+        Uploader.slices(got)
+        Recorder.talk = (try? JSONSerialization.jsonObject(with: got) as? [String: Any])?["talk"] as? [String: Any]
+        Recorder.talkAt = Recorder.now()
+      }
       switch answer {
       case .ok:
         b.forEach(keep); sent += b.count; note = nil
@@ -915,4 +944,79 @@ final class Metrics: NSObject, MXMetricManagerSubscriber {
   }
 
   static func ms(_ d: Date) -> Int64 { Int64(d.timeIntervalSince1970 * 1000) }
+}
+
+/// The recording on the lock screen and in the Dynamic Island (SU-776, LiveActivity/): a Live Activity begun while the
+/// app is in front (iOS starts none from the background), kept to the status every 2 s while the app runs (an update
+/// only when what it shows changed; the times count by themselves), ended with the recording. iOS ends one after 8 h,
+/// or the person swipes it away: a new one the next time the app is in front with a recording. The conversation only
+/// with 设置 › 锁屏显示对话内容 on (off by default).
+@available(iOS 17.0, *)
+enum Glance {
+  static let talkMs: Int64 = 180_000  // an answer older than this (no uploads: offline, stopped) is not shown
+  private static var timer: DispatchSourceTimer?
+  private static var shown: RecordingAttributes.ContentState?
+  private static var shownAt = Date.distantPast
+  private static var refusedSaid = false
+
+  static func run() {  // at launch, on main
+    guard timer == nil else { return }
+    RecordingActions.pause = { s in Recorder.pause(s); tick() }
+    RecordingActions.mark = { Recorder.mark(); tick() }
+    let t = DispatchSource.makeTimerSource(queue: .main)
+    t.schedule(deadline: .now() + 1, repeating: 2)
+    t.setEventHandler(handler: tick)
+    t.resume()
+    timer = t
+  }
+
+  /// What it shows for a status() (Recorder.status), or nil: nothing recording. `glance`: the conversation too.
+  static func state(_ s: [String: Any], talk: [String: Any]?, talkAt: Int64, glance: Bool, startedAt: Int64, markedAt: Int64,
+                    now: Int64) -> RecordingAttributes.ContentState? {
+    guard s["running"] as? Bool == true else { return nil }
+    let ble = s["source"] as? String == "ble", connected = s["connected"] as? Bool == true
+    let hw = s["hw"] as? [String: Any] ?? [:]
+    let paused = (s["pausedUntil"] as? Int64 ?? 0) > now
+    let mode = !ble ? "recording" : !connected ? "away" : paused ? "paused" : hw["recording"] as? Bool == false ? "idle" : "recording"
+    func date(_ ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
+    var st = RecordingAttributes.ContentState(mode: mode)
+    st.since = startedAt > 0 ? date(startedAt) : nil
+    st.pausedUntil = paused ? date(s["pausedUntil"] as? Int64 ?? 0) : nil
+    st.battery = ble && connected ? (hw["battery"] as? NSNumber)?.intValue : nil
+    st.behindS = ((s["sync"] as? [String: Any])?["owed_s"] as? NSNumber)?.intValue ?? 0
+    st.pausable = ble && connected
+    st.markedAt = now - markedAt < 60_000 ? date(markedAt) : nil
+    if glance, let t = talk, now - talkAt <= talkMs, let state = t["state"] as? String, state == "going" || state == "done" {
+      st.talk = RecordingAttributes.Talk(going: state == "going", people: (t["people"] as? NSNumber)?.intValue ?? 0,
+                                         minutes: ((t["speech_s"] as? NSNumber)?.intValue ?? 0) / 60,
+                                         topic: (t["topic"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                                         summarized: t["summarized"] as? Bool == true, todos: (t["todos"] as? NSNumber)?.intValue ?? 0)
+    }
+    return st
+  }
+
+  static func tick() {
+    let st = state(Recorder.status(), talk: Recorder.talk, talkAt: Recorder.talkAt, glance: Recorder.defaults.bool(forKey: "glance"),
+                   startedAt: Recorder.startedAt, markedAt: Recorder.markedAt, now: Recorder.now())
+    let live = Activity<RecordingAttributes>.activities.first { $0.activityState == .active || $0.activityState == .stale }
+    guard let st else {
+      for a in Activity<RecordingAttributes>.activities { Task { await a.end(nil, dismissalPolicy: .immediate) } }
+      shown = nil
+      return
+    }
+    let content = ActivityContent(state: st, staleDate: Date().addingTimeInterval(600))  // no update in 10 min: 状态未更新
+    if let live {
+      if st != shown || shownAt.timeIntervalSinceNow < -300 {  // also now and then: an unchanged state is not a stale one
+        shown = st; shownAt = Date(); Task { await live.update(content) }
+      }
+    } else if UIApplication.shared.applicationState == .active, ActivityAuthorizationInfo().areActivitiesEnabled {  // foregroundApp lags a cold launch
+      do {
+        _ = try Activity.request(attributes: RecordingAttributes(), content: content, pushType: nil)
+        shown = st; shownAt = Date()
+      } catch where !refusedSaid {
+        refusedSaid = true  // once a launch: iOS refuses while it is off for the app, or too many are on
+        DeviceLog.app(DeviceLog.mine(), "live_activity", "锁屏实时活动没开起来：\(error)", level: "warn")
+      } catch {}
+    }
+  }
 }

@@ -250,6 +250,8 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
     val name = prefs.getString("bleName", null) ?: ""
     /** Wi-Fi fast transfer asked for (MainActivity's beanWifi, the device page): BeanSync's next pass takes it */
     @Volatile var wifiWanted = false
+    /** 暂停 asked for (pause()): BeanSync's next pass takes it. */
+    @Volatile private var pauseWanted: Int? = null
     @Volatile private var wifi: BeanWifi? = null  // while there is one, BeanSync's bytes go over it
     private val adapter = ctx.getSystemService(BluetoothManager::class.java).adapter
     @Volatile private var on = true
@@ -320,6 +322,9 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
                 "foreground" to (me.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND))
         }
         override fun wifiAsked() = wifiWanted.also { wifiWanted = false }
+        override fun pauseAsked() = pauseWanted.also { pauseWanted = null }
+        override fun pauseKeep(until: Long) = prefs.edit().apply { if (until > 0) putLong("pause:$name", until) else remove("pause:$name") }.apply()
+        override fun pauseKept() = prefs.getLong("pause:$name", 0)
         override fun wifiJoin(ssid: String, password: String, endpoint: ByteArray) {
             // the BLE link goes meanwhile (the bean drops it): its GONE waits in `notes` for the way back, which ends the session
             val w = BeanWifi(ssid, password, AndroidNet(ctx) { k, t, l, f -> log(k, t, l, f, null) }) { k, t, l, f -> log(k, t, l, f, null) }
@@ -353,6 +358,11 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
     val syncTotalKb get() = sync.syncTotalKb
     /** The sync summary (BeanSync.ledger()): the status's `sync`. */
     val ledger get() = sync.sync
+    /** When the person's pause ends (wall ms), as the status's pausedUntil; 0: none. */
+    val pausedUntil get() = sync.pausedUntil
+
+    /** 暂停 for `s` seconds (0: go on now): the session takes it within a second (BeanSync.pause()); none: the next one. */
+    fun pause(s: Int) { pauseWanted = s }
 
     fun start() = thread.start()
 
