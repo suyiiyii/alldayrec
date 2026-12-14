@@ -38,8 +38,8 @@ WINDOW_MS = 110_000  # one audio.cut() at a time, as the conversation player's w
 # AAC in fragmented MP4 (the M4A brand): its moov comes first and empty, each 10 s of audio a fragment after it, the
 # index of them (mfra) last, so it is sent while ffmpeg encodes. Plays in browsers, iOS (AVFoundation) and Android's
 # MediaPlayer; an ADTS .aac would too, but is no .m4a to iOS 文件 or WeChat
-M4A = ["ffmpeg", "-nostdin", "-v", "error", "-f", "s16le", "-ar", str(audio.SR), "-ac", "1", "-i", "pipe:0", "-c:a", "aac",
-       "-b:a", "48k", "-movflags", "+empty_moov+default_base_moof", "-frag_duration", "10000000", "-f", "ipod", "pipe:1"]
+M4A = ("ffmpeg", "-nostdin", "-v", "error", "-f", "s16le", "-ar", str(audio.SR), "-ac", "1", "-i", "pipe:0", "-c:a", "aac",
+       "-b:a", "48k", "-movflags", "+empty_moov+default_base_moof", "-frag_duration", "10000000", "-f", "ipod", "pipe:1")
 
 
 @router.get("/api/conversation/{conv_id}/audio")
