@@ -24,6 +24,7 @@ from alldayrec import threads
 from alldayrec import ws
 from alldayrec.core import iso
 from alldayrec.tenant import T
+from alldayrec.transcript import overlaps
 
 log = logging.getLogger("live")
 router = APIRouter()
@@ -62,12 +63,35 @@ def slices() -> dict:
             "watched": watched}
 
 
+TALK_DONE_S = 30 * 60  # a closed conversation stays on the phone's lock screen this long (talk())
+GLANCE_S = 60  # a phone that shows conversations on its lock screen keeps the live analysis on this long after an upload
+
+
+def talk(device: str, glance: bool) -> dict | None:
+    """What the phone's lock screen and notification say about the device's conversation (SU-776): the one going on
+    (its speech, its people, the live analysis' newest topic), else for TALK_DONE_S the one that closed (summarized,
+    its to-dos). glance: the phone shows the topic on its lock screen: the live analysis runs without a page in front
+    (glance_until), at its sparser pace."""
+    if glance:
+        T().glance_until = time.time() + GLANCE_S
+    st = T().devices.get(device)
+    if st and (c := st.conversation):
+        lv = st.live if st.live and overlaps(st.live, c) else None
+        return {"state": "going", "start": c["start"], "speech_s": c["speech_s"], "people": c.get("people", 0),
+                "topic": (lv["topics"][-1].get("title") or None) if lv and lv.get("topics") else None}
+    c = db.last_conversation(device)
+    if not c or (dt.datetime.now() - dt.datetime.fromisoformat(c["end"])).total_seconds() > TALK_DONE_S:
+        return None
+    s = c["summary"] or {}
+    return {"state": "done", "end": c["end"], "summarized": s.get("status") == "done", "todos": len(s.get("todos") or [])}
+
+
 BAD_AUDIO = "could not decode"  # /api/chunks' detail for a piece that is not audio: see chunk()
 
 
 @router.post("/api/chunks")
 async def chunk(request: Request, device: str, start: int, n: int | None = None, hold: int | None = None,
-                capture_gain_db: float | None = None):
+                capture_gain_db: float | None = None, glance: bool = False):
     """One self-contained audio file (the apps' Opus or AAC pieces), `start` its device time in unix ms, `n` the 16 kHz
     samples the client wrote into it (the iPhone's AAC: the decoder adds some at both ends). Kept on disk (also
     for playback) and queued; the device's pipeline takes its pieces in time order at the pace finalization keeps up
@@ -76,7 +100,8 @@ async def chunk(request: Request, device: str, start: int, n: int | None = None,
     reads a backlog off the recorder's card): finalization waits there for it, drafts go on (audio.hold); an upload
     without it lets go. The answer has the piece's seconds and the piece lengths now (`slice`, slices()): the apps'
     native uploaders take them from here, as Dart does not run in the background to ask /api/client-config.
-    `capture_gain_db`: the gain the phone gave its audio before the encoder (gain.report: a row when it changed)."""
+    `capture_gain_db`: the gain the phone gave its audio before the encoder (gain.report: a row when it changed).
+    `talk` (when there is one): the device's conversation for the phone's lock screen, talk(); `glance` as there."""
     released = hold is None and db.kv(f"hold:{device}") is not None
     audio.hold(device, hold)  # before the piece is in: the queue must not hand it out ahead of the older audio
     saved = {}
@@ -112,7 +137,10 @@ async def chunk(request: Request, device: str, start: int, n: int | None = None,
     late = ((" (late audio; queued for transcription)" if T().lang == "en" else "（迟到音频，稍后补转写）")
             if saved.get("late") else "")
     ws.note(f"收到 {device} 的块 {seconds:.1f} s，起于 {dt.datetime.fromtimestamp(start / 1000).strftime('%H:%M:%S')}{late}", "warn" if late else "info")
-    return {"seconds": round(seconds, 2), "slice": slices()}
+    out = {"seconds": round(seconds, 2), "slice": slices()}
+    if t := await anyio.to_thread.run_sync(talk, device, glance, limiter=threads.DB):
+        out["talk"] = t
+    return out
 
 
 @router.post("/api/chunks/end")

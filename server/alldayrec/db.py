@@ -548,6 +548,13 @@ def conversations(lo: str | None = None, hi: str | None = None) -> list[dict]:
             for r in conn().execute(q + (" ORDER BY c.start" if lo else " ORDER BY c.start DESC"), args)]
 
 
+def last_conversation(device: str) -> dict | None:
+    """The device's newest closed conversation with its summary (None when there is none)."""
+    r = conn().execute("SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
+                       " WHERE c.device = ? ORDER BY c.start DESC LIMIT 1", (device,)).fetchone()
+    return {**_conversation(r), "summary": json.loads(r["body"]) if r["body"] else None} if r else None
+
+
 def _metadata_contains(fields: str | None, q: str) -> bool:
     # Keep Python's Unicode lower() and JSON spacing/escaping: queries may themselves
     # contain JSON punctuation. SQLite extracts only the searchable fields, not the body.
