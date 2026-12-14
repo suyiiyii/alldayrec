@@ -262,6 +262,10 @@ final class FakeBean: BeanIo {
   func pauseKept() -> Int64 { keptPause }
   var back = false  // the app in the background (BeanIo.away)
   func away() -> Bool { back }
+  var task = BeanSync.Kept.none, fastHolds: [Bool] = [], shown: [(Int64, Int64)] = []  // FastTask's, as BeanSync has it
+  func fastHold(_ on: Bool) { fastHolds.append(on) }
+  func fastKept() -> BeanSync.Kept { task }
+  func fastProgress(_ doneKb: Int64, _ totalKb: Int64) { shown.append((doneKb, totalKb)) }
   var kept: (open: Bool, fastAt: Int64) = (false, 0)  // the prefs (wifiOpen:, wifiAt:): kept across a BeanSync made anew
   func wifiKeep(_ open: Bool, _ fastAt: Int64) { kept = (open, fastAt) }
   func wifiKept() -> (open: Bool, fastAt: Int64) { kept }
@@ -1768,8 +1772,9 @@ do {
   check(bean.joins.count, 1)
 }
 
-/// The app to the background mid fast transfer (12-09: iOS suspended it, the bean's hotspot on 6 h): the transfer ends
-/// at once, no new hotspot, back to BLE (which turns the hotspot off); BLE back with the app still in the background
+/// The app to the background mid fast transfer (12-09: iOS suspended it, the bean's hotspot on 6 h): with no
+/// continued-processing task the transfer goes on `awayMs`, then ends, no new hotspot, back to BLE (which turns the
+/// hotspot off); BLE back with the app still in the background
 /// after a stop (a new hotspot due): none opened, the fast transfer ends; gone while the bean opened its hotspot: not
 /// joined, back to BLE. Each time the page says the app left, and the bean records again (nobody there to tap): part
 /// and fail alike, as one that got all.
@@ -1778,16 +1783,22 @@ do {
   let bean = FakeBean(t0)
   let a = (t0 - 600_000) / 1000
   bean.list(a, 60_000); bean.wifiAsk = true
+  var sending: (file: Int64, at: Int64) = (0, 0), wentAt: Int64 = 0
   bean.onTransfer = { file, from, _ in
     bean.header(file, 3000 * Int64(Bean.unit))
     guard bean.onWifi else { bean.units(file, Array(from..<3000), last: 2999, ms: 1); bean.complete(file); return }
-    bean.units(file, Array(from..<(from + 500)), ms: 1)
-    bean.script.insert({ bean.back = true }, at: 0)  // after those units: to the background
+    bean.units(file, Array(from..<(from + 500)), ms: 1); sending = (file, from + 500)
+    bean.script.insert({ bean.back = true; wentAt = bean.t }, at: 0)  // after those units: to the background
   }
   let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: chunks, io: bean)
-  bean.script = Array(repeating: {}, count: 60)
+  // the bean sending on, 60 units a second, in the background
+  bean.script = Array(repeating: { if bean.back && bean.onWifi { bean.units(sending.file, Array(sending.at..<(sending.at + 60)), ms: 16); sending.at += 60 } }, count: 60)
   let left = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(left.description.contains("App 进了后台"), true, left.description)
+  check((BeanSync.awayMs..<BeanSync.awayMs + 2000).contains(bean.t - wentAt), true, "\(bean.t - wentAt) ms on in the background, no task")
+  check(bean.logFields[bean.logs.firstIndex { $0.0 == "bean_wifi_bg" }!]["kept"] as? String, "none")
+  check(bean.fastHolds, [true], "held from the tap, still on the way back")
+  check(bean.shown.last.map { $0.0 > 0 && $0.0 <= $0.1 } ?? false, true, "progress: the backlog's KB read of all")
   check(bean.onWifi, false, "the hotspot left")
   check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["back", "part"], "no new hotspot: back to BLE")
   check(bean.logs.contains { $0.0 == "bean_wifi_stall" }, false, "not waited out as a stop")
@@ -1797,6 +1808,7 @@ do {
   bean.back = false; bean.script = Array(repeating: {}, count: 5)
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(bean.sent.contains { $0[5] == 0x1A && $0[6] == 0x02 }, true, "BLE back: the hotspot off")
+  check(bean.fastHolds, [true, false], "let go once done")
   check(bean.joins.count, 1, "no more hotspots")
   check(bean.starts, starts + 1, "part: the bean records again")
   // a stop, then BLE back with the app in the background
@@ -1847,6 +1859,51 @@ do {
   check(bean.starts, starts + 1, "BLE gone at the hotspot: the bean records again")
 }
 
+/// SU-722: iOS 26's continued-processing task (FastTask) running, the app in the background: the transfer goes on past
+/// `awayMs`, to its end; the task stopped (the person, or iOS): it ends at once, as for the background. Either way no
+/// new socket on the same hotspot in the background: iOS may suspend the app mid-way
+do {
+  /// A transfer of a 3000-unit file the bean sends at 60 units a second once the app goes, after 500; `silent`: none then.
+  /// `stop`: the task stopped after so many seconds in the background
+  func away(_ task: BeanSync.Kept, stop: Int? = nil, silent: Bool = false) -> (FakeBean, BeanSync, String, Int64) {
+    let dir = tmp(), bean = FakeBean(t0), a = (t0 - 600_000) / 1000
+    bean.list(a, 60_000); bean.wifiAsk = true; bean.task = task
+    var sending: (file: Int64, at: Int64) = (0, 0), wentAt: Int64 = 0, steps = 0
+    bean.onTransfer = { file, from, _ in
+      bean.header(file, 3000 * Int64(Bean.unit))
+      guard bean.onWifi else { bean.units(file, Array(from..<3000), last: 2999, ms: 1); bean.complete(file); return }
+      bean.units(file, Array(from..<(from + 500)), ms: 1); sending = (file, from + 500)
+      bean.script.insert({ bean.back = true; wentAt = bean.t }, at: 0)
+    }
+    bean.script = Array(repeating: {
+      guard bean.back && bean.onWifi && !silent else { return }
+      steps += 1
+      if steps == stop { bean.task = .stopped }
+      let to = min(3000, sending.at + 60)
+      bean.units(sending.file, Array(sending.at..<to), last: to == 3000 ? 2999 : -1, ms: 16); sending.at = to
+      if to == 3000 { bean.complete(sending.file) }
+    }, count: 90)
+    let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+    let left = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+    return (bean, sync, left.description, bean.t - wentAt)
+  }
+  var (bean, sync, why, ms) = away(.running)
+  check(why.contains("都取到了"), true, why)
+  check(ms > BeanSync.awayMs, true, "\(ms) ms in the background, on to the end")
+  check(bean.logFields[bean.logs.firstIndex { $0.0 == "bean_wifi_bg" }!]["kept"] as? String, "running")
+  check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["back", "all"])
+  check(bean.joins.count, 1)
+  (bean, sync, why, ms) = away(.running, stop: 5)
+  check(why.contains("App 进了后台"), true, why)
+  check((4000..<7000).contains(ms), true, "\(ms) ms: ended once stopped")
+  check(sync.wifiNote?["code"] as? String, "beanWifiLeft")
+  for task in [BeanSync.Kept.none, .running] {
+    (bean, sync, why, ms) = away(task, silent: true)
+    check(bean.reconnected, 0, "\(task): no new socket in the background")
+    check(bean.logs.contains { $0.0 == "bean_wifi_stall" }, true, "\(task): the stop as ever")
+  }
+}
+
 /// Ended for the background, BLE back only after `wifiWaitMs` (wifiWait at back): the bean records again all the same.
 /// A tap after it that stops mid-way with the app in front holds the stop as ever (tap again): the background is the
 /// last tap's, not this one's.
@@ -1861,7 +1918,7 @@ do {
     guard bean.onWifi else { bean.units(file, Array(from..<3000), last: 2999, ms: 1); bean.complete(file); return }
     guard toBack || bean.joins.count == 2 else { return }  // the second tap: 500 units on its first hotspot, none after
     bean.units(file, Array(from..<(from + 500)), ms: 1)
-    if toBack { bean.script.insert({ bean.back = true }, at: 0) }
+    if toBack { bean.script.insert({ bean.back = true; bean.task = .stopped }, at: 0) }  // ended at once: its task stopped
   }
   let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: chunks, io: bean)
   bean.script = Array(repeating: {}, count: 60)
@@ -1870,7 +1927,7 @@ do {
   sync.wifiWait(); bean.t += BeanSync.wifiWaitMs; sync.wifiWait()
   check(sync.wifiStep?["step"] as? String, "done", "BLE waited out")
   var starts = bean.starts
-  bean.back = false; bean.script = Array(repeating: {}, count: 5)
+  bean.back = false; bean.task = .none; bean.script = Array(repeating: {}, count: 5)
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(bean.starts, starts + 1, "BLE back late: the bean records again")
   // a tap again, in front: 500 units, then a stop

@@ -811,6 +811,13 @@ protocol BeanIo: AnyObject {
   func pauseKept() -> Int64
   /// The app is in the background (iOS suspends it within seconds): a fast transfer ends (wifiLoop(), wifi()).
   func away() -> Bool
+  /// The fast transfer under way (BeanSync.wifiStep, from the tap to done) or not: iOS 26's continued-processing task
+  /// for all of it (FastTask), begun at the tap with the app in front
+  func fastHold(_ on: Bool)
+  /// That task: iOS runs it (the app keeps running in the background), it stopped it (the person or resources), or none
+  func fastKept() -> BeanSync.Kept
+  /// Its progress: the backlog's KB read of all (syncDoneKb, syncTotalKb)
+  func fastProgress(_ doneKb: Int64, _ totalKb: Int64)
   /// prefs wifiOpen:<tag>, a hotspot asked for (the next session sends 1A/02), and wifiAt:<tag>, when the fast transfer
   /// under way began (0: none): across the app being killed; unbinding forgets the second.
   func wifiKeep(_ open: Bool, _ fastAt: Int64)
@@ -835,6 +842,9 @@ extension BeanIo {  // a link without Wi-Fi (the checks' fakes unless they say o
   func pauseAsked() -> Int? { nil }
   func pauseKeep(_ until: Int64) {}
   func pauseKept() -> Int64 { 0 }
+  func fastHold(_ on: Bool) {}
+  func fastKept() -> BeanSync.Kept { .none }
+  func fastProgress(_ doneKb: Int64, _ totalKb: Int64) {}
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws { throw Bean.Fail("no Wi-Fi") }
   func wifiLeave() {}
   func wifiReconnect() throws { throw Bean.Fail("no Wi-Fi") }
@@ -876,6 +886,12 @@ final class BeanSync {
   /// A fast transfer's wait for BLE (asked, reopen, back) before it ends (wifiWait()): back took 2–92 s in 53 of 53
   /// (11-08 to 11-23), the bean's own ~90 s after the phone left a stalled read (3 of 3); twice the longest
   static let wifiWaitMs: Int64 = 180_000
+  /// A fast transfer going on with the app in the background and no continued-processing task (below iOS 26, or none
+  /// given): the hotspot kept there (joinOnce false), the background task (BeanLink.wentBack()) ~30 s, the hotspot left
+  /// and BLE asked for in what is left of it (12-14 BG4, K2: 24 s, then a clean end)
+  static let awayMs: Int64 = 24_000
+  /// FastTask's: iOS runs it, stopped it, or there is none
+  enum Kept { case none, running, stopped }
   static let fillMs: Int64 = 600_000  // a file read live only after `tries` misses is tried at realtime=0 again after (fallback())
   static let fastMs: Int64 = 1_800_000  // a fast transfer the app was killed in holds the start this long at most (init)
 
@@ -976,7 +992,8 @@ final class BeanSync {
     // under way from the tap to done, kept in the prefs (io.wifiKeep) with when it began: a kill meanwhile is seen (init)
     didSet {
       let on = wifiStep.map { $0["step"] as? String != "done" } ?? false
-      if on != (fastAt > 0) { fastAt = on ? io.now() : 0; keep(); Awake.hold("bean", on) }  // the screen on meanwhile
+      // the screen on meanwhile, and iOS 26 keeping the app running in the background for all of it
+      if on != (fastAt > 0) { fastAt = on ? io.now() : 0; keep(); Awake.hold("bean", on); io.fastHold(on) }
     }
   }
   private var fastAt: Int64 = 0  // when the fast transfer under way began (wifiStep), 0: none
@@ -1545,9 +1562,11 @@ final class BeanSync {
 
   /// wifi()'s transfers, one at a time as over BLE, until the backlog is in or the bean records. The reason they ended.
   private func wifiLoop() throws -> String {
-    var at = io.monotonicNow(), was = 0
+    var at = io.monotonicNow(), was = 0, shown: Int64 = 0
+    var awaySince: Int64?  // when the app went to the background, while it is there
     while true {
       let t = io.monotonicNow()
+      if t - shown >= 1000 { shown = t; io.fastProgress(syncDoneKb, syncTotalKb) }
       if io.wifiAsked() { log("bean_wifi_ask", "已在 Wi-Fi 快传，这次请求忽略") }  // not kept for after it (11-08)
       if t - at >= 10_000 {  // progress: what came in the last 10 s, and the upload queue (does it drain meanwhile?)
         let n = wifiUnits - was, kbps = Double(n * Bean.unit) / 1.024 / Double(t - at), x = Double(Int64(n) * Bean.frameMs) / Double(t - at)
@@ -1559,8 +1578,21 @@ final class BeanSync {
       }
       let why: String? = try autoreleasepool {
         // 12-09: the app in the background mid-transfer, iOS suspended it, the bean's hotspot on 6 h and no BLE: the
-        // hotspot left now, while BeanLink's background task lasts, and BLE asked for again
-        if io.away() { return "App 进了后台" }
+        // hotspot left while BeanLink's background task lasts (awayMs), and BLE asked for again. iOS 26's
+        // continued-processing task (FastTask) keeps the app running: on to the end (12-14 P2: 140 s in the background,
+        // L2: 4.6 min locked), unless iOS or the person stops it
+        if io.away() {
+          let kept = io.fastKept()
+          if awaySince == nil {
+            awaySince = t
+            log("bean_wifi_bg", kept == .running ? "App 进了后台，有持续后台任务，快传接着走" : "App 进了后台，没有持续后台任务，快传最多再走 \(BeanSync.awayMs / 1000) s",
+                fields: ["kept": "\(kept)", "units": wifiUnits])
+          }
+          if kept == .stopped || kept == .none && t - awaySince! >= BeanSync.awayMs { return "App 进了后台" }
+        } else if let a = awaySince {
+          log("bean_wifi_bg", "App 回到前台（在后台 \((t - a) / 1000) s），快传接着走", fields: ["ms": t - a, "units": wifiUnits])
+          awaySince = nil
+        }
         if recording { return "豆子开始录音，回蓝牙" }  // its button: it answers nothing over Wi-Fi then (wifiRecording())
         if BeanDebug.stopWifi { BeanDebug.stopWifi = false; return "调试接口停了快传" }
         if debugRead != nil && !BeanDebug.on { return "调试接口关了" }
@@ -1594,7 +1626,8 @@ final class BeanSync {
         let r = BeanDebug.reconnectMs, wait = x.last < 0 || x.reconnected > 0 ? max(r, 8000) : r
         // read to its end (no 1A/0A yet): nothing to ask a new socket for (it would answer 3, said as a read cut short)
         let end = files[x.file].map { $0.total >= 0 && x.last + 1 >= $0.total } ?? false
-        if r > 0 && !end && wait < idle && now - x.fresh > wait && wifiReconnected < BeanDebug.reconnects {
+        // not in the background: iOS may suspend the app mid-way (12-14), the stop as ever then
+        if r > 0 && !end && wait < idle && now - x.fresh > wait && wifiReconnected < BeanDebug.reconnects && awaySince == nil {
           wifiReconnected += 1
           let at = io.monotonicNow(), from = max(x.last + 1, x.from), waited = now - x.fresh, again = x.againSince
           let head = x.key != nil && !x.rekey  // the last ask's header came (the first, or the last new socket's)
