@@ -859,7 +859,7 @@ extension BeanIo { func detach(_ work: @escaping () -> Void) { Thread.detachNewT
 /// a tap (SU-859): 12-15 a tap 16 s after a skip went on with the skip's task, which had said 100% and 「快传结束」,
 /// and iOS expired it a second after the app went to the background; a new task a tap had run minutes there (12-14).
 final class FastLedger<T: AnyObject> {
-  private(set) var tap = 0  // taps so far: the task of tap n is submitted as id.n
+  private(set) var tap = 0  // taps so far: the task of tap n is submitted as id.<launch ms>-n
   private(set) var wanted = false, stopped = false  // stopped: iOS ended it mid-transfer
   private(set) var task: T?
   private var began: Int64 = 0, moved: Int64 = 0, shown: Int64 = 0  // its launch, last progress, the units shown
@@ -1236,7 +1236,9 @@ final class BeanSync {
       let ago = io.now() - killedAt, skip = killedAt > 0 && (0..<BeanSync.fastMs).contains(ago)
       if skip { log("bean_start", "App 在 Wi-Fi 快传途中被关掉后重新拉起：这次连上不自动开始录音", fields: ["since_ms": ago]) }
       killedAt = 0
-      if !startDone && !skip { startDone = true; if !recording && pausedUntil <= io.now() { try start() } }  // a pause of the person's: loop() ends it
+      // a tap's reconnect (SU-866, a BLE read stopped for it): no start, the fast transfer would skip a recording bean;
+      // its end decides, as after a stop by hand (wifiOff(), wifi())
+      if !startDone && !skip { startDone = true; if !recording && !wifiNext && pausedUntil <= io.now() { try start() } }  // a pause of the person's: loop() ends it
       try loop()
     } catch let e as Gone {
       startDone = false  // the link went: the next connection starts the bean again

@@ -804,7 +804,9 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             val skip = killedAt > 0 && ago in 0 until FAST_MS
             if (skip) io.log("bean_start", "App 在 Wi-Fi 快传途中被关掉后重新拉起：这次连上不自动开始录音", fields = mapOf("since_ms" to ago))
             killedAt = 0
-            if (!startDone && !skip) { startDone = true; if (!recording && pausedUntil <= io.now()) start() }  // a pause of the person's: loop() ends it
+            // a tap's reconnect (SU-866, a BLE read stopped for it): no start, the fast transfer would skip a recording
+            // bean; its end decides, as after a stop by hand (wifiOff(), wifi())
+            if (!startDone && !skip) { startDone = true; if (!recording && !wifiNext && pausedUntil <= io.now()) start() }  // a pause of the person's: loop() ends it
             loop()
         } catch (e: IOException) {
             startDone = false  // the link went: the next connection starts the bean again
