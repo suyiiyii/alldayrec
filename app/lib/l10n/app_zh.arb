@@ -673,10 +673,10 @@
       "detail": {}
     }
   },
-  "wifiStepAsked": "正在准备 Wi‑Fi 快传…",
-  "wifiStepHotspot": "正在让录音豆开热点…",
-  "wifiStepJoin": "正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入）…",
-  "wifiStepJoinAgain": "正在加入录音豆的 Wi‑Fi…（第 {n} 次）",
+  "wifiStepAsked": "正在准备 Wi‑Fi 快传，加入热点前请先别离开 App…",
+  "wifiStepHotspot": "正在让录音豆开热点，加入前请先别离开 App…",
+  "wifiStepJoin": "正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入，先别离开 App）…",
+  "wifiStepJoinAgain": "正在加入录音豆的 Wi‑Fi，请先别离开 App…（第 {n} 次）",
   "@wifiStepJoinAgain": {
     "placeholders": {
       "n": {}

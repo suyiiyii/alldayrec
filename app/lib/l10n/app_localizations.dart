@@ -2051,25 +2051,25 @@ abstract class AppLocalizations {
   /// No description provided for @wifiStepAsked.
   ///
   /// In zh, this message translates to:
-  /// **'正在准备 Wi‑Fi 快传…'**
+  /// **'正在准备 Wi‑Fi 快传，加入热点前请先别离开 App…'**
   String get wifiStepAsked;
 
   /// No description provided for @wifiStepHotspot.
   ///
   /// In zh, this message translates to:
-  /// **'正在让录音豆开热点…'**
+  /// **'正在让录音豆开热点，加入前请先别离开 App…'**
   String get wifiStepHotspot;
 
   /// No description provided for @wifiStepJoin.
   ///
   /// In zh, this message translates to:
-  /// **'正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入）…'**
+  /// **'正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入，先别离开 App）…'**
   String get wifiStepJoin;
 
   /// No description provided for @wifiStepJoinAgain.
   ///
   /// In zh, this message translates to:
-  /// **'正在加入录音豆的 Wi‑Fi…（第 {n} 次）'**
+  /// **'正在加入录音豆的 Wi‑Fi，请先别离开 App…（第 {n} 次）'**
   String wifiStepJoinAgain(Object n);
 
   /// No description provided for @wifiStepSocket.

@@ -622,17 +622,19 @@ extension BeanWifi {
 /// continued-processing task, so iOS keeps the app running in the background for all of it (12-14 P2: 140 s, L2: 4.6
 /// min locked), its progress on the Lock Screen, where the person can stop it. Begun at the tap (the app in front: iOS
 /// starts it then or not at all, strategy fail); ended 20 s after the transfer (P1: at once, iOS suspended the app
-/// before BLE was asked for, the bean's hotspot on and nothing recorded for 4.7 min). Below iOS 26 nothing:
+/// before BLE was asked for, the bean's hotspot on and nothing recorded for 4.7 min), at once after a skip. A new task
+/// each tap, id.<tap> (Info.plist's id.*), the last one's completed (SU-859, FastLedger). Below iOS 26 nothing:
 /// BeanSync.awayMs.
 enum FastTask {
   private static let lock = NSLock()
-  private static var task: AnyObject?  // the BGContinuedProcessingTask, once iOS runs it
-  private static var submitted = false, wanted = false, registered = false, stopped = false, gen = 0
+  private static let ledger = FastLedger<AnyObject>()  // its BGContinuedProcessingTask
   private static var device = "", onStop: () -> Void = {}
-  private static var id: String { (Bundle.main.bundleIdentifier ?? "alldayrec") + ".wifi" }  // Info.plist BGTaskSchedulerPermittedIdentifiers
+  private static var id: String { (Bundle.main.bundleIdentifier ?? "alldayrec") + ".wifi" }  // Info.plist BGTaskSchedulerPermittedIdentifiers: id.*, a suffix a tap
   private static let title = "Wi-Fi 快传"
 
-  static var kept: BeanSync.Kept { lock.lock(); defer { lock.unlock() }; return stopped ? .stopped : task != nil ? .running : .none }
+  static var kept: BeanSync.Kept { lock.lock(); defer { lock.unlock() }; return ledger.kept }
+
+  private static func mono() -> Int64 { Int64(ProcessInfo.processInfo.systemUptime * 1000) }
 
   private static func log(_ text: String, _ level: String? = nil, _ fields: [String: Any] = [:]) {
     lock.lock(); let d = device; lock.unlock()  // never called holding it
@@ -643,63 +645,55 @@ enum FastTask {
   static func begin(_ device: String, stopped: @escaping () -> Void) {
     lock.lock(); self.device = device; onStop = stopped; lock.unlock()
     guard #available(iOS 26.0, *) else { return log("iOS 26 以下没有持续后台任务：App 进了后台快传最多再走 \(BeanSync.awayMs / 1000) s") }
-    lock.lock()
-    gen += 1; wanted = true; self.stopped = false
-    let had = submitted  // one still on (ending 20 s after the last transfer), or not started yet: kept
-    if !registered {
-      registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: nil) { t in
-        guard let t = t as? BGContinuedProcessingTask else { return }
-        t.progress.totalUnitCount = 1000
-        t.expirationHandler = { expired(t) }
-        lock.lock(); let late = !wanted; if late { submitted = false } else { task = t }; lock.unlock()
-        if late { t.setTaskCompleted(success: true); log("快传在持续后台任务开始前就结束了") } else { log("持续后台任务开始运行") }
-      }
+    lock.lock(); let (n, old) = ledger.begin(); lock.unlock()
+    if let old = old as? BGContinuedProcessingTask { old.setTaskCompleted(success: true); log("上一次快传的持续后台任务先结束，这次另提交一个") }
+    let tid = "\(id).\(n)"
+    let ok = BGTaskScheduler.shared.register(forTaskWithIdentifier: tid, using: nil) { t in
+      guard let t = t as? BGContinuedProcessingTask else { return }
+      t.progress.totalUnitCount = 1000
+      t.expirationHandler = { expired(t) }
+      lock.lock(); let on = ledger.launched(t, n, mono()); lock.unlock()
+      if on { log("持续后台任务开始运行", nil, ["tap": n]) } else { t.setTaskCompleted(success: true); log("快传在持续后台任务开始前就结束了", nil, ["tap": n]) }
     }
-    let ok = registered
-    lock.unlock()
-    guard ok else { return log("持续后台任务注册失败（Info.plist 没有这个标识？）", "warn", ["id": id]) }
-    if had { return log("快传又开始了：接着用还没结束的持续后台任务") }
-    let r = BGContinuedProcessingTaskRequest(identifier: id, title: title, subtitle: "正在从录音豆取音频")
+    guard ok else { return log("持续后台任务注册失败（Info.plist 没有这个标识？）", "warn", ["id": tid]) }
+    let r = BGContinuedProcessingTaskRequest(identifier: tid, title: title, subtitle: "正在从录音豆取音频")
     r.strategy = .fail  // now or not at all: the app is in front only now
     do {
-      lock.lock(); submitted = true; lock.unlock()
       try BGTaskScheduler.shared.submit(r)
-      log("提交了持续后台任务", nil, ["id": id])
+      log("提交了持续后台任务", nil, ["id": tid])
     } catch {
-      lock.lock(); submitted = false; lock.unlock()
-      log("持续后台任务提交失败：\(error)；App 进了后台快传最多再走 \(BeanSync.awayMs / 1000) s", "warn", ["id": id, "error": "\(error)"])
+      log("持续后台任务提交失败：\(error)；App 进了后台快传最多再走 \(BeanSync.awayMs / 1000) s", "warn", ["id": tid, "error": "\(error)"])
     }
   }
 
   @available(iOS 26.0, *)
   private static func expired(_ t: BGContinuedProcessingTask) {
-    lock.lock(); let ours = task === t; if ours { task = nil; submitted = false; stopped = wanted }; let s = onStop; lock.unlock()
+    lock.lock(); let f = ledger.expired(t, mono()); let s = onStop; lock.unlock()
     // the background time (BeanLink.wentBack()) before completing: iOS may suspend the app at once, the hotspot kept
-    if ours { s() }
+    if f != nil { s() }
     t.setTaskCompleted(success: false)
-    guard ours else { return }
-    log("系统停了持续后台任务（锁屏上取消，或资源紧张）：快传按 App 进了后台结束，回蓝牙", "warn")
+    guard let f else { return }
+    log("系统停了持续后台任务（锁屏上取消，或资源紧张）：快传按 App 进了后台结束，回蓝牙", "warn", f.merging(BeanWifi.context()) { $1 })
   }
 
   static func progress(_ doneKb: Int64, _ totalKb: Int64) {
     guard #available(iOS 26.0, *) else { return }
-    lock.lock(); let t = task as? BGContinuedProcessingTask; lock.unlock()
-    guard let t, totalKb > 0 else { return }
-    t.progress.completedUnitCount = min(999, doneKb * 1000 / totalKb)  // the whole only at the end
+    lock.lock(); let t = ledger.task as? BGContinuedProcessingTask, c = ledger.progress(doneKb, totalKb, mono()); lock.unlock()
+    guard let t, let c else { return }
+    t.progress.completedUnitCount = c
     t.updateTitle(title, subtitle: String(format: "已取 %.1f / %.1f MB", Double(doneKb) / 1024, Double(totalKb) / 1024))
   }
 
-  static func end() {
+  static func end(early: Bool) {
     guard #available(iOS 26.0, *) else { return }
-    lock.lock(); wanted = false; stopped = false; let g = gen, t = task as? BGContinuedProcessingTask
-    if t == nil { submitted = false }  // submitted and never launched (no handler call): the next tap submits anew
-    lock.unlock()
-    guard let t else { return }
+    lock.lock(); let (n, t) = ledger.end(early: early); lock.unlock()
+    guard let t = t as? BGContinuedProcessingTask else { return }
+    if early { t.setTaskCompleted(success: true); return log("快传没开始（跳过）：持续后台任务马上结束", nil, ["tap": n]) }
     t.progress.completedUnitCount = t.progress.totalUnitCount
     t.updateTitle(title, subtitle: "快传结束")
-    DispatchQueue.global().asyncAfter(deadline: .now() + 20) {  // a tap meanwhile keeps it (gen)
-      lock.lock(); let still = gen == g && task === t; if still { task = nil; submitted = false }; lock.unlock()
-      if still { t.setTaskCompleted(success: true); log("持续后台任务结束") }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 20) {  // a tap meanwhile completes it (begin())
+      lock.lock(); let t = ledger.graceOver(n) as? BGContinuedProcessingTask; lock.unlock()
+      if let t { t.setTaskCompleted(success: true); log("持续后台任务结束", nil, ["tap": n]) }
     }
   }
 }

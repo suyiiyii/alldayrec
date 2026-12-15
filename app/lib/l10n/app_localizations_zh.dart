@@ -1146,17 +1146,17 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get wifiStepAsked => '正在准备 Wi‑Fi 快传…';
+  String get wifiStepAsked => '正在准备 Wi‑Fi 快传，加入热点前请先别离开 App…';
 
   @override
-  String get wifiStepHotspot => '正在让录音豆开热点…';
+  String get wifiStepHotspot => '正在让录音豆开热点，加入前请先别离开 App…';
 
   @override
-  String get wifiStepJoin => '正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入）…';
+  String get wifiStepJoin => '正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入，先别离开 App）…';
 
   @override
   String wifiStepJoinAgain(Object n) {
-    return '正在加入录音豆的 Wi‑Fi…（第 $n 次）';
+    return '正在加入录音豆的 Wi‑Fi，请先别离开 App…（第 $n 次）';
   }
 
   @override
