@@ -3229,6 +3229,26 @@ do {
   again = relaunch((true, bean.t - BeanSync.fastMs - 1)); bean.script = [{}]  // one begun over 30 min ago
   _ = error(BeanSync.Gone.self) { try again.session(since: since, steps: "") }
   check(bean.starts, 1, "over 30 min: started"); check(cmds().contains(0x1A02), true, "the hotspot still off first")
+
+  // SU-866 (12-15 17:43): the first connection after the kill, a tap while BLE reads the backlog: the read stops (Again),
+  // and the reconnect it makes is the tap's, no start on it (the bean recording would skip the fast transfer)
+  again = relaunch((false, bean.t - 60_000))
+  let b = (bean.t - 300_000) / 1000
+  bean.list(b, 60_000)
+  var tapped = false
+  bean.onTransfer = { file, from, _ in
+    bean.header(file, 3000 * Int64(Bean.unit))
+    if !tapped { tapped = true; bean.units(file, Array(from..<from + 10), last: 2999, ms: 1); bean.wifiAsk = true; return }
+    bean.units(file, Array(from..<3000), last: 2999, ms: 1); bean.complete(file)
+  }
+  bean.script = Array(repeating: {}, count: 40)
+  let joins = bean.joins.count
+  _ = error(BeanSync.Again.self) { try again.session(since: since, steps: "") }
+  check(tapped, true, "a BLE read under way at the tap"); check(bean.starts, 0)
+  bean.script = Array(repeating: {}, count: 40)
+  _ = error(BeanSync.Again.self) { try again.session(since: since, steps: "") }
+  check(bean.starts, 0, "the tap's connection: no start")
+  check(bean.joins.count, joins + 1, "the fast transfer, not skipped for a recording bean")
 }
 
 // the debug interface (SU-710): the stop of a recording only while it is asked for (BeanSync.stopping)
@@ -3918,6 +3938,7 @@ do {
   check(l.progress(100, 1000, 12_500), 100, "the new task starts from its own progress")
   // its end, the grace over: completed then
   let e2 = l.end(early: false)
+  check(l.graceOver(e.tap) == nil, true, "the last tap's timer leaves this tap's grace alone"); check(l.kept, .running)
   check(l.graceOver(e2.tap) === t2, true); check(l.kept, .none)
 }
 do {
