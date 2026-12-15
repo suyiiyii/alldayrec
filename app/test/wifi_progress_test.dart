@@ -39,7 +39,7 @@ void main() {
       '正在准备 Wi‑Fi 快传，加入热点前请先别离开 App…',
       '正在让录音豆开热点，加入前请先别离开 App… | 第 1/5 步',
       '正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入，先别离开 App）… | 第 2/5 步',
-      '正在加入录音豆的 Wi‑Fi…（第 2 次） | 第 2/5 步',
+      '正在加入录音豆的 Wi‑Fi，请先别离开 App…（第 2 次） | 第 2/5 步',
       '正在连接录音豆… | 第 3/5 步',
       '正在连接录音豆…（第 3 次） | 第 3/5 步',
       '正在传输 | 21.30 MB / 66.3 MB | 第 4/5 步',
@@ -60,7 +60,7 @@ void main() {
       '正在传输 | 21.30 MB / 66.3 MB | 第 4/5 步',
     ]);
     expect(line(en, {'step': 'reopen', 'reopen': 2}), 'Asking the bean for a new hotspot (2 of 8); answer Join right away when asked…');
-    expect(line(en, {'step': 'join', 'try': 2, 'reopen': 1}), 'Joining the bean\'s Wi‑Fi… (try 2) | Step 2 of 5 | hotspot reopened (1)');
+    expect(line(en, {'step': 'join', 'try': 2, 'reopen': 1}), 'Joining the bean\'s Wi‑Fi; stay in the app… (try 2) | Step 2 of 5 | hotspot reopened (1)');
     expect(line(en, {'step': 'socket', 'try': 2}), 'Connecting to the bean… (try 2) | Step 3 of 5');
     expect(line(en, {'step': 'transfer'}), 'Transferring | 21.30 MB / 66.3 MB | Step 4 of 5');
     expect(wifiStepSpec(zh, {'step': 'done', 'end': 'all'}, 0, 0), isNull);  // over: no step line
