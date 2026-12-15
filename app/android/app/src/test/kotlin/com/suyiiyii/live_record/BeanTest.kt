@@ -2200,6 +2200,26 @@ class BeanTest {
         again = relaunch(true to bean.now - BeanSync.FAST_MS - 1)  // one begun over 30 min ago
         assertThrows(IOException::class.java) { again.session(since, "") }
         assertEquals("over 30 min: started", 1, bean.starts); assertTrue("the hotspot still off first", 0x1A02 in bean.sentCmds())
+
+        // SU-866 (12-15 17:43): the first connection after the kill, a tap while BLE reads the backlog: the read stops
+        // (Again), and the reconnect it makes is the tap's, no start on it (the bean recording would skip the fast transfer)
+        again = relaunch(false to bean.now - 60_000)
+        val b = (bean.now - 300_000) / 1000
+        bean.listed[b] = 60_000
+        var tapped = false
+        bean.onTransfer = { file, from, _ ->
+            bean.header(file, 3000L * Bean.UNIT)
+            if (!tapped) { tapped = true; bean.units(file, (from until from + 10).toList(), last = 2999, ms = 1); bean.wifiAsk = true }
+            else { bean.units(file, (from until 3000L).toList(), last = 2999, ms = 1); bean.complete(file) }
+        }
+        repeat(40) { bean.script += {} }
+        val joins = bean.joins.size
+        assertThrows(BeanSync.Again::class.java) { again.session(since, "") }
+        assertTrue("a BLE read under way at the tap", tapped); assertEquals(0, bean.starts)
+        repeat(40) { bean.script += {} }
+        assertThrows(BeanSync.Again::class.java) { again.session(since, "") }
+        assertEquals("the tap's connection: no start", 0, bean.starts)
+        assertEquals("the fast transfer, not skipped for a recording bean", joins + 1, bean.joins.size)
     }
 
     /** Over Wi-Fi the widest hole first (11-24): an older file lacking only its first 200 units, a newer one 2500 units

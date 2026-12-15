@@ -623,7 +623,7 @@ extension BeanWifi {
 /// min locked), its progress on the Lock Screen, where the person can stop it. Begun at the tap (the app in front: iOS
 /// starts it then or not at all, strategy fail); ended 20 s after the transfer (P1: at once, iOS suspended the app
 /// before BLE was asked for, the bean's hotspot on and nothing recorded for 4.7 min), at once after a skip. A new task
-/// each tap, id.<tap> (Info.plist's id.*), the last one's completed (SU-859, FastLedger). Below iOS 26 nothing:
+/// each tap, id.<launch ms>-<tap> (Info.plist's id.*), the last one's completed (SU-859, FastLedger). Below iOS 26 nothing:
 /// BeanSync.awayMs.
 enum FastTask {
   private static let lock = NSLock()
@@ -631,6 +631,8 @@ enum FastTask {
   private static var device = "", onStop: () -> Void = {}
   private static var id: String { (Bundle.main.bundleIdentifier ?? "alldayrec") + ".wifi" }  // Info.plist BGTaskSchedulerPermittedIdentifiers: id.*, a suffix a tap
   private static let title = "Wi-Fi 快传"
+  // the process's, in each id: taps count from 1 again after a relaunch, a request iOS may keep of the last one aside (SU-866)
+  private static let launchMs = Int64(Date().timeIntervalSince1970 * 1000)
 
   static var kept: BeanSync.Kept { lock.lock(); defer { lock.unlock() }; return ledger.kept }
 
@@ -646,8 +648,10 @@ enum FastTask {
     lock.lock(); self.device = device; onStop = stopped; lock.unlock()
     guard #available(iOS 26.0, *) else { return log("iOS 26 以下没有持续后台任务：App 进了后台快传最多再走 \(BeanSync.awayMs / 1000) s") }
     lock.lock(); let (n, old) = ledger.begin(); lock.unlock()
-    if let old = old as? BGContinuedProcessingTask { old.setTaskCompleted(success: true); log("上一次快传的持续后台任务先结束，这次另提交一个") }
-    let tid = "\(id).\(n)"
+    if let old = old as? BGContinuedProcessingTask {  // the ledger holds the task of the tap before only (begin())
+      old.setTaskCompleted(success: true); log("上一次快传（第 \(n - 1) 次）的持续后台任务先结束，这次（第 \(n) 次）另提交一个", nil, ["old_tap": n - 1, "tap": n])
+    }
+    let tid = "\(id).\(launchMs)-\(n)"  // one segment after id. (Info.plist's id.*)
     let ok = BGTaskScheduler.shared.register(forTaskWithIdentifier: tid, using: nil) { t in
       guard let t = t as? BGContinuedProcessingTask else { return }
       t.progress.totalUnitCount = 1000
