@@ -253,6 +253,22 @@ def test_over_the_limit_is_not_tried_again(service, caplog):
     assert got["error"].response.status_code == 413 and r.down_since == since and len(tries) == 2
 
 
+@pytest.mark.parametrize("x", [np.zeros(0, np.int16), np.zeros(0, np.float32), np.array([0, np.nan, 1], np.float32)],
+                         ids=["empty", "empty f32", "nan"])
+def test_bad_samples_are_not_tried_again(service, caplog, x):
+    """A 400 (no samples, or float32 ones not all finite) is this call's samples, like a 413: an error logged, the call
+    raises at once, no try more, the service not taken for down. 12-15 an empty /music body was tried again a minute
+    for hours, its device's pipeline waiting on it."""
+    r = compute.Remote(service, TOKEN, 5.0)
+    assert r.same_models() and r.f32
+    tries = counted(r)
+    got = background(r.music, x)
+    got["thread"].join(5)
+    assert isinstance(got.get("error"), httpx2.HTTPStatusError) and got["error"].response.status_code == 400, got
+    assert len(tries) == 1 and r.down_seconds() == 0 and compute.CALLS["music", "error"] == 1
+    assert "infer service music: 400" in caplog.text
+
+
 def test_token(service, monkeypatch, caplog):
     x = speech().tobytes()
     for h in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": TOKEN}):

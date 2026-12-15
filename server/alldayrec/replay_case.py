@@ -478,14 +478,15 @@ def engine_window(case: Case, loose: list[tuple[float, float]], a: float, e: flo
     import hashlib
     from alldayrec import squeeze
     from alldayrec.asr import ENGINE, PROVIDERS, sent_audio
-    xs, spans = sent_audio(case.x[int(a * SR):int(e * SR)], [(max(0.0, s - a), min(e, t) - a) for s, t in loose if t > a and s < e])
+    x = case.x[int(a * SR):int(e * SR)]
+    xs, spans = sent_audio(x, [(max(0.0, s - a), min(e, t) - a) for s, t in loose if t > a and s < e])
     p = case.work / f"engine-{ENGINE}" / f"{hashlib.sha1(xs.tobytes()).hexdigest()[:16]}.json"
     if not p.exists():
         p.parent.mkdir(exist_ok=True)
         segs = anyio.run(PROVIDERS[ENGINE], xs)
         print(f"  {ENGINE} {a:.0f}-{e:.0f}: {len(xs) / SR:.0f} of {e - a:.0f} s sent, {len(segs)} sentences", flush=True)
         json.dump(segs, open(p, "w"), ensure_ascii=False)
-    return squeeze.unsqueeze([{**g, "engine": ENGINE} for g in json.load(open(p))], spans)
+    return squeeze.unsqueeze([{**g, "engine": ENGINE} for g in json.load(open(p))], spans, len(x) / squeeze.MS)
 
 
 def rows_from_windows(case: Case, spk: Speakers, diar, name: str, need_asr: bool, utts=None):

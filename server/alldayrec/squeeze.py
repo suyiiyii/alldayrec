@@ -53,12 +53,14 @@ def at(ms: float, spans: list[tuple[float, float]], end: bool = False) -> float:
         off += b - a
 
 
-def unsqueeze(segs: list[dict], spans: list[tuple[float, float]]) -> list[dict]:
-    """The engine's sentences (and file-mode words) with times in x, in place; a sentence over a splice maps its start
-    and end each on its own side."""
+def unsqueeze(segs: list[dict], spans: list[tuple[float, float]], n: float) -> list[dict]:
+    """The engine's sentences (and file-mode words) with times in x (n ms long), in place; a sentence over a splice maps
+    its start and end each on its own side. A time past x (an engine's sentence past the end of the audio it was sent)
+    is at x's edge: 12-15 one mapped past the end got no samples, and its music call held its device's pipeline up."""
+    inside = lambda t: min(max(t, 0), n)
     for g in segs:
         for u in [g] + (g.get("words") or []):
-            u["start_ms"], u["end_ms"] = at(u["start_ms"], spans), at(u["end_ms"], spans, end=True)
+            u["start_ms"], u["end_ms"] = inside(at(u["start_ms"], spans)), inside(at(u["end_ms"], spans, end=True))
     return segs
 
 
@@ -117,7 +119,7 @@ def check():
     assert spans == [(8500, 13500), (28500, 33000)] and len(y) == 9.5 * SR, spans
     assert at(0, spans) == 8500 and at(1500, spans) == 10000 and at(5000, spans) == 28500 and at(5000, spans, True) == 13500
     assert at(9500, spans, True) == 33000 and at(9999, spans) == 33499, "past the end: on from the last span"
-    g = unsqueeze([{"start_ms": 1000, "end_ms": 6000, "words": [{"start_ms": 4900, "end_ms": 5000}, {"start_ms": 5000, "end_ms": 5100}]}], spans)[0]
+    g = unsqueeze([{"start_ms": 1000, "end_ms": 6000, "words": [{"start_ms": 4900, "end_ms": 5000}, {"start_ms": 5000, "end_ms": 5100}]}], spans, 60000)[0]
     assert (g["start_ms"], g["end_ms"]) == (9500, 29500), "a sentence over the splice: start and end on their own sides"
     assert [(w["start_ms"], w["end_ms"]) for w in g["words"]] == [(13400, 13500), (28500, 28600)]
     for sp in ([], [(-5, -2), (62, 80)]):  # no speech within keep/2 of x: sent whole, times unchanged

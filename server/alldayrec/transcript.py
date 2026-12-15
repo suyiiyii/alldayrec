@@ -256,9 +256,19 @@ def group_key(g, piece):
     return None
 
 
+def is_music(music, y: np.ndarray) -> bool:
+    try:
+        return music(y)
+    except Exception as e:
+        log.warning("music on %.3f s of samples failed, taken as not music: %r", len(y) / SR, e)
+        return False
+
+
 def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diarize=None, trace=None) -> list:
     """label_sentences' voiceprints, the diarist untouched: per sentence None (too short to embed, or music: music 1)
-    or its parts (split_speakers) each with the voiceprint dia.add takes. Nothing here depends on another piece: the
+    or its parts (split_speakers) each with the voiceprint dia.add takes. A sentence with no samples in x is too short.
+    music failing on a sentence's samples (the service's 400, 413 or 422: compute.py) is music not heard: as with
+    MUSIC_DETECT=0, never the piece failed and its engine call made again. Nothing here depends on another piece: the
     final layer runs it for several pieces at once and labels them in order (label)."""
     out = []
     for g in segs:
@@ -267,9 +277,10 @@ def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diari
     for i, g in enumerate(segs):
         a, b = g["start_ms"] / 1000, g["end_ms"] / 1000
         y = x[int(a * SR):int(min(b, a + 15) * SR)]
-        if b - a >= 0.3 and music and music(y):
+        short = b - a < 0.3 or not len(y)
+        if not short and music and is_music(music, y):
             g["music"] = 1
-        if (b - a < 0.3 and i not in tracks) or g.get("music"):
+        if (short and i not in tracks) or g.get("music"):
             out.append(None)
             continue
         if i in tracks:

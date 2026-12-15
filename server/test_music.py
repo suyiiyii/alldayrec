@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from scipy.signal import lfilter
 
-from alldayrec import db, infer, music
+from alldayrec import db, infer, music, squeeze
 from alldayrec.transcript import final_rows, label_sentences
 
 SR = 16000
@@ -42,6 +42,33 @@ def test_music_sentences_get_no_voiceprint(monkeypatch):
     assert [(r["text"], r.get("music")) for r in rows] == [("你好", None), ("啦啦啦", 1), ("嗯", None), ("我们走吧", None)], rows
     label_sentences(Dia(), lambda y: np.ones(3), segs := new(), x)  # no music callable (the drafts, MUSIC_DETECT=0): as before
     assert [g["speaker"] for g in segs] == ["S1", "S1", "S?", "S1"]
+
+
+def test_sentence_past_the_sent_audio():
+    """An engine's sentence starting past the end of the audio it was sent (12-15, a file job) mapped past the end of
+    the piece: its samples sliced empty, music got none, the infer service answered 400 and the device's pipeline
+    waited on that call for hours. It now maps to the end of the piece (too short: S?, kept), and no model is called
+    with no samples; a music call that fails is music not heard, the sentence still labelled (not the piece failed,
+    its engine call made again)."""
+    x = np.ones(10 * SR, np.int16)
+    xs, spans = squeeze.squeeze(x, [(1.0, 3.0), (6.0, 10.0)], 0.5)  # kept 750-3250 and 5750-10000 ms
+    sent = len(xs) * 1000 // SR
+    new = lambda: squeeze.unsqueeze([dict(start_ms=-200, end_ms=1500, text="甲"), dict(start_ms=2000, end_ms=4000, text="乙"),
+                                     dict(start_ms=sent + 100, end_ms=sent + 900, text="丙")], spans, 10000)
+    segs = new()
+    assert [(g["start_ms"], g["end_ms"]) for g in segs] == [(550, 2250), (2750, 7250), (10000, 10000)]
+
+    def model(y):
+        assert len(y), "called with no samples"
+        return np.ones(3)
+    segs.append(dict(start_ms=11000, end_ms=12000, text="丁"))  # past x however it came: no samples, too short
+    label_sentences(Dia(), model, segs, x, lambda y: model(y) is None)
+    assert [g["speaker"] for g in segs] == ["S1", "S1", "S?", "S?"] and [g["text"] for g in segs] == ["甲", "乙", "丙", "丁"]
+
+    def refused(y):
+        raise RuntimeError("400 Bad Request")  # what the service says of samples it does not take (compute.py)
+    label_sentences(Dia(), model, segs := new(), x, refused)
+    assert [g["speaker"] for g in segs] == ["S1", "S1", "S?"] and not any(g.get("music") for g in segs)
 
 
 def test_music_column(tmp_path):
