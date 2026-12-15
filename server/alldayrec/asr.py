@@ -103,7 +103,7 @@ async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=
     xs, spans = sent_audio(x, speech, device)
     why = None
     for name in dict.fromkeys(filter(None, (engine, ENGINE_FALLBACK))):
-        mark = lambda gs, name=name: squeeze.unsqueeze([{**g, "engine": name, **({"fallback": why} if why else {})} for g in gs], spans)
+        mark = lambda gs, name=name: squeeze.unsqueeze([{**g, "engine": name, **({"fallback": why} if why else {})} for g in gs], spans, len(x) / squeeze.MS)
         t = time.perf_counter()
         try:
             segs = await PROVIDERS[name](xs, partial and (lambda gs: partial(mark(gs))))
