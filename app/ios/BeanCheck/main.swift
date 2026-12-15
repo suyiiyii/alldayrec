@@ -262,8 +262,8 @@ final class FakeBean: BeanIo {
   func pauseKept() -> Int64 { keptPause }
   var back = false  // the app in the background (BeanIo.away)
   func away() -> Bool { back }
-  var task = BeanSync.Kept.none, fastHolds: [Bool] = [], shown: [(Int64, Int64)] = []  // FastTask's, as BeanSync has it
-  func fastHold(_ on: Bool) { fastHolds.append(on) }
+  var task = BeanSync.Kept.none, fastHolds: [String] = [], shown: [(Int64, Int64)] = []  // FastTask's, as BeanSync has it
+  func fastHold(_ on: Bool, early: Bool) { fastHolds.append(on ? "on" : early ? "early" : "off") }
   func fastKept() -> BeanSync.Kept { task }
   func fastProgress(_ doneKb: Int64, _ totalKb: Int64) { shown.append((doneKb, totalKb)) }
   var kept: (open: Bool, fastAt: Int64) = (false, 0)  // the prefs (wifiOpen:, wifiAt:): kept across a BeanSync made anew
@@ -1797,7 +1797,7 @@ do {
   check(left.description.contains("App 进了后台"), true, left.description)
   check((BeanSync.awayMs..<BeanSync.awayMs + 2000).contains(bean.t - wentAt), true, "\(bean.t - wentAt) ms on in the background, no task")
   check(bean.logFields[bean.logs.firstIndex { $0.0 == "bean_wifi_bg" }!]["kept"] as? String, "none")
-  check(bean.fastHolds, [true], "held from the tap, still on the way back")
+  check(bean.fastHolds, ["on"], "held from the tap, still on the way back")
   check(bean.shown.last.map { $0.0 > 0 && $0.0 <= $0.1 } ?? false, true, "progress: the backlog's KB read of all")
   check(bean.onWifi, false, "the hotspot left")
   check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["back", "part"], "no new hotspot: back to BLE")
@@ -1808,7 +1808,7 @@ do {
   bean.back = false; bean.script = Array(repeating: {}, count: 5)
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(bean.sent.contains { $0[5] == 0x1A && $0[6] == 0x02 }, true, "BLE back: the hotspot off")
-  check(bean.fastHolds, [true, false], "let go once done")
+  check(bean.fastHolds, ["on", "off"], "let go once done, after the grace")
   check(bean.joins.count, 1, "no more hotspots")
   check(bean.starts, starts + 1, "part: the bean records again")
   // a stop, then BLE back with the app in the background
@@ -2031,12 +2031,14 @@ do {
   }
   let dir = tmp()
   let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  sync.wifiStep = ["step": "asked"]  // the tap (Recorder), its ask mid-read
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(bean.sent.contains { $0[5] == 0x1A && $0[6] == 0x05 }, false, "no hotspot while recording")
   check(bean.joins.count, 0)
   check(bean.transfers.count, 1, "the live read not cut for it")
   check(bean.logs.contains { $0.0 == "bean_wifi_skip" && $0.1.contains("在录音") }, true)
   check(sync.wifiNote?["code"] as? String, "beanWifiRecording", "the page says to stop it first")
+  check(bean.fastHolds, ["on", "early"], "a skip: the task let go at once (SU-859)")
 }
 
 /// The join given up (BeanWifi.open: iOS's tries are its own, a try a later one got past is no failure): the page gets
@@ -2176,9 +2178,11 @@ do {
   bean.wifiAsk = true
   bean.script = Array(repeating: {}, count: 5)
   let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  sync.wifiStep = ["step": "asked"]  // the tap (Recorder)
   for _ in 0..<2 { do { try sync.session(since: t0 - 3_600_000, steps: "") } catch {} }
   check(bean.sent.contains { $0[5] == 0x1A && $0[6] == 0x05 }, false, "no hotspot for nothing")
   check(bean.logs.contains { $0.0 == "bean_wifi_skip" && $0.1.contains("没有积压") }, true)
+  check(bean.fastHolds, ["on", "early"], "a skip: the task let go at once (SU-859)")
 }
 
 /// A stop by hand holds across the fast transfer's reconnect (#324: a new connection starts the bean, the app's own
@@ -3877,6 +3881,63 @@ do {
   check(bean.logs.contains { $0.0 == "pause" && $0.1.contains("暂停没成") }, true, "\(bean.logs)")
   check(bean.sent.dropFirst(sent).contains { $0 == Bean.startFrame() }, true, "started again")
   check(sync.pausedUntil, 0)
+}
+
+/// FastTask's ledger (SU-859): a task a tap. 12-15 17:43 a tap 16 s after a skip went on with the skip's task (100%,
+/// 「快传结束」) and iOS expired it a second into the background.
+do {
+  final class Task {}
+  // a skip, a tap at once: the skip's task completed then, the next tap's task its own
+  let l = FastLedger<Task>(), t1 = Task(), t2 = Task()
+  var b = l.begin()
+  check(b.tap, 1); check(b.old == nil, true)
+  check(l.launched(t1, 1, 1000), true); check(l.kept, .running)
+  let e = l.end(early: true)
+  check(e.task === t1, true, "a skip: completed now"); check(l.kept, .none)
+  check(l.graceOver(e.tap) == nil, true, "nothing left for a grace")
+  b = l.begin()
+  check(b.tap, 2); check(b.old == nil, true, "not the skip's task")
+  check(l.launched(t2, 2, 2000), true); check(l.kept, .running)
+  check(l.expired(t1, 3000) == nil, true, "the skip's task not this tap's")
+  check(l.kept, .running)
+}
+do {
+  final class Task {}
+  // a tap within the 20 s after a transfer: the last task completed at once, a new one submitted
+  let l = FastLedger<Task>(), t1 = Task(), t2 = Task()
+  _ = l.begin(); _ = l.launched(t1, 1, 0)
+  check(l.progress(500, 1000, 10_000), 500)
+  check(l.progress(2000, 1000, 11_000), 999, "the whole only at the end")
+  let e = l.end(early: false)
+  check(e.task === t1, true); check(l.kept, .running, "kept for the grace")
+  let b = l.begin()
+  check(b.tap, 2); check(b.old === t1, true, "the last task completed at the tap"); check(l.kept, .none)
+  check(l.graceOver(e.tap) == nil, true, "the grace's end leaves the new tap alone")
+  check(l.launched(t1, 1, 12_000), false, "a late launch of the last tap's: completed")
+  check(l.launched(t2, 2, 12_000), true); check(l.kept, .running)
+  check(l.progress(100, 1000, 12_500), 100, "the new task starts from its own progress")
+  // its end, the grace over: completed then
+  let e2 = l.end(early: false)
+  check(l.graceOver(e2.tap) === t2, true); check(l.kept, .none)
+}
+do {
+  final class Task {}
+  // expired in the background mid-transfer: stopped, with what to tell the causes apart
+  let l = FastLedger<Task>(), t = Task()
+  _ = l.begin(); _ = l.launched(t, 1, 1000)
+  _ = l.progress(300, 1000, 5000)
+  let f = l.expired(t, 6200)
+  check(l.kept, .stopped)
+  check(f?["completed"] as? Int64, 300); check(f?["total"] as? Int, 1000)
+  check(f?["since_progress_ms"] as? Int64, 1200); check(f?["age_ms"] as? Int64, 5200)
+  check(f?["tap"] as? Int, 1); check(f?["transfer"] as? Bool, true)
+  check(l.progress(400, 1000, 7000) == nil, true, "no task: nothing shown")
+  check(l.expired(t, 7000) == nil, true, "once")
+  // a tap after it: not stopped any more
+  _ = l.end(early: false); _ = l.begin(); check(l.kept, .none)
+  // ended before iOS ran it: its launch completes it
+  _ = l.end(early: true)
+  check(l.launched(Task(), 2, 8000), false); check(l.kept, .none)
 }
 
 print("bean check: all passed")
