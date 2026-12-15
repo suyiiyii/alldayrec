@@ -812,8 +812,8 @@ protocol BeanIo: AnyObject {
   /// The app is in the background (iOS suspends it within seconds): a fast transfer ends (wifiLoop(), wifi()).
   func away() -> Bool
   /// The fast transfer under way (BeanSync.wifiStep, from the tap to done) or not: iOS 26's continued-processing task
-  /// for all of it (FastTask), begun at the tap with the app in front
-  func fastHold(_ on: Bool)
+  /// for all of it (FastTask), begun at the tap with the app in front; `early`: over before a hotspot was asked for (a skip)
+  func fastHold(_ on: Bool, early: Bool)
   /// That task: iOS runs it (the app keeps running in the background), it stopped it (the person or resources), or none
   func fastKept() -> BeanSync.Kept
   /// Its progress: the backlog's KB read of all (syncDoneKb, syncTotalKb)
@@ -842,7 +842,7 @@ extension BeanIo {  // a link without Wi-Fi (the checks' fakes unless they say o
   func pauseAsked() -> Int? { nil }
   func pauseKeep(_ until: Int64) {}
   func pauseKept() -> Int64 { 0 }
-  func fastHold(_ on: Bool) {}
+  func fastHold(_ on: Bool, early: Bool) {}
   func fastKept() -> BeanSync.Kept { .none }
   func fastProgress(_ doneKb: Int64, _ totalKb: Int64) {}
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws { throw Bean.Fail("no Wi-Fi") }
@@ -854,6 +854,55 @@ extension BeanIo { func phoneState() -> [String: Any] { [:] }; func notification
 extension BeanIo { func heat() -> [String: Any] { [:] }; func bootNow() -> Int64 { monotonicNow() } }
 extension BeanIo { func coverage(_ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])? { nil } }
 extension BeanIo { func detach(_ work: @escaping () -> Void) { Thread.detachNewThread(work) } }
+
+/// FastTask's bookkeeping (BeanWifi.swift; here for BeanCheck, BackgroundTasks being iOS only), `T` its task. A task
+/// a tap (SU-859): 12-15 a tap 16 s after a skip went on with the skip's task, which had said 100% and 「快传结束」,
+/// and iOS expired it a second after the app went to the background; a new task a tap had run minutes there (12-14).
+final class FastLedger<T: AnyObject> {
+  private(set) var tap = 0  // taps so far: the task of tap n is submitted as id.n
+  private(set) var wanted = false, stopped = false  // stopped: iOS ended it mid-transfer
+  private(set) var task: T?
+  private var began: Int64 = 0, moved: Int64 = 0, shown: Int64 = 0  // its launch, last progress, the units shown
+
+  var kept: BeanSync.Kept { stopped ? .stopped : task != nil ? .running : .none }
+  /// The tap: its number, and the last tap's task still on (its grace after the end), to complete now
+  func begin() -> (tap: Int, old: T?) {
+    tap += 1; wanted = true; stopped = false
+    defer { task = nil }
+    return (tap, task)
+  }
+  /// iOS runs tap n's task: kept, or false (that tap over, or another since): to complete now
+  func launched(_ t: T, _ n: Int, _ now: Int64) -> Bool {
+    guard n == tap, wanted, task == nil else { return false }
+    task = t; began = now; moved = now; shown = 0
+    return true
+  }
+  /// The units of 1000 to show for doneKb of totalKb, nil while no task runs: the whole only at the end
+  func progress(_ doneKb: Int64, _ totalKb: Int64, _ now: Int64) -> Int64? {
+    guard task != nil, totalKb > 0 else { return nil }
+    shown = min(999, doneKb * 1000 / totalKb); moved = now
+    return shown
+  }
+  /// The transfer over: its task, completed now when `early` (a skip, no hotspot asked for: nothing to go back to BLE
+  /// from), else after the grace (graceOver(tap))
+  func end(early: Bool) -> (tap: Int, task: T?) {
+    wanted = false; stopped = false
+    defer { if early { task = nil } }
+    return (tap, task)
+  }
+  /// Tap n's grace over: its task to complete, unless another tap took it (begin()) or iOS ended it
+  func graceOver(_ n: Int) -> T? {
+    guard n == tap, !wanted, let t = task else { return nil }
+    task = nil
+    return t
+  }
+  /// iOS expired `t`: what to log of it; nil when it is not the one on (completed already)
+  func expired(_ t: T, _ now: Int64) -> [String: Any]? {
+    guard task === t else { return nil }
+    task = nil; stopped = wanted
+    return ["tap": tap, "transfer": wanted, "completed": shown, "total": 1000, "since_progress_ms": now - moved, "age_ms": now - began]
+  }
+}
 
 /// One bean, session after session (BeanLink connects, then calls session()), as BeanSync in Bean.kt: the key exchange,
 /// its info and clock, its files, its start when idle (start(), once a connection), then one transfer at a time, as
@@ -993,7 +1042,10 @@ final class BeanSync {
     didSet {
       let on = wifiStep.map { $0["step"] as? String != "done" } ?? false
       // the screen on meanwhile, and iOS 26 keeping the app running in the background for all of it
-      if on != (fastAt > 0) { fastAt = on ? io.now() : 0; keep(); Awake.hold("bean", on); io.fastHold(on) }
+      if on != (fastAt > 0) {
+        fastAt = on ? io.now() : 0; keep(); Awake.hold("bean", on)
+        io.fastHold(on, early: oldValue?["step"] as? String == "asked")  // asked to done: no hotspot (a skip)
+      }
     }
   }
   private var fastAt: Int64 = 0  // when the fast transfer under way began (wifiStep), 0: none

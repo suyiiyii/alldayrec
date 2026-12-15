@@ -1195,18 +1195,20 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get wifiStepAsked => 'Getting the Wi‑Fi fast transfer ready…';
+  String get wifiStepAsked =>
+      'Getting the Wi‑Fi fast transfer ready; stay in the app until it joins the bean\'s Wi‑Fi…';
 
   @override
-  String get wifiStepHotspot => 'Asking the bean to open its hotspot…';
+  String get wifiStepHotspot =>
+      'Asking the bean to open its hotspot; stay in the app until it joins…';
 
   @override
   String get wifiStepJoin =>
-      'Joining the bean\'s Wi‑Fi (tap Join in the system\'s question)…';
+      'Joining the bean\'s Wi‑Fi (tap Join in the system\'s question; stay in the app)…';
 
   @override
   String wifiStepJoinAgain(Object n) {
-    return 'Joining the bean\'s Wi‑Fi… (try $n)';
+    return 'Joining the bean\'s Wi‑Fi; stay in the app… (try $n)';
   }
 
   @override
