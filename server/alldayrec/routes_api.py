@@ -19,6 +19,7 @@ from alldayrec import colocate
 from alldayrec import db
 from alldayrec import live
 from alldayrec import local_asr
+from alldayrec import local_terms
 from alldayrec import mcp_server
 from alldayrec import mcp_links
 from alldayrec import qwen_stream
@@ -134,11 +135,12 @@ async def search(response: Response, q: str = "", tag: str = "", who: str = "", 
     if sound and sound_events.model():
         if sound not in ("music", "vehicle", "quiet"):
             raise HTTPException(400, "sound is music, vehicle or quiet")
-        cs, to = await anyio.to_thread.run_sync(sound_events.search, sound, q, tag, who, after, before, limit, limiter=threads.DB)
+        cs, to = await anyio.to_thread.run_sync(sound_events.search, sound, q, tag, who, after, before, limit, True, limiter=threads.DB)
         if to:
             response.headers["X-Searched-To"] = to
         return cs
-    return await anyio.to_thread.run_sync(sound_events.with_tags, db.search(q, tag, who, after, before, limit), limiter=threads.DB)
+    return await anyio.to_thread.run_sync(
+        lambda: sound_events.with_tags(db.search(q, tag, who, after, before, limit, local=True)), limiter=threads.DB)
 
 
 @router.get("/api/sounds/day")
@@ -540,7 +542,26 @@ async def terms():
     """The 热词和术语 the owner keeps (terms, the latest set first) and the names of the people bank that go with them
     (names, the most recently in a conversation first): the hotwords the ASR engines and the prompts get (db.hotwords)."""
     own = db.terms()
-    return {"terms": own, "names": [w for w in db.hotwords() if w not in set(own)]}
+    result = {"terms": own, "names": [w for w in db.hotwords() if w not in set(own)]}
+    if local_terms.enabled():
+        def entries():
+            return local_terms.entries(db.conn(), db.kv("ignored_local_terms") or [])
+        result["local"] = await anyio.to_thread.run_sync(entries, limiter=threads.DB)
+    return result
+
+
+@router.post("/api/terms/local")
+async def toggle_local_term(body: dict):
+    if not local_terms.enabled():
+        raise HTTPException(404)
+    word, ignored = body.get("word"), body.get("ignored")
+    if not isinstance(word, str) or word not in (*local_terms.TRUSTED, *local_terms.seeds().values()) or not isinstance(ignored, bool):
+        raise HTTPException(400, "bad local term")
+    with db.tx() as c:
+        words = set(db.kv("ignored_local_terms") or [])
+        (words.add if ignored else words.discard)(word.lower())
+        db.put_kv("ignored_local_terms", sorted(words), c)
+    return await terms()
 
 
 @router.post("/api/terms")

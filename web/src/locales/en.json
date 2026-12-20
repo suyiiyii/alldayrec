@@ -1177,6 +1177,13 @@
     "remove": "Remove this term",
     "empty": "No terms yet.",
     "names": "Names added for you",
+    "local": "Local search terms",
+    "localSub": "Selected terms heard on at least 3 days in the latest 30,000 sentences join local search only. Tap one to find variants in spacing, hyphens and case. Copy a term to the field above and add it to share it with speech and summary services.",
+    "seed": "Preset",
+    "days": "Seen on {n} days",
+    "enable": "Enable",
+    "ignore": "Disable",
+    "copy": "Copy to field",
     "namesSub": "People you named on the People page are added by themselves."
   },
   "sound": {
