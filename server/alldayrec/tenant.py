@@ -94,6 +94,7 @@ class Tenant:
     store_prefix: str | None = None                  # store.S3.key: its objects' key prefix (kv s3_prefix), once read
     tags: dict = field(default_factory=lambda: {"at": 0.0, "counts": {}})
     speakers: dict = field(default_factory=lambda: {"at": 0.0, "groups": None, "vec": {}})
+    speaker_groups_lock: threading.Lock = field(default_factory=threading.Lock)
     local_terms_lock: threading.Lock = field(default_factory=threading.Lock)
     local_terms: dict = field(default_factory=dict)
     local_terms_until: float = 0.0

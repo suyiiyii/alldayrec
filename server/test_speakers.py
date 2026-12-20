@@ -106,3 +106,54 @@ def test_halves_one_live_pool():
     got = bank.halves(ms, vec)
     assert got and sorted(len(h) for h in got) == [10, 11]
     assert bank.halves([m | {"live": False} for m in ms], vec) is None  # each recorder its own pool: too few to split
+
+
+def test_batched_matches_scalar():
+    rng = np.random.default_rng(14)
+    for dtype in (np.float32, np.float64):
+        # Exact tie on two leaders kept separate by a shared conversation. Last one wins,
+        # unless a pin excludes it. Include an exact threshold and a zero vector too.
+        vs = [dict(conv=c, label=l, n=1) for c, l in [("a", "S1"), ("a", "S2"), ("b", "S1"), ("c", "S3")]]
+        vec = {speakers.key(v): np.array(e, dtype) for v, e in zip(vs, [[1, 0], [1, 0], [.5, np.sqrt(.75)], [0, 0]])}
+        for apart in (set(), {("b|S1", "a|S2")}):
+            legacy = speakers.cluster(vs, vec, .5, apart)
+            assert speakers.cluster(vs, vec, .5, apart, batched=True) == legacy
+            assert vs[2] in legacy[0 if apart else 1]
+        # Many close voices plus unrelated voices, repeated labels, known names and device pools.
+        bases = rng.normal(size=(20, 192))
+        vs = [{"conv": f"c{i//3}", "label": f"S{i%3}" if i % 17 else "Jo", "device": f"mic{i%2}",
+               "n": int(rng.integers(1, 30)), "e": (bases[i%20] + rng.normal(size=192) * (i%7)/3).astype(dtype)}
+              for i in range(240)]
+        for link in (.3, .5, .85):
+            args = vs, link, .6, {("c1|S1", "Jo")}
+            assert speakers.speakers(*args, batched=True) == speakers.speakers(*args)
+
+
+def test_warm_and_first_load_share_build(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from alldayrec import tenant
+
+    t = db.open_db(tmp_path / "t.db")
+    monkeypatch.setenv("PERSON_EVIDENCE_TENANTS", t.id)
+    started, release = Event(), Event()
+    calls = []
+
+    def build(*args, batched):
+        calls.append(batched)
+        started.set()
+        assert release.wait(5)
+        return []
+
+    monkeypatch.setattr(speakers, "speakers", build)
+    with ThreadPoolExecutor(2) as pool:
+        a = pool.submit(tenant.call, t, routes_speakers.speaker_groups)
+        assert started.wait(5)
+        b = pool.submit(tenant.call, t, routes_speakers.speaker_groups)
+        release.set()
+        assert a.result() is b.result()
+    assert calls == [True]
+    t.speakers["at"] = 0.0
+    monkeypatch.setenv("PERSON_EVIDENCE_TENANTS", "other")
+    routes_speakers.speaker_groups()
+    assert calls == [True, False]
