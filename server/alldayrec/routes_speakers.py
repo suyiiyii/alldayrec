@@ -1,6 +1,7 @@
 """Who speaks: a conversation's labels renamed, the speakers page (voices grouped across conversations), aliases, and a
 person's page and profile. The voiceprints of closed conversations and the 「哪个是你？」 card: routes_voices.py."""
 import datetime as dt
+import hashlib
 import itertools
 import json
 import logging
@@ -463,13 +464,112 @@ def describe(members: list[dict], convs: dict, called: dict[str, set[str]]) -> d
             "called": [{"name": n, "convs": cs} for n, cs in sorted(names.items(), key=lambda kv: -len(kv[1]))][:5]}
 
 
+def evidence_enabled() -> bool:
+    ids = os.environ.get("PERSON_EVIDENCE_TENANTS", "").split(",")
+    return bool(T().id) and T().id in {i.strip() for i in ids}
+
+
+def valid_hint(item: dict, name: str) -> bool:
+    c = find_conversation(item["conv"])
+    if not c or c["id"] != item["conv"] or name in c["participants"]:
+        return False
+    rows = conversation_rows(c)
+    spans = summary.not_live(db.summary(item["conv"]))
+    if item["label"] in summary.media_labels(rows, spans):
+        return False
+    request = {"who": item["label"], "name": name, "kind": item["kind"], "at": item["at"][11:19]}
+    return any(h["at"] == item["at"] and h["quote"] == item["quote"]
+               for h in hints.check({"names": [request]}, rows))
+
+
+def name_evidence() -> list[dict]:
+    """One pair per new name. No identity or reference vector is learned by reading this list."""
+    known = set(db.names()) | set(db.aliases()) | hints.NOT_NAMES
+    bank_samples = list(db.people().values())
+    pool = {}
+    checked = {}
+
+    def verified(r, name):
+        key = (r["conv"], r["label"], name, r["at"], r["quote"], r["kind"])
+        if key not in checked:
+            checked[key] = valid_hint(r, name)
+        return checked[key]
+
+    for cid, h in db.name_hints().items():
+        if not h.get("names"):
+            continue
+        summary_row = db.summary(cid)
+        for x in hints.shown(h, summary_row):
+            if not x.get("quote"):
+                continue
+            name, label = x["name"], x["who"]
+            if not (2 <= len(name) <= 20 and name.strip() == name and name.isprintable()) or name in known or speakers.ANON.fullmatch(name):
+                continue
+            if not re.fullmatch(r"S[0-9]+", label):
+                known.add(name)  # a possible alias of a named voice: leave that decision to the ordinary editor
+                continue
+            if not (v := voice_of(cid, label)):
+                continue
+            row = db.conn().execute("SELECT participants FROM conversations WHERE id = ?", (cid,)).fetchone()
+            if not row or label not in json.loads(row[0]):
+                continue
+            u = selfvoice.unit(v[0])
+            if any(samples.shape[1] != len(u) or np.max(samples @ u) >= LIKE_MIN for _, samples in bank_samples):
+                continue
+            rec = {"conv": cid, "label": label, "kind": x.get("kind"), "at": x["at"], "quote": x["quote"]}
+            pool.setdefault(name, []).append((rec, u))
+    out = []
+    apart = db.apart()
+    for name, options in pool.items():
+        if name in known:
+            continue
+        options.sort(key=lambda e: e[0]["at"], reverse=True)
+        for (a, u), (b, v) in itertools.combinations(options, 2):
+            if a["conv"] == b["conv"] or a["at"][:10] == b["at"][:10] or u.shape != v.shape or not (u @ v >= 0.70):
+                continue
+            keys = [voice_key(a), voice_key(b)]
+            if (keys[0], keys[1]) in apart or (keys[1], keys[0]) in apart:
+                continue
+            pair = [a, b]
+            if not all(verified(r, name) for r in pair):
+                continue
+            token = hashlib.sha256(json.dumps([name, pair]).encode() + u.tobytes() + v.tobytes()).hexdigest()
+            if not db.kv("dismissed-pair:" + token):
+                out.append({"name": name, "pair": pair, "id": token})
+            break
+    return sorted(out, key=lambda e: e["pair"][0]["at"], reverse=True)
+
+
+@router.post("/api/speakers/evidence")
+async def decide_evidence(body: dict):
+    """Accept only the two voices actually reviewed, while the same evidence is still available."""
+    if not evidence_enabled():
+        raise HTTPException(404)
+    if body.get("action") not in ("dismiss", "confirm"):
+        raise HTTPException(400, "bad action")
+    pairs = await anyio.to_thread.run_sync(name_evidence, limiter=threads.DB)
+    current = next((p for p in pairs if p["id"] == body.get("id")), None)
+    if not current:
+        raise HTTPException(409, "[speakers_changed] 说话人分组已经变了，刷新页面再试")
+    if body["action"] == "dismiss":
+        db.put_kv("dismissed-pair:" + current["id"], True)
+        return {"renamed": 0}
+    for item in current["pair"]:
+        if not valid_hint(item, current["name"]) or name_check([(item["conv"], item["label"])], current["name"]):
+            raise HTTPException(409, "[speakers_changed] 说话人分组已经变了，刷新页面再试")
+    return await speaker_name({"voices": [voice_key(item) for item in current["pair"]], "name": current["name"]})
+
+
 @router.get("/api/speakers")
 async def speaker_list(others: bool = False):
     """The speakers page's cards of people (named, or OTHERS_MIN_S of speech over OTHERS_MIN_CONVS conversations) and
     how many other voices there are; ?others=1 the cards of those. Cards as the page shows them (the home uplink is slow:
     whole groups were 706 KB on one instance); GET /api/speakers/{id} has a group whole, its member voices with it."""
     gs = await anyio.to_thread.run_sync(speaker_groups, limiter=threads.DB)
-    return {"cards": [{**card(g), "id": g["id"], "name": g["name"], "suggested": [{**card(x), "id": x["id"], "score": x["score"]} for x in g["suggested"]]}
+    extra = {}
+    if not others and evidence_enabled():
+        extra["evidence"] = await anyio.to_thread.run_sync(name_evidence, limiter=threads.DB)
+    return {**extra, "cards": [{**card(g), "id": g["id"], "name": g["name"], "suggested": [{**card(x), "id": x["id"], "score": x["score"]} for x in g["suggested"]]}
                       for g in gs if g["minor"] == others],
             "others": sum(g["minor"] for g in gs)}
 
@@ -733,6 +833,36 @@ async def alias_set(body: dict):
     return db.aliases()
 
 
+def latest_speech(name: str, convs: list[dict], through: str = "") -> list[dict]:
+    """One direct quote per conversation. A summary mentioning the person is not a turn."""
+    result = []
+    for c in sorted(convs, key=lambda c: c["end"], reverse=True):
+        if through and c["start"][:10] > through:
+            continue
+        if len(result) >= 5 and c["end"] <= result[4]["at"]:
+            break
+        spans = summary.not_live(c.get("summary"))
+        for r in db.conn().execute(
+                "SELECT start, text FROM sentences WHERE start >= ? AND start <= ? AND speaker = ? "
+                "AND (? IS NULL OR source = ?) AND NOT coalesce(music, 0) AND text != '' ORDER BY start DESC",
+                (c["start"], min(c["end"], through + "Z") if through else c["end"], name, c.get("device"), c.get("device"))):
+            if not summary.in_media(r, spans):
+                result.append({"conv": c["id"], "at": r["start"], "quote": r["text"][:100]})
+                result.sort(key=lambda x: x["at"], reverse=True)
+                break
+    return result[:5]
+
+
+@router.get("/api/person/{name}/speech")
+async def person_speech(name: str, through: str = ""):
+    """Last non-media turn per conversation, up to five through the given date (YYYY-MM-DD)."""
+    if not evidence_enabled():
+        raise HTTPException(404)
+    def read():
+        return latest_speech(name, [c for c in all_conversations() if name in (c.get("participants") or [])], through)
+    return await anyio.to_thread.run_sync(read, limiter=threads.DB)
+
+
 @router.get("/api/person/{name}")
 async def person(name: str):
     """Everything about one named speaker: their conversations newest first with what they said there, the todos they
@@ -761,7 +891,10 @@ async def person(name: str):
     pf = db.profile(name)
     if pf and T().persona_v2 and not await anyio.to_thread.run_sync(profile_stands, pf, limiter=threads.DB):
         pf = None  # made from labels or words since changed (or by v1): void, made again on the next click
-    return {"name": name, "count": len(convs), "first": convs[-1]["start"], "last": convs[0]["start"],
+    extra = {}
+    if evidence_enabled():
+        extra["speech"] = await anyio.to_thread.run_sync(latest_speech, name, convs, limiter=threads.DB)
+    return {**extra, "name": name, "count": len(convs), "first": convs[-1]["start"], "last": convs[0]["start"],
             "aliases": sorted(a for a, n in db.aliases().items() if n == name),
             "profile": pf, "profile_newer": sum(c["start"] > pf["upto"] for c in convs) if pf and pf.get("upto") else 0,
             "with": top(co, 6), "tags": top(tags, 8), "theirs": theirs, "mine": mine, "conversations": out}

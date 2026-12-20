@@ -14,6 +14,7 @@ import {
   type Sample,
   type Speaker,
   type SpeakerList,
+  type NameEvidence,
   type Voice,
 } from "../lib/api";
 import { play, player } from "../lib/audio";
@@ -42,6 +43,29 @@ const groups = ref<Speaker[]>([]),
 const cards = new Map<string, ReturnType<typeof useMutation>>();
 const card = (id: string) => cards.get(id) ?? cards.set(id, useMutation()).get(id)!;
 
+const evidence = ref<NameEvidence[]>([]);
+const confirming = ref("");
+const deciding = ref(false);
+async function decide(item: NameEvidence, action: "dismiss" | "confirm") {
+  if (deciding.value) return;
+  deciding.value = true;
+  try {
+    const r = await post<{ undo?: string }>("/api/speakers/evidence", { id: item.id, action });
+    if (r.undo)
+      toast(t("evidence.saved", { name: item.name }), {
+        undo: () => void undo(r.undo!),
+        ms: 10000,
+      });
+    evidence.value = evidence.value.filter((x) => x.id !== item.id);
+    await load();
+  } catch (e) {
+    toast((e as Error).message);
+    await load();
+  } finally {
+    confirming.value = "";
+    deciding.value = false;
+  }
+}
 async function load() {
   try {
     const [r, n, o] = await Promise.all([
@@ -50,6 +74,7 @@ async function load() {
       othersOpen.value ? get<SpeakerList>("/api/speakers?others=1") : null,
     ]);
     [groups.value, othersN.value, names.value] = [r.cards, r.others, n];
+    evidence.value = r.evidence ?? [];
     if (o) others.value = o.cards;
     failed.value = null;
   } catch (e) {
@@ -245,6 +270,43 @@ async function detach(g: Speaker, v: Voice) {
   <AppHeader />
   <main>
     <h1>{{ t("title.people") }}</h1>
+    <section v-for="item in evidence" :key="item.id" class="card evidence">
+      <strong>{{ t("evidence.ask", { name: item.name }) }}</strong>
+      <p class="meta">{{ t("evidence.detail") }}</p>
+      <RouterLink
+        v-for="row in item.pair"
+        :key="row.conv"
+        class="proof"
+        :to="'/c/' + row.conv + '#' + encodeURIComponent(row.at)"
+      >
+        {{ row.at.slice(0, 10) }} · {{ row.label }} · {{ t("evidence.listen") }}
+        <span>{{ row.quote }}</span>
+      </RouterLink>
+      <template v-if="confirming === item.id">
+        <p>{{ t("evidence.scope", { name: item.name }) }}</p>
+        <div class="actions">
+          <button :disabled="deciding" @click="decide(item, 'confirm')">
+            {{ t("evidence.confirm") }}
+          </button>
+          <button class="btn-ghost" :disabled="deciding" @click="confirming = ''">
+            {{ t("speakers.cancel") }}
+          </button>
+        </div>
+      </template>
+      <div v-else class="actions">
+        <button :disabled="deciding" @click="confirming = item.id">{{ t("evidence.yes") }}</button>
+        <button class="btn-ghost" :disabled="deciding" @click="decide(item, 'dismiss')">
+          {{ t("evidence.no") }}
+        </button>
+        <button
+          class="btn-ghost"
+          :disabled="deciding"
+          @click="evidence = evidence.filter((x) => x.id !== item.id)"
+        >
+          {{ t("evidence.later") }}
+        </button>
+      </div>
+    </section>
     <div v-if="groups.length" class="tabs">
       <button class="chip" :class="{ on: filter === 'all' }" @click="filter = 'all'">
         {{ t("speakers.all", { n: groups.length }) }}
@@ -536,6 +598,19 @@ async function detach(g: Speaker, v: Voice) {
 </template>
 
 <style scoped>
+.evidence {
+  overflow-wrap: anywhere;
+}
+.proof {
+  display: block;
+  padding: var(--space-2) 0;
+  font-size: 14px;
+}
+.proof span {
+  display: block;
+  color: var(--text);
+}
+
 h1 {
   margin: var(--space-4) 0 var(--space-3);
 }

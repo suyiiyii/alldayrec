@@ -10,6 +10,7 @@ import { errorTitle, get, post } from "../lib/api";
 interface Terms {
   terms: string[];
   names: string[];
+  local?: { word: string; seed: boolean; days: number; ignored: boolean }[];
 }
 const data = ref<Terms | null>(null);
 const text = ref(""),
@@ -27,6 +28,19 @@ async function save(term: string, old = "") {
   } catch (e) {
     error.value = (e as Error).message;
     errorTip.value = errorTitle(e);
+  }
+}
+const busy = ref(false);
+async function toggle(word: string, ignored: boolean) {
+  busy.value = true;
+  error.value = "";
+  try {
+    data.value = await post<Terms>("/api/terms/local", { word, ignored });
+  } catch (e) {
+    error.value = (e as Error).message;
+    errorTip.value = errorTitle(e);
+  } finally {
+    busy.value = false;
   }
 }
 function edit(term: string) {
@@ -50,11 +64,7 @@ function edit(term: string) {
           @keydown.enter="text.trim() && save(text.trim(), editing)"
           @keydown.esc="text = editing = ''"
         />
-        <button
-          class="btn"
-          :disabled="!text.trim()"
-          @click="save(text.trim(), editing)"
-        >
+        <button class="btn" :disabled="!text.trim()" @click="save(text.trim(), editing)">
           {{ editing ? t("terms.save") : t("terms.addButton") }}
         </button>
       </div>
@@ -75,6 +85,34 @@ function edit(term: string) {
         <span v-for="w in data.names" :key="w" class="tag">{{ w }}</span>
       </div>
     </section>
+    <section v-if="data?.local?.length" class="card">
+      <h2>{{ t("terms.local") }}</h2>
+      <p class="muted">{{ t("terms.localSub") }}</p>
+      <div v-for="item in data.local" :key="item.word" class="entry">
+        <div>
+          <RouterLink :to="{ path: '/', query: { q: item.word } }"
+            ><strong>{{ item.word }}</strong></RouterLink
+          >
+          <div class="muted">
+            {{ item.seed ? t("terms.seed") : t("terms.days", { n: item.days }) }}
+          </div>
+        </div>
+        <button class="btn" :disabled="busy" @click="toggle(item.word, !item.ignored)">
+          {{ item.ignored ? t("terms.enable") : t("terms.ignore") }}
+        </button>
+        <button
+          v-if="!data.terms.includes(item.word)"
+          class="btn"
+          @click="
+            text = item.word;
+            editing = '';
+            box?.focus();
+          "
+        >
+          {{ t("terms.copy") }}
+        </button>
+      </div>
+    </section>
   </main>
 </template>
 
@@ -92,6 +130,17 @@ main > .muted,
 }
 .card + .card {
   margin-top: var(--space-3);
+}
+.entry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+  margin-top: var(--space-3);
+}
+.entry > div {
+  margin-right: auto;
+  overflow-wrap: anywhere;
 }
 .add {
   display: flex;

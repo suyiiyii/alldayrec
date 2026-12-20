@@ -27,6 +27,13 @@ The server serves the web pages (`web/` builds into `server/alldayrec/static/dis
 | `/import` | 导入录音 (Import recordings) | Uploads the audio files you pick onto the timeline and lists past imports. See [How to import recordings you already have](../how-to/import-recordings.md) |
 | `/terms` | 热词和术语 (Terms) | Add, change and remove terms; the names added for you are listed below them. See [How to add terms](../how-to/add-terms.md) |
 
+### Speaker evidence
+
+Set `PERSON_EVIDENCE_TENANTS` to a comma-separated list of tenant IDs on the server. Leave it empty to disable both features.
+
+- **People** offers two similar voices called the same name on different days. Use **Listen** to check the source. Only **Same person** followed by **Confirm both** names the two labels and starts the usual voice learning. You can undo the change from the notification. **Later** hides the pair temporarily. **Dismiss pair** remembers your decision.
+- Open a named person's **Recent speech** and pick a date to see up to five conversations through that date. Each link opens the last line attributed to the speaker, excluding marked music and media. Labels may be wrong. Hearing a voice does not establish that you met in person.
+
 ### Web recording (`/record`)
 
 - Source: **本机麦克风** (This device's microphone), or **蓝牙录音硬件** (Bluetooth recorder; the browser must support Web Bluetooth).

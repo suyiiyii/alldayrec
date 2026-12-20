@@ -94,6 +94,9 @@ class Tenant:
     store_prefix: str | None = None                  # store.S3.key: its objects' key prefix (kv s3_prefix), once read
     tags: dict = field(default_factory=lambda: {"at": 0.0, "counts": {}})
     speakers: dict = field(default_factory=lambda: {"at": 0.0, "groups": None, "vec": {}})
+    local_terms_lock: threading.Lock = field(default_factory=threading.Lock)
+    local_terms: dict = field(default_factory=dict)
+    local_terms_until: float = 0.0
     hotwords: dict = field(default_factory=lambda: {"at": 0.0, "words": []})  # db.hotwords, a few seconds old at most
     undo: dict = field(default_factory=dict)        # renames that can be taken back, by undo id (routes_speakers.keep_undo)
     requests: dict = field(default_factory=dict)    # its HTTP requests this minute by (method, route, status): (ms, bytes) each (perf)
