@@ -989,6 +989,22 @@
     "togetherDone": "{n} more conversation renamed, rewriting its summary | {n} more conversations renamed, rewriting their summaries",
     "twoPeople": "These sound like two people: split the card on the People page first"
   },
+  "evidence": {
+    "ask": "Are both voices {name}?",
+    "detail": "The same name came up on different days, with similar voices. Listen to the call and response before deciding.",
+    "listen": "Listen",
+    "scope": "Name only the two speakers shown above {name} and learn their voice for future recognition.",
+    "confirm": "Confirm both",
+    "yes": "Same person",
+    "no": "Dismiss pair",
+    "later": "Later",
+    "saved": "Named both voices {name}",
+    "recent": "Recent speech",
+    "direct": "Last line per conversation with this speaker label. Mentions alone do not count.",
+    "until": "Through",
+    "reset": "Latest",
+    "none": "No speech through this date."
+  },
   "speakers": {
     "voice": "Voice {n}",
     "quoted": "“{name}”",
@@ -1177,6 +1193,13 @@
     "remove": "Remove this term",
     "empty": "No terms yet.",
     "names": "Names added for you",
+    "local": "Local search terms",
+    "localSub": "Selected terms heard on at least 3 days in the latest 30,000 sentences join local search only. Tap one to find variants in spacing, hyphens and case. Copy a term to the field above and add it to share it with speech and summary services.",
+    "seed": "Preset",
+    "days": "Seen on {n} days",
+    "enable": "Enable",
+    "ignore": "Disable",
+    "copy": "Copy to field",
     "namesSub": "People you named on the People page are added by themselves."
   },
   "sound": {

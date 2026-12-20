@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+from alldayrec import local_terms
 from alldayrec import tenant
 
 SCHEMA = """
@@ -307,6 +308,8 @@ def _functions(c: sqlite3.Connection):
     """Row access and search()'s function, once per connection: redefining a function while a statement on the
     connection is still stepping fails."""
     c.row_factory = sqlite3.Row
+    c.create_function("local_metadata", 2, local_terms.metadata, deterministic=True)
+    c.create_function("local_match", 2, local_terms.matches, deterministic=True)
     c.create_function("metadata_contains", 2, _metadata_contains, deterministic=True)
 
 
@@ -562,11 +565,11 @@ def _metadata_contains(fields: str | None, q: str) -> bool:
     return q in json.dumps(meta, ensure_ascii=False).lower()
 
 
-def search(q: str = "", tag: str = "", who: str = "", after: str = "", before: str = "", limit: int = 30) -> list[dict]:
+def search(q: str = "", tag: str = "", who: str = "", after: str = "", before: str = "", limit: int = 30, local: bool = False) -> list[dict]:
     """Closed conversations newest first, with metadata/transcript filters and start in [after, before).
 
     JSON1 handles membership/extraction; Python retains the metadata search's Unicode
-    and serialization semantics. Transcript matching remains case-sensitive instr().
+    and serialization semantics. Only the web search can opt into local spelling variants for whole terms.
     """
     clauses, args = [], []
     for value, clause in (
@@ -579,11 +582,15 @@ def search(q: str = "", tag: str = "", who: str = "", after: str = "", before: s
             clauses.append(clause)
             args.append(value)
     if q:
-        clauses.append("""(metadata_contains(json_extract(s.body, '$.title', '$.summary', '$.tags', '$.todos', '$.decisions'), ?)
+        rx = local_terms.query(conn(), q, kv("ignored_local_terms") or []) if local and local_terms.enabled() else None
+        fields = "json_extract(s.body, '$.title', '$.summary', '$.tags', '$.todos', '$.decisions')"
+        variants = f" OR local_metadata({fields}, ?)" if rx else ""
+        spelling = " OR local_match(t.text, ?)" if rx else ""
+        clauses.append(f"""(metadata_contains({fields}, ?){variants}
             OR EXISTS (SELECT 1 FROM sentences t
                        WHERE t.start >= c.start AND t.start <= c.end
-                       AND (c.device IS NULL OR t.source = c.device) AND instr(t.text, ?)))""")
-        args.extend((q.lower(), q))
+                       AND (c.device IS NULL OR t.source = c.device) AND (instr(t.text, ?){spelling})))""")
+        args.extend((q.lower(), rx, q, rx) if rx else (q.lower(), q))
     query = "SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
     if clauses:
         query += " WHERE " + " AND ".join(clauses)

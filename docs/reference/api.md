@@ -344,6 +344,12 @@ type: reference
 | `GET` | The 热词和术语 the owner keeps (terms, the latest set first) and the names of the people bank that go with them (names, the most recently in a conversation first): the hotwords the ASR engines and the prompts get (db.hotwords). | — |
 | `POST` | A term added (term), changed (old to term) or dropped (old alone). | body: JSON object |
 
+### `/api/terms/local`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Disable (ignored: true) or restore (ignored: false) local search variants for one word. | body: JSON object |
+
 ### `/api/conversation/{conv_id}`
 
 | 方法 | 说明 | 参数 |
@@ -405,6 +411,12 @@ type: reference
 |---|---|---|
 | `POST` | Takes back a rename, merge or 拆开 by the undo id its answer gave: the rows, the participants, the voices, pins and name hints as they were, the summaries redone, what the renamed sentences taught the people bank (the ledger, bank.py) both ways, the centroid a 「这是我」 added to 我's voiceprint dropped. 409 when the id is unknown (taken back already, too old, the server restarted) or a conversation changed since. | body: JSON object |
 
+### `/api/speakers/evidence`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Accept only the two voices actually reviewed, while the same evidence is still available. | body: JSON object |
+
 ### `/api/speakers`
 
 | 方法 | 说明 | 参数 |
@@ -453,6 +465,12 @@ type: reference
 |---|---|---|
 | `GET` | （无说明） | — |
 | `POST` | Another way a person is called (A哥 for A): hints with it suggest the name. | body: JSON object |
+
+### `/api/person/{name}/speech`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `GET` | Last non-media turn per conversation, up to five through the given date (YYYY-MM-DD). | `name` (path, string)<br>`through?` (query, string) |
 
 ### `/api/person/{name}`
 
@@ -514,7 +532,7 @@ type: reference
 
 | 方法 | 说明 | 参数 |
 |---|---|---|
-| `GET` | 导出音频: a conversation's [start, end] of its device's audio as the conversation player plays it (its gain; a conversation without a device: its first row's device, as the page's player), silence where none was kept, as a file: m4a (AAC mono 48 kbps) or wav (16 kHz mono 16 bit). | `conv_id` (path, string)<br>`fmt?` (query, string) |
+| `GET` | 导出音频: a conversation's [start, end] of its device's audio as the conversation player plays it (its gain; a conversation without a device: its first row's device, as the page's player), silence where none was kept, as a file: m4a (AAC mono 48 kbps, sent once encoded) or wav (16 kHz mono 16 bit, sent as it is cut). | `conv_id` (path, string)<br>`fmt?` (query, string) |
 
 ### `/api/listen`
 
