@@ -348,7 +348,7 @@ type: reference
 
 | 方法 | 说明 | 参数 |
 |---|---|---|
-| `POST` | （无说明） | body: JSON object |
+| `POST` | Disable (ignored: true) or restore (ignored: false) local search variants for one word. | body: JSON object |
 
 ### `/api/conversation/{conv_id}`
 

@@ -348,7 +348,7 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `POST` | (no docstring) | body: JSON object |
+| `POST` | Disable (ignored: true) or restore (ignored: false) local search variants for one word. | body: JSON object |
 
 ### `/api/conversation/{conv_id}`
 
