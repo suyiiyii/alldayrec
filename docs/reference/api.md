@@ -344,6 +344,12 @@ type: reference
 | `GET` | The 热词和术语 the owner keeps (terms, the latest set first) and the names of the people bank that go with them (names, the most recently in a conversation first): the hotwords the ASR engines and the prompts get (db.hotwords). | — |
 | `POST` | A term added (term), changed (old to term) or dropped (old alone). | body: JSON object |
 
+### `/api/terms/local`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | （无说明） | body: JSON object |
+
 ### `/api/conversation/{conv_id}`
 
 | 方法 | 说明 | 参数 |
