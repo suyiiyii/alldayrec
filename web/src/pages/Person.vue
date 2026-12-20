@@ -6,6 +6,7 @@ import Icon from "../components/Icon.vue";
 import { t } from "../i18n";
 import { errorTitle, get, hhmm, post, type Person, type Profile } from "../lib/api";
 import { heard } from "../lib/calendar";
+import { toast } from "../lib/toast";
 import { labelText, speakerLabel } from "../lib/speakers";
 
 const props = defineProps<{ name: string }>();
@@ -14,13 +15,40 @@ const p = ref<Person | null>(null),
   shown = ref(20),
   allMine = ref(false);
 
+const beforeDay = ref("");
+const recent = ref<Person["speech"]>();
+watch(beforeDay, async (day, _, cleanup) => {
+  let active = true;
+  cleanup(() => {
+    active = false;
+  });
+  recent.value = undefined;
+  if (!day) {
+    recent.value = p.value?.speech;
+    return;
+  }
+  try {
+    const rows = await get<Person["speech"]>(
+      "/api/person/" + encodeURIComponent(props.name) + "/speech",
+      { through: day },
+    );
+    if (active) recent.value = rows;
+  } catch (e) {
+    if (active) {
+      toast((e as Error).message);
+      beforeDay.value = "";
+    }
+  }
+});
 watch(
   () => props.name,
   async () => {
+    beforeDay.value = "";
     p.value = null;
     missing.value = false;
     try {
       p.value = await get<Person>(`/api/person/${encodeURIComponent(props.name)}`);
+      recent.value = p.value.speech;
       document.title = props.name;
     } catch {
       missing.value = true;
@@ -147,6 +175,23 @@ function anchor(e: MouseEvent, id: string) {
         </div>
       </section>
 
+      <section v-if="p.speech?.length" class="card">
+        <h2>{{ t("evidence.recent") }}</h2>
+        <p class="muted">{{ t("evidence.direct") }}</p>
+        <label>{{ t("evidence.until") }} <input v-model="beforeDay" type="date" /></label>
+        <button v-if="beforeDay" class="btn-ghost" @click="beforeDay = ''">
+          {{ t("evidence.reset") }}
+        </button>
+        <ul class="items">
+          <li v-for="row in recent" :key="row.conv">
+            <RouterLink :to="link(row.conv, row.at)"
+              >{{ day(row.at) }} {{ hhmm(row.at) }} · {{ t("evidence.listen") }}</RouterLink
+            >
+            <div style="overflow-wrap: anywhere">{{ row.quote }}</div>
+          </li>
+        </ul>
+        <p v-if="recent && !recent.length" class="muted">{{ t("evidence.none") }}</p>
+      </section>
       <section v-if="p.mine.length" id="mine" class="card">
         <h2>{{ t("person.mineTitle", { name: p.name }) }}</h2>
         <ul class="items">

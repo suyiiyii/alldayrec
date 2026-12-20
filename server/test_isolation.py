@@ -172,6 +172,8 @@ REQUESTS = {
     ("POST", "/api/conversation/{conv_id}/summarize"): ("POST", f"/api/conversation/{CID}/summarize", {}),
     ("GET", "/api/names"): ("GET", "/api/names", {}),
     ("POST", "/api/conversation/{conv_id}/rename"): ("POST", f"/api/conversation/{CID}/rename", dict(json={"from": "S1", "to": "MARKa人"})),
+    ("POST", "/api/speakers/evidence"): ("POST", "/api/speakers/evidence", dict(json={"id": "unknown", "action": "confirm"})),
+    ("GET", "/api/person/{name}/speech"): ("GET", "/api/person/MARKa人/speech", {}),
     ("GET", "/api/speakers"): ("GET", "/api/speakers", {}),
     ("GET", "/api/speakers/{gid}"): ("GET", "/api/speakers/{gid}", {}),  # gid: the first group a's /api/speakers lists
     ("GET", "/api/speakers/{gid}/halves"): ("GET", "/api/speakers/{gid}/halves", {}),
@@ -259,6 +261,7 @@ def test_routes(two, monkeypatch):
     """a's token through every route: a's data, never b's (in the answer, in what the model is sent), b's store and
     files untouched; b's own token sees b's."""
     a, b = two
+    monkeypatch.setenv("PERSON_EVIDENCE_TENANTS", "a")
     prompts, kinds = [], set()
 
     def more():  # a's conversation as two talks around a 130 s pause, for POST /api/split

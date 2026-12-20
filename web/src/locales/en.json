@@ -989,6 +989,22 @@
     "togetherDone": "{n} more conversation renamed, rewriting its summary | {n} more conversations renamed, rewriting their summaries",
     "twoPeople": "These sound like two people: split the card on the People page first"
   },
+  "evidence": {
+    "ask": "Are both voices {name}?",
+    "detail": "The same name came up on different days, with similar voices. Listen to the call and response before deciding.",
+    "listen": "Listen",
+    "scope": "Name only the two speakers shown above {name} and learn their voice for future recognition.",
+    "confirm": "Confirm both",
+    "yes": "Same person",
+    "no": "Dismiss pair",
+    "later": "Later",
+    "saved": "Named both voices {name}",
+    "recent": "Recent speech",
+    "direct": "Last line per conversation with this speaker label. Mentions alone do not count.",
+    "until": "Through",
+    "reset": "Latest",
+    "none": "No speech through this date."
+  },
   "speakers": {
     "voice": "Voice {n}",
     "quoted": "“{name}”",

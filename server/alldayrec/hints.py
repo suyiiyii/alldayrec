@@ -67,7 +67,8 @@ def shown(h: dict | None, s: dict | None) -> list[dict]:
     """The names the pages offer of one conversation's hints (h) with its summary (s): none on a label that is no
     one (外放媒体 of old history, asked before check skipped them) nor said inside media played aloud."""
     spans = summary.not_live(s)
-    return [x for x in (h or {}).get("names", []) if x["who"] not in IGNORE and not summary.in_media({"start": x["at"]}, spans)]
+    return [x for x in (h or {}).get("names", []) if isinstance(x, dict) and x.get("who") and x["who"] not in IGNORE
+            and x.get("name") and x.get("at") and not summary.in_media({"start": x["at"]}, spans)]
 
 
 def canon(name: str, aliases: dict[str, str]) -> str:
