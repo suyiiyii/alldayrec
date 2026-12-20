@@ -185,6 +185,7 @@ REQUESTS = {
     ("GET", "/api/aliases"): ("GET", "/api/aliases", {}),
     ("POST", "/api/aliases"): ("POST", "/api/aliases", dict(json={"alias": "王哥", "name": "老王"})),
     ("GET", "/api/terms"): ("GET", "/api/terms", {}),
+    ("POST", "/api/terms/local"): ("POST", "/api/terms/local", dict(json={"word": "AllDayRec", "ignored": True})),
     ("POST", "/api/terms"): ("POST", "/api/terms", dict(json={"term": "灵犀"})),
     ("GET", "/api/person/{name}"): ("GET", "/api/person/MARKa人", {}),
     ("POST", "/api/person/{name}/profile"): ("POST", "/api/person/MARKa人/profile", {}),
@@ -262,6 +263,7 @@ def test_routes(two, monkeypatch):
     files untouched; b's own token sees b's."""
     a, b = two
     monkeypatch.setenv("PERSON_EVIDENCE_TENANTS", "a")
+    monkeypatch.setenv("LOCAL_TERMS_TENANTS", "a")
     prompts, kinds = [], set()
 
     def more():  # a's conversation as two talks around a 130 s pause, for POST /api/split
@@ -299,8 +301,15 @@ def test_routes(two, monkeypatch):
                 headers = kw.pop("headers", {})
                 assert (await c.request(method, path, headers=headers, **kw)).status_code == 401, (key, "no token: refused")
                 r = await c.request(method, path, headers={**as_a, **headers}, **kw)
+                if path == "/api/terms/local":
+                    assert r.status_code == 200
                 assert r.status_code < 500, (key, r.status_code, r.text[:300])
                 assert b"MARKb" not in r.content and b'"tb"' not in r.content, (key, r.text[:300])
+            local = (await c.get("/api/terms", headers=as_a)).json()["local"]
+            assert any(item["word"] == "AllDayRec" and item["ignored"] for item in local)
+            as_b = {"Authorization": "Bearer tb"}
+            assert "local" not in (await c.get("/api/terms", headers=as_b)).json()
+            assert (await c.post("/api/terms/local", headers=as_b, json={"word": "AllDayRec", "ignored": True})).status_code == 404
             assert (await c.get("/api/app-setup", headers=as_a)).json() == {"token": "ta"}
             got = (await c.get(f"/api/conversation/{CID}", headers={"Authorization": "Bearer tb"})).json()
             assert got["summary"]["title"] == "MARKb 标题" and "MARKa" not in json.dumps(got, ensure_ascii=False), "b's token: b's"
@@ -316,7 +325,8 @@ def test_routes(two, monkeypatch):
     assert snapshot(b) == before, "nothing of b's changed"
     assert "split" in kinds and tenant.call(a, lambda: [c["start"][11:19] for c in db.conversations(TODAY, "9999")]) == ["10:00:00", "10:06:00"]
     timed = lambda t: tenant.call(t, lambda: {r[0] for r in db.conn().execute("SELECT route FROM perf_requests")})
-    assert timed(b) == {"/api/status", "/api/conversation/{conv_id}", "/api/phone-spans"} and "/api/perf" in timed(a), "each request timed in its own store"
+    expected = {"/api/status", "/api/conversation/{conv_id}", "/api/phone-spans", "/api/terms", "/api/terms/local"}
+    assert timed(b) == expected and "/api/perf" in timed(a), "each request timed in its own store"
     assert b.events[-1]["text"] == "MARKb" and len(b.events) == 1 and b.devices[DEV].conversation["note"] == "MARKb"
     assert a.chunks and b.chunks is None, "the upload is a's"
     assert a.lang == "en" and b.lang == "zh", "a's PUT /api/lang is a's"

@@ -552,6 +552,7 @@ async def terms():
 
 @router.post("/api/terms/local")
 async def toggle_local_term(body: dict):
+    """Disable (ignored: true) or restore (ignored: false) local search variants for one word. Returns the updated terms."""
     if not local_terms.enabled():
         raise HTTPException(404)
     word, ignored = body.get("word"), body.get("ignored")
