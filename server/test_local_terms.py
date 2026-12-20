@@ -52,6 +52,9 @@ def test_recent_days(tmp_path, monkeypatch):
     for i, music in [(1, 0), (2, 0), (2, 0), (3, 1)]:
         d = f"2026-12-0{i}"
         db.conn().execute("INSERT INTO sentences(id,start,end,text,music) VALUES ('x',?,?,'USB 录 音 豆',?)", (d, d, music))
+    for date in ["2026-11-01", "2026-11-02", "2026-11-03"]:
+        db.conn().executemany("INSERT INTO sentences(id,start,end,text) VALUES ('y',?,?,?)",
+                              [(date+"T00:01", date+"T00:02", "Fi"), (date+"T00:03", date+"T00:04", "Wi")])
     assert search("USB") == []
     db.conn().execute("UPDATE sentences SET music=0")
     t.local_terms_until = 0
@@ -60,3 +63,30 @@ def test_recent_days(tmp_path, monkeypatch):
     assert not db.hotwords()
     db.open_db(tmp_path / "other.db")
     assert all(i["seed"] for i in anyio.run(routes_api.terms)["local"])
+
+
+def test_alias_prefilter_keeps_escaped_metadata_and_boundaries(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCAL_TERMS_TENANTS", "local")
+    monkeypatch.setenv("LOCAL_TERMS_SEEDS", '{"local":["Kit","录音笔","null"]}')
+    db.open_db(tmp_path / "terms.db")
+    add(0, summary={"title": "Kit"})
+    add(1, summary={"title": "录-音 笔"})
+    add(2)
+    db.conn().execute("UPDATE summaries SET body = ? WHERE conversation = '1'", (r'{"title":"\u5f55-\u97f3 \u7b14"}',))
+    assert search("kit") == ["0"]
+    assert search("录音笔") == ["1"]
+    assert search("null") == ["2", "1", "0"]
+
+
+def test_alias_search_limits_python_calls(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCAL_TERMS_TENANTS", "local")
+    db.open_db(tmp_path / "calls.db")
+    start, end = add(0, summary={"title": "Unrelated"})
+    c = db.conn()
+    c.executemany("INSERT INTO sentences(id,start,end,text) VALUES ('x',?,?,?)",
+                  [(start, end, "another spelling")] * 100 + [(start, end, "all-day RECorder"), (start, end, "all day rec")])
+    calls = []
+    from alldayrec import local_terms
+    c.create_function("local_match", 2, lambda s, rx: calls.append(s) or local_terms.matches(s, rx))
+    assert len(db.search(q="AllDayRec", local=True)) == 1
+    assert calls == ["all-day RECorder", "all day rec"]

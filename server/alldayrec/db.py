@@ -308,7 +308,7 @@ def _functions(c: sqlite3.Connection):
     """Row access and search()'s function, once per connection: redefining a function while a statement on the
     connection is still stepping fails."""
     c.row_factory = sqlite3.Row
-    c.create_function("local_metadata", 2, local_terms.metadata, deterministic=True)
+    c.create_function("metadata_contains", 3, _metadata_contains, deterministic=True)
     c.create_function("local_match", 2, local_terms.matches, deterministic=True)
     c.create_function("metadata_contains", 2, _metadata_contains, deterministic=True)
 
@@ -558,11 +558,11 @@ def last_conversation(device: str, since: str) -> dict | None:
     return {**_conversation(r), "summary": json.loads(r["body"]) if r["body"] else None} if r else None
 
 
-def _metadata_contains(fields: str | None, q: str) -> bool:
+def _metadata_contains(fields: str | None, q: str, rx: str | None = None) -> bool:
     # Keep Python's Unicode lower() and JSON spacing/escaping: queries may themselves
     # contain JSON punctuation. SQLite extracts only the searchable fields, not the body.
     meta = json.loads(fields) if fields else [None] * 5
-    return q in json.dumps(meta, ensure_ascii=False).lower()
+    return q in json.dumps(meta, ensure_ascii=False).lower() or bool(rx and local_terms.metadata(meta, rx))
 
 
 def search(q: str = "", tag: str = "", who: str = "", after: str = "", before: str = "", limit: int = 30, local: bool = False) -> list[dict]:
@@ -584,13 +584,29 @@ def search(q: str = "", tag: str = "", who: str = "", after: str = "", before: s
     if q:
         rx = local_terms.query(conn(), q, kv("ignored_local_terms") or []) if local and local_terms.enabled() else None
         fields = "json_extract(s.body, '$.title', '$.summary', '$.tags', '$.todos', '$.decisions')"
-        variants = f" OR local_metadata({fields}, ?)" if rx else ""
-        spelling = " OR local_match(t.text, ?)" if rx else ""
-        clauses.append(f"""(metadata_contains({fields}, ?){variants}
+        meta = f"metadata_contains({fields}, ?)"
+        text = "instr(t.text, ?)"
+        if rx:
+            # Avoid a SQLite → Python GIL handoff per sentence. Gate expensive normalization
+            # on one required letter first, then verify whole-token boundaries in Python.
+            key = local_terms.key(q)
+            text += """ OR ((instr(t.text, ?) OR instr(t.text, ?))
+                      AND instr(lower(replace(replace(t.text, ' ', ''), '-', '')), ?)
+                      AND local_match(t.text, ?))"""
+            meta = f"metadata_contains({fields}, ?, ?)"
+            # Missing fields serialize as null. Escapes and non-ASCII letters whose
+            # Python lower() starts with ASCII can hide a literal match from SQLite.
+            if not _metadata_contains(None, q.lower()):
+                meta = f"""((instr(lower(replace(replace(s.body, ' ', ''), '-', '')), ?)
+                         OR instr(s.body, char(92)) OR instr(s.body, 'K') OR instr(s.body, 'İ')) AND {meta})"""
+                args.append(key)
+            args.extend((q.lower(), rx, q, key[0], key[0].upper(), key, rx))
+        else:
+            args.extend((q.lower(), q))
+        clauses.append(f"""({meta}
             OR EXISTS (SELECT 1 FROM sentences t
                        WHERE t.start >= c.start AND t.start <= c.end
-                       AND (c.device IS NULL OR t.source = c.device) AND (instr(t.text, ?){spelling})))""")
-        args.extend((q.lower(), rx, q, rx) if rx else (q.lower(), q))
+                       AND (c.device IS NULL OR t.source = c.device) AND ({text})))""")
     query = "SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
     if clauses:
         query += " WHERE " + " AND ".join(clauses)

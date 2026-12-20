@@ -417,16 +417,26 @@ def self_voices() -> list[dict]:
 
 def speaker_groups() -> list[dict]:
     """Takes seconds (every conversation and voice): kept 10 min, redone after a rename or new voices."""
+    if evidence_enabled():
+        # The warm-up and a simultaneous first page load share one tenant's build.
+        with T().speaker_groups_lock:
+            return _speaker_groups(batched=True)
+    return _speaker_groups(batched=False)
+
+
+def _speaker_groups(*, batched: bool) -> list[dict]:
     _speakers = T().speakers
     if _speakers["groups"] is not None and time.time() - _speakers["at"] < 600:
         return _speakers["groups"]
+    if batched:
+        _speakers["at"] = -1.0  # a concurrent rename or new voice sets it to 0 during the build
     convs = {c["id"]: c for c in all_conversations()}
     al, called = db.aliases(), {}
     for conv, h in db.name_hints().items():
         for x in hints.shown(h, (convs.get(conv) or {}).get("summary")):
             called.setdefault(f"{conv}|{x['who']}", set()).add(hints.canon(x["name"], al))
     vs, out = classified_voices(convs), []
-    for g in speakers.speakers(vs, SPEAKER_LINK, SPEAKER_SUGGEST, db.apart()):
+    for g in speakers.speakers(vs, SPEAKER_LINK, SPEAKER_SUGGEST, db.apart(), batched=batched):
         out.append({"id": g["id"], "name": g["name"], **describe(g["members"], convs, called),
                     "suggested": [{"id": speakers.key(s["members"][0]), "score": s["score"], **describe(s["members"], convs, called)}
                                   for s in g["suggested"]]})
@@ -435,7 +445,8 @@ def speaker_groups() -> list[dict]:
                                                or len(live) < OTHERS_MIN_CONVS)
     order = lambda g: (g["name"] is not None, g["name"] == "我", -g["count"])  # unnamed and frequent first, 我 last
     out.sort(key=order)
-    _speakers.update(at=time.time(), groups=out, vec=speakers.centered(vs))
+    vec = speakers.centered(vs)
+    _speakers.update(at=0.0 if batched and _speakers["at"] == 0 else time.time(), groups=out, vec=vec)
     return out
 
 

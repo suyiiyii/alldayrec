@@ -48,10 +48,15 @@ def counts(c):
         latin = "|".join(pattern(w, left_boundary=False) for w in days if w.isascii())
         other = "|".join(pattern(w) for w in days if not w.isascii())
         rx = re.compile(rf"(?<![a-z0-9])(?:{latin})|{other}", re.I | re.ASCII)
-        for start, text, music in c.execute("SELECT start, text, music FROM sentences ORDER BY start DESC LIMIT 30000"):
-            if text and not music:
-                for match in rx.finditer(text):
-                    days[key(match[0])].add(start[:10])
+        # One SQLite/Python handoff per day. A newline cannot join two sentences
+        # into a spelling (only spaces and hyphens are allowed between letters).
+        for date, text in c.execute("""
+                SELECT substr(start, 1, 10), group_concat(text, char(10))
+                FROM (SELECT start, text, music FROM sentences ORDER BY start DESC LIMIT 30000)
+                WHERE text IS NOT NULL AND NOT coalesce(music, 0)
+                GROUP BY substr(start, 1, 10)"""):
+            for match in rx.finditer(text):
+                days[key(match[0])].add(date)
         t.local_terms = {w: len(d) for w, d in days.items()}
         t.local_terms_until = time.monotonic() + 600
         return t.local_terms
@@ -83,4 +88,4 @@ def metadata(fields, regex):
         if isinstance(value, list):
             return any(map(match, value))
         return matches(value, regex)
-    return bool(fields and match(json.loads(fields)))
+    return match(fields)

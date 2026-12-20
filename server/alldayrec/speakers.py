@@ -32,25 +32,41 @@ def centered(voices: list[dict]) -> dict[str, np.ndarray]:
     return out
 
 
-def cluster(voices: list[dict], vec: dict[str, np.ndarray], link: float, apart: set[tuple[str, str]]) -> list[list[dict]]:
+def cluster(voices: list[dict], vec: dict[str, np.ndarray], link: float, apart: set[tuple[str, str]], *, batched=False) -> list[list[dict]]:
     """Leader clustering, biggest voices first: a voice joins the closest group whose centroid is >= link, unless
     the group already has its conversation (two labels of one conversation are two people) or a pin keeps them
     apart. apart holds (voice key, group leader key)."""
-    # ponytail: greedy, O(voices x groups); average-linkage when a few thousand voices get slow or too split
+    # Screen in a single pass over contiguous, normalized centroids. Never use a batch score to
+    # assign a voice: recheck every possible match in the original order, including exact ties.
+    if batched and voices:
+        sample = vec[key(voices[0])]
+        unit = np.empty((len(voices), sample.size), dtype=sample.dtype)
+        # Centered voices have length 1 or 0. Allow for roundoff in both dot products and division.
+        margin = 8 * sample.size * np.finfo(sample.dtype).eps
     groups = []  # [leader key, members, summed vector, conversations]
     for v in sorted(voices, key=lambda v: -v["n"]):
         x, k = vec[key(v)], key(v)
         best, best_s = None, link
-        for g in groups:
+        candidates = range(len(groups))
+        if batched:
+            scores = np.einsum("ij,j->i", unit[:len(groups)], x)
+            candidates = np.flatnonzero(scores >= link - margin)
+        for i in candidates:
+            g = groups[i]
             if v["conv"] in g[3] or (k, g[0]) in apart:
                 continue
             s = float(x @ g[2]) / np.linalg.norm(g[2])
             if s >= best_s:
-                best, best_s = g, s
-        if best:
-            best[1].append(v); best[2] += x; best[3].add(v["conv"])
-        else:
+                best, best_s = i, s
+        if best is None:
+            best = len(groups)
             groups.append([k, [v], x.copy(), {v["conv"]}])
+        else:
+            g = groups[best]
+            g[1].append(v); g[2] += x; g[3].add(v["conv"])
+        if batched:
+            total = groups[best][2]
+            unit[best] = total / (np.linalg.norm(total) or 1)
     return [g[1] for g in groups]
 
 
@@ -61,7 +77,7 @@ def close_pairs(keys: list[str], vec: dict[str, np.ndarray], at: float) -> list[
     return sorted((p for p in pairs if p[0] >= at), reverse=True)
 
 
-def speakers(voices: list[dict], link: float, suggest: float, apart: set[tuple[str, str]]) -> list[dict]:
+def speakers(voices: list[dict], link: float, suggest: float, apart: set[tuple[str, str]], *, batched=False) -> list[dict]:
     """Named groups (with anonymous groups that sound like them as suggestions), then anonymous groups. A suggestion
     leaves out the group's voices in conversations the name is in already (two labels of one conversation: the
     conversation page offers those as a merge); they stay an anonymous group, under the leader's key, which pins are
@@ -75,7 +91,7 @@ def speakers(voices: list[dict], link: float, suggest: float, apart: set[tuple[s
     convs = {n: {v["conv"] for v in vs} for n, vs in named.items()}
     out = {n: {"id": n, "name": n, "members": vs, "suggested": []} for n, vs in named.items()}
     rest = []
-    for g in cluster(anon, vec, link, apart):
+    for g in cluster(anon, vec, link, apart, batched=batched):
         best = (suggest, None, g)
         for n, cn in cent.items():
             free = [v for v in g if v["conv"] not in convs[n]]
