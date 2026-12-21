@@ -703,7 +703,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         statTile(context,
             icon: Icons.cloud_upload_rounded, color: syncing || owed > 0 || pending > 0 ? cs.primary : Colors.green.shade600,
             label: l.backlog,
-            value: y.totalKb > 0 ? sizeText(left) : owed > 0 ? durationText(l, owed)
+            value: y.totalKb > 0 ? sizeText(left) : owed > 0 || y.phase == 'stuck' ? beanDuration(l, owed)
                 : pending > 0 ? sizeText(((s['pendingBytes'] as num?) ?? 0) ~/ 1024) : l.allSynced,
             sub: [
               if (y.held == 'recording') l.beanHeldRecording,  // on the bean till it stops (BeanSync.ledger())

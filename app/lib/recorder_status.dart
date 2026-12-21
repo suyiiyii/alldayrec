@@ -122,6 +122,11 @@ String durationText(AppLocalizations l, num s) {
   return m >= 60 ? l.hoursMinutes(m ~/ 60, m % 60) : l.minutes(m);
 }
 
+// Older builds truncate a sub-second unread tail to zero seconds.
+String beanDuration(AppLocalizations l, num seconds, {bool compact = false}) =>
+    seconds <= 0 ? l.seconds('<1') : seconds < 60 ? l.seconds(seconds)
+        : compact ? l.minutes((seconds / 60).round()) : durationText(l, seconds);
+
 /// What the top bar's chip shows and the status panel says, from the native status (`ble`: the BLE recorder is the
 /// source; `stopping`: the microphone is being stopped). The chip answers "is my day being recorded, and for how
 /// long still": an icon for what goes on, a number for how much of it (the recorder's battery, the catch-up's share
@@ -173,7 +178,7 @@ String durationText(AppLocalizations l, num s) {
   if (y.owedS > 0 || y.phase == 'stuck') {  // a bean's recording not on the phone yet (beanOwed): being read, or held back
     final held = !y.reading;  // or only what the bean would not give (never 「Recording」 alone)
     return (icon: Icons.sync_rounded, color: held ? amber : cs.primary, battery: null,
-        number: l.minutes(((y.owedS > 0 ? y.owedS : y.stuckS) / 60).round()), numberColor: cs.onSurfaceVariant, spin: !held,
+        number: beanDuration(l, y.owedS > 0 ? y.owedS : y.stuckS, compact: true), numberColor: cs.onSurfaceVariant, spin: !held,
         line: beanOwed(l, y));
   }
   if (y.phase == 'synced') {  // a bean connected, not recording: its button stopped it, or the start did not take
@@ -205,10 +210,10 @@ SyncSpec syncSpec(Map s) {
 /// What of a bean's recording the phone lacks (syncSpec): how much, being read or why it waits, and how long it takes;
 /// or what the bean would not give.
 String beanOwed(AppLocalizations l, SyncSpec y) {
-  if (y.owedS <= 0) return [l.beanBehind(durationText(l, y.stuckS)), l.beanStuck].join(' · ');
+  if (y.owedS <= 0) return [l.beanBehind(beanDuration(l, y.stuckS)), l.beanStuck].join(' · ');
   final eta = y.etaS;
   return [
-    l.beanBehind(durationText(l, y.owedS)),
+    l.beanBehind(beanDuration(l, y.owedS)),
     switch (y.held) { 'live' => l.beanHeldLive, 'recording' => l.beanHeldRecording, _ => l.catchingUp },
     if (eta != null && eta > 0) l.beanEta(durationText(l, eta)),
   ].join(' · ');

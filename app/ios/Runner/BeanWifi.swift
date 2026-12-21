@@ -137,6 +137,11 @@ final class BeanWifi {
     // up to 90 s: the hotspot's address coming up, and the first time iOS's local network question (21:25 11-08: three
     // tries of 15 s went while it was unanswered, most likely)
     while BeanWifi.mono() - t0 < 90_000 + joined {
+      if tries > 0 && !Bean.canRetrySocket(onHotspot: { BeanWifi.wifiInterface() != nil },
+                                           wait: { Thread.sleep(forTimeInterval: 0.5) }) {
+        log("bean_wifi_fail", "连接失败后手机已离开录音豆热点，回蓝牙", "warn", ["step": "socket", "tries": tries])
+        throw Bean.Fail("socket: hotspot lost", note: "beanWifiNoAnswer")
+      }
       tries += 1
       guard BeanWifi.inFront() || FastTask.kept == .running else {  // iOS suspends the app in the background soon (FastTask: not)
         log("bean_wifi_fail", "App 进了后台，不再连豆子的 WebSocket，回蓝牙", "warn", ["step": "socket", "tries": tries - 1].merging(BeanWifi.context()) { $1 })

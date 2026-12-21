@@ -17,6 +17,12 @@ void main() {
   Color colorOf(WidgetTester tester, IconData icon) => tester.widget<Icon>(find.byIcon(icon)).color!;
   final chip = find.byType(StatusChip);
 
+  testWidgets('an unread fraction of a second never says zero minutes', (tester) async {
+    await pump(tester, {...cannedStatus('recording'), 'sync': {'phase': 'stuck', 'stuck_s': 0}});
+    expect(find.text('<1 s'), findsOneWidget);
+    expect(tester.widget<ActionChip>(find.byType(ActionChip)).tooltip, contains('<1 s'));
+  });
+
   testWidgets('each state: its icon, its number, its words on a long press', (tester) async {
     final cases = <String, (IconData, IconData?, String?, String)>{
       'recording': (Icons.mic_rounded, Icons.battery_6_bar_rounded, '87%', 'Recording · Battery 87%'),
