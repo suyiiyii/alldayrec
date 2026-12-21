@@ -1,7 +1,7 @@
 """Final-piece sample errors (HTTP 400 / 413 / 422, onnxruntime InvalidArgument) in device_pipeline:
 - paid ASR is never re-called once its segments exist;
-- sample errors back off up to FINAL_SAMPLE_ERROR_TRIES and then degrade to S? (preserving ASR text) or skip if no
-  segments exist, so later pieces never stall;
+- sample errors back off up to FINAL_SAMPLE_ERROR_TRIES and then degrade to S? (preserving ASR text), so later
+  pieces never stall; a piece with no ASR segments yet keeps retrying without a cap (no text to keep);
 - transient sample errors that clear before the limit recover normally with full speaker labels;
 - transient network/5xx errors keep retrying past FINAL_SAMPLE_ERROR_TRIES without degrading or dropping the piece.
 """
@@ -230,16 +230,16 @@ def test_local_onnx_invalid_argument_degrades(tmp_path, monkeypatch):
     assert asr_calls.count(["0", "1"]) == 1 and embed_calls.count(0) == 2
 
 
-def test_sample_error_before_asr_segs_skips_piece(tmp_path, monkeypatch):
-    """If a 400/413/422 sample error happens before any ASR segments are returned, retries stop at the cap and the
-    piece is skipped so subsequent pieces continue finalizing."""
+def test_sample_error_before_asr_segs_keeps_retrying(tmp_path, monkeypatch):
+    """A 400 before any ASR segments exist is not capped: with no text to keep, the piece retries past
+    FINAL_SAMPLE_ERROR_TRIES (as before this change) and is finalized in full once ASR answers."""
     asr_calls = []
 
     async def engine_segs(x, speech, device=None):
         segs = [{**g, "engine": "qwen"} for g in heard(x)]
         k = segs[0]["text"] if segs else ""
         asr_calls.append(k)
-        if k == "0":
+        if k == "0" and asr_calls.count("0") <= 4:
             raise http_error(400, "/asr")
         return segs
 
@@ -253,8 +253,8 @@ def test_sample_error_before_asr_segs_skips_piece(tmp_path, monkeypatch):
     anyio.run(run_until_done)
 
     rows = db.sentences(core.iso(t0), core.iso(t0 + dt.timedelta(seconds=3 * PIECE_S)), source=DEVICE)
-    assert [r["text"] for r in rows] == ["2", "3"] and rows[1]["speaker"] == "S1", rows
-    assert asr_calls.count("0") == 3 and asr_calls.count("2") == 1, asr_calls
+    assert [r["text"] for r in rows] == ["0", "1", "2", "3"] and rows[1]["speaker"] == "S1", rows
+    assert asr_calls.count("0") == 5 and asr_calls.count("2") == 1, asr_calls
 
 
 def test_transient_sample_error_recovers_before_limit(tmp_path, monkeypatch):

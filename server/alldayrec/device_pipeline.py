@@ -461,8 +461,8 @@ async def pipeline(device: str):
     async def finish(j: dict) -> bool:
         """The piece labelled, its rows and conversations committed, after every piece before it; False when it failed
         (its engine call or voiceprints: prepare it again). Sample errors (400/413/422, onnxruntime InvalidArgument)
-        back off up to FINAL_SAMPLE_ERROR_TRIES and then degrade to S? (keeping ASR text) or skip if no ASR segments
-        exist, so paid ASR is never looped and later pieces never stall."""
+        back off up to FINAL_SAMPLE_ERROR_TRIES and then degrade to S? (keeping ASR text), so later pieces never stall.
+        A piece without ASR segments yet retries without a cap, as any other failure: there is no text to keep."""
         x, base, hi, heard, other = j.get("x"), j["base"], j["hi"], j.get("heard"), j.get("other")
         if j["kind"] == "gap":
             await commit(grouper.advance(hi), [], iso(base), hi)
@@ -489,7 +489,7 @@ async def pipeline(device: str):
             dia.rollback(m0)
             root = threads.first(e)
             reason = compute.sample_error_reason(root)
-            if reason is None:
+            if reason is None or "asr_segs" not in j:
                 log.warning("%s final piece failed: %r", device, e)
                 ws.note(f"{device}：定稿引擎调用失败：{str(e)[:120]}，稍后重试这一块", "error")
                 st.refine = {"error": str(e)[:200]}
@@ -505,15 +505,6 @@ async def pipeline(device: str):
                 st.refine = {"error": str(root)[:200], "sample_tries": tries}
                 j["retry_wait"] = wait
                 return False
-            if "asr_segs" not in j:
-                log.error("%s final piece sample error (%s) after %d tries with no transcript; skipping %s–%s: %r",
-                          device, reason, tries, base.strftime("%H:%M:%S"), hi.strftime("%H:%M:%S"), root)
-                ws.note(f"{device}：定稿持续样本错误（{reason}，已重试 {tries} 次），跳过本块 {base.strftime('%H:%M:%S')}–{hi.strftime('%H:%M:%S')}", "error")
-                st.refine = {"error": str(root)[:200], "skipped": True}
-                with perf.timed(fcost, "commit_ms"):
-                    await commit(grouper.advance(hi), [], iso(base), hi)
-                final_row(len(x) / SR, 0)
-                return True
             degraded = reason
             segs = _clone_segs(j["asr_segs"])
             j["vs"] = [None] * len(segs)
