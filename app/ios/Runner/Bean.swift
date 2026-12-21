@@ -1138,7 +1138,7 @@ final class BeanSync {
                                  // reconnects (a cut re-pull, a stalled transfer)
   private var killedAt: Int64 = 0  // the fast transfer the app was killed in began then (init), 0: none; the next start only
   /// The debug interface's read over Wi-Fi (debug()): wifi() reads it alone, then ends; begun once its 1A/07 went
-  private var debugRead: (file: Int64, from: Int64, to: Int64, keep: Bool)?, debugBegun = false, debugReasked = 0
+  private var debugRead: (file: Int64, from: Int64, to: Int64, keep: Bool)?, debugEnd: String?, debugReasked = 0
   private var wifiReconnected = 0  // this hotspot's new sockets after units stopped (BeanDebug.reconnectMs)
   @Shared private(set) var stopping = false  // the debug interface's stop on its way: 18/82 00 may go (Bean.allowed)
   @Shared private(set) var pausing = false  // the person's pause on its way: 18/82 02 may go (Bean.allowed)
@@ -1503,7 +1503,7 @@ final class BeanSync {
   /// it is on still.
   private func wifi() throws {
     defer { debugRead = nil }  // read once, whatever came of it
-    debugBegun = false; debugReasked = 0; wifiReconnected = 0; BeanDebug.stopWifi = false
+    debugEnd = nil; debugReasked = 0; wifiReconnected = 0; BeanDebug.stopWifi = false
     if debugRead != nil && !BeanDebug.on { return log("bean_debug", "调试接口关了：这次 Wi-Fi 读不做了") }
     if recording { return wifiRecording() }
     if io.away() {  // a new hotspot after a stop, BLE back with the app in the background: iOS would join none
@@ -1667,8 +1667,8 @@ final class BeanSync {
           if io.now() < quietUntil { if let f = try next(quietUntil - io.now()) { try take(f) }; return nil }
           if busy > 20 { return "豆子一直忙（code 4）" }
           if let r = debugRead {  // the debug interface's read alone (debug())
-            if debugBegun { return "调试读完" }
-            debugBegun = true
+            if let debugEnd { return debugEnd }
+            debugEnd = "调试读取未完成"
             try begin(debugXfer(r.file, r.from, r.to, r.keep))
             return nil
           }
@@ -2297,6 +2297,14 @@ final class BeanSync {
     if !fr.ok { return failed(x, "status \(fr.status)") }
     let h = try Bean.header(key, fr.payload)
     if h.file != x.file { return failed(x, "it answered with file \(h.file)") }
+    if overWifi {
+      let offset = max(x.from, x.last + 1)
+      log("bean_wifi_header", "Wi-Fi 文件 \(x.file) 从单元 \(offset) 请求，文件头回复 \(h.code)",
+          fields: ["file": x.file, "from": offset, "code": Int(h.code), "units": x.units, "debug": x.debug])
+      if x.debug && h.code != 0 {
+        debugEnd = h.code == 4 ? "豆子一直忙（code 4）" : "调试读取未完成（code \(h.code)）"
+      }
+    }
     switch h.code {
     case 0:
       x.key = h.key; x.nonce = h.nonce; if !x.live { busy = 0; files[x.file]?.busy = 0 }
@@ -2549,6 +2557,11 @@ final class BeanSync {
     let end = x.until >= 1 ? x.until : f?.total ?? -1
     let short: Int64? = x.cut ? 0 : end > 0 ? max(0, end - max(x.last + 1, x.from)) : nil
     if overWifi, let short { wifiShort += short }
+    // A rejected re-request also clears xfer. Only an actual, complete read can
+    // report success to the debug client, even when the bean says result zero.
+    if overWifi && x.debug && result == 0 && x.units > 0 && short == 0 && x.lost == x.filled {
+      debugEnd = "调试读完"
+    }
     log("bean_xfer", "\(x.live ? "实时" : "补传")文件 \(x.file) \(x.cut ? "缺的取到了" : "传完（结果 \(result)）")：\(x.units) 个单元，seq \(x.first)..\(x.last)，" +
         "重复 \(x.dupes)，豆子重发 \(x.again)，缺 \(x.lost - x.filled)" + (x.filled > 0 ? "（跳过后补回 \(x.filled)）" : "") +
         (short.map { "，没来 \($0)" } ?? "") + "，用时 \((io.now() - x.at) / 1000) s" +

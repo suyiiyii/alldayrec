@@ -3802,6 +3802,53 @@ do {
     check(bean.reconnected, 3)
   }
 
+  // A successful end frame alone is insufficient. The two tail frames may
+  // both repeat sequence zero instead of completing the file.
+  for missing in [true, false] {
+    let dir = tmp(), bean = FakeBean(t0)
+    let a = (t0 - 600_000) / 1000
+    bean.list(a, 2000)
+    let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+    BeanDebug.reset()
+    BeanDebug.ask(["do": "read", "file": a, "from": 0, "via": "wifi", "upload": false])
+    bean.onTransfer = { file, _, _ in
+      bean.header(file, 100 * Int64(Bean.unit))
+      let tail: [Int64] = missing ? [0, 0] : [98, 99]
+      bean.units(file, Array(0..<98) + tail, ms: 1)
+      bean.complete(file)
+    }
+    bean.script = Array(repeating: {}, count: 80)
+    _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+    let end = bean.logFields[bean.logs.lastIndex { $0.0 == "bean_wifi_done" }!]
+    check(end["why"] as? String, missing ? "调试读取未完成" : "调试读完")
+    check(end["short"] as? Int64, missing ? 2 : 0)
+  }
+
+  // A header with no audio, then busy on the new socket. A debug read must
+  // report the refusal; normal catch-up can resume after the busy response.
+  for debug in [true, false] {
+    let dir = tmp(), bean = FakeBean(t0)
+    let a = (t0 - 600_000) / 1000
+    bean.list(a, 60_000)
+    let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+    BeanDebug.reset()
+    if debug { BeanDebug.ask(["do": "read", "file": a, "from": 0, "via": "wifi", "upload": false]) }
+    else { bean.wifiAsk = true }
+    bean.onTransfer = { file, _, _ in
+      if bean.transfers.count == 2 { bean.header(file, 0, code: 4); return }
+      bean.header(file, 3000 * Int64(Bean.unit))
+      if bean.transfers.count == 3 { bean.units(file, Array(0..<3000), last: 2999, ms: 1); bean.complete(file) }
+    }
+    bean.script = Array(repeating: {}, count: 100)
+    _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+    let codes = bean.logs.indices.filter { bean.logs[$0].0 == "bean_wifi_header" }.compactMap { bean.logFields[$0]["code"] as? Int }
+    check(codes, debug ? [0, 4] : [0, 4, 0])
+    let end = bean.logFields[bean.logs.lastIndex { $0.0 == "bean_wifi_done" }!]
+    check(end["why"] as? String, debug ? "豆子一直忙（code 4）" : "都取到了")
+    check(end["units"] as? Int, debug ? 0 : 3000)
+    check(bean.deleted, [])
+  }
+
   // asked again and the bean says busy (code 4): said so, not as a read that got through
   do {
     let dir = tmp()
