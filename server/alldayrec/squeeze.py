@@ -56,11 +56,17 @@ def at(ms: float, spans: list[tuple[float, float]], end: bool = False) -> float:
 def unsqueeze(segs: list[dict], spans: list[tuple[float, float]], n: float) -> list[dict]:
     """The engine's sentences (and file-mode words) with times in x (n ms long), in place; a sentence over a splice maps
     its start and end each on its own side. A time past x (an engine's sentence past the end of the audio it was sent)
-    is at x's edge: 12-15 one mapped past the end got no samples, and its music call held its device's pipeline up."""
+    is clamped into x: a sentence's start stays at most n - 1 ms (strictly inside [0, n), so it survives the next
+    piece's replace_sentences on [hi, ...), stays playable via /api/audio and satisfies late_merge's lo <= a < b <= hi,
+    while staying too short for music/embed: S?); words stay in [0, n] so clamped tail words do not pass _word_bounds."""
     inside = lambda t: min(max(t, 0), n)
+    start_max = max(0, n - 1)
     for g in segs:
-        for u in [g] + (g.get("words") or []):
-            u["start_ms"], u["end_ms"] = inside(at(u["start_ms"], spans)), inside(at(u["end_ms"], spans, end=True))
+        s = min(max(at(g["start_ms"], spans), 0), start_max)
+        g["start_ms"], g["end_ms"] = s, max(s, inside(at(g["end_ms"], spans, end=True)))
+        for w in g.get("words") or []:
+            ws = inside(at(w["start_ms"], spans))
+            w["start_ms"], w["end_ms"] = ws, max(ws, inside(at(w["end_ms"], spans, end=True)))
     return segs
 
 

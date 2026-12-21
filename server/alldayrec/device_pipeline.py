@@ -16,6 +16,7 @@ import numpy as np
 from alldayrec import asr
 from alldayrec import audio
 from alldayrec import colocate
+from alldayrec import compute
 from alldayrec import db
 from alldayrec import gain
 from alldayrec import infer
@@ -58,6 +59,13 @@ STREAM_RETRY_S = 60
 # calls, and of them taking voiceprints (each a threads.INFER call, INFER_THREADS threads). Realtime has one piece
 FINAL_ASR_CONCURRENCY = int(os.environ.get("FINAL_ASR_CONCURRENCY", "4"))
 FINAL_EMBED_CONCURRENCY = int(os.environ.get("FINAL_EMBED_CONCURRENCY", "2"))
+FINAL_RETRY_S = float(os.environ.get("FINAL_RETRY_S", "10"))
+FINAL_SAMPLE_ERROR_TRIES = int(os.environ.get("FINAL_SAMPLE_ERROR_TRIES", "3"))
+FINAL_SAMPLE_ERROR_BACKOFF_S = (10.0, 60.0)  # wait after a sample error (400/413/422), doubling up to the last
+
+
+def _clone_segs(segs: list[dict]) -> list[dict]:
+    return [{**g, **({"words": [dict(w) for w in g["words"]]} if g.get("words") else {})} for g in segs]
 
 
 def present(st, o: dict, gap: float) -> bool:
@@ -430,11 +438,14 @@ async def pipeline(device: str):
 
     async def prepare(j: dict):
         """A speech piece's engine call and voiceprints, beside the other pieces' (FINAL_ASR_CONCURRENCY,
-        FINAL_EMBED_CONCURRENCY); its labels wait for the pieces before it (finish)."""
+        FINAL_EMBED_CONCURRENCY); its labels wait for the pieces before it (finish). Once ASR succeeds, its segments
+        stay on j so a later voiceprint/inference retry never re-calls paid ASR."""
         t = time.perf_counter()
         try:
-            with perf.timed(j["cost"], "asr_ms"):
-                segs = await asr.engine_segs(j["x"], j["speech"], device=device)
+            if "asr_segs" not in j:
+                with perf.timed(j["cost"], "asr_ms"):
+                    j["asr_segs"] = await asr.engine_segs(j["x"], j["speech"], device=device)
+            segs = _clone_segs(j["asr_segs"])
             async with embeds:
                 with perf.timed(j["cost"], "embed_ms"):  # with music.py's YAMNet when on
                     j["trace"] = TrackTrace()
@@ -449,7 +460,9 @@ async def pipeline(device: str):
 
     async def finish(j: dict) -> bool:
         """The piece labelled, its rows and conversations committed, after every piece before it; False when it failed
-        (its engine call or voiceprints: prepare it again)."""
+        (its engine call or voiceprints: prepare it again). Sample errors (400/413/422, onnxruntime InvalidArgument)
+        back off up to FINAL_SAMPLE_ERROR_TRIES and then degrade to S? (keeping ASR text) or skip if no ASR segments
+        exist, so paid ASR is never looped and later pieces never stall."""
         x, base, hi, heard, other = j.get("x"), j["base"], j["hi"], j.get("heard"), j.get("other")
         if j["kind"] == "gap":
             await commit(grouper.advance(hi), [], iso(base), hi)
@@ -465,6 +478,7 @@ async def pipeline(device: str):
         m0 = dia.mark()
         perf.add(fcost, **j["cost"])  # a failed try's too, as before
         j["cost"] = {}
+        degraded = None
         try:
             if j["error"]:
                 raise j["error"]
@@ -473,10 +487,43 @@ async def pipeline(device: str):
                 marks = await anyio.to_thread.run_sync(label, dia, segs, j["vs"], limiter=threads.INFER)
         except Exception as e:
             dia.rollback(m0)
-            log.warning("%s final piece failed: %r", device, e)
-            ws.note(f"{device}：定稿引擎调用失败：{str(e)[:120]}，稍后重试这一块", "error")
-            st.refine = {"error": str(e)[:200]}
-            return False
+            root = threads.first(e)
+            reason = compute.sample_error_reason(root)
+            if reason is None:
+                log.warning("%s final piece failed: %r", device, e)
+                ws.note(f"{device}：定稿引擎调用失败：{str(e)[:120]}，稍后重试这一块", "error")
+                st.refine = {"error": str(e)[:200]}
+                j["retry_wait"] = FINAL_RETRY_S
+                return False
+            tries = j["sample_tries"] = j.get("sample_tries", 0) + 1
+            limit = max(1, FINAL_SAMPLE_ERROR_TRIES)
+            if tries < limit:
+                wait = min(FINAL_SAMPLE_ERROR_BACKOFF_S[0] * (2 ** (tries - 1)), FINAL_SAMPLE_ERROR_BACKOFF_S[1])
+                log.warning("%s final piece sample error (%s, try %d/%d), retrying in %.0f s: %r",
+                            device, reason, tries, limit, wait, root)
+                ws.note(f"{device}：定稿推理样本错误（{reason}，第 {tries}/{limit} 次），{wait:.0f} 秒后重试", "warn")
+                st.refine = {"error": str(root)[:200], "sample_tries": tries}
+                j["retry_wait"] = wait
+                return False
+            if "asr_segs" not in j:
+                log.error("%s final piece sample error (%s) after %d tries with no transcript; skipping %s–%s: %r",
+                          device, reason, tries, base.strftime("%H:%M:%S"), hi.strftime("%H:%M:%S"), root)
+                ws.note(f"{device}：定稿持续样本错误（{reason}，已重试 {tries} 次），跳过本块 {base.strftime('%H:%M:%S')}–{hi.strftime('%H:%M:%S')}", "error")
+                st.refine = {"error": str(root)[:200], "skipped": True}
+                with perf.timed(fcost, "commit_ms"):
+                    await commit(grouper.advance(hi), [], iso(base), hi)
+                final_row(len(x) / SR, 0)
+                return True
+            degraded = reason
+            segs = _clone_segs(j["asr_segs"])
+            j["vs"] = [None] * len(segs)
+            j["trace"] = TrackTrace()
+            j["error"] = None
+            log.error("%s final piece sample error (%s) after %d tries; committing %d sentences as S? without voiceprints: %r",
+                      device, reason, tries, len(segs), root)
+            ws.note(f"{device}：定稿推理持续样本错误（{reason}，已重试 {tries} 次），本块 {len(segs)} 句保留文字并降级为 S?", "error")
+            with perf.timed(fcost, "embed_ms"):
+                marks = await anyio.to_thread.run_sync(label, dia, segs, j["vs"], limiter=threads.INFER)
         engine = segs[0]["engine"] if segs else None
         by_label = {}
         for g in segs:  # final_rows keys confidence by label
@@ -511,7 +558,8 @@ async def pipeline(device: str):
         final_row(len(x) / SR, len(rows))
         st.refine = {"at": dt.datetime.now().isoformat(timespec="seconds"), "ms": round((j["took"] + time.perf_counter() - t) * 1000),
                         "engine": engine, "speakers": by_label, "changed": len(rows), "piece_s": round(len(x) / SR),
-                        "backlog_s": round((seg.time_at(seg.samples) - hi).total_seconds())}
+                        "backlog_s": round((seg.time_at(seg.samples) - hi).total_seconds()),
+                        **({"degraded": degraded} if degraded else {})}
         log.info("final %s: %s", device, st.refine)
         ws.note(f"定稿一块：{device} {lo.strftime('%H:%M:%S')}–{hi.strftime('%H:%M:%S')}（{len(x) / SR:.0f} s）给 {engine or asr.ENGINE}，"
              f"{st.refine['ms'] / 1000:.1f} s，{len(rows)} 句，积压 {st.refine['backlog_s']} s")
@@ -555,7 +603,7 @@ async def pipeline(device: str):
                         continue
                     j = jobs[0]
                     if not await finish(j):
-                        await anyio.sleep(10)
+                        await anyio.sleep(j.pop("retry_wait", FINAL_RETRY_S))
                         if j["error"]:
                             j.update(error=None, done=anyio.Event())
                             tg.start_soon(prepare, j, name=f"prepare:{device}")
