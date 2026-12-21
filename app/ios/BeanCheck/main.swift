@@ -2766,7 +2766,7 @@ do {
   let dir = tmp(), state = dir.appendingPathComponent("state.json")
   let bean = FakeBean(t0)
   let a = (t0 - 600_000) / 1000, had: Int64 = 3000, n: Int64 = 2000
-  bean.list(a, n * 20)
+  bean.list(a, had * 20)  // stale listing too: still exercise the code 2 fallback
   try! "{\"\(a)\":{\"a\":\(a * 1000),\"t\":-1,\"h\":[[0,\(had)]]}}".write(to: state, atomically: true, encoding: .utf8)
   bean.onTransfer = { file, from, _ in  // past its end: refused
     if from >= n { bean.header(file, 0, code: 2); return }
@@ -2781,6 +2781,56 @@ do {
   check(bean.deleted, [a], "whole: off the bean")
   check(bean.logs.contains { $0.1.contains("取不到") }, false, "not given up")
   check((bean.logFields.last { $0["cut"] as? Bool == true }?["units"] as? Int) ?? -1, 0, "cut at the header, nothing sent again")
+}
+
+// A transient interface change can recover, a lost hotspot must end the retry loop.
+do {
+  var ticks = 0
+  check(Bean.canRetrySocket(onHotspot: { true }, wait: { ticks += 1 }), true)
+  check(ticks, 0)
+  check(Bean.canRetrySocket(onHotspot: { ticks == 3 }, wait: { ticks += 1 }), true)
+  check(ticks, 3)
+  ticks = 0
+  check(Bean.canRetrySocket(onHotspot: { false }, wait: { ticks += 1 }), false)
+  check(ticks, 6)
+}
+
+// A short list entry is a hint for a header probe, never grounds for deletion.
+// Read the newer missing audio before reconnecting just to verify an old length.
+do {
+  let dir = tmp(), state = dir.appendingPathComponent("state.json")
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000, b = a + 120
+  bean.list(a, 40_000); bean.list(b, 2000)
+  try! "{\"\(a)\":{\"a\":\(a * 1000),\"t\":-1,\"h\":[[0,3000]]}}".write(to: state, atomically: true, encoding: .utf8)
+  bean.onTransfer = { file, from, _ in
+    let n: Int64 = file == a ? 2000 : 100
+    bean.header(file, n * Int64(Bean.unit))
+    bean.units(file, Array(from..<n), last: n - 1); bean.complete(file)
+  }
+  bean.script = Array(repeating: {}, count: 30)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: dir.appendingPathComponent("chunks"), io: bean)
+  bean.confirmed = { sync.deletable }
+  _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(bean.transfers, [[b, 0, 0], [a, 1999, 0]], "missing audio before the length probe")
+}
+
+// The bean claims 9000 units but answers the last two with sequence zero twice.
+do {
+  let dir = tmp(), state = dir.appendingPathComponent("state.json")
+  let bean = FakeBean(t0), a = (t0 - 600_000) / 1000
+  bean.list(a, 180_000)
+  try! "{\"\(a)\":{\"a\":\(a * 1000),\"t\":9000,\"h\":[[0,8998]]}}".write(to: state, atomically: true, encoding: .utf8)
+  bean.onTransfer = { file, _, _ in
+    bean.header(file, 9000 * Int64(Bean.unit)); bean.units(file, [0, 0]); bean.complete(file)
+  }
+  bean.script = Array(repeating: {}, count: 40)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: dir.appendingPathComponent("chunks"), io: bean)
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(bean.transfers, Array(repeating: [a, 8998, 0], count: 3))
+  check(sync.gap(sync.files[a]!), 8998)
+  check(sync.files[a]!.wait > bean.now(), true)
+  check(bean.deleted, [])
 }
 
 /// A read that brings units new to the phone clears its tries (the review: ten slow reads, each with some, made a file
@@ -2893,8 +2943,8 @@ do {
   let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
   bean.confirmed = { sync.deletable }
   for _ in 0..<8 { bean.script = Array(repeating: {}, count: 20); try? sync.session(since: t0 - 3_600_000, steps: "") }
-  check(bean.transfers, [[a, n - 1, 0], [b, n / 2 - 1, 0], [c, 0, 0], [d, 2699, 0], [c, 2900, 0], [d, 0, 0]],
-        "a its length only; b's second half (from the unit before: its length); c its first 6 s, d its last 6 s; then the margins left: c's last 2 s, d's first 2 s")
+  check(bean.transfers, [[b, n / 2 - 1, 0], [c, 0, 0], [d, 2699, 0], [a, n - 1, 0], [c, 2900, 0], [d, 0, 0]],
+        "b's second half; c its first 6 s, d its last 6 s; a its length only; then the margins left: c's last 2 s, d's first 2 s")
   check(bean.coverAsks.count, 1, "once, not each connection")
   check(bean.coverAsks[0][0] <= old * 1000 && bean.coverAsks[0][1] >= d * 1000 + ms, true, "all the closed files")
   check(bean.deleted, [a], "whole on the server: off the bean; what b, c, d lacked still queued here")
@@ -3750,6 +3800,53 @@ do {
     // by default (SU-758) three new sockets first, none having come yet: each from 100 too
     check(bean.transfers, Array(repeating: [a, 100, 0], count: 5), "from 100 again, not 0")
     check(bean.reconnected, 3)
+  }
+
+  // A successful end frame alone is insufficient. The two tail frames may
+  // both repeat sequence zero instead of completing the file.
+  for missing in [true, false] {
+    let dir = tmp(), bean = FakeBean(t0)
+    let a = (t0 - 600_000) / 1000
+    bean.list(a, 2000)
+    let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+    BeanDebug.reset()
+    BeanDebug.ask(["do": "read", "file": a, "from": 0, "via": "wifi", "upload": false])
+    bean.onTransfer = { file, _, _ in
+      bean.header(file, 100 * Int64(Bean.unit))
+      let tail: [Int64] = missing ? [0, 0] : [98, 99]
+      bean.units(file, Array(0..<98) + tail, ms: 1)
+      bean.complete(file)
+    }
+    bean.script = Array(repeating: {}, count: 80)
+    _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+    let end = bean.logFields[bean.logs.lastIndex { $0.0 == "bean_wifi_done" }!]
+    check(end["why"] as? String, missing ? "调试读取未完成" : "调试读完")
+    check(end["short"] as? Int64, missing ? 2 : 0)
+  }
+
+  // A header with no audio, then busy on the new socket. A debug read must
+  // report the refusal; normal catch-up can resume after the busy response.
+  for debug in [true, false] {
+    let dir = tmp(), bean = FakeBean(t0)
+    let a = (t0 - 600_000) / 1000
+    bean.list(a, 60_000)
+    let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+    BeanDebug.reset()
+    if debug { BeanDebug.ask(["do": "read", "file": a, "from": 0, "via": "wifi", "upload": false]) }
+    else { bean.wifiAsk = true }
+    bean.onTransfer = { file, _, _ in
+      if bean.transfers.count == 2 { bean.header(file, 0, code: 4); return }
+      bean.header(file, 3000 * Int64(Bean.unit))
+      if bean.transfers.count == 3 { bean.units(file, Array(0..<3000), last: 2999, ms: 1); bean.complete(file) }
+    }
+    bean.script = Array(repeating: {}, count: 100)
+    _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+    let codes = bean.logs.indices.filter { bean.logs[$0].0 == "bean_wifi_header" }.compactMap { bean.logFields[$0]["code"] as? Int }
+    check(codes, debug ? [0, 4] : [0, 4, 0])
+    let end = bean.logFields[bean.logs.lastIndex { $0.0 == "bean_wifi_done" }!]
+    check(end["why"] as? String, debug ? "豆子一直忙（code 4）" : "都取到了")
+    check(end["units"] as? Int, debug ? 0 : 3000)
+    check(bean.deleted, [])
   }
 
   // asked again and the bean says busy (code 4): said so, not as a read that got through
