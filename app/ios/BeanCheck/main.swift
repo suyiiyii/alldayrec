@@ -2766,7 +2766,7 @@ do {
   let dir = tmp(), state = dir.appendingPathComponent("state.json")
   let bean = FakeBean(t0)
   let a = (t0 - 600_000) / 1000, had: Int64 = 3000, n: Int64 = 2000
-  bean.list(a, n * 20)
+  bean.list(a, had * 20)  // stale listing too: still exercise the code 2 fallback
   try! "{\"\(a)\":{\"a\":\(a * 1000),\"t\":-1,\"h\":[[0,\(had)]]}}".write(to: state, atomically: true, encoding: .utf8)
   bean.onTransfer = { file, from, _ in  // past its end: refused
     if from >= n { bean.header(file, 0, code: 2); return }
@@ -2781,6 +2781,56 @@ do {
   check(bean.deleted, [a], "whole: off the bean")
   check(bean.logs.contains { $0.1.contains("取不到") }, false, "not given up")
   check((bean.logFields.last { $0["cut"] as? Bool == true }?["units"] as? Int) ?? -1, 0, "cut at the header, nothing sent again")
+}
+
+// A transient interface change can recover, a lost hotspot must end the retry loop.
+do {
+  var ticks = 0
+  check(Bean.canRetrySocket(onHotspot: { true }, wait: { ticks += 1 }), true)
+  check(ticks, 0)
+  check(Bean.canRetrySocket(onHotspot: { ticks == 3 }, wait: { ticks += 1 }), true)
+  check(ticks, 3)
+  ticks = 0
+  check(Bean.canRetrySocket(onHotspot: { false }, wait: { ticks += 1 }), false)
+  check(ticks, 6)
+}
+
+// A short list entry is a hint for a header probe, never grounds for deletion.
+// Read the newer missing audio before reconnecting just to verify an old length.
+do {
+  let dir = tmp(), state = dir.appendingPathComponent("state.json")
+  let bean = FakeBean(t0)
+  let a = (t0 - 600_000) / 1000, b = a + 120
+  bean.list(a, 40_000); bean.list(b, 2000)
+  try! "{\"\(a)\":{\"a\":\(a * 1000),\"t\":-1,\"h\":[[0,3000]]}}".write(to: state, atomically: true, encoding: .utf8)
+  bean.onTransfer = { file, from, _ in
+    let n: Int64 = file == a ? 2000 : 100
+    bean.header(file, n * Int64(Bean.unit))
+    bean.units(file, Array(from..<n), last: n - 1); bean.complete(file)
+  }
+  bean.script = Array(repeating: {}, count: 30)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: dir.appendingPathComponent("chunks"), io: bean)
+  bean.confirmed = { sync.deletable }
+  _ = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(bean.transfers, [[b, 0, 0], [a, 1999, 0]], "missing audio before the length probe")
+}
+
+// The bean claims 9000 units but answers the last two with sequence zero twice.
+do {
+  let dir = tmp(), state = dir.appendingPathComponent("state.json")
+  let bean = FakeBean(t0), a = (t0 - 600_000) / 1000
+  bean.list(a, 180_000)
+  try! "{\"\(a)\":{\"a\":\(a * 1000),\"t\":9000,\"h\":[[0,8998]]}}".write(to: state, atomically: true, encoding: .utf8)
+  bean.onTransfer = { file, _, _ in
+    bean.header(file, 9000 * Int64(Bean.unit)); bean.units(file, [0, 0]); bean.complete(file)
+  }
+  bean.script = Array(repeating: {}, count: 40)
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: dir.appendingPathComponent("chunks"), io: bean)
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
+  check(bean.transfers, Array(repeating: [a, 8998, 0], count: 3))
+  check(sync.gap(sync.files[a]!), 8998)
+  check(sync.files[a]!.wait > bean.now(), true)
+  check(bean.deleted, [])
 }
 
 /// A read that brings units new to the phone clears its tries (the review: ten slow reads, each with some, made a file
@@ -2893,8 +2943,8 @@ do {
   let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
   bean.confirmed = { sync.deletable }
   for _ in 0..<8 { bean.script = Array(repeating: {}, count: 20); try? sync.session(since: t0 - 3_600_000, steps: "") }
-  check(bean.transfers, [[a, n - 1, 0], [b, n / 2 - 1, 0], [c, 0, 0], [d, 2699, 0], [c, 2900, 0], [d, 0, 0]],
-        "a its length only; b's second half (from the unit before: its length); c its first 6 s, d its last 6 s; then the margins left: c's last 2 s, d's first 2 s")
+  check(bean.transfers, [[b, n / 2 - 1, 0], [c, 0, 0], [d, 2699, 0], [a, n - 1, 0], [c, 2900, 0], [d, 0, 0]],
+        "b's second half; c its first 6 s, d its last 6 s; a its length only; then the margins left: c's last 2 s, d's first 2 s")
   check(bean.coverAsks.count, 1, "once, not each connection")
   check(bean.coverAsks[0][0] <= old * 1000 && bean.coverAsks[0][1] >= d * 1000 + ms, true, "all the closed files")
   check(bean.deleted, [a], "whole on the server: off the bean; what b, c, d lacked still queued here")

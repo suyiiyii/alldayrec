@@ -133,6 +133,17 @@ enum Bean {
     w.setAdditionalHeaders([("User-Agent", "okhttp/3.12.13.18")])  // the SDK's, as the bean knows it
     return w
   }
+  /// Once joined, retry a failed socket only while the hotspot route is still available.
+  /// Give the interface three seconds to recover from a transient address change.
+  static func canRetrySocket(onHotspot: () -> Bool, wait: () -> Void) -> Bool {
+    if onHotspot() { return true }
+    for _ in 0..<6 {
+      wait()
+      if onHotspot() { return true }
+    }
+    return false
+  }
+
   /// A file's 1A/0A answered, over the hotspot's WebSocket only (Feishu's SDK: on a file read whole, 600 ms before the next).
   static func wifiDone() -> [UInt8] { build(0x1A, 0x0A, [1]) }
   /// The hotspot on, by a name it has not had (a repeated one gets an empty answer and no hotspot): its answer is its
@@ -954,6 +965,7 @@ final class BeanSync {
     var raw: [(Int64, Int64)] = []  // the units the server's spans hold, their margins too (cover()); not saved
     var pausedMs: Int64 = 0  // paused this long while recorded, the anchor not past it yet (edge()); not saved
     var empty = 0  // reads of it in a row that brought no unit (unreadable()), saved: a relaunch goes on counting
+    var repeatedTail: (offset: Int64, count: Int)?
     var busy = 0  // code 4s in a row to its BLE reads (header()); not saved
     init(_ anchor: Int64, have: [(Int64, Int64)] = [], total: Int64 = -1, tries: Int = 0, wait: Int64 = 0, anchors: [(Int64, Int64)] = []) {
       self.anchor = anchor; self.have = have; self.total = total; self.tries = tries; self.wait = wait; self.anchors = anchors
@@ -1955,7 +1967,13 @@ final class BeanSync {
     let left = lacking(p)
     syncTotalKb = (caught + left) * Int64(Bean.unit) / 1024; syncDoneKb = caught * Int64(Bean.unit) / 1024
     // holes first, margins last (hole()): on BLE once no file has a hole, the bean idle; never over Wi-Fi (on to the end)
-    let real = p.first { e in files[e.id].map { hole($0) != nil } ?? true }
+    // A live read can run past the listed duration. Verify its header, but only after
+    // fetching likely missing audio: each header-only cut costs a BLE reconnect.
+    let candidates = p.filter { e in files[e.id].map { hole($0) != nil } ?? true }
+    let real = candidates.first { e in
+      guard let f = files[e.id], f.total < 0, e.ms > 0 else { return true }
+      return (gap(f) ?? 0) < e.ms / Bean.frameMs
+    } ?? candidates.first
     if overWifi && real == nil { return nil }
     guard let w = overWifi ? widest(p) : real.map({ ($0.id, files[$0.id].flatMap(hole) ?? 0) }) ?? (p[0].id, files[p[0].id].flatMap(gap) ?? 0)
     else { return nil }
@@ -1963,7 +1981,11 @@ final class BeanSync {
     let f = files[id]
     // read live only, its length never came (11-19: code 2 four times, asked where the phone's units end; the review:
     // past its end): from the phone's last unit, so the header says it, and one the phone has whole is so (deleted then)
-    return Xfer(id, false, (f?.total ?? 0) < 0 && from > 0 ? (f!.fromStart ? 0 : from - 1) : from)
+    guard let f, f.total < 0, from > 0 else { return Xfer(id, false, from) }
+    // The listing is a seek hint only. Never infer completion or deletion from it.
+    let listed = (p.first { $0.id == id }?.ms ?? 0) / Bean.frameMs
+    let probe = !overWifi && listed > 0 && from > listed ? listed - 1 : from - 1
+    return Xfer(id, false, f.fromStart ? 0 : probe)
   }
 
   /// Over Wi-Fi the bean sends on to the file's end, units the phone has too (header()): the file and unit the widest hole
@@ -2547,6 +2569,25 @@ final class BeanSync {
     // cut with the hole filled, or over Wi-Fi read whole to its end (holes before it: widest() picks again): not a try
     } else if !(x.cut && (hole(f) ?? gap(f)!) > x.from) && !(overWifi && result == 0 && x.lost == 0 && x.last + 1 == f.total && !writeFailed) {
       if x.units > x.dupes { f.tries = 0 }  // units new to the phone: only reads in a row that bring none count
+      // Some closed files return zero-indexed duplicates instead of their last
+      // frames. Back off after three identical replies. Keep the gap and the file.
+      if !overWifi {
+        if result == 0 && !x.cut && x.from > 0 && gap(f) == x.from &&
+            f.total > x.from && (f.total - x.from) * Bean.frameMs < 1000 && x.units > 0 && x.dupes == x.units &&
+            x.first == 0 && x.last == 0 && !writeFailed {
+          let prior = f.repeatedTail
+          let count = (prior?.offset == x.from ? prior?.count ?? 0 : 0) + 1
+          f.repeatedTail = (x.from, count)
+          if count >= BeanSync.tries {
+            f.repeatedTail = nil
+            f.tries = 0; f.wait = io.now() + 86_400_000
+            log("bean_xfer", "文件 \(x.file) 连续 \(count) 次只返回单元 0，保留末尾缺口，明天再试", "warn",
+                ["file": x.file, "gap": x.from, "missing_ms": (f.total - x.from) * Bean.frameMs])
+            save()
+            return
+          }
+        } else { f.repeatedTail = nil }
+      }
       tried(x.file, f)
     }
     save()
