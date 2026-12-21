@@ -47,16 +47,24 @@ def test_music_sentences_get_no_voiceprint(monkeypatch):
 def test_sentence_past_the_sent_audio():
     """An engine's sentence starting past the end of the audio it was sent (12-15, a file job) mapped past the end of
     the piece: its samples sliced empty, music got none, the infer service answered 400 and the device's pipeline
-    waited on that call for hours. It now maps to the end of the piece (too short: S?, kept), and no model is called
-    with no samples; a music call that fails is music not heard, the sentence still labelled (not the piece failed,
-    its engine call made again)."""
+    waited on that call for hours. It now maps to [n - 1, n] (strictly inside [0, n), too short for music/embed: S?,
+    kept), while clamped tail words stay at (n, n) so _word_bounds skips them; a music call that fails is music not
+    heard, the sentence still labelled (not the piece failed, its engine call made again)."""
+    from alldayrec import transcript
     x = np.ones(10 * SR, np.int16)
     xs, spans = squeeze.squeeze(x, [(1.0, 3.0), (6.0, 10.0)], 0.5)  # kept 750-3250 and 5750-10000 ms
     sent = len(xs) * 1000 // SR
-    new = lambda: squeeze.unsqueeze([dict(start_ms=-200, end_ms=1500, text="甲"), dict(start_ms=2000, end_ms=4000, text="乙"),
-                                     dict(start_ms=sent + 100, end_ms=sent + 900, text="丙")], spans, 10000)
+    new = lambda: squeeze.unsqueeze([
+        dict(start_ms=-200, end_ms=1500, text="甲"),
+        dict(start_ms=2000, end_ms=4000, text="乙"),
+        dict(start_ms=sent + 100, end_ms=sent + 900, text="丙",
+             words=[dict(start_ms=sent + 100, end_ms=sent + 900, text="丙")]),
+    ], spans, 10000)
     segs = new()
-    assert [(g["start_ms"], g["end_ms"]) for g in segs] == [(550, 2250), (2750, 7250), (10000, 10000)]
+    assert [(g["start_ms"], g["end_ms"]) for g in segs] == [(550, 2250), (2750, 7250), (9999, 10000)]
+    assert [(w["start_ms"], w["end_ms"]) for w in segs[2]["words"]] == [(10000, 10000)]
+    assert transcript._word_bounds(segs[2], 10000) is None, "clamped tail words do not pass Nemotron word bounds"
+    assert squeeze.unsqueeze([dict(start_ms=50, end_ms=100, text="x")], [(0, 0)], 0)[0]["start_ms"] == 0
 
     def model(y):
         assert len(y), "called with no samples"
@@ -69,6 +77,167 @@ def test_sentence_past_the_sent_audio():
         raise RuntimeError("400 Bad Request")  # what the service says of samples it does not take (compute.py)
     label_sentences(Dia(), model, segs := new(), x, refused)
     assert [g["speaker"] for g in segs] == ["S1", "S1", "S?"] and not any(g.get("music") for g in segs)
+
+
+@pytest.mark.parametrize("micros", [0, 750], ids=["whole-ms", "sub-ms"])
+def test_clamped_tail_sentence_survives_next_piece_and_audio_cut(tmp_path, micros):
+    """A sentence past the sent audio clamps to [n - 1, n] so its row starts strictly before hi (even with sub-ms
+    base timestamps truncated by core.iso): the next piece's replace_sentences on [hi, hi2) keeps it, replaying piece 1
+    replaces it, /api/audio cut() accepts its >0 duration, and late_merge's lo <= a < b <= hi containment holds."""
+    import anyio
+    from alldayrec import audio, core, routes_audio
+    from test_backlog import flac, tone
+    db.open_db(tmp_path / "t.db")
+    dev = "LR-CLAMP"
+    base1 = dt.datetime(2026, 12, 15, 10, 0, 0, micros)
+    x1 = np.ones(10 * SR, np.int16)
+    xs, spans = squeeze.squeeze(x1, [(1.0, 3.0), (6.0, 10.0)], 0.5)
+    sent = len(xs) * 1000 // SR
+    segs1 = squeeze.unsqueeze([
+        dict(start_ms=100, end_ms=1500, text="第一句"),
+        dict(start_ms=sent + 150, end_ms=sent + 850, text="块尾句"),
+    ], spans, len(x1) / squeeze.MS)
+    label_sentences(Dia(), lambda y: np.ones(3), segs1, x1, lambda y: False)
+    at1 = lambda s: base1 + dt.timedelta(seconds=round(s * SR) / SR)
+    lo1, hi1, rows1 = final_rows(segs1, {g["speaker"]: g["speaker"] for g in segs1}, base1, 10.0, since=0.0, edge=0.0, at=at1)
+    for r in rows1:
+        r["source"] = dev
+    assert [r["text"] for r in rows1] == ["第一句", "块尾句"]
+    tail = rows1[1]
+    assert tail["start"] < core.iso(hi1) and tail["start"] < tail["end"] == core.iso(hi1)
+    # late_merge containment check: lo <= a < b <= hi
+    lo_ms, hi_ms = round(lo1.timestamp() * 1000), round(hi1.timestamp() * 1000)
+    a_ms = round(dt.datetime.fromisoformat(tail["start"]).timestamp() * 1000)
+    b_ms = round(dt.datetime.fromisoformat(tail["end"]).timestamp() * 1000)
+    assert lo_ms <= a_ms < b_ms <= hi_ms
+
+    # Piece 1 commits [lo1, hi1), then piece 2 commits [hi1, hi2)
+    hi2 = hi1 + dt.timedelta(seconds=10)
+    segs2 = [dict(start_ms=0, end_ms=2000, text="下一块首句", speaker="S1")]
+    _, _, rows2 = final_rows(segs2, {"S1": "S1"}, hi1, 10.0, since=0.0, edge=0.0)
+    for r in rows2:
+        r["source"] = dev
+    with db.tx() as t:
+        db.replace_sentences(t, core.iso(lo1), core.iso(hi1), rows1, dev)
+        db.replace_sentences(t, core.iso(hi1), core.iso(hi2), rows2, dev)
+    stored = db.sentences(core.iso(lo1), core.iso(hi2), source=dev)
+    assert [(r["text"], r["speaker"]) for r in stored] == [("第一句", "S1"), ("块尾句", "S?"), ("下一块首句", "S1")]
+
+    # Playable via routes_audio.cut (requires 0 < (b - a).total_seconds() <= 120)
+    audio.save(dev, int(base1.timestamp() * 1000), flac(tone(1, 12)), "audio/flac")
+    wav = anyio.run(routes_audio.cut, tail["start"], tail["end"], "wav", dev)
+    assert wav[:4] == b"RIFF"
+
+    # Replaying piece 1 owns and replaces the clamped row cleanly
+    with db.tx() as t:
+        db.replace_sentences(t, core.iso(lo1), core.iso(hi1), [], dev)
+    assert [r["text"] for r in db.sentences(core.iso(lo1), core.iso(hi2), source=dev)] == ["下一块首句"]
+
+
+def test_clamped_tail_sentence_survives_pipeline_across_pieces(tmp_path, monkeypatch):
+    """End-to-end through device_pipeline.pipeline: piece 1's ASR emits a sentence past the sent audio; after piece 2
+    commits its own replace_sentences on [hi1, hi2), the clamped tail sentence stays in the store."""
+    import anyio
+    import time
+    from alldayrec import core, device_pipeline
+    from test_backlog import DEVICE, PIECE_S, flac, heard, rig, save, tone
+
+    injected = []
+
+    async def engine(x, partial=None):
+        segs = heard(x)
+        if any(g["text"] == "0" for g in segs) and not injected:
+            injected.append(1)
+            sent_ms = len(x) * 1000 // SR
+            segs.append({"start_ms": sent_ms + 120, "end_ms": sent_ms + 900, "speaker": "SPEAKER_0", "text": "块尾截断句"})
+        return segs
+
+    rig(tmp_path, monkeypatch, engine)
+    t0 = dt.datetime.fromtimestamp(round(time.time()) - 600)
+    silence = np.zeros(PIECE_S * SR, np.int16)
+    # Piece 0 has speech right up to the end (59.5 s) so the last kept span reaches n and unsqueeze clamps past-end times
+    p0 = np.concatenate([silence[:10 * SR], tone(0, 3), silence[13 * SR:57 * SR], tone(0, 3)])
+    p1 = np.concatenate([silence[:10 * SR], tone(1, 3), silence[13 * SR:]])
+    save(t0, flac(p0))
+    save(t0 + dt.timedelta(seconds=PIECE_S), flac(p1))
+    db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=2 * PIECE_S)))
+    finals = lambda: db.sentences(core.iso(t0), core.iso(t0 + dt.timedelta(seconds=2 * PIECE_S + 10)), source=DEVICE)
+
+    async def run():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(device_pipeline.pipeline, DEVICE)
+            for _ in range(120):
+                if not db.kv(f"end_at:{DEVICE}"):
+                    break
+                await anyio.sleep(0.25)
+            tg.cancel_scope.cancel()
+
+    anyio.run(run)
+    rows = finals()
+    texts = [r["text"] for r in rows]
+    assert injected and "块尾截断句" in texts and "1" in texts, rows
+    tail = next(r for r in rows if r["text"] == "块尾截断句")
+    assert tail["speaker"] == "S?" and tail["start"] < tail["end"]
+
+
+def test_is_music_failure_summarized_once_per_piece(caplog):
+    """When music() fails repeatedly within one piece, voices() emits a single aggregated warning (with failed/checked
+    counts, sample duration, and exception summary) instead of one warning per sentence, and still logs it if a later
+    embed() raises."""
+    import logging
+    from alldayrec import transcript
+
+    x = np.ones(20 * SR, np.int16)
+    make_segs = lambda: [
+        dict(start_ms=0, end_ms=200, text="短"),       # < 0.3 s: skipped before music()
+        dict(start_ms=1000, end_ms=2500, text="一"),
+        dict(start_ms=3000, end_ms=4500, text="二"),
+        dict(start_ms=5000, end_ms=6500, text="三"),
+        dict(start_ms=7000, end_ms=8500, text="四"),
+        dict(start_ms=9000, end_ms=10500, text="五"),
+    ]
+    calls = 0
+
+    def broken_music(y):
+        nonlocal calls
+        calls += 1
+        if calls <= 3:
+            raise RuntimeError("yamnet session broken")
+        raise ValueError("unexpected sample layout")
+
+    with caplog.at_level(logging.WARNING, logger="live"):
+        segs = make_segs()
+        label_sentences(Dia(), lambda y: np.ones(3), segs, x, broken_music)
+    warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "music" in r.getMessage()]
+    assert len(warns) == 1, warns
+    assert "5/5 sentences" in warns[0] and "1.500 s" in warns[0]
+    assert "RuntimeError: yamnet session broken" in warns[0] and "+1 other error type(s): ValueError: unexpected sample layout" in warns[0]
+    assert [g["speaker"] for g in segs] == ["S?", "S1", "S1", "S1", "S1", "S1"] and not any(g.get("music") for g in segs)
+
+    # Even if a later embed() raises mid-piece, the collected music failures are still summarised once in finally
+    caplog.clear()
+    seen_embed = 0
+
+    def fail_third_embed(y):
+        nonlocal seen_embed
+        seen_embed += 1
+        if seen_embed == 2:
+            raise RuntimeError("embed blew up")
+        return np.ones(3)
+
+    with caplog.at_level(logging.WARNING, logger="live"):
+        with pytest.raises(RuntimeError, match="embed blew up"):
+            transcript.voices(fail_third_embed, make_segs(), x, lambda y: (_ for _ in ()).throw(RuntimeError("music down")))
+    warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and "music" in r.getMessage()]
+    assert len(warns) == 1 and "2/2 sentences" in warns[0], warns
+
+    # Healthy music() emits zero warnings; direct is_music() call keeps backward-compatible single warning
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="live"):
+        label_sentences(Dia(), lambda y: np.ones(3), make_segs(), x, lambda y: False)
+        assert not [r for r in caplog.records if "music" in r.getMessage()]
+        assert transcript.is_music(lambda y: (_ for _ in ()).throw(RuntimeError("one-off")), x[:SR]) is False
+    assert len([r for r in caplog.records if "music" in r.getMessage()]) == 1
 
 
 def test_music_column(tmp_path):

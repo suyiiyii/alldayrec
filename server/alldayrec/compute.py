@@ -36,9 +36,20 @@ log = logging.getLogger(__name__)
 DIM = 192  # ReDimNet2 B6's voiceprint
 BACKOFF_S = (2.0, 60.0)  # the wait after a first failure, doubling up to the last
 LOG_EVERY_S = 60
+BAD_SAMPLE_STATUSES = (400, 413, 422)  # this call's samples: no try helps, not a service outage
 CALLS: Counter = Counter()  # (op, result) -> calls; result: remote, retried (after failed tries), error (a failed try)
 REMOTE = None  # the process's Remote when INFER_URL is set (load()): its down time for monitor
 STOP = threading.Event()  # set by the server's lifespan as it stops: a call waiting for the service raises Stopping
+
+
+def sample_error_reason(e: BaseException) -> str | None:
+    """Short label when e rejects this call's samples (HTTP 400/413/422 from the infer service, or local onnxruntime
+    InvalidArgument), else None (network/5xx/other failures that should keep retrying)."""
+    if (status := getattr(getattr(e, "response", None), "status_code", 0)) in BAD_SAMPLE_STATUSES:
+        return f"HTTP {status}"
+    if type(e).__name__ == "InvalidArgument" and type(e).__module__.startswith("onnxruntime"):
+        return "InvalidArgument"
+    return None
 
 
 class Stopping(BaseException):
@@ -144,7 +155,7 @@ class Remote:
                 r.raise_for_status()
                 out = parse(r.json())
             except Exception as e:  # refused, a timeout, a 4xx / 5xx, another model, a wrong answer
-                if (status := getattr(getattr(e, "response", None), "status_code", 0)) in (400, 413, 422):  # this call's samples: no try helps
+                if (status := getattr(getattr(e, "response", None), "status_code", 0)) in BAD_SAMPLE_STATUSES:  # this call's samples: no try helps
                     CALLS[op, "error"] += 1
                     log.error("infer service %s: %d, %.3f s of samples %s; not tried again", op, status, len(x) / 16000,
                               {400: "it does not take (none, or not finite)", 413: "over its limit"}.get(status, "its model will not take"))

@@ -256,46 +256,65 @@ def group_key(g, piece):
     return None
 
 
-def is_music(music, y: np.ndarray) -> bool:
+def is_music(music, y: np.ndarray, errors: list[tuple[float, Exception]] | None = None) -> bool:
     try:
         return music(y)
     except Exception as e:
-        log.warning("music on %.3f s of samples failed, taken as not music: %r", len(y) / SR, e)
+        if errors is not None:
+            errors.append((len(y) / SR, e))
+        else:
+            log.warning("music on %.3f s of samples failed, taken as not music: %r", len(y) / SR, e)
         return False
+
+
+def _log_music_errors(errors: list[tuple[float, Exception]], checked: int):
+    if not errors:
+        return
+    sample_s = errors[0][0]
+    kinds = list(dict.fromkeys(f"{type(e).__name__}: {str(e)[:120]}" for _, e in errors))
+    extra = f"; +{len(kinds) - 1} other error type(s): {kinds[1]}" if len(kinds) > 1 else ""
+    log.warning("music failed on %d/%d sentences in piece (first %.3f s, %s%s), taken as not music",
+                len(errors), checked, sample_s, kinds[0], extra)
 
 
 def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diarize=None, trace=None) -> list:
     """label_sentences' voiceprints, the diarist untouched: per sentence None (too short to embed, or music: music 1)
     or its parts (split_speakers) each with the voiceprint dia.add takes. A sentence with no samples in x is too short.
     music failing on a sentence's samples (the service's 400, 413 or 422: compute.py) is music not heard: as with
-    MUSIC_DETECT=0, never the piece failed and its engine call made again. Nothing here depends on another piece: the
-    final layer runs it for several pieces at once and labels them in order (label)."""
-    out = []
+    MUSIC_DETECT=0, never the piece failed and its engine call made again, and failures within a piece are summarised
+    into a single warning. Nothing here depends on another piece: the final layer runs it for several pieces at once
+    and labels them in order (label)."""
+    out, music_errors, music_checked = [], [], 0
     for g in segs:
         g["engine_speaker"] = g.get("speaker")
     tracks = _tracked_parts(segs, x, diarize, trace) if diarize else {}
-    for i, g in enumerate(segs):
-        a, b = g["start_ms"] / 1000, g["end_ms"] / 1000
-        y = x[int(a * SR):int(min(b, a + 15) * SR)]
-        short = b - a < 0.3 or not len(y)
-        if not short and music and is_music(music, y):
-            g["music"] = 1
-        if (short and i not in tracks) or g.get("music"):
-            out.append(None)
-            continue
-        if i in tracks:
-            parts = tracks[i]
-        elif diarize and g.get("words") and not _word_bounds(g, len(x) * 1000 / SR):
-            parts = [g]  # no usable boundaries: keep the engine text intact
-        else:
-            parts = split_speakers(g, x, embed, turns)
-        es = []
-        for p in parts:
-            if len(parts) > 1 or i in tracks:
-                pa, pb = p["start_ms"] / 1000, p["end_ms"] / 1000
-                y = x[int(pa * SR):int(min(pb, pa + 15) * SR)]
-            es.append(None if i in tracks and len(y) < SR // 10 else embed(y))
-        out.append(list(zip(parts, es)))
+    try:
+        for i, g in enumerate(segs):
+            a, b = g["start_ms"] / 1000, g["end_ms"] / 1000
+            y = x[int(a * SR):int(min(b, a + 15) * SR)]
+            short = b - a < 0.3 or not len(y)
+            if not short and music:
+                music_checked += 1
+                if is_music(music, y, music_errors):
+                    g["music"] = 1
+            if (short and i not in tracks) or g.get("music"):
+                out.append(None)
+                continue
+            if i in tracks:
+                parts = tracks[i]
+            elif diarize and g.get("words") and not _word_bounds(g, len(x) * 1000 / SR):
+                parts = [g]  # no usable boundaries: keep the engine text intact
+            else:
+                parts = split_speakers(g, x, embed, turns)
+            es = []
+            for p in parts:
+                if len(parts) > 1 or i in tracks:
+                    pa, pb = p["start_ms"] / 1000, p["end_ms"] / 1000
+                    y = x[int(pa * SR):int(min(pb, pa + 15) * SR)]
+                es.append(None if i in tracks and len(y) < SR // 10 else embed(y))
+            out.append(list(zip(parts, es)))
+    finally:
+        _log_music_errors(music_errors, music_checked)
     return out
 
 
