@@ -10,6 +10,8 @@ pieces may overlap (a recorder's card read again over what its phone sent live: 
 moment once (fresh).
 """
 import contextlib
+import ctypes
+import ctypes.util
 import datetime as dt
 import io
 import logging
@@ -22,6 +24,7 @@ import tempfile
 import threading
 import time
 import wave
+import zlib
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -99,31 +102,34 @@ def unpad(x: np.ndarray) -> np.ndarray:
 
 def packets(ogg: bytes) -> list[bytes]:
     """The packets of an Ogg stream (RFC 3533) in order, Opus's two header packets included."""
-    out, cur, i = [], b"", 0
-    while ogg[i:i + 4] == b"OggS" and i + 27 <= len(ogg):
+    out, cur, i, end = [], bytearray(), 0, len(ogg)
+    while i + 27 <= end and ogg[i:i + 4] == b"OggS":
         n = ogg[i + 26]
         j = i + 27 + n
+        if j > end:
+            break
         for size in ogg[i + 27:j]:
-            cur += ogg[j:j + size]
-            j += size
-            if size < 255:
-                out.append(cur)
-                cur = b""
+            nxt = j + size
+            if not cur and size < 255:
+                out.append(ogg[j:nxt])
+            else:
+                cur.extend(ogg[j:nxt])
+                if size < 255:
+                    out.append(bytes(cur))
+                    cur.clear()
+            j = nxt
         i = j
     return out
 
 
-def _crc_table() -> list[int]:
-    out = []
-    for i in range(256):
-        r = i << 24
-        for _ in range(8):
-            r = (r << 1) ^ 0x04C11DB7 if r & 0x80000000 else r << 1
-        out.append(r & 0xFFFFFFFF)
-    return out
+_REV_BYTE = bytes(int(f"{i:08b}"[::-1], 2) for i in range(256))
 
 
-_CRC = _crc_table()  # Ogg's CRC-32: polynomial 0x04C11DB7, not reflected, no initial value or final xor
+def _ogg_crc(data: bytes | bytearray) -> int:
+    """Ogg's CRC-32 (polynomial 0x04C11DB7, non-reflected, init 0, final xor 0) via zlib.crc32 + bit reversal."""
+    c = zlib.crc32(data.translate(_REV_BYTE), 0xFFFFFFFF) ^ 0xFFFFFFFF
+    return ((_REV_BYTE[c & 0xFF] << 24) | (_REV_BYTE[(c >> 8) & 0xFF] << 16)
+            | (_REV_BYTE[(c >> 16) & 0xFF] << 8) | _REV_BYTE[(c >> 24) & 0xFF])
 
 
 def ogg(audio_packets: list[bytes], frame_ms: int = 10, pre_skip: int = 0, channels: int = 1) -> bytes:
@@ -134,10 +140,7 @@ def ogg(audio_packets: list[bytes], frame_ms: int = 10, pre_skip: int = 0, chann
     def page(packet: bytes, flags: int, granule: int):
         lace = bytes([255] * (len(packet) // 255) + [len(packet) % 255])
         p = bytearray(b"OggS\0" + bytes([flags]) + struct.pack("<qIII", granule, 1, len(pages), 0) + bytes([len(lace)]) + lace + packet)
-        crc = 0
-        for b in p:
-            crc = (crc << 8 & 0xFFFFFFFF) ^ _CRC[crc >> 24 ^ b]
-        struct.pack_into("<I", p, 22, crc)
+        struct.pack_into("<I", p, 22, _ogg_crc(p))
         pages.append(bytes(p))
     page(b"OpusHead" + struct.pack("<BBHIhB", 1, channels, pre_skip, SR, 0, 0), 2, 0)
     page(b"OpusTags" + bytes(8), 0, 0)
@@ -215,13 +218,190 @@ def before(device: str, start_ms: int, max_bytes: int | None = None) -> bytes | 
     return None if max_bytes is not None and p["size"] > max_bytes else read(p)
 
 
+_OPUS_SET_GAIN_REQUEST = 4034
+_OPUS_SR = 48000
+_OPUS_MAX_FRAME = 5760  # max Opus frame (120 ms) at 48 kHz
+
+
+def _swr_48_to_16_polyphase() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """100-tap Kaiser-windowed sinc FIR matching ffmpeg libswresample's default 48 kHz -> 16 kHz filter
+    (filter_size=32, kaiser_beta=9, cutoff=0.97), split into 3 polyphase branches for contiguous np.correlate."""
+    lags = np.arange(-50, 50, dtype=np.float64)
+    w = np.i0(9.0 * np.sqrt(np.maximum(0.0, 1.0 - (lags / 50.0) ** 2))) / np.i0(9.0)
+    h = np.sinc(lags * (0.97 / 3.0)) * w
+    h_rev = (h / h.sum())[::-1].astype(np.float32)
+    return (np.ascontiguousarray(h_rev[0::3]), np.ascontiguousarray(h_rev[1::3]), np.ascontiguousarray(h_rev[2::3]))
+
+
+_SWR_H0, _SWR_H1, _SWR_H2 = _swr_48_to_16_polyphase()
+
+
+def _ds48_to_16(pcm48: np.ndarray) -> np.ndarray:
+    """Downsample 48 kHz float32 mono PCM to 16 kHz int16 matching ffmpeg libswresample (<= 1 LSB across all samples)."""
+    n = len(pcm48)
+    n_out = (n + 1) // 3
+    xp = np.empty(n + 99, np.float32)
+    xp[:49] = pcm48[49:0:-1]  # left reflect around sample 0
+    xp[49:49 + n] = pcm48
+    xp[49 + n:] = pcm48[-1:-51:-1]  # right symmetric around sample n - 1
+    y = np.correlate(xp[0::3], _SWR_H0, mode="valid")[:n_out]
+    y += np.correlate(xp[1::3], _SWR_H1, mode="valid")[:n_out]
+    y += np.correlate(xp[2::3], _SWR_H2, mode="valid")[:n_out]
+    y *= 32768.0
+    np.rint(y, out=y)
+    np.clip(y, -32768.0, 32767.0, out=y)
+    return y.astype(np.int16)
+
+
+def _load_libopus():
+    """Load system libopus (shipped alongside ffmpeg on Debian/Ubuntu and Homebrew macOS); None if unavailable."""
+    candidates = []
+    if found := ctypes.util.find_library("opus"):
+        candidates.append(found)
+    candidates.extend((
+        "libopus.so.0", "libopus.so",
+        "/opt/homebrew/lib/libopus.0.dylib", "/opt/homebrew/lib/libopus.dylib",
+        "/usr/local/lib/libopus.0.dylib", "/usr/local/lib/libopus.dylib",
+        "libopus.0.dylib", "libopus.dylib",
+    ))
+    seen = set()
+    for name in candidates:
+        if name in seen:
+            continue
+        seen.add(name)
+        try:
+            lib = ctypes.CDLL(name)
+            lib.opus_decoder_create.argtypes = [ctypes.c_int32, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+            lib.opus_decoder_create.restype = ctypes.c_void_p
+            lib.opus_decode_float.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            lib.opus_decode_float.restype = ctypes.c_int
+            lib.opus_decoder_ctl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int32]
+            lib.opus_decoder_ctl.restype = ctypes.c_int
+            lib.opus_decoder_destroy.argtypes = [ctypes.c_void_p]
+            lib.opus_decoder_destroy.restype = None
+            return lib
+        except (OSError, AttributeError):
+            continue
+    return None
+
+
+_LIBOPUS = _load_libopus()
+
+
+def _ogg_opus_parse(data: bytes) -> tuple[list[bytes], int] | None:
+    """Single-stream Ogg parser returning (packets, last_granule), or None on malformed / chained streams."""
+    out, cur, i, end = [], bytearray(), 0, len(data)
+    last_granule, serial = -1, None
+    while i + 27 <= end and data[i:i + 4] == b"OggS":
+        granule, s = struct.unpack_from("<qI", data, i + 6)
+        if serial is None:
+            serial = s
+        elif s != serial:
+            return None  # chained Ogg stream: let ffmpeg handle it
+        if granule >= 0:
+            last_granule = granule
+        n = data[i + 26]
+        j = i + 27 + n
+        if j > end:
+            return None
+        for size in data[i + 27:j]:
+            nxt = j + size
+            if nxt > end:
+                return None
+            if not cur and size < 255:
+                out.append(data[j:nxt])
+            else:
+                cur.extend(data[j:nxt])
+                if size < 255:
+                    out.append(bytes(cur))
+                    cur.clear()
+            j = nxt
+        i = j
+    if i != end or cur or serial is None:
+        return None
+    return out, last_granule
+
+
+def _opus_decode(body: bytes, prev: bytes | None = None) -> np.ndarray | None:
+    """In-process Ogg Opus decode to 16 kHz mono int16 via libopus (48 kHz) + swresample-matched 3:1 FIR; None to fall
+    back to ffmpeg. Applies OpusHead pre_skip, output_gain, end-of-stream granule trimming (RFC 7845), stereo-to-mono
+    downmix, and recorder preroll priming directly without re-muxing Ogg or spawning ffmpeg."""
+    if _LIBOPUS is None:
+        return None
+    parsed = _ogg_opus_parse(body)
+    if parsed is None:
+        return None
+    ps, last_granule = parsed
+    if len(ps) < 3 or not ps[0].startswith(b"OpusHead") or len(ps[0]) < 19:
+        return None
+    ver, ch, pre_skip, _, gain_q8, mapping = struct.unpack_from("<BBHIhB", ps[0], 8)
+    if ver != 1 or ch not in (1, 2) or mapping != 0:
+        return None
+    err = ctypes.c_int(0)
+    dec = _LIBOPUS.opus_decoder_create(_OPUS_SR, ch, ctypes.byref(err))
+    if err.value != 0 or not dec:
+        return None
+    try:
+        if gain_q8:
+            _LIBOPUS.opus_decoder_ctl(dec, _OPUS_SET_GAIN_REQUEST, ctypes.c_int32(gain_q8))
+        decode_f = _LIBOPUS.opus_decode_float
+        if prev is not None:
+            ms = sliced(ps)
+            if ms:
+                prev_pkts = packets(prev)[2:][-PREROLL:]
+                if len(prev_pkts) >= PREROLL and all(celt(p) == ms for p in prev_pkts):
+                    scratch = np.empty(_OPUS_MAX_FRAME * ch, np.float32)
+                    for pkt in prev_pkts:
+                        if decode_f(dec, pkt, len(pkt), scratch.ctypes.data, _OPUS_MAX_FRAME, 0) < 0:
+                            return None
+        audio_pkts = ps[2:]
+        pos = 0
+        cap = max(len(audio_pkts) * 960, _OPUS_MAX_FRAME) + _OPUS_MAX_FRAME
+        fbuf = np.empty(cap, np.float32)
+        if ch == 1:
+            base = fbuf.ctypes.data
+            for pkt in audio_pkts:
+                if pos + _OPUS_MAX_FRAME > cap:
+                    cap *= 2
+                    nb = np.empty(cap, np.float32)
+                    nb[:pos] = fbuf[:pos]
+                    fbuf = nb
+                    base = fbuf.ctypes.data
+                n = decode_f(dec, pkt, len(pkt), base + pos * 4, _OPUS_MAX_FRAME, 0)
+                if n < 0:
+                    return None
+                pos += n
+        else:
+            scratch = np.empty(_OPUS_MAX_FRAME * 2, np.float32)
+            for pkt in audio_pkts:
+                n = decode_f(dec, pkt, len(pkt), scratch.ctypes.data, _OPUS_MAX_FRAME, 0)
+                if n < 0:
+                    return None
+                if pos + n > cap:
+                    cap = max(cap * 2, pos + n)
+                    nb = np.empty(cap, np.float32)
+                    nb[:pos] = fbuf[:pos]
+                    fbuf = nb
+                fbuf[pos:pos + n] = 0.5 * (scratch[0:2 * n:2] + scratch[1:2 * n:2])
+                pos += n
+        hi = min(pos, last_granule) if last_granule > pre_skip else pos
+        if hi - pre_skip < 50:
+            return None
+        return _ds48_to_16(fbuf[pre_skip:hi])
+    finally:
+        _LIBOPUS.opus_decoder_destroy(dec)
+
+
 def decode(body: bytes, aac: bool = False, n: int | None = None, prev: bytes | None = None) -> np.ndarray | None:
-    """One piece's bytes as 16 kHz mono int16; None when ffmpeg cannot read them. aac: an ADTS piece, cut to the n
+    """One piece's bytes as 16 kHz mono int16; None when it cannot be decoded. aac: an ADTS piece, cut to the n
     samples its client wrote (exact), or unpadded when it did not say (older apps, a piece cut short by a kill).
     prev: the piece this one goes on from (before()), for a recorder's decoder to start where it left off (primed)."""
+    if not aac and body[:4] == b"OggS":
+        if (x := _opus_decode(body, prev=prev)) is not None:
+            return x
     if prev is not None:
         body = primed(prev, body)
-    run = lambda args, data: subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *args, "-f", "s16le", "-ac", "1", "-ar", str(SR),
+    run = lambda args, data: subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", *args, "-f", "s16le", "-ac", "1", "-ar", str(SR),
                                              "pipe:1"], input=data, capture_output=True)
 
     def from_file(*args):  # an .m4a keeps its index (moov) after the audio: ffmpeg cannot seek back to it in a pipe
@@ -609,12 +789,14 @@ def samples(p) -> np.ndarray | None:
     levels stored at upload (save) and the stored bytes (read) stay those of the piece as it came."""
     if gone(p):
         return None
-    body, ogg = read(p), p["path"].endswith(".ogg")
-    prev = before(p["device"], p["start_ms"]) if ogg else None
+    body, is_ogg = read(p), p["path"].endswith(".ogg")
+    ps = packets(body) if is_ogg else None
+    is_sliced = bool(ps and sliced(ps))
+    prev = before(p["device"], p["start_ms"]) if is_sliced else None
     x = decode(body, aac=p["path"].endswith(".aac"), n=p["n"], prev=prev)
-    if x is not None and DEHUM and ogg and celt((packets(body)[2:] or [b""])[0]) == 10:
+    if x is not None and DEHUM and is_ogg and celt((ps[2:] or [b""])[0]) == 10:
         x = dehum(x)
-    if (x is not None and ogg and prev is None and sliced(packets(body))
+    if (x is not None and is_sliced and prev is None
             and db.conn().execute("SELECT 1 FROM cold_starts WHERE device = ? AND start_ms = ?", (p["device"], p["start_ms"])).fetchone()):
         x = warmed(x)  # the first of a kept stretch (trim.py): the piece before it, its decoder's priming, is gone
     return x if x is None else gain.apply(x, p["device"], p["start_ms"])
@@ -985,19 +1167,29 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
                 yield item
 
 
-def cut(a: dt.datetime, b: dt.datetime, fmt: str, device: str | None = None, placed: dict | None = None) -> bytes | np.ndarray | None:
+def cut(a: dt.datetime, b: dt.datetime, fmt: str, device: str | None = None, placed: dict | None = None,
+        cache: dict | None = None) -> bytes | np.ndarray | None:
     """[a, b] (+0.2 s each side) of one device (any when None) as `fmt`, or None when no stored audio covers it: wav
-    to be played (played(): a recorder's louder where it has no offset), pcm the samples as the models get them
-    (voiceprints: int16, float32 where an offset is set), s16le those as int16 bytes; all with each sample's offset
-    (samples). Each piece is put at its own time and where none has audio (before the first, between two, after the
-    last) it is silence: a second of the cut is a second of the recording, so the conversation player's windows and
-    the sentence it highlights stay on time. placed: its "first_ms" set to the time of the first sample a piece put
-    in (X-Gain-Db)."""
+    to be played (played(): a recorder's louder where it has no offset), played_s16le those samples as raw int16 bytes
+    (used by conversation export to skip WAV framing), pcm the samples as the models get them (voiceprints: int16,
+    float32 where an offset is set), s16le those as int16 bytes; all with each sample's offset (samples). Each piece is
+    put at its own time and where none has audio (before the first, between two, after the last) it is silence: a
+    second of the cut is a second of the recording, so the conversation player's windows and the sentence it highlights
+    stay on time. placed: its "first_ms" set to the time of the first sample a piece put in (X-Gain-Db).
+    cache: optional per-export dict reused across consecutive windows so pieces straddling window edges are decoded once
+    and pruned once the window passes their end."""
     a_ms, b_ms = int(a.timestamp() * 1000), int(b.timestamp() * 1000)
-    pieces = db.conn().execute(
-        "SELECT * FROM pieces WHERE start_ms <= ? AND start_ms + seconds * 1000 >= ? AND (? IS NULL OR device = ?) ORDER BY start_ms",
-        (b_ms, a_ms, device, device)).fetchall()
+    if device is None:
+        pieces = db.conn().execute(
+            "SELECT * FROM pieces WHERE start_ms <= ? AND start_ms + seconds * 1000 >= ? ORDER BY start_ms",
+            (b_ms, a_ms)).fetchall()
+    else:
+        pieces = db.conn().execute(
+            "SELECT * FROM pieces WHERE device = ? AND start_ms <= ? AND start_ms + seconds * 1000 >= ? ORDER BY start_ms",
+            (device, b_ms, a_ms)).fetchall()
     at, need = a_ms - 200, int(((b - a).total_seconds() + 0.4) * SR)  # the cut's first sample (unix ms), its length
+    cut_end_ms = at + need * 1000 / SR
+    cached_pieces = cache.setdefault("pieces", {}) if cache is not None else None
     parts, end = [], {}  # (where in the cut, samples, device)
     for p in pieces:
         if round((p["start_ms"] - at) * SR / 1000) >= need:
@@ -1007,10 +1199,26 @@ def cut(a: dt.datetime, b: dt.datetime, fmt: str, device: str | None = None, pla
             continue
         skip = max(0, round((previous - p["start_ms"]) * SR / 1000))
         if p["seconds"] <= WHOLE_S:
-            got = fresh(p, previous)
-            if got is None:
-                continue
-            start, x = got
+            key = (p["device"], p["start_ms"])
+            if cached_pieces is not None and key in cached_pieces:
+                full = cached_pieces[key]
+                k = max(0, round((previous - p["start_ms"]) * SR / 1000))
+                if full is None or k >= len(full):
+                    continue
+                start, x = p["start_ms"] + k * 1000 / SR, full[k:]
+            else:
+                if cached_pieces is not None and p["start_ms"] + p["seconds"] * 1000 > cut_end_ms - 500:
+                    full = samples(p)
+                    cached_pieces[key] = full
+                    k = max(0, round((previous - p["start_ms"]) * SR / 1000))
+                    if full is None or k >= len(full):
+                        continue
+                    start, x = p["start_ms"] + k * 1000 / SR, full[k:]
+                else:
+                    got = fresh(p, previous)
+                    if got is None:
+                        continue
+                    start, x = got
             count = len(x)
         else:
             start = p["start_ms"] + skip * 1000 / SR
@@ -1031,12 +1239,18 @@ def cut(a: dt.datetime, b: dt.datetime, fmt: str, device: str | None = None, pla
             x = x[lo:hi]
         if x is not None and len(x):
             parts.append((off + lo, x, p["device"]))
+    if cached_pieces is not None:
+        # Keep only pieces that could overlap the next window (bounded to <=1 piece per device)
+        stale = [k for k, v in cached_pieces.items()
+                 if v is None or k[1] + len(v) * 1000 / SR <= cut_end_ms - 500]
+        for k in stale:
+            del cached_pieces[k]
     if not parts:
         return None
     if placed is not None:
         placed["first_ms"] = at + min(i for i, _, _ in parts) * 1000 / SR
     many = len({d for _, _, d in parts}) > 1  # no device asked for and two answered: each piece at its own device's gain
-    play = many and fmt == "wav"
+    play = many and fmt in ("wav", "played_s16le")
     x, free = np.zeros(need, np.int16 if play else np.result_type(*(y for _, y, _ in parts))), np.ones(need, bool)
     for i, y, d in parts:  # where two devices overlap, the first one's
         y = played([(at + i * 1000 / SR, y)], d) if play else y
@@ -1047,7 +1261,10 @@ def cut(a: dt.datetime, b: dt.datetime, fmt: str, device: str | None = None, pla
         return x
     if fmt == "s16le":
         return gain.to16(x, parts[0][2] if not many else None).tobytes()
-    return wav(x if many else played([(at, x)], parts[0][2]))
+    out = x if many else played([(at, x)], parts[0][2])
+    if fmt == "played_s16le":
+        return gain.to16(out).tobytes()
+    return wav(out)
 
 
 def wav(x: np.ndarray) -> bytes:

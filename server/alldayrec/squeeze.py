@@ -91,15 +91,32 @@ def louder(x: np.ndarray, db: float) -> np.ndarray:
     n = len(x) // BLOCK
     if n == 0 or db <= 0:
         return x
-    peak = np.abs(x[:n * BLOCK].astype(np.float64).reshape(n, BLOCK)).max(1)
+    if x.dtype == np.int16:
+        b = x[:n * BLOCK].reshape(n, BLOCK)
+        peak = np.maximum(np.abs(b.min(1).astype(np.float64)), np.abs(b.max(1).astype(np.float64)))
+    else:
+        peak = np.abs(x[:n * BLOCK].astype(np.float64).reshape(n, BLOCK)).max(1)
     peak = np.maximum(peak, np.maximum(np.r_[peak[1:], 0], np.r_[0, peak[:-1]]))
     g = np.clip(np.minimum(db, 20 * np.log10(LIFT_PEAK / np.maximum(peak, 1))), 0, None)
     if not g.any():
         return x
-    ramp = np.interp(np.arange(len(x)), np.arange(n) * BLOCK + BLOCK / 2, 10 ** (g / 20))
+    gains = 10 ** (g / 20)
+    if gains.min() == gains.max():
+        scale = gains[0]
+        if x.dtype != np.int16:
+            return x * scale
+        y = x.astype(np.float64)
+        y *= scale
+        np.rint(y, out=y)
+        np.clip(y, -32768.0, 32767.0, out=y)
+        return y.astype(np.int16)
+    ramp = np.interp(np.arange(len(x)), np.arange(n) * BLOCK + BLOCK / 2, gains)
     if x.dtype != np.int16:
         return x * ramp  # float64, rounded once by whoever needs int16 (gain.to16)
-    return np.clip(np.round(x * ramp), -32768, 32767).astype(np.int16)
+    ramp *= x
+    np.rint(ramp, out=ramp)
+    np.clip(ramp, -32768.0, 32767.0, out=ramp)
+    return ramp.astype(np.int16)
 
 def check():
     rng = np.random.default_rng(0)
