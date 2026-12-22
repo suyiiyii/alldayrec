@@ -60,6 +60,7 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("GET", "/api/days", "days"),
     ("GET", "/api/calendar", "calendar"),
     ("GET", "/api/search", "search"),
+    ("GET", "/api/transcript/window", "transcript_window"),
     ("GET", "/api/sounds/day", "sounds_day"),
     ("POST", "/api/sounds/wrong", "sound_wrong"),
     ("DELETE", "/api/sounds/wrong/{wrong_id}", "sound_wrong_undo"),
