@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from alldayrec import local_terms
+from alldayrec import search_index
 from alldayrec import tenant
 
 SCHEMA = """
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS sentences (       -- final rows; a finalization pass 
     source TEXT, engine TEXT, shown_at TEXT, dictation TEXT,  -- dictation: the app dictated into (history rows)
     music INTEGER, late INTEGER NOT NULL DEFAULT 0, late_job INTEGER);  -- late: insert-only rows protected from a live replay
 CREATE INDEX IF NOT EXISTS sentences_start ON sentences(start);
+CREATE INDEX IF NOT EXISTS sentences_source_start ON sentences(source, start);
 CREATE INDEX IF NOT EXISTS sentences_id_source ON sentences(id, source);  -- a row by its id (relabel); id first: on (source, id) a
                                                                           -- pass's DELETE (start range and source) took it and walked the device's history
 CREATE TABLE IF NOT EXISTS drafts (          -- the draft layer's rows (only while a page watches); kept after final rows cover their time
@@ -289,6 +291,7 @@ def init():
             conn().execute(f"ALTER TABLE conversations DROP COLUMN {col}")
     if (lang := kv("lang")) in tenant.LANGS:  # PUT /api/lang's, over tenants.json's
         tenant.T().lang = lang
+    search_index.ensure_schema(conn())
 
 
 def conn() -> sqlite3.Connection:
@@ -304,6 +307,10 @@ def conn() -> sqlite3.Connection:
     return c
 
 
+def _lower_contains(text: str | None, needle_lower: str) -> bool:
+    return isinstance(text, str) and needle_lower in text.lower()
+
+
 def _functions(c: sqlite3.Connection):
     """Row access and search()'s function, once per connection: redefining a function while a statement on the
     connection is still stepping fails."""
@@ -311,6 +318,7 @@ def _functions(c: sqlite3.Connection):
     c.create_function("metadata_contains", 3, _metadata_contains, deterministic=True)
     c.create_function("local_match", 2, local_terms.matches, deterministic=True)
     c.create_function("metadata_contains", 2, _metadata_contains, deterministic=True)
+    c.create_function("lower_contains", 2, _lower_contains, deterministic=True)
 
 
 def read_only(path) -> sqlite3.Connection:
@@ -430,6 +438,7 @@ def replace_sentences(c: sqlite3.Connection, lo: str, hi: str, rows: list[dict],
     q = "FROM sentences WHERE start >= ? AND start < ? AND source = ? AND late = 0"
     gone = c.execute(f"SELECT rowid, source, start {q}", (lo, hi, source)).fetchall()
     c.execute(f"DELETE {q}", (lo, hi, source))
+    search_index.delete_sentences(c, (r[0] for r in gone))
     # their voiceprints, by row (db seg_emb's rule): a joined row's later segments can start at hi or after (a shorter
     # pass now), another row's can start in this one's span
     c.executemany("DELETE FROM seg_emb WHERE sentence = ? AND device = ? AND sentence_start = ?", gone)
@@ -471,7 +480,9 @@ def put_seg_embs(c: sqlite3.Connection, source: str, rows: list[dict], ids: list
 def insert_sentences(c: sqlite3.Connection, rows: list[dict]) -> list[int]:
     """Their rowids, in order."""
     q = f"INSERT INTO sentences ({','.join(S_COLS)}) VALUES ({','.join('?' * len(S_COLS))})"
-    return [c.execute(q, tuple(r.get(k) for k in S_COLS)).lastrowid for r in rows]
+    rids = [c.execute(q, tuple(r.get(k) for k in S_COLS)).lastrowid for r in rows]
+    search_index.index_sentences(c, zip(rids, (r.get("text") for r in rows)))
+    return rids
 
 
 def processed(device: str, start_ms: int, end_ms: int, layer: str | None = None) -> list[list[int]]:
@@ -565,16 +576,27 @@ def _metadata_contains(fields: str | None, q: str, rx: str | None = None) -> boo
     return q in json.dumps(meta, ensure_ascii=False).lower() or bool(rx and local_terms.metadata(meta, rx))
 
 
-def search(q: str = "", tag: str = "", who: str = "", after: str = "", before: str = "", limit: int = 30, local: bool = False) -> list[dict]:
-    """Closed conversations newest first, with metadata/transcript filters and start in [after, before).
+def _now_jd() -> float:
+    now = dt.datetime.now().astimezone()
+    offset = now.utcoffset().total_seconds() if now.utcoffset() else 0.0
+    return (now.timestamp() + offset) / 86400.0 + 2440587.5
 
-    JSON1 handles membership/extraction; Python retains the metadata search's Unicode
-    and serialization semantics. Only the web search can opt into local spelling variants for whole terms.
-    """
+
+def _text_instr_clause(col: str, needle: str) -> tuple[str, str]:
+    nl = needle.lower()
+    if nl.isascii() or nl == needle.upper():
+        return f"instr(lower({col}), ?) > 0", nl
+    return f"lower_contains({col}, ?)", nl
+
+
+def _legacy_search(q: str = "", tag: str = "", who: str = "", after: str = "", before: str = "", limit: int = 30,
+                   local: bool = False, device: str = "") -> list[dict]:
+    """Pre-FTS5 conversation search (used while backfill is still running, and when q is empty)."""
     clauses, args = [], []
     for value, clause in (
         (after, "c.start >= ?"),
         (before, "c.start < ?"),
+        (device, "c.device = ?"),
         (who, "EXISTS (SELECT 1 FROM json_each(c.participants) WHERE value = ?)"),
         (tag, "EXISTS (SELECT 1 FROM json_each(s.body, '$.tags') WHERE value = ?)"),
     ):
@@ -587,15 +609,11 @@ def search(q: str = "", tag: str = "", who: str = "", after: str = "", before: s
         meta = f"metadata_contains({fields}, ?)"
         text = "instr(t.text, ?)"
         if rx:
-            # Avoid a SQLite → Python GIL handoff per sentence. Gate expensive normalization
-            # on one required letter first, then verify whole-token boundaries in Python.
             key = local_terms.key(q)
             text += """ OR ((instr(t.text, ?) OR instr(t.text, ?))
                       AND instr(lower(replace(replace(t.text, ' ', ''), '-', '')), ?)
                       AND local_match(t.text, ?))"""
             meta = f"metadata_contains({fields}, ?, ?)"
-            # Missing fields serialize as null. Escapes and non-ASCII letters whose
-            # Python lower() starts with ASCII can hide a literal match from SQLite.
             if not _metadata_contains(None, q.lower()):
                 meta = f"""((instr(lower(replace(replace(s.body, ' ', ''), '-', '')), ?)
                          OR instr(s.body, char(92)) OR instr(s.body, 'K') OR instr(s.body, 'İ')) AND {meta})"""
@@ -610,11 +628,542 @@ def search(q: str = "", tag: str = "", who: str = "", after: str = "", before: s
     query = "SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
     if clauses:
         query += " WHERE " + " AND ".join(clauses)
-    # Historically zero and negative limits meant no limit (the counter never equalled them).
     query += " ORDER BY c.start DESC LIMIT ?"
     args.append(limit if limit > 0 else -1)
     return [{**_conversation(r), "summary": json.loads(r["body"]) if r["body"] else None}
             for r in conn().execute(query, args)]
+
+
+def _search_sentences_instr(
+    c: sqlite3.Connection,
+    needles: list[str],
+    *,
+    after: str = "",
+    before: str = "",
+    source: str = "",
+    who: str = "",
+    limit: int = 30,
+    match_kind: str = "instr",
+) -> list[dict]:
+    clauses, args = ["s.text IS NOT NULL"], []
+    for needle in needles:
+        cl, arg = _text_instr_clause("s.text", needle)
+        clauses.append(cl)
+        args.append(arg)
+    for value, clause in (
+        (after, "s.start >= ?"),
+        (before, "s.start < ?"),
+        (source, "s.source = ?"),
+        (who, "s.speaker = ?"),
+    ):
+        if value:
+            clauses.append(clause)
+            args.append(value)
+    lim = limit if limit > 0 else -1
+    rows = c.execute(
+        f"""SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source,
+                   (SELECT k.id FROM conversations k
+                    WHERE k.start <= s.start AND k.end >= s.start
+                      AND (k.device IS NULL OR k.device = s.source)
+                    ORDER BY k.start DESC LIMIT 1) AS conv_id
+            FROM sentences s
+            WHERE {' AND '.join(clauses)}
+            ORDER BY s.start DESC
+            LIMIT ?""",
+        (*args, lim),
+    ).fetchall()
+    return [
+        {
+            "rowid": r["rowid"],
+            "id": r["id"],
+            "start": r["start"],
+            "end": r["end"],
+            "speaker": r["speaker"],
+            "text": r["text"],
+            "source": r["source"],
+            "conv_id": r["conv_id"],
+            "score": 0.0,
+            "match_kind": match_kind,
+            "fuzzy": False,
+        }
+        for r in rows
+    ]
+
+
+def search_sentences(
+    q: str,
+    after: str = "",
+    before: str = "",
+    source: str = "",
+    who: str = "",
+    limit: int = 30,
+    sort: str = "relevance",
+    exact: bool = False,
+    local: bool = True,
+    fuzzy: bool = True,
+) -> list[dict]:
+    """Sentence-level L2 search shared by web, MCP, and Ask AI.
+
+    Uses FTS5 bigram index with BM25 * time decay when ready; falls back to instr for exact=True,
+    single CJK chars, symbol queries, or while backfill is still running.
+    """
+    c = conn()
+    cq = search_index.compile_query(c, q, local=local, exact=exact)
+    if cq.mode == "empty":
+        return []
+    if not search_index.is_ready(c):
+        return _search_sentences_instr(
+            c, [q.strip()], after=after, before=before, source=source, who=who, limit=limit, match_kind="instr"
+        )
+    if cq.mode == "instr":
+        needles = [cq.exact_literal] if cq.exact_literal else list(cq.instr_terms)
+        return _search_sentences_instr(
+            c, needles, after=after, before=before, source=source, who=who, limit=limit, match_kind="instr"
+        )
+
+    now_jd = _now_jd()
+    sort_mode = sort or "relevance"
+    lim = limit if limit > 0 else -1
+    has_filters = bool(after or before or source or who or cq.instr_terms)
+
+    def _run_fts(fts_expr: str, is_fuzzy: bool) -> list[dict]:
+        extra_clauses, extra_args = [], []
+        for value, clause in (
+            (after, "s.start >= ?"),
+            (before, "s.start < ?"),
+            (source, "s.source = ?"),
+            (who, "s.speaker = ?"),
+        ):
+            if value:
+                extra_clauses.append(clause)
+                extra_args.append(value)
+        for needle in cq.instr_terms:
+            cl, arg = _text_instr_clause("s.text", needle)
+            extra_clauses.append(cl)
+            extra_args.append(arg)
+        where_sql = (" WHERE " + " AND ".join(extra_clauses)) if extra_clauses else ""
+
+        if sort_mode == "time":
+            sql = f"""
+                WITH matched AS (
+                    SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source, 0.0 AS score
+                    FROM sentences_fts f
+                    JOIN sentences s ON s.rowid = f.rowid
+                    WHERE sentences_fts MATCH ?
+                      {(' AND ' + ' AND '.join(extra_clauses)) if extra_clauses else ''}
+                    ORDER BY s.start DESC
+                    LIMIT ?
+                )
+                SELECT matched.*,
+                       (SELECT k.id FROM conversations k
+                        WHERE k.start <= matched.start AND k.end >= matched.start
+                          AND (k.device IS NULL OR k.device = matched.source)
+                        ORDER BY k.start DESC LIMIT 1) AS conv_id
+                FROM matched
+            """
+            rows = c.execute(sql, (fts_expr, *extra_args, lim)).fetchall()
+        else:
+            cand_limit = max(search_index.CANDIDATE_LIMIT, limit * 5 if limit > 0 else 10_000)
+            sql = f"""
+                WITH cand AS MATERIALIZED (
+                    SELECT rowid, bm25(sentences_fts) AS bm
+                    FROM sentences_fts
+                    WHERE sentences_fts MATCH ?
+                    ORDER BY bm
+                    LIMIT ?
+                ),
+                scored AS (
+                    SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source,
+                           cand.bm * (1.0 + {search_index.TIME_DECAY_BOOST} / (
+                               1.0 + coalesce(max(0.0, (? - julianday(s.start)) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
+                           )) AS score
+                    FROM cand
+                    JOIN sentences s ON s.rowid = cand.rowid
+                    {where_sql}
+                    ORDER BY score ASC, s.start DESC
+                    LIMIT ?
+                )
+                SELECT scored.*,
+                       (SELECT k.id FROM conversations k
+                        WHERE k.start <= scored.start AND k.end >= scored.start
+                          AND (k.device IS NULL OR k.device = scored.source)
+                        ORDER BY k.start DESC LIMIT 1) AS conv_id
+                FROM scored
+            """
+            rows = c.execute(sql, (fts_expr, cand_limit, now_jd, *extra_args, lim)).fetchall()
+            # If restrictive filters depleted the top-300 candidate pool, widen once
+            if has_filters and limit > 0 and len(rows) < limit:
+                raw_n = c.execute(
+                    "SELECT count(*) FROM (SELECT 1 FROM sentences_fts WHERE sentences_fts MATCH ? LIMIT ?)",
+                    (fts_expr, cand_limit),
+                ).fetchone()[0]
+                if raw_n >= cand_limit:
+                    rows = c.execute(sql, (fts_expr, cand_limit * 10, now_jd, *extra_args, lim)).fetchall()
+
+        mk = "fuzzy" if is_fuzzy else "fts"
+        return [
+            {
+                "rowid": r["rowid"],
+                "id": r["id"],
+                "start": r["start"],
+                "end": r["end"],
+                "speaker": r["speaker"],
+                "text": r["text"],
+                "source": r["source"],
+                "conv_id": r["conv_id"],
+                "score": float(r["score"]),
+                "match_kind": mk,
+                "fuzzy": is_fuzzy,
+            }
+            for r in rows
+        ]
+
+    hits = _run_fts(cq.fts_strict, False)
+    if not hits and fuzzy and cq.fts_relaxed:
+        hits = _run_fts(cq.fts_relaxed, True)
+    return hits
+
+
+def _conv_filters(after: str, before: str, who: str, tag: str, device: str) -> tuple[list[str], list]:
+    clauses, args = [], []
+    for value, clause in (
+        (after, "c.start >= ?"),
+        (before, "c.start < ?"),
+        (device, "c.device = ?"),
+        (who, "EXISTS (SELECT 1 FROM json_each(c.participants) WHERE value = ?)"),
+        (tag, "EXISTS (SELECT 1 FROM json_each(s.body, '$.tags') WHERE value = ?)"),
+    ):
+        if value:
+            clauses.append(clause)
+            args.append(value)
+    return clauses, args
+
+
+def _format_hit(row: dict, cq: search_index.CompiledQuery, is_fuzzy: bool) -> dict:
+    return {
+        "id": row["id"],
+        "start": row["start"],
+        "end": row["end"],
+        "speaker": row["speaker"],
+        "text": row["text"],
+        "spans": search_index.highlight_spans(row["text"] or "", cq, fuzzy=is_fuzzy),
+        "fuzzy": is_fuzzy,
+    }
+
+
+def _search_conversations_instr(
+    c: sqlite3.Connection,
+    cq: search_index.CompiledQuery,
+    *,
+    tag: str,
+    who: str,
+    after: str,
+    before: str,
+    limit: int,
+    sort_mode: str,
+    device: str,
+) -> list[dict]:
+    needles = [cq.exact_literal] if cq.exact_literal else list(cq.instr_terms)
+    conv_clauses, conv_args = _conv_filters(after, before, who, tag, device)
+    sent_clauses, sent_args = ["t.start >= c.start", "t.start <= c.end", "(c.device IS NULL OR t.source = c.device)", "t.text IS NOT NULL"], []
+    for n in needles:
+        cl, arg = _text_instr_clause("t.text", n)
+        sent_clauses.append(cl)
+        sent_args.append(arg)
+
+    # Scan candidate conversations satisfying metadata filters, then check summary plain text + sentences
+    where_sql = (" WHERE " + " AND ".join(conv_clauses)) if conv_clauses else ""
+    rows = c.execute(
+        f"SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id{where_sql} ORDER BY c.start DESC",
+        conv_args,
+    ).fetchall()
+    needles_lower = [n.lower() for n in needles]
+    out = []
+    for r in rows:
+        summ = json.loads(r["body"]) if r["body"] else None
+        meta_hit = False
+        if summ:
+            plain = " ".join(search_index.summary_plain_parts(summ)).lower()
+            meta_hit = all(nl in plain for nl in needles_lower)
+        s_where = " AND ".join(sent_clauses)
+        # Replace c.start / c.end / c.device references with bound values
+        sent_sql = " AND ".join(
+            ["t.start >= ?", "t.start <= ?", "(? IS NULL OR t.source = ?)", "t.text IS NOT NULL"]
+            + [_text_instr_clause("t.text", n)[0] for n in needles]
+        )
+        hit_rows = c.execute(
+            f"SELECT t.id, t.start, t.end, t.speaker, t.text FROM sentences t WHERE {sent_sql} ORDER BY t.start LIMIT 2",
+            (r["start"], r["end"], r["device"], r["device"], *sent_args),
+        ).fetchall()
+        if not meta_hit and not hit_rows:
+            continue
+        hits = [_format_hit(dict(hr), cq, False) for hr in hit_rows]
+        out.append({**_conversation(r), "summary": summ, "hits": hits})
+        if limit > 0 and len(out) >= limit:
+            break
+    return out
+
+
+def search(
+    q: str = "",
+    tag: str = "",
+    who: str = "",
+    after: str = "",
+    before: str = "",
+    limit: int = 30,
+    local: bool = False,
+    sort: str = "",
+    device: str = "",
+    exact: bool = False,
+    fuzzy: bool = True,
+) -> list[dict]:
+    """Closed conversations, with L2+L1 FTS5 search, BM25+time-decay ranking, and Top-2 sentence hits.
+
+    When q is empty, behavior is 100% unchanged (newest first, no hits field).
+    While FTS5 backfill is still running, falls back to the legacy instr/UDF search automatically.
+    """
+    if not (q and q.strip()):
+        return _legacy_search("", tag, who, after, before, limit, local, device)
+
+    c = conn()
+    if not search_index.is_ready(c):
+        return _legacy_search(q, tag, who, after, before, limit, local, device)
+
+    sort_mode = sort or "relevance"
+    cq = search_index.compile_query(c, q, local=local, exact=exact)
+    if cq.mode == "empty":
+        return _legacy_search("", tag, who, after, before, limit, local, device)
+    if cq.mode == "instr":
+        return _search_conversations_instr(
+            c, cq, tag=tag, who=who, after=after, before=before, limit=limit, sort_mode=sort_mode, device=device
+        )
+
+    now_jd = _now_jd()
+    conv_clauses, conv_args = _conv_filters(after, before, who, tag, device)
+    has_conv_filters = bool(after or before or who or tag or device or cq.instr_terms)
+    w_args = search_index.SUMMARY_WEIGHTS
+
+    def _run_fts(fts_expr: str, is_fuzzy: bool) -> list[dict]:
+        sent_extra_clauses, sent_extra_args = [], []
+        if device:
+            sent_extra_clauses.append("s.source = ?")
+            sent_extra_args.append(device)
+        for needle in cq.instr_terms:
+            cl, arg = _text_instr_clause("s.text", needle)
+            sent_extra_clauses.append(cl)
+            sent_extra_args.append(arg)
+
+        def _query_l2(cand_limit: int) -> tuple[dict[str, list[dict]], int]:
+            if sort_mode == "time":
+                t_clauses = list(sent_extra_clauses)
+                t_args = list(sent_extra_args)
+                if after:
+                    t_clauses.append("s.start >= ?")
+                    t_args.append(after)
+                if before:
+                    t_clauses.append("s.start < ?")
+                    t_args.append(before)
+                extra_sql = (" AND " + " AND ".join(t_clauses)) if t_clauses else ""
+                row_cap = max(limit * 10, 500) if limit > 0 else -1
+                s_rows = c.execute(
+                    f"""SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source, 0.0 AS score,
+                               (SELECT k.id FROM conversations k
+                                WHERE k.start <= s.start AND k.end >= s.start
+                                  AND (k.device IS NULL OR k.device = s.source)
+                                ORDER BY k.start DESC LIMIT 1) AS conv_id
+                        FROM sentences_fts f
+                        JOIN sentences s ON s.rowid = f.rowid
+                        WHERE sentences_fts MATCH ?{extra_sql}
+                        ORDER BY s.start DESC
+                        LIMIT ?""",
+                    (fts_expr, *t_args, row_cap),
+                ).fetchall()
+            else:
+                where_sql = (" WHERE " + " AND ".join(sent_extra_clauses)) if sent_extra_clauses else ""
+                s_rows = c.execute(
+                    f"""WITH cand AS MATERIALIZED (
+                            SELECT rowid, bm25(sentences_fts) AS bm
+                            FROM sentences_fts
+                            WHERE sentences_fts MATCH ?
+                            ORDER BY bm
+                            LIMIT ?
+                        )
+                        SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source,
+                               cand.bm * (1.0 + {search_index.TIME_DECAY_BOOST} / (
+                                   1.0 + coalesce(max(0.0, (? - julianday(s.start)) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
+                               )) AS score,
+                               (SELECT k.id FROM conversations k
+                                WHERE k.start <= s.start AND k.end >= s.start
+                                  AND (k.device IS NULL OR k.device = s.source)
+                                ORDER BY k.start DESC LIMIT 1) AS conv_id
+                        FROM cand
+                        JOIN sentences s ON s.rowid = cand.rowid
+                        {where_sql}
+                        ORDER BY score ASC, s.start DESC""",
+                    (fts_expr, cand_limit, now_jd, *sent_extra_args),
+                ).fetchall()
+            by_conv: dict[str, list[dict]] = {}
+            for r in s_rows:
+                cid = r["conv_id"]
+                if cid:
+                    by_conv.setdefault(cid, []).append(dict(r))
+            return by_conv, len(s_rows)
+
+        cand_limit = max(search_index.CANDIDATE_LIMIT, limit * 5 if limit > 0 else 10_000)
+        sent_by_conv, l2_raw = _query_l2(cand_limit)
+
+        # L1 summaries_fts
+        l1_extra_sql = (" AND " + " AND ".join(conv_clauses)) if conv_clauses else ""
+        if sort_mode == "time":
+            l1_rows = c.execute(
+                f"""SELECT c.*, s.body, 0.0 AS score
+                    FROM summaries_fts f
+                    JOIN summaries s ON s.rowid = f.rowid
+                    JOIN conversations c ON c.id = s.conversation
+                    WHERE summaries_fts MATCH ?{l1_extra_sql}
+                    ORDER BY c.start DESC
+                    LIMIT ?""",
+                (fts_expr, *conv_args, limit if limit > 0 else -1),
+            ).fetchall()
+        else:
+            l1_rows = c.execute(
+                f"""WITH cand AS MATERIALIZED (
+                        SELECT rowid, bm25(summaries_fts, ?, ?, ?, ?, ?, ?) AS bm
+                        FROM summaries_fts
+                        WHERE summaries_fts MATCH ?
+                        ORDER BY bm
+                        LIMIT ?
+                    )
+                    SELECT c.*, s.body,
+                           cand.bm * (1.0 + {search_index.TIME_DECAY_BOOST} / (
+                               1.0 + coalesce(max(0.0, (? - julianday(c.start)) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
+                           )) AS score
+                    FROM cand
+                    JOIN summaries s ON s.rowid = cand.rowid
+                    JOIN conversations c ON c.id = s.conversation
+                    {('WHERE ' + ' AND '.join(conv_clauses)) if conv_clauses else ''}""",
+                (*w_args, fts_expr, cand_limit, now_jd, *conv_args),
+            ).fetchall()
+
+        l1_by_conv: dict[str, tuple[sqlite3.Row, dict | None, float]] = {}
+        for r in l1_rows:
+            if cq.instr_terms and r["body"]:
+                summ = json.loads(r["body"])
+                plain = " ".join(search_index.summary_plain_parts(summ)).lower()
+                if not all(n.lower() in plain for n in cq.instr_terms):
+                    continue
+                l1_by_conv[r["id"]] = (r, summ, float(r["score"]))
+            else:
+                l1_by_conv[r["id"]] = (r, None, float(r["score"]))
+
+        # When no conversation filters are active and sorting by relevance, rank candidates by score first
+        # and fetch/decode full conversation + summary rows only for the final top `limit` winners.
+        if sort_mode == "relevance" and not has_conv_filters and limit > 0:
+            ranked_ids: list[tuple[float, str, str]] = []
+            all_cids = set(sent_by_conv) | set(l1_by_conv)
+            for cid in all_cids:
+                s_hits = sent_by_conv.get(cid)
+                s_score = s_hits[0]["score"] if s_hits else None
+                l1_score = l1_by_conv[cid][2] if cid in l1_by_conv else None
+                if s_score is not None and l1_score is not None:
+                    score = min(s_score, l1_score) + 0.15 * max(s_score, l1_score)
+                else:
+                    score = s_score if s_score is not None else (l1_score if l1_score is not None else 0.0)
+                tie = l1_by_conv[cid][0]["start"] if cid in l1_by_conv else s_hits[0]["start"]
+                ranked_ids.append((score, tie, cid))
+            ranked_ids.sort(key=lambda x: x[1], reverse=True)
+            ranked_ids.sort(key=lambda x: x[0])
+            top_cids = [cid for _, _, cid in ranked_ids[:limit]]
+            need_fetch = [cid for cid in top_cids if cid not in l1_by_conv]
+            fetched: dict[str, sqlite3.Row] = {cid: l1_by_conv[cid][0] for cid in top_cids if cid in l1_by_conv}
+            if need_fetch:
+                placeholders = ",".join("?" * len(need_fetch))
+                for r in c.execute(
+                    f"SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
+                    f" WHERE c.id IN ({placeholders})",
+                    need_fetch,
+                ).fetchall():
+                    fetched[r["id"]] = r
+            out = []
+            for cid in top_cids:
+                r = fetched.get(cid)
+                if r is None:
+                    continue
+                summ = l1_by_conv[cid][1] if (cid in l1_by_conv and l1_by_conv[cid][1] is not None) else (
+                    json.loads(r["body"]) if r["body"] else None
+                )
+                s_hits = sent_by_conv.get(cid, [])
+                top_hits = [_format_hit(h, cq, is_fuzzy) for h in s_hits[:2]]
+                entry = {**_conversation(r), "summary": summ, "hits": top_hits}
+                if is_fuzzy:
+                    entry["fuzzy"] = True
+                out.append(entry)
+            return out
+
+        # Fetch conversation metadata for L2-only matches (applying conversation filters)
+        l2_only_ids = [cid for cid in sent_by_conv if cid not in l1_by_conv]
+        conv_rows: dict[str, tuple[sqlite3.Row, dict | None]] = {
+            cid: (r, summ) for cid, (r, summ, _) in l1_by_conv.items()
+        }
+
+        def _fetch_missing(ids: list[str]) -> None:
+            if not ids:
+                return
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                placeholders = ",".join("?" * len(chunk))
+                where = [f"c.id IN ({placeholders})", *conv_clauses]
+                for r in c.execute(
+                    f"SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
+                    f" WHERE {' AND '.join(where)}",
+                    (*chunk, *conv_args),
+                ).fetchall():
+                    conv_rows[r["id"]] = (r, None)
+
+        _fetch_missing(l2_only_ids)
+
+        # If restrictive filters underflowed the 300-row L2 candidate cap in relevance mode, widen once
+        if sort_mode == "relevance" and has_conv_filters and limit > 0 and len(conv_rows) < limit and l2_raw >= cand_limit:
+            sent_by_conv, _ = _query_l2(cand_limit * 10)
+            new_ids = [cid for cid in sent_by_conv if cid not in conv_rows]
+            _fetch_missing(new_ids)
+
+        merged = []
+        for cid, (r, summ) in conv_rows.items():
+            s_hits = sent_by_conv.get(cid, [])
+            s_hits.sort(key=lambda h: (h["score"], h["start"]))
+            s_score = s_hits[0]["score"] if s_hits else None
+            l1_score = l1_by_conv[cid][2] if cid in l1_by_conv else None
+            if s_score is not None and l1_score is not None:
+                score = min(s_score, l1_score) + 0.15 * max(s_score, l1_score)
+            else:
+                score = s_score if s_score is not None else (l1_score if l1_score is not None else 0.0)
+            merged.append((score, r["start"], cid, r, summ, s_hits))
+
+        if sort_mode == "time":
+            merged.sort(key=lambda x: x[1], reverse=True)
+        else:
+            # More negative score first; tie-break by newest start first
+            merged.sort(key=lambda x: x[1], reverse=True)
+            merged.sort(key=lambda x: x[0])
+
+        if limit > 0:
+            merged = merged[:limit]
+        out = []
+        for _, _, cid, r, summ, s_hits in merged:
+            if summ is None and r["body"]:
+                summ = json.loads(r["body"])
+            top_hits = [_format_hit(h, cq, is_fuzzy) for h in s_hits[:2]]
+            entry = {**_conversation(r), "summary": summ, "hits": top_hits}
+            if is_fuzzy:
+                entry["fuzzy"] = True
+            out.append(entry)
+        return out
+
+    results = _run_fts(cq.fts_strict, False)
+    if not results and fuzzy and cq.fts_relaxed:
+        results = _run_fts(cq.fts_relaxed, True)
+    return results
 
 
 def names() -> dict[str, int]:
@@ -636,8 +1185,37 @@ def summary(conv_id: str) -> dict | None:
 
 
 def put_summary(s: dict, c: sqlite3.Connection | None = None):
-    (c or conn()).execute("INSERT OR REPLACE INTO summaries VALUES (?, ?, ?, ?)",
-                          (s["conversation"], s["status"], s.get("prompt_version"), json.dumps(s, ensure_ascii=False)))
+    def _write(t: sqlite3.Connection):
+        cid = s["conversation"]
+        old = t.execute("SELECT rowid FROM summaries WHERE conversation = ?", (cid,)).fetchone()
+        if old:
+            search_index.delete_summary_rowid(t, old[0])
+        cur = t.execute(
+            "INSERT OR REPLACE INTO summaries VALUES (?, ?, ?, ?)",
+            (cid, s["status"], s.get("prompt_version"), json.dumps(s, ensure_ascii=False)),
+        )
+        search_index.index_summary(t, cur.lastrowid, s)
+
+    if c is not None:
+        _write(c)
+    else:
+        with tx() as t:
+            _write(t)
+
+
+def delete_summary(conv_id: str, c: sqlite3.Connection | None = None):
+    """Delete a conversation's summary and its summaries_fts entry atomically (no ghost FTS rows)."""
+    def _delete(t: sqlite3.Connection):
+        old = t.execute("SELECT rowid FROM summaries WHERE conversation = ?", (conv_id,)).fetchone()
+        if old:
+            search_index.delete_summary_rowid(t, old[0])
+        t.execute("DELETE FROM summaries WHERE conversation = ?", (conv_id,))
+
+    if c is not None:
+        _delete(c)
+    else:
+        with tx() as t:
+            _delete(t)
 
 
 def timeline(conv_id: str) -> dict | None:

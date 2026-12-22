@@ -226,20 +226,29 @@ def day(date: str) -> list[dict]:
     return [{"device": x, "runs": r} for x in devices(a, b) if (r := runs(x, a, b))]
 
 
-def search(sound_: str, q: str = "", tag: str = "", who: str = "", after: str = "", before: str = "", limit: int = 30, local: bool = False) -> tuple[list[dict], str | None]:
-    """db.search's conversations that have the tag `sound_` (music, vehicle or quiet), newest first, each with its
-    sounds, and where it stopped looking: having looked at SCAN of them before `limit` were found, the start of the
-    last one looked at (the next call's `before` for the rest), else None. Off: db.search's, the filter ignored (as
-    before it was one), and None."""
+def search(sound_: str, q: str = "", tag: str = "", who: str = "", after: str = "", before: str = "", limit: int = 30,
+           local: bool = False, sort: str = "", exact: bool = False) -> tuple[list[dict], str | None]:
+    """db.search's conversations that have the tag `sound_` (music, vehicle or quiet), newest first (or by relevance
+    when q is set and sort != 'time'), each with its sounds, and where it stopped looking: having looked at SCAN of
+    them before `limit` were found, the start of the last one looked at (the next call's `before` for the rest), else
+    None. Off: db.search's, the filter ignored (as before it was one), and None."""
     if not (name := model()):
-        return db.search(q, tag, who, after, before, limit, local), None
+        return db.search(q, tag, who, after, before, limit, local, sort=sort, exact=exact), None
     first = db.conn().execute("SELECT min(start_ms) FROM sounds WHERE model = ?", (sound.model_id(name),)).fetchone()[0]
     if first is None:
         return [], None
     after = max(after, dt.datetime.fromtimestamp(first / 1000 - 86400).isoformat(timespec="seconds"))  # none before the first scores
     out, seen, limit = [], 0, limit if limit > 0 else 10 ** 9
+    by_relevance = bool(q and q.strip()) and (sort or "relevance") == "relevance"
+    if by_relevance:
+        for c in db.search(q, tag, who, after, before, SCAN, local, sort="relevance", exact=exact):
+            if (s := tags(c)) and any(x["event"] == sound_ for x in s["events"]):
+                out.append({**c, "sounds": s})
+                if len(out) == limit:
+                    break
+        return out, None
     while True:
-        cs = db.search(q, tag, who, after, before, n := min(50, SCAN - seen), local)
+        cs = db.search(q, tag, who, after, before, n := min(50, SCAN - seen), local, sort="time", exact=exact)
         for c in cs:
             if (s := tags(c)) and any(x["event"] == sound_ for x in s["events"]):
                 out.append({**c, "sounds": s})
