@@ -920,3 +920,528 @@ def test_limit_non_positive_returns_all_matches_linearly(tmp_path):
         assert len(db.search("无限分页", limit=lim, sort="time")) == 35
         assert len(db.search_sentences("无限分页", limit=lim, sort="relevance")) == 35
         assert len(db.search_sentences("无限分页", limit=lim, sort="time")) == 35
+
+
+def test_upgrade_mid_backfill_reconciles_sentences_fts_meta(tmp_path):
+    """Upgrading from a pre-meta DB halfway through backfill (or with partial meta) reconciles all meta rows."""
+    db_path = tmp_path / "mid_upgrade.db"
+    with sqlite3.connect(db_path) as raw:
+        raw.executescript(db.SCHEMA)
+        raw.execute(
+            "INSERT INTO conversations VALUES ('c1', '2026-12-01T10:00:00', '2026-12-01T10:20:00', '[\"我\"]', 60, 6, NULL, 'mic')"
+        )
+        for i in range(6):
+            raw.execute(
+                "INSERT INTO sentences (id, start, end, speaker, text, source) VALUES (?, ?, ?, '我', ?, 'mic')",
+                (f"s{i}", f"2026-12-01T10:{i:02d}:00", f"2026-12-01T10:{i:02d}:05", f"第{i}句 声纹测试"),
+            )
+        # Simulate pre-meta 89601fd state: FTS5 tables exist without sentences_fts_meta, backfilled 3 of 6 rows
+        raw.execute("CREATE VIRTUAL TABLE sentences_fts USING fts5(tok, tokenize='unicode61 remove_diacritics 2')")
+        raw.execute(
+            "CREATE VIRTUAL TABLE summaries_fts USING fts5("
+            "title, summary, tags, topics, todos, decisions, tokenize='unicode61 remove_diacritics 2')"
+        )
+        for rid in (1, 2, 3):
+            tok = search_index.tokenize(f"第{rid - 1}句 声纹测试")
+            raw.execute("INSERT INTO sentences_fts(rowid, tok) VALUES (?, ?)", (rid, tok))
+        raw.execute("INSERT OR REPLACE INTO kv VALUES ('fts_mode', ?)", (json.dumps(search_index.MODE_CONTENT),))
+        raw.execute("INSERT OR REPLACE INTO kv VALUES ('fts_backfill_rowid', '3')")
+        raw.commit()
+
+    db.open_db(db_path)
+    c = db.conn()
+    # ensure_schema reconciled meta rows even though backfill is not ready yet
+    assert search_index.is_ready(c) is False
+    meta_rids = {r[0] for r in c.execute("SELECT rowid FROM sentences_fts_meta").fetchall()}
+    assert {1, 2, 3} <= meta_rids
+
+    # Finish backfill -> ALL 6 sentences must be searchable in relevance mode (not just 3..5)
+    search_index.backfill_all(batch_size=3)
+    assert search_index.is_ready(c) is True
+    assert len(db.search_sentences("声纹测试", limit=10, sort="relevance")) == 6
+    for i in range(6):
+        assert [r["id"] for r in db.search(f"第{i}句", sort="relevance")] == ["c1"]
+
+    # Also test partial meta state (some rows present, old rows missing, fts_meta_version unset)
+    c.execute("DELETE FROM sentences_fts_meta WHERE rowid IN (1, 2)")
+    c.execute("DELETE FROM kv WHERE key = 'fts_meta_version'")
+    search_index.ensure_schema(c)
+    assert len(db.search_sentences("声纹测试", limit=10, sort="relevance")) == 6
+    assert [r["id"] for r in db.search("第0句", sort="relevance")] == ["c1"]
+
+
+def test_overlapping_convs_ownership_matches_sql_with_filters_and_dense_time(tmp_path):
+    """Sentence ownership always resolves against ALL conversations (latest start wins), never filtered subsets or interval duplicates."""
+    db.open_db(tmp_path / "overlap.db")
+    with db.tx() as c:
+        # 1) Same-device overlap: A (Alice, 10:00-10:10) and B (Bob, 10:05-10:15); sentence at 10:06 belongs to B
+        db.insert_conversation(c, {
+            "id": "A", "start": "2026-12-01T10:00:00", "end": "2026-12-01T10:10:00",
+            "participants": ["Alice"], "sentences": 1, "speech_s": 10.0, "device": "mic",
+        })
+        db.insert_conversation(c, {
+            "id": "B", "start": "2026-12-01T10:05:00", "end": "2026-12-01T10:15:00",
+            "participants": ["Bob"], "sentences": 1, "speech_s": 10.0, "device": "mic",
+        })
+        db.insert_sentences(c, [{
+            "id": "s_ab", "start": "2026-12-01T10:06:00", "end": "2026-12-01T10:06:05",
+            "speaker": "Bob", "text": "重叠归属甲", "source": "mic",
+        }])
+        # 2) Legacy device IS NULL overlap: C (mic, 11:00-11:10, Alice) vs D (NULL, 11:05-11:15, Bob); sentence at 11:06 belongs to D
+        db.insert_conversation(c, {
+            "id": "C", "start": "2026-12-01T11:00:00", "end": "2026-12-01T11:10:00",
+            "participants": ["Alice"], "sentences": 1, "speech_s": 10.0, "device": "mic",
+        })
+        db.insert_conversation(c, {
+            "id": "D", "start": "2026-12-01T11:05:00", "end": "2026-12-01T11:15:00",
+            "participants": ["Bob"], "sentences": 1, "speech_s": 10.0, "device": None,
+        })
+        db.insert_sentences(c, [{
+            "id": "s_cd", "start": "2026-12-01T11:06:00", "end": "2026-12-01T11:06:05",
+            "speaker": "Bob", "text": "重叠归属乙", "source": "mic",
+        }])
+
+    assert [r["id"] for r in db.search("重叠归属甲", sort="relevance")] == ["B"]
+    assert [r["id"] for r in db.search("重叠归属甲", sort="time")] == ["B"]
+    assert db.search("重叠归属甲", who="Alice", sort="relevance") == []
+    assert db.search("重叠归属甲", who="Alice", sort="time") == []
+    assert db.search("重叠归属甲", who="Alice", exact=True) == []
+
+    assert [r["id"] for r in db.search("重叠归属乙", sort="relevance")] == ["D"]
+    assert db.search("重叠归属乙", who="Alice", sort="relevance") == []
+    assert db.search("重叠归属乙", who="Alice", sort="time") == []
+
+    # 3) Dense sort="time" (>2000 matching rids): E starts 1s before F; 2005 sentences at base belong strictly to F
+    base = dt.datetime(2026, 12, 2, 10, 0, 0)
+    with db.tx() as c:
+        db.insert_conversation(c, {
+            "id": "E", "start": (base - dt.timedelta(seconds=1)).isoformat(),
+            "end": (base + dt.timedelta(seconds=10)).isoformat(),
+            "participants": ["Alice"], "sentences": 0, "speech_s": 10.0, "device": "mic",
+        })
+        db.insert_conversation(c, {
+            "id": "F", "start": base.isoformat(),
+            "end": (base + dt.timedelta(seconds=10)).isoformat(),
+            "participants": ["Bob"], "sentences": 2005, "speech_s": 10.0, "device": "mic",
+        })
+        db.insert_sentences(c, [
+            {
+                "id": f"df-{j}", "start": base.isoformat(), "end": base.isoformat(),
+                "speaker": "Bob", "text": f"稠密重叠词 第{j}句", "source": "mic",
+            }
+            for j in range(2005)
+        ])
+
+    assert [r["id"] for r in db.search("稠密重叠词", sort="time", limit=30)] == ["F"]
+    assert [r["id"] for r in db.search("稠密重叠词", sort="time", limit=0)] == ["F"]
+    assert [r["id"] for r in db.search("稠密重叠词", sort="relevance", limit=30)] == ["F"]
+    assert db.search("稠密重叠词", who="Alice", sort="time", limit=30) == []
+
+
+def test_drop_fts_table_crash_orphan_shadows_recovery_and_tx_guard(tmp_path):
+    """Startup recovers cleanly from orphan FTS5 shadow tables left by an interrupted drop, and refuses to commit an open tx."""
+    db_path = tmp_path / "orphan_crash.db"
+    db.open_db(db_path)
+    _add_conv("c1", "2026-12-01T10:00:00", "2026-12-01T10:05:00", [
+        ("2026-12-01T10:01:00", "我", "崩溃恢复验证"),
+    ], summary={"title": "恢复标题"})
+    c = db.conn()
+
+    # 1) Calling _drop_fts_table fallback inside an open transaction must raise RuntimeError (never silently commit outer tx)
+    class _FailDropInTx:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def in_transaction(self):
+            return self._inner.in_transaction
+
+        def execute(self, sql, params=()):
+            if sql.strip() == "DROP TABLE IF EXISTS sentences_fts":
+                raise sqlite3.OperationalError('unrecognized option: "contentless_delete"')
+            return self._inner.execute(sql, params)
+
+    class _AbortTx(Exception):
+        pass
+
+    with pytest.raises(_AbortTx):
+        with db.tx() as t:
+            t.execute("INSERT OR REPLACE INTO kv VALUES ('outer_tx_marker', '\"pending\"')")
+            with pytest.raises(RuntimeError, match="open transaction"):
+                search_index._drop_fts_table(_FailDropInTx(t), "sentences_fts")
+            assert t.in_transaction is True
+            raise _AbortTx()
+    # Rollback must have worked (outer tx was NOT committed by _drop_fts_table)
+    assert c.execute("SELECT value FROM kv WHERE key = 'outer_tx_marker'").fetchone() is None
+
+    # 2) Simulate crash right after removing virtual table header from sqlite_master while shadow tables remain
+    c.execute("PRAGMA writable_schema = ON")
+    try:
+        c.execute("DELETE FROM sqlite_master WHERE type = 'table' AND name = 'sentences_fts'")
+    finally:
+        c.execute("PRAGMA writable_schema = RESET")
+    # Confirm virtual table is gone but shadow tables remain as orphans
+    assert c.execute("SELECT 1 FROM sqlite_master WHERE name = 'sentences_fts'").fetchone() is None
+    assert c.execute("SELECT 1 FROM sqlite_master WHERE name = 'sentences_fts_data'").fetchone() is not None
+
+    # Next startup via ensure_schema must clean orphan shadows, recreate FTS5, reset readiness, and recover cleanly
+    search_index.ensure_schema(c)
+    assert search_index.is_ready(c) is False
+    assert [tuple(r) for r in c.execute("PRAGMA integrity_check").fetchall()] == [("ok",)]
+    assert [r["id"] for r in db.search("崩溃恢复")] == ["c1"]  # legacy fallback works immediately
+    search_index.backfill_all()
+    assert search_index.is_ready(c) is True
+    assert [r["id"] for r in db.search("崩溃恢复")] == ["c1"]
+    assert [tuple(r) for r in c.execute("PRAGMA integrity_check").fetchall()] == [("ok",)]
+
+
+def test_top2_hits_complete_when_second_hit_falls_outside_cand_k(tmp_path):
+    """A winning conversation whose 2nd matching sentence ranks beyond cand_k still returns both Top-2 hits."""
+    db.open_db(tmp_path / "top2_complete.db")
+    t_now = dt.datetime.now().replace(microsecond=0) - dt.timedelta(minutes=5)
+    t_old = t_now - dt.timedelta(days=120)
+    with db.tx() as c:
+        # Target conv A: 1 very strong short hit + 1 very weak long hit (ranks beyond cand_k=300)
+        db.insert_conversation(c, {
+            "id": "A", "start": t_now.isoformat(), "end": (t_now + dt.timedelta(minutes=5)).isoformat(),
+            "participants": ["我"], "sentences": 2, "speech_s": 10.0, "device": "mic",
+        })
+        filler = " ".join(f"无关背景填充词{k}" for k in range(30))
+        db.insert_sentences(c, [
+            {
+                "id": "A-strong", "start": t_now.isoformat(), "end": t_now.isoformat(),
+                "speaker": "我", "text": "声纹 声纹 声纹", "source": "mic",
+            },
+            {
+                "id": "A-weak", "start": (t_now + dt.timedelta(seconds=30)).isoformat(),
+                "end": (t_now + dt.timedelta(seconds=30)).isoformat(),
+                "speaker": "我", "text": f"{filler} 声纹 {filler}", "source": "mic",
+            },
+        ])
+        # 305 other conversations with medium-strength single hits that crowd A-weak past cand_k=300
+        for ci in range(305):
+            ts = t_old + dt.timedelta(minutes=ci)
+            cid = f"m_{ci:03d}"
+            db.insert_conversation(c, {
+                "id": cid, "start": ts.isoformat(), "end": (ts + dt.timedelta(seconds=30)).isoformat(),
+                "participants": ["Alice"], "sentences": 1, "speech_s": 5.0, "device": "mic",
+            })
+            db.insert_sentences(c, [{
+                "id": f"ms-{ci}", "start": ts.isoformat(), "end": ts.isoformat(),
+                "speaker": "Alice", "text": "声纹 测试", "source": "mic",
+            }])
+
+    got = db.search("声纹", limit=30, sort="relevance")
+    assert len(got) == 30 and got[0]["id"] == "A"
+    assert [h["id"] for h in got[0]["hits"]] == ["A-strong", "A-weak"]
+
+
+def test_conv_cache_safe_across_closed_reopened_connections(tmp_path):
+    """_all_convs_cached validates connection identity (`entry[0] is c`), preventing stale reads if id(conn) is reused."""
+    p1 = tmp_path / "db1.db"
+    p2 = tmp_path / "db2.db"
+    db.open_db(p1)
+    _add_conv("c_db1", "2026-12-01T10:00:00", "2026-12-01T10:05:00", [
+        ("2026-12-01T10:01:00", "我", "缓存隔离测试"),
+    ])
+    assert [r["id"] for r in db.search("缓存隔离")] == ["c_db1"]
+    old_c = db._local.c.pop(p1)
+    old_c.close()
+
+    db.open_db(p2)
+    _add_conv("c_db2", "2026-12-01T10:00:00", "2026-12-01T10:05:00", [
+        ("2026-12-01T10:01:00", "我", "缓存隔离测试"),
+    ])
+    assert [r["id"] for r in db.search("缓存隔离")] == ["c_db2"]
+
+
+def _oracle_text_ok(text: str | None, needles: list[str]) -> bool:
+    if not needles:
+        return True
+    if not isinstance(text, str):
+        return False
+    tl = text.lower()
+    return all(n.lower() in tl for n in needles)
+
+
+def _oracle_search_sentences(c: sqlite3.Connection, fixed_now_jd: float, q: str, **kw) -> list[tuple[int, str, str | None]]:
+    after, before, source, who = kw.get("after", ""), kw.get("before", ""), kw.get("source", ""), kw.get("who", "")
+    limit, sort = kw.get("limit", 30), kw.get("sort", "relevance") or "relevance"
+    exact, local, fuzzy = kw.get("exact", False), kw.get("local", True), kw.get("fuzzy", True)
+    cq = search_index.compile_query(c, q, local=local, exact=exact)
+    if cq.mode == "empty":
+        return []
+    if cq.mode == "instr":
+        needles = [cq.exact_literal] if cq.exact_literal else list(cq.instr_terms)
+        rows = c.execute(
+            """SELECT s.rowid, s.id, s.start, s.speaker, s.text, s.source,
+                      (SELECT k.id FROM conversations k
+                       WHERE k.start <= s.start AND k.end >= s.start
+                         AND (k.device IS NULL OR k.device = s.source)
+                       ORDER BY k.start DESC, k.rowid DESC LIMIT 1) AS conv_id
+               FROM sentences s ORDER BY s.start DESC, s.rowid DESC"""
+        ).fetchall()
+        out = [
+            (r["rowid"], r["id"], r["conv_id"])
+            for r in rows
+            if _oracle_text_ok(r["text"], needles)
+            and (not after or r["start"] >= after)
+            and (not before or r["start"] < before)
+            and (not source or r["source"] == source)
+            and (not who or r["speaker"] == who)
+        ]
+        return out[:limit] if limit > 0 else out
+
+    def _run(expr: str):
+        rows = c.execute(
+            f"""SELECT s.rowid, s.id, s.start, s.speaker, s.text, s.source,
+                       bm25(sentences_fts) * (1.0 + {search_index.TIME_DECAY_BOOST} / (
+                           1.0 + coalesce(max(0.0, (? - julianday(s.start)) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
+                       )) AS score,
+                       (SELECT k.id FROM conversations k
+                        WHERE k.start <= s.start AND k.end >= s.start
+                          AND (k.device IS NULL OR k.device = s.source)
+                        ORDER BY k.start DESC, k.rowid DESC LIMIT 1) AS conv_id
+                FROM sentences_fts JOIN sentences s ON s.rowid = sentences_fts.rowid
+                WHERE sentences_fts MATCH ?""",
+            (fixed_now_jd, expr),
+        ).fetchall()
+        flt = [
+            r for r in rows
+            if _oracle_text_ok(r["text"], cq.instr_terms)
+            and (not after or r["start"] >= after)
+            and (not before or r["start"] < before)
+            and (not source or r["source"] == source)
+            and (not who or r["speaker"] == who)
+        ]
+        flt.sort(key=lambda r: (r["start"], r["rowid"]), reverse=True)
+        if sort != "time":
+            flt.sort(key=lambda r: r["score"])
+        if limit > 0:
+            flt = flt[:limit]
+        return [(r["rowid"], r["id"], r["conv_id"]) for r in flt]
+
+    res = _run(cq.fts_strict)
+    if not res and fuzzy and cq.fts_relaxed:
+        res = _run(cq.fts_relaxed)
+    return res
+
+
+def _oracle_search(c: sqlite3.Connection, fixed_now_jd: float, q: str, **kw) -> list[tuple[str, list[str]]]:
+    tag, who, after, before = kw.get("tag", ""), kw.get("who", ""), kw.get("after", ""), kw.get("before", "")
+    limit, sort_mode, device = kw.get("limit", 30), kw.get("sort", "") or "relevance", kw.get("device", "")
+    exact, local, fuzzy = kw.get("exact", False), kw.get("local", False), kw.get("fuzzy", True)
+    cq = search_index.compile_query(c, q, local=local, exact=exact)
+    if cq.mode == "empty":
+        return []
+    all_convs = c.execute(
+        "SELECT c.id, c.start, c.end, c.participants, c.device, c.rowid, s.body"
+        " FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
+        " ORDER BY c.start DESC, c.rowid DESC"
+    ).fetchall()
+    valid, conv_order = {}, {}
+    for r in all_convs:
+        if (after and r["start"] < after) or (before and r["start"] >= before) or (device and r["device"] != device):
+            continue
+        if who and who not in (json.loads(r["participants"]) if r["participants"] else []):
+            continue
+        summ = json.loads(r["body"]) if r["body"] else None
+        if tag and (not summ or tag not in (summ.get("tags") or [])):
+            continue
+        valid[r["id"]] = (r, summ)
+        conv_order[r["id"]] = (r["start"], r["rowid"])
+
+    if cq.mode == "instr":
+        needles = [cq.exact_literal] if cq.exact_literal else list(cq.instr_terms)
+        rows = c.execute(
+            """SELECT s.rowid, s.id, s.start, s.text,
+                      (SELECT k.id FROM conversations k
+                       WHERE k.start <= s.start AND k.end >= s.start
+                         AND (k.device IS NULL OR k.device = s.source)
+                       ORDER BY k.start DESC, k.rowid DESC LIMIT 1) AS conv_id
+               FROM sentences s ORDER BY s.start ASC, s.rowid ASC"""
+        ).fetchall()
+        hits_by_conv: dict[str, list[str]] = {}
+        for r in rows:
+            if r["conv_id"] in valid and _oracle_text_ok(r["text"], needles):
+                hits_by_conv.setdefault(r["conv_id"], []).append(r["id"])
+        out = []
+        for cid in sorted(valid, key=lambda x: conv_order[x], reverse=True):
+            _, summ = valid[cid]
+            meta_hit = bool(summ and _oracle_text_ok(" ".join(search_index.summary_plain_parts(summ)), needles))
+            hs = hits_by_conv.get(cid, [])[:2]
+            if meta_hit or hs:
+                out.append((cid, hs))
+                if limit > 0 and len(out) >= limit:
+                    break
+        return out
+
+    def _run(expr: str):
+        s_rows = c.execute(
+            f"""SELECT s.rowid, s.id, s.start, s.text,
+                       bm25(sentences_fts) * (1.0 + {search_index.TIME_DECAY_BOOST} / (
+                           1.0 + coalesce(max(0.0, (? - julianday(s.start)) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
+                       )) AS score,
+                       (SELECT k.id FROM conversations k
+                        WHERE k.start <= s.start AND k.end >= s.start
+                          AND (k.device IS NULL OR k.device = s.source)
+                        ORDER BY k.start DESC, k.rowid DESC LIMIT 1) AS conv_id
+                FROM sentences_fts JOIN sentences s ON s.rowid = sentences_fts.rowid
+                WHERE sentences_fts MATCH ?""",
+            (fixed_now_jd, expr),
+        ).fetchall()
+        l2_by_conv: dict[str, list[tuple[float, str, int, str]]] = {}
+        for r in s_rows:
+            if r["conv_id"] in valid and _oracle_text_ok(r["text"], cq.instr_terms):
+                l2_by_conv.setdefault(r["conv_id"], []).append((float(r["score"]), r["start"], r["rowid"], r["id"]))
+        l1_rows = c.execute(
+            f"""SELECT c.id,
+                       bm25(summaries_fts, ?, ?, ?, ?, ?, ?) * (1.0 + {search_index.TIME_DECAY_BOOST} / (
+                           1.0 + coalesce(max(0.0, (? - julianday(c.start)) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
+                       )) AS score
+                FROM summaries_fts JOIN summaries sm ON sm.rowid = summaries_fts.rowid
+                JOIN conversations c ON c.id = sm.conversation
+                WHERE summaries_fts MATCH ?""",
+            (*search_index.SUMMARY_WEIGHTS, fixed_now_jd, expr),
+        ).fetchall()
+        l1_by_conv = {}
+        for r in l1_rows:
+            cid = r["id"]
+            if cid not in valid:
+                continue
+            _, summ = valid[cid]
+            if cq.instr_terms and (not summ or not _oracle_text_ok(" ".join(search_index.summary_plain_parts(summ)), cq.instr_terms)):
+                continue
+            l1_by_conv[cid] = float(r["score"])
+
+        all_cids = set(l2_by_conv) | set(l1_by_conv)
+        if not all_cids:
+            return []
+        if sort_mode == "time":
+            ordered = sorted(all_cids, key=lambda cid: conv_order[cid], reverse=True)
+            if limit > 0:
+                ordered = ordered[:limit]
+            return [(cid, [x[3] for x in sorted(l2_by_conv.get(cid, []), key=lambda x: (x[1], x[2]))[:2]]) for cid in ordered]
+        scored = []
+        for cid in all_cids:
+            hs = sorted(l2_by_conv.get(cid, []), key=lambda x: (x[0], x[1], x[2]))
+            s_sc = hs[0][0] if hs else None
+            l1_sc = l1_by_conv.get(cid)
+            sc = (min(s_sc, l1_sc) + 0.15 * max(s_sc, l1_sc)) if (s_sc is not None and l1_sc is not None) else (s_sc if s_sc is not None else l1_sc)
+            scored.append((sc, conv_order[cid][0], cid, [x[3] for x in hs[:2]]))
+        scored.sort(key=lambda x: x[2])
+        scored.sort(key=lambda x: x[1], reverse=True)
+        scored.sort(key=lambda x: x[0])
+        if limit > 0:
+            scored = scored[:limit]
+        return [(x[2], x[3]) for x in scored]
+
+    res = _run(cq.fts_strict)
+    if not res and fuzzy and cq.fts_relaxed:
+        res = _run(cq.fts_relaxed)
+    return res
+
+
+def test_randomized_property_oracle_20_seeds(tmp_path, monkeypatch):
+    """Property-based differential test (20 fixed seeds) comparing db.search & db.search_sentences to pure SQL oracle."""
+    import random
+
+    fixed_now_jd = 2461031.5  # 2026-12-22T00:00:00 UTC
+    monkeypatch.setattr(db, "_now_jd", lambda: fixed_now_jd)
+    base = dt.datetime(2026, 7, 1, 8, 0, 0)
+    devices = ["mic1", "mic2", None]
+    speakers = ["我", "Alice", "Bob", "Carol"]
+    tags_pool = ["work", "life", "dev"]
+    words_pool = ["声纹", "蓝牙", "这个", "测试", "docker", "好", "快", "日志", "方案"]
+
+    for seed in range(20):
+        rng = random.Random(seed)
+        db_path = tmp_path / f"prop_{seed}.db"
+        db.open_db(db_path)
+        force_dense = seed in (0, 10)
+        n_convs = rng.randint(12, 35)
+        convs_meta = []
+        with db.tx() as c:
+            for ci in range(n_convs):
+                if ci > 0 and rng.random() < 0.35:
+                    prev_s = convs_meta[rng.randrange(len(convs_meta))][1]
+                    c_start = prev_s + dt.timedelta(seconds=rng.choice([0, 30, 60, -30]))
+                else:
+                    c_start = base + dt.timedelta(days=rng.randint(0, 170), minutes=rng.randint(0, 1400))
+                c_end = c_start + dt.timedelta(seconds=rng.randint(120, 900))
+                dev = rng.choice(devices)
+                parts = rng.sample(speakers, k=rng.randint(1, 3))
+                cid = f"c{ci:03d}"
+                convs_meta.append((cid, c_start, c_end, dev, parts))
+                db.insert_conversation(c, {
+                    "id": cid, "start": c_start.isoformat(), "end": c_end.isoformat(),
+                    "participants": parts, "sentences": 1, "speech_s": 10.0, "device": dev,
+                })
+                if rng.random() < 0.85:
+                    db.put_summary({
+                        "conversation": cid, "status": "done",
+                        "title": " ".join(rng.choices(words_pool, k=rng.randint(1, 3))),
+                        "summary": " ".join(rng.choices(words_pool, k=rng.randint(1, 4))),
+                        "tags": rng.sample(tags_pool, k=rng.randint(1, 2)),
+                    }, c)
+            sent_rows = []
+            sid = 0
+            dense_idx = rng.randrange(n_convs)
+            for ci, (cid, c_start, c_end, dev, parts) in enumerate(convs_meta):
+                n_s = 2050 if (force_dense and ci == dense_idx) else (rng.randint(50, 90) if ci == dense_idx else rng.randint(1, 8))
+                dur = max(1, int((c_end - c_start).total_seconds()))
+                for j in range(n_s):
+                    st = c_start + dt.timedelta(seconds=rng.randint(0, dur))
+                    src = dev if dev is not None else rng.choice(["mic1", "mic2"])
+                    txt = f"这个 声纹 第{j}句" if (force_dense and ci == dense_idx) else " ".join(rng.choices(words_pool, k=rng.randint(1, 5)))
+                    sent_rows.append({
+                        "id": f"s{sid}", "start": st.isoformat(), "end": st.isoformat(),
+                        "speaker": rng.choice(parts), "text": txt, "source": src,
+                    })
+                    sid += 1
+            sent_rows.append({"id": "orph0", "start": (base - dt.timedelta(days=5)).isoformat(), "end": (base - dt.timedelta(days=5)).isoformat(), "speaker": "我", "text": "声纹 这个 孤儿句", "source": "mic1"})
+            db.insert_sentences(c, sent_rows)
+
+        c = db.conn()
+        orig_cand = search_index.CANDIDATE_LIMIT
+        if not force_dense and seed % 2 == 0:
+            monkeypatch.setattr(search_index, "CANDIDATE_LIMIT", rng.choice([5, 10, 20]))
+        try:
+            mid_t = (base + dt.timedelta(days=rng.randint(20, 150))).isoformat()
+            for q in (rng.choice(["声纹", "蓝牙 方案", "docker", "好", "声纹 测试"]), "这个", "声纹 好"):
+                for sort_mode in ("relevance", "time"):
+                    for lim in (1, 30, 0):
+                        kw = dict(
+                            q=q,
+                            who=rng.choice(["", "", "Alice", "Bob"]),
+                            tag=rng.choice(["", "", "work", "life"]),
+                            after=mid_t if rng.random() < 0.25 else "",
+                            before=mid_t if rng.random() < 0.25 else "",
+                            device=rng.choice(["", "", "mic1"]),
+                            limit=lim,
+                            sort=sort_mode,
+                            exact=(q == "声纹" and rng.random() < 0.15),
+                        )
+                        if kw["after"] and kw["before"] and kw["after"] >= kw["before"]:
+                            kw["before"] = ""
+                        got = [(r["id"], [h["id"] for h in r["hits"]]) for r in db.search(**kw)]
+                        exp = _oracle_search(c, fixed_now_jd, **kw)
+                        assert got == exp, f"seed={seed} db.search mismatch kw={kw}\ngot={got}\nexp={exp}"
+                for sort_mode in ("relevance", "time"):
+                    for lim in (1, 10, 0):
+                        skw = dict(
+                            q=q,
+                            who=rng.choice(["", "Alice"]),
+                            source=rng.choice(["", "mic1"]),
+                            after=mid_t if rng.random() < 0.25 else "",
+                            limit=lim,
+                            sort=sort_mode,
+                        )
+                        sgot = [(r["rowid"], r["id"], r["conv_id"]) for r in db.search_sentences(**skw)]
+                        sexp = _oracle_search_sentences(c, fixed_now_jd, **skw)
+                        assert sgot == sexp, f"seed={seed} db.search_sentences mismatch skw={skw}\ngot={sgot}\nexp={sexp}"
+        finally:
+            monkeypatch.setattr(search_index, "CANDIDATE_LIMIT", orig_cand)
+            old_c = db._local.c.pop(db_path, None)
+            if old_c is not None:
+                old_c.close()

@@ -29,6 +29,7 @@ from alldayrec import local_terms, threads
 log = logging.getLogger("live")
 
 FTS_VERSION = 1
+FTS_META_VERSION = 1
 MODE_CONTENTLESS = "contentless_delete"
 MODE_CONTENT = "content"
 BACKFILL_BATCH = 10_000
@@ -71,30 +72,69 @@ def _existing_fts_mode(c: sqlite3.Connection) -> str | None:
 _FTS_SHADOW_SUFFIXES = ("_data", "_idx", "_docsize", "_config", "_content")
 
 
+def _drop_shadow_tables(c: sqlite3.Connection, name: str) -> bool:
+    """Best-effort drop of all FTS5 shadow tables for `name`. Returns True if any existed and were dropped."""
+    existing = {
+        r[0]
+        for r in c.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE ?",
+            (f"{name}_%",),
+        ).fetchall()
+    }
+    dropped = False
+    first_err: Exception | None = None
+    for suffix in _FTS_SHADOW_SUFFIXES:
+        shadow = f"{name}{suffix}"
+        if shadow not in existing:
+            continue
+        try:
+            c.execute(f"DROP TABLE IF EXISTS {shadow}")
+            dropped = True
+        except sqlite3.Error as e:
+            if first_err is None:
+                first_err = e
+    if first_err is not None:
+        raise first_err
+    return dropped
+
+
+def _drop_orphan_shadows(c: sqlite3.Connection, name: str) -> bool:
+    """If virtual table `name` is absent from sqlite_master, drop any leftover orphan shadow tables."""
+    has_vtab = (
+        c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
+    )
+    if has_vtab:
+        return False
+    return _drop_shadow_tables(c, name)
+
+
 def _drop_fts_table(c: sqlite3.Connection, name: str) -> None:
     """Drop an FTS5 virtual table, surviving SQLite < 3.43 opening a contentless_delete=1 table.
 
     SQLite < 3.43 rejects `DROP TABLE` on a virtual table whose DDL contains `contentless_delete=1`
-    with OperationalError('unrecognized option: "contentless_delete"'). In that case, remove only
-    the virtual table's rootpage=0 header from sqlite_master via PRAGMA writable_schema (then
-    RESET to reload schema) and drop the ordinary shadow tables with standard DROP TABLE so no
-    B-tree pages are leaked (PRAGMA integrity_check remains 'ok').
+    with OperationalError('unrecognized option: "contentless_delete"'). In that case, requires
+    autocommit (never silently commits an outer transaction), removes only the virtual table's
+    rootpage=0 header from sqlite_master via PRAGMA writable_schema (then RESET to reload schema),
+    and best-effort drops all shadow tables with standard DROP TABLE so no B-tree pages are leaked.
     """
     try:
         c.execute(f"DROP TABLE IF EXISTS {name}")
+        _drop_orphan_shadows(c, name)
         return
     except sqlite3.OperationalError as e:
         if "unrecognized option" not in str(e).lower():
             raise
     if c.in_transaction:
-        c.commit()
+        raise RuntimeError(
+            f"cannot rebuild incompatible FTS5 table {name!r} inside an open transaction; "
+            "call ensure_schema() in autocommit mode"
+        )
     c.execute("PRAGMA writable_schema = ON")
     try:
         c.execute("DELETE FROM sqlite_master WHERE type = 'table' AND name = ?", (name,))
     finally:
         c.execute("PRAGMA writable_schema = RESET")
-    for suffix in _FTS_SHADOW_SUFFIXES:
-        c.execute(f"DROP TABLE IF EXISTS {name}{suffix}")
+    _drop_shadow_tables(c, name)
 
 
 def iso_to_jd(iso_str: str | None) -> float | None:
@@ -110,7 +150,13 @@ def iso_to_jd(iso_str: str | None) -> float | None:
     return parsed.timestamp() / 86400.0 + 2440587.5
 
 
-def _create_fts_tables(c: sqlite3.Connection, mode: str) -> None:
+def _create_fts_tables(c: sqlite3.Connection, mode: str) -> bool:
+    """Create FTS5 virtual tables and meta table, cleaning any orphan shadow tables first.
+
+    Returns True if orphan shadow tables from an interrupted drop/rebuild were cleaned up.
+    """
+    cleaned = _drop_orphan_shadows(c, "sentences_fts")
+    cleaned = _drop_orphan_shadows(c, "summaries_fts") or cleaned
     opts = "content='', contentless_delete=1, " if mode == MODE_CONTENTLESS else ""
     c.execute(
         f"CREATE VIRTUAL TABLE IF NOT EXISTS sentences_fts USING fts5("
@@ -122,6 +168,7 @@ def _create_fts_tables(c: sqlite3.Connection, mode: str) -> None:
         f"title, summary, tags, topics, todos, decisions, "
         f"{opts}tokenize='unicode61 remove_diacritics 2')"
     )
+    return cleaned
 
 
 def ensure_schema(c: sqlite3.Connection) -> None:
@@ -132,9 +179,14 @@ def ensure_schema(c: sqlite3.Connection) -> None:
     resets backfill state so legacy instr serves queries until re-backfill completes.
     In the reverse direction (content-storing DB opened on SQLite >= 3.43), keeps the existing
     tables working and logs an informational notice.
+    Must be called in autocommit mode when a downgrade rebuild may occur.
     """
     want_mode = MODE_CONTENTLESS if supports_contentless_delete() else MODE_CONTENT
     existing = _existing_fts_mode(c)
+    meta_existed = (
+        c.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sentences_fts_meta'").fetchone()
+        is not None
+    )
     r_mode = c.execute("SELECT value FROM kv WHERE key = 'fts_mode'").fetchone()
     recorded = None
     if r_mode is not None:
@@ -152,7 +204,8 @@ def ensure_schema(c: sqlite3.Connection) -> None:
         _drop_fts_table(c, "sentences_fts")
         _drop_fts_table(c, "summaries_fts")
         c.execute("DROP TABLE IF EXISTS sentences_fts_meta")
-        c.execute("DELETE FROM kv WHERE key IN ('fts_version', 'fts_backfill_rowid', 'fts_mode')")
+        c.execute("DELETE FROM kv WHERE key IN ('fts_version', 'fts_backfill_rowid', 'fts_mode', 'fts_meta_version')")
+        meta_existed = False
         active_mode = MODE_CONTENT
     elif existing == MODE_CONTENT and want_mode == MODE_CONTENTLESS:
         log.info(
@@ -164,9 +217,31 @@ def ensure_schema(c: sqlite3.Connection) -> None:
     else:
         active_mode = want_mode
 
-    _create_fts_tables(c, active_mode)
+    cleaned_orphans = _create_fts_tables(c, active_mode)
+    if cleaned_orphans:
+        log.warning("fts5 orphan shadow tables cleaned during recovery; resetting backfill state")
+        c.execute("DELETE FROM kv WHERE key IN ('fts_version', 'fts_backfill_rowid', 'fts_meta_version')")
     c.execute("INSERT OR REPLACE INTO kv VALUES ('fts_mode', ?)", (json.dumps(active_mode),))
     c.execute("CREATE INDEX IF NOT EXISTS sentences_source_start ON sentences(source, start)")
+
+    # Reconcile sentences_fts_meta regardless of is_ready(): covers upgrades from pre-meta DBs
+    # that were already ready, partially backfilled, or had partial/dropped meta rows.
+    r_meta = c.execute("SELECT value FROM kv WHERE key = 'fts_meta_version'").fetchone()
+    meta_ver = None
+    if r_meta is not None:
+        try:
+            meta_ver = json.loads(r_meta[0])
+        except (TypeError, ValueError):
+            meta_ver = None
+    if not meta_existed or meta_ver != FTS_META_VERSION:
+        c.execute(
+            "INSERT OR IGNORE INTO sentences_fts_meta(rowid, jd)"
+            " SELECT s.rowid, julianday(s.start) FROM sentences s"
+            " WHERE s.text IS NOT NULL"
+            "   AND NOT EXISTS (SELECT 1 FROM sentences_fts_meta m WHERE m.rowid = s.rowid)"
+        )
+        c.execute("INSERT OR REPLACE INTO kv VALUES ('fts_meta_version', ?)", (json.dumps(FTS_META_VERSION),))
+
     r = c.execute("SELECT value FROM kv WHERE key = 'fts_version'").fetchone()
     if r is None:
         has_rows = (
@@ -176,16 +251,6 @@ def ensure_schema(c: sqlite3.Connection) -> None:
         if not has_rows:
             c.execute("INSERT OR REPLACE INTO kv VALUES ('fts_backfill_rowid', '0')")
             c.execute("INSERT OR REPLACE INTO kv VALUES ('fts_version', ?)", (json.dumps(FTS_VERSION),))
-    elif is_ready(c):
-        # Populate compact rowid->jd side table once if upgrading an already-backfilled FTS5 DB
-        if (
-            c.execute("SELECT 1 FROM sentences_fts_meta LIMIT 1").fetchone() is None
-            and c.execute("SELECT 1 FROM sentences LIMIT 1").fetchone() is not None
-        ):
-            c.execute(
-                "INSERT OR IGNORE INTO sentences_fts_meta(rowid, jd)"
-                " SELECT rowid, julianday(start) FROM sentences WHERE text IS NOT NULL"
-            )
 
 
 def is_ready(c: sqlite3.Connection) -> bool:
@@ -695,7 +760,6 @@ def backfill_step(c: sqlite3.Connection | None = None, batch_size: int = BACKFIL
     from alldayrec import db
 
     def _run(t: sqlite3.Connection) -> tuple[int, bool]:
-        ensure_schema(t)
         if is_ready(t):
             return 0, True
         r = t.execute("SELECT value FROM kv WHERE key = 'fts_backfill_rowid'").fetchone()
@@ -726,7 +790,10 @@ def backfill_step(c: sqlite3.Connection | None = None, batch_size: int = BACKFIL
         return len(rows), False
 
     if c is not None:
+        if not c.in_transaction:
+            ensure_schema(c)
         return _run(c)
+    ensure_schema(db.conn())
     with db.tx() as t:
         return _run(t)
 
@@ -790,16 +857,15 @@ def main(argv: list[str] | None = None) -> int:
             _drop_fts_table(c, "sentences_fts")
             _drop_fts_table(c, "summaries_fts")
             c.execute("DROP TABLE IF EXISTS sentences_fts_meta")
-            with db.tx() as t:
-                t.execute("DELETE FROM kv WHERE key IN ('fts_version', 'fts_backfill_rowid', 'fts_mode')")
-                ensure_schema(t)
+            c.execute("DELETE FROM kv WHERE key IN ('fts_version', 'fts_backfill_rowid', 'fts_mode', 'fts_meta_version')")
+            ensure_schema(c)
         n = backfill_all(batch_size=args.batch_size)
         print(f"backfill complete: {n} sentences indexed")
         return 0
 
     if args.cmd == "rebuild-summaries":
+        ensure_schema(db.conn())
         with db.tx() as t:
-            ensure_schema(t)
             n = rebuild_summaries(t)
         print(f"rebuild-summaries complete: {n} summaries indexed")
         return 0
