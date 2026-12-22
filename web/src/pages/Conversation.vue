@@ -57,16 +57,19 @@ import { hasNative, shareAudio } from "../lib/app";
 import {
   AUDIO_MAX_MS,
   AUDIO_TIMEOUT_MS,
+  audioProgressText,
   audioUrl,
   audioWay,
   copyAll,
   download,
   fileName,
   hasWords,
+  readAudio,
   save,
   toSrt,
   toTxt,
   type AudioFmt,
+  type AudioProgress,
 } from "../lib/export";
 import { useDismiss } from "../lib/dismiss";
 import { useSocket } from "../lib/socket";
@@ -210,6 +213,7 @@ onMounted(() => {
 onUnmounted(() => {
   removeEventListener("wheel", byHand);
   removeEventListener("touchmove", byHand);
+  stopAudioTicker();
   trackClose();
 });
 
@@ -268,7 +272,12 @@ const speaker = useTemplateRef("speaker"); // a speaker's sheet (SpeakerSheet)
 
 // 导出音频 (lib/export.ts audioWay): in an older iOS app over https the file is fetched first (audio.file), then shared
 const audioTo = audioWay(navigator.userAgent, location.protocol === "https:", hasNative());
-const audio = ref<{ fmt: AudioFmt; file?: File } | null>(null);
+const audio = ref<{ fmt: AudioFmt; file?: File; progress?: AudioProgress } | null>(null);
+let audioTicker = 0;
+function stopAudioTicker() {
+  clearInterval(audioTicker);
+  audioTicker = 0;
+}
 async function exportAudio(fmt: AudioFmt) {
   const x = c.value!;
   if (import.meta.env.MODE === "demo") return toast(t("err.code.demo")); // the online demo has no recordings
@@ -281,15 +290,26 @@ async function exportAudio(fmt: AudioFmt) {
   if (audioTo === "app") return shareAudio(x.id, fmt);
   if (audioTo === "browser") return toast(t("export.openInBrowser"), { ms: 6000 });
   if (audioTo === "update") return toast(t("exportAudio.update"), { ms: 6000 });
-  audio.value = { fmt };
+  audio.value = { fmt, progress: { phase: "generating", seconds: 0 } };
+  const started = Date.now();
+  stopAudioTicker();
+  audioTicker = window.setInterval(() => {
+    if (audio.value?.progress?.phase === "generating")
+      audio.value.progress = { phase: "generating", seconds: Math.floor((Date.now() - started) / 1000) };
+  }, 1000);
   try {
     const r = await fetch(url, { signal: AbortSignal.timeout?.(AUDIO_TIMEOUT_MS) });
     if (!r.ok) throw new Error(String(r.status));
-    const file = new File([await r.blob()], fileName(x, fmt), { type: r.headers.get("content-type") ?? "" });
+    const blob = await readAudio(r, (bytes, total) => {
+      if (audio.value?.fmt === fmt && x.id === c.value?.id) audio.value.progress = { phase: "downloading", bytes, total };
+    });
+    const file = new File([blob], fileName(x, fmt), { type: r.headers.get("content-type") ?? "" });
     if (audio.value?.fmt === fmt && x.id === c.value?.id) audio.value = { fmt, file };
   } catch (e) {
     audio.value = null;
     toast(t((e as Error).message === "413" ? "exportAudio.tooLong" : "exportAudio.failed"));
+  } finally {
+    stopAudioTicker();
   }
 }
 async function shareFile(file: File) {
@@ -314,6 +334,7 @@ watch(
     sug.value = null;
     allMerges.value = false;
     panel.value = "";
+    stopAudioTicker();
     audio.value = null;
     speaker.value?.close();
     void loadSug();
@@ -572,6 +593,7 @@ function edit(label: string) {
             {{ t(audio?.fmt === "wav" ? "exportAudio.preparing" : "exportAudio.wav") }}
           </button>
         </template>
+        <p v-if="audio?.progress" class="audio-progress" role="status" aria-live="polite">{{ audioProgressText(audio.progress) }}</p>
         <p class="muted">{{ t("exportAudio.hint") }}</p>
       </section>
 
@@ -998,6 +1020,11 @@ button.person,
 .export p {
   margin: 0;
   font-size: var(--fs-xs);
+}
+.export .audio-progress {
+  color: var(--fg-2);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
 }
 .note textarea {
   display: block;

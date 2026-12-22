@@ -2,7 +2,17 @@
 import assert from "node:assert/strict";
 import { i18n } from "./src/i18n.ts";
 import type { Row } from "./src/lib/api.ts";
-import { audioUrl, audioWay, fileName, hasWords, toSrt, toTxt, type Conv } from "./src/lib/export.ts";
+import {
+  audioProgressText,
+  audioUrl,
+  audioWay,
+  fileName,
+  hasWords,
+  readAudio,
+  toSrt,
+  toTxt,
+  type Conv,
+} from "./src/lib/export.ts";
 
 const row = (start: string, end: string, speaker: string, text: string, more: Partial<Row> = {}): Row => ({
   id: start,
@@ -142,3 +152,48 @@ const ways: [string, boolean, boolean, string][] = [
   [ua("MicroMessenger/8.0"), true, false, "browser"], // WeChat's browser: no channel
 ];
 for (const [agent, https, channel, way] of ways) assert.equal(audioWay(agent, https, channel), way, agent);
+
+// 导出音频 progress (way share): before the response headers the seconds, after them the bytes of the Content-Length
+// or just the bytes when there is none, a decimal of a MB and the percentage
+i18n.global.locale.value = "zh";
+assert.equal(audioProgressText({ phase: "generating", seconds: 0 }), "服务器正在生成音频…（已等 0 秒）");
+assert.equal(audioProgressText({ phase: "generating", seconds: 42 }), "服务器正在生成音频…（已等 42 秒）");
+assert.equal(audioProgressText({ phase: "downloading", bytes: 0, total: 62914970 }), "下载中 0.0 / 62.9 MB（0%）");
+assert.equal(audioProgressText({ phase: "downloading", bytes: 12345678, total: 62914970 }), "下载中 12.3 / 62.9 MB（20%）");
+assert.equal(audioProgressText({ phase: "downloading", bytes: 62914970, total: 62914970 }), "下载中 62.9 / 62.9 MB（100%）");
+assert.equal(audioProgressText({ phase: "downloading", bytes: 70000000, total: 62914970 }), "下载中 70.0 / 62.9 MB（100%）");
+assert.equal(audioProgressText({ phase: "downloading", bytes: 12345678, total: null }), "下载中 12.3 MB");
+i18n.global.locale.value = "en";
+assert.equal(audioProgressText({ phase: "generating", seconds: 3 }), "The server is generating the audio… (3 s elapsed)");
+assert.equal(audioProgressText({ phase: "downloading", bytes: 12345678, total: 62914970 }), "Downloading 12.3 / 62.9 MB (20%)");
+assert.equal(audioProgressText({ phase: "downloading", bytes: 12345678, total: null }), "Downloading 12.3 MB");
+i18n.global.locale.value = "zh";
+
+// readAudio: the bytes counted up step by step from the stream, the whole as one Blob (way share)
+const chunked = () =>
+  new ReadableStream<Uint8Array>({
+    start(ctl) {
+      ctl.enqueue(new Uint8Array([1, 2, 3]));
+      ctl.enqueue(new Uint8Array([4, 5, 6]));
+      ctl.close();
+    },
+  });
+const steps: [number, number | null][] = [];
+const blob = await readAudio(new Response(chunked(), { headers: { "content-length": "6" } }), (bytes, total) =>
+  steps.push([bytes, total]),
+);
+assert.deepEqual(steps, [
+  [0, 6],
+  [3, 6],
+  [6, 6],
+]);
+assert.equal(blob.size, 6);
+const noLenSteps: [number, number | null][] = [];
+const noLenBlob = await readAudio(new Response(chunked(), { headers: {} }), (bytes, total) => noLenSteps.push([bytes, total]));
+assert.deepEqual(noLenSteps, [
+  [0, null],
+  [3, null],
+  [6, null],
+]);
+assert.equal(noLenBlob.size, 6);
+console.log("export audio progress ok");

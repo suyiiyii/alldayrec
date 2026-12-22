@@ -157,3 +157,34 @@ export function audioWay(ua: string, https: boolean, channel: boolean) {
   return app === "ios" && https ? "share" : "update";
 }
 export const AUDIO_TIMEOUT_MS = 15 * 60_000; // the page's fetch (way share), and the app's download: then it failed
+
+// 导出音频 while the file is fetched (way share): the server encodes the whole m4a before it sends the response
+// headers (routes_audio.py Encoded), then the bytes come with a Content-Length when it sends one.
+export type AudioProgress =
+  | { phase: "generating"; seconds: number }
+  | { phase: "downloading"; bytes: number; total: number | null };
+
+export const audioProgressText = (p: AudioProgress) => {
+  if (p.phase === "generating") return t("exportAudio.generating", { seconds: p.seconds });
+  const mb = (p.bytes / 1e6).toFixed(1);
+  if (!p.total || p.total <= 0) return t("exportAudio.downloadingOnly", { mb });
+  const pct = Math.min(100, Math.max(0, Math.round((p.bytes * 100) / p.total)));
+  return t("exportAudio.downloadingTotal", { mb, total: (p.total / 1e6).toFixed(1), pct });
+};
+
+// The response's bytes, one reported step at a time: the Content-Length's total (null without one) with each count.
+export async function readAudio(r: Response, onBytes: (bytes: number, total: number | null) => void): Promise<Blob> {
+  const total = Number(r.headers.get("content-length")) || null;
+  const reader = r.body!.getReader();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  onBytes(0, total);
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    bytes += value.byteLength;
+    onBytes(bytes, total);
+  }
+  return new Blob(chunks as BlobPart[]);
+}
