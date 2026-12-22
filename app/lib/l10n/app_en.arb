@@ -412,7 +412,9 @@
   "debugTitle": "Turn on the debug interface?",
   "debugBody": "With this phone on a computer's USB, an agent on the computer can drive the app and the recorder: read files, turn the hotspot on and off, start and stop recording, delete files on the bean, unbind. It listens on this phone only and wants the token shown on screen; it turns off after {hours} h.",
   "debugTurnOn": "Turn on",
-  "audioPreparing": "Preparing the audio… {mb} MB",
+  "audioGenerating": "Generating the audio on the server… ({seconds} s elapsed)",
+  "audioDownloadingTotal": "Downloading {mb} / {total} MB ({pct}%)",
+  "audioDownloadingOnly": "Downloading {mb} MB",
   "audioTooLong": "This conversation is too long: audio can be exported for up to 3 hours",
   "audioFailed": "Couldn't export the audio, try again later"
 }
