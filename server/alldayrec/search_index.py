@@ -28,6 +28,8 @@ from alldayrec import local_terms, threads
 log = logging.getLogger("live")
 
 FTS_VERSION = 1
+MODE_CONTENTLESS = "contentless_delete"
+MODE_CONTENT = "content"
 BACKFILL_BATCH = 10_000
 CANDIDATE_LIMIT = 300
 SUMMARY_WEIGHTS = (4.0, 2.0, 2.0, 1.5, 1.5, 1.5)  # title, summary, tags, topics, todos, decisions
@@ -52,9 +54,21 @@ def supports_contentless_delete() -> bool:
     return _sqlite_version_info() >= (3, 43, 0)
 
 
-def ensure_schema(c: sqlite3.Connection) -> None:
-    """Create FTS5 virtual tables (degrading cleanly on SQLite < 3.43) and supporting indexes."""
-    opts = "content='', contentless_delete=1, " if supports_contentless_delete() else ""
+def _existing_fts_mode(c: sqlite3.Connection) -> str | None:
+    """Detect existing FTS5 table mode from sqlite_master DDL, or None if tables do not exist yet."""
+    rows = c.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('sentences_fts', 'summaries_fts')"
+    ).fetchall()
+    if not rows:
+        return None
+    for _, sql in rows:
+        if sql and ("contentless_delete" in sql or "content=''" in sql):
+            return MODE_CONTENTLESS
+    return MODE_CONTENT
+
+
+def _create_fts_tables(c: sqlite3.Connection, mode: str) -> None:
+    opts = "content='', contentless_delete=1, " if mode == MODE_CONTENTLESS else ""
     c.execute(
         f"CREATE VIRTUAL TABLE IF NOT EXISTS sentences_fts USING fts5("
         f"tok, {opts}tokenize='unicode61 remove_diacritics 2')"
@@ -64,6 +78,49 @@ def ensure_schema(c: sqlite3.Connection) -> None:
         f"title, summary, tags, topics, todos, decisions, "
         f"{opts}tokenize='unicode61 remove_diacritics 2')"
     )
+
+
+def ensure_schema(c: sqlite3.Connection) -> None:
+    """Create or reconcile FTS5 virtual tables across SQLite versions and supporting indexes.
+
+    Records the active table mode in kv['fts_mode']. If a DB created with contentless_delete=1
+    is opened on SQLite < 3.43, drops and rebuilds the FTS tables in content-storing mode and
+    resets backfill state so legacy instr serves queries until re-backfill completes.
+    In the reverse direction (content-storing DB opened on SQLite >= 3.43), keeps the existing
+    tables working and logs an informational notice.
+    """
+    want_mode = MODE_CONTENTLESS if supports_contentless_delete() else MODE_CONTENT
+    existing = _existing_fts_mode(c)
+    r_mode = c.execute("SELECT value FROM kv WHERE key = 'fts_mode'").fetchone()
+    recorded = None
+    if r_mode is not None:
+        try:
+            recorded = json.loads(r_mode[0])
+        except (TypeError, ValueError):
+            recorded = None
+
+    effective = existing or recorded
+    if effective == MODE_CONTENTLESS and want_mode == MODE_CONTENT:
+        log.warning(
+            "fts5 downgrade detected: rebuilding contentless tables for SQLite %s",
+            ".".join(str(x) for x in _sqlite_version_info()),
+        )
+        c.execute("DROP TABLE IF EXISTS sentences_fts")
+        c.execute("DROP TABLE IF EXISTS summaries_fts")
+        c.execute("DELETE FROM kv WHERE key IN ('fts_version', 'fts_backfill_rowid', 'fts_mode')")
+        active_mode = MODE_CONTENT
+    elif existing == MODE_CONTENT and want_mode == MODE_CONTENTLESS:
+        log.info(
+            "fts5 tables use content-storing mode on SQLite %s; keeping existing tables "
+            "(run `python -m alldayrec.search_index backfill --force` to compact)",
+            ".".join(str(x) for x in _sqlite_version_info()),
+        )
+        active_mode = MODE_CONTENT
+    else:
+        active_mode = want_mode
+
+    _create_fts_tables(c, active_mode)
+    c.execute("INSERT OR REPLACE INTO kv VALUES ('fts_mode', ?)", (json.dumps(active_mode),))
     c.execute("CREATE INDEX IF NOT EXISTS sentences_source_start ON sentences(source, start)")
     r = c.execute("SELECT value FROM kv WHERE key = 'fts_version'").fetchone()
     if r is None:
@@ -452,31 +509,52 @@ def _merge_spans(spans: list[tuple[int, int]], limit_len: int) -> list[list[int]
     return merged
 
 
+def _norm_with_map(text: str) -> tuple[str, list[int], list[int]]:
+    """NFKC + lowercase with per-character [start, end) index maps back into the original string.
+
+    Handles both NFKC expansions (e.g. ligature 'ﬁ' -> 'fi') and casefold/lower length changes
+    (e.g. 'İ' -> 'i\\u0307') without shifting subsequent highlight offsets.
+    """
+    chars: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    for idx, ch in enumerate(text):
+        piece = unicodedata.normalize("NFKC", ch).lower()
+        for out_ch in piece:
+            chars.append(out_ch)
+            starts.append(idx)
+            ends.append(idx + 1)
+    return "".join(chars), starts, ends
+
+
 def highlight_spans(text: str, compiled: CompiledQuery, *, fuzzy: bool = False) -> list[list[int]]:
     """Compute application-layer [start, end] highlight ranges in text (never uses FTS5 snippet())."""
     if not text or compiled.mode == "empty":
         return []
     spans: list[tuple[int, int]] = []
-    norm_text = unicodedata.normalize("NFKC", text)
-    # Use norm_text for offset matching only when character indices stay aligned with text
-    haystack = norm_text if len(norm_text) == len(text) else text
-    hay_lower = haystack.lower()
+    hay_lower, starts, ends = _norm_with_map(text)
+    if not hay_lower:
+        return []
+
+    def add_norm_span(a: int, b: int) -> None:
+        if 0 <= a < b <= len(hay_lower):
+            spans.append((starts[a], ends[b - 1]))
 
     if compiled.mode == "instr":
         needles = [compiled.exact_literal] if compiled.exact_literal else list(compiled.instr_terms)
         for needle in needles:
-            nl = unicodedata.normalize("NFKC", needle).lower() if haystack is norm_text else needle.lower()
+            nl = unicodedata.normalize("NFKC", needle).lower()
             if not nl:
                 continue
             pos = 0
             while (idx := hay_lower.find(nl, pos)) != -1:
-                spans.append((idx, idx + len(nl)))
+                add_norm_span(idx, idx + len(nl))
                 pos = idx + len(nl)
         return _merge_spans(spans, len(text))
 
     for rx in compiled.local_patterns:
-        for m in re.finditer(rx, haystack, re.I | re.ASCII):
-            spans.append((m.start(), m.end()))
+        for m in re.finditer(rx, hay_lower, re.I | re.ASCII):
+            add_norm_span(m.start(), m.end())
 
     for term in compiled.highlight_terms:
         if not term:
@@ -486,7 +564,7 @@ def highlight_spans(text: str, compiled: CompiledQuery, *, fuzzy: bool = False) 
             found_exact = False
             pos = 0
             while (idx := hay_lower.find(term, pos)) != -1:
-                spans.append((idx, idx + len(term)))
+                add_norm_span(idx, idx + len(term))
                 pos = idx + len(term)
                 found_exact = True
             if fuzzy and not found_exact and len(term) >= 3:
@@ -494,7 +572,7 @@ def highlight_spans(text: str, compiled: CompiledQuery, *, fuzzy: bool = False) 
                     bg = term[i : i + 2]
                     pos = 0
                     while (idx := hay_lower.find(bg, pos)) != -1:
-                        spans.append((idx, idx + 2))
+                        add_norm_span(idx, idx + 2)
                         pos = idx + 2
         else:
             # ASCII/Latin word: match token (prefix for ASCII >= 3) and hyphen/underscore joined variants
@@ -506,14 +584,14 @@ def highlight_spans(text: str, compiled: CompiledQuery, *, fuzzy: bool = False) 
                 pat = r"(?<![a-z0-9])" + re.escape(term)
             else:
                 pat = r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])"
-            for m in re.finditer(pat, haystack, re.I):
-                spans.append((m.start(), m.end()))
+            for m in re.finditer(pat, hay_lower, re.I):
+                add_norm_span(m.start(), m.end())
             # Also highlight hyphenated/underscored compound when user searched joined form (e.g. "usbc" -> "USB-C")
             if term.isascii() and "-" not in term and "_" not in term and len(term) >= 2:
                 sep_pat = r"(?<![a-z0-9])" + r"[-_]*".join(re.escape(ch) for ch in term) + r"(?![a-z0-9])"
-                for m in re.finditer(sep_pat, haystack, re.I):
+                for m in re.finditer(sep_pat, hay_lower, re.I):
                     if "-" in m.group(0) or "_" in m.group(0):
-                        spans.append((m.start(), m.end()))
+                        add_norm_span(m.start(), m.end())
 
     return _merge_spans(spans, len(text))
 
@@ -634,9 +712,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "backfill":
         if args.force:
             with db.tx() as t:
-                t.execute("DELETE FROM sentences_fts")
-                t.execute("DELETE FROM summaries_fts")
-                t.execute("DELETE FROM kv WHERE key IN ('fts_version', 'fts_backfill_rowid')")
+                t.execute("DROP TABLE IF EXISTS sentences_fts")
+                t.execute("DROP TABLE IF EXISTS summaries_fts")
+                t.execute("DELETE FROM kv WHERE key IN ('fts_version', 'fts_backfill_rowid', 'fts_mode')")
+                ensure_schema(t)
         n = backfill_all(batch_size=args.batch_size)
         print(f"backfill complete: {n} sentences indexed")
         return 0

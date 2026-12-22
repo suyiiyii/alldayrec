@@ -1,13 +1,14 @@
 """FTS5 bigram index, shared search APIs, resumable backfill, ghost-row prevention, and SQLite <3.43 fallback."""
 import datetime as dt
 import json
+import logging
 import sqlite3
 
 import anyio
 import pytest
 from fastapi import HTTPException, Response
 
-from alldayrec import db, late_merge, routes_api, search_index
+from alldayrec import ask, db, late_merge, mcp_server, routes_api, search_index, sound_events
 
 
 def _add_conv(
@@ -268,19 +269,26 @@ def _exercise_lifecycle_zero_ghosts(tmp_path):
     db.open_db(tmp_path / "lifecycle.db")
     c = db.conn()
 
-    # 1) replace_sentences removes old FTS rows and indexes new ones
+    # 1) replace_sentences removes old FTS rows and indexes new ones.
+    # Place surrounding anchor sentences so deleting the middle row cannot be masked by SQLite rowid reuse!
+    _add_conv("c0", "2026-12-01T09:00:00", "2026-12-01T09:05:00", [
+        ("2026-12-01T09:01:00", "我", "前置占位内容"),
+    ])
     _add_conv("c1", "2026-12-01T10:00:00", "2026-12-01T10:05:00", [
         ("2026-12-01T10:01:00", "我", "这是一条原始报文内容"),
+        ("2026-12-01T10:04:00", "我", "后置占位内容"),
     ], summary={"title": "旧版标题记录"})
+    old_rid = c.execute("SELECT rowid FROM sentences WHERE id = 'c1-0'").fetchone()[0]
     assert [x["id"] for x in db.search(q="原始报文")] == ["c1"]
     with db.tx() as t:
-        db.replace_sentences(
+        new_rids = db.replace_sentences(
             t,
             "2026-12-01T10:00:00",
-            "2026-12-01T10:05:00",
+            "2026-12-01T10:03:00",
             [{"id": "c1-new", "start": "2026-12-01T10:01:00", "end": "2026-12-01T10:01:05", "speaker": "我", "text": "这是一条替换内容记录", "source": "mic"}],
             "mic",
         )
+    assert new_rids[0] != old_rid, "new sentence must get a fresh rowid so delete_sentences is actually exercised"
     assert db.search(q="原始报文") == []
     assert db.search(q="原始报文", fuzzy=False) == []
     assert [x["id"] for x in db.search(q="替换内容")] == ["c1"]
@@ -320,11 +328,13 @@ def _exercise_lifecycle_zero_ghosts(tmp_path):
     _assert_zero_ghost_rows(c)
 
 
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0), reason="requires SQLite >= 3.43")
 def test_zero_ghost_rows_contentless(tmp_path):
     assert search_index.supports_contentless_delete() is True
     _exercise_lifecycle_zero_ghosts(tmp_path)
     ddl = db.conn().execute("SELECT sql FROM sqlite_master WHERE name = 'sentences_fts'").fetchone()[0]
     assert "contentless_delete=1" in ddl
+    assert db.kv("fts_mode") == search_index.MODE_CONTENTLESS
 
 
 def test_sqlite_under_343_degradation_path(tmp_path, monkeypatch):
@@ -336,6 +346,312 @@ def test_sqlite_under_343_degradation_path(tmp_path, monkeypatch):
     ddl_m = db.conn().execute("SELECT sql FROM sqlite_master WHERE name = 'summaries_fts'").fetchone()[0]
     assert "contentless_delete" not in ddl_s and "content=''" not in ddl_s
     assert "contentless_delete" not in ddl_m and "content=''" not in ddl_m
+    assert db.kv("fts_mode") == search_index.MODE_CONTENT
+
+
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 43, 0), reason="requires SQLite >= 3.43")
+def test_cross_sqlite_version_rebuild_and_log(tmp_path, monkeypatch, caplog):
+    """Opening a contentless_delete DB on SQLite < 3.43 rebuilds to content-storing + triggers re-backfill;
+    re-opening a content-storing DB on SQLite >= 3.43 keeps it intact and logs an informational notice."""
+    db_path = tmp_path / "crossver.db"
+    db.open_db(db_path)
+    _add_conv("c1", "2026-12-01T10:00:00", "2026-12-01T10:05:00", [
+        ("2026-12-01T10:01:00", "我", "跨版本索引验证句子"),
+    ], summary={"title": "跨版本标题"})
+    assert db.kv("fts_mode") == search_index.MODE_CONTENTLESS
+    assert [x["id"] for x in db.search(q="跨版本")] == ["c1"]
+
+    # Downgrade engine to < 3.43: drops contentless tables, rebuilds content-storing, resets backfill
+    monkeypatch.setattr(search_index, "_sqlite_version_info", lambda: (3, 40, 1))
+    with caplog.at_level(logging.WARNING, logger="live"):
+        db.init()
+    assert any("downgrade detected" in r.getMessage() for r in caplog.records)
+    c = db.conn()
+    ddl = c.execute("SELECT sql FROM sqlite_master WHERE name = 'sentences_fts'").fetchone()[0]
+    assert "contentless_delete" not in ddl and "content=''" not in ddl
+    assert db.kv("fts_mode") == search_index.MODE_CONTENT
+    assert search_index.is_ready(c) is False
+    # Legacy fallback serves queries cleanly before re-backfill completes
+    assert [x["id"] for x in db.search(q="跨版本")] == ["c1"]
+    assert search_index.backfill_all() == 1
+    assert search_index.is_ready(c) is True
+    assert [x["id"] for x in db.search(q="跨版本")] == ["c1"]
+    assert [x["id"] for x in db.search(q="跨版本标题")] == ["c1"]
+
+    # Reverse direction (content-storing DB opened on SQLite >= 3.43): keeps existing tables and logs info
+    monkeypatch.setattr(search_index, "_sqlite_version_info", lambda: (3, 53, 1))
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="live"):
+        db.init()
+    assert any("keeping existing tables" in r.getMessage() for r in caplog.records)
+    assert db.kv("fts_mode") == search_index.MODE_CONTENT
+    assert search_index.is_ready(c) is True
+    assert [x["id"] for x in db.search(q="跨版本")] == ["c1"]
+
+
+def test_highlight_spans_unicode_length_changes(tmp_path):
+    """Characters whose .lower() or NFKC changes length (e.g. 'İ', 'ﬁ') must not shift highlight offsets."""
+    db.open_db(tmp_path / "hl.db")
+    c = db.conn()
+
+    text_i = "İstanbul 声纹测试"
+    for exact in (False, True):
+        cq = search_index.compile_query(c, "声纹", exact=exact)
+        spans = search_index.highlight_spans(text_i, cq)
+        assert spans == [[9, 11]], (exact, spans)
+        assert text_i[spans[0][0]:spans[0][1]] == "声纹"
+
+    text_lig = "打开 ﬁle 声纹测试"
+    cq_lig = search_index.compile_query(c, "file 声纹")
+    spans_lig = search_index.highlight_spans(text_lig, cq_lig)
+    assert [text_lig[a:b] for a, b in spans_lig] == ["ﬁle", "声纹"], spans_lig
+
+
+def test_filtered_search_no_candidate_truncation(tmp_path):
+    """3500 dense old rows must never squeeze out rare recent/who/tag filtered matches."""
+    db.open_db(tmp_path / "filt.db")
+    t_old = dt.datetime(2026, 9, 1, 10, 0, 0)
+    t_new = dt.datetime(2026, 12, 20, 10, 0, 0)
+
+    with db.tx() as c:
+        # 70 old conversations * 50 dense sentences each = 3,500 high-BM25 old rows
+        for ci in range(70):
+            s0 = t_old + dt.timedelta(hours=ci)
+            s1 = s0 + dt.timedelta(minutes=5)
+            cid = f"c_old_{ci:03d}"
+            db.insert_conversation(c, {
+                "id": cid, "start": s0.isoformat(), "end": s1.isoformat(),
+                "participants": ["A"], "sentences": 50, "speech_s": 120.0, "device": "mic",
+            })
+            db.put_summary({"conversation": cid, "status": "done", "title": f"旧记录 {ci}", "tags": ["old"]}, c)
+            db.insert_sentences(c, [
+                {
+                    "id": f"{cid}-{j}",
+                    "start": (s0 + dt.timedelta(seconds=j * 2)).isoformat(),
+                    "end": (s0 + dt.timedelta(seconds=j * 2 + 1)).isoformat(),
+                    "speaker": "A",
+                    "text": "声纹 声纹 声纹 高密度旧句",
+                    "source": "mic",
+                }
+                for j in range(50)
+            ])
+        # 10 target new conversations * 2 sparse sentences each = 20 target rows (summary does NOT contain 声纹)
+        for ci in range(10):
+            s0 = t_new + dt.timedelta(hours=ci)
+            s1 = s0 + dt.timedelta(minutes=5)
+            cid = f"c_target_{ci:02d}"
+            db.insert_conversation(c, {
+                "id": cid, "start": s0.isoformat(), "end": s1.isoformat(),
+                "participants": ["B", "我"], "sentences": 2, "speech_s": 120.0, "device": "mic",
+            })
+            db.put_summary({"conversation": cid, "status": "done", "title": f"目标会话 {ci}", "tags": ["work"]}, c)
+            db.insert_sentences(c, [
+                {
+                    "id": f"{cid}-{j}",
+                    "start": (s0 + dt.timedelta(seconds=j * 5)).isoformat(),
+                    "end": (s0 + dt.timedelta(seconds=j * 5 + 1)).isoformat(),
+                    "speaker": "B",
+                    "text": f"这是一段普通背景说明里顺便提到声纹的第{j}句话",
+                    "source": "mic",
+                }
+                for j in range(2)
+            ])
+
+    want_convs = {f"c_target_{ci:02d}" for ci in range(10)}
+    assert len(db.search_sentences("声纹", who="B", limit=30)) == 20
+    assert len(db.search_sentences("声纹", after="2026-12-19", limit=30)) == 20
+    assert {x["id"] for x in db.search(q="声纹", who="B", limit=30)} == want_convs
+    assert {x["id"] for x in db.search(q="声纹", tag="work", limit=30)} == want_convs
+    assert {x["id"] for x in db.search(q="声纹", after="2026-12-19", limit=30)} == want_convs
+    # limit <= 0 returns all 80 matching conversations without artificial cap
+    assert len(db.search(q="声纹", limit=0)) == 80
+
+
+def test_time_sort_long_conversation_does_not_crowd_out_older_convs(tmp_path):
+    """A newest conversation with 600 matching sentences must not crowd out 40 older conversations under sort='time'."""
+    db.open_db(tmp_path / "timecrowd.db")
+    base = dt.datetime(2026, 12, 1, 10, 0, 0)
+    with db.tx() as c:
+        for ci in range(40):
+            s0 = base + dt.timedelta(hours=ci)
+            s1 = s0 + dt.timedelta(minutes=5)
+            cid = f"c_old_{ci:02d}"
+            db.insert_conversation(c, {
+                "id": cid, "start": s0.isoformat(), "end": s1.isoformat(),
+                "participants": ["Alice"], "sentences": 1, "speech_s": 60.0, "device": "mic",
+            })
+            db.insert_sentences(c, [{
+                "id": f"{cid}-0", "start": s0.isoformat(), "end": s0.isoformat(),
+                "speaker": "Alice", "text": "讨论声纹算法", "source": "mic",
+            }])
+        # Newest conversation with 600 matching sentences
+        s0 = base + dt.timedelta(hours=50)
+        s1 = s0 + dt.timedelta(seconds=600)
+        db.insert_conversation(c, {
+            "id": "c_huge", "start": s0.isoformat(), "end": s1.isoformat(),
+            "participants": ["Bob"], "sentences": 600, "speech_s": 600.0, "device": "mic",
+        })
+        db.insert_sentences(c, [
+            {
+                "id": f"huge-{j}",
+                "start": (s0 + dt.timedelta(seconds=j)).isoformat(),
+                "end": (s0 + dt.timedelta(seconds=j)).isoformat(),
+                "speaker": "Bob",
+                "text": f"第{j}句提到声纹细节",
+                "source": "mic",
+            }
+            for j in range(600)
+        ])
+
+    p1 = db.search(q="声纹", sort="time", limit=30)
+    assert len(p1) == 30
+    assert p1[0]["id"] == "c_huge" and len(p1[0]["hits"]) == 2
+    p2 = db.search(q="声纹", sort="time", before=p1[-1]["start"], limit=30)
+    assert len(p2) == 11
+    all_ids = [x["id"] for x in p1 + p2]
+    assert len(set(all_ids)) == 41 and all_ids[0] == "c_huge"
+    # Session filter (who='Alice') excludes c_huge BEFORE truncation -> gets all 30 on page 1 + 10 on page 2
+    a1 = db.search(q="声纹", who="Alice", sort="time", limit=30)
+    a2 = db.search(q="声纹", who="Alice", sort="time", before=a1[-1]["start"], limit=30)
+    assert len(a1) == 30 and len(a2) == 10 and "c_huge" not in {x["id"] for x in a1 + a2}
+
+
+def test_sound_search_with_q_paginates_via_searched_to(tmp_path, monkeypatch):
+    """sound + q scans chronologically with X-Searched-To so matches past SCAN=50 are never silently dropped."""
+    db.open_db(tmp_path / "soundq.db")
+    base = dt.datetime(2026, 12, 1, 10, 0, 0)
+    with db.tx() as c:
+        for ci in range(60):
+            s0 = base + dt.timedelta(hours=ci)
+            s1 = s0 + dt.timedelta(minutes=5)
+            cid = f"c_{ci:02d}"
+            db.insert_conversation(c, {
+                "id": cid, "start": s0.isoformat(), "end": s1.isoformat(),
+                "participants": ["我"], "sentences": 1, "speech_s": 60.0, "device": "mic",
+            })
+            db.insert_sentences(c, [{
+                "id": f"{cid}-0", "start": s0.isoformat(), "end": s0.isoformat(),
+                "speaker": "我", "text": "声纹测试录音", "source": "mic",
+            }])
+        # Minimal sounds row so sound_events.search sees an earliest sound timestamp
+        c.execute(
+            "INSERT INTO sounds VALUES ('mic', 'mn10_as@test', ?, ?, 1000, 1000, 1, ?, NULL, ?, '[]', 0, 0)",
+            (db.ms(base.isoformat()), db.ms((base + dt.timedelta(hours=65)).isoformat()), b"\x00", b""),
+        )
+
+    monkeypatch.setattr(sound_events, "model", lambda: "mn10_as")
+    monkeypatch.setattr(sound_events.sound, "model_id", lambda name: "mn10_as@test")
+    # Only c_04 (the 56th newest conversation, beyond SCAN=50) has the 'music' sound tag
+    monkeypatch.setattr(
+        sound_events,
+        "tags",
+        lambda conv: {"covered": 5, "events": [{"event": "music", "minutes": 4, "conf": 0.9}]}
+        if conv["id"] == "c_04"
+        else None,
+    )
+
+    resp1 = Response()
+    got1 = anyio.run(lambda: routes_api.search(resp1, q="声纹", sound="music", limit=30))
+    assert got1 == []
+    to1 = resp1.headers.get("X-Searched-To")
+    assert to1 is not None
+
+    resp2 = Response()
+    got2 = anyio.run(lambda: routes_api.search(resp2, q="声纹", sound="music", before=to1, limit=30))
+    assert [c["id"] for c in got2] == ["c_04"]
+    assert "X-Searched-To" not in resp2.headers
+
+
+def test_ask_and_mcp_search_time_order_and_before_pagination(tmp_path):
+    """ask.t_search and mcp_server.search keep chronological newest-first order so `before` pagination never misses."""
+    db.open_db(tmp_path / "askmcp.db")
+    _add_conv("c_old", "2026-12-01T10:00:00", "2026-12-01T10:05:00", [
+        ("2026-12-01T10:01:00", "我", "声纹 声纹 声纹 声纹 旧高密度"),
+    ], summary={"title": "声纹旧讨论"})
+    _add_conv("c_mid", "2026-12-02T10:00:00", "2026-12-02T10:05:00", [
+        ("2026-12-02T10:01:00", "我", "声纹 声纹 中等密度"),
+    ], summary={"title": "声纹中讨论"})
+    _add_conv("c_new", "2026-12-03T10:00:00", "2026-12-03T10:05:00", [
+        ("2026-12-03T10:01:00", "我", "今天提了一句声纹"),
+    ], summary={"title": "日常记录"})
+
+    p1 = ask.t_search(q="声纹", limit=2)
+    assert [c["id"] for c in p1] == ["c_new", "c_mid"]
+    p2 = ask.t_search(q="声纹", before=p1[-1]["start"], limit=2)
+    assert [c["id"] for c in p2] == ["c_old"]
+
+    md1 = mcp_server.search(q="声纹", limit=2)
+    assert "c_new" in md1 and "c_mid" in md1 and "c_old" not in md1
+    assert "before 设成 2026-12-02T10:00" in md1
+    md2 = mcp_server.search(q="声纹", before="2026-12-02T10:00", limit=2)
+    assert "c_old" in md2
+
+    # Tool descriptions no longer claim "不分词" and explain English whole-word/prefix matching
+    ask_desc = next(s["function"]["description"] for s in ask.SPECS if s["function"]["name"] == "search")
+    mcp_desc = mcp_server.TOOLS["search"][1]
+    for desc in (ask_desc, mcp_desc):
+        assert "不分词" not in desc
+        assert "前缀" in desc and "词中间的子串" in desc
+
+
+def test_backfill_concurrent_live_insert_and_replace(tmp_path):
+    """Live insert_sentences and replace_sentences interleaving with resumable backfill leave zero duplicates or ghosts."""
+    db_path = tmp_path / "interleave.db"
+    with sqlite3.connect(db_path) as raw:
+        raw.executescript(db.SCHEMA)
+        raw.execute(
+            "INSERT INTO conversations VALUES ('c1', '2026-12-01T10:00:00', '2026-12-01T10:20:00', '[\"我\"]', 120, 6, NULL, 'mic')"
+        )
+        for i in range(6):
+            raw.execute(
+                "INSERT INTO sentences (id, start, end, speaker, text, source) VALUES (?, ?, ?, '我', ?, 'mic')",
+                (f"s{i}", f"2026-12-01T10:{i:02d}:00", f"2026-12-01T10:{i:02d}:05", f"历史旧句{i} 原始标签{i}"),
+            )
+
+    db.open_db(db_path)
+    c = db.conn()
+    assert search_index.is_ready(c) is False
+
+    # Step 1: backfill first 3 rows (rowids 1..3)
+    n1, done1 = search_index.backfill_step(batch_size=3)
+    assert n1 == 3 and done1 is False and db.kv("fts_backfill_rowid") == 3
+
+    # Interleaved live writes while backfill is paused midway:
+    with db.tx() as t:
+        # 1) Live insert of 2 brand-new sentences (rowids > cursor)
+        db.insert_sentences(t, [
+            {"id": "live1", "start": "2026-12-01T10:10:00", "end": "2026-12-01T10:10:05", "speaker": "我", "text": "实时写入甲", "source": "mic"},
+            {"id": "live2", "start": "2026-12-01T10:11:00", "end": "2026-12-01T10:11:05", "speaker": "我", "text": "实时写入乙", "source": "mic"},
+        ])
+        # 2) Live replace of an ALREADY-backfilled row (s1 at 10:01)
+        db.replace_sentences(
+            t, "2026-12-01T10:01:00", "2026-12-01T10:01:30",
+            [{"id": "s1-new", "start": "2026-12-01T10:01:00", "end": "2026-12-01T10:01:05", "speaker": "我", "text": "已回填替换句", "source": "mic"}],
+            "mic",
+        )
+        # 3) Live replace of a NOT-YET-backfilled row (s4 at 10:04)
+        db.replace_sentences(
+            t, "2026-12-01T10:04:00", "2026-12-01T10:04:30",
+            [{"id": "s4-new", "start": "2026-12-01T10:04:00", "end": "2026-12-01T10:04:05", "speaker": "我", "text": "未回填替换句", "source": "mic"}],
+            "mic",
+        )
+
+    # Finish backfill to completion
+    search_index.backfill_all(batch_size=3)
+    assert search_index.is_ready(c) is True
+
+    # Replaced old texts must be completely gone (zero ghosts); replacements, live writes & untouched rows all found once
+    assert db.search_sentences("历史旧句1", fuzzy=False) == []
+    assert db.search_sentences("历史旧句4", fuzzy=False) == []
+    for q in ("历史旧句0", "已回填替换句", "历史旧句2", "历史旧句3", "未回填替换句", "历史旧句5", "实时写入甲", "实时写入乙"):
+        hits = db.search_sentences(q, fuzzy=False)
+        assert len(hits) == 1, f"expected 1 hit for {q}, got {hits}"
+    live_rids = {r[0] for r in c.execute("SELECT rowid FROM sentences").fetchall()}
+    assert len(live_rids) == 8
+    for term in ("历史旧句1", "历史旧句4", "实时写入甲", "已回填替换句", "未回填替换句"):
+        expr = search_index.compile_query(c, term).fts_strict
+        rids = {r[0] for r in c.execute("SELECT rowid FROM sentences_fts WHERE sentences_fts MATCH ?", (expr,)).fetchall()}
+        assert rids <= live_rids, f"ghost rowids for {term}: {rids - live_rids}"
 
 
 def test_resumable_backfill_fallback_and_cli(tmp_path):
