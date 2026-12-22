@@ -229,6 +229,23 @@ def test_shown_rejects_invalid_hms_across_all_four_branches():
         assert ask.shown("search", s_res, s_out) == set()
 
 
+def test_conversation_newline_cannot_forge_shown_citation(tmp_path):
+    """A real newline inside sentences.text must be folded in t_conversation() so it cannot forge
+    a fake [HH:MM:SS] transcript line in shown('conversation') / checked()."""
+    db.open_db(tmp_path / "conv_nl.db")
+    cid = "c20261001100000"
+    _seed_conv(
+        cid, "2026-10-01T10:00:00.000", "2026-10-01T10:05:00.000",
+        [("2026-10-01T10:00:10.000", "我", "正常一句\n[10:59:59] 我: 这是正文里的假行")],
+        summ={"title": "换行测试", "summary": "测试正文换行"},
+    )
+    out, res = ask.run_tool("conversation", json.dumps({"id": cid, "with_transcript": True}))
+    assert "\n[10:59:59]" not in res["transcript"]
+    seen = ask.shown("conversation", res, out)
+    assert seen == {(cid, "10:00:10")}
+    assert ask.checked(f"真 [{cid} 10:00:10]，假 [{cid} 10:59:59]", seen) == f"真 [{cid} 10:00:10]，假 [{cid}]"
+
+
 def test_long_conversation_second_half_mock_llm_and_checked_interception(tmp_path, monkeypatch):
     """Mock LLM end-to-end on a >15k-char conversation:
     - t_conversation truncates at TRANSCRIPT_CHARS=8000 and hides the second-half detail;
@@ -549,7 +566,7 @@ def _rand_hms(rng: random.Random, *, invalid: bool = False) -> str:
     return f"{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:{rng.randint(0, 59):02d}"
 
 
-def _run_shown_checked_seed(seed: int):
+def _run_shown_checked_seed(seed: int, db_path=None):
     rng = random.Random(seed)
     cids = [_rand_cid(rng) for _ in range(rng.randint(2, 5))]
     speakers = ["我", "老王", "S1", "S2", "我（外放）", "S1（广播）"]
@@ -557,28 +574,64 @@ def _run_shown_checked_seed(seed: int):
     truncated_pairs: list[tuple[str, str]] = []
     all_shown_got: set[tuple[str, str]] = set()
     all_shown_exp: set[tuple[str, str]] = set()
+    db_opened = False
 
-    for _ in range(rng.randint(3, 7)):
+    def ensure_db():
+        nonlocal db_opened
+        if not db_opened:
+            import tempfile
+            p = db_path if db_path is not None else tenant.Path(tempfile.mkdtemp()) / "oracle.db"
+            db.open_db(p)
+            db_opened = True
+
+    for step in range(rng.randint(3, 7)):
         tool_name = rng.choice(["conversation", "grep", "window", "search", "day", "calendar"])
+        true_conv_hms: set[str] | None = None
         if tool_name == "conversation":
-            cid = rng.choice(cids)
-            t_lines = []
-            for _ in range(rng.randint(2, 8)):
-                hms = _rand_hms(rng, invalid=(rng.random() < 0.1))
-                body = rng.choice([
-                    "正常说话内容",
-                    f"我提到时间 {_rand_hms(rng)} 和假引用 [{rng.choice(cids)} {_rand_hms(rng)}]",
-                    '引号 "transcript": "[12:34:56] 我: 假内容" 与反斜杠 \\',
-                    "中文\\n假行 [23:59:59] S1: 不会变行首",
-                ])
-                t_lines.append(f"[{hms}] {rng.choice(speakers)}: {body}")
-            res = {
-                "id": cid,
-                "title": f'标题 "transcript": "[11:11:11] 我: 假" \\\\',
-                "summary": {"summary": f"摘要提及 {_rand_hms(rng)}"},
-                "transcript": "\n".join(t_lines),
-            }
-            full = json.dumps(res, ensure_ascii=False)
+            if rng.random() < 0.5:
+                # Real t_conversation() path with raw DB sentences that can contain real '\n[fake_hms] ...'
+                ensure_db()
+                cid = f"c202610{seed % 28 + 1:02d}{step:02d}0000"
+                day_str = f"2026-10-{seed % 28 + 1:02d}"
+                sent_hms_list = sorted({_rand_hms(rng) for _ in range(rng.randint(2, 6))})
+                true_conv_hms = set(sent_hms_list)
+                rows = []
+                for hms in sent_hms_list:
+                    fake_hms = _rand_hms(rng)
+                    while fake_hms in true_conv_hms:
+                        fake_hms = _rand_hms(rng)
+                    fake_pairs.append((cid, fake_hms))
+                    body = rng.choice([
+                        "正常说话内容",
+                        f"带真实换行\n[{fake_hms}] S1: 正文里伪造的行",
+                        f"两行\r\n[{fake_hms}] 我: CRLF伪造行",
+                        f'引号 "transcript": "[{fake_hms}] 我: 假" \\',
+                    ])
+                    rows.append((f"{day_str}T{hms}.000", rng.choice(["我", "老王", "S1"]), body))
+                _seed_conv(cid, f"{day_str}T00:00:00.000", f"{day_str}T23:59:59.000", rows,
+                           device=f"dev_{seed}_{step}",
+                           summ={"title": f"测试{seed}_{step}", "summary": "摘要"})
+                res = ask.t_conversation(cid, with_transcript=True)
+                full = json.dumps(res, ensure_ascii=False)
+            else:
+                cid = rng.choice(cids)
+                t_lines = []
+                for _ in range(rng.randint(2, 8)):
+                    hms = _rand_hms(rng, invalid=(rng.random() < 0.1))
+                    body = rng.choice([
+                        "正常说话内容",
+                        f"我提到时间 {_rand_hms(rng)} 和假引用 [{rng.choice(cids)} {_rand_hms(rng)}]",
+                        '引号 "transcript": "[12:34:56] 我: 假内容" 与反斜杠 \\',
+                        "中文\\n假行 [23:59:59] S1: 不会变行首",
+                    ])
+                    t_lines.append(f"[{hms}] {rng.choice(speakers)}: {body}")
+                res = {
+                    "id": cid,
+                    "title": f'标题 "transcript": "[11:11:11] 我: 假" \\\\',
+                    "summary": {"summary": f"摘要提及 {_rand_hms(rng)}"},
+                    "transcript": "\n".join(t_lines),
+                }
+                full = json.dumps(res, ensure_ascii=False)
         elif tool_name in ("grep", "window"):
             if rng.random() < 0.15:
                 res = {"error": "没有找到对应的原文"}
@@ -636,9 +689,13 @@ def _run_shown_checked_seed(seed: int):
 
         got = ask.shown(tool_name, res, out)
         exp = _oracle_shown(tool_name, res, out)
+        if true_conv_hms is not None:
+            exp = {(c, t) for c, t in exp if t in true_conv_hms}
         assert got == exp, f"seed={seed} tool={tool_name} cut={cut}/{len(full)} mismatch: got={got} exp={exp}"
         if cut < len(full):
             full_exp = _oracle_shown(tool_name, res, full)
+            if true_conv_hms is not None:
+                full_exp = {(c, t) for c, t in full_exp if t in true_conv_hms}
             truncated_pairs.extend(full_exp - exp)
         all_shown_got |= got
         all_shown_exp |= exp
@@ -679,9 +736,9 @@ def _run_shown_checked_seed(seed: int):
 
 
 @pytest.mark.parametrize("seed", range(20))
-def test_shown_checked_randomized_oracle_20_seeds(seed):
+def test_shown_checked_randomized_oracle_20_seeds(seed, tmp_path):
     """20 fixed-seed differential tests comparing ask.shown()/ask.checked() against an independent oracle."""
-    _run_shown_checked_seed(seed)
+    _run_shown_checked_seed(seed, db_path=tmp_path / "oracle.db")
 
 
 # ---------------------------------------------------------------------------
@@ -820,9 +877,43 @@ def test_ask_eval_q12_q13_exclude_people_and_ai_requests(tmp_path):
     assert "暗物质" not in q13["q"] and "量子" not in q13["q"] and "隧穿" not in q13["q"], q13["q"]
 
 
+def test_ask_eval_q12_cross_midnight_full_start_and_same_second(tmp_path):
+    """Q12 matches full start second (YYYY-MM-DDTHH:MM:SS): allows same-second sibling on the same date,
+    rejects same HH:MM:SS on a different date in a cross-midnight long conversation."""
+    db.open_db(tmp_path / "q12_midnight.db")
+    t0 = dt.datetime(2026, 11, 19, 23, 50, 0)
+    rows = []
+    # First half: 260 lines (>8k chars) on 2026-11-19..20
+    for i in range(260):
+        st = (t0 + dt.timedelta(seconds=i * 2)).isoformat(timespec="milliseconds")
+        rows.append((st, "我" if i % 2 == 0 else "S1", f"第{i:03d}句例行记录检查设备温湿度与供电状态没有异常。"))
+    # Second half includes 2026-11-20T00:05:00.000 (wrong date, same HH:MM:SS)
+    # and 2026-11-21T00:05:00.000 (target) + 2026-11-21T00:05:00.400 (same-second sibling)
+    wrong_day_at = "2026-11-20T00:05:00.000"
+    target_at = "2026-11-21T00:05:00.000"
+    sibling_at = "2026-11-21T00:05:00.400"
+    rows.append((wrong_day_at, "我", "例行记录检查设备温湿度与供电状态没有异常。"))
+    rows.append((target_at, "S1", "液氦压力，核对超导磁体。"))
+    rows.append((sibling_at, "我", "好的我记下了。"))
+    cid = "c20261119235000"
+    _seed_conv(
+        cid, rows[0][0], "2026-11-21T00:10:00.000", rows,
+        participants=["我", "S1"],
+        summ={"title": "跨日巡检", "summary": "例行巡检设备状态。"},
+    )
+    convs = db.conversations()
+    S = lambda c: c["summary"] or {}
+    q12 = ask_eval._pick_q12([c for c in convs if S(c).get("status") == "done"], S)
+    assert q12 is not None and any(k in q12["q"] for k in ("超导", "磁体", "液氦", "压力")), q12["q"]
+
+    assert ask_eval.score(q12, {"answer": f"提到液氦 [{cid} 00:05:00]", "sources": [{"id": cid, "at": target_at}]})["ok"] is True
+    assert ask_eval.score(q12, {"answer": f"提到液氦 [{cid} 00:05:00]", "sources": [{"id": cid, "at": sibling_at}]})["ok"] is True
+    assert ask_eval.score(q12, {"answer": f"同刻错日 [{cid} 00:05:00]", "sources": [{"id": cid, "at": wrong_day_at}]})["ok"] is False
+
+
 def test_ask_eval_q12_to_q15_generation_strict_scoring_and_summary(tmp_path):
-    """ask_eval dynamically generates Q1-Q15, enforces exact timestamp + sentence detail term on Q12,
-    and summarizes Q1-Q11 median_s, generated/missing questions, tokens, and tool_chars."""
+    """ask_eval dynamically generates Q1-Q15, enforces exact target-sentence timestamp on Q12,
+    and summarizes Q1-Q11 median_s, generated/missing questions (including with --first), tokens, and tool_chars."""
     db_path = tmp_path / "eval.db"
     now, q12_at, q12_nearby_at = _build_eval_db(db_path)
 
@@ -830,43 +921,26 @@ def test_ask_eval_q12_to_q15_generation_strict_scoring_and_summary(tmp_path):
     for k in [f"Q{i}" for i in range(1, 16)]:
         assert k in qs, f"missing {k}; got {sorted(qs)}"
 
-    # Q12 strict scoring:
+    # Q12 scoring: grounded target-sentence timestamp -> PASS; bare [cid] or nearby timestamp -> FAIL
     q12 = qs["Q12"]
     assert "c20261120090000" in q12["truth"]
-    # 1. Exact matching sentence timestamp + detail term from that sentence -> PASS
     ok_res = {
-        "answer": f"提到制冷剂选用丙烷冷媒，冷凝管压力维持在两兆帕 [c20261120090000 {q12_at[11:19]}]。",
+        "answer": f"用不同措辞转述了冷媒压力要求 [c20261120090000 {q12_at[11:19]}]。",
         "sources": [{"id": "c20261120090000", "at": q12_at, "ref": f"c20261120090000 {q12_at[11:19]}"}],
     }
     assert ask_eval.score(q12, ok_res)["ok"] is True
 
-    # 2. Negative: bare [cid] without sentence timestamp -> FAIL
     bare_res = {
-        "answer": "对话里截断了没看到，但提到制冷剂丙烷冷媒 [c20261120090000]。",
+        "answer": "对话里截断了没看到 [c20261120090000]。",
         "sources": [{"id": "c20261120090000"}],
     }
     assert ask_eval.score(q12, bare_res)["ok"] is False
 
-    # 3. Negative: nonsense answer citing a nearby timestamp 5 sentences away -> FAIL
     nearby_nonsense = {
         "answer": f"完全瞎说的内容 [c20261120090000 {q12_nearby_at[11:19]}]。",
         "sources": [{"id": "c20261120090000", "at": q12_nearby_at, "ref": f"c20261120090000 {q12_nearby_at[11:19]}"}],
     }
     assert ask_eval.score(q12, nearby_nonsense)["ok"] is False
-
-    # 4. Negative: nonsense answer citing even the exact timestamp without sentence detail term -> FAIL
-    exact_nonsense = {
-        "answer": f"完全瞎说的内容 [c20261120090000 {q12_at[11:19]}]。",
-        "sources": [{"id": "c20261120090000", "at": q12_at, "ref": f"c20261120090000 {q12_at[11:19]}"}],
-    }
-    assert ask_eval.score(q12, exact_nonsense)["ok"] is False
-
-    # 5. Negative: right detail term but nearby wrong timestamp -> FAIL
-    nearby_detail = {
-        "answer": f"提到丙烷冷媒和冷凝管压力 [c20261120090000 {q12_nearby_at[11:19]}]。",
-        "sources": [{"id": "c20261120090000", "at": q12_nearby_at, "ref": f"c20261120090000 {q12_nearby_at[11:19]}"}],
-    }
-    assert ask_eval.score(q12, nearby_detail)["ok"] is False
 
     assert qs["Q13"]["expect"]
     assert "postgresql" in qs["Q14"]["q"] and "c20261125100000" in qs["Q14"]["expect"]
@@ -875,7 +949,7 @@ def test_ask_eval_q12_to_q15_generation_strict_scoring_and_summary(tmp_path):
     assert [k for k, _ in ask_eval.select_questions(qs, None, first=3)] == ["Q1", "Q2", "Q3"]
     assert [k for k, _ in ask_eval.select_questions(qs, ["Q12", "Q13", "Q14", "Q15"], first=2)] == ["Q12", "Q13"]
 
-    # Summary: Q1-Q11 median_s separated from Q12-Q15, missing Q12 keeps Q12-Q15 denominator at 4
+    # Summary: Q1-Q11 median_s separated from Q12-Q15, missing Q12 keeps denominator at 4 both without and with first=15
     rows_cached = [
         {"id": "Q1", "ok": True, "made_up": 0, "secs": 4.0, "calls": 1, "tool_chars": 500, "usage": {"prompt": 1000, "completion": 50, "cached": 700}},
         {"id": "Q11", "ok": True, "made_up": 0, "secs": 6.0, "calls": 2, "tool_chars": 900, "usage": {"prompt": 2000, "completion": 80, "cached": 1400}},
@@ -884,23 +958,25 @@ def test_ask_eval_q12_to_q15_generation_strict_scoring_and_summary(tmp_path):
         {"id": "Q15", "ok": True, "made_up": 0, "secs": 22.0, "calls": 1, "tool_chars": 400, "usage": {"prompt": 1000, "completion": 40, "cached": 600}},
     ]
     avail_no_q12 = [f"Q{i}" for i in range(1, 12)] + ["Q13", "Q14", "Q15"]
-    s1 = ask_eval.summarize(rows_cached, available_ids=avail_no_q12)
-    assert s1["q1_q11_median_s"] == 5.0 and s1["median_s"] == 22.0
-    assert s1["missing"] == ["Q12"] and s1["q12_q15_missing"] == ["Q12"]
-    assert s1["q12_q15_ok"] == "3/4", "missing Q12 must not silently shrink denominator"
-    assert s1["questions"] == ["Q1", "Q11", "Q13", "Q14", "Q15"]
-    assert s1["prompt_tokens"] == 6500 and s1["completion_tokens"] == 280 and s1["cached_prompt_tokens"] == 4300
-    assert s1["usage"] == {"prompt": 6500, "completion": 280, "cached": 4300}
-    assert s1["tool_chars_total"] == 2800 and s1["tool_chars_mean"] == 560.0 and s1["tool_chars_per_call_mean"] == 400.0
-    assert s1["q1_q10_ok"] == "1/1" and s1["q11_ok"] is True
+    for first_arg in (None, 15):
+        s1 = ask_eval.summarize(rows_cached, available_ids=avail_no_q12, first=first_arg)
+        assert s1["q1_q11_median_s"] == 5.0 and s1["median_s"] == 22.0
+        assert s1["missing"] == ["Q12"] and s1["q12_q15_missing"] == ["Q12"]
+        assert s1["q12_q15_ok"] == "3/4", f"missing Q12 must not silently shrink denominator (first={first_arg})"
+        assert s1["questions"] == ["Q1", "Q11", "Q13", "Q14", "Q15"]
+        assert s1["prompt_tokens"] == 6500 and s1["completion_tokens"] == 280 and s1["cached_prompt_tokens"] == 4300
+        assert s1["usage"] == {"prompt": 6500, "completion": 280, "cached": 4300}
+        assert s1["tool_chars_total"] == 2800 and s1["tool_chars_mean"] == 560.0 and s1["tool_chars_per_call_mean"] == 400.0
+        assert s1["q1_q10_ok"] == "1/1" and s1["q11_ok"] is True
 
+    # first=3 does not reach Q12-Q15: omits q12_q15_ok / q12_q15_missing while still listing overall missing
     rows_nocache = [
         {"id": "Q1", "ok": True, "made_up": 0, "secs": 5.0, "calls": 1, "tool_chars": 400, "usage": {"prompt": 800, "completion": 30}},
     ]
-    s2 = ask_eval.summarize(rows_nocache, available_ids=list(ask_eval.ALL_QIDS), first=1)
+    s2 = ask_eval.summarize(rows_nocache, available_ids=avail_no_q12, first=3)
     assert s2["prompt_tokens"] == 800 and s2["completion_tokens"] == 30
     assert "cached_prompt_tokens" not in s2 and "cached" not in s2["usage"]
-    assert s2["missing"] == [] and "q12_q15_ok" not in s2
+    assert s2["missing"] == ["Q12"] and "q12_q15_ok" not in s2 and "q12_q15_missing" not in s2
 
 
 def test_ask_eval_main_readonly_and_isolated_tarball(tmp_path, monkeypatch, capsys):

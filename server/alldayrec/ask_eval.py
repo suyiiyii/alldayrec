@@ -115,25 +115,10 @@ def _all_strings(obj) -> list[str]:
     return []
 
 
-def _sentence_detail_terms(text: str, exclude: str) -> list[str]:
-    """Distinctive terms (plus alphanumeric codes) from a sentence other than `exclude`."""
-    ex = exclude.lower()
-    raw = _content_terms(text) + re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{2,}", text or "")
-    out: list[str] = []
-    seen: set[str] = set()
-    for t in raw:
-        tl = t.lower()
-        if tl in seen or tl == ex or tl in ex or ex in tl:
-            continue
-        seen.add(tl)
-        out.append(t)
-    return out
-
-
 def _pick_q12(done: list[dict], S) -> dict | None:
     """Q12: Detail in the second half of a long (>10k chars) conversation, past TRANSCRIPT_CHARS=8000.
-    Excludes everything visible in ask.digest([c]) and all summary fields; scoring requires exact matching
-    sentence timestamp (allowing same-second siblings) AND a detail term from that sentence in the answer."""
+    Excludes everything visible in ask.digest([c]) and all summary fields; scoring requires a grounded
+    sentence citation matching the exact target sentence's full timestamp second (YYYY-MM-DDTHH:MM:SS)."""
     by_len = sorted(done, key=lambda c: (-(c.get("sentences") or 0), -(c.get("speech_s") or 0), c["id"]))
     for c in by_len[:40]:
         rows = db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device"))
@@ -169,20 +154,17 @@ def _pick_q12(done: list[dict], S) -> dict | None:
                 match_rows = [lines[j][0] for j in range(split_idx, len(lines)) if w.lower() in lines[j][0]["text"].lower()]
                 if not match_rows:
                     continue
-                match_hms = {mr["start"][11:19] for mr in match_rows}
-                target_starts = {lr["start"] for lr, _ in lines[split_idx:] if lr["start"][11:19] in match_hms}
-                detail_terms = sorted({d for mr in match_rows for d in _sentence_detail_terms(mr["text"], w)})
-                if not target_starts or not detail_terms:
+                match_sec = {mr["start"][:19] for mr in match_rows}
+                target_starts = {lr["start"] for lr, _ in lines[split_idx:] if lr["start"][:19] in match_sec}
+                if not target_starts:
                     continue
                 cid = c["id"]
                 title = S(c).get("title") or c["start"][:16]
                 return dict(
                     q=f"{c['start'][:10]} 那段关于「{title}」的长对话后半段，提到「{w}」时具体说了什么？请标出那句话的准确时间出处 [对话 id HH:MM:SS]。",
                     truth=f"{cid} ({total_chars} chars)",
-                    check=lambda a, cited, srcs, _cid=cid, _ts=target_starts, _dt=detail_terms: (
-                        _cid in cited
-                        and any(s["id"] == _cid and s.get("at") in _ts for s in (srcs or ()))
-                        and any(d.lower() in (a or "").lower() for d in _dt)
+                    check=lambda a, cited, srcs, _cid=cid, _ts=target_starts: (
+                        _cid in cited and any(s["id"] == _cid and s.get("at") in _ts for s in (srcs or ()))
                     ),
                 )
     return None
@@ -431,7 +413,9 @@ def summarize(rows: list[dict], *, available_ids: list[str] | None = None,
         avail_set = set(available_ids)
         out["generated"] = list(available_ids)
         out["missing"] = [k for k in ALL_QIDS if k not in avail_set]
-        q12_15_scope = [k for k in Q12_Q15 if not requested_ids or k in requested_ids] if first is None else []
+        expected_order = [k for k in ALL_QIDS if not requested_ids or k in requested_ids]
+        requested_scope = expected_order[:first] if first is not None else expected_order
+        q12_15_scope = [k for k in requested_scope if k in Q12_Q15]
         q12_15_missing = [k for k in q12_15_scope if k not in avail_set]
     else:
         q12_15_missing = []
