@@ -2,6 +2,7 @@
 clips) stays on disk; the passes trace stays a jsonl log. One connection per thread and file (the summary and speaker
 work runs in threads, shared by the tenants), WAL so reads never wait for a write; every multi-step change is one `tx()`.
 """
+import bisect
 import datetime as dt
 import hashlib
 import json
@@ -210,7 +211,7 @@ CREATE INDEX IF NOT EXISTS perf_pieces_at ON perf_pieces(at);
 """
 
 log = logging.getLogger(__name__)
-_local = threading.local()  # .c: this thread's connection per file
+_local = threading.local()  # .c: this thread's connection per file, .conv_cache: per-connection conversation interval index
 
 
 def open_db(path: Path, recordings: Path | None = None) -> tenant.Tenant:
@@ -311,6 +312,16 @@ def _lower_contains(text: str | None, needle_lower: str) -> bool:
     return isinstance(text, str) and needle_lower in text.lower()
 
 
+def _summary_contains(body: str | None, needle_lower: str) -> bool:
+    if not body:
+        return False
+    try:
+        summ = json.loads(body)
+    except (TypeError, ValueError):
+        return False
+    return needle_lower in " ".join(search_index.summary_plain_parts(summ)).lower()
+
+
 def _functions(c: sqlite3.Connection):
     """Row access and search()'s function, once per connection: redefining a function while a statement on the
     connection is still stepping fails."""
@@ -319,6 +330,7 @@ def _functions(c: sqlite3.Connection):
     c.create_function("local_match", 2, local_terms.matches, deterministic=True)
     c.create_function("metadata_contains", 2, _metadata_contains, deterministic=True)
     c.create_function("lower_contains", 2, _lower_contains, deterministic=True)
+    c.create_function("summary_contains", 2, _summary_contains, deterministic=True)
 
 
 def read_only(path) -> sqlite3.Connection:
@@ -481,7 +493,7 @@ def insert_sentences(c: sqlite3.Connection, rows: list[dict]) -> list[int]:
     """Their rowids, in order."""
     q = f"INSERT INTO sentences ({','.join(S_COLS)}) VALUES ({','.join('?' * len(S_COLS))})"
     rids = [c.execute(q, tuple(r.get(k) for k in S_COLS)).lastrowid for r in rows]
-    search_index.index_sentences(c, zip(rids, (r.get("text") for r in rows)))
+    search_index.index_sentences(c, ((rid, r.get("text"), r.get("start")) for rid, r in zip(rids, rows)))
     return rids
 
 
@@ -580,6 +592,93 @@ def _now_jd() -> float:
     now = dt.datetime.now().astimezone()
     offset = now.utcoffset().total_seconds() if now.utcoffset() else 0.0
     return (now.timestamp() + offset) / 86400.0 + 2440587.5
+
+
+def _decay_factor(iso_str: str | None, now_jd: float) -> float:
+    jd = search_index.iso_to_jd(iso_str)
+    age = max(0.0, (now_jd - jd) / search_index.TIME_DECAY_HALF_DAYS) if jd is not None else 0.0
+    return 1.0 + search_index.TIME_DECAY_BOOST / (1.0 + age)
+
+
+def _build_conv_index(convs: list[tuple[str, str, str, str | None]]):
+    """Build per-device interval lookup tables matching SQL `ORDER BY k.start DESC LIMIT 1`.
+
+    Each entry stores (starts, ends, cids, prefix_max_ends) sorted by start ASC so bisect_right
+    finds the latest-starting conversation containing a sentence timestamp in O(log C) time
+    (handling both non-overlapping and overlapping intervals identically to SQL).
+    """
+    grouped: dict[str | None, list[tuple[str, str, str]]] = {}
+    for cid, cs, ce, cd in convs:
+        grouped.setdefault(cd, []).append((cs, ce, cid))
+    by_dev: dict[str, tuple[list[str], list[str], list[str], list[str]]] = {}
+    null_entry: tuple[list[str], list[str], list[str], list[str]] | None = None
+    for dev, items in grouped.items():
+        items.sort(key=lambda x: x[0])
+        starts: list[str] = []
+        ends: list[str] = []
+        cids: list[str] = []
+        max_ends: list[str] = []
+        cur_max = ""
+        for cs, ce, cid in items:
+            starts.append(cs)
+            ends.append(ce)
+            cids.append(cid)
+            if ce > cur_max:
+                cur_max = ce
+            max_ends.append(cur_max)
+        entry = (starts, ends, cids, max_ends)
+        if dev is None:
+            null_entry = entry
+        else:
+            by_dev[dev] = entry
+    return by_dev, null_entry
+
+
+def _all_convs_cached(c: sqlite3.Connection):
+    """Cached (convs, conv_idx, conv_start_map) for all conversations on connection `c`.
+
+    Keyed on (id(c), PRAGMA data_version, c.total_changes) so any write on this connection
+    (including raw SQL in tests) or any other connection/process invalidates immediately.
+    """
+    cache = getattr(_local, "conv_cache", None)
+    if cache is None:
+        cache = _local.conv_cache = {}
+    dv = c.execute("PRAGMA data_version").fetchone()[0]
+    key = (id(c), dv, c.total_changes)
+    entry = cache.get(id(c))
+    if entry is not None and entry[0] == key:
+        return entry[1]
+    cur = c.cursor()
+    cur.row_factory = None
+    convs = cur.execute("SELECT id, start, end, device FROM conversations ORDER BY start DESC").fetchall()
+    conv_idx = _build_conv_index(convs)
+    start_map = {cid: cs for cid, cs, _, _ in convs}
+    val = (convs, conv_idx, start_map)
+    cache[id(c)] = (key, val)
+    return val
+
+
+def _lookup_entry(entry: tuple[list[str], list[str], list[str], list[str]], st: str) -> tuple[str, str] | None:
+    starts, ends, cids, max_ends = entry
+    idx = bisect.bisect_right(starts, st) - 1
+    while idx >= 0 and max_ends[idx] >= st:
+        if st <= ends[idx]:
+            return cids[idx], starts[idx]
+        idx -= 1
+    return None
+
+
+def _resolve_conv(conv_idx, source: str | None, st: str) -> str | None:
+    by_dev, null_entry = conv_idx
+    hit1 = _lookup_entry(by_dev[source], st) if (source is not None and source in by_dev) else None
+    hit2 = _lookup_entry(null_entry, st) if null_entry is not None else None
+    if hit1 is not None and hit2 is not None:
+        return hit1[0] if hit1[1] >= hit2[1] else hit2[0]
+    if hit1 is not None:
+        return hit1[0]
+    if hit2 is not None:
+        return hit2[0]
+    return None
 
 
 def _text_instr_clause(col: str, needle: str) -> tuple[str, str]:
@@ -707,7 +806,7 @@ def search_sentences(
     Uses FTS5 bigram index with BM25 * time decay when ready; falls back to instr for exact=True,
     single CJK chars, symbol queries, or while backfill is still running.
     Notes on semantics:
-    - limit <= 0 returns all matching rows (no limit).
+    - limit <= 0 returns all matching rows linearly (no limit, O(N log C) conv mapping).
     - exact=True and automatic instr fallback always order newest-first (s.start DESC), ignoring sort='relevance'.
     """
     c = conn()
@@ -727,7 +826,6 @@ def search_sentences(
     now_jd = _now_jd()
     sort_mode = sort or "relevance"
     lim = limit if limit > 0 else -1
-    has_filters = bool(after or before or source or who or cq.instr_terms)
 
     def _run_fts(fts_expr: str, is_fuzzy: bool) -> list[dict]:
         extra_clauses, extra_args = [], []
@@ -746,100 +844,140 @@ def search_sentences(
             extra_args.append(arg)
         and_extra = (" AND " + " AND ".join(extra_clauses)) if extra_clauses else ""
 
+        if limit > 0:
+            if sort_mode == "time":
+                sql = f"""
+                    WITH matched AS (
+                        SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source, 0.0 AS score
+                        FROM sentences_fts f
+                        JOIN sentences s ON s.rowid = f.rowid
+                        WHERE sentences_fts MATCH ?{and_extra}
+                        ORDER BY s.start DESC
+                        LIMIT ?
+                    )
+                    SELECT matched.*,
+                           (SELECT k.id FROM conversations k
+                            WHERE k.start <= matched.start AND k.end >= matched.start
+                              AND (k.device IS NULL OR k.device = matched.source)
+                            ORDER BY k.start DESC LIMIT 1) AS conv_id
+                    FROM matched
+                """
+                rows = c.execute(sql, (fts_expr, *extra_args, lim)).fetchall()
+            elif not extra_clauses:
+                # Unfiltered relevance: score directly via compact sentences_fts_meta (avoids full sentences PK reads)
+                sql = f"""
+                    WITH top AS MATERIALIZED (
+                        SELECT f.rowid AS rid,
+                               bm25(sentences_fts) * (1.0 + {search_index.TIME_DECAY_BOOST} / (
+                                   1.0 + coalesce(max(0.0, (? - m.jd) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
+                               )) AS score,
+                               m.jd AS jd
+                        FROM sentences_fts f
+                        JOIN sentences_fts_meta m ON m.rowid = f.rowid
+                        WHERE sentences_fts MATCH ?
+                        ORDER BY score ASC, jd DESC, f.rowid DESC
+                        LIMIT ?
+                    ),
+                    scored AS (
+                        SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source, top.score
+                        FROM top
+                        JOIN sentences s ON s.rowid = top.rid
+                        ORDER BY top.score ASC, s.start DESC
+                    )
+                    SELECT scored.*,
+                           (SELECT k.id FROM conversations k
+                            WHERE k.start <= scored.start AND k.end >= scored.start
+                              AND (k.device IS NULL OR k.device = scored.source)
+                            ORDER BY k.start DESC LIMIT 1) AS conv_id
+                    FROM scored
+                """
+                rows = c.execute(sql, (now_jd, fts_expr, lim)).fetchall()
+            else:
+                # Filtered relevance: apply sentence filters BEFORE LIMIT, using precomputed m.jd
+                sql = f"""
+                    WITH scored AS (
+                        SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source,
+                               bm25(sentences_fts) * (1.0 + {search_index.TIME_DECAY_BOOST} / (
+                                   1.0 + coalesce(max(0.0, (? - m.jd) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
+                               )) AS score
+                        FROM sentences_fts
+                        JOIN sentences_fts_meta m ON m.rowid = sentences_fts.rowid
+                        JOIN sentences s ON s.rowid = sentences_fts.rowid
+                        WHERE sentences_fts MATCH ?{and_extra}
+                        ORDER BY score ASC, s.start DESC
+                        LIMIT ?
+                    )
+                    SELECT scored.*,
+                           (SELECT k.id FROM conversations k
+                            WHERE k.start <= scored.start AND k.end >= scored.start
+                              AND (k.device IS NULL OR k.device = scored.source)
+                            ORDER BY k.start DESC LIMIT 1) AS conv_id
+                    FROM scored
+                """
+                rows = c.execute(sql, (now_jd, fts_expr, *extra_args, lim)).fetchall()
+            mk = "fuzzy" if is_fuzzy else "fts"
+            return [
+                {
+                    "rowid": r["rowid"],
+                    "id": r["id"],
+                    "start": r["start"],
+                    "end": r["end"],
+                    "speaker": r["speaker"],
+                    "text": r["text"],
+                    "source": r["source"],
+                    "conv_id": r["conv_id"],
+                    "score": float(r["score"]),
+                    "match_kind": mk,
+                    "fuzzy": is_fuzzy,
+                }
+                for r in rows
+            ]
+
+        # Unlimited (limit <= 0): avoid per-row correlated subquery; map conv_id via O(log C) bisect
+        cur = c.cursor()
+        cur.row_factory = None
         if sort_mode == "time":
-            sql = f"""
-                WITH matched AS (
-                    SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source, 0.0 AS score
+            rows = cur.execute(
+                f"""SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source, 0.0 AS score
                     FROM sentences_fts f
                     JOIN sentences s ON s.rowid = f.rowid
                     WHERE sentences_fts MATCH ?{and_extra}
-                    ORDER BY s.start DESC
-                    LIMIT ?
-                )
-                SELECT matched.*,
-                       (SELECT k.id FROM conversations k
-                        WHERE k.start <= matched.start AND k.end >= matched.start
-                          AND (k.device IS NULL OR k.device = matched.source)
-                        ORDER BY k.start DESC LIMIT 1) AS conv_id
-                FROM matched
-            """
-            rows = c.execute(sql, (fts_expr, *extra_args, lim)).fetchall()
-        elif not has_filters and limit > 0:
-            # Unfiltered relevance fast path: top-N BM25 heap strictly inside FTS5 before joining sentences
-            cand_limit = max(search_index.CANDIDATE_LIMIT, limit * 5)
-            sql = f"""
-                WITH cand AS MATERIALIZED (
-                    SELECT rowid, bm25(sentences_fts) AS bm
-                    FROM sentences_fts
-                    WHERE sentences_fts MATCH ?
-                    ORDER BY bm
-                    LIMIT ?
-                ),
-                scored AS (
-                    SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source,
-                           cand.bm * (1.0 + {search_index.TIME_DECAY_BOOST} / (
-                               1.0 + coalesce(max(0.0, (? - julianday(s.start)) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
-                           )) AS score
-                    FROM cand
-                    JOIN sentences s ON s.rowid = cand.rowid
-                    ORDER BY score ASC, s.start DESC
-                    LIMIT ?
-                )
-                SELECT scored.*,
-                       (SELECT k.id FROM conversations k
-                        WHERE k.start <= scored.start AND k.end >= scored.start
-                          AND (k.device IS NULL OR k.device = scored.source)
-                        ORDER BY k.start DESC LIMIT 1) AS conv_id
-                FROM scored
-            """
-            rows = c.execute(sql, (fts_expr, cand_limit, now_jd, lim)).fetchall()
+                    ORDER BY s.start DESC""",
+                (fts_expr, *extra_args),
+            ).fetchall()
         else:
-            # Filtered or unlimited relevance: apply sentence filters BEFORE any LIMIT so rare targets are never truncated
-            cand_limit = max(search_index.CANDIDATE_LIMIT, limit * 5) if limit > 0 else -1
-            sql = f"""
-                WITH cand AS MATERIALIZED (
-                    SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source,
-                           bm25(sentences_fts) AS bm
+            rows = cur.execute(
+                f"""SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source,
+                           bm25(sentences_fts) * (1.0 + {search_index.TIME_DECAY_BOOST} / (
+                               1.0 + coalesce(max(0.0, (? - m.jd) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
+                           )) AS score
                     FROM sentences_fts
+                    JOIN sentences_fts_meta m ON m.rowid = sentences_fts.rowid
                     JOIN sentences s ON s.rowid = sentences_fts.rowid
                     WHERE sentences_fts MATCH ?{and_extra}
-                    ORDER BY bm
-                    LIMIT ?
-                ),
-                scored AS (
-                    SELECT cand.rowid, cand.id, cand.start, cand.end, cand.speaker, cand.text, cand.source,
-                           cand.bm * (1.0 + {search_index.TIME_DECAY_BOOST} / (
-                               1.0 + coalesce(max(0.0, (? - julianday(cand.start)) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
-                           )) AS score
-                    FROM cand
-                    ORDER BY score ASC, cand.start DESC
-                    LIMIT ?
-                )
-                SELECT scored.*,
-                       (SELECT k.id FROM conversations k
-                        WHERE k.start <= scored.start AND k.end >= scored.start
-                          AND (k.device IS NULL OR k.device = scored.source)
-                        ORDER BY k.start DESC LIMIT 1) AS conv_id
-                FROM scored
-            """
-            rows = c.execute(sql, (fts_expr, *extra_args, cand_limit, now_jd, lim)).fetchall()
-
+                    ORDER BY score ASC, s.start DESC""",
+                (now_jd, fts_expr, *extra_args),
+            ).fetchall()
+        if not rows:
+            return []
+        all_convs = cur.execute("SELECT id, start, end, device FROM conversations").fetchall()
+        conv_idx = _build_conv_index(all_convs)
         mk = "fuzzy" if is_fuzzy else "fts"
         return [
             {
-                "rowid": r["rowid"],
-                "id": r["id"],
-                "start": r["start"],
-                "end": r["end"],
-                "speaker": r["speaker"],
-                "text": r["text"],
-                "source": r["source"],
-                "conv_id": r["conv_id"],
-                "score": float(r["score"]),
+                "rowid": rid,
+                "id": sid,
+                "start": st,
+                "end": en,
+                "speaker": spk,
+                "text": txt,
+                "source": src,
+                "conv_id": _resolve_conv(conv_idx, src, st),
+                "score": float(sc),
                 "match_kind": mk,
                 "fuzzy": is_fuzzy,
             }
-            for r in rows
+            for rid, sid, st, en, spk, txt, src, sc in rows
         ]
 
     hits = _run_fts(cq.fts_strict, False)
@@ -940,7 +1078,7 @@ def search(
     When q is empty, behavior is 100% unchanged (newest first, no hits field).
     While FTS5 backfill is still running, falls back to the legacy instr/UDF search automatically.
     Notes on semantics:
-    - limit <= 0 returns all matching conversations (no limit).
+    - limit <= 0 returns all matching conversations linearly (no limit, single-pass scan).
     - exact=True and automatic instr fallback always order newest-first (c.start DESC), ignoring sort='relevance'.
     """
     if not (q and q.strip()):
@@ -963,287 +1101,573 @@ def search(
     conv_clauses, conv_args = _conv_filters(after, before, who, tag, device, summary_alias="sm")
     conv_where_sql = (" WHERE " + " AND ".join(conv_clauses)) if conv_clauses else ""
     l1_extra_sql = (" AND " + " AND ".join(conv_clauses)) if conv_clauses else ""
-    has_conv_filters = bool(after or before or who or tag or device or cq.instr_terms)
+    has_conv_filters = bool(after or before or who or tag or device)
     w_args = search_index.SUMMARY_WEIGHTS
+    needles_lower = [n.lower() for n in cq.instr_terms]
 
-    def _run_fts(fts_expr: str, is_fuzzy: bool) -> list[dict]:
-        # Sentence-level pushdown predicates safe before conversation join
-        sent_push_clauses, sent_push_args = [], []
-        if after:
-            # Every sentence in a conversation starts at or after c.start
-            sent_push_clauses.append("s.start >= ?")
-            sent_push_args.append(after)
+    cur = c.cursor()
+    cur.row_factory = None
+
+    # Lazy conversation index: avoid loading all conversations on low-frequency / zero-hit queries.
+    _valid_convs_cache: list[tuple[str, str, str, str | None]] | None = None
+    _valid_convs_sorted: bool = False
+    _conv_idx_cache = None
+    _conv_start_cache: dict[str, str] = {}
+
+    def _get_valid_convs(ordered: bool = False) -> list[tuple[str, str, str, str | None]]:
+        nonlocal _valid_convs_cache, _valid_convs_sorted, _conv_idx_cache
+        if _valid_convs_cache is None:
+            if not has_conv_filters:
+                convs, conv_idx, start_map = _all_convs_cached(c)
+                _valid_convs_cache = convs
+                _valid_convs_sorted = True
+                _conv_idx_cache = conv_idx
+                _conv_start_cache.update(start_map)
+                return _valid_convs_cache
+            order_sql = " ORDER BY c.start DESC" if ordered else ""
+            if tag:
+                _valid_convs_cache = cur.execute(
+                    f"SELECT c.id, c.start, c.end, c.device FROM conversations c"
+                    f" LEFT JOIN summaries sm ON sm.conversation = c.id{conv_where_sql}{order_sql}",
+                    conv_args,
+                ).fetchall()
+            else:
+                _valid_convs_cache = cur.execute(
+                    f"SELECT c.id, c.start, c.end, c.device FROM conversations c{conv_where_sql}{order_sql}",
+                    conv_args,
+                ).fetchall()
+            _valid_convs_sorted = ordered
+            for cid, cs, _, _ in _valid_convs_cache:
+                _conv_start_cache[cid] = cs
+            _conv_idx_cache = _build_conv_index(_valid_convs_cache)
+        elif ordered and not _valid_convs_sorted:
+            _valid_convs_cache.sort(key=lambda x: x[1], reverse=True)
+            _valid_convs_sorted = True
+        return _valid_convs_cache
+
+    def _resolve_one_conv(src: str | None, st: str) -> tuple[str, str] | None:
+        r = cur.execute(
+            "SELECT k.id, k.start FROM conversations k"
+            " WHERE k.start <= ? AND k.end >= ? AND (k.device IS NULL OR k.device = ?)"
+            " ORDER BY k.start DESC LIMIT 1",
+            (st, st, src),
+        ).fetchone()
+        if r is None:
+            return None
+        _conv_start_cache[r[0]] = r[1]
+        return r[0], r[1]
+
+    # L1 SQL predicates (push single-char instr_terms into SQL WHERE before any ordering/LIMIT)
+    l1_instr_clauses = ["summary_contains(sm.body, ?)" for _ in needles_lower]
+    l1_instr_sql = (" AND " + " AND ".join(l1_instr_clauses)) if l1_instr_clauses else ""
+
+    def _sent_push(valid_convs: list[tuple[str, str, str, str | None]] | None, *, use_meta_jd: bool = False) -> tuple[str, list]:
+        clauses, args = [], []
+        if valid_convs and (after or before):
+            # Safe bounding time window derived from valid_convs (prunes sentences for both `after` and `before`)
+            if after:
+                if use_meta_jd and (after_jd := search_index.iso_to_jd(after)) is not None:
+                    clauses.append("m.jd >= ?")
+                    args.append(after_jd - 1.0)
+                clauses.append("s.start >= ?")
+                args.append(after)
+            if before:
+                max_ce = max(ce for _, _, ce, _ in valid_convs)
+                if use_meta_jd and (max_jd := search_index.iso_to_jd(max_ce)) is not None:
+                    clauses.append("m.jd <= ?")
+                    args.append(max_jd + 1.0)
+                clauses.append("s.start <= ?")
+                args.append(max_ce)
+        elif after:
+            if use_meta_jd and (after_jd := search_index.iso_to_jd(after)) is not None:
+                clauses.append("m.jd >= ?")
+                args.append(after_jd - 1.0)
+            clauses.append("s.start >= ?")
+            args.append(after)
         if device:
-            sent_push_clauses.append("s.source = ?")
-            sent_push_args.append(device)
+            clauses.append("s.source = ?")
+            args.append(device)
         for needle in cq.instr_terms:
             cl, arg = _text_instr_clause("s.text", needle)
-            sent_push_clauses.append(cl)
-            sent_push_args.append(arg)
-        sent_push_sql = (" AND " + " AND ".join(sent_push_clauses)) if sent_push_clauses else ""
+            clauses.append(cl)
+            args.append(arg)
+        return ((" AND " + " AND ".join(clauses)) if clauses else ""), args
 
-        def _query_l1(l1_limit: int) -> dict[str, tuple[sqlite3.Row, dict | None, float]]:
-            if sort_mode == "time":
-                l1_rows = c.execute(
-                    f"""SELECT c.*, sm.body, 0.0 AS score
+    def _query_l1(fts_expr: str) -> dict[str, float]:
+        # Summaries table is small (~1 row per conversation); compute exact decayed score in SQL
+        # with all metadata and summary_contains filters pushed down so L1 never truncates early.
+        if sort_mode == "time":
+            rows = cur.execute(
+                f"""WITH l1 AS (
+                        SELECT c.id, c.start, 0.0 AS score
                         FROM summaries_fts f
                         JOIN summaries sm ON sm.rowid = f.rowid
                         JOIN conversations c ON c.id = sm.conversation
-                        WHERE summaries_fts MATCH ?{l1_extra_sql}
-                        ORDER BY c.start DESC
-                        LIMIT ?""",
-                    (fts_expr, *conv_args, l1_limit),
-                ).fetchall()
-            elif not has_conv_filters and l1_limit > 0:
-                l1_rows = c.execute(
-                    f"""WITH cand AS MATERIALIZED (
-                            SELECT rowid, bm25(summaries_fts, ?, ?, ?, ?, ?, ?) AS bm
-                            FROM summaries_fts
-                            WHERE summaries_fts MATCH ?
-                            ORDER BY bm
-                            LIMIT ?
-                        )
-                        SELECT c.*, sm.body,
-                               cand.bm * (1.0 + {search_index.TIME_DECAY_BOOST} / (
-                                   1.0 + coalesce(max(0.0, (? - julianday(c.start)) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
-                               )) AS score
-                        FROM cand
-                        JOIN summaries sm ON sm.rowid = cand.rowid
-                        JOIN conversations c ON c.id = sm.conversation""",
-                    (*w_args, fts_expr, l1_limit, now_jd),
-                ).fetchall()
-            else:
-                l1_rows = c.execute(
-                    f"""SELECT c.*, sm.body,
+                        WHERE summaries_fts MATCH ?{l1_extra_sql}{l1_instr_sql}
+                    )
+                    SELECT id, start, score FROM l1""",
+                (fts_expr, *conv_args, *needles_lower),
+            ).fetchall()
+        else:
+            rows = cur.execute(
+                f"""WITH l1 AS (
+                        SELECT c.id, c.start,
                                bm25(summaries_fts, ?, ?, ?, ?, ?, ?) * (1.0 + {search_index.TIME_DECAY_BOOST} / (
                                    1.0 + coalesce(max(0.0, (? - julianday(c.start)) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
                                )) AS score
                         FROM summaries_fts
                         JOIN summaries sm ON sm.rowid = summaries_fts.rowid
                         JOIN conversations c ON c.id = sm.conversation
-                        WHERE summaries_fts MATCH ?{l1_extra_sql}
-                        ORDER BY score ASC, c.start DESC
-                        LIMIT ?""",
-                    (*w_args, now_jd, fts_expr, *conv_args, l1_limit),
-                ).fetchall()
-            out_l1: dict[str, tuple[sqlite3.Row, dict | None, float]] = {}
-            for r in l1_rows:
-                if cq.instr_terms and r["body"]:
-                    summ = json.loads(r["body"])
-                    plain = " ".join(search_index.summary_plain_parts(summ)).lower()
-                    if not all(n.lower() in plain for n in cq.instr_terms):
-                        continue
-                    out_l1[r["id"]] = (r, summ, float(r["score"]))
-                else:
-                    out_l1[r["id"]] = (r, None, float(r["score"]))
-            return out_l1
-
-        # Unfiltered relevance fast path: Top-N FTS5 heap before joining sentences/conversations.
-        # Falls through to the per-conversation grouped query if a single dense conversation crowded out `limit`.
-        if sort_mode == "relevance" and not has_conv_filters and limit > 0:
-            cand_limit = max(search_index.CANDIDATE_LIMIT, limit * 5)
-            s_rows = c.execute(
-                f"""WITH cand AS MATERIALIZED (
-                        SELECT rowid, bm25(sentences_fts) AS bm
-                        FROM sentences_fts
-                        WHERE sentences_fts MATCH ?
-                        ORDER BY bm
-                        LIMIT ?
+                        WHERE summaries_fts MATCH ?{l1_extra_sql}{l1_instr_sql}
                     )
-                    SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source,
-                           cand.bm * (1.0 + {search_index.TIME_DECAY_BOOST} / (
-                               1.0 + coalesce(max(0.0, (? - julianday(s.start)) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
-                           )) AS score,
-                           (SELECT k.id FROM conversations k
-                            WHERE k.start <= s.start AND k.end >= s.start
-                              AND (k.device IS NULL OR k.device = s.source)
-                            ORDER BY k.start DESC LIMIT 1) AS conv_id
-                    FROM cand
-                    JOIN sentences s ON s.rowid = cand.rowid
-                    ORDER BY score ASC, s.start DESC""",
-                (fts_expr, cand_limit, now_jd),
+                    SELECT id, start, score FROM l1""",
+                (*w_args, now_jd, fts_expr, *conv_args, *needles_lower),
             ).fetchall()
-            sent_by_conv: dict[str, list[dict]] = {}
-            for r in s_rows:
-                cid = r["conv_id"]
-                if cid:
-                    sent_by_conv.setdefault(cid, []).append(dict(r))
-            l1_by_conv = _query_l1(cand_limit)
-            all_cids = set(sent_by_conv) | set(l1_by_conv)
-            if len(all_cids) >= limit or len(s_rows) < cand_limit:
-                # Fetch conversation start for L2-only candidates only when needed, then decode summaries only for top `limit`
-                ranked_ids: list[tuple[float, str, str]] = []
-                for cid in all_cids:
-                    s_hits = sent_by_conv.get(cid)
-                    s_score = s_hits[0]["score"] if s_hits else None
-                    l1_score = l1_by_conv[cid][2] if cid in l1_by_conv else None
-                    if s_score is not None and l1_score is not None:
-                        score = min(s_score, l1_score) + 0.15 * max(s_score, l1_score)
-                    else:
-                        score = s_score if s_score is not None else (l1_score if l1_score is not None else 0.0)
-                    tie = l1_by_conv[cid][0]["start"] if cid in l1_by_conv else s_hits[0]["start"]
-                    ranked_ids.append((score, tie, cid))
-                ranked_ids.sort(key=lambda x: x[1], reverse=True)
-                ranked_ids.sort(key=lambda x: x[0])
-                top_cids = [cid for _, _, cid in ranked_ids[:limit]]
-                need_fetch = [cid for cid in top_cids if cid not in l1_by_conv]
-                fetched: dict[str, sqlite3.Row] = {cid: l1_by_conv[cid][0] for cid in top_cids if cid in l1_by_conv}
-                if need_fetch:
-                    placeholders = ",".join("?" * len(need_fetch))
-                    for r in c.execute(
-                        f"SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
-                        f" WHERE c.id IN ({placeholders})",
-                        need_fetch,
-                    ).fetchall():
-                        fetched[r["id"]] = r
-                # Keep tie-break consistent with conversation start when scores are identical
-                final_items = []
-                for score, _, cid in ranked_ids[:limit]:
-                    r = fetched.get(cid)
-                    if r is None:
-                        continue
-                    summ = l1_by_conv[cid][1] if (cid in l1_by_conv and l1_by_conv[cid][1] is not None) else (
-                        json.loads(r["body"]) if r["body"] else None
-                    )
-                    s_hits = sent_by_conv.get(cid, [])
-                    top_hits = [_format_hit(h, cq, is_fuzzy) for h in s_hits[:2]]
-                    entry = {**_conversation(r), "summary": summ, "hits": top_hits}
-                    if is_fuzzy:
-                        entry["fuzzy"] = True
-                    final_items.append((score, r["start"], entry))
-                final_items.sort(key=lambda x: x[1], reverse=True)
-                final_items.sort(key=lambda x: x[0])
-                return [item[2] for item in final_items]
+        out_l1: dict[str, float] = {}
+        for cid, cs, sc in rows:
+            _conv_start_cache[cid] = cs
+            out_l1[cid] = float(sc)
+        return out_l1
 
-        # Filtered relevance, unlimited (limit <= 0), crowded-out relevance, or sort="time":
-        # Apply ALL conversation filters and group per conversation (rn <= 2) BEFORE any LIMIT.
-        conv_cap = (
-            (limit if limit > 0 else -1)
-            if sort_mode == "time"
-            else (max(search_index.CANDIDATE_LIMIT, limit * 5) if limit > 0 else -1)
-        )
-        if sort_mode == "time":
-            s_rows = c.execute(
-                f"""WITH matched AS (
-                        SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source, 0.0 AS score,
-                               (SELECT k.id FROM conversations k
-                                WHERE k.start <= s.start AND k.end >= s.start
-                                  AND (k.device IS NULL OR k.device = s.source)
-                                ORDER BY k.start DESC LIMIT 1) AS conv_id
-                        FROM sentences_fts
-                        JOIN sentences s ON s.rowid = sentences_fts.rowid
-                        WHERE sentences_fts MATCH ?{sent_push_sql}
-                    ),
-                    filtered AS (
-                        SELECT m.*, c.start AS c_start,
-                               ROW_NUMBER() OVER (PARTITION BY m.conv_id ORDER BY m.start ASC) AS rn
-                        FROM matched m
-                        JOIN conversations c ON c.id = m.conv_id
-                        LEFT JOIN summaries sm ON sm.conversation = c.id
-                        {conv_where_sql}
-                    ),
-                    ranked_convs AS (
-                        SELECT conv_id, c_start
-                        FROM filtered
-                        WHERE rn = 1
-                        ORDER BY c_start DESC
-                        LIMIT ?
-                    )
-                    SELECT f.*
-                    FROM filtered f
-                    JOIN ranked_convs rc ON rc.conv_id = f.conv_id
-                    WHERE f.rn <= 2
-                    ORDER BY f.c_start DESC, f.start ASC""",
-                (fts_expr, *sent_push_args, *conv_args, conv_cap),
-            ).fetchall()
+    def _combine(s_score: float | None, l1_score: float | None) -> float:
+        if s_score is not None and l1_score is not None:
+            return min(s_score, l1_score) + 0.15 * max(s_score, l1_score)
+        if s_score is not None:
+            return s_score
+        return l1_score if l1_score is not None else 0.0
+
+    def _push_top2(best: dict[str, list[tuple[float, str, int]]], cid: str, item: tuple[float, str, int]) -> None:
+        lst = best.get(cid)
+        if lst is None:
+            best[cid] = [item]
+        elif len(lst) == 1:
+            if item < lst[0]:
+                lst.insert(0, item)
+            else:
+                lst.append(item)
         else:
-            s_rows = c.execute(
-                f"""WITH matched AS (
-                        SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source,
-                               bm25(sentences_fts) * (1.0 + {search_index.TIME_DECAY_BOOST} / (
-                                   1.0 + coalesce(max(0.0, (? - julianday(s.start)) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
-                               )) AS score,
-                               (SELECT k.id FROM conversations k
-                                WHERE k.start <= s.start AND k.end >= s.start
-                                  AND (k.device IS NULL OR k.device = s.source)
-                                ORDER BY k.start DESC LIMIT 1) AS conv_id
-                        FROM sentences_fts
-                        JOIN sentences s ON s.rowid = sentences_fts.rowid
-                        WHERE sentences_fts MATCH ?{sent_push_sql}
-                    ),
-                    filtered AS (
-                        SELECT m.*, c.start AS c_start,
-                               ROW_NUMBER() OVER (PARTITION BY m.conv_id ORDER BY m.score ASC, m.start ASC) AS rn
-                        FROM matched m
-                        JOIN conversations c ON c.id = m.conv_id
-                        LEFT JOIN summaries sm ON sm.conversation = c.id
-                        {conv_where_sql}
-                    ),
-                    ranked_convs AS (
-                        SELECT conv_id, score AS best_score, c_start
-                        FROM filtered
-                        WHERE rn = 1
-                        ORDER BY best_score ASC, c_start DESC
-                        LIMIT ?
-                    )
-                    SELECT f.*
-                    FROM filtered f
-                    JOIN ranked_convs rc ON rc.conv_id = f.conv_id
-                    WHERE f.rn <= 2
-                    ORDER BY f.score ASC, f.start ASC""",
-                (now_jd, fts_expr, *sent_push_args, *conv_args, conv_cap),
-            ).fetchall()
+            if item < lst[0]:
+                lst[1] = lst[0]
+                lst[0] = item
+            elif item < lst[1]:
+                lst[1] = item
 
-        sent_by_conv = {}
-        for r in s_rows:
-            sent_by_conv.setdefault(r["conv_id"], []).append(dict(r))
-
-        l1_by_conv = _query_l1(conv_cap)
-        conv_rows: dict[str, tuple[sqlite3.Row, dict | None]] = {
-            cid: (r, summ) for cid, (r, summ, _) in l1_by_conv.items()
-        }
-        l2_only_ids = [cid for cid in sent_by_conv if cid not in conv_rows]
-        for i in range(0, len(l2_only_ids), 500):
-            chunk = l2_only_ids[i : i + 500]
-            placeholders = ",".join("?" * len(chunk))
+    def _hydrate(winner_ids: list[str], hit_rids_by_conv: dict[str, list[int]], is_fuzzy: bool) -> list[dict]:
+        if not winner_ids:
+            return []
+        conv_map: dict[str, sqlite3.Row] = {}
+        for i in range(0, len(winner_ids), 500):
+            chunk = winner_ids[i : i + 500]
+            ph = ",".join("?" * len(chunk))
             for r in c.execute(
                 f"SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
-                f" WHERE c.id IN ({placeholders})",
+                f" WHERE c.id IN ({ph})",
                 chunk,
             ).fetchall():
-                conv_rows[r["id"]] = (r, None)
-
-        merged = []
-        for cid, (r, summ) in conv_rows.items():
-            s_hits = sent_by_conv.get(cid, [])
-            if sort_mode != "time":
-                s_hits.sort(key=lambda h: (h["score"], h["start"]))
-            s_score = s_hits[0]["score"] if s_hits else None
-            l1_score = l1_by_conv[cid][2] if cid in l1_by_conv else None
-            if s_score is not None and l1_score is not None:
-                score = min(s_score, l1_score) + 0.15 * max(s_score, l1_score)
-            else:
-                score = s_score if s_score is not None else (l1_score if l1_score is not None else 0.0)
-            merged.append((score, r["start"], cid, r, summ, s_hits))
-
-        if sort_mode == "time":
-            merged.sort(key=lambda x: x[1], reverse=True)
-        else:
-            merged.sort(key=lambda x: x[1], reverse=True)
-            merged.sort(key=lambda x: x[0])
-
-        if limit > 0:
-            merged = merged[:limit]
+                conv_map[r["id"]] = r
+        needed_rids: list[int] = []
+        for cid in winner_ids:
+            needed_rids.extend(hit_rids_by_conv.get(cid, ())[:2])
+        sent_map: dict[int, dict] = {}
+        if needed_rids:
+            unique_rids = list(dict.fromkeys(needed_rids))
+            for i in range(0, len(unique_rids), 500):
+                chunk = unique_rids[i : i + 500]
+                ph = ",".join("?" * len(chunk))
+                for r in c.execute(
+                    f"SELECT rowid, id, start, end, speaker, text FROM sentences WHERE rowid IN ({ph})",
+                    chunk,
+                ).fetchall():
+                    sent_map[r["rowid"]] = dict(r)
         out = []
-        for _, _, cid, r, summ, s_hits in merged:
-            if summ is None and r["body"]:
-                summ = json.loads(r["body"])
-            top_hits = [_format_hit(h, cq, is_fuzzy) for h in s_hits[:2]]
+        for cid in winner_ids:
+            r = conv_map.get(cid)
+            if r is None:
+                continue
+            summ = json.loads(r["body"]) if r["body"] else None
+            top_hits = [
+                _format_hit(sent_map[rid], cq, is_fuzzy)
+                for rid in hit_rids_by_conv.get(cid, ())[:2]
+                if rid in sent_map
+            ]
             entry = {**_conversation(r), "summary": summ, "hits": top_hits}
             if is_fuzzy:
                 entry["fuzzy"] = True
             out.append(entry)
         return out
+
+    def _text_ok(txt: str | None) -> bool:
+        if not needles_lower:
+            return True
+        if not isinstance(txt, str):
+            return False
+        tl = txt.lower()
+        return all(nl in tl for nl in needles_lower)
+
+    def _run_fts(fts_expr: str, is_fuzzy: bool) -> list[dict]:
+        l1_scores = _query_l1(fts_expr)
+
+        # ---- Path 1: sort="time" (newest conversation first, exact pagination) ----
+        if sort_mode == "time":
+            rids = {
+                r[0]
+                for r in cur.execute(
+                    "WITH f AS (SELECT rowid FROM sentences_fts WHERE sentences_fts MATCH ?) SELECT rowid FROM f",
+                    (fts_expr,),
+                ).fetchall()
+            }
+            hit_rids_by_conv: dict[str, list[int]] = {}
+            if not rids and not l1_scores:
+                return []
+
+            if not has_conv_filters and len(rids) <= 64 and limit > 0:
+                # Low-frequency unfiltered time query: avoid loading all conversations
+                if rids:
+                    rid_list = sorted(rids)
+                    sent_push_sql, sent_push_args = _sent_push(None)
+                    ph = ",".join("?" * len(rid_list))
+                    by_conv_timed: dict[str, list[tuple[str, int]]] = {}
+                    for rid, st, src in cur.execute(
+                        f"SELECT s.rowid, s.start, s.source FROM sentences s"
+                        f" WHERE s.rowid IN ({ph}){sent_push_sql}",
+                        (*rid_list, *sent_push_args),
+                    ).fetchall():
+                        res = _resolve_one_conv(src, st)
+                        if res is not None:
+                            by_conv_timed.setdefault(res[0], []).append((st, rid))
+                    for cid, items in by_conv_timed.items():
+                        items.sort()
+                        hit_rids_by_conv[cid] = [rid for _, rid in items[:2]]
+                all_cids = set(hit_rids_by_conv) | set(l1_scores)
+                winner_ids = sorted(all_cids, key=lambda cid: _conv_start_cache[cid], reverse=True)[:limit]
+                return _hydrate(winner_ids, hit_rids_by_conv, is_fuzzy)
+
+            valid_convs = _get_valid_convs(ordered=True)
+            if not valid_convs:
+                return []
+            if not rids:
+                winner_ids = [cid for cid, _, _, _ in valid_convs if cid in l1_scores]
+                if limit > 0:
+                    winner_ids = winner_ids[:limit]
+                return _hydrate(winner_ids, hit_rids_by_conv, is_fuzzy)
+
+            sent_push_sql, sent_push_args = _sent_push(valid_convs)
+            if len(rids) <= 2000 or limit <= 0:
+                # Sparse FTS match set or unlimited: fetch matching sentences once and map via O(log C) bisect
+                rid_list = sorted(rids)
+                by_conv_timed: dict[str, list[tuple[str, int]]] = {}
+                for i in range(0, len(rid_list), 500):
+                    chunk = rid_list[i : i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for rid, st, src in cur.execute(
+                        f"SELECT s.rowid, s.start, s.source FROM sentences s"
+                        f" WHERE s.rowid IN ({ph}){sent_push_sql}",
+                        (*chunk, *sent_push_args),
+                    ).fetchall():
+                        cid = _resolve_conv(_conv_idx_cache, src, st)
+                        if cid is not None:
+                            by_conv_timed.setdefault(cid, []).append((st, rid))
+                for cid, items in by_conv_timed.items():
+                    items.sort()
+                    hit_rids_by_conv[cid] = [rid for _, rid in items[:2]]
+                winner_ids = [
+                    cid for cid, _, _, _ in valid_convs if (cid in hit_rids_by_conv or cid in l1_scores)
+                ]
+                if limit > 0:
+                    winner_ids = winner_ids[:limit]
+                return _hydrate(winner_ids, hit_rids_by_conv, is_fuzzy)
+
+            # Dense FTS match set with bounded limit: walk filtered conversations newest-first
+            # using covering index sentences_source_start and stop as soon as `limit` convs match.
+            winner_ids = []
+            for cid, c_start, c_end, c_dev in valid_convs:
+                if c_dev is not None:
+                    s_rids = cur.execute(
+                        "SELECT rowid FROM sentences WHERE source = ? AND start >= ? AND start <= ? ORDER BY start ASC",
+                        (c_dev, c_start, c_end),
+                    ).fetchall()
+                else:
+                    s_rids = cur.execute(
+                        "SELECT rowid FROM sentences WHERE start >= ? AND start <= ? ORDER BY start ASC",
+                        (c_start, c_end),
+                    ).fetchall()
+                hits_here: list[int] = []
+                for (rid,) in s_rids:
+                    if rid not in rids:
+                        continue
+                    if needles_lower:
+                        tr = cur.execute("SELECT text FROM sentences WHERE rowid = ?", (rid,)).fetchone()
+                        if not tr or not _text_ok(tr[0]):
+                            continue
+                    hits_here.append(rid)
+                    if len(hits_here) >= 2:
+                        break
+                if hits_here:
+                    hit_rids_by_conv[cid] = hits_here
+                    winner_ids.append(cid)
+                elif cid in l1_scores:
+                    winner_ids.append(cid)
+                if len(winner_ids) >= limit:
+                    break
+            return _hydrate(winner_ids, hit_rids_by_conv, is_fuzzy)
+
+        # ---- Path 2: sort="relevance" (BM25 * time decay, exact ranking without rank-301 misses) ----
+        def _scan_full_relevance(
+            valid_convs: list[tuple[str, str, str, str | None]],
+        ) -> dict[str, list[tuple[float, str, int]]]:
+            sent_push_sql, sent_push_args = _sent_push(valid_convs, use_meta_jd=True)
+            best_all: dict[str, list[tuple[float, str, int]]] = {}
+            by_dev, null_entry = _conv_idx_cache
+            dev_get = by_dev.get
+            bisect_right = bisect.bisect_right
+            cur.execute(
+                f"""WITH scored AS (
+                        SELECT s.rowid, s.start, s.source,
+                               bm25(sentences_fts) * (1.0 + {search_index.TIME_DECAY_BOOST} / (
+                                   1.0 + coalesce(max(0.0, (? - m.jd) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
+                               )) AS score
+                        FROM sentences_fts
+                        JOIN sentences_fts_meta m ON m.rowid = sentences_fts.rowid
+                        JOIN sentences s ON s.rowid = sentences_fts.rowid
+                        WHERE sentences_fts MATCH ?{sent_push_sql}
+                    )
+                    SELECT rowid, start, source, score FROM scored""",
+                (now_jd, fts_expr, *sent_push_args),
+            )
+            has_null = null_entry is not None
+            n_starts = n_ends = n_cids = n_max_ends = None
+            if has_null:
+                n_starts, n_ends, n_cids, n_max_ends = null_entry
+            for rid, st, src, sc in cur:
+                cid = None
+                cid_start = ""
+                e = dev_get(src) if src is not None else None
+                if e is not None:
+                    starts, ends, cids, max_ends = e
+                    idx = bisect_right(starts, st) - 1
+                    while idx >= 0 and max_ends[idx] >= st:
+                        if st <= ends[idx]:
+                            cid = cids[idx]
+                            cid_start = starts[idx]
+                            break
+                        idx -= 1
+                if has_null:
+                    idx = bisect_right(n_starts, st) - 1
+                    while idx >= 0 and n_max_ends[idx] >= st:
+                        if st <= n_ends[idx]:
+                            if cid is None or n_starts[idx] > cid_start:
+                                cid = n_cids[idx]
+                            break
+                        idx -= 1
+                if cid is None:
+                    continue
+                item = (sc, st, rid)
+                lst = best_all.get(cid)
+                if lst is None:
+                    best_all[cid] = [item]
+                elif len(lst) == 1:
+                    if item < lst[0]:
+                        lst.insert(0, item)
+                    else:
+                        lst.append(item)
+                else:
+                    if item < lst[0]:
+                        lst[1] = lst[0]
+                        lst[0] = item
+                    elif item < lst[1]:
+                        lst[1] = item
+            return best_all
+
+        best_l2: dict[str, list[tuple[float, str, int]]] = {}
+        if limit <= 0:
+            valid_convs = _get_valid_convs()
+            if not valid_convs:
+                return []
+            best_l2 = _scan_full_relevance(valid_convs)
+        else:
+            valid_convs: list[tuple[str, str, str, str | None]] | None = None
+            use_ultra_selective = False
+            cand_k = max(search_index.CANDIDATE_LIMIT, limit * 10)
+            if has_conv_filters:
+                valid_convs = _get_valid_convs()
+                if not valid_convs:
+                    return []
+                if who or tag:
+                    if len(valid_convs) <= 250:
+                        use_ultra_selective = True
+                    else:
+                        total_convs = cur.execute("SELECT count(*) FROM conversations").fetchone()[0] or 1
+                        selectivity = len(valid_convs) / total_convs
+                        cand_k = min(2500, max(cand_k, int(cand_k / max(selectivity, 0.12))))
+
+            if use_ultra_selective and valid_convs is not None:
+                # Ultra-selective who/tag filter (<=100 convs): single-pass FTS bm25 map + targeted scan
+                sent_push_sql, sent_push_args = _sent_push(valid_convs)
+                bm_map = dict(
+                    cur.execute(
+                        "WITH f AS (SELECT rowid, bm25(sentences_fts) AS bm FROM sentences_fts WHERE sentences_fts MATCH ?)"
+                        " SELECT rowid, bm FROM f",
+                        (fts_expr,),
+                    ).fetchall()
+                )
+                if bm_map:
+                    if len(bm_map) <= 2000:
+                        rid_list = sorted(bm_map)
+                        for i in range(0, len(rid_list), 500):
+                            chunk = rid_list[i : i + 500]
+                            ph = ",".join("?" * len(chunk))
+                            for rid, st, src in cur.execute(
+                                f"SELECT s.rowid, s.start, s.source FROM sentences s"
+                                f" WHERE s.rowid IN ({ph}){sent_push_sql}",
+                                (*chunk, *sent_push_args),
+                            ).fetchall():
+                                cid = _resolve_conv(_conv_idx_cache, src, st)
+                                if cid is not None:
+                                    sc = float(bm_map[rid]) * _decay_factor(st, now_jd)
+                                    _push_top2(best_l2, cid, (sc, st, rid))
+                    else:
+                        for cid, c_start, c_end, c_dev in valid_convs:
+                            if c_dev is not None:
+                                s_rows = cur.execute(
+                                    "SELECT rowid, start FROM sentences WHERE source = ? AND start >= ? AND start <= ?",
+                                    (c_dev, c_start, c_end),
+                                ).fetchall()
+                            else:
+                                s_rows = cur.execute(
+                                    "SELECT rowid, start FROM sentences WHERE start >= ? AND start <= ?",
+                                    (c_start, c_end),
+                                ).fetchall()
+                            for rid, st in s_rows:
+                                bm = bm_map.get(rid)
+                                if bm is None:
+                                    continue
+                                if needles_lower:
+                                    tr = cur.execute("SELECT text FROM sentences WHERE rowid = ?", (rid,)).fetchone()
+                                    if not tr or not _text_ok(tr[0]):
+                                        continue
+                                sc = float(bm) * _decay_factor(st, now_jd)
+                                _push_top2(best_l2, cid, (sc, st, rid))
+            elif len(l1_scores) > limit * 3:
+                # Heavy L1 match set (>3x limit summaries): single-pass L2 scan avoids paying Top-K + L1-threat fallback
+                if valid_convs is None:
+                    valid_convs = _get_valid_convs()
+                best_l2 = _scan_full_relevance(valid_convs)
+            else:
+                # Exact decayed-score Top-K in SQLite C (eliminates the raw-BM25 x1.35 slack).
+                # When there are no sentence-level filters, score via compact sentences_fts_meta first
+                # and join the wide sentences table only for the top `cand_k` rows.
+                # Certified exact when exhausted OR cutoff strictly beats last_score and no unseen
+                # L1+L2 candidate can overtake cutoff; otherwise falls back to single-pass full scan.
+                sent_push_sql, sent_push_args = _sent_push(valid_convs, use_meta_jd=True)
+                if not sent_push_sql:
+                    rows = cur.execute(
+                        f"""WITH top AS MATERIALIZED (
+                                SELECT f.rowid AS rid,
+                                       bm25(sentences_fts) * (1.0 + {search_index.TIME_DECAY_BOOST} / (
+                                           1.0 + coalesce(max(0.0, (? - m.jd) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
+                                       )) AS score,
+                                       m.jd AS jd
+                                FROM sentences_fts f
+                                JOIN sentences_fts_meta m ON m.rowid = f.rowid
+                                WHERE sentences_fts MATCH ?
+                                ORDER BY score ASC, jd DESC, f.rowid DESC
+                                LIMIT ?
+                            )
+                            SELECT s.rowid, s.start, s.source, top.score
+                            FROM top
+                            JOIN sentences s ON s.rowid = top.rid
+                            ORDER BY top.score ASC, s.start DESC""",
+                        (now_jd, fts_expr, cand_k),
+                    ).fetchall()
+                else:
+                    rows = cur.execute(
+                        f"""WITH scored AS (
+                                SELECT s.rowid, s.start, s.source,
+                                       bm25(sentences_fts) * (1.0 + {search_index.TIME_DECAY_BOOST} / (
+                                           1.0 + coalesce(max(0.0, (? - m.jd) / {search_index.TIME_DECAY_HALF_DAYS}), 0.0)
+                                       )) AS score
+                                FROM sentences_fts
+                                JOIN sentences_fts_meta m ON m.rowid = sentences_fts.rowid
+                                JOIN sentences s ON s.rowid = sentences_fts.rowid
+                                WHERE sentences_fts MATCH ?{sent_push_sql}
+                                ORDER BY score ASC, s.start DESC
+                                LIMIT ?
+                            )
+                            SELECT rowid, start, source, score FROM scored""",
+                        (now_jd, fts_expr, *sent_push_args, cand_k),
+                    ).fetchall()
+                if not rows and not l1_scores:
+                    return []
+                if rows:
+                    if valid_convs is None and len(rows) <= 64:
+                        # Low-frequency unfiltered query: resolve conv_id directly via conversations_start
+                        for rid, st, src, sc in rows:
+                            res = _resolve_one_conv(src, st)
+                            if res is not None:
+                                _push_top2(best_l2, res[0], (float(sc), st, rid))
+                    else:
+                        if valid_convs is None:
+                            valid_convs = _get_valid_convs()
+                        for rid, st, src, sc in rows:
+                            cid = _resolve_conv(_conv_idx_cache, src, st)
+                            if cid is not None:
+                                _push_top2(best_l2, cid, (float(sc), st, rid))
+
+                if len(rows) >= cand_k:
+                    last_score = float(rows[-1][3])
+                    all_cids_cand = set(best_l2) | set(l1_scores)
+                    certified = False
+                    if len(all_cids_cand) >= limit:
+                        prelim = [
+                            (
+                                _combine(
+                                    best_l2[cid][0][0] if cid in best_l2 else None,
+                                    l1_scores.get(cid),
+                                ),
+                                _conv_start_cache[cid],
+                                cid,
+                            )
+                            for cid in all_cids_cand
+                        ]
+                        prelim.sort(key=lambda x: x[1], reverse=True)
+                        prelim.sort(key=lambda x: x[0])
+                        cutoff = prelim[limit - 1][0]
+                        top_set = {cid for _, _, cid in prelim[:limit]}
+                        # 1) No unseen L2-only conv can beat or tie cutoff (their best score >= last_score)
+                        # 2) No unseen L1-only conv outside top_set can enter top_set via L2 bonus
+                        if cutoff < last_score and not any(
+                            _combine(last_score, l1_sc) < cutoff
+                            for cid, l1_sc in l1_scores.items()
+                            if cid not in best_l2 and cid not in top_set
+                        ):
+                            certified = True
+                    if not certified:
+                        if valid_convs is None:
+                            valid_convs = _get_valid_convs()
+                        best_l2 = _scan_full_relevance(valid_convs)
+
+        all_cids = set(best_l2) | set(l1_scores)
+        if not all_cids:
+            return []
+        ranked = [
+            (
+                _combine(best_l2[cid][0][0] if cid in best_l2 else None, l1_scores.get(cid)),
+                _conv_start_cache[cid],
+                cid,
+            )
+            for cid in all_cids
+        ]
+        ranked.sort(key=lambda x: x[1], reverse=True)
+        ranked.sort(key=lambda x: x[0])
+        if limit > 0:
+            ranked = ranked[:limit]
+        winner_ids = [cid for _, _, cid in ranked]
+        hit_rids_by_conv = {
+            cid: [rid for _, _, rid in best_l2[cid][:2]]
+            for cid in winner_ids
+            if cid in best_l2
+        }
+        return _hydrate(winner_ids, hit_rids_by_conv, is_fuzzy)
 
     results = _run_fts(cq.fts_strict, False)
     if not results and fuzzy and cq.fts_relaxed:

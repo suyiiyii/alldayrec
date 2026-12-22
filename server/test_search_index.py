@@ -586,11 +586,12 @@ def test_ask_and_mcp_search_time_order_and_before_pagination(tmp_path):
     md2 = mcp_server.search(q="声纹", before="2026-12-02T10:00", limit=2)
     assert "c_old" in md2
 
-    # Tool descriptions no longer claim "不分词" and explain English whole-word/prefix matching
+    # Tool descriptions no longer claim "不分词" and explain bigram/single-char + English whole-word/prefix matching
     ask_desc = next(s["function"]["description"] for s in ask.SPECS if s["function"]["name"] == "search")
     mcp_desc = mcp_server.TOOLS["search"][1]
     for desc in (ask_desc, mcp_desc):
         assert "不分词" not in desc
+        assert "二元组" in desc and "单字走原文包含" in desc
         assert "前缀" in desc and "词中间的子串" in desc
 
 
@@ -715,3 +716,207 @@ def test_resumable_backfill_fallback_and_cli(tmp_path):
     assert search_index.main(["backfill", "--db", str(db_path), "--force", "--batch-size", "3"]) == 0
     assert search_index.is_ready(db.conn()) is True
     assert [x["id"] for x in db.search(q="蓝牙重连")] == ["c1"]
+
+
+def test_relevance_rank_301_new_conv_overtakes_tied_old_convs_l2(tmp_path):
+    """A new conversation tied in raw BM25 at rank #301 must rank #1 after time decay (both db.search and search_sentences)."""
+    db.open_db(tmp_path / "rank301_l2.db")
+    old_base = dt.datetime.now().replace(microsecond=0) - dt.timedelta(days=180)
+    new_t = dt.datetime.now().replace(microsecond=0) - dt.timedelta(minutes=5)
+    with db.tx() as c:
+        # 1) Dense old conversation with 270 identical sentences
+        db.insert_conversation(c, {
+            "id": "c_dense_old", "start": old_base.isoformat(),
+            "end": (old_base + dt.timedelta(seconds=300)).isoformat(),
+            "participants": ["Alice"], "sentences": 270, "speech_s": 270.0, "device": "mic",
+        })
+        db.insert_sentences(c, [
+            {
+                "id": f"do-{j}", "start": (old_base + dt.timedelta(seconds=j)).isoformat(),
+                "end": (old_base + dt.timedelta(seconds=j)).isoformat(),
+                "speaker": "Alice", "text": "声纹测试", "source": "mic",
+            }
+            for j in range(270)
+        ])
+        # 2) 30 older distinct conversations with identical text (total 300 old matching sentences)
+        for ci in range(30):
+            t0 = old_base + dt.timedelta(hours=ci + 1)
+            db.insert_conversation(c, {
+                "id": f"c_old_{ci:02d}", "start": t0.isoformat(),
+                "end": (t0 + dt.timedelta(minutes=1)).isoformat(),
+                "participants": ["Alice"], "sentences": 1, "speech_s": 10.0, "device": "mic",
+            })
+            db.insert_sentences(c, [{
+                "id": f"old-{ci}", "start": t0.isoformat(), "end": t0.isoformat(),
+                "speaker": "Alice", "text": "声纹测试", "source": "mic",
+            }])
+        # 3) Brand-new conversation tied on raw BM25 (301st sentence in insertion order)
+        db.insert_conversation(c, {
+            "id": "c_new", "start": new_t.isoformat(),
+            "end": (new_t + dt.timedelta(minutes=1)).isoformat(),
+            "participants": ["我"], "sentences": 1, "speech_s": 10.0, "device": "mic",
+        })
+        db.insert_sentences(c, [{
+            "id": "new-0", "start": new_t.isoformat(), "end": new_t.isoformat(),
+            "speaker": "我", "text": "声纹测试", "source": "mic",
+        }])
+
+    got = db.search(q="声纹测试", limit=30)
+    assert len(got) == 30
+    assert got[0]["id"] == "c_new", f"expected c_new at rank #1, got {got[0]['id']}"
+
+    sgot = db.search_sentences(q="声纹测试", limit=30)
+    assert len(sgot) == 30
+    assert sgot[0]["conv_id"] == "c_new" and sgot[0]["id"] == "new-0"
+
+
+def test_relevance_rank_301_new_summary_overtakes_tied_old_summaries_l1(tmp_path):
+    """A new L1 summary tied in raw BM25 at rank #301 must rank #1 after time decay."""
+    db.open_db(tmp_path / "rank301_l1.db")
+    old_base = dt.datetime.now().replace(microsecond=0) - dt.timedelta(days=180)
+    new_t = dt.datetime.now().replace(microsecond=0) - dt.timedelta(minutes=5)
+    with db.tx() as c:
+        for ci in range(300):
+            t0 = old_base + dt.timedelta(minutes=ci * 10)
+            cid = f"s_old_{ci:03d}"
+            db.insert_conversation(c, {
+                "id": cid, "start": t0.isoformat(), "end": (t0 + dt.timedelta(minutes=2)).isoformat(),
+                "participants": ["Alice"], "sentences": 1, "speech_s": 10.0, "device": "mic",
+            })
+            db.put_summary({"conversation": cid, "status": "done", "title": "声纹测试", "summary": "旧摘要"}, c)
+        db.insert_conversation(c, {
+            "id": "snew", "start": new_t.isoformat(), "end": (new_t + dt.timedelta(minutes=2)).isoformat(),
+            "participants": ["我"], "sentences": 1, "speech_s": 10.0, "device": "mic",
+        })
+        db.put_summary({"conversation": "snew", "status": "done", "title": "声纹测试", "summary": "新摘要"}, c)
+
+    got = db.search(q="声纹测试", limit=30)
+    assert len(got) == 30
+    assert got[0]["id"] == "snew", f"expected snew at rank #1, got {got[0]['id']}"
+
+
+def test_relevance_mega_dense_conv_exceeding_cand_k_still_returns_limit(tmp_path):
+    """When one newest conversation has >CANDIDATE_LIMIT hits, fallback still fills all `limit` distinct conversations."""
+    db.open_db(tmp_path / "megadense.db")
+    old_base = dt.datetime.now().replace(microsecond=0) - dt.timedelta(days=90)
+    new_t = dt.datetime.now().replace(microsecond=0) - dt.timedelta(minutes=10)
+    with db.tx() as c:
+        for ci in range(35):
+            t0 = old_base + dt.timedelta(hours=ci)
+            cid = f"c_old_{ci:02d}"
+            db.insert_conversation(c, {
+                "id": cid, "start": t0.isoformat(), "end": (t0 + dt.timedelta(minutes=2)).isoformat(),
+                "participants": ["Alice"], "sentences": 1, "speech_s": 10.0, "device": "mic",
+            })
+            db.insert_sentences(c, [{
+                "id": f"o-{ci}", "start": t0.isoformat(), "end": t0.isoformat(),
+                "speaker": "Alice", "text": "声纹测试", "source": "mic",
+            }])
+        db.insert_conversation(c, {
+            "id": "c_mega", "start": new_t.isoformat(), "end": (new_t + dt.timedelta(seconds=400)).isoformat(),
+            "participants": ["我"], "sentences": 350, "speech_s": 350.0, "device": "mic",
+        })
+        db.insert_sentences(c, [
+            {
+                "id": f"m-{j}", "start": (new_t + dt.timedelta(seconds=j)).isoformat(),
+                "end": (new_t + dt.timedelta(seconds=j)).isoformat(),
+                "speaker": "我", "text": "声纹测试", "source": "mic",
+            }
+            for j in range(350)
+        ])
+
+    got = db.search(q="声纹测试", limit=30)
+    assert len(got) == 30
+    assert got[0]["id"] == "c_mega"
+    assert len({x["id"] for x in got}) == 30
+
+
+def test_mixed_single_char_cjk_l1_summary_filters_before_limit(tmp_path):
+    """Mixed multi-char + single-char CJK query must push summary_contains into SQL before LIMIT."""
+    db.open_db(tmp_path / "l1_mixed_cjk.db")
+    base = dt.datetime(2026, 12, 1, 10, 0, 0)
+    with db.tx() as c:
+        # 1 older target conversation matching both "声纹" and single-char "好"
+        db.insert_conversation(c, {
+            "id": "c_target", "start": base.isoformat(), "end": (base + dt.timedelta(minutes=5)).isoformat(),
+            "participants": ["我"], "sentences": 1, "speech_s": 10.0, "device": "mic",
+        })
+        db.put_summary({"conversation": "c_target", "status": "done", "title": "声纹 好", "summary": "目标摘要"}, c)
+        # 40 newer conversations matching only "声纹" (not "好")
+        for ci in range(40):
+            t0 = base + dt.timedelta(hours=ci + 1)
+            cid = f"c_noise_{ci:02d}"
+            db.insert_conversation(c, {
+                "id": cid, "start": t0.isoformat(), "end": (t0 + dt.timedelta(minutes=5)).isoformat(),
+                "participants": ["我"], "sentences": 1, "speech_s": 10.0, "device": "mic",
+            })
+            db.put_summary({"conversation": cid, "status": "done", "title": "声纹 无关", "summary": "干扰摘要"}, c)
+
+    got_time = db.search(q="声纹 好", sort="time", limit=30)
+    assert [x["id"] for x in got_time] == ["c_target"]
+    got_rel = db.search(q="声纹 好", sort="relevance", limit=30)
+    assert [x["id"] for x in got_rel] == ["c_target"]
+
+
+def test_drop_fts_table_unrecognized_option_fallback(tmp_path):
+    """_drop_fts_table recovers cleanly via writable_schema header removal + shadow drops when DROP TABLE raises unrecognized option."""
+    db.open_db(tmp_path / "drop_fallback.db")
+    _add_conv("c1", "2026-12-01T10:00:00", "2026-12-01T10:05:00", [
+        ("2026-12-01T10:01:00", "我", "声纹降级清理测试"),
+    ], summary={"title": "声纹标题"})
+    real_c = db.conn()
+
+    class _LegacyDropConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def in_transaction(self):
+            return self._inner.in_transaction
+
+        def commit(self):
+            return self._inner.commit()
+
+        def execute(self, sql, params=()):
+            if sql.strip() == "DROP TABLE IF EXISTS sentences_fts":
+                raise sqlite3.OperationalError('unrecognized option: "contentless_delete"')
+            return self._inner.execute(sql, params)
+
+    search_index._drop_fts_table(_LegacyDropConn(real_c), "sentences_fts")
+    # Virtual table and all shadow tables must be gone, with zero leaked B-tree pages
+    remaining = real_c.execute(
+        "SELECT name FROM sqlite_master WHERE name LIKE 'sentences_fts%' AND name != 'sentences_fts_meta'"
+    ).fetchall()
+    assert remaining == []
+    assert [tuple(r) for r in real_c.execute("PRAGMA integrity_check").fetchall()] == [("ok",)]
+
+    # Rebuild in content-storing mode and verify normal operation
+    search_index._create_fts_tables(real_c, search_index.MODE_CONTENT)
+    real_c.execute("DELETE FROM kv WHERE key IN ('fts_version', 'fts_backfill_rowid')")
+    search_index.backfill_all()
+    assert [x["id"] for x in db.search("声纹降级")] == ["c1"]
+    assert [tuple(r) for r in real_c.execute("PRAGMA integrity_check").fetchall()] == [("ok",)]
+
+
+def test_limit_non_positive_returns_all_matches_linearly(tmp_path):
+    """limit <= 0 returns all matching rows/conversations for both relevance and time sorts."""
+    db.open_db(tmp_path / "unlim.db")
+    base = dt.datetime(2026, 12, 1, 10, 0, 0)
+    with db.tx() as c:
+        for ci in range(35):
+            t0 = base + dt.timedelta(hours=ci)
+            cid = f"c_{ci:02d}"
+            db.insert_conversation(c, {
+                "id": cid, "start": t0.isoformat(), "end": (t0 + dt.timedelta(minutes=5)).isoformat(),
+                "participants": ["我"], "sentences": 1, "speech_s": 10.0, "device": "mic",
+            })
+            db.insert_sentences(c, [{
+                "id": f"s-{ci}", "start": t0.isoformat(), "end": t0.isoformat(),
+                "speaker": "我", "text": "无限分页测试", "source": "mic",
+            }])
+
+    for lim in (0, -1):
+        assert len(db.search("无限分页", limit=lim, sort="relevance")) == 35
+        assert len(db.search("无限分页", limit=lim, sort="time")) == 35
+        assert len(db.search_sentences("无限分页", limit=lim, sort="relevance")) == 35
+        assert len(db.search_sentences("无限分页", limit=lim, sort="time")) == 35

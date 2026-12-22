@@ -131,8 +131,10 @@ async def search(response: Response, q: str = "", tag: str = "", who: str = "", 
                  sound: str = "", sort: str = "", exact: int = 0):
     """db.search; `before` is the start of the last one already shown. When q is non-empty, sort defaults to
     `relevance` (or `time`), and each conversation includes Top-2 `hits`. sound (music, vehicle, quiet): only those
-    with that sound tag (sound_events.search; the tenant's sound off: ignored). Looking at only so many conversations
-    per call, it may stop before `limit`: then the header X-Searched-To is where it stopped, the `before` to go on with."""
+    with that sound tag (sound_events.search; the tenant's sound off: ignored). When `sound` is set, `sort` is
+    ignored and conversations are always scanned newest-first so `X-Searched-To` pagination stays exact. Looking at
+    only so many conversations per call, it may stop before `limit`: then the header X-Searched-To is where it
+    stopped, the `before` to go on with."""
     if sort not in ("", "relevance", "time"):
         raise HTTPException(400, "sort is relevance or time")
     if sound and sound_events.model():

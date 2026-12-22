@@ -11,6 +11,7 @@ Synchronization happens explicitly inside db.tx() transactions — no SQLite tri
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import logging
 import re
@@ -67,12 +68,55 @@ def _existing_fts_mode(c: sqlite3.Connection) -> str | None:
     return MODE_CONTENT
 
 
+_FTS_SHADOW_SUFFIXES = ("_data", "_idx", "_docsize", "_config", "_content")
+
+
+def _drop_fts_table(c: sqlite3.Connection, name: str) -> None:
+    """Drop an FTS5 virtual table, surviving SQLite < 3.43 opening a contentless_delete=1 table.
+
+    SQLite < 3.43 rejects `DROP TABLE` on a virtual table whose DDL contains `contentless_delete=1`
+    with OperationalError('unrecognized option: "contentless_delete"'). In that case, remove only
+    the virtual table's rootpage=0 header from sqlite_master via PRAGMA writable_schema (then
+    RESET to reload schema) and drop the ordinary shadow tables with standard DROP TABLE so no
+    B-tree pages are leaked (PRAGMA integrity_check remains 'ok').
+    """
+    try:
+        c.execute(f"DROP TABLE IF EXISTS {name}")
+        return
+    except sqlite3.OperationalError as e:
+        if "unrecognized option" not in str(e).lower():
+            raise
+    if c.in_transaction:
+        c.commit()
+    c.execute("PRAGMA writable_schema = ON")
+    try:
+        c.execute("DELETE FROM sqlite_master WHERE type = 'table' AND name = ?", (name,))
+    finally:
+        c.execute("PRAGMA writable_schema = RESET")
+    for suffix in _FTS_SHADOW_SUFFIXES:
+        c.execute(f"DROP TABLE IF EXISTS {name}{suffix}")
+
+
+def iso_to_jd(iso_str: str | None) -> float | None:
+    """Convert an ISO-8601 timestamp string to Julian day matching SQLite's julianday()."""
+    if not iso_str:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(iso_str)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp() / 86400.0 + 2440587.5
+
+
 def _create_fts_tables(c: sqlite3.Connection, mode: str) -> None:
     opts = "content='', contentless_delete=1, " if mode == MODE_CONTENTLESS else ""
     c.execute(
         f"CREATE VIRTUAL TABLE IF NOT EXISTS sentences_fts USING fts5("
         f"tok, {opts}tokenize='unicode61 remove_diacritics 2')"
     )
+    c.execute("CREATE TABLE IF NOT EXISTS sentences_fts_meta (rowid INTEGER PRIMARY KEY, jd REAL)")
     c.execute(
         f"CREATE VIRTUAL TABLE IF NOT EXISTS summaries_fts USING fts5("
         f"title, summary, tags, topics, todos, decisions, "
@@ -105,8 +149,9 @@ def ensure_schema(c: sqlite3.Connection) -> None:
             "fts5 downgrade detected: rebuilding contentless tables for SQLite %s",
             ".".join(str(x) for x in _sqlite_version_info()),
         )
-        c.execute("DROP TABLE IF EXISTS sentences_fts")
-        c.execute("DROP TABLE IF EXISTS summaries_fts")
+        _drop_fts_table(c, "sentences_fts")
+        _drop_fts_table(c, "summaries_fts")
+        c.execute("DROP TABLE IF EXISTS sentences_fts_meta")
         c.execute("DELETE FROM kv WHERE key IN ('fts_version', 'fts_backfill_rowid', 'fts_mode')")
         active_mode = MODE_CONTENT
     elif existing == MODE_CONTENT and want_mode == MODE_CONTENTLESS:
@@ -131,6 +176,16 @@ def ensure_schema(c: sqlite3.Connection) -> None:
         if not has_rows:
             c.execute("INSERT OR REPLACE INTO kv VALUES ('fts_backfill_rowid', '0')")
             c.execute("INSERT OR REPLACE INTO kv VALUES ('fts_version', ?)", (json.dumps(FTS_VERSION),))
+    elif is_ready(c):
+        # Populate compact rowid->jd side table once if upgrading an already-backfilled FTS5 DB
+        if (
+            c.execute("SELECT 1 FROM sentences_fts_meta LIMIT 1").fetchone() is None
+            and c.execute("SELECT 1 FROM sentences LIMIT 1").fetchone() is not None
+        ):
+            c.execute(
+                "INSERT OR IGNORE INTO sentences_fts_meta(rowid, jd)"
+                " SELECT rowid, julianday(start) FROM sentences WHERE text IS NOT NULL"
+            )
 
 
 def is_ready(c: sqlite3.Connection) -> bool:
@@ -208,18 +263,31 @@ def summary_fields(s: dict) -> tuple[str, str, str, str, str, str]:
     return tuple(tokenize(part) for part in summary_plain_parts(s))  # type: ignore[return-value]
 
 
-def index_sentences(c: sqlite3.Connection, rows: Iterable[tuple[int, str | None]]) -> None:
-    """Insert tokenized sentence rows into sentences_fts inside the caller's transaction."""
-    batch = [(rid, tok) for rid, text in rows if (tok := tokenize(text))]
-    if batch:
-        c.executemany("INSERT OR REPLACE INTO sentences_fts(rowid, tok) VALUES (?, ?)", batch)
+def index_sentences(c: sqlite3.Connection, rows: Iterable[tuple]) -> None:
+    """Insert tokenized sentence rows into sentences_fts and sentences_fts_meta inside caller's tx."""
+    fts_batch = []
+    meta_batch = []
+    for row in rows:
+        if len(row) == 3:
+            rid, text, start_iso = row
+        else:
+            rid, text = row
+            start_iso = None
+        tok = tokenize(text)
+        if tok:
+            fts_batch.append((rid, tok))
+            meta_batch.append((rid, iso_to_jd(start_iso)))
+    if fts_batch:
+        c.executemany("INSERT OR REPLACE INTO sentences_fts(rowid, tok) VALUES (?, ?)", fts_batch)
+        c.executemany("INSERT OR REPLACE INTO sentences_fts_meta(rowid, jd) VALUES (?, ?)", meta_batch)
 
 
 def delete_sentences(c: sqlite3.Connection, rowids: Iterable[int]) -> None:
-    """Delete sentence rowids from sentences_fts inside the caller's transaction."""
+    """Delete sentence rowids from sentences_fts and sentences_fts_meta inside caller's tx."""
     rids = [(rid,) for rid in rowids]
     if rids:
         c.executemany("DELETE FROM sentences_fts WHERE rowid = ?", rids)
+        c.executemany("DELETE FROM sentences_fts_meta WHERE rowid = ?", rids)
 
 
 def index_summary(c: sqlite3.Connection, rowid: int, s: dict) -> None:
@@ -633,15 +701,22 @@ def backfill_step(c: sqlite3.Connection | None = None, batch_size: int = BACKFIL
         r = t.execute("SELECT value FROM kv WHERE key = 'fts_backfill_rowid'").fetchone()
         last_rid = json.loads(r[0]) if r else 0
         rows = t.execute(
-            "SELECT rowid, text FROM sentences WHERE rowid > ? ORDER BY rowid LIMIT ?",
+            "SELECT rowid, text, julianday(start) FROM sentences WHERE rowid > ? ORDER BY rowid LIMIT ?",
             (last_rid, batch_size),
         ).fetchall()
         if rows:
             max_rid = rows[-1][0]
             # INSERT OR REPLACE is idempotent against interrupted runs or live writes without extra DELETEs
-            batch = [(r[0], tok) for r in rows if (tok := tokenize(r[1]))]
-            if batch:
-                t.executemany("INSERT OR REPLACE INTO sentences_fts(rowid, tok) VALUES (?, ?)", batch)
+            fts_batch = []
+            meta_batch = []
+            for r in rows:
+                tok = tokenize(r[1])
+                if tok:
+                    fts_batch.append((r[0], tok))
+                    meta_batch.append((r[0], r[2]))
+            if fts_batch:
+                t.executemany("INSERT OR REPLACE INTO sentences_fts(rowid, tok) VALUES (?, ?)", fts_batch)
+                t.executemany("INSERT OR REPLACE INTO sentences_fts_meta(rowid, jd) VALUES (?, ?)", meta_batch)
             t.execute("INSERT OR REPLACE INTO kv VALUES ('fts_backfill_rowid', ?)", (json.dumps(max_rid),))
         if len(rows) < batch_size:
             rebuild_summaries(t)
@@ -711,9 +786,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "backfill":
         if args.force:
+            c = db.conn()
+            _drop_fts_table(c, "sentences_fts")
+            _drop_fts_table(c, "summaries_fts")
+            c.execute("DROP TABLE IF EXISTS sentences_fts_meta")
             with db.tx() as t:
-                t.execute("DROP TABLE IF EXISTS sentences_fts")
-                t.execute("DROP TABLE IF EXISTS summaries_fts")
                 t.execute("DELETE FROM kv WHERE key IN ('fts_version', 'fts_backfill_rowid', 'fts_mode')")
                 ensure_schema(t)
         n = backfill_all(batch_size=args.batch_size)
