@@ -9,17 +9,37 @@ Known differences vs legacy store.S3:
 - Payload signing: OpenDAL's S3 backend sends ``x-amz-content-sha256: UNSIGNED-PAYLOAD`` instead of
   signing the full payload SHA-256. Integrity is preserved by storing ``x-amz-meta-sha256`` on every
   write and keeping full-download SHA-256 verification in seal.merge() and trim.source().
+- Streaming writes > 5 MiB use S3 Multipart Upload: ``opendal==0.48.0`` has no bounded-memory
+  streaming single-PUT API (``op.write`` requires the full ``bytes`` in RAM). ``write(BinaryIO)``
+  therefore streams via ``op.open(..., "wb")`` in 5 MiB parts, keeping RAM bounded (~5 MiB) while
+  still capping total size at ``store.PUT_MAX`` (5 GiB) for P1 rollback parity. Objects <= 5 MiB
+  use single PutObject; objects > 5 MiB use Multipart Upload (ETag ``"...-N"``), which requires the
+  backend to enforce ``If-None-Match`` / ``If-Match`` on ``CompleteMultipartUpload`` (verified on
+  MinIO). ``opendal.file.File`` does not expose ``abort()`` and dropping a failed writer leaves an
+  incomplete multipart upload on the store (never committing a partial object); configure a bucket
+  lifecycle rule (``AbortIncompleteMultipartUpload``) to clean up orphaned parts.
 - ETag retrieval: OpenDAL 0.48 ``write()`` / ``open(..., "wb")`` returns ``None``, so ``write()``
   follows up with a ``stat()`` inside the same ``timed("write")`` block to return the ETag.
   Conditional write safety is unaffected: the write itself is guarded by ``If-None-Match`` /
   ``If-Match``, and callers (seal.py / trim.py) verify ``(size, x-amz-meta-sha256, etag)`` via
   ``seal.matches()`` before committing to SQLite.
+- Pooled connection resets & conditional-write retry: unlike legacy ``store.S3`` (which sends
+  ``Connection: close`` on every PUT to avoid MinIO's unannounced post-412 socket close), OpenDAL
+  0.48's ``HttpContextConfig`` exposes no connection-close or pool-idle-timeout option. Idempotent
+  operations (``read``, ``download``, ``head``, ``delete``, post-write ``stat``) run through
+  ``RetryLayer`` to heal stale pooled sockets (``ECONNRESET`` / ``Unexpected (temporary)``).
+  Conditional ``write()`` runs on the unlayered base operator with one explicit retry on transient
+  transport error: if attempt 1 fails with a transport error and attempt 2 receives 412
+  (``ConditionNotMatch``), the outcome is ambiguous (attempt 1 may have landed and lost its
+  response), so ``write()`` raises ``store.Unreachable`` rather than a false ``store.Conflict``.
+  Callers (``seal.py``) then recover cleanly on the next step via ``landed()`` -> ``seal.matches()``.
 """
 import datetime as dt
 import errno
 import hashlib
 import ipaddress
 import os
+import time
 from typing import BinaryIO
 from urllib.parse import urlsplit
 
@@ -51,6 +71,7 @@ UNREACHABLE_ERRORS: tuple[type[Exception], ...] = (
 )
 OPENDAL_ERRORS: tuple[type[Exception], ...] = CONFLICT_ERRORS + UNREACHABLE_ERRORS
 _CONFLICT_PREFIXES = ("ConditionNotMatch", "AlreadyExists", "Conflict")
+_WRITE_RETRY_DELAY_S = 0.05
 
 
 def _no_proxy_hosts(endpoint: str) -> list[str]:
@@ -65,22 +86,45 @@ def _no_proxy_hosts(endpoint: str) -> list[str]:
     return [host]
 
 
+def _brief(exc: BaseException) -> str:
+    """First line of an OpenDAL error, truncated to 200 chars (matching store.S3's error detail cap)."""
+    text = str(exc)
+    first = text.splitlines()[0].strip() if text else ""
+    if not first:
+        return type(exc).__name__
+    prefix = f"{type(exc).__name__}: "
+    detail = first if first.startswith(type(exc).__name__) else prefix + first
+    return detail[:200]
+
+
 def _raise_mapped(method: str, key: str, exc: Exception):
+    detail = _brief(exc)
     if isinstance(exc, CONFLICT_ERRORS):
-        raise store.Conflict(f"object store: {method} {key}: HTTP 412 {type(exc).__name__}") from None
+        raise store.Conflict(f"object store: {method} {key}: HTTP 412 {detail}") from None
     if isinstance(exc, oex.NotFound):
-        raise store.Unreachable(f"object store unreachable: {method} {key}: HTTP 404 {type(exc).__name__}") from None
-    raise store.Unreachable(f"object store unreachable: {method} {key}: {type(exc).__name__}") from None
+        raise store.Unreachable(f"object store unreachable: {method} {key}: HTTP 404 {detail}") from None
+    raise store.Unreachable(f"object store unreachable: {method} {key}: {detail}") from None
 
 
 def _raise_file_oserror(method: str, key: str, exc: OSError):
     """opendal.file.File wraps OpenDAL errors in plain OSError with '<Kind> (...) at ...' messages."""
-    first = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+    first = str(exc).splitlines()[0].strip() if str(exc) else ""
+    detail = _brief(exc)
     if first.startswith(_CONFLICT_PREFIXES):
-        raise store.Conflict(f"object store: {method} {key}: HTTP 412 {first}") from None
+        raise store.Conflict(f"object store: {method} {key}: HTTP 412 {detail}") from None
     if first.startswith("NotFound"):
-        raise store.Unreachable(f"object store unreachable: {method} {key}: HTTP 404 {first}") from None
-    raise store.Unreachable(f"object store unreachable: {method} {key}: {type(exc).__name__}") from None
+        raise store.Unreachable(f"object store unreachable: {method} {key}: HTTP 404 {detail}") from None
+    raise store.Unreachable(f"object store unreachable: {method} {key}: {detail}") from None
+
+
+def _is_transient_write_error(exc: Exception) -> bool:
+    """True when a write failed with a transient transport error (e.g. stale pooled socket ECONNRESET)."""
+    if isinstance(exc, oex.Unexpected):
+        return True
+    if isinstance(exc, OSError) and not isinstance(exc, (store.Conflict, store.Unreachable)):
+        first = str(exc).splitlines()[0].strip() if str(exc) else ""
+        return not first.startswith((*_CONFLICT_PREFIXES, "NotFound", "PermissionDenied"))
+    return False
 
 
 class OpenDALStore:
@@ -117,7 +161,14 @@ class OpenDALStore:
                 "read_timeout": dt.timedelta(seconds=60),
             }
         }
-        self._op = opendal.Operator.from_config(cfg, context=context)
+        # One underlying accessor/pool: unlayered for conditional writes (so a 412 after a
+        # transient transport error is handled explicitly instead of raising a false Conflict),
+        # and RetryLayer-wrapped for idempotent reads/heads/deletes to heal stale keep-alive
+        # connections (e.g. MinIO closing sockets unannounced after 412 or idle timeout).
+        self._write_op = opendal.Operator.from_config(cfg, context=context)
+        self._op = self._write_op.layer(
+            opendal.layers.RetryLayer(max_times=3, min_delay=0.05, max_delay=0.2)
+        )
 
     def key(self, path: str) -> str:
         return store._object_key(self.prefix, path)
@@ -174,6 +225,24 @@ class OpenDALStore:
                         _raise_file_oserror("GET", k, e)
         out.flush()
 
+    def _put_once(self, k: str, data: bytes | BinaryIO, size: int, meta: dict[str, str], cond: dict[str, object]):
+        """Execute one conditional write attempt on the unlayered operator (raises raw OpenDAL / File errors).
+        On mid-stream failure, does NOT call wf.close() so a truncated object is never committed."""
+        if isinstance(data, bytes):
+            self._write_op.write(k, data, user_metadata=meta, **cond)
+            return
+        wf = self._write_op.open(k, "wb", user_metadata=meta, **cond)
+        failed = False
+        try:
+            for chunk in store.chunks(data, size):
+                wf.write(chunk)
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if not failed:
+                wf.close()
+
     def write(self, path: str, data: bytes | BinaryIO, sha: str | None = None, replaces: str | None = None) -> str | None:
         """Write path whole (bytes or file from 0 to its end) and return its ETag. Stores x-amz-meta-sha256,
         and enforces If-None-Match: * (new key) or If-Match: replaces (conditional overwrite), raising store.Conflict
@@ -184,44 +253,58 @@ class OpenDALStore:
             size = data.seek(0, os.SEEK_END)
             sha = sha or store.file_sha(data, size)
         if size > store.PUT_MAX:
-            raise OSError(errno.EFBIG, f"{path}: {size} bytes is over one PUT's {store.PUT_MAX} (no multipart upload)")
+            raise OSError(errno.EFBIG, f"{path}: {size} bytes is over one PUT's {store.PUT_MAX} limit")
         k = self.key(path)
         cond: dict[str, object] = {"if_match": replaces} if replaces else {"if_not_exists": True}
         meta = {"sha256": sha}
         with store.timed("write"):
-            if isinstance(data, bytes):
+            try:
+                self._put_once(k, data, size, meta, cond)
+            except OPENDAL_ERRORS as e1:
+                if not _is_transient_write_error(e1):
+                    _raise_mapped("PUT", k, e1)
+                time.sleep(_WRITE_RETRY_DELAY_S)
                 try:
-                    self._op.write(k, data, user_metadata=meta, **cond)
-                except OPENDAL_ERRORS as e:
-                    _raise_mapped("PUT", k, e)
-            else:
-                try:
-                    wf = self._op.open(k, "wb", user_metadata=meta, **cond)
-                except OPENDAL_ERRORS as e:
-                    _raise_mapped("PUT", k, e)
-                except OSError as e:
-                    _raise_file_oserror("PUT", k, e)
-                failed = False
-                try:
-                    for chunk in store.chunks(data, size):
-                        try:
-                            wf.write(chunk)
-                        except OPENDAL_ERRORS as e:
-                            _raise_mapped("PUT", k, e)
-                        except OSError as e:
-                            _raise_file_oserror("PUT", k, e)
-                except BaseException:
-                    failed = True
+                    self._put_once(k, data, size, meta, cond)
+                except CONFLICT_ERRORS as e2:
+                    # Attempt 1 hit a transport error (e.g. response lost after server committed),
+                    # so attempt 2's 412 is ambiguous: raise Unreachable so seal/merge recover via
+                    # landed() -> seal.matches() instead of alerting a false Conflict.
+                    raise store.Unreachable(
+                        f"object store unreachable: PUT {k}: ambiguous 412 after transport error ({_brief(e1)}; retry: {_brief(e2)})"
+                    ) from None
+                except OPENDAL_ERRORS as e2:
+                    _raise_mapped("PUT", k, e2)
+                except OSError as e2:
+                    if str(e2).splitlines()[0].strip().startswith(_CONFLICT_PREFIXES):
+                        raise store.Unreachable(
+                            f"object store unreachable: PUT {k}: ambiguous 412 after transport error ({_brief(e1)}; retry: {_brief(e2)})"
+                        ) from None
+                    if str(e2) == "file ended early":
+                        raise
+                    _raise_file_oserror("PUT", k, e2)
+            except OSError as e1:
+                if str(e1) == "file ended early":
                     raise
-                finally:
-                    try:
-                        wf.close()
-                    except OPENDAL_ERRORS as e:
-                        if not failed:
-                            _raise_mapped("PUT", k, e)
-                    except OSError as e:
-                        if not failed:
-                            _raise_file_oserror("PUT", k, e)
+                if not _is_transient_write_error(e1):
+                    _raise_file_oserror("PUT", k, e1)
+                time.sleep(_WRITE_RETRY_DELAY_S)
+                try:
+                    self._put_once(k, data, size, meta, cond)
+                except CONFLICT_ERRORS as e2:
+                    raise store.Unreachable(
+                        f"object store unreachable: PUT {k}: ambiguous 412 after transport error ({_brief(e1)}; retry: {_brief(e2)})"
+                    ) from None
+                except OPENDAL_ERRORS as e2:
+                    _raise_mapped("PUT", k, e2)
+                except OSError as e2:
+                    if str(e2).splitlines()[0].strip().startswith(_CONFLICT_PREFIXES):
+                        raise store.Unreachable(
+                            f"object store unreachable: PUT {k}: ambiguous 412 after transport error ({_brief(e1)}; retry: {_brief(e2)})"
+                        ) from None
+                    if str(e2) == "file ended early":
+                        raise
+                    _raise_file_oserror("PUT", k, e2)
             try:
                 st = self._op.stat(k)
             except OPENDAL_ERRORS as e:

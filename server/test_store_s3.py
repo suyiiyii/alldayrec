@@ -149,7 +149,7 @@ def test_refused_put_connection_not_reused(s3):
     """MinIO closes the connection of every refused PUT (412), saying nothing: no PUT's connection is kept for the next
     request, or that request goes out on it when the close lands late (a ReadError, store.Unreachable)."""
     s = store.s3()
-    s.write("s3:x", b"1")
+    etag = s.write("s3:x", b"1")
     if isinstance(s, store.S3):
         pool = s.http._transport._pool  # httpx2's connections kept for reuse
         assert not pool.connections, "a PUT's connection is not kept, refused or not"
@@ -157,7 +157,15 @@ def test_refused_put_connection_not_reused(s3):
         s.write("s3:x", b"2")
     if isinstance(s, store.S3):
         assert not s.http._transport._pool.connections
-    assert s.head("s3:x")[0] == 1 and s.read("s3:x", 0, 1) == b"1"
+        assert s.head("s3:x")[0] == 1 and s.read("s3:x", 0, 1) == b"1"
+    else:
+        # Back-to-back 412 -> conditional PUT -> HEAD cycles to pin post-412 ECONNRESET handling
+        for i in range(20):
+            with pytest.raises(store.Conflict):
+                s.write("s3:x", b"conflict")
+            payload = f"v{i}".encode()
+            etag = s.write("s3:x", payload, replaces=etag)
+            assert s.head("s3:x")[0] == len(payload) and s.read("s3:x", 0, len(payload)) == payload
 
 
 def test_seal(s3):
@@ -965,3 +973,118 @@ def test_interop_seal_merge_switch_and_rollback(s3_both, monkeypatch):
     seal.step()
     assert {p["path"] for p in rows()} == {"s3:" + HOUR}
     same(kept)
+
+
+def test_interop_large_multipart_and_conditional_writes(s3_both):
+    """Streaming BinaryIO writes > 5 MiB use S3 Multipart Upload in OpenDALStore (ETag '*-N') and single PUT in
+    legacy S3: verify mutual read/download/metadata and conditional If-None-Match / If-Match in both directions."""
+    from alldayrec.store_opendal import OpenDALStore
+
+    legacy = store.S3(ENDPOINT, BUCKET, KEY, SECRET, "", s3_both)
+    od = OpenDALStore(ENDPOINT, BUCKET, KEY, SECRET, "", s3_both)
+    five_mib = 5 * 1024 * 1024
+    big1 = (b"A1B2C3D4" * (five_mib // 8)) + b"tail-one-1234567890" + b"Z" * (1024 * 1024)
+    big2 = (b"W9X8Y7Z6" * (five_mib // 8)) + b"tail-two-0987654321" + b"Q" * (1024 * 1024)
+    assert len(big1) > five_mib and len(big2) > five_mib
+    sha1, sha2 = hashlib.sha256(big1).hexdigest(), hashlib.sha256(big2).hexdigest()
+
+    # 1. OpenDAL streams > 5 MiB (multipart) -> Legacy reads & conditionally overwrites using multipart ETag
+    p1 = "s3:chunks/large/opendal-first.ogg"
+    e1 = od.write(p1, io.BytesIO(big1))
+    assert e1 and "-" in e1, f"expected multipart ETag for >5 MiB OpenDAL stream write, got {e1!r}"
+    assert legacy.head(p1) == (len(big1), sha1, e1)
+    assert legacy.read(p1, five_mib - 16, 48) == big1[five_mib - 16:five_mib + 32]
+    buf1 = io.BytesIO()
+    legacy.download(p1, buf1)
+    assert buf1.getvalue() == big1
+    with pytest.raises(store.Conflict):
+        od.write(p1, io.BytesIO(big2))  # If-None-Match: * on CompleteMultipartUpload
+    with pytest.raises(store.Conflict):
+        od.write(p1, io.BytesIO(big2), replaces='"' + "0" * 32 + '"')  # If-Match mismatch on CompleteMultipartUpload
+    with pytest.raises(store.Conflict):
+        legacy.write(p1, io.BytesIO(big2))
+    e1_new = legacy.write(p1, io.BytesIO(big2), replaces=e1)
+    assert od.head(p1) == (len(big2), sha2, e1_new)
+    buf1_new = io.BytesIO()
+    od.download(p1, buf1_new)
+    assert buf1_new.getvalue() == big2
+
+    # 2. Legacy writes > 5 MiB (single PUT) -> OpenDAL reads & conditionally overwrites with > 5 MiB multipart
+    p2 = "s3:chunks/large/legacy-first.ogg"
+    e2 = legacy.write(p2, io.BytesIO(big1))
+    assert e2 and "-" not in e2, f"expected single-PUT ETag for legacy write, got {e2!r}"
+    assert od.head(p2) == (len(big1), sha1, e2)
+    assert od.read(p2, five_mib - 16, 48) == big1[five_mib - 16:five_mib + 32]
+    buf2 = io.BytesIO()
+    od.download(p2, buf2)
+    assert buf2.getvalue() == big1
+    with pytest.raises(store.Conflict):
+        od.write(p2, io.BytesIO(big2))
+    with pytest.raises(store.Conflict):
+        od.write(p2, io.BytesIO(big2), replaces='"' + "0" * 32 + '"')
+    e2_new = od.write(p2, io.BytesIO(big2), replaces=e2)
+    assert e2_new and "-" in e2_new
+    assert legacy.head(p2) == (len(big2), sha2, e2_new)
+    buf2_new = io.BytesIO()
+    legacy.download(p2, buf2_new)
+    assert buf2_new.getvalue() == big2
+
+
+def test_opendal_lost_response_conditional_write_recovery(s3_both, monkeypatch):
+    """If attempt 1 of a conditional PUT actually lands on S3 but its HTTP response is lost (ECONNRESET),
+    OpenDALStore's retry sees 412 and raises store.Unreachable (not a false store.Conflict). On the next step,
+    seal.landed() -> seal.matches() commits without re-uploading — for both seal (If-None-Match) and merge
+    (If-Match). A genuine first-attempt conflict still raises store.Conflict immediately."""
+    from opendal import exceptions as oex
+    from alldayrec import store_opendal
+
+    monkeypatch.setattr(store, "STORE_IMPL", "opendal")
+    monkeypatch.setattr(store, "_s3", None)
+    monkeypatch.setattr(store_opendal, "_WRITE_RETRY_DELAY_S", 0.0)
+    real_put_once = store_opendal.OpenDALStore._put_once
+
+    # 1. Seal (If-None-Match: *): attempt 1 lands, then simulates ECONNRESET -> retry gets real 412 from MinIO
+    kept = {H10: tone(2, 300)}
+    audio.save("phone", H10, kept[H10], "audio/ogg")
+    calls = []
+
+    def lost_once(self, k, data, size, meta, cond):
+        calls.append(1)
+        real_put_once(self, k, data, size, meta, cond)
+        if len(calls) == 1:
+            raise oex.Unexpected("Unexpected (temporary) at write => connection error: Connection reset by peer (os error 104)")
+
+    monkeypatch.setattr(store_opendal.OpenDALStore, "_put_once", lost_once)
+    seal.step()
+    assert len(calls) == 2, "attempt 1 landed + dropped response; attempt 2 retried and saw 412"
+    assert T().store_calls["seal"][1] == {"unreachable": 1}, "must report unreachable, not false conflict"
+    assert rows()[0]["path"] == HOUR, "not committed yet; waiting for next step's landed() check"
+
+    # Next step commits via landed() -> seal.matches() without a 3rd PUT
+    T().store_retry.clear()
+    seal.step()
+    assert len(calls) == 2, "committed via seal.matches() without re-uploading"
+    assert rows()[0]["path"] == "s3:" + HOUR and obj(HOUR)["state"] == "sealed"
+    same(kept)
+
+    # 2. Merge (If-Match: <etag>): attempt 1 lands (ETag changes), drops response -> retry gets real 412 from MinIO
+    late = H10 + 60_000
+    kept[late] = tone(2, 650)
+    audio.save("phone", late, kept[late], "audio/ogg")
+    calls.clear()
+    seal.step()
+    assert len(calls) == 2
+    assert T().store_calls["merge"][1] == {"unreachable": 1}, "merge lost-response must report unreachable, not conflict"
+    T().store_retry.clear()
+    seal.step()
+    assert len(calls) == 2, "merge committed via seal.matches() without re-uploading"
+    assert {p["path"] for p in rows()} == {"s3:" + HOUR} and obj(HOUR)["late_bytes"] == 0
+    same(kept)
+
+    # 3. Genuine conflict (another writer owns the key, no transport error): direct 412 -> store.Conflict
+    monkeypatch.setattr(store_opendal.OpenDALStore, "_put_once", real_put_once)
+    h11 = "chunks/phone/2026-10-02/11.ogg"
+    store.s3().write(h11, b"other-instance-bytes")
+    audio.save("phone", H10 + 3600_000, tone(1, 500), "audio/ogg")
+    seal.step()
+    assert T().store_calls["seal"][1].get("conflict") == 1, "genuine 412 still raises store.Conflict"

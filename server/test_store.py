@@ -63,6 +63,12 @@ def test_store_impl_switch_and_missing_extra(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="STORE_IMPL"):
         store.s3()
 
+    # STORAGE=local does not require opendal even if STORE_IMPL=opendal is left in .env (server.py gates on seal.on())
+    monkeypatch.setattr(store, "STORAGE", "local")
+    assert not seal.on()
+    monkeypatch.setattr(store, "STORAGE", "s3")
+    assert seal.on()
+
     # Simulate missing opendal package regardless of whether [storage] is installed in this venv
     monkeypatch.setattr(store, "STORE_IMPL", "opendal")
     monkeypatch.setattr(store, "_s3", None)
@@ -123,32 +129,42 @@ def test_opendal_exception_mapping_complete(tmp_path, monkeypatch):
         def open(self, *a, **k):
             raise self.exc
 
+    monkeypatch.setattr(store_opendal, "_WRITE_RETRY_DELAY_S", 0.0)
     # Verify every opendal exception class is translated on write, read, head, delete, download
+    # and preserves the first line of the OpenDAL error (truncated to 200 chars).
+    long_detail = "boom-detail-" + "x" * 260 + "\nsecond-line-hidden"
     for cls in sorted(all_oex, key=lambda c: c.__name__):
-        s._op = FakeOp(cls("boom"))
+        fake = FakeOp(cls(long_detail))
+        s._op = fake
+        s._write_op = fake
         expected = store.Conflict if issubclass(cls, store_opendal.CONFLICT_ERRORS) else store.Unreachable
-        with pytest.raises(expected):
+        with pytest.raises(expected) as exc_info:
             s.write("s3:k", b"data")
+        msg = str(exc_info.value)
+        detail_part = msg.split("local/k: ", 1)[1].removeprefix("HTTP 412 ").removeprefix("HTTP 404 ")
+        assert "boom-detail-" in detail_part and "second-line-hidden" not in msg and len(detail_part) <= 200
         if cls is oex.RangeNotSatisfied:
             assert s.read("s3:k", 0, 4) == b""
         else:
-            with pytest.raises(expected):
+            with pytest.raises(expected, match="boom-detail-"):
                 s.read("s3:k", 0, 4)
         if cls is oex.NotFound:
             assert s.head("s3:k") is None
             assert s.delete("s3:k") is None
         else:
-            with pytest.raises(expected):
+            with pytest.raises(expected, match="boom-detail-"):
                 s.head("s3:k")
-            with pytest.raises(expected):
+            with pytest.raises(expected, match="boom-detail-"):
                 s.delete("s3:k")
-        with pytest.raises(expected):
+        with pytest.raises(expected, match="boom-detail-"):
             s.download("s3:k", io.BytesIO())
 
-    # Verify File OSError wrapping in download() and streaming write()
+    # Verify File OSError wrapping in download() and streaming write(), and that a failed streaming
+    # write does NOT call close() (so a partial object is never committed).
     class FakeFile:
         def __init__(self, exc):
             self.exc = exc
+            self.closed = False
 
         def read(self, n=-1):
             raise self.exc
@@ -157,25 +173,64 @@ def test_opendal_exception_mapping_complete(tmp_path, monkeypatch):
             raise self.exc
 
         def close(self):
-            pass
+            self.closed = True
 
     class FakeOpenOp:
         def __init__(self, exc):
             self.exc = exc
+            self.files = []
 
         def open(self, *a, **k):
-            return FakeFile(self.exc)
+            f = FakeFile(self.exc)
+            self.files.append(f)
+            return f
 
-    s._op = FakeOpenOp(OSError("NotFound (permanent) at read => NoSuchKey"))
-    with pytest.raises(store.Unreachable, match="HTTP 404"):
+    open_nf = FakeOpenOp(OSError("NotFound (permanent) at read => NoSuchKey"))
+    s._op = open_nf
+    with pytest.raises(store.Unreachable, match="HTTP 404.*NoSuchKey"):
         s.download("s3:k", io.BytesIO())
-    s._op = FakeOpenOp(OSError("ConditionNotMatch (permanent) at write => PreconditionFailed"))
-    with pytest.raises(store.Conflict):
+    open_cnm = FakeOpenOp(OSError("ConditionNotMatch (permanent) at write => PreconditionFailed"))
+    s._write_op = open_cnm
+    with pytest.raises(store.Conflict, match="PreconditionFailed"):
         s.write("s3:k", io.BytesIO(b"abc"))
-    s._op = FakeOpenOp(OSError("Unexpected (temporary) at read => connection reset"))
-    with pytest.raises(store.Unreachable, match="unreachable"):
+    assert len(open_cnm.files) == 1 and not open_cnm.files[0].closed, "direct 412: no retry, no close on failed write"
+    open_unexp = FakeOpenOp(OSError("Unexpected (temporary) at read => connection reset"))
+    s._op = open_unexp
+    with pytest.raises(store.Unreachable, match="connection reset"):
         s.download("s3:k", io.BytesIO())
+
+    # Verify write() retries once on transient Unexpected (stale pooled socket) and turns an
+    # ambiguous 412 after a prior transport error into store.Unreachable (never false Conflict).
+    class SeqWriteOp:
+        def __init__(self, outcomes):
+            self.outcomes = list(outcomes)
+            self.calls = 0
+
+        def write(self, *a, **k):
+            self.calls += 1
+            out = self.outcomes.pop(0)
+            if isinstance(out, Exception):
+                raise out
+
+    class DummyStatOp:
+        def stat(self, k):
+            return type("M", (), {"etag": '"e1"'})()
+
+    s._op = DummyStatOp()
+    s._write_op = SeqWriteOp([oex.Unexpected("Connection reset by peer"), None])
+    assert s.write("s3:k", b"ok") == '"e1"' and s._write_op.calls == 2
+
+    s._write_op = SeqWriteOp([oex.Unexpected("Connection reset by peer"), oex.ConditionNotMatch("PreconditionFailed")])
+    with pytest.raises(store.Unreachable, match="ambiguous 412"):
+        s.write("s3:k", b"ok")
+    assert s._write_op.calls == 2
+
+    s._write_op = SeqWriteOp([oex.ConditionNotMatch("PreconditionFailed")])
+    with pytest.raises(store.Conflict):
+        s.write("s3:k", b"ok")
+    assert s._write_op.calls == 1
 
     assert store_opendal._no_proxy_hosts("http://127.0.0.1:9000") == ["127.0.0.1"]
     assert store_opendal._no_proxy_hosts("http://[::1]:9000") == ["::1"]
     assert store_opendal._no_proxy_hosts("https://s3.example.com:443/base") == ["s3.example.com", ".s3.example.com"]
+    assert store_opendal._no_proxy_hosts("s3.example.com") == ["s3.example.com", ".s3.example.com"]

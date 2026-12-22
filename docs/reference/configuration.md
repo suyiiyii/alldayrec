@@ -96,6 +96,7 @@ type: reference
 | 变量 | 示例值 | 不设时 | 说明 |
 |---|---|---|---|
 | `STORAGE` | `s3` | `local` | `local`：录音都在本地磁盘；`s3`：封存进兼容 S3、支持条件写入的对象存储（见 `S3_ENDPOINT`） |
+| `STORE_IMPL` | `legacy` | `legacy` | 仅 `STORAGE=s3` 生效。对象存储驱动实现：`legacy`（内置 `sigv4.py` + `httpx2`，单次 PUT）或 `opendal`（Apache OpenDAL，需安装可选依赖 `[storage]`：`pip install 'alldayrec[storage]'` 或仓库内 `uv sync --extra storage`）。选了 `opendal` 但未安装 `[storage]` 时，启动会直接报错退出，不会静默回退。两种实现的对象键与元数据完全兼容，改回 `legacy` 重启即可回滚 |
 | `S3_ENDPOINT` | `https://s3.example.com` | `STORAGE=s3` 时必填 | 接口地址，可以带端口和路径。按路径访问（`<地址>/<桶>/<键>`），不用桶名开头的域名。存储要支持条件写入（`If-None-Match`、`If-Match`），HEAD 要返回 ETag：MinIO（2024-11 及以后的版本实测过）、AWS S3、Cloudflare R2 支持；阿里云 OSS、火山引擎 TOS 未验证 |
 | `S3_BUCKET` | `alldayrec` | `STORAGE=s3` 时必填 | 桶名，要先建好 |
 | `S3_ACCESS_KEY`、`S3_SECRET_KEY` | 空 | `STORAGE=s3` 时必填 | 访问密钥，要有这个桶的读、写、删和 HEAD 权限 |
@@ -106,7 +107,7 @@ type: reference
 | `MERGE_MAX_BYTES` | `33554432` | 32 MiB | 暂存的块加起来到这么多字节就马上合并 |
 | `MERGE_MAX_S` | `1800` | `1800` | 最早暂存的一块等了这么多秒就马上合并 |
 
-- 一个对象最大 5 GB：这是一次 PUT 的上限，服务器不做分片上传。超过的文件（只可能是很大的导入文件）留在本地磁盘，日志里报错，照常能读。
+- 一个对象最大 5 GB：这是一次 PUT 的上限，服务器不做分片上传（`STORE_IMPL=opendal` 对大于 5 MiB 的文件流式写入时会走 S3 Multipart Upload，仍保持 5 GB 上限以兼容回滚；需对象存储支持在 `CompleteMultipartUpload` 上执行条件头，且建议给桶配置生命周期规则清理异常中断留下的未完成分片）。超过 5 GB 的文件（只可能是很大的导入文件）留在本地磁盘，日志里报错，照常能读。
 - 对象存储连不上时，上传照常写进本地；封存和合并按 30 秒、60 秒……最长 10 分钟的间隔重试，本地文件会变多。已封存的录音这时读不到：播放返回 503，转写停在那一块，等恢复后继续。
 - 改成 `s3` 之前已经在本地的录音留在本地，照常读，不会自动搬走。要搬进对象存储，用实例的环境和时区跑 `seal adopt`：它只给这些小时文件记一行「到时间该封存了」，上传、核对、改索引、删本地文件都由正在运行的实例照常封存（停着的实例启动后再做）。当前这一小时、`SEAL_IDLE_S` 内还来过块的文件和超过 5 GB 的文件留在本地。和 `trim.py` 的 `apply`、`purge` 用同一把锁，不会同时跑。先 `--dry-run` 看要收哪些、一共多少字节，再用 `--limit` 分批，每批看 `lr_store_pending_seal` 回到 0 再跑下一批：
 

@@ -224,7 +224,8 @@ def main():
         raise SystemExit(f"not set: {', '.join(missing)} (see .env.example)")
     if "local" in engines and not importlib.util.find_spec("sherpa_onnx"):
         raise SystemExit(local_asr.NEEDS)
-    store.check()
+    if seal.on():
+        store.check()
     if not shutil.which("ffmpeg"):  # every upload is decoded with it (audio.py)
         raise SystemExit("ffmpeg is not on PATH: brew install ffmpeg (macOS), sudo apt install ffmpeg (Debian, Ubuntu)")
     h = logging.StreamHandler()
