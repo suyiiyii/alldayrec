@@ -123,8 +123,14 @@ def test_speech_throughout_is_left_alone(tmp_path, monkeypatch):
 
 def test_sentence_keeps_what_the_vad_missed(tmp_path, monkeypatch):
     t0, _ = hour(tmp_path, monkeypatch)
-    db.conn().execute("INSERT INTO sentences (id, start, \"end\", text, source) VALUES ('s', ?, ?, '嗯', ?)",
-                      (at(t0, 121).isoformat(timespec="milliseconds"), at(t0, 122).isoformat(timespec="milliseconds"), DEVICE))
+    with db.tx() as c:
+        db.insert_sentences(c, [{
+            "id": "s",
+            "start": at(t0, 121).isoformat(timespec="milliseconds"),
+            "end": at(t0, 122).isoformat(timespec="milliseconds"),
+            "text": "嗯",
+            "source": DEVICE,
+        }])
     assert trim.apply_one(trim.plan(vad(), int(time.time() * 1000))[0])
     assert {11, 12, 13} <= set(kept_pieces(t0)), "a sentence ± 10 s"
 

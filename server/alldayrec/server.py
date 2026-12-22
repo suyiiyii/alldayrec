@@ -54,6 +54,7 @@ from alldayrec import routes_speakers
 from alldayrec import routes_upload
 from alldayrec import routes_voices
 from alldayrec import seal
+from alldayrec import search_index
 from alldayrec import sound_events
 from alldayrec import sounds
 from alldayrec import tenant
@@ -111,6 +112,7 @@ async def run_tenant(t: tenant.Tenant):
                              *((("recap", recap_loop),) if RECAP_AT else ()), *((("store", seal.loop),) if seal.on() else ()),
                              *((("sound", sounds.loop),) if sounds.on() else ()), *((("quality", quality.loop),) if quality.ON else ())):
                 t.tg.start_soon(supervised, name, fn, name=f"{name}:{t.id}")
+            t.tg.start_soon(search_index.backfill_loop, name=f"fts:{t.id}")
 
 
 async def supervised(name: str, fn):

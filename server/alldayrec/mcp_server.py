@@ -350,7 +350,8 @@ TOOLS = {f.__name__: (f, desc, props, req) for f, desc, props, req in [
     (calendar, "每天的对话段数和说话分钟数，查库的准确数字：数段数、哪天最多这类问题用它，不要自己数 day 的结果。"
      "不给 month 时列每个月的总数。", {"month": {"type": "string", "description": "YYYY-MM"}}, []),
     (day, "某一天开始的全部对话：每段的 id、时间、参与者、标题、摘要、待办、决定。", {"date": DATE}, ["date"]),
-    (search, "按关键词找对话，最新的在前：q 是一个子串，原样匹配标题、摘要、标签、待办、决定，摘要里没有时再匹配原文；不分词，一次只放一个词，"
+    (search, "按关键词找对话，最新的在前：匹配标题、摘要、标签、议题、待办、决定和原文。支持空格分隔多词（同时出现），"
+     "中文按连续字串（二元组）匹配，单字走原文包含，英文不区分大小写且按整词或前缀匹配（≥3 字母可匹配前缀，词中间的子串匹配不到）；"
      "搜不到不代表没说过：换同义词、同音字再搜。可按参与者 who、标签 tag、开始日期 after（含）/ before（不含）过滤。",
      {"q": S, "who": S, "tag": S, "after": DATE, "before": {"type": "string", "description": "YYYY-MM-DD，或上次结果末尾给的时间"},
       "limit": {"type": "integer", "description": "最多几段，默认 20，最多 40"},

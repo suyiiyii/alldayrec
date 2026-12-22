@@ -129,19 +129,29 @@ async def calendar():
 
 @router.get("/api/search")
 async def search(response: Response, q: str = "", tag: str = "", who: str = "", after: str = "", before: str = "", limit: int = 30,
-                 sound: str = ""):
-    """db.search; `before` is the start of the last one already shown. sound (music, vehicle, quiet): only those with
-    that sound tag (sound_events.search; the tenant's sound off: ignored). Looking at only so many conversations per
-    call, it may stop before `limit`: then the header X-Searched-To is where it stopped, the `before` to go on with."""
+                 sound: str = "", sort: str = "", exact: int = 0):
+    """db.search; `before` is the start of the last one already shown. When q is non-empty, sort defaults to
+    `relevance` (or `time`), and each conversation includes Top-2 `hits`. sound (music, vehicle, quiet): only those
+    with that sound tag (sound_events.search; the tenant's sound off: ignored). When `sound` is set, `sort` is
+    ignored and conversations are always scanned newest-first so `X-Searched-To` pagination stays exact. Looking at
+    only so many conversations per call, it may stop before `limit`: then the header X-Searched-To is where it
+    stopped, the `before` to go on with."""
+    if sort not in ("", "relevance", "time"):
+        raise HTTPException(400, "sort is relevance or time")
     if sound and sound_events.model():
         if sound not in ("music", "vehicle", "quiet"):
             raise HTTPException(400, "sound is music, vehicle or quiet")
-        cs, to = await anyio.to_thread.run_sync(sound_events.search, sound, q, tag, who, after, before, limit, True, limiter=threads.DB)
+        cs, to = await anyio.to_thread.run_sync(
+            lambda: sound_events.search(sound, q, tag, who, after, before, limit, True, sort=sort, exact=bool(exact)),
+            limiter=threads.DB,
+        )
         if to:
             response.headers["X-Searched-To"] = to
         return cs
     return await anyio.to_thread.run_sync(
-        lambda: sound_events.with_tags(db.search(q, tag, who, after, before, limit, local=True)), limiter=threads.DB)
+        lambda: sound_events.with_tags(db.search(q, tag, who, after, before, limit, local=True, sort=sort, exact=bool(exact))),
+        limiter=threads.DB,
+    )
 
 
 @router.get("/api/sounds/day")

@@ -301,8 +301,11 @@ def test_a_dump_restore_renumbers_rows_and_never_mixes_them_up(tmp_path):
                                                      np.ones(4, np.float16).tobytes(), 0.0, 1, 0)])
         db.replace_sentences(c, iso(0), iso(5), [], "mic")
     assert owners(c) == [("mic", "A")]
+    # Python's sqlite3.iterdump() cannot replay FTS5 virtual tables (emits writable_schema + INSERT before reparse);
+    # a logical dump omits the rebuildable FTS5 tables and db.open_db() recreates them on restore.
+    dump = [line for line in c.iterdump() if "sentences_fts" not in line and "summaries_fts" not in line]
     with sqlite3.connect(tmp_path / "restored.db") as d:
-        d.executescript("\n".join(c.iterdump()))
+        d.executescript("\n".join(dump))
     db.open_db(tmp_path / "restored.db")
     d = db.conn()
     assert d.execute("SELECT s.id FROM seg_emb e JOIN sentences s ON s.rowid = e.sentence").fetchall()[0][0] == "B"
