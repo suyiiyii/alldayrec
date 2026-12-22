@@ -146,11 +146,33 @@ def lang_line() -> str:
     return EN if T().lang == "en" else ZH
 
 
-def transcript(rows: list[dict], s: dict | None = None) -> str:
-    """Only what any recording has: who spoke is known, who was spoken to is the model's call. With its summary s
-    (an agent's read, tenant "media_view"): a line played aloud or broadcast marked so (外放, 广播)."""
-    kind = lambda r: "（外放）" if in_media(r, s.get("media_spans") or []) else "（广播）" if in_media(r, s.get("broadcast_spans") or []) else ""
-    return "\n".join(f'[{r["start"][11:19]}] {r.get("speaker") or "S?"}{kind(r) if s else ""}: {r["text"]}' for r in rows if r.get("text"))
+def media_kind(r: dict, s: dict | None) -> str | None:
+    """'media' (外放), 'broadcast' (广播), or None for one row given its conversation's summary."""
+    if not s:
+        return None
+    if in_media(r, s.get("media_spans") or []):
+        return "media"
+    if in_media(r, s.get("broadcast_spans") or []):
+        return "broadcast"
+    return None
+
+
+def media_suffix(kind: str | None) -> str:
+    """Chinese label suffix for a media_kind value (used in agent transcripts)."""
+    return "（外放）" if kind == "media" else "（广播）" if kind == "broadcast" else ""
+
+
+def transcript(rows: list[dict], s: dict | None = None, summaries: dict[str, dict | None] | None = None) -> str:
+    """Only what any recording has: who spoke is known, who was spoken to is the model's call. With its summary s,
+    per-conversation summaries, or pre-tagged row['media'] (an agent's read, tenant "media_view"): a line played aloud
+    or broadcast marked so (外放, 广播)."""
+    def tag(r: dict) -> str:
+        if s:
+            return media_suffix(media_kind(r, s))
+        if summaries is not None:
+            return media_suffix(media_kind(r, summaries.get(r.get("conv_id"))))
+        return media_suffix(r.get("media"))
+    return "\n".join(f'[{r["start"][11:19]}] {r.get("speaker") or "S?"}{tag(r)}: {r["text"]}' for r in rows if r.get("text"))
 
 
 def failover(e: Exception) -> bool:

@@ -3,6 +3,7 @@ endpoint, recaps and todos, tags, feedback and summaries redone."""
 import datetime as dt
 import json
 import logging
+import math
 import time
 import uuid
 
@@ -150,6 +151,45 @@ async def search(response: Response, q: str = "", tag: str = "", who: str = "", 
         return cs
     return await anyio.to_thread.run_sync(
         lambda: sound_events.with_tags(db.search(q, tag, who, after, before, limit, local=True, sort=sort, exact=bool(exact))),
+        limiter=threads.DB,
+    )
+
+
+@router.get("/api/transcript/window")
+async def transcript_window(
+    conv_id: str | None = None,
+    at: str | None = None,
+    device: str | None = None,
+    rowid: int | None = None,
+    sentence_id: str | None = None,
+    before_n: int = 5,
+    after_n: int = 5,
+    around_s: float | None = None,
+):
+    """Context window around a hit sentence or timestamp on a single device (db.context_window).
+    When around_s is provided, time-based windowing (clamped to [0, 300] s) takes precedence over before_n/after_n."""
+    if rowid is None and not sentence_id and not at and not conv_id:
+        raise HTTPException(400, "one of rowid, sentence_id, at or conv_id is required")
+    if before_n < 0 or after_n < 0:
+        raise HTTPException(400, "before_n and after_n must be >= 0")
+    if around_s is not None and (not math.isfinite(around_s) or around_s < 0):
+        raise HTTPException(400, "around_s must be finite and >= 0")
+    if at is not None:
+        try:
+            dt.datetime.fromisoformat(at)
+        except ValueError:
+            raise HTTPException(400, "at must be an ISO timestamp") from None
+    return await anyio.to_thread.run_sync(
+        lambda: db.context_window(
+            conv_id=conv_id,
+            at=at,
+            device=device,
+            before_n=before_n,
+            after_n=after_n,
+            around_s=around_s,
+            rowid=rowid,
+            sentence_id=sentence_id,
+        ),
         limiter=threads.DB,
     )
 
