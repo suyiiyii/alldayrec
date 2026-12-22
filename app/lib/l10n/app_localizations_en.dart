@@ -1528,8 +1528,18 @@ class AppLocalizationsEn extends AppLocalizations {
   String get debugTurnOn => 'Turn on';
 
   @override
-  String audioPreparing(Object mb) {
-    return 'Preparing the audio… $mb MB';
+  String audioGenerating(Object seconds) {
+    return 'Generating the audio on the server… ($seconds s elapsed)';
+  }
+
+  @override
+  String audioDownloadingTotal(Object mb, Object total, Object pct) {
+    return 'Downloading $mb / $total MB ($pct%)';
+  }
+
+  @override
+  String audioDownloadingOnly(Object mb) {
+    return 'Downloading $mb MB';
   }
 
   @override

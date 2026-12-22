@@ -10,6 +10,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
+import 'audio_progress.dart';
 import 'consent.dart';
 import 'debug_server.dart';
 import 'l10n/app_localizations.dart';
@@ -379,15 +380,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   /// 导出音频 from a page that cannot share a file itself (web lib/export.ts audioWay: Android, iOS over http): the
   /// conversation's audio from the server with the app's token, into the cache under the server's name for it, then the
-  /// system share sheet. A snack bar says it is coming (the MB so far) and when it failed, also after 15 minutes without
-  /// the whole file. The sheet answers as it opens while the app shared to may still be reading the file: it goes at the
-  /// next export.
+  /// system share sheet. A snack bar says it is coming: the seconds while the server generates the file, then the MB
+  /// that came of the total; and when it failed, also after 15 minutes without the whole file. The sheet answers as it
+  /// opens while the app shared to may still be reading the file: it goes at the next export.
   Future<void> _shareAudio(String id, String fmt) async {
     if (_sharing || !mounted || (fmt != 'm4a' && fmt != 'wav')) return;
     _sharing = true;
-    final l = AppLocalizations.of(context), bar = ScaffoldMessenger.of(context), got = ValueNotifier(0);
-    bar.showSnackBar(SnackBar(behavior: SnackBarBehavior.floating, duration: const Duration(minutes: 16), content: ValueListenableBuilder<int>(
-        valueListenable: got, builder: (_, n, _) => Text(l.audioPreparing((n / 1e6).toStringAsFixed(1))))));
+    final l = AppLocalizations.of(context), bar = ScaffoldMessenger.of(context), got = AudioProgress();
+    bar.showSnackBar(SnackBar(behavior: SnackBarBehavior.floating, duration: const Duration(minutes: 16), content: ListenableBuilder(
+        listenable: got, builder: (_, _) => Text(got.text(l)))));
+    final tick = Timer.periodic(const Duration(seconds: 1), (_) => got.tick());
     final client = http.Client();
     try {
       final dir = Directory('${await Recorder.cacheDir()}/share');
@@ -397,12 +399,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         final r = await client.send(http.Request('GET', Uri.parse('${settings!.server}/api/conversation/${Uri.encodeComponent(id)}/audio?fmt=$fmt'))
           ..headers['Authorization'] = 'Bearer ${settings!.token}');
         if (r.statusCode != 200) throw HttpException('${r.statusCode}');
+        got.received(r.contentLength);
+        tick.cancel();
         final name = RegExp(r'filename="([\w.-]+)"').firstMatch(r.headers['content-disposition'] ?? '')?.group(1) ?? 'AllDayRec.$fmt';
         final file = File('${dir.path}/$name'), sink = file.openWrite();
         try {
           await for (final x in r.stream) {
             sink.add(x);
-            got.value += x.length;
+            got.add(x.length);
           }
         } finally {
           await sink.close();
@@ -416,6 +420,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       bar.showSnackBar(SnackBar(behavior: SnackBarBehavior.floating,
           content: Text(e is HttpException && e.message == '413' ? l.audioTooLong : l.audioFailed)));
     } finally {
+      tick.cancel();
       client.close();
       _sharing = false;
     }

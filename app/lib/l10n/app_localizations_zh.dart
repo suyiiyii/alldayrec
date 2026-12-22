@@ -1466,8 +1466,18 @@ class AppLocalizationsZh extends AppLocalizations {
   String get debugTurnOn => '打开';
 
   @override
-  String audioPreparing(Object mb) {
-    return '正在准备音频… $mb MB';
+  String audioGenerating(Object seconds) {
+    return '服务器正在生成音频…（已等 $seconds 秒）';
+  }
+
+  @override
+  String audioDownloadingTotal(Object mb, Object total, Object pct) {
+    return '下载中 $mb / $total MB（$pct%）';
+  }
+
+  @override
+  String audioDownloadingOnly(Object mb) {
+    return '下载中 $mb MB';
   }
 
   @override
