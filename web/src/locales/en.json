@@ -886,7 +886,8 @@
     "people": "People I talked with",
     "person": "{who}: {note}",
     "autoClosed": "Closed {n} to-do automatically | Closed {n} to-dos automatically",
-    "dueToday": "{n} due today"
+    "dueToday": "{n} due today",
+    "index": "Day index ({n})"
   },
   "record": {
     "recording": "Recording",
