@@ -394,14 +394,28 @@ export interface Calls {
 }
 
 // GET /api/recap: the newest daily recap (server recap.py, written each morning for the day before)
+export interface RecapTopic {
+  title: string;
+  at: string | null; // the sentence the topic starts at
+}
+// One conversation in the day's light L1 index (from conversations + summaries, no LLM call)
+export interface RecapIndexEntry {
+  id: string;
+  start: string;
+  end: string;
+  title: string; // empty when its summary is not written yet
+  participants: string[];
+  topics: RecapTopic[];
+}
 export interface Recap {
   date: string;
   conversations: number;
   headline: string;
-  highlights: { text: string; conv: string | null; participants?: string[] }[];
+  highlights: { text: string; conv: string | null; participants?: string[]; at?: string | null }[];
   todos: TodoView[];
   people: { who: string; note: string }[];
   auto?: { closed: number; due: number }; // todos closed automatically that day, mine due the day after
+  index?: RecapIndexEntry[]; // the day's directory; also there on a day without an LLM recap yet (headline empty)
 }
 // One of my todos with where it came from (server db.todo_view): GET /api/todos/due, a recap's todos
 // a todo's due as said: confirmed (that day, for sure) or tentative (大概, 争取, 看情况)
