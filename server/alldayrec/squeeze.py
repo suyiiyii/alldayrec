@@ -104,7 +104,7 @@ def louder(x: np.ndarray, db: float) -> np.ndarray:
     if gains.min() == gains.max():
         scale = gains[0]
         if x.dtype != np.int16:
-            return x * scale
+            return x.astype(np.float64) * scale
         y = x.astype(np.float64)
         y *= scale
         np.rint(y, out=y)

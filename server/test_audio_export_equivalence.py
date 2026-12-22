@@ -22,6 +22,7 @@ from alldayrec import db
 from alldayrec import gain
 from alldayrec import routes_audio
 from alldayrec import server
+from alldayrec import squeeze
 from alldayrec import store
 
 SR = audio.SR
@@ -449,19 +450,24 @@ def test_randomized_equivalence(tmp_path, monkeypatch, seed):
         else:
             _assert_equiv(np.frombuffer(got, np.int16), np.frombuffer(ref, np.int16), label=f"seed={seed} overlap {fmt}")
 
-    # C2. Phone SILK 20ms: exact sample equivalence (<-60 dB) vs ffmpeg -c:a libopus, and exact length/RMS/correlation
-    #     vs verbatim ffmpeg native opus (accounting for the 2-sample@48kHz SILK resampler group-delay difference).
+    # C2. Phone SILK 20ms: when libopus is active, verify strict sample equivalence (<-60 dB) vs ffmpeg -c:a libopus
+    #     and exact length/RMS/correlation vs verbatim ffmpeg native opus (accounting for the 2-sample@48kHz SILK
+    #     resampler group-delay difference). When libopus is unavailable (_LIBOPUS is None), verify bit-exact match
+    #     with the ffmpeg native opus fallback.
     ph_got = audio.decode(ph_body)
-    ph_ref_lib = _ref_decode(ph_body, opus_decoder="libopus")
     ph_ref_nat = _ref_decode(ph_body)
-    _assert_equiv(ph_got, ph_ref_lib, err_db_limit=-60.0, label=f"seed={seed} silk vs libopus")
-    assert ph_got.shape == ph_ref_nat.shape
-    rms_got = float(np.sqrt(np.mean(ph_got.astype(np.float64) ** 2)))
-    rms_nat = float(np.sqrt(np.mean(ph_ref_nat.astype(np.float64) ** 2)))
-    assert abs(20 * np.log10(rms_got / rms_nat)) < 0.2, f"seed={seed}: SILK RMS drift"
-    # Best lag within +-1 sample at 16 kHz (42 us = 0.67 samples) has correlation > 0.995
-    corr = max(float(np.corrcoef(ph_got[1:-1], ph_ref_nat[1 + lag:len(ph_ref_nat) - 1 + lag])[0, 1]) for lag in (-1, 0, 1))
-    assert corr > 0.995, f"seed={seed}: SILK corr={corr:.5f}"
+    if audio._LIBOPUS is None:
+        _assert_equiv(ph_got, ph_ref_nat, exact=True, label=f"seed={seed} silk fallback")
+    else:
+        ph_ref_lib = _ref_decode(ph_body, opus_decoder="libopus")
+        _assert_equiv(ph_got, ph_ref_lib, err_db_limit=-60.0, label=f"seed={seed} silk vs libopus")
+        assert ph_got.shape == ph_ref_nat.shape
+        rms_got = float(np.sqrt(np.mean(ph_got.astype(np.float64) ** 2)))
+        rms_nat = float(np.sqrt(np.mean(ph_ref_nat.astype(np.float64) ** 2)))
+        assert abs(20 * np.log10(rms_got / rms_nat)) < 0.2, f"seed={seed}: SILK RMS drift"
+        # Best lag within +-1 sample at 16 kHz (42 us = 0.67 samples) has correlation > 0.995
+        corr = max(float(np.corrcoef(ph_got[1:-1], ph_ref_nat[1 + lag:len(ph_ref_nat) - 1 + lag])[0, 1]) for lag in (-1, 0, 1))
+        assert corr > 0.995, f"seed={seed}: SILK corr={corr:.5f}"
 
     # D. Multi-window conversation export across straddling piece boundaries (randomized window size 2.3..3.5s)
     win_ms = int(rng.integers(2300, 3500))
@@ -483,16 +489,23 @@ def test_randomized_equivalence(tmp_path, monkeypatch, seed):
     assert len(got_wav) == expected_len, f"seed={seed}: export length {len(got_wav)} != {expected_len}"
     assert len(decoded_keys) == len(set(decoded_keys)), f"seed={seed}: duplicate cross-window decodes: {decoded_keys}"
 
-    # Build reference multi-window export using verbatim _ref_cut
+    # Build reference multi-window export using verbatim _ref_cut, and also compare fmt="played_s16le" directly
     ref_chunks = []
+    ps16_chunks = []
+    ps16_cache = {}
     for wt in range(exp_a, exp_b, win_ms):
         wms = min(win_ms, exp_b - wt)
         wn = wms * SR // 1000
         wa = at(wt + 200)
-        rw = _ref_cut(wa, wa + dt.timedelta(milliseconds=wms), "wav", rec_dev)
+        wb = wa + dt.timedelta(milliseconds=wms)
+        rw = _ref_cut(wa, wb, "wav", rec_dev)
         ref_chunks.append(np.zeros(wn, np.int16) if rw is None else _pcm_from_wav(rw)[:wn])
+        gw = audio.cut(wa, wb, "played_s16le", rec_dev, cache=ps16_cache)
+        ps16_chunks.append(np.zeros(wn, np.int16) if gw is None else np.frombuffer(gw[:2 * wn], np.int16))
     ref_wav = np.concatenate(ref_chunks)
+    got_ps16 = np.concatenate(ps16_chunks)
     _assert_equiv(got_wav, ref_wav, label=f"seed={seed} export wav (win={win_ms}ms)")
+    _assert_equiv(got_ps16, ref_wav, label=f"seed={seed} played_s16le (win={win_ms}ms)")
 
 
 def test_bean_stereo_and_crc_equivalence(tmp_path):
@@ -537,3 +550,151 @@ def test_per_piece_dehum_vs_whole_window_sensitivity(tmp_path):
         f = v[:len(v) // 160 * 160].reshape(-1, 160).astype(np.float64).mean(0)
         return 10 * np.log10(np.mean(f * f) / 32768 ** 2 + 1e-20)
     assert periodic_rms(got[:2 * SR]) < -85.0 and periodic_rms(got[2 * SR:]) < -85.0
+
+
+def test_louder_float32_fast_path_exact(tmp_path):
+    """squeeze.louder() with float32 input hitting the uniform-gain fast path promotes to float64 and matches the
+    legacy reference sample-for-sample, including after gain.to16() and inside mixed-offset audio.played()."""
+    db.open_db(tmp_path / "louder_f32.db")
+    rng = np.random.default_rng(2026)
+    # Quiet float32 signal where every 10 ms block gets the exact uniform 12 dB gain (fast path)
+    x = (rng.standard_normal(SR * 2) * 500.0).astype(np.float32)
+    got = squeeze.louder(x, PLAY_GAIN_DB)
+    ref = _ref_louder(x, PLAY_GAIN_DB)
+    assert got.dtype == np.float64, f"expected float64, got {got.dtype}"
+    assert np.array_equal(got, ref), f"float32 fast path drifted: max_abs={np.abs(got - ref).max()}"
+    assert np.array_equal(gain.to16(got), gain.to16(ref)), "to16 mismatch on float32 fast path"
+
+    # Mixed calibration offset on a recorder: bare first half runs squeeze.louder() on a float32 slice inside played()
+    dev = "LR-F32-MIX"
+    with db.tx():
+        gain.put(dev, T0 + 1000, 3.0)
+    parts = [(float(T0), x[:SR]), (float(T0 + 1000), x[SR:])]
+    assert np.array_equal(audio.played(parts, dev), _ref_played(parts, dev))
+
+
+def test_ogg_corrupted_crc_fallback(tmp_path):
+    """Corrupted Ogg page CRC must fall back to ffmpeg so upload rejection (bad first page) and tail truncation
+    (bad last page) match legacy behavior identically."""
+    db.open_db(tmp_path / "bad_crc.db")
+    rng = np.random.default_rng(55)
+    pcm = _synth_signal(rng, 2.0, quiet_head_s=0.2, speech_db=-22.0)
+    pkts = _encode_opus_pkts(pcm, "-application", "voip", "-frame_duration", "20", "-b:a", "16k")
+    good = audio.ogg(pkts[:100], 20, 312, 1)
+    assert audio._ogg_opus_parse(good) is not None
+
+    # 1. Corrupt first page CRC (page 0 carries OpusHead): ffmpeg rejects it -> decode() returns None, save() rejects
+    bad_first = bytearray(good)
+    bad_first[22] ^= 0xFF
+    bad_first = bytes(bad_first)
+    assert audio._ogg_opus_parse(bad_first) is None
+    assert _ref_decode(bad_first) is None
+    assert audio.decode(bad_first) is None
+    assert audio.save("PH-BADCRC", T0, bad_first, "audio/ogg") is None
+
+    # 2. Corrupt last page payload/CRC: ffmpeg drops the last 20 ms page -> decode() matches _ref_decode() bit-exact
+    last_page = good.rindex(b"OggS")
+    bad_last = bytearray(good)
+    bad_last[last_page + 22] ^= 0xFF
+    bad_last = bytes(bad_last)
+    assert audio._ogg_opus_parse(bad_last) is None
+    ref_last = _ref_decode(bad_last)
+    got_last = audio.decode(bad_last)
+    assert ref_last is not None and got_last is not None
+    assert len(got_last) < len(audio.decode(good)), "corrupted last page must be dropped"
+    _assert_equiv(got_last, ref_last, exact=True, label="bad last page CRC fallback")
+
+
+def test_fallback_without_libopus(tmp_path, monkeypatch):
+    """When libopus is unavailable (_LIBOPUS is None), decode()/cut()/export fall back cleanly to ffmpeg and match
+    the legacy reference bit-for-bit across recorder CELT, phone SILK, stereo Bean, and AAC."""
+    t = db.open_db(tmp_path / "no_libopus.db")
+    monkeypatch.setattr(core, "TENANTS", [t])
+    monkeypatch.setattr(audio, "_LIBOPUS", None)
+
+    rng = np.random.default_rng(314)
+    rec_pcm = np.concatenate([
+        _synth_signal(rng, 2.0, quiet_head_s=0.9, hum_db=-72.0, hum_phase=0.5),
+        _synth_signal(rng, 2.0, quiet_head_s=0.0, hum_db=-72.0, hum_phase=2.0),
+        _synth_signal(rng, 2.0, quiet_head_s=0.8, hum_db=-72.0, hum_phase=1.0),
+    ])
+    rec_pkts = _encode_opus_pkts(rec_pcm, "-application", "lowdelay", "-frame_duration", "10", "-b:a", "32k")
+    _save_piece("LR-FB", T0, audio.ogg(rec_pkts[:200], 10, 0, 1), "ogg")
+    _save_piece("LR-FB", T0 + 2000, audio.ogg(rec_pkts[200:400], 10, 0, 1), "ogg")
+    _save_piece("LR-FB", T0 + 5000, audio.ogg(rec_pkts[400:600], 10, 0, 1), "ogg")
+    with db.tx() as c:
+        c.execute("INSERT OR IGNORE INTO cold_starts (device, start_ms) VALUES (?, ?)", ("LR-FB", T0 + 5000))
+
+    ph_pkts = _encode_opus_pkts(_synth_signal(rng, 2.0, speech_db=-22.0), "-application", "voip", "-frame_duration", "20", "-b:a", "16k")
+    _save_piece("PH-FB", T0, audio.ogg(ph_pkts[:100], 20, 312, 1), "ogg")
+
+    aac_pcm = _synth_signal(rng, 1.5, speech_db=-20.0)
+    _save_piece("AAC-FB", T0, _encode_aac(aac_pcm), "aac", n=len(aac_pcm))
+
+    at = lambda ms: dt.datetime.fromtimestamp(ms / 1000)
+    for dev, end_ms in (("LR-FB", 6800), ("PH-FB", 1800), ("AAC-FB", 1400)):
+        for fmt in ("s16le", "wav"):
+            got = audio.cut(at(T0 + 200), at(T0 + end_ms), fmt, dev)
+            ref = _ref_cut(at(T0 + 200), at(T0 + end_ms), fmt, dev)
+            if fmt == "wav":
+                _assert_equiv(_pcm_from_wav(got), _pcm_from_wav(ref), exact=True, label=f"fallback {dev} {fmt}")
+            else:
+                _assert_equiv(np.frombuffer(got, np.int16), np.frombuffer(ref, np.int16), exact=True, label=f"fallback {dev} {fmt}")
+        got_ps16 = audio.cut(at(T0 + 200), at(T0 + end_ms), "played_s16le", dev)
+        ref_wav = _pcm_from_wav(_ref_cut(at(T0 + 200), at(T0 + end_ms), "wav", dev))
+        _assert_equiv(np.frombuffer(got_ps16, np.int16), ref_wav, exact=True, label=f"fallback {dev} played_s16le")
+
+
+def test_ds48_to_16_boundary_samples():
+    """_ds48_to_16 must match ffmpeg libswresample to <= 1 LSB on the first 50 samples, last 50 samples,
+    and full array across lengths mod 3 (catches off-by-one boundary reflection regressions)."""
+    rng = np.random.default_rng(999)
+    for n48 in (4800, 4801, 4802, 24000):
+        # Loud broadband signal right up to sample 0 and sample n48-1 so edge padding errors cannot hide
+        pcm48 = (rng.standard_normal(n48) * 0.25).astype(np.float32)
+        ref = np.frombuffer(subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-f", "f32le", "-ar", "48000", "-ac", "1", "-i", "pipe:0",
+             "-f", "s16le", "-ar", "16000", "-ac", "1", "pipe:1"],
+            input=pcm48.tobytes(), capture_output=True, check=True,
+        ).stdout, np.int16)
+        got = audio._ds48_to_16(pcm48)
+        assert len(got) == len(ref), f"n48={n48}: len {len(got)} != {len(ref)}"
+        diff = np.abs(got.astype(np.int32) - ref.astype(np.int32))
+        assert diff[:50].max() <= 1, f"n48={n48}: head50 max_abs={diff[:50].max()} ({diff[:10]})"
+        assert diff[-50:].max() <= 1, f"n48={n48}: tail50 max_abs={diff[-50:].max()} ({diff[-10:]})"
+        assert diff.max() <= 1, f"n48={n48}: full max_abs={diff.max()}"
+
+
+def test_export_cache_eviction(tmp_path, monkeypatch):
+    """Per-export cache in cut() must evict stale pieces after every window so memory stays bounded regardless
+    of conversation length, while still decoding boundary-straddling pieces only once."""
+    db.open_db(tmp_path / "cache_evict.db")
+    rng = np.random.default_rng(404)
+    # 12 contiguous 2 s pieces (0..24 s) + 1 overlapping 3 s piece at 5 s
+    pkts = _encode_opus_pkts(_synth_signal(rng, 24.0, speech_db=-25.0), "-application", "lowdelay", "-frame_duration", "10", "-b:a", "32k")
+    for k in range(12):
+        _save_piece("LR-CACHE", T0 + k * 2000, audio.ogg(pkts[k * 200:(k + 1) * 200], 10, 0, 1), "ogg")
+    _save_piece("LR-CACHE", T0 + 5000, audio.ogg(pkts[500:800], 10, 0, 1), "ogg")
+
+    decoded = []
+    orig_samples = audio.samples
+    monkeypatch.setattr(audio, "samples", lambda p: decoded.append((p["device"], p["start_ms"])) or orig_samples(p))
+
+    at = lambda ms: dt.datetime.fromtimestamp(ms / 1000)
+    cache = {}
+    win_ms = 3000
+    for w_idx in range(8):
+        wt = T0 + w_idx * win_ms
+        wa = at(wt + 200)
+        wb = wa + dt.timedelta(milliseconds=win_ms)
+        cut_end_ms = wt + win_ms + 400
+        out = audio.cut(wa, wb, "played_s16le", "LR-CACHE", cache=cache)
+        assert out is not None
+        pieces_cache = cache["pieces"]
+        # Bounded: never accumulates pieces from past windows (at most the straddling piece(s) at the right edge)
+        assert len(pieces_cache) <= 2, f"window {w_idx}: cache not evicted ({len(pieces_cache)} entries: {list(pieces_cache)})"
+        for (_, p_start), arr in pieces_cache.items():
+            assert arr is not None and p_start + len(arr) * 1000 / SR > cut_end_ms - 500, (
+                f"window {w_idx}: stale piece {(p_start - T0)}ms still in cache at cut_end={(cut_end_ms - T0)}ms"
+            )
+    assert len(decoded) == len(set(decoded)), f"duplicate cross-window decodes: {decoded}"

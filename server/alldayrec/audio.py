@@ -288,12 +288,21 @@ def _load_libopus():
 _LIBOPUS = _load_libopus()
 
 
+def _ogg_page_crc(data: bytes, start: int, end: int) -> int:
+    """Ogg CRC-32 of page data[start:end] with checksum field [start+22:start+26] treated as zero."""
+    c = zlib.crc32(data[start:start + 22].translate(_REV_BYTE), 0xFFFFFFFF)
+    c = zlib.crc32(b"\x00\x00\x00\x00", c)
+    c = zlib.crc32(data[start + 26:end].translate(_REV_BYTE), c) ^ 0xFFFFFFFF
+    return ((_REV_BYTE[c & 0xFF] << 24) | (_REV_BYTE[(c >> 8) & 0xFF] << 16)
+            | (_REV_BYTE[(c >> 16) & 0xFF] << 8) | _REV_BYTE[(c >> 24) & 0xFF])
+
+
 def _ogg_opus_parse(data: bytes) -> tuple[list[bytes], int] | None:
-    """Single-stream Ogg parser returning (packets, last_granule), or None on malformed / chained streams."""
+    """Single-stream Ogg parser returning (packets, last_granule), or None on malformed / bad-CRC / chained streams."""
     out, cur, i, end = [], bytearray(), 0, len(data)
     last_granule, serial = -1, None
     while i + 27 <= end and data[i:i + 4] == b"OggS":
-        granule, s = struct.unpack_from("<qI", data, i + 6)
+        granule, s, stored_crc = struct.unpack_from("<qI4xI", data, i + 6)
         if serial is None:
             serial = s
         elif s != serial:
@@ -301,13 +310,18 @@ def _ogg_opus_parse(data: bytes) -> tuple[list[bytes], int] | None:
         if granule >= 0:
             last_granule = granule
         n = data[i + 26]
-        j = i + 27 + n
-        if j > end:
+        hdr_end = i + 27 + n
+        if hdr_end > end:
             return None
-        for size in data[i + 27:j]:
+        segs = data[i + 27:hdr_end]
+        page_end = hdr_end + sum(segs)
+        if page_end > end:
+            return None
+        if _ogg_page_crc(data, i, page_end) != stored_crc:
+            return None  # corrupted page CRC: fall back to ffmpeg for exact legacy rejection / truncation
+        j = hdr_end
+        for size in segs:
             nxt = j + size
-            if nxt > end:
-                return None
             if not cur and size < 255:
                 out.append(data[j:nxt])
             else:
@@ -316,7 +330,7 @@ def _ogg_opus_parse(data: bytes) -> tuple[list[bytes], int] | None:
                     out.append(bytes(cur))
                     cur.clear()
             j = nxt
-        i = j
+        i = page_end
     if i != end or cur or serial is None:
         return None
     return out, last_granule
@@ -1240,7 +1254,8 @@ def cut(a: dt.datetime, b: dt.datetime, fmt: str, device: str | None = None, pla
         if x is not None and len(x):
             parts.append((off + lo, x, p["device"]))
     if cached_pieces is not None:
-        # Keep only pieces that could overlap the next window (bounded to <=1 piece per device)
+        # Keep only pieces extending past the current window (bounded to pieces straddling the right edge,
+        # including any overlapping pieces there, so cache size never grows with conversation length)
         stale = [k for k, v in cached_pieces.items()
                  if v is None or k[1] + len(v) * 1000 / SR <= cut_end_ms - 500]
         for k in stale:
