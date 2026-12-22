@@ -114,7 +114,8 @@ def test_tools_and_paging():
                   {"conversation": CID, "sentence": None, "at": None, "speaker": None, "quote": "我今天改", "kind": "decision", "text": "今天改"}], ev
     assert "structuredContent" not in rpc("tools/call", name="day", arguments={"date": "2026-10-01"})["result"]
     schemas = {t["name"]: t.get("outputSchema") for t in m.TOOL_LIST}
-    assert schemas["grep"] == schemas["conversation"] == m.EVIDENCE and not schemas["day"]
+    assert schemas["conversation"] == m.EVIDENCE and schemas["grep"] == m.GREP_EVIDENCE and not schemas["day"]
+    assert "windows" not in schemas["conversation"]["properties"] and "windows" in schemas["grep"]["properties"]
     assert all("搜不到不代表没说过" in t["description"] or "找不到不代表没说过" in t["description"] for t in m.TOOL_LIST if t["name"] in ("search", "grep"))
     at, _ = tool("transcript_at", date="2026-10-01", start="10:00", end="10:00")
     assert "## phone" in at and "## LR-X1-567E" in at and "原文 61 句" in at, at[:200]
@@ -327,9 +328,13 @@ def test_mcp_transcript_at_seconds_around_s_device_and_media_view(tmp_path):
     assert tool("transcript_at", date="2026-10-01", start="10:00:05")[1]
     assert tool("transcript_at", date="2026-10-01", start="10:00:05", around_s=-1)[1]
 
-    # Tool descriptions cover bigram, case-insensitivity, multi-word AND, local_terms
+    # Tool descriptions cover bigram, case-insensitivity, multi-word AND, local_terms, non-substring default, sound sort note
     tools = {x["name"]: x for x in m.tool_list(True)}
     for name in ("search", "grep"):
         desc = tools[name]["description"]
         assert "二元组" in desc and "大小写" in desc and "AND" in desc and "local_terms" in desc
+    assert "不再是字面子串" in tools["grep"]["description"] and "exact=true" in tools["grep"]["description"]
     assert "HH:MM:SS" in tools["transcript_at"]["description"] and "media_view" in tools["transcript_at"]["description"]
+    # When sound is enabled, search tool schema documents that sound forces chronological order
+    raw_search = next(x for x in m.TOOL_LIST if x["name"] == "search")
+    assert "sort=relevance" in raw_search["inputSchema"]["properties"]["sound"]["description"]

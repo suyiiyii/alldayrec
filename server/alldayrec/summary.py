@@ -162,11 +162,13 @@ def media_suffix(kind: str | None) -> str:
     return "（外放）" if kind == "media" else "（广播）" if kind == "broadcast" else ""
 
 
-def transcript(rows: list[dict], s: dict | None = None, summaries: dict[str, dict | None] | None = None) -> str:
+def transcript(rows: list[dict], s: dict | None | bool = None, summaries: dict[str, dict | None] | None = None) -> str:
     """Only what any recording has: who spoke is known, who was spoken to is the model's call. With its summary s,
     per-conversation summaries, or pre-tagged row['media'] (an agent's read, tenant "media_view"): a line played aloud
-    or broadcast marked so (外放, 广播)."""
+    or broadcast marked so (外放, 广播). Explicit s=False suppresses media marks even when rows carry a 'media' tag."""
     def tag(r: dict) -> str:
+        if s is False:
+            return ""
         if s:
             return media_suffix(media_kind(r, s))
         if summaries is not None:

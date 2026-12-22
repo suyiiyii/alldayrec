@@ -970,62 +970,57 @@ def search_sentences(
 
 CONTEXT_WINDOW_MAX_N = 50
 CONTEXT_WINDOW_MAX_S = 300.0
+_ANY_SOURCE = object()
+_WIN_COLS = "rowid, id, start, end, speaker, text, source"
 
 
-def _parse_iso_naive(s: str) -> dt.datetime:
-    d = dt.datetime.fromisoformat(s)
-    return d.replace(tzinfo=None) if d.tzinfo is not None else d
+def _normalize_at(s: str) -> tuple[str, dt.datetime]:
+    """Parse and normalize a local ISO timestamp (no timezone allowed; space -> 'T'; date-only -> 00:00:00)."""
+    d = dt.datetime.fromisoformat(s.strip())
+    if d.tzinfo is not None:
+        raise ValueError("at must be a local timestamp without timezone")
+    spec = "seconds" if d.microsecond == 0 else ("milliseconds" if d.microsecond % 1000 == 0 else "microseconds")
+    return d.isoformat(timespec=spec), d
 
 
 def _source_clause(src: str | None) -> tuple[str, tuple]:
     return ("source IS NULL", ()) if src is None else ("source = ?", (src,))
 
 
-def _pick_anchor_row(
-    prev_row: tuple | None,
-    next_row: tuple | None,
-    at_str: str,
-    at_dt: dt.datetime,
-) -> tuple | None:
-    """Choose the anchor sentence between the last row < at and first row >= at."""
-    if prev_row is None:
-        return next_row
-    if next_row is None:
-        return prev_row
-    if next_row[2] == at_str or (len(at_str) == 19 and next_row[2][:19] == at_str):
-        return next_row
-    prev_start_dt = _parse_iso_naive(prev_row[2])
-    prev_end_dt = _parse_iso_naive(prev_row[3]) if prev_row[3] else prev_start_dt
-    if prev_start_dt <= at_dt <= prev_end_dt:
-        return prev_row
-    next_start_dt = _parse_iso_naive(next_row[2])
-    if abs((next_start_dt - at_dt).total_seconds()) <= abs((at_dt - prev_start_dt).total_seconds()):
-        return next_row
-    return prev_row
-
-
-def _pick_anchor_in_window(rows: list[tuple], at_str: str, at_dt: dt.datetime) -> int | None:
-    """Choose which rowid in an already-fetched time window is marked `hit=True` for timestamp `at_str`."""
+def _pick_anchor(candidates: list[tuple | None], at_dt: dt.datetime) -> tuple | None:
+    """Pick anchor for `at_dt`: exact match > covering sentence > nearest (ties favor start >= at_dt, then rowid)."""
+    rows = sorted((r for r in candidates if r is not None), key=lambda r: (r[2], r[0]))
     if not rows:
         return None
     for r in rows:
-        if r[2] == at_str or (len(at_str) == 19 and r[2][:19] == at_str):
-            return r[0]
+        if dt.datetime.fromisoformat(r[2]) == at_dt:
+            return r
     for r in rows:
-        st_dt = _parse_iso_naive(r[2])
-        en_dt = _parse_iso_naive(r[3]) if r[3] else st_dt
-        if st_dt <= at_dt <= en_dt:
-            return r[0]
-    best = min(rows, key=lambda r: (abs((_parse_iso_naive(r[2]) - at_dt).total_seconds()), r[2], r[0]))
-    return best[0]
+        st = dt.datetime.fromisoformat(r[2])
+        if st <= at_dt <= (dt.datetime.fromisoformat(r[3]) if r[3] else st):
+            return r
+    return min(rows, key=lambda r: (abs(d := (dt.datetime.fromisoformat(r[2]) - at_dt).total_seconds()), 0 if d >= 0 else 1, r[2], r[0]))
+
+
+def _nearest_row(cur: sqlite3.Cursor, at_iso: str, at_dt: dt.datetime, src=_ANY_SOURCE,
+                 lo_dt: dt.datetime | None = None, hi_dt: dt.datetime | None = None) -> tuple | None:
+    """Find the anchor row nearest to `at_iso`, optionally scoped to `src` and `[lo_dt, hi_dt]`."""
+    src_sql, src_args = ("", ()) if src is _ANY_SOURCE else _source_clause(src)
+    pre = f"{src_sql} AND " if src_sql else ""
+    hi_cond, hi_args = (" AND start <= ?", (hi_dt.isoformat(timespec="seconds") + ".999999",)) if hi_dt else ("", ())
+    lo_cond, lo_args = (" AND start >= ?", (lo_dt.isoformat(timespec="seconds"),)) if lo_dt else ("", ())
+    nr = cur.execute(f"SELECT {_WIN_COLS} FROM sentences WHERE {pre}start >= ?{hi_cond} ORDER BY start ASC, rowid ASC LIMIT 1",
+                     (*src_args, at_iso, *hi_args)).fetchone()
+    pr = cur.execute(f"SELECT {_WIN_COLS} FROM sentences WHERE {pre}start < ?{lo_cond} ORDER BY start DESC, rowid DESC LIMIT 1",
+                     (*src_args, at_iso, *lo_args)).fetchone()
+    if lo_dt is not None and hi_dt is not None:
+        nr = nr if nr and lo_dt <= dt.datetime.fromisoformat(nr[2]) <= hi_dt else None
+        pr = pr if pr and lo_dt <= dt.datetime.fromisoformat(pr[2]) <= hi_dt else None
+    return _pick_anchor([pr, nr], at_dt)
 
 
 def annotate_media(rows: list[dict], c: sqlite3.Connection | None = None) -> list[dict]:
-    """Attach per-row `media` ('media' | 'broadcast' | None) from each row's own conversation summary.
-
-    Only queries summaries when `tenant.T().media_view` is enabled; otherwise sets `media=None` with zero extra reads.
-    Resolves `conv_id` when missing on input rows so callers like `transcript_at` can reuse the exact same logic.
-    """
+    """Attach per-row `media` ('media' | 'broadcast' | None) from each row's own conversation summary."""
     if not rows:
         return rows
     if not tenant.T().media_view:
@@ -1044,295 +1039,162 @@ def annotate_media(rows: list[dict], c: sqlite3.Connection | None = None) -> lis
         cur.row_factory = None
         for i in range(0, len(unique_cids), 500):
             chunk = unique_cids[i : i + 500]
-            ph = ",".join("?" * len(chunk))
-            for cid, body in cur.execute(
-                f"SELECT conversation, body FROM summaries WHERE conversation IN ({ph})", chunk
-            ).fetchall():
+            for cid, body in cur.execute(f"SELECT conversation, body FROM summaries WHERE conversation IN ({','.join('?' * len(chunk))})", chunk):
                 try:
                     summ_map[cid] = json.loads(body) if body else None
                 except (TypeError, ValueError):
                     summ_map[cid] = None
     from alldayrec import summary
-
     for r in rows:
         r["media"] = summary.media_kind(r, summ_map.get(r.get("conv_id")))
     return rows
 
 
-def context_window(
-    conv_id: str | None = None,
-    at: str | None = None,
-    device: str | None = None,
-    before_n: int = 5,
-    after_n: int = 5,
-    around_s: float | None = None,
-    rowid: int | None = None,
-    sentence_id: str | None = None,
-) -> list[dict]:
-    """Fetch a single-device transcript window around a hit sentence or timestamp.
-
-    Anchor precedence: `rowid` > `sentence_id` > `at` (falling back to `conv_id`'s start when `at` is omitted).
-    Window mode precedence: when `around_s` is not None, time-based windowing `[anchor - around_s, anchor + around_s]`
-    (clamped to `[0, 300]` seconds) takes precedence over `before_n` / `after_n`. When `around_s` is None,
-    sentence-count windowing uses `before_n` and `after_n` (default 5, each clamped to `[0, 50]`).
-
-    Device semantics: rows are always queried strictly from one `sentences.source` via the `sentences_source_start`
-    index and ordered deterministically by `(start ASC, rowid ASC)`. Windows may cross conversation and day
-    boundaries, but never mix sentences across devices. When `device` is None, the source is inferred from `rowid`,
-    `sentence_id`, `conv_id`, or the anchor sentence at `at` (preserving `source IS NULL` vs `source = ''` for
-    imported recordings). Passing `device=""` explicitly selects empty-device recordings (`source = ''` or
-    `source IS NULL`).
-
-    Each returned dict contains: `rowid`, `id`, `start`, `end`, `speaker`, `text`, `source`, `conv_id`, `hit`,
-    and `media` (`"media"` | `"broadcast"` | `None`, evaluated per row's own conversation summary via
-    `summary.media_kind` when `tenant.T().media_view` is enabled).
-    """
-    c = conn()
-    cur = c.cursor()
-    cur.row_factory = None
-
+def _resolve_anchor(c: sqlite3.Connection, cur: sqlite3.Cursor, *, conv_id: str | None, at: str | None,
+                    device: str | None, sec: float | None, rowid: int | None, sentence_id: str | None):
+    """Resolve `(source, anchor_row, center_dt)` for `context_window`, or None if unanchored."""
     conv = conversation(conv_id) if conv_id else None
     if conv_id and conv is None:
-        return []
+        return None
+    dev = device or None
+    if rowid is not None:
+        row = cur.execute(f"SELECT {_WIN_COLS} FROM sentences WHERE rowid = ?", (int(rowid),)).fetchone()
+        return None if (row is None or (dev is not None and row[6] != dev)) else (row[6], row, dt.datetime.fromisoformat(row[2]))
+    if sentence_id:
+        src = dev if dev is not None else (conv.get("device") if conv else None)
+        sql, args = ((f"SELECT {_WIN_COLS} FROM sentences WHERE id = ? AND source = ? ORDER BY start ASC, rowid ASC LIMIT 1", (sentence_id, src))
+                     if src is not None else (f"SELECT {_WIN_COLS} FROM sentences WHERE id = ? ORDER BY start ASC, rowid ASC LIMIT 1", (sentence_id,)))
+        row = cur.execute(sql, args).fetchone()
+        return None if row is None else (row[6], row, dt.datetime.fromisoformat(row[2]))
+    raw_at = at if at else (conv["start"] if conv else None)
+    if not raw_at:
+        return None
+    center_iso, center_dt = _normalize_at(raw_at)
+    lo_dt = center_dt - dt.timedelta(seconds=sec) if sec is not None else None
+    hi_dt = center_dt + dt.timedelta(seconds=sec) if sec is not None else None
+    anchor_row: tuple | None = None
+    if dev is not None:
+        src = dev
+    elif conv is not None and conv.get("device") is not None:
+        src = conv["device"]
+    elif conv is not None:
+        _, all_conv_idx, _ = _all_convs_cached(c)
+        cur.execute(f"SELECT {_WIN_COLS} FROM sentences WHERE start >= ? AND start <= ? ORDER BY start ASC, rowid ASC", (conv["start"], conv["end"]))
+        first_owned = next((r for r in cur if _resolve_conv(all_conv_idx, r[6], r[2]) == conv["id"]), None)
+        if first_owned is None:
+            return None
+        src = first_owned[6]
+    else:
+        ref = _nearest_row(cur, center_iso, center_dt, lo_dt=lo_dt, hi_dt=hi_dt)
+        if ref is None:
+            return None
+        src, anchor_row = ref[6], (ref if sec is None else None)
+    if sec is None and anchor_row is None:
+        anchor_row = _nearest_row(cur, center_iso, center_dt, src=src)
+        if anchor_row is None:
+            return None
+    return src, anchor_row, center_dt
 
-    use_time = around_s is not None
-    sec = 0.0
-    if use_time:
+
+def _fetch_window_rows(cur: sqlite3.Cursor, source: str | None, anchor_row: tuple | None,
+                       center_dt: dt.datetime, before_n: int, after_n: int, sec: float | None) -> tuple[list[tuple], int | None]:
+    """Fetch single-device window rows (by time `sec` or count) and return `(rows, hit_rowid)`."""
+    src_sql, src_args = _source_clause(source)
+    if sec is not None:
+        lo_dt, hi_dt = center_dt - dt.timedelta(seconds=sec), center_dt + dt.timedelta(seconds=sec)
+        raw = cur.execute(
+            f"SELECT {_WIN_COLS} FROM sentences WHERE {src_sql} AND start >= ? AND start <= ? ORDER BY start ASC, rowid ASC",
+            (*src_args, lo_dt.isoformat(timespec="seconds"), hi_dt.isoformat(timespec="seconds") + ".999999"),
+        ).fetchall()
+        win = [r for r in raw if lo_dt <= dt.datetime.fromisoformat(r[2]) <= hi_dt]
+        if not win:
+            return [], None
+        hit_rid = anchor_row[0] if anchor_row is not None else (_pick_anchor(win, center_dt) or (None,))[0]
+        return win, hit_rid
+
+    assert anchor_row is not None
+    bn, an = max(0, min(int(before_n), CONTEXT_WINDOW_MAX_N)), max(0, min(int(after_n), CONTEXT_WINDOW_MAX_N))
+    before = cur.execute(
+        f"SELECT {_WIN_COLS} FROM sentences WHERE {src_sql} AND (start, rowid) < (?, ?) ORDER BY start DESC, rowid DESC LIMIT ?",
+        (*src_args, anchor_row[2], anchor_row[0], bn),
+    ).fetchall() if bn > 0 else []
+    after = cur.execute(
+        f"SELECT {_WIN_COLS} FROM sentences WHERE {src_sql} AND (start, rowid) > (?, ?) ORDER BY start ASC, rowid ASC LIMIT ?",
+        (*src_args, anchor_row[2], anchor_row[0], an),
+    ).fetchall() if an > 0 else []
+    return list(reversed(before)) + [anchor_row] + after, anchor_row[0]
+
+
+def _hydrate_window_rows(c: sqlite3.Connection, rows: list[tuple], hit_rowids: list[int | None]) -> list[dict]:
+    if not rows:
+        return []
+    cids, _ = _resolve_conv_for_rows(c, [(r[6], r[2]) for r in rows])
+    return annotate_media([
+        {"rowid": r[0], "id": r[1], "start": r[2], "end": r[3], "speaker": r[4], "text": r[5],
+         "source": r[6], "conv_id": cid, "hit": r[0] == hit_rid, "media": None}
+        for r, cid, hit_rid in zip(rows, cids, hit_rowids)
+    ], c)
+
+
+def context_window(conv_id: str | None = None, at: str | None = None, device: str | None = None,
+                   before_n: int = 5, after_n: int = 5, around_s: float | None = None,
+                   rowid: int | None = None, sentence_id: str | None = None) -> list[dict]:
+    """Fetch a single-device transcript window around a hit sentence or local timestamp.
+
+    Anchor precedence: `rowid` > `sentence_id` > `at` (falling back to `conv_id`'s start when `at` is omitted).
+    `at` normalization: parsed once as a local ISO timestamp (timezone offsets like 'Z' / '+08:00' raise ValueError;
+    space-separated date/time is normalized to 'T'; date-only 'YYYY-MM-DD' becomes '00:00:00').
+    Window mode precedence: when `around_s` is not None, `[center - around_s, center + around_s]` (clamped to
+    `[0, 300]` s) takes precedence over `before_n` / `after_n` (default 5, each clamped to `[0, 50]`).
+    Single-device via `sentences_source_start(source, start)` in `(start ASC, rowid ASC)` order; empty/None `device`
+    infers source from the anchor (for `device=None` legacy conversations, from the first sentence owned by it).
+    Each dict has `rowid`, `id`, `start`, `end`, `speaker`, `text`, `source`, `conv_id`, `hit`, `media`.
+    """
+    sec: float | None = None
+    if around_s is not None:
         val = float(around_s)
         if val != val or val in (float("inf"), float("-inf")):
             raise ValueError("around_s must be finite")
         sec = max(0.0, min(val, CONTEXT_WINDOW_MAX_S))
+    c = conn()
+    cur = c.cursor()
+    cur.row_factory = None
+    resolved = _resolve_anchor(c, cur, conv_id=conv_id, at=at, device=device, sec=sec, rowid=rowid, sentence_id=sentence_id)
+    if resolved is None:
+        return []
+    win_rows, hit_rid = _fetch_window_rows(cur, *resolved, before_n, after_n, sec)
+    return _hydrate_window_rows(c, win_rows, [hit_rid] * len(win_rows))
 
-    anchor_row: tuple | None = None
-    anchor_rowid: int | None = None
-    anchor_source: str | None = None
-    center_iso: str | None = None
 
-    if rowid is not None:
-        anchor_row = cur.execute(
-            "SELECT rowid, id, start, end, speaker, text, source FROM sentences WHERE rowid = ?",
-            (int(rowid),),
-        ).fetchone()
-        if anchor_row is None:
-            return []
-        if device is not None:
-            if device == "":
-                if anchor_row[6] not in (None, ""):
-                    return []
-            elif anchor_row[6] != device:
-                return []
-        anchor_rowid = anchor_row[0]
-        center_iso = anchor_row[2]
-        anchor_source = anchor_row[6]
-    elif sentence_id:
-        clauses, args = ["id = ?"], [sentence_id]
-        if device is not None:
-            if device == "":
-                clauses.append("(source IS NULL OR source = '')")
-            else:
-                clauses.append("source = ?")
-                args.append(device)
-        elif conv is not None and conv.get("device") is not None:
-            clauses.append("source = ?")
-            args.append(conv["device"])
-        cands = cur.execute(
-            f"SELECT rowid, id, start, end, speaker, text, source FROM sentences WHERE {' AND '.join(clauses)}"
-            " ORDER BY start ASC, rowid ASC",
-            args,
-        ).fetchall()
-        if not cands:
-            return []
-        if conv is not None:
-            in_conv = [r for r in cands if conv["start"] <= r[2] <= conv["end"]]
-            if in_conv:
-                cands = in_conv
-        if at:
-            at_dt = _parse_iso_naive(at)
-            exact = [r for r in cands if r[2] == at or (len(at) == 19 and r[2][:19] == at)]
-            anchor_row = exact[0] if exact else min(
-                cands, key=lambda r: (abs((_parse_iso_naive(r[2]) - at_dt).total_seconds()), r[2], r[0])
-            )
-        else:
-            anchor_row = cands[0]
-        anchor_rowid = anchor_row[0]
-        center_iso = anchor_row[2]
-        anchor_source = anchor_row[6]
-    else:
-        center_iso = at if at else (conv["start"] if conv else None)
-        if not center_iso:
-            return []
-        center_dt = _parse_iso_naive(center_iso)
-        lo_dt = center_dt - dt.timedelta(seconds=sec) if use_time else None
-        hi_dt = center_dt + dt.timedelta(seconds=sec) if use_time else None
-        sql_lo = lo_dt.isoformat(timespec="seconds") if lo_dt is not None else ""
-        sql_hi = (hi_dt.isoformat(timespec="seconds") + ".999999") if hi_dt is not None else ""
-
-        def _nearest_for_source(src: str | None) -> tuple | None:
-            src_sql, src_args = _source_clause(src)
-            if use_time:
-                nr = cur.execute(
-                    f"SELECT rowid, id, start, end, speaker, text, source FROM sentences"
-                    f" WHERE {src_sql} AND start >= ? AND start <= ? ORDER BY start ASC, rowid ASC LIMIT 1",
-                    (*src_args, center_iso, sql_hi),
-                ).fetchone()
-                pr = cur.execute(
-                    f"SELECT rowid, id, start, end, speaker, text, source FROM sentences"
-                    f" WHERE {src_sql} AND start < ? AND start >= ? ORDER BY start DESC, rowid DESC LIMIT 1",
-                    (*src_args, center_iso, sql_lo),
-                ).fetchone()
-                if nr is not None and not (lo_dt <= _parse_iso_naive(nr[2]) <= hi_dt):
-                    nr = None
-                if pr is not None and not (lo_dt <= _parse_iso_naive(pr[2]) <= hi_dt):
-                    pr = None
-            else:
-                nr = cur.execute(
-                    f"SELECT rowid, id, start, end, speaker, text, source FROM sentences"
-                    f" WHERE {src_sql} AND start >= ? ORDER BY start ASC, rowid ASC LIMIT 1",
-                    (*src_args, center_iso),
-                ).fetchone()
-                pr = cur.execute(
-                    f"SELECT rowid, id, start, end, speaker, text, source FROM sentences"
-                    f" WHERE {src_sql} AND start < ? ORDER BY start DESC, rowid DESC LIMIT 1",
-                    (*src_args, center_iso),
-                ).fetchone()
-            return _pick_anchor_row(pr, nr, center_iso, center_dt)
-
-        if device is not None and device != "":
-            anchor_source = device
-        elif device == "":
-            # Explicitly empty device: check `source = ''` and `source IS NULL`, never mixing them
-            cand_empty = _nearest_for_source("")
-            cand_null = _nearest_for_source(None)
-            if cand_empty is None and cand_null is None:
-                return []
-            chosen = _pick_anchor_row(cand_empty, cand_null, center_iso, center_dt)
-            if cand_empty is not None and cand_null is not None:
-                # Compare distances directly (order of prev/next doesn't apply across two sources)
-                d_empty = abs((_parse_iso_naive(cand_empty[2]) - center_dt).total_seconds())
-                d_null = abs((_parse_iso_naive(cand_null[2]) - center_dt).total_seconds())
-                chosen = cand_empty if d_empty <= d_null else cand_null
-            anchor_source = chosen[6]
-            if not use_time:
-                anchor_row = chosen
-                anchor_rowid = chosen[0]
-        elif conv is not None and conv.get("device") is not None:
-            anchor_source = conv["device"]
-        elif conv is not None:
-            # Conversation with device=None (legacy/imported): resolve an anchor sentence owned by `conv`
-            _, all_conv_idx, _ = _all_convs_cached(c)
-            in_conv_rows = cur.execute(
-                "SELECT rowid, id, start, end, speaker, text, source FROM sentences"
-                " WHERE start >= ? AND start <= ? ORDER BY start ASC, rowid ASC",
-                (conv["start"], conv["end"]),
-            ).fetchall()
-            owned = [r for r in in_conv_rows if _resolve_conv(all_conv_idx, r[6], r[2]) == conv["id"]]
-            if not owned:
-                return []
-            pr = next((r for r in reversed(owned) if r[2] < center_iso), None)
-            nr = next((r for r in owned if r[2] >= center_iso), None)
-            ref = _pick_anchor_row(pr, nr, center_iso, center_dt)
-            if ref is None:
-                return []
-            anchor_source = ref[6]
-        else:
-            # No device and no conv_id: infer device from nearest sentence to `center_iso`
-            if use_time:
-                nr = cur.execute(
-                    "SELECT rowid, id, start, end, speaker, text, source FROM sentences"
-                    " WHERE start >= ? AND start <= ? ORDER BY start ASC, rowid ASC LIMIT 1",
-                    (center_iso, sql_hi),
-                ).fetchone()
-                pr = cur.execute(
-                    "SELECT rowid, id, start, end, speaker, text, source FROM sentences"
-                    " WHERE start < ? AND start >= ? ORDER BY start DESC, rowid DESC LIMIT 1",
-                    (center_iso, sql_lo),
-                ).fetchone()
-                if nr is not None and not (lo_dt <= _parse_iso_naive(nr[2]) <= hi_dt):
-                    nr = None
-                if pr is not None and not (lo_dt <= _parse_iso_naive(pr[2]) <= hi_dt):
-                    pr = None
-            else:
-                nr = cur.execute(
-                    "SELECT rowid, id, start, end, speaker, text, source FROM sentences"
-                    " WHERE start >= ? ORDER BY start ASC, rowid ASC LIMIT 1",
-                    (center_iso,),
-                ).fetchone()
-                pr = cur.execute(
-                    "SELECT rowid, id, start, end, speaker, text, source FROM sentences"
-                    " WHERE start < ? ORDER BY start DESC, rowid DESC LIMIT 1",
-                    (center_iso,),
-                ).fetchone()
-            ref = _pick_anchor_row(pr, nr, center_iso, center_dt)
-            if ref is None:
-                return []
-            anchor_source = ref[6]
-            if not use_time:
-                anchor_row = ref
-                anchor_rowid = ref[0]
-
-        if not use_time and anchor_row is None:
-            anchor_row = _nearest_for_source(anchor_source)
-            if anchor_row is None:
-                return []
-            anchor_rowid = anchor_row[0]
-
-    src_sql, src_args = _source_clause(anchor_source)
-    if use_time:
-        center_dt = _parse_iso_naive(center_iso)
-        lo_dt = center_dt - dt.timedelta(seconds=sec)
-        hi_dt = center_dt + dt.timedelta(seconds=sec)
-        sql_lo = lo_dt.isoformat(timespec="seconds")
-        sql_hi = hi_dt.isoformat(timespec="seconds") + ".999999"
-        raw_rows = cur.execute(
-            f"SELECT rowid, id, start, end, speaker, text, source FROM sentences"
-            f" WHERE {src_sql} AND start >= ? AND start <= ? ORDER BY start ASC, rowid ASC",
-            (*src_args, sql_lo, sql_hi),
-        ).fetchall()
-        window_rows = [r for r in raw_rows if lo_dt <= _parse_iso_naive(r[2]) <= hi_dt]
-        if not window_rows:
-            return []
-        if anchor_rowid is None:
-            anchor_rowid = _pick_anchor_in_window(window_rows, center_iso, center_dt)
-    else:
-        bn = max(0, min(int(before_n), CONTEXT_WINDOW_MAX_N))
-        an = max(0, min(int(after_n), CONTEXT_WINDOW_MAX_N))
-        before_rows = (
-            cur.execute(
-                f"SELECT rowid, id, start, end, speaker, text, source FROM sentences"
-                f" WHERE {src_sql} AND (start, rowid) < (?, ?) ORDER BY start DESC, rowid DESC LIMIT ?",
-                (*src_args, anchor_row[2], anchor_row[0], bn),
-            ).fetchall()
-            if bn > 0
-            else []
-        )
-        after_rows = (
-            cur.execute(
-                f"SELECT rowid, id, start, end, speaker, text, source FROM sentences"
-                f" WHERE {src_sql} AND (start, rowid) > (?, ?) ORDER BY start ASC, rowid ASC LIMIT ?",
-                (*src_args, anchor_row[2], anchor_row[0], an),
-            ).fetchall()
-            if an > 0
-            else []
-        )
-        window_rows = list(reversed(before_rows)) + [anchor_row] + after_rows
-
-    conv_ids, _ = _resolve_conv_for_rows(c, [(r[6], r[2]) for r in window_rows])
-    out = [
-        {
-            "rowid": r[0],
-            "id": r[1],
-            "start": r[2],
-            "end": r[3],
-            "speaker": r[4],
-            "text": r[5],
-            "source": r[6],
-            "conv_id": cid,
-            "hit": r[0] == anchor_rowid,
-            "media": None,
-        }
-        for r, cid in zip(window_rows, conv_ids)
-    ]
-    return annotate_media(out, c)
+def context_windows(rowids: list[int], before_n: int = 5, after_n: int = 5) -> list[list[dict]]:
+    """Batch count-based context windows for hit sentence rowids (batch conv_id resolution & summary lookup)."""
+    if not rowids:
+        return []
+    c = conn()
+    cur = c.cursor()
+    cur.row_factory = None
+    anchor_map: dict[int, tuple] = {}
+    unique = list(dict.fromkeys(int(r) for r in rowids))
+    for i in range(0, len(unique), 500):
+        chunk = unique[i : i + 500]
+        for row in cur.execute(f"SELECT {_WIN_COLS} FROM sentences WHERE rowid IN ({','.join('?' * len(chunk))})", chunk):
+            anchor_map[row[0]] = row
+    flat_rows, flat_hits, sizes = [], [], []
+    for rid in rowids:
+        anchor = anchor_map.get(int(rid))
+        if anchor is None:
+            sizes.append(0)
+            continue
+        win, hit_rid = _fetch_window_rows(cur, anchor[6], anchor, dt.datetime.fromisoformat(anchor[2]), before_n, after_n, None)
+        flat_rows.extend(win)
+        flat_hits.extend([hit_rid] * len(win))
+        sizes.append(len(win))
+    hydrated = _hydrate_window_rows(c, flat_rows, flat_hits)
+    out, pos = [], 0
+    for sz in sizes:
+        out.append(hydrated[pos : pos + sz])
+        pos += sz
+    return out
 
 
 def _conv_filters(after: str, before: str, who: str, tag: str, device: str, *, summary_alias: str = "s") -> tuple[list[str], list]:

@@ -219,35 +219,22 @@ def transcript_at(date: str, start: str, end: str = "", around_s: float | None =
             by = {device: rs} if rs else {}
         else:
             center_dt = dt.datetime.fromisoformat(center_iso)
-            lo_dt = center_dt - dt.timedelta(seconds=sec)
-            hi_dt = center_dt + dt.timedelta(seconds=sec)
-            sql_lo = lo_dt.isoformat(timespec="seconds")
-            sql_hi = hi_dt.isoformat(timespec="seconds") + ".999999"
+            lo_dt, hi_dt = center_dt - dt.timedelta(seconds=sec), center_dt + dt.timedelta(seconds=sec)
             raw = db.conn().execute(
                 "SELECT rowid, id, start, end, speaker, text, source FROM sentences"
                 " WHERE start >= ? AND start <= ? ORDER BY start ASC, rowid ASC",
-                (sql_lo, sql_hi),
+                (lo_dt.isoformat(timespec="seconds"), hi_dt.isoformat(timespec="seconds") + ".999999"),
             ).fetchall()
-            # Group per source while keeping exact time bounds and per-conversation media_view marks
-            seen_sources: list[str | None] = []
-            for r in raw:
-                if lo_dt <= dt.datetime.fromisoformat(r["start"]) <= hi_dt and r["source"] not in seen_sources:
-                    seen_sources.append(r["source"])
+            in_win = [r for r in raw if lo_dt <= dt.datetime.fromisoformat(r["start"]) <= hi_dt]
+            cids, _ = db._resolve_conv_for_rows(db.conn(), [(r["source"], r["start"]) for r in in_win])
+            annotated = db.annotate_media([
+                {"rowid": r["rowid"], "id": r["id"], "start": r["start"], "end": r["end"],
+                 "speaker": r["speaker"], "text": r["text"], "source": r["source"], "conv_id": cid, "media": None}
+                for r, cid in zip(in_win, cids)
+            ])
             by = {}
-            for src in seen_sources:
-                if src:
-                    rs = db.context_window(at=center_iso, device=src, around_s=sec)
-                else:
-                    # Distinctly preserve source IS NULL vs source = '' when both exist in the same window
-                    s_rows = [r for r in raw if r["source"] == src and lo_dt <= dt.datetime.fromisoformat(r["start"]) <= hi_dt]
-                    cids, _ = db._resolve_conv_for_rows(db.conn(), [(r["source"], r["start"]) for r in s_rows])
-                    rs = db.annotate_media([
-                        {"rowid": r["rowid"], "id": r["id"], "start": r["start"], "end": r["end"],
-                         "speaker": r["speaker"], "text": r["text"], "source": r["source"], "conv_id": cid, "media": None}
-                        for r, cid in zip(s_rows, cids)
-                    ])
-                if rs:
-                    by[src] = rs
+            for r in annotated:
+                by.setdefault(r["source"], []).append(r)
         total = sum(len(rs) for rs in by.values())
         dev_note = f"（设备 {device}）" if device else ""
         out = [f"# {d} {start} ±{sec:g}s{dev_note} 原文 {total} 句（最近几分钟还没定稿的不在里面）"]
@@ -307,7 +294,7 @@ def grep(q: str, after: str = "", before: str = "", limit: int = 30, around: int
     after_d = day_of(after, "after") if after else ""
     before_d = day_of(before, "before") if before else ""
     rs = db.search_sentences(q, after=after_d, before=before_d, limit=limit, sort=sort_mode, exact=bool(exact), local=True)
-    windows = [db.context_window(rowid=r["rowid"], before_n=around, after_n=around) for r in rs]
+    windows = db.context_windows([r["rowid"] for r in rs], before_n=around, after_n=around)
     is_time = bool(exact) or sort_mode == "time" or (bool(rs) and rs[0].get("match_kind") == "instr")
     more = (f"（只列了最新的 {limit} 句；更早的：before 设成 {rs[-1]['start'][:19]} 再找）" if len(rs) == limit and is_time else
             f"（按相关度列了前 {limit} 句；可缩小 after/before 时间范围）" if len(rs) == limit else "")
@@ -476,10 +463,12 @@ CURSOR = {"type": "string", "description": "翻页：上一页末尾给的 curso
 DATE = {"type": "string", "description": "YYYY-MM-DD"}
 READ = {"readOnlyHint": True, "openWorldHint": False}
 N = {"type": ["string", "null"]}
-EVIDENCE = {"type": "object", "properties": {
-    "evidence": {"type": "array", "items": {"type": "object", "properties": {
-        "conversation": {**N, "description": "对话 id；那台设备那会儿没有对话时为 null"}, "sentence": {**N, "description": "句子 id；摘要里的原话不是那句说的时为 null"}, "at": {**N, "description": "那句开始的时间，到秒"},
-        "speaker": N, "quote": S, "kind": {"enum": ["todo", "decision"]}, "text": S}, "required": ["conversation", "sentence", "at", "speaker", "quote"]}},
+EVIDENCE = {"type": "object", "properties": {"evidence": {"type": "array", "items": {"type": "object", "properties": {
+    "conversation": {**N, "description": "对话 id；那台设备那会儿没有对话时为 null"}, "sentence": {**N, "description": "句子 id；摘要里的原话不是那句说的时为 null"}, "at": {**N, "description": "那句开始的时间，到秒"},
+    "speaker": N, "quote": S, "kind": {"enum": ["todo", "decision"]}, "text": S}, "required": ["conversation", "sentence", "at", "speaker", "quote"]}}},
+    "required": ["evidence"]}
+GREP_EVIDENCE = {"type": "object", "properties": {
+    **EVIDENCE["properties"],
     "windows": {"type": "array", "description": "grep 每条命中对应的前后文窗口（与 evidence 一一对应）", "items": {"type": "array", "items": {"type": "object", "properties": {
         "conversation": N, "sentence": N, "rowid": {"type": "integer"}, "at": N, "speaker": N, "quote": S, "hit": {"type": "boolean"}, "media": {"enum": ["media", "broadcast"]}},
         "required": ["conversation", "sentence", "rowid", "at", "speaker", "quote", "hit"]}}}},
@@ -493,7 +482,7 @@ TOOLS = {f.__name__: (f, desc, props, req) for f, desc, props, req in [
      "并启用本地拼写变体（local_terms）；搜不到不代表没说过：换同义词、同音字再搜。可按参与者 who、标签 tag、开始日期 after（含）/ before（不含）过滤。",
      {"q": S, "who": S, "tag": S, "after": DATE, "before": {"type": "string", "description": "YYYY-MM-DD，或上次结果末尾给的时间"},
       "limit": {"type": "integer", "description": "最多几段，默认 20，最多 40"},
-      "sound": {"enum": ["music", "vehicle", "quiet"], "description": "只要有这种环境声音的对话（模型从声音猜的，可能不对）：music 有音乐，vehicle 在交通工具上，quiet 安静"},
+      "sound": {"enum": ["music", "vehicle", "quiet"], "description": "只要有这种环境声音的对话（模型从声音猜的，可能不对）：music 有音乐，vehicle 在交通工具上，quiet 安静；带 sound 过滤时始终按时间倒序（忽略 sort=relevance）"},
       "sort": {"enum": ["time", "relevance"], "description": "排序：time 最新的在前（默认，支持 before 翻页）；relevance 按相关度（有 q 且非 exact 时生效）"},
       "exact": {"type": "boolean", "description": "true 时走精确子串匹配（最新的在前），默认 false"}}, []),
     (conversation, "一段对话的完整摘要：每个人说了什么、话题、待办（带原话）、让 AI 做的事、决定、标签；不带原文，原文用 transcript。", {"id": S}, ["id"]),
@@ -509,13 +498,13 @@ TOOLS = {f.__name__: (f, desc, props, req) for f, desc, props, req in [
      "是模型从声音猜的，可能不对；外放的视频和电话也算有人说话；分不出在哪里（地点从对话内容判断）。没列出的时间没有声音数据。",
      {"date": DATE, "start": {"type": "string", "description": "HH:MM，默认 00:00"}, "end": {"type": "string", "description": "HH:MM（含这一分钟），默认 23:59"}},
      ["date"]),
-    (grep, "在原文里按关键词找句子（默认按相关度排序，exact=true 时精确子串匹配、最新的在前），每条命中默认附带前后 around 句上下文（默认 2，0–10）"
-     "及 structuredContent.evidence / windows。支持空格分隔多词（AND 同时出现）、中文二元组匹配、单字走原文包含、英文大小写无关与本地拼写变体（local_terms）。"
-     "转写有同音错字，找不到不代表没说过：换同音或近义的词再找。",
+    (grep, "在原文里按关键词找句子：默认按分词/二元组匹配（不再是字面子串，按相关度排序），需要精确字面子串匹配（如英文词中间子串）请设 exact=true（最新的在前）。"
+     "每条命中默认附带前后 around 句上下文（默认 2，0–10）及 structuredContent.evidence / windows。支持空格分隔多词（AND 同时出现）、中文二元组匹配、"
+     "单字走原文包含、英文大小写无关与本地拼写变体（local_terms）。转写有同音错字，找不到不代表没说过：换同音或近义的词再找。",
      {"q": S, "after": DATE, "before": {"type": "string", "description": "YYYY-MM-DD，或上次结果末尾给的时间"},
       "limit": {"type": "integer", "description": "最多几句，默认 30，最多 60"},
       "around": {"type": "integer", "description": "每条命中附带前后各几句上下文，默认 2（0–10）"},
-      "exact": {"type": "boolean", "description": "true 时走精确子串匹配（最新的在前），默认 false"},
+      "exact": {"type": "boolean", "description": "true 时走精确字面子串匹配（最新的在前），默认 false"},
       "sort": {"enum": ["relevance", "time"], "description": "排序：relevance 按相关度（默认）；time 最新的在前（支持 before 翻页）"}}, ["q"]),
     (todos, "开始日期在 [after, before) 里的对话摘要中的待办：[谁做 → 答应给谁] 内容（原话里的时间），默认最近 7 天。owner 填「我」只看我的。",
      {"after": DATE, "before": DATE, "owner": S}, []),
@@ -540,7 +529,7 @@ TOOLS = {f.__name__: (f, desc, props, req) for f, desc, props, req in [
      "搜索、grep 时也用这里的写法再找一次。", {}, []),
 ]}
 READ_LIST = [{"name": n, "description": desc, "inputSchema": {"type": "object", "properties": {**props, "cursor": CURSOR}, "required": req},
-              **({"outputSchema": EVIDENCE} if n in ("grep", "conversation") else {}), "annotations": READ} for n, (f, desc, props, req) in TOOLS.items()]
+              **({"outputSchema": GREP_EVIDENCE if n == "grep" else EVIDENCE} if n in ("grep", "conversation") else {}), "annotations": READ} for n, (f, desc, props, req) in TOOLS.items()]
 TOOL_LIST = READ_LIST + [
     {"name": "mark_todo", "description": "把一段对话里的一条待办标成完成（done）或不对（wrong），和网页上点「完成」「不对」一样，标了的不再出现在到期列表和回顾里。"
      "id 和 text 照抄 todos / due / conversation 返回的。只在我明确要你标的时候用。",
@@ -555,7 +544,11 @@ def tool_list(write: bool) -> list:
     if not voice_tools.on():
         ts = [t for t in ts if t["name"] not in VOICE]
     if sound_events.model():
-        return ts
+        return [{**t, "inputSchema": {**t["inputSchema"], "properties": {
+            **t["inputSchema"]["properties"],
+            "sort": {**t["inputSchema"]["properties"]["sort"],
+                     "description": t["inputSchema"]["properties"]["sort"]["description"] + "；带 sound 时仍按时间排"},
+        }}} if t["name"] == "search" else t for t in ts]
     return [{**t, "inputSchema": {**t["inputSchema"], "properties": {k: v for k, v in t["inputSchema"]["properties"].items() if k != "sound"}}}
             if t["name"] == "search" else t for t in ts if t["name"] != "sounds"]
 

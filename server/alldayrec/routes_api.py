@@ -176,9 +176,9 @@ async def transcript_window(
         raise HTTPException(400, "around_s must be finite and >= 0")
     if at is not None:
         try:
-            dt.datetime.fromisoformat(at)
-        except ValueError:
-            raise HTTPException(400, "at must be an ISO timestamp") from None
+            db._normalize_at(at)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
     return await anyio.to_thread.run_sync(
         lambda: db.context_window(
             conv_id=conv_id,
