@@ -56,8 +56,8 @@ import { dayLabel } from "../lib/calendar";
 import { hasNative, shareAudio } from "../lib/app";
 import {
   AUDIO_MAX_MS,
-  AUDIO_TIMEOUT_MS,
   audioProgressText,
+  audioSignal,
   audioUrl,
   audioWay,
   copyAll,
@@ -213,7 +213,7 @@ onMounted(() => {
 onUnmounted(() => {
   removeEventListener("wheel", byHand);
   removeEventListener("touchmove", byHand);
-  stopAudioTicker();
+  stopAudioExport();
   trackClose();
 });
 
@@ -273,10 +273,14 @@ const speaker = useTemplateRef("speaker"); // a speaker's sheet (SpeakerSheet)
 // 导出音频 (lib/export.ts audioWay): in an older iOS app over https the file is fetched first (audio.file), then shared
 const audioTo = audioWay(navigator.userAgent, location.protocol === "https:", hasNative());
 const audio = ref<{ fmt: AudioFmt; file?: File; progress?: AudioProgress } | null>(null);
-let audioTicker = 0;
-function stopAudioTicker() {
-  clearInterval(audioTicker);
-  audioTicker = 0;
+// The export going on (one at a time): its wait's timer and its abort. Leaving the conversation or the page stops it;
+// its late answers then clear or report nothing.
+let audioRun: { abort: AbortController; ticker: number } | null = null;
+function stopAudioExport() {
+  if (!audioRun) return;
+  clearInterval(audioRun.ticker);
+  audioRun.abort.abort();
+  audioRun = null;
 }
 async function exportAudio(fmt: AudioFmt) {
   const x = c.value!;
@@ -290,26 +294,34 @@ async function exportAudio(fmt: AudioFmt) {
   if (audioTo === "app") return shareAudio(x.id, fmt);
   if (audioTo === "browser") return toast(t("export.openInBrowser"), { ms: 6000 });
   if (audioTo === "update") return toast(t("exportAudio.update"), { ms: 6000 });
+  stopAudioExport();
   audio.value = { fmt, progress: { phase: "generating", seconds: 0 } };
+  const run = { abort: new AbortController(), ticker: 0 };
+  audioRun = run;
+  const mine = () => audioRun === run;
   const started = Date.now();
-  stopAudioTicker();
-  audioTicker = window.setInterval(() => {
-    if (audio.value?.progress?.phase === "generating")
+  const stopTick = () => clearInterval(run.ticker);
+  run.ticker = window.setInterval(() => {
+    if (mine() && audio.value?.fmt === fmt && audio.value.progress?.phase === "generating")
       audio.value.progress = { phase: "generating", seconds: Math.floor((Date.now() - started) / 1000) };
   }, 1000);
   try {
-    const r = await fetch(url, { signal: AbortSignal.timeout?.(AUDIO_TIMEOUT_MS) });
+    const r = await fetch(url, { signal: audioSignal(run.abort) });
     if (!r.ok) throw new Error(String(r.status));
+    stopTick(); // headers arrived: the bytes now, no more seconds
     const blob = await readAudio(r, (bytes, total) => {
-      if (audio.value?.fmt === fmt && x.id === c.value?.id) audio.value.progress = { phase: "downloading", bytes, total };
+      if (mine() && audio.value?.fmt === fmt && x.id === c.value?.id)
+        audio.value.progress = { phase: "downloading", bytes, total };
     });
     const file = new File([blob], fileName(x, fmt), { type: r.headers.get("content-type") ?? "" });
-    if (audio.value?.fmt === fmt && x.id === c.value?.id) audio.value = { fmt, file };
+    if (mine() && audio.value?.fmt === fmt && x.id === c.value?.id) audio.value = { fmt, file };
   } catch (e) {
+    if (!mine()) return; // left the conversation or the page: its own abort says nothing here
     audio.value = null;
     toast(t((e as Error).message === "413" ? "exportAudio.tooLong" : "exportAudio.failed"));
   } finally {
-    stopAudioTicker();
+    stopTick();
+    if (mine()) audioRun = null;
   }
 }
 async function shareFile(file: File) {
@@ -334,7 +346,7 @@ watch(
     sug.value = null;
     allMerges.value = false;
     panel.value = "";
-    stopAudioTicker();
+    stopAudioExport();
     audio.value = null;
     speaker.value?.close();
     void loadSug();

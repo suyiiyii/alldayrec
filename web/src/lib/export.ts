@@ -167,15 +167,22 @@ export type AudioProgress =
 export const audioProgressText = (p: AudioProgress) => {
   if (p.phase === "generating") return t("exportAudio.generating", { seconds: p.seconds });
   const mb = (p.bytes / 1e6).toFixed(1);
-  if (!p.total || p.total <= 0) return t("exportAudio.downloadingOnly", { mb });
+  if (p.total == null || !Number.isFinite(p.total) || p.total <= 0) return t("exportAudio.downloadingOnly", { mb });
   const pct = Math.min(100, Math.max(0, Math.round((p.bytes * 100) / p.total)));
   return t("exportAudio.downloadingTotal", { mb, total: (p.total / 1e6).toFixed(1), pct });
 };
 
-// The response's bytes, one reported step at a time: the Content-Length's total (null without one) with each count.
+// The response's bytes, one reported step at a time: the Content-Length's total (null without a usable one) with
+// each count; no stream to read, the whole blob at once.
 export async function readAudio(r: Response, onBytes: (bytes: number, total: number | null) => void): Promise<Blob> {
-  const total = Number(r.headers.get("content-length")) || null;
-  const reader = r.body!.getReader();
+  const length = Number(r.headers.get("content-length"));
+  const total = Number.isFinite(length) && length > 0 ? length : null;
+  if (!r.body) {
+    const blob = await r.blob();
+    onBytes(blob.size, total);
+    return blob;
+  }
+  const reader = r.body.getReader();
   const chunks: Uint8Array[] = [];
   let bytes = 0;
   onBytes(0, total);
@@ -187,4 +194,14 @@ export async function readAudio(r: Response, onBytes: (bytes: number, total: num
     onBytes(bytes, total);
   }
   return new Blob(chunks as BlobPart[]);
+}
+
+// The fetch's signal: this export's own abort, plus the old timeout when AbortSignal.timeout exists; without it,
+// no timeout, as before.
+export function audioSignal(ctl: AbortController): AbortSignal {
+  const timeout = AbortSignal.timeout?.(AUDIO_TIMEOUT_MS);
+  if (!timeout) return ctl.signal;
+  if (AbortSignal.any) return AbortSignal.any([ctl.signal, timeout]);
+  timeout.addEventListener("abort", () => ctl.abort(timeout.reason));
+  return ctl.signal;
 }
