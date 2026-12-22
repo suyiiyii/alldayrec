@@ -544,11 +544,7 @@ def tool_list(write: bool) -> list:
     if not voice_tools.on():
         ts = [t for t in ts if t["name"] not in VOICE]
     if sound_events.model():
-        return [{**t, "inputSchema": {**t["inputSchema"], "properties": {
-            **t["inputSchema"]["properties"],
-            "sort": {**t["inputSchema"]["properties"]["sort"],
-                     "description": t["inputSchema"]["properties"]["sort"]["description"] + "；带 sound 时仍按时间排"},
-        }}} if t["name"] == "search" else t for t in ts]
+        return ts
     return [{**t, "inputSchema": {**t["inputSchema"], "properties": {k: v for k, v in t["inputSchema"]["properties"].items() if k != "sound"}}}
             if t["name"] == "search" else t for t in ts if t["name"] != "sounds"]
 
