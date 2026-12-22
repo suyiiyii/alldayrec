@@ -245,6 +245,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
     """
     device = span["device"]
     changed, removed = [], []
+    stale_days: dict[str, set[str]] = {}
     with db.tx() as t:
         current = t.execute("SELECT * FROM late_spans WHERE id=?", (span["id"],)).fetchone()
         if not current or current["status"] in ("done", "failed") or any(current[k] != span[k] for k in ("status", "tries", "ranges")):
@@ -323,6 +324,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                             if label in vectors:
                                 put_voice(t, voice_record(rec["id"], label, vectors[label], group["sentences"], device))
                         changed.append(rec)
+                        stale_days[rec["id"]] = {rec["start"][:10], rec["end"][:10]}
                     continue
                 early, *later = cs
                 new_ids = {r["id"] for r in kept}
@@ -360,6 +362,8 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                     t.execute("UPDATE voices SET n = ?, speech_s = ? WHERE conv = ? AND label = ?",
                               (len(labeled), sum(db.seconds(r) for r in labeled), early["id"], label))
                 changed.append(early)
+                stale_days[early["id"]] = ({early["start"][:10], early["end"][:10]}
+                                           | {d for c in later for d in (c["start"][:10], c["end"][:10])})
         for c in changed:
             s = db.summary(c["id"]) or {"conversation": c["id"]}
             # its place was made from fewer rows: not shown again if the new summary fails and the old one stays
@@ -368,9 +372,10 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
             db.put_kv(f"late_summary:{c['id']}", True, t)
             # Preserve the cached recap and references; regenerate once its new summaries have finished. Only a
             # non-fragment conversation (enough speech for a summary) changes what the recap says; fragment-only
-            # changes leave it alone.
+            # changes leave it alone. The days are the conversation's own and those of the conversations merged into
+            # it, not every day this span touched.
             if (c.get("speech_s") or 0) >= MIN_SPEECH_S:
-                db.stale_recaps({c["start"][:10], c["end"][:10]} | {r["start"][:10] for r in kept}, t)
+                db.stale_recaps(stale_days.get(c["id"]) or {c["start"][:10], c["end"][:10]}, t)
         db.record_processed(t, device, subtract(remaining, bad), "late")
         if not undecodable(t, current, remaining, bad):
             t.execute("UPDATE late_spans SET status = 'done', done_ms = ?, note = NULL WHERE id = ?",

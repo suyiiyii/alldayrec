@@ -31,16 +31,19 @@ def _next(day: str) -> str:
     return (dt.date.fromisoformat(day) + dt.timedelta(days=1)).isoformat()
 
 
-def day_index(day: str) -> list[dict]:
-    """The day's conversations as a light directory for the recap card: id, start, end, title, participants and
-    topics with their sentence times, straight from conversations and summaries (no LLM call). Fragments (too little
-    speech for a summary) are left out: the time line folds them away too."""
+def day_data(day: str) -> tuple[list[dict], dict[str, tuple[dict, dict]]]:
+    """The day's conversations, once: the light directory (id, start, end, title, participants and topics with their
+    sentence times) and a lookup of every conversation and summary of that day for highlight anchors. Straight from
+    conversations + summaries, no LLM call. Fragments (too little speech for a summary) are left out of the directory:
+    the time line folds them away too."""
     try:
         hi = _next(day)
     except ValueError:
-        return []
+        return [], {}
+    convs = db.conversations(day, hi)
+    by_id = {c["id"]: (c, c.get("summary") or {}) for c in convs}
     out = []
-    for c in db.conversations(day, hi):
+    for c in convs:
         if c.get("speech_s") is not None and c["speech_s"] < summary.MIN_SPEECH_S:
             continue
         s = c.get("summary") or {}
@@ -48,7 +51,12 @@ def day_index(day: str) -> list[dict]:
                     "participants": c.get("participants") or [],
                     "topics": [{"title": t["title"], "at": t.get("at")}
                                for t in s.get("topics") or [] if isinstance(t, dict) and t.get("title")]})
-    return out
+    return out, by_id
+
+
+def day_index(day: str) -> list[dict]:
+    """The day's conversations as a light directory for the recap card, without the lookup."""
+    return day_data(day)[0]
 
 
 def highlight_at(text: str, s: dict, conv: dict) -> str:

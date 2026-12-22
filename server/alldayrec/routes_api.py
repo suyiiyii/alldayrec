@@ -433,11 +433,11 @@ async def recap_get(date: str = ""):
     topics/decisions, else its start)."""
     if date:
         r = db.kv(f"recap:{date}")
-        index = recap.day_index(date)
+        index, by_id = recap.day_data(date)
     else:
         row = db.conn().execute("SELECT value FROM kv WHERE key LIKE 'recap:%' ORDER BY key DESC LIMIT 1").fetchone()
         r = json.loads(row[0]) if row else None
-        index = recap.day_index(r["date"]) if r and r.get("date") else []
+        index, by_id = recap.day_data(r["date"]) if r and r.get("date") else ([], {})
     if not r:
         if not date or not index:
             return None
@@ -467,9 +467,18 @@ async def recap_get(date: str = ""):
             due = sum(t["due_date"] == nxt for t in db.due_todos(nxt)) if nxt == dt.date.today().isoformat() else 0
             r["auto"] = {"closed": db.auto_closed_on(r["date"]), "due": due}
         for h in r.get("highlights") or []:
-            if h.get("conv") and (c := db.conversation(h["conv"])):
-                h["participants"] = c["participants"]
-                h["at"] = recap.highlight_at(h.get("text") or "", db.summary(c["id"]) or {}, c)
+            if h.get("conv"):
+                cid = h["conv"]
+                pair = by_id.get(cid)
+                if not pair:
+                    cid = db.resolve_conversation(cid)
+                    pair = by_id.get(cid)
+                if not pair and (c := db.conversation(cid)):
+                    pair = (c, db.summary(cid) or {})
+                if pair:
+                    c, s = pair
+                    h["participants"] = c["participants"]
+                    h["at"] = recap.highlight_at(h.get("text") or "", s, c)
     r["index"] = index
     return r
 

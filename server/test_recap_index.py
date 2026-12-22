@@ -1,8 +1,7 @@
 """The recap's light L1 directory and sentence anchors, and the narrow rules that mark a cached recap stale."""
 import anyio
-import pytest
 
-from alldayrec import core, db, late_merge, summaries
+from alldayrec import db, late_merge
 from alldayrec.routes_api import recap_get
 from test_late_audio import A, D, E1, conv, iso, row, span, store  # noqa: F401
 
@@ -33,6 +32,14 @@ def test_directory_only_and_index_from_conversations_and_summaries(store):
     assert anyio.run(recap_get, "2026-10-19") is None, "no conversations and no recap: nothing"
 
 
+def test_old_conversation_without_speech_s_stays_in_directory(store):
+    with db.tx() as t:
+        db.insert_conversation(t, dict(id=A, start=iso(0), end=iso(300), participants=["我"], sentences=1, device=D))
+        db.put_summary({"conversation": A, "status": "done", "title": "旧对话"}, t)
+    r = anyio.run(recap_get, DAY)
+    assert [e["id"] for e in r["index"]] == [A]
+
+
 def test_old_recap_renders_and_highlights_get_derived_at(store):
     with db.tx() as t:
         db.insert_conversation(t, dict(id=A, start=iso(0), end=iso(300), participants=["我", "S1"], sentences=1, speech_s=200, device=D))
@@ -49,6 +56,30 @@ def test_old_recap_renders_and_highlights_get_derived_at(store):
     assert r["highlights"][0]["participants"] == ["我", "S1"]
     assert [e["id"] for e in r["index"]] == [A]
     assert anyio.run(recap_get)["date"] == DAY, "no date: the newest recap, with its index"
+
+
+def test_no_date_returns_newest_recaps_index(store):
+    with db.tx() as t:
+        db.insert_conversation(t, dict(id=A, start=iso(0), end=iso(300), participants=["我"], sentences=1, speech_s=200, device=D))
+        db.insert_conversation(t, dict(id="c20261019100000", start="2026-10-19T10:00:00.000", end="2026-10-19T10:05:00.000",
+                                       participants=["我"], sentences=1, speech_s=200, device=D))
+    cached_recap(DAY)
+    cached_recap("2026-10-19")
+    r = anyio.run(recap_get)
+    assert r["date"] == DAY
+    assert [e["id"] for e in r["index"]] == [A], "the index is the newest recap's day, and not empty"
+
+
+def test_highlight_at_threshold_boundary(store):
+    with db.tx() as t:
+        db.insert_conversation(t, dict(id=A, start=iso(0), end=iso(300), participants=["我", "S1"], sentences=1, speech_s=200, device=D))
+        db.put_summary({"conversation": A, "status": "done", "title": "聊存储",
+                        "topics": [{"title": "存储方案", "at": iso(60)}]}, t)
+        db.put_kv(f"recap:{DAY}", {"date": DAY, "created_at": "2026-10-21T10:00:00", "conversations": 1, "headline": "定存储",
+                                   "highlights": [{"text": "存储", "conv": A}, {"text": "存储方", "conv": A}],
+                                   "todos": [], "people": []}, t)
+    r = anyio.run(recap_get, DAY)
+    assert [h["at"] for h in r["highlights"]] == [iso(0), iso(60)], "one shared bigram falls back, two hit"
 
 
 def test_late_merge_fragment_only_leaves_recap_alone(store):
@@ -82,58 +113,13 @@ def test_late_merge_growing_fragment_past_threshold_marks_recap_stale(store):
     assert db.kv(f"recap:{DAY}")["stale"], "grew past 60 s: the recap is redone"
 
 
-def run_summary(monkeypatch, cid, res):
-    async def fake(c, tags):
-        return res
-    monkeypatch.setattr(summaries, "summarize", fake)
-    async def run():
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(summaries.summarize_loop)
-            core.queue_summary(db.conversation(cid), keep=True)
-            with anyio.fail_after(2):
-                while db.summary(cid).get("summary") != res["summary"]:
-                    await anyio.sleep(0.01)
-            tg.cancel_scope.cancel()
-    anyio.run(run)
-
-
-def summary_store(store, old_title, old_todos, participants=("我", "S1"), speech_s=200):
-    with db.tx() as t:
-        db.insert_conversation(t, dict(id=A, start=iso(0), end=iso(300), participants=list(participants), sentences=1,
-                                       speech_s=speech_s, device=D))
-        db.put_summary({"conversation": A, "status": "done", "title": old_title, "summary": "old", "todos": old_todos}, t)
-    cached_recap()
-
-
-@pytest.mark.parametrize("old_name,new_name,alias", [("S1", "老王", None), ("王哥", "老王", ("王哥", "老王"))])
-def test_speaker_rename_only_does_not_mark_recap_stale(store, monkeypatch, old_name, new_name, alias):
-    if alias:
-        db.conn().execute("INSERT INTO aliases VALUES (?, ?)", alias)
-    summary_store(store, f"和{old_name}聊存储", [{"owner": "我", "to": old_name, "text": f"给{old_name}发文档", "due": "明天", "at": iso(10)}],
-                  participants=("我", new_name))
-    res = {"conversation": A, "status": "done", "title": f"和{new_name}聊存储", "summary": "new",
-           "todos": [{"owner": "我", "to": new_name, "text": f"给{new_name}发文档", "due": "明天", "at": iso(10)}]}
-    run_summary(monkeypatch, A, res)
-    assert db.summary(A)["title"] == f"和{new_name}聊存储"
-    assert not db.kv(f"recap:{DAY}").get("stale") and db.kv(f"recap_revision:{DAY}") is None
-
-
-@pytest.mark.parametrize("res", [
-    {"conversation": A, "status": "done", "title": "和S1聊旅行", "summary": "new",
-     "todos": [{"owner": "我", "to": "S1", "text": "给S1发文档", "due": "明天", "at": iso(10)}]},
-    {"conversation": A, "status": "done", "title": "和S1聊存储", "summary": "new",
-     "todos": [{"owner": "我", "to": "S1", "text": "给S1发合同", "due": "明天", "at": iso(10)}]},
-    {"conversation": A, "status": "done", "title": "和S1聊存储", "summary": "new",
-     "todos": [{"owner": "我", "to": "S1", "text": "给S1发文档", "due": "后天", "at": iso(10)}]},
-])
-def test_done_summary_title_or_todo_change_marks_recap_stale(store, monkeypatch, res):
-    summary_store(store, "和S1聊存储", [{"owner": "我", "to": "S1", "text": "给S1发文档", "due": "明天", "at": iso(10)}])
-    run_summary(monkeypatch, A, res)
-    assert db.kv(f"recap:{DAY}")["stale"] and db.kv(f"recap_revision:{DAY}") == 1
-
-
-def test_fragment_summary_change_does_not_mark_recap_stale(store, monkeypatch):
-    summary_store(store, "first", [], speech_s=20)
-    run_summary(monkeypatch, A, {"conversation": A, "status": "done", "title": "second", "summary": "new", "todos": []})
-    assert db.summary(A)["title"] == "second"
-    assert not db.kv(f"recap:{DAY}").get("stale") and db.kv(f"recap_revision:{DAY}") is None
+def test_late_merge_marks_only_the_non_fragment_conversations_day(store):
+    next_day = "2026-10-21"
+    cached_recap(DAY)
+    cached_recap(next_day)
+    # 23:50 fragment on DAY and 00:10 non-fragment on next_day, in one late span under the 30-minute job cap
+    s = span(13 * 3600 + 50 * 60, 14 * 3600 + 10 * 60)
+    late_merge.attach(s, [row(13 * 3600 + 50 * 60, 13 * 3600 + 50 * 60 + 20),
+                          row(14 * 3600 + 5 * 60, 14 * 3600 + 5 * 60 + 70)], {"S1": E1}, {})
+    assert not db.kv(f"recap:{DAY}").get("stale"), "only a fragment that day: no recap re-run"
+    assert db.kv(f"recap:{next_day}")["stale"], "the non-fragment conversation's day is redone"

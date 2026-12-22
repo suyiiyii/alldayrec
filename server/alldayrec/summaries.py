@@ -3,7 +3,6 @@ import datetime as dt
 import json
 import logging
 import os
-import re
 
 import anyio
 
@@ -26,43 +25,6 @@ log = logging.getLogger("live")
 
 
 SUMMARY_WORKERS = int(os.environ.get("SUMMARY_WORKERS", "4"))  # 6 drew ~100 429s in a full re-run (09-30); 10 got 429s at once
-
-_SPEAKER_TOKEN = re.compile(r"(?<![A-Za-z0-9_])S(?:\d+|\?)(?![A-Za-z0-9_])")
-
-
-def _speaker_names(c: dict, old: dict, new: dict) -> set[str]:
-    """Speaker labels and names a done summary may mention: a rename changes only these in its title or todos."""
-    names = {p for p in c.get("participants") or [] if p and p not in ("我", "未知")}
-    for alias, name in db.aliases().items():
-        names.update(x for x in (alias, name) if x and x not in ("我", "未知"))
-    for h in db.name_hints(c["id"]).values():
-        for x in h.get("names") or []:
-            if isinstance(x, dict):
-                names.update(v for k in ("who", "by", "name") if isinstance(v := x.get(k), str) and v not in ("我", "未知"))
-    for s in (old, new):
-        for t in s.get("todos") or []:
-            if isinstance(t, dict):
-                names.update(t[k] for k in ("owner", "to") if isinstance(t.get(k), str) and t[k] not in ("我", "未知"))
-        for p in s.get("people") or []:
-            if isinstance(p, dict) and isinstance(p.get("who"), str) and p["who"] not in ("我", "未知"):
-                names.add(p["who"])
-    return names
-
-
-def _substantive_change(old: dict, new: dict, names: set[str]) -> bool:
-    """Whether a done summary's title or todos changed in substance: speaker labels and names read as one placeholder
-    on both sides, so a rename alone (only names differ) is not a change."""
-    def norm(value) -> str:
-        text = _SPEAKER_TOKEN.sub("§", str(value or ""))
-        for name in sorted(names, key=len, reverse=True):
-            text = text.replace(name, "§")
-        return " ".join(text.split())
-
-    def todos(s: dict) -> list[tuple]:
-        return sorted((norm(t.get("owner")), norm(t.get("to")), norm(t.get("text")), norm(t.get("due")), norm(t.get("due_date")))
-                      for t in s.get("todos") or [] if isinstance(t, dict))
-
-    return norm(old.get("title")) != norm(new.get("title")) or todos(old) != todos(new)
 
 
 async def summary_worker():
@@ -139,10 +101,6 @@ async def summarize_loop():
                     res["todos"] = db.preserve_todos(c["id"], (old or {}).get("todos") or [], res.get("todos") or [], t)
                 db.put_summary(res, t)
                 late_store.summary_done(c["id"], t)
-                if (res["status"] == "done" and old and old.get("status") == "done"
-                        and (c.get("speech_s") or 0) >= summary.MIN_SPEECH_S
-                        and _substantive_change(old, res, _speaker_names(c, old, res))):
-                    db.stale_recaps({c["start"][:10], c["end"][:10]}, t)
             if media != summary.media_labels(rows, summary.not_live(old)):
                 T().speakers["at"] = 0.0  # media eligibility changed; voiceprints and the pending self card stay intact
             ws.note(f"对话 {c['start'][11:19]} 的摘要" + (f"：{res['title']}" if res["status"] == "done" else f"生成失败：{res['error']}"),
