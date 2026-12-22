@@ -49,7 +49,8 @@ const route = useRoute(),
 const q = ref(String(route.query.q ?? "")),
   tag = ref(String(route.query.tag ?? "")),
   sound = ref(String(route.query.sound ?? "")),
-  day = ref(String(route.query.day ?? ""));
+  day = ref(String(route.query.day ?? "")),
+  sort = ref<"relevance" | "time">(route.query.sort === "time" ? "time" : "relevance");
 // the day of the topmost card on screen, shown by the picker
 const seen = ref(""),
   find = useTemplateRef<HTMLElement>("find"),
@@ -72,6 +73,8 @@ let seq = 0;
 
 // today unfiltered: the pinned cards; no words or tag: the recaps
 const top = computed(() => !q.value && !tag.value && !sound.value && !day.value);
+const byRelevance = computed(() => !!q.value && sort.value === "relevance");
+const hasFuzzy = computed(() => !!q.value && items.value.some((c) => c.fuzzy));
 const sounds = computed(() => !!status.value?.sound_events);
 const going = computed(() => !!status.value?.devices?.some((d) => d.recording && d.conversation));
 // late audio on the server, its conversations still to come (as /live says it)
@@ -198,6 +201,7 @@ async function search(before: string) {
       q: q.value,
       tag: tag.value,
       ...(sound.value && { sound: sound.value }),
+      ...(q.value && { sort: sort.value }),
       before: b,
       limit: String(PAGE - out.length),
     });
@@ -215,6 +219,7 @@ const sync = () =>
       ...(tag.value && { tag: tag.value }),
       ...(sound.value && { sound: sound.value }),
       ...(day.value && { day: day.value }),
+      ...(q.value && sort.value === "time" && { sort: "time" }),
     },
   });
 async function restart() {
@@ -234,7 +239,7 @@ async function restart() {
   }
   if (my !== seq) return; // a newer search started meanwhile
   items.value = cs;
-  done.value = cs.length < PAGE;
+  done.value = byRelevance.value || cs.length < PAGE;
   loading.value = false;
   failed.value = null;
   spy();
@@ -311,7 +316,7 @@ watch(q, () => {
   clearTimeout(timer);
   timer = window.setTimeout(sync, 300);
 });
-watch([tag, sound, day], sync);
+watch([tag, sound, day, sort], sync);
 watch(day, () => window.scrollTo(0, 0));
 // the URL loads the list. The logo, the 时间线 tab, back and forward change it under this same page: the filters
 // follow it, the list from the top (back and forward: where the browser puts it back, after this)
@@ -319,11 +324,20 @@ watch(
   () => route.query,
   (r) => {
     const [q2, tag2, sound2, day2] = [r.q, r.tag, r.sound, r.day].map((v) => String(v ?? ""));
-    if (q2 !== q.value || tag2 !== tag.value || sound2 !== sound.value || day2 !== day.value) window.scrollTo(0, 0);
+    const sort2: "relevance" | "time" = r.sort === "time" ? "time" : "relevance";
+    if (
+      q2 !== q.value ||
+      tag2 !== tag.value ||
+      sound2 !== sound.value ||
+      day2 !== day.value ||
+      sort2 !== sort.value
+    )
+      window.scrollTo(0, 0);
     q.value = q2;
     tag.value = tag2;
     sound.value = sound2;
     day.value = day2;
+    sort.value = sort2;
     void restart();
   },
 );
@@ -514,6 +528,29 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
             {{ tg }} <span class="n">{{ n }}</span>
           </button>
         </div>
+        <div v-if="q" class="sort-bar">
+          <div class="sort-seg" role="group" :aria-label="t('timeline.sortLabel')">
+            <button
+              type="button"
+              class="sort-btn"
+              :class="{ on: sort === 'relevance' }"
+              :aria-pressed="sort === 'relevance'"
+              @click="sort = 'relevance'"
+            >
+              {{ t("timeline.sortRelevance") }}
+            </button>
+            <button
+              type="button"
+              class="sort-btn"
+              :class="{ on: sort === 'time' }"
+              :aria-pressed="sort === 'time'"
+              @click="sort = 'time'"
+            >
+              {{ t("timeline.sortTime") }}
+            </button>
+          </div>
+          <span v-if="hasFuzzy" class="fuzzy-badge">{{ t("timeline.fuzzyMatch") }}</span>
+        </div>
       </div>
       <!-- a phone: the picker again, over the top, as the page is pulled back (above) -->
       <div ref="pull" class="pull">
@@ -576,7 +613,12 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
         <Icon name="alert-circle" :size="48" />{{ failed.msg }}
         <button class="btn" @click="init">{{ t("common.retry") }}</button>
       </div>
-      <section v-for="g in days" :key="g.day">
+      <template v-if="byRelevance">
+        <div v-if="items.length" class="rel-list">
+          <ConversationItem v-for="c in items" :key="c.id" :c="c" dated />
+        </div>
+      </template>
+      <section v-else v-for="g in days" :key="g.day">
         <h2 class="day" :data-day="g.day">
           {{ dayLabel(g.day) }} <span class="n">{{ t("calendar.convs", g.convs.length) }}</span>
         </h2>
@@ -756,6 +798,43 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
 }
 .tags .on .n {
   color: inherit;
+}
+.sort-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-top: 8px;
+}
+.sort-seg {
+  display: inline-flex;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  padding: 2px;
+}
+.sort-btn {
+  min-height: 28px;
+  padding: 2px 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--fg-2);
+  font-size: var(--fs-xs);
+}
+.sort-btn.on {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 500;
+}
+.fuzzy-badge {
+  font-size: var(--fs-xs);
+  color: var(--warn);
+  background: var(--warn-soft);
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+}
+.rel-list {
+  margin-top: var(--space-3);
 }
 /* a day: 10月24日 周六  3 段对话 — the strongest line of its section */
 .day {
