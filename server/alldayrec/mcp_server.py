@@ -62,6 +62,21 @@ def check_hm(*ts: str) -> None:
             raise Bad(f"start、end 要写成 HH:MM，不是 {t!r}")
 
 
+def _parse_hms(t: str) -> tuple[str, str]:
+    """Parse HH:MM or HH:MM:SS into (start_suffix, end_suffix) for ISO comparisons."""
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", t)
+    if not m:
+        raise Bad(f"start、end 要写成 HH:MM，不是 {t!r}")
+    hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3)) if m.group(3) is not None else None
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and (ss is None or 0 <= ss <= 59)):
+        raise Bad(f"start、end 要写成 HH:MM，不是 {t!r}")
+    if ss is None:
+        hm_s = f"{hh:02d}:{mm:02d}"
+        return hm_s, f"{hm_s}:59.999"
+    hms_s = f"{hh:02d}:{mm:02d}:{ss:02d}"
+    return hms_s, f"{hms_s}.999"
+
+
 def todo(t: dict) -> str:
     due = (t.get("due") or "") + ("，暂定" if t.get("due") and t.get("due_certainty") == "tentative" else "")
     return f"[{t.get('owner') or '未知'}{' → ' + t['to'] if t.get('to') else ''}] {t.get('text', '')}{'（' + due + '）' if due else ''}"
@@ -112,19 +127,33 @@ def day(date: str) -> str:
     return "\n".join(out) + "\n\n（正在录的对话要等收尾后才出现在这里）"
 
 
-def search(q: str = "", who: str = "", tag: str = "", after: str = "", before: str = "", limit: int = 20, sound: str = "") -> str:
+def search(q: str = "", who: str = "", tag: str = "", after: str = "", before: str = "", limit: int = 20, sound: str = "",
+           sort: str = "time", exact: bool = False) -> str:
     limit = max(1, min(int(limit), 40))
     if sound and sound not in SOUND_WORDS or sound == "speech":
         raise Bad("sound 只能是 music、vehicle 或 quiet")
+    sort_mode = sort or "time"
+    if sort_mode not in ("time", "relevance"):
+        raise Bad("sort 只能是 time 或 relevance")
     after, before = day_of(after, "after") if after else "", day_of(before, "before") if before else ""
     if sound:
-        found, to = sound_events.search(sound, q, tag, who, after, before, limit)
-        cs = [{**b, "sounds": c.get("sounds")} for b, c in zip(ask.briefs(found), found)]
+        found, to = sound_events.search(sound, q, tag, who, after, before, limit, local=True, exact=bool(exact))
+        cs = [{**b, "sounds": c.get("sounds"), "hits": c.get("hits") or []} for b, c in zip(ask.briefs(found), found)]
     else:
-        cs, to = ask.t_search(q, after, before, who, tag, limit), None
-    more = (f"（只列了最新的 {limit} 段；更早的：before 设成 {cs[-1]['start']} 再搜）" if len(cs) == limit else
+        found = db.search(q, tag, who, after, before, limit, local=True, sort=sort_mode, exact=bool(exact))
+        cs, to = [{**b, "hits": c.get("hits") or []} for b, c in zip(ask.briefs(found), found)], None
+    is_time = not (q and q.strip()) or bool(sound) or bool(exact) or sort_mode == "time"
+    more = (f"（只列了最新的 {limit} 段；更早的：before 设成 {cs[-1]['start']} 再搜）" if len(cs) == limit and is_time else
+            f"（按相关度列了前 {limit} 段；可缩小 after/before 时间范围）" if len(cs) == limit else
             f"（这次只查到 {to} 为止；更早的：before 设成 {to} 再搜）" if to else "")
-    return f"# 搜到 {len(cs)} 段{more}\n" + "\n".join(brief(c) + (f"\n  标签：{'、'.join(c['tags'])}" if c.get("tags") else "") for c in cs)
+
+    def fmt(c: dict) -> str:
+        line = brief(c) + (f"\n  标签：{'、'.join(c['tags'])}" if c.get("tags") else "")
+        if c.get("hits"):
+            line += "".join(f"\n  命中：[{h['start'][11:19]}] {h.get('speaker') or 'S?'}: {h['text']}" for h in c["hits"] if h.get("text"))
+        return line
+
+    return f"# 搜到 {len(cs)} 段{more}\n" + "\n".join(fmt(c) for c in cs)
 
 
 def evidence(conv: str, row: dict | None, quote: str, at: str | None, **more) -> dict:
@@ -174,13 +203,52 @@ def transcript(id: str) -> str:
     return f"# `{id}` 原文 {len(rows)} 句\n" + summary.transcript(rows, T().media_view and db.summary(id))
 
 
-def transcript_at(date: str, start: str, end: str) -> str:
-    """Every device's rows: two recorders in one room both have the minute, each under its own heading."""
-    # shortcut: no （外放）（广播） marks here (media_view): rows of several conversations; look each one's summary up to add them
+def transcript_at(date: str, start: str, end: str = "", around_s: float | None = None, device: str = "") -> str:
+    """Every device's rows (or one device when given): supports HH:MM and HH:MM:SS, optional around_s (<= 300 s)
+    window around start, and per-conversation media_view (外放 / 广播) marks."""
     d = day_of(date)
-    check_hm(start, end)
-    rows = db.sentences(f"{d}T{start:0>5}", f"{d}T{end:0>5}:59.999", inclusive=True)
-    out = [f"# {d} {start}-{end} 原文 {len(rows)} 句（最近几分钟还没定稿的不在里面）"]
+    start_lo, _ = _parse_hms(start)
+    if around_s is not None:
+        sec = float(around_s)
+        if sec != sec or sec in (float("inf"), float("-inf")) or sec < 0:
+            raise Bad(f"around_s 必须是 0 到 {int(db.CONTEXT_WINDOW_MAX_S)} 之间的数")
+        sec = min(sec, db.CONTEXT_WINDOW_MAX_S)
+        center_iso = f"{d}T{start_lo}" if len(start_lo) == 8 else f"{d}T{start_lo}:00"
+        if device:
+            rs = db.context_window(at=center_iso, device=device, around_s=sec)
+            by = {device: rs} if rs else {}
+        else:
+            center_dt = dt.datetime.fromisoformat(center_iso)
+            lo_dt, hi_dt = center_dt - dt.timedelta(seconds=sec), center_dt + dt.timedelta(seconds=sec)
+            raw = db.conn().execute(
+                "SELECT rowid, id, start, end, speaker, text, source FROM sentences"
+                " WHERE start >= ? AND start <= ? ORDER BY start ASC, rowid ASC",
+                (lo_dt.isoformat(timespec="seconds"), hi_dt.isoformat(timespec="seconds") + ".999999"),
+            ).fetchall()
+            in_win = [r for r in raw if lo_dt <= dt.datetime.fromisoformat(r["start"]) <= hi_dt]
+            cids, _ = db._resolve_conv_for_rows(db.conn(), [(r["source"], r["start"]) for r in in_win])
+            annotated = db.annotate_media([
+                {"rowid": r["rowid"], "id": r["id"], "start": r["start"], "end": r["end"],
+                 "speaker": r["speaker"], "text": r["text"], "source": r["source"], "conv_id": cid, "media": None}
+                for r, cid in zip(in_win, cids)
+            ])
+            by = {}
+            for r in annotated:
+                by.setdefault(r["source"], []).append(r)
+        total = sum(len(rs) for rs in by.values())
+        dev_note = f"（设备 {device}）" if device else ""
+        out = [f"# {d} {start} ±{sec:g}s{dev_note} 原文 {total} 句（最近几分钟还没定稿的不在里面）"]
+        for src, rs in by.items():
+            out += ([f"\n## {src or '手机'}"] if len(by) > 1 else []) + [summary.transcript(rs)]
+        return "\n".join(out)
+
+    if not end:
+        raise Bad("不填 around_s 时要填 end（HH:MM 或 HH:MM:SS）")
+    _, end_hi = _parse_hms(end)
+    rows = db.sentences(f"{d}T{start_lo}", f"{d}T{end_hi}", inclusive=True, source=device or None)
+    db.annotate_media(rows)
+    dev_note = f"（设备 {device}）" if device else ""
+    out = [f"# {d} {start}-{end}{dev_note} 原文 {len(rows)} 句（最近几分钟还没定稿的不在里面）"]
     by = {}
     for r in rows:
         by.setdefault(r.get("source"), []).append(r)
@@ -203,12 +271,65 @@ def sounds(date: str, start: str = "00:00", end: str = "23:59") -> str:
     return "\n".join(out) if len(out) > 1 else out[0] + "\n\n这段时间没有声音数据"
 
 
-def grep(q: str, after: str = "", before: str = "", limit: int = 30) -> tuple[str, dict]:
+def _fmt_window(win: list[dict], anchor_day: str) -> str:
+    lines = []
+    for w in win:
+        if not w.get("text"):
+            continue
+        t = w["start"]
+        ts = t[11:19] if t[:10] == anchor_day else f"{t[5:10]} {t[11:19]}"
+        mark = "> " if w.get("hit") else "  "
+        spk = (w.get("speaker") or "S?") + summary.media_suffix(w.get("media"))
+        lines.append(f"{mark}[{ts}] {spk}: {w['text']}")
+    return "\n".join(lines)
+
+
+def grep(q: str, after: str = "", before: str = "", limit: int = 30, around: int = 2, exact: bool = False,
+         sort: str = "relevance") -> tuple[str, dict]:
     limit = max(1, min(int(limit), 60))
-    rs = ask.t_grep(q, day_of(after, "after") if after else "", day_of(before, "before") if before else "", limit, sid=True)
-    more = f"（只列了最新的 {limit} 句；更早的：before 设成 {rs[-1]['t']} 再找）" if len(rs) == limit else ""
-    return (f"# 找到 {len(rs)} 句{more}\n" + "\n".join(f"- {r['t'][5:10]} {r['t'][11:19]} {r['speaker'] or 'S?'}：{r['text']} `{r['id']}`" for r in rs),
-            {"evidence": [evidence(r["id"], {"id": r["sid"], "speaker": r["speaker"]}, r["text"], r["t"]) for r in rs]})
+    around = max(0, min(int(around), 10))
+    sort_mode = sort or "relevance"
+    if sort_mode not in ("relevance", "time"):
+        raise Bad("sort 只能是 relevance 或 time")
+    after_d = day_of(after, "after") if after else ""
+    before_d = day_of(before, "before") if before else ""
+    rs = db.search_sentences(q, after=after_d, before=before_d, limit=limit, sort=sort_mode, exact=bool(exact), local=True)
+    windows = db.context_windows([r["rowid"] for r in rs], before_n=around, after_n=around)
+    is_time = bool(exact) or sort_mode == "time" or (bool(rs) and rs[0].get("match_kind") == "instr")
+    more = (f"（只列了最新的 {limit} 句；更早的：before 设成 {rs[-1]['start'][:19]} 再找）" if len(rs) == limit and is_time else
+            f"（按相关度列了前 {limit} 句；可缩小 after/before 时间范围）" if len(rs) == limit else "")
+    if around == 0:
+        body = "\n".join(
+            f"- {r['start'][5:10]} {r['start'][11:19]} {(r['speaker'] or 'S?') + summary.media_suffix(win[0].get('media') if win else None)}：{r['text']}"
+            + (f" `{r['conv_id']}`" if r["conv_id"] else "")
+            for r, win in zip(rs, windows)
+        )
+    else:
+        blocks = []
+        for r, win in zip(rs, windows):
+            cid_tag = f" `{r['conv_id']}`" if r["conv_id"] else ""
+            header = f"### {r['start'][5:10]} {r['start'][11:19]}{cid_tag}"
+            blocks.append(header + "\n" + _fmt_window(win, r["start"][:10]))
+        body = "\n\n".join(blocks)
+    ev = [evidence(r["conv_id"], {"id": r["id"], "speaker": r["speaker"]}, r["text"], r["start"]) for r in rs]
+    win_struct = [
+        [
+            {
+                "conversation": w["conv_id"],
+                "sentence": w["id"],
+                "rowid": w["rowid"],
+                "at": (w["start"] or "")[:19] or None,
+                "speaker": w["speaker"],
+                "quote": w["text"] or "",
+                "hit": w["hit"],
+                **({"media": w["media"]} if w.get("media") else {}),
+            }
+            for w in win
+        ]
+        for win in windows
+    ]
+    title = f"# 找到 {len(rs)} 句{f'（每条附前后 {around} 句）' if rs and around > 0 else ''}{more}"
+    return (title + ("\n" + body if body else ""), {"evidence": ev, "windows": win_struct})
 
 
 def todos(after: str = "", before: str = "", owner: str = "") -> str:
@@ -346,28 +467,45 @@ EVIDENCE = {"type": "object", "properties": {"evidence": {"type": "array", "item
     "conversation": {**N, "description": "对话 id；那台设备那会儿没有对话时为 null"}, "sentence": {**N, "description": "句子 id；摘要里的原话不是那句说的时为 null"}, "at": {**N, "description": "那句开始的时间，到秒"},
     "speaker": N, "quote": S, "kind": {"enum": ["todo", "decision"]}, "text": S}, "required": ["conversation", "sentence", "at", "speaker", "quote"]}}},
     "required": ["evidence"]}
+GREP_EVIDENCE = {"type": "object", "properties": {
+    **EVIDENCE["properties"],
+    "windows": {"type": "array", "description": "grep 每条命中对应的前后文窗口（与 evidence 一一对应）", "items": {"type": "array", "items": {"type": "object", "properties": {
+        "conversation": N, "sentence": N, "rowid": {"type": "integer"}, "at": N, "speaker": N, "quote": S, "hit": {"type": "boolean"}, "media": {"enum": ["media", "broadcast"]}},
+        "required": ["conversation", "sentence", "rowid", "at", "speaker", "quote", "hit"]}}}},
+    "required": ["evidence"]}
 TOOLS = {f.__name__: (f, desc, props, req) for f, desc, props, req in [
     (calendar, "每天的对话段数和说话分钟数，查库的准确数字：数段数、哪天最多这类问题用它，不要自己数 day 的结果。"
      "不给 month 时列每个月的总数。", {"month": {"type": "string", "description": "YYYY-MM"}}, []),
     (day, "某一天开始的全部对话：每段的 id、时间、参与者、标题、摘要、待办、决定。", {"date": DATE}, ["date"]),
-    (search, "按关键词找对话，最新的在前：匹配标题、摘要、标签、议题、待办、决定和原文。支持空格分隔多词（同时出现），"
-     "中文按连续字串（二元组）匹配，单字走原文包含，英文不区分大小写且按整词或前缀匹配（≥3 字母可匹配前缀，词中间的子串匹配不到）；"
-     "搜不到不代表没说过：换同义词、同音字再搜。可按参与者 who、标签 tag、开始日期 after（含）/ before（不含）过滤。",
+    (search, "按关键词找对话，默认最新的在前（可设 sort=\"relevance\" 按相关度排序）：匹配标题、摘要、标签、议题、待办、决定和原文。支持空格分隔多词（AND 同时出现），"
+     "中文按连续字串（二元组）匹配，单字走原文包含，英文不区分大小写且按整词或前缀匹配（≥3 字母可匹配前缀，词中间的子串匹配不到；需要精确子串可用 exact=true），"
+     "并启用本地拼写变体（local_terms）；搜不到不代表没说过：换同义词、同音字再搜。可按参与者 who、标签 tag、开始日期 after（含）/ before（不含）过滤。",
      {"q": S, "who": S, "tag": S, "after": DATE, "before": {"type": "string", "description": "YYYY-MM-DD，或上次结果末尾给的时间"},
       "limit": {"type": "integer", "description": "最多几段，默认 20，最多 40"},
-      "sound": {"enum": ["music", "vehicle", "quiet"], "description": "只要有这种环境声音的对话（模型从声音猜的，可能不对）：music 有音乐，vehicle 在交通工具上，quiet 安静"}}, []),
+      "sound": {"enum": ["music", "vehicle", "quiet"], "description": "只要有这种环境声音的对话（模型从声音猜的，可能不对）：music 有音乐，vehicle 在交通工具上，quiet 安静；带 sound 过滤时始终按时间倒序（忽略 sort=relevance）"},
+      "sort": {"enum": ["time", "relevance"], "description": "排序：time 最新的在前（默认，支持 before 翻页）；relevance 按相关度（有 q 且非 exact 时生效）"},
+      "exact": {"type": "boolean", "description": "true 时走精确子串匹配（最新的在前），默认 false"}}, []),
     (conversation, "一段对话的完整摘要：每个人说了什么、话题、待办（带原话）、让 AI 做的事、决定、标签；不带原文，原文用 transcript。", {"id": S}, ["id"]),
     (transcript, "一段对话的原文，每行「[时:分:秒] 说话人: 话」。", {"id": S}, ["id"]),
-    (transcript_at, "某天一段时间里的原文，不管属于哪段对话；两台设备都录到时分开列。",
-     {"date": DATE, "start": {"type": "string", "description": "HH:MM"}, "end": {"type": "string", "description": "HH:MM（含这一分钟）"}},
-     ["date", "start", "end"]),
+    (transcript_at, "某天一段时间里的原文，不管属于哪段对话；支持 HH:MM 或秒级 HH:MM:SS，也可用 around_s（≤300 秒）取 start 前后窗口，或按 device 过滤单台设备。"
+     "两台设备都录到且未指定 device 时分开列；租户开启 media_view 时按各自对话标出（外放）/（广播）。",
+     {"date": DATE, "start": {"type": "string", "description": "HH:MM 或 HH:MM:SS"},
+      "end": {"type": "string", "description": "HH:MM 或 HH:MM:SS（含这一分钟/这一秒）；填了 around_s 时可省略"},
+      "around_s": {"type": "number", "description": "可选：以 start 为中心取前后多少秒的窗口（0–300），填了则忽略 end"},
+      "device": {"type": "string", "description": "可选：只看这台设备的原文"}},
+     ["date", "start"]),
     (sounds, "某天一段时间里每台设备的环境声音，按分钟连成段：有人说话、有音乐、在交通工具上、安静，以及那会儿所在的对话 id。"
      "是模型从声音猜的，可能不对；外放的视频和电话也算有人说话；分不出在哪里（地点从对话内容判断）。没列出的时间没有声音数据。",
      {"date": DATE, "start": {"type": "string", "description": "HH:MM，默认 00:00"}, "end": {"type": "string", "description": "HH:MM（含这一分钟），默认 23:59"}},
      ["date"]),
-    (grep, "在原文里找包含某个子串的句子，最新的在前：日期时间、说话人、原话、所在对话 id。转写有同音错字，找不到不代表没说过：换同音或近义的词再找。",
+    (grep, "在原文里按关键词找句子：默认按分词/二元组匹配（不再是字面子串，按相关度排序），需要精确字面子串匹配（如英文词中间子串）请设 exact=true（最新的在前）。"
+     "每条命中默认附带前后 around 句上下文（默认 2，0–10）及 structuredContent.evidence / windows。支持空格分隔多词（AND 同时出现）、中文二元组匹配、"
+     "单字走原文包含、英文大小写无关与本地拼写变体（local_terms）。转写有同音错字，找不到不代表没说过：换同音或近义的词再找。",
      {"q": S, "after": DATE, "before": {"type": "string", "description": "YYYY-MM-DD，或上次结果末尾给的时间"},
-      "limit": {"type": "integer", "description": "最多几句，默认 30，最多 60"}}, ["q"]),
+      "limit": {"type": "integer", "description": "最多几句，默认 30，最多 60"},
+      "around": {"type": "integer", "description": "每条命中附带前后各几句上下文，默认 2（0–10）"},
+      "exact": {"type": "boolean", "description": "true 时走精确字面子串匹配（最新的在前），默认 false"},
+      "sort": {"enum": ["relevance", "time"], "description": "排序：relevance 按相关度（默认）；time 最新的在前（支持 before 翻页）"}}, ["q"]),
     (todos, "开始日期在 [after, before) 里的对话摘要中的待办：[谁做 → 答应给谁] 内容（原话里的时间），默认最近 7 天。owner 填「我」只看我的。",
      {"after": DATE, "before": DATE, "owner": S}, []),
     (due, "我今天到期和已经过期、还没标完成或不对的待办（只有带日期的），最早到期的在前。", {}, []),
@@ -391,7 +529,7 @@ TOOLS = {f.__name__: (f, desc, props, req) for f, desc, props, req in [
      "搜索、grep 时也用这里的写法再找一次。", {}, []),
 ]}
 READ_LIST = [{"name": n, "description": desc, "inputSchema": {"type": "object", "properties": {**props, "cursor": CURSOR}, "required": req},
-              **({"outputSchema": EVIDENCE} if n in ("grep", "conversation") else {}), "annotations": READ} for n, (f, desc, props, req) in TOOLS.items()]
+              **({"outputSchema": GREP_EVIDENCE if n == "grep" else EVIDENCE} if n in ("grep", "conversation") else {}), "annotations": READ} for n, (f, desc, props, req) in TOOLS.items()]
 TOOL_LIST = READ_LIST + [
     {"name": "mark_todo", "description": "把一段对话里的一条待办标成完成（done）或不对（wrong），和网页上点「完成」「不对」一样，标了的不再出现在到期列表和回顾里。"
      "id 和 text 照抄 todos / due / conversation 返回的。只在我明确要你标的时候用。",

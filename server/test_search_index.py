@@ -1155,6 +1155,59 @@ def test_conv_cache_safe_across_closed_reopened_connections(tmp_path):
     assert [r["id"] for r in db.search("缓存隔离")] == ["c_db2"]
 
 
+def test_l1_certification_exact_cutoff_equality(tmp_path, monkeypatch):
+    """PR #517 boundary: an L1-only conv whose `_combine(last_score, l1_sc) == cutoff` (exact equality)
+    must be resolved via `<= cutoff`, not skipped by `< cutoff`."""
+    fixed_now_jd = 2461032.5  # 2026-12-22T00:00:00 UTC
+    monkeypatch.setattr(db, "_now_jd", lambda: fixed_now_jd)
+    monkeypatch.setattr(search_index, "CANDIDATE_LIMIT", 10)
+    db.open_db(tmp_path / "cutoff_eq.db")
+
+    t_conv = "2026-12-10T10:00:00"
+    t_end = "2026-12-10T10:20:00"
+    t_sent = "2026-12-10T10:05:00"
+
+    with db.tx() as c:
+        # Two conversations with IDENTICAL start time and IDENTICAL L1 summaries (bit-for-bit equal l1_sc).
+        # `a_tie` < `b_top` lexicographically, so on equal final combined score `a_tie` MUST win rank #1.
+        for cid, dev in (("a_tie", "dev_a"), ("b_top", "dev_b")):
+            db.insert_conversation(c, {
+                "id": cid, "start": t_conv, "end": t_end,
+                "participants": ["我"], "sentences": 1, "speech_s": 10.0, "device": dev,
+            })
+            db.put_summary({
+                "conversation": cid, "status": "done",
+                "title": "声纹", "summary": "讨论声纹", "tags": ["声纹"],
+            }, c)
+        # Insert `a_tie`'s sentence FIRST (lowest rowid -> falls outside cand_k=10 on tiebreak `rowid DESC`),
+        # then 9 identical filler sentences on unrelated conversations (no L1), then `b_top`'s sentence LAST
+        # (highest rowid -> lands inside cand_k=10). All 11 sentences share identical text & start -> identical
+        # L2 score == last_score, so `_combine(last_score, l1_sc(a_tie)) == cutoff` bit-for-bit!
+        db.insert_sentences(c, [{
+            "id": "s_a_tie", "start": t_sent, "end": t_sent,
+            "speaker": "我", "text": "声纹 填充词甲 填充词乙", "source": "dev_a",
+        }])
+        for i in range(9):
+            fcid = f"z_fill_{i:02d}"
+            fdev = f"dev_f_{i:02d}"
+            db.insert_conversation(c, {
+                "id": fcid, "start": t_conv, "end": t_end,
+                "participants": ["我"], "sentences": 1, "speech_s": 10.0, "device": fdev,
+            })
+            db.insert_sentences(c, [{
+                "id": f"s_fill_{i}", "start": t_sent, "end": t_sent,
+                "speaker": "我", "text": "声纹 填充词甲 填充词乙", "source": fdev,
+            }])
+        db.insert_sentences(c, [{
+            "id": "s_b_top", "start": t_sent, "end": t_sent,
+            "speaker": "我", "text": "声纹 填充词甲 填充词乙", "source": "dev_b",
+        }])
+
+    got = db.search("声纹", limit=1, sort="relevance")
+    assert [r["id"] for r in got] == ["a_tie"], f"expected a_tie via <= cutoff tie-break, got {[r['id'] for r in got]}"
+    assert [h["id"] for h in got[0]["hits"]] == ["s_a_tie"]
+
+
 def _oracle_text_ok(text: str | None, needles: list[str]) -> bool:
     if not needles:
         return True
