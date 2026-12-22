@@ -30,12 +30,20 @@ TRANSCRIPT_CHARS = 8000
 TOOL_CHARS = 20000  # one tool result sent back, at most
 ID = re.compile(r"c\d{14}(?:-[A-Za-z0-9_]+)?")  # device_pipeline.py record(): c<start to the second>[-<device>]
 AT = re.compile(f"({ID.pattern}) (\\d\\d:\\d\\d:\\d\\d)")  # [id HH:MM:SS]: a citation of one sentence
+_WINDOW_LINE = re.compile(
+    rf"^(?:[> ] |\d{{4}}-\d\d-\d\d )?(?:\d\d-\d\d )?\[({ID.pattern}) (\d\d:\d\d:\d\d)\] [^\n]+?: .+"
+)
+_TRANSCRIPT_LINE = re.compile(r"^\[(\d\d:\d\d:\d\d)\] [^\n]+?: .+")
+_SEARCH_HIT = re.compile(rf"^\[({ID.pattern}) (\d\d:\d\d:\d\d)\] [^\n]+?: .+")
+_HMS_ONLY = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$")
+SEARCH_HIT_CHARS = 60
 
 SYSTEM = """你在帮我回答关于我自己过去生活的问题。资料来自我随身录音的转写和每段对话的摘要：「我」是录音者本人，S1、S2… 是没认出名字的其他人，转写有错别字和同音误识别。
 下面先给你最近 {days} 天每段对话的摘要，近期的问题先看这里；更早的、或者要核对原文细节时，调用工具查。
 - 只根据资料回答，不要编；每条结论后面用 [对话 id] 标出处，id 照抄资料里的
-- 依据是某一句原话时，出处写到那句的时间：[对话 id HH:MM:SS]，时间照抄工具结果里那句的时间（conversation 原文的行首时间、grep 的 t）；工具结果里没看到的句子不写时间
-- 搜不到不等于没有：至少换 2~3 个说法（同义词、同音字、相关的人或事）再搜，也可以用 grep 查原文，之后才能说没找到
+- 依据是某一句原话时，出处写到那句的时间：[对话 id HH:MM:SS]，时间照抄工具结果里那句的 [对话 id HH:MM:SS]（grep、window、search 命中句或 conversation 原文的行首时间）；工具结果里没看到的句子不写时间
+- 查细节、核对原话时，优先用 grep（默认附前后 2 句，可调 around=0..10）或 search 定位，命中后用 window 展开前后上下文；只有确实需要通读整段对话时才调 conversation（只需完整摘要时设 with_transcript=false；长对话原文超过 {transcript_chars} 字会被截断，后半段用 grep 或 window 查）
+- 搜不到不等于没有：至少换 2~3 个说法（同义词、同音字、相关的人或事）再搜，也可以用 grep 查原文（词中间的子串用 exact=true），之后才能说没找到
 - 找不到就直接说没找到，不要拿相关但对不上的对话凑答案
 - 待办、约定里的「今天」「明天」「今晚」是那段对话当天说的，按那段对话的日期理解
 - 几段、几次、多长时间、哪天最多这类数数和统计的问题，不要自己数上面的摘要（长了会数错）：用 calendar 查每天的段数和时长，用 day 拿某一天的清单和段数，都是查库的准确数字；一段对话算在它开始的那天
@@ -84,8 +92,38 @@ def _next_day(date: str) -> str:
     return (dt.date.fromisoformat(date[:10]) + dt.timedelta(days=1)).isoformat()
 
 
-def t_search(q="", after="", before="", who="", tag="", limit=20):
-    return briefs(db.search(q, tag, who, after, before, min(int(limit), 40), sort="time"))
+def _clean_text(text: str) -> str:
+    return " ".join(text.splitlines()).strip()
+
+
+def _fmt_window_line(w: dict, anchor_day: str | None = None, mark_hit: bool = True) -> str:
+    t = w["start"]
+    hms = t[11:19]
+    cid = w.get("conv_id")
+    ref = f"[{cid} {hms}]" if cid else f"[{hms}]"
+    day_prefix = f"{t[5:10]} " if anchor_day and t[:10] != anchor_day else ""
+    mark = ("> " if w.get("hit") else "  ") if mark_hit else ""
+    spk = (w.get("speaker") or "S?") + summary.media_suffix(w.get("media"))
+    return f"{mark}{day_prefix}{ref} {spk}: {_clean_text(w['text'])}"
+
+
+def t_search(q="", after="", before="", who="", tag="", limit=20, sort="time", exact=False):
+    sort_mode = sort or "time"
+    if sort_mode not in ("time", "relevance"):
+        raise ValueError("sort 只能是 time 或 relevance")
+    found = db.search(q, tag, who, after, before, max(1, min(int(limit), 40)),
+                      local=True, sort=sort_mode, exact=bool(exact))
+    out = []
+    for b, c in zip(briefs(found), found):
+        hits = []
+        for h in c.get("hits") or []:
+            txt = _clean_text(h.get("text") or "")
+            if txt:
+                snip = txt[:SEARCH_HIT_CHARS] + ("…" if len(txt) > SEARCH_HIT_CHARS else "")
+                hits.append(f"[{c['id']} {h['start'][11:19]}] {h.get('speaker') or 'S?'}: {snip}")
+                break  # 1 compact hit per conversation to keep tool_chars low
+        out.append({**b, "hits": hits} if hits else b)
+    return out
 
 
 def briefs(cs: list[dict]) -> list[dict]:
@@ -109,7 +147,9 @@ def t_conversation(id, with_transcript=True):
     out = {**_brief(c), "summary": {k: s.get(k) for k in ("summary", "people", "tags", "topics", "todos", "decisions", "ai_requests")},
            "title": s.get("title")}
     if with_transcript:
-        t = summary.transcript(db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device")), T().media_view and s)
+        rows = [{**r, "text": _clean_text(r["text"])} if r.get("text") else r
+                for r in db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device"))]
+        t = summary.transcript(rows, T().media_view and s)
         out["transcript"] = t[:TRANSCRIPT_CHARS] + (f"\n…（截断，共 {len(t)} 字）" if len(t) > TRANSCRIPT_CHARS else "")
     return out
 
@@ -141,17 +181,82 @@ def t_calendar(month):
                                              "FROM conversations WHERE start LIKE ? GROUP BY 1", (month[:7] + "%",))}
 
 
-def t_grep(q, after="", before="", limit=30, sid=False):
-    """Each sentence with the conversation it is in (its device's), for the citation; sid: with the sentence's id too."""
-    return [dict(r) for r in db.conn().execute(
-        f"""SELECT {"s.id sid, " if sid else ""}substr(s.start, 1, 19) t, s.speaker, s.text, (SELECT c.id FROM conversations c WHERE c.start <= s.start AND s.start <= c.end
-             AND (c.device IS NULL OR c.device = s.source) ORDER BY c.start DESC LIMIT 1) id
-           FROM sentences s WHERE instr(s.text, ?) AND s.start >= ? AND s.start < ? ORDER BY s.start DESC LIMIT ?""",
-        (q, after or "0", before or "9", min(int(limit), 60)))]
+def t_grep(q, after="", before="", limit=10, around=2, exact=False, sort="relevance"):
+    """Sentence-level search via db.search_sentences() with batched context windows via db.context_windows().
+    Each line carries [conv_id HH:MM:SS] (when owned by a closed conversation) and media_view marks."""
+    limit = max(1, min(int(limit), 60))
+    around = max(0, min(int(around), 10))
+    sort_mode = sort or "relevance"
+    if sort_mode not in ("relevance", "time"):
+        raise ValueError("sort 只能是 relevance 或 time")
+    rs = db.search_sentences(q, after=after, before=before, limit=limit, sort=sort_mode, exact=bool(exact), local=True)
+    if not rs:
+        return "没有找到匹配的句子"
+    windows = db.context_windows([r["rowid"] for r in rs], before_n=around, after_n=around)
+    if around == 0:
+        lines = []
+        for r, win in zip(rs, windows):
+            w = win[0] if win else {**r, "media": None, "hit": True}
+            if _clean_text(w.get("text") or ""):
+                lines.append(f"{r['start'][:10]} " + _fmt_window_line(w, anchor_day=None, mark_hit=False))
+        return f"共 {len(rs)} 条命中" + ("\n" + "\n".join(lines) if lines else "")
+    blocks = []
+    for r, win in zip(rs, windows):
+        anchor_day = r["start"][:10]
+        wlines = [_fmt_window_line(w, anchor_day) for w in win if _clean_text(w.get("text") or "")]
+        if wlines:
+            blocks.append(f"### {anchor_day} {r['start'][11:19]}\n" + "\n".join(wlines))
+    return f"共 {len(rs)} 条命中（每条附前后 {around} 句）" + ("\n\n" + "\n\n".join(blocks) if blocks else "")
 
 
-TOOLS = {"search": t_search, "day": t_day, "conversation": t_conversation, "person": t_person, "todos": t_todos,
-         "calendar": t_calendar, "grep": t_grep}
+def _resolve_conv_time(c: dict, hms_raw: str) -> str | None:
+    """Resolve `HH:MM[:SS]` within conversation `c`'s [start, end] span; None if outside that span."""
+    m = _HMS_ONLY.fullmatch(hms_raw)
+    if not m:
+        return hms_raw
+    hh, mm, ss = int(m[1]), int(m[2]), int(m[3]) if m[3] is not None else 0
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        raise ValueError(f"时间格式不对：{hms_raw!r}")
+    hms = f"{hh:02d}:{mm:02d}:{ss:02d}"
+    lo, hi = c["start"][:19], c["end"][:19]
+    d = dt.date.fromisoformat(lo[:10])
+    d_end = dt.date.fromisoformat(hi[:10])
+    while d <= d_end:
+        cand = f"{d.isoformat()}T{hms}"
+        if lo <= cand <= hi:
+            return cand
+        d += dt.timedelta(days=1)
+    return None
+
+
+def t_window(id="", at="", before=8, after=8):
+    """Expand surrounding transcript sentences via db.context_window(), formatted with [id HH:MM:SS] and media marks."""
+    cid, at_s = (id or "").strip(), (at or "").strip()
+    if not cid and not at_s:
+        return {"error": "需要提供对话 id 或时间 at"}
+    if cid:
+        conv = db.conversation(cid)
+        if not conv:
+            return {"error": "没有这段对话"}
+        if at_s and _HMS_ONLY.fullmatch(at_s):
+            at_s = _resolve_conv_time(conv, at_s)
+            if not at_s:
+                return {"error": f"时间不在对话 {cid} 范围内（{conv['start'][:19]}–{conv['end'][:19]}）"}
+    elif _HMS_ONLY.fullmatch(at_s):
+        return {"error": "只传时间 at 时需要带日期（YYYY-MM-DDTHH:MM:SS），或同时传对话 id"}
+    before_n = max(0, min(int(before), db.CONTEXT_WINDOW_MAX_N))
+    after_n = max(0, min(int(after), db.CONTEXT_WINDOW_MAX_N))
+    rows = [r for r in db.context_window(conv_id=cid or None, at=at_s or None, before_n=before_n, after_n=after_n)
+            if _clean_text(r.get("text") or "")]
+    if not rows:
+        return {"error": "没有找到对应的原文"}
+    anchor = next((r for r in rows if r.get("hit")), rows[0])
+    anchor_day = anchor["start"][:10]
+    return f"{anchor_day}（共 {len(rows)} 句）\n" + "\n".join(_fmt_window_line(w, anchor_day) for w in rows)
+
+
+TOOLS = {"search": t_search, "day": t_day, "conversation": t_conversation, "window": t_window,
+         "person": t_person, "todos": t_todos, "calendar": t_calendar, "grep": t_grep}
 S, I, B = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
 
 
@@ -161,18 +266,27 @@ def _fn(name, desc, props, req=()):
 
 
 SPECS = [
-    _fn("search", "按关键词找对话（最新的在前）：匹配标题、摘要、标签、议题、待办、决定和原文。支持空格分隔多词（同时出现），"
-        "中文按连续字串（二元组）匹配，单字走原文包含，英文不区分大小写且按整词或前缀匹配（≥3 字母可匹配前缀，词中间的子串匹配不到）。"
-        "可按开始时间 after（含）/ before（不含）、参与者 who、标签 tag 过滤，时间写 YYYY-MM-DD。", {"q": S, "after": S, "before": S, "who": S, "tag": S, "limit": I}),
+    _fn("search", "按关键词找对话，默认最新的在前（可设 sort=\"relevance\" 按相关度排序）：匹配标题、摘要、标签、议题、待办、决定和原文，并附首条命中原句 [对话 id HH:MM:SS]。"
+        "支持空格分隔多词（AND 同时出现），中文按连续字串（二元组）匹配，单字走原文包含，英文不区分大小写且按整词或前缀匹配（≥3 字母可匹配前缀，词中间的子串匹配不到；需要精确子串可用 exact=true）。"
+        "可按开始时间 after（含）/ before（不含）、参与者 who、标签 tag 过滤，时间写 YYYY-MM-DD。",
+        {"q": S, "after": S, "before": S, "who": S, "tag": S, "limit": I,
+         "sort": {"type": "string", "enum": ["time", "relevance"]}, "exact": B}),
     _fn("day", "某一天（YYYY-MM-DD）开始的全部对话：count 是段数，conversations 是每段的时间、参与者、标题、摘要、待办、决定。", {"date": S}, ["date"]),
-    _fn("conversation", f"一段对话的完整摘要（议题、每个人说了什么、待办、决定、对 AI 的请求），可带原文（最多 {TRANSCRIPT_CHARS} 字）。",
+    _fn("conversation", f"一段对话的完整摘要（议题、每个人说了什么、待办、决定、对 AI 的请求），可选带原文（最多 {TRANSCRIPT_CHARS} 字，长对话后半段会被截断）。"
+        "只需看摘要时请设 with_transcript=false；查局部原文细节优先用 window 或 grep，只有需要通读全段时才带原文。",
         {"id": S, "with_transcript": B}, ["id"]),
+    _fn("window", "按句数展开某段对话或某时间点前后的原文上下文（每句带 [对话 id HH:MM:SS] 和外放/广播标记）。"
+        "命中后想看更多上下文优先用它，无截断盲区。可传对话 id（可选再传段内时刻 at，如 HH:MM:SS 或 YYYY-MM-DDTHH:MM:SS），"
+        "或直接传带日期的 at（YYYY-MM-DDTHH:MM:SS）；before/after 默认各 8 句（0–50）。",
+        {"id": S, "at": S, "before": I, "after": I}),
     _fn("person", "一个有名字的说话人：和我聊过几次、最早最近、最近 12 段对话里 TA 说了什么、TA 的待办、我答应 TA 的事。", {"name": S}, ["name"]),
     _fn("todos", "开始时间在 [after, before) 里的对话摘要中的待办（谁做、答应给谁、内容、原话里的时间、原句）。owner 填「我」只看我的。",
         {"after": S, "before": S, "owner": S}, ["after", "before"]),
     _fn("calendar", "某月（YYYY-MM）每天开始的对话段数和说话分钟数，查库的准确数字。", {"month": S}, ["month"]),
-    _fn("grep", "在原文里找包含某个子串的句子（最新的在前）：时间、说话人、原文、所在对话 id。转写有同音错字，找不到可以换同音或近义的词再试。",
-        {"q": S, "after": S, "before": S, "limit": I}, ["q"]),
+    _fn("grep", "在原文里按关键词找句子并附前后上下文（每句带 [对话 id HH:MM:SS] 和外放/广播标记）：默认按相关度排序，支持空格分隔多词（AND）、中文二元组、单字包含、英文大小写无关与本地拼写变体；"
+        "需要精确字面子串（如词中间子串）可设 exact=true，按时间倒序可设 sort=\"time\"。around 默认 2（0–10），limit 默认 10（最多 60）。转写有同音错字，找不到可换同音或近义词再试。",
+        {"q": S, "after": S, "before": S, "limit": I, "around": I, "exact": B,
+         "sort": {"type": "string", "enum": ["relevance", "time"]}}, ["q"]),
 ]
 
 
@@ -180,6 +294,7 @@ def system(now: dt.datetime) -> str:
     lo = (now.date() - dt.timedelta(days=DIGEST_DAYS - 1)).isoformat()
     terms = summary.terms_line()  # a name the transcript misheard: searched for as listed too
     return SYSTEM.format(days=DIGEST_DAYS, today=now.date().isoformat(), weekday="一二三四五六日"[now.weekday()], lo=lo,
+                         transcript_chars=TRANSCRIPT_CHARS,
                          lang=summary.lang_line(), terms=terms and terms + "搜原文时也用同音、近音的写法再搜一次。\n") + \
         digest(db.conversations(lo, _next_day(now.date().isoformat())))
 
@@ -200,16 +315,76 @@ def sources(answer: str) -> list[dict]:
     return list(out.values())
 
 
+def _valid_hms(hms: str) -> bool:
+    return 0 <= int(hms[0:2]) <= 23 and 0 <= int(hms[3:5]) <= 59 and 0 <= int(hms[6:8]) <= 59
+
+
+def _jlen(obj) -> int:
+    return len(json.dumps(obj, ensure_ascii=False))
+
+
 def shown(name: str, res, out: str) -> set[tuple[str, str]]:
-    """(conversation id, HH:MM:SS) of each sentence a tool result showed the model: the conversation tool's transcript
-    lines, grep's rows; out is what was sent (cut at TOOL_CHARS)."""
-    if name == "conversation" and isinstance(res, dict) and res.get("id"):
-        pairs = {(res["id"], t) for t in re.findall(r"^\[(\d\d:\d\d:\d\d)\]", res.get("transcript") or "", re.M)}
-    elif name == "grep" and isinstance(res, list):
-        pairs = {(r["id"], r["t"][11:19]) for r in res if isinstance(r, dict) and r.get("id") and r.get("t")}
-    else:
+    """(conversation id, HH:MM:SS) of each complete sentence line / hit that survived TOOL_CHARS truncation in `out`.
+    Relies on run_tool()'s invariant: `out` is a prefix of `res` (text tools) or `json.dumps(res, ensure_ascii=False)`."""
+    if not isinstance(out, str) or not out:
         return set()
-    return {(i, t) for i, t in pairs if t in out}
+    limit = len(out)
+    if name in ("grep", "window") and isinstance(res, str) and res.startswith(out):
+        pairs, pos = set(), 0
+        for line in res.split("\n"):
+            if pos + len(line) > limit:
+                break
+            m = _WINDOW_LINE.fullmatch(line)
+            if m and _valid_hms(m[2]):
+                pairs.add((m[1], m[2]))
+            pos += len(line) + 1
+        return pairs
+    if name == "conversation" and isinstance(res, dict) and isinstance(res.get("id"), str) and ID.fullmatch(res["id"]):
+        raw = res.get("transcript")
+        if not isinstance(raw, str) or not raw or not json.dumps(res, ensure_ascii=False).startswith(out):
+            return set()
+        pos = 1
+        for i, (k, v) in enumerate(res.items()):
+            pos += (2 if i else 0) + _jlen(k) + 2
+            if k == "transcript":
+                break
+            pos += _jlen(v)
+        pairs, pos = set(), pos + 1  # skip opening '"'
+        for line in raw.split("\n"):
+            enc_len = _jlen(line) - 2
+            if pos + enc_len > limit:
+                break
+            m = _TRANSCRIPT_LINE.fullmatch(line)
+            if m and _valid_hms(m[1]):
+                pairs.add((res["id"], m[1]))
+            pos += enc_len + 2  # escaped '\n'
+        return pairs
+    if name == "search" and isinstance(res, list) and json.dumps(res, ensure_ascii=False).startswith(out):
+        pairs, pos = set(), 1
+        for i, item in enumerate(res):
+            pos += 2 if i else 0
+            if not isinstance(item, dict) or not isinstance(item.get("hits"), list):
+                pos += _jlen(item)
+                continue
+            ip = pos + 1
+            for ki, (k, v) in enumerate(item.items()):
+                ip += (2 if ki else 0) + _jlen(k) + 2
+                if k == "hits":
+                    hp = ip + 1
+                    for hi, h in enumerate(v):
+                        hp += 2 if hi else 0
+                        hl = _jlen(h)
+                        if hp + hl <= limit and isinstance(h, str):
+                            m = _SEARCH_HIT.fullmatch(h)
+                            if m and _valid_hms(m[2]):
+                                pairs.add((m[1], m[2]))
+                        hp += hl
+                    ip = hp + 1
+                else:
+                    ip += _jlen(v)
+            pos = ip + 1
+        return pairs
+    return set()
 
 
 def checked(answer: str, seen: set[tuple[str, str]]) -> str:
@@ -218,12 +393,13 @@ def checked(answer: str, seen: set[tuple[str, str]]) -> str:
 
 
 def run_tool(name: str, args: str) -> tuple[str, object]:
-    """(what the model is sent, at most TOOL_CHARS of the result's JSON; the result)."""
+    """(what the model is sent, at most TOOL_CHARS of the result's text or JSON; the result)."""
     try:
         res = TOOLS[name](**json.loads(args or "{}"))
     except Exception as e:  # an unknown tool, bad arguments: the model reads the error and tries again
         res = {"error": repr(e)[:200]}
-    return json.dumps(res, ensure_ascii=False)[:TOOL_CHARS], res
+    text = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)
+    return text[:TOOL_CHARS], res
 
 
 async def call(msgs: list[dict], **extra) -> dict:
@@ -258,8 +434,12 @@ async def ask(q: str, now: dt.datetime | None = None, on=None) -> dict:
     async def reply(**extra) -> dict:
         raw = await call(msgs, tools=SPECS, on_delta=delta if on else None, **extra)
         u = raw.get("usage") or {}
-        usage.update(prompt=u.get("prompt_tokens") or 0, completion=u.get("completion_tokens") or 0,
-                     cached=(u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+        cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
+        if cached is None:
+            cached = u.get("prompt_cache_hit_tokens")
+        usage.update(prompt=u.get("prompt_tokens") or 0, completion=u.get("completion_tokens") or 0)
+        if cached is not None:
+            usage["cached"] = usage.get("cached", 0) + cached
         return raw["choices"][0]["message"]
     for i in range(ROUNDS + 1):
         m = await reply(**({"tool_choice": "none"} if i == ROUNDS else {}))
@@ -385,14 +565,16 @@ if __name__ == "__main__":
     assert [t["text"] for t in t_todos("2026-09-01", "2026-10-01")] == ["改存储", "买菜"] and len(t_todos("2026-09-01", "2026-10-01", "我")) == 1
     assert t_calendar("2026-09") == {"2026-09-30": {"conversations": 2, "speech_min": 15.5}} and t_calendar("2026-08") == {"2026-08-01": {"conversations": 1, "speech_min": 10.0}}
     g = t_grep("按小时")
-    assert sorted((x["id"], x["speaker"]) for x in g) == [("c20260930100000", "老王"), ("c20260930100000-LR_X1_567E", "我")], g
-    assert t_grep("复查", after="2026-08-02") == [] and t_grep("复查")[0]["id"] == "c20260801090000"
+    assert "[c20260930100000 10:01:00] 老王: 周五把音频按小时存" in g and "[c20260930100000-LR_X1_567E 10:01:00] 我: 按小时存的另一台" in g, g
+    assert "没有找到" in t_grep("复查", after="2026-08-02") and "[c20260801090000 09:05:00]" in t_grep("复查")
+    w = t_window(id="c20260930100000", at="10:01:00", before=1, after=1)
+    assert "> [c20260930100000 10:01:00] 老王: 周五把音频按小时存" in w and "[c20260930100000 10:02:00] 我: 好的我来改" in w, w
     assert json.loads(run_tool("nope", "{}")[0])["error"] and json.loads(run_tool("day", '{"date": "x"}')[0])["error"]
     assert len(run_tool("search", "{}")[0]) <= TOOL_CHARS
     src = sources("定了按小时存 [c20260930100000]，另一台也说了 [c20260930100000-LR_X1_567E]，还有 [c20260930100000-x] 和编的 [c20990101000000]")
     assert [x["id"] for x in src] == ["c20260930100000", "c20260930100000-LR_X1_567E"] and src[0]["title"] == "存储方案", src
     # a citation of one sentence: kept when a tool result showed that sentence, else cut back to the conversation
-    seen_ = shown("conversation", one, json.dumps(one, ensure_ascii=False)) | shown("grep", g, json.dumps(g, ensure_ascii=False))
+    seen_ = shown("conversation", one, json.dumps(one, ensure_ascii=False)) | shown("grep", g, g) | shown("window", w, w)
     assert ("c20260930100000", "10:01:00") in seen_ and shown("conversation", one, "") == set() and shown("search", [], "") == set()
     a = checked("按小时存 [c20260930100000 10:01:00]，编的 [c20260930100000 10:09:09]", seen_)
     assert a == "按小时存 [c20260930100000 10:01:00]，编的 [c20260930100000]", a
