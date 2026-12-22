@@ -18,8 +18,10 @@ void main() {
     expect(text(true, 12345678, 62914970, 0), '下载中 12.3 / 62.9 MB（20%）');
     expect(text(true, 62914970, 62914970, 0), '下载中 62.9 / 62.9 MB（100%）');
     expect(text(true, 70000000, 62914970, 0), '下载中 70.0 / 62.9 MB（100%）'); // the total overshot: no over 100%
-    // no Content-Length: just the bytes
+    // no Content-Length: just the bytes; a zero or negative total is no usable total either
     expect(text(true, 12345678, null, 0), '下载中 12.3 MB');
+    expect(text(true, 12345678, 0, 0), '下载中 12.3 MB');
+    expect(text(true, 12345678, -1, 0), '下载中 12.3 MB');
     expect(audioProgressText(en, headers: false, bytes: 0, total: null, seconds: 3),
         'Generating the audio on the server… (3 s elapsed)');
     expect(audioProgressText(en, headers: true, bytes: 12345678, total: 62914970, seconds: 3),
@@ -46,5 +48,20 @@ void main() {
     p.add(100);
     p.tick();
     expect(updates, 1); // the bytes; no tick after the headers
+  });
+
+  test('after dispose, late ticks, headers and bytes are ignored and no listener is told', () {
+    final zh = AppLocalizationsZh(), p = AudioProgress();
+    var updates = 0;
+    p.addListener(() => updates++);
+    p.dispose();
+    p.tick();
+    p.received(62914970);
+    p.add(12345678);
+    p.tick();
+    expect(updates, 0);
+    expect((p.headers, p.bytes, p.total, p.seconds), (false, 0, null, 0));
+    expect(p.text(zh), '服务器正在生成音频…（已等 0 秒）');
+    p.dispose(); // again: no error
   });
 }

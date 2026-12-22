@@ -212,6 +212,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   @override
   void dispose() {
     ticker?.cancel();
+    _cancelShare();
     for (final w in loads) {
       w.timer?.cancel();
     }
@@ -377,6 +378,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   }
 
   bool _sharing = false;  // one 导出音频 at a time: each starts by clearing the last one's file
+  AudioProgress? _shareProgress;
+  Timer? _shareTick;
+  http.Client? _shareClient;
+
+  /// Stops the 导出音频 under way: its wait, its request and the snack bar's state.
+  void _cancelShare() {
+    _shareTick?.cancel();
+    _shareClient?.close();
+    _shareProgress?.dispose();
+    _shareTick = null;
+    _shareClient = null;
+    _shareProgress = null;
+  }
 
   /// 导出音频 from a page that cannot share a file itself (web lib/export.ts audioWay: Android, iOS over http): the
   /// conversation's audio from the server with the app's token, into the cache under the server's name for it, then the
@@ -386,11 +400,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   Future<void> _shareAudio(String id, String fmt) async {
     if (_sharing || !mounted || (fmt != 'm4a' && fmt != 'wav')) return;
     _sharing = true;
-    final l = AppLocalizations.of(context), bar = ScaffoldMessenger.of(context), got = AudioProgress();
+    final l = AppLocalizations.of(context), bar = ScaffoldMessenger.of(context), got = _shareProgress = AudioProgress();
     bar.showSnackBar(SnackBar(behavior: SnackBarBehavior.floating, duration: const Duration(minutes: 16), content: ListenableBuilder(
         listenable: got, builder: (_, _) => Text(got.text(l)))));
-    final tick = Timer.periodic(const Duration(seconds: 1), (_) => got.tick());
-    final client = http.Client();
+    final tick = _shareTick = Timer.periodic(const Duration(seconds: 1), (_) => got.tick());
+    final client = _shareClient = http.Client();
     try {
       final dir = Directory('${await Recorder.cacheDir()}/share');
       if (dir.existsSync()) dir.deleteSync(recursive: true);
@@ -413,15 +427,23 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         }
         return file;
       }().timeout(const Duration(minutes: 15));  // web lib/export.ts AUDIO_TIMEOUT_MS
+      if (!mounted) return;
       bar.hideCurrentSnackBar();
       await Recorder.share(file.path, fmt == 'wav' ? 'audio/wav' : 'audio/mp4');
     } catch (e) {
+      if (!mounted) return;
       bar.hideCurrentSnackBar();
       bar.showSnackBar(SnackBar(behavior: SnackBarBehavior.floating,
           content: Text(e is HttpException && e.message == '413' ? l.audioTooLong : l.audioFailed)));
     } finally {
       tick.cancel();
-      client.close();
+      if (identical(_shareTick, tick)) _shareTick = null;
+      if (identical(_shareClient, client)) {
+        client.close();
+        _shareClient = null;
+      }
+      if (identical(_shareProgress, got)) _shareProgress = null;
+      got.dispose();
       _sharing = false;
     }
   }

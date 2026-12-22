@@ -12,16 +12,18 @@ class AudioProgress extends ChangeNotifier {
   int bytes = 0;
   int? total;
   int seconds = 0;
+  bool _disposed = false;
 
   /// One more second waiting for the response headers; after them, nothing.
   void tick() {
-    if (headers) return;
+    if (_disposed || headers) return;
     seconds++;
     notifyListeners();
   }
 
   /// The response headers arrived, with the file's total when it sent a Content-Length (null without one).
   void received(int? contentLength) {
+    if (_disposed) return;
     headers = true;
     total = contentLength;
     notifyListeners();
@@ -29,8 +31,17 @@ class AudioProgress extends ChangeNotifier {
 
   /// So many more bytes of the file arrived.
   void add(int n) {
+    if (_disposed) return;
     bytes += n;
     notifyListeners();
+  }
+
+  /// The snack bar went away (or the page did): later ticks and bytes are ignored.
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    super.dispose();
   }
 
   /// The snack bar's line.
