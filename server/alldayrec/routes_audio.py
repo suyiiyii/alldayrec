@@ -1,13 +1,13 @@
 """The recordings: a stretch of a device's audio as WAV, a conversation's as a file, and listening in on a device."""
+import contextvars
 import datetime as dt
-import io
 import logging
 import struct
 import subprocess
 import tempfile
-import wave
 from pathlib import Path
 
+import anyio
 import anyio.to_thread
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
@@ -35,20 +35,21 @@ async def audio_wav(start: str, end: str, device: str | None = None):
     return Response(wav, media_type="audio/wav", headers={"X-Gain-Db": f"{audio.play_db(device, placed['first_ms']):g}"} if device else None)
 
 
-EXPORT_MAX_S = 3 * 3600  # 导出音频: a longer conversation is refused (its m4a about 65 MB, its WAV 345 MB)
+EXPORT_MAX_S = 3 * 3600  # 导出音频: a longer conversation is refused (its m4a about 32 MB, its WAV 345 MB)
 WINDOW_MS = 110_000  # one audio.cut() at a time, as the conversation player's windows (web lib/track.ts)
 # AAC in an M4A whose index (moov: the duration, the edit list that drops the encoder's 1024 samples of priming) is at
 # the front (faststart), where a player reads it before anything else. A fragmented one, sent while it was encoded, had
 # duration 0 there: read as it downloads (a pipe), 10 s, the first fragment; ExoPlayer trusts only that (no seeking)
 M4A = ("ffmpeg", "-nostdin", "-v", "error", "-f", "s16le", "-ar", str(audio.SR), "-ac", "1", "-i", "pipe:0", "-c:a", "aac",
-       "-b:a", "48k", "-movflags", "+faststart", "-f", "ipod")  # then the file it writes
+       "-b:a", "24k", "-movflags", "+faststart", "-f", "ipod")  # then the file it writes
+_export_cache: contextvars.ContextVar[dict | None] = contextvars.ContextVar("_export_cache", default=None)
 
 
 @router.get("/api/conversation/{conv_id}/audio")
 async def conversation_audio(conv_id: str, fmt: str = "m4a"):
     """导出音频: a conversation's [start, end] of its device's audio as the conversation player plays it (its gain;
     a conversation without a device: its first row's device, as the page's player), silence where none was kept, as a
-    file: m4a (AAC mono 48 kbps, sent once encoded) or wav (16 kHz mono 16 bit, sent as it is cut). Cut WINDOW_MS at a
+    file: m4a (AAC mono 24 kbps, sent once encoded) or wav (16 kHz mono 16 bit, sent as it is cut). Cut WINDOW_MS at a
     time: memory does not grow with its length. AllDayRec-<date>-<HHMM>.<fmt>, as 导出原文's names (web lib/export.ts fileName)."""
     if fmt not in ("m4a", "wav"):
         raise HTTPException(400, "fmt: m4a or wav")
@@ -61,8 +62,12 @@ async def conversation_audio(conv_id: str, fmt: str = "m4a"):
     device = c.get("device") or next((r["source"] for r in conversation_rows(c) if r.get("source")), None)
 
     async def pcm():
-        for t in range(a_ms, b_ms, WINDOW_MS):
-            yield await anyio.to_thread.run_sync(window, t, min(WINDOW_MS, b_ms - t), device, limiter=threads.MEDIA)
+        tok = _export_cache.set({})
+        try:
+            for t in range(a_ms, b_ms, WINDOW_MS):
+                yield await anyio.to_thread.run_sync(window, t, min(WINDOW_MS, b_ms - t), device, limiter=threads.MEDIA)
+        finally:
+            _export_cache.reset(tok)
     n = (b_ms - a_ms) * audio.SR // 1000
     name = f"AllDayRec-{c['start'][:10]}-{c['start'][11:13]}{c['start'][14:16]}.{fmt}"
     head = {"Content-Disposition": f'attachment; filename="{name}"', **NO_CACHE}
@@ -76,8 +81,8 @@ def window(at_ms: int, ms: int, device: str | None) -> bytes:
     where there is none."""
     a = dt.datetime.fromtimestamp((at_ms + 200) / 1000)
     n = ms * audio.SR // 1000
-    w = audio.cut(a, a + dt.timedelta(milliseconds=ms), "wav", device)
-    return bytes(2 * n) if w is None else wave.open(io.BytesIO(w)).readframes(n)
+    w = audio.cut(a, a + dt.timedelta(milliseconds=ms), "played_s16le", device, cache=_export_cache.get())
+    return bytes(2 * n) if w is None else w[:2 * n]
 
 
 async def wav_file(n: int, pcm):
@@ -91,7 +96,7 @@ async def wav_file(n: int, pcm):
 class Encoded(StreamingResponse):
     """M4A of pcm (s16le windows, an async iterator): encoded into a temporary file first (faststart moves the index to
     the front once the audio is all there), then sent with its length. ffmpeg is fed a window at a time and writes to
-    disk, so memory does not grow with the length; the disk holds the AAC (3 h: about 65 MB). The file goes whatever
+    disk, so memory does not grow with the length; the disk holds the AAC (3 h: about 32 MB). The file goes whatever
     happens: sent, the client gone (Starlette cancels this), a window failing, ffmpeg failing."""
 
     def __init__(self, pcm, headers: dict):
@@ -103,9 +108,33 @@ class Encoded(StreamingResponse):
             out = Path(d) / "audio.m4a"
             p = await anyio.open_process([*M4A, str(out)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                async with p.stdin:
-                    async for x in self.pcm:
-                        await p.stdin.send(x)
+                # Overlap decoding the next window with ffmpeg encoding the current one (bounded to 1 buffered window).
+                send_ch, recv_ch = anyio.create_memory_object_stream[bytes](1)
+                prod_err: Exception | None = None
+                cons_err: Exception | None = None
+
+                async def produce():
+                    nonlocal prod_err
+                    try:
+                        async with send_ch:
+                            async for x in self.pcm:
+                                await send_ch.send(x)
+                    except Exception as e:
+                        prod_err = e
+
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(produce)
+                    try:
+                        async with recv_ch, p.stdin:
+                            async for x in recv_ch:
+                                await p.stdin.send(x)
+                    except Exception as e:
+                        cons_err = e
+                        tg.cancel_scope.cancel()
+                if cons_err is not None:
+                    raise cons_err
+                if prod_err is not None:
+                    raise prod_err
                 if await p.wait():
                     raise RuntimeError(f"m4a encoder exited with {p.returncode}")
             finally:  # ffmpeg stops with it
