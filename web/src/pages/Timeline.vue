@@ -73,7 +73,7 @@ let seq = 0;
 
 // today unfiltered: the pinned cards; no words or tag: the recaps
 const top = computed(() => !q.value && !tag.value && !sound.value && !day.value);
-const byRelevance = computed(() => !!q.value && sort.value === "relevance");
+const byRelevance = computed(() => !!q.value && !sound.value && sort.value === "relevance");
 const hasFuzzy = computed(() => !!q.value && items.value.some((c) => c.fuzzy));
 const sounds = computed(() => !!status.value?.sound_events);
 const going = computed(() => !!status.value?.devices?.some((d) => d.recording && d.conversation));
@@ -528,7 +528,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
             {{ tg }} <span class="n">{{ n }}</span>
           </button>
         </div>
-        <div v-if="q" class="sort-bar">
+        <div v-if="q && !sound" class="sort-bar">
           <div class="sort-seg" role="group" :aria-label="t('timeline.sortLabel')">
             <button
               type="button"
