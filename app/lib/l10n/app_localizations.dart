@@ -2558,11 +2558,23 @@ abstract class AppLocalizations {
   /// **'打开'**
   String get debugTurnOn;
 
-  /// No description provided for @audioPreparing.
+  /// No description provided for @audioGenerating.
   ///
   /// In zh, this message translates to:
-  /// **'正在准备音频… {mb} MB'**
-  String audioPreparing(Object mb);
+  /// **'服务器正在生成音频…（已等 {seconds} 秒）'**
+  String audioGenerating(Object seconds);
+
+  /// No description provided for @audioDownloadingTotal.
+  ///
+  /// In zh, this message translates to:
+  /// **'下载中 {mb} / {total} MB（{pct}%）'**
+  String audioDownloadingTotal(Object mb, Object total, Object pct);
+
+  /// No description provided for @audioDownloadingOnly.
+  ///
+  /// In zh, this message translates to:
+  /// **'下载中 {mb} MB'**
+  String audioDownloadingOnly(Object mb);
 
   /// No description provided for @audioTooLong.
   ///

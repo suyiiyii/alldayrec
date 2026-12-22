@@ -916,8 +916,12 @@
   "debugBody": "电脑经 USB 连着这台手机时，电脑上的 Agent 可以操控 App 和录音豆：读文件、开关热点、开始和停止录音、删豆子上的文件、解除绑定。只在这台手机本机上监听，要用屏幕上显示的口令；{hours} 小时后自动关闭。",
   "@debugBody": {"placeholders": {"hours": {"type": "int"}}},
   "debugTurnOn": "打开",
-  "audioPreparing": "正在准备音频… {mb} MB",
-  "@audioPreparing": {"placeholders": {"mb": {}}},
+  "audioGenerating": "服务器正在生成音频…（已等 {seconds} 秒）",
+  "@audioGenerating": {"placeholders": {"seconds": {}}},
+  "audioDownloadingTotal": "下载中 {mb} / {total} MB（{pct}%）",
+  "@audioDownloadingTotal": {"placeholders": {"mb": {}, "total": {}, "pct": {}}},
+  "audioDownloadingOnly": "下载中 {mb} MB",
+  "@audioDownloadingOnly": {"placeholders": {"mb": {}}},
   "audioTooLong": "对话太长，超过 3 小时的不能导出音频",
   "audioFailed": "没能导出音频，稍后再试"
 }
