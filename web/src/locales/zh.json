@@ -886,7 +886,8 @@
     "people": "聊过的人",
     "person": "{who}：{note}",
     "autoClosed": "自动整理了 {n} 条待办",
-    "dueToday": "今天到期 {n} 条"
+    "dueToday": "今天到期 {n} 条",
+    "index": "当天目录（{n} 段）"
   },
   "record": {
     "recording": "录音中",

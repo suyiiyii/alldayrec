@@ -23,6 +23,7 @@ from alldayrec import local_terms
 from alldayrec import mcp_server
 from alldayrec import mcp_links
 from alldayrec import qwen_stream
+from alldayrec import recap
 from alldayrec import sound_events
 from alldayrec import split
 from alldayrec import summary
@@ -426,15 +427,24 @@ async def mcp_links_revoke(link_id: str, request: Request):
 async def recap_get(date: str = ""):
     """A day's recap, the newest one when no day is given; null when there is none. Its todos as the due list has them
     (id, the sentence, whom to), a todo closed since left out; auto: how many todos closed automatically that day
-    (closed) and, on yesterday's, how many of mine are due today (due)."""
+    (closed) and, on yesterday's, how many of mine are due today (due). Always carries the day's light L1 index
+    (conversations and their topics, from conversations + summaries), even on a day without an LLM recap yet, when the
+    answer is the directory alone. Each highlight gets the sentence time it rests on (derived from its conversation's
+    topics/decisions, else its start)."""
     if date:
         r = db.kv(f"recap:{date}")
+        index = recap.day_index(date)
     else:
         row = db.conn().execute("SELECT value FROM kv WHERE key LIKE 'recap:%' ORDER BY key DESC LIMIT 1").fetchone()
         r = json.loads(row[0]) if row else None
-    if r:
+        index = recap.day_index(r["date"]) if r and r.get("date") else []
+    if not r:
+        if not date or not index:
+            return None
+        r = {"date": date, "conversations": len(index), "headline": "", "highlights": [], "todos": [], "people": []}
+    else:
         closed, shut, al, auto, todos = db.closed_todos(), db.shut_todos(), db.aliases(), db.auto_marks(), []
-        for x in r["todos"]:
+        for x in r.get("todos") or []:
             c, s = db.conversation(x["conv"]), db.summary(x["conv"]) or {}
             ts = s.get("todos") or []
             pairs = list(zip(db.todo_ids(x["conv"], ts), ts))
@@ -459,6 +469,8 @@ async def recap_get(date: str = ""):
         for h in r.get("highlights") or []:
             if h.get("conv") and (c := db.conversation(h["conv"])):
                 h["participants"] = c["participants"]
+                h["at"] = recap.highlight_at(h.get("text") or "", db.summary(c["id"]) or {}, c)
+    r["index"] = index
     return r
 
 

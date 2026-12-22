@@ -12,6 +12,7 @@ import numpy as np
 from alldayrec import core, db
 from alldayrec.conversations import GAP_S, IGNORE, MAX_S, split
 from alldayrec.diarist import TH
+from alldayrec.summary import MIN_SPEECH_S
 from alldayrec.tenant import T
 
 P = dt.datetime.fromisoformat
@@ -365,8 +366,11 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
             db.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None}, t)
             db.bump_kv(f"conversation_revision:{c['id']}", t)
             db.put_kv(f"late_summary:{c['id']}", True, t)
-            # Preserve the cached recap and references; regenerate once its new summaries have finished.
-            db.stale_recaps({c["start"][:10], c["end"][:10]} | {r["start"][:10] for r in kept}, t)
+            # Preserve the cached recap and references; regenerate once its new summaries have finished. Only a
+            # non-fragment conversation (enough speech for a summary) changes what the recap says; fragment-only
+            # changes leave it alone.
+            if (c.get("speech_s") or 0) >= MIN_SPEECH_S:
+                db.stale_recaps({c["start"][:10], c["end"][:10]} | {r["start"][:10] for r in kept}, t)
         db.record_processed(t, device, subtract(remaining, bad), "late")
         if not undecodable(t, current, remaining, bad):
             t.execute("UPDATE late_spans SET status = 'done', done_ms = ?, note = NULL WHERE id = ?",

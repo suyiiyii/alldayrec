@@ -31,6 +31,43 @@ def _next(day: str) -> str:
     return (dt.date.fromisoformat(day) + dt.timedelta(days=1)).isoformat()
 
 
+def day_index(day: str) -> list[dict]:
+    """The day's conversations as a light directory for the recap card: id, start, end, title, participants and
+    topics with their sentence times, straight from conversations and summaries (no LLM call). Fragments (too little
+    speech for a summary) are left out: the time line folds them away too."""
+    try:
+        hi = _next(day)
+    except ValueError:
+        return []
+    out = []
+    for c in db.conversations(day, hi):
+        if c.get("speech_s") is not None and c["speech_s"] < summary.MIN_SPEECH_S:
+            continue
+        s = c.get("summary") or {}
+        out.append({"id": c["id"], "start": c["start"], "end": c["end"], "title": s.get("title") or "",
+                    "participants": c.get("participants") or [],
+                    "topics": [{"title": t["title"], "at": t.get("at")}
+                               for t in s.get("topics") or [] if isinstance(t, dict) and t.get("title")]})
+    return out
+
+
+def highlight_at(text: str, s: dict, conv: dict) -> str:
+    """Where a recap highlight jumps to: the sentence time of the conversation's topic or decision sharing the most
+    two-character pieces with the highlight's text (at least two), else the conversation's start. Zero LLM tokens."""
+    words = summary._grams(text)
+    candidates = []
+    for x in s.get("topics") or []:
+        if isinstance(x, dict) and x.get("at"):
+            pieces = [x.get("title"), *(x.get("points") or [])]
+            candidates.append((summary._grams(" ".join(p for p in pieces if isinstance(p, str))), x["at"]))
+    for x in s.get("decisions") or []:
+        if isinstance(x, dict) and x.get("at"):
+            pieces = [x.get("text"), x.get("quote")]
+            candidates.append((summary._grams(" ".join(p for p in pieces if isinstance(p, str))), x["at"]))
+    best = max(candidates, key=lambda c: len(words & c[0]), default=None)
+    return best[1] if best and len(words & best[0]) >= 2 else conv["start"]
+
+
 async def make(day: str) -> dict | None:
     """The recap of a day (YYYY-MM-DD); None when no conversation of it has a summary. Raises on HTTP and JSON errors."""
     convs = [c for c in db.conversations(day, _next(day)) if (c["summary"] or {}).get("status") == "done" and c["summary"].get("title")]
