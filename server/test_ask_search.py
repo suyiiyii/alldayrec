@@ -42,14 +42,16 @@ def _seed_conv(cid: str, start: str, end: str, rows: list[tuple[str, str, str]],
 
 
 def test_t_search_shared_db_hits_local_terms_and_exact(tmp_path, monkeypatch):
-    """t_search delegates to db.search(local=True), attaches formatted [id HH:MM:SS] hits,
+    """t_search delegates to db.search(local=True), attaches at most 1 compact [id HH:MM:SS] hit,
     supports relevance sort, exact substring, case-insensitive English, and local_terms."""
     db.open_db(tmp_path / "search.db")
     monkeypatch.setenv("LOCAL_TERMS_TENANTS", "local")
+    long_line = "我们在排查 SQLite 蓝牙断连问题，" + "很长的细节补充" * 15
     _seed_conv(
         "c20261001100000", "2026-10-01T10:00:00.000", "2026-10-01T10:10:00.000",
         [
-            ("2026-10-01T10:01:00.000", "我", "我们在排查 SQLite 蓝牙断连"),
+            ("2026-10-01T10:01:00.000", "我", long_line),
+            ("2026-10-01T10:01:30.000", "我", "第二句也提到了 SQLite 蓝牙断连"),
             ("2026-10-01T10:02:00.000", "老王", "容器跑在 mydockerapp 上面"),
         ],
         summ={"title": "排查记录", "summary": "查数据库问题"},
@@ -63,7 +65,9 @@ def test_t_search_shared_db_hits_local_terms_and_exact(tmp_path, monkeypatch):
     assert local_terms.enabled()
     r = ask.t_search(q="sqlite 蓝牙")
     assert [x["id"] for x in r] == ["c20261001100000"]
-    assert r[0]["hits"] == ["[c20261001100000 10:01:00] 我: 我们在排查 SQLite 蓝牙断连"]
+    assert len(r[0]["hits"]) == 1, "at most 1 compact hit per conversation"
+    assert r[0]["hits"][0].startswith("[c20261001100000 10:01:00] 我: ")
+    assert r[0]["hits"][0].endswith("…") and len(r[0]["hits"][0]) <= len("[c20261001100000 10:01:00] 我: ") + ask.SEARCH_HIT_CHARS + 1
     assert [x["id"] for x in ask.t_search(q="all-day-rec")] == ["c20261002100000"]
     assert ask.t_search(q="docker") == []
     assert [x["id"] for x in ask.t_search(q="docker", exact=True)] == ["c20261001100000"]
@@ -119,8 +123,9 @@ def test_t_grep_batched_windows_around_exact_local_terms_and_media(tmp_path, mon
     assert "[c20261001100000 10:02:00] 我: AllDayRec 今天做回归测试" in ask.t_grep("all-day-rec")
 
 
-def test_t_window_id_at_cross_midnight_and_media_marks(tmp_path):
-    """t_window resolves id+HH:MM:SS (including cross-midnight conversations), full ISO at, citation ref,
+def test_t_window_id_at_cross_midnight_out_of_range_and_media_marks(tmp_path):
+    """t_window resolves id+HH:MM:SS (including cross-midnight conversations) and full ISO at,
+    rejects HH:MM:SS outside the conversation span instead of anchoring to another conversation,
     and outputs [id HH:MM:SS] with 外放/广播 marks."""
     t = db.open_db(tmp_path / "win.db")
     t.media_view = True
@@ -140,24 +145,88 @@ def test_t_window_id_at_cross_midnight_and_media_marks(tmp_path):
             "broadcast_spans": [{"from": rows[3][0], "to": rows[3][0]}],
         },
     )
+    # Another conversation on the same device earlier on 2026-10-01
+    _seed_conv(
+        "c20261001225500", "2026-10-01T22:55:00.000", "2026-10-01T23:05:00.000",
+        [("2026-10-01T23:00:00.000", "我", "另一段对话里的句子")],
+        summ={"title": "更早一段", "summary": "测试隔离"},
+    )
 
     w1 = ask.t_window(id="c20261001235500", at="00:01:00", before=2, after=2)
+    assert "设备" not in w1.splitlines()[0], "header should not include device note"
     assert "> [c20261001235500 00:01:00] 我: 午夜后的锚点句" in w1, w1
     assert "10-01 [c20261001235500 23:59:30] S1（外放）: 外放视频背景声" in w1, w1
     assert "[c20261001235500 00:02:00] S1（广播）: 整点地铁广播" in w1, w1
 
-    # Also accepts direct [id HH:MM:SS] citation string or full ISO at without id
-    w2 = ask.t_window(at="[c20261001235500 00:01:00]", before=1, after=1)
+    # Full ISO at without id, and id alone (anchors at conversation start)
+    w2 = ask.t_window(at="2026-10-02T00:01:00", before=1, after=1)
     assert "> [c20261001235500 00:01:00] 我: 午夜后的锚点句" in w2
-    w3 = ask.t_window(at="2026-10-02T00:01:00", before=1, after=1)
-    assert "> [c20261001235500 00:01:00] 我: 午夜后的锚点句" in w3
-    w4 = ask.t_window(id="c20261001235500", before=0, after=1)
-    assert "> [c20261001235500 23:58:00] 我: 第一句在午夜前" in w4
+    w3 = ask.t_window(id="c20261001235500", before=0, after=1)
+    assert "> [c20261001235500 23:58:00] 我: 第一句在午夜前" in w3
 
-    # Error handling
+    # Out-of-range HH:MM:SS for c20261001235500 MUST error instead of anchoring to c20261001225500!
+    err = ask.t_window(id="c20261001235500", at="23:00:00")
+    assert isinstance(err, dict) and "error" in err and "范围" in err["error"], err
+
+    # Other error handling
     assert "error" in ask.t_window()
     assert "error" in ask.t_window(id="c20990101000000")
     assert "error" in ask.t_window(at="00:01:00")
+
+
+def test_shown_truncation_boundary_all_four_branches():
+    """All four shown() branches (grep, window, conversation, search) require a COMPLETE line / hit;
+    a half-line cut off by TOOL_CHARS is rejected consistently across every branch."""
+    cid = "c20261001100000"
+
+    # 1. grep
+    g_res = f"共 1 条命中（每条附前后 1 句）\n\n### 2026-10-01 10:00:20\n  [{cid} 10:00:10] 我: 第一句完整\n> [{cid} 10:00:20] 我: 后面还有字"
+    cut_g = g_res[:-2]  # ends at "后面还" (truncated mid-sentence)
+    assert ask.shown("grep", g_res, cut_g) == {(cid, "10:00:10")}
+    assert ask.shown("grep", g_res, g_res) == {(cid, "10:00:10"), (cid, "10:00:20")}
+
+    # 2. window
+    w_res = f"2026-10-01（共 2 句）\n  [{cid} 10:00:10] 我: 第一句完整\n> [{cid} 10:00:20] 我: 后面还有字"
+    cut_w = w_res[:-1]  # 1 char short of complete line 2
+    assert ask.shown("window", w_res, cut_w) == {(cid, "10:00:10")}
+    assert ask.shown("window", w_res, w_res) == {(cid, "10:00:10"), (cid, "10:00:20")}
+
+    # 3. conversation
+    c_res = {"id": cid, "title": "测试", "transcript": "[10:00:10] 我: 第一句完整\n[10:00:20] 我: 后面还有字"}
+    c_full = json.dumps(c_res, ensure_ascii=False)
+    # Cut 3 chars before end: loses `字"}` so line 2 is truncated to `后面还有`
+    cut_c = c_full[:-3]
+    assert ask.shown("conversation", c_res, cut_c) == {(cid, "10:00:10")}
+    # Cut right after `字` (before closing `"}`): all chars of line 2 are present -> shown
+    assert ask.shown("conversation", c_res, c_full[:-2]) == {(cid, "10:00:10"), (cid, "10:00:20")}
+    assert ask.shown("conversation", c_res, c_full) == {(cid, "10:00:10"), (cid, "10:00:20")}
+
+    # 4. search
+    s_res = [{"id": cid, "hits": [f"[{cid} 10:00:10] 我: 第一条完整", f"[{cid} 10:00:20] 我: 第二条完整"]}]
+    s_full = json.dumps(s_res, ensure_ascii=False)
+    # Cut 4 chars before end: drops last char + closing `"]}]` of hit 2
+    cut_s = s_full[:-4]
+    assert ask.shown("search", s_res, cut_s) == {(cid, "10:00:10")}
+    assert ask.shown("search", s_res, s_full) == {(cid, "10:00:10"), (cid, "10:00:20")}
+
+
+def test_shown_rejects_invalid_hms_across_all_four_branches():
+    """Invalid timestamps (e.g. 25:00:00, 24:00:00, 12:60:00, 12:00:60) in tool output must never be accepted."""
+    cid = "c20261001100000"
+    for bad_hms in ("25:00:00", "24:00:00", "12:60:00", "12:00:60"):
+        g_res = f"共 1 条命中\n2026-10-01 [{cid} {bad_hms}] 我: 坏时间"
+        assert ask.shown("grep", g_res, g_res) == set()
+
+        w_res = f"2026-10-01（共 1 句）\n> [{cid} {bad_hms}] 我: 坏时间"
+        assert ask.shown("window", w_res, w_res) == set()
+
+        c_res = {"id": cid, "transcript": f"[{bad_hms}] 我: 坏时间"}
+        c_out = json.dumps(c_res, ensure_ascii=False)
+        assert ask.shown("conversation", c_res, c_out) == set()
+
+        s_res = [{"id": cid, "hits": [f"[{cid} {bad_hms}] 我: 坏时间"]}]
+        s_out = json.dumps(s_res, ensure_ascii=False)
+        assert ask.shown("search", s_res, s_out) == set()
 
 
 def test_long_conversation_second_half_mock_llm_and_checked_interception(tmp_path, monkeypatch):
@@ -222,12 +291,10 @@ def test_long_conversation_second_half_mock_llm_and_checked_interception(tmp_pat
     monkeypatch.setattr(summary, "call", fake_llm)
     r = anyio.run(ask.ask, "项目长会后半段说的逆变器型号和报价单号是什么？", dt.datetime(2026, 9, 25, 12))
 
-    # Tool outputs contain second-half detail & media mark, and are far smaller than 8k transcript
     assert any("SunGrid-X900" in m for m in tool_msgs)
     assert any("（广播）" in m and "INV-77412" in m for m in tool_msgs)
     assert all(c["chars"] < 2000 for c in r["calls"]), r["calls"]
 
-    # Grounded second-half citations survive; fabricated timestamp is stripped back to [cid]
     assert f"[{cid} {hms_hit}]" in r["answer"]
     assert f"[{cid} {hms_next}]" in r["answer"]
     assert f"[{cid} {hms_fake}]" not in r["answer"]
@@ -262,21 +329,25 @@ def test_usage_deepseek_cached_and_absent_cached(tmp_path, monkeypatch):
     assert "cached" not in r2["usage"]
 
 
-def test_specs_and_system_guide_window_over_conversation():
-    """SPECS registers window alongside updated search/grep/conversation; SYSTEM steers to window/grep first."""
+def test_specs_and_system_guide_window_over_conversation(tmp_path):
+    """SPECS registers minimal window alongside updated search/grep/conversation; SYSTEM formats TRANSCRIPT_CHARS."""
+    db.open_db(tmp_path / "specs.db")
     names = {s["function"]["name"] for s in ask.SPECS}
     assert {"search", "grep", "window", "conversation", "day", "person", "todos", "calendar"} == names
     assert "window" in ask.TOOLS
-    assert "window" in ask.SYSTEM and "grep" in ask.SYSTEM and "with_transcript=false" in ask.SYSTEM
+    assert "{transcript_chars}" in ask.SYSTEM and "8000" not in ask.SYSTEM
+    sp = ask.system(dt.datetime(2026, 10, 2, 12))
+    assert str(ask.TRANSCRIPT_CHARS) in sp and "window" in sp and "with_transcript=false" in sp
     win_spec = next(s["function"] for s in ask.SPECS if s["function"]["name"] == "window")
-    assert {"id", "at", "before", "after"} <= set(win_spec["parameters"]["properties"])
+    assert set(win_spec["parameters"]["properties"]) == {"id", "at", "before", "after"}
     grep_spec = next(s["function"] for s in ask.SPECS if s["function"]["name"] == "grep")
     assert {"q", "around", "exact", "sort"} <= set(grep_spec["parameters"]["properties"])
 
 
 # ---------------------------------------------------------------------------
 # Independent reference implementation (oracle) for shown() / checked()
-# NEVER imports or calls any helper or regex from ask.py.
+# NEVER imports or calls any helper or regex from ask.py, and uses independent
+# string/JSON decoding rather than offset arithmetic.
 # ---------------------------------------------------------------------------
 
 _O_CID = r"c\d{14}(?:-[A-Za-z0-9_]+)?"
@@ -292,114 +363,150 @@ def _o_valid_hms(s: str) -> bool:
 
 
 def _o_parse_conversation_out(res, out: str) -> set[tuple[str, str]]:
-    """Independent oracle for conversation tool output (JSON object possibly truncated at any char)."""
+    """Independent oracle for conversation tool output: decodes JSON string value from `out` via json.loads
+    and keeps only lines that match the complete lines in res['transcript']."""
     if not isinstance(res, dict) or not isinstance(out, str) or not out:
         return set()
     cid = res.get("id")
     raw_t = res.get("transcript")
     if not isinstance(cid, str) or not re.fullmatch(_O_CID, cid) or not isinstance(raw_t, str) or not raw_t:
         return set()
-    # Ground-truth transcript lines in res
-    raw_ts = set()
-    for line in raw_t.split("\n"):
-        m = re.match(rf"^\[({_O_HMS})\] ([^:\n]+): (.+)$", line)
-        if m and _o_valid_hms(m.group(1)):
-            raw_ts.add(m.group(1))
-    # Independently locate the serialized `"transcript": "..."` slice by reconstructing key-value prefixes
-    # using standard json.dumps on each key in order (since res is a plain dict serialized by json.dumps).
-    prefix = "{"
-    sent_transcript = ""
-    keys = list(res.keys())
-    for idx, k in enumerate(keys):
-        if idx > 0:
-            prefix += ", "
-        key_part = json.dumps(k, ensure_ascii=False) + ": "
-        if k == "transcript":
-            val_start = len(prefix) + len(key_part)
-            if val_start >= len(out) or out[val_start] != '"':
-                return set()
-            # Slice raw JSON string contents up to unescaped closing quote (or end of out)
-            raw_slice = out[val_start + 1:]
-            # Decode safely by taking the longest valid JSON string prefix via json.loads
-            for trim in range(len(raw_slice), -1, -1):
-                candidate = raw_slice[:trim]
-                # Find first unescaped closing quote if present
-                try:
-                    # Try parsing as complete JSON string if it ends with quote
-                    if candidate.endswith('"'):
-                        sent_transcript = json.loads('"' + candidate)
-                        break
-                    sent_transcript = json.loads('"' + candidate + '"')
-                    break
-                except json.JSONDecodeError:
-                    continue
-            # If the full JSON string ended earlier in out, json.loads('"' + candidate + '"') failed for trim past the
-            # closing quote and succeeded at the exact closing quote; verify!
+    full_json = json.dumps(res, ensure_ascii=False)
+    if not full_json.startswith(out):
+        return set()
+    # Independently locate the serialized `"transcript": "` via json.JSONDecoder on preceding values
+    dec = json.JSONDecoder()
+    idx = 1  # after '{'
+    val_start = None
+    while idx < len(out):
+        while idx < len(out) and out[idx] in " \t\r\n,":
+            idx += 1
+        if idx >= len(out) or out[idx] == "}":
             break
-        prefix += key_part + json.dumps(res[k], ensure_ascii=False)
-    sent_ts = set()
-    for line in sent_transcript.split("\n"):
-        m = re.match(rf"^\[({_O_HMS})\] ([^:\n]+): (.+)$", line)
+        try:
+            key, next_idx = dec.raw_decode(out, idx)
+        except json.JSONDecodeError:
+            break
+        idx = next_idx
+        while idx < len(out) and out[idx] in " \t\r\n:":
+            idx += 1
+        if key == "transcript":
+            val_start = idx
+            break
+        try:
+            _, idx = dec.raw_decode(out, idx)
+        except json.JSONDecodeError:
+            break
+    if val_start is None or val_start >= len(out) or out[val_start] != '"':
+        return set()
+    # Decode whatever prefix of the JSON string survived in `out`
+    raw_slice = out[val_start + 1:]
+    sent_transcript = ""
+    # Try decoding as a complete JSON string first (if closing quote is inside `out`)
+    try:
+        sent_transcript, _ = dec.raw_decode(out, val_start)
+    except json.JSONDecodeError:
+        # Truncated inside string: trim up to 5 trailing chars (incomplete escape / \uXXXX) until json.loads succeeds
+        for drop in range(min(6, len(raw_slice) + 1)):
+            sub = raw_slice[:len(raw_slice) - drop]
+            try:
+                sent_transcript = json.loads('"' + sub + '"')
+                break
+            except json.JSONDecodeError:
+                continue
+    # Compare decoded lines position-by-position against res['transcript']: only COMPLETE lines count!
+    orig_lines = raw_t.split("\n")
+    sent_lines = sent_transcript.split("\n")
+    pairs = set()
+    for orig, sent in zip(orig_lines, sent_lines):
+        if sent != orig:
+            break
+        m = re.fullmatch(rf"\[({_O_HMS})\] (.+?): (.+)", orig)
         if m and _o_valid_hms(m.group(1)):
-            sent_ts.add(m.group(1))
-    return {(cid, t) for t in raw_ts & sent_ts}
+            pairs.add((cid, m.group(1)))
+    return pairs
 
 
 def _o_parse_text_window_out(res, out: str) -> set[tuple[str, str]]:
-    """Independent oracle for grep / window plain-text output."""
-    if not isinstance(res, str) or not isinstance(out, str) or not out:
+    """Independent oracle for grep / window plain-text output: only COMPLETE lines in `out` count."""
+    if not isinstance(res, str) or not isinstance(out, str) or not out or not res.startswith(out):
         return set()
-    out_pairs = set()
-    for line in out.split("\n"):
-        # Strip optional leading marker or date
-        s = line
+    pairs = set()
+    for orig, sent in zip(res.split("\n"), out.split("\n")):
+        if sent != orig:
+            break
+        s = orig
         if s.startswith("> ") or s.startswith("  "):
             s = s[2:]
         elif re.match(r"^\d{4}-\d\d-\d\d ", s):
             s = s[11:]
         if re.match(r"^\d\d-\d\d ", s):
             s = s[6:]
-        m = re.match(rf"^\[({_O_CID}) ({_O_HMS})\] (.+?): (.+)$", s)
+        m = re.fullmatch(rf"\[({_O_CID}) ({_O_HMS})\] (.+?): (.+)", s)
         if m and _o_valid_hms(m.group(2)):
-            out_pairs.add((m.group(1), m.group(2)))
-    return out_pairs
+            pairs.add((m.group(1), m.group(2)))
+    return pairs
 
 
 def _o_parse_search_out(res, out: str) -> set[tuple[str, str]]:
-    """Independent oracle for search tool output (JSON list of dicts with optional 'hits')."""
+    """Independent oracle for search tool output: parses `out` with json.JSONDecoder element-by-element."""
     if not isinstance(res, list) or not isinstance(out, str) or not out:
         return set()
-    # Independently mirror json.dumps(res, ensure_ascii=False) byte offsets for each item's hits
+    if not json.dumps(res, ensure_ascii=False).startswith(out):
+        return set()
+    dec = json.JSONDecoder()
     pairs = set()
-    prefix = "["
-    for idx, item in enumerate(res):
-        if idx > 0:
-            prefix += ", "
-        if not isinstance(item, dict):
-            prefix += json.dumps(item, ensure_ascii=False)
-            continue
-        item_prefix = prefix + "{"
-        keys = list(item.keys())
-        for kidx, k in enumerate(keys):
-            if kidx > 0:
-                item_prefix += ", "
-            item_prefix += json.dumps(k, ensure_ascii=False) + ": "
-            if k == "hits" and isinstance(item[k], list):
-                hp = item_prefix + "["
-                for hidx, h in enumerate(item[k]):
-                    if hidx > 0:
-                        hp += ", "
-                    h_enc = json.dumps(h, ensure_ascii=False)
-                    if len(hp) + len(h_enc) <= len(out) and out[len(hp):len(hp) + len(h_enc)] == h_enc:
+    idx = 1  # after '['
+    while idx < len(out):
+        while idx < len(out) and out[idx] in " \t\r\n,":
+            idx += 1
+        if idx >= len(out) or out[idx] == "]":
+            break
+        try:
+            item, idx = dec.raw_decode(out, idx)
+            if isinstance(item, dict) and isinstance(item.get("hits"), list):
+                for h in item["hits"]:
+                    if isinstance(h, str):
+                        m = re.fullmatch(rf"\[({_O_CID}) ({_O_HMS})\] (.+?): (.+)", h)
+                        if m and _o_valid_hms(m.group(2)):
+                            pairs.add((m.group(1), m.group(2)))
+        except json.JSONDecodeError:
+            # Last item truncated: walk its keys until "hits", then decode complete hit strings inside [...]
+            if out[idx] != "{":
+                break
+            idx += 1
+            while idx < len(out):
+                while idx < len(out) and out[idx] in " \t\r\n,":
+                    idx += 1
+                if idx >= len(out) or out[idx] == "}":
+                    break
+                try:
+                    k, idx = dec.raw_decode(out, idx)
+                except json.JSONDecodeError:
+                    break
+                while idx < len(out) and out[idx] in " \t\r\n:":
+                    idx += 1
+                if k == "hits" and idx < len(out) and out[idx] == "[":
+                    idx += 1
+                    while idx < len(out):
+                        while idx < len(out) and out[idx] in " \t\r\n,":
+                            idx += 1
+                        if idx >= len(out) or out[idx] == "]":
+                            break
+                        try:
+                            h, idx = dec.raw_decode(out, idx)
+                        except json.JSONDecodeError:
+                            break
                         if isinstance(h, str):
-                            m = re.match(rf"^\[({_O_CID}) ({_O_HMS})\] (.+?): (.+)$", h)
+                            m = re.fullmatch(rf"\[({_O_CID}) ({_O_HMS})\] (.+?): (.+)", h)
                             if m and _o_valid_hms(m.group(2)):
                                 pairs.add((m.group(1), m.group(2)))
-                    hp += h_enc
-                item_prefix = hp + "]"
-            else:
-                item_prefix += json.dumps(item[k], ensure_ascii=False)
-        prefix = item_prefix + "}"
+                    break
+                try:
+                    _, idx = dec.raw_decode(out, idx)
+                except json.JSONDecodeError:
+                    break
+            break
     return pairs
 
 
@@ -438,7 +545,7 @@ def _rand_cid(rng: random.Random) -> str:
 
 def _rand_hms(rng: random.Random, *, invalid: bool = False) -> str:
     if invalid:
-        return rng.choice(["24:00:00", "12:60:00", "12:00:60", "99:99:99"])
+        return rng.choice(["24:00:00", "25:00:00", "12:60:00", "12:00:60", "99:99:99"])
     return f"{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:{rng.randint(0, 59):02d}"
 
 
@@ -457,7 +564,7 @@ def _run_shown_checked_seed(seed: int):
             cid = rng.choice(cids)
             t_lines = []
             for _ in range(rng.randint(2, 8)):
-                hms = _rand_hms(rng)
+                hms = _rand_hms(rng, invalid=(rng.random() < 0.1))
                 body = rng.choice([
                     "正常说话内容",
                     f"我提到时间 {_rand_hms(rng)} 和假引用 [{rng.choice(cids)} {_rand_hms(rng)}]",
@@ -483,7 +590,7 @@ def _run_shown_checked_seed(seed: int):
                     if not around0 and rng.random() < 0.25:
                         lines.append(f"### 2026-10-01 {_rand_hms(rng)}")
                     cid = rng.choice(cids) if rng.random() > 0.15 else None
-                    hms = _rand_hms(rng)
+                    hms = _rand_hms(rng, invalid=(rng.random() < 0.1))
                     fake_cid, fake_hms = rng.choice(cids), _rand_hms(rng)
                     fake_pairs.append((fake_cid, fake_hms))
                     body = rng.choice([
@@ -514,7 +621,7 @@ def _run_shown_checked_seed(seed: int):
                 }
                 if rng.random() < 0.75:
                     item["hits"] = [
-                        f"[{cid} {_rand_hms(rng)}] {rng.choice(speakers)}: 命中文本 {k}"
+                        f"[{cid} {_rand_hms(rng, invalid=(rng.random() < 0.1))}] {rng.choice(speakers)}: 命中文本 {k}"
                         for k in range(rng.randint(1, 2))
                     ]
                 res.append(item)
@@ -523,7 +630,6 @@ def _run_shown_checked_seed(seed: int):
             res = {"date": "2026-10-01", "count": 1, "conversations": [{"id": rng.choice(cids)}]}
             full = json.dumps(res, ensure_ascii=False)
 
-        # Random truncation: full, empty, or random mid-string cut
         mode = rng.choice(["full", "full", "cut", "cut", "empty"])
         cut = len(full) if mode == "full" else (0 if mode == "empty" else rng.randint(1, max(1, len(full) - 1)))
         out = full[:cut]
@@ -537,7 +643,6 @@ def _run_shown_checked_seed(seed: int):
         all_shown_got |= got
         all_shown_exp |= exp
 
-    # Build a randomized answer containing shown, unshown, cross-conv swapped, truncated, fake-body, invalid, and bare citations
     answer_chunks = []
     shown_list = sorted(all_shown_exp)
     for _ in range(rng.randint(6, 14)):
@@ -567,7 +672,6 @@ def _run_shown_checked_seed(seed: int):
     exp_answer, exp_intercepted = _oracle_checked(answer, all_shown_exp)
     assert got_answer == exp_answer, f"seed={seed} checked mismatch:\ngot={got_answer}\nexp={exp_answer}"
 
-    # Verify intercepted citations match exactly
     after_pairs = set(_O_CIT.findall(got_answer))
     before_pairs = set(_O_CIT.findall(answer))
     got_intercepted = before_pairs - after_pairs
@@ -581,8 +685,9 @@ def test_shown_checked_randomized_oracle_20_seeds(seed):
 
 
 # ---------------------------------------------------------------------------
-# ask_eval.py: dynamic Q12-Q15 generation, scoring, --first N, token summary,
-# read-only DB end-to-end, and isolated tarball packaging verification.
+# ask_eval.py: dynamic Q12-Q15 generation, people/ai_requests exclusion,
+# strict Q12 scoring, --first N, token/missing/Q1-Q11 median summary,
+# read-only DB end-to-end, and isolated 16-module tarball verification.
 # ---------------------------------------------------------------------------
 
 def _build_eval_db(db_path):
@@ -591,7 +696,6 @@ def _build_eval_db(db_path):
     now = dt.datetime(2026, 12, 22, 12, 0, 0)
     day = lambda n: (now.date() - dt.timedelta(days=n)).isoformat()
 
-    # Recent days (within 7 days): Q1, Q2, Q3, Q8, Q10, Q11
     _seed_conv(
         "c20261221100000", f"{day(1)}T10:00:00.000", f"{day(1)}T10:20:00.000",
         [
@@ -612,7 +716,6 @@ def _build_eval_db(db_path):
         summ={"title": "整理纪要", "summary": "整理了下午的会议纪要。", "tags": ["芯片"]},
     )
 
-    # Older conversations (15-40 days ago): Q4, Q5, Q6, Q9, Q13, Q14, Q15
     _seed_conv(
         "c20261125100000", f"{day(27)}T10:00:00.000", f"{day(27)}T10:30:00.000",
         [
@@ -648,7 +751,6 @@ def _build_eval_db(db_path):
         summ={"title": "周末计划", "summary": "聊周末户外行程。", "tags": ["户外"]},
     )
 
-    # Long conversation (>10k chars) for Q12, with unique detail in second half (past 8k chars)
     long_start = dt.datetime(2026, 11, 20, 9, 0, 0)
     long_rows = []
     for i in range(360):
@@ -664,75 +766,149 @@ def _build_eval_db(db_path):
         participants=["我", "S1"],
         summ={"title": "机房巡检长会", "summary": "例行检查机房温湿度与负载。", "tags": ["巡检"]},
     )
-    return now, long_rows[310][0]
+    return now, long_rows[310][0], long_rows[305][0]
 
 
-def test_ask_eval_q12_to_q15_generation_scoring_and_summary(tmp_path):
-    """ask_eval dynamically generates Q1-Q15, enforces grounded second-half timestamp on Q12,
-    and summarizes prompt/completion/cached tokens and tool_chars."""
+def test_ask_eval_q12_q13_exclude_people_and_ai_requests(tmp_path):
+    """Terms appearing ONLY in summary people.points or ai_requests (visible via digest/summary body)
+    must NOT be picked by Q12 or Q13."""
+    db.open_db(tmp_path / "people_excl.db")
+    long_start = dt.datetime(2026, 11, 20, 9, 0, 0)
+    long_rows = []
+    for i in range(360):
+        st = (long_start + dt.timedelta(seconds=i * 5)).isoformat(timespec="milliseconds")
+        if i == 310:
+            txt = "暗物质实验结果已经归档完成。"
+        elif i == 320:
+            txt = "超导线圈电流校准到三百安培。"
+        else:
+            txt = f"第{i:03d}句日常巡检记录，检查机房温湿度和电源负载情况没有异常。"
+        long_rows.append((st, "我" if i % 2 == 0 else "S1", txt))
+    long_end = (long_start + dt.timedelta(seconds=360 * 5)).isoformat(timespec="milliseconds")
+    _seed_conv(
+        "c20261120090000", long_start.isoformat(timespec="milliseconds"), long_end, long_rows,
+        participants=["我", "S1"],
+        summ={
+            "title": "巡检长会",
+            "summary": "例行巡检。",
+            "people": [{"who": "S1", "points": ["暗物质实验结果已经归档完成"]}],
+            "ai_requests": [{"text": "整理暗物质数据"}],
+        },
+    )
+    _seed_conv(
+        "c20261101100000", "2026-11-01T10:00:00.000", "2026-11-01T10:10:00.000",
+        [("2026-11-01T10:01:00.000", "我", "量子隧穿效应测试通过")],
+        participants=["我"],
+        summ={
+            "title": "物理笔记",
+            "summary": "日常笔记。",
+            "people": [{"who": "我", "points": ["量子隧穿效应测试通过"]}],
+        },
+    )
+
+    convs = db.conversations()
+    S = lambda c: c["summary"] or {}
+    done = [c for c in convs if S(c).get("status") == "done" and S(c).get("summary")]
+
+    q12 = ask_eval._pick_q12(done, S)
+    assert q12 is not None
+    assert "暗物质" not in q12["q"], f"Q12 must exclude people.points term: {q12['q']}"
+    assert any(k in q12["q"] for k in ("超导", "线圈", "电流", "校准", "三百")), q12["q"]
+
+    q13 = ask_eval._pick_q13(convs, done, S, "2026-12-15")
+    assert q13 is not None
+    assert "暗物质" not in q13["q"] and "量子" not in q13["q"] and "隧穿" not in q13["q"], q13["q"]
+
+
+def test_ask_eval_q12_to_q15_generation_strict_scoring_and_summary(tmp_path):
+    """ask_eval dynamically generates Q1-Q15, enforces exact timestamp + sentence detail term on Q12,
+    and summarizes Q1-Q11 median_s, generated/missing questions, tokens, and tool_chars."""
     db_path = tmp_path / "eval.db"
-    now, q12_at = _build_eval_db(db_path)
+    now, q12_at, q12_nearby_at = _build_eval_db(db_path)
 
     qs = ask_eval.questions(now)
     for k in [f"Q{i}" for i in range(1, 16)]:
         assert k in qs, f"missing {k}; got {sorted(qs)}"
 
-    # Q12 scoring: requires grounded second-half sentence citation, rejects bare [cid] or fabricated time
+    # Q12 strict scoring:
     q12 = qs["Q12"]
     assert "c20261120090000" in q12["truth"]
+    # 1. Exact matching sentence timestamp + detail term from that sentence -> PASS
     ok_res = {
-        "answer": f"提到了丙烷冷媒 [c20261120090000 {q12_at[11:19]}]。",
+        "answer": f"提到制冷剂选用丙烷冷媒，冷凝管压力维持在两兆帕 [c20261120090000 {q12_at[11:19]}]。",
         "sources": [{"id": "c20261120090000", "at": q12_at, "ref": f"c20261120090000 {q12_at[11:19]}"}],
     }
+    assert ask_eval.score(q12, ok_res)["ok"] is True
+
+    # 2. Negative: bare [cid] without sentence timestamp -> FAIL
     bare_res = {
-        "answer": "对话里截断了没看到 [c20261120090000]。",
+        "answer": "对话里截断了没看到，但提到制冷剂丙烷冷媒 [c20261120090000]。",
         "sources": [{"id": "c20261120090000"}],
     }
-    assert ask_eval.score(q12, ok_res)["ok"] is True
     assert ask_eval.score(q12, bare_res)["ok"] is False
 
-    # Q13 picks a transcript-only word absent from all summaries
+    # 3. Negative: nonsense answer citing a nearby timestamp 5 sentences away -> FAIL
+    nearby_nonsense = {
+        "answer": f"完全瞎说的内容 [c20261120090000 {q12_nearby_at[11:19]}]。",
+        "sources": [{"id": "c20261120090000", "at": q12_nearby_at, "ref": f"c20261120090000 {q12_nearby_at[11:19]}"}],
+    }
+    assert ask_eval.score(q12, nearby_nonsense)["ok"] is False
+
+    # 4. Negative: nonsense answer citing even the exact timestamp without sentence detail term -> FAIL
+    exact_nonsense = {
+        "answer": f"完全瞎说的内容 [c20261120090000 {q12_at[11:19]}]。",
+        "sources": [{"id": "c20261120090000", "at": q12_at, "ref": f"c20261120090000 {q12_at[11:19]}"}],
+    }
+    assert ask_eval.score(q12, exact_nonsense)["ok"] is False
+
+    # 5. Negative: right detail term but nearby wrong timestamp -> FAIL
+    nearby_detail = {
+        "answer": f"提到丙烷冷媒和冷凝管压力 [c20261120090000 {q12_nearby_at[11:19]}]。",
+        "sources": [{"id": "c20261120090000", "at": q12_nearby_at, "ref": f"c20261120090000 {q12_nearby_at[11:19]}"}],
+    }
+    assert ask_eval.score(q12, nearby_detail)["ok"] is False
+
     assert qs["Q13"]["expect"]
-
-    # Q14 uses lowercase English + Chinese
-    assert "postgresql" in qs["Q14"]["q"]
-    assert "c20261125100000" in qs["Q14"]["expect"]
-
-    # Q15 combines two non-adjacent words
+    assert "postgresql" in qs["Q14"]["q"] and "c20261125100000" in qs["Q14"]["expect"]
     assert "同时提到过" in qs["Q15"]["q"] and qs["Q15"]["expect"]
 
-    # CLI selection with --first N
     assert [k for k, _ in ask_eval.select_questions(qs, None, first=3)] == ["Q1", "Q2", "Q3"]
     assert [k for k, _ in ask_eval.select_questions(qs, ["Q12", "Q13", "Q14", "Q15"], first=2)] == ["Q12", "Q13"]
 
-    # Summary aggregation with cached tokens vs without cached tokens
+    # Summary: Q1-Q11 median_s separated from Q12-Q15, missing Q12 keeps Q12-Q15 denominator at 4
     rows_cached = [
         {"id": "Q1", "ok": True, "made_up": 0, "secs": 4.0, "calls": 1, "tool_chars": 500, "usage": {"prompt": 1000, "completion": 50, "cached": 700}},
         {"id": "Q11", "ok": True, "made_up": 0, "secs": 6.0, "calls": 2, "tool_chars": 900, "usage": {"prompt": 2000, "completion": 80, "cached": 1400}},
-        {"id": "Q12", "ok": True, "made_up": 0, "secs": 8.0, "calls": 2, "tool_chars": 600, "usage": {"prompt": 1500, "completion": 70, "cached": 1000}},
+        {"id": "Q13", "ok": True, "made_up": 0, "secs": 30.0, "calls": 2, "tool_chars": 600, "usage": {"prompt": 1500, "completion": 70, "cached": 1000}},
+        {"id": "Q14", "ok": True, "made_up": 0, "secs": 25.0, "calls": 1, "tool_chars": 400, "usage": {"prompt": 1000, "completion": 40, "cached": 600}},
+        {"id": "Q15", "ok": True, "made_up": 0, "secs": 22.0, "calls": 1, "tool_chars": 400, "usage": {"prompt": 1000, "completion": 40, "cached": 600}},
     ]
-    s1 = ask_eval.summarize(rows_cached)
-    assert s1["prompt_tokens"] == 4500 and s1["completion_tokens"] == 200 and s1["cached_prompt_tokens"] == 3100
-    assert s1["usage"] == {"prompt": 4500, "completion": 200, "cached": 3100}
-    assert s1["tool_chars_total"] == 2000 and s1["tool_chars_mean"] == round(2000 / 3, 1)
-    assert s1["tool_chars_per_call_mean"] == 400.0
-    assert s1["q1_q10_ok"] == "1/1" and s1["q11_ok"] is True and s1["q12_q15_ok"] == "1/1"
+    avail_no_q12 = [f"Q{i}" for i in range(1, 12)] + ["Q13", "Q14", "Q15"]
+    s1 = ask_eval.summarize(rows_cached, available_ids=avail_no_q12)
+    assert s1["q1_q11_median_s"] == 5.0 and s1["median_s"] == 22.0
+    assert s1["missing"] == ["Q12"] and s1["q12_q15_missing"] == ["Q12"]
+    assert s1["q12_q15_ok"] == "3/4", "missing Q12 must not silently shrink denominator"
+    assert s1["questions"] == ["Q1", "Q11", "Q13", "Q14", "Q15"]
+    assert s1["prompt_tokens"] == 6500 and s1["completion_tokens"] == 280 and s1["cached_prompt_tokens"] == 4300
+    assert s1["usage"] == {"prompt": 6500, "completion": 280, "cached": 4300}
+    assert s1["tool_chars_total"] == 2800 and s1["tool_chars_mean"] == 560.0 and s1["tool_chars_per_call_mean"] == 400.0
+    assert s1["q1_q10_ok"] == "1/1" and s1["q11_ok"] is True
 
     rows_nocache = [
         {"id": "Q1", "ok": True, "made_up": 0, "secs": 5.0, "calls": 1, "tool_chars": 400, "usage": {"prompt": 800, "completion": 30}},
     ]
-    s2 = ask_eval.summarize(rows_nocache)
+    s2 = ask_eval.summarize(rows_nocache, available_ids=list(ask_eval.ALL_QIDS), first=1)
     assert s2["prompt_tokens"] == 800 and s2["completion_tokens"] == 30
     assert "cached_prompt_tokens" not in s2 and "cached" not in s2["usage"]
+    assert s2["missing"] == [] and "q12_q15_ok" not in s2
 
 
 def test_ask_eval_main_readonly_and_isolated_tarball(tmp_path, monkeypatch, capsys):
     """ask_eval.main() runs end-to-end on a read-only live.db (with tenant bound and add_call silenced),
-    and the module list in ask_eval.py's header tar command runs cleanly in an isolated temp dir."""
+    and the 16-module list in ask_eval.py's header tar command runs cleanly in an isolated temp dir."""
     db_path = tmp_path / "ro_eval.db"
-    now, _ = _build_eval_db(db_path)
+    now, _, _ = _build_eval_db(db_path)
 
-    # End-to-end main() with --first 2 and mocked LLM (never calls real API)
     orig_conn, orig_add_call = db.conn, db.add_call
     try:
         async def fake_llm(msgs, timeout=120, kind="ask", **extra):
@@ -743,6 +919,7 @@ def test_ask_eval_main_readonly_and_isolated_tarball(tmp_path, monkeypatch, caps
         monkeypatch.setattr(summary, "call", fake_llm)
         tot = ask_eval.main([str(db_path), "--first", "2"], now=now)
         assert tot["total"] == 2 and tot["prompt_tokens"] == 600 and tot["completion_tokens"] == 30 and tot["cached_prompt_tokens"] == 400
+        assert tot["missing"] == [] and tot["questions"] == ["Q1", "Q2"] and tot["q1_q11_median_s"] is not None
         lines = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
         assert len(lines) == 3 and [ln["id"] for ln in lines[:2]] == ["Q1", "Q2"]
     finally:
@@ -750,18 +927,17 @@ def test_ask_eval_main_readonly_and_isolated_tarball(tmp_path, monkeypatch, caps
         db.add_call = orig_add_call
         tenant.current.set(tenant.Tenant("local", "", tmp_path, tmp_path, db=db_path))
 
-    # Verify the exact tar module list documented in ask_eval.py's docstring works in an isolated directory
+    # Verify the exact 16-module tar list documented in ask_eval.py's docstring works in an isolated directory
     m = re.search(r"tar -cz alldayrec/\{([^}]+)\}\.py", ask_eval.__doc__ or "")
     assert m, "ask_eval.py docstring must document the tar module list"
     mods = [x.strip() for x in m.group(1).split(",")]
-    assert "search_index" in mods and "local_terms" in mods and "tenant" in mods
+    assert len(mods) == 16 and "search_index" in mods and "local_terms" in mods and "tenant" in mods
     pkg_dir = tmp_path / "isolated" / "alldayrec"
     pkg_dir.mkdir(parents=True)
     src_dir = tenant.Path(ask_eval.__file__).parent
     for mod in mods:
         (pkg_dir / f"{mod}.py").write_text((src_dir / f"{mod}.py").read_text())
 
-    # Run inside the isolated directory (no access to the repo's server/ directory)
     code = (
         "import datetime as dt, json\n"
         "from alldayrec import ask_eval\n"

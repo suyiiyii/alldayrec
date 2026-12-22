@@ -29,11 +29,12 @@ import anyio
 
 from alldayrec import ask
 from alldayrec import db
-from alldayrec import search_index
 from alldayrec import tenant
 from alldayrec.speakers import ANON
 
 NEVER = ("南极科考", "考潜水证", "买游艇", "火星移民", "冰岛看极光")  # Q7 asks about the first one no sentence or summary has
+ALL_QIDS = tuple(f"Q{i}" for i in range(1, 16))
+Q12_Q15 = ("Q12", "Q13", "Q14", "Q15")
 
 _STOPWORDS = frozenset({
     "然后", "就是", "那个", "这个", "什么", "没有", "可以", "不是", "我们", "你们", "他们", "她们", "觉得",
@@ -97,8 +98,42 @@ def _content_terms(text: str) -> list[str]:
     return out
 
 
+def _all_strings(obj) -> list[str]:
+    """Recursively collect every string value inside a parsed JSON summary body (including people/ai_requests)."""
+    if isinstance(obj, str):
+        return [obj]
+    if isinstance(obj, dict):
+        out: list[str] = []
+        for v in obj.values():
+            out.extend(_all_strings(v))
+        return out
+    if isinstance(obj, list):
+        out = []
+        for v in obj:
+            out.extend(_all_strings(v))
+        return out
+    return []
+
+
+def _sentence_detail_terms(text: str, exclude: str) -> list[str]:
+    """Distinctive terms (plus alphanumeric codes) from a sentence other than `exclude`."""
+    ex = exclude.lower()
+    raw = _content_terms(text) + re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{2,}", text or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in raw:
+        tl = t.lower()
+        if tl in seen or tl == ex or tl in ex or ex in tl:
+            continue
+        seen.add(tl)
+        out.append(t)
+    return out
+
+
 def _pick_q12(done: list[dict], S) -> dict | None:
-    """Q12: Detail in the second half of a long (>10k chars) conversation, past TRANSCRIPT_CHARS=8000."""
+    """Q12: Detail in the second half of a long (>10k chars) conversation, past TRANSCRIPT_CHARS=8000.
+    Excludes everything visible in ask.digest([c]) and all summary fields; scoring requires exact matching
+    sentence timestamp (allowing same-second siblings) AND a detail term from that sentence in the answer."""
     by_len = sorted(done, key=lambda c: (-(c.get("sentences") or 0), -(c.get("speech_s") or 0), c["id"]))
     for c in by_len[:40]:
         rows = db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device"))
@@ -118,8 +153,8 @@ def _pick_q12(done: list[dict], S) -> dict | None:
         if split_idx >= len(lines):
             continue
         first_text = "\n".join(r["text"] for r, _ in lines[:split_idx])
-        summ_text = " ".join(search_index.summary_plain_parts(S(c)))
-        blocked_lower = (first_text + "\n" + summ_text).lower()
+        visible_summary = ask.digest([c]) + "\n" + " ".join(_all_strings(S(c)))
+        blocked_lower = (first_text + "\n" + visible_summary).lower()
         for idx in range(split_idx, len(lines)):
             r = lines[idx][0]
             if len(r["text"]) < 6:
@@ -131,31 +166,38 @@ def _pick_q12(done: list[dict], S) -> dict | None:
                 cids = {h["conv_id"] for h in hits if h.get("conv_id")}
                 if c["id"] not in cids or len(cids) > 8:
                     continue
-                # Accept sentence-level citation near any second-half occurrence of w in this conversation
-                target_starts = set()
-                for j in range(split_idx, len(lines)):
-                    if w.lower() in lines[j][0]["text"].lower():
-                        for k in range(max(split_idx, j - 12), min(len(lines), j + 13)):
-                            target_starts.add(lines[k][0]["start"])
-                if not target_starts:
+                match_rows = [lines[j][0] for j in range(split_idx, len(lines)) if w.lower() in lines[j][0]["text"].lower()]
+                if not match_rows:
+                    continue
+                match_hms = {mr["start"][11:19] for mr in match_rows}
+                target_starts = {lr["start"] for lr, _ in lines[split_idx:] if lr["start"][11:19] in match_hms}
+                detail_terms = sorted({d for mr in match_rows for d in _sentence_detail_terms(mr["text"], w)})
+                if not target_starts or not detail_terms:
                     continue
                 cid = c["id"]
                 title = S(c).get("title") or c["start"][:16]
                 return dict(
                     q=f"{c['start'][:10]} 那段关于「{title}」的长对话后半段，提到「{w}」时具体说了什么？请标出那句话的准确时间出处 [对话 id HH:MM:SS]。",
                     truth=f"{cid} ({total_chars} chars)",
-                    check=lambda a, cited, srcs, _cid=cid, _ts=target_starts: (
-                        _cid in cited and any(s["id"] == _cid and s.get("at") in _ts for s in (srcs or ()))
+                    check=lambda a, cited, srcs, _cid=cid, _ts=target_starts, _dt=detail_terms: (
+                        _cid in cited
+                        and any(s["id"] == _cid and s.get("at") in _ts for s in (srcs or ()))
+                        and any(d.lower() in (a or "").lower() for d in _dt)
                     ),
                 )
     return None
 
 
 def _pick_q13(convs: list[dict], done: list[dict], S, cutoff_day: str) -> dict | None:
-    """Q13: Term that appears only in L2 raw transcript sentences and never entered any L1 summary."""
-    all_summaries_lower = "\n".join(
-        " ".join(search_index.summary_plain_parts(S(c))) for c in convs if S(c)
-    ).lower()
+    """Q13: Term that appears only in L2 raw transcript sentences and never entered ANY string field of ANY summary."""
+    summary_chunks: list[str] = []
+    for (body,) in db.conn().execute("SELECT body FROM summaries WHERE body IS NOT NULL"):
+        try:
+            summary_chunks.extend(_all_strings(json.loads(body)))
+        except (TypeError, ValueError):
+            if isinstance(body, str):
+                summary_chunks.append(body)
+    all_summaries_lower = "\n".join(summary_chunks).lower()
     pool = [c for c in done if c["start"] < cutoff_day] or done
     checked_terms: set[str] = set()
     for c in pool[:80]:
@@ -168,8 +210,6 @@ def _pick_q13(convs: list[dict], done: list[dict], S, cutoff_day: str) -> dict |
                 if wl in checked_terms or wl in all_summaries_lower:
                     continue
                 checked_terms.add(wl)
-                if db.conn().execute("SELECT 1 FROM summaries WHERE summary_contains(body, ?) LIMIT 1", (wl,)).fetchone():
-                    continue
                 hits = db.search_sentences(w, limit=30, local=True)
                 cids = {h["conv_id"] for h in hits if h.get("conv_id")}
                 if c["id"] not in cids or not (1 <= len(cids) <= 5):
@@ -354,8 +394,9 @@ def score(x: dict, r: dict) -> dict:
     return dict(ok=hit and not outside and not made_up, hit=hit, cited=len(cited), outside=len(outside), made_up=len(made_up))
 
 
-def summarize(rows: list[dict]) -> dict:
-    """Aggregate accuracy, latency, tool return chars, and token usage (including cached prompt if provided)."""
+def summarize(rows: list[dict], *, available_ids: list[str] | None = None,
+              requested_ids: list[str] | None = None, first: int | None = None) -> dict:
+    """Aggregate accuracy, Q1-Q11 median latency, generated/missing questions, tool return chars, and token usage."""
     u = collections.Counter()
     has_cached = False
     for r in rows:
@@ -369,12 +410,15 @@ def summarize(rows: list[dict]) -> dict:
     total_tool_chars = sum(r.get("tool_chars") or 0 for r in rows)
     usage_out = {"prompt": u["prompt"], "completion": u["completion"], **({"cached": u["cached"]} if has_cached else {})}
     q1_10 = [r for r in rows if r["id"] in {f"Q{i}" for i in range(1, 11)}]
-    q12_15 = [r for r in rows if r["id"] in {"Q12", "Q13", "Q14", "Q15"}]
+    q1_11 = [r for r in rows if r["id"] in {f"Q{i}" for i in range(1, 12)}]
+    q12_15 = [r for r in rows if r["id"] in Q12_Q15]
     out = {
         "total": len(rows),
         "ok": sum(bool(r["ok"]) for r in rows),
         "made_up": sum(r["made_up"] for r in rows),
         "median_s": round(statistics.median(r["secs"] for r in rows), 1) if rows else None,
+        "q1_q11_median_s": round(statistics.median(r["secs"] for r in q1_11), 1) if q1_11 else None,
+        "questions": [r["id"] for r in rows],
         "tool_chars_total": total_tool_chars,
         "tool_chars_mean": round(total_tool_chars / len(rows), 1) if rows else 0.0,
         "tool_chars_per_call_mean": round(total_tool_chars / total_calls, 1) if total_calls else 0.0,
@@ -383,12 +427,23 @@ def summarize(rows: list[dict]) -> dict:
         **({"cached_prompt_tokens": u["cached"]} if has_cached else {}),
         "usage": usage_out,
     }
+    if available_ids is not None:
+        avail_set = set(available_ids)
+        out["generated"] = list(available_ids)
+        out["missing"] = [k for k in ALL_QIDS if k not in avail_set]
+        q12_15_scope = [k for k in Q12_Q15 if not requested_ids or k in requested_ids] if first is None else []
+        q12_15_missing = [k for k in q12_15_scope if k not in avail_set]
+    else:
+        q12_15_missing = []
     if q1_10:
         out["q1_q10_ok"] = f"{sum(bool(r['ok']) for r in q1_10)}/{len(q1_10)}"
     if any(r["id"] == "Q11" for r in rows):
         out["q11_ok"] = all(bool(r["ok"]) for r in rows if r["id"] == "Q11")
-    if q12_15:
-        out["q12_q15_ok"] = f"{sum(bool(r['ok']) for r in q12_15)}/{len(q12_15)}"
+    if q12_15 or q12_15_missing:
+        denom = len(q12_15) + len(q12_15_missing)
+        out["q12_q15_ok"] = f"{sum(bool(r['ok']) for r in q12_15)}/{denom}"
+        if q12_15_missing:
+            out["q12_q15_missing"] = q12_15_missing
     return out
 
 
@@ -462,7 +517,7 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None) -> dict:
         }
         rows.append(row)
         print(json.dumps(row, ensure_ascii=False), flush=True)
-    summary_row = summarize(rows)
+    summary_row = summarize(rows, available_ids=list(qs.keys()), requested_ids=args.ids or None, first=args.first)
     print(json.dumps(summary_row, ensure_ascii=False), flush=True)
     return summary_row
 

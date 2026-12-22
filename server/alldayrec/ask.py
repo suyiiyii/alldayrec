@@ -31,19 +31,18 @@ TOOL_CHARS = 20000  # one tool result sent back, at most
 ID = re.compile(r"c\d{14}(?:-[A-Za-z0-9_]+)?")  # device_pipeline.py record(): c<start to the second>[-<device>]
 AT = re.compile(f"({ID.pattern}) (\\d\\d:\\d\\d:\\d\\d)")  # [id HH:MM:SS]: a citation of one sentence
 _WINDOW_LINE = re.compile(
-    rf"^(?:[> ] |\d{{4}}-\d\d-\d\d )?(?:\d\d-\d\d )?\[({ID.pattern}) (\d\d:\d\d:\d\d)\] [^\n]+?: .+",
-    re.M,
+    rf"^(?:[> ] |\d{{4}}-\d\d-\d\d )?(?:\d\d-\d\d )?\[({ID.pattern}) (\d\d:\d\d:\d\d)\] [^\n]+?: .+"
 )
-_TRANSCRIPT_LINE = re.compile(r"^\[(\d\d:\d\d:\d\d)\] [^\n]+?: .+", re.M)
+_TRANSCRIPT_LINE = re.compile(r"^\[(\d\d:\d\d:\d\d)\] [^\n]+?: .+")
 _SEARCH_HIT = re.compile(rf"^\[({ID.pattern}) (\d\d:\d\d:\d\d)\] [^\n]+?: .+")
 _HMS_ONLY = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$")
-_REF_AT = re.compile(rf"^\[?({ID.pattern})[\s@]+(\d{{1,2}}:\d{{2}}(?::\d{{2}})?)\]?$")
+SEARCH_HIT_CHARS = 60
 
 SYSTEM = """你在帮我回答关于我自己过去生活的问题。资料来自我随身录音的转写和每段对话的摘要：「我」是录音者本人，S1、S2… 是没认出名字的其他人，转写有错别字和同音误识别。
 下面先给你最近 {days} 天每段对话的摘要，近期的问题先看这里；更早的、或者要核对原文细节时，调用工具查。
 - 只根据资料回答，不要编；每条结论后面用 [对话 id] 标出处，id 照抄资料里的
 - 依据是某一句原话时，出处写到那句的时间：[对话 id HH:MM:SS]，时间照抄工具结果里那句的 [对话 id HH:MM:SS]（grep、window、search 命中句或 conversation 原文的行首时间）；工具结果里没看到的句子不写时间
-- 查细节、核对原话时，优先用 grep（默认附前后 2 句，可调 around=0..10）或 search 定位，命中后用 window 展开前后上下文；只有确实需要通读整段对话时才调 conversation（只需完整摘要时设 with_transcript=false；长对话原文超过 8000 字会被截断，后半段用 grep 或 window 查）
+- 查细节、核对原话时，优先用 grep（默认附前后 2 句，可调 around=0..10）或 search 定位，命中后用 window 展开前后上下文；只有确实需要通读整段对话时才调 conversation（只需完整摘要时设 with_transcript=false；长对话原文超过 {transcript_chars} 字会被截断，后半段用 grep 或 window 查）
 - 搜不到不等于没有：至少换 2~3 个说法（同义词、同音字、相关的人或事）再搜，也可以用 grep 查原文（词中间的子串用 exact=true），之后才能说没找到
 - 找不到就直接说没找到，不要拿相关但对不上的对话凑答案
 - 待办、约定里的「今天」「明天」「今晚」是那段对话当天说的，按那段对话的日期理解
@@ -116,10 +115,13 @@ def t_search(q="", after="", before="", who="", tag="", limit=20, sort="time", e
                       local=True, sort=sort_mode, exact=bool(exact))
     out = []
     for b, c in zip(briefs(found), found):
-        hits = [
-            f"[{c['id']} {h['start'][11:19]}] {h.get('speaker') or 'S?'}: {_clean_text(h['text'])}"
-            for h in c.get("hits") or [] if h.get("text")
-        ]
+        hits = []
+        for h in c.get("hits") or []:
+            txt = _clean_text(h.get("text") or "")
+            if txt:
+                snip = txt[:SEARCH_HIT_CHARS] + ("…" if len(txt) > SEARCH_HIT_CHARS else "")
+                hits.append(f"[{c['id']} {h['start'][11:19]}] {h.get('speaker') or 'S?'}: {snip}")
+                break  # 1 compact hit per conversation to keep tool_chars low
         out.append({**b, "hits": hits} if hits else b)
     return out
 
@@ -205,7 +207,8 @@ def t_grep(q, after="", before="", limit=10, around=2, exact=False, sort="releva
     return f"共 {len(rs)} 条命中（每条附前后 {around} 句）" + ("\n\n" + "\n\n".join(blocks) if blocks else "")
 
 
-def _resolve_conv_time(c: dict, hms_raw: str) -> str:
+def _resolve_conv_time(c: dict, hms_raw: str) -> str | None:
+    """Resolve `HH:MM[:SS]` within conversation `c`'s [start, end] span; None if outside that span."""
     m = _HMS_ONLY.fullmatch(hms_raw)
     if not m:
         return hms_raw
@@ -213,66 +216,46 @@ def _resolve_conv_time(c: dict, hms_raw: str) -> str:
     if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
         raise ValueError(f"时间格式不对：{hms_raw!r}")
     hms = f"{hh:02d}:{mm:02d}:{ss:02d}"
-    d_start, d_end = c["start"][:10], c["end"][:10]
-    cand_start = f"{d_start}T{hms}"
-    if d_start == d_end:
-        return cand_start
-    cand_end = f"{d_end}T{hms}"
     lo, hi = c["start"][:19], c["end"][:19]
-    if lo <= cand_start <= hi:
-        return cand_start
-    if lo <= cand_end <= hi:
-        return cand_end
-    t_lo, t_hi = dt.datetime.fromisoformat(lo), dt.datetime.fromisoformat(hi)
-    ds = min(abs((dt.datetime.fromisoformat(cand_start) - t_lo).total_seconds()),
-             abs((dt.datetime.fromisoformat(cand_start) - t_hi).total_seconds()))
-    de = min(abs((dt.datetime.fromisoformat(cand_end) - t_lo).total_seconds()),
-             abs((dt.datetime.fromisoformat(cand_end) - t_hi).total_seconds()))
-    return cand_start if ds <= de else cand_end
+    d = dt.date.fromisoformat(lo[:10])
+    d_end = dt.date.fromisoformat(hi[:10])
+    while d <= d_end:
+        cand = f"{d.isoformat()}T{hms}"
+        if lo <= cand <= hi:
+            return cand
+        d += dt.timedelta(days=1)
+    return None
 
 
-def t_window(id="", at="", before=8, after=8, around_s=None, device=""):
+def t_window(id="", at="", before=8, after=8):
     """Expand surrounding transcript sentences via db.context_window(), formatted with [id HH:MM:SS] and media marks."""
-    cid = (id or "").strip()
-    at_s = (at or "").strip()
-    if not cid and at_s:
-        m = _REF_AT.fullmatch(at_s)
-        if m:
-            cid, at_s = m[1], m[2]
+    cid, at_s = (id or "").strip(), (at or "").strip()
     if not cid and not at_s:
         return {"error": "需要提供对话 id 或时间 at"}
-    conv = None
     if cid:
         conv = db.conversation(cid)
         if not conv:
             return {"error": "没有这段对话"}
         if at_s and _HMS_ONLY.fullmatch(at_s):
             at_s = _resolve_conv_time(conv, at_s)
+            if not at_s:
+                return {"error": f"时间不在对话 {cid} 范围内（{conv['start'][:19]}–{conv['end'][:19]}）"}
     elif _HMS_ONLY.fullmatch(at_s):
         return {"error": "只传时间 at 时需要带日期（YYYY-MM-DDTHH:MM:SS），或同时传对话 id"}
     before_n = max(0, min(int(before), db.CONTEXT_WINDOW_MAX_N))
     after_n = max(0, min(int(after), db.CONTEXT_WINDOW_MAX_N))
-    rows = db.context_window(
-        conv_id=cid or None,
-        at=at_s or None,
-        device=(device or "").strip() or None,
-        before_n=before_n,
-        after_n=after_n,
-        around_s=float(around_s) if around_s is not None else None,
-    )
-    rows = [r for r in rows if _clean_text(r.get("text") or "")]
+    rows = [r for r in db.context_window(conv_id=cid or None, at=at_s or None, before_n=before_n, after_n=after_n)
+            if _clean_text(r.get("text") or "")]
     if not rows:
         return {"error": "没有找到对应的原文"}
     anchor = next((r for r in rows if r.get("hit")), rows[0])
     anchor_day = anchor["start"][:10]
-    dev_note = f"，设备 {anchor['source']}" if anchor.get("source") else ""
-    header = f"{anchor_day}（共 {len(rows)} 句{dev_note}）"
-    return header + "\n" + "\n".join(_fmt_window_line(w, anchor_day) for w in rows)
+    return f"{anchor_day}（共 {len(rows)} 句）\n" + "\n".join(_fmt_window_line(w, anchor_day) for w in rows)
 
 
 TOOLS = {"search": t_search, "day": t_day, "conversation": t_conversation, "window": t_window,
          "person": t_person, "todos": t_todos, "calendar": t_calendar, "grep": t_grep}
-S, I, B, N = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}, {"type": "number"}
+S, I, B = {"type": "string"}, {"type": "integer"}, {"type": "boolean"}
 
 
 def _fn(name, desc, props, req=()):
@@ -281,7 +264,7 @@ def _fn(name, desc, props, req=()):
 
 
 SPECS = [
-    _fn("search", "按关键词找对话，默认最新的在前（可设 sort=\"relevance\" 按相关度排序）：匹配标题、摘要、标签、议题、待办、决定和原文，并附前 2 条命中原句 [对话 id HH:MM:SS]。"
+    _fn("search", "按关键词找对话，默认最新的在前（可设 sort=\"relevance\" 按相关度排序）：匹配标题、摘要、标签、议题、待办、决定和原文，并附首条命中原句 [对话 id HH:MM:SS]。"
         "支持空格分隔多词（AND 同时出现），中文按连续字串（二元组）匹配，单字走原文包含，英文不区分大小写且按整词或前缀匹配（≥3 字母可匹配前缀，词中间的子串匹配不到；需要精确子串可用 exact=true）。"
         "可按开始时间 after（含）/ before（不含）、参与者 who、标签 tag 过滤，时间写 YYYY-MM-DD。",
         {"q": S, "after": S, "before": S, "who": S, "tag": S, "limit": I,
@@ -290,10 +273,10 @@ SPECS = [
     _fn("conversation", f"一段对话的完整摘要（议题、每个人说了什么、待办、决定、对 AI 的请求），可选带原文（最多 {TRANSCRIPT_CHARS} 字，长对话后半段会被截断）。"
         "只需看摘要时请设 with_transcript=false；查局部原文细节优先用 window 或 grep，只有需要通读全段时才带原文。",
         {"id": S, "with_transcript": B}, ["id"]),
-    _fn("window", "按句数或秒数展开某段对话或某时间点前后的原文上下文（每句带 [对话 id HH:MM:SS] 和外放/广播标记）。"
-        "命中后想看更多上下文优先用它，无 8000 字截断盲区。可传对话 id（可选再传 at 定位段内时刻 HH:MM:SS 或 YYYY-MM-DDTHH:MM:SS），"
-        "或直接传 at（YYYY-MM-DDTHH:MM:SS）；before/after 默认各 8 句（0–50），也可用 around_s 取前后秒数（0–300）。",
-        {"id": S, "at": S, "before": I, "after": I, "around_s": N, "device": S}),
+    _fn("window", "按句数展开某段对话或某时间点前后的原文上下文（每句带 [对话 id HH:MM:SS] 和外放/广播标记）。"
+        "命中后想看更多上下文优先用它，无截断盲区。可传对话 id（可选再传段内时刻 at，如 HH:MM:SS 或 YYYY-MM-DDTHH:MM:SS），"
+        "或直接传带日期的 at（YYYY-MM-DDTHH:MM:SS）；before/after 默认各 8 句（0–50）。",
+        {"id": S, "at": S, "before": I, "after": I}),
     _fn("person", "一个有名字的说话人：和我聊过几次、最早最近、最近 12 段对话里 TA 说了什么、TA 的待办、我答应 TA 的事。", {"name": S}, ["name"]),
     _fn("todos", "开始时间在 [after, before) 里的对话摘要中的待办（谁做、答应给谁、内容、原话里的时间、原句）。owner 填「我」只看我的。",
         {"after": S, "before": S, "owner": S}, ["after", "before"]),
@@ -309,6 +292,7 @@ def system(now: dt.datetime) -> str:
     lo = (now.date() - dt.timedelta(days=DIGEST_DAYS - 1)).isoformat()
     terms = summary.terms_line()  # a name the transcript misheard: searched for as listed too
     return SYSTEM.format(days=DIGEST_DAYS, today=now.date().isoformat(), weekday="一二三四五六日"[now.weekday()], lo=lo,
+                         transcript_chars=TRANSCRIPT_CHARS,
                          lang=summary.lang_line(), terms=terms and terms + "搜原文时也用同音、近音的写法再搜一次。\n") + \
         digest(db.conversations(lo, _next_day(now.date().isoformat())))
 
@@ -333,131 +317,70 @@ def _valid_hms(hms: str) -> bool:
     return 0 <= int(hms[0:2]) <= 23 and 0 <= int(hms[3:5]) <= 59 and 0 <= int(hms[6:8]) <= 59
 
 
-def _read_json_str(text: str, pos: int) -> tuple[str, int, bool]:
-    """Decode one JSON string starting at `text[pos] == '"'`; returns `(decoded, next_pos, closed)`."""
-    esc = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", '"': '"', "\\": "\\", "/": "/"}
-    buf, j, n = [], pos + 1, len(text)
-    while j < n:
-        ch = text[j]
-        if ch == '"':
-            return "".join(buf), j + 1, True
-        if ch == "\\":
-            if j + 1 >= n:
-                return "".join(buf), n, False
-            nxt = text[j + 1]
-            if nxt == "u":
-                if j + 6 > n:
-                    return "".join(buf), n, False
-                try:
-                    buf.append(chr(int(text[j + 2:j + 6], 16)))
-                except ValueError:
-                    return "".join(buf), n, False
-                j += 6
-                continue
-            buf.append(esc.get(nxt, nxt))
-            j += 2
-            continue
-        buf.append(ch)
-        j += 1
-    return "".join(buf), n, False
-
-
-def _json_str_prefix(text: str, key: str) -> str:
-    """Decode the JSON string value (or its truncated prefix) of top-level `key` in a JSON object `text`."""
-    i, n, depth = 0, len(text), 0
-    while i < n:
-        ch = text[i]
-        if ch in "{[":
-            depth += 1
-            i += 1
-        elif ch in "}]":
-            depth -= 1
-            i += 1
-        elif ch == '"':
-            s, i, closed = _read_json_str(text, i)
-            if closed and depth == 1:
-                k = i
-                while k < n and text[k] in " \t\r\n":
-                    k += 1
-                if k < n and text[k] == ":":
-                    k += 1
-                    while k < n and text[k] in " \t\r\n":
-                        k += 1
-                    if s == key and k < n and text[k] == '"':
-                        return _read_json_str(text, k)[0]
-        else:
-            i += 1
-    return ""
-
-
-def _json_search_hits(text: str) -> list[str]:
-    """Extract all complete string elements inside depth-2 `"hits": [...]` arrays in a (possibly truncated) JSON array."""
-    i, n, depth, in_hits = 0, len(text), 0, False
-    hits: list[str] = []
-    while i < n:
-        ch = text[i]
-        if ch in "{[":
-            depth += 1
-            i += 1
-        elif ch in "}]":
-            if in_hits and ch == "]" and depth == 3:
-                in_hits = False
-            depth -= 1
-            i += 1
-        elif ch == '"':
-            s, i, closed = _read_json_str(text, i)
-            if not closed:
-                break
-            if in_hits and depth == 3:
-                hits.append(s)
-            elif depth == 2 and s == "hits":
-                k = i
-                while k < n and text[k] in " \t\r\n":
-                    k += 1
-                if k < n and text[k] == ":":
-                    k += 1
-                    while k < n and text[k] in " \t\r\n":
-                        k += 1
-                    if k < n and text[k] == "[":
-                        depth += 1
-                        in_hits = True
-                        i = k + 1
-        else:
-            i += 1
-    return hits
+def _jlen(obj) -> int:
+    return len(json.dumps(obj, ensure_ascii=False))
 
 
 def shown(name: str, res, out: str) -> set[tuple[str, str]]:
-    """(conversation id, HH:MM:SS) of each sentence a tool result actually showed the model:
-    - conversation: `[HH:MM:SS] speaker: text` lines that survived truncation in `out`
-    - grep / window: `[id HH:MM:SS] speaker: text` lines in `out` (prefix-anchored, so body text cannot forge them)
-    - search: `[id HH:MM:SS] speaker: text` hit entries serialized intact in `out`."""
+    """(conversation id, HH:MM:SS) of each complete sentence line / hit that survived TOOL_CHARS truncation in `out`.
+    Relies on run_tool()'s invariant: `out` is a prefix of `res` (text tools) or `json.dumps(res, ensure_ascii=False)`."""
     if not isinstance(out, str) or not out:
         return set()
+    limit = len(out)
+    if name in ("grep", "window") and isinstance(res, str) and res.startswith(out):
+        pairs, pos = set(), 0
+        for line in res.split("\n"):
+            if pos + len(line) > limit:
+                break
+            m = _WINDOW_LINE.fullmatch(line)
+            if m and _valid_hms(m[2]):
+                pairs.add((m[1], m[2]))
+            pos += len(line) + 1
+        return pairs
     if name == "conversation" and isinstance(res, dict) and isinstance(res.get("id"), str) and ID.fullmatch(res["id"]):
-        raw = res.get("transcript") or ""
-        if not isinstance(raw, str) or not raw:
+        raw = res.get("transcript")
+        if not isinstance(raw, str) or not raw or not json.dumps(res, ensure_ascii=False).startswith(out):
             return set()
-        sent = _json_str_prefix(out, "transcript")
-        if not sent:
-            return set()
-        raw_ts = {t for t in _TRANSCRIPT_LINE.findall(raw) if _valid_hms(t)}
-        sent_ts = {t for t in _TRANSCRIPT_LINE.findall(sent) if _valid_hms(t)}
-        return {(res["id"], t) for t in raw_ts & sent_ts}
-    if name in ("grep", "window") and isinstance(res, str):
-        return {(cid, hms) for cid, hms in _WINDOW_LINE.findall(out) if _valid_hms(hms)}
-    if name == "search" and isinstance(res, list):
-        sent_hits = set(_json_search_hits(out))
-        pairs = set()
-        for item in res:
+        pos = 1
+        for i, (k, v) in enumerate(res.items()):
+            pos += (2 if i else 0) + _jlen(k) + 2
+            if k == "transcript":
+                break
+            pos += _jlen(v)
+        pairs, pos = set(), pos + 1  # skip opening '"'
+        for line in raw.split("\n"):
+            enc_len = _jlen(line) - 2
+            if pos + enc_len > limit:
+                break
+            m = _TRANSCRIPT_LINE.fullmatch(line)
+            if m and _valid_hms(m[1]):
+                pairs.add((res["id"], m[1]))
+            pos += enc_len + 2  # escaped '\n'
+        return pairs
+    if name == "search" and isinstance(res, list) and json.dumps(res, ensure_ascii=False).startswith(out):
+        pairs, pos = set(), 1
+        for i, item in enumerate(res):
+            pos += 2 if i else 0
             if not isinstance(item, dict) or not isinstance(item.get("hits"), list):
+                pos += _jlen(item)
                 continue
-            for h in item["hits"]:
-                if not isinstance(h, str) or h not in sent_hits:
-                    continue
-                m = _SEARCH_HIT.match(h)
-                if m and _valid_hms(m[2]):
-                    pairs.add((m[1], m[2]))
+            ip = pos + 1
+            for ki, (k, v) in enumerate(item.items()):
+                ip += (2 if ki else 0) + _jlen(k) + 2
+                if k == "hits":
+                    hp = ip + 1
+                    for hi, h in enumerate(v):
+                        hp += 2 if hi else 0
+                        hl = _jlen(h)
+                        if hp + hl <= limit and isinstance(h, str):
+                            m = _SEARCH_HIT.fullmatch(h)
+                            if m and _valid_hms(m[2]):
+                                pairs.add((m[1], m[2]))
+                        hp += hl
+                    ip = hp + 1
+                else:
+                    ip += _jlen(v)
+            pos = ip + 1
         return pairs
     return set()
 
