@@ -1,7 +1,7 @@
 // node --experimental-strip-types web/api.check.ts: a failed call says its HTTP status, 0 when nothing answered. The
 // conversation page shows 找不到这段对话 on a 404 only; any other failure is a load to try again.
 import assert from "node:assert/strict";
-import { ApiError, beanBehind, card, caseText, fold, get, holdLeft, lateBehind, micGap, type DeviceStatus, type Row } from "./src/lib/api.ts";
+import { ApiError, beanBehind, card, caseText, fold, get, hitSegments, holdLeft, lateBehind, micGap, type DeviceStatus, type Row } from "./src/lib/api.ts";
 import { i18n } from "./src/i18n.ts";
 
 async function failure(answer: () => Promise<Response>) {
@@ -100,3 +100,16 @@ assert.equal(
   late({ spans: [["2026-12-02T19:08:36", "2026-12-02T20:06:30"]], eta_s: 250, deferred: false }),
   "Transcribing late audio: D3200-0000 19:08–20:06, about 4 min left",
 );
+// search hit highlight segments: short sentences keep full text, long sentences window around the first match
+assert.deepEqual(hitSegments("讨论了 Docker 部署和蓝牙断连", [[4, 10], [14, 16]]), [
+  { text: "讨论了 ", hit: false },
+  { text: "Docker", hit: true },
+  { text: " 部署和", hit: false },
+  { text: "蓝牙", hit: true },
+  { text: "断连", hit: false },
+]);
+const longText = "前情提要".repeat(25) + "声纹识别效果不错" + "后续内容".repeat(10);
+const longSegs = hitSegments(longText, [[100, 102]], 50);
+assert.equal(longSegs[0].text, "…");
+assert.equal(longSegs.some((s) => s.hit && s.text === "声纹"), true);
+assert.equal(longSegs.at(-1)?.text, "…");

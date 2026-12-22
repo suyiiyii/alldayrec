@@ -119,6 +119,56 @@ export interface Summary {
   created_at?: string;
 }
 
+export interface SearchHit {
+  id: string;
+  start: string;
+  end: string;
+  speaker?: string | null;
+  text: string;
+  spans: [number, number][];
+  fuzzy?: boolean;
+}
+
+export interface HitSegment {
+  text: string;
+  hit: boolean;
+}
+
+// Slice a hit sentence into plain/highlighted segments, windowing around the first match when long so a 390 px card
+// always shows the matched words instead of clipping them behind an ellipsis.
+export function hitSegments(text: string, spans: [number, number][] = [], maxLen = 88): HitSegment[] {
+  if (!text) return [];
+  const valid = spans
+    .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && a < b && a < text.length && b > 0)
+    .map(([a, b]) => [Math.max(0, a), Math.min(text.length, b)] as [number, number])
+    .sort((x, y) => x[0] - y[0]);
+  let winStart = 0;
+  let winEnd = text.length;
+  if (text.length > maxLen) {
+    if (valid.length && valid[0][0] > Math.floor(maxLen * 0.45)) {
+      winStart = Math.max(0, valid[0][0] - 18);
+    }
+    winEnd = Math.min(text.length, winStart + maxLen);
+    if (valid.length && valid[0][1] > winEnd) {
+      winEnd = Math.min(text.length, Math.max(valid[0][1] + 12, winStart + maxLen));
+    }
+  }
+  const out: HitSegment[] = [];
+  if (winStart > 0) out.push({ text: "…", hit: false });
+  let cur = winStart;
+  for (const [a, b] of valid) {
+    if (b <= cur || a >= winEnd) continue;
+    const s = Math.max(a, cur);
+    const e = Math.min(b, winEnd);
+    if (s > cur) out.push({ text: text.slice(cur, s), hit: false });
+    if (e > s) out.push({ text: text.slice(s, e), hit: true });
+    cur = e;
+  }
+  if (cur < winEnd) out.push({ text: text.slice(cur, winEnd), hit: false });
+  if (winEnd < text.length) out.push({ text: "…", hit: false });
+  return out;
+}
+
 export interface Conversation {
   id: string;
   start: string;
@@ -132,6 +182,8 @@ export interface Conversation {
   standby?: string[]; // other recorders that stood by in its time (same place): their audio of it is kept
   sounds?: ConvSounds; // its sound tags (lib/sounds.ts); none while the tenant's sound is off, or it has none
   media_view?: boolean; // GET /api/conversation/{id}: the tenant tells media, broadcasts and live apart (each run folded)
+  hits?: SearchHit[]; // GET /api/search?q=...: Top-2 matched sentences with application-layer highlight spans
+  fuzzy?: boolean; // true when strict match returned 0 and soft bigram recall was used
 }
 
 export interface LiveTopic {

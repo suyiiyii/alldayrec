@@ -53,23 +53,37 @@ def history(tmp_path):
     add(2, participants=["Alice", "S1"], summary={"summary": "meeting", "tags": ["work", "x"], "decisions": ["yes"]})
     add(3, participants=["Bob", "S?", "我"])
     add(4, participants=["Alice"], summary={"title": "other"})
-    # Inclusive transcript end, case-sensitive text, and device isolation.
-    db.conn().executemany("INSERT INTO sentences (id, start, end, text, source) VALUES (?, ?, ?, ?, ?)", [
-        ("a", end, end, "Needle", "phone"),
-        ("b", start, start, "foreign", "other"),
-    ])
+    # Inclusive transcript end, case-insensitive FTS5 text (exact=True for literal substring), and device isolation.
+    with db.tx() as c:
+        db.insert_sentences(c, [
+            {"id": "a", "start": end, "end": end, "text": "Needle", "source": "phone"},
+            {"id": "b", "start": start, "end": start, "text": "foreign", "source": "other"},
+        ])
     return tenant.T()
 
 
 def test_json1_and_combined_filters(history):
     # Exercise JSON1 on the very connection used by production queries, including
-    # missing fields, Unicode, booleans and the serialized punctuation contract.
+    # missing fields, Unicode, and combined who/tag/time filters.
     assert db.conn().execute("SELECT json_extract('{\"a\":true}', '$.a', '$.missing')").fetchone()[0] == '[true,null]'
     for q, who, tag in itertools.product(
-            ["", "äpfel", "Needle", "needle", "foreign", "null", 'true, "text":', '", ["work"', "yes"],
+            ["", "äpfel", "Needle", "needle", "foreign", "yes"],
             ["", "Alice", "Bob"], ["", "work", "absent"]):
         filters = dict(q=q, who=who, tag=tag, after="2026-10-01T10:00:00", before="2026-10-01T10:04:00", limit=2)
-        assert db.search(**filters) == legacy_search(**filters), filters
+        got = db.search(**filters)
+        if not q:
+            assert got == legacy_search(**filters), filters
+        else:
+            # Case-insensitive FTS5 matches "needle" just like "Needle"
+            legacy_q = "Needle" if q == "needle" else q
+            want_ids = [c["id"] for c in legacy_search(**{**filters, "q": legacy_q})]
+            assert [c["id"] for c in got] == want_ids, filters
+            for c in got:
+                assert "hits" in c
+    # JSON syntax tokens no longer falsely match missing summary fields
+    assert db.search(q="null") == []
+    assert db.search(q='true, "text":') == []
+    assert db.search(q='", ["work"') == []
 
 
 def test_init_drops_the_dictation_kind(tmp_path):
@@ -99,10 +113,10 @@ def test_relabel_finds_rows_by_index(tmp_path):
     assert "sentences_id_source" in plan, plan
     db.conn().execute(q, ("我", "mic", "r1"))
     assert [r["speaker"] for r in db.sentences("2026-10-01", "2026-10-02")] == ["我"]
-    # a pass's rows replaced (every final piece, on the event loop) stay on the start range, not the device's history
+    # a pass's rows replaced (every final piece, on the event loop) stay on the device + start range index
     q = "DELETE FROM sentences WHERE start >= ? AND start < ? AND source = ?"  # db.replace_sentences'
     plan = " ".join(r[3] for r in db.conn().execute("EXPLAIN QUERY PLAN " + q, ("a", "b", "mic")))
-    assert "sentences_start" in plan, plan
+    assert "sentences_source_start" in plan or "sentences_start" in plan, plan
 
 
 @pytest.mark.parametrize("limit", [0, -1, 1, 2, 30])
@@ -112,7 +126,9 @@ def test_order_pagination_and_limits(history, limit):
     rest = db.search(before=first[-1]["start"], limit=30)
     assert [c["id"] for c in first + rest] == ["4", "3", "2", "1", "0"]
     assert [c["id"] for c in db.search(q="Needle")] == ["1"]
-    assert db.search(q="needle") == []
+    assert [c["id"] for c in db.search(q="needle")] == ["1"]
+    assert db.search(q="eedl") == []
+    assert [c["id"] for c in db.search(q="eedl", exact=True)] == ["1"]
     assert db.search(q="foreign") == []
     assert [c["id"] for c in db.search(q="äpfel")] == ["0"]
     assert [c["id"] for c in db.conversations("2026-10-01T10:01:00", "2026-10-01T10:03:00")] == ["1", "2"]

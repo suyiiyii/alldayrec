@@ -153,7 +153,8 @@ def merge(t, early: dict, later: dict, mapping: dict) -> dict:
             target_tl.setdefault("merged", []).append(timeline)
             timeline = target_tl
         db.put_timeline(new, timeline, t)
-    for table, col in (("summaries", "conversation"), ("timelines", "conversation"), ("name_hints", "conv")):
+    db.delete_summary(old, t)
+    for table, col in (("timelines", "conversation"), ("name_hints", "conv")):
         t.execute(f"DELETE FROM {table} WHERE {col} = ?", (old,))
     for name, body in t.execute("SELECT name, body FROM profiles").fetchall():
         original = json.loads(body)

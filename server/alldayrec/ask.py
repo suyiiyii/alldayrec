@@ -85,7 +85,7 @@ def _next_day(date: str) -> str:
 
 
 def t_search(q="", after="", before="", who="", tag="", limit=20):
-    return briefs(db.search(q, tag, who, after, before, min(int(limit), 40)))
+    return briefs(db.search(q, tag, who, after, before, min(int(limit), 40), sort="time"))
 
 
 def briefs(cs: list[dict]) -> list[dict]:
@@ -161,7 +161,8 @@ def _fn(name, desc, props, req=()):
 
 
 SPECS = [
-    _fn("search", "按关键词找对话（最新的在前）：q 是一个子串，原样匹配标题、摘要、标签、待办、决定，摘要没有时再匹配原文；不分词，一次只放一个词。"
+    _fn("search", "按关键词找对话（最新的在前）：匹配标题、摘要、标签、议题、待办、决定和原文。支持空格分隔多词（同时出现），"
+        "中文按连续字串（二元组）匹配，单字走原文包含，英文不区分大小写且按整词或前缀匹配（≥3 字母可匹配前缀，词中间的子串匹配不到）。"
         "可按开始时间 after（含）/ before（不含）、参与者 who、标签 tag 过滤，时间写 YYYY-MM-DD。", {"q": S, "after": S, "before": S, "who": S, "tag": S, "limit": I}),
     _fn("day", "某一天（YYYY-MM-DD）开始的全部对话：count 是段数，conversations 是每段的时间、参与者、标题、摘要、待办、决定。", {"date": S}, ["date"]),
     _fn("conversation", f"一段对话的完整摘要（议题、每个人说了什么、待办、决定、对 AI 的请求），可带原文（最多 {TRANSCRIPT_CHARS} 字）。",
