@@ -78,12 +78,21 @@ jobs:
             server --address 127.0.0.1:9000 "$RUNNER_TEMP/minio-data" > "$RUNNER_TEMP/minio.log" 2>&1 &
           for i in $(seq 60); do curl -sf http://127.0.0.1:9000/minio/health/live && exit 0; sleep 1; done
           cat "$RUNNER_TEMP/minio.log"; echo "::error::MinIO did not start"; exit 1
-      - run: uv sync --locked  # uv.lock as it is (deploy.sh: uv sync --frozen); without the [local] extra, as pip installs it
+      - run: uv sync --locked  # uv.lock as it is (deploy.sh: uv sync --frozen); without [local] or [storage] extra, as pip installs it
       - run: uv run --with pytest pytest -q
         env:
           LR_S3_TEST: 1  # test_store_s3.py fails, never skips, without its MinIO
           TEST_S3_ENDPOINT: http://127.0.0.1:9000
           INFER_GRAPH_OPT: extended  # no NCHWc convs: they are many times slower on some Intel runners (infer.py, speaker-eval.yml)
+          TEST_S3_ACCESS_KEY: minioadmin
+          TEST_S3_SECRET_KEY: minioadmin
+      - name: Run OpenDAL storage tests ([storage] extra)
+        run: uv run --locked --extra storage --with pytest pytest -q test_store.py test_store_s3.py test_trim_s3.py test_seal_adopt.py
+        env:
+          LR_S3_TEST: 1
+          LR_OPENDAL_TEST: 1  # fails, never skips, without the [storage] extra
+          TEST_S3_ENDPOINT: http://127.0.0.1:9000
+          INFER_GRAPH_OPT: extended
           TEST_S3_ACCESS_KEY: minioadmin
           TEST_S3_SECRET_KEY: minioadmin
 

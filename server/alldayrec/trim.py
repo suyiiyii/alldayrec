@@ -461,6 +461,8 @@ def main():
         a.error(f"{o.cmd} runs now: --now is for vad and plan")
     if o.cmd == "purge" and not o.confirm_backup:
         a.error("purge needs --confirm-backup")
+    if seal.on():
+        store.check()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", stream=sys.stderr)
     if o.tenant:
         tenant.enter(next(t for t in tenant.load() if t.id == o.tenant))
