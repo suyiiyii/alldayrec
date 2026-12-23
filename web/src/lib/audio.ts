@@ -12,29 +12,45 @@ export const player = reactive({
   heard: new Set<string>(),
 });
 let audio: HTMLAudioElement | null = null;
+let clipRequest = 0;
 
 // the online demo has no recordings: a play says so
 const DEMO = import.meta.env.MODE === "demo";
 
+export function stopClip() {
+  clipRequest++;
+  audio?.pause();
+  audio = null;
+  player.playing = "";
+}
+
 export function play(id: string, src: string) {
   if (DEMO) return toast(t("err.code.demo"));
-  audio?.pause();
+  const stop = player.playing === id;
+  stopClip();
   trackPause();
-  if (player.playing === id) {
-    player.playing = "";
-    return;
-  }
-  audio = new Audio(src);
+  if (stop) return;
+  const a = (audio = new Audio(src));
+  player.failed.delete(id);
   player.playing = id;
-  audio.onended = () => {
+  a.onended = () => {
+    if (audio !== a) return;
     player.heard.add(id);
     player.playing = "";
   };
-  audio.onerror = () => {
+  const failed = () => {
+    if (audio !== a) return;
     player.failed.add(id);
     player.playing = "";
   };
-  void audio.play();
+  a.onerror = failed;
+  void a.play().catch((e) => {
+    if (audio !== a) return;
+    if (e?.name !== "NotAllowedError") return failed();
+    // The first tap loaded the row. Some browsers require a fresh tap to play it.
+    player.playing = "";
+    toast(t("evidence.tapAgain"));
+  });
 }
 
 export const toggle = (r: Row) =>
@@ -42,6 +58,14 @@ export const toggle = (r: Row) =>
     r.id,
     `/api/audio?${new URLSearchParams({ start: r.start, end: r.end, ...(r.source && { device: r.source }) })}`,
   );
+
+// Recent speech needs the original row first. A later tap or hiding the app wins.
+export async function playWhenReady(row: Promise<Row | undefined>) {
+  stopClip();
+  const request = clipRequest;
+  const r = await row;
+  if (request === clipRequest && r) toggle(r);
+}
 
 // The conversation page's player: [from, to] of one device (unix ms) as back-to-back /api/audio windows
 // (track.ts), each fetched whole (the next while one plays) and played by one <audio>: iOS lets an element play on
@@ -173,8 +197,7 @@ export function trackPause() {
 export function trackSeek(ms: number, start: boolean) {
   if (DEMO && start) return toast(t("err.code.demo"));
   ms = Math.max(track.from, Math.min(ms, track.to - 500));
-  audio?.pause();
-  player.playing = "";
+  stopClip();
   track.at = ms;
   track.follow = true;
   const a = element(),
@@ -218,7 +241,7 @@ export function trackRate() {
 // Sound stops when the page goes out of sight: the browser's visibilitychange (another tab, the lock screen) and the
 // app's own 'app-hidden' (its bottom tabs keep every page alive and visible to the browser, so it says so itself).
 const hidden = () => {
-  audio?.pause();
+  stopClip();
   trackPause();
 };
 document.addEventListener("visibilitychange", () => document.hidden && hidden());

@@ -113,6 +113,38 @@ try {
   });
   assert.ok(sheet.includes("说话人 2") && sheet.includes("顾明哲"), sheet);
   assert.ok(!sheet.includes("未识别") && !/chip[^>]*>[^<]*<[^>]*>我</.test(sheet), sheet);
+  // A slower history request and events from stopped audio must not take over a new clip.
+  const { player, playWhenReady, toggle, stopClip } = await server.ssrLoadModule("/src/lib/audio.ts");
+  const clips: Clip[] = [];
+  class Clip {
+    src: string;
+    onended?: () => void;
+    onerror?: () => void;
+    constructor(src: string) {
+      this.src = src;
+      clips.push(this);
+    }
+    play() {
+      return Promise.resolve();
+    }
+    pause() {}
+  }
+  Object.defineProperty(globalThis, "Audio", { value: Clip, configurable: true });
+  const old = playWhenReady(Promise.resolve(row));
+  const current = { ...row, id: "r2", source: "second mic" };
+  toggle(current);
+  await old;
+  assert.equal(clips.length, 1);
+  assert.equal(
+    clips[0].src,
+    "/api/audio?" + new URLSearchParams({ start: row.start, end: row.end, device: current.source }),
+  );
+  await playWhenReady(Promise.resolve(row));
+  clips[0].onended!();
+  clips[0].onerror!();
+  assert.equal(player.playing, row.id);
+  assert.equal(player.failed.size, 0);
+  stopClip();
   console.log("speaker callers ok");
 } finally {
   await server.close();

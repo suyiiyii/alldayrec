@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
 import AppHeader from "../components/AppHeader.vue";
 import Avatar from "../components/Avatar.vue";
 import Icon from "../components/Icon.vue";
 import NameCheck from "../components/NameCheck.vue";
 import Skeleton from "../components/Skeleton.vue";
+import SpeechExcerpt from "../components/SpeechExcerpt.vue";
 import { lang, t } from "../i18n";
 import {
   errorTitle,
@@ -22,6 +23,7 @@ import { heard } from "../lib/calendar";
 import { useDismiss } from "../lib/dismiss";
 import { useMutation } from "../lib/mutation";
 import { likeness, speakerLabel } from "../lib/speakers";
+import { loadSpeech, type SpeechReview } from "../lib/speech";
 import { toast } from "../lib/toast";
 
 const groups = ref<Speaker[]>([]),
@@ -44,21 +46,49 @@ const cards = new Map<string, ReturnType<typeof useMutation>>();
 const card = (id: string) => cards.get(id) ?? cards.set(id, useMutation()).get(id)!;
 
 const evidence = ref<NameEvidence[]>([]);
+const skipped = ref(new Set<string>()); // only while this page is open, across list refreshes
+const item = computed(() => evidence.value.find((x) => !skipped.value.has(x.id)));
+const reviews = ref(new Map<string, SpeechReview>());
+watch(
+  () => item.value?.id,
+  () => reviews.value.clear(),
+);
+const affected = computed(() =>
+  reviews.value.size === 2 ? [...reviews.value.values()].reduce((sum, r) => sum + r.count, 0) : 0,
+);
 const confirming = ref("");
 const deciding = ref(false);
-async function decide(item: NameEvidence, action: "dismiss" | "confirm") {
+const controller = new AbortController();
+onUnmounted(() => controller.abort());
+async function decide(reviewed: NameEvidence, action: "dismiss" | "confirm") {
   if (deciding.value) return;
   deciding.value = true;
   try {
-    const r = await post<{ undo?: string }>("/api/speakers/evidence", { id: item.id, action });
+    if (action === "confirm") {
+      const fresh = await Promise.all(
+        reviewed.pair.map(async (row) => {
+          const current = await loadSpeech(row, reviewed.name, controller.signal);
+          return current?.review && current.review.revision === reviews.value.get(row.conv)?.revision;
+        }),
+      );
+      if (controller.signal.aborted) return;
+      if (item.value?.id !== reviewed.id || !fresh.every(Boolean)) {
+        toast(t("evidence.changed"));
+        evidence.value = [];
+        await load();
+        return;
+      }
+    }
+    const r = await post<{ undo?: string }>("/api/speakers/evidence", { id: reviewed.id, action });
     if (r.undo)
-      toast(t("evidence.saved", { name: item.name }), {
+      toast(t("evidence.saved", { name: reviewed.name }), {
         undo: () => void undo(r.undo!),
         ms: 10000,
       });
-    evidence.value = evidence.value.filter((x) => x.id !== item.id);
+    evidence.value = evidence.value.filter((x) => x.id !== reviewed.id);
     await load();
   } catch (e) {
+    if (controller.signal.aborted) return;
     toast((e as Error).message);
     await load();
   } finally {
@@ -66,18 +96,23 @@ async function decide(item: NameEvidence, action: "dismiss" | "confirm") {
     deciding.value = false;
   }
 }
+let loadId = 0;
 async function load() {
+  const id = ++loadId;
   try {
     const [r, n, o] = await Promise.all([
       get<SpeakerList>("/api/speakers"),
       get<string[]>("/api/names"),
       othersOpen.value ? get<SpeakerList>("/api/speakers?others=1") : null,
     ]);
+    if (id !== loadId) return;
     [groups.value, othersN.value, names.value] = [r.cards, r.others, n];
     evidence.value = r.evidence ?? [];
+    if (confirming.value !== item.value?.id) confirming.value = "";
     if (o) others.value = o.cards;
     failed.value = null;
   } catch (e) {
+    if (id !== loadId) return;
     failed.value = { msg: (e as Error).message, title: errorTitle(e) };
   }
   loaded.value = true;
@@ -270,22 +305,20 @@ async function detach(g: Speaker, v: Voice) {
   <AppHeader />
   <main>
     <h1>{{ t("title.people") }}</h1>
-    <section v-for="item in evidence" :key="item.id" class="card evidence">
+    <section v-if="item" :key="item.id" class="card evidence">
       <strong>{{ t("evidence.ask", { name: item.name }) }}</strong>
       <p class="meta">{{ t("evidence.detail") }}</p>
-      <RouterLink
+      <SpeechExcerpt
         v-for="row in item.pair"
         :key="row.conv"
-        class="proof"
-        :to="'/c/' + row.conv + '#' + encodeURIComponent(row.at)"
-      >
-        {{ row.at.slice(0, 10) }} · {{ row.label }} · {{ t("evidence.listen") }}
-        <span>{{ row.quote }}</span>
-      </RouterLink>
-      <template v-if="confirming === item.id">
-        <p>{{ t("evidence.scope", { name: item.name }) }}</p>
+        :entry="row"
+        :name="item.name"
+        @matched="reviews.set(row.conv, $event)"
+      />
+      <template v-if="affected && confirming === item.id">
+        <p class="scope">{{ t("evidence.scope", { name: item.name, n: affected }) }}</p>
         <div class="actions">
-          <button :disabled="deciding" @click="decide(item, 'confirm')">
+          <button class="btn-primary" :disabled="deciding" @click="decide(item, 'confirm')">
             {{ t("evidence.confirm") }}
           </button>
           <button class="btn-ghost" :disabled="deciding" @click="confirming = ''">
@@ -294,15 +327,13 @@ async function detach(g: Speaker, v: Voice) {
         </div>
       </template>
       <div v-else class="actions">
-        <button :disabled="deciding" @click="confirming = item.id">{{ t("evidence.yes") }}</button>
+        <button class="btn-primary" :disabled="deciding || !affected" @click="confirming = item.id">
+          {{ t("evidence.yes") }}
+        </button>
         <button class="btn-ghost" :disabled="deciding" @click="decide(item, 'dismiss')">
           {{ t("evidence.no") }}
         </button>
-        <button
-          class="btn-ghost"
-          :disabled="deciding"
-          @click="evidence = evidence.filter((x) => x.id !== item.id)"
-        >
+        <button class="btn-ghost" :disabled="deciding" @click="skipped.add(item.id)">
           {{ t("evidence.later") }}
         </button>
       </div>
@@ -601,14 +632,16 @@ async function detach(g: Speaker, v: Voice) {
 .evidence {
   overflow-wrap: anywhere;
 }
-.proof {
-  display: block;
-  padding: var(--space-2) 0;
-  font-size: 14px;
+.evidence p {
+  margin: var(--space-2) 0 0;
+  font-size: var(--fs-sm);
 }
-.proof span {
-  display: block;
-  color: var(--text);
+.evidence .actions button {
+  min-height: 44px;
+  padding: 0 var(--space-2);
+}
+.scope {
+  color: var(--warn);
 }
 
 h1 {
