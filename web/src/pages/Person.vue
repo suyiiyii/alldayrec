@@ -3,6 +3,7 @@ import { ref, watch } from "vue";
 import AppHeader from "../components/AppHeader.vue";
 import Avatar from "../components/Avatar.vue";
 import Icon from "../components/Icon.vue";
+import SpeechExcerpt from "../components/SpeechExcerpt.vue";
 import { t } from "../i18n";
 import { errorTitle, get, hhmm, post, type Person, type Profile } from "../lib/api";
 import { heard } from "../lib/calendar";
@@ -42,16 +43,23 @@ watch(beforeDay, async (day, _, cleanup) => {
 });
 watch(
   () => props.name,
-  async () => {
+  async (name, _, cleanup) => {
+    let active = true;
+    cleanup(() => {
+      active = false;
+    });
     beforeDay.value = "";
+    recent.value = undefined;
     p.value = null;
     missing.value = false;
     try {
-      p.value = await get<Person>(`/api/person/${encodeURIComponent(props.name)}`);
+      const person = await get<Person>(`/api/person/${encodeURIComponent(name)}`);
+      if (!active) return;
+      p.value = person;
       recent.value = p.value.speech;
-      document.title = props.name;
+      document.title = name;
     } catch {
-      missing.value = true;
+      if (active) missing.value = true;
     }
   },
   { immediate: true },
@@ -182,14 +190,8 @@ function anchor(e: MouseEvent, id: string) {
         <button v-if="beforeDay" class="btn-ghost" @click="beforeDay = ''">
           {{ t("evidence.reset") }}
         </button>
-        <ul class="items">
-          <li v-for="row in recent" :key="row.conv">
-            <RouterLink :to="link(row.conv, row.at)"
-              >{{ day(row.at) }} {{ hhmm(row.at) }} · {{ t("evidence.listen") }}</RouterLink
-            >
-            <div style="overflow-wrap: anywhere">{{ row.quote }}</div>
-          </li>
-        </ul>
+        <SpeechExcerpt v-for="row in recent" :key="row.conv + row.at" :entry="row" :name="p.name" />
+        <p v-if="!recent" class="muted">{{ t("speakers.loading") }}</p>
         <p v-if="recent && !recent.length" class="muted">{{ t("evidence.none") }}</p>
       </section>
       <section v-if="p.mine.length" id="mine" class="card">
