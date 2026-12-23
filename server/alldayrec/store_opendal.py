@@ -243,6 +243,23 @@ class OpenDALStore:
             if not failed:
                 wf.close()
 
+    def _handle_retry_conflict(self, k: str, size: int, sha: str, e1: Exception, e2: Exception):
+        """Disambiguate a 412 on retry after a transport error on attempt 1:
+        - If HEAD shows another object (different size/sha256), attempt 1 hit a stale socket and
+          never landed -> genuine store.Conflict.
+        - If HEAD matches (size, sha256) (attempt 1 actually landed and lost its response) or HEAD
+          itself fails -> store.Unreachable so seal/merge recover via landed() -> seal.matches()
+          without alerting a false Conflict."""
+        try:
+            st = self._op.stat(k)
+        except OPENDAL_ERRORS:
+            st = None
+        if st is not None and (st.content_length, (st.user_metadata or {}).get("sha256")) != (size, sha):
+            raise store.Conflict(f"object store: PUT {k}: HTTP 412 {_brief(e2)}") from None
+        raise store.Unreachable(
+            f"object store unreachable: PUT {k}: ambiguous 412 after transport error ({_brief(e1)}; retry: {_brief(e2)})"
+        ) from None
+
     def write(self, path: str, data: bytes | BinaryIO, sha: str | None = None, replaces: str | None = None) -> str | None:
         """Write path whole (bytes or file from 0 to its end) and return its ETag. Stores x-amz-meta-sha256,
         and enforces If-None-Match: * (new key) or If-Match: replaces (conditional overwrite), raising store.Conflict
@@ -267,19 +284,12 @@ class OpenDALStore:
                 try:
                     self._put_once(k, data, size, meta, cond)
                 except CONFLICT_ERRORS as e2:
-                    # Attempt 1 hit a transport error (e.g. response lost after server committed),
-                    # so attempt 2's 412 is ambiguous: raise Unreachable so seal/merge recover via
-                    # landed() -> seal.matches() instead of alerting a false Conflict.
-                    raise store.Unreachable(
-                        f"object store unreachable: PUT {k}: ambiguous 412 after transport error ({_brief(e1)}; retry: {_brief(e2)})"
-                    ) from None
+                    self._handle_retry_conflict(k, size, sha, e1, e2)
                 except OPENDAL_ERRORS as e2:
                     _raise_mapped("PUT", k, e2)
                 except OSError as e2:
                     if str(e2).splitlines()[0].strip().startswith(_CONFLICT_PREFIXES):
-                        raise store.Unreachable(
-                            f"object store unreachable: PUT {k}: ambiguous 412 after transport error ({_brief(e1)}; retry: {_brief(e2)})"
-                        ) from None
+                        self._handle_retry_conflict(k, size, sha, e1, e2)
                     if str(e2) == "file ended early":
                         raise
                     _raise_file_oserror("PUT", k, e2)
@@ -292,16 +302,12 @@ class OpenDALStore:
                 try:
                     self._put_once(k, data, size, meta, cond)
                 except CONFLICT_ERRORS as e2:
-                    raise store.Unreachable(
-                        f"object store unreachable: PUT {k}: ambiguous 412 after transport error ({_brief(e1)}; retry: {_brief(e2)})"
-                    ) from None
+                    self._handle_retry_conflict(k, size, sha, e1, e2)
                 except OPENDAL_ERRORS as e2:
                     _raise_mapped("PUT", k, e2)
                 except OSError as e2:
                     if str(e2).splitlines()[0].strip().startswith(_CONFLICT_PREFIXES):
-                        raise store.Unreachable(
-                            f"object store unreachable: PUT {k}: ambiguous 412 after transport error ({_brief(e1)}; retry: {_brief(e2)})"
-                        ) from None
+                        self._handle_retry_conflict(k, size, sha, e1, e2)
                     if str(e2) == "file ended early":
                         raise
                     _raise_file_oserror("PUT", k, e2)
