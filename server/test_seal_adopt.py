@@ -124,7 +124,7 @@ def test_adopt_crash(s3, monkeypatch, where):
     else:
         seal.adopt()
         if where in ("file_sha", "write"):
-            crash_once(monkeypatch, store if where == "file_sha" else store.S3, where)
+            crash_once(monkeypatch, store if where == "file_sha" else type(store.s3()), where)
         elif where == "commit":
             crashing_commit(monkeypatch, "SELECT 1 FROM pieces WHERE path LIKE 's3:%'")
         else:

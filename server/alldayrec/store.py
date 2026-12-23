@@ -10,12 +10,13 @@ import datetime as dt
 import errno
 import fcntl
 import hashlib
+import importlib.util
 import logging
 import os
 import shutil
 import time
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from typing import Any, BinaryIO, Protocol
 from urllib.parse import quote, urlsplit
 
 import httpx2
@@ -27,6 +28,10 @@ from alldayrec.tenant import T
 log = logging.getLogger("live")
 COPY_BYTES = 1024 * 1024
 STORAGE = os.environ.get("STORAGE", "local")  # local | s3
+STORE_IMPL = os.environ.get("STORE_IMPL", "legacy")  # legacy | opendal
+STORE_IMPLS = ("legacy", "opendal")
+OPENDAL_NEEDS = ("STORE_IMPL=opendal needs opendal, the [storage] extra: pip install 'alldayrec[storage]', "
+                 "uvx --from 'alldayrec[storage]' alldayrec, or in a checkout uv sync --extra storage")
 PUT_MAX = 5 * 1024 ** 3  # one PUT's limit (S3, and so most of its kind): no multipart, so no larger object
 
 
@@ -153,6 +158,20 @@ def kind(e: BaseException) -> str:
     return {Conflict: "conflict", NoETag: "no_etag", Unreachable: "unreachable"}.get(type(e), "other")
 
 
+def _object_key(prefix: str, path: str) -> str:
+    """The tenant's key of path: under the prefix its store took at its first use (kv s3_prefix: S3_PREFIX<tenant
+    id>/ then), so a tenant moved into another process (tenants.sh merge) keeps reading its own objects."""
+    if T().store_prefix is None:
+        v = db.kv("s3_prefix")
+        if v is None:
+            v = f"{prefix}{T().id}/"
+            db.put_kv("s3_prefix", v)
+        elif v != f"{prefix}{T().id}/":
+            log.warning("store: tenant %s keeps its objects under %s (its first S3_PREFIX), not %s", T().id, v, f"{prefix}{T().id}/")
+        T().store_prefix = v
+    return T().store_prefix + path.removeprefix("s3:")
+
+
 class S3:
     """An S3-compatible object store (MinIO, R2, OSS, TOS...): path-style URLs, SigV4 (sigv4.py) over httpx2. The
     tenant's objects are keys S3_PREFIX<tenant id>/<path>, the s3: of a row's path dropped."""
@@ -166,17 +185,7 @@ class S3:
         self.http = httpx2.Client(timeout=httpx2.Timeout(60, connect=5), trust_env=False, transport=transport)
 
     def key(self, path: str) -> str:
-        """The tenant's key of path: under the prefix its store took at its first use (kv s3_prefix: S3_PREFIX<tenant
-        id>/ then), so a tenant moved into another process (tenants.sh merge) keeps reading its own objects."""
-        if T().store_prefix is None:
-            v = db.kv("s3_prefix")
-            if v is None:
-                v = f"{self.prefix}{T().id}/"
-                db.put_kv("s3_prefix", v)
-            elif v != f"{self.prefix}{T().id}/":
-                log.warning("store: tenant %s keeps its objects under %s (its first S3_PREFIX), not %s", T().id, v, f"{self.prefix}{T().id}/")
-            T().store_prefix = v
-        return T().store_prefix + path.removeprefix("s3:")
+        return _object_key(self.prefix, path)
 
     def request(self, method: str, key: str, ok: tuple, headers: dict | None = None, body=b"", sha: str = sigv4.EMPTY, stream=False):
         uri = f"{self.root}/{self.bucket}/{key}"
@@ -268,15 +277,36 @@ def file_sha(f: BinaryIO, size: int) -> str:
     return h.hexdigest()
 
 
-_s3: S3 | None = None
+_s3: Any = None
 
 
-def s3() -> S3:
-    """The object store of STORAGE=s3, from S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY, S3_SECRET_KEY, S3_REGION, S3_PREFIX."""
+def check():
+    """Startup check for STORE_IMPL: fail fast on an unknown value or when opendal is selected without [storage]."""
+    if STORE_IMPL not in STORE_IMPLS:
+        raise SystemExit(f"STORE_IMPL must be one of {', '.join(STORE_IMPLS)}, not {STORE_IMPL!r}")
+    if STORE_IMPL == "opendal" and not importlib.util.find_spec("opendal"):
+        raise SystemExit(OPENDAL_NEEDS)
+
+
+def s3():
+    """The object store of STORAGE=s3, from S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY, S3_SECRET_KEY, S3_REGION, S3_PREFIX.
+    Selected by STORE_IMPL: legacy (S3, default) or opendal (OpenDALStore)."""
     global _s3
     if _s3 is None:
+        if STORE_IMPL not in STORE_IMPLS:
+            raise ValueError(f"STORE_IMPL must be one of {', '.join(STORE_IMPLS)}, not {STORE_IMPL!r}")
         e = os.environ
-        _s3 = S3(e["S3_ENDPOINT"], e["S3_BUCKET"], e["S3_ACCESS_KEY"], e["S3_SECRET_KEY"], e.get("S3_REGION", ""), e.get("S3_PREFIX", ""))
+        args = (e["S3_ENDPOINT"], e["S3_BUCKET"], e["S3_ACCESS_KEY"], e["S3_SECRET_KEY"], e.get("S3_REGION", ""), e.get("S3_PREFIX", ""))
+        if STORE_IMPL == "opendal":
+            try:
+                from alldayrec.store_opendal import OpenDALStore
+            except ModuleNotFoundError as exc:
+                if exc.name == "opendal":
+                    raise RuntimeError(OPENDAL_NEEDS) from None
+                raise
+            _s3 = OpenDALStore(*args)
+        else:
+            _s3 = S3(*args)
     return _s3
 
 

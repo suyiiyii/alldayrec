@@ -395,6 +395,7 @@ def main():
     o = a.parse_args()
     if not on():
         a.error("STORAGE is not s3: nothing would seal them")
+    store.check()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", stream=sys.stderr)
     t = next((t for t in tenant.load() if t.id == o.tenant), None)
     if t is None:
