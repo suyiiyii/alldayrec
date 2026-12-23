@@ -719,12 +719,17 @@ export interface Speaker extends VoiceSet {
   name: string | null;
   suggested: (VoiceSet & { id: string; score: number })[];
 }
-// the people's cards and how many voices are folded into 其他声音; ?others=1 has the cards of those
+export interface SpeechQuote {
+  conv: string;
+  at: string;
+  quote: string;
+}
 export interface NameEvidence {
   id: string;
   name: string;
-  pair: { conv: string; label: string; at: string; quote: string }[];
+  pair: (SpeechQuote & { label: string; kind: NameHint["kind"] })[];
 }
+// the people's cards and how many voices are folded into 其他声音; ?others=1 has the cards of those
 export interface SpeakerList {
   evidence?: NameEvidence[];
   cards: Speaker[];
@@ -791,7 +796,7 @@ export interface Profile {
 }
 
 export interface Person {
-  speech?: { conv: string; at: string; quote: string }[];
+  speech?: SpeechQuote[];
   name: string;
   count: number;
   aliases: string[];
