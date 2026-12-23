@@ -106,14 +106,15 @@ def test_purge_crash(s3, monkeypatch):
     piece meanwhile cannot be sealed over the original (refused), and the next purge deletes it; then it can."""
     v = sealed(monkeypatch)
     assert trim.apply_one(plan(v)[0])
-    delete = store.S3.delete
+    s3_cls = type(store.s3())
+    delete = s3_cls.delete
 
     def die(self, path):
         raise KeyboardInterrupt
-    monkeypatch.setattr(store.S3, "delete", die)
+    monkeypatch.setattr(s3_cls, "delete", die)
     with pytest.raises(KeyboardInterrupt):
         purge()
-    monkeypatch.setattr(store.S3, "delete", delete)
+    monkeypatch.setattr(s3_cls, "delete", delete)
     assert db.conn().execute("SELECT state FROM trims").fetchone()[0] == "purging" and seal.row(HOUR) is None
     assert audio.save("phone", H10 + 70_000, tone(2), "audio/ogg") > 1.9
     original = store.s3().head(HOUR)

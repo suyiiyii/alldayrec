@@ -21,6 +21,8 @@ dependencies = [
 [project.optional-dependencies]
 # ENGINE=local (local_asr.py; 1.13.8 garbled some models' output), replay_case.py: pip install 'alldayrec[local]'
 local = ["sherpa-onnx>=2.0.0", "sherpa-onnx-core>=2.0.0"]
+# STORE_IMPL=opendal (store_opendal.py): pip install 'alldayrec[storage]'
+storage = ["opendal==0.48.0"]
 
 [project.scripts]
 alldayrec = "alldayrec.__main__:main"  # as python -m alldayrec; --infer: the heavy models as a service (INFER_URL)
