@@ -18,7 +18,7 @@ Once connected you can: list a day's conversations with their summaries, to-dos 
 How to connect:
 1. If you support MCP (Claude Code, Codex, Cursor, Cherry Studio, and other clients with MCP servers), add a remote MCP server named alldayrec with the endpoint and header above. Claude Code, for one: claude mcp add --transport http alldayrec ${mcp} --header "Authorization: Bearer ${token}" --scope user
 2. If you can't add MCP servers but can send HTTP requests yourself, the same token works on the server's HTTP API with the same header, e.g. GET ${address}/api/conversations?date=YYYY-MM-DD and GET ${address}/api/search?q=keyword.
-3. If you can do neither (a chat in a web page that can't send requests with headers), tell me so: I'll connect AllDayRec in an MCP client instead.
+3. If you are in a web chat that can't add an MCP server with headers or send HTTP requests directly, tell me so: I'll create a dedicated connection link in AllDayRec's Web / Cloud AI tab instead.
 The server has to be reachable from where you run.
 
 Once connected, try: "What did I talk about this morning?", "List my to-dos for this week."
@@ -38,7 +38,7 @@ AllDayRec 全天录音，自动转写成文字，分成一段段对话，每段�
 接入方法：
 1. 你支持 MCP（Claude Code、Codex、Cursor、Cherry Studio 等能加 MCP 服务器的客户端）：添加一个远程 MCP 服务器，名字 alldayrec，地址和请求头用上面的。以 Claude Code 为例：claude mcp add --transport http alldayrec ${mcp} --header "Authorization: Bearer ${token}" --scope user
 2. 你不能加 MCP、但能自己发 HTTP 请求：同一个 Token 也能用服务器的 HTTP API，请求头一样，例如 GET ${address}/api/conversations?date=YYYY-MM-DD、GET ${address}/api/search?q=关键词。
-3. 两样都做不到（比如网页聊天里不能发带请求头的请求）：直接告诉我做不到，我换一个支持 MCP 的客户端来接。
+3. 如果你是在网页聊天里、无法添加带请求头的 MCP 服务器也无法直接发 HTTP 请求：直接告诉我做不到，我去 AllDayRec 的「网页 / 云端 AI」创建一个专属连接网址来接。
 服务地址要能从你运行的地方访问到。
 
 接好后可以问：「我今天上午聊了什么」「帮我列一下这周的待办」。

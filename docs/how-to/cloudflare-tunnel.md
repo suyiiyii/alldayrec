@@ -83,6 +83,6 @@ cloudflared tunnel --url http://localhost:8770
 
 用公网地址请求 `/api/health`，确认返回 `{"ok":true}`。普通网页或 API 请求仍需 tenant token；不要再加 Agent 无法完成的交互式登录门禁。
 
-在 AllDayRec `/connect` 选择这个 HTTPS 地址，再按 [接入 MCP](./connect-mcp.md#创建-ai-连接网址) 创建 AI 连接网址并填入 Agent。命名隧道的地址可跨重启保留。
+在 AllDayRec `/connect` 的 **手机用哪个地址** 中选择这个公网 HTTPS 地址，再展开 **接入 AI**（默认停在 **网页 / 云端 AI** 标签页），按 [接入 MCP](./connect-mcp.md#创建-ai-连接网址) 创建 AI 连接网址并填入 Agent。命名隧道的地址可跨重启保留。
 
 连接网址就是密钥；反向代理访问日志会包含完整 URL，应关闭该路径日志或脱敏。Cloudflare 会终止公网 TLS，流量经过它的网络，见 [隐私与数据去向](../explanation/privacy.md)。

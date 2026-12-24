@@ -517,6 +517,17 @@ def test_browser_secret_once_not_in_storage(tenants, monkeypatch, language):
                     local:JSON.stringify(localStorage).includes(secret),session:JSON.stringify(sessionStorage).includes(secret)};
                 })()""")
                 assert json.loads(result) == {"shown": True, "local": False, "session": False}
+                # Switching platform chips before hiding must not discard the one-time link.
+                result = await browser("eval", "--stdin", script=r"""(async()=>{
+                  const before=document.querySelector('#fresh-link')?.value||'';
+                  const other=[...document.querySelectorAll('#panel-cloud .chip-row button')].find(b=>!b.classList.contains('on'));
+                  if(!before||!other) return {switched:false,kept:false};
+                  other.click();
+                  await new Promise(r=>setTimeout(r,50));
+                  const after=document.querySelector('#fresh-link')?.value||'';
+                  return {switched:other.classList.contains('on'),kept:!!after && after===before};
+                })()""")
+                assert json.loads(result) == {"switched": True, "kept": True}
                 await browser("click", ".fresh-link button:last-child")
                 await browser("eval", "location.reload()")
                 await browser("wait", ".link-list li")
