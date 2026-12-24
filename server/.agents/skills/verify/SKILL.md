@@ -5,7 +5,7 @@ description: Verification loop for server/ changes in AllDayRec. Run the right t
 
 # Server verification (`server/`)
 
-Read the root `.agents/skills/verify/SKILL.md` first for the changed-file check, privacy scan, tier policy and the `flock` helper. The CI reference is `.github/workflows/server.yml`.
+Read the root `.agents/skills/verify/SKILL.md` first for the changed-file check, privacy scan, tier policy and the `with_lock` helper. The CI reference is `.github/workflows/server.yml`.
 
 ## T0: fast static and targeted tests (every server change)
 
@@ -52,13 +52,13 @@ MCP_BROWSER=1 uv run --locked --with pytest pytest -q test_mcp_link_security.py 
 
 ## T3: full suite and CI-equivalent steps
 
-Run before asking for merge, and when changing dependencies, `uv.lock`, CI, the pipeline, database schema or shared recording/transcription paths. Take the `server-heavy` lock from the root skill first. `ffmpeg` must be on `PATH`.
+Run before asking for merge, and when changing dependencies, `uv.lock`, CI, the pipeline, database schema or shared recording/transcription paths. Use the `with_lock` helper from the root skill and `ffmpeg` on `PATH`.
 
 ```bash
-lock server-heavy "server full pytest suite"
 cd server
 uv sync --locked
-INFER_GRAPH_OPT=extended uv run --with pytest pytest -q
+with_lock server-heavy "server full pytest suite" -- \
+  env INFER_GRAPH_OPT=extended uv run --with pytest pytest -q
 ```
 
 `INFER_GRAPH_OPT=extended` matches CI to avoid slow convolution kernels on some runners.
@@ -67,15 +67,16 @@ If the change touches storage (`store*.py`, `store_opendal.py`, `seal.py`, `trim
 
 ```bash
 cd server
-LR_S3_TEST=1 LR_OPENDAL_TEST=1 TEST_S3_ENDPOINT=http://127.0.0.1:9000 \
-TEST_S3_ACCESS_KEY=minioadmin TEST_S3_SECRET_KEY=minioadmin INFER_GRAPH_OPT=extended \
-uv run --locked --extra storage --with pytest pytest -q test_store.py test_store_s3.py test_trim_s3.py test_seal_adopt.py
+with_lock server-heavy "server OpenDAL suite" -- \
+  env LR_S3_TEST=1 LR_OPENDAL_TEST=1 TEST_S3_ENDPOINT=http://127.0.0.1:9000 \
+  TEST_S3_ACCESS_KEY=minioadmin TEST_S3_SECRET_KEY=minioadmin INFER_GRAPH_OPT=extended \
+  uv run --locked --extra storage --with pytest pytest -q test_store.py test_store_s3.py test_trim_s3.py test_seal_adopt.py
 ```
 
 If you changed HTTP routes or MCP tools, regenerate the docs reference from the repo root:
 
 ```bash
-uv run --project server python docs/gen-api.py
+uv run --locked --project server python docs/gen-api.py
 ```
 
 ## Report

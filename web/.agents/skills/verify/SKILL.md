@@ -5,7 +5,9 @@ description: Verification loop for web/ changes in AllDayRec. Run types, build, 
 
 # Web verification (`web/`)
 
-Read the root `.agents/skills/verify/SKILL.md` first for the changed-file check, privacy scan, tier policy and locks. The CI reference is `.github/workflows/web.yml`.
+Read the root `.agents/skills/verify/SKILL.md` first for the changed-file check, privacy scan, tier policy and `with_lock` helper. The CI reference is `.github/workflows/web.yml`.
+
+Use `pnpm` 12+ (`web/package.json`'s `devEngines` pins 12.8.1); pnpm 10 fails `--frozen-lockfile` with `ERR_PNPM_BROKEN_LOCKFILE`.
 
 ## T0: fast static and unit checks (every web change)
 
@@ -52,7 +54,7 @@ pnpm exec vp build
 for f in *.check.ts; do node --experimental-strip-types "$f" || exit 1; done
 ```
 
-This matches `.github/workflows/web.yml`. If the change touches `fixtures/**`, also run the server and app T0 loops. If `web/src/lib/api.ts` or `web/src/pages/Connect.vue` changed, run the server skill's T2.
+This matches `.github/workflows/web.yml`. If the change touches `fixtures/**`, also run the app T0 loop and the firmware host checks in `.github/workflows/firmware-check.yml` (do not run the server loop for fixtures alone). If `web/src/lib/api.ts` or `web/src/pages/Connect.vue` changed, run the server skill's T2.
 
 ## Report
 
