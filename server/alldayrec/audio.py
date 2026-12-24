@@ -406,12 +406,34 @@ def _opus_decode(body: bytes, prev: bytes | None = None) -> np.ndarray | None:
         _LIBOPUS.opus_decoder_destroy(dec)
 
 
+def _wav_decode(body: bytes) -> np.ndarray | None:
+    """In-process decode for standard 16 kHz mono 16-bit PCM WAV; None to fall back to ffmpeg."""
+    if len(body) < 44 or body[:4] != b"RIFF" or body[8:12] != b"WAVE":
+        return None
+    try:
+        with wave.open(io.BytesIO(body), "rb") as w:
+            if w.getnchannels() != 1 or w.getsampwidth() != 2 or w.getframerate() != SR or w.getcomptype() != "NONE":
+                return None
+            nframes = w.getnframes()
+            if nframes < 1:
+                return None
+            raw = w.readframes(nframes)
+    except (wave.Error, EOFError, struct.error):
+        return None
+    if len(raw) != nframes * 2:
+        return None
+    return np.frombuffer(raw, np.int16).copy()
+
+
 def decode(body: bytes, aac: bool = False, n: int | None = None, prev: bytes | None = None) -> np.ndarray | None:
     """One piece's bytes as 16 kHz mono int16; None when it cannot be decoded. aac: an ADTS piece, cut to the n
     samples its client wrote (exact), or unpadded when it did not say (older apps, a piece cut short by a kill).
     prev: the piece this one goes on from (before()), for a recorder's decoder to start where it left off (primed)."""
     if not aac and body[:4] == b"OggS":
         if (x := _opus_decode(body, prev=prev)) is not None:
+            return x
+    if not aac and prev is None and body[:4] == b"RIFF":
+        if (x := _wav_decode(body)) is not None:
             return x
     if prev is not None:
         body = primed(prev, body)
@@ -440,12 +462,25 @@ HUM = np.exp(-2j * np.pi * np.outer(np.arange(SR), np.arange(50, 251, 50)) / SR)
 ZERO_RUN = SR // 100  # exact zeros this long (10 ms) in a row: the mic sent nothing (the recorder's high-pass turns a stuck input into 0)
 
 
+def _hum_energy(f: np.ndarray) -> float:
+    n_full = len(f) // SR * SR
+    total = 0.0
+    if n_full:
+        m = f[:n_full].reshape(-1, SR) @ HUM
+        total += float((2 * (m.real * m.real + m.imag * m.imag)).sum() / SR)
+    if n_full < len(f):
+        rem = f[n_full:]
+        m = rem @ HUM[:len(rem)]
+        total += float((2 * (m.real * m.real + m.imag * m.imag)).sum() / len(rem))
+    return total
+
+
 def health(x: np.ndarray) -> tuple[float, float, int, int]:
     """How a piece sounds, measured as lr_listen.py does each second (no content: levels only): RMS and mains hum (the
     50..250 Hz harmonics, each second's, averaged) in dBFS, ms in runs of exact zeros of 10 ms or more (no data from
     the mic: a loose wire), and full-scale samples (clipping)."""
     f = x.astype(np.float64)
-    hum = sum((2 * np.abs(f[i:i + SR] @ HUM[:len(f[i:i + SR])]) ** 2).sum() / len(f[i:i + SR]) for i in range(0, len(f), SR))
+    hum = _hum_energy(f)
     edges = np.flatnonzero(np.diff(np.r_[0, x == 0, 0]))  # where each run of zeros starts and ends
     runs = edges[1::2] - edges[::2]
     dbfs = lambda ms: round(10 * np.log10(max(ms, 1e-3) / 32768 ** 2), 1)
@@ -597,8 +632,7 @@ def file_health(pcm, count, env: list | None = None):
             env.append(envelope(x))
         f = x.astype(np.float64)
         energy += np.dot(f, f)
-        hum += sum((2 * np.abs(f[i:i + SR] @ HUM[:len(f[i:i + SR])]) ** 2).sum() / len(f[i:i + SR])
-                   for i in range(0, len(f), SR))
+        hum += _hum_energy(f)
         full += int(np.count_nonzero((x >= 32767) | (x <= -32767)))
         if x[0] != 0:
             zeros += run if run >= ZERO_RUN else 0
