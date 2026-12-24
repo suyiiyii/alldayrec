@@ -25,7 +25,9 @@ const router = useRouter();
 // inside the app a page under a tab (进度, a device, the calendar...) has no way back: the app hides this header's
 // navigation and has no back key on iOS, so such a page gets a 返回 row (CSS shows it in the app only)
 const under = computed(() => TABS.find((x) => x.under.test(route.path)));
-const sub = computed(() => !!under.value && route.path !== under.value.to);
+const sub = computed(
+  () => !!under.value && under.value.to !== "/speakers" && route.path !== under.value.to,
+);
 const back = () => (history.state?.back ? router.back() : router.push(under.value?.to ?? "/"));
 // the online demo (src/demo.ts): one label on every page, next to the name (a phone: above the page), to the docs home
 const DEMO = import.meta.env.MODE === "demo";
@@ -33,7 +35,7 @@ const DEMO = import.meta.env.MODE === "demo";
 
 <template>
   <header :class="{ bare: !inApp }">
-    <div class="bar">
+    <div class="bar" :class="{ people: under?.to === '/speakers' }">
       <h1>
         <RouterLink to="/"
           ><img src="../brand/mark.svg" alt="" width="24" height="24" />AllDayRec</RouterLink
@@ -48,6 +50,7 @@ const DEMO = import.meta.env.MODE === "demo";
           v-for="tab in TABS.slice(0, 3)"
           :key="tab.to"
           :to="tab.to"
+          :replace="tab.to === '/speakers' && tab.under.test(route.path)"
           :class="{ on: tab.under.test(route.path) }"
           ><Icon :name="tab.icon" :size="18" />{{ t(tab.label) }}</RouterLink
         >
@@ -72,6 +75,7 @@ const DEMO = import.meta.env.MODE === "demo";
       v-for="tab in TABS"
       :key="tab.to"
       :to="tab.to"
+      :replace="tab.to === '/speakers' && tab.under.test(route.path)"
       :class="{ on: tab.under.test(route.path) }"
       ><Icon :name="tab.icon" :size="22" />{{ t(tab.label) }}</RouterLink
     >
@@ -120,6 +124,9 @@ header {
   flex-wrap: wrap;
   align-items: center;
   column-gap: var(--space-4);
+}
+.bar.people {
+  max-width: 1160px;
 }
 h1 {
   font-size: var(--fs-lg);

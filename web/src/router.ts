@@ -1,6 +1,8 @@
 import { watch } from "vue";
 import { createRouter, createWebHashHistory, createWebHistory } from "vue-router";
 import { i18n, t } from "./i18n";
+import { inApp } from "./lib/app";
+import { personPage } from "./lib/people";
 import { toast } from "./lib/toast";
 
 export const router = createRouter({
@@ -45,9 +47,14 @@ export const router = createRouter({
     },
     {
       path: "/p/:name",
-      component: () => import("./pages/Person.vue"),
-      props: true,
-      meta: { title: "title.person" },
+      // A cross-tab handoff must reach the app's URL observer first. The receiving
+      // WebView starts a new navigation and normalizes this bookmark just like the browser.
+      beforeEnter: (to, from) => {
+        if (inApp && from.matched.length) return;
+        return personPage(String(to.params.name));
+      },
+      component: () => import("./pages/Speakers.vue"),
+      meta: { title: "title.people" },
     },
     {
       path: "/device/:name",

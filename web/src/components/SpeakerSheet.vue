@@ -4,6 +4,7 @@ import { t } from "../i18n";
 import { get, hhmmss, post, type LabelSuggestions, type NameCheck as Check, type Row } from "../lib/api";
 import { play, player, toggle } from "../lib/audio";
 import { useMutation } from "../lib/mutation";
+import { personLink } from "../lib/people";
 import { anonymous, guesses, speakerLabel } from "../lib/speakers";
 import { toast } from "../lib/toast";
 import { rowAt } from "../lib/track";
@@ -13,7 +14,7 @@ import NameCheck from "./NameCheck.vue";
 
 // One speaker of one closed conversation (conv: its participants and sentences; sug: its label suggestions), one per
 // page (open(label); open("") lists the speakers first): who they may be (one tap renames), a bit of their voice,
-// 这是我, a name box with recent names, 查看主页 for a named speaker. Renaming a label, or merging it into a name the
+// 这是我, a name box with recent names, 查看人物 for a named speaker. Renaming a label, or merging it into a name the
 // conversation has already, can be undone for 10 s (the server keeps what it changed: POST /api/speakers/undo). A
 // modal <dialog>: Escape or a tap on the dim backdrop closes it. reload: the page loads again what shows the speakers.
 // A typed name is checked first (NameCheck: a person it may be already); after a rename, the label's voice in earlier
@@ -237,7 +238,7 @@ defineExpose({ open, close, rename, alias, hear, saving, error, detail });
           <button v-if="anonymous(editing)" :disabled="saving" @click="rename(editing, '我')">
             {{ t("speaker.isMe") }}
           </button>
-          <RouterLink v-if="named(editing)" class="btn" :to="`/p/${encodeURIComponent(editing)}`">
+          <RouterLink v-if="named(editing)" class="btn" :to="personLink(editing)">
             {{ t("conv.profile") }}
           </RouterLink>
         </div>
