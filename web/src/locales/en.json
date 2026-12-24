@@ -547,6 +547,8 @@
     "due": " ({due})",
     "allMine": "All {n}",
     "madeBy": "Written by {model}",
+    "profile": "Profile",
+    "profileHint": "AI summarizes what you’ve learned about this person and links to the original conversations.",
     "profileFoot": "AI profile · from {convs} and {mentions} · {at}",
     "nConvs": "{n} conversation | {n} conversations",
     "nMentions": "{n} mention | {n} mentions",
@@ -554,7 +556,7 @@
     "making": "Writing…",
     "update": "Update profile",
     "makingLong": "Writing… (under a minute)",
-    "make": "Write a profile",
+    "make": "Generate profile",
     "conversations": "Conversations",
     "untitled": "(Untitled)",
     "more": "Show 20 more"
@@ -991,6 +993,7 @@
     "twoPeople": "These sound like two people: split the card on the People page first"
   },
   "evidence": {
+    "suggestions": "Name suggestions ({n})",
     "ask": "Are both voices {name}?",
     "detail": "Compare the two candidate voices. Someone else may have said the name.",
     "listen": "Play sentence",
@@ -1018,6 +1021,8 @@
     "none": "No speech through this date."
   },
   "speakers": {
+    "manage": "Voice options",
+    "similar": "{n} similar group | {n} similar groups",
     "voice": "Voice {n}",
     "quoted": "“{name}”",
     "renamed": "{what} → {to}: {n} conversation updated, rewriting its summary | {what} → {to}: {n} conversations updated, rewriting their summaries",
@@ -1044,8 +1049,7 @@
     "giveName": "Name",
     "collapse": "Hide",
     "list": "Conversations ({n})",
-    "maybe": "Maybe also {name} (voice {like}): {n} conversation | Maybe also {name} (voice {like}): {n} conversations",
-    "calledAs": ", called {names}",
+    "maybe": "{like} · {n} conversation | {like} · {n} conversations",
     "isThem": "It's {name}",
     "loading": "Loading…",
     "stop": "Stop",
