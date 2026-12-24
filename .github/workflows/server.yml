@@ -53,6 +53,13 @@ jobs:
           path: ~/debs
           key: ffmpeg-debs-ubuntu-24.04-v1
       - run: pipx install uv  # into /opt/pipx_bin, on the image's PATH
+      - name: Cache uv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-server-${{ runner.os }}-${{ hashFiles('server/uv.lock') }}
+          restore-keys: |
+            uv-server-${{ runner.os }}-
       # MinIO for test_store_s3.py (STORAGE=s3 on a real S3 protocol). The community edition is archived: no image on
       # Docker Hub any more (so no service container), no downloads at dl.min.io. Homebrew's bottle of its last release,
       # by digest; once that is gone too, switch to versitygw or Garage.
@@ -73,26 +80,50 @@ jobs:
       - name: Start MinIO
         run: |
           echo "372125db73bf2570efdda747b9a89a16b4a2636e06d445381531766718534d8b  $HOME/minio/minio" | sha256sum -c
+          # Use /dev/shm when >= 2 GB free to avoid ext4 fsync stalls across parallel workers
+          MINIO_DIR="$RUNNER_TEMP/minio-data"
+          if [ -d /dev/shm ] && [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then
+            MINIO_DIR="/dev/shm/minio-data"
+          fi
+          mkdir -p "$MINIO_DIR"
           # the bottle's interpreter is Homebrew's (@@HOMEBREW_PREFIX@@/lib/ld.so): run it with the system's
           MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin nohup /lib64/ld-linux-x86-64.so.2 ~/minio/minio \
-            server --address 127.0.0.1:9000 "$RUNNER_TEMP/minio-data" > "$RUNNER_TEMP/minio.log" 2>&1 &
+            server --address 127.0.0.1:9000 "$MINIO_DIR" > "$RUNNER_TEMP/minio.log" 2>&1 &
           for i in $(seq 60); do curl -sf http://127.0.0.1:9000/minio/health/live && exit 0; sleep 1; done
           cat "$RUNNER_TEMP/minio.log"; echo "::error::MinIO did not start"; exit 1
       - run: uv sync --locked  # uv.lock as it is (deploy.sh: uv sync --frozen); without [local] or [storage] extra, as pip installs it
-      - run: uv run --with pytest pytest -q
+      - run: |
+          EXTRA_ARGS=""
+          if [ -d /dev/shm ] && [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then
+            EXTRA_ARGS="--basetemp=/dev/shm/pytest-server"
+            trap 'rm -rf /dev/shm/pytest-server' EXIT
+          fi
+          uv run --locked --with pytest --with pytest-xdist pytest -q -n auto --dist worksteal $EXTRA_ARGS
         env:
           LR_S3_TEST: 1  # test_store_s3.py fails, never skips, without its MinIO
           TEST_S3_ENDPOINT: http://127.0.0.1:9000
           INFER_GRAPH_OPT: extended  # no NCHWc convs: they are many times slower on some Intel runners (infer.py, speaker-eval.yml)
+          OPENBLAS_NUM_THREADS: 1
+          OMP_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
           TEST_S3_ACCESS_KEY: minioadmin
           TEST_S3_SECRET_KEY: minioadmin
       - name: Run OpenDAL storage tests ([storage] extra)
-        run: uv run --locked --extra storage --with pytest pytest -q test_store.py test_store_s3.py test_trim_s3.py test_seal_adopt.py
+        run: |
+          EXTRA_ARGS=""
+          if [ -d /dev/shm ] && [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then
+            EXTRA_ARGS="--basetemp=/dev/shm/pytest-opendal"
+            trap 'rm -rf /dev/shm/pytest-opendal' EXIT
+          fi
+          uv run --locked --extra storage --with pytest --with pytest-xdist pytest -q -n auto --dist worksteal $EXTRA_ARGS test_store.py test_store_s3.py test_trim_s3.py test_seal_adopt.py
         env:
           LR_S3_TEST: 1
           LR_OPENDAL_TEST: 1  # fails, never skips, without the [storage] extra
           TEST_S3_ENDPOINT: http://127.0.0.1:9000
           INFER_GRAPH_OPT: extended
+          OPENBLAS_NUM_THREADS: 1
+          OMP_NUM_THREADS: 1
+          MKL_NUM_THREADS: 1
           TEST_S3_ACCESS_KEY: minioadmin
           TEST_S3_SECRET_KEY: minioadmin
 
