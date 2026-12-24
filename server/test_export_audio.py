@@ -18,7 +18,7 @@ from alldayrec import db
 from alldayrec import routes_audio
 from alldayrec import server
 from alldayrec import tenant
-from test_backlog import SR, flac, tone
+from test_backlog import SR, tone, wav
 
 DEV, OTHER = "LR-T1", "LR-T2"  # made-up recorders: played PLAY_GAIN_DB louder, as the player plays them
 DAY = dt.date.today().isoformat()
@@ -43,7 +43,7 @@ def two(tmp_path, monkeypatch):
     def seed():
         for at, d, x in (("10:58:00", DEV, tone(1, 60)), ("11:00:00", DEV, tone(2, 60)), ("11:01:00", DEV, tone(3, 60)),
                          ("10:59:00", OTHER, tone(9, 60))):
-            assert audio.save(d, ms(at), flac(x), "audio/flac")
+            assert audio.save(d, ms(at), wav(x), "audio/wav")
         with db.tx() as c:
             for cid, dev, start, end in (("c1", DEV, START, END), ("c0", None, START, END),
                                          ("long", DEV, f"{DAY}T00:00:00.000", f"{DAY}T03:00:01.000")):

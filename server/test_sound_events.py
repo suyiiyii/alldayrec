@@ -243,17 +243,18 @@ def big_store(days: int = 30, devices: int = 3):
         k["mean"][rng.random((16, 5)) < 0.2, sound_events.CLASSES[name]["music"][5]] = 0.7
         k["hits"] = (k["mean"] >= sounds.HIT) * (n // 5)
         top = zlib.compress(np.zeros(n * sounds.K, sounds.TOP).tobytes(), 1)
-        shapes[name] = (hop, n, k, top)
+        dbs = [rng.integers(-70, -20, n, np.int8).tobytes() for _ in range(16)]
+        shapes[name] = (hop, n, k, top, dbs)
     rows = []
     for d in range(days):
         t0 = ms_of(first + dt.timedelta(days=d))
         for i in range(288):
             s = t0 + i * 300_000
             for dev in range(devices):
-                for name, (hop, n, k, top) in shapes.items():
+                for name, (hop, n, k, top, dbs) in shapes.items():
                     m = k[(i + dev) % 16].copy()
                     m["minute"] = s // 60000 + np.arange(5)
-                    rows.append((f"rec-{dev}", sound.model_id(name), s, s + 300_000, hop, hop, n, rng.integers(-70, -20, n, np.int8).tobytes(),
+                    rows.append((f"rec-{dev}", sound.model_id(name), s, s + 300_000, hop, hop, n, dbs[(i + dev) % 16],
                                  top, zlib.compress(m.tobytes(), 1), "[]", -11.0, 0))
     with db.tx() as c:
         c.executemany("INSERT INTO sounds (device, model, start_ms, end_ms, hop_ms, window_ms, n, db, top, minutes, gaps, gain_db, at) "

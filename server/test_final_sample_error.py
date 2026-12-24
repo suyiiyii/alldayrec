@@ -22,7 +22,7 @@ from alldayrec import db
 from alldayrec import device_pipeline
 from alldayrec import infer_server
 from alldayrec import threads
-from test_backlog import DEVICE, PIECE_S, SR, flac, heard, rig, save, tone
+from test_backlog import DEVICE, PIECE_S, SR, heard, rig, save, tone, wav
 from test_compute import TOKEN, bound, serve
 
 VOICE = np.array([0.0, 1.0, 0.0, 0.0], np.float32)
@@ -41,7 +41,7 @@ def seed_two_pieces(t0: dt.datetime):
     for i in range(2):
         a, b = 2 * i, 2 * i + 1
         pcm = np.concatenate([silence[:10 * SR], tone(a, 3), silence[:3 * SR], tone(b, 3), silence[19 * SR:]])
-        save(t0 + dt.timedelta(seconds=PIECE_S * i), flac(pcm))
+        save(t0 + dt.timedelta(seconds=PIECE_S * i), wav(pcm))
     db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=2 * PIECE_S)))
 
 

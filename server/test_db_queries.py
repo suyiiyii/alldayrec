@@ -261,3 +261,20 @@ def test_edge_reader(tmp_path, monkeypatch):
     assert got == want, (got, want)
     qs = [q for q in seen if "start_ms > " in q and "ORDER BY start_ms LIMIT 1" in q]
     assert qs and all("pieces_end" in " ".join(r[3] for r in db.conn().execute("EXPLAIN QUERY PLAN " + q)) for q in qs), qs[:2]
+
+
+def test_conn_eviction_skips_active_transaction(tmp_path):
+    """Opening more than _MAX_THREAD_CONNS tenant DBs on one thread never closes a connection with an active tx()."""
+    from alldayrec import tenant
+
+    t0 = db.open_db(tmp_path / "t0" / "live.db")
+    with db.tx() as c0:
+        db.put_kv("phase", "before", c0)
+        for i in range(1, db._MAX_THREAD_CONNS + 4):
+            db.open_db(tmp_path / f"t{i}" / "live.db")
+            db.put_kv("n", i)
+        assert c0.in_transaction and db._local.c.get(t0.db) is c0
+        tenant.enter(t0)
+        assert db.conn() is c0
+        db.put_kv("phase2", "after", c0)
+    assert db.kv("phase") == "before" and db.kv("phase2") == "after"

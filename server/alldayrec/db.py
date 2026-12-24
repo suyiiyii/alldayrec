@@ -295,12 +295,43 @@ def init():
     search_index.ensure_schema(conn())
 
 
+_MAX_THREAD_CONNS = 8  # cap per-thread open SQLite connections (tests open one tmp DB per test)
+
+
+def close_thread():
+    """Close all SQLite connections cached on this thread (for test teardown)."""
+    conns = getattr(_local, "c", None)
+    if conns:
+        for c in list(conns.values()):
+            try:
+                c.close()
+            except sqlite3.Error:
+                pass
+        conns.clear()
+    cache = getattr(_local, "conv_cache", None)
+    if cache:
+        cache.clear()
+
+
 def conn() -> sqlite3.Connection:
     """The current tenant's store, on this thread's connection to it."""
     path = tenant.T().db
     if not hasattr(_local, "c"):
         _local.c = {}
     if (c := _local.c.get(path)) is None:
+        while len(_local.c) >= _MAX_THREAD_CONNS:
+            victim = next(((p, oc) for p, oc in _local.c.items() if not oc.in_transaction), None)
+            if victim is None:
+                break
+            old_path, old_conn = victim
+            del _local.c[old_path]
+            cache = getattr(_local, "conv_cache", None)
+            if cache:
+                cache.pop(id(old_conn), None)
+            try:
+                old_conn.close()
+            except sqlite3.Error:
+                pass
         c = _local.c[path] = sqlite3.connect(path, isolation_level=None, timeout=30)  # autocommit outside tx()
         _functions(c)
         c.execute("PRAGMA journal_mode=WAL")

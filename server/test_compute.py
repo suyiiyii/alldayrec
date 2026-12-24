@@ -31,7 +31,7 @@ from alldayrec import monitor
 from alldayrec import server
 from alldayrec import threads
 from alldayrec import transcript
-from test_backlog import DEVICE, SR, flac, hear, rig, tone
+from test_backlog import DEVICE, SR, hear, rig, tone, wav
 from test_late_audio import span, store  # noqa: F401 (store: a fixture)
 
 TOKEN = "test-token"
@@ -393,7 +393,7 @@ first one alone is S? as with a local model: the diarist's, a lone short sentenc
         for k in range(20):  # 1 s pieces, as an app sends them, the service down
             t = time.perf_counter()
             await anyio.to_thread.run_sync(audio.save, DEVICE, int((t0 + dt.timedelta(seconds=k)).timestamp() * 1000),
-                                           flac(x[k * SR:(k + 1) * SR]), "audio/flac")
+                                           wav(x[k * SR:(k + 1) * SR]), "audio/wav")
             took.append(time.perf_counter() - t)
         db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=20)))
         lag = 0.0
@@ -446,7 +446,7 @@ def test_stop_while_the_service_is_down(tmp_path, monkeypatch):
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 600)
     x = np.concatenate([tone(0, 2), np.zeros(3 * SR, np.int16)])
     for k in range(5):
-        audio.save(DEVICE, int((t0 + dt.timedelta(seconds=k)).timestamp() * 1000), flac(x[k * SR:(k + 1) * SR]), "audio/flac")
+        audio.save(DEVICE, int((t0 + dt.timedelta(seconds=k)).timestamp() * 1000), wav(x[k * SR:(k + 1) * SR]), "audio/wav")
     db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=5)))
     s = span(0, 20)
 

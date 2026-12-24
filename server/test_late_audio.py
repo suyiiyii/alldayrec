@@ -9,7 +9,7 @@ import pytest
 
 from alldayrec import audio, core, db, late, late_backfill, late_merge, late_store, monitor, routes_api, routes_speakers, routes_upload, tenant
 from alldayrec.tenant import T
-from test_backlog import EnergyVad, flac, heard, tone
+from test_backlog import EnergyVad, heard, tone, wav
 
 BASE = dt.datetime(2026, 10, 20, 10)
 D = "test-recorder"
@@ -106,7 +106,7 @@ def test_upload_note_uses_save_snapshot_when_reader_advances_during_await(store,
     class Upload:
         headers = {"content-type": "audio/wav"}
         async def stream(self):
-            yield flac(np.zeros(audio.SR, np.int16))
+            yield wav(np.zeros(audio.SR, np.int16))
     anyio.run(routes_upload.chunk, Upload(), D, ms(0))
     assert late_store.is_late(D, ms(0)), "the reader advanced before the route resumed"
     assert T().events[-1]["kind"] == "info"
@@ -376,7 +376,7 @@ def test_processor_uses_exact_audio_and_logs_late_pass(store, monkeypatch):
     monkeypatch.setitem(core.state, "embed", lambda x: E1)
     np.savez(store / "owner-redimnet2.npz", owner=E2)
     x = np.concatenate([tone(1, 5), np.zeros(2*audio.SR, np.int16), tone(2, 5)])
-    audio.save(D, ms(0), flac(x), "audio/flac")
+    audio.save(D, ms(0), wav(x), "audio/wav")
     s = span(0, 12)
     async def engine(x, speech, **kw):
         assert kw["kind"] == "late"
@@ -398,7 +398,7 @@ def test_backfill_hand_built_history_dry_run_and_idempotence(store, monkeypatch)
     day = dt.date.today()
     base = round(dt.datetime.combine(day, dt.time(10)).timestamp()*1000)
     for offset, received in [(0, 100), (20, 200), (40, 100), (60, None)]:
-        audio.save(D, base+offset*1000, flac(tone(1, 10)), "audio/flac")
+        audio.save(D, base+offset*1000, wav(tone(1, 10)), "audio/wav")
         db.conn().execute("UPDATE pieces SET received_ms=? WHERE start_ms=?", (received, base+offset*1000))
     p = {"layer": "final", "device": D, "from": core.iso(dt.datetime.fromtimestamp(base/1000)),
          "to": core.iso(dt.datetime.fromtimestamp(base/1000)+dt.timedelta(seconds=60)),

@@ -20,7 +20,7 @@ from alldayrec import device_pipeline
 from alldayrec import qwen_stream
 from alldayrec import ws
 from alldayrec.tenant import T
-from test_backlog import DEVICE, SR, flac, hear, heard, rig, save, st, tone
+from test_backlog import DEVICE, SR, hear, heard, rig, save, st, tone, wav
 
 
 class FakeSession:
@@ -81,7 +81,7 @@ def test_stream_drafts(tmp_path, monkeypatch):
     monkeypatch.setattr(ws, "broadcast", broadcast)
     n = 4  # tones 7..10, 2 s each with 3 s of quiet after, in 1 s pieces as an app in front sends them
     now = np.concatenate([np.concatenate([tone(7 + j, 2), np.zeros(3 * SR, np.int16)]) for j in range(n)])
-    pieces = [flac(now[k * SR:(k + 1) * SR]) for k in range(len(now) // SR)]
+    pieces = [wav(now[k * SR:(k + 1) * SR]) for k in range(len(now) // SR)]
     live0 = dt.datetime.fromtimestamp(round(time.time()) + 2)
 
     async def run():
@@ -131,8 +131,8 @@ def test_stream_idle(tmp_path, monkeypatch):
     quiet = lambda s: np.zeros(int(s * SR), np.int16)
     front = np.concatenate([tone(7, 2), quiet(1), tone(8, 2), quiet(1)])
     live0 = dt.datetime.fromtimestamp(round(time.time()) + 2)
-    pieces = [(k, k + 1, flac(front[k * SR:(k + 1) * SR])) for k in range(6)]  # (audio start, arrival, body) in s from live0
-    pieces += [(6 + 8 * j, 14 + 8 * j, flac(np.concatenate([quiet(2), tone(9 + j, 2), quiet(4)]))) for j in range(2)]
+    pieces = [(k, k + 1, wav(front[k * SR:(k + 1) * SR])) for k in range(6)]  # (audio start, arrival, body) in s from live0
+    pieces += [(6 + 8 * j, 14 + 8 * j, wav(np.concatenate([quiet(2), tone(9 + j, 2), quiet(4)]))) for j in range(2)]
 
     async def run():
         async with anyio.create_task_group() as tg:
@@ -184,7 +184,7 @@ def stream_down(tmp_path, monkeypatch, caplog, window):
     monkeypatch.setattr(ws, "broadcast", broadcast)
     n = 4
     now = np.concatenate([np.concatenate([tone(7 + j, 2), np.zeros(3 * SR, np.int16)]) for j in range(n)])
-    return [flac(now[k * SR:(k + 1) * SR]) for k in range(len(now) // SR)], dt.datetime.fromtimestamp(round(time.time()) + 2)
+    return [wav(now[k * SR:(k + 1) * SR]) for k in range(len(now) // SR)], dt.datetime.fromtimestamp(round(time.time()) + 2)
 
 
 async def feed(pieces, live0):

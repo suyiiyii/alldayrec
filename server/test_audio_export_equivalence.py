@@ -5,6 +5,7 @@ The reference helpers below are intentionally self-contained and never call the 
 implementations under test.
 """
 import datetime as dt
+import functools
 import io
 import os
 import struct
@@ -169,13 +170,14 @@ def _ref_before(device: str, start_ms: int) -> bytes | None:
     return _ref_read(p)
 
 
+@functools.lru_cache(maxsize=256)
 def _ref_decode(body: bytes, aac: bool = False, n: int | None = None, prev: bytes | None = None,
                 *, opus_decoder: str | None = None) -> np.ndarray | None:
     if prev is not None:
         body = _ref_primed(prev, body)
     dec_args = ["-c:a", opus_decoder] if opus_decoder else []
     run = lambda args, data: subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", *dec_args, *args, "-f", "s16le", "-ac", "1", "-ar", str(SR), "pipe:1"],
+        ["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", *dec_args, *args, "-f", "s16le", "-ac", "1", "-ar", str(SR), "pipe:1"],
         input=data, capture_output=True,
     )
 
@@ -698,3 +700,61 @@ def test_export_cache_eviction(tmp_path, monkeypatch):
                 f"window {w_idx}: stale piece {(p_start - T0)}ms still in cache at cut_end={(cut_end_ms - T0)}ms"
             )
     assert len(decoded) == len(set(decoded)), f"duplicate cross-window decodes: {decoded}"
+
+
+def test_wav_decode_fast_path_and_fallback():
+    """In-process _wav_decode matches ffmpeg bit-for-bit on 16 kHz mono 16-bit PCM WAV, and falls back to ffmpeg on
+    non-standard sample rate/channels or truncated/malformed WAV."""
+    rng = np.random.default_rng(123)
+    x = rng.integers(-32768, 32768, size=SR + 37, dtype=np.int16)
+    body = audio.wav(x)
+    fast = audio._wav_decode(body)
+    assert fast is not None and np.array_equal(fast, x)
+    assert np.array_equal(audio.decode(body), _ref_decode(body))
+
+    # Truncated header/payload: fast path declines, ffmpeg rejects
+    assert audio._wav_decode(body[:20]) is None and audio.decode(body[:20]) is None
+    assert audio._wav_decode(body[:44]) is None and audio.decode(body[:44]) is None
+    assert audio._wav_decode(body[:-100]) is None
+
+    # Stereo 16 kHz WAV: fast path declines, ffmpeg downmixes to mono identically to reference
+    stereo = io.BytesIO()
+    with wave.open(stereo, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(rng.integers(-10000, 10000, size=SR * 2, dtype=np.int16).tobytes())
+    sb = stereo.getvalue()
+    assert audio._wav_decode(sb) is None
+    assert np.array_equal(audio.decode(sb), _ref_decode(sb))
+
+    # 48 kHz mono WAV: fast path declines, ffmpeg resamples identically to reference
+    hi = io.BytesIO()
+    with wave.open(hi, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(48000)
+        w.writeframes(rng.integers(-10000, 10000, size=48000, dtype=np.int16).tobytes())
+    hb = hi.getvalue()
+    assert audio._wav_decode(hb) is None
+    assert np.array_equal(audio.decode(hb), _ref_decode(hb))
+
+    # Multi-data-chunk WAV: fast path declines so ffmpeg decodes both chunks identically to reference
+    a = rng.integers(-10000, 10000, size=1600, dtype=np.int16)
+    b = rng.integers(-10000, 10000, size=1600, dtype=np.int16)
+    two = bytearray(audio.wav(a)) + b"data" + struct.pack("<I", len(b.tobytes())) + b.tobytes()
+    struct.pack_into("<I", two, 4, len(two) - 8)
+    two_b = bytes(two)
+    assert audio._wav_decode(two_b) is None
+    got_two = audio.decode(two_b)
+    ref_two = _ref_decode(two_b)
+    assert got_two is not None and ref_two is not None and len(got_two) == len(a) + len(b)
+    assert np.array_equal(got_two, ref_two)
+
+    # Trailing non-audio metadata chunk (JUNK): fast path still handles single-data WAV cleanly
+    with_junk = bytearray(audio.wav(a)) + b"JUNK" + struct.pack("<I", 4) + b"\x00\x00\x00\x00"
+    struct.pack_into("<I", with_junk, 4, len(with_junk) - 8)
+    with_junk_b = bytes(with_junk)
+    fast_junk = audio._wav_decode(with_junk_b)
+    assert fast_junk is not None and np.array_equal(fast_junk, a)
+    assert np.array_equal(audio.decode(with_junk_b), _ref_decode(with_junk_b))

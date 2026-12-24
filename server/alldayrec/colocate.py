@@ -69,7 +69,8 @@ def levels(device: str, a: int, b: int) -> np.ndarray:
     """The device's level (-dBFS) each ENV_MS of [a, b) (unix ms), NaN where it has none."""
     out = np.full((b - a) // ENV_MS, np.nan)
     for start, env in db.conn().execute("SELECT start_ms, env FROM pieces WHERE device = ? AND start_ms < ? AND start_ms >= ? "
-                                        "AND env IS NOT NULL ORDER BY start_ms", (device, b, a - 3600_000)):
+                                        "AND start_ms + seconds * 1000 > ? AND env IS NOT NULL ORDER BY start_ms",
+                                        (device, b, a - 3600_000, a - ENV_MS)):
         v = np.frombuffer(env, np.uint8).astype(np.float64) / 2
         v[v > 127] = np.nan  # 255: zeros from the mic
         k = round((start - a) / ENV_MS)
@@ -84,27 +85,42 @@ def correlation(x: str, y: str, a: int, b: int) -> float | None:
     under MIN_FRAMES of the window has both, or one is flat."""
     lag = MAX_LAG_S * 1000 // ENV_MS
     X, Y = levels(x, a, b), levels(y, a - lag * ENV_MS, b + lag * ENV_MS)
+    nx = len(X)
+    min_n = MIN_FRAMES * nx
+    x_ok = ~np.isnan(X)
+    y_ok = ~np.isnan(Y)
     best = None
     for k in range(2 * lag + 1):
-        y_ = Y[k:k + len(X)]
-        m = ~np.isnan(X) & ~np.isnan(y_)
-        if m.sum() < MIN_FRAMES * len(X) or np.ptp(X[m]) == 0 or np.ptp(y_[m]) == 0:
+        m = x_ok & y_ok[k:k + nx]
+        cnt = int(m.sum())
+        if cnt < min_n:
             continue
-        r = float(np.corrcoef(X[m], y_[m])[0, 1])
+        xm, ym = X[m], Y[k:k + nx][m]
+        if np.ptp(xm) == 0 or np.ptp(ym) == 0:
+            continue
+        dx = xm - xm.mean()
+        dy = ym - ym.mean()
+        den = float(np.dot(dx, dx) * np.dot(dy, dy))
+        if den <= 0.0:
+            continue
+        r = float(np.dot(dx, dy) / np.sqrt(den))
         best = r if best is None else max(best, r)
     return best
+
+
+def _quality_from_levels(v: np.ndarray) -> float | None:
+    ok = v[~np.isnan(v)]
+    if not len(ok):
+        return None
+    lo, hi = np.percentile(ok, [10, 90])
+    return float(hi - lo - max(0.0, QUIET_DB - hi) - BAD_DB * (1 - (ok < LOUD_DB).sum() / len(v)))
 
 
 def quality(device: str, a: int, b: int) -> float | None:
     """How well the device hears [a, b), in dB: the loud part of its levels (90th percentile: speech) over its floor
     (10th: the room, its own noise, mains hum), less what that falls short of QUIET_DB, less BAD_DB for all of the
     window missing (no audio, zeros from the mic) or clipped (frames over LOUD_DB). None: no level in it."""
-    v = -levels(device, a, b)
-    ok = v[~np.isnan(v)]
-    if not len(ok):
-        return None
-    lo, hi = np.percentile(ok, [10, 90])
-    return float(hi - lo - max(0.0, QUIET_DB - hi) - BAD_DB * (1 - (ok < LOUD_DB).sum() / len(v)))
+    return _quality_from_levels(-levels(device, a, b))
 
 
 def dead(y: str, x: str, a: int, b: int) -> bool:
@@ -128,8 +144,8 @@ def share(ranges: list, a: int, b: int) -> float:
 def audio(device: str, a: int, b: int) -> list:
     """The device's stored audio in [a, b) (unix ms ranges)."""
     return [[s, round(s + sec * 1000)] for s, sec in db.conn().execute(
-        "SELECT start_ms, seconds FROM pieces WHERE device = ? AND start_ms < ? AND start_ms >= ?", (device, b, a - 3600_000))
-        if s + sec * 1000 > a]
+        "SELECT start_ms, seconds FROM pieces WHERE device = ? AND start_ms < ? AND start_ms >= ? "
+        "AND start_ms + seconds * 1000 > ?", (device, b, a - 3600_000, a))]
 
 
 def audio_in(device: str, a: int, b: int) -> float:
@@ -190,11 +206,12 @@ def lead(x: str, y: str, end: int, windows: int = 1) -> float | None:
     window from where both have begun: one just started is not short of the frames from before it started."""
     w, d = WINDOW_S * 1000, []
     for e in range(end, end - windows * w, -w):
-        has = [~np.isnan(levels(z, e - w, e)) for z in (x, y)]
+        vx, vy = levels(x, e - w, e), levels(y, e - w, e)
+        has = (~np.isnan(vx), ~np.isnan(vy))
         if windows > 1 and any(v.mean() < MIN_FRAMES for v in has):
             return None
-        s = e - w + max(int(np.argmax(v)) for v in has) * ENV_MS
-        if (qx := quality(x, s, e)) is None or (qy := quality(y, s, e)) is None:
+        off = max(int(np.argmax(v)) for v in has)
+        if (qx := _quality_from_levels(-vx[off:])) is None or (qy := _quality_from_levels(-vy[off:])) is None:
             return None
         d.append(qx - qy)
     return min(d)
