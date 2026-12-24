@@ -9,6 +9,7 @@ import { lang, t } from "../i18n";
 import { aiGuide } from "../lib/aiGuide";
 import { get, post, type Status } from "../lib/api";
 import { copyText } from "../lib/clipboard";
+import { isPublicHttpsUrl } from "../lib/publicUrl";
 import { toast } from "../lib/toast";
 
 // Three steps for a new user: the app, the QR, the first caption. A step is ticked when the server can tell: a
@@ -119,36 +120,6 @@ const route = useRoute();
 const aiDetails = ref<HTMLDetailsElement | null>(null);
 const stepScan = ref<HTMLLIElement | null>(null);
 
-function isPublicHttpsUrl(raw: string): boolean {
-  if (!raw) return false;
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    return false;
-  }
-  if (u.protocol !== "https:") return false;
-  const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (
-    !h ||
-    h === "localhost" ||
-    h === "::1" ||
-    /^0\./.test(h) ||
-    h.endsWith(".localhost") ||
-    h.endsWith(".local") ||
-    /^127\./.test(h) ||
-    /^10\./.test(h) ||
-    /^192\.168\./.test(h) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
-    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h) ||
-    /^169\.254\./.test(h) ||
-    (h.includes(":") && /^(fe80:|fc|fd)/i.test(h))
-  ) {
-    return false;
-  }
-  return true;
-}
-
 // Before /api/addresses returns, fall back to saved connect.address or page origin so public-HTTPS state doesn't flash.
 const effectiveAddress = computed(
   () => address.value || (!pick.value ? valid(load("connect.address")) || here : ""),
@@ -209,12 +180,10 @@ function selectPlatform(p: CloudPlatform) {
   platform.value = p;
   linkLabelDirty.value = false;
   linkLabel.value = t(`connect.platforms.${p}.defaultLabel`);
-  freshLink.value = null;
 }
 function scrollToAddressPicker() {
   stepScan.value?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
-const activeGuidePlatform = computed(() => freshLink.value?.platform ?? platform.value);
 const platformPrompts = (p: CloudPlatform) => [
   t(`connect.platforms.${p}.prompt1`),
   t(`connect.platforms.${p}.prompt2`),
@@ -551,6 +520,7 @@ async function copy(c: (typeof CLIENTS)[number]) {
             class="mode-tab"
             :class="{ on: aiTab === 'cloud' }"
             role="tab"
+            aria-controls="panel-cloud"
             :aria-selected="aiTab === 'cloud'"
             @click="aiTab = 'cloud'"
           >
@@ -565,6 +535,7 @@ async function copy(c: (typeof CLIENTS)[number]) {
             class="mode-tab"
             :class="{ on: aiTab === 'local' }"
             role="tab"
+            aria-controls="panel-local"
             :aria-selected="aiTab === 'local'"
             @click="aiTab = 'local'"
           >
@@ -646,6 +617,9 @@ async function copy(c: (typeof CLIENTS)[number]) {
                   <Icon name="check" :size="16" />{{
                     t("connect.linkFreshTitle", { label: freshLink.label })
                   }}
+                  <span class="scope-pill">{{
+                    t(`connect.platforms.${freshLink.platform}.chip`)
+                  }}</span>
                 </span>
                 <span class="muted fresh-once">{{ t("connect.linkOnce") }}</span>
               </div>
@@ -660,51 +634,17 @@ async function copy(c: (typeof CLIENTS)[number]) {
                 </button>
               </div>
             </div>
-            <div class="guide-card">
-              <div class="guide-card-head">
-                <span class="guide-card-title">{{
-                  t("connect.guideAfter", {
-                    name: t(`connect.platforms.${activeGuidePlatform}.chip`),
-                  })
-                }}</span>
-                <span class="info-tag">{{
-                  t(`connect.platforms.${activeGuidePlatform}.tag`)
-                }}</span>
-              </div>
-              <ol class="step-list">
-                <li>
-                  <span class="step-badge">1</span
-                  ><span>{{ t(`connect.platforms.${activeGuidePlatform}.step1`) }}</span>
-                </li>
-                <li>
-                  <span class="step-badge">2</span
-                  ><span>{{ t(`connect.platforms.${activeGuidePlatform}.step2`) }}</span>
-                </li>
-                <li>
-                  <span class="step-badge">3</span
-                  ><span>{{ t(`connect.platforms.${activeGuidePlatform}.step3`) }}</span>
-                </li>
-              </ol>
-              <div class="prompt-try">
-                <span>{{ t("connect.tryPrompt") }}</span>
-                <button
-                  v-for="pr in platformPrompts(activeGuidePlatform)"
-                  :key="pr"
-                  type="button"
-                  class="prompt-chip"
-                  @click="copyPrompt(pr)"
-                >
-                  {{ pr }}
-                </button>
-              </div>
-              <p class="guide-note">{{ t(`connect.platforms.${activeGuidePlatform}.note`) }}</p>
-            </div>
           </div>
 
-          <div v-else class="guide-card">
+          <div class="guide-card">
             <div class="guide-card-head">
               <span class="guide-card-title">{{
-                t("connect.guideBefore", { name: t(`connect.platforms.${platform}.chip`) })
+                t(
+                  freshLink && freshLink.platform === platform
+                    ? "connect.guideAfter"
+                    : "connect.guideBefore",
+                  { name: t(`connect.platforms.${platform}.chip`) },
+                )
               }}</span>
               <span class="info-tag">{{ t(`connect.platforms.${platform}.tag`) }}</span>
             </div>
@@ -1150,7 +1090,7 @@ main {
   margin-bottom: var(--space-3);
 }
 .fresh-link {
-  margin-bottom: var(--space-3);
+  margin-bottom: 0;
 }
 .fresh-top {
   display: flex;
@@ -1163,6 +1103,7 @@ main {
 .fresh-title {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   font-size: var(--fs-sm);
   font-weight: 600;
@@ -1199,9 +1140,6 @@ main {
   border-radius: var(--radius-sm);
   padding: 12px;
   margin-bottom: var(--space-3);
-}
-.fresh-box .guide-card {
-  margin-bottom: 0;
 }
 .guide-card-head {
   display: flex;
