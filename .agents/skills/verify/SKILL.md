@@ -37,8 +37,11 @@ Cross-cutting paths:
 ```bash
 git diff origin/main... -- . |
   grep '^+' |
-  grep -nEi '([0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|sk-[A-Za-z0-9]{10,}|(api[_-]?key|token|secret|password)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9_-]{8,}|/(Users|home)/[A-Za-z0-9._-]+|(udid|imei|serial)["'"'"']?[[:space:]]*[:=]'
+  grep -nEi '([0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|sk-[A-Za-z0-9]{10,}|(api[_-]?key|token|secret|password)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9_-]{8,}|/(Users|home)/[A-Za-z0-9._-]+|(udid|imei|serial)["'"'"']?[[:space:]]*[:=]' |
+  grep -vE '127\.0\.0\.1|::1'  # loopback addresses are fine
 ```
+
+No output means zero hits.
 
 Also review any untracked files by hand (they are not in `git diff`). Zero hits are required before pushing. Never add private hosts or IPs, personal names or emails, real device UDIDs or serials, tokens or keys, or internal deployment paths. If a hit is an intentional fictional fixture, say why in the PR.
 
