@@ -18,7 +18,7 @@ The server serves the web pages (`web/` builds into `server/alldayrec/static/dis
 | `/c/<id>` | 对话 (Conversation) | One conversation's summary and transcript; tap a line to play from there |
 | `/calendar` | 日历 (Calendar) | How many conversations each day has |
 | `/speakers` | 人物 (People) | Recognized speakers |
-| `/p/<name>` | 人物 (Person) | One person's conversations, points and to-dos |
+| `/p/<name>` | 人物 (Person) | One person's profile, conversations, points and to-dos |
 | `/me` | 我的 (Me) | Every device that has recorded, with its battery (a Feishu recorder bean also shows its charging case's), free card space and lag (those whose last recording is over 7 days old fold under 「更早的设备」 (Earlier devices)), the sentences under 「收藏」 (Starred) and 「我上报的问题」 (Reported problems) (each opens its conversation's transcript, or the live page at its time while the conversation goes on), links to the to-dos and the pages below, and the page language |
 | `/progress` | 处理进度 (Progress) | How far along transcription and summaries are, AI calls and the system log |
 | `/device/<name>` | 设备日志 (Device log) | One device's events and status history |
@@ -27,11 +27,17 @@ The server serves the web pages (`web/` builds into `server/alldayrec/static/dis
 | `/import` | 导入录音 (Import recordings) | Uploads the audio files you pick onto the timeline and lists past imports. See [How to import recordings you already have](../how-to/import-recordings.md) |
 | `/terms` | 热词和术语 (Terms) | Add, change and remove terms; the names added for you are listed below them. See [How to add terms](../how-to/add-terms.md) |
 
+### People and profiles
+
+On **People**, select **Profile** next to a named speaker other than **Me**. The profile appears below the person's details. Choose **Generate profile** the first time or **Update profile** to refresh it. Select a date next to an entry to see the source. Opening the list or the person’s page does not generate a profile.
+
+Expand **Voice options** to play clips, name or rename a speaker, or view their conversations. The button shows how many similar voice groups are available. Expand each group to listen before deciding whether to merge it.
+
 ### Speaker evidence
 
 Set `PERSON_EVIDENCE_TENANTS` to a comma-separated list of tenant IDs on the server. Leave it empty to disable both features.
 
-- **People** shows one pair of voices from different days at a time. Someone else may have said the **Name clue**, so check the two **Candidate** lines. Play each line, expand **Context** or open the **Transcript**. Choose **Same person**, check the line count and tap **Confirm rename**. All lines carrying those two labels in their respective conversations at submission will be assigned to that name. The system will try to learn the voiceprint. You can undo the change from the notification. **Later** skips the pair for this visit. **Dismiss pair** remembers your decision.
+- On **People**, expand **Name suggestions** to review one pair of voices from different days at a time. Someone else may have said the **Name clue**, so check the two **Candidate** lines. Play each line, expand **Context** or open the **Transcript**. Choose **Same person**, check the line count and tap **Confirm rename**. All lines carrying those two labels in their respective conversations at submission will be assigned to that name. The system will try to learn the voiceprint. You can undo the change from the notification. **Later** skips the pair for this visit. **Dismiss pair** remembers your decision.
 - Open a named person's **Recent speech** and pick a date to see up to five conversations through that date. Each entry shows the last line attributed to the speaker, excluding marked music and media. Play the line or expand **Context**. The **Transcript** remains available even when individual clips are unavailable. Labels may be wrong. Hearing a voice does not establish that you met in person.
 
 ### Web recording (`/record`)

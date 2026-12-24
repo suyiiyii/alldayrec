@@ -16,6 +16,9 @@ const p = ref<Person | null>(null),
   shown = ref(20),
   allMine = ref(false);
 
+const making = ref(false),
+  profileError = ref(""),
+  profileTitle = ref("");
 const beforeDay = ref("");
 const recent = ref<Person["speech"]>();
 watch(beforeDay, async (day, _, cleanup) => {
@@ -49,6 +52,8 @@ watch(
       active = false;
     });
     beforeDay.value = "";
+    making.value = false;
+    profileError.value = "";
     recent.value = undefined;
     p.value = null;
     missing.value = false;
@@ -67,20 +72,20 @@ watch(
 const day = (iso: string) => iso.slice(0, 10);
 
 // the profile: made on a click, then kept up to date as conversations with them close
-const making = ref(false),
-  profileError = ref(""),
-  profileTitle = ref("");
 async function makeProfile() {
+  const person = p.value;
+  if (!person || making.value) return;
   making.value = true;
   profileError.value = "";
   try {
-    p.value!.profile = await post<Profile>(`/api/person/${encodeURIComponent(props.name)}/profile`);
-    p.value!.profile_newer = 0;
+    person.profile = await post<Profile>(`/api/person/${encodeURIComponent(person.name)}/profile`);
+    person.profile_newer = 0;
   } catch (e) {
+    if (p.value !== person) return;
     profileError.value = (e as Error).message;
     profileTitle.value = errorTitle(e);
   } finally {
-    making.value = false;
+    if (p.value === person) making.value = false;
   }
 }
 // title: person.section.<k>, with {name}
@@ -183,48 +188,10 @@ function anchor(e: MouseEvent, id: string) {
         </div>
       </section>
 
-      <section v-if="p.speech?.length" class="card">
-        <h2>{{ t("evidence.recent") }}</h2>
-        <p class="muted">{{ t("evidence.direct") }}</p>
-        <label>{{ t("evidence.until") }} <input v-model="beforeDay" type="date" /></label>
-        <button v-if="beforeDay" class="btn-ghost" @click="beforeDay = ''">
-          {{ t("evidence.reset") }}
-        </button>
-        <SpeechExcerpt v-for="row in recent" :key="row.conv + row.at" :entry="row" :name="p.name" />
-        <p v-if="!recent" class="muted">{{ t("speakers.loading") }}</p>
-        <p v-if="recent && !recent.length" class="muted">{{ t("evidence.none") }}</p>
-      </section>
-      <section v-if="p.mine.length" id="mine" class="card">
-        <h2>{{ t("person.mineTitle", { name: p.name }) }}</h2>
-        <ul class="items">
-          <li v-for="(x, i) in allMine ? p.mine : p.mine.slice(0, 8)" :key="i">
-            {{ x.text
-            }}<span v-if="x.due" class="muted">{{ t("person.due", { due: x.due }) }}</span>
-            <RouterLink class="from" :to="link(x.conversation, x.at)">{{
-              x.title || t("title.conversation")
-            }}</RouterLink>
-          </li>
-        </ul>
-        <button v-if="p.mine.length > 8 && !allMine" class="btn-ghost" @click="allMine = true">
-          {{ t("person.allMine", { n: p.mine.length }) }}
-        </button>
-      </section>
-      <section v-if="p.theirs.length" id="theirs" class="card">
-        <h2>{{ t("person.theirsTitle", { name: p.name }) }}</h2>
-        <ul class="items">
-          <li v-for="(x, i) in p.theirs" :key="i">
-            {{ x.text
-            }}<span v-if="x.due" class="muted">{{ t("person.due", { due: x.due }) }}</span>
-            <RouterLink class="from" :to="link(x.conversation, x.at)">{{
-              x.title || t("title.conversation")
-            }}</RouterLink>
-          </li>
-        </ul>
-      </section>
-
-      <section class="profile">
+      <section class="card profile">
+        <h2>{{ t("person.profile") }}</h2>
         <template v-if="p.profile">
-          <p v-if="p.profile.who" class="whois">{{ p.profile.who }}</p>
+          <p v-if="p.profile.who">{{ p.profile.who }}</p>
           <template v-for="k in sections" :key="k">
             <template v-if="p.profile[k].length">
               <h3>{{ t(`person.section.${k}`, { name: p.name }) }}</h3>
@@ -267,10 +234,54 @@ function anchor(e: MouseEvent, id: string) {
             </button>
           </div>
         </template>
-        <button v-else :disabled="making" @click="makeProfile">
-          {{ making ? t("person.makingLong") : t("person.make") }}
+        <template v-else>
+          <p class="muted">{{ t("person.profileHint") }}</p>
+          <button class="btn-primary" :disabled="making" @click="makeProfile">
+            {{ making ? t("person.makingLong") : t("person.make") }}
+          </button>
+        </template>
+        <span v-if="profileError" class="bad" role="alert" :title="profileTitle">{{
+          profileError
+        }}</span>
+      </section>
+
+      <section v-if="p.speech?.length" class="card">
+        <h2>{{ t("evidence.recent") }}</h2>
+        <p class="muted">{{ t("evidence.direct") }}</p>
+        <label>{{ t("evidence.until") }} <input v-model="beforeDay" type="date" /></label>
+        <button v-if="beforeDay" class="btn-ghost" @click="beforeDay = ''">
+          {{ t("evidence.reset") }}
         </button>
-        <span class="bad" :title="profileTitle">{{ profileError }}</span>
+        <SpeechExcerpt v-for="row in recent" :key="row.conv + row.at" :entry="row" :name="p.name" />
+        <p v-if="!recent" class="muted">{{ t("speakers.loading") }}</p>
+        <p v-if="recent && !recent.length" class="muted">{{ t("evidence.none") }}</p>
+      </section>
+      <section v-if="p.mine.length" id="mine" class="card">
+        <h2>{{ t("person.mineTitle", { name: p.name }) }}</h2>
+        <ul class="items">
+          <li v-for="(x, i) in allMine ? p.mine : p.mine.slice(0, 8)" :key="i">
+            {{ x.text
+            }}<span v-if="x.due" class="muted">{{ t("person.due", { due: x.due }) }}</span>
+            <RouterLink class="from" :to="link(x.conversation, x.at)">{{
+              x.title || t("title.conversation")
+            }}</RouterLink>
+          </li>
+        </ul>
+        <button v-if="p.mine.length > 8 && !allMine" class="btn-ghost" @click="allMine = true">
+          {{ t("person.allMine", { n: p.mine.length }) }}
+        </button>
+      </section>
+      <section v-if="p.theirs.length" id="theirs" class="card">
+        <h2>{{ t("person.theirsTitle", { name: p.name }) }}</h2>
+        <ul class="items">
+          <li v-for="(x, i) in p.theirs" :key="i">
+            {{ x.text
+            }}<span v-if="x.due" class="muted">{{ t("person.due", { due: x.due }) }}</span>
+            <RouterLink class="from" :to="link(x.conversation, x.at)">{{
+              x.title || t("title.conversation")
+            }}</RouterLink>
+          </li>
+        </ul>
       </section>
 
       <h3>{{ t("person.conversations") }}</h3>
@@ -386,23 +397,23 @@ h3 {
 .more {
   width: 100%;
 }
-.profile {
-  margin-top: 12px;
+.card {
+  overflow-wrap: anywhere;
 }
-.whois {
-  background: var(--surface);
-  box-shadow: var(--shadow);
-  border-radius: var(--radius);
-  padding: 10px 14px;
-  margin: 0;
+.profile p {
+  margin: 0 0 var(--space-2);
 }
 .src {
   font-size: var(--fs-xs);
   margin-left: 6px;
   font-variant-numeric: tabular-nums;
 }
-.foot button {
-  margin-left: 8px;
+.foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+  margin-top: var(--space-3);
 }
 .aliases {
   display: flex;
