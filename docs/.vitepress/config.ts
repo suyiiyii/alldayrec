@@ -100,7 +100,14 @@ export default withMermaid(defineConfig({
   lastUpdated: true,
   // the benchmark keeps its path in the repo (older links point at it), and shows under 说明 on the site
   rewrites: { "asr-benchmark.md": "explanation/asr-benchmark.md" },
-  srcExclude: ["**/README.md", "parts/**", "public/**"], // parts/: pieces other pages include; public/: served as is
+  srcExclude: [
+    "**/README.md",
+    "parts/**",
+    "public/**",
+    "PRODUCT.md",
+    "DESIGN.md",
+    "SECURITY.md",
+  ], // parts/: pieces other pages include; public/: served as is; PRODUCT/DESIGN/SECURITY: repo principles for people and AI, not site pages
   sitemap: { hostname: host + base },
   head: [
     ["meta", { name: "keywords", content: KEYWORDS }],
@@ -130,7 +137,7 @@ export default withMermaid(defineConfig({
     plugins: [
       llmstxt({
         domain: host,
-        ignoreFiles: ["index.md", "en/index.md", "parts/**"],
+        ignoreFiles: ["index.md", "en/index.md", "parts/**", "PRODUCT.md", "DESIGN.md", "SECURITY.md"],
         customTemplateVariables: {
           title: "AllDayRec docs / AllDayRec 文档",
           description:

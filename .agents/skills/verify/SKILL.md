@@ -5,6 +5,8 @@ description: Verification router for AllDayRec. Run before committing, pushing, 
 
 # AllDayRec verification router
 
+Repository rules and principle docs live in `AGENTS.md` (`docs/PRODUCT.md`, `docs/DESIGN.md`, `docs/SECURITY.md`); read them when a change touches product behavior, UI/copy, data modeling or security boundaries.
+
 Use this before every commit, push, or PR update:
 
 1. Inspect the changed files.
