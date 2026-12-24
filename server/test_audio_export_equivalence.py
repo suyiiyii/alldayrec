@@ -738,3 +738,23 @@ def test_wav_decode_fast_path_and_fallback():
     hb = hi.getvalue()
     assert audio._wav_decode(hb) is None
     assert np.array_equal(audio.decode(hb), _ref_decode(hb))
+
+    # Multi-data-chunk WAV: fast path declines so ffmpeg decodes both chunks identically to reference
+    a = rng.integers(-10000, 10000, size=1600, dtype=np.int16)
+    b = rng.integers(-10000, 10000, size=1600, dtype=np.int16)
+    two = bytearray(audio.wav(a)) + b"data" + struct.pack("<I", len(b.tobytes())) + b.tobytes()
+    struct.pack_into("<I", two, 4, len(two) - 8)
+    two_b = bytes(two)
+    assert audio._wav_decode(two_b) is None
+    got_two = audio.decode(two_b)
+    ref_two = _ref_decode(two_b)
+    assert got_two is not None and ref_two is not None and len(got_two) == len(a) + len(b)
+    assert np.array_equal(got_two, ref_two)
+
+    # Trailing non-audio metadata chunk (JUNK): fast path still handles single-data WAV cleanly
+    with_junk = bytearray(audio.wav(a)) + b"JUNK" + struct.pack("<I", 4) + b"\x00\x00\x00\x00"
+    struct.pack_into("<I", with_junk, 4, len(with_junk) - 8)
+    with_junk_b = bytes(with_junk)
+    fast_junk = audio._wav_decode(with_junk_b)
+    assert fast_junk is not None and np.array_equal(fast_junk, a)
+    assert np.array_equal(audio.decode(with_junk_b), _ref_decode(with_junk_b))

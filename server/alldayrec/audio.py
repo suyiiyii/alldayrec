@@ -407,11 +407,12 @@ def _opus_decode(body: bytes, prev: bytes | None = None) -> np.ndarray | None:
 
 
 def _wav_decode(body: bytes) -> np.ndarray | None:
-    """In-process decode for standard 16 kHz mono 16-bit PCM WAV; None to fall back to ffmpeg."""
+    """In-process decode for standard single-data-chunk 16 kHz mono 16-bit PCM WAV; None to fall back to ffmpeg."""
     if len(body) < 44 or body[:4] != b"RIFF" or body[8:12] != b"WAVE":
         return None
+    buf = io.BytesIO(body)
     try:
-        with wave.open(io.BytesIO(body), "rb") as w:
+        with wave.open(buf, "rb") as w:
             if w.getnchannels() != 1 or w.getsampwidth() != 2 or w.getframerate() != SR or w.getcomptype() != "NONE":
                 return None
             nframes = w.getnframes()
@@ -422,6 +423,22 @@ def _wav_decode(body: bytes) -> np.ndarray | None:
         return None
     if len(raw) != nframes * 2:
         return None
+    if buf.tell() < len(body):
+        pos, data_chunks = 12, 0
+        while pos < len(body):
+            if pos + 8 > len(body):
+                return None
+            cid = body[pos:pos + 4]
+            csize = struct.unpack_from("<I", body, pos + 4)[0]
+            if pos + 8 + csize > len(body):
+                return None
+            if cid == b"data":
+                data_chunks += 1
+                if data_chunks > 1:
+                    return None
+            elif cid == b"RIFF":
+                return None
+            pos += 8 + csize + (csize & 1)
     return np.frombuffer(raw, np.int16).copy()
 
 

@@ -320,7 +320,10 @@ def conn() -> sqlite3.Connection:
         _local.c = {}
     if (c := _local.c.get(path)) is None:
         while len(_local.c) >= _MAX_THREAD_CONNS:
-            old_path, old_conn = next(iter(_local.c.items()))
+            victim = next(((p, oc) for p, oc in _local.c.items() if not oc.in_transaction), None)
+            if victim is None:
+                break
+            old_path, old_conn = victim
             del _local.c[old_path]
             cache = getattr(_local, "conv_cache", None)
             if cache:

@@ -420,7 +420,7 @@ def test_stop_drops_a_too_short_conversation(tmp_path, monkeypatch):
     /api/chunks/end, for good, and a restart went on with it)."""
     rig(tmp_path, monkeypatch, hear)
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 900)
-    save(t0, wav(np.concatenate([tone(0, 3), np.zeros(2 * SR, np.int16)])))
+    save(t0, flac(np.concatenate([tone(0, 3), np.zeros(2 * SR, np.int16)])))
     db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=5)))
 
     async def run():
