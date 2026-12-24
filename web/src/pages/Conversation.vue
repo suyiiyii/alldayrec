@@ -74,6 +74,7 @@ import {
 import { useDismiss } from "../lib/dismiss";
 import { useSocket } from "../lib/socket";
 import { useMutation } from "../lib/mutation";
+import { personLink } from "../lib/people";
 import { timeWeights } from "../lib/scrub";
 import { labelText, likeness, speakerColor, speakerLabel } from "../lib/speakers";
 import { loadStars } from "../lib/stars";
@@ -748,7 +749,7 @@ function edit(label: string) {
               <div class="who">
                 <Avatar :name="p.who" />
                 <button v-if="canEdit(p.who)" class="name" @click="edit(p.who)">{{ speakerLabel(p.who) }}</button>
-                <RouterLink v-else-if="named(p.who)" :to="`/p/${encodeURIComponent(p.who)}`">{{ p.who }}</RouterLink>
+                <RouterLink v-else-if="named(p.who)" :to="personLink(p.who)">{{ p.who }}</RouterLink>
                 <span v-else>{{ speakerLabel(p.who) }}</span>
               </div>
               <ul class="points">
