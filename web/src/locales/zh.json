@@ -547,14 +547,16 @@
     "due": "（{due}）",
     "allMine": "全部 {n} 条",
     "madeBy": "由 {model} 生成",
-    "profileFoot": "AI 档案 · 根据 {convs}、{mentions} · {at}",
+    "profile": "人物侧写",
+    "profileHint": "AI 会根据对话整理人物信息，并附上原文出处。",
+    "profileFoot": "AI 侧写 · 根据 {convs}、{mentions} · {at}",
     "nConvs": "{n} 段对话",
     "nMentions": "{n} 处提及",
     "newer": "· 之后又有 {n} 段对话",
     "making": "生成中…",
-    "update": "更新档案",
+    "update": "更新侧写",
     "makingLong": "生成中…（几十秒）",
-    "make": "生成档案",
+    "make": "生成侧写",
     "conversations": "对话",
     "untitled": "（无标题）",
     "more": "再显示 20 段"
@@ -991,6 +993,7 @@
     "twoPeople": "这几段像是两个人，先到「人物」页把这张卡拆开再改"
   },
   "evidence": {
+    "suggestions": "姓名建议（{n}）",
     "ask": "两段声音都是「{name}」吗？",
     "detail": "核对两段「待确认」的发言。姓名线索可能来自别人。",
     "listen": "回听原句",
@@ -1018,6 +1021,8 @@
     "none": "截至这一天没有发言记录。"
   },
   "speakers": {
+    "manage": "试听与管理",
+    "similar": "{n} 组相似声音",
     "voice": "声音 {n}",
     "quoted": "「{name}」",
     "renamed": "{what} → {to}：改了 {n} 段对话，摘要重新生成中",
@@ -1044,8 +1049,7 @@
     "giveName": "起名",
     "collapse": "收起",
     "list": "对话列表（{n}）",
-    "maybe": "可能也是 {name}（声音{like}）：{n} 段对话",
-    "calledAs": "，被叫作{names}",
+    "maybe": "声音{like} · {n} 段对话",
     "isThem": "是 {name}",
     "loading": "加载中…",
     "stop": "停止",

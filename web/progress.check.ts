@@ -1,9 +1,8 @@
 // node --experimental-strip-types progress.check.ts: historical imports have audio progress, live recorders lag.
 import assert from "node:assert/strict";
-import { stripTypeScriptTypes } from "node:module";
 import { createServer } from "vite-plus";
-import { createRenderer, h, markRaw, nextTick } from "vue";
-import { compileScript, parse } from "vue/compiler-sfc";
+import { h, nextTick } from "vue";
+import { compilePage, node, renderer, text, type Node } from "./checkPage.ts";
 import { i18n } from "./src/i18n.ts";
 import type { DeviceStatus } from "./src/lib/api.ts";
 import { importLine, recordingNow, showLiveLag } from "./src/lib/progress.ts";
@@ -71,34 +70,6 @@ assert.equal(
 );
 assert.equal(importLine({ device: "recorder-demo" } as DeviceStatus), "");
 
-// Compile the real page's client render function into a small Vue host renderer: no browser dependency in CI.
-type Node = { tag: string; text: string; children: Node[]; parent?: Node };
-const node = (tag = "", text = ""): Node => markRaw({ tag, text, children: [] });
-const renderer = createRenderer<Node, Node>({
-  createElement: (tag) => node(tag),
-  createText: (text) => node("text", text),
-  createComment: () => node(),
-  setText: (n, text) => {
-    n.text = text;
-  },
-  setElementText: (n, text) => {
-    n.text = text;
-    n.children = [];
-  },
-  patchProp() {},
-  insert(n, parent, anchor) {
-    if (n.parent) n.parent.children.splice(n.parent.children.indexOf(n), 1);
-    n.parent = parent;
-    const index = anchor ? parent.children.indexOf(anchor) : -1;
-    parent.children.splice(index < 0 ? parent.children.length : index, 0, n);
-  },
-  remove(n) {
-    n.parent?.children.splice(n.parent.children.indexOf(n), 1);
-  },
-  parentNode: (n) => n.parent ?? null,
-  nextSibling: (n) => n.parent?.children[n.parent.children.indexOf(n) + 1] ?? null,
-});
-const text = (n: Node): string => n.text + n.children.map(text).join(" ");
 const sections = (n: Node): Node[] => (n.tag === "section" ? [n] : n.children.flatMap(sections));
 const live = {
   ...imported,
@@ -149,9 +120,7 @@ const server = await createServer({
           return 'import { h } from "vue"; export default { props: ["d"], render() { return h("section", this.d.device) } }';
         if (!/\/pages\/(Progress|Import|Me)\.vue$/.test(id))
           return "export default { render: () => null }";
-        const { descriptor } = parse(source, { filename: id });
-        const compiled = compileScript(descriptor, { id: "progress-check", inlineTemplate: true });
-        return { code: stripTypeScriptTypes(compiled.content), map: null };
+        return compilePage(source, id);
       },
     },
   ],
