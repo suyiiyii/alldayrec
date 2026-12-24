@@ -12,7 +12,7 @@ from alldayrec import core
 from alldayrec import db
 from alldayrec import device_pipeline
 from alldayrec.tenant import T
-from test_backlog import DEVICE, SR, flac, hear, rig, save, tone
+from test_backlog import DEVICE, SR, hear, rig, save, tone, wav
 
 N, SLOT = 28, 20  # tones, one 10 s into each 20 s slot, then silence: 607 s
 LIVE_S, CARD_S, CARD_AT = 20, 60, 7  # the live pieces from 0 s, the card's from 7 s: every moment in two pieces
@@ -26,7 +26,7 @@ def day(tmp_path) -> tuple[np.ndarray, dt.datetime]:
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 7200)
     for a, n in [(a, LIVE_S) for a in range(0, len(x) // SR - LIVE_S + 1, LIVE_S)] + \
                 [(a, CARD_S) for a in range(CARD_AT, len(x) // SR - CARD_S + 1, CARD_S)]:
-        save(t0 + dt.timedelta(seconds=a), flac(x[a * SR:(a + n) * SR]))
+        save(t0 + dt.timedelta(seconds=a), wav(x[a * SR:(a + n) * SR]))
     return x, t0
 
 
@@ -86,7 +86,7 @@ def test_playback_keeps_time_across_gaps(tmp_path):
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 7200)
     kept = [0, 10, 40]  # 10 s pieces at 0, 10 and 40 s: 20-40 s and 50-60 s were dropped
     for a in kept:
-        save(t0 + dt.timedelta(seconds=a), flac(x[a * SR:(a + 10) * SR]))
+        save(t0 + dt.timedelta(seconds=a), wav(x[a * SR:(a + 10) * SR]))
     want = np.concatenate([x[a * SR:(a + 10) * SR] if a in kept else np.zeros(10 * SR, np.int16) for a in range(0, 60, 10)])
     at = lambda s: t0 + dt.timedelta(seconds=s)
     for s, n in ((15, 30), (5, 50), (35, 10), (45, 14)):  # across a gap, two gaps, from inside one, past the end

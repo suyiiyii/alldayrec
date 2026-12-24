@@ -25,7 +25,7 @@ from alldayrec import routes_api
 from alldayrec import summaries
 from alldayrec import summary
 from alldayrec.tenant import T
-from test_backlog import DEVICE, SR, flac, hear, rig, save, st, tone
+from test_backlog import DEVICE, SR, hear, rig, save, st, tone, wav
 
 
 def test_ask(tmp_path, monkeypatch):
@@ -50,7 +50,7 @@ def test_ask(tmp_path, monkeypatch):
         return e.value.detail
 
     async def run():
-        save(t0, flac(x))
+        save(t0, wav(x))
         async with anyio.create_task_group() as tg:
             tg.start_soon(device_pipeline.pipeline, DEVICE)
             finals = lambda: db.sentences(core.iso(t0), "~", source=DEVICE)

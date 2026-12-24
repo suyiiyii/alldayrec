@@ -15,7 +15,7 @@ from alldayrec import db
 from alldayrec import device_pipeline
 from alldayrec.conversations import Grouper
 from alldayrec.tenant import T
-from test_backlog import DEVICE, SR, flac, hear, rig, save, tone
+from test_backlog import DEVICE, SR, hear, rig, save, tone, wav
 
 
 def hour_ago(h: int) -> dt.datetime:
@@ -68,7 +68,7 @@ def test_held_piece_lets_the_final_layer_cut(tmp_path, monkeypatch):
     t0 = hour_ago(3) - dt.timedelta(seconds=180)  # pieces 0-2 in one hour's file, 3-5 in the next
     silence = np.zeros(60 * SR, np.int16)
     for i in range(6):
-        save(t0 + dt.timedelta(seconds=60 * i), flac(np.concatenate([silence[:10 * SR], tone(i, 5), silence[15 * SR:]])))
+        save(t0 + dt.timedelta(seconds=60 * i), wav(np.concatenate([silence[:10 * SR], tone(i, 5), silence[15 * SR:]])))
     back = away(t0 + dt.timedelta(seconds=180))
     db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=360)))
     texts = lambda: [r["text"] for r in db.sentences(core.iso(t0), core.iso(t0 + dt.timedelta(seconds=360)), source=DEVICE)]
@@ -101,9 +101,9 @@ def test_covered_piece_gone_is_passed(tmp_path, monkeypatch, whole_s):
     monkeypatch.setattr(audio, "WHOLE_S", whole_s)
     h = hour_ago(5)
     a, b, c = h - dt.timedelta(seconds=60), h, h + dt.timedelta(hours=1)
-    save(a, flac(tone(0, 120)))  # its 2nd minute covers b
-    save(b, flac(tone(1, 20)))
-    save(c, flac(tone(2, 10)))
+    save(a, wav(tone(0, 120)))  # its 2nd minute covers b
+    save(b, wav(tone(1, 20)))
+    save(c, wav(tone(2, 10)))
     away(b)
 
     async def run():
@@ -118,8 +118,8 @@ def test_gone_while_read_is_held(tmp_path, monkeypatch):
     db.open_db(tmp_path / "t.db")
     monkeypatch.setattr(audio, "GONE_RETRY_S", 0.3)
     a, b = hour_ago(5), hour_ago(4)
-    save(a, flac(tone(0, 10)))
-    save(b, flac(tone(1, 10)))
+    save(a, wav(tone(0, 10)))
+    save(b, wav(tone(1, 10)))
     samples, reads, back = audio.samples, [], []
 
     def vanish(p):  # b's file goes just before its first read and is back for its third: held twice meanwhile
@@ -145,8 +145,8 @@ def test_long_file_gone_is_held(tmp_path, monkeypatch):
     monkeypatch.setattr(audio, "GONE_RETRY_S", 0.3)
     monkeypatch.setattr(audio, "WHOLE_S", 5)
     a, b = hour_ago(5), hour_ago(4)
-    save(a, flac(tone(0, 10)))
-    save(b, flac(tone(1, 10)))
+    save(a, wav(tone(0, 10)))
+    save(b, wav(tone(1, 10)))
     back, checks, gone = away(b), [], audio.gone
 
     def checked(p):  # the file is back at the reader's third look at it: held twice meanwhile
@@ -171,8 +171,8 @@ def test_draft_reader_passes_over_a_gone_file(tmp_path, monkeypatch, whole_s):
     monkeypatch.setattr(audio, "GONE_RETRY_S", 100)
     monkeypatch.setattr(audio, "WHOLE_S", whole_s)
     a, b = hour_ago(2), hour_ago(1)
-    save(a, flac(tone(0, 10)))
-    save(b, flac(tone(1, 10)))
+    save(a, wav(tone(0, 10)))
+    save(b, wav(tone(1, 10)))
     away(a)
 
     async def run():

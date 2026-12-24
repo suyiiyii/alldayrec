@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from alldayrec import audio, core, db, device_pipeline, diarist, infer, late, late_merge, nemotron, tenant, transcript
-from test_backlog import DEVICE, SR, flac, rig, save, tone
+from test_backlog import DEVICE, SR, rig, save, tone, wav
 from test_late_audio import A, D, conv, ms, row, span
 
 
@@ -182,9 +182,9 @@ def test_identical_voices_through_storage_close_and_replay(tmp_path, monkeypatch
     monkeypatch.setattr(model, "frames", frames)
     monkeypatch.setitem(core.state, "diarize", model)
     monkeypatch.setenv("DIAR_TENANTS", tenant.T().id if enabled else "another")
-    body = flac(tone(1, 13))
+    body = wav(tone(1, 13))
     if backfill:
-        audio.save(D, ms(0), body, "audio/flac")
+        audio.save(D, ms(0), body, "audio/wav")
         job = span(0, 13)
         anyio.run(late.process, job)
         anyio.run(late.process, job)
@@ -400,7 +400,7 @@ def test_late_tracks_have_provenance_when_attached_to_existing_conversation(tmp_
     monkeypatch.delenv("DIAR_TENANTS", raising=False)
     with db.tx() as t:
         conv(t, A, 0, 20)
-    audio.save(D, ms(25), flac(tone(1, 13)), "audio/flac")
+    audio.save(D, ms(25), wav(tone(1, 13)), "audio/wav")
     job = span(25, 38)
     rows, vectors, bad = anyio.run(late.transcribe, job)
     assert len(rows) == 3 and len(vectors) == 2 and not bad

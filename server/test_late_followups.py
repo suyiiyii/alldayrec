@@ -12,7 +12,7 @@ import pytest
 
 from alldayrec import audio, core, db, infer, late, late_backfill, late_store
 from alldayrec.tenant import T
-from test_backlog import EnergyVad, flac, heard, tone
+from test_backlog import EnergyVad, heard, tone, wav
 from test_import_memory import client
 from test_late_audio import D, ms, span, store  # noqa: F401
 
@@ -58,7 +58,7 @@ def test_one_undecodable_piece_fails_only_itself(store, monkeypatch, caplog):
     monkeypatch.setattr(infer, "StreamVad", EnergyVad)
     monkeypatch.setitem(core.state, "embed", lambda x: np.eye(3, dtype=np.float32)[0])
     for start, idx in [(0, 1), (8, 3), (13, 2)]:
-        audio.save(D, ms(start), flac(np.concatenate([tone(idx, 3), np.zeros(2 * audio.SR, np.int16)])), "audio/flac")
+        audio.save(D, ms(start), wav(np.concatenate([tone(idx, 3), np.zeros(2 * audio.SR, np.int16)])), "audio/wav")
     async def engine(x, speech, **kw):
         return [{**g, "engine": "test"} for g in heard(x)]
     monkeypatch.setattr(late.asr, "engine_segs", engine)
@@ -87,7 +87,7 @@ def test_one_undecodable_piece_fails_only_itself(store, monkeypatch, caplog):
 
 @pytest.mark.parametrize("failure", ["none", "timeout"])
 def test_without_bad_an_undecodable_piece_still_raises(store, monkeypatch, failure):
-    audio.save(D, ms(0), flac(tone(1, 2)), "audio/flac")
+    audio.save(D, ms(0), wav(tone(1, 2)), "audio/wav")
     def fail(p):
         if failure == "timeout":
             raise subprocess.TimeoutExpired("ffmpeg", 1)
@@ -107,15 +107,15 @@ def test_long_aac_window_stops_at_registered_length(store):
     registered = round(p["seconds"] * audio.SR)
     assert len(audio.piece_window(p, registered - audio.SR, 2 * audio.SR)) == audio.SR
     end = ms(0) + round(p["seconds"] * 1000)
-    audio.save(D, end, flac(np.full(audio.SR, 222, np.int16)), "audio/flac")
+    audio.save(D, end, wav(np.full(audio.SR, 222, np.int16)), "audio/wav")
     x = late.read_exact(D, end - 1000, end + 1000)
     assert (x[audio.SR:] == 222).all(), "the next piece's first 32 ms are its own"
 
 
 def test_overlapping_copy_fills_what_a_bad_piece_misses(store, monkeypatch):
     """A [0,10) will not decode, B [5,15) overlaps it and does: only 0-5 s is bad, B's audio fills 5-15 s."""
-    audio.save(D, ms(0), flac(np.full(10 * audio.SR, 111, np.int16)), "audio/flac")
-    audio.save(D, ms(5), flac(np.full(10 * audio.SR, 222, np.int16)), "audio/flac")
+    audio.save(D, ms(0), wav(np.full(10 * audio.SR, 111, np.int16)), "audio/wav")
+    audio.save(D, ms(5), wav(np.full(10 * audio.SR, 222, np.int16)), "audio/wav")
     samples = audio.samples
     monkeypatch.setattr(audio, "samples", lambda p: None if p["start_ms"] == ms(0) else samples(p))
     bad = []

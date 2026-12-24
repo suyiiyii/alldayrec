@@ -86,7 +86,7 @@ def test_clamped_tail_sentence_survives_next_piece_and_audio_cut(tmp_path, micro
     replaces it, /api/audio cut() accepts its >0 duration, and late_merge's lo <= a < b <= hi containment holds."""
     import anyio
     from alldayrec import audio, core, routes_audio
-    from test_backlog import flac, tone
+    from test_backlog import tone, wav
     db.open_db(tmp_path / "t.db")
     dev = "LR-CLAMP"
     base1 = dt.datetime(2026, 12, 15, 10, 0, 0, micros)
@@ -124,7 +124,7 @@ def test_clamped_tail_sentence_survives_next_piece_and_audio_cut(tmp_path, micro
     assert [(r["text"], r["speaker"]) for r in stored] == [("第一句", "S1"), ("块尾句", "S?"), ("下一块首句", "S1")]
 
     # Playable via routes_audio.cut (requires 0 < (b - a).total_seconds() <= 120)
-    audio.save(dev, int(base1.timestamp() * 1000), flac(tone(1, 12)), "audio/flac")
+    audio.save(dev, int(base1.timestamp() * 1000), wav(tone(1, 12)), "audio/wav")
     wav = anyio.run(routes_audio.cut, tail["start"], tail["end"], "wav", dev)
     assert wav[:4] == b"RIFF"
 
@@ -140,7 +140,7 @@ def test_clamped_tail_sentence_survives_pipeline_across_pieces(tmp_path, monkeyp
     import anyio
     import time
     from alldayrec import core, device_pipeline
-    from test_backlog import DEVICE, PIECE_S, flac, heard, rig, save, tone
+    from test_backlog import DEVICE, PIECE_S, heard, rig, save, tone, wav
 
     injected = []
 
@@ -158,8 +158,8 @@ def test_clamped_tail_sentence_survives_pipeline_across_pieces(tmp_path, monkeyp
     # Piece 0 has speech right up to the end (59.5 s) so the last kept span reaches n and unsqueeze clamps past-end times
     p0 = np.concatenate([silence[:10 * SR], tone(0, 3), silence[13 * SR:57 * SR], tone(0, 3)])
     p1 = np.concatenate([silence[:10 * SR], tone(1, 3), silence[13 * SR:]])
-    save(t0, flac(p0))
-    save(t0 + dt.timedelta(seconds=PIECE_S), flac(p1))
+    save(t0, wav(p0))
+    save(t0 + dt.timedelta(seconds=PIECE_S), wav(p1))
     db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=2 * PIECE_S)))
     finals = lambda: db.sentences(core.iso(t0), core.iso(t0 + dt.timedelta(seconds=2 * PIECE_S + 10)), source=DEVICE)
 

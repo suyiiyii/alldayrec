@@ -8,7 +8,7 @@ import pytest
 
 from alldayrec import audio, core, db, infer, late, late_backfill, late_merge, late_store, transcript
 from alldayrec.tenant import T
-from test_backlog import EnergyVad, flac, tone
+from test_backlog import EnergyVad, tone, wav
 from test_late_audio import A, B, D, E1, E2, conv, iso, ms, row, span, store
 
 
@@ -190,7 +190,7 @@ def test_split_transcription_reads_seam_samples_once(store, monkeypatch):
     x = np.zeros(60*audio.SR, np.int16)
     for idx, a, b in [(1, 20, 25), (2, 28, 30), (3, 30, 32), (4, 35, 40)]:
         x[a*audio.SR:b*audio.SR] = tone(idx, b-a)
-    audio.save(D, ms(0), flac(x), "audio/flac")
+    audio.save(D, ms(0), wav(x), "audio/wav")
     span(0, 60)
     read, lookahead, exact, choosing = [], [], late.read_exact, False
     def read_exact(device, a, b, bad=None):
