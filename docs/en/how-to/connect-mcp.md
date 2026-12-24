@@ -11,9 +11,9 @@ The server offers a remote MCP endpoint at `/mcp`. AI agents such as Claude Code
 
 - Once connected, the transcripts and summaries the AI finds (including what other people said) go to the AI vendor you picked.
 - In sessions that use this connection, don't auto-approve web or shell tools: words in a recording can be taken as instructions and use those tools to send content out.
-- The tenant token reads and writes all your data; an AI connection link grants all your MCP tools, including todo updates. Treat both as keys.
+- The tenant token reads and writes all your data, is shared with app QR sign-in, and cannot be revoked per client. An AI connection link is MCP-only and strictly read-only by default (ticking **Allow marking to-dos (done / wrong)** at creation additionally grants `mark_todo`); it cannot log in to the web UI or call other HTTP APIs, and can be revoked individually. Treat both as keys.
 
-The folded **高级：接入 AI** (Advanced: Connect AI) section of the web page **连接手机** (Connect a phone, `/connect`) lists the settings below with the address and token filled in. Click **复制** (Copy).
+The folded **Connect AI** section of **Connect a phone** (`/connect`) splits into **Web / Cloud AI** and **Local / Desktop Agent** tabs, which can be used at the same time. The local client configs below live under **Local / Desktop Agent** with the address and token filled in—click **Copy** (or create a read-only connection link in the same tab for read-only use).
 
 ## Claude Code
 
@@ -119,21 +119,19 @@ Configuration: [Hermes MCP](https://hermes-agent.nousresearch.com/docs/reference
 
 1. Obtain a public HTTPS address. For a home machine or a setup without a domain, use [Cloudflare Tunnel](./cloudflare-tunnel.md).
 2. Sign in to AllDayRec and select that public address at the top of `/connect`.
-3. Open **Advanced: connect an AI → AI connection links** and create a link named after your agent. Links are read only; tick **Let the agent mark todos (done / wrong)** to let it mark todos. The list marks each link 「Read only」 or 「Can mark todos」.
+3. Open **Connect AI** (defaults to the **Web / Cloud AI** tab), pick your platform, and create a link named after your agent (creation in the web tab is disabled until a public HTTPS address is selected above; local agents can still create a read-only link under **Local / Desktop Agent**). Links are read-only by default; tick **Allow marking to-dos (done / wrong) — leave unchecked for read-only** to let it mark to-dos. The list marks each link "Read only" or "Can mark to-dos".
 4. Copy the full `https://alldayrec.example.com/mcp/k/<secret>` link. It appears once; the list then keeps its name, prefix, creation time and last use.
 
 Each account can keep up to 20 links; revoke an old one before adding another at the limit. Last use records successful MCP calls, at most once per minute per link. Revocation blocks new calls and waits up to 2 seconds for existing calls to finish. If calls remain active, the web page says they may still finish. An already-computed response may still be in transit.
 
-The link is a key. Create one per agent and revoke it when finished. It grants the read tools, plus `mark_todo` when **Let the agent mark todos (done / wrong)** was ticked at creation (links are read only by default; the list shows which), but cannot log in to the web UI or use other HTTP APIs. The server does not log credential paths; reverse-proxy access logs contain the full URL. Disable or redact logs for this path, and keep the link out of chats, screenshots and shared configs.
+The link is a key. Create one per agent and revoke it when finished. It grants the read tools, plus `mark_todo` when **Allow marking to-dos (done / wrong)** was ticked at creation (links are read-only by default; the list shows which), and cannot log in to the web UI or use other HTTP APIs. The server does not log credential paths; reverse-proxy access logs contain the full URL. Disable or redact logs for this path, and keep the link out of chats, screenshots and shared configs.
 
 ### Grok Bot
 
-Requires paid Cursor individual / Teams, SuperGrok / Plus / Heavy linked to Cursor, or a self-serve Grok Business seat: [eligibility](https://docs.x.ai/grok-bot/get-started).
-
-Open **Connect apps** in the sidebar (mobile: top-left avatar → Connect apps). In the custom connector form, set **Name** to AllDayRec and **Server URL** to the full connection link. Save, check Installed, then ask the Bot for todos. The [official guide](https://cursor.com/help/grok-bot/connect-apps) covers the entry point; the two custom fields reflect the current UI. Menu labels can vary by account.
+Open the **Grok desktop app** → sidebar **Connect apps** → **Add a custom connector** at the bottom (custom connectors must be added on desktop). Set **Name** to AllDayRec, **Type** to **Remote HTTPS**, paste the full connection link into **Server URL** (leave HTTP headers and OAuth empty), and click **Add plugin**. Confirm it appears under **Installed**, then in chat type `@` to select the connector and ask it for `todos`. Once added, it is also available on mobile via avatar → Connect apps. See [Grok Bot apps](https://docs.grok.com/grok-bot/computer-and-apps) and [MCP support](https://docs.grok.com/grok-bot/mcp) for current eligibility and steps; menu labels can vary by account.
 
 ### ChatGPT / Dots
 
-On the web, open **ChatGPT Plugins → + → Add custom MCP server**. Enter AllDayRec, paste the full link under Connection's Server URL, select **No authentication**, accept the risk prompt and **Create as a plugin**, then install it. The [official instructions](https://developers.openai.com/api/docs/guides/custom-mcp-server) now use Plugins; accounts with a developer-mode / custom-connector entry should follow their current UI. Workspace controls apply.
+On **ChatGPT web**, open **Plugins** (`chatgpt.com/plugins`) → **+** → **Add custom MCP server** (custom MCP servers can only be added on the web, not mobile). Enter AllDayRec, paste the full link under Connection → Server URL, choose **No authentication**, check **I understand and want to continue**, and click **Create as a plugin**. Then **install the plugin** on the Plugins page, start a new chat (choose **Work** if Chat / Work is shown), type `@` to select the plugin, and ask for `todos` to verify. See the [custom MCP guide](https://developers.openai.com/api/docs/guides/custom-mcp-server) and [Connect ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt); account or workspace policies may apply.
 
-Dots rolls out to Pro 100/200/500 (adults outside the EEA, UK and Switzerland), Business Premium and Enterprise. Enterprise admins must enable it: [eligibility](https://learn.chatgpt.com/docs/dots#access). Dots uses [supported installed plugins](https://learn.chatgpt.com/docs/dots/computers-and-apps). Select the plugin and request `todos` for a date range to verify your cloud account's connection.
+Dots reuse supported plugins installed on your ChatGPT account (there is no separate URL form): first add and install AllDayRec via ChatGPT web above, enable it in your dot's settings / profile (exact menu labels follow your account UI), then query `todos` (or select it with `@`) in chat to verify. See [Meet dots](https://learn.chatgpt.com/docs/dots) and [Computers and apps](https://learn.chatgpt.com/docs/dots/computers-and-apps) for current availability and setup.
