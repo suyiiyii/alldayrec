@@ -11,7 +11,7 @@ from alldayrec import core
 from alldayrec import db
 from alldayrec import server
 from alldayrec.tenant import T
-from test_backlog import DEVICE, PIECE_S, SR, flac, hear, rig, save, tone
+from test_backlog import DEVICE, PIECE_S, SR, hear, rig, save, tone, wav
 
 
 def test_no_voiceprint_and_restart(tmp_path, monkeypatch):
@@ -29,7 +29,7 @@ def test_no_voiceprint_and_restart(tmp_path, monkeypatch):
     silence = np.zeros(PIECE_S * SR, np.int16)
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 10 * PIECE_S)
     for i in range(3):
-        save(t0 + dt.timedelta(seconds=PIECE_S * i), flac(np.concatenate([silence[:10 * SR], tone(i, 3), silence[13 * SR:]])))
+        save(t0 + dt.timedelta(seconds=PIECE_S * i), wav(np.concatenate([silence[:10 * SR], tone(i, 3), silence[13 * SR:]])))
     finals = lambda: db.sentences(core.iso(t0), core.iso(t0 + dt.timedelta(seconds=3 * PIECE_S)), source=DEVICE)
 
     async def run():

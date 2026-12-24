@@ -16,7 +16,7 @@ from alldayrec import db
 from alldayrec import device_pipeline
 from alldayrec import trim
 from alldayrec.tenant import T
-from test_backlog import DEVICE as MIC, PIECE_S as P, SR, flac, hear, rig, save, tone
+from test_backlog import DEVICE as MIC, PIECE_S as P, SR, hear, rig, save, tone, wav
 from test_trim import DEVICE, PIECE_S, hour, vad
 
 
@@ -126,7 +126,7 @@ def finalize(tmp_path, monkeypatch, before=lambda t0: None, want=("1", "2")):
     silence = np.zeros(P * SR, np.int16)
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 10 * P)
     for k in range(2):
-        save(t0 + dt.timedelta(seconds=P * k), flac(np.concatenate([silence[:10 * SR], tone(k + 1, 3), silence[13 * SR:]])))
+        save(t0 + dt.timedelta(seconds=P * k), wav(np.concatenate([silence[:10 * SR], tone(k + 1, 3), silence[13 * SR:]])))
     before(t0)
     finals = lambda: [r for r in db.sentences(core.iso(t0), "~", source=MIC) if r["id"].startswith("f")]
 

@@ -13,7 +13,7 @@ import pytest
 
 from alldayrec import asr, audio, colocate, core, db, device_pipeline, infer, late, late_store, qwen_stream, ws
 from alldayrec.tenant import T
-from test_backlog import EnergyVad, flac, hear, rig, tone
+from test_backlog import EnergyVad, hear, rig, tone, wav
 from test_stream import FakeSession
 
 X, Y = "LR-TEST-A", "LR-TEST-B"
@@ -32,10 +32,12 @@ def walk(seed: int, n: int) -> np.ndarray:
 def put(device: str, lv: np.ndarray, start_s: float = 0, piece_s: int = 2):
     """Pieces of piece_s carrying levels lv from T0 + start_s."""
     k = piece_s * 1000 // F
+    rows = []
     for i in range(0, len(lv), k):
         env = bytes(np.round(lv[i:i + k] * 2).astype(np.uint8))
-        db.conn().execute("INSERT INTO pieces (device, start_ms, seconds, path, env) VALUES (?, ?, ?, 'x', ?)",
-                          (device, round(T0 + start_s * 1000 + i * F), len(env) * F / 1000, env))
+        rows.append((device, round(T0 + start_s * 1000 + i * F), len(env) * F / 1000, env))
+    with db.tx() as t:
+        t.executemany("INSERT INTO pieces (device, start_ms, seconds, path, env) VALUES (?, ?, ?, 'x', ?)", rows)
 
 
 def squash(lv: np.ndarray, k: float) -> np.ndarray:
@@ -636,7 +638,7 @@ def run_two(tmp_path, monkeypatch, xa, xb, b_upto=N * PIECE_S, b_after=False, ho
         for k in range(start // PIECE_S, upto // PIECE_S):
             short = audio.SR if (holes or {}).get(d) == k else 0
             audio.save(d, round((t0 + dt.timedelta(seconds=k * PIECE_S)).timestamp() * 1000),
-                       flac(x[k * PIECE_S * audio.SR:(k + 1) * PIECE_S * audio.SR - short]), "audio/flac")
+                       wav(x[k * PIECE_S * audio.SR:(k + 1) * PIECE_S * audio.SR - short]), "audio/wav")
         db.put_kv(f"end_at:{d}", core.iso(t0 + dt.timedelta(seconds=upto)))  # the recorder stopped: its last piece is cut
 
     async def until_final(d, upto):
@@ -764,7 +766,7 @@ def test_takeover_hands_back_a_standby_piece_cut_ahead(tmp_path, monkeypatch):
     for d, x, first in ((X, xa, 0), (Y, xb, 27)):
         for k in range(first, N):
             audio.save(d, round((t0 + dt.timedelta(seconds=k * PIECE_S)).timestamp() * 1000),
-                       flac(x[k * PIECE_S * S:(k + 1) * PIECE_S * S]), "audio/flac")
+                       wav(x[k * PIECE_S * S:(k + 1) * PIECE_S * S]), "audio/wav")
     db.put_kv(f"end_at:{X}", core.iso(t0 + dt.timedelta(seconds=N * PIECE_S)))
 
     async def run():
@@ -819,7 +821,7 @@ def test_two_live_draft_once(tmp_path, monkeypatch):
                 await anyio.sleep(live0.timestamp() + k + 1 - time.time())
                 for d in (X, Y):
                     await anyio.to_thread.run_sync(audio.save, d, round((live0 + dt.timedelta(seconds=k)).timestamp() * 1000),
-                                                   flac(xs[d][k * S:(k + 1) * S]), "audio/flac")
+                                                   wav(xs[d][k * S:(k + 1) * S]), "audio/wav")
             await anyio.sleep(3)
             tg.cancel_scope.cancel()
     anyio.run(run)
@@ -853,7 +855,7 @@ def test_drafter_leaves_no_gap(tmp_path, monkeypatch):
                 for d, seed in ((X, 1), (Y, 2)):
                     if j < n or d != gone.get("d"):
                         await anyio.to_thread.run_sync(audio.save, d, round((live0 + dt.timedelta(seconds=k)).timestamp() * 1000),
-                                                       flac(sec(j, seed)[(k % 3) * S:(k % 3 + 1) * S]), "audio/flac")
+                                                       wav(sec(j, seed)[(k % 3) * S:(k % 3 + 1) * S]), "audio/wav")
             await anyio.sleep(3)
             tg.cancel_scope.cancel()
     anyio.run(run)

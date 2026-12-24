@@ -11,7 +11,7 @@ from alldayrec import core
 from alldayrec import db
 from alldayrec import device_pipeline
 from alldayrec.segmenter import Segmenter
-from test_backlog import DEVICE, SR, flac, hear, heard, rig, save, st, tone
+from test_backlog import DEVICE, SR, hear, heard, rig, save, st, tone, wav
 
 N, PIECE_S = 24, 60  # a tone 10 s into each piece
 
@@ -25,7 +25,7 @@ def test_side_by_side_committed_in_order(tmp_path, monkeypatch):
         busy[0] += 1
         busy[1] = max(busy[1], busy[0])
         try:
-            await anyio.sleep(0.4 * (3 - k % 4))  # each later one of four answers first
+            await anyio.sleep(0.1 * (3 - k % 4))  # each later one of four answers first
             if k == 5 and k not in failed:
                 failed.add(k)
                 raise RuntimeError("engine down")
@@ -40,17 +40,17 @@ def test_side_by_side_committed_in_order(tmp_path, monkeypatch):
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 2 * N * PIECE_S)
     silence = np.zeros(PIECE_S * SR, np.int16)
     for i in range(N):
-        save(t0 + dt.timedelta(seconds=PIECE_S * i), flac(np.concatenate([silence[:10 * SR], tone(i, 3), silence[13 * SR:]])))
+        save(t0 + dt.timedelta(seconds=PIECE_S * i), wav(np.concatenate([silence[:10 * SR], tone(i, 3), silence[13 * SR:]])))
     db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=N * PIECE_S)))
     finals = lambda: db.sentences(core.iso(t0), core.iso(t0 + dt.timedelta(seconds=N * PIECE_S)), source=DEVICE)
 
     async def run():
         async with anyio.create_task_group() as tg:
             tg.start_soon(device_pipeline.pipeline, DEVICE)
-            for _ in range(240):
+            for _ in range(1200):
                 if len(finals()) >= N:
                     break
-                await anyio.sleep(0.5)
+                await anyio.sleep(0.1)
             tg.cancel_scope.cancel()
     anyio.run(run)
     assert [r["text"] for r in finals()] == [str(i) for i in range(N)]
@@ -94,16 +94,16 @@ def replay(tmp_path, monkeypatch, t0: dt.datetime, conc: int, asr_s: float, vad_
             k += 1
         at += 2 + gaps.uniform(12, 28)
     for i in range(MIN * 6):
-        save(t0 + dt.timedelta(seconds=10 * i), flac(x[i * 10 * SR:(i + 1) * 10 * SR]))
+        save(t0 + dt.timedelta(seconds=10 * i), wav(x[i * 10 * SR:(i + 1) * 10 * SR]))
     db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=MIN * 60)))
 
     async def run():
         async with anyio.create_task_group() as tg:
             tg.start_soon(device_pipeline.pipeline, DEVICE)
-            for _ in range(1200):
+            for _ in range(6000):
                 if not db.kv(f"end_at:{DEVICE}"):  # all final, the conversation closed
                     break
-                await anyio.sleep(0.5)
+                await anyio.sleep(0.1)
             tg.cancel_scope.cancel()
     anyio.run(run)
     c = db.conn()
@@ -116,8 +116,8 @@ def test_cut_and_labelled_as_one_at_a_time(tmp_path, monkeypatch):
     """Side by side cuts each piece from the audio one piece at a time had fed (plan waits for the feed to rest) and
     labels in its order: the same pieces, sentences, speakers and conversations, whatever the VAD and engine take."""
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 3 * 3600)
-    one = replay(tmp_path / "1", monkeypatch, t0, 1, 0.3, 0)  # the feed ahead, as it mostly is
-    four = replay(tmp_path / "4", monkeypatch, t0, 4, 0, 0.3)  # finalization ahead of the feed
+    one = replay(tmp_path / "1", monkeypatch, t0, 1, 0.05, 0)  # the feed ahead, as it mostly is
+    four = replay(tmp_path / "4", monkeypatch, t0, 4, 0, 0.05)  # finalization ahead of the feed
     pieces, rows, convs, k = one
     assert [r[3] for r in rows] == [str(i) for i in range(k)] and {r[2] for r in rows} == {"我", "S1"}, rows
     assert len(convs) == 2 and len(pieces) > 12, (convs, pieces)
@@ -143,7 +143,7 @@ def test_a_lagging_feed_does_not_move_a_cut(tmp_path, monkeypatch):
         x[s * SR:(s + 2) * SR] = tone(k, 2)
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 3 * 3600)
     for i in range(70):
-        save(t0 + dt.timedelta(seconds=10 * i), flac(x[i * 10 * SR:(i + 1) * 10 * SR]))
+        save(t0 + dt.timedelta(seconds=10 * i), wav(x[i * 10 * SR:(i + 1) * 10 * SR]))
     db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=700)))
 
     async def run():

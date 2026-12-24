@@ -39,7 +39,12 @@ N = BACKLOG_S // PIECE_S
 
 class EnergyVad(infer.StreamVad):
     def detect_chunk(self, x):
-        loud = np.lib.stride_tricks.sliding_window_view(np.abs(x.astype(np.int32)), 400)[::160].mean(1) > 500
+        if len(x) < 400:
+            return []
+        cs = np.empty(len(x) + 1, np.int64)
+        cs[0] = 0
+        np.cumsum(np.abs(x.astype(np.int32)), out=cs[1:])
+        loud = (cs[400::160] - cs[:len(x) - 399:160]) > 500 * 400
         return [self.postprocessor.process_one_frame(float(v)) for v in loud]
 
 
@@ -49,8 +54,13 @@ def tone(idx: int, s: float) -> np.ndarray:
 
 
 def flac(x: np.ndarray) -> bytes:  # lossless: the amplitudes come back exact
-    return subprocess.run(["ffmpeg", "-v", "error", "-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", "pipe:0", "-f", "flac", "pipe:1"],
+    return subprocess.run(["ffmpeg", "-v", "error", "-threads", "1", "-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", "pipe:0",
+                           "-compression_level", "0", "-f", "flac", "pipe:1"],
                           input=x.tobytes(), capture_output=True, check=True).stdout
+
+
+def wav(x: np.ndarray) -> bytes:  # lossless 16 kHz mono PCM WAV: exact amplitudes, no ffmpeg subprocess
+    return audio.wav(x)
 
 
 def heard(x: np.ndarray, partial=None) -> list[dict]:
@@ -96,7 +106,8 @@ def rig(tmp_path, monkeypatch, final_engine):
 
 
 def save(t: dt.datetime, body: bytes):
-    return audio.save(DEVICE, int(t.timestamp() * 1000), body, "audio/flac")
+    ct = "audio/wav" if body[:4] == b"RIFF" else "audio/flac"
+    return audio.save(DEVICE, int(t.timestamp() * 1000), body, ct)
 
 
 def st():
@@ -111,9 +122,9 @@ def test_backlog_does_not_hold_drafts(tmp_path, monkeypatch):
         return heard(x)
     sent, fed = rig(tmp_path, monkeypatch, final_engine)
     silence = np.zeros(PIECE_S * SR, np.int16)
-    backlog = [flac(np.concatenate([silence[:10 * SR], tone(i, 3), silence[13 * SR:]])) for i in range(N)]
+    backlog = [wav(np.concatenate([silence[:10 * SR], tone(i, 3), silence[13 * SR:]])) for i in range(N)]
     now = np.concatenate([np.concatenate([tone(N + j, 2), np.zeros(3 * SR, np.int16)]) for j in range(LIVE_S // 5)])
-    now = [flac(now[k * SR:(k + 1) * SR]) for k in range(LIVE_S)]  # 1 s pieces, as an app in front sends them
+    now = [wav(now[k * SR:(k + 1) * SR]) for k in range(LIVE_S)]  # 1 s pieces, as an app in front sends them
     live0 = dt.datetime.fromtimestamp(round(time.time()) + 2)
     t0 = live0 - dt.timedelta(seconds=PIECE_S + BACKLOG_S)  # the backlog: t0 .. live0 - PIECE_S
 
@@ -174,9 +185,9 @@ def test_hold_keeps_backlog_final(tmp_path, monkeypatch):
     sent, fed = rig(tmp_path, monkeypatch, hear)
     n = 20  # 20 min of backlog
     silence = np.zeros(PIECE_S * SR, np.int16)
-    backlog = [flac(np.concatenate([silence[:10 * SR], tone(i, 3), silence[13 * SR:]])) for i in range(n)]
+    backlog = [wav(np.concatenate([silence[:10 * SR], tone(i, 3), silence[13 * SR:]])) for i in range(n)]
     now = np.concatenate([np.concatenate([tone(n + j, 2), np.zeros(3 * SR, np.int16)]) for j in range(LIVE_S // 5)])
-    now = [flac(now[k * SR:(k + 1) * SR]) for k in range(LIVE_S)]
+    now = [wav(now[k * SR:(k + 1) * SR]) for k in range(LIVE_S)]
     live0 = dt.datetime.fromtimestamp(round(time.time()) + 2)
     t0 = live0 - dt.timedelta(seconds=PIECE_S * (n + 1))
     h = int(live0.timestamp() * 1000)
@@ -234,7 +245,7 @@ def test_hold_expires(tmp_path, monkeypatch):
     arriving after that is kept, not finalized (as before there were holds)."""
     db.open_db(tmp_path / "live.db")
     t = lambda m: dt.datetime(2026, 10, 6, 10, m)
-    piece = flac(tone(0, 3))
+    piece = wav(tone(0, 3))
     save(t(0), piece)
     audio.hold(DEVICE, int(t(5).timestamp() * 1000))
     save(t(5), piece)
@@ -285,7 +296,7 @@ def test_final_goes_on_after_a_gap(tmp_path, monkeypatch):
         assert finals() == want, (finals(), st().done_to)
 
     async def run():
-        save(at(0), flac(np.concatenate([tone(0, 2), np.zeros(3 * SR, np.int16)])))  # 5 s, then stopped
+        save(at(0), wav(np.concatenate([tone(0, 2), np.zeros(3 * SR, np.int16)])))  # 5 s, then stopped
         stop(at(0) + dt.timedelta(seconds=5))
         async with anyio.create_task_group() as tg:
             tg.start_soon(device_pipeline.pipeline, DEVICE)
@@ -295,7 +306,7 @@ def test_final_goes_on_after_a_gap(tmp_path, monkeypatch):
             # recording before, it bridged the pause), a pause after the tone ends the final piece
             x = np.concatenate([np.zeros(5 * SR, np.int16), tone(1, 2), np.zeros(38 * SR, np.int16)])
             for k in range(45):
-                save(at(1) + dt.timedelta(seconds=k), flac(x[k * SR:(k + 1) * SR]))
+                save(at(1) + dt.timedelta(seconds=k), wav(x[k * SR:(k + 1) * SR]))
             await until(["0", "1"])
             stop(at(1) + dt.timedelta(seconds=45))
             for _ in range(20):
@@ -304,7 +315,7 @@ def test_final_goes_on_after_a_gap(tmp_path, monkeypatch):
                 await anyio.sleep(0.5)
             assert st().done_to == at(1) + dt.timedelta(seconds=45), st().done_to
             tg.cancel_scope.cancel()
-        save(at(2), flac(np.concatenate([tone(2, 2), np.zeros(3 * SR, np.int16)])))  # while the server restarts
+        save(at(2), wav(np.concatenate([tone(2, 2), np.zeros(3 * SR, np.int16)])))  # while the server restarts
         stop(at(2) + dt.timedelta(seconds=5))
         async with anyio.create_task_group() as tg:
             tg.start_soon(device_pipeline.pipeline, DEVICE)  # resumes at the end of a recording, the next after a pause
@@ -345,9 +356,9 @@ def test_final_goes_on_after_a_recording_of_odd_length(tmp_path, monkeypatch):
         the VAD knows), the second is quiet at its end; then the recorder stops. Its end comes back 1 sample early
         from at()'s float and the clock's int, 11 from the store's milliseconds."""
         quiet = lambda s: np.zeros(int(s * SR), np.int16)
-        save(at(k), flac(np.concatenate([quiet(0.25), tone(2 * k, 0.75), quiet(1.25), tone(2 * k + 1, 0.25)])))
+        save(at(k), wav(np.concatenate([quiet(0.25), tone(2 * k, 0.75), quiet(1.25), tone(2 * k + 1, 0.25)])))
         await anyio.sleep(3)
-        save(at(k) + dt.timedelta(seconds=2.5), flac(np.concatenate([tone(2 * k + 1, 0.25), quiet(1.25), np.zeros(11, np.int16)])))
+        save(at(k) + dt.timedelta(seconds=2.5), wav(np.concatenate([tone(2 * k + 1, 0.25), quiet(1.25), np.zeros(11, np.int16)])))
         db.put_kv(f"end_at:{DEVICE}", core.iso(at(k) + dt.timedelta(seconds=4 + 11 / SR)))
         await until([str(i) for i in range(2 * k + 2)])
 
@@ -379,7 +390,7 @@ def test_hold_release(tmp_path, monkeypatch):
     db.open_db(tmp_path / "live.db")
     monkeypatch.setattr(ws, "note", lambda *a, **k: None)
     t = dt.datetime(2026, 10, 7, 17, 36)
-    save(t, flac(tone(0, 3)))  # it came just now: the device records
+    save(t, wav(tone(0, 3)))  # it came just now: the device records
     audio.hold(DEVICE, int(t.timestamp() * 1000))
     st = pipeline_state.PipelineState()
     d = monitor.device_status(DEVICE, st)
@@ -398,7 +409,7 @@ def test_status_names_the_standby(tmp_path):
     """The live page's status line names the recorders recording now and which of them stand by (colocate.py): each
     device's status carries recording and the one it stands by for."""
     db.open_db(tmp_path / "live.db")
-    save(dt.datetime.now() - dt.timedelta(seconds=5), flac(tone(0, 3)))
+    save(dt.datetime.now() - dt.timedelta(seconds=5), wav(tone(0, 3)))
     d = monitor.device_status(DEVICE, pipeline_state.PipelineState(standby="LR-P3-0001"))
     assert d["recording"] and d["standby"] == "LR-P3-0001", d
     assert monitor.device_status(DEVICE, pipeline_state.PipelineState())["standby"] is None

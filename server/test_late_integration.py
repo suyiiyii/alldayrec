@@ -8,7 +8,7 @@ import pytest
 from alldayrec import audio, db, late_store, routes_speakers, summaries, tenant
 from test_import_memory import client, wav_file
 from test_late_audio import D, iso, ms, store
-from test_backlog import flac
+from test_backlog import wav
 from test_summary_race import CID, model, run_workers
 
 
@@ -38,7 +38,7 @@ def test_stream_skips_committed_late_samples_on_both_decode_paths(store, monkeyp
     what was handed out."""
     monkeypatch.setattr(audio, "WHOLE_S", 1 if long_file else 300)
     x = np.arange(3 * audio.SR, dtype=np.int16)
-    audio.save(D, ms(0), flac(x), "audio/flac")
+    audio.save(D, ms(0), wav(x), "audio/wav")
     with db.tx() as t:
         db.record_processed(t, D, [[ms(1), ms(2)]], "late")
     spent = {}

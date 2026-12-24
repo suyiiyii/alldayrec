@@ -9,7 +9,7 @@ import pytest
 from fastapi import HTTPException
 
 from alldayrec import audio, db, infer, quality, routes_upload
-from test_backlog import flac
+from test_backlog import wav
 
 SR, DEV, DAY = 16000, "sample-recorder", "2026-11-20"
 
@@ -31,7 +31,7 @@ def store(tmp_path, monkeypatch):
     db.open_db(tmp_path / "live.db", tmp_path / "rec")
     monkeypatch.setenv("QUALITY_SINCE", DAY)
     monkeypatch.setattr(quality, "p808", lambda w: 4.0 if np.abs(w).mean() > 10000 else 2.0)
-    audio.save(DEV, ms("10:00:00"), flac(np.concatenate([square(1000, 30), square(32767, 30)])), "audio/flac")
+    audio.save(DEV, ms("10:00:00"), wav(np.concatenate([square(1000, 30), square(32767, 30)])), "audio/wav")
     with db.tx() as c:
         db.insert_sentences(c, [dict(id=f"s{i}", start=f"{DAY}T{a}.000", end=f"{DAY}T{b}.000", speaker="S1", text="x", source=DEV)
                                 for i, (a, b) in enumerate([("10:00:00", "10:00:20"), ("10:00:30", "10:00:50"), ("11:00:05", "11:00:10")])])
@@ -71,7 +71,7 @@ def test_a_sentence_over_the_hour(tmp_path, monkeypatch):
     db.open_db(tmp_path / "live.db", tmp_path / "rec")
     monkeypatch.setenv("QUALITY_SINCE", f"{DAY}T10:00")
     monkeypatch.setattr(quality, "p808", lambda w: 3.0)
-    audio.save(DEV, ms("10:59:50"), flac(square(1000, 40)), "audio/flac")
+    audio.save(DEV, ms("10:59:50"), wav(square(1000, 40)), "audio/wav")
     with db.tx() as c:
         db.insert_sentences(c, [dict(id="s", start=f"{DAY}T10:59:50.000", end=f"{DAY}T11:00:30.000", speaker="S1", text="x", source=DEV)])
     db.put_kv(f"finalized_to:{DEV}", f"{DAY}T12:00:00.000000")

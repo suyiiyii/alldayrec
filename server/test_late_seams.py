@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from alldayrec import audio, core, db, infer, late, late_merge, late_store
-from test_backlog import EnergyVad, flac, heard, tone
+from test_backlog import EnergyVad, heard, tone, wav
 from test_late_audio import A, D, E1, E2, conv, iso, ms, row, span, store
 
 
@@ -17,7 +17,7 @@ def test_seam_spanning_utterance_stays_whole(store, monkeypatch):
     np.savez(store / "owner-redimnet2.npz", owner=E2)
     x = np.zeros(60 * audio.SR, np.int16)
     x[25 * audio.SR:35 * audio.SR] = tone(1, 10)
-    audio.save(D, ms(0), flac(x), "audio/flac")
+    audio.save(D, ms(0), wav(x), "audio/wav")
     span(0, 60)
     utterances = []
 
@@ -198,7 +198,7 @@ def run_backlog(store, monkeypatch, seconds, tones, search_s):
     x = np.zeros(seconds * audio.SR, np.int16)
     for idx, (a, b) in enumerate(tones, 1):
         x[a * audio.SR:b * audio.SR] = tone(idx, b - a)
-    audio.save(D, ms(0), flac(x), "audio/flac")
+    audio.save(D, ms(0), wav(x), "audio/wav")
     span(0, seconds)
     jobs, utterances = [], []
 
@@ -243,7 +243,7 @@ def test_quiet_windows_after_speech_skip_the_engine(store, monkeypatch):
     x = np.zeros(150 * audio.SR, np.int16)
     x[5 * audio.SR:10 * audio.SR] = tone(1, 5)
     x[100 * audio.SR:105 * audio.SR] = tone(2, 5)
-    audio.save(D, ms(0), flac(x), "audio/flac")
+    audio.save(D, ms(0), wav(x), "audio/wav")
     span(0, 150)
     calls = []
 

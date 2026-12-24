@@ -8,7 +8,7 @@ import pytest
 
 from alldayrec import audio, db, infer, late, late_backfill, late_merge, late_store, summaries
 from alldayrec.tenant import T
-from test_backlog import EnergyVad, flac, tone
+from test_backlog import EnergyVad, tone, wav
 from test_late_audio import A, B, D, E1, conv, iso, ms, row, span, store
 
 
@@ -117,7 +117,7 @@ def history(store, monkeypatch, *, trace_at=True):
     start = dt.datetime.combine(day, dt.time(10))
     base = round(start.timestamp()*1000)
     for offset, receipt in [(0, 100), (20, 200), (40, 100)]:
-        audio.save(D, base+offset*1000, flac(tone(1, 10)), "audio/flac")
+        audio.save(D, base+offset*1000, wav(tone(1, 10)), "audio/wav")
         db.conn().execute("UPDATE pieces SET received_ms=? WHERE device=? AND start_ms=?", (base+receipt*1000, D, base+offset*1000))
     stamp = lambda s: (start + dt.timedelta(seconds=s)).isoformat(timespec="milliseconds")
     trace = {"layer": "final", "device": D, "from": stamp(20), "to": stamp(30)}

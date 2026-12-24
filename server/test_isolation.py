@@ -33,7 +33,7 @@ from alldayrec import sounds
 from alldayrec import summary
 from alldayrec import tenant
 from alldayrec import ws
-from test_backlog import PIECE_S, SR, flac, hear, rig, tone
+from test_backlog import PIECE_S, SR, hear, rig, tone, wav
 
 DEV = "iPhone"  # both tenants have one
 TODAY = dt.date.today().isoformat()
@@ -390,7 +390,7 @@ def test_pipelines_side_by_side(tmp_path, monkeypatch):
         np.savez(t.data / "owner-redimnet2.npz", owner=np.array([1.0, 0, 0, 0]))
         for k, i in enumerate(tones[t]):
             audio.save(DEV, int((t0 + dt.timedelta(seconds=PIECE_S * k)).timestamp() * 1000),
-                       flac(np.concatenate([silence[:10 * SR], tone(i, 3), silence[13 * SR:]])), "audio/flac")
+                       wav(np.concatenate([silence[:10 * SR], tone(i, 3), silence[13 * SR:]])), "audio/wav")
         async with anyio.create_task_group() as tg:
             tg.start_soon(device_pipeline.pipeline, DEV)
             for _ in range(120):
