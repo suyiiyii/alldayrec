@@ -26,6 +26,7 @@ log = logging.getLogger("live")
 
 
 SUMMARY_WORKERS = int(os.environ.get("SUMMARY_WORKERS", "4"))  # 6 drew ~100 429s in a full re-run (09-30); 10 got 429s at once
+TODO_GATE_CONCURRENCY = max(1, int(os.environ.get("TODO_GATE_CONCURRENCY", "2")))  # caps concurrent background todo_gate calls per tenant
 
 
 async def summary_worker():
@@ -176,11 +177,20 @@ async def gate_todos(c: dict, expected_revision=todo_gate._UNSET) -> bool:
     return bool(rows)
 
 
+def _gate_sem() -> anyio.Semaphore:
+    t = T()
+    if t.todo_gate_sem is None:
+        t.todo_gate_sem = anyio.Semaphore(TODO_GATE_CONCURRENCY)
+    return t.todo_gate_sem
+
+
 async def _gate_background(c: dict, revision, run_resolve: bool):
     """Independent background task for todo_gate so it never blocks summary workers.
+    Bounded per tenant by TODO_GATE_CONCURRENCY so simultaneous summary completions do not pile up LLM calls.
     In 'on' mode, runs resolve_todos(c) after Gate finishes so folded items stay out of #347 todo_auto."""
     try:
-        wrote = await gate_todos(c, expected_revision=revision)
+        async with _gate_sem():
+            wrote = await gate_todos(c, expected_revision=revision)
         if wrote and todo_gate.active():
             s = db.summary(c["id"])
             if s and db.resolve_conversation(c["id"]) == c["id"] and db.kv(f"conversation_revision:{c['id']}") == revision:

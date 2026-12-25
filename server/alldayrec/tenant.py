@@ -110,6 +110,7 @@ class Tenant:
     mcp_gate: threading.Condition = field(default_factory=threading.Condition)  # atomic liveness check + execution leases, in workers
     mcp_active: dict = field(default_factory=dict)  # active calls by link id; concurrent readers share the gate
     summaries: tuple = None                         # (send, receive): its conversations waiting for a summary
+    todo_gate_sem: anyio.Semaphore | None = None    # summaries._gate_background: caps concurrent background todo_gate calls
     late_queued: set[str] = field(default_factory=set)  # dirty late summaries already queued/in flight
     late_pace: list = field(default_factory=list)  # late.processor: (audio ms, wall s) of its last 10 spans done (late_store.pending)
     late_claim: tuple | None = None                # late.processor: (span id, time.time()) of the span it took last
