@@ -25,6 +25,8 @@ target_sources(app PRIVATE
 target_sources_ifdef(CONFIG_LR_SDHC_SPI app PRIVATE src/sdhc_spi.c)
 if(CONFIG_LR_NAND)
     target_sources(app PRIVATE src/nand_card.c src/nand_log.c)
+elseif(CONFIG_LR_NOR)
+    target_sources(app PRIVATE src/nor_card.c src/nor_log.c)
 else()
     target_sources(app PRIVATE src/sdcard.c)
 endif()

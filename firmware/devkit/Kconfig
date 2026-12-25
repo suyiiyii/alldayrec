@@ -10,11 +10,11 @@ config OMI_CODEC_OPUS
 
 config OMI_ENABLE_OFFLINE_STORAGE
 	bool "Offline SD Card Storage"
-    select DISK_ACCESS if !LR_NAND
+    select DISK_ACCESS if !LR_NAND && !LR_NOR
     select FILE_SYSTEM
-    select FAT_FILESYSTEM_ELM if !LR_NAND
-    select FS_FATFS_MOUNT_MKFS if !LR_NAND
-    select FS_FATFS_EXFAT if !LR_NAND
+    select FAT_FILESYSTEM_ELM if !LR_NAND && !LR_NOR
+    select FS_FATFS_MOUNT_MKFS if !LR_NAND && !LR_NOR
+    select FS_FATFS_EXFAT if !LR_NAND && !LR_NOR
     help
         "Enable the offline storage support. Requires a SD Card."
 	default n
@@ -30,6 +30,19 @@ config LR_NAND
 config LR_NAND_SPI_HZ
     int "NAND SPI clock (Hz)"
     depends on LR_NAND
+    default 16000000
+
+config LR_NOR
+    bool "A bare SPI NOR flash (GD25Q64ESIG 8 MB / W25Q128JV 16 MB) on SPIM3 in place of the SD card"
+    depends on OMI_ENABLE_OFFLINE_STORAGE && !LR_NAND
+    select SPI
+    help
+        The record stream's files as a 4 KB-sector ring log on the SPI NOR chip (nor_log.c, nor_card.c), at /SD: as on a card.
+        No USB disk (CTRL 0x06 answers -ENOTSUP), no FORMAT.
+
+config LR_NOR_SPI_HZ
+    int "NOR SPI clock (Hz)"
+    depends on LR_NOR
     default 16000000
 
 config OMI_ENABLE_ACCELEROMETER

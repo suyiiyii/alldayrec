@@ -9,6 +9,8 @@
 #   ./lr.sh build n5                  LR-N5: LR-N4 with a bare SPI NAND in place of the SD card (CONFIG_LR_NAND)
 #   ./lr.sh build n5s                 LR-N5-S (R1): LR-N5 with its own balls (overlay/lr_n5s.overlay), a buzzer, DCDC off,
 #                                     its side key (long press record / stop); flashed over SWD only, not by flash or pkg below
+#   ./lr.sh build r2c                 LR-R2C (R2C 1.2): Normal-voltage 3.0 V board, LFRC (no X1), 8 MB SPI NOR (CONFIG_LR_NOR),
+#                                     U5 comparator PDM mic on P0.13/P0.17, D1 LEDs P1.13/P1.15, SW1 P0.31, BZ1 P0.15
 #   ./lr.sh build promicro-nand       LR-PN: a ProMicro with a W25N NAND on the SD module's pins, for tests
 #   ./lr.sh flash [sdmod|expansion|promicro|promicro-p2|promicro-p3|n4|n5|promicro-nand]   a running firmware is sent to the UF2 bootloader by a 1200 bps touch
 #   ./lr.sh pkg [sdmod|promicro|promicro-p2|promicro-p3|n4|n5|promicro-nand]    the build as a DFU package (build/lr-V/lr-V.zip) for lr_dfu.py; lr_release.py
@@ -73,6 +75,26 @@ case $V in
               EXTRA+=(-DCONFIG_LR_NAND=y -DCONFIG_USBD_MSC_CLASS=n -DCONFIG_DISK_ACCESS=n -DCONFIG_FAT_FILESYSTEM_ELM=n
                       -DCONFIG_FS_FATFS_MOUNT_MKFS=n -DCONFIG_FS_FATFS_EXFAT=n -DCONFIG_NRF52_ANOMALY_198_WORKAROUND=y)
             fi ;;
+  r2c)
+            M=LR-R2C HW="LR-R2C nRF52840"
+            OVL="$OVL;$D/overlay/lr_promicro.overlay;$D/overlay/lr_nand.overlay;$D/overlay/lr_r2c.overlay"
+            # R2C 1.2: Normal Voltage mode (VDDH=VDD=3.0V -> REG1 DCDC on, REG0 HV DCDC off), LFRC (no X1 crystal),
+            # 8 MB SPI NOR (GD25Q64ESIG on SPIM3), AIN0 battery divider, BQ21040 /CHG on P0.06, SW1 key on P0.31,
+            # BZ1 buzzer on P0.15 (silent: DUTY_MAX=0 until acoustic test), no IMU/I2C/I2S, no FAT/USB MSC.
+            EXTRA+=(-DCONFIG_LR_NOR=y -DCONFIG_LR_BATTERY_AIN0=y -DCONFIG_NRF_APPROTECT_USE_UICR=y
+                    -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_XTAL=n
+                    -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_500PPM=y -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION=y
+                    -DCONFIG_BOARD_ENABLE_DCDC=y -DCONFIG_BOARD_ENABLE_DCDC_HV=n
+                    -DCONFIG_LR_BUZZER=y -DCONFIG_LR_BUZZER_DUTY_MAX=0
+                    -DCONFIG_LR_SWITCH=y -DCONFIG_LR_SWITCH_KEY=y
+                    -DCONFIG_LR_ONE_LED=y -DCONFIG_LR_POWER_TRACE=y
+                    -DCONFIG_BT_RX_STACK_SIZE=2816 -DCONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=2560
+                    "-DCONFIG_LR_NAME_PREFIX=\"$M\"" "-DCONFIG_BT_DEVICE_NAME=\"$M\"" "-DCONFIG_BT_DIS_MODEL=\"$M\""
+                    "-DCONFIG_BT_DIS_HW_REV_STR=\"$HW\""
+                    -DCONFIG_LSM6DSL=n -DCONFIG_SENSOR=n -DCONFIG_I2C=n -DCONFIG_I2S=n
+                    -DCONFIG_USBD_MSC_CLASS=n -DCONFIG_DISK_ACCESS=n -DCONFIG_FAT_FILESYSTEM_ELM=n
+                    -DCONFIG_FS_FATFS_MOUNT_MKFS=n -DCONFIG_FS_FATFS_EXFAT=n
+                    -DCONFIG_NRF52_ANOMALY_198_WORKAROUND=y) ;;
   *) echo "unknown variant $V" >&2; exit 2 ;;
 esac
 # LR_CARD_ON=1 ./lr.sh build promicro-p3: phone mode with the card's supply left on (A/B of its power), in build/lr-V-cardon

@@ -23,7 +23,9 @@
 #define LR_PIN(prop) NRF_GPIO_PIN_MAP(DT_PROP(DT_GPIO_CTLR(LR_USER, prop), port), DT_GPIO_PIN(LR_USER, prop))
 #define PDM_DIN_PIN LR_PIN(pdm_din_gpios)
 #define PDM_CLK_PIN LR_PIN(pdm_clk_gpios)
+#if DT_NODE_HAS_PROP(LR_USER, pdm_pwr_gpios)
 #define PDM_PWR_PIN LR_PIN(pdm_pwr_gpios)
+#endif
 #if DT_NODE_HAS_PROP(LR_USER, chrg_gpios)  // the charger's status pin (LR-N4's TP4054 CHRG): battery.c, lr_power.c
 #define CHRG_PIN LR_PIN(chrg_gpios)
 #endif
