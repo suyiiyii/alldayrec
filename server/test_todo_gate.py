@@ -2,6 +2,7 @@
 5-dim Gate parsing & fail-open, three-mode tenant switch (off/shadow/on) across all views and #347 todo_auto,
 restore/undo persistence, raw todo preservation, and no history backfill."""
 import datetime as dt
+import re
 
 import anyio
 import pytest
@@ -623,4 +624,202 @@ def test_gate_runs_in_independent_background_task_and_orders_resolve(tmp_path, m
         assert resolve_order[0][2] == ["明天发方案"], "folded todo must be excluded from #347 own candidates"
     else:
         assert resolve_order[0][2] == ["明天发方案", "递水杯"], "shadow keeps #347 candidates unchanged"
+
+
+def test_explicit_reminder_skips_r3_and_gate_but_keeps_r2_dedup(tmp_path, monkeypatch):
+    """Explicit reminders skip R1, R3 (7-day cross-conv repeat), and 5-dim Gate, while R2 same-conv
+    duplicate folding still collapses duplicate extractions at the same (at, owner)."""
+    long_rem = "提醒我下周一开会之前一定要把月度报销单和发票整理交上去"
+    long_add = "加到提醒事项里明天上午把设备固件和日志全部备份一下"
+    long_non_rem = "这是一段用于测试语音识别准确度的跨对话重复标准样句内容"
+    todos1 = [
+        {"owner": "我", "text": "下周一交报销单", "due": "下周一", "quote": long_rem, "at": "2026-11-01T10:01:00.000"},
+        {"owner": "我", "text": "备份固件日志", "due": "明天", "quote": long_add, "at": "2026-11-01T10:02:00.000"},
+        {"owner": "我", "text": "测试识别准确度", "due": None, "quote": long_non_rem, "at": "2026-11-01T10:03:00.000"},
+    ]
+    todos2 = [
+        {"owner": "我", "text": "下周一交报销单", "due": "现在", "quote": long_rem, "at": "2026-11-03T10:01:00.000"},
+        {"owner": "我", "text": "下周一交报销单", "due": "下周一", "quote": long_rem, "at": "2026-11-03T10:01:00.000"},
+        {"owner": "我", "text": "备份固件日志", "due": "马上", "quote": long_add, "at": "2026-11-03T10:02:00.000"},
+        {"owner": "我", "text": "测试识别准确度", "due": None, "quote": long_non_rem, "at": "2026-11-03T10:03:00.000"},
+    ]
+    _setup(
+        tmp_path,
+        mode="on",
+        todos1=todos1,
+        todos2=todos2,
+        lines2=[
+            ("10:01:00", "我", long_rem),
+            ("10:02:00", "我", long_add),
+            ("10:03:00", "我", long_non_rem),
+        ],
+    )
+    tids2 = db.todo_ids(C2, todos2)
+    prior = [(C1, "2026-11-01T10:00:00.000", td["quote"]) for td in todos1]
+    l0 = todo_gate.run_l0_final(C2, "2026-11-03T10:00:00.000", list(zip(tids2, todos2)), prior_quotes=prior)
+    assert l0[tids2[0]] == (True, None), "explicit reminder must bypass both R1 and R3"
+    assert l0[tids2[1]] == (False, "l0_same_conv_dup"), "R2 same-conv dup still folds duplicate extraction"
+    assert l0[tids2[2]] == (True, None), "'加到提醒事项' must bypass R1 and R3"
+    assert l0[tids2[3]] == (False, "l0_cross_conv_repeat"), "non-reminder still folded by R3"
+
+    llm_called = []
+
+    async def should_not_call(*args, **kwargs):
+        llm_called.append(True)
+        return {}, {}
+
+    monkeypatch.setattr(summary, "complete", should_not_call)
+    out = anyio.run(todo_gate.evaluate, db.conversation(C2))
+    assert llm_called == [], "whitelisted explicit reminders + L0 folds must not invoke LLM Gate"
+    assert len(out) == 4
+    gates = db.todo_gates(C2)
+    assert gates[tids2[0]]["decision"] == "keep" and gates[tids2[0]]["audience"] == "explicit_reminder" and gates[tids2[0]]["l0_rule"] is None
+    assert gates[tids2[1]]["decision"] == "fold" and gates[tids2[1]]["l0_rule"] == "l0_same_conv_dup"
+    assert gates[tids2[2]]["decision"] == "keep" and gates[tids2[2]]["audience"] == "explicit_reminder" and gates[tids2[2]]["l0_rule"] is None
+    assert gates[tids2[3]]["decision"] == "fold" and gates[tids2[3]]["l0_rule"] == "l0_cross_conv_repeat"
+
+
+def test_explicit_reminder_vocab_matches_system_prompt():
+    """EXPLICIT_REM and every explicit-reminder phrase list in SYSTEM must stay strictly aligned."""
+    assert "加到提醒事项" in todo_gate.EXPLICIT_REM
+    assert todo_gate.is_explicit_reminder({"quote": "把这个加到提醒事项里", "text": "提交材料"}) is True
+
+    m_horizon = re.search(r"显式提醒一律保留.*?「([^」]+)」", todo_gate.SYSTEM)
+    m_audience = re.search(r'"explicit_reminder"：.*?「([^」]+)」', todo_gate.SYSTEM)
+    assert m_horizon and m_audience, "SYSTEM prompt must list explicit reminder triggers in both horizon and audience"
+
+    horizon_terms = tuple(x.strip() for x in m_horizon.group(1).split("/") if x.strip())
+    audience_terms = tuple(x.strip() for x in m_audience.group(1).split("/") if x.strip())
+    assert horizon_terms == todo_gate.EXPLICIT_REM, f"horizon terms {horizon_terms} != EXPLICIT_REM {todo_gate.EXPLICIT_REM}"
+    assert audience_terms == todo_gate.EXPLICIT_REM, f"audience terms {audience_terms} != EXPLICIT_REM {todo_gate.EXPLICIT_REM}"
+
+
+def test_failed_summary_manual_redo_skips_gate_while_auto_retry_triggers_gate(tmp_path, monkeypatch):
+    """After a failed summary, manual redo (redo=True) must NOT run Gate (kills removing `not c.get('_redo')`);
+    automatic retry after a transient failure still counts as first completion and triggers Gate."""
+    t = db.open_db(tmp_path / "redo-fail.db")
+    t.todo_gate = "on"
+    with db.tx() as c:
+        db.insert_conversation(c, _conv(C1, "2026-11-01T10:00:00.000"))
+        db.insert_sentences(c, _rows(C1, "2026-11-01", [("10:01:00", "我", "明天交周报")]))
+        db.put_summary({"conversation": C1, "status": "failed", "error": "previous timeout"}, c)
+        db.insert_conversation(c, _conv(C2, "2026-11-03T10:00:00.000"))
+        db.insert_sentences(c, _rows(C2, "2026-11-03", [("10:01:00", "我", "后天发报告")]))
+
+    c2_attempts = 0
+    gate_calls: list[str] = []
+
+    async def fake_summarize(c, tags):
+        nonlocal c2_attempts
+        if c["id"] == C1:
+            return {
+                "conversation": C1,
+                "status": "done",
+                "prompt_version": 20,
+                "title": "手动重做成功",
+                "summary": "s1",
+                "todos": [{"owner": "我", "text": "明天交周报", "at": "2026-11-01T10:01:00.000", "quote": "明天交周报"}],
+            }
+        c2_attempts += 1
+        if c2_attempts == 1:
+            raise RuntimeError("transient llm outage")
+        return {
+            "conversation": C2,
+            "status": "done",
+            "prompt_version": 20,
+            "title": "自动重试成功",
+            "summary": "s2",
+            "todos": [{"owner": "我", "text": "后天发报告", "at": "2026-11-03T10:01:00.000", "quote": "后天发报告"}],
+        }
+
+    async def fake_complete(msgs, **kw):
+        assert kw.get("kind") == "todo_gate"
+        return {
+            "results": [
+                {"idx": 1, "horizon": "deferred", "status": "open", "audience": "human", "relation": "me", "specificity": "concrete", "reason": "ok"}
+            ]
+        }, {"model": "gpt-6-luna"}
+
+    orig_evaluate = todo_gate.evaluate
+
+    async def spy_evaluate(c, *args, **kwargs):
+        gate_calls.append(c["id"])
+        return await orig_evaluate(c, *args, **kwargs)
+
+    orig_sleep = anyio.sleep
+
+    async def fast_sleep(delay):
+        await orig_sleep(0 if delay >= 1 else delay)
+
+    async def noop_resolve(c):
+        return None
+
+    monkeypatch.setattr(summaries.split, "due", lambda c: False)
+    monkeypatch.setattr(summaries, "summarize", fake_summarize)
+    monkeypatch.setattr(summary, "complete", fake_complete)
+    monkeypatch.setattr(todo_gate, "evaluate", spy_evaluate)
+    monkeypatch.setattr(summaries, "resolve_todos", noop_resolve)
+    monkeypatch.setattr(anyio, "sleep", fast_sleep)
+
+    async def run():
+        await resummarize(C1)  # failed -> manual redo=True
+        core.queue_summary(db.conversation(C2))  # normal new conversation -> fails once, auto-retries
+        async with anyio.create_task_group() as tg:
+            t.tg = tg
+            tg.start_soon(summaries.summarize_loop, tg)
+            for _ in range(200):
+                if (db.summary(C1) or {}).get("status") == "done" and db.todo_gates(C2):
+                    break
+                await orig_sleep(0.01)
+            tg.cancel_scope.cancel()
+
+    anyio.run(run)
+    assert (db.summary(C1) or {}).get("status") == "done"
+    assert (db.summary(C2) or {}).get("status") == "done"
+    assert c2_attempts == 2, "C2 must fail once and succeed on automatic retry"
+    assert gate_calls == [C2], f"only auto-retried first summary C2 should run Gate, got {gate_calls}"
+    assert db.todo_gates(C1) == {}, "failed -> manual redo must never run Gate"
+    assert len(db.todo_gates(C2)) == 1, "auto-retry first done must persist gate verdict"
+
+
+def test_background_gate_respects_concurrency_semaphore(tmp_path, monkeypatch):
+    """Background Gate tasks per tenant are bounded by TODO_GATE_CONCURRENCY semaphore."""
+    t = _setup(tmp_path, mode="shadow")
+    monkeypatch.setattr(summaries, "TODO_GATE_CONCURRENCY", 2)
+    t.todo_gate_sem = None
+
+    active = 0
+    peak = 0
+    finished = 0
+    two_running = anyio.Event()
+    release = anyio.Event()
+
+    async def fake_eval(c, expected_revision=None):
+        nonlocal active, peak, finished
+        active += 1
+        peak = max(peak, active)
+        if active == 2:
+            two_running.set()
+        await release.wait()
+        active -= 1
+        finished += 1
+        return []
+
+    monkeypatch.setattr(todo_gate, "evaluate", fake_eval)
+
+    async def run():
+        async with anyio.create_task_group() as tg:
+            for i in range(4):
+                tg.start_soon(summaries._gate_background, {"id": f"c{i}"}, None, False)
+            with anyio.fail_after(2):
+                await two_running.wait()
+            # Give any uncapped tasks a chance to enter if the semaphore were missing
+            await anyio.sleep(0.05)
+            assert peak == 2, f"concurrency must be capped at 2, saw {peak}"
+            release.set()
+
+    anyio.run(run)
+    assert peak == 2
+    assert finished == 4
+
 
