@@ -28,6 +28,10 @@ tools are not there. Each its own choice: one keeps everyone's voiceprints, the 
 played aloud, broadcasts (announcements, navigation, prompts, music: broadcast_spans) and live speech (a call on speaker
 is live); the conversation page folds each run with its kind and 改回现场, voiceprints learn no line of either, and the
 transcripts an agent reads (MCP, 问 AI) mark them. Off, all as before.
+"todo_gate" (optional, "off"): "off", "shadow", or "on". "shadow" runs L0-final and the 5-dim todo gate after a new
+conversation's summary finishes and writes verdicts to todo_gate without changing the UI or todo_auto; "on" folds
+gated-out todos on the conversation page (with restore) and excludes them from /todos, person pages, recaps, todo_auto
+and agent queries. Historical conversations are never backfilled.
 """
 import contextvars
 import hmac
@@ -55,6 +59,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR") or (Path.home() / "Library/Applicatio
                                                Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")) / "alldayrec")
 FILE = DATA_DIR / "tenants.json"
 LANGS = ("zh", "en")
+TODO_GATES = ("off", "shadow", "on")
 
 
 @dataclass(eq=False)
@@ -72,6 +77,7 @@ class Tenant:
     place_sensitive: bool = False  # tenants.json's "place_sensitive": sensitive places written too (place.py)
     voice_tools: bool = False  # tenants.json's "voice_tools": agents may read and compare voiceprints (voice_tools.py)
     media_view: bool = False  # tenants.json's "media_view": media, broadcasts and live speech told apart (summary.MEDIA_SYSTEM)
+    todo_gate: str = "off"  # tenants.json's "todo_gate": off | shadow | on (todo_gate.py)
     # its state in memory: what its pages see and what its pipelines run on
     clients: set = field(default_factory=set)       # its WebSockets
     events: list = field(default_factory=list)      # its system log, the last 300
@@ -148,7 +154,7 @@ def load(path: Path = FILE) -> list[Tenant]:
         raise SystemExit(f"{path}: no tenants file (DATA_DIR; see tenant.py)")
     if path.stat().st_mode & 0o077:
         raise SystemExit(f"{path}: others can read it, and it holds every token: chmod 600")
-    expected = 'expected a JSON array of objects with string fields id, token, data, recordings, optional lang (zh or en), sound, seg_emb, persona_v2, place, place_sensitive, voice_tools and media_view (true or false)'
+    expected = 'expected a JSON array of objects with string fields id, token, data, recordings, optional lang (zh or en), sound, seg_emb, persona_v2, place, place_sensitive, voice_tools, media_view (true or false) and todo_gate (off, shadow or on)'
 
     def invalid(reason):
         # Never include configuration values or decoder excerpts: they may contain tokens.
@@ -181,10 +187,13 @@ def load(path: Path = FILE) -> list[Tenant]:
         for key in ("seg_emb", "persona_v2", "place", "place_sensitive", "voice_tools", "media_view"):
             if not isinstance(x.get(key, False), bool):
                 invalid(f"entry {i}: {key} must be true or false")
+        if "todo_gate" in x and (not isinstance(x["todo_gate"], str) or x["todo_gate"] not in TODO_GATES):
+            invalid(f"entry {i}: todo_gate must be one of {', '.join(TODO_GATES)}")
     ts = [Tenant(x["id"], x["token"], x["data"], x["recordings"], x.get("lang") or os.environ.get("UI_LANG") or "zh",
                  sound=x.get("sound", False), seg_emb=x.get("seg_emb", False), persona_v2=x.get("persona_v2", False), place=x.get("place", False),
                  place_sensitive=x.get("place_sensitive", False),
-                 voice_tools=x.get("voice_tools", False), media_view=x.get("media_view", False)) for x in config]
+                 voice_tools=x.get("voice_tools", False), media_view=x.get("media_view", False),
+                 todo_gate=x.get("todo_gate", "off")) for x in config]
     each = [[getattr(t, k) for t in ts] for k in ("id", "token", "data", "recordings")]  # two sharing a store would see each other's
     if not ts or any(len(set(x)) < len(x) for x in each) or (len(ts) > 1 and not all(each[1])):
         raise SystemExit(f"{path}: at least one tenant, ids, tokens and dirs one each, and every tenant a token when there are several")
