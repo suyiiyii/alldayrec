@@ -81,6 +81,8 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("PUT", "/api/todos/{todo_id}/mark", "todo_mark"),
     ("DELETE", "/api/todos/{todo_id}/mark", "todo_unmark"),
     ("POST", "/api/todos/marks", "todo_marks"),
+    ("PUT", "/api/todos/{todo_id}/restore", "todo_restore"),
+    ("DELETE", "/api/todos/{todo_id}/restore", "todo_unrestore"),
     ("POST", "/api/recap/{date}", "recap_redo"),
     ("GET", "/api/tags", "tags"),
     ("GET", "/api/terms", "terms"),
