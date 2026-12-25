@@ -1,3 +1,6 @@
+import { getCurrentScope, onScopeDispose } from "vue";
+import { clearSelection } from "./selection.ts";
+
 // A long press (a finger held LONG_MS within SLOP px) or a right click opens a menu at (x, y): v-on="useLongPress(…)".
 // A press that moves (a scroll: the browser also cancels the pointer) or lifts first is a tap or a scroll, nothing
 // more. The click a long press ends in is eaten wherever it lands (the row, its ▶, the backdrop of the menu that came
@@ -23,17 +26,28 @@ export function useLongPress(open: (x: number, y: number) => void) {
     fed();
   };
   const fed = () => {
+    fired = false;
     removeEventListener("click", eat, true);
     removeEventListener("pointerdown", fed, true);
+    removeEventListener("touchstart", fed, true);
+    removeEventListener("keydown", fed, true);
   };
   const fire = () => {
     stop();
     fired = true;
+    clearSelection();
     addEventListener("click", eat, true);
     addEventListener("pointerdown", fed, true);
+    addEventListener("touchstart", fed, true);
+    addEventListener("keydown", fed, true);
     navigator.vibrate?.(10);
     open(x0, y0);
   };
+  const end = () => {
+    stop();
+    if (fired) clearSelection();
+  };
+  if (getCurrentScope()) onScopeDispose(stop);
   return {
     pointerdown(e: PointerEvent) {
       fired = false;
@@ -45,10 +59,13 @@ export function useLongPress(open: (x: number, y: number) => void) {
     pointermove(e: PointerEvent) {
       if (timer && Math.hypot(e.clientX - x0, e.clientY - y0) > SLOP) stop();
     },
-    pointerup: stop,
-    pointercancel: stop,
+    pointerup: end,
+    pointercancel: end,
     contextmenu(e: MouseEvent) {
-      if (fired) return e.preventDefault();
+      if (fired) {
+        clearSelection();
+        return e.preventDefault();
+      }
       if (timer) {
         e.preventDefault();
         return fire();

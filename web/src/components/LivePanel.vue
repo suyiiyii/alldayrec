@@ -432,6 +432,9 @@ watch(
   color: var(--muted);
   cursor: ns-resize;
   touch-action: none; /* the drag moves the grip, not the page */
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .grip::before {
   content: "";
