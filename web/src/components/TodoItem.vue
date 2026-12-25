@@ -150,6 +150,18 @@ function guard(e: MouseEvent) {
   background: var(--surface);
   touch-action: pan-y; /* a sideways move is the swipe's, not the browser's */
 }
+@media (pointer: coarse) {
+  .slide {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+:global(html.in-app .todo-item .slide) {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
 .slide > .marks {
   margin: -2px 0 0;
 }
