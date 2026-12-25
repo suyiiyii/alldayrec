@@ -37,7 +37,7 @@ async def summary_worker():
             queue_summary(c)
     async with anyio.create_task_group() as tg:
         for _ in range(SUMMARY_WORKERS):
-            tg.start_soon(summarize_loop)
+            tg.start_soon(summarize_loop, tg)
 
 
 async def summarize(c: dict, tags: list[str]) -> dict:
@@ -50,7 +50,7 @@ async def summarize(c: dict, tags: list[str]) -> dict:
     return await summary.summarize(c, rows, tags)
 
 
-async def summarize_loop():
+async def summarize_loop(gate_tg=None):
     while True:
         c = await T().summaries[1].receive()
         generation = c.get("_summary_generation")
@@ -87,6 +87,7 @@ async def summarize_loop():
             if db.resolve_conversation(c["id"]) != c["id"] or db.kv(f"conversation_revision:{c['id']}") != revision:
                 continue
             old = db.summary(c["id"])
+            first_done = res["status"] == "done" and not (old and old.get("status") == "done")
             rows = conversation_rows(c)
             if res["status"] == "done" and old and old.get("live_spans"):  # 改回现场 stands over a redo
                 res = summary.keep_live(res, old["live_spans"], rows)
@@ -110,9 +111,24 @@ async def summarize_loop():
             if res["status"] == "done" and res.get("model") and not db.name_hints(c["id"]):
                 await name_hints(c, media)
             if res["status"] == "done":
-                if await gate_todos(c) and todo_gate.active():
-                    await ws.broadcast({"type": "summary", **db.summary(c["id"])})
-                await resolve_todos(c)
+                should_gate = (
+                    first_done
+                    and not c.get("_redo")
+                    and bool(res.get("todos"))
+                    and todo_gate.on()
+                    and not db.todo_gates(c["id"])
+                )
+                if should_gate:
+                    run_resolve_after = todo_gate.active()
+                    bg_tg = T().tg or gate_tg
+                    if bg_tg is not None:
+                        bg_tg.start_soon(_gate_background, dict(c), revision, run_resolve_after)
+                    else:
+                        await _gate_background(dict(c), revision, run_resolve_after)
+                    if not run_resolve_after:
+                        await resolve_todos(c)
+                else:
+                    await resolve_todos(c)
                 if await place.place(c):  # tenant "place" only: one more call, only summary.place written
                     await ws.broadcast({"type": "summary", **db.summary(c["id"])})  # the open page shows it
             if res["status"] == "done":  # a profile kept up to date once it exists
@@ -147,20 +163,32 @@ async def name_hints(c: dict, media: set[str]):
         ws.note(f"对话 {c['start'][11:19]}：听出 {len(h['names'])} 个称呼，可在对话页确认", "state")
 
 
-async def gate_todos(c: dict) -> bool:
+async def gate_todos(c: dict, expected_revision=todo_gate._UNSET) -> bool:
     """Run L0-final + 5-dim admission gate on a newly summarized conversation's todos (todo_gate.py).
-    Only runs when tenant todo_gate is shadow or on and the summary has candidate todos; never backfills history."""
+    Only runs when tenant todo_gate is shadow or on; checks revision/alias inside DB tx before writing."""
     if not todo_gate.on():
         return False
-    revision = db.kv(f"conversation_revision:{c['id']}")
     try:
-        rows = await todo_gate.evaluate(c)
+        rows = await todo_gate.evaluate(c, expected_revision=expected_revision)
     except Exception as e:
         log.warning("todo_gate %s failed: %r", c["id"], e)
         return False
-    if db.resolve_conversation(c["id"]) != c["id"] or db.kv(f"conversation_revision:{c['id']}") != revision:
-        return False
     return bool(rows)
+
+
+async def _gate_background(c: dict, revision, run_resolve: bool):
+    """Independent background task for todo_gate so it never blocks summary workers.
+    In 'on' mode, runs resolve_todos(c) after Gate finishes so folded items stay out of #347 todo_auto."""
+    try:
+        wrote = await gate_todos(c, expected_revision=revision)
+        if wrote and todo_gate.active():
+            s = db.summary(c["id"])
+            if s and db.resolve_conversation(c["id"]) == c["id"] and db.kv(f"conversation_revision:{c['id']}") == revision:
+                await ws.broadcast({"type": "summary", **s})
+    except Exception as e:
+        log.warning("todo_gate background %s failed: %r", c["id"], e)
+    if run_resolve:
+        await resolve_todos(c)
 
 
 async def resolve_todos(c: dict):

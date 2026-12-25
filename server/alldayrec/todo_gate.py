@@ -7,6 +7,7 @@ the summary has candidate todos). Raw `summary["todos"]` are never deleted or mu
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import re
 from collections import defaultdict
@@ -27,6 +28,7 @@ CROSS_CONV_MIN_QUOTE = 15
 CTX_BEFORE = 4
 CTX_AFTER = 6
 GATE_TIMEOUT = 90
+_UNSET = object()
 
 VALID_DIMS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("horizon", ("immediate", "deferred")),
@@ -402,14 +404,20 @@ def _prior_quotes(conv: dict[str, Any]) -> list[tuple[str, str | None, str]]:
     return out
 
 
-async def evaluate(conv: dict[str, Any], rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+async def evaluate(
+    conv: dict[str, Any],
+    rows: list[dict[str, Any]] | None = None,
+    expected_revision: Any = _UNSET,
+) -> list[dict[str, Any]]:
     """Run L0-final + 5-dim LLM Gate on a conversation's candidate todos and persist metadata.
 
     Only runs when tenant `todo_gate` is `shadow` or `on` and the conversation's done summary has todos.
     Never modifies or deletes raw `summary["todos"]`. Any LLM/timeout/parse failure fails open (keeps).
+    Checks conversation alias and revision inside the write transaction before persisting any gate rows.
     """
     if not on():
         return []
+    revision = db.kv(f"conversation_revision:{conv['id']}") if expected_revision is _UNSET else expected_revision
     s = db.summary(conv["id"])
     if not s or s.get("status") != "done":
         return []
@@ -491,5 +499,12 @@ async def evaluate(conv: dict[str, Any], rows: list[dict[str, Any]] | None = Non
                     }
                 )
 
-    db.put_todo_gates(out_rows)
+    with db.tx() as tx:
+        if tx.execute("SELECT 1 FROM conversation_aliases WHERE old = ?", (conv["id"],)).fetchone():
+            return []
+        rev_row = tx.execute("SELECT value FROM kv WHERE key = ?", (f"conversation_revision:{conv['id']}",)).fetchone()
+        cur_rev = json.loads(rev_row[0]) if rev_row and rev_row[0] is not None else None
+        if cur_rev != revision:
+            return []
+        db.put_todo_gates(out_rows, tx)
     return out_rows

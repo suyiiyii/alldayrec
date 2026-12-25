@@ -792,5 +792,5 @@ async def resummarize(conv_id: str):
     c = find_conversation(conv_id)
     if not c:
         raise HTTPException(404, "no such conversation")
-    queue_summary(c, keep=True)
+    queue_summary(c, keep=True, redo=True)
     return {"status": "pending"}
