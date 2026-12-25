@@ -737,6 +737,8 @@ export interface SpeakerList {
 }
 
 export interface Todo {
+  id?: string; // the todo's id (server db.todo_ids) for 完成 / 不对
+  mark?: Mark | null;
   owner?: string;
   to?: string | null;
   text: string;

@@ -3,6 +3,7 @@ import { computed, ref, watch } from "vue";
 import Avatar from "../components/Avatar.vue";
 import Icon from "../components/Icon.vue";
 import SpeechExcerpt from "../components/SpeechExcerpt.vue";
+import TodoMarks from "../components/TodoMarks.vue";
 import { t } from "../i18n";
 import {
   ApiError,
@@ -18,6 +19,7 @@ import { heard } from "../lib/calendar";
 import { useMutation } from "../lib/mutation";
 import { labelText, speakerLabel, speakerList } from "../lib/speakers";
 import { toast } from "../lib/toast";
+import { open } from "../lib/todos";
 
 const props = defineProps<{
   name: string;
@@ -125,7 +127,11 @@ watch([beforeDay, p], async ([through, person], _, cleanup) => {
   }
 });
 
-const todoCount = computed(() => (p.value ? p.value.mine.length + p.value.theirs.length : 0));
+const todos = computed(() => ({
+  mine: open(p.value?.mine ?? []),
+  theirs: open(p.value?.theirs ?? []),
+}));
+const todoCount = computed(() => todos.value.mine.length + todos.value.theirs.length);
 const counts = computed(() => ({
   overview: 0,
   conversations: 0,
@@ -483,39 +489,44 @@ const conversations = computed(() => {
         <template v-if="tab === 'todos'">
           <p v-if="!todoCount" class="empty">{{ t("person.noTodos") }}</p>
           <template v-for="group in groups" :key="group">
-            <section v-if="p[group].length" :id="group" class="todos">
+            <section v-if="todos[group].length" :id="group" class="todos">
               <h3>
                 {{
                   t(group === "mine" ? "person.mineTitle" : "person.theirsTitle", {
                     name: speakerLabel(name),
                   })
                 }}
-                <span class="count">{{ p[group].length }}</span>
+                <span class="count">{{ todos[group].length }}</span>
               </h3>
               <ul>
-                <li v-for="(x, i) in expanded[group] ? p[group] : p[group].slice(0, 8)" :key="i">
-                  <span v-if="group === 'theirs' && x.to" class="recipient">{{
-                    x.to === "我"
-                      ? t("person.promisedMe")
-                      : t("person.promisedTo", { to: speakerLabel(x.to) })
-                  }}</span>
-                  {{ x.text }}
-                  <span v-if="x.due" class="muted due" :title="t('person.due')"
-                    ><Icon name="clock" :size="14" /> {{ x.due }}</span
-                  >
-                  <RouterLink class="from" :to="link(x.conversation, x.at)">
-                    <Icon name="message-circle" :size="14" />
-                    {{ x.title || t("title.conversation") }}
-                    <time v-if="x.at" class="muted" :datetime="x.at">{{ stamp(x.at) }}</time>
-                  </RouterLink>
+                <li v-for="(x, i) in expanded[group] ? todos[group] : todos[group].slice(0, 8)" :key="x.id ?? i" class="todo">
+                  <TodoMarks v-if="x.id" :id="x.id" :mark="x.mark" />
+                  <div class="body">
+                    <div>
+                      <span v-if="group === 'theirs' && x.to" class="recipient">{{
+                        x.to === "我"
+                          ? t("person.promisedMe")
+                          : t("person.promisedTo", { to: speakerLabel(x.to) })
+                      }}</span>
+                      {{ x.text }}
+                      <span v-if="x.due" class="muted due" :title="t('person.due')"
+                        ><Icon name="clock" :size="14" /> {{ x.due }}</span
+                      >
+                    </div>
+                    <RouterLink class="from" :to="link(x.conversation, x.at)">
+                      <Icon name="message-circle" :size="14" />
+                      {{ x.title || t("title.conversation") }}
+                      <time v-if="x.at" class="muted" :datetime="x.at">{{ stamp(x.at) }}</time>
+                    </RouterLink>
+                  </div>
                 </li>
               </ul>
               <button
-                v-if="p[group].length > 8 && !expanded[group]"
+                v-if="todos[group].length > 8 && !expanded[group]"
                 class="btn-ghost"
                 @click="expanded[group] = true"
               >
-                {{ t("person.allTodos", { n: p[group].length }) }}
+                {{ t("person.allTodos", { n: todos[group].length }) }}
               </button>
             </section>
           </template>
@@ -770,13 +781,27 @@ input[type="date"] {
   margin-top: var(--space-4);
 }
 .todos ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
   font-size: var(--fs-md);
 }
-.todos li {
+.todos .todo {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
   padding-top: var(--space-2);
 }
-.todos li::marker {
-  color: var(--accent);
+.todos .todo + .todo {
+  margin-top: 0;
+}
+.todos .todo > .marks {
+  flex: none;
+  margin: -3px 0 0;
+}
+.todos .todo .body {
+  flex: 1;
+  min-width: 0;
 }
 .recipient {
   font-size: var(--fs-sm);
@@ -784,9 +809,12 @@ input[type="date"] {
   color: var(--accent);
 }
 .from {
-  display: block;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 4px;
   font-size: var(--fs-sm);
-  padding: 3px 0;
+  padding: 3px 0 0;
 }
 .from .icon,
 .due .icon {
