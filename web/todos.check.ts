@@ -3,7 +3,7 @@
 // same sentence.
 import assert from "node:assert/strict";
 import type { AutoMark, TodoGate } from "./src/lib/api.ts";
-import { autoUndone, gateReasonKey, isFolded, restoredOf, setRestored, undoAuto } from "./src/lib/todos.ts";
+import { autoUndone, gateReasonKey, isFolded, restoredOf, setRestored, showGateReason, undoAuto } from "./src/lib/todos.ts";
 
 const calls: string[] = [];
 globalThis.fetch = async (url, init) => {
@@ -70,5 +70,10 @@ assert.equal(gateReasonKey({ decision: "fold", status: "closed_or_state" }), "co
 assert.equal(gateReasonKey({ decision: "fold", relation: "third_party" }), "conv.gate.thirdParty");
 assert.equal(gateReasonKey({ decision: "fold", horizon: "immediate" }), "conv.gate.immediate");
 assert.equal(gateReasonKey({ decision: "fold", specificity: "vague" }), "conv.gate.vague");
+
+// L0 rules never show duplicate stored reason prose (even after switching UI language zh <-> en)
+assert.equal(showGateReason({ decision: "fold", l0_rule: "l0_due_now", reason: "即时动作" }, "Immediate"), false);
+assert.equal(showGateReason({ decision: "fold", horizon: "immediate", reason: "当场顺手动作" }, "即时动作"), true);
+assert.equal(showGateReason({ decision: "fold", horizon: "immediate", reason: "即时动作" }, "即时动作"), false);
 
 console.log("todos ok");

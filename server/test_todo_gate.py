@@ -8,6 +8,7 @@ import pytest
 from fastapi import HTTPException
 
 from alldayrec import ask
+from alldayrec import core
 from alldayrec import db
 from alldayrec import late_merge
 from alldayrec import mcp_server
@@ -17,7 +18,7 @@ from alldayrec import summary
 from alldayrec import tenant
 from alldayrec import todo_auto
 from alldayrec import todo_gate
-from alldayrec.routes_api import conversation, recap_get, todo_restore, todo_unrestore, todos_due
+from alldayrec.routes_api import conversation, recap_get, resummarize, todo_restore, todo_unrestore, todos_auto, todos_due
 from alldayrec.routes_speakers import person
 
 C1 = "c20261101100000"
@@ -335,3 +336,291 @@ def test_preserve_todos_and_late_merge_keep_restored_gate(tmp_path):
     assert new_tid2.startswith(C1 + ":merged-")
     row = db.todo_gate_row(new_tid2)
     assert row is not None and row["conv"] == C1 and row["restored_at"] is not None
+
+
+def test_ask_t_conversation_and_visible_todos_exclude_folded(tmp_path):
+    """ask.t_conversation and db.visible_todos exclude folded todos when todo_gate='on' while keeping exact IDs."""
+    at = "2026-11-01T10:05:00.000"
+    todos = [
+        {"owner": "我", "text": "折叠第一条", "at": at, "quote": "递一下水杯"},
+        {"owner": "我", "text": "保留第二条", "at": at, "quote": "明天交方案"},
+    ]
+    t = _setup(tmp_path, mode="on", todos1=todos)
+    tids = db.todo_ids(C1, todos)
+    assert tids[1].endswith("#2")
+    db.put_todo_gates([
+        {"todo": tids[0], "conv": C1, "decision": "fold", "horizon": "immediate", "reason": "即时", "prompt_version": 1, "fail_open": 0, "judged_at": "2026-11-01T10:31:00"},
+        {"todo": tids[1], "conv": C1, "decision": "keep", "horizon": "deferred", "reason": "跨天", "prompt_version": 1, "fail_open": 0, "judged_at": "2026-11-01T10:31:00"},
+    ])
+    # on: t_conversation excludes folded item; visible_todos preserves exact #2 ID
+    conv_res = ask.t_conversation(C1, with_transcript=False)
+    assert [x["text"] for x in conv_res["summary"]["todos"]] == ["保留第二条"]
+    assert db.visible_todos(C1) == [(tids[1], todos[1])]
+
+    # shadow / off: t_conversation returns both raw todos
+    t.todo_gate = "shadow"
+    assert [x["text"] for x in ask.t_conversation(C1, with_transcript=False)["summary"]["todos"]] == ["折叠第一条", "保留第二条"]
+
+    # restored in on: t_conversation returns both
+    t.todo_gate = "on"
+    db.set_todo_restored(tids[0], True)
+    assert [x["text"] for x in ask.t_conversation(C1, with_transcript=False)["summary"]["todos"]] == ["折叠第一条", "保留第二条"]
+
+
+def test_auto_todos_and_auto_closed_on_exclude_folded_when_on(tmp_path):
+    """Auto-closed marks written during shadow are excluded from /api/todos/auto and auto_closed_on once switched to 'on'."""
+    today = dt.date.today().isoformat()
+    todos = [
+        {"owner": "我", "text": "正式方案", "due": "今天", "due_date": today, "at": "2026-11-01T10:01:00.000"},
+        {"owner": "我", "text": "顺手递杯子", "due": "今天", "due_date": today, "at": "2026-11-01T10:02:00.000"},
+    ]
+    t = _setup(tmp_path, mode="shadow", todos1=todos)
+    tids = db.todo_ids(C1, todos)
+    db.put_todo_gates([
+        {"todo": tids[0], "conv": C1, "decision": "keep", "reason": "ok", "prompt_version": 1, "fail_open": 0, "judged_at": f"{today}T10:00:00"},
+        {"todo": tids[1], "conv": C1, "decision": "fold", "reason": "即时", "prompt_version": 1, "fail_open": 0, "judged_at": f"{today}T10:00:00"},
+    ])
+    db.add_auto([
+        {"todo": tids[0], "kind": "done", "reason": "已发", "src": C1, "sentence": "s1", "at_said": f"{today}T10:05:00.000", "at": f"{today}T10:06:00"},
+        {"todo": tids[1], "kind": "done", "reason": "已递", "src": C1, "sentence": "s2", "at_said": f"{today}T10:05:10.000", "at": f"{today}T10:06:00"},
+    ])
+    # shadow: both appear in /api/todos/auto and auto_closed_on
+    assert len(anyio.run(todos_auto, 14)) == 2
+    assert db.auto_closed_on(today) == 2
+
+    # switch to on: folded todo is excluded from /api/todos/auto, auto_closed_on, and recap auto.closed
+    t.todo_gate = "on"
+    assert [x["id"] for x in anyio.run(todos_auto, 14)] == [tids[0]]
+    assert db.auto_closed_on(today) == 1
+    db.put_kv(f"recap:{today}", {"date": today, "todos": [], "highlights": [], "people": []})
+    assert anyio.run(recap_get, today)["auto"]["closed"] == 1
+
+    # restoring folded todo brings it back to auto_todos and auto_closed_on
+    db.set_todo_restored(tids[1], True)
+    assert len(anyio.run(todos_auto, 14)) == 2
+    assert db.auto_closed_on(today) == 2
+
+
+def test_redo_and_resummarize_never_backfill_or_overwrite_gate(tmp_path, monkeypatch):
+    """Manual POST /api/conversation/{id}/summarize and resummarize.py never backfill todo_gate on old done summaries
+    and never overwrite existing gate rows."""
+    todos_old = [{"owner": "我", "text": "旧对话待办", "at": "2026-11-01T10:01:00.000", "quote": "明天交报告"}]
+    todos_gated = [{"owner": "我", "text": "已有门控待办", "at": "2026-11-03T10:01:00.000", "quote": "明天交方案"}]
+    _setup(
+        tmp_path,
+        mode="on",
+        todos1=todos_old,
+        todos2=todos_gated,
+        lines1=[("10:01:00", "我", "明天交报告")],
+        lines2=[("10:01:00", "我", "明天交方案")],
+    )
+    # Mark C1 as older prompt_version=18 with NO todo_gate rows; give C2 an existing gate row
+    with db.tx() as c:
+        db.put_summary({"conversation": C1, "status": "done", "prompt_version": 18, "title": "旧版", "todos": todos_old}, c)
+    tid2 = db.todo_ids(C2, todos_gated)[0]
+    db.put_todo_gates([
+        {"todo": tid2, "conv": C2, "decision": "fold", "reason": "原判定", "model": "old-m", "prompt_version": 1, "fail_open": 0, "judged_at": "2026-11-03T10:31:00"},
+    ])
+
+    gate_calls = []
+
+    async def fake_summarize(c, tags):
+        return {
+            "conversation": c["id"],
+            "status": "done",
+            "prompt_version": 20,
+            "title": "重生成版",
+            "summary": "s",
+            "todos": db.summary(c["id"])["todos"],
+        }
+
+    async def spy_gate(*args, **kwargs):
+        gate_calls.append(args[0]["id"])
+        return []
+
+    async def noop_resolve(c):
+        return None
+
+    monkeypatch.setattr(summaries, "summarize", fake_summarize)
+    monkeypatch.setattr(todo_gate, "evaluate", spy_gate)
+    monkeypatch.setattr(summaries, "resolve_todos", noop_resolve)
+
+    async def run():
+        # POST /api/conversation/{id}/summarize (same endpoint resummarize.py drives) on both C1 and C2
+        await resummarize(C1)
+        await resummarize(C2)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(summaries.summarize_loop, tg)
+            for _ in range(100):
+                if (db.summary(C1) or {}).get("prompt_version") == 20 and (db.summary(C2) or {}).get("title") == "重生成版":
+                    break
+                await anyio.sleep(0.01)
+            tg.cancel_scope.cancel()
+
+    anyio.run(run)
+    assert (db.summary(C1) or {}).get("prompt_version") == 20
+    assert gate_calls == [], "redo/resummarize must never trigger todo_gate"
+    assert db.todo_gates(C1) == {}, "old done conversation without gate rows stays ungated after redo"
+    assert db.todo_gates(C2)[tid2]["reason"] == "原判定", "existing gate row is not overwritten"
+
+
+def test_evaluate_skips_write_when_revision_or_alias_changes_mid_llm(tmp_path, monkeypatch):
+    """If conversation_revision advances or the conversation is aliased/merged during Gate LLM call,
+    nothing is written to todo_gate."""
+    todos = [{"owner": "我", "text": "明天交周报", "due": "明天", "quote": "明天把周报交了", "at": "2026-11-01T10:01:00.000"}]
+    _setup(tmp_path, mode="on", todos1=todos, lines1=[("10:01:00", "我", "明天把周报交了")])
+    db.put_kv(f"conversation_revision:{C1}", 1)
+
+    async def bump_rev(*args, **kwargs):
+        db.put_kv(f"conversation_revision:{C1}", 2)
+        return {
+            "results": [
+                {"idx": 1, "horizon": "deferred", "status": "open", "audience": "human", "relation": "me", "specificity": "concrete", "reason": "ok"}
+            ]
+        }, {"model": "m1"}
+
+    monkeypatch.setattr(summary, "complete", bump_rev)
+    assert anyio.run(todo_gate.evaluate, db.conversation(C1)) == []
+    assert db.todo_gates(C1) == {}, "stale revision must write zero gate rows"
+
+    # Also verify alias/merge during LLM call aborts the write
+    async def alias_conv(*args, **kwargs):
+        with db.tx() as c:
+            c.execute("INSERT INTO conversation_aliases VALUES (?, ?, '{}')", (C1, C2))
+        return {
+            "results": [
+                {"idx": 1, "horizon": "deferred", "status": "open", "audience": "human", "relation": "me", "specificity": "concrete", "reason": "ok"}
+            ]
+        }, {"model": "m1"}
+
+    monkeypatch.setattr(summary, "complete", alias_conv)
+    assert anyio.run(todo_gate.evaluate, db.conversation(C1)) == []
+    assert db.conn().execute("SELECT count(*) FROM todo_gate").fetchone()[0] == 0
+
+
+def test_explicit_reminder_force_kept_regardless_of_other_dims(tmp_path, monkeypatch):
+    """Explicit reminder triggers (提醒我/帮我记/记一下/别忘了) are unconditionally kept regardless of all other 4 dims."""
+    rem_todo = {"owner": "S1", "text": "把门窗关好", "due": "现在", "quote": "提醒我关一下门窗", "at": "2026-11-01T10:01:00.000"}
+    rem_in_text = {"owner": "我", "text": "别忘了带充电器", "due": "今晚", "quote": "带充电器", "at": "2026-11-01T10:02:00.000"}
+    # Even if every other dimension is negative, decide_5dim forces keep
+    all_bad = {"horizon": "immediate", "status": "closed_or_state", "audience": "ai_command", "relation": "third_party", "specificity": "vague"}
+    assert todo_gate.decide_5dim(all_bad, rem_todo) is True
+    assert todo_gate.decide_5dim(all_bad, rem_in_text) is True
+    assert todo_gate.decide_5dim({**all_bad, "audience": "explicit_reminder"}, {"text": "普通文本", "quote": "加到提醒事项"}) is True
+
+    # parse_results forces keep without fail_open even when LLM returns negative dims or omits the item
+    parsed = todo_gate.parse_results(
+        {"results": [{"idx": 1, **all_bad, "reason": "模型误判"}]},
+        [
+            {"idx": 1, "todo_id": f"{C1}:1", "conv_id": C1, "todo": rem_todo},
+            {"idx": 2, "todo_id": f"{C1}:2", "conv_id": C1, "todo": rem_in_text},
+        ],
+        model="m1",
+        judged_at="2026-11-01T10:31:00",
+    )
+    assert parsed[f"{C1}:1"]["decision"] == "keep" and parsed[f"{C1}:1"]["fail_open"] == 0
+    assert parsed[f"{C1}:2"]["decision"] == "keep" and parsed[f"{C1}:2"]["fail_open"] == 0
+
+    # evaluate() whitelists explicit reminders directly without calling the LLM
+    _setup(tmp_path, mode="on", todos1=[rem_todo, rem_in_text], lines1=[("10:01:00", "我", "提醒我关一下门窗")])
+    llm_called = []
+
+    async def should_not_call(*args, **kwargs):
+        llm_called.append(True)
+        return {}, {}
+
+    monkeypatch.setattr(summary, "complete", should_not_call)
+    out = anyio.run(todo_gate.evaluate, db.conversation(C1))
+    assert llm_called == [], "explicit reminders must be whitelisted without LLM call"
+    assert len(out) == 2 and all(r["decision"] == "keep" and r["audience"] == "explicit_reminder" for r in out)
+
+
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+def test_gate_runs_in_independent_background_task_and_orders_resolve(tmp_path, monkeypatch, mode):
+    """Gate runs in an independent background task so slow Gate calls never block summarize_loop workers;
+    in 'on' mode resolve_todos runs after Gate finishes; in 'shadow' mode resolve_todos keeps its original timing."""
+    t = db.open_db(tmp_path / f"bg-{mode}.db")
+    t.todo_gate = mode
+    with db.tx() as c:
+        db.insert_conversation(c, _conv(C1, "2026-11-01T10:00:00.000"))
+        db.insert_sentences(c, _rows(C1, "2026-11-01", [("10:01:00", "我", "明天发方案"), ("10:02:00", "老王", "把水杯递一下")]))
+        db.insert_conversation(c, _conv(C2, "2026-11-03T10:00:00.000"))
+        db.insert_sentences(c, _rows(C2, "2026-11-03", [("10:01:00", "我", "讨论结束")]))
+
+    gate_started = anyio.Event()
+    gate_release = anyio.Event()
+    c2_summarized = anyio.Event()
+    resolve_order: list[tuple[str, bool, list[str]]] = []
+
+    async def fake_summarize(c, tags):
+        if c["id"] == C1:
+            return {
+                "conversation": C1,
+                "status": "done",
+                "prompt_version": 20,
+                "title": "新对话一",
+                "summary": "s1",
+                "todos": [
+                    {"owner": "我", "text": "明天发方案", "at": "2026-11-01T10:01:00.000", "quote": "明天发方案"},
+                    {"owner": "我", "text": "递水杯", "at": "2026-11-01T10:02:00.000", "quote": "把水杯递一下"},
+                ],
+            }
+        c2_summarized.set()
+        return {"conversation": C2, "status": "done", "prompt_version": 20, "title": "新对话二", "summary": "s2", "todos": []}
+
+    async def slow_gate_complete(msgs, **kw):
+        assert kw.get("kind") == "todo_gate"
+        gate_started.set()
+        await gate_release.wait()
+        return {
+            "results": [
+                {"idx": 1, "horizon": "deferred", "status": "open", "audience": "human", "relation": "me", "specificity": "concrete", "reason": "ok"},
+                {"idx": 2, "horizon": "immediate", "status": "open", "audience": "human", "relation": "me", "specificity": "concrete", "reason": "即时"},
+            ]
+        }, {"model": "gpt-6-luna"}
+
+    async def spy_resolve(c):
+        if c["id"] == C1:
+            _, own = todo_auto.candidates(c)
+            resolve_order.append((c["id"], gate_release.is_set(), [td["text"] for _, _, td in own]))
+
+    monkeypatch.setattr(summaries.split, "due", lambda c: False)
+    monkeypatch.setattr(summaries, "summarize", fake_summarize)
+    monkeypatch.setattr(summary, "complete", slow_gate_complete)
+    monkeypatch.setattr(summaries, "resolve_todos", spy_resolve)
+
+    async def run():
+        core.queue_summary(db.conversation(C1))
+        core.queue_summary(db.conversation(C2))
+        async with anyio.create_task_group() as tg:
+            t.tg = tg
+            tg.start_soon(summaries.summarize_loop, tg)  # single summary worker!
+            await gate_started.wait()
+            # Even with ONLY ONE summarize_loop worker and C1's Gate blocked, C2's summary must finish!
+            with anyio.fail_after(3):
+                await c2_summarized.wait()
+            for _ in range(50):
+                if (db.summary(C2) or {}).get("status") == "done":
+                    break
+                await anyio.sleep(0.01)
+            assert (db.summary(C2) or {}).get("status") == "done", "blocked Gate must not block next summary"
+            if mode == "on":
+                assert resolve_order == [], "in 'on' mode resolve_todos waits until Gate finishes"
+            else:
+                assert len(resolve_order) == 1 and resolve_order[0][1] is False, "in 'shadow' mode resolve_todos does not wait for Gate"
+            gate_release.set()
+            for _ in range(100):
+                if db.todo_gates(C1) and len(resolve_order) == 1:
+                    break
+                await anyio.sleep(0.01)
+            tg.cancel_scope.cancel()
+
+    anyio.run(run)
+    assert len(db.todo_gates(C1)) == 2
+    assert len(resolve_order) == 1
+    if mode == "on":
+        assert resolve_order[0][1] is True, "in 'on' mode resolve_todos ran after Gate completed"
+        assert resolve_order[0][2] == ["明天发方案"], "folded todo must be excluded from #347 own candidates"
+    else:
+        assert resolve_order[0][2] == ["明天发方案", "递水杯"], "shadow keeps #347 candidates unchanged"
+
