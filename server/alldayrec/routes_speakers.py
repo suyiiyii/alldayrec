@@ -876,10 +876,11 @@ async def person_speech(name: str, through: str = ""):
 
 @router.get("/api/person/{name}")
 async def person(name: str):
-    """Everything about one named speaker: their conversations newest first with what they said there, the todos they
-    own, and what I promised them."""
+    """Everything about one named speaker: their conversations newest first with what they said there, the open todos
+    they own (merged as one, as /api/todos/due), and what I promised them."""
     convs = [c for c in all_conversations() if name in (c.get("participants") or [])]
-    out, co, tags, theirs, mine = [], {}, {}, [], []
+    shut, same, closed = db.shut_todos(), db.same_todos(), db.closed_todos()
+    out, co, tags, theirs, mine, seen = [], {}, {}, [], [], set()
     for c in convs:
         s = c["summary"] if (c["summary"] or {}).get("status") == "done" else {}
         pts = next((p.get("points") or [] for p in s.get("people") or [] if p.get("who") == name), [])
@@ -890,12 +891,18 @@ async def person(name: str):
                 co[p] = co.get(p, 0) + 1
         for t in s.get("tags") or []:
             tags[t] = tags.get(t, 0) + 1
-        for t in s.get("todos") or []:
-            t = {**t, "conversation": c["id"], "title": s.get("title"), "start": c["start"]}
+        todos = s.get("todos") or []
+        for i, t in zip(db.todo_ids(c["id"], todos), todos):
+            if i in shut or same.get(i, i) in seen:
+                continue
             if t.get("owner") == name:
-                theirs.append(t)
+                group = theirs
             elif t.get("owner") == "我" and t.get("to") == name:  # to: prompt v4 on; older summaries have none
-                mine.append(t)
+                group = mine
+            else:
+                continue
+            seen.add(same.get(i, i))
+            group.append({**t, "id": i, "mark": closed.get(i), "conversation": c["id"], "title": s.get("title"), "start": c["start"]})
     if not convs:
         raise HTTPException(404, "no conversation with this name")
     top = lambda d, n: sorted(d, key=lambda k: -d[k])[:n]

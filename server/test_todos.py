@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from alldayrec import db
 from alldayrec import summaries
 from alldayrec.routes_api import conversation, recap_get, resummarize, todo_mark, todo_marks, todo_unmark, todos_due
+from alldayrec.routes_speakers import person
 
 C1, C2 = "c20261001100000", "c20261001110000"
 
@@ -439,3 +440,34 @@ def test_unmark_carried_todo_reopens_then_next_regeneration_omits_it(tmp_path, m
         assert backfill.todos(anyio.run(conversation, C1)["summary"]) == (2, 1)
     orphan = anyio.run(recap_get, "2026-10-01")["todos"]
     assert [(t.get("id"), t["text"]) for t in orphan] == [(None, "carried A")], "genuinely removed cached text stays read-only until recap refresh"
+
+
+def test_person_page_hides_closed_and_merges_the_same(tmp_path):
+    """The person page lists open todos only: 完成, 不对 and automatic closing hide, and todos merged as one show once."""
+    db.open_db(tmp_path / "t.db")
+    at = "2026-10-01T10:0%d:00.000"
+    with db.tx() as c:
+        db.insert_conversation(c, dict(id=C1, start="2026-10-01T10:00:00.000", end="2026-10-01T10:30:00.000",
+                                       participants=["我", "S1"], sentences=1))
+        db.insert_conversation(c, dict(id=C2, start="2026-10-01T11:00:00.000", end="2026-10-01T11:30:00.000",
+                                       participants=["我", "S1"], sentences=1))
+        first = [{"owner": "S1", "text": "交报告", "at": at % 1},
+                 {"owner": "S1", "text": "买票", "at": at % 2},
+                 {"owner": "S1", "text": "订酒店", "at": at % 3},
+                 {"owner": "S1", "text": "改合同", "at": at % 4},
+                 {"owner": "S1", "text": "发资料", "at": at % 5},
+                 {"owner": "我", "to": "S1", "text": "整理纪要", "at": at % 6}]
+        second = [{"owner": "S1", "text": "发资料", "at": at % 7}]
+        db.put_summary({"conversation": C1, "status": "done", "prompt_version": 19, "title": "周会", "todos": first}, c)
+        db.put_summary({"conversation": C2, "status": "done", "prompt_version": 19, "title": "复盘", "todos": second}, c)
+    ids, again = db.todo_ids(C1, first), db.todo_ids(C2, second)
+    db.mark_todos([ids[1]], "done")
+    db.mark_todos([ids[2]], "wrong")
+    db.add_auto([{"todo": ids[3], "kind": "done", "src": C1, "sentence": "s1", "at_said": at % 4,
+                  "quote": "改完了", "model": "m"}])
+    db.merge_same([ids[4], again[0]])
+    p = anyio.run(person, "S1")
+    assert [t["text"] for t in p["theirs"]] == ["发资料", "交报告"]
+    assert [t["text"] for t in p["mine"]] == ["整理纪要"]
+    assert all(t["id"] and t["mark"] is None for t in p["theirs"] + p["mine"])
+    assert [t["conversation"] for t in p["theirs"]] == [C2, C1], "newest of the merged group, then the open one"

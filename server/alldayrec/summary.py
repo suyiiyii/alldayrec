@@ -24,7 +24,7 @@ from alldayrec.tenant import T
 log = logging.getLogger("live")
 
 MIN_SPEECH_S = 60
-PROMPT_VERSION = 18  # 2: tags, 3: people, 4: speech to AI told apart from speech to people, 5: media played aloud, 6: no "there was none" lines, fewer people,
+PROMPT_VERSION = 19  # 2: tags, 3: people, 4: speech to AI told apart from speech to people, 5: media played aloud, 6: no "there was none" lines, fewer people,
                      # 7: a todo's owner is who does it (not who said it), what I tell an AI is never a todo, 8: a todo's due_date (its due on the calendar),
                      # 9: each person's point has its sentence (people[].points_at), 10: shorter: summary 2~4 sentences, points and AI requests ≤ 30 字,
                      # 11: summary one sentence ≤ 40 字, business before chitchat; one 闲聊 topic; todos/decisions extracted independently,
@@ -38,8 +38,9 @@ PROMPT_VERSION = 18  # 2: tags, 3: people, 4: speech to AI told apart from speec
                      # instructions; numbers checked against it (faithful)
                      # 17: the hotwords (terms and named people, db.hotwords): a near-homophone in the transcript spelt as listed
                      # 18: no done_hints and no open todos: the resolve pass after the summary does it (todo_auto.py)
-MEDIA_VERSION = 19  # tenant "media_view": 18 told in three kinds, media, broadcasts (broadcast_spans) and live (MEDIA_SYSTEM)
-# shortcut: one number above PROMPT_VERSION; a new default prompt (19) needs this one moved past it too
+                     # 19: immediate words (现在、立刻、马上、待会儿、等下) get no due_date; 今天、今晚 stay today
+MEDIA_VERSION = 20  # tenant "media_view": 19 told in three kinds, media, broadcasts (broadcast_spans) and live (MEDIA_SYSTEM)
+# shortcut: one number above PROMPT_VERSION; a new default prompt (20) needs this one moved past it too
 assert MEDIA_VERSION > PROMPT_VERSION, "a media_view summary on the default prompt's number would count as current"
 # Who each line is said to, and media played aloud: shared with split.py, which must not take dictation to an AI for
 # a talk with someone
@@ -66,7 +67,7 @@ media_spans 是外放媒体的连续时间段（第一句和最后一句的时�
 媒体里的声音即使有姓名也不是现场参与人；媒体里的话不是任何在场的人说的：不进 people、todos、decisions、topics，不要写成「我」说的或做的。
 所有说话人对 AI 说的话只进 ai_requests，不进 todos、decisions、people、topics；ai_requests 每句请求各一条，即使同一说话人在同一个 ai_spans 段内连续请求也不合并；每条保留该句说话人的主体和原句时间，不把其他标签改成「我」。夹在 AI 请求之间的对人说话和人类回应，仍按人的对话提取。todos 只收人要做的事：我答应别人的、别人答应的、别人要我做的、我自己说要做的。
 todos 的 owner 是要去做这件事的人，不是说这句话的人：别人要我做的事（我答应了，或者没有拒绝），owner 是「我」、to 是对方；我让在场的 S1 去做的事，owner 是 S1、to 是「我」。
-due_date 不要自己推算：相对的说法只从最后附的日期表里选（表里写了每天是星期几、本周还是下周），今天、今晚、待会儿是表里的今天，明天、后天、周五、下周一、下下周三按表里的星期和周次找；原句的时间比开始时间早，说明过了午夜，那句话是第二天说的，从表里的下一天算起。说了几月几号的照写。「X 之前」「X 之内」取最后一天，「X 之后」取之后的第一天（国庆之后 = 国庆假期结束后的第一天）。说不出是哪一天（过几天、以后、有空、下周、最近）或者 due 是 null 时写 null，不要猜。
+due_date 不要自己推算：相对的说法只从最后附的日期表里选（表里写了每天是星期几、本周还是下周），今天、今晚是表里的今天，现在、立刻、马上、待会儿、等下这类即时说法不给 due_date（写 null，不是今天），明天、后天、周五、下周一、下下周三按表里的星期和周次找；原句的时间比开始时间早，说明过了午夜，那句话是第二天说的，从表里的下一天算起。说了几月几号的照写。「X 之前」「X 之内」取最后一天，「X 之后」取之后的第一天（国庆之后 = 国庆假期结束后的第一天）。说不出是哪一天（过几天、以后、有空、下周、最近）或者 due 是 null 时写 null，不要猜。
 只是讨论过、提到过的日期（那天是周三、上次 5 号去的、周五有个会）不是待办的截止，due 和 due_date 都写 null；这条只管日期，不改变哪些话算待办。due_certainty 只说截止的日子有多确定：说定了那天做完写 confirmed，「大概」「争取」「尽量」「看情况」这类没说死的写 tentative。它不放宽哪些话算待办：没人答应的提议、对 AI 的吩咐照旧不是待办。
 任何说话人对 AI 助手的吩咐（帮我查、改、跑、开分支、合并、部署、派人去调研……）说得再像吩咐人，也只进 ai_requests，不是任何人的待办。这种话前后没有人用人的口吻接话，常常是一个人连着说一长段；其他标签也可能在对 AI 说话，仍按该标签或姓名记录主体，不据语气改写成「我」。
 people 只列在这段里说了实质内容的标签（观点、信息、经历、提问、表态），「我」在最前；S?、只有附和的、只说了一两句零碎话（问一句、喊人、接一句玩笑、递东西）的都不列。人多的闲聊挑主要说话的几个，一般不超过 8 个。按这个人自己的话写，不要写成别人对他的评价。
