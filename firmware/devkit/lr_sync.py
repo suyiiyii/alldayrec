@@ -339,6 +339,9 @@ def health(x, a, b):
 def card_id(x, a, b):
     if a >> 8 == 0xEFAA:  # a NAND board's chip (nand_card.c): its JEDEC ID, and how long recovery took
         return f"{'W25N02KV' if a & 0xFF == 0x22 else 'W25N01GV'} NAND, recovered in {b} ms"
+    if x in (0xC8, 0xEF, 0x20, 0xC2) and (a >> 16) == x and (a & 0xFF) in (0x16, 0x17, 0x18):  # SPI NOR (nor_card.c)
+        names = {0xC84017: "GD25Q64E", 0xEF4017: "W25Q64JV", 0xEF4018: "W25Q128JV", 0xC84018: "GD25Q128E"}
+        return f"{names.get(a, f'NOR 0x{a:06x}')} SPI NOR, mounted in {b} ms"
     name = (struct.pack("<I", a) + bytes([b & 0xFF])).decode("ascii", "replace")
     oem = bytes([b >> 8 & 0xFF, b >> 16 & 0xFF]).decode("ascii", "replace")
     return f"manufacturer 0x{x:02x}, OEM {oem!r}, product {name!r} rev {b >> 28}.{b >> 24 & 0xF}"
@@ -347,6 +350,8 @@ def card_id(x, a, b):
 def card_size(x, a, b):
     if x == 2:
         return f"NAND, {a * 512 / 1e6:.0f} MB in good blocks, {b} files"
+    if x == 3:
+        return f"NOR, {a * 512 / (1024 * 1024):.1f} MiB usable, {b} files"
     return (f"{'SDHC/SDXC' if x else 'SDSC'}, {a * 512 / 1e9:.2f} GB ({a} sectors), "
             f"made {2000 + (b >> 4)}-{b & 0xF:02d}")
 

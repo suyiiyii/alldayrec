@@ -1,0 +1,36 @@
+/* LR-R2C (R2C 1.2): bare nRF52840-QIAA-R, Normal Voltage mode (VDDH=VDD=3.0 V via U3 SGM2036-3.0, REG1 DCDC
+ * L3+L4 enabled, REG0 bypassed), no 32.768 kHz crystal (LFRC), GD25Q64ESIG 8 MB SPI NOR on SPIM3, MK1 + U5
+ * (MCP6561 comparator) PDM mic, D1 dual LED, SW1 momentary key, BZ1 buzzer on P0.15, BQ21040 /CHG on P0.06.
+ * Applied after lr_promicro.overlay and lr_nand.overlay (which configures SPIM3 on P0.20/22/24/P1.00 and
+ * disables spi2/sdhc0).
+ *
+ * CRITICAL HARDWARE SAFETY:
+ *   - P0.17 (MIC_DAT) is driven push-pull by U5 (MCP6561). NEVER configure pdm-pwr-gpios on P0.17!
+ *   - P0.15 (BUZ) drives Q2 gate -> BZ1 buzzer; held LOW at PRE_KERNEL_1 by buzzer.c (duty cap 0 = silent).
+ */
+/ {
+	zephyr,user {
+		pdm-clk-gpios = <&gpio0 13 0>;
+		pdm-din-gpios = <&gpio0 17 0>;
+		/delete-property/ pdm-pwr-gpios;
+		/delete-property/ sd-pwr-gpios;
+		chrg-gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+		sw-gpios = <&gpio0 31 GPIO_ACTIVE_LOW>;
+		buz-gpios = <&gpio0 15 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+/* D1 dual LED (active high): Red = P1.13 (led0), Green = P1.15 (led2, CONFIG_LR_ONE_LED status flashes).
+ * led1 stays on unrouted pin P1.07. */
+&led0 { gpios = <&gpio1 13 GPIO_ACTIVE_HIGH>; };
+&led1 { gpios = <&gpio1 7 GPIO_ACTIVE_HIGH>; };
+&led2 { gpios = <&gpio1 15 GPIO_ACTIVE_HIGH>; };
+
+/* No IMU / I2C / I2S / QSPI on R2C 1.2 (also disable XIAO Sense's P1.08 IMU power regulator). */
+/ {
+	lsm6ds3tr-c-en { status = "disabled"; };
+};
+&i2c0 { status = "disabled"; };
+&lsm6ds3tr_c { status = "disabled"; };
+&i2s0 { status = "disabled"; };
+&qspi { status = "disabled"; };

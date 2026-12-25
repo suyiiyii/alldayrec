@@ -83,6 +83,12 @@ int mic_start()
 {
     hfxo_hold();
 
+#ifdef PDM_PWR_PIN
+    BUILD_ASSERT(PDM_PWR_PIN != PDM_DIN_PIN, "PDM_PWR_PIN must never alias PDM_DIN_PIN (e.g. R2C U5 push-pull output on P0.17)");
+#endif
+    /* Explicitly keep PDM_DIN_PIN as high-Z input (critical on R2C where U5 MCP6561 drives P0.17 push-pull). */
+    nrfy_gpio_cfg_input(PDM_DIN_PIN, NRF_GPIO_PIN_NOPULL);
+
     // Configure PDM
     nrfx_pdm_config_t pdm_config = NRFX_PDM_DEFAULT_CONFIG(PDM_CLK_PIN, PDM_DIN_PIN);
     pdm_config.interrupt_priority = MIC_IRC_PRIORITY;
@@ -101,9 +107,11 @@ int mic_start()
         return -1;
     }
 
+#ifdef PDM_PWR_PIN
     // Power on Mic
     nrfy_gpio_cfg_output(PDM_PWR_PIN);
     nrfy_gpio_pin_set(PDM_PWR_PIN);
+#endif
 
     // Start PDM
     if (nrfx_pdm_start() != NRFX_SUCCESS) {
@@ -122,12 +130,16 @@ void set_mic_callback(mix_handler callback)
 
 void mic_off()
 {
+#ifdef PDM_PWR_PIN
     nrfy_gpio_pin_clear(PDM_PWR_PIN);
+#endif
 }
 
 void mic_on()
 {
+#ifdef PDM_PWR_PIN
     nrfy_gpio_pin_set(PDM_PWR_PIN);
+#endif
 }
 
 #ifdef CONFIG_LR_POWER_DEBUG
@@ -142,12 +154,16 @@ void mic_debug(bool on)
     lr_debug_mic_off = !on;
     if (on) {
         hfxo_hold();
+#ifdef PDM_PWR_PIN
         nrfy_gpio_pin_set(PDM_PWR_PIN);
+#endif
         nrfx_pdm_start();
     } else {
         nrfx_pdm_stop();
         k_msleep(20);  // the buffer under way ends (nrfx stops at its end)
+#ifdef PDM_PWR_PIN
         nrfy_gpio_pin_clear(PDM_PWR_PIN);
+#endif
         onoff_release(z_nrf_clock_control_get_onoff(CLOCK_CONTROL_NRF_SUBSYS_HF));
     }
 }

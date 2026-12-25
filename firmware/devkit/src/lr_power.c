@@ -83,7 +83,7 @@ static void park(void)
 
 #ifdef CONFIG_LR_POWER_TRACE
 static void warn(void);
-static const nrfx_power_pofwarn_config_t pof = {
+static nrfx_power_pofwarn_config_t pof = {
     .handler = warn,
     .thr = NRF_POWER_POFTHR_V28,
     .thrvddh = NRF_POWER_POFTHRVDDH_V33,
@@ -119,8 +119,10 @@ void lr_power_off(bool may_park)
     nrf_gpio_cfg_output(LR_PIN(sd_pwr_gpios));
     sd_lines_release();  // or they feed the card on through the night
 #endif
+#ifdef PDM_PWR_PIN
     nrf_gpio_pin_clear(PDM_PWR_PIN);
     nrf_gpio_cfg_output(PDM_PWR_PIN);
+#endif
 #ifdef CONFIG_LR_PARK
     if (may_park) {
         park();
@@ -183,6 +185,10 @@ void lr_power_init(void)
         lr_power_off(true);
     }
 #ifdef CONFIG_LR_POWER_TRACE
+    /* Normal Voltage mode (e.g. R2C 1.2 where VDDH=VDD=3.0 V via external LDO): 3.3 V VDDH POF would fire every minute. */
+    if (nrf_power_mainregstatus_get(NRF_POWER) == NRF_POWER_MAINREGSTATUS_NORMAL) {
+        pof.thrvddh = NRF_POWER_POFTHRVDDH_V27;
+    }
     nrfx_power_pof_init(&pof);
     nrfx_power_pof_enable(&pof);
 #endif

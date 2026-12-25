@@ -100,6 +100,7 @@ static struct bt_gatt_attr dfu_service_attr[] = {
 };
 
 static struct bt_gatt_service dfu_service = BT_GATT_SERVICE(dfu_service_attr);
+#ifdef CONFIG_OMI_ENABLE_ACCELEROMETER
 // Acceleration data
 // this code activates the onboard accelerometer. some cute ideas may include shaking the necklace to color strobe
 //
@@ -227,6 +228,7 @@ int accel_start()
 
     return 1;
 }
+#endif
 // Advertisement data: 31 bytes at most, so the board name (LR-X1) here and the full name (LR-X1-3F2A) in the scan response
 static const struct bt_data bt_ad[] = {
     BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
@@ -917,5 +919,7 @@ int broadcast_audio_packets(uint8_t *buffer, size_t size)
 
 void accel_off()
 {
+#ifdef CONFIG_OMI_ENABLE_ACCELEROMETER
     gpio_pin_set_dt(&accel_gpio_pin, 0);
+#endif
 }
