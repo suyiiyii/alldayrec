@@ -1,5 +1,7 @@
 // The conversation player's arithmetic (lib/audio.ts plays it). No Vue here: track.check.ts runs it under plain
 // node. Times are unix ms; the API's are local wall-clock strings without a zone, parsed with Date.parse
+import { anonymous } from "./speakers.ts";
+
 export const WINDOW = 110_000; // one /api/audio request: the server cuts at most 120 s (routes_audio.py cut())
 // The windows from where play starts: a short first one so sound comes within a second (a 110 s WAV is 3.5 MB,
 // seconds on 4G), a middle one that can arrive while it plays, then full ones
@@ -44,6 +46,27 @@ export function talkShare(rows: { speaker?: string; start: string; end: string }
   return [...by]
     .map(([who, ms]) => ({ who, share: all ? ms / all : 0 }))
     .sort((a, b) => b.share - a.share);
+}
+
+// On the share card anonymous labels under 3% of the speech are folded into one 「其他」: dozens of them push the
+// sentences off the screen (owner asked on 2026-12-25). Named speakers always stay, however small their share.
+export const OTHER_SHARE = 0.03;
+
+export type ShareSlice = { who: string; share: number } | { other: number; share: number };
+
+// the card's rows: named speakers and anonymous labels at 3% or more as they are, smaller anonymous labels summed
+// into one trailing 其他 (also when only one is folded)
+export function foldShare(share: { who: string; share: number }[]): ShareSlice[] {
+  const shown: { who: string; share: number }[] = [];
+  let other = 0,
+    folded = 0;
+  for (const x of share)
+    if (!anonymous(x.who) || x.share >= OTHER_SHARE) shown.push(x);
+    else {
+      other += x.share;
+      folded++;
+    }
+  return folded ? [...shown, { other: folded, share: other }] : shown;
 }
 
 // 83 s as 1:23, an hour and more as 1:02:03
