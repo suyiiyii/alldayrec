@@ -9,11 +9,12 @@ export async function copyText(text: string, host: Element = document.body) {
   const ta = document.createElement("textarea");
   ta.value = text;
   ta.readOnly = true;
-  ta.style.cssText = "position: fixed; top: 0; opacity: 0";
+  ta.style.cssText = "position: fixed; top: 0; opacity: 0; user-select: text; -webkit-user-select: text";
   host.append(ta);
   ta.select();
   ta.setSelectionRange(0, text.length);
   const ok = document.execCommand("copy");
   ta.remove();
+  globalThis.getSelection?.()?.removeAllRanges();
   if (!ok) throw new Error("copy");
 }

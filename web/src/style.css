@@ -91,6 +91,18 @@ a {
   color: var(--accent);
   text-decoration: none;
 }
+button,
+.btn,
+summary,
+[role="tab"],
+.chip,
+.tag,
+.badge,
+dialog {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
 /* every button is a .btn: 36 px high at least, so a finger can hit it */
 button,
 .btn {
@@ -129,6 +141,13 @@ button:disabled {
 .btn-ghost {
   border-color: transparent;
   background: none;
+}
+input,
+textarea,
+select,
+[contenteditable="true"] {
+  -webkit-user-select: text;
+  user-select: text;
 }
 input,
 textarea,
@@ -265,6 +284,26 @@ button:not(:disabled):active {
   color: var(--muted);
   text-align: center;
   padding: 60px var(--space-4);
+}
+@media (pointer: coarse) {
+  header,
+  nav,
+  .back-row,
+  a.card,
+  a.card-main {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+html.in-app header,
+html.in-app nav,
+html.in-app .back-row,
+html.in-app a.card,
+html.in-app a.card-main {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 @media (max-width: 600px) {
   main {
