@@ -380,6 +380,20 @@
       "hint": "AI 根据原句和环境声音推断，可能不对"
     },
     "todos": "待办",
+    "gate": {
+      "foldedCount": "已折叠 {n} 条",
+      "restore": "恢复",
+      "restoredToast": "已恢复为待办",
+      "l0DueNow": "即时动作",
+      "l0SameConvDup": "同对话重复",
+      "l0CrossConvRepeat": "跨对话重复",
+      "aiOrMedia": "AI / 外放",
+      "closed": "已闭环",
+      "thirdParty": "他人任务",
+      "immediate": "即时动作",
+      "vague": "非可执行待办",
+      "folded": "已折叠"
+    },
     "aiRequests": "让 AI 做的事 · {n} 条",
     "decisions": "决定",
     "people": "各人要点",

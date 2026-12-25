@@ -79,7 +79,7 @@ import { timeWeights } from "../lib/scrub";
 import { labelText, likeness, speakerColor, speakerLabel } from "../lib/speakers";
 import { loadStars } from "../lib/stars";
 import { toast } from "../lib/toast";
-import { markOf } from "../lib/todos";
+import { gateReasonKey, isFolded, markOf, restoreWithUndo } from "../lib/todos";
 import { foldShare, rowAt, talkShare } from "../lib/track";
 
 const props = defineProps<{ id: string }>();
@@ -151,6 +151,22 @@ function playOf(d: string) {
 // ones ("l<i>") fold to their time and title until a tap opens them; flipped: the ones tapped, which stay so across
 // the tabs, until another conversation
 const aiOpen = ref(false);
+const foldedOpen = ref(false);
+const gateOn = computed(() => c.value?.todo_gate === "on");
+const visibleTodos = computed(() => (s.value?.todos ?? []).filter((td) => !isFolded(td, gateOn.value)));
+const foldedTodos = computed(() => (s.value?.todos ?? []).filter((td) => isFolded(td, gateOn.value)));
+const restoring = reactive(new Set<string>());
+async function restoreTodo(id: string) {
+  if (restoring.has(id)) return;
+  restoring.add(id);
+  try {
+    await restoreWithUndo(id, t("conv.gate.restoredToast"));
+  } catch (e) {
+    toast((e as Error).message);
+  } finally {
+    restoring.delete(id);
+  }
+}
 const flipped = reactive(new Set<string>());
 const shown = (k: string) => flipped.has(k) !== k.startsWith("s");
 const flip = (k: string) => void (flipped.has(k) ? flipped.delete(k) : flipped.add(k));
@@ -343,6 +359,7 @@ watch(
     jumped.value = false;
     source.value = "";
     aiOpen.value = false;
+    foldedOpen.value = false;
     flipped.clear();
     sug.value = null;
     allMerges.value = false;
@@ -700,8 +717,8 @@ function edit(label: string) {
           </section>
           <section v-if="s.todos?.length" class="card">
             <h3>{{ t("conv.todos") }}</h3>
-            <ul class="items">
-              <li v-for="(td, i) in s.todos" :key="i" class="todo">
+            <ul v-if="visibleTodos.length" class="items">
+              <li v-for="(td, i) in visibleTodos" :key="td.id ?? i" class="todo">
                 <TodoMarks v-if="td.id" :id="td.id" :mark="td.mark" />
                 <div class="body">
                   <div>{{ said(td.text) }}</div>
@@ -732,6 +749,44 @@ function edit(label: string) {
                 </div>
               </li>
             </ul>
+            <div v-if="foldedTodos.length" class="folded-todos" :class="{ alone: !visibleTodos.length }">
+              <button class="fold folded-toggle" :aria-expanded="foldedOpen" @click="foldedOpen = !foldedOpen">
+                <Icon :name="foldedOpen ? 'chevron-down' : 'chevron-right'" :size="16" />{{
+                  t("conv.gate.foldedCount", { n: foldedTodos.length }, foldedTodos.length)
+                }}
+              </button>
+              <ul v-if="foldedOpen" class="items folded-list">
+                <li v-for="(td, i) in foldedTodos" :key="td.id ?? i" class="todo folded-item">
+                  <div class="body">
+                    <div class="folded-top">
+                      <div class="folded-text">{{ said(td.text) }}</div>
+                      <button
+                        v-if="td.id"
+                        class="btn-ghost restore-btn"
+                        :disabled="restoring.has(td.id)"
+                        @click="restoreTodo(td.id)"
+                      >
+                        {{ t("conv.gate.restore") }}
+                      </button>
+                    </div>
+                    <div class="sub">
+                      <span v-if="td.gate" class="gate-tag">{{ t(gateReasonKey(td.gate)) }}</span>
+                      <span
+                        v-if="td.gate?.reason && td.gate.reason !== t(gateReasonKey(td.gate))"
+                        class="gate-reason"
+                        >{{ td.gate.reason }}</span
+                      >
+                      <span class="who"
+                        ><Avatar :name="td.owner" :size="18" />{{
+                          td.owner ? speakerLabel(td.owner) : t("common.unknown")
+                        }}{{ td.to ? ` → ${speakerLabel(td.to)}` : "" }}</span
+                      ><span v-if="td.due" class="due">{{ td.due }}</span><QuoteAt :at="td.at" :c="c" @jump="jump" />
+                    </div>
+                    <div v-if="td.quote" class="quote">{{ t("conv.quote", { q: td.quote }) }}</div>
+                  </div>
+                </li>
+              </ul>
+            </div>
           </section>
           <section v-if="s.decisions?.length" class="card">
             <h3>{{ t("conv.decisions") }}</h3>
@@ -1136,6 +1191,64 @@ ul.items > li:last-child {
 .todo .body {
   flex: 1;
   min-width: 0;
+}
+.folded-todos {
+  margin-top: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--line);
+}
+.folded-todos.alone {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.folded-toggle {
+  width: 100%;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+.folded-list {
+  margin-top: var(--space-1);
+}
+.folded-item .folded-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+.folded-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.restore-btn {
+  flex: none;
+  min-height: 32px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--accent);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.restore-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.gate-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--fg-2);
+  font-size: var(--fs-xs);
+}
+.gate-reason {
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .sub {
   display: flex;

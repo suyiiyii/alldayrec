@@ -1,6 +1,6 @@
 import { reactive } from "vue";
 import { t } from "../i18n.ts";
-import { post, type AutoMark, type Mark } from "./api.ts";
+import { post, type AutoMark, type Mark, type TodoGate } from "./api.ts";
 import { toast } from "./toast.ts";
 
 // 完成 / 不对 on todos by id (server db.todo_id) and the undo. A mark set on this page wins over the one a todo came
@@ -36,6 +36,44 @@ export async function markWithUndo(ids: string[], mark: Mark, msg: string) {
   toast(msg, {
     undo: () =>
       void setMarks(ids, null).then(
+        () => toast(t("common.undone")),
+        (e: Error) => toast(e.message),
+      ),
+  });
+}
+
+// Restored state for todos folded by todo_gate (PUT/DELETE /api/todos/{id}/restore).
+// A local change wins until reload so restore and undo move items between folded and main lists at once.
+export const restored = reactive<Record<string, boolean>>({});
+type Gateable = { id?: string; gate?: TodoGate | null };
+export const restoredOf = (item: Gateable) =>
+  item.id && item.id in restored ? restored[item.id] : !!item.gate?.restored;
+export const isFolded = (item: Gateable, gateOn: boolean) =>
+  gateOn && item.gate?.decision === "fold" && !restoredOf(item);
+
+export function gateReasonKey(g?: TodoGate | null): string {
+  if (!g) return "conv.gate.folded";
+  if (g.l0_rule === "l0_due_now") return "conv.gate.l0DueNow";
+  if (g.l0_rule === "l0_same_conv_dup") return "conv.gate.l0SameConvDup";
+  if (g.l0_rule === "l0_cross_conv_repeat") return "conv.gate.l0CrossConvRepeat";
+  if (g.audience === "ai_command" || g.audience === "media_or_test") return "conv.gate.aiOrMedia";
+  if (g.status === "closed_or_state") return "conv.gate.closed";
+  if (g.relation === "third_party") return "conv.gate.thirdParty";
+  if (g.horizon === "immediate") return "conv.gate.immediate";
+  if (g.specificity === "vague") return "conv.gate.vague";
+  return "conv.gate.folded";
+}
+
+export async function setRestored(id: string, on: boolean) {
+  await post(`/api/todos/${encodeURIComponent(id)}/restore`, undefined, on ? "PUT" : "DELETE");
+  restored[id] = on;
+}
+
+export async function restoreWithUndo(id: string, msg: string) {
+  await setRestored(id, true);
+  toast(msg, {
+    undo: () =>
+      void setRestored(id, false).then(
         () => toast(t("common.undone")),
         (e: Error) => toast(e.message),
       ),

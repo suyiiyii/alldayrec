@@ -69,6 +69,23 @@ export interface Feedback {
 // 完成 / 不对 on a todo (lib/todos.ts)
 export type Mark = "done" | "wrong";
 
+export interface TodoGate {
+  decision: "keep" | "fold";
+  l0_rule?: "l0_due_now" | "l0_same_conv_dup" | "l0_cross_conv_repeat" | null;
+  horizon?: "immediate" | "deferred" | null;
+  status?: "open" | "closed_or_state" | null;
+  audience?: "human" | "explicit_reminder" | "ai_command" | "media_or_test" | null;
+  relation?: "me" | "to_me" | "third_party" | null;
+  specificity?: "concrete" | "vague" | null;
+  reason?: string;
+  model?: string | null;
+  prompt_version?: number | null;
+  fail_open?: boolean;
+  judged_at?: string;
+  restored?: boolean;
+  restored_at?: string | null;
+}
+
 export interface At {
   at: string | null;
 }
@@ -105,6 +122,7 @@ export interface Summary {
     mark?: Mark | null;
     done_hint?: DoneHint | null;
     auto?: AutoMark | null;
+    gate?: TodoGate | null;
   })[];
   ai_requests?: (At & { text: string })[];
   ai_spans?: Span[];
@@ -182,6 +200,7 @@ export interface Conversation {
   standby?: string[]; // other recorders that stood by in its time (same place): their audio of it is kept
   sounds?: ConvSounds; // its sound tags (lib/sounds.ts); none while the tenant's sound is off, or it has none
   media_view?: boolean; // GET /api/conversation/{id}: the tenant tells media, broadcasts and live apart (each run folded)
+  todo_gate?: "on"; // GET /api/conversation/{id}: todo_gate is 'on' (conversation page folds gated todos with restore)
   hits?: SearchHit[]; // GET /api/search?q=...: Top-2 matched sentences with application-layer highlight spans
   fuzzy?: boolean; // true when strict match returned 0 and soft bigram recall was used
 }
