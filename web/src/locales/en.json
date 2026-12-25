@@ -319,6 +319,7 @@
     "untitled": "(Untitled)",
     "at": "Conversation {t}",
     "morePeople": "{n} more ›",
+    "otherShare": "{n} other speaker | {n} other speakers",
     "less": "Show less",
     "close": "Close",
     "maybe": "Could be",
