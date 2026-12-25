@@ -499,22 +499,26 @@ const conversations = computed(() => {
                 <span class="count">{{ todos[group].length }}</span>
               </h3>
               <ul>
-                <li v-for="(x, i) in expanded[group] ? todos[group] : todos[group].slice(0, 8)" :key="x.id ?? i">
+                <li v-for="(x, i) in expanded[group] ? todos[group] : todos[group].slice(0, 8)" :key="x.id ?? i" class="todo">
                   <TodoMarks v-if="x.id" :id="x.id" :mark="x.mark" />
-                  <span v-if="group === 'theirs' && x.to" class="recipient">{{
-                    x.to === "我"
-                      ? t("person.promisedMe")
-                      : t("person.promisedTo", { to: speakerLabel(x.to) })
-                  }}</span>
-                  {{ x.text }}
-                  <span v-if="x.due" class="muted due" :title="t('person.due')"
-                    ><Icon name="clock" :size="14" /> {{ x.due }}</span
-                  >
-                  <RouterLink class="from" :to="link(x.conversation, x.at)">
-                    <Icon name="message-circle" :size="14" />
-                    {{ x.title || t("title.conversation") }}
-                    <time v-if="x.at" class="muted" :datetime="x.at">{{ stamp(x.at) }}</time>
-                  </RouterLink>
+                  <div class="body">
+                    <div>
+                      <span v-if="group === 'theirs' && x.to" class="recipient">{{
+                        x.to === "我"
+                          ? t("person.promisedMe")
+                          : t("person.promisedTo", { to: speakerLabel(x.to) })
+                      }}</span>
+                      {{ x.text }}
+                      <span v-if="x.due" class="muted due" :title="t('person.due')"
+                        ><Icon name="clock" :size="14" /> {{ x.due }}</span
+                      >
+                    </div>
+                    <RouterLink class="from" :to="link(x.conversation, x.at)">
+                      <Icon name="message-circle" :size="14" />
+                      {{ x.title || t("title.conversation") }}
+                      <time v-if="x.at" class="muted" :datetime="x.at">{{ stamp(x.at) }}</time>
+                    </RouterLink>
+                  </div>
                 </li>
               </ul>
               <button
@@ -777,13 +781,27 @@ input[type="date"] {
   margin-top: var(--space-4);
 }
 .todos ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
   font-size: var(--fs-md);
 }
-.todos li {
+.todos .todo {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
   padding-top: var(--space-2);
 }
-.todos li::marker {
-  color: var(--accent);
+.todos .todo + .todo {
+  margin-top: 0;
+}
+.todos .todo > .marks {
+  flex: none;
+  margin: -3px 0 0;
+}
+.todos .todo .body {
+  flex: 1;
+  min-width: 0;
 }
 .recipient {
   font-size: var(--fs-sm);
@@ -791,9 +809,12 @@ input[type="date"] {
   color: var(--accent);
 }
 .from {
-  display: block;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 4px;
   font-size: var(--fs-sm);
-  padding: 3px 0;
+  padding: 3px 0 0;
 }
 .from .icon,
 .due .icon {

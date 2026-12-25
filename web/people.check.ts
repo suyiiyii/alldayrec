@@ -116,7 +116,10 @@ const details = {
   aliases: [],
   with: [other],
   mine: [{ id: "one:todo", text: "Send slides", conversation: "one", at }],
-  theirs: [{ id: "two:todo", text: "Read agenda", conversation: "two", at: null }],
+  theirs: [
+    { id: "two:todo", text: "Read agenda", conversation: "two", at: null },
+    { id: "two:deck", text: "Share deck", conversation: "two", at: null },
+  ],
   speech: [{ conv: "recent", at, quote: "Recent quote" }],
   conversations: [
     { id: "two", start: "2026-01-02T09:00:00", title: "Review", points: [], participants: [name] },
@@ -299,6 +302,10 @@ try {
     await type(chats, "", "search");
     assert.deepEqual(titles(), ["/c/two"]);
     await select("todos");
+    const tabTodos = find(root, "#person-tab-todos");
+    const countOf = (n: Node) => text(find(n, ".count")).trim();
+    assert.equal(countOf(tabTodos), "3", "the tab counts open todos");
+    assert.equal(countOf(find(root, "#theirs", "Read agenda")), "2", "the group counts open todos");
     assert.equal(find(find(root, "#mine", "Send slides"), ".from").props.href, source);
     const theirs = find(root, "#theirs", "Read agenda");
     assert.equal(find(theirs, ".from").props.href, "/c/two");
@@ -306,20 +313,43 @@ try {
     assert.ok(text(find(root, ".speaker")).includes("clip-base"));
     assert.equal(calls.length, before, "switching tabs and filtering use the loaded data");
     await select("todos");
-    const marked = find(root, "#theirs", "Read agenda");
+    const marked = find(find(root, "#theirs"), ".todo", "Read agenda");
     assert.equal(ui(marked, ".marks").length, 1, "a todo on the person page carries its 完成 / 不对 marks");
     await click(button(marked, t("todoMarks.notTodo")));
     await flush();
     await flush();
     assert.deepEqual(todoMarks, [{ url: "/api/todos/two%3Atodo/mark", method: "PUT", body: { mark: "wrong" } }]);
-    assert.equal(ui(root, "#theirs").length, 0, "marked 不对, the todo leaves the person page at once");
+    assert.equal(countOf(tabTodos), "2", "标不对后 tab 计数减少");
+    assert.equal(countOf(find(root, "#theirs", "Share deck")), "1", "标不对后分组计数减少");
+    assert.doesNotMatch(text(find(root, "#theirs")), /Read agenda/, "marked 不对, the todo leaves the person page at once");
     assert.equal(find(root, "#mine", "Send slides").props.id, "mine", "the other list stays");
     assert.equal(typeof toasted.undo, "function");
     toasted.undo!();
     await flush();
     await flush();
     assert.equal(todoMarks[1]?.method, "DELETE");
+    assert.equal(countOf(tabTodos), "3", "撤销后 tab 计数恢复");
+    assert.equal(countOf(find(root, "#theirs", "Read agenda")), "2", "撤销后分组计数恢复");
     assert.equal(find(root, "#theirs", "Read agenda").props.id, "theirs", "撤销 brings it back");
+    const undone = find(find(root, "#theirs"), ".todo", "Read agenda");
+    await click(find(undone, ".check"));
+    await flush();
+    await flush();
+    assert.equal(todoMarks[2]?.url, "/api/todos/two%3Atodo/mark");
+    assert.equal(todoMarks[2]?.method, "PUT");
+    assert.deepEqual(todoMarks[2]?.body, { mark: "done" });
+    assert.equal(countOf(tabTodos), "2", "完成后 tab 计数减少");
+    assert.equal(countOf(find(root, "#theirs", "Share deck")), "1", "完成后分组计数减少");
+    assert.doesNotMatch(text(find(root, "#theirs")), /Read agenda/, "marked 完成, the todo leaves the person page at once");
+    assert.equal(toasted.msg, t("todoMarks.doneToast"));
+    assert.equal(typeof toasted.undo, "function");
+    toasted.undo!();
+    await flush();
+    await flush();
+    assert.equal(todoMarks[3]?.method, "DELETE");
+    assert.equal(countOf(tabTodos), "3", "完成后撤销恢复 tab 计数");
+    assert.equal(countOf(find(root, "#theirs", "Read agenda")), "2", "完成后撤销恢复分组计数");
+    assert.equal(find(root, "#theirs", "Read agenda").props.id, "theirs", "完成后撤销 brings it back");
     await select("voice");
     const aliases = find(root, ".aliases");
     assert.match(text(aliases), /Alias/);
