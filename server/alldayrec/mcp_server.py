@@ -167,13 +167,13 @@ def conversation(id: str) -> tuple[str, dict]:
     if "error" in c:
         raise Bad("没有这段对话：id 照抄 day / search 结果里的")
     id = c["id"]
-    s, closed, folded = {k: v or [] for k, v in c["summary"].items()}, db.closed_todos(), db.folded_todos()
+    s, closed = {k: v or [] for k, v in c["summary"].items()}, db.closed_todos()
     out = [brief({**c, "summary": s["summary"] or None})[2:]]
     for p in s["people"]:
         out.append(f"\n## {p['who']}\n" + "\n".join(f"- {x}" for x in p.get("points") or []))
     for t in s["topics"]:
         out.append(f"\n## 话题：{t.get('title')}（{hm(t.get('at'))}）\n" + "\n".join(f"- {x}" for x in t.get("points") or []))
-    shown_todos = [(i, t) for i, t in zip(db.todo_ids(id, s["todos"]), s["todos"]) if i not in folded]
+    shown_todos = db.visible_todos(id)
     if shown_todos:
         out.append("\n## 待办\n" + "\n".join(f"- {todo(t)}  原话 {hm(t.get('at'))}：{t.get('quote', '')}"
                                              + ("（已标记）" if i in closed else "") for i, t in shown_todos))

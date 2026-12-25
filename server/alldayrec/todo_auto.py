@@ -62,8 +62,8 @@ def candidates(c: dict) -> tuple[list, list]:
         if x[1] not in shut and x[1] not in folded and (h := same.get(x[1], x[1])) not in seen and x[2].get("text"):
             seen.add(h)
             out.append(x)
-    ts = (db.summary(c["id"]) or {}).get("todos") or []
-    return out[:MAX_TODOS], [(c, i, t) for i, t in zip(db.todo_ids(c["id"], ts), ts) if i not in folded]
+    own = [(c, i, t) for i, t in db.visible_todos(c["id"], folded=folded)]
+    return out[:MAX_TODOS], own
 
 
 def said_of(t: dict) -> set[str]:

@@ -83,8 +83,8 @@ async def make(day: str) -> dict | None:
         return None
     closed, folded = db.shut_todos(), db.folded_todos()
     todos = [{"id": i, "conv": c["id"], "text": t.get("text") or "", "to": t.get("to"), "due": t.get("due")}
-             for c in convs for ts in [c["summary"].get("todos") or []] for i, t in zip(db.todo_ids(c["id"], ts), ts)
-             if t.get("owner") == "我" and i not in closed and i not in folded]
+             for c in convs for i, t in db.visible_todos(c, folded=folded)
+             if t.get("owner") == "我" and i not in closed]
     listing = "\n".join(f"#{i}{' →' + t['to'] if t['to'] else ''} {t['text']}{'（' + t['due'] + '）' if t['due'] else ''}"
                         for i, t in enumerate(todos, 1)) or "（没有）"
     msgs = [{"role": "system", "content": SYSTEM + "\n" + summary.lang_line()},

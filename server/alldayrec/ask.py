@@ -72,10 +72,9 @@ def digest(convs: list[dict]) -> str:
             lines.append("- 议题：" + "；".join(f"{x.get('title') or ''}（{'；'.join(x['points'])}）" if x.get("points") else str(x.get("title") or "")
                                               for x in s["topics"]))  # points too: a meal or other chitchat is only there
         lines += [f"- {p['who']}：{'；'.join(p.get('points') or [])}" for p in s.get("people") or []]
-        ts = s.get("todos") or []
         lines += [f"- 待办：{t.get('owner') or '未知'}{'→' + t['to'] if t.get('to') else ''} {t.get('text', '')}"
                   f"{'（' + t['due'] + '）' if t.get('due') else ''}"
-                  for i, t in zip(db.todo_ids(c["id"], ts), ts) if i not in folded]
+                  for _, t in db.visible_todos(c, s.get("todos") or [], folded=folded)]
         lines += [f"- 决定：{d.get('text', '')}" for d in s.get("decisions") or []]
         if s.get("tags"):
             lines.append("- 标签：" + "、".join(s["tags"]))
@@ -139,8 +138,7 @@ def t_day(date):
     cs, folded = db.conversations(date[:10], _next_day(date)), db.folded_todos()
     return {"date": date[:10], "count": len(cs),
             "conversations": [{**_brief(c),
-                               "todos": [t.get("text") for ts in [(c["summary"] or {}).get("todos") or []]
-                                         for i, t in zip(db.todo_ids(c["id"], ts), ts) if i not in folded],
+                               "todos": [t.get("text") for _, t in db.visible_todos(c, folded=folded)],
                                "decisions": [d.get("text") for d in (c["summary"] or {}).get("decisions") or []]} for c in cs]}
 
 
@@ -149,7 +147,8 @@ def t_conversation(id, with_transcript=True):
     if not c:
         return {"error": "没有这段对话"}
     s = db.summary(id) or {}
-    out = {**_brief(c), "summary": {k: s.get(k) for k in ("summary", "people", "tags", "topics", "todos", "decisions", "ai_requests")},
+    vis_todos = [t for _, t in db.visible_todos(c["id"], s.get("todos") or [])] if s.get("todos") is not None else s.get("todos")
+    out = {**_brief(c), "summary": {**{k: s.get(k) for k in ("summary", "people", "tags", "topics", "decisions", "ai_requests")}, "todos": vis_todos},
            "title": s.get("title")}
     if with_transcript:
         rows = [{**r, "text": _clean_text(r["text"])} if r.get("text") else r
@@ -164,8 +163,7 @@ def t_person(name):
     if not cs:
         return {"error": "没有叫这个名字的说话人"}
     folded = db.folded_todos()
-    todos = [(c, t) for c in cs for ts in [(c["summary"] or {}).get("todos") or []]
-             for i, t in zip(db.todo_ids(c["id"], ts), ts) if i not in folded]
+    todos = [(c, t) for c in cs for _, t in db.visible_todos(c, folded=folded)]
     return {"name": name, "count": len(cs), "first": cs[-1]["start"][:16], "last": cs[0]["start"][:16],
             "recent": [{"id": c["id"], "start": c["start"][:16], "title": (c["summary"] or {}).get("title"),
                         "points": next((p.get("points") for p in (c["summary"] or {}).get("people") or [] if p.get("who") == name), [])}
@@ -178,8 +176,8 @@ def t_person(name):
 def t_todos(after, before, owner=""):
     folded = db.folded_todos()
     return [{"id": c["id"], "date": c["start"][:16], **{k: t.get(k) for k in ("owner", "to", "text", "due", "due_certainty", "quote")}, "todo_id": i}
-            for c in db.conversations(after, before) for ts in [(c["summary"] or {}).get("todos") or []]
-            for i, t in zip(db.todo_ids(c["id"], ts), ts) if i not in folded and (not owner or t.get("owner") == owner)][:80]
+            for c in db.conversations(after, before)
+            for i, t in db.visible_todos(c, folded=folded) if not owner or t.get("owner") == owner][:80]
 
 
 def t_calendar(month):

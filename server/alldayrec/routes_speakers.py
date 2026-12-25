@@ -891,9 +891,8 @@ async def person(name: str):
                 co[p] = co.get(p, 0) + 1
         for t in s.get("tags") or []:
             tags[t] = tags.get(t, 0) + 1
-        todos = s.get("todos") or []
-        for i, t in zip(db.todo_ids(c["id"], todos), todos):
-            if i in shut or i in folded:
+        for i, t in db.visible_todos(c["id"], s.get("todos") or [], folded=folded):
+            if i in shut:
                 continue
             if t.get("owner") == name:
                 group = "theirs"

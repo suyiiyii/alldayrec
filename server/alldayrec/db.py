@@ -2261,10 +2261,9 @@ def due_todos(day: str) -> list[dict]:
     for r in conn().execute("SELECT c.*, s.body FROM summaries s JOIN conversations c ON c.id = s.conversation"
                             " WHERE s.prompt_version >= 8 AND s.status = 'done'"):
         conv, s = _conversation(r), json.loads(r["body"])
-        todos = s.get("todos") or []
-        for i, t in zip(todo_ids(conv["id"], todos), todos):
+        for i, t in visible_todos(conv["id"], s.get("todos") or [], folded=folded):
             said = t.get("at") or conv["start"]
-            if t.get("owner") == "我" and t.get("due_date") and i not in shut and i not in folded and said > newest.get(h := same.get(i, i), ("",))[0]:
+            if t.get("owner") == "我" and t.get("due_date") and i not in shut and said > newest.get(h := same.get(i, i), ("",))[0]:
                 newest[h] = (said, conv, s, i, t)
     out = []
     for h, (_, conv, s, i, t) in newest.items():
@@ -2278,11 +2277,10 @@ def due_todos(day: str) -> list[dict]:
 
 def auto_todos(since: str) -> list[dict]:
     """The todos (anyone's) closed automatically since then and not undone, one per group, the last judged first: as the
-    due list has them (todo_view) with their owner, and with sources when merged."""
-    closed, al, auto, same, out = closed_todos(), aliases(), auto_marks(), same_todos(), {}
-    for r in auto.values():
-        i = r["todo"]
-        if r["kind"] in CLOSE and r["at"] >= since and (h := same.get(i, i)) not in out and (t := todo(i)) is not None:
+    due list has them (todo_view) with their owner, and with sources when merged. Folded todos are excluded when todo_gate is on."""
+    closed, folded, al, auto, same, out = closed_todos(), folded_todos(), aliases(), auto_marks(), same_todos(), {}
+    for i, r in auto.items():
+        if r["kind"] in CLOSE and r["at"] >= since and i not in folded and (h := same.get(i, i)) not in out and (t := todo(i)) is not None:
             c = conversation(i.split(":", 1)[0])
             out[h] = {**todo_view(c, summary(c["id"]) or {}, i, t, closed, al, auto), "owner": t.get("owner")}
             if len(g := group_of(i, same)) > 1:
@@ -2291,8 +2289,10 @@ def auto_todos(since: str) -> list[dict]:
 
 
 def auto_closed_on(day: str) -> int:
-    """How many todos (groups) were closed automatically on day (YYYY-MM-DD) and stay so."""
-    return len({(r["todo"], r["kind"], r["at"]) for r in auto_marks().values() if r["kind"] in CLOSE and r["at"][:10] == day})
+    """How many todos (groups) were closed automatically on day (YYYY-MM-DD) and stay so, excluding folded todos when todo_gate is on."""
+    folded = folded_todos()
+    return len({(r["todo"], r["kind"], r["at"]) for i, r in auto_marks().items()
+                if r["kind"] in CLOSE and r["at"][:10] == day and i not in folded})
 
 
 def put_todo_gates(rows: list[dict], c: sqlite3.Connection | None = None):
@@ -2367,6 +2367,20 @@ def folded_todos() -> set[str]:
     if tenant.T().todo_gate != "on":
         return set()
     return {r[0] for r in conn().execute("SELECT todo FROM todo_gate WHERE decision = 'fold' AND restored_at IS NULL")}
+
+
+def visible_todos(conv: str | dict, todos: list[dict] | None = None, folded: set[str] | None = None) -> list[tuple[str, dict]]:
+    """(todo_id, todo) pairs for a conversation excluding folded todos when todo_gate is 'on'."""
+    if isinstance(conv, dict):
+        cid = conv["id"]
+        ts = ((conv.get("summary") or {}).get("todos") or []) if todos is None else todos
+    else:
+        cid = resolve_conversation(conv)
+        ts = ((summary(cid) or {}).get("todos") or []) if todos is None else todos
+    if not ts:
+        return []
+    hidden = folded_todos() if folded is None else folded
+    return [(i, t) for i, t in zip(todo_ids(cid, ts), ts) if i not in hidden]
 
 
 def set_todo_restored(id: str, restored: bool) -> dict | None:
