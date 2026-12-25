@@ -1,6 +1,17 @@
 // node --experimental-strip-types track.check.ts: the conversation player's windows and lookups (src/lib/track.ts)
 import assert from "node:assert/strict";
-import { clock, isoLocal, rowAt, talkShare, WINDOW, windowAsk, windowLen, windowStart } from "./src/lib/track.ts";
+import {
+  clock,
+  foldShare,
+  isoLocal,
+  OTHER_SHARE,
+  rowAt,
+  talkShare,
+  WINDOW,
+  windowAsk,
+  windowLen,
+  windowStart,
+} from "./src/lib/track.ts";
 
 const from = Date.parse("2026-10-24T09:30:00");
 assert.equal(isoLocal(from), "2026-10-24T09:30:00.000");
@@ -36,6 +47,57 @@ assert.deepEqual(
   ],
 );
 assert.deepEqual(talkShare([]), []);
+
+// the share card: anonymous labels under 3% fold into one trailing 其他; named speakers stay at every share,
+// and so do anonymous labels at 3% or more
+assert.equal(OTHER_SHARE, 0.03);
+const before = [
+  { who: "我", share: 0.5 },
+  { who: "同事A", share: 0.3 },
+  { who: "S12", share: 0.12 },
+  { who: "S2", share: 0.03 },
+  { who: "同事B", share: 0.02 },
+  { who: "S3", share: 0.02 },
+  { who: "S?", share: 0.01 },
+];
+const after = foldShare(before);
+assert.deepEqual(after.slice(0, 5), before.slice(0, 5));
+assert.equal(after.length, 6);
+assert.ok("other" in after[5] && after[5].other === 2 && after[5].share > 0.029 && after[5].share < 0.031);
+assert.ok(Math.abs(after.reduce((a, b) => a + b.share, 0) - before.reduce((a, b) => a + b.share, 0)) < 1e-12);
+// one hidden speaker still folds, and the threshold itself stays
+assert.deepEqual(
+  foldShare([
+    { who: "S2", share: 0.971 },
+    { who: "S1", share: 0.029 },
+  ]),
+  [
+    { who: "S2", share: 0.971 },
+    { other: 1, share: 0.029 },
+  ],
+);
+assert.deepEqual(
+  foldShare([
+    { who: "我", share: 0.97 },
+    { who: "S2", share: 0.03 },
+  ]),
+  [
+    { who: "我", share: 0.97 },
+    { who: "S2", share: 0.03 },
+  ],
+);
+// nothing to hide: no 其他 row
+assert.deepEqual(
+  foldShare([
+    { who: "我", share: 0.98 },
+    { who: "同事A", share: 0.01 },
+  ]),
+  [
+    { who: "我", share: 0.98 },
+    { who: "同事A", share: 0.01 },
+  ],
+);
+assert.deepEqual(foldShare([]), []);
 
 assert.deepEqual([0, 83_400, 600_000, 3_723_000].map(clock), ["0:00", "1:23", "10:00", "1:02:03"]);
 console.log("track ok");

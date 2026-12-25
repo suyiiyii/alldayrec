@@ -80,7 +80,7 @@ import { labelText, likeness, speakerColor, speakerLabel } from "../lib/speakers
 import { loadStars } from "../lib/stars";
 import { toast } from "../lib/toast";
 import { markOf } from "../lib/todos";
-import { rowAt, talkShare } from "../lib/track";
+import { foldShare, rowAt, talkShare } from "../lib/track";
 
 const props = defineProps<{ id: string }>();
 const route = useRoute(),
@@ -243,8 +243,8 @@ function scrubTo(s: Stop) {
     scrollTo({ top: el.getBoundingClientRect().top + scrollY - Math.max(0, head) - 8, behavior: "instant" });
 }
 
-// who spoke how much (not counting media played aloud)
-const share = computed(() => talkShare((c.value?.rows ?? []).filter((r) => !media(r))));
+// who spoke how much (not counting media played aloud); tiny anonymous labels fold into one 其他
+const share = computed(() => foldShare(talkShare((c.value?.rows ?? []).filter((r) => !media(r)))));
 const pct = (x: number) => `${Math.max(1, Math.round(x * 100))}%`;
 
 // suggestions for the labels (names they were called, merges, voices like a named speaker): applied only by a click
@@ -813,13 +813,21 @@ function edit(label: string) {
           <div class="bar" aria-hidden="true">
             <span
               v-for="x in share"
-              :key="x.who"
-              :style="{ flexGrow: x.share, background: speakerColor(x.who) }"
+              :key="'who' in x ? x.who : 'other'"
+              :style="{
+                flexGrow: x.share,
+                background: 'who' in x ? speakerColor(x.who) : 'var(--muted)',
+              }"
             ></span>
           </div>
           <ul>
-            <li v-for="x in share" :key="x.who">
-              <Avatar :name="x.who" :size="20" />{{ speakerLabel(x.who) }}<b>{{ pct(x.share) }}</b>
+            <li v-for="x in share" :key="'who' in x ? x.who : 'other'">
+              <template v-if="'who' in x">
+                <Avatar :name="x.who" :size="20" />{{ speakerLabel(x.who) }}<b>{{ pct(x.share) }}</b>
+              </template>
+              <template v-else
+                >{{ t("conv.otherShare", { n: x.other }, x.other) }}<b>{{ pct(x.share) }}</b></template
+              >
             </li>
           </ul>
         </div>
