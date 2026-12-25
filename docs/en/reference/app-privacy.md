@@ -5,7 +5,7 @@ description: "Privacy policy for AllDayRec on iOS and Android, covering recordin
 
 # AllDayRec privacy policy
 
-This policy covers AllDayRec for iOS and Android. First effective December 5, 2026. Revised December 24, 2026. Features vary by version. The sections below apply to the features you use.
+This policy covers AllDayRec for iOS and Android. First effective December 5, 2026. Revised December 25, 2026. Features vary by version. The sections below apply to the features you use.
 
 AllDayRec has no ads and does no tracking or analytics of its own. You don’t need an account with the developer. The app does not automatically send the developer your recordings, transcripts or logs.
 
@@ -25,7 +25,7 @@ Changing the server or token, including by scanning a sign-in code, can route pe
 
 ## On-device mode where available
 
-Supported iOS builds can run the server on the phone. The Android app currently uses a self-hosted server. This mode is off by default. You can choose it during first setup. When switching modes later in Settings, force-quit and reopen the app. The on-device server uses separate settings and recording queues. It uses voiceprints on the phone to recognize speakers and stores recordings, transcripts, voiceprints and summaries there. Switching modes does not automatically upload this history to your self-hosted server.
+On iOS and Android versions that offer on-device mode, you can run the server on your phone. This mode is off by default. You can choose it during first setup. When switching modes later in Settings, force-quit and reopen the app. The on-device server uses separate settings and recording queues. It uses voiceprints on the phone to recognize speakers and stores recordings, transcripts, voiceprints and summaries there. Switching modes does not automatically upload this history to your self-hosted server.
 
 External transcription and language models are off by default. Each needs separate permission. You can use local transcription without allowing external transcription. The app contacts external models only for the uses you allow.
 
@@ -54,11 +54,11 @@ Where connection tests are available, confirming a speech test sends the OpenAI-
 
 ### Keys and withdrawal of consent
 
-On-device mode stores each service’s API key separately in the system Keychain. Each service receives its own key for authentication. Turn off external transcription to remove the speech key. Use the removal option in Settings for any previous authorization. Use “Clear settings and key” to remove the text model key. Revoking permission keeps existing recordings and transcripts and cannot recall data already sent. Each provider’s fees and retention terms apply.
+On-device mode stores each service’s API key separately. iOS uses the system Keychain. Android encrypts these credentials locally with keys protected by Android Keystore. Each service receives its own key for authentication. Turn off external transcription to remove the speech key. Use the removal option in Settings for any previous authorization. Use “Clear settings and key” to remove the text model key. Revoking permission keeps existing recordings and transcripts and cannot recall data already sent. Each provider’s fees and retention terms apply.
 
 ## Retention and deletion
 
-Both modes can keep an extra audio copy on the phone. “Keep recordings on the phone” is on by default. In Files on iOS, look under On My iPhone › AllDayRec › recordings, or EmbeddedRecorder › recordings for on-device mode. On Android, look in the recordings folder of the app-specific files directory. Turning the setting off leaves existing copies and server records in place.
+Both modes can keep an extra audio copy on the phone. “Keep recordings on the phone” is on by default. In Files on iOS, look under On My iPhone › AllDayRec › recordings, or EmbeddedRecorder › recordings for on-device mode. On Android, the extra copies are in the recordings folder in app-specific storage. Turning the setting off leaves existing copies and server records in place.
 
 If you use a recorder bean, the app tries to delete a file from it once the server confirms complete receipt. If confirmation or deletion fails, the file may remain on the recorder.
 
