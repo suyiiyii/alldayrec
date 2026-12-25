@@ -57,7 +57,7 @@ SYSTEM = """你是一个全天录音个人记忆系统的「待办准入裁判�
 1. horizon（时间跨度）：
    - "immediate"：当场或几分钟内顺手做的动作、现场微操作或即刻生活指令（如：拿/递东西、调整眼前的部件、压纸、分菜、换衣服、洗澡睡觉、问洗手间、现在拿快递、现场买单/加微信、正在进行的现场调试/粘胶/试测/渲染、当场发一下眼前文件、会议中要求「现在就存号码」等）。一旦离开此刻场景就没有提醒价值。
    - "deferred"：需要跨对话、会后、数小时后、次日或更晚才执行的事项（即使没提具体日期，如：询问进度、3D 打印或制作零件、联系审核、采购物品、会后发修改后文案/统计到群里或给对方、完成设备配置、安排后续跟进、客服安排师傅联系我等）。
-   - 显式提醒豁免：若录音者明确要求「提醒我 / 帮我记 / 记一下 / 别忘了 / 加到提醒事项」提醒自己做某事（哪怕是同晚或几十分钟后），不受时间窗限制，一律判 "deferred" 且 audience 判 "explicit_reminder"。
+   - 显式提醒一律保留（最高优先级白名单）：凡是录音者明确说出「提醒我 / 帮我记 / 记一下 / 别忘了 / 加到提醒事项」的条目一律保留，不受时间窗和其他维度限制，直接判 horizon="deferred"、status="open"、audience="explicit_reminder"、relation="me"、specificity="concrete"、decision="keep"。
    - 注意：口头说「待会/等下」，如果语境是「开完会后/回去后再办的正事」判 "deferred"；如果是「待会顺手拿一下/问一下洗手间/下楼拿东西」这种当场顺手小事判 "immediate"。
 
 2. status（对话内状态）：
@@ -115,8 +115,8 @@ def jaccard(a: str, b: str) -> float:
 
 
 def is_explicit_reminder(todo: dict[str, Any]) -> bool:
-    quote = str(todo.get("quote") or "")
-    return any(w in quote for w in EXPLICIT_REM)
+    haystack = f"{todo.get('quote') or ''} {todo.get('text') or ''}"
+    return any(w in haystack for w in EXPLICIT_REM)
 
 
 def _parse_dt(val: Any) -> dt.datetime | None:
@@ -297,15 +297,15 @@ def messages(conv: dict[str, Any], title: str | None, candidates: list[dict[str,
 
 
 def decide_5dim(dims: dict[str, str], todo: dict[str, Any] | None = None) -> bool:
-    """Strict 5-dim conjunction with explicit reminder (Q3a) horizon exemption."""
-    is_rem = dims.get("audience") == "explicit_reminder" or (todo is not None and is_explicit_reminder(todo))
-    horizon_ok = dims.get("horizon") == "deferred" or (
-        is_rem and dims.get("audience") in ("human", "explicit_reminder")
-    )
+    """Strict 5-dim conjunction; explicit reminders (提醒我/帮我记/记一下/别忘了) are unconditionally kept."""
+    if todo is not None and is_explicit_reminder(todo):
+        return True
+    if dims.get("audience") == "explicit_reminder":
+        return True
     return (
-        horizon_ok
+        dims.get("horizon") == "deferred"
         and dims.get("status") == "open"
-        and dims.get("audience") in ("human", "explicit_reminder")
+        and dims.get("audience") == "human"
         and dims.get("relation") in ("me", "to_me")
         and dims.get("specificity") == "concrete"
     )
@@ -317,7 +317,8 @@ def parse_results(
     model: str | None,
     judged_at: str,
 ) -> dict[str, dict[str, Any]]:
-    """Parse structured Gate JSON into db.put_todo_gates rows. Any missing/invalid item fails open (keep)."""
+    """Parse structured Gate JSON into db.put_todo_gates rows. Explicit reminders are force-kept;
+    any missing/invalid non-reminder item fails open (keep)."""
     by_idx: dict[int, dict[str, Any]] = {}
     if isinstance(res, dict) and isinstance(res.get("results"), list):
         for r in res["results"]:
@@ -338,6 +339,24 @@ def parse_results(
                     valid = False
                     break
                 dims[k] = v
+        if is_explicit_reminder(item["todo"]):
+            rows[tid] = {
+                "todo": tid,
+                "conv": cid,
+                "decision": "keep",
+                "l0_rule": None,
+                "horizon": "deferred",
+                "status": "open",
+                "audience": "explicit_reminder",
+                "relation": "me",
+                "specificity": "concrete",
+                "reason": (str(raw_r.get("reason") or "").strip()[:200] if isinstance(raw_r, dict) else "") or "显式提醒白名单",
+                "model": model,
+                "prompt_version": PROMPT_VERSION,
+                "fail_open": 0,
+                "judged_at": judged_at,
+            }
+            continue
         if not valid:
             rows[tid] = {
                 "todo": tid,
@@ -357,9 +376,12 @@ def parse_results(
             }
             continue
         keep = decide_5dim(dims, item["todo"])
-        # Normalize horizon for Q3a explicit reminders so stored metadata and strict_5dim stay aligned.
+        # Normalize dims for explicit_reminder audience so stored metadata and strict_5dim stay aligned.
         if keep and dims["audience"] == "explicit_reminder":
             dims["horizon"] = "deferred"
+            dims["status"] = "open"
+            dims["relation"] = dims["relation"] if dims["relation"] in ("me", "to_me") else "me"
+            dims["specificity"] = "concrete"
         rows[tid] = {
             "todo": tid,
             "conv": cid,
@@ -452,6 +474,25 @@ async def evaluate(
                     "relation": None,
                     "specificity": None,
                     "reason": _l0_reason_text(rule or "", lang),
+                    "model": None,
+                    "prompt_version": PROMPT_VERSION,
+                    "fail_open": 0,
+                    "judged_at": now,
+                }
+            )
+        elif is_explicit_reminder(t):
+            out_rows.append(
+                {
+                    "todo": tid,
+                    "conv": conv["id"],
+                    "decision": "keep",
+                    "l0_rule": None,
+                    "horizon": "deferred",
+                    "status": "open",
+                    "audience": "explicit_reminder",
+                    "relation": "me",
+                    "specificity": "concrete",
+                    "reason": "Explicit reminder whitelist" if lang == "en" else "显式提醒白名单",
                     "model": None,
                     "prompt_version": PROMPT_VERSION,
                     "fail_open": 0,

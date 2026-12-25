@@ -79,7 +79,7 @@ import { timeWeights } from "../lib/scrub";
 import { labelText, likeness, speakerColor, speakerLabel } from "../lib/speakers";
 import { loadStars } from "../lib/stars";
 import { toast } from "../lib/toast";
-import { gateReasonKey, isFolded, markOf, restoreWithUndo } from "../lib/todos";
+import { gateReasonKey, isFolded, markOf, restoreWithUndo, showGateReason } from "../lib/todos";
 import { foldShare, rowAt, talkShare } from "../lib/track";
 
 const props = defineProps<{ id: string }>();
@@ -772,9 +772,9 @@ function edit(label: string) {
                     <div class="sub">
                       <span v-if="td.gate" class="gate-tag">{{ t(gateReasonKey(td.gate)) }}</span>
                       <span
-                        v-if="td.gate?.reason && td.gate.reason !== t(gateReasonKey(td.gate))"
+                        v-if="showGateReason(td.gate, t(gateReasonKey(td.gate)))"
                         class="gate-reason"
-                        >{{ td.gate.reason }}</span
+                        >{{ td.gate!.reason }}</span
                       >
                       <span class="who"
                         ><Avatar :name="td.owner" :size="18" />{{

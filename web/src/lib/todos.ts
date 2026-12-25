@@ -64,6 +64,10 @@ export function gateReasonKey(g?: TodoGate | null): string {
   return "conv.gate.folded";
 }
 
+// Suppress duplicate reason prose for L0 rules (the localized tag already describes the rule in any UI language).
+export const showGateReason = (g: TodoGate | null | undefined, label: string) =>
+  Boolean(g && !g.l0_rule && g.reason && g.reason !== label);
+
 export async function setRestored(id: string, on: boolean) {
   await post(`/api/todos/${encodeURIComponent(id)}/restore`, undefined, on ? "PUT" : "DELETE");
   restored[id] = on;
