@@ -879,7 +879,7 @@ async def person(name: str):
     """Everything about one named speaker: their conversations newest first with what they said there, the open todos
     they own (merged as one, as /api/todos/due), and what I promised them."""
     convs = [c for c in all_conversations() if name in (c.get("participants") or [])]
-    shut, same = db.shut_todos(), db.same_todos()
+    shut, folded, same = db.shut_todos(), db.folded_todos(), db.same_todos()
     out, co, tags, picked = [], {}, {}, {}
     for c in convs:
         s = c["summary"] if (c["summary"] or {}).get("status") == "done" else {}
@@ -893,7 +893,7 @@ async def person(name: str):
             tags[t] = tags.get(t, 0) + 1
         todos = s.get("todos") or []
         for i, t in zip(db.todo_ids(c["id"], todos), todos):
-            if i in shut:
+            if i in shut or i in folded:
                 continue
             if t.get("owner") == name:
                 group = "theirs"

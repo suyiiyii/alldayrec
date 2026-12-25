@@ -493,7 +493,7 @@ async def recap_get(date: str = ""):
             return None
         r = {"date": date, "conversations": len(index), "headline": "", "highlights": [], "todos": [], "people": []}
     else:
-        closed, shut, al, auto, todos = db.closed_todos(), db.shut_todos(), db.aliases(), db.auto_marks(), []
+        closed, shut, folded, al, auto, todos = db.closed_todos(), db.shut_todos(), db.folded_todos(), db.aliases(), db.auto_marks(), []
         for x in r.get("todos") or []:
             c, s = db.conversation(x["conv"]), db.summary(x["conv"]) or {}
             ts = s.get("todos") or []
@@ -509,7 +509,7 @@ async def recap_get(date: str = ""):
                 v = {**x, **db.todo_view(c, s, *matches[0], closed, al, auto)}
             else:
                 v = {**x, "id": None} if x.get("id") else x
-            if v.get("id") not in shut:
+            if v.get("id") not in shut and v.get("id") not in folded:
                 todos.append(v)
         r["todos"] = todos
         if r.get("date"):  # due: only yesterday's recap says it (today's), and due_todos reads every summary
@@ -586,6 +586,32 @@ async def todo_marks(body: dict):
     return {"ids": ids, "mark": mark}
 
 
+@router.put("/api/todos/{todo_id}/restore")
+async def todo_restore(todo_id: str):
+    """Restore a todo folded by todo_gate back into the main lists (tenant "todo_gate": "on")."""
+    if T().todo_gate != "on":
+        raise HTTPException(404, "todo_gate is not on")
+    if not db.todo(todo_id):
+        raise HTTPException(404, "no such todo")
+    row = db.set_todo_restored(todo_id, True)
+    if not row:
+        raise HTTPException(404, "no folded gate for this todo")
+    return {"id": todo_id, "restored": True, "restored_at": row["restored_at"]}
+
+
+@router.delete("/api/todos/{todo_id}/restore")
+async def todo_unrestore(todo_id: str):
+    """Undo a restore on a todo folded by todo_gate, returning it to the folded list (tenant "todo_gate": "on")."""
+    if T().todo_gate != "on":
+        raise HTTPException(404, "todo_gate is not on")
+    if not db.todo(todo_id):
+        raise HTTPException(404, "no such todo")
+    row = db.set_todo_restored(todo_id, False)
+    if not row:
+        raise HTTPException(404, "no folded gate for this todo")
+    return {"id": todo_id, "restored": False, "restored_at": None}
+
+
 @router.post("/api/recap/{date}")
 async def recap_redo(date: str):
     """Write a day's recap again (15-20 s), e.g. after its summaries were redone."""
@@ -657,14 +683,19 @@ async def conversation(conv_id: str):
         raise HTTPException(404, "no such conversation")
     conv_id = c["id"]
     s, closed = db.summary(conv_id), db.closed_todos()
-    if s and s.get("todos"):  # each todo with its id and mark, for 完成 / 不对 (/api/todos/{id}/mark), and its automatic one
+    gate_on = T().todo_gate == "on"
+    if s and s.get("todos"):  # each todo with its id and mark, for 完成 / 不对 (/api/todos/{id}/mark), its automatic one, and its gate when on
         auto = db.auto_marks()
-        s["todos"] = [{**t, "id": i, "mark": closed.get(i), **{k: v[k] for v in [db.todo_view(c, s, i, t, closed, {}, auto)] for k in ("done_hint", "auto")}}
+        gates = db.todo_gates(conv_id) if gate_on else {}
+        s["todos"] = [{**t, "id": i, "mark": closed.get(i),
+                       **{k: v[k] for v in [db.todo_view(c, s, i, t, closed, {}, auto)] for k in ("done_hint", "auto")},
+                       **({"gate": db.gate_view(gates.get(i))} if gate_on and i in gates else {})}
                       for i, t in zip(db.todo_ids(conv_id, s["todos"]), s["todos"])]
     tags = await anyio.to_thread.run_sync(sound_events.tags, c, limiter=threads.DB)
     return {**c, "summary": s, "timeline": live.public(t) if (t := db.timeline(conv_id)) else None, "feedback": db.feedback(conv_id),
             "rows": conversation_rows(c), "standby": colocate.stood_by(c.get("device"), c["start"], c["end"]), **({"sounds": tags} if tags else {}),
-            **({"media_view": True} if T().media_view else {})}
+            **({"media_view": True} if T().media_view else {}),
+            **({"todo_gate": "on"} if gate_on else {})}
 
 
 @router.post("/api/conversation/{conv_id}/live")

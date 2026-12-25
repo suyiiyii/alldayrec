@@ -81,10 +81,10 @@ async def make(day: str) -> dict | None:
     convs = [c for c in db.conversations(day, _next(day)) if (c["summary"] or {}).get("status") == "done" and c["summary"].get("title")]
     if not convs:
         return None
-    closed = db.shut_todos()
+    closed, folded = db.shut_todos(), db.folded_todos()
     todos = [{"id": i, "conv": c["id"], "text": t.get("text") or "", "to": t.get("to"), "due": t.get("due")}
              for c in convs for ts in [c["summary"].get("todos") or []] for i, t in zip(db.todo_ids(c["id"], ts), ts)
-             if t.get("owner") == "我" and i not in closed]
+             if t.get("owner") == "我" and i not in closed and i not in folded]
     listing = "\n".join(f"#{i}{' →' + t['to'] if t['to'] else ''} {t['text']}{'（' + t['due'] + '）' if t['due'] else ''}"
                         for i, t in enumerate(todos, 1)) or "（没有）"
     msgs = [{"role": "system", "content": SYSTEM + "\n" + summary.lang_line()},

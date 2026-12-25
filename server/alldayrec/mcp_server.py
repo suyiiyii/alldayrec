@@ -167,15 +167,16 @@ def conversation(id: str) -> tuple[str, dict]:
     if "error" in c:
         raise Bad("没有这段对话：id 照抄 day / search 结果里的")
     id = c["id"]
-    s, closed = {k: v or [] for k, v in c["summary"].items()}, db.closed_todos()
+    s, closed, folded = {k: v or [] for k, v in c["summary"].items()}, db.closed_todos(), db.folded_todos()
     out = [brief({**c, "summary": s["summary"] or None})[2:]]
     for p in s["people"]:
         out.append(f"\n## {p['who']}\n" + "\n".join(f"- {x}" for x in p.get("points") or []))
     for t in s["topics"]:
         out.append(f"\n## 话题：{t.get('title')}（{hm(t.get('at'))}）\n" + "\n".join(f"- {x}" for x in t.get("points") or []))
-    if s["todos"]:
+    shown_todos = [(i, t) for i, t in zip(db.todo_ids(id, s["todos"]), s["todos"]) if i not in folded]
+    if shown_todos:
         out.append("\n## 待办\n" + "\n".join(f"- {todo(t)}  原话 {hm(t.get('at'))}：{t.get('quote', '')}"
-                                             + ("（已标记）" if i in closed else "") for i, t in zip(db.todo_ids(id, s["todos"]), s["todos"])))
+                                             + ("（已标记）" if i in closed else "") for i, t in shown_todos))
     if s["ai_requests"]:
         out.append("\n## 让 AI 做的事\n" + "\n".join(f"- {hm(t.get('at'))} {t.get('text', '')}" for t in s["ai_requests"]))
     if s["decisions"]:
@@ -191,7 +192,7 @@ def conversation(id: str) -> tuple[str, dict]:
         n = by.get(x.get("at"))
         return rows[n] if n is not None and summary.grounded(x.get("quote"), x.get("at"), rows[n:n + 3]) else None
     ev = [evidence(id, r, x.get("quote"), r and x.get("at"), kind=k, text=x.get("text", ""))
-          for k, xs in (("todo", s["todos"]), ("decision", s["decisions"])) for x in xs for r in [said(x)]]
+          for k, xs in (("todo", [t for _, t in shown_todos]), ("decision", s["decisions"])) for x in xs for r in [said(x)]]
     return "\n".join(out) + f"\n\n（原文 {row.get('sentences')} 句，用 transcript 看）", {"evidence": ev}
 
 

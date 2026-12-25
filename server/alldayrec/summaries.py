@@ -16,6 +16,7 @@ from alldayrec import split
 from alldayrec import speakers
 from alldayrec import summary
 from alldayrec import todo_auto
+from alldayrec import todo_gate
 from alldayrec import ws
 from alldayrec.core import all_conversations, conversation_rows, queue_summary, tag_counts
 from alldayrec.routes_speakers import make_profile
@@ -109,6 +110,8 @@ async def summarize_loop():
             if res["status"] == "done" and res.get("model") and not db.name_hints(c["id"]):
                 await name_hints(c, media)
             if res["status"] == "done":
+                if await gate_todos(c) and todo_gate.active():
+                    await ws.broadcast({"type": "summary", **db.summary(c["id"])})
                 await resolve_todos(c)
                 if await place.place(c):  # tenant "place" only: one more call, only summary.place written
                     await ws.broadcast({"type": "summary", **db.summary(c["id"])})  # the open page shows it
@@ -142,6 +145,22 @@ async def name_hints(c: dict, media: set[str]):
     if h["names"]:
         T().speakers["at"] = 0.0
         ws.note(f"对话 {c['start'][11:19]}：听出 {len(h['names'])} 个称呼，可在对话页确认", "state")
+
+
+async def gate_todos(c: dict) -> bool:
+    """Run L0-final + 5-dim admission gate on a newly summarized conversation's todos (todo_gate.py).
+    Only runs when tenant todo_gate is shadow or on and the summary has candidate todos; never backfills history."""
+    if not todo_gate.on():
+        return False
+    revision = db.kv(f"conversation_revision:{c['id']}")
+    try:
+        rows = await todo_gate.evaluate(c)
+    except Exception as e:
+        log.warning("todo_gate %s failed: %r", c["id"], e)
+        return False
+    if db.resolve_conversation(c["id"]) != c["id"] or db.kv(f"conversation_revision:{c['id']}") != revision:
+        return False
+    return bool(rows)
 
 
 async def resolve_todos(c: dict):
