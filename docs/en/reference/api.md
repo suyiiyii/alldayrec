@@ -228,7 +228,13 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | db.search; `before` is the start of the last one already shown. sound (music, vehicle, quiet): only those with that sound tag (sound_events.search; the tenant's sound off: ignored). | `q?` (query, string)<br>`tag?` (query, string)<br>`who?` (query, string)<br>`after?` (query, string)<br>`before?` (query, string)<br>`limit?` (query, integer)<br>`sound?` (query, string) |
+| `GET` | db.search; `before` is the start of the last one already shown. | `q?` (query, string)<br>`tag?` (query, string)<br>`who?` (query, string)<br>`after?` (query, string)<br>`before?` (query, string)<br>`limit?` (query, integer)<br>`sound?` (query, string)<br>`sort?` (query, string)<br>`exact?` (query, integer) |
+
+### `/api/transcript/window`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | Context window around a hit sentence or timestamp on a single device (db.context_window). | `conv_id?` (query, string)<br>`at?` (query, string)<br>`device?` (query, string)<br>`rowid?` (query, integer)<br>`sentence_id?` (query, string)<br>`before_n?` (query, integer)<br>`after_n?` (query, integer)<br>`around_s?` (query, number) |
 
 ### `/api/sounds/day`
 
@@ -324,6 +330,13 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 | Method | Description | Parameters |
 |---|---|---|
 | `POST` | Many todos at once: {ids, mark}, mark done or wrong, or null to drop their marks (the bulk undo). | body: JSON object |
+
+### `/api/todos/{todo_id}/restore`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `PUT` | Restore a todo folded by todo_gate back into the main lists (tenant "todo_gate": "on"). | `todo_id` (path, string) |
+| `DELETE` | Undo a restore on a todo folded by todo_gate, returning it to the folded list (tenant "todo_gate": "on"). | `todo_id` (path, string) |
 
 ### `/api/recap/{date}`
 
@@ -476,7 +489,7 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | Everything about one named speaker: their conversations newest first with what they said there, the todos they own, and what I promised them. | `name` (path, string) |
+| `GET` | Everything about one named speaker: their conversations newest first with what they said there, the open todos they own (merged as one, as /api/todos/due), and what I promised them. | `name` (path, string) |
 
 ### `/api/person/{name}/profile`
 

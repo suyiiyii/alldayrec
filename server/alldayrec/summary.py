@@ -40,7 +40,7 @@ PROMPT_VERSION = 20  # 2: tags, 3: people, 4: speech to AI told apart from speec
                      # 18: no done_hints and no open todos: the resolve pass after the summary does it (todo_auto.py)
                      # 19: used by the old media_view prompt (MEDIA_VERSION 19), never the default prompt
                      # 20: immediate words (现在、立刻、马上、待会儿、等下) get no due_date; 今天、今晚 stay today
-MEDIA_VERSION = 21  # tenant "media_view": 19 told in three kinds, media, broadcasts (broadcast_spans) and live (MEDIA_SYSTEM)
+MEDIA_VERSION = 21  # tenant "media_view": 20 told in three kinds, media, broadcasts (broadcast_spans) and live (MEDIA_SYSTEM)
 # PROMPT_VERSION and MEDIA_VERSION share one version line and never reuse a number (19 is the old media_view prompt):
 # every bump jumps to max(PROMPT_VERSION, MEDIA_VERSION) + 1; with media_view on, the summary is never below the default
 assert MEDIA_VERSION > PROMPT_VERSION, "a media_view summary on the default prompt's number would count as current"

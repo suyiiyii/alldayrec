@@ -158,6 +158,17 @@ CREATE TABLE IF NOT EXISTS todo_auto (        -- what todo_auto.py found about a
 CREATE INDEX IF NOT EXISTS todo_auto_todo ON todo_auto(todo);
 CREATE TABLE IF NOT EXISTS todo_same (       -- duplicates (todo_auto.py): each todo of a group to its first one; by: the
     id TEXT PRIMARY KEY, head TEXT NOT NULL, model TEXT, at TEXT NOT NULL);  -- model that said so, at: when
+CREATE TABLE IF NOT EXISTS todo_gate (       -- todo_gate.py: admission gate metadata per todo (todo_ids), never deletes raw todo
+    todo TEXT PRIMARY KEY, conv TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK (decision IN ('keep', 'fold')),
+    l0_rule TEXT,                            -- NULL or l0_due_now | l0_same_conv_dup | l0_cross_conv_repeat
+    horizon TEXT, status TEXT, audience TEXT, relation TEXT, specificity TEXT,
+    reason TEXT NOT NULL DEFAULT '',
+    model TEXT, prompt_version INTEGER,
+    fail_open INTEGER NOT NULL DEFAULT 0,
+    judged_at TEXT NOT NULL,
+    restored_at TEXT);                       -- non-NULL: owner restored a folded todo back to main list
+CREATE INDEX IF NOT EXISTS todo_gate_conv ON todo_gate(conv);
 CREATE TABLE IF NOT EXISTS stars (id TEXT PRIMARY KEY, conv TEXT, at TEXT NOT NULL,  -- 收藏: a final sentence (id, device, start), when;
     device TEXT, start TEXT);                       -- conv: stars from before 11-16 only (the rest: db.conv_at, as read)
 CREATE TABLE IF NOT EXISTS reports (              -- 上报问题 on one row, any state: the owner's note, the row as it read (row: JSON
@@ -180,7 +191,7 @@ CREATE TABLE IF NOT EXISTS device_gain (      -- gain.py: a device's gain from s
     source TEXT NOT NULL, note TEXT,          -- (none: 0). source: manual (set by hand), reported (by its client)
     PRIMARY KEY (device, since_ms, source));
 CREATE TABLE IF NOT EXISTS calls (            -- every ASR and LLM call: how it went and what it took, never what it said.
-    at TEXT NOT NULL, kind TEXT NOT NULL,     -- kind: final, draft (ASR); summary, split, hints, profile, recap, resolve, live, ask (LLM)
+    at TEXT NOT NULL, kind TEXT NOT NULL,     -- kind: final, draft (ASR); summary, split, hints, profile, recap, resolve, todo_gate, live, ask (LLM)
     engine TEXT NOT NULL, device TEXT,        -- engine: the provider or model; device: whose audio (ASR)
     ms INTEGER NOT NULL, error TEXT,          -- error: NULL when it answered, else its class, code and first words
     audio_s REAL, sent_s REAL,                -- ASR: the window, and what was sent of it (silences squeezed)
@@ -2127,9 +2138,10 @@ def merge_same(ids: list[str], model: str | None = None):
 
 
 def move_todos(c: sqlite3.Connection, ids: dict[str, str]):
-    """Todos given new ids (a merge, a split; old to new): their automatic marks and groups follow."""
+    """Todos given new ids (a merge, a split; old to new): their automatic marks, gate verdicts and groups follow."""
     for old, new in ids.items():
         c.execute("UPDATE todo_auto SET todo = ?, conv = ? WHERE todo = ?", (new, new.split(":", 1)[0], old))
+        c.execute("UPDATE todo_gate SET todo = ?, conv = ? WHERE todo = ?", (new, new.split(":", 1)[0], old))
         c.execute("UPDATE todo_same SET id = ? WHERE id = ?", (new, old))
         c.execute("UPDATE todo_same SET head = ? WHERE head = ?", (new, old))
 
@@ -2171,7 +2183,8 @@ def preserve_todos(conv: str, old: list[dict], new: list[dict], c: sqlite3.Conne
     so a removed action's ID (including a cached recap's) cannot be reused by another action. A mark here is one by
     hand, an automatic one (todo_auto: its evidence and undo stay shown) or a group of the same (todo_same)."""
     marks = {r[0] for r in c.execute("SELECT id FROM todo_marks WHERE conv = ? UNION SELECT todo FROM todo_auto WHERE conv = ? AND kind != 'seen'"
-                                     " UNION SELECT id FROM todo_same UNION SELECT head FROM todo_same", (conv, conv))
+                                     " UNION SELECT todo FROM todo_gate WHERE conv = ? AND restored_at IS NOT NULL"
+                                     " UNION SELECT id FROM todo_same UNION SELECT head FROM todo_same", (conv, conv, conv))
              if r[0].split(":", 1)[0] == conv}
     before = list(zip(todo_ids(conv, old), old))
     after = [{k: v for k, v in t.items() if k not in ("id", "mark")} for t in new]
@@ -2241,14 +2254,14 @@ def todo_view(conv: dict, s: dict, i: str, t: dict, closed: dict, al: dict, auto
 def due_todos(day: str) -> list[dict]:
     """My todos due on day (YYYY-MM-DD) or before and not closed, oldest due first, each with its age_days past due and
     stale: past due over 7 days, over 3 for a due said as the same or the next day (SAME_DAY). Only summaries from prompt
-    v8 on date them. Not closed: no mark, none automatic that closes it (shut_todos). Todos merged as one (todo_same)
-    are one, the newest said with a due (a due put off is the one that counts), with sources: where each was said."""
-    closed, shut, al, auto, same, newest = closed_todos(), shut_todos(), aliases(), auto_marks(), same_todos(), {}
+    v8 on date them. Not closed: no mark, none automatic that closes it (shut_todos), and not folded by todo_gate when on.
+    Todos merged as one (todo_same) are one, the newest said with a due (a due put off is the one that counts), with
+    sources: where each was said."""
+    closed, shut, folded, al, auto, same, newest = closed_todos(), shut_todos(), folded_todos(), aliases(), auto_marks(), same_todos(), {}
     for r in conn().execute("SELECT c.*, s.body FROM summaries s JOIN conversations c ON c.id = s.conversation"
                             " WHERE s.prompt_version >= 8 AND s.status = 'done'"):
         conv, s = _conversation(r), json.loads(r["body"])
-        todos = s.get("todos") or []
-        for i, t in zip(todo_ids(conv["id"], todos), todos):
+        for i, t in visible_todos(conv["id"], s.get("todos") or [], folded=folded):
             said = t.get("at") or conv["start"]
             if t.get("owner") == "我" and t.get("due_date") and i not in shut and said > newest.get(h := same.get(i, i), ("",))[0]:
                 newest[h] = (said, conv, s, i, t)
@@ -2264,11 +2277,10 @@ def due_todos(day: str) -> list[dict]:
 
 def auto_todos(since: str) -> list[dict]:
     """The todos (anyone's) closed automatically since then and not undone, one per group, the last judged first: as the
-    due list has them (todo_view) with their owner, and with sources when merged."""
-    closed, al, auto, same, out = closed_todos(), aliases(), auto_marks(), same_todos(), {}
-    for r in auto.values():
-        i = r["todo"]
-        if r["kind"] in CLOSE and r["at"] >= since and (h := same.get(i, i)) not in out and (t := todo(i)) is not None:
+    due list has them (todo_view) with their owner, and with sources when merged. Folded todos are excluded when todo_gate is on."""
+    closed, folded, al, auto, same, out = closed_todos(), folded_todos(), aliases(), auto_marks(), same_todos(), {}
+    for i, r in auto.items():
+        if r["kind"] in CLOSE and r["at"] >= since and i not in folded and (h := same.get(i, i)) not in out and (t := todo(i)) is not None:
             c = conversation(i.split(":", 1)[0])
             out[h] = {**todo_view(c, summary(c["id"]) or {}, i, t, closed, al, auto), "owner": t.get("owner")}
             if len(g := group_of(i, same)) > 1:
@@ -2277,8 +2289,110 @@ def auto_todos(since: str) -> list[dict]:
 
 
 def auto_closed_on(day: str) -> int:
-    """How many todos (groups) were closed automatically on day (YYYY-MM-DD) and stay so."""
-    return len({(r["todo"], r["kind"], r["at"]) for r in auto_marks().values() if r["kind"] in CLOSE and r["at"][:10] == day})
+    """How many todos (groups) were closed automatically on day (YYYY-MM-DD) and stay so, excluding folded todos when todo_gate is on."""
+    folded = folded_todos()
+    return len({(r["todo"], r["kind"], r["at"]) for i, r in auto_marks().items()
+                if r["kind"] in CLOSE and r["at"][:10] == day and i not in folded})
+
+
+def put_todo_gates(rows: list[dict], c: sqlite3.Connection | None = None):
+    """Persist todo_gate verdicts for one or more todos, preserving any prior owner restore."""
+    if not rows:
+        return
+    sql = (
+        "INSERT INTO todo_gate (todo, conv, decision, l0_rule, horizon, status, audience, relation, specificity,"
+        " reason, model, prompt_version, fail_open, judged_at, restored_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)"
+        " ON CONFLICT(todo) DO UPDATE SET"
+        " conv=excluded.conv, decision=excluded.decision, l0_rule=excluded.l0_rule,"
+        " horizon=excluded.horizon, status=excluded.status, audience=excluded.audience,"
+        " relation=excluded.relation, specificity=excluded.specificity, reason=excluded.reason,"
+        " model=excluded.model, prompt_version=excluded.prompt_version, fail_open=excluded.fail_open,"
+        " judged_at=excluded.judged_at, restored_at=todo_gate.restored_at"
+    )
+    params = [
+        (
+            r["todo"], r["conv"], r["decision"], r.get("l0_rule"),
+            r.get("horizon"), r.get("status"), r.get("audience"), r.get("relation"), r.get("specificity"),
+            r.get("reason") or "", r.get("model"), r.get("prompt_version"),
+            1 if r.get("fail_open") else 0,
+            r.get("judged_at") or dt.datetime.now().isoformat(timespec="seconds"),
+        )
+        for r in rows
+    ]
+    if c is not None:
+        c.executemany(sql, params)
+    else:
+        with tx() as t:
+            t.executemany(sql, params)
+
+
+def todo_gates(conv: str | None = None) -> dict[str, dict]:
+    """Todo id to raw todo_gate row dict (for one conversation or the whole store)."""
+    if conv is None:
+        cur = conn().execute("SELECT * FROM todo_gate")
+    else:
+        cur = conn().execute("SELECT * FROM todo_gate WHERE conv = ?", (resolve_conversation(conv),))
+    return {r["todo"]: dict(r) for r in cur}
+
+
+def todo_gate_row(id: str) -> dict | None:
+    """One todo's raw todo_gate row, or None."""
+    r = conn().execute("SELECT * FROM todo_gate WHERE todo = ?", (resolve_todo(id),)).fetchone()
+    return dict(r) if r else None
+
+
+def gate_view(r: dict | None) -> dict | None:
+    """A todo_gate row as the HTTP API returns it."""
+    return r and {
+        "decision": r["decision"],
+        "l0_rule": r["l0_rule"],
+        "horizon": r["horizon"],
+        "status": r["status"],
+        "audience": r["audience"],
+        "relation": r["relation"],
+        "specificity": r["specificity"],
+        "reason": r["reason"],
+        "model": r["model"],
+        "prompt_version": r["prompt_version"],
+        "fail_open": bool(r["fail_open"]),
+        "judged_at": r["judged_at"],
+        "restored": r["restored_at"] is not None,
+        "restored_at": r["restored_at"],
+    }
+
+
+def folded_todos() -> set[str]:
+    """Todo ids currently folded by todo_gate: non-empty only when the tenant's todo_gate is 'on'."""
+    if tenant.T().todo_gate != "on":
+        return set()
+    return {r[0] for r in conn().execute("SELECT todo FROM todo_gate WHERE decision = 'fold' AND restored_at IS NULL")}
+
+
+def visible_todos(conv: str | dict, todos: list[dict] | None = None, folded: set[str] | None = None) -> list[tuple[str, dict]]:
+    """(todo_id, todo) pairs for a conversation excluding folded todos when todo_gate is 'on'."""
+    if isinstance(conv, dict):
+        cid = conv["id"]
+        ts = ((conv.get("summary") or {}).get("todos") or []) if todos is None else todos
+    else:
+        cid = resolve_conversation(conv)
+        ts = ((summary(cid) or {}).get("todos") or []) if todos is None else todos
+    if not ts:
+        return []
+    hidden = folded_todos() if folded is None else folded
+    return [(i, t) for i, t in zip(todo_ids(cid, ts), ts) if i not in hidden]
+
+
+def set_todo_restored(id: str, restored: bool) -> dict | None:
+    """Restore (or un-restore) a folded todo; returns updated row dict, or None when no folded gate row exists."""
+    tid = resolve_todo(id)
+    now = dt.datetime.now().isoformat(timespec="seconds") if restored else None
+    with tx() as c:
+        cur = c.execute("UPDATE todo_gate SET restored_at = ? WHERE todo = ? AND decision = 'fold'", (now, tid))
+        if not cur.rowcount:
+            return None
+        r = c.execute("SELECT * FROM todo_gate WHERE todo = ?", (tid,)).fetchone()
+        return dict(r) if r else None
 
 
 # voices, apart pins, people bank, aliases, name hints

@@ -190,3 +190,16 @@ def test_version_flag_redoes_summaries_below_it(monkeypatch):
     on = True
     got = r.main(["--days", "1", "--version", str(r.MEDIA_VERSION)])
     assert posted == ["old"] and got["redone"] == 1, (posted, got)
+
+
+def test_calls_includes_todo_gate():
+    """resummarize.calls() includes todo_gate in the model calls ledger alongside other LLM kinds."""
+    api = lambda method, path, **params: {
+        "calls": [
+            {"kind": "summary", "n": 2, "failed": {}},
+            {"kind": "todo_gate", "n": 1, "failed": {"429": 1}},
+            {"kind": "final", "n": 9, "failed": {}},
+        ]
+    }
+    got = r.calls(api, "2026-12-25T00:00:00")
+    assert got == {"summary": {"n": 2, "failed": {}}, "todo_gate": {"n": 1, "failed": {"429": 1}}}
