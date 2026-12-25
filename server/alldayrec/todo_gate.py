@@ -22,7 +22,7 @@ log = logging.getLogger("live")
 PROMPT_VERSION = 1
 
 PURE_NOW = ("现在", "立刻", "马上", "睡觉了")
-EXPLICIT_REM = ("提醒我", "帮我记", "记一下", "别忘了")
+EXPLICIT_REM = ("提醒我", "帮我记", "记一下", "别忘了", "加到提醒事项")
 CROSS_CONV_DAYS = 7
 CROSS_CONV_MIN_QUOTE = 15
 CTX_BEFORE = 4
@@ -66,7 +66,7 @@ SYSTEM = """你是一个全天录音个人记忆系统的「待办准入裁判�
 
 3. audience（受众与来源）：
    - "human"：真实人与人交流中的请求/承诺，或录音者自言自语的真实个人计划。
-   - "explicit_reminder"：录音者明确要求 AI 或他人「帮我记一下 / 提醒我 / 记一下 / 别忘了」去做的本人后续待办。
+   - "explicit_reminder"：录音者明确要求 AI 或他人「提醒我 / 帮我记 / 记一下 / 别忘了 / 加到提醒事项」去做的本人后续待办。
    - "ai_command"：录音者在对电脑/手机上的 AI 助手、Agent 或总管下达即时执行指令（查历史记录、读录音、写代码、回滚测试、跑模型、整理文件、更新日程、短时上线等），并非人自己的待办。
    - "media_or_test"：外放音视频/播报，或明显为录音/语音识别功能测试时重复朗读的样例句。
 
@@ -140,11 +140,13 @@ def run_l0_final(
     """Deterministic L0-final pre-filter.
 
     Rules:
-      R1 (`l0_due_now`): pure-now due word unless explicit reminder word in quote.
+      R1 (`l0_due_now`): pure-now due word, skipped for explicit reminders (`EXPLICIT_REM`).
       R2 (`l0_same_conv_dup`): same conversation + same non-empty `(at, owner)` with identical short quote
-          (<= 10 norm chars) or text 2-gram Jaccard >= 0.6.
+          (<= 10 norm chars) or text 2-gram Jaccard >= 0.6. Intentionally still applies to explicit reminders:
+          when the same utterance in one conversation is extracted twice, keep one copy and fold the duplicate.
       R3 (`l0_cross_conv_repeat`): normalized quote >= 15 chars matching/containing an earlier conversation's
-          long quote within 7 days.
+          long quote within 7 days, skipped for explicit reminders (`EXPLICIT_REM`, since repeating the same
+          reminder on a later day may be a fresh request rather than an ASR test sentence).
     Does NOT hard-drop third-party items (delegated to 5-dim LLM Gate).
     """
     c_dt = _parse_dt(conv_start)
@@ -163,9 +165,10 @@ def run_l0_final(
         nt = norm(t.get("text") or "")
         at = str(t.get("at") or "").strip()
         ow = str(t.get("owner") or "").strip()
+        explicit = is_explicit_reminder(t)
 
         rule: str | None = None
-        if due and any(w in due for w in PURE_NOW) and not is_explicit_reminder(t):
+        if due and any(w in due for w in PURE_NOW) and not explicit:
             rule = "l0_due_now"
         else:
             if at:
@@ -175,7 +178,7 @@ def run_l0_final(
                     ):
                         rule = "l0_same_conv_dup"
                         break
-            if rule is None and len(nq) >= CROSS_CONV_MIN_QUOTE:
+            if rule is None and not explicit and len(nq) >= CROSS_CONV_MIN_QUOTE:
                 for prev_cid, prev_dt, prev_nq in prior:
                     if prev_cid == conv_id:
                         continue
@@ -297,7 +300,7 @@ def messages(conv: dict[str, Any], title: str | None, candidates: list[dict[str,
 
 
 def decide_5dim(dims: dict[str, str], todo: dict[str, Any] | None = None) -> bool:
-    """Strict 5-dim conjunction; explicit reminders (提醒我/帮我记/记一下/别忘了) are unconditionally kept."""
+    """Strict 5-dim conjunction; explicit reminders (`EXPLICIT_REM`) are unconditionally kept."""
     if todo is not None and is_explicit_reminder(todo):
         return True
     if dims.get("audience") == "explicit_reminder":
@@ -461,6 +464,8 @@ async def evaluate(
 
     for idx, (tid, t) in enumerate(items, 1):
         passed, rule = l0[tid]
+        # Explicit reminders bypass R1, R3, and the 5-dim LLM Gate, keeping one copy;
+        # only R2 (`l0_same_conv_dup`) still folds duplicate extractions at the same (at, owner).
         if not passed:
             out_rows.append(
                 {
