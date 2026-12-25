@@ -135,9 +135,32 @@ def test_failed_retry_waits_for_this_attempt_before_next_post(tmp_path, monkeypa
     assert result["redone"] == 2 and result["failed"] == 0 and polls[:3] == ["pending"] * 3
 
 
+def test_new_versions_leave_the_old_media_prompt_outdated(monkeypatch):
+    """Old media_view summaries at 19 are redone by both new prompts; polling accepts a higher version than asked."""
+    assert (r.PROMPT_VERSION, r.MEDIA_VERSION) == (20, 21)
+    old_media = conv("old", 19)
+    assert r.due(old_media) is None and r.due(old_media, r.MEDIA_VERSION) is None
+    assert r.due(conv("default", r.PROMPT_VERSION)) == "current"
+    assert r.due(conv("media", r.MEDIA_VERSION)) == "current", "a newer media summary is current for the default prompt too"
+    polls = []
+
+    def api(method, path, **params):
+        if path == "/api/calls":
+            return {"calls": []}
+        if method == "POST":
+            return {"status": "pending"}
+        polls.append(path)
+        return conv("old", r.MEDIA_VERSION)
+
+    monkeypatch.setattr(r.time, "sleep", lambda s: None)
+    got, hit429 = r.redo(api, old_media, 1.0, version=r.PROMPT_VERSION)
+    assert got and got["summary"]["prompt_version"] == r.MEDIA_VERSION and not hit429
+    assert polls == ["/api/conversation/old"]
+
+
 def test_version_flag_redoes_summaries_below_it(monkeypatch):
-    """A media_view tenant's backfill (--version 19): its v18 summaries are not current, and a redo waits for 19."""
-    state = {"old": conv("old", r.PROMPT_VERSION), "new": conv("new", 19)}
+    """A media_view tenant's backfill (--version MEDIA_VERSION): its previous summaries are not current, and a redo waits for it."""
+    state = {"old": conv("old", r.PROMPT_VERSION), "new": conv("new", r.MEDIA_VERSION)}
     posted = []
 
     def api(method, path, **params):
@@ -148,7 +171,7 @@ def test_version_flag_redoes_summaries_below_it(monkeypatch):
         id = path.split("/")[3]
         if method == "POST":
             posted.append(id)
-            state[id] = conv(id, 19)
+            state[id] = conv(id, r.MEDIA_VERSION)
             return {"status": "pending"}
         return {**state[id], "media_view": on}
 
@@ -157,13 +180,13 @@ def test_version_flag_redoes_summaries_below_it(monkeypatch):
     monkeypatch.setenv("LIVE_RECORD_TOKEN", "test")
     monkeypatch.setattr(r, "client", lambda *args: api)
     monkeypatch.setattr(r.time, "sleep", lambda s: None)
-    assert r.main(["--days", "1", "--dry-run"])["todo"] == 0, "18 is current without the flag"
+    assert r.main(["--days", "1", "--dry-run"])["todo"] == 0, "the default version is current without the flag"
     on = False
-    with pytest.raises(SystemExit):  # a tenant with media_view off would write 18 again and wait for 19
-        r.main(["--days", "1", "--version", "19"])
+    with pytest.raises(SystemExit):  # a tenant with media_view off would write the default version again and wait for MEDIA_VERSION
+        r.main(["--days", "1", "--version", str(r.MEDIA_VERSION)])
     with pytest.raises(SystemExit):
-        r.main(["--days", "1", "--version", "20"])
+        r.main(["--days", "1", "--version", str(r.MEDIA_VERSION + 1)])
     assert posted == []
     on = True
-    got = r.main(["--days", "1", "--version", "19"])
+    got = r.main(["--days", "1", "--version", str(r.MEDIA_VERSION)])
     assert posted == ["old"] and got["redone"] == 1, (posted, got)

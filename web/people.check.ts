@@ -12,7 +12,7 @@ const server = await createServer({
       name: "people-pages",
       transform(source, id) {
         if (!id.endsWith(".vue")) return;
-        if (/\/(Speakers|Person|VoiceGroup|SpeechExcerpt|NameCheck)\.vue$/.test(id))
+        if (/\/(Speakers|Person|VoiceGroup|SpeechExcerpt|NameCheck|TodoMarks)\.vue$/.test(id))
           return compilePage(source, id);
         return "export default { render: () => null }";
       },
@@ -115,8 +115,11 @@ const details = {
   tags: [],
   aliases: [],
   with: [other],
-  mine: [{ text: "Send slides", conversation: "one", at }],
-  theirs: [{ text: "Read agenda", conversation: "two", at: null }],
+  mine: [{ id: "one:todo", text: "Send slides", conversation: "one", at }],
+  theirs: [
+    { id: "two:todo", text: "Read agenda", conversation: "two", at: null },
+    { id: "two:deck", text: "Share deck", conversation: "two", at: null },
+  ],
   speech: [{ conv: "recent", at, quote: "Recent quote" }],
   conversations: [
     { id: "two", start: "2026-01-02T09:00:00", title: "Review", points: [], participants: [name] },
@@ -133,6 +136,7 @@ const details = {
 };
 const calls: string[] = [];
 const writes: string[] = [];
+const todoMarks: { url: string; method?: string; body?: unknown }[] = [];
 const unexpected: string[] = [];
 let wide = false;
 let changed = false;
@@ -167,6 +171,8 @@ Object.assign(globalThis, {
     setTimeout() {},
   },
   document: { addEventListener() {} },
+  addEventListener() {},
+  removeEventListener() {},
   Document: class {},
   ShadowRoot: class {},
   Audio: class {
@@ -216,6 +222,11 @@ globalThis.fetch = async (input, init) => {
       init!.signal!.addEventListener("abort", () => reject(Error("closed"))),
     );
   }
+  if (url.startsWith("/api/todos/") && url.endsWith("/mark")) {
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    todoMarks.push({ url, method: init?.method, body });
+    return Response.json({ id: decodeURIComponent(url.split("/")[3]), mark: body?.mark ?? null });
+  }
   if (url === person) return Response.json(details);
   if (url === person + "/profile") return Response.json(profile);
   if (url === person + "/speech?through=2025-12-31") return Response.json([]);
@@ -232,7 +243,7 @@ try {
   const { toasted } = await server.ssrLoadModule("/src/lib/toast.ts");
   for (const lang of ["zh", "en"]) {
     i18n.global.locale.value = lang;
-    calls.length = writes.length = 0;
+    calls.length = writes.length = todoMarks.length = 0;
     const { root, app, router } = await mount();
     const query = () => router.currentRoute.value.query;
     const tab = (key: string) => find(root, "#person-tab-" + key);
@@ -291,11 +302,55 @@ try {
     await type(chats, "", "search");
     assert.deepEqual(titles(), ["/c/two"]);
     await select("todos");
+    const tabTodos = find(root, "#person-tab-todos");
+    const countOf = (n: Node) => text(find(n, ".count")).trim();
+    assert.equal(countOf(tabTodos), "3", "the tab counts open todos");
+    assert.equal(countOf(find(root, "#theirs", "Read agenda")), "2", "the group counts open todos");
     assert.equal(find(find(root, "#mine", "Send slides"), ".from").props.href, source);
-    assert.equal(find(find(root, "#theirs", "Read agenda"), ".from").props.href, "/c/two");
+    const theirs = find(root, "#theirs", "Read agenda");
+    assert.equal(find(theirs, ".from").props.href, "/c/two");
     await select("voice");
     assert.ok(text(find(root, ".speaker")).includes("clip-base"));
     assert.equal(calls.length, before, "switching tabs and filtering use the loaded data");
+    await select("todos");
+    const marked = find(find(root, "#theirs"), ".todo", "Read agenda");
+    assert.equal(ui(marked, ".marks").length, 1, "a todo on the person page carries its 完成 / 不对 marks");
+    await click(button(marked, t("todoMarks.notTodo")));
+    await flush();
+    await flush();
+    assert.deepEqual(todoMarks, [{ url: "/api/todos/two%3Atodo/mark", method: "PUT", body: { mark: "wrong" } }]);
+    assert.equal(countOf(tabTodos), "2", "标不对后 tab 计数减少");
+    assert.equal(countOf(find(root, "#theirs", "Share deck")), "1", "标不对后分组计数减少");
+    assert.doesNotMatch(text(find(root, "#theirs")), /Read agenda/, "marked 不对, the todo leaves the person page at once");
+    assert.equal(find(root, "#mine", "Send slides").props.id, "mine", "the other list stays");
+    assert.equal(typeof toasted.undo, "function");
+    toasted.undo!();
+    await flush();
+    await flush();
+    assert.equal(todoMarks[1]?.method, "DELETE");
+    assert.equal(countOf(tabTodos), "3", "撤销后 tab 计数恢复");
+    assert.equal(countOf(find(root, "#theirs", "Read agenda")), "2", "撤销后分组计数恢复");
+    assert.equal(find(root, "#theirs", "Read agenda").props.id, "theirs", "撤销 brings it back");
+    const undone = find(find(root, "#theirs"), ".todo", "Read agenda");
+    await click(find(undone, ".check"));
+    await flush();
+    await flush();
+    assert.equal(todoMarks[2]?.url, "/api/todos/two%3Atodo/mark");
+    assert.equal(todoMarks[2]?.method, "PUT");
+    assert.deepEqual(todoMarks[2]?.body, { mark: "done" });
+    assert.equal(countOf(tabTodos), "2", "完成后 tab 计数减少");
+    assert.equal(countOf(find(root, "#theirs", "Share deck")), "1", "完成后分组计数减少");
+    assert.doesNotMatch(text(find(root, "#theirs")), /Read agenda/, "marked 完成, the todo leaves the person page at once");
+    assert.equal(toasted.msg, t("todoMarks.doneToast"));
+    assert.equal(typeof toasted.undo, "function");
+    toasted.undo!();
+    await flush();
+    await flush();
+    assert.equal(todoMarks[3]?.method, "DELETE");
+    assert.equal(countOf(tabTodos), "3", "完成后撤销恢复 tab 计数");
+    assert.equal(countOf(find(root, "#theirs", "Read agenda")), "2", "完成后撤销恢复分组计数");
+    assert.equal(find(root, "#theirs", "Read agenda").props.id, "theirs", "完成后撤销 brings it back");
+    await select("voice");
     const aliases = find(root, ".aliases");
     assert.match(text(aliases), /Alias/);
     assert.ok(!aliases.props.open);
