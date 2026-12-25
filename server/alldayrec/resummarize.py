@@ -1,12 +1,11 @@
 """Redo the summaries of the last days with the current prompt, through the running server's own path (POST
 /api/conversation/{id}/summarize, as 重新生成 does), one conversation at a time: the backfill after a prompt change.
 
-    cd server && uv run python -m alldayrec.resummarize [--days 30] [--delay 5] [--limit N] [--version 20] [--dry-run]
+    cd server && uv run python -m alldayrec.resummarize [--days 30] [--delay 5] [--limit N] [--version 21] [--dry-run]
 
 Run it on the server's host (the calls ledger it reads for 429s is by the server's clock). The token: LIVE_RECORD_TOKEN,
 else the first line on stdin (never an argument). --limit redoes only the first N (oldest first): one, a few, then all. A conversation started in the last
---days days (today included) is redone unless its summary is on --version already (summary.PROMPT_VERSION; 20,
-summary.MEDIA_VERSION, with the tenant's "media_view" on; a second run resumes where the first stopped), is still pending, or has under MIN_SPEECH_S of speech (no model call: its title is its first
+--days days (today included) is redone unless its summary is on --version already (summary.PROMPT_VERSION 20, or summary.MEDIA_VERSION 21 with the tenant's "media_view" on; a second run resumes where the first stopped), is still pending, or has under MIN_SPEECH_S of speech (no model call: its title is its first
 sentence, and a redo would drop what 立即总结 wrote). Each redo is waited for (the server keeps the old summary until
 the new one is written, and keeps it when every try fails) before the next, then --delay seconds; a model 429 in the
 calls since (GET /api/calls) doubles the delay, up to --max-delay, and a redo that went through brings it back.

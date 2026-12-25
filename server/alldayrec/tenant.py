@@ -24,7 +24,7 @@ court, rehab or LGBTQ one too (place.py SENSITIVE); off, such a place is never w
 "voice_tools" (optional, false): true lets an agent (MCP, the HTTP API) read any sentence's voiceprint and compare it
 with other sentences and the known people's (voice_tools.py): from seg_emb when kept, else from the audio. Off, those
 tools are not there. Each its own choice: one keeps everyone's voiceprints, the other lets agents read them.
-"media_view" (optional, false): true asks the summary for three kinds (summary.MEDIA_SYSTEM, prompt_version 20): media
+"media_view" (optional, false): true asks the summary for three kinds (summary.MEDIA_SYSTEM, prompt_version 21): media
 played aloud, broadcasts (announcements, navigation, prompts, music: broadcast_spans) and live speech (a call on speaker
 is live); the conversation page folds each run with its kind and 改回现场, voiceprints learn no line of either, and the
 transcripts an agent reads (MCP, 问 AI) mark them. Off, all as before.

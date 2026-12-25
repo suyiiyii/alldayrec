@@ -879,8 +879,8 @@ async def person(name: str):
     """Everything about one named speaker: their conversations newest first with what they said there, the open todos
     they own (merged as one, as /api/todos/due), and what I promised them."""
     convs = [c for c in all_conversations() if name in (c.get("participants") or [])]
-    shut, same, closed = db.shut_todos(), db.same_todos(), db.closed_todos()
-    out, co, tags, theirs, mine, seen = [], {}, {}, [], [], set()
+    shut, same = db.shut_todos(), db.same_todos()
+    out, co, tags, picked = [], {}, {}, {}
     for c in convs:
         s = c["summary"] if (c["summary"] or {}).get("status") == "done" else {}
         pts = next((p.get("points") or [] for p in s.get("people") or [] if p.get("who") == name), [])
@@ -893,18 +893,22 @@ async def person(name: str):
             tags[t] = tags.get(t, 0) + 1
         todos = s.get("todos") or []
         for i, t in zip(db.todo_ids(c["id"], todos), todos):
-            if i in shut or same.get(i, i) in seen:
+            if i in shut:
                 continue
             if t.get("owner") == name:
-                group = theirs
+                group = "theirs"
             elif t.get("owner") == "我" and t.get("to") == name:  # to: prompt v4 on; older summaries have none
-                group = mine
+                group = "mine"
             else:
                 continue
-            seen.add(same.get(i, i))
-            group.append({**t, "id": i, "mark": closed.get(i), "conversation": c["id"], "title": s.get("title"), "start": c["start"]})
+            said, h = t.get("at") or c["start"], same.get(i, i)
+            if (prior := picked.get(h)) and prior[0] >= said:
+                continue  # the newest said stands for the merged group, as db.due_todos
+            picked[h] = (said, group, {**t, "id": i, "mark": None, "conversation": c["id"], "title": s.get("title"), "start": c["start"]})
     if not convs:
         raise HTTPException(404, "no conversation with this name")
+    theirs = [row for _, group, row in picked.values() if group == "theirs"]
+    mine = [row for _, group, row in picked.values() if group == "mine"]
     top = lambda d, n: sorted(d, key=lambda k: -d[k])[:n]
     pf = db.profile(name)
     if pf and T().persona_v2 and not await anyio.to_thread.run_sync(profile_stands, pf, limiter=threads.DB):

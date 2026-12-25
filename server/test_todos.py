@@ -458,8 +458,8 @@ def test_person_page_hides_closed_and_merges_the_same(tmp_path):
                  {"owner": "S1", "text": "发资料", "at": at % 5},
                  {"owner": "我", "to": "S1", "text": "整理纪要", "at": at % 6}]
         second = [{"owner": "S1", "text": "发资料", "at": at % 7}]
-        db.put_summary({"conversation": C1, "status": "done", "prompt_version": 19, "title": "周会", "todos": first}, c)
-        db.put_summary({"conversation": C2, "status": "done", "prompt_version": 19, "title": "复盘", "todos": second}, c)
+        db.put_summary({"conversation": C1, "status": "done", "prompt_version": 20, "title": "周会", "todos": first}, c)
+        db.put_summary({"conversation": C2, "status": "done", "prompt_version": 20, "title": "复盘", "todos": second}, c)
     ids, again = db.todo_ids(C1, first), db.todo_ids(C2, second)
     db.mark_todos([ids[1]], "done")
     db.mark_todos([ids[2]], "wrong")
@@ -471,3 +471,18 @@ def test_person_page_hides_closed_and_merges_the_same(tmp_path):
     assert [t["text"] for t in p["mine"]] == ["整理纪要"]
     assert all(t["id"] and t["mark"] is None for t in p["theirs"] + p["mine"])
     assert [t["conversation"] for t in p["theirs"]] == [C2, C1], "newest of the merged group, then the open one"
+
+
+def test_person_page_keeps_the_latest_todo_of_a_merged_group_in_one_conversation(tmp_path):
+    """A merged group's todos are read in the summary's order: the later said one stands for the group."""
+    db.open_db(tmp_path / "t.db")
+    with db.tx() as c:
+        db.insert_conversation(c, dict(id=C1, start="2026-10-01T10:00:00.000", end="2026-10-01T10:30:00.000",
+                                       participants=["我", "S1"], sentences=1))
+        earlier = {"owner": "S1", "text": "发资料", "at": "2026-10-01T10:05:00.000"}
+        later = {"owner": "S1", "text": "发最新资料", "at": "2026-10-01T10:09:00.000"}
+        db.put_summary({"conversation": C1, "status": "done", "prompt_version": 20, "title": "周会", "todos": [earlier, later]}, c)
+    ids = db.todo_ids(C1, [earlier, later])
+    db.merge_same(ids)
+    p = anyio.run(person, "S1")
+    assert [(t["text"], t["id"], t["at"]) for t in p["theirs"]] == [("发最新资料", ids[1], later["at"])]

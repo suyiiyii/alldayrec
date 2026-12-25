@@ -24,7 +24,7 @@ from alldayrec.tenant import T
 log = logging.getLogger("live")
 
 MIN_SPEECH_S = 60
-PROMPT_VERSION = 19  # 2: tags, 3: people, 4: speech to AI told apart from speech to people, 5: media played aloud, 6: no "there was none" lines, fewer people,
+PROMPT_VERSION = 20  # 2: tags, 3: people, 4: speech to AI told apart from speech to people, 5: media played aloud, 6: no "there was none" lines, fewer people,
                      # 7: a todo's owner is who does it (not who said it), what I tell an AI is never a todo, 8: a todo's due_date (its due on the calendar),
                      # 9: each person's point has its sentence (people[].points_at), 10: shorter: summary 2~4 sentences, points and AI requests ≤ 30 字,
                      # 11: summary one sentence ≤ 40 字, business before chitchat; one 闲聊 topic; todos/decisions extracted independently,
@@ -38,9 +38,11 @@ PROMPT_VERSION = 19  # 2: tags, 3: people, 4: speech to AI told apart from speec
                      # instructions; numbers checked against it (faithful)
                      # 17: the hotwords (terms and named people, db.hotwords): a near-homophone in the transcript spelt as listed
                      # 18: no done_hints and no open todos: the resolve pass after the summary does it (todo_auto.py)
-                     # 19: immediate words (现在、立刻、马上、待会儿、等下) get no due_date; 今天、今晚 stay today
-MEDIA_VERSION = 20  # tenant "media_view": 19 told in three kinds, media, broadcasts (broadcast_spans) and live (MEDIA_SYSTEM)
-# shortcut: one number above PROMPT_VERSION; a new default prompt (20) needs this one moved past it too
+                     # 19: used by the old media_view prompt (MEDIA_VERSION 19), never the default prompt
+                     # 20: immediate words (现在、立刻、马上、待会儿、等下) get no due_date; 今天、今晚 stay today
+MEDIA_VERSION = 21  # tenant "media_view": 19 told in three kinds, media, broadcasts (broadcast_spans) and live (MEDIA_SYSTEM)
+# PROMPT_VERSION and MEDIA_VERSION share one version line and never reuse a number (19 is the old media_view prompt):
+# every bump jumps to max(PROMPT_VERSION, MEDIA_VERSION) + 1; with media_view on, the summary is never below the default
 assert MEDIA_VERSION > PROMPT_VERSION, "a media_view summary on the default prompt's number would count as current"
 # Who each line is said to, and media played aloud: shared with split.py, which must not take dictation to an AI for
 # a talk with someone
