@@ -75,6 +75,7 @@ Each piece with raw scores also records two flags. `diarization.pyannote_reviewe
 | `sound_wrong` | 「不对」 (wrong) marks on sound tags: the device, start and end ms, the event, the model it came from, the conversation id (none for a stretch of the sound bar outside conversations); see [Sound events](#sound-events-sound-events) below |
 | `feedback` | Users' corrections to summaries |
 | `todo_marks` | 「完成」 (Done) or 「不对」 (Wrong) marks on to-dos (since v0.2.0) |
+| `todo_gate` | To-do admission gate metadata (written when `todo_gate` is `shadow` or `on`): 5-dim verdicts, keep/fold decision, L0 rule or reason, model, prompt version, fail-open flag and user restore timestamp; raw to-dos stay intact |
 | `stars` | Starred sentences: the sentence id, device and start, its conversation (only stars from before this change have one; the rest are looked up when read, as for reports), when it was starred (since v0.3.0) |
 | `reports` | 「上报问题」 (Report a problem): the note, when it was reported, the page (live or conversation), the sentence id, device and start, (its conversation is not stored: it is looked up when read, as the closed conversation on that device whose span holds the start; none means the conversation is still going on, or the row is in no conversation), and the row as it read then (text, speaker, start and end, draft or final, device, ASR engine) |
 | `mcp_links` | AI connection links: the name, the secret's SHA-256 hash and first 8 characters, when it was created and last used; never the secret itself (since v0.4.0) |

@@ -162,6 +162,8 @@ REQUESTS = {
     ("PUT", "/api/todos/{todo_id}/mark"): ("PUT", f"/api/todos/{TODO}/mark", dict(json={"mark": "done"})),
     ("DELETE", "/api/todos/{todo_id}/mark"): ("DELETE", f"/api/todos/{TODO}/mark", {}),
     ("POST", "/api/todos/marks"): ("POST", "/api/todos/marks", dict(json={"ids": [TODO], "mark": "wrong"})),
+    ("PUT", "/api/todos/{todo_id}/restore"): ("PUT", f"/api/todos/{TODO}/restore", {}),
+    ("DELETE", "/api/todos/{todo_id}/restore"): ("DELETE", f"/api/todos/{TODO}/restore", {}),
     ("POST", "/api/recap/{date}"): ("POST", f"/api/recap/{TODAY}", {}),
     ("GET", "/api/tags"): ("GET", "/api/tags", {}),
     ("GET", "/api/conversation/{conv_id}"): ("GET", f"/api/conversation/{CID}", {}),

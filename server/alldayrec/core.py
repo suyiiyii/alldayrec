@@ -64,15 +64,16 @@ def conversation_rows(c: dict) -> list[dict]:
     return db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device"))
 
 
-def queue_summary(c: dict, keep: bool = False):
+def queue_summary(c: dict, keep: bool = False, redo: bool = False):
     """keep: the current summary stays until the new one is written. Only the newest request may replace it.
+    redo: manual regeneration or resummarize (never triggers todo_gate backfill on existing conversations).
     Generations live with the tenant's queue/workers; a restart drops all of them together."""
     old = db.summary(c["id"]) if keep else None
     if not old or old["status"] != "done" and not (old.get("title") or old.get("todos")):
         db.put_summary({"conversation": c["id"], "status": "pending", "error": None})
     elif old.get("error"):
         db.put_summary({**old, "error": None})
-    enqueue_summary(c)
+    enqueue_summary({**c, "_redo": True} if redo else c)
 
 
 def enqueue_summary(c: dict):

@@ -380,6 +380,20 @@
       "hint": "Guessed by AI from the sentences and the sound around; may be wrong"
     },
     "todos": "To-dos",
+    "gate": {
+      "foldedCount": "Folded {n} item | Folded {n} items",
+      "restore": "Restore",
+      "restoredToast": "Restored to to-dos",
+      "l0DueNow": "Immediate",
+      "l0SameConvDup": "Duplicate",
+      "l0CrossConvRepeat": "Repeated",
+      "aiOrMedia": "AI / media",
+      "closed": "Already done",
+      "thirdParty": "Others",
+      "immediate": "Immediate",
+      "vague": "Non-actionable",
+      "folded": "Folded"
+    },
     "aiRequests": "Tasks for the AI · {n}",
     "decisions": "Decisions",
     "people": "Points by person",
