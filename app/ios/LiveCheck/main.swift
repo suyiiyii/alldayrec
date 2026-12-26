@@ -312,4 +312,42 @@ check(perfSum, 50_000_000.0, "5000-piece ledger sum")
 check(perfMs < 200, true, "5000-piece tick lookup took \(perfMs) ms")
 print(String(format: "today perf: 5000 pieces, 10000 tick lookups in %.2f ms", perfMs))
 
+// MARK: deleted piece snapshot (RecordingToday.addDeleted reads the piece before Uploader.keep removes it)
+
+do {
+  let fm = FileManager.default
+  let root = fm.temporaryDirectory.appendingPathComponent("livecheck-\(UUID().uuidString)")
+  let queueDir = root.appendingPathComponent("queue")
+  let pieceDir = root.appendingPathComponent("pieces")
+  try! fm.createDirectory(at: queueDir, withIntermediateDirectories: true)
+  try! fm.createDirectory(at: pieceDir, withIntermediateDirectories: true)
+  let suite = "livecheck-\(UUID().uuidString)"
+  let prefs = UserDefaults(suiteName: suite)!
+  defer {
+    try? fm.removeItem(at: root)
+    prefs.removePersistentDomain(forName: suite)
+  }
+  let start: Int64 = 1_800_000_000_000
+  func oggPage(granule: UInt64) -> [UInt8] {
+    var p = Array("OggS".utf8)
+    p += [0, 0x04]  // version 0, EOS
+    for i in 0..<8 { p.append(UInt8((granule >> (8 * UInt64(i))) & 0xff)) }
+    p += [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]  // serial, sequence, crc
+    p += [1, 2, 0xAB, 0xCD]  // one segment of two bytes
+    return p
+  }
+  // A recorder piece's duration is its final Ogg page: once the file is gone the seconds cannot be recovered.
+  let piece = pieceDir.appendingPathComponent("\(start)@LR-P1-0001.ogg")
+  try! Data(oggPage(granule: 96_000)).write(to: piece)
+  RecordingToday.bootstrap(queue: queueDir, archive: nil, prefs: prefs, now: start)
+  RecordingToday.flush()
+  check(RecordingToday.seconds(now: start, queue: queueDir, archive: nil, prefs: prefs), 0, "today starts empty")
+  RecordingToday.addDeleted(piece)
+  try! fm.removeItem(at: piece)  // Uploader.keep deletes the file right after addDeleted returns
+  RecordingToday.flush()
+  let dayKey = GlanceDay().key(start)
+  check(RecordingToday.seconds(now: start, queue: queueDir, archive: nil, prefs: prefs), 2, "deleted piece keeps its seconds")
+  check((prefs.dictionary(forKey: "glanceDeleted")?[dayKey] as? NSNumber)?.doubleValue, 2.0, "deleted seconds persisted")
+}
+
 print("livecheck ok")
