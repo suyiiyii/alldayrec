@@ -1,11 +1,13 @@
-/* R2C 1.2 dual-color (D1 Red=led0, Green=led2) charging LED & USB plug/unplug buzzer cue.
- * - While on USB (zero battery impact):
- *     * LR_CHARGING: smooth 2.4 s hardware NRF_PWM1 breathing on Red (led0)
- *     * LR_CHARGED:  soft 28 % steady Green (led2)
- * - USB transitions:
- *     * Plug in  (0 -> 1): 1 crisp 80 ms beep on BZ1
- *     * Unplug   (1 -> 0): 2 crisp 60 ms beeps on BZ1
- * - On battery: NRF_PWM1 stopped & disconnected (0 uA), returning control to normal 30 ms green status flashes.
+/* R2C 1.2 UX v2: Dual-color LED (D1 Red=led0 P1.13, Green=led2 P1.15) + USB plug/unplug buzzer cue.
+ * LED priority stack (highest -> lowest):
+ *   1. USB charging (LR_CHARGING)        : Red 2.43 s smooth hardware breathing (NRF_PWM1, works ON & OFF!)
+ *   2. USB full     (LR_CHARGED)         : Green 28 % calm steady light (NRF_PWM1)
+ *   3. On battery + unbound (bonds == 0) : Green 2.43 s smooth hardware breathing (NRF_PWM1, BLE pairing mode)
+ *   4. On battery + low batt / store err : Red 30 ms subtle blink every 5 s (GPIO, PWM off)
+ *   5. On battery + bound + normal       : COMPLETELY OFF (stealth mode on collar, 0 uA PWM!)
+ * USB buzzer cues (Scheme B: never pauses recording):
+ *   - USB plugged in  (0 -> 1): 1 crisp 80 ms beep
+ *   - USB unplugged   (1 -> 0): 2 crisp 60 ms beeps
  */
 #ifndef CHARGE_CUE_H
 #define CHARGE_CUE_H
@@ -16,6 +18,7 @@
 #include <hal/nrf_power.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/kernel.h>
+#include <zephyr/sys/atomic.h>
 
 #include "buzzer.h"
 #include "led.h"
@@ -30,12 +33,27 @@
     (DT_GPIO_PIN(DT_ALIAS(alias), gpios) +                                                     \
      (DT_SAME_NODE(DT_GPIO_CTLR(DT_ALIAS(alias), gpios), DT_NODELABEL(gpio1)) ? 32u : 0u))
 
+enum {
+    CHG_LED_OFF = 0,
+    CHG_LED_RED_BREATH = 1,
+    CHG_LED_GRN_STEADY = 2,
+    CHG_LED_GRN_BREATH = 3,
+};
+
+extern atomic_t chg_cue_suspended;
+
+void charge_cue_suspend(bool on);
+bool charge_cue_poll(bool led_suppressed, bool unbound, bool low_batt, bool store_err);
+
+#ifdef CHARGE_CUE_IMPL
+atomic_t chg_cue_suspended;
 static uint16_t chg_seq_up[CHG_BREATH_N];
 static uint16_t chg_seq_dn[CHG_BREATH_N];
-static uint16_t chg_seq_steady[1] = {CHG_PWM_POL | 70u}; /* ~28 % soft steady green when full */
+static uint16_t chg_seq_steady[1] = {CHG_PWM_POL | 70u}; /* ~28 % soft steady green */
 static bool chg_seq_ready;
 static bool chg_prev_usb;
-static uint8_t chg_led_mode; /* 0 = off/battery, 1 = red breathing, 2 = green steady */
+static uint8_t chg_led_mode;
+static uint8_t chg_err_ticks;
 
 static void chg_pwm_stop(void)
 {
@@ -51,7 +69,7 @@ static void chg_pwm_stop(void)
     CHG_PWM->PSEL.OUT[0] = 0xFFFFFFFFu;
     set_led_red(false);
     set_led_blue(false);
-    chg_led_mode = 0;
+    chg_led_mode = CHG_LED_OFF;
 }
 
 static void chg_pwm_start(uint32_t pin, uint16_t *s0, uint32_t c0, uint16_t *s1, uint32_t c1, uint32_t refresh)
@@ -83,7 +101,7 @@ static void chg_init_tables(void)
     if (chg_seq_ready) {
         return;
     }
-    /* Quadratic perceptual gamma curve: 3..230 / 250 -> silky inhale/exhale over 2.43 s */
+    /* Quadratic perceptual gamma curve: 3..230 / 250 -> silky 2.43 s inhale/exhale */
     for (uint32_t i = 0; i < CHG_BREATH_N; i++) {
         uint32_t d = 3u + (227u * i * i) / ((CHG_BREATH_N - 1u) * (CHG_BREATH_N - 1u));
         chg_seq_up[i] = CHG_PWM_POL | (uint16_t)d;
@@ -92,8 +110,18 @@ static void chg_init_tables(void)
     chg_seq_ready = true;
 }
 
-/* Poll every ~250 ms from main loop. Returns true while USB LED owns D1 (caller skips normal status flashes). */
-static inline bool charge_cue_poll(bool led_suppressed)
+void charge_cue_suspend(bool on)
+{
+    if (on) {
+        atomic_set(&chg_cue_suspended, 1);
+        chg_pwm_stop();
+    } else {
+        atomic_set(&chg_cue_suspended, 0);
+    }
+}
+
+/* Poll every ~250 ms from main loop (or lr_switch_park when OFF on USB). */
+bool charge_cue_poll(bool led_suppressed, bool unbound, bool low_batt, bool store_err)
 {
     chg_init_tables();
     bool now_usb = nrf_power_usbregstatus_vbusdet_get(NRF_POWER);
@@ -109,25 +137,51 @@ static inline bool charge_cue_poll(bool led_suppressed)
         (void)buzzer_beep(60);
     }
 
-    if (!now_usb || led_suppressed) {
-        if (chg_led_mode != 0) {
+    if (atomic_get(&chg_cue_suspended)) {
+        return true;
+    }
+    if (led_suppressed) {
+        if (chg_led_mode != CHG_LED_OFF) {
             chg_pwm_stop();
         }
-        return false;
+        return true;
     }
 
-    uint8_t want = (lr_charge() == LR_CHARGED) ? 2u : 1u;
+    uint8_t want = CHG_LED_OFF;
+    if (now_usb) {
+        want = (lr_charge() == LR_CHARGED) ? CHG_LED_GRN_STEADY : CHG_LED_RED_BREATH;
+    } else if (unbound) {
+        want = CHG_LED_GRN_BREATH; /* Waiting for BLE pairing: Green breathing LED */
+    }
+
     if (want != chg_led_mode) {
-        if (want == 1u) {
-            /* Charging: 2.43 s smooth Red breathing on D1 (led0 = P1.13) */
+        if (want == CHG_LED_RED_BREATH) {
             chg_pwm_start(CHG_DT_PIN(led0), chg_seq_up, CHG_BREATH_N, chg_seq_dn, CHG_BREATH_N, 18u);
-        } else {
-            /* Fully charged: calm 28 % steady Green on D1 (led2 = P1.15) */
+        } else if (want == CHG_LED_GRN_STEADY) {
             chg_pwm_start(CHG_DT_PIN(led2), chg_seq_steady, 1u, chg_seq_steady, 1u, 10u);
+        } else if (want == CHG_LED_GRN_BREATH) {
+            chg_pwm_start(CHG_DT_PIN(led2), chg_seq_up, CHG_BREATH_N, chg_seq_dn, CHG_BREATH_N, 18u);
+        } else {
+            chg_pwm_stop();
         }
         chg_led_mode = want;
     }
+
+    /* On battery + bound: stealth OFF unless low battery or Flash error (30 ms subtle Red blink every 5 s) */
+    if (want == CHG_LED_OFF) {
+        if (low_batt || store_err) {
+            if (++chg_err_ticks >= 20u) { /* 20 x 250 ms = 5.0 s */
+                chg_err_ticks = 0;
+                set_led_red(true);
+                k_msleep(30);
+                set_led_red(false);
+            }
+        } else {
+            chg_err_ticks = 0;
+        }
+    }
     return true;
 }
+#endif
 
 #endif

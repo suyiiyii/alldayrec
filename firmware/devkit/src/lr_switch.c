@@ -40,6 +40,11 @@
 #ifdef CONFIG_LR_SWITCH_KEY
 #include "buzzer.h"
 #include "lib/battery/battery.h"
+#ifdef CONFIG_LR_CHARGE_LED_CUE
+#include <zephyr/bluetooth/bluetooth.h>
+#include "charge_cue.h"
+#include "lr_store.h"
+#endif
 #endif
 
 #if DT_NODE_HAS_PROP(LR_USER, sw_gpios)  // LR-N5-S's key (lr_n5s.overlay)
@@ -102,11 +107,97 @@ bool lr_switch_read(void)
 #ifdef CONFIG_LR_SWITCH_KEY
 #define KEY_OFF 0x5703B0FF
 #define KEY_PARKED 0x5703BA4C
+#define KEY_UNPAIR 0x5703FA14
+#define KEY_ULTRA_MS 10000
 // KEY_OFF: this restart is a long press's stop; KEY_PARKED: the park's (off() under CONFIG_LR_SWITCH_KEY_OFF_MV), a
-// press or USB. A cold start's RAM fails both
+// press or USB; KEY_UNPAIR: 10 s unpair triggered while stopped on USB (cleared right after bt_enable()).
 static __noinit uint32_t key_off;
+static __noinit uint32_t key_unpair;
 static struct lr_key key;
 
+#ifdef CONFIG_LR_CHARGE_LED_CUE
+static bool key_long_armed;
+static bool key_ultra_fired;
+
+static void cue_on(void)
+{
+    charge_cue_suspend(true);
+    set_led_blue(true); /* Green on R2C */
+    buzzer_beep(40);
+    k_msleep(60);
+    buzzer_beep(40);
+    k_msleep(260);
+    set_led_blue(false);
+    charge_cue_suspend(false);
+}
+
+static void cue_off(void)
+{
+    charge_cue_suspend(true);
+    set_led_red(true);
+    buzzer_beep(120);
+    k_msleep(650);
+    set_led_red(false);
+}
+
+static void cue_unpair(void)
+{
+    charge_cue_suspend(true);
+    for (int i = 0; i < 3; i++) {
+        set_led_red((i & 1) == 0);
+        set_led_blue((i & 1) != 0);
+        buzzer_beep(60);
+        k_msleep(70);
+    }
+    set_led_red(false);
+    set_led_blue(false);
+    charge_cue_suspend(false);
+}
+
+static void cue_status(void)
+{
+    charge_cue_suspend(true);
+    bool warn = lr_battery_low_warn() || lr_store_err() != 0;
+    if (warn) {
+        for (int i = 0; i < 2; i++) {
+            set_led_red(true);
+            buzzer_segment();
+            k_msleep(100);
+            set_led_red(false);
+            k_msleep(90);
+        }
+    } else {
+        set_led_blue(true); /* Green on R2C */
+        buzzer_segment();
+        k_msleep(180);
+        set_led_blue(false);
+    }
+    charge_cue_suspend(false);
+}
+
+static void cue_stopped_tap(void)
+{
+    charge_cue_suspend(true);
+    set_led_red(true);
+    buzzer_segment();
+    k_msleep(120);
+    set_led_red(false);
+    charge_cue_suspend(false);
+}
+
+void lr_switch_finish_unpair(void)
+{
+    if (key_unpair == KEY_UNPAIR) {
+        key_unpair = 0;
+        bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
+        lr_log(LR_FORGET, 1, 0, 0);
+    }
+}
+#else
+void lr_switch_finish_unpair(void) {}
+#endif
+
+#ifndef CONFIG_LR_CHARGE_LED_CUE
 /* n beeps (buzzer_segment, <= 20 ms each; silent while CONFIG_LR_BUZZER_DUTY_MAX is 0), each with a flash of led2
  * (R1: LED_G): 1 a short press while recording, 2 recording from now on, 3 stopped */
 static void hint(int n)
@@ -119,6 +210,7 @@ static void hint(int n)
         k_msleep(150);
     }
 }
+#endif
 
 /* Stopped on battery: System OFF once the key has been up for two reads (read with its pull-up on for 10 us only, so a
  * key stuck down costs no 0.23 mA through it), then SENSE armed for the next press: never down, or it would wake at
@@ -145,9 +237,57 @@ static void off(void)
     lr_power_off(park);
 }
 
-/* Recording: SHORT 1 beep, LONG 3 and a restart into stopped (System OFF, or up on USB) */
+/* Recording poll (every 50 ms) */
 static void poll(struct k_work *w)
 {
+#ifdef CONFIG_LR_CHARGE_LED_CUE
+    bool pressed = on();
+    key.n = pressed == key.raw ? key.n + 1 : 1;
+    key.raw = pressed;
+    if (key.n >= LR_KEY_READS) {
+        if (!pressed) {
+            bool was_ultra = key_ultra_fired;
+            bool was_long = key_long_armed;
+            bool was_short = key.down && key.armed && !key.woke && !was_long && !was_ultra;
+            key.down = false;
+            key.armed = true;
+            key.woke = false;
+            key.held = 0;
+            key_long_armed = false;
+            key_ultra_fired = false;
+            if (was_long && !was_ultra) {
+                is_off = true;
+                cue_off();
+                lr_power_stop();
+                key_off = KEY_OFF;
+                restart(false, LR_SWITCH_RESTART);
+            } else if (was_short) {
+                cue_status();
+            }
+        } else {
+            key.down = true;
+            if (key.armed) {
+                if (key.held < KEY_ULTRA_MS) {
+                    key.held += LR_SWITCH_POLL_MS;
+                }
+                if (!key_long_armed && !key_ultra_fired && key.held >= CONFIG_LR_SWITCH_KEY_LONG_MS) {
+                    key_long_armed = true;
+                    charge_cue_suspend(true);
+                    set_led_red(true); /* visual confirmation: 2 s reached, release to power off or keep holding to 10 s */
+                }
+                if (!key_ultra_fired && key.held >= KEY_ULTRA_MS) {
+                    key_ultra_fired = true;
+                    key_long_armed = false;
+                    bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
+                    lr_log(LR_FORGET, 1, 0, 0);
+                    cue_unpair(); /* 3 rapid beeps -> immediately enters Green Breathing pairing mode! */
+                }
+            }
+        }
+    }
+    k_work_reschedule(k_work_delayable_from_work(w), K_MSEC(LR_SWITCH_POLL_MS));
+    return;
+#else
     int e = lr_key_step(&key, on());
     if (e == LR_KEY_SHORT) {
         hint(1);
@@ -161,6 +301,7 @@ static void poll(struct k_work *w)
     lr_power_stop();
     key_off = KEY_OFF;
     restart(false, LR_SWITCH_RESTART);
+#endif
 }
 static K_WORK_DELAYABLE_DEFINE(poll_work, poll);
 
@@ -203,6 +344,33 @@ bool lr_switch_boot(void)
     if (!parked && (reas & (POWER_RESETREAS_OFF_Msk | resets)) != POWER_RESETREAS_OFF_Msk) {
         return record();
     }
+#ifdef CONFIG_LR_CHARGE_LED_CUE
+    /* Woken from OFF by SW1: holding straight to 2 s turns ON in 1 step (no noisy 3-beep false alarm!);
+     * a quick short tap gives 1 brief Red flash+beep ("currently OFF") and waits 5 s before sleeping back. */
+    key = (struct lr_key)LR_KEY_WOKEN;
+    bool woke_released = false;
+    for (int t = 0; t < LR_KEY_WAKE_MS; t += LR_SWITCH_POLL_MS) {
+        int r = wake_read();
+        if (r < 0) {
+            NRF_POWER->RESETREAS = reas;
+            lr_log(LR_SWITCH, 0, LR_SWITCH_PARKED, 0);
+            return false;
+        }
+        bool was_woke = key.woke;
+        int e = lr_key_step(&key, r);
+        if (was_woke && !key.woke && !woke_released) {
+            woke_released = true;
+            cue_stopped_tap();
+        } else if (e == LR_KEY_SHORT) {
+            cue_stopped_tap();
+        } else if (e == LR_KEY_LONG) {
+            cue_on();
+            return record();
+        }
+    }
+    off();
+    return false;
+#else
     int e = lr_key_wake(&key, wake_read, hint);
     if (e == LR_KEY_LONG) {
         return record();
@@ -214,12 +382,71 @@ bool lr_switch_boot(void)
     }
     off();
     return false;  // not reached
+#endif
 }
 
-/* Stopped on USB: SHORT 3 beeps, LONG 2 and a restart into recording; the cable out: System OFF */
+/* Stopped on USB: charging breathing LED works here too! SHORT = status tap, LONG 2s = start recording, ULTRA 10s = unpair */
 void lr_switch_park(void)
 {
     int gone = 0;
+#ifdef CONFIG_LR_CHARGE_LED_CUE
+    int sub = 0;
+    key_long_armed = false;
+    key_ultra_fired = false;
+    for (;;) {
+        k_msleep(LR_SWITCH_POLL_MS);
+        watchdog_feed();
+        if ((sub++ % 5) == 0) {
+            charge_cue_poll(false, false, false, false); /* 250 ms: charging Red breath / full Green steady + USB beeps */
+        }
+        gone = vbus() ? 0 : gone + 1;
+        bool pressed = on();
+        key.n = pressed == key.raw ? key.n + 1 : 1;
+        key.raw = pressed;
+        if (key.n >= LR_KEY_READS) {
+            if (!pressed) {
+                bool was_long = key_long_armed;
+                bool was_ultra = key_ultra_fired;
+                bool was_short = key.down && key.armed && !key.woke && !was_long && !was_ultra;
+                key.down = false;
+                key.armed = true;
+                key.woke = false;
+                key.held = 0;
+                key_long_armed = false;
+                key_ultra_fired = false;
+                if (was_long && !was_ultra) {
+                    cue_on();
+                    restart(true, LR_SWITCH_RESTART);
+                } else if (was_short) {
+                    cue_stopped_tap();
+                }
+            } else {
+                key.down = true;
+                if (key.armed) {
+                    if (key.held < KEY_ULTRA_MS) {
+                        key.held += LR_SWITCH_POLL_MS;
+                    }
+                    if (!key_long_armed && !key_ultra_fired && key.held >= CONFIG_LR_SWITCH_KEY_LONG_MS) {
+                        key_long_armed = true;
+                        charge_cue_suspend(true);
+                        set_led_blue(true); /* Green cue: 2 s reached, release to start recording */
+                    }
+                    if (!key_ultra_fired && key.held >= KEY_ULTRA_MS) {
+                        key_ultra_fired = true;
+                        key_long_armed = false;
+                        cue_unpair();
+                        key_unpair = KEY_UNPAIR;
+                        restart(true, LR_SWITCH_RESTART);
+                    }
+                }
+            }
+        }
+        if (gone >= VBUS_GONE) {
+            charge_cue_poll(false, false, false, false); /* play 2 unplug beeps before sleeping */
+            off();
+        }
+    }
+#else
     for (;;) {
         k_msleep(LR_SWITCH_POLL_MS);
         watchdog_feed();
@@ -236,6 +463,7 @@ void lr_switch_park(void)
             off();
         }
     }
+#endif
 }
 #else
 static void power_off(void)
