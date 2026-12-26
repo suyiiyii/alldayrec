@@ -2613,7 +2613,9 @@ final class BeanSync {
     let start = f.at(runFrom)
     // one atomic write: a piece is whole or not there (Uploader takes <start>@<tag>.ogg)
     do {
-      try Store.oggOpus(run, frameMs: Bean.frameMs, channels: 2).write(to: chunks.appendingPathComponent("\(start)@\(tag).ogg"), options: .atomic)
+      let dest = chunks.appendingPathComponent("\(start)@\(tag).ogg")
+      try Store.oggOpus(run, frameMs: Bean.frameMs, channels: 2).write(to: dest, options: .atomic)
+      Store.pieceCreated?(dest)
       writeFailed = false
     } catch {  // its units are dropped, not marked had: asked for again as a gap (Android: the session ends)
       if !writeFailed { log("bean_piece", "录音豆的一段写不进手机（\(error)），这段之后再从豆子上取", "warn") }

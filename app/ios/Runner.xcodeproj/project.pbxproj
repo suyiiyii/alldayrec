@@ -35,6 +35,11 @@
 		5A776A000000000000000006 /* RecordingActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A776A000000000000000002 /* RecordingActivity.swift */; };
 		5A776A000000000000000007 /* LiveActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A776A000000000000000003 /* LiveActivityWidget.swift */; };
 		5A776A000000000000000008 /* LiveActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 5A776A000000000000000001 /* LiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		5B776A000000000000000002 /* GlanceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B776A000000000000000001 /* GlanceModel.swift */; };
+		5B776A000000000000000003 /* GlanceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B776A000000000000000001 /* GlanceModel.swift */; };
+		5B776A000000000000000005 /* RecordingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B776A000000000000000004 /* RecordingViews.swift */; };
+		5B776A000000000000000006 /* RecordingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B776A000000000000000004 /* RecordingViews.swift */; };
+		5B776A000000000000000008 /* live-activity-silent.aiff in Resources */ = {isa = PBXBuildFile; fileRef = 5B776A000000000000000007 /* live-activity-silent.aiff */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -118,6 +123,9 @@
 		5A776A000000000000000002 /* RecordingActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingActivity.swift; sourceTree = "<group>"; };
 		5A776A000000000000000003 /* LiveActivityWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityWidget.swift; sourceTree = "<group>"; };
 		5A776A000000000000000004 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		5B776A000000000000000001 /* GlanceModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlanceModel.swift; sourceTree = "<group>"; };
+		5B776A000000000000000004 /* RecordingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingViews.swift; sourceTree = "<group>"; };
+		5B776A000000000000000007 /* live-activity-silent.aiff */ = {isa = PBXFileReference; lastKnownFileType = audio.aiff; path = "live-activity-silent.aiff"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -185,6 +193,8 @@
 			children = (
 				5A776A000000000000000002 /* RecordingActivity.swift */,
 				5A776A000000000000000003 /* LiveActivityWidget.swift */,
+				5B776A000000000000000001 /* GlanceModel.swift */,
+				5B776A000000000000000004 /* RecordingViews.swift */,
 				5A776A000000000000000004 /* Info.plist */,
 			);
 			path = LiveActivity;
@@ -212,6 +222,7 @@
 				1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */,
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
+				5B776A000000000000000007 /* live-activity-silent.aiff */,
 				A1B2C3D42F0000000000A002 /* Recorder.swift */,
 				A1B2C3D42F0000000000A004 /* OggOpus.swift */,
 				A1B2C3D42F0000000000A006 /* Store.swift */,
@@ -380,6 +391,7 @@
 				A1B2C3D42F0000000000A015 /* PrivacyInfo.xcprivacy in Resources */,
 				97C146FC1CF9000F007C117D /* Main.storyboard in Resources */,
 				E1F2A3B42F0000000000E001 /* InfoPlist.strings in Resources */,
+				5B776A000000000000000008 /* live-activity-silent.aiff in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -462,6 +474,8 @@
 				A1B2C3D42F0000000000A00F /* BeanLink.swift in Sources */,
 				A1B2C3D42F0000000000A011 /* BeanWifi.swift in Sources */,
 				5A776A000000000000000005 /* RecordingActivity.swift in Sources */,
+				5B776A000000000000000002 /* GlanceModel.swift in Sources */,
+				5B776A000000000000000005 /* RecordingViews.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -471,6 +485,8 @@
 			files = (
 				5A776A000000000000000006 /* RecordingActivity.swift in Sources */,
 				5A776A000000000000000007 /* LiveActivityWidget.swift in Sources */,
+				5B776A000000000000000003 /* GlanceModel.swift in Sources */,
+				5B776A000000000000000006 /* RecordingViews.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
