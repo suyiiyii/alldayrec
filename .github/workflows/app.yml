@@ -49,7 +49,7 @@ jobs:
       # the iPhone's BLE record stream (Store.swift: mirror, 'T' dating, Ogg), event log (DeviceLog.swift), firmware update
       # checks (Dfu.swift) and listening (Listen.swift): Foundation only
       - run: swiftc -o "$RUNNER_TEMP/storecheck" ios/Runner/Store.swift ios/Runner/DeviceLog.swift ios/Runner/Dfu.swift ios/Runner/Listen.swift "$PWD/ios/StoreCheck/main.swift" && "$RUNNER_TEMP/storecheck"  # absolute main.swift lets #filePath locate the shared fixture; RUNNER_TEMP avoids shared /tmp
-      - run: swiftc -o "$RUNNER_TEMP/livecheck" ios/LiveActivity/GlanceModel.swift "$PWD/ios/LiveCheck/main.swift" && "$RUNNER_TEMP/livecheck"
+      - run: swiftc -o "$RUNNER_TEMP/livecheck" ios/LiveActivity/GlanceModel.swift ios/Runner/Store.swift ios/Runner/RecordingToday.swift "$PWD/ios/LiveCheck/main.swift" && "$RUNNER_TEMP/livecheck"
       - name: Android JVM regression tests (no APK or signing)
         working-directory: app/android
         run: |
