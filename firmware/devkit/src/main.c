@@ -14,6 +14,7 @@
 #include "lr_log.h"
 #include "lr_power.h"
 #ifdef CONFIG_LR_CHARGE_LED_CUE
+#define CHARGE_CUE_IMPL
 #include "charge_cue.h"
 #endif
 #include "lr_store.h"
@@ -316,6 +317,9 @@ int main(void)
 
         return transportErr;
     }
+#ifdef CONFIG_LR_SWITCH_KEY
+    lr_switch_finish_unpair();
+#endif
 
 #ifdef CONFIG_OMI_ENABLE_SPEAKER
     play_boot_sound();
@@ -382,24 +386,21 @@ int main(void)
     LOG_PRINTK("\n");
     LOG_INF("Entering main loop...\n");
 
-    uint8_t loop_sub = 0;
     while (1) {
         watchdog_feed();
 
 #ifdef CONFIG_LR_CHARGE_LED_CUE
-        bool usb_led = charge_cue_poll(
+        charge_cue_poll(
 #ifdef CONFIG_LR_POWER_DEBUG
-            lr_debug_led_off
+            lr_debug_led_off,
 #else
-            false
+            false,
 #endif
-        );
-        if ((loop_sub++ & 1u) == 0u && !usb_led) {
-            set_led_state();
-        }
+            lr_bond_count() == 0,
+            lr_battery_low_warn(),
+            lr_store_err() != 0);
         k_msleep(250);
 #else
-        (void)loop_sub;
         set_led_state();
         k_msleep(500);
 #endif

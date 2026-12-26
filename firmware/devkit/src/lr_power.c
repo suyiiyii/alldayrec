@@ -136,9 +136,16 @@ void lr_power_off(bool may_park)
     }
 }
 
+static bool batt_low_warn;
+
 uint8_t lr_charge(void)
 {
     return lr_charge_state(nrf_power_usbregstatus_vbusdet_get(NRF_POWER), battery_charging());
+}
+
+bool lr_battery_low_warn(void)
+{
+    return batt_low_warn;
 }
 
 static void minute(struct k_work *w)
@@ -152,6 +159,11 @@ static void minute(struct k_work *w)
     bool usb = nrf_power_usbregstatus_vbusdet_get(NRF_POWER);  // on USB the reading is the cable's, not the battery's
     uint16_t mv = 0;
     int err = usb ? 0 : battery_get_millivolt(&mv);
+    if (usb) {
+        batt_low_warn = false;
+    } else if (!err && mv > 2000) {
+        batt_low_warn = mv < 3650;  // ~15 % low-battery indicator threshold for R2C red stealth blink / short-press
+    }
 #ifdef CONFIG_LR_POWER_TRACE
     if (!usb) {
 #ifdef CHRG_PIN

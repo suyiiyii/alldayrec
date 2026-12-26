@@ -94,5 +94,7 @@ void lr_switch_park(void);
 void lr_switch_arm(void);
 /* Parked instead of System OFF (CONFIG_LR_PARK): the pin read once, its pull-up on only meanwhile */
 bool lr_switch_read(void);
+/* Execute deferred 10 s bond clear if requested while stopped on USB (no-op otherwise) */
+void lr_switch_finish_unpair(void);
 
 #endif

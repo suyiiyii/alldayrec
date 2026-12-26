@@ -21,6 +21,7 @@ void lr_power_off(bool may_park);
 /* What the board runs on, for the status read (lr_store.c, byte 47): the phone shows it next to the battery */
 enum { LR_ON_BATTERY, LR_CHARGING, LR_CHARGED };
 uint8_t lr_charge(void);
+bool lr_battery_low_warn(void);
 
 /* usb: VBUS there; chg: the charger's status pin (battery_charging: 1 charging, 0 done, negative: the board cannot read
  * it, the ProMicro: on USB it says charging) */
