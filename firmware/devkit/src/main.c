@@ -13,6 +13,9 @@
 #include "speaker.h"
 #include "lr_log.h"
 #include "lr_power.h"
+#ifdef CONFIG_LR_CHARGE_LED_CUE
+#include "charge_cue.h"
+#endif
 #include "lr_store.h"
 #include "lr_switch.h"
 #include "transport.h"
@@ -379,11 +382,27 @@ int main(void)
     LOG_PRINTK("\n");
     LOG_INF("Entering main loop...\n");
 
+    uint8_t loop_sub = 0;
     while (1) {
         watchdog_feed();
 
+#ifdef CONFIG_LR_CHARGE_LED_CUE
+        bool usb_led = charge_cue_poll(
+#ifdef CONFIG_LR_POWER_DEBUG
+            lr_debug_led_off
+#else
+            false
+#endif
+        );
+        if ((loop_sub++ & 1u) == 0u && !usb_led) {
+            set_led_state();
+        }
+        k_msleep(250);
+#else
+        (void)loop_sub;
         set_led_state();
         k_msleep(500);
+#endif
     }
 
     // Unreachable

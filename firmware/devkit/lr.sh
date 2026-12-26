@@ -90,7 +90,7 @@ case $V in
                     -DCONFIG_LR_BUZZER=y -DCONFIG_LR_BUZZER_DUTY_MAX=200
                     -DCONFIG_LR_MIC_GAIN=0x38
                     -DCONFIG_LR_SWITCH=y -DCONFIG_LR_SWITCH_KEY=y
-                    -DCONFIG_LR_ONE_LED=y -DCONFIG_LR_POWER_TRACE=y
+                    -DCONFIG_LR_ONE_LED=y -DCONFIG_LR_CHARGE_LED_CUE=y -DCONFIG_LR_POWER_TRACE=y
                     -DCONFIG_BT_RX_STACK_SIZE=2816 -DCONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=2560
                     "-DCONFIG_LR_NAME_PREFIX=\"$M\"" "-DCONFIG_BT_DEVICE_NAME=\"$M\"" "-DCONFIG_BT_DIS_MODEL=\"$M\""
                     "-DCONFIG_BT_DIS_HW_REV_STR=\"$HW\""
