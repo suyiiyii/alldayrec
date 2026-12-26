@@ -89,14 +89,27 @@
  * file = boot << 16 | segment.
  */
 
+struct bt_conn;
+
 int lr_store_init(void);
 /* One encoded frame, numbered by the codec since boot; called with the SD mutex held. after_gap: frames before it were
- * left out on purpose (unbound, paused), not lost. */
+ * left out on purpose (unbound, paused, VAD), not lost. */
 void lr_store_frame(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap);
-#ifdef CONFIG_LR_OFFLINE_VAD
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
 void lr_store_frame_vad(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap,
                         uint16_t mad, uint16_t peak);
 #endif
+/* True while a connected phone is subscribed to LIVE notifications (used by pre-codec VAD). */
+bool lr_store_live_following(void);
+/* Close and flush any open record after VAD transitions OPEN -> SILENT or completes a keepalive burst. */
+void lr_store_vad_flush(void);
+
+/* BLE connection parameter state hooks (transport.c -> lr_store.c link_param.h). */
+void lr_link_connected(struct bt_conn *conn, uint16_t interval, uint16_t latency, uint16_t timeout);
+void lr_link_disconnected(void);
+void lr_link_security(struct bt_conn *conn, bool secure);
+void lr_link_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t latency, uint16_t timeout);
+void lr_link_dfu(struct bt_conn *conn, bool active);
 /* USB unplugged: take the card back if it was lent (usb.c). */
 void lr_store_lend(bool on);
 

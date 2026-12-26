@@ -20,10 +20,12 @@ from datetime import datetime, timedelta
 
 U = lambda n: f"7c3e{n:04x}-1a2b-4c5d-8e9f-6c6976657265"
 TIME, CTRL, LIVE = U(1), U(2), U(4)
-MIC, CODEC, CARD, LED, ADV, PARAM, HOLD, WRITES = range(1, 9)
+MIC, CODEC, CARD, LED, ADV, PARAM, HOLD, WRITES, ONLINE_VAD = range(1, 10)
 CLOCKS, CLOSE, CARD_OFF = 1, 2, 4  # after each card write (WRITES b)
 NO_ADV = 0xFFFF
 SLOW = (24, 36, 0, 400)  # the released firmware's slow link (prj conf BT_PERIPHERAL_PREF_*): 30-45 ms
+LONG = (120, 144, 0, 400)        # B2 long interval without latency: 150-180 ms
+LONG_LAT2 = (120, 144, 2, 400)   # B2 long interval + lat=2: 150-180 ms TX / 450-540 ms silent
 # name, what is on (mic codec card led), adv_ms (0 as released), link: None = held (no link) / (min max lat timeout)
 # x 1.25 ms / 10 ms, live: follow LIVE and ACK (phone mode); what it says; card writes (every s, after), as released
 # when left out
@@ -41,6 +43,8 @@ STATES = [
     ("phone_30", (1, 1, 1, 1), 0, (24, 24, 0, 400), True, "phone mode at 30 ms (iPhone): LIVE + ACK, card off"),
     ("phone_15", (1, 1, 1, 1), 0, (12, 12, 0, 400), True, "phone mode at 15 ms (the fastest a Mac grants)"),
     ("phone_45", (1, 1, 1, 1), 0, (36, 36, 0, 400), True, "phone mode at 45 ms (Android's slow end)"),
+    ("phone_150", (1, 1, 1, 1), 0, LONG, True, "phone mode at 150-180 ms, lat=0 (B2 long interval)"),
+    ("phone_150_lat2", (1, 1, 1, 1), 0, LONG_LAT2, True, "phone mode at 150-180 ms, lat=2 (B2 long interval + latency)"),
     ("phone_7_45", (1, 1, 1, 1), 0, (6, 36, 0, 400), True, "phone mode, 7.5-45 ms asked (Android's range): the Mac picks"),
     # what the card costs after a write: written less often, and what each write ends with (debug_drain)
     ("w1", (1, 1, 1, 0), 0, None, False, "card mode, written each batch (~1 s) as before #221", (1, 0)),
@@ -61,7 +65,8 @@ def parse_status(d: bytes):
     _, sub, err, on, adv, iv, lat, to = struct.unpack("<BBbBHHHH", d[:12])
     ws, after = struct.unpack("<HB", d[12:15]) if len(d) >= 15 else (0, 0)
     return dict(sub=sub, err=err, mic=on & 1, codec=on >> 1 & 1, card=on >> 2 & 1, led=on >> 3 & 1,
-                phone=on >> 4 & 1, card_unpowered=on >> 5 & 1, adv_ms=adv, interval_ms=iv * 1.25, latency=lat,
+                phone=on >> 4 & 1, card_unpowered=on >> 5 & 1, online_vad=on >> 6 & 1,
+                adv_ms=adv, interval_ms=iv * 1.25, latency=lat,
                 timeout_ms=to * 10, write_s=ws, after=after)
 
 

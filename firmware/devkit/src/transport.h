@@ -22,6 +22,10 @@ typedef struct sensors {
  */
 int transport_start();
 int broadcast_audio_packets(uint8_t *buffer, size_t size);
+int transport_queue_audio_frame(uint32_t frame_no, const uint8_t *buffer, size_t size, bool after_gap);
+void transport_queue_vad_flush(void);
+void transport_mark_audio_skipped(void);
+bool transport_take_audio_skipped(void);
 struct bt_conn *get_current_connection();
 int bt_on();
 int bt_off();
@@ -29,6 +33,7 @@ int bt_off();
 /* Bound and paused: nothing is recorded while no phone is bonded or while a phone has paused it. */
 int lr_bond_count(void);
 bool lr_paused(void);
+bool lr_capturing(void);
 void lr_pause(uint32_t s);  // s seconds (0: resume now)
 uint32_t lr_pause_left(void);
 extern volatile uint8_t lr_led_paired;  // half-seconds of the green "paired" blinks left

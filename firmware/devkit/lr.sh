@@ -84,6 +84,7 @@ case $V in
             EXTRA+=(-DCONFIG_LR_NOR=y -DCONFIG_LR_BATTERY_AIN0=y -DCONFIG_NRF_APPROTECT_USE_UICR=y
                     -DCONFIG_LR_STORE_PHONE=y -DCONFIG_LR_STORE_CARD_OFF=n
                     -DCONFIG_LR_OPUS_BITRATE=20000 -DCONFIG_LR_OFFLINE_VAD=y
+                    -DCONFIG_LR_ONLINE_VAD=y -DCONFIG_LR_BLE_LONG_INTERVAL=y
                     -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_XTAL=n
                     -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_500PPM=y -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION=y
                     -DCONFIG_BOARD_ENABLE_DCDC=y -DCONFIG_BOARD_ENABLE_DCDC_HV=n
@@ -100,6 +101,20 @@ case $V in
                     -DCONFIG_NRF52_ANOMALY_198_WORKAROUND=y) ;;
   *) echo "unknown variant $V" >&2; exit 2 ;;
 esac
+# LR_ONLINE_VAD=0 / LR_BLE_LONG_INT=0: A/B rollback toggles for R2C power benchmarks (disable online/pre-codec VAD and/or long BLE interval)
+if [ "${LR_ONLINE_VAD:-}" = 0 ]; then
+  EXTRA+=(-DCONFIG_LR_ONLINE_VAD=n -DCONFIG_LR_PRECODEC_VAD=n)
+  V="$V-novad"
+  FWS=${FWS:-}-novad
+fi
+if [ "${LR_PRECODEC_VAD:-}" = 1 ]; then
+  EXTRA+=(-DCONFIG_LR_PRECODEC_VAD=y)
+fi
+if [ "${LR_BLE_LONG_INT:-}" = 0 ]; then
+  EXTRA+=(-DCONFIG_LR_BLE_LONG_INTERVAL=n)
+  V="$V-fastble"
+  FWS=${FWS:-}-fastble
+fi
 # LR_CARD_ON=1 ./lr.sh build promicro-p3: phone mode with the card's supply left on (A/B of its power), in build/lr-V-cardon
 if [ "${LR_CARD_ON:-}" = 1 ]; then
   EXTRA+=(-DCONFIG_LR_STORE_CARD_OFF=n)
@@ -109,7 +124,7 @@ fi
 if [ "${LR_DEBUG:-}" = 1 ]; then
   EXTRA+=(-DCONFIG_LR_POWER_DEBUG=y)
   V="$V-debug"
-  FWS=-debug  # its revision says so
+  FWS=${FWS:-}-debug  # its revision says so
 fi
 # LR_RAW_PCM=1 ./lr.sh build V: the mic's raw PCM on the USB serial port (CONFIG_LR_RAW_PCM, lr_pcm.py), in
 # build/lr-V-rawpcm; tests only, never released; not with LR_LOG (the same port)
