@@ -8,6 +8,17 @@ config OMI_CODEC_OPUS
         "Enable the Opus audio codec support."
     default n
 
+config LR_OPUS_BITRATE
+    int "Opus target bitrate in bps (default 32000; R2C uses 20000 for ~60% longer 8 MB NOR storage)"
+    depends on OMI_CODEC_OPUS
+    range 12000 64000
+    default 32000
+
+config LR_OFFLINE_VAD
+    bool "Offline silence gating (VAD): skip writing pure silence to flash when no phone follows LIVE (with 300 ms pre-roll and 2.5 s hangover)"
+    depends on OMI_ENABLE_OFFLINE_STORAGE
+    default n
+
 config OMI_ENABLE_OFFLINE_STORAGE
 	bool "Offline SD Card Storage"
     select DISK_ACCESS if !LR_NAND && !LR_NOR

@@ -207,6 +207,9 @@ int battery_get_millivolt(uint16_t *battery_millivolt)
 
     // Convert ADC value to millivolts
     ret |= adc_raw_to_millivolts(adc_vref, ADC_GAIN, ADC_RESOLUTION, &adc_mv);
+    if (adc_mv < 0) {
+        adc_mv = 0;
+    }
 
     // Calculate battery voltage.
     *battery_millivolt = IS_ENABLED(CONFIG_LR_BATTERY_VDDH)   ? adc_mv * 5

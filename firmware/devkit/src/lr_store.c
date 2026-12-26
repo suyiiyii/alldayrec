@@ -19,6 +19,9 @@
 #include "sdcard.h"
 #include "usb.h"
 #include "transport.h"
+#ifdef CONFIG_LR_OFFLINE_VAD
+#include "offline_vad.h"
+#endif
 
 LOG_MODULE_REGISTER(lr_store, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -28,8 +31,8 @@ extern uint32_t transport_frame_no;        // transport.c: frames the codec has 
 #define DIR "/SD:/LR"
 #define REC_FRAMES 10        // a record per 100 ms: a phone following the stream gets each one as it closes
 // a long offline stretch still ends in files a phone can take one by one; NAND/NOR: the ring overwrites whole files,
-// 4 MB (NAND) or 1 MB (8 MB NOR) at most lost at a time (docs/nand-store.md 6)
-#define SEG_MAX (IS_ENABLED(CONFIG_LR_NOR) ? 1u << 20 : IS_ENABLED(CONFIG_LR_NAND) ? 4u << 20 : 16u << 20)
+// 4 MB (NAND) or 256 KB (8 MB NOR, ~1 min per segment -> ~97% usable ring window) at most lost at a time
+#define SEG_MAX (IS_ENABLED(CONFIG_LR_NOR) ? 256u << 10 : IS_ENABLED(CONFIG_LR_NAND) ? 4u << 20 : 16u << 20)
 #define CHUNK 4096           // SD read size while sending a file
 #define RESERVE_KB CONFIG_LR_STORE_RESERVE_KB  // recording stops (-ENOSPC) below this much free space, resumes at twice it
 #define BATCH CONFIG_LR_STORE_BATCH            // finished records kept in RAM until there are this many bytes
@@ -98,7 +101,7 @@ static char card_path[32];
  * While a phone takes the stream (phone mode, below) the batches stay here until it acks them, and the card is left
  * alone. __noinit: a crash or a watchdog reset leaves them for the next boot to write (ring_recover). One writer at a
  * time (stream mutex), one reader at a time (SD mutex): the head moves with the first, the tail with the second. */
-#define RING (IS_ENABLED(CONFIG_LR_STORE_PHONE) ? 44 * 1024 : 16 * 1024)
+#define RING (IS_ENABLED(CONFIG_LR_STORE_PHONE) ? (IS_ENABLED(CONFIG_LR_NOR) ? 36 * 1024 : 44 * 1024) : 16 * 1024)
 #define RING_MAGIC 0x41C3B10C
 static __noinit struct {
     uint32_t magic;
@@ -477,13 +480,11 @@ static void next_segment(void)
     restart_segment();
 }
 
-/* A frame from the codec into the stream (the pusher's thread): never waits for the card */
-void lr_store_frame(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap)
+static void store_emit_locked(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap)
 {
     if (len > 255) {
         return;
     }
-    k_mutex_lock(&stream_mtx, K_FOREVER);
     if (rec_count && frame_no > rec_next && !after_gap) {
         dropped += frame_no - rec_next;
         lr_log(LR_DROPPED, 1, frame_no - rec_next, dropped);  // lr_log makes a second's gaps one record
@@ -507,8 +508,45 @@ void lr_store_frame(uint32_t frame_no, const uint8_t *data, uint16_t len, bool a
     rec_len += len;
     rec_count++;
     rec_next = frame_no + 1;
+}
+
+/* A frame from the codec into the stream (the pusher's thread): never waits for the card */
+void lr_store_frame(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap)
+{
+    if (len > 255) {
+        return;
+    }
+    k_mutex_lock(&stream_mtx, K_FOREVER);
+    store_emit_locked(frame_no, data, len, after_gap);
     k_mutex_unlock(&stream_mtx);
 }
+
+#ifdef CONFIG_LR_OFFLINE_VAD
+static struct offline_vad offline_vad;
+static bool live_is_following(void);
+
+static void vad_emit_cb(void *ctx, uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap)
+{
+    (void)ctx;
+    store_emit_locked(frame_no, data, len, after_gap);
+}
+
+void lr_store_frame_vad(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap,
+                        uint16_t mad, uint16_t peak)
+{
+    if (len > 255) {
+        return;
+    }
+    bool live_on = live_is_following();
+    k_mutex_lock(&stream_mtx, K_FOREVER);
+    bool went_silent = offline_vad_feed(&offline_vad, live_on, frame_no, data, len, after_gap,
+                                        mad, peak, vad_emit_cb, NULL);
+    if (went_silent) {
+        flush();  // close and queue the finished speech tail so NOR writes it cleanly and goes back to DPD
+    }
+    k_mutex_unlock(&stream_mtx);
+}
+#endif
 
 /* A 'T' record into the stream (stream mutex held): the phone's clock at the frame the codec is on now. */
 static void put_sync(uint32_t frame, uint64_t epoch)
@@ -679,6 +717,14 @@ BT_GATT_SERVICE_DEFINE(lr_svc,
 #define CTRL_ATTR (&lr_svc.attrs[4])
 #define DATA_ATTR (&lr_svc.attrs[7])
 #define LIVE_ATTR (&lr_svc.attrs[10])
+
+#ifdef CONFIG_LR_OFFLINE_VAD
+static bool live_is_following(void)
+{
+    struct bt_conn *conn = get_current_connection();
+    return conn && bt_gatt_is_subscribed(conn, LIVE_ATTR, BT_GATT_CCC_NOTIFY);
+}
+#endif
 
 /* LIVE goes out on a thread of its own (live_thread). The pusher only queues a finished record here, never waiting for
  * Bluetooth with the SD mutex held: a notify waits for a TX buffer, and a link that stalls (going down: up to the

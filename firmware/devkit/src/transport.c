@@ -695,7 +695,13 @@ static struct bt_conn_cb _callback_references = {
 // Ring Buffer
 //
 
-#define RING_BUFFER_HEADER_SIZE 6  // size:u16 (top bit: frames left out before this one), frame number:u32
+#ifdef CONFIG_LR_OFFLINE_VAD
+#define RING_BUFFER_HEADER_SIZE 10  // size:u16 (top bit: after_gap), frame_no:u32, mad:u16, peak:u16
+extern uint16_t codec_frame_mad, codec_frame_peak;
+static uint16_t tx_frame_mad, tx_frame_peak;
+#else
+#define RING_BUFFER_HEADER_SIZE 6   // size:u16 (top bit: frames left out before this one), frame number:u32
+#endif
 #define AFTER_GAP 0x80
 uint32_t transport_frame_no;  // frames the codec has made since boot, the offline store's clock
 static uint32_t tx_frame_no;
@@ -725,6 +731,10 @@ static bool write_to_tx_queue(uint8_t *data, size_t size, uint32_t frame_no)
     tx_buffer_2[0] = size & 0xFF;
     tx_buffer_2[1] = ((size >> 8) & 0x7F) | (skipped ? AFTER_GAP : 0);
     sys_put_le32(frame_no, tx_buffer_2 + 2);
+#ifdef CONFIG_LR_OFFLINE_VAD
+    sys_put_le16(codec_frame_mad, tx_buffer_2 + 6);
+    sys_put_le16(codec_frame_peak, tx_buffer_2 + 8);
+#endif
     memcpy(tx_buffer_2 + RING_BUFFER_HEADER_SIZE, data, size);
 
     // Write to ring buffer: whole or not at all
@@ -752,6 +762,10 @@ static bool load_tx_frame(void)
     ring_buf_get(&ring_buf, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size);
 
     tx_frame_no = sys_get_le32(tx_buffer + 2);
+#ifdef CONFIG_LR_OFFLINE_VAD
+    tx_frame_mad = sys_get_le16(tx_buffer + 6);
+    tx_frame_peak = sys_get_le16(tx_buffer + 8);
+#endif
     tx_frame_pending = true;
     return true;
 }
@@ -779,7 +793,12 @@ void pusher(void)
         // every frame into the record stream (lr_store.c): to the card always, to a phone that follows it (LIVE); the
         // card's own thread writes it, a card that stalls does not hold this one
         while (load_tx_frame()) {
+#ifdef CONFIG_LR_OFFLINE_VAD
+            lr_store_frame_vad(tx_frame_no, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size,
+                               tx_after_gap, tx_frame_mad, tx_frame_peak);
+#else
             lr_store_frame(tx_frame_no, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size, tx_after_gap);
+#endif
             consume_tx_frame();
             k_yield();
         }
