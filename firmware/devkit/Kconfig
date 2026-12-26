@@ -14,10 +14,55 @@ config LR_OPUS_BITRATE
     range 12000 64000
     default 32000
 
+config LR_OPUS_COMPLEXITY
+    int "Opus CELT encoder complexity (0..10; default 3)"
+    depends on OMI_CODEC_OPUS
+    range 0 10
+    default 3
+
 config LR_OFFLINE_VAD
-    bool "Offline silence gating (VAD): skip writing pure silence to flash when no phone follows LIVE (with 300 ms pre-roll and 2.5 s hangover)"
+    bool "Offline pre-codec silence gating (VAD): skip Opus encoding and flash writes during silence when no phone follows LIVE (300 ms lossless PCM pre-roll, 2.5 s hangover)"
     depends on OMI_ENABLE_OFFLINE_STORAGE
     default n
+
+config LR_ONLINE_VAD
+    bool "Online pre-codec silence gating (VAD): also skip Opus encoding and BLE LIVE TX during silence while a phone follows LIVE (300 ms lossless PCM pre-roll, 2.5 s hangover, periodic 100 ms keepalive)"
+    depends on OMI_ENABLE_OFFLINE_STORAGE
+    default n
+
+config LR_VAD_KEEPALIVE_S
+    int "Online VAD silence keepalive interval in seconds (100 ms comfort-silence burst so phone slicing and server finalization advance; 0 disables)"
+    depends on LR_ONLINE_VAD
+    range 0 300
+    default 30
+
+config LR_BLE_LONG_INTERVAL
+    bool "BLE long connection interval in steady-state live streaming with fast 15 ms switching for pairing, READ catch-up, and DFU, plus iOS/Android rejection fallback"
+    default n
+
+config LR_BLE_SLOW_MIN_INT
+    int "Steady-state BLE min connection interval (1.25 ms units; default 120 = 150 ms, multiple of 15 ms for iOS)"
+    depends on LR_BLE_LONG_INTERVAL
+    range 12 320
+    default 120
+
+config LR_BLE_SLOW_MAX_INT
+    int "Steady-state BLE max connection interval (1.25 ms units; default 144 = 180 ms, >= min + 15 ms for iOS)"
+    depends on LR_BLE_LONG_INTERVAL
+    range 12 320
+    default 144
+
+config LR_BLE_SLOW_LATENCY
+    int "Steady-state BLE peripheral latency (events skipped when no TX data; default 2 -> 450-540 ms silent wakeup, auto-falls back to 0 if rejected)"
+    depends on LR_BLE_LONG_INTERVAL
+    range 0 30
+    default 2
+
+config LR_BLE_SLOW_TIMEOUT
+    int "Steady-state BLE supervision timeout (10 ms units; default 400 = 4000 ms, within iOS 2-6 s rule)"
+    depends on LR_BLE_LONG_INTERVAL
+    range 200 600
+    default 400
 
 config OMI_ENABLE_OFFLINE_STORAGE
 	bool "Offline SD Card Storage"
