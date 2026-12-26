@@ -53,6 +53,10 @@ bool lr_debug_codec_off;
 #endif
 static struct hpf hpf[2];
 struct mic_health mic_health;  // lr_log.c logs it every 10 minutes (HEALTH)
+#ifdef CONFIG_LR_OFFLINE_VAD
+uint16_t codec_frame_mad;
+uint16_t codec_frame_peak;
+#endif
 uint8_t codec_output_bytes[CODEC_OUTPUT_MAX_BYTES];
 // phone mode's RAM ring (lr_store.c) takes 8 KB of it: STACKS on LR-P3 never saw more than 10.6 KB of it used
 K_THREAD_STACK_DEFINE(codec_stack, IS_ENABLED(CONFIG_LR_STORE_PHONE) ? 24000 : 32000);
@@ -100,6 +104,22 @@ void codec_entry()
         mic_health_raw(&mic_health, codec_input_samples, CODEC_PACKAGE_SAMPLES);
         hpf_run(hpf, codec_input_samples, CODEC_PACKAGE_SAMPLES);
         mic_health_out(&mic_health, codec_input_samples, CODEC_PACKAGE_SAMPLES);
+#ifdef CONFIG_LR_OFFLINE_VAD
+        {
+            uint32_t sum = 0;
+            uint16_t pk = 0;
+            for (int i = 0; i < CODEC_PACKAGE_SAMPLES; i++) {
+                int32_t s = codec_input_samples[i];
+                uint16_t a = (uint16_t)(s < 0 ? -s : s);
+                sum += a;
+                if (a > pk) {
+                    pk = a;
+                }
+            }
+            codec_frame_mad = (uint16_t)(sum / CODEC_PACKAGE_SAMPLES);
+            codec_frame_peak = pk;
+        }
+#endif
 
         // Run Codec
         output_size = execute_codec();

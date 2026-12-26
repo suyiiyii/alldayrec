@@ -93,6 +93,10 @@ int lr_store_init(void);
 /* One encoded frame, numbered by the codec since boot; called with the SD mutex held. after_gap: frames before it were
  * left out on purpose (unbound, paused), not lost. */
 void lr_store_frame(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap);
+#ifdef CONFIG_LR_OFFLINE_VAD
+void lr_store_frame_vad(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap,
+                        uint16_t mad, uint16_t peak);
+#endif
 /* USB unplugged: take the card back if it was lent (usb.c). */
 void lr_store_lend(bool on);
 
