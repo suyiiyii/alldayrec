@@ -195,6 +195,11 @@ config LR_ONE_LED
     bool "One LED (the ProMicro's P0.15, led2): the status as short flashes (led_code.h) instead of the XIAO's RGB"
     default n
 
+config LR_CHARGE_LED_CUE
+    bool "R2C dual-color charging LED (NRF_PWM1 red breathing while charging, steady green when full) + USB plug/unplug buzzer cues (1 beep in, 2 beeps out)"
+    depends on LR_ONE_LED && LR_BUZZER
+    default n
+
 config OMI_ENABLE_USB
     bool "Enable the usb"
     help
