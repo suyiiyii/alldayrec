@@ -10,6 +10,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
+import 'app_link.dart';
 import 'audio_progress.dart';
 import 'consent.dart';
 import 'debug_server.dart';
@@ -167,6 +168,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   // the WebViews' user agent: the system's with AllDayRecApp/<version> (android|ios), so a page knows it is in the app
   // (web lib/app.ts; iOS's WebView says nothing of it by itself); set before their first load (_loadWeb)
   String? ua;
+  String? _pendingLink;  // a Live Activity tap waiting for settings to load
 
   static const paths = ['/', '/live', '/speakers'];
 
@@ -175,12 +177,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     super.initState();
     debugServer.onUnbound = () => _setSource('mic');  // as the recorder page's unbinding
     WidgetsBinding.instance.addObserver(this);
+    Recorder.listenLinks(_onDeepLink);
+    _consumePendingLink();
     Settings.load().then((s) {
       if (!mounted) return;
       setState(() {
         settings = s;
         _loadWeb();
       });
+      _consumePendingLink();
       _slices();
     });
     Recorder.version().then((v) => mounted ? setState(() => version = v) : null);
@@ -228,6 +233,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     Recorder.foreground(state == AppLifecycleState.resumed);
     if (state == AppLifecycleState.resumed) {
+      _consumePendingLink();
       _slices();
       debugServer.resume();
       for (final c in dropped) {
@@ -604,6 +610,53 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   void _openSettings() => _open(AppLocalizations.of(context).settings, SettingsPage(settings: settings!, onSaved: _saved));
   void _openRecorder() => _open(AppLocalizations.of(context).recorder, RecorderPage(onSource: _setSource));
+
+  /// A Live Activity tap (alldayrec://live|device|upload): open the most relevant page. The card's deep link picks
+  /// the upload page while a transfer is in trouble, the recorder page for a recorder, else the live page.
+  void _onDeepLink(String raw) {
+    final target = appLinkTarget(raw);
+    if (target == null || !mounted) return;
+    if (settings == null) {
+      _pendingLink = raw;
+      return;
+    }
+    final l = AppLocalizations.of(context);
+    final s = settings!;
+    switch (target) {
+      case AppLink.live:
+        if (s.server.isNotEmpty && s.token.isNotEmpty) {
+          Navigator.popUntil(context, (r) => r.isFirst);
+          _show(1);
+        } else {
+          _statusSheet();
+        }
+      case AppLink.device:
+        Navigator.popUntil(context, (r) => r.isFirst);
+        _openRecorder();
+      case AppLink.upload:
+        Navigator.popUntil(context, (r) => r.isFirst);
+        _open(l.upload, UploadPage(settings: s));
+    }
+  }
+
+  Future<void> _consumePendingLink() async {
+    String? link;
+    try {
+      link = await Recorder.takeLink();
+    } on Object {
+      link = null;
+    }
+    if (!mounted) return;
+    if (link != null && link.isNotEmpty) {
+      _onDeepLink(link);
+      return;
+    }
+    final pending = _pendingLink;
+    if (pending != null && settings != null) {
+      _pendingLink = null;
+      _onDeepLink(pending);
+    }
+  }
 
   /// 我的: this phone, and the native pages.
   Widget _me(ColorScheme cs) {

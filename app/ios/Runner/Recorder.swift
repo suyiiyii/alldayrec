@@ -19,7 +19,7 @@ enum Recorder {
   static var uploader: Uploader?
   static var interruptedAt: Int64?
   static var foregroundApp = true
-  static var startedAt: Int64 = 0  // this recording's start (wall ms): the lock screen's elapsed time
+  static var messenger: FlutterBinaryMessenger?  // for a deep link from the Live Activity while the app runs
   /// The device's conversation from the latest upload's answer (`talk`, SU-776), and when it came (wall ms).
   @Shared static var talk: [String: Any]? = nil
   @Shared static var talkAt: Int64 = 0
@@ -32,6 +32,7 @@ enum Recorder {
   }()
 
   static func register(_ messenger: FlutterBinaryMessenger) {
+    Recorder.messenger = messenger
     FlutterMethodChannel(name: "live_record/recorder", binaryMessenger: messenger).setMethodCallHandler { call, result in
       let a = call.arguments as? [String: Any] ?? [:]
       switch call.method {
@@ -43,10 +44,12 @@ enum Recorder {
         foregroundApp = on
         slicer?.foreground = foregroundApp
         if foregroundApp { slicer?.resume() }  // a recording the system stopped and did not give back (from the background iOS may refuse)
-        if #available(iOS 17.0, *), on { Glance.tick() }  // the lock screen's Live Activity begins only from the front
+        if #available(iOS 17.0, *), on { Glance.tick() }  // coming back to the front can start or renew the Live Activity
         result(nil)
       case "slices": slices(a); result(nil)
       case "status": result(status())
+      case "takeLink":
+        result(DeepLink.take())  // a Live Activity tap before Flutter was ready
       case "progress":  // the device page's 0.05 s poll from the tap to the fast transfer's end: status() lists the upload queue
         let b = bean, step = b?.wifiStep
         result(["wifi": step != nil && step?["step"] as? String != "done", "wifiStep": step ?? NSNull(), "wifiNote": b?.wifiNote ?? NSNull(),
@@ -215,6 +218,7 @@ enum Recorder {
             "slice": slicer?.sliceS() ?? (l != nil || b != nil ? sliceS() : nil) ?? NSNull(), "error": slicer?.error ?? NSNull(), "sent": uploader?.sent ?? NSNull(),
             "pending": q.count, "pendingBytes": bytes, "oldest": q.first.flatMap { Store.piece($0)?.start } ?? NSNull(),
             "note": uploader?.note ?? NSNull(), "interruptedAt": interruptedAt ?? NSNull(),
+            "uploadFails": uploader?.uploadFails ?? 0, "uploadHaltedAt": uploader?.haltedAt ?? 0,
             "source": (slicer != nil ? "mic" : l != nil || b != nil ? "ble" : nil) ?? NSNull(), "link": l?.state ?? b?.state ?? NSNull(),
             "connected": l?.state["code"] as? String == "connected" || b?.connected == true, "tag": l?.tag ?? b?.name ?? NSNull(),
             "hw": l?.hw ?? b?.hw ?? NSNull(), "usbNote": l?.usbNote ?? NSNull(), "wifiNote": b?.wifiNote ?? NSNull(), "wifiStep": b?.wifiStep ?? NSNull(), "lastSync": l?.syncNote ?? NSNull(),
@@ -225,15 +229,19 @@ enum Recorder {
   /// 暂停 the connected recorder for `s` seconds (0: go on now): an LR board, or a bean (BeanLink.pause); false: none
   /// to pause (the microphone, nothing connected).
   @discardableResult static func pause(_ s: Int) -> Bool {
-    if let l = link { return (try? l.pause(s)) != nil }
-    if let b = bean, b.connected { b.pause(s); return true }  // not connected: the ask would wait for its next session
-    return false
+    let ok: Bool
+    if let l = link { ok = (try? l.pause(s)) != nil }
+    else if let b = bean, b.connected { b.pause(s); ok = true }  // not connected: the ask would wait for its next session
+    else { ok = false }
+    if #available(iOS 17.0, *), ok { Glance.requestTick() }
+    return ok
   }
 
   /// 标记这一刻 (the lock screen's button): a mark in the device log at this moment, as a bean's double tap is.
   static func mark() {
     markedAt = now()
     DeviceLog.app(DeviceLog.mine(), "mark", "手机上标记", fields: ["from": "live_activity"], at: markedAt)
+    if #available(iOS 17.0, *) { Glance.requestTick() }  // immediate feedback on the card and in the Dynamic Island
   }
 
   /// A firmware update ended (DfuRun.swift): the BLE link back at once, set up as the last start left it. The home
@@ -272,7 +280,6 @@ enum Recorder {
       Awake.hold("mic", true)  // the page is meant to be watched
     }
     interruptedAt = nil
-    startedAt = now()
     defaults.set(true, forKey: "active")
     defaults.removeObject(forKey: "endAt")  // a new recording carries on: no end for the last stop
     defaults.removeObject(forKey: "endDevice")
@@ -284,13 +291,19 @@ enum Recorder {
     let fm = FileManager.default
     let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     if Bean.isBean(defaults.string(forKey: "bleName")) {  // one recorder at a time: a bean has its own link
-      bean = BeanLink(chunks: dir, state: support.appendingPathComponent("bean"), sliceS: sliceS, report: { name, hw in uploader?.report(name, hw) })
+      bean = BeanLink(chunks: dir, state: support.appendingPathComponent("bean"), sliceS: sliceS, report: { name, hw in
+        uploader?.report(name, hw)
+        if #available(iOS 17.0, *) { Glance.requestTick() }  // battery, link and sync change the card as they happen
+      })
       bean!.start()
       return
     }
     let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]  // undated audio: in the Files app, as on Android
     link = BleLink(chunks: dir, undated: docs.appendingPathComponent("undated"), mirrors: support.appendingPathComponent("recorder"),
-                   sliceS: sliceS, report: { name, hw in uploader?.report(name, hw) })
+                   sliceS: sliceS, report: { name, hw in
+      uploader?.report(name, hw)
+      if #available(iOS 17.0, *) { Glance.requestTick() }
+    })
     link!.start()
   }
 
@@ -379,7 +392,6 @@ enum Recorder {
     }
     if #available(iOS 17.0, *) { Glance.run() }
     if defaults.bool(forKey: "active") && defaults.string(forKey: "source") == "ble" {
-      startedAt = now()
       startLink()
       upload()
       return
@@ -410,6 +422,12 @@ enum Recorder {
   }
 
   static func now() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
+  /// Where finished pieces are archived while the 设置 › 保存录音 switch is on (nil: they are dropped after upload).
+  static func archiveURL() -> URL? {
+    guard defaults.bool(forKey: "archive") else { return nil }
+    return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("recordings")
+  }
 
   /// Where the server's finalization waits for a recorder's backlog (BleLink.holdAhead), nil: it does not.
   static func hold(_ tag: String) -> Int64? { (defaults.object(forKey: "hold:\(tag)") as? NSNumber)?.int64Value }
@@ -690,6 +708,7 @@ final class Uploader: Thread {
   var note: [String: Any]?  // a code the app words (recorder_status.dart)
   private let dir: URL
   @Shared private var fails = 0      // in a row, and since when (unix ms)
+  var uploadFails: Int { fails }     // the status' uploadFails: for the lock screen's upload warning
   private var failedAt: Int64 = 0
   @Shared private var okAt: Int64 = 0  // the last upload the server took (unix ms; 0: none since the launch)
   /// When an answer no retry fixes came (UploadAnswer .auth, .refused; unix ms, 0: none): nothing goes up, the queue
@@ -765,6 +784,7 @@ final class Uploader: Thread {
                         fields: ["fails": fails, "ms": okAt - failedAt])
         }
         fails = 0
+        if #available(iOS 17.0, *) { Glance.requestTick() }
       case .badAudio:  // the server keeps the bytes (recordings/rejected/); this phone says it lost them
         let bytes = b.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
         DeviceLog.app(p.device ?? device, "upload_rejected", "服务端无法解码 \(b.count) 块（起于 \(Recorder.clock(p.start))，\(bytes / 1024) KB），已丢弃",
@@ -775,12 +795,14 @@ final class Uploader: Thread {
           u.set(Array(Set((u.stringArray(forKey: k) ?? []) + b.compactMap { Store.piece($0).map { "\($0.start)" } })), forKey: k)
         }
         b.forEach { try? FileManager.default.removeItem(at: $0) }; note = ["code": "rejected"]
+        if #available(iOS 17.0, *) { Glance.requestTick() }
       case .auth, .refused:  // not the server's "not audio": a proxy's, a token's; the pieces stay
         haltedAt = Recorder.now()
         let n = Uploader.pending(dir)
         DeviceLog.app(p.device ?? device, "upload_refused", "上传被拒绝（HTTP \(code)），暂停上传，\(n) 块留在手机上；保存设置后马上再试，否则 30 分钟后再试",
                       level: "error", fields: ["code": code, "pieces": n])
         note = ["code": answer == .auth ? "uploadUnauthorized" : "uploadRefused", "detail": "HTTP \(code)"]
+        if #available(iOS 17.0, *) { Glance.requestTick() }
       case .retry: throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
       }
     } catch {
@@ -790,6 +812,7 @@ final class Uploader: Thread {
         DeviceLog.app(p.device ?? device, "upload_fail", "上传失败：\(DeviceLog.why(error, server: server))", level: "error")
       }
       note = ["code": "uploadFailed", "detail": error.localizedDescription]
+      if #available(iOS 17.0, *) { Glance.requestTick() }
       Thread.sleep(forTimeInterval: 5 * Double(min(fails, 6)))
     }
   }
@@ -812,8 +835,9 @@ final class Uploader: Thread {
     do {
       let code = try post("\(server)/api/chunks/end?device=\(enc(ble ?? device))&t=\(atMs)", Data(), nil)
       if code != 200 { note = ["code": "endFailed", "detail": "HTTP \(code)"] }
+      if #available(iOS 17.0, *) { Glance.requestTick() }
       return code == 200
-    } catch { note = ["code": "endFailed", "detail": error.localizedDescription]; return false }
+    } catch { note = ["code": "endFailed", "detail": error.localizedDescription]; if #available(iOS 17.0, *) { Glance.requestTick() }; return false }
   }
 
   /// GET /api/coverage (BeanSync.cover()): the device's first bind and the spans [from, to) of it the server has; nil
@@ -866,7 +890,12 @@ final class Uploader: Thread {
 
   private func keep(_ f: URL) {
     let fm = FileManager.default
-    guard let archive else { try? fm.removeItem(at: f); return }
+    guard let archive else {
+      // Not saved on disk: count the piece in today's total before it leaves the queue.
+      RecordingToday.addDeleted(f)
+      try? fm.removeItem(at: f)
+      return
+    }
     let fmt = DateFormatter()
     fmt.locale = Locale(identifier: "en_US_POSIX"); fmt.dateFormat = "yyyy-MM-dd"
     let day = archive.appendingPathComponent(fmt.string(from: Date(timeIntervalSince1970: Double(Store.piece(f)!.start) / 1000)))
@@ -960,18 +989,21 @@ final class Metrics: NSObject, MXMetricManagerSubscriber {
   static func ms(_ d: Date) -> Int64 { Int64(d.timeIntervalSince1970 * 1000) }
 }
 
-/// The recording on the lock screen and in the Dynamic Island (SU-776, LiveActivity/): a Live Activity begun while the
-/// app is in front (iOS starts none from the background), kept to the status every 2 s while the app runs (an update
-/// only when what it shows changed; the times count by themselves), ended with the recording. iOS ends one after 8 h,
-/// or the person swipes it away: a new one the next time the app is in front with a recording. The conversation only
-/// with 设置 › 锁屏显示对话内容 on (off by default).
+/// The recording on the lock screen and in the Dynamic Island (LiveActivity/): one Live Activity for the recording,
+/// begun while the app is in front, refreshed when its state changes or every few minutes, ended with the recording.
+/// The 8-hour ActivityKit limit is renewed without duplicates: on iOS 26+ a replacement is scheduled to start as the
+/// old one ends; in the foreground the old one is replaced early; on older iOS the next foreground starts a new one.
+/// The conversation only with 设置 › 锁屏显示对话内容 on (off by default).
 @available(iOS 17.0, *)
 enum Glance {
   static let talkMs: Int64 = 180_000  // an answer older than this (no uploads: offline, stopped) is not shown
   private static var timer: DispatchSourceTimer?
   private static var shown: RecordingAttributes.ContentState?
+  private static var shownId: String?
   private static var shownAt = Date.distantPast
   private static var refusedSaid = false
+  private static var busy = false
+  private static var scheduleBackoffUntil = Date.distantPast
 
   static func run() {  // at launch, on main
     guard timer == nil else { return }
@@ -984,22 +1016,41 @@ enum Glance {
     timer = t
   }
 
+  /// Called from uploader/link threads: update the card as soon as something changes, without waiting for the timer.
+  static func requestTick() {
+    DispatchQueue.main.async { tick() }
+  }
+
+  static var supportsScheduled: Bool {
+    if #available(iOS 26.0, *) { return true }
+    return false
+  }
+
   /// What it shows for a status() (Recorder.status), or nil: nothing recording. `glance`: the conversation too.
-  static func state(_ s: [String: Any], talk: [String: Any]?, talkAt: Int64, glance: Bool, startedAt: Int64, markedAt: Int64,
-                    now: Int64) -> RecordingAttributes.ContentState? {
-    guard s["running"] as? Bool == true else { return nil }
-    let ble = s["source"] as? String == "ble", connected = s["connected"] as? Bool == true
+  static func state(_ s: [String: Any], talk: [String: Any]?, talkAt: Int64, glance: Bool, markedAt: Int64,
+                    todayS: Int, now: Int64) -> RecordingAttributes.ContentState? {
+    let source = s["source"] as? String ?? "mic"
+    let ble = source == "ble", connected = s["connected"] as? Bool == true
     let hw = s["hw"] as? [String: Any] ?? [:]
-    let paused = (s["pausedUntil"] as? Int64 ?? 0) > now
-    let mode = !ble ? "recording" : !connected ? "away" : paused ? "paused" : hw["recording"] as? Bool == false ? "idle" : "recording"
+    let pausedUntil = s["pausedUntil"] as? Int64 ?? 0
+    guard let mode = GlanceModel.mode(running: s["running"] as? Bool == true, source: source, connected: connected,
+                                      hwRecording: hw["recording"] as? Bool, pausedUntil: pausedUntil, now: now) else { return nil }
+    let note = s["note"] as? [String: Any]
+    let pending = (s["pending"] as? NSNumber)?.intValue ?? 0
+    let oldest = (s["oldest"] as? NSNumber)?.int64Value ?? 0
+    let pendingAge = oldest > 0 ? max(0, Int((now - oldest) / 1000)) : 0
+    let behind = ((s["sync"] as? [String: Any])?["owed_s"] as? NSNumber)?.intValue ?? 0
+    let issue = GlanceModel.uploadIssue(noteCode: note?["code"] as? String,
+                                        fails: (s["uploadFails"] as? NSNumber)?.intValue ?? 0,
+                                        haltedAt: (s["uploadHaltedAt"] as? NSNumber)?.int64Value ?? 0,
+                                        pending: pending, pendingAgeS: pendingAge, behindS: behind)
     func date(_ ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
-    var st = RecordingAttributes.ContentState(mode: mode)
-    st.since = startedAt > 0 ? date(startedAt) : nil
-    st.pausedUntil = paused ? date(s["pausedUntil"] as? Int64 ?? 0) : nil
-    st.battery = ble && connected ? (hw["battery"] as? NSNumber)?.intValue : nil
-    st.behindS = ((s["sync"] as? [String: Any])?["owed_s"] as? NSNumber)?.intValue ?? 0
-    st.pausable = ble && connected
-    st.markedAt = now - markedAt < 60_000 ? date(markedAt) : nil
+    var st = RecordingAttributes.ContentState(
+      mode: mode, source: source, deviceName: ble ? (s["tag"] as? String) : nil,
+      pausedUntil: mode == .paused ? date(pausedUntil) : nil,
+      battery: ble && connected ? (hw["battery"] as? NSNumber)?.intValue : nil,
+      behindS: behind, pendingPieces: pending, pendingAgeS: pendingAge, uploadIssue: issue,
+      pausable: ble && connected, markedAt: now - markedAt < 60_000 ? date(markedAt) : nil, todayS: max(0, todayS))
     if glance, let t = talk, now - talkAt <= talkMs, let state = t["state"] as? String, state == "going" || state == "done" {
       st.talk = RecordingAttributes.Talk(going: state == "going", people: (t["people"] as? NSNumber)?.intValue ?? 0,
                                          minutes: ((t["speech_s"] as? NSNumber)?.intValue ?? 0) / 60,
@@ -1009,28 +1060,199 @@ enum Glance {
     return st
   }
 
+  private static func content(_ st: RecordingAttributes.ContentState, staleDate: Date) -> ActivityContent<RecordingAttributes.ContentState> {
+    ActivityContent(state: st, staleDate: staleDate)
+  }
+
+  private static func stateOf(_ a: Activity<RecordingAttributes>) -> GlanceActivity.State? {
+    if #available(iOS 26.0, *), a.activityState == .pending { return .pending }
+    switch a.activityState {
+    case .active: return .active
+    case .stale: return .stale
+    default: return nil
+    }
+  }
+
+  private static func startNow(_ st: RecordingAttributes.ContentState, now: Date) {
+    guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+    do {
+      let a = try Activity.request(attributes: RecordingAttributes(startedAt: now),
+                                   content: content(st, staleDate: now.addingTimeInterval(GlanceModel.staleAfterS)), pushType: nil)
+      shown = st; shownId = a.id; shownAt = now; refusedSaid = false
+    } catch where !refusedSaid {
+      refusedSaid = true  // once a launch: iOS refuses while it is off for the app, or too many are on
+      DeviceLog.app(DeviceLog.mine(), "live_activity", "锁屏实时活动没开起来：\(error)", level: "warn")
+    } catch {}
+  }
+
+  /// iOS 26+: schedule the next activity to start as the current one reaches the 8-hour limit, even in the background.
+  private static func schedule(_ at: Date, state st: RecordingAttributes.ContentState) {
+    if #available(iOS 26.0, *) {
+      guard ActivityAuthorizationInfo().areActivitiesEnabled, Date() >= scheduleBackoffUntil else { return }
+      let body: LocalizedStringResource = Words.zh ? "录音仍在进行" : "Recording continues"
+      let alert = AlertConfiguration(title: "AllDayRec", body: body, sound: .named("live-activity-silent.aiff"))
+      do {
+        _ = try Activity.request(attributes: RecordingAttributes(startedAt: at),
+                                 content: content(st, staleDate: at.addingTimeInterval(GlanceModel.staleAfterS)),
+                                 pushType: nil, style: .standard, alertConfiguration: alert, start: at)
+        Recorder.defaults.set(at.timeIntervalSince1970, forKey: "glancePendingAt")
+        scheduleBackoffUntil = .distantPast
+      } catch {
+        scheduleBackoffUntil = Date().addingTimeInterval(60)  // retry after a minute, not every 2 s tick
+        if !refusedSaid {
+          refusedSaid = true
+          DeviceLog.app(DeviceLog.mine(), "live_activity", "锁屏实时活动续期没排上：\(error)", level: "warn")
+        }
+      }
+    }
+  }
+
+  /// Called when the app is terminated normally: no Live Activity may outlive the recording.
+  static func shutdown() {
+    for a in Activity<RecordingAttributes>.activities { Task { await a.end(nil, dismissalPolicy: .immediate) } }
+    Recorder.defaults.removeObject(forKey: "glancePendingAt")
+    shown = nil; shownId = nil
+  }
+
   static func tick() {
-    let st = state(Recorder.status(), talk: Recorder.talk, talkAt: Recorder.talkAt, glance: Recorder.defaults.bool(forKey: "glance"),
-                   startedAt: Recorder.startedAt, markedAt: Recorder.markedAt, now: Recorder.now())
-    let live = Activity<RecordingAttributes>.activities.first { $0.activityState == .active || $0.activityState == .stale }
-    guard let st else {
-      for a in Activity<RecordingAttributes>.activities { Task { await a.end(nil, dismissalPolicy: .immediate) } }
-      shown = nil
+    let nowMs = Recorder.now()
+    let status = Recorder.status()
+    let st = state(status, talk: Recorder.talk, talkAt: Recorder.talkAt, glance: Recorder.defaults.bool(forKey: "glance"),
+                   markedAt: Recorder.markedAt,
+                   todayS: RecordingToday.seconds(now: nowMs, queue: Recorder.dir, archive: Recorder.archiveURL(), prefs: Recorder.defaults),
+                   now: nowMs)
+    let all = Activity<RecordingAttributes>.activities
+    var entries: [(Activity<RecordingAttributes>, GlanceActivity.State)] = []
+    for a in all { if let s = stateOf(a) { entries.append((a, s)) } }
+    let storedPending = Recorder.defaults.double(forKey: "glancePendingAt")
+    let pendingTarget = storedPending > 0 ? Date(timeIntervalSince1970: storedPending) : nil
+    let now = Date(timeIntervalSince1970: Double(nowMs) / 1000)
+    let plan = GlanceModel.plan(recording: st != nil,
+                                activities: entries.map { GlanceActivity(startedAt: $0.0.attributes.startedAt, state: $0.1) },
+                                pendingTarget: pendingTarget, appActive: UIApplication.shared.applicationState == .active,
+                                supportsScheduled: supportsScheduled, now: now)
+    if plan.endAll {
+      for (a, _) in entries { Task { await a.end(nil, dismissalPolicy: .immediate) } }
+      Recorder.defaults.removeObject(forKey: "glancePendingAt")
+      shown = nil; shownId = nil
       return
     }
-    let content = ActivityContent(state: st, staleDate: Date().addingTimeInterval(600))  // no update in 10 min: 状态未更新
-    if let live {
-      if st != shown || shownAt.timeIntervalSinceNow < -300 {  // also now and then: an unchanged state is not a stale one
-        shown = st; shownAt = Date(); Task { await live.update(content) }
-      }
-    } else if UIApplication.shared.applicationState == .active, ActivityAuthorizationInfo().areActivitiesEnabled {  // foregroundApp lags a cold launch
-      do {
-        _ = try Activity.request(attributes: RecordingAttributes(), content: content, pushType: nil)
-        shown = st; shownAt = Date()
-      } catch where !refusedSaid {
-        refusedSaid = true  // once a launch: iOS refuses while it is off for the app, or too many are on
-        DeviceLog.app(DeviceLog.mine(), "live_activity", "锁屏实时活动没开起来：\(error)", level: "warn")
-      } catch {}
+    guard let st else { return }
+    let active = entries.filter { $0.1 == .active || $0.1 == .stale }
+      .sorted { ($0.0.attributes.startedAt ?? .distantPast) > ($1.0.attributes.startedAt ?? .distantPast) }
+
+    if plan.endExtraActive {
+      for (a, _) in active.dropFirst() { Task { await a.end(nil, dismissalPolicy: .immediate) } }
     }
+    if busy { return }
+
+    if plan.startNow {
+      busy = true
+      Task { @MainActor in
+        for (a, _) in entries { await a.end(nil, dismissalPolicy: .immediate) }
+        Recorder.defaults.removeObject(forKey: "glancePendingAt")
+        startNow(st, now: now)
+        if let at = plan.scheduleAt { schedule(at, state: st) }
+        busy = false
+      }
+      return
+    }
+
+    let pendingActivities = entries.filter { $0.1 == .pending }
+    if plan.endPending && !pendingActivities.isEmpty {
+      busy = true
+      Task { @MainActor in
+        for (a, _) in pendingActivities { await a.end(nil, dismissalPolicy: .immediate) }
+        Recorder.defaults.removeObject(forKey: "glancePendingAt")
+        if plan.update, let primary = active.first {
+          shown = st; shownId = primary.0.id; shownAt = Date()
+          await primary.0.update(content(st, staleDate: Date().addingTimeInterval(GlanceModel.staleAfterS)))
+        }
+        if let at = plan.scheduleAt { schedule(at, state: st) }
+        busy = false
+      }
+      return
+    }
+    if plan.endPending { Recorder.defaults.removeObject(forKey: "glancePendingAt") }
+
+    if plan.update, let primary = active.first {
+      if shownId != primary.0.id || st != shown || shownAt.timeIntervalSinceNow < -GlanceModel.heartbeatS {
+        shown = st; shownId = primary.0.id; shownAt = Date()
+        Task { await primary.0.update(content(st, staleDate: Date().addingTimeInterval(GlanceModel.staleAfterS))) }
+      }
+    }
+    if let at = plan.scheduleAt { schedule(at, state: st) }
+  }
+}
+
+/// A Live Activity tap arrives as a deep link (alldayrec://live|device|upload): deliver it to Flutter if it is
+/// running, otherwise keep it until Flutter asks (`takeLink`).
+enum DeepLink {
+  static let key = "glanceLink"
+
+  static func receive(_ url: URL) {
+    guard GlanceLink.host(url) != nil else { return }
+    let link = url.absoluteString
+    Recorder.defaults.set(link, forKey: key)
+    let deliver = {
+      if let m = Recorder.messenger {
+        FlutterMethodChannel(name: "live_record/recorder", binaryMessenger: m).invokeMethod("deepLink", arguments: link)
+      }
+    }
+    if Thread.isMainThread { deliver() } else { DispatchQueue.main.async(execute: deliver) }
+  }
+
+  static func take() -> String? {
+    guard let link = Recorder.defaults.string(forKey: key), !link.isEmpty else { return nil }
+    Recorder.defaults.removeObject(forKey: key)
+    return link
+  }
+}
+
+/// 今日已录: the duration of today's audio pieces (the queue plus today's archive folder, and pieces deleted after
+/// upload when saving is off). Built from the pieces' own times and sample counts, so it survives restarts and does
+/// not count this process's lifetime.
+enum RecordingToday {
+  private static let day = GlanceDay()
+  private static let lock = NSLock()
+  private static var cache: (key: String, at: Int64, seconds: Int)?
+
+  static func seconds(now: Int64, queue: URL, archive: URL?, prefs: UserDefaults) -> Int {
+    let key = day.key(now)
+    lock.lock()
+    if let c = cache, c.key == key, now - c.at < 10_000 { lock.unlock(); return c.seconds }
+    lock.unlock()
+    let (start, end) = day.bounds(now)
+    var total = 0.0
+    if prefs.string(forKey: "glanceDayBase") == key { total += prefs.double(forKey: "glanceDayBaseS") }
+    total += scan(queue, start: start, end: end)
+    if let archive { total += scan(archive.appendingPathComponent(key), start: start, end: end) }
+    let s = Int(total.rounded())
+    lock.lock(); cache = (key, now, s); lock.unlock()
+    return s
+  }
+
+  /// A piece about to be deleted after upload (saving off): add its seconds to that day's base.
+  static func addDeleted(_ f: URL) {
+    guard let p = Store.piece(f), let sec = Store.pieceSeconds(f) else { return }
+    let key = day.key(p.start)
+    lock.lock()
+    defer { lock.unlock() }
+    let prefs = Recorder.defaults
+    if prefs.string(forKey: "glanceDayBase") != key {
+      prefs.set(key, forKey: "glanceDayBase"); prefs.set(0.0, forKey: "glanceDayBaseS")
+    }
+    prefs.set(prefs.double(forKey: "glanceDayBaseS") + sec, forKey: "glanceDayBaseS")
+    cache = nil
+  }
+
+  private static func scan(_ dir: URL, start: Int64, end: Int64) -> Double {
+    guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return 0 }
+    var total = 0.0
+    for f in files {
+      guard let p = Store.piece(f), p.start >= start, p.start < end, let sec = Store.pieceSeconds(f) else { continue }
+      total += sec
+    }
+    return total
   }
 }
