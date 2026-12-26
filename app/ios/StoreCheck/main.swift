@@ -890,4 +890,23 @@ do {
   check(has([(e - 8000, e + 72_000)]), true, "dated 2 s apart inside a longer span: had")
 }
 
+// pieceSeconds: the microphone's sample count or the BLE piece's final Ogg granule (48 kHz), never a guess.
+do {
+  let dir = tmp()
+  func write(_ name: String, _ bytes: [UInt8]) -> URL {
+    let u = dir.appendingPathComponent(name)
+    FileManager.default.createFile(atPath: u.path, contents: Data(bytes))
+    return u
+  }
+  let mic = write("1800000000000_g6_32000.ogg", [])
+  check(Store.pieceSeconds(mic), 2.0, "mic piece: n / 16000")
+  var ogg = Array("OggS".utf8) + [0, 0] + Store.le(UInt64(96_000)) + Array(repeating: 0, count: 22)
+  let ble = write("1800000000000@LR-P1-0001.ogg", ogg)
+  check(Store.pieceSeconds(ble), 2.0, "ble piece: last Ogg granule / 48000")
+  ogg[0] = 0x58
+  let corrupt = write("1800000000001@LR-P1-0001.ogg", ogg)
+  check(Store.pieceSeconds(corrupt), nil, "unreadable Ogg is not a duration")
+  check(Store.pieceSeconds(write("1800000000002.aac", [])), nil, "legacy AAC without n")
+}
+
 print("storecheck ok")

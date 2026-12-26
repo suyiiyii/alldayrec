@@ -567,4 +567,33 @@ extension Store {
     if let s = p.first { guard p.count == 1, let v = Int64(s) else { return nil }; n = v }
     return (start, n, at.count == 2 ? String(at[1]) : nil, gain)
   }
+
+  /// The audio length of one queued/archived piece: the microphone's sample count when its name has one, else the
+  /// last Ogg page's granule position (Opus at 48 kHz). Nil for a format we cannot read (old AAC pieces without n).
+  static func pieceSeconds(_ f: URL) -> Double? {
+    guard let p = piece(f) else { return nil }
+    if let n = p.n, n > 0 { return Double(n) / 16000 }
+    if f.pathExtension == "ogg", let s = oggSeconds(f), s > 0 { return s }
+    return nil
+  }
+
+  /// Seconds covered by an Ogg Opus file: its final page's granule position at 48 kHz.
+  static func oggSeconds(_ f: URL) -> Double? {
+    guard let h = try? FileHandle(forReadingFrom: f) else { return nil }
+    defer { try? h.close() }
+    guard let end = try? h.seekToEnd(), end > 27 else { return nil }
+    let tail = min(Int(end), 8192)
+    guard let _ = try? h.seek(toOffset: end - UInt64(tail)), let data = try? h.readToEnd() else { return nil }
+    let b = [UInt8](data)
+    var i = b.count - 27
+    while i >= 0 {
+      if b[i] == 0x4f, b[i + 1] == 0x67, b[i + 2] == 0x67, b[i + 3] == 0x53 {  // "OggS"
+        let g = le(b, i + 6, 8)
+        if g < UInt64(Int64.max) { return Double(g) / 48000 }
+        return nil
+      }
+      i -= 1
+    }
+    return nil
+  }
 }
