@@ -30,8 +30,12 @@
 #ifndef CARD_OFF
 #define CARD_OFF 1
 #endif
+#ifndef BLE_LONG_INT
+#define BLE_LONG_INT 0
+#endif
 #define CONFIG_LR_STORE_PHONE PHONE
 #define CONFIG_LR_STORE_CARD_OFF CARD_OFF
+#define CONFIG_LR_BLE_LONG_INTERVAL BLE_LONG_INT
 #define CONFIG_LR_NAND 0  // the SD card build (NAND: test/nand_check.c)
 #define CONFIG_LR_NOR 0   // SPI NOR: test/nor_check.c
 #define IS_ENABLED(x) (x)
@@ -76,7 +80,7 @@ struct k_mutex { int x; };
 struct sensor_value { int v; };
 struct k_thread { int x; };
 struct bt_conn { int x; };
-struct bt_conn_info { struct { uint16_t interval; } le; };
+struct bt_conn_info { struct { uint16_t interval, latency; } le; };
 struct k_work { int x; };
 struct bt_gatt_attr { int x; };
 typedef struct { uint8_t a; } bt_addr_le_t;
@@ -143,7 +147,9 @@ static const bt_addr_le_t *bt_conn_get_dst(struct bt_conn *c) { return 0; }
 static bool bt_addr_le_eq(const bt_addr_le_t *a, const bt_addr_le_t *b) { return true; }
 static int bt_unpair(int id, const bt_addr_le_t *a) { return 0; }
 static void bt_foreach_bond(int id, void (*f)(const struct bt_bond_info *, void *), void *arg) {}
-static uint16_t bt_gatt_get_mtu(struct bt_conn *c) { return 185; }
+static uint16_t mock_mtu = 185;
+static int live_notifies;
+static uint16_t bt_gatt_get_mtu(struct bt_conn *c) { return mock_mtu; }
 // LIVE's queue and its sending thread: live_send() runs at each k_sem_give, unless the link is stalled
 struct ring_buf { uint8_t *buf; uint32_t size, head, tail, claim; };  // read, committed, claimed: running counts
 #define RING_BUF_DECLARE(name, n) static uint8_t name##_mem[n]; static struct ring_buf name = {name##_mem, n}
@@ -268,6 +274,7 @@ static int bt_gatt_notify(struct bt_conn *c, const struct bt_gatt_attr *a, const
         return -ENOTCONN;
     }
     live_gone -= live_gone > 0;
+    live_notifies++;
     uint32_t file = sys_get_le32(p) & 0xffff, off = sys_get_le32(p + 4);
     assert(file < FILES);
     assert(off == phone_len[file] || (holes_ok && off > phone_len[file]));  // no holes while the phone follows
@@ -1225,6 +1232,65 @@ int main(void)
     assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){GAIN, 0x29, 0}, 3, 0, 0) == -BT_ATT_ERR_VALUE_NOT_ALLOWED);
     time_read(&the_conn, 0, 0, 0, 0);
     assert((int8_t)status[53] == -40 && queued == q0);
+
+    // Pre-codec VAD flush, TIME.dropped across VAD gaps vs real drops, and BLE_LONG_INT LIVE burst coalescing
+    {
+        uint16_t sb = seg;
+        uint32_t f0 = rec_next;
+        uint32_t pl0 = phone_len[sb];
+        uint32_t d0 = dropped;
+        uint8_t tiny[20] = {0xAA};
+        // Partial record (< REC_FRAMES) stays open until lr_store_vad_flush() closes & sends it
+        lr_store_frame(f0, tiny, sizeof(tiny), false);
+        lr_store_frame(f0 + 1, tiny, sizeof(tiny), false);
+        assert(phone_len[sb] == pl0);
+        // Intentional VAD gap while rec_count > 0 MUST NOT increment TIME.dropped
+        lr_store_frame(f0 + 100, tiny, sizeof(tiny), true);
+        assert(dropped == d0);
+        time_read(&the_conn, 0, 0, 0, 0);
+        assert(sys_get_le32(status + 28) == d0);
+        // Accidental mic drop (after_gap == false) while rec_count > 0 MUST increment TIME.dropped
+        lr_store_frame(f0 + 110, tiny, sizeof(tiny), false);
+        assert(dropped == d0 + 9);
+        time_read(&the_conn, 0, 0, 0, 0);
+        assert(sys_get_le32(status + 28) == d0 + 9);
+        lr_store_vad_flush();
+        // Contiguous burst packing: only enabled when CONFIG_LR_BLE_LONG_INTERVAL=1
+        mock_mtu = 498;
+        stalled = true;
+        int n0 = live_notifies;
+        uint32_t pl1 = phone_len[sb];
+        for (uint32_t i = 0; i < 20; i++) {
+            lr_store_frame(f0 + 111 + i, tiny, sizeof(tiny), false);
+        }
+        lr_store_vad_flush();  // closes the second 10-frame record into live_rb while stalled
+        assert(live_notifies == n0);
+        stalled = false;
+        live_send();
+        if (BLE_LONG_INT) {
+            assert(live_notifies == n0 + 1);
+        } else {
+            assert(live_notifies == n0 + 2);
+        }
+        assert(phone_len[sb] == pl1 + 2 * (6 + 10 * (1 + sizeof(tiny))));
+
+        // Non-contiguous LIVE records (different files via segment roll) MUST NOT coalesce even with BLE_LONG_INT=1
+        stalled = true;
+        int n1 = live_notifies;
+        for (uint32_t i = 0; i < 5; i++) {
+            lr_store_frame(f0 + 131 + i, tiny, sizeof(tiny), false);
+        }
+        next_segment();
+        for (uint32_t i = 0; i < 5; i++) {
+            lr_store_frame(f0 + 136 + i, tiny, sizeof(tiny), false);
+        }
+        lr_store_vad_flush();
+        stalled = false;
+        live_send();
+        assert(live_notifies == n1 + 2);
+        mock_mtu = 185;
+    }
+
     printf("store_check ok: %u + %u + %u B on the card\n", card_len[0], card_len[1], card_len[2]);
     return 0;
 }

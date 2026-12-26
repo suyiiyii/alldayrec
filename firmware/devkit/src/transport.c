@@ -298,9 +298,14 @@ bool lr_paused(void)
     return paused;
 }
 
-static bool capturing(void)
+bool lr_capturing(void)
 {
     return atomic_get(&bonds) && !lr_paused();
+}
+
+static bool capturing(void)
+{
+    return lr_capturing();
 }
 
 /* Advertising never stops: connectable while no phone is connected; while one is (BT_MAX_CONN=1 leaves no room for
@@ -459,6 +464,7 @@ static ssize_t dfu_control_point_write_handler(struct bt_conn *conn,
                                                uint8_t flags)
 {
     LOG_INF("dfu_control_point_write_handler");
+    lr_link_dfu(conn, true);
     if (len == 1 && ((uint8_t *) buf)[0] == 0x57) {  // ours: into the UF2 bootloader (USB drive), as the 1200 bps touch
         lr_store_shutdown();
         lr_log_reset(0x57);
@@ -552,6 +558,7 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
     k_work_reschedule(&unencrypted_work, K_SECONDS(UNENCRYPTED_S));
 
     is_connected = true;
+    lr_link_connected(conn, info.le.interval, info.le.latency, info.le.timeout);
     atomic_inc(&connection_generation);
     k_sem_give(&pusher_wake_sem);
     adv_refresh();
@@ -560,6 +567,7 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
 static void _transport_disconnected(struct bt_conn *conn, uint8_t err)
 {
     is_connected = false;
+    lr_link_disconnected();
 
     LOG_INF("Transport disconnected");
     lr_log(LR_DISCONNECT, err, 0, 0);
@@ -586,6 +594,7 @@ static void _le_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t 
 {
     LOG_INF("Connection parameters updated.");
     lr_log(LR_PARAM, 0, interval | latency << 16, timeout);
+    lr_link_param_updated(conn, interval, latency, timeout);
     LOG_DBG("[ interval: %d, latency: %d, timeout: %d ]", interval, latency, timeout);
 }
 
@@ -658,6 +667,9 @@ static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_
 {
     LOG_INF("security level %d, err %d", level, err);
     lr_log(LR_SECURITY, level, err, 0);
+    if (!err && level >= BT_SECURITY_L2) {
+        lr_link_security(conn, true);
+    }
     struct bond_find f = {.addr = bt_conn_get_dst(conn)};
     if (err == BT_SECURITY_ERR_PIN_OR_KEY_MISSING && (bt_foreach_bond(BT_ID_DEFAULT, bond_find, &f), f.found)) {
         LOG_WRN("stale bond dropped");
@@ -695,17 +707,17 @@ static struct bt_conn_cb _callback_references = {
 // Ring Buffer
 //
 
-#ifdef CONFIG_LR_OFFLINE_VAD
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
 #define RING_BUFFER_HEADER_SIZE 10  // size:u16 (top bit: after_gap), frame_no:u32, mad:u16, peak:u16
 extern uint16_t codec_frame_mad, codec_frame_peak;
 static uint16_t tx_frame_mad, tx_frame_peak;
 #else
-#define RING_BUFFER_HEADER_SIZE 6   // size:u16 (top bit: frames left out before this one), frame number:u32
+#define RING_BUFFER_HEADER_SIZE 6   // size:u16 (top bit: frames left out before this one; size==0: VAD flush), frame number:u32
 #endif
 #define AFTER_GAP 0x80
 uint32_t transport_frame_no;  // frames the codec has made since boot, the offline store's clock
 static uint32_t tx_frame_no;
-static bool tx_after_gap;  // the loaded frame follows frames left out on purpose (unbound, paused)
+static bool tx_after_gap;  // the loaded frame follows frames left out on purpose (unbound, paused, VAD)
 static bool skipped;       // frames have been left out since the last one queued
 // Frames queued by their real size (header + Opus, ~46 B), not in fixed 326 B slots: 8 KB hold ~1.7 s. The pusher no
 // longer waits for the card (its batches queue in lr_store.c), so this covers a busy CPU only; 16 KB held a card
@@ -717,32 +729,48 @@ static uint32_t tx_buffer_size = 0;
 static struct ring_buf ring_buf;
 static bool tx_frame_pending = false;
 
-static bool write_to_tx_queue(uint8_t *data, size_t size, uint32_t frame_no)
+void transport_mark_audio_skipped(void)
+{
+    skipped = true;
+}
+
+bool transport_take_audio_skipped(void)
+{
+    bool s = skipped;
+    skipped = false;
+    return s;
+}
+
+static bool write_to_tx_queue(const uint8_t *data, size_t size, uint32_t frame_no, bool after_gap)
 {
     if (size > CODEC_OUTPUT_MAX_BYTES) {
         return false;
     }
-    if (!capturing()) {  // unbound or paused: nothing kept, the frame only counted (broadcast_audio_packets numbered it)
+    if (size > 0 && !capturing()) {  // unbound or paused: nothing kept
         skipped = true;
         return true;
     }
 
-    // Copy data (TODO: Avoid this copy)
+    bool gap = after_gap || (size > 0 && skipped);
     tx_buffer_2[0] = size & 0xFF;
-    tx_buffer_2[1] = ((size >> 8) & 0x7F) | (skipped ? AFTER_GAP : 0);
+    tx_buffer_2[1] = ((size >> 8) & 0x7F) | (gap ? AFTER_GAP : 0);
     sys_put_le32(frame_no, tx_buffer_2 + 2);
-#ifdef CONFIG_LR_OFFLINE_VAD
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
     sys_put_le16(codec_frame_mad, tx_buffer_2 + 6);
     sys_put_le16(codec_frame_peak, tx_buffer_2 + 8);
 #endif
-    memcpy(tx_buffer_2 + RING_BUFFER_HEADER_SIZE, data, size);
+    if (size > 0) {
+        memcpy(tx_buffer_2 + RING_BUFFER_HEADER_SIZE, data, size);
+    }
 
     // Write to ring buffer: whole or not at all
     if (ring_buf_space_get(&ring_buf) < RING_BUFFER_HEADER_SIZE + size) {
         return false;
     }
     ring_buf_put(&ring_buf, tx_buffer_2, RING_BUFFER_HEADER_SIZE + size);
-    skipped = false;
+    if (size > 0) {
+        skipped = false;
+    }
     k_sem_give(&pusher_wake_sem);
     return true;
 }
@@ -759,10 +787,12 @@ static bool load_tx_frame(void)
     ring_buf_get(&ring_buf, tx_buffer, RING_BUFFER_HEADER_SIZE);  // a frame is put whole: its data follows
     tx_buffer_size = tx_buffer[0] + ((tx_buffer[1] & 0x7F) << 8);
     tx_after_gap = tx_buffer[1] & AFTER_GAP;
-    ring_buf_get(&ring_buf, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size);
+    if (tx_buffer_size > 0) {
+        ring_buf_get(&ring_buf, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size);
+    }
 
     tx_frame_no = sys_get_le32(tx_buffer + 2);
-#ifdef CONFIG_LR_OFFLINE_VAD
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
     tx_frame_mad = sys_get_le16(tx_buffer + 6);
     tx_frame_peak = sys_get_le16(tx_buffer + 8);
 #endif
@@ -793,12 +823,16 @@ void pusher(void)
         // every frame into the record stream (lr_store.c): to the card always, to a phone that follows it (LIVE); the
         // card's own thread writes it, a card that stalls does not hold this one
         while (load_tx_frame()) {
-#ifdef CONFIG_LR_OFFLINE_VAD
-            lr_store_frame_vad(tx_frame_no, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size,
-                               tx_after_gap, tx_frame_mad, tx_frame_peak);
+            if (tx_buffer_size == 0) {
+                lr_store_vad_flush();
+            } else {
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
+                lr_store_frame_vad(tx_frame_no, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size,
+                                   tx_after_gap, tx_frame_mad, tx_frame_peak);
 #else
-            lr_store_frame(tx_frame_no, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size, tx_after_gap);
+                lr_store_frame(tx_frame_no, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size, tx_after_gap);
 #endif
+            }
             consume_tx_frame();
             k_yield();
         }
@@ -915,15 +949,12 @@ struct bt_conn *get_current_connection()
     return current_connection;
 }
 
-int broadcast_audio_packets(uint8_t *buffer, size_t size)
+int transport_queue_audio_frame(uint32_t frame_no, const uint8_t *buffer, size_t size, bool after_gap)
 {
     int retry_count = 0;
     const int max_retries = 3;
-    // numbered once, queued or not: a frame that never makes it is a gap, not a shift (a number per try moved every
-    // later frame 10 ms on)
-    uint32_t frame_no = transport_frame_no++;
 
-    while (retry_count < max_retries && !write_to_tx_queue(buffer, size, frame_no)) {
+    while (retry_count < max_retries && !write_to_tx_queue(buffer, size, frame_no, after_gap)) {
         k_sleep(K_MSEC(1));
         retry_count++;
     }
@@ -934,6 +965,25 @@ int broadcast_audio_packets(uint8_t *buffer, size_t size)
     }
 
     return 0;
+}
+
+void transport_queue_vad_flush(void)
+{
+    for (int retry = 0; retry < 3; retry++) {
+        if (write_to_tx_queue(NULL, 0, 0, false)) {
+            return;
+        }
+        k_sleep(K_MSEC(1));
+    }
+    LOG_WRN("Failed to queue VAD flush after 3 retries");
+}
+
+int broadcast_audio_packets(uint8_t *buffer, size_t size)
+{
+    // numbered once, queued or not: a frame that never makes it is a gap, not a shift (a number per try moved every
+    // later frame 10 ms on)
+    uint32_t frame_no = transport_frame_no++;
+    return transport_queue_audio_frame(frame_no, buffer, size, false);
 }
 
 void accel_off()
