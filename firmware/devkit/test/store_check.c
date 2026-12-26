@@ -143,7 +143,9 @@ static const bt_addr_le_t *bt_conn_get_dst(struct bt_conn *c) { return 0; }
 static bool bt_addr_le_eq(const bt_addr_le_t *a, const bt_addr_le_t *b) { return true; }
 static int bt_unpair(int id, const bt_addr_le_t *a) { return 0; }
 static void bt_foreach_bond(int id, void (*f)(const struct bt_bond_info *, void *), void *arg) {}
-static uint16_t bt_gatt_get_mtu(struct bt_conn *c) { return 185; }
+static uint16_t mock_mtu = 185;
+static int live_notifies;
+static uint16_t bt_gatt_get_mtu(struct bt_conn *c) { return mock_mtu; }
 // LIVE's queue and its sending thread: live_send() runs at each k_sem_give, unless the link is stalled
 struct ring_buf { uint8_t *buf; uint32_t size, head, tail, claim; };  // read, committed, claimed: running counts
 #define RING_BUF_DECLARE(name, n) static uint8_t name##_mem[n]; static struct ring_buf name = {name##_mem, n}
@@ -268,6 +270,7 @@ static int bt_gatt_notify(struct bt_conn *c, const struct bt_gatt_attr *a, const
         return -ENOTCONN;
     }
     live_gone -= live_gone > 0;
+    live_notifies++;
     uint32_t file = sys_get_le32(p) & 0xffff, off = sys_get_le32(p + 4);
     assert(file < FILES);
     assert(off == phone_len[file] || (holes_ok && off > phone_len[file]));  // no holes while the phone follows
@@ -1225,6 +1228,37 @@ int main(void)
     assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){GAIN, 0x29, 0}, 3, 0, 0) == -BT_ATT_ERR_VALUE_NOT_ALLOWED);
     time_read(&the_conn, 0, 0, 0, 0);
     assert((int8_t)status[53] == -40 && queued == q0);
+
+    // Pre-codec VAD flush and MTU-498 LIVE contiguous burst packing
+    {
+        uint16_t sb = seg;
+        uint32_t f0 = rec_next;
+        uint32_t pl0 = phone_len[sb];
+        uint8_t tiny[20] = {0xAA};
+        // Partial record (< REC_FRAMES) stays open until lr_store_vad_flush() closes & sends it
+        lr_store_frame(f0, tiny, sizeof(tiny), false);
+        lr_store_frame(f0 + 1, tiny, sizeof(tiny), false);
+        assert(phone_len[sb] == pl0);
+        lr_store_vad_flush();
+        assert(phone_len[sb] == pl0 + 6 + 2 * (1 + sizeof(tiny)));
+        // Burst packing: with MTU 498 (room=487 B), two queued 10-frame 20-byte records (~216 B each = 432 B)
+        // pack into ONE single LIVE notification instead of two
+        mock_mtu = 498;
+        stalled = true;
+        int n0 = live_notifies;
+        uint32_t pl1 = phone_len[sb];
+        for (uint32_t i = 0; i < 20; i++) {
+            lr_store_frame(f0 + 2 + i, tiny, sizeof(tiny), false);
+        }
+        lr_store_vad_flush();  // closes the second 10-frame record into live_rb while stalled
+        assert(live_notifies == n0);
+        stalled = false;
+        live_send();
+        assert(live_notifies == n0 + 1);
+        assert(phone_len[sb] == pl1 + 2 * (6 + 10 * (1 + sizeof(tiny))));
+        mock_mtu = 185;
+    }
+
     printf("store_check ok: %u + %u + %u B on the card\n", card_len[0], card_len[1], card_len[2]);
     return 0;
 }
