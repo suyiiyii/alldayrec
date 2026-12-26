@@ -1,6 +1,7 @@
 // The Live Activity model (GlanceModel.swift): status mode, upload/backlog warnings, urgency and the 8-hour renewal
 // plan. Foundation only:
 //   cd app/ios && swiftc -o /tmp/livecheck LiveActivity/GlanceModel.swift "$PWD/LiveCheck/main.swift" && /tmp/livecheck
+import Dispatch
 import Foundation
 
 func check<T: Equatable>(_ got: T, _ want: T, _ what: String = "", line: Int = #line) {
@@ -48,6 +49,72 @@ check(GlanceModel.uploadIssue(noteCode: "uploadRefused", fails: 5, haltedAt: 1, 
       "blocked outranks failing and backlog")
 check(GlanceModel.uploadIssue(noteCode: "uploadFailed", fails: 3, haltedAt: 0, pending: 3, pendingAgeS: 300, behindS: 300), .failing,
       "failing outranks backlog")
+check(GlanceModel.uploadIssue(noteCode: "rejected", fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 0), .blocked,
+      "discarded undecodable audio is an alert")
+// After Uploader's .ok clears haltedAt and note, the card returns to normal.
+check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 0), nil,
+      "upload success clears a previous halt")
+
+// MARK: pending snapshot + privacy
+
+let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+let full = GlanceState(
+  mode: .paused, source: "ble", deviceName: "D3200-A1B2", pausedUntil: t0, battery: 12, behindS: 300,
+  pendingPieces: 4, pendingAgeS: 180, uploadIssue: .failing, pausable: true, markedAt: Date(timeIntervalSince1970: 1))
+let neutral = full.neutralForPending
+check(neutral.mode, .recording, "pending snapshot is neutral mode")
+check(neutral.source, "ble", "pending snapshot keeps source")
+check(neutral.deviceName, nil, "pending snapshot drops Bluetooth name")
+check(neutral.pausedUntil, nil, "pending snapshot drops pause date")
+check(neutral.battery, nil, "pending snapshot drops battery")
+check(neutral.behindS, 0, "pending snapshot drops recorder backlog")
+check(neutral.pendingPieces, 0, "pending snapshot drops pending count")
+check(neutral.pendingAgeS, 0, "pending snapshot drops pending age")
+check(neutral.uploadIssue, nil, "pending snapshot drops upload issue")
+check(neutral.pausable, false, "pending snapshot drops pausable")
+check(neutral.markedAt, nil, "pending snapshot drops mark")
+check(neutral.talk, nil, "pending snapshot drops conversation")
+check(neutral.todayS, 0, "pending snapshot drops today's duration")
+var armed = GlanceState(mode: .recording, source: "ble", talk: GlanceTalk(going: true, people: 2, minutes: 3, topic: "x"))
+check(armed.neutralForPending.talk, nil, "armed conversation stripped")
+
+// MARK: cadence
+
+let base = Date(timeIntervalSince1970: 1_800_000_000)
+check(GlanceModel.shouldPush(now: base, last: base, contentChanged: true, severityChanged: false, urgent: true), true, "mark urgent")
+check(GlanceModel.shouldPush(now: base.addingTimeInterval(1), last: base, contentChanged: false, severityChanged: true, urgent: false), true,
+      "severity change immediate")
+check(GlanceModel.shouldPush(now: base.addingTimeInterval(9), last: base, contentChanged: true, severityChanged: false, urgent: false), false,
+      "content change throttled under 10 s")
+check(GlanceModel.shouldPush(now: base.addingTimeInterval(10), last: base, contentChanged: true, severityChanged: false, urgent: false), true,
+      "content change after 10 s")
+check(GlanceModel.shouldPush(now: base.addingTimeInterval(299), last: base, contentChanged: false, severityChanged: false, urgent: false), false,
+      "unchanged before heartbeat")
+check(GlanceModel.shouldPush(now: base.addingTimeInterval(300), last: base, contentChanged: false, severityChanged: false, urgent: false), true,
+      "unchanged heartbeat")
+
+// Normal recording: ticks every 2 s for an hour, content changes once a minute. A tick's push count stays ~60/hour.
+var normalPushes = 0
+var lastPush = Date.distantPast
+for s in stride(from: 0.0, through: 3600.0, by: 2.0) {
+  let now = base.addingTimeInterval(s)
+  let changed = s > 0 && Int(s) % 60 == 0
+  if GlanceModel.shouldPush(now: now, last: lastPush, contentChanged: changed, severityChanged: false, urgent: false) {
+    normalPushes += 1; lastPush = now
+  }
+}
+check(normalPushes >= 60 && normalPushes <= 65, true, "normal recording ~1 push/min (got \(normalPushes)/hour)")
+
+// Concentrated catch-up: content changes every second for a minute, requests arrive every 0.1 s. At most one/10 s.
+var burstPushes = 0
+lastPush = Date.distantPast
+for s in stride(from: 0.0, through: 60.0, by: 0.1) {
+  let now = base.addingTimeInterval(s)
+  if GlanceModel.shouldPush(now: now, last: lastPush, contentChanged: s > 0, severityChanged: false, urgent: false) {
+    burstPushes += 1; lastPush = now
+  }
+}
+check(burstPushes >= 6 && burstPushes <= 8, true, "catch-up throttled to <=1/10 s (got \(burstPushes)/min)")
 
 check(GlanceModel.severity(mode: .recording, battery: 80, uploadIssue: nil, behindS: 0), .normal, "normal green")
 check(GlanceModel.severity(mode: .recording, battery: 20, uploadIssue: nil, behindS: 0), .attention, "low battery at 20")
@@ -62,7 +129,6 @@ check(GlanceModel.needsAttention(mode: .recording, battery: 15, uploadIssue: nil
 
 // MARK: renewal plan
 
-let t0 = Date(timeIntervalSince1970: 1_800_000_000)
 let hour: TimeInterval = 3600
 let gap = GlanceModel.scheduleGapS
 
@@ -104,16 +170,31 @@ check(p.startNow, true, "foreground replaces near the limit")
 check(p.update, false, "no update of the replaced activity")
 check(p.scheduleAt, t0.addingTimeInterval(8 * hour - 120 + 8 * hour + gap), "new activity schedules its renewal")
 
-// near the limit in the background: schedule the replacement (iOS 26+), or wait (older)
+// near the limit in the background: request(start:) is foreground-only, so wait for the next foreground
 p = GlanceModel.plan(recording: true, activities: [active], pendingTarget: nil, appActive: false, supportsScheduled: true,
                      now: t0.addingTimeInterval(8 * hour - 120))
 check(p.startNow, false, "no background start")
-check(p.scheduleAt, t0.addingTimeInterval(8 * hour + gap), "background schedules at expiry")
-check(p.wait, false, "scheduled, not wait")
+check(p.scheduleAt, nil, "no scheduled start from the background")
+check(p.wait, true, "older iOS waits in the background")
 p = GlanceModel.plan(recording: true, activities: [active], pendingTarget: nil, appActive: false, supportsScheduled: false,
                      now: t0.addingTimeInterval(8 * hour - 120))
 check(p.wait, true, "older iOS waits in the background")
 check(p.startNow, false, "older iOS cannot start in the background")
+
+// early in the background also cannot schedule a pending card
+p = GlanceModel.plan(recording: true, activities: [active], pendingTarget: nil, appActive: false, supportsScheduled: true,
+                     now: t0.addingTimeInterval(hour))
+check(p.scheduleAt, nil, "background never schedules a pending card")
+
+// an activity from an older build without startedAt is treated as old and replaced in the foreground
+p = GlanceModel.plan(recording: true, activities: [.init(startedAt: nil, state: .active)], pendingTarget: nil, appActive: true,
+                     supportsScheduled: true, now: t0.addingTimeInterval(hour))
+check(p.startNow, true, "old card without startedAt is replaced in foreground")
+check(p.scheduleAt, t0.addingTimeInterval(hour + 8 * hour + gap), "replacement schedules its renewal")
+p = GlanceModel.plan(recording: true, activities: [.init(startedAt: nil, state: .active)], pendingTarget: nil, appActive: false,
+                     supportsScheduled: true, now: t0.addingTimeInterval(hour))
+check(p.startNow, false, "old card waits in background")
+check(p.scheduleAt, nil, "old card does not loop scheduling")
 
 // an existing scheduled renewal for this activity: update only, no duplicate
 let target = t0.addingTimeInterval(8 * hour + gap)
@@ -152,6 +233,31 @@ check(p.wait, true, "pending about to start")
 check(p.startNow, false, "no duplicate before pending starts")
 check(p.endPending, false, "pending kept")
 
+// a pending activity whose time is still hours away (for example the card was dismissed) must not block recovery
+p = GlanceModel.plan(recording: true, activities: [pending], pendingTarget: target, appActive: true, supportsScheduled: true,
+                     now: t0.addingTimeInterval(hour))
+check(p.wait, false, "far-off pending does not wait")
+check(p.endPending, true, "far-off pending is cancelled")
+check(p.startNow, true, "foreground starts a usable card now")
+check(p.scheduleAt, t0.addingTimeInterval(hour + 8 * hour + gap), "new card schedules renewal")
+
+// pending just outside the ±60 s window is cancelled too
+p = GlanceModel.plan(recording: true, activities: [.init(startedAt: target, state: .pending)], pendingTarget: target,
+                     appActive: true, supportsScheduled: true, now: target.addingTimeInterval(-61))
+check(p.wait, false, "pending 61 s early is not waited for")
+check(p.endPending, true, "pending 61 s early cancelled")
+check(p.startNow, true, "foreground starts card")
+p = GlanceModel.plan(recording: true, activities: [.init(startedAt: target, state: .pending)], pendingTarget: target,
+                     appActive: true, supportsScheduled: true, now: target.addingTimeInterval(61))
+check(p.endPending, true, "pending 61 s late cancelled")
+check(p.startNow, true, "foreground starts after late pending")
+
+// privacy off: pending snapshot is reset even if its target matches the current cycle
+p = GlanceModel.plan(recording: true, activities: [active, pending], pendingTarget: nil, appActive: true, supportsScheduled: true,
+                     now: t0.addingTimeInterval(hour))
+check(p.endPending, true, "privacy reset cancels pending")
+check(p.scheduleAt, t0.addingTimeInterval(8 * hour + gap), "privacy reset reschedules neutral pending")
+
 // a pending activity whose time passed without starting: foreground replaces it
 p = GlanceModel.plan(recording: true, activities: [.init(startedAt: t0.addingTimeInterval(hour), state: .pending)],
                      pendingTarget: t0.addingTimeInterval(hour), appActive: true, supportsScheduled: true, now: t0.addingTimeInterval(2 * hour))
@@ -169,5 +275,41 @@ check(b.end - b.start, 86_400_000, "a UTC day is 24 h")
 check(day.key(noon), "2027-01-15", "day key")
 check(day.key(b.start), "2027-01-15", "day start key")
 check(day.key(b.end), "2027-01-16", "next day key")
+
+// MARK: today ledger (P1 #5) + 5000-piece lookup performance (P1 #4/#6)
+
+var ledger = TodayLedger()
+ledger.addLive(name: "a.ogg", day: "2027-01-15", seconds: 30)
+ledger.addLive(name: "b.ogg", day: "2027-01-16", seconds: 20)
+ledger.addLive(name: "a.ogg", day: "2027-01-15", seconds: 30)  // duplicate name ignored
+check(ledger.seconds(day: "2027-01-15"), 30.0, "today live")
+check(ledger.seconds(day: "2027-01-16"), 20.0, "tomorrow live")
+// Deleting yesterday's backlog piece must not clear today's total.
+ledger.delete(name: "b.ogg", day: "2027-01-16", seconds: 20)
+check(ledger.seconds(day: "2027-01-15"), 30.0, "yesterday delete leaves today")
+check(ledger.seconds(day: "2027-01-16"), 20.0, "yesterday delete keeps yesterday")
+ledger.delete(name: "a.ogg", day: "2027-01-15", seconds: 30)
+check(ledger.seconds(day: "2027-01-15"), 30.0, "today deleted still counted")
+ledger.delete(name: "a.ogg", day: "2027-01-15", seconds: 30)  // duplicate delete ignored
+check(ledger.seconds(day: "2027-01-15"), 30.0, "duplicate delete ignored")
+var restored = TodayLedger()
+restored.restore(deleted: ledger.deleted)
+restored.addLive(name: "c.ogg", day: "2027-01-16", seconds: 5)
+check(restored.seconds(day: "2027-01-15"), 30.0, "persisted deleted restored per day")
+check(restored.seconds(day: "2027-01-16"), 25.0, "restored plus live per day")
+
+var perf = TodayLedger()
+for i in 0..<5000 {
+  perf.addLive(name: "1800000\(i)_g6_32000.ogg", day: "2027-01-15", seconds: 1)
+}
+let perfStart = DispatchTime.now().uptimeNanoseconds
+var perfSum = 0.0
+for _ in 0..<10_000 {
+  perfSum += perf.seconds(day: "2027-01-15")
+}
+let perfMs = Double(DispatchTime.now().uptimeNanoseconds - perfStart) / 1_000_000
+check(perfSum, 50_000_000.0, "5000-piece ledger sum")
+check(perfMs < 200, true, "5000-piece tick lookup took \(perfMs) ms")
+print(String(format: "today perf: 5000 pieces, 10000 tick lookups in %.2f ms", perfMs))
 
 print("livecheck ok")

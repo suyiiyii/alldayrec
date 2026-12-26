@@ -7,6 +7,95 @@ enum GlanceMode: String, Codable {
   case recording, paused, away, idle
 }
 
+/// The device's conversation from the latest upload's answer (the server's `talk`): going on, or closed a while ago.
+struct GlanceTalk: Codable, Hashable {
+  var going: Bool
+  var people = 0
+  var minutes = 0
+  var topic: String?
+  var summarized = false
+  var todos = 0
+}
+
+/// What the Live Activity carries. Kept here so the widget, the app and LiveCheck share the same Codable shape.
+struct GlanceState: Codable, Hashable {
+  var mode: GlanceMode  // recording, paused, away (the recorder not connected), idle (connected, not recording)
+  var source: String  // "mic" (this phone's microphone) or "ble" (a recorder)
+  var deviceName: String?  // the recorder's name, when the source is a recorder and the privacy setting allows it
+  var pausedUntil: Date?
+  var battery: Int?  // the recorder's, while connected
+  var behindS: Int  // audio still only on the recorder
+  var pendingPieces: Int  // audio waiting on this phone
+  var pendingAgeS: Int  // the oldest waiting piece's age, whole minutes (0 under a minute)
+  var uploadIssue: GlanceIssue?  // blocked, failing, backlog, or nil
+  var pausable: Bool  // a recorder that pauses, connected and not idle: the pause/resume button
+  var markedAt: Date?  // 标记这一刻 pressed then: said for a minute
+  var talk: GlanceTalk?  // only with 设置 › 锁屏显示对话内容 on
+  var todayS: Int  // today's recorded seconds, whole minutes (0 under a minute)
+
+  init(mode: GlanceMode, source: String = "mic", deviceName: String? = nil, pausedUntil: Date? = nil, battery: Int? = nil,
+       behindS: Int = 0, pendingPieces: Int = 0, pendingAgeS: Int = 0, uploadIssue: GlanceIssue? = nil,
+       pausable: Bool = false, markedAt: Date? = nil, talk: GlanceTalk? = nil, todayS: Int = 0) {
+    self.mode = mode
+    self.source = source
+    self.deviceName = deviceName
+    self.pausedUntil = pausedUntil
+    self.battery = battery
+    self.behindS = behindS
+    self.pendingPieces = pendingPieces
+    self.pendingAgeS = pendingAgeS
+    self.uploadIssue = uploadIssue
+    self.pausable = pausable
+    self.markedAt = markedAt
+    self.talk = talk
+    self.todayS = todayS
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case mode, source, deviceName, pausedUntil, battery, behindS, pendingPieces, pendingAgeS, uploadIssue, pausable,
+         markedAt, talk, todayS
+  }
+
+  /// Missing keys default to the calm recording state, so an activity from the first version still decodes after an
+  /// app update.
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let rawMode = try c.decodeIfPresent(String.self, forKey: .mode) ?? GlanceMode.recording.rawValue
+    mode = GlanceMode(rawValue: rawMode) ?? .recording
+    source = try c.decodeIfPresent(String.self, forKey: .source) ?? "mic"
+    deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName)
+    pausedUntil = try c.decodeIfPresent(Date.self, forKey: .pausedUntil)
+    battery = try c.decodeIfPresent(Int.self, forKey: .battery)
+    behindS = try c.decodeIfPresent(Int.self, forKey: .behindS) ?? 0
+    pendingPieces = try c.decodeIfPresent(Int.self, forKey: .pendingPieces) ?? 0
+    pendingAgeS = try c.decodeIfPresent(Int.self, forKey: .pendingAgeS) ?? 0
+    uploadIssue = try c.decodeIfPresent(String.self, forKey: .uploadIssue).flatMap(GlanceIssue.init(rawValue:))
+    pausable = try c.decodeIfPresent(Bool.self, forKey: .pausable) ?? false
+    markedAt = try c.decodeIfPresent(Date.self, forKey: .markedAt)
+    talk = try c.decodeIfPresent(GlanceTalk.self, forKey: .talk)
+    todayS = try c.decodeIfPresent(Int.self, forKey: .todayS) ?? 0
+  }
+
+  /// What a scheduled `.pending` activity may carry: no conversation, mark, battery, device name or queue state,
+  /// because it activates hours later in the background. The first tick after activation refreshes the real state.
+  var neutralForPending: GlanceState {
+    var n = self
+    n.mode = .recording
+    n.deviceName = nil
+    n.pausedUntil = nil
+    n.battery = nil
+    n.behindS = 0
+    n.pendingPieces = 0
+    n.pendingAgeS = 0
+    n.uploadIssue = nil
+    n.pausable = false
+    n.markedAt = nil
+    n.talk = nil
+    n.todayS = 0
+    return n
+  }
+}
+
 /// Worst first: an upload the server refused hides a single failed try, which hides a slow backlog.
 enum GlanceIssue: String, Codable, Comparable {
   case backlog, failing, blocked
@@ -82,6 +171,8 @@ enum GlanceModel {
   static let uploadFailThreshold = 2
   static let staleAfterS: TimeInterval = 30 * 60
   static let heartbeatS: TimeInterval = 5 * 60
+  static let minUpdateGapS: TimeInterval = 10
+  static let maxBackgroundChainS: TimeInterval = 16 * 3600  // one foreground schedule covers at most two 8-hour cards
 
   static func mode(running: Bool, source: String, connected: Bool, hwRecording: Bool?, pausedUntil: Int64, now: Int64) -> GlanceMode? {
     guard running else { return nil }
@@ -99,10 +190,10 @@ enum GlanceModel {
                           behindS: Int) -> GlanceIssue? {
     if haltedAt > 0 { return .blocked }
     switch noteCode {
-    case "uploadUnauthorized", "uploadRefused", "endFailed", "archiveFailed": return .blocked
+    case "uploadUnauthorized", "uploadRefused", "endFailed", "archiveFailed", "rejected": return .blocked
     default: break
     }
-    if fails >= uploadFailThreshold || noteCode == "uploadFailed" && fails >= uploadFailThreshold { return .failing }
+    if fails >= uploadFailThreshold { return .failing }
     if behindS >= backlogBehindS || (pending > 0 && pendingAgeS >= pendingBacklogAgeS) { return .backlog }
     if noteCode == "uploadFailed" && fails == 1 { return nil }
     return nil
@@ -130,8 +221,19 @@ enum GlanceModel {
     severity(mode: mode, battery: battery, uploadIssue: uploadIssue, behindS: behindS) != .normal
   }
 
+  /// Whether one content refresh should go out now: urgency (mark/pause) and a severity change are immediate; regular
+  /// content changes wait at least `minUpdateGapS`; an unchanged state refreshes on the heartbeat.
+  static func shouldPush(now: Date, last: Date, contentChanged: Bool, severityChanged: Bool, urgent: Bool) -> Bool {
+    if urgent || severityChanged { return true }
+    let elapsed = now.timeIntervalSince(last)
+    if elapsed >= heartbeatS { return true }
+    return contentChanged && elapsed >= minUpdateGapS
+  }
+
   /// The renewal plan for the 8-hour ActivityKit limit. `pendingTarget` is the start date of the scheduled activity the
   /// app remembers, if any; `activities` are `Activity.activities`. The app executes the plan on the main thread.
+  /// `Activity.request(...start:)` is only called in the foreground, so one foreground visit schedules at most one
+  /// pending activity: a background-only chain lasts at most two 8-hour cards (16 hours) before the next foreground.
   static func plan(recording: Bool, activities: [GlanceActivity], pendingTarget: Date?, appActive: Bool,
                    supportsScheduled: Bool, now: Date) -> GlancePlan {
     var p = GlancePlan()
@@ -152,7 +254,8 @@ enum GlanceModel {
 
     if let primary {
       p.update = true
-      let started = primary.startedAt ?? now
+      // An activity from an older build may lack startedAt: treat it as old and replace it in the foreground.
+      let started = primary.startedAt ?? .distantPast
       let expiry = started.addingTimeInterval(maxActivityS)
       let remaining = expiry.timeIntervalSince(now)
       if pendingMatches(expiry: expiry) {
@@ -164,13 +267,10 @@ enum GlanceModel {
           p.startNow = true  // foreground: replace now, with a fresh 8 hours
           p.update = false
           if supportsScheduled { p.scheduleAt = now.addingTimeInterval(maxActivityS + scheduleGapS) }
-        } else if supportsScheduled {
-          let target = expiry.addingTimeInterval(scheduleGapS)
-          if target.timeIntervalSince(now) > 1 { p.scheduleAt = target } else { p.wait = true }
         } else {
-          p.wait = true  // the system ends it at 8 h; the next foreground starts a new one
+          p.wait = true  // no Activity.request in the background; the next foreground renews
         }
-      } else if supportsScheduled {
+      } else if supportsScheduled && appActive {
         let target = expiry.addingTimeInterval(scheduleGapS)
         if target.timeIntervalSince(now) > 1 { p.scheduleAt = target }
       }
@@ -178,7 +278,9 @@ enum GlanceModel {
     }
 
     if !pending.isEmpty {
-      if let target = pendingTarget, target.timeIntervalSince(now) > -pendingMatchS {
+      // Wait only when the scheduled card starts soon. A card the person dismissed or a stale one must not block
+      // recovery for the rest of the 8-hour cycle.
+      if let target = pendingTarget, (-pendingMatchS...pendingMatchS).contains(target.timeIntervalSince(now)) {
         p.wait = true  // scheduled to start soon: do not start a second one
         return p
       }
@@ -210,5 +312,48 @@ struct GlanceDay {
   func key(_ ms: Int64) -> String {
     let c = calendar.dateComponents([.year, .month, .day], from: Date(timeIntervalSince1970: Double(ms) / 1000))
     return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+  }
+}
+
+/// In-memory 今日已录 ledger. Files present in this process (`live`) are counted once by name; deleting a piece moves
+/// its seconds from `live` to the per-day `deleted` totals that survive restarts. Every lookup is O(1): the app never
+/// rescans today's archive on each tick.
+struct TodayLedger: Equatable {
+  var live: [String: Double] = [:]
+  var deleted: [String: Double] = [:]
+  var seenLive: Set<String> = []
+  var deletedSeen: Set<String> = []
+  var durations: [String: Double] = [:]
+
+  mutating func addLive(name: String, day: String, seconds: Double) {
+    guard seconds > 0, !seenLive.contains(name), !deletedSeen.contains(name) else { return }
+    seenLive.insert(name)
+    durations[name] = seconds
+    live[day, default: 0] += seconds
+  }
+
+  /// A piece about to be deleted from the queue after upload (saving off): move its seconds to the persisted per-day
+  /// totals. A piece from yesterday only changes yesterday's bucket.
+  mutating func delete(name: String, day: String, seconds: Double) {
+    guard seconds > 0, !deletedSeen.contains(name) else { return }
+    if seenLive.remove(name) != nil {
+      live[day] = max(0, (live[day] ?? 0) - seconds)
+    }
+    deletedSeen.insert(name)
+    durations[name] = seconds
+    deleted[day, default: 0] += seconds
+  }
+
+  mutating func restore(deleted values: [String: Double]) {
+    deleted = values
+  }
+
+  mutating func pruneDeleted(keepLast days: Int = 7) {
+    let keep = Set(deleted.keys.sorted().suffix(days))
+    deleted = deleted.filter { keep.contains($0.key) }
+  }
+
+  func seconds(day: String) -> Double {
+    (live[day] ?? 0) + (deleted[day] ?? 0)
   }
 }

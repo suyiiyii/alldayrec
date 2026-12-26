@@ -15,6 +15,8 @@ func autoreleasepool<Result>(invoking body: () throws -> Result) rethrows -> Res
 
 enum Store {
   static let frameMs: Int64 = 10
+  /// Called on the thread that wrote a finished piece into the queue (set by Recorder at launch for 今日已录).
+  static var pieceCreated: ((URL) -> Void)?
   /// bootRate's 'T' pairs: at least 20 min apart (a TIME comes up to ~20 ms either way, ~15 ppm on a pair), rates
   /// within 300 ppm of 10 ms
   static let rateMinFrames: Int64 = 120_000, rateMaxPpm = 300.0
@@ -414,6 +416,7 @@ final class Mirror {
             try Store.oggOpus(run).write(to: part)
             try? fm.removeItem(at: ogg)  // the same piece again (a kill before the state was saved)
             try fm.moveItem(at: part, to: ogg)
+            Store.pieceCreated?(ogg)
             s.pieces.append(name)
             piece = name
             n += 1
@@ -568,29 +571,50 @@ extension Store {
     return (start, n, at.count == 2 ? String(at[1]) : nil, gain)
   }
 
+  static let maxPieceSeconds: Double = 3600
+
   /// The audio length of one queued/archived piece: the microphone's sample count when its name has one, else the
-  /// last Ogg page's granule position (Opus at 48 kHz). Nil for a format we cannot read (old AAC pieces without n).
+  /// last Ogg page's granule position (Opus at 48 kHz). Nil for a format we cannot read (old AAC pieces without n)
+  /// or a duration beyond one hour (a corrupt page header must not produce an astronomical total).
   static func pieceSeconds(_ f: URL) -> Double? {
     guard let p = piece(f) else { return nil }
-    if let n = p.n, n > 0 { return Double(n) / 16000 }
-    if f.pathExtension == "ogg", let s = oggSeconds(f), s > 0 { return s }
-    return nil
+    let seconds: Double?
+    if let n = p.n, n > 0 {
+      seconds = Double(n) / 16000
+    } else if f.pathExtension == "ogg" {
+      seconds = oggSeconds(f)
+    } else {
+      seconds = nil
+    }
+    guard let seconds, seconds > 0, seconds <= maxPieceSeconds else { return nil }
+    return seconds
   }
 
-  /// Seconds covered by an Ogg Opus file: its final page's granule position at 48 kHz.
+  /// Seconds covered by an Ogg Opus file: its final EOS page's granule position at 48 kHz. The last 32 KB are
+  /// searched for a page whose version is 0, header has the EOS flag, and whose lacing values add up to the exact
+  /// end of the file, so random bytes inside audio cannot pass as a page header.
   static func oggSeconds(_ f: URL) -> Double? {
     guard let h = try? FileHandle(forReadingFrom: f) else { return nil }
     defer { try? h.close() }
     guard let end = try? h.seekToEnd(), end > 27 else { return nil }
-    let tail = min(Int(end), 8192)
+    let tail = min(Int(end), 32768)
     guard let _ = try? h.seek(toOffset: end - UInt64(tail)), let data = try? h.readToEnd() else { return nil }
     let b = [UInt8](data)
     var i = b.count - 27
     while i >= 0 {
-      if b[i] == 0x4f, b[i + 1] == 0x67, b[i + 2] == 0x67, b[i + 3] == 0x53 {  // "OggS"
-        let g = le(b, i + 6, 8)
-        if g < UInt64(Int64.max) { return Double(g) / 48000 }
-        return nil
+      if b[i] == 0x4f, b[i + 1] == 0x67, b[i + 2] == 0x67, b[i + 3] == 0x53,  // "OggS"
+         b[i + 4] == 0, (b[i + 5] & 0x04) != 0 {  // version 0, EOS page
+        let segments = Int(b[i + 26])
+        if i + 27 + segments <= b.count {
+          var payload = 0
+          for j in 0..<segments { payload += Int(b[i + 27 + j]) }
+          if i + 27 + segments + payload == b.count {
+            let g = le(b, i + 6, 8)
+            guard g > 0, g < UInt64(Int64.max) else { return nil }
+            let seconds = Double(g) / 48000
+            return seconds > 0 && seconds <= maxPieceSeconds ? seconds : nil
+          }
+        }
       }
       i -= 1
     }

@@ -628,6 +628,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           Navigator.popUntil(context, (r) => r.isFirst);
           _show(1);
         } else {
+          Navigator.popUntil(context, (r) => r.isFirst);
           _statusSheet();
         }
       case AppLink.device:

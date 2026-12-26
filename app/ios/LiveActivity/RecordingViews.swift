@@ -103,17 +103,23 @@ enum Words {
     return t("已生成纪要", "Notes ready") + (c.todos > 0 ? t(" · \(c.todos) 条待办", " · \(c.todos) to-dos") : "")
   }
 
-  /// What is wrong right now, in few words for the compact presentation; nil when everything is calm.
+  /// What is wrong right now, in 2-3 characters for the compact presentation; nil when everything is calm.
   static func compactAlert(_ s: S) -> String? {
     switch s.mode {
-    case .away: return t("未连接", "Away")
-    case .idle: return t("未录音", "Idle")
+    case .away: return t("断连", "Away")
+    case .idle: return t("未录", "Idle")
     case .paused: return t("暂停", "Paused")
     case .recording: break
     }
-    if let issue = s.uploadIssue { return issueText(issue) }
-    if let b = s.battery, b <= GlanceModel.lowBattery { return t("低电 \(b)%", "Low \(b)%") }
-    if s.behindS >= GlanceModel.backlogBehindS { return t("积压 \(spanShort(s.behindS))", "Backlog \(spanShort(s.behindS))") }
+    if let issue = s.uploadIssue {
+      switch issue {
+      case .blocked: return t("受阻", "Blocked")
+      case .failing: return t("失败", "Failed")
+      case .backlog: return t("积压", "Waiting")
+      }
+    }
+    if let b = s.battery, b <= GlanceModel.lowBattery { return "\(b)%" }
+    if s.behindS >= GlanceModel.backlogBehindS { return t("积压", "Waiting") }
     return nil
   }
 
@@ -144,9 +150,7 @@ extension Words {
     if let issue = s.uploadIssue, issue == .blocked || issue == .failing {
       out.append(GlanceChip(id: "upload", symbol: "exclamationmark.triangle.fill", text: issueText(issue), tone: .bad))
     }
-    if s.markedAt != nil {
-      out.append(GlanceChip(id: "mark", symbol: "checkmark.circle.fill", text: t("已标记", "Marked"), tone: .good))
-    }
+    // 标记这一刻 already turns the button green 已标记; no duplicate chip.
     if let b = s.battery {
       out.append(GlanceChip(id: "battery", symbol: batterySymbol(b), text: "\(b)%",
                             tone: b <= GlanceModel.lowBattery ? .warn : .neutral))
@@ -212,11 +216,11 @@ struct GlanceChipView: View {
   var body: some View {
     let tone = palette.toneColor(chip.tone)
     HStack(spacing: 3) {
-      Image(systemName: chip.symbol).font(.system(size: 9, weight: .semibold))
-      Text(chip.text).font(.system(size: 10, weight: .semibold, design: .rounded)).lineLimit(1).minimumScaleFactor(0.75)
+      Image(systemName: chip.symbol).font(.system(.caption2, design: .rounded, weight: .bold))
+      Text(chip.text).font(.system(.caption2, design: .rounded, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.75)
     }
     .foregroundStyle(chip.tone == .neutral ? palette.secondary : tone)
-    .padding(.horizontal, 6).padding(.vertical, 3)
+    .padding(.horizontal, 6).padding(.vertical, 2)
     .background(Capsule().fill(palette.chipFill))
     .overlay(Capsule().stroke(palette.chipStroke, lineWidth: 0.5))
   }
@@ -242,11 +246,11 @@ struct SourcePill: View {
 
   var body: some View {
     HStack(spacing: 4) {
-      Image(systemName: s.source == "ble" ? "waveform" : "mic.fill").font(.system(size: 9, weight: .bold))
-      Text(Words.source(s)).font(.system(size: 10, weight: .semibold, design: .rounded)).lineLimit(1).minimumScaleFactor(0.8)
+      Image(systemName: s.source == "ble" ? "waveform" : "mic.fill").font(.system(.caption2, design: .rounded, weight: .bold))
+      Text(Words.source(s)).font(.system(.caption2, design: .rounded, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
     }
     .foregroundStyle(palette.primary.opacity(0.85))
-    .padding(.horizontal, 7).padding(.vertical, 3)
+    .padding(.horizontal, 7).padding(.vertical, 2)
     .background(Capsule().fill(palette.chipFill))
     .overlay(Capsule().stroke(palette.chipStroke, lineWidth: 0.5))
     .frame(maxWidth: 170, alignment: .leading)
@@ -262,9 +266,9 @@ struct GlanceButtonStyle: ButtonStyle {
 
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
-      .font(.system(size: 12, weight: .semibold, design: .rounded))
+      .font(.system(.caption, design: .rounded, weight: .semibold))
       .lineLimit(1).minimumScaleFactor(0.8)
-      .padding(.horizontal, 10).padding(.vertical, 6)
+      .padding(.horizontal, 10).padding(.vertical, 5)
       .frame(maxWidth: .infinity)
       .foregroundStyle(foreground)
       .background(Capsule().fill(fill))
@@ -311,10 +315,10 @@ struct TalkView: View {
   let palette: GlancePalette
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 1) {
-      Text(Words.talk(c)).font(.system(size: 11, weight: .medium, design: .rounded)).foregroundStyle(palette.primary.opacity(0.88)).lineLimit(1)
+    VStack(alignment: .leading, spacing: 0) {
+      Text(Words.talk(c)).font(.system(.caption2, design: .rounded, weight: .medium)).foregroundStyle(palette.primary.opacity(0.88)).lineLimit(1)
       if let topic = c.topic, c.going, !topic.isEmpty {
-        Text(topic).font(.system(size: 10, design: .rounded)).foregroundStyle(palette.secondary).lineLimit(1)
+        Text(topic).font(.system(.caption2, design: .rounded)).foregroundStyle(palette.secondary).lineLimit(1)
       }
     }
   }
@@ -331,31 +335,31 @@ struct LockScreenView: View {
     let p = GlancePalette(scheme: scheme)
     let tone = p.severityColor(severity(s))
     let chips = Words.chips(s, stale: stale)
-    VStack(alignment: .leading, spacing: 5) {
+    VStack(alignment: .leading, spacing: 4) {
       HStack(spacing: 6) {
         SourcePill(s: s, palette: p)
         Spacer(minLength: 4)
         if s.mode == .paused, let u = s.pausedUntil, u > Date() {
           HStack(spacing: 3) {
-            Image(systemName: "timer").font(.system(size: 9, weight: .semibold))
+            Image(systemName: "timer").font(.system(.caption2, design: .rounded, weight: .semibold))
             Text(timerInterval: Date()...u, countsDown: true).monospacedDigit()
-            Text(Words.t("后继续", "left")).font(.system(size: 10, weight: .medium, design: .rounded))
-          }.font(.system(size: 10, weight: .semibold)).foregroundStyle(tone).lineLimit(1)
+            Text(Words.t("后继续", "left")).font(.system(.caption2, design: .rounded, weight: .medium))
+          }.font(.system(.caption2, design: .rounded, weight: .semibold)).foregroundStyle(tone).lineLimit(1)
         } else if s.todayS > 0 {
           HStack(spacing: 3) {
-            Image(systemName: "clock").font(.system(size: 9, weight: .semibold))
-            Text(Words.today(s.todayS)).font(.system(size: 10, weight: .medium, design: .rounded))
+            Image(systemName: "clock").font(.system(.caption2, design: .rounded, weight: .semibold))
+            Text(Words.today(s.todayS)).font(.system(.caption2, design: .rounded, weight: .medium))
           }.foregroundStyle(p.secondary).lineLimit(1).minimumScaleFactor(0.8)
         }
       }
-      HStack(alignment: .center, spacing: 9) {
+      HStack(alignment: .center, spacing: 8) {
         ZStack {
-          RoundedRectangle(cornerRadius: 10, style: .continuous).fill(tone.opacity(p.dark ? 0.22 : 0.15))
-          Image(systemName: Words.symbol(s)).font(.system(size: 16, weight: .semibold)).foregroundStyle(tone)
-        }.frame(width: 32, height: 32)
-        VStack(alignment: .leading, spacing: 1) {
-          Text(Words.status(s)).font(.system(size: 15, weight: .semibold, design: .rounded)).foregroundStyle(p.primary).lineLimit(1)
-          Text(Words.subtitle(s, stale: stale)).font(.system(size: 11, design: .rounded)).foregroundStyle(p.secondary).lineLimit(1).minimumScaleFactor(0.75)
+          RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tone.opacity(p.dark ? 0.22 : 0.15))
+          Image(systemName: Words.symbol(s)).font(.system(.subheadline, design: .rounded, weight: .semibold)).foregroundStyle(tone)
+        }.frame(width: 28, height: 28)
+        VStack(alignment: .leading, spacing: 0) {
+          Text(Words.status(s)).font(.system(.subheadline, design: .rounded, weight: .semibold)).foregroundStyle(p.primary).lineLimit(1)
+          Text(Words.subtitle(s, stale: stale)).font(.system(.caption2, design: .rounded)).foregroundStyle(p.secondary).lineLimit(1).minimumScaleFactor(0.75)
         }
         Spacer(minLength: 0)
       }
@@ -363,13 +367,14 @@ struct LockScreenView: View {
       if let c = s.talk { TalkView(c: c, palette: p) }
       ActionButtons(s: s, palette: p)
     }
-    .padding(.horizontal, 12).padding(.vertical, 10)
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.horizontal, 12).padding(.vertical, 8)
+    .frame(maxWidth: .infinity, maxHeight: 160, alignment: .leading)
     .background {
       if showsBackground {
         ZStack {
-          LinearGradient(colors: [p.surfaceTop, p.surfaceBottom], startPoint: .topLeading, endPoint: .bottomTrailing)
-          RadialGradient(colors: [tone.opacity(p.dark ? 0.18 : 0.12), .clear], center: .topTrailing, startRadius: 0, endRadius: 220)
+          LinearGradient(colors: [p.surfaceTop.opacity(p.dark ? 0.80 : 0.86), p.surfaceBottom.opacity(p.dark ? 0.76 : 0.82)],
+                         startPoint: .topLeading, endPoint: .bottomTrailing)
+          RadialGradient(colors: [tone.opacity(p.dark ? 0.16 : 0.10), .clear], center: .topTrailing, startRadius: 0, endRadius: 220)
         }
       }
     }
@@ -398,7 +403,7 @@ private struct CompactLeading: View {
     ZStack {
       Circle().fill(tone.opacity(0.25))
       Image(systemName: severity(s) == .normal ? Words.symbol(s) : (s.uploadIssue != nil ? "exclamationmark" : Words.symbol(s)))
-        .font(.system(size: 12, weight: .bold))
+        .font(.system(.caption, design: .rounded, weight: .bold))
         .foregroundStyle(tone)
     }.frame(width: 24, height: 24)
   }
@@ -437,22 +442,17 @@ private struct CompactTrailingContent: View {
     let sev = severity(s)
     let tone = p.severityColor(sev)
     if let alert = Words.compactAlert(s) {
-      HStack(spacing: 3) {
-        if s.uploadIssue != nil {
-          Image(systemName: "arrow.up.circle.fill").font(.system(size: 11, weight: .bold))
-        } else if let b = s.battery, b <= GlanceModel.lowBattery, s.mode == .recording {
-          Image(systemName: "battery.25").font(.system(size: 11, weight: .bold))
-        }
-        if !(limited && (s.mode == .away || s.mode == .idle)) {
-          Text(alert).font(.system(size: 11, weight: .bold, design: .rounded)).lineLimit(1).minimumScaleFactor(0.75)
-        }
-      }.foregroundStyle(tone).frame(maxWidth: 78, alignment: .trailing)
+      // Compact trailing sits beside the camera cutout: 2-3 characters, no second icon (compact leading has it).
+      Text(alert)
+        .font(.system(.caption2, design: .rounded, weight: .bold))
+        .foregroundStyle(tone).lineLimit(1).minimumScaleFactor(0.75)
+        .frame(maxWidth: 44, alignment: .trailing)
     } else if s.todayS > 0 {
       Text(limited ? Words.todayTiny(s.todayS) : Words.todayShort(s.todayS))
-        .font(.system(size: 11, weight: .semibold, design: .rounded)).monospacedDigit()
-        .foregroundStyle(tone).lineLimit(1).minimumScaleFactor(0.75).frame(maxWidth: 78, alignment: .trailing)
+        .font(.system(.caption2, design: .rounded, weight: .semibold)).monospacedDigit()
+        .foregroundStyle(tone).lineLimit(1).minimumScaleFactor(0.75).frame(maxWidth: 44, alignment: .trailing)
     } else {
-      Text(s.battery.map { "\($0)%" } ?? "").font(.system(size: 11, weight: .semibold, design: .rounded))
+      Text(s.battery.map { "\($0)%" } ?? "").font(.system(.caption2, design: .rounded, weight: .semibold))
         .foregroundStyle(tone).lineLimit(1)
     }
   }
@@ -468,7 +468,7 @@ struct MinimalView: View {
     ZStack {
       Circle().fill(tone.opacity(0.25))
       Image(systemName: severity(s) == .normal ? Words.symbol(s) : "exclamationmark.triangle.fill")
-        .font(.system(size: 12, weight: .bold)).foregroundStyle(tone)
+        .font(.system(.caption, design: .rounded, weight: .bold)).foregroundStyle(tone)
     }.frame(width: 24, height: 24)
   }
 }
@@ -483,9 +483,13 @@ struct ExpandedLeading: View {
   var body: some View {
     let p = GlancePalette(scheme: .dark)
     let tone = p.severityColor(severity(s))
-    HStack(spacing: 6) {
-      Image(systemName: Words.symbol(s)).font(.system(size: 14, weight: .semibold)).foregroundStyle(tone)
-      Text(Words.status(s)).font(.system(size: 15, weight: .semibold, design: .rounded)).foregroundStyle(.white).lineLimit(1)
+    VStack(alignment: .leading, spacing: 1) {
+      HStack(spacing: 6) {
+        Image(systemName: Words.symbol(s)).font(.system(.subheadline, design: .rounded, weight: .semibold)).foregroundStyle(tone)
+        Text(Words.status(s)).font(.system(.subheadline, design: .rounded, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+      }
+      Text(Words.source(s)).font(.system(.caption2, design: .rounded, weight: .medium))
+        .foregroundStyle(.white.opacity(0.62)).lineLimit(1)
     }
   }
 }
@@ -499,11 +503,11 @@ struct ExpandedTrailing: View {
     let tone = p.severityColor(severity(s))
     Group {
       if s.mode == .paused, let u = s.pausedUntil, u > Date() {
-        Text(timerInterval: Date()...u, countsDown: true).monospacedDigit().font(.system(size: 14, weight: .semibold, design: .rounded))
+        Text(timerInterval: Date()...u, countsDown: true).monospacedDigit().font(.system(.subheadline, design: .rounded, weight: .semibold))
       } else if s.todayS > 0 {
-        Text(Words.todayShort(s.todayS)).monospacedDigit().font(.system(size: 14, weight: .semibold, design: .rounded))
+        Text(Words.todayShort(s.todayS)).monospacedDigit().font(.system(.subheadline, design: .rounded, weight: .semibold))
       } else if let b = s.battery {
-        Text("\(b)%").font(.system(size: 14, weight: .semibold, design: .rounded))
+        Text("\(b)%").font(.system(.subheadline, design: .rounded, weight: .semibold))
       }
     }.foregroundStyle(tone).lineLimit(1).minimumScaleFactor(0.75)
   }
