@@ -185,8 +185,10 @@ void lr_power_init(void)
         lr_power_off(true);
     }
 #ifdef CONFIG_LR_POWER_TRACE
-    /* Normal Voltage mode (e.g. R2C 1.2 where VDDH=VDD=3.0 V via external LDO): 3.3 V VDDH POF would fire every minute. */
+    /* Normal Voltage mode (e.g. R2C 1.2 where VDDH=VDD=3.0 V via external LDO): 3.3 V VDDH POF and 2.8 V (up to
+     * 2.94 V tolerance) VDD POF false-trigger every minute; use 2.6 V VDD / 2.7 V VDDH instead. */
     if (nrf_power_mainregstatus_get(NRF_POWER) == NRF_POWER_MAINREGSTATUS_NORMAL) {
+        pof.thr = NRF_POWER_POFTHR_V26;
         pof.thrvddh = NRF_POWER_POFTHRVDDH_V27;
     }
     nrfx_power_pof_init(&pof);
