@@ -344,6 +344,130 @@ static void test_bypass_paused_and_drops(void)
     assert(s.ev[252].frame_no == 500 && s.ev[252].after_gap && s.ev[252].reset_encoder);
 }
 
+/* 8. Silent-state upstream_dropped keeps after_gap=false (never hides real mic drops) */
+static void test_silent_upstream_dropped(void)
+{
+    struct lr_vad v;
+    struct sink s = {0};
+    int16_t pcm[LR_VAD_FRAME_SAMPLES];
+
+    /* Case A: short silence (5 frames in pre-roll, 0 skipped), then mic drops 5 frames on speech onset */
+    lr_vad_init(&v);
+    for (uint32_t f = 0; f < 255; f++) {
+        fill_quiet(pcm, f);
+        lr_vad_feed(&v, false, true, 3000, f, pcm, false, false, on_emit, &s);
+    }
+    assert(!v.open && v.count == 5 && !v.gap_pending && s.n == 250);
+    fill_frame(pcm, 500, 500);
+    lr_vad_feed(&v, false, true, 3000, 260, pcm, false, true, on_emit, &s);
+    assert(v.open && s.n == 256);
+    /* Pre-roll frames 250..254 emitted without gap; triggering frame 260 has after_gap=false, reset=true */
+    for (uint32_t i = 0; i < 5; i++) {
+        assert(s.ev[250 + i].frame_no == 250 + i && !s.ev[250 + i].after_gap && !s.ev[250 + i].reset_encoder);
+    }
+    assert(s.ev[255].frame_no == 260 && !s.ev[255].after_gap && s.ev[255].reset_encoder);
+
+    /* Case B: long silence (gap_pending=true, 30 pre-roll 420..449), then mic drops 5 frames on speech onset at 455 */
+    s.n = 0;
+    lr_vad_init(&v);
+    for (uint32_t f = 0; f < 450; f++) {
+        fill_quiet(pcm, f);
+        lr_vad_feed(&v, false, true, 3000, f, pcm, false, false, on_emit, &s);
+    }
+    assert(!v.open && v.count == LR_VAD_PREROLL_FRAMES && v.gap_pending && s.n == 250);
+    fill_frame(pcm, 500, 500);
+    lr_vad_feed(&v, false, true, 3000, 455, pcm, false, true, on_emit, &s);
+    assert(v.open && s.n == 250u + LR_VAD_PREROLL_FRAMES + 1u);
+    /* First pre-roll frame 420 marks intentional VAD gap; triggering frame 455 marks real mic drop (after_gap=false) */
+    assert(s.ev[250].frame_no == 420 && s.ev[250].after_gap && s.ev[250].reset_encoder);
+    assert(s.ev[250 + LR_VAD_PREROLL_FRAMES].frame_no == 455);
+    assert(!s.ev[250 + LR_VAD_PREROLL_FRAMES].after_gap && s.ev[250 + LR_VAD_PREROLL_FRAMES].reset_encoder);
+
+    /* Case C: silent (no skipped yet), mic drop arrives while still quiet, then speech starts 3 frames later */
+    s.n = 0;
+    lr_vad_init(&v);
+    for (uint32_t f = 0; f < 252; f++) {
+        fill_quiet(pcm, f);
+        lr_vad_feed(&v, false, true, 3000, f, pcm, false, false, on_emit, &s);
+    }
+    assert(!v.open && !v.gap_pending);
+    fill_quiet(pcm, 258);
+    lr_vad_feed(&v, false, true, 3000, 258, pcm, false, true, on_emit, &s);
+    assert(!v.open && !v.gap_pending && v.drop_pending && v.count == 1);
+    fill_frame(pcm, 500, 500);
+    lr_vad_feed(&v, false, true, 3000, 259, pcm, false, false, on_emit, &s);
+    assert(v.open && s.n == 252);
+    /* First resumed frame 258 carries after_gap=false (drop visible to store) and reset_encoder=true */
+    assert(s.ev[250].frame_no == 258 && !s.ev[250].after_gap && s.ev[250].reset_encoder);
+    assert(s.ev[251].frame_no == 259 && !s.ev[251].after_gap && !s.ev[251].reset_encoder);
+}
+
+/* 9. Soft speech onset straddling exact keepalive boundary defers keepalive & preserves onset frames */
+static void test_soft_onset_defers_keepalive(void)
+{
+    struct lr_vad v;
+    struct sink s = {0};
+    int16_t pcm[LR_VAD_FRAME_SAMPLES];
+    lr_vad_init(&v);
+
+    for (uint32_t f = 0; f < 250; f++) {
+        fill_quiet(pcm, f);
+        lr_vad_feed(&v, false, true, 3000, f, pcm, false, false, on_emit, &s);
+    }
+    /* 2998 quiet frames (250..3247): silent_frames == 2998 */
+    for (uint32_t f = 250; f < 3248; f++) {
+        fill_quiet(pcm, f);
+        assert(!lr_vad_feed(&v, false, true, 3000, f, pcm, false, false, on_emit, &s));
+    }
+    assert(s.n == 250 && v.silent_frames == 2998);
+
+    /* Frames 3248, 3249 (crosses 3000!), 3250: 3-frame soft onset (mad=65, peak=101 < 300) */
+    for (uint32_t f = 3248; f < 3251; f++) {
+        fill_frame(pcm, 65, (int16_t)(100 + (f - 3248)));
+        bool fl = lr_vad_feed(&v, false, true, 3000, f, pcm, false, false, on_emit, &s);
+        assert(!fl);
+        if (f < 3250) {
+            /* Keepalive MUST be deferred while consec > 0; pre-roll stays intact */
+            assert(!v.open && v.keepalive_rem == 0 && s.n == 250);
+        } else {
+            assert(v.open);
+        }
+    }
+    /* All 30 pre-roll frames (3220..3249, including soft onset 3248 & 3249) + 3250 emitted intact! */
+    assert(s.n == 250u + LR_VAD_PREROLL_FRAMES + 1u);
+    assert(s.ev[250 + LR_VAD_PREROLL_FRAMES - 2].frame_no == 3248 && s.ev[250 + LR_VAD_PREROLL_FRAMES - 2].first_sample == 100);
+    assert(s.ev[250 + LR_VAD_PREROLL_FRAMES - 1].frame_no == 3249 && s.ev[250 + LR_VAD_PREROLL_FRAMES - 1].first_sample == 101);
+    assert(s.ev[250 + LR_VAD_PREROLL_FRAMES].frame_no == 3250 && s.ev[250 + LR_VAD_PREROLL_FRAMES].first_sample == 102);
+}
+
+/* 10. Pause interrupting an in-progress keepalive burst resets cleanly */
+static void test_pause_interrupts_keepalive(void)
+{
+    struct lr_vad v;
+    struct sink s = {0};
+    int16_t pcm[LR_VAD_FRAME_SAMPLES];
+    lr_vad_init(&v);
+
+    for (uint32_t f = 0; f < 250 + 3000 + 3; f++) {
+        fill_quiet(pcm, f);
+        lr_vad_feed(&v, false, true, 3000, f, pcm, false, false, on_emit, &s);
+    }
+    assert(!v.open && v.keepalive_rem == 6 && s.n == 254);
+
+    /* User pauses mid-keepalive burst */
+    for (uint32_t f = 3253; f < 3300; f++) {
+        fill_quiet(pcm, f);
+        lr_vad_on_uncaptured(&v, pcm);
+    }
+    assert(v.open && v.keepalive_rem == 0 && v.gap_pending);
+
+    /* Resume after pause: emits cleanly with after_gap=true, reset_encoder=true */
+    fill_quiet(pcm, 3300);
+    lr_vad_feed(&v, false, true, 3000, 3300, pcm, true, false, on_emit, &s);
+    assert(v.open && s.n == 255);
+    assert(s.ev[254].frame_no == 3300 && s.ev[254].after_gap && s.ev[254].reset_encoder);
+}
+
 int main(void)
 {
     test_hangover_and_preroll();
@@ -353,6 +477,9 @@ int main(void)
     test_online_keepalive();
     test_offline_zero_keepalive();
     test_bypass_paused_and_drops();
-    printf("vad_check: all 7 tests passed\n");
+    test_silent_upstream_dropped();
+    test_soft_onset_defers_keepalive();
+    test_pause_interrupts_keepalive();
+    printf("vad_check: all 10 tests passed\n");
     return 0;
 }

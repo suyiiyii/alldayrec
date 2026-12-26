@@ -24,7 +24,7 @@ jobs:
       - run: |  # the Zephyr headers lr_store.c includes, empty: the check defines what it uses
           d=$(mktemp -d) && mkdir -p $d/zephyr/{bluetooth,fs,sys,logging,drivers,random}
           for h in bluetooth/conn bluetooth/gatt bluetooth/uuid fs/fs kernel logging/log sys/byteorder sys/ring_buffer drivers/sensor random/random drivers/sdhc drivers/gpio drivers/spi sys/crc; do touch $d/zephyr/$h.h; done
-          for o in "" -DPHONE=0 -DCARD_OFF=0; do cc -O1 -w $o -I$d -o $d/store_check test/store_check.c && $d/store_check || exit 1; done  # LR-P3, the other boards, LR-P3 with the card left on
+          for o in "" -DPHONE=0 -DCARD_OFF=0 -DBLE_LONG_INT=1; do cc -O1 -w $o -I$d -o $d/store_check test/store_check.c && $d/store_check || exit 1; done  # LR-P3, other boards, card left on, BLE long-interval coalescing
           cc -w -I$d -o $d/sdhc_check test/sdhc_check.c && $d/sdhc_check  # the SD card's SPI waits (src/sdhc_spi.c)
           cc -O1 -o $d/nand_check test/nand_check.c && $d/nand_check  # the NAND ring log: wrap, bad blocks, ECC, power cut at every op (src/nand_log.c)
           cc -O1 -o $d/nor_check test/nor_check.c && $d/nor_check  # the NOR ring log: wrap, tear recovery (src/nor_log.c)
@@ -69,7 +69,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [n5, n5s, promicro-nand, selftest-n5, promicro-p3-rawpcm, n4-rawpcm, sdmod, expansion, promicro, promicro-p2,
+        variant: [n5, n5s, r2c, promicro-nand, selftest-n5, promicro-p3-rawpcm, n4-rawpcm, sdmod, expansion, promicro, promicro-p2,
                   promicro-p3, n4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -104,10 +104,10 @@ jobs:
         run: |
           c=build/lr-$VARIANT/zephyr/.config
           grep -E '^(# )?CONFIG_(SOC_DCDC_NRF52X(_HV)?|LR_SWITCH(_OPEN_ON|_KEY|_KEY_LONG_MS|_KEY_OFF_MV)?|LR_MIC_GAIN)[= ]' "$c"
-          # the switch only where one is fitted; LR-N5-S's SW1 is a momentary key (lr_switch.c), on no other board
-          case "${VARIANT%-rawpcm}" in n4|n5|promicro-p3|n5s) sw=y ;; *) sw=n ;; esac
+          # the switch only where one is fitted; LR-N5-S and R2C SW1 is a momentary key (lr_switch.c), on no other board
+          case "${VARIANT%-rawpcm}" in n4|n5|promicro-p3|n5s|r2c) sw=y ;; *) sw=n ;; esac
           if [ $sw = y ]; then grep -qx CONFIG_LR_SWITCH=y "$c"; elif grep -q '^CONFIG_LR_SWITCH=y' "$c"; then exit 1; fi
-          if [ "$VARIANT" = n5s ]; then grep -qx CONFIG_LR_SWITCH_KEY=y "$c"; grep -qx CONFIG_LR_SWITCH_KEY_LONG_MS=2000 "$c"
+          if [ "$VARIANT" = n5s ] || [ "$VARIANT" = r2c ]; then grep -qx CONFIG_LR_SWITCH_KEY=y "$c"; grep -qx CONFIG_LR_SWITCH_KEY_LONG_MS=2000 "$c"
             grep -qx CONFIG_LR_SWITCH_KEY_OFF_MV=3600 "$c"
           elif grep -q '^CONFIG_LR_SWITCH_KEY=y' "$c"; then exit 1; fi
           if [ "${VARIANT%-rawpcm}" = n4 ]; then  # what lr_release.py checks before an LR-N4 upload
@@ -117,6 +117,16 @@ jobs:
             grep -qx CONFIG_LR_BUZZER=y "$c"
             grep -qx CONFIG_LR_BUZZER_DUTY_MAX=0 "$c"
             grep -qx 'CONFIG_BT_DIS_MODEL="LR-N5S"' "$c"
+          elif [ "$VARIANT" = r2c ]; then  # R2C 1.2: Normal Voltage 3.0 V (REG1 DCDC on, REG0 HV DCDC off), SPI NOR, online pre-codec VAD + long BLE interval
+            grep -qx CONFIG_SOC_DCDC_NRF52X=y "$c"
+            if grep -q '^CONFIG_SOC_DCDC_NRF52X_HV=y' "$c"; then exit 1; fi
+            grep -qx CONFIG_LR_NOR=y "$c"
+            grep -qx CONFIG_LR_OFFLINE_VAD=y "$c"
+            grep -qx CONFIG_LR_PRECODEC_VAD=y "$c"
+            grep -qx CONFIG_LR_ONLINE_VAD=y "$c"
+            grep -qx CONFIG_LR_BLE_LONG_INTERVAL=y "$c"
+            grep -qx CONFIG_LR_MIC_GAIN=0x38 "$c"
+            grep -qx 'CONFIG_BT_DIS_MODEL="LR-R2C"' "$c"
           else  # DCDC on as before (main.c set DCDCEN and DCDCEN0 on every board till the SoC's init alone did), and
             # an LR-N4 check that refuses this build; one command a line: bash -e ignores a failure before && or after !
             grep -qx CONFIG_SOC_DCDC_NRF52X=y "$c"
@@ -126,7 +136,7 @@ jobs:
             python3 -c 'import lr_release, sys; assert lr_release.unfit("n4", open(sys.argv[1]).read())' "$c"
           fi
       - name: The boards selftest.py flash gives this build to
-        if: "!endsWith(matrix.variant, '-rawpcm')"
+        if: "!endsWith(matrix.variant, '-rawpcm') && matrix.variant != 'r2c'"
         env:
           VARIANT: ${{ matrix.variant }}
         run: |  # only its own board (the XIAO's: none), read from the real build; an LR-N5 without L1 never a DCDC build

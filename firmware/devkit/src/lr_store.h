@@ -95,6 +95,10 @@ int lr_store_init(void);
 /* One encoded frame, numbered by the codec since boot; called with the SD mutex held. after_gap: frames before it were
  * left out on purpose (unbound, paused, VAD), not lost. */
 void lr_store_frame(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap);
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
+void lr_store_frame_vad(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap,
+                        uint16_t mad, uint16_t peak);
+#endif
 /* True while a connected phone is subscribed to LIVE notifications (used by pre-codec VAD). */
 bool lr_store_live_following(void);
 /* Close and flush any open record after VAD transitions OPEN -> SILENT or completes a keepalive burst. */

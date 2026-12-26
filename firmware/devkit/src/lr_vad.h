@@ -61,6 +61,7 @@ struct lr_vad {
     uint8_t keepalive_rem;      /* remaining frames in current online silence keepalive burst */
     bool open;                  /* true: emitting frames; false: gated silent */
     bool gap_pending;           /* true: >= 1 frame was intentionally skipped since last emit */
+    bool drop_pending;          /* true: unintentional upstream drop occurred while silent */
     bool inited;
     uint32_t silent_frames;     /* silent frames since last emit / keepalive burst */
     uint32_t skipped_frames;    /* cumulative frames skipped while gated silent */
@@ -181,6 +182,7 @@ static inline void lr_vad_on_uncaptured(struct lr_vad *v, const int16_t *pcm)
     v->keepalive_rem = 0;
     v->silent_frames = 0;
     v->gap_pending = true;
+    v->drop_pending = false;
 }
 
 /*
@@ -215,16 +217,18 @@ static inline bool lr_vad_feed(struct lr_vad *v, bool bypass, bool keepalive_ena
         v->keepalive_rem = 0;
         v->silent_frames = 0;
         bool gap = upstream_skipped || v->gap_pending;
-        bool reset = gap || upstream_dropped;
+        bool reset = gap || upstream_dropped || v->drop_pending;
         v->gap_pending = false;
+        v->drop_pending = false;
         emit(ctx, frame_no, pcm, gap, reset);
         return false;
     }
 
     if (v->open) {
         bool gap = upstream_skipped || v->gap_pending;
-        bool reset = gap || upstream_dropped;
+        bool reset = gap || upstream_dropped || v->drop_pending;
         v->gap_pending = false;
+        v->drop_pending = false;
         v->keepalive_rem = 0;
         v->silent_frames = 0;
         emit(ctx, frame_no, pcm, gap, reset);
@@ -239,12 +243,13 @@ static inline bool lr_vad_feed(struct lr_vad *v, bool bypass, bool keepalive_ena
     }
 
     /* Currently SILENT */
-    if (upstream_skipped || upstream_dropped) {
-        /* Upstream discontinuity while silent: discard older pre-roll so flushed frames stay contiguous. */
+    if (upstream_skipped) {
+        /* Intentional upstream skip (unbound/paused) while silent: discard older pre-roll. */
         while (v->count > 0) {
             lr_vad_preroll_drop_one(v);
         }
         v->gap_pending = true;
+        v->drop_pending = false;
         v->keepalive_rem = 0;
     }
 
@@ -260,16 +265,19 @@ static inline bool lr_vad_feed(struct lr_vad *v, bool bypass, bool keepalive_ena
             v->tail = (uint8_t)((v->tail + 1u) % LR_VAD_PREROLL_FRAMES);
             v->count--;
             bool gap = first && v->gap_pending;
-            bool reset = gap;
+            bool reset = gap || (first && v->drop_pending);
             if (first) {
                 v->gap_pending = false;
+                v->drop_pending = false;
                 first = false;
             }
             emit(ctx, fno, v->preroll_pcm[slot], gap, reset);
         }
+        /* Keep upstream_dropped separate from intentional gap: after_gap stays false so store counts dropped. */
         bool gap = upstream_skipped || (first && v->gap_pending);
-        bool reset = gap || (first && upstream_dropped);
+        bool reset = gap || upstream_dropped || (first && v->drop_pending);
         v->gap_pending = false;
+        v->drop_pending = false;
         emit(ctx, frame_no, pcm, gap, reset);
         return false;
     }
@@ -281,26 +289,34 @@ static inline bool lr_vad_feed(struct lr_vad *v, bool bypass, bool keepalive_ena
     } else {
         if (v->keepalive_rem == 0) {
             v->silent_frames++;
-            if (v->silent_frames >= keepalive_frames) {
+            /* Defer keepalive while a soft speech onset (consec > 0) is building so pre-roll isn't wiped. */
+            if (v->silent_frames >= keepalive_frames && v->consec == 0u) {
                 v->silent_frames = 0;
                 v->keepalive_rem = LR_VAD_KEEPALIVE_BURST;
                 if (v->count > 0) {
                     v->skipped_frames += v->count;
                     v->gap_pending = true;
+                    v->drop_pending = false;
                     lr_vad_preroll_reset(v);
                 }
             }
         }
         if (v->keepalive_rem > 0) {
             bool gap = upstream_skipped || v->gap_pending;
-            bool reset = gap || upstream_dropped;
+            bool reset = gap || upstream_dropped || v->drop_pending;
             v->gap_pending = false;
+            v->drop_pending = false;
             emit(ctx, frame_no, pcm, gap, reset);
             v->keepalive_rem--;
             return v->keepalive_rem == 0;
         }
     }
 
+    if (upstream_dropped && !upstream_skipped) {
+        /* Mic ring dropped frames while still silent: discard pre-drop pre-roll without masking drop as gap. */
+        lr_vad_preroll_reset(v);
+        v->drop_pending = true;
+    }
     lr_vad_preroll_push(v, frame_no, pcm);
     return false;
 }

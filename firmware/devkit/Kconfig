@@ -21,13 +21,20 @@ config LR_OPUS_COMPLEXITY
     default 3
 
 config LR_OFFLINE_VAD
-    bool "Offline pre-codec silence gating (VAD): skip Opus encoding and flash writes during silence when no phone follows LIVE (300 ms lossless PCM pre-roll, 2.5 s hangover)"
+    bool "Offline silence gating (VAD): skip flash writes during silence when no phone follows LIVE (300 ms pre-roll, 2.5 s hangover); runs post-codec unless LR_PRECODEC_VAD is enabled"
     depends on OMI_ENABLE_OFFLINE_STORAGE
+    default n
+
+config LR_PRECODEC_VAD
+    bool "Pre-codec VAD: run adaptive silence gate before Opus encoding (300 ms lossless 16-bit PCM pre-roll, saves Opus CPU during silence and unbound/paused states)"
+    depends on LR_OFFLINE_VAD || LR_ONLINE_VAD
+    default y if LR_ONLINE_VAD
     default n
 
 config LR_ONLINE_VAD
     bool "Online pre-codec silence gating (VAD): also skip Opus encoding and BLE LIVE TX during silence while a phone follows LIVE (300 ms lossless PCM pre-roll, 2.5 s hangover, periodic 100 ms keepalive)"
     depends on OMI_ENABLE_OFFLINE_STORAGE
+    select LR_PRECODEC_VAD
     default n
 
 config LR_VAD_KEEPALIVE_S
@@ -37,7 +44,7 @@ config LR_VAD_KEEPALIVE_S
     default 30
 
 config LR_BLE_LONG_INTERVAL
-    bool "BLE long connection interval in steady-state live streaming with fast 15 ms switching for pairing, READ catch-up, and DFU, plus iOS/Android rejection fallback"
+    bool "BLE long connection interval in steady-state live streaming (holds central's fast initial interval during pairing/discovery, switches to 15 ms FAST for READ catch-up and DFU, with iOS/Android rejection fallback and LIVE MTU coalescing)"
     default n
 
 config LR_BLE_SLOW_MIN_INT

@@ -14,6 +14,9 @@
 #include <zephyr/sys/ring_buffer.h>
 
 #include "link_param.h"
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
+#include "offline_vad.h"
+#endif
 #include "lr_log.h"
 #include "lr_power.h"
 #include "mic.h"
@@ -550,6 +553,32 @@ void lr_store_frame(uint32_t frame_no, const uint8_t *data, uint16_t len, bool a
     k_mutex_unlock(&stream_mtx);
 }
 
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
+static struct offline_vad offline_vad;
+
+static void vad_emit_cb(void *ctx, uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap)
+{
+    (void)ctx;
+    store_emit_locked(frame_no, data, len, after_gap);
+}
+
+void lr_store_frame_vad(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap,
+                        uint16_t mad, uint16_t peak)
+{
+    if (len > 255) {
+        return;
+    }
+    bool live_on = lr_store_live_following();
+    k_mutex_lock(&stream_mtx, K_FOREVER);
+    bool went_silent = offline_vad_feed(&offline_vad, live_on, frame_no, data, len, after_gap,
+                                        mad, peak, vad_emit_cb, NULL);
+    if (went_silent) {
+        flush();  // close and queue the finished speech tail so NOR writes it cleanly and goes back to DPD
+    }
+    k_mutex_unlock(&stream_mtx);
+}
+#endif
+
 /* Flush open record and finished batch after pre-codec VAD enters SILENT or ends a keepalive burst. */
 void lr_store_vad_flush(void)
 {
@@ -817,7 +846,7 @@ static void live_send(void)
         if (ok) {
             conn = bt_conn_ref(conn);
             uint16_t room = MIN(bt_gatt_get_mtu(conn) - 3 - 8, sizeof(p) - 8);
-            if (h.len <= room) {
+            if (IS_ENABLED(CONFIG_LR_BLE_LONG_INTERVAL) && h.len <= room) {
                 ring_buf_get(&live_rb, p + 8, h.len);
                 uint32_t total = h.len;
                 uint32_t recs = 1;
@@ -938,7 +967,8 @@ static bool send_log(uint32_t seq, uint16_t n, void *conn)
 }
 
 /* BLE connection parameter switching (src/link_param.h):
- *  - FAST (15 ms, lat=0, to=4000 ms): initial pairing/discovery, offline backlog READ, and DFU.
+ *  - Initial connect / pairing / discovery: holds central's fast initial interval (defers SLOW for 10 s and until L2).
+ *  - FAST (15 ms, lat=0, to=4000 ms): actively requested for offline backlog READ catch-up and DFU.
  *  - SLOW: when CONFIG_LR_BLE_LONG_INTERVAL=y, requests configured long interval + latency (default 150-180 ms,
  *    lat=2, to=4000 ms) with automatic fallback if the phone rejects; otherwise requests GAP preferred params
  *    (30-45 ms, lat=0, to=4000 ms) after READ, matching earlier boards. */
@@ -969,7 +999,7 @@ static void link_apply_timer(int32_t ms)
     }
 }
 
-static void link_apply(struct bt_conn *conn, struct lr_link_action a, bool is_slow)
+static void link_apply(struct bt_conn *conn, struct lr_link_action a)
 {
     link_apply_timer(a.slow_timer_ms);
     if (a.kind != LR_LINK_ACT_REQUEST || !conn) {
@@ -977,9 +1007,11 @@ static void link_apply(struct bt_conn *conn, struct lr_link_action a, bool is_sl
     }
     int err = bt_conn_le_param_update(
         conn, BT_LE_CONN_PARAM(a.param.interval_min, a.param.interval_max, a.param.latency, a.param.timeout));
-    if (is_slow && err) {
+    if (err) {
         k_mutex_lock(&link_mtx, K_FOREVER);
-        struct lr_link_action retry = lr_link_on_slow_req_err(&link_state, err, err == -EALREADY);
+        struct lr_link_action retry = a.is_fast
+            ? lr_link_on_fast_req_err(&link_state, err, k_uptime_get())
+            : lr_link_on_slow_req_err(&link_state, err, err == -EALREADY);
         k_mutex_unlock(&link_mtx);
         link_apply_timer(retry.slow_timer_ms);
     }
@@ -990,7 +1022,7 @@ void lr_link_connected(struct bt_conn *conn, uint16_t interval, uint16_t latency
     k_mutex_lock(&link_mtx, K_FOREVER);
     struct lr_link_action a = lr_link_on_connected(&link_state, interval, latency, timeout, k_uptime_get());
     k_mutex_unlock(&link_mtx);
-    link_apply(conn, a, false);
+    link_apply(conn, a);
 }
 
 void lr_link_disconnected(void)
@@ -998,15 +1030,15 @@ void lr_link_disconnected(void)
     k_mutex_lock(&link_mtx, K_FOREVER);
     struct lr_link_action a = lr_link_on_disconnected(&link_state);
     k_mutex_unlock(&link_mtx);
-    link_apply(NULL, a, false);
+    link_apply(NULL, a);
 }
 
 void lr_link_security(struct bt_conn *conn, bool secure)
 {
     k_mutex_lock(&link_mtx, K_FOREVER);
-    struct lr_link_action a = lr_link_on_security(&link_state, secure);
+    struct lr_link_action a = lr_link_on_security(&link_state, secure, k_uptime_get());
     k_mutex_unlock(&link_mtx);
-    link_apply(conn, a, false);
+    link_apply(conn, a);
 }
 
 void lr_link_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t latency, uint16_t timeout)
@@ -1014,7 +1046,7 @@ void lr_link_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t lat
     k_mutex_lock(&link_mtx, K_FOREVER);
     struct lr_link_action a = lr_link_on_param_updated(&link_state, interval, latency, timeout);
     k_mutex_unlock(&link_mtx);
-    link_apply(conn, a, false);
+    link_apply(conn, a);
 }
 
 void lr_link_dfu(struct bt_conn *conn, bool active)
@@ -1022,11 +1054,11 @@ void lr_link_dfu(struct bt_conn *conn, bool active)
     k_mutex_lock(&link_mtx, K_FOREVER);
     struct lr_link_action a = lr_link_on_dfu(&link_state, active, k_uptime_get());
     k_mutex_unlock(&link_mtx);
-    link_apply(conn, a, false);
+    link_apply(conn, a);
 }
 
-/* The fast interval, if the link is slower: at a READ's start and on while it goes (the phone may change it, as
- * Android does with the preferred parameters); at most every 5 s, a request takes a while to land */
+/* The fast interval, if the link is slower or has peripheral latency: at a READ's start and on while it goes (the phone
+ * may change it, as Android does with the preferred parameters); at most every 5 s (500 ms after a failed attempt) */
 static void link_fast(struct bt_conn *conn)
 {
     struct bt_conn_info info = {0};
@@ -1035,10 +1067,11 @@ static void link_fast(struct bt_conn *conn)
     if (have_info) {
         link_state.connected = true;
         link_state.cur_interval = info.le.interval;
+        link_state.cur_latency = info.le.latency;
     }
     struct lr_link_action a = lr_link_on_read_begin(&link_state, k_uptime_get());
     k_mutex_unlock(&link_mtx);
-    link_apply(conn, a, false);
+    link_apply(conn, a);
 }
 
 static void link_slow(struct k_work *work)
@@ -1050,9 +1083,9 @@ static void link_slow(struct k_work *work)
     }
     conn = bt_conn_ref(conn);
     k_mutex_lock(&link_mtx, K_FOREVER);
-    struct lr_link_action a = lr_link_on_slow_timer(&link_state);
+    struct lr_link_action a = lr_link_on_slow_timer(&link_state, k_uptime_get());
     k_mutex_unlock(&link_mtx);
-    link_apply(conn, a, true);
+    link_apply(conn, a);
     bt_conn_unref(conn);
 }
 
@@ -1136,7 +1169,7 @@ static void send_file(struct bt_conn *conn, uint32_t file, uint32_t off)
     k_mutex_lock(&link_mtx, K_FOREVER);
     struct lr_link_action slow_act = lr_link_on_read_end(&link_state);
     k_mutex_unlock(&link_mtx);
-    link_apply(conn, slow_act, false);
+    link_apply(conn, slow_act);
 }
 
 struct forget {
