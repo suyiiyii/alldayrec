@@ -40,6 +40,7 @@
 		5B776A000000000000000005 /* RecordingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B776A000000000000000004 /* RecordingViews.swift */; };
 		5B776A000000000000000006 /* RecordingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B776A000000000000000004 /* RecordingViews.swift */; };
 		5B776A000000000000000008 /* live-activity-silent.aiff in Resources */ = {isa = PBXBuildFile; fileRef = 5B776A000000000000000007 /* live-activity-silent.aiff */; };
+		5B776A00000000000000000C /* RecordingToday.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B776A00000000000000000B /* RecordingToday.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -126,6 +127,7 @@
 		5B776A000000000000000001 /* GlanceModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlanceModel.swift; sourceTree = "<group>"; };
 		5B776A000000000000000004 /* RecordingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingViews.swift; sourceTree = "<group>"; };
 		5B776A000000000000000007 /* live-activity-silent.aiff */ = {isa = PBXFileReference; lastKnownFileType = audio.aiff; path = "live-activity-silent.aiff"; sourceTree = "<group>"; };
+		5B776A00000000000000000B /* RecordingToday.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingToday.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -223,6 +225,7 @@
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				5B776A000000000000000007 /* live-activity-silent.aiff */,
+				5B776A00000000000000000B /* RecordingToday.swift */,
 				A1B2C3D42F0000000000A002 /* Recorder.swift */,
 				A1B2C3D42F0000000000A004 /* OggOpus.swift */,
 				A1B2C3D42F0000000000A006 /* Store.swift */,
@@ -476,6 +479,7 @@
 				5A776A000000000000000005 /* RecordingActivity.swift in Sources */,
 				5B776A000000000000000002 /* GlanceModel.swift in Sources */,
 				5B776A000000000000000005 /* RecordingViews.swift in Sources */,
+				5B776A00000000000000000C /* RecordingToday.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
