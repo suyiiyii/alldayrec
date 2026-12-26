@@ -40,6 +40,25 @@ class Recorder {
   static Future<void> pause(int s) => _ch.invokeMethod('pause', {'s': s});  // 0: record again
   /// 设置 › 锁屏显示对话内容: the conversation on the lock screen and the notification's public version too.
   static Future<void> glance(bool on) => _ch.invokeMethod('glance', {'on': on});
+  /// A Live Activity tap: the native side delivers alldayrec://live|device|upload while the app runs.
+  static void listenLinks(void Function(String link) onLink) {
+    _ch.setMethodCallHandler((call) async {
+      if (call.method == 'deepLink') {
+        final raw = call.arguments is String ? call.arguments as String : null;
+        String? pending;
+        try {
+          pending = await takeLink();
+        } on Object {
+          pending = null;
+        }
+        final link = pending != null && pending.isNotEmpty ? pending : raw;
+        if (link != null && link.isNotEmpty) onLink(link);
+      }
+      return null;
+    });
+  }
+  /// A link that arrived before Flutter was listening (cold start); null when there is none.
+  static Future<String?> takeLink() async => _ch.invokeMethod<String>('takeLink');
   static Future<void> usbDisk(bool on) => _ch.invokeMethod('usbDisk', {'on': on});
   /// A bean's Wi-Fi fast transfer: on still (wifi), and its syncDone / syncTotal KB, without status()'s queue listing.
   static Future<Map> progress() async => (await _ch.invokeMethod('progress')) as Map;

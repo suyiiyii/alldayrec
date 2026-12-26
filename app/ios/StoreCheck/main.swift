@@ -890,4 +890,45 @@ do {
   check(has([(e - 8000, e + 72_000)]), true, "dated 2 s apart inside a longer span: had")
 }
 
+// pieceSeconds: the microphone's sample count or the BLE piece's final Ogg granule (48 kHz), never a guess.
+do {
+  let dir = tmp()
+  func write(_ name: String, _ bytes: [UInt8]) -> URL {
+    let u = dir.appendingPathComponent(name)
+    FileManager.default.createFile(atPath: u.path, contents: Data(bytes))
+    return u
+  }
+  func page(granule: UInt64, eos: Bool = true, payload: [UInt8] = [0xAB, 0xCD], version: UInt8 = 0, lacing: [UInt8]? = nil) -> [UInt8] {
+    var p = Array("OggS".utf8)
+    p += [version, eos ? 0x04 : 0]
+    p += Store.le(granule)
+    p += [0, 0, 0, 0]  // serial
+    p += [0, 0, 0, 0]  // sequence
+    p += [0, 0, 0, 0]  // crc
+    let segs = lacing ?? [UInt8(payload.count)]
+    p.append(UInt8(segs.count))
+    p += segs
+    p += payload
+    return p
+  }
+  let mic = write("1800000000000_g6_32000.ogg", [])
+  check(Store.pieceSeconds(mic), 2.0, "mic piece: n / 16000")
+  let ble = write("1800000000000@LR-P1-0001.ogg", page(granule: 96_000))
+  check(Store.pieceSeconds(ble), 2.0, "ble piece: last Ogg granule / 48000")
+  check(Store.pieceSeconds(write("1800000000001@LR-P1-0001.ogg", page(granule: 96_000, eos: false))), nil,
+        "a page without EOS is not the final page")
+  check(Store.pieceSeconds(write("1800000000002@LR-P1-0001.ogg", page(granule: 96_000, version: 1))), nil,
+        "Ogg version must be 0")
+  check(Store.pieceSeconds(write("1800000000003@LR-P1-0001.ogg", page(granule: 96_000, lacing: [1]))), nil,
+        "lacing values must add up to the exact end of the file")
+  check(Store.pieceSeconds(write("1800000000004@LR-P1-0001.ogg", page(granule: 3601 * 48_000))), nil,
+        "duration over one hour is rejected")
+  check(Store.pieceSeconds(write("1800000000005@LR-P1-0001.ogg", page(granule: UInt64.max))), nil,
+        "negative granule is rejected")
+  var corrupt = page(granule: 96_000)
+  corrupt[0] = 0x58
+  check(Store.pieceSeconds(write("1800000000006@LR-P1-0001.ogg", corrupt)), nil, "unreadable Ogg is not a duration")
+  check(Store.pieceSeconds(write("1800000000007.aac", [])), nil, "legacy AAC without n")
+}
+
 print("storecheck ok")

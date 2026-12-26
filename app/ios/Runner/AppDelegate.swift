@@ -11,6 +11,11 @@ import UIKit
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
+  override func applicationWillTerminate(_ application: UIApplication) {
+    if #available(iOS 17.0, *) { Glance.shutdown() }
+    super.applicationWillTerminate(application)
+  }
+
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     Recorder.register(engineBridge.pluginRegistry.registrar(forPlugin: "Recorder")!.messenger())
