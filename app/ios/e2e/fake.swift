@@ -170,7 +170,7 @@ final class Fake: NSObject, CBPeripheralManagerDelegate {
       reply(0x84, f, Data([UInt8(bitPattern: err)]))
       log("DELETE \(String(format: "%08X", f)): \(err)")
     case 0x05: reply(0x85, 0); log("FORGET \(v.count > 1 && v[v.startIndex + 1] == 1 ? "all" : "others")")
-    case 0x06: reply(0x86, UInt32(v[v.startIndex + 1]), Data([UInt8(bitPattern: -107)])); log("USB_DISK")
+    case 0x06: reply(0x86, v.count > 1 ? UInt32(v[v.startIndex + 1]) : 0, Data([UInt8(truncatingIfNeeded: -134)])); log("USB_DISK (unsupported)")
     case 0x07:
       let from = Int(u32(v, 1)), first = max(from - 7000, 0)
       var i = first

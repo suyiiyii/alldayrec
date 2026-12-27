@@ -736,7 +736,7 @@ do {
   check(t.events.isEmpty, true, "closed: none kept")
 }
 
-// ACK (StoreTest.kt UsbDiskTest.ack's case): only to a board that says it takes one; the file and how much of it the
+// ACK (StoreTest.kt BleStatusTest.ack's case): only to a board that says it takes one; the file and how much of it the
 // mirror has
 do {
   let old = [UInt8](repeating: 0, count: 48)  // older firmware: no features byte

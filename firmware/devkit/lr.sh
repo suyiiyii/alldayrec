@@ -63,7 +63,7 @@ case $V in
             [ "$V" != promicro-p3 ] && [ "$V" != n4 ] || EXTRA+=(-DCONFIG_LR_SWITCH=y -DCONFIG_LR_POWER_TRACE=y -DCONFIG_LR_STORE_PHONE=y
                                                -DCONFIG_BT_RX_STACK_SIZE=2816 -DCONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=2560)
             # LR-N5's switch and power trail; no phone mode (the NAND idles at 1-50 uA, no card to spare). The NAND
-            # in place of the card (docs/nand-store.md 8): no FAT, no USB disk; SPIM3 wants errata 198's workaround
+            # in place of the card (docs/nand-store.md 8): no FAT; SPIM3 wants errata 198's workaround
             [ -z "${N5:-}" ] || EXTRA+=(-DCONFIG_LR_POWER_TRACE=y
                                       -DCONFIG_BT_RX_STACK_SIZE=2816 -DCONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=2560)
             [ "$V" != n5 ] || EXTRA+=(-DCONFIG_LR_SWITCH=y)
@@ -72,7 +72,7 @@ case $V in
             if [ -n "${N5:-}" ] || [ "$V" = promicro-nand ]; then
               OVL="$OVL;$D/overlay/lr_nand.overlay"
               [ "$V" != n5s ] || OVL="$OVL;$D/overlay/lr_n5s.overlay"  # last: its balls over N5's
-              EXTRA+=(-DCONFIG_LR_NAND=y -DCONFIG_USBD_MSC_CLASS=n -DCONFIG_DISK_ACCESS=n -DCONFIG_FAT_FILESYSTEM_ELM=n
+              EXTRA+=(-DCONFIG_LR_NAND=y -DCONFIG_DISK_ACCESS=n -DCONFIG_FAT_FILESYSTEM_ELM=n
                       -DCONFIG_FS_FATFS_MOUNT_MKFS=n -DCONFIG_FS_FATFS_EXFAT=n -DCONFIG_NRF52_ANOMALY_198_WORKAROUND=y)
             fi ;;
   r2c)
@@ -80,7 +80,7 @@ case $V in
             OVL="$OVL;$D/overlay/lr_promicro.overlay;$D/overlay/lr_nand.overlay;$D/overlay/lr_r2c.overlay"
             # R2C 1.2: Normal Voltage mode (VDDH=VDD=3.0V -> REG1 DCDC on, REG0 HV DCDC off), LFRC (no X1 crystal),
             # 8 MB SPI NOR (GD25Q64ESIG on SPIM3), AIN0 battery divider, BQ21040 /CHG on P0.06, SW1 key on P0.31,
-            # BZ1 buzzer on P0.15 (silent: DUTY_MAX=0 until acoustic test), no IMU/I2C/I2S, no FAT/USB MSC.
+            # BZ1 buzzer on P0.15 (silent: DUTY_MAX=0 until acoustic test), no IMU/I2C/I2S, no FAT.
             EXTRA+=(-DCONFIG_LR_NOR=y -DCONFIG_LR_BATTERY_AIN0=y -DCONFIG_NRF_APPROTECT_USE_UICR=y
                     -DCONFIG_LR_STORE_PHONE=y -DCONFIG_LR_STORE_CARD_OFF=n
                     -DCONFIG_LR_OPUS_BITRATE=20000 -DCONFIG_LR_OPUS_COMPLEXITY=0 -DCONFIG_LR_OFFLINE_VAD=y
@@ -100,7 +100,7 @@ case $V in
                     "-DCONFIG_LR_NAME_PREFIX=\"$M\"" "-DCONFIG_BT_DEVICE_NAME=\"$M\"" "-DCONFIG_BT_DIS_MODEL=\"$M\""
                     "-DCONFIG_BT_DIS_HW_REV_STR=\"$HW\""
                     -DCONFIG_LSM6DSL=n -DCONFIG_SENSOR=n -DCONFIG_I2C=n -DCONFIG_I2S=n
-                    -DCONFIG_USBD_MSC_CLASS=n -DCONFIG_DISK_ACCESS=n -DCONFIG_FAT_FILESYSTEM_ELM=n
+                    -DCONFIG_DISK_ACCESS=n -DCONFIG_FAT_FILESYSTEM_ELM=n
                     -DCONFIG_FS_FATFS_MOUNT_MKFS=n -DCONFIG_FS_FATFS_EXFAT=n
                     -DCONFIG_NRF52_ANOMALY_198_WORKAROUND=y) ;;
   *) echo "unknown variant $V" >&2; exit 2 ;;

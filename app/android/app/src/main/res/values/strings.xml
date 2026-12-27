@@ -56,7 +56,7 @@
     <string name="charging">Charging</string>
     <string name="charged">Charged</string>
     <string name="card_full">Card full</string>
-    <string name="card_usb">Card in USB disk mode</string>
+    <string name="card_busy">Card unavailable; eject on computer and unplug USB</string>
     <string name="card_none">No card in</string>
     <string name="card_error">Card error</string>
     <string name="card_blank">Card not formatted</string>

@@ -15,7 +15,7 @@ import 'recorder_status.dart';
 import 'settings.dart';
 
 /// The BLE recorder: which one is bound and, as last read over the link, its battery, card, offline sync and firmware;
-/// the card as a USB disk on a computer, the firmware page (firmware.dart: versions, notes, the update), unbinding.
+/// the firmware page (firmware.dart: versions, notes, the update), unbinding.
 class RecorderPage extends StatefulWidget {
   final Future<void> Function(String source) onSource;  // bound: 'ble'; unbound: back to 'mic'
   const RecorderPage({super.key, required this.onSource});
@@ -247,10 +247,9 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     final battery = hw['battery'] as int?;
     final y = syncSpec(st), syncLive = (st['syncLive'] as num?) ?? 0;
     final syncing = recording && y.reading && y.phase != 'wifi';  // as the top bar's chip
-    final lent = store == -16;
     final dfuState = st['dfu'] ?? r['dfu'], dfu = dfuState == null ? null : nativeText(context, dfuState);
     final listen = st['listen'] as List?;  // listening on this phone: its lines
-    final bean = name?.startsWith('D3200-') == true;  // a Feishu recorder bean: no pause, listening, USB disk or firmware of ours
+    final bean = name?.startsWith('D3200-') == true;  // a Feishu recorder bean: no pause, listening or firmware of ours
     final wifiStep = st['wifiStep'] as Map?, wifi = bean && y.phase == 'wifi' ? wifiStepSpec(l, wifiStep, y.doneKb, y.totalKb) : null;
     final wifiNote = st['wifiNote'] == null ? null : nativeText(context, st['wifiNote']);
     // how it ended: what the hotspots got first (the last of them may have got nothing, its note), else why it failed
@@ -411,23 +410,6 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
                   color: st['lastSync'] != null ? Colors.green.shade600 : cs.outline),
               const SizedBox(width: 8),
               Expanded(child: Text(st['lastSync'] == null ? l.syncIdleHelp : nativeText(context, st['lastSync']))),
-            ]),
-        ])),
-        // USB disk
-        if (!bean) section(l.usbDiskMode, Column(children: [
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            secondary: Icon(Icons.usb_rounded, color: lent ? cs.primary : cs.onSurfaceVariant),
-            title: Text(l.cardAsUsbDisk),
-            subtitle: Text(st['usbNote'] == null ? l.usbDiskHelp : nativeText(context, st['usbNote'])),
-            value: lent,
-            onChanged: linked ? (v) => _call(() => Recorder.usbDisk(v)) : null,
-          ),
-          if (lent)
-            Row(children: [
-              Icon(Icons.warning_amber_rounded, size: 18, color: Colors.orange.shade700),
-              const SizedBox(width: 6),
-              Expanded(child: Text(l.ejectFirst)),
             ]),
         ])),
         // firmware and binding

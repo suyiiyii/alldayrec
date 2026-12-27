@@ -1,6 +1,6 @@
 # 裸 SPI NAND 环形存储（W25N01GV / W25N02KV）
 
-板上焊一颗 SPI NAND 代替 TF 卡：录音照旧写成「记录流」（`lr_store.h`），存储层换成自己管理的环形日志。编译期用 `CONFIG_LR_NAND` 切换，TF 版不受影响。U 盘模式（CTRL 0x06）只在 NAND 版去掉。
+板上焊一颗 SPI NAND 代替 TF 卡：录音照旧写成「记录流」（`lr_store.h`），存储层换成自己管理的环形日志。编译期用 `CONFIG_LR_NAND` 切换，TF 版不受影响。U 盘模式（CTRL 0x06 / USB MSC）现已在全部固件移除。
 
 ## 1. 芯片
 
@@ -162,14 +162,14 @@
 - 刚滚动结束、零头已写下去的段，手机马上 DELETE 也可以；只有零头还在内存里的那个文件返回 `-EBUSY`。DELETE 之前先把队列里的批次写下去（`card_drain`），删掉的文件不再接受追加（返回 `-EROFS`），不会以同一个名字、错位的内容再出现。
 
 另外几处小改动：
-- `lend()`（U 盘模式）返回 `-ENOTSUP`；`usb.c` 里的 MSC 盘编译时去掉，CDC 串口和 1200 bps 复位保留。
+- 固件已全面移除 USB MSC（U 盘模式），CTRL 0x06 统一返回 `-ENOTSUP`；`usb.c` 只保留 CDC 串口和 1200 bps 复位。
 - `append()` 里「剩余空间不足就停止录音」那一段跳过。
 - 手机模式（`CONFIG_LR_STORE_PHONE`）NAND 版不开：手机模式是为了让 TF 卡断电省电（卡写一次要醒 1.9 s，多耗 21 mA）。NAND 写一页只要约 2.5 ms，没有这个问题。
 
 ## 8. 编译开关
 
 - `CONFIG_LR_NAND`（Kconfig）：开了就编 `nand_log.c`（环形日志，纯 C）和 `nand_card.c`（SPI 命令、文件系统、`sdcard.h`），代替 `sdcard.c`、`sdhc_spi.c` 和 FatFs；`OMI_ENABLE_OFFLINE_STORAGE` 保留（它控制整个存储层），它对 FatFs、磁盘访问的 select 在 NAND 版不生效。`CONFIG_LR_NAND_SPI_HZ` 默认 16000000。
-- `lr.sh` 给 NAND 版另加：`CONFIG_USBD_MSC_CLASS=n`、`CONFIG_DISK_ACCESS=n`、FatFs 三项 `=n`、`CONFIG_NRF52_ANOMALY_198_WORKAROUND=y`。
+- `lr.sh` 给 NAND 版另加：`CONFIG_DISK_ACCESS=n`、FatFs 三项 `=n`、`CONFIG_NRF52_ANOMALY_198_WORKAROUND=y`。
 - 板子：`overlay/lr_nand.overlay` 删掉 `sdhc0` 和 `spi2`，NAND 挂在 `spi3` 上（引脚高驱动，§11），片选用 `cs-gpios`，暂用 SD 卡那组引脚。
 - 构建：
   - `./lr.sh build promicro-nand`：Pro Micro 开发板上飞线接 NAND，实测用；

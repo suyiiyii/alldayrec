@@ -54,26 +54,15 @@ enum Ble {
   static let chargeEvery: TimeInterval = 5  // that byte read this often while no READ runs: a plug or unplug shows within seconds
 
   /// The card as the board sees it (byte 48 bits 1-3, firmware lr_store.h): "ok" (it records to it, or it is full or
-  /// lent), "none" (no card answers), "failing", "blank" (no file system: formatCard takes it), "formatting", "foreign"
+  /// busy), "none" (no card answers), "failing", "blank" (no file system: formatCard takes it), "formatting", "foreign"
   /// (GPT, or a FAT/exFAT volume it cannot mount: never formatted); nil: an older firmware.
   static func card(_ status: [UInt8]) -> String? {
     let c = status.count > 52 ? Int(status[48] >> 1 & 7) : 0
     return c >= 1 && c <= 6 ? ["ok", "none", "failing", "blank", "formatting", "foreign"][c - 1] : nil
   }
 
-  /// The card's state in a status read (bytes 6-7): 0 storing, else -errno (-16: lent as a USB disk).
+  /// The card's state in a status read (bytes 6-7): 0 storing, else -errno (-16: busy / legacy firmware card lent).
   static func store(_ status: [UInt8]) -> Int { Int(Int16(truncatingIfNeeded: Store.le(status, 6, 2))) }
-
-  /// What the USB disk switch says after CTRL 0x06 asked for `on`: `err` its answer (nil: none in 15 s), `store` the
-  /// card's state the board reports since. A slow card answers late (lend() flushes, closes and unmounts before it
-  /// answers; 10-13 BDAE went past 15 s and the app said it failed, a second tap took the disk back): no answer is not a
-  /// failure, the board's state is what the switch shows and the note says.
-  static func usbNote(on: Bool, err: Int?, store: Int) -> [String: Any]? {
-    if err == -107 { return ["code": "usbNoComputer"] }
-    if let err, err != 0 { return ["code": "usbFailed", "err": err] }
-    if (store == -16) != on { return ["code": on ? "usbNotYetOn" : "usbStillOn"] }  // no answer in time: the switch follows the board
-    return on ? ["code": "usbOn"] : nil
-  }
 
   static func log(_ s: String) { NSLog("live-record ble %@", s) }
 }
@@ -237,8 +226,6 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   @Shared var tag: String?             // the board's name as pieces carry it
   @Shared var files = 0                // pieces made
   @Shared var pausedUntil: Int64 = 0   // wall ms the recorder's pause ends (0: recording), as last known
-  @Shared var usbNote: [String: Any]?
-  private var usbAsk: (on: Bool, err: Int?)?  // the switch's last ask, until the board reports that state (status())
   @Shared var syncNote: [String: Any]?  // the last catch-up, for the app's recorder page
   @Shared var syncDoneKb: Int64 = 0    // the catch-up under way: taken of total (0 of 0: none)
   @Shared var syncTotalKb: Int64 = 0
@@ -561,7 +548,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       }
       live.clear(); ctrl.clear(); data.clear()
       syncDoneKb = 0; syncTotalKb = 0; syncLiveKb = 0
-      try subscribe(p, Ble.ctrl)  // replies to LIST/READ/DELETE and the app's USB disk switch
+      try subscribe(p, Ble.ctrl)  // replies to LIST/READ/DELETE/FORMAT
       try subscribe(p, Ble.data)
       try subscribe(p, Ble.live)  // before LIST: nothing the stream adds after it is missed
       var synced = try step("clock", "给设备对时") { try sync(p) }
@@ -634,7 +621,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
           if -lastAck.timeIntervalSinceNow >= Store.ackEvery { try ack() }
           if -lastPieces.timeIntervalSinceNow >= 0.5 { try pieces(m); lastPieces = Date() }
           if Recorder.now() - synced > Ble.timeEveryMs { try ack(); try endRead(p, m); synced = try sync(p) }
-          var changed = false  // plugged or unplugged, the card lent or back (the USB disk switch follows the board)
+          var changed = false  // plugged or unplugged, or card state changed
           // not while a READ is in flight: the backlog's DATA keeps the link; the minute's status reads it then
           if reading == nil && -lastCharge.timeIntervalSinceNow >= Ble.chargeEvery {
             lastCharge = Date()
@@ -707,10 +694,6 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       h[k] = (fresh ? nil : hw[k] as? String) ?? (try? read(p, Ble.dis, c)).map { String(decoding: $0, as: UTF8.self) } ?? NSNull()
     }
     hw = h
-    if let a = usbAsk {
-      usbNote = Ble.usbNote(on: a.on, err: a.err, store: s.store)
-      if a.err != nil || (s.store == -16) == a.on { usbAsk = nil }
-    }
     prefs.set(h["model"] as? String, forKey: "bleModel")  // for the page while not connected
     prefs.set(h["fw"] as? String, forKey: "bleFw")
     DispatchQueue.main.async { Dfu.back(h["fw"] as? String) }  // the first status after an update, for its log
@@ -781,18 +764,6 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       ok = (try? write(p, Ble.ctrl, [5, 1])) != nil
     }
     return done.wait(timeout: .now() + 20) == .success && ok
-  }
-
-  /// The board's SD card as a USB disk on the computer it is plugged into (CTRL 0x06), or back.
-  func usbDisk(_ on: Bool) {
-    guard peripheral?.state == .connected else { usbNote = ["code": "notConnected"]; return }
-    usbNote = ["code": on ? "usbSwitchingOn" : "usbSwitchingOff"]
-    jobs.put { [self] p in
-      let err = try reply(p, [6, on ? 1 : 0], 0x86).map { Int(Int8(bitPattern: $0[5])) }
-      Ble.log("usb disk \(on): \(err.map { "\($0)" } ?? "no answer")")
-      usbAsk = (on, err)
-      _ = try status(p, prefs.string(forKey: "bleName") ?? p.p.identifier.uuidString)  // the note and the switch from what it reports
-    }
   }
 
   /// A card with no file system (hw card "blank") formatted by the board (CTRL 0x09, its card_kb as the code): its
