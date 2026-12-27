@@ -120,6 +120,39 @@ object Ble {
     fun removeBond(d: BluetoothDevice): Boolean = try {
         d.javaClass.getMethod("removeBond").invoke(d) as Boolean
     } catch (e: Exception) { Log.w("live-record", "ble removeBond: $e"); false }
+
+    data class FindLogEntry(
+        val device: String, val text: String, val level: String?,
+        val path: String, val target: String, val seconds: Int, val ms: Long, val error: String?,
+    )
+
+    /** Aligned find/identify log entry for `DeviceLog.app(device, "find", ...)` (mirrors Ble.swift `findLogEntry`). */
+    fun findLogEntry(path: String, target: String?, seconds: Int, ms: Long, error: String?, fallbackDevice: String): FindLogEntry {
+        val sec = seconds.coerceIn(0, 60)
+        val elapsed = maxOf(0L, ms)
+        val validName = target?.trim()?.takeIf { it.isNotEmpty() }
+        val device = validName?.let(::tag) ?: fallbackDevice
+        val shownTarget = validName ?: fallbackDevice
+        val pathLabel = if (path == "bound") "已连链路" else "附近直连"
+        val action = if (sec > 0) "找录音豆（响 $sec 秒）" else "停止找录音豆"
+        val text = if (error != null) "${action}失败：$shownTarget（$pathLabel，$error，$elapsed ms）"
+                   else "$action：$shownTarget（$pathLabel，$elapsed ms）"
+        val level = if (error != null && error != "cancelled") "warn" else null
+        return FindLogEntry(device, text, level, path, shownTarget, sec, elapsed, error)
+    }
+
+    fun logFind(path: String, target: String?, seconds: Int, ms: Long, error: String?) {
+        val e = findLogEntry(path, target, seconds, ms, error, DeviceLog.mine())
+        val fields = LinkedHashMap<String, Any?>(6).apply {
+            put("path", e.path)
+            put("target", e.target)
+            put("seconds", e.seconds)
+            put("ms", e.ms)
+            put("ok", e.error == null)
+            if (e.error != null) put("error", e.error)
+        }
+        DeviceLog.app(e.device, "find", e.text, e.level, fields)
+    }
 }
 
 /** The add-recorder page's list: the recorders around and the state each advertises; Feishu recorder beans too
@@ -153,12 +186,26 @@ class Nearby(private val ctx: Context) {
 
     /** Brief unencrypted GATT write to LR_FIND (7c3e0005) on any idle nearby recorder, then close immediately. */
     @Suppress("DEPRECATION")
-    fun identify(address: String, seconds: Int): String? {
-        if (!adapter.isEnabled) return "bluetoothOff"
-        val dev = devices[address] ?: try { adapter.getRemoteDevice(address) } catch (_: Exception) { null } ?: return "findNotFound"
-        val sec = seconds.coerceIn(0, 60).toByte()
+    fun identify(address: String, seconds: Int, name: String? = null): String? {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        val secInt = seconds.coerceIn(0, 60)
+        val target = name?.takeIf { it.isNotBlank() } ?: seen.entries.firstOrNull { it.value.address == address }?.key
+        var outErr: String? = null
+        if (!adapter.isEnabled) {
+            outErr = "bluetoothOff"
+            Ble.logFind("nearby", target, secInt, 0L, outErr)
+            return outErr
+        }
+        val dev = devices[address] ?: try { adapter.getRemoteDevice(address) } catch (_: Exception) { null }
+        if (dev == null) {
+            outErr = "findNotFound"
+            Ble.logFind("nearby", target, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr)
+            return outErr
+        }
+        val sec = secInt.toByte()
         val done = CompletableFuture<String?>()
         var gatt: BluetoothGatt? = null
+        outErr = "findConnectFailed"
         try {
             gatt = dev.connectGatt(ctx, false, object : BluetoothGattCallback() {
                 override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
@@ -186,11 +233,13 @@ class Nearby(private val ctx: Context) {
                     done.complete(if (status == BluetoothGatt.GATT_SUCCESS) null else "findWriteFailed")
                 }
             }, BluetoothDevice.TRANSPORT_LE)
-            if (gatt == null) return "findConnectFailed"
-            return try { done.get(8, TimeUnit.SECONDS) } catch (_: Exception) { "findTimeout" }
+            outErr = if (gatt == null) "findConnectFailed"
+                     else try { done.get(8, TimeUnit.SECONDS) } catch (_: Exception) { "findTimeout" }
+            return outErr
         } finally {
             try { gatt?.disconnect() } catch (_: Exception) {}
             try { gatt?.close() } catch (_: Exception) {}
+            Ble.logFind("nearby", target ?: dev.name, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr)
         }
     }
 
@@ -528,9 +577,15 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
 
     /** Trigger or stop the Find-My-Recorder buzzer + dual-LED alert on the connected recorder (CTRL 0x22: 0 stop, 1..60 s).
      *  Returns null on success, or an error code ("notConnected", "findUnsupported", "findWriteFailed", "findTimeout"). */
-    fun find(seconds: Int): String? {
-        if (gatt == null) return "notConnected"
-        val sec = seconds.coerceIn(0, 60).toByte()
+    fun find(seconds: Int, logNotConnected: Boolean = true): String? {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        val secInt = seconds.coerceIn(0, 60)
+        val target = prefs.getString("bleName", null) ?: mirrorName.takeIf { it.isNotEmpty() }
+        if (gatt == null) {
+            if (logNotConnected) Ble.logFind("bound", target, secInt, 0L, "notConnected")
+            return "notConnected"
+        }
+        val sec = secInt.toByte()
         val done = CompletableFuture<String?>()
         jobs.put { g ->
             try {
@@ -539,13 +594,15 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                     return@put
                 }
                 write(g, Ble.STORE, Ble.CTRL, byteArrayOf(0x22, sec))
-                Log.i("live-record", "ble find ${sec.toInt() and 0xff} s")
+                Log.i("live-record", "ble find $secInt s")
                 done.complete(null)
             } catch (_: Exception) {
                 done.complete("findWriteFailed")
             }
         }
-        return try { done.get(8, TimeUnit.SECONDS) } catch (_: Exception) { "findTimeout" }
+        val outErr = try { done.get(8, TimeUnit.SECONDS) } catch (_: Exception) { "findTimeout" }
+        Ble.logFind("bound", target, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr)
+        return outErr
     }
 
     @Volatile var listening: Listen? = null  // the recorder's sound played on this phone too (Listen.kt)

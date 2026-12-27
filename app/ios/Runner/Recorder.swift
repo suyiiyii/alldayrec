@@ -113,13 +113,15 @@ enum Recorder {
         let boundName = defaults.string(forKey: "bleName")
         let boundId = defaults.string(forKey: "bleId")
         let isBound = (addr == nil && name == nil) || (addr != nil && addr == boundId) || (name != nil && name == boundName)
+        let scan = nearby
         if isBound, let l = link {
+          let canFallback = addr != nil && scan != nil
           Thread.detachNewThread {
-            let err = l.find(sec)
+            let err = l.find(sec, logNotConnected: !canFallback)
             if err == nil {
               DispatchQueue.main.async { result(nil) }
-            } else if err == "notConnected", let addr, let n = self.nearby {
-              n.identify(addr, seconds: sec) { e in
+            } else if err == "notConnected", let addr, let n = scan {
+              n.identify(addr, seconds: sec, name: name ?? boundName) { e in
                 result(e == nil ? nil : FlutterError(code: e!, message: nil, details: nil))
               }
             } else {
@@ -128,9 +130,15 @@ enum Recorder {
           }
           return
         }
-        guard let addr else { return result(FlutterError(code: "notConnected", message: nil, details: nil)) }
-        guard let n = nearby else { return result(FlutterError(code: "findNotFound", message: nil, details: nil)) }
-        n.identify(addr, seconds: sec) { err in
+        guard let addr else {
+          Ble.logFind(path: isBound ? "bound" : "nearby", target: name ?? boundName, seconds: sec, ms: 0, error: "notConnected")
+          return result(FlutterError(code: "notConnected", message: nil, details: nil))
+        }
+        guard let n = scan else {
+          Ble.logFind(path: "nearby", target: name, seconds: sec, ms: 0, error: "findNotFound")
+          return result(FlutterError(code: "findNotFound", message: nil, details: nil))
+        }
+        n.identify(addr, seconds: sec, name: name) { err in
           result(err == nil ? nil : FlutterError(code: err!, message: nil, details: nil))
         }
       case "bind":  // the recorder the person chose (address: its identifier): the link pairs with it next
