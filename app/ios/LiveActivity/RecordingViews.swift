@@ -207,7 +207,8 @@ struct GlancePalette {
 
 @available(iOS 17.0, *)
 private func severity(_ s: RecordingAttributes.ContentState) -> GlanceSeverity {
-  GlanceModel.severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS)
+  GlanceModel.severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
+                       behindDeferred: s.behindDeferred)
 }
 
 @available(iOS 17.0, *)

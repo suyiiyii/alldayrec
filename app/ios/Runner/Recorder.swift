@@ -1080,7 +1080,8 @@ enum Glance {
   }
 
   private static func severity(of s: RecordingAttributes.ContentState) -> GlanceSeverity {
-    GlanceModel.severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS)
+    GlanceModel.severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
+                         behindDeferred: s.behindDeferred)
   }
 
   /// What it shows for a status() (Recorder.status), or nil: nothing recording. `glance`: the conversation and the
@@ -1105,11 +1106,13 @@ enum Glance {
     let done = (sync?["done_kb"] as? NSNumber)?.int64Value ?? 0
     let leftKb = max(0, total - done)
     let behind = GlanceModel.behindSeconds(owedS: owed, stuckS: stuck, leftKb: leftKb, etaS: eta)
+    // held until recording stops, or parked for a retry: the phone cannot hurry it, so it never warns
+    let deferred = sync?["held"] as? String != nil || sync?["phase"] as? String == "stuck"
     let issue = GlanceModel.uploadIssue(noteCode: note?["code"] as? String,
                                         fails: (s["uploadFails"] as? NSNumber)?.intValue ?? 0,
                                         haltedAt: (s["uploadHaltedAt"] as? NSNumber)?.int64Value ?? 0,
                                         pending: pending, pendingAgeS: pendingAge, behindS: behind,
-                                        syncStalled: syncStalled)
+                                        syncStalled: syncStalled, behindDeferred: deferred)
     func date(_ ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
     // Whole minutes in the content state: seconds would change every tick and make the app push far too often.
     let behindMin = behind >= 60 ? behind / 60 * 60 : 0
@@ -1121,7 +1124,8 @@ enum Glance {
       battery: ble && connected ? (hw["battery"] as? NSNumber)?.intValue : nil,
       behindS: behindMin, pendingPieces: pending, pendingAgeS: pendingAgeMin, uploadIssue: issue,
       pausable: ble && connected && mode != .idle,
-      markedAt: markedAt > 0 && now - markedAt < 60_000 ? date(markedAt) : nil, todayS: max(0, todayMin))
+      markedAt: markedAt > 0 && now - markedAt < 60_000 ? date(markedAt) : nil, todayS: max(0, todayMin),
+      behindDeferred: deferred && behindMin > 0)
     if glance, let t = talk, now - talkAt <= talkMs, let state = t["state"] as? String, state == "going" || state == "done" {
       st.talk = RecordingAttributes.Talk(going: state == "going", people: (t["people"] as? NSNumber)?.intValue ?? 0,
                                          minutes: ((t["speech_s"] as? NSNumber)?.intValue ?? 0) / 60,

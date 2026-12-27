@@ -122,12 +122,21 @@ do {
   check(w.observe(connected: true, phase: "catching", held: nil,
                   behindS: 820, stuckS: 0, leftKb: 0, doneKb: 0, now: s0.addingTimeInterval(630)), false, "recovers on 20 s drop from peak")
 
-  // Bean explicit stuck phase triggers immediately while connected, resets when disconnected.
+  // A file the bean parked for a next-day retry (phase stuck) is deferred, not stalled: the phone cannot hurry it.
   w.reset()
   check(w.observe(connected: true, phase: "stuck", held: nil,
-                  behindS: 180, stuckS: 180, leftKb: 0, doneKb: 0, now: s0), true, "explicit bean stuck")
+                  behindS: 180, stuckS: 180, leftKb: 0, doneKb: 0, now: s0), false, "parked bean file t=0")
+  check(w.observe(connected: true, phase: "stuck", held: nil,
+                  behindS: 180, stuckS: 180, leftKb: 0, doneKb: 0, now: s0.addingTimeInterval(3600)), false, "parked bean file 1h")
   check(w.observe(connected: false, phase: "stuck", held: nil,
-                  behindS: 180, stuckS: 180, leftKb: 0, doneKb: 0, now: s0), false, "disconnected resets stall")
+                  behindS: 180, stuckS: 180, leftKb: 0, doneKb: 0, now: s0), false, "disconnected stays calm")
+
+  // Parked old files (stuck 10 min) beside an active catch-up that is progressing: not stalled.
+  w.reset()
+  check(w.observe(connected: true, phase: "catching", held: nil,
+                  behindS: 240, stuckS: 600, leftKb: 0, doneKb: 0, now: s0), false, "stuck beside catch-up t=0")
+  check(w.observe(connected: true, phase: "catching", held: nil,
+                  behindS: 200, stuckS: 600, leftKb: 0, doneKb: 0, now: s0.addingTimeInterval(300)), false, "stuck beside catch-up progressing")
 }
 
 // MARK: pending snapshot + privacy
@@ -251,6 +260,26 @@ do {
   check(GlanceModel.chipKinds(small20, stale: false),
         [.battery(88, low: false), .recorderSync(behindS: 1200, warn: false)],
         "20 min small backlog chip is neutral")
+}
+
+// 2b. A high backlog the recorder holds on purpose (until recording stops, or parked) never warns
+do {
+  check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0,
+                                behindS: 7200, behindDeferred: true), nil, "deferred 2 h is no issue")
+  check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 3, pendingAgeS: 900,
+                                behindS: 7200, behindDeferred: true), .backlog, "deferred device, old phone queue still warns")
+  let st = GlanceState(mode: .recording, source: "ble", battery: 90, behindS: 7200, todayS: 18_300, behindDeferred: true)
+  check(GlanceModel.islandSpec(st),
+        GlanceIslandSpec(severity: .normal, leadingSymbol: "waveform", minimalSymbol: "waveform", trailing: .today(18_300)),
+        "deferred 2 h backlog keeps the island calm")
+  check(GlanceModel.chipKinds(st, stale: false),
+        [.battery(90, low: false), .recorderSync(behindS: 7200, warn: false)], "deferred backlog chip is neutral")
+  let data = try! JSONEncoder().encode(st)
+  check(try! JSONDecoder().decode(GlanceState.self, from: data), st, "behindDeferred round-trips")
+  let old = try! JSONDecoder().decode(GlanceState.self, from: Data(#"{"mode":"recording","behindS":2100}"#.utf8))
+  check(old.behindDeferred, false, "old content state decodes as not deferred")
+  check(GlanceModel.severity(mode: .recording, battery: 90, uploadIssue: nil, behindS: 2100), .attention,
+        "undeferred 35 min still warns")
 }
 
 // 3. High recorder backlog (>= 30 min) -> amber alert, no redundant generic backlog chip
