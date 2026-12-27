@@ -235,6 +235,16 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     });
   }
 
+  void _askBeanReconnect() {
+    final l = AppLocalizations.of(context), m = ScaffoldMessenger.of(context);
+    _call(() async {
+      final r = await requestBeanSlowReconnect();
+      if (r == null) return;
+      m.clearSnackBars();
+      m.showSnackBar(SnackBar(content: Text(beanSlowReconnectText(l, r)), behavior: SnackBarBehavior.floating));
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context), cs = t.colorScheme, l = AppLocalizations.of(context);
@@ -367,6 +377,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
               status: st,
               margin: const EdgeInsets.only(bottom: 10),
               onWifi: live && wifi == null ? _askBeanWifi : null,
+              onReconnect: live && wifi == null && st['dfuBusy'] != true ? _askBeanReconnect : null,
             ),
           if (wifi != null) ...[  // a Wi-Fi fast transfer from the tap to Bluetooth back: each step, the bytes real ones only
             Row(children: [

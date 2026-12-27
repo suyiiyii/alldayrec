@@ -913,7 +913,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           ? const Center(child: CircularProgressIndicator())
           : Column(children: [
               UpdateBanner(key: updates),
-              if (ble) BeanSlowBanner(status: status, onWifi: _askBeanWifi),
+              if (ble) BeanSlowBanner(status: status, onWifi: _askBeanWifi, onReconnect: status['dfuBusy'] != true ? _askBeanReconnect : null),
               Expanded(child: IndexedStack(index: page, children: [  // keeps the WebView alive across pages
               for (final (i, w) in webs.indexed)
                 !_signedIn
@@ -963,6 +963,20 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       m.clearSnackBars();
       m.showSnackBar(SnackBar(content: Text(beanWifiAskedText(l, r)), behavior: SnackBarBehavior.floating));
       if (r != 'recording') _openRecorder();
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      m.clearSnackBars();
+      m.showSnackBar(SnackBar(content: Text(platformText(context, e)), behavior: SnackBarBehavior.floating));
+    }
+  }
+
+  Future<void> _askBeanReconnect() async {
+    final l = AppLocalizations.of(context), m = ScaffoldMessenger.of(context);
+    try {
+      final r = await requestBeanSlowReconnect();
+      if (!mounted || r == null) return;
+      m.clearSnackBars();
+      m.showSnackBar(SnackBar(content: Text(beanSlowReconnectText(l, r)), behavior: SnackBarBehavior.floating));
     } on PlatformException catch (e) {
       if (!mounted) return;
       m.clearSnackBars();

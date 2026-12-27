@@ -33,6 +33,7 @@ void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     BeanSlowDismissed.reset();
+    BeanSlowReconnectCooldown.reset();
   });
 
   test('bleSlowEpisodeKey and shouldShowBleSlowBanner enforce bean, active work, and once-per-episode rules', () {
@@ -183,5 +184,238 @@ void main() {
     await tester.tap(find.text('知道了').first);
     await tester.pumpAndSettle();
     expect(find.text('蓝牙受限，约 0.67×'), findsNothing);
+  });
+
+  test('BeanSlowReconnectCooldown merges native and local cooldown windows', () {
+    final t0 = DateTime.fromMillisecondsSinceEpoch(1700000000000);
+    expect(BeanSlowReconnectCooldown.remainingSeconds(_beanStatus(), now: t0), 0);
+
+    // Native cooldown_until governs when set in bleSlow
+    final withNative = _beanStatus(bleSlow: {
+      'episode': 1,
+      'units_s': 33.5,
+      'since': 1700000000000,
+      'reconnect_cooldown_until': t0.millisecondsSinceEpoch + 45500,
+    });
+    expect(BeanSlowReconnectCooldown.remainingSeconds(withNative, now: t0), 46);
+
+    // Local tap enforces 90 s cooldown immediately
+    BeanSlowReconnectCooldown.markTriggered(now: t0);
+    expect(BeanSlowReconnectCooldown.remainingSeconds(withNative, now: t0), 90);
+    expect(BeanSlowReconnectCooldown.remainingSeconds(_beanStatus(), now: t0.add(const Duration(seconds: 90))), 0);
+
+    // recordNativeResult only activates cooldown for ok/cooldown/inFlight, never for rejections
+    for (final reject in ['notConnected', 'wifi', 'dfu', null]) {
+      BeanSlowReconnectCooldown.reset();
+      BeanSlowReconnectCooldown.recordNativeResult(reject, now: t0);
+      expect(BeanSlowReconnectCooldown.remainingSeconds(_beanStatus(), now: t0), 0, reason: '$reject must not lock');
+    }
+    for (final accept in ['ok', 'cooldown', 'inFlight']) {
+      BeanSlowReconnectCooldown.reset();
+      BeanSlowReconnectCooldown.recordNativeResult(accept, now: t0);
+      expect(BeanSlowReconnectCooldown.remainingSeconds(_beanStatus(), now: t0), 90, reason: '$accept locks 90s');
+    }
+  });
+
+  test('requestBeanSlowReconnect does not lock local cooldown on native error or rejection', () async {
+    Object? reply = 'notConnected';
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('live_record/recorder'), (call) async {
+      if (call.method == 'beanSlowReconnect') {
+        if (reply is PlatformException) throw reply;
+        return reply;
+      }
+      return null;
+    });
+    addTearDown(() => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('live_record/recorder'), null));
+
+    for (final r in ['notConnected', 'wifi', 'dfu']) {
+      reply = r;
+      expect(await requestBeanSlowReconnect(), r);
+      expect(BeanSlowReconnectCooldown.remainingSeconds(_beanStatus()), 0);
+      expect(BeanSlowReconnectCooldown.isPending, isFalse);
+    }
+
+    reply = PlatformException(code: 'notStarted');
+    await expectLater(requestBeanSlowReconnect(), throwsA(isA<PlatformException>()));
+    expect(BeanSlowReconnectCooldown.remainingSeconds(_beanStatus()), 0);
+    expect(BeanSlowReconnectCooldown.isPending, isFalse);
+
+    reply = 'ok';
+    expect(await requestBeanSlowReconnect(), 'ok');
+    expect(BeanSlowReconnectCooldown.remainingSeconds(_beanStatus()), greaterThan(0));
+  });
+
+  testWidgets('BeanSlowBanner manual reconnect button supports zh/en l10n, cooldown anti-spam, and 390 px layout', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    var reconnectTaps = 0;
+    final stopped = _beanStatus(
+      recording: false,
+      phase: 'catching',
+      owedS: 300,
+      totalKb: 5000,
+      bleSlow: const {'episode': 4, 'units_s': 33.5, 'since': 1700010000000},
+    );
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('zh'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Scaffold(
+        body: BeanSlowBanner(
+          status: stopped,
+          onWifi: () {},
+          onReconnect: () {
+            reconnectTaps++;
+            BeanSlowReconnectCooldown.recordNativeResult('ok');
+          },
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Wi‑Fi 快传'), findsOneWidget);
+    expect(find.text('尝试重新连接'), findsOneWidget);
+
+    // First tap triggers reconnect and immediately puts button into cooldown
+    await tester.tap(find.text('尝试重新连接'));
+    await tester.pump();
+    expect(reconnectTaps, 1);
+    expect(find.text('尝试重新连接'), findsNothing);
+    expect(find.textContaining('重新连接（'), findsOneWidget);
+
+    // Tapping again while in cooldown is ignored
+    await tester.tap(find.textContaining('重新连接（'));
+    await tester.pump();
+    expect(reconnectTaps, 1);
+
+    // English copy & native cooldown
+    BeanSlowReconnectCooldown.reset();
+    final enStatus = _beanStatus(
+      recording: true,
+      bleSlow: {
+        'episode': 5,
+        'units_s': 33.2,
+        'since': 1700020000000,
+        'reconnect_cooldown_until': DateTime.now().millisecondsSinceEpoch + 30000,
+      },
+    );
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('en'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Scaffold(body: BeanSlowBanner(status: enStatus, onReconnect: () => reconnectTaps++)),
+    ));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('Reconnect ('), findsOneWidget);
+
+    // Clearing native cooldown shows enabled English CTA
+    final enReady = _beanStatus(
+      recording: true,
+      bleSlow: const {'episode': 5, 'units_s': 33.2, 'since': 1700020000000},
+    );
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('en'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Scaffold(body: BeanSlowBanner(status: enReady, onReconnect: () => reconnectTaps++)),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('Try reconnecting'), findsOneWidget);
+  });
+
+  testWidgets('RecorderPage triggers beanSlowReconnect channel, skips cooldown on rejection, and hides during DFU', (tester) async {
+    final calls = <String>[];
+    String reconnectReply = 'notConnected';
+    Map<String, Object?> status = _beanStatus(
+      recording: true,
+      phase: 'live',
+      owedS: 0,
+      bleSlow: const {'episode': 6, 'units_s': 33.7, 'since': 1700030000000},
+    );
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'), (call) async {
+      calls.add(call.method);
+      if (call.method == 'recorder') return {'name': 'D3200-TEST', 'model': 'D3200'};
+      if (call.method == 'status') return status;
+      if (call.method == 'beanSlowReconnect') return reconnectReply;
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'), null));
+
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('zh'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: const Scaffold(body: RecorderPage(onSource: _noop)),
+    ));
+    await tester.pumpAndSettle();
+
+    // Rejection (notConnected) shows snackbar and keeps button enabled (no 90 s false cooldown)
+    final btn = find.descendant(of: find.byType(BeanSlowBanner), matching: find.text('尝试重新连接'));
+    expect(btn, findsOneWidget);
+    await tester.tap(btn);
+    await tester.pumpAndSettle();
+    expect(calls, contains('beanSlowReconnect'));
+    expect(find.text('录音豆当前未连接，无需重新连接'), findsOneWidget);
+    expect(find.text('尝试重新连接'), findsOneWidget);
+    expect(find.textContaining('重新连接（'), findsNothing);
+
+    // Accepted ('ok') shows snackbar and activates cooldown
+    reconnectReply = 'ok';
+    await tester.tap(btn);
+    await tester.pumpAndSettle();
+    expect(find.text('已断开蓝牙，约 15–25 秒后重新连接'), findsOneWidget);
+    expect(find.textContaining('重新连接（'), findsOneWidget);
+
+    // When dfuBusy is true, manual reconnect CTA is omitted
+    BeanSlowReconnectCooldown.reset();
+    status = {
+      ..._beanStatus(recording: true, phase: 'live', owedS: 0, bleSlow: const {'episode': 7, 'units_s': 33.7, 'since': 1700040000000}),
+      'dfuBusy': true,
+    };
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    expect(find.text('尝试重新连接'), findsNothing);
+    expect(find.textContaining('重新连接（'), findsNothing);
+  });
+
+  testWidgets('beanSlowReconnectText maps all return codes in zh and en', (tester) async {
+    late AppLocalizations zh;
+    late AppLocalizations en;
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('zh'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Builder(builder: (c) {
+        zh = AppLocalizations.of(c);
+        return const SizedBox.shrink();
+      }),
+    ));
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('en'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Builder(builder: (c) {
+        en = AppLocalizations.of(c);
+        return const SizedBox.shrink();
+      }),
+    ));
+    expect(beanSlowReconnectText(zh, 'ok'), contains('15–25 秒'));
+    expect(beanSlowReconnectText(zh, 'cooldown'), contains('1 分钟'));
+    expect(beanSlowReconnectText(zh, 'inFlight'), contains('1 分钟'));
+    expect(beanSlowReconnectText(zh, 'wifi'), contains('快传'));
+    expect(beanSlowReconnectText(zh, 'dfu'), contains('固件'));
+    expect(beanSlowReconnectText(zh, 'notConnected'), contains('未连接'));
+    expect(beanSlowReconnectText(en, 'ok'), contains('15–25 s'));
+    expect(beanSlowReconnectText(en, 'cooldown'), contains('minute'));
+    expect(beanSlowReconnectText(en, 'wifi'), contains('Wi‑Fi'));
+    expect(beanSlowReconnectText(en, 'notConnected'), contains('not connected'));
   });
 }

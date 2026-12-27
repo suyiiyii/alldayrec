@@ -5,7 +5,7 @@ import Foundation
 
 enum Dfu {
   static var state: [String: Any]?  // a code the recorder page words; on the main thread, as the method channel reads it
-  static var busy = false  // from start until done, aborted or failed: the app keeps the recorder link down
+  @Shared static var busy = false  // from start until done, aborted or failed: the app keeps the recorder link down
   static var endedAt: Int64?  // wall ms when the last update ended (for brief Live Activity terminal state); main thread
   static var log: DfuLog?  // the update under way, or the last one until its recorder is back; main thread
 

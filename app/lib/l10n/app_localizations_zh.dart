@@ -1594,4 +1594,24 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get telemetryRetry => '重试';
+
+  @override
+  String get beanBleSlowReconnectCta => '尝试重新连接';
+
+  @override
+  String beanBleSlowReconnectCooldown(int seconds) {
+    return '重新连接（${seconds}s）';
+  }
+
+  @override
+  String get beanBleSlowReconnectAsked => '已断开蓝牙，约 15–25 秒后重新连接';
+
+  @override
+  String get beanBleSlowReconnectCooldownTip => '刚尝试过重新连接，请稍等约 1 分钟后再试';
+
+  @override
+  String get beanBleSlowReconnectBusy => '当前正在快传或升级固件，暂不重新连接';
+
+  @override
+  String get beanBleSlowReconnectNotConnected => '录音豆当前未连接，无需重新连接';
 }

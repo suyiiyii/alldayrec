@@ -389,6 +389,75 @@ String beanWifiAskedText(AppLocalizations l, String? result) => switch (result) 
       _ => l.beanWifiAsked,
     };
 
+/// Requests a manual slow-BLE teardown + 15–25 s delayed reconnect on iOS; returns null on platforms without it.
+/// Updates local cooldown only when native accepts (`ok`) or confirms an active cooldown/in-flight attempt
+/// (`cooldown`/`inFlight`), never locking the button when native refuses (`notConnected`/`wifi`/`dfu`) or throws.
+Future<String?> requestBeanSlowReconnect() async {
+  BeanSlowReconnectCooldown.setPending(true);
+  try {
+    final result = await const MethodChannel('live_record/recorder').invokeMethod<String>('beanSlowReconnect');
+    BeanSlowReconnectCooldown.recordNativeResult(result);
+    return result;
+  } on MissingPluginException {
+    return null;
+  } finally {
+    BeanSlowReconnectCooldown.setPending(false);
+  }
+}
+
+/// Human-readable snackbar text for `requestBeanSlowReconnect()`'s return code.
+String beanSlowReconnectText(AppLocalizations l, String? result) => switch (result) {
+      'cooldown' || 'inFlight' => l.beanBleSlowReconnectCooldownTip,
+      'wifi' || 'dfu' => l.beanBleSlowReconnectBusy,
+      'notConnected' => l.beanBleSlowReconnectNotConnected,
+      _ => l.beanBleSlowReconnectAsked,
+    };
+
+/// Tracks manual slow-BLE reconnect cooldown in memory (merged with native `bleSlow['reconnect_cooldown_until']`)
+/// to prevent rapid repeat clicks across pages before the next native status poll arrives.
+class BeanSlowReconnectCooldown {
+  static const cooldown = Duration(seconds: 90);
+  static final ValueNotifier<int> rev = ValueNotifier<int>(0);
+  static DateTime? _localUntil;
+  static bool _pending = false;
+
+  static bool get isPending => _pending;
+
+  static void setPending(bool value) {
+    if (_pending == value) return;
+    _pending = value;
+    rev.value++;
+  }
+
+  static void recordNativeResult(String? result, {DateTime? now}) {
+    if (result == 'ok' || result == 'cooldown' || result == 'inFlight') {
+      markTriggered(now: now);
+    }
+  }
+
+  static int remainingSeconds(Map status, {DateTime? now}) {
+    final t = now ?? DateTime.now();
+    final nowMs = t.millisecondsSinceEpoch;
+    final nativeMs = ((status['bleSlow'] as Map?)?['reconnect_cooldown_until'] as num?)?.toInt() ?? 0;
+    final localMs = _localUntil?.millisecondsSinceEpoch ?? 0;
+    final untilMs = nativeMs > localMs ? nativeMs : localMs;
+    final leftMs = untilMs - nowMs;
+    return leftMs > 0 ? (leftMs / 1000).ceil() : 0;
+  }
+
+  static void markTriggered({DateTime? now}) {
+    _localUntil = (now ?? DateTime.now()).add(cooldown);
+    rev.value++;
+  }
+
+  @visibleForTesting
+  static void reset() {
+    _localUntil = null;
+    _pending = false;
+    rev.value++;
+  }
+}
+
 /// Key identifying one sustained slow-BLE episode reported by native `status['bleSlow']`.
 /// Reconnects within the same episode keep the same key; a new episode gets a new key.
 String? bleSlowEpisodeKey(Map status) {
@@ -457,23 +526,27 @@ class BeanSlowDismissed {
 }
 
 /// Calm in-app banner explaining sustained 0.67x BLE throttling, shown at most once per episode.
-/// When the bean has stopped recording and has backlog, offers a one-tap Wi-Fi fast transfer CTA.
+/// When the bean has stopped recording and has backlog, offers a one-tap Wi-Fi fast transfer CTA;
+/// optionally offers a cooldown-gated manual BLE reconnect button using the 15–25 s teardown path.
 class BeanSlowBanner extends StatelessWidget {
   final Map status;
   final EdgeInsetsGeometry margin;
   final VoidCallback? onWifi;
-  const BeanSlowBanner({super.key, required this.status, this.margin = const EdgeInsets.fromLTRB(12, 8, 12, 4), this.onWifi});
+  final VoidCallback? onReconnect;
+  const BeanSlowBanner({super.key, required this.status, this.margin = const EdgeInsets.fromLTRB(12, 8, 12, 4), this.onWifi, this.onReconnect});
 
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: BeanSlowDismissed.rev,
+      listenable: Listenable.merge([BeanSlowDismissed.rev, BeanSlowReconnectCooldown.rev]),
       builder: (context, _) {
         if (!shouldShowBleSlowBanner(status, BeanSlowDismissed.keys)) return const SizedBox.shrink();
         final key = bleSlowEpisodeKey(status)!;
         final t = Theme.of(context), cs = t.colorScheme, l = AppLocalizations.of(context);
         final recording = (status['hw'] as Map?)?['recording'] == true;
         final body = recording ? '${l.beanBleSlowBody} ${l.beanBleSlowRecordingTip}' : l.beanBleSlowBody;
+        final cooldownS = BeanSlowReconnectCooldown.remainingSeconds(status);
+        final reconnectDisabled = BeanSlowReconnectCooldown.isPending || cooldownS > 0;
         return Padding(
           padding: margin,
           child: Material(
@@ -514,6 +587,13 @@ class BeanSlowBanner extends StatelessWidget {
                         BeanSlowDismissed.dismiss(key);
                         onWifi!();
                       },
+                    ),
+                  if (onReconnect != null)
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                      icon: const Icon(Icons.refresh_rounded, size: 16),
+                      label: Text(cooldownS > 0 ? l.beanBleSlowReconnectCooldown(cooldownS) : l.beanBleSlowReconnectCta),
+                      onPressed: reconnectDisabled ? null : onReconnect,
                     ),
                   TextButton(
                     style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
