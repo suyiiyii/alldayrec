@@ -47,6 +47,18 @@ int main(void)
     assert(lr_park_end(3600, LR_WAKE_BATTERY) == 0x80000E10u);
     assert(lr_park_end(LR_PARK_S_MAX, 15) == 0xFFFFFFFFu);
     assert(lr_park_end(0xFFFFFFFFu, LR_WAKE_USB) == (0x20000000u | LR_PARK_S_MAX));  // saturates, the wake intact
+    // main loop sleep period: USB always 250 ms, battery uses configured interval (min 250 ms)
+    assert(lr_main_loop_sleep_ms(true, 1000) == 250);
+    assert(lr_main_loop_sleep_ms(false, 1000) == 1000);
+    assert(lr_main_loop_sleep_ms(false, 250) == 250);
+    assert(lr_main_loop_sleep_ms(false, 100) == 250);
+    // ADC cache reuse: valid fresh on-battery sample reused once, never double-counted or stale or from USB
+    assert(lr_adc_cache_fresh(3850, false, 60000, 118500, 75000, 0));
+    assert(!lr_adc_cache_fresh(3850, false, 60000, 118500, 75000, 60000));   // already consumed: do not double-count
+    assert(!lr_adc_cache_fresh(3850, false, 60000, 135001, 75000, 0));       // stale (> max_age_ms)
+    assert(!lr_adc_cache_fresh(3850, true, 60000, 61000, 75000, 0));         // sampled while on USB: force fresh read
+    assert(!lr_adc_cache_fresh(0, false, 60000, 61000, 75000, 0));           // invalid 0 mV
+    assert(!lr_adc_cache_fresh(3850, false, 70000, 65000, 75000, 0));        // negative age
     puts("power_check ok");
     return 0;
 }

@@ -18,6 +18,7 @@
 #include <zephyr/fs/fs_sys.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/pm/device.h>
 #include <zephyr/settings/settings.h>
 #include <zephyr/sys/byteorder.h>
 
@@ -53,9 +54,27 @@ static int op(uint8_t c)
     return xfer(&c, 1, NULL, 0, NULL, 0);
 }
 
+/* Release SPIM3 from PM suspend (restores pinctrl default; next transfer runs nrfx_spim_init). */
+static void spi_resume(void)
+{
+#ifdef CONFIG_LR_SPIM3_PM
+    (void)pm_device_action_run(spi, PM_DEVICE_ACTION_RESUME);
+#endif
+}
+
+/* Suspend SPIM3 so nrfx_spim_uninit() runs nRF52840 Errata 195 reset (0x4002F004 = 1, ~1.2 mA idle leak). */
+static void spi_suspend(void)
+{
+#ifdef CONFIG_LR_SPIM3_PM
+    gpio_pin_set_dt(&cfg.cs.gpio, 0);
+    (void)pm_device_action_run(spi, PM_DEVICE_ACTION_SUSPEND);
+#endif
+}
+
 /* Release from Deep Power-Down (ABh): GD25Q64E tRES1 max 20 us, W25Q128JV max 3 us. */
 static void wake(void)
 {
+    spi_resume();
     if (dpd) {
         op(0xAB);
         k_usleep(50);
@@ -63,12 +82,19 @@ static void wake(void)
     }
 }
 
-/* Enter Deep Power-Down (B9h) when idle (~1 uA standby instead of ~15-50 uA). */
+/* Enter Deep Power-Down (B9h) when idle (~1 uA standby instead of ~15-50 uA) and suspend SPIM3. */
 static void doze(void)
 {
+#ifdef CONFIG_LR_SPIM3_PM
+    enum pm_device_state st;
+    if (pm_device_state_get(spi, &st) == 0 && st == PM_DEVICE_STATE_SUSPENDED) {
+        return;
+    }
+#endif
     if (!dpd && !op(0xB9)) {
         dpd = true;
     }
+    spi_suspend();
 }
 
 static int read_sr1(uint8_t *sr)
@@ -94,7 +120,11 @@ static int wait_ready(int timeout_ms, bool yield)
         if (yield) {
             k_msleep(2);
         } else {
+#ifdef CONFIG_LR_SPIM3_PM
+            k_usleep(250);
+#else
             k_busy_wait(50);
+#endif
         }
     }
 }
@@ -141,6 +171,7 @@ static const struct nor_ops ops = {n_read, n_program, n_erase};
 static int chip_init(uint32_t *nsectors)
 {
     const uint8_t id_cmd = 0x9F;
+    spi_resume();
     dpd = false;
     op(0xAB);
     k_usleep(50);

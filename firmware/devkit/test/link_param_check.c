@@ -386,6 +386,32 @@ static void test_disconnect_reset_debug_and_legacy(void)
     assert(a.kind == LR_LINK_ACT_REQUEST && !a.is_fast && a.param.interval_min == 24 && a.param.interval_max == 36);
 }
 
+/* 11. Connectable advertising interval: unbound stays fast (100-150 ms), bonded uses configured R2C interval (750-1000 ms) */
+static void test_bonded_adv_interval(void)
+{
+    uint16_t lo = 0, hi = 0;
+
+    /* Unbound (pairing mode): always 100-150 ms even when bonded config is 750-1000 ms */
+    lr_adv_conn_interval(0, 1200, 1600, &lo, &hi);
+    assert(lo == LR_ADV_FAST_INT_MIN && hi == LR_ADV_FAST_INT_MAX);
+
+    /* Bonded on R2C: 750-1000 ms (1200-1600 * 0.625 ms) */
+    lr_adv_conn_interval(1, 1200, 1600, &lo, &hi);
+    assert(lo == 1200 && hi == 1600);
+    lr_adv_conn_interval(4, 1200, 1600, &lo, &hi);
+    assert(lo == 1200 && hi == 1600);
+
+    /* Legacy / rollback (LR_B2PLUS=0): bonded stays 100-150 ms */
+    lr_adv_conn_interval(1, LR_ADV_FAST_INT_MIN, LR_ADV_FAST_INT_MAX, &lo, &hi);
+    assert(lo == LR_ADV_FAST_INT_MIN && hi == LR_ADV_FAST_INT_MAX);
+
+    /* Invalid bounds fall back safely to 100-150 ms */
+    lr_adv_conn_interval(1, 80, 240, &lo, &hi);
+    assert(lo == LR_ADV_FAST_INT_MIN && hi == LR_ADV_FAST_INT_MAX);
+    lr_adv_conn_interval(1, 1600, 1200, &lo, &hi);
+    assert(lo == LR_ADV_FAST_INT_MIN && hi == LR_ADV_FAST_INT_MAX);
+}
+
 int main(void)
 {
     test_ios_compliance();
@@ -398,6 +424,7 @@ int main(void)
     test_read_fast_and_restore();
     test_dfu_cooldown_retry_timeout_and_legacy();
     test_disconnect_reset_debug_and_legacy();
-    printf("link_param_check: all 10 tests passed\n");
+    test_bonded_adv_interval();
+    printf("link_param_check: all 11 tests passed\n");
     return 0;
 }
