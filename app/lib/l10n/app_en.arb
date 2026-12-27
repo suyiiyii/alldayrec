@@ -437,5 +437,10 @@
   "errFindConnectFailed": "Could not connect to the recorder; it may be busy or out of range",
   "errFindTimeout": "Timed out connecting; move closer and try again",
   "errFindWriteFailed": "Failed to send command; try again",
-  "errFindBluetoothOff": "Turn Bluetooth on first"
+  "errFindBluetoothOff": "Turn Bluetooth on first",
+  "beanBleSlowTitle": "Bluetooth limited (~0.67×)",
+  "beanBleSlowBody": "Common when Apple Watch or wireless CarPlay is also connected. Try toggling Apple Watch Airplane Mode for 10 s, or use wired CarPlay.",
+  "beanBleSlowRecordingTip": "Use Wi‑Fi fast transfer after stopping to catch up.",
+  "beanBleSlowWifiCta": "Wi‑Fi fast transfer",
+  "beanBleSlowDismiss": "Got it"
 }

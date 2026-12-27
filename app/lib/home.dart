@@ -178,6 +178,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     super.initState();
     debugServer.onUnbound = () => _setSource('mic');  // as the recorder page's unbinding
     WidgetsBinding.instance.addObserver(this);
+    BeanSlowDismissed.load();
     Recorder.listenLinks(_onDeepLink);
     _consumePendingLink();
     Settings.load().then((s) {
@@ -588,7 +589,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       ),
       body: settings == null
           ? const Center(child: CircularProgressIndicator())
-          : Column(children: [UpdateBanner(key: updates), Expanded(child: IndexedStack(index: page, children: [  // keeps the WebView alive across pages
+          : Column(children: [
+              UpdateBanner(key: updates),
+              if (ble) BeanSlowBanner(status: status, onWifi: _askBeanWifi),
+              Expanded(child: IndexedStack(index: page, children: [  // keeps the WebView alive across pages
               for (final (i, w) in webs.indexed)
                 w == null ? _Empty(onSetup: _openSettings) : Stack(children: [
                   WebViewWidget(controller: w),
@@ -612,6 +616,21 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   void _openSettings() => _open(AppLocalizations.of(context).settings, SettingsPage(settings: settings!, onSaved: _saved));
   void _openRecorder() => _open(AppLocalizations.of(context).recorder, RecorderPage(onSource: _setSource));
   void _openFindRecorders() => _open(AppLocalizations.of(context).findRecorders, const FindRecordersPage());
+
+  Future<void> _askBeanWifi() async {
+    final l = AppLocalizations.of(context), m = ScaffoldMessenger.of(context);
+    try {
+      final r = await Recorder.beanWifi();
+      if (!mounted) return;
+      m.clearSnackBars();
+      m.showSnackBar(SnackBar(content: Text(beanWifiAskedText(l, r)), behavior: SnackBarBehavior.floating));
+      if (r != 'recording') _openRecorder();
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      m.clearSnackBars();
+      m.showSnackBar(SnackBar(content: Text(platformText(context, e)), behavior: SnackBarBehavior.floating));
+    }
+  }
 
   /// A Live Activity tap (alldayrec://live|device|upload): open the most relevant page. The card's deep link picks
   /// the upload page while a transfer is in trouble, the recorder page for a recorder, else the live page.

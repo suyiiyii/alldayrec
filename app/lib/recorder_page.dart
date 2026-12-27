@@ -84,6 +84,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
   @override
   void initState() {
     super.initState();
+    BeanSlowDismissed.load();
     _load();
     _loadAliases();
     // every 2 s; while listening every second, for its line a second
@@ -225,6 +226,15 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     _load();
   }
 
+  void _askBeanWifi() {
+    final l = AppLocalizations.of(context), m = ScaffoldMessenger.of(context);
+    _call(() async {
+      final r = await Recorder.beanWifi();
+      m.clearSnackBars();  // taps in a row: one note, not a queue of the same
+      m.showSnackBar(SnackBar(content: Text(beanWifiAskedText(l, r)), behavior: SnackBarBehavior.floating));
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context), cs = t.colorScheme, l = AppLocalizations.of(context);
@@ -353,6 +363,12 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
           ),
         // offline sync
         section(l.offlineSync, Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          if (bean)
+            BeanSlowBanner(
+              status: st,
+              margin: const EdgeInsets.only(bottom: 10),
+              onWifi: live && wifi == null ? _askBeanWifi : null,
+            ),
           if (wifi != null) ...[  // a Wi-Fi fast transfer from the tap to Bluetooth back: each step, the bytes real ones only
             Row(children: [
               Icon(Icons.wifi_rounded, color: cs.tertiary),
@@ -458,22 +474,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
               leading: const Icon(Icons.wifi_rounded),
               title: Text(l.beanWifi),
               subtitle: Text((wifiStep?['step'] == 'done' ? wifiEnd : wifiNote) ?? l.beanWifiSub),
-              onTap: live && wifi == null
-                  ? () {
-                      final m = ScaffoldMessenger.of(context);
-                      _call(() async {
-                        final r = await Recorder.beanWifi();
-                        final text = switch (r) {
-                          'recording' => l.beanWifiRecording,
-                          'vpn' => l.beanWifiAskedVpn,
-                          'permission' => l.beanWifiPermission,
-                          _ => l.beanWifiAsked,
-                        };
-                        m.clearSnackBars();  // taps in a row: one note, not a queue of the same
-                        m.showSnackBar(SnackBar(content: Text(text), behavior: SnackBarBehavior.floating));
-                      });
-                    }
-                  : null,
+              onTap: live && wifi == null ? _askBeanWifi : null,
             ),
             const Divider(height: 20),
           ],
