@@ -276,7 +276,7 @@ static void lr_set_name(void)
 //
 
 #define UNENCRYPTED_S 30
-#define SEC_REQ_DELAY_MS 1500
+#define SEC_REQ_DELAY_MS 3000
 static void unencrypted_check(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(unencrypted_work, unencrypted_check);
 

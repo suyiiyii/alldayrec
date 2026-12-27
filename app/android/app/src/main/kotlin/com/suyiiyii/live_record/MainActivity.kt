@@ -223,6 +223,33 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "nearby" -> result.success(nearby?.list() ?: emptyList<Map<String, Any>>())
+                "find" -> {
+                    val addr = call.argument<String>("address")
+                    val name = call.argument<String>("name")
+                    val sec = (call.argument<Number>("seconds")?.toInt() ?: 5).coerceIn(0, 60)
+                    val p = getSharedPreferences("recorder", MODE_PRIVATE)
+                    val boundName = p.getString("bleName", null)
+                    val boundAddr = p.getString("bleAddress", null)
+                    val isBound = (addr == null && name == null) || (addr != null && addr == boundAddr) || (name != null && name == boundName)
+                    val activeLink = RecorderService.link
+                    val scan = nearby
+                    Thread {
+                        var err: String? = null
+                        if (isBound && activeLink != null) {
+                            err = activeLink.find(sec)
+                            if (err == "notConnected" && addr != null && scan != null) err = scan.identify(addr, sec)
+                        } else if (addr == null) {
+                            err = "notConnected"
+                        } else if (scan == null) {
+                            err = "findNotFound"
+                        } else {
+                            err = scan.identify(addr, sec)
+                        }
+                        runOnUiThread {
+                            if (err == null) result.success(null) else result.error(err, null, null)
+                        }
+                    }.start()
+                }
                 "bind" -> {  // the recorder the person chose: the link pairs with it next (force: it then forgets its other phones)
                     val addr = call.argument<String>("address")!!
                     val d = getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(addr)

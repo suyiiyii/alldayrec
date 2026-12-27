@@ -35,6 +35,9 @@ class Recorder {
   static Future<int?> cleaned() async => (await _ch.invokeMethod('cleaned')) as int?;
   static Future<void> scan(bool on) => _ch.invokeMethod('scan', {'on': on});  // the add-recorder page's list
   static Future<List> nearby() async => (await _ch.invokeMethod('nearby')) as List;
+  /// Trigger or stop the buzzer + dual-LED Find/Identify alert on a bound or nearby recorder (0: stop, 1..60 s).
+  static Future<void> find({String? address, String? name, int seconds = 5}) =>
+      _ch.invokeMethod('find', {'address': address, 'name': name, 'seconds': seconds});
   static Future<void> bind(String name, String address, bool force) =>
       _ch.invokeMethod('bind', {'name': name, 'address': address, 'force': force});
   static Future<void> pause(int s) => _ch.invokeMethod('pause', {'s': s});  // 0: record again
