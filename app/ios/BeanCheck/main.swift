@@ -4058,4 +4058,135 @@ do {
   check(l.launched(Task(), 2, 8000), false); check(l.kept, .none)
 }
 
+/// Stopping the bean during a realtime=1 live read (e.g. after too_slow fallback on a 0.67x BLE link, where the bean
+/// still has minutes of buffered tail units queued after 0x1882 [0]): cuts at once instead of waiting minutes to drain
+/// the tail without syncTotal, and the next connection starts closed-file catch-up (syncTotalKb > 0) for both the hole
+/// and the tail; each unit once, no auto-restart.
+do {
+  let r = rec(100, [(0, 1000)], watched: false)  // the bean at unit 5000, phone has 0..<1000
+  var stoppedAt: Int64 = 0
+  var totalUnits: Int64 = 0
+  r.bean.onTransfer = { file, from, realtime in
+    if file == r.bean.open && !realtime {
+      // slow realtime=0 at 33.3 u/s (30 ms/unit) -> triggers too_slow after 60 s -> switches to live_fallback (realtime=1)
+      r.bean.header(file, 0xFFFF_FFFF)
+      r.bean.units(file, Array(from..<(from + 6000)), ms: 30)
+    } else if file == r.bean.open && realtime {
+      // realtime=1 starts at live (~8000), runs at 33.3 u/s, then bean stops while 6000 buffered tail units (~3 min at
+      // 30 ms/unit) are still queued behind the stop event
+      let start = max(Int64(0), (r.bean.t - r.bean.openAt) / Bean.frameMs)
+      r.bean.header(file, 0xFFFF_FFFF)
+      r.bean.units(file, Array(start..<(start + 300)), ms: 30)
+      r.bean.script.append {
+        stoppedAt = r.bean.t
+        totalUnits = start + 6300
+        r.bean.recording = false; r.bean.open = 0; r.bean.list(r.id, totalUnits * Bean.frameMs)
+        r.bean.push(0x1882, [0])
+        // 6000 more buffered tail units at 30 ms each = 180 s (3 min) if not cut at stop
+        r.bean.units(file, Array((start + 300)..<totalUnits), ms: 30)
+      }
+    } else {
+      check(r.sync.syncTotalKb > 0, true, "closed-file catch-up shows syncTotalKb progress immediately")
+      r.bean.header(file, totalUnits * Int64(Bean.unit))
+      r.bean.units(file, Array(from..<totalUnits), last: totalUnits - 1, ms: 1)
+      r.bean.complete(file)
+    }
+  }
+  // Session 1: realtime=0 triggers too_slow -> Again
+  check(session(r, BeanSync.Again.self).description.contains("of real time"), true)
+  // Session 2: live_fallback realtime=1 hits stop -> must cut immediately (< 1 s after stop, NOT 180 s!)
+  check(session(r, BeanSync.Again.self).description, "file \(r.id): the bean stopped, the rest as a catch-up")
+  check(stoppedAt > 0, true, "stop fired")
+  check(r.bean.t - stoppedAt < 1000, true, "cut immediately on stop (\(r.bean.t - stoppedAt) ms), not after draining 3-min tail")
+  check(r.bean.logs.contains { $0.0 == "bean_xfer" && $0.1.contains("结束实时读并断开重连") }, true)
+  // Session 3+: closed-file backlog fetches the pre-fallback hole and post-stop tail cleanly
+  for _ in 0..<4 {
+    do { try r.sync.session(since: 0, steps: "") } catch is BeanSync.Again { continue } catch is BeanSync.Gone { break } catch { check("unexpected \(error)", "") }
+  }
+  check(r.have, [[0, totalUnits]])
+  check(r.sync.gap(r.f), nil)
+  check(r.bean.starts, 0, "stop holds across catch-up reconnect: no auto-start")
+  check(piecesIn(r.chunks).reduce(Int64(0)) { $0 + $1.n }, totalUnits - 1000, "each newly fetched unit once")
+  onlyReads(r.bean)
+}
+
+/// BeanSlowWatch: detects sustained 0.67x BLE throttling (3 consecutive >=30 s windows in [15, 42) u/s), ignores
+/// 1-2 min transient dips, short windows, stalls (<15 u/s) and duplicate samples in the same minute, keeps the same
+/// episode across slow samples and single normal blips, clears after 2 normal (>=45 u/s) windows or 30 min idle.
+do {
+  var w = BeanSlowWatch()
+  // 1-min dip -> no trigger
+  check(w.observe(unitsS: 34.0, windowMs: 60_000, now: 60_000), false)
+  check(w.active, false)
+  check(w.observe(unitsS: 50.0, windowMs: 60_000, now: 120_000), false)
+  check(w.active, false)
+  // 2-min dip -> no trigger
+  check(w.observe(unitsS: 35.0, windowMs: 60_000, now: 180_000), false)
+  check(w.observe(unitsS: 34.0, windowMs: 60_000, now: 240_000), false)
+  check(w.active, false)
+  // short window (<30 s) and duplicate (<45 s) ignored
+  check(w.observe(unitsS: 33.0, windowMs: 10_000, now: 300_000), false)
+  check(w.active, false)
+  check(w.observe(unitsS: 33.0, windowMs: 60_000, now: 260_000), false)
+  check(w.active, false)
+  // 3rd consecutive slow window -> enters episode 1
+  check(w.observe(unitsS: 33.6, windowMs: 60_000, now: 300_000), true)
+  check(w.active, true)
+  check(w.episode, 1)
+  check(w.since, 120_000)
+  check(w.unitsS, 33.6)
+  // single normal blip & hysteresis band [42, 45) keep episode 1 active
+  check(w.observe(unitsS: 50.0, windowMs: 60_000, now: 360_000), false)
+  check(w.active, true)
+  check(w.observe(unitsS: 43.0, windowMs: 60_000, now: 420_000), false)
+  check(w.active, true)
+  check(w.observe(unitsS: 34.2, windowMs: 60_000, now: 480_000), false)
+  check(w.episode, 1)
+  check(w.unitsS, 34.2)
+  // 2 consecutive normal windows -> clears episode 1
+  check(w.observe(unitsS: 50.0, windowMs: 60_000, now: 540_000), false)
+  check(w.active, true)
+  check(w.observe(unitsS: 50.1, windowMs: 60_000, now: 600_000), true)
+  check(w.active, false)
+  check(w.state == nil, true)
+  // new sustained slow episode -> episode 2
+  check(w.observe(unitsS: 34.0, windowMs: 60_000, now: 660_000), false)
+  check(w.observe(unitsS: 34.0, windowMs: 60_000, now: 720_000), false)
+  check(w.observe(unitsS: 34.0, windowMs: 60_000, now: 780_000), true)
+  check(w.active, true)
+  check(w.episode, 2)
+  // 30-minute idle gap expires active episode
+  check(w.expire(now: 780_000 + BeanSlowWatch.staleMs - 1), false)
+  check(w.active, true)
+  check(w.expire(now: 780_000 + BeanSlowWatch.staleMs), true)
+  check(w.active, false)
+  // stall (<15 u/s) never enters slow mode
+  check(w.observe(unitsS: 2.0, windowMs: 60_000, now: 3_000_000), false)
+  check(w.observe(unitsS: 2.0, windowMs: 60_000, now: 3_060_000), false)
+  check(w.observe(unitsS: 2.0, windowMs: 60_000, now: 3_120_000), false)
+  check(w.active, false)
+}
+
+/// BeanSync integrates BeanSlowWatch across too_slow reconnects and emits bleSlow + bean_ble_slow once per episode.
+do {
+  let r = rec(100, [(0, 1000)], watched: false)
+  r.bean.onTransfer = { file, from, realtime in
+    if !realtime {
+      // 1st minute: slow realtime=0 -> triggers too_slow -> feeds 1st slow sample
+      r.bean.header(file, 0xFFFF_FFFF)
+      r.bean.units(file, Array(from..<(from + 6000)), ms: 30)
+    } else {
+      // 2nd & 3rd minutes: realtime=1 stays at 33.3 u/s -> triggers bleSlow episode 1 on the 3rd minute
+      let start = max(Int64(0), (r.bean.t - r.bean.openAt) / Bean.frameMs)
+      r.bean.header(file, 0xFFFF_FFFF)
+      r.bean.units(file, Array(start..<(start + 4500)), ms: 30)  // 135 s at 33.3 u/s (two 60 s reports)
+      r.bean.script = [{ throw BeanSync.Gone("done") }]
+    }
+  }
+  until(r)
+  check(r.sync.bleSlow?["episode"] as? Int, 1)
+  check((30.0...36.0).contains(r.sync.bleSlow?["units_s"] as? Double ?? 0), true)
+  check(r.bean.logs.filter { $0.0 == "bean_ble_slow" }.count, 1, "logged once on entering episode 1")
+}
+
 print("bean check: all passed")

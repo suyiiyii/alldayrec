@@ -1620,4 +1620,21 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get errFindBluetoothOff => 'Turn Bluetooth on first';
+
+  @override
+  String get beanBleSlowTitle => 'Bluetooth limited (~0.67×)';
+
+  @override
+  String get beanBleSlowBody =>
+      'Common when Apple Watch or wireless CarPlay is also connected. Try toggling Apple Watch Airplane Mode for 10 s, or use wired CarPlay.';
+
+  @override
+  String get beanBleSlowRecordingTip =>
+      'Use Wi‑Fi fast transfer after stopping to catch up.';
+
+  @override
+  String get beanBleSlowWifiCta => 'Wi‑Fi fast transfer';
+
+  @override
+  String get beanBleSlowDismiss => 'Got it';
 }

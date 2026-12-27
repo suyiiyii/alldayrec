@@ -1551,4 +1551,20 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get errFindBluetoothOff => '请先打开手机蓝牙';
+
+  @override
+  String get beanBleSlowTitle => '蓝牙受限，约 0.67×';
+
+  @override
+  String get beanBleSlowBody =>
+      '常见于 Apple Watch 或无线 CarPlay 同时连接。可尝试将 Apple Watch 开飞行模式 10 秒后关闭，或改用有线 CarPlay。';
+
+  @override
+  String get beanBleSlowRecordingTip => '停录后可用 Wi‑Fi 快传补齐积压。';
+
+  @override
+  String get beanBleSlowWifiCta => 'Wi‑Fi 快传';
+
+  @override
+  String get beanBleSlowDismiss => '知道了';
 }

@@ -2713,6 +2713,36 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'请先打开手机蓝牙'**
   String get errFindBluetoothOff;
+
+  /// No description provided for @beanBleSlowTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'蓝牙受限，约 0.67×'**
+  String get beanBleSlowTitle;
+
+  /// No description provided for @beanBleSlowBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'常见于 Apple Watch 或无线 CarPlay 同时连接。可尝试将 Apple Watch 开飞行模式 10 秒后关闭，或改用有线 CarPlay。'**
+  String get beanBleSlowBody;
+
+  /// No description provided for @beanBleSlowRecordingTip.
+  ///
+  /// In zh, this message translates to:
+  /// **'停录后可用 Wi‑Fi 快传补齐积压。'**
+  String get beanBleSlowRecordingTip;
+
+  /// No description provided for @beanBleSlowWifiCta.
+  ///
+  /// In zh, this message translates to:
+  /// **'Wi‑Fi 快传'**
+  String get beanBleSlowWifiCta;
+
+  /// No description provided for @beanBleSlowDismiss.
+  ///
+  /// In zh, this message translates to:
+  /// **'知道了'**
+  String get beanBleSlowDismiss;
 }
 
 class _AppLocalizationsDelegate
