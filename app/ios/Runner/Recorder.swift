@@ -1036,6 +1036,7 @@ enum Glance {
   private static var tickWaiters: [CheckedContinuation<Void, Never>] = []
   private static var delayedTick: DispatchWorkItem?
   private static var scheduleBackoffUntil = Date.distantPast
+  private static var syncWatch = GlanceSyncWatch()
 
   static func run() {  // at launch, on main
     guard timer == nil else { return }
@@ -1085,7 +1086,7 @@ enum Glance {
   /// What it shows for a status() (Recorder.status), or nil: nothing recording. `glance`: the conversation and the
   /// recorder's Bluetooth name too (off: a generic name).
   static func state(_ s: [String: Any], talk: [String: Any]?, talkAt: Int64, glance: Bool, markedAt: Int64,
-                    todayS: Int, now: Int64) -> RecordingAttributes.ContentState? {
+                    todayS: Int, now: Int64, syncStalled: Bool = false) -> RecordingAttributes.ContentState? {
     let source = s["source"] as? String ?? "mic"
     let ble = source == "ble", connected = s["connected"] as? Bool == true
     let hw = s["hw"] as? [String: Any] ?? [:]
@@ -1098,25 +1099,27 @@ enum Glance {
     let pendingAge = oldest > 0 ? max(0, Int((now - oldest) / 1000)) : 0
     let sync = s["sync"] as? [String: Any]
     let owed = (sync?["owed_s"] as? NSNumber)?.intValue ?? 0
+    let stuck = (sync?["stuck_s"] as? NSNumber)?.intValue ?? 0
     let eta = (sync?["eta_s"] as? NSNumber)?.intValue ?? (hw["backlog_eta_s"] as? NSNumber)?.intValue ?? 0
     let total = (sync?["total_kb"] as? NSNumber)?.int64Value ?? 0
     let done = (sync?["done_kb"] as? NSNumber)?.int64Value ?? 0
     let leftKb = max(0, total - done)
-    // A bean reports owed_s directly; the LR recorder's ledger only has the remaining KB and its ETA.
-    let behind: Int = owed > 0 ? owed : (leftKb > 0 ? (eta > 0 ? eta : Int(GlanceModel.backlogBehindS)) : 0)
+    let behind = GlanceModel.behindSeconds(owedS: owed, stuckS: stuck, leftKb: leftKb, etaS: eta)
     let issue = GlanceModel.uploadIssue(noteCode: note?["code"] as? String,
                                         fails: (s["uploadFails"] as? NSNumber)?.intValue ?? 0,
                                         haltedAt: (s["uploadHaltedAt"] as? NSNumber)?.int64Value ?? 0,
-                                        pending: pending, pendingAgeS: pendingAge, behindS: behind)
+                                        pending: pending, pendingAgeS: pendingAge, behindS: behind,
+                                        syncStalled: syncStalled)
     func date(_ ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
     // Whole minutes in the content state: seconds would change every tick and make the app push far too often.
+    let behindMin = behind >= 60 ? behind / 60 * 60 : 0
     let pendingAgeMin = pendingAge >= 60 ? pendingAge / 60 * 60 : 0
     let todayMin = todayS >= 60 ? todayS / 60 * 60 : 0
     var st = RecordingAttributes.ContentState(
       mode: mode, source: source, deviceName: ble && glance ? (s["tag"] as? String) : nil,
       pausedUntil: mode == .paused ? date(pausedUntil) : nil,
       battery: ble && connected ? (hw["battery"] as? NSNumber)?.intValue : nil,
-      behindS: behind, pendingPieces: pending, pendingAgeS: pendingAgeMin, uploadIssue: issue,
+      behindS: behindMin, pendingPieces: pending, pendingAgeS: pendingAgeMin, uploadIssue: issue,
       pausable: ble && connected && mode != .idle,
       markedAt: markedAt > 0 && now - markedAt < 60_000 ? date(markedAt) : nil, todayS: max(0, todayMin))
     if glance, let t = talk, now - talkAt <= talkMs, let state = t["state"] as? String, state == "going" || state == "done" {
@@ -1201,13 +1204,36 @@ enum Glance {
       }
     }
     shown = nil; shownId = nil; shownAt = .distantPast
+    syncWatch.reset()
   }
 
   private static func currentState(nowMs: Int64) -> RecordingAttributes.ContentState? {
-    state(Recorder.status(), talk: Recorder.talk, talkAt: Recorder.talkAt, glance: Recorder.defaults.bool(forKey: "glance"),
-          markedAt: Recorder.markedAt,
-          todayS: RecordingToday.seconds(now: nowMs, queue: Recorder.dir, archive: Recorder.archiveURL(), prefs: Recorder.defaults),
-          now: nowMs)
+    let raw = Recorder.status()
+    let source = raw["source"] as? String ?? "mic"
+    let connected = raw["connected"] as? Bool == true
+    let hw = raw["hw"] as? [String: Any] ?? [:]
+    let pausedUntil = raw["pausedUntil"] as? Int64 ?? 0
+    guard let mode = GlanceModel.mode(running: raw["running"] as? Bool == true, source: source, connected: connected,
+                                      hwRecording: hw["recording"] as? Bool, pausedUntil: pausedUntil, now: nowMs) else {
+      syncWatch.reset()
+      return nil
+    }
+    let sync = raw["sync"] as? [String: Any]
+    let owed = (sync?["owed_s"] as? NSNumber)?.intValue ?? 0
+    let stuck = (sync?["stuck_s"] as? NSNumber)?.intValue ?? 0
+    let eta = (sync?["eta_s"] as? NSNumber)?.intValue ?? (hw["backlog_eta_s"] as? NSNumber)?.intValue ?? 0
+    let total = (sync?["total_kb"] as? NSNumber)?.int64Value ?? 0
+    let done = (sync?["done_kb"] as? NSNumber)?.int64Value ?? 0
+    let leftKb = max(0, total - done)
+    let behind = GlanceModel.behindSeconds(owedS: owed, stuckS: stuck, leftKb: leftKb, etaS: eta)
+    let stalled = source == "ble" && syncWatch.observe(
+      connected: connected, phase: sync?["phase"] as? String, held: sync?["held"] as? String,
+      behindS: behind, stuckS: stuck, leftKb: leftKb, doneKb: done,
+      now: Date(timeIntervalSince1970: Double(nowMs) / 1000))
+    return state(raw, talk: Recorder.talk, talkAt: Recorder.talkAt, glance: Recorder.defaults.bool(forKey: "glance"),
+                 markedAt: Recorder.markedAt,
+                 todayS: RecordingToday.seconds(now: nowMs, queue: Recorder.dir, archive: Recorder.archiveURL(), prefs: Recorder.defaults),
+                 now: nowMs, syncStalled: stalled)
   }
 
   private static func scheduleDelayedTick(after delay: TimeInterval) {

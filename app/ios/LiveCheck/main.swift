@@ -18,6 +18,9 @@ check(GlanceLink.host(URL(string: "alldayrec://other")!), nil, "other host")
 check(GlanceLink.url(source: "ble", uploadIssue: nil)?.absoluteString, "alldayrec://device", "ble link")
 check(GlanceLink.url(source: "mic", uploadIssue: nil)?.absoluteString, "alldayrec://live", "mic link")
 check(GlanceLink.url(source: "ble", uploadIssue: "failing")?.absoluteString, "alldayrec://upload", "upload link")
+check(GlanceLink.url(source: "ble", uploadIssue: "backlog")?.absoluteString, "alldayrec://upload", "backlog link")
+check(GlanceLink.url(source: "ble", uploadIssue: "stalled")?.absoluteString, "alldayrec://device", "ble stalled opens device page")
+check(GlanceLink.url(source: "mic", uploadIssue: "stalled")?.absoluteString, "alldayrec://upload", "mic stalled opens upload page")
 
 // MARK: mode
 
@@ -30,7 +33,14 @@ check(GlanceModel.mode(running: true, source: "ble", connected: true, hwRecordin
 check(GlanceModel.mode(running: true, source: "ble", connected: true, hwRecording: false, pausedUntil: now - 1000, now: now), .idle, "idle")
 check(GlanceModel.mode(running: true, source: "ble", connected: true, hwRecording: true, pausedUntil: now - 1000, now: now), .recording, "ble recording")
 
-// MARK: upload issues and urgency
+// MARK: behindSeconds and upload issues
+
+check(GlanceModel.behindSeconds(owedS: 0, stuckS: 0, leftKb: 0, etaS: 0), 0, "caught up")
+check(GlanceModel.behindSeconds(owedS: 240, stuckS: 0, leftKb: 0, etaS: 0), 240, "bean 4 min routine sync")
+check(GlanceModel.behindSeconds(owedS: 0, stuckS: 180, leftKb: 0, etaS: 0), 180, "bean stuck files")
+check(GlanceModel.behindSeconds(owedS: 0, stuckS: 0, leftKb: 20, etaS: 0), 8, "LR small sync without ETA does not trip backlog")
+check(GlanceModel.behindSeconds(owedS: 0, stuckS: 0, leftKb: 600, etaS: 240), 240, "LR uses ETA when measured")
+check(GlanceModel.behindSeconds(owedS: 0, stuckS: 0, leftKb: 6000, etaS: 0), 2400, "LR large backlog without ETA estimates audio duration")
 
 check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 0), nil, "calm")
 check(GlanceModel.uploadIssue(noteCode: "uploadFailed", fails: 1, haltedAt: 0, pending: 1, pendingAgeS: 5, behindS: 0), nil,
@@ -41,19 +51,84 @@ check(GlanceModel.uploadIssue(noteCode: "uploadFailed", fails: 2, haltedAt: 0, p
       "failing without a queue")
 check(GlanceModel.uploadIssue(noteCode: "uploadUnauthorized", fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 0), .blocked, "auth")
 check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 1, pending: 0, pendingAgeS: 0, behindS: 0), .blocked, "halted")
-check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 1, pendingAgeS: 0, behindS: 60), .backlog, "recorder backlog at 60 s")
-check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 1, pendingAgeS: 0, behindS: 59), nil, "recorder backlog under 60 s")
-check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 1, pendingAgeS: 120, behindS: 0), .backlog, "phone backlog at 120 s")
-check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 1, pendingAgeS: 119, behindS: 0), nil, "phone backlog under 120 s")
-check(GlanceModel.uploadIssue(noteCode: "uploadRefused", fails: 5, haltedAt: 1, pending: 3, pendingAgeS: 300, behindS: 300), .blocked,
-      "blocked outranks failing and backlog")
-check(GlanceModel.uploadIssue(noteCode: "uploadFailed", fails: 3, haltedAt: 0, pending: 3, pendingAgeS: 300, behindS: 300), .failing,
-      "failing outranks backlog")
+check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 240), nil, "4 min routine sync is calm")
+check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 1799), nil, "recorder backlog under 30 min is calm")
+check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 1800), .backlog, "recorder backlog at 30 min")
+check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 2, pendingAgeS: 599, behindS: 0), nil, "phone backlog under 10 min is calm")
+check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 2, pendingAgeS: 600, behindS: 0), .backlog, "phone backlog at 10 min")
+check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 240, syncStalled: true), .stalled,
+      "stalled sync warns even under 30 min")
+check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 2400, syncStalled: true), .stalled,
+      "stalled outranks backlog")
+check(GlanceModel.uploadIssue(noteCode: "uploadRefused", fails: 5, haltedAt: 1, pending: 3, pendingAgeS: 900, behindS: 2400, syncStalled: true), .blocked,
+      "blocked outranks failing, stalled and backlog")
+check(GlanceModel.uploadIssue(noteCode: "uploadFailed", fails: 3, haltedAt: 0, pending: 3, pendingAgeS: 900, behindS: 2400, syncStalled: true), .failing,
+      "failing outranks stalled and backlog")
 check(GlanceModel.uploadIssue(noteCode: "rejected", fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 0), .blocked,
       "discarded undecodable audio is an alert")
 // After Uploader's .ok clears haltedAt and note, the card returns to normal.
 check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 0), nil,
       "upload success clears a previous halt")
+
+// MARK: sync stall tracker (GlanceSyncWatch)
+
+do {
+  let s0 = Date(timeIntervalSince1970: 1_800_000_000)
+  var w = GlanceSyncWatch()
+  // Actively draining over 15 min: never stalls.
+  for step in 0...15 {
+    let t = s0.addingTimeInterval(Double(step) * 60)
+    let rem = max(60, 600 - step * 30)
+    check(w.observe(connected: true, phase: "catching", held: nil,
+                    behindS: rem, stuckS: 0, leftKb: 0, doneKb: 0, now: t), false, "draining step \(step)")
+  }
+  // LR board: doneKb increasing resets stall clock; a fresh catch-up resetting doneKb -> 0 still tracks progress.
+  w.reset()
+  check(w.observe(connected: true, phase: "catching", held: nil,
+                  behindS: 300, stuckS: 0, leftKb: 600, doneKb: 100, now: s0), false, "LR start")
+  check(w.observe(connected: true, phase: "catching", held: nil,
+                  behindS: 300, stuckS: 0, leftKb: 550, doneKb: 150, now: s0.addingTimeInterval(500)), false, "LR bytes moved")
+  check(w.observe(connected: true, phase: "catching", held: nil,
+                  behindS: 300, stuckS: 0, leftKb: 550, doneKb: 0, now: s0.addingTimeInterval(700)), false, "LR session reset")
+  check(w.observe(connected: true, phase: "catching", held: nil,
+                  behindS: 300, stuckS: 0, leftKb: 540, doneKb: 10, now: s0.addingTimeInterval(1000)), false, "LR new session progresses")
+
+  // Intentionally held (bean closed file while recording, or live page open): never treated as stalled.
+  w.reset()
+  check(w.observe(connected: true, phase: "catching", held: "recording",
+                  behindS: 240, stuckS: 0, leftKb: 0, doneKb: 0, now: s0), false, "held recording t=0")
+  check(w.observe(connected: true, phase: "catching", held: "recording",
+                  behindS: 240, stuckS: 0, leftKb: 0, doneKb: 0, now: s0.addingTimeInterval(3600)), false, "held recording 1h")
+  check(w.observe(connected: true, phase: "catching", held: "live",
+                  behindS: 240, stuckS: 0, leftKb: 0, doneKb: 0, now: s0.addingTimeInterval(7200)), false, "held live 2h")
+
+  // Active catch-up stuck at 4 min (including +-5 s jitter): warns at 10 min.
+  w.reset()
+  check(w.observe(connected: true, phase: "catching", held: nil,
+                  behindS: 240, stuckS: 0, leftKb: 0, doneKb: 0, now: s0), false, "stall t=0")
+  check(w.observe(connected: true, phase: "catching", held: nil,
+                  behindS: 245, stuckS: 0, leftKb: 0, doneKb: 0, now: s0.addingTimeInterval(300)), false, "stall jitter up")
+  check(w.observe(connected: true, phase: "catching", held: nil,
+                  behindS: 240, stuckS: 0, leftKb: 0, doneKb: 0, now: s0.addingTimeInterval(599)), false, "stall at 599 s")
+  check(w.observe(connected: true, phase: "catching", held: nil,
+                  behindS: 240, stuckS: 0, leftKb: 0, doneKb: 0, now: s0.addingTimeInterval(600)), true, "stalled at 600 s")
+
+  // Growing backlog while stuck recovers immediately once behindS drops by >= 15 s from its peak.
+  w.reset()
+  check(w.observe(connected: true, phase: "catching", held: nil,
+                  behindS: 240, stuckS: 0, leftKb: 0, doneKb: 0, now: s0), false, "grow t=0")
+  check(w.observe(connected: true, phase: "catching", held: nil,
+                  behindS: 840, stuckS: 0, leftKb: 0, doneKb: 0, now: s0.addingTimeInterval(600)), true, "growing stall at 600 s")
+  check(w.observe(connected: true, phase: "catching", held: nil,
+                  behindS: 820, stuckS: 0, leftKb: 0, doneKb: 0, now: s0.addingTimeInterval(630)), false, "recovers on 20 s drop from peak")
+
+  // Bean explicit stuck phase triggers immediately while connected, resets when disconnected.
+  w.reset()
+  check(w.observe(connected: true, phase: "stuck", held: nil,
+                  behindS: 180, stuckS: 180, leftKb: 0, doneKb: 0, now: s0), true, "explicit bean stuck")
+  check(w.observe(connected: false, phase: "stuck", held: nil,
+                  behindS: 180, stuckS: 180, leftKb: 0, doneKb: 0, now: s0), false, "disconnected resets stall")
+}
 
 // MARK: pending snapshot + privacy
 
@@ -117,15 +192,179 @@ for s in stride(from: 0.0, through: 60.0, by: 0.1) {
 check(burstPushes >= 6 && burstPushes <= 8, true, "catch-up throttled to <=1/10 s (got \(burstPushes)/min)")
 
 check(GlanceModel.severity(mode: .recording, battery: 80, uploadIssue: nil, behindS: 0), .normal, "normal green")
+check(GlanceModel.severity(mode: .recording, battery: 100, uploadIssue: nil, behindS: 240), .normal, "4 min routine sync stays green")
+check(GlanceModel.severity(mode: .recording, battery: 100, uploadIssue: nil, behindS: 1799), .normal, "29 min sync stays green")
+check(GlanceModel.severity(mode: .recording, battery: 100, uploadIssue: nil, behindS: 1800), .attention, "30 min backlog is amber")
 check(GlanceModel.severity(mode: .recording, battery: 20, uploadIssue: nil, behindS: 0), .attention, "low battery at 20")
 check(GlanceModel.severity(mode: .recording, battery: 21, uploadIssue: nil, behindS: 0), .normal, "battery at 21")
 check(GlanceModel.severity(mode: .away, battery: 90, uploadIssue: nil, behindS: 0), .alert, "away is red")
 check(GlanceModel.severity(mode: .idle, battery: 90, uploadIssue: nil, behindS: 0), .alert, "idle is red")
 check(GlanceModel.severity(mode: .paused, battery: 90, uploadIssue: nil, behindS: 0), .attention, "paused is amber")
 check(GlanceModel.severity(mode: .recording, battery: 90, uploadIssue: .failing, behindS: 0), .alert, "upload failure is not green")
+check(GlanceModel.severity(mode: .recording, battery: 90, uploadIssue: .stalled, behindS: 240), .attention, "stalled sync is amber")
 check(GlanceModel.severity(mode: .recording, battery: 90, uploadIssue: .backlog, behindS: 0), .attention, "backlog is amber")
-check(GlanceModel.needsAttention(mode: .recording, battery: 80, uploadIssue: nil, behindS: 0), false, "calm compact")
+check(GlanceModel.needsAttention(mode: .recording, battery: 80, uploadIssue: nil, behindS: 240), false, "4 min routine sync calm compact")
 check(GlanceModel.needsAttention(mode: .recording, battery: 15, uploadIssue: nil, behindS: 0), true, "low battery compact")
+
+// MARK: decision table (Dynamic Island compact/minimal + shared Lock Screen / Expanded chips)
+
+// 1. Calm BLE recording (caught up, todayS = 5h 5m)
+do {
+  let st = GlanceState(mode: .recording, source: "ble", battery: 100, behindS: 0, todayS: 18_300)
+  check(GlanceModel.islandSpec(st),
+        GlanceIslandSpec(severity: .normal, leadingSymbol: "waveform", minimalSymbol: "waveform", trailing: .today(18_300)),
+        "calm BLE recording shows todayS")
+  check(GlanceModel.chipKinds(st, stale: false), [.battery(100, low: false)], "calm BLE chips")
+}
+
+// 1b. Calm BLE recording just started (todayS = 0, battery available) -> battery fallback
+do {
+  let st = GlanceState(mode: .recording, source: "ble", battery: 95, behindS: 0, todayS: 0)
+  check(GlanceModel.islandSpec(st),
+        GlanceIslandSpec(severity: .normal, leadingSymbol: "waveform", minimalSymbol: "waveform", trailing: .battery(95)),
+        "calm BLE just started shows battery")
+}
+
+// 1c. Calm phone mic just started (todayS = 0, no battery) -> recording fallback (never blank)
+do {
+  let st = GlanceState(mode: .recording, source: "mic", battery: nil, behindS: 0, todayS: 0)
+  check(GlanceModel.islandSpec(st),
+        GlanceIslandSpec(severity: .normal, leadingSymbol: "mic.fill", minimalSymbol: "mic.fill", trailing: .recording),
+        "calm phone mic just started shows recording label")
+}
+
+// 2. Routine sync / small backlog (4 min on device, or 20 min on device, or phone queue < 10 min) -> calm green!
+do {
+  let st = GlanceState(mode: .recording, source: "ble", battery: 100, behindS: 240,
+                       pendingPieces: 1, pendingAgeS: 120, uploadIssue: nil, todayS: 18_300)
+  check(GlanceModel.islandSpec(st),
+        GlanceIslandSpec(severity: .normal, leadingSymbol: "waveform", minimalSymbol: "waveform", trailing: .today(18_300)),
+        "4 min routine sync keeps todayS in compact and waveform in minimal")
+  check(GlanceModel.chipKinds(st, stale: false),
+        [.battery(100, low: false), .recorderSync(behindS: 240, warn: false)],
+        "4 min routine sync shows neutral device progress chip only, no backlog warning")
+
+  let small20 = GlanceState(mode: .recording, source: "ble", battery: 88, behindS: 1200, uploadIssue: nil, todayS: 18_300)
+  check(GlanceModel.islandSpec(small20),
+        GlanceIslandSpec(severity: .normal, leadingSymbol: "waveform", minimalSymbol: "waveform", trailing: .today(18_300)),
+        "20 min small backlog stays calm in compact")
+  check(GlanceModel.chipKinds(small20, stale: false),
+        [.battery(88, low: false), .recorderSync(behindS: 1200, warn: false)],
+        "20 min small backlog chip is neutral")
+}
+
+// 3. High recorder backlog (>= 30 min) -> amber alert, no redundant generic backlog chip
+do {
+  let st = GlanceState(mode: .recording, source: "ble", battery: 82, behindS: 2100,
+                       pendingPieces: 0, pendingAgeS: 0, uploadIssue: .backlog, todayS: 18_300)
+  check(GlanceModel.islandSpec(st),
+        GlanceIslandSpec(severity: .attention, leadingSymbol: "exclamationmark",
+                         minimalSymbol: "exclamationmark.triangle.fill", trailing: .alert(.backlog)),
+        "35 min high recorder backlog triggers amber compact alert")
+  check(GlanceModel.chipKinds(st, stale: false),
+        [.battery(82, low: false), .recorderSync(behindS: 2100, warn: true)],
+        "35 min high recorder backlog warns on device chip without duplicate pending chip")
+}
+
+// 3b. High phone upload queue backlog (>= 10 min) -> amber alert + phone queue chip
+do {
+  let st = GlanceState(mode: .recording, source: "ble", battery: 82, behindS: 0,
+                       pendingPieces: 6, pendingAgeS: 720, uploadIssue: .backlog, todayS: 18_300)
+  check(GlanceModel.islandSpec(st),
+        GlanceIslandSpec(severity: .attention, leadingSymbol: "exclamationmark",
+                         minimalSymbol: "exclamationmark.triangle.fill", trailing: .alert(.backlog)),
+        "12 min phone upload backlog triggers amber compact alert")
+  check(GlanceModel.chipKinds(st, stale: false),
+        [.battery(82, low: false), .phoneQueue(pieces: 6, ageS: 720)],
+        "12 min phone upload backlog shows phone queue chip")
+}
+
+// 4. Sync stalled -> amber alert with stalled label & chip
+do {
+  let st = GlanceState(mode: .recording, source: "ble", battery: 90, behindS: 240,
+                       uploadIssue: .stalled, todayS: 18_300)
+  check(GlanceModel.islandSpec(st),
+        GlanceIslandSpec(severity: .attention, leadingSymbol: "exclamationmark",
+                         minimalSymbol: "exclamationmark.triangle.fill", trailing: .alert(.stalled)),
+        "sync stalled triggers amber stalled alert")
+  check(GlanceModel.chipKinds(st, stale: false),
+        [.battery(90, low: false), .syncStalled(behindS: 240)],
+        "sync stalled shows combined stalled chip without duplicate recorderSync chip")
+}
+
+// 5. Low battery (<= 20%) while recording normally -> amber battery icon + percentage
+do {
+  let st = GlanceState(mode: .recording, source: "ble", battery: 15, behindS: 240, uploadIssue: nil, todayS: 18_300)
+  check(GlanceModel.islandSpec(st),
+        GlanceIslandSpec(severity: .attention, leadingSymbol: "battery.25",
+                         minimalSymbol: "battery.25", trailing: .lowBattery(15)),
+        "low battery shows battery glyph and percentage")
+  check(GlanceModel.chipKinds(st, stale: false),
+        [.battery(15, low: true), .recorderSync(behindS: 240, warn: false)],
+        "low battery warns battery while keeping 4 min sync chip neutral")
+}
+
+// 6. Disconnected (.away) -> red disconnect icon even when backlog also exists
+do {
+  let st = GlanceState(mode: .away, source: "ble", battery: nil, behindS: 2100, uploadIssue: .backlog, todayS: 18_300)
+  check(GlanceModel.islandSpec(st),
+        GlanceIslandSpec(severity: .alert, leadingSymbol: "antenna.radiowaves.left.and.right.slash",
+                         minimalSymbol: "antenna.radiowaves.left.and.right.slash", trailing: .alert(.away)),
+        "disconnected keeps matching disconnect glyph across compact and minimal")
+}
+
+// 7. Paused (.paused) -> amber pause glyph across compact and minimal (not warning triangle)
+do {
+  let st = GlanceState(mode: .paused, source: "ble", pausedUntil: t0.addingTimeInterval(300), battery: 85, todayS: 18_300)
+  check(GlanceModel.islandSpec(st),
+        GlanceIslandSpec(severity: .attention, leadingSymbol: "pause.fill",
+                         minimalSymbol: "pause.fill", trailing: .alert(.paused)),
+        "paused uses pause glyph in both compact and minimal")
+
+  // Red upload error outranks amber pause so colour, icon and text always match.
+  let pausedErr = GlanceState(mode: .paused, source: "ble", pausedUntil: t0.addingTimeInterval(300),
+                              battery: 85, uploadIssue: .failing, todayS: 18_300)
+  check(GlanceModel.islandSpec(pausedErr),
+        GlanceIslandSpec(severity: .alert, leadingSymbol: "exclamationmark",
+                         minimalSymbol: "exclamationmark.triangle.fill", trailing: .alert(.failing)),
+        "upload failure outranks paused so red icon and text match")
+}
+
+// 8. Connected but not recording (.idle) -> red mic.slash.fill across compact and minimal
+do {
+  let st = GlanceState(mode: .idle, source: "ble", battery: 92, todayS: 18_300)
+  check(GlanceModel.islandSpec(st),
+        GlanceIslandSpec(severity: .alert, leadingSymbol: "mic.slash.fill",
+                         minimalSymbol: "mic.slash.fill", trailing: .alert(.idle)),
+        "idle uses mic.slash.fill across compact and minimal")
+}
+
+// 9. Upload failing / blocked while recording -> red alert
+do {
+  let failSt = GlanceState(mode: .recording, source: "ble", battery: 95, uploadIssue: .failing, todayS: 18_300)
+  check(GlanceModel.islandSpec(failSt),
+        GlanceIslandSpec(severity: .alert, leadingSymbol: "exclamationmark",
+                         minimalSymbol: "exclamationmark.triangle.fill", trailing: .alert(.failing)),
+        "upload failing red alert")
+  check(GlanceModel.chipKinds(failSt, stale: false), [.uploadFailing, .battery(95, low: false)], "upload failing chip")
+
+  let blockSt = GlanceState(mode: .recording, source: "ble", battery: 95, uploadIssue: .blocked, todayS: 18_300)
+  check(GlanceModel.islandSpec(blockSt),
+        GlanceIslandSpec(severity: .alert, leadingSymbol: "exclamationmark",
+                         minimalSymbol: "exclamationmark.triangle.fill", trailing: .alert(.blocked)),
+        "upload blocked red alert")
+  check(GlanceModel.chipKinds(blockSt, stale: false), [.uploadBlocked, .battery(95, low: false)], "upload blocked chip")
+}
+
+// 10. Codable compatibility: legacy payloads without new cases still decode; new .stalled round-trips
+do {
+  let legacyJson = #"{"mode":"recording","source":"ble","behindS":240,"pendingPieces":0,"pendingAgeS":0,"uploadIssue":"backlog","pausable":true,"todayS":18300}"#
+  let decoded = try! JSONDecoder().decode(GlanceState.self, from: Data(legacyJson.utf8))
+  check(decoded.uploadIssue, .backlog, "legacy backlog decodes")
+  let stalled = GlanceState(mode: .recording, source: "ble", behindS: 240, uploadIssue: .stalled, todayS: 18_300)
+  let roundTripped = try! JSONDecoder().decode(GlanceState.self, from: try! JSONEncoder().encode(stalled))
+  check(roundTripped, stalled, "stalled GlanceState round-trips")
+}
 
 // MARK: renewal plan
 

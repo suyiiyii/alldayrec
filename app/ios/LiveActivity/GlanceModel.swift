@@ -96,35 +96,136 @@ struct GlanceState: Codable, Hashable {
   }
 }
 
-/// Worst first: an upload the server refused hides a single failed try, which hides a slow backlog.
+/// Worst first: an upload the server refused hides repeated failures, which hide a stalled sync, which hides a high
+/// backlog.
 enum GlanceIssue: String, Codable, Comparable {
-  case backlog, failing, blocked
+  case backlog, stalled, failing, blocked
 
   private var rank: Int {
     switch self {
     case .backlog: return 1
-    case .failing: return 2
-    case .blocked: return 3
+    case .stalled: return 2
+    case .failing: return 3
+    case .blocked: return 4
     }
   }
   static func < (a: GlanceIssue, b: GlanceIssue) -> Bool { a.rank < b.rank }
 }
 
-/// What a card shows at a glance: normal (calm green), attention (amber: paused, low battery, backlog), alert (red:
-/// disconnected, idle, upload failing or blocked).
+/// What a card shows at a glance: normal (calm green), attention (amber: paused, low battery, stalled sync, high
+/// backlog), alert (red: disconnected, idle, upload failing or blocked).
 enum GlanceSeverity: Int, Comparable {
   case normal, attention, alert
 
   static func < (a: GlanceSeverity, b: GlanceSeverity) -> Bool { a.rawValue < b.rawValue }
 }
 
+/// Alert labels for Dynamic Island compact trailing, ordered by priority in `GlanceModel.islandSpec`.
+enum GlanceAlertKind: String, Equatable {
+  case away, idle, blocked, failing, paused, stalled, backlog
+}
+
+/// Dynamic Island compact trailing payload: an anomaly label, low battery, or calm live metrics.
+enum GlanceCompactTrailing: Equatable {
+  case alert(GlanceAlertKind)
+  case lowBattery(Int)
+  case today(Int)     // todayS > 0
+  case battery(Int)   // todayS == 0, battery available
+  case recording      // todayS == 0, no battery (e.g. phone mic just started)
+}
+
+/// Unified Dynamic Island compact & minimal presentation so leading, trailing, minimal and severity colour never
+/// disagree.
+struct GlanceIslandSpec: Equatable {
+  var severity: GlanceSeverity
+  var leadingSymbol: String
+  var minimalSymbol: String
+  var trailing: GlanceCompactTrailing
+}
+
+/// Status chips shared by Lock Screen and Expanded Dynamic Island using the same thresholds as `GlanceModel`.
+enum GlanceChipKind: Equatable {
+  case uploadBlocked
+  case uploadFailing
+  case battery(Int, low: Bool)
+  case stale
+  case syncStalled(behindS: Int)
+  case recorderSync(behindS: Int, warn: Bool)
+  case phoneQueue(pieces: Int, ageS: Int)
+}
+
+/// Tracks whether an active recorder-to-phone catch-up has made zero forward progress for `GlanceModel.syncStallS`.
+/// Intentionally deferred backlogs (`held != nil`, e.g. bean closed files waiting for recording to stop, or live page
+/// open) are not treated as stalled; they escalate only if they exceed `GlanceModel.backlogBehindS`.
+struct GlanceSyncWatch: Equatable {
+  var startedAt: Date?
+  var peakBehindS: Int = 0
+  var peakLeftKb: Int64 = 0
+  var maxDoneKb: Int64 = 0
+
+  mutating func reset() {
+    startedAt = nil
+    peakBehindS = 0
+    peakLeftKb = 0
+    maxDoneKb = 0
+  }
+
+  /// Returns `true` when recorder sync is stalled: either the device explicitly reported `phase == "stuck"` /
+  /// `stuckS > 0` without active catch-up, or an active catch-up (`connected`, `held == nil`, work remaining) made no
+  /// progress for at least `GlanceModel.syncStallS`.
+  mutating func observe(connected: Bool, phase: String?, held: String?,
+                        behindS: Int, stuckS: Int, leftKb: Int64, doneKb: Int64, now: Date) -> Bool {
+    guard connected else {
+      reset()
+      return false
+    }
+    if phase == "stuck" || (stuckS > 0 && behindS <= stuckS && leftKb == 0) {
+      reset()
+      return true
+    }
+    let hasWork = behindS >= GlanceModel.syncProgressMinS || leftKb > 0
+    guard hasWork else {
+      reset()
+      return false
+    }
+    if held != nil {
+      reset()
+      return false
+    }
+    guard let since = startedAt else {
+      startedAt = now
+      peakBehindS = behindS
+      peakLeftKb = leftKb
+      maxDoneKb = doneKb
+      return false
+    }
+    if doneKb < maxDoneKb { maxDoneKb = doneKb }
+    if behindS > peakBehindS { peakBehindS = behindS }
+    if leftKb > peakLeftKb { peakLeftKb = leftKb }
+    let progressed = (doneKb > maxDoneKb)
+      || (peakLeftKb > 0 && leftKb <= peakLeftKb - GlanceModel.syncProgressStepKb)
+      || (peakBehindS > 0 && behindS <= peakBehindS - GlanceModel.syncProgressStepS)
+    if progressed {
+      startedAt = now
+      peakBehindS = behindS
+      peakLeftKb = leftKb
+      maxDoneKb = doneKb
+      return false
+    }
+    return now.timeIntervalSince(since) >= GlanceModel.syncStallS
+  }
+}
+
 enum GlanceLink {
   static let scheme = "alldayrec"
 
-  /// The place a tap should open: the upload page for a transfer in trouble, the device page for a recorder, else the
-  /// live page.
+  /// The place a tap should open: the device page when BLE sync itself is stalled, the upload page for an upload
+  /// trouble or backlog, the device page for a recorder, else the live page.
   static func target(source: String, uploadIssue: String?) -> String {
-    if uploadIssue != nil { return "upload" }
+    if let issue = uploadIssue {
+      if issue == GlanceIssue.stalled.rawValue && source == "ble" { return "device" }
+      return "upload"
+    }
     return source == "ble" ? "device" : "live"
   }
 
@@ -166,8 +267,12 @@ enum GlanceModel {
   static let pendingMatchS: TimeInterval = 60
 
   static let lowBattery = 20
-  static let backlogBehindS = 60
-  static let pendingBacklogAgeS = 120
+  static let syncProgressMinS = 60          // 1 min: below this, live jitter needs no sync chip
+  static let backlogBehindS = 30 * 60       // 30 min: routine BLE buffering stays calm; >= 30 min warns as backlog
+  static let pendingBacklogAgeS = 10 * 60   // 10 min: phone upload queue waiting >= 10 min warns as backlog
+  static let syncStallS: TimeInterval = 10 * 60  // 10 min: active catch-up with zero progress warns as stalled
+  static let syncProgressStepS = 15
+  static let syncProgressStepKb: Int64 = 20
   static let uploadFailThreshold = 2
   static let staleAfterS: TimeInterval = 30 * 60
   static let heartbeatS: TimeInterval = 5 * 60
@@ -184,16 +289,31 @@ enum GlanceModel {
     return .recording
   }
 
-  /// The upload problem the card must show: a refusal or halt is blocked, repeated failures are failing, and a slow
-  /// queue (a recorder's card or the phone's own queue) is a backlog. One transient failure is not shown yet.
+  /// Audio/sync seconds still on the recorder. A bean reports `owedS` directly (or `stuckS` when it gave up on closed
+  /// files); an LR board reports remaining KB and transfer ETA (when ETA is not measured yet, estimate at ~2.5 KB/s
+  /// ~= 20 kbps Opus so a tiny routine sync never trips the backlog threshold).
+  static func behindSeconds(owedS: Int, stuckS: Int = 0, leftKb: Int64, etaS: Int) -> Int {
+    if owedS > 0 { return owedS }
+    if leftKb > 0 {
+      if etaS > 0 { return etaS }
+      return Int(leftKb * 2 / 5)
+    }
+    if stuckS > 0 { return stuckS }
+    return 0
+  }
+
+  /// The upload or sync problem the card must show: a refusal or halt is blocked, repeated failures are failing, a
+  /// stalled catch-up is stalled, and a genuinely high backlog (recorder >= 30 min or phone queue waiting >= 10 min)
+  /// is backlog. Routine small sync buffers stay calm (nil).
   static func uploadIssue(noteCode: String?, fails: Int, haltedAt: Int64, pending: Int, pendingAgeS: Int,
-                          behindS: Int) -> GlanceIssue? {
+                          behindS: Int, syncStalled: Bool = false) -> GlanceIssue? {
     if haltedAt > 0 { return .blocked }
     switch noteCode {
     case "uploadUnauthorized", "uploadRefused", "endFailed", "archiveFailed", "rejected": return .blocked
     default: break
     }
     if fails >= uploadFailThreshold { return .failing }
+    if syncStalled { return .stalled }
     if behindS >= backlogBehindS || (pending > 0 && pendingAgeS >= pendingBacklogAgeS) { return .backlog }
     if noteCode == "uploadFailed" && fails == 1 { return nil }
     return nil
@@ -210,7 +330,7 @@ enum GlanceModel {
     if behindS >= backlogBehindS { level = max(level, .attention) }
     switch uploadIssue {
     case .blocked, .failing: level = max(level, .alert)
-    case .backlog: level = max(level, .attention)
+    case .stalled, .backlog: level = max(level, .attention)
     case nil: break
     }
     return level
@@ -219,6 +339,96 @@ enum GlanceModel {
   /// Whether the compact presentation needs to shout: any alert or attention state does.
   static func needsAttention(mode: GlanceMode, battery: Int?, uploadIssue: GlanceIssue?, behindS: Int) -> Bool {
     severity(mode: mode, battery: battery, uploadIssue: uploadIssue, behindS: behindS) != .normal
+  }
+
+  static func modeSymbol(mode: GlanceMode, source: String) -> String {
+    switch mode {
+    case .paused: return "pause.fill"
+    case .away: return "antenna.radiowaves.left.and.right.slash"
+    case .idle: return "mic.slash.fill"
+    case .recording: return source == "ble" ? "waveform" : "mic.fill"
+    }
+  }
+
+  static func batterySymbol(_ p: Int) -> String {
+    if p >= 88 { return "battery.100" }
+    if p >= 63 { return "battery.75" }
+    if p >= 38 { return "battery.50" }
+    if p >= 13 { return "battery.25" }
+    return "battery.0"
+  }
+
+  /// Unified compact and minimal Dynamic Island presentation for `s`.
+  static func islandSpec(_ s: GlanceState) -> GlanceIslandSpec {
+    let sev = severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS)
+    switch s.mode {
+    case .away:
+      let sym = modeSymbol(mode: .away, source: s.source)
+      return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: .alert(.away))
+    case .idle:
+      let sym = modeSymbol(mode: .idle, source: s.source)
+      return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: .alert(.idle))
+    case .paused, .recording:
+      break
+    }
+    if let issue = s.uploadIssue, issue == .blocked || issue == .failing {
+      return GlanceIslandSpec(severity: sev, leadingSymbol: "exclamationmark",
+                              minimalSymbol: "exclamationmark.triangle.fill",
+                              trailing: .alert(issue == .blocked ? .blocked : .failing))
+    }
+    if s.mode == .paused {
+      let sym = modeSymbol(mode: .paused, source: s.source)
+      return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: .alert(.paused))
+    }
+    if s.uploadIssue == .stalled {
+      return GlanceIslandSpec(severity: sev, leadingSymbol: "exclamationmark",
+                              minimalSymbol: "exclamationmark.triangle.fill",
+                              trailing: .alert(.stalled))
+    }
+    if s.uploadIssue == .backlog || s.behindS >= backlogBehindS {
+      return GlanceIslandSpec(severity: sev, leadingSymbol: "exclamationmark",
+                              minimalSymbol: "exclamationmark.triangle.fill",
+                              trailing: .alert(.backlog))
+    }
+    if let b = s.battery, b <= lowBattery {
+      let sym = batterySymbol(b)
+      return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: .lowBattery(b))
+    }
+    let sym = modeSymbol(mode: s.mode, source: s.source)
+    let trailing: GlanceCompactTrailing
+    if s.todayS > 0 {
+      trailing = .today(s.todayS)
+    } else if let b = s.battery {
+      trailing = .battery(b)
+    } else {
+      trailing = .recording
+    }
+    return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: trailing)
+  }
+
+  /// Status chips for Lock Screen and Expanded Dynamic Island, sharing thresholds with `uploadIssue` and `severity`.
+  static func chipKinds(_ s: GlanceState, stale: Bool) -> [GlanceChipKind] {
+    var out: [GlanceChipKind] = []
+    if let issue = s.uploadIssue, issue == .blocked || issue == .failing {
+      out.append(issue == .blocked ? .uploadBlocked : .uploadFailing)
+    }
+    if let b = s.battery {
+      out.append(.battery(b, low: b <= lowBattery))
+    }
+    if stale {
+      out.append(.stale)
+    }
+    if s.uploadIssue == .stalled {
+      out.append(.syncStalled(behindS: s.behindS))
+    } else if s.behindS >= syncProgressMinS {
+      out.append(.recorderSync(behindS: s.behindS, warn: s.behindS >= backlogBehindS))
+    }
+    if s.pendingPieces > 0 && s.pendingAgeS >= pendingBacklogAgeS {
+      out.append(.phoneQueue(pieces: s.pendingPieces, ageS: s.pendingAgeS))
+    } else if s.uploadIssue == .backlog && s.behindS < backlogBehindS {
+      out.append(.phoneQueue(pieces: s.pendingPieces, ageS: s.pendingAgeS))
+    }
+    return out
   }
 
   /// Whether one content refresh should go out now: urgency (mark/pause) and a severity change are immediate; regular
