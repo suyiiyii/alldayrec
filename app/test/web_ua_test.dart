@@ -15,12 +15,21 @@ import 'package:webview_flutter_platform_interface/webview_flutter_platform_inte
 class FakeWebViews extends WebViewPlatform {
   final loaded = <String>[];
   final agents = <String>[];
+  int clearCacheCalls = 0;
   @override
   PlatformWebViewController createPlatformWebViewController(PlatformWebViewControllerCreationParams params) => FakeController(this, params);
   @override
   PlatformNavigationDelegate createPlatformNavigationDelegate(PlatformNavigationDelegateCreationParams params) => FakeDelegate(params);
   @override
   PlatformWebViewWidget createPlatformWebViewWidget(PlatformWebViewWidgetCreationParams params) => FakeWidget(params);
+  @override
+  PlatformWebViewCookieManager createPlatformCookieManager(PlatformWebViewCookieManagerCreationParams params) => FakeCookieManager(params);
+}
+
+class FakeCookieManager extends PlatformWebViewCookieManager {
+  FakeCookieManager(super.params) : super.implementation();
+  @override
+  Future<bool> clearCookies() async => true;
 }
 
 class FakeController extends PlatformWebViewController {
@@ -37,7 +46,11 @@ class FakeController extends PlatformWebViewController {
   @override
   Future<void> setJavaScriptMode(JavaScriptMode javaScriptMode) async {}
   @override
-  Future<void> clearCache() async {}
+  Future<void> clearCache() async => views.clearCacheCalls++;
+  @override
+  Future<void> clearLocalStorage() async {}
+  @override
+  Future<void> runJavaScript(String javaScript) async {}
   @override
   Future<void> addJavaScriptChannel(JavaScriptChannelParams javaScriptChannelParams) async {}
   @override
@@ -82,7 +95,8 @@ void main() {
     await tester.pump();
     expect(views.loaded, isEmpty);  // waiting for the user agent
     await tester.pump(const Duration(seconds: 4));
-    expect(views.loaded, ['/', '/live', '/speakers']);
+    expect(views.loaded, ['/']);  // lazy loading: only the visible tab loads on cold start
+    expect(views.clearCacheCalls, 0);  // no unconditional clearCache on startup
     expect(views.agents, isEmpty);  // no AllDayRecApp mark rather than tabs that never load
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 5));
