@@ -234,17 +234,20 @@ class MainActivity : FlutterActivity() {
                     val isBound = (addr == null && name == null) || (addr != null && addr == boundAddr) || (name != null && name == boundName)
                     val activeLink = RecorderService.link
                     val scan = nearby
+                    val canFallback = addr != null && scan != null
                     Thread {
                         var err: String? = null
                         if (isBound && activeLink != null) {
-                            err = activeLink.find(sec)
-                            if (err == "notConnected" && addr != null && scan != null) err = scan.identify(addr, sec)
+                            err = activeLink.find(sec, logNotConnected = !canFallback)
+                            if (err == "notConnected" && addr != null && scan != null) err = scan.identify(addr, sec, name ?: boundName)
                         } else if (addr == null) {
                             err = "notConnected"
+                            Ble.logFind(if (isBound) "bound" else "nearby", name ?: boundName, sec, 0L, err)
                         } else if (scan == null) {
                             err = "findNotFound"
+                            Ble.logFind("nearby", name, sec, 0L, err)
                         } else {
-                            err = scan.identify(addr, sec)
+                            err = scan.identify(addr, sec, name)
                         }
                         runOnUiThread {
                             if (err == null) result.success(null) else result.error(err, null, null)

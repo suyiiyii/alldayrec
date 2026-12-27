@@ -22,6 +22,12 @@ enum Words {
     case .away: return t("录音设备未连接", "Recorder disconnected")
     case .idle: return t("录音设备没在录音", "Recorder not recording")
     case .recording: return t("录音中", "Recording")
+    case .updating:
+      switch s.dfuStage {
+      case .done: return t("固件升级完成", "Firmware updated")
+      case .failed: return t("固件升级失败", "Firmware update failed")
+      default: return t("固件升级中", "Updating firmware")
+      }
     }
   }
 
@@ -33,6 +39,24 @@ enum Words {
     case .idle: base = t("设备已连接", "Recorder connected")
     case .recording: base = s.source == "ble" ? t("设备已连接，音频会同步到手机", "Recorder connected, audio syncs to the phone")
       : t("手机麦克风正在收音", "Using the phone microphone")
+    case .updating:
+      switch s.dfuStage {
+      case .preparing, nil: base = t("准备固件包", "Preparing firmware")
+      case .connecting: base = t("正在连接录音设备", "Connecting to recorder")
+      case .rebooting: base = t("录音设备重启进入升级模式", "Restarting into update mode")
+      case .starting: base = t("进入升级模式，准备传输", "Entering update mode")
+      case .uploading:
+        let clampedPct = s.dfuPct.map { max(0, min(100, $0)) }
+        if let pct = clampedPct, let kbps = s.dfuKbps, kbps > 0 {
+          base = String(format: t("传输中 %d%% · %.1f KB/s", "Transferring %d%% · %.1f KB/s"), pct, kbps)
+        } else if let pct = clampedPct {
+          base = t("传输中 \(pct)%", "Transferring \(pct)%")
+        } else {
+          base = t("正在传输固件", "Transferring firmware")
+        }
+      case .done: base = t("设备已重启，等待恢复连接", "Recorder restarted, reconnecting")
+      case .failed: base = t("请回到 App 查看原因或重试", "Open the app to see details or retry")
+      }
     }
     return stale ? base + " · " + t("状态未更新", "not updated") : base
   }
@@ -77,7 +101,7 @@ enum Words {
   }
 
   static func symbol(_ s: S) -> String {
-    GlanceModel.modeSymbol(mode: s.mode, source: s.source)
+    GlanceModel.modeSymbol(mode: s.mode, source: s.source, dfuStage: s.dfuStage)
   }
 
   static func batterySymbol(_ p: Int) -> String {
@@ -113,6 +137,11 @@ enum Words {
     case .today(let sec): return limited ? todayTiny(sec) : todayShort(sec)
     case .battery(let p): return "\(p)%"
     case .recording: return t("录音", "Rec")
+    case .updating(let pct):
+      if let pct { return "\(pct)%" }
+      return limited ? t("升", "OTA") : t("升级", "OTA")
+    case .updateDone: return t("完成", "Done")
+    case .updateFailed: return t("失败", "Failed")
     }
   }
 
@@ -208,7 +237,7 @@ struct GlancePalette {
 @available(iOS 17.0, *)
 private func severity(_ s: RecordingAttributes.ContentState) -> GlanceSeverity {
   GlanceModel.severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
-                       behindDeferred: s.behindDeferred)
+                       behindDeferred: s.behindDeferred, dfuStage: s.dfuStage)
 }
 
 @available(iOS 17.0, *)
@@ -342,7 +371,17 @@ struct LockScreenView: View {
       HStack(spacing: 6) {
         SourcePill(s: s, palette: p)
         Spacer(minLength: 4)
-        if s.mode == .paused, let u = s.pausedUntil, u > Date() {
+        if s.mode == .updating {
+          if let pct = s.dfuPct.map({ max(0, min(100, $0)) }) {
+            Text("\(pct)%").monospacedDigit()
+              .font(.system(.caption, design: .rounded, weight: .bold))
+              .foregroundStyle(tone).lineLimit(1)
+          } else if s.dfuStage != .failed {
+            Text("OTA")
+              .font(.system(.caption2, design: .rounded, weight: .semibold))
+              .foregroundStyle(tone).lineLimit(1)
+          }
+        } else if s.mode == .paused, let u = s.pausedUntil, u > Date() {
           HStack(spacing: 3) {
             Image(systemName: "timer").font(.system(.caption2, design: .rounded, weight: .semibold))
             Text(timerInterval: Date()...u, countsDown: true).monospacedDigit()
@@ -366,9 +405,16 @@ struct LockScreenView: View {
         }
         Spacer(minLength: 0)
       }
+      if s.mode == .updating, let frac = GlanceModel.dfuProgressFraction(stage: s.dfuStage, pct: s.dfuPct) {
+        ProgressView(value: frac, total: 1.0)
+          .progressViewStyle(.linear)
+          .tint(tone)
+      }
       if !chips.isEmpty { GlanceChipRow(chips: chips, palette: p) }
       if let c = s.talk { TalkView(c: c, palette: p) }
-      ActionButtons(s: s, palette: p)
+      if s.mode != .updating {
+        ActionButtons(s: s, palette: p)
+      }
     }
     .padding(.horizontal, 12).padding(.vertical, 8)
     .frame(maxWidth: .infinity, maxHeight: 160, alignment: .leading)
@@ -447,7 +493,7 @@ private struct CompactTrailingContent: View {
     let tone = p.severityColor(spec.severity)
     let emphasized: Bool = {
       switch spec.trailing {
-      case .alert, .lowBattery: return true
+      case .alert, .lowBattery, .updating, .updateDone, .updateFailed: return true
       case .today, .battery, .recording: return false
       }
     }()
@@ -507,7 +553,15 @@ struct ExpandedTrailing: View {
     let p = GlancePalette(scheme: .dark)
     let tone = p.severityColor(severity(s))
     Group {
-      if s.mode == .paused, let u = s.pausedUntil, u > Date() {
+      if s.mode == .updating {
+        if let pct = s.dfuPct.map({ max(0, min(100, $0)) }) {
+          Text("\(pct)%").monospacedDigit().font(.system(.subheadline, design: .rounded, weight: .semibold))
+        } else if s.dfuStage == .failed {
+          Text(Words.t("失败", "Failed")).font(.system(.subheadline, design: .rounded, weight: .semibold))
+        } else {
+          Text("OTA").font(.system(.caption, design: .rounded, weight: .semibold))
+        }
+      } else if s.mode == .paused, let u = s.pausedUntil, u > Date() {
         Text(timerInterval: Date()...u, countsDown: true).monospacedDigit().font(.system(.subheadline, design: .rounded, weight: .semibold))
       } else if s.todayS > 0 {
         Text(Words.todayShort(s.todayS)).monospacedDigit().font(.system(.subheadline, design: .rounded, weight: .semibold))
@@ -525,11 +579,26 @@ struct ExpandedBottom: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)
+    let tone = p.severityColor(severity(s))
     let chips = Words.chips(s, stale: stale)
     VStack(alignment: .leading, spacing: 6) {
-      if !chips.isEmpty { GlanceChipRow(chips: chips, palette: p) }
-      if let c = s.talk { TalkView(c: c, palette: p) }
-      ActionButtons(s: s, palette: p)
+      if s.mode == .updating {
+        Text(Words.subtitle(s, stale: stale))
+          .font(.system(.caption2, design: .rounded, weight: .medium))
+          .foregroundStyle(.white.opacity(0.84))
+          .lineLimit(1)
+          .minimumScaleFactor(0.75)
+        if let frac = GlanceModel.dfuProgressFraction(stage: s.dfuStage, pct: s.dfuPct) {
+          ProgressView(value: frac, total: 1.0)
+            .progressViewStyle(.linear)
+            .tint(tone)
+        }
+        if !chips.isEmpty { GlanceChipRow(chips: chips, palette: p) }
+      } else {
+        if !chips.isEmpty { GlanceChipRow(chips: chips, palette: p) }
+        if let c = s.talk { TalkView(c: c, palette: p) }
+        ActionButtons(s: s, palette: p)
+      }
     }
   }
 }

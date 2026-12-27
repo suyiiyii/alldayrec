@@ -800,4 +800,112 @@ do {
   check((prefs.dictionary(forKey: "glanceDeleted")?[dayKey] as? NSNumber)?.doubleValue, 2.0, "deleted seconds persisted")
 }
 
+// MARK: OTA / DFU updating mode, throttling, idle preservation, decision table and Codable compatibility
+
+do {
+  let tDfu: Int64 = 1_800_000_000_000
+  let holdMs = Int64(GlanceModel.dfuResultHoldS * 1000)
+
+  // 1. dfuStage mapping across active phases and terminal result hold
+  check(GlanceModel.dfuStage(busy: true, code: "dfuPreparing", endedAtMs: nil, connected: false, nowMs: tDfu), .preparing, "busy preparing")
+  check(GlanceModel.dfuStage(busy: true, code: "connecting", endedAtMs: nil, connected: false, nowMs: tDfu), .connecting, "busy connecting")
+  check(GlanceModel.dfuStage(busy: true, code: "dfuRebooting", endedAtMs: nil, connected: false, nowMs: tDfu), .rebooting, "busy rebooting")
+  check(GlanceModel.dfuStage(busy: true, code: "dfuStarting", endedAtMs: nil, connected: false, nowMs: tDfu), .starting, "busy starting")
+  check(GlanceModel.dfuStage(busy: true, code: "dfuProgress", endedAtMs: nil, connected: false, nowMs: tDfu), .uploading, "busy uploading")
+  check(GlanceModel.dfuStage(busy: true, code: nil, endedAtMs: nil, connected: false, nowMs: tDfu), .preparing, "busy nil code defaults to preparing")
+
+  check(GlanceModel.dfuStage(busy: false, code: "dfuDone", endedAtMs: tDfu, connected: false, nowMs: tDfu + holdMs - 1), .done, "dfuDone held while reconnecting")
+  check(GlanceModel.dfuStage(busy: false, code: "dfuDone", endedAtMs: tDfu, connected: true, nowMs: tDfu + 1000), nil, "dfuDone clears immediately once reconnected")
+  check(GlanceModel.dfuStage(busy: false, code: "dfuDone", endedAtMs: tDfu, connected: false, nowMs: tDfu + holdMs), nil, "dfuDone expires after hold window")
+
+  check(GlanceModel.dfuStage(busy: false, code: "dfuFailed", endedAtMs: tDfu, connected: false, nowMs: tDfu + holdMs - 1), .failed, "dfuFailed held while disconnected")
+  check(GlanceModel.dfuStage(busy: false, code: "dfuFailed", endedAtMs: tDfu, connected: true, nowMs: tDfu + 2000), .failed, "dfuFailed stays briefly visible even if link returns")
+  check(GlanceModel.dfuStage(busy: false, code: "dfuFailed", endedAtMs: tDfu, connected: false, nowMs: tDfu + holdMs), nil, "dfuFailed expires after hold window")
+  check(GlanceModel.dfuStage(busy: false, code: "dfuAborted", endedAtMs: tDfu, connected: false, nowMs: tDfu + 1000), .failed, "dfuAborted maps to failed")
+  check(GlanceModel.dfuStage(busy: false, code: "dfuDone", endedAtMs: nil, connected: false, nowMs: tDfu), nil, "nil endedAt shows nothing")
+  check(GlanceModel.dfuStage(busy: false, code: "dfuDone", endedAtMs: tDfu + 5000, connected: false, nowMs: tDfu), nil, "backward clock jump does not stick")
+
+  // 2. mode & GlanceIdleWatch: updating wins over stopped/disconnected/idle and is never auto-dismissed
+  check(GlanceModel.mode(running: false, source: "ble", connected: false, hwRecording: false, pausedUntil: tDfu + 10_000, now: tDfu, dfuStage: .uploading),
+        .updating, "updating wins even while recording link is stopped")
+  var idleW = GlanceIdleWatch()
+  let d0 = Date(timeIntervalSince1970: 1_800_000_000)
+  check(idleW.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: d0), true, "idle starts")
+  check(idleW.shouldShow(mode: .updating, uploadIssue: nil, hasActivity: true, now: d0.addingTimeInterval(30)), true, "updating stays shown")
+  check(idleW.idleSince, nil, "updating resets idle timer")
+  check(idleW.shouldShow(mode: .updating, uploadIssue: nil, hasActivity: false, now: d0.addingTimeInterval(300)), true, "updating allowed to start fresh")
+
+  // 3. Decision table (islandSpec, severity, chipKinds, progress fraction, deep link)
+  let connecting = GlanceState(mode: .updating, source: "ble", deviceName: "LR-R2C-8C83", dfuStage: .connecting)
+  check(GlanceModel.islandSpec(connecting),
+        GlanceIslandSpec(severity: .attention, leadingSymbol: "arrow.down.circle.fill",
+                         minimalSymbol: "arrow.down.circle.fill", trailing: .updating(nil)),
+        "pre-upload OTA shows amber icon and OTA label")
+  check(GlanceModel.dfuProgressFraction(stage: connecting.dfuStage, pct: connecting.dfuPct), 0.0, "pre-upload progress fraction is 0")
+  check(GlanceModel.chipKinds(connecting, stale: false), [], "updating hides recording/sync chips")
+  check(GlanceModel.chipKinds(connecting, stale: true), [.stale], "updating still shows stale chip if stale")
+  check(GlanceLink.url(source: connecting.source, uploadIssue: connecting.uploadIssue?.rawValue)?.absoluteString,
+        "alldayrec://device", "updating tap opens device page")
+
+  let uploading = GlanceState(mode: .updating, source: "ble", deviceName: "LR-R2C-8C83",
+                              battery: 10, uploadIssue: .failing, dfuStage: .uploading, dfuPct: 42, dfuKbps: 2.3)
+  check(GlanceModel.islandSpec(uploading),
+        GlanceIslandSpec(severity: .attention, leadingSymbol: "arrow.down.circle.fill",
+                         minimalSymbol: "arrow.down.circle.fill", trailing: .updating(42)),
+        "uploading shows amber icon and percentage even if unrelated uploadIssue/lowBattery exists")
+  check(GlanceModel.dfuProgressFraction(stage: uploading.dfuStage, pct: uploading.dfuPct), 0.42, "uploading fraction 0.42")
+
+  let clamped = GlanceState(mode: .updating, source: "ble", dfuStage: .uploading, dfuPct: 140)
+  check(GlanceModel.islandSpec(clamped).trailing, .updating(100), "uploading pct clamped to 100")
+  check(GlanceModel.dfuProgressFraction(stage: .uploading, pct: -5), 0.0, "negative pct clamped to 0")
+
+  let doneSt = GlanceState(mode: .updating, source: "ble", dfuStage: .done, dfuPct: 100)
+  check(GlanceModel.islandSpec(doneSt),
+        GlanceIslandSpec(severity: .normal, leadingSymbol: "checkmark.circle.fill",
+                         minimalSymbol: "checkmark.circle.fill", trailing: .updateDone),
+        "done shows calm green check and Done")
+  check(GlanceModel.dfuProgressFraction(stage: doneSt.dfuStage, pct: doneSt.dfuPct), 1.0, "done progress fraction is 1.0")
+
+  let failSt = GlanceState(mode: .updating, source: "ble", dfuStage: .failed)
+  check(GlanceModel.islandSpec(failSt),
+        GlanceIslandSpec(severity: .alert, leadingSymbol: "exclamationmark.triangle.fill",
+                         minimalSymbol: "exclamationmark.triangle.fill", trailing: .updateFailed),
+        "failed shows red triangle and Failed")
+  check(GlanceModel.dfuProgressFraction(stage: failSt.dfuStage, pct: failSt.dfuPct), nil, "failed hides progress bar")
+
+  // 4. Progress refresh throttling
+  check(GlanceModel.shouldPushDfuProgress(pct: 1, lastPct: nil, now: d0, lastPush: .distantPast), true, "first sample pushes")
+  check(GlanceModel.shouldPushDfuProgress(pct: 1, lastPct: 1, now: d0.addingTimeInterval(5), lastPush: d0), false, "same pct skipped")
+  check(GlanceModel.shouldPushDfuProgress(pct: 10, lastPct: 1, now: d0.addingTimeInterval(1.5), lastPush: d0), false, "under 2 s gap throttled")
+  check(GlanceModel.shouldPushDfuProgress(pct: 5, lastPct: 1, now: d0.addingTimeInterval(3), lastPush: d0), false, "under 5% step and under 10 s throttled")
+  check(GlanceModel.shouldPushDfuProgress(pct: 6, lastPct: 1, now: d0.addingTimeInterval(2), lastPush: d0), true, ">= 5% after >= 2 s pushes")
+  check(GlanceModel.shouldPushDfuProgress(pct: 2, lastPct: 1, now: d0.addingTimeInterval(10), lastPush: d0), true, "slow link pushes after 10 s")
+  check(GlanceModel.shouldPushDfuProgress(pct: 100, lastPct: 98, now: d0.addingTimeInterval(0.5), lastPush: d0), true, "100% pushes immediately")
+
+  // 5. neutralForPending strips all DFU fields
+  let neutralDfu = uploading.neutralForPending
+  check(neutralDfu.mode, .recording, "neutralForPending resets updating mode")
+  check(neutralDfu.dfuStage, nil, "neutralForPending clears dfuStage")
+  check(neutralDfu.dfuPct, nil, "neutralForPending clears dfuPct")
+  check(neutralDfu.dfuKbps, nil, "neutralForPending clears dfuKbps")
+
+  // 6. Codable backward and forward compatibility
+  let legacy = try! JSONDecoder().decode(GlanceState.self, from: Data(#"{"mode":"recording","source":"ble","behindS":120}"#.utf8))
+  check(legacy.mode, .recording, "legacy mode decodes")
+  check(legacy.dfuStage, nil, "legacy payload has nil dfuStage")
+  check(legacy.dfuPct, nil, "legacy payload has nil dfuPct")
+  check(legacy.dfuKbps, nil, "legacy payload has nil dfuKbps")
+
+  let futureStage = try! JSONDecoder().decode(GlanceState.self, from: Data(#"{"mode":"updating","source":"ble","dfuStage":"verifying","dfuPct":55}"#.utf8))
+  check(futureStage.mode, .updating, "updating mode decodes")
+  check(futureStage.dfuStage, nil, "unknown future dfuStage decodes safely as nil")
+  check(futureStage.dfuPct, 55, "known dfuPct preserved alongside unknown dfuStage")
+
+  let unknownMode = try! JSONDecoder().decode(GlanceState.self, from: Data(#"{"mode":"futureMode","source":"ble"}"#.utf8))
+  check(unknownMode.mode, .recording, "unknown mode still falls back to recording")
+
+  let roundTrip = try! JSONDecoder().decode(GlanceState.self, from: try! JSONEncoder().encode(uploading))
+  check(roundTrip, uploading, "updating GlanceState round-trips")
+}
+
 print("livecheck ok")

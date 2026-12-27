@@ -113,13 +113,15 @@ enum Recorder {
         let boundName = defaults.string(forKey: "bleName")
         let boundId = defaults.string(forKey: "bleId")
         let isBound = (addr == nil && name == nil) || (addr != nil && addr == boundId) || (name != nil && name == boundName)
+        let scan = nearby
         if isBound, let l = link {
+          let canFallback = addr != nil && scan != nil
           Thread.detachNewThread {
-            let err = l.find(sec)
+            let err = l.find(sec, logNotConnected: !canFallback)
             if err == nil {
               DispatchQueue.main.async { result(nil) }
-            } else if err == "notConnected", let addr, let n = self.nearby {
-              n.identify(addr, seconds: sec) { e in
+            } else if err == "notConnected", let addr, let n = scan {
+              n.identify(addr, seconds: sec, name: name ?? boundName) { e in
                 result(e == nil ? nil : FlutterError(code: e!, message: nil, details: nil))
               }
             } else {
@@ -128,9 +130,15 @@ enum Recorder {
           }
           return
         }
-        guard let addr else { return result(FlutterError(code: "notConnected", message: nil, details: nil)) }
-        guard let n = nearby else { return result(FlutterError(code: "findNotFound", message: nil, details: nil)) }
-        n.identify(addr, seconds: sec) { err in
+        guard let addr else {
+          Ble.logFind(path: isBound ? "bound" : "nearby", target: name ?? boundName, seconds: sec, ms: 0, error: "notConnected")
+          return result(FlutterError(code: "notConnected", message: nil, details: nil))
+        }
+        guard let n = scan else {
+          Ble.logFind(path: "nearby", target: name, seconds: sec, ms: 0, error: "findNotFound")
+          return result(FlutterError(code: "findNotFound", message: nil, details: nil))
+        }
+        n.identify(addr, seconds: sec, name: name) { err in
           result(err == nil ? nil : FlutterError(code: err!, message: nil, details: nil))
         }
       case "bind":  // the recorder the person chose (address: its identifier): the link pairs with it next
@@ -1105,13 +1113,27 @@ enum Glance {
 
   private static func severity(of s: RecordingAttributes.ContentState) -> GlanceSeverity {
     GlanceModel.severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
-                         behindDeferred: s.behindDeferred)
+                         behindDeferred: s.behindDeferred, dfuStage: s.dfuStage)
   }
 
   /// What it shows for a status() (Recorder.status), or nil: nothing recording. `glance`: the conversation and the
   /// recorder's Bluetooth name too (off: a generic name).
   static func state(_ s: [String: Any], talk: [String: Any]?, talkAt: Int64, glance: Bool, markedAt: Int64,
-                    todayS: Int, now: Int64, syncStalled: Bool = false) -> RecordingAttributes.ContentState? {
+                    todayS: Int, now: Int64, syncStalled: Bool = false, dfuStage: GlanceDfuStage? = nil) -> RecordingAttributes.ContentState? {
+    if let dfuStage {
+      let dfu = s["dfu"] as? [String: Any]
+      let name = glance ? ((s["tag"] as? String) ?? Recorder.defaults.string(forKey: "bleName").map(Ble.tag)) : nil
+      let pct: Int?
+      switch dfuStage {
+      case .uploading: pct = (dfu?["pct"] as? NSNumber).map { max(0, min(100, $0.intValue)) }
+      case .done: pct = 100
+      default: pct = nil
+      }
+      let kbps: Double? = dfuStage == .uploading ? (dfu?["kbps"] as? NSNumber)?.doubleValue : nil
+      return RecordingAttributes.ContentState(
+        mode: .updating, source: "ble", deviceName: name, pausable: false,
+        dfuStage: dfuStage, dfuPct: pct, dfuKbps: kbps)
+    }
     let source = s["source"] as? String ?? "mic"
     let ble = source == "ble", connected = s["connected"] as? Bool == true
     let hw = s["hw"] as? [String: Any] ?? [:]
@@ -1238,12 +1260,19 @@ enum Glance {
 
   private static func currentState(nowMs: Int64) -> RecordingAttributes.ContentState? {
     let raw = Recorder.status()
-    let source = raw["source"] as? String ?? "mic"
     let connected = raw["connected"] as? Bool == true
+    let dfu = raw["dfu"] as? [String: Any]
+    if let dfuStage = GlanceModel.dfuStage(busy: raw["dfuBusy"] as? Bool == true, code: dfu?["code"] as? String,
+                                           endedAtMs: Dfu.endedAt, connected: connected, nowMs: nowMs) {
+      syncWatch.reset()
+      return state(raw, talk: nil, talkAt: 0, glance: Recorder.defaults.bool(forKey: "glance"),
+                   markedAt: 0, todayS: 0, now: nowMs, syncStalled: false, dfuStage: dfuStage)
+    }
+    let source = raw["source"] as? String ?? "mic"
     let hw = raw["hw"] as? [String: Any] ?? [:]
     let pausedUntil = raw["pausedUntil"] as? Int64 ?? 0
-    guard let mode = GlanceModel.mode(running: raw["running"] as? Bool == true, source: source, connected: connected,
-                                      hwRecording: hw["recording"] as? Bool, pausedUntil: pausedUntil, now: nowMs) else {
+    guard GlanceModel.mode(running: raw["running"] as? Bool == true, source: source, connected: connected,
+                           hwRecording: hw["recording"] as? Bool, pausedUntil: pausedUntil, now: nowMs) != nil else {
       syncWatch.reset()
       return nil
     }
@@ -1317,7 +1346,8 @@ enum Glance {
       guard item.1 == .pending else { return false }
       let c = item.0.content.state
       return c.talk != nil || c.markedAt != nil || c.battery != nil || c.deviceName != nil || c.uploadIssue != nil ||
-        c.behindS > 0 || c.pendingPieces > 0 || c.todayS > 0 || c.mode != .recording || c.pausedUntil != nil
+        c.behindS > 0 || c.pendingPieces > 0 || c.todayS > 0 || c.mode != .recording || c.pausedUntil != nil ||
+        c.dfuStage != nil || c.dfuPct != nil || c.dfuKbps != nil
     }
     let reset = pendingReset || dirtyPending
     pendingReset = false

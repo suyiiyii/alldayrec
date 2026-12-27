@@ -4,7 +4,12 @@
 import Foundation
 
 enum GlanceMode: String, Codable {
-  case recording, paused, away, idle
+  case recording, paused, away, idle, updating
+}
+
+/// OTA / DFU phase shown while `GlanceMode.updating` is active.
+enum GlanceDfuStage: String, Codable, Hashable {
+  case preparing, connecting, rebooting, starting, uploading, done, failed
 }
 
 /// The device's conversation from the latest upload's answer (the server's `talk`): going on, or closed a while ago.
@@ -33,11 +38,14 @@ struct GlanceState: Codable, Hashable {
   var talk: GlanceTalk?  // only with 设置 › 锁屏显示对话内容 on
   var todayS: Int  // today's recorded seconds, whole minutes (0 under a minute)
   var behindDeferred: Bool  // the recorder holds `behindS` on purpose (until recording stops, or a parked retry): never a warning
+  var dfuStage: GlanceDfuStage?  // OTA/DFU phase while mode == .updating
+  var dfuPct: Int?               // 0...100 while uploading (or 100 on done)
+  var dfuKbps: Double?           // average transfer rate in KB/s while uploading
 
   init(mode: GlanceMode, source: String = "mic", deviceName: String? = nil, pausedUntil: Date? = nil, battery: Int? = nil,
        behindS: Int = 0, pendingPieces: Int = 0, pendingAgeS: Int = 0, uploadIssue: GlanceIssue? = nil,
        pausable: Bool = false, markedAt: Date? = nil, talk: GlanceTalk? = nil, todayS: Int = 0,
-       behindDeferred: Bool = false) {
+       behindDeferred: Bool = false, dfuStage: GlanceDfuStage? = nil, dfuPct: Int? = nil, dfuKbps: Double? = nil) {
     self.mode = mode
     self.source = source
     self.deviceName = deviceName
@@ -52,11 +60,14 @@ struct GlanceState: Codable, Hashable {
     self.talk = talk
     self.todayS = todayS
     self.behindDeferred = behindDeferred
+    self.dfuStage = dfuStage
+    self.dfuPct = dfuPct
+    self.dfuKbps = dfuKbps
   }
 
   enum CodingKeys: String, CodingKey {
     case mode, source, deviceName, pausedUntil, battery, behindS, pendingPieces, pendingAgeS, uploadIssue, pausable,
-         markedAt, talk, todayS, behindDeferred
+         markedAt, talk, todayS, behindDeferred, dfuStage, dfuPct, dfuKbps
   }
 
   /// Missing keys default to the calm recording state, so an activity from the first version still decodes after an
@@ -78,6 +89,9 @@ struct GlanceState: Codable, Hashable {
     talk = try c.decodeIfPresent(GlanceTalk.self, forKey: .talk)
     todayS = try c.decodeIfPresent(Int.self, forKey: .todayS) ?? 0
     behindDeferred = try c.decodeIfPresent(Bool.self, forKey: .behindDeferred) ?? false
+    dfuStage = try c.decodeIfPresent(String.self, forKey: .dfuStage).flatMap(GlanceDfuStage.init(rawValue:))
+    dfuPct = try c.decodeIfPresent(Int.self, forKey: .dfuPct)
+    dfuKbps = try c.decodeIfPresent(Double.self, forKey: .dfuKbps)
   }
 
   /// What a scheduled `.pending` activity may carry: no conversation, mark, battery, device name or queue state,
@@ -97,6 +111,9 @@ struct GlanceState: Codable, Hashable {
     n.talk = nil
     n.todayS = 0
     n.behindDeferred = false
+    n.dfuStage = nil
+    n.dfuPct = nil
+    n.dfuKbps = nil
     return n
   }
 }
@@ -130,13 +147,16 @@ enum GlanceAlertKind: String, Equatable {
   case away, idle, blocked, failing, paused, stalled, backlog
 }
 
-/// Dynamic Island compact trailing payload: an anomaly label, low battery, or calm live metrics.
+/// Dynamic Island compact trailing payload: an anomaly label, low battery, OTA status, or calm live metrics.
 enum GlanceCompactTrailing: Equatable {
   case alert(GlanceAlertKind)
   case lowBattery(Int)
   case today(Int)     // todayS > 0
   case battery(Int)   // todayS == 0, battery available
   case recording      // todayS == 0, no battery (e.g. phone mic just started)
+  case updating(Int?) // OTA in progress: percentage while uploading, nil before upload starts
+  case updateDone     // OTA succeeded (brief hold until reconnect or dfuResultHoldS)
+  case updateFailed   // OTA failed (brief hold for dfuResultHoldS)
 }
 
 /// Unified Dynamic Island compact & minimal presentation so leading, trailing, minimal and severity colour never
@@ -323,8 +343,58 @@ enum GlanceModel {
   static let heartbeatS: TimeInterval = 5 * 60
   static let minUpdateGapS: TimeInterval = 10
   static let maxBackgroundChainS: TimeInterval = 16 * 3600  // one foreground schedule covers at most two 8-hour cards
+  static let dfuResultHoldS: TimeInterval = 15              // brief terminal state after dfuDone/dfuFailed
+  static let dfuProgressMinStep = 5                         // minimum % step for throttled OTA refreshes
+  static let dfuProgressMinGapS: TimeInterval = 2
 
-  static func mode(running: Bool, source: String, connected: Bool, hwRecording: Bool?, pausedUntil: Int64, now: Int64) -> GlanceMode? {
+  /// Active DFU stage to show in the Live Activity, or nil when no update is running or holding its terminal state.
+  static func dfuStage(busy: Bool, code: String?, endedAtMs: Int64?, connected: Bool, nowMs: Int64) -> GlanceDfuStage? {
+    if busy {
+      switch code {
+      case "connecting": return .connecting
+      case "dfuRebooting": return .rebooting
+      case "dfuStarting": return .starting
+      case "dfuProgress": return .uploading
+      case "dfuDone": return .done
+      case "dfuFailed", "dfuAborted": return .failed
+      default: return .preparing
+      }
+    }
+    guard let code, let endedAtMs else { return nil }
+    let elapsedMs = nowMs - endedAtMs
+    guard elapsedMs >= 0 && Double(elapsedMs) < dfuResultHoldS * 1000 else { return nil }
+    switch code {
+    case "dfuDone": return connected ? nil : .done
+    case "dfuFailed", "dfuAborted": return .failed
+    default: return nil
+    }
+  }
+
+  /// Whether a DFU percentage update should trigger an urgent Live Activity refresh.
+  static func shouldPushDfuProgress(pct: Int, lastPct: Int?, now: Date, lastPush: Date) -> Bool {
+    let p = max(0, min(100, pct))
+    guard let rawPrev = lastPct else { return true }
+    let prev = max(0, min(100, rawPrev))
+    if p == prev { return false }
+    if p >= 100 { return true }
+    let elapsed = now.timeIntervalSince(lastPush)
+    guard elapsed >= dfuProgressMinGapS else { return false }
+    return abs(p - prev) >= dfuProgressMinStep || elapsed >= minUpdateGapS
+  }
+
+  /// Linear progress fraction (0...1) for Lock Screen / Expanded Dynamic Island during `.updating`; nil on `.failed`.
+  static func dfuProgressFraction(stage: GlanceDfuStage?, pct: Int?) -> Double? {
+    switch stage {
+    case .preparing, .connecting, .rebooting, .starting, nil: return 0.0
+    case .uploading: return Double(max(0, min(100, pct ?? 0))) / 100.0
+    case .done: return 1.0
+    case .failed: return nil
+    }
+  }
+
+  static func mode(running: Bool, source: String, connected: Bool, hwRecording: Bool?, pausedUntil: Int64, now: Int64,
+                   dfuStage: GlanceDfuStage? = nil) -> GlanceMode? {
+    if dfuStage != nil { return .updating }
     guard running else { return nil }
     let ble = source == "ble"
     if !ble { return .recording }
@@ -368,12 +438,19 @@ enum GlanceModel {
   static func warnsBehind(_ behindS: Int, deferred: Bool) -> Bool { !deferred && behindS >= backlogBehindS }
 
   static func severity(mode: GlanceMode, battery: Int?, uploadIssue: GlanceIssue?, behindS: Int,
-                       behindDeferred: Bool = false) -> GlanceSeverity {
+                       behindDeferred: Bool = false, dfuStage: GlanceDfuStage? = nil) -> GlanceSeverity {
+    if mode == .updating {
+      switch dfuStage {
+      case .done: return .normal
+      case .failed: return .alert
+      default: return .attention
+      }
+    }
     var level = GlanceSeverity.normal
     switch mode {
     case .away, .idle: level = .alert
     case .paused: level = max(level, .attention)
-    case .recording: break
+    case .recording, .updating: break
     }
     if let battery, battery <= lowBattery { level = max(level, .attention) }
     if warnsBehind(behindS, deferred: behindDeferred) { level = max(level, .attention) }
@@ -387,17 +464,23 @@ enum GlanceModel {
 
   /// Whether the compact presentation needs to shout: any alert or attention state does.
   static func needsAttention(mode: GlanceMode, battery: Int?, uploadIssue: GlanceIssue?, behindS: Int,
-                             behindDeferred: Bool = false) -> Bool {
+                             behindDeferred: Bool = false, dfuStage: GlanceDfuStage? = nil) -> Bool {
     severity(mode: mode, battery: battery, uploadIssue: uploadIssue, behindS: behindS,
-             behindDeferred: behindDeferred) != .normal
+             behindDeferred: behindDeferred, dfuStage: dfuStage) != .normal
   }
 
-  static func modeSymbol(mode: GlanceMode, source: String) -> String {
+  static func modeSymbol(mode: GlanceMode, source: String, dfuStage: GlanceDfuStage? = nil) -> String {
     switch mode {
     case .paused: return "pause.fill"
     case .away: return "antenna.radiowaves.left.and.right.slash"
     case .idle: return "mic.slash.fill"
     case .recording: return source == "ble" ? "waveform" : "mic.fill"
+    case .updating:
+      switch dfuStage {
+      case .done: return "checkmark.circle.fill"
+      case .failed: return "exclamationmark.triangle.fill"
+      default: return "arrow.down.circle.fill"
+      }
     }
   }
 
@@ -412,7 +495,18 @@ enum GlanceModel {
   /// Unified compact and minimal Dynamic Island presentation for `s`.
   static func islandSpec(_ s: GlanceState) -> GlanceIslandSpec {
     let sev = severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
-                       behindDeferred: s.behindDeferred)
+                       behindDeferred: s.behindDeferred, dfuStage: s.dfuStage)
+    if s.mode == .updating {
+      let sym = modeSymbol(mode: .updating, source: s.source, dfuStage: s.dfuStage)
+      let trailing: GlanceCompactTrailing
+      switch s.dfuStage {
+      case .done: trailing = .updateDone
+      case .failed: trailing = .updateFailed
+      case .uploading: trailing = .updating(s.dfuPct.map { max(0, min(100, $0)) })
+      default: trailing = .updating(nil)
+      }
+      return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: trailing)
+    }
     if s.mode == .away {
       let sym = modeSymbol(mode: .away, source: s.source)
       return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: .alert(.away))
@@ -458,6 +552,9 @@ enum GlanceModel {
 
   /// Status chips for Lock Screen and Expanded Dynamic Island, sharing thresholds with `uploadIssue` and `severity`.
   static func chipKinds(_ s: GlanceState, stale: Bool) -> [GlanceChipKind] {
+    if s.mode == .updating {
+      return stale ? [.stale] : []
+    }
     var out: [GlanceChipKind] = []
     if let issue = s.uploadIssue, issue == .blocked || issue == .failing {
       out.append(issue == .blocked ? .uploadBlocked : .uploadFailing)
