@@ -34,9 +34,11 @@
 
 #include "config.h"
 #include "led.h"
+#include "link_param.h"
 #include "lr_find.h"
 #include "lr_log.h"
 #include "lr_power.h"
+#include "transport.h"
 #include "wdog_facade.h"
 #ifdef CONFIG_LR_SWITCH_KEY
 #include "buzzer.h"
@@ -113,10 +115,10 @@ bool lr_switch_read(void)
 // KEY_OFF: this restart is a long press's stop; KEY_PARKED: the park's (off() under CONFIG_LR_SWITCH_KEY_OFF_MV), a
 // press or USB; KEY_UNPAIR: 10 s unpair triggered while stopped on USB (cleared right after bt_enable()).
 static __noinit uint32_t key_off;
-static __noinit uint32_t key_unpair;
 static struct lr_key key;
 
 #ifdef CONFIG_LR_CHARGE_LED_CUE
+static __noinit uint32_t key_unpair;
 static bool key_long_armed;
 static bool key_ultra_fired;
 static bool key_find_muted;
@@ -267,6 +269,7 @@ static void poll(struct k_work *w)
                 key_off = KEY_OFF;
                 restart(false, LR_SWITCH_RESTART);
             } else if (was_short) {
+                lr_adv_boost(LR_ADV_WAKE_BOOST_MS);
                 cue_status();
             }
         } else {
@@ -304,6 +307,7 @@ static void poll(struct k_work *w)
         if (lr_find_active()) {
             lr_find_stop();
         } else {
+            lr_adv_boost(LR_ADV_WAKE_BOOST_MS);
             hint(1);
         }
     }

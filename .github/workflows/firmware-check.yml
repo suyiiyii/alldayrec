@@ -32,6 +32,7 @@ jobs:
           cc -Wall -Wextra -Werror -O1 -o $d/link_param_check test/link_param_check.c && $d/link_param_check  # BLE long-interval state machine + iOS rules + fallback (src/link_param.h)
           mkdir -p $d/zephyr/storage $d/hal && touch $d/zephyr/fs/fcb.h $d/zephyr/storage/flash_map.h $d/hal/nrf_power.h $d/mpsl_temp.h
           cc -w -I$d -o $d/log_check test/log_check.c && $d/log_check  # a second's DROPPED gaps are one record (src/lr_log.c)
+          cc -w -DCONFIG_LR_POWER_TRACE_BATCH=1 -I$d -o $d/log_check_batch test/log_check.c && $d/log_check_batch  # batched healthy POWER traces
           mkdir -p $d/zephyr/usb $d/hal && touch $d/zephyr/drivers/uart.h $d/zephyr/usb/usbd.h $d/zephyr/sys/iterable_sections.h $d/hal/nrf_power.h
           cc -w -I$d -o $d/usb_check test/usb_check.c && $d/usb_check  # CDC 1200 bps touch and VBUS charge detection (src/usb.c)
           cc -o $d/led_check test/led_check.c && $d/led_check  # the one-LED boards' flash codes (src/led_code.h)
@@ -134,6 +135,7 @@ jobs:
             grep -qx CONFIG_LR_CARD_EVERY_MS=30000 "$c"
             grep -qx CONFIG_LR_BATTERY_REFRESH_MS=60000 "$c"
             grep -qx CONFIG_LR_POWER_REUSE_ADC=y "$c"
+            grep -qx CONFIG_LR_POWER_TRACE_BATCH=y "$c"
             grep -qx CONFIG_LR_MAIN_LOOP_BATT_MS=1000 "$c"
             grep -qx CONFIG_LR_MIC_GAIN=0x38 "$c"
             grep -qx 'CONFIG_BT_DIS_MODEL="LR-R2C"' "$c"
@@ -153,6 +155,7 @@ jobs:
             grep -qx CONFIG_LR_BLE_BONDED_ADV_MIN=160 "$c"
             grep -qx CONFIG_LR_BLE_BONDED_ADV_MAX=240 "$c"
             if grep -q '^CONFIG_LR_POWER_REUSE_ADC=y' "$c"; then exit 1; fi
+            if grep -q '^CONFIG_LR_POWER_TRACE_BATCH=y' "$c"; then exit 1; fi
           fi
           case "$VARIANT" in n5|n5s|promicro-nand) grep -qx CONFIG_LR_SPIM3_PM=y "$c" ;; esac
       - name: The boards selftest.py flash gives this build to

@@ -75,6 +75,11 @@ config LR_POWER_REUSE_ADC
     depends on OMI_ENABLE_BATTERY
     default n
 
+config LR_POWER_TRACE_BATCH
+    bool "Batch healthy minute POWER log records into the 5-minute flash flush instead of urgent-flushing every minute"
+    depends on LR_POWER_TRACE
+    default n
+
 config LR_MAIN_LOOP_BATT_MS
     int "Main loop poll interval in ms while on battery (default 250; USB stays 250 ms)"
     depends on LR_CHARGE_LED_CUE

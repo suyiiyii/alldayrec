@@ -5,6 +5,7 @@
 #include <zephyr/sys/atomic.h>
 
 #include "led.h"
+#include "transport.h"
 #ifdef CONFIG_LR_BUZZER
 #include "buzzer.h"
 #endif
@@ -111,6 +112,7 @@ void lr_find_start(uint8_t seconds, bool unauth)
     k_spin_unlock(&find_lock, k);
 
     atomic_set(&find_on, 1);
+    lr_adv_refresh();
     LOG_INF("find alert start: %u s (unauth=%d)", seconds, unauth ? 1 : 0);
     k_work_reschedule(&find_work, K_NO_WAIT);
 }
@@ -127,6 +129,7 @@ void lr_find_stop(void)
         charge_cue_suspend(false);
     }
 #endif
+    lr_adv_refresh();
     LOG_INF("find alert stopped");
 }
 

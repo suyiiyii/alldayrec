@@ -125,7 +125,15 @@ static int ready(uint8_t *sr, int ms)
             nl_err[NL_TIMEOUTS]++;
             return -ETIMEDOUT;
         }
+#ifdef CONFIG_LR_SPIM3_PM
+        if (ms >= 5) {
+            k_usleep(250);
+        } else {
+            k_busy_wait(20);
+        }
+#else
         k_busy_wait(20);
+#endif
     }
 }
 
