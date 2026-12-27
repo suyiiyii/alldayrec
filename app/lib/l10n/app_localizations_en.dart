@@ -298,20 +298,6 @@ class AppLocalizationsEn extends AppLocalizations {
       'While connected, the audio the recorder recorded offline is fetched in the background without holding up live upload';
 
   @override
-  String get usbDiskMode => 'USB disk mode';
-
-  @override
-  String get cardAsUsbDisk => 'Card as a USB disk';
-
-  @override
-  String get usbDiskHelp =>
-      'Works with the recorder plugged into a computer: an OMI disk appears after about 20 s; offline recording pauses meanwhile';
-
-  @override
-  String get ejectFirst =>
-      'Eject the OMI disk on the computer before switching back';
-
-  @override
   String get deviceManagement => 'Device';
 
   @override
@@ -791,10 +777,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get cardFullSub => 'Offline recording stopped';
 
   @override
-  String get cardUsbTile => 'USB disk';
+  String get cardBusyTile => 'Unavailable';
 
   @override
-  String get cardUsbSub => 'Offline recording paused';
+  String get cardBusySub =>
+      'Card temporarily unavailable; eject it on the computer and unplug USB to recover; live upload carries on';
 
   @override
   String get cardNoneTile => 'No card';
@@ -835,11 +822,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String formatCardBody(String size, String fs) {
-    String _temp0 = intl.Intl.selectLogic(fs, {
-      'FAT32': '\n\nComputers read FAT32, but through the recorder\'s USB disk mode a 32 GB FAT32 card may not mount on a Mac.',
-      'other': '',
-    });
-    return 'Everything on the card will be erased and can\'t be recovered.\n\nCapacity $size, formatted as $fs; takes tens of seconds. Meanwhile recording goes to live upload only, so keep the phone near the recorder.$_temp0';
+    return 'Everything on the card will be erased and can\'t be recovered.\n\nCapacity $size, formatted as $fs; takes tens of seconds. Meanwhile recording goes to live upload only, so keep the phone near the recorder.';
   }
 
   @override
@@ -1280,33 +1263,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String lastSynced(Object time, Object kb) {
     return 'Fetched $kb KB of the recorder\'s audio at $time';
   }
-
-  @override
-  String get usbSwitchingOn => 'Switching to USB disk mode';
-
-  @override
-  String get usbSwitchingOff => 'Switching back to recording';
-
-  @override
-  String get usbNoComputer =>
-      'The recorder is not plugged into a computer\'s USB';
-
-  @override
-  String usbFailed(Object err) {
-    return 'Switch failed ($err)';
-  }
-
-  @override
-  String get usbNotYetOn =>
-      'Not in USB disk mode yet (the recorder did not answer in time, a slow card takes longer; the switch follows the recorder)';
-
-  @override
-  String get usbStillOn =>
-      'Still in USB disk mode (the recorder did not answer in time, a slow card takes longer; the switch follows the recorder)';
-
-  @override
-  String get usbOn =>
-      'USB disk mode: an OMI disk shows up on the computer (about 20 s); eject it there before switching back';
 
   @override
   String get noteRejected => 'The server could not decode a piece: dropped';

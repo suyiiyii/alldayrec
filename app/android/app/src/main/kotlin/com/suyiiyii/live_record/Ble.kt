@@ -94,12 +94,12 @@ object Ble {
     const val CHARGE_EVERY_MS = 5_000L  // that byte read this often while no READ runs: a plug or unplug shows within seconds
 
     /** The card as the board sees it (byte 48 bits 1-3, firmware lr_store.h): "ok" (it records to it, or it is full or
-     *  lent), "none" (no card answers), "failing", "blank" (no file system: formatCard takes it), "formatting",
+     *  busy), "none" (no card answers), "failing", "blank" (no file system: formatCard takes it), "formatting",
      *  "foreign" (GPT, or a FAT/exFAT volume it cannot mount: never formatted); null: an older firmware. */
     fun card(status: ByteArray): String? =
         if (status.size > 52) listOf("ok", "none", "failing", "blank", "formatting", "foreign").getOrNull((status[48].toInt() shr 1 and 7) - 1) else null
 
-    /** The card's state in a status read (bytes 6-7): 0 storing, else -errno (-16: lent as a USB disk). */
+    /** The card's state in a status read (bytes 6-7): 0 storing, else -errno (-16: busy / legacy firmware card lent). */
     fun store(status: ByteArray): Int = ByteBuffer.wrap(status).order(ByteOrder.LITTLE_ENDIAN).getShort(6).toInt()
 
     /** The board takes ACK (status byte 48 bit 0; firmware phone mode: it keeps what the phone acked off its card).
@@ -114,18 +114,6 @@ object Ble {
     fun ack(f: Long, have: Long): ByteArray =
         ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN).put(8).putInt(f.toInt()).putInt(have.toInt()).array()
     const val ACK_EVERY_MS = 5_000L  // the board writes its RAM to the card after 8 s without one
-
-    /** What the USB disk switch says after CTRL 0x06 asked for [on]: [err] its answer (null: none in 15 s), [store] the
-     *  card's state the board reports since. A slow card answers late (lend() flushes, closes and unmounts before
-     *  it answers; 10-13 BDAE went past 15 s and the app said it failed, a second tap took the disk back): no answer is
-     *  not a failure, the board's state is what the switch shows and the note says. */
-    fun usbNote(on: Boolean, err: Int?, store: Int): Map<String, Any?>? = when {
-        err == -107 -> say("usbNoComputer")
-        err != null && err != 0 -> say("usbFailed", "err" to err)
-        (store == -16) != on -> say(if (on) "usbNotYetOn" else "usbStillOn")  // no answer in time: the switch follows the board
-        on -> say("usbOn")
-        else -> null
-    }
 
     /** The phone's own bond goes too (hidden API, as BLE libraries call it): a bond the recorder has forgotten would
      *  only fail to encrypt when this phone binds it again. */
@@ -409,7 +397,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             }
             live.clear(); ctrl.clear(); data.clear()
             syncDoneKb = 0; syncTotalKb = 0; syncLiveKb = 0
-            subscribe(g, Ble.STORE, Ble.CTRL)  // replies to LIST/READ/DELETE and the app's USB disk switch
+            subscribe(g, Ble.STORE, Ble.CTRL)  // replies to LIST/READ/DELETE/FORMAT
             subscribe(g, Ble.STORE, Ble.DATA)
             subscribe(g, Ble.STORE, Ble.LIVE)  // first: nothing the stream adds after LIST is missed
             var synced = step("clock", "给设备对时") { sync(g) }
@@ -480,7 +468,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                 if (now - lastPieces >= 500) { pieces(m); lastPieces = now }
                 if (System.currentTimeMillis() - synced > Ble.TIME_EVERY_MS) { ack(); endRead(g, m); synced = sync(g) }
                 // not while a READ is in flight: the backlog's DATA keeps the link; the minute's status reads it then
-                // plugged or unplugged, the card lent or back (the USB disk switch follows the board)
+                // plugged or unplugged, or card state changed
                 val changed = reading == null && now - lastCharge >= Ble.CHARGE_EVERY_MS &&
                     run { lastCharge = now; read(g, Ble.STORE, Ble.TIME).let { Ble.charge(it) != hw["charge"] || Ble.store(it) != hw["store"] } }
                 if (changed || now - lastStatus > 60_000) {
@@ -584,8 +572,6 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
 
     /** What the app asks of the connected board, run on the session thread between status reads. */
     private val jobs = LinkedBlockingQueue<(BluetoothGatt) -> Unit>()
-    @Volatile var usbNote: Map<String, Any?>? = null
-    private var usbAsk: Pair<Boolean, Int?>? = null  // the switch's last ask (on, its answer), until the board reports that state (status())
     @Volatile var syncNote: Map<String, Any?>? = null  // the last catch-up, for the app's recorder page
     @Volatile var syncDoneKb = 0L           // the catch-up under way: taken of total (0 of 0: none)
     @Volatile var syncTotalKb = 0L
@@ -593,18 +579,6 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     /** The sync summary as a bean's (BeanSync.ledger(): the status's `sync`): the card's files lacking, in bytes; it
      *  records all the time. */
     val ledger get() = BeanSync.ledger(0, 0, 0, 0, false, false, null, true, false, syncDoneKb, syncTotalKb, (hw["backlog_eta_s"] as Number?)?.toLong())
-
-    /** The board's SD card as a USB disk on the computer it is plugged into (CTRL 0x06), or back. */
-    fun usbDisk(on: Boolean) {
-        if (gatt == null) { usbNote = say("notConnected"); return }
-        usbNote = say(if (on) "usbSwitchingOn" else "usbSwitchingOff")
-        jobs.put { g ->
-            val err = reply(g, byteArrayOf(6, if (on) 1 else 0), 0x86)?.get(5)?.toInt()
-            Log.i("live-record", "ble usb disk $on: ${err ?: "no answer"}")
-            usbAsk = on to err
-            status(g, prefs.getString("bleName", null) ?: g.device.name ?: g.device.address)  // the note and the switch from what it reports
-        }
-    }
 
     /** A card with no file system (hw card "blank") formatted by the board (CTRL 0x09, its card_kb as the code): its
      *  answer, 0 done (hw has the new size then), -17 it has a file system after all, -22 the card changed, -19 no card
@@ -661,10 +635,6 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         for ((k, c) in listOf("model" to Ble.MODEL, "fw" to Ble.FW_REV))
             h[k] = (if (fresh) null else hw[k]) ?: try { String(read(g, Ble.DIS, c)) } catch (e: Exception) { null }
         hw = h
-        usbAsk?.let { (on, err) ->
-            usbNote = Ble.usbNote(on, err, s.store)
-            if (err != null || (s.store == -16) == on) usbAsk = null
-        }
         prefs.edit().putString("bleModel", h["model"] as String?).putString("bleFw", h["fw"] as String?).apply()  // for an update later
         Dfu.back(h["fw"] as String?)  // the first status after an update, for its log
         report(Ble.tag(name), h - "name")

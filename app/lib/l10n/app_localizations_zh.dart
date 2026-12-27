@@ -291,18 +291,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get syncIdleHelp => '连上录音设备时在后台自动取回它离线录下的音频，不耽误实时上传';
 
   @override
-  String get usbDiskMode => 'U 盘模式';
-
-  @override
-  String get cardAsUsbDisk => '存储卡当 U 盘';
-
-  @override
-  String get usbDiskHelp => '录音设备插在电脑上时可用，约 20 秒后出现 OMI 盘；期间离线录音暂停';
-
-  @override
-  String get ejectFirst => '切回前先在电脑上推出 OMI 盘';
-
-  @override
   String get deviceManagement => '设备管理';
 
   @override
@@ -770,10 +758,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get cardFullSub => '离线录音已停止';
 
   @override
-  String get cardUsbTile => 'U 盘中';
+  String get cardBusyTile => '暂不可用';
 
   @override
-  String get cardUsbSub => '离线录音暂停';
+  String get cardBusySub => '存储卡暂不可用，请先在电脑上推出并拔掉 USB 线，稍后自动恢复；实时上传照常';
 
   @override
   String get cardNoneTile => '没插卡';
@@ -812,11 +800,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String formatCardBody(String size, String fs) {
-    String _temp0 = intl.Intl.selectLogic(fs, {
-      'FAT32': '\n\n电脑认 FAT32；不过用录音设备的 U 盘模式接 Mac 时，32 GB 的 FAT32 卡可能挂不上。',
-      'other': '',
-    });
-    return '卡上原有的内容会全部清空，没法恢复。\n\n容量 $size，格式化成 $fs，约需几十秒；期间录音只走实时上传，请让手机待在录音设备旁边。$_temp0';
+    return '卡上原有的内容会全部清空，没法恢复。\n\n容量 $size，格式化成 $fs，约需几十秒；期间录音只走实时上传，请让手机待在录音设备旁边。';
   }
 
   @override
@@ -1225,29 +1209,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String lastSynced(Object time, Object kb) {
     return '$time 补传录音设备的录音 $kb KB';
   }
-
-  @override
-  String get usbSwitchingOn => '正在切换到 U 盘模式';
-
-  @override
-  String get usbSwitchingOff => '正在切回录音';
-
-  @override
-  String get usbNoComputer => '录音设备没接在电脑的 USB 上';
-
-  @override
-  String usbFailed(Object err) {
-    return '切换失败 $err';
-  }
-
-  @override
-  String get usbNotYetOn => '还没切到 U 盘模式（录音设备没有及时回应，卡慢时会晚一些；开关跟着录音设备的状态）';
-
-  @override
-  String get usbStillOn => '还在 U 盘模式（录音设备没有及时回应，卡慢时会晚一些；开关跟着录音设备的状态）';
-
-  @override
-  String get usbOn => 'U 盘模式：电脑上出现 OMI 盘（约 20 秒）；用完先在电脑上推出，再切回';
 
   @override
   String get noteRejected => '服务端无法解码一块，已丢弃';

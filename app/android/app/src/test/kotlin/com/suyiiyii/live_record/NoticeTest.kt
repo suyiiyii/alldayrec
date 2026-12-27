@@ -86,7 +86,8 @@ class NoticeTest {
             ble(*live, "hw" to mapOf("battery" to 97, "store" to -116, "total_kb" to 0L)))
         assertEquals("电量 97% · 没插存储卡", ble(*live, "hw" to mapOf("battery" to 97, "store" to -19, "total_kb" to 0L)).second)
         assertEquals("电量 97% · 存储卡出错", ble(*live, "hw" to mapOf("battery" to 97, "store" to -5, "total_kb" to 31_000_000L)).second)
-        assertEquals("电量 97% · 存储卡在 U 盘模式", ble(*live, "hw" to mapOf("battery" to 97, "store" to -16, "total_kb" to 31_000_000L)).second)
+        assertEquals("电量 97% · 存储卡暂不可用，请在电脑上推出后拔掉 USB", ble(*live, "hw" to mapOf("battery" to 97, "store" to -16, "total_kb" to 31_000_000L)).second)
+        assertEquals("Battery 97% · Card unavailable; eject on computer and unplug USB", ble(*live, "hw" to mapOf("battery" to 97, "store" to -16, "total_kb" to 31_000_000L), str = en).second)
     }
 
     @Test fun charge() {  // the status read's byte 47 (firmware lr_power.h), and the line it makes

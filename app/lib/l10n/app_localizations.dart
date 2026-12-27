@@ -584,30 +584,6 @@ abstract class AppLocalizations {
   /// **'连上录音设备时在后台自动取回它离线录下的音频，不耽误实时上传'**
   String get syncIdleHelp;
 
-  /// No description provided for @usbDiskMode.
-  ///
-  /// In zh, this message translates to:
-  /// **'U 盘模式'**
-  String get usbDiskMode;
-
-  /// No description provided for @cardAsUsbDisk.
-  ///
-  /// In zh, this message translates to:
-  /// **'存储卡当 U 盘'**
-  String get cardAsUsbDisk;
-
-  /// No description provided for @usbDiskHelp.
-  ///
-  /// In zh, this message translates to:
-  /// **'录音设备插在电脑上时可用，约 20 秒后出现 OMI 盘；期间离线录音暂停'**
-  String get usbDiskHelp;
-
-  /// No description provided for @ejectFirst.
-  ///
-  /// In zh, this message translates to:
-  /// **'切回前先在电脑上推出 OMI 盘'**
-  String get ejectFirst;
-
   /// No description provided for @deviceManagement.
   ///
   /// In zh, this message translates to:
@@ -1418,17 +1394,17 @@ abstract class AppLocalizations {
   /// **'离线录音已停止'**
   String get cardFullSub;
 
-  /// No description provided for @cardUsbTile.
+  /// No description provided for @cardBusyTile.
   ///
   /// In zh, this message translates to:
-  /// **'U 盘中'**
-  String get cardUsbTile;
+  /// **'暂不可用'**
+  String get cardBusyTile;
 
-  /// No description provided for @cardUsbSub.
+  /// No description provided for @cardBusySub.
   ///
   /// In zh, this message translates to:
-  /// **'离线录音暂停'**
-  String get cardUsbSub;
+  /// **'存储卡暂不可用，请先在电脑上推出并拔掉 USB 线，稍后自动恢复；实时上传照常'**
+  String get cardBusySub;
 
   /// No description provided for @cardNoneTile.
   ///
@@ -1499,7 +1475,7 @@ abstract class AppLocalizations {
   /// No description provided for @formatCardBody.
   ///
   /// In zh, this message translates to:
-  /// **'卡上原有的内容会全部清空，没法恢复。\n\n容量 {size}，格式化成 {fs}，约需几十秒；期间录音只走实时上传，请让手机待在录音设备旁边。{fs, select, FAT32{\n\n电脑认 FAT32；不过用录音设备的 U 盘模式接 Mac 时，32 GB 的 FAT32 卡可能挂不上。} other{}}'**
+  /// **'卡上原有的内容会全部清空，没法恢复。\n\n容量 {size}，格式化成 {fs}，约需几十秒；期间录音只走实时上传，请让手机待在录音设备旁边。'**
   String formatCardBody(String size, String fs);
 
   /// No description provided for @formatCardGo.
@@ -2167,48 +2143,6 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'{time} 补传录音设备的录音 {kb} KB'**
   String lastSynced(Object time, Object kb);
-
-  /// No description provided for @usbSwitchingOn.
-  ///
-  /// In zh, this message translates to:
-  /// **'正在切换到 U 盘模式'**
-  String get usbSwitchingOn;
-
-  /// No description provided for @usbSwitchingOff.
-  ///
-  /// In zh, this message translates to:
-  /// **'正在切回录音'**
-  String get usbSwitchingOff;
-
-  /// No description provided for @usbNoComputer.
-  ///
-  /// In zh, this message translates to:
-  /// **'录音设备没接在电脑的 USB 上'**
-  String get usbNoComputer;
-
-  /// No description provided for @usbFailed.
-  ///
-  /// In zh, this message translates to:
-  /// **'切换失败 {err}'**
-  String usbFailed(Object err);
-
-  /// No description provided for @usbNotYetOn.
-  ///
-  /// In zh, this message translates to:
-  /// **'还没切到 U 盘模式（录音设备没有及时回应，卡慢时会晚一些；开关跟着录音设备的状态）'**
-  String get usbNotYetOn;
-
-  /// No description provided for @usbStillOn.
-  ///
-  /// In zh, this message translates to:
-  /// **'还在 U 盘模式（录音设备没有及时回应，卡慢时会晚一些；开关跟着录音设备的状态）'**
-  String get usbStillOn;
-
-  /// No description provided for @usbOn.
-  ///
-  /// In zh, this message translates to:
-  /// **'U 盘模式：电脑上出现 OMI 盘（约 20 秒）；用完先在电脑上推出，再切回'**
-  String get usbOn;
 
   /// No description provided for @noteRejected.
   ///

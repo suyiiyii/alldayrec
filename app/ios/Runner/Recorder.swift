@@ -143,10 +143,6 @@ enum Recorder {
         defaults.set(a["force"] as? Bool ?? false, forKey: "bindForce")  // the recorder then forgets its other phones
         for k in ["bleKicked", "bleModel", "bleFw"] { defaults.removeObject(forKey: k) }
         result(nil)
-      case "usbDisk":  // the connected board's card to the computer's USB, or back
-        guard let l = link else { return result(FlutterError(code: "notStarted", message: nil, details: nil)) }
-        l.usbDisk(a["on"] as? Bool ?? false)
-        result(nil)
       case "formatCard":  // the connected board's card with no file system formatted: its answer (Ble.formatCard)
         guard let l = link else { return result(FlutterError(code: "notConnected", message: nil, details: nil)) }
         let code = (a["code"] as? NSNumber)?.int64Value ?? -1
@@ -257,7 +253,7 @@ enum Recorder {
             "uploadFails": uploader?.uploadFails ?? 0, "uploadHaltedAt": uploader?.haltedAt ?? 0,
             "source": (slicer != nil ? "mic" : l != nil || b != nil ? "ble" : nil) ?? NSNull(), "link": l?.state ?? b?.state ?? NSNull(),
             "connected": l?.state["code"] as? String == "connected" || b?.connected == true, "tag": l?.tag ?? b?.name ?? NSNull(),
-            "hw": l?.hw ?? b?.hw ?? NSNull(), "bleSlow": b?.bleSlow ?? NSNull(), "usbNote": l?.usbNote ?? NSNull(), "wifiNote": b?.wifiNote ?? NSNull(), "wifiStep": b?.wifiStep ?? NSNull(), "lastSync": l?.syncNote ?? NSNull(),
+            "hw": l?.hw ?? b?.hw ?? NSNull(), "bleSlow": b?.bleSlow ?? NSNull(), "wifiNote": b?.wifiNote ?? NSNull(), "wifiStep": b?.wifiStep ?? NSNull(), "lastSync": l?.syncNote ?? NSNull(),
             "syncDone": l?.syncDoneKb ?? b?.syncDoneKb ?? NSNull(), "syncTotal": l?.syncTotalKb ?? b?.syncTotalKb ?? NSNull(), "syncLive": l?.syncLiveKb ?? NSNull(), "sync": l?.ledger ?? b?.ledger ?? NSNull(), "pausedUntil": l?.pausedUntil ?? b?.pausedUntil ?? NSNull(),
             "dfu": Dfu.state ?? NSNull(), "dfuBusy": Dfu.busy, "listen": l?.listening?.lines ?? NSNull()]
   }

@@ -106,7 +106,7 @@ class RecorderService : Service() {
                 "pending" to q.size, "pendingBytes" to q.sumOf { it.length() }, "oldest" to q.firstOrNull()?.let(Uploader::startMs),
                 "interruptedAt" to if (interruptedAt > 0) interruptedAt else null, "link" to (l?.state ?: b?.state),
                 "connected" to (l?.state?.get("code") == "connected" || b?.connected == true), "tag" to slicer?.tag, "hw" to (l?.hw ?: b?.hw),
-                "dfu" to Dfu.state, "dfuBusy" to Dfu.busy, "source" to (if (slicer == null) null else if (l != null || b != null) "ble" else "mic"), "usbNote" to l?.usbNote, "wifiNote" to b?.wifiNote, "wifiStep" to b?.wifiStep, "lastSync" to l?.syncNote,
+                "dfu" to Dfu.state, "dfuBusy" to Dfu.busy, "source" to (if (slicer == null) null else if (l != null || b != null) "ble" else "mic"), "wifiNote" to b?.wifiNote, "wifiStep" to b?.wifiStep, "lastSync" to l?.syncNote,
                 "syncDone" to (l?.syncDoneKb ?: b?.syncDoneKb), "syncTotal" to (l?.syncTotalKb ?: b?.syncTotalKb), "syncLive" to l?.syncLiveKb, "sync" to (l?.ledger ?: b?.ledger), "pausedUntil" to (l?.pausedUntil ?: b?.pausedUntil),
                 "listen" to link?.listening?.lines)
         }
@@ -129,7 +129,7 @@ class RecorderService : Service() {
         fun cardLine(store: Int?, totalKb: Long?, card: String? = null): Int? = when {
             store == null || store == 0 -> null
             store == -28 -> R.string.card_full
-            store == -16 -> R.string.card_usb
+            store == -16 -> R.string.card_busy
             card == "blank" || card == "formatting" -> R.string.card_blank  // a card with no file system (Ble.card)
             card == "foreign" -> R.string.card_foreign  // GPT, or a volume the board cannot mount
             (totalKb ?: 0L) == 0L -> R.string.card_none

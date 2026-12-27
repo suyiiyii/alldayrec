@@ -19,7 +19,7 @@ String? powerText(AppLocalizations l, Map hw) {
 
 /// A BLE recorder's card when it does not record to it: its status' store is an errno. An error with nothing mounted
 /// this boot (total_kb 0) is no card or one not seated (-19; a mount that timed out, -116: LR-P3-2420 without one,
-/// 10-07); -28 full; -16 lent as a USB disk; any other error a card that failed once mounted. A newer firmware says
+/// 10-07); -28 full; -16 busy (legacy firmware card lent); any other error a card that failed once mounted. A newer firmware says
 /// it too (hw card): 'blank', a card with no file system, can be formatted from here; 'foreign', a GPT card or a FAT/exFAT
 /// volume the board cannot mount, never is (a computer's job: it may still hold files). tile: under 存储卡.
 ({String tile, String sub})? cardState(AppLocalizations l, Map hw) {
@@ -27,7 +27,7 @@ String? powerText(AppLocalizations l, Map hw) {
   if (store == null || store == 0) return null;
   return switch (store) {
     -28 => (tile: l.cardFullTile, sub: l.cardFullSub),
-    -16 => (tile: l.cardUsbTile, sub: l.cardUsbSub),
+    -16 => (tile: l.cardBusyTile, sub: l.cardBusySub),
     _ when hw['card'] == 'blank' => (tile: l.cardBlankTile, sub: l.cardBlankSub),
     _ when hw['card'] == 'formatting' => (tile: l.cardFormattingTile, sub: l.formatCardWait),
     _ when hw['card'] == 'foreign' => (tile: l.cardForeignTile, sub: l.cardForeignSub),
@@ -44,7 +44,7 @@ String advText(AppLocalizations l, Map d) {
   final charge = ['battery', 'charging', 'full'].elementAtOrNull(state >> 3 & 3);
   return [
     if (charge == 'battery' && mv > 0) l.advBattery((mv / 1000).toStringAsFixed(2)) else ?chargeText(l, charge),
-    switch (card) { 0 => l.advCardOk, 28 => l.advCardFull, 16 => l.cardUsbTile, 19 || 116 => l.cardNoneTile, _ => l.advCardError },
+    switch (card) { 0 => l.advCardOk, 28 => l.advCardFull, 16 => l.cardBusyTile, 19 || 116 => l.cardNoneTile, _ => l.advCardError },
   ].join(' · ');
 }
 
@@ -278,8 +278,8 @@ int pauseLeftMin(Map status) {
   return left > 0 ? (left / 60000).ceil() : 0;
 }
 
-/// What the native side says as a code and its values (a map with `code`: the link's state, the upload's note, the USB
-/// disk switch, the last catch-up, a firmware update's step, a method-channel error; Ble.kt and Ble.swift,
+/// What the native side says as a code and its values (a map with `code`: the link's state, the upload's note,
+/// the last catch-up, a firmware update's step, a method-channel error; Ble.kt and Ble.swift,
 /// RecorderService.kt and Recorder.swift, Dfu.kt and DfuRun.swift), in words in the app's language. Anything else is a
 /// system's or a library's own message, shown as it is.
 String nativeText(BuildContext context, Object? v) {
@@ -314,13 +314,6 @@ String nativeText(BuildContext context, Object? v) {
     'beanWifi' => l.linkBeanWifi,
     'linkError' => l.linkError(detail),
     'synced' => l.lastSynced(time('at'), v['kb']),
-    'usbSwitchingOn' => l.usbSwitchingOn,
-    'usbSwitchingOff' => l.usbSwitchingOff,
-    'usbNoComputer' => l.usbNoComputer,
-    'usbFailed' => l.usbFailed(v['err']),
-    'usbNotYetOn' => l.usbNotYetOn,
-    'usbStillOn' => l.usbStillOn,
-    'usbOn' => l.usbOn,
     'beanWifiRecording' => l.beanWifiRecording,
     'beanWifiLowBattery' => l.beanWifiLowBattery(v['battery']),
     'beanWifiNoHotspot' => l.beanWifiNoHotspot,
