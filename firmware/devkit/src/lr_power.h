@@ -72,4 +72,16 @@ static inline bool lr_adc_cache_fresh(uint16_t cached_mv, bool cached_usb, int64
     return cached_mv > 0 && !cached_usb && age >= 0 && age <= max_age_ms && cached_at != last_used_at;
 }
 
+/* Minimum on-battery thresholds to enter BLE OTA DFU (prevents mid-flash brownout on sealed USB-less boards).
+ * External USB power or active charging bypasses the battery floor; failed/implausible ADC reads fail safe. */
+#define LR_DFU_MIN_BATTERY_PCT 20u
+#define LR_DFU_MIN_BATTERY_MV  3650u
+static inline bool lr_dfu_battery_ok(bool usb, bool charging, int err, uint16_t mv, uint8_t pct)
+{
+    if (usb || charging) {
+        return true;
+    }
+    return !err && mv > 2000 && mv >= LR_DFU_MIN_BATTERY_MV && pct >= LR_DFU_MIN_BATTERY_PCT;
+}
+
 #endif

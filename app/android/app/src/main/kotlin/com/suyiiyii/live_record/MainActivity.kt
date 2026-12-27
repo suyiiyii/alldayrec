@@ -325,7 +325,8 @@ class MainActivity : FlutterActivity() {
                     val want = call.argument<String>("model"); val zip = call.argument<ByteArray>("zip")!!
                     val sha = java.security.MessageDigest.getInstance("SHA-256").digest(zip).joinToString("") { "%02x".format(it) }
                     val no = Dfu.refusal(want, model, addr, RecorderService.slicer != null, sha, call.argument<String>("sha256"),
-                                         call.argument<String>("version"), p.getString("bleFw", null))
+                                         call.argument<String>("version"), p.getString("bleFw", null),
+                                         call.argument<Int>("battery"), call.argument<Int>("mv"), call.argument<String>("charge"))
                     if (no != null) result.error(no["code"] as String, null, no)
                     else {  // refusal() checked both
                         val f = File(cacheDir, "$model.zip").apply { writeBytes(zip) }

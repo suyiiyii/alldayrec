@@ -16,6 +16,18 @@ import 'settings.dart';
 
 const _ch = MethodChannel('live_record/recorder');
 
+/// Minimum on-battery thresholds before starting BLE OTA (matches firmware transport.c and native Dfu).
+const dfuMinBatteryPct = 20;
+const dfuMinBatteryMv = 3650;
+
+/// Whether a recorder's battery is below the safe OTA floor (<20% or <3.65 V) while not on external power.
+bool isDfuBatteryTooLow({int? battery, int? mv, String? charge}) {
+  if (charge == 'charging' || charge == 'full') return false;
+  if (battery != null && battery < dfuMinBatteryPct) return true;
+  if (mv != null && mv > 0 && mv < dfuMinBatteryMv) return true;
+  return false;
+}
+
 Future<http.Response> _get(String path) async {
   final s = await Settings.load();
   return http.get(Uri.parse('${s.server}$path'), headers: {'Authorization': 'Bearer ${s.token}'}).timeout(const Duration(seconds: 60));
@@ -116,18 +128,23 @@ class _FirmwarePageState extends State<FirmwarePage> {
   }
 
   Future<void> _update() async {
-    final m = latest!, battery = linked ? hw['battery'] as int? : null;  // as the page showed it: no battery once the link is down
+    final m = latest!;
+    final battery = linked ? (hw['battery'] as num?)?.toInt() : null;  // as the page showed it: no battery once the link is down
+    final mv = linked ? (hw['mv'] as num?)?.toInt() : null;
+    final charge = linked ? hw['charge'] as String? : null;
     final l = AppLocalizations.of(context);
-    if (await _confirm(m, battery) != true) return;
+    if (await _confirm(m, battery, mv: mv, charge: charge) != true) return;
     setState(() { busy = true; note = l.downloadingFirmware; });
     try {
       final res = await _get('/api/firmware/${m['model']}/${m['version']}.zip');
       if (res.statusCode != 200) throw 'HTTP ${res.statusCode}';
       note = null;
-      // the native side checks again: the model the recorder said it is, and the package's sha256; version and battery
-      // go into the device log (DfuLog)
-      await Recorder.withoutLink(() => _ch.invokeMethod('dfu',
-          {'model': m['model'], 'zip': res.bodyBytes, 'sha256': m['sha256'], 'version': m['version'], 'battery': battery}));
+      // the native side checks again: the model the recorder said it is, battery safety floor, and the package's sha256;
+      // version and battery go into the device log (DfuLog)
+      await Recorder.withoutLink(() => _ch.invokeMethod('dfu', {
+        'model': m['model'], 'zip': res.bodyBytes, 'sha256': m['sha256'], 'version': m['version'],
+        'battery': battery, 'mv': mv, 'charge': charge,
+      }));
     } on PlatformException catch (e) {
       if (mounted) note = platformText(context, e);
     } catch (e) {
@@ -136,9 +153,19 @@ class _FirmwarePageState extends State<FirmwarePage> {
     if (mounted) setState(() => busy = false);
   }
 
-  Future<bool?> _confirm(Map m, int? battery) {
+  Future<bool?> _confirm(Map m, int? battery, {int? mv, String? charge}) {
     final cs = Theme.of(context).colorScheme, model = widget.model, l = AppLocalizations.of(context);
-    final same = m['model'] == model, low = battery != null && battery < 30;
+    final same = m['model'] == model;
+    final charging = charge == 'charging' || charge == 'full';
+    final tooLow = isDfuBatteryTooLow(battery: battery, mv: mv, charge: charge);
+    final lowWarn = !charging && battery != null && battery < 30;
+    final String batteryLine = tooLow
+        ? (battery != null
+            ? l.errLowBattery(battery, dfuMinBatteryPct)
+            : mv != null && mv > 0
+                ? l.errLowBatteryMv((mv / 1000).toStringAsFixed(2), (dfuMinBatteryMv / 1000).toStringAsFixed(2))
+                : l.errLowBatteryUnknown(dfuMinBatteryPct))
+        : (battery == null ? l.keepBattery : l.keepBatteryNow(battery));
     Widget line(IconData icon, String text, [Color? color]) => Padding(
           padding: const EdgeInsets.only(top: 8),
           child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -158,14 +185,15 @@ class _FirmwarePageState extends State<FirmwarePage> {
                 same ? l.modelMatches(model) : l.modelMismatch(model, '${m['model']}'),
                 same ? Colors.green.shade600 : cs.error),
             line(Icons.usb_off_rounded, l.unplugUsbFirst),
-            line(Icons.battery_charging_full_rounded, battery == null ? l.keepBattery : l.keepBatteryNow(battery), low ? cs.error : null),
+            line(tooLow ? Icons.battery_alert_rounded : Icons.battery_charging_full_rounded, batteryLine,
+                tooLow || lowWarn ? cs.error : null),
             line(Icons.phonelink_ring_rounded, l.updateTakesMinutes),
             line(Icons.info_outline_rounded, l.updateFailedHelp),
           ]),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(c, false), child: Text(l.cancel)),
-          FilledButton(onPressed: same ? () => Navigator.pop(c, true) : null, child: Text(l.startUpdate)),
+          FilledButton(onPressed: same && !tooLow ? () => Navigator.pop(c, true) : null, child: Text(l.startUpdate)),
         ],
       ),
     );

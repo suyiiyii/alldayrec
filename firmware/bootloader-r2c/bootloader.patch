@@ -1,0 +1,124 @@
+diff --git a/lib/sdk11/components/libraries/bootloader_dfu/dfu_single_bank.c b/lib/sdk11/components/libraries/bootloader_dfu/dfu_single_bank.c
+index 114a57c..b865a3f 100644
+--- a/lib/sdk11/components/libraries/bootloader_dfu/dfu_single_bank.c
++++ b/lib/sdk11/components/libraries/bootloader_dfu/dfu_single_bank.c
+@@ -24,6 +24,7 @@
+ #include "nrf_mbr.h"
+ #include "dfu_init.h"
+ #include "sdk_common.h"
++#include "nrf_wdt.h"
+ 
+ #include "boards.h"
+ 
+@@ -146,6 +147,9 @@ static void dfu_prepare_func_app_erase(uint32_t image_size)
+             if (err_code != NRF_ERROR_NO_MEM)
+                 break;
+             // No space, wait until an entry in the queue is freed
++            if (nrf_wdt_started(NRF_WDT)) {
++                for (uint8_t i = 0; i < 8; i++) nrf_wdt_reload_request_set(NRF_WDT, i);
++            }
+             while (NRF_ERROR_NOT_FOUND != proc_soc()) {
+                 // nothing
+             }
+@@ -428,6 +432,9 @@ uint32_t dfu_data_pkt_handle(dfu_update_packet_t * p_packet)
+                     if (err_code != NRF_ERROR_NO_MEM)
+                         break;
+                     // No space, wait until an entry in the queue is freed
++                    if (nrf_wdt_started(NRF_WDT)) {
++                        for (uint8_t i = 0; i < 8; i++) nrf_wdt_reload_request_set(NRF_WDT, i);
++                    }
+                     while (NRF_ERROR_NOT_FOUND != proc_soc()) {
+                         // nothing
+                     }
+@@ -519,6 +526,7 @@ uint32_t dfu_init_pkt_handle(dfu_update_packet_t * p_packet)
+             length = p_packet->params.data_packet.packet_length * sizeof(uint32_t);
+             if ((m_init_packet_length + length) > sizeof(m_init_packet))
+             {
++                m_init_packet_length = 0;
+                 return NRF_ERROR_INVALID_LENGTH;
+             }
+ 
+@@ -561,9 +569,27 @@ uint32_t dfu_image_validate()
+                 {
+                     err_code = dfu_init_postvalidate((uint8_t *)mp_storage_handle_active->block_id,
+                                                      m_image_size);
+-                    VERIFY_SUCCESS(err_code);
+-
+-                    m_dfu_state = DFU_STATE_WAIT_4_ACTIVATE;
++                    if (err_code == NRF_SUCCESS)
++                    {
++                        m_dfu_state = DFU_STATE_WAIT_4_ACTIVATE;
++                    }
++                    else
++                    {
++                        // Unlock state machine so a subsequent CP 0x01 retry can restart DFU.
++                        m_dfu_state          = DFU_STATE_IDLE;
++                        m_data_received      = 0;
++                        m_image_size         = 0;
++                        m_init_packet_length = 0;
++                        m_image_crc          = 0;
++                    }
++                }
++                else
++                {
++                    m_dfu_state          = DFU_STATE_IDLE;
++                    m_data_received      = 0;
++                    m_image_size         = 0;
++                    m_init_packet_length = 0;
++                    m_image_crc          = 0;
+                 }
+             }
+             break;
+@@ -613,7 +639,7 @@ void dfu_reset(void)
+     //  application. Make sure to reboot into DFU mode instead of starting 
+     //  a previously stored application (specially valid for double bank 
+     //  bootloaders
+-    update_status.restart_into_bootloader = (m_dfu_state == DFU_STATE_RX_DATA_PKT && m_data_received != m_image_size);
++    update_status.restart_into_bootloader = (m_dfu_state != DFU_STATE_IDLE) || !bootloader_app_is_valid();
+ 
+     bootloader_dfu_update_process(update_status);
+ }
+diff --git a/lib/sdk11/components/libraries/bootloader_dfu/dfu_transport_ble.c b/lib/sdk11/components/libraries/bootloader_dfu/dfu_transport_ble.c
+index be6b672..5d19d90 100644
+--- a/lib/sdk11/components/libraries/bootloader_dfu/dfu_transport_ble.c
++++ b/lib/sdk11/components/libraries/bootloader_dfu/dfu_transport_ble.c
+@@ -365,7 +365,12 @@ static void start_data_process(ble_dfu_t * p_dfu, ble_dfu_evt_t * p_evt)
+         prioritize_flash_writes_over_ble();
+ 
+         err_code = dfu_start_pkt_handle(&update_packet);
+-        if (err_code != NRF_SUCCESS)
++        if (err_code == NRF_SUCCESS)
++        {
++            m_num_of_firmware_bytes_rcvd = 0;
++            mp_final_packet              = NULL;
++        }
++        else
+         {
+             // Prioritize BLE over flash writes
+             prioritize_ble_over_flash_writes();
+@@ -579,6 +584,12 @@ static void on_dfu_evt(ble_dfu_t * p_dfu, ble_dfu_evt_t * p_evt)
+     {
+         case BLE_DFU_VALIDATE:
+             err_code = dfu_image_validate();
++            if (err_code != NRF_SUCCESS)
++            {
++                m_num_of_firmware_bytes_rcvd = 0;
++                mp_final_packet              = NULL;
++                m_pkt_type                   = PKT_TYPE_INVALID;
++            }
+ 
+             // Translate the err_code returned by the above function to DFU Response Value.
+             resp_val = nrf_err_code_translate(err_code, BLE_DFU_VALIDATE_PROCEDURE);
+@@ -1088,8 +1099,10 @@ uint32_t dfu_transport_ble_update_start(void)
+ {
+     uint32_t err_code;
+ 
+-    m_tear_down_in_progress = false;
+-    m_pkt_type              = PKT_TYPE_INVALID;
++    m_tear_down_in_progress      = false;
++    m_pkt_type                   = PKT_TYPE_INVALID;
++    m_num_of_firmware_bytes_rcvd = 0;
++    mp_final_packet              = NULL;
+ 
+     dfu_register_callback(dfu_cb_handler);
+ 

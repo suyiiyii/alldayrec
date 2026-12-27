@@ -9,7 +9,10 @@
  *   3. No 32.768 kHz crystal X1 — Adafruit bootloader uses LFRC (NRF_CLOCK_LF_SRC_RC).
  *   4. Normal Voltage mode (VDDH=VDD=3.0 V via U3 SGM2036-3.0) — UICR_REGOUT0_VALUE is intentionally NOT defined.
  *   5. SW1 (P0.31) is NOT bound to BUTTON_DFU so waking from System OFF via SW1 never traps into DFU;
- *      DFU is entered via BLE OTA (GPREGRET=0xB1), USB 1200 bps touch (GPREGRET=0x57), or blank app.
+ *      DFU is entered via BLE OTA (GPREGRET=0xA8/0xB1) or blank/invalid app.
+ *   6. Sealed / USB-less field recovery: DEFAULT_TO_OTA_DFU=1 ensures that any blank, erased, or
+ *      validation-failed app (including after reset, WDT reset, or 6-minute DFU timeout) always
+ *      boots back into BLE OTA ("AdaDFU") rather than USB-only DFU.
  */
 
 #ifndef _ALLDAYREC_R2C_H
@@ -32,6 +35,7 @@
 //--------------------------------------------------------------------+
 // BLE OTA
 //--------------------------------------------------------------------+
+#define DEFAULT_TO_OTA_DFU  1
 #define BLEDIS_MANUFACTURER "AllDayRec"
 #define BLEDIS_MODEL        "LR-R2C"
 
