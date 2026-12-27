@@ -64,6 +64,39 @@ enum Ble {
   /// The card's state in a status read (bytes 6-7): 0 storing, else -errno (-16: busy / legacy firmware card lent).
   static func store(_ status: [UInt8]) -> Int { Int(Int16(truncatingIfNeeded: Store.le(status, 6, 2))) }
 
+  struct FindLogEntry: Equatable {
+    let device: String, text: String, level: String?, path: String, target: String, seconds: Int, ms: Int, error: String?
+  }
+
+  /// Aligned find/identify log entry for `DeviceLog.app(device, "find", ...)` (mirrors Ble.kt `findLogEntry`).
+  static func findLogEntry(path: String, target: String?, seconds: Int, ms: Int, error: String?, fallbackDevice: String) -> FindLogEntry {
+    let sec = max(0, min(60, seconds))
+    let elapsed = max(0, ms)
+    let trimmed = target?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let validName = (trimmed?.isEmpty == false) ? trimmed! : nil
+    let device = validName.map(Ble.tag) ?? fallbackDevice
+    let shownTarget = validName ?? fallbackDevice
+    let pathLabel = path == "bound" ? "已连链路" : "附近直连"
+    let action = sec > 0 ? "找录音豆（响 \(sec) 秒）" : "停止找录音豆"
+    let text: String
+    let level: String?
+    if let error {
+      text = "\(action)失败：\(shownTarget)（\(pathLabel)，\(error)，\(elapsed) ms）"
+      level = error == "cancelled" ? nil : "warn"
+    } else {
+      text = "\(action)：\(shownTarget)（\(pathLabel)，\(elapsed) ms）"
+      level = nil
+    }
+    return FindLogEntry(device: device, text: text, level: level, path: path, target: shownTarget, seconds: sec, ms: elapsed, error: error)
+  }
+
+  static func logFind(path: String, target: String?, seconds: Int, ms: Int, error: String?) {
+    let e = findLogEntry(path: path, target: target, seconds: seconds, ms: ms, error: error, fallbackDevice: DeviceLog.mine())
+    var fields: [String: Any] = ["path": e.path, "target": e.target, "seconds": e.seconds, "ms": e.ms, "ok": e.error == nil]
+    if let err = e.error { fields["error"] = err }
+    DeviceLog.app(e.device, "find", e.text, level: e.level, fields: fields)
+  }
+
   static func log(_ s: String) { NSLog("live-record ble %@", s) }
 }
 
@@ -89,9 +122,11 @@ final class Inbox<T> {
 final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private struct Seen { let name: String, rssi: Int, state: Int, mv: Int, card: Int, busy: Bool, at: Date; var flags = -1 }
   private final class Identify {
-    let id: UUID, p: CBPeripheral, sec: UInt8, done: (String?) -> Void
+    let id: UUID, p: CBPeripheral, sec: UInt8, target: String?, t0: Date, done: (String?) -> Void
     var timer: DispatchWorkItem?, finished = false
-    init(id: UUID, p: CBPeripheral, sec: UInt8, done: @escaping (String?) -> Void) { self.id = id; self.p = p; self.sec = sec; self.done = done }
+    init(id: UUID, p: CBPeripheral, sec: UInt8, target: String?, t0: Date, done: @escaping (String?) -> Void) {
+      self.id = id; self.p = p; self.sec = sec; self.target = target; self.t0 = t0; self.done = done
+    }
   }
   private var seen: [UUID: Seen] = [:]  // on q
   private var peripherals: [UUID: CBPeripheral] = [:]  // on q
@@ -135,19 +170,30 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     active = nil
     req.p.delegate = nil
     central?.cancelPeripheralConnection(req.p)
+    let ms = max(0, Int(-req.t0.timeIntervalSinceNow * 1000))
     DispatchQueue.main.async { req.done(err) }
+    Ble.logFind(path: "nearby", target: req.target, seconds: Int(req.sec), ms: ms, error: err)
   }
 
   /// Brief unencrypted GATT write to LR_FIND (7c3e0005) on any idle nearby recorder, then disconnect immediately.
-  func identify(_ address: String, seconds: Int, done: @escaping (String?) -> Void) {
+  func identify(_ address: String, seconds: Int, name: String? = nil, done: @escaping (String?) -> Void) {
     q.async { [self] in
-      guard let c = central, c.state == .poweredOn else { DispatchQueue.main.async { done("bluetoothOff") }; return }
-      guard let uuid = UUID(uuidString: address),
-            let p = peripherals[uuid] ?? c.retrievePeripherals(withIdentifiers: [uuid]).first else {
-        DispatchQueue.main.async { done("findNotFound") }; return
+      let t0 = Date()
+      let sec = UInt8(max(0, min(60, seconds)))
+      let uuid = UUID(uuidString: address)
+      let target = (name?.isEmpty == false ? name : nil) ?? uuid.flatMap { seen[$0]?.name }
+      guard let c = central, c.state == .poweredOn else {
+        DispatchQueue.main.async { done("bluetoothOff") }
+        Ble.logFind(path: "nearby", target: target, seconds: Int(sec), ms: 0, error: "bluetoothOff")
+        return
+      }
+      guard let uuid, let p = peripherals[uuid] ?? c.retrievePeripherals(withIdentifiers: [uuid]).first else {
+        DispatchQueue.main.async { done("findNotFound") }
+        Ble.logFind(path: "nearby", target: target, seconds: Int(sec), ms: max(0, Int(-t0.timeIntervalSinceNow * 1000)), error: "findNotFound")
+        return
       }
       finish("cancelled")
-      let req = Identify(id: uuid, p: p, sec: UInt8(max(0, min(60, seconds))), done: done)
+      let req = Identify(id: uuid, p: p, sec: sec, target: target ?? p.name, t0: t0, done: done)
       let t = DispatchWorkItem { [weak self] in self?.finish("findTimeout") }
       req.timer = t
       active = req
@@ -719,9 +765,14 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
   /// Trigger or stop the Find-My-Recorder buzzer + dual-LED alert on the connected recorder (CTRL 0x22: 0 stop, 1..60 s).
   /// Returns nil on success, or an error code ("notConnected", "findUnsupported", "findWriteFailed", "findTimeout").
-  func find(_ seconds: Int) -> String? {
-    guard peripheral?.state == .connected else { return "notConnected" }
+  func find(_ seconds: Int, logNotConnected: Bool = true) -> String? {
+    let t0 = Date()
     let sec = UInt8(max(0, min(60, seconds)))
+    let target = prefs.string(forKey: "bleName") ?? tag
+    guard peripheral?.state == .connected else {
+      if logNotConnected { Ble.logFind(path: "bound", target: target, seconds: Int(sec), ms: 0, error: "notConnected") }
+      return "notConnected"
+    }
     let done = DispatchSemaphore(value: 0)
     var err: String? = "findTimeout"
     jobs.put { [self] p in
@@ -736,7 +787,10 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         err = "findWriteFailed"
       }
     }
-    return done.wait(timeout: .now() + 8) == .success ? err : "findTimeout"
+    let outErr = done.wait(timeout: .now() + 8) == .success ? err : "findTimeout"
+    let ms = max(0, Int(-t0.timeIntervalSinceNow * 1000))
+    Ble.logFind(path: "bound", target: target, seconds: Int(sec), ms: ms, error: outErr)
+    return outErr
   }
 
   /// Listening on this phone, or not. On, the session puts the phone's clock into the stream now: the lines go by the

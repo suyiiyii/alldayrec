@@ -135,4 +135,39 @@ class DeviceLogTest {
         DeviceLog.tap(listOf(JSONObject()))
         assertEquals(emptyList<String>(), DeviceLog.tapped(0).second)
     }
+
+    /** Find-my-recorder log formatting (Ble.findLogEntry, aligned with Ble.swift): bound/nearby path, ring/stop,
+     *  clamping, error codes and fallback device name. */
+    @Test fun findLogEntry() {
+        val okBound = Ble.findLogEntry("bound", "LR-R2C-8C83", 15, 42, null, "phone")
+        assertEquals(Ble.FindLogEntry("LR-R2C-8C83", "找录音豆（响 15 秒）：LR-R2C-8C83（已连链路，42 ms）", null,
+            "bound", "LR-R2C-8C83", 15, 42, null), okBound)
+
+        val stopBound = Ble.findLogEntry("bound", "LR-R2C-8C83", 0, 35, null, "phone")
+        assertEquals("停止找录音豆：LR-R2C-8C83（已连链路，35 ms）", stopBound.text)
+        assertEquals(null, stopBound.level)
+
+        val okNearby = Ble.findLogEntry("nearby", "LR-R2C-9A01", 99, -5, null, "phone")
+        assertEquals(Ble.FindLogEntry("LR-R2C-9A01", "找录音豆（响 60 秒）：LR-R2C-9A01（附近直连，0 ms）", null,
+            "nearby", "LR-R2C-9A01", 60, 0, null), okNearby)
+
+        for (code in listOf("findUnsupported", "findTimeout", "findConnectFailed", "findWriteFailed", "notConnected", "findNotFound", "bluetoothOff")) {
+            val fail = Ble.findLogEntry("nearby", "LR-P3-116C", 5, 210, code, "phone")
+            assertEquals("找录音豆（响 5 秒）失败：LR-P3-116C（附近直连，$code，210 ms）", fail.text)
+            assertEquals("warn", fail.level)
+            assertEquals("LR-P3-116C", fail.device)
+        }
+
+        val cancelled = Ble.findLogEntry("nearby", "LR-P3-116C", 5, 120, "cancelled", "phone")
+        assertEquals(null, cancelled.level)
+        assertEquals("找录音豆（响 5 秒）失败：LR-P3-116C（附近直连，cancelled，120 ms）", cancelled.text)
+
+        val fallback = Ble.findLogEntry("nearby", "   ", 5, 10, "findNotFound", "LR-R2C-0001")
+        assertEquals("LR-R2C-0001", fallback.device)
+        assertEquals("LR-R2C-0001", fallback.target)
+        assertEquals("warn", fallback.level)
+
+        val cleaned = Ble.findLogEntry("nearby", "LR-R2C 0001", 5, 10, null, "phone")
+        assertEquals("LR-R2C_0001", cleaned.device)
+    }
 }

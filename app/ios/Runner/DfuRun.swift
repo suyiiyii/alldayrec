@@ -21,15 +21,19 @@ extension Dfu {
     let fw = try DFUFirmware(zipFile: zip)
     state = ["code": "dfuPreparing"]
     busy = true
+    endedAt = nil
     NSLog("live-record dfu %d B to %@", zip.count, id.uuidString)
     run = DfuRun(id, fw)
+    if #available(iOS 17.0, *) { Glance.requestTick(urgent: true) }
   }
 
   fileprivate static func end(_ s: [String: Any]) {
     state = s
     busy = false
+    endedAt = Recorder.now()
     run = nil
     Recorder.relink()
+    if #available(iOS 17.0, *) { Glance.requestTick(urgent: true) }
   }
 
   /// `why`: the app's own reason (a code the page words, DfuRun.said its device log text), nil: the library's `text`.
@@ -49,6 +53,12 @@ private final class DfuRun: NSObject, CBCentralManagerDelegate, CBPeripheralDele
   private var wrote = false
   private var deadline: DispatchWorkItem?
   private var controller: DFUServiceController?
+  private var lastGlancePct: Int?
+  private var lastGlanceAt = Date.distantPast
+
+  private func notifyGlance() {
+    if #available(iOS 17.0, *) { Glance.requestTick(urgent: true) }
+  }
 
   init(_ id: UUID, _ fw: DFUFirmware) {
     self.id = id
@@ -87,6 +97,7 @@ private final class DfuRun: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     recorder = p
     p.delegate = self
     Dfu.state = ["code": "connecting"]
+    notifyGlance()
     c.connect(p)
     within(20, "dfuNoConnect")
   }
@@ -95,6 +106,7 @@ private final class DfuRun: NSObject, CBCentralManagerDelegate, CBPeripheralDele
 
   func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
     Dfu.state = ["code": "dfuRebooting"]
+    notifyGlance()
     p.discoverServices([DfuRun.service])
   }
 
@@ -138,7 +150,10 @@ private final class DfuRun: NSObject, CBCentralManagerDelegate, CBPeripheralDele
 
   func dfuStateDidChange(to s: DFUState) {
     switch s {
-    case .starting: Dfu.state = ["code": "dfuStarting"]; Dfu.log?.reached("boot")
+    case .starting:
+      Dfu.state = ["code": "dfuStarting"]
+      Dfu.log?.reached("boot")
+      notifyGlance()
     case .uploading: Dfu.log?.reached("send")
     case .completed:  // no .aborted: nothing here aborts (Android's notification can)
       Dfu.log?.done()
@@ -156,6 +171,12 @@ private final class DfuRun: NSObject, CBCentralManagerDelegate, CBPeripheralDele
   func dfuProgressDidChange(for part: Int, outOf totalParts: Int, to progress: Int, currentSpeedBytesPerSecond: Double, avgSpeedBytesPerSecond: Double) {
     Dfu.state = ["code": "dfuProgress", "pct": progress, "kbps": (avgSpeedBytesPerSecond / 100).rounded() / 10]  // KB/s, Android's B/ms
     Dfu.log?.progress(progress, kbps: avgSpeedBytesPerSecond / 1000)
+    let now = Date()
+    if GlanceModel.shouldPushDfuProgress(pct: progress, lastPct: lastGlancePct, now: now, lastPush: lastGlanceAt) {
+      lastGlancePct = progress
+      lastGlanceAt = now
+      notifyGlance()
+    }
   }
 
   func logWith(_ level: LogLevel, message: String) {
