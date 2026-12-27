@@ -383,7 +383,10 @@ static void phone_step(void);
  *   44 KB (LR-P3): due when over 31232 B, at the 8th batch (~8 s); it holds 10: ~3 s again.
  * Before the last batch came there was room for 3, so 2 more always fit (~2 s), whatever the frames' sizes (~190 B a
  * frame: 5758 B batches, each written on a 16 KB queue, the 6th on 44 KB). The 10 s: a pause, or a slower stream. */
-#define CARD_EVERY_MS 10000
+#ifndef CONFIG_LR_CARD_EVERY_MS
+#define CONFIG_LR_CARD_EVERY_MS 10000
+#endif
+#define CARD_EVERY_MS CONFIG_LR_CARD_EVERY_MS
 
 static bool card_due(int64_t wrote_at)
 {

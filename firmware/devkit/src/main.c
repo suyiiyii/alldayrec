@@ -399,7 +399,12 @@ int main(void)
             lr_bond_count() == 0,
             lr_battery_low_warn(),
             lr_store_err() != 0);
+#if defined(CONFIG_LR_MAIN_LOOP_BATT_MS) && (CONFIG_LR_MAIN_LOOP_BATT_MS != 250)
+        k_msleep(lr_main_loop_sleep_ms(nrf_power_usbregstatus_vbusdet_get(NRF_POWER),
+                                       CONFIG_LR_MAIN_LOOP_BATT_MS));
+#else
         k_msleep(250);
+#endif
 #else
         set_led_state();
         k_msleep(500);
