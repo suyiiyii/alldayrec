@@ -1064,6 +1064,7 @@ enum Glance {
   private static var delayedTick: DispatchWorkItem?
   private static var scheduleBackoffUntil = Date.distantPast
   private static var syncWatch = GlanceSyncWatch()
+  private static var idleWatch = GlanceIdleWatch()
 
   static func run() {  // at launch, on main
     guard timer == nil else { return }
@@ -1236,6 +1237,7 @@ enum Glance {
     }
     shown = nil; shownId = nil; shownAt = .distantPast
     syncWatch.reset()
+    idleWatch.reset()
   }
 
   private static func currentState(nowMs: Int64) -> RecordingAttributes.ContentState? {
@@ -1305,10 +1307,14 @@ enum Glance {
   @MainActor
   private static func tickBody(urgent: Bool) async {
     let nowMs = Recorder.now()
-    let st = currentState(nowMs: nowMs)
+    let now = Date(timeIntervalSince1970: Double(nowMs) / 1000)
     let all = Activity<RecordingAttributes>.activities
     var entries: [(Activity<RecordingAttributes>, GlanceActivity.State)] = []
     for a in all { if let s = stateOf(a) { entries.append((a, s)) } }
+    let hasActive = entries.contains { $0.1 == .active || $0.1 == .stale }
+    let rawState = currentState(nowMs: nowMs)
+    let st = idleWatch.shouldShow(mode: rawState?.mode, uploadIssue: rawState?.uploadIssue,
+                                  hasActivity: hasActive, now: now) ? rawState : nil
     let storedPending = Recorder.defaults.double(forKey: "glancePendingAt")
     let storedTarget = storedPending > 0 ? Date(timeIntervalSince1970: storedPending) : nil
     let dirtyPending = entries.contains { item in
@@ -1319,7 +1325,6 @@ enum Glance {
     }
     let reset = pendingReset || dirtyPending
     pendingReset = false
-    let now = Date(timeIntervalSince1970: Double(nowMs) / 1000)
     let appActive = UIApplication.shared.applicationState == .active
     let plan = GlanceModel.plan(recording: st != nil,
                                 activities: entries.map { GlanceActivity(startedAt: $0.0.attributes.startedAt, state: $0.1) },
@@ -1344,7 +1349,10 @@ enum Glance {
       Recorder.defaults.removeObject(forKey: "glancePendingAt")
       // Re-read after the awaits: the recording may have stopped meanwhile, and a background app must not start one.
       let againMs = Recorder.now()
-      let fresh = currentState(nowMs: againMs)
+      let againNow = Date(timeIntervalSince1970: Double(againMs) / 1000)
+      let freshRaw = currentState(nowMs: againMs)
+      let fresh = idleWatch.shouldShow(mode: freshRaw?.mode, uploadIssue: freshRaw?.uploadIssue,
+                                       hasActivity: false, now: againNow) ? freshRaw : nil
       if let fresh, UIApplication.shared.applicationState == .active {
         let startedAt = Date()
         if startNow(fresh, now: startedAt), supportsScheduled {
