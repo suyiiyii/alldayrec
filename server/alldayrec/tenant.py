@@ -28,10 +28,11 @@ tools are not there. Each its own choice: one keeps everyone's voiceprints, the 
 played aloud, broadcasts (announcements, navigation, prompts, music: broadcast_spans) and live speech (a call on speaker
 is live); the conversation page folds each run with its kind and 改回现场, voiceprints learn no line of either, and the
 transcripts an agent reads (MCP, 问 AI) mark them. Off, all as before.
-"todo_gate" (optional, "off"): "off", "shadow", or "on". "shadow" runs L0-final and the 5-dim todo gate after a new
-conversation's summary finishes and writes verdicts to todo_gate without changing the UI or todo_auto; "on" folds
-gated-out todos on the conversation page (with restore) and excludes them from /todos, person pages, recaps, todo_auto
-and agent queries. Historical conversations are never backfilled.
+"todo_gate" (optional, "off"): "off", "shadow", or "on". "shadow" runs L0-final and the 5-dim todo gate on any
+un-gated todo IDs after a conversation's summary finishes or regenerates and writes verdicts to todo_gate (keeping
+prior verdicts and restored_at intact) without changing the UI or todo_auto; "on" folds gated-out todos on the
+conversation page (with restore) and excludes them from /todos, person pages, recaps, todo_auto and agent queries.
+Untouched historical conversations are never automatically backfilled on startup.
 """
 import contextvars
 import hmac
