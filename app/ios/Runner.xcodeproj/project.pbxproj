@@ -18,6 +18,7 @@
 		A1B2C3D42F0000000000A005 /* Store.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A006 /* Store.swift */; };
 		A1B2C3D42F0000000000A007 /* Ble.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A008 /* Ble.swift */; };
 		A1B2C3D42F0000000000A009 /* DeviceLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A00A /* DeviceLog.swift */; };
+		A1B2C3D42F0000000000A031 /* Telemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A032 /* Telemetry.swift */; };
 		D0F0D0F02F0000000000D001 /* Dfu.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0F0D0F02F0000000000D002 /* Dfu.swift */; };
 		D0F0D0F02F0000000000D003 /* DfuRun.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0F0D0F02F0000000000D004 /* DfuRun.swift */; };
 		D0F0D0F02F0000000000D005 /* NordicDFU in Frameworks */ = {isa = PBXBuildFile; productRef = D0F0D0F02F0000000000D006 /* NordicDFU */; };
@@ -100,6 +101,7 @@
 		A1B2C3D42F0000000000A006 /* Store.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Store.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A008 /* Ble.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ble.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A00A /* DeviceLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceLog.swift; sourceTree = "<group>"; };
+		A1B2C3D42F0000000000A032 /* Telemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Telemetry.swift; sourceTree = "<group>"; };
 		D0F0D0F02F0000000000D002 /* Dfu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dfu.swift; sourceTree = "<group>"; };
 		D0F0D0F02F0000000000D004 /* DfuRun.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DfuRun.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A00C /* Listen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Listen.swift; sourceTree = "<group>"; };
@@ -231,6 +233,7 @@
 				A1B2C3D42F0000000000A006 /* Store.swift */,
 				A1B2C3D42F0000000000A008 /* Ble.swift */,
 				A1B2C3D42F0000000000A00A /* DeviceLog.swift */,
+				A1B2C3D42F0000000000A032 /* Telemetry.swift */,
 				D0F0D0F02F0000000000D002 /* Dfu.swift */,
 				D0F0D0F02F0000000000D004 /* DfuRun.swift */,
 				A1B2C3D42F0000000000A00C /* Listen.swift */,
@@ -470,6 +473,7 @@
 				A1B2C3D42F0000000000A005 /* Store.swift in Sources */,
 				A1B2C3D42F0000000000A007 /* Ble.swift in Sources */,
 				A1B2C3D42F0000000000A009 /* DeviceLog.swift in Sources */,
+				A1B2C3D42F0000000000A031 /* Telemetry.swift in Sources */,
 				D0F0D0F02F0000000000D001 /* Dfu.swift in Sources */,
 				D0F0D0F02F0000000000D003 /* DfuRun.swift in Sources */,
 				A1B2C3D42F0000000000A00B /* Listen.swift in Sources */,
@@ -832,6 +836,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(LR_BUNDLE_ID)$(LR_TEST_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
