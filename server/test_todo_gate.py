@@ -402,38 +402,160 @@ def test_auto_todos_and_auto_closed_on_exclude_folded_when_on(tmp_path):
     assert db.auto_closed_on(today) == 2
 
 
-def test_redo_and_resummarize_never_backfill_or_overwrite_gate(tmp_path, monkeypatch):
-    """Manual POST /api/conversation/{id}/summarize and resummarize.py never backfill todo_gate on old done summaries
-    and never overwrite existing gate rows."""
-    todos_old = [{"owner": "我", "text": "旧对话待办", "at": "2026-11-01T10:01:00.000", "quote": "明天交报告"}]
-    todos_gated = [{"owner": "我", "text": "已有门控待办", "at": "2026-11-03T10:01:00.000", "quote": "明天交方案"}]
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+def test_resummarize_gates_only_ungated_ids_and_preserves_existing_and_restored(tmp_path, monkeypatch, mode):
+    """Regenerating a summary (manual resummarize or non-first queue_summary) gates ONLY newly introduced
+    un-gated todo IDs in both 'on' and 'shadow' modes, keeps already-gated and restored IDs untouched,
+    skips Gate when all IDs are already gated, and keeps newly folded items out of #347 todo_auto when 'on'."""
+    t_kept = {"owner": "我", "text": "已有保留待办", "at": "2026-11-01T10:01:00.000", "quote": "明天交周报"}
+    t_restored = {"owner": "我", "text": "已恢复折叠待办", "at": "2026-11-01T10:02:00.000", "quote": "顺手拿一下快递"}
+    t_new_fold = {"owner": "我", "text": "顺手递一下铅笔", "at": "2026-11-01T10:03:00.000", "quote": "顺手把铅笔递过来"}
+    t_c2_old = {"owner": "我", "text": "已有门控待办", "at": "2026-11-03T10:01:00.000", "quote": "明天交方案"}
     _setup(
         tmp_path,
-        mode="on",
-        todos1=todos_old,
-        todos2=todos_gated,
-        lines1=[("10:01:00", "我", "明天交报告")],
+        mode=mode,
+        todos1=[t_kept, t_restored],
+        todos2=[t_c2_old],
+        lines1=[
+            ("10:01:00", "我", "明天交周报"),
+            ("10:02:00", "我", "顺手拿一下快递"),
+            ("10:03:00", "我", "顺手把铅笔递过来"),
+        ],
         lines2=[("10:01:00", "我", "明天交方案")],
     )
-    # Mark C1 as older prompt_version=18 with NO todo_gate rows; give C2 an existing gate row
-    with db.tx() as c:
-        db.put_summary({"conversation": C1, "status": "done", "prompt_version": 18, "title": "旧版", "todos": todos_old}, c)
-    tid2 = db.todo_ids(C2, todos_gated)[0]
+    tid_kept, tid_restored = db.todo_ids(C1, [t_kept, t_restored])
+    tid_c2 = db.todo_ids(C2, [t_c2_old])[0]
     db.put_todo_gates([
-        {"todo": tid2, "conv": C2, "decision": "fold", "reason": "原判定", "model": "old-m", "prompt_version": 1, "fail_open": 0, "judged_at": "2026-11-03T10:31:00"},
+        {"todo": tid_kept, "conv": C1, "decision": "keep", "reason": "原保留理由", "model": "old-m", "prompt_version": 1, "fail_open": 0, "judged_at": "2026-11-01T10:31:00"},
+        {"todo": tid_restored, "conv": C1, "decision": "fold", "reason": "原折叠理由", "model": "old-m", "prompt_version": 1, "fail_open": 0, "judged_at": "2026-11-01T10:31:00"},
+        {"todo": tid_c2, "conv": C2, "decision": "fold", "reason": "C2原判定", "model": "old-m", "prompt_version": 1, "fail_open": 0, "judged_at": "2026-11-03T10:31:00"},
     ])
+    restored_row = db.set_todo_restored(tid_restored, True)
+    assert restored_row is not None and restored_row["restored_at"]
 
+    eval_calls: list[str] = []
+    l0_inputs: list[list[str]] = []
+    llm_prompts: list[str] = []
+    resolve_own_seen: dict[str, list[str]] = {}
+
+    orig_eval = todo_gate.evaluate
+    orig_l0 = todo_gate.run_l0_final
+
+    async def spy_eval(c, *args, **kwargs):
+        eval_calls.append(c["id"])
+        return await orig_eval(c, *args, **kwargs)
+
+    def spy_l0(conv_id, conv_start, items, prior_quotes=()):
+        l0_inputs.append([tid for tid, _ in items])
+        return orig_l0(conv_id, conv_start, items, prior_quotes=prior_quotes)
+
+    async def fake_summarize(c, tags):
+        if c["id"] == C1:
+            # Drops t_restored (preserve_todos must keep it because restored_at IS NOT NULL),
+            # retains t_kept (same ID via preserve_todos), and adds brand-new t_new_fold.
+            return {
+                "conversation": C1,
+                "status": "done",
+                "prompt_version": 20,
+                "title": "重生成C1",
+                "summary": "s1",
+                "todos": [dict(t_kept), dict(t_new_fold)],
+            }
+        # C2 regenerates the exact same already-gated todo -> zero ungated IDs -> Gate must not run.
+        return {
+            "conversation": C2,
+            "status": "done",
+            "prompt_version": 20,
+            "title": "重生成C2",
+            "summary": "s2",
+            "todos": [dict(t_c2_old)],
+        }
+
+    async def fake_complete(msgs, **kw):
+        assert kw.get("kind") == "todo_gate"
+        llm_prompts.append(msgs[1]["content"])
+        return {
+            "results": [
+                {"idx": 1, "horizon": "immediate", "status": "open", "audience": "human", "relation": "me", "specificity": "concrete", "reason": "当场顺手递物"}
+            ]
+        }, {"model": "gpt-6-luna"}
+
+    async def spy_resolve(c):
+        _, own = todo_auto.candidates(c)
+        resolve_own_seen[c["id"]] = [td["text"] for _, _, td in own]
+
+    monkeypatch.setattr(summaries.split, "due", lambda c: False)
+    monkeypatch.setattr(summaries, "summarize", fake_summarize)
+    monkeypatch.setattr(todo_gate, "evaluate", spy_eval)
+    monkeypatch.setattr(todo_gate, "run_l0_final", spy_l0)
+    monkeypatch.setattr(summary, "complete", fake_complete)
+    monkeypatch.setattr(summaries, "resolve_todos", spy_resolve)
+
+    async def run():
+        await resummarize(C1)
+        await resummarize(C2)
+        async with anyio.create_task_group() as tg:
+            tenant.T().tg = tg
+            tg.start_soon(summaries.summarize_loop, tg)
+            for _ in range(200):
+                if len(db.todo_gates(C1)) == 3 and C1 in resolve_own_seen and C2 in resolve_own_seen:
+                    break
+                await anyio.sleep(0.01)
+            tg.cancel_scope.cancel()
+
+    anyio.run(run)
+
+    # C1 now has 3 todos: preserved t_kept, preserved restored t_restored, and new t_new_fold
+    c1_todos = db.summary(C1)["todos"]
+    by_text = {td["text"]: td["id"] for td in c1_todos}
+    assert by_text["已有保留待办"] == tid_kept
+    assert by_text["已恢复折叠待办"] == tid_restored
+    new_tid = by_text["顺手递一下铅笔"]
+    assert new_tid not in (tid_kept, tid_restored)
+
+    # C2 had no ungated IDs so todo_gate.evaluate was never invoked for it;
+    # C1 seeded L0 with already-gated IDs first (for R2 dedup) and sent ONLY the new ID to LLM.
+    assert eval_calls == [C1]
+    assert l0_inputs == [[tid_kept, tid_restored, new_tid]]
+    assert len(llm_prompts) == 1
+    assert "顺手递一下铅笔" in llm_prompts[0]
+    assert "已有保留待办" not in llm_prompts[0]
+    assert "已恢复折叠待办" not in llm_prompts[0]
+
+    # Existing gate rows (including restored_at) are completely untouched; new ID got folded
+    gates_c1 = db.todo_gates(C1)
+    assert set(gates_c1) == {tid_kept, tid_restored, new_tid}
+    assert gates_c1[tid_kept]["reason"] == "原保留理由" and gates_c1[tid_kept]["model"] == "old-m"
+    assert gates_c1[tid_restored]["reason"] == "原折叠理由" and gates_c1[tid_restored]["restored_at"] == restored_row["restored_at"]
+    assert gates_c1[new_tid]["decision"] == "fold" and gates_c1[new_tid]["reason"] == "当场顺手递物"
+    assert db.todo_gates(C2)[tid_c2]["reason"] == "C2原判定"
+
+    # In 'on' mode, resolve_todos waited for Gate so the newly folded todo is excluded from #347 todo_auto
+    if mode == "on":
+        assert "顺手递一下铅笔" not in resolve_own_seen[C1]
+        assert set(resolve_own_seen[C1]) == {"已有保留待办", "已恢复折叠待办"}
+    else:
+        assert "顺手递一下铅笔" in resolve_own_seen[C1]
+
+
+def test_off_mode_never_gates_first_summary_or_resummarize(tmp_path, monkeypatch):
+    """When todo_gate='off', neither first-time summary nor resummarize with new todos invokes Gate."""
+    t = db.open_db(tmp_path / "off-mode.db")
+    t.todo_gate = "off"
+    with db.tx() as c:
+        db.insert_conversation(c, _conv(C1, "2026-11-01T10:00:00.000"))
+        db.insert_sentences(c, _rows(C1, "2026-11-01", [("10:01:00", "我", "明天交周报"), ("10:02:00", "我", "顺手递杯子")]))
+
+    step = 0
     gate_calls = []
 
     async def fake_summarize(c, tags):
-        return {
-            "conversation": c["id"],
-            "status": "done",
-            "prompt_version": 20,
-            "title": "重生成版",
-            "summary": "s",
-            "todos": db.summary(c["id"])["todos"],
-        }
+        nonlocal step
+        step += 1
+        todos = [{"owner": "我", "text": "明天交周报", "at": "2026-11-01T10:01:00.000", "quote": "明天交周报"}]
+        if step >= 2:
+            todos.append({"owner": "我", "text": "顺手递杯子", "at": "2026-11-01T10:02:00.000", "quote": "顺手递杯子"})
+        return {"conversation": C1, "status": "done", "prompt_version": 20, "title": f"v{step}", "summary": "s", "todos": todos}
 
     async def spy_gate(*args, **kwargs):
         gate_calls.append(args[0]["id"])
@@ -442,27 +564,293 @@ def test_redo_and_resummarize_never_backfill_or_overwrite_gate(tmp_path, monkeyp
     async def noop_resolve(c):
         return None
 
+    monkeypatch.setattr(summaries.split, "due", lambda c: False)
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
     monkeypatch.setattr(todo_gate, "evaluate", spy_gate)
     monkeypatch.setattr(summaries, "resolve_todos", noop_resolve)
 
     async def run():
-        # POST /api/conversation/{id}/summarize (same endpoint resummarize.py drives) on both C1 and C2
-        await resummarize(C1)
-        await resummarize(C2)
+        core.queue_summary(db.conversation(C1))
         async with anyio.create_task_group() as tg:
+            t.tg = tg
             tg.start_soon(summaries.summarize_loop, tg)
             for _ in range(100):
-                if (db.summary(C1) or {}).get("prompt_version") == 20 and (db.summary(C2) or {}).get("title") == "重生成版":
+                if (db.summary(C1) or {}).get("title") == "v1":
+                    break
+                await anyio.sleep(0.01)
+            await resummarize(C1)
+            for _ in range(100):
+                if (db.summary(C1) or {}).get("title") == "v2":
                     break
                 await anyio.sleep(0.01)
             tg.cancel_scope.cancel()
 
     anyio.run(run)
-    assert (db.summary(C1) or {}).get("prompt_version") == 20
-    assert gate_calls == [], "redo/resummarize must never trigger todo_gate"
-    assert db.todo_gates(C1) == {}, "old done conversation without gate rows stays ungated after redo"
-    assert db.todo_gates(C2)[tid2]["reason"] == "原判定", "existing gate row is not overwritten"
+    assert len(db.summary(C1)["todos"]) == 2
+    assert gate_calls == []
+    assert db.todo_gates(C1) == {}
+
+
+def test_non_first_keep_resummarize_and_evaluate_tx_guard(tmp_path, monkeypatch):
+    """Non-first-done queue_summary(keep=True) (e.g. late audio / speaker edit) gates only new IDs,
+    and evaluate()'s write tx never overwrites existing gate rows or writes dropped todo IDs."""
+    t1 = {"owner": "我", "text": "第一条待办", "at": "2026-11-01T10:01:00.000", "quote": "明天发邮件"}
+    t2 = {"owner": "我", "text": "迟到新待办", "at": "2026-11-01T10:02:00.000", "quote": "明天寄快递"}
+    _setup(tmp_path, mode="on", todos1=[t1], lines1=[("10:01:00", "我", "明天发邮件"), ("10:02:00", "我", "明天寄快递")])
+    tid1 = db.todo_ids(C1, [t1])[0]
+    db.put_todo_gates([
+        {"todo": tid1, "conv": C1, "decision": "keep", "reason": "已有", "model": "m0", "prompt_version": 1, "fail_open": 0, "judged_at": "2026-11-01T10:31:00"},
+    ])
+
+    # Direct evaluate() when all todos are already gated returns [] without calling LLM
+    llm_calls = []
+
+    async def fail_if_called(*args, **kwargs):
+        llm_calls.append(True)
+        return {}, {}
+
+    monkeypatch.setattr(summary, "complete", fail_if_called)
+    assert anyio.run(todo_gate.evaluate, db.conversation(C1)) == []
+    assert llm_calls == []
+
+    # Non-first queue_summary(keep=True) adds t2 -> only t2 is sent to LLM and persisted
+    async def fake_summarize(c, tags):
+        return {
+            "conversation": C1,
+            "status": "done",
+            "prompt_version": 20,
+            "title": "迟到重算",
+            "summary": "s",
+            "todos": [dict(t1), dict(t2)],
+        }
+
+    seen_prompts = []
+
+    async def fake_complete(msgs, **kw):
+        seen_prompts.append(msgs[1]["content"])
+        return {
+            "results": [
+                {"idx": 1, "horizon": "deferred", "status": "open", "audience": "human", "relation": "me", "specificity": "concrete", "reason": "补判保留"}
+            ]
+        }, {"model": "m1"}
+
+    async def noop_resolve(c):
+        return None
+
+    monkeypatch.setattr(summaries.split, "due", lambda c: False)
+    monkeypatch.setattr(summaries, "summarize", fake_summarize)
+    monkeypatch.setattr(summary, "complete", fake_complete)
+    monkeypatch.setattr(summaries, "resolve_todos", noop_resolve)
+
+    async def run():
+        core.queue_summary(db.conversation(C1), keep=True)
+        async with anyio.create_task_group() as tg:
+            tenant.T().tg = tg
+            tg.start_soon(summaries.summarize_loop, tg)
+            for _ in range(100):
+                if len(db.todo_gates(C1)) == 2:
+                    break
+                await anyio.sleep(0.01)
+            tg.cancel_scope.cancel()
+
+    anyio.run(run)
+    assert len(seen_prompts) == 1 and "迟到新待办" in seen_prompts[0] and "第一条待办" not in seen_prompts[0]
+    gates = db.todo_gates(C1)
+    assert gates[tid1]["reason"] == "已有" and gates[tid1]["model"] == "m0"
+    new_tid = next(i for i in gates if i != tid1)
+    assert gates[new_tid]["reason"] == "补判保留"
+
+    # Concurrent tx guard 1: if another writer gates the todo mid-LLM, evaluate() does not overwrite it
+    t3 = {"owner": "我", "text": "并发测试待办", "at": "2026-11-01T10:03:00.000", "quote": "明天寄合同"}
+    with db.tx() as c:
+        cur_s = db.summary(C1)
+        cur_s["todos"].append({**t3, "id": f"{C1}:concurrent3"})
+        db.put_summary(cur_s, c)
+
+    async def race_complete(msgs, **kw):
+        db.put_todo_gates([
+            {"todo": f"{C1}:concurrent3", "conv": C1, "decision": "fold", "reason": "先到先得", "model": "m-race", "prompt_version": 1, "fail_open": 0, "judged_at": "2026-11-01T10:35:00"},
+        ])
+        return {
+            "results": [
+                {"idx": 1, "horizon": "deferred", "status": "open", "audience": "human", "relation": "me", "specificity": "concrete", "reason": "后到不应覆盖"}
+            ]
+        }, {"model": "m-late"}
+
+    monkeypatch.setattr(summary, "complete", race_complete)
+    assert anyio.run(todo_gate.evaluate, db.conversation(C1)) == []
+    assert db.todo_gate_row(f"{C1}:concurrent3")["reason"] == "先到先得"
+
+    # Concurrent tx guard 2: if a newer summary drops the candidate todo ID mid-LLM, no orphan gate row is written
+    t4 = {"owner": "我", "text": "会被新摘要删掉的待办", "at": "2026-11-01T10:04:00.000", "quote": "明天核对清单"}
+    with db.tx() as c:
+        cur_s = db.summary(C1)
+        cur_s["todos"].append({**t4, "id": f"{C1}:dropped4"})
+        db.put_summary(cur_s, c)
+
+    async def drop_mid_llm(msgs, **kw):
+        with db.tx() as c:
+            s_now = db.summary(C1)
+            s_now["todos"] = [td for td in s_now["todos"] if td.get("id") != f"{C1}:dropped4"]
+            db.put_summary(s_now, c)
+        return {
+            "results": [
+                {"idx": 1, "horizon": "deferred", "status": "open", "audience": "human", "relation": "me", "specificity": "concrete", "reason": "应被丢弃"}
+            ]
+        }, {"model": "m-drop"}
+
+    monkeypatch.setattr(summary, "complete", drop_mid_llm)
+    assert anyio.run(todo_gate.evaluate, db.conversation(C1)) == []
+    assert db.todo_gate_row(f"{C1}:dropped4") is None
+
+    # Concurrent tx guard 3: if summary status leaves 'done' mid-LLM (e.g. pending), nothing is written
+    t5 = {"owner": "我", "text": "状态变pending的待办", "at": "2026-11-01T10:05:00.000", "quote": "明天整理台账"}
+    with db.tx() as c:
+        cur_s = db.summary(C1)
+        cur_s["todos"].append({**t5, "id": f"{C1}:pending5"})
+        db.put_summary(cur_s, c)
+
+    async def pending_mid_llm(msgs, **kw):
+        with db.tx() as c:
+            s_now = db.summary(C1)
+            s_now["status"] = "pending"
+            db.put_summary(s_now, c)
+        return {
+            "results": [
+                {"idx": 1, "horizon": "deferred", "status": "open", "audience": "human", "relation": "me", "specificity": "concrete", "reason": "非done不写"}
+            ]
+        }, {"model": "m-pending"}
+
+    monkeypatch.setattr(summary, "complete", pending_mid_llm)
+    assert anyio.run(todo_gate.evaluate, db.conversation(C1)) == []
+    assert db.todo_gate_row(f"{C1}:pending5") is None
+
+
+def test_resummarize_l0_r2_dedups_new_id_against_existing_and_restored_gate(tmp_path, monkeypatch):
+    """When regeneration produces a new todo ID at the same (at, owner) as an already-gated explicit reminder
+    or a restored old todo (which preserve_todos appends at the end), L0 R2 still sees the gated item first,
+    folds the new duplicate as l0_same_conv_dup without calling LLM, and leaves existing rows and restored_at intact."""
+    t_rem_old = {
+        "owner": "我",
+        "text": "周一下午提交报销清单",
+        "due": "下周一",
+        "quote": "提醒我周一提交报销",
+        "at": "2026-11-01T10:01:00.000",
+    }
+    t_rem_dup = {
+        "owner": "我",
+        "text": "周一下午提交报销清单给财务",
+        "due": "下周一",
+        "quote": "提醒我周一交报销单",
+        "at": "2026-11-01T10:01:00.000",
+    }
+    t_restored_old = {
+        "owner": "我",
+        "text": "整理测试报告并发送给客户",
+        "due": "明天",
+        "quote": "明天把测试报告发给客户",
+        "at": "2026-11-01T10:02:00.000",
+    }
+    t_restored_reworded = {
+        "owner": "我",
+        "text": "整理测试报告并发送给客户确认",
+        "due": "明天",
+        "quote": "明天把测试报告发给客户确认",
+        "at": "2026-11-01T10:02:00.000",
+    }
+    _setup(
+        tmp_path,
+        mode="on",
+        todos1=[t_rem_old, t_restored_old],
+        lines1=[
+            ("10:01:00", "我", "提醒我周一提交报销"),
+            ("10:02:00", "我", "明天把测试报告发给客户"),
+        ],
+    )
+    tid_rem, tid_restored = db.todo_ids(C1, [t_rem_old, t_restored_old])
+    db.put_todo_gates([
+        {
+            "todo": tid_rem,
+            "conv": C1,
+            "decision": "keep",
+            "audience": "explicit_reminder",
+            "reason": "显式提醒白名单",
+            "model": None,
+            "prompt_version": 1,
+            "fail_open": 0,
+            "judged_at": "2026-11-01T10:31:00",
+        },
+        {
+            "todo": tid_restored,
+            "conv": C1,
+            "decision": "fold",
+            "reason": "旧折叠理由",
+            "model": "old-m",
+            "prompt_version": 1,
+            "fail_open": 0,
+            "judged_at": "2026-11-01T10:31:00",
+        },
+    ])
+    restored_row = db.set_todo_restored(tid_restored, True)
+    assert restored_row is not None and restored_row["restored_at"]
+
+    llm_called = []
+
+    async def fake_summarize(c, tags):
+        # Keeps t_rem_old, adds duplicate explicit reminder t_rem_dup at the same (at, owner),
+        # and rewords t_restored_old into t_restored_reworded (so preserve_todos puts the new ID
+        # ahead of the restored old ID appended at the end).
+        return {
+            "conversation": C1,
+            "status": "done",
+            "prompt_version": 20,
+            "title": "重算R2去重",
+            "summary": "s",
+            "todos": [dict(t_rem_old), dict(t_rem_dup), dict(t_restored_reworded)],
+        }
+
+    async def should_not_call_llm(*args, **kwargs):
+        llm_called.append(True)
+        return {}, {}
+
+    async def noop_resolve(c):
+        return None
+
+    monkeypatch.setattr(summaries.split, "due", lambda c: False)
+    monkeypatch.setattr(summaries, "summarize", fake_summarize)
+    monkeypatch.setattr(summary, "complete", should_not_call_llm)
+    monkeypatch.setattr(summaries, "resolve_todos", noop_resolve)
+
+    async def run():
+        await resummarize(C1)
+        async with anyio.create_task_group() as tg:
+            tenant.T().tg = tg
+            tg.start_soon(summaries.summarize_loop, tg)
+            for _ in range(200):
+                if len(db.todo_gates(C1)) == 4:
+                    break
+                await anyio.sleep(0.01)
+            tg.cancel_scope.cancel()
+
+    anyio.run(run)
+
+    # Verify preserve_todos actually placed t_restored_reworded BEFORE appended tid_restored
+    cur_todos = db.summary(C1)["todos"]
+    by_text = {td["text"]: td["id"] for td in cur_todos}
+    tid_rem_dup = by_text["周一下午提交报销清单给财务"]
+    tid_restored_dup = by_text["整理测试报告并发送给客户确认"]
+    ordered_ids = [td["id"] for td in cur_todos]
+    assert ordered_ids.index(tid_restored_dup) < ordered_ids.index(tid_restored)
+
+    # Both new duplicates were folded by L0 R2 with zero LLM calls; existing & restored rows untouched
+    assert llm_called == []
+    gates = db.todo_gates(C1)
+    assert set(gates) == {tid_rem, tid_restored, tid_rem_dup, tid_restored_dup}
+    assert gates[tid_rem]["decision"] == "keep" and gates[tid_rem]["judged_at"] == "2026-11-01T10:31:00"
+    assert gates[tid_restored]["decision"] == "fold" and gates[tid_restored]["reason"] == "旧折叠理由"
+    assert gates[tid_restored]["restored_at"] == restored_row["restored_at"]
+    assert gates[tid_rem_dup]["decision"] == "fold" and gates[tid_rem_dup]["l0_rule"] == "l0_same_conv_dup"
+    assert gates[tid_restored_dup]["decision"] == "fold" and gates[tid_restored_dup]["l0_rule"] == "l0_same_conv_dup"
 
 
 def test_evaluate_skips_write_when_revision_or_alias_changes_mid_llm(tmp_path, monkeypatch):
@@ -694,9 +1082,9 @@ def test_explicit_reminder_vocab_matches_system_prompt():
     assert audience_terms == todo_gate.EXPLICIT_REM, f"audience terms {audience_terms} != EXPLICIT_REM {todo_gate.EXPLICIT_REM}"
 
 
-def test_failed_summary_manual_redo_skips_gate_while_auto_retry_triggers_gate(tmp_path, monkeypatch):
-    """After a failed summary, manual redo (redo=True) must NOT run Gate (kills removing `not c.get('_redo')`);
-    automatic retry after a transient failure still counts as first completion and triggers Gate."""
+def test_failed_summary_manual_redo_and_auto_retry_both_trigger_gate(tmp_path, monkeypatch):
+    """After a failed summary, both manual redo (POST /api/conversation/{id}/summarize) and automatic retry
+    evaluate any un-gated todos once status reaches done."""
     t = db.open_db(tmp_path / "redo-fail.db")
     t.todo_gate = "on"
     with db.tx() as c:
@@ -762,13 +1150,13 @@ def test_failed_summary_manual_redo_skips_gate_while_auto_retry_triggers_gate(tm
     monkeypatch.setattr(anyio, "sleep", fast_sleep)
 
     async def run():
-        await resummarize(C1)  # failed -> manual redo=True
+        await resummarize(C1)  # failed -> manual redo
         core.queue_summary(db.conversation(C2))  # normal new conversation -> fails once, auto-retries
         async with anyio.create_task_group() as tg:
             t.tg = tg
             tg.start_soon(summaries.summarize_loop, tg)
             for _ in range(200):
-                if (db.summary(C1) or {}).get("status") == "done" and db.todo_gates(C2):
+                if db.todo_gates(C1) and db.todo_gates(C2):
                     break
                 await orig_sleep(0.01)
             tg.cancel_scope.cancel()
@@ -777,8 +1165,8 @@ def test_failed_summary_manual_redo_skips_gate_while_auto_retry_triggers_gate(tm
     assert (db.summary(C1) or {}).get("status") == "done"
     assert (db.summary(C2) or {}).get("status") == "done"
     assert c2_attempts == 2, "C2 must fail once and succeed on automatic retry"
-    assert gate_calls == [C2], f"only auto-retried first summary C2 should run Gate, got {gate_calls}"
-    assert db.todo_gates(C1) == {}, "failed -> manual redo must never run Gate"
+    assert set(gate_calls) == {C1, C2}, f"both manual redo and auto-retry should run Gate, got {gate_calls}"
+    assert len(db.todo_gates(C1)) == 1, "failed -> manual redo must persist gate verdict"
     assert len(db.todo_gates(C2)) == 1, "auto-retry first done must persist gate verdict"
 
 

@@ -1,8 +1,9 @@
 """Todo admission gate (PR2): deterministic L0-final pre-filter + 5-dimensional LLM Gate.
 
 Runs asynchronously after a conversation's summary finishes (only when the tenant's `todo_gate` is `shadow` or `on` and
-the summary has candidate todos). Raw `summary["todos"]` are never deleted or mutated; gate verdicts are stored in the
-`todo_gate` table, and any error, timeout or malformed reply fails open (keeps the todo). Never backfills history.
+the done summary has un-gated candidate todos). Only un-gated todo IDs are evaluated; prior verdicts and `restored_at`
+stay intact. Raw `summary["todos"]` are never deleted or mutated; gate verdicts are stored in the `todo_gate` table,
+and any error, timeout or malformed reply fails open (keeps the todo). Never auto-backfills untouched history on startup.
 """
 from __future__ import annotations
 
@@ -414,6 +415,14 @@ def active() -> bool:
     return T().todo_gate == "on"
 
 
+def has_ungated(conv_id: str, todos: list[dict[str, Any]] | None) -> bool:
+    """True when the conversation has at least one todo id without a todo_gate row."""
+    if not todos:
+        return False
+    existing = db.todo_gates(conv_id)
+    return any(tid not in existing for tid in db.todo_ids(conv_id, todos))
+
+
 def _prior_quotes(conv: dict[str, Any]) -> list[tuple[str, str | None, str]]:
     start_dt = _parse_dt(conv.get("start"))
     if not start_dt:
@@ -434,11 +443,12 @@ async def evaluate(
     rows: list[dict[str, Any]] | None = None,
     expected_revision: Any = _UNSET,
 ) -> list[dict[str, Any]]:
-    """Run L0-final + 5-dim LLM Gate on a conversation's candidate todos and persist metadata.
+    """Run L0-final + 5-dim LLM Gate on a conversation's un-gated candidate todos and persist metadata.
 
-    Only runs when tenant `todo_gate` is `shadow` or `on` and the conversation's done summary has todos.
+    Only runs when tenant `todo_gate` is `shadow` or `on` and the conversation's done summary has un-gated todos.
+    Already-gated todo IDs (including owner-restored ones) are skipped and never overwritten.
     Never modifies or deletes raw `summary["todos"]`. Any LLM/timeout/parse failure fails open (keeps).
-    Checks conversation alias and revision inside the write transaction before persisting any gate rows.
+    Checks conversation alias, revision, current summary todos, and existing gate rows inside the write transaction.
     """
     if not on():
         return []
@@ -451,8 +461,15 @@ async def evaluate(
         return []
 
     tids = db.todo_ids(conv["id"], todos)
-    items = list(zip(tids, todos))
-    l0 = run_l0_final(conv["id"], conv.get("start"), items, prior_quotes=_prior_quotes(conv))
+    existing = db.todo_gates(conv["id"])
+    all_items = list(zip(tids, todos))
+    gated_items = [(tid, t) for tid, t in all_items if tid in existing]
+    items = [(tid, t) for tid, t in all_items if tid not in existing]
+    if not items:
+        return []
+    # Pass already-gated todos first so R2 (l0_same_conv_dup) sees them—including restored items
+    # appended by preserve_todos—while only un-gated items proceed to LLM and DB writes.
+    l0 = run_l0_final(conv["id"], conv.get("start"), gated_items + items, prior_quotes=_prior_quotes(conv))
     now = dt.datetime.now().isoformat(timespec="seconds")
     lang = T().lang
 
@@ -552,5 +569,13 @@ async def evaluate(
         cur_rev = json.loads(rev_row[0]) if rev_row and rev_row[0] is not None else None
         if cur_rev != revision:
             return []
-        db.put_todo_gates(out_rows, tx)
-    return out_rows
+        s_row = tx.execute("SELECT body FROM summaries WHERE conversation = ? AND status = 'done'", (conv["id"],)).fetchone()
+        if not s_row:
+            return []
+        cur_tids = set(db.todo_ids(conv["id"], json.loads(s_row[0]).get("todos") or []))
+        existing_in_tx = {r[0] for r in tx.execute("SELECT todo FROM todo_gate WHERE conv = ?", (conv["id"],))}
+        to_write = [r for r in out_rows if r["todo"] in cur_tids and r["todo"] not in existing_in_tx]
+        if not to_write:
+            return []
+        db.put_todo_gates(to_write, tx)
+    return to_write
