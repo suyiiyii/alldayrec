@@ -77,20 +77,11 @@ enum Words {
   }
 
   static func symbol(_ s: S) -> String {
-    switch s.mode {
-    case .paused: return "pause.fill"
-    case .away: return "antenna.radiowaves.left.and.right.slash"
-    case .idle: return "mic.slash.fill"
-    case .recording: return s.source == "ble" ? "waveform" : "mic.fill"
-    }
+    GlanceModel.modeSymbol(mode: s.mode, source: s.source)
   }
 
   static func batterySymbol(_ p: Int) -> String {
-    if p >= 88 { return "battery.100" }
-    if p >= 63 { return "battery.75" }
-    if p >= 38 { return "battery.50" }
-    if p >= 13 { return "battery.25" }
-    return "battery.0"
+    GlanceModel.batterySymbol(p)
   }
 
   /// 对话中 · 2 人 · 已说 3 分钟, or 已生成纪要 · 2 条待办 after it.
@@ -103,30 +94,33 @@ enum Words {
     return t("已生成纪要", "Notes ready") + (c.todos > 0 ? t(" · \(c.todos) 条待办", " · \(c.todos) to-dos") : "")
   }
 
-  /// What is wrong right now, in 2-3 characters for the compact presentation; nil when everything is calm.
-  static func compactAlert(_ s: S) -> String? {
-    switch s.mode {
+  static func alertText(_ kind: GlanceAlertKind) -> String {
+    switch kind {
     case .away: return t("断连", "Away")
     case .idle: return t("未录", "Idle")
+    case .blocked: return t("受阻", "Blocked")
+    case .failing: return t("失败", "Failed")
     case .paused: return t("暂停", "Paused")
-    case .recording: break
+    case .stalled: return t("停滞", "Stalled")
+    case .backlog: return t("积压", "Backlog")
     }
-    if let issue = s.uploadIssue {
-      switch issue {
-      case .blocked: return t("受阻", "Blocked")
-      case .failing: return t("失败", "Failed")
-      case .backlog: return t("积压", "Waiting")
-      }
+  }
+
+  static func compactTrailing(_ trailing: GlanceCompactTrailing, limited: Bool) -> String {
+    switch trailing {
+    case .alert(let kind): return alertText(kind)
+    case .lowBattery(let p): return "\(p)%"
+    case .today(let sec): return limited ? todayTiny(sec) : todayShort(sec)
+    case .battery(let p): return "\(p)%"
+    case .recording: return t("录音", "Rec")
     }
-    if let b = s.battery, b <= GlanceModel.lowBattery { return "\(b)%" }
-    if s.behindS >= GlanceModel.backlogBehindS { return t("积压", "Waiting") }
-    return nil
   }
 
   static func issueText(_ issue: GlanceIssue) -> String {
     switch issue {
     case .blocked: return t("上传受阻", "Upload blocked")
     case .failing: return t("上传失败", "Upload failing")
+    case .stalled: return t("同步停滞", "Sync stalled")
     case .backlog: return t("有积压", "Backlog")
     }
   }
@@ -146,25 +140,33 @@ struct GlanceChip: Identifiable {
 @available(iOS 17.0, *)
 extension Words {
   static func chips(_ s: S, stale: Bool) -> [GlanceChip] {
-    var out: [GlanceChip] = []
-    if let issue = s.uploadIssue, issue == .blocked || issue == .failing {
-      out.append(GlanceChip(id: "upload", symbol: "exclamationmark.triangle.fill", text: issueText(issue), tone: .bad))
-    }
     // 标记这一刻 already turns the button green 已标记; no duplicate chip.
-    if let b = s.battery {
-      out.append(GlanceChip(id: "battery", symbol: batterySymbol(b), text: "\(b)%",
-                            tone: b <= GlanceModel.lowBattery ? .warn : .neutral))
+    GlanceModel.chipKinds(s, stale: stale).map { kind in
+      switch kind {
+      case .uploadBlocked:
+        return GlanceChip(id: "upload", symbol: "exclamationmark.triangle.fill", text: issueText(.blocked), tone: .bad)
+      case .uploadFailing:
+        return GlanceChip(id: "upload", symbol: "exclamationmark.triangle.fill", text: issueText(.failing), tone: .bad)
+      case .battery(let b, let low):
+        return GlanceChip(id: "battery", symbol: batterySymbol(b), text: "\(b)%", tone: low ? .warn : .neutral)
+      case .stale:
+        return GlanceChip(id: "stale", symbol: "clock.badge.exclamationmark", text: t("状态未更新", "Not updated"), tone: .warn)
+      case .syncStalled(let behindS):
+        let text = behindS >= GlanceModel.syncProgressMinS
+          ? t("同步停滞 · \(span(behindS))", "Sync stalled · \(span(behindS))")
+          : issueText(.stalled)
+        return GlanceChip(id: "stalled", symbol: "exclamationmark.triangle.fill", text: text, tone: .warn)
+      case .recorderSync(let behindS, let warn):
+        return GlanceChip(id: "recorder", symbol: "arrow.triangle.2.circlepath",
+                          text: t("设备上还有 \(span(behindS))", "\(span(behindS)) on recorder"),
+                          tone: warn ? .warn : .neutral)
+      case .phoneQueue(let pieces, let ageS):
+        let text = pieces > 0
+          ? t("待上传 \(pieces) 块 · 已等 \(span(ageS))", "\(pieces) queued · waiting \(span(ageS))")
+          : issueText(.backlog)
+        return GlanceChip(id: "pending", symbol: "arrow.up.circle", text: text, tone: .warn)
+      }
     }
-    if stale { out.append(GlanceChip(id: "stale", symbol: "clock.badge.exclamationmark", text: t("状态未更新", "Not updated"), tone: .warn)) }
-    if s.behindS >= GlanceModel.backlogBehindS {
-      out.append(GlanceChip(id: "recorder", symbol: "arrow.triangle.2.circlepath", text: t("设备上还有 \(span(s.behindS))", "\(span(s.behindS)) on recorder"), tone: .warn))
-    }
-    if s.uploadIssue == .backlog || (s.pendingPieces > 0 && s.pendingAgeS >= 60) {
-      let text = s.pendingPieces > 0 ? t("待上传 \(s.pendingPieces) 块 · 已等 \(span(s.pendingAgeS))", "\(s.pendingPieces) queued · waiting \(span(s.pendingAgeS))")
-        : t("有积压", "Backlog")
-      out.append(GlanceChip(id: "pending", symbol: "arrow.up.circle", text: text, tone: .warn))
-    }
-    return out
   }
 }
 
@@ -205,7 +207,8 @@ struct GlancePalette {
 
 @available(iOS 17.0, *)
 private func severity(_ s: RecordingAttributes.ContentState) -> GlanceSeverity {
-  GlanceModel.severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS)
+  GlanceModel.severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
+                       behindDeferred: s.behindDeferred)
 }
 
 @available(iOS 17.0, *)
@@ -399,10 +402,11 @@ private struct CompactLeading: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)  // the Dynamic Island is always black
-    let tone = p.severityColor(severity(s))
+    let spec = GlanceModel.islandSpec(s)
+    let tone = p.severityColor(spec.severity)
     ZStack {
       Circle().fill(tone.opacity(0.25))
-      Image(systemName: severity(s) == .normal ? Words.symbol(s) : (s.uploadIssue != nil ? "exclamationmark" : Words.symbol(s)))
+      Image(systemName: spec.leadingSymbol)
         .font(.system(.caption, design: .rounded, weight: .bold))
         .foregroundStyle(tone)
     }.frame(width: 24, height: 24)
@@ -439,22 +443,21 @@ private struct CompactTrailingContent: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)  // the Dynamic Island is always black
-    let sev = severity(s)
-    let tone = p.severityColor(sev)
-    if let alert = Words.compactAlert(s) {
-      // Compact trailing sits beside the camera cutout: 2-3 characters, no second icon (compact leading has it).
-      Text(alert)
-        .font(.system(.caption2, design: .rounded, weight: .bold))
-        .foregroundStyle(tone).lineLimit(1).minimumScaleFactor(0.75)
-        .frame(maxWidth: 44, alignment: .trailing)
-    } else if s.todayS > 0 {
-      Text(limited ? Words.todayTiny(s.todayS) : Words.todayShort(s.todayS))
-        .font(.system(.caption2, design: .rounded, weight: .semibold)).monospacedDigit()
-        .foregroundStyle(tone).lineLimit(1).minimumScaleFactor(0.75).frame(maxWidth: 44, alignment: .trailing)
-    } else {
-      Text(s.battery.map { "\($0)%" } ?? "").font(.system(.caption2, design: .rounded, weight: .semibold))
-        .foregroundStyle(tone).lineLimit(1)
-    }
+    let spec = GlanceModel.islandSpec(s)
+    let tone = p.severityColor(spec.severity)
+    let emphasized: Bool = {
+      switch spec.trailing {
+      case .alert, .lowBattery: return true
+      case .today, .battery, .recording: return false
+      }
+    }()
+    Text(Words.compactTrailing(spec.trailing, limited: limited))
+      .font(.system(.caption2, design: .rounded, weight: emphasized ? .bold : .semibold))
+      .monospacedDigit()
+      .foregroundStyle(tone)
+      .lineLimit(1)
+      .minimumScaleFactor(0.75)
+      .frame(maxWidth: 48, alignment: .trailing)
   }
 }
 
@@ -464,11 +467,13 @@ struct MinimalView: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)  // the Dynamic Island is always black
-    let tone = p.severityColor(severity(s))
+    let spec = GlanceModel.islandSpec(s)
+    let tone = p.severityColor(spec.severity)
     ZStack {
       Circle().fill(tone.opacity(0.25))
-      Image(systemName: severity(s) == .normal ? Words.symbol(s) : "exclamationmark.triangle.fill")
-        .font(.system(.caption, design: .rounded, weight: .bold)).foregroundStyle(tone)
+      Image(systemName: spec.minimalSymbol)
+        .font(.system(.caption, design: .rounded, weight: .bold))
+        .foregroundStyle(tone)
     }.frame(width: 24, height: 24)
   }
 }
