@@ -16,6 +16,7 @@ target_sources(app PRIVATE
     src/button.c
     src/speaker.c
     src/lr_store.c
+    src/lr_find.c
     src/lr_log.c
     src/lr_power.c
     src/usb.c
