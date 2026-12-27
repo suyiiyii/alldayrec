@@ -2677,6 +2677,132 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'知道了'**
   String get beanBleSlowDismiss;
+
+  /// No description provided for @telemetryConsentTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'参与匿名崩溃与性能诊断'**
+  String get telemetryConsentTitle;
+
+  /// No description provided for @telemetryConsentBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'仅发送去隐私后的崩溃堆栈与基础运行诊断，不含录音、文字、人名或服务器地址；随时可在设置中关闭或预览原文。'**
+  String get telemetryConsentBody;
+
+  /// No description provided for @telemetrySection.
+  ///
+  /// In zh, this message translates to:
+  /// **'诊断与崩溃报告'**
+  String get telemetrySection;
+
+  /// No description provided for @telemetryToggleTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'匿名崩溃与性能诊断'**
+  String get telemetryToggleTitle;
+
+  /// No description provided for @telemetryToggleSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'仅发送脱敏后的崩溃堆栈与每日匿名健康摘要，不含录音、转写或服务器地址；关闭后立即停止外发。'**
+  String get telemetryToggleSub;
+
+  /// No description provided for @telemetryPreviewTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'查看上报原文预览'**
+  String get telemetryPreviewTitle;
+
+  /// No description provided for @telemetryPreviewSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'查看实际发送的诊断心跳与崩溃报告字段'**
+  String get telemetryPreviewSub;
+
+  /// No description provided for @telemetryPreviewStatus.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前状态'**
+  String get telemetryPreviewStatus;
+
+  /// No description provided for @telemetryStatusOn.
+  ///
+  /// In zh, this message translates to:
+  /// **'已开启'**
+  String get telemetryStatusOn;
+
+  /// No description provided for @telemetryStatusOff.
+  ///
+  /// In zh, this message translates to:
+  /// **'已关闭'**
+  String get telemetryStatusOff;
+
+  /// No description provided for @telemetryChannelLabel.
+  ///
+  /// In zh, this message translates to:
+  /// **'分发渠道'**
+  String get telemetryChannelLabel;
+
+  /// No description provided for @telemetryEndpointLabel.
+  ///
+  /// In zh, this message translates to:
+  /// **'中转主机'**
+  String get telemetryEndpointLabel;
+
+  /// No description provided for @telemetryLastSentLabel.
+  ///
+  /// In zh, this message translates to:
+  /// **'最近诊断心跳'**
+  String get telemetryLastSentLabel;
+
+  /// No description provided for @telemetryNotSentYet.
+  ///
+  /// In zh, this message translates to:
+  /// **'尚未发送'**
+  String get telemetryNotSentYet;
+
+  /// No description provided for @telemetryTestFlightNote.
+  ///
+  /// In zh, this message translates to:
+  /// **'TestFlight 试跑版不采集 daily_ephemeral_id（置为 null）。'**
+  String get telemetryTestFlightNote;
+
+  /// No description provided for @telemetryHeartbeatHeading.
+  ///
+  /// In zh, this message translates to:
+  /// **'每日匿名诊断心跳（Schema v1）'**
+  String get telemetryHeartbeatHeading;
+
+  /// No description provided for @telemetryCrashHeading.
+  ///
+  /// In zh, this message translates to:
+  /// **'崩溃报告脱敏示例（白名单重建）'**
+  String get telemetryCrashHeading;
+
+  /// No description provided for @telemetryCopy.
+  ///
+  /// In zh, this message translates to:
+  /// **'复制'**
+  String get telemetryCopy;
+
+  /// No description provided for @telemetryCopied.
+  ///
+  /// In zh, this message translates to:
+  /// **'已复制原文'**
+  String get telemetryCopied;
+
+  /// No description provided for @telemetryPreviewLoadFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'无法加载预览，请重试'**
+  String get telemetryPreviewLoadFailed;
+
+  /// No description provided for @telemetryRetry.
+  ///
+  /// In zh, this message translates to:
+  /// **'重试'**
+  String get telemetryRetry;
 }
 
 class _AppLocalizationsDelegate

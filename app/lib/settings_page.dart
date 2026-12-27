@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'l10n/app_localizations.dart';
 import 'qr_scan_page.dart';
 import 'settings.dart';
+import 'telemetry.dart';
+import 'telemetry_preview_page.dart';
 
 class SettingsPage extends StatefulWidget {
   final Settings settings;
@@ -19,6 +21,45 @@ class _SettingsPageState extends State<SettingsPage> {
       token = TextEditingController(text: widget.settings.token);
   late bool archive = widget.settings.archive, glance = widget.settings.glance;
   bool showToken = false;
+  bool telemetryEnabled = false;
+  bool telemetryLoading = Telemetry.instance.config.isConfigured;
+  bool telemetryBusy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (Telemetry.instance.config.isConfigured) {
+      Telemetry.instance.readStoredEnabled().then((v) {
+        if (mounted) {
+          setState(() {
+            telemetryEnabled = v;
+            telemetryLoading = false;
+          });
+        }
+      }).catchError((_) {
+        if (mounted) setState(() => telemetryLoading = false);
+      });
+    }
+  }
+
+  Future<void> _toggleTelemetry(bool value) async {
+    if (telemetryLoading || telemetryBusy) return;
+    final prev = telemetryEnabled;
+    setState(() {
+      telemetryEnabled = value;
+      telemetryBusy = true;
+    });
+    try {
+      final effective = await Telemetry.instance.setEnabled(value);
+      if (mounted && value && !effective) {
+        setState(() => telemetryEnabled = prev);
+      }
+    } catch (_) {
+      if (mounted) setState(() => telemetryEnabled = prev);
+    } finally {
+      if (mounted) setState(() => telemetryBusy = false);
+    }
+  }
 
   Future<void> _save() async {
     FocusScope.of(context).unfocus();
@@ -103,6 +144,33 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         ]),
       ),
+      if (Telemetry.instance.config.isConfigured) ...[
+        section(l.telemetrySection),
+        Card.outlined(
+          margin: EdgeInsets.zero,
+          child: Column(children: [
+            SwitchListTile(
+              key: const Key('settings_telemetry_switch'),
+              title: Text(l.telemetryToggleTitle),
+              subtitle: Text(l.telemetryToggleSub),
+              value: telemetryEnabled,
+              onChanged: (telemetryLoading || telemetryBusy) ? null : _toggleTelemetry,
+            ),
+            const Divider(height: 1),
+            ListTile(
+              key: const Key('settings_telemetry_preview_tile'),
+              leading: const Icon(Icons.data_object_rounded),
+              title: Text(l.telemetryPreviewTitle),
+              subtitle: Text(l.telemetryPreviewSub),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: () => Navigator.push<void>(
+                context,
+                MaterialPageRoute(builder: (_) => const TelemetryPreviewPage()),
+              ),
+            ),
+          ]),
+        ),
+      ],
       const SizedBox(height: 24),
       FilledButton(onPressed: _save, style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)), child: Text(l.save)),
     ]);

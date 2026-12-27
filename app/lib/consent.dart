@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'l10n/app_localizations.dart';
 import 'recorder.dart';
+import 'telemetry.dart';
 
 /// The docs site's privacy policy in the app's language (App Store 5.1.1(i): findable in the app), in the system browser:
 /// its links lead on to other sites, and the app's WebViews show only the server's pages.
@@ -56,16 +57,43 @@ class Consent extends StatefulWidget {
 
 class _ConsentState extends State<Consent> {
   bool? agreed;  // null: not read yet
+  bool telemetryOptIn = true;  // default checked on onboarding; strictly zero init until user confirms
+  bool _submitting = false;
 
   @override
   void initState() {
     super.initState();
-    SharedPreferences.getInstance().then((p) => mounted ? setState(() => agreed = p.getBool('consented') ?? false) : null);
+    SharedPreferences.getInstance().then((p) async {
+      final hasConsented = p.getBool('consented') ?? false;
+      if (hasConsented) {
+        // Subsequent launch: apply previously confirmed choice (existing upgrades default to false).
+        // Fail-open: telemetry errors must never wedge startup on a blank screen.
+        try {
+          await Telemetry.instance.applyStoredConsent(prefs: p);
+        } catch (_) {}
+      }
+      if (mounted) setState(() => agreed = hasConsented);
+    }).catchError((_) {
+      if (mounted) setState(() => agreed = false);
+    });
   }
 
   Future<void> _agree() async {
-    await (await SharedPreferences.getInstance()).setBool('consented', true);
-    if (mounted) setState(() => agreed = true);
+    if (_submitting) return;
+    setState(() => _submitting = true);
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setBool('consented', true);
+      if (Telemetry.instance.config.isConfigured) {
+        // Fail-open: telemetry errors must never block entering the app.
+        try {
+          await Telemetry.instance.setEnabled(telemetryOptIn, prefs: p);
+        } catch (_) {}
+      }
+      if (mounted) setState(() => agreed = true);
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
   }
 
   @override
@@ -73,6 +101,7 @@ class _ConsentState extends State<Consent> {
     if (agreed == true) return widget.child;
     if (agreed == null) return const Scaffold();
     final l = AppLocalizations.of(context), t = Theme.of(context);
+    final showTelemetry = Telemetry.instance.config.isConfigured;
     Widget point(IconData icon, String text) => ListTile(
         contentPadding: EdgeInsets.zero, leading: Icon(icon, color: t.colorScheme.primary), title: Text(text));
     return Scaffold(
@@ -84,11 +113,29 @@ class _ConsentState extends State<Consent> {
           point(Icons.graphic_eq_rounded, l.consentEngines),
           point(Icons.mic_none_rounded, l.consentBackground),
           point(Icons.record_voice_over_outlined, l.consentPeople),
+          if (showTelemetry) ...[
+            const SizedBox(height: 12),
+            Card.outlined(
+              margin: EdgeInsets.zero,
+              child: CheckboxListTile(
+                key: const Key('consent_telemetry_checkbox'),
+                controlAffinity: ListTileControlAffinity.leading,
+                value: telemetryOptIn,
+                onChanged: _submitting ? null : (v) => setState(() => telemetryOptIn = v ?? false),
+                title: Text(l.telemetryConsentTitle),
+                subtitle: Text(l.telemetryConsentBody),
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           Align(alignment: AlignmentDirectional.centerStart,
               child: TextButton(onPressed: () => openPrivacyPolicy(context), child: Text(l.privacyPolicy))),
           const SizedBox(height: 16),
-          FilledButton(onPressed: _agree, child: Text(l.consentAgree)),
+          FilledButton(
+            key: const Key('consent_agree_button'),
+            onPressed: _submitting ? null : _agree,
+            child: Text(l.consentAgree),
+          ),
         ]),
       ),
     );

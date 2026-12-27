@@ -1593,4 +1593,75 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get beanBleSlowDismiss => 'Got it';
+
+  @override
+  String get telemetryConsentTitle =>
+      'Share anonymous crash & diagnostic reports';
+
+  @override
+  String get telemetryConsentBody =>
+      'Sends only stripped crash stacks and basic health diagnostics—never audio, transcripts, names, or server URLs. You can turn this off or preview the payload anytime in Settings.';
+
+  @override
+  String get telemetrySection => 'Crash & diagnostic reports';
+
+  @override
+  String get telemetryToggleTitle => 'Anonymous crash & diagnostic reports';
+
+  @override
+  String get telemetryToggleSub =>
+      'Sends stripped crash stacks and a daily anonymous health summary; never audio, transcripts, or server URLs. Turning off stops all sending immediately.';
+
+  @override
+  String get telemetryPreviewTitle => 'Preview report payload';
+
+  @override
+  String get telemetryPreviewSub =>
+      'Inspect the exact JSON fields sent for heartbeats and crashes';
+
+  @override
+  String get telemetryPreviewStatus => 'Status';
+
+  @override
+  String get telemetryStatusOn => 'Enabled';
+
+  @override
+  String get telemetryStatusOff => 'Disabled';
+
+  @override
+  String get telemetryChannelLabel => 'Channel';
+
+  @override
+  String get telemetryEndpointLabel => 'Relay host';
+
+  @override
+  String get telemetryLastSentLabel => 'Last diagnostic heartbeat';
+
+  @override
+  String get telemetryNotSentYet => 'Not sent yet';
+
+  @override
+  String get telemetryTestFlightNote =>
+      'TestFlight builds omit daily_ephemeral_id (set to null).';
+
+  @override
+  String get telemetryHeartbeatHeading =>
+      'Daily anonymous heartbeat (Schema v1)';
+
+  @override
+  String get telemetryCrashHeading =>
+      'Sanitized crash sample (whitelist output)';
+
+  @override
+  String get telemetryCopy => 'Copy';
+
+  @override
+  String get telemetryCopied => 'Payload copied';
+
+  @override
+  String get telemetryPreviewLoadFailed =>
+      'Couldn\'t load the preview, tap to retry';
+
+  @override
+  String get telemetryRetry => 'Retry';
 }

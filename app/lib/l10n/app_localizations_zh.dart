@@ -1528,4 +1528,70 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get beanBleSlowDismiss => '知道了';
+
+  @override
+  String get telemetryConsentTitle => '参与匿名崩溃与性能诊断';
+
+  @override
+  String get telemetryConsentBody =>
+      '仅发送去隐私后的崩溃堆栈与基础运行诊断，不含录音、文字、人名或服务器地址；随时可在设置中关闭或预览原文。';
+
+  @override
+  String get telemetrySection => '诊断与崩溃报告';
+
+  @override
+  String get telemetryToggleTitle => '匿名崩溃与性能诊断';
+
+  @override
+  String get telemetryToggleSub =>
+      '仅发送脱敏后的崩溃堆栈与每日匿名健康摘要，不含录音、转写或服务器地址；关闭后立即停止外发。';
+
+  @override
+  String get telemetryPreviewTitle => '查看上报原文预览';
+
+  @override
+  String get telemetryPreviewSub => '查看实际发送的诊断心跳与崩溃报告字段';
+
+  @override
+  String get telemetryPreviewStatus => '当前状态';
+
+  @override
+  String get telemetryStatusOn => '已开启';
+
+  @override
+  String get telemetryStatusOff => '已关闭';
+
+  @override
+  String get telemetryChannelLabel => '分发渠道';
+
+  @override
+  String get telemetryEndpointLabel => '中转主机';
+
+  @override
+  String get telemetryLastSentLabel => '最近诊断心跳';
+
+  @override
+  String get telemetryNotSentYet => '尚未发送';
+
+  @override
+  String get telemetryTestFlightNote =>
+      'TestFlight 试跑版不采集 daily_ephemeral_id（置为 null）。';
+
+  @override
+  String get telemetryHeartbeatHeading => '每日匿名诊断心跳（Schema v1）';
+
+  @override
+  String get telemetryCrashHeading => '崩溃报告脱敏示例（白名单重建）';
+
+  @override
+  String get telemetryCopy => '复制';
+
+  @override
+  String get telemetryCopied => '已复制原文';
+
+  @override
+  String get telemetryPreviewLoadFailed => '无法加载预览，请重试';
+
+  @override
+  String get telemetryRetry => '重试';
 }
