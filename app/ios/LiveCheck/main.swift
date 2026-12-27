@@ -359,13 +359,28 @@ do {
         "upload failure outranks paused so red icon and text match")
 }
 
-// 8. Connected but not recording (.idle) -> red mic.slash.fill across compact and minimal
+// 8. Connected but not recording (.idle) -> red mic.slash.fill across compact and minimal; red upload alerts outrank idle
 do {
   let st = GlanceState(mode: .idle, source: "ble", battery: 92, todayS: 18_300)
   check(GlanceModel.islandSpec(st),
         GlanceIslandSpec(severity: .alert, leadingSymbol: "mic.slash.fill",
                          minimalSymbol: "mic.slash.fill", trailing: .alert(.idle)),
         "idle uses mic.slash.fill across compact and minimal")
+
+  let idleFail = GlanceState(mode: .idle, source: "ble", battery: 92, uploadIssue: .failing, todayS: 18_300)
+  check(GlanceModel.islandSpec(idleFail),
+        GlanceIslandSpec(severity: .alert, leadingSymbol: "exclamationmark",
+                         minimalSymbol: "exclamationmark.triangle.fill", trailing: .alert(.failing)),
+        "upload failing outranks idle so the compact island explains why it stayed up")
+  check(GlanceModel.chipKinds(idleFail, stale: false), [.uploadFailing, .battery(92, low: false)], "idle failing chip")
+
+  let idleBlock = GlanceState(mode: .idle, source: "ble", battery: 92, uploadIssue: .blocked, todayS: 18_300)
+  check(GlanceModel.islandSpec(idleBlock),
+        GlanceIslandSpec(severity: .alert, leadingSymbol: "exclamationmark",
+                         minimalSymbol: "exclamationmark.triangle.fill", trailing: .alert(.blocked)),
+        "upload blocked outranks idle")
+  check(GlanceLink.url(source: "ble", uploadIssue: idleBlock.uploadIssue?.rawValue)?.absoluteString,
+        "alldayrec://upload", "idle upload blocked opens upload page")
 }
 
 // 9. Upload failing / blocked while recording -> red alert
@@ -531,6 +546,173 @@ p = GlanceModel.plan(recording: true, activities: [.init(startedAt: t0.addingTim
                      pendingTarget: t0.addingTimeInterval(hour), appActive: true, supportsScheduled: true, now: t0.addingTimeInterval(2 * hour))
 check(p.endPending, true, "expired pending cancelled")
 check(p.startNow, true, "foreground starts after expired pending")
+
+// MARK: idle auto-dismiss (GlanceIdleWatch)
+
+do {
+  let d = GlanceModel.idleDismissS
+  check(d, 60, "idle dismiss constant is 60 s")
+  let i0 = Date(timeIntervalSince1970: 1_800_000_000)
+  let act = GlanceActivity(startedAt: i0, state: .active)
+  let pendAt = i0.addingTimeInterval(8 * hour + gap)
+  let pend = GlanceActivity(startedAt: pendAt, state: .pending)
+
+  // 1. Recording (including normal sync, stalled, backlog, low battery): always kept alive and idle timer stays nil
+  var w = GlanceIdleWatch()
+  check(w.shouldShow(mode: .recording, uploadIssue: nil, hasActivity: true, now: i0), true, "recording shown")
+  check(w.idleSince, nil, "recording has no idle start")
+  check(w.shouldShow(mode: .recording, uploadIssue: .stalled, hasActivity: true, now: i0.addingTimeInterval(d * 2)), true,
+        "recording with stalled sync shown")
+  check(w.shouldShow(mode: .recording, uploadIssue: .backlog, hasActivity: true, now: i0.addingTimeInterval(d * 3)), true,
+        "recording with backlog shown")
+
+  // 2. Brief stop (< 60 s) then resume: no endAll, no startNow, no flicker; next stop gets a fresh 60 s window
+  w.reset()
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0), true, "idle t=0 kept")
+  check(w.idleSince, i0, "idle start recorded")
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(d - 1)), true,
+        "idle at 59 s still kept")
+  let briefPlan = GlanceModel.plan(recording: true, activities: [act], pendingTarget: nil,
+                                   appActive: false, supportsScheduled: true, now: i0.addingTimeInterval(d - 1))
+  check(briefPlan.endAll, false, "brief stop does not end card")
+  check(briefPlan.startNow, false, "brief stop does not recreate card")
+  check(briefPlan.update, true, "brief stop updates existing card in place")
+  check(w.shouldShow(mode: .recording, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(d - 0.5)), true,
+        "resume before 60 s keeps card")
+  check(w.idleSince, nil, "resume resets idle timer")
+  let tSecond = i0.addingTimeInterval(100)
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: tSecond), true, "second stop starts fresh")
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: tSecond.addingTimeInterval(d - 1)), true,
+        "second stop 59 s kept")
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: tSecond.addingTimeInterval(d)), false,
+        "second stop 60 s dismissed")
+
+  // 3. Idle >= 60 s (no red upload alert): ends both active and pending cards; foreground revisit while still idle
+  //    or cold launch while idle never starts a new card
+  w.reset()
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0), true, "idle starts")
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(d - 0.1)), true,
+        "idle just under 60 s still kept")
+  let keepAt60 = w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(d))
+  check(keepAt60, false, "idle at 60 s dismisses")
+  let endPlan = GlanceModel.plan(recording: keepAt60, activities: [act, pend], pendingTarget: pendAt,
+                                 appActive: false, supportsScheduled: true, now: i0.addingTimeInterval(d))
+  check(endPlan.endAll, true, "idle >= 60 s ends active and pending activities")
+  check(endPlan.startNow, false, "idle >= 60 s does not start")
+
+  // Reopening the app in foreground while still idle does not recreate the card
+  let fgWhileIdle = w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: false, now: i0.addingTimeInterval(d + 30))
+  check(fgWhileIdle, false, "still idle with no card stays hidden")
+  let fgIdlePlan = GlanceModel.plan(recording: fgWhileIdle, activities: [], pendingTarget: nil,
+                                    appActive: true, supportsScheduled: true, now: i0.addingTimeInterval(d + 30))
+  check(fgIdlePlan.startNow, false, "foreground while idle does not start a card")
+
+  // Cold launch while already idle (fresh watch, no existing activity) does not start a 60 s idle card
+  var cold = GlanceIdleWatch()
+  check(cold.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: false, now: i0), false,
+        "cold launch while idle starts no card")
+
+  // Non-red anomalies during idle (routine sync, post-recording backlog, stalled) do not block 60 s auto-dismiss
+  w.reset()
+  check(w.shouldShow(mode: .idle, uploadIssue: .backlog, hasActivity: true, now: i0), true, "idle backlog t=0")
+  check(w.shouldShow(mode: .idle, uploadIssue: .backlog, hasActivity: true, now: i0.addingTimeInterval(d)), false,
+        "idle post-recording backlog still dismisses at 60 s")
+  w.reset()
+  check(w.shouldShow(mode: .idle, uploadIssue: .stalled, hasActivity: true, now: i0), true, "idle stalled t=0")
+  check(w.shouldShow(mode: .idle, uploadIssue: .stalled, hasActivity: true, now: i0.addingTimeInterval(d)), false,
+        "idle non-red stalled still dismisses at 60 s")
+
+  // Backward clock jump clamps idleSince so dismissal cannot stall indefinitely
+  w.reset()
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(100)), true, "clock t=100")
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0), true, "clock jumped back to t=0")
+  check(w.idleSince, i0, "backward clock jump re-anchors idleSince")
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(d)), false,
+        "dismisses 60 s after re-anchored clock")
+
+  // 4. Idle with red upload alert (.failing / .blocked): stays visible past 60 s; closes immediately once cleared
+  w.reset()
+  check(w.shouldShow(mode: .idle, uploadIssue: .failing, hasActivity: true, now: i0), true, "idle failing t=0")
+  check(w.shouldShow(mode: .idle, uploadIssue: .failing, hasActivity: true, now: i0.addingTimeInterval(d)), true,
+        "idle failing kept at 60 s")
+  check(w.shouldShow(mode: .idle, uploadIssue: .blocked, hasActivity: true, now: i0.addingTimeInterval(300)), true,
+        "idle blocked kept at 5 min")
+  let keepAfterClear = w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(305))
+  check(keepAfterClear, false, "clearing red upload alert after >= 60 s idle dismisses immediately")
+  let clearPlan = GlanceModel.plan(recording: keepAfterClear, activities: [act], pendingTarget: nil,
+                                   appActive: false, supportsScheduled: true, now: i0.addingTimeInterval(305))
+  check(clearPlan.endAll, true, "clearing upload alert ends card immediately")
+
+  // Transient upload error that clears inside the 60 s window still respects the original 60 s grace window
+  w.reset()
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0), true, "idle t=0")
+  check(w.shouldShow(mode: .idle, uploadIssue: .failing, hasActivity: true, now: i0.addingTimeInterval(20)), true, "failing at 20 s")
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(35)), true, "cleared at 35 s kept")
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(d)), false, "dismisses at 60 s")
+
+  // Red upload alert while idle with no existing card can still surface when foregrounded
+  w.reset()
+  check(w.shouldShow(mode: .idle, uploadIssue: .blocked, hasActivity: false, now: i0), true,
+        "idle blocked without existing card still allowed to show")
+
+  // 5. Disconnected (.away): always preserved past 60 s and resets idle timer
+  w.reset()
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0), true, "idle before away")
+  check(w.shouldShow(mode: .away, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(20)), true, "away kept")
+  check(w.idleSince, nil, "away resets idle timer")
+  check(w.shouldShow(mode: .away, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(600)), true, "away kept 10 min")
+
+  // 6. Paused (.paused): always preserved (even while hwRecording == false); idle timer starts only after pause ends
+  let pauseNowMs: Int64 = 1_800_000_000_000
+  check(GlanceModel.mode(running: true, source: "ble", connected: true, hwRecording: false,
+                         pausedUntil: pauseNowMs + 300_000, now: pauseNowMs), .paused,
+        "paused wins over hwRecording == false")
+  w.reset()
+  check(w.shouldShow(mode: .paused, uploadIssue: nil, hasActivity: true, now: i0), true, "paused t=0")
+  check(w.shouldShow(mode: .paused, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(300)), true,
+        "paused kept for 5 min")
+  check(w.idleSince, nil, "paused has no idle start")
+  let afterPause = i0.addingTimeInterval(301)
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: afterPause), true, "post-pause idle starts fresh")
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: afterPause.addingTimeInterval(d)), false,
+        "post-pause idle dismisses after 60 s")
+
+  // 7. Phone microphone recording: never enters .idle; stopping service (mode == nil) ends immediately
+  check(GlanceModel.mode(running: true, source: "mic", connected: false, hwRecording: false,
+                         pausedUntil: 0, now: pauseNowMs), .recording, "mic ignores hwRecording == false")
+  w.reset()
+  check(w.shouldShow(mode: .recording, uploadIssue: nil, hasActivity: true, now: i0), true, "mic t=0")
+  check(w.shouldShow(mode: .recording, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(600)), true, "mic 10 min")
+  check(w.shouldShow(mode: nil, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(601)), false, "mic stopped ends")
+
+  // 8. Background stop >= 60 s -> background bean resumes recording (no bg request) -> foreground reopens Live Activity
+  w.reset()
+  check(w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0), true, "bg stop t=0")
+  let bgStop60 = w.shouldShow(mode: .idle, uploadIssue: nil, hasActivity: true, now: i0.addingTimeInterval(d))
+  check(bgStop60, false, "bg stop 60 s dismisses")
+  let bgEnd = GlanceModel.plan(recording: bgStop60, activities: [act], pendingTarget: nil,
+                               appActive: false, supportsScheduled: true, now: i0.addingTimeInterval(d))
+  check(bgEnd.endAll, true, "bg stop 60 s ends activity")
+
+  let bgResumeAt = i0.addingTimeInterval(120)
+  let bgResumeShow = w.shouldShow(mode: .recording, uploadIssue: nil, hasActivity: false, now: bgResumeAt)
+  check(bgResumeShow, true, "bg resume wants activity")
+  check(w.idleSince, nil, "bg resume resets idle timer")
+  let bgResumePlan = GlanceModel.plan(recording: bgResumeShow, activities: [], pendingTarget: nil,
+                                      appActive: false, supportsScheduled: true, now: bgResumeAt)
+  check(bgResumePlan.startNow, false, "bg resume never calls Activity.request in background")
+  check(bgResumePlan.scheduleAt, nil, "bg resume never schedules pending card in background")
+  check(bgResumePlan.wait, true, "bg resume waits for next foreground")
+
+  let fgReturnAt = i0.addingTimeInterval(180)
+  let fgReturnShow = w.shouldShow(mode: .recording, uploadIssue: nil, hasActivity: false, now: fgReturnAt)
+  check(fgReturnShow, true, "fg return wants activity")
+  let fgReturnPlan = GlanceModel.plan(recording: fgReturnShow, activities: [], pendingTarget: nil,
+                                      appActive: true, supportsScheduled: true, now: fgReturnAt)
+  check(fgReturnPlan.startNow, true, "fg return starts Live Activity via startNow")
+  check(fgReturnPlan.scheduleAt, fgReturnAt.addingTimeInterval(8 * hour + gap), "fg return also schedules 8 h renewal")
+  check(fgReturnPlan.wait, false, "fg return does not wait")
+}
 
 // MARK: local day
 
