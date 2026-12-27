@@ -37,6 +37,8 @@ bool lr_capturing(void);
 void lr_pause(uint32_t s);  // s seconds (0: resume now)
 uint32_t lr_pause_left(void);
 void lr_cancel_sec_req(void);
+void lr_adv_boost(uint32_t ms);  // temporary 100-150 ms connectable adv boost (boot/wake/key tap)
+void lr_adv_refresh(void);       // re-evaluate connectable adv interval (e.g. Find-My-Recorder start/stop)
 extern volatile uint8_t lr_led_paired;  // half-seconds of the green "paired" blinks left
 
 /* CONFIG_LR_POWER_DEBUG: the link dropped and none taken for s seconds (scannable only), then connectable again */
