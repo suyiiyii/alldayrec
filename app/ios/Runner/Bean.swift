@@ -915,6 +915,93 @@ final class FastLedger<T: AnyObject> {
   }
 }
 
+/// Tracks sustained 0.67x BLE throughput throttling on a bean link (1 packet per 30 ms ≈ 33–35 u/s, e.g. under
+/// 30 ms scheduler phase-lock with Apple Watch or wireless CarPlay). Requires 3 consecutive >=30 s active BLE windows
+/// in [15, 42) u/s to enter an episode (filtering out 1-minute pre-timeout dips and stalled transfers), and 2
+/// consecutive windows >= 45 u/s (or 30 minutes without slow transfer) to clear it. `episode` increments only when a
+/// new episode starts so the UI shows its in-app notice at most once per slow episode across reconnects.
+struct BeanSlowWatch {
+  static let minRate: Double = 15.0        // below this is a stall/silence, not 0.67x BLE throttling
+  static let slowBelow: Double = 42.0      // 0.67x slow mode is ~30–40 u/s; normal live is 50 u/s
+  static let normalAt: Double = 45.0       // hysteresis above slowBelow avoids flapping
+  static let minWindowMs: Int64 = 30_000   // ignore short startup/cutoff windows
+  static let minStepMs: Int64 = 45_000     // deduplicate too_slow + link() samples in the same minute
+  static let enterStreak: Int = 3          // 3 consecutive ~1 min windows (~3 min sustained)
+  static let exitStreak: Int = 2           // 2 consecutive normal windows to leave the episode
+  static let staleMs: Int64 = 1_800_000    // 30 min without a slow sample clears the episode
+
+  private(set) var active = false
+  private(set) var episode = 0
+  private(set) var since: Int64 = 0
+  private(set) var unitsS: Double = 0
+  private var slowStreak = 0
+  private var normalStreak = 0
+  private var firstSlowAt: Int64 = 0
+  private var lastSampleAt: Int64 = 0
+  private var lastSlowAt: Int64 = 0
+
+  /// Returns `true` when `active` changed (entered or exited a slow episode).
+  @discardableResult
+  mutating func observe(unitsS rate: Double, windowMs: Int64, now: Int64) -> Bool {
+    guard windowMs >= Self.minWindowMs else { return false }
+    if lastSampleAt > 0 && now - lastSampleAt < Self.minStepMs { return false }
+    let expired = expire(now: now)
+    lastSampleAt = now
+    if rate >= Self.minRate && rate < Self.slowBelow {
+      let rounded = (rate * 10).rounded() / 10
+      if slowStreak == 0 { firstSlowAt = max(0, now - windowMs) }
+      slowStreak += 1
+      normalStreak = 0
+      lastSlowAt = now
+      unitsS = rounded
+      if !active && slowStreak >= Self.enterStreak {
+        active = true
+        episode += 1
+        since = firstSlowAt
+        return true
+      }
+      return expired
+    }
+    if rate >= Self.normalAt {
+      slowStreak = 0
+      firstSlowAt = 0
+      if active {
+        normalStreak += 1
+        if normalStreak >= Self.exitStreak {
+          active = false
+          normalStreak = 0
+          return true
+        }
+      }
+      return expired
+    }
+    if !active { slowStreak = 0; firstSlowAt = 0 }
+    normalStreak = 0
+    return expired
+  }
+
+  /// Clears a stale slow episode after 30 min without a slow sample. Returns `true` if cleared.
+  @discardableResult
+  mutating func expire(now: Int64) -> Bool {
+    if active && lastSlowAt > 0 && now - lastSlowAt >= Self.staleMs {
+      active = false
+      slowStreak = 0
+      normalStreak = 0
+      firstSlowAt = 0
+      return true
+    }
+    if !active && slowStreak > 0 && lastSlowAt > 0 && now - lastSlowAt >= Self.staleMs {
+      slowStreak = 0
+      firstSlowAt = 0
+    }
+    return false
+  }
+
+  var state: [String: Any]? {
+    active ? ["episode": episode, "units_s": unitsS, "since": since] : nil
+  }
+}
+
 /// One bean, session after session (BeanLink connects, then calls session()), as BeanSync in Bean.kt: the key exchange,
 /// its info and clock, its files, its start when idle (start(), once a connection), then one transfer at a time, as
 /// the bean allows no more and cannot be stopped mid-file: the file being recorded, from where the phone lacks it on to
@@ -1042,6 +1129,8 @@ final class BeanSync {
                        recording: recording, wifi: wifiStep.map { $0["step"] as? String != "done" } ?? false,
                        doneKb: syncDoneKb, totalKb: syncTotalKb)
   }
+  /// Sustained BLE 0.67x throttling episode for the in-app notice (`episode`, `units_s`, `since`); nil when normal.
+  @Shared var bleSlow: [String: Any]? = nil
   /// Why the last fast transfer got nothing, for the device page (recorder_status.dart): its end only, never a try of
   /// the join that a later one got past; nil once one starts
   @Shared var wifiNote: [String: Any]?
@@ -1095,6 +1184,7 @@ final class BeanSync {
   private var liveStalled = false  // one warning until audio resumes, across reconnects
   private var lagging = false  // live audio over a minute behind: one warning until it is back within 10 s
   private var linkUnits: Int64 = 0, linkAt: Int64 = 0  // BLE units of the transfer since linkAt (its start or the last status)
+  private var slowWatch = BeanSlowWatch()
   private var xfer: Xfer?
   private var since: Int64 = 0
   private var bind: Int64?  // the server's first bind of the bean (cover()): `since` once known, the phone's own bind before
@@ -1242,6 +1332,7 @@ final class BeanSync {
           (recording ? "在录音（文件 \(listing.open)）" : "没在录音") + "，豆子上 \(listing.files.count) 个文件",
           fields: hw.merging(["files": listing.files.count, "open": listing.open]) { $1 })
       owe()
+      expireBleSlow(io.now())
       io.report(hw.merging(owed) { $1 })
       // killed in a fast transfer under 30 min before this connection (not the relaunch: the bean may come hours later):
       // this one start skipped, the next connection's as ever (more recorded rather than less)
@@ -1316,12 +1407,14 @@ final class BeanSync {
         }
         if let x = xfer, case let (behind, pace)? = slow(x) {
           flush()
+          let unitsS = pace * 1000 / Double(Bean.frameMs)
+          observeBleRate(unitsS, windowMs: 60_000, now: io.now())
           fills[x.file] = (BeanSync.tries, io.now())
           log("bean_xfer", "实时文件 \(x.file) 补读 1 分钟没追近：读到单元 \(x.last)，离实时还差 \(behind * Bean.frameMs / 1000) s，" +
               "读速 \(String(format: "%.2f", pace)) 倍：这个文件改实时读，缺的停录后补", "warn",
               ["file": x.file, "realtime": false, "reason": "too_slow", "from": x.last + 1, "hole_units": behind,
                "hole_ms": behind * Bean.frameMs, "pace": (pace * 100).rounded() / 100, "watched": x.watched]
-                .merging(diag(pace * 1000 / Double(Bean.frameMs))) { $1 })
+                .merging(diag(unitsS)) { $1 })
           throw Again(description: "file \(x.file): read at \(pace) of real time, \(behind) units behind")
         }
         let now = io.now()
@@ -2121,11 +2214,34 @@ final class BeanSync {
   /// the transfer began or the last status (50: real time), what is read, the live page, the phone's side
   /// (BeanIo.phoneState), its notifications, and how far a live read is from the bean (live_lag_s only comes once it has
   /// been within 10 s). None without a BLE transfer.
+  private func observeBleRate(_ unitsS: Double, windowMs: Int64, now: Int64) {
+    let changed = slowWatch.observe(unitsS: unitsS, windowMs: windowMs, now: now)
+    bleSlow = slowWatch.state
+    if changed {
+      log("bean_ble_slow",
+          slowWatch.active
+            ? "蓝牙吞吐持续受限（约 \(String(format: "%.1f", slowWatch.unitsS)) u/s，第 \(slowWatch.episode) 段）"
+            : "蓝牙吞吐受限已恢复（第 \(slowWatch.episode) 段）",
+          slowWatch.active ? "warn" : nil,
+          ["active": slowWatch.active, "episode": slowWatch.episode, "units_s": slowWatch.unitsS, "since": slowWatch.since])
+    }
+  }
+
+  private func expireBleSlow(_ now: Int64) {
+    if slowWatch.expire(now: now) {
+      bleSlow = nil
+      log("bean_ble_slow", "蓝牙吞吐受限状态已过期清除（第 \(slowWatch.episode) 段）",
+          fields: ["active": false, "episode": slowWatch.episode, "since": slowWatch.since])
+    }
+  }
+
   private func link(_ now: Int64) -> [String: Any] {
     defer { linkUnits = 0; linkAt = now }
     let notes = io.notifications()  // counted since the last status, transfer or not
-    guard let x = xfer, !overWifi, now > linkAt else { return [:] }
-    let unitsS = Double(linkUnits) * 1000 / Double(now - linkAt)
+    guard let x = xfer, !overWifi, now > linkAt else { expireBleSlow(now); return [:] }
+    let windowMs = now - linkAt
+    let unitsS = Double(linkUnits) * 1000 / Double(windowMs)
+    if !paused { observeBleRate(unitsS, windowMs: windowMs, now: now) }
     let behind: Any = x.live && x.last >= 0 ? (edge(x.file) - x.last - 1) * Bean.frameMs / 1000 : NSNull()
     return io.phoneState().merging(notes) { $1 }.merging(["link_units_s": (unitsS * 10).rounded() / 10, "xfer_live": x.live,
         "xfer_realtime": x.realtime, "watched": io.watched(), "live_behind_s": behind]) { $1 }
@@ -2268,9 +2384,13 @@ final class BeanSync {
         keepPause(0)  // stopped from the button: nothing to start at the pause's end
         needList = true  // the file just closed: a catch-up now, though no read is on (a refused live read's wait)
         // 11-23: a live read still behind (realtime=0 from unit 0, 3.6 h) went on after the stop unseen: no syncTotal, no
-        // log, no stall guard. The file is closed now: the rest as its catch-up on a new connection (backlog()).
-        if let x, x.live, !x.realtime, x.first >= 0, x.lag == nil {  // a read from behind: units came, not caught up yet
-          complete(x, 0, "；豆子停录时还没追上实时，断开重连，剩下的按补传接着取")
+        // log, no stall guard. A realtime=1 live read (e.g. after too_slow fallback on a 0.67x BLE link, or live_now)
+        // also leaves an unread hole and may keep streaming a buffered tail for minutes after stop without syncTotal.
+        // The file is closed now: the rest as its catch-up on a new connection (backlog()).
+        if let x, x.live, x.realtime || (x.first >= 0 && x.lag == nil) {
+          complete(x, 0, x.realtime
+            ? "；豆子停录，结束实时读并断开重连，剩下的按补传接着取"
+            : "；豆子停录时还没追上实时，断开重连，剩下的按补传接着取")
           throw Again(description: "file \(x.file): the bean stopped, the rest as a catch-up")
         }
       case 1:

@@ -945,5 +945,10 @@
   "errFindConnectFailed": "无法连接该设备，可能已连着其他手机或距离较远",
   "errFindTimeout": "连接超时，请靠近设备后重试",
   "errFindWriteFailed": "发送指令失败，请重试",
-  "errFindBluetoothOff": "请先打开手机蓝牙"
+  "errFindBluetoothOff": "请先打开手机蓝牙",
+  "beanBleSlowTitle": "蓝牙受限，约 0.67×",
+  "beanBleSlowBody": "常见于 Apple Watch 或无线 CarPlay 同时连接。可尝试将 Apple Watch 开飞行模式 10 秒后关闭，或改用有线 CarPlay。",
+  "beanBleSlowRecordingTip": "停录后可用 Wi‑Fi 快传补齐积压。",
+  "beanBleSlowWifiCta": "Wi‑Fi 快传",
+  "beanBleSlowDismiss": "知道了"
 }

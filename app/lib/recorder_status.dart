@@ -1,6 +1,7 @@
 // Presentation of native recorder hardware and pause status, and of what the native side says as codes.
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'l10n/app_localizations.dart';
 
@@ -386,3 +387,152 @@ String nativeText(BuildContext context, Object? v) {
 /// A native call's error in words: its code and values (details), or the system's message.
 String platformText(BuildContext context, PlatformException e) =>
     nativeText(context, {...?(e.details as Map?), 'code': e.code, 'detail': e.message});
+
+/// Human-readable snackbar text for `Recorder.beanWifi()`'s return code.
+String beanWifiAskedText(AppLocalizations l, String? result) => switch (result) {
+      'recording' => l.beanWifiRecording,
+      'vpn' => l.beanWifiAskedVpn,
+      'permission' => l.beanWifiPermission,
+      _ => l.beanWifiAsked,
+    };
+
+/// Key identifying one sustained slow-BLE episode reported by native `status['bleSlow']`.
+/// Reconnects within the same episode keep the same key; a new episode gets a new key.
+String? bleSlowEpisodeKey(Map status) {
+  final slow = status['bleSlow'];
+  if (slow is! Map) return null;
+  final ep = slow['episode'], since = slow['since'];
+  if (ep == null && since == null) return null;
+  final tag = status['tag'] ?? (status['hw'] as Map?)?['name'] ?? '';
+  return '$tag:$since:$ep';
+}
+
+/// Whether to show the calm in-app slow-BLE hint for [status].
+/// Only for a connected D3200 bean while actively recording or catching up over BLE (never during
+/// Wi-Fi fast transfer, never when synced idle), and at most once per episode.
+bool shouldShowBleSlowBanner(Map status, Set<String> dismissed) {
+  final key = bleSlowEpisodeKey(status);
+  if (key == null || dismissed.contains(key)) return false;
+  if (status['running'] != true || status['connected'] != true) return false;
+  final hw = (status['hw'] as Map?) ?? const {};
+  final name = (status['tag'] ?? hw['name']) as String?;
+  if (name?.startsWith('D3200-') != true) return false;
+  final y = syncSpec(status);
+  if (y.phase == 'wifi') return false;
+  final recording = hw['recording'] == true;
+  if (!recording && y.owedS <= 0 && y.totalKb <= 0) return false;
+  return true;
+}
+
+/// Tracks dismissed slow-BLE episode keys in memory and SharedPreferences so one slow episode
+/// shows its in-app hint at most once across pages, reconnects, and app restarts.
+class BeanSlowDismissed {
+  static const _prefKey = 'beanBleSlowDismissed';
+  static const _maxKept = 20;
+  static final Set<String> _keys = <String>{};
+  static final ValueNotifier<int> rev = ValueNotifier<int>(0);
+  static bool _loaded = false;
+
+  static Set<String> get keys => _keys;
+
+  static Future<void> load() async {
+    if (_loaded) return;
+    _loaded = true;
+    final p = await SharedPreferences.getInstance();
+    final saved = p.getStringList(_prefKey);
+    if (saved != null && saved.isNotEmpty) {
+      _keys.addAll(saved);
+      rev.value++;
+    }
+  }
+
+  static Future<void> dismiss(String key) async {
+    if (!_keys.add(key)) return;
+    rev.value++;
+    final p = await SharedPreferences.getInstance();
+    final list = _keys.toList();
+    if (list.length > _maxKept) list.removeRange(0, list.length - _maxKept);
+    await p.setStringList(_prefKey, list);
+  }
+
+  @visibleForTesting
+  static void reset() {
+    _keys.clear();
+    _loaded = false;
+    rev.value++;
+  }
+}
+
+/// Calm in-app banner explaining sustained 0.67x BLE throttling, shown at most once per episode.
+/// When the bean has stopped recording and has backlog, offers a one-tap Wi-Fi fast transfer CTA.
+class BeanSlowBanner extends StatelessWidget {
+  final Map status;
+  final EdgeInsetsGeometry margin;
+  final VoidCallback? onWifi;
+  const BeanSlowBanner({super.key, required this.status, this.margin = const EdgeInsets.fromLTRB(12, 8, 12, 4), this.onWifi});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: BeanSlowDismissed.rev,
+      builder: (context, _) {
+        if (!shouldShowBleSlowBanner(status, BeanSlowDismissed.keys)) return const SizedBox.shrink();
+        final key = bleSlowEpisodeKey(status)!;
+        final t = Theme.of(context), cs = t.colorScheme, l = AppLocalizations.of(context);
+        final recording = (status['hw'] as Map?)?['recording'] == true;
+        final body = recording ? '${l.beanBleSlowBody} ${l.beanBleSlowRecordingTip}' : l.beanBleSlowBody;
+        return Padding(
+          padding: margin,
+          child: Material(
+            color: cs.secondaryContainer.withValues(alpha: 0.55),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: cs.outlineVariant),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 8, 8),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                Row(children: [
+                  Icon(Icons.bluetooth_rounded, size: 18, color: Colors.amber.shade800),
+                  const SizedBox(width: 6),
+                  Expanded(child: Text(l.beanBleSlowTitle, style: t.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600))),
+                  IconButton(
+                    icon: const Icon(Icons.close_rounded, size: 18),
+                    tooltip: l.beanBleSlowDismiss,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                    onPressed: () => BeanSlowDismissed.dismiss(key),
+                  ),
+                ]),
+                const SizedBox(height: 4),
+                Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: Text(body, style: t.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+                ),
+                const SizedBox(height: 6),
+                Wrap(spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                  if (!recording && onWifi != null)
+                    FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                      icon: const Icon(Icons.wifi_rounded, size: 16),
+                      label: Text(l.beanBleSlowWifiCta),
+                      onPressed: () {
+                        BeanSlowDismissed.dismiss(key);
+                        onWifi!();
+                      },
+                    ),
+                  TextButton(
+                    style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                    onPressed: () => BeanSlowDismissed.dismiss(key),
+                    child: Text(l.beanBleSlowDismiss),
+                  ),
+                ]),
+              ]),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
