@@ -1,6 +1,7 @@
 import { i18n, t } from "../i18n.ts";
 import { clearAllSnapshots } from "./snapshot.ts";
 import type { ConvSounds } from "./sounds.ts";
+import { notifyClientPerf, recordApiPerf } from "./webPerf.ts";
 
 export interface Row {
   id: string;
@@ -410,6 +411,7 @@ export interface Upgrade {
 export interface Status {
   balance?: Balance | null; // StepFun's prepaid account
   sound_events?: true; // the tenant's sound is on: sound tags, bars and the sound filter (lib/sounds.ts)
+  client_perf?: true; // opt-in client profiling enabled for this tenant (lib/webPerf.ts)
   device?: string | null;
   behind_s?: number | null;
   queued?: number; // uploaded pieces the server has not fed yet, all devices'
@@ -600,18 +602,29 @@ export async function call<T>(path: string, init?: RequestInit): Promise<T> {
 
 // call(), with the response's headers (a list that says in one where it stopped)
 async function request<T>(path: string, init?: RequestInit): Promise<[T, Headers]> {
+  const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const method = init?.method ?? "GET";
+  const elapsed = () => (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
   let r: Response;
   try {
     r = await fetch(path, init);
   } catch (e) {
+    recordApiPerf(path, method, 0, elapsed(), "network");
     throw new ApiError(t("err.network"), `${path}: ${e}`);
   }
   const j = await r.json().catch(() => ({}));
-  if (r.ok) return [j, r.headers];
+  if (r.ok) {
+    if (path.startsWith("/api/status") && j && typeof j === "object") {
+      notifyClientPerf((j as { client_perf?: boolean }).client_perf === true);
+    }
+    recordApiPerf(path, method, r.status, elapsed());
+    return [j, r.headers];
+  }
   if (r.status === 401) clearAllSnapshots();
   const raw = typeof j.detail === "string" ? j.detail : "";
   const code = /^\[([a-z_]+)\] /.exec(raw)?.[1] ?? "";
   const said = code ? raw.slice(code.length + 3) : raw;
+  recordApiPerf(path, method, r.status, elapsed(), code);
   throw new ApiError(
     r.status === 401
       ? t("err.auth")

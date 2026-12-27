@@ -4,6 +4,7 @@ import { i18n, setLang } from "./i18n";
 import { get } from "./lib/api";
 import { inApp } from "./lib/app";
 import { installSelectionGuard } from "./lib/selection";
+import { installWebPerf } from "./lib/webPerf";
 import { router } from "./router";
 import "./style.css";
 
@@ -24,4 +25,6 @@ if (picked !== "en" && picked !== "zh")
     (r) => setLang(r.lang),
     () => {},
   );
-createApp(App).use(router).use(i18n).mount("#app");
+const app = createApp(App).use(router).use(i18n);
+installWebPerf(app, router);
+app.mount("#app");

@@ -58,7 +58,8 @@ class Slices {
   }
 
   /// The server's lengths, stored; null when it cannot be asked (offline, an older server).
-  static Future<Map<String, int>?> fetch(Settings s) async {
+  /// Also caches the tenant's optional `client_perf` flag when present.
+  static Future<Map<String, int>?> fetch(Settings s, {void Function(bool enabled)? onClientPerf}) async {
     if (s.token.isEmpty) return null;
     try {
       final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
@@ -67,10 +68,15 @@ class Slices {
       final res = await req.close().timeout(const Duration(seconds: 15));
       final body = jsonDecode(await res.transform(utf8.decoder).join()) as Map;
       c.close();
+      final p = await SharedPreferences.getInstance();
+      if (body['client_perf'] is bool) {
+        final on = body['client_perf'] as bool;
+        await p.setBool('client_perf', on);
+        onClientPerf?.call(on);
+      }
       final got = (body['slice'] as Map).cast<String, dynamic>();
       final out = {for (final k in defaultSlices.keys) k: (got[k] as num?)?.toInt() ?? defaultSlices[k]!};
       if (out.values.any((v) => v < 1)) return null;
-      final p = await SharedPreferences.getInstance();
       for (final e in out.entries) {
         await p.setInt('slice_${e.key}', e.value);
       }

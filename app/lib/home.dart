@@ -27,6 +27,7 @@ import 'settings_page.dart';
 import 'telemetry.dart';
 import 'update.dart';
 import 'upload_page.dart';
+import 'web_perf.dart';
 import 'web_skeleton.dart';
 
 /// Debug builds: `--dart-define=FAKE_STATUS=recording` (or syncing, fetching, beanHeld, beanWaiting, beanFilling, beanWifi, paused, disconnected, pausedAway, low,
@@ -264,6 +265,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   final dropped = <WebViewController>{};
   final _modalReloads = <WebViewController, VoidCallback>{};  // non-tab modal WebViews (/me) awaiting foreground recovery
   final loads = [WebLoad(), WebLoad(), WebLoad()];  // the tabs' page loads
+  final webPerf = WebPerfTracker();  // opt-in WebView profiling bridge (web_perf.dart, off by default)
   Timer? ticker;
   Timer? _prewarmTimer;
   int ticks = 0;
@@ -293,6 +295,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     _consumePendingLink();
     Settings.load().then((s) async {
       if (!mounted) return;
+      webPerf.configure(server: s.server, auth: s.token);
+      await webPerf.loadCached();
+      if (!mounted) return;
       setState(() {
         settings = s;
         _activeServer = s.server;
@@ -304,7 +309,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       _loadActiveTab();
       _slices();
     });
-    Recorder.version().then((v) => mounted ? setState(() => version = v) : null);
+    Recorder.version().then((v) {
+      if (!mounted) return;
+      if (settings != null) webPerf.configure(server: settings!.server, auth: settings!.token, appVer: v);
+      setState(() => version = v);
+    });
     if (defaultTargetPlatform == TargetPlatform.android) Recorder.cleaned().then((at) => at != null && mounted ? _cleaned(at) : null);
     ticker = Timer.periodic(const Duration(seconds: 2), (_) async {  // the service may be running from before this UI opened
       if (fakeStatus.isNotEmpty) return setState(() => status = cannedStatus(fakeStatus));
@@ -338,6 +347,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     for (final w in loads) {
       w.timer?.cancel();
     }
+    webPerf.dispose();
     rev.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -349,6 +359,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     Recorder.foreground(state == AppLifecycleState.resumed);
+    webPerf.onLifecycle(state);
     if (state == AppLifecycleState.resumed) {
       _consumePendingLink();
       _slices();
@@ -360,7 +371,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         final w = webs[page];
         if (w != null && dropped.remove(w)) {
           setState(() => loads[page].terminated());
-          _load(page);
+          _load(page, trigger: 'resume_reload');
         } else if (w != null && loads[page].unsettled) {
           _retry(page);
         }
@@ -390,7 +401,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   Future<void> _slices() async {
     final s = settings;
     if (s == null) return;
-    final got = await Slices.fetch(s);
+    webPerf.configure(server: s.server, auth: s.token, appVer: version);
+    final got = await Slices.fetch(s, onClientPerf: (on) => webPerf.setEnabled(on));
     if (got != null && running) await Recorder.slices(got);
   }
 
@@ -467,6 +479,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       ..addJavaScriptChannel('AllDayRec', onMessageReceived: (m) async {
         if (sameOrigin(await c.currentUrl(), settings?.server ?? '')) _native(m.message);
       })
+      ..addJavaScriptChannel('AllDayRecPerf', onMessageReceived: (m) async {
+        if (tab != null && sameOrigin(await c.currentUrl(), settings?.server ?? '')) {
+          webPerf.onWebMessage(tab, _tabPaths[tab], m.message);
+        }
+      })
       // the web page hides its own navigation in the app: it reads ua; an older server's page only Android's own mark
       ..setNavigationDelegate(NavigationDelegate(
           onNavigationRequest: (r) {
@@ -482,12 +499,24 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
                   }
                 });
           },
-          onPageStarted: (tab == null && modalLoad == null) ? null : (_) => currentLoad()?.started(),
-          onPageFinished: (_) {
+          onPageStarted: (tab == null && modalLoad == null)
+              ? null
+              : (u) {
+                  currentLoad()?.started();
+                  if (tab != null) {
+                    webPerf.onPageStarted(tab, u.isEmpty ? _tabPaths[tab] : u,
+                        evalJs: (js) => c.runJavaScript(js).ignore());
+                  }
+                },
+          onPageFinished: (u) {
             c.runJavaScript("document.documentElement.classList.add('in-app')").ignore();
-            if (tab != null && mounted) {
-              setState(() => loads[tab].finished());
-              _onTabFinished(tab);
+            if (tab != null) {
+              webPerf.onPageFinished(tab, u.isEmpty ? _tabPaths[tab] : u,
+                  failed: loads[tab].failed, evalJs: (js) => c.runJavaScript(js).ignore());
+              if (mounted) {
+                setState(() => loads[tab].finished());
+                _onTabFinished(tab);
+              }
             } else if (modalLoad != null) {
               modalLoad.finished();
               onModalChanged?.call();
@@ -495,7 +524,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           },
           onWebResourceError: (e) {
             final wLoad = currentLoad();
-            if (wLoad != null && wLoad.error(e)) {
+            final mainFailed = wLoad != null && wLoad.error(e);
+            if (tab != null) {
+              webPerf.onWebResourceError(tab, _tabPaths[tab], e, mainFrameFailed: mainFailed && mounted);
+            }
+            if (mainFailed) {
               if (tab != null && mounted) return _failed(tab);
               onModalChanged?.call();
               return;
@@ -503,10 +536,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             // iOS ended the page's web process (memory, or idle for hours): show native skeleton and
             // reload immediately if visible in front, else defer until visible / resumed.
             if (e.errorType != WebResourceErrorType.webContentProcessTerminated) return;
+            final fg = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+            if (tab != null) webPerf.onProcessTerminated(tab, _tabPaths[tab], inForeground: fg && page == tab);
             if (tab != null && mounted) {
               setState(() => loads[tab].terminated());
-              if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed && page == tab) {
-                _load(tab);
+              if (fg && page == tab) {
+                _load(tab, trigger: 'reload');
               } else {
                 dropped.add(c);
               }
@@ -516,7 +551,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
               modalLoad.terminated();
               onModalChanged?.call();
             }
-            if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+            if (fg) {
               if (onModalReload != null) {
                 onModalReload();
               } else {
@@ -551,10 +586,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   void _loadActiveTab() {
     if (!_signedIn) return;
     final initial = TabLoadPolicy.initialTab(page);
-    if (initial != null) unawaited(_ensureTabLoaded(initial));
+    if (initial != null) unawaited(_ensureTabLoaded(initial, trigger: 'cold_start'));
   }
 
-  Future<void> _ensureTabLoaded(int tab, {String? path}) async {
+  Future<void> _ensureTabLoaded(int tab, {String? path, String trigger = 'tab_switch'}) async {
     if (!_signedIn || tab < 0 || tab >= webs.length) return;
     if (path == null && _tabRequested[tab]) return;
     final gen = _sessionGen;
@@ -571,6 +606,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (path == null || !loads[tab].loaded) {
       loads[tab] = WebLoad();
     }
+    webPerf.onTrigger(tab, targetPath, trigger, visible: tab == page && trigger != 'prewarm');
     w.loadRequest(_url(targetPath));
     if (mounted) setState(() {});
   }
@@ -590,7 +626,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (!mounted || gen != _sessionGen || !_signedIn) return;
       final stillFront = WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused;
       final target = TabLoadPolicy.nextPrewarmTab(_tabRequested, activePage: page, inForeground: stillFront);
-      if (target != null) unawaited(_ensureTabLoaded(target));
+      if (target != null) unawaited(_ensureTabLoaded(target, trigger: 'prewarm'));
     });
   }
 
@@ -609,7 +645,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (w == null || !loads[i].loaded) continue;
       loads[i].terminated();
       if (i == page) {
-        _load(i);
+        _load(i, trigger: 'etag_reload');
       } else {
         dropped.add(w);
       }
@@ -758,7 +794,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     _load(i);
   }
 
-  void _load(int i) => loads[i].load(reload: webs[i]!.reload, fromStart: () => webs[i]!.loadRequest(_url(_tabPaths[i])));
+  void _load(int i, {String trigger = 'retry'}) {
+    webPerf.onTrigger(i, _tabPaths[i], trigger);
+    loads[i].load(reload: webs[i]!.reload, fromStart: () => webs[i]!.loadRequest(_url(_tabPaths[i])));
+  }
 
   /// One of 我的's entries, over the bottom bar; back (the key or the app bar's arrow) comes back to 我的.
   void _open(String title, Widget body) =>
@@ -797,10 +836,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         _normalizeServer(_activeServer) != _normalizeServer(s.server) ||
         _activeToken.trim() != s.token.trim();
     await s.save();
+    webPerf.configure(server: s.server, auth: s.token, appVer: version);
     await Recorder.account(s.server, s.token);
     _activeServer = s.server;
     _activeToken = s.token;
     if (reason != WebCleanupReason.none) {
+      webPerf.setEnabled(false, persist: true);
       await _clearWebSession();
     }
     // the source changed under a running recorder: stop it; with the BLE recorder as the new source the ticker starts it
@@ -832,7 +873,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// Lazily loads unloaded tabs, reloads dropped tabs, or retries failed tabs without interrupting in-flight loads.
   void _show(int to) {
     if (to == page) return;
-    if (page < webs.length) webs[page]?.runJavaScript("window.dispatchEvent(new Event('app-hidden'))");
+    if (page < webs.length) {
+      webPerf.onTabHidden(page);
+      webs[page]?.runJavaScript("window.dispatchEvent(new Event('app-hidden'))");
+    }
     setState(() => page = to);
     if (to < webs.length && _signedIn) {
       final w = webs[to];
@@ -840,9 +884,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         unawaited(_ensureTabLoaded(to));
       } else if (dropped.remove(w)) {
         setState(() => loads[to].terminated());
-        _load(to);
+        _load(to, trigger: 'tab_switch');
       } else if (loads[to].failed) {
         _retry(to);
+      } else {
+        webPerf.onTabVisible(to);
       }
     }
   }

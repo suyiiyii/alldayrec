@@ -45,6 +45,8 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("GET", "/api/phone-spans", "phone_spans"),
     ("GET", "/api/calls", "calls"),
     ("GET", "/api/perf", "perf_day"),
+    ("POST", "/api/perf/client", "perf_client_ingest"),
+    ("GET", "/api/perf/client", "perf_client_day"),
     ("GET", "/api/upgrades", "upgrades"),
     ("GET", "/api/client-config", "client_config"),
     ("GET", "/api/app-setup", "app_setup"),

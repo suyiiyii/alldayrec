@@ -1,3 +1,5 @@
+import { recordBridgeError } from "./webPerf.ts";
+
 // The AllDayRec app around the page. Its WebViews end their user agent with `AllDayRecApp/<version> (android|ios)`
 // (home.dart); an older Android app's says only `; wv)` (its WebView's own mark), an older iOS app's nothing.
 export const platformOf = (ua: string): "android" | "ios" | null =>
@@ -36,9 +38,16 @@ export const clipAnswer = (a: string) => {
 type Native = "add-recorder" | "record";
 const channel = () => (globalThis as { AllDayRec?: { postMessage(m: string): void } }).AllDayRec;
 export const hasNative = () => !!channel();
-export const openNative = (page: Native) => channel()?.postMessage(page);
+const postNative = (msg: string) => {
+  try {
+    channel()?.postMessage(msg);
+  } catch (e) {
+    recordBridgeError("AllDayRec", e);
+  }
+};
+export const openNative = (page: Native) => postNative(page);
 // 导出音频 where the page cannot share a file (export.ts audioWay): the app downloads it and opens the share sheet
-export const shareAudio = (id: string, fmt: string) => channel()?.postMessage(`share-audio:${id}:${fmt}`);
+export const shareAudio = (id: string, fmt: string) => postNative(`share-audio:${id}:${fmt}`);
 
 // What a new user does next, from what the server has seen; null once they have a conversation (or one goes on).
 // connect: no device has sent audio, in a browser: install the app, scan the QR on 连接手机 (/connect).
