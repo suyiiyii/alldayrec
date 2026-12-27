@@ -22,7 +22,6 @@
 #include "lr_power.h"
 #include "mic.h"
 #include "sdcard.h"
-#include "usb.h"
 #include "transport.h"
 
 #ifndef CONFIG_LR_ONLINE_VAD
@@ -607,7 +606,7 @@ static void put_sync(uint32_t frame, uint64_t epoch)
 //
 // Commands, handled on the store's own thread: SD access and notifications may block, the BT RX thread must not
 //
-enum { LIST = 1, READ = 2, STOP = 3, DELETE = 4, FORGET = 5, USB_DISK = 6, LOG = 7, ACK = 8, FORMAT = 9, SYNC = 0x10, UNLEND = 0x12, FOLLOW = 0x13, PAUSE = 0x20, GAIN = 0x21, FIND = 0x22, DEBUG = 0x30 };
+enum { LIST = 1, READ = 2, STOP = 3, DELETE = 4, FORGET = 5, USB_DISK = 6, LOG = 7, ACK = 8, FORMAT = 9, SYNC = 0x10, FOLLOW = 0x13, PAUSE = 0x20, GAIN = 0x21, FIND = 0x22, DEBUG = 0x30 };
 struct cmd {
     uint8_t op;
     uint32_t file, offset;
@@ -1233,79 +1232,7 @@ static void forget_bond(const struct bt_bond_info *info, void *arg)
     }
 }
 
-extern volatile bool usb_disk_lent;  // usb.c: the card reader shows the card
-extern volatile uint32_t usb_disk_used;  // usb.c: when the computer last read or wrote it and that worked (k_uptime_get_32)
-extern bool usb_charge;
 static int mount_card(int (*mount)(void));
-
-/* A lent card the computer has not read or written for this long comes back by itself: ejected (macOS's eject
- * never reaches the disk driver), forgotten, or never mounted. Lent, nothing records to the card and the stream goes
- * to LIVE only: a phone gone or a LIVE gap meanwhile was audio kept nowhere (BDAE 10-15: 60 of 107 minutes lent). */
-#define LEND_IDLE_MS (3 * 60 * 1000)
-enum { BACK_PHONE = 1, BACK_UNPLUGGED, BACK_IDLE };  // why a lent card came back (USB_DISK x 0's b; 0: older firmware)
-
-/* The card to the computer (USB disk) and back (why: BACK_*). Lent, the card is unmounted and nothing records to it
- * (-EBUSY); back, it is mounted again (the ProMicro powers it off and on first) and the card goes on in a new segment.
- * The stream itself never stops. Both ways the board leaves the USB bus and comes back (usb_reattach): back, a
- * computer that has the card mounted lets go of it as of a disk pulled out. A medium that only goes away is not seen:
- * macOS 26 kept the exFAT volume mounted, and whatever read it (cat, diskutil list) hung; unmount force took minutes
- * or failed; the board leaving the bus ended it at once (X1 10-17, back by the phone and back after 3 min alike). */
-static int lend(bool on, uint8_t why)
-{
-    if (on == usb_disk_lent) {
-        return 0;
-    }
-    if (IS_ENABLED(CONFIG_LR_NAND) || IS_ENABLED(CONFIG_LR_NOR)) {
-        return -ENOTSUP;  // no USB disk on a NAND/NOR board
-    }
-    if (on && (!usb_charge || store_err)) {
-        return usb_charge ? store_err : -ENOTCONN;  // not on a computer, or no card to lend
-    }
-    k_mutex_lock(&write_sdcard_mutex, K_FOREVER);
-    if (on) {
-        if (phone_mode) {
-            to_card(4);
-        }
-        k_mutex_lock(&stream_mtx, K_FOREVER);
-        flush();
-        k_mutex_unlock(&stream_mtx);
-        card_drain();
-        close_segment();
-        unmount_sd_card();
-        store_err = -EBUSY;
-        usb_disk_used = k_uptime_get_32();  // idle from now until the computer reads it
-        usb_disk_lent = true;
-        LOG_INF("card lent to USB");
-        lr_log(LR_USB_DISK, 1, 0, 0);
-    } else {
-        usb_disk_lent = false;
-        int err = mount_card(mount_sd_card);
-        k_mutex_lock(&stream_mtx, K_FOREVER);
-        store_err = err;
-        if (!err) {
-            restart_segment();
-        }
-        k_mutex_unlock(&stream_mtx);
-        if (!err) {
-            count_free();
-        }
-        LOG_INF("card back from USB: %d (%d)", err, why);
-        lr_log(LR_USB_DISK, 0, err, why);
-    }
-    k_mutex_unlock(&write_sdcard_mutex);
-    if (on || why != BACK_UNPLUGGED) {  // unplugged: off the bus already
-        usb_reattach();
-    }
-    return 0;
-}
-
-/* A lent card left alone LEND_IDLE_MS back to the recorder (the store thread looks every RETRY_FAST_MS while lent) */
-static void lend_if_idle(void)
-{
-    if (usb_disk_lent && k_uptime_get_32() - usb_disk_used >= LEND_IDLE_MS) {
-        lend(false, BACK_IDLE);
-    }
-}
 
 static int card_init(int (*mount)(void), uint16_t *counted);
 
@@ -1609,12 +1536,7 @@ static void store_thread(void)
             tried = k_uptime_get();
             retry_card();
         }
-        lend_if_idle();
         if (got) {
-            continue;
-        }
-        if (c.op == UNLEND) {
-            lend(false, BACK_UNPLUGGED);
             continue;
         }
         struct bt_conn *conn = get_current_connection();
@@ -1648,9 +1570,8 @@ static void store_thread(void)
             list(conn);
         } else if (c.op == READ) {
             send_file(conn, c.file, c.offset);
-        } else if (c.op == USB_DISK) {
-            int err = lend(c.file, BACK_PHONE);
-            reply(conn, 0x86, c.file, (uint8_t) err, 1);
+        } else if (c.op == USB_DISK) {  // retired: answer explicitly so older apps never hang waiting for 0x86
+            reply(conn, 0x86, c.file, (uint8_t) (-ENOTSUP), 1);
         } else if (c.op == FORGET && c.file) {  // unbinding: the reply first, the link goes with this phone's bond
             reply(conn, 0x85, lr_bond_count(), 0, 0);
             bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
@@ -1715,14 +1636,6 @@ void lr_store_shutdown(void)
 int lr_store_err(void)
 {
     return store_err;
-}
-
-void lr_store_lend(bool on)
-{
-    if (!on) {
-        struct cmd c = {.op = UNLEND};
-        k_msgq_put(&cmds, &c, K_NO_WAIT);
-    }
 }
 
 /* What a crash or a watchdog reset left in the ring (__noinit; a cold start's RAM fails the checks): the batches no

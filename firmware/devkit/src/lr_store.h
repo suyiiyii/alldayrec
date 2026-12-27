@@ -11,7 +11,7 @@
  * (n - f) * 10 ms. The phone is the clock: its TIME writes become the 'T' records.
  *
  * Files: /SD:/LR/BBBBSSSS.BIN (hex boot number, segment). A segment ends at 16 MB, at a reboot, where the card
- * could not take the stream (no card, full, lent to USB, a failed write; a failed card is tried again every minute),
+ * could not take the stream (no card, full, a failed write; a failed card is tried again every minute),
  * and where phone mode ends (below): a file on the card is always the start of the stream's file of that name. Boot 0:
  * there was no card at boot to count boots on; its first segment number is random, so two such boots do not share file
  * names. Records, little endian:
@@ -33,12 +33,12 @@
  * GATT service 7c3e0000-1a2b-4c5d-8e9f-6c6976657265:
  *   ...01 TIME  write epoch_ms:u64 (phone's clock: on connect, and now and then while connected) -> a 'T' record for the
  *               frame the codec is on, into the stream at once; read -> boot:u16 frame:u32 (the frame now) store:i16
- *               (0: storing; else -errno: -19 no card, -28 card full, -16 lent to USB, -5 a write failed) free_kb:u32
+ *               (0: storing; else -errno: -19 no card, -28 card full, -5 a write failed; -16 debug card off / legacy) free_kb:u32
  *               total_kb:u32 resetreas:u32 (the last reset's cause) fault_reason:u32 fault_pc:u32 (a crash before it;
  *               0: none) dropped:u32 (frames that never reached the store this boot) append_max_ms:u16 (slowest write)
  *               usb_diag:4 x i16 bonds:u8 (phones bonded; 0: unbound, not recording) pause_left_s:u32 (0: recording)
  *               charge:u8 (lr_power.h) features:u8 (bit 0: ACK taken, phone mode; older firmware: no such byte;
- *               bits 1-3: the card, 0 older firmware, 1 takes the stream (or full, lent), 2 none answers, 3 it answers and
+ *               bits 1-3: the card, 0 older firmware, 1 takes the stream (or full, busy), 2 none answers, 3 it answers and
  *               fails, 4 no file system: FORMAT takes it, 5 being formatted, 6 does not mount but shows a volume:
  *               GPT, or a FAT/exFAT volume FatFs cannot take; never formatted) card_kb:u32 (the card's size as it
  *               answered, file system or not; 0: none answered) mic_gain:i8 (the mic's PDM gain in force, half dB: 0
@@ -55,10 +55,7 @@
  *               0x04 DELETE file:u32     -> 0x84 file:u32 status:i8 (the open file is refused: -16)
  *               0x05 FORGET              -> 0x85 n:u32: every bonded phone but this one is forgotten
  *               0x05 0x01 FORGET all     -> 0x85 n:u32, then this phone is forgotten too and the link goes (unbinding)
- *               0x06 USB_DISK on:u8      -> 0x86 on:u32 status:i8: on a computer's USB, the card shows as a USB disk
- *                                           (writing to it pauses, TIME's store reads -16; the stream goes on) or comes
- *                                           back (eject it on the computer first); unplugging also brings it back.
- *                                           -107: not on USB
+ *               0x06 USB_DISK on:u8      -> 0x86 on:u32 status:i8: retired; always answers -ENOTSUP
  *               0x07 LOG from:u32        -> DATA notifications seq:u32 + records (seq, seq+1, ...; 16 B each, lr_log.h)
  *                                           for every logged event from seq `from` on, then 0x87 next:u32, the seq
  *                                           the next event will get: ask from there next time
@@ -117,13 +114,11 @@ void lr_link_disconnected(void);
 void lr_link_security(struct bt_conn *conn, bool secure);
 void lr_link_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t latency, uint16_t timeout);
 void lr_link_dfu(struct bt_conn *conn, bool active);
-/* USB unplugged: take the card back if it was lent (usb.c). */
-void lr_store_lend(bool on);
 
 /* Before a reset: write out the open record and unmount. A card reset mid-command stays dead until power-off. A card
  * stuck in a write is left as it is after 5 s: the reset goes ahead (APPEND_ERR x 2, -EDEADLK). */
 void lr_store_shutdown(void);
-/* 0 while the card takes the stream, else why not: -ENODEV no card, -ENOSPC full, -EBUSY lent to USB, or the error
+/* 0 while the card takes the stream, else why not: -ENODEV no card, -ENOSPC full, -EBUSY debug card off, or the error
  * that failed it (the one-LED status; the scan response) */
 int lr_store_err(void);
 
