@@ -2803,6 +2803,42 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'重试'**
   String get telemetryRetry;
+
+  /// No description provided for @beanBleSlowReconnectCta.
+  ///
+  /// In zh, this message translates to:
+  /// **'尝试重新连接'**
+  String get beanBleSlowReconnectCta;
+
+  /// No description provided for @beanBleSlowReconnectCooldown.
+  ///
+  /// In zh, this message translates to:
+  /// **'重新连接（{seconds}s）'**
+  String beanBleSlowReconnectCooldown(int seconds);
+
+  /// No description provided for @beanBleSlowReconnectAsked.
+  ///
+  /// In zh, this message translates to:
+  /// **'已断开蓝牙，约 15–25 秒后重新连接'**
+  String get beanBleSlowReconnectAsked;
+
+  /// No description provided for @beanBleSlowReconnectCooldownTip.
+  ///
+  /// In zh, this message translates to:
+  /// **'刚尝试过重新连接，请稍等约 1 分钟后再试'**
+  String get beanBleSlowReconnectCooldownTip;
+
+  /// No description provided for @beanBleSlowReconnectBusy.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前正在快传或升级固件，暂不重新连接'**
+  String get beanBleSlowReconnectBusy;
+
+  /// No description provided for @beanBleSlowReconnectNotConnected.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音豆当前未连接，无需重新连接'**
+  String get beanBleSlowReconnectNotConnected;
 }
 
 class _AppLocalizationsDelegate

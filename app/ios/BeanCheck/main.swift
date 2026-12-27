@@ -229,7 +229,8 @@ final class FakeBean: BeanIo {
   func watched() -> Bool { pageOpen }
   func log(_ kind: String, _ text: String, _ level: String?, _ fields: [String: Any], _ at: Int64?) { logs.append((kind, text)); logFields.append(fields) }
   func report(_ hw: [String: Any]) { reports.append(hw) }
-  func phoneState() -> [String: Any] { ["foreground": false, "locked": true, "net": ["wifi"]] }
+  var phoneStateNow: [String: Any] = ["foreground": false, "locked": true, "net": ["wifi"]]
+  func phoneState() -> [String: Any] { phoneStateNow }
   var heatNow: [String: Any] = [:]  // BeanIo.heat()'s
   var slept: Int64 = 0  // what bootNow() has more than monotonicNow(): the phone's sleep
   func bootNow() -> Int64 { t + slept }
@@ -257,6 +258,10 @@ final class FakeBean: BeanIo {
   var wifiIgnore: [Int64: Int] = [:]  // 1A/07s over Wi-Fi left unanswered: so many
   var joins: [(String, String, [UInt8])] = []
   func wifiAsked() -> Bool { defer { wifiAsk = false }; return wifiAsk }
+  var isDfuBusy = false
+  func dfuBusy() -> Bool { isDfuBusy }
+  var slowReconnectAsk = false
+  func slowReconnectAsked() -> Bool { defer { slowReconnectAsk = false }; return slowReconnectAsk }
   func pauseAsked() -> Int? { defer { pauseAsk = nil }; return pauseAsk }
   func pauseKeep(_ until: Int64) { keptPause = until }
   func pauseKept() -> Int64 { keptPause }
@@ -4187,6 +4192,275 @@ do {
   check(r.sync.bleSlow?["episode"] as? Int, 1)
   check((30.0...36.0).contains(r.sync.bleSlow?["units_s"] as? Double ?? 0), true)
   check(r.bean.logs.filter { $0.0 == "bean_ble_slow" }.count, 1, "logged once on entering episode 1")
+}
+
+/// BeanSlowReconnect unit checks: gating (CarAudio/watched/Wi-Fi/DFU/paused/not_slow/episode_used/in_flight/cooldown),
+/// 15-25 s jitter bounds, teardown wait/held tracking, and >=45 u/s recovery判定.
+do {
+  var c = BeanSlowReconnect()
+  // CarAudio detection checks both audio_out and audio_in
+  check(BeanSlowReconnect.isCarAudio(["audio_out": ["Speaker"]]), false)
+  check(BeanSlowReconnect.isCarAudio(["audio_out": ["CarAudio"]]), true)
+  check(BeanSlowReconnect.isCarAudio(["audio_in": ["CarAudio"]]), true)
+
+  // Auto gates
+  check(c.autoGate(slowActive: false, episode: 1, currentRate: 33.5, carAudio: false, watched: false, wifi: false, dfu: false, paused: false), .block("not_slow"))
+  check(c.autoGate(slowActive: true, episode: 1, currentRate: 48.0, carAudio: false, watched: false, wifi: false, dfu: false, paused: false), .block("not_slow"))
+  check(c.autoGate(slowActive: true, episode: 1, currentRate: 5.0, carAudio: false, watched: false, wifi: false, dfu: false, paused: false), .block("not_slow"))
+  check(c.autoGate(slowActive: true, episode: 1, currentRate: 33.5, carAudio: true, watched: false, wifi: false, dfu: false, paused: false), .block("car_audio"))
+  check(c.autoGate(slowActive: true, episode: 1, currentRate: 33.5, carAudio: false, watched: true, wifi: false, dfu: false, paused: false), .block("watched"))
+  check(c.autoGate(slowActive: true, episode: 1, currentRate: 33.5, carAudio: false, watched: false, wifi: true, dfu: false, paused: false), .block("wifi"))
+  check(c.autoGate(slowActive: true, episode: 1, currentRate: 33.5, carAudio: false, watched: false, wifi: false, dfu: true, paused: false), .block("dfu"))
+  check(c.autoGate(slowActive: true, episode: 1, currentRate: 33.5, carAudio: false, watched: false, wifi: false, dfu: false, paused: true), .block("paused"))
+  check(c.autoGate(slowActive: true, episode: 1, currentRate: 33.5, carAudio: false, watched: false, wifi: false, dfu: false, paused: false), .allow)
+
+  // Jitter bounds & deterministic mapping
+  let pMin = c.begin(trigger: .auto, episode: 1, rateBefore: 33.64, carAudio: false, watched: false, recording: true, now: 1_000_000, jitter: 0.0)
+  check(pMin.delayMs, 15_000)
+  check(pMin.rateBefore, 33.6)
+  check(c.autoGate(slowActive: true, episode: 1, currentRate: 33.5, carAudio: false, watched: false, wifi: false, dfu: false, paused: false), .block("in_flight"))
+  check(c.manualGate(wifi: false, dfu: false, now: 1_001_000), .block("in_flight"))
+
+  // Wait result with held=false, then post-reconnect outcome (>=45 u/s recovered)
+  let pending = c.noteWait(heldAfterCancel: true, heldBeforeReconnect: false, heldReleasedMs: 1_400, actualDelayMs: 15_000, abortedWhy: nil)
+  check(pending?.heldBeforeReconnect, false)
+  // Same episode blocked forever for auto; manual blocked by 90 s cooldown
+  check(c.autoGate(slowActive: true, episode: 1, currentRate: 33.5, carAudio: false, watched: false, wifi: false, dfu: false, paused: false), .block("episode_used"))
+  check(c.manualGate(wifi: false, dfu: false, now: 1_089_999), .block("cooldown"))
+  check(c.manualGate(wifi: false, dfu: false, now: 1_090_000), .allow)
+  check(c.manualGate(wifi: true, dfu: false, now: 1_090_000), .block("wifi"))
+  check(c.manualGate(wifi: false, dfu: true, now: 1_090_000), .block("dfu"))
+
+  // Post-reconnect rate evaluation: ignores short window (<30 s), accepts >=30 s window, boundary 45.0 vs 44.9
+  c.noteConnected(now: 1_016_000)
+  check(c.observePostRate(unitsS: 50.0, windowMs: 15_000, carAudio: false, watched: false, now: 1_031_000) == nil, true)
+  let out1 = c.observePostRate(unitsS: 45.0, windowMs: 60_000, carAudio: false, watched: false, now: 1_076_000)
+  check(out1?.recovered, true)
+  check(out1?.rateAfter, 45.0)
+  check(out1?.heldBeforeReconnect, false)
+  check(out1?.heldReleasedMs, 1_400)
+  // Consumed once
+  check(c.observePostRate(unitsS: 50.0, windowMs: 60_000, carAudio: false, watched: false, now: 1_136_000) == nil, true)
+
+  // Episode 2 allowed; rounding boundary consistency (44.94 -> 44.9/false, 44.96 -> 45.0/true);
+  // bg_expire and bg_low still track outcome, while no_bg_task/wifi/dfu/stopped drop it.
+  check(c.autoGate(slowActive: true, episode: 2, currentRate: 34.0, carAudio: false, watched: false, wifi: false, dfu: false, paused: false), .allow)
+  let pMax = c.begin(trigger: .auto, episode: 2, rateBefore: 34.0, carAudio: false, watched: false, recording: true, now: 2_000_000, jitter: 1.0)
+  check(pMax.delayMs, 25_000)
+  _ = c.noteWait(heldAfterCancel: true, heldBeforeReconnect: true, heldReleasedMs: nil, actualDelayMs: 19_500, abortedWhy: "bg_expire")
+  c.noteConnected(now: 2_021_000)
+  let out2 = c.observePostRate(unitsS: 44.94, windowMs: 60_000, carAudio: false, watched: false, now: 2_081_000)
+  check(out2?.rateAfter, 44.9)
+  check(out2?.recovered, false)
+  check(out2?.abortedWhy, "bg_expire")
+  check(out2?.heldBeforeReconnect, true)
+
+  // 44.96 rounds to 45.0 -> recovered must also be true (consistent with rate_after)
+  _ = c.begin(trigger: .manual, episode: 2, rateBefore: 33.8, carAudio: false, watched: false, recording: true, now: 2_200_000, jitter: 0.5)
+  _ = c.noteWait(heldAfterCancel: nil, heldBeforeReconnect: nil, heldReleasedMs: nil, actualDelayMs: 18_000, abortedWhy: "bg_low")
+  c.noteConnected(now: 2_219_000)
+  let outRound = c.observePostRate(unitsS: 44.96, windowMs: 60_000, carAudio: false, watched: false, now: 2_279_000)
+  check(outRound?.rateAfter, 45.0)
+  check(outRound?.recovered, true)
+  check(outRound?.abortedWhy, "bg_low")
+  check(outRound?.heldBeforeReconnect == nil, true)
+
+  // Aborted by no_bg_task or wifi does not record pendingOutcome
+  for abortWhy in ["no_bg_task", "wifi"] {
+    _ = c.begin(trigger: .manual, episode: 2, rateBefore: 34.0, carAudio: false, watched: false, recording: false, now: 3_000_000, jitter: 0.5)
+    _ = c.noteWait(heldAfterCancel: false, heldBeforeReconnect: false, heldReleasedMs: 0, actualDelayMs: 0, abortedWhy: abortWhy)
+    c.noteConnected(now: 3_010_000)
+    check(c.observePostRate(unitsS: 50.0, windowMs: 60_000, carAudio: false, watched: false, now: 3_070_000) == nil, true, "\(abortWhy) drops pendingOutcome")
+  }
+
+  // Random jitter stays strictly within [15_000, 25_000] ms
+  for i in 0..<40 {
+    var rnd = BeanSlowReconnect()
+    let p = rnd.begin(trigger: .auto, episode: 1, rateBefore: 33.3, carAudio: false, watched: false, recording: true, now: Int64(i) * 1000)
+    check((BeanSlowReconnect.minDelayMs...BeanSlowReconnect.maxDelayMs).contains(p.delayMs), true, "delayMs in 15..25 s: \(p.delayMs)")
+  }
+}
+
+/// BeanSync Scheme B auto slow-BLE reconnect: triggers at most once per episode with 15-25 s plan, keeps recording
+/// intact (onlyReads), records start/reconnect/outcome device_log fields, and reports recovered=true at >=45 u/s.
+do {
+  let r = rec(100, [(0, 1000)], watched: false)
+  r.sync.slowReconnectJitter = 0.5  // 20.0 s
+  var sessionIdx = 0
+  r.bean.onTransfer = { file, from, realtime in
+    sessionIdx += 1
+    if sessionIdx == 1 {
+      // Minute 1: slow realtime=0 -> too_slow (slow streak 1)
+      r.bean.header(file, 0xFFFF_FFFF)
+      r.bean.units(file, Array(from..<(from + 6000)), ms: 30)
+    } else if sessionIdx == 2 {
+      // Minutes 2 & 3: slow realtime=1 -> enters episode 1 at minute 3 -> triggers auto slowReconnect Again
+      let start = max(Int64(0), (r.bean.t - r.bean.openAt) / Bean.frameMs)
+      r.bean.header(file, 0xFFFF_FFFF)
+      r.bean.units(file, Array(start..<(start + 6000)), ms: 30)
+    } else {
+      // Post-reconnect session: recovers to 50.0 u/s (20 ms/unit) for >65 s -> emits outcome(recovered: true)
+      let start = max(Int64(0), (r.bean.t - r.bean.openAt) / Bean.frameMs)
+      r.bean.header(file, 0xFFFF_FFFF)
+      r.bean.units(file, Array(start..<(start + 3500)), ms: 20)
+      r.bean.script = [{ throw BeanSync.Gone("done") }]
+    }
+  }
+  // Session 1: too_slow (no slowReconnect yet)
+  let e1 = session(r, BeanSync.Again.self)
+  check(e1.slowReconnect == nil, true, "no slow reconnect on 1st slow minute")
+  // Session 2: 3rd slow minute triggers auto slowReconnect with 20 s delay
+  let e2 = session(r, BeanSync.Again.self)
+  check(e2.slowReconnect?.trigger, BeanSlowReconnect.Trigger.auto)
+  check(e2.slowReconnect?.episode, 1)
+  check(e2.slowReconnect?.delayMs, 20_000)
+  // Simulate BeanLink teardown wait (held=true -> held=false in 1.2 s, total 20.0 s)
+  r.bean.t += 20_000
+  r.sync.slowReconnectWaited(heldAfterCancel: true, heldBeforeReconnect: false, heldReleasedMs: 1_200, actualDelayMs: 20_000, abortedWhy: nil)
+  // Session 3: reconnects and runs at 50 u/s -> outcome logged with recovered=true
+  r.bean.t += 1_000
+  check(session(r, BeanSync.Gone.self).description, "done")
+  let phases = r.bean.logFields.enumerated().compactMap { i, f in r.bean.logs[i].0 == "bean_ble_slow_reconnect" ? f["phase"] as? String : nil }
+  check(phases, ["start", "reconnect", "outcome"])
+  let out = r.bean.logFields.enumerated().first { i, f in r.bean.logs[i].0 == "bean_ble_slow_reconnect" && f["phase"] as? String == "outcome" }!.1
+  check(out["episode"] as? Int, 1)
+  check(out["trigger"] as? String, "auto")
+  check(out["delay_s"] as? Double, 20.0)
+  check(out["held_before_reconnect"] as? Bool, false)
+  check(out["car_audio"] as? Bool, false)
+  check(out["watched"] as? Bool, false)
+  check(out["recovered"] as? Bool, true)
+  check((out["rate_after"] as? Double ?? 0) >= 45.0, true)
+  onlyReads(r.bean)  // recording stayed untouched on the bean
+}
+
+/// BeanSync Scheme B gating & anti-storm: CarAudio, watched, and DFU block auto reconnect (logging skip once per
+/// episode); once CarAudio clears in the same episode, auto triggers once and never loops even if still slow.
+do {
+  // 1) CarAudio blocks auto, then clearing CarAudio allows the single auto attempt, then staying slow does not retry
+  let r = rec(100, [(0, 1000)], watched: false)
+  r.bean.phoneStateNow["audio_out"] = ["CarAudio"]
+  r.sync.slowReconnectJitter = 0.25  // 17.5 s
+  var sessionIdx = 0
+  r.bean.onTransfer = { file, from, realtime in
+    sessionIdx += 1
+    if sessionIdx == 1 {
+      r.bean.header(file, 0xFFFF_FFFF)
+      r.bean.units(file, Array(from..<(from + 6000)), ms: 30)
+    } else if sessionIdx == 2 {
+      // Minutes 2 & 3 under CarAudio (minute 3 enters ep 1 -> skipped), then minute 4 without CarAudio -> triggers auto!
+      let start = max(Int64(0), (r.bean.t - r.bean.openAt) / Bean.frameMs)
+      r.bean.header(file, 0xFFFF_FFFF)
+      r.bean.units(file, Array(start..<(start + 4500)), ms: 30)  // 135 s (2 reports under CarAudio)
+      r.bean.script.append {
+        r.bean.phoneStateNow["audio_out"] = ["Speaker"]
+        r.bean.units(file, Array((start + 4500)..<(start + 7500)), ms: 30)  // +90 s without CarAudio -> triggers auto
+      }
+    } else {
+      // Stays slow for 3 more minutes after reconnect -> must NOT trigger a 2nd auto reconnect in episode 1
+      let start = max(Int64(0), (r.bean.t - r.bean.openAt) / Bean.frameMs)
+      r.bean.header(file, 0xFFFF_FFFF)
+      r.bean.units(file, Array(start..<(start + 6500)), ms: 30)  // 195 s (3 slow reports)
+      r.bean.script = [{ throw BeanSync.Gone("done") }]
+    }
+  }
+  _ = session(r, BeanSync.Again.self)  // too_slow
+  let e2 = session(r, BeanSync.Again.self)  // auto slow reconnect after CarAudio clears
+  check(e2.slowReconnect?.episode, 1)
+  check(e2.slowReconnect?.delayMs, 17_500)
+  r.bean.t += 17_500
+  r.sync.slowReconnectWaited(heldAfterCancel: false, heldBeforeReconnect: false, heldReleasedMs: 0, actualDelayMs: 17_500, abortedWhy: nil)
+  check(session(r, BeanSync.Gone.self).description, "done")
+  let logs = r.bean.logFields.enumerated().compactMap { i, f in r.bean.logs[i].0 == "bean_ble_slow_reconnect" ? f : nil }
+  check(logs.filter { $0["phase"] as? String == "skip" && $0["reason"] as? String == "car_audio" }.count, 1)
+  check(logs.filter { $0["phase"] as? String == "start" }.count, 1, "at most 1 auto reconnect per episode")
+  let outcome = logs.first { $0["phase"] as? String == "outcome" }!
+  check(outcome["recovered"] as? Bool, false)
+  onlyReads(r.bean)
+
+  // 2) watched=true and dfuBusy=true each block auto reconnect completely
+  for mode in ["watched", "dfu"] {
+    let g = rec(100, [(0, 1000)], watched: mode == "watched")
+    g.bean.isDfuBusy = mode == "dfu"
+    g.bean.onTransfer = { file, from, realtime in
+      if !realtime {
+        g.bean.header(file, 0xFFFF_FFFF)
+        g.bean.units(file, Array(from..<(from + 6000)), ms: 30)
+      } else {
+        let start = max(Int64(0), (g.bean.t - g.bean.openAt) / Bean.frameMs)
+        g.bean.header(file, 0xFFFF_FFFF)
+        g.bean.units(file, Array(start..<(start + 6500)), ms: 30)  // >3 min slow
+        g.bean.script = [{ throw BeanSync.Gone("done") }]
+      }
+    }
+    until(g)
+    let evs = g.bean.logFields.enumerated().compactMap { i, f in g.bean.logs[i].0 == "bean_ble_slow_reconnect" ? f : nil }
+    check(evs.contains { $0["phase"] as? String == "start" }, false, "\(mode) blocks auto slow reconnect")
+    check(evs.contains { $0["phase"] as? String == "skip" && $0["reason"] as? String == mode }, true, "\(mode) skip logged")
+  }
+}
+
+/// BeanSync manual slow-BLE reconnect: uses same 15-25 s teardown path, enforces 90 s cooldown, blocks during DFU.
+do {
+  let r = rec(100, [(0, 1000)], watched: false)
+  r.sync.slowReconnectJitter = 0.0  // 15.0 s
+  r.bean.phoneStateNow["audio_out"] = ["CarAudio"]  // keep auto blocked so manual is exercised cleanly
+  var sessionIdx = 0
+  r.bean.onTransfer = { file, from, realtime in
+    sessionIdx += 1
+    if sessionIdx == 1 {
+      r.bean.header(file, 0xFFFF_FFFF)
+      r.bean.units(file, Array(from..<(from + 6000)), ms: 30)
+    } else if sessionIdx == 2 {
+      let start = max(Int64(0), (r.bean.t - r.bean.openAt) / Bean.frameMs)
+      r.bean.header(file, 0xFFFF_FFFF)
+      r.bean.units(file, Array(start..<(start + 4500)), ms: 30)  // enters ep 1 under CarAudio
+      r.bean.script.append {
+        r.bean.slowReconnectAsk = true  // manual trigger from UI
+        r.bean.units(file, Array((start + 4500)..<(start + 4600)), ms: 30)
+      }
+    } else {
+      // Immediately ask manual again within 90 s cooldown -> must be skipped, then recover at 50 u/s
+      let start = max(Int64(0), (r.bean.t - r.bean.openAt) / Bean.frameMs)
+      r.bean.header(file, 0xFFFF_FFFF)
+      r.bean.units(file, Array(start..<(start + 100)), ms: 20)
+      r.bean.script.append {
+        r.bean.slowReconnectAsk = true  // within cooldown -> skipped!
+        r.bean.units(file, Array((start + 100)..<(start + 3500)), ms: 20)
+      }
+      r.bean.script.append { throw BeanSync.Gone("done") }
+    }
+  }
+  _ = session(r, BeanSync.Again.self)  // too_slow
+  let manual = session(r, BeanSync.Again.self)
+  check(manual.slowReconnect?.trigger, BeanSlowReconnect.Trigger.manual)
+  check(manual.slowReconnect?.delayMs, 15_000)
+  check(manual.slowReconnect?.carAudio, true)
+  r.bean.t += 15_000
+  r.sync.slowReconnectWaited(heldAfterCancel: true, heldBeforeReconnect: false, heldReleasedMs: 800, actualDelayMs: 15_000, abortedWhy: nil)
+  check(session(r, BeanSync.Gone.self).description, "done")
+  let evs = r.bean.logFields.enumerated().compactMap { i, f in r.bean.logs[i].0 == "bean_ble_slow_reconnect" ? f : nil }
+  check(evs.filter { $0["phase"] as? String == "start" && $0["trigger"] as? String == "manual" }.count, 1)
+  check(evs.contains { $0["phase"] as? String == "skip" && $0["trigger"] as? String == "manual" && $0["reason"] as? String == "cooldown" }, true)
+  check(evs.contains { $0["phase"] as? String == "outcome" && $0["trigger"] as? String == "manual" && $0["recovered"] as? Bool == true }, true)
+  onlyReads(r.bean)
+}
+
+/// Source contract check: BeanLink.swift, Dfu.swift, and Recorder.swift wire Scheme B teardown wait, background
+/// safety, held probe, thread-safe Dfu.busy, and manual trigger.
+do {
+  let runner = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Runner")
+  let link = try! String(contentsOf: runner.appendingPathComponent("BeanLink.swift"), encoding: .utf8)
+  for sym in ["waitForSlowReconnect", "slowReconnectWaited", "askSlowReconnect", "retrieveConnectedPeripherals",
+              "cancelPeripheralConnection", "func dfuBusy()", "func slowReconnectAsked()", "bleSlowReconnect",
+              "no_bg_task", "bg_low", "backgroundTimeRemaining", "defer { endSlowWaitTask() }",
+              "isPeripheralHeld(cancelIfConnected: Bool = false) -> Bool?"] {
+    check(link.contains(sym), true, "BeanLink.swift contains \(sym)")
+  }
+  let recSwift = try! String(contentsOf: runner.appendingPathComponent("Recorder.swift"), encoding: .utf8)
+  check(recSwift.contains("case \"beanSlowReconnect\":"), true, "Recorder.swift handles beanSlowReconnect")
+  let dfuSwift = try! String(contentsOf: runner.appendingPathComponent("Dfu.swift"), encoding: .utf8)
+  check(dfuSwift.contains("@Shared static var busy = false"), true, "Dfu.swift marks busy @Shared")
 }
 
 print("bean check: all passed")
