@@ -846,6 +846,10 @@ protocol BeanIo: AnyObject {
   func coverage(_ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])?
   /// Runs `work` off the session's thread (coverage(): up to 10 s a request, the link's thread not held by it).
   func detach(_ work: @escaping () -> Void)
+  /// Whether a firmware DFU is active on the app (Dfu.busy): never disconnect BLE for slow-mode retries during DFU.
+  func dfuBusy() -> Bool
+  /// Manual slow-BLE teardown reconnect requested from the UI (once: reading it clears it).
+  func slowReconnectAsked() -> Bool
 }
 
 extension BeanIo {  // a link without Wi-Fi (the checks' fakes unless they say otherwise)
@@ -865,6 +869,7 @@ extension BeanIo { func phoneState() -> [String: Any] { [:] }; func notification
 extension BeanIo { func heat() -> [String: Any] { [:] }; func bootNow() -> Int64 { monotonicNow() } }
 extension BeanIo { func coverage(_ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])? { nil } }
 extension BeanIo { func detach(_ work: @escaping () -> Void) { Thread.detachNewThread(work) } }
+extension BeanIo { func dfuBusy() -> Bool { false }; func slowReconnectAsked() -> Bool { false } }
 
 /// FastTask's bookkeeping (BeanWifi.swift; here for BeanCheck, BackgroundTasks being iOS only), `T` its task. A task
 /// a tap (SU-859): 12-15 a tap 16 s after a skip went on with the skip's task, which had said 100% and 「快传结束」,
@@ -1002,6 +1007,171 @@ struct BeanSlowWatch {
   }
 }
 
+/// Conservative teardown + jittered delayed reconnect controller for sustained 0.67x BLE throttling (Scheme B).
+/// Auto-triggers at most once per slow episode and only when not in CarPlay (`CarAudio`), not watching the live
+/// page, not in Wi-Fi fast transfer, not in DFU, and not paused. Manual requests share the same cancel + 15–25 s
+/// teardown path with a cooldown to prevent rapid repeat clicks. Tracks post-reconnect throughput (>=30 s window)
+/// to emit structured `bean_ble_slow_reconnect` outcome metrics (`rate_after`, `recovered: rate_after >= 45 u/s`).
+struct BeanSlowReconnect {
+  static let minDelayMs: Int64 = 15_000
+  static let maxDelayMs: Int64 = 25_000
+  static let manualCooldownMs: Int64 = 90_000
+  static let recoverAt: Double = BeanSlowWatch.normalAt
+  static let outcomeWindowMinMs: Int64 = BeanSlowWatch.minWindowMs
+  static let outcomeMaxWaitMs: Int64 = 600_000
+
+  enum Trigger: String { case auto, manual }
+
+  enum Gate: Equatable {
+    case allow
+    case block(String)
+  }
+
+  struct Plan: Equatable {
+    let id: Int
+    let episode: Int
+    let trigger: Trigger
+    let rateBefore: Double
+    let delayMs: Int64
+    let carAudio: Bool
+    let watched: Bool
+    let recording: Bool
+    let initiatedAt: Int64
+  }
+
+  struct Pending {
+    let plan: Plan
+    var heldAfterCancel: Bool? = nil
+    var heldBeforeReconnect: Bool? = nil
+    var heldReleasedMs: Int64? = nil
+    var actualDelayMs: Int64
+    var abortedWhy: String? = nil
+    var reconnectedAt: Int64 = 0
+  }
+
+  struct Outcome {
+    let plan: Plan
+    let heldAfterCancel: Bool?
+    let heldBeforeReconnect: Bool?
+    let heldReleasedMs: Int64?
+    let actualDelayMs: Int64
+    let abortedWhy: String?
+    let reconnectedAt: Int64
+    let measuredAt: Int64
+    let rateAfter: Double
+    let windowMs: Int64
+    let recovered: Bool
+    let carAudioAfter: Bool
+    let watchedAfter: Bool
+  }
+
+  private(set) var lastAutoEpisode = 0
+  private(set) var nextId = 0
+  private(set) var cooldownUntil: Int64 = 0
+  private(set) var awaitingReconnect: Plan? = nil
+  private(set) var pendingOutcome: Pending? = nil
+  private var skippedKeys: Set<String> = []
+
+  static func isCarAudio(_ phoneState: [String: Any]) -> Bool {
+    let out = phoneState["audio_out"] as? [String] ?? []
+    let inp = phoneState["audio_in"] as? [String] ?? []
+    return out.contains("CarAudio") || inp.contains("CarAudio")
+  }
+
+  static func round1(_ v: Double) -> Double { (v * 10).rounded() / 10 }
+
+  func autoGate(slowActive: Bool, episode: Int, currentRate: Double, carAudio: Bool, watched: Bool,
+                wifi: Bool, dfu: Bool, paused: Bool) -> Gate {
+    if awaitingReconnect != nil { return .block("in_flight") }
+    if !slowActive || episode <= 0 || currentRate < BeanSlowWatch.minRate || currentRate >= BeanSlowWatch.slowBelow {
+      return .block("not_slow")
+    }
+    if episode <= lastAutoEpisode { return .block("episode_used") }
+    if wifi { return .block("wifi") }
+    if dfu { return .block("dfu") }
+    if paused { return .block("paused") }
+    if carAudio { return .block("car_audio") }
+    if watched { return .block("watched") }
+    return .allow
+  }
+
+  func manualGate(wifi: Bool, dfu: Bool, now: Int64) -> Gate {
+    if awaitingReconnect != nil { return .block("in_flight") }
+    if wifi { return .block("wifi") }
+    if dfu { return .block("dfu") }
+    if cooldownUntil > 0 && now < cooldownUntil { return .block("cooldown") }
+    return .allow
+  }
+
+  /// Returns true once per `(episode, reason)` so gate skip logs never spam `device_log`.
+  mutating func shouldLogSkip(episode: Int, reason: String) -> Bool {
+    skippedKeys.insert("\(episode):\(reason)").inserted
+  }
+
+  mutating func begin(trigger: Trigger, episode: Int, rateBefore: Double, carAudio: Bool, watched: Bool,
+                      recording: Bool, now: Int64, jitter: Double? = nil) -> Plan {
+    let delayMs: Int64
+    if let jitter {
+      let clamped = min(1.0, max(0.0, jitter))
+      delayMs = Self.minDelayMs + Int64((Double(Self.maxDelayMs - Self.minDelayMs) * clamped).rounded())
+    } else {
+      delayMs = Int64.random(in: Self.minDelayMs...Self.maxDelayMs)
+    }
+    nextId += 1
+    if episode > 0 { lastAutoEpisode = max(lastAutoEpisode, episode) }
+    cooldownUntil = now + Self.manualCooldownMs
+    let plan = Plan(id: nextId, episode: episode, trigger: trigger, rateBefore: Self.round1(rateBefore),
+                    delayMs: delayMs, carAudio: carAudio, watched: watched, recording: recording, initiatedAt: now)
+    awaitingReconnect = plan
+    pendingOutcome = nil
+    return plan
+  }
+
+  /// Records the teardown wait and `held` probe results right before `find()` reconnects.
+  @discardableResult
+  mutating func noteWait(heldAfterCancel: Bool?, heldBeforeReconnect: Bool?, heldReleasedMs: Int64?,
+                         actualDelayMs: Int64, abortedWhy: String?) -> Pending? {
+    guard let plan = awaitingReconnect else { return nil }
+    awaitingReconnect = nil
+    let pending = Pending(plan: plan, heldAfterCancel: heldAfterCancel, heldBeforeReconnect: heldBeforeReconnect,
+                          heldReleasedMs: heldReleasedMs, actualDelayMs: actualDelayMs, abortedWhy: abortedWhy,
+                          reconnectedAt: 0)
+    if abortedWhy == nil || abortedWhy == "bg_expire" || abortedWhy == "bg_low" {
+      pendingOutcome = pending
+    }
+    return pending
+  }
+
+  /// Marks the new BLE session as established after a slow reconnect.
+  mutating func noteConnected(now: Int64) {
+    if let plan = awaitingReconnect {
+      awaitingReconnect = nil
+      pendingOutcome = Pending(plan: plan, actualDelayMs: plan.delayMs, reconnectedAt: now)
+    } else if var p = pendingOutcome, p.reconnectedAt == 0 {
+      p.reconnectedAt = now
+      pendingOutcome = p
+    }
+  }
+
+  /// Consumes the pending attempt once a stable post-reconnect BLE window (>= 30 s) completes.
+  mutating func observePostRate(unitsS rate: Double, windowMs: Int64, carAudio: Bool, watched: Bool, now: Int64) -> Outcome? {
+    guard let p = pendingOutcome else { return nil }
+    if now - p.plan.initiatedAt > Self.outcomeMaxWaitMs {
+      pendingOutcome = nil
+      return nil
+    }
+    guard p.reconnectedAt > 0, windowMs >= Self.outcomeWindowMinMs, now - p.reconnectedAt >= Self.outcomeWindowMinMs else {
+      return nil
+    }
+    pendingOutcome = nil
+    let rounded = Self.round1(rate)
+    return Outcome(plan: p.plan, heldAfterCancel: p.heldAfterCancel, heldBeforeReconnect: p.heldBeforeReconnect,
+                   heldReleasedMs: p.heldReleasedMs, actualDelayMs: p.actualDelayMs, abortedWhy: p.abortedWhy,
+                   reconnectedAt: p.reconnectedAt, measuredAt: now, rateAfter: rounded, windowMs: windowMs,
+                   recovered: rounded >= Self.recoverAt, carAudioAfter: carAudio, watchedAfter: watched)
+  }
+}
+
 /// One bean, session after session (BeanLink connects, then calls session()), as BeanSync in Bean.kt: the key exchange,
 /// its info and clock, its files, its start when idle (start(), once a connection), then one transfer at a time, as
 /// the bean allows no more and cannot be stopped mid-file: the file being recorded, from where the phone lacks it on to
@@ -1014,7 +1184,11 @@ final class BeanSync {
   /// The link went (an IOException on Android): the next connection starts the bean again.
   struct Gone: Error, CustomStringConvertible { let description: String; init(_ s: String = "link gone") { description = s } }
   /// The session ends on purpose: the link goes, which is how a transfer stops early; BeanLink connects again.
-  struct Again: Error, CustomStringConvertible { let description: String; var naturalRollover = false }
+  struct Again: Error, CustomStringConvertible {
+    let description: String
+    var naturalRollover = false
+    var slowReconnect: BeanSlowReconnect.Plan? = nil
+  }
 
   static let tries = 3
   /// Hotspots opened anew after a stop since the tap, each after one that brought units new to the phone (wifiLoop()):
@@ -1131,6 +1305,12 @@ final class BeanSync {
   }
   /// Sustained BLE 0.67x throttling episode for the in-app notice (`episode`, `units_s`, `since`); nil when normal.
   @Shared var bleSlow: [String: Any]? = nil
+  /// Whether a slow-BLE teardown reconnect is currently waiting to reconnect (read from UI thread via BeanLink).
+  @Shared private(set) var slowReconnectInFlight = false
+  /// Wall ms until which manual slow-BLE reconnect is in cooldown (read from UI thread via BeanLink).
+  @Shared private(set) var slowReconnectCooldownUntil: Int64 = 0
+  /// Deterministic jitter override in [0, 1] for unit tests; nil uses random 15–25 s jitter.
+  var slowReconnectJitter: Double? = nil
   /// Why the last fast transfer got nothing, for the device page (recorder_status.dart): its end only, never a try of
   /// the join that a later one got past; nil once one starts
   @Shared var wifiNote: [String: Any]?
@@ -1185,6 +1365,8 @@ final class BeanSync {
   private var lagging = false  // live audio over a minute behind: one warning until it is back within 10 s
   private var linkUnits: Int64 = 0, linkAt: Int64 = 0  // BLE units of the transfer since linkAt (its start or the last status)
   private var slowWatch = BeanSlowWatch()
+  private var slowReconnect = BeanSlowReconnect()
+  private var pendingAutoReconnect: BeanSlowReconnect.Plan? = nil
   private var xfer: Xfer?
   private var since: Int64 = 0
   private var bind: Int64?  // the server's first bind of the bean (cover()): `since` once known, the phone's own bind before
@@ -1300,6 +1482,7 @@ final class BeanSync {
     self.since = bind ?? since
     timeline.connected(io.bootNow())
     reader = Bean.Reader(); inbox = []; xfer = nil; needList = true; askedAt = io.now(); liveFile = 0
+    pendingAutoReconnect = nil; _ = io.slowReconnectAsked()
     // the person's pause still on (pause()): paused as the bean's own would be, its guards with it (after a kill from now)
     if pausedUntil > io.now() { if !paused { pausedAt = io.now() }; paused = true } else { paused = false }
     waiting = nil
@@ -1315,7 +1498,7 @@ final class BeanSync {
       return try block()
     }
     defer {
-      flush(); xfer = nil; syncDoneKb = 0; syncTotalKb = 0; owed = [:]
+      flush(); xfer = nil; pendingAutoReconnect = nil; syncDoneKb = 0; syncTotalKb = 0; owed = [:]
       // a fast transfer not over (back to BLE, a new hotspot): what it lacked stays till the next owe(), never 已同步 meanwhile
       if wifiStep.map({ $0["step"] as? String == "done" }) ?? true { counted = (0, 0, 0, 0, false, false, nil) }
     }
@@ -1332,7 +1515,9 @@ final class BeanSync {
           (recording ? "在录音（文件 \(listing.open)）" : "没在录音") + "，豆子上 \(listing.files.count) 个文件",
           fields: hw.merging(["files": listing.files.count, "open": listing.open]) { $1 })
       owe()
+      slowReconnect.noteConnected(now: io.now())
       expireBleSlow(io.now())
+      publishSlowState()
       io.report(hw.merging(owed) { $1 })
       // killed in a fast transfer under 30 min before this connection (not the relaunch: the bean may come hours later):
       // this one start skipped, the next connection's as ever (more recorded rather than less)
@@ -1364,6 +1549,24 @@ final class BeanSync {
           if recording { wifiRecording() } else {
             wifiNext = true
             if xfer != nil { flush(); xfer = nil; throw Again(description: "Wi-Fi asked for: the transfer stops") }
+          }
+        }
+        if io.slowReconnectAsked() {
+          let now = io.now()
+          switch slowReconnect.manualGate(wifi: wifiBusy, dfu: io.dfuBusy(), now: now) {
+          case .allow:
+            let ps = io.phoneState()
+            let plan = slowReconnect.begin(trigger: .manual, episode: slowWatch.episode, rateBefore: currentBleRate(now),
+                                           carAudio: BeanSlowReconnect.isCarAudio(ps), watched: io.watched(),
+                                           recording: recording, now: now, jitter: slowReconnectJitter)
+            publishSlowState()
+            logSlowReconnectStart(plan)
+            flush(); xfer = nil
+            throw Again(description: "BLE slow reconnect (manual, delay \(plan.delayMs) ms)", slowReconnect: plan)
+          case .block(let reason):
+            log("bean_ble_slow_reconnect", "手动蓝牙拆链重连被拦截：\(reason)",
+                fields: ["phase": "skip", "episode": slowWatch.episode, "trigger": "manual", "reason": reason,
+                         "wifi": wifiBusy, "dfu": io.dfuBusy()])
           }
         }
         // nor Wi-Fi before the first coverage: it would send what the server has (the review of #428); a failed one is heard
@@ -1408,14 +1611,17 @@ final class BeanSync {
         if let x = xfer, case let (behind, pace)? = slow(x) {
           flush()
           let unitsS = pace * 1000 / Double(Bean.frameMs)
-          observeBleRate(unitsS, windowMs: 60_000, now: io.now())
+          let ps = io.phoneState()
+          observeBleRate(unitsS, windowMs: 60_000, now: io.now(), phoneState: ps)
           fills[x.file] = (BeanSync.tries, io.now())
           log("bean_xfer", "实时文件 \(x.file) 补读 1 分钟没追近：读到单元 \(x.last)，离实时还差 \(behind * Bean.frameMs / 1000) s，" +
               "读速 \(String(format: "%.2f", pace)) 倍：这个文件改实时读，缺的停录后补", "warn",
               ["file": x.file, "realtime": false, "reason": "too_slow", "from": x.last + 1, "hole_units": behind,
                "hole_ms": behind * Bean.frameMs, "pace": (pace * 100).rounded() / 100, "watched": x.watched]
-                .merging(diag(unitsS)) { $1 })
-          throw Again(description: "file \(x.file): read at \(pace) of real time, \(behind) units behind")
+                .merging(diag(unitsS, phoneState: ps)) { $1 })
+          let plan = pendingAutoReconnect
+          pendingAutoReconnect = nil
+          throw Again(description: "file \(x.file): read at \(pace) of real time, \(behind) units behind", slowReconnect: plan)
         }
         let now = io.now()
         if paused { liveSeen = now }
@@ -1448,7 +1654,13 @@ final class BeanSync {
         if now - settled >= 5000 { settled = now; settle(); owe(); if xfer == nil && !recording { try prune() } }
         if now - reported >= 60_000 {
           reported = now
-          io.report(hw.merging(owed) { $1 }.merging(xfer?.lag.map { ["live_lag_s": $0 / 1000] } ?? [:]) { $1 }.merging(link(now)) { $1 })
+          let linkInfo = link(now)
+          io.report(hw.merging(owed) { $1 }.merging(xfer?.lag.map { ["live_lag_s": $0 / 1000] } ?? [:]) { $1 }.merging(linkInfo) { $1 })
+          if let plan = pendingAutoReconnect {
+            pendingAutoReconnect = nil
+            flush(); xfer = nil
+            throw Again(description: "BLE slow reconnect (auto, ep \(plan.episode), delay \(plan.delayMs) ms)", slowReconnect: plan)
+          }
         }
       }
     }
@@ -2202,11 +2414,95 @@ final class BeanSync {
 
   /// What may slow a live read, logged with bean_lag and too_slow (11-08: 0.67 for hours, cause unknown; the owner's
   /// AirPods in call mode that day?): the phone's side (BeanIo.phoneState), the bean's battery and case, units a second.
-  private func diag(_ unitsS: Double) -> [String: Any] {
-    var d = io.phoneState()
+  private func diag(_ unitsS: Double, phoneState: [String: Any]? = nil) -> [String: Any] {
+    var d = phoneState ?? io.phoneState()
     for k in ["battery", "charge", "case_battery", "case_charging"] { d["bean_\(k)"] = hw[k] ?? NSNull() }
     d["units_s"] = (unitsS * 10).rounded() / 10
     return d
+  }
+
+  /// Remaining manual slow-BLE reconnect cooldown in seconds (0 when ready); safe to read from the UI thread.
+  func slowReconnectCooldownLeftS() -> Int {
+    let left = slowReconnectCooldownUntil - io.now()
+    return left > 0 ? Int((Double(left) / 1000.0).rounded(.up)) : 0
+  }
+
+  private var wifiBusy: Bool {
+    overWifi || wifiNext || (wifiStep.map { $0["step"] as? String != "done" } ?? false)
+  }
+
+  private func currentBleRate(_ now: Int64) -> Double {
+    if xfer != nil && !overWifi && linkAt > 0 && now - linkAt >= 10_000 {
+      return BeanSlowReconnect.round1(Double(linkUnits) * 1000.0 / Double(now - linkAt))
+    }
+    return slowWatch.unitsS
+  }
+
+  private func publishSlowState() {
+    slowReconnectInFlight = slowReconnect.awaitingReconnect != nil
+    slowReconnectCooldownUntil = slowReconnect.cooldownUntil
+    if var s = slowWatch.state {
+      s["reconnect_cooldown_until"] = slowReconnect.cooldownUntil
+      s["reconnecting"] = slowReconnect.awaitingReconnect != nil
+      s["auto_attempted"] = slowReconnect.lastAutoEpisode >= slowWatch.episode
+      bleSlow = s
+    } else {
+      bleSlow = nil
+    }
+  }
+
+  private func logSlowReconnectStart(_ p: BeanSlowReconnect.Plan) {
+    let delayS = BeanSlowReconnect.round1(Double(p.delayMs) / 1000.0)
+    log("bean_ble_slow_reconnect",
+        "蓝牙持续 0.67× 慢速，发起拆链延迟重连（\(p.trigger == .auto ? "自动" : "手动")，第 \(p.episode) 段）：当前 \(String(format: "%.1f", p.rateBefore)) u/s，计划等待 \(String(format: "%.1f", delayS)) s",
+        fields: ["phase": "start", "attempt_id": p.id, "episode": p.episode, "trigger": p.trigger.rawValue,
+                 "rate_before": p.rateBefore, "delay_s": delayS,
+                 "car_audio": p.carAudio, "watched": p.watched, "recording": p.recording])
+  }
+
+  private func logSlowReconnectOutcome(_ o: BeanSlowReconnect.Outcome) {
+    let p = o.plan
+    let delayS = BeanSlowReconnect.round1(Double(o.actualDelayMs) / 1000.0)
+    let plannedS = BeanSlowReconnect.round1(Double(p.delayMs) / 1000.0)
+    let reconnectMs = max(Int64(0), o.reconnectedAt - p.initiatedAt)
+    log("bean_ble_slow_reconnect",
+        "蓝牙慢速拆链重连结果（\(p.trigger == .auto ? "自动" : "手动")，第 \(p.episode) 段）：\(String(format: "%.1f", p.rateBefore)) → \(String(format: "%.1f", o.rateAfter)) u/s（\(o.recovered ? "已恢复" : "仍受限")）",
+        o.recovered ? nil : "warn",
+        ["phase": "outcome", "attempt_id": p.id, "episode": p.episode, "trigger": p.trigger.rawValue,
+         "rate_before": p.rateBefore, "rate_after": o.rateAfter, "recovered": o.recovered,
+         "delay_s": delayS, "planned_delay_s": plannedS,
+         "held_after_cancel": o.heldAfterCancel ?? NSNull(),
+         "held_before_reconnect": o.heldBeforeReconnect ?? NSNull(),
+         "held_released_ms": o.heldReleasedMs ?? NSNull(),
+         "aborted": o.abortedWhy ?? NSNull(),
+         "car_audio": p.carAudio, "watched": p.watched,
+         "car_audio_after": o.carAudioAfter, "watched_after": o.watchedAfter,
+         "recording": p.recording, "window_ms": o.windowMs, "reconnect_ms": reconnectMs])
+  }
+
+  /// Called by BeanLink right after the 15–25 s teardown wait finishes and before `find()` reconnects.
+  func slowReconnectWaited(heldAfterCancel: Bool?, heldBeforeReconnect: Bool?, heldReleasedMs: Int64?,
+                           actualDelayMs: Int64, abortedWhy: String?) {
+    guard let pending = slowReconnect.noteWait(heldAfterCancel: heldAfterCancel,
+                                               heldBeforeReconnect: heldBeforeReconnect,
+                                               heldReleasedMs: heldReleasedMs,
+                                               actualDelayMs: actualDelayMs,
+                                               abortedWhy: abortedWhy) else { return }
+    publishSlowState()
+    let p = pending.plan
+    let delayS = BeanSlowReconnect.round1(Double(actualDelayMs) / 1000.0)
+    let plannedS = BeanSlowReconnect.round1(Double(p.delayMs) / 1000.0)
+    let heldDesc = heldBeforeReconnect.map { $0 ? "held=true" : "held=false" } ?? "held=?"
+    log("bean_ble_slow_reconnect",
+        "蓝牙慢速拆链等待结束（\(p.trigger == .auto ? "自动" : "手动")，第 \(p.episode) 段）：等待 \(String(format: "%.1f", delayS)) s，\(heldDesc)" +
+          (abortedWhy.map { "，提前结束：\($0)" } ?? "") + "，开始重连",
+        fields: ["phase": "reconnect", "attempt_id": p.id, "episode": p.episode, "trigger": p.trigger.rawValue,
+                 "rate_before": p.rateBefore, "planned_delay_s": plannedS, "delay_s": delayS,
+                 "held_after_cancel": heldAfterCancel ?? NSNull(),
+                 "held_before_reconnect": heldBeforeReconnect ?? NSNull(),
+                 "held_released_ms": heldReleasedMs ?? NSNull(),
+                 "aborted": abortedWhy ?? NSNull(),
+                 "car_audio": p.carAudio, "watched": p.watched, "recording": p.recording])
   }
 
   /// How the BLE link goes, with each status (11-20: a live read at 0.67 of real time for an hour, front or back, then
@@ -2214,9 +2510,13 @@ final class BeanSync {
   /// the transfer began or the last status (50: real time), what is read, the live page, the phone's side
   /// (BeanIo.phoneState), its notifications, and how far a live read is from the bean (live_lag_s only comes once it has
   /// been within 10 s). None without a BLE transfer.
-  private func observeBleRate(_ unitsS: Double, windowMs: Int64, now: Int64) {
+  private func observeBleRate(_ unitsS: Double, windowMs: Int64, now: Int64, phoneState ps: [String: Any]) {
+    let carAudio = BeanSlowReconnect.isCarAudio(ps)
+    let watched = io.watched()
+    if let outcome = slowReconnect.observePostRate(unitsS: unitsS, windowMs: windowMs, carAudio: carAudio, watched: watched, now: now) {
+      logSlowReconnectOutcome(outcome)
+    }
     let changed = slowWatch.observe(unitsS: unitsS, windowMs: windowMs, now: now)
-    bleSlow = slowWatch.state
     if changed {
       log("bean_ble_slow",
           slowWatch.active
@@ -2225,11 +2525,31 @@ final class BeanSync {
           slowWatch.active ? "warn" : nil,
           ["active": slowWatch.active, "episode": slowWatch.episode, "units_s": slowWatch.unitsS, "since": slowWatch.since])
     }
+    if pendingAutoReconnect == nil {
+      switch slowReconnect.autoGate(slowActive: slowWatch.active, episode: slowWatch.episode, currentRate: unitsS,
+                                    carAudio: carAudio, watched: watched, wifi: wifiBusy, dfu: io.dfuBusy(), paused: paused) {
+      case .allow:
+        let plan = slowReconnect.begin(trigger: .auto, episode: slowWatch.episode, rateBefore: unitsS,
+                                       carAudio: carAudio, watched: watched, recording: recording, now: now,
+                                       jitter: slowReconnectJitter)
+        pendingAutoReconnect = plan
+        logSlowReconnectStart(plan)
+      case .block(let reason):
+        if slowWatch.active && ["car_audio", "watched", "wifi", "dfu", "paused"].contains(reason) &&
+           slowReconnect.shouldLogSkip(episode: slowWatch.episode, reason: reason) {
+          log("bean_ble_slow_reconnect", "蓝牙持续慢速（第 \(slowWatch.episode) 段），满足门控跳过自动拆链：\(reason)",
+              fields: ["phase": "skip", "episode": slowWatch.episode, "trigger": "auto", "reason": reason,
+                       "rate_before": BeanSlowReconnect.round1(unitsS), "car_audio": carAudio, "watched": watched,
+                       "wifi": wifiBusy, "dfu": io.dfuBusy(), "paused": paused])
+        }
+      }
+    }
+    publishSlowState()
   }
 
   private func expireBleSlow(_ now: Int64) {
     if slowWatch.expire(now: now) {
-      bleSlow = nil
+      publishSlowState()
       log("bean_ble_slow", "蓝牙吞吐受限状态已过期清除（第 \(slowWatch.episode) 段）",
           fields: ["active": false, "episode": slowWatch.episode, "since": slowWatch.since])
     }
@@ -2241,9 +2561,10 @@ final class BeanSync {
     guard let x = xfer, !overWifi, now > linkAt else { expireBleSlow(now); return [:] }
     let windowMs = now - linkAt
     let unitsS = Double(linkUnits) * 1000 / Double(windowMs)
-    if !paused { observeBleRate(unitsS, windowMs: windowMs, now: now) }
+    let ps = io.phoneState()
+    if !paused { observeBleRate(unitsS, windowMs: windowMs, now: now, phoneState: ps) }
     let behind: Any = x.live && x.last >= 0 ? (edge(x.file) - x.last - 1) * Bean.frameMs / 1000 : NSNull()
-    return io.phoneState().merging(notes) { $1 }.merging(["link_units_s": (unitsS * 10).rounded() / 10, "xfer_live": x.live,
+    return ps.merging(notes) { $1 }.merging(["link_units_s": (unitsS * 10).rounded() / 10, "xfer_live": x.live,
         "xfer_realtime": x.realtime, "watched": io.watched(), "live_behind_s": behind]) { $1 }
   }
 

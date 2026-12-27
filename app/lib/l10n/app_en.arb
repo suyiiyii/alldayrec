@@ -452,5 +452,12 @@
   "telemetryCopy": "Copy",
   "telemetryCopied": "Payload copied",
   "telemetryPreviewLoadFailed": "Couldn't load the preview, tap to retry",
-  "telemetryRetry": "Retry"
+  "telemetryRetry": "Retry",
+  "beanBleSlowReconnectCta": "Try reconnecting",
+  "beanBleSlowReconnectCooldown": "Reconnect ({seconds}s)",
+  "@beanBleSlowReconnectCooldown": {"placeholders": {"seconds": {"type": "int"}}},
+  "beanBleSlowReconnectAsked": "Bluetooth disconnected; reconnecting in ~15–25 s",
+  "beanBleSlowReconnectCooldownTip": "Reconnected recently; wait about a minute before trying again",
+  "beanBleSlowReconnectBusy": "Cannot reconnect during Wi‑Fi transfer or firmware update",
+  "beanBleSlowReconnectNotConnected": "Bean is not connected right now"
 }

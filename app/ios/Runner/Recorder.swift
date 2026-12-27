@@ -186,6 +186,9 @@ enum Recorder {
         DeviceLog.app(b.name, "bean_wifi_ask", "要 Wi-Fi 快传（手动）" + (vpn ? "；开着 VPN" : "") + (recording ? "；豆子在录音" : ""),
                       fields: ["vpn": vpn, "recording": recording])
         result(recording ? "recording" : vpn ? "vpn" : "ok")
+      case "beanSlowReconnect":  // manual BLE 0.67x slow-mode teardown + 15–25 s delayed reconnect
+        guard let b = bean else { return result(FlutterError(code: "notStarted", message: nil, details: nil)) }
+        result(b.askSlowReconnect())
       case "pause":  // the connected recorder (an LR board or a bean) keeps nothing for s seconds (0: records again)
         let ok = pause(a["s"] as? Int ?? 0)
         if #available(iOS 17.0, *), ok { Glance.requestTick(urgent: true) }

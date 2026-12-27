@@ -955,5 +955,12 @@
   "telemetryCopy": "复制",
   "telemetryCopied": "已复制原文",
   "telemetryPreviewLoadFailed": "无法加载预览，请重试",
-  "telemetryRetry": "重试"
+  "telemetryRetry": "重试",
+  "beanBleSlowReconnectCta": "尝试重新连接",
+  "beanBleSlowReconnectCooldown": "重新连接（{seconds}s）",
+  "@beanBleSlowReconnectCooldown": {"placeholders": {"seconds": {"type": "int"}}},
+  "beanBleSlowReconnectAsked": "已断开蓝牙，约 15–25 秒后重新连接",
+  "beanBleSlowReconnectCooldownTip": "刚尝试过重新连接，请稍等约 1 分钟后再试",
+  "beanBleSlowReconnectBusy": "当前正在快传或升级固件，暂不重新连接",
+  "beanBleSlowReconnectNotConnected": "录音豆当前未连接，无需重新连接"
 }

@@ -1664,4 +1664,28 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get telemetryRetry => 'Retry';
+
+  @override
+  String get beanBleSlowReconnectCta => 'Try reconnecting';
+
+  @override
+  String beanBleSlowReconnectCooldown(int seconds) {
+    return 'Reconnect (${seconds}s)';
+  }
+
+  @override
+  String get beanBleSlowReconnectAsked =>
+      'Bluetooth disconnected; reconnecting in ~15–25 s';
+
+  @override
+  String get beanBleSlowReconnectCooldownTip =>
+      'Reconnected recently; wait about a minute before trying again';
+
+  @override
+  String get beanBleSlowReconnectBusy =>
+      'Cannot reconnect during Wi‑Fi transfer or firmware update';
+
+  @override
+  String get beanBleSlowReconnectNotConnected =>
+      'Bean is not connected right now';
 }
