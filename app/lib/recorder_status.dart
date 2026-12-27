@@ -374,6 +374,11 @@ String nativeText(BuildContext context, Object? v) {
     'same' => l.errSame(v['version']),
     'sha256' => l.errSha256,
     'zip' => l.errZip(detail),
+    'findUnsupported' => l.errFindUnsupported,
+    'findNotFound' => l.errFindNotFound,
+    'findConnectFailed' => l.errFindConnectFailed,
+    'findTimeout' => l.errFindTimeout,
+    'findWriteFailed' => l.errFindWriteFailed,
     final code => detail.isNotEmpty ? detail : '$code',  // iOS's start: the system's message
   };
 }

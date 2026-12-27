@@ -2587,6 +2587,132 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'没能导出音频，稍后再试'**
   String get audioFailed;
+
+  /// No description provided for @findRecorders.
+  ///
+  /// In zh, this message translates to:
+  /// **'查找周边录音豆'**
+  String get findRecorders;
+
+  /// No description provided for @findRecordersSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'列出附近设备，点响定位并设置别名'**
+  String get findRecordersSub;
+
+  /// No description provided for @findRecordersHelp.
+  ///
+  /// In zh, this message translates to:
+  /// **'列出附近扫描到的 AllDayRec 录音硬件，点一下即可让它蜂鸣并红绿爆闪；支持为每台设备设置别名方便区分。'**
+  String get findRecordersHelp;
+
+  /// No description provided for @findRing.
+  ///
+  /// In zh, this message translates to:
+  /// **'响一下'**
+  String get findRing;
+
+  /// No description provided for @findStop.
+  ///
+  /// In zh, this message translates to:
+  /// **'停止'**
+  String get findStop;
+
+  /// No description provided for @findRinging.
+  ///
+  /// In zh, this message translates to:
+  /// **'响铃中 {seconds}s'**
+  String findRinging(int seconds);
+
+  /// No description provided for @findConnecting.
+  ///
+  /// In zh, this message translates to:
+  /// **'触发中…'**
+  String get findConnecting;
+
+  /// No description provided for @findCurrentBound.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前绑定'**
+  String get findCurrentBound;
+
+  /// No description provided for @findConnectedHere.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前已连接'**
+  String get findConnectedHere;
+
+  /// No description provided for @findRecorderAction.
+  ///
+  /// In zh, this message translates to:
+  /// **'寻找录音豆'**
+  String get findRecorderAction;
+
+  /// No description provided for @findRecorderSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'蜂鸣并红绿爆闪，按豆子按键也可立即静音'**
+  String get findRecorderSub;
+
+  /// No description provided for @aliasEdit.
+  ///
+  /// In zh, this message translates to:
+  /// **'设置别名'**
+  String get aliasEdit;
+
+  /// No description provided for @aliasHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'例如：04号-黑色自用（留空则清除）'**
+  String get aliasHint;
+
+  /// No description provided for @aliasClear.
+  ///
+  /// In zh, this message translates to:
+  /// **'清除'**
+  String get aliasClear;
+
+  /// No description provided for @aliasSaved.
+  ///
+  /// In zh, this message translates to:
+  /// **'已更新别名'**
+  String get aliasSaved;
+
+  /// No description provided for @errFindUnsupported.
+  ///
+  /// In zh, this message translates to:
+  /// **'这台设备的固件暂不支持寻找功能，请先升级固件'**
+  String get errFindUnsupported;
+
+  /// No description provided for @errFindNotFound.
+  ///
+  /// In zh, this message translates to:
+  /// **'附近未找到该设备，请靠近后重试'**
+  String get errFindNotFound;
+
+  /// No description provided for @errFindConnectFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'无法连接该设备，可能已连着其他手机或距离较远'**
+  String get errFindConnectFailed;
+
+  /// No description provided for @errFindTimeout.
+  ///
+  /// In zh, this message translates to:
+  /// **'连接超时，请靠近设备后重试'**
+  String get errFindTimeout;
+
+  /// No description provided for @errFindWriteFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'发送指令失败，请重试'**
+  String get errFindWriteFailed;
+
+  /// No description provided for @errFindBluetoothOff.
+  ///
+  /// In zh, this message translates to:
+  /// **'请先打开手机蓝牙'**
+  String get errFindBluetoothOff;
 }
 
 class _AppLocalizationsDelegate

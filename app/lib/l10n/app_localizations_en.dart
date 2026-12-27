@@ -1548,4 +1548,76 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get audioFailed => 'Couldn\'t export the audio, try again later';
+
+  @override
+  String get findRecorders => 'Find nearby recorders';
+
+  @override
+  String get findRecordersSub =>
+      'List nearby devices, ring to locate, and set aliases';
+
+  @override
+  String get findRecordersHelp =>
+      'Lists nearby AllDayRec recorders. Tap Ring to beep and flash red/green, or set an alias to tell devices apart.';
+
+  @override
+  String get findRing => 'Ring';
+
+  @override
+  String get findStop => 'Stop';
+
+  @override
+  String findRinging(int seconds) {
+    return 'Ringing ${seconds}s';
+  }
+
+  @override
+  String get findConnecting => 'Triggering…';
+
+  @override
+  String get findCurrentBound => 'Bound';
+
+  @override
+  String get findConnectedHere => 'Connected';
+
+  @override
+  String get findRecorderAction => 'Find recorder';
+
+  @override
+  String get findRecorderSub =>
+      'Beep and flash red/green; press the button on the device to silence';
+
+  @override
+  String get aliasEdit => 'Set alias';
+
+  @override
+  String get aliasHint => 'e.g. #04 Black (leave empty to clear)';
+
+  @override
+  String get aliasClear => 'Clear';
+
+  @override
+  String get aliasSaved => 'Alias saved';
+
+  @override
+  String get errFindUnsupported =>
+      'This recorder\'s firmware does not support Find yet; update firmware first';
+
+  @override
+  String get errFindNotFound =>
+      'Recorder not found nearby; move closer and try again';
+
+  @override
+  String get errFindConnectFailed =>
+      'Could not connect to the recorder; it may be busy or out of range';
+
+  @override
+  String get errFindTimeout =>
+      'Timed out connecting; move closer and try again';
+
+  @override
+  String get errFindWriteFailed => 'Failed to send command; try again';
+
+  @override
+  String get errFindBluetoothOff => 'Turn Bluetooth on first';
 }

@@ -14,7 +14,7 @@ import Foundation
 
 enum Ble {
   static func uuid(_ n: Int) -> CBUUID { CBUUID(string: String(format: "7c3e%04x-1a2b-4c5d-8e9f-6c6976657265", n)) }
-  static let store = uuid(0), time = uuid(1), ctrl = uuid(2), data = uuid(3), live = uuid(4)
+  static let store = uuid(0), time = uuid(1), ctrl = uuid(2), data = uuid(3), live = uuid(4), find = uuid(5)
   static let bas = CBUUID(string: "180F"), battery = CBUUID(string: "2A19")
   static let dis = CBUUID(string: "180A"), model = CBUUID(string: "2A24"), fwRev = CBUUID(string: "2A26")
   static let timeEveryMs: Int64 = 10 * 60_000  // the phone's clock into the stream again: the board's drifts
@@ -97,9 +97,16 @@ final class Inbox<T> {
 
 /// The add-recorder page's list: the recorders around and the state each advertises; Feishu recorder beans too
 /// (BeanLink.swift), with the flags byte they advertise (a bean has no binding of ours to say: state 0).
-final class Nearby: NSObject, CBCentralManagerDelegate {
+final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private struct Seen { let name: String, rssi: Int, state: Int, mv: Int, card: Int, busy: Bool, at: Date; var flags = -1 }
+  private final class Identify {
+    let id: UUID, p: CBPeripheral, sec: UInt8, done: (String?) -> Void
+    var timer: DispatchWorkItem?, finished = false
+    init(id: UUID, p: CBPeripheral, sec: UInt8, done: @escaping (String?) -> Void) { self.id = id; self.p = p; self.sec = sec; self.done = done }
+  }
   private var seen: [UUID: Seen] = [:]  // on q
+  private var peripherals: [UUID: CBPeripheral] = [:]  // on q
+  private var active: Identify?  // on q
   private let q = DispatchQueue(label: "nearby", autoreleaseFrequency: .workItem)
   private var central: CBCentralManager?
 
@@ -126,11 +133,79 @@ final class Nearby: NSObject, CBCentralManagerDelegate {
     // a non-connectable advertisement is a recorder connected to another phone, scan response or not
     let busy = (a[CBAdvertisementDataIsConnectable] as? Bool).map { !$0 } ?? old?.busy ?? false
     let mv = Ble.extra(a, 1), card = Ble.extra(a, 2)
+    peripherals[p.identifier] = p
     seen[p.identifier] = Seen(name: name, rssi: rssi.intValue == 127 ? old?.rssi ?? -100 : rssi.intValue, state: st >= 0 ? st : old?.state ?? -1,
                               mv: mv >= 0 ? mv * 20 : old?.mv ?? -1, card: card >= 0 ? card : old?.card ?? -1, busy: busy, at: Date())
   }
 
-  func stop() { q.sync { if central?.state == .poweredOn { central?.stopScan() }; central = nil } }
+  private func finish(_ err: String?) {
+    guard let req = active, !req.finished else { return }
+    req.finished = true
+    req.timer?.cancel()
+    req.timer = nil
+    active = nil
+    req.p.delegate = nil
+    central?.cancelPeripheralConnection(req.p)
+    DispatchQueue.main.async { req.done(err) }
+  }
+
+  /// Brief unencrypted GATT write to LR_FIND (7c3e0005) on any idle nearby recorder, then disconnect immediately.
+  func identify(_ address: String, seconds: Int, done: @escaping (String?) -> Void) {
+    q.async { [self] in
+      guard let c = central, c.state == .poweredOn else { DispatchQueue.main.async { done("bluetoothOff") }; return }
+      guard let uuid = UUID(uuidString: address),
+            let p = peripherals[uuid] ?? c.retrievePeripherals(withIdentifiers: [uuid]).first else {
+        DispatchQueue.main.async { done("findNotFound") }; return
+      }
+      finish("cancelled")
+      let req = Identify(id: uuid, p: p, sec: UInt8(max(0, min(60, seconds))), done: done)
+      let t = DispatchWorkItem { [weak self] in self?.finish("findTimeout") }
+      req.timer = t
+      active = req
+      p.delegate = self
+      q.asyncAfter(deadline: .now() + 8, execute: t)
+      c.connect(p, options: nil)
+    }
+  }
+
+  func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
+    guard active?.id == p.identifier else { c.cancelPeripheralConnection(p); return }
+    p.discoverServices([Ble.store])
+  }
+
+  func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+    if active?.id == p.identifier { finish("findConnectFailed") }
+  }
+
+  func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+    if active?.id == p.identifier { finish("findConnectFailed") }
+  }
+
+  func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+    guard active?.id == p.identifier else { return }
+    guard error == nil, let s = p.services?.first(where: { $0.uuid == Ble.store }) else { finish("findUnsupported"); return }
+    p.discoverCharacteristics([Ble.find], for: s)
+  }
+
+  func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+    guard let req = active, req.id == p.identifier else { return }
+    guard error == nil, let ch = service.characteristics?.first(where: { $0.uuid == Ble.find }) else { finish("findUnsupported"); return }
+    p.writeValue(Data([req.sec]), for: ch, type: .withResponse)
+  }
+
+  func peripheral(_ p: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+    guard active?.id == p.identifier else { return }
+    finish(error == nil ? nil : "findWriteFailed")
+  }
+
+  func stop() {
+    q.sync {
+      finish("cancelled")
+      if central?.state == .poweredOn { central?.stopScan() }
+      central = nil
+      peripherals.removeAll()
+    }
+  }
 
   /// Seen in the last 5 s, nearest first; "address" is the peripheral identifier. One that can be bound only once its
   /// full name is known (its scan response; pieces go up under it): within a second for one not busy with a phone.
@@ -657,6 +732,28 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       DeviceLog.app(tag ?? "", s > 0 ? "pause" : "resume", s > 0 ? "暂停录音 \(s % 60 == 0 ? "\(s / 60) 分钟" : "\(s) 秒")" : "恢复录音")
       Ble.log("pause \(s) s")
     }
+  }
+
+  /// Trigger or stop the Find-My-Recorder buzzer + dual-LED alert on the connected recorder (CTRL 0x22: 0 stop, 1..60 s).
+  /// Returns nil on success, or an error code ("notConnected", "findUnsupported", "findWriteFailed", "findTimeout").
+  func find(_ seconds: Int) -> String? {
+    guard peripheral?.state == .connected else { return "notConnected" }
+    let sec = UInt8(max(0, min(60, seconds)))
+    let done = DispatchSemaphore(value: 0)
+    var err: String? = "findTimeout"
+    jobs.put { [self] p in
+      defer { done.signal() }
+      let hasFind = p.p.services?.first(where: { $0.uuid == Ble.store })?.characteristics?.contains(where: { $0.uuid == Ble.find }) == true
+      if !hasFind { err = "findUnsupported"; return }
+      do {
+        try write(p, Ble.ctrl, [0x22, sec])
+        Ble.log("find \(sec) s")
+        err = nil
+      } catch {
+        err = "findWriteFailed"
+      }
+    }
+    return done.wait(timeout: .now() + 8) == .success ? err : "findTimeout"
   }
 
   /// Listening on this phone, or not. On, the session puts the phone's clock into the stream now: the lines go by the

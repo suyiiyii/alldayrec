@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'add_recorder_page.dart';
+import 'find_recorders_page.dart';
 import 'firmware.dart';
 import 'l10n/app_localizations.dart';
 import 'page_widgets.dart';
@@ -68,6 +69,9 @@ mixin FastProgress<T extends StatefulWidget> on State<T> {
 
 class _RecorderPageState extends State<RecorderPage> with FastProgress {
   Map r = {}, st = {};
+  Map<String, String> aliases = {};
+  DateTime? ringingUntil;
+  bool finding = false;
   Timer? timer;
   bool unbinding = false;
   @override
@@ -81,6 +85,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
   void initState() {
     super.initState();
     _load();
+    _loadAliases();
     // every 2 s; while listening every second, for its line a second
     timer = Timer.periodic(const Duration(seconds: 1), (t) => st['listen'] != null || t.tick.isEven ? _load() : null);
   }
@@ -91,12 +96,56 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     super.dispose();
   }
 
+  Future<void> _loadAliases() async {
+    final al = await RecorderAliases.load();
+    if (mounted) setState(() => aliases = al);
+  }
+
   Future<void> _load() async {
     final a = await Recorder.recorder(), b = await Recorder.status();
     if (!mounted) return;
+    final now = DateTime.now();
+    if (ringingUntil != null && !ringingUntil!.isAfter(now)) ringingUntil = null;
     setState(() { r = a; st = b; });
     fastFor(b);
   }
+
+  Future<void> _toggleFind(String name) async {
+    final now = DateTime.now();
+    final isRinging = ringingUntil != null && ringingUntil!.isAfter(now);
+    final sec = isRinging ? 0 : 15;
+    setState(() => finding = true);
+    try {
+      await Recorder.find(name: name, seconds: sec);
+      if (!mounted) return;
+      setState(() => ringingUntil = sec == 0 ? null : DateTime.now().add(Duration(seconds: sec)));
+    } on PlatformException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(SnackBar(content: Text(platformText(context, e)), behavior: SnackBarBehavior.floating));
+      }
+    } finally {
+      if (mounted) setState(() => finding = false);
+    }
+  }
+
+  Future<void> _editAlias(String name) async {
+    final res = await showAliasDialog(context, name: name, current: aliases[name]);
+    if (res == null || !mounted) return;
+    final updated = await RecorderAliases.set(name, res);
+    if (!mounted) return;
+    setState(() => aliases = updated);
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text(AppLocalizations.of(context).aliasSaved), behavior: SnackBarBehavior.floating));
+  }
+
+  void _openFindPage() => Navigator.push(
+      context,
+      MaterialPageRoute(
+          builder: (_) => Scaffold(appBar: AppBar(title: Text(AppLocalizations.of(context).findRecorders)), body: const FindRecordersPage())))
+      .then((_) { _load(); _loadAliases(); });
 
   Future<void> _call(Future<void> Function() f) async {
     try {
@@ -232,16 +281,24 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
           child: Text(l.recorderUnboundHelp, style: small),
         ),
         add,
+        const SizedBox(height: 10),
+        OutlinedButton.icon(
+            onPressed: _openFindPage, icon: const Icon(Icons.radar_rounded), label: Text(l.findRecorders),
+            style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48))),
       ]);
     }
     final pausedMin = pauseLeftMin(st);
+    final alias = aliases[name];
+    final now = DateTime.now();
+    final findRem = ringingUntil != null && ringingUntil!.isAfter(now) ? ringingUntil!.difference(now).inSeconds + 1 : 0;
 
     return RefreshIndicator(
       onRefresh: _load,
       child: ListView(padding: const EdgeInsets.fromLTRB(16, 4, 16, 32), children: [
         // the device
-        heroCard(context, icon: Icons.mic_external_on_rounded, title: name, chips: [
+        heroCard(context, icon: Icons.mic_external_on_rounded, title: RecorderAliases.display(aliases, name), chips: [
           r['kicked'] == true ? stateChip(l.kickedChip, cs.error, Icons.link_off_rounded) : stateChip(chip, chipColor, chipIcon),
+          if (alias != null) Chip(label: Text(name), visualDensity: VisualDensity.compact),
           if (model != null) Chip(label: Text(model), visualDensity: VisualDensity.compact),
         ]),
         if (r['kicked'] == true) ...[
@@ -360,6 +417,37 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
         // firmware and binding
         section(l.deviceManagement, Column(children: [
           if (!bean) ...[
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(findRem > 0 ? Icons.notifications_active_rounded : Icons.notifications_none_rounded,
+                  color: findRem > 0 ? cs.error : cs.primary),
+              title: Text(findRem > 0 ? l.findRinging(findRem) : l.findRecorderAction),
+              subtitle: Text(l.findRecorderSub),
+              trailing: finding
+                  ? const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2))
+                  : findRem > 0
+                      ? OutlinedButton(onPressed: live ? () => _toggleFind(name) : null, child: Text(l.findStop))
+                      : FilledButton.tonal(onPressed: live ? () => _toggleFind(name) : null, child: Text(l.findRing)),
+            ),
+            const Divider(height: 20),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.edit_outlined),
+              title: Text(l.aliasEdit),
+              subtitle: Text(alias ?? name),
+              trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
+              onTap: () => _editAlias(name),
+            ),
+            const Divider(height: 20),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.radar_rounded),
+              title: Text(l.findRecorders),
+              subtitle: Text(l.findRecordersSub),
+              trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
+              onTap: _openFindPage,
+            ),
+            const Divider(height: 20),
             FirmwareTile(name: name, model: model, fw: fw, dfu: dfu, dfuBusy: st['dfuBusy'] == true),
             const Divider(height: 20),
           ],

@@ -276,8 +276,24 @@ static void lr_set_name(void)
 //
 
 #define UNENCRYPTED_S 30
+#define SEC_REQ_DELAY_MS 3000
 static void unencrypted_check(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(unencrypted_work, unencrypted_check);
+
+static void sec_req_cb(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    struct bt_conn *conn = current_connection;
+    if (conn && bt_conn_get_security(conn) < BT_SECURITY_L2) {
+        bt_conn_set_security(conn, BT_SECURITY_L2);
+    }
+}
+static K_WORK_DELAYABLE_DEFINE(sec_req_work, sec_req_cb);
+
+void lr_cancel_sec_req(void)
+{
+    k_work_cancel_delayable(&sec_req_work);
+}
 
 volatile uint8_t lr_led_paired;  // main.c: half-seconds of the green "paired" blinks left
 static atomic_t bonds;           // bonded phones
@@ -572,9 +588,9 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
             info.le.data_len->rx_max_len,
             info.le.data_len->rx_max_time);
 
-    // ask for encryption at once: a bonded phone starts it with its keys, a new one pairs. macOS does not pair on its
-    // own when a read fails for want of encryption (10-03)
-    bt_conn_set_security(conn, BT_SECURITY_L2);
+    // ask for encryption shortly after connect so a quick unencrypted LR_FIND identify write can finish without
+    // popping an iOS/macOS pairing dialog; bonded/pairing clients encrypt immediately on encrypted GATT access or here
+    k_work_reschedule(&sec_req_work, K_MSEC(SEC_REQ_DELAY_MS));
     k_work_reschedule(&unencrypted_work, K_SECONDS(UNENCRYPTED_S));
 
     is_connected = true;
@@ -587,6 +603,7 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
 static void _transport_disconnected(struct bt_conn *conn, uint8_t err)
 {
     is_connected = false;
+    k_work_cancel_delayable(&sec_req_work);
     lr_link_disconnected();
 
     LOG_INF("Transport disconnected");

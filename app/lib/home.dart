@@ -14,6 +14,7 @@ import 'app_link.dart';
 import 'audio_progress.dart';
 import 'consent.dart';
 import 'debug_server.dart';
+import 'find_recorders_page.dart';
 import 'l10n/app_localizations.dart';
 import 'page_widgets.dart';
 import 'add_recorder_page.dart';
@@ -610,6 +611,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   void _openSettings() => _open(AppLocalizations.of(context).settings, SettingsPage(settings: settings!, onSaved: _saved));
   void _openRecorder() => _open(AppLocalizations.of(context).recorder, RecorderPage(onSource: _setSource));
+  void _openFindRecorders() => _open(AppLocalizations.of(context).findRecorders, const FindRecordersPage());
 
   /// A Live Activity tap (alldayrec://live|device|upload): open the most relevant page. The card's deep link picks
   /// the upload page while a transfer is in trouble, the recorder page for a recorder, else the live page.
@@ -673,6 +675,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       ),
       const Divider(),
       entry(Icons.bluetooth_outlined, l.recorder, _openRecorder),
+      entry(Icons.radar_rounded, l.findRecorders, _openFindRecorders),
       entry(Icons.devices_outlined, l.deviceStatusAndMore, s.token.isEmpty ? _openSettings : () => _openWeb(l.deviceStatusAndMore, '/me'),
           l.deviceStatusAndMoreSub),
       entry(Icons.cloud_upload_outlined, l.upload, () => _open(l.upload, UploadPage(settings: s))),
