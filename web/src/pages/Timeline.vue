@@ -12,10 +12,12 @@ import RecapCard from "../components/RecapCard.vue";
 import SelfVoice from "../components/SelfVoice.vue";
 import SoundBar from "../components/SoundBar.vue";
 import Skeleton from "../components/Skeleton.vue";
+import UpdatingBar from "../components/UpdatingBar.vue";
 import VoiceCheck from "../components/VoiceCheck.vue";
 import { t } from "../i18n";
 import { clipAnswer, reportMail, reportTo } from "../lib/app";
 import {
+  ApiError,
   errorTitle,
   get,
   getWithHeaders,
@@ -32,6 +34,7 @@ import {
 import { hasNative, inApp, openNative, stage } from "../lib/app";
 import { calendar, dayLabel, loadCalendar, shiftDay, today } from "../lib/calendar";
 import { useHeaderFollow } from "../lib/headerFollow";
+import { clearTimelineSnapshot, readTimelineSnapshot, writeTimelineSnapshot } from "../lib/snapshot";
 import { useSocket, useWatch } from "../lib/socket";
 import { SOUND_EVENTS } from "../lib/sounds";
 import { toast } from "../lib/toast";
@@ -64,6 +67,8 @@ const tags = ref<[string, number][]>([]),
   gaps = ref<Record<string, PhoneSpan[]>>({});
 const ready = ref(false),
   loading = ref(false),
+  fromSnapshot = ref(false),
+  refreshing = ref(false),
   done = ref(false),
   failed = ref<{ msg: string; title: string } | null>(null); // the list did not load: said, with 重试
 const more = useTemplateRef<HTMLElement>("more"),
@@ -73,6 +78,25 @@ let seq = 0;
 
 // today unfiltered: the pinned cards; no words or tag: the recaps
 const top = computed(() => !q.value && !tag.value && !sound.value && !day.value);
+// Hydrate the default unfiltered timeline synchronously from the account-scoped local snapshot so
+// cached cards paint immediately while fresh data refreshes silently in the background.
+const initialSnap = top.value ? readTimelineSnapshot() : null;
+if (initialSnap && initialSnap.items.length > 0) {
+  items.value = initialSnap.items;
+  tags.value = initialSnap.tags;
+  due.value = initialSnap.due;
+  ready.value = true;
+  fromSnapshot.value = true;
+  refreshing.value = true;
+}
+function saveSnapshot() {
+  if (!top.value || fromSnapshot.value) return;
+  if (items.value.length > 0) {
+    writeTimelineSnapshot({ items: items.value, tags: tags.value, due: due.value });
+  } else {
+    clearTimelineSnapshot();
+  }
+}
 const byRelevance = computed(() => !!q.value && !sound.value && sort.value === "relevance");
 const hasFuzzy = computed(() => !!q.value && items.value.some((c) => c.fuzzy));
 const sounds = computed(() => !!status.value?.sound_events);
@@ -226,14 +250,24 @@ async function restart() {
   // the old list stays on screen until the new first page is in: no blank flash
   const my = ++seq;
   loading.value = true;
+  if (fromSnapshot.value) refreshing.value = true;
   if (top.value) selfCard.value?.load(); // after a reconnect too: it may have popped meanwhile
   let cs: Conversation[];
   try {
     cs = await search("");
   } catch (e) {
     if (my !== seq) return;
-    // what is on screen stays; 重试 (or the socket's resync) loads it again
+    // On 401 (signed out / revoked token), immediately clear hydrated in-memory snapshot data too.
+    if (e instanceof ApiError && e.status === 401) {
+      items.value = [];
+      tags.value = [];
+      due.value = [];
+      done.value = false;
+      fromSnapshot.value = false;
+    }
+    // Otherwise what is on screen stays; 重试 (or the socket's resync) loads it again
     loading.value = false;
+    refreshing.value = false;
     failed.value = { msg: (e as Error).message, title: errorTitle(e) };
     return;
   }
@@ -241,7 +275,10 @@ async function restart() {
   items.value = cs;
   done.value = byRelevance.value || cs.length < PAGE;
   loading.value = false;
+  fromSnapshot.value = false;
+  refreshing.value = false;
   failed.value = null;
+  saveSnapshot();
   spy();
 }
 async function page() {
@@ -390,11 +427,17 @@ watch(more, (el, old) => {
 // calendar only marks the picker's days
 async function init() {
   get<Due[]>("/api/todos/due").then(
-    (d) => (due.value = d),
+    (d) => {
+      due.value = d;
+      saveSnapshot();
+    },
     () => {},
   );
   get<Record<string, number>>("/api/tags").then(
-    (ts) => (tags.value = Object.entries(ts).slice(0, 40)),
+    (ts) => {
+      tags.value = Object.entries(ts).slice(0, 40);
+      saveSnapshot();
+    },
     () => {},
   );
   const [st] = await Promise.all([
@@ -484,6 +527,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
       <RouterLink class="btn btn-primary" to="/live">{{ t("timeline.goLive") }}</RouterLink>
     </div>
     <template v-else>
+      <UpdatingBar :active="refreshing && fromSnapshot" />
       <template v-if="top">
         <LiveCard v-if="going" />
         <p v-for="l in late" :key="l" class="late">{{ l }}</p>
@@ -653,9 +697,9 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
           <div>{{ t("timeline.none") }}</div>
         </div>
       </template>
-      <!-- not while the first load failed: 重试 above is the way then -->
+      <!-- not while the first load failed or hydrating from snapshot: UpdatingBar shows above then -->
       <button
-        v-show="!done && !(failed && !items.length)"
+        v-show="!done && !fromSnapshot && !(failed && !items.length)"
         ref="more"
         class="more"
         :disabled="loading"
