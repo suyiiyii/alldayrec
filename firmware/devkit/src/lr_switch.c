@@ -34,6 +34,7 @@
 
 #include "config.h"
 #include "led.h"
+#include "lr_find.h"
 #include "lr_log.h"
 #include "lr_power.h"
 #include "wdog_facade.h"
@@ -118,6 +119,7 @@ static struct lr_key key;
 #ifdef CONFIG_LR_CHARGE_LED_CUE
 static bool key_long_armed;
 static bool key_ultra_fired;
+static bool key_find_muted;
 
 static void cue_on(void)
 {
@@ -248,14 +250,17 @@ static void poll(struct k_work *w)
         if (!pressed) {
             bool was_ultra = key_ultra_fired;
             bool was_long = key_long_armed;
-            bool was_short = key.down && key.armed && !key.woke && !was_long && !was_ultra;
+            bool was_find_muted = key_find_muted;
+            bool was_short = key.down && key.armed && !key.woke && !was_long && !was_ultra && !was_find_muted;
             key.down = false;
             key.armed = true;
             key.woke = false;
             key.held = 0;
             key_long_armed = false;
             key_ultra_fired = false;
+            key_find_muted = false;
             if (was_long && !was_ultra) {
+                lr_find_stop();
                 is_off = true;
                 cue_off();
                 lr_power_stop();
@@ -265,17 +270,23 @@ static void poll(struct k_work *w)
                 cue_status();
             }
         } else {
+            if (!key.down && lr_find_active()) {
+                lr_find_stop();
+                key_find_muted = true;
+            }
             key.down = true;
             if (key.armed) {
                 if (key.held < KEY_ULTRA_MS) {
                     key.held += LR_SWITCH_POLL_MS;
                 }
                 if (!key_long_armed && !key_ultra_fired && key.held >= CONFIG_LR_SWITCH_KEY_LONG_MS) {
+                    lr_find_stop();
                     key_long_armed = true;
                     charge_cue_suspend(true);
                     set_led_red(true); /* visual confirmation: 2 s reached, release to power off or keep holding to 10 s */
                 }
                 if (!key_ultra_fired && key.held >= KEY_ULTRA_MS) {
+                    lr_find_stop();
                     key_ultra_fired = true;
                     key_long_armed = false;
                     bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
@@ -290,12 +301,17 @@ static void poll(struct k_work *w)
 #else
     int e = lr_key_step(&key, on());
     if (e == LR_KEY_SHORT) {
-        hint(1);
+        if (lr_find_active()) {
+            lr_find_stop();
+        } else {
+            hint(1);
+        }
     }
     if (e != LR_KEY_LONG) {
         k_work_reschedule(k_work_delayable_from_work(w), K_MSEC(LR_SWITCH_POLL_MS));
         return;
     }
+    lr_find_stop();
     is_off = true;
     hint(3);
     lr_power_stop();

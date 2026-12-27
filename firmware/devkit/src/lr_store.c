@@ -17,6 +17,7 @@
 #if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
 #include "offline_vad.h"
 #endif
+#include "lr_find.h"
 #include "lr_log.h"
 #include "lr_power.h"
 #include "mic.h"
@@ -606,7 +607,7 @@ static void put_sync(uint32_t frame, uint64_t epoch)
 //
 // Commands, handled on the store's own thread: SD access and notifications may block, the BT RX thread must not
 //
-enum { LIST = 1, READ = 2, STOP = 3, DELETE = 4, FORGET = 5, USB_DISK = 6, LOG = 7, ACK = 8, FORMAT = 9, SYNC = 0x10, UNLEND = 0x12, FOLLOW = 0x13, PAUSE = 0x20, GAIN = 0x21, DEBUG = 0x30 };
+enum { LIST = 1, READ = 2, STOP = 3, DELETE = 4, FORGET = 5, USB_DISK = 6, LOG = 7, ACK = 8, FORMAT = 9, SYNC = 0x10, UNLEND = 0x12, FOLLOW = 0x13, PAUSE = 0x20, GAIN = 0x21, FIND = 0x22, DEBUG = 0x30 };
 struct cmd {
     uint8_t op;
     uint32_t file, offset;
@@ -722,6 +723,18 @@ static ssize_t ctrl_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
     if (c.op == GAIN) {  // never queued, a command would end a READ going on; NVS off this thread (mic_gain.c)
         return len != 2 || mic_set_gain(b[1]) ? BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED) : len;
     }
+    if (c.op == FIND) {  // immediate: buzzer + dual-LED find alert (0: stop, 1..60 s, empty: 30 s)
+        uint8_t sec = 0;
+        if (!lr_find_parse(true, len > 1 ? b + 1 : NULL, len > 1 ? len - 1 : 0, &sec)) {
+            return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+        }
+        if (sec == 0) {
+            lr_find_stop();
+        } else {
+            lr_find_start(sec, false);
+        }
+        return len;
+    }
     if (c.op == ACK && len >= 9) {  // at once too: a command would end a READ going on
         unsigned int key = irq_lock();
         ack_file = c.file;
@@ -732,6 +745,30 @@ static ssize_t ctrl_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
         return len;
     }
     k_msgq_put(&cmds, &c, K_NO_WAIT);
+    return len;
+}
+
+static ssize_t find_write(struct bt_conn *conn, const struct bt_gatt_attr *attr, const void *buf, uint16_t len,
+                          uint16_t offset, uint8_t flags)
+{
+    ARG_UNUSED(attr);
+    ARG_UNUSED(flags);
+    if (offset != 0) {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+    }
+    bool encrypted = bt_conn_get_security(conn) >= BT_SECURITY_L2;
+    if (!encrypted) {
+        lr_cancel_sec_req();
+    }
+    uint8_t sec = 0;
+    if (!lr_find_parse(encrypted, buf, len, &sec)) {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+    }
+    if (sec == 0) {
+        lr_find_stop();
+    } else {
+        lr_find_start(sec, !encrypted);
+    }
     return len;
 }
 
@@ -755,7 +792,13 @@ BT_GATT_SERVICE_DEFINE(lr_svc,
                        BT_GATT_CHARACTERISTIC(LR_UUID(3), BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_NONE, NULL, NULL, NULL),
                        BT_GATT_CCC(NULL, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE_ENCRYPT),
                        BT_GATT_CHARACTERISTIC(LR_UUID(4), BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_NONE, NULL, NULL, NULL),
-                       BT_GATT_CCC(live_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE_ENCRYPT), );
+                       BT_GATT_CCC(live_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE_ENCRYPT),
+                       BT_GATT_CHARACTERISTIC(LR_UUID(5),
+                                              BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
+                                              BT_GATT_PERM_WRITE,
+                                              NULL,
+                                              find_write,
+                                              NULL), );
 #define CTRL_ATTR (&lr_svc.attrs[4])
 #define DATA_ATTR (&lr_svc.attrs[7])
 #define LIVE_ATTR (&lr_svc.attrs[10])
@@ -1648,6 +1691,7 @@ struct k_thread store_thread_data;  // lr_log.c watches its stack
 
 void lr_store_shutdown(void)
 {
+    lr_find_stop();
     // kept: nothing writes the card after this. Not forever: a card stuck in a write holds the mutex for good (BDAE
     // 10-08: no card write for 10+ min, the watchdog fed all the while), and every way to restart comes through here
     // (switch, 1200 bps touch, BLE DFU, low battery); past 5 s the restart goes ahead without the card's last records

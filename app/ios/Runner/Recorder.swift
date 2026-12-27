@@ -106,6 +106,33 @@ enum Recorder {
         else if nearby == nil && CBManager.authorization == .allowedAlways { nearby = Nearby() }
         result(nil)
       case "nearby": result(nearby?.list() ?? [])
+      case "find":
+        let addr = a["address"] as? String
+        let name = a["name"] as? String
+        let sec = max(0, min(60, a["seconds"] as? Int ?? 5))
+        let boundName = defaults.string(forKey: "bleName")
+        let boundId = defaults.string(forKey: "bleId")
+        let isBound = (addr == nil && name == nil) || (addr != nil && addr == boundId) || (name != nil && name == boundName)
+        if isBound, let l = link {
+          Thread.detachNewThread {
+            let err = l.find(sec)
+            if err == nil {
+              DispatchQueue.main.async { result(nil) }
+            } else if err == "notConnected", let addr, let n = self.nearby {
+              n.identify(addr, seconds: sec) { e in
+                result(e == nil ? nil : FlutterError(code: e!, message: nil, details: nil))
+              }
+            } else {
+              DispatchQueue.main.async { result(FlutterError(code: err!, message: nil, details: nil)) }
+            }
+          }
+          return
+        }
+        guard let addr else { return result(FlutterError(code: "notConnected", message: nil, details: nil)) }
+        guard let n = nearby else { return result(FlutterError(code: "findNotFound", message: nil, details: nil)) }
+        n.identify(addr, seconds: sec) { err in
+          result(err == nil ? nil : FlutterError(code: err!, message: nil, details: nil))
+        }
       case "bind":  // the recorder the person chose (address: its identifier): the link pairs with it next
         if let old = defaults.string(forKey: "bleName"), old != a["name"] as? String {
           defaults.removeObject(forKey: "hold:\(Ble.tag(old))")  // its backlog no longer comes from here (Dart: releaseHold)

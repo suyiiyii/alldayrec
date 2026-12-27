@@ -78,11 +78,18 @@
  *                                           it. TIME's mic_gain says it, gain_flags bit 0 while not kept. No reply:
  *                                           the write's response once it is in force (not yet kept), an ATT error
  *                                           0x13 past 0x50 or not 2 bytes (the gain unchanged)
+ *               0x22 FIND [s:u8]         buzzer triple-beep + alternating red/green flashes for s seconds (empty: 30 s,
+ *                                           0: stop now, clamped to 60 s). Recording continues uninterrupted; SW1 press
+ *                                           silences immediately. No reply: the write's response
  *   ...03 DATA  notify offset:u32 bytes...                 (READ)
  *   ...04 LIVE  notify file:u32 offset:u32 bytes...        each record as it enters the stream, while subscribed;
  *               a gap in the offsets (not subscribed, the link busy or gone) is the phone's to READ. Subscribing
  *               starts a new file (when the open one has anything): the phone gets it from offset 0, and all before
  *               it is in closed files to READ alongside
+ *   ...05 FIND  write [s:u8]             unauthenticated identify / find trigger (no pairing required; empty: 3 s,
+ *                                           0: stop now, clamped to 10 s on unencrypted links with 3 s cooldown,
+ *                                           up to 60 s on encrypted links). Cancels deferred security request on
+ *                                           unencrypted writes so a scan-list identify never pops a pairing dialog
  * All but battery and device info need an encrypted (bonded) link; see pairing in transport.c. Nothing is recorded
  * while no phone is bonded or while paused (transport.c): no records, the frame numbers skip that time. The scan
  * response's manufacturer data (0xFFFF) carries the state byte.

@@ -61,8 +61,11 @@ static void irq_unlock(unsigned int k) {}
 #define K_THREAD_STACK_SIZEOF(s) sizeof(s)
 #define BT_GATT_SERVICE_DEFINE(name, ...) static struct bt_gatt_attr name##_attrs[12]; static struct { struct bt_gatt_attr *attrs; } name = {name##_attrs}
 #define BT_GATT_ERR(x) (-(x))
+#define BT_ATT_ERR_INVALID_OFFSET 7
 #define BT_ATT_ERR_INVALID_ATTRIBUTE_LEN 13
 #define BT_ATT_ERR_VALUE_NOT_ALLOWED 0x13
+#define BT_SECURITY_L2 2
+#define ARG_UNUSED(x) ((void)(x))
 #define BT_GATT_CCC_NOTIFY 1
 #define BT_ID_DEFAULT 0
 #define BT_ADDR_LE_ANY ((const bt_addr_le_t *) 0)
@@ -140,6 +143,7 @@ static bool linked = true;  // a phone connected
 struct bt_conn *get_current_connection(void) { return linked ? &the_conn : 0; }
 static struct bt_conn *bt_conn_ref(struct bt_conn *c) { return c; }
 static void bt_conn_unref(struct bt_conn *c) {}
+static int bt_conn_get_security(struct bt_conn *c) { return BT_SECURITY_L2; }
 static int bt_conn_le_param_update(struct bt_conn *c, int p) { return 0; }
 static int bt_conn_le_phy_update(struct bt_conn *c, int p) { return 0; }
 static int bt_conn_get_info(struct bt_conn *c, struct bt_conn_info *i) { i->le.interval = 12; return 0; }
@@ -200,6 +204,9 @@ int lr_bond_count(void) { return 1; }
 uint32_t lr_pause_left(void) { return 0; }
 uint8_t lr_charge(void) { return 0; }
 void lr_pause(uint32_t s) {}
+void lr_cancel_sec_req(void) {}
+void lr_find_start(uint8_t seconds, bool unauth) {}
+void lr_find_stop(void) {}
 static uint8_t gain = 0x28;  // the mic's gain (mic_gain.c, test/gain_check.c): its range, kept in NVS or not
 static bool gain_kept = true;
 uint8_t mic_gain(void) { return gain; }

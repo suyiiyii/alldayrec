@@ -81,6 +81,47 @@ class Slices {
   }
 }
 
+/// Local user-defined aliases for hardware recorders, keyed by permanent BLE full name (e.g. `LR-R2C-8C83`).
+/// Display-only: server uploads and local mirror folders continue using the hardware name.
+class RecorderAliases {
+  static const _key = 'recorder_aliases';
+
+  static Future<Map<String, String>> load() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      final raw = p.getString(_key);
+      if (raw == null || raw.isEmpty) return {};
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return {};
+      return {
+        for (final e in decoded.entries)
+          if (e.key is String && e.value is String && (e.value as String).trim().isNotEmpty)
+            e.key as String: (e.value as String).trim(),
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  static Future<Map<String, String>> set(String name, String alias) async {
+    final map = await load();
+    final trimmed = alias.trim();
+    if (trimmed.isEmpty) {
+      map.remove(name);
+    } else {
+      map[name] = trimmed;
+    }
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_key, jsonEncode(map));
+    return map;
+  }
+
+  static String display(Map<String, String> aliases, String name) {
+    final a = aliases[name]?.trim();
+    return (a != null && a.isNotEmpty) ? a : name;
+  }
+}
+
 /// The server stops waiting for the older audio on a recorder's card (its hold) once this phone no longer has
 /// the recorder: unbound, or another bound in its place. The backlog will not come from here; without this the server
 /// waited 12 h after the phone last said the hold (10-07: LR-P3-116C, 17:47 to 05:47). Best effort.

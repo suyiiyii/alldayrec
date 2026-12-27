@@ -42,6 +42,7 @@ object Ble {
     val CTRL: UUID = UUID.fromString("7c3e0002-1a2b-4c5d-8e9f-6c6976657265")
     val DATA: UUID = UUID.fromString("7c3e0003-1a2b-4c5d-8e9f-6c6976657265")
     val LIVE: UUID = UUID.fromString("7c3e0004-1a2b-4c5d-8e9f-6c6976657265")
+    val FIND: UUID = UUID.fromString("7c3e0005-1a2b-4c5d-8e9f-6c6976657265")
     val BAS: UUID = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")
     val BATTERY: UUID = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb")
     val DIS: UUID = UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb")
@@ -136,10 +137,12 @@ object Ble {
 /** The add-recorder page's list: the recorders around and the state each advertises; Feishu recorder beans too
  *  (BeanLink.kt), with the flags byte they advertise (a bean has no binding of ours to say: state 0). */
 @SuppressLint("MissingPermission")
-class Nearby(ctx: Context) {
+class Nearby(private val ctx: Context) {
     private class Seen(val address: String, val rssi: Int, val state: Int, val mv: Int, val card: Int, val busy: Boolean, val at: Long, val flags: Int = -1)
     private val seen = java.util.concurrent.ConcurrentHashMap<String, Seen>()
-    private val scanner = ctx.getSystemService(BluetoothManager::class.java).adapter.bluetoothLeScanner
+    private val devices = java.util.concurrent.ConcurrentHashMap<String, BluetoothDevice>()
+    private val adapter = ctx.getSystemService(BluetoothManager::class.java).adapter
+    private val scanner = adapter.bluetoothLeScanner
     private val cb = object : ScanCallback() {
         override fun onScanResult(type: Int, r: ScanResult) {
             beanAdv(r)?.let { (n, flags) -> seen[n] = Seen(r.device.address, r.rssi, 0, -1, -1, !r.isConnectable, System.currentTimeMillis(), flags); return }
@@ -149,6 +152,7 @@ class Nearby(ctx: Context) {
             val st = Ble.state(r).takeIf { it >= 0 } ?: seen[name]?.state ?: -1
             val mv = Ble.extra(r, 1).takeIf { it >= 0 }?.times(20) ?: seen[name]?.mv ?: -1
             val card = Ble.extra(r, 2).takeIf { it >= 0 } ?: seen[name]?.card ?: -1
+            devices[r.device.address] = r.device
             seen[name] = Seen(r.device.address, r.rssi, st, mv, card, !r.isConnectable, System.currentTimeMillis())
         }
     }
@@ -158,6 +162,49 @@ class Nearby(ctx: Context) {
         ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), cb)
 
     fun stop() = scanner?.stopScan(cb)
+
+    /** Brief unencrypted GATT write to LR_FIND (7c3e0005) on any idle nearby recorder, then close immediately. */
+    @Suppress("DEPRECATION")
+    fun identify(address: String, seconds: Int): String? {
+        if (!adapter.isEnabled) return "bluetoothOff"
+        val dev = devices[address] ?: try { adapter.getRemoteDevice(address) } catch (_: Exception) { null } ?: return "findNotFound"
+        val sec = seconds.coerceIn(0, 60).toByte()
+        val done = CompletableFuture<String?>()
+        var gatt: BluetoothGatt? = null
+        try {
+            gatt = dev.connectGatt(ctx, false, object : BluetoothGattCallback() {
+                override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                    if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                        if (!g.discoverServices()) done.complete("findConnectFailed")
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
+                        done.complete("findConnectFailed")
+                    }
+                }
+                override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+                    if (status != BluetoothGatt.GATT_SUCCESS) { done.complete("findConnectFailed"); return }
+                    val ch = g.getService(Ble.STORE)?.getCharacteristic(Ble.FIND)
+                    if (ch == null) { done.complete("findUnsupported"); return }
+                    val payload = byteArrayOf(sec)
+                    val ok = if (Build.VERSION.SDK_INT >= 33) {
+                        g.writeCharacteristic(ch, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
+                    } else {
+                        ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        ch.value = payload
+                        g.writeCharacteristic(ch)
+                    }
+                    if (!ok) done.complete("findWriteFailed")
+                }
+                override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
+                    done.complete(if (status == BluetoothGatt.GATT_SUCCESS) null else "findWriteFailed")
+                }
+            }, BluetoothDevice.TRANSPORT_LE)
+            if (gatt == null) return "findConnectFailed"
+            return try { done.get(8, TimeUnit.SECONDS) } catch (_: Exception) { "findTimeout" }
+        } finally {
+            try { gatt?.disconnect() } catch (_: Exception) {}
+            try { gatt?.close() } catch (_: Exception) {}
+        }
+    }
 
     /** Seen in the last 5 s, nearest first. */
     fun list() = seen.entries.filter { System.currentTimeMillis() - it.value.at < 5000 }.sortedByDescending { it.value.rssi }
@@ -489,6 +536,28 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             DeviceLog.app(mirrorName, if (s > 0) "pause" else "resume", if (s > 0) "暂停录音 ${if (s % 60 == 0) "${s / 60} 分钟" else "$s 秒"}" else "恢复录音")
             Log.i("live-record", "ble pause $s s")
         }
+    }
+
+    /** Trigger or stop the Find-My-Recorder buzzer + dual-LED alert on the connected recorder (CTRL 0x22: 0 stop, 1..60 s).
+     *  Returns null on success, or an error code ("notConnected", "findUnsupported", "findWriteFailed", "findTimeout"). */
+    fun find(seconds: Int): String? {
+        if (gatt == null) return "notConnected"
+        val sec = seconds.coerceIn(0, 60).toByte()
+        val done = CompletableFuture<String?>()
+        jobs.put { g ->
+            try {
+                if (g.getService(Ble.STORE)?.getCharacteristic(Ble.FIND) == null) {
+                    done.complete("findUnsupported")
+                    return@put
+                }
+                write(g, Ble.STORE, Ble.CTRL, byteArrayOf(0x22, sec))
+                Log.i("live-record", "ble find ${sec.toInt() and 0xff} s")
+                done.complete(null)
+            } catch (_: Exception) {
+                done.complete("findWriteFailed")
+            }
+        }
+        return try { done.get(8, TimeUnit.SECONDS) } catch (_: Exception) { "findTimeout" }
     }
 
     @Volatile var listening: Listen? = null  // the recorder's sound played on this phone too (Listen.kt)

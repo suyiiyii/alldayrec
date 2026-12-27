@@ -1485,4 +1485,70 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get audioFailed => '没能导出音频，稍后再试';
+
+  @override
+  String get findRecorders => '查找周边录音豆';
+
+  @override
+  String get findRecordersSub => '列出附近设备，点响定位并设置别名';
+
+  @override
+  String get findRecordersHelp =>
+      '列出附近扫描到的 AllDayRec 录音硬件，点一下即可让它蜂鸣并红绿爆闪；支持为每台设备设置别名方便区分。';
+
+  @override
+  String get findRing => '响一下';
+
+  @override
+  String get findStop => '停止';
+
+  @override
+  String findRinging(int seconds) {
+    return '响铃中 ${seconds}s';
+  }
+
+  @override
+  String get findConnecting => '触发中…';
+
+  @override
+  String get findCurrentBound => '当前绑定';
+
+  @override
+  String get findConnectedHere => '当前已连接';
+
+  @override
+  String get findRecorderAction => '寻找录音豆';
+
+  @override
+  String get findRecorderSub => '蜂鸣并红绿爆闪，按豆子按键也可立即静音';
+
+  @override
+  String get aliasEdit => '设置别名';
+
+  @override
+  String get aliasHint => '例如：04号-黑色自用（留空则清除）';
+
+  @override
+  String get aliasClear => '清除';
+
+  @override
+  String get aliasSaved => '已更新别名';
+
+  @override
+  String get errFindUnsupported => '这台设备的固件暂不支持寻找功能，请先升级固件';
+
+  @override
+  String get errFindNotFound => '附近未找到该设备，请靠近后重试';
+
+  @override
+  String get errFindConnectFailed => '无法连接该设备，可能已连着其他手机或距离较远';
+
+  @override
+  String get errFindTimeout => '连接超时，请靠近设备后重试';
+
+  @override
+  String get errFindWriteFailed => '发送指令失败，请重试';
+
+  @override
+  String get errFindBluetoothOff => '请先打开手机蓝牙';
 }
