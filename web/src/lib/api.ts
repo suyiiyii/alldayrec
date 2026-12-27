@@ -1,4 +1,5 @@
 import { i18n, t } from "../i18n.ts";
+import { clearAllSnapshots } from "./snapshot.ts";
 import type { ConvSounds } from "./sounds.ts";
 
 export interface Row {
@@ -607,6 +608,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<[T, Headers
   }
   const j = await r.json().catch(() => ({}));
   if (r.ok) return [j, r.headers];
+  if (r.status === 401) clearAllSnapshots();
   const raw = typeof j.detail === "string" ? j.detail : "";
   const code = /^\[([a-z_]+)\] /.exec(raw)?.[1] ?? "";
   const said = code ? raw.slice(code.length + 3) : raw;

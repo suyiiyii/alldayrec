@@ -6,9 +6,11 @@ import Avatar from "../components/Avatar.vue";
 import Icon from "../components/Icon.vue";
 import Skeleton from "../components/Skeleton.vue";
 import SpeechExcerpt from "../components/SpeechExcerpt.vue";
+import UpdatingBar from "../components/UpdatingBar.vue";
 import VoiceGroup from "../components/VoiceGroup.vue";
 import { t } from "../i18n";
 import {
+  ApiError,
   call,
   errorTitle,
   get,
@@ -20,6 +22,7 @@ import {
 import { heard } from "../lib/calendar";
 import { useMutation } from "../lib/mutation";
 import { personPage } from "../lib/people";
+import { clearSpeakersSnapshot, readSpeakersSnapshot, writeSpeakersSnapshot } from "../lib/snapshot";
 import { anonymous, speakerLabel } from "../lib/speakers";
 import { loadSpeech, type SpeechReview } from "../lib/speech";
 import { toast } from "../lib/toast";
@@ -37,8 +40,18 @@ const groups = ref<Speaker[]>([]);
 const names = ref<string[]>([]);
 const othersN = ref(0);
 const loaded = ref(false);
+const fromSnapshot = ref(false);
+const refreshing = ref(false);
 const failed = ref<{ msg: string; title: string } | null>(null);
 const revision = ref(0);
+const initialSnap = readSpeakersSnapshot();
+if (initialSnap && (initialSnap.cards.length > 0 || initialSnap.names.length > 0)) {
+  groups.value = initialSnap.cards;
+  names.value = initialSnap.names;
+  othersN.value = initialSnap.others;
+  fromSnapshot.value = true;
+  refreshing.value = true;
+}
 // A slow write outlives a folded row. Reopening a group shares its lock, not its draft.
 const mutations = new Map<string, ReturnType<typeof useMutation>>();
 function mutation(id: string) {
@@ -197,6 +210,7 @@ let loadId = 0;
 async function load() {
   if (controller.signal.aborted) return;
   const id = ++loadId;
+  if (fromSnapshot.value) refreshing.value = true;
   try {
     const [r, n] = await Promise.all([
       get<SpeakerList>("/api/speakers"),
@@ -206,9 +220,24 @@ async function load() {
     [groups.value, othersN.value, names.value] = [r.cards, r.others, n];
     evidence.value = r.evidence ?? [];
     failed.value = null;
+    fromSnapshot.value = false;
+    refreshing.value = false;
+    if (r.cards.length > 0 || n.length > 0) {
+      writeSpeakersSnapshot({ cards: r.cards, names: n, others: r.others });
+    } else {
+      clearSpeakersSnapshot();
+    }
   } catch (e) {
     if (id !== loadId || controller.signal.aborted) return;
+    if (e instanceof ApiError && e.status === 401) {
+      groups.value = [];
+      names.value = [];
+      othersN.value = 0;
+      evidence.value = [];
+      fromSnapshot.value = false;
+    }
     failed.value = { msg: (e as Error).message, title: errorTitle(e) };
+    refreshing.value = false;
   }
   loaded.value = true;
 }
@@ -319,8 +348,13 @@ const title = (g: Speaker) =>
           autocomplete="off"
         />
       </label>
-      <Skeleton v-if="!loaded" />
-      <div v-else-if="failed" class="empty" role="alert" :title="failed.title">
+      <UpdatingBar :active="refreshing && fromSnapshot" />
+      <div v-if="failed && directory.size" class="refresh-err" role="alert" :title="failed.title">
+        <span>{{ failed.msg }}</span>
+        <button @click="load">{{ t("common.retry") }}</button>
+      </div>
+      <Skeleton v-if="!loaded && !fromSnapshot" />
+      <div v-else-if="failed && !directory.size" class="empty" role="alert" :title="failed.title">
         {{ failed.msg }}
         <button @click="load">{{ t("common.retry") }}</button>
       </div>
@@ -614,6 +648,21 @@ h1 span {
   color: var(--fg);
   font-size: var(--fs-sm);
   background: transparent;
+}
+.refresh-err {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin: 0 var(--space-2) var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: 10px;
+  background: var(--err-soft);
+  color: var(--err);
+  font-size: var(--fs-sm);
+}
+.refresh-err button {
+  flex: none;
 }
 .contacts {
   overflow-y: auto;

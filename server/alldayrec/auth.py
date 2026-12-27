@@ -1,4 +1,6 @@
 """Which tenant a request or a WebSocket is: its token (Bearer or the cookie)."""
+import hashlib
+import hmac
 import re
 
 import anyio
@@ -10,6 +12,17 @@ from alldayrec import tenant
 from alldayrec import mcp_links, threads
 
 LINK = re.compile(r"/mcp/k/([A-Za-z0-9_-]{43})", re.ASCII)
+SCOPE_COOKIE = "lr_scope"
+_COOKIE_MAX_AGE = 365 * 86400
+
+
+def scope_id(t: tenant.Tenant) -> str:
+    """Opaque per-account fingerprint for client-side snapshot isolation. Never exposes the token or tenant id."""
+    return hmac.new(b"alldayrec-scope-v1", f"{t.id}\0{t.token}".encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
+
+def _scope_cookie_header(value: str) -> bytes:
+    return f"{SCOPE_COOKIE}={value}; Max-Age={_COOKIE_MAX_AGE}; Path=/; SameSite=lax".encode("ascii")
 
 
 class Tenants:
@@ -50,8 +63,13 @@ class Tenants:
         q = c.query_params.get("token")
         if scope["type"] == "http" and q and (t := tenant.by_token(core.TENANTS, q)) and t.token:
             u = c.url.remove_query_params("token")
-            resp = RedirectResponse(u.path + (f"?{u.query}" if u.query else ""), status_code=303)  # relative: the proxy owns the scheme
-            resp.set_cookie("token", t.token, max_age=365 * 86400, httponly=True, samesite="lax")
+            resp = RedirectResponse(
+                u.path + (f"?{u.query}" if u.query else ""),
+                status_code=303,
+                headers={"Cache-Control": "no-store"},
+            )  # relative: the proxy owns the scheme
+            resp.set_cookie("token", t.token, max_age=_COOKIE_MAX_AGE, httponly=True, samesite="lax")
+            resp.set_cookie(SCOPE_COOKIE, scope_id(t), max_age=_COOKIE_MAX_AGE, httponly=False, samesite="lax")
             return await resp(scope, receive, send)
         t = tenant.by_token(core.TENANTS, c.headers.get("authorization", "")[7:]) or tenant.by_token(core.TENANTS, c.cookies.get("token"))
         if t is None:
@@ -59,4 +77,20 @@ class Tenants:
                 return await send({"type": "websocket.close", "code": 4401})
             return await Response("token required: open /?token=<your token> once", 401)(scope, receive, send)
         tenant.enter(t)  # this request's task and what it starts
+        # Keep the non-HttpOnly scope cookie aligned for browser/WebView page and API sessions (including existing
+        # sessions upgrading to this server and single-tenant loopback no-auth sessions). Never attach per-tenant
+        # Set-Cookie headers to public immutable /assets/* responses; Bearer-only API callers are also untouched.
+        if (
+            scope["type"] == "http"
+            and not scope["path"].startswith("/assets/")
+            and (c.cookies.get("token") is not None or not t.token)
+        ):
+            expected = scope_id(t)
+            if c.cookies.get(SCOPE_COOKIE) != expected:
+                cookie_hdr = _scope_cookie_header(expected)
+                async def scoped_send(message):
+                    if message["type"] == "http.response.start":
+                        message = {**message, "headers": [*message.get("headers", []), (b"set-cookie", cookie_hdr)]}
+                    await send(message)
+                return await self.app(scope, receive, scoped_send)
         await self.app(scope, receive, send)
