@@ -11,6 +11,12 @@ if [ ! -d "$SRC/.git" ]; then
   git -C "$SRC" submodule update --init --depth 1
 fi
 
+# Reset tracked upstream files before applying our recovery patch so repeated builds stay idempotent.
+git -C "$SRC" checkout -- .
+if [ -f "$D/bootloader.patch" ]; then
+  git -C "$SRC" apply --ignore-whitespace "$D/bootloader.patch"
+fi
+
 mkdir -p "$SRC/src/boards/alldayrec_r2c" "$D/build"
 cp -f "$D/board/board.mk" "$D/board/board.h" "$D/board/pinconfig.c" "$SRC/src/boards/alldayrec_r2c/"
 
@@ -18,9 +24,9 @@ cd "$SRC"
 TARGET="_build/build-alldayrec_r2c/alldayrec_r2c_bootloader-${VER}_s140_6.1.1.hex"
 if [ -n "${LR_NCS_INSTALL_DIR:-}" ]; then
   nrfutil sdk-manager toolchain launch --ncs-version v2.7.0 --install-dir "$LR_NCS_INSTALL_DIR" -- \
-    make -j"${LR_BUILD_JOBS:-8}" BOARD=alldayrec_r2c CROSS_COMPILE=arm-zephyr-eabi- PYTHON=python3 "$TARGET"
+    make -j"${LR_BUILD_JOBS:-8}" BOARD=alldayrec_r2c GIT_VERSION="$VER" CROSS_COMPILE=arm-zephyr-eabi- PYTHON=python3 "$TARGET"
 else
-  make -j"${LR_BUILD_JOBS:-8}" BOARD=alldayrec_r2c CROSS_COMPILE="${CROSS_COMPILE:-arm-none-eabi-}" PYTHON="${PYTHON:-python3}" "$TARGET"
+  make -j"${LR_BUILD_JOBS:-8}" BOARD=alldayrec_r2c GIT_VERSION="$VER" CROSS_COMPILE="${CROSS_COMPILE:-arm-none-eabi-}" PYTHON="${PYTHON:-python3}" "$TARGET"
 fi
 
 cp -f "$TARGET" "$D/build/"

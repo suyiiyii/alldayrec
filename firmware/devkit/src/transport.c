@@ -572,14 +572,41 @@ static ssize_t dfu_control_point_write_handler(struct bt_conn *conn,
                                                uint8_t flags)
 {
     LOG_INF("dfu_control_point_write_handler");
+    const uint8_t *b = buf;
+    bool is_uf2 = (len == 1 && b[0] == 0x57);
+    bool is_ota_reset = (len == 1 && b[0] == 0x06);
+    bool is_ota_start = (len == 2 && b[0] == 0x01);
+    if (!is_uf2 && !is_ota_reset && !is_ota_start) {
+        return len;
+    }
+
+    bool usb = nrf_power_usbregstatus_vbusdet_get(NRF_POWER);
+    bool charging = (lr_charge() != LR_ON_BATTERY);
+#ifdef CHRG_PIN
+    charging = charging || battery_chrg_low();
+#endif
+    uint16_t mv = 0;
+    uint8_t pct = 0;
+    int err = 0;
+    if (!usb && !charging) {
+        err = battery_get_millivolt(&mv);
+        if (!err) {
+            err = battery_get_percentage(&pct, mv);
+        }
+    }
+    if (!lr_dfu_battery_ok(usb, charging, err, mv, pct)) {
+        LOG_WRN("DFU refused: low battery (%u mV, %u%%, err %d)", mv, pct, err);
+        return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+    }
+
     lr_link_dfu(conn, true);
-    if (len == 1 && ((uint8_t *) buf)[0] == 0x57) {  // ours: into the UF2 bootloader (USB drive), as the 1200 bps touch
+    if (is_uf2) {  // ours: into the UF2 bootloader (USB drive), as the 1200 bps touch
         lr_store_shutdown();
         lr_log_reset(0x57);
-    } else if (len == 1 && ((uint8_t *) buf)[0] == 0x06) {
+    } else if (is_ota_reset) {
         lr_store_shutdown();  // what a phone in phone mode has not acked: onto the card first
         lr_log_reset(0xA8);
-    } else if (len == 2 && ((uint8_t *) buf)[0] == 0x01) {
+    } else {
         uint8_t notification_value = 0x10;
         bt_gatt_notify(conn, attr, &notification_value, sizeof(notification_value));
         lr_store_shutdown();

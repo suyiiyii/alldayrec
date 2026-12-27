@@ -1343,6 +1343,21 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String errLowBattery(Object battery, Object min) {
+    return '录音设备电量过低（现在 $battery%），需至少 $min%（3.65 V）或充电后再升级';
+  }
+
+  @override
+  String errLowBatteryMv(Object volts, Object minVolts) {
+    return '录音设备电压过低（现在 $volts V），需至少 $minVolts V 或充电后再升级';
+  }
+
+  @override
+  String errLowBatteryUnknown(Object min) {
+    return '录音设备电量过低，需至少 $min%（3.65 V）或充电后再升级';
+  }
+
+  @override
   String get errSha256 => '固件下载不完整，再试一次';
 
   @override

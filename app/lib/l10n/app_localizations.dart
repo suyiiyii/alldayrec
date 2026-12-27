@@ -2348,6 +2348,24 @@ abstract class AppLocalizations {
   /// **'录音设备已经是 {version}，不用再升级'**
   String errSame(Object version);
 
+  /// No description provided for @errLowBattery.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音设备电量过低（现在 {battery}%），需至少 {min}%（3.65 V）或充电后再升级'**
+  String errLowBattery(Object battery, Object min);
+
+  /// No description provided for @errLowBatteryMv.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音设备电压过低（现在 {volts} V），需至少 {minVolts} V 或充电后再升级'**
+  String errLowBatteryMv(Object volts, Object minVolts);
+
+  /// No description provided for @errLowBatteryUnknown.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音设备电量过低，需至少 {min}%（3.65 V）或充电后再升级'**
+  String errLowBatteryUnknown(Object min);
+
   /// No description provided for @errSha256.
   ///
   /// In zh, this message translates to:
