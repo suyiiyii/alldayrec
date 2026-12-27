@@ -143,7 +143,14 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | A day's (YYYY-MM-DD) performance rows in this tenant's store, oldest first (perf.day): {stalls, samples, requests, pieces}; the event loop's stalls and the process's minutes are in the first tenant's only. | `day` (query, string) |
+| `GET` | A day's (YYYY-MM-DD) performance rows in this tenant's store, oldest first (perf.day): {stalls, samples, requests, pieces, client}; the event loop's stalls and the process's minutes are in the first tenant's only. | `day` (query, string) |
+
+### `/api/perf/client`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Ingest a sanitized batch of frontend and WebView profiling events when this tenant has client_perf enabled. | — |
+| `GET` | A day's (YYYY-MM-DD) sanitized client profiling summary and events in this tenant's store. | `day` (query, string)<br>`kind?` (query, string)<br>`limit?` (query, integer) |
 
 ### `/api/upgrades`
 
@@ -155,7 +162,7 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | What the apps ask on start and while recording: piece lengths per app state (the server changes them without a new build; short pieces in front make drafts quick, long ones in the background save requests). | — |
+| `GET` | What the apps ask on start and while recording: piece lengths per app state (the server changes them without a new build; short pieces in front make drafts quick, long ones in the background save requests) and whether opt-in client profiling (client_perf) is enabled for this tenant. | — |
 
 ### `/api/app-setup`
 

@@ -1,4 +1,5 @@
 import { onMounted, onUnmounted, ref, watch, type Ref } from "vue";
+import { recordWsPerf } from "./webPerf.ts";
 
 // The server pushes status every 2 s. After a long screen-off Android freezes the WebView and the socket
 // dies without onclose, so silence longer than STALE_MS counts as a drop. onResync runs after every
@@ -9,6 +10,8 @@ export function useSocket(onMessage: (m: any) => void, onResync: () => void) {
   const connected = ref(false);
   let ws: WebSocket | null = null,
     last = 0,
+    openedAt = 0,
+    droppedAt = 0,
     opened = false,
     stopped = false,
     timer = 0,
@@ -21,7 +24,13 @@ export function useSocket(onMessage: (m: any) => void, onResync: () => void) {
     ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
     last = Date.now();
     ws.onopen = () => {
+      const now = Date.now();
       connected.value = true;
+      openedAt = now;
+      recordWsPerf(opened ? "reconnect" : "open", {
+        downtimeMs: opened && droppedAt ? Math.max(0, now - droppedAt) : undefined,
+      });
+      droppedAt = 0;
       if (opened) onResync();
       opened = true;
     };
@@ -29,9 +38,19 @@ export function useSocket(onMessage: (m: any) => void, onResync: () => void) {
       last = Date.now();
       onMessage(JSON.parse(e.data));
     };
+    ws.onerror = () => {
+      recordWsPerf("error");
+    };
     const current = ws;
-    ws.onclose = () => {
+    ws.onclose = (ev?: CloseEvent) => {
       if (stopped || ws !== current) return;
+      const now = Date.now();
+      droppedAt = now;
+      recordWsPerf("close", {
+        code: ev?.code,
+        wasClean: ev?.wasClean,
+        uptimeMs: openedAt ? Math.max(0, now - openedAt) : undefined,
+      });
       ws = null;
       connected.value = false;
       retry = window.setTimeout(connect, 2000);
@@ -39,7 +58,10 @@ export function useSocket(onMessage: (m: any) => void, onResync: () => void) {
   }
   function watchdog() {
     if (stopped || !ws || document.hidden || Date.now() - last < STALE_MS) return;
-    ws.onopen = ws.onmessage = ws.onclose = null;
+    const now = Date.now();
+    droppedAt = now;
+    recordWsPerf("stale_drop", { uptimeMs: openedAt ? Math.max(0, now - openedAt) : undefined });
+    ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
     ws.close();
     ws = null;
     connected.value = false;
@@ -57,7 +79,7 @@ export function useSocket(onMessage: (m: any) => void, onResync: () => void) {
     connected.value = false;
     document.removeEventListener("visibilitychange", watchdog);
     if (ws) {
-      ws.onopen = ws.onmessage = ws.onclose = null;
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
       ws.close();
       ws = null;
     }
