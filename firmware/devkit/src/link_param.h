@@ -51,13 +51,15 @@
 
 #define LR_ADV_FAST_INT_MIN      0x00A0u /* 100 ms (160 * 0.625 ms, BT_GAP_ADV_FAST_INT_MIN_2) */
 #define LR_ADV_FAST_INT_MAX      0x00F0u /* 150 ms (240 * 0.625 ms, BT_GAP_ADV_FAST_INT_MAX_2) */
+#define LR_ADV_WAKE_BOOST_MS     30000u  /* fast 100-150 ms adv window after boot/wake or key tap */
 
-/* Connectable advertising interval when disconnected: keep fast 100-150 ms while unbound for instant pairing,
- * and use the configured bonded interval (e.g. 750-1000 ms on R2C) once at least one phone is bonded. */
-static inline void lr_adv_conn_interval(int bond_count, uint16_t bonded_min, uint16_t bonded_max,
+/* Connectable advertising interval when disconnected: keep fast 100-150 ms while unbound for instant pairing
+ * or during active wake / Find-My-Recorder (fast_boost), and use the configured bonded interval
+ * (e.g. 750-1000 ms on R2C) once at least one phone is bonded and idle. */
+static inline void lr_adv_conn_interval(int bond_count, bool fast_boost, uint16_t bonded_min, uint16_t bonded_max,
                                         uint16_t *out_min, uint16_t *out_max)
 {
-    if (bond_count > 0 && bonded_min >= LR_ADV_FAST_INT_MIN && bonded_max >= bonded_min) {
+    if (bond_count > 0 && !fast_boost && bonded_min >= LR_ADV_FAST_INT_MIN && bonded_max >= bonded_min) {
         *out_min = bonded_min;
         *out_max = bonded_max;
     } else {

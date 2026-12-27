@@ -26,6 +26,7 @@
 #include "mic.h"
 #include "sdcard.h"
 #include "speaker.h"
+#include "lr_find.h"
 #include "lr_log.h"
 #include "lr_power.h"
 #include "lr_store.h"
@@ -361,6 +362,24 @@ static int debug_adv(void)
 }
 #endif
 
+#if defined(CONFIG_LR_BLE_BONDED_ADV_MIN) && defined(CONFIG_LR_BLE_BONDED_ADV_MAX) && \
+    (CONFIG_LR_BLE_BONDED_ADV_MIN != 160 || CONFIG_LR_BLE_BONDED_ADV_MAX != 240)
+#define LR_BONDED_ADV_SLOW 1
+static struct k_spinlock adv_boost_lock;
+static int64_t adv_boost_until_ms;
+
+static bool adv_fast_boost_active(void)
+{
+    if (lr_find_active()) {
+        return true;
+    }
+    k_spinlock_key_t k = k_spin_lock(&adv_boost_lock);
+    int64_t until = adv_boost_until_ms;
+    k_spin_unlock(&adv_boost_lock, k);
+    return until > 0 && k_uptime_get() < until;
+}
+#endif
+
 static void adv_restart(struct k_work *work)
 {
     status_now();
@@ -371,15 +390,15 @@ static void adv_restart(struct k_work *work)
         err = debug_adv();
     } else
 #endif
-#if defined(CONFIG_LR_BLE_BONDED_ADV_MIN) && defined(CONFIG_LR_BLE_BONDED_ADV_MAX) && \
-    (CONFIG_LR_BLE_BONDED_ADV_MIN != 160 || CONFIG_LR_BLE_BONDED_ADV_MAX != 240)
+#ifdef LR_BONDED_ADV_SLOW
     if (current_connection) {
         err = bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_SCANNABLE | BT_LE_ADV_OPT_USE_IDENTITY,
                                               BT_GAP_ADV_SLOW_INT_MIN, BT_GAP_ADV_SLOW_INT_MAX, NULL),
                               bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
     } else {
         uint16_t adv_min, adv_max;
-        lr_adv_conn_interval(lr_bond_count(), CONFIG_LR_BLE_BONDED_ADV_MIN, CONFIG_LR_BLE_BONDED_ADV_MAX,
+        lr_adv_conn_interval(lr_bond_count(), adv_fast_boost_active(),
+                             CONFIG_LR_BLE_BONDED_ADV_MIN, CONFIG_LR_BLE_BONDED_ADV_MAX,
                              &adv_min, &adv_max);
         err = bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONNECTABLE | BT_LE_ADV_OPT_ONE_TIME,
                                               adv_min, adv_max, NULL),
@@ -406,6 +425,62 @@ static void adv_refresh(void)
 {
     k_work_reschedule(&adv_work, K_NO_WAIT);
 }
+
+#ifdef LR_BONDED_ADV_SLOW
+static void adv_boost_end(struct k_work *work)
+{
+    k_spinlock_key_t k = k_spin_lock(&adv_boost_lock);
+    int64_t rem = adv_boost_until_ms - k_uptime_get();
+    if (rem <= 0) {
+        adv_boost_until_ms = 0;
+    }
+    k_spin_unlock(&adv_boost_lock, k);
+    if (rem > 0) {
+        k_work_reschedule(k_work_delayable_from_work(work), K_MSEC((uint32_t)rem));
+        return;
+    }
+    if (!current_connection) {
+        adv_refresh();
+    }
+}
+static K_WORK_DELAYABLE_DEFINE(adv_boost_work, adv_boost_end);
+
+void lr_adv_boost(uint32_t ms)
+{
+    if (!ms) {
+        return;
+    }
+    int64_t until = k_uptime_get() + (int64_t)ms;
+    k_spinlock_key_t k = k_spin_lock(&adv_boost_lock);
+    bool extend = until > adv_boost_until_ms;
+    if (extend) {
+        adv_boost_until_ms = until;
+    }
+    k_spin_unlock(&adv_boost_lock, k);
+    if (extend) {
+        k_work_reschedule(&adv_boost_work, K_MSEC(ms));
+    }
+    if (!current_connection) {
+        adv_refresh();
+    }
+}
+
+void lr_adv_refresh(void)
+{
+    if (!current_connection) {
+        adv_refresh();
+    }
+}
+#else
+void lr_adv_boost(uint32_t ms)
+{
+    ARG_UNUSED(ms);
+}
+
+void lr_adv_refresh(void)
+{
+}
+#endif
 
 #ifdef CONFIG_LR_POWER_DEBUG
 static void hold_end(struct k_work *work)
@@ -952,8 +1027,9 @@ int transport_start()
     register_speaker_service();
 #endif
 
-    // Start advertising
+    // Start advertising (keep 100-150 ms fast boost for 30 s after boot/wake before settling to bonded interval)
     bt_gatt_service_register(&dfu_service);
+    lr_adv_boost(LR_ADV_WAKE_BOOST_MS);
     count_bonds();  // and advertising starts with what they say
 
     int battErr = battery_init();

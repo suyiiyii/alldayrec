@@ -37,7 +37,8 @@ static k_spinlock_key_t k_spin_lock(struct k_spinlock *l) { return 0; }
 static void k_spin_unlock(struct k_spinlock *l, k_spinlock_key_t k) {}
 static int k_mutex_lock(struct k_mutex *m, int t) { return 0; }
 static int k_mutex_unlock(struct k_mutex *m) { return 0; }
-static int k_work_submit(struct k_work *w) { return 0; }
+static int work_submitted;
+static int k_work_submit(struct k_work *w) { return ++work_submitted; }
 static int k_work_schedule(struct k_work_delayable *w, int t) { return 0; }
 static int rescheduled;
 static int k_work_reschedule(struct k_work_delayable *w, int t) { return ++rescheduled; }
@@ -131,6 +132,26 @@ int main(void)
     lr_log_stop();
     tick(&tick_work.work);  // the tenth minute: would be HEARTBEAT, STACKS x2, HEALTH
     assert(rescheduled == 1 && ram.n == n);
+
+    // LR_POWER urgent flush policy: healthy minute traces batch under CONFIG_LR_POWER_TRACE_BATCH, while
+    // low-battery minute traces (< 3.66 V), POF warnings, shutdowns, and park wakes still flush immediately
+    ram.n = 0;
+    work_submitted = 0;
+    lr_log(LR_POWER, 195, LR_POWER_MINUTE, 0);  // 3900 mV healthy
+#ifdef CONFIG_LR_POWER_TRACE_BATCH
+    assert(work_submitted == 0);
+#else
+    assert(work_submitted == 1);
+#endif
+    int before = work_submitted;
+    lr_log(LR_POWER, 182, LR_POWER_MINUTE, 0);  // 3640 mV low-battery zone -> always urgent
+    assert(work_submitted == before + 1);
+    lr_log(LR_POWER, 0, LR_POWER_WARNING, 0);   // POF warning -> always urgent
+    assert(work_submitted == before + 2);
+    lr_log(LR_POWER, 164, LR_POWER_LOW, 0);     // low-battery shutdown -> always urgent
+    assert(work_submitted == before + 3);
+    lr_log(LR_POWER, 195, LR_POWER_PARK_END, 0);  // park wake -> always urgent
+    assert(work_submitted == before + 4);
     printf("log_check ok\n");
     return 0;
 }
