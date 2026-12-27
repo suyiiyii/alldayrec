@@ -624,8 +624,9 @@ do {
 do {
   let id = UUID().uuidString, sha = String(repeating: "ab", count: 32)
   func no(want: String? = "LR-P3", model: String? = "LR-P3", id: String? = id, linked: Bool = false, sha256: String = sha,
-          running: String? = "20261009.183242-1749146") -> String? {
-    Dfu.refusal(want: want, model: model, id: id, linked: linked, sha256: sha256, expected: sha, version: "20261011.164128-098861b", running: running)?["code"] as? String
+          running: String? = "20261009.183242-1749146", battery: Int? = nil, mv: Int? = nil, charge: String? = nil) -> String? {
+    Dfu.refusal(want: want, model: model, id: id, linked: linked, sha256: sha256, expected: sha,
+                version: "20261011.164128-098861b", running: running, battery: battery, mv: mv, charge: charge)?["code"] as? String
   }
   check(no(), nil, "the recorder's model, the listed bytes: go")
   check(no(want: "LR-X1"), "model", "another model's package")
@@ -637,6 +638,23 @@ do {
   check(no(linked: true), "linked", "the link still up")
   check(no(running: "20261011.164128-098861b"), "same", "the version the recorder runs already")
   check(no(running: nil), nil, "a revision never read: go")
+  check(no(battery: 19, mv: 3700, charge: "battery"), "lowBattery", "<20% on battery refused")
+  check(no(battery: 20, mv: 3649, charge: "battery"), "lowBattery", "<3.65 V on battery refused")
+  check(no(battery: 19, mv: 3649, charge: "battery"), "lowBattery", "both below floor on battery refused")
+  check(no(battery: nil, mv: 3649, charge: "battery"), "lowBattery", "voltage-only <3.65 V refused")
+  check(no(battery: 19, mv: nil, charge: nil), "lowBattery", "<20% with unknown charge refused")
+  check(no(battery: 20, mv: 3650, charge: "battery"), nil, "exact 20% and 3.65 V on battery allowed")
+  check(no(battery: 20, mv: nil, charge: "battery"), nil, "20% without mv on battery allowed")
+  check(no(battery: nil, mv: 3650, charge: "battery"), nil, "3.65 V without pct on battery allowed")
+  check(no(battery: 5, mv: 3400, charge: "charging"), nil, "charging bypasses low-battery floor")
+  check(no(battery: 5, mv: 3400, charge: "full"), nil, "full on charger bypasses low-battery floor")
+  let low = Dfu.refusal(want: "LR-P3", model: "LR-P3", id: id, linked: false, sha256: sha, expected: sha,
+                        version: "20261011.164128-098861b", running: "20261009.183242-1749146", battery: 15, mv: 3610, charge: "battery")
+  check(low?["code"] as? String, "lowBattery", "lowBattery code")
+  check(low?["battery"] as? Int, 15, "lowBattery carries battery")
+  check(low?["mv"] as? Int, 3610, "lowBattery carries mv")
+  check(low?["min"] as? Int, 20, "lowBattery carries min pct")
+  check(low?["minMv"] as? Int, 3650, "lowBattery carries min mv")
   Dfu.busy = true
   check(no(), "updating", "an update under way")
   Dfu.busy = false

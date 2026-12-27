@@ -859,6 +859,26 @@
       "version": {}
     }
   },
+  "errLowBattery": "录音设备电量过低（现在 {battery}%），需至少 {min}%（3.65 V）或充电后再升级",
+  "@errLowBattery": {
+    "placeholders": {
+      "battery": {},
+      "min": {}
+    }
+  },
+  "errLowBatteryMv": "录音设备电压过低（现在 {volts} V），需至少 {minVolts} V 或充电后再升级",
+  "@errLowBatteryMv": {
+    "placeholders": {
+      "volts": {},
+      "minVolts": {}
+    }
+  },
+  "errLowBatteryUnknown": "录音设备电量过低，需至少 {min}%（3.65 V）或充电后再升级",
+  "@errLowBatteryUnknown": {
+    "placeholders": {
+      "min": {}
+    }
+  },
   "errSha256": "固件下载不完整，再试一次",
   "errZip": "固件包打不开：{detail}",
   "@errZip": {

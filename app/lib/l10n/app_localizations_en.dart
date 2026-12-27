@@ -1397,6 +1397,21 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String errLowBattery(Object battery, Object min) {
+    return 'Recorder battery is too low (now $battery%). Charge to at least $min% (3.65 V) or connect power before updating';
+  }
+
+  @override
+  String errLowBatteryMv(Object volts, Object minVolts) {
+    return 'Recorder battery voltage is too low (now $volts V). Charge to at least $minVolts V or connect power before updating';
+  }
+
+  @override
+  String errLowBatteryUnknown(Object min) {
+    return 'Recorder battery is too low. Charge to at least $min% (3.65 V) or connect power before updating';
+  }
+
+  @override
   String get errSha256 => 'The firmware download is incomplete, try again';
 
   @override

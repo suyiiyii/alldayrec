@@ -61,8 +61,9 @@ class DfuLogTest {
     @Test fun refusal() {
         val sha = "ab".repeat(32); val running = "20261009.183242-1749146"; val version = "20261011.164128-098861b"
         fun no(want: String? = "LR-P3", model: String? = "LR-P3", address: String? = "AA:BB", linked: Boolean = false,
-               sha256: String = sha, running: String? = "20261009.183242-1749146") =
-            Dfu.refusal(want, model, address, linked, sha256, sha, version, running)?.get("code")
+               sha256: String = sha, running: String? = "20261009.183242-1749146",
+               battery: Int? = null, mv: Int? = null, charge: String? = null) =
+            Dfu.refusal(want, model, address, linked, sha256, sha, version, running, battery, mv, charge)?.get("code")
         assertEquals(null, no())  // the recorder's model, a newer version, the listed bytes: go
         assertEquals("same", no(running = version))
         assertEquals(null, no(running = null))  // a revision never read: go
@@ -73,5 +74,20 @@ class DfuLogTest {
         assertEquals("linked", no(linked = true))
         assertEquals(say("model", "want" to "LR-X1", "model" to "LR-P3"), Dfu.refusal("LR-X1", "LR-P3", "AA:BB", false, sha, sha, version, running))
         assertEquals(null, no(running = running))
+        // Low-battery OTA safety floor (<20% or <3650 mV on battery refused; charging/full allowed)
+        assertEquals("lowBattery", no(battery = 19, mv = 3700, charge = "battery"))
+        assertEquals("lowBattery", no(battery = 20, mv = 3649, charge = "battery"))
+        assertEquals("lowBattery", no(battery = 19, mv = 3649, charge = "battery"))
+        assertEquals("lowBattery", no(battery = null, mv = 3649, charge = "battery"))
+        assertEquals("lowBattery", no(battery = 19, mv = null, charge = null))
+        assertEquals(null, no(battery = 20, mv = 3650, charge = "battery"))
+        assertEquals(null, no(battery = 20, mv = null, charge = "battery"))
+        assertEquals(null, no(battery = null, mv = 3650, charge = "battery"))
+        assertEquals(null, no(battery = 5, mv = 3400, charge = "charging"))
+        assertEquals(null, no(battery = 5, mv = 3400, charge = "full"))
+        assertEquals(
+            mapOf("code" to "lowBattery", "min" to 20, "minMv" to 3650, "battery" to 15, "mv" to 3610),
+            Dfu.refusal("LR-P3", "LR-P3", "AA:BB", false, sha, sha, version, running, 15, 3610, "battery"),
+        )
     }
 }

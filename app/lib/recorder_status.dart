@@ -366,6 +366,11 @@ String nativeText(BuildContext context, Object? v) {
     'noModel' => l.errNoModel,
     'model' => l.errModel(v['want'], v['model']),
     'same' => l.errSame(v['version']),
+    'lowBattery' => v['battery'] != null
+        ? l.errLowBattery(v['battery'], v['min'] ?? 20)
+        : v['mv'] != null
+            ? l.errLowBatteryMv(((v['mv'] as num) / 1000).toStringAsFixed(2), (((v['minMv'] as num?) ?? 3650) / 1000).toStringAsFixed(2))
+            : l.errLowBatteryUnknown(v['min'] ?? 20),
     'sha256' => l.errSha256,
     'zip' => l.errZip(detail),
     'findUnsupported' => l.errFindUnsupported,
