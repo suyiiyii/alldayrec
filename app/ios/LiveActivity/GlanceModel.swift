@@ -221,6 +221,45 @@ struct GlanceSyncWatch: Equatable {
   }
 }
 
+/// Tracks how long a connected recorder has been continuously `.idle` (not recording) so the Live Activity can be
+/// dismissed after `GlanceModel.idleDismissS` without flickering on brief stops.
+///
+/// - Any non-idle mode (`.recording`, `.paused`, `.away`) or stopped (`nil`) resets the idle timer.
+/// - During `.idle`, a red upload alert (`.blocked` or `.failing`) keeps the activity visible so failed uploads of
+///   just-recorded audio are not hidden; once the alert clears, if idle duration already reached `idleDismissS`, the
+///   activity ends immediately.
+/// - Without a red upload alert, an already-active card stays for `idleDismissS` to prevent flicker on brief stops,
+///   then ends; when no card is active (`hasActivity == false`), `.idle` does not start a fresh card.
+struct GlanceIdleWatch: Equatable {
+  var idleSince: Date?
+
+  mutating func reset() {
+    idleSince = nil
+  }
+
+  /// Whether a Live Activity should be shown for `mode` and `uploadIssue` at `now`.
+  mutating func shouldShow(mode: GlanceMode?, uploadIssue: GlanceIssue?, hasActivity: Bool, now: Date) -> Bool {
+    guard let mode else {
+      reset()
+      return false
+    }
+    guard mode == .idle else {
+      reset()
+      return true
+    }
+    if let since = idleSince {
+      if now < since { idleSince = now }
+    } else {
+      idleSince = now
+    }
+    if uploadIssue == .blocked || uploadIssue == .failing {
+      return true
+    }
+    guard hasActivity, let since = idleSince else { return false }
+    return now.timeIntervalSince(since) < GlanceModel.idleDismissS
+  }
+}
+
 enum GlanceLink {
   static let scheme = "alldayrec"
 
@@ -278,6 +317,7 @@ enum GlanceModel {
   static let syncStallS: TimeInterval = 10 * 60  // 10 min: active catch-up with zero progress warns as stalled
   static let syncProgressStepS = 15
   static let syncProgressStepKb: Int64 = 20
+  static let idleDismissS: TimeInterval = 60  // 1 min: connected recorder not recording ends Live Activity after this
   static let uploadFailThreshold = 2
   static let staleAfterS: TimeInterval = 30 * 60
   static let heartbeatS: TimeInterval = 5 * 60
@@ -373,20 +413,18 @@ enum GlanceModel {
   static func islandSpec(_ s: GlanceState) -> GlanceIslandSpec {
     let sev = severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
                        behindDeferred: s.behindDeferred)
-    switch s.mode {
-    case .away:
+    if s.mode == .away {
       let sym = modeSymbol(mode: .away, source: s.source)
       return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: .alert(.away))
-    case .idle:
-      let sym = modeSymbol(mode: .idle, source: s.source)
-      return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: .alert(.idle))
-    case .paused, .recording:
-      break
     }
     if let issue = s.uploadIssue, issue == .blocked || issue == .failing {
       return GlanceIslandSpec(severity: sev, leadingSymbol: "exclamationmark",
                               minimalSymbol: "exclamationmark.triangle.fill",
                               trailing: .alert(issue == .blocked ? .blocked : .failing))
+    }
+    if s.mode == .idle {
+      let sym = modeSymbol(mode: .idle, source: s.source)
+      return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: .alert(.idle))
     }
     if s.mode == .paused {
       let sym = modeSymbol(mode: .paused, source: s.source)
