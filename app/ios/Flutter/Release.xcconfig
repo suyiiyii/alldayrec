@@ -2,3 +2,7 @@
 LR_ENTITLEMENTS = Runner/Runner.entitlements
 #include? "Signing.local.xcconfig"
 #include "Generated.xcconfig"
+// Strip absolute build-machine paths from Release/Profile dSYM/DIF debug info (Debug keeps full paths for LLDB).
+// Generated.xcconfig above always defines FLUTTER_APPLICATION_PATH and FLUTTER_ROOT; quotes guard paths with spaces.
+OTHER_SWIFT_FLAGS = $(inherited) -debug-prefix-map "$(SRCROOT)=alldayrec/app/ios" -debug-prefix-map "$(FLUTTER_APPLICATION_PATH)=alldayrec/app" -debug-prefix-map "$(FLUTTER_ROOT)=flutter"
+OTHER_CFLAGS = $(inherited) "-fdebug-prefix-map=$(SRCROOT)=alldayrec/app/ios" "-fdebug-prefix-map=$(FLUTTER_APPLICATION_PATH)=alldayrec/app" "-fdebug-prefix-map=$(FLUTTER_ROOT)=flutter"

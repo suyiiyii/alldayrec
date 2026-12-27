@@ -24,6 +24,7 @@ import 'recorder_page.dart';
 import 'recorder_status.dart';
 import 'settings.dart';
 import 'settings_page.dart';
+import 'telemetry.dart';
 import 'update.dart';
 import 'upload_page.dart';
 import 'web_skeleton.dart';
@@ -352,6 +353,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       _consumePendingLink();
       _slices();
       debugServer.resume();
+      unawaited(Telemetry.instance.onAppResumed());
       // Reload only the currently visible tab right away if iOS dropped it or its load was unsettled;
       // background tabs reload lazily when the user switches to them.
       if (page < webs.length && _signedIn) {
