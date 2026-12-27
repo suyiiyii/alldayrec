@@ -262,13 +262,73 @@ async def calls(since: str):
 @router.get("/api/perf")
 async def perf_day(day: str):
     """A day's (YYYY-MM-DD) performance rows in this tenant's store, oldest first (perf.day): {stalls, samples, requests,
-    pieces}; the event loop's stalls and the process's minutes are in the first tenant's only."""
+    pieces, client}; the event loop's stalls and the process's minutes are in the first tenant's only."""
     try:
         dt.date.fromisoformat(day)
     except ValueError:
         raise HTTPException(400, "day is YYYY-MM-DD")
     # thousands of rows: read and encoded off the event loop (FastAPI's own encoding of a list that long takes ~20 ms on it)
     body = await anyio.to_thread.run_sync(lambda: json.dumps(perf.day(db.conn(), day), ensure_ascii=False), limiter=threads.DB)
+    return Response(body, media_type="application/json")
+
+
+CLIENT_PERF_MAX_BYTES = 65536
+
+
+@router.post("/api/perf/client")
+async def perf_client_ingest(request: Request):
+    """Ingest a sanitized batch of frontend and WebView profiling events when this tenant has client_perf enabled.
+    Accepts application/json or same-origin text/plain (for navigator.sendBeacon); rejects when client_perf is off."""
+    if not T().client_perf:
+        raise HTTPException(403, "client_perf is off for this tenant")
+    # Guard cookie-authenticated simple POSTs (e.g. sendBeacon text/plain) against cross-site submissions
+    if not request.headers.get("authorization", "").lower().startswith("bearer "):
+        if request.headers.get("sec-fetch-site") == "cross-site":
+            raise HTTPException(403, "cross-site client perf rejected")
+        origin = request.headers.get("origin")
+        host = request.headers.get("host")
+        if origin and host:
+            from urllib.parse import urlparse
+            if urlparse(origin).netloc.lower() != host.lower():
+                raise HTTPException(403, "cross-origin client perf rejected")
+    if (cl := request.headers.get("content-length")) is not None:
+        try:
+            n = int(cl)
+        except ValueError:
+            raise HTTPException(400, "invalid Content-Length")
+        if n < 0:
+            raise HTTPException(400, "invalid Content-Length")
+        if n > CLIENT_PERF_MAX_BYTES:
+            raise HTTPException(413, "payload too large")
+    raw = await request.body()
+    if len(raw) > CLIENT_PERF_MAX_BYTES:
+        raise HTTPException(413, "payload too large")
+    try:
+        body = json.loads(raw) if raw else {}
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise HTTPException(400, "invalid JSON")
+    events = body.get("events") if isinstance(body, dict) else (body if isinstance(body, list) else None)
+    if not isinstance(events, list):
+        raise HTTPException(400, "events list required")
+    accepted = await anyio.to_thread.run_sync(perf.ingest_client, events, limiter=threads.DB)
+    return {"accepted": accepted}
+
+
+@router.get("/api/perf/client")
+async def perf_client_day(day: str, kind: str | None = None, limit: int = 500):
+    """A day's (YYYY-MM-DD) sanitized client profiling summary and events in this tenant's store."""
+    try:
+        dt.date.fromisoformat(day)
+    except ValueError:
+        raise HTTPException(400, "day is YYYY-MM-DD")
+    if kind is not None and kind not in perf.CLIENT_KINDS:
+        raise HTTPException(400, "unknown kind")
+    if not 1 <= limit <= 2000:
+        raise HTTPException(400, "limit must be between 1 and 2000")
+    body = await anyio.to_thread.run_sync(
+        lambda: json.dumps(perf.client_day(db.conn(), day, kind, limit), ensure_ascii=False),
+        limiter=threads.DB,
+    )
     return Response(body, media_type="application/json")
 
 
@@ -282,10 +342,10 @@ async def upgrades(device: str, since: str):
 @router.get("/api/client-config")
 async def client_config():
     """What the apps ask on start and while recording: piece lengths per app state (the server changes them without
-    a new build; short pieces in front make drafts quick, long ones in the background save requests). The lengths now
-    (slices()), shortened while the live page is open, the same as /api/chunks answers: the app's poll never undoes
-    them."""
-    return {"slice": slices()}
+    a new build; short pieces in front make drafts quick, long ones in the background save requests) and whether
+    opt-in client profiling (client_perf) is enabled for this tenant. The lengths now (slices()), shortened while the
+    live page is open, the same as /api/chunks answers: the app's poll never undoes them."""
+    return {"slice": slices(), "client_perf": T().client_perf}
 
 
 @router.get("/api/app-setup")

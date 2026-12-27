@@ -95,6 +95,7 @@ def seed(t: tenant.Tenant):
     t.events.append({"type": "event", "at": AT, "kind": "info", "text": mark})
     t.sound = True  # SOUND_MODEL: the fixture two
     t.voice_tools = True
+    t.client_perf = True
     t.devices[DEV] = pipeline_state.PipelineState(
         conversation={"start": f"{TODAY}T11:00:00.000", "end": f"{TODAY}T11:01:00.000", "sentences": 1, "speech_s": 30,
                       "device": DEV, "note": mark},
@@ -128,6 +129,8 @@ REQUESTS = {
     ("GET", "/api/phone-spans"): ("GET", "/api/phone-spans", dict(params={"since": TODAY, "until": "9999"})),
     ("GET", "/api/calls"): ("GET", "/api/calls", dict(params={"since": TODAY})),
     ("GET", "/api/perf"): ("GET", "/api/perf", dict(params={"day": TODAY})),
+    ("POST", "/api/perf/client"): ("POST", "/api/perf/client", dict(json={"events": [{"kind": "avail", "source": "web", "platform": "ios", "app_ver": "1.7.0", "route": "/", "name": "complete", "ok": 1, "ms": 320}]})),
+    ("GET", "/api/perf/client"): ("GET", "/api/perf/client", dict(params={"day": TODAY})),
     ("GET", "/api/upgrades"): ("GET", "/api/upgrades", dict(params={"device": DEV, "since": TODAY})),
     ("GET", "/api/client-config"): ("GET", "/api/client-config", {}),
     ("GET", "/api/app-setup"): ("GET", "/api/app-setup", {}),

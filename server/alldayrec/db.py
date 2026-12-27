@@ -219,6 +219,14 @@ CREATE TABLE IF NOT EXISTS perf_pieces (      -- a device's final pieces and dra
     decode_ms REAL, vad_ms REAL, fed_s REAL,  -- piece_s NULL, beside the final rows)
     asr_ms REAL, embed_ms REAL, commit_ms REAL);
 CREATE INDEX IF NOT EXISTS perf_pieces_at ON perf_pieces(at);
+CREATE TABLE IF NOT EXISTS perf_client (      -- sanitized web & WebView profiling (perf.ingest_client), kept perf.KEEP_DAYS
+    at TEXT NOT NULL, kind TEXT NOT NULL,     -- kind: load, nav, cache, api, longtask, avail, ws, webview, error
+    source TEXT NOT NULL, platform TEXT NOT NULL,  -- source: web | app; platform: ios | android | web
+    app_ver TEXT NOT NULL, route TEXT NOT NULL,    -- sanitized version and normalized route template
+    name TEXT NOT NULL, ok INTEGER,           -- sub-event name; ok: 1 ok/complete, 0 fail/blank/timeout/error, NULL neutral
+    ms REAL, data TEXT);                      -- primary ms duration; compact sanitized JSON details
+CREATE INDEX IF NOT EXISTS perf_client_at ON perf_client(at);
+CREATE INDEX IF NOT EXISTS perf_client_kind_at ON perf_client(kind, at);
 """
 
 log = logging.getLogger(__name__)
