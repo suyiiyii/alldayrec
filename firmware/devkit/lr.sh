@@ -83,8 +83,12 @@ case $V in
             # BZ1 buzzer on P0.15 (silent: DUTY_MAX=0 until acoustic test), no IMU/I2C/I2S, no FAT/USB MSC.
             EXTRA+=(-DCONFIG_LR_NOR=y -DCONFIG_LR_BATTERY_AIN0=y -DCONFIG_NRF_APPROTECT_USE_UICR=y
                     -DCONFIG_LR_STORE_PHONE=y -DCONFIG_LR_STORE_CARD_OFF=n
-                    -DCONFIG_LR_OPUS_BITRATE=20000 -DCONFIG_LR_OFFLINE_VAD=y
+                    -DCONFIG_LR_OPUS_BITRATE=20000 -DCONFIG_LR_OPUS_COMPLEXITY=0 -DCONFIG_LR_OFFLINE_VAD=y
                     -DCONFIG_LR_ONLINE_VAD=y -DCONFIG_LR_BLE_LONG_INTERVAL=y
+                    -DCONFIG_LR_BLE_BONDED_ADV_MIN=1200 -DCONFIG_LR_BLE_BONDED_ADV_MAX=1600
+                    -DCONFIG_BT_CTLR_TX_PWR_ANTENNA=4
+                    -DCONFIG_LR_CARD_EVERY_MS=30000 -DCONFIG_LR_BATTERY_REFRESH_MS=60000
+                    -DCONFIG_LR_POWER_REUSE_ADC=y -DCONFIG_LR_MAIN_LOOP_BATT_MS=1000
                     -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_XTAL=n
                     -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_500PPM=y -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION=y
                     -DCONFIG_BOARD_ENABLE_DCDC=y -DCONFIG_BOARD_ENABLE_DCDC_HV=n
@@ -114,6 +118,22 @@ if [ "${LR_BLE_LONG_INT:-}" = 0 ]; then
   EXTRA+=(-DCONFIG_LR_BLE_LONG_INTERVAL=n)
   V="$V-fastble"
   FWS=${FWS:-}-fastble
+fi
+# LR_B2PLUS=0: rollback SPIM3 PM, bonded BLE adv/TX, Opus complexity 0, and wakeup reduction to the 0cc3ced baseline
+if [ "${LR_B2PLUS:-}" = 0 ]; then
+  EXTRA+=(-DCONFIG_LR_SPIM3_PM=n
+          -DCONFIG_LR_BLE_BONDED_ADV_MIN=160 -DCONFIG_LR_BLE_BONDED_ADV_MAX=240
+          -DCONFIG_BT_CTLR_TX_PWR_ANTENNA=8 -DCONFIG_LR_OPUS_COMPLEXITY=3
+          -DCONFIG_LR_CARD_EVERY_MS=10000 -DCONFIG_LR_BATTERY_REFRESH_MS=15000
+          -DCONFIG_LR_POWER_REUSE_ADC=n -DCONFIG_LR_MAIN_LOOP_BATT_MS=250)
+  V="$V-nob2plus"
+  FWS=${FWS:-}-nob2plus
+fi
+# LR_TX_PWR=<dBm>: override BLE TX antenna power (e.g. 0, 4, 8)
+if [ -n "${LR_TX_PWR:-}" ]; then
+  EXTRA+=("-DCONFIG_BT_CTLR_TX_PWR_ANTENNA=$LR_TX_PWR")
+  V="$V-tx${LR_TX_PWR}"
+  FWS=${FWS:-}-tx${LR_TX_PWR}
 fi
 # LR_CARD_ON=1 ./lr.sh build promicro-p3: phone mode with the card's supply left on (A/B of its power), in build/lr-V-cardon
 if [ "${LR_CARD_ON:-}" = 1 ]; then

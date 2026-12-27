@@ -29,6 +29,7 @@
 #include "lr_log.h"
 #include "lr_power.h"
 #include "lr_store.h"
+#include "link_param.h"
 // #include "friend.h"
 LOG_MODULE_REGISTER(transport, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -354,11 +355,27 @@ static void adv_restart(struct k_work *work)
         err = debug_adv();
     } else
 #endif
+#if defined(CONFIG_LR_BLE_BONDED_ADV_MIN) && defined(CONFIG_LR_BLE_BONDED_ADV_MAX) && \
+    (CONFIG_LR_BLE_BONDED_ADV_MIN != 160 || CONFIG_LR_BLE_BONDED_ADV_MAX != 240)
+    if (current_connection) {
+        err = bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_SCANNABLE | BT_LE_ADV_OPT_USE_IDENTITY,
+                                              BT_GAP_ADV_SLOW_INT_MIN, BT_GAP_ADV_SLOW_INT_MAX, NULL),
+                              bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
+    } else {
+        uint16_t adv_min, adv_max;
+        lr_adv_conn_interval(lr_bond_count(), CONFIG_LR_BLE_BONDED_ADV_MIN, CONFIG_LR_BLE_BONDED_ADV_MAX,
+                             &adv_min, &adv_max);
+        err = bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONNECTABLE | BT_LE_ADV_OPT_ONE_TIME,
+                                              adv_min, adv_max, NULL),
+                              bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
+    }
+#else
     err = current_connection
                   ? bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_SCANNABLE | BT_LE_ADV_OPT_USE_IDENTITY,
                                                     BT_GAP_ADV_SLOW_INT_MIN, BT_GAP_ADV_SLOW_INT_MAX, NULL),
                                     bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd))
                   : bt_le_adv_start(BT_LE_ADV_CONN_ONE_TIME, bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
+#endif
     // A connection just gone whose object is not free yet: try again shortly. Not from the recycled() callback: stopping
     // a connectable advertiser frees its own connection object, which calls recycled() too, and the restart looped
     // (10-04: the XIAO went unseen when a pause ended while no phone was connected)
@@ -484,7 +501,10 @@ static ssize_t dfu_control_point_write_handler(struct bt_conn *conn,
 // Battery Service Handlers
 //
 
-#define BATTERY_REFRESH_INTERVAL 15000 // 15 seconds
+#ifndef CONFIG_LR_BATTERY_REFRESH_MS
+#define CONFIG_LR_BATTERY_REFRESH_MS 15000
+#endif
+#define BATTERY_REFRESH_INTERVAL CONFIG_LR_BATTERY_REFRESH_MS
 
 void broadcast_battery_level(struct k_work *work_item);
 

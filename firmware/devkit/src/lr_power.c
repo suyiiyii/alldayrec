@@ -151,6 +151,9 @@ bool lr_battery_low_warn(void)
 static void minute(struct k_work *w)
 {
     static int low;
+#ifdef CONFIG_LR_POWER_REUSE_ADC
+    static int64_t last_adc_ts = INT64_MIN / 2;
+#endif
 #ifdef CONFIG_LR_PARK
     if (parked) {  // the run park() waited for may have rescheduled it (a cancel does not stop that)
         return;
@@ -158,7 +161,11 @@ static void minute(struct k_work *w)
 #endif
     bool usb = nrf_power_usbregstatus_vbusdet_get(NRF_POWER);  // on USB the reading is the cable's, not the battery's
     uint16_t mv = 0;
+#ifdef CONFIG_LR_POWER_REUSE_ADC
+    int err = usb ? 0 : battery_get_latest_millivolt(&mv, CONFIG_LR_BATTERY_REFRESH_MS + 15000, &last_adc_ts);
+#else
     int err = usb ? 0 : battery_get_millivolt(&mv);
+#endif
     if (usb) {
         batt_low_warn = false;
     } else if (!err && mv > 2000) {

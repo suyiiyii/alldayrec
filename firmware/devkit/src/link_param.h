@@ -49,6 +49,23 @@
 #define LR_LINK_MAX_EALREADY     2u
 #define LR_LINK_MAX_RECOVER      3u     /* per-connection cap on spontaneous override recoveries */
 
+#define LR_ADV_FAST_INT_MIN      0x00A0u /* 100 ms (160 * 0.625 ms, BT_GAP_ADV_FAST_INT_MIN_2) */
+#define LR_ADV_FAST_INT_MAX      0x00F0u /* 150 ms (240 * 0.625 ms, BT_GAP_ADV_FAST_INT_MAX_2) */
+
+/* Connectable advertising interval when disconnected: keep fast 100-150 ms while unbound for instant pairing,
+ * and use the configured bonded interval (e.g. 750-1000 ms on R2C) once at least one phone is bonded. */
+static inline void lr_adv_conn_interval(int bond_count, uint16_t bonded_min, uint16_t bonded_max,
+                                        uint16_t *out_min, uint16_t *out_max)
+{
+    if (bond_count > 0 && bonded_min >= LR_ADV_FAST_INT_MIN && bonded_max >= bonded_min) {
+        *out_min = bonded_min;
+        *out_max = bonded_max;
+    } else {
+        *out_min = LR_ADV_FAST_INT_MIN;
+        *out_max = LR_ADV_FAST_INT_MAX;
+    }
+}
+
 struct lr_conn_param {
     uint16_t interval_min; /* 1.25 ms units */
     uint16_t interval_max; /* 1.25 ms units */

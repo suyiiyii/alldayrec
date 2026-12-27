@@ -43,6 +43,44 @@ config LR_VAD_KEEPALIVE_S
     range 0 300
     default 30
 
+config LR_SPIM3_PM
+    bool "Suspend SPIM3 between flash bursts (nRF52840 Errata 195 workaround + non-blocking NOR page-program poll)"
+    depends on LR_NOR || LR_NAND
+    default y
+
+config LR_BLE_BONDED_ADV_MIN
+    int "Connectable BLE advertising min interval when bonded (0.625 ms units; 160 = 100 ms, 1200 = 750 ms)"
+    range 160 1600
+    default 160
+
+config LR_BLE_BONDED_ADV_MAX
+    int "Connectable BLE advertising max interval when bonded (0.625 ms units; 240 = 150 ms, 1600 = 1000 ms)"
+    range 160 1920
+    default 240
+
+config LR_CARD_EVERY_MS
+    int "Offline store: flush queued batches to storage at least this often in ms (default 10000)"
+    depends on OMI_ENABLE_OFFLINE_STORAGE
+    range 1000 60000
+    default 10000
+
+config LR_BATTERY_REFRESH_MS
+    int "Battery ADC / BAS refresh interval in ms (default 15000)"
+    depends on OMI_ENABLE_BATTERY
+    range 5000 120000
+    default 15000
+
+config LR_POWER_REUSE_ADC
+    bool "Reuse the latest fresh battery ADC reading in lr_power minute check instead of taking a second conversion"
+    depends on OMI_ENABLE_BATTERY
+    default n
+
+config LR_MAIN_LOOP_BATT_MS
+    int "Main loop poll interval in ms while on battery (default 250; USB stays 250 ms)"
+    depends on LR_CHARGE_LED_CUE
+    range 250 5000
+    default 250
+
 config LR_BLE_LONG_INTERVAL
     bool "BLE long connection interval in steady-state live streaming (holds central's fast initial interval during pairing/discovery, switches to 15 ms FAST for READ catch-up and DFU, with iOS/Android rejection fallback and LIVE MTU coalescing)"
     default n

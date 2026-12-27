@@ -55,6 +55,9 @@ bool battery_chrg_low(void);
  * @retval 0 if successful. Negative errno number on error.
  */
 int battery_get_millivolt(uint16_t *battery_millivolt);
+#ifdef CONFIG_LR_POWER_REUSE_ADC
+int battery_get_latest_millivolt(uint16_t *battery_millivolt, int64_t max_age_ms, int64_t *last_used_at);
+#endif
 
 /**
  * @brief Calculates the battery percentage using the battery voltage.

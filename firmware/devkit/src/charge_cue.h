@@ -53,7 +53,11 @@ static uint16_t chg_seq_steady[1] = {CHG_PWM_POL | 70u}; /* ~28 % soft steady gr
 static bool chg_seq_ready;
 static bool chg_prev_usb;
 static uint8_t chg_led_mode;
+#if defined(CONFIG_LR_MAIN_LOOP_BATT_MS) && (CONFIG_LR_MAIN_LOOP_BATT_MS != 250)
+static int64_t chg_err_last_ms;
+#else
 static uint8_t chg_err_ticks;
+#endif
 
 static void chg_pwm_stop(void)
 {
@@ -170,14 +174,30 @@ bool charge_cue_poll(bool led_suppressed, bool unbound, bool low_batt, bool stor
     /* On battery + bound: stealth OFF unless low battery or Flash error (30 ms subtle Red blink every 5 s) */
     if (want == CHG_LED_OFF) {
         if (low_batt || store_err) {
+#if defined(CONFIG_LR_MAIN_LOOP_BATT_MS) && (CONFIG_LR_MAIN_LOOP_BATT_MS != 250)
+            int64_t now = k_uptime_get();
+            if (chg_err_last_ms == 0) {
+                chg_err_last_ms = now;
+            } else if (now - chg_err_last_ms >= 5000) {
+                chg_err_last_ms = now;
+                set_led_red(true);
+                k_msleep(30);
+                set_led_red(false);
+            }
+#else
             if (++chg_err_ticks >= 20u) { /* 20 x 250 ms = 5.0 s */
                 chg_err_ticks = 0;
                 set_led_red(true);
                 k_msleep(30);
                 set_led_red(false);
             }
+#endif
         } else {
+#if defined(CONFIG_LR_MAIN_LOOP_BATT_MS) && (CONFIG_LR_MAIN_LOOP_BATT_MS != 250)
+            chg_err_last_ms = 0;
+#else
             chg_err_ticks = 0;
+#endif
         }
     }
     return true;

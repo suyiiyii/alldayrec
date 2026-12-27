@@ -55,4 +55,21 @@ static inline uint32_t lr_park_end(uint32_t s, uint32_t wake)
     return (s < LR_PARK_S_MAX ? s : LR_PARK_S_MAX) | wake << 28;
 }
 
+/* Main loop sleep period (CONFIG_LR_CHARGE_LED_CUE): keep 250 ms on USB for responsive charge/unplug cues,
+ * and use the configured battery period (e.g. 1000 ms on R2C) on battery to cut idle wakeups. */
+#define LR_MAIN_LOOP_USB_MS 250u
+static inline uint32_t lr_main_loop_sleep_ms(bool on_usb, uint32_t batt_ms)
+{
+    return on_usb || batt_ms < LR_MAIN_LOOP_USB_MS ? LR_MAIN_LOOP_USB_MS : batt_ms;
+}
+
+/* Reuse a cached on-battery SAADC reading only when it is valid, sampled on battery (not USB), within max_age_ms,
+ * and has not already been consumed by a previous minute check (so low-battery shutdown never double-counts one sample). */
+static inline bool lr_adc_cache_fresh(uint16_t cached_mv, bool cached_usb, int64_t cached_at, int64_t now_ms,
+                                      int64_t max_age_ms, int64_t last_used_at)
+{
+    int64_t age = now_ms - cached_at;
+    return cached_mv > 0 && !cached_usb && age >= 0 && age <= max_age_ms && cached_at != last_used_at;
+}
+
 #endif

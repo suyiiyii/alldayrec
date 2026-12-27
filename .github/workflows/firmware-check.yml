@@ -24,7 +24,7 @@ jobs:
       - run: |  # the Zephyr headers lr_store.c includes, empty: the check defines what it uses
           d=$(mktemp -d) && mkdir -p $d/zephyr/{bluetooth,fs,sys,logging,drivers,random}
           for h in bluetooth/conn bluetooth/gatt bluetooth/uuid fs/fs kernel logging/log sys/byteorder sys/ring_buffer drivers/sensor random/random drivers/sdhc drivers/gpio drivers/spi sys/crc; do touch $d/zephyr/$h.h; done
-          for o in "" -DPHONE=0 -DCARD_OFF=0 -DBLE_LONG_INT=1; do cc -O1 -w $o -I$d -o $d/store_check test/store_check.c && $d/store_check || exit 1; done  # LR-P3, other boards, card left on, BLE long-interval coalescing
+          for o in "" -DPHONE=0 -DCARD_OFF=0 -DBLE_LONG_INT=1 -DCONFIG_LR_CARD_EVERY_MS=30000; do cc -O1 -w $o -I$d -o $d/store_check test/store_check.c && $d/store_check || exit 1; done  # LR-P3, other boards, card left on, BLE long-interval coalescing, R2C 30s batch flush
           cc -w -I$d -o $d/sdhc_check test/sdhc_check.c && $d/sdhc_check  # the SD card's SPI waits (src/sdhc_spi.c)
           cc -O1 -o $d/nand_check test/nand_check.c && $d/nand_check  # the NAND ring log: wrap, bad blocks, ECC, power cut at every op (src/nand_log.c)
           cc -O1 -o $d/nor_check test/nor_check.c && $d/nor_check  # the NOR ring log: wrap, tear recovery (src/nor_log.c)
@@ -117,14 +117,23 @@ jobs:
             grep -qx CONFIG_LR_BUZZER=y "$c"
             grep -qx CONFIG_LR_BUZZER_DUTY_MAX=0 "$c"
             grep -qx 'CONFIG_BT_DIS_MODEL="LR-N5S"' "$c"
-          elif [ "$VARIANT" = r2c ]; then  # R2C 1.2: Normal Voltage 3.0 V (REG1 DCDC on, REG0 HV DCDC off), SPI NOR, online pre-codec VAD + long BLE interval
+          elif [ "$VARIANT" = r2c ]; then  # R2C 1.2: Normal Voltage 3.0 V (REG1 DCDC on, REG0 HV DCDC off), SPI NOR, b2plus power settings
             grep -qx CONFIG_SOC_DCDC_NRF52X=y "$c"
             if grep -q '^CONFIG_SOC_DCDC_NRF52X_HV=y' "$c"; then exit 1; fi
             grep -qx CONFIG_LR_NOR=y "$c"
+            grep -qx CONFIG_LR_SPIM3_PM=y "$c"
             grep -qx CONFIG_LR_OFFLINE_VAD=y "$c"
             grep -qx CONFIG_LR_PRECODEC_VAD=y "$c"
             grep -qx CONFIG_LR_ONLINE_VAD=y "$c"
             grep -qx CONFIG_LR_BLE_LONG_INTERVAL=y "$c"
+            grep -qx CONFIG_LR_BLE_BONDED_ADV_MIN=1200 "$c"
+            grep -qx CONFIG_LR_BLE_BONDED_ADV_MAX=1600 "$c"
+            grep -qx CONFIG_BT_CTLR_TX_PWR_ANTENNA=4 "$c"
+            grep -qx CONFIG_LR_OPUS_COMPLEXITY=0 "$c"
+            grep -qx CONFIG_LR_CARD_EVERY_MS=30000 "$c"
+            grep -qx CONFIG_LR_BATTERY_REFRESH_MS=60000 "$c"
+            grep -qx CONFIG_LR_POWER_REUSE_ADC=y "$c"
+            grep -qx CONFIG_LR_MAIN_LOOP_BATT_MS=1000 "$c"
             grep -qx CONFIG_LR_MIC_GAIN=0x38 "$c"
             grep -qx 'CONFIG_BT_DIS_MODEL="LR-R2C"' "$c"
           else  # DCDC on as before (main.c set DCDCEN and DCDCEN0 on every board till the SoC's init alone did), and
@@ -135,6 +144,16 @@ jobs:
             if grep -q '^CONFIG_LR_SWITCH_OPEN_ON=y' "$c"; then exit 1; fi
             python3 -c 'import lr_release, sys; assert lr_release.unfit("n4", open(sys.argv[1]).read())' "$c"
           fi
+          if [ "$VARIANT" != r2c ]; then
+            grep -qx CONFIG_BT_CTLR_TX_PWR_ANTENNA=8 "$c"
+            grep -qx CONFIG_LR_OPUS_COMPLEXITY=3 "$c"
+            grep -qx CONFIG_LR_CARD_EVERY_MS=10000 "$c"
+            grep -qx CONFIG_LR_BATTERY_REFRESH_MS=15000 "$c"
+            grep -qx CONFIG_LR_BLE_BONDED_ADV_MIN=160 "$c"
+            grep -qx CONFIG_LR_BLE_BONDED_ADV_MAX=240 "$c"
+            if grep -q '^CONFIG_LR_POWER_REUSE_ADC=y' "$c"; then exit 1; fi
+          fi
+          case "$VARIANT" in n5|n5s|promicro-nand) grep -qx CONFIG_LR_SPIM3_PM=y "$c" ;; esac
       - name: The boards selftest.py flash gives this build to
         if: "!endsWith(matrix.variant, '-rawpcm') && matrix.variant != 'r2c'"
         env:
