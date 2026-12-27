@@ -425,9 +425,8 @@ class NameTest {
     }
 }
 
-/** The USB disk switch after CTRL 0x06: what the board reports decides, an answer that came late is no failure.
- *  10-13 BDAE: the card lent after more than 15 s, the app said 录音设备没有回应, a second tap took the disk back. */
-class UsbDiskTest {
+/** Status parsing from TIME reads (features, mic gain, card state, store errno) and CTRL 0x08 ACK encoding. */
+class BleStatusTest {
     private fun status(store: Int) = ByteArray(48).also { java.nio.ByteBuffer.wrap(it).order(java.nio.ByteOrder.LITTLE_ENDIAN).putShort(6, store.toShort()) }
 
     @Test fun ack() {
@@ -448,17 +447,8 @@ class UsbDiskTest {
         assertEquals(listOf(8) + List(8) { 0xff }, Ble.ack(0xffffffffL, 0xffffffffL).map { it.toInt() and 0xff })
     }
 
-    @Test fun note() {
+    @Test fun storeErrno() {
         assertEquals(-16, Ble.store(status(-16)))
         assertEquals(-5, Ble.store(status(-5)))
-        val lent = say("usbOn")  // the app words it (U 盘模式：电脑上出现 OMI 盘…)
-        assertEquals(lent, Ble.usbNote(true, 0, -16))
-        assertEquals(lent, Ble.usbNote(true, null, -16))  // no answer in 15 s, yet the board reports the card lent
-        assertEquals(say("usbNotYetOn"), Ble.usbNote(true, null, 0))
-        assertEquals(null, Ble.usbNote(false, 0, 0))
-        assertEquals(null, Ble.usbNote(false, null, 0))  // back, the answer late
-        assertEquals(say("usbStillOn"), Ble.usbNote(false, null, -16))
-        assertEquals(say("usbNoComputer"), Ble.usbNote(true, -107, 0))
-        assertEquals(say("usbFailed", "err" to -19), Ble.usbNote(true, -19, -19))
     }
 }

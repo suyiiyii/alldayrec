@@ -166,10 +166,6 @@
     }
   },
   "syncIdleHelp": "连上录音设备时在后台自动取回它离线录下的音频，不耽误实时上传",
-  "usbDiskMode": "U 盘模式",
-  "cardAsUsbDisk": "存储卡当 U 盘",
-  "usbDiskHelp": "录音设备插在电脑上时可用，约 20 秒后出现 OMI 盘；期间离线录音暂停",
-  "ejectFirst": "切回前先在电脑上推出 OMI 盘",
   "deviceManagement": "设备管理",
   "unbindAfterSync": "正在取回卡上的录音，取完再解除",
   "unbindSub": "录音设备停止录音，这台手机改用手机麦克风",
@@ -455,8 +451,8 @@
   },
   "cardFullTile": "已满",
   "cardFullSub": "离线录音已停止",
-  "cardUsbTile": "U 盘中",
-  "cardUsbSub": "离线录音暂停",
+  "cardBusyTile": "暂不可用",
+  "cardBusySub": "存储卡暂不可用，请先在电脑上推出并拔掉 USB 线，稍后自动恢复；实时上传照常",
   "cardNoneTile": "没插卡",
   "cardNoneSub": "没插卡或没插好：只能实时上传，手机不在旁边时录不下来",
   "cardErrorTile": "出错",
@@ -468,7 +464,7 @@
   "cardFormattingTile": "格式化中",
   "formatCard": "格式化存储卡",
   "formatCardTitle": "格式化存储卡？",
-  "formatCardBody": "卡上原有的内容会全部清空，没法恢复。\n\n容量 {size}，格式化成 {fs}，约需几十秒；期间录音只走实时上传，请让手机待在录音设备旁边。{fs, select, FAT32{\n\n电脑认 FAT32；不过用录音设备的 U 盘模式接 Mac 时，32 GB 的 FAT32 卡可能挂不上。} other{}}",
+  "formatCardBody": "卡上原有的内容会全部清空，没法恢复。\n\n容量 {size}，格式化成 {fs}，约需几十秒；期间录音只走实时上传，请让手机待在录音设备旁边。",
   "@formatCardBody": {"placeholders": {"size": {"type": "String"}, "fs": {"type": "String"}}},
   "formatCardGo": "清空并格式化",
   "formatCardWait": "正在格式化，约需几十秒，请让手机待在录音设备旁边",
@@ -750,18 +746,6 @@
       "kb": {}
     }
   },
-  "usbSwitchingOn": "正在切换到 U 盘模式",
-  "usbSwitchingOff": "正在切回录音",
-  "usbNoComputer": "录音设备没接在电脑的 USB 上",
-  "usbFailed": "切换失败 {err}",
-  "@usbFailed": {
-    "placeholders": {
-      "err": {}
-    }
-  },
-  "usbNotYetOn": "还没切到 U 盘模式（录音设备没有及时回应，卡慢时会晚一些；开关跟着录音设备的状态）",
-  "usbStillOn": "还在 U 盘模式（录音设备没有及时回应，卡慢时会晚一些；开关跟着录音设备的状态）",
-  "usbOn": "U 盘模式：电脑上出现 OMI 盘（约 20 秒）；用完先在电脑上推出，再切回",
   "noteRejected": "服务端无法解码一块，已丢弃",
   "noteUploadFailed": "上传失败 {detail}",
   "@noteUploadFailed": {

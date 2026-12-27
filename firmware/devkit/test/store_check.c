@@ -126,7 +126,9 @@ static int k_mutex_unlock(struct k_mutex *m)
     return 0;
 }
 static int queued;  // commands for the store's thread
-static int k_msgq_put(int *q, void *c, int t) { queued++; return 0; }
+static int cmd_queued;  // unshadowed command count (main() has a local `queued` byte count)
+static uint8_t last_cmd_raw[32];  // copy of the last queued struct cmd
+static int k_msgq_put(int *q, void *c, int t) { queued++; cmd_queued++; memcpy(last_cmd_raw, c, sizeof(last_cmd_raw)); return 0; }
 static int k_msgq_get(int *q, void *c, int t) { return -1; }
 static int k_msgq_num_used_get(int *q) { return 0; }
 static void k_sleep(int t) {}
@@ -212,11 +214,6 @@ static bool gain_kept = true;
 uint8_t mic_gain(void) { return gain; }
 bool mic_gain_kept(void) { return gain_kept; }
 int mic_set_gain(uint8_t g) { return g > 0x50 ? -EINVAL : (gain = g, 0); }
-static int reattached;  // the board left the USB bus and came back
-void usb_reattach(void) { reattached++; }
-volatile bool usb_disk_lent;
-volatile uint32_t usb_disk_used;
-bool usb_charge;
 int mount_sd_card(void) { return 0; }
 static int mounts, resets, mount_fails;  // tries of the card again (retry_card), from scratch; how many of the next fail
 int mount_sd_card_once(void) { mounts++; return mount_fails ? mount_fails--, -EIO : 0; }
@@ -252,11 +249,17 @@ static int live_gone = -1; // LIVE notifies that go before the link is lost (-EN
 static int data_ack_ms;    // while a READ goes, the phone acks this often (its loop goes on alongside); 0: it does not
 static int64_t data_acked;
 static void phone_acks(void);
+static uint8_t last_ctrl[16];
+static uint16_t last_ctrl_len;
 static int bt_gatt_notify(struct bt_conn *c, const struct bt_gatt_attr *a, const void *data, uint16_t len)
 {
     const uint8_t *p = data;
     assert(len <= bt_gatt_get_mtu(c) - 3);
     if (a == ctrl_attr) {
+        if (len <= sizeof(last_ctrl)) {
+            memcpy(last_ctrl, data, len);
+            last_ctrl_len = len;
+        }
         return 0;
     }
     if (a == data_attr) {
@@ -580,12 +583,12 @@ int main(void)
     parse(phone[1], phone_len[1], &a, &t);
     assert(a == 2100 && t == 1);  // every frame in the stream, 1200..1699 too though the card missed them
 
-    // lent to USB: the stream goes on, the card does not; back, a new segment that is the stream's from its start
+    // card temporarily unavailable (-EBUSY): the stream goes on, the card does not; back, a new segment from its start
     store_err = -EBUSY;
     frames(2200, 343);  // ends with finished records still in RAM (not a whole batch)
     store_err = 0;
     assert(done > 0);
-    restart_segment();  // as lend(false) does
+    restart_segment();
     frames(2543, 290);
     drain();
     assert(seg == 2 && card_len[2] == phone_len[2] && memcmp(card[2], phone[2], card_len[2]) == 0);
@@ -861,53 +864,28 @@ int main(void)
     assert(mounts == 0 && resets == 5 && store_err == 0 && boot == counted + 1 && seg == 0 && retries == 5 && retry_every() == 5000);
     assert(n_logged == 2 && logged[0].code == LR_STORE && logged[1].code == LR_SEGMENT && logged[1].a == (uint32_t) boot << 16);
 
-    // lent to a computer that then leaves it alone (ejected: macOS's eject never reaches the disk driver; forgotten; never
-    // mounted) for 3 minutes: back by itself; read now and then, it stays lent. Looked at every 5 s while lent
-    usb_charge = true, retries = 9, n_logged = 0, now_ms = 0xFFFF0000;  // near the 32-bit clock's wrap
-    usb_disk_used = 0x80000000;  // the last lend's reads, long ago
-    reattached = 0;
-    assert(lend(true, BACK_PHONE) == 0 && usb_disk_lent && store_err == -EBUSY && retry_every() == 5000);
-    assert(reattached == 1);  // a computer that ejected the card before looks again
-    now_ms += LEND_IDLE_MS - 1;  // left alone from the lend
-    lend_if_idle();
-    assert(usb_disk_lent);
-    usb_disk_used = k_uptime_get_32();  // a read
-    now_ms += LEND_IDLE_MS - 1;
-    lend_if_idle();
-    assert(usb_disk_lent && store_err == -EBUSY);
-    now_ms += 1;
-    lend_if_idle();
-    assert(!usb_disk_lent && store_err == 0 && n_logged >= 2 && logged[0].code == LR_USB_DISK && logged[0].x == 1);
-    assert(logged[n_logged - 1].code == LR_USB_DISK && logged[n_logged - 1].x == 0 && logged[n_logged - 1].b == BACK_IDLE);
-    assert(reattached == 2);  // back: a computer that has it mounted lets go of it (X1 10-17: macOS 26 hung on it)
-    lend_if_idle();  // back: nothing more
-    assert(logged[n_logged - 1].code == LR_USB_DISK && logged[n_logged - 1].b == BACK_IDLE && !usb_disk_lent);
-    assert(reattached == 2);
-    // taken back by the phone: off the bus and back, as above; unplugged: off the bus already
-    assert(lend(true, BACK_PHONE) == 0 && lend(false, BACK_PHONE) == 0 && !usb_disk_lent && store_err == 0 && reattached == 4);
-    assert(lend(true, BACK_PHONE) == 0 && reattached == 5);
-    usb_charge = false;
-    assert(lend(false, BACK_UNPLUGGED) == 0 && !usb_disk_lent && store_err == 0 && reattached == 5);
-    assert(logged[n_logged - 1].code == LR_USB_DISK && logged[n_logged - 1].x == 0 && logged[n_logged - 1].b == BACK_UNPLUGGED);
-    usb_charge = true;  // on the computer again for what follows
+    // CTRL 0x06 (USB_DISK, retired): still parses and queues so store_thread answers 0x86 with -ENOTSUP (never hangs)
+    {
+        int q_before = cmd_queued;
+        assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){USB_DISK, 1}, 2, 0, 0) == 2 && cmd_queued == q_before + 1);
+        struct cmd *qc = (struct cmd *) last_cmd_raw;
+        assert(qc->op == USB_DISK && qc->file == 1);
+        reply(&the_conn, 0x86, qc->file, (uint8_t) (-ENOTSUP), 1);
+        assert(last_ctrl_len == 6 && last_ctrl[0] == 0x86 && sys_get_le32(last_ctrl + 1) == 1 && last_ctrl[5] == (uint8_t) (-ENOTSUP));
+        assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){USB_DISK, 0}, 2, 0, 0) == 2 && cmd_queued == q_before + 2);
+        assert(qc->op == USB_DISK && qc->file == 0 && store_err == 0);
+    }
 
-    // wiped on the computer it was lent to (X1 10-17: erased as exFAT on the Mac), or a blank card put in after a failed
-    // write: it mounts with no /LR, its writes failed -ENOENT for good. Mounted, it gets its /LR and the hidden
-    // files again and takes the next write
+    // a blank card put in after a failed write: it mounts with no /LR, its writes failed -ENOENT for good. Mounted, it
+    // gets its /LR and the hidden files again and takes the next write
     memset(phone_len, 0, sizeof(phone_len)), memset(card_len, 0, sizeof(card_len));  // the card-less boot's: from segment 0
-    for (int i = 0; i < 2; i++) {
-        if (i == 0) {
-            assert(lend(true, BACK_PHONE) == 0);
-            made = 0;
-            lend(false, BACK_IDLE);
-        } else {
-            card_fail = -EIO;
-            frames(rec_next, 50);
-            drain();
-            assert(store_err == -EIO);
-            card_fail = 0, made = 0;
-            retry_card();
-        }
+    {
+        card_fail = -EIO;
+        frames(rec_next, 50);
+        drain();
+        assert(store_err == -EIO);
+        card_fail = 0, made = 0;
+        retry_card();
         assert(store_err == 0);
         frames(rec_next, 50);
         drain();

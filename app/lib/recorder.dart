@@ -62,7 +62,6 @@ class Recorder {
   }
   /// A link that arrived before Flutter was listening (cold start); null when there is none.
   static Future<String?> takeLink() async => _ch.invokeMethod<String>('takeLink');
-  static Future<void> usbDisk(bool on) => _ch.invokeMethod('usbDisk', {'on': on});
   /// A bean's Wi-Fi fast transfer: on still (wifi), and its syncDone / syncTotal KB, without status()'s queue listing.
   static Future<Map> progress() async => (await _ch.invokeMethod('progress')) as Map;
   static Future<String?> beanWifi() => _ch.invokeMethod<String>('beanWifi');  // the bean's Wi-Fi fast transfer, once (#431): recording, vpn or ok; Android also permission (asked now: tap again once allowed)

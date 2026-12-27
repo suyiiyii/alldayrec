@@ -264,11 +264,6 @@ class MainActivity : FlutterActivity() {
                     e.apply()
                     result.success(null)
                 }
-                "usbDisk" -> {  // the connected board's card to the computer's USB, or back
-                    val link = RecorderService.link
-                    if (link == null) result.error("notStarted", null, null)
-                    else { link.usbDisk(call.argument<Boolean>("on")!!); result.success(null) }
-                }
                 "formatCard" -> {  // the connected board's card with no file system formatted: its answer (Ble.formatCard)
                     val link = RecorderService.link
                     val code = call.argument<Number>("code")?.toLong() ?: -1L

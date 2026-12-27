@@ -242,7 +242,7 @@ static char lr_name[CONFIG_BT_DEVICE_NAME_MAX + 1];
 // The recorder's state for a phone that is only scanning (the app's device list): company 0xFFFF (for tests), then
 // bit 0 bound to a phone, bit 1 a phone connected, bit 2 recording paused, bits 3-4 lr_charge() (0 on battery,
 // 1 charging, 2 full); the battery, mV / 20 (BAS's ~1 minute average; 0: not read yet); the card, the store's error
-// negated (lr_store_err: 0 recording to it, 19 none, 28 full, 16 lent to USB, others failed). A phone that cannot
+// negated (lr_store_err: 0 recording to it, 19 none, 28 full, 16 busy/legacy, others failed). A phone that cannot
 // connect still sees it alive, and how; one that reads only the first byte (apps before it) is not affected
 #define LR_BOUND BIT(0)
 #define LR_CONNECTED BIT(1)

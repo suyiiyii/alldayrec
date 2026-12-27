@@ -7,7 +7,7 @@
  * flash at call n (main.c calls every 500 ms, so 6 calls are 3 s). The first that holds wins:
  *   paused, or off (going down): none;
  *   no phone bound: 1 a second;
- *   nothing going to the card (no card, full, a failed write, lent to USB): 3 every 3 s;
+ *   nothing going to the card (no card, full, a failed write): 3 every 3 s;
  *   recording, a phone connected: 1 every 3 s;
  *   recording to the card only: 2 every 3 s.
  * Besides (main.c, lr_switch.c): lit 1 s as recording starts (LR-P3: switched on), 3 quick ones when switched off. */

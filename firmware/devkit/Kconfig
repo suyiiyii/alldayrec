@@ -126,7 +126,7 @@ config LR_NAND
     select SPI
     help
         The record stream's files as a ring log on the chip (nand_log.c, docs/nand-store.md), at /SD: as on a card.
-        No USB disk (CTRL 0x06 answers -ENOTSUP), no FORMAT.
+        No FORMAT.
 
 config LR_NAND_SPI_HZ
     int "NAND SPI clock (Hz)"
@@ -139,7 +139,7 @@ config LR_NOR
     select SPI
     help
         The record stream's files as a 4 KB-sector ring log on the SPI NOR chip (nor_log.c, nor_card.c), at /SD: as on a card.
-        No USB disk (CTRL 0x06 answers -ENOTSUP), no FORMAT.
+        No FORMAT.
 
 config LR_NOR_SPI_HZ
     int "NOR SPI clock (Hz)"
