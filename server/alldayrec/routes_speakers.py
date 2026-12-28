@@ -95,7 +95,7 @@ async def earlier(conv_id: str, label: str) -> dict | None:
     one: each is checked against its conversation here). A card that sounds like two people (bank.halves): only this
     voice's half. voices: conv|label each; group (and suggestion): where they are, for speaker_name to test again; None
     when there are none. No await unless there are some: then the k-means (0.5 s for 3000 voices, 2 s more for
-    sklearn's first import) in a DB thread, not INFER's: a rename never waits on voiceprints or a remote infer down."""
+    k-means on 3000 voices) in a DB thread, not INFER's: a rename never waits on voiceprints or a remote infer down."""
     k, start = f"{conv_id}|{label}", conv_start(conv_id)
     # shortcut: none before the groups were first made (seconds of work, not here); the conversation page makes them
     gs, vec = T().speakers["groups"] or [], T().speakers["vec"]  # the card whole yet: after the rename it is made again without it

@@ -2,11 +2,30 @@
 gain itself needs no model; the detection test runs where the model files are (MODELS_DIR; none in CI)."""
 import numpy as np
 import pytest
-import scipy.signal as ss
 
 from alldayrec import infer
 
 SR = 16000
+
+
+def _iirpeak_filter(x: np.ndarray, freq: float, q: float, fs: float) -> np.ndarray:
+    """Second-order digital peaking filter matching scipy.signal.lfilter(*scipy.signal.iirpeak(freq, q, fs), x)."""
+    w0 = freq / (fs / 2.0)
+    bw = w0 / q
+    beta = np.tan(bw * np.pi / 2.0)  # gb = 1/sqrt(2) -> sqrt(1 - gb^2) / gb == 1
+    gain = 1.0 / (1.0 + beta)
+    b0 = 1.0 - gain
+    b2 = -b0
+    a1 = -2.0 * gain * np.cos(w0 * np.pi)
+    a2 = 2.0 * gain - 1.0
+    y = np.empty(len(x), dtype=np.float64)
+    z0 = z1 = 0.0
+    for i, xi in enumerate(x.tolist()):
+        yi = b0 * xi + z0
+        z0 = -a1 * yi + z1
+        z1 = b2 * xi - a2 * yi
+        y[i] = yi
+    return y
 
 
 def speech(seconds: float, seed: int = 0) -> np.ndarray:
@@ -18,7 +37,7 @@ def speech(seconds: float, seed: int = 0) -> np.ndarray:
         n = int(rng.uniform(0.15, 0.3) * SR)
         y = (np.diff(np.floor(np.cumsum(rng.uniform(110, 180) * np.linspace(1.1, 0.9, n) / SR)), prepend=0) > 0).astype(float)
         for f in vowels[rng.integers(len(vowels))]:
-            y = ss.lfilter(*ss.iirpeak(f, f / 80, SR), y)
+            y = _iirpeak_filter(y, f, f / 80, SR)
         gap = np.zeros(int((0.5 if rng.random() < 0.15 else rng.uniform(0.03, 0.12)) * SR))
         out += [y * np.hanning(n), gap]
         n_all += n + len(gap)
