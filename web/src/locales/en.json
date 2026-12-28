@@ -73,7 +73,8 @@
     "charge": {
       "battery": "on battery",
       "charging": "charging",
-      "full": "fully charged"
+      "full": "fully charged",
+      "usb_idle": "plugged in · charging issue"
     },
     "thermal": {
       "warm": "warm",

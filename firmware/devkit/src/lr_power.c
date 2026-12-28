@@ -15,12 +15,14 @@
  * URGENT). A board that loses all power (a battery protection cutting out) keeps its last minute and the voltage. */
 #include "lr_power.h"
 
+#include <errno.h>
 #include <hal/nrf_gpio.h>
 #include <hal/nrf_power.h>
 #include <nrfx_power.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/hci.h>
 #include <zephyr/kernel.h>
+#include <zephyr/sys/atomic.h>
 
 #include "config.h"
 #include "lib/battery/battery.h"
@@ -35,10 +37,63 @@
 #define OFF_MAGIC 0x10B477E7
 static __noinit uint32_t off_at_boot;  // OFF_MAGIC: the restart was a low battery's (a cold start's RAM fails it)
 
+static struct k_work_delayable minute_work;
+static struct k_work_delayable charge_poll_work;
+
+#ifdef CONFIG_LR_POWER_TRACE
+static void warn(void);
+static nrfx_power_pofwarn_config_t pof = {
+    .handler = warn,
+    .thr = NRF_POWER_POFTHR_V28,
+    .thrvddh = NRF_POWER_POFTHRVDDH_V33,
+};
+static atomic_t pof_mask_cnt = ATOMIC_INIT(0);
+static struct k_spinlock pof_lock;
+static bool pof_ready;
+
+/* In the POWER interrupt: no ADC here (VDDH 0, not measured); once, the minute arms it again */
+static void warn(void)
+{
+    nrfx_power_pof_disable();
+    lr_log(LR_POWER, 0, LR_POWER_WARNING, 0);
+}
+
+void lr_pof_mask(void)
+{
+    k_spinlock_key_t k = k_spin_lock(&pof_lock);
+    atomic_inc(&pof_mask_cnt);
+    if (pof_ready) {
+        nrfx_power_pof_disable();
+    }
+    k_spin_unlock(&pof_lock, k);
+}
+
+void lr_pof_unmask(void)
+{
+    k_spinlock_key_t k = k_spin_lock(&pof_lock);
+    if (atomic_get(&pof_mask_cnt) > 0) {
+        atomic_dec(&pof_mask_cnt);
+        if (lr_pof_can_enable((int)atomic_get(&pof_mask_cnt), pof_ready)) {
+            nrf_power_event_clear(NRF_POWER, NRF_POWER_EVENT_POFWARN);
+            nrfx_power_pof_enable(&pof);
+        }
+    }
+    k_spin_unlock(&pof_lock, k);
+}
+
+int lr_pof_mask_count(void)
+{
+    return (int)atomic_get(&pof_mask_cnt);
+}
+#else
+void lr_pof_mask(void) {}
+void lr_pof_unmask(void) {}
+int lr_pof_mask_count(void) { return 0; }
+#endif
+
 #ifdef CONFIG_LR_PARK
 static bool low_park;  // parked by a low battery (lr_power_init), not by the switch
-static bool parked;    // minute() does nothing from here on
-static struct k_work_delayable minute_work;  // defined below
+static bool parked;    // minute() and charge_poll() do nothing from here on
 
 /* Parked, nothing runs that System OFF stopped: no POWER record a minute and no power-fail warning (each an urgent
  * flash write: 16 KB of log gone round in ~7 h), no low-battery restart turning a switch-off park into a low one, no
@@ -51,8 +106,12 @@ static void park(void)
     // from minute() (the system workqueue) this would wait on itself until the watchdog: lr_power_off only on main
     __ASSERT_NO_MSG(k_current_get() != &k_sys_work_q.thread);
     k_work_cancel_delayable_sync(&minute_work, &sync);  // a minute under way ends first: it could arm the warning again
+    k_work_cancel_delayable_sync(&charge_poll_work, &sync);
 #ifdef CONFIG_LR_POWER_TRACE
+    k_spinlock_key_t k = k_spin_lock(&pof_lock);
+    pof_ready = false;
     nrfx_power_pof_disable();
+    k_spin_unlock(&pof_lock, k);
 #endif
     lr_log_stop();
 #ifdef CONFIG_LR_SWITCH
@@ -81,22 +140,6 @@ static void park(void)
 }
 #endif
 
-#ifdef CONFIG_LR_POWER_TRACE
-static void warn(void);
-static nrfx_power_pofwarn_config_t pof = {
-    .handler = warn,
-    .thr = NRF_POWER_POFTHR_V28,
-    .thrvddh = NRF_POWER_POFTHRVDDH_V33,
-};
-
-/* In the POWER interrupt: no ADC here (VDDH 0, not measured); once, the minute arms it again */
-static void warn(void)
-{
-    nrfx_power_pof_disable();
-    lr_log(LR_POWER, 0, LR_POWER_WARNING, 0);
-}
-#endif
-
 void lr_power_stop(void)
 {
     lr_store_shutdown();
@@ -119,9 +162,18 @@ void lr_power_off(bool may_park)
     nrf_gpio_cfg_output(LR_PIN(sd_pwr_gpios));
     sd_lines_release();  // or they feed the card on through the night
 #endif
+#ifdef CONFIG_LR_NOR
+    sd_power_off();  // ensure SPI NOR enters 0xB9 DPD even on a cold boot that never mounted storage
+#endif
 #ifdef PDM_PWR_PIN
     nrf_gpio_pin_clear(PDM_PWR_PIN);
     nrf_gpio_cfg_output(PDM_PWR_PIN);
+#endif
+#ifdef PDM_CLK_PIN
+    /* Explicitly drive PDM_CLK (P0.13 on R2C) LOW so a permanently-powered PDM mic (MK1, no PDM_PWR_PIN)
+     * deterministically enters <1 uA sleep during System OFF rather than floating. */
+    nrf_gpio_pin_clear(PDM_CLK_PIN);
+    nrf_gpio_cfg_output(PDM_CLK_PIN);
 #endif
 #ifdef CONFIG_LR_PARK
     if (may_park) {
@@ -137,10 +189,48 @@ void lr_power_off(bool may_park)
 }
 
 static bool batt_low_warn;
+static struct k_spinlock batt_mv_lock;
+static uint32_t batt_avg4;
+static int64_t batt_last_note_ms = INT64_MIN / 2;
+static atomic_t batt_avg_mv = ATOMIC_INIT(0);
+static atomic_t batt_raw_mv = ATOMIC_INIT(0);
+static atomic_t batt_sampled = ATOMIC_INIT(0);
 
+static atomic_t lr_charge_cached = ATOMIC_INIT(LR_ON_BATTERY);
+static struct lr_charge_debounce charge_deb;
+
+uint16_t lr_power_note_mv(uint16_t raw_mv)
+{
+    k_spinlock_key_t k = k_spin_lock(&batt_mv_lock);
+    bool was_sampled = atomic_get(&batt_sampled) != 0;
+    uint16_t avg = lr_batt_avg_step(&batt_avg4, was_sampled, raw_mv);
+    batt_last_note_ms = k_uptime_get();
+    atomic_set(&batt_raw_mv, raw_mv);
+    atomic_set(&batt_avg_mv, avg);
+    atomic_set(&batt_sampled, 1);
+    k_spin_unlock(&batt_mv_lock, k);
+    return avg;
+}
+
+uint16_t lr_battery_avg_mv(void)
+{
+    return (uint16_t)atomic_get(&batt_avg_mv);
+}
+
+uint16_t lr_battery_raw_mv(void)
+{
+    return (uint16_t)atomic_get(&batt_raw_mv);
+}
+
+bool lr_battery_sampled(void)
+{
+    return atomic_get(&batt_sampled) != 0;
+}
+
+/* Non-blocking atomic read of the debounced charge state published by charge_poll_work. */
 uint8_t lr_charge(void)
 {
-    return lr_charge_state(nrf_power_usbregstatus_vbusdet_get(NRF_POWER), battery_charging());
+    return (uint8_t)atomic_get(&lr_charge_cached);
 }
 
 bool lr_battery_low_warn(void)
@@ -148,9 +238,50 @@ bool lr_battery_low_warn(void)
     return batt_low_warn;
 }
 
+/* Single-writer charge poll: called once during lr_power_init before scheduling, and solely on k_sys_work_q thereafter. */
+static void charge_poll_step(bool log_transition)
+{
+    bool usb = nrf_power_usbregstatus_vbusdet_get(NRF_POWER);
+    int chg = usb ? battery_charging() : -ENODATA;
+    bool sampled = lr_battery_sampled();
+    uint16_t avg_mv = sampled ? lr_battery_avg_mv() : 0;
+    uint8_t raw = lr_charge_state(usb, chg, sampled, avg_mv);
+    uint8_t prev = (uint8_t)atomic_get(&lr_charge_cached);
+    uint8_t next = lr_charge_debounce_step(&charge_deb, raw);
+    atomic_set(&lr_charge_cached, next);
+#ifdef CONFIG_LR_POWER_TRACE
+    static int64_t last_charge_log_ms = -1;
+    if (log_transition && next != prev) {
+        int64_t now = k_uptime_get();
+        if (lr_charge_log_allow(now, last_charge_log_ms)) {
+            last_charge_log_ms = now;
+            lr_log(LR_POWER, MIN(avg_mv / 20, 255), LR_POWER_MINUTE, lr_power_trace_b(usb, chg, next));
+        }
+    }
+#else
+    (void)log_transition;
+    (void)prev;
+#endif
+}
+
+static void charge_poll(struct k_work *w)
+{
+#ifdef CONFIG_LR_PARK
+    if (parked) {
+        return;
+    }
+#endif
+    charge_poll_step(true);
+    bool usb = nrf_power_usbregstatus_vbusdet_get(NRF_POWER);
+    uint8_t st = (uint8_t)atomic_get(&lr_charge_cached);
+    k_work_reschedule(k_work_delayable_from_work(w), K_MSEC(lr_charge_poll_ms(usb, st)));
+}
+static K_WORK_DELAYABLE_DEFINE(charge_poll_work, charge_poll);
+
 static void minute(struct k_work *w)
 {
     static int low;
+    static uint8_t usb_mins;
 #ifdef CONFIG_LR_POWER_REUSE_ADC
     static int64_t last_adc_ts = INT64_MIN / 2;
 #endif
@@ -161,15 +292,30 @@ static void minute(struct k_work *w)
 #endif
     bool usb = nrf_power_usbregstatus_vbusdet_get(NRF_POWER);  // on USB the reading is the cable's, not the battery's
     uint16_t mv = 0;
-#ifdef CONFIG_LR_POWER_REUSE_ADC
-    int err = usb ? 0 : battery_get_latest_millivolt(&mv, CONFIG_LR_BATTERY_REFRESH_MS + 15000, &last_adc_ts);
-#else
-    int err = usb ? 0 : battery_get_millivolt(&mv);
-#endif
+    int err = 0;
     if (usb) {
+        k_spinlock_key_t bk = k_spin_lock(&batt_mv_lock);
+        int64_t age = k_uptime_get() - batt_last_note_ms;
+        k_spin_unlock(&batt_mv_lock, bk);
+        if (!lr_battery_sampled() || age < 0 || age >= 50000) {
+            err = battery_get_millivolt(&mv);
+            if (!err) {
+                lr_power_note_mv(mv);
+            }
+        } else {
+            mv = lr_battery_raw_mv();
+        }
         batt_low_warn = false;
-    } else if (!err && mv > 2000) {
-        batt_low_warn = mv < 3650;  // ~15 % low-battery indicator threshold for R2C red stealth blink / short-press
+    } else {
+        usb_mins = 0;
+#ifdef CONFIG_LR_POWER_REUSE_ADC
+        err = battery_get_latest_millivolt(&mv, CONFIG_LR_BATTERY_REFRESH_MS + 15000, &last_adc_ts);
+#else
+        err = battery_get_millivolt(&mv);
+#endif
+        if (!err && mv > 2000) {
+            batt_low_warn = mv < 3650;  // ~15 % low-battery indicator threshold for R2C red stealth blink / short-press
+        }
     }
 #ifdef CONFIG_LR_POWER_TRACE
     if (!usb) {
@@ -178,8 +324,17 @@ static void minute(struct k_work *w)
 #else
         lr_log(LR_POWER, MIN(mv / 20, 255), LR_POWER_MINUTE, 0);
 #endif
+    } else if (++usb_mins >= 5) {
+        usb_mins = 0;
+        int chg = battery_charging();
+        lr_log(LR_POWER, err ? 0 : MIN(mv / 20, 255), LR_POWER_MINUTE, lr_power_trace_b(true, chg, lr_charge()));
     }
-    nrfx_power_pof_enable(&pof);
+    k_spinlock_key_t k = k_spin_lock(&pof_lock);
+    if (lr_pof_can_enable((int)atomic_get(&pof_mask_cnt), pof_ready)) {
+        nrf_power_event_clear(NRF_POWER, NRF_POWER_EVENT_POFWARN);
+        nrfx_power_pof_enable(&pof);
+    }
+    k_spin_unlock(&pof_lock, k);
 #endif
     low = lr_low_count(low, usb, err, mv, CONFIG_LR_LOW_BATTERY_MV);
     if (low >= LOW_READINGS) {
@@ -203,6 +358,11 @@ void lr_power_init(void)
 #endif
         lr_power_off(true);
     }
+    uint16_t mv = 0;
+    if (!battery_get_millivolt(&mv)) {
+        lr_power_note_mv(mv);
+    }
+    charge_poll_step(false);
 #ifdef CONFIG_LR_POWER_TRACE
     /* Normal Voltage mode (e.g. R2C 1.2 where VDDH=VDD=3.0 V via external LDO): 3.3 V VDDH POF and 2.8 V (up to
      * 2.94 V tolerance) VDD POF false-trigger every minute; use 2.6 V VDD / 2.7 V VDDH instead. */
@@ -211,7 +371,14 @@ void lr_power_init(void)
         pof.thrvddh = NRF_POWER_POFTHRVDDH_V27;
     }
     nrfx_power_pof_init(&pof);
-    nrfx_power_pof_enable(&pof);
+    k_spinlock_key_t k = k_spin_lock(&pof_lock);
+    pof_ready = true;
+    if (lr_pof_can_enable((int)atomic_get(&pof_mask_cnt), pof_ready)) {
+        nrf_power_event_clear(NRF_POWER, NRF_POWER_EVENT_POFWARN);
+        nrfx_power_pof_enable(&pof);
+    }
+    k_spin_unlock(&pof_lock, k);
 #endif
+    k_work_schedule(&charge_poll_work, K_MSEC(LR_CHARGE_POLL_USB_MS));
     k_work_schedule(&minute_work, K_MINUTES(1));
 }

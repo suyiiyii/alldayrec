@@ -263,7 +263,7 @@ export interface DeviceStatus {
 // phone last read it
 export type Recorder = Pick<DeviceStatus, "device" | "audio_end" | "hw"> & { audio_start?: string };
 
-export type Charge = "battery" | "charging" | "full";
+export type Charge = "battery" | "charging" | "full" | "usb_idle";
 export const chargeText = (c: Charge) => t(`api.charge.${c}`);
 // a Feishu bean's charging case, as the bean last read it: out of the case it keeps the level the case had then
 export const caseText = (h?: RecorderStatus | null) =>

@@ -669,7 +669,7 @@ static ssize_t time_read(struct bt_conn *conn, const struct bt_gatt_attr *attr, 
                          uint16_t offset)
 {
     extern int16_t usb_diag[4];
-    uint8_t v[55];
+    uint8_t v[59];
     sys_put_le16(boot, v);
     sys_put_le32(transport_frame_no, v + 2);
     sys_put_le16(store_err, v + 6);
@@ -691,6 +691,8 @@ static ssize_t time_read(struct bt_conn *conn, const struct bt_gatt_attr *attr, 
     sys_put_le32(lr_sd_sectors / 2, v + 49);  // the card's size, KB, as it answered: FORMAT's code
     v[53] = (int8_t)(mic_gain() - 0x28);      // the mic's gain in force, half dB (0x28: 0 dB)
     v[54] = !mic_gain_kept();                 // bit 0: that gain not (yet) the one NVS keeps
+    sys_put_le16(lr_battery_avg_mv(), v + 55);  // filtered battery voltage (mV, 0 before first sample)
+    sys_put_le16(lr_battery_raw_mv(), v + 57);  // latest unfiltered SAADC battery voltage (mV, 0 before first sample)
     return bt_gatt_attr_read(conn, attr, buf, len, offset, v, sizeof(v));
 }
 
@@ -1631,6 +1633,7 @@ void lr_store_shutdown(void)
         close_segment();
         unmount_sd_card();
     }
+    sd_power_off();
 }
 
 int lr_store_err(void)

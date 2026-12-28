@@ -204,7 +204,11 @@ static ssize_t bt_gatt_attr_read(struct bt_conn *c, const struct bt_gatt_attr *a
 int16_t usb_diag[4];
 int lr_bond_count(void) { return 1; }
 uint32_t lr_pause_left(void) { return 0; }
-uint8_t lr_charge(void) { return 0; }
+static uint8_t mock_charge;
+static uint16_t mock_avg_mv, mock_raw_mv;
+uint8_t lr_charge(void) { return mock_charge; }
+uint16_t lr_battery_avg_mv(void) { return mock_avg_mv; }
+uint16_t lr_battery_raw_mv(void) { return mock_raw_mv; }
 void lr_pause(uint32_t s) {}
 void lr_cancel_sec_req(void) {}
 void lr_find_start(uint8_t seconds, bool unauth) {}
@@ -1129,14 +1133,17 @@ int main(void)
         linked = true;
         next_segment();
 
-        // a restart (switch, low battery, update): what the phone has not acked onto the card first
+        // a restart (switch, low battery, update): what the phone has not acked onto the card first, then sd_power_off()
         catch_up(0);
         seconds(3, false);
         n_logged = 0;
+        int offs_before_sd = power_offs;
         lr_store_shutdown();
         e = last_code(LR_PHONE);
         assert(!phone_mode && e >= 0 && logged[e].x == 4 && logged[e].a > 2 * 3500);
         assert(card_len[seg] > logged[e].a && card_len[seg] == seg_size);  // and the open record after it
+        assert(power_offs == offs_before_sd + 1);  // ensures SPI NOR enters 0xB9 DPD on shutdown
+        sd_unpowered = false;
         k_mutex_unlock(&write_sdcard_mutex);  // kept for the restart: the next boot's
         next_segment();
 
@@ -1217,6 +1224,34 @@ int main(void)
     assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){GAIN, 0x29, 0}, 3, 0, 0) == -BT_ATT_ERR_VALUE_NOT_ALLOWED);
     time_read(&the_conn, 0, 0, 0, 0);
     assert((int8_t)status[53] == -40 && queued == q0);
+
+    // TIME 59 B encoding: charge byte 47 (including LR_USB_IDLE=3), avg_mv bytes 55-56 LE, raw_mv bytes 57-58 LE
+    mock_charge = 3;
+    mock_avg_mv = 0;
+    mock_raw_mv = 0;
+    assert(time_read(&the_conn, 0, 0, 0, 0) == 59);
+    assert(status[47] == 3 && sys_get_le16(status + 55) == 0 && sys_get_le16(status + 57) == 0);
+    mock_avg_mv = 1420;
+    mock_raw_mv = 1485;
+    assert(time_read(&the_conn, 0, 0, 0, 0) == 59);
+    assert(status[47] == 3 && sys_get_le16(status + 55) == 1420 && sys_get_le16(status + 57) == 1485);
+    assert(status[55] == (1420 & 0xFF) && status[56] == (1420 >> 8));
+    assert(status[57] == (1485 & 0xFF) && status[58] == (1485 >> 8));
+    mock_charge = 0;
+    mock_avg_mv = 0;
+    mock_raw_mv = 0;
+
+    // lr_store_shutdown() always calls sd_power_off() even when store_err != 0 (ensures NOR DPD)
+    {
+        int prev_err = store_err;
+        int offs_err = power_offs;
+        store_err = -ENODEV;
+        lr_store_shutdown();
+        assert(power_offs == offs_err + 1);
+        sd_unpowered = false;
+        k_mutex_unlock(&write_sdcard_mutex);
+        store_err = prev_err;
+    }
 
     // Pre-codec VAD flush, TIME.dropped across VAD gaps vs real drops, and BLE_LONG_INT LIVE burst coalescing
     {
