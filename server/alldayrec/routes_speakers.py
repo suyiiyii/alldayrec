@@ -880,6 +880,7 @@ async def person(name: str):
     they own (merged as one, as /api/todos/due), and what I promised them."""
     convs = [c for c in all_conversations() if name in (c.get("participants") or [])]
     shut, folded, same = db.shut_todos(), db.folded_todos(), db.same_todos()
+    member_map = db.active_episode_member_map()
     out, co, tags, picked = [], {}, {}, {}
     for c in convs:
         s = c["summary"] if (c["summary"] or {}).get("status") == "done" else {}
@@ -891,6 +892,8 @@ async def person(name: str):
                 co[p] = co.get(p, 0) + 1
         for t in s.get("tags") or []:
             tags[t] = tags.get(t, 0) + 1
+        if c["id"] in member_map:
+            continue  # member L1 todos are represented by their active L2 episode's deduplicated todos
         for i, t in db.visible_todos(c["id"], s.get("todos") or [], folded=folded):
             if i in shut:
                 continue
@@ -904,6 +907,24 @@ async def person(name: str):
             if (prior := picked.get(h)) and prior[0] >= said:
                 continue  # the newest said stands for the merged group, as db.due_todos
             picked[h] = (said, group, {**t, "id": i, "mark": None, "conversation": c["id"], "title": s.get("title"), "start": c["start"]})
+    if db.episodes_enabled():
+        for ep in db.episodes(status="active"):
+            if name not in (ep.get("participants") or []):
+                continue
+            s = ep.get("summary") or {}
+            for i, t in zip(db.todo_ids(ep["id"], s.get("todos") or []), s.get("todos") or []):
+                if i in shut or i in folded:
+                    continue
+                if t.get("owner") == name:
+                    group = "theirs"
+                elif t.get("owner") == "我" and t.get("to") == name:
+                    group = "mine"
+                else:
+                    continue
+                said, h = t.get("at") or ep["start"], same.get(i, i)
+                if (prior := picked.get(h)) and prior[0] >= said:
+                    continue
+                picked[h] = (said, group, {**t, "id": i, "mark": None, "conversation": ep["id"], "episode_id": ep["id"], "title": s.get("title"), "start": ep["start"]})
     if not convs:
         raise HTTPException(404, "no conversation with this name")
     theirs = [row for _, group, row in picked.values() if group == "theirs"]

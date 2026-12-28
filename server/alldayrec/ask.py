@@ -28,7 +28,7 @@ ROUNDS = 8          # tool rounds; the next call must answer
 DIGEST_DAYS = 7     # today and the 6 days before it, by their summaries
 TRANSCRIPT_CHARS = 8000
 TOOL_CHARS = 20000  # one tool result sent back, at most
-ID = re.compile(r"c\d{14}(?:-[A-Za-z0-9_]+)?")  # device_pipeline.py record(): c<start to the second>[-<device>]
+ID = re.compile(r"[ce]\d{14}(?:-[A-Za-z0-9_]+)?")  # c<start>[-<device>] (L1) or e<start>[-<n>] (L2 Episode)
 AT = re.compile(f"({ID.pattern}) (\\d\\d:\\d\\d:\\d\\d)")  # [id HH:MM:SS]: a citation of one sentence
 _WINDOW_LINE = re.compile(
     rf"^(?:[> ] |\d{{4}}-\d\d-\d\d )?(?:\d\d-\d\d )?\[({ID.pattern}) (\d\d:\d\d:\d\d)\] [^\n]+?: .+"
@@ -113,8 +113,11 @@ def t_search(q="", after="", before="", who="", tag="", limit=20, sort="time", e
     sort_mode = sort or "time"
     if sort_mode not in ("time", "relevance"):
         raise ValueError("sort 只能是 time 或 relevance")
-    found = db.search(q, tag, who, after, before, max(1, min(int(limit), 40)),
-                      local=True, sort=sort_mode, exact=bool(exact))
+    from alldayrec import episodes
+    found = episodes.search_with_episodes(
+        q, tag, who, after, before, max(1, min(int(limit), 40)),
+        local=True, sort=sort_mode, exact=bool(exact), with_sound_tags=False,
+    )
     out = []
     for b, c in zip(briefs(found), found):
         hits = []
@@ -135,7 +138,10 @@ def briefs(cs: list[dict]) -> list[dict]:
 
 def t_day(date):
     """The day's conversations by their start, and how many: the model miscounts a long list."""
+    from alldayrec import episodes
     cs, folded = db.conversations(date[:10], _next_day(date)), db.folded_todos()
+    if episodes.enabled():
+        cs = episodes.fold_day_conversations(cs)
     return {"date": date[:10], "count": len(cs),
             "conversations": [{**_brief(c),
                                "todos": [t.get("text") for _, t in db.visible_todos(c, folded=folded)],
@@ -143,6 +149,33 @@ def t_day(date):
 
 
 def t_conversation(id, with_transcript=True):
+    if db.episodes_enabled() and (ep := db.episode(id)) and ep.get("status") == "active":
+        s = ep.get("summary") or {}
+        vis_todos = [t for _, t in db.visible_todos(ep, s.get("todos") or [])] if s.get("todos") is not None else s.get("todos")
+        out = {
+            **_brief(ep),
+            "kind": "episode",
+            "member_ids": ep.get("member_ids") or [],
+            "summary": {**{k: s.get(k) for k in ("summary", "people", "tags", "topics", "decisions", "ai_requests")}, "todos": vis_todos},
+            "title": s.get("title"),
+        }
+        if with_transcript:
+            parts: list[str] = []
+            seen: set[str] = set()
+            for mid in ep.get("member_ids") or []:
+                mc = db.conversation(mid)
+                if not mc or mc["id"] in seen:
+                    continue
+                seen.add(mc["id"])
+                ms = db.summary(mc["id"]) or {}
+                rows = [{**r, "text": _clean_text(r["text"])} if r.get("text") else r
+                        for r in db.sentences(mc["start"], mc["end"], inclusive=True, source=mc.get("device"))]
+                t_part = summary.transcript(rows, T().media_view and ms)
+                if t_part:
+                    parts.append(t_part)
+            t = "\n".join(parts)
+            out["transcript"] = t[:TRANSCRIPT_CHARS] + (f"\n…（截断，共 {len(t)} 字）" if len(t) > TRANSCRIPT_CHARS else "")
+        return out
     c = db.conversation(id)
     if not c:
         return {"error": "没有这段对话"}
@@ -159,11 +192,13 @@ def t_conversation(id, with_transcript=True):
 
 
 def t_person(name):
+    from alldayrec import episodes
     cs = [c for c in db.conversations() if name in c["participants"]]
     if not cs:
         return {"error": "没有叫这个名字的说话人"}
     folded = db.folded_todos()
-    todos = [(c, t) for c in cs for _, t in db.visible_todos(c, folded=folded)]
+    todo_sources = episodes.fold_day_conversations(cs, descending=True) if episodes.enabled() else cs
+    todos = [(c, t) for c in todo_sources for _, t in db.visible_todos(c, folded=folded)]
     return {"name": name, "count": len(cs), "first": cs[-1]["start"][:16], "last": cs[0]["start"][:16],
             "recent": [{"id": c["id"], "start": c["start"][:16], "title": (c["summary"] or {}).get("title"),
                         "points": next((p.get("points") for p in (c["summary"] or {}).get("people") or [] if p.get("who") == name), [])}
@@ -174,9 +209,13 @@ def t_person(name):
 
 
 def t_todos(after, before, owner=""):
+    from alldayrec import episodes
     folded = db.folded_todos()
+    cs = db.conversations(after, before)
+    if episodes.enabled():
+        cs = episodes.fold_day_conversations(cs)
     return [{"id": c["id"], "date": c["start"][:16], **{k: t.get(k) for k in ("owner", "to", "text", "due", "due_certainty", "quote")}, "todo_id": i}
-            for c in db.conversations(after, before)
+            for c in cs
             for i, t in db.visible_todos(c, folded=folded) if not owner or t.get("owner") == owner][:80]
 
 
@@ -240,19 +279,35 @@ def t_window(id="", at="", before=8, after=8):
     cid, at_s = (id or "").strip(), (at or "").strip()
     if not cid and not at_s:
         return {"error": "需要提供对话 id 或时间 at"}
+    target_cid = cid
     if cid:
-        conv = db.conversation(cid)
-        if not conv:
-            return {"error": "没有这段对话"}
-        if at_s and _HMS_ONLY.fullmatch(at_s):
-            at_s = _resolve_conv_time(conv, at_s)
-            if not at_s:
-                return {"error": f"时间不在对话 {cid} 范围内（{conv['start'][:19]}–{conv['end'][:19]}）"}
+        ep = db.episode(cid) if db.episodes_enabled() else None
+        if ep and ep.get("status") == "active":
+            if at_s and _HMS_ONLY.fullmatch(at_s):
+                at_s = _resolve_conv_time(ep, at_s)
+                if not at_s:
+                    return {"error": f"时间不在对话 {cid} 范围内（{ep['start'][:19]}–{ep['end'][:19]}）"}
+            members = [db.conversation(mid) for mid in (ep.get("member_ids") or [])]
+            members = [m for m in members if m]
+            if not members:
+                return {"error": "没有这段对话"}
+            picked = next((m for m in members if at_s and m["start"][:19] <= at_s[:19] <= m["end"][:19]), None)
+            if not picked:
+                picked = min(members, key=lambda m: abs((dt.datetime.fromisoformat(m["start"][:19]) - dt.datetime.fromisoformat(at_s[:19])).total_seconds())) if at_s else members[0]
+            target_cid = picked["id"]
+        else:
+            conv = db.conversation(cid)
+            if not conv:
+                return {"error": "没有这段对话"}
+            if at_s and _HMS_ONLY.fullmatch(at_s):
+                at_s = _resolve_conv_time(conv, at_s)
+                if not at_s:
+                    return {"error": f"时间不在对话 {cid} 范围内（{conv['start'][:19]}–{conv['end'][:19]}）"}
     elif _HMS_ONLY.fullmatch(at_s):
         return {"error": "只传时间 at 时需要带日期（YYYY-MM-DDTHH:MM:SS），或同时传对话 id"}
     before_n = max(0, min(int(before), db.CONTEXT_WINDOW_MAX_N))
     after_n = max(0, min(int(after), db.CONTEXT_WINDOW_MAX_N))
-    rows = [r for r in db.context_window(conv_id=cid or None, at=at_s or None, before_n=before_n, after_n=after_n)
+    rows = [r for r in db.context_window(conv_id=target_cid or None, at=at_s or None, before_n=before_n, after_n=after_n)
             if _clean_text(r.get("text") or "")]
     if not rows:
         return {"error": "没有找到对应的原文"}
@@ -299,19 +354,41 @@ SPECS = [
 def system(now: dt.datetime) -> str:
     lo = (now.date() - dt.timedelta(days=DIGEST_DAYS - 1)).isoformat()
     terms = summary.terms_line()  # a name the transcript misheard: searched for as listed too
+    convs = db.conversations(lo, _next_day(now.date().isoformat()))
+    if db.episodes_enabled():
+        from alldayrec import episodes
+        convs = episodes.fold_day_conversations(convs)
     return SYSTEM.format(days=DIGEST_DAYS, today=now.date().isoformat(), weekday="一二三四五六日"[now.weekday()], lo=lo,
                          transcript_chars=TRANSCRIPT_CHARS,
                          lang=summary.lang_line(), terms=terms and terms + "搜原文时也用同音、近音的写法再搜一次。\n") + \
-        digest(db.conversations(lo, _next_day(now.date().isoformat())))
+        digest(convs)
 
 
 def sources(answer: str) -> list[dict]:
-    """The conversations the answer cites, in order, those that exist (a device suffix the model added or broke is dropped);
-    a citation of one sentence ([id HH:MM:SS], kept by checked) once more with `at`, that sentence's start, and `ref`, the
-    citation as written."""
+    """The conversations (or active L2 episodes) the answer cites, in order, those that exist (a device suffix the
+    model added or broke is dropped); a citation of one sentence ([id HH:MM:SS], kept by checked) once more with `at`,
+    that sentence's start, and `ref`, the citation as written."""
     out = {}
+    ep_on = db.episodes_enabled()
     for m in re.finditer(f"{AT.pattern}|({ID.pattern})", answer):
         x, hms = (m[1], m[2]) if m[1] else (m[3], None)
+        ep = (db.episode(x) or db.episode(x.split("-")[0])) if ep_on else None
+        if ep and ep.get("status") == "active":
+            if (ep["id"], hms) not in out:
+                at = None
+                if hms:
+                    for mid in ep.get("member_ids") or []:
+                        mc = db.conversation(mid)
+                        if not mc:
+                            continue
+                        at = next((r["start"] for r in db.sentences(mc["start"], mc["end"], inclusive=True, source=mc.get("device"))
+                                   if r["start"][11:19] == hms), None)
+                        if at:
+                            break
+                out[ep["id"], hms] = {"id": ep["id"], "kind": "episode", "start": ep["start"],
+                                      "title": (ep.get("summary") or {}).get("title"),
+                                      **({"at": at, "ref": m[0]} if at else {})}
+            continue
         c = db.conversation(x) or db.conversation(x.split("-")[0])
         if c and (c["id"], hms) not in out:
             at = next((r["start"] for r in db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device"))

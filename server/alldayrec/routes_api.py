@@ -18,6 +18,7 @@ from alldayrec import asr
 from alldayrec import audio
 from alldayrec import colocate
 from alldayrec import db
+from alldayrec import episodes
 from alldayrec import live
 from alldayrec import local_asr
 from alldayrec import local_terms
@@ -30,6 +31,7 @@ from alldayrec import split
 from alldayrec import summary
 from alldayrec import tenant
 from alldayrec import threads
+from alldayrec import ws
 from alldayrec.core import conversation_rows, find_conversation, queue_summary, tag_counts
 from alldayrec.monitor import status
 from alldayrec.summaries import write_recap
@@ -104,10 +106,19 @@ async def sentences(date: str | None = None):
 @router.get("/api/conversations")
 async def conversations(date: str | None = None):
     day = dt.date.fromisoformat(date) if date else dt.date.today()
-    closed = db.conversations(day.isoformat(), (day + dt.timedelta(days=1)).isoformat())
-    return await anyio.to_thread.run_sync(sound_events.with_tags, closed + [
-        {**st.conversation, "state": "open"} for st in T().devices.values() if st.conversation and st.conversation["start"][:10] == day.isoformat()],
-        limiter=threads.DB)
+    open_convs = [
+        {**st.conversation, "state": "open"}
+        for st in T().devices.values()
+        if st.conversation and st.conversation["start"][:10] == day.isoformat()
+    ]
+
+    def _load():
+        closed = db.conversations(day.isoformat(), (day + dt.timedelta(days=1)).isoformat())
+        if episodes.enabled():
+            closed = episodes.fold_day_conversations(closed)
+        return sound_events.with_tags(closed + open_convs)
+
+    return await anyio.to_thread.run_sync(_load, limiter=threads.DB)
 
 
 @router.get("/api/days")
@@ -146,11 +157,18 @@ async def search(response: Response, q: str = "", tag: str = "", who: str = "", 
             lambda: sound_events.search(sound, q, tag, who, after, before, limit, True, sort=sort, exact=bool(exact)),
             limiter=threads.DB,
         )
+        if episodes.enabled():
+            cs = await anyio.to_thread.run_sync(
+                lambda: episodes.fold_day_conversations(cs, descending=True),
+                limiter=threads.DB,
+            )
         if to:
             response.headers["X-Searched-To"] = to
         return cs
     return await anyio.to_thread.run_sync(
-        lambda: sound_events.with_tags(db.search(q, tag, who, after, before, limit, local=True, sort=sort, exact=bool(exact))),
+        lambda: episodes.search_with_episodes(
+            q, tag, who, after, before, limit, local=True, sort=sort, exact=bool(exact), with_sound_tags=True
+        ),
         limiter=threads.DB,
     )
 
@@ -494,10 +512,18 @@ async def recap_get(date: str = ""):
         r = {"date": date, "conversations": len(index), "headline": "", "highlights": [], "todos": [], "people": []}
     else:
         closed, shut, folded, al, auto, todos = db.closed_todos(), db.shut_todos(), db.folded_todos(), db.aliases(), db.auto_marks(), []
+        member_map = db.active_episode_member_map()
         for x in r.get("todos") or []:
-            c, s = db.conversation(x["conv"]), db.summary(x["conv"]) or {}
+            xc = x["conv"]
+            if xc in member_map:
+                continue  # member L1 todo superseded by its active L2 episode
+            ep = db.episode(xc) if episodes.enabled() else None
+            if ep and ep.get("status") == "active":
+                c, s = ep, ep.get("summary") or {}
+            else:
+                c, s = db.conversation(xc), db.summary(xc) or {}
             ts = s.get("todos") or []
-            pairs = list(zip(db.todo_ids(x["conv"], ts), ts))
+            pairs = list(zip(db.todo_ids(xc, ts), ts))
             # A pinned ID survives rewording, time changes and renames. Legacy unpinned IDs still need a text match.
             matches = [(i, t) for i, t in pairs if x.get("id") == i == t.get("id")]
             if not matches:
@@ -507,6 +533,8 @@ async def recap_get(date: str = ""):
                 if matches[0][1].get("owner") != "我":  # a resolved action owned by someone else is not an orphan of mine
                     continue
                 v = {**x, **db.todo_view(c, s, *matches[0], closed, al, auto)}
+                if c.get("kind") == "episode":
+                    v["episode_id"] = c["id"]
             else:
                 v = {**x, "id": None} if x.get("id") else x
             if v.get("id") not in shut and v.get("id") not in folded:
@@ -674,6 +702,30 @@ async def term_set(body: dict):
             c.execute("INSERT OR REPLACE INTO terms VALUES (?, ?)", (term, dt.datetime.now().isoformat(timespec="seconds")))
     T().hotwords["at"] = 0.0
     return await terms()
+
+
+@router.get("/api/episode/{ep_id}")
+async def episode_get(ep_id: str):
+    """One L2 episode with its unified summary, deduplicated todos, cut markers, member list and stitched transcript."""
+    if not episodes.enabled():
+        raise HTTPException(404, "no such episode")
+    detail = await anyio.to_thread.run_sync(episodes.episode_detail, ep_id, limiter=threads.DB)
+    if not detail:
+        raise HTTPException(404, "no such episode")
+    return detail
+
+
+@router.post("/api/episode/{ep_id}/unmerge")
+async def episode_unmerge(ep_id: str):
+    """Idempotent, lossless rollback of an L2 episode back to its original independent L1 conversations."""
+    if not episodes.enabled():
+        raise HTTPException(404, "no such episode")
+    res = await anyio.to_thread.run_sync(episodes.unmerge_episode, ep_id, limiter=threads.DB)
+    if not res:
+        raise HTTPException(404, "no such episode")
+    if not res.get("already_unmerged"):
+        await ws.broadcast({"type": "episode_unmerged", "id": ep_id, "member_ids": res["member_ids"]})
+    return res
 
 
 @router.get("/api/conversation/{conv_id}")

@@ -11,6 +11,7 @@ import datetime as dt
 
 from alldayrec import ask
 from alldayrec import db
+from alldayrec import episodes
 from alldayrec import summary
 from alldayrec.speakers import ANON
 
@@ -41,6 +42,8 @@ def day_data(day: str) -> tuple[list[dict], dict[str, tuple[dict, dict]]]:
     except ValueError:
         return [], {}
     convs = db.conversations(day, hi)
+    if episodes.enabled():
+        convs = episodes.fold_day_conversations(convs)
     by_id = {c["id"]: (c, c.get("summary") or {}) for c in convs}
     out = []
     for c in convs:
@@ -78,7 +81,10 @@ def highlight_at(text: str, s: dict, conv: dict) -> str:
 
 async def make(day: str) -> dict | None:
     """The recap of a day (YYYY-MM-DD); None when no conversation of it has a summary. Raises on HTTP and JSON errors."""
-    convs = [c for c in db.conversations(day, _next(day)) if (c["summary"] or {}).get("status") == "done" and c["summary"].get("title")]
+    raw_convs = db.conversations(day, _next(day))
+    if episodes.enabled():
+        raw_convs = episodes.fold_day_conversations(raw_convs)
+    convs = [c for c in raw_convs if (c["summary"] or {}).get("status") == "done" and c["summary"].get("title")]
     if not convs:
         return None
     closed, folded = db.shut_todos(), db.folded_todos()

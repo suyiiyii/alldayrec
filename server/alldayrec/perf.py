@@ -62,7 +62,7 @@ CLIENT_MAX_BATCH = 100
 CLIENT_MAX_DATA_BYTES = 2048
 CLIENT_MAX_STAT_KEYS = 2048
 CLIENT_PAGE_ROUTES = frozenset((
-    "/", "/conversations", "/live", "/me", "/todos", "/c/:id", "/calendar", "/progress",
+    "/", "/conversations", "/live", "/me", "/todos", "/c/:id", "/episode/:id", "/calendar", "/progress",
     "/speakers", "/p/:name", "/device/:name", "/import", "/record", "/connect", "/terms",
 ))
 # Strict exact allowlist of known API route templates (mirrors test_routes_snapshot.py; unknown subpaths -> /api/other)
@@ -73,7 +73,8 @@ CLIENT_API_ROUTES = frozenset((
     "/api/conversation/:id", "/api/conversation/:id/audio", "/api/conversation/:id/feedback",
     "/api/conversation/:id/live", "/api/conversation/:id/rename", "/api/conversation/:id/speakers",
     "/api/conversation/:id/summarize", "/api/conversations", "/api/coverage", "/api/days",
-    "/api/device-gain", "/api/device-log", "/api/device-status", "/api/events", "/api/feedback",
+    "/api/device-gain", "/api/device-log", "/api/device-status", "/api/episode/:id",
+    "/api/episode/:id/unmerge", "/api/events", "/api/feedback",
     "/api/firmware", "/api/firmware/latest", "/api/firmware/:model/:version",
     "/api/health", "/api/hold/release", "/api/lang", "/api/late-backfill", "/api/late-requeue",
     "/api/listen", "/api/live", "/api/live/:device",
@@ -93,10 +94,13 @@ CLIENT_API_ROUTES = frozenset((
 ))
 _ROUTE_RULES = (
     (re.compile(r"^/c/[^/]+$"), "/c/:id"),
+    (re.compile(r"^/episode/[^/]+$"), "/episode/:id"),
     (re.compile(r"^/p/[^/]+$"), "/p/:name"),
     (re.compile(r"^/device/[^/]+$"), "/device/:name"),
     (re.compile(r"^/api/conversation/[^/]+$"), "/api/conversation/:id"),
     (re.compile(r"^/api/conversation/[^/]+/(audio|feedback|live|rename|speakers|summarize)$"), r"/api/conversation/:id/\1"),
+    (re.compile(r"^/api/episode/[^/]+$"), "/api/episode/:id"),
+    (re.compile(r"^/api/episode/[^/]+/unmerge$"), "/api/episode/:id/unmerge"),
     (re.compile(r"^/api/person/[^/]+$"), "/api/person/:name"),
     (re.compile(r"^/api/person/[^/]+/(profile|speech)$"), r"/api/person/:name/\1"),
     (re.compile(r"^/api/speakers/(?!detach$|evidence$|name$|undo$)[^/]+$"), "/api/speakers/:gid"),
@@ -118,8 +122,8 @@ _SCRUB_RULES = (
     (re.compile(r"\?[^\s)\"']*?(:\d+:\d+)(?=[\s)\"']|$)"), r"\1"),
     (re.compile(r"\?[^\s)\"']*"), ""),
     (re.compile(r"#[^\s)\"']*"), ""),
-    (re.compile(r"/(p|c|device)/[^/\s?#,\"')]+"), r"/\1/:redacted"),
-    (re.compile(r"/api/(person|conversation|voice-clip|speakers|sentences|todos|live|ask/live|mcp-links|aliases|names|voiceprint|device-gain|device-log|audio|listen|stars|recap|tags|terms)/[^\s?#,\"')]+"), r"/api/\1/:redacted"),
+    (re.compile(r"/(p|c|episode|device)/[^/\s?#,\"')]+"), r"/\1/:redacted"),
+    (re.compile(r"/api/(person|conversation|episode|voice-clip|speakers|sentences|todos|live|ask/live|mcp-links|aliases|names|voiceprint|device-gain|device-log|audio|listen|stars|recap|tags|terms)/[^\s?#,\"')]+"), r"/api/\1/:redacted"),
     (re.compile(r"/mcp/k/[^\s?#,\"')]+"), "/mcp/k/:secret"),
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer <redacted>"),
     (re.compile(r"(?i)[\"']?\b(token|secret|password|passwd|api[_-]?key|cookie|auth|authorization|session|k)\b[\"']?\s*[:=]\s*(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;\"'&)}\]]+)"), r"\1=<redacted>"),
