@@ -49,7 +49,7 @@ def pick(ifaces: list[tuple[str, str]], bind: str) -> list[dict]:
     when the server listens on one address (127.0.0.1: none)."""
     seen = []
     for name, ip in ifaces:
-        if name.startswith(VIRTUAL) or (bind not in ("0.0.0.0", "::", "") and ip != bind):
+        if name in ("lo", "lo0") or name.startswith(VIRTUAL) or (bind not in ("0.0.0.0", "::", "") and ip != bind):
             continue
         if (k := tag(ip)) and ip not in [x["ip"] for x in seen]:
             seen.append({"ip": ip, "kind": k})
