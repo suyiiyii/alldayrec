@@ -36,12 +36,17 @@ Future<DfuConfirmAction> showDfuConfirmDialog(
 }) async {
   final cs = Theme.of(context).colorScheme, l = AppLocalizations.of(context);
   final same = firmware['model'] == model;
-  final charging = charge == 'charging' || charge == 'full';
+  final effCharge = effectiveCharge(charge, battery: battery, mv: mv);
+  final chargeAnomaly = effCharge == 'usb_idle';
+  final charging = effCharge == 'charging' || effCharge == 'full' || chargeAnomaly;
   final tooLow = isDfuBatteryTooLow(battery: battery, mv: mv, charge: charge);
   final lowWarn = !charging && battery != null && battery < 30;
+  final reading = [if (battery != null) '$battery%', ?voltageText(mv)].join(' · ');
   final String batteryLine = tooLow
       ? lowBatteryDfuText(l, battery: battery, mv: mv, min: dfuMinBatteryPct, minMv: dfuMinBatteryMv)
-      : (battery == null ? l.keepBattery : l.keepBatteryNow(battery));
+      : chargeAnomaly
+          ? (reading.isEmpty ? l.dfuUsbIdleWarn : l.dfuUsbIdleWarnNow(reading))
+          : (battery == null ? l.keepBattery : l.keepBatteryNow(battery));
   Widget line(IconData icon, String text, [Color? color]) => Padding(
         padding: const EdgeInsets.only(top: 8),
         child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -60,9 +65,9 @@ Future<DfuConfirmAction> showDfuConfirmDialog(
           line(same ? Icons.check_circle_rounded : Icons.block_rounded,
               same ? l.modelMatches(model) : l.modelMismatch(model, '${firmware['model']}'),
               same ? Colors.green.shade600 : cs.error),
-          line(Icons.usb_off_rounded, l.unplugUsbFirst),
-          line(tooLow ? Icons.battery_alert_rounded : Icons.battery_charging_full_rounded, batteryLine,
-              tooLow || lowWarn ? cs.error : null),
+          if (!chargeAnomaly) line(Icons.usb_off_rounded, l.unplugUsbFirst),
+          line(tooLow || chargeAnomaly ? Icons.battery_alert_rounded : Icons.battery_charging_full_rounded, batteryLine,
+              tooLow || chargeAnomaly || lowWarn ? cs.error : null),
           line(Icons.phonelink_ring_rounded, l.updateTakesMinutes),
           line(Icons.info_outline_rounded, l.updateFailedHelp),
         ]),
@@ -106,7 +111,7 @@ Future<DfuConfirmAction> showDfuConfirmDialog(
 
 /// Whether a recorder's battery is below the safe OTA floor (<20% or <3.65 V) while not on external power.
 bool isDfuBatteryTooLow({int? battery, int? mv, String? charge}) {
-  if (charge == 'charging' || charge == 'full') return false;
+  if (charge == 'charging' || charge == 'full' || charge == 'usb_idle') return false;
   if (battery != null && battery < dfuMinBatteryPct) return true;
   if (mv != null && mv > 0 && mv < dfuMinBatteryMv) return true;
   return false;

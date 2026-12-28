@@ -159,7 +159,7 @@ async def balance_loop():
 
 VM_INGEST_URL = os.environ.get("VM_INGEST_URL", "")  # .../api/v1/import/prometheus: metrics_loop pushes there; empty: nothing
 STARTED = dt.datetime.now().isoformat()  # lr_calls_total counts from here: a restart resets it, as a counter may
-CHARGE = {"battery": 0, "charging": 1, "full": 2}  # a recorder's hw charge (firmware lr_power.h)
+CHARGE = {"battery": 0, "charging": 1, "full": 2, "usb_idle": 3}  # a recorder's hw charge (firmware lr_power.h)
 
 
 def prom_line(name: str, labels: dict, v) -> str:

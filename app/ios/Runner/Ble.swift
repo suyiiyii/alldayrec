@@ -47,10 +47,13 @@ enum Ble {
   static func u32(_ b: [UInt8], _ at: Int) -> Int64 { Int64(Store.le(b, at, 4)) }
 
   /// What the recorder runs on, from its status read (firmware lr_power.h, byte 47): "battery", "charging" (a board that
-  /// cannot read its charger says so whenever it is on USB), "full"; nil: an older firmware.
-  static func charge(_ status: [UInt8]) -> String? {
-    status.count > 47 && status[47] < 3 ? ["battery", "charging", "full"][Int(status[47])] : nil
-  }
+  /// cannot read its charger says so whenever it is on USB), "full", "usb_idle" (on USB, charger idle / not charging);
+  /// nil: an older firmware or unknown state.
+  static func charge(_ status: [UInt8]) -> String? { Store.charge(status) }
+
+  /// Filtered / raw battery voltage from TIME bytes 55-56 / 57-58 (uint16 LE, mV); nil on older 55-byte firmware or 0.
+  static func batteryMv(_ status: [UInt8]) -> Int? { Store.batteryMv(status) }
+  static func rawBatteryMv(_ status: [UInt8]) -> Int? { Store.rawBatteryMv(status) }
   static let chargeEvery: TimeInterval = 5  // that byte read this often while no READ runs: a plug or unplug shows within seconds
 
   /// The card as the board sees it (byte 48 bits 1-3, firmware lr_store.h): "ok" (it records to it, or it is full or
@@ -731,7 +734,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                             "rssi": dbm ?? NSNull(),
                             "charge": Ble.charge(t) ?? NSNull(), "card": Ble.card(t) ?? NSNull(),
                             // the card's size as it answered, file system or not: formatCard's code
-                            "card_kb": t.count > 52 ? Ble.u32(t, 49) : NSNull(), "mic_gain_db": Store.micGainDb(t) ?? NSNull()]
+                            "card_kb": t.count > 52 ? Ble.u32(t, 49) : NSNull(), "mic_gain_db": Store.micGainDb(t) ?? NSNull(),
+                            "mv": Ble.batteryMv(t) ?? NSNull(), "raw_mv": Ble.rawBatteryMv(t) ?? NSNull()]
     if t.count >= 47 {
       let left = Int64(Int32(truncatingIfNeeded: Store.le(t, 43, 4)))
       pausedUntil = left > 0 ? Recorder.now() + left * 1000 : 0

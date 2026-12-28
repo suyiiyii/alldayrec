@@ -19,10 +19,10 @@ enum Dfu {
   static let minBatteryPct = 20
   static let minBatteryMv = 3650
 
-  /// Refuses OTA on battery below 20% or 3.65 V (3650 mV) to prevent mid-flash brownout; external power
-  /// (`"charging"` / `"full"`) bypasses the floor.
+  /// Refuses OTA on battery below 20% or 3.65 V (3650 mV) to prevent mid-flash brownout; external USB power
+  /// (`"charging"` / `"full"` / `"usb_idle"`) bypasses the floor (for `"usb_idle"`, the app warns not to disturb the cable).
   static func lowBatteryRefusal(battery: Int?, mv: Int?, charge: String?) -> [String: Any]? {
-    if charge == "charging" || charge == "full" { return nil }
+    if charge == "charging" || charge == "full" || charge == "usb_idle" { return nil }
     let pctLow = battery.map { $0 < minBatteryPct } ?? false
     let mvLow = mv.map { $0 > 0 && $0 < minBatteryMv } ?? false
     guard pctLow || mvLow else { return nil }

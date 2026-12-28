@@ -402,6 +402,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String get forceLowBatteryConfirm => 'Update anyway';
 
   @override
+  String get dfuUsbIdleWarn =>
+      'Plugged in · charging issue: power is connected, but the battery is critically low or undetected; do not touch the charging cable during the update';
+
+  @override
+  String dfuUsbIdleWarnNow(Object reading) {
+    return 'Plugged in · charging issue (now $reading): power is connected, but the battery is critically low or undetected; do not touch the charging cable during the update';
+  }
+
+  @override
   String seconds(Object seconds) {
     return '$seconds s';
   }
@@ -778,6 +787,9 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get charged => 'Charged';
+
+  @override
+  String get chargeAnomaly => 'Plugged in · charging issue';
 
   @override
   String caseBattery(Object percent) {

@@ -162,6 +162,16 @@ def test_metrics(monkeypatch):
     assert got['lr_call_latency_seconds{instance="main",kind="final",engine="stepfun",quantile="0.5"}'] == 4
     assert (got['lr_stepfun_balance_cny{instance="main"}'], got['lr_stepfun_days_left{instance="main"}']) == (24.1, 7.5)
 
+    # All four firmware lr_power.h charge states export as numeric device_charge (including usb_idle=3); unknown omitted.
+    assert monitor.CHARGE == {"battery": 0, "charging": 1, "full": 2, "usb_idle": 3}
+    for idx, (charge, want_num) in enumerate((("battery", 0.0), ("charging", 1.0), ("full", 2.0), ("usb_idle", 3.0), ("unknown", None))):
+        db.add_device_status("LR-P3-116C", (now - dt.timedelta(seconds=20 - idx)).isoformat(timespec="milliseconds"),
+                             {"battery": 0 if charge == "usb_idle" else 80, "charge": charge, "mv": 1400})
+        m_lines = monitor.metrics().splitlines()
+        assert all(LINE.fullmatch(x) for x in m_lines)
+        m_got = {x.rsplit(" ", 1)[0]: float(x.rsplit(" ", 1)[1]) for x in m_lines}
+        assert m_got.get('lr_device_charge{instance="main",device="LR-P3-116C"}') == want_num, (charge, m_got)
+
     sent = []
     async def http(url, data, headers):
         sent.append((url, data, headers))

@@ -111,4 +111,40 @@ void main() {
     expect(find.byIcon(Icons.mic_rounded), findsOneWidget);
     expect(tester.widget<ActionChip>(find.byType(ActionChip)).tooltip, startsWith('Recording'));
   });
+
+  testWidgets('usb_idle and legacy 0%+full show alert glyph and anomaly tooltip, never Charged', (tester) async {
+    final cs = ThemeData().colorScheme;
+    final base = cannedStatus('recording');
+    final hw = Map<String, Object?>.from(base['hw'] as Map);
+
+    // New firmware usb_idle at 0% -> red battery_alert icon + anomaly tooltip
+    await pump(tester, {...base, 'hw': {...hw, 'battery': 0, 'charge': 'usb_idle', 'mv': 1400}}, locale: const Locale('zh'));
+    expect(find.byIcon(Icons.battery_alert_rounded), findsOneWidget);
+    expect(colorOf(tester, Icons.battery_alert_rounded), cs.error);
+    expect(find.text('0%'), findsOneWidget);
+    expect(tester.widget<ActionChip>(find.byType(ActionChip)).tooltip, '正在录音 · 电量 0% · 已插电 · 充电异常');
+
+    // Legacy firmware 0% + full -> downgraded to anomaly (never full/charged)
+    await pump(tester, {...base, 'hw': {...hw, 'battery': 0, 'charge': 'full'}}, locale: const Locale('en'));
+    expect(find.byIcon(Icons.battery_alert_rounded), findsOneWidget);
+    expect(colorOf(tester, Icons.battery_alert_rounded), cs.error);
+    expect(tester.widget<ActionChip>(find.byType(ActionChip)).tooltip, 'Recording · Battery 0% · Plugged in · charging issue');
+
+    // Legacy firmware 60% + full -> amber alert icon (>20% battery but <80% full contradiction)
+    await pump(tester, {...base, 'hw': {...hw, 'battery': 60, 'charge': 'full'}}, locale: const Locale('en'));
+    expect(find.byIcon(Icons.battery_alert_rounded), findsOneWidget);
+    expect(colorOf(tester, Icons.battery_alert_rounded), Colors.amber.shade700);
+    expect(tester.widget<ActionChip>(find.byType(ActionChip)).tooltip, 'Recording · Battery 60% · Plugged in · charging issue');
+
+    // Legacy firmware 90% + full + mv < 3950 -> amber alert icon
+    await pump(tester, {...base, 'hw': {...hw, 'battery': 90, 'charge': 'full', 'mv': 3949}}, locale: const Locale('en'));
+    expect(find.byIcon(Icons.battery_alert_rounded), findsOneWidget);
+    expect(colorOf(tester, Icons.battery_alert_rounded), Colors.amber.shade700);
+
+    // Genuine full (>=80% and >=3950 mV) stays normal full icon
+    await pump(tester, {...base, 'hw': {...hw, 'battery': 100, 'charge': 'full', 'mv': 4180}}, locale: const Locale('en'));
+    expect(find.byIcon(Icons.battery_full_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.battery_alert_rounded), findsNothing);
+    expect(tester.widget<ActionChip>(find.byType(ActionChip)).tooltip, 'Recording · Battery 100%');
+  });
 }

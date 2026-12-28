@@ -53,6 +53,7 @@
     <string name="on_battery">用电池</string>
     <string name="charging">充电中</string>
     <string name="charged">已充满</string>
+    <string name="charge_anomaly">已插电 · 充电异常</string>
     <string name="card_full">存储卡已满</string>
     <string name="card_busy">存储卡暂不可用，请在电脑上推出后拔掉 USB</string>
     <string name="card_none">没插存储卡</string>

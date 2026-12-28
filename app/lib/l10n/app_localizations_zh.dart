@@ -391,6 +391,14 @@ class AppLocalizationsZh extends AppLocalizations {
   String get forceLowBatteryConfirm => '仍要升级';
 
   @override
+  String get dfuUsbIdleWarn => '已插电 · 充电异常：虽已插电但电池电量极低或未检出，升级期间切勿碰触充电线以免断电';
+
+  @override
+  String dfuUsbIdleWarnNow(Object reading) {
+    return '已插电 · 充电异常（当前 $reading）：虽已插电但电池电量极低或未检出，升级期间切勿碰触充电线以免断电';
+  }
+
+  @override
   String seconds(Object seconds) {
     return '$seconds 秒';
   }
@@ -759,6 +767,9 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get charged => '已充满';
+
+  @override
+  String get chargeAnomaly => '已插电 · 充电异常';
 
   @override
   String caseBattery(Object percent) {
