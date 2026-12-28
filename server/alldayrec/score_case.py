@@ -75,7 +75,7 @@ def score(gt, hyp):
     labels = sorted({l for l in by_gt if l is not None}, key=str)
     truths = sorted({g["speaker"] for g in gt})
     # one-to-one labels -> truths maximizing agreement (Hungarian); every truth can be matched, however many
-    from scipy.optimize import linear_sum_assignment
+    from alldayrec.cluster import linear_sum_assignment
     M = [[sum(1 for g, x in zip(gt, by_gt) if x == l and g["speaker"] == t) for t in truths] for l in labels]
     mapping = {}
     if labels:

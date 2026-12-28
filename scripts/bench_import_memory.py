@@ -85,7 +85,21 @@ def main():
         serve(args.serve, args.port)
         return
     import numpy as np
-    import scipy.signal as ss
+
+    def _iirpeak_filter(x, freq, q, fs):
+        w0 = freq / (fs / 2.0)
+        beta = np.tan((w0 / q) * np.pi / 2.0)
+        gain = 1.0 / (1.0 + beta)
+        b0, b2 = 1.0 - gain, -(1.0 - gain)
+        a1, a2 = -2.0 * gain * np.cos(w0 * np.pi), 2.0 * gain - 1.0
+        y = np.empty(len(x), dtype=np.float64)
+        z0 = z1 = 0.0
+        for i, xi in enumerate(x.tolist()):
+            yi = b0 * xi + z0
+            z0 = -a1 * yi + z1
+            z1 = b2 * xi - a2 * yi
+            y[i] = yi
+        return y
 
     def speech(seconds, seed=0):
         rng, out, n_all = np.random.default_rng(seed), [], 0
@@ -94,7 +108,7 @@ def main():
             n = int(rng.uniform(0.15, 0.3) * 16000)
             y = (np.diff(np.floor(np.cumsum(rng.uniform(110, 180) * np.linspace(1.1, 0.9, n) / 16000)), prepend=0) > 0).astype(float)
             for f in vowels[rng.integers(len(vowels))]:
-                y = ss.lfilter(*ss.iirpeak(f, f / 80, 16000), y)
+                y = _iirpeak_filter(y, f, f / 80, 16000)
             gap = np.zeros(int((0.5 if rng.random() < 0.15 else rng.uniform(0.03, 0.12)) * 16000))
             out += [y * np.hanning(n), gap]
             n_all += n + len(gap)

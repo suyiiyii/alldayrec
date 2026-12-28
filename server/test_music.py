@@ -5,7 +5,6 @@ import sqlite3
 
 import numpy as np
 import pytest
-from scipy.signal import lfilter
 
 from alldayrec import db, infer, music, squeeze
 from alldayrec.transcript import final_rows, label_sentences
@@ -258,6 +257,33 @@ def test_music_column(tmp_path):
     assert "music" not in db.drafts("2026-10-24")[0]
 
 
+def _lfilter(b, a, x: np.ndarray) -> np.ndarray:
+    """Direct Form II transposed 1st/2nd-order IIR filter matching scipy.signal.lfilter."""
+    a0 = float(a[0])
+    bs = [float(v) / a0 for v in b]
+    as_ = [float(v) / a0 for v in a]
+    n = max(len(as_), len(bs))
+    bs += [0.0] * (n - len(bs))
+    as_ += [0.0] * (n - len(as_))
+    y = np.empty(len(x), dtype=np.float64)
+    if n == 2:
+        b0, b1, a1 = bs[0], bs[1], as_[1]
+        z0 = 0.0
+        for i, xi in enumerate(x.tolist()):
+            yi = b0 * xi + z0
+            z0 = b1 * xi - a1 * yi
+            y[i] = yi
+    else:
+        b0, b1, b2, a1, a2 = bs[0], bs[1], bs[2], as_[1], as_[2]
+        z0 = z1 = 0.0
+        for i, xi in enumerate(x.tolist()):
+            yi = b0 * xi + z0
+            z0 = b1 * xi - a1 * yi + z1
+            z1 = b2 * xi - a2 * yi
+            y[i] = yi
+    return y
+
+
 def voice(sec: float, rng) -> np.ndarray:
     """Vowel-like syllables: a pulse train at 110-180 Hz through three formants, with pauses."""
     out, V = [], [(730, 1090, 2440), (270, 2290, 3010), (300, 870, 2240), (530, 1840, 2480)]
@@ -265,10 +291,10 @@ def voice(sec: float, rng) -> np.ndarray:
         for _ in range(rng.integers(3, 8)):
             n = int(rng.uniform(0.12, 0.28) * SR)
             f0 = rng.uniform(110, 180) * (1 + 0.15 * np.sin(np.linspace(0, np.pi, n)))
-            y = lfilter([1], [1, -0.97], (np.diff(np.floor(np.cumsum(f0 / SR)), prepend=0) > 0) + 0.02 * rng.standard_normal(n))
+            y = _lfilter([1], [1, -0.97], (np.diff(np.floor(np.cumsum(f0 / SR)), prepend=0) > 0) + 0.02 * rng.standard_normal(n))
             for f, bw in zip(V[rng.integers(len(V))], (80, 100, 120)):
                 r = np.exp(-np.pi * bw / SR)
-                y = lfilter([1 - r], [1, -2 * r * np.cos(2 * np.pi * f / SR), r * r], y)
+                y = _lfilter([1 - r], [1, -2 * r * np.cos(2 * np.pi * f / SR), r * r], y)
             out.append(y * np.hanning(n) ** 0.5)
         out.append(np.zeros(int(rng.uniform(0.15, 0.5) * SR)))
     return np.concatenate(out)[:int(sec * SR)]
