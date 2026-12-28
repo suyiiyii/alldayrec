@@ -13,6 +13,8 @@ import os
 
 import numpy as np
 
+from alldayrec.cluster import agglomerative_clustering, linear_sum_assignment
+
 TH = float(os.environ.get("DIAR_TH", "0.5"))  # cosine distance; lower splits one person into several ids (mergeable later), higher merges people (not undoable): 0.6 merged two colleagues in the 05-26 meeting
 OWNER_MIN = 0.7   # ReDimNet2 cluster vs owner bank: my clusters 0.79-0.99, others <= 0.63 (incl. unseen channels)
 MIN_DUR = 1.0     # shorter sentences are not clustered: they join the nearest labelled centroid (11-09 replay: 0.5
@@ -89,8 +91,6 @@ class Diarist:
 
     def add(self, e: np.ndarray, dur: float) -> tuple[str, float]:
         """Label one sentence (its unit voiceprint and seconds); returns (label, owner score of its cluster)."""
-        from scipy.optimize import linear_sum_assignment
-        from sklearn.cluster import AgglomerativeClustering
         self.E.append(e); self.dur.append(dur); self.ids.append(None)
         i = len(self.E) - 1
         lo = max(0, i + 1 - KEEP)
@@ -98,8 +98,8 @@ class Diarist:
         E = np.array(self.E)
         if i not in big:
             return self._nearest(i, big)
-        lab = AgglomerativeClustering(n_clusters=None, distance_threshold=self.th, metric="cosine",
-                                      linkage="average").fit_predict(E[big]) if len(big) > 1 else np.zeros(1, int)
+        lab = agglomerative_clustering(E[big], n_clusters=None, distance_threshold=self.th, metric="cosine",
+                                       linkage="average") if len(big) > 1 else np.zeros(1, int)
         mean = {c: _unit(E[big][lab == c].mean(0)) for c in set(lab)}
         owner = {c: max((float(m @ o) for o in self.bank), default=0.0) for c, m in mean.items()}  # no bank: never 我
         near = {c: _closest(m, self.people) for c, m in mean.items()}
@@ -190,7 +190,6 @@ def relabel(E: list, dur: list[float], bank: dict[str, np.ndarray], groups: list
     voiceprint, so a turn's short sentences follow its long ones. Same rules as add(): 我 when a cluster of MIN_ME
     sentences is OWNER_MIN close to the bank, a name PEOPLE_MIN close to a named voice (the closer wins), else S<n> in order of first
     appearance; a sentence in no cluster joins the nearest labelled centroid at JOIN, else S?."""
-    from sklearn.cluster import AgglomerativeClustering
     bank_v = [_unit(v) for v in bank.values()]
     people = {k: _rows(v) for k, v in (people or {}).items()}
     keys = groups if groups is not None else list(range(len(E)))
@@ -211,8 +210,8 @@ def relabel(E: list, dur: list[float], bank: dict[str, np.ndarray], groups: list
     out: list[str | None] = [None] * len(E)
     if ks:
         V = np.array([_unit(np.mean([E[i] for i in long(units[k])], 0)) for k in ks])
-        lab = AgglomerativeClustering(n_clusters=None, distance_threshold=th, metric="cosine",
-                                      linkage="average").fit_predict(V) if len(ks) > 1 else np.zeros(1, int)
+        lab = agglomerative_clustering(V, n_clusters=None, distance_threshold=th, metric="cosine",
+                                       linkage="average") if len(ks) > 1 else np.zeros(1, int)
         names, n_s = {}, 0
         for c in sorted(set(lab), key=lambda c: min(min(units[k]) for k, l in zip(ks, lab) if l == c)):
             members = [i for k, l in zip(ks, lab) if l == c for i in units[k]]

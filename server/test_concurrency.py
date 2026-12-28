@@ -54,9 +54,32 @@ def test_uses():
 
 
 def test_one_blas_thread():
-    """numpy's and scipy's OpenBLAS pools in the server process: 1 thread each unless the env says otherwise (server.py)."""
+    """numpy's OpenBLAS pool in the server process: 1 thread unless the env says otherwise (server.py)."""
     env = {k: v for k, v in os.environ.items() if k != "OPENBLAS_NUM_THREADS"}
-    out = subprocess.run([sys.executable, "-c", "from alldayrec import server; import scipy.linalg, threadpoolctl, json; print(json.dumps("
-                          "[i['num_threads'] for i in threadpoolctl.threadpool_info() if i['internal_api'] == 'openblas']))"],
-                         cwd=HERE, env=env, capture_output=True, text=True, check=True).stdout
+    code = (
+        "from alldayrec import server; "
+        "import ctypes, glob, json, os, pathlib, numpy as np; "
+        "root = pathlib.Path(np.__file__).resolve().parent; "
+        "cands = glob.glob(str(root.parent / 'numpy.libs' / '*openblas*')) "
+        "+ glob.glob(str(root / '.dylibs' / '*openblas*')); "
+        "maps = pathlib.Path('/proc/self/maps'); "
+        "cands += [line.split()[-1] for line in (maps.read_text().splitlines() if maps.exists() else []) "
+        "if 'openblas' in line.lower() and line.split()[-1].startswith('/')]; "
+        "seen, out = set(), []; "
+        "syms = ('openblas_get_num_threads64_', 'openblas_get_num_threads', "
+        "'scipy_openblas_get_num_threads64_', 'scipy_openblas_get_num_threads'); "
+        "\nfor p in cands:\n"
+        "    rp = os.path.realpath(p)\n"
+        "    if rp in seen: continue\n"
+        "    seen.add(rp)\n"
+        "    lib = ctypes.CDLL(rp)\n"
+        "    for sym in syms:\n"
+        "        fn = getattr(lib, sym, None)\n"
+        "        if fn is not None:\n"
+        "            fn.restype = ctypes.c_int\n"
+        "            out.append(fn())\n"
+        "            break\n"
+        "print(json.dumps(out))"
+    )
+    out = subprocess.run([sys.executable, "-c", code], cwd=HERE, env=env, capture_output=True, text=True, check=True).stdout
     assert json.loads(out) and set(json.loads(out)) == {1}

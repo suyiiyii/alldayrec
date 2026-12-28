@@ -12,8 +12,6 @@ dependencies = [
     "kaldi-native-fbank==1.22.3",
     "onnxruntime==1.30.0",
     "websockets>=17.1",
-    "scikit-learn>=1.9.1",
-    "scipy>=1.17.1",
     "httpx2>=2.13.1",
     "anyio>=4.15.1",
 ]

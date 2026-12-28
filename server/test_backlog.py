@@ -14,7 +14,6 @@ import time
 import anyio
 import anyio.to_thread
 import numpy as np
-import sklearn.cluster  # noqa: F401  Diarist.add imports it on its first sentence: ~30 s in a new venv (bytecode), inside the waits below
 
 from alldayrec import asr
 from alldayrec import audio
