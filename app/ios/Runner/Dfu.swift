@@ -35,16 +35,17 @@ enum Dfu {
   /// Why the package may not go onto the bound recorder (a code with its values, the method channel's error), as Dfu.refusal in Dfu.kt: the model the
   /// recorder said it is must be the package's, its revision as last read (`running`) not the package's `version`
   /// (the same build sent again, a page that offered it from a stale revision), its battery above the OTA safety floor
-  /// unless charging, and the bytes must be the ones the server listed. Nil: go on.
+  /// unless charging or explicitly overridden (`allowLowBattery`), and the bytes must be the ones the server listed. Nil: go on.
   static func refusal(want: String?, model: String?, id: String?, linked: Bool, sha256: String, expected: String?,
                       version: String?, running: String?,
-                      battery: Int? = nil, mv: Int? = nil, charge: String? = nil) -> [String: Any]? {
+                      battery: Int? = nil, mv: Int? = nil, charge: String? = nil,
+                      allowLowBattery: Bool = false) -> [String: Any]? {
     if busy { return ["code": "updating"] }
     if linked { return ["code": "linked"] }
     guard let model, id.flatMap(UUID.init(uuidString:)) != nil else { return ["code": "noModel"] }
     if want != model { return ["code": "model", "want": want ?? "?", "model": model] }
     if let version, version == running { return ["code": "same", "version": version] }
-    if let low = lowBatteryRefusal(battery: battery, mv: mv, charge: charge) { return low }
+    if !allowLowBattery, let low = lowBatteryRefusal(battery: battery, mv: mv, charge: charge) { return low }
     if sha256 != expected { return ["code": "sha256"] }
     return nil
   }
@@ -63,12 +64,15 @@ final class DfuLog {
   private let out: Out
 
   init(device: String, from: String?, to: String, bytes: Int, sha256: String, battery: Int?,
+       allowLowBattery: Bool = false,
        out: @escaping Out = { DeviceLog.app($0, "dfu", $1, level: $2, fields: $3) }) {
     self.device = device
     self.to = to
     self.out = out
-    note("start", "开始升级 \(from ?? "?") → \(to)，\(bytes / 1024) KB，sha \(sha256.prefix(8))，电量 \(battery.map { "\($0)%" } ?? "未知")",
-         ["from": from ?? NSNull(), "to": to, "bytes": bytes, "sha": String(sha256.prefix(8)), "battery": battery ?? NSNull()])
+    var fields: [String: Any] = ["from": from ?? NSNull(), "to": to, "bytes": bytes, "sha": String(sha256.prefix(8)), "battery": battery ?? NSNull()]
+    if allowLowBattery { fields["allow_low_battery"] = true }
+    note("start", "开始升级 \(from ?? "?") → \(to)，\(bytes / 1024) KB，sha \(sha256.prefix(8))，电量 \(battery.map { "\($0)%" } ?? "未知")\(allowLowBattery ? "（强制忽略低电限制）" : "")",
+         fields)
   }
 
   private static func ms(_ since: Date) -> Int { Int(-since.timeIntervalSinceNow * 1000) }

@@ -624,9 +624,11 @@ do {
 do {
   let id = UUID().uuidString, sha = String(repeating: "ab", count: 32)
   func no(want: String? = "LR-P3", model: String? = "LR-P3", id: String? = id, linked: Bool = false, sha256: String = sha,
-          running: String? = "20261009.183242-1749146", battery: Int? = nil, mv: Int? = nil, charge: String? = nil) -> String? {
+          running: String? = "20261009.183242-1749146", battery: Int? = nil, mv: Int? = nil, charge: String? = nil,
+          allowLowBattery: Bool = false) -> String? {
     Dfu.refusal(want: want, model: model, id: id, linked: linked, sha256: sha256, expected: sha,
-                version: "20261011.164128-098861b", running: running, battery: battery, mv: mv, charge: charge)?["code"] as? String
+                version: "20261011.164128-098861b", running: running,
+                battery: battery, mv: mv, charge: charge, allowLowBattery: allowLowBattery)?["code"] as? String
   }
   check(no(), nil, "the recorder's model, the listed bytes: go")
   check(no(want: "LR-X1"), "model", "another model's package")
@@ -655,8 +657,16 @@ do {
   check(low?["mv"] as? Int, 3610, "lowBattery carries mv")
   check(low?["min"] as? Int, 20, "lowBattery carries min pct")
   check(low?["minMv"] as? Int, 3650, "lowBattery carries min mv")
+  check(no(battery: 19, mv: 3700, charge: "battery", allowLowBattery: true), nil, "explicit allowLowBattery bypasses <20%")
+  check(no(battery: 20, mv: 3649, charge: "battery", allowLowBattery: true), nil, "explicit allowLowBattery bypasses <3.65 V")
+  check(no(battery: 0, mv: 1300, charge: "battery", allowLowBattery: true), nil, "explicit allowLowBattery rescues bad ADC reading")
+  check(no(want: "LR-X1", battery: 5, mv: 3400, charge: "battery", allowLowBattery: true), "model", "allowLowBattery never bypasses model mismatch")
+  check(no(running: "20261011.164128-098861b", battery: 5, mv: 3400, charge: "battery", allowLowBattery: true), "same", "allowLowBattery never bypasses same version")
+  check(no(sha256: String(repeating: "ab", count: 31) + "ac", battery: 5, mv: 3400, charge: "battery", allowLowBattery: true), "sha256", "allowLowBattery never bypasses sha256")
+  check(no(linked: true, battery: 5, mv: 3400, charge: "battery", allowLowBattery: true), "linked", "allowLowBattery never bypasses linked")
   Dfu.busy = true
   check(no(), "updating", "an update under way")
+  check(no(battery: 5, mv: 3400, charge: "battery", allowLowBattery: true), "updating", "allowLowBattery never bypasses busy")
   Dfu.busy = false
 }
 
@@ -714,6 +724,11 @@ do {
   done.done()
   done.back(old)
   check([got.last!.text, got.last!.level], ["升级后连回，用时 0 秒，固件 \(old)，不是目标版本", "warn"], "done, yet back on the old revision")
+
+  got = []
+  _ = DfuLog(device: "LR-P3-116C", from: old, to: new, bytes: 343133, sha256: sha, battery: 2, allowLowBattery: true, out: out)
+  check(got[0].text, "开始升级 \(old) → \(new)，335 KB，sha 858b5aaa，电量 2%（强制忽略低电限制）", "allowLowBattery start log text")
+  check(got[0].f["allow_low_battery"] as? Bool, true, "allowLowBattery start log field")
 
   // through the real queue: the fields sit in the event's data beside kind and text
   let dir = tmp()

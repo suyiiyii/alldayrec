@@ -43,16 +43,17 @@ object Dfu {
     /** Why the package may not go onto the bound recorder (a code with its values, the method channel's error), as Dfu.refusal in Dfu.swift: the model
      *  the recorder said it is must be the package's, its revision as last read ([running]) not the package's [version]
      *  (the same build sent again, a page that offered it from a stale revision), its battery above the OTA safety
-     *  floor unless charging, and the bytes must be the ones the server listed ([expected]). Null: go on. */
+     *  floor unless charging or explicitly overridden ([allowLowBattery]), and the bytes must be the ones the server listed ([expected]). Null: go on. */
     fun refusal(want: String?, model: String?, address: String?, linked: Boolean, sha256: String, expected: String?,
                 version: String?, running: String?,
-                battery: Int? = null, mv: Int? = null, charge: String? = null): Map<String, Any?>? {
+                battery: Int? = null, mv: Int? = null, charge: String? = null,
+                allowLowBattery: Boolean = false): Map<String, Any?>? {
         if (busy) return say("updating")
         if (linked) return say("linked")
         if (address == null || model == null) return say("noModel")
         if (want != model) return say("model", "want" to (want ?: "?"), "model" to model)
         if (version != null && version == running) return say("same", "version" to version)
-        lowBatteryRefusal(battery, mv, charge)?.let { return it }
+        if (!allowLowBattery) lowBatteryRefusal(battery, mv, charge)?.let { return it }
         if (sha256 != expected) return say("sha256")
         return null
     }
@@ -108,13 +109,16 @@ class DfuService : DfuBaseService() {
  *  `step` and `ms` since the start (since the end for "back"). The server's upgrades() (db.py) joins them with the
  *  recorder's own DFU and BOOT records. */
 class DfuLog(val device: String, from: String?, val to: String, bytes: Int, sha256: String, battery: Int?,
-             private val out: (String, String, String?, Map<String, Any?>) -> Unit = { d, t, l, f -> DeviceLog.app(d, "dfu", t, l, f) }) {
+             private val out: (String, String, String?, Map<String, Any?>) -> Unit = { d, t, l, f -> DeviceLog.app(d, "dfu", t, l, f) },
+             allowLowBattery: Boolean = false) {
     var t0 = System.currentTimeMillis(); @Volatile var ended: Long? = null  // the test moves them back; Dfu.back reads it on the BLE thread
     private var stage = "start"; private var pct = 0; private var failed = false
 
     init {
-        note("start", "开始升级 ${from ?: "?"} → $to，${bytes / 1024} KB，sha ${sha256.take(8)}，电量 ${battery?.let { "$it%" } ?: "未知"}",
-             mapOf("ms" to 0L, "from" to from, "to" to to, "bytes" to bytes, "sha" to sha256.take(8), "battery" to battery))  // by definition, not the clock
+        val fields = linkedMapOf<String, Any?>("ms" to 0L, "from" to from, "to" to to, "bytes" to bytes, "sha" to sha256.take(8), "battery" to battery)
+        if (allowLowBattery) fields["allow_low_battery"] = true
+        note("start", "开始升级 ${from ?: "?"} → $to，${bytes / 1024} KB，sha ${sha256.take(8)}，电量 ${battery?.let { "$it%" } ?: "未知"}${if (allowLowBattery) "（强制忽略低电限制）" else ""}",
+             fields)  // by definition, not the clock
     }
 
     /** "boot" (connected to the bootloader) or "send" (the image goes out). */
