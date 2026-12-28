@@ -56,6 +56,7 @@ The engines differ in where the speakers come from:
 | `volc` | Volcengine Doubao Seed-ASR 2.0 | local voiceprints |
 | `stepfun-sse` | StepFun streaming ASR | local voiceprints |
 | `stepfun`, `stepfun-file` | StepFun file mode | from the engine, refined by local voiceprints |
+| `assemblyai` | AssemblyAI Universal-2 batch transcription | from the engine, refined by local voiceprints |
 | `local` | sherpa-onnx X-ASR zh-en in the server process, text only | local voiceprints |
 
 For the accuracy of the local engine against the cloud engines, see [ASR benchmark](./asr-benchmark.md).

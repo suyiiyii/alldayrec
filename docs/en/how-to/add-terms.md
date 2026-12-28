@@ -27,6 +27,7 @@ When there are more terms than an engine takes, the most recently used come firs
 | `qwen` (final), `qwen-stream` (drafts) | Bailian's inline hotwords, `vocabulary`, each at weight 4 | 2000 terms; a term with Chinese characters up to 15 characters, an English one up to 7 words; longer ones are left out |
 | `volc` | Volcengine's inline hotwords, `corpus.context` | 5000 terms; each up to 9 characters; longer ones are left out |
 | `stepfun-sse`, `stepfun` | StepFun's `hotwords` | 500 terms |
+| `assemblyai` | AssemblyAI's `keyterms_prompt` | 200 terms; each up to 50 characters and up to 6 words |
 | `stepfun-file`, `local` | Not sent | — |
 
 With `stepfun`, speakers and sentence breaks come from the file-mode recognition service, which gets no terms. The text comes from the SSE call, which does.

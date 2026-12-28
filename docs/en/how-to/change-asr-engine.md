@@ -18,6 +18,7 @@ description: "Change the ASR engine for final transcripts with ENGINE in .env (d
    | `stepfun-sse` | `STEPFUN_API_KEY` |
    | `stepfun` | `STEPFUN_API_KEY`, plus your own upload bridge and file-mode ASR service: `ASR_UPLOAD_BRIDGE_URL`, `ASR_UPLOAD_BRIDGE_TOKEN`, `ASR_SERVICE_URL`, `ASR_SERVICE_BASIC_AUTH` |
    | `stepfun-file` | Your own upload bridge and file-mode ASR service: `ASR_UPLOAD_BRIDGE_URL`, `ASR_UPLOAD_BRIDGE_TOKEN`, `ASR_SERVICE_URL`, `ASR_SERVICE_BASIC_AUTH` |
+   | `assemblyai` | `ASSEMBLYAI_API_KEY` (optional: `ASSEMBLYAI_BASE_URL`, `ASSEMBLYAI_SPEECH_MODEL`, `ASSEMBLYAI_LANGUAGE`, `ASSEMBLYAI_SPEAKER_LABELS`) |
    | `local` | No key |
 
 2. Restart the server. With Docker, run `docker compose up -d`: Compose recreates the container with the new `.env`.
