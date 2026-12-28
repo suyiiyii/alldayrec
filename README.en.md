@@ -19,7 +19,7 @@ Record every day with the devices you already have: wear a recorder, use your ph
 
 Live captions · Timeline · One conversation
 
-[Try the demo](https://suyiiyii.github.io/alldayrec/demo/)
+[iPhone · App Store](https://apps.apple.com/app/id6838781769) · [Android · Google Play](https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec) · [Android APK](https://github.com/suyiiyii/alldayrec/releases) · [Try the demo](https://suyiiyii.github.io/alldayrec/demo/)
 
 The web UI switches to English on the 「我的」 (Me) page.
 
@@ -31,8 +31,9 @@ AllDayRec is an all-day recording and memory service that runs on your own serve
 
 - **Use the devices you already have**: the Feishu recorder bean and the open-source recorder connect to the app and sync live; recordings from other devices can be imported; with no device at all, the Android app, the iPhone app and a browser record directly.
 - **Transcribes in two layers**: the final transcript comes from a cloud ASR engine (default: Alibaba Cloud Bailian Qwen, about ¥0.05 per hour of audio), and drafts show within seconds while a page is open; `ENGINE=local` transcribes on your machine instead.
-- **Knows who spoke**: it learns your own voice and remembers the names you give others.
+- **Knows who spoke**: it learns your own voice and remembers the names you give others; you can replay and review mislabeled speakers.
 - **Remembers**: conversation summaries, to-dos with due dates, a daily recap, and full-text search.
+- **Exports**: copy a conversation's transcript or export it as TXT or SRT; export the audio as m4a or WAV.
 - **Opens up**: a web UI, a remote MCP endpoint (Claude Code, Codex, Cursor), a CLI.
 - **Imports recordings**: audio files you already have can be [imported](https://suyiiyii.github.io/alldayrec/en/how-to/import-recordings.html) from the web page.
 
@@ -106,7 +107,7 @@ Details: [How to run from source](https://suyiiyii.github.io/alldayrec/en/how-to
 
 ### Start recording
 
-- Android: download the latest `apk-v*` APK from [Releases](https://github.com/suyiiyii/alldayrec/releases).
+- Android: install from [Google Play](https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec) or download the latest `apk-v*` APK from [Releases](https://github.com/suyiiyii/alldayrec/releases).
 - iPhone: install [AllDayRec from the App Store](https://apps.apple.com/app/id6838781769). It isn't offered in mainland China or the EU for now; there, build it from source with Xcode.
 - Browser: open the web UI's `/record` page.
 
@@ -116,7 +117,7 @@ Installing and connecting the app: [Install and connect the phone app](https://s
 
 For all-day wear, connect one of these recorders:
 
-- **Open-source recorder**: build an `LR-X1` (Seeed XIAO nRF52840 Sense) or an `LR-P3` (ProMicro nRF52840 in a 3D-printed case). It records to an SD card all the time and syncs to the phone when connected. Parts, wiring and firmware: [Recorder hardware](https://suyiiyii.github.io/alldayrec/en/reference/hardware.html), [`hardware/lr-p3/`](hardware/lr-p3/README.md), [`firmware/devkit/`](firmware/devkit/README.md).
+- **Open-source recorder**: build an `LR-X1` (Seeed XIAO nRF52840 Sense) or an `LR-P3` (Pro Micro nRF52840, nice!nano V2 compatible, in a 3D-printed case). It records to an SD card all the time and syncs to the phone when connected; in the app you can find nearby recorders, flash or ring them (on models with a buzzer) and set aliases. Parts, wiring and firmware: [Recorder hardware](https://suyiiyii.github.io/alldayrec/en/reference/hardware.html), [`hardware/lr-p3/`](hardware/lr-p3/README.md), [`firmware/devkit/`](firmware/devkit/README.md).
 - **[Feishu recorder bean](https://suyiiyii.github.io/alldayrec/en/how-to/bind-recorder.html#feishu-recorder-bean)** (飞书录音豆): the Android app connects to it directly from **Add recorder**.
 
 ## Docs
