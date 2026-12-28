@@ -106,6 +106,7 @@ def voice_record(cid: str, label: str, e, rows: list[dict], device: str) -> dict
 def merge(t, early: dict, later: dict, mapping: dict) -> dict:
     """Every stored conversation reference: relational columns, structured JSON, voice keys and todo IDs."""
     old, new = later["id"], early["id"]
+    db.invalidate_episodes_for_convs([old, new], t)
     ids, voices = {old: new}, {f"{old}|{k}": f"{new}|{v}" for k, v in mapping.items()}
     # Todo identity includes its conversation. Pin a unique identity first, then rewrite cached recap IDs.
     src = db.summary(old) or {}
@@ -365,6 +366,8 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                 changed.append(early)
                 stale_days[early["id"]] = ({early["start"][:10], early["end"][:10]}
                                            | {d for c in later for d in (c["start"][:10], c["end"][:10])})
+        if changed or removed:
+            db.invalidate_episodes_for_convs([c["id"] for c in changed] + list(removed), t)
         for c in changed:
             s = db.summary(c["id"]) or {"conversation": c["id"]}
             # its place was made from fewer rows: not shown again if the new summary fails and the old one stays

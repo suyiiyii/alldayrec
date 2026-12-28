@@ -245,6 +245,8 @@ async def process(span: dict):
         await ws.broadcast({"type": "conversation_removed", "id": old, "new": db.resolve_conversation(old)})
     for c in changed:
         await ws.broadcast({"type": "conversation", **c})
+    from alldayrec import episodes
+    await episodes.broadcast_invalidated()
 
 
 async def hold(limit: anyio.CancelScope):

@@ -223,4 +223,47 @@ assert.equal(
 );
 assert.ok(MAX_ENTRY_BYTES >= 32 * 1024);
 
+// 11. Episode SWR snapshot preserves folded-card identity & Episode due metadata while stripping detail fields
+const epConv: Conversation = {
+  ...sampleConv(8, "Unified episode summary"),
+  id: "e20261227100000-01",
+  kind: "episode",
+  episode_id: "e20261227100000-01",
+  member_count: 2,
+  interruption_count: 1,
+  member_ids: ["c20261227100000", "c20261227101500"],
+  cut_markers: [
+    {
+      kind: "interruption",
+      after_conv: "c20261227100000",
+      before_conv: "c20261227101500",
+      from: "2026-12-27T10:10:00",
+      to: "2026-12-27T10:13:00",
+      duration_s: 180,
+      conv_id: "c20261227101000",
+      title: "Delivery call",
+    },
+  ],
+};
+const epDue: Due = {
+  ...sampleDue(8),
+  conv: "e20261227100000-01",
+  episode_id: "e20261227100000-01",
+  source_conv: "c20261227100000",
+};
+const storageEp = memoryStorage();
+const envEp = { origin: "https://server-a.example", cookie: "lr_scope=acctE123456789012", storage: storageEp };
+assert.equal(writeTimelineSnapshot({ items: [epConv], tags: [], due: [epDue] }, envEp), true);
+const gotEp = readTimelineSnapshot(envEp);
+assert.ok(gotEp);
+assert.equal(gotEp.items[0].id, "e20261227100000-01");
+assert.equal(gotEp.items[0].kind, "episode");
+assert.equal(gotEp.items[0].episode_id, "e20261227100000-01");
+assert.equal(gotEp.items[0].member_count, 2);
+assert.equal(gotEp.items[0].interruption_count, 1);
+assert.deepEqual(gotEp.items[0].member_ids, ["c20261227100000", "c20261227101500"]);
+assert.equal(gotEp.items[0].cut_markers, undefined, "episode detail cut_markers stripped from snapshot");
+assert.equal(gotEp.due[0].episode_id, "e20261227100000-01");
+assert.equal(gotEp.due[0].source_conv, "c20261227100000");
+
 console.log("snapshot.check.ts: all assertions passed");

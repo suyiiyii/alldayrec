@@ -35,8 +35,12 @@ export const mediaKind = (c: Pick<Conversation, "summary" | "media_view">, r: Ro
 export const MOSTLY_MEDIA = 0.8; // a conversation this much media is greyed as a whole
 export const MIN_SPEECH_S = 60; // server summary.MIN_SPEECH_S: a conversation is analyzed by itself from this much speech on
 // a fragment: too little speech for a summary (its title is its first sentence); the time line folds a day's away
+// an L2 Episode (kind === "episode") is never folded as a fragment
 export const isFragment = (c: Conversation) =>
-  (c.speech_s ?? Infinity) < MIN_SPEECH_S && (c.summary?.media_share ?? 0) < MOSTLY_MEDIA;
+  c.kind !== "episode" && (c.speech_s ?? Infinity) < MIN_SPEECH_S && (c.summary?.media_share ?? 0) < MOSTLY_MEDIA;
+// Route path for a conversation or L2 Episode card / todo / recap link
+export const convPath = (id: string, kind?: string) =>
+  (kind === "episode" || id.startsWith("e") ? "/episode/" : "/c/") + encodeURIComponent(id);
 
 // Rows in order, a run of min or more rows of one kind (kind(r): true or its name, "media" or "broadcast") folded into
 // one line; a shorter run stays, greyed
@@ -189,8 +193,42 @@ export function hitSegments(text: string, spans: [number, number][] = [], maxLen
   return out;
 }
 
+export interface CutMarker {
+  kind: "interruption" | "silence_gap";
+  after_conv: string;
+  before_conv: string;
+  from: string;
+  to: string;
+  duration_s: number;
+  conv_id?: string;
+  title?: string;
+  call_kind?: string;
+  gap_min?: number;
+}
+
+export interface EpisodeMember {
+  id: string;
+  start: string;
+  end: string;
+  speech_s?: number;
+  sentences?: number;
+  participants: string[];
+  title?: string;
+  summary?: string;
+}
+
+export interface EpisodeSegment {
+  conv_id: string;
+  start: string;
+  end: string;
+  title?: string;
+  rows: (Row & { conv_id?: string })[];
+}
+
 export interface Conversation {
   id: string;
+  kind?: "episode";
+  episode_id?: string;
   start: string;
   end: string;
   state?: "open" | "closed";
@@ -205,6 +243,22 @@ export interface Conversation {
   todo_gate?: "on"; // GET /api/conversation/{id}: todo_gate is 'on' (conversation page folds gated todos with restore)
   hits?: SearchHit[]; // GET /api/search?q=...: Top-2 matched sentences with application-layer highlight spans
   fuzzy?: boolean; // true when strict match returned 0 and soft bigram recall was used
+  member_ids?: string[];
+  member_count?: number;
+  interruption_count?: number;
+  cut_markers?: CutMarker[];
+}
+
+export interface EpisodeDetail extends Conversation {
+  kind: "episode";
+  episode_id: string;
+  status: "active" | "unmerged";
+  reason?: string;
+  unmerged_at?: string | null;
+  members: EpisodeMember[];
+  segments: EpisodeSegment[];
+  rows: (Row & { conv_id?: string })[];
+  cut_markers: CutMarker[];
 }
 
 export interface LiveTopic {
@@ -512,6 +566,7 @@ export type DoneHint = AutoMark;
 export interface Source {
   id: string;
   conv: string;
+  episode_id?: string;
   at?: string | null;
   quote?: string | null;
   title?: string | null;
@@ -525,6 +580,8 @@ export interface TodoView {
   sources?: Source[]; // the same todo said several times: each
   owner?: string; // in GET /api/todos/auto (anyone's)
   conv: string;
+  episode_id?: string | null;
+  source_conv?: string | null;
   text: string; // the summary's
   short?: string; // a recap's wording
   to?: string | null;

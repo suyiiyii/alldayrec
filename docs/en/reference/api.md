@@ -370,6 +370,18 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 |---|---|---|
 | `POST` | Disable (ignored: true) or restore (ignored: false) local search variants for one word. | body: JSON object |
 
+### `/api/episode/{ep_id}`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | One L2 episode with its unified summary, deduplicated todos, cut markers, member list and stitched transcript. | `ep_id` (path, string) |
+
+### `/api/episode/{ep_id}/unmerge`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Idempotent, lossless rollback of an L2 episode back to its original independent L1 conversations. | `ep_id` (path, string) |
+
 ### `/api/conversation/{conv_id}`
 
 | Method | Description | Parameters |

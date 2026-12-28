@@ -170,6 +170,8 @@ REQUESTS = {
     ("POST", "/api/recap/{date}"): ("POST", f"/api/recap/{TODAY}", {}),
     ("GET", "/api/tags"): ("GET", "/api/tags", {}),
     ("GET", "/api/conversation/{conv_id}"): ("GET", f"/api/conversation/{CID}", {}),
+    ("GET", "/api/episode/{ep_id}"): ("GET", "/api/episode/e20260101100000", {}),
+    ("POST", "/api/episode/{ep_id}/unmerge"): ("POST", "/api/episode/e20260101100000/unmerge", {}),
     ("POST", "/api/conversation/{conv_id}/feedback"): ("POST", f"/api/conversation/{CID}/feedback", dict(json={"text": "不对"})),
     ("GET", "/api/feedback"): ("GET", "/api/feedback", {}),
     ("POST", "/api/conversation/{conv_id}/live"): ("POST", f"/api/conversation/{CID}/live", dict(json={"from": AT, "to": AT})),
@@ -216,7 +218,7 @@ REQUESTS = {
     ("GET", "/api/transcript/window"): ("GET", "/api/transcript/window", dict(params={"at": AT, "device": DEV})),
 }
 SHARED = {  # routes with no tenant data: the same for every tenant, by design
-    "/": "the web app's page", "/conversations": "page", "/c/{conv_id}": "page", "/record": "page", "/import": "page", "/speakers": "page",
+    "/": "the web app's page", "/conversations": "page", "/c/{conv_id}": "page", "/episode/{ep_id}": "page", "/record": "page", "/import": "page", "/speakers": "page",
     "/live": "page", "/me": "page", "/todos": "page", "/calendar": "page", "/progress": "page", "/connect": "page", "/terms": "page", "/p/{name}": "page", "/device/{name}": "page",
     "/assets/{name}": "the web app's files", "/app.apk": "the Android app: one for all", "/api/app/latest": "the Android app's version",
     "/api/firmware": "the recorders' firmware: one shelf for all", "/api/firmware/{model}/{version}": "firmware",

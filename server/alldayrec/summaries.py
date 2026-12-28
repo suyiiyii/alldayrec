@@ -8,6 +8,7 @@ import anyio
 
 from alldayrec import curator
 from alldayrec import db
+from alldayrec import episodes
 from alldayrec import hints
 from alldayrec import live
 from alldayrec import late_store
@@ -135,6 +136,11 @@ async def summarize_loop(gate_tg=None):
             ws.note(f"对话 {c['start'][11:19]} 的摘要" + (f"：{res['title']}" if res["status"] == "done" else f"生成失败：{res['error']}"),
                  "state" if res["status"] == "done" else "error")
             await ws.broadcast({"type": "summary", **res})
+            if res["status"] == "done" and episodes.enabled():
+                try:
+                    await episodes.evaluate_settled_after_summary(c)
+                except Exception as e:
+                    log.warning("episodes %s failed: %r", c["id"], e)
             if res["status"] == "done" and res.get("model") and not db.name_hints(c["id"]):
                 await name_hints(c, media)
             if res["status"] == "done":
