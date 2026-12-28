@@ -135,7 +135,8 @@ def status() -> dict:
             "balance": db.balance("stepfun"),
             "commit": state["commit"], "chunks": T().chunks, "lang": T().lang,
             "engine": asr.ENGINE, "draft_engine": asr.DRAFT_ENGINE, "fallback_engine": asr.ENGINE_FALLBACK or None,  # the pages word them
-            **({"sound_events": True} if sound_events.model() else {})}  # the pages' sound tags, bar and filter (none while off)
+            **({"sound_events": True} if sound_events.model() else {}),  # the pages' sound tags, bar and filter (none while off)
+            **({"client_perf": True} if T().client_perf else {})}  # opt-in client profiling switch (none while off)
 
 
 async def status_loop():
@@ -158,7 +159,7 @@ async def balance_loop():
 
 VM_INGEST_URL = os.environ.get("VM_INGEST_URL", "")  # .../api/v1/import/prometheus: metrics_loop pushes there; empty: nothing
 STARTED = dt.datetime.now().isoformat()  # lr_calls_total counts from here: a restart resets it, as a counter may
-CHARGE = {"battery": 0, "charging": 1, "full": 2}  # a recorder's hw charge (firmware lr_power.h)
+CHARGE = {"battery": 0, "charging": 1, "full": 2, "usb_idle": 3}  # a recorder's hw charge (firmware lr_power.h)
 
 
 def prom_line(name: str, labels: dict, v) -> str:
@@ -215,6 +216,38 @@ def metrics() -> str:
            "failed": "lr_scene_failed_total", "backlog": "lr_scene_backlog_seconds",
            "bg_skipped": "lr_bg_gate_skipped_total", "bg_unscored": "lr_bg_gate_unscored_total"}[k], round(v, 3),
           **({"use": model} if k.startswith("bg_") else {"model": model} if model else {}))  # bg_*: sounds.under_music's use
+    if T().client_perf:
+        for key, v in list(T().client_perf_stats.items()):
+            match key:
+                case ("load", platform, route, trigger):
+                    m("lr_client_load_samples_total", v, platform=platform, route=route, trigger=trigger)
+                case ("cache", platform, tier):
+                    m("lr_client_cache_resources_total", v, platform=platform, tier=tier)
+                case ("api", platform, route, status_class, bucket):
+                    m("lr_client_api_requests_total", v, platform=platform, route=route, status_class=status_class, bucket=bucket)
+                case ("longtask_n", platform, route):
+                    m("lr_client_longtasks_total", v, platform=platform, route=route)
+                case ("longtask_ms", platform, route):
+                    m("lr_client_longtask_seconds_total", round(v / 1000, 3), platform=platform, route=route)
+                case ("avail", platform, route, outcome):
+                    m("lr_client_page_avail_total", v, platform=platform, route=route, outcome=outcome)
+                case ("webview", platform, route, event):
+                    m("lr_client_webview_events_total", v, platform=platform, route=route, event=event)
+                case ("ws", platform, event):
+                    m("lr_client_ws_events_total", v, platform=platform, event=event)
+                case ("error", platform, route, kind_name):
+                    m("lr_client_errors_total", v, platform=platform, route=route, kind=kind_name)
+        cs = perf.client_summary(
+            db.conn(),
+            (now - dt.timedelta(hours=1)).isoformat(timespec="milliseconds"),
+            kinds=("load", "webview", "api"),
+        )
+        for q in cs["load_quantiles"]:
+            m("lr_client_load_seconds", round(q["p50"] / 1000, 4), platform=q["platform"], route=q["route"], stage=q["stage"], quantile="0.5")
+            m("lr_client_load_seconds", round(q["p90"] / 1000, 4), platform=q["platform"], route=q["route"], stage=q["stage"], quantile="0.9")
+        for q in cs["api_quantiles"]:
+            m("lr_client_api_latency_seconds", round(q["p50"] / 1000, 4), platform=q["platform"], route=q["route"], quantile="0.5")
+            m("lr_client_api_latency_seconds", round(q["p90"] / 1000, 4), platform=q["platform"], route=q["route"], quantile="0.9")
     b = s["balance"] or {}
     m("lr_stepfun_balance_cny", b.get("cny"))
     m("lr_stepfun_days_left", b.get("days_left"))

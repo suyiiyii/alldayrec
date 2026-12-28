@@ -12,6 +12,7 @@ import urllib.error
 import anyio
 import numpy as np
 
+from alldayrec import assemblyai_asr
 from alldayrec import db
 from alldayrec import gain
 from alldayrec import local_asr
@@ -26,7 +27,7 @@ from alldayrec.segmenter import SR
 log = logging.getLogger("live")
 
 
-ENGINE = os.environ.get("ENGINE") or "qwen"  # final layer's ASR provider (PROVIDERS): volc | qwen | stepfun | stepfun-sse | stepfun-file | local
+ENGINE = os.environ.get("ENGINE") or "qwen"  # final layer's ASR provider (PROVIDERS): volc | qwen | stepfun | stepfun-sse | stepfun-file | local | assemblyai
 DRAFT_ENGINE = os.environ.get("DRAFT_ENGINE") or ENGINE  # draft layer's (stepfun-sse: fast, no speakers, drafts are replaced anyway;
                                                          # qwen-stream: one streaming session while a page watches, stream_loop)
 ENGINE_FALLBACK = os.environ.get("ENGINE_FALLBACK", "")  # a window the provider fails on (402, 451, 5xx, timeout) goes here; empty: none
@@ -103,7 +104,7 @@ async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=
     xs, spans = sent_audio(x, speech, device)
     why = None
     for name in dict.fromkeys(filter(None, (engine, ENGINE_FALLBACK))):
-        mark = lambda gs, name=name: squeeze.unsqueeze([{**g, "engine": name, **({"fallback": why} if why else {})} for g in gs], spans)
+        mark = lambda gs, name=name: squeeze.unsqueeze([{**g, "engine": name, **({"fallback": why} if why else {})} for g in gs], spans, len(x) / squeeze.MS)
         t = time.perf_counter()
         try:
             segs = await PROVIDERS[name](xs, partial and (lambda gs: partial(mark(gs))))
@@ -173,8 +174,15 @@ async def local(x: np.ndarray, partial=None) -> list[dict]:
     return await local_asr.transcribe(x)
 
 
+async def assemblyai(x: np.ndarray, partial=None) -> list[dict]:
+    """AssemblyAI Universal-2 batch job (assemblyai_asr): text, utterances, word times and speakers at once, no partial answers."""
+    return await hinted("assemblyai", assemblyai_asr.base_url(), lambda w: assemblyai_asr.transcribe(x, w),
+                        assemblyai_asr.HOTWORDS, assemblyai_asr.fits)
+
+
 # provider(x: 16 kHz int16 PCM, partial=None) -> [{start_ms, end_ms, text, speaker?, words?}], times in x; async
-PROVIDERS = {"volc": volc, "qwen": qwen, "stepfun": stepfun, "stepfun-sse": stepfun_sse, "stepfun-file": stepfun_file, "local": local}
+PROVIDERS = {"volc": volc, "qwen": qwen, "stepfun": stepfun, "stepfun-sse": stepfun_sse, "stepfun-file": stepfun_file,
+             "local": local, "assemblyai": assemblyai}
 
 
 def window_engine() -> str:

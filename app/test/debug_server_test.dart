@@ -171,13 +171,113 @@ void main() {
     final s = DebugServer(port: 0);
     await s.start();
     final t = s.token.value;
-    for (final b in [{'nope': 1}, {'stall_s': true}, {'stall_s': 0}, {'stall_s': 3601}, {'reopens': -1}, {'reopens': 21}, {'auto_start': 1}, {'keepalive': 'no'}]) {
+    for (final b in [{'nope': 1}, {'stall_s': true}, {'stall_s': 0}, {'stall_s': 3601}, {'reopens': -1}, {'reopens': 21}, {'auto_start': 1}, {'keepalive': 'no'}, {'max_kbps': -1}, {'max_kbps': 100001}, {'max_kbps': 1.5}, {'reasks': 21}, {'reconnect_s': -1}, {'reconnect_s': 61}, {'reconnects': 21}, {'frame_log': 1}, {'keep_files': 'yes'}, {'read_gap_ms': -1}, {'read_gap_ms': 10001}, {'wire_log': 'yes'}]) {
       expect((await call(s, 'POST', '/flags', token: t, body: b)).$1, 400, reason: '$b');
     }
     expect(calls.where((c) => c['action'] == 'flags'), isEmpty);
     answer = (a) => a['action'] == 'flags' ? {'stall_s': 2} : null;
-    final (code, got) = await call(s, 'POST', '/flags', token: t, body: {'stall_s': 2, 'reopens': 0, 'auto_start': false, 'keepalive': true});
+    final (code, got) = await call(s, 'POST', '/flags', token: t, body: {'stall_s': 2, 'reopens': 0, 'auto_start': false, 'keepalive': true, 'max_kbps': 300, 'reasks': 2});
     expect([code, got], [200, {'stall_s': 2}]);
+    calls.clear();
+    final all = {'reconnect_s': 3, 'reconnects': 2, 'frame_log': true, 'keep_files': true, 'read_gap_ms': 10000, 'wire_log': true};
+    expect((await call(s, 'POST', '/flags', token: t, body: all)).$1, 200);
+    expect(calls.firstWhere((c) => c['action'] == 'flags')['flags'], all);
+    await s.stop();
+  });
+
+  test('flags: ecn and ack_stretch on iOS only', () async {
+    final s = DebugServer(port: 0)..ios = false;
+    await s.start();
+    final t = s.token.value;
+    for (final b in [{'ecn': false}, {'ack_stretch': true}]) {
+      final (code, got) = await call(s, 'POST', '/flags', token: t, body: b);
+      expect([code, (got as Map)['error']], [400, '${b.keys.single}: iOS only'], reason: '$b');
+    }
+    expect(calls.where((c) => c['action'] == 'flags'), isEmpty);
+    s.ios = true;
+    expect((await call(s, 'POST', '/flags', token: t, body: {'ecn': 1})).$1, 400);
+    expect((await call(s, 'POST', '/flags', token: t, body: {'ecn': false, 'ack_stretch': false})).$1, 200);
+    expect(calls.where((c) => c['action'] == 'flags').single['flags'], {'ecn': false, 'ack_stretch': false});
+    await s.stop();
+  });
+
+  test('flags: ws_impl and the own frames\' knobs on iOS only, and their ranges', () async {
+    final s = DebugServer(port: 0)..ios = false;
+    await s.start();
+    final t = s.token.value;
+    final good = {'ws_impl': 'nw', 'read_chunk': 4096, 'mask': '0A0b0c0d', 'frame_max': 8};
+    for (final MapEntry(:key, :value) in good.entries) {
+      final (code, got) = await call(s, 'POST', '/flags', token: t, body: {key: value});
+      expect([code, (got as Map)['error']], [400, '$key: iOS only'], reason: key);
+    }
+    s.ios = true;
+    for (final b in [{'ws_impl': 'okhttp'}, {'ws_impl': true}, {'read_chunk': 0}, {'read_chunk': 1048577}, {'read_chunk': '4096'},
+        {'mask': 'fixed'}, {'mask': '0a0b0c'}, {'mask': '0a0b0c0d0e'}, {'mask': 'zzzzzzzz'}, {'mask': 1}, {'frame_max': -1}, {'frame_max': 65537}]) {
+      expect((await call(s, 'POST', '/flags', token: t, body: b)).$1, 400, reason: '$b');
+    }
+    expect(calls.where((c) => c['action'] == 'flags'), isEmpty);
+    expect((await call(s, 'POST', '/flags', token: t, body: good)).$1, 200);
+    final edges = {'ws_impl': 'default', 'read_chunk': 1, 'mask': 'random', 'frame_max': 0};
+    expect((await call(s, 'POST', '/flags', token: t, body: edges)).$1, 200);
+    expect((await call(s, 'POST', '/flags', token: t, body: {'read_chunk': 1048576, 'frame_max': 65536})).$1, 200);
+    expect(calls.where((c) => c['action'] == 'flags').map((c) => c['flags']), [good, edges, {'read_chunk': 1048576, 'frame_max': 65536}]);
+    await s.stop();
+  });
+
+  test('flags: the TLS, TCP, keep-alive and ping knobs on iOS only, and their ranges', () async {
+    final s = DebugServer(port: 0)..ios = false;
+    await s.start();
+    final t = s.token.value;
+    final good = {'nodelay': true, 'tls_min': '1.2', 'tls_max': '1.3', 'tls_ciphers': ['c030', '1301'], 'alpn': 'http/1.1',
+      'udp_keepalive_ms': 100, 'ping_ms': 100, 'pong': 'manual'};
+    for (final MapEntry(:key, :value) in good.entries) {
+      final (code, got) = await call(s, 'POST', '/flags', token: t, body: {key: value});
+      expect([code, (got as Map)['error']], [400, '$key: iOS only'], reason: key);
+    }
+    expect(calls.where((c) => c['action'] == 'flags'), isEmpty);
+    s.ios = true;
+    for (final b in [{'nodelay': 1}, {'tls_min': '1.4'}, {'tls_min': '1.1'}, {'tls_max': 1.2}, {'tls_ciphers': 'c030'}, {'tls_ciphers': ['C030']},
+        {'tls_ciphers': ['c03']}, {'tls_ciphers': List.filled(33, 'c030')}, {'alpn': 'h2'}, {'udp_keepalive_ms': 19},
+        {'udp_keepalive_ms': 10001}, {'ping_ms': 99}, {'ping_ms': 60001}, {'pong': 'none'}]) {
+      expect((await call(s, 'POST', '/flags', token: t, body: b)).$1, 400, reason: '$b');
+    }
+    expect(calls.where((c) => c['action'] == 'flags'), isEmpty);
+    expect((await call(s, 'POST', '/flags', token: t, body: good)).$1, 200);
+    final off = {'tls_min': 'default', 'tls_ciphers': <String>[], 'alpn': 'default', 'udp_keepalive_ms': 0, 'ping_ms': 0, 'pong': 'auto'};
+    expect((await call(s, 'POST', '/flags', token: t, body: off)).$1, 200, reason: 'back to the defaults');
+    expect(calls.where((c) => c['action'] == 'flags').map((c) => c['flags']), [good, off]);
+    calls.clear();
+    for (final b in [{'tls_min': '1.3', 'tls_max': '1.2'}]) {
+      final (code, got) = await call(s, 'POST', '/flags', token: t, body: b);
+      expect([code, (got as Map)['error']], [400, 'tls_min 1.3 above tls_max 1.2']);
+    }
+    expect((await call(s, 'POST', '/flags', token: t, body: {'tls_max': '1.2'})).$1, 200);
+    expect((await call(s, 'POST', '/flags', token: t, body: {'tls_min': '1.3'})).$1, 400, reason: 'above the tls_max set before');
+    expect((await call(s, 'POST', '/flags', token: t, body: {'tls_min': '1.2'})).$1, 200);
+    expect(calls.where((c) => c['action'] == 'flags').map((c) => c['flags']), [{'tls_max': '1.2'}, {'tls_min': '1.2'}]);
+    await s.stop();
+    await s.start();
+    expect((await call(s, 'POST', '/flags', token: s.token.value, body: {'tls_min': '1.3'})).$1, 200, reason: 'closed: the native side reset, so is this');
+    await s.stop();
+  });
+
+  test('wire: what the native side kept', () async {
+    final s = DebugServer(port: 0);
+    await s.start();
+    final kept = {'platform': 'ios', 'events': [{'t': 'frame', 'ms': 5, 'dir': 'in', 'op': 'binary', 'fin': null, 'masked': null, 'len': 2, 'head': '09ff'}], 'dropped': 0};
+    answer = (a) => a['action'] == 'wire' ? kept : null;
+    final (code, got) = await call(s, 'GET', '/bean/wire', token: s.token.value);
+    expect([code, got], [200, kept]);
+    await s.stop();
+  });
+
+  test('frames: what the native side kept', () async {
+    final s = DebugServer(port: 0);
+    await s.start();
+    final kept = {'frames': [{'ms': 5, 'dir': 'in', 'op': 'ping', 'len': 0, 'cmd': null, 'first': null, 'last': null}], 'dropped': 0};
+    answer = (a) => a['action'] == 'frames' ? kept : null;
+    final (code, got) = await call(s, 'GET', '/bean/frames', token: s.token.value);
+    expect([code, got], [200, kept]);
     await s.stop();
   });
 

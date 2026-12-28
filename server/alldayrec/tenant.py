@@ -24,10 +24,25 @@ court, rehab or LGBTQ one too (place.py SENSITIVE); off, such a place is never w
 "voice_tools" (optional, false): true lets an agent (MCP, the HTTP API) read any sentence's voiceprint and compare it
 with other sentences and the known people's (voice_tools.py): from seg_emb when kept, else from the audio. Off, those
 tools are not there. Each its own choice: one keeps everyone's voiceprints, the other lets agents read them.
-"media_view" (optional, false): true asks the summary for three kinds (summary.MEDIA_SYSTEM, prompt_version 19): media
+"media_view" (optional, false): true asks the summary for three kinds (summary.MEDIA_SYSTEM, prompt_version 23): media
 played aloud, broadcasts (announcements, navigation, prompts, music: broadcast_spans) and live speech (a call on speaker
 is live); the conversation page folds each run with its kind and 改回现场, voiceprints learn no line of either, and the
 transcripts an agent reads (MCP, 问 AI) mark them. Off, all as before.
+"client_perf" (optional, false): true accepts sanitized frontend and WebView profiling events (POST /api/perf/client)
+into this tenant's perf_client table and exports aggregated lr_client_* Prometheus metrics. Off, zero client profiling
+is collected or accepted.
+"curator" (optional, false): true enables the S1 post-summary Curator Agent (curator.py) when summary.py's semantic
+sentinel flags detached_spans (4 DB-only read-only tools, atomic wall splits, curated_depth=1 anti-recursion). Off by
+default in multi-tenant setups so other tenants remain untouched; a single-tenant setup may also opt in via CURATOR_ENABLED=1.
+"episodes" (optional, false): true enables L2 Episode same-session aggregation (episodes.py): lazily groups
+same-day, short-gap interrupted/resumed L1 segments after L1 Curator settles, generates a unified summary and
+deduplicated todos/decisions, folds member cards on the timeline, and supports lossless reversible unmerge. Off by
+default in multi-tenant setups so other tenants remain untouched; a single-tenant setup may also opt in via EPISODES_ENABLED=1.
+"todo_gate" (optional, "off"): "off", "shadow", or "on". "shadow" runs L0-final and the 5-dim todo gate on any
+un-gated todo IDs after a conversation's summary finishes or regenerates and writes verdicts to todo_gate (keeping
+prior verdicts and restored_at intact) without changing the UI or todo_auto; "on" folds gated-out todos on the
+conversation page (with restore) and excludes them from /todos, person pages, recaps, todo_auto and agent queries.
+Untouched historical conversations are never automatically backfilled on startup.
 """
 import contextvars
 import hmac
@@ -55,6 +70,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR") or (Path.home() / "Library/Applicatio
                                                Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")) / "alldayrec")
 FILE = DATA_DIR / "tenants.json"
 LANGS = ("zh", "en")
+TODO_GATES = ("off", "shadow", "on")
 
 
 @dataclass(eq=False)
@@ -72,6 +88,10 @@ class Tenant:
     place_sensitive: bool = False  # tenants.json's "place_sensitive": sensitive places written too (place.py)
     voice_tools: bool = False  # tenants.json's "voice_tools": agents may read and compare voiceprints (voice_tools.py)
     media_view: bool = False  # tenants.json's "media_view": media, broadcasts and live speech told apart (summary.MEDIA_SYSTEM)
+    client_perf: bool = False  # tenants.json's "client_perf": sanitized web/WebView profiling (perf.ingest_client)
+    curator: bool = False  # tenants.json's "curator": S1 post-summary Curator Agent (curator.py)
+    episodes: bool = False  # tenants.json's "episodes": L2 Episode same-session aggregation (episodes.py)
+    todo_gate: str = "off"  # tenants.json's "todo_gate": off | shadow | on (todo_gate.py)
     # its state in memory: what its pages see and what its pipelines run on
     clients: set = field(default_factory=set)       # its WebSockets
     events: list = field(default_factory=list)      # its system log, the last 300
@@ -81,6 +101,7 @@ class Tenant:
     watch_until: float = 0.0                        # a page of its watches until then: drafts, the live analysis
     wake_at: float = 0.0                            # ... and came to the front then
     live_until: float = 0.0                         # its live page (/live) watches until then: short upload pieces
+    glance_until: float = 0.0                       # a phone's lock screen shows its conversations until then: live analysis, sparser
     chunks: dict | None = None                      # its newest upload
     owner: dict | None = None                       # 我's voiceprint picked on its card (selfvoice), for the next conversations
     read_to: dict = field(default_factory=dict)     # audio.stream: per device, the last piece its reader has finished with
@@ -93,18 +114,26 @@ class Tenant:
     store_prefix: str | None = None                  # store.S3.key: its objects' key prefix (kv s3_prefix), once read
     tags: dict = field(default_factory=lambda: {"at": 0.0, "counts": {}})
     speakers: dict = field(default_factory=lambda: {"at": 0.0, "groups": None, "vec": {}})
+    speaker_groups_lock: threading.Lock = field(default_factory=threading.Lock)
+    local_terms_lock: threading.Lock = field(default_factory=threading.Lock)
+    local_terms: dict = field(default_factory=dict)
+    local_terms_until: float = 0.0
     hotwords: dict = field(default_factory=lambda: {"at": 0.0, "words": []})  # db.hotwords, a few seconds old at most
     undo: dict = field(default_factory=dict)        # renames that can be taken back, by undo id (routes_speakers.keep_undo)
     requests: dict = field(default_factory=dict)    # its HTTP requests this minute by (method, route, status): (ms, bytes) each (perf)
     mcp_gate: threading.Condition = field(default_factory=threading.Condition)  # atomic liveness check + execution leases, in workers
     mcp_active: dict = field(default_factory=dict)  # active calls by link id; concurrent readers share the gate
     summaries: tuple = None                         # (send, receive): its conversations waiting for a summary
+    todo_gate_sem: anyio.Semaphore | None = None    # summaries._gate_background: caps concurrent background todo_gate calls
+    episode_lock: anyio.Lock | None = None          # episodes.py: serializes L2 Episode evaluation per tenant
+    invalidated_episodes: list = field(default_factory=list)  # db.invalidate_episodes_for_convs: pending WS episode_unmerged broadcasts
     late_queued: set[str] = field(default_factory=set)  # dirty late summaries already queued/in flight
     late_pace: list = field(default_factory=list)  # late.processor: (audio ms, wall s) of its last 10 spans done (late_store.pending)
     late_claim: tuple | None = None                # late.processor: (span id, time.time()) of the span it took last
     summary_generations: dict[str, int] = field(default_factory=dict)  # newest queued request per conversation
     scene_retry: dict = field(default_factory=dict)  # sounds.failed: (device, model) -> [a, b, until ms, tries] of parts that failed
     scene_stats: Counter = field(default_factory=Counter)  # sounds.py: (audio | decode | compute | failed | backlog, model) -> s or n
+    client_perf_stats: Counter = field(default_factory=Counter)  # perf.ingest_client: sanitized client profiling counters for metrics()
     tg: "anyio.abc.TaskGroup | None" = None         # its tasks (run_tenant): pipelines, live analyses, loops
     scope: anyio.CancelScope | None = None          # cancelled: the tenant stops, every task of it with it
 
@@ -143,7 +172,7 @@ def load(path: Path = FILE) -> list[Tenant]:
         raise SystemExit(f"{path}: no tenants file (DATA_DIR; see tenant.py)")
     if path.stat().st_mode & 0o077:
         raise SystemExit(f"{path}: others can read it, and it holds every token: chmod 600")
-    expected = 'expected a JSON array of objects with string fields id, token, data, recordings, optional lang (zh or en), sound, seg_emb, persona_v2, place, place_sensitive, voice_tools and media_view (true or false)'
+    expected = 'expected a JSON array of objects with string fields id, token, data, recordings, optional lang (zh or en), sound, seg_emb, persona_v2, place, place_sensitive, voice_tools, media_view, client_perf, curator, episodes (true or false) and todo_gate (off, shadow or on)'
 
     def invalid(reason):
         # Never include configuration values or decoder excerpts: they may contain tokens.
@@ -173,13 +202,18 @@ def load(path: Path = FILE) -> list[Tenant]:
             invalid(f"entry {i}: lang (or UI_LANG) must be one of {', '.join(LANGS)}")
         if not isinstance(x.get("sound", False), bool):
             invalid(f"entry {i}: sound must be true or false")
-        for key in ("seg_emb", "persona_v2", "place", "place_sensitive", "voice_tools", "media_view"):
+        for key in ("seg_emb", "persona_v2", "place", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator", "episodes"):
             if not isinstance(x.get(key, False), bool):
                 invalid(f"entry {i}: {key} must be true or false")
+        if "todo_gate" in x and (not isinstance(x["todo_gate"], str) or x["todo_gate"] not in TODO_GATES):
+            invalid(f"entry {i}: todo_gate must be one of {', '.join(TODO_GATES)}")
     ts = [Tenant(x["id"], x["token"], x["data"], x["recordings"], x.get("lang") or os.environ.get("UI_LANG") or "zh",
                  sound=x.get("sound", False), seg_emb=x.get("seg_emb", False), persona_v2=x.get("persona_v2", False), place=x.get("place", False),
                  place_sensitive=x.get("place_sensitive", False),
-                 voice_tools=x.get("voice_tools", False), media_view=x.get("media_view", False)) for x in config]
+                 voice_tools=x.get("voice_tools", False), media_view=x.get("media_view", False),
+                 client_perf=x.get("client_perf", False), curator=x.get("curator", False),
+                 episodes=x.get("episodes", False),
+                 todo_gate=x.get("todo_gate", "off")) for x in config]
     each = [[getattr(t, k) for t in ts] for k in ("id", "token", "data", "recordings")]  # two sharing a store would see each other's
     if not ts or any(len(set(x)) < len(x) for x in each) or (len(ts) > 1 and not all(each[1])):
         raise SystemExit(f"{path}: at least one tenant, ids, tokens and dirs one each, and every tenant a token when there are several")

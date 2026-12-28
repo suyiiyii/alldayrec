@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from alldayrec import audio
 from alldayrec import db
+from alldayrec import device_pipeline
 from alldayrec import gain
 from alldayrec import late_store
 from alldayrec import perf
@@ -24,6 +25,8 @@ from alldayrec import threads
 from alldayrec import ws
 from alldayrec.core import iso
 from alldayrec.tenant import T
+from alldayrec.conversations import GAP_S
+from alldayrec.transcript import overlaps
 
 log = logging.getLogger("live")
 router = APIRouter()
@@ -62,12 +65,34 @@ def slices() -> dict:
             "watched": watched}
 
 
+TALK_DONE_S = 30 * 60  # a closed conversation stays on the phone's lock screen this long (talk())
+GLANCE_S = 60  # a phone that shows conversations on its lock screen keeps the live analysis on this long after an upload
+
+
+def talk(device: str) -> dict | None:
+    """What the phone's lock screen and notification say about the device's conversation (SU-776), for a phone that
+    shows it there: the one going on (its speech, its people, the live analysis' newest topic), else for TALK_DONE_S
+    the one that closed (summarized, its to-dos). The live analysis runs for its topic without a page in front
+    (glance_until), at its sparser pace."""
+    T().glance_until = time.time() + GLANCE_S
+    st = T().devices.get(device)
+    if st and (c := st.conversation) and device_pipeline.present(st, c, GAP_S):  # not the old one a backlog's final layer is on
+        lv = st.live if st.live and overlaps(st.live, c) else None
+        return {"state": "going", "start": c["start"], "speech_s": c["speech_s"], "people": c.get("people", 0),
+                "topic": (lv["topics"][-1].get("title") or None) if lv and lv.get("topics") else None}
+    c = db.last_conversation(device, (dt.datetime.now() - dt.timedelta(days=1)).isoformat())
+    if not c or (dt.datetime.now() - dt.datetime.fromisoformat(c["end"])).total_seconds() > TALK_DONE_S:
+        return None
+    s = c["summary"] or {}
+    return {"state": "done", "end": c["end"], "summarized": s.get("status") == "done", "todos": len(s.get("todos") or [])}
+
+
 BAD_AUDIO = "could not decode"  # /api/chunks' detail for a piece that is not audio: see chunk()
 
 
 @router.post("/api/chunks")
 async def chunk(request: Request, device: str, start: int, n: int | None = None, hold: int | None = None,
-                capture_gain_db: float | None = None):
+                capture_gain_db: float | None = None, glance: bool = False):
     """One self-contained audio file (the apps' Opus or AAC pieces), `start` its device time in unix ms, `n` the 16 kHz
     samples the client wrote into it (the iPhone's AAC: the decoder adds some at both ends). Kept on disk (also
     for playback) and queued; the device's pipeline takes its pieces in time order at the pace finalization keeps up
@@ -76,7 +101,8 @@ async def chunk(request: Request, device: str, start: int, n: int | None = None,
     reads a backlog off the recorder's card): finalization waits there for it, drafts go on (audio.hold); an upload
     without it lets go. The answer has the piece's seconds and the piece lengths now (`slice`, slices()): the apps'
     native uploaders take them from here, as Dart does not run in the background to ask /api/client-config.
-    `capture_gain_db`: the gain the phone gave its audio before the encoder (gain.report: a row when it changed)."""
+    `capture_gain_db`: the gain the phone gave its audio before the encoder (gain.report: a row when it changed).
+    `glance`: the phone shows the conversation on its lock screen; the answer has it as `talk` (when there is one)."""
     released = hold is None and db.kv(f"hold:{device}") is not None
     audio.hold(device, hold)  # before the piece is in: the queue must not hand it out ahead of the older audio
     saved = {}
@@ -112,7 +138,14 @@ async def chunk(request: Request, device: str, start: int, n: int | None = None,
     late = ((" (late audio; queued for transcription)" if T().lang == "en" else "（迟到音频，稍后补转写）")
             if saved.get("late") else "")
     ws.note(f"收到 {device} 的块 {seconds:.1f} s，起于 {dt.datetime.fromtimestamp(start / 1000).strftime('%H:%M:%S')}{late}", "warn" if late else "info")
-    return {"seconds": round(seconds, 2), "slice": slices()}
+    out = {"seconds": round(seconds, 2), "slice": slices()}
+    if glance:  # only a phone with 设置 › 锁屏显示对话内容 on: the others pay nothing for it
+        try:
+            if t := await anyio.to_thread.run_sync(talk, device, limiter=threads.DB):
+                out["talk"] = t
+        except Exception:  # the lock screen's line is no reason to have the piece sent again
+            log.exception("talk %s", device)
+    return out
 
 
 @router.post("/api/chunks/end")
@@ -229,13 +262,73 @@ async def calls(since: str):
 @router.get("/api/perf")
 async def perf_day(day: str):
     """A day's (YYYY-MM-DD) performance rows in this tenant's store, oldest first (perf.day): {stalls, samples, requests,
-    pieces}; the event loop's stalls and the process's minutes are in the first tenant's only."""
+    pieces, client}; the event loop's stalls and the process's minutes are in the first tenant's only."""
     try:
         dt.date.fromisoformat(day)
     except ValueError:
         raise HTTPException(400, "day is YYYY-MM-DD")
     # thousands of rows: read and encoded off the event loop (FastAPI's own encoding of a list that long takes ~20 ms on it)
     body = await anyio.to_thread.run_sync(lambda: json.dumps(perf.day(db.conn(), day), ensure_ascii=False), limiter=threads.DB)
+    return Response(body, media_type="application/json")
+
+
+CLIENT_PERF_MAX_BYTES = 65536
+
+
+@router.post("/api/perf/client")
+async def perf_client_ingest(request: Request):
+    """Ingest a sanitized batch of frontend and WebView profiling events when this tenant has client_perf enabled.
+    Accepts application/json or same-origin text/plain (for navigator.sendBeacon); rejects when client_perf is off."""
+    if not T().client_perf:
+        raise HTTPException(403, "client_perf is off for this tenant")
+    # Guard cookie-authenticated simple POSTs (e.g. sendBeacon text/plain) against cross-site submissions
+    if not request.headers.get("authorization", "").lower().startswith("bearer "):
+        if request.headers.get("sec-fetch-site") == "cross-site":
+            raise HTTPException(403, "cross-site client perf rejected")
+        origin = request.headers.get("origin")
+        host = request.headers.get("host")
+        if origin and host:
+            from urllib.parse import urlparse
+            if urlparse(origin).netloc.lower() != host.lower():
+                raise HTTPException(403, "cross-origin client perf rejected")
+    if (cl := request.headers.get("content-length")) is not None:
+        try:
+            n = int(cl)
+        except ValueError:
+            raise HTTPException(400, "invalid Content-Length")
+        if n < 0:
+            raise HTTPException(400, "invalid Content-Length")
+        if n > CLIENT_PERF_MAX_BYTES:
+            raise HTTPException(413, "payload too large")
+    raw = await request.body()
+    if len(raw) > CLIENT_PERF_MAX_BYTES:
+        raise HTTPException(413, "payload too large")
+    try:
+        body = json.loads(raw) if raw else {}
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise HTTPException(400, "invalid JSON")
+    events = body.get("events") if isinstance(body, dict) else (body if isinstance(body, list) else None)
+    if not isinstance(events, list):
+        raise HTTPException(400, "events list required")
+    accepted = await anyio.to_thread.run_sync(perf.ingest_client, events, limiter=threads.DB)
+    return {"accepted": accepted}
+
+
+@router.get("/api/perf/client")
+async def perf_client_day(day: str, kind: str | None = None, limit: int = 500):
+    """A day's (YYYY-MM-DD) sanitized client profiling summary and events in this tenant's store."""
+    try:
+        dt.date.fromisoformat(day)
+    except ValueError:
+        raise HTTPException(400, "day is YYYY-MM-DD")
+    if kind is not None and kind not in perf.CLIENT_KINDS:
+        raise HTTPException(400, "unknown kind")
+    if not 1 <= limit <= 2000:
+        raise HTTPException(400, "limit must be between 1 and 2000")
+    body = await anyio.to_thread.run_sync(
+        lambda: json.dumps(perf.client_day(db.conn(), day, kind, limit), ensure_ascii=False),
+        limiter=threads.DB,
+    )
     return Response(body, media_type="application/json")
 
 
@@ -249,10 +342,10 @@ async def upgrades(device: str, since: str):
 @router.get("/api/client-config")
 async def client_config():
     """What the apps ask on start and while recording: piece lengths per app state (the server changes them without
-    a new build; short pieces in front make drafts quick, long ones in the background save requests). The lengths now
-    (slices()), shortened while the live page is open, the same as /api/chunks answers: the app's poll never undoes
-    them."""
-    return {"slice": slices()}
+    a new build; short pieces in front make drafts quick, long ones in the background save requests) and whether
+    opt-in client profiling (client_perf) is enabled for this tenant. The lengths now (slices()), shortened while the
+    live page is open, the same as /api/chunks answers: the app's poll never undoes them."""
+    return {"slice": slices(), "client_perf": T().client_perf}
 
 
 @router.get("/api/app-setup")

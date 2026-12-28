@@ -3,7 +3,7 @@
 // and fileName under plain node
 import { t } from "../i18n.ts";
 import { hhmm, hhmmss, mediaKind, type Conversation, type Row } from "./api.ts";
-import { inApp } from "./app.ts";
+import { foreignWebView, hasNative, inApp, platformOf } from "./app.ts";
 import { copyText } from "./clipboard.ts";
 import { speakerLabel } from "./speakers.ts";
 import { toast } from "./toast.ts";
@@ -77,8 +77,9 @@ export function toSrt(c: Conv) {
     .join("\n");
 }
 
-// AllDayRec-2026-12-01-1405.txt: the date and time it started, no title or names (they go wherever the file is sent)
-export const fileName = (c: Pick<Conv, "start">, ext: "txt" | "srt") =>
+// AllDayRec-2026-12-01-1405.txt: the date and time it started, no title or names (they go wherever the file is sent);
+// the server names the audio so too (routes_audio.py conversation_audio)
+export const fileName = (c: Pick<Conv, "start">, ext: "txt" | "srt" | AudioFmt) =>
   `AllDayRec-${c.start.slice(0, 10)}-${c.start.slice(11, 13)}${c.start.slice(14, 16)}.${ext}`;
 
 // 复制全文, inside the tap
@@ -97,12 +98,18 @@ export async function copyAll(text: string) {
 // is https only, Android's WebView has none), else the text is copied, said so (an SRT's toast says it is the
 // subtitles that were copied). Cancelling the sheet does nothing
 export async function save(name: string, text: string) {
+  if (foreignWebView(navigator.userAgent, hasNative())) {
+    // another app's WebView saves nothing: keep the copy, and say where a file can be had
+    try {
+      await copyText(text);
+      return toast(t("export.copiedOpenInBrowser"), { ms: 6000 });
+    } catch {
+      return toast(t("export.openInBrowser"), { ms: 6000 });
+    }
+  }
   if (!inApp) {
     const url = URL.createObjectURL(new Blob([text], { type: "application/octet-stream" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = name;
-    a.click();
+    download(url, name);
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
     return;
   }
@@ -120,4 +127,81 @@ export async function save(name: string, text: string) {
   } catch {
     toast(t("export.copyFailed"));
   }
+}
+
+export function download(url: string, name: string) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+}
+
+// 导出音频 (the ⋯ menu): the conversation's recording as a file the server makes (routes_audio.py), m4a or wav, at
+// most 3 hours. How it reaches the person (ua: the user agent, channel: the app's AllDayRec channel is there):
+// - download: a browser (the token's cookie goes along);
+// - app: an app from NATIVE_AUDIO on downloads it to a file and shares it itself (app.ts shareAudio, home.dart);
+// - share: an older iOS app over https fetches it into the page, then a second tap shares it (navigator.share needs a
+//   tap, which a fetch of megabytes outlives); m4a only: a WAV of hours in the WebView's memory can bring the page down;
+// - update: any other older app (Android's WebView has no share, iOS's none over http), which ignores share-audio;
+// - browser: another app's WebView (foreignWebView)
+export type AudioFmt = "m4a" | "wav";
+export const AUDIO_MAX_MS = 3 * 3600_000; // the server's EXPORT_MAX_S
+export const audioUrl = (id: string, fmt: AudioFmt) => `/api/conversation/${encodeURIComponent(id)}/audio?fmt=${fmt}`;
+const NATIVE_AUDIO = 1_006_041; // 1.6.41: the first app with share-audio
+export function audioWay(ua: string, https: boolean, channel: boolean) {
+  const app = platformOf(ua);
+  if (!app) return "download";
+  if (foreignWebView(ua, channel)) return "browser";
+  const [a = 0, b = 0, c = 0] = (/AllDayRecApp\/(\d+)\.(\d+)\.(\d+)/.exec(ua) ?? []).slice(1).map(Number);
+  if (a * 1_000_000 + b * 1000 + c >= NATIVE_AUDIO) return "app";
+  return app === "ios" && https ? "share" : "update";
+}
+export const AUDIO_TIMEOUT_MS = 15 * 60_000; // the page's fetch (way share), and the app's download: then it failed
+
+// 导出音频 while the file is fetched (way share): the server encodes the whole m4a before it sends the response
+// headers (routes_audio.py Encoded), then the bytes come with a Content-Length when it sends one.
+export type AudioProgress =
+  | { phase: "generating"; seconds: number }
+  | { phase: "downloading"; bytes: number; total: number | null };
+
+export const audioProgressText = (p: AudioProgress) => {
+  if (p.phase === "generating") return t("exportAudio.generating", { seconds: p.seconds });
+  const mb = (p.bytes / 1e6).toFixed(1);
+  if (p.total == null || !Number.isFinite(p.total) || p.total <= 0) return t("exportAudio.downloadingOnly", { mb });
+  const pct = Math.min(100, Math.max(0, Math.round((p.bytes * 100) / p.total)));
+  return t("exportAudio.downloadingTotal", { mb, total: (p.total / 1e6).toFixed(1), pct });
+};
+
+// The response's bytes, one reported step at a time: the Content-Length's total (null without a usable one) with
+// each count; no stream to read, the whole blob at once.
+export async function readAudio(r: Response, onBytes: (bytes: number, total: number | null) => void): Promise<Blob> {
+  const length = Number(r.headers.get("content-length"));
+  const total = Number.isFinite(length) && length > 0 ? length : null;
+  if (!r.body) {
+    const blob = await r.blob();
+    onBytes(blob.size, total);
+    return blob;
+  }
+  const reader = r.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  onBytes(0, total);
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    bytes += value.byteLength;
+    onBytes(bytes, total);
+  }
+  return new Blob(chunks as BlobPart[]);
+}
+
+// The fetch's signal: this export's own abort, plus the old timeout when AbortSignal.timeout exists; without it,
+// no timeout, as before.
+export function audioSignal(ctl: AbortController): AbortSignal {
+  const timeout = AbortSignal.timeout?.(AUDIO_TIMEOUT_MS);
+  if (!timeout) return ctl.signal;
+  if (AbortSignal.any) return AbortSignal.any([ctl.signal, timeout]);
+  timeout.addEventListener("abort", () => ctl.abort(timeout.reason));
+  return ctl.signal;
 }

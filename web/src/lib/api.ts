@@ -1,5 +1,7 @@
 import { i18n, t } from "../i18n.ts";
+import { clearAllSnapshots } from "./snapshot.ts";
 import type { ConvSounds } from "./sounds.ts";
+import { notifyClientPerf, recordApiPerf } from "./webPerf.ts";
 
 export interface Row {
   id: string;
@@ -33,8 +35,12 @@ export const mediaKind = (c: Pick<Conversation, "summary" | "media_view">, r: Ro
 export const MOSTLY_MEDIA = 0.8; // a conversation this much media is greyed as a whole
 export const MIN_SPEECH_S = 60; // server summary.MIN_SPEECH_S: a conversation is analyzed by itself from this much speech on
 // a fragment: too little speech for a summary (its title is its first sentence); the time line folds a day's away
+// an L2 Episode (kind === "episode") is never folded as a fragment
 export const isFragment = (c: Conversation) =>
-  (c.speech_s ?? Infinity) < MIN_SPEECH_S && (c.summary?.media_share ?? 0) < MOSTLY_MEDIA;
+  c.kind !== "episode" && (c.speech_s ?? Infinity) < MIN_SPEECH_S && (c.summary?.media_share ?? 0) < MOSTLY_MEDIA;
+// Route path for a conversation or L2 Episode card / todo / recap link
+export const convPath = (id: string, kind?: string) =>
+  (kind === "episode" || id.startsWith("e") ? "/episode/" : "/c/") + encodeURIComponent(id);
 
 // Rows in order, a run of min or more rows of one kind (kind(r): true or its name, "media" or "broadcast") folded into
 // one line; a shorter run stays, greyed
@@ -68,6 +74,23 @@ export interface Feedback {
 }
 // 完成 / 不对 on a todo (lib/todos.ts)
 export type Mark = "done" | "wrong";
+
+export interface TodoGate {
+  decision: "keep" | "fold";
+  l0_rule?: "l0_due_now" | "l0_same_conv_dup" | "l0_cross_conv_repeat" | null;
+  horizon?: "immediate" | "deferred" | null;
+  status?: "open" | "closed_or_state" | null;
+  audience?: "human" | "explicit_reminder" | "ai_command" | "media_or_test" | null;
+  relation?: "me" | "to_me" | "third_party" | null;
+  specificity?: "concrete" | "vague" | null;
+  reason?: string;
+  model?: string | null;
+  prompt_version?: number | null;
+  fail_open?: boolean;
+  judged_at?: string;
+  restored?: boolean;
+  restored_at?: string | null;
+}
 
 export interface At {
   at: string | null;
@@ -105,6 +128,7 @@ export interface Summary {
     mark?: Mark | null;
     done_hint?: DoneHint | null;
     auto?: AutoMark | null;
+    gate?: TodoGate | null;
   })[];
   ai_requests?: (At & { text: string })[];
   ai_spans?: Span[];
@@ -119,8 +143,92 @@ export interface Summary {
   created_at?: string;
 }
 
+export interface SearchHit {
+  id: string;
+  start: string;
+  end: string;
+  speaker?: string | null;
+  text: string;
+  spans: [number, number][];
+  fuzzy?: boolean;
+}
+
+export interface HitSegment {
+  text: string;
+  hit: boolean;
+}
+
+// Slice a hit sentence into plain/highlighted segments, windowing around the first match when long so a 390 px card
+// always shows the matched words instead of clipping them behind an ellipsis.
+export function hitSegments(text: string, spans: [number, number][] = [], maxLen = 88): HitSegment[] {
+  if (!text) return [];
+  const valid = spans
+    .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && a < b && a < text.length && b > 0)
+    .map(([a, b]) => [Math.max(0, a), Math.min(text.length, b)] as [number, number])
+    .sort((x, y) => x[0] - y[0]);
+  let winStart = 0;
+  let winEnd = text.length;
+  if (text.length > maxLen) {
+    if (valid.length && valid[0][0] > Math.floor(maxLen * 0.45)) {
+      winStart = Math.max(0, valid[0][0] - 18);
+    }
+    winEnd = Math.min(text.length, winStart + maxLen);
+    if (valid.length && valid[0][1] > winEnd) {
+      winEnd = Math.min(text.length, Math.max(valid[0][1] + 12, winStart + maxLen));
+    }
+  }
+  const out: HitSegment[] = [];
+  if (winStart > 0) out.push({ text: "…", hit: false });
+  let cur = winStart;
+  for (const [a, b] of valid) {
+    if (b <= cur || a >= winEnd) continue;
+    const s = Math.max(a, cur);
+    const e = Math.min(b, winEnd);
+    if (s > cur) out.push({ text: text.slice(cur, s), hit: false });
+    if (e > s) out.push({ text: text.slice(s, e), hit: true });
+    cur = e;
+  }
+  if (cur < winEnd) out.push({ text: text.slice(cur, winEnd), hit: false });
+  if (winEnd < text.length) out.push({ text: "…", hit: false });
+  return out;
+}
+
+export interface CutMarker {
+  kind: "interruption" | "silence_gap";
+  after_conv: string;
+  before_conv: string;
+  from: string;
+  to: string;
+  duration_s: number;
+  conv_id?: string;
+  title?: string;
+  call_kind?: string;
+  gap_min?: number;
+}
+
+export interface EpisodeMember {
+  id: string;
+  start: string;
+  end: string;
+  speech_s?: number;
+  sentences?: number;
+  participants: string[];
+  title?: string;
+  summary?: string;
+}
+
+export interface EpisodeSegment {
+  conv_id: string;
+  start: string;
+  end: string;
+  title?: string;
+  rows: (Row & { conv_id?: string })[];
+}
+
 export interface Conversation {
   id: string;
+  kind?: "episode";
+  episode_id?: string;
   start: string;
   end: string;
   state?: "open" | "closed";
@@ -132,6 +240,25 @@ export interface Conversation {
   standby?: string[]; // other recorders that stood by in its time (same place): their audio of it is kept
   sounds?: ConvSounds; // its sound tags (lib/sounds.ts); none while the tenant's sound is off, or it has none
   media_view?: boolean; // GET /api/conversation/{id}: the tenant tells media, broadcasts and live apart (each run folded)
+  todo_gate?: "on"; // GET /api/conversation/{id}: todo_gate is 'on' (conversation page folds gated todos with restore)
+  hits?: SearchHit[]; // GET /api/search?q=...: Top-2 matched sentences with application-layer highlight spans
+  fuzzy?: boolean; // true when strict match returned 0 and soft bigram recall was used
+  member_ids?: string[];
+  member_count?: number;
+  interruption_count?: number;
+  cut_markers?: CutMarker[];
+}
+
+export interface EpisodeDetail extends Conversation {
+  kind: "episode";
+  episode_id: string;
+  status: "active" | "unmerged";
+  reason?: string;
+  unmerged_at?: string | null;
+  members: EpisodeMember[];
+  segments: EpisodeSegment[];
+  rows: (Row & { conv_id?: string })[];
+  cut_markers: CutMarker[];
 }
 
 export interface LiveTopic {
@@ -190,7 +317,7 @@ export interface DeviceStatus {
 // phone last read it
 export type Recorder = Pick<DeviceStatus, "device" | "audio_end" | "hw"> & { audio_start?: string };
 
-export type Charge = "battery" | "charging" | "full";
+export type Charge = "battery" | "charging" | "full" | "usb_idle";
 export const chargeText = (c: Charge) => t(`api.charge.${c}`);
 // a Feishu bean's charging case, as the bean last read it: out of the case it keeps the level the case had then
 export const caseText = (h?: RecorderStatus | null) =>
@@ -338,6 +465,7 @@ export interface Upgrade {
 export interface Status {
   balance?: Balance | null; // StepFun's prepaid account
   sound_events?: true; // the tenant's sound is on: sound tags, bars and the sound filter (lib/sounds.ts)
+  client_perf?: true; // opt-in client profiling enabled for this tenant (lib/webPerf.ts)
   device?: string | null;
   behind_s?: number | null;
   queued?: number; // uploaded pieces the server has not fed yet, all devices'
@@ -394,14 +522,28 @@ export interface Calls {
 }
 
 // GET /api/recap: the newest daily recap (server recap.py, written each morning for the day before)
+export interface RecapTopic {
+  title: string;
+  at: string | null; // the sentence the topic starts at
+}
+// One conversation in the day's light L1 index (from conversations + summaries, no LLM call)
+export interface RecapIndexEntry {
+  id: string;
+  start: string;
+  end: string;
+  title: string; // empty when its summary is not written yet
+  participants: string[];
+  topics: RecapTopic[];
+}
 export interface Recap {
   date: string;
   conversations: number;
   headline: string;
-  highlights: { text: string; conv: string | null; participants?: string[] }[];
+  highlights: { text: string; conv: string | null; participants?: string[]; at?: string | null }[];
   todos: TodoView[];
   people: { who: string; note: string }[];
   auto?: { closed: number; due: number }; // todos closed automatically that day, mine due the day after
+  index?: RecapIndexEntry[]; // the day's directory; also there on a day without an LLM recap yet (headline empty)
 }
 // One of my todos with where it came from (server db.todo_view): GET /api/todos/due, a recap's todos
 // a todo's due as said: confirmed (that day, for sure) or tentative (大概, 争取, 看情况)
@@ -424,6 +566,7 @@ export type DoneHint = AutoMark;
 export interface Source {
   id: string;
   conv: string;
+  episode_id?: string;
   at?: string | null;
   quote?: string | null;
   title?: string | null;
@@ -437,6 +580,8 @@ export interface TodoView {
   sources?: Source[]; // the same todo said several times: each
   owner?: string; // in GET /api/todos/auto (anyone's)
   conv: string;
+  episode_id?: string | null;
+  source_conv?: string | null;
   text: string; // the summary's
   short?: string; // a recap's wording
   to?: string | null;
@@ -514,17 +659,29 @@ export async function call<T>(path: string, init?: RequestInit): Promise<T> {
 
 // call(), with the response's headers (a list that says in one where it stopped)
 async function request<T>(path: string, init?: RequestInit): Promise<[T, Headers]> {
+  const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const method = init?.method ?? "GET";
+  const elapsed = () => (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
   let r: Response;
   try {
     r = await fetch(path, init);
   } catch (e) {
+    recordApiPerf(path, method, 0, elapsed(), "network");
     throw new ApiError(t("err.network"), `${path}: ${e}`);
   }
   const j = await r.json().catch(() => ({}));
-  if (r.ok) return [j, r.headers];
+  if (r.ok) {
+    if (path.startsWith("/api/status") && j && typeof j === "object") {
+      notifyClientPerf((j as { client_perf?: boolean }).client_perf === true);
+    }
+    recordApiPerf(path, method, r.status, elapsed());
+    return [j, r.headers];
+  }
+  if (r.status === 401) clearAllSnapshots();
   const raw = typeof j.detail === "string" ? j.detail : "";
   const code = /^\[([a-z_]+)\] /.exec(raw)?.[1] ?? "";
   const said = code ? raw.slice(code.length + 3) : raw;
+  recordApiPerf(path, method, r.status, elapsed(), code);
   throw new ApiError(
     r.status === 401
       ? t("err.auth")
@@ -653,13 +810,26 @@ export interface Speaker extends VoiceSet {
   name: string | null;
   suggested: (VoiceSet & { id: string; score: number })[];
 }
+export interface SpeechQuote {
+  conv: string;
+  at: string;
+  quote: string;
+}
+export interface NameEvidence {
+  id: string;
+  name: string;
+  pair: (SpeechQuote & { label: string; kind: NameHint["kind"] })[];
+}
 // the people's cards and how many voices are folded into 其他声音; ?others=1 has the cards of those
 export interface SpeakerList {
+  evidence?: NameEvidence[];
   cards: Speaker[];
   others: number;
 }
 
 export interface Todo {
+  id?: string; // the todo's id (server db.todo_ids) for 完成 / 不对
+  mark?: Mark | null;
   owner?: string;
   to?: string | null;
   text: string;
@@ -719,6 +889,7 @@ export interface Profile {
 }
 
 export interface Person {
+  speech?: SpeechQuote[];
   name: string;
   count: number;
   aliases: string[];

@@ -166,10 +166,6 @@
     }
   },
   "syncIdleHelp": "连上录音设备时在后台自动取回它离线录下的音频，不耽误实时上传",
-  "usbDiskMode": "U 盘模式",
-  "cardAsUsbDisk": "存储卡当 U 盘",
-  "usbDiskHelp": "录音设备插在电脑上时可用，约 20 秒后出现 OMI 盘；期间离线录音暂停",
-  "ejectFirst": "切回前先在电脑上推出 OMI 盘",
   "deviceManagement": "设备管理",
   "unbindAfterSync": "正在取回卡上的录音，取完再解除",
   "unbindSub": "录音设备停止录音，这台手机改用手机麦克风",
@@ -221,6 +217,23 @@
   "updateTakesMinutes": "升级要几分钟：手机放在录音设备旁边，别关 App；期间不录音也不同步",
   "updateFailedHelp": "中途失败、录音设备不见了：插 USB 用 lr.sh flash 刷（升级模式下的录音设备换了地址，再点升级连不上）",
   "startUpdate": "开始升级",
+  "forceLowBatteryAction": "忽略低电继续",
+  "forceLowBatteryTitle": "忽略低电限制继续升级？",
+  "forceLowBatteryBody": "当前电量或电压低于建议值（{min}% / {minVolts} V）。若实际电量不足，升级中途断电会中断更新；仅在确认电量读数异常或设备实际有电时强制继续。",
+  "@forceLowBatteryBody": {
+    "placeholders": {
+      "min": {},
+      "minVolts": {}
+    }
+  },
+  "forceLowBatteryConfirm": "仍要升级",
+  "dfuUsbIdleWarn": "已插电 · 充电异常：虽已插电但电池电量极低或未检出，升级期间切勿碰触充电线以免断电",
+  "dfuUsbIdleWarnNow": "已插电 · 充电异常（当前 {reading}）：虽已插电但电池电量极低或未检出，升级期间切勿碰触充电线以免断电",
+  "@dfuUsbIdleWarnNow": {
+    "placeholders": {
+      "reading": {}
+    }
+  },
   "seconds": "{seconds} 秒",
   "@seconds": {
     "placeholders": {
@@ -414,6 +427,8 @@
   "deviceName": "设备名",
   "deviceNameHelp": "取自系统设置里的手机名称；BLE 录音硬件的音频按硬件名上传",
   "recordingSection": "录音",
+  "lockScreenTalk": "锁屏显示对话内容",
+  "lockScreenTalkHelp": "打开后锁屏、灵动岛和通知上还显示正在进行的对话（人数、已说时长、话题）和纪要、待办数；话题要服务端在手机锁屏时也做实时总结。关闭时它们只显示录音状态",
   "keepRecordings": "本地保留录音",
   "keepRecordingsIos": "上传后存到「文件」App › 我的 iPhone › AllDayRec › recordings › 日期",
   "keepRecordingsAndroid": "上传后存到 Android/data/{dir}/files/recordings/日期/",
@@ -445,6 +460,7 @@
   "onBattery": "用电池",
   "charging": "充电中",
   "charged": "已充满",
+  "chargeAnomaly": "已插电 · 充电异常",
   "caseBattery": "充电仓 {percent}%",
   "@caseBattery": {
     "placeholders": {
@@ -453,8 +469,8 @@
   },
   "cardFullTile": "已满",
   "cardFullSub": "离线录音已停止",
-  "cardUsbTile": "U 盘中",
-  "cardUsbSub": "离线录音暂停",
+  "cardBusyTile": "暂不可用",
+  "cardBusySub": "存储卡暂不可用，请先在电脑上推出并拔掉 USB 线，稍后自动恢复；实时上传照常",
   "cardNoneTile": "没插卡",
   "cardNoneSub": "没插卡或没插好：只能实时上传，手机不在旁边时录不下来",
   "cardErrorTile": "出错",
@@ -466,7 +482,7 @@
   "cardFormattingTile": "格式化中",
   "formatCard": "格式化存储卡",
   "formatCardTitle": "格式化存储卡？",
-  "formatCardBody": "卡上原有的内容会全部清空，没法恢复。\n\n容量 {size}，格式化成 {fs}，约需几十秒；期间录音只走实时上传，请让手机待在录音设备旁边。{fs, select, FAT32{\n\n电脑认 FAT32；不过用录音设备的 U 盘模式接 Mac 时，32 GB 的 FAT32 卡可能挂不上。} other{}}",
+  "formatCardBody": "卡上原有的内容会全部清空，没法恢复。\n\n容量 {size}，格式化成 {fs}，约需几十秒；期间录音只走实时上传，请让手机待在录音设备旁边。",
   "@formatCardBody": {"placeholders": {"size": {"type": "String"}, "fs": {"type": "String"}}},
   "formatCardGo": "清空并格式化",
   "formatCardWait": "正在格式化，约需几十秒，请让手机待在录音设备旁边",
@@ -671,10 +687,10 @@
       "detail": {}
     }
   },
-  "wifiStepAsked": "正在准备 Wi‑Fi 快传…",
-  "wifiStepHotspot": "正在让录音豆开热点…",
-  "wifiStepJoin": "正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入）…",
-  "wifiStepJoinAgain": "正在加入录音豆的 Wi‑Fi…（第 {n} 次）",
+  "wifiStepAsked": "正在准备 Wi‑Fi 快传，加入热点前请先别离开 App…",
+  "wifiStepHotspot": "正在让录音豆开热点，加入前请先别离开 App…",
+  "wifiStepJoin": "正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入，先别离开 App）…",
+  "wifiStepJoinAgain": "正在加入录音豆的 Wi‑Fi，请先别离开 App…（第 {n} 次）",
   "@wifiStepJoinAgain": {
     "placeholders": {
       "n": {}
@@ -748,18 +764,6 @@
       "kb": {}
     }
   },
-  "usbSwitchingOn": "正在切换到 U 盘模式",
-  "usbSwitchingOff": "正在切回录音",
-  "usbNoComputer": "录音设备没接在电脑的 USB 上",
-  "usbFailed": "切换失败 {err}",
-  "@usbFailed": {
-    "placeholders": {
-      "err": {}
-    }
-  },
-  "usbNotYetOn": "还没切到 U 盘模式（录音设备没有及时回应，卡慢时会晚一些；开关跟着录音设备的状态）",
-  "usbStillOn": "还在 U 盘模式（录音设备没有及时回应，卡慢时会晚一些；开关跟着录音设备的状态）",
-  "usbOn": "U 盘模式：电脑上出现 OMI 盘（约 20 秒）；用完先在电脑上推出，再切回",
   "noteRejected": "服务端无法解码一块，已丢弃",
   "noteUploadFailed": "上传失败 {detail}",
   "@noteUploadFailed": {
@@ -873,6 +877,26 @@
       "version": {}
     }
   },
+  "errLowBattery": "录音设备电量过低（现在 {battery}%），需至少 {min}%（3.65 V）或充电后再升级",
+  "@errLowBattery": {
+    "placeholders": {
+      "battery": {},
+      "min": {}
+    }
+  },
+  "errLowBatteryMv": "录音设备电压过低（现在 {volts} V），需至少 {minVolts} V 或充电后再升级",
+  "@errLowBatteryMv": {
+    "placeholders": {
+      "volts": {},
+      "minVolts": {}
+    }
+  },
+  "errLowBatteryUnknown": "录音设备电量过低，需至少 {min}%（3.65 V）或充电后再升级",
+  "@errLowBatteryUnknown": {
+    "placeholders": {
+      "min": {}
+    }
+  },
   "errSha256": "固件下载不完整，再试一次",
   "errZip": "固件包打不开：{detail}",
   "@errZip": {
@@ -913,5 +937,68 @@
   "debugTitle": "打开调试接口？",
   "debugBody": "电脑经 USB 连着这台手机时，电脑上的 Agent 可以操控 App 和录音豆：读文件、开关热点、开始和停止录音、删豆子上的文件、解除绑定。只在这台手机本机上监听，要用屏幕上显示的口令；{hours} 小时后自动关闭。",
   "@debugBody": {"placeholders": {"hours": {"type": "int"}}},
-  "debugTurnOn": "打开"
+  "debugTurnOn": "打开",
+  "audioGenerating": "服务器正在生成音频…（已等 {seconds} 秒）",
+  "@audioGenerating": {"placeholders": {"seconds": {}}},
+  "audioDownloadingTotal": "下载中 {mb} / {total} MB（{pct}%）",
+  "@audioDownloadingTotal": {"placeholders": {"mb": {}, "total": {}, "pct": {}}},
+  "audioDownloadingOnly": "下载中 {mb} MB",
+  "@audioDownloadingOnly": {"placeholders": {"mb": {}}},
+  "audioTooLong": "对话太长，超过 3 小时的不能导出音频",
+  "audioFailed": "没能导出音频，稍后再试",
+  "findRecorders": "查找周边录音豆",
+  "findRecordersSub": "列出附近设备，点响定位并设置别名",
+  "findRecordersHelp": "列出附近扫描到的 AllDayRec 录音硬件，点一下即可让它蜂鸣并红绿爆闪；支持为每台设备设置别名方便区分。",
+  "findRing": "响一下",
+  "findStop": "停止",
+  "findRinging": "响铃中 {seconds}s",
+  "@findRinging": {"placeholders": {"seconds": {"type": "int"}}},
+  "findConnecting": "触发中…",
+  "findCurrentBound": "当前绑定",
+  "findConnectedHere": "当前已连接",
+  "findRecorderAction": "寻找录音豆",
+  "findRecorderSub": "蜂鸣并红绿爆闪，按豆子按键也可立即静音",
+  "aliasEdit": "设置别名",
+  "aliasHint": "例如：04号-黑色自用（留空则清除）",
+  "aliasClear": "清除",
+  "aliasSaved": "已更新别名",
+  "errFindUnsupported": "这台设备的固件暂不支持寻找功能，请先升级固件",
+  "errFindNotFound": "附近未找到该设备，请靠近后重试",
+  "errFindConnectFailed": "无法连接该设备，可能已连着其他手机或距离较远",
+  "errFindTimeout": "连接超时，请靠近设备后重试",
+  "errFindWriteFailed": "发送指令失败，请重试",
+  "errFindBluetoothOff": "请先打开手机蓝牙",
+  "beanBleSlowTitle": "蓝牙受限，约 0.67×",
+  "beanBleSlowBody": "常见于 Apple Watch 或无线 CarPlay 同时连接。可尝试将 Apple Watch 开飞行模式 10 秒后关闭，或改用有线 CarPlay。",
+  "beanBleSlowRecordingTip": "停录后可用 Wi‑Fi 快传补齐积压。",
+  "beanBleSlowWifiCta": "Wi‑Fi 快传",
+  "beanBleSlowDismiss": "知道了",
+  "telemetryConsentTitle": "参与匿名崩溃与性能诊断",
+  "telemetryConsentBody": "仅发送去隐私后的崩溃堆栈与基础运行诊断，不含录音、文字、人名或服务器地址；随时可在设置中关闭或预览原文。",
+  "telemetrySection": "诊断与崩溃报告",
+  "telemetryToggleTitle": "匿名崩溃与性能诊断",
+  "telemetryToggleSub": "仅发送脱敏后的崩溃堆栈与每日匿名健康摘要，不含录音、转写或服务器地址；关闭后立即停止外发。",
+  "telemetryPreviewTitle": "查看上报原文预览",
+  "telemetryPreviewSub": "查看实际发送的诊断心跳与崩溃报告字段",
+  "telemetryPreviewStatus": "当前状态",
+  "telemetryStatusOn": "已开启",
+  "telemetryStatusOff": "已关闭",
+  "telemetryChannelLabel": "分发渠道",
+  "telemetryEndpointLabel": "中转主机",
+  "telemetryLastSentLabel": "最近诊断心跳",
+  "telemetryNotSentYet": "尚未发送",
+  "telemetryTestFlightNote": "TestFlight 试跑版不采集 daily_ephemeral_id（置为 null）。",
+  "telemetryHeartbeatHeading": "每日匿名诊断心跳（Schema v1）",
+  "telemetryCrashHeading": "崩溃报告脱敏示例（白名单重建）",
+  "telemetryCopy": "复制",
+  "telemetryCopied": "已复制原文",
+  "telemetryPreviewLoadFailed": "无法加载预览，请重试",
+  "telemetryRetry": "重试",
+  "beanBleSlowReconnectCta": "尝试重新连接",
+  "beanBleSlowReconnectCooldown": "重新连接（{seconds}s）",
+  "@beanBleSlowReconnectCooldown": {"placeholders": {"seconds": {"type": "int"}}},
+  "beanBleSlowReconnectAsked": "已断开蓝牙，约 15–25 秒后重新连接",
+  "beanBleSlowReconnectCooldownTip": "刚尝试过重新连接，请稍等约 1 分钟后再试",
+  "beanBleSlowReconnectBusy": "当前正在快传或升级固件，暂不重新连接",
+  "beanBleSlowReconnectNotConnected": "录音豆当前未连接，无需重新连接"
 }

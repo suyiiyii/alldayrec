@@ -24,21 +24,28 @@ jobs:
       - run: |  # the Zephyr headers lr_store.c includes, empty: the check defines what it uses
           d=$(mktemp -d) && mkdir -p $d/zephyr/{bluetooth,fs,sys,logging,drivers,random}
           for h in bluetooth/conn bluetooth/gatt bluetooth/uuid fs/fs kernel logging/log sys/byteorder sys/ring_buffer drivers/sensor random/random drivers/sdhc drivers/gpio drivers/spi sys/crc; do touch $d/zephyr/$h.h; done
-          for o in "" -DPHONE=0 -DCARD_OFF=0; do cc -O1 -w $o -I$d -o $d/store_check test/store_check.c && $d/store_check || exit 1; done  # LR-P3, the other boards, LR-P3 with the card left on
+          for o in "" -DPHONE=0 -DCARD_OFF=0 -DBLE_LONG_INT=1 -DCONFIG_LR_CARD_EVERY_MS=30000; do cc -O1 -w $o -I$d -o $d/store_check test/store_check.c && $d/store_check || exit 1; done  # LR-P3, other boards, card left on, BLE long-interval coalescing, R2C 30s batch flush
           cc -w -I$d -o $d/sdhc_check test/sdhc_check.c && $d/sdhc_check  # the SD card's SPI waits (src/sdhc_spi.c)
           cc -O1 -o $d/nand_check test/nand_check.c && $d/nand_check  # the NAND ring log: wrap, bad blocks, ECC, power cut at every op (src/nand_log.c)
+          cc -O1 -o $d/nor_check test/nor_check.c && $d/nor_check  # the NOR ring log: wrap, tear recovery (src/nor_log.c)
+          cc -Wall -Wextra -Werror -O1 -o $d/vad_check test/vad_check.c && $d/vad_check  # pre-codec online/offline VAD + pre-roll + keepalive (src/lr_vad.h)
+          cc -Wall -Wextra -Werror -O1 -o $d/link_param_check test/link_param_check.c && $d/link_param_check  # BLE long-interval state machine + iOS rules + fallback (src/link_param.h)
           mkdir -p $d/zephyr/storage $d/hal && touch $d/zephyr/fs/fcb.h $d/zephyr/storage/flash_map.h $d/hal/nrf_power.h $d/mpsl_temp.h
           cc -w -I$d -o $d/log_check test/log_check.c && $d/log_check  # a second's DROPPED gaps are one record (src/lr_log.c)
-          mkdir -p $d/zephyr/storage $d/zephyr/usb/class $d/hal && touch $d/zephyr/drivers/disk.h $d/zephyr/drivers/uart.h $d/zephyr/storage/disk_access.h $d/zephyr/usb/class/usbd_msc.h $d/zephyr/usb/usbd.h $d/zephyr/sys/iterable_sections.h $d/hal/nrf_power.h
-          cc -w -I$d -o $d/usb_check test/usb_check.c && $d/usb_check  # only a lent card's reads and writes that work keep it lent (src/usb.c)
+          cc -w -DCONFIG_LR_POWER_TRACE_BATCH=1 -I$d -o $d/log_check_batch test/log_check.c && $d/log_check_batch  # batched healthy POWER traces
+          mkdir -p $d/zephyr/usb $d/hal && touch $d/zephyr/drivers/uart.h $d/zephyr/usb/usbd.h $d/zephyr/sys/iterable_sections.h $d/hal/nrf_power.h
+          cc -w -I$d -o $d/usb_check test/usb_check.c && $d/usb_check  # CDC 1200 bps touch and VBUS charge detection (src/usb.c)
           cc -o $d/led_check test/led_check.c && $d/led_check  # the one-LED boards' flash codes (src/led_code.h)
           cc -o $d/power_check test/power_check.c && $d/power_check  # when a low battery turns it off (src/lr_power.h)
+          mkdir -p $d/zephyr/{bluetooth,sys,drivers} $d/hal $d/haly && touch $d/hal/nrf_gpio.h $d/hal/nrf_power.h $d/nrfx_power.h $d/zephyr/bluetooth/conn.h $d/zephyr/bluetooth/hci.h $d/zephyr/kernel.h $d/zephyr/sys/atomic.h $d/zephyr/drivers/sensor.h $d/haly/nrfy_gpio.h $d/zephyr/devicetree.h
+          cc -w -I$d -o $d/power_rt_check test/power_rt_check.c && $d/power_rt_check  # runtime charge debounce, cold-start guard, USB POWER log, pof_mask_cnt, PDM_CLK sleep (src/lr_power.c)
           cc -o $d/switch_check test/switch_check.c && $d/switch_check  # LR-P3's switch debounce, LR-N5-S's key (src/lr_switch.h)
           cc -o $d/card_check test/card_check.c && $d/card_check  # a card that does not mount: blank or a volume all the same (src/card_marks.h)
           cc -o $d/health_check test/health_check.c && $d/health_check  # the mic's HEALTH counts (src/mic_health.h)
           cc -o $d/mic_ring_check test/mic_ring_check.c && $d/mic_ring_check  # the mic's buffers left out are a gap in the frame numbers (src/mic_ring.h)
           cc -o $d/hpf_check test/hpf_check.c -lm && $d/hpf_check  # high-pass filter response and state (src/hpf.h)
           cc -Wall -o $d/buzzer_check test/buzzer_check.c && $d/buzzer_check  # LR-N5-S's buzzer: <= 20 ms a segment, <= 25 % (src/buzzer_seq.h)
+          cc -Wall -Wextra -Werror -O1 -o $d/find_check test/find_check.c && $d/find_check  # Find-My-Recorder payload parsing, cooldown, and cadence safety (src/lr_find_logic.h)
           mkdir -p $d/zephyr/settings $d/zephyr/drivers/clock_control $d/haly && touch $d/zephyr/settings/settings.h $d/zephyr/devicetree.h $d/hal/nrf_pdm.h $d/haly/nrfy_gpio.h
           touch $d/zephyr/device.h $d/zephyr/drivers/gpio.h $d/zephyr/drivers/clock_control/nrf_clock_control.h $d/nrfx_pdm.h
           cc -w -pthread -I$d -o $d/gain_check test/gain_check.c && $d/gain_check  # the mic's gain: at once, NVS after, a bad record, a GAIN during PDM init (src/mic_gain.c, src/mic.c)
@@ -66,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [n5, n5s, promicro-nand, selftest-n5, promicro-p3-rawpcm, n4-rawpcm, sdmod, expansion, promicro, promicro-p2,
+        variant: [n5, n5s, r2c, promicro-nand, selftest-n5, promicro-p3-rawpcm, n4-rawpcm, sdmod, expansion, promicro, promicro-p2,
                   promicro-p3, n4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -101,10 +108,10 @@ jobs:
         run: |
           c=build/lr-$VARIANT/zephyr/.config
           grep -E '^(# )?CONFIG_(SOC_DCDC_NRF52X(_HV)?|LR_SWITCH(_OPEN_ON|_KEY|_KEY_LONG_MS|_KEY_OFF_MV)?|LR_MIC_GAIN)[= ]' "$c"
-          # the switch only where one is fitted; LR-N5-S's SW1 is a momentary key (lr_switch.c), on no other board
-          case "${VARIANT%-rawpcm}" in n4|n5|promicro-p3|n5s) sw=y ;; *) sw=n ;; esac
+          # the switch only where one is fitted; LR-N5-S and R2C SW1 is a momentary key (lr_switch.c), on no other board
+          case "${VARIANT%-rawpcm}" in n4|n5|promicro-p3|n5s|r2c) sw=y ;; *) sw=n ;; esac
           if [ $sw = y ]; then grep -qx CONFIG_LR_SWITCH=y "$c"; elif grep -q '^CONFIG_LR_SWITCH=y' "$c"; then exit 1; fi
-          if [ "$VARIANT" = n5s ]; then grep -qx CONFIG_LR_SWITCH_KEY=y "$c"; grep -qx CONFIG_LR_SWITCH_KEY_LONG_MS=2000 "$c"
+          if [ "$VARIANT" = n5s ] || [ "$VARIANT" = r2c ]; then grep -qx CONFIG_LR_SWITCH_KEY=y "$c"; grep -qx CONFIG_LR_SWITCH_KEY_LONG_MS=2000 "$c"
             grep -qx CONFIG_LR_SWITCH_KEY_OFF_MV=3600 "$c"
           elif grep -q '^CONFIG_LR_SWITCH_KEY=y' "$c"; then exit 1; fi
           if [ "${VARIANT%-rawpcm}" = n4 ]; then  # what lr_release.py checks before an LR-N4 upload
@@ -114,6 +121,26 @@ jobs:
             grep -qx CONFIG_LR_BUZZER=y "$c"
             grep -qx CONFIG_LR_BUZZER_DUTY_MAX=0 "$c"
             grep -qx 'CONFIG_BT_DIS_MODEL="LR-N5S"' "$c"
+          elif [ "$VARIANT" = r2c ]; then  # R2C 1.2: Normal Voltage 3.0 V (REG1 DCDC on, REG0 HV DCDC off), SPI NOR, b2plus power settings
+            grep -qx CONFIG_SOC_DCDC_NRF52X=y "$c"
+            if grep -q '^CONFIG_SOC_DCDC_NRF52X_HV=y' "$c"; then exit 1; fi
+            grep -qx CONFIG_LR_NOR=y "$c"
+            grep -qx CONFIG_LR_SPIM3_PM=y "$c"
+            grep -qx CONFIG_LR_OFFLINE_VAD=y "$c"
+            grep -qx CONFIG_LR_PRECODEC_VAD=y "$c"
+            grep -qx CONFIG_LR_ONLINE_VAD=y "$c"
+            grep -qx CONFIG_LR_BLE_LONG_INTERVAL=y "$c"
+            grep -qx CONFIG_LR_BLE_BONDED_ADV_MIN=1200 "$c"
+            grep -qx CONFIG_LR_BLE_BONDED_ADV_MAX=1600 "$c"
+            grep -qx CONFIG_BT_CTLR_TX_PWR_ANTENNA=4 "$c"
+            grep -qx CONFIG_LR_OPUS_COMPLEXITY=0 "$c"
+            grep -qx CONFIG_LR_CARD_EVERY_MS=30000 "$c"
+            grep -qx CONFIG_LR_BATTERY_REFRESH_MS=60000 "$c"
+            grep -qx CONFIG_LR_POWER_REUSE_ADC=y "$c"
+            grep -qx CONFIG_LR_POWER_TRACE_BATCH=y "$c"
+            grep -qx CONFIG_LR_MAIN_LOOP_BATT_MS=1000 "$c"
+            grep -qx CONFIG_LR_MIC_GAIN=0x38 "$c"
+            grep -qx 'CONFIG_BT_DIS_MODEL="LR-R2C"' "$c"
           else  # DCDC on as before (main.c set DCDCEN and DCDCEN0 on every board till the SoC's init alone did), and
             # an LR-N4 check that refuses this build; one command a line: bash -e ignores a failure before && or after !
             grep -qx CONFIG_SOC_DCDC_NRF52X=y "$c"
@@ -122,8 +149,19 @@ jobs:
             if grep -q '^CONFIG_LR_SWITCH_OPEN_ON=y' "$c"; then exit 1; fi
             python3 -c 'import lr_release, sys; assert lr_release.unfit("n4", open(sys.argv[1]).read())' "$c"
           fi
+          if [ "$VARIANT" != r2c ]; then
+            grep -qx CONFIG_BT_CTLR_TX_PWR_ANTENNA=8 "$c"
+            grep -qx CONFIG_LR_OPUS_COMPLEXITY=3 "$c"
+            grep -qx CONFIG_LR_CARD_EVERY_MS=10000 "$c"
+            grep -qx CONFIG_LR_BATTERY_REFRESH_MS=15000 "$c"
+            grep -qx CONFIG_LR_BLE_BONDED_ADV_MIN=160 "$c"
+            grep -qx CONFIG_LR_BLE_BONDED_ADV_MAX=240 "$c"
+            if grep -q '^CONFIG_LR_POWER_REUSE_ADC=y' "$c"; then exit 1; fi
+            if grep -q '^CONFIG_LR_POWER_TRACE_BATCH=y' "$c"; then exit 1; fi
+          fi
+          case "$VARIANT" in n5|n5s|promicro-nand) grep -qx CONFIG_LR_SPIM3_PM=y "$c" ;; esac
       - name: The boards selftest.py flash gives this build to
-        if: "!endsWith(matrix.variant, '-rawpcm')"
+        if: "!endsWith(matrix.variant, '-rawpcm') && matrix.variant != 'r2c'"
         env:
           VARIANT: ${{ matrix.variant }}
         run: |  # only its own board (the XIAO's: none), read from the real build; an LR-N5 without L1 never a DCDC build

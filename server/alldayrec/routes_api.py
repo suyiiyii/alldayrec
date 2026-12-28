@@ -3,6 +3,7 @@ endpoint, recaps and todos, tags, feedback and summaries redone."""
 import datetime as dt
 import json
 import logging
+import math
 import time
 import uuid
 
@@ -17,16 +18,20 @@ from alldayrec import asr
 from alldayrec import audio
 from alldayrec import colocate
 from alldayrec import db
+from alldayrec import episodes
 from alldayrec import live
 from alldayrec import local_asr
+from alldayrec import local_terms
 from alldayrec import mcp_server
 from alldayrec import mcp_links
 from alldayrec import qwen_stream
+from alldayrec import recap
 from alldayrec import sound_events
 from alldayrec import split
 from alldayrec import summary
 from alldayrec import tenant
 from alldayrec import threads
+from alldayrec import ws
 from alldayrec.core import conversation_rows, find_conversation, queue_summary, tag_counts
 from alldayrec.monitor import status
 from alldayrec.summaries import write_recap
@@ -101,10 +106,19 @@ async def sentences(date: str | None = None):
 @router.get("/api/conversations")
 async def conversations(date: str | None = None):
     day = dt.date.fromisoformat(date) if date else dt.date.today()
-    closed = db.conversations(day.isoformat(), (day + dt.timedelta(days=1)).isoformat())
-    return await anyio.to_thread.run_sync(sound_events.with_tags, closed + [
-        {**st.conversation, "state": "open"} for st in T().devices.values() if st.conversation and st.conversation["start"][:10] == day.isoformat()],
-        limiter=threads.DB)
+    open_convs = [
+        {**st.conversation, "state": "open"}
+        for st in T().devices.values()
+        if st.conversation and st.conversation["start"][:10] == day.isoformat()
+    ]
+
+    def _load():
+        closed = db.conversations(day.isoformat(), (day + dt.timedelta(days=1)).isoformat())
+        if episodes.enabled():
+            closed = episodes.fold_day_conversations(closed)
+        return sound_events.with_tags(closed + open_convs)
+
+    return await anyio.to_thread.run_sync(_load, limiter=threads.DB)
 
 
 @router.get("/api/days")
@@ -127,18 +141,75 @@ async def calendar():
 
 @router.get("/api/search")
 async def search(response: Response, q: str = "", tag: str = "", who: str = "", after: str = "", before: str = "", limit: int = 30,
-                 sound: str = ""):
-    """db.search; `before` is the start of the last one already shown. sound (music, vehicle, quiet): only those with
-    that sound tag (sound_events.search; the tenant's sound off: ignored). Looking at only so many conversations per
-    call, it may stop before `limit`: then the header X-Searched-To is where it stopped, the `before` to go on with."""
+                 sound: str = "", sort: str = "", exact: int = 0):
+    """db.search; `before` is the start of the last one already shown. When q is non-empty, sort defaults to
+    `relevance` (or `time`), and each conversation includes Top-2 `hits`. sound (music, vehicle, quiet): only those
+    with that sound tag (sound_events.search; the tenant's sound off: ignored). When `sound` is set, `sort` is
+    ignored and conversations are always scanned newest-first so `X-Searched-To` pagination stays exact. Looking at
+    only so many conversations per call, it may stop before `limit`: then the header X-Searched-To is where it
+    stopped, the `before` to go on with."""
+    if sort not in ("", "relevance", "time"):
+        raise HTTPException(400, "sort is relevance or time")
     if sound and sound_events.model():
         if sound not in ("music", "vehicle", "quiet"):
             raise HTTPException(400, "sound is music, vehicle or quiet")
-        cs, to = await anyio.to_thread.run_sync(sound_events.search, sound, q, tag, who, after, before, limit, limiter=threads.DB)
+        cs, to = await anyio.to_thread.run_sync(
+            lambda: sound_events.search(sound, q, tag, who, after, before, limit, True, sort=sort, exact=bool(exact)),
+            limiter=threads.DB,
+        )
+        if episodes.enabled():
+            cs = await anyio.to_thread.run_sync(
+                lambda: episodes.fold_day_conversations(cs, descending=True),
+                limiter=threads.DB,
+            )
         if to:
             response.headers["X-Searched-To"] = to
         return cs
-    return await anyio.to_thread.run_sync(sound_events.with_tags, db.search(q, tag, who, after, before, limit), limiter=threads.DB)
+    return await anyio.to_thread.run_sync(
+        lambda: episodes.search_with_episodes(
+            q, tag, who, after, before, limit, local=True, sort=sort, exact=bool(exact), with_sound_tags=True
+        ),
+        limiter=threads.DB,
+    )
+
+
+@router.get("/api/transcript/window")
+async def transcript_window(
+    conv_id: str | None = None,
+    at: str | None = None,
+    device: str | None = None,
+    rowid: int | None = None,
+    sentence_id: str | None = None,
+    before_n: int = 5,
+    after_n: int = 5,
+    around_s: float | None = None,
+):
+    """Context window around a hit sentence or timestamp on a single device (db.context_window).
+    When around_s is provided, time-based windowing (clamped to [0, 300] s) takes precedence over before_n/after_n."""
+    if rowid is None and not sentence_id and not at and not conv_id:
+        raise HTTPException(400, "one of rowid, sentence_id, at or conv_id is required")
+    if before_n < 0 or after_n < 0:
+        raise HTTPException(400, "before_n and after_n must be >= 0")
+    if around_s is not None and (not math.isfinite(around_s) or around_s < 0):
+        raise HTTPException(400, "around_s must be finite and >= 0")
+    if at is not None:
+        try:
+            db._normalize_at(at)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+    return await anyio.to_thread.run_sync(
+        lambda: db.context_window(
+            conv_id=conv_id,
+            at=at,
+            device=device,
+            before_n=before_n,
+            after_n=after_n,
+            around_s=around_s,
+            rowid=rowid,
+            sentence_id=sentence_id,
+        ),
+        limiter=threads.DB,
+    )
 
 
 @router.get("/api/sounds/day")
@@ -424,18 +495,35 @@ async def mcp_links_revoke(link_id: str, request: Request):
 async def recap_get(date: str = ""):
     """A day's recap, the newest one when no day is given; null when there is none. Its todos as the due list has them
     (id, the sentence, whom to), a todo closed since left out; auto: how many todos closed automatically that day
-    (closed) and, on yesterday's, how many of mine are due today (due)."""
+    (closed) and, on yesterday's, how many of mine are due today (due). Always carries the day's light L1 index
+    (conversations and their topics, from conversations + summaries), even on a day without an LLM recap yet, when the
+    answer is the directory alone. Each highlight gets the sentence time it rests on (derived from its conversation's
+    topics/decisions, else its start)."""
     if date:
         r = db.kv(f"recap:{date}")
+        index, by_id = recap.day_data(date)
     else:
         row = db.conn().execute("SELECT value FROM kv WHERE key LIKE 'recap:%' ORDER BY key DESC LIMIT 1").fetchone()
         r = json.loads(row[0]) if row else None
-    if r:
-        closed, shut, al, auto, todos = db.closed_todos(), db.shut_todos(), db.aliases(), db.auto_marks(), []
-        for x in r["todos"]:
-            c, s = db.conversation(x["conv"]), db.summary(x["conv"]) or {}
+        index, by_id = recap.day_data(r["date"]) if r and r.get("date") else ([], {})
+    if not r:
+        if not date or not index:
+            return None
+        r = {"date": date, "conversations": len(index), "headline": "", "highlights": [], "todos": [], "people": []}
+    else:
+        closed, shut, folded, al, auto, todos = db.closed_todos(), db.shut_todos(), db.folded_todos(), db.aliases(), db.auto_marks(), []
+        member_map = db.active_episode_member_map()
+        for x in r.get("todos") or []:
+            xc = x["conv"]
+            if xc in member_map:
+                continue  # member L1 todo superseded by its active L2 episode
+            ep = db.episode(xc) if episodes.enabled() else None
+            if ep and ep.get("status") == "active":
+                c, s = ep, ep.get("summary") or {}
+            else:
+                c, s = db.conversation(xc), db.summary(xc) or {}
             ts = s.get("todos") or []
-            pairs = list(zip(db.todo_ids(x["conv"], ts), ts))
+            pairs = list(zip(db.todo_ids(xc, ts), ts))
             # A pinned ID survives rewording, time changes and renames. Legacy unpinned IDs still need a text match.
             matches = [(i, t) for i, t in pairs if x.get("id") == i == t.get("id")]
             if not matches:
@@ -445,9 +533,11 @@ async def recap_get(date: str = ""):
                 if matches[0][1].get("owner") != "我":  # a resolved action owned by someone else is not an orphan of mine
                     continue
                 v = {**x, **db.todo_view(c, s, *matches[0], closed, al, auto)}
+                if c.get("kind") == "episode":
+                    v["episode_id"] = c["id"]
             else:
                 v = {**x, "id": None} if x.get("id") else x
-            if v.get("id") not in shut:
+            if v.get("id") not in shut and v.get("id") not in folded:
                 todos.append(v)
         r["todos"] = todos
         if r.get("date"):  # due: only yesterday's recap says it (today's), and due_todos reads every summary
@@ -455,8 +545,19 @@ async def recap_get(date: str = ""):
             due = sum(t["due_date"] == nxt for t in db.due_todos(nxt)) if nxt == dt.date.today().isoformat() else 0
             r["auto"] = {"closed": db.auto_closed_on(r["date"]), "due": due}
         for h in r.get("highlights") or []:
-            if h.get("conv") and (c := db.conversation(h["conv"])):
-                h["participants"] = c["participants"]
+            if h.get("conv"):
+                cid = h["conv"]
+                pair = by_id.get(cid)
+                if not pair:
+                    cid = db.resolve_conversation(cid)
+                    pair = by_id.get(cid)
+                if not pair and (c := db.conversation(cid)):
+                    pair = (c, db.summary(cid) or {})
+                if pair:
+                    c, s = pair
+                    h["participants"] = c["participants"]
+                    h["at"] = recap.highlight_at(h.get("text") or "", s, c)
+    r["index"] = index
     return r
 
 
@@ -513,6 +614,32 @@ async def todo_marks(body: dict):
     return {"ids": ids, "mark": mark}
 
 
+@router.put("/api/todos/{todo_id}/restore")
+async def todo_restore(todo_id: str):
+    """Restore a todo folded by todo_gate back into the main lists (tenant "todo_gate": "on")."""
+    if T().todo_gate != "on":
+        raise HTTPException(404, "todo_gate is not on")
+    if not db.todo(todo_id):
+        raise HTTPException(404, "no such todo")
+    row = db.set_todo_restored(todo_id, True)
+    if not row:
+        raise HTTPException(404, "no folded gate for this todo")
+    return {"id": todo_id, "restored": True, "restored_at": row["restored_at"]}
+
+
+@router.delete("/api/todos/{todo_id}/restore")
+async def todo_unrestore(todo_id: str):
+    """Undo a restore on a todo folded by todo_gate, returning it to the folded list (tenant "todo_gate": "on")."""
+    if T().todo_gate != "on":
+        raise HTTPException(404, "todo_gate is not on")
+    if not db.todo(todo_id):
+        raise HTTPException(404, "no such todo")
+    row = db.set_todo_restored(todo_id, False)
+    if not row:
+        raise HTTPException(404, "no folded gate for this todo")
+    return {"id": todo_id, "restored": False, "restored_at": None}
+
+
 @router.post("/api/recap/{date}")
 async def recap_redo(date: str):
     """Write a day's recap again (15-20 s), e.g. after its summaries were redone."""
@@ -540,7 +667,27 @@ async def terms():
     """The 热词和术语 the owner keeps (terms, the latest set first) and the names of the people bank that go with them
     (names, the most recently in a conversation first): the hotwords the ASR engines and the prompts get (db.hotwords)."""
     own = db.terms()
-    return {"terms": own, "names": [w for w in db.hotwords() if w not in set(own)]}
+    result = {"terms": own, "names": [w for w in db.hotwords() if w not in set(own)]}
+    if local_terms.enabled():
+        def entries():
+            return local_terms.entries(db.conn(), db.kv("ignored_local_terms") or [])
+        result["local"] = await anyio.to_thread.run_sync(entries, limiter=threads.DB)
+    return result
+
+
+@router.post("/api/terms/local")
+async def toggle_local_term(body: dict):
+    """Disable (ignored: true) or restore (ignored: false) local search variants for one word. Returns the updated terms."""
+    if not local_terms.enabled():
+        raise HTTPException(404)
+    word, ignored = body.get("word"), body.get("ignored")
+    if not isinstance(word, str) or word not in (*local_terms.TRUSTED, *local_terms.seeds().values()) or not isinstance(ignored, bool):
+        raise HTTPException(400, "bad local term")
+    with db.tx() as c:
+        words = set(db.kv("ignored_local_terms") or [])
+        (words.add if ignored else words.discard)(word.lower())
+        db.put_kv("ignored_local_terms", sorted(words), c)
+    return await terms()
 
 
 @router.post("/api/terms")
@@ -557,6 +704,30 @@ async def term_set(body: dict):
     return await terms()
 
 
+@router.get("/api/episode/{ep_id}")
+async def episode_get(ep_id: str):
+    """One L2 episode with its unified summary, deduplicated todos, cut markers, member list and stitched transcript."""
+    if not episodes.enabled():
+        raise HTTPException(404, "no such episode")
+    detail = await anyio.to_thread.run_sync(episodes.episode_detail, ep_id, limiter=threads.DB)
+    if not detail:
+        raise HTTPException(404, "no such episode")
+    return detail
+
+
+@router.post("/api/episode/{ep_id}/unmerge")
+async def episode_unmerge(ep_id: str):
+    """Idempotent, lossless rollback of an L2 episode back to its original independent L1 conversations."""
+    if not episodes.enabled():
+        raise HTTPException(404, "no such episode")
+    res = await anyio.to_thread.run_sync(episodes.unmerge_episode, ep_id, limiter=threads.DB)
+    if not res:
+        raise HTTPException(404, "no such episode")
+    if not res.get("already_unmerged"):
+        await ws.broadcast({"type": "episode_unmerged", "id": ep_id, "member_ids": res["member_ids"]})
+    return res
+
+
 @router.get("/api/conversation/{conv_id}")
 async def conversation(conv_id: str):
     c = find_conversation(conv_id)
@@ -564,14 +735,19 @@ async def conversation(conv_id: str):
         raise HTTPException(404, "no such conversation")
     conv_id = c["id"]
     s, closed = db.summary(conv_id), db.closed_todos()
-    if s and s.get("todos"):  # each todo with its id and mark, for 完成 / 不对 (/api/todos/{id}/mark), and its automatic one
+    gate_on = T().todo_gate == "on"
+    if s and s.get("todos"):  # each todo with its id and mark, for 完成 / 不对 (/api/todos/{id}/mark), its automatic one, and its gate when on
         auto = db.auto_marks()
-        s["todos"] = [{**t, "id": i, "mark": closed.get(i), **{k: v[k] for v in [db.todo_view(c, s, i, t, closed, {}, auto)] for k in ("done_hint", "auto")}}
+        gates = db.todo_gates(conv_id) if gate_on else {}
+        s["todos"] = [{**t, "id": i, "mark": closed.get(i),
+                       **{k: v[k] for v in [db.todo_view(c, s, i, t, closed, {}, auto)] for k in ("done_hint", "auto")},
+                       **({"gate": db.gate_view(gates.get(i))} if gate_on and i in gates else {})}
                       for i, t in zip(db.todo_ids(conv_id, s["todos"]), s["todos"])]
     tags = await anyio.to_thread.run_sync(sound_events.tags, c, limiter=threads.DB)
     return {**c, "summary": s, "timeline": live.public(t) if (t := db.timeline(conv_id)) else None, "feedback": db.feedback(conv_id),
             "rows": conversation_rows(c), "standby": colocate.stood_by(c.get("device"), c["start"], c["end"]), **({"sounds": tags} if tags else {}),
-            **({"media_view": True} if T().media_view else {})}
+            **({"media_view": True} if T().media_view else {}),
+            **({"todo_gate": "on"} if gate_on else {})}
 
 
 @router.post("/api/conversation/{conv_id}/live")

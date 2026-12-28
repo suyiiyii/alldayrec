@@ -6,7 +6,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -17,7 +19,6 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
-import java.nio.file.Files
 import java.security.KeyStore
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -30,6 +31,7 @@ import kotlin.concurrent.thread
 /** BeanWifi against a fake Net (no Android): the join's outcomes, and its WebSocket against one served here (plain TCP on
  *  127.0.0.1 in place of the bean's pinned TLS, which AndroidNet does). */
 class BeanWifiTest {
+    @get:Rule val tmp = TemporaryFolder()  // deleted after each test, failed or not
     private val endpoint = byteArrayOf(1, 0x2B, 0xA8.toByte(), 0xC0.toByte(), 0xBB.toByte(), 1)  // 192.168.43.1:443
 
     private class Net(val joined: Boolean?, val port: Int = 0, val pin: String? = null, var udpFails: Int = 0,
@@ -52,8 +54,9 @@ class BeanWifiTest {
     }
 
     private val logs = mutableListOf<Pair<String, String>>()
+    private val logFields = mutableListOf<Map<String, Any?>>()  // each log's fields, as `logs`
     private fun wifi(net: Net, readMs: Int = BeanWifi.READ_MS) =
-        BeanWifi("LR-00000000", "0123456789abcdef", net, readMs) { k, t, _, _ -> synchronized(logs) { logs += k to t } }
+        BeanWifi("LR-00000000", "0123456789abcdef", net, readMs) { k, t, _, f -> synchronized(logs) { logs += k to t; logFields += f } }
 
     @Test fun onlyTheBeansEndpoint() {
         val net = Net(true)
@@ -113,7 +116,11 @@ class BeanWifiTest {
         }
         val net = Net(true, server.localPort)
         val w = wifi(net)
-        w.open(endpoint)
+        Bean.Timeline.atJoin = mapOf("hotspot_opens" to 3, "hotspot_gap_ms" to 120_000L, "last_read" to "part", "thermal" to null)  // BeanSync's, at the join
+        try { w.open(endpoint) } finally { Bean.Timeline.atJoin = emptyMap() }
+        val said = synchronized(logs) { logFields[logs.indexOfFirst { it.first == "bean_wifi_socket" && "连上" in it.second }] }
+        assertEquals("the timeline in bean_wifi_socket (SU-722)", listOf(3, 120_000L, "part", true, null),
+            listOf(said["hotspot_opens"], said["hotspot_gap_ms"], said["last_read"], "thermal" in said, said["thermal"]))
         w.send(request)
         repeat(3) { assertArrayEquals(answer, w.receive(5000)) }
         assertThrows(IOException::class.java) { while (true) w.receive(5000) ?: break }
@@ -157,6 +164,68 @@ class BeanWifiTest {
 
     private val server = ServerSocket(0, 4, InetAddress.getLoopbackAddress())
     @org.junit.After fun closeServer() = server.close()
+
+    /** reconnect() (SU-722): the socket let go puts no end in the inbox, what it put and was not read is gone (SU-758),
+     *  the new one's messages come; its own end is the Wi-Fi's, as ever. */
+    @Test fun reconnectKeepsTheInbox() {
+        val answer = byteArrayOf(0x09, 0xFF.toByte()) + ByteArray(12) { it.toByte() }
+        val stale = byteArrayOf(0x09, 0xFF.toByte()) + ByteArray(12) { 7 }
+        val done = java.util.concurrent.CountDownLatch(1)
+        val bean = thread {
+            // a message the phone took in and nobody read (SU-758: not the new socket's), then on till the phone lets it go
+            serve(server) { i, o -> o.write(BeanWifi.frame(0x2, stale, null)); o.flush(); try { while (i.read() >= 0) {} } catch (_: IOException) {} }
+            serve(server) { _, o -> o.write(BeanWifi.frame(0x2, answer, null)); o.flush(); done.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+        }
+        val w = wifi(Net(true, server.localPort))
+        w.open(endpoint)
+        Thread.sleep(500)  // the old socket's message in the inbox
+        w.reconnect()
+        org.junit.Assert.assertArrayEquals("the new socket's message, not the old one's", answer, w.receive(5000))
+        org.junit.Assert.assertNull("no end from the one let go", w.receive(500))
+        done.countDown()
+        assertThrows(IOException::class.java) { w.receive(5000) }
+        w.close(); bean.join(5000)
+    }
+
+    /** wire_log (SU-722): each frame as it was on the wire, the bean's (FIN off then a continuation, unmasked) and the
+     *  phone's (one, masked); the TLS (none here: a plain socket); the TCP every 100 ms. Off: nothing. */
+    @Test fun wireLog() {
+        val answer = byteArrayOf(0x09, 0xFF.toByte()) + ByteArray(40) { it.toByte() }
+        val done = CountDownLatch(1)
+        val bean = thread {
+            serve(server) { i, o ->
+                BeanWifi.readFrame(i)
+                o.write(byteArrayOf(0x02, 4) + answer.copyOfRange(0, 4)); o.write(byteArrayOf(0x80.toByte(), 38) + answer.copyOfRange(4, 42)); o.flush()
+                done.await(5, TimeUnit.SECONDS)
+            }
+        }
+        @Suppress("UNCHECKED_CAST") fun events() = BeanDebug.wireKept()["events"] as List<Map<String, Any?>>
+        try {
+            BeanDebug.set(mapOf("wire_log" to true))
+            val w = wifi(Net(true, server.localPort))
+            w.open(endpoint)
+            w.send(Bean.wifiDone())
+            assertArrayEquals(answer, w.receive(5000))
+            Thread.sleep(350)
+            done.countDown()
+            val e = events()
+            val frames = e.filter { it["t"] == "frame" }.map { listOf(it["dir"], it["op"], it["fin"], it["masked"], it["len"]) }
+            assertEquals(listOf(listOf("out", "text", true, true, Bean.hex(Bean.wifiDone()).length), listOf("in", "binary", false, false, 4), listOf("in", "cont", true, false, 38)), frames)
+            assertEquals("the first 32 bytes, unmasked", Bean.hex(answer.copyOfRange(4, 36)), e.last { it["t"] == "frame" }["head"])
+            val tls = e.single { it["t"] == "tls" }
+            assertEquals(listOf("default", null), listOf(tls["min"], tls["version"]))
+            val tcp = e.filter { it["t"] == "tcp" }
+            assertTrue("about every 100 ms: ${tcp.size}", tcp.size >= 2)
+            assertEquals("the message's bytes in one window", 42L, tcp.sumOf { it["rx_app"] as Long })
+            assertTrue(tcp.all { (it["rcvbuf"] as Int) > 0 && it["srtt_ms"] == null && it["rx_stack"] == null && it.keys.containsAll(BeanDebug.TCP_KEYS) })
+            assertEquals("the keep-alive's sends counted (the test's socket is closed: none)", listOf(0, 0), listOf(tcp.last()["udp_ok"], tcp.last()["udp_fail"]))
+            w.close(); bean.join(5000)
+        } finally { BeanDebug.reset() }
+        val off = thread { serve(server) { i, _ -> try { BeanWifi.readFrame(i) } catch (_: IOException) {} } }
+        val w = wifi(Net(true, server.localPort))
+        w.open(endpoint); w.send(Bean.wifiDone()); w.close(); off.join(5000)
+        assertEquals("off: nothing", 0, events().size)
+    }
 
     /** An answer whose Sec-WebSocket-Accept is not of the phone's key: not that socket, the next one taken. */
     @Test fun anotherAcceptIsRefused() {
@@ -217,7 +286,7 @@ class BeanWifiTest {
 
     /** A certificate of its own, made here (keytool): refused as not the bean's (Pin, what it is), taken when it is the pin. */
     @Test fun tlsPinsTheCertificate() {
-        val dir = Files.createTempDirectory("tls").toFile(); val ks = File(dir, "k.p12")
+        val dir = tmp.newFolder(); val ks = File(dir, "k.p12")
         val keytool = File(System.getProperty("java.home"), "bin/keytool").path
         val p = ProcessBuilder(keytool, "-genkeypair", "-keyalg", "RSA", "-keysize", "2048", "-alias", "bean", "-dname", "CN=bean",
             "-validity", "2", "-storetype", "PKCS12", "-keystore", ks.path, "-storepass", "testpass", "-keypass", "testpass")
@@ -256,6 +325,36 @@ class BeanWifiTest {
         w.open(endpoint)
         assertThrows("ended within the 2 s asked, not a null", IOException::class.java) { w.receive(2000) }
         done.countDown(); w.close(); bean.join(5000)
+    }
+
+    /** SU-748: close() interrupts the reader while it is blocked on the socket (a socket read ignores interrupts, so the
+     *  flag stays set). The messages after that and the end still reach the inbox, and nothing goes uncaught on the
+     *  reader's thread. With inbox.put the reader threw InterruptedException, which ended the app. */
+    @Test fun interruptedReaderStillEnds() {
+        val answer = byteArrayOf(0x09, 0xFF.toByte()) + ByteArray(12) { it.toByte() }
+        val go = CountDownLatch(1)
+        val bean = thread {
+            serve(server) { _, o ->
+                go.await(5, TimeUnit.SECONDS)
+                o.write(BeanWifi.frame(0x2, answer, null))  // binary
+                o.write(BeanWifi.frame(0x1, Bean.hex(answer).toByteArray(), null))  // a frame as hex text
+            }  // then closed: the reader sees the end
+        }
+        val before = Thread.getAllStackTraces().keys
+        val w = wifi(Net(true, server.localPort))
+        w.open(endpoint)
+        val reader = (Thread.getAllStackTraces().keys - before).single { it.name == "bean-wifi-ws" }
+        var uncaught: Throwable? = null
+        reader.setUncaughtExceptionHandler { _, e -> uncaught = e }
+        reader.interrupt()
+        go.countDown()
+        assertArrayEquals("binary after the interrupt", answer, w.receive(5000))
+        assertArrayEquals("hex text after the interrupt", answer, w.receive(5000))
+        assertThrows("the end reached the inbox", IOException::class.java) { w.receive(5000) }
+        assertThrows("and stays there", IOException::class.java) { w.receive(100) }
+        reader.join(5000)
+        assertNull("nothing uncaught on the reader", uncaught)
+        w.close(); bean.join(5000)
     }
 
     /** A write stuck on a bean that reads nothing (small buffers: stuck at once), pinged once it is or not: the reader

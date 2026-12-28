@@ -584,30 +584,6 @@ abstract class AppLocalizations {
   /// **'连上录音设备时在后台自动取回它离线录下的音频，不耽误实时上传'**
   String get syncIdleHelp;
 
-  /// No description provided for @usbDiskMode.
-  ///
-  /// In zh, this message translates to:
-  /// **'U 盘模式'**
-  String get usbDiskMode;
-
-  /// No description provided for @cardAsUsbDisk.
-  ///
-  /// In zh, this message translates to:
-  /// **'存储卡当 U 盘'**
-  String get cardAsUsbDisk;
-
-  /// No description provided for @usbDiskHelp.
-  ///
-  /// In zh, this message translates to:
-  /// **'录音设备插在电脑上时可用，约 20 秒后出现 OMI 盘；期间离线录音暂停'**
-  String get usbDiskHelp;
-
-  /// No description provided for @ejectFirst.
-  ///
-  /// In zh, this message translates to:
-  /// **'切回前先在电脑上推出 OMI 盘'**
-  String get ejectFirst;
-
   /// No description provided for @deviceManagement.
   ///
   /// In zh, this message translates to:
@@ -757,6 +733,42 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'开始升级'**
   String get startUpdate;
+
+  /// No description provided for @forceLowBatteryAction.
+  ///
+  /// In zh, this message translates to:
+  /// **'忽略低电继续'**
+  String get forceLowBatteryAction;
+
+  /// No description provided for @forceLowBatteryTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'忽略低电限制继续升级？'**
+  String get forceLowBatteryTitle;
+
+  /// No description provided for @forceLowBatteryBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前电量或电压低于建议值（{min}% / {minVolts} V）。若实际电量不足，升级中途断电会中断更新；仅在确认电量读数异常或设备实际有电时强制继续。'**
+  String forceLowBatteryBody(Object min, Object minVolts);
+
+  /// No description provided for @forceLowBatteryConfirm.
+  ///
+  /// In zh, this message translates to:
+  /// **'仍要升级'**
+  String get forceLowBatteryConfirm;
+
+  /// No description provided for @dfuUsbIdleWarn.
+  ///
+  /// In zh, this message translates to:
+  /// **'已插电 · 充电异常：虽已插电但电池电量极低或未检出，升级期间切勿碰触充电线以免断电'**
+  String get dfuUsbIdleWarn;
+
+  /// No description provided for @dfuUsbIdleWarnNow.
+  ///
+  /// In zh, this message translates to:
+  /// **'已插电 · 充电异常（当前 {reading}）：虽已插电但电池电量极低或未检出，升级期间切勿碰触充电线以免断电'**
+  String dfuUsbIdleWarnNow(Object reading);
 
   /// No description provided for @seconds.
   ///
@@ -1310,6 +1322,18 @@ abstract class AppLocalizations {
   /// **'录音'**
   String get recordingSection;
 
+  /// No description provided for @lockScreenTalk.
+  ///
+  /// In zh, this message translates to:
+  /// **'锁屏显示对话内容'**
+  String get lockScreenTalk;
+
+  /// No description provided for @lockScreenTalkHelp.
+  ///
+  /// In zh, this message translates to:
+  /// **'打开后锁屏、灵动岛和通知上还显示正在进行的对话（人数、已说时长、话题）和纪要、待办数；话题要服务端在手机锁屏时也做实时总结。关闭时它们只显示录音状态'**
+  String get lockScreenTalkHelp;
+
   /// No description provided for @keepRecordings.
   ///
   /// In zh, this message translates to:
@@ -1388,6 +1412,12 @@ abstract class AppLocalizations {
   /// **'已充满'**
   String get charged;
 
+  /// No description provided for @chargeAnomaly.
+  ///
+  /// In zh, this message translates to:
+  /// **'已插电 · 充电异常'**
+  String get chargeAnomaly;
+
   /// No description provided for @caseBattery.
   ///
   /// In zh, this message translates to:
@@ -1406,17 +1436,17 @@ abstract class AppLocalizations {
   /// **'离线录音已停止'**
   String get cardFullSub;
 
-  /// No description provided for @cardUsbTile.
+  /// No description provided for @cardBusyTile.
   ///
   /// In zh, this message translates to:
-  /// **'U 盘中'**
-  String get cardUsbTile;
+  /// **'暂不可用'**
+  String get cardBusyTile;
 
-  /// No description provided for @cardUsbSub.
+  /// No description provided for @cardBusySub.
   ///
   /// In zh, this message translates to:
-  /// **'离线录音暂停'**
-  String get cardUsbSub;
+  /// **'存储卡暂不可用，请先在电脑上推出并拔掉 USB 线，稍后自动恢复；实时上传照常'**
+  String get cardBusySub;
 
   /// No description provided for @cardNoneTile.
   ///
@@ -1487,7 +1517,7 @@ abstract class AppLocalizations {
   /// No description provided for @formatCardBody.
   ///
   /// In zh, this message translates to:
-  /// **'卡上原有的内容会全部清空，没法恢复。\n\n容量 {size}，格式化成 {fs}，约需几十秒；期间录音只走实时上传，请让手机待在录音设备旁边。{fs, select, FAT32{\n\n电脑认 FAT32；不过用录音设备的 U 盘模式接 Mac 时，32 GB 的 FAT32 卡可能挂不上。} other{}}'**
+  /// **'卡上原有的内容会全部清空，没法恢复。\n\n容量 {size}，格式化成 {fs}，约需几十秒；期间录音只走实时上传，请让手机待在录音设备旁边。'**
   String formatCardBody(String size, String fs);
 
   /// No description provided for @formatCardGo.
@@ -2039,25 +2069,25 @@ abstract class AppLocalizations {
   /// No description provided for @wifiStepAsked.
   ///
   /// In zh, this message translates to:
-  /// **'正在准备 Wi‑Fi 快传…'**
+  /// **'正在准备 Wi‑Fi 快传，加入热点前请先别离开 App…'**
   String get wifiStepAsked;
 
   /// No description provided for @wifiStepHotspot.
   ///
   /// In zh, this message translates to:
-  /// **'正在让录音豆开热点…'**
+  /// **'正在让录音豆开热点，加入前请先别离开 App…'**
   String get wifiStepHotspot;
 
   /// No description provided for @wifiStepJoin.
   ///
   /// In zh, this message translates to:
-  /// **'正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入）…'**
+  /// **'正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入，先别离开 App）…'**
   String get wifiStepJoin;
 
   /// No description provided for @wifiStepJoinAgain.
   ///
   /// In zh, this message translates to:
-  /// **'正在加入录音豆的 Wi‑Fi…（第 {n} 次）'**
+  /// **'正在加入录音豆的 Wi‑Fi，请先别离开 App…（第 {n} 次）'**
   String wifiStepJoinAgain(Object n);
 
   /// No description provided for @wifiStepSocket.
@@ -2155,48 +2185,6 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'{time} 补传录音设备的录音 {kb} KB'**
   String lastSynced(Object time, Object kb);
-
-  /// No description provided for @usbSwitchingOn.
-  ///
-  /// In zh, this message translates to:
-  /// **'正在切换到 U 盘模式'**
-  String get usbSwitchingOn;
-
-  /// No description provided for @usbSwitchingOff.
-  ///
-  /// In zh, this message translates to:
-  /// **'正在切回录音'**
-  String get usbSwitchingOff;
-
-  /// No description provided for @usbNoComputer.
-  ///
-  /// In zh, this message translates to:
-  /// **'录音设备没接在电脑的 USB 上'**
-  String get usbNoComputer;
-
-  /// No description provided for @usbFailed.
-  ///
-  /// In zh, this message translates to:
-  /// **'切换失败 {err}'**
-  String usbFailed(Object err);
-
-  /// No description provided for @usbNotYetOn.
-  ///
-  /// In zh, this message translates to:
-  /// **'还没切到 U 盘模式（录音设备没有及时回应，卡慢时会晚一些；开关跟着录音设备的状态）'**
-  String get usbNotYetOn;
-
-  /// No description provided for @usbStillOn.
-  ///
-  /// In zh, this message translates to:
-  /// **'还在 U 盘模式（录音设备没有及时回应，卡慢时会晚一些；开关跟着录音设备的状态）'**
-  String get usbStillOn;
-
-  /// No description provided for @usbOn.
-  ///
-  /// In zh, this message translates to:
-  /// **'U 盘模式：电脑上出现 OMI 盘（约 20 秒）；用完先在电脑上推出，再切回'**
-  String get usbOn;
 
   /// No description provided for @noteRejected.
   ///
@@ -2402,6 +2390,24 @@ abstract class AppLocalizations {
   /// **'录音设备已经是 {version}，不用再升级'**
   String errSame(Object version);
 
+  /// No description provided for @errLowBattery.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音设备电量过低（现在 {battery}%），需至少 {min}%（3.65 V）或充电后再升级'**
+  String errLowBattery(Object battery, Object min);
+
+  /// No description provided for @errLowBatteryMv.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音设备电压过低（现在 {volts} V），需至少 {minVolts} V 或充电后再升级'**
+  String errLowBatteryMv(Object volts, Object minVolts);
+
+  /// No description provided for @errLowBatteryUnknown.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音设备电量过低，需至少 {min}%（3.65 V）或充电后再升级'**
+  String errLowBatteryUnknown(Object min);
+
   /// No description provided for @errSha256.
   ///
   /// In zh, this message translates to:
@@ -2545,6 +2551,354 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'打开'**
   String get debugTurnOn;
+
+  /// No description provided for @audioGenerating.
+  ///
+  /// In zh, this message translates to:
+  /// **'服务器正在生成音频…（已等 {seconds} 秒）'**
+  String audioGenerating(Object seconds);
+
+  /// No description provided for @audioDownloadingTotal.
+  ///
+  /// In zh, this message translates to:
+  /// **'下载中 {mb} / {total} MB（{pct}%）'**
+  String audioDownloadingTotal(Object mb, Object total, Object pct);
+
+  /// No description provided for @audioDownloadingOnly.
+  ///
+  /// In zh, this message translates to:
+  /// **'下载中 {mb} MB'**
+  String audioDownloadingOnly(Object mb);
+
+  /// No description provided for @audioTooLong.
+  ///
+  /// In zh, this message translates to:
+  /// **'对话太长，超过 3 小时的不能导出音频'**
+  String get audioTooLong;
+
+  /// No description provided for @audioFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'没能导出音频，稍后再试'**
+  String get audioFailed;
+
+  /// No description provided for @findRecorders.
+  ///
+  /// In zh, this message translates to:
+  /// **'查找周边录音豆'**
+  String get findRecorders;
+
+  /// No description provided for @findRecordersSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'列出附近设备，点响定位并设置别名'**
+  String get findRecordersSub;
+
+  /// No description provided for @findRecordersHelp.
+  ///
+  /// In zh, this message translates to:
+  /// **'列出附近扫描到的 AllDayRec 录音硬件，点一下即可让它蜂鸣并红绿爆闪；支持为每台设备设置别名方便区分。'**
+  String get findRecordersHelp;
+
+  /// No description provided for @findRing.
+  ///
+  /// In zh, this message translates to:
+  /// **'响一下'**
+  String get findRing;
+
+  /// No description provided for @findStop.
+  ///
+  /// In zh, this message translates to:
+  /// **'停止'**
+  String get findStop;
+
+  /// No description provided for @findRinging.
+  ///
+  /// In zh, this message translates to:
+  /// **'响铃中 {seconds}s'**
+  String findRinging(int seconds);
+
+  /// No description provided for @findConnecting.
+  ///
+  /// In zh, this message translates to:
+  /// **'触发中…'**
+  String get findConnecting;
+
+  /// No description provided for @findCurrentBound.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前绑定'**
+  String get findCurrentBound;
+
+  /// No description provided for @findConnectedHere.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前已连接'**
+  String get findConnectedHere;
+
+  /// No description provided for @findRecorderAction.
+  ///
+  /// In zh, this message translates to:
+  /// **'寻找录音豆'**
+  String get findRecorderAction;
+
+  /// No description provided for @findRecorderSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'蜂鸣并红绿爆闪，按豆子按键也可立即静音'**
+  String get findRecorderSub;
+
+  /// No description provided for @aliasEdit.
+  ///
+  /// In zh, this message translates to:
+  /// **'设置别名'**
+  String get aliasEdit;
+
+  /// No description provided for @aliasHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'例如：04号-黑色自用（留空则清除）'**
+  String get aliasHint;
+
+  /// No description provided for @aliasClear.
+  ///
+  /// In zh, this message translates to:
+  /// **'清除'**
+  String get aliasClear;
+
+  /// No description provided for @aliasSaved.
+  ///
+  /// In zh, this message translates to:
+  /// **'已更新别名'**
+  String get aliasSaved;
+
+  /// No description provided for @errFindUnsupported.
+  ///
+  /// In zh, this message translates to:
+  /// **'这台设备的固件暂不支持寻找功能，请先升级固件'**
+  String get errFindUnsupported;
+
+  /// No description provided for @errFindNotFound.
+  ///
+  /// In zh, this message translates to:
+  /// **'附近未找到该设备，请靠近后重试'**
+  String get errFindNotFound;
+
+  /// No description provided for @errFindConnectFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'无法连接该设备，可能已连着其他手机或距离较远'**
+  String get errFindConnectFailed;
+
+  /// No description provided for @errFindTimeout.
+  ///
+  /// In zh, this message translates to:
+  /// **'连接超时，请靠近设备后重试'**
+  String get errFindTimeout;
+
+  /// No description provided for @errFindWriteFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'发送指令失败，请重试'**
+  String get errFindWriteFailed;
+
+  /// No description provided for @errFindBluetoothOff.
+  ///
+  /// In zh, this message translates to:
+  /// **'请先打开手机蓝牙'**
+  String get errFindBluetoothOff;
+
+  /// No description provided for @beanBleSlowTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'蓝牙受限，约 0.67×'**
+  String get beanBleSlowTitle;
+
+  /// No description provided for @beanBleSlowBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'常见于 Apple Watch 或无线 CarPlay 同时连接。可尝试将 Apple Watch 开飞行模式 10 秒后关闭，或改用有线 CarPlay。'**
+  String get beanBleSlowBody;
+
+  /// No description provided for @beanBleSlowRecordingTip.
+  ///
+  /// In zh, this message translates to:
+  /// **'停录后可用 Wi‑Fi 快传补齐积压。'**
+  String get beanBleSlowRecordingTip;
+
+  /// No description provided for @beanBleSlowWifiCta.
+  ///
+  /// In zh, this message translates to:
+  /// **'Wi‑Fi 快传'**
+  String get beanBleSlowWifiCta;
+
+  /// No description provided for @beanBleSlowDismiss.
+  ///
+  /// In zh, this message translates to:
+  /// **'知道了'**
+  String get beanBleSlowDismiss;
+
+  /// No description provided for @telemetryConsentTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'参与匿名崩溃与性能诊断'**
+  String get telemetryConsentTitle;
+
+  /// No description provided for @telemetryConsentBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'仅发送去隐私后的崩溃堆栈与基础运行诊断，不含录音、文字、人名或服务器地址；随时可在设置中关闭或预览原文。'**
+  String get telemetryConsentBody;
+
+  /// No description provided for @telemetrySection.
+  ///
+  /// In zh, this message translates to:
+  /// **'诊断与崩溃报告'**
+  String get telemetrySection;
+
+  /// No description provided for @telemetryToggleTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'匿名崩溃与性能诊断'**
+  String get telemetryToggleTitle;
+
+  /// No description provided for @telemetryToggleSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'仅发送脱敏后的崩溃堆栈与每日匿名健康摘要，不含录音、转写或服务器地址；关闭后立即停止外发。'**
+  String get telemetryToggleSub;
+
+  /// No description provided for @telemetryPreviewTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'查看上报原文预览'**
+  String get telemetryPreviewTitle;
+
+  /// No description provided for @telemetryPreviewSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'查看实际发送的诊断心跳与崩溃报告字段'**
+  String get telemetryPreviewSub;
+
+  /// No description provided for @telemetryPreviewStatus.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前状态'**
+  String get telemetryPreviewStatus;
+
+  /// No description provided for @telemetryStatusOn.
+  ///
+  /// In zh, this message translates to:
+  /// **'已开启'**
+  String get telemetryStatusOn;
+
+  /// No description provided for @telemetryStatusOff.
+  ///
+  /// In zh, this message translates to:
+  /// **'已关闭'**
+  String get telemetryStatusOff;
+
+  /// No description provided for @telemetryChannelLabel.
+  ///
+  /// In zh, this message translates to:
+  /// **'分发渠道'**
+  String get telemetryChannelLabel;
+
+  /// No description provided for @telemetryEndpointLabel.
+  ///
+  /// In zh, this message translates to:
+  /// **'中转主机'**
+  String get telemetryEndpointLabel;
+
+  /// No description provided for @telemetryLastSentLabel.
+  ///
+  /// In zh, this message translates to:
+  /// **'最近诊断心跳'**
+  String get telemetryLastSentLabel;
+
+  /// No description provided for @telemetryNotSentYet.
+  ///
+  /// In zh, this message translates to:
+  /// **'尚未发送'**
+  String get telemetryNotSentYet;
+
+  /// No description provided for @telemetryTestFlightNote.
+  ///
+  /// In zh, this message translates to:
+  /// **'TestFlight 试跑版不采集 daily_ephemeral_id（置为 null）。'**
+  String get telemetryTestFlightNote;
+
+  /// No description provided for @telemetryHeartbeatHeading.
+  ///
+  /// In zh, this message translates to:
+  /// **'每日匿名诊断心跳（Schema v1）'**
+  String get telemetryHeartbeatHeading;
+
+  /// No description provided for @telemetryCrashHeading.
+  ///
+  /// In zh, this message translates to:
+  /// **'崩溃报告脱敏示例（白名单重建）'**
+  String get telemetryCrashHeading;
+
+  /// No description provided for @telemetryCopy.
+  ///
+  /// In zh, this message translates to:
+  /// **'复制'**
+  String get telemetryCopy;
+
+  /// No description provided for @telemetryCopied.
+  ///
+  /// In zh, this message translates to:
+  /// **'已复制原文'**
+  String get telemetryCopied;
+
+  /// No description provided for @telemetryPreviewLoadFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'无法加载预览，请重试'**
+  String get telemetryPreviewLoadFailed;
+
+  /// No description provided for @telemetryRetry.
+  ///
+  /// In zh, this message translates to:
+  /// **'重试'**
+  String get telemetryRetry;
+
+  /// No description provided for @beanBleSlowReconnectCta.
+  ///
+  /// In zh, this message translates to:
+  /// **'尝试重新连接'**
+  String get beanBleSlowReconnectCta;
+
+  /// No description provided for @beanBleSlowReconnectCooldown.
+  ///
+  /// In zh, this message translates to:
+  /// **'重新连接（{seconds}s）'**
+  String beanBleSlowReconnectCooldown(int seconds);
+
+  /// No description provided for @beanBleSlowReconnectAsked.
+  ///
+  /// In zh, this message translates to:
+  /// **'已断开蓝牙，约 15–25 秒后重新连接'**
+  String get beanBleSlowReconnectAsked;
+
+  /// No description provided for @beanBleSlowReconnectCooldownTip.
+  ///
+  /// In zh, this message translates to:
+  /// **'刚尝试过重新连接，请稍等约 1 分钟后再试'**
+  String get beanBleSlowReconnectCooldownTip;
+
+  /// No description provided for @beanBleSlowReconnectBusy.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前正在快传或升级固件，暂不重新连接'**
+  String get beanBleSlowReconnectBusy;
+
+  /// No description provided for @beanBleSlowReconnectNotConnected.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音豆当前未连接，无需重新连接'**
+  String get beanBleSlowReconnectNotConnected;
 }
 
 class _AppLocalizationsDelegate

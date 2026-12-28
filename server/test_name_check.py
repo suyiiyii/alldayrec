@@ -72,7 +72,7 @@ def test_earlier_then_together(store):
 
 
 def test_earlier_keeps_the_loop_free(store, monkeypatch):
-    """bank.halves (k-means: 0.5 s for 3000 voices, 2 s more for sklearn's first import) runs in a thread: the other
+    """bank.halves (k-means on 3000 voices) runs in a thread: the other
     requests go on meanwhile; a voice whose card has nothing earlier and unnamed runs none."""
     v = E[1] + E[2]
     c1, c2 = conv(1, "S1", v + 0.1 * E[3]), conv(2, "S1", v + 0.1 * E[4])

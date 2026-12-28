@@ -13,12 +13,47 @@
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/ring_buffer.h>
 
+#include "link_param.h"
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
+#include "offline_vad.h"
+#endif
+#include "lr_find.h"
 #include "lr_log.h"
 #include "lr_power.h"
 #include "mic.h"
 #include "sdcard.h"
-#include "usb.h"
 #include "transport.h"
+
+#ifndef CONFIG_LR_ONLINE_VAD
+#define CONFIG_LR_ONLINE_VAD 0
+#endif
+#ifndef CONFIG_LR_BLE_LONG_INTERVAL
+#define CONFIG_LR_BLE_LONG_INTERVAL 0
+#endif
+#ifndef CONFIG_BT_PERIPHERAL_PREF_MIN_INT
+#define CONFIG_BT_PERIPHERAL_PREF_MIN_INT 24
+#endif
+#ifndef CONFIG_BT_PERIPHERAL_PREF_MAX_INT
+#define CONFIG_BT_PERIPHERAL_PREF_MAX_INT 36
+#endif
+#ifndef CONFIG_BT_PERIPHERAL_PREF_LATENCY
+#define CONFIG_BT_PERIPHERAL_PREF_LATENCY 0
+#endif
+#ifndef CONFIG_BT_PERIPHERAL_PREF_TIMEOUT
+#define CONFIG_BT_PERIPHERAL_PREF_TIMEOUT 400
+#endif
+#ifndef CONFIG_LR_BLE_SLOW_MIN_INT
+#define CONFIG_LR_BLE_SLOW_MIN_INT CONFIG_BT_PERIPHERAL_PREF_MIN_INT
+#endif
+#ifndef CONFIG_LR_BLE_SLOW_MAX_INT
+#define CONFIG_LR_BLE_SLOW_MAX_INT CONFIG_BT_PERIPHERAL_PREF_MAX_INT
+#endif
+#ifndef CONFIG_LR_BLE_SLOW_LATENCY
+#define CONFIG_LR_BLE_SLOW_LATENCY CONFIG_BT_PERIPHERAL_PREF_LATENCY
+#endif
+#ifndef CONFIG_LR_BLE_SLOW_TIMEOUT
+#define CONFIG_LR_BLE_SLOW_TIMEOUT CONFIG_BT_PERIPHERAL_PREF_TIMEOUT
+#endif
 
 LOG_MODULE_REGISTER(lr_store, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -27,9 +62,9 @@ extern uint32_t transport_frame_no;        // transport.c: frames the codec has 
 
 #define DIR "/SD:/LR"
 #define REC_FRAMES 10        // a record per 100 ms: a phone following the stream gets each one as it closes
-// a long offline stretch still ends in files a phone can take one by one; NAND: the ring overwrites whole files, 4 MB
-// at most lost at a time (docs/nand-store.md 6)
-#define SEG_MAX (IS_ENABLED(CONFIG_LR_NAND) ? 4u << 20 : 16u << 20)
+// a long offline stretch still ends in files a phone can take one by one; NAND/NOR: the ring overwrites whole files,
+// 4 MB (NAND) or 256 KB (8 MB NOR, ~1 min per segment -> ~97% usable ring window) at most lost at a time
+#define SEG_MAX (IS_ENABLED(CONFIG_LR_NOR) ? 256u << 10 : IS_ENABLED(CONFIG_LR_NAND) ? 4u << 20 : 16u << 20)
 #define CHUNK 4096           // SD read size while sending a file
 #define RESERVE_KB CONFIG_LR_STORE_RESERVE_KB  // recording stops (-ENOSPC) below this much free space, resumes at twice it
 #define BATCH CONFIG_LR_STORE_BATCH            // finished records kept in RAM until there are this many bytes
@@ -98,7 +133,7 @@ static char card_path[32];
  * While a phone takes the stream (phone mode, below) the batches stay here until it acks them, and the card is left
  * alone. __noinit: a crash or a watchdog reset leaves them for the next boot to write (ring_recover). One writer at a
  * time (stream mutex), one reader at a time (SD mutex): the head moves with the first, the tail with the second. */
-#define RING (IS_ENABLED(CONFIG_LR_STORE_PHONE) ? 44 * 1024 : 16 * 1024)
+#define RING (IS_ENABLED(CONFIG_LR_STORE_PHONE) ? (IS_ENABLED(CONFIG_LR_NOR) ? 36 * 1024 : 44 * 1024) : 16 * 1024)
 #define RING_MAGIC 0x41C3B10C
 static __noinit struct {
     uint32_t magic;
@@ -230,7 +265,7 @@ static int append(uint32_t len)
     int err = 0;
     uint32_t taken = 0;
     bool unsynced = false;
-    if (free_kb < RESERVE_KB && !IS_ENABLED(CONFIG_LR_NAND)) {  // a NAND is never full: the oldest goes
+    if (free_kb < RESERVE_KB && !IS_ENABLED(CONFIG_LR_NAND) && !IS_ENABLED(CONFIG_LR_NOR)) {  // a NAND/NOR ring is never full: the oldest goes
         LOG_ERR("card full (%u KB free): not recording", free_kb);
         lr_log(LR_CARD_FULL, 1, free_kb, 0);
         err = -ENOSPC;
@@ -348,7 +383,10 @@ static void phone_step(void);
  *   44 KB (LR-P3): due when over 31232 B, at the 8th batch (~8 s); it holds 10: ~3 s again.
  * Before the last batch came there was room for 3, so 2 more always fit (~2 s), whatever the frames' sizes (~190 B a
  * frame: 5758 B batches, each written on a 16 KB queue, the 6th on 44 KB). The 10 s: a pause, or a slower stream. */
-#define CARD_EVERY_MS 10000
+#ifndef CONFIG_LR_CARD_EVERY_MS
+#define CONFIG_LR_CARD_EVERY_MS 10000
+#endif
+#define CARD_EVERY_MS CONFIG_LR_CARD_EVERY_MS
 
 static bool card_due(int64_t wrote_at)
 {
@@ -477,13 +515,11 @@ static void next_segment(void)
     restart_segment();
 }
 
-/* A frame from the codec into the stream (the pusher's thread): never waits for the card */
-void lr_store_frame(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap)
+static void store_emit_locked(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap)
 {
     if (len > 255) {
         return;
     }
-    k_mutex_lock(&stream_mtx, K_FOREVER);
     if (rec_count && frame_no > rec_next && !after_gap) {
         dropped += frame_no - rec_next;
         lr_log(LR_DROPPED, 1, frame_no - rec_next, dropped);  // lr_log makes a second's gaps one record
@@ -507,6 +543,50 @@ void lr_store_frame(uint32_t frame_no, const uint8_t *data, uint16_t len, bool a
     rec_len += len;
     rec_count++;
     rec_next = frame_no + 1;
+}
+
+/* A frame from the codec into the stream (the pusher's thread): never waits for the card */
+void lr_store_frame(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap)
+{
+    if (len > 255) {
+        return;
+    }
+    k_mutex_lock(&stream_mtx, K_FOREVER);
+    store_emit_locked(frame_no, data, len, after_gap);
+    k_mutex_unlock(&stream_mtx);
+}
+
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
+static struct offline_vad offline_vad;
+
+static void vad_emit_cb(void *ctx, uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap)
+{
+    (void)ctx;
+    store_emit_locked(frame_no, data, len, after_gap);
+}
+
+void lr_store_frame_vad(uint32_t frame_no, const uint8_t *data, uint16_t len, bool after_gap,
+                        uint16_t mad, uint16_t peak)
+{
+    if (len > 255) {
+        return;
+    }
+    bool live_on = lr_store_live_following();
+    k_mutex_lock(&stream_mtx, K_FOREVER);
+    bool went_silent = offline_vad_feed(&offline_vad, live_on, frame_no, data, len, after_gap,
+                                        mad, peak, vad_emit_cb, NULL);
+    if (went_silent) {
+        flush();  // close and queue the finished speech tail so NOR writes it cleanly and goes back to DPD
+    }
+    k_mutex_unlock(&stream_mtx);
+}
+#endif
+
+/* Flush open record and finished batch after pre-codec VAD enters SILENT or ends a keepalive burst. */
+void lr_store_vad_flush(void)
+{
+    k_mutex_lock(&stream_mtx, K_FOREVER);
+    flush();
     k_mutex_unlock(&stream_mtx);
 }
 
@@ -526,7 +606,7 @@ static void put_sync(uint32_t frame, uint64_t epoch)
 //
 // Commands, handled on the store's own thread: SD access and notifications may block, the BT RX thread must not
 //
-enum { LIST = 1, READ = 2, STOP = 3, DELETE = 4, FORGET = 5, USB_DISK = 6, LOG = 7, ACK = 8, FORMAT = 9, SYNC = 0x10, UNLEND = 0x12, FOLLOW = 0x13, PAUSE = 0x20, GAIN = 0x21, DEBUG = 0x30 };
+enum { LIST = 1, READ = 2, STOP = 3, DELETE = 4, FORGET = 5, USB_DISK = 6, LOG = 7, ACK = 8, FORMAT = 9, SYNC = 0x10, FOLLOW = 0x13, PAUSE = 0x20, GAIN = 0x21, FIND = 0x22, DEBUG = 0x30 };
 struct cmd {
     uint8_t op;
     uint32_t file, offset;
@@ -589,7 +669,7 @@ static ssize_t time_read(struct bt_conn *conn, const struct bt_gatt_attr *attr, 
                          uint16_t offset)
 {
     extern int16_t usb_diag[4];
-    uint8_t v[55];
+    uint8_t v[59];
     sys_put_le16(boot, v);
     sys_put_le32(transport_frame_no, v + 2);
     sys_put_le16(store_err, v + 6);
@@ -611,6 +691,8 @@ static ssize_t time_read(struct bt_conn *conn, const struct bt_gatt_attr *attr, 
     sys_put_le32(lr_sd_sectors / 2, v + 49);  // the card's size, KB, as it answered: FORMAT's code
     v[53] = (int8_t)(mic_gain() - 0x28);      // the mic's gain in force, half dB (0x28: 0 dB)
     v[54] = !mic_gain_kept();                 // bit 0: that gain not (yet) the one NVS keeps
+    sys_put_le16(lr_battery_avg_mv(), v + 55);  // filtered battery voltage (mV, 0 before first sample)
+    sys_put_le16(lr_battery_raw_mv(), v + 57);  // latest unfiltered SAADC battery voltage (mV, 0 before first sample)
     return bt_gatt_attr_read(conn, attr, buf, len, offset, v, sizeof(v));
 }
 
@@ -642,6 +724,18 @@ static ssize_t ctrl_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
     if (c.op == GAIN) {  // never queued, a command would end a READ going on; NVS off this thread (mic_gain.c)
         return len != 2 || mic_set_gain(b[1]) ? BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED) : len;
     }
+    if (c.op == FIND) {  // immediate: buzzer + dual-LED find alert (0: stop, 1..60 s, empty: 30 s)
+        uint8_t sec = 0;
+        if (!lr_find_parse(true, len > 1 ? b + 1 : NULL, len > 1 ? len - 1 : 0, &sec)) {
+            return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+        }
+        if (sec == 0) {
+            lr_find_stop();
+        } else {
+            lr_find_start(sec, false);
+        }
+        return len;
+    }
     if (c.op == ACK && len >= 9) {  // at once too: a command would end a READ going on
         unsigned int key = irq_lock();
         ack_file = c.file;
@@ -652,6 +746,30 @@ static ssize_t ctrl_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
         return len;
     }
     k_msgq_put(&cmds, &c, K_NO_WAIT);
+    return len;
+}
+
+static ssize_t find_write(struct bt_conn *conn, const struct bt_gatt_attr *attr, const void *buf, uint16_t len,
+                          uint16_t offset, uint8_t flags)
+{
+    ARG_UNUSED(attr);
+    ARG_UNUSED(flags);
+    if (offset != 0) {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+    }
+    bool encrypted = bt_conn_get_security(conn) >= BT_SECURITY_L2;
+    if (!encrypted) {
+        lr_cancel_sec_req();
+    }
+    uint8_t sec = 0;
+    if (!lr_find_parse(encrypted, buf, len, &sec)) {
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+    }
+    if (sec == 0) {
+        lr_find_stop();
+    } else {
+        lr_find_start(sec, !encrypted);
+    }
     return len;
 }
 
@@ -675,10 +793,22 @@ BT_GATT_SERVICE_DEFINE(lr_svc,
                        BT_GATT_CHARACTERISTIC(LR_UUID(3), BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_NONE, NULL, NULL, NULL),
                        BT_GATT_CCC(NULL, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE_ENCRYPT),
                        BT_GATT_CHARACTERISTIC(LR_UUID(4), BT_GATT_CHRC_NOTIFY, BT_GATT_PERM_NONE, NULL, NULL, NULL),
-                       BT_GATT_CCC(live_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE_ENCRYPT), );
+                       BT_GATT_CCC(live_ccc, BT_GATT_PERM_READ | BT_GATT_PERM_WRITE_ENCRYPT),
+                       BT_GATT_CHARACTERISTIC(LR_UUID(5),
+                                              BT_GATT_CHRC_WRITE | BT_GATT_CHRC_WRITE_WITHOUT_RESP,
+                                              BT_GATT_PERM_WRITE,
+                                              NULL,
+                                              find_write,
+                                              NULL), );
 #define CTRL_ATTR (&lr_svc.attrs[4])
 #define DATA_ATTR (&lr_svc.attrs[7])
 #define LIVE_ATTR (&lr_svc.attrs[10])
+
+bool lr_store_live_following(void)
+{
+    struct bt_conn *conn = get_current_connection();
+    return conn && bt_gatt_is_subscribed(conn, LIVE_ATTR, BT_GATT_CCC_NOTIFY);
+}
 
 /* LIVE goes out on a thread of its own (live_thread). The pusher only queues a finished record here, never waiting for
  * Bluetooth with the SD mutex held: a notify waits for a TX buffer, and a link that stalls (going down: up to the
@@ -742,33 +872,62 @@ static bool notify(struct bt_conn *conn, const struct bt_gatt_attr *attr, const 
     }
 }
 
-/* The queued records to the phone that follows, split to the MTU, each notify waiting for a TX buffer. Only the
- * link loses a record: one for a link that went (or a phone that unsubscribed) is dropped, and a notify that fails
- * drops the rest of its record; LIVE_LOST x 1 counts them once the queue is empty. A gap the phone fills with READ. */
+/* The queued records to the phone that follows, split to the MTU (or packed up to the MTU when multiple
+ * contiguous records of the same file are already queued, e.g. during long-interval bursts or VAD pre-roll flush),
+ * each notify waiting for a TX buffer. Only the link loses a record: one for a link that went (or a phone that
+ * unsubscribed) is dropped, and a notify that fails drops the rest of its record; LIVE_LOST x 1 counts them once
+ * the queue is empty. A gap the phone fills with READ. */
 static void live_send(void)
 {
     static uint8_t p[8 + 512];
-    struct live_rec h;
-    while (ring_buf_get(&live_rb, (uint8_t *) &h, sizeof(h)) == sizeof(h)) {
+    struct live_rec h, next_h;
+    bool have_next = false;
+    while (have_next || ring_buf_get(&live_rb, (uint8_t *) &h, sizeof(h)) == sizeof(h)) {
+        if (have_next) {
+            h = next_h;
+            have_next = false;
+        }
         struct bt_conn *conn = get_current_connection();
         bool ok = conn && bt_gatt_is_subscribed(conn, LIVE_ATTR, BT_GATT_CCC_NOTIFY);
+        uint32_t lost_recs = 1, lost_bytes = h.len;
         if (ok) {
             conn = bt_conn_ref(conn);
             uint16_t room = MIN(bt_gatt_get_mtu(conn) - 3 - 8, sizeof(p) - 8);
-            for (uint32_t i = 0; i < h.len; i += room) {
-                uint16_t m = MIN(room, h.len - i);
-                ring_buf_get(&live_rb, p + 8, m);  // taken either way: the queue goes on with the next record
+            if (IS_ENABLED(CONFIG_LR_BLE_LONG_INTERVAL) && h.len <= room) {
+                ring_buf_get(&live_rb, p + 8, h.len);
+                uint32_t total = h.len;
+                uint32_t recs = 1;
+                while (ring_buf_get(&live_rb, (uint8_t *) &next_h, sizeof(next_h)) == sizeof(next_h)) {
+                    if (next_h.file == h.file && next_h.offset == h.offset + total && total + next_h.len <= room) {
+                        ring_buf_get(&live_rb, p + 8 + total, next_h.len);
+                        total += next_h.len;
+                        recs++;
+                    } else {
+                        have_next = true;
+                        break;
+                    }
+                }
                 sys_put_le32(h.file, p);
-                sys_put_le32(h.offset + i, p + 4);
-                ok = ok && notify(conn, LIVE_ATTR, p, 8 + m);
+                sys_put_le32(h.offset, p + 4);
+                ok = notify(conn, LIVE_ATTR, p, 8 + total);
+                lost_recs = recs;
+                lost_bytes = total;
+            } else {
+                for (uint32_t i = 0; i < h.len; i += room) {
+                    uint16_t m = MIN(room, h.len - i);
+                    ring_buf_get(&live_rb, p + 8, m);  // taken either way: the queue goes on with the next record
+                    sys_put_le32(h.file, p);
+                    sys_put_le32(h.offset + i, p + 4);
+                    ok = ok && notify(conn, LIVE_ATTR, p, 8 + m);
+                }
             }
             bt_conn_unref(conn);
         } else {
             ring_buf_get(&live_rb, NULL, h.len);
         }
         if (!ok) {
-            live_cut++;
-            live_cut_bytes += h.len;
+            live_cut += lost_recs;
+            live_cut_bytes += lost_bytes;
         }
     }
     if (live_cut) {
@@ -854,35 +1013,128 @@ static bool send_log(uint32_t seq, uint16_t n, void *conn)
     return notify(conn, DATA_ATTR, pkt, 4 + n * 16);
 }
 
-/* Files go at a 15 ms interval, the shortest iOS grants a peripheral; a shorter one the phone already has (an Android
- * app asks for its own) is kept. The slow one (30-45 ms), also the GAP preferred parameters Android applies a second
- * into a link, again once no READ came for 5 s: a catch-up is READ after READ. Both within Apple's rules for a
- * peripheral's request (min a multiple of 15 ms, timeout 2-6 s), which the old 7.5-15 ms and its 0.42 s timeout broke. */
-#define LINK_FAST BT_LE_CONN_PARAM(12, 12, 0, 400)
-#define LINK_SLOW                                                                                                      \
-    BT_LE_CONN_PARAM(CONFIG_BT_PERIPHERAL_PREF_MIN_INT, CONFIG_BT_PERIPHERAL_PREF_MAX_INT,                             \
-                     CONFIG_BT_PERIPHERAL_PREF_LATENCY, CONFIG_BT_PERIPHERAL_PREF_TIMEOUT)
+/* BLE connection parameter switching (src/link_param.h):
+ *  - Initial connect / pairing / discovery: holds central's fast initial interval (defers SLOW for 10 s and until L2).
+ *  - FAST (15 ms, lat=0, to=4000 ms): actively requested for offline backlog READ catch-up and DFU.
+ *  - SLOW: when CONFIG_LR_BLE_LONG_INTERVAL=y, requests configured long interval + latency (default 150-180 ms,
+ *    lat=2, to=4000 ms) with automatic fallback if the phone rejects; otherwise requests GAP preferred params
+ *    (30-45 ms, lat=0, to=4000 ms) after READ, matching earlier boards. */
+static struct lr_link_state link_state;
+static K_MUTEX_DEFINE(link_mtx);
+static void link_slow(struct k_work *work);
+static K_WORK_DELAYABLE_DEFINE(slow_work, link_slow);
 
-/* The fast interval, if the link is slower: at a READ's start and on while it goes (the phone may change it, as
- * Android does with the preferred parameters); at most every 5 s, a request takes a while to land */
+static void link_init_state(void)
+{
+    k_mutex_lock(&link_mtx, K_FOREVER);
+    if (IS_ENABLED(CONFIG_LR_BLE_LONG_INTERVAL)) {
+        lr_link_init(&link_state, true, CONFIG_LR_BLE_SLOW_MIN_INT, CONFIG_LR_BLE_SLOW_MAX_INT,
+                     CONFIG_LR_BLE_SLOW_LATENCY, CONFIG_LR_BLE_SLOW_TIMEOUT);
+    } else {
+        lr_link_init(&link_state, false, CONFIG_BT_PERIPHERAL_PREF_MIN_INT, CONFIG_BT_PERIPHERAL_PREF_MAX_INT,
+                     CONFIG_BT_PERIPHERAL_PREF_LATENCY, CONFIG_BT_PERIPHERAL_PREF_TIMEOUT);
+    }
+    k_mutex_unlock(&link_mtx);
+}
+
+static void link_apply_timer(int32_t ms)
+{
+    if (ms < 0) {
+        k_work_cancel_delayable(&slow_work);
+    } else if (ms > 0) {
+        k_work_reschedule(&slow_work, K_MSEC(ms));
+    }
+}
+
+static void link_apply(struct bt_conn *conn, struct lr_link_action a)
+{
+    link_apply_timer(a.slow_timer_ms);
+    if (a.kind != LR_LINK_ACT_REQUEST || !conn) {
+        return;
+    }
+    int err = bt_conn_le_param_update(
+        conn, BT_LE_CONN_PARAM(a.param.interval_min, a.param.interval_max, a.param.latency, a.param.timeout));
+    if (err) {
+        k_mutex_lock(&link_mtx, K_FOREVER);
+        struct lr_link_action retry = a.is_fast
+            ? lr_link_on_fast_req_err(&link_state, err, k_uptime_get())
+            : lr_link_on_slow_req_err(&link_state, err, err == -EALREADY);
+        k_mutex_unlock(&link_mtx);
+        link_apply_timer(retry.slow_timer_ms);
+    }
+}
+
+void lr_link_connected(struct bt_conn *conn, uint16_t interval, uint16_t latency, uint16_t timeout)
+{
+    k_mutex_lock(&link_mtx, K_FOREVER);
+    struct lr_link_action a = lr_link_on_connected(&link_state, interval, latency, timeout, k_uptime_get());
+    k_mutex_unlock(&link_mtx);
+    link_apply(conn, a);
+}
+
+void lr_link_disconnected(void)
+{
+    k_mutex_lock(&link_mtx, K_FOREVER);
+    struct lr_link_action a = lr_link_on_disconnected(&link_state);
+    k_mutex_unlock(&link_mtx);
+    link_apply(NULL, a);
+}
+
+void lr_link_security(struct bt_conn *conn, bool secure)
+{
+    k_mutex_lock(&link_mtx, K_FOREVER);
+    struct lr_link_action a = lr_link_on_security(&link_state, secure, k_uptime_get());
+    k_mutex_unlock(&link_mtx);
+    link_apply(conn, a);
+}
+
+void lr_link_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t latency, uint16_t timeout)
+{
+    k_mutex_lock(&link_mtx, K_FOREVER);
+    struct lr_link_action a = lr_link_on_param_updated(&link_state, interval, latency, timeout);
+    k_mutex_unlock(&link_mtx);
+    link_apply(conn, a);
+}
+
+void lr_link_dfu(struct bt_conn *conn, bool active)
+{
+    k_mutex_lock(&link_mtx, K_FOREVER);
+    struct lr_link_action a = lr_link_on_dfu(&link_state, active, k_uptime_get());
+    k_mutex_unlock(&link_mtx);
+    link_apply(conn, a);
+}
+
+/* The fast interval, if the link is slower or has peripheral latency: at a READ's start and on while it goes (the phone
+ * may change it, as Android does with the preferred parameters); at most every 5 s (500 ms after a failed attempt) */
 static void link_fast(struct bt_conn *conn)
 {
-    static int64_t asked;
-    struct bt_conn_info info;
-    if (k_uptime_get() - asked > 5000 && !bt_conn_get_info(conn, &info) && info.le.interval > 12) {
-        asked = k_uptime_get();
-        bt_conn_le_param_update(conn, LINK_FAST);
+    struct bt_conn_info info = {0};
+    bool have_info = !bt_conn_get_info(conn, &info);
+    k_mutex_lock(&link_mtx, K_FOREVER);
+    if (have_info) {
+        link_state.connected = true;
+        link_state.cur_interval = info.le.interval;
+        link_state.cur_latency = info.le.latency;
     }
+    struct lr_link_action a = lr_link_on_read_begin(&link_state, k_uptime_get());
+    k_mutex_unlock(&link_mtx);
+    link_apply(conn, a);
 }
 
 static void link_slow(struct k_work *work)
 {
+    (void)work;
     struct bt_conn *conn = get_current_connection();
-    if (conn) {
-        bt_conn_le_param_update(conn, LINK_SLOW);
+    if (!conn) {
+        return;
     }
+    conn = bt_conn_ref(conn);
+    k_mutex_lock(&link_mtx, K_FOREVER);
+    struct lr_link_action a = lr_link_on_slow_timer(&link_state, k_uptime_get());
+    k_mutex_unlock(&link_mtx);
+    link_apply(conn, a);
+    bt_conn_unref(conn);
 }
-static K_WORK_DELAYABLE_DEFINE(slow_work, link_slow);
 
 /* Send one file from offset; a newer command (STOP, another READ) ends it early. Where the time went: READ and
  * READ_TIME events (lr_log.h). */
@@ -961,7 +1213,10 @@ static void send_file(struct bt_conn *conn, uint32_t file, uint32_t off)
                MIN(k_uptime_get() - t0, 0x3FFFFF) | (uint32_t) payload << 22);
         lr_log(LR_READ_TIME, 0, card_ms, send_ms);
     }
-    k_work_reschedule(&slow_work, K_SECONDS(5));
+    k_mutex_lock(&link_mtx, K_FOREVER);
+    struct lr_link_action slow_act = lr_link_on_read_end(&link_state);
+    k_mutex_unlock(&link_mtx);
+    link_apply(conn, slow_act);
 }
 
 struct forget {
@@ -979,79 +1234,7 @@ static void forget_bond(const struct bt_bond_info *info, void *arg)
     }
 }
 
-extern volatile bool usb_disk_lent;  // usb.c: the card reader shows the card
-extern volatile uint32_t usb_disk_used;  // usb.c: when the computer last read or wrote it and that worked (k_uptime_get_32)
-extern bool usb_charge;
 static int mount_card(int (*mount)(void));
-
-/* A lent card the computer has not read or written for this long comes back by itself: ejected (macOS's eject
- * never reaches the disk driver), forgotten, or never mounted. Lent, nothing records to the card and the stream goes
- * to LIVE only: a phone gone or a LIVE gap meanwhile was audio kept nowhere (BDAE 10-15: 60 of 107 minutes lent). */
-#define LEND_IDLE_MS (3 * 60 * 1000)
-enum { BACK_PHONE = 1, BACK_UNPLUGGED, BACK_IDLE };  // why a lent card came back (USB_DISK x 0's b; 0: older firmware)
-
-/* The card to the computer (USB disk) and back (why: BACK_*). Lent, the card is unmounted and nothing records to it
- * (-EBUSY); back, it is mounted again (the ProMicro powers it off and on first) and the card goes on in a new segment.
- * The stream itself never stops. Both ways the board leaves the USB bus and comes back (usb_reattach): back, a
- * computer that has the card mounted lets go of it as of a disk pulled out. A medium that only goes away is not seen:
- * macOS 26 kept the exFAT volume mounted, and whatever read it (cat, diskutil list) hung; unmount force took minutes
- * or failed; the board leaving the bus ended it at once (X1 10-17, back by the phone and back after 3 min alike). */
-static int lend(bool on, uint8_t why)
-{
-    if (on == usb_disk_lent) {
-        return 0;
-    }
-    if (IS_ENABLED(CONFIG_LR_NAND)) {
-        return -ENOTSUP;  // no USB disk on a NAND board
-    }
-    if (on && (!usb_charge || store_err)) {
-        return usb_charge ? store_err : -ENOTCONN;  // not on a computer, or no card to lend
-    }
-    k_mutex_lock(&write_sdcard_mutex, K_FOREVER);
-    if (on) {
-        if (phone_mode) {
-            to_card(4);
-        }
-        k_mutex_lock(&stream_mtx, K_FOREVER);
-        flush();
-        k_mutex_unlock(&stream_mtx);
-        card_drain();
-        close_segment();
-        unmount_sd_card();
-        store_err = -EBUSY;
-        usb_disk_used = k_uptime_get_32();  // idle from now until the computer reads it
-        usb_disk_lent = true;
-        LOG_INF("card lent to USB");
-        lr_log(LR_USB_DISK, 1, 0, 0);
-    } else {
-        usb_disk_lent = false;
-        int err = mount_card(mount_sd_card);
-        k_mutex_lock(&stream_mtx, K_FOREVER);
-        store_err = err;
-        if (!err) {
-            restart_segment();
-        }
-        k_mutex_unlock(&stream_mtx);
-        if (!err) {
-            count_free();
-        }
-        LOG_INF("card back from USB: %d (%d)", err, why);
-        lr_log(LR_USB_DISK, 0, err, why);
-    }
-    k_mutex_unlock(&write_sdcard_mutex);
-    if (on || why != BACK_UNPLUGGED) {  // unplugged: off the bus already
-        usb_reattach();
-    }
-    return 0;
-}
-
-/* A lent card left alone LEND_IDLE_MS back to the recorder (the store thread looks every RETRY_FAST_MS while lent) */
-static void lend_if_idle(void)
-{
-    if (usb_disk_lent && k_uptime_get_32() - usb_disk_used >= LEND_IDLE_MS) {
-        lend(false, BACK_IDLE);
-    }
-}
 
 static int card_init(int (*mount)(void), uint16_t *counted);
 
@@ -1219,7 +1402,7 @@ static void phone_step(void)
  *    write_s:u16 after:u8 (8)
  *    (the link's now: an update asked for lands a few connection events later). Phone mode as a phone has it: follow
  *    LIVE and ACK it (lr_store.h). */
-extern bool lr_debug_mic_off, lr_debug_codec_off, lr_debug_led_off;
+extern bool lr_debug_mic_off, lr_debug_codec_off, lr_debug_led_off, lr_debug_online_vad_off;
 extern uint16_t lr_debug_adv_ms;
 static bool debug_card_off;
 
@@ -1281,6 +1464,9 @@ static void debug(struct bt_conn *conn, uint8_t sub, uint16_t a, uint16_t b, uin
         lr_debug_adv(a);
         break;
     case 6:
+        k_mutex_lock(&link_mtx, K_FOREVER);
+        link_apply_timer(lr_link_on_debug_override(&link_state).slow_timer_ms);
+        k_mutex_unlock(&link_mtx);
         err = bt_conn_le_param_update(conn, BT_LE_CONN_PARAM(a, b, c, d));
         break;
     case 8:
@@ -1289,12 +1475,16 @@ static void debug(struct bt_conn *conn, uint8_t sub, uint16_t a, uint16_t b, uin
         debug_after = b;
         k_mutex_unlock(&write_sdcard_mutex);
         break;
+    case 9:
+        lr_debug_online_vad_off = !a;
+        break;
     }
     struct bt_conn_info info = {0};
     bt_conn_get_info(conn, &info);
     uint8_t v[15] = {0xB0, sub, (uint8_t) err,
                      (!lr_debug_mic_off) | (!lr_debug_codec_off) << 1 | (!debug_card_off) << 2 | (!lr_debug_led_off) << 3 |
-                         phone_mode << 4 | (card_off || debug_card_off) << 5};
+                         phone_mode << 4 | (card_off || debug_card_off) << 5 |
+                         (IS_ENABLED(CONFIG_LR_ONLINE_VAD) && !lr_debug_online_vad_off) << 6};
     sys_put_le16(lr_debug_adv_ms, v + 4);
     sys_put_le16(info.le.interval, v + 6);
     sys_put_le16(info.le.latency, v + 8);
@@ -1348,12 +1538,7 @@ static void store_thread(void)
             tried = k_uptime_get();
             retry_card();
         }
-        lend_if_idle();
         if (got) {
-            continue;
-        }
-        if (c.op == UNLEND) {
-            lend(false, BACK_UNPLUGGED);
             continue;
         }
         struct bt_conn *conn = get_current_connection();
@@ -1387,9 +1572,8 @@ static void store_thread(void)
             list(conn);
         } else if (c.op == READ) {
             send_file(conn, c.file, c.offset);
-        } else if (c.op == USB_DISK) {
-            int err = lend(c.file, BACK_PHONE);
-            reply(conn, 0x86, c.file, (uint8_t) err, 1);
+        } else if (c.op == USB_DISK) {  // retired: answer explicitly so older apps never hang waiting for 0x86
+            reply(conn, 0x86, c.file, (uint8_t) (-ENOTSUP), 1);
         } else if (c.op == FORGET && c.file) {  // unbinding: the reply first, the link goes with this phone's bond
             reply(conn, 0x85, lr_bond_count(), 0, 0);
             bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
@@ -1413,8 +1597,8 @@ static void store_thread(void)
             int err = -EBUSY;
             if (c.file != cur_file()) {
                 k_mutex_lock(&write_sdcard_mutex, K_FOREVER);
-                if (IS_ENABLED(CONFIG_LR_NAND)) {
-                    card_drain();  // its last batches first: a NAND file deleted takes no more bytes (nand_log.h)
+                if (IS_ENABLED(CONFIG_LR_NAND) || IS_ENABLED(CONFIG_LR_NOR)) {
+                    card_drain();  // its last batches first: a NAND/NOR file deleted takes no more bytes (nand_log.h, nor_log.h)
                 }
                 err = card_up() ?: fs_unlink(file_path(p, c.file));
                 count_free();
@@ -1430,6 +1614,7 @@ struct k_thread store_thread_data;  // lr_log.c watches its stack
 
 void lr_store_shutdown(void)
 {
+    lr_find_stop();
     // kept: nothing writes the card after this. Not forever: a card stuck in a write holds the mutex for good (BDAE
     // 10-08: no card write for 10+ min, the watchdog fed all the while), and every way to restart comes through here
     // (switch, 1200 bps touch, BLE DFU, low battery); past 5 s the restart goes ahead without the card's last records
@@ -1448,19 +1633,12 @@ void lr_store_shutdown(void)
         close_segment();
         unmount_sd_card();
     }
+    sd_power_off();
 }
 
 int lr_store_err(void)
 {
     return store_err;
-}
-
-void lr_store_lend(bool on)
-{
-    if (!on) {
-        struct cmd c = {.op = UNLEND};
-        k_msgq_put(&cmds, &c, K_NO_WAIT);
-    }
 }
 
 /* What a crash or a watchdog reset left in the ring (__noinit; a cold start's RAM fails the checks): the batches no
@@ -1516,6 +1694,7 @@ int lr_store_init(void)
         fault[0] = 0;
         lr_log(LR_FAULT, 0, last_fault[0], last_fault[1]);
     }
+    link_init_state();
     int err = card_init(mount_sd_card, &boot);
     store_err = err;
     if (err) {

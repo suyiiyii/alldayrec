@@ -53,16 +53,34 @@ import {
 } from "../lib/api";
 import { player, track, trackClose, trackOpen, trackSeek } from "../lib/audio";
 import { dayLabel } from "../lib/calendar";
-import { copyAll, fileName, hasWords, save, toSrt, toTxt } from "../lib/export";
+import { hasNative, shareAudio } from "../lib/app";
+import {
+  AUDIO_MAX_MS,
+  audioProgressText,
+  audioSignal,
+  audioUrl,
+  audioWay,
+  copyAll,
+  download,
+  fileName,
+  hasWords,
+  readAudio,
+  save,
+  toSrt,
+  toTxt,
+  type AudioFmt,
+  type AudioProgress,
+} from "../lib/export";
 import { useDismiss } from "../lib/dismiss";
 import { useSocket } from "../lib/socket";
 import { useMutation } from "../lib/mutation";
+import { personLink } from "../lib/people";
 import { timeWeights } from "../lib/scrub";
 import { labelText, likeness, speakerColor, speakerLabel } from "../lib/speakers";
 import { loadStars } from "../lib/stars";
 import { toast } from "../lib/toast";
-import { markOf } from "../lib/todos";
-import { rowAt, talkShare } from "../lib/track";
+import { gateReasonKey, isFolded, markOf, restoreWithUndo, showGateReason } from "../lib/todos";
+import { foldShare, rowAt, talkShare } from "../lib/track";
 
 const props = defineProps<{ id: string }>();
 const route = useRoute(),
@@ -133,6 +151,22 @@ function playOf(d: string) {
 // ones ("l<i>") fold to their time and title until a tap opens them; flipped: the ones tapped, which stay so across
 // the tabs, until another conversation
 const aiOpen = ref(false);
+const foldedOpen = ref(false);
+const gateOn = computed(() => c.value?.todo_gate === "on");
+const visibleTodos = computed(() => (s.value?.todos ?? []).filter((td) => !isFolded(td, gateOn.value)));
+const foldedTodos = computed(() => (s.value?.todos ?? []).filter((td) => isFolded(td, gateOn.value)));
+const restoring = reactive(new Set<string>());
+async function restoreTodo(id: string) {
+  if (restoring.has(id)) return;
+  restoring.add(id);
+  try {
+    await restoreWithUndo(id, t("conv.gate.restoredToast"));
+  } catch (e) {
+    toast((e as Error).message);
+  } finally {
+    restoring.delete(id);
+  }
+}
 const flipped = reactive(new Set<string>());
 const shown = (k: string) => flipped.has(k) !== k.startsWith("s");
 const flip = (k: string) => void (flipped.has(k) ? flipped.delete(k) : flipped.add(k));
@@ -196,6 +230,7 @@ onMounted(() => {
 onUnmounted(() => {
   removeEventListener("wheel", byHand);
   removeEventListener("touchmove", byHand);
+  stopAudioExport();
   trackClose();
 });
 
@@ -224,8 +259,8 @@ function scrubTo(s: Stop) {
     scrollTo({ top: el.getBoundingClientRect().top + scrollY - Math.max(0, head) - 8, behavior: "instant" });
 }
 
-// who spoke how much (not counting media played aloud)
-const share = computed(() => talkShare((c.value?.rows ?? []).filter((r) => !media(r))));
+// who spoke how much (not counting media played aloud); tiny anonymous labels fold into one 其他
+const share = computed(() => foldShare(talkShare((c.value?.rows ?? []).filter((r) => !media(r)))));
 const pct = (x: number) => `${Math.max(1, Math.round(x * 100))}%`;
 
 // suggestions for the labels (names they were called, merges, voices like a named speaker): applied only by a click
@@ -243,7 +278,7 @@ const sugCount = computed(() =>
 
 // the ⋯ menu and the panel it opened
 const menu = ref(false),
-  panel = ref<"" | "sug" | "note" | "export">("");
+  panel = ref<"" | "sug" | "note" | "export" | "audio">("");
 useDismiss(menu, useTemplateRef("more"));
 function open(p: typeof panel.value) {
   menu.value = false;
@@ -251,6 +286,69 @@ function open(p: typeof panel.value) {
 }
 
 const speaker = useTemplateRef("speaker"); // a speaker's sheet (SpeakerSheet)
+
+// 导出音频 (lib/export.ts audioWay): in an older iOS app over https the file is fetched first (audio.file), then shared
+const audioTo = audioWay(navigator.userAgent, location.protocol === "https:", hasNative());
+const audio = ref<{ fmt: AudioFmt; file?: File; progress?: AudioProgress } | null>(null);
+// The export going on (one at a time): its wait's timer and its abort. Leaving the conversation or the page stops it;
+// its late answers then clear or report nothing.
+let audioRun: { abort: AbortController; ticker: number } | null = null;
+function stopAudioExport() {
+  if (!audioRun) return;
+  clearInterval(audioRun.ticker);
+  audioRun.abort.abort();
+  audioRun = null;
+}
+async function exportAudio(fmt: AudioFmt) {
+  const x = c.value!;
+  if (import.meta.env.MODE === "demo") return toast(t("err.code.demo")); // the online demo has no recordings
+  if (Date.parse(x.end) - Date.parse(x.start) > AUDIO_MAX_MS) return toast(t("exportAudio.tooLong"));
+  const url = audioUrl(x.id, fmt);
+  if (audioTo === "download") {
+    toast(t("exportAudio.downloading"), { ms: 6000 }); // the m4a is encoded whole before the first byte: nothing shows meanwhile
+    return download(url, fileName(x, fmt));
+  }
+  if (audioTo === "app") return shareAudio(x.id, fmt);
+  if (audioTo === "browser") return toast(t("export.openInBrowser"), { ms: 6000 });
+  if (audioTo === "update") return toast(t("exportAudio.update"), { ms: 6000 });
+  stopAudioExport();
+  audio.value = { fmt, progress: { phase: "generating", seconds: 0 } };
+  const run = { abort: new AbortController(), ticker: 0 };
+  audioRun = run;
+  const mine = () => audioRun === run;
+  const started = Date.now();
+  const stopTick = () => clearInterval(run.ticker);
+  run.ticker = window.setInterval(() => {
+    if (mine() && audio.value?.fmt === fmt && audio.value.progress?.phase === "generating")
+      audio.value.progress = { phase: "generating", seconds: Math.floor((Date.now() - started) / 1000) };
+  }, 1000);
+  try {
+    const r = await fetch(url, { signal: audioSignal(run.abort) });
+    if (!r.ok) throw new Error(String(r.status));
+    stopTick(); // headers arrived: the bytes now, no more seconds
+    const blob = await readAudio(r, (bytes, total) => {
+      if (mine() && audio.value?.fmt === fmt && x.id === c.value?.id)
+        audio.value.progress = { phase: "downloading", bytes, total };
+    });
+    const file = new File([blob], fileName(x, fmt), { type: r.headers.get("content-type") ?? "" });
+    if (mine() && audio.value?.fmt === fmt && x.id === c.value?.id) audio.value = { fmt, file };
+  } catch (e) {
+    if (!mine()) return; // left the conversation or the page: its own abort says nothing here
+    audio.value = null;
+    toast(t((e as Error).message === "413" ? "exportAudio.tooLong" : "exportAudio.failed"));
+  } finally {
+    stopTick();
+    if (mine()) audioRun = null;
+  }
+}
+async function shareFile(file: File) {
+  try {
+    await navigator.share({ files: [file] });
+    audio.value = null;
+  } catch (e) {
+    if ((e as Error).name !== "AbortError") toast(t("exportAudio.failed"));
+  }
+}
 
 watch(
   () => props.id,
@@ -261,10 +359,13 @@ watch(
     jumped.value = false;
     source.value = "";
     aiOpen.value = false;
+    foldedOpen.value = false;
     flipped.clear();
     sug.value = null;
     allMerges.value = false;
     panel.value = "";
+    stopAudioExport();
+    audio.value = null;
     speaker.value?.close();
     void loadSug();
     await load();
@@ -368,6 +469,9 @@ function edit(label: string) {
           </button>
           <button role="menuitem" @click="open('export')">
             <Icon name="upload" :size="18" />{{ t("export.menu") }}
+          </button>
+          <button role="menuitem" @click="open('audio')">
+            <Icon name="music" :size="18" />{{ t("exportAudio.menu") }}
           </button>
           <button role="menuitem" @click="open('note')">
             <Icon name="alert-circle" :size="18" />{{ t("conv.note") }}
@@ -503,6 +607,26 @@ function edit(label: string) {
         <p class="muted">{{ t(hasWords(c) ? "export.hint" : "export.nothing") }}</p>
       </section>
 
+      <section v-if="panel === 'audio'" class="card panel export">
+        <div class="phead">
+          <h3>{{ t("exportAudio.menu") }}</h3>
+          <button class="btn-ghost x" :aria-label="t('conv.close')" @click="panel = ''"><Icon name="x" /></button>
+        </div>
+        <button v-if="audio?.file" class="btn-primary" @click="shareFile(audio.file)">
+          <Icon name="upload" :size="18" />{{ t("exportAudio.ready") }}
+        </button>
+        <template v-else>
+          <button class="btn-primary" :disabled="!!audio" @click="exportAudio('m4a')">
+            <Icon name="music" :size="18" />{{ t(audio?.fmt === "m4a" ? "exportAudio.preparing" : "exportAudio.m4a") }}
+          </button>
+          <button v-if="audioTo !== 'share'" class="btn" :disabled="!!audio" @click="exportAudio('wav')">
+            {{ t(audio?.fmt === "wav" ? "exportAudio.preparing" : "exportAudio.wav") }}
+          </button>
+        </template>
+        <p v-if="audio?.progress" class="audio-progress" role="status" aria-live="polite">{{ audioProgressText(audio.progress) }}</p>
+        <p class="muted">{{ t("exportAudio.hint") }}</p>
+      </section>
+
       <section v-if="panel === 'note'" class="card panel note">
         <div class="phead">
           <h3>{{ t("conv.note") }}</h3>
@@ -593,8 +717,8 @@ function edit(label: string) {
           </section>
           <section v-if="s.todos?.length" class="card">
             <h3>{{ t("conv.todos") }}</h3>
-            <ul class="items">
-              <li v-for="(td, i) in s.todos" :key="i" class="todo">
+            <ul v-if="visibleTodos.length" class="items">
+              <li v-for="(td, i) in visibleTodos" :key="td.id ?? i" class="todo">
                 <TodoMarks v-if="td.id" :id="td.id" :mark="td.mark" />
                 <div class="body">
                   <div>{{ said(td.text) }}</div>
@@ -625,6 +749,44 @@ function edit(label: string) {
                 </div>
               </li>
             </ul>
+            <div v-if="foldedTodos.length" class="folded-todos" :class="{ alone: !visibleTodos.length }">
+              <button class="fold folded-toggle" :aria-expanded="foldedOpen" @click="foldedOpen = !foldedOpen">
+                <Icon :name="foldedOpen ? 'chevron-down' : 'chevron-right'" :size="16" />{{
+                  t("conv.gate.foldedCount", { n: foldedTodos.length }, foldedTodos.length)
+                }}
+              </button>
+              <ul v-if="foldedOpen" class="items folded-list">
+                <li v-for="(td, i) in foldedTodos" :key="td.id ?? i" class="todo folded-item">
+                  <div class="body">
+                    <div class="folded-top">
+                      <div class="folded-text">{{ said(td.text) }}</div>
+                      <button
+                        v-if="td.id"
+                        class="btn-ghost restore-btn"
+                        :disabled="restoring.has(td.id)"
+                        @click="restoreTodo(td.id)"
+                      >
+                        {{ t("conv.gate.restore") }}
+                      </button>
+                    </div>
+                    <div class="sub">
+                      <span v-if="td.gate" class="gate-tag">{{ t(gateReasonKey(td.gate)) }}</span>
+                      <span
+                        v-if="showGateReason(td.gate, t(gateReasonKey(td.gate)))"
+                        class="gate-reason"
+                        >{{ td.gate!.reason }}</span
+                      >
+                      <span class="who"
+                        ><Avatar :name="td.owner" :size="18" />{{
+                          td.owner ? speakerLabel(td.owner) : t("common.unknown")
+                        }}{{ td.to ? ` → ${speakerLabel(td.to)}` : "" }}</span
+                      ><span v-if="td.due" class="due">{{ td.due }}</span><QuoteAt :at="td.at" :c="c" @jump="jump" />
+                    </div>
+                    <div v-if="td.quote" class="quote">{{ t("conv.quote", { q: td.quote }) }}</div>
+                  </div>
+                </li>
+              </ul>
+            </div>
           </section>
           <section v-if="s.decisions?.length" class="card">
             <h3>{{ t("conv.decisions") }}</h3>
@@ -642,7 +804,7 @@ function edit(label: string) {
               <div class="who">
                 <Avatar :name="p.who" />
                 <button v-if="canEdit(p.who)" class="name" @click="edit(p.who)">{{ speakerLabel(p.who) }}</button>
-                <RouterLink v-else-if="named(p.who)" :to="`/p/${encodeURIComponent(p.who)}`">{{ p.who }}</RouterLink>
+                <RouterLink v-else-if="named(p.who)" :to="personLink(p.who)">{{ p.who }}</RouterLink>
                 <span v-else>{{ speakerLabel(p.who) }}</span>
               </div>
               <ul class="points">
@@ -706,13 +868,21 @@ function edit(label: string) {
           <div class="bar" aria-hidden="true">
             <span
               v-for="x in share"
-              :key="x.who"
-              :style="{ flexGrow: x.share, background: speakerColor(x.who) }"
+              :key="'who' in x ? x.who : 'other'"
+              :style="{
+                flexGrow: x.share,
+                background: 'who' in x ? speakerColor(x.who) : 'var(--muted)',
+              }"
             ></span>
           </div>
           <ul>
-            <li v-for="x in share" :key="x.who">
-              <Avatar :name="x.who" :size="20" />{{ speakerLabel(x.who) }}<b>{{ pct(x.share) }}</b>
+            <li v-for="x in share" :key="'who' in x ? x.who : 'other'">
+              <template v-if="'who' in x">
+                <Avatar :name="x.who" :size="20" />{{ speakerLabel(x.who) }}<b>{{ pct(x.share) }}</b>
+              </template>
+              <template v-else
+                >{{ t("conv.otherShare", { n: x.other }, x.other) }}<b>{{ pct(x.share) }}</b></template
+              >
             </li>
           </ul>
         </div>
@@ -927,6 +1097,11 @@ button.person,
   margin: 0;
   font-size: var(--fs-xs);
 }
+.export .audio-progress {
+  color: var(--fg-2);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
 .note textarea {
   display: block;
   width: 100%;
@@ -1016,6 +1191,64 @@ ul.items > li:last-child {
 .todo .body {
   flex: 1;
   min-width: 0;
+}
+.folded-todos {
+  margin-top: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--line);
+}
+.folded-todos.alone {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.folded-toggle {
+  width: 100%;
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+.folded-list {
+  margin-top: var(--space-1);
+}
+.folded-item .folded-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+}
+.folded-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.restore-btn {
+  flex: none;
+  min-height: 32px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--accent);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+.restore-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.gate-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--fg-2);
+  font-size: var(--fs-xs);
+}
+.gate-reason {
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .sub {
   display: flex;

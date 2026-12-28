@@ -39,9 +39,10 @@ def hms(r):
 def test_prompt_and_version_follow_the_switch(store, on):
     store.media_view = on
     p = summary.instructions([], "2026-11-19T10:00:00")
-    assert summary.version() == (19 if on else summary.PROMPT_VERSION)
+    assert summary.version() == (summary.MEDIA_VERSION if on else summary.PROMPT_VERSION)
     assert ("broadcast_spans" in p) == on and ("免提或外放打电话" in p) == on and ("视频、电视、直播、播客、广播、音乐" in p) != on
-    assert summary.SYSTEM in p or on, "off: the v18 prompt, byte for byte"
+    assert "现在、立刻、马上、待会儿、等下这类即时说法不给 due_date" in summary.MEDIA_SYSTEM
+    assert summary.SYSTEM in p or on, "off: the default prompt, byte for byte"
     assert summary.AUDIENCE in summary.SYSTEM, "split.py's audience rules stay the default ones"
 
 
@@ -51,7 +52,7 @@ def test_reply_kinds_anchored_and_counted(store):
     reply = {"title": "t", "summary": "s", "media_spans": [{"from": hms(rows[0]), "to": hms(rows[1])}],
              "broadcast_spans": [{"from": hms(rows[3]), "to": hms(rows[3])}, {"from": "bad", "to": hms(rows[4])}]}
     s = summary.result(c, rows, reply, {"model": "m"})
-    assert s["prompt_version"] == 19 and s["broadcast_spans"] == [{"from": rows[3]["start"], "to": rows[3]["start"]}]
+    assert s["prompt_version"] == summary.MEDIA_VERSION and s["broadcast_spans"] == [{"from": rows[3]["start"], "to": rows[3]["start"]}]
     assert s["media_share"] == 0.5, "media and broadcasts are both not live: 3 of 6 rows"
     assert [r["id"] for r in rows if profiles.heard(r, s)] == ["r2", "r4", "r5"], "a profile hears neither kind"
     assert summary.media_labels(rows, summary.not_live(s)) == {"S1"}
@@ -142,7 +143,7 @@ def test_agent_transcript_marks_kinds(store, on):
 
 
 def test_off_summary_has_no_new_key(store):
-    """Off, a summary is v18's key for key: no broadcast_spans, from the model's reply or a short conversation's."""
+    """Off, a summary has no new key: no broadcast_spans, from the model's reply or a short conversation's."""
     c, rows = conversation()
     s = summary.result(c, rows, {"title": "t", "summary": "s", "broadcast_spans": [{"from": hms(rows[0]), "to": hms(rows[0])}]}, {"model": "m"})
     assert "broadcast_spans" not in s and s["prompt_version"] == summary.PROMPT_VERSION and s["media_share"] == 0.0

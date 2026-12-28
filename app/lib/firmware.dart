@@ -16,6 +16,107 @@ import 'settings.dart';
 
 const _ch = MethodChannel('live_record/recorder');
 
+/// App-side default on-battery thresholds before starting BLE OTA (matches native Dfu; can be explicitly overridden).
+const dfuMinBatteryPct = 20;
+const dfuMinBatteryMv = 3650;
+
+/// User choice from the pre-OTA confirmation dialog.
+enum DfuConfirmAction { cancel, start, forceLowBattery }
+
+/// Shows the pre-OTA confirmation dialog. Low battery blocks [DfuConfirmAction.start] by default, while allowing
+/// an explicit second confirmation ([DfuConfirmAction.forceLowBattery]) when the firmware model matches.
+Future<DfuConfirmAction> showDfuConfirmDialog(
+  BuildContext context, {
+  required String model,
+  required String? currentFw,
+  required Map firmware,
+  required int? battery,
+  int? mv,
+  String? charge,
+}) async {
+  final cs = Theme.of(context).colorScheme, l = AppLocalizations.of(context);
+  final same = firmware['model'] == model;
+  final effCharge = effectiveCharge(charge, battery: battery, mv: mv);
+  final chargeAnomaly = effCharge == 'usb_idle';
+  final charging = effCharge == 'charging' || effCharge == 'full' || chargeAnomaly;
+  final tooLow = isDfuBatteryTooLow(battery: battery, mv: mv, charge: charge);
+  final lowWarn = !charging && battery != null && battery < 30;
+  final reading = [if (battery != null) '$battery%', ?voltageText(mv)].join(' · ');
+  final String batteryLine = tooLow
+      ? lowBatteryDfuText(l, battery: battery, mv: mv, min: dfuMinBatteryPct, minMv: dfuMinBatteryMv)
+      : chargeAnomaly
+          ? (reading.isEmpty ? l.dfuUsbIdleWarn : l.dfuUsbIdleWarnNow(reading))
+          : (battery == null ? l.keepBattery : l.keepBatteryNow(battery));
+  Widget line(IconData icon, String text, [Color? color]) => Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Icon(icon, size: 18, color: color ?? cs.onSurfaceVariant),
+          const SizedBox(width: 8),
+          Expanded(child: Text(text, style: TextStyle(color: color))),
+        ]),
+      );
+  final result = await showDialog<DfuConfirmAction>(
+    context: context,
+    builder: (c) => AlertDialog(
+      title: Text(l.updateFirmware),
+      content: SingleChildScrollView(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+          Text('${currentFw ?? l.unknown} → ${firmware['version']}'),
+          line(same ? Icons.check_circle_rounded : Icons.block_rounded,
+              same ? l.modelMatches(model) : l.modelMismatch(model, '${firmware['model']}'),
+              same ? Colors.green.shade600 : cs.error),
+          if (!chargeAnomaly) line(Icons.usb_off_rounded, l.unplugUsbFirst),
+          line(tooLow || chargeAnomaly ? Icons.battery_alert_rounded : Icons.battery_charging_full_rounded, batteryLine,
+              tooLow || chargeAnomaly || lowWarn ? cs.error : null),
+          line(Icons.phonelink_ring_rounded, l.updateTakesMinutes),
+          line(Icons.info_outline_rounded, l.updateFailedHelp),
+        ]),
+      ),
+      actions: [
+        if (same && tooLow)
+          TextButton(
+            style: TextButton.styleFrom(foregroundColor: cs.error),
+            onPressed: () async {
+              final confirmed = await showDialog<bool>(
+                context: c,
+                builder: (c2) => AlertDialog(
+                  title: Text(l.forceLowBatteryTitle),
+                  content: Text(l.forceLowBatteryBody(dfuMinBatteryPct, (dfuMinBatteryMv / 1000).toStringAsFixed(2))),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(c2, false), child: Text(l.cancel)),
+                    FilledButton(
+                      style: FilledButton.styleFrom(backgroundColor: cs.error, foregroundColor: cs.onError),
+                      onPressed: () => Navigator.pop(c2, true),
+                      child: Text(l.forceLowBatteryConfirm),
+                    ),
+                  ],
+                ),
+              );
+              if (confirmed == true && c.mounted) {
+                Navigator.pop(c, DfuConfirmAction.forceLowBattery);
+              }
+            },
+            child: Text(l.forceLowBatteryAction),
+          ),
+        TextButton(onPressed: () => Navigator.pop(c, DfuConfirmAction.cancel), child: Text(l.cancel)),
+        FilledButton(
+          onPressed: same && !tooLow ? () => Navigator.pop(c, DfuConfirmAction.start) : null,
+          child: Text(l.startUpdate),
+        ),
+      ],
+    ),
+  );
+  return result ?? DfuConfirmAction.cancel;
+}
+
+/// Whether a recorder's battery is below the safe OTA floor (<20% or <3.65 V) while not on external power.
+bool isDfuBatteryTooLow({int? battery, int? mv, String? charge}) {
+  if (charge == 'charging' || charge == 'full' || charge == 'usb_idle') return false;
+  if (battery != null && battery < dfuMinBatteryPct) return true;
+  if (mv != null && mv > 0 && mv < dfuMinBatteryMv) return true;
+  return false;
+}
+
 Future<http.Response> _get(String path) async {
   final s = await Settings.load();
   return http.get(Uri.parse('${s.server}$path'), headers: {'Authorization': 'Bearer ${s.token}'}).timeout(const Duration(seconds: 60));
@@ -116,18 +217,25 @@ class _FirmwarePageState extends State<FirmwarePage> {
   }
 
   Future<void> _update() async {
-    final m = latest!, battery = linked ? hw['battery'] as int? : null;  // as the page showed it: no battery once the link is down
+    final m = latest!;
+    final battery = linked ? (hw['battery'] as num?)?.toInt() : null;  // as the page showed it: no battery once the link is down
+    final mv = linked ? (hw['mv'] as num?)?.toInt() : null;
+    final charge = linked ? hw['charge'] as String? : null;
     final l = AppLocalizations.of(context);
-    if (await _confirm(m, battery) != true) return;
+    final action = await _confirm(m, battery, mv: mv, charge: charge);
+    if (action == DfuConfirmAction.cancel) return;
+    final allowLowBattery = action == DfuConfirmAction.forceLowBattery;
     setState(() { busy = true; note = l.downloadingFirmware; });
     try {
       final res = await _get('/api/firmware/${m['model']}/${m['version']}.zip');
       if (res.statusCode != 200) throw 'HTTP ${res.statusCode}';
       note = null;
-      // the native side checks again: the model the recorder said it is, and the package's sha256; version and battery
-      // go into the device log (DfuLog)
-      await Recorder.withoutLink(() => _ch.invokeMethod('dfu',
-          {'model': m['model'], 'zip': res.bodyBytes, 'sha256': m['sha256'], 'version': m['version'], 'battery': battery}));
+      // the native side checks again: the model the recorder said it is, battery safety floor (unless explicitly overridden),
+      // and the package's sha256; version and battery go into the device log (DfuLog)
+      await Recorder.withoutLink(() => _ch.invokeMethod('dfu', {
+        'model': m['model'], 'zip': res.bodyBytes, 'sha256': m['sha256'], 'version': m['version'],
+        'battery': battery, 'mv': mv, 'charge': charge, 'allowLowBattery': allowLowBattery,
+      }));
     } on PlatformException catch (e) {
       if (mounted) note = platformText(context, e);
     } catch (e) {
@@ -136,40 +244,8 @@ class _FirmwarePageState extends State<FirmwarePage> {
     if (mounted) setState(() => busy = false);
   }
 
-  Future<bool?> _confirm(Map m, int? battery) {
-    final cs = Theme.of(context).colorScheme, model = widget.model, l = AppLocalizations.of(context);
-    final same = m['model'] == model, low = battery != null && battery < 30;
-    Widget line(IconData icon, String text, [Color? color]) => Padding(
-          padding: const EdgeInsets.only(top: 8),
-          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Icon(icon, size: 18, color: color ?? cs.onSurfaceVariant),
-            const SizedBox(width: 8),
-            Expanded(child: Text(text, style: TextStyle(color: color))),
-          ]),
-        );
-    return showDialog<bool>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: Text(l.updateFirmware),
-        content: SingleChildScrollView(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-            Text('${fw ?? l.unknown} → ${m['version']}'),
-            line(same ? Icons.check_circle_rounded : Icons.block_rounded,
-                same ? l.modelMatches(model) : l.modelMismatch(model, '${m['model']}'),
-                same ? Colors.green.shade600 : cs.error),
-            line(Icons.usb_off_rounded, l.unplugUsbFirst),
-            line(Icons.battery_charging_full_rounded, battery == null ? l.keepBattery : l.keepBatteryNow(battery), low ? cs.error : null),
-            line(Icons.phonelink_ring_rounded, l.updateTakesMinutes),
-            line(Icons.info_outline_rounded, l.updateFailedHelp),
-          ]),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(c, false), child: Text(l.cancel)),
-          FilledButton(onPressed: same ? () => Navigator.pop(c, true) : null, child: Text(l.startUpdate)),
-        ],
-      ),
-    );
-  }
+  Future<DfuConfirmAction> _confirm(Map m, int? battery, {int? mv, String? charge}) =>
+      showDfuConfirmDialog(context, model: widget.model, currentFw: fw, firmware: m, battery: battery, mv: mv, charge: charge);
 
   static String _when(String? iso) => iso == null ? '—' : iso.replaceFirst('T', ' ').padRight(16).substring(0, 16).trim();
 

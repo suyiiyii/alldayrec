@@ -2,7 +2,9 @@ package com.suyiiyii.live_record
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -11,6 +13,7 @@ import org.json.JSONObject
 /** The event log case of firmware/devkit/lr_sync.py --selftest: boot 7's TIME fell out of the log, boot 8's frames
  *  are dated by its TIME at frame 1000; LOG packets out of order, one sent twice. */
 class DeviceLogTest {
+    @get:Rule val tmp = TemporaryFolder()  // deleted after each test, failed or not
     private val T = 1_700_000_000_000L
     private fun r(boot: Int, t: Int, code: Int, x: Int = 0, a: Long = 0, b: Long = 0) = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
         .putShort(boot.toShort()).putInt(t).put(code.toByte()).put(x.toByte()).putInt(a.toInt()).putInt(b.toInt()).array()
@@ -67,7 +70,7 @@ class DeviceLogTest {
 
     /** A queue past the cap loses its oldest files first, never the newest; under it nothing goes. */
     @Test fun trim() {
-        val dir = kotlin.io.path.createTempDirectory().toFile()
+        val dir = tmp.newFolder()
         val q = (1..4).map { File(dir, "devlog-$it.send").apply { writeBytes(ByteArray(400)) } }
         assertEquals(0L, DeviceLog.trim(q, 1600))
         assertEquals(800L, DeviceLog.trim(q, 1000))
@@ -131,5 +134,40 @@ class DeviceLogTest {
         DeviceLog.tap = false
         DeviceLog.tap(listOf(JSONObject()))
         assertEquals(emptyList<String>(), DeviceLog.tapped(0).second)
+    }
+
+    /** Find-my-recorder log formatting (Ble.findLogEntry, aligned with Ble.swift): bound/nearby path, ring/stop,
+     *  clamping, error codes and fallback device name. */
+    @Test fun findLogEntry() {
+        val okBound = Ble.findLogEntry("bound", "LR-R2C-8C83", 15, 42, null, "phone")
+        assertEquals(Ble.FindLogEntry("LR-R2C-8C83", "找录音豆（响 15 秒）：LR-R2C-8C83（已连链路，42 ms）", null,
+            "bound", "LR-R2C-8C83", 15, 42, null), okBound)
+
+        val stopBound = Ble.findLogEntry("bound", "LR-R2C-8C83", 0, 35, null, "phone")
+        assertEquals("停止找录音豆：LR-R2C-8C83（已连链路，35 ms）", stopBound.text)
+        assertEquals(null, stopBound.level)
+
+        val okNearby = Ble.findLogEntry("nearby", "LR-R2C-9A01", 99, -5, null, "phone")
+        assertEquals(Ble.FindLogEntry("LR-R2C-9A01", "找录音豆（响 60 秒）：LR-R2C-9A01（附近直连，0 ms）", null,
+            "nearby", "LR-R2C-9A01", 60, 0, null), okNearby)
+
+        for (code in listOf("findUnsupported", "findTimeout", "findConnectFailed", "findWriteFailed", "notConnected", "findNotFound", "bluetoothOff")) {
+            val fail = Ble.findLogEntry("nearby", "LR-P3-116C", 5, 210, code, "phone")
+            assertEquals("找录音豆（响 5 秒）失败：LR-P3-116C（附近直连，$code，210 ms）", fail.text)
+            assertEquals("warn", fail.level)
+            assertEquals("LR-P3-116C", fail.device)
+        }
+
+        val cancelled = Ble.findLogEntry("nearby", "LR-P3-116C", 5, 120, "cancelled", "phone")
+        assertEquals(null, cancelled.level)
+        assertEquals("找录音豆（响 5 秒）失败：LR-P3-116C（附近直连，cancelled，120 ms）", cancelled.text)
+
+        val fallback = Ble.findLogEntry("nearby", "   ", 5, 10, "findNotFound", "LR-R2C-0001")
+        assertEquals("LR-R2C-0001", fallback.device)
+        assertEquals("LR-R2C-0001", fallback.target)
+        assertEquals("warn", fallback.level)
+
+        val cleaned = Ble.findLogEntry("nearby", "LR-R2C 0001", 5, 10, null, "phone")
+        assertEquals("LR-R2C_0001", cleaned.device)
     }
 }

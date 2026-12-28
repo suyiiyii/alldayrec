@@ -6,7 +6,9 @@ import os
 
 import anyio
 
+from alldayrec import curator
 from alldayrec import db
+from alldayrec import episodes
 from alldayrec import hints
 from alldayrec import live
 from alldayrec import late_store
@@ -16,6 +18,7 @@ from alldayrec import split
 from alldayrec import speakers
 from alldayrec import summary
 from alldayrec import todo_auto
+from alldayrec import todo_gate
 from alldayrec import ws
 from alldayrec.core import all_conversations, conversation_rows, queue_summary, tag_counts
 from alldayrec.routes_speakers import make_profile
@@ -25,6 +28,7 @@ log = logging.getLogger("live")
 
 
 SUMMARY_WORKERS = int(os.environ.get("SUMMARY_WORKERS", "4"))  # 6 drew ~100 429s in a full re-run (09-30); 10 got 429s at once
+TODO_GATE_CONCURRENCY = max(1, int(os.environ.get("TODO_GATE_CONCURRENCY", "2")))  # caps concurrent background todo_gate calls per tenant
 
 
 async def summary_worker():
@@ -33,10 +37,10 @@ async def summary_worker():
     for c in reversed(all_conversations()):
         s = c["summary"]
         if (not s or s["status"] == "pending") and not db.kv(f"late_summary:{c['id']}"):
-            queue_summary(c)
+            queue_summary(c, keep=bool(s))
     async with anyio.create_task_group() as tg:
         for _ in range(SUMMARY_WORKERS):
-            tg.start_soon(summarize_loop)
+            tg.start_soon(summarize_loop, tg)
 
 
 async def summarize(c: dict, tags: list[str]) -> dict:
@@ -44,12 +48,12 @@ async def summarize(c: dict, tags: list[str]) -> dict:
     and the day in its context, the prefix cached); any other, and every redo, from a plain summary call."""
     rows = conversation_rows(c)
     tl = db.timeline(c["id"]) if c.get("via_live") else None
-    if tl and tl.get("messages") and (c.get("speech_s", 0) >= summary.MIN_SPEECH_S or tl.get("asked")):  # asked: 立即总结 on a short one
+    if tl and tl.get("messages") and (c.get("speech_s", 0) >= summary.min_speech_s(c) or tl.get("asked")):  # asked: 立即总结 on a short one
         return {**summary.result(c, rows, *await live.final(tl, rows, tags, c["start"], summary.todo_context(c))), "via": "live"}
     return await summary.summarize(c, rows, tags)
 
 
-async def summarize_loop():
+async def summarize_loop(gate_tg=None):
     while True:
         c = await T().summaries[1].receive()
         generation = c.get("_summary_generation")
@@ -89,6 +93,32 @@ async def summarize_loop():
             rows = conversation_rows(c)
             if res["status"] == "done" and old and old.get("live_spans"):  # 改回现场 stands over a redo
                 res = summary.keep_live(res, old["live_spans"], rows)
+            if res["status"] == "done" and old and old.get("curated_highlights"):  # keep prior curator highlights across redo
+                res = {**res, "curated_highlights": old["curated_highlights"]}
+            if res["status"] == "done" and curator.due(c, res, revision):
+                # Run Curator BEFORE writing status="done" so resummarize.py polling never observes a transient done
+                # state before an atomic split moves todos to child parts.
+                curated = await curator.curate(
+                    c,
+                    res,
+                    revision,
+                    pending_summary=res,
+                    write_summary_on_no_split=False,
+                    expected_generation=generation,
+                )
+                if generation is not None and generation != T().summary_generations.get(c["id"]):
+                    continue
+                if curated.get("applied") and curated.get("parts"):
+                    continue  # split into independent parts (curated_depth=1); each part is queued for its own summary
+                if db.resolve_conversation(c["id"]) != c["id"] or db.kv(f"conversation_revision:{c['id']}") != revision:
+                    continue
+                old = db.summary(c["id"])
+                if old and old.get("live_spans"):  # re-apply 改回现场 marked while Curator ran
+                    res = summary.keep_live(res, old["live_spans"], rows)
+                if curated.get("applied") and curated.get("highlights"):
+                    res = {**res, "curated_highlights": curated["highlights"]}
+                elif old and old.get("curated_highlights"):
+                    res = {**res, "curated_highlights": old["curated_highlights"]}
             media = summary.media_labels(rows, summary.not_live(res))
             if res["status"] == "failed" and old and (old["status"] == "done" or old.get("title") or old.get("todos")):
                 with db.tx() as t:
@@ -106,10 +136,26 @@ async def summarize_loop():
             ws.note(f"对话 {c['start'][11:19]} 的摘要" + (f"：{res['title']}" if res["status"] == "done" else f"生成失败：{res['error']}"),
                  "state" if res["status"] == "done" else "error")
             await ws.broadcast({"type": "summary", **res})
+            if res["status"] == "done" and episodes.enabled():
+                try:
+                    await episodes.evaluate_settled_after_summary(c)
+                except Exception as e:
+                    log.warning("episodes %s failed: %r", c["id"], e)
             if res["status"] == "done" and res.get("model") and not db.name_hints(c["id"]):
                 await name_hints(c, media)
             if res["status"] == "done":
-                await resolve_todos(c)
+                should_gate = todo_gate.on() and todo_gate.has_ungated(c["id"], res.get("todos"))
+                if should_gate:
+                    run_resolve_after = todo_gate.active()
+                    bg_tg = T().tg or gate_tg
+                    if bg_tg is not None:
+                        bg_tg.start_soon(_gate_background, dict(c), revision, run_resolve_after)
+                    else:
+                        await _gate_background(dict(c), revision, run_resolve_after)
+                    if not run_resolve_after:
+                        await resolve_todos(c)
+                else:
+                    await resolve_todos(c)
                 if await place.place(c):  # tenant "place" only: one more call, only summary.place written
                     await ws.broadcast({"type": "summary", **db.summary(c["id"])})  # the open page shows it
             if res["status"] == "done":  # a profile kept up to date once it exists
@@ -142,6 +188,43 @@ async def name_hints(c: dict, media: set[str]):
     if h["names"]:
         T().speakers["at"] = 0.0
         ws.note(f"对话 {c['start'][11:19]}：听出 {len(h['names'])} 个称呼，可在对话页确认", "state")
+
+
+async def gate_todos(c: dict, expected_revision=todo_gate._UNSET) -> bool:
+    """Run L0-final + 5-dim admission gate on a conversation's un-gated todos (todo_gate.py).
+    Only runs when tenant todo_gate is shadow or on; checks revision/alias inside DB tx before writing."""
+    if not todo_gate.on():
+        return False
+    try:
+        rows = await todo_gate.evaluate(c, expected_revision=expected_revision)
+    except Exception as e:
+        log.warning("todo_gate %s failed: %r", c["id"], e)
+        return False
+    return bool(rows)
+
+
+def _gate_sem() -> anyio.Semaphore:
+    t = T()
+    if t.todo_gate_sem is None:
+        t.todo_gate_sem = anyio.Semaphore(TODO_GATE_CONCURRENCY)
+    return t.todo_gate_sem
+
+
+async def _gate_background(c: dict, revision, run_resolve: bool):
+    """Independent background task for todo_gate so it never blocks summary workers.
+    Bounded per tenant by TODO_GATE_CONCURRENCY so simultaneous summary completions do not pile up LLM calls.
+    In 'on' mode, runs resolve_todos(c) after Gate finishes so folded items stay out of #347 todo_auto."""
+    try:
+        async with _gate_sem():
+            wrote = await gate_todos(c, expected_revision=revision)
+        if wrote and todo_gate.active():
+            s = db.summary(c["id"])
+            if s and db.resolve_conversation(c["id"]) == c["id"] and db.kv(f"conversation_revision:{c['id']}") == revision:
+                await ws.broadcast({"type": "summary", **s})
+    except Exception as e:
+        log.warning("todo_gate background %s failed: %r", c["id"], e)
+    if run_resolve:
+        await resolve_todos(c)
 
 
 async def resolve_todos(c: dict):

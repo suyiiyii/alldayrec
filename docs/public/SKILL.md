@@ -86,11 +86,14 @@ For a home server or a setup without a domain, follow [Cloudflare Tunnel](en/how
 
 ## 5. Connect an AI agent (MCP)
 
-OpenClaw and Hermes also accept bearer headers. For Grok Bot, ChatGPT or Dots, have the user create a separate
-**AI connection link** in `/connect` and paste it into the agent's private connector URL field, selecting
-**No authentication** where offered. The link grants all MCP tools, including todo updates; it is a credential.
-Never print it. Create one per agent and revoke unused links. Reverse-proxy logs must redact credential paths.
-Client configs, plan requirements and setup: [Connect over MCP](en/how-to/connect-mcp.md).
+OpenClaw and Hermes also accept bearer headers. For ChatGPT, Grok Bot or Dots, have the user select a public HTTPS
+address on `/connect`, open **Connect AI → Web / Cloud AI**, create a separate **AI connection link**, and paste it
+into the agent's custom MCP URL field, selecting **No authentication** where offered (local agents can also create a
+read-only link under **Local / Desktop Agent** even on LAN / localhost). Links are read-only by default (they grant
+read MCP tools only and cannot log in to the web UI or call other HTTP APIs); ticking **Allow marking to-dos** at
+creation additionally grants `mark_todo`. Treat every link as a credential, never print it, create one per agent, and
+revoke unused links. Reverse-proxy logs must redact credential paths.
+Client configs and setup: [Connect over MCP](en/how-to/connect-mcp.md).
 
 The MCP endpoint is `POST <server>/mcp` (Streamable HTTP, stateless, JSON only) with the header
 `Authorization: Bearer <token>`. Claude Code:

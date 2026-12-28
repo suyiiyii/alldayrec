@@ -59,12 +59,16 @@ class BeanWifi(private val ssid: String, private val password: String, private v
 
     class Pin(val seen: String) : CertificateException("certificate $seen")
 
-    private var socket: Socket? = null
+    @Volatile private var socket: Socket? = null
     private var out: OutputStream? = null
     private var udp: DatagramSocket? = null
     private val threads = mutableListOf<Thread>()
     private val inbox = LinkedBlockingQueue<ByteArray>()
     @Volatile private var bytes = 0L
+    private var readAt = 0L  // when the last read began (BeanDebug.hold()), pump()'s thread only
+    @Volatile private var retired: Socket? = null
+    @Volatile private var udpOk = 0  // the keep-alive's sends, done and failed (keep())
+    @Volatile private var udpFail = 0  // the one reconnect() let go: its end is not the Wi-Fi's
     /** The step open() is at, for the device page (BeanSync.wifiStep): join or socket, and its try. */
     var onStep: (String, Int) -> Unit = { _, _ -> }
 
@@ -144,7 +148,7 @@ class BeanWifi(private val ssid: String, private val password: String, private v
             throw Bean.Fail("socket: $why", "beanWifiNoSocket")
         }
         log("bean_wifi_socket", "连上豆子的 WebSocket（第 $tries 次，${mono() - joinedAt} ms），证书指纹对上 $PIN", null,
-            mapOf("ms" to mono() - joinedAt, "tries" to tries, "pin" to PIN) + net.context())
+            mapOf("ms" to mono() - joinedAt, "tries" to tries, "pin" to PIN) + socketFields() + net.context() + Bean.Timeline.atJoin)
     }
 
     /** The phone's address on the hotspot (its DHCP gives 192.168.43.x), within 20 s; null: said joined and is not. */
@@ -164,23 +168,51 @@ class BeanWifi(private val ssid: String, private val password: String, private v
         threads += Thread({  // ws/soundcore's 100 ms (1 s till 45)
             val p = "soundcore-keep-alive-unicast".toByteArray()
             val to = InetSocketAddress(HOST, 32003)
-            try { while (!u.isClosed) { u.send(DatagramPacket(p, p.size, to)); Thread.sleep(100) } } catch (_: Exception) {}
+            try {
+                while (!u.isClosed) {
+                    // each send counted (the wire log, SU-722); a failed one does not end it
+                    try { u.send(DatagramPacket(p, p.size, to)); udpOk++ } catch (e: IOException) { if (u.isClosed) break; udpFail++ }
+                    Thread.sleep(100)
+                }
+            } catch (_: Exception) {}
         }, "bean-wifi-keepalive").apply { isDaemon = true; start() }
     }
 
     /** The socket and its handshake, and the keep-alive if the join's did not start: kept (socket set) only once all are
      *  up and its threads run. */
-    private fun connect() {
-        val s = net.connect(HOST, PORT, 15_000)
+    private fun connect(ms: Int = 15_000) {
+        val s = net.connect(HOST, PORT, ms)
         try {
-            s.soTimeout = 15_000
+            s.soTimeout = ms
             handshake(s.getInputStream(), s.getOutputStream())
             s.soTimeout = readMs
             if (udp == null && BeanDebug.keepalive) keep()
         } catch (e: Exception) { s.close(); throw e }
         out = s.getOutputStream()
+        tlsGot = tlsSaid(s)
+        BeanDebug.wireTls(mono(), tlsGot)
         threads += Thread({ pump(s) }, "bean-wifi-ws").apply { isDaemon = true; start() }
         socket = s
+        if (BeanDebug.wireLog) threads += Thread({ sampling(s) }, "bean-wifi-tcp").apply { isDaemon = true; start() }
+    }
+
+    /** The TLS agreed on (SU-722), for bean_wifi_socket and the wire log. */
+    @Volatile private var tlsGot: Map<String, Any?> = emptyMap()
+    private fun socketFields() = BeanDebug.socketFlags() + mapOf("tls_version" to tlsGot["version"], "tls_cipher" to tlsGot["cipher"])
+
+    /** wire_log (SU-722), every 100 ms while `s` is the socket and the log on: what Java gives of the TCP, the bytes read
+     *  and SO_RCVBUF (no RTT, window or retransmits: no TCP_INFO for an app). */
+    private fun sampling(s: Socket) {
+        var at = mono(); var had = bytes
+        try {
+            while (socket === s && BeanDebug.wireLog) {
+                Thread.sleep(100)
+                val now = mono(); val got = bytes
+                BeanDebug.wireTcp(now, mapOf("win_ms" to now - at, "rx_app" to got - had, "rcvbuf" to runCatching { s.receiveBufferSize }.getOrNull()) +
+                    if (udp != null) mapOf("udp_ok" to udpOk, "udp_fail" to udpFail) else emptyMap())
+                at = now; had = got
+            }
+        } catch (_: InterruptedException) {}
     }
 
     /** The client's opening handshake (RFC 6455), with the SDK's User-Agent, as the bean knows it. */
@@ -201,6 +233,29 @@ class BeanWifi(private val ssid: String, private val password: String, private v
         if (accept != accept(key)) throw IOException("WebSocket handshake: accept $accept")
     }
 
+    /** After a message of `size` bytes, max_kbps's pace: HOLD_PIECE at a time, each asking BeanDebug.hold() anew (the
+     *  knob changed or the interface closed: at once). */
+    private fun pace(size: Long) {
+        while (true) {
+            val h = BeanDebug.hold(size, mono() - readAt)
+            if (h <= 0) break
+            Thread.sleep(minOf(h, BeanDebug.HOLD_PIECE))
+        }
+        readAt = mono()
+    }
+
+    /** reconnect_s (SU-722): the socket closed and a new one on the same hotspot, no join, up to 5 s; it throws if none. */
+    fun reconnect() {
+        val old = socket
+        // its pump puts nothing more in the inbox, no end either (pump()); what it put and was not read goes too (SU-758:
+        // an answer to the new socket's ask is the new socket's)
+        synchronized(inbox) { retired = old; inbox.clear() }
+        socket = null; out = null
+        try { old?.close() } catch (_: Exception) {}
+        connect(5_000)
+        log("bean_wifi_socket", "同一个热点上新开了 WebSocket", null, mapOf("reconnect" to true) + socketFields() + net.context() + Bean.Timeline.atJoin)
+    }
+
     /** Each message as it comes: binary frames, or frames as hex text (OK, ACK and the like are not); pings answered.
      *  Whatever ends it (a bad frame, readMs of silence) closes the socket: a write stuck on it ends too. */
     private fun pump(s: Socket) {
@@ -210,6 +265,8 @@ class BeanWifi(private val ssid: String, private val password: String, private v
             var type = 0  // the message's, 0 between messages
             while (true) {
                 val f = readFrame(i)
+                BeanDebug.wireFrame(mono(), "in", OPS[f.op] ?: "other", f.fin, f.masked, f.data)
+                if (f.op >= 0x8) BeanDebug.frame(mono(), "in", OPS[f.op] ?: "other", f.data)  // a message's below, once whole
                 when (f.op) {
                     0x8 -> break
                     // the pong on a thread of its own: a write stuck on a bean that reads nothing (the lock, or the socket
@@ -221,16 +278,21 @@ class BeanWifi(private val ssid: String, private val password: String, private v
                         message += f.data
                         if (message.size > MAX) throw IOException("a message over 4 MB")
                         if (!f.fin) continue
+                        BeanDebug.frame(mono(), "in", OPS[type] ?: "other", message)
                         bytes += message.size
-                        if (type == 2) inbox.put(message) else unhex(String(message, Charsets.US_ASCII))?.let(inbox::put)
+                        // offer, not put: close() interrupts this thread, and put would throw (inbox unbounded: offer always takes it)
+                        (if (type == 2) message else unhex(String(message, Charsets.US_ASCII)))?.let { m -> synchronized(inbox) { if (s !== retired) inbox.offer(m) } }
+                        val size = message.size.toLong()
                         message = ByteArray(0); type = 0
+                        // max_kbps (SU-722): the socket read later, so its buffer fills and TCP slows the bean down
+                        pace(size)
                     }
                 }
             }
         } catch (_: Throwable) {  // an Error too: on this thread it would end the app
         } finally {
             try { s.close() } catch (_: Exception) {}
-            inbox.put(GONE)
+            synchronized(inbox) { if (s !== retired) inbox.offer(GONE) }  // not the one reconnect() let go; offer: interrupted by close(), put throws and ends the app
         }
     }
 
@@ -241,6 +303,8 @@ class BeanWifi(private val ssid: String, private val password: String, private v
 
     @Synchronized private fun write(op: Int, data: ByteArray) {
         val o = out ?: throw IOException("Wi-Fi socket closed")
+        BeanDebug.frame(mono(), "out", OPS[op] ?: "other", data)
+        BeanDebug.wireFrame(mono(), "out", OPS[op] ?: "other", true, true, data)  // frame(): one, FIN set, masked
         o.write(frame(op, data, ByteArray(4).also(SecureRandom()::nextBytes)))
         o.flush()
     }
@@ -248,7 +312,7 @@ class BeanWifi(private val ssid: String, private val password: String, private v
     /** The next message, null after `ms` without one; throws once the socket is gone. */
     fun receive(ms: Long): ByteArray? {
         val m = inbox.poll(ms, TimeUnit.MILLISECONDS) ?: return null
-        if (m === GONE) { inbox.put(GONE); throw IOException("Wi-Fi socket closed") }
+        if (m === GONE) { inbox.offer(GONE); throw IOException("Wi-Fi socket closed") }
         return m
     }
 
@@ -263,7 +327,7 @@ class BeanWifi(private val ssid: String, private val password: String, private v
         log("bean_wifi_leave", "离开豆子的热点（收到 ${bytes / 1024} KB）：网络请求已撤回", null, mapOf("bytes" to bytes))
     }
 
-    class Frame(val fin: Boolean, val op: Int, val data: ByteArray)
+    class Frame(val fin: Boolean, val op: Int, val data: ByteArray, val masked: Boolean = false)
 
     companion object {
         const val HOST = "192.168.43.1"  // the bean's, whatever else it answers
@@ -275,6 +339,23 @@ class BeanWifi(private val ssid: String, private val password: String, private v
         /** No byte from the bean this long: it or the hotspot is gone (BeanSync's own waits are 30 s at most). */
         const val READ_MS = 60_000
         const val MAX = 4 shl 20  // a frame or message
+        private val OPS = mapOf(0x0 to "cont", 0x1 to "text", 0x2 to "binary", 0x8 to "close", 0x9 to "ping", 0xA to "pong")
+        /** IANA codes of the suites Android's TLS agrees on, as iOS gives them (the wire log's `cipher`); another: its name. */
+        private val SUITES = mapOf("TLS_AES_128_GCM_SHA256" to "1301", "TLS_AES_256_GCM_SHA384" to "1302", "TLS_CHACHA20_POLY1305_SHA256" to "1303",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" to "c02b", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" to "c02c",
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" to "c02f", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" to "c030",
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" to "cca8", "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" to "cca9",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA" to "c009", "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA" to "c00a",
+            "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA" to "c013", "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA" to "c014",
+            "TLS_RSA_WITH_AES_128_GCM_SHA256" to "009c", "TLS_RSA_WITH_AES_256_GCM_SHA384" to "009d",
+            "TLS_RSA_WITH_AES_128_CBC_SHA" to "002f", "TLS_RSA_WITH_AES_256_CBC_SHA" to "0035")
+        /** The TLS a socket asked for (Android's own: no knob here) and agreed on; a plain socket (the tests'): none agreed. */
+        fun tlsSaid(s: Socket): Map<String, Any?> {
+            val t = mapOf("min" to "default", "max" to "default", "ciphers" to emptyList<String>(), "alpn" to "default")
+            val ss = (s as? SSLSocket)?.session ?: return t
+            return t + mapOf("version" to ss.protocol.removePrefix("TLSv"), "cipher" to (SUITES[ss.cipherSuite] ?: ss.cipherSuite),
+                "alpn_got" to runCatching { (s as SSLSocket).applicationProtocol }.getOrNull()?.ifEmpty { null })
+        }
 
         fun sha256(b: ByteArray) = Bean.hex(MessageDigest.getInstance("SHA-256").digest(b))
         fun accept(key: String): String = Base64.getEncoder().encodeToString(
@@ -303,7 +384,7 @@ class BeanWifi(private val ssid: String, private val password: String, private v
             val mask = if (b1 and 0x80 != 0) bytes(4) else null
             val d = bytes(n.toInt())
             if (mask != null) for (k in d.indices) d[k] = (d[k].toInt() xor mask[k % 4].toInt()).toByte()
-            return Frame(b0 and 0x80 != 0, b0 and 0x0F, d)
+            return Frame(b0 and 0x80 != 0, b0 and 0x0F, d, mask != null)
         }
 
         /** A 09 FF frame sent as hex text; null: other text. */

@@ -76,6 +76,28 @@ void main() {
     expect(w.nextRetry(), const Duration(seconds: 2));
   });
 
+  test('skeleton covers initial load and webContentProcessTerminated recovery, never the error cover', () {
+    final w = WebLoad();
+    expect(w.showSkeleton, isTrue);  // before first paint
+    w..started()..finished();
+    expect(w.showSkeleton, isFalse);  // fades out once ready
+
+    w.terminated();  // iOS reclaimed the WebView content process
+    expect([w.showSkeleton, w.recovering, w.failed], [true, true, false]);
+    w..started()..finished();
+    expect([w.showSkeleton, w.recovering], [false, false]);
+
+    // An offline error during recovery must show LoadFailed, never hidden by the skeleton
+    w..terminated()..started()..error(offlineIos);
+    expect([w.failed, w.recovering, w.showSkeleton], [true, false, false]);
+
+    // Explicit tap on retry clears error and brings skeleton back until loaded or failed again
+    w.retrying();
+    expect([w.failed, w.recovering, w.showSkeleton], [false, true, true]);
+    w..started()..finished();
+    expect([w.failed, w.recovering, w.showSkeleton], [false, false, false]);
+  });
+
   for (final (locale, text) in [(const Locale('zh'), '加载失败，点重试'), (const Locale('en'), "Couldn't load, tap to retry")]) {
     testWidgets('the cover says so and retries on a tap ($locale)', (tester) async {
       var taps = 0;

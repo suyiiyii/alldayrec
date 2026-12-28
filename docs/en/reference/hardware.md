@@ -33,7 +33,7 @@ Each device's Bluetooth name is its model plus the last two bytes of its identit
 ## LR-P3 LEDs and switch
 
 - Switch: a position counts only after it holds for 0.5 s. When you switch it off, the device finishes the file it is writing, disconnects from the phone and restarts; then, without USB, it powers off (System OFF), and with USB it keeps running but doesn't record. Switching it on or plugging in USB wakes it up.
-- Red LED (P0.15) blink codes: no blinks while paused or off; 1 blink per second when not bound to a phone; 3 blinks every 3 s when the card can't be written (no card, card full, write failed, card lent to USB); 1 blink every 3 s when recording with the phone connected; 2 blinks every 3 s when recording to the card only. It stays on for 1 s when recording starts, and blinks fast 3 times when you switch it off.
+- Red LED (P0.15) blink codes: no blinks while paused or off; 1 blink per second when not bound to a phone; 3 blinks every 3 s when the card can't be written (no card, card full, write failed); 1 blink every 3 s when recording with the phone connected; 2 blinks every 3 s when recording to the card only. It stays on for 1 s when recording starts, and blinks fast 3 times when you switch it off.
 - The blue LED belongs to the charger chip and lights only while USB is plugged in.
 - Low battery: on battery, after 3 readings in a row, one per minute, below 3.3 V, the device finishes up and powers off; plug in USB or flip the switch to wake it.
 

@@ -9,9 +9,10 @@ import re
 
 import numpy as np
 
-from alldayrec import db
+from alldayrec import core, db
 from alldayrec.conversations import GAP_S, IGNORE, MAX_S, split
 from alldayrec.diarist import TH
+from alldayrec.summary import MIN_SPEECH_S
 from alldayrec.tenant import T
 
 P = dt.datetime.fromisoformat
@@ -22,22 +23,30 @@ def unit(e):
     return e / max(float(np.linalg.norm(e)), 1e-12)
 
 
-def label_map(labels, vectors: dict, target: dict, used: set) -> dict:
+def label_map(labels, vectors: dict, target: dict, used: set, *, tracked=()) -> dict:
     """Diarist's cosine distance and threshold; reserve every occupied label before assigning new ones."""
     out = {}
-    for label in sorted(set(labels)):
+    # Only new late rows carry track provenance. In particular, merging existing
+    # conversations or undoing a split must not reinterpret historical labels.
+    labels = set(labels)
+    protected = labels.intersection(tracked) if tracked and core.diarizer() is not None else set()
+    claimed = {l for l in protected if not ANON.fullmatch(l)}
+    # A new alias created to keep tracks apart must not become a candidate for an old label.
+    for label in sorted(labels, key=lambda k: (k in protected, k)):
         if not ANON.fullmatch(label):
             out[label] = label
             continue
         e = vectors.get(label)
         score, near = max(((float(unit(e) @ unit(v)), k) for k, v in target.items() if v is not None),
                           default=(-1.0, None)) if e is not None else (-1.0, None)
-        if near is not None and score > 1 - TH:
+        if near is not None and score > 1 - TH and (label not in protected or near not in claimed):
             out[label] = near
         else:
             n = max([int(x[1:]) for x in used if ANON.fullmatch(x)] or [0]) + 1
             out[label] = f"S{n}"
             used.add(out[label])
+        if label in protected:
+            claimed.add(out[label])
         if e is not None:
             target.setdefault(out[label], e)
     return out
@@ -97,6 +106,7 @@ def voice_record(cid: str, label: str, e, rows: list[dict], device: str) -> dict
 def merge(t, early: dict, later: dict, mapping: dict) -> dict:
     """Every stored conversation reference: relational columns, structured JSON, voice keys and todo IDs."""
     old, new = later["id"], early["id"]
+    db.invalidate_episodes_for_convs([old, new], t)
     ids, voices = {old: new}, {f"{old}|{k}": f"{new}|{v}" for k, v in mapping.items()}
     # Todo identity includes its conversation. Pin a unique identity first, then rewrite cached recap IDs.
     src = db.summary(old) or {}
@@ -144,7 +154,8 @@ def merge(t, early: dict, later: dict, mapping: dict) -> dict:
             target_tl.setdefault("merged", []).append(timeline)
             timeline = target_tl
         db.put_timeline(new, timeline, t)
-    for table, col in (("summaries", "conversation"), ("timelines", "conversation"), ("name_hints", "conv")):
+    db.delete_summary(old, t)
+    for table, col in (("timelines", "conversation"), ("name_hints", "conv")):
         t.execute(f"DELETE FROM {table} WHERE {col} = ?", (old,))
     for name, body in t.execute("SELECT name, body FROM profiles").fetchall():
         original = json.loads(body)
@@ -236,6 +247,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
     """
     device = span["device"]
     changed, removed = [], []
+    stale_days: dict[str, set[str]] = {}
     with db.tx() as t:
         current = t.execute("SELECT * FROM late_spans WHERE id=?", (span["id"],)).fetchone()
         if not current or current["status"] in ("done", "failed") or any(current[k] != span[k] for k in ("status", "tries", "ranges")):
@@ -314,6 +326,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                             if label in vectors:
                                 put_voice(t, voice_record(rec["id"], label, vectors[label], group["sentences"], device))
                         changed.append(rec)
+                        stale_days[rec["id"]] = {rec["start"][:10], rec["end"][:10]}
                     continue
                 early, *later = cs
                 new_ids = {r["id"] for r in kept}
@@ -330,7 +343,8 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                     # merge() does reference migration; rows have already been remapped simultaneously.
                     merge(t, early, c, lm)
                     removed.append(c["id"])
-                lm = label_map({r.get("speaker", "S?") for r in rs}, vectors, target, used)
+                tracked = {r["speaker"] for r in rs if r.get("_tracked")}
+                lm = label_map({r.get("speaker", "S?") for r in rs}, vectors, target, used, tracked=tracked)
                 for r in rs:
                     r["speaker"] = lm.get(r.get("speaker"), r.get("speaker"))
                     t.execute("UPDATE sentences SET speaker = ? WHERE id = ? AND source = ?", (r["speaker"], r["id"], device))
@@ -350,14 +364,22 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                     t.execute("UPDATE voices SET n = ?, speech_s = ? WHERE conv = ? AND label = ?",
                               (len(labeled), sum(db.seconds(r) for r in labeled), early["id"], label))
                 changed.append(early)
+                stale_days[early["id"]] = ({early["start"][:10], early["end"][:10]}
+                                           | {d for c in later for d in (c["start"][:10], c["end"][:10])})
+        if changed or removed:
+            db.invalidate_episodes_for_convs([c["id"] for c in changed] + list(removed), t)
         for c in changed:
             s = db.summary(c["id"]) or {"conversation": c["id"]}
             # its place was made from fewer rows: not shown again if the new summary fails and the old one stays
             db.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None}, t)
             db.bump_kv(f"conversation_revision:{c['id']}", t)
             db.put_kv(f"late_summary:{c['id']}", True, t)
-            # Preserve the cached recap and references; regenerate once its new summaries have finished.
-            db.stale_recaps({c["start"][:10], c["end"][:10]} | {r["start"][:10] for r in kept}, t)
+            # Preserve the cached recap and references; regenerate once its new summaries have finished. Only a
+            # non-fragment conversation (enough speech for a summary) changes what the recap says; fragment-only
+            # changes leave it alone. The days are the conversation's own and those of the conversations merged into
+            # it, not every day this span touched.
+            if (c.get("speech_s") or 0) >= MIN_SPEECH_S:
+                db.stale_recaps(stale_days.get(c["id"]) or {c["start"][:10], c["end"][:10]}, t)
         db.record_processed(t, device, subtract(remaining, bad), "late")
         if not undecodable(t, current, remaining, bad):
             t.execute("UPDATE late_spans SET status = 'done', done_ms = ?, note = NULL WHERE id = ?",

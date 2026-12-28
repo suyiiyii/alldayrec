@@ -86,17 +86,65 @@ class NoticeTest {
             ble(*live, "hw" to mapOf("battery" to 97, "store" to -116, "total_kb" to 0L)))
         assertEquals("电量 97% · 没插存储卡", ble(*live, "hw" to mapOf("battery" to 97, "store" to -19, "total_kb" to 0L)).second)
         assertEquals("电量 97% · 存储卡出错", ble(*live, "hw" to mapOf("battery" to 97, "store" to -5, "total_kb" to 31_000_000L)).second)
-        assertEquals("电量 97% · 存储卡在 U 盘模式", ble(*live, "hw" to mapOf("battery" to 97, "store" to -16, "total_kb" to 31_000_000L)).second)
+        assertEquals("电量 97% · 存储卡暂不可用，请在电脑上推出后拔掉 USB", ble(*live, "hw" to mapOf("battery" to 97, "store" to -16, "total_kb" to 31_000_000L)).second)
+        assertEquals("Battery 97% · Card unavailable; eject on computer and unplug USB", ble(*live, "hw" to mapOf("battery" to 97, "store" to -16, "total_kb" to 31_000_000L), str = en).second)
     }
 
-    @Test fun charge() {  // the status read's byte 47 (firmware lr_power.h), and the line it makes
-        assertEquals(listOf(null, "battery", "charging", "full", null),
-            listOf(ByteArray(47), ByteArray(48), ByteArray(48).also { it[47] = 1 }, ByteArray(48).also { it[47] = 2 }, ByteArray(48).also { it[47] = 7 }).map(Ble::charge))
+    @Test fun charge() {  // the status read's byte 47 (firmware lr_power.h), legacy fallback, and the line it makes
+        assertEquals(listOf(null, "battery", "charging", "full", "usb_idle", null, null),
+            listOf(
+                ByteArray(47),
+                ByteArray(48),
+                ByteArray(48).also { it[47] = 1 },
+                ByteArray(48).also { it[47] = 2 },
+                ByteArray(48).also { it[47] = 3 },
+                ByteArray(48).also { it[47] = 4 },
+                ByteArray(48).also { it[47] = 7 },
+            ).map(Ble::charge))
         assertEquals("已连接 · 实时上传" to "电量 68% · 充电中", ble(*live, "hw" to hw + ("charge" to "charging")))
+        assertEquals("已连接 · 实时上传" to "电量 0% · 已插电 · 充电异常",
+            ble(*live, "hw" to mapOf("battery" to 0, "store" to 0, "charge" to "usb_idle", "mv" to 1400)))
+        assertEquals("Connected · live upload" to "Battery 0% · Plugged in · charging issue",
+            ble(*live, "hw" to mapOf("battery" to 0, "store" to 0, "charge" to "usb_idle", "mv" to 1400), str = en))
+        // Legacy firmware fallback: charge=="full" with battery < 80% or 0 < mv < 3950 downgrades to anomaly
+        assertEquals("已连接 · 实时上传" to "电量 0% · 已插电 · 充电异常",
+            ble(*live, "hw" to mapOf("battery" to 0, "store" to 0, "charge" to "full")))
+        assertEquals("Connected · live upload" to "Battery 79% · Plugged in · charging issue",
+            ble(*live, "hw" to mapOf("battery" to 79, "store" to 0, "charge" to "full"), str = en))
+        assertEquals("已连接 · 实时上传" to "电量 80% · 已充满",
+            ble(*live, "hw" to mapOf("battery" to 80, "store" to 0, "charge" to "full")))
+        assertEquals("已连接 · 实时上传" to "电量 90% · 已插电 · 充电异常",
+            ble(*live, "hw" to mapOf("battery" to 90, "store" to 0, "charge" to "full", "mv" to 3949)))
+        assertEquals("已连接 · 实时上传" to "电量 90% · 已充满",
+            ble(*live, "hw" to mapOf("battery" to 90, "store" to 0, "charge" to "full", "mv" to 3950)))
     }
 
     @Test fun micAndUpload() {
         assertEquals("AllDayRec 正在录音" to "", RecorderService.notice(mapOf("running" to true, "source" to "mic", "pending" to 0), now, zh))
         assertEquals("AllDayRec 正在上传 · 剩 7 块" to "", RecorderService.notice(mapOf("running" to false, "pending" to 7), now, zh))
+    }
+
+    /** The conversation line and what goes over the title (SU-776): in the phone's language, gone once the answer is old. */
+    @Test fun talkAndHeadline() {
+        val going = JSONObject(mapOf("state" to "going", "speech_s" to 190, "people" to 2, "topic" to null))
+        assertEquals("对话中 · 2 人 · 已说 3 分钟", RecorderService.talkLine(going, now - 10_000, now, zh))
+        assertEquals("In a conversation · 2 people · 3 min of speech", RecorderService.talkLine(going, now, now, en))
+        going.put("topic", "周五上线的排期").put("people", 0).put("speech_s", 20)
+        assertEquals("对话中 · 已说 1 分钟\n周五上线的排期", RecorderService.talkLine(going, now, now, zh))
+        assertEquals("an old answer: not shown", null, RecorderService.talkLine(going, now - RecorderService.TALK_MS - 1, now, zh))
+        val done = JSONObject(mapOf("state" to "done", "summarized" to false, "todos" to 0))
+        assertEquals("对话已结束 · 纪要生成中", RecorderService.talkLine(done, now, now, zh))
+        done.put("summarized", true)
+        assertEquals("已生成纪要", RecorderService.talkLine(done, now, now, zh))
+        done.put("todos", 2)
+        assertEquals("已生成纪要 · 2 条待办", RecorderService.talkLine(done, now, now, zh))
+        assertEquals(null, RecorderService.talkLine(null, now, now, zh))
+
+        val s = mapOf("running" to true, "source" to "ble", "connected" to true, "hw" to mapOf("battery" to 68))
+        assertEquals(null, RecorderService.headline(s, now, zh))
+        assertEquals("已暂停录音 · 还剩 5 分钟", RecorderService.headline(s + ("pausedUntil" to now + 4 * 60_000 + 1), now, zh))
+        assertEquals("录音设备电量低 15%", RecorderService.headline(s + ("hw" to mapOf("battery" to 15)), now, zh))
+        assertEquals("not connected: the last read is stale", null,
+            RecorderService.headline(s + ("hw" to mapOf("battery" to 15)) + ("connected" to false), now, zh))
     }
 }

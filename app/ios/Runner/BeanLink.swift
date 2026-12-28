@@ -51,11 +51,18 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   private let found = Inbox<(CBPeripheral, String)>()  // and how: scan, request
   private var sync: BeanSync!
   /// Wi-Fi fast transfer asked for (Recorder's beanWifi, the device page): BeanSync's next pass takes it
-  @Shared var wifiWanted = false
+  @Shared var wifiWanted = false { didSet { if wifiWanted { slowWake.signal() } } }
+  /// Manual slow-BLE teardown reconnect asked for (Recorder's beanSlowReconnect): BeanSync's next pass takes it
+  @Shared private var slowReconnectWanted = false
+  /// 暂停 asked for (pause()): BeanSync's next pass takes it
+  @Shared private var pauseWanted: Int? = nil
   @Shared private var wifi: BeanWifi?  // while there is one, BeanSync's bytes go over it
   private var wifiHeard = false  // on q: an advertisement of the bean logged in this fast transfer (bean_wifi_ble)
   @Shared private var back = false  // the app in the background (away())
   private var wifiTask = UIBackgroundTaskIdentifier.invalid  // on main: wentBack()'s, until find() asks for the bean again
+  private var slowWaitTask = UIBackgroundTaskIdentifier.invalid  // on main: protects 15–25 s slow reconnect wait in background
+  private let slowWake = DispatchSemaphore(value: 0)  // wakes waitForSlowReconnect() early on stop/wifi/DFU/bg-expire
+  @Shared private var slowWaitAbort: String? = nil
   private var observers: [NSObjectProtocol] = []  // on main
 
   /// What the link does, as a code the app words (recorder_status.dart): the session's while one runs.
@@ -63,6 +70,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   /// The session is up (its key exchange and first reads done): recording or not.
   var connected: Bool { inSession && ["beanIdle", "joining", "connected"].contains(sync.state["code"] as? String ?? "") }  // beanWifi: BLE is down
   var hw: [String: Any] { sync.hw.merging(sync.owed) { $1 }.merging(["name": name]) { $1 } }
+  var bleSlow: [String: Any]? { sync.bleSlow }
   var wifiNote: [String: Any]? { sync.wifiNote }
   var wifiStep: [String: Any]? {
     get { sync.wifiStep }
@@ -72,6 +80,22 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   var syncTotalKb: Int64 { sync.syncTotalKb }
   /// The sync summary (BeanSync.ledger()): the status's `sync`
   var ledger: [String: Any] { sync.sync }
+  /// When the person's pause ends (wall ms), as the status's pausedUntil; 0: none
+  var pausedUntil: Int64 { sync.pausedUntil }
+
+  /// 暂停 for `s` seconds (0: go on now): the session takes it within a second (BeanSync.pause()); none: the next one
+  func pause(_ s: Int) { pauseWanted = s }
+
+  /// Manual slow-BLE teardown reconnect requested from the UI (Recorder's beanSlowReconnect).
+  func askSlowReconnect() -> String {
+    if Dfu.busy { return "dfu" }
+    if wifi != nil || wifiWanted || (sync.wifiStep != nil && sync.wifiStep?["step"] as? String != "done") { return "wifi" }
+    if !connected { return "notConnected" }
+    if sync.slowReconnectInFlight { return "inFlight" }
+    if sync.slowReconnectCooldownLeftS() > 0 { return "cooldown" }
+    slowReconnectWanted = true
+    return "ok"
+  }
 
   init(chunks: URL, state: URL, sliceS: @escaping () -> Int, report: @escaping (String, [String: Any]) -> Void) {
     name = Recorder.defaults.string(forKey: "bleName") ?? ""
@@ -94,8 +118,8 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
 
   /// The app to the background or back. Mid fast transfer iOS suspends it within seconds and the transfer with it (12-09:
-  /// 6 h, the bean's hotspot on, BLE not asked for): BeanSync ends it (away()), the time to leave the hotspot and ask for
-  /// the bean again (find()) a background task's.
+  /// 6 h, the bean's hotspot on, BLE not asked for): BeanSync ends it (away(); iOS 26's FastTask keeps it running), the
+  /// time to leave the hotspot and ask for the bean again (find()) a background task's.
   private func wentBack(_ on: Bool) {
     back = on
     guard on, wifiTask == .invalid, ["hotspot", "join", "socket", "transfer"].contains(sync.wifiStep?["step"] as? String ?? "") else { return }
@@ -107,10 +131,47 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     if Thread.isMainThread { end() } else { DispatchQueue.main.async(execute: end) }  // on expiry: ended before the handler returns
   }
 
+  private func beginSlowWaitTask() -> Bool {
+    let start = { [self] () -> Bool in
+      if slowWaitTask != .invalid { return true }
+      var id = UIBackgroundTaskIdentifier.invalid
+      id = UIApplication.shared.beginBackgroundTask(withName: "bleSlowReconnect") { [weak self] in
+        self?.slowWaitAbort = "bg_expire"
+        self?.slowWake.signal()
+        if let self, self.slowWaitTask == id { self.slowWaitTask = .invalid }
+        if id != .invalid {
+          UIApplication.shared.endBackgroundTask(id)
+          id = .invalid
+        }
+      }
+      slowWaitTask = id
+      return id != .invalid
+    }
+    return Thread.isMainThread ? start() : DispatchQueue.main.sync(execute: start)
+  }
+
+  private func bgTimeRemaining() -> TimeInterval {
+    let read = { UIApplication.shared.backgroundTimeRemaining }
+    return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
+  }
+
+  private func endSlowWaitTask() {
+    let end = { [self] in
+      if slowWaitTask != .invalid {
+        let id = slowWaitTask
+        slowWaitTask = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+      }
+    }
+    if Thread.isMainThread { end() } else { DispatchQueue.main.async(execute: end) }
+  }
+
   func stop() {
     on = false
+    slowWake.signal()
     DispatchQueue.main.async { [self] in observers.forEach { NotificationCenter.default.removeObserver($0) }; observers = [] }
     wifiDone()
+    endSlowWaitTask()
     notes.put(nil)
     q.sync {
       abort()
@@ -128,6 +189,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   //
 
   private func loop() {
+    defer { endSlowWaitTask() }
     // a pool per pass, as BeanSync.loop: this thread lives as long as the app, and what Foundation autoreleases here
     // (the bound name read every 5 s with Bluetooth off, each scan and connection) would stay until it ends
     while on && autoreleasepool(invoking: pass) {}
@@ -136,12 +198,13 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   /// A scan and a session, or a wait for Bluetooth. false: unbound, the thread ends.
   private func pass() -> Bool {
     sync.wifiWait()
-    guard Bean.isBean(name), prefs.string(forKey: "bleName") == name else { linkState = ["code": "unbound"]; return false }
+    guard Bean.isBean(name), prefs.string(forKey: "bleName") == name else { endSlowWaitTask(); linkState = ["code": "unbound"]; return false }
     switch radio {
     case .poweredOn: break
-    case .unknown, .resetting: Thread.sleep(forTimeInterval: 0.2); return true  // the central's first word still to come
-    case .unauthorized: linkState = ["code": "noPermission"]; Thread.sleep(forTimeInterval: 5); return true
+    case .unknown, .resetting: endSlowWaitTask(); Thread.sleep(forTimeInterval: 0.2); return true  // the central's first word still to come
+    case .unauthorized: endSlowWaitTask(); linkState = ["code": "noPermission"]; Thread.sleep(forTimeInterval: 5); return true
     default:
+      endSlowWaitTask()
       natural = false  // a rollover allowance is used up even while Bluetooth is off (as on Android)
       linkState = ["code": "bluetoothOff"]
       Thread.sleep(forTimeInterval: 5)
@@ -150,9 +213,11 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     established = false
     do {
       if case let (p, path)? = find() { try connect(p, path) }
-    } catch let e as BeanSync.Again {  // straight back
+    } catch let e as BeanSync.Again {  // straight back, unless slow BLE reconnect asks for a 15–25 s teardown wait
       natural = e.naturalRollover
-      scanTiming(["event": "session_again", "reason": natural ? "natural_rollover" : "other_again"])
+      scanTiming(["event": "session_again",
+                  "reason": e.slowReconnect != nil ? "ble_slow_reconnect" : natural ? "natural_rollover" : "other_again"])
+      if let plan = e.slowReconnect { waitForSlowReconnect(plan) }
     } catch is BeanSync.Gone {
       if !established && on { Thread.sleep(forTimeInterval: 5) }  // it never came up: results wait out 5 s
     } catch {
@@ -193,6 +258,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     }
     scanTiming(["phase": id, "event": "registration_returned", "reason": reason, "request": known != nil, "held": held])
     wifiDone()  // a fast transfer the app went to the background in is over: iOS wakes it for the bean
+    endSlowWaitTask()  // find() has re-registered connect + scan with CoreBluetooth; slow wait protection is done
     var p: (CBPeripheral, String)?
     while p == nil && on && poweredOn && prefs.string(forKey: "bleName") == name && mono() - t0 < budget { sync.wifiWait(); p = found.poll(1) }
     // time up, or an app suspended past it woken by the request completing: what woke it comes in now
@@ -215,6 +281,63 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     let timed = fields.merging(["atElapsedMs": mono()]) { $1 }
     Ble.log("bean scan: \(timed)")
     DeviceLog.app(name, "bean_scan", "扫描阶段计时", fields: timed)
+  }
+
+  private func isPeripheralHeld(cancelIfConnected: Bool = false) -> Bool? {
+    let known = prefs.string(forKey: "bleId").flatMap(UUID.init(uuidString:))
+    return q.sync { () -> Bool? in
+      guard let c = central, c.state == .poweredOn, let known else { return nil }
+      let matched = c.retrieveConnectedPeripherals(withServices: [BeanLink.service]).filter { $0.identifier == known }
+      if cancelIfConnected {
+        for p in matched { c.cancelPeripheralConnection(p) }
+      }
+      return !matched.isEmpty
+    }
+  }
+
+  /// After connect()'s defer has called cancelPeripheralConnection(p), holds off find() for plan.delayMs (15–25 s
+  /// jittered) while checking retrieveConnectedPeripherals (`held`) so iOS tears down the ACL link before reconnecting.
+  private func waitForSlowReconnect(_ plan: BeanSlowReconnect.Plan) {
+    linkState = lastSeen.map { ["code": "away", "lastSeen": $0] } ?? ["code": "scanning", "name": name]
+    slowWaitAbort = nil
+    while slowWake.wait(timeout: .now()) == .success {}
+    let hasBgTask = beginSlowWaitTask()
+    let t0 = mono()
+    let heldAfterCancel = isPeripheralHeld()
+    var heldReleasedMs: Int64? = heldAfterCancel == false ? 0 : nil
+    var retriedCancel = false
+    var aborted: String? = nil
+    if back && !hasBgTask {
+      aborted = "no_bg_task"
+    } else {
+      while mono() - t0 < plan.delayMs {
+        if !on || prefs.string(forKey: "bleName") != name { aborted = "stopped"; break }
+        if !poweredOn { aborted = "bluetooth_off"; break }
+        if wifiWanted { aborted = "wifi"; break }
+        if Dfu.busy { aborted = "dfu"; break }
+        if let why = slowWaitAbort { aborted = why; break }
+        if back {
+          if !hasBgTask { aborted = "no_bg_task"; break }
+          if bgTimeRemaining() < 5.0 { aborted = "bg_low"; break }
+        }
+        let rem = plan.delayMs - (mono() - t0)
+        if rem <= 0 { break }
+        let sliceMs = Int(min(rem, 1000))
+        _ = slowWake.wait(timeout: .now() + .milliseconds(sliceMs))
+        let elapsed = mono() - t0
+        if heldReleasedMs == nil {
+          let retryCancel = !retriedCancel && elapsed >= 2000
+          if retryCancel { retriedCancel = true }
+          if isPeripheralHeld(cancelIfConnected: retryCancel) == false { heldReleasedMs = elapsed }
+        }
+      }
+    }
+    let actualDelayMs = max(0, mono() - t0)
+    let heldBeforeReconnect = isPeripheralHeld()
+    if heldBeforeReconnect == false && heldReleasedMs == nil { heldReleasedMs = actualDelayMs }
+    sync.slowReconnectWaited(heldAfterCancel: heldAfterCancel, heldBeforeReconnect: heldBeforeReconnect,
+                             heldReleasedMs: heldReleasedMs, actualDelayMs: actualDelayMs, abortedWhy: aborted)
+    if aborted == "stopped" || aborted == "dfu" || aborted == "bluetooth_off" { endSlowWaitTask() }
   }
 
   private func connect(_ p: CBPeripheral, _ path: String) throws {
@@ -325,6 +448,8 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
 
   func now() -> Int64 { Recorder.now() }
   func monotonicNow() -> Int64 { mono() }
+  func bootNow() -> Int64 { Uploader.monoMs() }
+  func heat() -> [String: Any] { Recorder.heat() }
   func liveUnits() -> Int { sliceS() * 50 }
   func watched() -> Bool { Uploader.monoMs() < Uploader.watchedUntil }
 
@@ -347,7 +472,22 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
   func piece() { files += 1 }
   func wifiAsked() -> Bool { defer { wifiWanted = false }; return wifiWanted }
+  func dfuBusy() -> Bool { Dfu.busy }
+  func slowReconnectAsked() -> Bool { defer { slowReconnectWanted = false }; return slowReconnectWanted }
+  func pauseAsked() -> Int? { defer { pauseWanted = nil }; return pauseWanted }
+  func pauseKeep(_ until: Int64) { if until > 0 { prefs.set(until, forKey: "pause:\(name)") } else { prefs.removeObject(forKey: "pause:\(name)") } }
+  func pauseKept() -> Int64 { (prefs.object(forKey: "pause:\(name)") as? NSNumber)?.int64Value ?? 0 }
   func away() -> Bool { back }
+  func fastHold(_ on: Bool, early: Bool) {
+    if !on { return FastTask.end(early: early) }
+    // iOS stopped it: the background task wentBack() gives, for the hotspot left and BLE asked for (the transfer ends)
+    FastTask.begin(name) { [weak self] in
+      let get = { if let self { self.wentBack(self.back) } }
+      if Thread.isMainThread { get() } else { DispatchQueue.main.sync(execute: get) }  // had before FastTask completes
+    }
+  }
+  func fastKept() -> BeanSync.Kept { FastTask.kept }
+  func fastProgress(_ doneKb: Int64, _ totalKb: Int64) { FastTask.progress(doneKb, totalKb) }
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws {
     q.sync { wifiHeard = false }
     let w = BeanWifi(device: name, ssid: ssid, password: password)
@@ -356,6 +496,10 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     do { try w.open(endpoint) } catch { wifiLeave(); throw error }
   }
   func wifiLeave() { wifi?.close(); wifi = nil }
+  func wifiReconnect() throws {
+    guard let w = wifi else { throw BeanSync.Gone("no Wi-Fi socket") }
+    try w.reconnect()
+  }
   /// With the bean's BLE as iOS has it now: a link to it held (this app's or another's, a reconnect), its peripheral's state.
   func wifiState() -> [String: Any] {
     let ble = q.sync { () -> [String: Any] in
@@ -400,6 +544,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
       for p in restored where p.state != .disconnected { c.cancelPeripheralConnection(p) }  // a session starts afresh
       restored = []
     case .poweredOff, .resetting:  // the link goes without a callback: the session ends at its next receive
+      slowWake.signal()
       abort()
       notes.put(nil)
     default: break

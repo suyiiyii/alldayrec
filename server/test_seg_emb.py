@@ -16,7 +16,7 @@ from alldayrec import db
 from alldayrec import device_pipeline
 from alldayrec import trim
 from alldayrec.tenant import T
-from test_backlog import DEVICE as MIC, PIECE_S as P, SR, flac, hear, rig, save, tone
+from test_backlog import DEVICE as MIC, PIECE_S as P, SR, hear, rig, save, tone, wav
 from test_trim import DEVICE, PIECE_S, hour, vad
 
 
@@ -126,7 +126,7 @@ def finalize(tmp_path, monkeypatch, before=lambda t0: None, want=("1", "2")):
     silence = np.zeros(P * SR, np.int16)
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 10 * P)
     for k in range(2):
-        save(t0 + dt.timedelta(seconds=P * k), flac(np.concatenate([silence[:10 * SR], tone(k + 1, 3), silence[13 * SR:]])))
+        save(t0 + dt.timedelta(seconds=P * k), wav(np.concatenate([silence[:10 * SR], tone(k + 1, 3), silence[13 * SR:]])))
     before(t0)
     finals = lambda: [r for r in db.sentences(core.iso(t0), "~", source=MIC) if r["id"].startswith("f")]
 
@@ -301,8 +301,11 @@ def test_a_dump_restore_renumbers_rows_and_never_mixes_them_up(tmp_path):
                                                      np.ones(4, np.float16).tobytes(), 0.0, 1, 0)])
         db.replace_sentences(c, iso(0), iso(5), [], "mic")
     assert owners(c) == [("mic", "A")]
+    # Python's sqlite3.iterdump() cannot replay FTS5 virtual tables (emits writable_schema + INSERT before reparse);
+    # a logical dump omits the rebuildable FTS5 tables and db.open_db() recreates them on restore.
+    dump = [line for line in c.iterdump() if "sentences_fts" not in line and "summaries_fts" not in line]
     with sqlite3.connect(tmp_path / "restored.db") as d:
-        d.executescript("\n".join(c.iterdump()))
+        d.executescript("\n".join(dump))
     db.open_db(tmp_path / "restored.db")
     d = db.conn()
     assert d.execute("SELECT s.id FROM seg_emb e JOIN sentences s ON s.rowid = e.sentence").fetchall()[0][0] == "B"

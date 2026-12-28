@@ -4,7 +4,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -14,6 +16,7 @@ import org.json.JSONObject
 /** The record stream as the phone takes it: mirror (LIVE with holes READ again), pieces dated by the nearest 'T',
  *  frames held for a boot without one, closed files finished and deletable once their pieces are uploaded. */
 class StoreTest {
+    @get:Rule val folder = TemporaryFolder()  // deleted after each test, failed or not
     private val fixture = JSONObject(javaClass.getResource("/record-stream.json")!!.readText())
     private fun hex(s: String) = s.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
     private fun frames(file: File): Long {
@@ -99,7 +102,7 @@ class StoreTest {
     private fun a(first: Int, n: Int) = le(6) { put('A'.code.toByte()); put(n.toByte()); putInt(first) } +
         (0 until n).flatMap { listOf<Byte>(2, it.toByte(), it.toByte()) }.toByteArray()
     private fun t(frame: Int, epoch: Long) = le(13) { put('T'.code.toByte()); putInt(frame); putLong(epoch) }
-    private fun tmp() = Files.createTempDirectory("lr").toFile()
+    private fun tmp() = folder.newFolder()
     private fun names(out: File) = out.list()!!.filter { it.endsWith(".ogg") }.sortedBy { it.substringBefore("@").toLong() }
 
     @Test fun mirror() {
@@ -422,9 +425,8 @@ class NameTest {
     }
 }
 
-/** The USB disk switch after CTRL 0x06: what the board reports decides, an answer that came late is no failure.
- *  10-13 BDAE: the card lent after more than 15 s, the app said 录音设备没有回应, a second tap took the disk back. */
-class UsbDiskTest {
+/** Status parsing from TIME reads (features, mic gain, card state, store errno) and CTRL 0x08 ACK encoding. */
+class BleStatusTest {
     private fun status(store: Int) = ByteArray(48).also { java.nio.ByteBuffer.wrap(it).order(java.nio.ByteOrder.LITTLE_ENDIAN).putShort(6, store.toShort()) }
 
     @Test fun ack() {
@@ -445,17 +447,24 @@ class UsbDiskTest {
         assertEquals(listOf(8) + List(8) { 0xff }, Ble.ack(0xffffffffL, 0xffffffffL).map { it.toInt() and 0xff })
     }
 
-    @Test fun note() {
+    @Test fun storeErrno() {
         assertEquals(-16, Ble.store(status(-16)))
         assertEquals(-5, Ble.store(status(-5)))
-        val lent = say("usbOn")  // the app words it (U 盘模式：电脑上出现 OMI 盘…)
-        assertEquals(lent, Ble.usbNote(true, 0, -16))
-        assertEquals(lent, Ble.usbNote(true, null, -16))  // no answer in 15 s, yet the board reports the card lent
-        assertEquals(say("usbNotYetOn"), Ble.usbNote(true, null, 0))
-        assertEquals(null, Ble.usbNote(false, 0, 0))
-        assertEquals(null, Ble.usbNote(false, null, 0))  // back, the answer late
-        assertEquals(say("usbStillOn"), Ble.usbNote(false, null, -16))
-        assertEquals(say("usbNoComputer"), Ble.usbNote(true, -107, 0))
-        assertEquals(say("usbFailed", "err" to -19), Ble.usbNote(true, -19, -19))
+    }
+
+    @Test fun batteryVoltage() {
+        fun u16(v: Int) = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(v.toShort()).array()
+        val legacy55 = ByteArray(55)
+        assertNull(Ble.batteryMv(legacy55))
+        assertNull(Ble.rawBatteryMv(legacy55))
+        assertNull(Ble.batteryMv(legacy55 + byteArrayOf(0xec.toByte())))
+        assertNull(Ble.batteryMv(legacy55 + u16(0)))
+        val withAvg = legacy55 + u16(1400)
+        assertEquals(1400, Ble.batteryMv(withAvg))
+        assertNull(Ble.rawBatteryMv(withAvg))
+        val withBoth = legacy55 + u16(3820) + u16(3845)
+        assertEquals(3820, Ble.batteryMv(withBoth))
+        assertEquals(3845, Ble.rawBatteryMv(withBoth))
+        assertNull(Ble.rawBatteryMv(legacy55 + u16(3820) + u16(0)))
     }
 }

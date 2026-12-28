@@ -31,7 +31,7 @@ from alldayrec import monitor
 from alldayrec import server
 from alldayrec import threads
 from alldayrec import transcript
-from test_backlog import DEVICE, SR, flac, hear, rig, tone
+from test_backlog import DEVICE, SR, hear, rig, tone, wav
 from test_late_audio import span, store  # noqa: F401 (store: a fixture)
 
 TOKEN = "test-token"
@@ -253,6 +253,22 @@ def test_over_the_limit_is_not_tried_again(service, caplog):
     assert got["error"].response.status_code == 413 and r.down_since == since and len(tries) == 2
 
 
+@pytest.mark.parametrize("x", [np.zeros(0, np.int16), np.zeros(0, np.float32), np.array([0, np.nan, 1], np.float32)],
+                         ids=["empty", "empty f32", "nan"])
+def test_bad_samples_are_not_tried_again(service, caplog, x):
+    """A 400 (no samples, or float32 ones not all finite) is this call's samples, like a 413: an error logged, the call
+    raises at once, no try more, the service not taken for down. 12-15 an empty /music body was tried again a minute
+    for hours, its device's pipeline waiting on it."""
+    r = compute.Remote(service, TOKEN, 5.0)
+    assert r.same_models() and r.f32
+    tries = counted(r)
+    got = background(r.music, x)
+    got["thread"].join(5)
+    assert isinstance(got.get("error"), httpx2.HTTPStatusError) and got["error"].response.status_code == 400, got
+    assert len(tries) == 1 and r.down_seconds() == 0 and compute.CALLS["music", "error"] == 1
+    assert "infer service music: 400" in caplog.text
+
+
 def test_token(service, monkeypatch, caplog):
     x = speech().tobytes()
     for h in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": TOKEN}):
@@ -377,7 +393,7 @@ first one alone is S? as with a local model: the diarist's, a lone short sentenc
         for k in range(20):  # 1 s pieces, as an app sends them, the service down
             t = time.perf_counter()
             await anyio.to_thread.run_sync(audio.save, DEVICE, int((t0 + dt.timedelta(seconds=k)).timestamp() * 1000),
-                                           flac(x[k * SR:(k + 1) * SR]), "audio/flac")
+                                           wav(x[k * SR:(k + 1) * SR]), "audio/wav")
             took.append(time.perf_counter() - t)
         db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=20)))
         lag = 0.0
@@ -430,7 +446,7 @@ def test_stop_while_the_service_is_down(tmp_path, monkeypatch):
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 600)
     x = np.concatenate([tone(0, 2), np.zeros(3 * SR, np.int16)])
     for k in range(5):
-        audio.save(DEVICE, int((t0 + dt.timedelta(seconds=k)).timestamp() * 1000), flac(x[k * SR:(k + 1) * SR]), "audio/flac")
+        audio.save(DEVICE, int((t0 + dt.timedelta(seconds=k)).timestamp() * 1000), wav(x[k * SR:(k + 1) * SR]), "audio/wav")
     db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=5)))
     s = span(0, 20)
 

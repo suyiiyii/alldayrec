@@ -83,6 +83,6 @@ You need a Cloudflare account and a domain using Cloudflare DNS.
 
 Request `/api/health` at the public address and expect `{"ok":true}`. Other web/API requests still need the tenant token. Avoid interactive login gates that your agent cannot complete.
 
-Select this HTTPS address in AllDayRec's `/connect`, then [create an AI connection link](./connect-mcp.md#create-an-ai-connection-link) for your agent. A named tunnel keeps its hostname across restarts.
+Select this public HTTPS address under **Address for the phone** on AllDayRec's `/connect`, then open **Connect AI** (default **Web / Cloud AI** tab) and [create an AI connection link](./connect-mcp.md#create-an-ai-connection-link) for your agent. A named tunnel keeps its hostname across restarts.
 
 The connection link is a key. Reverse-proxy access logs contain its full URL: disable or redact those logs. Cloudflare terminates public TLS and carries the traffic; see [Privacy](../explanation/privacy.md).

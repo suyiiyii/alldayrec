@@ -27,7 +27,8 @@ type: reference
 | `voice_tools` | 可选，默认 `false`。`true`：接入的 AI 助手（MCP 的 `voiceprint`、`voice_compare`、`voice_nearest`，HTTP 的 `GET /api/voiceprint*`）可以读任意一句（或句里一段）的声纹，和别的句子、认出名字的人、「我」、对话里的标签比相似度，用来自己核对是谁说的。只读：`seg_emb` 存过的直接用，没存的从录音现算、算完不存，所以不开 `seg_emb` 也能用。现算一次最多 15 秒录音，整个进程同时只算一个，多的立刻返回「正在算别的声纹」；用推理服务（`INFER_URL`）时只试一次、最多 10 秒，失败后 30 秒内直接报错；推理服务被标成故障时也直接报错，等定稿的调用把它恢复。都不影响定稿。`false` 时这些工具和接口都不存在。和 `seg_emb` 是两个独立的决定：`seg_emb` 管「把所有人的声纹存进库」，`voice_tools` 管「允许 AI 助手读声纹」。见[隐私](../explanation/privacy.md) |
 | `place` | 可选，默认 `false`。`true`：每段对话写完摘要后，再单独调用一次大模型（`calls` 里记作 `place`），根据转写、这段的环境声音和时间推断「可能在哪里」，附上依据（哪句话、哪类声音），存进摘要的 `place` 字段，显示在对话页摘要顶部；没把握时不显示，医院、宗教场所、警局法院这类敏感场所默认不推断（见下面的 `place_sensitive`）。摘要的其他字段一个不改，人物档案不受影响。见[隐私](../explanation/privacy.md#可能在哪里)。`false` 时和以前完全一样。每段约 6 千个输入 token（主要是转写） |
 | `place_sensitive` | 可选，默认 `false`。开了 `place` 时才有用。`true`：看病的地方、宗教场所、政治集会、警局法院、戒断机构、性少数相关场所也照常推断和显示，提示词去掉这类禁令（`prompt_version` 3），代码也不再按敏感词过滤；要有原句依据等其他规则不变。见[隐私](../explanation/privacy.md#可能在哪里)。`false` 时和没有这个开关完全一样 |
-| `media_view` | 可选，默认 `false`。`true`：摘要按三类分开录音里的声音（`prompt_version` 19）：外放媒体（视频、电视、播客等，`media_spans`），广播、提示音和音乐（地铁报站、导航、纯音乐，`broadcast_spans`），其余是现场说话；免提打电话、线上会议算现场，对方是参与者。两类都不进摘要正文、人物、待办和决定。对话页原文里每段外放标「外放」、广播标「广播/提示音」，灰显并默认折叠，旁边的「改回现场」把这一段改成现场说话，之后重新生成摘要也保留；改错了在同一位置点「恢复为外放」（或「恢复为广播/提示音」）撤销。把标签改名成别人、声纹确认答「是」教别人的声纹时，这两类里的句子不学；改名成「我」用的是这个标签整体的声纹，不逐句跳过，只有大半落在这两类里的标签不当候选；AI 助手读到的原文（MCP 的 `transcript`、「问 AI」）在这些行上标（外放）、（广播）。见[隐私](../explanation/privacy.md#外放和广播)。已有摘要不重写，要重做用 `resummarize --version 19`（见[数据目录](./data.md)）。`false` 时和以前完全一样 |
+| `media_view` | 可选，默认 `false`。`true`：摘要按三类分开录音里的声音（`prompt_version` 21）：外放媒体（视频、电视、播客等，`media_spans`），广播、提示音和音乐（地铁报站、导航、纯音乐，`broadcast_spans`），其余是现场说话；免提打电话、线上会议算现场，对方是参与者。两类都不进摘要正文、人物、待办和决定。对话页原文里每段外放标「外放」、广播标「广播/提示音」，灰显并默认折叠，旁边的「改回现场」把这一段改成现场说话，之后重新生成摘要也保留；改错了在同一位置点「恢复为外放」（或「恢复为广播/提示音」）撤销。把标签改名成别人、声纹确认答「是」教别人的声纹时，这两类里的句子不学；改名成「我」用的是这个标签整体的声纹，不逐句跳过，只有大半落在这两类里的标签不当候选；AI 助手读到的原文（MCP 的 `transcript`、「问 AI」）在这些行上标（外放）、（广播）。见[隐私](../explanation/privacy.md#外放和广播)。已有摘要不重写，要重做用 `resummarize --version 21`（见[数据目录](./data.md)）。`false` 时和以前完全一样 |
+| `todo_gate` | 可选，默认 `"off"`，取 `"off"` / `"shadow"` / `"on"`。`"shadow"`：每次对话摘要生成或重算完成（`status=done`）且含**尚未判过的候选待办 id** 时，另起独立后台任务，仅对未判过的待办 id 跑 L0 规则（R1 纯即时词、R2 同对话冗余、R3 7 天内跨对话重复长原句；显式提醒「提醒我 / 帮我记 / 记一下 / 别忘了 / 加到提醒事项」跳过 R1、R3 与 5 维门控一律保留，仅同对话同一 `(at, owner)` 抽出重复条目时 R2 照常折叠多余副本）和 5 维大模型门控（`calls` 里记作 `todo_gate`，复用 `LLM_*` 配置；出错或超时一律 fail-open 保留），已判过的待办（含用户手动恢复的 `restored_at`）不重判、不覆盖，不阻塞摘要 worker（每租户后台门控并发受 `TODO_GATE_CONCURRENCY` 限制，默认 `2`），把判定写进 `todo_gate` 表，不删不改原始待办，界面和自动整理（`todo_auto`）完全照旧。`"on"`：对话页把被折叠的待办收进「已折叠 N 条」，可展开查看原因并一键「恢复」（持久化，支持撤销）；`/todos`、人物页、每日回顾、`todo_auto`（自动整理列表、计数与跟踪池）与 AI 助手查询（含对话详情）只看保留或已恢复的待办。服务启动时不会自动回填未触发重算的历史旧对话。`"off"` 时完全不运行门控 |
 
 - 位置：`DATA_DIR/tenants.json`（见下面的 `DATA_DIR`）。Docker 镜像里 `DATA_DIR` 是 `/data`，也就是宿主机的 `data/tenants.json`。
 - 文件不存在时，服务器第一次启动会生成一个：一个租户 `main`，随机 token，目录是 `DATA_DIR/main` 和 `DATA_DIR/main/recordings`，并在日志里写出登录链接 `http://127.0.0.1:<PORT>/connect?token=<token>`。
@@ -45,7 +46,7 @@ type: reference
 
 | 变量 | 示例值 | 不设时 | 说明 |
 |---|---|---|---|
-| `ENGINE` | `qwen` | `qwen` | 定稿层的语音识别引擎：`qwen`、`volc`、`stepfun-sse`、`stepfun`、`stepfun-file`、`local`。见[如何更换语音识别引擎](../how-to/change-asr-engine.md) |
+| `ENGINE` | `qwen` | `qwen` | 定稿层的语音识别引擎：`qwen`、`volc`、`stepfun-sse`、`stepfun`、`stepfun-file`、`assemblyai`、`local`。见[如何更换语音识别引擎](../how-to/change-asr-engine.md) |
 | `DASHSCOPE_API_KEY` | 空 | — | 阿里云百炼（DashScope）的 key，北京区。`qwen` 和 `qwen-stream` 用 |
 
 ### 必填：大模型
@@ -70,11 +71,18 @@ type: reference
 | `HOLD_STALE_S` | `1200` | `1200` | 手机持续上报补传 hold，但 hold 之前这么多秒没有新音频到达，就继续定稿；静默手机仍等最多 12 小时，静默超过 5 分钟后回来重新获得宽限期。之后到的更早录音按迟到音频补转写（见 `LATE_SETTLE_S`）。设得很大（如 `315360000`）可实际关闭无进展超时；`0` 会立即过期，不是关闭 |
 | `DRAFT_ENGINE` | 空 | 同 `ENGINE` | 初稿层（页面开着时）的引擎；另可设 `qwen-stream`：页面开着时把音频流式推给千问（百炼 qwen-audio-3.1-asr-flash-streaming，用 `DASHSCOPE_API_KEY`），边说边出字 |
 | `ENGINE_FALLBACK` | 空 | 无 | `ENGINE` 或 `DRAFT_ENGINE` 在某个窗口上失败（402、451、5xx、超时）时改用的引擎；空着就稍后重试 |
+| `LOCAL_TERMS_TENANTS` | | | 逗号分隔的租户 ID。仅为选中租户开启[本地搜索词](../how-to/add-terms.md)，留空关闭 |
+| `LOCAL_TERMS_SEEDS` | `{}` | `{}` | 按租户给出的 JSON 对象，每个值为最多 50 个种子词的数组 |
 | `HOTWORDS` | `1` | `1` | 设成 `0` 时不给任何语音识别引擎传热词（[热词和术语](../how-to/add-terms.md)）；摘要和问答的提示词照样带 |
 | `VOLC_ASR_KEY` | 空 | — | 火山方舟 Agent Plan 的 API key，`volc` 用 |
 | `STEPFUN_API_KEY` | 空 | — | 阶跃星辰的 key，`stepfun`、`stepfun-sse` 用 |
 | `STEPFUN_SSE_URL` | 空 | `https://api.stepfun.com/v1/audio/asr/sse` | 阶跃 SSE 接口；默认是按量付费的地址，Step Plan 用 `.../step_plan/v1/audio/asr/sse` |
 | `LOCAL_ASR_URL` | 空 | k2-fsa/sherpa-onnx 的 GitHub Release | `local` 的模型包（约 136 MB）从哪里下载；镜像站上同一个模型包也行（按 sha256 校验） |
+| `ASSEMBLYAI_API_KEY` | 空 | — | AssemblyAI 的 API key，`assemblyai` 用 |
+| `ASSEMBLYAI_BASE_URL` | 空 | `https://api.assemblyai.com` | AssemblyAI 接口基址；欧盟数据驻留可设 `https://api.eu.assemblyai.com`，也可填自建代理 |
+| `ASSEMBLYAI_SPEECH_MODEL` | 空 | `universal-2` | AssemblyAI 的 `speech_models` 列表（逗号分隔），默认 `universal-2` |
+| `ASSEMBLYAI_LANGUAGE` | 空 | 空（自动检测） | AssemblyAI 固定语言代码（`language_code`，如 `en`、`zh`）；留空时启用 `language_detection=true` |
+| `ASSEMBLYAI_SPEAKER_LABELS` | `1` | `1` | AssemblyAI 单场说话人分离（`speaker_labels`）；设 `0` 关闭 |
 | `UI_LANG` | `zh` | `zh` | 大模型写的内容（摘要、待办、实时分析、每日回顾、「问 AI」回答等）用的语言：`zh` 或 `en`。`tenants.json` 里的 `lang` 优先。没选过语言的浏览器打开网页时也用它；App 的界面不受影响 |
 | `RECAP_AT` | `10:00` | `10:00` | 每天这个时刻写昨天的回顾；设为空就不写 |
 | `SPLIT_MIN_S` | `600` | `600` | 一段对话从开始到结束至少这么多秒时，写摘要前多做一次大模型调用，看其中是否从某处起已是另一段互不相干的对话（只按 5 分钟静默切分，商场、路上的人声会把几段连成一段），是就从那里切开，各段分别写摘要；`0` 表示不切。迟到音频不会把切开的两段重新合并。这次调用带 `reasoning_effort`，需要接受它的接口（推理模型）；用的模型不支持时设为 `0`。已有的对话用 `python -m alldayrec.split --since YYYY-MM-DD` 回填（见该文件开头的说明） |
@@ -94,6 +102,7 @@ type: reference
 | 变量 | 示例值 | 不设时 | 说明 |
 |---|---|---|---|
 | `STORAGE` | `s3` | `local` | `local`：录音都在本地磁盘；`s3`：封存进兼容 S3、支持条件写入的对象存储（见 `S3_ENDPOINT`） |
+| `STORE_IMPL` | `legacy` | `legacy` | 仅 `STORAGE=s3` 生效。对象存储驱动实现：`legacy`（内置 `sigv4.py` + `httpx2`，单次 PUT）或 `opendal`（Apache OpenDAL，需安装可选依赖 `[storage]`：`pip install 'alldayrec[storage]'` 或仓库内 `uv sync --extra storage`）。选了 `opendal` 但未安装 `[storage]` 时，启动会直接报错退出，不会静默回退。两种实现的对象键与元数据完全兼容，改回 `legacy` 重启即可回滚 |
 | `S3_ENDPOINT` | `https://s3.example.com` | `STORAGE=s3` 时必填 | 接口地址，可以带端口和路径。按路径访问（`<地址>/<桶>/<键>`），不用桶名开头的域名。存储要支持条件写入（`If-None-Match`、`If-Match`），HEAD 要返回 ETag：MinIO（2024-11 及以后的版本实测过）、AWS S3、Cloudflare R2 支持；阿里云 OSS、火山引擎 TOS 未验证 |
 | `S3_BUCKET` | `alldayrec` | `STORAGE=s3` 时必填 | 桶名，要先建好 |
 | `S3_ACCESS_KEY`、`S3_SECRET_KEY` | 空 | `STORAGE=s3` 时必填 | 访问密钥，要有这个桶的读、写、删和 HEAD 权限 |
@@ -104,7 +113,7 @@ type: reference
 | `MERGE_MAX_BYTES` | `33554432` | 32 MiB | 暂存的块加起来到这么多字节就马上合并 |
 | `MERGE_MAX_S` | `1800` | `1800` | 最早暂存的一块等了这么多秒就马上合并 |
 
-- 一个对象最大 5 GB：这是一次 PUT 的上限，服务器不做分片上传。超过的文件（只可能是很大的导入文件）留在本地磁盘，日志里报错，照常能读。
+- 一个对象最大 5 GB：这是一次 PUT 的上限，服务器不做分片上传（`STORE_IMPL=opendal` 对大于 5 MiB 的文件流式写入时会走 S3 Multipart Upload，仍保持 5 GB 上限以兼容回滚；需对象存储支持在 `CompleteMultipartUpload` 上执行条件头，且建议给桶配置生命周期规则清理异常中断留下的未完成分片）。超过 5 GB 的文件（只可能是很大的导入文件）留在本地磁盘，日志里报错，照常能读。
 - 对象存储连不上时，上传照常写进本地；封存和合并按 30 秒、60 秒……最长 10 分钟的间隔重试，本地文件会变多。已封存的录音这时读不到：播放返回 503，转写停在那一块，等恢复后继续。
 - 改成 `s3` 之前已经在本地的录音留在本地，照常读，不会自动搬走。要搬进对象存储，用实例的环境和时区跑 `seal adopt`：它只给这些小时文件记一行「到时间该封存了」，上传、核对、改索引、删本地文件都由正在运行的实例照常封存（停着的实例启动后再做）。当前这一小时、`SEAL_IDLE_S` 内还来过块的文件和超过 5 GB 的文件留在本地。和 `trim.py` 的 `apply`、`purge` 用同一把锁，不会同时跑。先 `--dry-run` 看要收哪些、一共多少字节，再用 `--limit` 分批，每批看 `lr_store_pending_seal` 回到 0 再跑下一批：
 
@@ -209,12 +218,13 @@ uv run python -m alldayrec.sounds backfill --db <副本>/live.db --recordings <�
 | `SQUEEZE_KEEP_S` | `3` | 送给引擎前，长于这个秒数的静音剪到这么长；0 表示整段送 | `asr.py` |
 | `SQUEEZE_VAD` | `0.3` | 判断上面那些静音用的 VAD 阈值 | `segmenter.py` |
 | `SUMMARY_WORKERS` | `4` | 同时写摘要的数量 | `summaries.py` |
+| `TODO_GATE_CONCURRENCY` | `2` | 每个租户同时运行的后台待办门控（`todo_gate`）任务上限，避免多段新对话同时完成摘要时堆积大模型调用 | `summaries.py` |
 | `QWEN_ASR_MODEL` | `qwen-audio-3.1-asr-flash-filetrans` | `qwen` 引擎用的百炼模型 | `qwen_asr.py` |
 | `ASR_CALLS`、`INFER_CALLS`、`DB_CALLS`、`MEDIA_CALLS` | `1`、`2`、`8`、`16` | 同时进行的本地语音识别、声纹计算、全库查询、音频编解码的数量 | `threads.py` |
 | `FINAL_ASR_CONCURRENCY`、`FINAL_EMBED_CONCURRENCY` | `4`、`2` | 按设备算：一个设备积压时，同时送引擎的定稿块数，和其中同时算声纹的块数。两个设备同时积压，各送各的，合计可到两倍；全进程的声纹计算仍共用 `INFER_CALLS` 名额。块照旧按时间顺序认人、切对话、写库，结果和逐块处理一样。不积压时始终只有一块，延迟不变；同一时段还有别的录音设备有音频，或本设备正给它当备用（同处备用）时，也是一块一块来 | `device_pipeline.py` |
 | `INFER_THREADS` | `4` | 每次声纹计算用的 onnxruntime 线程数 | `infer.py` |
 | `INFER_GRAPH_OPT` | `all` | onnxruntime 图优化级别：`all` 或 `extended`（不用 NCHWc 卷积布局；部分 Intel CPU 上快数倍，AMD 上慢约 10 %） | `infer.py` |
-| `INFER_URL` | 空 | 独立推理服务（`alldayrec --infer` 启动）的地址，例如 `https://infer.example.com`。设了以后声纹、音乐检测和换人检测只在那里算，服务器不下载、也不加载这三个模型；服务失败时调用等它恢复，按 2 秒起、翻倍到 60 秒的间隔一直重试。空：在服务器进程里算 | `compute.py` |
+| `INFER_URL` | 空 | 独立推理服务（`alldayrec --infer` 启动）的地址，例如 `https://infer.example.com`。设了以后声纹、音乐检测和 pyannote 只在那里算，服务器不下载、也不加载这三个模型；服务失败时调用等它恢复，按 2 秒起、翻倍到 60 秒的间隔一直重试。空：在服务器进程里算 | `compute.py` |
 | `INFER_TOKEN` | 空 | 推理服务的令牌。设了 `INFER_URL` 时必填，服务器和 `alldayrec --infer` 两边设成同一个值 | `compute.py`、`infer_server.py` |
 | `INFER_TIMEOUT` | `30` | 每次尝试等推理服务回答的秒数（连接：2 秒） | `compute.py` |
 | `INFER_HOST`、`INFER_PORT` | `127.0.0.1`、`8771` | `alldayrec --infer` 监听的地址和端口（`--port` 也只改它的端口；它自己的变量，共用 `.env` 时不会拿到服务器的 `HOST`、`PORT`） | `infer_server.py` |
@@ -225,6 +235,9 @@ uv run python -m alldayrec.sounds backfill --db <副本>/live.db --recordings <�
 | `DEHUM` | `1` | 读取录音设备的音频时去掉它 10 ms 周期的哼声；0 关闭 | `audio.py` |
 | `PLAY_GAIN_DB` | `12` | 网页回放和实时收听时，自家录音豆（设备名 `LR-` 开头）的音频调响这么多 dB，峰值限制在 −1 dBFS 以下，不削波；手机、飞书/安克录音豆和导入的录音不变。只影响播放，不影响存储、转写和声纹；0 关闭。登记了标定偏移（`device_gain`）的那段音频（从它的 `since_ms` 起）不再加它，回放只用偏移；等所有录音豆都登记了偏移，这一项就可以删掉 | `audio.py` |
 | `SPEAKER_LINK`、`SPEAKER_SUGGEST`、`MERGE_SUGGEST` | `0.5`、`0.6`、`0.45` | 人物页的声纹相似度阈值：并入匿名组、建议给名字、建议合并同一段对话里的两个标签 | `routes_speakers.py` |
+| `DIAR_ENGINE` | `legacy` | 设成 `nemotron` 后，定稿和补传会按词分配说话人。即使配置了 `INFER_URL`，[FP32 模型](./models.md)也在服务器本机运行。首次启用会下载约 399 MB 的文件，校验失败会阻止启动。置信度低时用 pyannote 复核，收尾重标时保留不同轨道的独立标签。草稿、无词时间戳的句子和推理失败的片段沿用原流程。改回 `legacy` 并重启即可关闭，不改历史字幕。 | `nemotron.py` |
+| `PERSON_EVIDENCE_TENANTS` | 空 | 启用跨日称呼确认和最近发言的租户 ID，逗号分隔。留空关闭。 | `routes_speakers.py` |
+| `DIAR_TENANTS` | 空 | 用逗号分隔启用 `nemotron` 的租户 ID。留空表示所选引擎适用于所有租户。启用 `nemotron` 后，启动日志会列出实际启用的租户。未知 ID 会触发警告。 | `core.py` |
 | `SPLIT_TURNS` | `1` | 引擎把两个人的话并成一句时（快速的一问一答），先用 pyannote segmentation-3.0 听出句子里换人的地方，在最近的字边界切开，切点前后各 ≤3 s 的声纹不像才保留，每段各自认人；只对带字级时间的句子（`qwen` 引擎）生效；0 关闭，只按 `SPLIT_COS` 切 | `transcript.py` |
 | `SPLIT_COS` | `0.35` | `SPLIT_TURNS=0` 时，在句子里每 0.5 s 取一个 1.5 s 窗的声纹，切点前、后各 3 s 内的窗口相似度低于这个值就在最近的字边界切开，每段各自认人；只对 3 s 以上、带字级时间的句子（`qwen` 引擎）生效；0 关闭 | `transcript.py` |
 | `DIAR_TH`、`DIAR_JOIN`、`DIAR_GUARD`、`PEOPLE_MIN` | `0.5`、`0.35`、`0.6`、`0.7` | 一段对话内区分说话人的阈值 | `diarist.py` |

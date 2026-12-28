@@ -9,6 +9,8 @@
 #   ./lr.sh build n5                  LR-N5: LR-N4 with a bare SPI NAND in place of the SD card (CONFIG_LR_NAND)
 #   ./lr.sh build n5s                 LR-N5-S (R1): LR-N5 with its own balls (overlay/lr_n5s.overlay), a buzzer, DCDC off,
 #                                     its side key (long press record / stop); flashed over SWD only, not by flash or pkg below
+#   ./lr.sh build r2c                 LR-R2C (R2C 1.2): Normal-voltage 3.0 V board, LFRC (no X1), 8 MB SPI NOR (CONFIG_LR_NOR),
+#                                     U5 comparator PDM mic on P0.13/P0.17, D1 LEDs P1.13/P1.15, SW1 P0.31, BZ1 P0.15
 #   ./lr.sh build promicro-nand       LR-PN: a ProMicro with a W25N NAND on the SD module's pins, for tests
 #   ./lr.sh flash [sdmod|expansion|promicro|promicro-p2|promicro-p3|n4|n5|promicro-nand]   a running firmware is sent to the UF2 bootloader by a 1200 bps touch
 #   ./lr.sh pkg [sdmod|promicro|promicro-p2|promicro-p3|n4|n5|promicro-nand]    the build as a DFU package (build/lr-V/lr-V.zip) for lr_dfu.py; lr_release.py
@@ -61,7 +63,7 @@ case $V in
             [ "$V" != promicro-p3 ] && [ "$V" != n4 ] || EXTRA+=(-DCONFIG_LR_SWITCH=y -DCONFIG_LR_POWER_TRACE=y -DCONFIG_LR_STORE_PHONE=y
                                                -DCONFIG_BT_RX_STACK_SIZE=2816 -DCONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=2560)
             # LR-N5's switch and power trail; no phone mode (the NAND idles at 1-50 uA, no card to spare). The NAND
-            # in place of the card (docs/nand-store.md 8): no FAT, no USB disk; SPIM3 wants errata 198's workaround
+            # in place of the card (docs/nand-store.md 8): no FAT; SPIM3 wants errata 198's workaround
             [ -z "${N5:-}" ] || EXTRA+=(-DCONFIG_LR_POWER_TRACE=y
                                       -DCONFIG_BT_RX_STACK_SIZE=2816 -DCONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=2560)
             [ "$V" != n5 ] || EXTRA+=(-DCONFIG_LR_SWITCH=y)
@@ -70,11 +72,69 @@ case $V in
             if [ -n "${N5:-}" ] || [ "$V" = promicro-nand ]; then
               OVL="$OVL;$D/overlay/lr_nand.overlay"
               [ "$V" != n5s ] || OVL="$OVL;$D/overlay/lr_n5s.overlay"  # last: its balls over N5's
-              EXTRA+=(-DCONFIG_LR_NAND=y -DCONFIG_USBD_MSC_CLASS=n -DCONFIG_DISK_ACCESS=n -DCONFIG_FAT_FILESYSTEM_ELM=n
+              EXTRA+=(-DCONFIG_LR_NAND=y -DCONFIG_DISK_ACCESS=n -DCONFIG_FAT_FILESYSTEM_ELM=n
                       -DCONFIG_FS_FATFS_MOUNT_MKFS=n -DCONFIG_FS_FATFS_EXFAT=n -DCONFIG_NRF52_ANOMALY_198_WORKAROUND=y)
             fi ;;
+  r2c)
+            M=LR-R2C HW="LR-R2C nRF52840"
+            OVL="$OVL;$D/overlay/lr_promicro.overlay;$D/overlay/lr_nand.overlay;$D/overlay/lr_r2c.overlay"
+            # R2C 1.2: Normal Voltage mode (VDDH=VDD=3.0V -> REG1 DCDC on, REG0 HV DCDC off), LFRC (no X1 crystal),
+            # 8 MB SPI NOR (GD25Q64ESIG on SPIM3), AIN0 battery divider, BQ21040 /CHG on P0.06, SW1 key on P0.31,
+            # BZ1 buzzer on P0.15 (silent: DUTY_MAX=0 until acoustic test), no IMU/I2C/I2S, no FAT.
+            EXTRA+=(-DCONFIG_LR_NOR=y -DCONFIG_LR_BATTERY_AIN0=y -DCONFIG_NRF_APPROTECT_USE_UICR=y
+                    -DCONFIG_LR_STORE_PHONE=y -DCONFIG_LR_STORE_CARD_OFF=n
+                    -DCONFIG_LR_OPUS_BITRATE=20000 -DCONFIG_LR_OPUS_COMPLEXITY=0 -DCONFIG_LR_OFFLINE_VAD=y
+                    -DCONFIG_LR_ONLINE_VAD=y -DCONFIG_LR_BLE_LONG_INTERVAL=y
+                    -DCONFIG_LR_BLE_BONDED_ADV_MIN=1200 -DCONFIG_LR_BLE_BONDED_ADV_MAX=1600
+                    -DCONFIG_BT_CTLR_TX_PWR_ANTENNA=4
+                    -DCONFIG_LR_CARD_EVERY_MS=30000 -DCONFIG_LR_BATTERY_REFRESH_MS=60000
+                    -DCONFIG_LR_POWER_REUSE_ADC=y -DCONFIG_LR_POWER_TRACE_BATCH=y -DCONFIG_LR_MAIN_LOOP_BATT_MS=1000
+                    -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_XTAL=n
+                    -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_500PPM=y -DCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION=y
+                    -DCONFIG_BOARD_ENABLE_DCDC=y -DCONFIG_BOARD_ENABLE_DCDC_HV=n
+                    -DCONFIG_LR_BUZZER=y -DCONFIG_LR_BUZZER_DUTY_MAX=200
+                    -DCONFIG_LR_MIC_GAIN=0x38
+                    -DCONFIG_LR_SWITCH=y -DCONFIG_LR_SWITCH_KEY=y
+                    -DCONFIG_LR_ONE_LED=y -DCONFIG_LR_CHARGE_LED_CUE=y -DCONFIG_LR_POWER_TRACE=y
+                    -DCONFIG_BT_RX_STACK_SIZE=2816 -DCONFIG_SYSTEM_WORKQUEUE_STACK_SIZE=2560
+                    "-DCONFIG_LR_NAME_PREFIX=\"$M\"" "-DCONFIG_BT_DEVICE_NAME=\"$M\"" "-DCONFIG_BT_DIS_MODEL=\"$M\""
+                    "-DCONFIG_BT_DIS_HW_REV_STR=\"$HW\""
+                    -DCONFIG_LSM6DSL=n -DCONFIG_SENSOR=n -DCONFIG_I2C=n -DCONFIG_I2S=n
+                    -DCONFIG_DISK_ACCESS=n -DCONFIG_FAT_FILESYSTEM_ELM=n
+                    -DCONFIG_FS_FATFS_MOUNT_MKFS=n -DCONFIG_FS_FATFS_EXFAT=n
+                    -DCONFIG_NRF52_ANOMALY_198_WORKAROUND=y) ;;
   *) echo "unknown variant $V" >&2; exit 2 ;;
 esac
+# LR_ONLINE_VAD=0 / LR_BLE_LONG_INT=0: A/B rollback toggles for R2C power benchmarks (disable online/pre-codec VAD and/or long BLE interval)
+if [ "${LR_ONLINE_VAD:-}" = 0 ]; then
+  EXTRA+=(-DCONFIG_LR_ONLINE_VAD=n -DCONFIG_LR_PRECODEC_VAD=n)
+  V="$V-novad"
+  FWS=${FWS:-}-novad
+fi
+if [ "${LR_PRECODEC_VAD:-}" = 1 ]; then
+  EXTRA+=(-DCONFIG_LR_PRECODEC_VAD=y)
+fi
+if [ "${LR_BLE_LONG_INT:-}" = 0 ]; then
+  EXTRA+=(-DCONFIG_LR_BLE_LONG_INTERVAL=n)
+  V="$V-fastble"
+  FWS=${FWS:-}-fastble
+fi
+# LR_B2PLUS=0: rollback SPIM3 PM, bonded BLE adv/TX, Opus complexity 0, and wakeup reduction to the 0cc3ced baseline
+if [ "${LR_B2PLUS:-}" = 0 ]; then
+  EXTRA+=(-DCONFIG_LR_SPIM3_PM=n
+          -DCONFIG_LR_BLE_BONDED_ADV_MIN=160 -DCONFIG_LR_BLE_BONDED_ADV_MAX=240
+          -DCONFIG_BT_CTLR_TX_PWR_ANTENNA=8 -DCONFIG_LR_OPUS_COMPLEXITY=3
+          -DCONFIG_LR_CARD_EVERY_MS=10000 -DCONFIG_LR_BATTERY_REFRESH_MS=15000
+          -DCONFIG_LR_POWER_REUSE_ADC=n -DCONFIG_LR_POWER_TRACE_BATCH=n -DCONFIG_LR_MAIN_LOOP_BATT_MS=250)
+  V="$V-nob2plus"
+  FWS=${FWS:-}-nob2plus
+fi
+# LR_TX_PWR=<dBm>: override BLE TX antenna power (e.g. 0, 4, 8)
+if [ -n "${LR_TX_PWR:-}" ]; then
+  EXTRA+=("-DCONFIG_BT_CTLR_TX_PWR_ANTENNA=$LR_TX_PWR")
+  V="$V-tx${LR_TX_PWR}"
+  FWS=${FWS:-}-tx${LR_TX_PWR}
+fi
 # LR_CARD_ON=1 ./lr.sh build promicro-p3: phone mode with the card's supply left on (A/B of its power), in build/lr-V-cardon
 if [ "${LR_CARD_ON:-}" = 1 ]; then
   EXTRA+=(-DCONFIG_LR_STORE_CARD_OFF=n)
@@ -84,7 +144,7 @@ fi
 if [ "${LR_DEBUG:-}" = 1 ]; then
   EXTRA+=(-DCONFIG_LR_POWER_DEBUG=y)
   V="$V-debug"
-  FWS=-debug  # its revision says so
+  FWS=${FWS:-}-debug  # its revision says so
 fi
 # LR_RAW_PCM=1 ./lr.sh build V: the mic's raw PCM on the USB serial port (CONFIG_LR_RAW_PCM, lr_pcm.py), in
 # build/lr-V-rawpcm; tests only, never released; not with LR_LOG (the same port)

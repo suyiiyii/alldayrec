@@ -53,12 +53,20 @@ def at(ms: float, spans: list[tuple[float, float]], end: bool = False) -> float:
         off += b - a
 
 
-def unsqueeze(segs: list[dict], spans: list[tuple[float, float]]) -> list[dict]:
-    """The engine's sentences (and file-mode words) with times in x, in place; a sentence over a splice maps its start
-    and end each on its own side."""
+def unsqueeze(segs: list[dict], spans: list[tuple[float, float]], n: float) -> list[dict]:
+    """The engine's sentences (and file-mode words) with times in x (n ms long), in place; a sentence over a splice maps
+    its start and end each on its own side. A time past x (an engine's sentence past the end of the audio it was sent)
+    is clamped into x: a sentence's start stays at most n - 1 ms (strictly inside [0, n), so it survives the next
+    piece's replace_sentences on [hi, ...), stays playable via /api/audio and satisfies late_merge's lo <= a < b <= hi,
+    while staying too short for music/embed: S?); words stay in [0, n] so clamped tail words do not pass _word_bounds."""
+    inside = lambda t: min(max(t, 0), n)
+    start_max = max(0, n - 1)
     for g in segs:
-        for u in [g] + (g.get("words") or []):
-            u["start_ms"], u["end_ms"] = at(u["start_ms"], spans), at(u["end_ms"], spans, end=True)
+        s = min(max(at(g["start_ms"], spans), 0), start_max)
+        g["start_ms"], g["end_ms"] = s, max(s, inside(at(g["end_ms"], spans, end=True)))
+        for w in g.get("words") or []:
+            ws = inside(at(w["start_ms"], spans))
+            w["start_ms"], w["end_ms"] = ws, max(ws, inside(at(w["end_ms"], spans, end=True)))
     return segs
 
 
@@ -83,15 +91,32 @@ def louder(x: np.ndarray, db: float) -> np.ndarray:
     n = len(x) // BLOCK
     if n == 0 or db <= 0:
         return x
-    peak = np.abs(x[:n * BLOCK].astype(np.float64).reshape(n, BLOCK)).max(1)
+    if x.dtype == np.int16:
+        b = x[:n * BLOCK].reshape(n, BLOCK)
+        peak = np.maximum(np.abs(b.min(1).astype(np.float64)), np.abs(b.max(1).astype(np.float64)))
+    else:
+        peak = np.abs(x[:n * BLOCK].astype(np.float64).reshape(n, BLOCK)).max(1)
     peak = np.maximum(peak, np.maximum(np.r_[peak[1:], 0], np.r_[0, peak[:-1]]))
     g = np.clip(np.minimum(db, 20 * np.log10(LIFT_PEAK / np.maximum(peak, 1))), 0, None)
     if not g.any():
         return x
-    ramp = np.interp(np.arange(len(x)), np.arange(n) * BLOCK + BLOCK / 2, 10 ** (g / 20))
+    gains = 10 ** (g / 20)
+    if gains.min() == gains.max():
+        scale = gains[0]
+        if x.dtype != np.int16:
+            return x.astype(np.float64) * scale
+        y = x.astype(np.float64)
+        y *= scale
+        np.rint(y, out=y)
+        np.clip(y, -32768.0, 32767.0, out=y)
+        return y.astype(np.int16)
+    ramp = np.interp(np.arange(len(x)), np.arange(n) * BLOCK + BLOCK / 2, gains)
     if x.dtype != np.int16:
         return x * ramp  # float64, rounded once by whoever needs int16 (gain.to16)
-    return np.clip(np.round(x * ramp), -32768, 32767).astype(np.int16)
+    ramp *= x
+    np.rint(ramp, out=ramp)
+    np.clip(ramp, -32768.0, 32767.0, out=ramp)
+    return ramp.astype(np.int16)
 
 def check():
     rng = np.random.default_rng(0)
@@ -117,7 +142,7 @@ def check():
     assert spans == [(8500, 13500), (28500, 33000)] and len(y) == 9.5 * SR, spans
     assert at(0, spans) == 8500 and at(1500, spans) == 10000 and at(5000, spans) == 28500 and at(5000, spans, True) == 13500
     assert at(9500, spans, True) == 33000 and at(9999, spans) == 33499, "past the end: on from the last span"
-    g = unsqueeze([{"start_ms": 1000, "end_ms": 6000, "words": [{"start_ms": 4900, "end_ms": 5000}, {"start_ms": 5000, "end_ms": 5100}]}], spans)[0]
+    g = unsqueeze([{"start_ms": 1000, "end_ms": 6000, "words": [{"start_ms": 4900, "end_ms": 5000}, {"start_ms": 5000, "end_ms": 5100}]}], spans, 60000)[0]
     assert (g["start_ms"], g["end_ms"]) == (9500, 29500), "a sentence over the splice: start and end on their own sides"
     assert [(w["start_ms"], w["end_ms"]) for w in g["words"]] == [(13400, 13500), (28500, 28600)]
     for sp in ([], [(-5, -2), (62, 80)]):  # no speech within keep/2 of x: sent whole, times unchanged

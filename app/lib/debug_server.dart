@@ -5,7 +5,25 @@
 // What it does is not undone after: the agent asked for it (the owner, 12-12).
 //
 //   GET  /state               the link, the fast transfer's step, the backlog, the bean's files and the read under way,
-//                             the knobs, the phone (Recorder.status() and recorder() with the native debug state)
+//                             the knobs, the phone (Recorder.status() and recorder() with the native debug state);
+//                             its timeline (SU-722), counted since recording (the bean link) started: ble_sessions,
+//                             ble_ms (since this BLE session began: it runs on after the bean drops BLE for its
+//                             hotspot), hotspot_opens, hotspot_on, hotspot_opened_at and hotspot_closed_at (wall ms;
+//                             closed: the phone left it or the bean said it off, the first of them), hotspot_gap_ms
+//                             (the latest open after the close before; monotonic, sleep included on both phones),
+//                             hotspot_unclosed (opened again with no close seen: no gap), last_read and last_read_why
+//                             (the round before's: all, part, fail; a round that opened a hotspot and never joined it
+//                             fails), thermal and low_power (each phone's own names: iOS nominal to critical, Android
+//                             none to shutdown); null: not known yet. bean_wifi_hotspot and each socket's
+//                             bean_wifi_socket have them as at the open. info_raw and info_raw_ms, here only: the
+//                             bean's latest 01/01 answer (hex) and when (monotonic). Its uptime is in none of 01/01's
+//                             named fields: whether bytes 56-57 or 62 on, unnamed upstream, count up shows there.
+//                             wifi_read, this (or the last) Wi-Fi round's units: units come, dupes the phone had
+//                             (uploading, those sent again too: they are had by then), again (sent again by the
+//                             bean; one skipped and sent later is not), new, lost (skipped and not sent later),
+//                             short (not come by a transfer's end; not counted when one ends failed, by BLE going or
+//                             by the debug interface); xfer's again, lost and filled (skipped, sent later) so far.
+//                             bean_xfer and bean_wifi_done say the same
 //   GET  /events?after=N      the device log's events from number N on, as they come (SSE; poll=1: those so far as
 //                             JSON; kinds=bean_,debug_: by the start of their kind)
 //   POST /bean/read           {file, from, to?, via: wifi|ble, upload: true}: from that unit on, what the phone or the
@@ -14,10 +32,39 @@
 //                             (off: {stopping: whether one was under way, step})
 //   POST /bean/record         {on}: the bean records, or stops; stopped, the app does not start it again on the next
 //                             connect either (auto_start false) until the interface closes
-//   POST /bean/delete         {file}: that file off the bean, whatever the server has of it
+//   POST /bean/delete         {file}: that file off the bean, whatever the server has of it (keep_files or not)
 //   POST /bean/unbind         as the recorder page's 解除绑定
-//   POST /flags               {stall_s 1–3600, reopens 0–20, auto_start, keepalive (Android)}: until the interface
-//                             closes; any other key or kind of value 400
+//   GET  /bean/frames         {frames, dropped}: the WebSocket frames frame_log kept (the latest 5000: ms monotonic,
+//                             dir in|out, op, len, cmd, first and last unit), and how many went for room
+//   GET  /bean/wire           {platform, events, dropped}: what wire_log kept (the latest 20000, oldest first), the
+//                             same on iOS and Android: {t: frame, ms, dir, op, fin, masked, len, head (the first 32
+//                             bytes, hex)}, {t: tls, ms, min, max, ciphers, alpn, version, cipher, alpn_got}, {t: tcp,
+//                             ms, win_ms, rx_app, rx_stack, rx_tcp, rx_dup, rx_ooo, retx, srtt_ms, rcv_avail, rcvbuf,
+//                             udp_ok, udp_fail}; null: what that platform does not give. Emptied when wire_log turns
+//                             on and when a /bean/read begins
+//   POST /flags               {stall_s 1–3600, reopens 0–20, auto_start, keepalive (Android), max_kbps 0–100000
+//                             (Wi-Fi reads paced to that many KB/s, 0: as fast as they come), reasks 0–20 (a debug
+//                             read stalled over Wi-Fi asked again on the same socket from the next unit), ecn and
+//                             ack_stretch (iOS only, else 400: the bean's TCP without ECN, without stretched ACKs),
+//                             reconnect_s 0–60 (3; 0: off; below stall_s, any Wi-Fi read with no unit this long, 8 s
+//                             at least for an ask's first: a new socket on the same hotspot from the next unit, up to
+//                             reconnects 0–20 times a hotspot, 3), frame_log (the
+//                             frames kept for /bean/frames, emptied when it turns on and when a /bean/read begins),
+//                             keep_files (the app deletes no file off the bean itself, the server's whole ones too;
+//                             each left logged once as bean_delete), wire_log (for /bean/wire), read_gap_ms 0–10000
+//                             (the next socket read at least this long after the one before); iOS only (else 400):
+//                             nodelay, tls_min and tls_max (default, 1.2, 1.3; min not above max), tls_ciphers (IANA codes, 4 hex digits,
+//                             at most 32; none: iOS's own), alpn (default, http/1.1), udp_keepalive_ms (0, or
+//                             20–10000: UDP to the bean's port 32003 as Android sends), ping_ms (0, or 100–60000:
+//                             WebSocket pings from the phone), pong (auto, manual: the bean's pings answered by the
+//                             app, and only then seen), ws_impl (default: Network.framework's WebSocket; nw: the
+//                             app's over its TLS and TCP, as Android's, each frame's FIN and mask then in the wire
+//                             log), and with nw only: read_chunk 1–1048576 (the most bytes a socket read takes,
+//                             65536), mask (random: a new key each frame; or a fixed key, 8 hex digits), frame_max
+//                             0–65536 (a message from the phone split into frames of at most that many bytes; 0: one
+//                             frame)}: each socket's from its opening (read_chunk, mask and frame_max: at each read
+//                             or send, as they are then); until the interface closes; any other key or kind of value
+//                             400
 //   POST /off                 closes it
 //
 // The bean's asks are queued for its session (BeanSync.debug(), on the link's own thread): the answer says they are
@@ -44,6 +91,8 @@ class DebugServer {
   /// Android keeps it, and the computer's event stream with it.
   @visibleForTesting
   bool rebindOnResume = Platform.isIOS;
+  @visibleForTesting
+  bool ios = Platform.isIOS;  // the knobs only iOS has (POST /flags: ecn, ack_stretch)
   /// The token while on, null off: what the phone shows (DebugBanner).
   final token = ValueNotifier<String?>(null);
   DateTime? until;
@@ -51,6 +100,8 @@ class DebugServer {
   Future<void> Function()? onUnbound;
   HttpServer? _http;
   Timer? _off;
+  /// tls_min and tls_max as set while on (the native side's are reset as it closes): one above the other is a 400.
+  final _tls = {'tls_min': 'default', 'tls_max': 'default'};
 
   bool get on => token.value != null;
   int get boundPort => _http?.port ?? port;
@@ -58,6 +109,7 @@ class DebugServer {
   Future<void> start() async {
     if (on) return;
     final r = Random.secure();
+    _tls.updateAll((_, _) => 'default');
     token.value = List.generate(8, (_) => 'abcdefghjkmnpqrstuvwxyz23456789'[r.nextInt(31)]).join();
     until = DateTime.now().add(life);
     try {
@@ -208,13 +260,57 @@ class DebugServer {
         for (final MapEntry(:key, :value) in p.entries) {
           final ok = switch (key) {
             'stall_s' => value is int && value >= 1 && value <= 3600,
-            'reopens' => value is int && value >= 0 && value <= 20,
-            'auto_start' || 'keepalive' => value is bool,
+            'reopens' || 'reasks' || 'reconnects' => value is int && value >= 0 && value <= 20,
+            'reconnect_s' => value is int && value >= 0 && value <= 60,
+            'read_gap_ms' => value is int && value >= 0 && value <= 10000,
+            'max_kbps' => value is int && value >= 0 && value <= 100000,
+            'auto_start' || 'keepalive' || 'frame_log' || 'keep_files' || 'wire_log' => value is bool,
+            // NWProtocolTCP's, NWProtocolTLS's and NWProtocolWebSocket's options, and what Android does already
+            // (UDP keep-alive) or not at all (pings): none of them a knob on Android
+            'ecn' || 'ack_stretch' || 'nodelay' => ios ? value is bool : throw _Bad('$key: iOS only'),
+            'tls_min' || 'tls_max' => ios ? _tlsVersions.contains(value) : throw _Bad('$key: iOS only'),
+            'tls_ciphers' => ios ? value is List && value.length <= 32 && value.every((c) => c is String && _suite.hasMatch(c)) : throw _Bad('$key: iOS only'),
+            'alpn' => ios ? value == 'default' || value == 'http/1.1' : throw _Bad('$key: iOS only'),
+            'udp_keepalive_ms' => ios ? value is int && (value == 0 || value >= 20 && value <= 10000) : throw _Bad('$key: iOS only'),
+            'ping_ms' => ios ? value is int && (value == 0 || value >= 100 && value <= 60000) : throw _Bad('$key: iOS only'),
+            'pong' => ios ? value == 'auto' || value == 'manual' : throw _Bad('$key: iOS only'),
+            'ws_impl' => ios ? value == 'default' || value == 'nw' : throw _Bad('$key: iOS only'),
+            'read_chunk' => ios ? value is int && value >= 1 && value <= 1048576 : throw _Bad('$key: iOS only'),
+            'mask' => ios ? value == 'random' || value is String && _mask.hasMatch(value) : throw _Bad('$key: iOS only'),
+            'frame_max' => ios ? value is int && value >= 0 && value <= 65536 : throw _Bad('$key: iOS only'),
             _ => throw _Bad('no such flag: $key'),
           };
-          if (!ok) throw _Bad('$key: ${key == 'stall_s' ? 'a whole number, 1 to 3600' : key == 'reopens' ? 'a whole number, 0 to 20' : 'true or false'}');
+          final kind = switch (key) {
+            'stall_s' => 'a whole number, 1 to 3600',
+            'reopens' || 'reasks' || 'reconnects' => 'a whole number, 0 to 20',
+            'reconnect_s' => 'a whole number, 0 to 60',
+            'read_gap_ms' => 'a whole number, 0 to 10000',
+            'tls_min' || 'tls_max' => 'one of ${_tlsVersions.join(', ')}',
+            'tls_ciphers' => 'a list of at most 32 IANA codes, 4 hex digits each (c030)',
+            'alpn' => 'default or http/1.1',
+            'udp_keepalive_ms' => '0, or a whole number 20 to 10000',
+            'ping_ms' => '0, or a whole number 100 to 60000',
+            'pong' => 'auto or manual',
+            'ws_impl' => 'default or nw',
+            'read_chunk' => 'a whole number, 1 to 1048576',
+            'mask' => 'random, or 8 hex digits',
+            'frame_max' => 'a whole number, 0 to 65536',
+            'max_kbps' => 'a whole number, 0 to 100000',
+            _ => 'true or false',
+          };
+          if (!ok) throw _Bad('$key: $kind');
         }
-        return Recorder.debug('flags', {'flags': p});
+        final tls = {..._tls, for (final k in _tls.keys) if (p[k] != null) k: p[k] as String};
+        if (tls.values.every((v) => v != 'default') && tls['tls_min']!.compareTo(tls['tls_max']!) > 0) {
+          throw _Bad('tls_min ${tls['tls_min']} above tls_max ${tls['tls_max']}');
+        }
+        final r = await Recorder.debug('flags', {'flags': p});
+        _tls.addAll(tls);
+        return r;
+      case 'GET /bean/frames':
+        return Recorder.debug('frames');
+      case 'GET /bean/wire':
+        return Recorder.debug('wire');
       case 'POST /off':
         return {'off': true};
     }
@@ -265,6 +361,10 @@ class DebugServer {
         'status': status, 'result': result}).catchError((_) => null);
   }
 }
+
+const _tlsVersions = ['default', '1.2', '1.3'];
+final _suite = RegExp(r'^[0-9a-f]{4}$');
+final _mask = RegExp(r'^[0-9a-fA-F]{8}$');
 
 class _Bad implements Exception {
   _Bad(this.message, [this.status = 400]);

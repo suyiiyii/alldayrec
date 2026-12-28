@@ -42,7 +42,7 @@ The binding is kept on this phone only. From then on:
 - While the 实时 (Live) page is open, the phone keeps up with what is said now: if it missed 1 minute or less while away, that is filled first and then it goes on live; a longer gap is filled after the page closes (this also needs server v0.4.0).
 - Files the server has in full are deleted from the bean, one at a time, only while the bean is not recording.
 
-The **录音设备** (Recorder) page has no pause, live listening, USB disk mode or firmware update for a bean.
+The **录音设备** (Recorder) page has no pause, live listening or firmware update for a bean.
 
 Unbinding only makes this phone forget the bean and switch to its own mic. Nothing changes on the bean: its button still records, Feishu can still connect, and recordings not fetched yet stay on the bean.
 

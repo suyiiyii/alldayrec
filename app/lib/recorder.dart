@@ -21,6 +21,9 @@ class Recorder {
   static Future<Map> status() async => (await _ch.invokeMethod('status')) as Map;
   static Future<String> deviceName() async => (await _ch.invokeMethod('deviceName')) as String;
   static Future<void> open(String url) => _ch.invokeMethod('open', {'url': url});  // in the system browser (Safari)
+  static Future<String> cacheDir() async => (await _ch.invokeMethod('cacheDir')) as String;  // the app's own, shareable (share)
+  /// A file of cacheDir() to the system share sheet (导出音频), answered as it opens: the file is the app's to read after.
+  static Future<void> share(String path, String type) => _ch.invokeMethod('share', {'path': path, 'type': type});
   static Future<String> version() async => (await _ch.invokeMethod('version')) as String;  // this build: 1.4.9+24
   // the BLE recorder: which one is bound, what it last said, how a firmware update goes (firmware.dart)
   static Future<Map> recorder() async => (await _ch.invokeMethod('recorder')) as Map;
@@ -32,10 +35,33 @@ class Recorder {
   static Future<int?> cleaned() async => (await _ch.invokeMethod('cleaned')) as int?;
   static Future<void> scan(bool on) => _ch.invokeMethod('scan', {'on': on});  // the add-recorder page's list
   static Future<List> nearby() async => (await _ch.invokeMethod('nearby')) as List;
+  /// Trigger or stop the buzzer + dual-LED Find/Identify alert on a bound or nearby recorder (0: stop, 1..60 s).
+  static Future<void> find({String? address, String? name, int seconds = 5}) =>
+      _ch.invokeMethod('find', {'address': address, 'name': name, 'seconds': seconds});
   static Future<void> bind(String name, String address, bool force) =>
       _ch.invokeMethod('bind', {'name': name, 'address': address, 'force': force});
   static Future<void> pause(int s) => _ch.invokeMethod('pause', {'s': s});  // 0: record again
-  static Future<void> usbDisk(bool on) => _ch.invokeMethod('usbDisk', {'on': on});
+  /// 设置 › 锁屏显示对话内容: the conversation on the lock screen and the notification's public version too.
+  static Future<void> glance(bool on) => _ch.invokeMethod('glance', {'on': on});
+  /// A Live Activity tap: the native side delivers alldayrec://live|device|upload while the app runs.
+  static void listenLinks(void Function(String link) onLink) {
+    _ch.setMethodCallHandler((call) async {
+      if (call.method == 'deepLink') {
+        final raw = call.arguments is String ? call.arguments as String : null;
+        String? pending;
+        try {
+          pending = await takeLink();
+        } on Object {
+          pending = null;
+        }
+        final link = pending != null && pending.isNotEmpty ? pending : raw;
+        if (link != null && link.isNotEmpty) onLink(link);
+      }
+      return null;
+    });
+  }
+  /// A link that arrived before Flutter was listening (cold start); null when there is none.
+  static Future<String?> takeLink() async => _ch.invokeMethod<String>('takeLink');
   /// A bean's Wi-Fi fast transfer: on still (wifi), and its syncDone / syncTotal KB, without status()'s queue listing.
   static Future<Map> progress() async => (await _ch.invokeMethod('progress')) as Map;
   static Future<String?> beanWifi() => _ch.invokeMethod<String>('beanWifi');  // the bean's Wi-Fi fast transfer, once (#431): recording, vpn or ok; Android also permission (asked now: tap again once allowed)

@@ -56,12 +56,14 @@ class AddRecorderPage extends StatefulWidget {
 class _AddRecorderPageState extends State<AddRecorderPage> {
   Map perms = {};
   List<Map> found = [];
+  Map<String, String> aliases = {};
   Timer? timer;
   bool scanning = false;
 
   @override
   void initState() {
     super.initState();
+    RecorderAliases.load().then((a) { if (mounted) setState(() => aliases = a); });
     _tick();
     timer = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
   }
@@ -154,6 +156,8 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
   }
 
   Widget _row(Map d, ColorScheme cs, AppLocalizations l) {
+    final name = d['name'] as String;
+    final alias = aliases[name];
     final state = d['state'] as int, rssi = d['rssi'] as int;
     // busy: not connectable (connected to another phone), told by the advertisement itself; the state byte comes in
     // the scan response, which a busy recorder seldom gets across
@@ -172,10 +176,10 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
         enabled: !d['gone'],
         leading: Icon(Icons.mic_external_on_rounded, color: d['gone'] || busy || bound ? cs.outline : cs.primary),
         title: Row(children: [
-          Flexible(child: Text(d['name'])),
+          Flexible(child: Text(RecorderAliases.display(aliases, name))),
           if (d['nearest']) Padding(padding: const EdgeInsets.only(left: 8), child: Badge(label: Text(l.nearest), backgroundColor: cs.primary)),
         ]),
-        subtitle: Text(d['gone'] ? what : [what, near, advText(l, d), beanText(l, d)].where((s) => s.isNotEmpty).join(' · ')),
+        subtitle: Text(d['gone'] ? what : [if (alias != null) name, what, near, advText(l, d), beanText(l, d)].where((s) => s.isNotEmpty).join(' · ')),
         trailing: action,
       ),
     );

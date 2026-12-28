@@ -16,6 +16,7 @@ import numpy as np
 from alldayrec import asr
 from alldayrec import audio
 from alldayrec import colocate
+from alldayrec import compute
 from alldayrec import db
 from alldayrec import gain
 from alldayrec import infer
@@ -26,11 +27,11 @@ from alldayrec import summary
 from alldayrec import threads
 from alldayrec import ws
 from alldayrec.conversations import IGNORE, Grouper
-from alldayrec.core import iso, owner_npz, queue_summary, state
+from alldayrec.core import diarizer, iso, owner_npz, queue_summary, state
 from alldayrec.pipeline_state import PipelineState
 from alldayrec.segmenter import BUFFER_S, MERGE_GAP_S, SR, Segmenter, next_cut, speech_in
 from alldayrec.tenant import T
-from alldayrec.transcript import EDGE_S, clip_turns, final_rows, label, label_sentences, overlaps, voices
+from alldayrec.transcript import EDGE_S, TrackTrace, clip_turns, final_rows, group_key, label, label_sentences, overlaps, track_key, voices
 
 log = logging.getLogger("live")
 
@@ -43,6 +44,7 @@ DRAFT_BACK_S = 300                         # a page that opens gets drafts this 
 LIVE_AUDIO_S = 120                         # a device whose audio came this recently is recording now: drafts and live analysis
 DRAFT_NEAR_S = 10                          # draft layer: how often it looks for another recorder drafting in the same place
 LIVE_EVERY_S = int(os.environ.get("LIVE_EVERY_S", "120"))  # new speech in the open conversation before the live analysis is redone
+GLANCE_EVERY_S = int(os.environ.get("GLANCE_EVERY_S", "300"))  # ... when only a phone's lock screen shows it (glance_until)
 # qwen-stream: a session given no new audio this long is finished by us; the server fails one after 23 s without audio
 # (10-25: "request timeout after 23 seconds" between the 60 s pieces of a phone with its screen off). Far above the
 # gaps between 1 s pieces in front (~2 s: audio.stream polls each second), 11 s below the server's limit
@@ -57,6 +59,21 @@ STREAM_RETRY_S = 60
 # calls, and of them taking voiceprints (each a threads.INFER call, INFER_THREADS threads). Realtime has one piece
 FINAL_ASR_CONCURRENCY = int(os.environ.get("FINAL_ASR_CONCURRENCY", "4"))
 FINAL_EMBED_CONCURRENCY = int(os.environ.get("FINAL_EMBED_CONCURRENCY", "2"))
+FINAL_RETRY_S = float(os.environ.get("FINAL_RETRY_S", "10"))
+FINAL_SAMPLE_ERROR_TRIES = int(os.environ.get("FINAL_SAMPLE_ERROR_TRIES", "3"))
+FINAL_SAMPLE_ERROR_BACKOFF_S = (10.0, 60.0)  # wait after a sample error (400/413/422), doubling up to the last
+
+
+def _clone_segs(segs: list[dict]) -> list[dict]:
+    return [{**g, **({"words": [dict(w) for w in g["words"]]} if g.get("words") else {})} for g in segs]
+
+
+def present(st, o: dict, gap: float) -> bool:
+    """The device is recording now and o is the conversation going on: during a backlog the drafts of what is said
+    now (open_view starts one of them after the gap), not the old conversation the final layer is still on."""
+    edge = st.edge_end
+    return bool(edge) and (dt.datetime.now() - edge).total_seconds() <= LIVE_AUDIO_S and \
+        (edge - dt.datetime.fromisoformat(o["end"])).total_seconds() <= gap
 
 
 def seg_embs(device: str, segs: list[dict], vs: list, at) -> list[tuple]:
@@ -73,7 +90,7 @@ def seg_embs(device: str, segs: list[dict], vs: list, at) -> list[tuple]:
              np.asarray(e, np.float16).tobytes(), gain.offset_db(device, ts(p["start_ms"])) or 0.0, r, i)
             # gain_db: the offset x (as voices() embeds it; lift: the engine's) has at the segment's start; one over a
             # since_ms of the offset (gain.py) is recorded at its start's, the later part's not said
-            for i, v in enumerate(vs) if v for k, (p, e) in enumerate(v, 1) if (r := row(p)) is not None]
+            for i, v in enumerate(vs) if v for k, (p, e) in enumerate(v, 1) if e is not None and (r := row(p)) is not None]
 
 
 async def pipeline(device: str):
@@ -101,6 +118,7 @@ async def pipeline(device: str):
     # or nothing is on its way: cut_to), so each piece is cut from the audio one at a time had fed (plan)
     gate_at, waiting = done0, False
     embeds = anyio.CapacityLimiter(FINAL_EMBED_CONCURRENCY)
+    diarize = diarizer()
 
     def full() -> bool:
         """BUFFER_S - 300 s of audio fed past gate_at: the buffer must not drop audio before it is cut."""
@@ -163,13 +181,15 @@ async def pipeline(device: str):
             return None
         speech = sum(db.seconds(r) for r in ds if r.get("speaker") not in IGNORE)
         rows = (o["sentences"] if o else []) + ds
+        # people from one layer: the drafts' own clustering labels the same voice apart from the final rows
+        said = {r["speaker"] for r in (o["sentences"] if o and o["sentences"] else ds) if r.get("speaker") and r["speaker"] not in IGNORE}
         return {"start": o["start"] if o else ds[0]["start"], "end": max(r["end"] for r in rows),
-                "sentences": rows, "speech_s": (o["speech_s"] if o else 0.0) + speech}
+                "sentences": rows, "speech_s": (o["speech_s"] if o else 0.0) + speech, "people": len(said)}
 
     def show_open():
         v = open_view()
         st.conversation = {"start": v["start"], "end": v["end"], "sentences": len(v["sentences"]), "speech_s": round(v["speech_s"]),
-                              "device": device} if v else None
+                              "people": v["people"], "device": device} if v else None
 
     if (lv := db.kv(f"live:{device}")) and "messages" in lv and (v := open_view()) and overlaps(lv, v):
         st.live = lv
@@ -194,11 +214,15 @@ async def pipeline(device: str):
         rows = db.sentences(rec["start"], rec["end"], inclusive=True, source=device)
         if not vs or not rows:
             return None
+        # Tracked parts can touch exactly. Use the row assigned by final_rows so
+        # the next speaker's first word never votes for the preceding row.
         labels = relabel([v["e"] for v in vs], [v["dur"] for v in vs], owner,
-                         [v["key"] or ("alone", i) for i, v in enumerate(vs)], people=dia.people)
+                         [v["key"] or ("alone", i) for i, v in enumerate(vs)], people=dia.people,
+                         tracks=[v["track"] for v in vs])
         changed, missing = 0, 0
         for r in rows:
-            mine = [(v["dur"], lab) for v, lab in zip(vs, labels) if r["start"] <= v["start"] <= r["end"]]
+            mine = [(v["dur"], lab) for v, lab in zip(vs, labels)
+                    if (v["row"] == r["start"] if diarize else r["start"] <= v["start"] <= r["end"])]
             if not mine:
                 missing += 1
                 continue
@@ -269,23 +293,19 @@ async def pipeline(device: str):
             st.live = None
             await ws.broadcast({"type": "live", "device": device, "live": None})
 
-    def present(o: dict) -> bool:
-        """The device is recording now and o is the conversation going on: during a backlog the drafts of what is said
-        now (open_view starts one of them after the gap), not the old conversation the final layer is still on."""
-        edge = st.edge_end
-        return bool(edge) and (dt.datetime.now() - edge).total_seconds() <= LIVE_AUDIO_S and \
-            (edge - dt.datetime.fromisoformat(o["end"])).total_seconds() <= grouper.gap
-
     def live_due() -> bool:
-        """A page is in front, the conversation going on has a minute of speech and is the present, and LIVE_EVERY_S of
-        new speech came (or any, when a page just came to the front)."""
+        """A page is in front (or a phone's lock screen shows the conversation: glance_until), the conversation going on
+        has a minute of speech and is the present, and LIVE_EVERY_S of new speech came (GLANCE_EVERY_S for the lock
+        screen alone; or any, when a page just came to the front)."""
         o, lv, now = open_view(), st.live, time.time()
-        if not o or o["speech_s"] < summary.MIN_SPEECH_S or now > T().watch_until or now - live_failed < 120 or not present(o):
+        watched = now <= T().watch_until
+        if not o or o["speech_s"] < summary.MIN_SPEECH_S or not (watched or now <= T().glance_until) \
+                or now - live_failed < 120 or not present(st, o, grouper.gap):
             return False
         if not lv or not overlaps(lv, o):
             return True
         grown = o["speech_s"] - lv["speech_s"]
-        return grown >= LIVE_EVERY_S or (grown > 0 and T().wake_at > lv["wall"])
+        return grown >= (LIVE_EVERY_S if watched else GLANCE_EVERY_S) or (grown > 0 and T().wake_at > lv["wall"])
 
     async def live_update(asked: bool = False):
         nonlocal live_failed
@@ -336,7 +356,7 @@ async def pipeline(device: str):
         o, lv = open_view(), st.live
         if st.analyzing:
             return "[analyzing] 正在分析"
-        if not o or not present(o):
+        if not o or not present(st, o, grouper.gap):
             return "[no_open_conversation] 没有进行中的对话"
         if o["speech_s"] <= (lv["speech_s"] if lv and overlaps(lv, o) else 0):
             return "[no_new_speech] 没有新的语音"
@@ -418,14 +438,19 @@ async def pipeline(device: str):
 
     async def prepare(j: dict):
         """A speech piece's engine call and voiceprints, beside the other pieces' (FINAL_ASR_CONCURRENCY,
-        FINAL_EMBED_CONCURRENCY); its labels wait for the pieces before it (finish)."""
+        FINAL_EMBED_CONCURRENCY); its labels wait for the pieces before it (finish). Once ASR succeeds, its segments
+        stay on j so a later voiceprint/inference retry never re-calls paid ASR."""
         t = time.perf_counter()
         try:
-            with perf.timed(j["cost"], "asr_ms"):
-                segs = await asr.engine_segs(j["x"], j["speech"], device=device)
+            if "asr_segs" not in j:
+                with perf.timed(j["cost"], "asr_ms"):
+                    j["asr_segs"] = await asr.engine_segs(j["x"], j["speech"], device=device)
+            segs = _clone_segs(j["asr_segs"])
             async with embeds:
                 with perf.timed(j["cost"], "embed_ms"):  # with music.py's YAMNet when on
-                    j["vs"] = await anyio.to_thread.run_sync(voices, embed, segs, j["x"], state["music"], state["turns"], limiter=threads.INFER)
+                    j["trace"] = TrackTrace()
+                    j["vs"] = await anyio.to_thread.run_sync(
+                        voices, embed, segs, j["x"], state["music"], state["turns"], diarize, j["trace"], limiter=threads.INFER)
             j["segs"] = segs
         except Exception as e:
             j["error"] = e
@@ -435,7 +460,9 @@ async def pipeline(device: str):
 
     async def finish(j: dict) -> bool:
         """The piece labelled, its rows and conversations committed, after every piece before it; False when it failed
-        (its engine call or voiceprints: prepare it again)."""
+        (its engine call or voiceprints: prepare it again). Sample errors (400/413/422, onnxruntime InvalidArgument)
+        back off up to FINAL_SAMPLE_ERROR_TRIES and then degrade to S? (keeping ASR text), so later pieces never stall.
+        A piece without ASR segments yet retries without a cap, as any other failure: there is no text to keep."""
         x, base, hi, heard, other = j.get("x"), j["base"], j["hi"], j.get("heard"), j.get("other")
         if j["kind"] == "gap":
             await commit(grouper.advance(hi), [], iso(base), hi)
@@ -451,6 +478,7 @@ async def pipeline(device: str):
         m0 = dia.mark()
         perf.add(fcost, **j["cost"])  # a failed try's too, as before
         j["cost"] = {}
+        degraded = None
         try:
             if j["error"]:
                 raise j["error"]
@@ -459,10 +487,34 @@ async def pipeline(device: str):
                 marks = await anyio.to_thread.run_sync(label, dia, segs, j["vs"], limiter=threads.INFER)
         except Exception as e:
             dia.rollback(m0)
-            log.warning("%s final piece failed: %r", device, e)
-            ws.note(f"{device}：定稿引擎调用失败：{str(e)[:120]}，稍后重试这一块", "error")
-            st.refine = {"error": str(e)[:200]}
-            return False
+            root = threads.first(e)
+            reason = compute.sample_error_reason(root)
+            if reason is None or "asr_segs" not in j:
+                log.warning("%s final piece failed: %r", device, e)
+                ws.note(f"{device}：定稿引擎调用失败：{str(e)[:120]}，稍后重试这一块", "error")
+                st.refine = {"error": str(e)[:200]}
+                j["retry_wait"] = FINAL_RETRY_S
+                return False
+            tries = j["sample_tries"] = j.get("sample_tries", 0) + 1
+            limit = max(1, FINAL_SAMPLE_ERROR_TRIES)
+            if tries < limit:
+                wait = min(FINAL_SAMPLE_ERROR_BACKOFF_S[0] * (2 ** (tries - 1)), FINAL_SAMPLE_ERROR_BACKOFF_S[1])
+                log.warning("%s final piece sample error (%s, try %d/%d), retrying in %.0f s: %r",
+                            device, reason, tries, limit, wait, root)
+                ws.note(f"{device}：定稿推理样本错误（{reason}，第 {tries}/{limit} 次），{wait:.0f} 秒后重试", "warn")
+                st.refine = {"error": str(root)[:200], "sample_tries": tries}
+                j["retry_wait"] = wait
+                return False
+            degraded = reason
+            segs = _clone_segs(j["asr_segs"])
+            j["vs"] = [None] * len(segs)
+            j["trace"] = TrackTrace()
+            j["error"] = None
+            log.error("%s final piece sample error (%s) after %d tries; committing %d sentences as S? without voiceprints: %r",
+                      device, reason, tries, len(segs), root)
+            ws.note(f"{device}：定稿推理持续样本错误（{reason}，已重试 {tries} 次），本块 {len(segs)} 句保留文字并降级为 S?", "error")
+            with perf.timed(fcost, "embed_ms"):
+                marks = await anyio.to_thread.run_sync(label, dia, segs, j["vs"], limiter=threads.INFER)
         engine = segs[0]["engine"] if segs else None
         by_label = {}
         for g in segs:  # final_rows keys confidence by label
@@ -470,12 +522,14 @@ async def pipeline(device: str):
         lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, base, len(x) / SR, by_label, 0.0, at, 0.0)
         st.voiced += [{"start": iso(at(g["start_ms"] / 1000)), "dur": (g["end_ms"] - g["start_ms"]) / 1000,
                           "e": dia.E[m[0] - 1] if m else None,  # music: no turn mates, so relabel keeps it S?
-                          "key": (iso(base), g["engine_speaker"]) if g.get("engine_speaker") and not g.get("music") and not g.get("split") else None}
+                          "key": group_key(g, iso(base)), "track": track_key(g, iso(base)),
+                          "row": rows[g["row"]]["start"] if diarize and g["row"] is not None else None}
                          for g, m in zip(segs, marks)]
         with open(T().data / f"{lo.date()}.passes.jsonl", "a") as f:  # every piece's raw engine output, for tracing lost rows
             ranges = [[iso(dt.datetime.fromtimestamp(x / 1000)) for x in r] for r in heard]
             f.write(json.dumps({"at": dt.datetime.now().isoformat(timespec="seconds"), "layer": "final", "device": device, "t0": iso(base), "since": 0.0,
-                                "from": iso(lo), "to": iso(hi), "audio_ranges": ranges, "segs": segs}, ensure_ascii=False) + "\n")
+                                "from": iso(lo), "to": iso(hi), "audio_ranges": ranges, "segs": segs,
+                                **j["trace"].fields()}, ensure_ascii=False) + "\n")
         shown = dt.datetime.now()
         for r in rows:
             r["source"], r["engine"], r["shown_at"] = device, engine, iso(shown)
@@ -495,7 +549,8 @@ async def pipeline(device: str):
         final_row(len(x) / SR, len(rows))
         st.refine = {"at": dt.datetime.now().isoformat(timespec="seconds"), "ms": round((j["took"] + time.perf_counter() - t) * 1000),
                         "engine": engine, "speakers": by_label, "changed": len(rows), "piece_s": round(len(x) / SR),
-                        "backlog_s": round((seg.time_at(seg.samples) - hi).total_seconds())}
+                        "backlog_s": round((seg.time_at(seg.samples) - hi).total_seconds()),
+                        **({"degraded": degraded} if degraded else {})}
         log.info("final %s: %s", device, st.refine)
         ws.note(f"定稿一块：{device} {lo.strftime('%H:%M:%S')}–{hi.strftime('%H:%M:%S')}（{len(x) / SR:.0f} s）给 {engine or asr.ENGINE}，"
              f"{st.refine['ms'] / 1000:.1f} s，{len(rows)} 句，积压 {st.refine['backlog_s']} s")
@@ -539,7 +594,7 @@ async def pipeline(device: str):
                         continue
                     j = jobs[0]
                     if not await finish(j):
-                        await anyio.sleep(10)
+                        await anyio.sleep(j.pop("retry_wait", FINAL_RETRY_S))
                         if j["error"]:
                             j.update(error=None, done=anyio.Event())
                             tg.start_soon(prepare, j, name=f"prepare:{device}")

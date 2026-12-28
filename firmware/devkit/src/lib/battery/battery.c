@@ -26,6 +26,9 @@
 #include <hal/nrf_power.h>
 
 #include "../../config.h"
+#ifdef CONFIG_LR_POWER_REUSE_ADC
+#include "../../lr_power.h"
+#endif
 LOG_MODULE_REGISTER(battery, LOG_LEVEL_INF);
 
 static const struct device *gpio_battery_dev = DEVICE_DT_GET(DT_NODELABEL(gpio0));
@@ -117,6 +120,11 @@ BatteryState battery_states[BATTERY_STATES_COUNT] = {
 };
 
 static uint8_t is_initialized = false;
+#ifdef CONFIG_LR_POWER_REUSE_ADC
+static uint16_t last_mv;
+static bool last_mv_usb;
+static int64_t last_mv_at = INT64_MIN / 2;
+#endif
 
 static int battery_enable_read()
 {
@@ -207,16 +215,51 @@ int battery_get_millivolt(uint16_t *battery_millivolt)
 
     // Convert ADC value to millivolts
     ret |= adc_raw_to_millivolts(adc_vref, ADC_GAIN, ADC_RESOLUTION, &adc_mv);
+    if (adc_mv < 0) {
+        adc_mv = 0;
+    }
 
     // Calculate battery voltage.
     *battery_millivolt = IS_ENABLED(CONFIG_LR_BATTERY_VDDH)   ? adc_mv * 5
                          : IS_ENABLED(CONFIG_LR_BATTERY_AIN0) ? adc_mv * 2
                                                               : adc_mv * ((R1 + R2) / R2);
+#ifdef CONFIG_LR_POWER_REUSE_ADC
+    if (!ret && *battery_millivolt > 0) {
+        last_mv = *battery_millivolt;
+        last_mv_usb = nrf_power_usbregstatus_vbusdet_get(NRF_POWER);
+        last_mv_at = k_uptime_get();
+    }
+#endif
     k_mutex_unlock(&battery_mut);
 
     LOG_DBG("%d mV", *battery_millivolt);
     return ret;
 }
+
+#ifdef CONFIG_LR_POWER_REUSE_ADC
+int battery_get_latest_millivolt(uint16_t *battery_millivolt, int64_t max_age_ms, int64_t *last_used_at)
+{
+    int64_t now = k_uptime_get();
+    k_mutex_lock(&battery_mut, K_FOREVER);
+    if (lr_adc_cache_fresh(last_mv, last_mv_usb, last_mv_at, now, max_age_ms,
+                           last_used_at ? *last_used_at : INT64_MIN / 2)) {
+        *battery_millivolt = last_mv;
+        if (last_used_at) {
+            *last_used_at = last_mv_at;
+        }
+        k_mutex_unlock(&battery_mut);
+        return 0;
+    }
+    k_mutex_unlock(&battery_mut);
+    int ret = battery_get_millivolt(battery_millivolt);
+    if (!ret && last_used_at) {
+        k_mutex_lock(&battery_mut, K_FOREVER);
+        *last_used_at = last_mv_at;
+        k_mutex_unlock(&battery_mut);
+    }
+    return ret;
+}
+#endif
 
 int battery_get_percentage(uint8_t *battery_percentage, uint16_t battery_millivolt)
 {

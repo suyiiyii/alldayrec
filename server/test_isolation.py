@@ -33,7 +33,7 @@ from alldayrec import sounds
 from alldayrec import summary
 from alldayrec import tenant
 from alldayrec import ws
-from test_backlog import PIECE_S, SR, flac, hear, rig, tone
+from test_backlog import PIECE_S, SR, hear, rig, tone, wav
 
 DEV = "iPhone"  # both tenants have one
 TODAY = dt.date.today().isoformat()
@@ -95,6 +95,7 @@ def seed(t: tenant.Tenant):
     t.events.append({"type": "event", "at": AT, "kind": "info", "text": mark})
     t.sound = True  # SOUND_MODEL: the fixture two
     t.voice_tools = True
+    t.client_perf = True
     t.devices[DEV] = pipeline_state.PipelineState(
         conversation={"start": f"{TODAY}T11:00:00.000", "end": f"{TODAY}T11:01:00.000", "sentences": 1, "speech_s": 30,
                       "device": DEV, "note": mark},
@@ -128,6 +129,8 @@ REQUESTS = {
     ("GET", "/api/phone-spans"): ("GET", "/api/phone-spans", dict(params={"since": TODAY, "until": "9999"})),
     ("GET", "/api/calls"): ("GET", "/api/calls", dict(params={"since": TODAY})),
     ("GET", "/api/perf"): ("GET", "/api/perf", dict(params={"day": TODAY})),
+    ("POST", "/api/perf/client"): ("POST", "/api/perf/client", dict(json={"events": [{"kind": "avail", "source": "web", "platform": "ios", "app_ver": "1.7.0", "route": "/", "name": "complete", "ok": 1, "ms": 320}]})),
+    ("GET", "/api/perf/client"): ("GET", "/api/perf/client", dict(params={"day": TODAY})),
     ("GET", "/api/upgrades"): ("GET", "/api/upgrades", dict(params={"device": DEV, "since": TODAY})),
     ("GET", "/api/client-config"): ("GET", "/api/client-config", {}),
     ("GET", "/api/app-setup"): ("GET", "/api/app-setup", {}),
@@ -162,9 +165,13 @@ REQUESTS = {
     ("PUT", "/api/todos/{todo_id}/mark"): ("PUT", f"/api/todos/{TODO}/mark", dict(json={"mark": "done"})),
     ("DELETE", "/api/todos/{todo_id}/mark"): ("DELETE", f"/api/todos/{TODO}/mark", {}),
     ("POST", "/api/todos/marks"): ("POST", "/api/todos/marks", dict(json={"ids": [TODO], "mark": "wrong"})),
+    ("PUT", "/api/todos/{todo_id}/restore"): ("PUT", f"/api/todos/{TODO}/restore", {}),
+    ("DELETE", "/api/todos/{todo_id}/restore"): ("DELETE", f"/api/todos/{TODO}/restore", {}),
     ("POST", "/api/recap/{date}"): ("POST", f"/api/recap/{TODAY}", {}),
     ("GET", "/api/tags"): ("GET", "/api/tags", {}),
     ("GET", "/api/conversation/{conv_id}"): ("GET", f"/api/conversation/{CID}", {}),
+    ("GET", "/api/episode/{ep_id}"): ("GET", "/api/episode/e20260101100000", {}),
+    ("POST", "/api/episode/{ep_id}/unmerge"): ("POST", "/api/episode/e20260101100000/unmerge", {}),
     ("POST", "/api/conversation/{conv_id}/feedback"): ("POST", f"/api/conversation/{CID}/feedback", dict(json={"text": "不对"})),
     ("GET", "/api/feedback"): ("GET", "/api/feedback", {}),
     ("POST", "/api/conversation/{conv_id}/live"): ("POST", f"/api/conversation/{CID}/live", dict(json={"from": AT, "to": AT})),
@@ -172,6 +179,8 @@ REQUESTS = {
     ("POST", "/api/conversation/{conv_id}/summarize"): ("POST", f"/api/conversation/{CID}/summarize", {}),
     ("GET", "/api/names"): ("GET", "/api/names", {}),
     ("POST", "/api/conversation/{conv_id}/rename"): ("POST", f"/api/conversation/{CID}/rename", dict(json={"from": "S1", "to": "MARKa人"})),
+    ("POST", "/api/speakers/evidence"): ("POST", "/api/speakers/evidence", dict(json={"id": "unknown", "action": "confirm"})),
+    ("GET", "/api/person/{name}/speech"): ("GET", "/api/person/MARKa人/speech", {}),
     ("GET", "/api/speakers"): ("GET", "/api/speakers", {}),
     ("GET", "/api/speakers/{gid}"): ("GET", "/api/speakers/{gid}", {}),  # gid: the first group a's /api/speakers lists
     ("GET", "/api/speakers/{gid}/halves"): ("GET", "/api/speakers/{gid}/halves", {}),
@@ -183,6 +192,7 @@ REQUESTS = {
     ("GET", "/api/aliases"): ("GET", "/api/aliases", {}),
     ("POST", "/api/aliases"): ("POST", "/api/aliases", dict(json={"alias": "王哥", "name": "老王"})),
     ("GET", "/api/terms"): ("GET", "/api/terms", {}),
+    ("POST", "/api/terms/local"): ("POST", "/api/terms/local", dict(json={"word": "AllDayRec", "ignored": True})),
     ("POST", "/api/terms"): ("POST", "/api/terms", dict(json={"term": "灵犀"})),
     ("GET", "/api/person/{name}"): ("GET", "/api/person/MARKa人", {}),
     ("POST", "/api/person/{name}/profile"): ("POST", "/api/person/MARKa人/profile", {}),
@@ -192,6 +202,7 @@ REQUESTS = {
     ("GET", "/api/voice-check"): ("GET", "/api/voice-check", {}),
     ("POST", "/api/voice-check"): ("POST", "/api/voice-check", dict(json={"answer": "later"})),
     ("GET", "/api/audio"): ("GET", "/api/audio", dict(params={"start": AT, "end": f"{TODAY}T10:00:06.000", "device": DEV})),
+    ("GET", "/api/conversation/{conv_id}/audio"): ("GET", f"/api/conversation/{CID}/audio", dict(params={"fmt": "wav"})),  # a's device's
     ("GET", "/api/listen"): ("GET", "/api/listen", dict(params={"device": DEV})),
     ("GET", "/api/device-gain"): ("GET", "/api/device-gain", {}),
     ("PUT", "/api/sentences/{sid}/star"): ("PUT", "/api/sentences/f1/star", dict(json={"device": DEV})),
@@ -204,9 +215,10 @@ REQUESTS = {
     ("GET", "/api/voiceprint"): ("GET", "/api/voiceprint", dict(params={"sentence": "f1"})),  # its audio: a's recording
     ("GET", "/api/voiceprint/compare"): ("GET", "/api/voiceprint/compare", dict(params={"sentence": "f1", "person": "MARKa人"})),
     ("GET", "/api/voiceprint/nearest"): ("GET", "/api/voiceprint/nearest", dict(params={"sentence": "f1"})),  # a's people only
+    ("GET", "/api/transcript/window"): ("GET", "/api/transcript/window", dict(params={"at": AT, "device": DEV})),
 }
 SHARED = {  # routes with no tenant data: the same for every tenant, by design
-    "/": "the web app's page", "/conversations": "page", "/c/{conv_id}": "page", "/record": "page", "/import": "page", "/speakers": "page",
+    "/": "the web app's page", "/conversations": "page", "/c/{conv_id}": "page", "/episode/{ep_id}": "page", "/record": "page", "/import": "page", "/speakers": "page",
     "/live": "page", "/me": "page", "/todos": "page", "/calendar": "page", "/progress": "page", "/connect": "page", "/terms": "page", "/p/{name}": "page", "/device/{name}": "page",
     "/assets/{name}": "the web app's files", "/app.apk": "the Android app: one for all", "/api/app/latest": "the Android app's version",
     "/api/firmware": "the recorders' firmware: one shelf for all", "/api/firmware/{model}/{version}": "firmware",
@@ -258,6 +270,8 @@ def test_routes(two, monkeypatch):
     """a's token through every route: a's data, never b's (in the answer, in what the model is sent), b's store and
     files untouched; b's own token sees b's."""
     a, b = two
+    monkeypatch.setenv("PERSON_EVIDENCE_TENANTS", "a")
+    monkeypatch.setenv("LOCAL_TERMS_TENANTS", "a")
     prompts, kinds = [], set()
 
     def more():  # a's conversation as two talks around a 130 s pause, for POST /api/split
@@ -295,8 +309,15 @@ def test_routes(two, monkeypatch):
                 headers = kw.pop("headers", {})
                 assert (await c.request(method, path, headers=headers, **kw)).status_code == 401, (key, "no token: refused")
                 r = await c.request(method, path, headers={**as_a, **headers}, **kw)
+                if path == "/api/terms/local":
+                    assert r.status_code == 200
                 assert r.status_code < 500, (key, r.status_code, r.text[:300])
                 assert b"MARKb" not in r.content and b'"tb"' not in r.content, (key, r.text[:300])
+            local = (await c.get("/api/terms", headers=as_a)).json()["local"]
+            assert any(item["word"] == "AllDayRec" and item["ignored"] for item in local)
+            as_b = {"Authorization": "Bearer tb"}
+            assert "local" not in (await c.get("/api/terms", headers=as_b)).json()
+            assert (await c.post("/api/terms/local", headers=as_b, json={"word": "AllDayRec", "ignored": True})).status_code == 404
             assert (await c.get("/api/app-setup", headers=as_a)).json() == {"token": "ta"}
             got = (await c.get(f"/api/conversation/{CID}", headers={"Authorization": "Bearer tb"})).json()
             assert got["summary"]["title"] == "MARKb 标题" and "MARKa" not in json.dumps(got, ensure_ascii=False), "b's token: b's"
@@ -312,7 +333,8 @@ def test_routes(two, monkeypatch):
     assert snapshot(b) == before, "nothing of b's changed"
     assert "split" in kinds and tenant.call(a, lambda: [c["start"][11:19] for c in db.conversations(TODAY, "9999")]) == ["10:00:00", "10:06:00"]
     timed = lambda t: tenant.call(t, lambda: {r[0] for r in db.conn().execute("SELECT route FROM perf_requests")})
-    assert timed(b) == {"/api/status", "/api/conversation/{conv_id}", "/api/phone-spans"} and "/api/perf" in timed(a), "each request timed in its own store"
+    expected = {"/api/status", "/api/conversation/{conv_id}", "/api/phone-spans", "/api/terms", "/api/terms/local"}
+    assert timed(b) == expected and "/api/perf" in timed(a), "each request timed in its own store"
     assert b.events[-1]["text"] == "MARKb" and len(b.events) == 1 and b.devices[DEV].conversation["note"] == "MARKb"
     assert a.chunks and b.chunks is None, "the upload is a's"
     assert a.lang == "en" and b.lang == "zh", "a's PUT /api/lang is a's"
@@ -375,7 +397,7 @@ def test_pipelines_side_by_side(tmp_path, monkeypatch):
         np.savez(t.data / "owner-redimnet2.npz", owner=np.array([1.0, 0, 0, 0]))
         for k, i in enumerate(tones[t]):
             audio.save(DEV, int((t0 + dt.timedelta(seconds=PIECE_S * k)).timestamp() * 1000),
-                       flac(np.concatenate([silence[:10 * SR], tone(i, 3), silence[13 * SR:]])), "audio/flac")
+                       wav(np.concatenate([silence[:10 * SR], tone(i, 3), silence[13 * SR:]])), "audio/wav")
         async with anyio.create_task_group() as tg:
             tg.start_soon(device_pipeline.pipeline, DEV)
             for _ in range(120):
@@ -454,7 +476,7 @@ def test_nothing_per_person_in_a_module():
     """The modules the server runs keep no mutable state at module level but these (none of them a person's): a cache
     or a dict added there would be shared by every tenant."""
     allowed = {"core": {"TENANTS", "state", "NO_CACHE"}, "asr": {"PROVIDERS", "refused_at", "REJECTED"}, "monitor": {"CHARGE"}, "db": {"_local"}, "ask": {"TOOLS", "SPECS"},
-               "conversations": {"IGNORE"}, "hints": {"NOT_NAMES"}, "mcp_server": {"SERVER", "S", "CURSOR", "DATE", "READ", "TOOLS", "N", "EVIDENCE", "READ_LIST", "SOUND_WORDS", "SPAN", "REF"},
+               "conversations": {"IGNORE"}, "hints": {"NOT_NAMES"}, "mcp_server": {"SERVER", "S", "CURSOR", "DATE", "READ", "TOOLS", "N", "EVIDENCE", "GREP_EVIDENCE", "READ_LIST", "SOUND_WORDS", "SPAN", "REF"},
                "infer": {"MODELS", "SOURCES", "@cache _vad"},  # the model files' hashes and URLs; the VAD model, loaded once for everyone
                "local_asr": {"FILES"},  # the model files' hashes (its recognizer is one for everyone too, like the VAD)
                "perf": {"POOLS", "_minute", "_last"},  # the thread pools; the process's minute (its CPU, the loop's lag), no tenant's

@@ -26,9 +26,11 @@
 #include "mic.h"
 #include "sdcard.h"
 #include "speaker.h"
+#include "lr_find.h"
 #include "lr_log.h"
 #include "lr_power.h"
 #include "lr_store.h"
+#include "link_param.h"
 // #include "friend.h"
 LOG_MODULE_REGISTER(transport, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -100,6 +102,7 @@ static struct bt_gatt_attr dfu_service_attr[] = {
 };
 
 static struct bt_gatt_service dfu_service = BT_GATT_SERVICE(dfu_service_attr);
+#ifdef CONFIG_OMI_ENABLE_ACCELEROMETER
 // Acceleration data
 // this code activates the onboard accelerometer. some cute ideas may include shaking the necklace to color strobe
 //
@@ -227,6 +230,7 @@ int accel_start()
 
     return 1;
 }
+#endif
 // Advertisement data: 31 bytes at most, so the board name (LR-X1) here and the full name (LR-X1-3F2A) in the scan response
 static const struct bt_data bt_ad[] = {
     BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
@@ -238,8 +242,8 @@ static char lr_name[CONFIG_BT_DEVICE_NAME_MAX + 1];
 
 // The recorder's state for a phone that is only scanning (the app's device list): company 0xFFFF (for tests), then
 // bit 0 bound to a phone, bit 1 a phone connected, bit 2 recording paused, bits 3-4 lr_charge() (0 on battery,
-// 1 charging, 2 full); the battery, mV / 20 (BAS's ~1 minute average; 0: not read yet); the card, the store's error
-// negated (lr_store_err: 0 recording to it, 19 none, 28 full, 16 lent to USB, others failed). A phone that cannot
+// 1 charging, 2 full, 3 usb_idle); the battery, mV / 20 (BAS's ~1 minute average; 0: not read yet); the card, the store's error
+// negated (lr_store_err: 0 recording to it, 19 none, 28 full, 16 busy/legacy, others failed). A phone that cannot
 // connect still sees it alive, and how; one that reads only the first byte (apps before it) is not affected
 #define LR_BOUND BIT(0)
 #define LR_CONNECTED BIT(1)
@@ -273,8 +277,24 @@ static void lr_set_name(void)
 //
 
 #define UNENCRYPTED_S 30
+#define SEC_REQ_DELAY_MS 3000
 static void unencrypted_check(struct k_work *work);
 static K_WORK_DELAYABLE_DEFINE(unencrypted_work, unencrypted_check);
+
+static void sec_req_cb(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    struct bt_conn *conn = current_connection;
+    if (conn && bt_conn_get_security(conn) < BT_SECURITY_L2) {
+        bt_conn_set_security(conn, BT_SECURITY_L2);
+    }
+}
+static K_WORK_DELAYABLE_DEFINE(sec_req_work, sec_req_cb);
+
+void lr_cancel_sec_req(void)
+{
+    k_work_cancel_delayable(&sec_req_work);
+}
 
 volatile uint8_t lr_led_paired;  // main.c: half-seconds of the green "paired" blinks left
 static atomic_t bonds;           // bonded phones
@@ -296,9 +316,14 @@ bool lr_paused(void)
     return paused;
 }
 
-static bool capturing(void)
+bool lr_capturing(void)
 {
     return atomic_get(&bonds) && !lr_paused();
+}
+
+static bool capturing(void)
+{
+    return lr_capturing();
 }
 
 /* Advertising never stops: connectable while no phone is connected; while one is (BT_MAX_CONN=1 leaves no room for
@@ -337,6 +362,24 @@ static int debug_adv(void)
 }
 #endif
 
+#if defined(CONFIG_LR_BLE_BONDED_ADV_MIN) && defined(CONFIG_LR_BLE_BONDED_ADV_MAX) && \
+    (CONFIG_LR_BLE_BONDED_ADV_MIN != 160 || CONFIG_LR_BLE_BONDED_ADV_MAX != 240)
+#define LR_BONDED_ADV_SLOW 1
+static struct k_spinlock adv_boost_lock;
+static int64_t adv_boost_until_ms;
+
+static bool adv_fast_boost_active(void)
+{
+    if (lr_find_active()) {
+        return true;
+    }
+    k_spinlock_key_t k = k_spin_lock(&adv_boost_lock);
+    int64_t until = adv_boost_until_ms;
+    k_spin_unlock(&adv_boost_lock, k);
+    return until > 0 && k_uptime_get() < until;
+}
+#endif
+
 static void adv_restart(struct k_work *work)
 {
     status_now();
@@ -347,11 +390,27 @@ static void adv_restart(struct k_work *work)
         err = debug_adv();
     } else
 #endif
+#ifdef LR_BONDED_ADV_SLOW
+    if (current_connection) {
+        err = bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_SCANNABLE | BT_LE_ADV_OPT_USE_IDENTITY,
+                                              BT_GAP_ADV_SLOW_INT_MIN, BT_GAP_ADV_SLOW_INT_MAX, NULL),
+                              bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
+    } else {
+        uint16_t adv_min, adv_max;
+        lr_adv_conn_interval(lr_bond_count(), adv_fast_boost_active(),
+                             CONFIG_LR_BLE_BONDED_ADV_MIN, CONFIG_LR_BLE_BONDED_ADV_MAX,
+                             &adv_min, &adv_max);
+        err = bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONNECTABLE | BT_LE_ADV_OPT_ONE_TIME,
+                                              adv_min, adv_max, NULL),
+                              bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
+    }
+#else
     err = current_connection
                   ? bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_SCANNABLE | BT_LE_ADV_OPT_USE_IDENTITY,
                                                     BT_GAP_ADV_SLOW_INT_MIN, BT_GAP_ADV_SLOW_INT_MAX, NULL),
                                     bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd))
                   : bt_le_adv_start(BT_LE_ADV_CONN_ONE_TIME, bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
+#endif
     // A connection just gone whose object is not free yet: try again shortly. Not from the recycled() callback: stopping
     // a connectable advertiser frees its own connection object, which calls recycled() too, and the restart looped
     // (10-04: the XIAO went unseen when a pause ended while no phone was connected)
@@ -366,6 +425,62 @@ static void adv_refresh(void)
 {
     k_work_reschedule(&adv_work, K_NO_WAIT);
 }
+
+#ifdef LR_BONDED_ADV_SLOW
+static void adv_boost_end(struct k_work *work)
+{
+    k_spinlock_key_t k = k_spin_lock(&adv_boost_lock);
+    int64_t rem = adv_boost_until_ms - k_uptime_get();
+    if (rem <= 0) {
+        adv_boost_until_ms = 0;
+    }
+    k_spin_unlock(&adv_boost_lock, k);
+    if (rem > 0) {
+        k_work_reschedule(k_work_delayable_from_work(work), K_MSEC((uint32_t)rem));
+        return;
+    }
+    if (!current_connection) {
+        adv_refresh();
+    }
+}
+static K_WORK_DELAYABLE_DEFINE(adv_boost_work, adv_boost_end);
+
+void lr_adv_boost(uint32_t ms)
+{
+    if (!ms) {
+        return;
+    }
+    int64_t until = k_uptime_get() + (int64_t)ms;
+    k_spinlock_key_t k = k_spin_lock(&adv_boost_lock);
+    bool extend = until > adv_boost_until_ms;
+    if (extend) {
+        adv_boost_until_ms = until;
+    }
+    k_spin_unlock(&adv_boost_lock, k);
+    if (extend) {
+        k_work_reschedule(&adv_boost_work, K_MSEC(ms));
+    }
+    if (!current_connection) {
+        adv_refresh();
+    }
+}
+
+void lr_adv_refresh(void)
+{
+    if (!current_connection) {
+        adv_refresh();
+    }
+}
+#else
+void lr_adv_boost(uint32_t ms)
+{
+    ARG_UNUSED(ms);
+}
+
+void lr_adv_refresh(void)
+{
+}
+#endif
 
 #ifdef CONFIG_LR_POWER_DEBUG
 static void hold_end(struct k_work *work)
@@ -457,13 +572,22 @@ static ssize_t dfu_control_point_write_handler(struct bt_conn *conn,
                                                uint8_t flags)
 {
     LOG_INF("dfu_control_point_write_handler");
-    if (len == 1 && ((uint8_t *) buf)[0] == 0x57) {  // ours: into the UF2 bootloader (USB drive), as the 1200 bps touch
+    const uint8_t *b = buf;
+    bool is_uf2 = (len == 1 && b[0] == 0x57);
+    bool is_ota_reset = (len == 1 && b[0] == 0x06);
+    bool is_ota_start = (len == 2 && b[0] == 0x01);
+    if (!is_uf2 && !is_ota_reset && !is_ota_start) {
+        return len;
+    }
+
+    lr_link_dfu(conn, true);
+    if (is_uf2) {  // ours: into the UF2 bootloader (USB drive), as the 1200 bps touch
         lr_store_shutdown();
         lr_log_reset(0x57);
-    } else if (len == 1 && ((uint8_t *) buf)[0] == 0x06) {
+    } else if (is_ota_reset) {
         lr_store_shutdown();  // what a phone in phone mode has not acked: onto the card first
         lr_log_reset(0xA8);
-    } else if (len == 2 && ((uint8_t *) buf)[0] == 0x01) {
+    } else {
         uint8_t notification_value = 0x10;
         bt_gatt_notify(conn, attr, &notification_value, sizeof(notification_value));
         lr_store_shutdown();
@@ -476,7 +600,10 @@ static ssize_t dfu_control_point_write_handler(struct bt_conn *conn,
 // Battery Service Handlers
 //
 
-#define BATTERY_REFRESH_INTERVAL 15000 // 15 seconds
+#ifndef CONFIG_LR_BATTERY_REFRESH_MS
+#define CONFIG_LR_BATTERY_REFRESH_MS 15000
+#endif
+#define BATTERY_REFRESH_INTERVAL CONFIG_LR_BATTERY_REFRESH_MS
 
 void broadcast_battery_level(struct k_work *work_item);
 
@@ -484,14 +611,13 @@ K_WORK_DELAYABLE_DEFINE(battery_work, broadcast_battery_level);
 
 void broadcast_battery_level(struct k_work *work_item)
 {
-    static uint32_t avg4;  // 4 x the readings' running average (~1 minute): on a flat stretch 20 mV is ~10 points
     uint16_t battery_millivolt;
     uint8_t battery_percentage;
     int err = battery_get_millivolt(&battery_millivolt);
     if (!err) {
-        avg4 = avg4 ? avg4 - avg4 / 4 + battery_millivolt : 4 * battery_millivolt;
-        err = battery_get_percentage(&battery_percentage, avg4 / 4);
-        lr_mv20 = MIN(avg4 / 4 / 20, 255);
+        uint16_t avg_mv = lr_power_note_mv(battery_millivolt);
+        err = battery_get_percentage(&battery_percentage, avg_mv);
+        lr_mv20 = MIN(avg_mv / 20, 255);
     }
     if (status_now()) {  // the advertiser's copy too; not advertising (-EAGAIN): the next start takes it
         bt_le_adv_update_data(bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
@@ -544,12 +670,13 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
             info.le.data_len->rx_max_len,
             info.le.data_len->rx_max_time);
 
-    // ask for encryption at once: a bonded phone starts it with its keys, a new one pairs. macOS does not pair on its
-    // own when a read fails for want of encryption (10-03)
-    bt_conn_set_security(conn, BT_SECURITY_L2);
+    // ask for encryption shortly after connect so a quick unencrypted LR_FIND identify write can finish without
+    // popping an iOS/macOS pairing dialog; bonded/pairing clients encrypt immediately on encrypted GATT access or here
+    k_work_reschedule(&sec_req_work, K_MSEC(SEC_REQ_DELAY_MS));
     k_work_reschedule(&unencrypted_work, K_SECONDS(UNENCRYPTED_S));
 
     is_connected = true;
+    lr_link_connected(conn, info.le.interval, info.le.latency, info.le.timeout);
     atomic_inc(&connection_generation);
     k_sem_give(&pusher_wake_sem);
     adv_refresh();
@@ -558,6 +685,8 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
 static void _transport_disconnected(struct bt_conn *conn, uint8_t err)
 {
     is_connected = false;
+    k_work_cancel_delayable(&sec_req_work);
+    lr_link_disconnected();
 
     LOG_INF("Transport disconnected");
     lr_log(LR_DISCONNECT, err, 0, 0);
@@ -584,6 +713,7 @@ static void _le_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t 
 {
     LOG_INF("Connection parameters updated.");
     lr_log(LR_PARAM, 0, interval | latency << 16, timeout);
+    lr_link_param_updated(conn, interval, latency, timeout);
     LOG_DBG("[ interval: %d, latency: %d, timeout: %d ]", interval, latency, timeout);
 }
 
@@ -656,6 +786,9 @@ static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_
 {
     LOG_INF("security level %d, err %d", level, err);
     lr_log(LR_SECURITY, level, err, 0);
+    if (!err && level >= BT_SECURITY_L2) {
+        lr_link_security(conn, true);
+    }
     struct bond_find f = {.addr = bt_conn_get_dst(conn)};
     if (err == BT_SECURITY_ERR_PIN_OR_KEY_MISSING && (bt_foreach_bond(BT_ID_DEFAULT, bond_find, &f), f.found)) {
         LOG_WRN("stale bond dropped");
@@ -693,11 +826,17 @@ static struct bt_conn_cb _callback_references = {
 // Ring Buffer
 //
 
-#define RING_BUFFER_HEADER_SIZE 6  // size:u16 (top bit: frames left out before this one), frame number:u32
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
+#define RING_BUFFER_HEADER_SIZE 10  // size:u16 (top bit: after_gap), frame_no:u32, mad:u16, peak:u16
+extern uint16_t codec_frame_mad, codec_frame_peak;
+static uint16_t tx_frame_mad, tx_frame_peak;
+#else
+#define RING_BUFFER_HEADER_SIZE 6   // size:u16 (top bit: frames left out before this one; size==0: VAD flush), frame number:u32
+#endif
 #define AFTER_GAP 0x80
 uint32_t transport_frame_no;  // frames the codec has made since boot, the offline store's clock
 static uint32_t tx_frame_no;
-static bool tx_after_gap;  // the loaded frame follows frames left out on purpose (unbound, paused)
+static bool tx_after_gap;  // the loaded frame follows frames left out on purpose (unbound, paused, VAD)
 static bool skipped;       // frames have been left out since the last one queued
 // Frames queued by their real size (header + Opus, ~46 B), not in fixed 326 B slots: 8 KB hold ~1.7 s. The pusher no
 // longer waits for the card (its batches queue in lr_store.c), so this covers a busy CPU only; 16 KB held a card
@@ -709,28 +848,48 @@ static uint32_t tx_buffer_size = 0;
 static struct ring_buf ring_buf;
 static bool tx_frame_pending = false;
 
-static bool write_to_tx_queue(uint8_t *data, size_t size, uint32_t frame_no)
+void transport_mark_audio_skipped(void)
+{
+    skipped = true;
+}
+
+bool transport_take_audio_skipped(void)
+{
+    bool s = skipped;
+    skipped = false;
+    return s;
+}
+
+static bool write_to_tx_queue(const uint8_t *data, size_t size, uint32_t frame_no, bool after_gap)
 {
     if (size > CODEC_OUTPUT_MAX_BYTES) {
         return false;
     }
-    if (!capturing()) {  // unbound or paused: nothing kept, the frame only counted (broadcast_audio_packets numbered it)
+    if (size > 0 && !capturing()) {  // unbound or paused: nothing kept
         skipped = true;
         return true;
     }
 
-    // Copy data (TODO: Avoid this copy)
+    bool gap = after_gap || (size > 0 && skipped);
     tx_buffer_2[0] = size & 0xFF;
-    tx_buffer_2[1] = ((size >> 8) & 0x7F) | (skipped ? AFTER_GAP : 0);
+    tx_buffer_2[1] = ((size >> 8) & 0x7F) | (gap ? AFTER_GAP : 0);
     sys_put_le32(frame_no, tx_buffer_2 + 2);
-    memcpy(tx_buffer_2 + RING_BUFFER_HEADER_SIZE, data, size);
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
+    sys_put_le16(codec_frame_mad, tx_buffer_2 + 6);
+    sys_put_le16(codec_frame_peak, tx_buffer_2 + 8);
+#endif
+    if (size > 0) {
+        memcpy(tx_buffer_2 + RING_BUFFER_HEADER_SIZE, data, size);
+    }
 
     // Write to ring buffer: whole or not at all
     if (ring_buf_space_get(&ring_buf) < RING_BUFFER_HEADER_SIZE + size) {
         return false;
     }
     ring_buf_put(&ring_buf, tx_buffer_2, RING_BUFFER_HEADER_SIZE + size);
-    skipped = false;
+    if (size > 0) {
+        skipped = false;
+    }
     k_sem_give(&pusher_wake_sem);
     return true;
 }
@@ -747,9 +906,15 @@ static bool load_tx_frame(void)
     ring_buf_get(&ring_buf, tx_buffer, RING_BUFFER_HEADER_SIZE);  // a frame is put whole: its data follows
     tx_buffer_size = tx_buffer[0] + ((tx_buffer[1] & 0x7F) << 8);
     tx_after_gap = tx_buffer[1] & AFTER_GAP;
-    ring_buf_get(&ring_buf, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size);
+    if (tx_buffer_size > 0) {
+        ring_buf_get(&ring_buf, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size);
+    }
 
     tx_frame_no = sys_get_le32(tx_buffer + 2);
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
+    tx_frame_mad = sys_get_le16(tx_buffer + 6);
+    tx_frame_peak = sys_get_le16(tx_buffer + 8);
+#endif
     tx_frame_pending = true;
     return true;
 }
@@ -777,7 +942,16 @@ void pusher(void)
         // every frame into the record stream (lr_store.c): to the card always, to a phone that follows it (LIVE); the
         // card's own thread writes it, a card that stalls does not hold this one
         while (load_tx_frame()) {
-            lr_store_frame(tx_frame_no, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size, tx_after_gap);
+            if (tx_buffer_size == 0) {
+                lr_store_vad_flush();
+            } else {
+#if defined(CONFIG_LR_OFFLINE_VAD) && !defined(CONFIG_LR_PRECODEC_VAD)
+                lr_store_frame_vad(tx_frame_no, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size,
+                                   tx_after_gap, tx_frame_mad, tx_frame_peak);
+#else
+                lr_store_frame(tx_frame_no, tx_buffer + RING_BUFFER_HEADER_SIZE, tx_buffer_size, tx_after_gap);
+#endif
+            }
             consume_tx_frame();
             k_yield();
         }
@@ -860,8 +1034,9 @@ int transport_start()
     register_speaker_service();
 #endif
 
-    // Start advertising
+    // Start advertising (keep 100-150 ms fast boost for 30 s after boot/wake before settling to bonded interval)
     bt_gatt_service_register(&dfu_service);
+    lr_adv_boost(LR_ADV_WAKE_BOOST_MS);
     count_bonds();  // and advertising starts with what they say
 
     int battErr = battery_init();
@@ -894,15 +1069,12 @@ struct bt_conn *get_current_connection()
     return current_connection;
 }
 
-int broadcast_audio_packets(uint8_t *buffer, size_t size)
+int transport_queue_audio_frame(uint32_t frame_no, const uint8_t *buffer, size_t size, bool after_gap)
 {
     int retry_count = 0;
     const int max_retries = 3;
-    // numbered once, queued or not: a frame that never makes it is a gap, not a shift (a number per try moved every
-    // later frame 10 ms on)
-    uint32_t frame_no = transport_frame_no++;
 
-    while (retry_count < max_retries && !write_to_tx_queue(buffer, size, frame_no)) {
+    while (retry_count < max_retries && !write_to_tx_queue(buffer, size, frame_no, after_gap)) {
         k_sleep(K_MSEC(1));
         retry_count++;
     }
@@ -915,7 +1087,28 @@ int broadcast_audio_packets(uint8_t *buffer, size_t size)
     return 0;
 }
 
+void transport_queue_vad_flush(void)
+{
+    for (int retry = 0; retry < 3; retry++) {
+        if (write_to_tx_queue(NULL, 0, 0, false)) {
+            return;
+        }
+        k_sleep(K_MSEC(1));
+    }
+    LOG_WRN("Failed to queue VAD flush after 3 retries");
+}
+
+int broadcast_audio_packets(uint8_t *buffer, size_t size)
+{
+    // numbered once, queued or not: a frame that never makes it is a gap, not a shift (a number per try moved every
+    // later frame 10 ms on)
+    uint32_t frame_no = transport_frame_no++;
+    return transport_queue_audio_frame(frame_no, buffer, size, false);
+}
+
 void accel_off()
 {
+#ifdef CONFIG_OMI_ENABLE_ACCELEROMETER
     gpio_pin_set_dt(&accel_gpio_pin, 0);
+#endif
 }

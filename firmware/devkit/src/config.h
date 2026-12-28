@@ -23,7 +23,9 @@
 #define LR_PIN(prop) NRF_GPIO_PIN_MAP(DT_PROP(DT_GPIO_CTLR(LR_USER, prop), port), DT_GPIO_PIN(LR_USER, prop))
 #define PDM_DIN_PIN LR_PIN(pdm_din_gpios)
 #define PDM_CLK_PIN LR_PIN(pdm_clk_gpios)
+#if DT_NODE_HAS_PROP(LR_USER, pdm_pwr_gpios)
 #define PDM_PWR_PIN LR_PIN(pdm_pwr_gpios)
+#endif
 #if DT_NODE_HAS_PROP(LR_USER, chrg_gpios)  // the charger's status pin (LR-N4's TP4054 CHRG): battery.c, lr_power.c
 #define CHRG_PIN LR_PIN(chrg_gpios)
 #endif
@@ -47,9 +49,17 @@
 #define CODEC_PACKAGE_SAMPLES 160
 #define CODEC_OUTPUT_MAX_BYTES CODEC_PACKAGE_SAMPLES * 2 // Let's assume that 16bit is enough
 #define CODEC_OPUS_APPLICATION OPUS_APPLICATION_RESTRICTED_LOWDELAY
+#ifdef CONFIG_LR_OPUS_BITRATE
+#define CODEC_OPUS_BITRATE CONFIG_LR_OPUS_BITRATE
+#else
 #define CODEC_OPUS_BITRATE 32000
+#endif
 #define CODEC_OPUS_VBR 1 // Or 1
+#ifdef CONFIG_LR_OPUS_COMPLEXITY
+#define CODEC_OPUS_COMPLEXITY CONFIG_LR_OPUS_COMPLEXITY
+#else
 #define CODEC_OPUS_COMPLEXITY 3
+#endif
 #endif
 #define CONFIG_OPUS_MODE CONFIG_OPUS_MODE_CELT
 

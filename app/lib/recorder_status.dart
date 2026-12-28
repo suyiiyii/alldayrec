@@ -1,24 +1,78 @@
 // Presentation of native recorder hardware and pause status, and of what the native side says as codes.
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'l10n/app_localizations.dart';
 
 const recordingRed = Color(0xffc62828);
 
-/// What a BLE recorder runs on (its status' `charge`; none from an older firmware).
-String? chargeText(AppLocalizations l, Object? charge) =>
-    switch (charge) { 'battery' => l.onBattery, 'charging' => l.charging, 'full' => l.charged, _ => null };
+/// Legacy-firmware fallback thresholds: if an older firmware reports `'full'` while battery is below 80%
+/// or voltage is in `(0, 3950)` mV, downgrade to `'usb_idle'` (plugged in, charging issue).
+const chargeFullMinBatteryPct = 80;
+const chargeFullMinMv = 3950;
 
-/// What it runs on and, for a bean, its charging case as the bean last read it (out of the case it keeps that level).
+/// Normalizes [charge] with legacy-firmware fallback so contradictory states like `0% + full` are treated as
+/// `'usb_idle'` (plugged in, charging issue).
+String? effectiveCharge(Object? charge, {int? battery, int? mv}) {
+  if (charge is! String) return null;
+  if (charge == 'full') {
+    final pctLow = battery != null && battery < chargeFullMinBatteryPct;
+    final mvLow = mv != null && mv > 0 && mv < chargeFullMinMv;
+    if (pctLow || mvLow) return 'usb_idle';
+  }
+  return charge;
+}
+
+/// Effective charge state extracted from a hardware status map [hw].
+String? hwCharge(Map hw) => effectiveCharge(
+      hw['charge'],
+      battery: (hw['battery'] as num?)?.toInt(),
+      mv: (hw['mv'] as num?)?.toInt(),
+    );
+
+/// Whether the recorder is plugged in with a charging anomaly (`'usb_idle'` or legacy `'full'` with low battery/mV).
+bool isChargeAnomaly({Object? charge, int? battery, int? mv}) =>
+    effectiveCharge(charge, battery: battery, mv: mv) == 'usb_idle';
+
+/// Formats millivolts (when > 0) as volts to two decimal places (e.g. `3.82 V`, `1.40 V`).
+String? voltageText(Object? mv) {
+  final v = (mv as num?)?.toInt();
+  return v != null && v > 0 ? '${(v / 1000).toStringAsFixed(2)} V' : null;
+}
+
+/// What a BLE recorder runs on (its status' `charge`; none from an older firmware).
+String? chargeText(AppLocalizations l, Object? charge) => switch (charge) {
+      'battery' => l.onBattery,
+      'charging' => l.charging,
+      'full' => l.charged,
+      'usb_idle' => l.chargeAnomaly,
+      _ => null,
+    };
+
+/// Human-readable message explaining why the recorder is below the OTA battery floor.
+/// Prefers percentage when [battery] is below [min], otherwise voltage when `0 < mv < minMv`, otherwise unknown.
+String lowBatteryDfuText(AppLocalizations l, {int? battery, int? mv, int min = 20, int minMv = 3650}) {
+  if (battery != null && battery < min) return l.errLowBattery(battery, min);
+  if (mv != null && mv > 0 && mv < minMv) {
+    return l.errLowBatteryMv((mv / 1000).toStringAsFixed(2), (minMv / 1000).toStringAsFixed(2));
+  }
+  return l.errLowBatteryUnknown(min);
+}
+
+/// What it runs on, exact battery voltage when reported (`hw['mv']`), and for a bean, its charging case as last read.
 String? powerText(AppLocalizations l, Map hw) {
-  final s = [?chargeText(l, hw['charge']), if (hw['case_battery'] != null) l.caseBattery(hw['case_battery'])].join(' · ');
+  final s = [
+    ?chargeText(l, hwCharge(hw)),
+    ?voltageText(hw['mv']),
+    if (hw['case_battery'] != null) l.caseBattery(hw['case_battery']),
+  ].join(' · ');
   return s.isEmpty ? null : s;
 }
 
 /// A BLE recorder's card when it does not record to it: its status' store is an errno. An error with nothing mounted
 /// this boot (total_kb 0) is no card or one not seated (-19; a mount that timed out, -116: LR-P3-2420 without one,
-/// 10-07); -28 full; -16 lent as a USB disk; any other error a card that failed once mounted. A newer firmware says
+/// 10-07); -28 full; -16 busy (legacy firmware card lent); any other error a card that failed once mounted. A newer firmware says
 /// it too (hw card): 'blank', a card with no file system, can be formatted from here; 'foreign', a GPT card or a FAT/exFAT
 /// volume the board cannot mount, never is (a computer's job: it may still hold files). tile: under 存储卡.
 ({String tile, String sub})? cardState(AppLocalizations l, Map hw) {
@@ -26,7 +80,7 @@ String? powerText(AppLocalizations l, Map hw) {
   if (store == null || store == 0) return null;
   return switch (store) {
     -28 => (tile: l.cardFullTile, sub: l.cardFullSub),
-    -16 => (tile: l.cardUsbTile, sub: l.cardUsbSub),
+    -16 => (tile: l.cardBusyTile, sub: l.cardBusySub),
     _ when hw['card'] == 'blank' => (tile: l.cardBlankTile, sub: l.cardBlankSub),
     _ when hw['card'] == 'formatting' => (tile: l.cardFormattingTile, sub: l.formatCardWait),
     _ when hw['card'] == 'foreign' => (tile: l.cardForeignTile, sub: l.cardForeignSub),
@@ -40,10 +94,11 @@ String? powerText(AppLocalizations l, Map hw) {
 String advText(AppLocalizations l, Map d) {
   final state = d['state'] as int, mv = d['mv'] as int? ?? -1, card = d['card'] as int? ?? -1;
   if (state < 0 || mv < 0) return '';
-  final charge = ['battery', 'charging', 'full'].elementAtOrNull(state >> 3 & 3);
+  final rawCharge = ['battery', 'charging', 'full', 'usb_idle'].elementAtOrNull(state >> 3 & 3);
+  final charge = effectiveCharge(rawCharge, mv: mv > 0 ? mv : null);
   return [
     if (charge == 'battery' && mv > 0) l.advBattery((mv / 1000).toStringAsFixed(2)) else ?chargeText(l, charge),
-    switch (card) { 0 => l.advCardOk, 28 => l.advCardFull, 16 => l.cardUsbTile, 19 || 116 => l.cardNoneTile, _ => l.advCardError },
+    switch (card) { 0 => l.advCardOk, 28 => l.advCardFull, 16 => l.cardBusyTile, 19 || 116 => l.cardNoneTile, _ => l.advCardError },
   ].join(' · ');
 }
 
@@ -113,6 +168,24 @@ IconData batteryIcon(int? p) {
 Color batteryColor(ColorScheme cs, int? p) =>
     p == null ? cs.outline : p <= 20 ? cs.error : p <= 50 ? Colors.orange.shade700 : Colors.green.shade600;
 
+/// Battery icon for a hardware status map [hw]: alert on charging anomaly, bolt while charging, bars otherwise.
+IconData hwBatteryIcon(Map hw, {bool linked = true}) {
+  if (!linked) return batteryIcon(null);
+  final charge = hwCharge(hw);
+  if (charge == 'usb_idle') return Icons.battery_alert_rounded;
+  if (charge == 'charging') return Icons.battery_charging_full_rounded;
+  return batteryIcon((hw['battery'] as num?)?.toInt());
+}
+
+/// Battery colour for a hardware status map [hw]: red at <=20%, amber on charging anomaly above 20%, else [batteryColor].
+Color hwBatteryColor(ColorScheme cs, Map hw, {bool linked = true}) {
+  if (!linked) return cs.outline;
+  final b = (hw['battery'] as num?)?.toInt();
+  if (b != null && b <= 20) return cs.error;
+  if (hwCharge(hw) == 'usb_idle') return Colors.amber.shade700;
+  return batteryColor(cs, b);
+}
+
 /// How close a recorder is by its signal (dBm): 2 right here, 1 nearby, 0 farther away.
 int signalLevel(int rssi) => rssi > -60 ? 2 : rssi > -80 ? 1 : 0;
 
@@ -122,6 +195,11 @@ String durationText(AppLocalizations l, num s) {
   return m >= 60 ? l.hoursMinutes(m ~/ 60, m % 60) : l.minutes(m);
 }
 
+// Older builds truncate a sub-second unread tail to zero seconds.
+String beanDuration(AppLocalizations l, num seconds, {bool compact = false}) =>
+    seconds <= 0 ? l.seconds('<1') : seconds < 60 ? l.seconds(seconds)
+        : compact ? l.minutes((seconds / 60).round()) : durationText(l, seconds);
+
 /// What the top bar's chip shows and the status panel says, from the native status (`ble`: the BLE recorder is the
 /// source; `stopping`: the microphone is being stopped). The chip answers "is my day being recorded, and for how
 /// long still": an icon for what goes on, a number for how much of it (the recorder's battery, the catch-up's share
@@ -130,11 +208,18 @@ String durationText(AppLocalizations l, num s) {
 ({IconData icon, Color color, IconData? battery, String? number, Color numberColor, bool spin, String line}) chipSpec(
     BuildContext context, Map s, {required bool ble, bool stopping = false}) {
   final l = AppLocalizations.of(context), cs = Theme.of(context).colorScheme, amber = Colors.amber.shade700;
-  final hw = (s['hw'] as Map?) ?? {}, b = hw['battery'] as int?, pct = b == null ? null : '$b%';
+  final hw = (s['hw'] as Map?) ?? {}, b = (hw['battery'] as num?)?.toInt(), pct = b == null ? null : '$b%';
+  final charge = hwCharge(hw), chargeAnomaly = charge == 'usb_idle';
   final connected = s['connected'] == true, y = syncSpec(s);
   final link = s['link'] as Map?, pausedMin = pauseLeftMin(s);
-  IconData? glyph() => b == null ? null : hw['charge'] == 'charging' ? Icons.battery_charging_full_rounded : batteryIcon(b);
-  final low = b != null && b <= 20 ? cs.error : cs.onSurfaceVariant;  // as batteryColor
+  IconData? glyph() => chargeAnomaly
+      ? Icons.battery_alert_rounded
+      : b == null
+          ? null
+          : charge == 'charging'
+              ? Icons.battery_charging_full_rounded
+              : batteryIcon(b);
+  final low = b != null && b <= 20 ? cs.error : chargeAnomaly ? amber : cs.onSurfaceVariant;  // as batteryColor
   if (!ble) {
     return stopping
         ? (icon: Icons.mic_rounded, color: amber, battery: null, number: null, numberColor: low, spin: false,
@@ -173,7 +258,7 @@ String durationText(AppLocalizations l, num s) {
   if (y.owedS > 0 || y.phase == 'stuck') {  // a bean's recording not on the phone yet (beanOwed): being read, or held back
     final held = !y.reading;  // or only what the bean would not give (never 「Recording」 alone)
     return (icon: Icons.sync_rounded, color: held ? amber : cs.primary, battery: null,
-        number: l.minutes(((y.owedS > 0 ? y.owedS : y.stuckS) / 60).round()), numberColor: cs.onSurfaceVariant, spin: !held,
+        number: beanDuration(l, y.owedS > 0 ? y.owedS : y.stuckS, compact: true), numberColor: cs.onSurfaceVariant, spin: !held,
         line: beanOwed(l, y));
   }
   if (y.phase == 'synced') {  // a bean connected, not recording: its button stopped it, or the start did not take
@@ -205,10 +290,10 @@ SyncSpec syncSpec(Map s) {
 /// What of a bean's recording the phone lacks (syncSpec): how much, being read or why it waits, and how long it takes;
 /// or what the bean would not give.
 String beanOwed(AppLocalizations l, SyncSpec y) {
-  if (y.owedS <= 0) return [l.beanBehind(durationText(l, y.stuckS)), l.beanStuck].join(' · ');
+  if (y.owedS <= 0) return [l.beanBehind(beanDuration(l, y.stuckS)), l.beanStuck].join(' · ');
   final eta = y.etaS;
   return [
-    l.beanBehind(durationText(l, y.owedS)),
+    l.beanBehind(beanDuration(l, y.owedS)),
     switch (y.held) { 'live' => l.beanHeldLive, 'recording' => l.beanHeldRecording, _ => l.catchingUp },
     if (eta != null && eta > 0) l.beanEta(durationText(l, eta)),
   ].join(' · ');
@@ -225,10 +310,17 @@ class StatusChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = chipSpec(context, status, ble: ble, stopping: stopping), l = AppLocalizations.of(context);
+    final hw = (status['hw'] as Map?) ?? {};
+    final anomaly = status['connected'] == true && hwCharge(hw) == 'usb_idle';
+    final tip = [
+      c.line,
+      if (c.battery != null && c.number != null) '${l.battery} ${c.number}',
+      if (anomaly) l.chargeAnomaly,
+    ].join(' · ');
     Widget icon = Icon(c.icon, size: 20, color: c.color);
     if (c.spin && !MediaQuery.disableAnimationsOf(context)) icon = _Spin(child: icon);
     return ActionChip(
-      tooltip: c.battery == null ? c.line : '${c.line} · ${l.battery} ${c.number}',
+      tooltip: tip,
       label: Row(mainAxisSize: MainAxisSize.min, children: [
         Badge(isLabelVisible: warn, smallSize: 8, backgroundColor: Colors.amber.shade700, child: icon),
         if (c.battery != null) Padding(padding: const EdgeInsets.only(left: 6), child: Icon(c.battery, size: 18, color: c.numberColor)),
@@ -272,8 +364,8 @@ int pauseLeftMin(Map status) {
   return left > 0 ? (left / 60000).ceil() : 0;
 }
 
-/// What the native side says as a code and its values (a map with `code`: the link's state, the upload's note, the USB
-/// disk switch, the last catch-up, a firmware update's step, a method-channel error; Ble.kt and Ble.swift,
+/// What the native side says as a code and its values (a map with `code`: the link's state, the upload's note,
+/// the last catch-up, a firmware update's step, a method-channel error; Ble.kt and Ble.swift,
 /// RecorderService.kt and Recorder.swift, Dfu.kt and DfuRun.swift), in words in the app's language. Anything else is a
 /// system's or a library's own message, shown as it is.
 String nativeText(BuildContext context, Object? v) {
@@ -308,13 +400,6 @@ String nativeText(BuildContext context, Object? v) {
     'beanWifi' => l.linkBeanWifi,
     'linkError' => l.linkError(detail),
     'synced' => l.lastSynced(time('at'), v['kb']),
-    'usbSwitchingOn' => l.usbSwitchingOn,
-    'usbSwitchingOff' => l.usbSwitchingOff,
-    'usbNoComputer' => l.usbNoComputer,
-    'usbFailed' => l.usbFailed(v['err']),
-    'usbNotYetOn' => l.usbNotYetOn,
-    'usbStillOn' => l.usbStillOn,
-    'usbOn' => l.usbOn,
     'beanWifiRecording' => l.beanWifiRecording,
     'beanWifiLowBattery' => l.beanWifiLowBattery(v['battery']),
     'beanWifiNoHotspot' => l.beanWifiNoHotspot,
@@ -367,8 +452,20 @@ String nativeText(BuildContext context, Object? v) {
     'noModel' => l.errNoModel,
     'model' => l.errModel(v['want'], v['model']),
     'same' => l.errSame(v['version']),
+    'lowBattery' => lowBatteryDfuText(
+        l,
+        battery: (v['battery'] as num?)?.toInt(),
+        mv: (v['mv'] as num?)?.toInt(),
+        min: (v['min'] as num?)?.toInt() ?? 20,
+        minMv: (v['minMv'] as num?)?.toInt() ?? 3650,
+      ),
     'sha256' => l.errSha256,
     'zip' => l.errZip(detail),
+    'findUnsupported' => l.errFindUnsupported,
+    'findNotFound' => l.errFindNotFound,
+    'findConnectFailed' => l.errFindConnectFailed,
+    'findTimeout' => l.errFindTimeout,
+    'findWriteFailed' => l.errFindWriteFailed,
     final code => detail.isNotEmpty ? detail : '$code',  // iOS's start: the system's message
   };
 }
@@ -376,3 +473,232 @@ String nativeText(BuildContext context, Object? v) {
 /// A native call's error in words: its code and values (details), or the system's message.
 String platformText(BuildContext context, PlatformException e) =>
     nativeText(context, {...?(e.details as Map?), 'code': e.code, 'detail': e.message});
+
+/// Human-readable snackbar text for `Recorder.beanWifi()`'s return code.
+String beanWifiAskedText(AppLocalizations l, String? result) => switch (result) {
+      'recording' => l.beanWifiRecording,
+      'vpn' => l.beanWifiAskedVpn,
+      'permission' => l.beanWifiPermission,
+      _ => l.beanWifiAsked,
+    };
+
+/// Requests a manual slow-BLE teardown + 15–25 s delayed reconnect on iOS; returns null on platforms without it.
+/// Updates local cooldown only when native accepts (`ok`) or confirms an active cooldown/in-flight attempt
+/// (`cooldown`/`inFlight`), never locking the button when native refuses (`notConnected`/`wifi`/`dfu`) or throws.
+Future<String?> requestBeanSlowReconnect() async {
+  BeanSlowReconnectCooldown.setPending(true);
+  try {
+    final result = await const MethodChannel('live_record/recorder').invokeMethod<String>('beanSlowReconnect');
+    BeanSlowReconnectCooldown.recordNativeResult(result);
+    return result;
+  } on MissingPluginException {
+    return null;
+  } finally {
+    BeanSlowReconnectCooldown.setPending(false);
+  }
+}
+
+/// Human-readable snackbar text for `requestBeanSlowReconnect()`'s return code.
+String beanSlowReconnectText(AppLocalizations l, String? result) => switch (result) {
+      'cooldown' || 'inFlight' => l.beanBleSlowReconnectCooldownTip,
+      'wifi' || 'dfu' => l.beanBleSlowReconnectBusy,
+      'notConnected' => l.beanBleSlowReconnectNotConnected,
+      _ => l.beanBleSlowReconnectAsked,
+    };
+
+/// Tracks manual slow-BLE reconnect cooldown in memory (merged with native `bleSlow['reconnect_cooldown_until']`)
+/// to prevent rapid repeat clicks across pages before the next native status poll arrives.
+class BeanSlowReconnectCooldown {
+  static const cooldown = Duration(seconds: 90);
+  static final ValueNotifier<int> rev = ValueNotifier<int>(0);
+  static DateTime? _localUntil;
+  static bool _pending = false;
+
+  static bool get isPending => _pending;
+
+  static void setPending(bool value) {
+    if (_pending == value) return;
+    _pending = value;
+    rev.value++;
+  }
+
+  static void recordNativeResult(String? result, {DateTime? now}) {
+    if (result == 'ok' || result == 'cooldown' || result == 'inFlight') {
+      markTriggered(now: now);
+    }
+  }
+
+  static int remainingSeconds(Map status, {DateTime? now}) {
+    final t = now ?? DateTime.now();
+    final nowMs = t.millisecondsSinceEpoch;
+    final nativeMs = ((status['bleSlow'] as Map?)?['reconnect_cooldown_until'] as num?)?.toInt() ?? 0;
+    final localMs = _localUntil?.millisecondsSinceEpoch ?? 0;
+    final untilMs = nativeMs > localMs ? nativeMs : localMs;
+    final leftMs = untilMs - nowMs;
+    return leftMs > 0 ? (leftMs / 1000).ceil() : 0;
+  }
+
+  static void markTriggered({DateTime? now}) {
+    _localUntil = (now ?? DateTime.now()).add(cooldown);
+    rev.value++;
+  }
+
+  @visibleForTesting
+  static void reset() {
+    _localUntil = null;
+    _pending = false;
+    rev.value++;
+  }
+}
+
+/// Key identifying one sustained slow-BLE episode reported by native `status['bleSlow']`.
+/// Reconnects within the same episode keep the same key; a new episode gets a new key.
+String? bleSlowEpisodeKey(Map status) {
+  final slow = status['bleSlow'];
+  if (slow is! Map) return null;
+  final ep = slow['episode'], since = slow['since'];
+  if (ep == null && since == null) return null;
+  final tag = status['tag'] ?? (status['hw'] as Map?)?['name'] ?? '';
+  return '$tag:$since:$ep';
+}
+
+/// Whether to show the calm in-app slow-BLE hint for [status].
+/// Only for a connected D3200 bean while actively recording or catching up over BLE (never during
+/// Wi-Fi fast transfer, never when synced idle), and at most once per episode.
+bool shouldShowBleSlowBanner(Map status, Set<String> dismissed) {
+  final key = bleSlowEpisodeKey(status);
+  if (key == null || dismissed.contains(key)) return false;
+  if (status['running'] != true || status['connected'] != true) return false;
+  final hw = (status['hw'] as Map?) ?? const {};
+  final name = (status['tag'] ?? hw['name']) as String?;
+  if (name?.startsWith('D3200-') != true) return false;
+  final y = syncSpec(status);
+  if (y.phase == 'wifi') return false;
+  final recording = hw['recording'] == true;
+  if (!recording && y.owedS <= 0 && y.totalKb <= 0) return false;
+  return true;
+}
+
+/// Tracks dismissed slow-BLE episode keys in memory and SharedPreferences so one slow episode
+/// shows its in-app hint at most once across pages, reconnects, and app restarts.
+class BeanSlowDismissed {
+  static const _prefKey = 'beanBleSlowDismissed';
+  static const _maxKept = 20;
+  static final Set<String> _keys = <String>{};
+  static final ValueNotifier<int> rev = ValueNotifier<int>(0);
+  static bool _loaded = false;
+
+  static Set<String> get keys => _keys;
+
+  static Future<void> load() async {
+    if (_loaded) return;
+    _loaded = true;
+    final p = await SharedPreferences.getInstance();
+    final saved = p.getStringList(_prefKey);
+    if (saved != null && saved.isNotEmpty) {
+      _keys.addAll(saved);
+      rev.value++;
+    }
+  }
+
+  static Future<void> dismiss(String key) async {
+    if (!_keys.add(key)) return;
+    rev.value++;
+    final p = await SharedPreferences.getInstance();
+    final list = _keys.toList();
+    if (list.length > _maxKept) list.removeRange(0, list.length - _maxKept);
+    await p.setStringList(_prefKey, list);
+  }
+
+  @visibleForTesting
+  static void reset() {
+    _keys.clear();
+    _loaded = false;
+    rev.value++;
+  }
+}
+
+/// Calm in-app banner explaining sustained 0.67x BLE throttling, shown at most once per episode.
+/// When the bean has stopped recording and has backlog, offers a one-tap Wi-Fi fast transfer CTA;
+/// optionally offers a cooldown-gated manual BLE reconnect button using the 15–25 s teardown path.
+class BeanSlowBanner extends StatelessWidget {
+  final Map status;
+  final EdgeInsetsGeometry margin;
+  final VoidCallback? onWifi;
+  final VoidCallback? onReconnect;
+  const BeanSlowBanner({super.key, required this.status, this.margin = const EdgeInsets.fromLTRB(12, 8, 12, 4), this.onWifi, this.onReconnect});
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: Listenable.merge([BeanSlowDismissed.rev, BeanSlowReconnectCooldown.rev]),
+      builder: (context, _) {
+        if (!shouldShowBleSlowBanner(status, BeanSlowDismissed.keys)) return const SizedBox.shrink();
+        final key = bleSlowEpisodeKey(status)!;
+        final t = Theme.of(context), cs = t.colorScheme, l = AppLocalizations.of(context);
+        final recording = (status['hw'] as Map?)?['recording'] == true;
+        final body = recording ? '${l.beanBleSlowBody} ${l.beanBleSlowRecordingTip}' : l.beanBleSlowBody;
+        final cooldownS = BeanSlowReconnectCooldown.remainingSeconds(status);
+        final reconnectDisabled = BeanSlowReconnectCooldown.isPending || cooldownS > 0;
+        return Padding(
+          padding: margin,
+          child: Material(
+            color: cs.secondaryContainer.withValues(alpha: 0.55),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: cs.outlineVariant),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 8, 8),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                Row(children: [
+                  Icon(Icons.bluetooth_rounded, size: 18, color: Colors.amber.shade800),
+                  const SizedBox(width: 6),
+                  Expanded(child: Text(l.beanBleSlowTitle, style: t.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600))),
+                  IconButton(
+                    icon: const Icon(Icons.close_rounded, size: 18),
+                    tooltip: l.beanBleSlowDismiss,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                    onPressed: () => BeanSlowDismissed.dismiss(key),
+                  ),
+                ]),
+                const SizedBox(height: 4),
+                Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: Text(body, style: t.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+                ),
+                const SizedBox(height: 6),
+                Wrap(spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                  if (!recording && onWifi != null)
+                    FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                      icon: const Icon(Icons.wifi_rounded, size: 16),
+                      label: Text(l.beanBleSlowWifiCta),
+                      onPressed: () {
+                        BeanSlowDismissed.dismiss(key);
+                        onWifi!();
+                      },
+                    ),
+                  if (onReconnect != null)
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                      icon: const Icon(Icons.refresh_rounded, size: 16),
+                      label: Text(cooldownS > 0 ? l.beanBleSlowReconnectCooldown(cooldownS) : l.beanBleSlowReconnectCta),
+                      onPressed: reconnectDisabled ? null : onReconnect,
+                    ),
+                  TextButton(
+                    style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                    onPressed: () => BeanSlowDismissed.dismiss(key),
+                    child: Text(l.beanBleSlowDismiss),
+                  ),
+                ]),
+              ]),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}

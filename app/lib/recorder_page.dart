@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'add_recorder_page.dart';
+import 'find_recorders_page.dart';
 import 'firmware.dart';
 import 'l10n/app_localizations.dart';
 import 'page_widgets.dart';
@@ -14,7 +15,7 @@ import 'recorder_status.dart';
 import 'settings.dart';
 
 /// The BLE recorder: which one is bound and, as last read over the link, its battery, card, offline sync and firmware;
-/// the card as a USB disk on a computer, the firmware page (firmware.dart: versions, notes, the update), unbinding.
+/// the firmware page (firmware.dart: versions, notes, the update), unbinding.
 class RecorderPage extends StatefulWidget {
   final Future<void> Function(String source) onSource;  // bound: 'ble'; unbound: back to 'mic'
   const RecorderPage({super.key, required this.onSource});
@@ -68,6 +69,9 @@ mixin FastProgress<T extends StatefulWidget> on State<T> {
 
 class _RecorderPageState extends State<RecorderPage> with FastProgress {
   Map r = {}, st = {};
+  Map<String, String> aliases = {};
+  DateTime? ringingUntil;
+  bool finding = false;
   Timer? timer;
   bool unbinding = false;
   @override
@@ -80,7 +84,9 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
   @override
   void initState() {
     super.initState();
+    BeanSlowDismissed.load();
     _load();
+    _loadAliases();
     // every 2 s; while listening every second, for its line a second
     timer = Timer.periodic(const Duration(seconds: 1), (t) => st['listen'] != null || t.tick.isEven ? _load() : null);
   }
@@ -91,12 +97,56 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     super.dispose();
   }
 
+  Future<void> _loadAliases() async {
+    final al = await RecorderAliases.load();
+    if (mounted) setState(() => aliases = al);
+  }
+
   Future<void> _load() async {
     final a = await Recorder.recorder(), b = await Recorder.status();
     if (!mounted) return;
+    final now = DateTime.now();
+    if (ringingUntil != null && !ringingUntil!.isAfter(now)) ringingUntil = null;
     setState(() { r = a; st = b; });
     fastFor(b);
   }
+
+  Future<void> _toggleFind(String name) async {
+    final now = DateTime.now();
+    final isRinging = ringingUntil != null && ringingUntil!.isAfter(now);
+    final sec = isRinging ? 0 : 15;
+    setState(() => finding = true);
+    try {
+      await Recorder.find(name: name, seconds: sec);
+      if (!mounted) return;
+      setState(() => ringingUntil = sec == 0 ? null : DateTime.now().add(Duration(seconds: sec)));
+    } on PlatformException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(SnackBar(content: Text(platformText(context, e)), behavior: SnackBarBehavior.floating));
+      }
+    } finally {
+      if (mounted) setState(() => finding = false);
+    }
+  }
+
+  Future<void> _editAlias(String name) async {
+    final res = await showAliasDialog(context, name: name, current: aliases[name]);
+    if (res == null || !mounted) return;
+    final updated = await RecorderAliases.set(name, res);
+    if (!mounted) return;
+    setState(() => aliases = updated);
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text(AppLocalizations.of(context).aliasSaved), behavior: SnackBarBehavior.floating));
+  }
+
+  void _openFindPage() => Navigator.push(
+      context,
+      MaterialPageRoute(
+          builder: (_) => Scaffold(appBar: AppBar(title: Text(AppLocalizations.of(context).findRecorders)), body: const FindRecordersPage())))
+      .then((_) { _load(); _loadAliases(); });
 
   Future<void> _call(Future<void> Function() f) async {
     try {
@@ -176,6 +226,25 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     _load();
   }
 
+  void _askBeanWifi() {
+    final l = AppLocalizations.of(context), m = ScaffoldMessenger.of(context);
+    _call(() async {
+      final r = await Recorder.beanWifi();
+      m.clearSnackBars();  // taps in a row: one note, not a queue of the same
+      m.showSnackBar(SnackBar(content: Text(beanWifiAskedText(l, r)), behavior: SnackBarBehavior.floating));
+    });
+  }
+
+  void _askBeanReconnect() {
+    final l = AppLocalizations.of(context), m = ScaffoldMessenger.of(context);
+    _call(() async {
+      final r = await requestBeanSlowReconnect();
+      if (r == null) return;
+      m.clearSnackBars();
+      m.showSnackBar(SnackBar(content: Text(beanSlowReconnectText(l, r)), behavior: SnackBarBehavior.floating));
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context), cs = t.colorScheme, l = AppLocalizations.of(context);
@@ -188,10 +257,9 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     final battery = hw['battery'] as int?;
     final y = syncSpec(st), syncLive = (st['syncLive'] as num?) ?? 0;
     final syncing = recording && y.reading && y.phase != 'wifi';  // as the top bar's chip
-    final lent = store == -16;
     final dfuState = st['dfu'] ?? r['dfu'], dfu = dfuState == null ? null : nativeText(context, dfuState);
     final listen = st['listen'] as List?;  // listening on this phone: its lines
-    final bean = name?.startsWith('D3200-') == true;  // a Feishu recorder bean: no pause, listening, USB disk or firmware of ours
+    final bean = name?.startsWith('D3200-') == true;  // a Feishu recorder bean: no pause, listening or firmware of ours
     final wifiStep = st['wifiStep'] as Map?, wifi = bean && y.phase == 'wifi' ? wifiStepSpec(l, wifiStep, y.doneKb, y.totalKb) : null;
     final wifiNote = st['wifiNote'] == null ? null : nativeText(context, st['wifiNote']);
     // how it ended: what the hotspots got first (the last of them may have got nothing, its note), else why it failed
@@ -232,16 +300,24 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
           child: Text(l.recorderUnboundHelp, style: small),
         ),
         add,
+        const SizedBox(height: 10),
+        OutlinedButton.icon(
+            onPressed: _openFindPage, icon: const Icon(Icons.radar_rounded), label: Text(l.findRecorders),
+            style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48))),
       ]);
     }
     final pausedMin = pauseLeftMin(st);
+    final alias = aliases[name];
+    final now = DateTime.now();
+    final findRem = ringingUntil != null && ringingUntil!.isAfter(now) ? ringingUntil!.difference(now).inSeconds + 1 : 0;
 
     return RefreshIndicator(
       onRefresh: _load,
       child: ListView(padding: const EdgeInsets.fromLTRB(16, 4, 16, 32), children: [
         // the device
-        heroCard(context, icon: Icons.mic_external_on_rounded, title: name, chips: [
+        heroCard(context, icon: Icons.mic_external_on_rounded, title: RecorderAliases.display(aliases, name), chips: [
           r['kicked'] == true ? stateChip(l.kickedChip, cs.error, Icons.link_off_rounded) : stateChip(chip, chipColor, chipIcon),
+          if (alias != null) Chip(label: Text(name), visualDensity: VisualDensity.compact),
           if (model != null) Chip(label: Text(model), visualDensity: VisualDensity.compact),
         ]),
         if (r['kicked'] == true) ...[
@@ -278,8 +354,8 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
         const SizedBox(height: 12),
         IntrinsicHeight(
           child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            stat(icon: linked && hw['charge'] == 'charging' ? Icons.battery_charging_full_rounded : batteryIcon(linked ? battery : null),
-                color: batteryColor(cs, battery), label: l.battery, value: linked && battery != null ? '$battery%' : '—', sub: linked ? powerText(l, hw) : null,
+            stat(icon: hwBatteryIcon(hw, linked: linked),
+                color: hwBatteryColor(cs, hw, linked: linked), label: l.battery, value: linked && battery != null ? '$battery%' : '—', sub: linked ? powerText(l, hw) : null,
                 fraction: linked && battery != null ? battery / 100 : 0),
             const SizedBox(width: 12),
             stat(icon: Icons.sd_card_rounded, color: cardColor, label: l.card, value: cardValue, sub: cardSub,
@@ -296,6 +372,13 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
           ),
         // offline sync
         section(l.offlineSync, Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          if (bean)
+            BeanSlowBanner(
+              status: st,
+              margin: const EdgeInsets.only(bottom: 10),
+              onWifi: live && wifi == null ? _askBeanWifi : null,
+              onReconnect: live && wifi == null && st['dfuBusy'] != true ? _askBeanReconnect : null,
+            ),
           if (wifi != null) ...[  // a Wi-Fi fast transfer from the tap to Bluetooth back: each step, the bytes real ones only
             Row(children: [
               Icon(Icons.wifi_rounded, color: cs.tertiary),
@@ -340,26 +423,40 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
               Expanded(child: Text(st['lastSync'] == null ? l.syncIdleHelp : nativeText(context, st['lastSync']))),
             ]),
         ])),
-        // USB disk
-        if (!bean) section(l.usbDiskMode, Column(children: [
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            secondary: Icon(Icons.usb_rounded, color: lent ? cs.primary : cs.onSurfaceVariant),
-            title: Text(l.cardAsUsbDisk),
-            subtitle: Text(st['usbNote'] == null ? l.usbDiskHelp : nativeText(context, st['usbNote'])),
-            value: lent,
-            onChanged: linked ? (v) => _call(() => Recorder.usbDisk(v)) : null,
-          ),
-          if (lent)
-            Row(children: [
-              Icon(Icons.warning_amber_rounded, size: 18, color: Colors.orange.shade700),
-              const SizedBox(width: 6),
-              Expanded(child: Text(l.ejectFirst)),
-            ]),
-        ])),
         // firmware and binding
         section(l.deviceManagement, Column(children: [
           if (!bean) ...[
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(findRem > 0 ? Icons.notifications_active_rounded : Icons.notifications_none_rounded,
+                  color: findRem > 0 ? cs.error : cs.primary),
+              title: Text(findRem > 0 ? l.findRinging(findRem) : l.findRecorderAction),
+              subtitle: Text(l.findRecorderSub),
+              trailing: finding
+                  ? const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2))
+                  : findRem > 0
+                      ? OutlinedButton(onPressed: live ? () => _toggleFind(name) : null, child: Text(l.findStop))
+                      : FilledButton.tonal(onPressed: live ? () => _toggleFind(name) : null, child: Text(l.findRing)),
+            ),
+            const Divider(height: 20),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.edit_outlined),
+              title: Text(l.aliasEdit),
+              subtitle: Text(alias ?? name),
+              trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
+              onTap: () => _editAlias(name),
+            ),
+            const Divider(height: 20),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.radar_rounded),
+              title: Text(l.findRecorders),
+              subtitle: Text(l.findRecordersSub),
+              trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
+              onTap: _openFindPage,
+            ),
+            const Divider(height: 20),
             FirmwareTile(name: name, model: model, fw: fw, dfu: dfu, dfuBusy: st['dfuBusy'] == true),
             const Divider(height: 20),
           ],
@@ -370,22 +467,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
               leading: const Icon(Icons.wifi_rounded),
               title: Text(l.beanWifi),
               subtitle: Text((wifiStep?['step'] == 'done' ? wifiEnd : wifiNote) ?? l.beanWifiSub),
-              onTap: live && wifi == null
-                  ? () {
-                      final m = ScaffoldMessenger.of(context);
-                      _call(() async {
-                        final r = await Recorder.beanWifi();
-                        final text = switch (r) {
-                          'recording' => l.beanWifiRecording,
-                          'vpn' => l.beanWifiAskedVpn,
-                          'permission' => l.beanWifiPermission,
-                          _ => l.beanWifiAsked,
-                        };
-                        m.clearSnackBars();  // taps in a row: one note, not a queue of the same
-                        m.showSnackBar(SnackBar(content: Text(text), behavior: SnackBarBehavior.floating));
-                      });
-                    }
-                  : null,
+              onTap: live && wifi == null ? _askBeanWifi : null,
             ),
             const Divider(height: 20),
           ],

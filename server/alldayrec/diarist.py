@@ -13,6 +13,8 @@ import os
 
 import numpy as np
 
+from alldayrec.cluster import agglomerative_clustering, linear_sum_assignment
+
 TH = float(os.environ.get("DIAR_TH", "0.5"))  # cosine distance; lower splits one person into several ids (mergeable later), higher merges people (not undoable): 0.6 merged two colleagues in the 05-26 meeting
 OWNER_MIN = 0.7   # ReDimNet2 cluster vs owner bank: my clusters 0.79-0.99, others <= 0.63 (incl. unseen channels)
 MIN_DUR = 1.0     # shorter sentences are not clustered: they join the nearest labelled centroid (11-09 replay: 0.5
@@ -89,8 +91,6 @@ class Diarist:
 
     def add(self, e: np.ndarray, dur: float) -> tuple[str, float]:
         """Label one sentence (its unit voiceprint and seconds); returns (label, owner score of its cluster)."""
-        from scipy.optimize import linear_sum_assignment
-        from sklearn.cluster import AgglomerativeClustering
         self.E.append(e); self.dur.append(dur); self.ids.append(None)
         i = len(self.E) - 1
         lo = max(0, i + 1 - KEEP)
@@ -98,8 +98,8 @@ class Diarist:
         E = np.array(self.E)
         if i not in big:
             return self._nearest(i, big)
-        lab = AgglomerativeClustering(n_clusters=None, distance_threshold=self.th, metric="cosine",
-                                      linkage="average").fit_predict(E[big]) if len(big) > 1 else np.zeros(1, int)
+        lab = agglomerative_clustering(E[big], n_clusters=None, distance_threshold=self.th, metric="cosine",
+                                       linkage="average") if len(big) > 1 else np.zeros(1, int)
         mean = {c: _unit(E[big][lab == c].mean(0)) for c in set(lab)}
         owner = {c: max((float(m @ o) for o in self.bank), default=0.0) for c, m in mean.items()}  # no bank: never 我
         near = {c: _closest(m, self.people) for c, m in mean.items()}
@@ -141,18 +141,55 @@ class Diarist:
         return self.ids[i], round(best[1], 3)
 
 
+def distinct_tracks(labels, durations, tracks, nid=0):
+    """Keep local track IDs one-to-one with labels inside each piece, including during
+    conversation-wide relabelling. Cluster votes from long speech can name a track.
+    A track without long votes may keep its short segments' voiceprint match, but only
+    after every long track has claimed its label.
+    """
+    pieces = {}
+    for i, key in enumerate(tracks):
+        if key is not None:
+            piece, track = key
+            pieces.setdefault(piece, {}).setdefault(track, []).append(i)
+    used = set(labels)
+    for members in pieces.values():
+        long_votes, short_votes = {}, {}
+        for track, indices in members.items():
+            known = [i for i in indices if labels[i] not in (None, "S?")]
+            anchors = [i for i in known if durations[i] >= MIN_DUR]
+            votes = long_votes if anchors else short_votes
+            for i in anchors or known:
+                pair = track, labels[i]
+                votes[pair] = votes.get(pair, 0.) + durations[i]
+        chosen = {}
+        for votes in (long_votes, short_votes):
+            for track, name in sorted(votes, key=votes.get, reverse=True):
+                if track not in chosen and name not in chosen.values():
+                    chosen[track] = name
+        for track, indices in members.items():
+            if track not in chosen:
+                nid += 1
+                while f"S{nid}" in used:
+                    nid += 1
+                chosen[track] = f"S{nid}"
+            for i in indices:
+                labels[i] = chosen[track]
+    return nid
+
+
 GUARD = float(os.environ.get("DIAR_GUARD", "0.6"))  # an engine group whose long sentence is this far from the group's mean voiceprint is split
 
 
 def relabel(E: list, dur: list[float], bank: dict[str, np.ndarray], groups: list | None = None,
-            people: dict[str, np.ndarray] | None = None, th: float = TH, guard: float | None = GUARD) -> list[str]:
+            people: dict[str, np.ndarray] | None = None, th: float = TH, guard: float | None = GUARD,
+            tracks: list | None = None) -> list[str]:
     """Labels for a whole conversation at once, after it closed: the online labels of a sentence were fixed with only
     the sentences before it. E: unit voiceprints (None: too short to embed); dur: seconds; groups: per sentence a key
     the engine gives (its speaker id within one piece): sentences sharing one are clustered as one unit, their mean
     voiceprint, so a turn's short sentences follow its long ones. Same rules as add(): 我 when a cluster of MIN_ME
     sentences is OWNER_MIN close to the bank, a name PEOPLE_MIN close to a named voice (the closer wins), else S<n> in order of first
     appearance; a sentence in no cluster joins the nearest labelled centroid at JOIN, else S?."""
-    from sklearn.cluster import AgglomerativeClustering
     bank_v = [_unit(v) for v in bank.values()]
     people = {k: _rows(v) for k, v in (people or {}).items()}
     keys = groups if groups is not None else list(range(len(E)))
@@ -173,8 +210,8 @@ def relabel(E: list, dur: list[float], bank: dict[str, np.ndarray], groups: list
     out: list[str | None] = [None] * len(E)
     if ks:
         V = np.array([_unit(np.mean([E[i] for i in long(units[k])], 0)) for k in ks])
-        lab = AgglomerativeClustering(n_clusters=None, distance_threshold=th, metric="cosine",
-                                      linkage="average").fit_predict(V) if len(ks) > 1 else np.zeros(1, int)
+        lab = agglomerative_clustering(V, n_clusters=None, distance_threshold=th, metric="cosine",
+                                       linkage="average") if len(ks) > 1 else np.zeros(1, int)
         names, n_s = {}, 0
         for c in sorted(set(lab), key=lambda c: min(min(units[k]) for k, l in zip(ks, lab) if l == c)):
             members = [i for k, l in zip(ks, lab) if l == c for i in units[k]]
@@ -197,7 +234,11 @@ def relabel(E: list, dur: list[float], bank: dict[str, np.ndarray], groups: list
     cents = {k: _unit(np.mean(v, 0)) for k, v in cents.items()}
     for i, k in enumerate(keys):
         if out[i] is None:
-            mates = [out[j] for j, kk in enumerate(keys) if kk == k and out[j]] if groups is not None else []
+            # Without a long anchor, each tracked reply must cast its own vote.
+            # A preceding short reply may have no embedding or a weaker match.
+            tracked = bool(tracks) and tracks[i] is not None
+            mates = [out[j] for j, kk in enumerate(keys) if kk == k and out[j]
+                     and (not tracked or dur[j] >= MIN_DUR)] if groups is not None else []
             if mates:
                 out[i] = max(set(mates), key=mates.count)  # its turn mates' label
             elif E[i] is not None and cents:
@@ -205,6 +246,8 @@ def relabel(E: list, dur: list[float], bank: dict[str, np.ndarray], groups: list
                 out[i] = best if score >= JOIN else "S?"
             else:
                 out[i] = "S?"
+    if tracks:
+        distinct_tracks(out, dur, tracks)
     return out
 
 

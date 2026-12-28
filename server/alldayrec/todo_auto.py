@@ -57,13 +57,13 @@ def listing(n0: int, todos: list[tuple[dict, str, dict]]) -> str:
 def candidates(c: dict) -> tuple[list, list]:
     """(the open todos of the WINDOW_DAYS before c, one per group, the newest MAX_TODOS; c's own todos): (conv, id, todo) each."""
     lo = (dt.datetime.fromisoformat(c["start"]) - dt.timedelta(days=WINDOW_DAYS)).isoformat()
-    shut, same, seen, out = db.shut_todos(), db.same_todos(), set(), []
+    shut, folded, same, seen, out = db.shut_todos(), db.folded_todos(), db.same_todos(), set(), []
     for x in db.todos_since(lo, c["start"]):
-        if x[1] not in shut and (h := same.get(x[1], x[1])) not in seen and x[2].get("text"):
+        if x[1] not in shut and x[1] not in folded and (h := same.get(x[1], x[1])) not in seen and x[2].get("text"):
             seen.add(h)
             out.append(x)
-    ts = (db.summary(c["id"]) or {}).get("todos") or []
-    return out[:MAX_TODOS], [(c, i, t) for i, t in zip(db.todo_ids(c["id"], ts), ts)]
+    own = [(c, i, t) for i, t in db.visible_todos(c["id"], folded=folded)]
+    return out[:MAX_TODOS], own
 
 
 def said_of(t: dict) -> set[str]:
@@ -133,7 +133,7 @@ def age_out(day: str) -> list[dict]:
     """Every open todo of the WINDOW_DAYS before day (YYYY-MM-DD) past due more than STALE_DAYS with no mention since its
     due (the last: its own, another of its group, a seen or hint row) put as stale, the last mention as its evidence; the
     rows kept. Older todos are left as they are (the due list's 更早)."""
-    shut, same, last = db.shut_todos(), db.same_todos(), {}
+    shut, folded, same, last = db.shut_todos(), db.folded_todos(), db.same_todos(), {}
     todos = db.todos_since((dt.date.fromisoformat(day) - dt.timedelta(days=WINDOW_DAYS)).isoformat(), day + "T99")
     for c, i, t in todos:
         h, at = same.get(i, i), t.get("at") or c["start"]
@@ -145,7 +145,7 @@ def age_out(day: str) -> list[dict]:
             last[h] = (r["at_said"], r["src"], r["sentence"], r["quote"], r["speaker"])
     due_of = {}  # a group's due: its newest said todo's that has one (a due put off is the new one)
     for c, i, t in todos:
-        if i not in shut and (due := summary.day(t.get("due_date"))) and (said := t.get("at") or c["start"]) > due_of.get(same.get(i, i), ("",))[0]:
+        if i not in shut and i not in folded and (due := summary.day(t.get("due_date"))) and (said := t.get("at") or c["start"]) > due_of.get(same.get(i, i), ("",))[0]:
             due_of[same.get(i, i)] = (said, i, due)
     out, now, en = [], dt.datetime.now().isoformat(timespec="seconds"), summary.lang_line() == summary.EN
     for h, (_, i, due) in due_of.items():

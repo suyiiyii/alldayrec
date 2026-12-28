@@ -8,6 +8,10 @@ only. Turn the interface on first on the phone: 我的 › 关于, long press.
   appdebug.py --ios --token abcd2345 events --kinds bean_ --until bean_wifi_done --timeout 300
   appdebug.py --android --token abcd2345 run scenario.json
 
+`state` has a timeline (SU-722; its fields: debug_server.dart): the bean's hotspot opens and closes and the gap
+between, its BLE sessions, the round before's end, the phone's heat; info_raw: the bean's latest 01/01 (hex), to see
+whether its unnamed bytes count up (an uptime?).
+
 A scenario is a JSON list of steps, run in order, each one's outcome a line:
   {"call": "POST /bean/read", "body": {...}}             a call; "expect": 200 stops the run on another status
   {"wait": "bean_wifi_done", "timeout": 300}             the device log's events until one of that kind (a prefix
@@ -19,6 +23,52 @@ starting it again on the next connect (auto_start false) until the interface clo
 POST /bean/record {"on": true} to have it record again.
 A fast transfer (POST /bean/wifi {"on": true}) that stalls opens a new hotspot again and again (up to `reopens`, 8):
 to stop that loop, POST /flags {"reopens": 0} first. A debug read (/bean/read) opens none again.
+POST /flags {"max_kbps": 300} paces Wi-Fi reads to about 300 KB/s (0: as fast as they come); {"reasks": 2} has a
+debug read that stalls over Wi-Fi ask again on the same socket, from the next unit, up to twice before it ends.
+{"reconnect_s": 3} (0-60, 3 by default, 0: off) has any Wi-Fi read, a fast transfer too, with no new unit for 3 s
+(units sent again do not count; 8 s at least while it waits for an ask's first unit; none once read to the end)
+close its socket and open a new one on the same hotspot, from the next unit, up to "reconnects" (0-20, 3) times a
+hotspot; it must be below stall_s, which comes first otherwise.
+Each new socket logs bean_wifi_reconnect, its first new unit bean_wifi_resumed. A new socket takes up to about 5 s on
+iOS, about 15 s on Android (TCP, TLS and the WebSocket handshake 5 s each). With "read_gap_ms" 3000 or more, a very
+low "max_kbps" (about 1), or "stall_s" 8 or less, set {"reconnect_s": 0} first: a read going as it should would get
+new sockets too. {"ecn": false} / {"ack_stretch": false}: iOS only (400 on Android), the bean's TCP without ECN or
+without stretched ACKs, from its next socket. {"frame_log": true} keeps the latest 5000 WebSocket frames:
+`call GET /bean/frames > frames.json` takes them, {frames, dropped}. On iOS pings and pongs show only with
+{"pong": "manual"} set before the socket opens (the app answers them itself then; Network.framework takes them
+otherwise and the app never sees them).
+The frames (and "dropped") are emptied when frame_log turns on and when each /bean/read begins: take them before the
+next read. {"keep_files": true}: the app deletes nothing off the bean by itself, not even the files the server has
+whole, so one file can be read again and again; each file it leaves is logged once (bean_delete). POST /bean/delete
+still deletes. Off again (or the interface closed), the next check deletes as before.
+{"wire_log": true} (iOS and Android, one format): `call GET /bean/wire > wire.json` takes {platform, events,
+dropped}, the latest 20000 events: each WebSocket frame (t frame: dir, op, fin, masked, len, head = its first 32
+bytes as hex), the TLS each socket asked for and agreed on (t tls: min, max, ciphers, alpn, version, cipher as an IANA
+code such as c030, alpn_got), the TCP every 100 ms (t tcp: win_ms; rx_app, the bytes the app read, on both; rx_stack,
+what Network.framework handed up (iOS); rx_tcp, rx_dup, rx_ooo, retx, srtt_ms, rcv_avail (iOS); rcvbuf (Android);
+udp_ok, udp_fail: the keep-alive's sends so far). null: what that platform does not give (iOS: a message, not its
+frames, so no fin or mask, unless ws_impl nw; no SO_RCVBUF. Android: no RTT, retransmits or window). Full, the oldest 2000 go at once.
+Emptied when wire_log turns on and when each /bean/read begins: take it before the next read. Turn it on before the
+socket opens (the TCP's sampling starts with the socket).
+{"read_gap_ms": 50} (both): the next socket read at least 50 ms after the one before, after data messages only (with
+max_kbps: the longer).
+iOS only (400 on Android), each from the next socket: {"nodelay": true}; {"tls_min"/"tls_max": "1.2"} (default,
+1.2, 1.3); {"tls_ciphers": ["c030", ...]} (IANA codes offered in that order; [] iOS's own); {"alpn": "http/1.1"}
+(default: none added); {"udp_keepalive_ms": 100} (UDP to the bean's port 32003 from the join, from an unconnected
+socket as Android sends every 100 ms; 0 none, as by default; its sends counted in the wire log and the stall's log);
+{"ping_ms": 1000} (a WebSocket ping from the phone; 0 none); {"pong": "manual"}. tls_min may not be above tls_max.
+{"tls_max": "1.2"} has the ClientHello carry no post-quantum group and no GREASE (inferred from BoringSSL; a capture
+says for sure); what is agreed does not change, both phones agree on 1.2 / c030 anyway. Setting the groups alone takes
+a private API: not done.
+{"ws_impl": "nw"} (iOS only): the WebSocket done by the app over Network.framework's TLS and TCP, as Android does it
+(the same handshake headers; pings answered by the app whatever pong says); each frame both ways in the wire log with
+its FIN and mask. Then only: {"read_chunk": 4096} (the most bytes a socket read takes, 1-1048576; 65536);
+{"mask": "00000000"} (each frame from the phone masked with that key, 8 hex digits; "random", as by default: a new key
+each frame); {"frame_max": 8} (a message from the phone split into frames of at most 8 bytes, 0-65536; 0: one frame,
+as Android). These three act at each read or send, as they are then; ws_impl from the next socket. Each message is
+paced (read_gap_ms, max_kbps) on its own, as without nw. The bean's close or a bad frame: a close frame back, the
+socket ended. The receive buffer (rcvbuf) is not a knob: NWConnection has no such option, nw or not.
+Each socket's knobs, and the TLS version and suite agreed, are in its bean_wifi_socket event.
 The token: --token or APPDEBUG_TOKEN. Who calls (the device log's caller): --caller, else "appdebug".
 """
 import argparse

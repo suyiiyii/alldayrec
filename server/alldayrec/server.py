@@ -20,7 +20,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-# numpy's and scipy's OpenBLAS start a thread per CPU when they load (31 on the test box): audio.health() on every upload
+# numpy's OpenBLAS starts a thread per CPU when it loads (31 on the test box): audio.health() on every upload
 # woke them to spin in sched_yield, 63 % of the server's CPU over 74.7 h; with 1 its 60 pieces took 0.15 s sys, not
 # ~150 s, and less wall time. Set before the first import that loads numpy (all below); .env still overrides it.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -41,6 +41,7 @@ from alldayrec import db
 from alldayrec import firmware
 from alldayrec import infer
 from alldayrec import local_asr
+from alldayrec import nemotron
 from alldayrec import monitor
 from alldayrec import music
 from alldayrec import perf
@@ -53,8 +54,10 @@ from alldayrec import routes_speakers
 from alldayrec import routes_upload
 from alldayrec import routes_voices
 from alldayrec import seal
+from alldayrec import search_index
 from alldayrec import sound_events
 from alldayrec import sounds
+from alldayrec import store
 from alldayrec import tenant
 from alldayrec import threads
 from alldayrec import transcript
@@ -110,6 +113,7 @@ async def run_tenant(t: tenant.Tenant):
                              *((("recap", recap_loop),) if RECAP_AT else ()), *((("store", seal.loop),) if seal.on() else ()),
                              *((("sound", sounds.loop),) if sounds.on() else ()), *((("quality", quality.loop),) if quality.ON else ())):
                 t.tg.start_soon(supervised, name, fn, name=f"{name}:{t.id}")
+            t.tg.start_soon(search_index.backfill_loop, name=f"fts:{t.id}")
 
 
 async def supervised(name: str, fn):
@@ -212,6 +216,8 @@ def main():
         missing.append("STEPFUN_API_KEY")
     if engines & {"qwen", "qwen-stream"} and not os.environ.get("DASHSCOPE_API_KEY"):
         missing.append("DASHSCOPE_API_KEY")
+    if "assemblyai" in engines and not os.environ.get("ASSEMBLYAI_API_KEY", "").strip():
+        missing.append("ASSEMBLYAI_API_KEY")
     if file := engines & {"stepfun", "stepfun-file"}:  # diarize(): your own upload bridge and file-mode ASR service
         missing += [f"{k} (for {', '.join(sorted(file))})" for k in
                     ("ASR_UPLOAD_BRIDGE_URL", "ASR_UPLOAD_BRIDGE_TOKEN", "ASR_SERVICE_URL", "ASR_SERVICE_BASIC_AUTH") if not os.environ.get(k)]
@@ -220,6 +226,8 @@ def main():
         raise SystemExit(f"not set: {', '.join(missing)} (see .env.example)")
     if "local" in engines and not importlib.util.find_spec("sherpa_onnx"):
         raise SystemExit(local_asr.NEEDS)
+    if seal.on():
+        store.check()
     if not shutil.which("ffmpeg"):  # every upload is decoded with it (audio.py)
         raise SystemExit("ffmpeg is not on PATH: brew install ffmpeg (macOS), sudo apt install ffmpeg (Debian, Ubuntu)")
     h = logging.StreamHandler()
@@ -236,11 +244,13 @@ def main():
     state["embed"] = c.embed
     state["music"] = c.music if music.ON else None
     state["turns"] = functools.partial(transcript.turns, segment=c.segment) if transcript.SPLIT_TURNS else None
+    state["diarize"] = nemotron.load(c.segment)
     if not tenant.FILE.exists():
         token = tenant.create()
         log.info("first start: %s made, one tenant; on this machine open http://127.0.0.1:%d/connect?token=%s",
                  tenant.FILE, args.port, token)
     core.TENANTS[:] = tenant.load()
+    core.log_diarization()
     for t in core.TENANTS:
         tenant.call(t, db.init)
     firmware.DIR = core.TENANTS[0].data / "firmware"  # every tenant's: the first one's

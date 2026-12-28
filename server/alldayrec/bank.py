@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from alldayrec import db, sounds, speakers, tenant
+from alldayrec import cluster, db, sounds, speakers, tenant
 from alldayrec.diarist import OWNER_MIN, _rows
 from alldayrec.tenant import T
 
@@ -64,7 +64,6 @@ def samples(rows: list[tuple[str | None, int | None, int, np.ndarray]]) -> np.nd
     """A name's voiceprints (k x dim, unit rows) from its ledger rows (conv, row, n, e): the rows of one conversation
     (the NULL row, the bank before the ledger: one of its own) their n-weighted mean; more than SAMPLES of them, the
     most alike merged (average-link cosine) until SAMPLES are left, each the weighted mean of what it holds."""
-    from sklearn.cluster import AgglomerativeClustering
     g: dict = {}
     for conv, row, n, e in rows:
         key = ("old",) if row is None else conv
@@ -73,7 +72,7 @@ def samples(rows: list[tuple[str | None, int | None, int, np.ndarray]]) -> np.nd
     W, V = np.array([w for w, _ in g.values()], np.float64), _rows([v for _, v in g.values()])
     if len(V) <= SAMPLES:
         return V
-    lab = AgglomerativeClustering(n_clusters=SAMPLES, metric="cosine", linkage="average").fit_predict(V)
+    lab = cluster.agglomerative_clustering(V, n_clusters=SAMPLES, metric="cosine", linkage="average")
     order = sorted(range(SAMPLES), key=lambda c: int(np.argmax(lab == c)))  # as the conversations came
     return _rows([(W[lab == c, None] * V[lab == c]).sum(0) for c in order])
 
@@ -199,7 +198,6 @@ def halves(members: list[dict], vec: dict[str, np.ndarray]) -> list[list[dict]] 
     """The two-half test of a card: its voices of each pool (speakers.pool) split in two (k-means, centred
     voiceprints, vec by conv|label); the pool whose halves are least alike decides. Two people: the card's voices
     in two, each with the nearer of that split's centroids, the bigger half first. None: one person, or too few voices."""
-    from sklearn.cluster import KMeans
     if len(members) < MIXED_MIN:
         return None
     key = lambda m: f"{m['conv']}|{m['label']}"
@@ -212,7 +210,7 @@ def halves(members: list[dict], vec: dict[str, np.ndarray]) -> list[list[dict]] 
         if len(xs) < CLASS_MIN:
             continue
         X = np.array(xs)
-        lab = KMeans(2, n_init=10, random_state=0).fit_predict(X)
+        lab = cluster.kmeans(X, 2, n_init=10, random_state=0)
         if min(lab.sum(), len(lab) - lab.sum()) < HALF_MIN:
             continue
         c = [unit(X[lab == k].mean(0)) for k in (0, 1)]

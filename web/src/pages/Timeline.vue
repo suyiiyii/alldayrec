@@ -12,10 +12,13 @@ import RecapCard from "../components/RecapCard.vue";
 import SelfVoice from "../components/SelfVoice.vue";
 import SoundBar from "../components/SoundBar.vue";
 import Skeleton from "../components/Skeleton.vue";
+import UpdatingBar from "../components/UpdatingBar.vue";
 import VoiceCheck from "../components/VoiceCheck.vue";
 import { t } from "../i18n";
 import { clipAnswer, reportMail, reportTo } from "../lib/app";
 import {
+  ApiError,
+  convPath,
   errorTitle,
   get,
   getWithHeaders,
@@ -32,6 +35,7 @@ import {
 import { hasNative, inApp, openNative, stage } from "../lib/app";
 import { calendar, dayLabel, loadCalendar, shiftDay, today } from "../lib/calendar";
 import { useHeaderFollow } from "../lib/headerFollow";
+import { clearTimelineSnapshot, readTimelineSnapshot, writeTimelineSnapshot } from "../lib/snapshot";
 import { useSocket, useWatch } from "../lib/socket";
 import { SOUND_EVENTS } from "../lib/sounds";
 import { toast } from "../lib/toast";
@@ -49,7 +53,8 @@ const route = useRoute(),
 const q = ref(String(route.query.q ?? "")),
   tag = ref(String(route.query.tag ?? "")),
   sound = ref(String(route.query.sound ?? "")),
-  day = ref(String(route.query.day ?? ""));
+  day = ref(String(route.query.day ?? "")),
+  sort = ref<"relevance" | "time">(route.query.sort === "time" ? "time" : "relevance");
 // the day of the topmost card on screen, shown by the picker
 const seen = ref(""),
   find = useTemplateRef<HTMLElement>("find"),
@@ -63,6 +68,8 @@ const tags = ref<[string, number][]>([]),
   gaps = ref<Record<string, PhoneSpan[]>>({});
 const ready = ref(false),
   loading = ref(false),
+  fromSnapshot = ref(false),
+  refreshing = ref(false),
   done = ref(false),
   failed = ref<{ msg: string; title: string } | null>(null); // the list did not load: said, with 重试
 const more = useTemplateRef<HTMLElement>("more"),
@@ -72,6 +79,27 @@ let seq = 0;
 
 // today unfiltered: the pinned cards; no words or tag: the recaps
 const top = computed(() => !q.value && !tag.value && !sound.value && !day.value);
+// Hydrate the default unfiltered timeline synchronously from the account-scoped local snapshot so
+// cached cards paint immediately while fresh data refreshes silently in the background.
+const initialSnap = top.value ? readTimelineSnapshot() : null;
+if (initialSnap && initialSnap.items.length > 0) {
+  items.value = initialSnap.items;
+  tags.value = initialSnap.tags;
+  due.value = initialSnap.due;
+  ready.value = true;
+  fromSnapshot.value = true;
+  refreshing.value = true;
+}
+function saveSnapshot() {
+  if (!top.value || fromSnapshot.value) return;
+  if (items.value.length > 0) {
+    writeTimelineSnapshot({ items: items.value, tags: tags.value, due: due.value });
+  } else {
+    clearTimelineSnapshot();
+  }
+}
+const byRelevance = computed(() => !!q.value && !sound.value && sort.value === "relevance");
+const hasFuzzy = computed(() => !!q.value && items.value.some((c) => c.fuzzy));
 const sounds = computed(() => !!status.value?.sound_events);
 const going = computed(() => !!status.value?.devices?.some((d) => d.recording && d.conversation));
 // late audio on the server, its conversations still to come (as /live says it)
@@ -94,7 +122,7 @@ const yesterday = shiftDay(today(), -1);
 interface Reply {
   q?: string; // the question, as typed or heard
   answer: string;
-  sources: { id: string; start: string; title?: string | null; at?: string; ref?: string }[];
+  sources: { id: string; kind?: string; start: string; title?: string | null; at?: string; ref?: string }[];
   calls: unknown[];
   secs: number;
 }
@@ -136,7 +164,7 @@ async function askAI(text: string) {
 const answer = computed(() => {
   const by = new Map((reply.value?.sources ?? []).map((s) => [s.ref ?? s.id, s]));
   return (reply.value?.answer ?? "")
-    .split(/(c\d{14}(?:-[A-Za-z0-9_]+)?(?: \d\d:\d\d:\d\d)?)/)
+    .split(/([ce]\d{14}(?:-[A-Za-z0-9_]+)?(?: \d\d:\d\d:\d\d)?)/)
     .map((x) => ({ t: x, s: by.get(x) ?? by.get(x.split(" ")[0]) ?? by.get(x.split("-")[0]) }));
 });
 
@@ -198,6 +226,7 @@ async function search(before: string) {
       q: q.value,
       tag: tag.value,
       ...(sound.value && { sound: sound.value }),
+      ...(q.value && { sort: sort.value }),
       before: b,
       limit: String(PAGE - out.length),
     });
@@ -215,28 +244,42 @@ const sync = () =>
       ...(tag.value && { tag: tag.value }),
       ...(sound.value && { sound: sound.value }),
       ...(day.value && { day: day.value }),
+      ...(q.value && sort.value === "time" && { sort: "time" }),
     },
   });
 async function restart() {
   // the old list stays on screen until the new first page is in: no blank flash
   const my = ++seq;
   loading.value = true;
+  if (fromSnapshot.value) refreshing.value = true;
   if (top.value) selfCard.value?.load(); // after a reconnect too: it may have popped meanwhile
   let cs: Conversation[];
   try {
     cs = await search("");
   } catch (e) {
     if (my !== seq) return;
-    // what is on screen stays; 重试 (or the socket's resync) loads it again
+    // On 401 (signed out / revoked token), immediately clear hydrated in-memory snapshot data too.
+    if (e instanceof ApiError && e.status === 401) {
+      items.value = [];
+      tags.value = [];
+      due.value = [];
+      done.value = false;
+      fromSnapshot.value = false;
+    }
+    // Otherwise what is on screen stays; 重试 (or the socket's resync) loads it again
     loading.value = false;
+    refreshing.value = false;
     failed.value = { msg: (e as Error).message, title: errorTitle(e) };
     return;
   }
   if (my !== seq) return; // a newer search started meanwhile
   items.value = cs;
-  done.value = cs.length < PAGE;
+  done.value = byRelevance.value || cs.length < PAGE;
   loading.value = false;
+  fromSnapshot.value = false;
+  refreshing.value = false;
   failed.value = null;
+  saveSnapshot();
   spy();
 }
 async function page() {
@@ -311,7 +354,7 @@ watch(q, () => {
   clearTimeout(timer);
   timer = window.setTimeout(sync, 300);
 });
-watch([tag, sound, day], sync);
+watch([tag, sound, day, sort], sync);
 watch(day, () => window.scrollTo(0, 0));
 // the URL loads the list. The logo, the 时间线 tab, back and forward change it under this same page: the filters
 // follow it, the list from the top (back and forward: where the browser puts it back, after this)
@@ -319,11 +362,20 @@ watch(
   () => route.query,
   (r) => {
     const [q2, tag2, sound2, day2] = [r.q, r.tag, r.sound, r.day].map((v) => String(v ?? ""));
-    if (q2 !== q.value || tag2 !== tag.value || sound2 !== sound.value || day2 !== day.value) window.scrollTo(0, 0);
+    const sort2: "relevance" | "time" = r.sort === "time" ? "time" : "relevance";
+    if (
+      q2 !== q.value ||
+      tag2 !== tag.value ||
+      sound2 !== sound.value ||
+      day2 !== day.value ||
+      sort2 !== sort.value
+    )
+      window.scrollTo(0, 0);
     q.value = q2;
     tag.value = tag2;
     sound.value = sound2;
     day.value = day2;
+    sort.value = sort2;
     void restart();
   },
 );
@@ -376,11 +428,17 @@ watch(more, (el, old) => {
 // calendar only marks the picker's days
 async function init() {
   get<Due[]>("/api/todos/due").then(
-    (d) => (due.value = d),
+    (d) => {
+      due.value = d;
+      saveSnapshot();
+    },
     () => {},
   );
   get<Record<string, number>>("/api/tags").then(
-    (ts) => (tags.value = Object.entries(ts).slice(0, 40)),
+    (ts) => {
+      tags.value = Object.entries(ts).slice(0, 40);
+      saveSnapshot();
+    },
     () => {},
   );
   const [st] = await Promise.all([
@@ -412,6 +470,8 @@ const { connected, send } = useSocket((m) => {
   else if (m.type === "summary") {
     const c = items.value.find((x) => x.id === m.conversation);
     if (c) c.summary = { ...m };
+  } else if (m.type === "episode" || m.type === "episode_unmerged") {
+    void restart();
   } else if (m.type === "conversation") {
     const i = items.value.findIndex((c) => c.id === m.id);
     if (i >= 0) items.value[i] = { ...items.value[i], ...m };
@@ -470,6 +530,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
       <RouterLink class="btn btn-primary" to="/live">{{ t("timeline.goLive") }}</RouterLink>
     </div>
     <template v-else>
+      <UpdatingBar :active="refreshing && fromSnapshot" />
       <template v-if="top">
         <LiveCard v-if="going" />
         <p v-for="l in late" :key="l" class="late">{{ l }}</p>
@@ -514,6 +575,29 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
             {{ tg }} <span class="n">{{ n }}</span>
           </button>
         </div>
+        <div v-if="q && !sound" class="sort-bar">
+          <div class="sort-seg" role="group" :aria-label="t('timeline.sortLabel')">
+            <button
+              type="button"
+              class="sort-btn"
+              :class="{ on: sort === 'relevance' }"
+              :aria-pressed="sort === 'relevance'"
+              @click="sort = 'relevance'"
+            >
+              {{ t("timeline.sortRelevance") }}
+            </button>
+            <button
+              type="button"
+              class="sort-btn"
+              :class="{ on: sort === 'time' }"
+              :aria-pressed="sort === 'time'"
+              @click="sort = 'time'"
+            >
+              {{ t("timeline.sortTime") }}
+            </button>
+          </div>
+          <span v-if="hasFuzzy" class="fuzzy-badge">{{ t("timeline.fuzzyMatch") }}</span>
+        </div>
       </div>
       <!-- a phone: the picker again, over the top, as the page is pulled back (above) -->
       <div ref="pull" class="pull">
@@ -549,7 +633,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
             ><RouterLink
               v-if="p.s"
               :to="{
-                path: '/c/' + p.s.id,
+                path: convPath(p.s.id, p.s.kind),
                 query: p.s.at ? { tab: 'transcript', at: p.s.at } : {},
               }"
               :title="p.s.title ?? ''"
@@ -576,7 +660,12 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
         <Icon name="alert-circle" :size="48" />{{ failed.msg }}
         <button class="btn" @click="init">{{ t("common.retry") }}</button>
       </div>
-      <section v-for="g in days" :key="g.day">
+      <template v-if="byRelevance">
+        <div v-if="items.length" class="rel-list">
+          <ConversationItem v-for="c in items" :key="c.id" :c="c" dated />
+        </div>
+      </template>
+      <section v-else v-for="g in days" :key="g.day">
         <h2 class="day" :data-day="g.day">
           {{ dayLabel(g.day) }} <span class="n">{{ t("calendar.convs", g.convs.length) }}</span>
         </h2>
@@ -611,9 +700,9 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
           <div>{{ t("timeline.none") }}</div>
         </div>
       </template>
-      <!-- not while the first load failed: 重试 above is the way then -->
+      <!-- not while the first load failed or hydrating from snapshot: UpdatingBar shows above then -->
       <button
-        v-show="!done && !(failed && !items.length)"
+        v-show="!done && !fromSnapshot && !(failed && !items.length)"
         ref="more"
         class="more"
         :disabled="loading"
@@ -756,6 +845,43 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
 }
 .tags .on .n {
   color: inherit;
+}
+.sort-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-top: 8px;
+}
+.sort-seg {
+  display: inline-flex;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  padding: 2px;
+}
+.sort-btn {
+  min-height: 28px;
+  padding: 2px 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--fg-2);
+  font-size: var(--fs-xs);
+}
+.sort-btn.on {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 500;
+}
+.fuzzy-badge {
+  font-size: var(--fs-xs);
+  color: var(--warn);
+  background: var(--warn-soft);
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+}
+.rel-list {
+  margin-top: var(--space-3);
 }
 /* a day: 10月24日 周六  3 段对话 — the strongest line of its section */
 .day {

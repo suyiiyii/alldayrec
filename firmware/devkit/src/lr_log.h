@@ -25,8 +25,7 @@
  *                   (-EAGAIN, the rest of the segment to LIVE only), 2 a restart with the card stuck in a write
  *                   (-EDEADLK), 3 the file's length on the card (fs_sync, or fs_close with b the file's bytes)
  *     7 CARD_FULL   x 1 recording stopped / 0 resumed, a free KB
- *     8 USB_DISK    x 1 card lent to USB / 0 back, a error, b (back) why: 1 the phone, 2 unplugged, 3 the computer had
- *                   not read or written it for 3 minutes (0: firmware older than this field)
+ *     8 USB_DISK    (retired) x 1 card lent to USB / 0 back, a error, b (back) why: 1 the phone, 2 unplugged, 3 idle
  *     9 CONNECT     a interval (1.25 ms) | latency << 16, b supervision timeout (10 ms)
  *    10 DISCONNECT  x HCI reason
  *    11 PARAM       a interval | latency << 16, b timeout: connection parameters changed
@@ -67,8 +66,8 @@
  *                   before its restart (CONFIG_LR_PARK; the wake's RESETREAS is SREQ): b seconds parked (bits 0-27,
  *                   saturating) | what woke it << 28 (lr_power.h LR_WAKE_*: 1 the switch, 2 USB, 4 charging, 8 the
  *                   battery back at 3.6 V; several at once possible), x the battery only with 8, else 0. b with a 0
- *                   on a board with CHRG (LR-N4): 0x100 | its level, 0 charging, 1 not (USB on a board that cannot
- *                   see VBUS)
+ *                   on a board with CHRG (LR-N4/R2C): 0x100 | its level (0 charging, 1 not); on USB also
+ *                   bit 9 (0x200) | debounced lr_charge() << 10 (logged every 5 min and on charge state changes)
  *    30 LIVE_LOST   a records, b bytes left out of LIVE; on the card all the same, the phone READs them. x 0: in a
  *                   row, its queue full (the link stalled), by the next one that goes; x 1: queued, then lost
  *                   to the link (gone, or the phone unsubscribed; a record cut short counts whole), once the queue is

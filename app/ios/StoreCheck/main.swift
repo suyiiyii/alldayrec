@@ -34,8 +34,10 @@ func a(_ first: Int, _ n: Int) -> Data {
   Data([0x41, UInt8(n)] + Store.le(UInt32(first)) + (0..<n).flatMap { [2, UInt8($0), UInt8($0)] })
 }
 func t(_ frame: Int, _ epoch: Int64) -> Data { Data([0x54] + Store.le(UInt32(frame)) + Store.le(UInt64(epoch))) }
+let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("storecheck-\(UUID().uuidString)")
+atexit { try? FileManager.default.removeItem(at: tmpRoot) }  // every tmp() of the run, also after a FAIL's exit(1)
 func tmp() -> URL {
-  let d = FileManager.default.temporaryDirectory.appendingPathComponent("storecheck-\(UUID().uuidString)")
+  let d = tmpRoot.appendingPathComponent(UUID().uuidString)
   try! FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
   return d
 }
@@ -622,8 +624,11 @@ do {
 do {
   let id = UUID().uuidString, sha = String(repeating: "ab", count: 32)
   func no(want: String? = "LR-P3", model: String? = "LR-P3", id: String? = id, linked: Bool = false, sha256: String = sha,
-          running: String? = "20261009.183242-1749146") -> String? {
-    Dfu.refusal(want: want, model: model, id: id, linked: linked, sha256: sha256, expected: sha, version: "20261011.164128-098861b", running: running)?["code"] as? String
+          running: String? = "20261009.183242-1749146", battery: Int? = nil, mv: Int? = nil, charge: String? = nil,
+          allowLowBattery: Bool = false) -> String? {
+    Dfu.refusal(want: want, model: model, id: id, linked: linked, sha256: sha256, expected: sha,
+                version: "20261011.164128-098861b", running: running,
+                battery: battery, mv: mv, charge: charge, allowLowBattery: allowLowBattery)?["code"] as? String
   }
   check(no(), nil, "the recorder's model, the listed bytes: go")
   check(no(want: "LR-X1"), "model", "another model's package")
@@ -635,8 +640,41 @@ do {
   check(no(linked: true), "linked", "the link still up")
   check(no(running: "20261011.164128-098861b"), "same", "the version the recorder runs already")
   check(no(running: nil), nil, "a revision never read: go")
+  check(no(battery: 19, mv: 3700, charge: "battery"), "lowBattery", "<20% on battery refused")
+  check(no(battery: 20, mv: 3649, charge: "battery"), "lowBattery", "<3.65 V on battery refused")
+  check(no(battery: 19, mv: 3649, charge: "battery"), "lowBattery", "both below floor on battery refused")
+  check(no(battery: nil, mv: 3649, charge: "battery"), "lowBattery", "voltage-only <3.65 V refused")
+  check(no(battery: 19, mv: nil, charge: nil), "lowBattery", "<20% with unknown charge refused")
+  check(no(battery: 20, mv: 3650, charge: "battery"), nil, "exact 20% and 3.65 V on battery allowed")
+  check(no(battery: 20, mv: nil, charge: "battery"), nil, "20% without mv on battery allowed")
+  check(no(battery: nil, mv: 3650, charge: "battery"), nil, "3.65 V without pct on battery allowed")
+  check(no(battery: 5, mv: 3400, charge: "charging"), nil, "charging bypasses low-battery floor")
+  check(no(battery: 5, mv: 3400, charge: "full"), nil, "full on charger bypasses low-battery floor")
+  check(no(battery: 0, mv: 1400, charge: "usb_idle"), nil, "usb_idle bypasses low-battery floor")
+  check(no(battery: nil, mv: 600, charge: "usb_idle"), nil, "usb_idle with nil battery bypasses low-battery floor")
+  check(no(want: "LR-X1", battery: 0, mv: 1400, charge: "usb_idle"), "model", "usb_idle never bypasses model mismatch")
+  check(no(running: "20261011.164128-098861b", battery: 0, mv: 1400, charge: "usb_idle"), "same", "usb_idle never bypasses same version")
+  check(no(sha256: String(repeating: "ab", count: 31) + "ac", battery: 0, mv: 1400, charge: "usb_idle"), "sha256", "usb_idle never bypasses sha256")
+  check(no(linked: true, battery: 0, mv: 1400, charge: "usb_idle"), "linked", "usb_idle never bypasses linked")
+  check(no(model: nil, battery: 0, mv: 1400, charge: "usb_idle"), "noModel", "usb_idle never bypasses noModel")
+  let low = Dfu.refusal(want: "LR-P3", model: "LR-P3", id: id, linked: false, sha256: sha, expected: sha,
+                        version: "20261011.164128-098861b", running: "20261009.183242-1749146", battery: 15, mv: 3610, charge: "battery")
+  check(low?["code"] as? String, "lowBattery", "lowBattery code")
+  check(low?["battery"] as? Int, 15, "lowBattery carries battery")
+  check(low?["mv"] as? Int, 3610, "lowBattery carries mv")
+  check(low?["min"] as? Int, 20, "lowBattery carries min pct")
+  check(low?["minMv"] as? Int, 3650, "lowBattery carries min mv")
+  check(no(battery: 19, mv: 3700, charge: "battery", allowLowBattery: true), nil, "explicit allowLowBattery bypasses <20%")
+  check(no(battery: 20, mv: 3649, charge: "battery", allowLowBattery: true), nil, "explicit allowLowBattery bypasses <3.65 V")
+  check(no(battery: 0, mv: 1300, charge: "battery", allowLowBattery: true), nil, "explicit allowLowBattery rescues bad ADC reading")
+  check(no(want: "LR-X1", battery: 5, mv: 3400, charge: "battery", allowLowBattery: true), "model", "allowLowBattery never bypasses model mismatch")
+  check(no(running: "20261011.164128-098861b", battery: 5, mv: 3400, charge: "battery", allowLowBattery: true), "same", "allowLowBattery never bypasses same version")
+  check(no(sha256: String(repeating: "ab", count: 31) + "ac", battery: 5, mv: 3400, charge: "battery", allowLowBattery: true), "sha256", "allowLowBattery never bypasses sha256")
+  check(no(linked: true, battery: 5, mv: 3400, charge: "battery", allowLowBattery: true), "linked", "allowLowBattery never bypasses linked")
   Dfu.busy = true
   check(no(), "updating", "an update under way")
+  check(no(battery: 5, mv: 3400, charge: "battery", allowLowBattery: true), "updating", "allowLowBattery never bypasses busy")
+  check(no(battery: 0, mv: 1400, charge: "usb_idle"), "updating", "usb_idle never bypasses busy")
   Dfu.busy = false
 }
 
@@ -695,6 +733,11 @@ do {
   done.back(old)
   check([got.last!.text, got.last!.level], ["升级后连回，用时 0 秒，固件 \(old)，不是目标版本", "warn"], "done, yet back on the old revision")
 
+  got = []
+  _ = DfuLog(device: "LR-P3-116C", from: old, to: new, bytes: 343133, sha256: sha, battery: 2, allowLowBattery: true, out: out)
+  check(got[0].text, "开始升级 \(old) → \(new)，335 KB，sha 858b5aaa，电量 2%（强制忽略低电限制）", "allowLowBattery start log text")
+  check(got[0].f["allow_low_battery"] as? Bool, true, "allowLowBattery start log field")
+
   // through the real queue: the fields sit in the event's data beside kind and text
   let dir = tmp()
   DeviceLog.start(dir: dir, prefs: UserDefaults(suiteName: "storecheck-\(UUID().uuidString)")!)
@@ -734,7 +777,7 @@ do {
   check(t.events.isEmpty, true, "closed: none kept")
 }
 
-// ACK (StoreTest.kt UsbDiskTest.ack's case): only to a board that says it takes one; the file and how much of it the
+// ACK (StoreTest.kt BleStatusTest.ack's case): only to a board that says it takes one; the file and how much of it the
 // mirror has
 do {
   let old = [UInt8](repeating: 0, count: 48)  // older firmware: no features byte
@@ -748,6 +791,26 @@ do {
   let old = [UInt8](repeating: 0, count: 53)
   check(Store.micGainDb(old), nil, "53 bytes: older firmware")
   check([0, 12, 0xF4, 40, 0xD8].map { Store.micGainDb(old + [$0]) }, [0, 6, -6, 20, -20], "54 bytes")
+}
+
+// TIME charge state (byte 47: 0..3) and optional battery voltage (bytes 55-56 avg_mv, 57-58 raw_mv, uint16 LE)
+do {
+  check(Store.charge([UInt8](repeating: 0, count: 47)), nil, "47 bytes: older firmware")
+  func withCharge(_ v: UInt8) -> [UInt8] { var b = [UInt8](repeating: 0, count: 55); b[47] = v; return b }
+  check([0, 1, 2, 3, 4, 7].map { Store.charge(withCharge(UInt8($0))) },
+        ["battery", "charging", "full", "usb_idle", nil, nil], "byte 47 charge states 0..3 and unknown")
+  let legacy55 = [UInt8](repeating: 0, count: 55)
+  check(Store.batteryMv(legacy55), nil, "55 bytes: no avg_mv")
+  check(Store.rawBatteryMv(legacy55), nil, "55 bytes: no raw_mv")
+  check(Store.batteryMv(legacy55 + [0xec]), nil, "56 bytes: truncated avg_mv")
+  check(Store.batteryMv(legacy55 + Store.le(UInt16(0))), nil, "avg_mv == 0 treated as absent")
+  let withAvg = legacy55 + Store.le(UInt16(1400))
+  check(Store.batteryMv(withAvg), 1400, "57 bytes: avg_mv 1400 mV")
+  check(Store.rawBatteryMv(withAvg), nil, "57 bytes: no raw_mv")
+  let withBoth = legacy55 + Store.le(UInt16(3820)) + Store.le(UInt16(3845))
+  check(Store.batteryMv(withBoth), 3820, "59 bytes: avg_mv 3820 mV")
+  check(Store.rawBatteryMv(withBoth), 3845, "59 bytes: raw_mv 3845 mV")
+  check(Store.rawBatteryMv(legacy55 + Store.le(UInt16(3820)) + Store.le(UInt16(0))), nil, "raw_mv == 0 treated as absent")
 }
 
 // the phone's capture gain (Capture.louder): x times the gain under the knee, never past full scale
@@ -886,6 +949,47 @@ do {
   check(has([(e + 2000, e + 62_000)]), false, "dated 2 s apart at a span's end: sent again")
   check(has([(e - 4000, e + 64_000)]), true, "inside a span, 4 s in from both ends: had")
   check(has([(e - 8000, e + 72_000)]), true, "dated 2 s apart inside a longer span: had")
+}
+
+// pieceSeconds: the microphone's sample count or the BLE piece's final Ogg granule (48 kHz), never a guess.
+do {
+  let dir = tmp()
+  func write(_ name: String, _ bytes: [UInt8]) -> URL {
+    let u = dir.appendingPathComponent(name)
+    FileManager.default.createFile(atPath: u.path, contents: Data(bytes))
+    return u
+  }
+  func page(granule: UInt64, eos: Bool = true, payload: [UInt8] = [0xAB, 0xCD], version: UInt8 = 0, lacing: [UInt8]? = nil) -> [UInt8] {
+    var p = Array("OggS".utf8)
+    p += [version, eos ? 0x04 : 0]
+    p += Store.le(granule)
+    p += [0, 0, 0, 0]  // serial
+    p += [0, 0, 0, 0]  // sequence
+    p += [0, 0, 0, 0]  // crc
+    let segs = lacing ?? [UInt8(payload.count)]
+    p.append(UInt8(segs.count))
+    p += segs
+    p += payload
+    return p
+  }
+  let mic = write("1800000000000_g6_32000.ogg", [])
+  check(Store.pieceSeconds(mic), 2.0, "mic piece: n / 16000")
+  let ble = write("1800000000000@LR-P1-0001.ogg", page(granule: 96_000))
+  check(Store.pieceSeconds(ble), 2.0, "ble piece: last Ogg granule / 48000")
+  check(Store.pieceSeconds(write("1800000000001@LR-P1-0001.ogg", page(granule: 96_000, eos: false))), nil,
+        "a page without EOS is not the final page")
+  check(Store.pieceSeconds(write("1800000000002@LR-P1-0001.ogg", page(granule: 96_000, version: 1))), nil,
+        "Ogg version must be 0")
+  check(Store.pieceSeconds(write("1800000000003@LR-P1-0001.ogg", page(granule: 96_000, lacing: [1]))), nil,
+        "lacing values must add up to the exact end of the file")
+  check(Store.pieceSeconds(write("1800000000004@LR-P1-0001.ogg", page(granule: 3601 * 48_000))), nil,
+        "duration over one hour is rejected")
+  check(Store.pieceSeconds(write("1800000000005@LR-P1-0001.ogg", page(granule: UInt64.max))), nil,
+        "negative granule is rejected")
+  var corrupt = page(granule: 96_000)
+  corrupt[0] = 0x58
+  check(Store.pieceSeconds(write("1800000000006@LR-P1-0001.ogg", corrupt)), nil, "unreadable Ogg is not a duration")
+  check(Store.pieceSeconds(write("1800000000007.aac", [])), nil, "legacy AAC without n")
 }
 
 print("storecheck ok")

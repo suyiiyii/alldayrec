@@ -26,7 +26,7 @@ from alldayrec import sounds
 from alldayrec import tenant
 from alldayrec import trim
 from alldayrec.tenant import T
-from test_backlog import DEVICE, SR, flac, save, tone
+from test_backlog import DEVICE, SR, save, tone, wav
 from test_compute import TOKEN, background, bound, serve
 from test_dehum import opus
 from test_trim import hour, vad
@@ -73,7 +73,7 @@ def test_scores_what_decoded_and_only_that(on, monkeypatch):
     counted); a second pass reads nothing."""
     t0 = dt.datetime.fromtimestamp(time.time() - 3 * 86400).replace(second=0, microsecond=0)
     for s in (*range(0, 60, 10), 120, 130, 140):
-        save(t0 + dt.timedelta(seconds=s), flac(tone(s, 10)))
+        save(t0 + dt.timedelta(seconds=s), wav(tone(s, 10)))
     db.conn().execute("UPDATE pieces SET size = 20 WHERE start_ms = ?", (ms(t0) + 130_000,))  # its bytes no longer decode
     db.conn().execute("INSERT INTO late_spans (device, start_ms, end_ms, first_ms, last_ms, status, ranges) VALUES (?, ?, ?, ?, ?, 'failed', '[]')",
                       (DEVICE, ms(t0) + 120_000, ms(t0) + 150_000, 0, 0))
@@ -101,7 +101,7 @@ def test_growing_stretch_waits_for_whole_parts(on, monkeypatch):
     """Pieces still coming at a stretch's end: only its whole 300 s parts are read; once nothing more comes, the rest."""
     t0 = dt.datetime.fromtimestamp(time.time() - 3600).replace(second=0, microsecond=0)
     for s in range(0, 360, 60):
-        save(t0 + dt.timedelta(seconds=s), flac(tone(1, 60)))
+        save(t0 + dt.timedelta(seconds=s), wav(tone(1, 60)))
     db.conn().execute("UPDATE pieces SET received_ms = ?", (int(time.time() * 1000),))
     now = int(time.time() * 1000)
     monkeypatch.setattr(sounds, "SOUND_SETTLE_S", 60)
@@ -126,7 +126,7 @@ def test_minutes_same_however_cut(on):
     """A stretch over four minutes as one row, or cut in two: the same minutes (frames, means, hits)."""
     t0 = dt.datetime.fromtimestamp(time.time() - 86400).replace(second=0, microsecond=0) + dt.timedelta(seconds=40)
     x = np.concatenate([tone(i, 10) * (i % 3) for i in range(15)])  # 150 s, its level changing every 10 s
-    save(t0, flac(x))
+    save(t0, wav(x))
     catch_up(["mn10_as"])
     once = sounds.minutes(DEVICE, "mn10_as", 0, 2 ** 62)
     db.conn().execute("DELETE FROM sounds")
@@ -193,7 +193,7 @@ def test_gate(tmp_path, monkeypatch, caplog):
 def test_tenants_apart(tmp_path, monkeypatch, on):
     """A's rows are A's: B (no "sound") reads none and runs no loop; tenants.json's sound must be a bool."""
     a = T()
-    save(dt.datetime.fromtimestamp(time.time() - 3600), flac(tone(2, 20)))
+    save(dt.datetime.fromtimestamp(time.time() - 3600), wav(tone(2, 20)))
     catch_up(["mn10_as"])
     assert rows("mn10_as") and sounds.on()
     b = db.open_db(tmp_path / "b" / "live.db", tmp_path / "b" / "rec")
@@ -342,7 +342,7 @@ def test_gate_strict(tmp_path, monkeypatch):
 def pieces(t0, *spans):
     """Pieces of tone at (start s, seconds) after t0."""
     for s, n in spans:
-        save(t0 + dt.timedelta(seconds=s), flac(tone(int(s), n)))
+        save(t0 + dt.timedelta(seconds=s), wav(tone(int(s), n)))
 
 
 def test_bad_piece_is_no_coverage(on):
@@ -403,7 +403,7 @@ def test_odd_lengths_leave_nothing(on, n):
     t0 = dt.datetime.fromtimestamp(time.time() - 3 * 86400).replace(second=0, microsecond=0)
     at = 0
     for k in range(4):
-        save(t0 + dt.timedelta(milliseconds=at + k), flac(tone(k, n / SR)))
+        save(t0 + dt.timedelta(milliseconds=at + k), wav(tone(k, n / SR)))
         at += round(n / 16)
     catch_up(["mn10_as"])
     assert sounds.unscened(DEVICE, db.conn().execute("SELECT * FROM pieces").fetchall()) == 0
@@ -416,7 +416,7 @@ def test_seams_at_odd_ms_leave_nothing(on, odd):
     before: nothing left over, no crumb at the seams."""
     at = ms(dt.datetime.fromtimestamp(time.time() - 3 * 86400).replace(second=0, microsecond=0)) + odd
     for k in range(3):
-        assert audio.save(DEVICE, at + 1000 * k, flac(tone(k, 2)[:16008]), "audio/flac")
+        assert audio.save(DEVICE, at + 1000 * k, wav(tone(k, 2)[:16008]), "audio/wav")
     catch_up(["mn10_as"])
     assert sounds.unscened(DEVICE, db.conn().execute("SELECT * FROM pieces").fetchall()) == 0
     assert catch_up(["mn10_as"]) == 0
@@ -556,7 +556,7 @@ def test_scan_in_batches(on, monkeypatch):
 
 def uploaded(t0, decoded: int, n: int):
     """A piece at t0 that decodes `decoded` samples now and decoded n at its upload (its seconds and samples those)."""
-    save(t0, flac(tone(1, 2)[:decoded]))
+    save(t0, wav(tone(1, 2)[:decoded]))
     db.conn().execute("UPDATE pieces SET seconds = ?, samples = ? WHERE start_ms = ?", (round(n / SR, 3), n, ms(t0)))
 
 
@@ -577,7 +577,7 @@ def test_read_exact_as_before_without_filled(on):
     starting inside its last ms (main's: bad from 999 ms; filled given, the same)."""
     t0 = dt.datetime.fromtimestamp(time.time() - 3 * 86400).replace(second=0, microsecond=0)
     uploaded(t0, 15988, 16000)
-    assert audio.save(DEVICE, ms(t0) + 999, flac(tone(2, 1)), "audio/flac")
+    assert audio.save(DEVICE, ms(t0) + 999, wav(tone(2, 1)), "audio/wav")
     db.conn().execute("UPDATE pieces SET size = 20 WHERE start_ms = ?", (ms(t0) + 999,))
     bad, bad2, filled = [], [], []
     x = late.read_exact(DEVICE, ms(t0), ms(t0) + 2000, bad)
@@ -591,14 +591,14 @@ def test_samples_column_on_an_old_store(tmp_path):
     """A store from before pieces.samples: init adds it (NULL, every other field as it was), again and again; new
     pieces get theirs."""
     db.open_db(tmp_path / "live.db", tmp_path / "rec")
-    save(dt.datetime(2026, 1, 2), flac(tone(1, 1)))
+    save(dt.datetime(2026, 1, 2), wav(tone(1, 1)))
     db.conn().execute("ALTER TABLE pieces DROP COLUMN samples")
     before = [tuple(r) for r in db.conn().execute("SELECT * FROM pieces")]
     db.init()
     db.init()
     after = db.conn().execute("SELECT * FROM pieces").fetchall()
     assert [tuple(r)[:-1] for r in after] == before and after[0].keys()[-1] == "samples" and after[0]["samples"] is None
-    save(dt.datetime(2026, 1, 2, 0, 0, 1), flac(tone(1, 2)[:16003]))
+    save(dt.datetime(2026, 1, 2, 0, 0, 1), wav(tone(1, 2)[:16003]))
     assert [tuple(r) for r in db.conn().execute("SELECT samples FROM pieces WHERE samples IS NOT NULL")] == [(16003,)]
 
 
@@ -671,7 +671,7 @@ def test_offset_into_the_models_and_its_rows(on, monkeypatch):
     from alldayrec import gain
     t0 = dt.datetime.fromtimestamp(time.time() - 3 * 86400).replace(second=0, microsecond=0)
     x = tone(3, 4)
-    save(t0, flac(x))
+    save(t0, wav(x))
     gain.put(DEVICE, ms(t0) + 1500, -25.0)
     got = []
     monkeypatch.setattr(sound, "scene", lambda name, y: got.append(y) or fake(name, y))

@@ -42,7 +42,8 @@ void main() {
     expect(find.textContaining('Everything on the card will be erased'), findsOneWidget);
     expect(find.textContaining('29.72 GB'), findsOneWidget);
     expect(find.textContaining('formatted as FAT32'), findsOneWidget);  // the board's choice up to 32 GB
-    expect(find.textContaining('may not mount on a Mac'), findsOneWidget);  // FAT32's cost, said before the user agrees
+    expect(find.textContaining('may not mount on a Mac'), findsNothing);  // USB disk mode removed
+    expect(find.text('USB disk mode'), findsNothing);
     await tester.tap(find.text('Cancel'));
     await tester.pump();
     expect(asked, isEmpty);
@@ -104,6 +105,17 @@ void main() {
     expect(find.textContaining('formatted as exFAT'), findsOneWidget);
     expect(find.textContaining('may not mount on a Mac'), findsNothing);
     await tester.tap(find.text('Cancel'));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('legacy firmware store -16 shows neutral unavailable card state and no USB disk toggle', (tester) async {
+    hw = {'store': -16, 'free_kb': 0, 'total_kb': 31162368, 'card': 'ok', 'battery': 80};
+    await open(tester);
+    expect(find.text('Unavailable'), findsOneWidget);
+    expect(find.textContaining('unplug USB'), findsOneWidget);
+    expect(find.text('USB disk mode'), findsNothing);
+    expect(find.text('Card as a USB disk'), findsNothing);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 3));
   });

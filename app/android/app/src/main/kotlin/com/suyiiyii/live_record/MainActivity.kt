@@ -5,6 +5,7 @@ import android.app.DownloadManager
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
@@ -21,6 +22,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.view.WindowManager
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -59,6 +61,8 @@ class MainActivity : FlutterActivity() {
         }
         "stopWifi" -> (RecorderService.bean?.wifiStep?.get("step") as? String).let { mapOf("stopping" to BeanDebug.halt(it), "step" to it) }
         "flags" -> BeanDebug.set(a["flags"] as? Map<*, *> ?: emptyMap<String, Any?>())
+        "frames" -> BeanDebug.framesKept()
+        "wire" -> BeanDebug.wireKept()
         else -> mapOf("error" to "unknown")
     }
 
@@ -104,6 +108,7 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(engine)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)  // the page is meant to be watched
         DeviceLog.start(this, "打开界面")
+        Telemetry.register(this, engine.dartExecutor.binaryMessenger)
         MethodChannel(engine.dartExecutor.binaryMessenger, "live_record/recorder").setMethodCallHandler { call, result ->
             when (call.method) {
                 "start" -> {
@@ -165,6 +170,14 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "version" -> result.success(DeviceLog.version)  // 我的 › 关于
+                "cacheDir" -> result.success(cacheDir.path)
+                "share" -> {  // 导出音频: a file under cacheDir/share (res/xml/share_paths.xml) to the system share sheet
+                    val uri = FileProvider.getUriForFile(this, "$packageName.share", File(call.argument<String>("path")!!))
+                    val send = Intent(Intent.ACTION_SEND).setType(call.argument<String>("type")).putExtra(Intent.EXTRA_STREAM, uri)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).apply { clipData = ClipData.newRawUri(null, uri) }
+                    startActivity(Intent.createChooser(send, null))
+                    result.success(null)
+                }
                 "error" -> {  // an error the Flutter side did not catch: its type and first frames, no message
                     DeviceLog.app(DeviceLog.mine(), "app_error", "界面出错：${call.argument<String>("type")} ${call.argument<String>("stack")}", "error")
                     result.success(null)
@@ -211,6 +224,36 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "nearby" -> result.success(nearby?.list() ?: emptyList<Map<String, Any>>())
+                "find" -> {
+                    val addr = call.argument<String>("address")
+                    val name = call.argument<String>("name")
+                    val sec = (call.argument<Number>("seconds")?.toInt() ?: 5).coerceIn(0, 60)
+                    val p = getSharedPreferences("recorder", MODE_PRIVATE)
+                    val boundName = p.getString("bleName", null)
+                    val boundAddr = p.getString("bleAddress", null)
+                    val isBound = (addr == null && name == null) || (addr != null && addr == boundAddr) || (name != null && name == boundName)
+                    val activeLink = RecorderService.link
+                    val scan = nearby
+                    val canFallback = addr != null && scan != null
+                    Thread {
+                        var err: String? = null
+                        if (isBound && activeLink != null) {
+                            err = activeLink.find(sec, logNotConnected = !canFallback)
+                            if (err == "notConnected" && addr != null && scan != null) err = scan.identify(addr, sec, name ?: boundName)
+                        } else if (addr == null) {
+                            err = "notConnected"
+                            Ble.logFind(if (isBound) "bound" else "nearby", name ?: boundName, sec, 0L, err)
+                        } else if (scan == null) {
+                            err = "findNotFound"
+                            Ble.logFind("nearby", name, sec, 0L, err)
+                        } else {
+                            err = scan.identify(addr, sec, name)
+                        }
+                        runOnUiThread {
+                            if (err == null) result.success(null) else result.error(err, null, null)
+                        }
+                    }.start()
+                }
                 "bind" -> {  // the recorder the person chose: the link pairs with it next (force: it then forgets its other phones)
                     val addr = call.argument<String>("address")!!
                     val d = getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(addr)
@@ -224,11 +267,6 @@ class MainActivity : FlutterActivity() {
                     p.getString("bleName", null)?.takeIf { it != call.argument<String>("name") }?.let { e.remove("hold:${Ble.tag(it)}") }
                     e.apply()
                     result.success(null)
-                }
-                "usbDisk" -> {  // the connected board's card to the computer's USB, or back
-                    val link = RecorderService.link
-                    if (link == null) result.error("notStarted", null, null)
-                    else { link.usbDisk(call.argument<Boolean>("on")!!); result.success(null) }
                 }
                 "formatCard" -> {  // the connected board's card with no file system formatted: its answer (Ble.formatCard)
                     val link = RecorderService.link
@@ -273,22 +311,30 @@ class MainActivity : FlutterActivity() {
                         fields = mapOf("vpn" to vpn, "recording" to recording))
                     result.success(if (recording) "recording" else if (vpn) "vpn" else "ok")
                 }
-                "pause" -> {  // the connected recorder keeps nothing for s seconds (0: records again)
-                    try { RecorderService.link!!.pause(call.argument<Int>("s")!!); result.success(null) }
-                    catch (e: Exception) { result.error("notConnected", null, null) }
+                "pause" -> {  // the connected recorder (an LR board or a bean) keeps nothing for s seconds (0: records again)
+                    if (RecorderService.pause(call.argument<Int>("s")!!)) result.success(null) else result.error("notConnected", null, null)
+                }
+                "glance" -> {  // 设置 › 锁屏显示对话内容 (SU-776): the conversation on the lock screen too; uploads ask for its topic
+                    RecorderService.glance = call.argument<Boolean>("on")!!
+                    getSharedPreferences("recorder", MODE_PRIVATE).edit().putBoolean("glance", RecorderService.glance).apply()
+                    result.success(null)
                 }
                 "dfu" -> {  // a package from the server for `model`: only onto a recorder that said it is that model
                     val p = getSharedPreferences("recorder", MODE_PRIVATE)
                     val addr = p.getString("bleAddress", null); val model = p.getString("bleModel", null)
                     val want = call.argument<String>("model"); val zip = call.argument<ByteArray>("zip")!!
                     val sha = java.security.MessageDigest.getInstance("SHA-256").digest(zip).joinToString("") { "%02x".format(it) }
+                    val allowLowBattery = call.argument<Boolean>("allowLowBattery") == true
                     val no = Dfu.refusal(want, model, addr, RecorderService.slicer != null, sha, call.argument<String>("sha256"),
-                                         call.argument<String>("version"), p.getString("bleFw", null))
+                                         call.argument<String>("version"), p.getString("bleFw", null),
+                                         call.argument<Int>("battery"), call.argument<Int>("mv"), call.argument<String>("charge"),
+                                         allowLowBattery)
                     if (no != null) result.error(no["code"] as String, null, no)
                     else {  // refusal() checked both
                         val f = File(cacheDir, "$model.zip").apply { writeBytes(zip) }
                         Dfu.log = DfuLog(Ble.tag(p.getString("bleName", null) ?: model!!), p.getString("bleFw", null),
-                                         call.argument<String>("version") ?: "?", zip.size, sha, call.argument<Int>("battery"))
+                                         call.argument<String>("version") ?: "?", zip.size, sha, call.argument<Int>("battery"),
+                                         allowLowBattery = allowLowBattery)
                         Dfu.start(this, addr!!, p.getString("bleName", null) ?: model!!, f); result.success(null)
                     }
                 }
@@ -512,3 +558,6 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
         codec.stop(); codec.release()
     }
 }
+
+/** 导出音频's files to the app they are shared to; a class of its own, so no plugin's FileProvider entry clashes with it. */
+class ShareProvider : FileProvider()

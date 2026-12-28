@@ -13,6 +13,10 @@
 #include "speaker.h"
 #include "lr_log.h"
 #include "lr_power.h"
+#ifdef CONFIG_LR_CHARGE_LED_CUE
+#define CHARGE_CUE_IMPL
+#include "charge_cue.h"
+#endif
 #include "lr_store.h"
 #include "lr_switch.h"
 #include "transport.h"
@@ -313,6 +317,9 @@ int main(void)
 
         return transportErr;
     }
+#ifdef CONFIG_LR_SWITCH_KEY
+    lr_switch_finish_unpair();
+#endif
 
 #ifdef CONFIG_OMI_ENABLE_SPEAKER
     play_boot_sound();
@@ -382,8 +389,26 @@ int main(void)
     while (1) {
         watchdog_feed();
 
+#ifdef CONFIG_LR_CHARGE_LED_CUE
+        charge_cue_poll(
+#ifdef CONFIG_LR_POWER_DEBUG
+            lr_debug_led_off,
+#else
+            false,
+#endif
+            lr_bond_count() == 0,
+            lr_battery_low_warn(),
+            lr_store_err() != 0);
+#if defined(CONFIG_LR_MAIN_LOOP_BATT_MS) && (CONFIG_LR_MAIN_LOOP_BATT_MS != 250)
+        k_msleep(lr_main_loop_sleep_ms(nrf_power_usbregstatus_vbusdet_get(NRF_POWER),
+                                       CONFIG_LR_MAIN_LOOP_BATT_MS));
+#else
+        k_msleep(250);
+#endif
+#else
         set_led_state();
         k_msleep(500);
+#endif
     }
 
     // Unreachable

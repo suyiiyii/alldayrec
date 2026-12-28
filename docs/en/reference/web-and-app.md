@@ -17,8 +17,7 @@ The server serves the web pages (`web/` builds into `server/alldayrec/static/dis
 | `/todos` | 待办 (To-dos) | To-dos due today or earlier that aren't marked yet, in three groups: 「今天」 (Today), 「本周」 (This week), 「更早」 (Earlier). Tap the round check to mark one done (or swipe left on a phone); the **⋯** menu can mark it **不对，不是待办** (Wrong: not a to-do); tap the text to open the original quote. The 「更早」 group has **全部标为已处理** (Mark all as handled); if you marked one by mistake, tap **撤销** (Undo) in the notice |
 | `/c/<id>` | 对话 (Conversation) | One conversation's summary and transcript; tap a line to play from there |
 | `/calendar` | 日历 (Calendar) | How many conversations each day has |
-| `/speakers` | 人物 (People) | Recognized speakers |
-| `/p/<name>` | 人物 (Person) | One person's conversations, points and to-dos |
+| `/speakers` | 人物 (People) | Find people by name, review conversations and to-dos, or organize voices |
 | `/me` | 我的 (Me) | Every device that has recorded, with its battery (a Feishu recorder bean also shows its charging case's), free card space and lag (those whose last recording is over 7 days old fold under 「更早的设备」 (Earlier devices)), the sentences under 「收藏」 (Starred) and 「我上报的问题」 (Reported problems) (each opens its conversation's transcript, or the live page at its time while the conversation goes on), links to the to-dos and the pages below, and the page language |
 | `/progress` | 处理进度 (Progress) | How far along transcription and summaries are, AI calls and the system log |
 | `/device/<name>` | 设备日志 (Device log) | One device's events and status history |
@@ -26,6 +25,24 @@ The server serves the web pages (`web/` builds into `server/alldayrec/static/dis
 | `/record` | 网页录音 (Web recording) | Records with the browser's microphone or a Bluetooth recorder when you have no app |
 | `/import` | 导入录音 (Import recordings) | Uploads the audio files you pick onto the timeline and lists past imports. See [How to import recordings you already have](../how-to/import-recordings.md) |
 | `/terms` | 热词和术语 (Terms) | Add, change and remove terms; the names added for you are listed below them. See [How to add terms](../how-to/add-terms.md) |
+
+### People and profiles
+
+In **People**, search for a name and select it. Wide screens show the list and the person's details side by side. On a phone, tap **Back to people** to return to your search results. Both `/speakers?person=<name>` and older `/p/<name>` links select the person here.
+
+- **Overview** shows the profile and recent speech or conversations. Choose **Generate profile** the first time or **Update profile** to refresh it. Expand **Details and sources** and select a timestamp to read the transcript. Browsing people does not generate a profile.
+- **Chats** lets you filter by date or search titles, summaries and key points. Select a title to open the full conversation.
+- **To-dos** separates your promises to this person from their to-dos. Select the source to see what was said.
+- **Voice** lets you play clips and manage other names. Use **Review sources** to remove a misattributed conversation or **Rename or split voices** to edit the group. Voice samples may cover only some of the conversations.
+
+To identify an unfamiliar voice, choose **Organize voices** in the list and expand **Voice options**. Listen to the clips, then choose **Name** or **This is me**. You can also review your own voice here. Selecting a named person with similar voices opens their **Voice** tab. Listen to each group before deciding whether to merge it.
+
+### Speaker evidence
+
+Set `PERSON_EVIDENCE_TENANTS` to a comma-separated list of tenant IDs on the server. Leave it empty to disable both features.
+
+- In **Organize voices**, expand **Name suggestions** to review one pair of voices from different days at a time. Someone else may have said the **Name clue**, so check the two **Candidate** lines. Play each line, expand **Context** or open the **Transcript**. Choose **Same person**, check the line count and tap **Confirm rename**. All lines carrying those two labels in their respective conversations at submission will be assigned to that name. The system will try to learn the voiceprint. You can undo the change from the notification. **Later** skips the pair for this visit. **Dismiss pair** remembers your decision.
+- In **Overview**, pick a date under **Recent speech** to see up to five conversations through that date. Each entry shows the last line attributed to the speaker, excluding marked music and media. Play the line or expand **Context**. The **Transcript** remains available even when individual clips are unavailable. Labels may be wrong. Hearing a voice does not establish that you met in person.
 
 ### Web recording (`/record`)
 
@@ -40,7 +57,7 @@ Of the app's four bottom tabs, **时间线** (Timeline), **实时** (Live) and *
 
 | Entry | Content |
 |---|---|
-| 录音设备 (Recorder) | The bound Bluetooth recorder: battery (a Feishu recorder bean also shows its charging case's), card, pause, live listening, offline recording sync, USB disk mode, firmware update, unbind (a Feishu recorder bean has no pause, live listening, USB disk mode or firmware update; on the phone (iPhone and Android alike) it has Wi‑Fi fast transfer instead: while it does not record, its hotspot fetches the audio not sent yet, fast) |
+| 录音设备 (Recorder) | The bound Bluetooth recorder: battery (a Feishu recorder bean also shows its charging case's), card, pause, live listening, offline recording sync, firmware update, unbind (a Feishu recorder bean has no pause, live listening or firmware update; on the phone (iPhone and Android alike) it has Wi‑Fi fast transfer instead: while it does not record, its hotspot fetches the audio not sent yet, fast) |
 | 设备状态与更多 (Device status and more) | The web page `/me`: battery, card, progress, connecting AI |
 | 上传 (Upload) | The phone's upload queue, and how far the server has processed this device's audio |
 | 设置 (Settings) | See below |

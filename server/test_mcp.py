@@ -114,7 +114,8 @@ def test_tools_and_paging():
                   {"conversation": CID, "sentence": None, "at": None, "speaker": None, "quote": "我今天改", "kind": "decision", "text": "今天改"}], ev
     assert "structuredContent" not in rpc("tools/call", name="day", arguments={"date": "2026-10-01"})["result"]
     schemas = {t["name"]: t.get("outputSchema") for t in m.TOOL_LIST}
-    assert schemas["grep"] == schemas["conversation"] == m.EVIDENCE and not schemas["day"]
+    assert schemas["conversation"] == m.EVIDENCE and schemas["grep"] == m.GREP_EVIDENCE and not schemas["day"]
+    assert "windows" not in schemas["conversation"]["properties"] and "windows" in schemas["grep"]["properties"]
     assert all("搜不到不代表没说过" in t["description"] or "找不到不代表没说过" in t["description"] for t in m.TOOL_LIST if t["name"] in ("search", "grep"))
     at, _ = tool("transcript_at", date="2026-10-01", start="10:00", end="10:00")
     assert "## phone" in at and "## LR-X1-567E" in at and "原文 61 句" in at, at[:200]
@@ -188,3 +189,152 @@ def test_non_object_meta_is_invalid_request():
             assert status == 400 and out["id"] == 9 and out["error"]["code"] == -32600
             body.pop("id")
             assert m.handle(body, {})[0] == 400
+
+
+def test_mcp_search_direct_db_and_variants(tmp_path, monkeypatch):
+    """MCP search calls db.search() directly (never ask.t_search), supports case-insensitive English,
+    multi-word AND, local_terms variants, exact, and sort."""
+    from alldayrec import ask, local_terms
+
+    db.open_db(tmp_path / "mcp_search.db")
+    monkeypatch.setattr(ask, "t_search", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not call ask.t_search")))
+    monkeypatch.setenv("LOCAL_TERMS_TENANTS", "local")
+
+    with db.tx() as c:
+        db.insert_conversation(c, dict(id="c1", start="2026-10-01T10:00:00.000", end="2026-10-01T10:10:00.000",
+                                       participants=["我"], speech_s=60, sentences=3, device="phone"))
+        db.insert_conversation(c, dict(id="c2", start="2026-10-02T10:00:00.000", end="2026-10-02T10:10:00.000",
+                                       participants=["我"], speech_s=60, sentences=2, device="phone"))
+        db.insert_sentences(c, [
+            dict(id="s1", start="2026-10-01T10:01:00.000", end="2026-10-01T10:01:05.000",
+                 speaker="我", text="我们在调试 SQLite 的蓝牙断连问题", source="phone"),
+            dict(id="s2", start="2026-10-01T10:02:00.000", end="2026-10-01T10:02:05.000",
+                 speaker="我", text="部署了 mydockerapp 服务", source="phone"),
+            dict(id="s3", start="2026-10-02T10:01:00.000", end="2026-10-02T10:01:05.000",
+                 speaker="我", text="AllDayRec 的新版本已经准备好了", source="phone"),
+        ])
+        db.put_summary({"conversation": "c1", "status": "done", "title": "排查记录", "summary": "查数据库"}, c)
+        db.put_summary({"conversation": "c2", "status": "done", "title": "发布准备", "summary": "版本整理"}, c)
+
+    assert local_terms.enabled()
+    text, bad = tool("search", q="sqlite 蓝牙")
+    assert not bad and "c1" in text and "c2" not in text and "命中：[10:01:00]" in text, text
+    # local_terms variant matching
+    text_lt, bad = tool("search", q="all-day-rec")
+    assert not bad and "c2" in text_lt, text_lt
+    # exact=True finds mid-word ASCII substring
+    assert "c1" not in tool("search", q="docker")[0]
+    assert "c1" in tool("search", q="docker", exact=True)[0]
+    # relevance sort accepted and bad sort rejected
+    assert not tool("search", q="sqlite", sort="relevance")[1]
+    assert tool("search", q="sqlite", sort="invalid")[1]
+
+
+def test_mcp_grep_around_exact_windows_and_media_view(tmp_path, monkeypatch):
+    """MCP grep calls db.search_sentences() + db.context_window() directly (never ask.t_grep),
+    supports around (0-10), exact, local_terms, structuredContent.evidence + windows, and media_view."""
+    from alldayrec import ask
+
+    t = db.open_db(tmp_path / "mcp_grep.db")
+    t.media_view = True
+    monkeypatch.setattr(ask, "t_grep", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not call ask.t_grep")))
+    monkeypatch.setenv("LOCAL_TERMS_TENANTS", "local")
+
+    with db.tx() as c:
+        db.insert_conversation(c, dict(id="c1", start="2026-10-01T10:00:00.000", end="2026-10-01T10:05:00.000",
+                                       participants=["我", "老王"], speech_s=120, sentences=7, device="phone"))
+        rows = [
+            dict(id=f"g{i}", start=f"2026-10-01T10:00:{i * 5:02d}.000", end=f"2026-10-01T10:00:{i * 5 + 3:02d}.000",
+                 speaker="老王" if i % 2 else "我",
+                 text=("关键句 SQLite 蓝牙 排查" if i == 3 else f"第{i}句背景上下文"),
+                 source="phone")
+            for i in range(7)
+        ]
+        rows.append(dict(id="g_sub", start="2026-10-01T10:01:00.000", end="2026-10-01T10:01:03.000",
+                         speaker="我", text="容器跑在 mydockerapp 上面", source="phone"))
+        rows.append(dict(id="g_lt", start="2026-10-01T10:02:00.000", end="2026-10-01T10:02:03.000",
+                         speaker="我", text="AllDayRec 今天要测试", source="phone"))
+        db.insert_sentences(c, rows)
+        db.put_summary({
+            "conversation": "c1", "status": "done", "title": "测试",
+            "media_spans": [{"from": rows[2]["start"], "to": rows[2]["start"]}],
+            "broadcast_spans": [{"from": rows[4]["start"], "to": rows[4]["start"]}],
+        }, c)
+
+    res = rpc("tools/call", name="grep", arguments={"q": "sqlite 蓝牙"})["result"]
+    assert not res["isError"]
+    text = res["content"][0]["text"]
+    # Default around=2 includes g1, g2 (外放), > g3 (hit), g4 (广播), g5; excludes g0 and g6
+    assert "第1句背景上下文" in text and "第5句背景上下文" in text
+    assert "第0句背景上下文" not in text and "第6句背景上下文" not in text
+    assert "> [10:00:15] 老王: 关键句 SQLite 蓝牙 排查" in text
+    assert "我（外放）: 第2句背景上下文" in text and "我（广播）: 第4句背景上下文" in text
+    sc = res["structuredContent"]
+    assert sc["evidence"] == [{"conversation": "c1", "sentence": "g3", "at": "2026-10-01T10:00:15", "speaker": "老王", "quote": "关键句 SQLite 蓝牙 排查"}]
+    assert len(sc["windows"]) == 1 and [w["sentence"] for w in sc["windows"][0]] == ["g1", "g2", "g3", "g4", "g5"]
+    assert [w["hit"] for w in sc["windows"][0]] == [False, False, True, False, False]
+    assert sc["windows"][0][1]["media"] == "media" and sc["windows"][0][3]["media"] == "broadcast"
+
+    # around=0 returns only hit line without neighbors
+    res0 = rpc("tools/call", name="grep", arguments={"q": "sqlite 蓝牙", "around": 0})["result"]
+    assert "第1句背景上下文" not in res0["content"][0]["text"] and "关键句 SQLite 蓝牙 排查" in res0["content"][0]["text"]
+    assert [w["sentence"] for w in res0["structuredContent"]["windows"][0]] == ["g3"]
+
+    # exact=True finds mid-word substring; local_terms works in default mode
+    assert "找到 0 句" in tool("grep", q="docker")[0]
+    assert "mydockerapp" in tool("grep", q="docker", exact=True)[0]
+    assert "AllDayRec" in tool("grep", q="all-day-rec")[0]
+
+
+def test_mcp_transcript_at_seconds_around_s_device_and_media_view(tmp_path):
+    """transcript_at supports HH:MM:SS, around_s, device filter, and per-conversation media_view marks."""
+    t = db.open_db(tmp_path / "mcp_at.db")
+    t.media_view = True
+    with db.tx() as c:
+        db.insert_conversation(c, dict(id="ca", start="2026-10-01T10:00:00.000", end="2026-10-01T10:00:20.000",
+                                       participants=["S1"], speech_s=20, sentences=2, device="phone"))
+        db.insert_conversation(c, dict(id="cb", start="2026-10-01T10:00:25.000", end="2026-10-01T10:00:50.000",
+                                       participants=["S1"], speech_s=20, sentences=2, device="phone"))
+        db.insert_sentences(c, [
+            dict(id="a1", start="2026-10-01T10:00:05.000", end="2026-10-01T10:00:08.000", speaker="S1", text="外放节目", source="phone"),
+            dict(id="a2", start="2026-10-01T10:00:15.000", end="2026-10-01T10:00:18.000", speaker="S1", text="现场对话A", source="phone"),
+            dict(id="b1", start="2026-10-01T10:00:30.000", end="2026-10-01T10:00:33.000", speaker="S1", text="地铁广播", source="phone"),
+            dict(id="b2", start="2026-10-01T10:00:45.000", end="2026-10-01T10:00:48.000", speaker="S1", text="现场对话B", source="phone"),
+            dict(id="o1", start="2026-10-01T10:00:16.000", end="2026-10-01T10:00:19.000", speaker="我", text="另一设备内容", source="rec-2"),
+        ])
+        db.put_summary({"conversation": "ca", "status": "done", "media_spans": [{"from": "2026-10-01T10:00:05.000", "to": "2026-10-01T10:00:05.000"}], "broadcast_spans": []}, c)
+        db.put_summary({"conversation": "cb", "status": "done", "media_spans": [], "broadcast_spans": [{"from": "2026-10-01T10:00:30.000", "to": "2026-10-01T10:00:30.000"}]}, c)
+
+    # Second-level HH:MM:SS range across two conversations with media_view
+    txt, bad = tool("transcript_at", date="2026-10-01", start="10:00:05", end="10:00:35")
+    assert not bad
+    assert "S1（外放）: 外放节目" in txt and "S1: 现场对话A" in txt and "S1（广播）: 地铁广播" in txt
+    assert "现场对话B" not in txt and "## phone" in txt and "## rec-2" in txt
+
+    # device filter restricts to one device
+    txt_dev, bad = tool("transcript_at", date="2026-10-01", start="10:00:05", end="10:00:35", device="phone")
+    assert not bad and "另一设备内容" not in txt_dev and "## rec-2" not in txt_dev and "S1（外放）: 外放节目" in txt_dev
+
+    # around_s without end, centered on HH:MM:SS
+    txt_win, bad = tool("transcript_at", date="2026-10-01", start="10:00:20", around_s=15, device="phone")
+    assert not bad and "S1（外放）: 外放节目" in txt_win and "S1: 现场对话A" in txt_win and "S1（广播）: 地铁广播" in txt_win and "现场对话B" not in txt_win
+
+    # media_view off -> no （外放）/（广播） marks
+    t.media_view = False
+    txt_off, bad = tool("transcript_at", date="2026-10-01", start="10:00:05", end="10:00:35", device="phone")
+    assert not bad and "（外放）" not in txt_off and "（广播）" not in txt_off and "外放节目" in txt_off
+
+    # Missing both end and around_s -> error; negative around_s -> error
+    assert tool("transcript_at", date="2026-10-01", start="10:00:05")[1]
+    assert tool("transcript_at", date="2026-10-01", start="10:00:05", around_s=-1)[1]
+
+    # Tool descriptions cover bigram, case-insensitivity, multi-word AND, local_terms, non-substring default, sound sort note
+    tools = {x["name"]: x for x in m.tool_list(True)}
+    for name in ("search", "grep"):
+        desc = tools[name]["description"]
+        assert "二元组" in desc and "大小写" in desc and "AND" in desc and "local_terms" in desc
+    assert "不再是字面子串" in tools["grep"]["description"] and "exact=true" in tools["grep"]["description"]
+    assert "HH:MM:SS" in tools["transcript_at"]["description"] and "media_view" in tools["transcript_at"]["description"]
+    # When sound is enabled, search tool schema documents that sound forces chronological order
+    raw_search = next(x for x in m.TOOL_LIST if x["name"] == "search")
+    assert "sort=relevance" in raw_search["inputSchema"]["properties"]["sound"]["description"]

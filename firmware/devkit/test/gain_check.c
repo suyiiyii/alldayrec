@@ -139,6 +139,9 @@ typedef struct {
     int gain_l, gain_r, interrupt_priority, clock_freq, mode, edge, ratio;
 } nrfx_pdm_config_t;
 #define NRFX_PDM_DEFAULT_CONFIG(clk, din) (nrfx_pdm_config_t){0}
+#define BUILD_ASSERT(cond, ...) _Static_assert(cond, "" __VA_ARGS__)
+#define NRF_GPIO_PIN_NOPULL 0
+static void nrfy_gpio_cfg_input(int pin, int pull) {}
 static void nrfy_gpio_cfg_output(int pin) {}
 static void nrfy_gpio_pin_set(int pin) {}
 static void nrfy_gpio_pin_clear(int pin) {}

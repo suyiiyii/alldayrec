@@ -293,7 +293,7 @@ def test_asr_limited_once(tmp_path, monkeypatch):
 def test_pipeline_with_an_offset(tmp_path, monkeypatch):
     """The live pipeline (Segmenter, the energy VAD, the final layer) on a device with an offset: float32 in, the
     engine sent int16 at the offset (a tone of 1000 x1.25 is heard as tone 5), finalized."""
-    from test_backlog import DEVICE, flac, heard, rig, tone
+    from test_backlog import DEVICE, heard, rig, tone, wav
     from alldayrec import device_pipeline
     got = []
 
@@ -303,7 +303,7 @@ def test_pipeline_with_an_offset(tmp_path, monkeypatch):
     rig(tmp_path, monkeypatch, engine)
     gain.put(DEVICE, 0, 20 * math.log10(1.25))
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 900)
-    assert audio.save(DEVICE, int(t0.timestamp() * 1000), flac(np.concatenate([tone(0, 2), np.zeros(3 * SR, np.int16)])), "audio/flac")
+    assert audio.save(DEVICE, int(t0.timestamp() * 1000), wav(np.concatenate([tone(0, 2), np.zeros(3 * SR, np.int16)])), "audio/wav")
     db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=5)))
     finals = lambda: [r["text"] for r in db.sentences(core.iso(t0), core.iso(t0 + dt.timedelta(seconds=60)), source=DEVICE)]
 

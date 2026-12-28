@@ -14,7 +14,7 @@ import Foundation
 
 enum Ble {
   static func uuid(_ n: Int) -> CBUUID { CBUUID(string: String(format: "7c3e%04x-1a2b-4c5d-8e9f-6c6976657265", n)) }
-  static let store = uuid(0), time = uuid(1), ctrl = uuid(2), data = uuid(3), live = uuid(4)
+  static let store = uuid(0), time = uuid(1), ctrl = uuid(2), data = uuid(3), live = uuid(4), find = uuid(5)
   static let bas = CBUUID(string: "180F"), battery = CBUUID(string: "2A19")
   static let dis = CBUUID(string: "180A"), model = CBUUID(string: "2A24"), fwRev = CBUUID(string: "2A26")
   static let timeEveryMs: Int64 = 10 * 60_000  // the phone's clock into the stream again: the board's drifts
@@ -47,32 +47,57 @@ enum Ble {
   static func u32(_ b: [UInt8], _ at: Int) -> Int64 { Int64(Store.le(b, at, 4)) }
 
   /// What the recorder runs on, from its status read (firmware lr_power.h, byte 47): "battery", "charging" (a board that
-  /// cannot read its charger says so whenever it is on USB), "full"; nil: an older firmware.
-  static func charge(_ status: [UInt8]) -> String? {
-    status.count > 47 && status[47] < 3 ? ["battery", "charging", "full"][Int(status[47])] : nil
-  }
+  /// cannot read its charger says so whenever it is on USB), "full", "usb_idle" (on USB, charger idle / not charging);
+  /// nil: an older firmware or unknown state.
+  static func charge(_ status: [UInt8]) -> String? { Store.charge(status) }
+
+  /// Filtered / raw battery voltage from TIME bytes 55-56 / 57-58 (uint16 LE, mV); nil on older 55-byte firmware or 0.
+  static func batteryMv(_ status: [UInt8]) -> Int? { Store.batteryMv(status) }
+  static func rawBatteryMv(_ status: [UInt8]) -> Int? { Store.rawBatteryMv(status) }
   static let chargeEvery: TimeInterval = 5  // that byte read this often while no READ runs: a plug or unplug shows within seconds
 
   /// The card as the board sees it (byte 48 bits 1-3, firmware lr_store.h): "ok" (it records to it, or it is full or
-  /// lent), "none" (no card answers), "failing", "blank" (no file system: formatCard takes it), "formatting", "foreign"
+  /// busy), "none" (no card answers), "failing", "blank" (no file system: formatCard takes it), "formatting", "foreign"
   /// (GPT, or a FAT/exFAT volume it cannot mount: never formatted); nil: an older firmware.
   static func card(_ status: [UInt8]) -> String? {
     let c = status.count > 52 ? Int(status[48] >> 1 & 7) : 0
     return c >= 1 && c <= 6 ? ["ok", "none", "failing", "blank", "formatting", "foreign"][c - 1] : nil
   }
 
-  /// The card's state in a status read (bytes 6-7): 0 storing, else -errno (-16: lent as a USB disk).
+  /// The card's state in a status read (bytes 6-7): 0 storing, else -errno (-16: busy / legacy firmware card lent).
   static func store(_ status: [UInt8]) -> Int { Int(Int16(truncatingIfNeeded: Store.le(status, 6, 2))) }
 
-  /// What the USB disk switch says after CTRL 0x06 asked for `on`: `err` its answer (nil: none in 15 s), `store` the
-  /// card's state the board reports since. A slow card answers late (lend() flushes, closes and unmounts before it
-  /// answers; 10-13 BDAE went past 15 s and the app said it failed, a second tap took the disk back): no answer is not a
-  /// failure, the board's state is what the switch shows and the note says.
-  static func usbNote(on: Bool, err: Int?, store: Int) -> [String: Any]? {
-    if err == -107 { return ["code": "usbNoComputer"] }
-    if let err, err != 0 { return ["code": "usbFailed", "err": err] }
-    if (store == -16) != on { return ["code": on ? "usbNotYetOn" : "usbStillOn"] }  // no answer in time: the switch follows the board
-    return on ? ["code": "usbOn"] : nil
+  struct FindLogEntry: Equatable {
+    let device: String, text: String, level: String?, path: String, target: String, seconds: Int, ms: Int, error: String?
+  }
+
+  /// Aligned find/identify log entry for `DeviceLog.app(device, "find", ...)` (mirrors Ble.kt `findLogEntry`).
+  static func findLogEntry(path: String, target: String?, seconds: Int, ms: Int, error: String?, fallbackDevice: String) -> FindLogEntry {
+    let sec = max(0, min(60, seconds))
+    let elapsed = max(0, ms)
+    let trimmed = target?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let validName = (trimmed?.isEmpty == false) ? trimmed! : nil
+    let device = validName.map(Ble.tag) ?? fallbackDevice
+    let shownTarget = validName ?? fallbackDevice
+    let pathLabel = path == "bound" ? "已连链路" : "附近直连"
+    let action = sec > 0 ? "找录音豆（响 \(sec) 秒）" : "停止找录音豆"
+    let text: String
+    let level: String?
+    if let error {
+      text = "\(action)失败：\(shownTarget)（\(pathLabel)，\(error)，\(elapsed) ms）"
+      level = error == "cancelled" ? nil : "warn"
+    } else {
+      text = "\(action)：\(shownTarget)（\(pathLabel)，\(elapsed) ms）"
+      level = nil
+    }
+    return FindLogEntry(device: device, text: text, level: level, path: path, target: shownTarget, seconds: sec, ms: elapsed, error: error)
+  }
+
+  static func logFind(path: String, target: String?, seconds: Int, ms: Int, error: String?) {
+    let e = findLogEntry(path: path, target: target, seconds: seconds, ms: ms, error: error, fallbackDevice: DeviceLog.mine())
+    var fields: [String: Any] = ["path": e.path, "target": e.target, "seconds": e.seconds, "ms": e.ms, "ok": e.error == nil]
+    if let err = e.error { fields["error"] = err }
+    DeviceLog.app(e.device, "find", e.text, level: e.level, fields: fields)
   }
 
   static func log(_ s: String) { NSLog("live-record ble %@", s) }
@@ -97,9 +122,18 @@ final class Inbox<T> {
 
 /// The add-recorder page's list: the recorders around and the state each advertises; Feishu recorder beans too
 /// (BeanLink.swift), with the flags byte they advertise (a bean has no binding of ours to say: state 0).
-final class Nearby: NSObject, CBCentralManagerDelegate {
+final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private struct Seen { let name: String, rssi: Int, state: Int, mv: Int, card: Int, busy: Bool, at: Date; var flags = -1 }
+  private final class Identify {
+    let id: UUID, p: CBPeripheral, sec: UInt8, target: String?, t0: Date, done: (String?) -> Void
+    var timer: DispatchWorkItem?, finished = false
+    init(id: UUID, p: CBPeripheral, sec: UInt8, target: String?, t0: Date, done: @escaping (String?) -> Void) {
+      self.id = id; self.p = p; self.sec = sec; self.target = target; self.t0 = t0; self.done = done
+    }
+  }
   private var seen: [UUID: Seen] = [:]  // on q
+  private var peripherals: [UUID: CBPeripheral] = [:]  // on q
+  private var active: Identify?  // on q
   private let q = DispatchQueue(label: "nearby", autoreleaseFrequency: .workItem)
   private var central: CBCentralManager?
 
@@ -126,11 +160,90 @@ final class Nearby: NSObject, CBCentralManagerDelegate {
     // a non-connectable advertisement is a recorder connected to another phone, scan response or not
     let busy = (a[CBAdvertisementDataIsConnectable] as? Bool).map { !$0 } ?? old?.busy ?? false
     let mv = Ble.extra(a, 1), card = Ble.extra(a, 2)
+    peripherals[p.identifier] = p
     seen[p.identifier] = Seen(name: name, rssi: rssi.intValue == 127 ? old?.rssi ?? -100 : rssi.intValue, state: st >= 0 ? st : old?.state ?? -1,
                               mv: mv >= 0 ? mv * 20 : old?.mv ?? -1, card: card >= 0 ? card : old?.card ?? -1, busy: busy, at: Date())
   }
 
-  func stop() { q.sync { if central?.state == .poweredOn { central?.stopScan() }; central = nil } }
+  private func finish(_ err: String?) {
+    guard let req = active, !req.finished else { return }
+    req.finished = true
+    req.timer?.cancel()
+    req.timer = nil
+    active = nil
+    req.p.delegate = nil
+    central?.cancelPeripheralConnection(req.p)
+    let ms = max(0, Int(-req.t0.timeIntervalSinceNow * 1000))
+    DispatchQueue.main.async { req.done(err) }
+    Ble.logFind(path: "nearby", target: req.target, seconds: Int(req.sec), ms: ms, error: err)
+  }
+
+  /// Brief unencrypted GATT write to LR_FIND (7c3e0005) on any idle nearby recorder, then disconnect immediately.
+  func identify(_ address: String, seconds: Int, name: String? = nil, done: @escaping (String?) -> Void) {
+    q.async { [self] in
+      let t0 = Date()
+      let sec = UInt8(max(0, min(60, seconds)))
+      let uuid = UUID(uuidString: address)
+      let target = (name?.isEmpty == false ? name : nil) ?? uuid.flatMap { seen[$0]?.name }
+      guard let c = central, c.state == .poweredOn else {
+        DispatchQueue.main.async { done("bluetoothOff") }
+        Ble.logFind(path: "nearby", target: target, seconds: Int(sec), ms: 0, error: "bluetoothOff")
+        return
+      }
+      guard let uuid, let p = peripherals[uuid] ?? c.retrievePeripherals(withIdentifiers: [uuid]).first else {
+        DispatchQueue.main.async { done("findNotFound") }
+        Ble.logFind(path: "nearby", target: target, seconds: Int(sec), ms: max(0, Int(-t0.timeIntervalSinceNow * 1000)), error: "findNotFound")
+        return
+      }
+      finish("cancelled")
+      let req = Identify(id: uuid, p: p, sec: sec, target: target ?? p.name, t0: t0, done: done)
+      let t = DispatchWorkItem { [weak self] in self?.finish("findTimeout") }
+      req.timer = t
+      active = req
+      p.delegate = self
+      q.asyncAfter(deadline: .now() + 8, execute: t)
+      c.connect(p, options: nil)
+    }
+  }
+
+  func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
+    guard active?.id == p.identifier else { c.cancelPeripheralConnection(p); return }
+    p.discoverServices([Ble.store])
+  }
+
+  func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+    if active?.id == p.identifier { finish("findConnectFailed") }
+  }
+
+  func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+    if active?.id == p.identifier { finish("findConnectFailed") }
+  }
+
+  func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+    guard active?.id == p.identifier else { return }
+    guard error == nil, let s = p.services?.first(where: { $0.uuid == Ble.store }) else { finish("findUnsupported"); return }
+    p.discoverCharacteristics([Ble.find], for: s)
+  }
+
+  func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+    guard let req = active, req.id == p.identifier else { return }
+    guard error == nil, let ch = service.characteristics?.first(where: { $0.uuid == Ble.find }) else { finish("findUnsupported"); return }
+    p.writeValue(Data([req.sec]), for: ch, type: .withResponse)
+  }
+
+  func peripheral(_ p: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+    guard active?.id == p.identifier else { return }
+    finish(error == nil ? nil : "findWriteFailed")
+  }
+
+  func stop() {
+    q.sync {
+      finish("cancelled")
+      if central?.state == .poweredOn { central?.stopScan() }
+      central = nil
+      peripherals.removeAll()
+    }
+  }
 
   /// Seen in the last 5 s, nearest first; "address" is the peripheral identifier. One that can be bound only once its
   /// full name is known (its scan response; pieces go up under it): within a second for one not busy with a phone.
@@ -162,8 +275,6 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   @Shared var tag: String?             // the board's name as pieces carry it
   @Shared var files = 0                // pieces made
   @Shared var pausedUntil: Int64 = 0   // wall ms the recorder's pause ends (0: recording), as last known
-  @Shared var usbNote: [String: Any]?
-  private var usbAsk: (on: Bool, err: Int?)?  // the switch's last ask, until the board reports that state (status())
   @Shared var syncNote: [String: Any]?  // the last catch-up, for the app's recorder page
   @Shared var syncDoneKb: Int64 = 0    // the catch-up under way: taken of total (0 of 0: none)
   @Shared var syncTotalKb: Int64 = 0
@@ -486,7 +597,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       }
       live.clear(); ctrl.clear(); data.clear()
       syncDoneKb = 0; syncTotalKb = 0; syncLiveKb = 0
-      try subscribe(p, Ble.ctrl)  // replies to LIST/READ/DELETE and the app's USB disk switch
+      try subscribe(p, Ble.ctrl)  // replies to LIST/READ/DELETE/FORMAT
       try subscribe(p, Ble.data)
       try subscribe(p, Ble.live)  // before LIST: nothing the stream adds after it is missed
       var synced = try step("clock", "给设备对时") { try sync(p) }
@@ -559,7 +670,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
           if -lastAck.timeIntervalSinceNow >= Store.ackEvery { try ack() }
           if -lastPieces.timeIntervalSinceNow >= 0.5 { try pieces(m); lastPieces = Date() }
           if Recorder.now() - synced > Ble.timeEveryMs { try ack(); try endRead(p, m); synced = try sync(p) }
-          var changed = false  // plugged or unplugged, the card lent or back (the USB disk switch follows the board)
+          var changed = false  // plugged or unplugged, or card state changed
           // not while a READ is in flight: the backlog's DATA keeps the link; the minute's status reads it then
           if reading == nil && -lastCharge.timeIntervalSinceNow >= Ble.chargeEvery {
             lastCharge = Date()
@@ -623,7 +734,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                             "rssi": dbm ?? NSNull(),
                             "charge": Ble.charge(t) ?? NSNull(), "card": Ble.card(t) ?? NSNull(),
                             // the card's size as it answered, file system or not: formatCard's code
-                            "card_kb": t.count > 52 ? Ble.u32(t, 49) : NSNull(), "mic_gain_db": Store.micGainDb(t) ?? NSNull()]
+                            "card_kb": t.count > 52 ? Ble.u32(t, 49) : NSNull(), "mic_gain_db": Store.micGainDb(t) ?? NSNull(),
+                            "mv": Ble.batteryMv(t) ?? NSNull(), "raw_mv": Ble.rawBatteryMv(t) ?? NSNull()]
     if t.count >= 47 {
       let left = Int64(Int32(truncatingIfNeeded: Store.le(t, 43, 4)))
       pausedUntil = left > 0 ? Recorder.now() + left * 1000 : 0
@@ -632,10 +744,6 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       h[k] = (fresh ? nil : hw[k] as? String) ?? (try? read(p, Ble.dis, c)).map { String(decoding: $0, as: UTF8.self) } ?? NSNull()
     }
     hw = h
-    if let a = usbAsk {
-      usbNote = Ble.usbNote(on: a.on, err: a.err, store: s.store)
-      if a.err != nil || (s.store == -16) == a.on { usbAsk = nil }
-    }
     prefs.set(h["model"] as? String, forKey: "bleModel")  // for the page while not connected
     prefs.set(h["fw"] as? String, forKey: "bleFw")
     DispatchQueue.main.async { Dfu.back(h["fw"] as? String) }  // the first status after an update, for its log
@@ -657,6 +765,36 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       DeviceLog.app(tag ?? "", s > 0 ? "pause" : "resume", s > 0 ? "暂停录音 \(s % 60 == 0 ? "\(s / 60) 分钟" : "\(s) 秒")" : "恢复录音")
       Ble.log("pause \(s) s")
     }
+  }
+
+  /// Trigger or stop the Find-My-Recorder buzzer + dual-LED alert on the connected recorder (CTRL 0x22: 0 stop, 1..60 s).
+  /// Returns nil on success, or an error code ("notConnected", "findUnsupported", "findWriteFailed", "findTimeout").
+  func find(_ seconds: Int, logNotConnected: Bool = true) -> String? {
+    let t0 = Date()
+    let sec = UInt8(max(0, min(60, seconds)))
+    let target = prefs.string(forKey: "bleName") ?? tag
+    guard peripheral?.state == .connected else {
+      if logNotConnected { Ble.logFind(path: "bound", target: target, seconds: Int(sec), ms: 0, error: "notConnected") }
+      return "notConnected"
+    }
+    let done = DispatchSemaphore(value: 0)
+    var err: String? = "findTimeout"
+    jobs.put { [self] p in
+      defer { done.signal() }
+      let hasFind = p.p.services?.first(where: { $0.uuid == Ble.store })?.characteristics?.contains(where: { $0.uuid == Ble.find }) == true
+      if !hasFind { err = "findUnsupported"; return }
+      do {
+        try write(p, Ble.ctrl, [0x22, sec])
+        Ble.log("find \(sec) s")
+        err = nil
+      } catch {
+        err = "findWriteFailed"
+      }
+    }
+    let outErr = done.wait(timeout: .now() + 8) == .success ? err : "findTimeout"
+    let ms = max(0, Int(-t0.timeIntervalSinceNow * 1000))
+    Ble.logFind(path: "bound", target: target, seconds: Int(sec), ms: ms, error: outErr)
+    return outErr
   }
 
   /// Listening on this phone, or not. On, the session puts the phone's clock into the stream now: the lines go by the
@@ -684,18 +822,6 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       ok = (try? write(p, Ble.ctrl, [5, 1])) != nil
     }
     return done.wait(timeout: .now() + 20) == .success && ok
-  }
-
-  /// The board's SD card as a USB disk on the computer it is plugged into (CTRL 0x06), or back.
-  func usbDisk(_ on: Bool) {
-    guard peripheral?.state == .connected else { usbNote = ["code": "notConnected"]; return }
-    usbNote = ["code": on ? "usbSwitchingOn" : "usbSwitchingOff"]
-    jobs.put { [self] p in
-      let err = try reply(p, [6, on ? 1 : 0], 0x86).map { Int(Int8(bitPattern: $0[5])) }
-      Ble.log("usb disk \(on): \(err.map { "\($0)" } ?? "no answer")")
-      usbAsk = (on, err)
-      _ = try status(p, prefs.string(forKey: "bleName") ?? p.p.identifier.uuidString)  // the note and the switch from what it reports
-    }
   }
 
   /// A card with no file system (hw card "blank") formatted by the board (CTRL 0x09, its card_kb as the code): its

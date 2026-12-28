@@ -1,5 +1,4 @@
-// node --experimental-strip-types router.check.ts: a page whose chunk a deploy removed loads the page anew at its
-// target, once (#327: a WebView open since before the deploy tapped 日志 and nothing happened).
+// node --experimental-strip-types router.check.ts: People links and recovery from stale chunks (#327).
 import assert from "node:assert/strict";
 import { createServer } from "vite-plus";
 
@@ -8,6 +7,15 @@ const assigned: string[] = [];
 const logged: unknown[] = [];
 console.error = (e: unknown) => void logged.push(e);
 const stored = new Map<string, string>();
+const history = {
+  state: null as unknown,
+  pushState(state: unknown) {
+    this.state = state;
+  },
+  replaceState(state: unknown) {
+    this.state = state;
+  },
+};
 const loc = {
   protocol: "https:",
   host: "example.test",
@@ -18,14 +26,14 @@ const loc = {
 };
 Object.assign(globalThis, {
   window: {
-    history: { state: null, pushState() {}, replaceState() {} },
+    history,
     location: loc,
     addEventListener() {},
     removeEventListener() {},
     scrollTo() {},
   },
   location: loc,
-  history: { state: null, pushState() {}, replaceState() {} },
+  history,
   document: {
     title: "",
     documentElement: {},
@@ -58,6 +66,17 @@ const server = await createServer({
 });
 try {
   const { router } = await server.ssrLoadModule("/src/router.ts");
+  const { personLink } = await server.ssrLoadModule("/src/lib/people.ts");
+  // Bookmarks with punctuation must select exactly that person in the same People view.
+  const name = "Example #2 + / 范例";
+  const bookmark = "/p/" + encodeURIComponent(name);
+  assert.deepEqual(personLink(name), { path: "/speakers", query: { person: name } });
+  await router.push(bookmark);
+  const people = router.currentRoute.value;
+  assert.equal(people.path, "/speakers");
+  assert.equal(people.query.person, name);
+  assert.equal(people.matched[0], router.resolve("/speakers").matched[0]);
+  assert.equal(router.resolve(people.fullPath).query.person, name);
   await router.push("/progress");
   await router.push("/device/LR-N4-0001").catch(() => {});
   assert.deepEqual(assigned, ["/device/LR-N4-0001"], "the page is loaded anew at the log's URL");
@@ -88,7 +107,18 @@ try {
     logged.map((e) => (e as Error).message),
     ["render failed"],
   );
+  // The app passes just the path to another tab. Keep the name in it until the receiving
+  // WebView opens the link as its first navigation and selects the person.
+  Object.defineProperty(globalThis, "navigator", { value: { userAgent: "AllDayRecApp/1 (ios)" } });
+  server.environments.ssr.moduleGraph.invalidateAll();
+  const { router: app } = await server.ssrLoadModule("/src/router.ts");
+  const { personLink: appLink } = await server.ssrLoadModule("/src/lib/people.ts");
+  await app.push(bookmark);
+  assert.equal(app.currentRoute.value.fullPath, people.fullPath);
+  await app.push("/c/one");
+  await app.push(appLink(name));
+  assert.equal(app.currentRoute.value.path, bookmark);
 } finally {
   await server.close();
 }
-console.log("router check ok: a stale chunk reloads its target once");
+console.log("router check ok: person bookmarks and stale chunk recovery");

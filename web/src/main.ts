@@ -3,6 +3,8 @@ import App from "./App.vue";
 import { i18n, setLang } from "./i18n";
 import { get } from "./lib/api";
 import { inApp } from "./lib/app";
+import { installSelectionGuard } from "./lib/selection";
+import { installWebPerf } from "./lib/webPerf";
 import { router } from "./router";
 import "./style.css";
 
@@ -10,6 +12,7 @@ import "./style.css";
 if (inApp) document.documentElement.classList.add("in-app");
 // iOS WebKit applies :active (style.css's press feedback) on a touch only where some touch listener is
 document.addEventListener("touchstart", () => {}, { passive: true });
+installSelectionGuard();
 // the online demo (vp build --mode demo): its snapshot, clock and socket in place before anything asks (demo.ts)
 if (import.meta.env.MODE === "demo") await import("./demo");
 // the language picked on 我的 in this browser; none: the browser's, then the tenant's (what the models write in)
@@ -22,4 +25,6 @@ if (picked !== "en" && picked !== "zh")
     (r) => setLang(r.lang),
     () => {},
   );
-createApp(App).use(router).use(i18n).mount("#app");
+const app = createApp(App).use(router).use(i18n);
+installWebPerf(app, router);
+app.mount("#app");

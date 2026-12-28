@@ -8,13 +8,119 @@ config OMI_CODEC_OPUS
         "Enable the Opus audio codec support."
     default n
 
+config LR_OPUS_BITRATE
+    int "Opus target bitrate in bps (default 32000; R2C uses 20000 for ~60% longer 8 MB NOR storage)"
+    depends on OMI_CODEC_OPUS
+    range 12000 64000
+    default 32000
+
+config LR_OPUS_COMPLEXITY
+    int "Opus CELT encoder complexity (0..10; default 3)"
+    depends on OMI_CODEC_OPUS
+    range 0 10
+    default 3
+
+config LR_OFFLINE_VAD
+    bool "Offline silence gating (VAD): skip flash writes during silence when no phone follows LIVE (300 ms pre-roll, 2.5 s hangover); runs post-codec unless LR_PRECODEC_VAD is enabled"
+    depends on OMI_ENABLE_OFFLINE_STORAGE
+    default n
+
+config LR_PRECODEC_VAD
+    bool "Pre-codec VAD: run adaptive silence gate before Opus encoding (300 ms lossless 16-bit PCM pre-roll, saves Opus CPU during silence and unbound/paused states)"
+    depends on LR_OFFLINE_VAD || LR_ONLINE_VAD
+    default y if LR_ONLINE_VAD
+    default n
+
+config LR_ONLINE_VAD
+    bool "Online pre-codec silence gating (VAD): also skip Opus encoding and BLE LIVE TX during silence while a phone follows LIVE (300 ms lossless PCM pre-roll, 2.5 s hangover, periodic 100 ms keepalive)"
+    depends on OMI_ENABLE_OFFLINE_STORAGE
+    select LR_PRECODEC_VAD
+    default n
+
+config LR_VAD_KEEPALIVE_S
+    int "Online VAD silence keepalive interval in seconds (100 ms comfort-silence burst so phone slicing and server finalization advance; 0 disables)"
+    depends on LR_ONLINE_VAD
+    range 0 300
+    default 30
+
+config LR_SPIM3_PM
+    bool "Suspend SPIM3 between flash bursts (nRF52840 Errata 195 workaround + non-blocking NOR page-program poll)"
+    depends on LR_NOR || LR_NAND
+    default y
+
+config LR_BLE_BONDED_ADV_MIN
+    int "Connectable BLE advertising min interval when bonded (0.625 ms units; 160 = 100 ms, 1200 = 750 ms)"
+    range 160 1600
+    default 160
+
+config LR_BLE_BONDED_ADV_MAX
+    int "Connectable BLE advertising max interval when bonded (0.625 ms units; 240 = 150 ms, 1600 = 1000 ms)"
+    range 160 1920
+    default 240
+
+config LR_CARD_EVERY_MS
+    int "Offline store: flush queued batches to storage at least this often in ms (default 10000)"
+    depends on OMI_ENABLE_OFFLINE_STORAGE
+    range 1000 60000
+    default 10000
+
+config LR_BATTERY_REFRESH_MS
+    int "Battery ADC / BAS refresh interval in ms (default 15000)"
+    depends on OMI_ENABLE_BATTERY
+    range 5000 120000
+    default 15000
+
+config LR_POWER_REUSE_ADC
+    bool "Reuse the latest fresh battery ADC reading in lr_power minute check instead of taking a second conversion"
+    depends on OMI_ENABLE_BATTERY
+    default n
+
+config LR_POWER_TRACE_BATCH
+    bool "Batch healthy minute POWER log records into the 5-minute flash flush instead of urgent-flushing every minute"
+    depends on LR_POWER_TRACE
+    default n
+
+config LR_MAIN_LOOP_BATT_MS
+    int "Main loop poll interval in ms while on battery (default 250; USB stays 250 ms)"
+    depends on LR_CHARGE_LED_CUE
+    range 250 5000
+    default 250
+
+config LR_BLE_LONG_INTERVAL
+    bool "BLE long connection interval in steady-state live streaming (holds central's fast initial interval during pairing/discovery, switches to 15 ms FAST for READ catch-up and DFU, with iOS/Android rejection fallback and LIVE MTU coalescing)"
+    default n
+
+config LR_BLE_SLOW_MIN_INT
+    int "Steady-state BLE min connection interval (1.25 ms units; default 120 = 150 ms, multiple of 15 ms for iOS)"
+    depends on LR_BLE_LONG_INTERVAL
+    range 12 320
+    default 120
+
+config LR_BLE_SLOW_MAX_INT
+    int "Steady-state BLE max connection interval (1.25 ms units; default 144 = 180 ms, >= min + 15 ms for iOS)"
+    depends on LR_BLE_LONG_INTERVAL
+    range 12 320
+    default 144
+
+config LR_BLE_SLOW_LATENCY
+    int "Steady-state BLE peripheral latency (events skipped when no TX data; default 2 -> 450-540 ms silent wakeup, auto-falls back to 0 if rejected)"
+    depends on LR_BLE_LONG_INTERVAL
+    range 0 30
+    default 2
+
+config LR_BLE_SLOW_TIMEOUT
+    int "Steady-state BLE supervision timeout (10 ms units; default 400 = 4000 ms, within iOS 2-6 s rule)"
+    depends on LR_BLE_LONG_INTERVAL
+    range 200 600
+    default 400
+
 config OMI_ENABLE_OFFLINE_STORAGE
 	bool "Offline SD Card Storage"
-    select DISK_ACCESS if !LR_NAND
+    select DISK_ACCESS if !LR_NAND && !LR_NOR
     select FILE_SYSTEM
-    select FAT_FILESYSTEM_ELM if !LR_NAND
-    select FS_FATFS_MOUNT_MKFS if !LR_NAND
-    select FS_FATFS_EXFAT if !LR_NAND
+    select FAT_FILESYSTEM_ELM if !LR_NAND && !LR_NOR
+    select FS_FATFS_MOUNT_MKFS if !LR_NAND && !LR_NOR
+    select FS_FATFS_EXFAT if !LR_NAND && !LR_NOR
     help
         "Enable the offline storage support. Requires a SD Card."
 	default n
@@ -25,11 +131,24 @@ config LR_NAND
     select SPI
     help
         The record stream's files as a ring log on the chip (nand_log.c, docs/nand-store.md), at /SD: as on a card.
-        No USB disk (CTRL 0x06 answers -ENOTSUP), no FORMAT.
+        No FORMAT.
 
 config LR_NAND_SPI_HZ
     int "NAND SPI clock (Hz)"
     depends on LR_NAND
+    default 16000000
+
+config LR_NOR
+    bool "A bare SPI NOR flash (GD25Q64ESIG 8 MB / W25Q128JV 16 MB) on SPIM3 in place of the SD card"
+    depends on OMI_ENABLE_OFFLINE_STORAGE && !LR_NAND
+    select SPI
+    help
+        The record stream's files as a 4 KB-sector ring log on the SPI NOR chip (nor_log.c, nor_card.c), at /SD: as on a card.
+        No FORMAT.
+
+config LR_NOR_SPI_HZ
+    int "NOR SPI clock (Hz)"
+    depends on LR_NOR
     default 16000000
 
 config OMI_ENABLE_ACCELEROMETER
@@ -169,6 +288,11 @@ config LR_RAW_PCM
 
 config LR_ONE_LED
     bool "One LED (the ProMicro's P0.15, led2): the status as short flashes (led_code.h) instead of the XIAO's RGB"
+    default n
+
+config LR_CHARGE_LED_CUE
+    bool "R2C dual-color charging LED (NRF_PWM1 red breathing while charging, steady green when full) + USB plug/unplug buzzer cues (1 beep in, 2 beeps out)"
+    depends on LR_ONE_LED && LR_BUZZER
     default n
 
 config OMI_ENABLE_USB

@@ -47,11 +47,13 @@ const EMPTY = new Map<string, unknown>([
   ["voice-check", { card: null }],
 ]);
 
-// GET /api/search as db.search does it, over every closed conversation (limit 0): q in its summary (any case) or in
-// one of its sentences (as written), every day's sentences fetched at the first q
+// GET /api/search as db.search does it, over every closed conversation (limit 0): case-insensitive multi-term AND
+// over summary and sentences, with Top-2 highlighted sentence hits and relevance/time sorting; every day's sentences
+// fetched at the first q.
 const got = (key: string) => realFetch(snap(key)).then((r) => r.json());
 let all: Promise<
   {
+    id: string;
     start: string;
     end: string;
     device: string | null;
@@ -60,35 +62,85 @@ let all: Promise<
   }[]
 >;
 let spoken: Promise<Row[]>;
+function demoSpans(text: string, terms: string[]): [number, number][] {
+  const low = text.toLowerCase();
+  const spans: [number, number][] = [];
+  for (const term of terms) {
+    if (!term) continue;
+    let pos = 0;
+    while ((pos = low.indexOf(term, pos)) !== -1) {
+      spans.push([pos, pos + term.length]);
+      pos += term.length;
+    }
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [];
+  for (const [a, b] of spans) {
+    const last = merged.at(-1);
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+    else merged.push([a, b]);
+  }
+  return merged;
+}
 async function search(p: URLSearchParams) {
   all ??= got("search?limit=0");
-  const [q, tag, who, after, before] = ["q", "tag", "who", "after", "before"].map(
+  const [q, tag, who, after, before, sort] = ["q", "tag", "who", "after", "before", "sort"].map(
     (k) => p.get(k) ?? "",
   );
   const words = (s: Record<string, unknown> | null | undefined) =>
-    JSON.stringify([s?.title, s?.summary, s?.tags, s?.todos, s?.decisions]).toLowerCase();
+    JSON.stringify([s?.title, s?.summary, s?.tags, s?.topics, s?.todos, s?.decisions]).toLowerCase();
   const n = Number(p.get("limit") ?? 30);
-  const hits = q
-    ? (
-        await (spoken ??= got("days").then((days: string[]) =>
-          Promise.all(days.map((d) => got(`sentences?date=${d}`))).then((a) => a.flat()),
-        ))
-      ).filter((r) => r.text?.includes(q))
+  const qTrim = q.trim();
+  const terms = qTrim ? qTrim.toLowerCase().split(/\s+/).filter(Boolean) : [];
+  const allRows = terms.length
+    ? await (spoken ??= got("days").then((days: string[]) =>
+        Promise.all(days.map((d) => got(`sentences?date=${d}`))).then((a) => a.flat()),
+      ))
     : [];
-  return (await all)
-    .filter(
-      (c) =>
-        (!after || c.start >= after) &&
-        (!before || c.start < before) &&
-        (!who || c.participants.includes(who)) &&
-        (!tag || (c.summary?.tags as string[] | undefined)?.includes(tag)) &&
-        (!q ||
-          words(c.summary).includes(q.toLowerCase()) ||
-          hits.some(
-            (r) => r.start >= c.start && r.start <= c.end && (!c.device || r.source === c.device),
-          )),
-    )
-    .slice(0, n > 0 ? n : undefined);
+  const matchedRows = terms.length
+    ? allRows.filter((r) => {
+        const low = (r.text ?? "").toLowerCase();
+        return terms.every((t) => low.includes(t));
+      })
+    : [];
+  const base = (await all).filter(
+    (c) =>
+      (!after || c.start >= after) &&
+      (!before || c.start < before) &&
+      (!who || c.participants.includes(who)) &&
+      (!tag || (c.summary?.tags as string[] | undefined)?.includes(tag)),
+  );
+  if (!terms.length) return base.slice(0, n > 0 ? n : undefined);
+
+  const scored: { conv: Record<string, unknown>; score: number; start: string }[] = [];
+  for (const c of base) {
+    const meta = words(c.summary);
+    const metaHit = terms.every((t) => meta.includes(t));
+    const titleHit =
+      typeof c.summary?.title === "string" &&
+      terms.every((t) => (c.summary!.title as string).toLowerCase().includes(t));
+    const cRows = matchedRows.filter(
+      (r) => r.start >= c.start && r.start <= c.end && (!c.device || r.source === c.device),
+    );
+    if (!metaHit && !cRows.length) continue;
+    const hits = cRows.slice(0, 2).map((r) => ({
+      id: r.id,
+      start: r.start,
+      end: r.end,
+      speaker: r.speaker ?? null,
+      text: r.text ?? "",
+      spans: demoSpans(r.text ?? "", terms),
+      fuzzy: false,
+    }));
+    const score = (titleHit ? 4 : metaHit ? 2 : 0) + Math.min(cRows.length, 5);
+    scored.push({ conv: { ...c, hits }, score, start: c.start });
+  }
+  if ((sort || "relevance") === "time") {
+    scored.sort((a, b) => (a.start < b.start ? 1 : -1));
+  } else {
+    scored.sort((a, b) => b.score - a.score || (a.start < b.start ? 1 : -1));
+  }
+  return scored.slice(0, n > 0 ? n : undefined).map((x) => x.conv);
 }
 
 window.fetch = async (input, init) => {

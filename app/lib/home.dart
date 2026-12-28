@@ -1,15 +1,20 @@
 // Application navigation and shared recording lifecycle; pages receive the live settings/status.
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
+import 'app_link.dart';
+import 'audio_progress.dart';
 import 'consent.dart';
 import 'debug_server.dart';
+import 'find_recorders_page.dart';
 import 'l10n/app_localizations.dart';
 import 'page_widgets.dart';
 import 'add_recorder_page.dart';
@@ -19,8 +24,11 @@ import 'recorder_page.dart';
 import 'recorder_status.dart';
 import 'settings.dart';
 import 'settings_page.dart';
+import 'telemetry.dart';
 import 'update.dart';
 import 'upload_page.dart';
+import 'web_perf.dart';
+import 'web_skeleton.dart';
 
 /// Debug builds: `--dart-define=FAKE_STATUS=recording` (or syncing, fetching, beanHeld, beanWaiting, beanFilling, beanWifi, paused, disconnected, pausedAway, low,
 /// charging, mic, warning) shows that canned status instead of the recorder's, for screenshots of the chip and its panel.
@@ -89,12 +97,87 @@ NavigationDecision navigation(NavigationRequest r, String server, void Function(
   return NavigationDecision.prevent;
 }
 
+/// Why WebView cache, cookies and localStorage snapshots must be cleared before loading.
+enum WebCleanupReason { none, serverChanged, accountChanged, signedOut }
+
+String _normalizeServer(String server) => server.trim().replaceFirst(RegExp(r'/+$'), '');
+
+/// Decide whether changing from (previousServer, previousToken) to (nextServer, nextToken) requires
+/// clearing WebView HTTP cache, cookies and localStorage snapshots to prevent cross-account contamination.
+WebCleanupReason webCleanupReason({
+  required String previousServer,
+  required String previousToken,
+  required String nextServer,
+  required String nextToken,
+}) {
+  final prevServer = _normalizeServer(previousServer);
+  final currServer = _normalizeServer(nextServer);
+  final prevToken = previousToken.trim();
+  final currToken = nextToken.trim();
+  final hadSession = prevServer.isNotEmpty && prevToken.isNotEmpty;
+  final hasSession = currServer.isNotEmpty && currToken.isNotEmpty;
+  if (hadSession && !hasSession) return WebCleanupReason.signedOut;
+  if (!hadSession) return WebCleanupReason.none;
+  if (prevServer != currServer) return WebCleanupReason.serverChanged;
+  if (prevToken != currToken) return WebCleanupReason.accountChanged;
+  return WebCleanupReason.none;
+}
+
+/// Decides which web tab to load on cold start, tab switch, or idle prewarm.
+/// Cold start only loads the currently visible tab. Once that tab finishes, passive background tabs
+/// (People / tab 2) may prewarm on idle, while Live (tab 1) loads on demand or deep link so sitting
+/// on Timeline does not activate live-watch short-slice mode on the server.
+class TabLoadPolicy {
+  static const int tabCount = 3;
+  static const List<int> idlePrewarmTabs = [2];
+
+  /// Tab to load immediately on startup; null if the active tab is native (Me).
+  static int? initialTab(int currentPage) => currentPage >= 0 && currentPage < tabCount ? currentPage : null;
+
+  /// Next unloaded passive tab eligible for idle prewarm after the primary tab is ready.
+  static int? nextPrewarmTab(List<bool> requested, {required int activePage, required bool inForeground}) {
+    if (!inForeground) return null;
+    for (final i in idlePrewarmTabs) {
+      if (i != activePage && i >= 0 && i < requested.length && !requested[i]) return i;
+    }
+    return null;
+  }
+}
+
+/// Conditional `GET /` with `If-None-Match` to detect a server frontend deploy when returning to the app.
+/// Returns the new ETag when entry HTML changed, or null when unchanged (304) or unreachable.
+Future<String?> probePageEtag(String server, String token, {String? currentEtag, http.Client? client}) async {
+  final base = _normalizeServer(server);
+  if (base.isEmpty || token.trim().isEmpty) return null;
+  final owned = client == null;
+  final c = client ?? http.Client();
+  try {
+    final req = http.Request('GET', Uri.parse('$base/'))
+      ..headers['Authorization'] = 'Bearer ${token.trim()}'
+      ..followRedirects = false;
+    if (currentEtag != null && currentEtag.isNotEmpty) {
+      req.headers['If-None-Match'] = currentEtag;
+    }
+    final res = await c.send(req).timeout(const Duration(seconds: 5));
+    await res.stream.drain<void>();
+    if (res.statusCode == 304 || res.statusCode != 200) return null;
+    final etag = res.headers['etag']?.trim();
+    if (etag == null || etag.isEmpty || etag == currentEtag) return null;
+    return etag;
+  } catch (_) {
+    return null;
+  } finally {
+    if (owned) c.close();
+  }
+}
+
 /// A tab's page load. All three tabs stayed blank after a first sign-in, most likely their first loads failed under a
 /// system prompt (国行 「允许使用无线数据」), and refresh's reload() does nothing for a page never loaded: such a tab is
 /// loaded again from its address, by itself with a backoff, on coming back to the front, or by a tap on its cover.
 class WebLoad {
   bool loaded = false;  // its page finished once: reload() works from here on
   bool failed = false;  // the last main-frame load failed: the 「加载失败，点重试」 cover shows
+  bool recovering = false;  // reloading after webContentProcessTerminated or an explicit user retry
   bool _error = false;  // an error in the load under way (Android still calls onPageFinished after one)
   int attempts = 0;  // retries by itself since the last success, return to the front or tap
   Timer? timer;  // the next of those
@@ -103,22 +186,44 @@ class WebLoad {
   void started() => _error = false;
 
   /// Its load was sent off the server (navigation()): failed, as a load error.
-  void blocked() => _error = failed = true;
+  void blocked() {
+    _error = failed = true;
+    recovering = false;
+  }
 
   /// A main-frame error; false for one that is no failed load: a navigation cut short by another (iOS -999 cancelled,
   /// WebKit 102 interrupted) or iOS ending the web process (handled on its own).
   bool error(WebResourceError e) {
     if (e.isForMainFrame == false || e.errorType == WebResourceErrorType.webContentProcessTerminated) return false;
     if (e.errorCode == -999 || e.errorCode == 102) return false;
+    recovering = false;
     return _error = failed = true;
+  }
+
+  /// iOS reclaimed the WebView content process: cover with native skeleton until the reload finishes.
+  void terminated() {
+    recovering = true;
+    failed = false;
+    _error = false;
+  }
+
+  /// Explicit tap on retry/refresh: clear the error cover and show the skeleton while reloading.
+  void retrying() {
+    failed = false;
+    recovering = true;
+    _error = false;
   }
 
   void finished() {
     if (_error) return;
     loaded = true;
     failed = false;
+    recovering = false;
     attempts = 0;
   }
+
+  /// Native skeleton covers initial load and WebContent process recovery, never the error/offline cover.
+  bool get showSkeleton => !failed && (!loaded || recovering);
 
   /// Retried on coming back to the front: not loaded yet (a load may hang without an error), or failed.
   bool get unsettled => !loaded || failed;
@@ -153,34 +258,62 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   bool stopping = false;
   int page = 0;  // the bottom bar's: 0 时间线, 1 实时, 2 人物 (web pages), 3 我的 (its entries open over it)
   final webs = <WebViewController?>[null, null, null];  // one per web page: each keeps its scroll while another is shown
+  final _tabRequested = <bool>[false, false, false];  // lazy tab loading: true once a tab has started loading
+  final _tabPaths = List<String>.of(paths);  // active path per tab (preserved across retries / deep-link _follow)
   // WebViews whose page iOS took away while the app was in the background (it reclaims web processes idle for hours:
-  // the three tabs stayed blank, 10-25): loaded again when the app comes back to the front
+  // the three tabs stayed blank, 10-25): loaded again when visible / resumed
   final dropped = <WebViewController>{};
+  final _modalReloads = <WebViewController, VoidCallback>{};  // non-tab modal WebViews (/me) awaiting foreground recovery
   final loads = [WebLoad(), WebLoad(), WebLoad()];  // the tabs' page loads
+  final webPerf = WebPerfTracker();  // opt-in WebView profiling bridge (web_perf.dart, off by default)
   Timer? ticker;
+  Timer? _prewarmTimer;
   int ticks = 0;
   String version = '';
   final updates = GlobalKey<UpdateBannerState>();  // 我的 › 检查更新 asks the banner
   // the WebViews' user agent: the system's with AllDayRecApp/<version> (android|ios), so a page knows it is in the app
-  // (web lib/app.ts; iOS's WebView says nothing of it by itself); set before their first load (_loadWeb)
+  // (web lib/app.ts; iOS's WebView says nothing of it by itself); set before their first load
   String? ua;
+  Future<void>? _uaFuture;
+  String? _pendingLink;  // a Live Activity tap waiting for settings to load
+  String _activeServer = '', _activeToken = '';  // last committed session identity for cleanup detection
+  String? _pageEtag;  // entry HTML ETag for detecting frontend deploys on app resume
+  int _sessionGen = 0;  // bumped on cleanup/account switch to ignore stale async work
 
   static const paths = ['/', '/live', '/speakers'];
+  static const prewarmDelay = Duration(seconds: 2);
+
+  bool get _signedIn => settings != null && settings!.server.trim().isNotEmpty && settings!.token.trim().isNotEmpty;
 
   @override
   void initState() {
     super.initState();
     debugServer.onUnbound = () => _setSource('mic');  // as the recorder page's unbinding
     WidgetsBinding.instance.addObserver(this);
-    Settings.load().then((s) {
+    BeanSlowDismissed.load();
+    Recorder.listenLinks(_onDeepLink);
+    _consumePendingLink();
+    Settings.load().then((s) async {
+      if (!mounted) return;
+      webPerf.configure(server: s.server, auth: s.token);
+      await webPerf.loadCached();
       if (!mounted) return;
       setState(() {
         settings = s;
-        _loadWeb();
+        _activeServer = s.server;
+        _activeToken = s.token;
       });
+      // Apply any cold-start deep link (e.g. alldayrec://live) before deciding which tab to load first.
+      await _consumePendingLink();
+      if (!mounted) return;
+      _loadActiveTab();
       _slices();
     });
-    Recorder.version().then((v) => mounted ? setState(() => version = v) : null);
+    Recorder.version().then((v) {
+      if (!mounted) return;
+      if (settings != null) webPerf.configure(server: settings!.server, auth: settings!.token, appVer: v);
+      setState(() => version = v);
+    });
     if (defaultTargetPlatform == TargetPlatform.android) Recorder.cleaned().then((at) => at != null && mounted ? _cleaned(at) : null);
     ticker = Timer.periodic(const Duration(seconds: 2), (_) async {  // the service may be running from before this UI opened
       if (fakeStatus.isNotEmpty) return setState(() => status = cannedStatus(fakeStatus));
@@ -209,9 +342,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   @override
   void dispose() {
     ticker?.cancel();
+    _prewarmTimer?.cancel();
+    _cancelShare();
     for (final w in loads) {
       w.timer?.cancel();
     }
+    webPerf.dispose();
     rev.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -223,26 +359,50 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     Recorder.foreground(state == AppLifecycleState.resumed);
+    webPerf.onLifecycle(state);
     if (state == AppLifecycleState.resumed) {
+      _consumePendingLink();
       _slices();
       debugServer.resume();
-      for (final c in dropped) {
-        c.reload();
+      unawaited(Telemetry.instance.onAppResumed());
+      // Reload only the currently visible tab right away if iOS dropped it or its load was unsettled;
+      // background tabs reload lazily when the user switches to them.
+      if (page < webs.length && _signedIn) {
+        final w = webs[page];
+        if (w != null && dropped.remove(w)) {
+          setState(() => loads[page].terminated());
+          _load(page, trigger: 'resume_reload');
+        } else if (w != null && loads[page].unsettled) {
+          _retry(page);
+        }
       }
-      dropped.clear();
-      // a tab not loaded yet (a system prompt over the first launch, the network back): again now, its retries afresh
-      for (var i = 0; i < webs.length; i++) {
-        if (webs[i] != null && loads[i].unsettled) _retry(i);
+      // Also reload any active non-tab modal WebViews (e.g. /me opened from Me tab) reclaimed in the background.
+      final modalDropped = dropped.where((c) => !webs.contains(c)).toList();
+      for (final c in modalDropped) {
+        dropped.remove(c);
+        final reload = _modalReloads.remove(c);
+        if (reload != null) {
+          reload();
+        } else {
+          c.reload();
+        }
+      }
+      if (_signedIn && loads.any((w) => w.loaded)) {
+        unawaited(_syncPageEtag(reloadOnChange: true));
       }
     }
-    if (state == AppLifecycleState.paused) Recorder.listen(false);  // listening is for the app in front only
+    if (state == AppLifecycleState.paused) {
+      _prewarmTimer?.cancel();
+      Recorder.listen(false);  // listening is for the app in front only
+    }
   }
 
   /// Ask the server for piece lengths; a running recorder switches to them at its next piece.
   Future<void> _slices() async {
     final s = settings;
     if (s == null) return;
-    final got = await Slices.fetch(s);
+    webPerf.configure(server: s.server, auth: s.token, appVer: version);
+    final got = await Slices.fetch(s, onClientPerf: (on) => webPerf.setEnabled(on));
     if (got != null && running) await Recorder.slices(got);
   }
 
@@ -269,19 +429,29 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// A tab's WebView went to another tab's page (实时's last conversation opens in 时间线): that tab shows it, and this one
   /// steps back to where it was. A page is a tab, not a place inside one.
   void _follow(int tab, String url) {
-    final to = _tabOf(Uri.parse(url).path);
+    final uri = Uri.parse(url);
+    final to = _tabOf(uri.path);
     if (to == null || to == tab) return;
-    if (to < webs.length) (webs[to] ??= _web(tab: to)).loadRequest(_url(Uri.parse(url).path));
+    if (to < webs.length) {
+      final target = uri.hasQuery ? '${uri.path}?${uri.query}' : uri.path;
+      unawaited(_ensureTabLoaded(to, path: target));
+    }
     _show(to);
     final c = webs[tab]!;
     c.canGoBack().then((b) => b ? c.goBack() : c.loadRequest(_url(paths[tab])));
   }
 
-  WebViewController _web({int? tab}) {
+  WebViewController _web({
+    int? tab,
+    WebLoad? modalLoad,
+    VoidCallback? onModalChanged,
+    VoidCallback? onModalReload,
+  }) {
     // the web pages play audio from script (the conversation player's next window, a seek): no tap needed for that
     // the microphone for a page's getUserMedia (问 AI's hold-to-talk, /record) once the app has it: Android's WebView
     // refuses without this, iOS's would ask again for each page on top of the app's own prompt
     late final WebViewController c;
+    WebLoad? currentLoad() => tab != null ? loads[tab] : modalLoad;
     c = WebViewController.fromPlatformCreationParams(
         WebViewPlatform.instance is WebKitWebViewPlatform
             ? WebKitWebViewControllerCreationParams(allowsInlineMediaPlayback: true, mediaTypesRequiringUserAction: const {})
@@ -291,7 +461,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           final ok = own && r.types.difference({WebViewPermissionResourceType.microphone}).isEmpty && mounted && await micPermission(context);
           ok ? r.grant() : r.deny();
         });
-    c.setBackgroundColor(Colors.transparent);  // the scaffold shows through until the page paints (no white flash in dark mode)
+    c.setBackgroundColor(Colors.transparent);  // the scaffold/skeleton shows through until the page paints (no white flash)
     final p = c.platform;
     if (p is AndroidWebViewController) {
       p.setMediaPlaybackRequiresUserGesture(false);
@@ -303,58 +473,214 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (ua != null) c.setUserAgent(ua);
     return c
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..clearCache()  // the page changes with server deploys
+      // Keep the WebView HTTP cache intact across launches: index.html uses no-cache + ETag (304) and
+      // hashed /assets/* are immutable. Cache, cookies and snapshots are cleared only on server/account switch or logout.
       // the app's own pages from a page's button (web lib/app.ts openNative)
       ..addJavaScriptChannel('AllDayRec', onMessageReceived: (m) async {
         if (sameOrigin(await c.currentUrl(), settings?.server ?? '')) _native(m.message);
       })
+      ..addJavaScriptChannel('AllDayRecPerf', onMessageReceived: (m) async {
+        if (tab != null && sameOrigin(await c.currentUrl(), settings?.server ?? '')) {
+          webPerf.onWebMessage(tab, _tabPaths[tab], m.message);
+        }
+      })
       // the web page hides its own navigation in the app: it reads ua; an older server's page only Android's own mark
       ..setNavigationDelegate(NavigationDelegate(
-          onNavigationRequest: (r) => navigation(r, settings?.server ?? '', (u) => Recorder.open(u).ignore(),
-              loaded: tab == null || loads[tab].loaded,
-              failed: tab == null ? null : () {
-                loads[tab].blocked();
-                if (mounted) _failed(tab);
-              }),
-          onPageStarted: tab == null ? null : (_) => loads[tab].started(),
-          onPageFinished: (_) {
+          onNavigationRequest: (r) {
+            final wLoad = currentLoad();
+            return navigation(r, settings?.server ?? '', (u) => Recorder.open(u).ignore(),
+                loaded: wLoad == null || wLoad.loaded,
+                failed: wLoad == null ? null : () {
+                  wLoad.blocked();
+                  if (tab != null && mounted) {
+                    _failed(tab);
+                  } else {
+                    onModalChanged?.call();
+                  }
+                });
+          },
+          onPageStarted: (tab == null && modalLoad == null)
+              ? null
+              : (u) {
+                  currentLoad()?.started();
+                  if (tab != null) {
+                    webPerf.onPageStarted(tab, u.isEmpty ? _tabPaths[tab] : u,
+                        evalJs: (js) => c.runJavaScript(js).ignore());
+                  }
+                },
+          onPageFinished: (u) {
             c.runJavaScript("document.documentElement.classList.add('in-app')").ignore();
-            if (tab != null && mounted) setState(() => loads[tab].finished());
+            if (tab != null) {
+              webPerf.onPageFinished(tab, u.isEmpty ? _tabPaths[tab] : u,
+                  failed: loads[tab].failed, evalJs: (js) => c.runJavaScript(js).ignore());
+              if (mounted) {
+                setState(() => loads[tab].finished());
+                _onTabFinished(tab);
+              }
+            } else if (modalLoad != null) {
+              modalLoad.finished();
+              onModalChanged?.call();
+            }
           },
           onWebResourceError: (e) {
-            if (tab != null && mounted && loads[tab].error(e)) return _failed(tab);
-            // iOS ended the page's web process (memory, or idle for hours): reload, in front now, else on coming back
+            final wLoad = currentLoad();
+            final mainFailed = wLoad != null && wLoad.error(e);
+            if (tab != null) {
+              webPerf.onWebResourceError(tab, _tabPaths[tab], e, mainFrameFailed: mainFailed && mounted);
+            }
+            if (mainFailed) {
+              if (tab != null && mounted) return _failed(tab);
+              onModalChanged?.call();
+              return;
+            }
+            // iOS ended the page's web process (memory, or idle for hours): show native skeleton and
+            // reload immediately if visible in front, else defer until visible / resumed.
             if (e.errorType != WebResourceErrorType.webContentProcessTerminated) return;
-            if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
-              c.reload();
+            final fg = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+            if (tab != null) webPerf.onProcessTerminated(tab, _tabPaths[tab], inForeground: fg && page == tab);
+            if (tab != null && mounted) {
+              setState(() => loads[tab].terminated());
+              if (fg && page == tab) {
+                _load(tab, trigger: 'reload');
+              } else {
+                dropped.add(c);
+              }
+              return;
+            }
+            if (modalLoad != null) {
+              modalLoad.terminated();
+              onModalChanged?.call();
+            }
+            if (fg) {
+              if (onModalReload != null) {
+                onModalReload();
+              } else {
+                c.reload();
+              }
             } else {
               dropped.add(c);
+              if (onModalReload != null) _modalReloads[c] = onModalReload;
             }
           },
           onUrlChange: tab == null ? null : (u) => u.url != null ? _follow(tab, u.url!) : null));
   }
 
-  Uri _url(String path) => Uri.parse('${settings!.server}$path?token=${settings!.token}');  // ?token= sets the cookie
+  Uri _url(String path) {
+    final base = Uri.parse('${settings!.server}$path');
+    return base.replace(queryParameters: {...base.queryParameters, 'token': settings!.token});  // ?token= sets the cookie
+  }
 
-  Future<void> _loadWeb() async {
-    if (settings!.token.isEmpty) return;
-    if (ua == null) {
+  Future<void> _ensureUa(WebViewController probe) {
+    if (ua != null) return Future.value();
+    return _uaFuture ??= () async {
       // the system's own (iOS reads it from a script in the page): without it, no mark rather than tabs that never load.
       // '' not null on a timeout: Android's future is a Future<String>, so a null from catchError throws (and no tab loads)
-      final base = await (webs[0] ??= _web(tab: 0)).getUserAgent().timeout(const Duration(seconds: 3)).catchError((_) => '');
+      final base = await probe.getUserAgent().timeout(const Duration(seconds: 3)).catchError((_) => '');
       if (base != null && base.isNotEmpty) {
         ua = '$base AllDayRecApp/${await Recorder.version()} (${defaultTargetPlatform == TargetPlatform.iOS ? 'ios' : 'android'})'
             '${reportEmail.isEmpty ? '' : ' AllDayRecReport/${Uri.encodeComponent(reportEmail)}'}';  // web lib/app.ts reportOf
       }
+    }().whenComplete(() => _uaFuture = null);
+  }
+
+  void _loadActiveTab() {
+    if (!_signedIn) return;
+    final initial = TabLoadPolicy.initialTab(page);
+    if (initial != null) unawaited(_ensureTabLoaded(initial, trigger: 'cold_start'));
+  }
+
+  Future<void> _ensureTabLoaded(int tab, {String? path, String trigger = 'tab_switch'}) async {
+    if (!_signedIn || tab < 0 || tab >= webs.length) return;
+    if (path == null && _tabRequested[tab]) return;
+    final gen = _sessionGen;
+    final targetPath = path ?? paths[tab];
+    _tabRequested[tab] = true;
+    _tabPaths[tab] = targetPath;
+    final w = webs[tab] ??= _web(tab: tab);
+    dropped.remove(w);  // explicit navigation supersedes any deferred reload
+    if (mounted) setState(() {});
+    await _ensureUa(w);
+    if (!mounted || gen != _sessionGen || webs[tab] != w) return;
+    if (ua != null) w.setUserAgent(ua);
+    loads[tab].timer?.cancel();
+    if (path == null || !loads[tab].loaded) {
+      loads[tab] = WebLoad();
     }
+    webPerf.onTrigger(tab, targetPath, trigger, visible: tab == page && trigger != 'prewarm');
+    w.loadRequest(_url(targetPath));
+    if (mounted) setState(() {});
+  }
+
+  void _onTabFinished(int tab) {
+    if (_pageEtag == null) unawaited(_syncPageEtag(reloadOnChange: false));
+    _schedulePrewarm();
+  }
+
+  void _schedulePrewarm() {
+    if (!_signedIn || _prewarmTimer?.isActive == true) return;
+    final inFront = WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused;
+    final next = TabLoadPolicy.nextPrewarmTab(_tabRequested, activePage: page, inForeground: inFront);
+    if (next == null) return;
+    final gen = _sessionGen;
+    _prewarmTimer = Timer(prewarmDelay, () {
+      if (!mounted || gen != _sessionGen || !_signedIn) return;
+      final stillFront = WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused;
+      final target = TabLoadPolicy.nextPrewarmTab(_tabRequested, activePage: page, inForeground: stillFront);
+      if (target != null) unawaited(_ensureTabLoaded(target, trigger: 'prewarm'));
+    });
+  }
+
+  Future<void> _syncPageEtag({required bool reloadOnChange}) async {
+    final s = settings;
+    if (s == null || !_signedIn) return;
+    final gen = _sessionGen;
+    final next = await probePageEtag(s.server, s.token, currentEtag: _pageEtag);
+    if (!mounted || gen != _sessionGen || next == null) return;
+    final had = _pageEtag != null;
+    _pageEtag = next;
+    if (!reloadOnChange || !had) return;
+    // Server deployed a new frontend: reload the visible tab now and mark other loaded tabs to reload on visit.
     for (var i = 0; i < webs.length; i++) {
-      loads[i].timer?.cancel();
-      loads[i] = WebLoad();  // another server or token: what loaded before says nothing
-      final w = webs[i] ??= _web(tab: i);
-      if (ua != null) w.setUserAgent(ua);
-      w.loadRequest(_url(paths[i]));
+      final w = webs[i];
+      if (w == null || !loads[i].loaded) continue;
+      loads[i].terminated();
+      if (i == page) {
+        _load(i, trigger: 'etag_reload');
+      } else {
+        dropped.add(w);
+      }
     }
     if (mounted) setState(() {});
+  }
+
+  /// Clear WebView HTTP cache, cookies, localStorage and web snapshots on server change, account switch, or logout.
+  Future<void> _clearWebSession() async {
+    _prewarmTimer?.cancel();
+    _prewarmTimer = null;
+    _pageEtag = null;
+    _sessionGen++;
+    dropped.clear();
+    _modalReloads.clear();
+    WebViewController? cleaner;
+    for (var i = 0; i < webs.length; i++) {
+      loads[i].timer?.cancel();
+      loads[i] = WebLoad();
+      _tabRequested[i] = false;
+      _tabPaths[i] = paths[i];
+      final w = webs[i];
+      if (w != null) {
+        cleaner ??= w;
+        await w
+            .runJavaScript("try{window.__alldayrecClearSnapshots?.();localStorage.clear();sessionStorage.clear();}catch(_){}")
+            .timeout(const Duration(milliseconds: 300))
+            .catchError((_) {});
+      }
+      webs[i] = null;
+    }
+    final target = cleaner ?? _web();
+    await target.clearCache().catchError((_) {});
+    await target.clearLocalStorage().catchError((_) {});
+    await WebViewCookieManager().clearCookies().catchError((_) => false);
   }
 
   /// A page's button for one of the app's own pages (web lib/app.ts openNative): add-recorder, or record (this phone's
@@ -367,6 +693,80 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     } else if (page == 'record') {
       if (!ble && !running) await _start();
       if (mounted) _statusSheet();
+    } else if (page.startsWith('share-audio:')) {  // share-audio:<conversation id>:<m4a|wav>
+      final i = page.lastIndexOf(':');
+      await _shareAudio(page.substring('share-audio:'.length, i), page.substring(i + 1));
+    }
+  }
+
+  bool _sharing = false;  // one 导出音频 at a time: each starts by clearing the last one's file
+  AudioProgress? _shareProgress;
+  Timer? _shareTick;
+  http.Client? _shareClient;
+
+  /// Stops the 导出音频 under way: its wait, its request and the snack bar's state.
+  void _cancelShare() {
+    _shareTick?.cancel();
+    _shareClient?.close();
+    _shareProgress?.dispose();
+    _shareTick = null;
+    _shareClient = null;
+    _shareProgress = null;
+  }
+
+  /// 导出音频 from a page that cannot share a file itself (web lib/export.ts audioWay: Android, iOS over http): the
+  /// conversation's audio from the server with the app's token, into the cache under the server's name for it, then the
+  /// system share sheet. A snack bar says it is coming: the seconds while the server generates the file, then the MB
+  /// that came of the total; and when it failed, also after 15 minutes without the whole file. The sheet answers as it
+  /// opens while the app shared to may still be reading the file: it goes at the next export.
+  Future<void> _shareAudio(String id, String fmt) async {
+    if (_sharing || !mounted || (fmt != 'm4a' && fmt != 'wav')) return;
+    _sharing = true;
+    final l = AppLocalizations.of(context), bar = ScaffoldMessenger.of(context), got = _shareProgress = AudioProgress();
+    bar.showSnackBar(SnackBar(behavior: SnackBarBehavior.floating, duration: const Duration(minutes: 16), content: ListenableBuilder(
+        listenable: got, builder: (_, _) => Text(got.text(l)))));
+    final tick = _shareTick = Timer.periodic(const Duration(seconds: 1), (_) => got.tick());
+    final client = _shareClient = http.Client();
+    try {
+      final dir = Directory('${await Recorder.cacheDir()}/share');
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+      dir.createSync(recursive: true);
+      final file = await () async {  // closing the client on a timeout ends the download under way
+        final r = await client.send(http.Request('GET', Uri.parse('${settings!.server}/api/conversation/${Uri.encodeComponent(id)}/audio?fmt=$fmt'))
+          ..headers['Authorization'] = 'Bearer ${settings!.token}');
+        if (r.statusCode != 200) throw HttpException('${r.statusCode}');
+        got.received(r.contentLength);
+        tick.cancel();
+        final name = RegExp(r'filename="([\w.-]+)"').firstMatch(r.headers['content-disposition'] ?? '')?.group(1) ?? 'AllDayRec.$fmt';
+        final file = File('${dir.path}/$name'), sink = file.openWrite();
+        try {
+          await for (final x in r.stream) {
+            sink.add(x);
+            got.add(x.length);
+          }
+        } finally {
+          await sink.close();
+        }
+        return file;
+      }().timeout(const Duration(minutes: 15));  // web lib/export.ts AUDIO_TIMEOUT_MS
+      if (!mounted) return;
+      bar.hideCurrentSnackBar();
+      await Recorder.share(file.path, fmt == 'wav' ? 'audio/wav' : 'audio/mp4');
+    } catch (e) {
+      if (!mounted) return;
+      bar.hideCurrentSnackBar();
+      bar.showSnackBar(SnackBar(behavior: SnackBarBehavior.floating,
+          content: Text(e is HttpException && e.message == '413' ? l.audioTooLong : l.audioFailed)));
+    } finally {
+      tick.cancel();
+      if (identical(_shareTick, tick)) _shareTick = null;
+      if (identical(_shareClient, client)) {
+        client.close();
+        _shareClient = null;
+      }
+      if (identical(_shareProgress, got)) _shareProgress = null;
+      got.dispose();
+      _sharing = false;
     }
   }
 
@@ -383,13 +783,21 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   }
 
   /// Refresh, a tap on the cover, coming back to the front: loaded again, the retries by itself afresh.
-  void _retry(int i) {
+  void _retry(int i, {bool userInitiated = false}) {
+    if (webs[i] == null) {
+      unawaited(_ensureTabLoaded(i));
+      return;
+    }
     loads[i].timer?.cancel();
     loads[i].attempts = 0;
+    if (userInitiated) setState(() => loads[i].retrying());
     _load(i);
   }
 
-  void _load(int i) => loads[i].load(reload: webs[i]!.reload, fromStart: () => webs[i]!.loadRequest(_url(paths[i])));
+  void _load(int i, {String trigger = 'retry'}) {
+    webPerf.onTrigger(i, _tabPaths[i], trigger);
+    loads[i].load(reload: webs[i]!.reload, fromStart: () => webs[i]!.loadRequest(_url(_tabPaths[i])));
+  }
 
   /// One of 我的's entries, over the bottom bar; back (the key or the app bar's arrow) comes back to 我的.
   void _open(String title, Widget body) =>
@@ -398,21 +806,46 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// A web page (设备状态与更多: /me) in a WebView of its own, there while open;
   /// back (the key or the app bar's arrow) closes a dialog on the page, then goes through its history, as in the tabs' WebViews.
   void _openWeb(String title, String path) {
-    final c = _web()..loadRequest(_url(path));
-    _open(title, PopScope(canPop: false, onPopInvokedWithResult: (didPop, _) async {
-      if (didPop) return;
-      if (await _closeDialog(c)) return;
-      if (await c.canGoBack()) return c.goBack();
-      if (mounted) Navigator.pop(context);
-    }, child: WebViewWidget(controller: c)));
+    _open(
+      title,
+      _ModalWebPage(
+        createController: (load, onChanged, onReload) => _web(
+          modalLoad: load,
+          onModalChanged: onChanged,
+          onModalReload: onReload,
+        ),
+        url: _url(path),
+        closeDialog: _closeDialog,
+        onDisposeController: (c) {
+          dropped.remove(c);
+          _modalReloads.remove(c);
+        },
+      ),
+    );
   }
 
   Future<void> _saved() async {
-    await settings!.save();
-    await Recorder.account(settings!.server, settings!.token);
-    _loadWeb();
+    final s = settings!;
+    final reason = webCleanupReason(
+      previousServer: _activeServer,
+      previousToken: _activeToken,
+      nextServer: s.server,
+      nextToken: s.token,
+    );
+    final sessionChanged = reason != WebCleanupReason.none ||
+        _normalizeServer(_activeServer) != _normalizeServer(s.server) ||
+        _activeToken.trim() != s.token.trim();
+    await s.save();
+    webPerf.configure(server: s.server, auth: s.token, appVer: version);
+    await Recorder.account(s.server, s.token);
+    _activeServer = s.server;
+    _activeToken = s.token;
+    if (reason != WebCleanupReason.none) {
+      webPerf.setEnabled(false, persist: true);
+      await _clearWebSession();
+    }
     // the source changed under a running recorder: stop it; with the BLE recorder as the new source the ticker starts it
-    final changed = running && status['source'] != settings!.source;
+    final changed = running && status['source'] != s.source;
     if (changed) await _stop();
     autoStarted = DateTime(2000);
     if (!mounted) return;
@@ -421,6 +854,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text(running && !changed ? l.savedNextRecording : l.saved), behavior: SnackBarBehavior.floating));
     setState(() => page = 0);
+    if (_signedIn && (sessionChanged || !_tabRequested[0])) {
+      unawaited(_ensureTabLoaded(0));
+    }
   }
 
   /// The recorder page binds (ble) or unbinds (mic): the source follows, a running recorder of the other source stops;
@@ -434,10 +870,27 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   }
 
   /// Shows a tab. The page leaving stays alive and, to the browser, visible: it is told so its sound stops.
+  /// Lazily loads unloaded tabs, reloads dropped tabs, or retries failed tabs without interrupting in-flight loads.
   void _show(int to) {
     if (to == page) return;
-    if (page < webs.length) webs[page]?.runJavaScript("window.dispatchEvent(new Event('app-hidden'))");
+    if (page < webs.length) {
+      webPerf.onTabHidden(page);
+      webs[page]?.runJavaScript("window.dispatchEvent(new Event('app-hidden'))");
+    }
     setState(() => page = to);
+    if (to < webs.length && _signedIn) {
+      final w = webs[to];
+      if (w == null || !_tabRequested[to]) {
+        unawaited(_ensureTabLoaded(to));
+      } else if (dropped.remove(w)) {
+        setState(() => loads[to].terminated());
+        _load(to, trigger: 'tab_switch');
+      } else if (loads[to].failed) {
+        _retry(to);
+      } else {
+        webPerf.onTabVisible(to);
+      }
+    }
   }
 
   /// Back with a sheet or dialog open on the page (a `<dialog>`: 问 AI, a sentence's menu, /record's 离开吗) closes it, as
@@ -497,18 +950,38 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           if (settings != null)
             StatusChip(status: status, ble: ble, stopping: stopping, onPressed: _statusSheet,
                 warn: status['error'] != null || status['note'] != null || note.isNotEmpty),
-          if (page < webs.length && webs[page] != null)  // the WebView can get stuck
-            IconButton(icon: const Icon(Icons.refresh), tooltip: l.refresh, visualDensity: VisualDensity.compact, onPressed: () => _retry(page)),
+          if (page < webs.length && _signedIn)  // the WebView can get stuck
+            IconButton(icon: const Icon(Icons.refresh), tooltip: l.refresh, visualDensity: VisualDensity.compact,
+                onPressed: () => _retry(page, userInitiated: true)),
         ],
       ),
       body: settings == null
           ? const Center(child: CircularProgressIndicator())
-          : Column(children: [UpdateBanner(key: updates), Expanded(child: IndexedStack(index: page, children: [  // keeps the WebView alive across pages
+          : Column(children: [
+              UpdateBanner(key: updates),
+              if (ble) BeanSlowBanner(status: status, onWifi: _askBeanWifi, onReconnect: status['dfuBusy'] != true ? _askBeanReconnect : null),
+              Expanded(child: IndexedStack(index: page, children: [  // keeps the WebView alive across pages
               for (final (i, w) in webs.indexed)
-                w == null ? _Empty(onSetup: _openSettings) : Stack(children: [
-                  WebViewWidget(controller: w),
-                  if (loads[i].failed) Positioned.fill(child: LoadFailed(onRetry: () => _retry(i))),  // over Android's error page too
-                ]),
+                !_signedIn
+                    ? _Empty(onSetup: _openSettings)
+                    : w == null
+                        ? WebTabSkeleton(tab: i, active: page == i)
+                        : Stack(children: [
+                            WebViewWidget(controller: w),
+                            Positioned.fill(
+                              child: IgnorePointer(
+                                ignoring: !loads[i].showSkeleton,
+                                child: AnimatedOpacity(
+                                  opacity: loads[i].showSkeleton ? 1 : 0,
+                                  duration: const Duration(milliseconds: 200),
+                                  curve: Curves.easeOut,
+                                  child: WebTabSkeleton(tab: i, active: page == i && loads[i].showSkeleton),
+                                ),
+                              ),
+                            ),
+                            if (loads[i].failed)
+                              Positioned.fill(child: LoadFailed(onRetry: () => _retry(i, userInitiated: true))),  // over Android's error page too
+                          ]),
               _me(cs),
             ]))]),
       bottomNavigationBar: settings == null ? null : NavigationBar(
@@ -526,6 +999,84 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   void _openSettings() => _open(AppLocalizations.of(context).settings, SettingsPage(settings: settings!, onSaved: _saved));
   void _openRecorder() => _open(AppLocalizations.of(context).recorder, RecorderPage(onSource: _setSource));
+  void _openFindRecorders() => _open(AppLocalizations.of(context).findRecorders, const FindRecordersPage());
+
+  Future<void> _askBeanWifi() async {
+    final l = AppLocalizations.of(context), m = ScaffoldMessenger.of(context);
+    try {
+      final r = await Recorder.beanWifi();
+      if (!mounted) return;
+      m.clearSnackBars();
+      m.showSnackBar(SnackBar(content: Text(beanWifiAskedText(l, r)), behavior: SnackBarBehavior.floating));
+      if (r != 'recording') _openRecorder();
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      m.clearSnackBars();
+      m.showSnackBar(SnackBar(content: Text(platformText(context, e)), behavior: SnackBarBehavior.floating));
+    }
+  }
+
+  Future<void> _askBeanReconnect() async {
+    final l = AppLocalizations.of(context), m = ScaffoldMessenger.of(context);
+    try {
+      final r = await requestBeanSlowReconnect();
+      if (!mounted || r == null) return;
+      m.clearSnackBars();
+      m.showSnackBar(SnackBar(content: Text(beanSlowReconnectText(l, r)), behavior: SnackBarBehavior.floating));
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      m.clearSnackBars();
+      m.showSnackBar(SnackBar(content: Text(platformText(context, e)), behavior: SnackBarBehavior.floating));
+    }
+  }
+
+  /// A Live Activity tap (alldayrec://live|device|upload): open the most relevant page. The card's deep link picks
+  /// the upload page while a transfer is in trouble, the recorder page for a recorder, else the live page.
+  void _onDeepLink(String raw) {
+    final target = appLinkTarget(raw);
+    if (target == null || !mounted) return;
+    if (settings == null) {
+      _pendingLink = raw;
+      return;
+    }
+    final l = AppLocalizations.of(context);
+    final s = settings!;
+    switch (target) {
+      case AppLink.live:
+        if (s.server.isNotEmpty && s.token.isNotEmpty) {
+          Navigator.popUntil(context, (r) => r.isFirst);
+          _show(1);
+        } else {
+          Navigator.popUntil(context, (r) => r.isFirst);
+          _statusSheet();
+        }
+      case AppLink.device:
+        Navigator.popUntil(context, (r) => r.isFirst);
+        _openRecorder();
+      case AppLink.upload:
+        Navigator.popUntil(context, (r) => r.isFirst);
+        _open(l.upload, UploadPage(settings: s));
+    }
+  }
+
+  Future<void> _consumePendingLink() async {
+    String? link;
+    try {
+      link = await Recorder.takeLink();
+    } on Object {
+      link = null;
+    }
+    if (!mounted) return;
+    if (link != null && link.isNotEmpty) {
+      _onDeepLink(link);
+      return;
+    }
+    final pending = _pendingLink;
+    if (pending != null && settings != null) {
+      _pendingLink = null;
+      _onDeepLink(pending);
+    }
+  }
 
   /// 我的: this phone, and the native pages.
   Widget _me(ColorScheme cs) {
@@ -541,6 +1092,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       ),
       const Divider(),
       entry(Icons.bluetooth_outlined, l.recorder, _openRecorder),
+      entry(Icons.radar_rounded, l.findRecorders, _openFindRecorders),
       entry(Icons.devices_outlined, l.deviceStatusAndMore, s.token.isEmpty ? _openSettings : () => _openWeb(l.deviceStatusAndMore, '/me'),
           l.deviceStatusAndMoreSub),
       entry(Icons.cloud_upload_outlined, l.upload, () => _open(l.upload, UploadPage(settings: s))),
@@ -645,14 +1197,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final tiles = [
       if (battery != null)
         statTile(context,
-            icon: hw['charge'] == 'charging' ? Icons.battery_charging_full_rounded : batteryIcon(battery),
-            color: connected ? batteryColor(cs, battery) : cs.outline, label: l.battery, value: '$battery%',
+            icon: hwBatteryIcon(hw),
+            color: connected ? hwBatteryColor(cs, hw) : cs.outline, label: l.battery, value: '$battery%',
             sub: connected ? powerText(l, hw) : null),
       if (connected || syncing)
         statTile(context,
             icon: Icons.cloud_upload_rounded, color: syncing || owed > 0 || pending > 0 ? cs.primary : Colors.green.shade600,
             label: l.backlog,
-            value: y.totalKb > 0 ? sizeText(left) : owed > 0 ? durationText(l, owed)
+            value: y.totalKb > 0 ? sizeText(left) : owed > 0 || y.phase == 'stuck' ? beanDuration(l, owed)
                 : pending > 0 ? sizeText(((s['pendingBytes'] as num?) ?? 0) ~/ 1024) : l.allSynced,
             sub: [
               if (y.held == 'recording') l.beanHeldRecording,  // on the bean till it stops (BeanSync.ledger())
@@ -743,6 +1295,87 @@ class _Empty extends StatelessWidget {
           Text(AppLocalizations.of(context).emptyNotSignedIn),
           const SizedBox(height: 12),
           OutlinedButton(onPressed: onSetup, child: Text(AppLocalizations.of(context).goToSettings)),
+        ]),
+      );
+}
+
+/// A standalone modal web page (e.g. /me) with native skeleton, error/retry cover, WebContent process
+/// recovery, and cleanup of deferred reload state on pop.
+class _ModalWebPage extends StatefulWidget {
+  final WebViewController Function(WebLoad load, VoidCallback onChanged, VoidCallback onReload) createController;
+  final Uri url;
+  final Future<bool> Function(WebViewController c) closeDialog;
+  final void Function(WebViewController c) onDisposeController;
+
+  const _ModalWebPage({
+    required this.createController,
+    required this.url,
+    required this.closeDialog,
+    required this.onDisposeController,
+  });
+
+  @override
+  State<_ModalWebPage> createState() => _ModalWebPageState();
+}
+
+class _ModalWebPageState extends State<_ModalWebPage> {
+  final WebLoad _load = WebLoad();
+  late final WebViewController _controller;
+
+  void _reloadFromState() {
+    if (!mounted || ModalRoute.of(context)?.isActive != true) return;
+    setState(() {});
+    _load.load(reload: _controller.reload, fromStart: () => _controller.loadRequest(widget.url));
+  }
+
+  void _retry() {
+    if (!mounted) return;
+    setState(() => _load.retrying());
+    _load.load(reload: _controller.reload, fromStart: () => _controller.loadRequest(widget.url));
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = widget.createController(
+      _load,
+      () {
+        if (mounted) setState(() {});
+      },
+      _reloadFromState,
+    )..loadRequest(widget.url);
+  }
+
+  @override
+  void dispose() {
+    _load.timer?.cancel();
+    widget.onDisposeController(_controller);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) async {
+          if (didPop) return;
+          if (await widget.closeDialog(_controller)) return;
+          if (await _controller.canGoBack()) return _controller.goBack();
+          if (context.mounted) Navigator.pop(context);
+        },
+        child: Stack(children: [
+          WebViewWidget(controller: _controller),
+          Positioned.fill(
+            child: IgnorePointer(
+              ignoring: !_load.showSkeleton,
+              child: AnimatedOpacity(
+                opacity: _load.showSkeleton ? 1 : 0,
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOut,
+                child: WebTabSkeleton(tab: -1, active: _load.showSkeleton),
+              ),
+            ),
+          ),
+          if (_load.failed) Positioned.fill(child: LoadFailed(onRetry: _retry)),
         ]),
       );
 }

@@ -30,9 +30,14 @@
 #ifndef CARD_OFF
 #define CARD_OFF 1
 #endif
+#ifndef BLE_LONG_INT
+#define BLE_LONG_INT 0
+#endif
 #define CONFIG_LR_STORE_PHONE PHONE
 #define CONFIG_LR_STORE_CARD_OFF CARD_OFF
+#define CONFIG_LR_BLE_LONG_INTERVAL BLE_LONG_INT
 #define CONFIG_LR_NAND 0  // the SD card build (NAND: test/nand_check.c)
+#define CONFIG_LR_NOR 0   // SPI NOR: test/nor_check.c
 #define IS_ENABLED(x) (x)
 #define __DMB()
 static unsigned int irq_lock(void) { return 0; }
@@ -56,8 +61,11 @@ static void irq_unlock(unsigned int k) {}
 #define K_THREAD_STACK_SIZEOF(s) sizeof(s)
 #define BT_GATT_SERVICE_DEFINE(name, ...) static struct bt_gatt_attr name##_attrs[12]; static struct { struct bt_gatt_attr *attrs; } name = {name##_attrs}
 #define BT_GATT_ERR(x) (-(x))
+#define BT_ATT_ERR_INVALID_OFFSET 7
 #define BT_ATT_ERR_INVALID_ATTRIBUTE_LEN 13
 #define BT_ATT_ERR_VALUE_NOT_ALLOWED 0x13
+#define BT_SECURITY_L2 2
+#define ARG_UNUSED(x) ((void)(x))
 #define BT_GATT_CCC_NOTIFY 1
 #define BT_ID_DEFAULT 0
 #define BT_ADDR_LE_ANY ((const bt_addr_le_t *) 0)
@@ -75,7 +83,7 @@ struct k_mutex { int x; };
 struct sensor_value { int v; };
 struct k_thread { int x; };
 struct bt_conn { int x; };
-struct bt_conn_info { struct { uint16_t interval; } le; };
+struct bt_conn_info { struct { uint16_t interval, latency; } le; };
 struct k_work { int x; };
 struct bt_gatt_attr { int x; };
 typedef struct { uint8_t a; } bt_addr_le_t;
@@ -118,7 +126,9 @@ static int k_mutex_unlock(struct k_mutex *m)
     return 0;
 }
 static int queued;  // commands for the store's thread
-static int k_msgq_put(int *q, void *c, int t) { queued++; return 0; }
+static int cmd_queued;  // unshadowed command count (main() has a local `queued` byte count)
+static uint8_t last_cmd_raw[32];  // copy of the last queued struct cmd
+static int k_msgq_put(int *q, void *c, int t) { queued++; cmd_queued++; memcpy(last_cmd_raw, c, sizeof(last_cmd_raw)); return 0; }
 static int k_msgq_get(int *q, void *c, int t) { return -1; }
 static int k_msgq_num_used_get(int *q) { return 0; }
 static void k_sleep(int t) {}
@@ -135,6 +145,7 @@ static bool linked = true;  // a phone connected
 struct bt_conn *get_current_connection(void) { return linked ? &the_conn : 0; }
 static struct bt_conn *bt_conn_ref(struct bt_conn *c) { return c; }
 static void bt_conn_unref(struct bt_conn *c) {}
+static int bt_conn_get_security(struct bt_conn *c) { return BT_SECURITY_L2; }
 static int bt_conn_le_param_update(struct bt_conn *c, int p) { return 0; }
 static int bt_conn_le_phy_update(struct bt_conn *c, int p) { return 0; }
 static int bt_conn_get_info(struct bt_conn *c, struct bt_conn_info *i) { i->le.interval = 12; return 0; }
@@ -142,7 +153,9 @@ static const bt_addr_le_t *bt_conn_get_dst(struct bt_conn *c) { return 0; }
 static bool bt_addr_le_eq(const bt_addr_le_t *a, const bt_addr_le_t *b) { return true; }
 static int bt_unpair(int id, const bt_addr_le_t *a) { return 0; }
 static void bt_foreach_bond(int id, void (*f)(const struct bt_bond_info *, void *), void *arg) {}
-static uint16_t bt_gatt_get_mtu(struct bt_conn *c) { return 185; }
+static uint16_t mock_mtu = 185;
+static int live_notifies;
+static uint16_t bt_gatt_get_mtu(struct bt_conn *c) { return mock_mtu; }
 // LIVE's queue and its sending thread: live_send() runs at each k_sem_give, unless the link is stalled
 struct ring_buf { uint8_t *buf; uint32_t size, head, tail, claim; };  // read, committed, claimed: running counts
 #define RING_BUF_DECLARE(name, n) static uint8_t name##_mem[n]; static struct ring_buf name = {name##_mem, n}
@@ -191,18 +204,20 @@ static ssize_t bt_gatt_attr_read(struct bt_conn *c, const struct bt_gatt_attr *a
 int16_t usb_diag[4];
 int lr_bond_count(void) { return 1; }
 uint32_t lr_pause_left(void) { return 0; }
-uint8_t lr_charge(void) { return 0; }
+static uint8_t mock_charge;
+static uint16_t mock_avg_mv, mock_raw_mv;
+uint8_t lr_charge(void) { return mock_charge; }
+uint16_t lr_battery_avg_mv(void) { return mock_avg_mv; }
+uint16_t lr_battery_raw_mv(void) { return mock_raw_mv; }
 void lr_pause(uint32_t s) {}
+void lr_cancel_sec_req(void) {}
+void lr_find_start(uint8_t seconds, bool unauth) {}
+void lr_find_stop(void) {}
 static uint8_t gain = 0x28;  // the mic's gain (mic_gain.c, test/gain_check.c): its range, kept in NVS or not
 static bool gain_kept = true;
 uint8_t mic_gain(void) { return gain; }
 bool mic_gain_kept(void) { return gain_kept; }
 int mic_set_gain(uint8_t g) { return g > 0x50 ? -EINVAL : (gain = g, 0); }
-static int reattached;  // the board left the USB bus and came back
-void usb_reattach(void) { reattached++; }
-volatile bool usb_disk_lent;
-volatile uint32_t usb_disk_used;
-bool usb_charge;
 int mount_sd_card(void) { return 0; }
 static int mounts, resets, mount_fails;  // tries of the card again (retry_card), from scratch; how many of the next fail
 int mount_sd_card_once(void) { mounts++; return mount_fails ? mount_fails--, -EIO : 0; }
@@ -238,11 +253,17 @@ static int live_gone = -1; // LIVE notifies that go before the link is lost (-EN
 static int data_ack_ms;    // while a READ goes, the phone acks this often (its loop goes on alongside); 0: it does not
 static int64_t data_acked;
 static void phone_acks(void);
+static uint8_t last_ctrl[16];
+static uint16_t last_ctrl_len;
 static int bt_gatt_notify(struct bt_conn *c, const struct bt_gatt_attr *a, const void *data, uint16_t len)
 {
     const uint8_t *p = data;
     assert(len <= bt_gatt_get_mtu(c) - 3);
     if (a == ctrl_attr) {
+        if (len <= sizeof(last_ctrl)) {
+            memcpy(last_ctrl, data, len);
+            last_ctrl_len = len;
+        }
         return 0;
     }
     if (a == data_attr) {
@@ -267,6 +288,7 @@ static int bt_gatt_notify(struct bt_conn *c, const struct bt_gatt_attr *a, const
         return -ENOTCONN;
     }
     live_gone -= live_gone > 0;
+    live_notifies++;
     uint32_t file = sys_get_le32(p) & 0xffff, off = sys_get_le32(p + 4);
     assert(file < FILES);
     assert(off == phone_len[file] || (holes_ok && off > phone_len[file]));  // no holes while the phone follows
@@ -565,12 +587,12 @@ int main(void)
     parse(phone[1], phone_len[1], &a, &t);
     assert(a == 2100 && t == 1);  // every frame in the stream, 1200..1699 too though the card missed them
 
-    // lent to USB: the stream goes on, the card does not; back, a new segment that is the stream's from its start
+    // card temporarily unavailable (-EBUSY): the stream goes on, the card does not; back, a new segment from its start
     store_err = -EBUSY;
     frames(2200, 343);  // ends with finished records still in RAM (not a whole batch)
     store_err = 0;
     assert(done > 0);
-    restart_segment();  // as lend(false) does
+    restart_segment();
     frames(2543, 290);
     drain();
     assert(seg == 2 && card_len[2] == phone_len[2] && memcmp(card[2], phone[2], card_len[2]) == 0);
@@ -846,53 +868,28 @@ int main(void)
     assert(mounts == 0 && resets == 5 && store_err == 0 && boot == counted + 1 && seg == 0 && retries == 5 && retry_every() == 5000);
     assert(n_logged == 2 && logged[0].code == LR_STORE && logged[1].code == LR_SEGMENT && logged[1].a == (uint32_t) boot << 16);
 
-    // lent to a computer that then leaves it alone (ejected: macOS's eject never reaches the disk driver; forgotten; never
-    // mounted) for 3 minutes: back by itself; read now and then, it stays lent. Looked at every 5 s while lent
-    usb_charge = true, retries = 9, n_logged = 0, now_ms = 0xFFFF0000;  // near the 32-bit clock's wrap
-    usb_disk_used = 0x80000000;  // the last lend's reads, long ago
-    reattached = 0;
-    assert(lend(true, BACK_PHONE) == 0 && usb_disk_lent && store_err == -EBUSY && retry_every() == 5000);
-    assert(reattached == 1);  // a computer that ejected the card before looks again
-    now_ms += LEND_IDLE_MS - 1;  // left alone from the lend
-    lend_if_idle();
-    assert(usb_disk_lent);
-    usb_disk_used = k_uptime_get_32();  // a read
-    now_ms += LEND_IDLE_MS - 1;
-    lend_if_idle();
-    assert(usb_disk_lent && store_err == -EBUSY);
-    now_ms += 1;
-    lend_if_idle();
-    assert(!usb_disk_lent && store_err == 0 && n_logged >= 2 && logged[0].code == LR_USB_DISK && logged[0].x == 1);
-    assert(logged[n_logged - 1].code == LR_USB_DISK && logged[n_logged - 1].x == 0 && logged[n_logged - 1].b == BACK_IDLE);
-    assert(reattached == 2);  // back: a computer that has it mounted lets go of it (X1 10-17: macOS 26 hung on it)
-    lend_if_idle();  // back: nothing more
-    assert(logged[n_logged - 1].code == LR_USB_DISK && logged[n_logged - 1].b == BACK_IDLE && !usb_disk_lent);
-    assert(reattached == 2);
-    // taken back by the phone: off the bus and back, as above; unplugged: off the bus already
-    assert(lend(true, BACK_PHONE) == 0 && lend(false, BACK_PHONE) == 0 && !usb_disk_lent && store_err == 0 && reattached == 4);
-    assert(lend(true, BACK_PHONE) == 0 && reattached == 5);
-    usb_charge = false;
-    assert(lend(false, BACK_UNPLUGGED) == 0 && !usb_disk_lent && store_err == 0 && reattached == 5);
-    assert(logged[n_logged - 1].code == LR_USB_DISK && logged[n_logged - 1].x == 0 && logged[n_logged - 1].b == BACK_UNPLUGGED);
-    usb_charge = true;  // on the computer again for what follows
+    // CTRL 0x06 (USB_DISK, retired): still parses and queues so store_thread answers 0x86 with -ENOTSUP (never hangs)
+    {
+        int q_before = cmd_queued;
+        assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){USB_DISK, 1}, 2, 0, 0) == 2 && cmd_queued == q_before + 1);
+        struct cmd *qc = (struct cmd *) last_cmd_raw;
+        assert(qc->op == USB_DISK && qc->file == 1);
+        reply(&the_conn, 0x86, qc->file, (uint8_t) (-ENOTSUP), 1);
+        assert(last_ctrl_len == 6 && last_ctrl[0] == 0x86 && sys_get_le32(last_ctrl + 1) == 1 && last_ctrl[5] == (uint8_t) (-ENOTSUP));
+        assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){USB_DISK, 0}, 2, 0, 0) == 2 && cmd_queued == q_before + 2);
+        assert(qc->op == USB_DISK && qc->file == 0 && store_err == 0);
+    }
 
-    // wiped on the computer it was lent to (X1 10-17: erased as exFAT on the Mac), or a blank card put in after a failed
-    // write: it mounts with no /LR, its writes failed -ENOENT for good. Mounted, it gets its /LR and the hidden
-    // files again and takes the next write
+    // a blank card put in after a failed write: it mounts with no /LR, its writes failed -ENOENT for good. Mounted, it
+    // gets its /LR and the hidden files again and takes the next write
     memset(phone_len, 0, sizeof(phone_len)), memset(card_len, 0, sizeof(card_len));  // the card-less boot's: from segment 0
-    for (int i = 0; i < 2; i++) {
-        if (i == 0) {
-            assert(lend(true, BACK_PHONE) == 0);
-            made = 0;
-            lend(false, BACK_IDLE);
-        } else {
-            card_fail = -EIO;
-            frames(rec_next, 50);
-            drain();
-            assert(store_err == -EIO);
-            card_fail = 0, made = 0;
-            retry_card();
-        }
+    {
+        card_fail = -EIO;
+        frames(rec_next, 50);
+        drain();
+        assert(store_err == -EIO);
+        card_fail = 0, made = 0;
+        retry_card();
         assert(store_err == 0);
         frames(rec_next, 50);
         drain();
@@ -1136,14 +1133,17 @@ int main(void)
         linked = true;
         next_segment();
 
-        // a restart (switch, low battery, update): what the phone has not acked onto the card first
+        // a restart (switch, low battery, update): what the phone has not acked onto the card first, then sd_power_off()
         catch_up(0);
         seconds(3, false);
         n_logged = 0;
+        int offs_before_sd = power_offs;
         lr_store_shutdown();
         e = last_code(LR_PHONE);
         assert(!phone_mode && e >= 0 && logged[e].x == 4 && logged[e].a > 2 * 3500);
         assert(card_len[seg] > logged[e].a && card_len[seg] == seg_size);  // and the open record after it
+        assert(power_offs == offs_before_sd + 1);  // ensures SPI NOR enters 0xB9 DPD on shutdown
+        sd_unpowered = false;
         k_mutex_unlock(&write_sdcard_mutex);  // kept for the restart: the next boot's
         next_segment();
 
@@ -1224,6 +1224,93 @@ int main(void)
     assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){GAIN, 0x29, 0}, 3, 0, 0) == -BT_ATT_ERR_VALUE_NOT_ALLOWED);
     time_read(&the_conn, 0, 0, 0, 0);
     assert((int8_t)status[53] == -40 && queued == q0);
+
+    // TIME 59 B encoding: charge byte 47 (including LR_USB_IDLE=3), avg_mv bytes 55-56 LE, raw_mv bytes 57-58 LE
+    mock_charge = 3;
+    mock_avg_mv = 0;
+    mock_raw_mv = 0;
+    assert(time_read(&the_conn, 0, 0, 0, 0) == 59);
+    assert(status[47] == 3 && sys_get_le16(status + 55) == 0 && sys_get_le16(status + 57) == 0);
+    mock_avg_mv = 1420;
+    mock_raw_mv = 1485;
+    assert(time_read(&the_conn, 0, 0, 0, 0) == 59);
+    assert(status[47] == 3 && sys_get_le16(status + 55) == 1420 && sys_get_le16(status + 57) == 1485);
+    assert(status[55] == (1420 & 0xFF) && status[56] == (1420 >> 8));
+    assert(status[57] == (1485 & 0xFF) && status[58] == (1485 >> 8));
+    mock_charge = 0;
+    mock_avg_mv = 0;
+    mock_raw_mv = 0;
+
+    // lr_store_shutdown() always calls sd_power_off() even when store_err != 0 (ensures NOR DPD)
+    {
+        int prev_err = store_err;
+        int offs_err = power_offs;
+        store_err = -ENODEV;
+        lr_store_shutdown();
+        assert(power_offs == offs_err + 1);
+        sd_unpowered = false;
+        k_mutex_unlock(&write_sdcard_mutex);
+        store_err = prev_err;
+    }
+
+    // Pre-codec VAD flush, TIME.dropped across VAD gaps vs real drops, and BLE_LONG_INT LIVE burst coalescing
+    {
+        uint16_t sb = seg;
+        uint32_t f0 = rec_next;
+        uint32_t pl0 = phone_len[sb];
+        uint32_t d0 = dropped;
+        uint8_t tiny[20] = {0xAA};
+        // Partial record (< REC_FRAMES) stays open until lr_store_vad_flush() closes & sends it
+        lr_store_frame(f0, tiny, sizeof(tiny), false);
+        lr_store_frame(f0 + 1, tiny, sizeof(tiny), false);
+        assert(phone_len[sb] == pl0);
+        // Intentional VAD gap while rec_count > 0 MUST NOT increment TIME.dropped
+        lr_store_frame(f0 + 100, tiny, sizeof(tiny), true);
+        assert(dropped == d0);
+        time_read(&the_conn, 0, 0, 0, 0);
+        assert(sys_get_le32(status + 28) == d0);
+        // Accidental mic drop (after_gap == false) while rec_count > 0 MUST increment TIME.dropped
+        lr_store_frame(f0 + 110, tiny, sizeof(tiny), false);
+        assert(dropped == d0 + 9);
+        time_read(&the_conn, 0, 0, 0, 0);
+        assert(sys_get_le32(status + 28) == d0 + 9);
+        lr_store_vad_flush();
+        // Contiguous burst packing: only enabled when CONFIG_LR_BLE_LONG_INTERVAL=1
+        mock_mtu = 498;
+        stalled = true;
+        int n0 = live_notifies;
+        uint32_t pl1 = phone_len[sb];
+        for (uint32_t i = 0; i < 20; i++) {
+            lr_store_frame(f0 + 111 + i, tiny, sizeof(tiny), false);
+        }
+        lr_store_vad_flush();  // closes the second 10-frame record into live_rb while stalled
+        assert(live_notifies == n0);
+        stalled = false;
+        live_send();
+        if (BLE_LONG_INT) {
+            assert(live_notifies == n0 + 1);
+        } else {
+            assert(live_notifies == n0 + 2);
+        }
+        assert(phone_len[sb] == pl1 + 2 * (6 + 10 * (1 + sizeof(tiny))));
+
+        // Non-contiguous LIVE records (different files via segment roll) MUST NOT coalesce even with BLE_LONG_INT=1
+        stalled = true;
+        int n1 = live_notifies;
+        for (uint32_t i = 0; i < 5; i++) {
+            lr_store_frame(f0 + 131 + i, tiny, sizeof(tiny), false);
+        }
+        next_segment();
+        for (uint32_t i = 0; i < 5; i++) {
+            lr_store_frame(f0 + 136 + i, tiny, sizeof(tiny), false);
+        }
+        lr_store_vad_flush();
+        stalled = false;
+        live_send();
+        assert(live_notifies == n1 + 2);
+        mock_mtu = 185;
+    }
+
     printf("store_check ok: %u + %u + %u B on the card\n", card_len[0], card_len[1], card_len[2]);
     return 0;
 }

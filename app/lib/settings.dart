@@ -27,12 +27,14 @@ class Settings {
   String device = 'phone';  // the phone's own name from the system settings, not set here (BLE audio goes up as the board's name)
   String source = 'mic';  // 'mic' or 'ble' (the BLE recorder)
   bool archive = true;
+  bool glance = false;  // 锁屏显示对话内容 (SU-776): the conversation on the lock screen too; off, only the recording's state
   static Future<Settings> load() async {
     final p = await SharedPreferences.getInstance(), s = Settings();
     s.server = p.getString('server') ?? s.server;
     s.token = p.getString('token') ?? '';
     s.device = (await Recorder.deviceName()).replaceAll(RegExp(r'[^\p{L}\p{N}._-]+', unicode: true), '_');
     s.archive = p.getBool('archive') ?? true;
+    s.glance = p.getBool('glance') ?? false;
     s.source = p.getString('source') ?? 'mic';
     return s;
   }
@@ -42,6 +44,8 @@ class Settings {
     await p.setString('server', server);
     await p.setString('token', token);
     await p.setBool('archive', archive);
+    await p.setBool('glance', glance);
+    await Recorder.glance(glance);  // the native side shows it and asks the server for the topic
     await p.setString('source', source);
   }
 }
@@ -54,7 +58,8 @@ class Slices {
   }
 
   /// The server's lengths, stored; null when it cannot be asked (offline, an older server).
-  static Future<Map<String, int>?> fetch(Settings s) async {
+  /// Also caches the tenant's optional `client_perf` flag when present.
+  static Future<Map<String, int>?> fetch(Settings s, {void Function(bool enabled)? onClientPerf}) async {
     if (s.token.isEmpty) return null;
     try {
       final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
@@ -63,10 +68,15 @@ class Slices {
       final res = await req.close().timeout(const Duration(seconds: 15));
       final body = jsonDecode(await res.transform(utf8.decoder).join()) as Map;
       c.close();
+      final p = await SharedPreferences.getInstance();
+      if (body['client_perf'] is bool) {
+        final on = body['client_perf'] as bool;
+        await p.setBool('client_perf', on);
+        onClientPerf?.call(on);
+      }
       final got = (body['slice'] as Map).cast<String, dynamic>();
       final out = {for (final k in defaultSlices.keys) k: (got[k] as num?)?.toInt() ?? defaultSlices[k]!};
       if (out.values.any((v) => v < 1)) return null;
-      final p = await SharedPreferences.getInstance();
       for (final e in out.entries) {
         await p.setInt('slice_${e.key}', e.value);
       }
@@ -74,6 +84,47 @@ class Slices {
     } catch (_) {
       return null;
     }
+  }
+}
+
+/// Local user-defined aliases for hardware recorders, keyed by permanent BLE full name (e.g. `LR-R2C-8C83`).
+/// Display-only: server uploads and local mirror folders continue using the hardware name.
+class RecorderAliases {
+  static const _key = 'recorder_aliases';
+
+  static Future<Map<String, String>> load() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      final raw = p.getString(_key);
+      if (raw == null || raw.isEmpty) return {};
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return {};
+      return {
+        for (final e in decoded.entries)
+          if (e.key is String && e.value is String && (e.value as String).trim().isNotEmpty)
+            e.key as String: (e.value as String).trim(),
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  static Future<Map<String, String>> set(String name, String alias) async {
+    final map = await load();
+    final trimmed = alias.trim();
+    if (trimmed.isEmpty) {
+      map.remove(name);
+    } else {
+      map[name] = trimmed;
+    }
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_key, jsonEncode(map));
+    return map;
+  }
+
+  static String display(Map<String, String> aliases, String name) {
+    final a = aliases[name]?.trim();
+    return (a != null && a.isNotEmpty) ? a : name;
   }
 }
 

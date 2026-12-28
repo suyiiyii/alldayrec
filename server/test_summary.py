@@ -72,6 +72,10 @@ def assert_summary_contract(prompt, lang):
     assert "summary 的一句话取舍、闲聊合并和字数限制都不影响它们" in extraction
     assert "不能因已写进 summary 或 topics 而省略" in extraction
     assert prompt.endswith(summary.EN if lang == "en" else summary.ZH)
+    due = next(x for x in lines if x.startswith("due_date 不要自己推算"))
+    assert "今天、今晚是表里的今天" in due
+    assert "现在、立刻、马上、待会儿、等下这类即时说法不给 due_date" in due
+    assert "待会儿是表里的今天" not in prompt
     if lang == "en":
         assert "summary (40 字 above) at most 25 words" in prompt
         assert '我 is the recorder: "I" in prose' in prompt

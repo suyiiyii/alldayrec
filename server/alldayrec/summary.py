@@ -19,12 +19,14 @@ from decimal import Decimal
 
 from alldayrec import db
 from alldayrec import net
+from alldayrec import tenant
 from alldayrec.tenant import T
 
 log = logging.getLogger("live")
 
 MIN_SPEECH_S = 60
-PROMPT_VERSION = 18  # 2: tags, 3: people, 4: speech to AI told apart from speech to people, 5: media played aloud, 6: no "there was none" lines, fewer people,
+CURATED_MIN_SPEECH_S = 5  # extracted embedded calls (curated_depth >= 1) may be 20-59 s and still need real summaries
+PROMPT_VERSION = 22  # 2: tags, 3: people, 4: speech to AI told apart from speech to people, 5: media played aloud, 6: no "there was none" lines, fewer people,
                      # 7: a todo's owner is who does it (not who said it), what I tell an AI is never a todo, 8: a todo's due_date (its due on the calendar),
                      # 9: each person's point has its sentence (people[].points_at), 10: shorter: summary 2~4 sentences, points and AI requests ≤ 30 字,
                      # 11: summary one sentence ≤ 40 字, business before chitchat; one 闲聊 topic; todos/decisions extracted independently,
@@ -38,15 +40,19 @@ PROMPT_VERSION = 18  # 2: tags, 3: people, 4: speech to AI told apart from speec
                      # instructions; numbers checked against it (faithful)
                      # 17: the hotwords (terms and named people, db.hotwords): a near-homophone in the transcript spelt as listed
                      # 18: no done_hints and no open todos: the resolve pass after the summary does it (todo_auto.py)
-MEDIA_VERSION = 19  # tenant "media_view": 18 told in three kinds, media, broadcasts (broadcast_spans) and live (MEDIA_SYSTEM)
-# shortcut: one number above PROMPT_VERSION; a new default prompt (19) needs this one moved past it too
+                     # 19: used by the old media_view prompt (MEDIA_VERSION 19), never the default prompt
+                     # 20: immediate words (现在、立刻、马上、待会儿、等下) get no due_date; 今天、今晚 stay today
+                     # 22: semantic sentinel detached_spans for embedded calls / personal IVR; protect one-sided calls from ai_spans and personal IVR from media/broadcast spans
+MEDIA_VERSION = 23  # tenant "media_view": 22 told in three kinds, media, broadcasts (broadcast_spans) and live (MEDIA_SYSTEM)
+# PROMPT_VERSION and MEDIA_VERSION share one version line and never reuse a number (19 is the old media_view prompt):
+# every bump jumps to max(PROMPT_VERSION, MEDIA_VERSION) + 1; with media_view on, the summary is never below the default
 assert MEDIA_VERSION > PROMPT_VERSION, "a media_view summary on the default prompt's number would count as current"
 # Who each line is said to, and media played aloud: shared with split.py, which must not take dictation to an AI for
 # a talk with someone
 AUDIENCE = """所有说话人（「我」、其他标签或姓名）都用同一标准区分听众，先分清再整理：
 - 对人：说给在场或线上的人听，有来有回，别人会接话、回应、提问
 - 对 AI：说话人在对电脑或手机做语音输入，给 AI 助手（Claude、Codex、Orca、ChatGPT 等）下指令或提问，旁边的人不会接这句话。常见特征：祈使句布置任务（帮我看一下、你去查、跑一下、改成、再确认一下），提到代码、文件、日志、仓库、命令、页面，一口气说一长段没人插话，前后没有别人回应它
-- 口吻像聊天也可能是对 AI（我理解一下、你详细讲一下、你这个指的是什么）：关键看有没有人接话。同一个说话人连续给 AI 下指令、没有人回应时可能是对 AI；不能仅凭独白或祈使语气把对人的话算成对 AI
+- 口吻像聊天也可能是对 AI（我理解一下、你详细讲一下、你这个指的是什么）：关键看有没有人接话。同一个说话人连续给 AI 下指令、没有人回应时可能是对 AI；不能仅凭独白或祈使语气把对人的话算成对 AI。纯单边听筒通话（只录到录音者本人一侧说话、中间夹杂等待对方回应的停顿，出现喂、你好、好的、行、拜拜、核对信息/地址/账单/快递等通话口吻）是对人说话，不是对 AI，严禁归入 ai_spans 或 ai_requests
 录音里还可能有外放的媒体：视频、电视、直播、播客、广播、音乐，是放给人听的内容，不是在场的人在交流。常见特征：播音腔或讲解腔、一个人长段独白或几个人表演式对话、内容和现场无关、在场的人不接它的话、说话人标签和其他句子对不上。线上会议和电话不算媒体（我在参与，有来有回），当面讲课、念稿也不算。"""
 SYSTEM = """你在整理一段现场录音转写出来的对话。每行是「[时间] 说话人: 文本」。说话人标签来自声纹聚类：「我」是录音者本人，S1、S2… 是其他人，同一个人可能被拆成多个标签，S? 是太短没认出来的句子。转写有错别字和同音误识别，按意图理解。
 """ + AUDIENCE + """
@@ -54,6 +60,7 @@ SYSTEM = """你在整理一段现场录音转写出来的对话。每行是「[�
 {"title": "不超过 20 字的标题",
  "ai_spans": [{"from": "HH:MM:SS", "to": "HH:MM:SS"}],
  "media_spans": [{"from": "HH:MM:SS", "to": "HH:MM:SS"}],
+ "detached_spans": [{"from": "HH:MM:SS", "to": "HH:MM:SS", "kind": "handsfree_call | onesided_call | personal_ivr | short_call | ambiguous", "reason": "简述疑似插播通话或个人业务语音的线索，不超过 25 字"}],
  "summary": "一句话，不超过 40 字：这段里最重要的一件事（发生了什么、定了什么），按原文保留主体：仅录音者本人所说所做写「我」，他人的行动、请求、观察和讲述写其说话人标签或姓名，不因像对 AI 下指令而改写主体",
  "people": [{"who": "说话人标签，原样照抄", "points": [{"text": "这个人在这段里说了什么：观点、提供的信息、提出的问题、表的态，1~3 条，每条不超过 30 字", "at": "依据的那一行的时间 HH:MM:SS"}]}],
  "tags": ["2~5 个标签：这段对话和什么相关（项目、领域、活动、人际场合），优先沿用已有标签"],
@@ -63,10 +70,12 @@ SYSTEM = """你在整理一段现场录音转写出来的对话。每行是「[�
  "decisions": [{"text": "定下来的事", "quote": "依据的原句", "at": "原句那一行的时间 HH:MM:SS"}]}
 ai_spans 是任意说话人对 AI 说话的连续时间段（第一句和最后一句的时间）。每段只能是同一个说话人对 AI 说的话：换说话人（即使也在对 AI 说话）、或中间夹着对人说的话（包括人类回应、嗯、对、这个、你让他们上去吧），就在那里断开分段；人类回应不算 AI 话语，不进 ai_spans；没有就给空数组。
 media_spans 是外放媒体的连续时间段（第一句和最后一句的时间）：中间夹着在场的人说话（包括我对媒体内容的点评），就在那里断开分成两段；没有就给空数组。
+面向录音者本人的个人业务自动语音/IVR（如运营商欠费催缴、账单提醒、银行或信用卡客服热线、业务回访、快递或预约语音通知）属于个人业务语音，不是外放媒体，不进 media_spans。
+detached_spans 是语义哨兵：仅当这段对话另有主线活动（如现场交谈、开会、看视频、独自对 AI 工作、与家人聊天），中间或首尾疑似插播了「录音者本人参与或面向本人的独立电话通话（免提双边或纯单边听筒通话）」或「面向本人的个人业务自动语音/IVR（欠费催缴、银行/运营商/客服热线、外卖/快递/顺风车来电）」时，标出对应连续时间段；没有疑似插播就给空数组。同一群在场人自然跑题换话题、独自对 AI 切换工作任务、外放短视频/播客、公共广播/车载导航/语音助手、旁观第三人零录音者参与的通话、或整段本身从头到尾就是一通主通话，都不进 detached_spans。宁可将确实疑似的单边听筒通话或个人业务 IVR 标出交由下游核查，也不要漏标或将其误归入 ai_spans、media_spans。
 媒体里的声音即使有姓名也不是现场参与人；媒体里的话不是任何在场的人说的：不进 people、todos、decisions、topics，不要写成「我」说的或做的。
 所有说话人对 AI 说的话只进 ai_requests，不进 todos、decisions、people、topics；ai_requests 每句请求各一条，即使同一说话人在同一个 ai_spans 段内连续请求也不合并；每条保留该句说话人的主体和原句时间，不把其他标签改成「我」。夹在 AI 请求之间的对人说话和人类回应，仍按人的对话提取。todos 只收人要做的事：我答应别人的、别人答应的、别人要我做的、我自己说要做的。
 todos 的 owner 是要去做这件事的人，不是说这句话的人：别人要我做的事（我答应了，或者没有拒绝），owner 是「我」、to 是对方；我让在场的 S1 去做的事，owner 是 S1、to 是「我」。
-due_date 不要自己推算：相对的说法只从最后附的日期表里选（表里写了每天是星期几、本周还是下周），今天、今晚、待会儿是表里的今天，明天、后天、周五、下周一、下下周三按表里的星期和周次找；原句的时间比开始时间早，说明过了午夜，那句话是第二天说的，从表里的下一天算起。说了几月几号的照写。「X 之前」「X 之内」取最后一天，「X 之后」取之后的第一天（国庆之后 = 国庆假期结束后的第一天）。说不出是哪一天（过几天、以后、有空、下周、最近）或者 due 是 null 时写 null，不要猜。
+due_date 不要自己推算：相对的说法只从最后附的日期表里选（表里写了每天是星期几、本周还是下周），今天、今晚是表里的今天，现在、立刻、马上、待会儿、等下这类即时说法不给 due_date（写 null，不是今天），明天、后天、周五、下周一、下下周三按表里的星期和周次找；原句的时间比开始时间早，说明过了午夜，那句话是第二天说的，从表里的下一天算起。说了几月几号的照写。「X 之前」「X 之内」取最后一天，「X 之后」取之后的第一天（国庆之后 = 国庆假期结束后的第一天）。说不出是哪一天（过几天、以后、有空、下周、最近）或者 due 是 null 时写 null，不要猜。
 只是讨论过、提到过的日期（那天是周三、上次 5 号去的、周五有个会）不是待办的截止，due 和 due_date 都写 null；这条只管日期，不改变哪些话算待办。due_certainty 只说截止的日子有多确定：说定了那天做完写 confirmed，「大概」「争取」「尽量」「看情况」这类没说死的写 tentative。它不放宽哪些话算待办：没人答应的提议、对 AI 的吩咐照旧不是待办。
 任何说话人对 AI 助手的吩咐（帮我查、改、跑、开分支、合并、部署、派人去调研……）说得再像吩咐人，也只进 ai_requests，不是任何人的待办。这种话前后没有人用人的口吻接话，常常是一个人连着说一长段；其他标签也可能在对 AI 说话，仍按该标签或姓名记录主体，不据语气改写成「我」。
 people 只列在这段里说了实质内容的标签（观点、信息、经历、提问、表态），「我」在最前；S?、只有附和的、只说了一两句零碎话（问一句、喊人、接一句玩笑、递东西）的都不列。人多的闲聊挑主要说话的几个，一般不超过 8 个。按这个人自己的话写，不要写成别人对他的评价。
@@ -94,11 +103,11 @@ MEDIA_SYSTEM = _swap(
      "录音里还可能有不是在场的人在交流的声音，分两类：\n"
      "- 外放媒体：视频、电视、直播、播客、音频节目，是放给人听的内容。常见特征：播音腔或讲解腔、一个人长段独白或几个人表演式对话、内容和现场无关、在场的人不接它的话、说话人标签和其他句子对不上\n"
      "- 广播、提示音和音乐：地铁公交的报站、车站机场商场的广播、导航语音、设备的提示音和语音播报、纯音乐和歌曲\n"
-     "免提或外放打电话、线上会议既不是外放媒体也不是广播：对方是在参与对话的人（我在参与，有来有回），和在场的人一样整理；当面讲课、念稿也不算。"),
+     "免提或外放打电话、线上会议既不是外放媒体也不是广播：对方是在参与对话的人（我在参与，有来有回），和在场的人一样整理；面向录音者本人的个人业务自动语音/IVR（欠费催缴、账单提醒、银行/信用卡热线、客服回访、快递或预约语音通知）属于个人业务语音，既不是外放媒体也不是公共广播，严禁归入 broadcast_spans 或 media_spans；当面讲课、念稿也不算。"),
     (' "media_spans": [{"from": "HH:MM:SS", "to": "HH:MM:SS"}],\n',
      ' "media_spans": [{"from": "HH:MM:SS", "to": "HH:MM:SS"}],\n "broadcast_spans": [{"from": "HH:MM:SS", "to": "HH:MM:SS"}],\n'),
     ("就在那里断开分成两段；没有就给空数组。\n",
-     "就在那里断开分成两段；没有就给空数组。\nbroadcast_spans 是广播、提示音和音乐的连续时间段，分段同 media_spans；一句只进其中一个。免提电话里对方说的话两个都不进。\n"),
+     "就在那里断开分成两段；没有就给空数组。\nbroadcast_spans 是广播、提示音和音乐的连续时间段，分段同 media_spans；一句只进其中一个。免提电话里对方说的话和面向录音者本人的个人业务自动语音/IVR（欠费催缴、回访、客服热线）两个都不进。\n"),
     ("媒体里的声音即使有姓名也不是现场参与人；媒体里的话不是任何在场的人说的",
      "媒体和广播里的声音即使有姓名也不是现场参与人；媒体和广播里的话不是任何在场的人说的"),
     ("闲聊、外放的媒体、任何说话人对 AI 说的话都不写进去；整段都是闲聊、媒体或对 AI 说话时",
@@ -139,6 +148,8 @@ EN = ("Write everything in English, though these instructions are in Chinese. Ne
       "Keep recorder requests in first person (I); start other speakers' AI request text with their original label or name; "
       "AI speech from any speaker is excluded from todos, decisions, people, topics and a mixed-conversation summary. "
       "An all-AI conversation may summarize who asked the AI to do what. Named voices in played media are not participants. "
+      "Never put one-sided phone calls (only the recorder heard with listening pauses) into ai_spans/ai_requests, and never put personal business IVR (carrier billing, bank/support hotline, callback) into media_spans or broadcast_spans. "
+      "For detached_spans, keep the exact enum kind values (handsfree_call, onesided_call, personal_ivr, short_call, ambiguous) and write reason concisely in English. "
       "A title is at most 8 words; the summary (40 字 above) at most 25 words; a point or an AI request (30 字 above) at most 15 words.")
 
 
@@ -146,11 +157,35 @@ def lang_line() -> str:
     return EN if T().lang == "en" else ZH
 
 
-def transcript(rows: list[dict], s: dict | None = None) -> str:
-    """Only what any recording has: who spoke is known, who was spoken to is the model's call. With its summary s
-    (an agent's read, tenant "media_view"): a line played aloud or broadcast marked so (外放, 广播)."""
-    kind = lambda r: "（外放）" if in_media(r, s.get("media_spans") or []) else "（广播）" if in_media(r, s.get("broadcast_spans") or []) else ""
-    return "\n".join(f'[{r["start"][11:19]}] {r.get("speaker") or "S?"}{kind(r) if s else ""}: {r["text"]}' for r in rows if r.get("text"))
+def media_kind(r: dict, s: dict | None) -> str | None:
+    """'media' (外放), 'broadcast' (广播), or None for one row given its conversation's summary."""
+    if not s:
+        return None
+    if in_media(r, s.get("media_spans") or []):
+        return "media"
+    if in_media(r, s.get("broadcast_spans") or []):
+        return "broadcast"
+    return None
+
+
+def media_suffix(kind: str | None) -> str:
+    """Chinese label suffix for a media_kind value (used in agent transcripts)."""
+    return "（外放）" if kind == "media" else "（广播）" if kind == "broadcast" else ""
+
+
+def transcript(rows: list[dict], s: dict | None | bool = None, summaries: dict[str, dict | None] | None = None) -> str:
+    """Only what any recording has: who spoke is known, who was spoken to is the model's call. With its summary s,
+    per-conversation summaries, or pre-tagged row['media'] (an agent's read, tenant "media_view"): a line played aloud
+    or broadcast marked so (外放, 广播). Explicit s=False suppresses media marks even when rows carry a 'media' tag."""
+    def tag(r: dict) -> str:
+        if s is False:
+            return ""
+        if s:
+            return media_suffix(media_kind(r, s))
+        if summaries is not None:
+            return media_suffix(media_kind(r, summaries.get(r.get("conv_id"))))
+        return media_suffix(r.get("media"))
+    return "\n".join(f'[{r["start"][11:19]}] {r.get("speaker") or "S?"}{tag(r)}: {r["text"]}' for r in rows if r.get("text"))
 
 
 def failover(e: Exception) -> bool:
@@ -424,6 +459,68 @@ def anchor(res: dict, rows: list[dict]) -> dict:
     for k in ("ai_spans", "media_spans", "broadcast_spans"):
         res[k] = [{"from": at(x.get("from")), "to": at(x.get("to"))} for x in res.get(k) or [] if isinstance(x, dict)]
         res[k] = [x for x in res[k] if x["from"] and x["to"]]
+    row_dts = [dt.datetime.fromisoformat(r["start"]) for r in rows]
+
+    def _parse_row_dt(hms: str) -> dt.datetime | None:
+        if not rows or not isinstance(hms, str):
+            return None
+        s = hms.strip()
+        if not s:
+            return None
+        if "T" in s or (len(s) >= 10 and s[4:5] == "-" and s[7:8] == "-"):
+            try:
+                return dt.datetime.fromisoformat(s.replace(" ", "T"))
+            except ValueError:
+                return None
+        if len(s) == 5 and re.fullmatch(r"\d\d:\d\d", s):
+            s += ":00"
+        if not re.fullmatch(r"\d\d:\d\d:\d\d(?:\.\d{1,6})?", s):
+            return None
+        try:
+            cand = dt.datetime.fromisoformat(f"{row_dts[0].date().isoformat()}T{s}")
+        except ValueError:
+            return None
+        if row_dts[-1].date() > row_dts[0].date() and cand < row_dts[0] - dt.timedelta(hours=6):
+            cand += dt.timedelta(days=1)
+        return cand
+
+    def nearest_row(hms, prefer="exact"):
+        target = _parse_row_dt(hms)
+        if target is None:
+            return None
+        # Exact second match first
+        t_sec = target.replace(microsecond=0)
+        for r, rdt in zip(rows, row_dts):
+            if rdt.replace(microsecond=0) == t_sec:
+                return r["start"]
+        max_dist = 30.0
+        if prefer == "after":
+            for r, rdt in zip(rows, row_dts):
+                diff = (rdt - target).total_seconds()
+                if 0.0 <= diff <= max_dist:
+                    return r["start"]
+        elif prefer == "before":
+            hi = target + dt.timedelta(microseconds=999999)
+            for r, rdt in zip(reversed(rows), reversed(row_dts)):
+                diff = (hi - rdt).total_seconds()
+                if 0.0 <= diff <= max_dist:
+                    return r["start"]
+        best_i = min(range(len(rows)), key=lambda i: abs((row_dts[i] - target).total_seconds()))
+        if abs((row_dts[best_i] - target).total_seconds()) <= max_dist:
+            return rows[best_i]["start"]
+        return None
+    detached = []
+    for x in res.get("detached_spans") or []:
+        if not isinstance(x, dict):
+            continue
+        f_iso = nearest_row(x.get("from"), "after")
+        t_iso = nearest_row(x.get("to"), "before")
+        if f_iso and t_iso and dt.datetime.fromisoformat(f_iso) <= dt.datetime.fromisoformat(t_iso):
+            kind = x.get("kind") if x.get("kind") in DETACHED_KINDS else "ambiguous"
+            reason = x.get("reason").strip()[:80] if isinstance(x.get("reason"), str) else ""
+            detached.append({"from": f_iso, "to": t_iso, "kind": kind, "reason": reason})
+    detached.sort(key=lambda x: (x["from"], x["to"]))
+    res["detached_spans"] = detached
     res["topics"].sort(key=lambda x: x["at"] or "~")
     people = {}  # the model sometimes lists one label twice
     for x in res.get("people") or []:
@@ -438,10 +535,27 @@ def anchor(res: dict, rows: list[dict]) -> dict:
     return res
 
 
+def _curated_depth(conv: dict) -> int:
+    cid = conv.get("id")
+    if not cid or tenant.current.get(None) is None:
+        return int(conv.get("curated_depth") or 0)
+    try:
+        return int(db.kv(f"curated_depth:{cid}") or conv.get("curated_depth") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def min_speech_s(conv: dict) -> float:
+    """Extracted Curator parts (curated_depth >= 1) may be 20-59 s embedded calls and still warrant a full summary."""
+    return CURATED_MIN_SPEECH_S if _curated_depth(conv) >= 1 else MIN_SPEECH_S
+
+
 async def summarize(conv: dict, rows: list[dict], known_tags: list[str] = ()) -> dict:
+    depth = _curated_depth(conv)
     base = {"conversation": conv["id"], "prompt_version": version(),
-            "created_at": dt.datetime.now().isoformat(timespec="seconds"), "error": None}
-    if conv.get("speech_s", 0) < MIN_SPEECH_S or not rows:
+            "created_at": dt.datetime.now().isoformat(timespec="seconds"), "error": None,
+            **({"curated_depth": depth} if depth >= 1 else {})}
+    if conv.get("speech_s", 0) < min_speech_s(conv) or not rows:
         first = next((r["text"] for r in rows if r.get("text")), "")
         return {**base, "status": "done", "model": None, "title": first[:20], "summary": "", **{k: [] for k in lists()}}
     todos = todo_context(conv)
@@ -492,13 +606,16 @@ def result(conv: dict, rows: list[dict], res: dict, raw: dict) -> dict:
     if bad:
         log.warning("summary %s: dropped the reply's %s (not in the format)", conv["id"], ", ".join(bad))
     res = anchor(res, rows)
+    depth = _curated_depth(conv)
     return {"conversation": conv["id"], "prompt_version": version(), "created_at": dt.datetime.now().isoformat(timespec="seconds"),
             "error": None, "status": "done", "model": raw.get("model"), "usage": raw.get("usage"),
             "media_share": media_share(rows, not_live({k: res.get(k) for k in lists()})),  # off: a stray broadcast_spans counts not
+            **({"curated_depth": depth} if depth >= 1 else {}),
             **{k: res.get(k) or ("" if k in ("title", "summary") else []) for k in ("title", "summary", *lists())}}
 
 
-LISTS = ("people", "tags", "topics", "todos", "decisions", "ai_requests", "ai_spans", "media_spans")
+DETACHED_KINDS = ("handsfree_call", "onesided_call", "personal_ivr", "short_call", "ambiguous")
+LISTS = ("people", "tags", "topics", "todos", "decisions", "ai_requests", "ai_spans", "media_spans", "detached_spans")
 
 
 def lists() -> tuple[str, ...]:

@@ -6,6 +6,8 @@
 import CommonCrypto
 import CryptoKit
 import Foundation
+import Network
+import Security
 
 enum Bean {
   static let service = "020cf5da-0000-1000-8000-00805f9b34fb"
@@ -73,11 +75,12 @@ enum Bean {
   /// `wifi`: over the hotspot's WebSocket, where Feishu's SDK also sends a file's 1A/0A answered (01) and ends a 1A/07
   /// with 0x1B, no sum (wifiTransfer, wifiDone): those two there only, never over BLE.
   /// `stop`: the debug interface's stop of a recording (BeanSync.debug(), SU-710) may go now, 18/82 00 then too.
-  static func allowed(_ f: [UInt8], _ confirmed: Set<Int64> = [], wifi: Bool = false, stop: Bool = false) -> Bool {
+  static func allowed(_ f: [UInt8], _ confirmed: Set<Int64> = [], wifi: Bool = false, stop: Bool = false, pause: Bool = false) -> Bool {
     guard f.count >= 10, f[0] == 0x08, f[1] == 0xEE else { return false }
     let c = Int(f[5]) << 8 | Int(f[6])
     let ok = sends.contains(c) || c == deleteCmd && f.count == 14 && confirmed.contains(u32(f, 9)) || c == startCmd && f.count == 11 && f[9] == 1
       || wifi && c == 0x1A0A && f.count == 11 && f[9] == 1 || stop && c == startCmd && f.count == 11 && f[9] == 0
+      || pause && c == startCmd && f.count == 11 && f[9] == 2  // the person's 暂停 (BeanSync.pause(), SU-776)
     let tail = f[f.count - 1] == sum(f, 0, f.count - 1) || wifi && c == 0x1A07 && f.count == 18 && f[17] == 0x1B
     return ok && u16(f, 7) == f.count && tail
   }
@@ -100,6 +103,47 @@ enum Bean {
     b[b.count - 1] = 0x1B
     return b
   }
+  /// The parameters of the WebSocket to the bean (BeanWifi.connect()), `tls` carrying the pin's check: as ever while
+  /// every knob of the debug interface is as by default (SU-722: the TCP's options, the TLS offered, the pongs).
+  /// `webSocket`: Network.framework's WebSocket on top (false: ws_impl nw, the app's), as the caller read the knob once.
+  static func wifiParameters(_ tls: NWProtocolTLS.Options, webSocket: Bool = BeanDebug.wsImpl != "nw") -> NWParameters {
+    let o = tls.securityProtocolOptions
+    if let v = BeanDebug.tlsVersion(BeanDebug.tlsMin) { sec_protocol_options_set_min_tls_protocol_version(o, v) }
+    if let v = BeanDebug.tlsVersion(BeanDebug.tlsMax) { sec_protocol_options_set_max_tls_protocol_version(o, v) }
+    for s in BeanDebug.tlsSuites() { sec_protocol_options_append_tls_ciphersuite(o, s) }
+    if BeanDebug.alpn != "default" { sec_protocol_options_add_tls_application_protocol(o, BeanDebug.alpn) }
+    let p: NWParameters
+    if BeanDebug.ecn && BeanDebug.ackStretch && !BeanDebug.nodelay { p = NWParameters(tls: tls) } else {
+      let tcp = NWProtocolTCP.Options()
+      tcp.disableECN = !BeanDebug.ecn
+      tcp.disableAckStretching = !BeanDebug.ackStretch
+      tcp.noDelay = BeanDebug.nodelay
+      p = NWParameters(tls: tls, tcp: tcp)
+    }
+    p.requiredInterfaceType = .wifi  // the hotspot, never the cellular route
+    p.prohibitedInterfaceTypes = [.other]  // nor a VPN's tunnel (Shadowrocket on the owner's iPhone)
+    if webSocket { p.defaultProtocolStack.applicationProtocols.insert(wifiWebSocket(), at: 0) }  // nw: Ws, by the app
+    return p
+  }
+  /// wifiParameters()'s WebSocket (apart: NWParameters gives back a copy of it that reads as new).
+  static func wifiWebSocket() -> NWProtocolWebSocket.Options {
+    let w = NWProtocolWebSocket.Options()
+    w.autoReplyPing = BeanDebug.pong != "manual"
+    w.maximumMessageSize = 4 << 20
+    w.setAdditionalHeaders([("User-Agent", "okhttp/3.12.13.18")])  // the SDK's, as the bean knows it
+    return w
+  }
+  /// Once joined, retry a failed socket only while the hotspot route is still available.
+  /// Give the interface three seconds to recover from a transient address change.
+  static func canRetrySocket(onHotspot: () -> Bool, wait: () -> Void) -> Bool {
+    if onHotspot() { return true }
+    for _ in 0..<6 {
+      wait()
+      if onHotspot() { return true }
+    }
+    return false
+  }
+
   /// A file's 1A/0A answered, over the hotspot's WebSocket only (Feishu's SDK: on a file read whole, 600 ms before the next).
   static func wifiDone() -> [UInt8] { build(0x1A, 0x0A, [1]) }
   /// The hotspot on, by a name it has not had (a repeated one gets an empty answer and no hotspot): its answer is its
@@ -142,6 +186,8 @@ enum Bean {
   static func startFrame() -> [UInt8] { build(0x18, 0x82, [1]) }
   /// Stops recording (18/82 00): only an agent's ask through the debug interface (BeanSync.debug()), never the sync's own.
   static func stopFrame() -> [UInt8] { build(0x18, 0x82, [0]) }
+  /// Pauses recording (18/82 02), as the button does: only the person's 暂停 (BeanSync.pause()); startFrame() goes on.
+  static func pauseFrame() -> [UInt8] { build(0x18, 0x82, [2]) }
 
   /// Frames out of notifications: one may span several, junk before one is skipped, as is a frame whose sum is off.
   final class Reader {
@@ -262,6 +308,42 @@ enum Bean {
     String(decoding: p[from..<to], as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\u{0} "))
   }
 
+  /// The bean's hotspots and BLE sessions since recording (the bean link) started (stopping the recording and starting it
+  /// again clears them), the round before's end, and the phone's heat and low power mode (BeanIo.heat(): iOS's names,
+  /// nominal to critical; Android's differ) (SU-722): for /state (BeanSync.snap()), bean_wifi_hotspot and each socket's
+  /// bean_wifi_socket (`atJoin`), to see where a run of stopped reads began. Monotonic ms are BeanIo.bootNow()'s, on while
+  /// the phone sleeps (as Android's elapsedRealtime()). The bean's own uptime is in none of 01/01's named fields nor its
+  /// pushes; its bytes 56-57 and from 62 on nobody upstream has named: the debug server shows the latest 01/01 (`infoRaw`).
+  struct Timeline {
+    var bleSessions = 0, bleAt: Int64 = 0  // sessions; the latest's start (ble_ms runs on after the bean drops BLE for its hotspot)
+    var opens = 0, on = false, unclosed = false  // unclosed: opened again with no close seen (1A/02 unanswered): no gap
+    var openedAt: Int64?, closedAt: Int64?, closedMono: Int64?  // wall clock, and the close's monotonic
+    var gapMs: Int64?  // the latest open after the close before it
+    var lastEnd: String?, lastWhy: String?  // the round before's: all, part, fail; and why it ended
+    var infoRaw: String?, infoAt: Int64?  // the debug server's only (never a log's): the latest 01/01 payload, and when
+    /// The fields as they were when the socket's hotspot was joined (BeanWifi's bean_wifi_socket).
+    @Shared static var atJoin: [String: Any] = [:]
+
+    mutating func connected(_ mono: Int64) { bleSessions += 1; bleAt = mono }
+    mutating func opened(_ mono: Int64, _ wall: Int64) {
+      unclosed = on; gapMs = on ? nil : closedMono.map { mono - $0 }; opens += 1; on = true; openedAt = wall
+    }
+    /// The phone left it or the bean said it off (1A/02): the first of them, once an open.
+    mutating func closed(_ mono: Int64, _ wall: Int64) {
+      guard on else { return }
+      on = false; closedMono = mono; closedAt = wall
+    }
+    mutating func ended(_ end: String, _ why: String) { lastEnd = end; lastWhy = why }
+    /// `phone`: BeanIo.heat(), its thermal and low_power taken (null without them).
+    func fields(_ mono: Int64, _ phone: [String: Any]) -> [String: Any] {
+      ["ble_sessions": bleSessions, "ble_ms": bleSessions > 0 ? mono - bleAt : NSNull(), "hotspot_opens": opens, "hotspot_on": on,
+       "hotspot_opened_at": openedAt ?? NSNull(), "hotspot_closed_at": closedAt ?? NSNull(), "hotspot_gap_ms": gapMs ?? NSNull(),
+       "hotspot_unclosed": unclosed,
+       "last_read": lastEnd ?? NSNull(), "last_read_why": lastWhy ?? NSNull(),
+       "thermal": phone["thermal"] ?? NSNull(), "low_power": phone["low_power"] ?? NSNull()]
+    }
+  }
+
   /// 1A/0E, a page of the bean's files: (id, ms) each, and the file being recorded (0: none).
   struct Listing { var files: [(id: Int64, ms: Int64)], open: Int64 }
 
@@ -275,9 +357,233 @@ enum Bean {
 
   static func u32(_ b: [UInt8], _ i: Int) -> Int64 { Int64(b[i]) | Int64(b[i + 1]) << 8 | Int64(b[i + 2]) << 16 | Int64(b[i + 3]) << 24 }
   static func u16(_ b: [UInt8], _ i: Int) -> Int { Int(b[i]) | Int(b[i + 1]) << 8 }
+  /// Hex text as bytes (a request sent over Wi-Fi); empty where it is not hex.
+  static func unhex(_ m: [UInt8]) -> [UInt8] {
+    guard m.count % 2 == 0 else { return [] }
+    var out: [UInt8] = []
+    for i in stride(from: 0, to: m.count, by: 2) {
+      guard let b = UInt8(String(decoding: m[i..<(i + 2)], as: UTF8.self), radix: 16) else { return [] }
+      out.append(b)
+    }
+    return out
+  }
+  /// The bean frames a WebSocket message holds, for the frame log (BeanDebug.frame): the first one's command (1A08), and
+  /// the first and last units of those with audio (1A08, 1A12); nil where there are none.
+  static func peek(_ m: [UInt8]) -> (cmd: String?, first: Int64?, last: Int64?) {
+    var i = 0, cmd: String?, first: Int64?, last: Int64?
+    while m.count - i >= 10, m[i] == 0x09 && m[i + 1] == 0xFF || m[i] == 0x08 && m[i + 1] == 0xEE {
+      let n = u16(m, i + 7), c = String(format: "%02X%02X", m[i + 5], m[i + 6])
+      guard n >= 10, i + n <= m.count else { break }
+      if cmd == nil { cmd = c }
+      if (c == "1A08" || c == "1A12") && n - 10 >= unit && (n - 10) % unit == 0 {
+        if first == nil { first = u32(m, i + 9) }
+        last = u32(m, i + n - 1 - unit)
+      }
+      i += n
+    }
+    return (cmd, first, last)
+  }
   static func le32(_ v: Int64) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: v >> (8 * $0)) } }
   static func u16le(_ v: Int) -> [UInt8] { [UInt8(truncatingIfNeeded: v), UInt8(truncatingIfNeeded: v >> 8)] }
   static func hex(_ b: [UInt8]) -> String { b.map { String(format: "%02x", $0) }.joined() }
+}
+
+/// ws_impl nw (SU-722): the WebSocket (RFC 6455) done here over NWConnection's TLS and TCP, as Android's BeanWifi.kt
+/// does it (handshake, frames, the same headers): each frame's FIN and mask then seen, and what the phone sends set
+/// by the knobs (BeanDebug.mask, frameMax).
+enum Ws {
+  static let maxMessage = 4 << 20  // as Network.framework's maximumMessageSize, and Android's MAX
+  static let headMax = 8192  // the handshake's answer's head, at most (as Android's)
+  struct Frame: Equatable {
+    let fin: Bool, op: UInt8, data: [UInt8], masked: Bool
+  }
+  struct Bad: Error, CustomStringConvertible { let description: String }
+
+  static func key() -> String { Data((0..<16).map { _ in UInt8.random(in: 0...255) }).base64EncodedString() }
+  static func accept(_ key: String) -> String {
+    Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString()
+  }
+  /// The client's opening handshake, as Android's (okhttp's User-Agent, as the bean knows it).
+  static func request(_ key: String, _ host: String, _ port: UInt16) -> [UInt8] {
+    Array(("GET / HTTP/1.1\r\nHost: \(host):\(port)\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: \(key)\r\n" +
+      "Sec-WebSocket-Version: 13\r\nUser-Agent: okhttp/3.12.13.18\r\n\r\n").utf8)
+  }
+  /// The answer to request(`key`) in `b`, the bytes come so far: nil while its head is not all in; else what came after
+  /// it (frames already). Throws if not 101 or its accept is not the key's.
+  static func answer(_ b: [UInt8], key: String) throws -> [UInt8]? {
+    let end: [UInt8] = [13, 10, 13, 10], room = b.prefix(headMax)  // never more searched, however much came
+    guard let at = room.indices.dropLast(3).first(where: { room[$0..<($0 + 4)].elementsEqual(end) }) else {
+      if b.count >= headMax { throw Bad(description: "WebSocket handshake: no end in 8 KB") }
+      return nil
+    }
+    let lines = String(decoding: b[..<at], as: UTF8.self).components(separatedBy: "\r\n")
+    guard lines[0].split(separator: " ").dropFirst().first == "101" else { throw Bad(description: "WebSocket handshake: \(lines[0])") }
+    let got = lines.first { $0.lowercased().hasPrefix("sec-websocket-accept:") }.map { $0.dropFirst(21).trimmingCharacters(in: .whitespaces) }
+    guard got == accept(key) else { throw Bad(description: "WebSocket handshake: accept \(got ?? "none")") }
+    return Array(b[(at + 4)...])
+  }
+
+  /// The phone's message `data` as frames of opcode `op`: one, or (a data message over `max` bytes, max > 0) frames of at
+  /// most `max`, the first `op`, the rest continuations, FIN on the last; masked, as a client's are (encode()).
+  static func frames(_ op: UInt8, _ data: [UInt8], max: Int = 0) -> [Frame] {
+    let size = max > 0 && op < 8 ? max : Swift.max(data.count, 1)
+    let parts = stride(from: 0, to: Swift.max(data.count, 1), by: size).map { Array(data[$0..<Swift.min($0 + size, data.count)]) }
+    return parts.enumerated().map { i, d in Frame(fin: i == parts.count - 1, op: i == 0 ? op : 0, data: d, masked: true) }
+  }
+  /// A frame's bytes, masked with `key` (nil: unmasked).
+  static func encode(_ f: Frame, _ key: [UInt8]?) -> [UInt8] {
+    let m: UInt8 = key == nil ? 0 : 0x80, n = f.data.count
+    let len: [UInt8] = n < 126 ? [m | UInt8(n)] : n < 65536 ? [m | 126, UInt8(n >> 8), UInt8(n & 255)]
+      : [m | 127] + (0..<8).map { UInt8(truncatingIfNeeded: UInt64(n) >> (56 - 8 * $0)) }
+    let body = key.map { k in f.data.enumerated().map { $1 ^ k[$0 & 3] } } ?? f.data
+    return [(f.fin ? 0x80 : 0) | f.op] + len + (key ?? []) + body
+  }
+
+  /// The frames in the bytes as they come, a frame cut at any point kept for the next read; then each data frame into
+  /// its message (message()). Throws on what Android's readFrame/pump end the socket on.
+  final class Reader {
+    private var buf: [UInt8] = [], at = 0
+    private var type: UInt8 = 0, message: [UInt8] = []  // the message under way's; 0 between messages
+
+    func feed(_ b: [UInt8]) throws -> [Frame] {
+      add(b)
+      var out: [Frame] = []
+      while let f = try next() { out.append(f) }
+      return out
+    }
+    private func add(_ b: [UInt8]) {
+      if at > 0 && at * 2 >= buf.count { buf.removeFirst(at); at = 0 }  // what was read gone, now and then
+      buf += b
+    }
+    private func next() throws -> Frame? {
+      let left = buf.count - at
+      guard left >= 2 else { return nil }
+      let b0 = buf[at], b1 = buf[at + 1]
+      var head = 2, n = UInt64(b1 & 0x7F)
+      if n == 126 {
+        guard left >= 4 else { return nil }
+        n = UInt64(buf[at + 2]) << 8 | UInt64(buf[at + 3]); head = 4
+      } else if n == 127 {
+        guard left >= 10 else { return nil }
+        n = buf[(at + 2)..<(at + 10)].reduce(0) { $0 << 8 | UInt64($1) }; head = 10
+      }
+      guard n <= UInt64(Ws.maxMessage) else { throw Bad(description: "a frame of \(n) B (head \(Bean.hex(Array(buf[at..<(at + head)]))))") }
+      let masked = b1 & 0x80 != 0
+      let start = at + head + (masked ? 4 : 0)
+      guard buf.count - start >= Int(n) else { return nil }
+      var d = Array(buf[start..<(start + Int(n))])
+      if masked { let k = Array(buf[(at + head)..<(at + head + 4)]); for i in d.indices { d[i] ^= k[i & 3] } }
+      at = start + Int(n)
+      return Frame(fin: b0 & 0x80 != 0, op: b0 & 0x0F, data: d, masked: masked)
+    }
+    /// What the bean's bytes `b` come to with those before: each frame whole (for the logs), the data messages whole,
+    /// a ping's payload to answer with a pong, its close frame's payload if it closed (nothing read after it), and what
+    /// was bad if something was (the frames before it, and a bad one read whole, still in `frames`; nothing after).
+    struct Took {
+      var frames: [Frame] = [], messages: [(op: UInt8, data: [UInt8])] = [], pings: [[UInt8]] = []
+      var close: [UInt8]?, bad: String?
+    }
+    func take(_ b: [UInt8]) -> Took {
+      var t = Took()
+      add(b)
+      do {
+        while let f = try next() {
+          t.frames.append(f)
+          switch f.op {
+          case 8: t.close = f.data; return t
+          case 9: t.pings.append(f.data)
+          case 0, 1, 2: if let m = try message(f) { t.messages.append(m) }
+          default: break  // a pong, or an opcode of none
+          }
+        }
+      } catch { t.bad = "\(error)" }
+      return t
+    }
+    /// A data frame (0, 1, 2) added to its message: the message's opcode and bytes once its last frame came, else nil.
+    func message(_ f: Frame) throws -> (op: UInt8, data: [UInt8])? {
+      if f.op != 0 { type = f.op; message = [] } else if type == 0 { throw Bad(description: "a continuation of no message") }
+      message += f.data
+      if message.count > Ws.maxMessage { throw Bad(description: "a message over 4 MB") }
+      guard f.fin else { return nil }
+      defer { type = 0; message = [] }
+      return (type, message)
+    }
+  }
+
+  /// The messages one read brought, one at a time: each handed on (`put`), then the pace for it (`pace`, which calls
+  /// back once it has passed, at once or later), and after the last's `next` (the next read): a hold per message, as
+  /// Network.framework's path and Android have, not one per read.
+  static func each<T>(_ items: [T], from i: Int = 0, put: @escaping (T) -> Void, pace: @escaping (T, @escaping () -> Void) -> Void,
+                      next: @escaping () -> Void) {
+    var i = i
+    while i < items.count {
+      put(items[i])
+      var now = true, passed = false
+      let at = i
+      pace(items[i]) { if now { passed = true } else { each(items, from: at + 1, put: put, pace: pace, next: next) } }
+      now = false
+      guard passed else { return }  // later: its callback goes on from the next
+      i += 1  // at once: on here, no deeper stack for each of many small messages
+    }
+    next()
+  }
+
+  static func opName(_ op: UInt8) -> String {
+    [0: "cont", 1: "text", 2: "binary", 8: "close", 9: "ping", 10: "pong"][op] ?? "other"
+  }
+}
+
+/// udp_keepalive_ms (SU-722): the keep-alive Android sends the bean, from an unconnected UDP socket as Android's
+/// DatagramSocket is: the bean answers it with ICMP port unreachable, which ends nothing here (a connected socket,
+/// NWConnection's, would fail its next sends). Bound to the interface `ifname` (the hotspot's) when given. Each send
+/// counted, sent or failed, for the wire log and BeanWifi.state().
+final class UdpKeep {
+  static let hello = Array("soundcore-keep-alive-unicast".utf8)  // Android's
+  @Shared private(set) var sent = 0
+  @Shared private(set) var failed = 0
+  @Shared private(set) var lastError: Int32 = 0
+  @Shared private var fd: Int32 = -1
+  private var to = sockaddr_in()
+  private let q: DispatchQueue
+
+  init?(host: String, port: UInt16, ifname: String?, q: DispatchQueue) {
+    self.q = q
+    to.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    to.sin_family = sa_family_t(AF_INET)
+    to.sin_port = port.bigEndian
+    guard inet_pton(AF_INET, host, &to.sin_addr) == 1 else { return nil }
+    let s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    guard s >= 0 else { return nil }
+    if let ifname {
+      var i = if_nametoindex(ifname)
+      if i == 0 || setsockopt(s, IPPROTO_IP, IP_BOUND_IF, &i, socklen_t(MemoryLayout<UInt32>.size)) != 0 { close(s); return nil }
+    }
+    fd = s
+  }
+
+  /// Sending, every `ms()` ms (asked at each), until that is 0 or stop().
+  var on: Bool { fd >= 0 }
+
+  func start(_ ms: @escaping () -> Int) {
+    let s = fd
+    guard s >= 0 else { return }
+    let n = withUnsafePointer(to: &to) { p in
+      p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(s, UdpKeep.hello, UdpKeep.hello.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    if n == UdpKeep.hello.count { sent += 1 } else { failed += 1; lastError = errno }
+    let every = ms()
+    guard every > 0 else { return stop() }
+    q.asyncAfter(deadline: .now() + .milliseconds(every)) { [weak self] in
+      guard let self, self.fd == s else { return }
+      self.start(ms)
+    }
+  }
+
+  func stop() {
+    let s = fd
+    fd = -1
+    if s >= 0 { q.async { close(s) } }  // after a send under way on q
+  }
 }
 
 /// The app's debug interface (SU-710, app/lib/debug_server.dart): what an agent on a computer asks of the bean's session
@@ -293,19 +599,164 @@ enum BeanDebug {
   @Shared static var stallMs: Int64 = 10_000  // over Wi-Fi no unit this long after some came: the read stopped (wifiLoop())
   @Shared static var reopens = BeanSync.reopens  // new hotspots after such stops since the tap
   @Shared static var autoStart = true  // the bean started when nobody stopped it (BeanSync.start())
+  @Shared static var maxKbps = 0  // over Wi-Fi the socket read no faster than this, KB/s as bean_wifi_progress says; 0: as it comes
+  @Shared static var reasks = 0  // a debug read stalled over Wi-Fi: asked again on the same socket from the next unit, this often
+  // SU-722, iOS's TCP to the bean (BeanWifi.connect()): ECN asked for in its SYN, ACKs stretched over several segments
+  @Shared static var ecn = true
+  @Shared static var ackStretch = true
+  /// Over Wi-Fi no unit this long (0: never; none yet or none since a new socket: 8 s at least): the socket closed and a
+  /// new one on the same hotspot, from the next unit, up to `reconnects` times a hotspot; before reasks and the stall
+  /// (wifiLoop()), so only below stall_s. On by default (SU-758): any read, not only the debug interface's
+  @Shared static var reconnectMs: Int64 = 3000
+  @Shared static var reconnects = 3
+  @Shared static var frameLog = false  // each WebSocket frame kept (frame()), the latest frameCap; pings answered by hand
+  static let frameCap = 5000
+  private static var frames: [[String: Any]] = [], dropped = 0
+  /// The bean's files left on it, whatever the server has (prune(): each said once, in `keptSaid`), so a test reads one
+  /// again and again; /bean/delete still deletes.
+  @Shared static var keepFiles = false
+  private static var keptSaid: Set<Int64> = []
+  // SU-722, what the phone sends the bean and how it reads (Bean.wifiParameters(), BeanWifi): each as ever unless set
+  @Shared static var nodelay = false  // the TCP's Nagle off
+  @Shared static var tlsMin = "default"  // 1.2 or 1.3, or iOS's own
+  @Shared static var tlsMax = "default"
+  @Shared static var tlsCiphers: [String] = []  // IANA codes, 4 hex digits, in the order offered; none: iOS's own
+  @Shared static var alpn = "default"  // or http/1.1, offered in the ClientHello
+  @Shared static var udpKeepaliveMs = 0  // UDP to the bean's port 32003 every so many ms from the join, as Android does; 0: none, as ever
+  @Shared static var pingMs = 0  // a WebSocket ping from the phone every so many ms; 0: none, as ever
+  @Shared static var pong = "auto"  // the bean's pings answered by Network.framework, or by the app (manual): only then seen
+  @Shared static var readGapMs = 0  // the next socket read at least this long after the one before (hold())
+  // ws_impl nw: the WebSocket done by the app (Ws) over NWConnection's TLS and TCP, as Android does; the three below
+  // only then (Network.framework's own frames otherwise)
+  @Shared static var wsImpl = "default"  // or nw
+  @Shared static var readChunk = 65536  // the most bytes one socket read takes
+  @Shared static var mask = "random"  // each frame the phone sends masked with a new random key, or this one (8 hex digits)
+  @Shared static var frameMax = 0  // a message the phone sends split into frames of at most this many bytes; 0: one frame
+  /// The wire log (GET /bean/wire, as Android's): each WebSocket frame's head, the TLS asked for and agreed, the TCP
+  /// every 100 ms; the latest wireCap, emptied as a /bean/read begins.
+  @Shared static var wireLog = false
+  static let wireCap = 20_000, wireHead = 32, wireDrop = 2000
+  static let tlsKeys = ["min", "max", "ciphers", "alpn", "version", "cipher", "alpn_got"]
+  static let tcpKeys = ["win_ms", "rx_app", "rx_stack", "rx_tcp", "rx_dup", "rx_ooo", "retx", "srtt_ms", "rcv_avail", "rcvbuf", "udp_ok", "udp_fail"]
+  private static var wire: [[String: Any]] = [], wireDropped = 0
 
   static func ask(_ a: [String: Any]) { lock.lock(); asks.append(a); lock.unlock() }
   static func peek() -> [String: Any]? { lock.lock(); defer { lock.unlock() }; return asks.first }
   static func pop() { lock.lock(); if !asks.isEmpty { asks.removeFirst() }; lock.unlock() }
   static var queued: Int { lock.lock(); defer { lock.unlock() }; return asks.count }
-  static var flags: [String: Any] { ["stall_s": stallMs / 1000, "reopens": reopens, "auto_start": autoStart] }
-  /// What /flags sets (stall_s, reopens, auto_start): the knobs as they are now.
+  static var flags: [String: Any] {
+    ["stall_s": stallMs / 1000, "reopens": reopens, "auto_start": autoStart, "max_kbps": maxKbps, "reasks": reasks,
+     "ecn": ecn, "ack_stretch": ackStretch, "reconnect_s": reconnectMs / 1000, "reconnects": reconnects, "frame_log": frameLog,
+     "keep_files": keepFiles,
+     "nodelay": nodelay, "tls_min": tlsMin, "tls_max": tlsMax, "tls_ciphers": tlsCiphers, "alpn": alpn,
+     "udp_keepalive_ms": udpKeepaliveMs, "ping_ms": pingMs, "pong": pong, "read_gap_ms": readGapMs, "wire_log": wireLog,
+     "ws_impl": wsImpl, "read_chunk": readChunk, "mask": mask, "frame_max": frameMax]
+  }
+  /// What a socket was opened with (bean_wifi_socket): each knob it reads, as it was.
+  static var socketFlags: [String: Any] {
+    ["ecn": ecn, "ack_stretch": ackStretch, "nodelay": nodelay, "tls_min": tlsMin, "tls_max": tlsMax, "tls_ciphers": tlsCiphers,
+     "alpn": alpn, "udp_keepalive_ms": udpKeepaliveMs, "ping_ms": pingMs, "pong": pong, "read_gap_ms": readGapMs,
+     "max_kbps": maxKbps, "frame_log": frameLog, "wire_log": wireLog, "ws_impl": wsImpl, "read_chunk": readChunk, "mask": mask,
+     "frame_max": frameMax]
+  }
+  /// Those of socketFlags not as by default, for the log's text: empty when none.
+  static var socketSaid: String {
+    let d: [String: Any] = ["ecn": true, "ack_stretch": true, "nodelay": false, "tls_min": "default", "tls_max": "default", "tls_ciphers": [String](),
+                            "alpn": "default", "udp_keepalive_ms": 0, "ping_ms": 0, "pong": "auto", "read_gap_ms": 0, "max_kbps": 0,
+                            "frame_log": false, "wire_log": false, "ws_impl": "default", "read_chunk": 65536, "mask": "random",
+                            "frame_max": 0]
+    let s = socketFlags
+    let set = s.keys.sorted().filter { "\(s[$0]!)" != "\(d[$0]!)" }.map { "\($0)=\(s[$0]!)" }
+    return set.isEmpty ? "" : "；调试接口：" + set.joined(separator: " ")
+  }
+  /// What /flags sets (debug_server.dart says which and their ranges): the knobs as they are now.
   static func set(_ f: [String: Any]) -> [String: Any] {
     if let v = f["stall_s"] as? Int { stallMs = Int64(max(1, v)) * 1000 }
     if let v = f["reopens"] as? Int { reopens = max(0, v) }
     if let v = f["auto_start"] as? Bool { autoStart = v }
+    if let v = f["max_kbps"] as? Int { maxKbps = max(0, v) }
+    if let v = f["reasks"] as? Int { reasks = max(0, v) }
+    if let v = f["ecn"] as? Bool { ecn = v }
+    if let v = f["ack_stretch"] as? Bool { ackStretch = v }
+    if let v = f["reconnect_s"] as? Int { reconnectMs = Int64(max(0, v)) * 1000 }
+    if let v = f["reconnects"] as? Int { reconnects = max(0, v) }
+    if let v = f["frame_log"] as? Bool { if v && !frameLog { clearFrames() }; frameLog = v }
+    if let v = f["keep_files"] as? Bool { keepFiles = v }
+    if let v = f["nodelay"] as? Bool { nodelay = v }
+    if let v = f["tls_min"] as? String { tlsMin = v }
+    if let v = f["tls_max"] as? String { tlsMax = v }
+    if let v = f["tls_ciphers"] as? [String] { tlsCiphers = v.map { $0.lowercased() } }
+    if let v = f["alpn"] as? String { alpn = v }
+    if let v = f["udp_keepalive_ms"] as? Int { udpKeepaliveMs = max(0, v) }
+    if let v = f["ping_ms"] as? Int { pingMs = max(0, v) }
+    if let v = f["pong"] as? String { pong = v }
+    if let v = f["read_gap_ms"] as? Int { readGapMs = max(0, v) }
+    if let v = f["wire_log"] as? Bool { if v && !wireLog { clearWire() }; wireLog = v }
+    if let v = f["ws_impl"] as? String { wsImpl = v }
+    if let v = f["read_chunk"] as? Int { readChunk = max(1, v) }
+    if let v = f["mask"] as? String { mask = v.lowercased() }
+    if let v = f["frame_max"] as? Int { frameMax = max(0, v) }
     return flags
   }
+  /// A WebSocket frame (`ms`: monotonic, `dir`: in or out, `op`: binary, text, ping, pong, close) while frame_log is on:
+  /// its length, and the bean frames in it (Bean.peek). The oldest goes once there are frameCap.
+  static func frame(_ ms: Int64, _ dir: String, _ op: String, _ m: [UInt8]) {
+    guard frameLog else { return }
+    let p = Bean.peek(op == "text" ? Bean.unhex(m) : m)
+    let f: [String: Any] = ["ms": ms, "dir": dir, "op": op, "len": m.count, "cmd": p.cmd ?? NSNull(),
+                            "first": p.first ?? NSNull(), "last": p.last ?? NSNull()]
+    lock.lock(); frames.append(f)
+    if frames.count > frameCap { frames.removeFirst(); dropped += 1 }
+    lock.unlock()
+  }
+  /// The frames kept so far gone: frame_log turned on, a debug read begun (BeanSync.debug()), so none of before mixes in.
+  static func clearFrames() { lock.lock(); frames = []; dropped = 0; lock.unlock() }
+  /// Whether file `id`, left on the bean by keep_files, is said for the first time since the interface opened.
+  static func firstKept(_ id: Int64) -> Bool { lock.lock(); defer { lock.unlock() }; return keptSaid.insert(id).inserted }
+  /// A WebSocket frame for the wire log: its opcode, FIN and mask bit (nil: Network.framework does not say), its length
+  /// (nil: not known) and its first wireHead bytes as hex, unmasked.
+  static func wireFrame(_ ms: Int64, _ dir: String, _ op: String, fin: Bool?, masked: Bool?, _ m: [UInt8]?) {
+    guard wireLog else { return }
+    wired(["t": "frame", "ms": ms, "dir": dir, "op": op, "fin": fin ?? NSNull(), "masked": masked ?? NSNull(),
+           "len": m?.count ?? NSNull(), "head": m.map { Bean.hex(Array($0.prefix(wireHead))) } ?? NSNull()])
+  }
+  /// The TLS a socket asked for and agreed on (tlsKeys; null: not known).
+  static func wireTls(_ ms: Int64, _ got: [String: Any]) { wired(keyed("tls", ms, tlsKeys, got)) }
+  /// The TCP over the last win_ms (tcpKeys; null: not known).
+  static func wireTcp(_ ms: Int64, _ got: [String: Any]) { wired(keyed("tcp", ms, tcpKeys, got)) }
+  private static func keyed(_ t: String, _ ms: Int64, _ keys: [String], _ got: [String: Any]) -> [String: Any] {
+    keys.reduce(into: ["t": t, "ms": ms]) { $0[$1] = got[$1] ?? NSNull() }
+  }
+  private static func wired(_ e: [String: Any]) {
+    guard wireLog else { return }
+    lock.lock(); wire.append(e)
+    if wire.count > wireCap { wire.removeFirst(wireDrop); wireDropped += wireDrop }  // a tenth at once: no shifting each time
+    lock.unlock()
+  }
+  /// GET /bean/wire: the events kept, oldest first, and how many went for room.
+  static var wireKept: [String: Any] { lock.lock(); defer { lock.unlock() }; return ["platform": "ios", "events": wire, "dropped": wireDropped] }
+  /// The wire log emptied: a debug read begun (BeanSync.debug()), so none of before mixes in.
+  static func clearWire() { lock.lock(); wire = []; wireDropped = 0; lock.unlock() }
+  /// "1.2" and the like as iOS's; nil: its own (default) or none such.
+  static func tlsVersion(_ s: String) -> tls_protocol_version_t? {
+    ["1.2": .TLSv12, "1.3": .TLSv13][s]
+  }
+  static func tlsName(_ v: tls_protocol_version_t) -> String {
+    [tls_protocol_version_t.TLSv12: "1.2", .TLSv13: "1.3"][v] ?? String(format: "%04x", v.rawValue)
+  }
+  /// tls_ciphers as iOS's type, in order. iOS says nothing of a code it lacks (whether it still offers it: a capture of
+  /// the ClientHello says); the suite agreed is in the wire log.
+  static func tlsSuites() -> [tls_ciphersuite_t] { tlsCiphers.compactMap { UInt16($0, radix: 16).flatMap(tls_ciphersuite_t.init(rawValue:)) } }
+  /// GET /bean/frames: those kept, oldest first, and how many went for room.
+  static var framesKept: [String: Any] { lock.lock(); defer { lock.unlock() }; return ["frames": frames, "dropped": dropped] }
+  /// How long the next socket read still waits, a message of `size` bytes having come and `ms` gone since the read
+  /// before it: max_kbps's pace for that message alone (0: none), so a pace set mid-way, a pause or the knob off take
+  /// effect at the next message. Waited a piece (holdPiece) at a time, each asking anew.
+  /// read_gap_ms holds it too: whichever is longer.
+  static func hold(_ size: Int64, _ ms: Int64) -> Int64 {
+    max(0, (maxKbps > 0 ? size * 1000 / (Int64(maxKbps) * 1024) : 0) - ms, Int64(readGapMs) - ms)
+  }
+  static let holdPiece: Int64 = 200
   /// The fast transfer under way stopped (POST /bean/wifi {on: false}): only one whose step on the device page
   /// (BeanSync.wifiStep) says it is under way; whether there was one.
   static func halt(step: String?) -> Bool {
@@ -314,8 +765,17 @@ enum BeanDebug {
     return under
   }
   static func reset() {
-    lock.lock(); asks = []; lock.unlock()
-    snapshot = [:]; stopWifi = false; stallMs = 10_000; reopens = BeanSync.reopens; autoStart = true
+    lock.lock(); asks = []; frames = []; dropped = 0; keptSaid = []; wire = []; wireDropped = 0; lock.unlock()
+    snapshot = [:]; stopWifi = false; stallMs = 10_000; reopens = BeanSync.reopens; autoStart = true; maxKbps = 0; reasks = 0
+    ecn = true; ackStretch = true; reconnectMs = 3000; reconnects = 3; frameLog = false; keepFiles = false
+    nodelay = false; tlsMin = "default"; tlsMax = "default"; tlsCiphers = []; alpn = "default"; udpKeepaliveMs = 0; pingMs = 0
+    pong = "auto"; readGapMs = 0; wireLog = false; wsImpl = "default"; readChunk = 65536; mask = "random"; frameMax = 0
+  }
+  /// The key the next frame the phone sends is masked with (mask): a new random one, or the one set.
+  static func maskKey() -> [UInt8] {
+    let m = mask
+    guard m.count == 8, let v = UInt32(m, radix: 16) else { return (0..<4).map { _ in UInt8.random(in: 0...255) } }
+    return [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: v >> $0) }
   }
 }
 
@@ -346,13 +806,29 @@ protocol BeanIo: AnyObject {
   func refused() -> Set<Int64>
   /// The phone's side of a slow link, for bean_lag and too_slow (BeanSync.diag()): its audio route, a call, power, front.
   func phoneState() -> [String: Any]
+  /// Just its heat and low power mode (Recorder.heat()), cheap: for Timeline, each second in /state.
+  func heat() -> [String: Any]
+  /// Monotonic ms that go on while the phone sleeps (Uploader.monoMs()), monotonicNow()'s do not: for Timeline.
+  func bootNow() -> Int64
   /// What a central sees of the link since the last call (link()): notifications a second, their mean size, the longest
   /// gap between two; the connection interval and packets per event iOS does not give.
   func notifications() -> [String: Any]
   /// The fast transfer was asked for (once: reading it clears it).
   func wifiAsked() -> Bool
+  /// The person's 暂停 (seconds; 0: go on now), once: reading it clears it (BeanSync.pause()).
+  func pauseAsked() -> Int?
+  /// defaults pause:<tag>: when the person's pause ends (0: none), across a kill.
+  func pauseKeep(_ until: Int64)
+  func pauseKept() -> Int64
   /// The app is in the background (iOS suspends it within seconds): a fast transfer ends (wifiLoop(), wifi()).
   func away() -> Bool
+  /// The fast transfer under way (BeanSync.wifiStep, from the tap to done) or not: iOS 26's continued-processing task
+  /// for all of it (FastTask), begun at the tap with the app in front; `early`: over before a hotspot was asked for (a skip)
+  func fastHold(_ on: Bool, early: Bool)
+  /// That task: iOS runs it (the app keeps running in the background), it stopped it (the person or resources), or none
+  func fastKept() -> BeanSync.Kept
+  /// Its progress: the backlog's KB read of all (syncDoneKb, syncTotalKb)
+  func fastProgress(_ doneKb: Int64, _ totalKb: Int64)
   /// prefs wifiOpen:<tag>, a hotspot asked for (the next session sends 1A/02), and wifiAt:<tag>, when the fast transfer
   /// under way began (0: none): across the app being killed; unbinding forgets the second.
   func wifiKeep(_ open: Bool, _ fastAt: Int64)
@@ -361,6 +837,8 @@ protocol BeanIo: AnyObject {
   /// until wifiLeave() (FINISH, the hotspot forgotten).
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws
   func wifiLeave()
+  /// reconnect_s (SU-722): the WebSocket closed and a new one on the same hotspot, within about 5 s, or it throws
+  func wifiReconnect() throws
   /// The socket's and the hotspot's state now, for the log of a Wi-Fi read that stopped (BeanWifi.state()).
   func wifiState() -> [String: Any]
   /// GET /api/coverage for this bean over [since, until) (unix ms): its first bind and the spans [from, to) of its audio
@@ -368,17 +846,331 @@ protocol BeanIo: AnyObject {
   func coverage(_ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])?
   /// Runs `work` off the session's thread (coverage(): up to 10 s a request, the link's thread not held by it).
   func detach(_ work: @escaping () -> Void)
+  /// Whether a firmware DFU is active on the app (Dfu.busy): never disconnect BLE for slow-mode retries during DFU.
+  func dfuBusy() -> Bool
+  /// Manual slow-BLE teardown reconnect requested from the UI (once: reading it clears it).
+  func slowReconnectAsked() -> Bool
 }
 
 extension BeanIo {  // a link without Wi-Fi (the checks' fakes unless they say otherwise)
   func wifiAsked() -> Bool { false }
+  func pauseAsked() -> Int? { nil }
+  func pauseKeep(_ until: Int64) {}
+  func pauseKept() -> Int64 { 0 }
+  func fastHold(_ on: Bool, early: Bool) {}
+  func fastKept() -> BeanSync.Kept { .none }
+  func fastProgress(_ doneKb: Int64, _ totalKb: Int64) {}
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws { throw Bean.Fail("no Wi-Fi") }
   func wifiLeave() {}
+  func wifiReconnect() throws { throw Bean.Fail("no Wi-Fi") }
   func wifiState() -> [String: Any] { [:] }
 }
 extension BeanIo { func phoneState() -> [String: Any] { [:] }; func notifications() -> [String: Any] { [:] } }
+extension BeanIo { func heat() -> [String: Any] { [:] }; func bootNow() -> Int64 { monotonicNow() } }
 extension BeanIo { func coverage(_ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])? { nil } }
 extension BeanIo { func detach(_ work: @escaping () -> Void) { Thread.detachNewThread(work) } }
+extension BeanIo { func dfuBusy() -> Bool { false }; func slowReconnectAsked() -> Bool { false } }
+
+/// FastTask's bookkeeping (BeanWifi.swift; here for BeanCheck, BackgroundTasks being iOS only), `T` its task. A task
+/// a tap (SU-859): 12-15 a tap 16 s after a skip went on with the skip's task, which had said 100% and 「快传结束」,
+/// and iOS expired it a second after the app went to the background; a new task a tap had run minutes there (12-14).
+final class FastLedger<T: AnyObject> {
+  private(set) var tap = 0  // taps so far: the task of tap n is submitted as id.<launch ms>-n
+  private(set) var wanted = false, stopped = false  // stopped: iOS ended it mid-transfer
+  private(set) var task: T?
+  private var began: Int64 = 0, moved: Int64 = 0, shown: Int64 = 0  // its launch, last progress, the units shown
+
+  var kept: BeanSync.Kept { stopped ? .stopped : task != nil ? .running : .none }
+  /// The tap: its number, and the last tap's task still on (its grace after the end), to complete now
+  func begin() -> (tap: Int, old: T?) {
+    tap += 1; wanted = true; stopped = false
+    defer { task = nil }
+    return (tap, task)
+  }
+  /// iOS runs tap n's task: kept, or false (that tap over, or another since): to complete now
+  func launched(_ t: T, _ n: Int, _ now: Int64) -> Bool {
+    guard n == tap, wanted, task == nil else { return false }
+    task = t; began = now; moved = now; shown = 0
+    return true
+  }
+  /// The units of 1000 to show for doneKb of totalKb, nil while no task runs: the whole only at the end
+  func progress(_ doneKb: Int64, _ totalKb: Int64, _ now: Int64) -> Int64? {
+    guard task != nil, totalKb > 0 else { return nil }
+    shown = min(999, doneKb * 1000 / totalKb); moved = now
+    return shown
+  }
+  /// The transfer over: its task, completed now when `early` (a skip, no hotspot asked for: nothing to go back to BLE
+  /// from), else after the grace (graceOver(tap))
+  func end(early: Bool) -> (tap: Int, task: T?) {
+    wanted = false; stopped = false
+    defer { if early { task = nil } }
+    return (tap, task)
+  }
+  /// Tap n's grace over: its task to complete, unless another tap took it (begin()) or iOS ended it
+  func graceOver(_ n: Int) -> T? {
+    guard n == tap, !wanted, let t = task else { return nil }
+    task = nil
+    return t
+  }
+  /// iOS expired `t`: what to log of it; nil when it is not the one on (completed already)
+  func expired(_ t: T, _ now: Int64) -> [String: Any]? {
+    guard task === t else { return nil }
+    task = nil; stopped = wanted
+    return ["tap": tap, "transfer": wanted, "completed": shown, "total": 1000, "since_progress_ms": now - moved, "age_ms": now - began]
+  }
+}
+
+/// Tracks sustained 0.67x BLE throughput throttling on a bean link (1 packet per 30 ms ≈ 33–35 u/s, e.g. under
+/// 30 ms scheduler phase-lock with Apple Watch or wireless CarPlay). Requires 3 consecutive >=30 s active BLE windows
+/// in [15, 42) u/s to enter an episode (filtering out 1-minute pre-timeout dips and stalled transfers), and 2
+/// consecutive windows >= 45 u/s (or 30 minutes without slow transfer) to clear it. `episode` increments only when a
+/// new episode starts so the UI shows its in-app notice at most once per slow episode across reconnects.
+struct BeanSlowWatch {
+  static let minRate: Double = 15.0        // below this is a stall/silence, not 0.67x BLE throttling
+  static let slowBelow: Double = 42.0      // 0.67x slow mode is ~30–40 u/s; normal live is 50 u/s
+  static let normalAt: Double = 45.0       // hysteresis above slowBelow avoids flapping
+  static let minWindowMs: Int64 = 30_000   // ignore short startup/cutoff windows
+  static let minStepMs: Int64 = 45_000     // deduplicate too_slow + link() samples in the same minute
+  static let enterStreak: Int = 3          // 3 consecutive ~1 min windows (~3 min sustained)
+  static let exitStreak: Int = 2           // 2 consecutive normal windows to leave the episode
+  static let staleMs: Int64 = 1_800_000    // 30 min without a slow sample clears the episode
+
+  private(set) var active = false
+  private(set) var episode = 0
+  private(set) var since: Int64 = 0
+  private(set) var unitsS: Double = 0
+  private var slowStreak = 0
+  private var normalStreak = 0
+  private var firstSlowAt: Int64 = 0
+  private var lastSampleAt: Int64 = 0
+  private var lastSlowAt: Int64 = 0
+
+  /// Returns `true` when `active` changed (entered or exited a slow episode).
+  @discardableResult
+  mutating func observe(unitsS rate: Double, windowMs: Int64, now: Int64) -> Bool {
+    guard windowMs >= Self.minWindowMs else { return false }
+    if lastSampleAt > 0 && now - lastSampleAt < Self.minStepMs { return false }
+    let expired = expire(now: now)
+    lastSampleAt = now
+    if rate >= Self.minRate && rate < Self.slowBelow {
+      let rounded = (rate * 10).rounded() / 10
+      if slowStreak == 0 { firstSlowAt = max(0, now - windowMs) }
+      slowStreak += 1
+      normalStreak = 0
+      lastSlowAt = now
+      unitsS = rounded
+      if !active && slowStreak >= Self.enterStreak {
+        active = true
+        episode += 1
+        since = firstSlowAt
+        return true
+      }
+      return expired
+    }
+    if rate >= Self.normalAt {
+      slowStreak = 0
+      firstSlowAt = 0
+      if active {
+        normalStreak += 1
+        if normalStreak >= Self.exitStreak {
+          active = false
+          normalStreak = 0
+          return true
+        }
+      }
+      return expired
+    }
+    if !active { slowStreak = 0; firstSlowAt = 0 }
+    normalStreak = 0
+    return expired
+  }
+
+  /// Clears a stale slow episode after 30 min without a slow sample. Returns `true` if cleared.
+  @discardableResult
+  mutating func expire(now: Int64) -> Bool {
+    if active && lastSlowAt > 0 && now - lastSlowAt >= Self.staleMs {
+      active = false
+      slowStreak = 0
+      normalStreak = 0
+      firstSlowAt = 0
+      return true
+    }
+    if !active && slowStreak > 0 && lastSlowAt > 0 && now - lastSlowAt >= Self.staleMs {
+      slowStreak = 0
+      firstSlowAt = 0
+    }
+    return false
+  }
+
+  var state: [String: Any]? {
+    active ? ["episode": episode, "units_s": unitsS, "since": since] : nil
+  }
+}
+
+/// Conservative teardown + jittered delayed reconnect controller for sustained 0.67x BLE throttling (Scheme B).
+/// Auto-triggers at most once per slow episode and only when not in CarPlay (`CarAudio`), not watching the live
+/// page, not in Wi-Fi fast transfer, not in DFU, and not paused. Manual requests share the same cancel + 15–25 s
+/// teardown path with a cooldown to prevent rapid repeat clicks. Tracks post-reconnect throughput (>=30 s window)
+/// to emit structured `bean_ble_slow_reconnect` outcome metrics (`rate_after`, `recovered: rate_after >= 45 u/s`).
+struct BeanSlowReconnect {
+  static let minDelayMs: Int64 = 15_000
+  static let maxDelayMs: Int64 = 25_000
+  static let manualCooldownMs: Int64 = 90_000
+  static let recoverAt: Double = BeanSlowWatch.normalAt
+  static let outcomeWindowMinMs: Int64 = BeanSlowWatch.minWindowMs
+  static let outcomeMaxWaitMs: Int64 = 600_000
+
+  enum Trigger: String { case auto, manual }
+
+  enum Gate: Equatable {
+    case allow
+    case block(String)
+  }
+
+  struct Plan: Equatable {
+    let id: Int
+    let episode: Int
+    let trigger: Trigger
+    let rateBefore: Double
+    let delayMs: Int64
+    let carAudio: Bool
+    let watched: Bool
+    let recording: Bool
+    let initiatedAt: Int64
+  }
+
+  struct Pending {
+    let plan: Plan
+    var heldAfterCancel: Bool? = nil
+    var heldBeforeReconnect: Bool? = nil
+    var heldReleasedMs: Int64? = nil
+    var actualDelayMs: Int64
+    var abortedWhy: String? = nil
+    var reconnectedAt: Int64 = 0
+  }
+
+  struct Outcome {
+    let plan: Plan
+    let heldAfterCancel: Bool?
+    let heldBeforeReconnect: Bool?
+    let heldReleasedMs: Int64?
+    let actualDelayMs: Int64
+    let abortedWhy: String?
+    let reconnectedAt: Int64
+    let measuredAt: Int64
+    let rateAfter: Double
+    let windowMs: Int64
+    let recovered: Bool
+    let carAudioAfter: Bool
+    let watchedAfter: Bool
+  }
+
+  private(set) var lastAutoEpisode = 0
+  private(set) var nextId = 0
+  private(set) var cooldownUntil: Int64 = 0
+  private(set) var awaitingReconnect: Plan? = nil
+  private(set) var pendingOutcome: Pending? = nil
+  private var skippedKeys: Set<String> = []
+
+  static func isCarAudio(_ phoneState: [String: Any]) -> Bool {
+    let out = phoneState["audio_out"] as? [String] ?? []
+    let inp = phoneState["audio_in"] as? [String] ?? []
+    return out.contains("CarAudio") || inp.contains("CarAudio")
+  }
+
+  static func round1(_ v: Double) -> Double { (v * 10).rounded() / 10 }
+
+  func autoGate(slowActive: Bool, episode: Int, currentRate: Double, carAudio: Bool, watched: Bool,
+                wifi: Bool, dfu: Bool, paused: Bool) -> Gate {
+    if awaitingReconnect != nil { return .block("in_flight") }
+    if !slowActive || episode <= 0 || currentRate < BeanSlowWatch.minRate || currentRate >= BeanSlowWatch.slowBelow {
+      return .block("not_slow")
+    }
+    if episode <= lastAutoEpisode { return .block("episode_used") }
+    if wifi { return .block("wifi") }
+    if dfu { return .block("dfu") }
+    if paused { return .block("paused") }
+    if carAudio { return .block("car_audio") }
+    if watched { return .block("watched") }
+    return .allow
+  }
+
+  func manualGate(wifi: Bool, dfu: Bool, now: Int64) -> Gate {
+    if awaitingReconnect != nil { return .block("in_flight") }
+    if wifi { return .block("wifi") }
+    if dfu { return .block("dfu") }
+    if cooldownUntil > 0 && now < cooldownUntil { return .block("cooldown") }
+    return .allow
+  }
+
+  /// Returns true once per `(episode, reason)` so gate skip logs never spam `device_log`.
+  mutating func shouldLogSkip(episode: Int, reason: String) -> Bool {
+    skippedKeys.insert("\(episode):\(reason)").inserted
+  }
+
+  mutating func begin(trigger: Trigger, episode: Int, rateBefore: Double, carAudio: Bool, watched: Bool,
+                      recording: Bool, now: Int64, jitter: Double? = nil) -> Plan {
+    let delayMs: Int64
+    if let jitter {
+      let clamped = min(1.0, max(0.0, jitter))
+      delayMs = Self.minDelayMs + Int64((Double(Self.maxDelayMs - Self.minDelayMs) * clamped).rounded())
+    } else {
+      delayMs = Int64.random(in: Self.minDelayMs...Self.maxDelayMs)
+    }
+    nextId += 1
+    if episode > 0 { lastAutoEpisode = max(lastAutoEpisode, episode) }
+    cooldownUntil = now + Self.manualCooldownMs
+    let plan = Plan(id: nextId, episode: episode, trigger: trigger, rateBefore: Self.round1(rateBefore),
+                    delayMs: delayMs, carAudio: carAudio, watched: watched, recording: recording, initiatedAt: now)
+    awaitingReconnect = plan
+    pendingOutcome = nil
+    return plan
+  }
+
+  /// Records the teardown wait and `held` probe results right before `find()` reconnects.
+  @discardableResult
+  mutating func noteWait(heldAfterCancel: Bool?, heldBeforeReconnect: Bool?, heldReleasedMs: Int64?,
+                         actualDelayMs: Int64, abortedWhy: String?) -> Pending? {
+    guard let plan = awaitingReconnect else { return nil }
+    awaitingReconnect = nil
+    let pending = Pending(plan: plan, heldAfterCancel: heldAfterCancel, heldBeforeReconnect: heldBeforeReconnect,
+                          heldReleasedMs: heldReleasedMs, actualDelayMs: actualDelayMs, abortedWhy: abortedWhy,
+                          reconnectedAt: 0)
+    if abortedWhy == nil || abortedWhy == "bg_expire" || abortedWhy == "bg_low" {
+      pendingOutcome = pending
+    }
+    return pending
+  }
+
+  /// Marks the new BLE session as established after a slow reconnect.
+  mutating func noteConnected(now: Int64) {
+    if let plan = awaitingReconnect {
+      awaitingReconnect = nil
+      pendingOutcome = Pending(plan: plan, actualDelayMs: plan.delayMs, reconnectedAt: now)
+    } else if var p = pendingOutcome, p.reconnectedAt == 0 {
+      p.reconnectedAt = now
+      pendingOutcome = p
+    }
+  }
+
+  /// Consumes the pending attempt once a stable post-reconnect BLE window (>= 30 s) completes.
+  mutating func observePostRate(unitsS rate: Double, windowMs: Int64, carAudio: Bool, watched: Bool, now: Int64) -> Outcome? {
+    guard let p = pendingOutcome else { return nil }
+    if now - p.plan.initiatedAt > Self.outcomeMaxWaitMs {
+      pendingOutcome = nil
+      return nil
+    }
+    guard p.reconnectedAt > 0, windowMs >= Self.outcomeWindowMinMs, now - p.reconnectedAt >= Self.outcomeWindowMinMs else {
+      return nil
+    }
+    pendingOutcome = nil
+    let rounded = Self.round1(rate)
+    return Outcome(plan: p.plan, heldAfterCancel: p.heldAfterCancel, heldBeforeReconnect: p.heldBeforeReconnect,
+                   heldReleasedMs: p.heldReleasedMs, actualDelayMs: p.actualDelayMs, abortedWhy: p.abortedWhy,
+                   reconnectedAt: p.reconnectedAt, measuredAt: now, rateAfter: rounded, windowMs: windowMs,
+                   recovered: rounded >= Self.recoverAt, carAudioAfter: carAudio, watchedAfter: watched)
+  }
+}
 
 /// One bean, session after session (BeanLink connects, then calls session()), as BeanSync in Bean.kt: the key exchange,
 /// its info and clock, its files, its start when idle (start(), once a connection), then one transfer at a time, as
@@ -392,7 +1184,11 @@ final class BeanSync {
   /// The link went (an IOException on Android): the next connection starts the bean again.
   struct Gone: Error, CustomStringConvertible { let description: String; init(_ s: String = "link gone") { description = s } }
   /// The session ends on purpose: the link goes, which is how a transfer stops early; BeanLink connects again.
-  struct Again: Error, CustomStringConvertible { let description: String; var naturalRollover = false }
+  struct Again: Error, CustomStringConvertible {
+    let description: String
+    var naturalRollover = false
+    var slowReconnect: BeanSlowReconnect.Plan? = nil
+  }
 
   static let tries = 3
   /// Hotspots opened anew after a stop since the tap, each after one that brought units new to the phone (wifiLoop()):
@@ -411,6 +1207,12 @@ final class BeanSync {
   /// A fast transfer's wait for BLE (asked, reopen, back) before it ends (wifiWait()): back took 2–92 s in 53 of 53
   /// (11-08 to 11-23), the bean's own ~90 s after the phone left a stalled read (3 of 3); twice the longest
   static let wifiWaitMs: Int64 = 180_000
+  /// A fast transfer going on with the app in the background and no continued-processing task (below iOS 26, or none
+  /// given): the hotspot kept there (joinOnce false), the background task (BeanLink.wentBack()) ~30 s, the hotspot left
+  /// and BLE asked for in what is left of it (12-14 BG4, K2: 24 s, then a clean end)
+  static let awayMs: Int64 = 24_000
+  /// FastTask's: iOS runs it, stopped it, or there is none
+  enum Kept { case none, running, stopped }
   static let fillMs: Int64 = 600_000  // a file read live only after `tries` misses is tried at realtime=0 again after (fallback())
   static let fastMs: Int64 = 1_800_000  // a fast transfer the app was killed in holds the start this long at most (init)
 
@@ -424,6 +1226,7 @@ final class BeanSync {
     var raw: [(Int64, Int64)] = []  // the units the server's spans hold, their margins too (cover()); not saved
     var pausedMs: Int64 = 0  // paused this long while recorded, the anchor not past it yet (edge()); not saved
     var empty = 0  // reads of it in a row that brought no unit (unreadable()), saved: a relaunch goes on counting
+    var repeatedTail: (offset: Int64, count: Int)?
     var busy = 0  // code 4s in a row to its BLE reads (header()); not saved
     init(_ anchor: Int64, have: [(Int64, Int64)] = [], total: Int64 = -1, tries: Int = 0, wait: Int64 = 0, anchors: [(Int64, Int64)] = []) {
       self.anchor = anchor; self.have = have; self.total = total; self.tries = tries; self.wait = wait; self.anchors = anchors
@@ -443,9 +1246,23 @@ final class BeanSync {
     var nonce = [UInt8](repeating: 0, count: 16)
     var first: Int64 = -1, last: Int64 = -1
     var units = 0, dupes = 0
+    var again = 0  // units the bean sent again in this transfer (seq ≤ the highest before: 12-13 one frame ~1750 times)
+    /// The holes its jumps left (`lost` counts them all, for complete()'s try): a unit that comes late into one is
+    /// `filled`, not again; what is lacking at the end, for the logs, is lost − filled.
+    var holes: [(Int64, Int64)] = [], filled: Int64 = 0
+    func fill(_ seq: Int64) -> Bool {
+      guard let i = holes.firstIndex(where: { seq >= $0.0 && seq < $0.1 }) else { return false }
+      let (a, b) = holes.remove(at: i)
+      if seq + 1 < b { holes.insert((seq + 1, b), at: i) }
+      if a < seq { holes.insert((a, seq), at: i) }
+      return true
+    }
     var lost: Int64 = 0, at: Int64 = 0
     var asked = 1  // over Wi-Fi: how often its 1A/07 went (the bean may ignore the first on a fresh socket, ws/soundcore)
     var seen: Int64 = 0  // when its last unit came
+    /// When its last unit new to it came (above the highest, or into a hole), and the units sent again since: the same
+    /// hotspot's new socket (wifiLoop()) goes by these, a bean stuck sending one frame again and again too (SU-758)
+    var fresh: Int64 = 0, againSince = 0
     var firstAt: Int64 = 0  // when its first unit came (bean_lag: units a second)
     var half: Int64 = -1, fastest = Int64.max, before: Int64?  // reanchor(): this half minute's first seq and fastest, the last's
     var target: Int64?  // the anchor the units' timing says, live (reanchor()); pieces go there a step at a time (step())
@@ -456,6 +1273,8 @@ final class BeanSync {
     /// The debug interface's read (debugXfer()): from its unit whatever the phone or the server has, to its `until`; no
     /// try counted. keep false: its units counted only, nothing written, so nothing uploaded
     var debug = false, keep = true
+    var rekey = false  // asked again after a stall (BeanDebug.reasks): its answer's header taken again
+    var reconnected: Int64 = 0  // a new socket's ask went then (wifiLoop()), no unit since: the first says bean_wifi_resumed
     init(_ file: Int64, _ live: Bool, _ from: Int64, realtime: Bool = false, watched: Bool = false) {
       self.file = file; self.live = live; self.from = from; self.realtime = realtime; self.watched = watched
     }
@@ -484,6 +1303,14 @@ final class BeanSync {
                        recording: recording, wifi: wifiStep.map { $0["step"] as? String != "done" } ?? false,
                        doneKb: syncDoneKb, totalKb: syncTotalKb)
   }
+  /// Sustained BLE 0.67x throttling episode for the in-app notice (`episode`, `units_s`, `since`); nil when normal.
+  @Shared var bleSlow: [String: Any]? = nil
+  /// Whether a slow-BLE teardown reconnect is currently waiting to reconnect (read from UI thread via BeanLink).
+  @Shared private(set) var slowReconnectInFlight = false
+  /// Wall ms until which manual slow-BLE reconnect is in cooldown (read from UI thread via BeanLink).
+  @Shared private(set) var slowReconnectCooldownUntil: Int64 = 0
+  /// Deterministic jitter override in [0, 1] for unit tests; nil uses random 15–25 s jitter.
+  var slowReconnectJitter: Double? = nil
   /// Why the last fast transfer got nothing, for the device page (recorder_status.dart): its end only, never a try of
   /// the join that a later one got past; nil once one starts
   @Shared var wifiNote: [String: Any]?
@@ -495,7 +1322,11 @@ final class BeanSync {
     // under way from the tap to done, kept in the prefs (io.wifiKeep) with when it began: a kill meanwhile is seen (init)
     didSet {
       let on = wifiStep.map { $0["step"] as? String != "done" } ?? false
-      if on != (fastAt > 0) { fastAt = on ? io.now() : 0; keep(); Awake.hold("bean", on) }  // the screen on meanwhile
+      // the screen on meanwhile, and iOS 26 keeping the app running in the background for all of it
+      if on != (fastAt > 0) {
+        fastAt = on ? io.now() : 0; keep(); Awake.hold("bean", on)
+        io.fastHold(on, early: oldValue?["step"] as? String == "asked")  // asked to done: no hotspot (a skip)
+      }
     }
   }
   private var fastAt: Int64 = 0  // when the fast transfer under way began (wifiStep), 0: none
@@ -533,6 +1364,9 @@ final class BeanSync {
   private var liveStalled = false  // one warning until audio resumes, across reconnects
   private var lagging = false  // live audio over a minute behind: one warning until it is back within 10 s
   private var linkUnits: Int64 = 0, linkAt: Int64 = 0  // BLE units of the transfer since linkAt (its start or the last status)
+  private var slowWatch = BeanSlowWatch()
+  private var slowReconnect = BeanSlowReconnect()
+  private var pendingAutoReconnect: BeanSlowReconnect.Plan? = nil
   private var xfer: Xfer?
   private var since: Int64 = 0
   private var bind: Int64?  // the server's first bind of the bean (cover()): `since` once known, the phone's own bind before
@@ -556,23 +1390,40 @@ final class BeanSync {
   private var wifiOpen = false { didSet { keep() } }  // a hotspot was asked for: the next session closes it (1A/02), the app killed too
   private var wifiOffs = 0  // 1A/02s BLE went before the answer of, in a row: given up at BeanSync.tries (wifiOff())
   private var wifiUnits = 0, wifiDupes = 0  // over Wi-Fi: units come, and those the phone had already
+  /// Over Wi-Fi, this round's: units sent again (Xfer.again), new to the phone (neither had nor again), skipped by the
+  /// bean and not sent later (Xfer.lost − filled), and not come by a transfer's end (complete()'s `short`; not counted
+  /// when it ends failed, by BLE going or by the debug interface): bean_wifi_done, /state. Uploading, wifiDupes has the
+  /// units sent again too (they are had by then); it stays as it is, for reopen and tries.
+  private var wifiAgain = 0, wifiNew = 0, wifiLost: Int64 = 0, wifiShort: Int64 = 0
   private var wifiReopens = 0  // hotspots opened anew after a read stopped mid-file or a late join, since the last tap
   private var wifiAway = false  // the tap's fast transfer ended for the app in the background: BLE back starts the bean (wifiOff())
   private var wifiGot = 0, wifiTook: Int64 = 0  // since the last tap, all its hotspots: units over Wi-Fi, ms they took (wifiEnd())
   private var wifiEnded: Int64 = 0, wifiBattery: Any = NSNull()  // for the log of the way back (wifiOff())
+  private(set) var timeline = Bean.Timeline()  // since recording (the bean link) started (SU-722): /state, bean_wifi_socket
+  /// The debug server on: the 01/01 just come, raw, for /state (its unnamed bytes: an uptime among them?). No log has it.
+  private func rawInfo(_ p: [UInt8]) {
+    if BeanDebug.on { timeline.infoRaw = Bean.hex(p); timeline.infoAt = io.bootNow() }
+  }
   private var waiting: (step: String, since: Int64)?  // wifiWait(): the step BLE is waited for at, since when
   private var startDone = false  // this connection's start is settled (sent, the bean was recording, or its button was
                                  // pressed): a stop by hand holds until the link goes (Gone), not across the app's own
                                  // reconnects (a cut re-pull, a stalled transfer)
   private var killedAt: Int64 = 0  // the fast transfer the app was killed in began then (init), 0: none; the next start only
   /// The debug interface's read over Wi-Fi (debug()): wifi() reads it alone, then ends; begun once its 1A/07 went
-  private var debugRead: (file: Int64, from: Int64, to: Int64, keep: Bool)?, debugBegun = false
+  private var debugRead: (file: Int64, from: Int64, to: Int64, keep: Bool)?, debugEnd: String?, debugReasked = 0
+  private var wifiReconnected = 0  // this hotspot's new sockets after units stopped (BeanDebug.reconnectMs)
   @Shared private(set) var stopping = false  // the debug interface's stop on its way: 18/82 00 may go (Bean.allowed)
+  @Shared private(set) var pausing = false  // the person's pause on its way: 18/82 02 may go (Bean.allowed)
+  /// When the person's pause ends (wall ms; 0: none): the session sends the start then (pause()). Kept by the io
+  /// (pauseKeep) across a kill: the bean keeps no time and would stay paused.
+  @Shared private(set) var pausedUntil: Int64 = 0
+  private var pauseTryAt: Int64 = 0  // a start at the pause's end that failed: not tried again before
   private var snapAt: Int64 = 0
 
   init(tag: String, stateFile: URL, chunks: URL, io: BeanIo) {
     self.tag = tag; self.stateFile = stateFile; self.chunks = chunks; self.io = io
     goneFile = stateFile.deletingPathExtension().appendingPathExtension("gone.json")
+    pausedUntil = io.pauseKept()
     if FileManager.default.fileExists(atPath: goneFile.path) {
       do {
         guard let g = try JSONSerialization.jsonObject(with: Data(contentsOf: goneFile)) as? [[NSNumber]] else { throw Bean.Fail("not a list") }
@@ -629,7 +1480,11 @@ final class BeanSync {
   /// One connection, from the key exchange until the link goes (io.receive throws). `steps`: the link's own, for the log.
   func session(since: Int64, steps: String) throws {
     self.since = bind ?? since
-    reader = Bean.Reader(); inbox = []; xfer = nil; needList = true; askedAt = io.now(); liveFile = 0; paused = false
+    timeline.connected(io.bootNow())
+    reader = Bean.Reader(); inbox = []; xfer = nil; needList = true; askedAt = io.now(); liveFile = 0
+    pendingAutoReconnect = nil; _ = io.slowReconnectAsked()
+    // the person's pause still on (pause()): paused as the bean's own would be, its guards with it (after a kill from now)
+    if pausedUntil > io.now() { if !paused { pausedAt = io.now() }; paused = true } else { paused = false }
     waiting = nil
     var t = steps
     func step<T>(_ code: String, _ what: String, _ block: () throws -> T) rethrows -> T {
@@ -643,7 +1498,7 @@ final class BeanSync {
       return try block()
     }
     defer {
-      flush(); xfer = nil; syncDoneKb = 0; syncTotalKb = 0; owed = [:]
+      flush(); xfer = nil; pendingAutoReconnect = nil; syncDoneKb = 0; syncTotalKb = 0; owed = [:]
       // a fast transfer not over (back to BLE, a new hotspot): what it lacked stays till the next owe(), never 已同步 meanwhile
       if wifiStep.map({ $0["step"] as? String == "done" }) ?? true { counted = (0, 0, 0, 0, false, false, nil) }
     }
@@ -651,6 +1506,7 @@ final class BeanSync {
       let mine = Bean.keys()
       key = try step("encrypting", "密钥交换") { try Bean.session(mine, try ask(Bean.hello(Bean.pub(mine)), 0x2E01).payload) }
       let p = try step("status", "读设备信息") { try ask(Bean.info(), 0x0101).payload }
+      rawInfo(p)
       hw = try Bean.info(p)
       try step("clock", "对时") { try clock() }
       if wifiOpen { try wifiOff() }
@@ -659,13 +1515,18 @@ final class BeanSync {
           (recording ? "在录音（文件 \(listing.open)）" : "没在录音") + "，豆子上 \(listing.files.count) 个文件",
           fields: hw.merging(["files": listing.files.count, "open": listing.open]) { $1 })
       owe()
+      slowReconnect.noteConnected(now: io.now())
+      expireBleSlow(io.now())
+      publishSlowState()
       io.report(hw.merging(owed) { $1 })
       // killed in a fast transfer under 30 min before this connection (not the relaunch: the bean may come hours later):
       // this one start skipped, the next connection's as ever (more recorded rather than less)
       let ago = io.now() - killedAt, skip = killedAt > 0 && (0..<BeanSync.fastMs).contains(ago)
       if skip { log("bean_start", "App 在 Wi-Fi 快传途中被关掉后重新拉起：这次连上不自动开始录音", fields: ["since_ms": ago]) }
       killedAt = 0
-      if !startDone && !skip { startDone = true; if !recording { try start() } }
+      // a tap's reconnect (SU-866, a BLE read stopped for it): no start, the fast transfer would skip a recording bean;
+      // its end decides, as after a stop by hand (wifiOff(), wifi())
+      if !startDone && !skip { startDone = true; if !recording && !wifiNext && pausedUntil <= io.now() { try start() } }  // a pause of the person's: loop() ends it
       try loop()
     } catch let e as Gone {
       startDone = false  // the link went: the next connection starts the bean again
@@ -681,11 +1542,31 @@ final class BeanSync {
       try autoreleasepool {
         snap()
         if let a = BeanDebug.peek() { try debug(a) }
+        if let s = io.pauseAsked() { try pause(s) }
+        if pausedUntil > 0 && pausedUntil <= io.now() && io.now() >= pauseTryAt { try pause(0) }  // its time is up
         if io.wifiAsked() {  // a transfer cannot be stopped but by the link going: Wi-Fi first in the next session
           wifiReopens = 0; wifiGot = 0; wifiTook = 0; wifiAway = false
           if recording { wifiRecording() } else {
             wifiNext = true
             if xfer != nil { flush(); xfer = nil; throw Again(description: "Wi-Fi asked for: the transfer stops") }
+          }
+        }
+        if io.slowReconnectAsked() {
+          let now = io.now()
+          switch slowReconnect.manualGate(wifi: wifiBusy, dfu: io.dfuBusy(), now: now) {
+          case .allow:
+            let ps = io.phoneState()
+            let plan = slowReconnect.begin(trigger: .manual, episode: slowWatch.episode, rateBefore: currentBleRate(now),
+                                           carAudio: BeanSlowReconnect.isCarAudio(ps), watched: io.watched(),
+                                           recording: recording, now: now, jitter: slowReconnectJitter)
+            publishSlowState()
+            logSlowReconnectStart(plan)
+            flush(); xfer = nil
+            throw Again(description: "BLE slow reconnect (manual, delay \(plan.delayMs) ms)", slowReconnect: plan)
+          case .block(let reason):
+            log("bean_ble_slow_reconnect", "手动蓝牙拆链重连被拦截：\(reason)",
+                fields: ["phase": "skip", "episode": slowWatch.episode, "trigger": "manual", "reason": reason,
+                         "wifi": wifiBusy, "dfu": io.dfuBusy()])
           }
         }
         // nor Wi-Fi before the first coverage: it would send what the server has (the review of #428); a failed one is heard
@@ -729,13 +1610,18 @@ final class BeanSync {
         }
         if let x = xfer, case let (behind, pace)? = slow(x) {
           flush()
+          let unitsS = pace * 1000 / Double(Bean.frameMs)
+          let ps = io.phoneState()
+          observeBleRate(unitsS, windowMs: 60_000, now: io.now(), phoneState: ps)
           fills[x.file] = (BeanSync.tries, io.now())
           log("bean_xfer", "实时文件 \(x.file) 补读 1 分钟没追近：读到单元 \(x.last)，离实时还差 \(behind * Bean.frameMs / 1000) s，" +
               "读速 \(String(format: "%.2f", pace)) 倍：这个文件改实时读，缺的停录后补", "warn",
               ["file": x.file, "realtime": false, "reason": "too_slow", "from": x.last + 1, "hole_units": behind,
                "hole_ms": behind * Bean.frameMs, "pace": (pace * 100).rounded() / 100, "watched": x.watched]
-                .merging(diag(pace * 1000 / Double(Bean.frameMs))) { $1 })
-          throw Again(description: "file \(x.file): read at \(pace) of real time, \(behind) units behind")
+                .merging(diag(unitsS, phoneState: ps)) { $1 })
+          let plan = pendingAutoReconnect
+          pendingAutoReconnect = nil
+          throw Again(description: "file \(x.file): read at \(pace) of real time, \(behind) units behind", slowReconnect: plan)
         }
         let now = io.now()
         if paused { liveSeen = now }
@@ -759,14 +1645,22 @@ final class BeanSync {
         }
         if xfer == nil && now - askedAt > 60_000 {  // not during a transfer: its pushes say battery and charging
           askedAt = now
-          let info = try Bean.info(try ask(Bean.info(), 0x0101).payload)
+          let p = try ask(Bean.info(), 0x0101).payload
+          rawInfo(p)
+          let info = try Bean.info(p)
           if info["recording"] as? Bool == true && !recording { needList = true }
           hw = info
         }
         if now - settled >= 5000 { settled = now; settle(); owe(); if xfer == nil && !recording { try prune() } }
         if now - reported >= 60_000 {
           reported = now
-          io.report(hw.merging(owed) { $1 }.merging(xfer?.lag.map { ["live_lag_s": $0 / 1000] } ?? [:]) { $1 }.merging(link(now)) { $1 })
+          let linkInfo = link(now)
+          io.report(hw.merging(owed) { $1 }.merging(xfer?.lag.map { ["live_lag_s": $0 / 1000] } ?? [:]) { $1 }.merging(linkInfo) { $1 })
+          if let plan = pendingAutoReconnect {
+            pendingAutoReconnect = nil
+            flush(); xfer = nil
+            throw Again(description: "BLE slow reconnect (auto, ep \(plan.episode), delay \(plan.delayMs) ms)", slowReconnect: plan)
+          }
         }
       }
     }
@@ -774,7 +1668,7 @@ final class BeanSync {
 
   /// The owner, 10-26: a bean connected records. Its answer only echoes the command (01 9c, 10-25); it has started once
   /// its new file comes (1A/06, 850 ms on, 10-25) or its button's state says so (take()). Not asked again in the
-  /// connection; never stopped or paused by the app.
+  /// connection; never stopped by the app, paused only when the person asks (pause()).
   /// auto false: an agent's ask (debug()), whatever BeanDebug.autoStart says.
   private func start(auto: Bool = true) throws {
     if auto && !BeanDebug.autoStart { return log("bean_start", "调试接口关了自动开始录音：这次不开始", fields: ["auto_start": false]) }
@@ -788,6 +1682,44 @@ final class BeanSync {
     } catch let e as Gone { throw e } catch let e as Again { throw e } catch { why = "\(error)" }
     log("bean_start", "自动开始录音没成功（\(why)），这次连接不再试", "warn")
   }
+
+  /// 暂停 from the lock screen or the notification (SU-776), as on Android (Bean.kt): the bean's own pause (18/82 02)
+  /// for `s` seconds, then its start (18/82 01) from the session that sees the time pass (loop()); `s` 0: the start now.
+  /// Only a recording bean pauses. The bean keeps no time: a connection after a kill starts it as ever (startDone); a
+  /// failed start at the end is tried again every 10 s (more recorded rather than less). Its 18/82 state answer clears
+  /// the time (take()).
+  private func pause(_ s: Int) throws {
+    do {
+      if s > 0 {
+        guard recording else { return log("pause", "豆子没在录音，不暂停", "warn") }
+        keepPause(io.now() + Int64(s) * 1000)  // first: an answer lost after the bean paused still has it resumed
+        pausing = true
+        defer { pausing = false }
+        _ = try ask(Bean.pauseFrame(), Bean.startCmd, 3000)
+        pausedNow(true)  // ask() took the answer: no button state comes for it
+        log("pause", "暂停录音 \(s % 60 == 0 ? "\(s / 60) 分钟" : "\(s) 秒")", fields: ["s": s])
+      } else if pausedUntil > 0 || paused {
+        let due = pausedUntil > 0 && pausedUntil <= io.now()
+        _ = try ask(Bean.startFrame(), Bean.startCmd, 3000)
+        pausedNow(false)
+        keepPause(0)
+        log("resume", due ? "暂停到时，恢复录音" : "恢复录音")
+      }
+    } catch let e as Gone { throw e } catch let e as Again { throw e } catch {
+      if s > 0 { keepPause(io.now()) }  // it may have paused all the same: START in 10 s, harmless if it records
+      pauseTryAt = io.now() + 10_000
+      log("pause", "\(s > 0 ? "暂停" : "恢复录音")没成（\(error)）", "warn")
+    }
+  }
+
+  /// The bean paused (true) or records again (false): its button's state, or the app's pause and its end.
+  private func pausedNow(_ on: Bool) {
+    if on && !paused { pausedAt = io.now() }
+    if !on && paused { liveSeen = io.now(); files[listing.open]?.pausedMs += io.now() - pausedAt }
+    paused = on
+  }
+
+  private func keepPause(_ until: Int64) { if pausedUntil != until { pausedUntil = until; io.pauseKeep(until) } }
 
   /// An ask of the debug interface (BeanDebug, SU-710), taken once no transfer is under way: one under way stops first
   /// (the link goes, as for Wi-Fi; the next session takes the ask). read: a file from a unit (to `to`, -1 its end) over
@@ -806,6 +1738,8 @@ final class BeanSync {
       switch what {
       case "read":
         guard let file = n("file") else { return said("读文件没给文件号", "warn") }
+        BeanDebug.clearFrames()
+        BeanDebug.clearWire()
         let from = max(0, n("from") ?? 0), to = n("to") ?? -1, keep = a["upload"] as? Bool ?? true
         let range = "文件 \(file) 单元 \(from) 起" + (to >= from ? "到 \(to)" : "到结尾") + (keep ? "" : "，不上传")
         if a["via"] as? String == "ble" {
@@ -858,9 +1792,12 @@ final class BeanSync {
         let f = files[id]!
         return ["file": id, "total": f.total, "have": f.have.map { [$0.0, $0.1] }, "tries": f.tries, "wait": f.wait, "wifi_tries": f.wifiTries]
       },
+      "wifi_read": ["units": wifiUnits, "dupes": wifiDupes, "again": wifiAgain, "new": wifiNew, "lost": wifiLost, "short": wifiShort],
       "xfer": xfer.map { ["file": $0.file, "from": $0.from, "first": $0.first, "last": $0.last, "units": $0.units, "dupes": $0.dupes,
+                          "again": $0.again, "lost": $0.lost - $0.filled, "filled": $0.filled,
                           "live": $0.live, "realtime": $0.realtime, "debug": $0.debug, "upload": $0.keep] as [String: Any] } ?? NSNull(),
-      "wifi": overWifi ? io.wifiState() : [:], "wifi_reopens": wifiReopens,
+      "wifi": overWifi ? io.wifiState() : [:], "wifi_reopens": wifiReopens, "timeline": timeline.fields(io.bootNow(), io.heat())
+        .merging(["info_raw": timeline.infoRaw ?? NSNull(), "info_raw_ms": timeline.infoAt ?? NSNull()]) { $1 },
     ]
   }
 
@@ -871,14 +1808,14 @@ final class BeanSync {
   /// it is on still.
   private func wifi() throws {
     defer { debugRead = nil }  // read once, whatever came of it
-    debugBegun = false; BeanDebug.stopWifi = false
+    debugEnd = nil; debugReasked = 0; wifiReconnected = 0; BeanDebug.stopWifi = false
     if debugRead != nil && !BeanDebug.on { return log("bean_debug", "调试接口关了：这次 Wi-Fi 读不做了") }
     if recording { return wifiRecording() }
     if io.away() {  // a new hotspot after a stop, BLE back with the app in the background: iOS would join none
       log("bean_wifi_skip", "App 在后台，不开新热点，结束快传，接着用蓝牙", fields: ["away": true, "reopens": wifiReopens])
       wifiNote = ["code": "beanWifiLeft"]
       wifiEnd("done", "fail")
-      if !recording { try start() }  // nobody on the page: the bean records again, as after a transfer that got all
+      if !recording && pausedUntil <= io.now() { try start() }  // nobody on the page: the bean records again, as after a transfer that got all
       return
     }
     let battery = hw["battery"] as? Int
@@ -900,7 +1837,7 @@ final class BeanSync {
     if owed.isEmpty && debugRead == nil {  // nothing lacking (a minute or less behind live is none: owe()): 11-08 a second tap did one for nothing
       log("bean_wifi_skip", "没有积压，不开热点", fields: ["battery": battery ?? NSNull(), "recording": recording])
       wifiEnd("done", "none")
-      if !recording { try start() }  // the owner, 11-27: nothing to fetch ends the stop the tap needed, as one that got all
+      if !recording && pausedUntil <= io.now() { try start() }  // the owner, 11-27: nothing to fetch ends the stop the tap needed, as one that got all
       return
     }
     if let battery, battery < 30 {  // the bean opens no hotspot below 30% (Feishu's manual), and it costs power
@@ -919,6 +1856,8 @@ final class BeanSync {
     do { a = try ask(Bean.wifiOn(ssid, password), 0x1A05, 45_000) }
     catch let e as Gone {  // the bean dropped BLE for its hotspot before the answer came: not a link lost (a stop by hand holds)
       wifiOpen = true
+      timeline.opened(io.bootNow(), io.now())  // most likely: its BLE went for it
+      timeline.ended("fail", "问热点时蓝牙先断了")
       log("bean_wifi_fail", "问热点时蓝牙先断了（\(e)），没拿到地址，回蓝牙", "warn", ["step": "hotspot", "away": io.away()])
       wifiNote = ["code": "beanWifiNoHotspot"]
       if io.away() { wifiAway = true; wifiNote = ["code": "beanWifiLeft"] }  // nobody to tap again: BLE back starts the bean
@@ -938,19 +1877,23 @@ final class BeanSync {
       wifiNote = ["code": "beanWifiNoHotspot"]; wifiEnd("done", "fail")
       return
     }
+    timeline.opened(io.bootNow(), io.now())
+    let tl = timeline.fields(io.bootNow(), io.heat())  // the open's: here and at the join (Timeline.atJoin)
     log("bean_wifi_hotspot", "豆子开了热点 \(ssid)（\(opened) ms）：回复 \(Bean.hex(a.payload))，地址 \(at)",
-        fields: ["ms": opened, "reply": Bean.hex(a.payload), "endpoint": at, "ssid": ssid])
+        fields: ["ms": opened, "reply": Bean.hex(a.payload), "endpoint": at, "ssid": ssid].merging(tl) { $1 })
     if io.away() {  // the app went while the bean opened it: no join (iOS would refuse it), BLE's next session turns it off
       log("bean_wifi_fail", "热点开了，App 已在后台：不加入，回蓝牙", "warn", ["step": "hotspot", "away": true])
       wifiNote = ["code": "beanWifiLeft"]; wifiAway = true
+      timeline.ended("fail", "热点开了，App 已在后台")
       wifiEnd("back", "fail")
       throw Again(description: "the app in the background: back to BLE")
     }
-    overWifi = true; wifiUnits = 0; wifiDupes = 0
+    overWifi = true; wifiUnits = 0; wifiDupes = 0; wifiAgain = 0; wifiNew = 0; wifiLost = 0; wifiShort = 0
     files.values.forEach { $0.wifiTries = 0 }
     state = ["code": "beanWifi"]
     wifiAt(["step": "join", "try": 1])  // io.wifiJoin says its tries and the socket's
     var t1 = io.monotonicNow(), why = "", rollover = false, note: String?
+    Bean.Timeline.atJoin = tl
     do {
       try io.wifiJoin(ssid, password, a.payload)
       t1 = io.monotonicNow()
@@ -971,14 +1914,18 @@ final class BeanSync {
     overWifi = false; shrunk = []  // BLE's own rate from here
     io.wifiLeave()
     wifiEnded = io.monotonicNow()
+    timeline.closed(io.bootNow(), io.now())
     let ms = max(1, wifiEnded - t1), kb = Int64(wifiUnits) * Int64(Bean.unit) / 1024
     let audio = Int64(wifiUnits) * Bean.frameMs, x = Double(audio) / Double(ms)
-    let fresh = Int64(wifiUnits - wifiDupes) * Bean.frameMs / 1000  // what the backlog went down by (11-11 14:01: 87% had)
+    let fresh = Int64(wifiNew) * Bean.frameMs / 1000  // what the backlog went down by (11-11 14:01: 87% had)
     let q = queued().count  // what is still to go up: the bean gives faster than the phone uploads (11-08: 200× vs 40×)
-    log("bean_wifi_done", "Wi-Fi 快传结束（\(why)）：\(wifiUnits) 个单元（\(audio / 1000) s 音频，手机没有的 \(fresh) s，已有的 \(wifiDupes) 个），\(kb) KB，用时 \(ms / 1000) s，" +
+    log("bean_wifi_done", "Wi-Fi 快传结束（\(why)）：\(wifiUnits) 个单元（\(audio / 1000) s 音频，手机没有的 \(fresh) s，已有的 \(wifiDupes) 个，" +
+        "豆子重发的 \(wifiAgain) 个，跳过没补的 \(wifiLost) 个，没来的 \(wifiShort) 个），\(kb) KB，用时 \(ms / 1000) s，" +
         String(format: "%.0f KB/s，%.1f 倍实时", Double(kb) * 1000 / Double(ms), x) + "；上传队列还有 \(q) 块", wifiUnits == 0 ? "warn" : nil,
-        ["why": why, "units": wifiUnits, "dupes": wifiDupes, "new_s": fresh, "kb": kb, "ms": ms, "kbps": Double(kb) * 1000 / Double(ms), "x": x, "queued": q])
+        // uploading, dupes has the units sent again too; lost: skipped and not sent later; short: complete()'s only
+        ["why": why, "units": wifiUnits, "dupes": wifiDupes, "again": wifiAgain, "new": wifiNew, "lost": wifiLost, "short": wifiShort, "new_s": fresh, "kb": kb, "ms": ms, "kbps": Double(kb) * 1000 / Double(ms), "x": x, "queued": q])
     if wifiUnits > 0 { wifiGot += wifiUnits; wifiTook += ms }
+    timeline.ended(wifiUnits == 0 ? "fail" : why == "都取到了" ? "all" : "part", why)
     // a new hotspot next (wifiLoop()): not over yet, the page goes on (the next session's wifiOff() leaves it)
     if wifiNext { wifiAt(["step": "reopen"]) } else { wifiEnd("back", wifiUnits == 0 ? "fail" : why == "都取到了" ? "all" : "part") }
     throw Again(description: "Wi-Fi transfer over: \(why)", naturalRollover: rollover)
@@ -986,9 +1933,11 @@ final class BeanSync {
 
   /// wifi()'s transfers, one at a time as over BLE, until the backlog is in or the bean records. The reason they ended.
   private func wifiLoop() throws -> String {
-    var at = io.monotonicNow(), was = 0
+    var at = io.monotonicNow(), was = 0, shown: Int64 = 0
+    var awaySince: Int64?  // when the app went to the background, while it is there
     while true {
       let t = io.monotonicNow()
+      if t - shown >= 1000 { shown = t; io.fastProgress(syncDoneKb, syncTotalKb) }
       if io.wifiAsked() { log("bean_wifi_ask", "已在 Wi-Fi 快传，这次请求忽略") }  // not kept for after it (11-08)
       if t - at >= 10_000 {  // progress: what came in the last 10 s, and the upload queue (does it drain meanwhile?)
         let n = wifiUnits - was, kbps = Double(n * Bean.unit) / 1.024 / Double(t - at), x = Double(Int64(n) * Bean.frameMs) / Double(t - at)
@@ -1000,8 +1949,21 @@ final class BeanSync {
       }
       let why: String? = try autoreleasepool {
         // 12-09: the app in the background mid-transfer, iOS suspended it, the bean's hotspot on 6 h and no BLE: the
-        // hotspot left now, while BeanLink's background task lasts, and BLE asked for again
-        if io.away() { return "App 进了后台" }
+        // hotspot left while BeanLink's background task lasts (awayMs), and BLE asked for again. iOS 26's
+        // continued-processing task (FastTask) keeps the app running: on to the end (12-14 P2: 140 s in the background,
+        // L2: 4.6 min locked), unless iOS or the person stops it
+        if io.away() {
+          let kept = io.fastKept()
+          if awaySince == nil {
+            awaySince = t
+            log("bean_wifi_bg", kept == .running ? "App 进了后台，有持续后台任务，快传接着走" : "App 进了后台，没有持续后台任务，快传最多再走 \(BeanSync.awayMs / 1000) s",
+                fields: ["kept": "\(kept)", "units": wifiUnits])
+          }
+          if kept == .stopped || kept == .none && t - awaySince! >= BeanSync.awayMs { return "App 进了后台" }
+        } else if let a = awaySince {
+          log("bean_wifi_bg", "App 回到前台（在后台 \((t - a) / 1000) s），快传接着走", fields: ["ms": t - a, "units": wifiUnits])
+          awaySince = nil
+        }
         if recording { return "豆子开始录音，回蓝牙" }  // its button: it answers nothing over Wi-Fi then (wifiRecording())
         if BeanDebug.stopWifi { BeanDebug.stopWifi = false; return "调试接口停了快传" }
         if debugRead != nil && !BeanDebug.on { return "调试接口关了" }
@@ -1010,8 +1972,8 @@ final class BeanSync {
           if io.now() < quietUntil { if let f = try next(quietUntil - io.now()) { try take(f) }; return nil }
           if busy > 20 { return "豆子一直忙（code 4）" }
           if let r = debugRead {  // the debug interface's read alone (debug())
-            if debugBegun { return "调试读完" }
-            debugBegun = true
+            if let debugEnd { return debugEnd }
+            debugEnd = "调试读取未完成"
             try begin(debugXfer(r.file, r.from, r.to, r.keep))
             return nil
           }
@@ -1023,7 +1985,40 @@ final class BeanSync {
         guard let x = xfer else { return nil }
         if x.cut { complete(x, 0); return "调试读到了单元 \(x.until - 1)" }  // only a debug read has an `until` over Wi-Fi
         let now = io.now()
-        if x.key == nil && now - x.at > 8000 {  // ws/soundcore: 3 asks 8 s apart
+        // units came, then none: over Wi-Fi the bean sends far faster than real time, and 11-09 it stopped 16 units
+        // short of the end, sending no 1A/0A either; a new hotspot or BLE fills what is left (no 30 s wait for nothing)
+        let idle: Int64 = x.last >= 0 ? BeanDebug.stallMs : 30_000
+        var lost = false  // a new socket did not come up: the stop as ever, now
+        // SU-722: a new socket on the same hotspot, from the next unit (its header taken again), before the asks again,
+        // reasks and the stall; at or above stall_s the stall comes first, so never. A second client joining or leaving
+        // the hotspot stops the bean mid-file or right at the ask (12-14: no answer, the asks again on that socket
+        // neither), so with no unit yet too. An ask's first unit (none yet, or none since a new socket) waited for 8 s at
+        // least: the bean answers 2 s after an ask and its first unit came 2.3–4.3 s on (12-14 frame logs)
+        let r = BeanDebug.reconnectMs, wait = x.last < 0 || x.reconnected > 0 ? max(r, 8000) : r
+        // read to its end (no 1A/0A yet): nothing to ask a new socket for (it would answer 3, said as a read cut short)
+        let end = files[x.file].map { $0.total >= 0 && x.last + 1 >= $0.total } ?? false
+        // not in the background: iOS may suspend the app mid-way (12-14), the stop as ever then
+        if r > 0 && !end && wait < idle && now - x.fresh > wait && wifiReconnected < BeanDebug.reconnects && awaySince == nil {
+          wifiReconnected += 1
+          let at = io.monotonicNow(), from = max(x.last + 1, x.from), waited = now - x.fresh, again = x.againSince
+          let head = x.key != nil && !x.rekey  // the last ask's header came (the first, or the last new socket's)
+          do {
+            try io.wifiReconnect()
+            let ms = io.monotonicNow() - at
+            x.rekey = true; x.seen = io.now(); x.fresh = x.seen; x.againSince = 0; x.reconnected = x.seen
+            reader = Bean.Reader(); inbox = []  // what the old socket sent and was not taken yet: not the new one's
+            if x.key == nil { x.at = x.seen }  // unanswered: asked again 8 s after this ask, not the first
+            log("bean_wifi_reconnect", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后 \(waited / 1000) s 没收到" + (again > 0 ? "新单元（只有重发的 \(again) 个）" : "单元") + "，同一个热点上新开 WebSocket（第 \(wifiReconnected) 次，\(ms) ms），从单元 \(from) 再要",
+                "warn", ["file": x.file, "seq": x.last, "from": from, "reconnect": wifiReconnected, "ms": ms, "waited_ms": waited, "again_since": again, "head": head, "ok": true])
+            try send(Bean.wifiTransfer(x.file, from * Int64(Bean.unit)))
+            return nil
+          } catch {
+            log("bean_wifi_reconnect", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后新开 WebSocket 没成（第 \(wifiReconnected) 次，\(io.monotonicNow() - at) ms）：\(error)",
+                "warn", ["file": x.file, "seq": x.last, "reconnect": wifiReconnected, "ms": io.monotonicNow() - at, "waited_ms": waited, "again_since": again, "head": head, "ok": false, "error": "\(error)"])
+            lost = true
+          }
+        }
+        if !lost && x.key == nil && now - x.at > 8000 {  // ws/soundcore: 3 asks 8 s apart
           if x.asked < 3 {
             x.asked += 1; x.at = now
             log("bean_xfer", "补传文件 \(x.file) Wi-Fi 上 8 s 没回音，第 \(x.asked) 次再要", "warn",
@@ -1031,14 +2026,21 @@ final class BeanSync {
             try send(Bean.wifiTransfer(x.file, x.from * Int64(Bean.unit)))
             return nil
           }
-          failed(x, "Wi-Fi 上要了 \(x.asked) 次都没回音")
+          failed(x, "Wi-Fi 上要了 \(x.asked) 次都没回音（同热点重连已用 \(wifiReconnected) 次）")
           return "豆子没回音"
         }
-        // units came, then none: over Wi-Fi the bean sends far faster than real time, and 11-09 it stopped 16 units
-        // short of the end, sending no 1A/0A either; a new hotspot or BLE fills what is left (no 30 s wait for nothing)
-        let idle: Int64 = x.last >= 0 ? BeanDebug.stallMs : 30_000
-        guard now - x.seen > idle else { return nil }
-        complete(x, -1, "；\(idle / 1000) s 没收到单元")
+        guard lost || now - x.seen > idle else { return nil }
+        if !lost && x.debug && debugReasked < BeanDebug.reasks {  // SU-722: does the bean go on, asked again on the same socket?
+          debugReasked += 1
+          x.rekey = true; x.seen = now
+          let from = max(x.last + 1, x.from)  // none came: from where it was asked, not unit 0
+          log("bean_debug", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后 \(idle / 1000) s 没收到单元，在同一个 WebSocket 上从单元 \(from) 再要（第 \(debugReasked) 次）",
+              "warn", ["file": x.file, "seq": x.last, "from": from, "reask": debugReasked].merging(io.wifiState()) { $1 })
+          try send(Bean.wifiTransfer(x.file, from * Int64(Bean.unit)))
+          return nil
+        }
+        let waited = (lost ? now - x.seen : idle) / 1000  // a new socket that did not come up: as long as it was
+        complete(x, -1, "；\(waited) s 没收到单元")
         // the bean's, not iOS's: 11-23 the phone still on the hotspot (its address, the socket ready) and the same socket's
         // ask unanswered; 11-19/20 a new socket on the same hotspot 0 of 5 (TLS errors, or up and no 1A/07 answered); a new
         // hotspot right after a stop sent each time (6 of 6, by hand). So the hotspot off and a new one (the next session:
@@ -1046,11 +2048,12 @@ final class BeanSync {
         // the phone (none: it ends), up to `reopens` since the last tap
         let reopen = debugRead == nil && wifiUnits > wifiDupes && wifiReopens < BeanDebug.reopens
         if reopen { wifiReopens += 1; wifiNext = true }
-        log("bean_wifi_stall", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后 \(idle / 1000) s 没收到单元，" +
+        log("bean_wifi_stall", "Wi-Fi 上文件 \(x.file) 到单元 \(x.last) 后 \(waited) s 没收到单元（同热点重连已用 \(wifiReconnected) 次），" +
             (reopen ? "关掉热点，新开一个再要（第 \(wifiReopens) 次）" : "结束快传"), "warn",
-            ["file": x.file, "seq": x.last, "units": x.units, "new": wifiUnits - wifiDupes, "reopen": reopen, "reopens": wifiReopens]
+            ["file": x.file, "seq": x.last, "units": x.units, "new": wifiNew, "reopen": reopen, "reopens": wifiReopens, "reconnects": wifiReconnected,
+             "head": x.key != nil && !x.rekey]
               .merging(io.wifiState()) { $1 })
-        return "\(idle / 1000) s 没收到单元"
+        return "\(waited) s 没收到单元"
       }
       if let why { return why }
     }
@@ -1109,6 +2112,7 @@ final class BeanSync {
     }
     do {
       let f = try ask(Bean.wifiOff(), 0x1A02, 5000)
+      timeline.closed(io.bootNow(), io.now())  // if the phone had not left it (the app went before the join)
       log("bean_wifi_off", "关了热点（1A/02，状态 \(f.status)，" + (f.payload.isEmpty ? "回复不带数据）" : "回复 \(Bean.hex(f.payload))）"),
           fields: ["reply": Bean.hex(f.payload), "status": f.status])
     } catch is Gone {  // the next session sends it again, up to `tries` in all: a bean that never answers blocks no BLE sync
@@ -1268,7 +2272,13 @@ final class BeanSync {
     let left = lacking(p)
     syncTotalKb = (caught + left) * Int64(Bean.unit) / 1024; syncDoneKb = caught * Int64(Bean.unit) / 1024
     // holes first, margins last (hole()): on BLE once no file has a hole, the bean idle; never over Wi-Fi (on to the end)
-    let real = p.first { e in files[e.id].map { hole($0) != nil } ?? true }
+    // A live read can run past the listed duration. Verify its header, but only after
+    // fetching likely missing audio: each header-only cut costs a BLE reconnect.
+    let candidates = p.filter { e in files[e.id].map { hole($0) != nil } ?? true }
+    let real = candidates.first { e in
+      guard let f = files[e.id], f.total < 0, e.ms > 0 else { return true }
+      return (gap(f) ?? 0) < e.ms / Bean.frameMs
+    } ?? candidates.first
     if overWifi && real == nil { return nil }
     guard let w = overWifi ? widest(p) : real.map({ ($0.id, files[$0.id].flatMap(hole) ?? 0) }) ?? (p[0].id, files[p[0].id].flatMap(gap) ?? 0)
     else { return nil }
@@ -1276,7 +2286,11 @@ final class BeanSync {
     let f = files[id]
     // read live only, its length never came (11-19: code 2 four times, asked where the phone's units end; the review:
     // past its end): from the phone's last unit, so the header says it, and one the phone has whole is so (deleted then)
-    return Xfer(id, false, (f?.total ?? 0) < 0 && from > 0 ? (f!.fromStart ? 0 : from - 1) : from)
+    guard let f, f.total < 0, from > 0 else { return Xfer(id, false, from) }
+    // The listing is a seek hint only. Never infer completion or deletion from it.
+    let listed = (p.first { $0.id == id }?.ms ?? 0) / Bean.frameMs
+    let probe = !overWifi && listed > 0 && from > listed ? listed - 1 : from - 1
+    return Xfer(id, false, f.fromStart ? 0 : probe)
   }
 
   /// Over Wi-Fi the bean sends on to the file's end, units the phone has too (header()): the file and unit the widest hole
@@ -1400,11 +2414,95 @@ final class BeanSync {
 
   /// What may slow a live read, logged with bean_lag and too_slow (11-08: 0.67 for hours, cause unknown; the owner's
   /// AirPods in call mode that day?): the phone's side (BeanIo.phoneState), the bean's battery and case, units a second.
-  private func diag(_ unitsS: Double) -> [String: Any] {
-    var d = io.phoneState()
+  private func diag(_ unitsS: Double, phoneState: [String: Any]? = nil) -> [String: Any] {
+    var d = phoneState ?? io.phoneState()
     for k in ["battery", "charge", "case_battery", "case_charging"] { d["bean_\(k)"] = hw[k] ?? NSNull() }
     d["units_s"] = (unitsS * 10).rounded() / 10
     return d
+  }
+
+  /// Remaining manual slow-BLE reconnect cooldown in seconds (0 when ready); safe to read from the UI thread.
+  func slowReconnectCooldownLeftS() -> Int {
+    let left = slowReconnectCooldownUntil - io.now()
+    return left > 0 ? Int((Double(left) / 1000.0).rounded(.up)) : 0
+  }
+
+  private var wifiBusy: Bool {
+    overWifi || wifiNext || (wifiStep.map { $0["step"] as? String != "done" } ?? false)
+  }
+
+  private func currentBleRate(_ now: Int64) -> Double {
+    if xfer != nil && !overWifi && linkAt > 0 && now - linkAt >= 10_000 {
+      return BeanSlowReconnect.round1(Double(linkUnits) * 1000.0 / Double(now - linkAt))
+    }
+    return slowWatch.unitsS
+  }
+
+  private func publishSlowState() {
+    slowReconnectInFlight = slowReconnect.awaitingReconnect != nil
+    slowReconnectCooldownUntil = slowReconnect.cooldownUntil
+    if var s = slowWatch.state {
+      s["reconnect_cooldown_until"] = slowReconnect.cooldownUntil
+      s["reconnecting"] = slowReconnect.awaitingReconnect != nil
+      s["auto_attempted"] = slowReconnect.lastAutoEpisode >= slowWatch.episode
+      bleSlow = s
+    } else {
+      bleSlow = nil
+    }
+  }
+
+  private func logSlowReconnectStart(_ p: BeanSlowReconnect.Plan) {
+    let delayS = BeanSlowReconnect.round1(Double(p.delayMs) / 1000.0)
+    log("bean_ble_slow_reconnect",
+        "蓝牙持续 0.67× 慢速，发起拆链延迟重连（\(p.trigger == .auto ? "自动" : "手动")，第 \(p.episode) 段）：当前 \(String(format: "%.1f", p.rateBefore)) u/s，计划等待 \(String(format: "%.1f", delayS)) s",
+        fields: ["phase": "start", "attempt_id": p.id, "episode": p.episode, "trigger": p.trigger.rawValue,
+                 "rate_before": p.rateBefore, "delay_s": delayS,
+                 "car_audio": p.carAudio, "watched": p.watched, "recording": p.recording])
+  }
+
+  private func logSlowReconnectOutcome(_ o: BeanSlowReconnect.Outcome) {
+    let p = o.plan
+    let delayS = BeanSlowReconnect.round1(Double(o.actualDelayMs) / 1000.0)
+    let plannedS = BeanSlowReconnect.round1(Double(p.delayMs) / 1000.0)
+    let reconnectMs = max(Int64(0), o.reconnectedAt - p.initiatedAt)
+    log("bean_ble_slow_reconnect",
+        "蓝牙慢速拆链重连结果（\(p.trigger == .auto ? "自动" : "手动")，第 \(p.episode) 段）：\(String(format: "%.1f", p.rateBefore)) → \(String(format: "%.1f", o.rateAfter)) u/s（\(o.recovered ? "已恢复" : "仍受限")）",
+        o.recovered ? nil : "warn",
+        ["phase": "outcome", "attempt_id": p.id, "episode": p.episode, "trigger": p.trigger.rawValue,
+         "rate_before": p.rateBefore, "rate_after": o.rateAfter, "recovered": o.recovered,
+         "delay_s": delayS, "planned_delay_s": plannedS,
+         "held_after_cancel": o.heldAfterCancel ?? NSNull(),
+         "held_before_reconnect": o.heldBeforeReconnect ?? NSNull(),
+         "held_released_ms": o.heldReleasedMs ?? NSNull(),
+         "aborted": o.abortedWhy ?? NSNull(),
+         "car_audio": p.carAudio, "watched": p.watched,
+         "car_audio_after": o.carAudioAfter, "watched_after": o.watchedAfter,
+         "recording": p.recording, "window_ms": o.windowMs, "reconnect_ms": reconnectMs])
+  }
+
+  /// Called by BeanLink right after the 15–25 s teardown wait finishes and before `find()` reconnects.
+  func slowReconnectWaited(heldAfterCancel: Bool?, heldBeforeReconnect: Bool?, heldReleasedMs: Int64?,
+                           actualDelayMs: Int64, abortedWhy: String?) {
+    guard let pending = slowReconnect.noteWait(heldAfterCancel: heldAfterCancel,
+                                               heldBeforeReconnect: heldBeforeReconnect,
+                                               heldReleasedMs: heldReleasedMs,
+                                               actualDelayMs: actualDelayMs,
+                                               abortedWhy: abortedWhy) else { return }
+    publishSlowState()
+    let p = pending.plan
+    let delayS = BeanSlowReconnect.round1(Double(actualDelayMs) / 1000.0)
+    let plannedS = BeanSlowReconnect.round1(Double(p.delayMs) / 1000.0)
+    let heldDesc = heldBeforeReconnect.map { $0 ? "held=true" : "held=false" } ?? "held=?"
+    log("bean_ble_slow_reconnect",
+        "蓝牙慢速拆链等待结束（\(p.trigger == .auto ? "自动" : "手动")，第 \(p.episode) 段）：等待 \(String(format: "%.1f", delayS)) s，\(heldDesc)" +
+          (abortedWhy.map { "，提前结束：\($0)" } ?? "") + "，开始重连",
+        fields: ["phase": "reconnect", "attempt_id": p.id, "episode": p.episode, "trigger": p.trigger.rawValue,
+                 "rate_before": p.rateBefore, "planned_delay_s": plannedS, "delay_s": delayS,
+                 "held_after_cancel": heldAfterCancel ?? NSNull(),
+                 "held_before_reconnect": heldBeforeReconnect ?? NSNull(),
+                 "held_released_ms": heldReleasedMs ?? NSNull(),
+                 "aborted": abortedWhy ?? NSNull(),
+                 "car_audio": p.carAudio, "watched": p.watched, "recording": p.recording])
   }
 
   /// How the BLE link goes, with each status (11-20: a live read at 0.67 of real time for an hour, front or back, then
@@ -1412,13 +2510,61 @@ final class BeanSync {
   /// the transfer began or the last status (50: real time), what is read, the live page, the phone's side
   /// (BeanIo.phoneState), its notifications, and how far a live read is from the bean (live_lag_s only comes once it has
   /// been within 10 s). None without a BLE transfer.
+  private func observeBleRate(_ unitsS: Double, windowMs: Int64, now: Int64, phoneState ps: [String: Any]) {
+    let carAudio = BeanSlowReconnect.isCarAudio(ps)
+    let watched = io.watched()
+    if let outcome = slowReconnect.observePostRate(unitsS: unitsS, windowMs: windowMs, carAudio: carAudio, watched: watched, now: now) {
+      logSlowReconnectOutcome(outcome)
+    }
+    let changed = slowWatch.observe(unitsS: unitsS, windowMs: windowMs, now: now)
+    if changed {
+      log("bean_ble_slow",
+          slowWatch.active
+            ? "蓝牙吞吐持续受限（约 \(String(format: "%.1f", slowWatch.unitsS)) u/s，第 \(slowWatch.episode) 段）"
+            : "蓝牙吞吐受限已恢复（第 \(slowWatch.episode) 段）",
+          slowWatch.active ? "warn" : nil,
+          ["active": slowWatch.active, "episode": slowWatch.episode, "units_s": slowWatch.unitsS, "since": slowWatch.since])
+    }
+    if pendingAutoReconnect == nil {
+      switch slowReconnect.autoGate(slowActive: slowWatch.active, episode: slowWatch.episode, currentRate: unitsS,
+                                    carAudio: carAudio, watched: watched, wifi: wifiBusy, dfu: io.dfuBusy(), paused: paused) {
+      case .allow:
+        let plan = slowReconnect.begin(trigger: .auto, episode: slowWatch.episode, rateBefore: unitsS,
+                                       carAudio: carAudio, watched: watched, recording: recording, now: now,
+                                       jitter: slowReconnectJitter)
+        pendingAutoReconnect = plan
+        logSlowReconnectStart(plan)
+      case .block(let reason):
+        if slowWatch.active && ["car_audio", "watched", "wifi", "dfu", "paused"].contains(reason) &&
+           slowReconnect.shouldLogSkip(episode: slowWatch.episode, reason: reason) {
+          log("bean_ble_slow_reconnect", "蓝牙持续慢速（第 \(slowWatch.episode) 段），满足门控跳过自动拆链：\(reason)",
+              fields: ["phase": "skip", "episode": slowWatch.episode, "trigger": "auto", "reason": reason,
+                       "rate_before": BeanSlowReconnect.round1(unitsS), "car_audio": carAudio, "watched": watched,
+                       "wifi": wifiBusy, "dfu": io.dfuBusy(), "paused": paused])
+        }
+      }
+    }
+    publishSlowState()
+  }
+
+  private func expireBleSlow(_ now: Int64) {
+    if slowWatch.expire(now: now) {
+      publishSlowState()
+      log("bean_ble_slow", "蓝牙吞吐受限状态已过期清除（第 \(slowWatch.episode) 段）",
+          fields: ["active": false, "episode": slowWatch.episode, "since": slowWatch.since])
+    }
+  }
+
   private func link(_ now: Int64) -> [String: Any] {
     defer { linkUnits = 0; linkAt = now }
     let notes = io.notifications()  // counted since the last status, transfer or not
-    guard let x = xfer, !overWifi, now > linkAt else { return [:] }
-    let unitsS = Double(linkUnits) * 1000 / Double(now - linkAt)
+    guard let x = xfer, !overWifi, now > linkAt else { expireBleSlow(now); return [:] }
+    let windowMs = now - linkAt
+    let unitsS = Double(linkUnits) * 1000 / Double(windowMs)
+    let ps = io.phoneState()
+    if !paused { observeBleRate(unitsS, windowMs: windowMs, now: now, phoneState: ps) }
     let behind: Any = x.live && x.last >= 0 ? (edge(x.file) - x.last - 1) * Bean.frameMs / 1000 : NSNull()
-    return io.phoneState().merging(notes) { $1 }.merging(["link_units_s": (unitsS * 10).rounded() / 10, "xfer_live": x.live,
+    return ps.merging(notes) { $1 }.merging(["link_units_s": (unitsS * 10).rounded() / 10, "xfer_live": x.live,
         "xfer_realtime": x.realtime, "watched": io.watched(), "live_behind_s": behind]) { $1 }
   }
 
@@ -1430,7 +2576,7 @@ final class BeanSync {
   }
 
   private func begin(_ x: Xfer) throws {
-    xfer = x; x.at = io.now(); x.seen = x.at; marked = false; linkUnits = 0; linkAt = x.at
+    xfer = x; x.at = io.now(); x.seen = x.at; x.fresh = x.at; marked = false; linkUnits = 0; linkAt = x.at
     if x.live && liveFile != x.file { liveFile = x.file; liveSeen = x.at }
     if !overWifi { state = ["code": x.live ? "joining" : "beanIdle"] }
     if x.live { syncDoneKb = 0; syncTotalKb = 0 }  // a backlog waits while the bean records
@@ -1465,6 +2611,10 @@ final class BeanSync {
   /// be read by anyone near while no phone is connected; Feishu deletes too). An unclear answer leaves the file.
   private func prune() throws {
     for id in confirmed() + ghosts.sorted() where !kept.contains(id) {
+      if BeanDebug.keepFiles {  // SU-722: nothing noted, so with it off the next prune() deletes as ever
+        if BeanDebug.firstKept(id) { log("bean_delete", "keep_files 开着，豆子上的文件 \(id) 没删", fields: ["file": id, "keep_files": true]) }
+        continue
+      }
       let again = ghosts.contains(id)
       if again { kept.insert(id) }  // listed again after it went: once an app run, whatever the answer
       deletable = [id]
@@ -1504,7 +2654,17 @@ final class BeanSync {
   private func take(_ f: Bean.Frame) throws {
     let x = xfer, p = f.payload
     switch f.cmd {
-    case 0x1A07: if let x, x.key == nil { try header(x, f) }
+    case 0x1A07:
+      if let x, x.key == nil || x.rekey {
+        let again = x.rekey
+        x.rekey = false
+        try header(x, f)
+        // asked again (reconnect_s, reasks) and not answered 0 (code 4: busy still): it ends here, not read through
+        if again && xfer !== x {
+          log("bean_wifi_reask", "Wi-Fi 上再要文件 \(x.file) 时豆子没给（状态 \(f.status)，回复 \(Bean.hex(Array(f.payload.suffix(1))))），这次读到单元 \(x.last) 为止，不是读完",
+              "warn", ["file": x.file, "seq": x.last, "status": f.status, "code": f.payload.last.map { Int($0) } ?? -1])
+        }
+      }
     case 0x1A08, 0x1A12: if let x, x.key != nil { for s in try Bean.slices(p) { try unit(x, s) } }
     case 0x1A0A:
       guard let x, p.count < 9 || Bean.u32(p, 5) == 0 || Bean.u32(p, 5) == x.file else { break }
@@ -1542,18 +2702,23 @@ final class BeanSync {
       case 0:
         if paused, let x { x.seen += io.now() - max(pausedAt, x.seen) }  // stopped from a pause: the pause is no silence of the read's 30 s
         liveFile = 0; paused = false; recording = false; startDone = true; log("bean_stop", "豆子停止录音")
+        keepPause(0)  // stopped from the button: nothing to start at the pause's end
         needList = true  // the file just closed: a catch-up now, though no read is on (a refused live read's wait)
         // 11-23: a live read still behind (realtime=0 from unit 0, 3.6 h) went on after the stop unseen: no syncTotal, no
-        // log, no stall guard. The file is closed now: the rest as its catch-up on a new connection (backlog()).
-        if let x, x.live, !x.realtime, x.first >= 0, x.lag == nil {  // a read from behind: units came, not caught up yet
-          complete(x, 0, "；豆子停录时还没追上实时，断开重连，剩下的按补传接着取")
+        // log, no stall guard. A realtime=1 live read (e.g. after too_slow fallback on a 0.67x BLE link, or live_now)
+        // also leaves an unread hole and may keep streaming a buffered tail for minutes after stop without syncTotal.
+        // The file is closed now: the rest as its catch-up on a new connection (backlog()).
+        if let x, x.live, x.realtime || (x.first >= 0 && x.lag == nil) {
+          complete(x, 0, x.realtime
+            ? "；豆子停录，结束实时读并断开重连，剩下的按补传接着取"
+            : "；豆子停录时还没追上实时，断开重连，剩下的按补传接着取")
           throw Again(description: "file \(x.file): the bean stopped, the rest as a catch-up")
         }
       case 1:
         if !recording { needList = true }
-        if paused { liveSeen = io.now(); files[listing.open]?.pausedMs += io.now() - pausedAt }
-        paused = false; recording = true; log("bean_record", "豆子开始录音")
-      case 2: if !paused { pausedAt = io.now() }; paused = true; startDone = true; log("bean_pause", "豆子暂停录音")
+        pausedNow(false); recording = true; log("bean_record", "豆子开始录音")
+        keepPause(0)  // going on (the pause's end, or the button)
+      case 2: pausedNow(true); startDone = true; log("bean_pause", "豆子暂停录音")
       default: break
       }
     case 0x0103: if p.count >= 2 { var h = hw; h["battery"] = Bean.pct(p[0]); h["case_battery"] = Bean.pct(p[1]); hw = h }
@@ -1573,6 +2738,14 @@ final class BeanSync {
     if !fr.ok { return failed(x, "status \(fr.status)") }
     let h = try Bean.header(key, fr.payload)
     if h.file != x.file { return failed(x, "it answered with file \(h.file)") }
+    if overWifi {
+      let offset = max(x.from, x.last + 1)
+      log("bean_wifi_header", "Wi-Fi 文件 \(x.file) 从单元 \(offset) 请求，文件头回复 \(h.code)",
+          fields: ["file": x.file, "from": offset, "code": Int(h.code), "units": x.units, "debug": x.debug])
+      if x.debug && h.code != 0 {
+        debugEnd = h.code == 4 ? "豆子一直忙（code 4）" : "调试读取未完成（code \(h.code)）"
+      }
+    }
     switch h.code {
     case 0:
       x.key = h.key; x.nonce = h.nonce; if !x.live { busy = 0; files[x.file]?.busy = 0 }
@@ -1694,6 +2867,8 @@ final class BeanSync {
     let f = files[x.file]!
     if x.last >= 0 && s.seq > x.last + 1 {  // units the bean did not send: the file has a hole, asked for again later
       x.lost += s.seq - x.last - 1
+      x.holes.append((x.last + 1, s.seq))
+      if overWifi { wifiLost += s.seq - x.last - 1 }
       log("bean_gap", "文件 \(x.file) 缺单元 \(x.last + 1)..\(s.seq - 1)（\((s.seq - x.last - 1) * Bean.frameMs) ms）", "warn",
           ["file": x.file, "from": x.last + 1, "to": s.seq])
     }
@@ -1710,8 +2885,19 @@ final class BeanSync {
       log("bean_xfer", "实时文件 \(x.file) 豆子从单元 \(x.last) 退回到 \(s.seq) 重发：这次传输之后的单元不再用来对钟", "warn",
           ["file": x.file, "from": x.last, "to": s.seq])
     }
+    let back = x.last >= 0 && s.seq <= x.last
+    let filled = back && x.fill(s.seq)  // into a hole it skipped: sent late, not again
+    let again = back && !filled
+    if filled { x.filled += 1; if overWifi { wifiLost -= 1 } }
+    if again { x.againSince += 1 } else { x.fresh = now; x.againSince = 0 }
+    if x.reconnected > 0 && !again {  // the new socket brought units new to it (SU-758: does the bean go on there?)
+      log("bean_wifi_resumed", "Wi-Fi 上同一个热点新开 WebSocket（第 \(wifiReconnected) 次）后 \(now - x.reconnected) ms 收到单元 \(s.seq)",
+          fields: ["file": x.file, "seq": s.seq, "reconnect": wifiReconnected, "ms": now - x.reconnected])
+      x.reconnected = 0
+    }
     x.units += 1; x.last = max(x.last, s.seq); x.seen = now; linkUnits += 1
     if overWifi { wifiUnits += 1 }
+    if again { x.again += 1; if overWifi { wifiAgain += 1 } }
     if x.live {
       liveSeen = now; liveStalled = false; busy = 0
       // the link can slow to a fraction of real time and stay up (iOS in the background, 10-28): how far behind, once
@@ -1734,8 +2920,9 @@ final class BeanSync {
     if mark && !marked && !dupe { log("mark", "双击标记", fields: ["file": x.file, "seq": s.seq], at: f.at(s.seq)) }
     marked = mark  // also on units had already: a mark that goes on past them is not a new one
     if x.until >= 1 && x.until <= s.seq + 1 { x.cut = true }
-    if !x.keep { return }
-    if dupe { x.dupes += 1; if overWifi { wifiDupes += 1 }; return }
+    // counted kept or not: a debug read with no upload (12-13 N5) said 0 of ~42,000 sent again
+    if dupe { x.dupes += 1; if overWifi { wifiDupes += 1 } } else if !again && overWifi { wifiNew += 1 }
+    if !x.keep || dupe { return }
     let n = Int64(run.count)  // a piece is dated by one anchor
     if !run.isEmpty && (runFile != x.file || s.seq != runFrom + n || f.at(s.seq) != f.at(runFrom) + n * Bean.frameMs) { flush() }
     if run.isEmpty { runFile = x.file; runFrom = s.seq; if x.live { step(x, f, s.seq) } }
@@ -1807,10 +2994,23 @@ final class BeanSync {
     xfer = nil
     quietUntil = io.now() + BeanSync.paceMs
     let f = files[x.file]
+    // what of it never came, to where it was to end (the debug read's `to`, rest()'s cut, else the file's end): nil unknown
+    let end = x.until >= 1 ? x.until : f?.total ?? -1
+    let short: Int64? = x.cut ? 0 : end > 0 ? max(0, end - max(x.last + 1, x.from)) : nil
+    if overWifi, let short { wifiShort += short }
+    // A rejected re-request also clears xfer. Only an actual, complete read can
+    // report success to the debug client, even when the bean says result zero.
+    if overWifi && x.debug && result == 0 && x.units > 0 && short == 0 && x.lost == x.filled {
+      debugEnd = "调试读完"
+    }
     log("bean_xfer", "\(x.live ? "实时" : "补传")文件 \(x.file) \(x.cut ? "缺的取到了" : "传完（结果 \(result)）")：\(x.units) 个单元，seq \(x.first)..\(x.last)，" +
-        "重复 \(x.dupes)，缺 \(x.lost)，用时 \((io.now() - x.at) / 1000) s" +
-        (x.cut ? "；单元 \(x.until) 起的一段手机已有，断开连接让豆子停下，缺的再从各自的位置要" : "") + why, result == 0 && x.lost == 0 ? nil : "warn",
-        ["file": x.file, "units": x.units, "first": x.first, "last": x.last, "dupes": x.dupes, "lost": x.lost, "result": result, "cut": x.cut])
+        "重复 \(x.dupes)，豆子重发 \(x.again)，缺 \(x.lost - x.filled)" + (x.filled > 0 ? "（跳过后补回 \(x.filled)）" : "") +
+        (short.map { "，没来 \($0)" } ?? "") + "，用时 \((io.now() - x.at) / 1000) s" +
+        (x.cut ? "；单元 \(x.until) 起的一段手机已有，断开连接让豆子停下，缺的再从各自的位置要" : "") + why,
+        result == 0 && x.lost == 0 && x.again == 0 ? nil : "warn",
+        // lost: skipped and not sent later; filled: skipped, sent later. Uploading, dupes has the units sent again too
+        ["file": x.file, "units": x.units, "first": x.first, "last": x.last, "dupes": x.dupes, "again": x.again, "lost": x.lost - x.filled, "filled": x.filled,
+         "short": short ?? NSNull(), "result": result, "cut": x.cut])
     if x.live {
       listing.open = 0; needList = true; askedAt = 0  // recording on? the info says
       if x.units == 0 { liveAgain = io.now() + 30_000 }
@@ -1823,6 +3023,25 @@ final class BeanSync {
     // cut with the hole filled, or over Wi-Fi read whole to its end (holes before it: widest() picks again): not a try
     } else if !(x.cut && (hole(f) ?? gap(f)!) > x.from) && !(overWifi && result == 0 && x.lost == 0 && x.last + 1 == f.total && !writeFailed) {
       if x.units > x.dupes { f.tries = 0 }  // units new to the phone: only reads in a row that bring none count
+      // Some closed files return zero-indexed duplicates instead of their last
+      // frames. Back off after three identical replies. Keep the gap and the file.
+      if !overWifi {
+        if result == 0 && !x.cut && x.from > 0 && gap(f) == x.from &&
+            f.total > x.from && (f.total - x.from) * Bean.frameMs < 1000 && x.units > 0 && x.dupes == x.units &&
+            x.first == 0 && x.last == 0 && !writeFailed {
+          let prior = f.repeatedTail
+          let count = (prior?.offset == x.from ? prior?.count ?? 0 : 0) + 1
+          f.repeatedTail = (x.from, count)
+          if count >= BeanSync.tries {
+            f.repeatedTail = nil
+            f.tries = 0; f.wait = io.now() + 86_400_000
+            log("bean_xfer", "文件 \(x.file) 连续 \(count) 次只返回单元 0，保留末尾缺口，明天再试", "warn",
+                ["file": x.file, "gap": x.from, "missing_ms": (f.total - x.from) * Bean.frameMs])
+            save()
+            return
+          }
+        } else { f.repeatedTail = nil }
+      }
       tried(x.file, f)
     }
     save()
@@ -1835,7 +3054,9 @@ final class BeanSync {
     let start = f.at(runFrom)
     // one atomic write: a piece is whole or not there (Uploader takes <start>@<tag>.ogg)
     do {
-      try Store.oggOpus(run, frameMs: Bean.frameMs, channels: 2).write(to: chunks.appendingPathComponent("\(start)@\(tag).ogg"), options: .atomic)
+      let dest = chunks.appendingPathComponent("\(start)@\(tag).ogg")
+      try Store.oggOpus(run, frameMs: Bean.frameMs, channels: 2).write(to: dest, options: .atomic)
+      Store.pieceCreated?(dest)
       writeFailed = false
     } catch {  // its units are dropped, not marked had: asked for again as a gap (Android: the session ends)
       if !writeFailed { log("bean_piece", "录音豆的一段写不进手机（\(error)），这段之后再从豆子上取", "warn") }
@@ -1884,7 +3105,7 @@ final class BeanSync {
   private func rest(_ f: F, _ from: Int64) -> Int64 { f.have.first { $0.0 > from && $0.1 - $0.0 >= BeanSync.restUnits }?.0 ?? -1 }
 
   private func send(_ frame: [UInt8]) throws {
-    guard Bean.allowed(frame, deletable, wifi: overWifi, stop: stopping) else { throw Bean.Fail("not sent: \(Bean.hex(frame))") }  // the last check before the radio
+    guard Bean.allowed(frame, deletable, wifi: overWifi, stop: stopping, pause: pausing) else { throw Bean.Fail("not sent: \(Bean.hex(frame))") }  // the last check before the radio
     try io.send(frame)
   }
 

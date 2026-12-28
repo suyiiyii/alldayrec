@@ -18,6 +18,7 @@
 #include <zephyr/fs/fs_sys.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/pm/device.h>
 #include <zephyr/settings/settings.h>
 #include <zephyr/sys/byteorder.h>
 
@@ -56,9 +57,27 @@ static int op(uint8_t c)
     return xfer(&c, 1, NULL, 0, NULL, 0, NULL, 0);
 }
 
+/* Release SPIM3 from PM suspend (restores pinctrl default; next transfer runs nrfx_spim_init). */
+static void spi_resume(void)
+{
+#ifdef CONFIG_LR_SPIM3_PM
+    (void)pm_device_action_run(spi, PM_DEVICE_ACTION_RESUME);
+#endif
+}
+
+/* Suspend SPIM3 so nrfx_spim_uninit() runs nRF52840 Errata 195 reset (0x4002F004 = 1, ~1.2 mA idle leak). */
+static void spi_suspend(void)
+{
+#ifdef CONFIG_LR_SPIM3_PM
+    gpio_pin_set_dt(&cfg.cs.gpio, 0);
+    (void)pm_device_action_run(spi, PM_DEVICE_ACTION_SUSPEND);
+#endif
+}
+
 /* W25N02KV out of deep power-down (ABh, tRES 1.5 ms) before anything else; W25N01GV has none */
 static void wake(void)
 {
+    spi_resume();
     if (dpd) {
         op(0xAB);
         k_usleep(1500);
@@ -66,12 +85,19 @@ static void wake(void)
     }
 }
 
-/* Between bursts (a sync, a close, a read): W25N02KV into deep power-down, 1 uA instead of 10-50 uA standby */
+/* Between bursts (a sync, a close, a read): W25N02KV into deep power-down (1 uA), and suspend SPIM3 for all chips */
 static void doze(void)
 {
+#ifdef CONFIG_LR_SPIM3_PM
+    enum pm_device_state st;
+    if (pm_device_state_get(spi, &st) == 0 && st == PM_DEVICE_STATE_SUSPENDED) {
+        return;
+    }
+#endif
     if (chip == 0x22 && !dpd && !op(0xB9)) {
         dpd = true;
     }
+    spi_suspend();
 }
 
 static int get_reg(uint8_t reg, uint8_t *v)
@@ -99,7 +125,15 @@ static int ready(uint8_t *sr, int ms)
             nl_err[NL_TIMEOUTS]++;
             return -ETIMEDOUT;
         }
+#ifdef CONFIG_LR_SPIM3_PM
+        if (ms >= 5) {
+            k_usleep(250);
+        } else {
+            k_busy_wait(20);
+        }
+#else
         k_busy_wait(20);
+#endif
     }
 }
 
@@ -183,6 +217,7 @@ static int chip_init(uint32_t *blocks)
 {
     static const uint8_t id_cmd[2] = {0x9F, 0};
     uint8_t id[3], sr;
+    spi_resume();
     dpd = false;
     op(0xAB);  // out of a deep power-down a warm reset left it in (W25N02KV)
     k_usleep(1500);
@@ -485,6 +520,7 @@ static int64_t pwr_off_at;
 void sd_power_off(void)
 {
     unmount_sd_card();
+    spi_suspend();
 #if DT_NODE_HAS_PROP(DT_PATH(zephyr_user), sd_pwr_gpios)
     if (pwr_off) {
         return;

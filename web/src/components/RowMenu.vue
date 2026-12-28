@@ -4,6 +4,7 @@ import { useRoute } from "vue-router";
 import { t } from "../i18n";
 import { get, hhmm, hhmmss, post, type Row } from "../lib/api";
 import { copyText } from "../lib/clipboard";
+import { clearSelection, isEditable } from "../lib/selection";
 import { anonymous, speakerLabel } from "../lib/speakers";
 import { setStar, starred } from "../lib/stars";
 import { toast } from "../lib/toast";
@@ -30,6 +31,7 @@ let x0 = 0,
   y0 = 0;
 
 function open(r: Row, x: number, y: number, c?: Conv | null) {
+  clearSelection();
   row.value = r;
   conv.value = c ?? null;
   mode.value = "menu";
@@ -51,6 +53,10 @@ async function place() {
   };
 }
 const close = () => dlg.value?.close();
+const onClose = () => clearSelection(true);
+const onContextMenu = (e: MouseEvent) => {
+  if (!isEditable(e.target)) e.preventDefault();
+};
 defineExpose({ open });
 
 const head = computed(() => [...(row.value?.text ?? "")].slice(0, 40).join(""));
@@ -176,6 +182,8 @@ async function undo(r: Row, id: string, from: string, music?: number) {
     :style="sheet ? undefined : at"
     :aria-label="t('rowMenu.title')"
     @click.self="close"
+    @close="onClose"
+    @contextmenu="onContextMenu"
   >
     <div v-if="row" class="in">
       <div class="head">

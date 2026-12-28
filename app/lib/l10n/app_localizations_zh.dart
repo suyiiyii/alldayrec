@@ -291,18 +291,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get syncIdleHelp => '连上录音设备时在后台自动取回它离线录下的音频，不耽误实时上传';
 
   @override
-  String get usbDiskMode => 'U 盘模式';
-
-  @override
-  String get cardAsUsbDisk => '存储卡当 U 盘';
-
-  @override
-  String get usbDiskHelp => '录音设备插在电脑上时可用，约 20 秒后出现 OMI 盘；期间离线录音暂停';
-
-  @override
-  String get ejectFirst => '切回前先在电脑上推出 OMI 盘';
-
-  @override
   String get deviceManagement => '设备管理';
 
   @override
@@ -387,6 +375,28 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get startUpdate => '开始升级';
+
+  @override
+  String get forceLowBatteryAction => '忽略低电继续';
+
+  @override
+  String get forceLowBatteryTitle => '忽略低电限制继续升级？';
+
+  @override
+  String forceLowBatteryBody(Object min, Object minVolts) {
+    return '当前电量或电压低于建议值（$min% / $minVolts V）。若实际电量不足，升级中途断电会中断更新；仅在确认电量读数异常或设备实际有电时强制继续。';
+  }
+
+  @override
+  String get forceLowBatteryConfirm => '仍要升级';
+
+  @override
+  String get dfuUsbIdleWarn => '已插电 · 充电异常：虽已插电但电池电量极低或未检出，升级期间切勿碰触充电线以免断电';
+
+  @override
+  String dfuUsbIdleWarnNow(Object reading) {
+    return '已插电 · 充电异常（当前 $reading）：虽已插电但电池电量极低或未检出，升级期间切勿碰触充电线以免断电';
+  }
 
   @override
   String seconds(Object seconds) {
@@ -706,6 +716,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String get recordingSection => '录音';
 
   @override
+  String get lockScreenTalk => '锁屏显示对话内容';
+
+  @override
+  String get lockScreenTalkHelp =>
+      '打开后锁屏、灵动岛和通知上还显示正在进行的对话（人数、已说时长、话题）和纪要、待办数；话题要服务端在手机锁屏时也做实时总结。关闭时它们只显示录音状态';
+
+  @override
   String get keepRecordings => '本地保留录音';
 
   @override
@@ -752,6 +769,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get charged => '已充满';
 
   @override
+  String get chargeAnomaly => '已插电 · 充电异常';
+
+  @override
   String caseBattery(Object percent) {
     return '充电仓 $percent%';
   }
@@ -763,10 +783,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get cardFullSub => '离线录音已停止';
 
   @override
-  String get cardUsbTile => 'U 盘中';
+  String get cardBusyTile => '暂不可用';
 
   @override
-  String get cardUsbSub => '离线录音暂停';
+  String get cardBusySub => '存储卡暂不可用，请先在电脑上推出并拔掉 USB 线，稍后自动恢复；实时上传照常';
 
   @override
   String get cardNoneTile => '没插卡';
@@ -805,11 +825,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String formatCardBody(String size, String fs) {
-    String _temp0 = intl.Intl.selectLogic(fs, {
-      'FAT32': '\n\n电脑认 FAT32；不过用录音设备的 U 盘模式接 Mac 时，32 GB 的 FAT32 卡可能挂不上。',
-      'other': '',
-    });
-    return '卡上原有的内容会全部清空，没法恢复。\n\n容量 $size，格式化成 $fs，约需几十秒；期间录音只走实时上传，请让手机待在录音设备旁边。$_temp0';
+    return '卡上原有的内容会全部清空，没法恢复。\n\n容量 $size，格式化成 $fs，约需几十秒；期间录音只走实时上传，请让手机待在录音设备旁边。';
   }
 
   @override
@@ -1139,17 +1155,17 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get wifiStepAsked => '正在准备 Wi‑Fi 快传…';
+  String get wifiStepAsked => '正在准备 Wi‑Fi 快传，加入热点前请先别离开 App…';
 
   @override
-  String get wifiStepHotspot => '正在让录音豆开热点…';
+  String get wifiStepHotspot => '正在让录音豆开热点，加入前请先别离开 App…';
 
   @override
-  String get wifiStepJoin => '正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入）…';
+  String get wifiStepJoin => '正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入，先别离开 App）…';
 
   @override
   String wifiStepJoinAgain(Object n) {
-    return '正在加入录音豆的 Wi‑Fi…（第 $n 次）';
+    return '正在加入录音豆的 Wi‑Fi，请先别离开 App…（第 $n 次）';
   }
 
   @override
@@ -1218,29 +1234,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String lastSynced(Object time, Object kb) {
     return '$time 补传录音设备的录音 $kb KB';
   }
-
-  @override
-  String get usbSwitchingOn => '正在切换到 U 盘模式';
-
-  @override
-  String get usbSwitchingOff => '正在切回录音';
-
-  @override
-  String get usbNoComputer => '录音设备没接在电脑的 USB 上';
-
-  @override
-  String usbFailed(Object err) {
-    return '切换失败 $err';
-  }
-
-  @override
-  String get usbNotYetOn => '还没切到 U 盘模式（录音设备没有及时回应，卡慢时会晚一些；开关跟着录音设备的状态）';
-
-  @override
-  String get usbStillOn => '还在 U 盘模式（录音设备没有及时回应，卡慢时会晚一些；开关跟着录音设备的状态）';
-
-  @override
-  String get usbOn => 'U 盘模式：电脑上出现 OMI 盘（约 20 秒）；用完先在电脑上推出，再切回';
 
   @override
   String get noteRejected => '服务端无法解码一块，已丢弃';
@@ -1375,6 +1368,21 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String errLowBattery(Object battery, Object min) {
+    return '录音设备电量过低（现在 $battery%），需至少 $min%（3.65 V）或充电后再升级';
+  }
+
+  @override
+  String errLowBatteryMv(Object volts, Object minVolts) {
+    return '录音设备电压过低（现在 $volts V），需至少 $minVolts V 或充电后再升级';
+  }
+
+  @override
+  String errLowBatteryUnknown(Object min) {
+    return '录音设备电量过低，需至少 $min%（3.65 V）或充电后再升级';
+  }
+
+  @override
   String get errSha256 => '固件下载不完整，再试一次';
 
   @override
@@ -1457,4 +1465,193 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get debugTurnOn => '打开';
+
+  @override
+  String audioGenerating(Object seconds) {
+    return '服务器正在生成音频…（已等 $seconds 秒）';
+  }
+
+  @override
+  String audioDownloadingTotal(Object mb, Object total, Object pct) {
+    return '下载中 $mb / $total MB（$pct%）';
+  }
+
+  @override
+  String audioDownloadingOnly(Object mb) {
+    return '下载中 $mb MB';
+  }
+
+  @override
+  String get audioTooLong => '对话太长，超过 3 小时的不能导出音频';
+
+  @override
+  String get audioFailed => '没能导出音频，稍后再试';
+
+  @override
+  String get findRecorders => '查找周边录音豆';
+
+  @override
+  String get findRecordersSub => '列出附近设备，点响定位并设置别名';
+
+  @override
+  String get findRecordersHelp =>
+      '列出附近扫描到的 AllDayRec 录音硬件，点一下即可让它蜂鸣并红绿爆闪；支持为每台设备设置别名方便区分。';
+
+  @override
+  String get findRing => '响一下';
+
+  @override
+  String get findStop => '停止';
+
+  @override
+  String findRinging(int seconds) {
+    return '响铃中 ${seconds}s';
+  }
+
+  @override
+  String get findConnecting => '触发中…';
+
+  @override
+  String get findCurrentBound => '当前绑定';
+
+  @override
+  String get findConnectedHere => '当前已连接';
+
+  @override
+  String get findRecorderAction => '寻找录音豆';
+
+  @override
+  String get findRecorderSub => '蜂鸣并红绿爆闪，按豆子按键也可立即静音';
+
+  @override
+  String get aliasEdit => '设置别名';
+
+  @override
+  String get aliasHint => '例如：04号-黑色自用（留空则清除）';
+
+  @override
+  String get aliasClear => '清除';
+
+  @override
+  String get aliasSaved => '已更新别名';
+
+  @override
+  String get errFindUnsupported => '这台设备的固件暂不支持寻找功能，请先升级固件';
+
+  @override
+  String get errFindNotFound => '附近未找到该设备，请靠近后重试';
+
+  @override
+  String get errFindConnectFailed => '无法连接该设备，可能已连着其他手机或距离较远';
+
+  @override
+  String get errFindTimeout => '连接超时，请靠近设备后重试';
+
+  @override
+  String get errFindWriteFailed => '发送指令失败，请重试';
+
+  @override
+  String get errFindBluetoothOff => '请先打开手机蓝牙';
+
+  @override
+  String get beanBleSlowTitle => '蓝牙受限，约 0.67×';
+
+  @override
+  String get beanBleSlowBody =>
+      '常见于 Apple Watch 或无线 CarPlay 同时连接。可尝试将 Apple Watch 开飞行模式 10 秒后关闭，或改用有线 CarPlay。';
+
+  @override
+  String get beanBleSlowRecordingTip => '停录后可用 Wi‑Fi 快传补齐积压。';
+
+  @override
+  String get beanBleSlowWifiCta => 'Wi‑Fi 快传';
+
+  @override
+  String get beanBleSlowDismiss => '知道了';
+
+  @override
+  String get telemetryConsentTitle => '参与匿名崩溃与性能诊断';
+
+  @override
+  String get telemetryConsentBody =>
+      '仅发送去隐私后的崩溃堆栈与基础运行诊断，不含录音、文字、人名或服务器地址；随时可在设置中关闭或预览原文。';
+
+  @override
+  String get telemetrySection => '诊断与崩溃报告';
+
+  @override
+  String get telemetryToggleTitle => '匿名崩溃与性能诊断';
+
+  @override
+  String get telemetryToggleSub =>
+      '仅发送脱敏后的崩溃堆栈与每日匿名健康摘要，不含录音、转写或服务器地址；关闭后立即停止外发。';
+
+  @override
+  String get telemetryPreviewTitle => '查看上报原文预览';
+
+  @override
+  String get telemetryPreviewSub => '查看实际发送的诊断心跳与崩溃报告字段';
+
+  @override
+  String get telemetryPreviewStatus => '当前状态';
+
+  @override
+  String get telemetryStatusOn => '已开启';
+
+  @override
+  String get telemetryStatusOff => '已关闭';
+
+  @override
+  String get telemetryChannelLabel => '分发渠道';
+
+  @override
+  String get telemetryEndpointLabel => '中转主机';
+
+  @override
+  String get telemetryLastSentLabel => '最近诊断心跳';
+
+  @override
+  String get telemetryNotSentYet => '尚未发送';
+
+  @override
+  String get telemetryTestFlightNote =>
+      'TestFlight 试跑版不采集 daily_ephemeral_id（置为 null）。';
+
+  @override
+  String get telemetryHeartbeatHeading => '每日匿名诊断心跳（Schema v1）';
+
+  @override
+  String get telemetryCrashHeading => '崩溃报告脱敏示例（白名单重建）';
+
+  @override
+  String get telemetryCopy => '复制';
+
+  @override
+  String get telemetryCopied => '已复制原文';
+
+  @override
+  String get telemetryPreviewLoadFailed => '无法加载预览，请重试';
+
+  @override
+  String get telemetryRetry => '重试';
+
+  @override
+  String get beanBleSlowReconnectCta => '尝试重新连接';
+
+  @override
+  String beanBleSlowReconnectCooldown(int seconds) {
+    return '重新连接（${seconds}s）';
+  }
+
+  @override
+  String get beanBleSlowReconnectAsked => '已断开蓝牙，约 15–25 秒后重新连接';
+
+  @override
+  String get beanBleSlowReconnectCooldownTip => '刚尝试过重新连接，请稍等约 1 分钟后再试';
+
+  @override
+  String get beanBleSlowReconnectBusy => '当前正在快传或升级固件，暂不重新连接';
+
+  @override
+  String get beanBleSlowReconnectNotConnected => '录音豆当前未连接，无需重新连接';
 }

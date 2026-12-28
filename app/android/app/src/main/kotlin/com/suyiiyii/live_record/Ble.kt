@@ -42,6 +42,7 @@ object Ble {
     val CTRL: UUID = UUID.fromString("7c3e0002-1a2b-4c5d-8e9f-6c6976657265")
     val DATA: UUID = UUID.fromString("7c3e0003-1a2b-4c5d-8e9f-6c6976657265")
     val LIVE: UUID = UUID.fromString("7c3e0004-1a2b-4c5d-8e9f-6c6976657265")
+    val FIND: UUID = UUID.fromString("7c3e0005-1a2b-4c5d-8e9f-6c6976657265")
     val BAS: UUID = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")
     val BATTERY: UUID = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb")
     val DIS: UUID = UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb")
@@ -88,17 +89,19 @@ object Ble {
     fun extra(r: ScanResult, i: Int) = r.scanRecord?.getManufacturerSpecificData(0xFFFF)?.getOrNull(i)?.toInt()?.and(0xff) ?: -1
 
     /** What the recorder runs on, from its status read (firmware lr_power.h, byte 47): "battery", "charging" (a board
-     *  that cannot read its charger says so whenever it is on USB), "full"; null: an older firmware. */
-    fun charge(status: ByteArray): String? = status.getOrNull(47)?.toInt()?.let { listOf("battery", "charging", "full").getOrNull(it) }
+     *  that cannot read its charger says so whenever it is on USB), "full", "usb_idle" (on USB, charger idle / not
+     *  charging); null: an older firmware or unknown state. */
+    fun charge(status: ByteArray): String? =
+        status.getOrNull(47)?.toInt()?.and(0xff)?.let { listOf("battery", "charging", "full", "usb_idle").getOrNull(it) }
     const val CHARGE_EVERY_MS = 5_000L  // that byte read this often while no READ runs: a plug or unplug shows within seconds
 
     /** The card as the board sees it (byte 48 bits 1-3, firmware lr_store.h): "ok" (it records to it, or it is full or
-     *  lent), "none" (no card answers), "failing", "blank" (no file system: formatCard takes it), "formatting",
+     *  busy), "none" (no card answers), "failing", "blank" (no file system: formatCard takes it), "formatting",
      *  "foreign" (GPT, or a FAT/exFAT volume it cannot mount: never formatted); null: an older firmware. */
     fun card(status: ByteArray): String? =
         if (status.size > 52) listOf("ok", "none", "failing", "blank", "formatting", "foreign").getOrNull((status[48].toInt() shr 1 and 7) - 1) else null
 
-    /** The card's state in a status read (bytes 6-7): 0 storing, else -errno (-16: lent as a USB disk). */
+    /** The card's state in a status read (bytes 6-7): 0 storing, else -errno (-16: busy / legacy firmware card lent). */
     fun store(status: ByteArray): Int = ByteBuffer.wrap(status).order(ByteOrder.LITTLE_ENDIAN).getShort(6).toInt()
 
     /** The board takes ACK (status byte 48 bit 0; firmware phone mode: it keeps what the phone acked off its card).
@@ -109,37 +112,74 @@ object Ble {
      *  hw mic_gain_db; null: an older firmware (53 bytes). */
     fun micGainDb(status: ByteArray): Double? = status.getOrNull(53)?.let { it / 2.0 }
 
+    /** Filtered battery voltage from TIME bytes 55-56 (uint16 LE, mV); null on older 55-byte firmware or when 0. */
+    fun batteryMv(status: ByteArray): Int? {
+        if (status.size < 57) return null
+        val v = ByteBuffer.wrap(status).order(ByteOrder.LITTLE_ENDIAN).getShort(55).toInt() and 0xffff
+        return v.takeIf { it > 0 }
+    }
+
+    /** Unfiltered battery voltage from TIME bytes 57-58 (uint16 LE, mV); null on older <59-byte firmware or when 0. */
+    fun rawBatteryMv(status: ByteArray): Int? {
+        if (status.size < 59) return null
+        val v = ByteBuffer.wrap(status).order(ByteOrder.LITTLE_ENDIAN).getShort(57).toInt() and 0xffff
+        return v.takeIf { it > 0 }
+    }
+
     /** CTRL 0x08 ACK: the mirror has [f] up to [have], all of it (of other files it says nothing). */
     fun ack(f: Long, have: Long): ByteArray =
         ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN).put(8).putInt(f.toInt()).putInt(have.toInt()).array()
     const val ACK_EVERY_MS = 5_000L  // the board writes its RAM to the card after 8 s without one
-
-    /** What the USB disk switch says after CTRL 0x06 asked for [on]: [err] its answer (null: none in 15 s), [store] the
-     *  card's state the board reports since. A slow card answers late (lend() flushes, closes and unmounts before
-     *  it answers; 10-13 BDAE went past 15 s and the app said it failed, a second tap took the disk back): no answer is
-     *  not a failure, the board's state is what the switch shows and the note says. */
-    fun usbNote(on: Boolean, err: Int?, store: Int): Map<String, Any?>? = when {
-        err == -107 -> say("usbNoComputer")
-        err != null && err != 0 -> say("usbFailed", "err" to err)
-        (store == -16) != on -> say(if (on) "usbNotYetOn" else "usbStillOn")  // no answer in time: the switch follows the board
-        on -> say("usbOn")
-        else -> null
-    }
 
     /** The phone's own bond goes too (hidden API, as BLE libraries call it): a bond the recorder has forgotten would
      *  only fail to encrypt when this phone binds it again. */
     fun removeBond(d: BluetoothDevice): Boolean = try {
         d.javaClass.getMethod("removeBond").invoke(d) as Boolean
     } catch (e: Exception) { Log.w("live-record", "ble removeBond: $e"); false }
+
+    data class FindLogEntry(
+        val device: String, val text: String, val level: String?,
+        val path: String, val target: String, val seconds: Int, val ms: Long, val error: String?,
+    )
+
+    /** Aligned find/identify log entry for `DeviceLog.app(device, "find", ...)` (mirrors Ble.swift `findLogEntry`). */
+    fun findLogEntry(path: String, target: String?, seconds: Int, ms: Long, error: String?, fallbackDevice: String): FindLogEntry {
+        val sec = seconds.coerceIn(0, 60)
+        val elapsed = maxOf(0L, ms)
+        val validName = target?.trim()?.takeIf { it.isNotEmpty() }
+        val device = validName?.let(::tag) ?: fallbackDevice
+        val shownTarget = validName ?: fallbackDevice
+        val pathLabel = if (path == "bound") "已连链路" else "附近直连"
+        val action = if (sec > 0) "找录音豆（响 $sec 秒）" else "停止找录音豆"
+        val text = if (error != null) "${action}失败：$shownTarget（$pathLabel，$error，$elapsed ms）"
+                   else "$action：$shownTarget（$pathLabel，$elapsed ms）"
+        val level = if (error != null && error != "cancelled") "warn" else null
+        return FindLogEntry(device, text, level, path, shownTarget, sec, elapsed, error)
+    }
+
+    fun logFind(path: String, target: String?, seconds: Int, ms: Long, error: String?) {
+        val e = findLogEntry(path, target, seconds, ms, error, DeviceLog.mine())
+        val fields = LinkedHashMap<String, Any?>(6).apply {
+            put("path", e.path)
+            put("target", e.target)
+            put("seconds", e.seconds)
+            put("ms", e.ms)
+            put("ok", e.error == null)
+            if (e.error != null) put("error", e.error)
+        }
+        DeviceLog.app(e.device, "find", e.text, e.level, fields)
+    }
 }
 
 /** The add-recorder page's list: the recorders around and the state each advertises; Feishu recorder beans too
  *  (BeanLink.kt), with the flags byte they advertise (a bean has no binding of ours to say: state 0). */
 @SuppressLint("MissingPermission")
-class Nearby(ctx: Context) {
+class Nearby(private val ctx: Context) {
     private class Seen(val address: String, val rssi: Int, val state: Int, val mv: Int, val card: Int, val busy: Boolean, val at: Long, val flags: Int = -1)
     private val seen = java.util.concurrent.ConcurrentHashMap<String, Seen>()
-    private val scanner = ctx.getSystemService(BluetoothManager::class.java).adapter.bluetoothLeScanner
+    private val devices = java.util.concurrent.ConcurrentHashMap<String, BluetoothDevice>()
+    private val adapter = ctx.getSystemService(BluetoothManager::class.java).adapter
+    private val scanner = adapter.bluetoothLeScanner
     private val cb = object : ScanCallback() {
         override fun onScanResult(type: Int, r: ScanResult) {
             beanAdv(r)?.let { (n, flags) -> seen[n] = Seen(r.device.address, r.rssi, 0, -1, -1, !r.isConnectable, System.currentTimeMillis(), flags); return }
@@ -149,6 +189,7 @@ class Nearby(ctx: Context) {
             val st = Ble.state(r).takeIf { it >= 0 } ?: seen[name]?.state ?: -1
             val mv = Ble.extra(r, 1).takeIf { it >= 0 }?.times(20) ?: seen[name]?.mv ?: -1
             val card = Ble.extra(r, 2).takeIf { it >= 0 } ?: seen[name]?.card ?: -1
+            devices[r.device.address] = r.device
             seen[name] = Seen(r.device.address, r.rssi, st, mv, card, !r.isConnectable, System.currentTimeMillis())
         }
     }
@@ -158,6 +199,65 @@ class Nearby(ctx: Context) {
         ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), cb)
 
     fun stop() = scanner?.stopScan(cb)
+
+    /** Brief unencrypted GATT write to LR_FIND (7c3e0005) on any idle nearby recorder, then close immediately. */
+    @Suppress("DEPRECATION")
+    fun identify(address: String, seconds: Int, name: String? = null): String? {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        val secInt = seconds.coerceIn(0, 60)
+        val target = name?.takeIf { it.isNotBlank() } ?: seen.entries.firstOrNull { it.value.address == address }?.key
+        var outErr: String? = null
+        if (!adapter.isEnabled) {
+            outErr = "bluetoothOff"
+            Ble.logFind("nearby", target, secInt, 0L, outErr)
+            return outErr
+        }
+        val dev = devices[address] ?: try { adapter.getRemoteDevice(address) } catch (_: Exception) { null }
+        if (dev == null) {
+            outErr = "findNotFound"
+            Ble.logFind("nearby", target, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr)
+            return outErr
+        }
+        val sec = secInt.toByte()
+        val done = CompletableFuture<String?>()
+        var gatt: BluetoothGatt? = null
+        outErr = "findConnectFailed"
+        try {
+            gatt = dev.connectGatt(ctx, false, object : BluetoothGattCallback() {
+                override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                    if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                        if (!g.discoverServices()) done.complete("findConnectFailed")
+                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
+                        done.complete("findConnectFailed")
+                    }
+                }
+                override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+                    if (status != BluetoothGatt.GATT_SUCCESS) { done.complete("findConnectFailed"); return }
+                    val ch = g.getService(Ble.STORE)?.getCharacteristic(Ble.FIND)
+                    if (ch == null) { done.complete("findUnsupported"); return }
+                    val payload = byteArrayOf(sec)
+                    val ok = if (Build.VERSION.SDK_INT >= 33) {
+                        g.writeCharacteristic(ch, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
+                    } else {
+                        ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        ch.value = payload
+                        g.writeCharacteristic(ch)
+                    }
+                    if (!ok) done.complete("findWriteFailed")
+                }
+                override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
+                    done.complete(if (status == BluetoothGatt.GATT_SUCCESS) null else "findWriteFailed")
+                }
+            }, BluetoothDevice.TRANSPORT_LE)
+            outErr = if (gatt == null) "findConnectFailed"
+                     else try { done.get(8, TimeUnit.SECONDS) } catch (_: Exception) { "findTimeout" }
+            return outErr
+        } finally {
+            try { gatt?.disconnect() } catch (_: Exception) {}
+            try { gatt?.close() } catch (_: Exception) {}
+            Ble.logFind("nearby", target ?: dev.name, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr)
+        }
+    }
 
     /** Seen in the last 5 s, nearest first. */
     fun list() = seen.entries.filter { System.currentTimeMillis() - it.value.at < 5000 }.sortedByDescending { it.value.rssi }
@@ -362,7 +462,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             }
             live.clear(); ctrl.clear(); data.clear()
             syncDoneKb = 0; syncTotalKb = 0; syncLiveKb = 0
-            subscribe(g, Ble.STORE, Ble.CTRL)  // replies to LIST/READ/DELETE and the app's USB disk switch
+            subscribe(g, Ble.STORE, Ble.CTRL)  // replies to LIST/READ/DELETE/FORMAT
             subscribe(g, Ble.STORE, Ble.DATA)
             subscribe(g, Ble.STORE, Ble.LIVE)  // first: nothing the stream adds after LIST is missed
             var synced = step("clock", "给设备对时") { sync(g) }
@@ -433,7 +533,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                 if (now - lastPieces >= 500) { pieces(m); lastPieces = now }
                 if (System.currentTimeMillis() - synced > Ble.TIME_EVERY_MS) { ack(); endRead(g, m); synced = sync(g) }
                 // not while a READ is in flight: the backlog's DATA keeps the link; the minute's status reads it then
-                // plugged or unplugged, the card lent or back (the USB disk switch follows the board)
+                // plugged or unplugged, or card state changed
                 val changed = reading == null && now - lastCharge >= Ble.CHARGE_EVERY_MS &&
                     run { lastCharge = now; read(g, Ble.STORE, Ble.TIME).let { Ble.charge(it) != hw["charge"] || Ble.store(it) != hw["store"] } }
                 if (changed || now - lastStatus > 60_000) {
@@ -491,6 +591,36 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         }
     }
 
+    /** Trigger or stop the Find-My-Recorder buzzer + dual-LED alert on the connected recorder (CTRL 0x22: 0 stop, 1..60 s).
+     *  Returns null on success, or an error code ("notConnected", "findUnsupported", "findWriteFailed", "findTimeout"). */
+    fun find(seconds: Int, logNotConnected: Boolean = true): String? {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        val secInt = seconds.coerceIn(0, 60)
+        val target = prefs.getString("bleName", null) ?: mirrorName.takeIf { it.isNotEmpty() }
+        if (gatt == null) {
+            if (logNotConnected) Ble.logFind("bound", target, secInt, 0L, "notConnected")
+            return "notConnected"
+        }
+        val sec = secInt.toByte()
+        val done = CompletableFuture<String?>()
+        jobs.put { g ->
+            try {
+                if (g.getService(Ble.STORE)?.getCharacteristic(Ble.FIND) == null) {
+                    done.complete("findUnsupported")
+                    return@put
+                }
+                write(g, Ble.STORE, Ble.CTRL, byteArrayOf(0x22, sec))
+                Log.i("live-record", "ble find $secInt s")
+                done.complete(null)
+            } catch (_: Exception) {
+                done.complete("findWriteFailed")
+            }
+        }
+        val outErr = try { done.get(8, TimeUnit.SECONDS) } catch (_: Exception) { "findTimeout" }
+        Ble.logFind("bound", target, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr)
+        return outErr
+    }
+
     @Volatile var listening: Listen? = null  // the recorder's sound played on this phone too (Listen.kt)
         private set
 
@@ -515,8 +645,6 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
 
     /** What the app asks of the connected board, run on the session thread between status reads. */
     private val jobs = LinkedBlockingQueue<(BluetoothGatt) -> Unit>()
-    @Volatile var usbNote: Map<String, Any?>? = null
-    private var usbAsk: Pair<Boolean, Int?>? = null  // the switch's last ask (on, its answer), until the board reports that state (status())
     @Volatile var syncNote: Map<String, Any?>? = null  // the last catch-up, for the app's recorder page
     @Volatile var syncDoneKb = 0L           // the catch-up under way: taken of total (0 of 0: none)
     @Volatile var syncTotalKb = 0L
@@ -524,18 +652,6 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     /** The sync summary as a bean's (BeanSync.ledger(): the status's `sync`): the card's files lacking, in bytes; it
      *  records all the time. */
     val ledger get() = BeanSync.ledger(0, 0, 0, 0, false, false, null, true, false, syncDoneKb, syncTotalKb, (hw["backlog_eta_s"] as Number?)?.toLong())
-
-    /** The board's SD card as a USB disk on the computer it is plugged into (CTRL 0x06), or back. */
-    fun usbDisk(on: Boolean) {
-        if (gatt == null) { usbNote = say("notConnected"); return }
-        usbNote = say(if (on) "usbSwitchingOn" else "usbSwitchingOff")
-        jobs.put { g ->
-            val err = reply(g, byteArrayOf(6, if (on) 1 else 0), 0x86)?.get(5)?.toInt()
-            Log.i("live-record", "ble usb disk $on: ${err ?: "no answer"}")
-            usbAsk = on to err
-            status(g, prefs.getString("bleName", null) ?: g.device.name ?: g.device.address)  // the note and the switch from what it reports
-        }
-    }
 
     /** A card with no file system (hw card "blank") formatted by the board (CTRL 0x09, its card_kb as the code): its
      *  answer, 0 done (hw has the new size then), -17 it has a file system after all, -22 the card changed, -19 no card
@@ -584,6 +700,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             // the card's size as it answered, file system or not: formatCard's code
             "card_kb" to if (raw.size > 52) t.getInt(49).toLong() and 0xffffffffL else null,
             "mic_gain_db" to Ble.micGainDb(raw),
+            "mv" to Ble.batteryMv(raw), "raw_mv" to Ble.rawBatteryMv(raw),
             // a backlog read in the background: what is left, and when it is done at this pace
             "backlog_kb" to left, "backlog_eta_s" to if (rate > 0 && left > 0) (left * 1024 / rate).toLong() else null,
             "live_gaps" to liveGaps,  // holes in LIVE the card could not fill this session (follow())
@@ -592,10 +709,6 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         for ((k, c) in listOf("model" to Ble.MODEL, "fw" to Ble.FW_REV))
             h[k] = (if (fresh) null else hw[k]) ?: try { String(read(g, Ble.DIS, c)) } catch (e: Exception) { null }
         hw = h
-        usbAsk?.let { (on, err) ->
-            usbNote = Ble.usbNote(on, err, s.store)
-            if (err != null || (s.store == -16) == on) usbAsk = null
-        }
         prefs.edit().putString("bleModel", h["model"] as String?).putString("bleFw", h["fw"] as String?).apply()  // for an update later
         Dfu.back(h["fw"] as String?)  // the first status after an update, for its log
         report(Ble.tag(name), h - "name")

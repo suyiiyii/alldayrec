@@ -239,6 +239,11 @@ const press = useLongPress((x, y) => menu?.(row, x, y));
     user-select: none;
   }
 }
+:global(html.in-app .row.pressable) {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
 /* a phone: every row as on the live page (.caption above), the conversation page's too */
 @media (max-width: 600px) {
   .row {

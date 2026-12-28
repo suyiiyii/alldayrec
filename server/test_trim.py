@@ -21,7 +21,7 @@ from alldayrec import store
 from alldayrec import tenant
 from alldayrec import trim
 from alldayrec.tenant import T
-from test_backlog import DEVICE, SR, EnergyVad, flac, save, tone
+from test_backlog import DEVICE, SR, EnergyVad, save, tone, wav
 
 N, PIECE_S, TALK = 30, 10, (3, 20)  # 30 pieces of 10 s, a tone in pieces 3 and 20, silence elsewhere
 
@@ -35,7 +35,7 @@ def hour(tmp_path, monkeypatch, age_days=3):
     for i in TALK:
         x[(i * PIECE_S + 2) * SR:(i * PIECE_S + 6) * SR] = tone(i, 4)
     for i in range(N):
-        save(t0 + dt.timedelta(seconds=i * PIECE_S), flac(x[i * PIECE_S * SR:(i + 1) * PIECE_S * SR]))
+        save(t0 + dt.timedelta(seconds=i * PIECE_S), wav(x[i * PIECE_S * SR:(i + 1) * PIECE_S * SR]))
     db.conn().execute("UPDATE pieces SET received_ms = start_ms")  # as uploaded then
     db.put_kv(f"finalized_to:{DEVICE}", (t0 + dt.timedelta(hours=1)).isoformat())
     return t0, x
@@ -123,8 +123,14 @@ def test_speech_throughout_is_left_alone(tmp_path, monkeypatch):
 
 def test_sentence_keeps_what_the_vad_missed(tmp_path, monkeypatch):
     t0, _ = hour(tmp_path, monkeypatch)
-    db.conn().execute("INSERT INTO sentences (id, start, \"end\", text, source) VALUES ('s', ?, ?, '嗯', ?)",
-                      (at(t0, 121).isoformat(timespec="milliseconds"), at(t0, 122).isoformat(timespec="milliseconds"), DEVICE))
+    with db.tx() as c:
+        db.insert_sentences(c, [{
+            "id": "s",
+            "start": at(t0, 121).isoformat(timespec="milliseconds"),
+            "end": at(t0, 122).isoformat(timespec="milliseconds"),
+            "text": "嗯",
+            "source": DEVICE,
+        }])
     assert trim.apply_one(trim.plan(vad(), int(time.time() * 1000))[0])
     assert {11, 12, 13} <= set(kept_pieces(t0)), "a sentence ± 10 s"
 
@@ -144,7 +150,7 @@ def test_piece_since_the_vad_kept(tmp_path, monkeypatch):
     dropouts, then the card's), so it is kept; a VAD file that does not say which pieces it was given is not used."""
     t0, x = hour(tmp_path, monkeypatch)
     v = vad()
-    save(at(t0, 120), flac(x[120 * SR:130 * SR + SR // 2]))  # 10.5 s, more bytes: replaces piece 12's row
+    save(at(t0, 120), wav(x[120 * SR:130 * SR + SR // 2]))  # 10.5 s, more bytes: replaces piece 12's row
     db.conn().execute("UPDATE pieces SET received_ms = start_ms")  # as if days ago, transcribed
     db.conn().execute("UPDATE late_spans SET status = 'done'")
     (h,) = trim.plan(v, int(time.time() * 1000))
@@ -162,7 +168,7 @@ def test_changed_meanwhile_is_left(tmp_path, monkeypatch):
 
     def resend(*a):
         write(*a)
-        save(at(t0, 100), flac(x[100 * SR:111 * SR]))  # 11 s, longer than the 10 s kept: replaces the row
+        save(at(t0, 100), wav(x[100 * SR:111 * SR]))  # 11 s, longer than the 10 s kept: replaces the row
     monkeypatch.setattr(trim, "write_copy", resend)
     assert not trim.apply_one(h)
     monkeypatch.setattr(trim, "write_copy", write)
@@ -200,7 +206,7 @@ def test_purge_keeps_what_changed(tmp_path, monkeypatch):
     t0, x = hour(tmp_path, monkeypatch)
     h = trim.plan(vad(), int(time.time() * 1000))[0]
     assert trim.apply_one(h)
-    save(at(t0, 305), flac(x[:SR]))  # a late piece: into the original hour file again
+    save(at(t0, 305), wav(x[:SR]))  # a late piece: into the original hour file again
     assert purge() == {"purged": 0, "kept": 1, "waiting": 0} and (T().recordings / h["path"]).exists()
 
 
@@ -275,7 +281,7 @@ def test_purge_holds_off_a_late_piece(tmp_path, monkeypatch):
 
     def save_late():
         tenant.enter(me)
-        late.append(save(at(t0, 305), flac(x[20 * PIECE_S * SR:(20 * PIECE_S + 4) * SR])))  # the tone again, 4 s
+        late.append(save(at(t0, 305), wav(x[20 * PIECE_S * SR:(20 * PIECE_S + 4) * SR])))  # the tone again, 4 s
 
     def checking(h, size):
         if h.name == str(T().recordings / path) and not th.is_alive() and not late:

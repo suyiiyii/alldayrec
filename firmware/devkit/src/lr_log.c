@@ -11,6 +11,7 @@
 #include <mpsl_temp.h>
 
 #include "lib/battery/battery.h"
+#include "lr_power.h"
 #include "mic_health.h"
 
 extern uint32_t transport_frame_no;  // transport.c: the codec's frames since boot, the audio's clock
@@ -25,6 +26,25 @@ extern uint32_t pdm_errors;           // mic.c
 // written to flash at once: what explains a reset must be there if the next one comes before the batch is full
 #define URGENT (BIT(LR_BOOT) | BIT(LR_FAULT) | BIT(LR_MOUNT) | BIT(LR_APPEND_ERR) | BIT(LR_CARD_FULL) | BIT(LR_PAIR_FAIL) | \
                 BIT(LR_POWER))  // the last minute before power is lost
+#define LR_POWER_URGENT_MV20 183u  // 3660 mV: below low-battery warning threshold, flush minute trace urgently
+
+static bool is_urgent_record(uint8_t code, uint8_t x, uint32_t a)
+{
+    if (code >= 32 || !(BIT(code) & URGENT)) {
+        return false;
+    }
+#ifdef CONFIG_LR_POWER_TRACE_BATCH
+    /* Healthy 1-minute voltage traces stay in __noinit RAM and flush on the 5-minute tick (5x fewer NVMC writes);
+     * low-battery minute samples (< 3.66 V), POF warnings, shutdowns, and park wakes still flush immediately. */
+    if (code == LR_POWER && a == LR_POWER_MINUTE && x >= LR_POWER_URGENT_MV20) {
+        return false;
+    }
+#else
+    (void)x;
+    (void)a;
+#endif
+    return true;
+}
 
 struct rec {
     uint16_t boot;
@@ -114,7 +134,7 @@ void lr_log(uint8_t code, uint8_t x, uint32_t a, uint32_t b)
     }
     uint16_t n = ram.n;
     k_spin_unlock(&lock, k);
-    if (n >= N / 2 || (code < 32 && BIT(code) & URGENT)) {  // a 32-bit mask: codes past 31 are not urgent
+    if (n >= N / 2 || is_urgent_record(code, x, a)) {  // a 32-bit mask: codes past 31 are not urgent
         k_work_submit(&flush_work);  // flash waits for radio slots: not on the caller's thread
     }
 }

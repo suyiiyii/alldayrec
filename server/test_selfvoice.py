@@ -17,7 +17,7 @@ from alldayrec import routes_voices
 from alldayrec import selfvoice as sv
 from alldayrec import tenant
 from alldayrec import ws
-from test_backlog import DEVICE, PIECE_S, SR, flac, hear, rig, save, tone
+from test_backlog import DEVICE, PIECE_S, SR, hear, rig, save, tone, wav
 
 rng = np.random.default_rng(0)
 unit = sv.unit
@@ -107,6 +107,8 @@ def test_clips():
 
 
 def test_card_round_trip(tmp_path, monkeypatch):
+    local_rng = np.random.default_rng(7)
+    local_noisy = lambda v: unit(v + local_rng.normal(size=len(v)) * 0.15)
     db.open_db(tmp_path / "live.db")
     amp = {}  # a sentence's start -> how loud its tone is: S1 3000, others 1000
 
@@ -114,7 +116,7 @@ def test_card_round_trip(tmp_path, monkeypatch):
         n = int((dt.datetime.fromisoformat(end) - dt.datetime.fromisoformat(start)).total_seconds() * SR)
         return (np.ones(n) * amp[start]).astype(np.int16)
     monkeypatch.setattr(routes_audio, "cut", cut)
-    monkeypatch.setitem(core.state, "embed", lambda x: noisy(ME) if x.max() > 2000 else noisy(FR))
+    monkeypatch.setitem(core.state, "embed", lambda x: local_noisy(ME) if x.max() > 2000 else local_noisy(FR))
     monkeypatch.setattr(ws, "broadcast", lambda m: anyio.sleep(0))
     with db.tx() as t:
         for i in range(4):
@@ -127,8 +129,8 @@ def test_card_round_trip(tmp_path, monkeypatch):
             db.insert_conversation(t, {"id": f"c{i}", "start": T(o), "end": T(o + 40), "participants": ["S1", "S2"],
                                        "sentences": 8, "speech_s": 20.0, "device": "mic"})
             db.put_summary({"conversation": f"c{i}", "status": "done"}, t)
-            db.insert_voices(t, [{"conv": f"c{i}", "label": "S1", "device": "live", "n": 4, "speech_s": 200, "e": noisy(ME), "level": -40},
-                                 {"conv": f"c{i}", "label": "S2", "device": "live", "n": 4, "speech_s": 30, "e": noisy(unit(rng.normal(size=16))), "level": -45}])
+            db.insert_voices(t, [{"conv": f"c{i}", "label": "S1", "device": "live", "n": 4, "speech_s": 200, "e": local_noisy(ME), "level": -40},
+                                 {"conv": f"c{i}", "label": "S2", "device": "live", "n": 4, "speech_s": 30, "e": local_noisy(unit(local_rng.normal(size=16))), "level": -45}])
 
     npz = tmp_path / "owner-redimnet2.npz"
     np.savez(npz, mic=FR)  # a voiceprint already (the main instance): no card, nothing written
@@ -174,7 +176,7 @@ def test_pick_reaches_next_conversation(tmp_path, monkeypatch):
     monkeypatch.setattr(ws, "broadcast", lambda m: anyio.sleep(0))
     db.put_kv("selfvoice", {"first_at": T(0), "card": {"why": "rule", "convs": 3, "candidates": [{"p": 0.99, "bank": [0, 1, 0, 0]}]}})
     silence = np.zeros(PIECE_S * SR, np.int16)
-    speech = lambda i: flac(np.concatenate([silence[:5 * SR], tone(i, 4), silence[9 * SR:15 * SR], tone(i + 1, 4), silence[19 * SR:]]))
+    speech = lambda i: wav(np.concatenate([silence[:5 * SR], tone(i, 4), silence[9 * SR:15 * SR], tone(i + 1, 4), silence[19 * SR:]]))
     # A: pieces 0-1, 4 sentences (16 s: its first, alone, is S? and no speech); 6 quiet minutes close it; B: pieces 8-9
     pieces = {0: speech(0), 1: speech(2), 8: speech(10), 9: speech(12)}
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 16 * PIECE_S)
@@ -191,7 +193,7 @@ def test_pick_reaches_next_conversation(tmp_path, monkeypatch):
             assert "1" in texts() and db.kv(f"open_conversation:{DEVICE}"), "A is open"
             await routes_voices.self_answer({"answer": 0})
             for i in range(1, 16):
-                save(t0 + dt.timedelta(seconds=PIECE_S * i), pieces.get(i) or flac(silence))
+                save(t0 + dt.timedelta(seconds=PIECE_S * i), pieces.get(i) or wav(silence))
             db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=16 * PIECE_S)))  # the recorder stopped: B closes
             for _ in range(120):
                 if len(db.conversations()) == 2:

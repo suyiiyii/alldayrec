@@ -56,6 +56,7 @@ AllDayRec 是一个 Python 服务器加几个客户端。音频从录音设备�
 | `volc` | 火山引擎豆包 Seed-ASR 2.0 | 本地声纹 |
 | `stepfun-sse` | 阶跃星辰流式语音识别 | 本地声纹 |
 | `stepfun`、`stepfun-file` | 阶跃星辰文件模式 | 引擎给出，再用本地声纹修正 |
+| `assemblyai` | AssemblyAI Universal-2 批量转写 | 引擎给出，再用本地声纹修正 |
 | `local` | 服务器进程里的 sherpa-onnx X-ASR 中英模型，只出文字 | 本地声纹 |
 
 本地引擎和云端引擎的准确率对比见[语音识别评测](./asr-benchmark.md)。

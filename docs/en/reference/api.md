@@ -88,7 +88,7 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `POST` | One self-contained audio file (the apps' Opus or AAC pieces), `start` its device time in unix ms, `n` the 16 kHz samples the client wrote into it (the iPhone's AAC: the decoder adds some at both ends). | `device` (query, string)<br>`start` (query, integer)<br>`n?` (query, integer)<br>`hold?` (query, integer)<br>`capture_gain_db?` (query, number) |
+| `POST` | One self-contained audio file (the apps' Opus or AAC pieces), `start` its device time in unix ms, `n` the 16 kHz samples the client wrote into it (the iPhone's AAC: the decoder adds some at both ends). | `device` (query, string)<br>`start` (query, integer)<br>`n?` (query, integer)<br>`hold?` (query, integer)<br>`capture_gain_db?` (query, number)<br>`glance?` (query, boolean) |
 
 ### `/api/chunks/end`
 
@@ -143,7 +143,14 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | A day's (YYYY-MM-DD) performance rows in this tenant's store, oldest first (perf.day): {stalls, samples, requests, pieces}; the event loop's stalls and the process's minutes are in the first tenant's only. | `day` (query, string) |
+| `GET` | A day's (YYYY-MM-DD) performance rows in this tenant's store, oldest first (perf.day): {stalls, samples, requests, pieces, client}; the event loop's stalls and the process's minutes are in the first tenant's only. | `day` (query, string) |
+
+### `/api/perf/client`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Ingest a sanitized batch of frontend and WebView profiling events when this tenant has client_perf enabled. | — |
+| `GET` | A day's (YYYY-MM-DD) sanitized client profiling summary and events in this tenant's store. | `day` (query, string)<br>`kind?` (query, string)<br>`limit?` (query, integer) |
 
 ### `/api/upgrades`
 
@@ -155,7 +162,7 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | What the apps ask on start and while recording: piece lengths per app state (the server changes them without a new build; short pieces in front make drafts quick, long ones in the background save requests). | — |
+| `GET` | What the apps ask on start and while recording: piece lengths per app state (the server changes them without a new build; short pieces in front make drafts quick, long ones in the background save requests) and whether opt-in client profiling (client_perf) is enabled for this tenant. | — |
 
 ### `/api/app-setup`
 
@@ -228,7 +235,13 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | db.search; `before` is the start of the last one already shown. sound (music, vehicle, quiet): only those with that sound tag (sound_events.search; the tenant's sound off: ignored). | `q?` (query, string)<br>`tag?` (query, string)<br>`who?` (query, string)<br>`after?` (query, string)<br>`before?` (query, string)<br>`limit?` (query, integer)<br>`sound?` (query, string) |
+| `GET` | db.search; `before` is the start of the last one already shown. | `q?` (query, string)<br>`tag?` (query, string)<br>`who?` (query, string)<br>`after?` (query, string)<br>`before?` (query, string)<br>`limit?` (query, integer)<br>`sound?` (query, string)<br>`sort?` (query, string)<br>`exact?` (query, integer) |
+
+### `/api/transcript/window`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | Context window around a hit sentence or timestamp on a single device (db.context_window). | `conv_id?` (query, string)<br>`at?` (query, string)<br>`device?` (query, string)<br>`rowid?` (query, integer)<br>`sentence_id?` (query, string)<br>`before_n?` (query, integer)<br>`after_n?` (query, integer)<br>`around_s?` (query, number) |
 
 ### `/api/sounds/day`
 
@@ -325,6 +338,13 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 |---|---|---|
 | `POST` | Many todos at once: {ids, mark}, mark done or wrong, or null to drop their marks (the bulk undo). | body: JSON object |
 
+### `/api/todos/{todo_id}/restore`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `PUT` | Restore a todo folded by todo_gate back into the main lists (tenant "todo_gate": "on"). | `todo_id` (path, string) |
+| `DELETE` | Undo a restore on a todo folded by todo_gate, returning it to the folded list (tenant "todo_gate": "on"). | `todo_id` (path, string) |
+
 ### `/api/recap/{date}`
 
 | Method | Description | Parameters |
@@ -343,6 +363,24 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 |---|---|---|
 | `GET` | The 热词和术语 the owner keeps (terms, the latest set first) and the names of the people bank that go with them (names, the most recently in a conversation first): the hotwords the ASR engines and the prompts get (db.hotwords). | — |
 | `POST` | A term added (term), changed (old to term) or dropped (old alone). | body: JSON object |
+
+### `/api/terms/local`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Disable (ignored: true) or restore (ignored: false) local search variants for one word. | body: JSON object |
+
+### `/api/episode/{ep_id}`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | One L2 episode with its unified summary, deduplicated todos, cut markers, member list and stitched transcript. | `ep_id` (path, string) |
+
+### `/api/episode/{ep_id}/unmerge`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Idempotent, lossless rollback of an L2 episode back to its original independent L1 conversations. | `ep_id` (path, string) |
 
 ### `/api/conversation/{conv_id}`
 
@@ -405,6 +443,12 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 |---|---|---|
 | `POST` | Takes back a rename, merge or 拆开 by the undo id its answer gave: the rows, the participants, the voices, pins and name hints as they were, the summaries redone, what the renamed sentences taught the people bank (the ledger, bank.py) both ways, the centroid a 「这是我」 added to 我's voiceprint dropped. 409 when the id is unknown (taken back already, too old, the server restarted) or a conversation changed since. | body: JSON object |
 
+### `/api/speakers/evidence`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Accept only the two voices actually reviewed, while the same evidence is still available. | body: JSON object |
+
 ### `/api/speakers`
 
 | Method | Description | Parameters |
@@ -454,11 +498,17 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 | `GET` | (no docstring) | — |
 | `POST` | Another way a person is called (A哥 for A): hints with it suggest the name. | body: JSON object |
 
+### `/api/person/{name}/speech`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | Last non-media turn per conversation, up to five through the given date (YYYY-MM-DD). | `name` (path, string)<br>`through?` (query, string) |
+
 ### `/api/person/{name}`
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | Everything about one named speaker: their conversations newest first with what they said there, the todos they own, and what I promised them. | `name` (path, string) |
+| `GET` | Everything about one named speaker: their conversations newest first with what they said there, the open todos they own (merged as one, as /api/todos/due), and what I promised them. | `name` (path, string) |
 
 ### `/api/person/{name}/profile`
 
@@ -509,6 +559,12 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 | Method | Description | Parameters |
 |---|---|---|
 | `GET` | WAV of [start, end] (+0.2 s each side) cut from the uploaded pieces of `device` (any when not given) covering it; X-Gain-Db (with a device): the gain its first sample of audio has over the stored audio (audio.play_db); a later since_ms of the device's offset inside the WAV changes it from there on, which this one number does not say. | `start` (query, string)<br>`end` (query, string)<br>`device?` (query, string) |
+
+### `/api/conversation/{conv_id}/audio`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | 导出音频: a conversation's [start, end] of its device's audio as the conversation player plays it (its gain; a conversation without a device: its first row's device, as the page's player), silence where none was kept, as a file: m4a (AAC mono 24 kbps, sent once encoded) or wav (16 kHz mono 16 bit, sent as it is cut). | `conv_id` (path, string)<br>`fmt?` (query, string) |
 
 ### `/api/listen`
 

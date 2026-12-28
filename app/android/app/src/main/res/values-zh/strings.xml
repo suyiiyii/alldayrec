@@ -53,10 +53,26 @@
     <string name="on_battery">用电池</string>
     <string name="charging">充电中</string>
     <string name="charged">已充满</string>
+    <string name="charge_anomaly">已插电 · 充电异常</string>
     <string name="card_full">存储卡已满</string>
-    <string name="card_usb">存储卡在 U 盘模式</string>
+    <string name="card_busy">存储卡暂不可用，请在电脑上推出后拔掉 USB</string>
     <string name="card_none">没插存储卡</string>
     <string name="card_error">存储卡出错</string>
     <string name="card_blank">存储卡未格式化</string>
     <string name="card_foreign">存储卡无法识别，请接到电脑上处理</string>
+    <!-- the conversation and the buttons on the notification and the lock screen (SU-776): neutral words, others may see the screen -->
+    <string name="talk_going">对话中</string>
+    <string name="talk_people">%1$d 人</string>
+    <string name="talk_said">已说 %1$d 分钟</string>
+    <string name="talk_done">已生成纪要</string>
+    <string name="talk_todos">%1$d 条待办</string>
+    <string name="talk_summarizing">对话已结束 · 纪要生成中</string>
+    <string name="notice_paused_title">已暂停录音 · 还剩 %1$d 分钟</string>
+    <string name="notice_battery_low">录音设备电量低 %1$s%%</string>
+    <string name="notice_marked">已标记 %1$s</string>
+    <string name="action_pause">暂停 5 分钟</string>
+    <string name="action_resume">继续录音</string>
+    <string name="action_mark">标记这一刻</string>
+    <string name="chip_recording">录音中</string>
+    <string name="chip_paused">已暂停</string>
 </resources>

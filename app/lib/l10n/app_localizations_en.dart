@@ -298,20 +298,6 @@ class AppLocalizationsEn extends AppLocalizations {
       'While connected, the audio the recorder recorded offline is fetched in the background without holding up live upload';
 
   @override
-  String get usbDiskMode => 'USB disk mode';
-
-  @override
-  String get cardAsUsbDisk => 'Card as a USB disk';
-
-  @override
-  String get usbDiskHelp =>
-      'Works with the recorder plugged into a computer: an OMI disk appears after about 20 s; offline recording pauses meanwhile';
-
-  @override
-  String get ejectFirst =>
-      'Eject the OMI disk on the computer before switching back';
-
-  @override
   String get deviceManagement => 'Device';
 
   @override
@@ -400,6 +386,29 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get startUpdate => 'Start update';
+
+  @override
+  String get forceLowBatteryAction => 'Force update';
+
+  @override
+  String get forceLowBatteryTitle => 'Update despite low battery?';
+
+  @override
+  String forceLowBatteryBody(Object min, Object minVolts) {
+    return 'The reported battery level or voltage is below the recommended floor ($min% / $minVolts V). If power runs out mid-update, the transfer will be interrupted. Only continue if the battery reading is wrong or you know the recorder has enough power.';
+  }
+
+  @override
+  String get forceLowBatteryConfirm => 'Update anyway';
+
+  @override
+  String get dfuUsbIdleWarn =>
+      'Plugged in · charging issue: power is connected, but the battery is critically low or undetected; do not touch the charging cable during the update';
+
+  @override
+  String dfuUsbIdleWarnNow(Object reading) {
+    return 'Plugged in · charging issue (now $reading): power is connected, but the battery is critically low or undetected; do not touch the charging cable during the update';
+  }
 
   @override
   String seconds(Object seconds) {
@@ -726,6 +735,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get recordingSection => 'Recording';
 
   @override
+  String get lockScreenTalk => 'Show conversations on the lock screen';
+
+  @override
+  String get lockScreenTalkHelp =>
+      'On: the lock screen, the Dynamic Island and the notification also show a conversation going on (people, minutes, topic) and its notes and to-dos; the topic needs the server\'s live summary while the phone is locked. Off: they show only the recording\'s state';
+
+  @override
   String get keepRecordings => 'Keep recordings on the phone';
 
   @override
@@ -773,6 +789,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get charged => 'Charged';
 
   @override
+  String get chargeAnomaly => 'Plugged in · charging issue';
+
+  @override
   String caseBattery(Object percent) {
     return 'case $percent%';
   }
@@ -784,10 +803,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get cardFullSub => 'Offline recording stopped';
 
   @override
-  String get cardUsbTile => 'USB disk';
+  String get cardBusyTile => 'Unavailable';
 
   @override
-  String get cardUsbSub => 'Offline recording paused';
+  String get cardBusySub =>
+      'Card temporarily unavailable; eject it on the computer and unplug USB to recover; live upload carries on';
 
   @override
   String get cardNoneTile => 'No card';
@@ -828,11 +848,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String formatCardBody(String size, String fs) {
-    String _temp0 = intl.Intl.selectLogic(fs, {
-      'FAT32': '\n\nComputers read FAT32, but through the recorder\'s USB disk mode a 32 GB FAT32 card may not mount on a Mac.',
-      'other': '',
-    });
-    return 'Everything on the card will be erased and can\'t be recovered.\n\nCapacity $size, formatted as $fs; takes tens of seconds. Meanwhile recording goes to live upload only, so keep the phone near the recorder.$_temp0';
+    return 'Everything on the card will be erased and can\'t be recovered.\n\nCapacity $size, formatted as $fs; takes tens of seconds. Meanwhile recording goes to live upload only, so keep the phone near the recorder.';
   }
 
   @override
@@ -1188,18 +1204,20 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get wifiStepAsked => 'Getting the Wi‑Fi fast transfer ready…';
+  String get wifiStepAsked =>
+      'Getting the Wi‑Fi fast transfer ready; stay in the app until it joins the bean\'s Wi‑Fi…';
 
   @override
-  String get wifiStepHotspot => 'Asking the bean to open its hotspot…';
+  String get wifiStepHotspot =>
+      'Asking the bean to open its hotspot; stay in the app until it joins…';
 
   @override
   String get wifiStepJoin =>
-      'Joining the bean\'s Wi‑Fi (tap Join in the system\'s question)…';
+      'Joining the bean\'s Wi‑Fi (tap Join in the system\'s question; stay in the app)…';
 
   @override
   String wifiStepJoinAgain(Object n) {
-    return 'Joining the bean\'s Wi‑Fi… (try $n)';
+    return 'Joining the bean\'s Wi‑Fi; stay in the app… (try $n)';
   }
 
   @override
@@ -1271,33 +1289,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String lastSynced(Object time, Object kb) {
     return 'Fetched $kb KB of the recorder\'s audio at $time';
   }
-
-  @override
-  String get usbSwitchingOn => 'Switching to USB disk mode';
-
-  @override
-  String get usbSwitchingOff => 'Switching back to recording';
-
-  @override
-  String get usbNoComputer =>
-      'The recorder is not plugged into a computer\'s USB';
-
-  @override
-  String usbFailed(Object err) {
-    return 'Switch failed ($err)';
-  }
-
-  @override
-  String get usbNotYetOn =>
-      'Not in USB disk mode yet (the recorder did not answer in time, a slow card takes longer; the switch follows the recorder)';
-
-  @override
-  String get usbStillOn =>
-      'Still in USB disk mode (the recorder did not answer in time, a slow card takes longer; the switch follows the recorder)';
-
-  @override
-  String get usbOn =>
-      'USB disk mode: an OMI disk shows up on the computer (about 20 s); eject it there before switching back';
 
   @override
   String get noteRejected => 'The server could not decode a piece: dropped';
@@ -1432,6 +1423,21 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String errLowBattery(Object battery, Object min) {
+    return 'Recorder battery is too low (now $battery%). Charge to at least $min% (3.65 V) or connect power before updating';
+  }
+
+  @override
+  String errLowBatteryMv(Object volts, Object minVolts) {
+    return 'Recorder battery voltage is too low (now $volts V). Charge to at least $minVolts V or connect power before updating';
+  }
+
+  @override
+  String errLowBatteryUnknown(Object min) {
+    return 'Recorder battery is too low. Charge to at least $min% (3.65 V) or connect power before updating';
+  }
+
+  @override
   String get errSha256 => 'The firmware download is incomplete, try again';
 
   @override
@@ -1517,4 +1523,210 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get debugTurnOn => 'Turn on';
+
+  @override
+  String audioGenerating(Object seconds) {
+    return 'Generating the audio on the server… ($seconds s elapsed)';
+  }
+
+  @override
+  String audioDownloadingTotal(Object mb, Object total, Object pct) {
+    return 'Downloading $mb / $total MB ($pct%)';
+  }
+
+  @override
+  String audioDownloadingOnly(Object mb) {
+    return 'Downloading $mb MB';
+  }
+
+  @override
+  String get audioTooLong =>
+      'This conversation is too long: audio can be exported for up to 3 hours';
+
+  @override
+  String get audioFailed => 'Couldn\'t export the audio, try again later';
+
+  @override
+  String get findRecorders => 'Find nearby recorders';
+
+  @override
+  String get findRecordersSub =>
+      'List nearby devices, ring to locate, and set aliases';
+
+  @override
+  String get findRecordersHelp =>
+      'Lists nearby AllDayRec recorders. Tap Ring to beep and flash red/green, or set an alias to tell devices apart.';
+
+  @override
+  String get findRing => 'Ring';
+
+  @override
+  String get findStop => 'Stop';
+
+  @override
+  String findRinging(int seconds) {
+    return 'Ringing ${seconds}s';
+  }
+
+  @override
+  String get findConnecting => 'Triggering…';
+
+  @override
+  String get findCurrentBound => 'Bound';
+
+  @override
+  String get findConnectedHere => 'Connected';
+
+  @override
+  String get findRecorderAction => 'Find recorder';
+
+  @override
+  String get findRecorderSub =>
+      'Beep and flash red/green; press the button on the device to silence';
+
+  @override
+  String get aliasEdit => 'Set alias';
+
+  @override
+  String get aliasHint => 'e.g. #04 Black (leave empty to clear)';
+
+  @override
+  String get aliasClear => 'Clear';
+
+  @override
+  String get aliasSaved => 'Alias saved';
+
+  @override
+  String get errFindUnsupported =>
+      'This recorder\'s firmware does not support Find yet; update firmware first';
+
+  @override
+  String get errFindNotFound =>
+      'Recorder not found nearby; move closer and try again';
+
+  @override
+  String get errFindConnectFailed =>
+      'Could not connect to the recorder; it may be busy or out of range';
+
+  @override
+  String get errFindTimeout =>
+      'Timed out connecting; move closer and try again';
+
+  @override
+  String get errFindWriteFailed => 'Failed to send command; try again';
+
+  @override
+  String get errFindBluetoothOff => 'Turn Bluetooth on first';
+
+  @override
+  String get beanBleSlowTitle => 'Bluetooth limited (~0.67×)';
+
+  @override
+  String get beanBleSlowBody =>
+      'Common when Apple Watch or wireless CarPlay is also connected. Try toggling Apple Watch Airplane Mode for 10 s, or use wired CarPlay.';
+
+  @override
+  String get beanBleSlowRecordingTip =>
+      'Use Wi‑Fi fast transfer after stopping to catch up.';
+
+  @override
+  String get beanBleSlowWifiCta => 'Wi‑Fi fast transfer';
+
+  @override
+  String get beanBleSlowDismiss => 'Got it';
+
+  @override
+  String get telemetryConsentTitle =>
+      'Share anonymous crash & diagnostic reports';
+
+  @override
+  String get telemetryConsentBody =>
+      'Sends only stripped crash stacks and basic health diagnostics—never audio, transcripts, names, or server URLs. You can turn this off or preview the payload anytime in Settings.';
+
+  @override
+  String get telemetrySection => 'Crash & diagnostic reports';
+
+  @override
+  String get telemetryToggleTitle => 'Anonymous crash & diagnostic reports';
+
+  @override
+  String get telemetryToggleSub =>
+      'Sends stripped crash stacks and a daily anonymous health summary; never audio, transcripts, or server URLs. Turning off stops all sending immediately.';
+
+  @override
+  String get telemetryPreviewTitle => 'Preview report payload';
+
+  @override
+  String get telemetryPreviewSub =>
+      'Inspect the exact JSON fields sent for heartbeats and crashes';
+
+  @override
+  String get telemetryPreviewStatus => 'Status';
+
+  @override
+  String get telemetryStatusOn => 'Enabled';
+
+  @override
+  String get telemetryStatusOff => 'Disabled';
+
+  @override
+  String get telemetryChannelLabel => 'Channel';
+
+  @override
+  String get telemetryEndpointLabel => 'Relay host';
+
+  @override
+  String get telemetryLastSentLabel => 'Last diagnostic heartbeat';
+
+  @override
+  String get telemetryNotSentYet => 'Not sent yet';
+
+  @override
+  String get telemetryTestFlightNote =>
+      'TestFlight builds omit daily_ephemeral_id (set to null).';
+
+  @override
+  String get telemetryHeartbeatHeading =>
+      'Daily anonymous heartbeat (Schema v1)';
+
+  @override
+  String get telemetryCrashHeading =>
+      'Sanitized crash sample (whitelist output)';
+
+  @override
+  String get telemetryCopy => 'Copy';
+
+  @override
+  String get telemetryCopied => 'Payload copied';
+
+  @override
+  String get telemetryPreviewLoadFailed =>
+      'Couldn\'t load the preview, tap to retry';
+
+  @override
+  String get telemetryRetry => 'Retry';
+
+  @override
+  String get beanBleSlowReconnectCta => 'Try reconnecting';
+
+  @override
+  String beanBleSlowReconnectCooldown(int seconds) {
+    return 'Reconnect (${seconds}s)';
+  }
+
+  @override
+  String get beanBleSlowReconnectAsked =>
+      'Bluetooth disconnected; reconnecting in ~15–25 s';
+
+  @override
+  String get beanBleSlowReconnectCooldownTip =>
+      'Reconnected recently; wait about a minute before trying again';
+
+  @override
+  String get beanBleSlowReconnectBusy =>
+      'Cannot reconnect during Wi‑Fi transfer or firmware update';
+
+  @override
+  String get beanBleSlowReconnectNotConnected =>
+      'Bean is not connected right now';
 }

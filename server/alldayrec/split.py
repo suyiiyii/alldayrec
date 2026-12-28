@@ -203,17 +203,19 @@ def relink(value, cid: str, where, owner: dict):
     return out
 
 
-def apply(c: dict, cuts: list[str], revision) -> list[dict] | None:
+def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[dict] | None:
     """Split c at cuts (the ISO starts of its later parts) in one transaction; mark it checked when there are none.
-    The parts, or None when nothing was split (none, or c changed since revision)."""
+    The parts, or None when nothing was split (none, or c changed since revision). force=True skips the split_checked
+    short-circuit (for post-summary curator splits) while still enforcing conversation identity and revision guards."""
     cid, device = c["id"], c["device"]
     with db.tx() as t:
         if (db.resolve_conversation(cid) != cid or db.kv(f"conversation_revision:{cid}") != revision
-                or db.kv(f"split_checked:{cid}") == (revision or 0)):
+                or (not force and db.kv(f"split_checked:{cid}") == (revision or 0))):
             return None
         if not cuts:
             db.put_kv(f"split_checked:{cid}", revision or 0, t)
             return None
+        db.invalidate_episodes_for_convs([cid], t)
         c = db.conversation(cid)
         rows = db.sentences(c["start"], c["end"], True, device)
         edges = [c["start"], *cuts]
@@ -313,6 +315,8 @@ async def check(c: dict, revision, dry: bool = False) -> list[dict]:
     for p in parts or []:
         enqueue_summary(p)
         await ws.broadcast({"type": "conversation", **p})
+    from alldayrec import episodes
+    await episodes.broadcast_invalidated()
     return cuts if parts else []
 
 
@@ -328,6 +332,7 @@ def unsplit(parts: list[dict], walls: list[str], undone: list[str], revisions: l
         if any(db.resolve_conversation(p["id"]) != p["id"] or db.kv(f"conversation_revision:{p['id']}") != r
                for p, r in zip(parts, revisions)):
             return [], []
+        db.invalidate_episodes_for_convs([p["id"] for p in parts], t)
         for p, at in zip(parts[1:], walls):
             if at not in undone:
                 kept.append(p)
@@ -353,7 +358,12 @@ def unsplit(parts: list[dict], walls: list[str], undone: list[str], revisions: l
             s = db.summary(c["id"]) or {"conversation": c["id"]}
             db.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None}, t)
             db.bump_kv(f"conversation_revision:{c['id']}", t)
+            db.put_kv(f"curated_depth:{c['id']}", None, t)
+            db.put_kv(f"curated_checked:{c['id']}", None, t)
             db.stale_recaps({c["start"][:10], c["end"][:10]}, t)
+        for old in gone:
+            db.put_kv(f"curated_depth:{old}", None, t)
+            db.put_kv(f"curated_checked:{old}", None, t)
     for key, bs in list(T().undo.items()):  # an undo on either side would restore voices from before the merge
         if any(b.get("conv") in gone or b.get("conv") in grown for b in bs):
             del T().undo[key]
@@ -410,6 +420,8 @@ async def recheck(since: str, apply: bool = False) -> dict:
         merged, gone = unsplit(parts, ch["walls"], undone, revisions)
         if not merged:
             out[-1]["undone"] = []  # changed during the call
+        from alldayrec import episodes
+        await episodes.broadcast_invalidated()
         for c in merged:
             enqueue_summary(c)
             await ws.broadcast({"type": "conversation", **c})
