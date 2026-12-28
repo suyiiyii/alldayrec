@@ -242,7 +242,7 @@ static char lr_name[CONFIG_BT_DEVICE_NAME_MAX + 1];
 
 // The recorder's state for a phone that is only scanning (the app's device list): company 0xFFFF (for tests), then
 // bit 0 bound to a phone, bit 1 a phone connected, bit 2 recording paused, bits 3-4 lr_charge() (0 on battery,
-// 1 charging, 2 full); the battery, mV / 20 (BAS's ~1 minute average; 0: not read yet); the card, the store's error
+// 1 charging, 2 full, 3 usb_idle); the battery, mV / 20 (BAS's ~1 minute average; 0: not read yet); the card, the store's error
 // negated (lr_store_err: 0 recording to it, 19 none, 28 full, 16 busy/legacy, others failed). A phone that cannot
 // connect still sees it alive, and how; one that reads only the first byte (apps before it) is not affected
 #define LR_BOUND BIT(0)
@@ -611,14 +611,13 @@ K_WORK_DELAYABLE_DEFINE(battery_work, broadcast_battery_level);
 
 void broadcast_battery_level(struct k_work *work_item)
 {
-    static uint32_t avg4;  // 4 x the readings' running average (~1 minute): on a flat stretch 20 mV is ~10 points
     uint16_t battery_millivolt;
     uint8_t battery_percentage;
     int err = battery_get_millivolt(&battery_millivolt);
     if (!err) {
-        avg4 = avg4 ? avg4 - avg4 / 4 + battery_millivolt : 4 * battery_millivolt;
-        err = battery_get_percentage(&battery_percentage, avg4 / 4);
-        lr_mv20 = MIN(avg4 / 4 / 20, 255);
+        uint16_t avg_mv = lr_power_note_mv(battery_millivolt);
+        err = battery_get_percentage(&battery_percentage, avg_mv);
+        lr_mv20 = MIN(avg_mv / 20, 255);
     }
     if (status_now()) {  // the advertiser's copy too; not advertising (-EAGAIN): the next start takes it
         bt_le_adv_update_data(bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));

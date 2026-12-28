@@ -46,6 +46,8 @@
  *               gain_flags:u8 (bit 0: that gain is not the one NVS keeps, the next boot would not take it: its save
  *               still to come, when the system workqueue gets to it, or failed (event GAIN x 1), or NVS's record was bad at boot
  *               (GAIN x 2, the default in force); a GAIN of the same value saves it again)
+ *               avg_mv:u16 (bytes 55-56 LE, filtered battery voltage in mV; 0 before first sample; older firmware: 55 B)
+ *               raw_mv:u16 (bytes 57-58 LE, latest unfiltered SAADC reading in mV; 0 before first sample)
  *   ...02 CTRL  write commands, notify replies:
  *               0x01 LIST                -> 0x81 file:u32 size:u32 per file (the open one too, with what the stream
  *                                           has finished), then 0x80 err:i8 open:u32 (the file the stream goes on in)

@@ -25,12 +25,100 @@ int main(void)
     assert(off_at(fall, 6, false, -5, 3300) == 0);  // the ADC failed
     assert(off_at(misread, 6, false, 0, 3300) == 0);  // no board runs at that: a misread
     assert(off_at(fall, 6, false, 0, 0) == 0);      // CONFIG_LR_LOW_BATTERY_MV 0: never
-    // what the status read says the board runs on (lr_charge_state)
-    assert(lr_charge_state(false, 0) == LR_ON_BATTERY);  // unplugged: ~CHG is open, as when done
-    assert(lr_charge_state(false, -ENOTSUP) == LR_ON_BATTERY);
-    assert(lr_charge_state(true, 1) == LR_CHARGING);
-    assert(lr_charge_state(true, 0) == LR_CHARGED);  // the X1's charger done
-    assert(lr_charge_state(true, -ENOTSUP) == LR_CHARGING);  // the ProMicro: USB is all it knows
+    // what the status read says the board runs on (lr_charge_state): 4-state + cold-start batt_sampled guard
+    assert(lr_charge_state(false, 0, true, 0) == LR_ON_BATTERY);      // unplugged: ~CHG is open, as when done
+    assert(lr_charge_state(false, -ENOTSUP, false, 0) == LR_ON_BATTERY);
+    assert(lr_charge_state(true, 1, false, 0) == LR_CHARGING);        // actively charging before first ADC
+    assert(lr_charge_state(true, 1, true, 1400) == LR_CHARGING);      // precharge / CC charging
+    assert(lr_charge_state(true, -ENOTSUP, true, 3500) == LR_CHARGING);  // ProMicro: USB is all it knows
+    assert(lr_charge_state(true, 0, false, 0) == LR_CHARGING);        // cold-start guard: never LR_USB_IDLE before batt_sampled
+    assert(lr_charge_state(true, 0, true, 0) == LR_USB_IDLE);         // sampled 0 mV + VBUS + /CHG high-Z -> usb_idle
+    assert(lr_charge_state(true, 0, true, 1400) == LR_USB_IDLE);      // precharge timeout / overtemp -> usb_idle
+    assert(lr_charge_state(true, 0, true, 3999) == LR_USB_IDLE);      // just below 4.0 V threshold -> usb_idle
+    assert(lr_charge_state(true, 0, true, 4000) == LR_CHARGED);       // >= 4.0 V full / recharge hysteresis -> charged
+    assert(lr_charge_state(true, 0, true, 4180) == LR_CHARGED);       // normal full charge
+
+    // 2-consecutive-sample debounce state machine (lr_charge_debounce_step)
+    {
+        struct lr_charge_debounce d = {0};
+        // Boot on battery -> immediate LR_ON_BATTERY
+        assert(lr_charge_debounce_step(&d, LR_ON_BATTERY) == LR_ON_BATTERY);
+        // Single-sample USB glitch ignored
+        assert(lr_charge_debounce_step(&d, LR_CHARGING) == LR_ON_BATTERY);
+        assert(lr_charge_debounce_step(&d, LR_ON_BATTERY) == LR_ON_BATTERY);
+        // Two consecutive LR_CHARGING -> transitions
+        assert(lr_charge_debounce_step(&d, LR_CHARGING) == LR_ON_BATTERY);
+        assert(lr_charge_debounce_step(&d, LR_CHARGING) == LR_CHARGING);
+        // Single-sample /CHG high-Z glitch while charging does not flip to LR_USB_IDLE
+        assert(lr_charge_debounce_step(&d, LR_USB_IDLE) == LR_CHARGING);
+        assert(lr_charge_debounce_step(&d, LR_CHARGING) == LR_CHARGING);
+        // Oscillating Battery Detect pulses never flip state
+        assert(lr_charge_debounce_step(&d, LR_USB_IDLE) == LR_CHARGING);
+        assert(lr_charge_debounce_step(&d, LR_CHARGED) == LR_CHARGING);
+        assert(lr_charge_debounce_step(&d, LR_USB_IDLE) == LR_CHARGING);
+        // Two consecutive LR_USB_IDLE -> transitions
+        assert(lr_charge_debounce_step(&d, LR_USB_IDLE) == LR_USB_IDLE);
+        // Two consecutive LR_CHARGED -> transitions
+        assert(lr_charge_debounce_step(&d, LR_CHARGED) == LR_USB_IDLE);
+        assert(lr_charge_debounce_step(&d, LR_CHARGED) == LR_CHARGED);
+        // Unplug requires two consecutive LR_ON_BATTERY
+        assert(lr_charge_debounce_step(&d, LR_ON_BATTERY) == LR_CHARGED);
+        assert(lr_charge_debounce_step(&d, LR_ON_BATTERY) == LR_ON_BATTERY);
+
+        // Cold boot directly on USB with /CHG high-Z + low mV seeds conservatively as LR_CHARGING,
+        // then promotes to LR_USB_IDLE on the 2nd consecutive poll
+        struct lr_charge_debounce d2 = {0};
+        assert(lr_charge_debounce_step(&d2, LR_USB_IDLE) == LR_CHARGING);
+        assert(lr_charge_debounce_step(&d2, LR_USB_IDLE) == LR_USB_IDLE);
+    }
+
+    // Charge poll cadence: 250 ms on USB or while settling unplug, 1000 ms steady on battery
+    assert(lr_charge_poll_ms(true, LR_CHARGING) == LR_CHARGE_POLL_USB_MS);
+    assert(lr_charge_poll_ms(true, LR_USB_IDLE) == LR_CHARGE_POLL_USB_MS);
+    assert(lr_charge_poll_ms(false, LR_CHARGING) == LR_CHARGE_POLL_USB_MS);
+    assert(lr_charge_poll_ms(false, LR_ON_BATTERY) == LR_CHARGE_POLL_BATT_MS);
+
+    // Transition POWER log cooldown: first transition logs immediately, then suppressed for 30 s
+    assert(lr_charge_log_allow(0, -1));
+    assert(lr_charge_log_allow(1000, -1));
+    assert(!lr_charge_log_allow(1000, 1000));
+    assert(!lr_charge_log_allow(1000 + LR_CHARGE_LOG_COOLDOWN_MS - 1, 1000));
+    assert(lr_charge_log_allow(1000 + LR_CHARGE_LOG_COOLDOWN_MS, 1000));
+
+    // 4-sample battery mV running average: first sample seeds, 0 -> >0 recovery seeds immediately
+    {
+        uint32_t avg4 = 0;
+        assert(lr_batt_avg_step(&avg4, false, 0) == 0);
+        assert(lr_batt_avg_step(&avg4, true, 0) == 0);
+        assert(lr_batt_avg_step(&avg4, true, 1400) == 1400);
+        assert(lr_batt_avg_step(&avg4, true, 1800) == 1500);
+        uint32_t avg4_b = 0;
+        assert(lr_batt_avg_step(&avg4_b, false, 3800) == 3800);
+        assert(lr_batt_avg_step(&avg4_b, true, 3760) == 3790);
+    }
+
+    // POWER trace b encoding: preserves battery CHRG bit 8+0 and adds USB flag (bit 9) + state (bits 10-11)
+    assert(lr_power_trace_b(false, -ENODATA, LR_ON_BATTERY) == 0u);
+    assert(lr_power_trace_b(false, 1, LR_ON_BATTERY) == 0x100u);
+    assert(lr_power_trace_b(false, 0, LR_ON_BATTERY) == 0x101u);
+    assert(lr_power_trace_b(true, 1, LR_CHARGING) == (0x100u | 0x200u | (LR_CHARGING << 10)));
+    assert(lr_power_trace_b(true, 0, LR_USB_IDLE) == (0x101u | 0x200u | (LR_USB_IDLE << 10)));
+    assert(lr_power_trace_b(true, 0, LR_CHARGED) == (0x101u | 0x200u | (LR_CHARGED << 10)));
+
+    // POFWARN mask guard helper
+    assert(!lr_pof_can_enable(0, false));
+    assert(lr_pof_can_enable(0, true));
+    assert(!lr_pof_can_enable(1, true));
+    assert(!lr_pof_can_enable(2, true));
+
+    // Charge cue LED selection: LR_USB_IDLE uses red double-blink, NEVER steady green
+    assert(lr_charge_led_want(true, LR_CHARGING, false) == CHG_LED_RED_BREATH);
+    assert(lr_charge_led_want(true, LR_CHARGED, false) == CHG_LED_GRN_STEADY);
+    assert(lr_charge_led_want(true, LR_USB_IDLE, false) == CHG_LED_RED_DBL_BLINK);
+    assert(lr_charge_led_want(true, LR_USB_IDLE, true) == CHG_LED_RED_DBL_BLINK);
+    assert(lr_charge_led_want(true, LR_ON_BATTERY, false) == CHG_LED_RED_BREATH);
+    assert(lr_charge_led_want(false, LR_ON_BATTERY, true) == CHG_LED_GRN_BREATH);
+    assert(lr_charge_led_want(false, LR_ON_BATTERY, false) == CHG_LED_OFF);
     // a second of the park (lr_park_wake): what restarts it, as the bits the park's end logs
     assert(lr_park_wake(false, false, true, false, -EAGAIN, 0) == 0);  // low, nothing new: parked on
     assert(lr_park_wake(true, false, false, false, -EAGAIN, 0) == LR_WAKE_SWITCH);  // the switch moved
