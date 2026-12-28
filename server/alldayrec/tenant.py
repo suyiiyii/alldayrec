@@ -71,6 +71,9 @@ DATA_DIR = Path(os.environ.get("DATA_DIR") or (Path.home() / "Library/Applicatio
 FILE = DATA_DIR / "tenants.json"
 LANGS = ("zh", "en")
 TODO_GATES = ("off", "shadow", "on")
+BOOL_FLAGS = ("sound", "seg_emb", "persona_v2", "place", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator", "episodes")
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+LOCK = threading.RLock()
 
 
 @dataclass(eq=False)
@@ -136,6 +139,10 @@ class Tenant:
     client_perf_stats: Counter = field(default_factory=Counter)  # perf.ingest_client: sanitized client profiling counters for metrics()
     tg: "anyio.abc.TaskGroup | None" = None         # its tasks (run_tenant): pipelines, live analyses, loops
     scope: anyio.CancelScope | None = None          # cancelled: the tenant stops, every task of it with it
+    started: anyio.Event | None = None              # set once run_tenant enters its task group
+    stopped: anyio.Event | None = None              # set once run_tenant exits and releases its tasks
+    closed: bool = False                            # set under LOCK when unregistering to reject racing WS accepts
+    _start_error: BaseException | None = None       # captured startup failure from run_tenant without crashing lifespan
 
     def __post_init__(self):
         self.data, self.recordings = Path(self.data), Path(self.recordings)
@@ -232,8 +239,125 @@ def create(path: Path = FILE) -> str:
     return t["token"]
 
 
+def snapshot(ts: list[Tenant]) -> tuple[Tenant, ...]:
+    """Thread-safe immutable snapshot of the registered tenants."""
+    with LOCK:
+        return tuple(ts)
+
+
+def by_id(ts: list[Tenant], tenant_id: str | None) -> Tenant | None:
+    """The tenant with this id, or None."""
+    if not tenant_id:
+        return None
+    return next((t for t in snapshot(ts) if t.id == tenant_id), None)
+
+
 def by_token(ts: list[Tenant], token: str | None) -> Tenant | None:
     """The tenant this token is; the only one when it has none (no auth)."""
-    if len(ts) == 1 and not ts[0].token:
-        return ts[0]
-    return next((t for t in ts if token and hmac.compare_digest(token, t.token)), None)
+    snap = snapshot(ts)
+    if len(snap) == 1 and not snap[0].token:
+        return snap[0]
+    return next((t for t in snap if token and hmac.compare_digest(token, t.token)), None)
+
+
+def from_config(cfg: dict | Tenant, *, default_lang: str | None = None) -> Tenant:
+    """Validate and build a Tenant from a config mapping or return an existing Tenant.
+
+    When a mapping omits ``token`` (or sets it to None), a random high-entropy token is generated so
+    dynamically provisioned tenants never accidentally trigger single-tenant no-auth mode.
+    """
+    if isinstance(cfg, Tenant):
+        return cfg
+    if not isinstance(cfg, dict):
+        raise ValueError("tenant configuration must be a mapping or Tenant")
+    tid = cfg.get("id")
+    if not isinstance(tid, str) or not tid.strip():
+        raise ValueError("tenant id is required and must be a non-empty string")
+    if "token" not in cfg or cfg["token"] is None:
+        tok = secrets.token_urlsafe(24)
+    elif isinstance(cfg["token"], str):
+        tok = cfg["token"]
+    else:
+        raise ValueError("tenant token must be a string")
+    data = cfg.get("data")
+    recordings = cfg.get("recordings")
+    if not isinstance(data, (str, Path)) or not str(data):
+        raise ValueError("tenant data path is required")
+    if not isinstance(recordings, (str, Path)) or not str(recordings):
+        raise ValueError("tenant recordings path is required")
+    raw_lang = cfg.get("lang")
+    if raw_lang is not None and not isinstance(raw_lang, str):
+        raise ValueError("tenant lang must be a string or null")
+    lang = raw_lang or default_lang or os.environ.get("UI_LANG") or "zh"
+    if lang not in LANGS:
+        raise ValueError(f"tenant lang must be one of {', '.join(LANGS)}")
+    flags = {}
+    for key in BOOL_FLAGS:
+        val = cfg.get(key, False)
+        if not isinstance(val, bool):
+            raise ValueError(f"tenant {key} must be a boolean")
+        flags[key] = val
+    todo_gate = cfg.get("todo_gate", "off")
+    if not isinstance(todo_gate, str) or todo_gate not in TODO_GATES:
+        raise ValueError(f"tenant todo_gate must be one of {', '.join(TODO_GATES)}")
+    db_path = cfg.get("db")
+    if db_path is not None and not isinstance(db_path, (str, Path)):
+        raise ValueError("tenant db path must be a path or null")
+    return Tenant(
+        id=tid,
+        token=tok,
+        data=Path(data),
+        recordings=Path(recordings),
+        lang=lang,
+        db=Path(db_path) if db_path is not None else None,
+        todo_gate=todo_gate,
+        **flags,
+    )
+
+
+def validate_addition(existing: list[Tenant], candidate: Tenant) -> None:
+    """Validate that candidate can safely coexist with existing tenants without leaking tokens."""
+    if not candidate.id or not candidate.id.strip():
+        raise ValueError("tenant id must be non-empty")
+    with LOCK:
+        snap = tuple(existing)
+    if not candidate.token:
+        if snap:
+            raise ValueError("empty token is only allowed when it is the sole tenant")
+        host = os.environ.get("HOST", "127.0.0.1")
+        if host not in LOOPBACK_HOSTS:
+            raise ValueError(f"empty token is forbidden on non-loopback HOST={host}")
+    cand_data = candidate.data.resolve()
+    cand_rec = candidate.recordings.resolve()
+    cand_db = candidate.db.resolve()
+    for t in snap:
+        if t.id == candidate.id:
+            raise ValueError(f"tenant id already registered: {candidate.id}")
+        if not t.token:
+            raise ValueError("cannot add another tenant beside an unauthenticated single tenant")
+        if candidate.token and t.token and hmac.compare_digest(candidate.token, t.token):
+            raise ValueError("tenant token collides with an existing tenant")
+        if t.data.resolve() == cand_data:
+            raise ValueError(f"tenant data directory already in use: {candidate.id}")
+        if t.recordings.resolve() == cand_rec:
+            raise ValueError(f"tenant recordings directory already in use: {candidate.id}")
+        if t.db.resolve() == cand_db:
+            raise ValueError(f"tenant db path already in use: {candidate.id}")
+
+
+def register(ts: list[Tenant], tenant_cfg: dict | Tenant) -> Tenant:
+    """Thread-safely validate and append a tenant to ``ts``."""
+    t = from_config(tenant_cfg)
+    with LOCK:
+        validate_addition(ts, t)
+        ts.append(t)
+    return t
+
+
+def unregister(ts: list[Tenant], tenant_id: str) -> Tenant | None:
+    """Thread-safely remove and return the tenant with ``tenant_id`` from ``ts``, or None if absent."""
+    with LOCK:
+        for i, t in enumerate(ts):
+            if t.id == tenant_id:
+                return ts.pop(i)
+    return None

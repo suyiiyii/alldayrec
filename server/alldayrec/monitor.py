@@ -151,7 +151,9 @@ async def balance_loop():
     for every tenant: kept in the first one's store, the others' pages show none."""
     while True:
         try:
-            tenant.call(core.TENANTS[0], db.add_balance, "stepfun", await stepfun_asr.balance())
+            snap = tenant.snapshot(core.TENANTS)
+            if snap:
+                tenant.call(snap[0], db.add_balance, "stepfun", await stepfun_asr.balance())
         except Exception as e:
             log.warning("stepfun balance: %r", e)
         await anyio.sleep(3600)
@@ -263,7 +265,10 @@ def process_metrics(s: dict) -> str:
     xs += [("infer_calls_total", {"op": op, "result": r}, n) for (op, r), n in compute.CALLS.items()]  # INFER_URL's calls
     xs += [("infer_down_seconds", {}, compute.REMOTE.down_seconds() if compute.REMOTE else None)]  # 0: answering
     xs += [("hotwords_rejected_total", {"engine": e}, n) for e, n in asr.REJECTED.items()]  # requests taken without them
-    return "".join(prom_line(f"lr_{n}", {"instance": core.TENANTS[0].id, **labels}, v) + "\n" for n, labels, v in xs if v is not None)
+    snap = tenant.snapshot(core.TENANTS)
+    if not snap:
+        return ""
+    return "".join(prom_line(f"lr_{n}", {"instance": snap[0].id, **labels}, v) + "\n" for n, labels, v in xs if v is not None)
 
 
 def queued() -> int:
@@ -285,15 +290,17 @@ async def metrics_loop():
         if TRIM:
             await anyio.to_thread.run_sync(TRIM, 0)
         try:
-            s = perf.sample(sum(tenant.call(t, queued) for t in core.TENANTS), sum(len(t.clients) for t in core.TENANTS))
+            snap = tenant.snapshot(core.TENANTS)
+            s = perf.sample(sum(tenant.call(t, queued) for t in snap), sum(len(t.clients) for t in snap))
         except Exception as e:
             s = None
             log.warning("perf sample: %r", e)
         if VM_INGEST_URL:
             try:
                 auth = base64.b64encode(f"{os.environ.get('VM_INGEST_USER', '')}:{os.environ.get('VM_INGEST_PASSWORD', '')}".encode()).decode()
-                tenants = await anyio.to_thread.run_sync(lambda: "".join(tenant.call(t, metrics) for t in core.TENANTS), limiter=threads.DB)
-                body = (tenants + (process_metrics(s) if s and core.TENANTS else "")).encode()
+                snap = tenant.snapshot(core.TENANTS)
+                tenants = await anyio.to_thread.run_sync(lambda: "".join(tenant.call(t, metrics) for t in snap), limiter=threads.DB)
+                body = (tenants + (process_metrics(s) if s and snap else "")).encode()
                 await asr._http(VM_INGEST_URL, body, {"Authorization": f"Basic {auth}", "Content-Type": "text/plain"})
             except Exception as e:
                 log.warning("metrics push: %s", asr.failure(e))  # the class and code, never the URL or credentials

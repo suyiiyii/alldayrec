@@ -5,6 +5,7 @@ import time
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from alldayrec import tenant
 from alldayrec.tenant import T
 
 router = APIRouter()
@@ -31,7 +32,14 @@ def note(text: str, kind: str = "info"):
 async def ws_endpoint(ws: WebSocket):
     """Its tenant's pushes (Tenants let it in by its token)."""
     await ws.accept()
-    T().clients.add(ws)
+    t = T()
+    with tenant.LOCK:
+        closed = t.closed
+        if not closed:
+            t.clients.add(ws)
+    if closed:
+        await ws.close(code=4401)
+        return
     try:
         while True:
             try:

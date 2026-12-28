@@ -190,8 +190,9 @@ def now() -> str:
 
 def first(f, *args):
     """f(*args) in the first tenant's store, where the process's own rows go (none: a test without tenants)."""
-    if core.TENANTS:
-        tenant.call(core.TENANTS[0], f, *args)
+    snap = tenant.snapshot(core.TENANTS)
+    if snap:
+        tenant.call(snap[0], f, *args)
 
 
 def add(acc: dict | None, **kv):
@@ -276,7 +277,7 @@ def sample(queued: int, clients: int) -> dict:
                                     (*[s[k] for k in ("at", "s", "cpu_s", "rss_mb", "hwm_mb", "lag_p50_ms", "lag_p99_ms", "lag_max_ms")],
                                      s["threads"] and json.dumps(s["threads"], separators=(",", ":")), queued, clients)))
     today = dt.date.today().isoformat()
-    for t in core.TENANTS:
+    for t in tenant.snapshot(core.TENANTS):
         tenant.call(t, flush)
         if _last["pruned"] != today:
             tenant.call(t, prune)
@@ -301,7 +302,7 @@ class Requests:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or scope["path"] == "/api/health":
+        if scope["type"] != "http" or scope["path"] == "/api/health" or scope.get("auth_public"):
             return await self.app(scope, receive, send)
         t0, out = time.perf_counter(), {"status": 500, "bytes": 0}  # no answer: the error the server sends for it
 
