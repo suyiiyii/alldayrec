@@ -41,6 +41,12 @@ After you upload a batch of files, call `POST /api/chunks/end` once. See [Import
 - The server address in the QR code is the one picked under 「手机用哪个地址」 (Address for the phone) on the **连接手机** page. If it is `127.0.0.1` or another address the phone can't reach, pick one the phone can reach, or type it under 「自己填」 (Enter it yourself), then scan again.
 - With an `http://` address, APKs 1.5.0 and older can't connect: upgrade to 1.5.1 or newer. See [Reach the server from a phone](./remote-access.md).
 
+## The app loses its server after switching Wi-Fi networks or hotspots
+
+1. Check the computer’s current LAN address and port. With WSL 2 in NAT mode and port forwarding set up, use the Windows Wi-Fi adapter’s address. Check that the forwarding and firewall rules still match the current network.
+2. On the same trusted network, open `http://<computer-address>:8770/api/health` in the phone’s browser (adjust the port as needed). This check needs no token. If it times out, check the address, port and whether the network allows devices to reach each other.
+3. Once you see `{"ok":true}`, open **Me → Settings** in the app. Change only **Address** to the new address of the same server (e.g. `http://192.168.1.20:8770`, without `/api/health`), keep the token and tap **Save**. If recording is in progress, the change takes effect the next time you start recording.
+
 ## The app on the iPhone no longer opens
 
 An app you built with Xcode and installed with a free Apple ID stops working after 7 days. Install it again from Xcode. A paid developer account doesn't have this limit.
