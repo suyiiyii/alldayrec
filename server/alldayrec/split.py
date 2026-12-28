@@ -203,13 +203,14 @@ def relink(value, cid: str, where, owner: dict):
     return out
 
 
-def apply(c: dict, cuts: list[str], revision) -> list[dict] | None:
+def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[dict] | None:
     """Split c at cuts (the ISO starts of its later parts) in one transaction; mark it checked when there are none.
-    The parts, or None when nothing was split (none, or c changed since revision)."""
+    The parts, or None when nothing was split (none, or c changed since revision). force=True skips the split_checked
+    short-circuit (for post-summary curator splits) while still enforcing conversation identity and revision guards."""
     cid, device = c["id"], c["device"]
     with db.tx() as t:
         if (db.resolve_conversation(cid) != cid or db.kv(f"conversation_revision:{cid}") != revision
-                or db.kv(f"split_checked:{cid}") == (revision or 0)):
+                or (not force and db.kv(f"split_checked:{cid}") == (revision or 0))):
             return None
         if not cuts:
             db.put_kv(f"split_checked:{cid}", revision or 0, t)
@@ -353,7 +354,12 @@ def unsplit(parts: list[dict], walls: list[str], undone: list[str], revisions: l
             s = db.summary(c["id"]) or {"conversation": c["id"]}
             db.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None}, t)
             db.bump_kv(f"conversation_revision:{c['id']}", t)
+            db.put_kv(f"curated_depth:{c['id']}", None, t)
+            db.put_kv(f"curated_checked:{c['id']}", None, t)
             db.stale_recaps({c["start"][:10], c["end"][:10]}, t)
+        for old in gone:
+            db.put_kv(f"curated_depth:{old}", None, t)
+            db.put_kv(f"curated_checked:{old}", None, t)
     for key, bs in list(T().undo.items()):  # an undo on either side would restore voices from before the merge
         if any(b.get("conv") in gone or b.get("conv") in grown for b in bs):
             del T().undo[key]

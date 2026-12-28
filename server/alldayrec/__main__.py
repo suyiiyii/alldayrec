@@ -1,10 +1,14 @@
-"""python -m alldayrec, the alldayrec command: the server (server.main), or with --infer the inference service
-(infer_server.main, for INFER_URL). --infer is told apart before either is imported: the service never loads the
-server's modules (database, routes, pipelines)."""
+"""python -m alldayrec, the alldayrec command: the server (server.main), --infer for the inference service
+(infer_server.main, for INFER_URL), or `curate` for the on-demand S1 Curator Agent CLI (curator.main). Each mode
+is dispatched before importing the others so lightweight commands never load the server's routes or pipelines."""
 import sys
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "curate":
+        from alldayrec.curator import main as run
+        run(sys.argv[2:])
+        return
     if "--infer" in sys.argv[1:]:
         sys.argv.remove("--infer")
         from alldayrec.infer_server import main as run

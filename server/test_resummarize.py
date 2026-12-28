@@ -137,7 +137,7 @@ def test_failed_retry_waits_for_this_attempt_before_next_post(tmp_path, monkeypa
 
 def test_new_versions_leave_the_old_media_prompt_outdated(monkeypatch):
     """Old media_view summaries at 19 are redone by both new prompts; polling accepts a higher version than asked."""
-    assert (r.PROMPT_VERSION, r.MEDIA_VERSION) == (20, 21)
+    assert (r.PROMPT_VERSION, r.MEDIA_VERSION) == (22, 23)
     old_media = conv("old", 19)
     assert r.due(old_media) is None and r.due(old_media, r.MEDIA_VERSION) is None
     assert r.due(conv("default", r.PROMPT_VERSION)) == "current"
@@ -193,13 +193,20 @@ def test_version_flag_redoes_summaries_below_it(monkeypatch):
 
 
 def test_calls_includes_todo_gate():
-    """resummarize.calls() includes todo_gate in the model calls ledger alongside other LLM kinds."""
+    """resummarize.calls() includes todo_gate and curate kinds in the model calls ledger alongside other LLM kinds."""
     api = lambda method, path, **params: {
         "calls": [
             {"kind": "summary", "n": 2, "failed": {}},
             {"kind": "todo_gate", "n": 1, "failed": {"429": 1}},
+            {"kind": "curate", "n": 3, "failed": {}},
+            {"kind": "curate_sentinel", "n": 1, "failed": {}},
             {"kind": "final", "n": 9, "failed": {}},
         ]
     }
     got = r.calls(api, "2026-12-25T00:00:00")
-    assert got == {"summary": {"n": 2, "failed": {}}, "todo_gate": {"n": 1, "failed": {"429": 1}}}
+    assert got == {
+        "summary": {"n": 2, "failed": {}},
+        "todo_gate": {"n": 1, "failed": {"429": 1}},
+        "curate": {"n": 3, "failed": {}},
+        "curate_sentinel": {"n": 1, "failed": {}},
+    }
