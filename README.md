@@ -19,7 +19,7 @@
 
 实时字幕 · 时间线 · 一段对话
 
-[在线体验](https://suyiiyii.github.io/alldayrec/demo/)
+[iPhone · App Store](https://apps.apple.com/app/id6838781769) · [Android · Google Play](https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec) · [Android APK](https://github.com/suyiiyii/alldayrec/releases) · [在线体验](https://suyiiyii.github.io/alldayrec/demo/)
 
 </div>
 
@@ -29,8 +29,9 @@
 
 - **用你已有的设备**：飞书录音豆和开源录音设备直接连 App 实时同步；其他设备的录音文件可以导入；没有设备，安卓、iPhone App 和浏览器都能直接录。
 - **两层转写**：定稿交给云端语音识别（默认阿里云百炼千问，约 ¥0.05/小时音频），页面开着时几秒内出初稿；也可以 `ENGINE=local` 在本机转写。
-- **认人**：认得出你自己，记得你给别人起的名字。
+- **认人**：认得出你自己，记得你给别人起的名字；可以回听核对分错的说话人。
 - **记忆**：对话摘要、待办和截止日期、每日回顾、全文搜索。
+- **导出**：一段对话的转写可复制，或导出为 TXT、SRT；音频可导出为 m4a、WAV。
 - **开放**：网页、远程 MCP 端点（Claude Code、Codex、Cursor）、命令行。
 - **导入已有录音**：在网页上选录音文件[导入](https://suyiiyii.github.io/alldayrec/how-to/import-recordings.html)。
 
@@ -104,7 +105,7 @@ cd server && uv sync && set -a && . ../.env && set +a && uv run alldayrec
 
 ### 开始录音
 
-- 安卓：在 [Releases](https://github.com/suyiiyii/alldayrec/releases) 下载最新的 `apk-v*` APK。
+- 安卓：[Google Play](https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec) 或 [Releases](https://github.com/suyiiyii/alldayrec/releases) 里最新的 `apk-v*` APK。
 - iPhone：从 [App Store](https://apps.apple.com/app/id6838781769) 安装。中国大陆和欧盟区暂未上架，这些地区用 Xcode 从源码构建安装。
 - 浏览器：打开网页的 `/record` 页。
 
@@ -114,7 +115,7 @@ App 的安装和连接见[安装并连接手机 App](https://suyiiyii.github.io/
 
 想全天佩戴，可以接这两种录音设备：
 
-- **开源录音设备**：自己做的 `LR-X1`（Seeed XIAO nRF52840 Sense）或 `LR-P3`（ProMicro nRF52840，装在 3D 打印外壳里），一直往 SD 卡里录，连上手机就同步。零件、接线和固件：[录音设备硬件](https://suyiiyii.github.io/alldayrec/reference/hardware.html)、[`hardware/lr-p3/`](hardware/lr-p3/README.md)、[`firmware/devkit/`](firmware/devkit/README.md)。
+- **开源录音设备**：自己做的 `LR-X1`（Seeed XIAO nRF52840 Sense）或 `LR-P3`（Pro Micro nRF52840，nice!nano V2 兼容版，装在 3D 打印外壳里），一直往 SD 卡里录，连上手机就同步；在 App 里可以查找附近的设备、让它闪灯或响铃（带蜂鸣器的机型），并设置别名。零件、接线和固件：[录音设备硬件](https://suyiiyii.github.io/alldayrec/reference/hardware.html)、[`hardware/lr-p3/`](hardware/lr-p3/README.md)、[`firmware/devkit/`](firmware/devkit/README.md)。
 - **[飞书录音豆](https://suyiiyii.github.io/alldayrec/how-to/bind-recorder.html#飞书录音豆)**：安卓 App 在「添加录音设备」里直接连接。
 
 ## 文档
