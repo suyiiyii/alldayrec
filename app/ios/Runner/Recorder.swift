@@ -200,14 +200,17 @@ enum Recorder {
         result(nil)
       case "dfu":  // a package from the server for `model`: only onto a recorder that said it is that model (DfuRun.swift)
         let zip = (a["zip"] as? FlutterStandardTypedData)?.data ?? Data(), id = defaults.string(forKey: "bleId")
+        let allowLowBattery = a["allowLowBattery"] as? Bool == true
         if let no = Dfu.refusal(want: a["model"] as? String, model: defaults.string(forKey: "bleModel"), id: id,
                                 linked: slicer != nil || link != nil || bean != nil, sha256: Dfu.sha256(zip), expected: a["sha256"] as? String,
                                 version: a["version"] as? String, running: defaults.string(forKey: "bleFw"),
-                                battery: a["battery"] as? Int, mv: a["mv"] as? Int, charge: a["charge"] as? String) {
+                                battery: a["battery"] as? Int, mv: a["mv"] as? Int, charge: a["charge"] as? String,
+                                allowLowBattery: allowLowBattery) {
           return result(FlutterError(code: no["code"] as! String, message: nil, details: no))
         }
         Dfu.log = DfuLog(device: Ble.tag(defaults.string(forKey: "bleName") ?? id!), from: defaults.string(forKey: "bleFw"),
-                         to: a["version"] as? String ?? "?", bytes: zip.count, sha256: a["sha256"] as? String ?? "", battery: a["battery"] as? Int)
+                         to: a["version"] as? String ?? "?", bytes: zip.count, sha256: a["sha256"] as? String ?? "",
+                         battery: a["battery"] as? Int, allowLowBattery: allowLowBattery)
         do { try Dfu.start(UUID(uuidString: id!)!, zip); result(nil) }  // refusal() checked the identifier
         catch {
           Dfu.log?.fail(nil, "固件包打不开：\(error)")

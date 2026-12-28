@@ -388,6 +388,20 @@ class AppLocalizationsEn extends AppLocalizations {
   String get startUpdate => 'Start update';
 
   @override
+  String get forceLowBatteryAction => 'Force update';
+
+  @override
+  String get forceLowBatteryTitle => 'Update despite low battery?';
+
+  @override
+  String forceLowBatteryBody(Object min, Object minVolts) {
+    return 'The reported battery level or voltage is below the recommended floor ($min% / $minVolts V). If power runs out mid-update, the transfer will be interrupted. Only continue if the battery reading is wrong or you know the recorder has enough power.';
+  }
+
+  @override
+  String get forceLowBatteryConfirm => 'Update anyway';
+
+  @override
   String seconds(Object seconds) {
     return '$seconds s';
   }

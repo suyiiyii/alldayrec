@@ -11,6 +11,16 @@ const recordingRed = Color(0xffc62828);
 String? chargeText(AppLocalizations l, Object? charge) =>
     switch (charge) { 'battery' => l.onBattery, 'charging' => l.charging, 'full' => l.charged, _ => null };
 
+/// Human-readable message explaining why the recorder is below the OTA battery floor.
+/// Prefers percentage when [battery] is below [min], otherwise voltage when `0 < mv < minMv`, otherwise unknown.
+String lowBatteryDfuText(AppLocalizations l, {int? battery, int? mv, int min = 20, int minMv = 3650}) {
+  if (battery != null && battery < min) return l.errLowBattery(battery, min);
+  if (mv != null && mv > 0 && mv < minMv) {
+    return l.errLowBatteryMv((mv / 1000).toStringAsFixed(2), (minMv / 1000).toStringAsFixed(2));
+  }
+  return l.errLowBatteryUnknown(min);
+}
+
 /// What it runs on and, for a bean, its charging case as the bean last read it (out of the case it keeps that level).
 String? powerText(AppLocalizations l, Map hw) {
   final s = [?chargeText(l, hw['charge']), if (hw['case_battery'] != null) l.caseBattery(hw['case_battery'])].join(' · ');
@@ -366,11 +376,13 @@ String nativeText(BuildContext context, Object? v) {
     'noModel' => l.errNoModel,
     'model' => l.errModel(v['want'], v['model']),
     'same' => l.errSame(v['version']),
-    'lowBattery' => v['battery'] != null
-        ? l.errLowBattery(v['battery'], v['min'] ?? 20)
-        : v['mv'] != null
-            ? l.errLowBatteryMv(((v['mv'] as num) / 1000).toStringAsFixed(2), (((v['minMv'] as num?) ?? 3650) / 1000).toStringAsFixed(2))
-            : l.errLowBatteryUnknown(v['min'] ?? 20),
+    'lowBattery' => lowBatteryDfuText(
+        l,
+        battery: (v['battery'] as num?)?.toInt(),
+        mv: (v['mv'] as num?)?.toInt(),
+        min: (v['min'] as num?)?.toInt() ?? 20,
+        minMv: (v['minMv'] as num?)?.toInt() ?? 3650,
+      ),
     'sha256' => l.errSha256,
     'zip' => l.errZip(detail),
     'findUnsupported' => l.errFindUnsupported,

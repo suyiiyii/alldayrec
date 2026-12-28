@@ -217,6 +217,16 @@
   "updateTakesMinutes": "升级要几分钟：手机放在录音设备旁边，别关 App；期间不录音也不同步",
   "updateFailedHelp": "中途失败、录音设备不见了：插 USB 用 lr.sh flash 刷（升级模式下的录音设备换了地址，再点升级连不上）",
   "startUpdate": "开始升级",
+  "forceLowBatteryAction": "忽略低电继续",
+  "forceLowBatteryTitle": "忽略低电限制继续升级？",
+  "forceLowBatteryBody": "当前电量或电压低于建议值（{min}% / {minVolts} V）。若实际电量不足，升级中途断电会中断更新；仅在确认电量读数异常或设备实际有电时强制继续。",
+  "@forceLowBatteryBody": {
+    "placeholders": {
+      "min": {},
+      "minVolts": {}
+    }
+  },
+  "forceLowBatteryConfirm": "仍要升级",
   "seconds": "{seconds} 秒",
   "@seconds": {
     "placeholders": {

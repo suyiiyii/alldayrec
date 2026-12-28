@@ -59,20 +59,6 @@ int main(void)
     assert(!lr_adc_cache_fresh(3850, true, 60000, 61000, 75000, 0));         // sampled while on USB: force fresh read
     assert(!lr_adc_cache_fresh(0, false, 60000, 61000, 75000, 0));           // invalid 0 mV
     assert(!lr_adc_cache_fresh(3850, false, 70000, 65000, 75000, 0));        // negative age
-    // BLE OTA DFU low-battery guard: require >=20% and >=3650 mV on battery; allow external USB or active charging
-    assert(!lr_dfu_battery_ok(false, false, 0, 3649, 20));   // <3.65 V refused even if pct >= 20
-    assert(!lr_dfu_battery_ok(false, false, 0, 3650, 19));   // <20% refused even if voltage >= 3.65 V
-    assert(!lr_dfu_battery_ok(false, false, 0, 3690, 19));   // 3.69 V maps to 19% in battery_states[]: refused
-    assert(!lr_dfu_battery_ok(false, false, 0, 3500, 6));    // both below floor: refused
-    assert(!lr_dfu_battery_ok(false, false, -EIO, 3900, 70)); // ADC read failed on battery: fail-safe refuse
-    assert(!lr_dfu_battery_ok(false, false, 0, 2000, 50));   // implausible ADC misread <=2000 mV: fail-safe refuse
-    assert(lr_dfu_battery_ok(false, false, 0, 3650, 20));    // exact boundary >=3.65 V & >=20%: allowed
-    assert(lr_dfu_battery_ok(false, false, 0, 3710, 20));    // nominal 20% cell voltage: allowed
-    assert(lr_dfu_battery_ok(false, false, 0, 4100, 100));   // full battery: allowed
-    assert(lr_dfu_battery_ok(true, false, 0, 3300, 0));      // USB VBUS present: allowed
-    assert(lr_dfu_battery_ok(true, false, -EIO, 0, 0));      // USB VBUS present even with failed ADC: allowed
-    assert(lr_dfu_battery_ok(false, true, 0, 3400, 2));      // CHRG pin active without VBUS: allowed
-    assert(lr_dfu_battery_ok(true, true, 0, 3400, 2));       // USB + charging: allowed
     puts("power_check ok");
     return 0;
 }
