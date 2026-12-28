@@ -44,7 +44,7 @@ def day_data(day: str) -> tuple[list[dict], dict[str, tuple[dict, dict]]]:
     by_id = {c["id"]: (c, c.get("summary") or {}) for c in convs}
     out = []
     for c in convs:
-        if c.get("speech_s") is not None and c["speech_s"] < summary.MIN_SPEECH_S:
+        if c.get("speech_s") is not None and c["speech_s"] < summary.min_speech_s(c):
             continue
         s = c.get("summary") or {}
         out.append({"id": c["id"], "start": c["start"], "end": c["end"], "title": s.get("title") or "",

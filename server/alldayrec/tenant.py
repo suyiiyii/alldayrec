@@ -24,13 +24,16 @@ court, rehab or LGBTQ one too (place.py SENSITIVE); off, such a place is never w
 "voice_tools" (optional, false): true lets an agent (MCP, the HTTP API) read any sentence's voiceprint and compare it
 with other sentences and the known people's (voice_tools.py): from seg_emb when kept, else from the audio. Off, those
 tools are not there. Each its own choice: one keeps everyone's voiceprints, the other lets agents read them.
-"media_view" (optional, false): true asks the summary for three kinds (summary.MEDIA_SYSTEM, prompt_version 21): media
+"media_view" (optional, false): true asks the summary for three kinds (summary.MEDIA_SYSTEM, prompt_version 23): media
 played aloud, broadcasts (announcements, navigation, prompts, music: broadcast_spans) and live speech (a call on speaker
 is live); the conversation page folds each run with its kind and 改回现场, voiceprints learn no line of either, and the
 transcripts an agent reads (MCP, 问 AI) mark them. Off, all as before.
 "client_perf" (optional, false): true accepts sanitized frontend and WebView profiling events (POST /api/perf/client)
 into this tenant's perf_client table and exports aggregated lr_client_* Prometheus metrics. Off, zero client profiling
 is collected or accepted.
+"curator" (optional, false): true enables the S1 post-summary Curator Agent (curator.py) when summary.py's semantic
+sentinel flags detached_spans (4 DB-only read-only tools, atomic wall splits, curated_depth=1 anti-recursion). Off by
+default in multi-tenant setups so other tenants remain untouched; a single-tenant setup may also opt in via CURATOR_ENABLED=1.
 "todo_gate" (optional, "off"): "off", "shadow", or "on". "shadow" runs L0-final and the 5-dim todo gate on any
 un-gated todo IDs after a conversation's summary finishes or regenerates and writes verdicts to todo_gate (keeping
 prior verdicts and restored_at intact) without changing the UI or todo_auto; "on" folds gated-out todos on the
@@ -82,6 +85,7 @@ class Tenant:
     voice_tools: bool = False  # tenants.json's "voice_tools": agents may read and compare voiceprints (voice_tools.py)
     media_view: bool = False  # tenants.json's "media_view": media, broadcasts and live speech told apart (summary.MEDIA_SYSTEM)
     client_perf: bool = False  # tenants.json's "client_perf": sanitized web/WebView profiling (perf.ingest_client)
+    curator: bool = False  # tenants.json's "curator": S1 post-summary Curator Agent (curator.py)
     todo_gate: str = "off"  # tenants.json's "todo_gate": off | shadow | on (todo_gate.py)
     # its state in memory: what its pages see and what its pipelines run on
     clients: set = field(default_factory=set)       # its WebSockets
@@ -161,7 +165,7 @@ def load(path: Path = FILE) -> list[Tenant]:
         raise SystemExit(f"{path}: no tenants file (DATA_DIR; see tenant.py)")
     if path.stat().st_mode & 0o077:
         raise SystemExit(f"{path}: others can read it, and it holds every token: chmod 600")
-    expected = 'expected a JSON array of objects with string fields id, token, data, recordings, optional lang (zh or en), sound, seg_emb, persona_v2, place, place_sensitive, voice_tools, media_view, client_perf (true or false) and todo_gate (off, shadow or on)'
+    expected = 'expected a JSON array of objects with string fields id, token, data, recordings, optional lang (zh or en), sound, seg_emb, persona_v2, place, place_sensitive, voice_tools, media_view, client_perf, curator (true or false) and todo_gate (off, shadow or on)'
 
     def invalid(reason):
         # Never include configuration values or decoder excerpts: they may contain tokens.
@@ -191,7 +195,7 @@ def load(path: Path = FILE) -> list[Tenant]:
             invalid(f"entry {i}: lang (or UI_LANG) must be one of {', '.join(LANGS)}")
         if not isinstance(x.get("sound", False), bool):
             invalid(f"entry {i}: sound must be true or false")
-        for key in ("seg_emb", "persona_v2", "place", "place_sensitive", "voice_tools", "media_view", "client_perf"):
+        for key in ("seg_emb", "persona_v2", "place", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator"):
             if not isinstance(x.get(key, False), bool):
                 invalid(f"entry {i}: {key} must be true or false")
         if "todo_gate" in x and (not isinstance(x["todo_gate"], str) or x["todo_gate"] not in TODO_GATES):
@@ -200,7 +204,7 @@ def load(path: Path = FILE) -> list[Tenant]:
                  sound=x.get("sound", False), seg_emb=x.get("seg_emb", False), persona_v2=x.get("persona_v2", False), place=x.get("place", False),
                  place_sensitive=x.get("place_sensitive", False),
                  voice_tools=x.get("voice_tools", False), media_view=x.get("media_view", False),
-                 client_perf=x.get("client_perf", False),
+                 client_perf=x.get("client_perf", False), curator=x.get("curator", False),
                  todo_gate=x.get("todo_gate", "off")) for x in config]
     each = [[getattr(t, k) for t in ts] for k in ("id", "token", "data", "recordings")]  # two sharing a store would see each other's
     if not ts or any(len(set(x)) < len(x) for x in each) or (len(ts) > 1 and not all(each[1])):

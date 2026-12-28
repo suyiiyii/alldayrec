@@ -6,6 +6,7 @@ import os
 
 import anyio
 
+from alldayrec import curator
 from alldayrec import db
 from alldayrec import hints
 from alldayrec import live
@@ -35,7 +36,7 @@ async def summary_worker():
     for c in reversed(all_conversations()):
         s = c["summary"]
         if (not s or s["status"] == "pending") and not db.kv(f"late_summary:{c['id']}"):
-            queue_summary(c)
+            queue_summary(c, keep=bool(s))
     async with anyio.create_task_group() as tg:
         for _ in range(SUMMARY_WORKERS):
             tg.start_soon(summarize_loop, tg)
@@ -46,7 +47,7 @@ async def summarize(c: dict, tags: list[str]) -> dict:
     and the day in its context, the prefix cached); any other, and every redo, from a plain summary call."""
     rows = conversation_rows(c)
     tl = db.timeline(c["id"]) if c.get("via_live") else None
-    if tl and tl.get("messages") and (c.get("speech_s", 0) >= summary.MIN_SPEECH_S or tl.get("asked")):  # asked: 立即总结 on a short one
+    if tl and tl.get("messages") and (c.get("speech_s", 0) >= summary.min_speech_s(c) or tl.get("asked")):  # asked: 立即总结 on a short one
         return {**summary.result(c, rows, *await live.final(tl, rows, tags, c["start"], summary.todo_context(c))), "via": "live"}
     return await summary.summarize(c, rows, tags)
 
@@ -91,6 +92,32 @@ async def summarize_loop(gate_tg=None):
             rows = conversation_rows(c)
             if res["status"] == "done" and old and old.get("live_spans"):  # 改回现场 stands over a redo
                 res = summary.keep_live(res, old["live_spans"], rows)
+            if res["status"] == "done" and old and old.get("curated_highlights"):  # keep prior curator highlights across redo
+                res = {**res, "curated_highlights": old["curated_highlights"]}
+            if res["status"] == "done" and curator.due(c, res, revision):
+                # Run Curator BEFORE writing status="done" so resummarize.py polling never observes a transient done
+                # state before an atomic split moves todos to child parts.
+                curated = await curator.curate(
+                    c,
+                    res,
+                    revision,
+                    pending_summary=res,
+                    write_summary_on_no_split=False,
+                    expected_generation=generation,
+                )
+                if generation is not None and generation != T().summary_generations.get(c["id"]):
+                    continue
+                if curated.get("applied") and curated.get("parts"):
+                    continue  # split into independent parts (curated_depth=1); each part is queued for its own summary
+                if db.resolve_conversation(c["id"]) != c["id"] or db.kv(f"conversation_revision:{c['id']}") != revision:
+                    continue
+                old = db.summary(c["id"])
+                if old and old.get("live_spans"):  # re-apply 改回现场 marked while Curator ran
+                    res = summary.keep_live(res, old["live_spans"], rows)
+                if curated.get("applied") and curated.get("highlights"):
+                    res = {**res, "curated_highlights": curated["highlights"]}
+                elif old and old.get("curated_highlights"):
+                    res = {**res, "curated_highlights": old["curated_highlights"]}
             media = summary.media_labels(rows, summary.not_live(res))
             if res["status"] == "failed" and old and (old["status"] == "done" or old.get("title") or old.get("todos")):
                 with db.tx() as t:
