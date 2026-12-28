@@ -216,6 +216,8 @@ def main():
         missing.append("STEPFUN_API_KEY")
     if engines & {"qwen", "qwen-stream"} and not os.environ.get("DASHSCOPE_API_KEY"):
         missing.append("DASHSCOPE_API_KEY")
+    if "assemblyai" in engines and not os.environ.get("ASSEMBLYAI_API_KEY", "").strip():
+        missing.append("ASSEMBLYAI_API_KEY")
     if file := engines & {"stepfun", "stepfun-file"}:  # diarize(): your own upload bridge and file-mode ASR service
         missing += [f"{k} (for {', '.join(sorted(file))})" for k in
                     ("ASR_UPLOAD_BRIDGE_URL", "ASR_UPLOAD_BRIDGE_TOKEN", "ASR_SERVICE_URL", "ASR_SERVICE_BASIC_AUTH") if not os.environ.get(k)]

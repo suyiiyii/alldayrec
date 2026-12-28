@@ -18,6 +18,7 @@ description: "用 .env 里的 ENGINE 更换定稿用的语音识别引擎（默�
    | `stepfun-sse` | `STEPFUN_API_KEY` |
    | `stepfun` | `STEPFUN_API_KEY`，以及你自己的上传桥和文件模式语音识别服务：`ASR_UPLOAD_BRIDGE_URL`、`ASR_UPLOAD_BRIDGE_TOKEN`、`ASR_SERVICE_URL`、`ASR_SERVICE_BASIC_AUTH` |
    | `stepfun-file` | 你自己的上传桥和文件模式语音识别服务：`ASR_UPLOAD_BRIDGE_URL`、`ASR_UPLOAD_BRIDGE_TOKEN`、`ASR_SERVICE_URL`、`ASR_SERVICE_BASIC_AUTH` |
+   | `assemblyai` | `ASSEMBLYAI_API_KEY`（可选：`ASSEMBLYAI_BASE_URL`、`ASSEMBLYAI_SPEECH_MODEL`、`ASSEMBLYAI_LANGUAGE`、`ASSEMBLYAI_SPEAKER_LABELS`） |
    | `local` | 不需要 key |
 
 2. 重启服务器。Docker 里运行 `docker compose up -d`，Compose 会用新的 `.env` 重建容器。

@@ -46,7 +46,7 @@ Put each comment in `.env` on a line of its own: Docker Compose reads `VAR=   # 
 
 | Variable | Example value | When unset | Description |
 |---|---|---|---|
-| `ENGINE` | `qwen` | `qwen` | The ASR engine of the final layer: `qwen`, `volc`, `stepfun-sse`, `stepfun`, `stepfun-file`, `local`. See [Change the ASR engine](../how-to/change-asr-engine.md) |
+| `ENGINE` | `qwen` | `qwen` | The ASR engine of the final layer: `qwen`, `volc`, `stepfun-sse`, `stepfun`, `stepfun-file`, `assemblyai`, `local`. See [Change the ASR engine](../how-to/change-asr-engine.md) |
 | `DASHSCOPE_API_KEY` | empty | — | Alibaba Cloud Bailian (DashScope) key, Beijing region. Used by `qwen` and `qwen-stream` |
 
 ### Required: LLM
@@ -78,6 +78,11 @@ Used for conversation summaries, to-dos, "ask AI" and the daily recap. Any OpenA
 | `STEPFUN_API_KEY` | empty | — | StepFun key, used by `stepfun` and `stepfun-sse` |
 | `STEPFUN_SSE_URL` | empty | `https://api.stepfun.com/v1/audio/asr/sse` | The StepFun SSE endpoint; the default is the pay-as-you-go address; for Step Plan use `.../step_plan/v1/audio/asr/sse` |
 | `LOCAL_ASR_URL` | empty | the k2-fsa/sherpa-onnx GitHub Release | Where `local` downloads its model tarball (about 136 MB) from; the same tarball on a mirror works too (sha256-checked) |
+| `ASSEMBLYAI_API_KEY` | empty | — | AssemblyAI API key, used by `assemblyai` |
+| `ASSEMBLYAI_BASE_URL` | empty | `https://api.assemblyai.com` | AssemblyAI API base URL; use `https://api.eu.assemblyai.com` for EU data residency or a self-hosted proxy |
+| `ASSEMBLYAI_SPEECH_MODEL` | empty | `universal-2` | Comma-separated AssemblyAI `speech_models` list, defaulting to `universal-2` |
+| `ASSEMBLYAI_LANGUAGE` | empty | empty (auto-detect) | Fixed AssemblyAI `language_code` (e.g. `en`, `zh`); empty enables `language_detection=true` |
+| `ASSEMBLYAI_SPEAKER_LABELS` | `1` | `1` | AssemblyAI single-session speaker diarization (`speaker_labels`); `0` turns it off |
 | `UI_LANG` | `zh` | `zh` | The language of what the LLM writes (summaries, to-dos, live analysis, the daily recap, "ask AI" answers and more): `zh` or `en`. A `lang` in `tenants.json` wins. The web pages use it too in a browser that hasn't picked a language; the app's UI doesn't change |
 | `RECAP_AT` | `10:00` | `10:00` | The time of day the server writes yesterday's recap; set it empty for no recap |
 | `SPLIT_MIN_S` | `600` | `600` | Before a conversation at least this many seconds long (start to end) is summarized, one more LLM call checks whether an unrelated conversation began inside it (splitting only on 5 quiet minutes lets voices around, in a mall or on the street, chain several into one) and splits it there, each part with its own summary; `0` never splits. Late audio never merges the parts back. The call sends `reasoning_effort`, so it needs an endpoint that accepts it (a reasoning model); set `0` when yours does not. Existing conversations: `python -m alldayrec.split --since YYYY-MM-DD` (see the top of that file) |
