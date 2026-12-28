@@ -138,6 +138,17 @@ def merge(t, early: dict, later: dict, mapping: dict) -> dict:
             t.execute("INSERT OR IGNORE INTO apart VALUES (?, ?)", (nv, ng))
     for table in ("feedback", "stars", "enrolled"):
         t.execute(f"UPDATE {table} SET conv = ? WHERE conv = ?", (new, old))
+    # Migrate voiceprint_vault rows to the merged conversation ID while respecting the 1-vote-per-conv unique index
+    for vid, vname, vrole, vmodel in t.execute(
+        "SELECT id, name, role, model_version FROM voiceprint_vault WHERE source_conv_id = ?", (old,)
+    ).fetchall():
+        if vrole != "ignored" and t.execute(
+            "SELECT 1 FROM voiceprint_vault WHERE COALESCE(name, '') = ? AND role = ? AND model_version = ? AND source_conv_id = ? LIMIT 1",
+            (vname or "", vrole, vmodel, new),
+        ).fetchone():
+            t.execute("DELETE FROM voiceprint_vault WHERE id = ?", (vid,))
+        else:
+            t.execute("UPDATE voiceprint_vault SET source_conv_id = ? WHERE id = ?", (new, vid))
     h = db.name_hints(old).get(old)
     if h:
         h = rewrite(h, ids, voices, mapping)

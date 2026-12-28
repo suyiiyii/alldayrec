@@ -105,17 +105,54 @@ def fill(name: str) -> None:
 def learn(t, name: str, conv: str | None, sentences: list[tuple[dict, np.ndarray]]) -> int:
     """Sentences (a row of sentences, its voiceprint) into the name's ledger, each only while it still says `name` (an
     undo of the rename can come before the learning: it took 40 s for a card of 10 conversations). How many."""
+    from alldayrec import voiceprints
+    if not voiceprints.policy_allows_vault():
+        return 0
     conv = db.resolve_conversation(conv) if conv else conv
     k = 0
+    kept_embs: list[np.ndarray] = []
     for r, e in sentences:
         row = t.execute("SELECT rowid FROM sentences WHERE start = ? AND source IS ? AND speaker = ?",
                         (r["start"], r.get("source"), name)).fetchone()
         if row:
             t.execute("INSERT INTO enrolled VALUES (?, ?, ?, 1, ?)", (name, conv, row[0], db.blob(e)))
+            kept_embs.append(unit(e))
             k += 1
     if k:
         recompute(t, name)
+        mean_e = unit(np.mean(kept_embs, axis=0))
+        voiceprints.upsert_vote(
+            t,
+            name=name,
+            role="other",
+            embedding=mean_e,
+            source_conv_id=conv,
+            quality_score=min(1.0, k / 5.0),
+        )
     return k
+
+
+def _sync_vault_for_convs(t, name: str, convs: set[str]) -> None:
+    from alldayrec import voiceprints
+    for conv in sorted(convs):
+        rem = t.execute("SELECT n, e FROM enrolled WHERE name = ? AND conv = ?", (name, conv)).fetchall()
+        if not rem:
+            t.execute(
+                "DELETE FROM voiceprint_vault WHERE name = ? AND role = 'other' AND source_conv_id = ?",
+                (name, conv),
+            )
+        else:
+            total = sum(r[0] for r in rem) or 1
+            mean_v = unit(sum(r[0] * db.vec(r[1]) for r in rem) / total)
+            voiceprints.upsert_vote(
+                t,
+                name=name,
+                role="other",
+                embedding=mean_v,
+                source_conv_id=conv,
+                quality_score=min(1.0, total / 5.0),
+                bypass_policy=True,
+            )
 
 
 def forget(t, name: str, rows: list[int]) -> list[tuple]:
@@ -125,6 +162,7 @@ def forget(t, name: str, rows: list[int]) -> list[tuple]:
     if gone:
         t.execute("DELETE " + q, (name, *rows))
         recompute(t, name)
+        _sync_vault_for_convs(t, name, {g[1] for g in gone if g[1]})
     return gone
 
 
@@ -132,6 +170,7 @@ def restore(t, gone: list[tuple]) -> None:
     t.executemany("INSERT INTO enrolled VALUES (?, ?, ?, ?, ?)", gone)
     for name in {g[0] for g in gone}:
         recompute(t, name)
+        _sync_vault_for_convs(t, name, {g[1] for g in gone if g[0] == name and g[1]})
 
 
 RELEARN_MIN = 5  # voices a name needs for relearn; fewer and its NULL row stays as it is

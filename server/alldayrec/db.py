@@ -59,6 +59,33 @@ CREATE TABLE IF NOT EXISTS people_samples (   -- bank.fill: a name's voiceprints
 CREATE TABLE IF NOT EXISTS enrolled (          -- bank.py: what taught each people row: a sentence (row: its rowid in sentences,
     name TEXT NOT NULL, conv TEXT, row INTEGER, n INTEGER NOT NULL, e BLOB NOT NULL);  -- n 1, e its voiceprint), or with row
 CREATE INDEX IF NOT EXISTS enrolled_name ON enrolled(name);  -- NULL the people row as it was before this table (n its sentences)
+CREATE TABLE IF NOT EXISTS contacts (          -- pure-text contact directory (zero biometrics; survives voiceprint wipe)
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    aliases TEXT NOT NULL DEFAULT '[]',
+    profile_body TEXT,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS voiceprint_vault (  -- isolated biometric embeddings (ReDimNet2 B6, 1 vote per source_conv_id)
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    contact_id TEXT REFERENCES contacts(id) ON DELETE SET NULL,
+    name TEXT,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'other', 'ignored')),
+    model_version TEXT NOT NULL DEFAULT 'redimnet2-b6',
+    embedding_f16 BLOB NOT NULL,
+    source_conv_id TEXT,
+    quality_score REAL NOT NULL DEFAULT 1.0,
+    created_at TEXT NOT NULL,
+    expires_at TEXT,
+    last_matched_at TEXT);
+CREATE INDEX IF NOT EXISTS voiceprint_vault_contact ON voiceprint_vault(contact_id, role, model_version);
+CREATE INDEX IF NOT EXISTS voiceprint_vault_conv ON voiceprint_vault(source_conv_id);
+CREATE INDEX IF NOT EXISTS voiceprint_vault_role_model ON voiceprint_vault(role, model_version);
+CREATE INDEX IF NOT EXISTS voiceprint_vault_expires ON voiceprint_vault(expires_at) WHERE expires_at IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS voiceprint_vault_one_vote
+    ON voiceprint_vault(COALESCE(name, ''), role, model_version, source_conv_id)
+    WHERE source_conv_id IS NOT NULL AND role != 'ignored';
 CREATE TABLE IF NOT EXISTS aliases (alias TEXT PRIMARY KEY, name TEXT NOT NULL);  -- another way a person is called (A哥 = A)
 CREATE TABLE IF NOT EXISTS terms (term TEXT PRIMARY KEY, at TEXT NOT NULL);  -- 热词和术语 the owner keeps (hotwords), at: set
 CREATE TABLE IF NOT EXISTS name_hints (conv TEXT PRIMARY KEY, body TEXT NOT NULL);  -- hints.py: what each label was called; suggestions only
@@ -293,6 +320,7 @@ def init():
     tenant.T().db.parent.mkdir(parents=True, exist_ok=True)
     marks_new = conn().execute("SELECT 1 FROM sqlite_master WHERE name = 'todo_marks'").fetchone() is None
     enrolled_new = conn().execute("SELECT 1 FROM sqlite_master WHERE name = 'enrolled'").fetchone() is None
+    vault_new = conn().execute("SELECT 1 FROM sqlite_master WHERE name = 'voiceprint_vault'").fetchone() is None
     old_stars = conn().execute("SELECT \"notnull\" FROM pragma_table_info('stars') WHERE name = 'conv'").fetchone()
     if old_stars and old_stars[0]:  # 11-16: a star had to name a closed conversation; now its sentence's device and start
         conn().execute("ALTER TABLE stars RENAME TO stars_old")
@@ -359,6 +387,7 @@ def init():
             conn().execute(f"ALTER TABLE conversations DROP COLUMN {col}")
     if (lang := kv("lang")) in tenant.LANGS:  # PUT /api/lang's, over tenants.json's
         tenant.T().lang = lang
+    _migrate_contacts_and_vault(vault_new=vault_new)
     search_index.ensure_schema(conn())
 
 
@@ -533,6 +562,195 @@ def vec(b: bytes | None) -> np.ndarray | None:
 
 def blob(e) -> bytes:
     return np.asarray(e, np.float32).tobytes()
+
+
+def vec_f16(b: bytes | None) -> np.ndarray | None:
+    return None if b is None else np.frombuffer(b, np.float16).astype(np.float32)
+
+
+def blob_f16(e) -> bytes:
+    return np.asarray(e, np.float16).tobytes()
+
+
+_ANON_SPEAKER_RE = re.compile(r"S(\d+|\?)")
+
+
+def contact_id_for_name(name: str) -> str:
+    return "c_" + hashlib.sha256(name.strip().encode("utf-8")).hexdigest()[:16]
+
+
+def ensure_contact(
+    c: sqlite3.Connection,
+    name: str,
+    *,
+    now: str | None = None,
+    profile_body: str | None = None,
+) -> str | None:
+    clean = (name or "").strip()
+    if not clean or clean == "我" or _ANON_SPEAKER_RE.fullmatch(clean):
+        return None
+    ts = now or dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    row = c.execute("SELECT id, profile_body FROM contacts WHERE name = ?", (clean,)).fetchone()
+    if row is not None:
+        if profile_body is not None and row[1] != profile_body:
+            c.execute("UPDATE contacts SET profile_body = ?, updated_at = ? WHERE id = ?", (profile_body, ts, row[0]))
+        return row[0]
+    cid = contact_id_for_name(clean)
+    alias_list = [r[0] for r in c.execute("SELECT alias FROM aliases WHERE name = ? ORDER BY alias", (clean,)).fetchall()]
+    prof = profile_body
+    if prof is None:
+        pr = c.execute("SELECT body FROM profiles WHERE name = ?", (clean,)).fetchone()
+        prof = pr[0] if pr else None
+    c.execute(
+        "INSERT OR IGNORE INTO contacts (id, name, aliases, profile_body, notes, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, '', ?, ?)",
+        (cid, clean, json.dumps(alias_list, ensure_ascii=False), prof, ts, ts),
+    )
+    r = c.execute("SELECT id FROM contacts WHERE name = ?", (clean,)).fetchone()
+    return r[0] if r else cid
+
+
+def sync_contact_aliases(c: sqlite3.Connection, name: str) -> None:
+    clean = (name or "").strip()
+    if not clean or clean == "我" or _ANON_SPEAKER_RE.fullmatch(clean):
+        return
+    cid = ensure_contact(c, clean)
+    if cid is None:
+        return
+    alias_list = [r[0] for r in c.execute("SELECT alias FROM aliases WHERE name = ? ORDER BY alias", (clean,)).fetchall()]
+    ts = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    c.execute("UPDATE contacts SET aliases = ?, updated_at = ? WHERE id = ?", (json.dumps(alias_list, ensure_ascii=False), ts, cid))
+
+
+def contacts() -> list[dict]:
+    out = []
+    for r in conn().execute("SELECT id, name, aliases, profile_body, notes, created_at, updated_at FROM contacts ORDER BY name"):
+        try:
+            al = json.loads(r[2]) if r[2] else []
+        except (TypeError, ValueError):
+            al = []
+        try:
+            pb = json.loads(r[3]) if r[3] else None
+        except (TypeError, ValueError):
+            pb = None
+        out.append({
+            "id": r[0],
+            "name": r[1],
+            "aliases": al,
+            "profile": pb,
+            "notes": r[4] or "",
+            "created_at": r[5],
+            "updated_at": r[6],
+        })
+    return out
+
+
+def contact(name: str) -> dict | None:
+    r = conn().execute(
+        "SELECT id, name, aliases, profile_body, notes, created_at, updated_at FROM contacts WHERE name = ?",
+        (name,),
+    ).fetchone()
+    if r is None:
+        return None
+    try:
+        al = json.loads(r[2]) if r[2] else []
+    except (TypeError, ValueError):
+        al = []
+    try:
+        pb = json.loads(r[3]) if r[3] else None
+    except (TypeError, ValueError):
+        pb = None
+    return {
+        "id": r[0],
+        "name": r[1],
+        "aliases": al,
+        "profile": pb,
+        "notes": r[4] or "",
+        "created_at": r[5],
+        "updated_at": r[6],
+    }
+
+
+def _migrate_contacts_and_vault(*, vault_new: bool) -> None:
+    """Idempotently backfill pure-text `contacts` once (gated by `kv['contacts_backfilled_v1']`) and
+    losslessly migrate existing biometrics into `voiceprint_vault` when the table is newly created."""
+    backfilled = bool(kv("contacts_backfilled_v1"))
+    if backfilled and not vault_new:
+        return
+    ts = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    with tx() as c:
+        if not backfilled:
+            known: set[str] = set()
+            for (nm,) in c.execute("SELECT name FROM profiles").fetchall():
+                known.add(nm)
+            for (nm,) in c.execute("SELECT DISTINCT name FROM aliases").fetchall():
+                known.add(nm)
+            for (nm,) in c.execute("SELECT name FROM people").fetchall():
+                known.add(nm)
+            for (nm,) in c.execute("SELECT DISTINCT name FROM enrolled").fetchall():
+                known.add(nm)
+            for (ps,) in c.execute("SELECT participants FROM conversations").fetchall():
+                try:
+                    for nm in json.loads(ps) or []:
+                        known.add(nm)
+                except (TypeError, ValueError):
+                    continue
+            for (lb,) in c.execute("SELECT DISTINCT label FROM voices WHERE label IS NOT NULL").fetchall():
+                known.add(lb)
+
+            for nm in sorted(known):
+                cid = ensure_contact(c, nm, now=ts)
+                if cid is not None:
+                    sync_contact_aliases(c, nm)
+            put_kv("contacts_backfilled_v1", True, c)
+
+        if not vault_new:
+            return
+
+        # Group existing enrolled ledger rows by (name, conv) -> 1 vote per source conversation in voiceprint_vault
+        grouped: dict[tuple[str, str | None], list[tuple[int, np.ndarray]]] = {}
+        for nm, conv, n_cnt, emb_b in c.execute("SELECT name, conv, n, e FROM enrolled").fetchall():
+            if not nm or nm == "我" or _ANON_SPEAKER_RE.fullmatch(nm):
+                continue
+            v = vec(emb_b)
+            if v is None or not len(v):
+                continue
+            grouped.setdefault((nm, conv), []).append((int(n_cnt or 1), v.astype(np.float64)))
+
+        for (nm, conv), items in grouped.items():
+            cid = ensure_contact(c, nm, now=ts)
+            total_w = sum(w for w, _ in items) or 1
+            mean_v = sum(w * v for w, v in items) / total_w
+            norm = float(np.linalg.norm(mean_v))
+            if norm <= 0 or not np.isfinite(norm):
+                continue
+            unit_v = (mean_v / norm).astype(np.float32)
+            c.execute(
+                "INSERT OR IGNORE INTO voiceprint_vault "
+                "(contact_id, name, role, model_version, embedding_f16, source_conv_id, quality_score, created_at, expires_at, last_matched_at) "
+                "VALUES (?, ?, 'other', 'redimnet2-b6', ?, ?, ?, ?, NULL, ?)",
+                (cid, nm, blob_f16(unit_v), conv, round(min(1.0, total_w / 5.0), 4), ts, ts),
+            )
+
+        # Migrate owner-redimnet2.npz centroids if present on disk and not yet in vault
+        owner_file = tenant.T().data / "owner-redimnet2.npz"
+        if owner_file.is_file():
+            try:
+                with np.load(owner_file) as z:
+                    for key in z.files:
+                        arr = np.asarray(z[key], dtype=np.float64).reshape(-1)
+                        norm = float(np.linalg.norm(arr))
+                        if norm <= 0 or not np.isfinite(norm):
+                            continue
+                        unit_v = (arr / norm).astype(np.float32)
+                        c.execute(
+                            "INSERT INTO voiceprint_vault "
+                            "(contact_id, name, role, model_version, embedding_f16, source_conv_id, quality_score, created_at, expires_at, last_matched_at) "
+                            "VALUES (NULL, '我', 'owner', 'redimnet2-b6', ?, NULL, 1.0, ?, NULL, ?)",
+                            (blob_f16(unit_v), ts, ts),
+                        )
+            except Exception as exc:
+                log.warning("voiceprint_vault migration skipped owner npz %s: %s", owner_file, exc)
 
 
 # stars and reports
@@ -2704,7 +2922,10 @@ def profile(name: str) -> dict | None:
 
 def put_profile(p: dict):
     p = resolve_references(p)
-    conn().execute("INSERT OR REPLACE INTO profiles VALUES (?, ?)", (p["name"], json.dumps(p, ensure_ascii=False)))
+    body = json.dumps(p, ensure_ascii=False)
+    c = conn()
+    c.execute("INSERT OR REPLACE INTO profiles VALUES (?, ?)", (p["name"], body))
+    ensure_contact(c, p["name"], profile_body=body)
 
 
 def resolve_references(value):
@@ -3837,7 +4058,11 @@ def delete_conversation(conv_id: str) -> dict | None:
             log.warning("delete_conversation %s: failed to delete piece audio %s: %s", cid, p, exc)
             failed_audio.append(p)
 
-    on_conversation_deleted(cid)
+    _local.deleted_conv_aliases = list(all_ids)
+    try:
+        on_conversation_deleted(cid)
+    finally:
+        _local.deleted_conv_aliases = None
     return {
         "id": cid,
         "deleted": True,

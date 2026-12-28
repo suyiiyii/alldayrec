@@ -6,14 +6,16 @@ import logging
 
 import anyio.to_thread
 import numpy as np
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 
+from alldayrec import compute
 from alldayrec import db
 from alldayrec import routes_audio
 from alldayrec import selfvoice
 from alldayrec import sounds
 from alldayrec import threads
 from alldayrec import voice_tools
+from alldayrec import voiceprints
 from alldayrec import ws
 from alldayrec.core import all_conversations, conversation_rows, find_conversation, owner_npz, state
 from alldayrec.routes_speakers import enroll_soon, label_voice, learnable, owner_bank, rename, save_owner, self_voices, speaker_detach, speaker_groups, voice_of
@@ -31,7 +33,7 @@ async def voices_loop():
     while True:
         await anyio.to_thread.run_sync(speaker_groups, limiter=threads.DB)  # warm: the page's first load would otherwise wait seconds
         await anyio.sleep(300)
-        if not state.get("embed"):
+        if not state.get("embed") or not voiceprints.policy_allows_embed():
             continue
         seen, convs = await anyio.to_thread.run_sync(lambda: (db.voiced_conversations(), all_conversations()), limiter=threads.DB)
         since = (dt.date.today() - dt.timedelta(days=3)).isoformat()
@@ -88,6 +90,8 @@ def self_bank(members: list | None) -> np.ndarray | None:
 async def self_round():
     """After the voices of closed conversations came in: pop the card when it is due (selfvoice.due). Off while 我 has a
     voiceprint (a hand-made npz, or the one picked here)."""
+    if not voiceprints.policy_allows_embed():
+        return
     st = await anyio.to_thread.run_sync(db.kv, "selfvoice", limiter=threads.DB) or {}
     if owner_npz().exists() or st.get("card"):  # the card up waits for the user; nothing else changes st meanwhile
         return
@@ -122,8 +126,12 @@ async def self_card(cands: list[dict], vs: list[dict], why: str, n: int) -> dict
                     x = await routes_audio.cut(r["start"], r["end"], "pcm", r.get("source"))
                 except HTTPException:
                     continue
+                try:
+                    emb = await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER)
+                except compute.InferDegraded:
+                    break
                 pool.append({**r, "conv": m["conv"], "lvl": selfvoice.level(x), "lmed": lvl.get((m["conv"], m["label"])),
-                             "e": await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER)})
+                             "e": emb})
         clips = selfvoice.pick(pool, c["bank"], [b for b in banks if b is not c["bank"]])
         out.append({"tier": selfvoice.tier(c["p"]), "p": round(c["p"], 3), "convs": c["convs"], "speech_s": round(c["speech_s"]),
                     "bank": [float(x) for x in c["bank"]],
@@ -133,21 +141,28 @@ async def self_card(cands: list[dict], vs: list[dict], why: str, n: int) -> dict
 
 
 @router.get("/api/self")
-async def self_get():
+async def self_get(request: Request = None):
     """The card while it is up: candidates most likely first (none preselected), each with a tier instead of a %."""
+    hdrs = request.headers if request is not None else None
+    if not voiceprints.policy_allows_embed(hdrs):
+        return {"card": None}
     st = db.kv("selfvoice") or {}
     c = None if owner_npz().exists() else st.get("card")
     return {"card": c and {**c, "candidates": [{k: v for k, v in x.items() if k not in ("bank", "p", "members")} for x in c["candidates"]]}}
 
 
 @router.post("/api/self")
-async def self_answer(body: dict):
+async def self_answer(body: dict, request: Request = None):
     """The answer to the card: a candidate's index becomes 我's voiceprint (owner-redimnet2.npz), taken by every
     pipeline from its next conversation on: the conversations before keep their labels and summaries. "none" (都不是)
     and "later" (以后再说) put the card away until selfvoice.due brings it again. Every answer is logged with the card's
     probabilities: what POP_P and the tiers are to be checked against. BG_GATE in effect: what is learnt is the bank of
     the candidate's voices shown free of music under them now (self_bank); none: ok, but learned 0 and reason
     background_music, nothing learnt and the card away, to come again from the voices there are then."""
+    hdrs = request.headers if request is not None else None
+    decision = voiceprints.evaluate_policy(hdrs)
+    if not (decision.allowed and decision.enabled and not decision.geo_blocked):
+        raise HTTPException(403, f"[voiceprints_blocked] {decision.reason}")
     st = db.kv("selfvoice") or {}
     card, a, now, learned = st.get("card"), body.get("answer"), dt.datetime.now(), {}
     if not card or owner_npz().exists():
@@ -164,7 +179,17 @@ async def self_answer(body: dict):
         if bank is None:
             learned = {"learned": 0, "reason": "background_music"}
         else:
-            save_owner({"self": selfvoice.unit(bank).astype(np.float32)})
+            unit_bank = selfvoice.unit(bank).astype(np.float32)
+            save_owner({"self": unit_bank})
+            with db.tx() as t:
+                voiceprints.upsert_vote(
+                    t,
+                    name="我",
+                    role="owner",
+                    embedding=unit_bank,
+                    source_conv_id=None,
+                    quality_score=1.0,
+                )
             st["confirmed"] = {"at": now.isoformat(timespec="seconds"), "pick": a}
     else:
         raise HTTPException(400, "bad answer")
@@ -187,6 +212,8 @@ async def check_round():
     """Pop the next card when none is up (one unanswered CHECK_H is taken down, logged expired) and the day has cards
     left: the first voice of selfvoice.unsure of a conversation not asked yet that has a clip to hear (a conversation
     without one is passed over for good), and of kind c, sentences a yes would teach; of kind a, CHECK_ME_DAY a day."""
+    if not voiceprints.policy_allows_embed():
+        return
     st = await anyio.to_thread.run_sync(db.kv, "voicecheck", limiter=threads.DB) or {}
     today = dt.date.today().isoformat()
     day = (st.get("day") if (st.get("day") or [None])[0] == today else [today, 0]) + [0]
@@ -200,7 +227,7 @@ async def check_round():
 
     def voices():
         end = {c["id"]: c["end"] for c in all_conversations() if c["end"] >= since and c["id"] not in st["asked"]}
-        vs = [{**v, "end": end[v["conv"]]} for v in self_voices() if v["conv"] in end]
+        vs = [{**v, "end": end[v["conv"]]} for v in self_voices() if v["conv"] in end and not voiceprints.is_ignored_voice(v["conv"], v["label"], v.get("e"))]
         people = {k: e for k, (_, e) in db.people().items()}
         return selfvoice.unsure(vs, list((owner_bank() if T().owner is None else T().owner).values()), people, named(), db.apart())
     for c in await anyio.to_thread.run_sync(voices, limiter=threads.DB):
@@ -244,27 +271,38 @@ async def check_clip(c: dict) -> dict | None:
             x = await routes_audio.cut(r["start"], r["end"], "pcm", r.get("source"))
         except HTTPException:
             continue
-        pool.append({**r, "conv": c["conv"], "lvl": selfvoice.level(x), "e": await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER)})
+        try:
+            emb = await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER)
+        except compute.InferDegraded:
+            break
+        pool.append({**r, "conv": c["conv"], "lvl": selfvoice.level(x), "e": emb})
     got = selfvoice.pick(pool, selfvoice.unit(db.vec(v[0])), [], 1)
     return got and {"start": got[0]["start"], "end": got[0]["end"], "device": got[0].get("source"), "text": got[0].get("text")}
 
 
 @router.get("/api/voice-check")
-async def check_get():
+async def check_get(request: Request = None):
     """The card while it is up: the voice (conversation, label, when), the name it is asked about, the clip to hear."""
+    hdrs = request.headers if request is not None else None
+    if not voiceprints.policy_allows_embed(hdrs):
+        return {"card": None}
     c = (db.kv("voicecheck") or {}).get("card")
     conv = c and find_conversation(c["conv"])
     return {"card": c and conv and {k: c[k] for k in ("kind", "conv", "label", "name", "clip")} | {"start": conv["start"]}}
 
 
 @router.post("/api/voice-check")
-async def check_answer(body: dict):
+async def check_answer(body: dict, request: Request = None):
     """yes: as a rename by hand (a, b: the label becomes 我 or the name; c: the name's sentences teach its samples);
     no: the voice kept apart from the name (c: back to a fresh S<n> first), nothing learnt; later: the card away. The
     conversation is not asked about again either way; every answer is logged with the card's kind and score. A voice
     renamed since the card popped (a: named by the user; c: its label gone): nothing done, ok false, logged stale. A
     c's yes whose sentences all have music under them (sounds.under_music): ok, but learned 0 and reason
     background_music, nothing taught."""
+    hdrs = request.headers if request is not None else None
+    decision = voiceprints.evaluate_policy(hdrs)
+    if not (decision.allowed and decision.enabled and not decision.geo_blocked):
+        raise HTTPException(403, f"[voiceprints_blocked] {decision.reason}")
     if body.get("answer") not in ("yes", "no", "later"):
         raise HTTPException(400, "bad answer")
     st, a, learned = db.kv("voicecheck") or {}, body["answer"], {}
@@ -334,3 +372,95 @@ async def voiceprint_nearest(sentence: str, from_s: float | None = None, to_s: f
     """A sentence's voiceprint (or a stretch's) against every known person, 我 and its conversation's labels, the
     closest n first (voice_tools.nearest)."""
     return await voice_call(voice_tools.nearest, sentence, from_s, to_s, n)
+
+
+# Voiceprint vault management, Omi-style clip selector, not_a_person ignore list, and voice_learning_state
+
+@router.delete("/api/voiceprints")
+async def voiceprints_clear():
+    """Atomically clear all biometric voiceprint data (`voiceprint_vault`, `voices`, `apart`, `seg_emb`, `enrolled`,
+    `people`, `people_samples`), `owner-redimnet2.npz`, and local `voices.clip` files while keeping `contacts`,
+    conversations, summaries, todos, and text profiles intact."""
+    res = await anyio.to_thread.run_sync(voiceprints.clear_voiceprints, limiter=threads.DB)
+    await ws.broadcast({"type": "voiceprints_cleared"})
+    return res
+
+
+@router.get("/api/voiceprints/state")
+async def voiceprints_state(request: Request):
+    """Current voiceprint learning state (`disabled | geo_blocked | collecting | ready_to_confirm | active`) and
+    clip selector rate-limit metadata."""
+    hdrs = request.headers
+    return await anyio.to_thread.run_sync(lambda: voiceprints.voice_learning_state(hdrs), limiter=threads.DB)
+
+
+@router.get("/api/voiceprints/clips")
+async def voiceprints_clips(request: Request, limit: int | None = None):
+    """Clean single-speaker clips from closed conversations within the last 48 hours for confirmation cards."""
+    hdrs = request.headers
+    def _load():
+        decision = voiceprints.evaluate_policy(hdrs)
+        sel = voiceprints.VoiceprintClipSelector()
+        clips = sel.select(limit=limit, allow_other=decision.allow_other, headers=hdrs)
+        return {"clips": clips, "selector": sel.status(), "allowed": bool(decision.allowed and decision.enabled and not decision.geo_blocked)}
+    return await anyio.to_thread.run_sync(_load, limiter=threads.DB)
+
+
+@router.post("/api/voiceprints/clips/skip")
+async def voiceprints_clips_skip(request: Request):
+    """Record a voiceprint card skip so cooldown and daily cap automatically back off."""
+    def _skip():
+        return {"ok": True, "selector": voiceprints.VoiceprintClipSelector().record_skip()}
+    return await anyio.to_thread.run_sync(_skip, limiter=threads.DB)
+
+
+@router.post("/api/voiceprints/ignore")
+async def voiceprints_ignore(body: dict, request: Request):
+    """Mark a recurring non-person voice (`not_a_person`, such as TV or podcasts) as `role=ignored` so it stops popping cards."""
+    hdrs = request.headers
+    conv_id = (body.get("conv_id") or body.get("conv") or "").strip() or None
+    label = (body.get("label") or "").strip() or None
+    reason = (body.get("reason") or "").strip()
+    raw_emb = body.get("embedding")
+
+    def _ignore():
+        hdr_ctx = voiceprints.request_headers.set(hdrs)
+        try:
+            decision = voiceprints.evaluate_policy(hdrs)
+            if not (decision.allowed and decision.enabled and not decision.geo_blocked):
+                raise HTTPException(403, f"[voiceprints_blocked] {decision.reason}")
+            emb = None
+            if raw_emb is not None:
+                emb = np.asarray(raw_emb, dtype=np.float32)
+            elif conv_id and label:
+                cid, lbl = db.resolve_voice(conv_id, label)
+                row = db.conn().execute(
+                    "SELECT e FROM voices WHERE conv = ? AND label = ? AND e IS NOT NULL",
+                    (cid, lbl),
+                ).fetchone()
+                if row is not None:
+                    emb = db.vec(row[0])
+            if emb is None:
+                raise HTTPException(400, "embedding or known (conv_id, label) with voiceprint required")
+            with db.tx() as t:
+                vid = voiceprints.record_ignored(
+                    t,
+                    embedding=emb,
+                    source_conv_id=conv_id,
+                    label=label,
+                    reason=reason,
+                )
+            # Clear pending voicecheck card if it matches the ignored voice
+            st = db.kv("voicecheck") or {}
+            card = st.get("card")
+            if card and conv_id and label and card.get("conv") == db.resolve_conversation(conv_id) and card.get("label") == label:
+                st["card"] = None
+                db.put_kv("voicecheck", st)
+            T().speakers["at"] = 0.0
+            return {"ok": True, "id": vid, "role": "ignored", "conv_id": conv_id, "label": label}
+        finally:
+            voiceprints.request_headers.reset(hdr_ctx)
+
+    res = await anyio.to_thread.run_sync(_ignore, limiter=threads.DB)
+    await ws.broadcast({"type": "voicecheck"})
+    return res

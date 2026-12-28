@@ -195,7 +195,22 @@ class Tenants:
     async def __call__(self, scope, receive, send):
         if scope["type"] not in ("http", "websocket") or scope["path"] == "/api/health":  # lifespan; health: no token
             return await self.app(scope, receive, send)
+        if scope["type"] == "http":
+            from alldayrec import voiceprints
+            c = HTTPConnection(scope)
+            client = scope.get("client")
+            client_ip = client[0] if (isinstance(client, (tuple, list)) and client) else None
+            hdr_tok = voiceprints.request_headers.set(c.headers)
+            ip_tok = voiceprints.request_client_ip.set(client_ip)
+            try:
+                return await self._dispatch(scope, receive, send, c)
+            finally:
+                voiceprints.request_headers.reset(hdr_tok)
+                voiceprints.request_client_ip.reset(ip_tok)
         c = HTTPConnection(scope)
+        return await self._dispatch(scope, receive, send, c)
+
+    async def _dispatch(self, scope, receive, send, c: HTTPConnection):
         if scope["path"].startswith("/mcp/k"):
             # Only this exact, unencoded HTTP path can use a link. Never let a link
             # fall through to bearer/cookie auth, redirects, files or another API.
@@ -221,6 +236,12 @@ class Tenants:
 
         if scope.get("auth_public"):
             scope = {**scope, "auth_public": False}
+
+        from alldayrec import voiceprints
+        vp_policy = voiceprints.get_policy_provider()
+        vp_public = getattr(vp_policy, "is_public_path", None)
+        if callable(vp_public) and vp_public(scope):
+            return await self.app({**scope, "auth_public": True}, receive, send)
 
         provider = get_provider()
         if provider is not None:
