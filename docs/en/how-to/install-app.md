@@ -1,6 +1,6 @@
 ---
 type: how-to
-description: "Install the AllDayRec phone app (Android APK, or iOS from the App Store) and connect it to your server. It records the phone's mic or a BLE recorder."
+description: "Install the AllDayRec phone app (Android from Google Play or APK, iOS from the App Store) and connect it to your server. It records the phone's mic or a BLE recorder."
 ---
 
 # How to install and connect the phone app
@@ -8,7 +8,7 @@ description: "Install the AllDayRec phone app (Android APK, or iOS from the App 
 The app records the phone's mic or a BLE recorder, uploads the audio to your server and shows the server's web pages. Its UI follows the phone's system language: Chinese or English (since 1.5.1).
 
 ::: info Version
-Install the newest `apk-v*` release from [Releases](https://github.com/suyiiyii/alldayrec/releases). APKs since 1.5.1 connect to `https://` and to `http://` servers (Tailscale, LAN), see [Reach the server from a phone](./remote-access.md).
+On Android you can install from [Google Play](https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec) or install the newest `apk-v*` release from [Releases](https://github.com/suyiiyii/alldayrec/releases). Android builds since 1.5.1 connect to `https://` and to `http://` servers (Tailscale, LAN), see [Reach the server from a phone](./remote-access.md).
 :::
 
 ## Install
@@ -17,6 +17,7 @@ Install the newest `apk-v*` release from [Releases](https://github.com/suyiiyii/
 
 Pick one way:
 
+- Install from [Google Play](https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec).
 - Download the APK under an `apk-v*` tag from the [Releases page](https://github.com/suyiiyii/alldayrec/releases) and install it.
 - Build it yourself:
 
