@@ -7,9 +7,48 @@ import 'l10n/app_localizations.dart';
 
 const recordingRed = Color(0xffc62828);
 
+/// Legacy-firmware fallback thresholds: if an older firmware reports `'full'` while battery is below 80%
+/// or voltage is in `(0, 3950)` mV, downgrade to `'usb_idle'` (plugged in, charging issue).
+const chargeFullMinBatteryPct = 80;
+const chargeFullMinMv = 3950;
+
+/// Normalizes [charge] with legacy-firmware fallback so contradictory states like `0% + full` are treated as
+/// `'usb_idle'` (plugged in, charging issue).
+String? effectiveCharge(Object? charge, {int? battery, int? mv}) {
+  if (charge is! String) return null;
+  if (charge == 'full') {
+    final pctLow = battery != null && battery < chargeFullMinBatteryPct;
+    final mvLow = mv != null && mv > 0 && mv < chargeFullMinMv;
+    if (pctLow || mvLow) return 'usb_idle';
+  }
+  return charge;
+}
+
+/// Effective charge state extracted from a hardware status map [hw].
+String? hwCharge(Map hw) => effectiveCharge(
+      hw['charge'],
+      battery: (hw['battery'] as num?)?.toInt(),
+      mv: (hw['mv'] as num?)?.toInt(),
+    );
+
+/// Whether the recorder is plugged in with a charging anomaly (`'usb_idle'` or legacy `'full'` with low battery/mV).
+bool isChargeAnomaly({Object? charge, int? battery, int? mv}) =>
+    effectiveCharge(charge, battery: battery, mv: mv) == 'usb_idle';
+
+/// Formats millivolts (when > 0) as volts to two decimal places (e.g. `3.82 V`, `1.40 V`).
+String? voltageText(Object? mv) {
+  final v = (mv as num?)?.toInt();
+  return v != null && v > 0 ? '${(v / 1000).toStringAsFixed(2)} V' : null;
+}
+
 /// What a BLE recorder runs on (its status' `charge`; none from an older firmware).
-String? chargeText(AppLocalizations l, Object? charge) =>
-    switch (charge) { 'battery' => l.onBattery, 'charging' => l.charging, 'full' => l.charged, _ => null };
+String? chargeText(AppLocalizations l, Object? charge) => switch (charge) {
+      'battery' => l.onBattery,
+      'charging' => l.charging,
+      'full' => l.charged,
+      'usb_idle' => l.chargeAnomaly,
+      _ => null,
+    };
 
 /// Human-readable message explaining why the recorder is below the OTA battery floor.
 /// Prefers percentage when [battery] is below [min], otherwise voltage when `0 < mv < minMv`, otherwise unknown.
@@ -21,9 +60,13 @@ String lowBatteryDfuText(AppLocalizations l, {int? battery, int? mv, int min = 2
   return l.errLowBatteryUnknown(min);
 }
 
-/// What it runs on and, for a bean, its charging case as the bean last read it (out of the case it keeps that level).
+/// What it runs on, exact battery voltage when reported (`hw['mv']`), and for a bean, its charging case as last read.
 String? powerText(AppLocalizations l, Map hw) {
-  final s = [?chargeText(l, hw['charge']), if (hw['case_battery'] != null) l.caseBattery(hw['case_battery'])].join(' · ');
+  final s = [
+    ?chargeText(l, hwCharge(hw)),
+    ?voltageText(hw['mv']),
+    if (hw['case_battery'] != null) l.caseBattery(hw['case_battery']),
+  ].join(' · ');
   return s.isEmpty ? null : s;
 }
 
@@ -51,7 +94,8 @@ String? powerText(AppLocalizations l, Map hw) {
 String advText(AppLocalizations l, Map d) {
   final state = d['state'] as int, mv = d['mv'] as int? ?? -1, card = d['card'] as int? ?? -1;
   if (state < 0 || mv < 0) return '';
-  final charge = ['battery', 'charging', 'full'].elementAtOrNull(state >> 3 & 3);
+  final rawCharge = ['battery', 'charging', 'full', 'usb_idle'].elementAtOrNull(state >> 3 & 3);
+  final charge = effectiveCharge(rawCharge, mv: mv > 0 ? mv : null);
   return [
     if (charge == 'battery' && mv > 0) l.advBattery((mv / 1000).toStringAsFixed(2)) else ?chargeText(l, charge),
     switch (card) { 0 => l.advCardOk, 28 => l.advCardFull, 16 => l.cardBusyTile, 19 || 116 => l.cardNoneTile, _ => l.advCardError },
@@ -124,6 +168,24 @@ IconData batteryIcon(int? p) {
 Color batteryColor(ColorScheme cs, int? p) =>
     p == null ? cs.outline : p <= 20 ? cs.error : p <= 50 ? Colors.orange.shade700 : Colors.green.shade600;
 
+/// Battery icon for a hardware status map [hw]: alert on charging anomaly, bolt while charging, bars otherwise.
+IconData hwBatteryIcon(Map hw, {bool linked = true}) {
+  if (!linked) return batteryIcon(null);
+  final charge = hwCharge(hw);
+  if (charge == 'usb_idle') return Icons.battery_alert_rounded;
+  if (charge == 'charging') return Icons.battery_charging_full_rounded;
+  return batteryIcon((hw['battery'] as num?)?.toInt());
+}
+
+/// Battery colour for a hardware status map [hw]: red at <=20%, amber on charging anomaly above 20%, else [batteryColor].
+Color hwBatteryColor(ColorScheme cs, Map hw, {bool linked = true}) {
+  if (!linked) return cs.outline;
+  final b = (hw['battery'] as num?)?.toInt();
+  if (b != null && b <= 20) return cs.error;
+  if (hwCharge(hw) == 'usb_idle') return Colors.amber.shade700;
+  return batteryColor(cs, b);
+}
+
 /// How close a recorder is by its signal (dBm): 2 right here, 1 nearby, 0 farther away.
 int signalLevel(int rssi) => rssi > -60 ? 2 : rssi > -80 ? 1 : 0;
 
@@ -146,11 +208,18 @@ String beanDuration(AppLocalizations l, num seconds, {bool compact = false}) =>
 ({IconData icon, Color color, IconData? battery, String? number, Color numberColor, bool spin, String line}) chipSpec(
     BuildContext context, Map s, {required bool ble, bool stopping = false}) {
   final l = AppLocalizations.of(context), cs = Theme.of(context).colorScheme, amber = Colors.amber.shade700;
-  final hw = (s['hw'] as Map?) ?? {}, b = hw['battery'] as int?, pct = b == null ? null : '$b%';
+  final hw = (s['hw'] as Map?) ?? {}, b = (hw['battery'] as num?)?.toInt(), pct = b == null ? null : '$b%';
+  final charge = hwCharge(hw), chargeAnomaly = charge == 'usb_idle';
   final connected = s['connected'] == true, y = syncSpec(s);
   final link = s['link'] as Map?, pausedMin = pauseLeftMin(s);
-  IconData? glyph() => b == null ? null : hw['charge'] == 'charging' ? Icons.battery_charging_full_rounded : batteryIcon(b);
-  final low = b != null && b <= 20 ? cs.error : cs.onSurfaceVariant;  // as batteryColor
+  IconData? glyph() => chargeAnomaly
+      ? Icons.battery_alert_rounded
+      : b == null
+          ? null
+          : charge == 'charging'
+              ? Icons.battery_charging_full_rounded
+              : batteryIcon(b);
+  final low = b != null && b <= 20 ? cs.error : chargeAnomaly ? amber : cs.onSurfaceVariant;  // as batteryColor
   if (!ble) {
     return stopping
         ? (icon: Icons.mic_rounded, color: amber, battery: null, number: null, numberColor: low, spin: false,
@@ -241,10 +310,17 @@ class StatusChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = chipSpec(context, status, ble: ble, stopping: stopping), l = AppLocalizations.of(context);
+    final hw = (status['hw'] as Map?) ?? {};
+    final anomaly = status['connected'] == true && hwCharge(hw) == 'usb_idle';
+    final tip = [
+      c.line,
+      if (c.battery != null && c.number != null) '${l.battery} ${c.number}',
+      if (anomaly) l.chargeAnomaly,
+    ].join(' · ');
     Widget icon = Icon(c.icon, size: 20, color: c.color);
     if (c.spin && !MediaQuery.disableAnimationsOf(context)) icon = _Spin(child: icon);
     return ActionChip(
-      tooltip: c.battery == null ? c.line : '${c.line} · ${l.battery} ${c.number}',
+      tooltip: tip,
       label: Row(mainAxisSize: MainAxisSize.min, children: [
         Badge(isLabelVisible: warn, smallSize: 8, backgroundColor: Colors.amber.shade700, child: icon),
         if (c.battery != null) Padding(padding: const EdgeInsets.only(left: 6), child: Icon(c.battery, size: 18, color: c.numberColor)),

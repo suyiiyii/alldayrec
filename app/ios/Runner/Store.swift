@@ -57,6 +57,13 @@ enum Store {
 
   static func le<T: FixedWidthInteger>(_ v: T) -> [UInt8] { withUnsafeBytes(of: v.littleEndian) { Array($0) } }
 
+  /// What the recorder runs on, from its status read (firmware lr_power.h, byte 47): "battery", "charging" (a board that
+  /// cannot read its charger says so whenever it is on USB), "full", "usb_idle" (on USB, charger idle / not charging);
+  /// nil: an older firmware or unknown state.
+  static func charge(_ status: [UInt8]) -> String? {
+    status.count > 47 && status[47] < 4 ? ["battery", "charging", "full", "usb_idle"][Int(status[47])] : nil
+  }
+
   /// The board takes ACK (status byte 48 bit 0; firmware phone mode: it keeps what the phone acked off its card). Older
   /// firmware has no such byte, and would take an ACK as a command that ends its READ: none is sent to it.
   static func acks(_ status: [UInt8]) -> Bool { status.count > 48 && status[48] & 1 != 0 }
@@ -64,6 +71,20 @@ enum Store {
   /// The board's PDM gain in force (status byte 53, int8 in 0.5 dB steps, 0 = 0x28: firmware lr_store.h), dB: sent as hw
   /// mic_gain_db; nil: an older firmware (53 bytes).
   static func micGainDb(_ status: [UInt8]) -> Double? { status.count > 53 ? Double(Int8(bitPattern: status[53])) / 2 : nil }
+
+  /// Filtered battery voltage from TIME bytes 55-56 (uint16 LE, mV); nil on older 55-byte firmware or when 0.
+  static func batteryMv(_ status: [UInt8]) -> Int? {
+    guard status.count >= 57 else { return nil }
+    let v = Int(le(status, 55, 2))
+    return v > 0 ? v : nil
+  }
+
+  /// Unfiltered battery voltage from TIME bytes 57-58 (uint16 LE, mV); nil on older <59-byte firmware or when 0.
+  static func rawBatteryMv(_ status: [UInt8]) -> Int? {
+    guard status.count >= 59 else { return nil }
+    let v = Int(le(status, 57, 2))
+    return v > 0 ? v : nil
+  }
 
   /// CTRL 0x08 ACK: the mirror has `f` up to `have`, all of it (of other files it says nothing).
   static func ack(_ f: Int64, _ have: Int64) -> [UInt8] {

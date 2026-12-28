@@ -175,6 +175,20 @@ class RecorderService : Service() {
             }
         }
 
+        const val CHARGE_FULL_MIN_BATTERY_PCT = 80
+        const val CHARGE_FULL_MIN_MV = 3950
+
+        /** Normalizes [charge] with legacy-firmware fallback: `'full'` with battery < 80% or 0 < mv < 3950 mV
+         *  downgrades to `'usb_idle'` (plugged in, charging issue). */
+        fun effectiveCharge(charge: String?, battery: Int? = null, mv: Int? = null): String? {
+            if (charge == "full") {
+                val pctLow = battery != null && battery < CHARGE_FULL_MIN_BATTERY_PCT
+                val mvLow = mv != null && mv > 0 && mv < CHARGE_FULL_MIN_MV
+                if (pctLow || mvLow) return "usb_idle"
+            }
+            return charge
+        }
+
         /** The notification for a status(): title and text, as the app's status sheet puts it (home.dart _bleBody). The BLE
          *  recorder's battery only while connected: the last read stays in hw after the link is gone. [str]: getString. */
         fun notice(s: Map<String, Any?>, now: Long = System.currentTimeMillis(), str: (Int, Array<out Any?>) -> String): Pair<String, String> {
@@ -208,12 +222,20 @@ class RecorderService : Service() {
             val hw = (s["hw"] as Map<*, *>?).takeIf { s["connected"] == true || !back && phase in setOf("catching", "wifi", "stuck") }
             val paused = (s["pausedUntil"] as Long? ?: 0L) - now
             val oldest = s["oldest"] as Long?
+            val batt = (hw?.get("battery") as Number?)?.toInt()
+            val mv = (hw?.get("mv") as Number?)?.toInt()
+            val charge = effectiveCharge(hw?.get("charge") as String?, batt, mv)
             return title to listOfNotNull(
                 (s["error"] as String?)?.let { t(R.string.notice_recording_error, it) },
                 note,
                 if (paused > 0) t(R.string.notice_paused, (paused + 59_999) / 60_000) else null,
                 hw?.get("battery")?.let { t(R.string.notice_battery, it) },
-                mapOf("battery" to R.string.on_battery, "charging" to R.string.charging, "full" to R.string.charged)[hw?.get("charge")]?.let { t(it) },
+                mapOf(
+                    "battery" to R.string.on_battery,
+                    "charging" to R.string.charging,
+                    "full" to R.string.charged,
+                    "usb_idle" to R.string.charge_anomaly,
+                )[charge]?.let { t(it) },
                 cardLine((hw?.get("store") as Number?)?.toInt(), (hw?.get("total_kb") as Number?)?.toLong(), hw?.get("card") as String?)?.let { t(it) },
                 if (oldest != null && now - oldest > BACKLOG_MS) t(R.string.notice_pending, s["pending"]) else null,
                 (s["interruptedAt"] as Long?)?.let { t(R.string.notice_interrupted, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(it))) },

@@ -90,10 +90,33 @@ class NoticeTest {
         assertEquals("Battery 97% · Card unavailable; eject on computer and unplug USB", ble(*live, "hw" to mapOf("battery" to 97, "store" to -16, "total_kb" to 31_000_000L), str = en).second)
     }
 
-    @Test fun charge() {  // the status read's byte 47 (firmware lr_power.h), and the line it makes
-        assertEquals(listOf(null, "battery", "charging", "full", null),
-            listOf(ByteArray(47), ByteArray(48), ByteArray(48).also { it[47] = 1 }, ByteArray(48).also { it[47] = 2 }, ByteArray(48).also { it[47] = 7 }).map(Ble::charge))
+    @Test fun charge() {  // the status read's byte 47 (firmware lr_power.h), legacy fallback, and the line it makes
+        assertEquals(listOf(null, "battery", "charging", "full", "usb_idle", null, null),
+            listOf(
+                ByteArray(47),
+                ByteArray(48),
+                ByteArray(48).also { it[47] = 1 },
+                ByteArray(48).also { it[47] = 2 },
+                ByteArray(48).also { it[47] = 3 },
+                ByteArray(48).also { it[47] = 4 },
+                ByteArray(48).also { it[47] = 7 },
+            ).map(Ble::charge))
         assertEquals("已连接 · 实时上传" to "电量 68% · 充电中", ble(*live, "hw" to hw + ("charge" to "charging")))
+        assertEquals("已连接 · 实时上传" to "电量 0% · 已插电 · 充电异常",
+            ble(*live, "hw" to mapOf("battery" to 0, "store" to 0, "charge" to "usb_idle", "mv" to 1400)))
+        assertEquals("Connected · live upload" to "Battery 0% · Plugged in · charging issue",
+            ble(*live, "hw" to mapOf("battery" to 0, "store" to 0, "charge" to "usb_idle", "mv" to 1400), str = en))
+        // Legacy firmware fallback: charge=="full" with battery < 80% or 0 < mv < 3950 downgrades to anomaly
+        assertEquals("已连接 · 实时上传" to "电量 0% · 已插电 · 充电异常",
+            ble(*live, "hw" to mapOf("battery" to 0, "store" to 0, "charge" to "full")))
+        assertEquals("Connected · live upload" to "Battery 79% · Plugged in · charging issue",
+            ble(*live, "hw" to mapOf("battery" to 79, "store" to 0, "charge" to "full"), str = en))
+        assertEquals("已连接 · 实时上传" to "电量 80% · 已充满",
+            ble(*live, "hw" to mapOf("battery" to 80, "store" to 0, "charge" to "full")))
+        assertEquals("已连接 · 实时上传" to "电量 90% · 已插电 · 充电异常",
+            ble(*live, "hw" to mapOf("battery" to 90, "store" to 0, "charge" to "full", "mv" to 3949)))
+        assertEquals("已连接 · 实时上传" to "电量 90% · 已充满",
+            ble(*live, "hw" to mapOf("battery" to 90, "store" to 0, "charge" to "full", "mv" to 3950)))
     }
 
     @Test fun micAndUpload() {

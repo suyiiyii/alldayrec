@@ -650,6 +650,13 @@ do {
   check(no(battery: nil, mv: 3650, charge: "battery"), nil, "3.65 V without pct on battery allowed")
   check(no(battery: 5, mv: 3400, charge: "charging"), nil, "charging bypasses low-battery floor")
   check(no(battery: 5, mv: 3400, charge: "full"), nil, "full on charger bypasses low-battery floor")
+  check(no(battery: 0, mv: 1400, charge: "usb_idle"), nil, "usb_idle bypasses low-battery floor")
+  check(no(battery: nil, mv: 600, charge: "usb_idle"), nil, "usb_idle with nil battery bypasses low-battery floor")
+  check(no(want: "LR-X1", battery: 0, mv: 1400, charge: "usb_idle"), "model", "usb_idle never bypasses model mismatch")
+  check(no(running: "20261011.164128-098861b", battery: 0, mv: 1400, charge: "usb_idle"), "same", "usb_idle never bypasses same version")
+  check(no(sha256: String(repeating: "ab", count: 31) + "ac", battery: 0, mv: 1400, charge: "usb_idle"), "sha256", "usb_idle never bypasses sha256")
+  check(no(linked: true, battery: 0, mv: 1400, charge: "usb_idle"), "linked", "usb_idle never bypasses linked")
+  check(no(model: nil, battery: 0, mv: 1400, charge: "usb_idle"), "noModel", "usb_idle never bypasses noModel")
   let low = Dfu.refusal(want: "LR-P3", model: "LR-P3", id: id, linked: false, sha256: sha, expected: sha,
                         version: "20261011.164128-098861b", running: "20261009.183242-1749146", battery: 15, mv: 3610, charge: "battery")
   check(low?["code"] as? String, "lowBattery", "lowBattery code")
@@ -667,6 +674,7 @@ do {
   Dfu.busy = true
   check(no(), "updating", "an update under way")
   check(no(battery: 5, mv: 3400, charge: "battery", allowLowBattery: true), "updating", "allowLowBattery never bypasses busy")
+  check(no(battery: 0, mv: 1400, charge: "usb_idle"), "updating", "usb_idle never bypasses busy")
   Dfu.busy = false
 }
 
@@ -783,6 +791,26 @@ do {
   let old = [UInt8](repeating: 0, count: 53)
   check(Store.micGainDb(old), nil, "53 bytes: older firmware")
   check([0, 12, 0xF4, 40, 0xD8].map { Store.micGainDb(old + [$0]) }, [0, 6, -6, 20, -20], "54 bytes")
+}
+
+// TIME charge state (byte 47: 0..3) and optional battery voltage (bytes 55-56 avg_mv, 57-58 raw_mv, uint16 LE)
+do {
+  check(Store.charge([UInt8](repeating: 0, count: 47)), nil, "47 bytes: older firmware")
+  func withCharge(_ v: UInt8) -> [UInt8] { var b = [UInt8](repeating: 0, count: 55); b[47] = v; return b }
+  check([0, 1, 2, 3, 4, 7].map { Store.charge(withCharge(UInt8($0))) },
+        ["battery", "charging", "full", "usb_idle", nil, nil], "byte 47 charge states 0..3 and unknown")
+  let legacy55 = [UInt8](repeating: 0, count: 55)
+  check(Store.batteryMv(legacy55), nil, "55 bytes: no avg_mv")
+  check(Store.rawBatteryMv(legacy55), nil, "55 bytes: no raw_mv")
+  check(Store.batteryMv(legacy55 + [0xec]), nil, "56 bytes: truncated avg_mv")
+  check(Store.batteryMv(legacy55 + Store.le(UInt16(0))), nil, "avg_mv == 0 treated as absent")
+  let withAvg = legacy55 + Store.le(UInt16(1400))
+  check(Store.batteryMv(withAvg), 1400, "57 bytes: avg_mv 1400 mV")
+  check(Store.rawBatteryMv(withAvg), nil, "57 bytes: no raw_mv")
+  let withBoth = legacy55 + Store.le(UInt16(3820)) + Store.le(UInt16(3845))
+  check(Store.batteryMv(withBoth), 3820, "59 bytes: avg_mv 3820 mV")
+  check(Store.rawBatteryMv(withBoth), 3845, "59 bytes: raw_mv 3845 mV")
+  check(Store.rawBatteryMv(legacy55 + Store.le(UInt16(3820)) + Store.le(UInt16(0))), nil, "raw_mv == 0 treated as absent")
 }
 
 // the phone's capture gain (Capture.louder): x times the gain under the knee, never past full scale

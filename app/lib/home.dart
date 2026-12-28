@@ -1197,8 +1197,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final tiles = [
       if (battery != null)
         statTile(context,
-            icon: hw['charge'] == 'charging' ? Icons.battery_charging_full_rounded : batteryIcon(battery),
-            color: connected ? batteryColor(cs, battery) : cs.outline, label: l.battery, value: '$battery%',
+            icon: hwBatteryIcon(hw),
+            color: connected ? hwBatteryColor(cs, hw) : cs.outline, label: l.battery, value: '$battery%',
             sub: connected ? powerText(l, hw) : null),
       if (connected || syncing)
         statTile(context,

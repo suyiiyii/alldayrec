@@ -354,8 +354,8 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
         const SizedBox(height: 12),
         IntrinsicHeight(
           child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            stat(icon: linked && hw['charge'] == 'charging' ? Icons.battery_charging_full_rounded : batteryIcon(linked ? battery : null),
-                color: batteryColor(cs, battery), label: l.battery, value: linked && battery != null ? '$battery%' : '—', sub: linked ? powerText(l, hw) : null,
+            stat(icon: hwBatteryIcon(hw, linked: linked),
+                color: hwBatteryColor(cs, hw, linked: linked), label: l.battery, value: linked && battery != null ? '$battery%' : '—', sub: linked ? powerText(l, hw) : null,
                 fraction: linked && battery != null ? battery / 100 : 0),
             const SizedBox(width: 12),
             stat(icon: Icons.sd_card_rounded, color: cardColor, label: l.card, value: cardValue, sub: cardSub,
