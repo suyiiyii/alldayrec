@@ -17,7 +17,9 @@ import logging
 import importlib.util
 import os
 import shutil
+import sqlite3
 import subprocess
+import threading
 from pathlib import Path
 
 # numpy's OpenBLAS starts a thread per CPU when it loads (31 on the test box): audio.health() on every upload
@@ -26,6 +28,8 @@ from pathlib import Path
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import anyio
+import anyio.from_thread
+import anyio.lowlevel
 import anyio.to_thread
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
@@ -75,25 +79,245 @@ HERE = Path(__file__).resolve().parent
 log = logging.getLogger("live")
 
 
+class _TenantRuntime:
+    """Process-wide handles for hot-mounting/unmounting tenants while lifespan is active."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self.tg: anyio.abc.TaskGroup | None = None
+        self.portal: anyio.from_thread.BlockingPortal | None = None
+        self.async_lock: anyio.Lock | None = None
+        self._fallback_token: object | None = None
+        self._fallback_lock: anyio.Lock | None = None
+
+    def start(self, tg: anyio.abc.TaskGroup, portal: anyio.from_thread.BlockingPortal) -> None:
+        with self._lock:
+            self.tg = tg
+            self.portal = portal
+            self.async_lock = anyio.Lock()
+
+    def stop(self) -> None:
+        with self._lock:
+            self.tg = None
+            self.portal = None
+            self.async_lock = None
+
+    def snapshot(self) -> tuple[anyio.abc.TaskGroup | None, anyio.from_thread.BlockingPortal | None, anyio.Lock | None]:
+        with self._lock:
+            return self.tg, self.portal, self.async_lock
+
+    def get_async_lock(self) -> anyio.Lock:
+        """Return an anyio.Lock bound to the active lifespan or current event loop."""
+        with self._lock:
+            if self.async_lock is not None:
+                return self.async_lock
+            token = anyio.lowlevel.current_token()
+            if self._fallback_token is not token or self._fallback_lock is None:
+                self._fallback_token = token
+                self._fallback_lock = anyio.Lock()
+            return self._fallback_lock
+
+
+_runtime = _TenantRuntime()
+
+
+def _close_tenant_db(t: tenant.Tenant) -> None:
+    """Close this thread's cached SQLite connection for ``t.db``, checkpointing WAL and invalidating cross-thread caches."""
+    conns = getattr(db._local, "c", None)
+    if conns:
+        c = conns.pop(t.db, None)
+        if c is not None:
+            cache = getattr(db._local, "conv_cache", None)
+            if cache:
+                cache.pop(id(c), None)
+            try:
+                if not c.in_transaction and t.db.exists():
+                    c.execute("PRAGMA busy_timeout=50")
+                    row = c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    if row is not None and row[0]:
+                        log.warning(
+                            "wal_checkpoint(TRUNCATE) busy=%s (log=%s, checkpointed=%s) for tenant %s",
+                            row[0], row[1], row[2], t.id,
+                        )
+            except sqlite3.Error:
+                log.warning("wal_checkpoint(TRUNCATE) failed for tenant %s", t.id, exc_info=True)
+            try:
+                c.close()
+            except sqlite3.Error:
+                pass
+    invalidate = getattr(db, "invalidate_path", None)
+    if callable(invalidate):
+        try:
+            invalidate(t.db)
+        except Exception:
+            log.warning("db.invalidate_path failed for tenant %s", t.id, exc_info=True)
+
+
+def _init_tenant_store(t: tenant.Tenant) -> None:
+    t.data.mkdir(parents=True, exist_ok=True)
+    t.recordings.mkdir(parents=True, exist_ok=True)
+    tenant.call(t, db.init)
+
+
+def _clear_tenant_memory(t: tenant.Tenant) -> None:
+    if t.summaries:
+        for stream in t.summaries:
+            try:
+                stream.close()
+            except Exception:
+                pass
+        t.summaries = None
+    t.clients.clear()
+    t.events.clear()
+    t.undo.clear()
+    t.devices.clear()
+    t.pipelines.clear()
+    t.dias.clear()
+
+
+async def register_tenant(tenant_cfg: dict | tenant.Tenant, *, start_tasks: bool = True) -> tenant.Tenant:
+    """Thread- and coroutine-safely hot-mount a tenant at runtime without restarting the server.
+
+    Validates uniqueness, creates data/recordings directories, initializes the tenant's SQLite store,
+    publishes it into ``core.TENANTS``, and (when the server lifespan is running) starts its background
+    task group before returning. Rolls back cleanly on startup failure or task cancellation.
+    """
+    t = tenant.from_config(tenant_cfg)
+    async with _runtime.get_async_lock():
+        with tenant.LOCK:
+            tenant.validate_addition(core.TENANTS, t)
+        await anyio.to_thread.run_sync(_init_tenant_store, t, limiter=threads.DB)
+        with tenant.LOCK:
+            tenant.validate_addition(core.TENANTS, t)
+            core.TENANTS.append(t)
+        tg, _, _ = _runtime.snapshot()
+        if start_tasks and tg is not None:
+            t.started = anyio.Event()
+            t.stopped = anyio.Event()
+            t._start_error = None
+            try:
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                tg.start_soon(run_tenant, t, name=f"tenant:{t.id}")
+                await t.started.wait()
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                if t._start_error is not None:
+                    raise t._start_error
+            except BaseException:
+                with anyio.CancelScope(shield=True):
+                    with tenant.LOCK:
+                        t.closed = True
+                        tenant.unregister(core.TENANTS, t.id)
+                    if t.scope is not None:
+                        t.scope.cancel()
+                    if t.stopped is not None:
+                        with anyio.move_on_after(5.0):
+                            await t.stopped.wait()
+                    await anyio.to_thread.run_sync(_close_tenant_db, t, limiter=threads.DB)
+                    _close_tenant_db(t)
+                    _clear_tenant_memory(t)
+                raise
+    log.info("registered tenant dynamically: %s", t.id)
+    return t
+
+
+async def unregister_tenant(tenant_id: str, *, timeout: float = 5.0) -> tenant.Tenant | None:
+    """Thread- and coroutine-safely hot-unmount a tenant at runtime without restarting the server.
+
+    Marks the tenant closed and removes it from ``core.TENANTS`` under ``tenant.LOCK`` so no new
+    requests or racing WebSockets can attach, cancels its task group, closes active WebSockets, waits
+    for background tasks to finish, closes SQLite handles and streams, and clears in-memory state.
+    Idempotent: returns None if ``tenant_id`` is not registered.
+    """
+    async with _runtime.get_async_lock():
+        with tenant.LOCK:
+            t = tenant.unregister(core.TENANTS, tenant_id)
+            if t is None:
+                return None
+            t.closed = True
+            active_clients = list(t.clients)
+            t.clients.clear()
+        if t.scope is not None:
+            t.scope.cancel()
+        for client_ws in active_clients:
+            try:
+                await client_ws.close(code=4401)
+            except Exception:
+                pass
+        stopped_cleanly = True
+        if t.stopped is not None:
+            with anyio.move_on_after(timeout) as cs:
+                await t.stopped.wait()
+            if cs.cancelled_caught and not t.stopped.is_set():
+                stopped_cleanly = False
+                log.warning(
+                    "unregister_tenant(%s): timed out waiting %.1fs for tenant tasks to stop; deferring teardown",
+                    tenant_id, timeout,
+                )
+        if stopped_cleanly:
+            await anyio.to_thread.run_sync(_close_tenant_db, t, limiter=threads.DB)
+            _close_tenant_db(t)
+            _clear_tenant_memory(t)
+    log.info("unregistered tenant dynamically: %s", tenant_id)
+    return t
+
+
+def register_tenant_sync(tenant_cfg: dict | tenant.Tenant, *, start_tasks: bool = True) -> tenant.Tenant:
+    """Synchronous / cross-thread wrapper for ``register_tenant``."""
+    _, portal, _ = _runtime.snapshot()
+    if portal is not None:
+        return portal.call(functools.partial(register_tenant, tenant_cfg, start_tasks=start_tasks))
+    t = tenant.from_config(tenant_cfg)
+    with tenant.LOCK:
+        tenant.validate_addition(core.TENANTS, t)
+        _init_tenant_store(t)
+        core.TENANTS.append(t)
+    log.info("registered tenant synchronously: %s", t.id)
+    return t
+
+
+def unregister_tenant_sync(tenant_id: str, *, timeout: float = 5.0) -> tenant.Tenant | None:
+    """Synchronous / cross-thread wrapper for ``unregister_tenant``."""
+    _, portal, _ = _runtime.snapshot()
+    if portal is not None:
+        return portal.call(functools.partial(unregister_tenant, tenant_id, timeout=timeout))
+    with tenant.LOCK:
+        t = tenant.unregister(core.TENANTS, tenant_id)
+        if t is None:
+            return None
+        t.closed = True
+        if t.scope is not None:
+            t.scope.cancel()
+        _close_tenant_db(t)
+        _clear_tenant_memory(t)
+    log.info("unregistered tenant synchronously: %s", tenant_id)
+    return t
+
+
 @contextlib.asynccontextmanager
 async def lifespan(app):
     """The process's tasks (the metrics, the balance) and each tenant's (run_tenant), until the server stops: then all
     of them are cancelled."""
     try:
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(supervised, "metrics", metrics_loop, name="metrics")
-            if os.environ.get("STEPFUN_API_KEY"):
-                tg.start_soon(supervised, "balance", balance_loop, name="balance")
-            if monitor.LOOP_STALL_MS > 0:
-                tg.start_soon(supervised, "stalls", loop_stalls, name="stalls")
-            for t in core.TENANTS:
-                tg.start_soon(run_tenant, t, name=f"tenant:{t.id}")
-            yield
-            compute.STOP.set()  # the calls waiting for the infer service (in threads, which a cancel waits for) end
-            tg.cancel_scope.cancel()
+        async with anyio.from_thread.BlockingPortal() as portal:
+            async with anyio.create_task_group() as tg:
+                _runtime.start(tg, portal)
+                try:
+                    tg.start_soon(supervised, "metrics", metrics_loop, name="metrics")
+                    if os.environ.get("STEPFUN_API_KEY"):
+                        tg.start_soon(supervised, "balance", balance_loop, name="balance")
+                    if monitor.LOOP_STALL_MS > 0:
+                        tg.start_soon(supervised, "stalls", loop_stalls, name="stalls")
+                    for t in tenant.snapshot(core.TENANTS):
+                        tg.start_soon(run_tenant, t, name=f"tenant:{t.id}")
+                    yield
+                finally:
+                    _runtime.stop()
+                    compute.STOP.set()  # the calls waiting for the infer service (in threads, which a cancel waits for) end
+                    tg.cancel_scope.cancel()
     except* compute.Stopping:
         pass
     finally:
+        _runtime.stop()
         compute.STOP.clear()
 
 
@@ -106,14 +330,41 @@ async def run_tenant(t: tenant.Tenant):
     """A tenant's loops, each started again after a failure; the tenant's pipelines and live analyses run in its task
     group too, so cancelling t.scope stops all of it."""
     tenant.enter(t)
-    t.recordings.mkdir(parents=True, exist_ok=True)
-    with anyio.CancelScope() as t.scope:
-        async with anyio.create_task_group() as t.tg:
-            for name, fn in (("pipeline", pipelines), ("status", status_loop), ("summary", summary_worker), ("voices", voices_loop), ("late", late_processor),
-                             *((("recap", recap_loop),) if RECAP_AT else ()), *((("store", seal.loop),) if seal.on() else ()),
-                             *((("sound", sounds.loop),) if sounds.on() else ()), *((("quality", quality.loop),) if quality.ON else ())):
-                t.tg.start_soon(supervised, name, fn, name=f"{name}:{t.id}")
-            t.tg.start_soon(search_index.backfill_loop, name=f"fts:{t.id}")
+    if t.stopped is None:
+        t.stopped = anyio.Event()
+    t._start_error = None
+    started_ok = False
+    try:
+        with tenant.LOCK:
+            if t.closed:
+                return
+        t.recordings.mkdir(parents=True, exist_ok=True)
+        with anyio.CancelScope() as t.scope:
+            with tenant.LOCK:
+                if t.closed:
+                    return
+            async with anyio.create_task_group() as t.tg:
+                for name, fn in (("pipeline", pipelines), ("status", status_loop), ("summary", summary_worker), ("voices", voices_loop), ("late", late_processor),
+                                 *((("recap", recap_loop),) if RECAP_AT else ()), *((("store", seal.loop),) if seal.on() else ()),
+                                 *((("sound", sounds.loop),) if sounds.on() else ()), *((("quality", quality.loop),) if quality.ON else ())):
+                    t.tg.start_soon(supervised, name, fn, name=f"{name}:{t.id}")
+                t.tg.start_soon(search_index.backfill_loop, name=f"fts:{t.id}")
+                started_ok = True
+                if t.started is not None:
+                    t.started.set()
+    except Exception as exc:
+        if not started_ok:
+            t._start_error = exc
+        log.exception("tenant %s runtime ended with error", t.id)
+    finally:
+        t.tg = None
+        t.scope = None
+        if t.started is not None:
+            t.started.set()
+        if t.closed:
+            _close_tenant_db(t)
+            _clear_tenant_memory(t)
+        t.stopped.set()
 
 
 async def supervised(name: str, fn):
