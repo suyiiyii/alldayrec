@@ -145,6 +145,18 @@ CREATE TABLE IF NOT EXISTS seg_emb (          -- tenant "seg_emb" only: the voic
 CREATE INDEX IF NOT EXISTS seg_emb_audio ON seg_emb(device, start_ms);  -- trim.py's delete with the audio
 CREATE TABLE IF NOT EXISTS conversation_aliases (old TEXT PRIMARY KEY, new TEXT NOT NULL, labels TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS walls (device TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (device, at));  -- split.py: where a later part starts; late audio never merges across
+CREATE TABLE IF NOT EXISTS curations (       -- curator.py: S1 Curator Agent decisions, tool traces and applied splits
+    id INTEGER PRIMARY KEY, conv TEXT NOT NULL, device TEXT, at TEXT NOT NULL,
+    mode TEXT NOT NULL, curated_depth INTEGER NOT NULL DEFAULT 0,
+    action TEXT NOT NULL,                    -- summary action: extract | keep_and_highlight | dismiss
+    spans TEXT NOT NULL,                     -- JSON list of validated per-span decisions
+    applied_cuts TEXT NOT NULL,              -- JSON list of ISO cut timestamps applied (empty when not split)
+    parts TEXT NOT NULL,                     -- JSON list of resulting conversation IDs (empty when not split)
+    tool_trace TEXT NOT NULL,                -- JSON list of read-only tool calls and compact outputs
+    reason TEXT NOT NULL DEFAULT '',
+    model TEXT, prompt_version INTEGER,
+    unsplit_at TEXT);                        -- non-NULL: rolled back via unsplit_curation()
+CREATE INDEX IF NOT EXISTS curations_conv ON curations(conv);
 CREATE TABLE IF NOT EXISTS timelines (conversation TEXT PRIMARY KEY, body TEXT NOT NULL);  -- the live analysis as it stood at the close
 CREATE TABLE IF NOT EXISTS feedback (conv TEXT NOT NULL, at TEXT NOT NULL, text TEXT NOT NULL);  -- what the owner says a summary got wrong, read back in batches
 CREATE TABLE IF NOT EXISTS todo_marks (       -- 完成 / 不对 on one todo (todo_ids), at: when; a row dropped is the undo
@@ -191,7 +203,7 @@ CREATE TABLE IF NOT EXISTS device_gain (      -- gain.py: a device's gain from s
     source TEXT NOT NULL, note TEXT,          -- (none: 0). source: manual (set by hand), reported (by its client)
     PRIMARY KEY (device, since_ms, source));
 CREATE TABLE IF NOT EXISTS calls (            -- every ASR and LLM call: how it went and what it took, never what it said.
-    at TEXT NOT NULL, kind TEXT NOT NULL,     -- kind: final, draft (ASR); summary, split, hints, profile, recap, resolve, todo_gate, live, ask (LLM)
+    at TEXT NOT NULL, kind TEXT NOT NULL,     -- kind: final, draft (ASR); summary, split, curate, curate_sentinel, hints, profile, recap, resolve, todo_gate, live, ask (LLM)
     engine TEXT NOT NULL, device TEXT,        -- engine: the provider or model; device: whose audio (ASR)
     ms INTEGER NOT NULL, error TEXT,          -- error: NULL when it answered, else its class, code and first words
     audio_s REAL, sent_s REAL,                -- ASR: the window, and what was sent of it (silences squeezed)
@@ -292,6 +304,8 @@ def init():
         conn().execute("ALTER TABLE late_spans ADD COLUMN seam_ms INTEGER")
     if "stops" not in {r[1] for r in conn().execute("PRAGMA table_info(late_spans)")}:
         conn().execute("ALTER TABLE late_spans ADD COLUMN stops INTEGER NOT NULL DEFAULT 0")
+    if "unsplit_at" not in {r[1] for r in conn().execute("PRAGMA table_info(curations)")}:
+        conn().execute("ALTER TABLE curations ADD COLUMN unsplit_at TEXT")
     from alldayrec import bank  # 11-09: a name's samples, for a store from before them or written by code before them
     for (name,) in conn().execute("SELECT p.name FROM people p LEFT JOIN people_samples s ON s.name = p.name "
                                   "WHERE s.n IS NOT p.n").fetchall():
@@ -2708,3 +2722,40 @@ def balance(provider: str, days: int = 7) -> dict | None:
     per_day = spent / span if span >= 0.5 else None  # half a day at least: an hour's step says little
     return {"at": rs[-1][0], "cny": rs[-1][1], "per_day": per_day and round(per_day, 2),
             "days_left": round(rs[-1][1] / per_day, 1) if per_day else None}
+
+
+def add_curation(conv: str, device: str | None, mode: str, curated_depth: int, action: str, spans: list[dict],
+                 applied_cuts: list[str], parts: list[str], tool_trace: list[dict], reason: str = "",
+                 model: str | None = None, prompt_version: int | None = None,
+                 c: sqlite3.Connection | None = None) -> int:
+    """Record one Curator Agent audit decision (curator.py)."""
+    cur = (c or conn()).execute(
+        "INSERT INTO curations (conv, device, at, mode, curated_depth, action, spans, applied_cuts, parts, tool_trace, reason, model, prompt_version) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (conv, device, dt.datetime.now().isoformat(timespec="seconds"), mode, curated_depth, action,
+         json.dumps(spans, ensure_ascii=False), json.dumps(applied_cuts, ensure_ascii=False),
+         json.dumps(parts, ensure_ascii=False), json.dumps(tool_trace, ensure_ascii=False),
+         reason, model, prompt_version),
+    )
+    return cur.lastrowid
+
+
+def mark_curation_unsplit(curation_id: int, c: sqlite3.Connection | None = None) -> None:
+    """Mark a curation record as rolled back so repeated unsplit_curation calls stay idempotent."""
+    (c or conn()).execute(
+        "UPDATE curations SET unsplit_at = ? WHERE id = ?",
+        (dt.datetime.now().isoformat(timespec="seconds"), curation_id),
+    )
+
+
+def curations(conv_id: str | None = None) -> list[dict]:
+    """Curator Agent audit records, newest first; filtered by conversation ID when given."""
+    q = "SELECT * FROM curations WHERE conv = ? ORDER BY id DESC" if conv_id else "SELECT * FROM curations ORDER BY id DESC"
+    args = (conv_id,) if conv_id else ()
+    out = []
+    for r in conn().execute(q, args).fetchall():
+        d = dict(r)
+        for k in ("spans", "applied_cuts", "parts", "tool_trace"):
+            d[k] = json.loads(d[k])
+        out.append(d)
+    return out
