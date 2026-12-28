@@ -1188,6 +1188,8 @@ async def curate(
     res["tool_trace"] = tool_trace
     res["model"] = model_name
     if res["applied"] and res["parts"]:
+        from alldayrec import episodes
+        await episodes.broadcast_invalidated()
         for p in res["parts"]:
             enqueue_summary(p)
             await ws.broadcast({"type": "conversation", **p})
