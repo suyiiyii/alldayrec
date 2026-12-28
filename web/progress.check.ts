@@ -143,6 +143,7 @@ try {
         { ...live, device: "recorder-spare", standby: "recorder-demo" },
       ],
     };
+    Object.assign(status, { device: live.device, final_latency_s: 2.5, behind_s: 0 });
     pageI18n.global.locale.value = locale;
     const root = node("root");
     const app = renderer.createApp(Page);
@@ -167,6 +168,29 @@ try {
     const spare = cards.find((c) => text(c).includes("recorder-spare"))!;
     assert.match(text(spare), locale === "zh" ? /和 recorder-demo 在同一处/ : /With recorder-demo/);
     assert.doesNotMatch(text(recorder), /在同一处|With recorder/);
+    // New audio is still arriving, but a minute of this recorder's audio awaits finalization.
+    const checkFinal = (seconds: number, bad: boolean) => {
+      const sec = (n: number) => pageI18n.global.t("common.sec", { n });
+      const expected = pageI18n.global.t("progress.finalVal", { v: sec(2.5), b: sec(seconds) });
+      const find = (n: Node): Node[] => (n.text === expected ? [n] : n.children.flatMap(find));
+      const [line] = find(sections(root)[0]);
+      assert.ok(line, expected);
+      assert.equal(String(line.props.class ?? "").split(" ").includes("bad"), bad);
+    };
+    checkFinal(60, true);
+    // A pause still counts as recording for two minutes. No audio is left on this recorder.
+    sockets.at(-1)!.onmessage!({
+      data: JSON.stringify({
+        ...status,
+        type: "status",
+        behind_s: 88.3,
+        devices: status.devices.map((d) =>
+          d.device === live.device ? { ...d, left_s: 0, queued: 0 } : d,
+        ),
+      }),
+    });
+    await nextTick();
+    checkFinal(0, false);
     app.unmount();
     const history = node("root");
     Object.assign(status, {
