@@ -577,6 +577,126 @@ enum Capture {
   }
 }
 
+/// Bounded short-interval foreground retry scheduler for iOS phone-microphone recovery (Recorder.swift Slicer and
+/// post-kill cold-start recovery): retries after transient AVAudioSession route teardown errors (0.5 s, 1.5 s, 3.0 s),
+/// deduplicates back-to-back foreground signals, and invalidates in-flight callbacks via a generation counter so manual
+/// stop, backgrounding, or a new interruption can never accidentally restart recording.
+struct MicResumeRetry: Equatable {
+  static let delays: [TimeInterval] = [0.5, 1.5, 3.0]
+  static let dedupWindow: TimeInterval = 0.25
+
+  private(set) var attempt = 0
+  private(set) var generation: UInt64 = 0
+  private(set) var active = false
+  private var lastAttemptAt: TimeInterval?
+
+  /// Starts a fresh retry cycle and returns its generation token, or nil when an identical non-forced cycle already
+  /// attempted within `dedupWindow` (e.g. `didBecomeActive` followed immediately by Flutter's `foreground(true)`).
+  mutating func beginCycle(now: TimeInterval, force: Bool = false) -> UInt64? {
+    if !force, active, let last = lastAttemptAt, now - last < Self.dedupWindow { return nil }
+    generation &+= 1
+    attempt = 0
+    active = false
+    lastAttemptAt = now
+    return generation
+  }
+
+  /// Schedules the next delayed retry when still in foreground and eligible, or ends the cycle once attempts are spent.
+  mutating func nextDelay(foreground: Bool, canRetry: Bool, now: TimeInterval) -> (delay: TimeInterval, generation: UInt64)? {
+    lastAttemptAt = now
+    guard foreground, canRetry, attempt < Self.delays.count else {
+      active = false
+      return nil
+    }
+    let delay = Self.delays[attempt]
+    attempt += 1
+    active = true
+    return (delay, generation)
+  }
+
+  func isValid(_ gen: UInt64, foreground: Bool, canRetry: Bool) -> Bool {
+    gen == generation && foreground && canRetry
+  }
+
+  mutating func cancel() {
+    generation &+= 1
+    attempt = 0
+    active = false
+    lastAttemptAt = nil
+  }
+}
+
+/// Policy for the local interruption reminder notification on iOS phone-microphone recording: debounces brief
+/// interruptions via a system-scheduled 30 s trigger (survives background suspension/kill during a call), upgrades to
+/// immediate delivery when background auto-resume fails after the interruption ends, deduplicates on a single fixed
+/// identifier, suppresses the OS banner while already in foreground, and clears on recovery or manual stop.
+struct MicInterruptNotice: Equatable {
+  static let identifier = "alldayrec.mic.interrupted"
+  static let debounceSeconds: TimeInterval = 30
+
+  enum Action: Equatable {
+    case none
+    case schedule(delay: TimeInterval)
+    case deliverNow
+    case clear
+  }
+
+  private(set) var episodeAt: Int64?
+  private(set) var immediateSentForEpisode: Int64?
+
+  static func copy(zh: Bool) -> (title: String, body: String) {
+    zh
+      ? ("录音已暂停", "录音已被打断暂停，点击回到 App 续录")
+      : ("Recording paused", "Recording was interrupted and paused. Tap to return to the app and resume.")
+  }
+
+  static func shouldPresentInForeground(identifier: String) -> Bool {
+    identifier != Self.identifier
+  }
+
+  mutating func onInterruptionBegan(at: Int64) -> Action {
+    guard episodeAt != at else { return .none }
+    episodeAt = at
+    return .schedule(delay: Self.debounceSeconds)
+  }
+
+  mutating func onResumeFailed(at: Int64, foreground: Bool) -> Action {
+    guard !foreground else { return .none }
+    guard immediateSentForEpisode != at else { return .none }
+    episodeAt = at
+    immediateSentForEpisode = at
+    return .deliverNow
+  }
+
+  mutating func onRecoveredOrStopped() -> Action {
+    episodeAt = nil
+    immediateSentForEpisode = nil
+    return .clear
+  }
+}
+
+/// Persisted active phone-microphone recovery decision at launch (after iOS reclaims the app in the background).
+enum MicKillRecovery {
+  enum LaunchAction: Equatable {
+    case none
+    case clearStale
+    case autoRecoverNow
+    case deferUntilForeground
+  }
+
+  static func launchAction(wasActive: Bool, source: String?, hasCredentials: Bool, foreground: Bool) -> LaunchAction {
+    guard wasActive, source != "ble" else { return .none }
+    guard hasCredentials else { return .clearStale }
+    return foreground ? .autoRecoverNow : .deferUntilForeground
+  }
+
+  static func recoveryNote(code: String, at: Int64, detail: String? = nil) -> [String: Any] {
+    var out: [String: Any] = ["code": code, "at": at]
+    if let detail, !detail.isEmpty { out["detail"] = detail }
+    return out
+  }
+}
+
 extension Store {
   /// A queued file's start (unix ms), sample count, BLE recorder and capture gain: <start>_g<dB>_<n>.ogg for the
   /// microphone's, the gain it was recorded with (nil in a name from an app before: sent without one), or

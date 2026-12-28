@@ -992,4 +992,63 @@ do {
   check(Store.pieceSeconds(write("1800000000007.aac", [])), nil, "legacy AAC without n")
 }
 
+// MicResumeRetry: bounded foreground backoff [0.5, 1.5, 3.0], dedup, and cancellation on manual stop / background.
+do {
+  var r = MicResumeRetry()
+  let t0 = r.beginCycle(now: 100.0)
+  check(t0 != nil, true, "first cycle starts")
+  let d1 = r.nextDelay(foreground: true, canRetry: true, now: 100.01)
+  check(d1?.delay, 0.5, "retry 1 delay is 0.5 s")
+  check(r.active, true, "retry active after scheduling")
+  check(r.beginCycle(now: 100.10, force: false), nil, "duplicate foreground trigger within 0.25 s is deduped")
+  check(r.isValid(d1!.generation, foreground: true, canRetry: true), true, "token valid in foreground")
+  check(r.isValid(d1!.generation, foreground: false, canRetry: true), false, "token invalid once backgrounded")
+  check(r.isValid(d1!.generation, foreground: true, canRetry: false), false, "token invalid once stopped or recovered")
+  let d2 = r.nextDelay(foreground: true, canRetry: true, now: 100.51)
+  check(d2?.delay, 1.5, "retry 2 delay is 1.5 s")
+  let d3 = r.nextDelay(foreground: true, canRetry: true, now: 102.01)
+  check(d3?.delay, 3.0, "retry 3 delay is 3.0 s")
+  let d4 = r.nextDelay(foreground: true, canRetry: true, now: 105.01)
+  check(d4 == nil, true, "bounded after 3 delayed retries")
+  check(r.active, false, "inactive once exhausted")
+
+  // Manual stop cancels in-flight generation so stale timer callbacks never restart recording.
+  let t1 = r.beginCycle(now: 200.0, force: true)!
+  let pending = r.nextDelay(foreground: true, canRetry: true, now: 200.01)!
+  r.cancel()
+  check(r.active, false, "cancel clears active")
+  check(r.isValid(t1, foreground: true, canRetry: true), false, "cancelled generation is rejected")
+  check(r.isValid(pending.generation, foreground: true, canRetry: true), false, "cancelled retry token is rejected")
+  // Forced retry always starts a fresh cycle even within dedupWindow.
+  let t2 = r.beginCycle(now: 200.05, force: true)!
+  _ = r.nextDelay(foreground: true, canRetry: true, now: 200.06)
+  let t3 = r.beginCycle(now: 200.10, force: true)
+  check(t3 != nil && t3 != t2, true, "force starts fresh cycle")
+}
+
+// MicInterruptNotice: 30 s debounce on began, immediate on background resume failure, suppressed in foreground, cleared on recovery/stop.
+do {
+  var n = MicInterruptNotice()
+  check(n.onInterruptionBegan(at: 1000), .schedule(delay: 30), "began schedules 30 s debounced notice")
+  check(n.onInterruptionBegan(at: 1000), .none, "duplicate began for same episode is ignored")
+  check(n.onResumeFailed(at: 1000, foreground: true), .none, "foreground resume failure does not pop return-to-app notice")
+  check(n.onResumeFailed(at: 1000, foreground: false), .deliverNow, "background resume failure notifies immediately")
+  check(n.onResumeFailed(at: 1000, foreground: false), .none, "immediate failure notice fires at most once per episode")
+  check(n.onRecoveredOrStopped(), .clear, "recovery or stop withdraws pending and delivered notices")
+  check(n.onInterruptionBegan(at: 2000), .schedule(delay: 30), "next interruption episode schedules again")
+  check(MicInterruptNotice.shouldPresentInForeground(identifier: MicInterruptNotice.identifier), false, "suppressed in foreground")
+  check(MicInterruptNotice.shouldPresentInForeground(identifier: "other.notice"), true, "other notices unaffected")
+  check(MicInterruptNotice.copy(zh: true).body, "录音已被打断暂停，点击回到 App 续录", "Chinese notice body")
+  check(MicInterruptNotice.copy(zh: false).body.contains("resume"), true, "English notice body")
+}
+
+// MicKillRecovery: persisted active mic launch decisions.
+do {
+  check(MicKillRecovery.launchAction(wasActive: false, source: "mic", hasCredentials: true, foreground: true), .none, "inactive mic")
+  check(MicKillRecovery.launchAction(wasActive: true, source: "ble", hasCredentials: true, foreground: true), .none, "ble handled by startLink")
+  check(MicKillRecovery.launchAction(wasActive: true, source: "mic", hasCredentials: false, foreground: true), .clearStale, "signed out clears stale active")
+  check(MicKillRecovery.launchAction(wasActive: true, source: "mic", hasCredentials: true, foreground: true), .autoRecoverNow, "foreground relaunch auto-recovers")
+  check(MicKillRecovery.launchAction(wasActive: true, source: "mic", hasCredentials: true, foreground: false), .deferUntilForeground, "background relaunch defers until foreground")
+}
+
 print("storecheck ok")

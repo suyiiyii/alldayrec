@@ -1654,4 +1654,25 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get beanBleSlowReconnectNotConnected => '录音豆当前未连接，无需重新连接';
+
+  @override
+  String get micResumingTitle => '正在恢复手机麦克风录音…';
+
+  @override
+  String get micResumingBody => '正在自动重新激活麦克风，请稍候。';
+
+  @override
+  String get micInterruptedBannerTitle => '录音已被打断暂停';
+
+  @override
+  String get micKilledBannerTitle => '上次录音被系统中断';
+
+  @override
+  String get micKilledBody => 'App 在后台被系统回收，未能自动恢复录音，点击即可一键续录。';
+
+  @override
+  String get micKilledPermissionBody => '重新打开 App 后未能自动续录，请确认麦克风权限后点击续录。';
+
+  @override
+  String get micResumeNow => '一键续录';
 }

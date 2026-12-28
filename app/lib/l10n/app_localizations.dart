@@ -2899,6 +2899,48 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'录音豆当前未连接，无需重新连接'**
   String get beanBleSlowReconnectNotConnected;
+
+  /// No description provided for @micResumingTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在恢复手机麦克风录音…'**
+  String get micResumingTitle;
+
+  /// No description provided for @micResumingBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在自动重新激活麦克风，请稍候。'**
+  String get micResumingBody;
+
+  /// No description provided for @micInterruptedBannerTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音已被打断暂停'**
+  String get micInterruptedBannerTitle;
+
+  /// No description provided for @micKilledBannerTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'上次录音被系统中断'**
+  String get micKilledBannerTitle;
+
+  /// No description provided for @micKilledBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'App 在后台被系统回收，未能自动恢复录音，点击即可一键续录。'**
+  String get micKilledBody;
+
+  /// No description provided for @micKilledPermissionBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'重新打开 App 后未能自动续录，请确认麦克风权限后点击续录。'**
+  String get micKilledPermissionBody;
+
+  /// No description provided for @micResumeNow.
+  ///
+  /// In zh, this message translates to:
+  /// **'一键续录'**
+  String get micResumeNow;
 }
 
 class _AppLocalizationsDelegate

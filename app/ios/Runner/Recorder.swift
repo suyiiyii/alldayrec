@@ -1,6 +1,7 @@
 // iOS counterpart of RecorderService.kt + Slicer: the microphone stays open under the `audio` background mode,
 // the stream is cut into Ogg Opus pieces (a piece cut short by a kill still decodes) and uploaded in order.
-// iOS has no START_STICKY: after a kill, the next launch uploads what was left and the owner restarts by hand.
+// iOS has no START_STICKY: after a kill, the next launch uploads what was left and automatically recovers an active
+// phone-microphone recording (or surfaces a one-tap resume banner if permission or the audio session is blocked).
 // With the BLE recorder as the source (Ble.swift) the microphone stays off: the link makes the pieces, and it comes back
 // by itself at launch, also when iOS relaunches the app in the background for the recorder.
 import ActivityKit
@@ -9,6 +10,7 @@ import CoreBluetooth
 import Flutter
 import MetricKit
 import UIKit
+import UserNotifications
 
 enum Recorder {
   static var slicer: Slicer?
@@ -20,6 +22,18 @@ enum Recorder {
   static var interruptedAt: Int64?
   static var foregroundApp = true
   static var messenger: FlutterBinaryMessenger?  // for a deep link from the Live Activity while the app runs
+  /// Post-kill phone-microphone recovery state: non-nil when mic recording was active before iOS terminated the app
+  /// and auto-recovery has not yet succeeded (e.g. audio session still busy or mic permission revoked).
+  private static var micRecovery: [String: Any]?
+  private static var micRecoveryPending = false
+  private static var micRecoveryAt: Int64 = 0
+  private static var micRecoveryRetry = MicResumeRetry()
+  private static var micRecoveryWork: DispatchWorkItem?
+  private static var lifecycleObservers: [NSObjectProtocol] = []
+  private static var noticeGeneration: UInt64 = 0  // main: invalidates stale async notification callbacks
+  private static var hasCredentials: Bool {
+    !(defaults.string(forKey: "server") ?? "").isEmpty && !(defaults.string(forKey: "token") ?? "").isEmpty
+  }
   /// The device's conversation from the latest upload's answer (`talk`, SU-776), and when it came (wall ms).
   @Shared static var talk: [String: Any]? = nil
   @Shared static var talkAt: Int64 = 0
@@ -38,13 +52,10 @@ enum Recorder {
       switch call.method {
       case "start": result(start(a).map { FlutterError(code: "start", message: $0, details: nil) })
       case "stop": stop(); result(nil)
+      case "resume": result(resumeMicFromUser())
       case "foreground":
         let on = a["on"] as? Bool ?? true
-        if on != foregroundApp { DeviceLog.app(DeviceLog.mine(), on ? "foreground" : "background", on ? "App 回到前台" : "App 进了后台") }
-        foregroundApp = on
-        slicer?.foreground = foregroundApp
-        if foregroundApp { slicer?.resume() }  // a recording the system stopped and did not give back (from the background iOS may refuse)
-        if #available(iOS 17.0, *), on { Glance.tick(urgent: true) }  // coming back to the front can start or renew the Live Activity
+        setForegroundApp(on, urgentGlance: true)
         result(nil)
       case "slices": slices(a); result(nil)
       case "status": result(status())
@@ -80,6 +91,15 @@ enum Recorder {
       case "account":  // settings saved (a new server or token, a scan to sign in again): the queue goes there now, a refused
         // one tries again (Uploader.haltedAt); with a recorder as the source no start would bring them
         for k in ["server", "token"] { defaults.set(a[k] as? String ?? "", forKey: k) }
+        if !hasCredentials {
+          cancelMicRecoveryRetry()
+          micRecoveryPending = false
+          micRecovery = nil
+          defaults.set(false, forKey: "active")
+          defaults.removeObject(forKey: "micActiveAt")
+          if uploader?.note?["code"] as? String == "killed" { uploader?.note = nil }
+          applyNotice(.clear)
+        }
         if let u = uploader {
           u.server = a["server"] as? String ?? ""
           u.token = a["token"] as? String ?? ""
@@ -265,6 +285,8 @@ enum Recorder {
             "slice": slicer?.sliceS() ?? (l != nil || b != nil ? sliceS() : nil) ?? NSNull(), "error": slicer?.error ?? NSNull(), "sent": uploader?.sent ?? NSNull(),
             "pending": q.count, "pendingBytes": bytes, "oldest": q.first.flatMap { Store.piece($0)?.start } ?? NSNull(),
             "note": uploader?.note ?? NSNull(), "interruptedAt": interruptedAt ?? NSNull(),
+            "micRetrying": (slicer?.isRetrying ?? false) || micRecoveryRetry.active,
+            "micRecovery": micRecovery ?? NSNull(),
             "uploadFails": uploader?.uploadFails ?? 0, "uploadHaltedAt": uploader?.haltedAt ?? 0,
             "source": (slicer != nil ? "mic" : l != nil || b != nil ? "ble" : nil) ?? NSNull(), "link": l?.state ?? b?.state ?? NSNull(),
             "connected": l?.state["code"] as? String == "connected" || b?.connected == true, "tag": l?.tag ?? b?.name ?? NSNull(),
@@ -316,13 +338,26 @@ enum Recorder {
     defaults.set(a["foreground"] as? Int ?? 1, forKey: "foreground")
     defaults.set(a["background"] as? Int ?? 20, forKey: "background")
     if defaults.string(forKey: "source") == "ble" {
+      cancelMicRecoveryRetry()
+      micRecoveryPending = false
+      micRecovery = nil
+      applyNotice(.clear)
+      if uploader?.note?["code"] as? String == "killed" { uploader?.note = nil }
+      defaults.removeObject(forKey: "micActiveAt")
       startLink()
     } else {
       let s = Slicer(dir: dir, fgS: a["foreground"] as? Int ?? 1, bgS: a["background"] as? Int ?? 20)
-      s.foreground = foregroundApp
+      s.setForeground(foregroundApp)
       do { try s.start() } catch { return "\(error)" }
+      cancelMicRecoveryRetry()
+      micRecoveryPending = false
+      micRecovery = nil
+      applyNotice(.clear)
+      if uploader?.note?["code"] as? String == "killed" { uploader?.note = nil }
       slicer = s
+      defaults.set(now(), forKey: "micActiveAt")
       Awake.hold("mic", true)  // the page is meant to be watched
+      if foregroundApp { requestMicNotificationPermissionIfNeeded() }
     }
     interruptedAt = nil
     defaults.set(true, forKey: "active")
@@ -354,6 +389,12 @@ enum Recorder {
 
   private static func stop() {
     defaults.set(false, forKey: "active")
+    defaults.removeObject(forKey: "micActiveAt")
+    cancelMicRecoveryRetry()
+    micRecoveryPending = false
+    micRecovery = nil
+    if uploader?.note?["code"] as? String == "killed" { uploader?.note = nil }
+    applyNotice(.clear)
     if defaults.object(forKey: "endAt") == nil {  // set already: the recording stopped earlier, at a gap (gap(from:))
       defaults.set(now(), forKey: "endAt")  // sent after the last piece, also by a later launch if this one is killed first
     }
@@ -402,6 +443,192 @@ enum Recorder {
     defaults.removeObject(forKey: "endAt")
   }
 
+  /// Request local notification permission once when the user explicitly starts phone-microphone recording in the
+  /// foreground, so interruption reminders can fire if a call or VoIP app pauses recording in the background.
+  private static func requestMicNotificationPermissionIfNeeded() {
+    let center = UNUserNotificationCenter.current()
+    center.getNotificationSettings { settings in
+      guard settings.authorizationStatus == .notDetermined else { return }
+      center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+  }
+
+  /// Apply a MicInterruptNotice policy action to UNUserNotificationCenter (fixed identifier for deduplication).
+  /// Monotonic `noticeGeneration` ensures an earlier async `getNotificationSettings` callback cannot post a ghost
+  /// notification after `.clear` or overwrite an immediate `.deliverNow` with an older delayed trigger.
+  static func applyNotice(_ action: MicInterruptNotice.Action) {
+    if !Thread.isMainThread { DispatchQueue.main.async { applyNotice(action) }; return }
+    let center = UNUserNotificationCenter.current()
+    let id = MicInterruptNotice.identifier
+    switch action {
+    case .none:
+      return
+    case .clear:
+      noticeGeneration &+= 1
+      center.removePendingNotificationRequests(withIdentifiers: [id])
+      center.removeDeliveredNotifications(withIdentifiers: [id])
+    case .schedule(let delay):
+      noticeGeneration &+= 1
+      scheduleInterruptNotice(center: center, id: id, delay: delay, gen: noticeGeneration)
+    case .deliverNow:
+      noticeGeneration &+= 1
+      scheduleInterruptNotice(center: center, id: id, delay: nil, gen: noticeGeneration)
+    }
+  }
+
+  private static func scheduleInterruptNotice(center: UNUserNotificationCenter, id: String, delay: TimeInterval?, gen: UInt64) {
+    center.getNotificationSettings { settings in
+      let allowed: Bool
+      switch settings.authorizationStatus {
+      case .authorized, .provisional, .ephemeral: allowed = true
+      default: allowed = false
+      }
+      guard allowed else { return }
+      DispatchQueue.main.async {
+        guard gen == noticeGeneration else { return }
+        let zh = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+        let copy = MicInterruptNotice.copy(zh: zh)
+        let content = UNMutableNotificationContent()
+        content.title = copy.title
+        content.body = copy.body
+        content.sound = .default
+        let trigger: UNNotificationTrigger? = delay.map { UNTimeIntervalNotificationTrigger(timeInterval: max(1, $0), repeats: false) }
+        center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
+      }
+    }
+  }
+
+  /// Called when the user taps the local interruption reminder notification: clear it and trigger immediate recovery.
+  static func handleMicInterruptNotificationTap() {
+    let work = {
+      applyNotice(.clear)
+      setForegroundApp(true, forceRecover: true)
+    }
+    if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+  }
+
+  /// Unified foreground/background state transition shared by Flutter's `foreground` channel and UIKit lifecycle
+  /// notifications so `DeviceLog` never misses a transition regardless of which signal arrives first.
+  private static func setForegroundApp(_ on: Bool, urgentGlance: Bool = false, forceRecover: Bool = false) {
+    if on != foregroundApp {
+      DeviceLog.app(DeviceLog.mine(), on ? "foreground" : "background", on ? "App 回到前台" : "App 进了后台")
+    }
+    foregroundApp = on
+    slicer?.setForeground(foregroundApp)
+    if foregroundApp {
+      onForeground(force: forceRecover)
+    } else {
+      cancelMicRecoveryRetry()
+    }
+    if #available(iOS 17.0, *), on, urgentGlance { Glance.tick(urgent: true) }
+  }
+
+  /// Triggered from UIApplication.didBecomeActive, Flutter foreground(true), or a notification tap: reliably resumes
+  /// an interrupted live mic slicer or recovers an active mic session after an iOS background kill.
+  private static func onForeground(force: Bool) {
+    if let s = slicer, s.isInterrupted {
+      s.resume(retryInForeground: true, force: force)
+    } else if slicer == nil && link == nil && bean == nil && micRecoveryPending {
+      recoverMicAfterKill(force: force)
+    }
+  }
+
+  /// Explicit user tap on the in-app "Resume recording" CTA (live interrupted slicer or post-kill recovery).
+  private static func resumeMicFromUser() -> Bool {
+    if let s = slicer, s.isInterrupted {
+      s.resume(retryInForeground: true, force: true)
+      return !s.isInterrupted
+    }
+    if slicer == nil && link == nil && bean == nil && micRecoveryPending {
+      recoverMicAfterKill(force: true)
+      return slicer != nil
+    }
+    return false
+  }
+
+  private static func cancelMicRecoveryRetry() {
+    micRecoveryWork?.cancel()
+    micRecoveryWork = nil
+    micRecoveryRetry.cancel()
+  }
+
+  /// Attempts to automatically restart phone-microphone recording after the process was terminated while mic recording
+  /// was active. Uses the same bounded short-interval foreground backoff as Slicer.resume() for transient AVAudioSession
+  /// errors, and leaves `micRecovery` set (with `active` still true) if blocked so the UI shows a one-tap resume banner.
+  private static func recoverMicAfterKill(force: Bool) {
+    guard micRecoveryPending, slicer == nil, link == nil, bean == nil, hasCredentials,
+          defaults.bool(forKey: "active"), defaults.string(forKey: "source") != "ble", foregroundApp else { return }
+    if AVAudioSession.sharedInstance().recordPermission != .granted {
+      cancelMicRecoveryRetry()
+      micRecovery = MicKillRecovery.recoveryNote(code: "killedPermission", at: micRecoveryAt)
+      DeviceLog.app(DeviceLog.mine(), "killed", "上次手机麦克风录音被系统终止，当前无麦克风权限无法自动恢复", level: "warn")
+      endAfterQueue()
+      return
+    }
+    guard let gen = micRecoveryRetry.beginCycle(now: ProcessInfo.processInfo.systemUptime, force: force) else { return }
+    micRecoveryWork?.cancel()
+    micRecoveryWork = nil
+    attemptMicRecovery(gen: gen)
+  }
+
+  private static func attemptMicRecovery(gen: UInt64) {
+    guard micRecoveryPending, slicer == nil, link == nil, bean == nil, hasCredentials,
+          defaults.bool(forKey: "active"), defaults.string(forKey: "source") != "ble" else {
+      cancelMicRecoveryRetry()
+      return
+    }
+    let fgRaw = defaults.integer(forKey: "foreground"), bgRaw = defaults.integer(forKey: "background")
+    let s = Slicer(dir: dir, fgS: fgRaw > 0 ? fgRaw : 1, bgS: bgRaw > 0 ? bgRaw : 20)
+    s.setForeground(foregroundApp)
+    do {
+      try s.start()
+      cancelMicRecoveryRetry()
+      slicer = s
+      Awake.hold("mic", true)
+      micRecoveryPending = false
+      micRecovery = nil
+      interruptedAt = micRecoveryAt
+      defaults.set(now(), forKey: "micActiveAt")
+      defaults.removeObject(forKey: "endAt")
+      defaults.removeObject(forKey: "endDevice")
+      if uploader?.note?["code"] as? String == "killed" { uploader?.note = nil }
+      applyNotice(.clear)
+      DeviceLog.app(DeviceLog.mine(), "mic_recovered", "上次手机麦克风录音被系统终止，重新打开 App 后已自动恢复")
+      upload()
+      if #available(iOS 17.0, *) { Glance.tick(urgent: true) }
+    } catch {
+      micRecovery = MicKillRecovery.recoveryNote(code: "killed", at: micRecoveryAt, detail: error.localizedDescription)
+      let canRetry = micRecoveryPending && slicer == nil && hasCredentials && defaults.bool(forKey: "active")
+      if let next = micRecoveryRetry.nextDelay(foreground: foregroundApp, canRetry: canRetry, now: ProcessInfo.processInfo.systemUptime) {
+        let work = DispatchWorkItem {
+          micRecoveryWork = nil
+          guard micRecoveryRetry.isValid(next.generation, foreground: foregroundApp,
+                                         canRetry: micRecoveryPending && slicer == nil && hasCredentials && defaults.bool(forKey: "active")) else { return }
+          attemptMicRecovery(gen: next.generation)
+        }
+        micRecoveryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + next.delay, execute: work)
+      } else {
+        if Uploader.pending(dir) > 0 { uploader?.note = ["code": "killed", "count": Uploader.pending(dir)] }
+        DeviceLog.app(DeviceLog.mine(), "killed", "上次用手机麦克风录音时被系统终止，自动恢复失败：\(error.localizedDescription)", level: "warn")
+        endAfterQueue()
+      }
+    }
+  }
+
+  private static func installLifecycleObservers() {
+    guard lifecycleObservers.isEmpty else { return }
+    let nc = NotificationCenter.default
+    lifecycleObservers = [
+      nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+        setForegroundApp(true)
+      },
+      nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+        setForegroundApp(false)
+      },
+    ]
+  }
+
   /// At launch (AppDelegate, before any UI: iOS may be relaunching the app in the background for the BLE recorder): a
   /// piece being written when the process died still decodes up to its last page; send what is left over. The BLE link
   /// comes back by itself: the recorder records anyway, and the link is always on (Android's sticky service).
@@ -421,6 +648,7 @@ enum Recorder {
     }
     DeviceLog.start(dir: dir.deletingLastPathComponent(), prefs: defaults)
     foregroundApp = UIApplication.shared.applicationState != .background
+    installLifecycleObservers()
     // what the app says of itself: this launch (in the background: iOS brought it back for the
     // recorder, state restoration: BleLink's restore event says what it kept), how its processes ended and crashed
     // (MetricKit, a day later), what it may do
@@ -437,21 +665,41 @@ enum Recorder {
       }
     }
     if #available(iOS 17.0, *) { Glance.run() }
-    if defaults.bool(forKey: "active") && defaults.string(forKey: "source") == "ble" {
+    let wasActive = defaults.bool(forKey: "active")
+    let source = defaults.string(forKey: "source")
+    if wasActive && source == "ble" {
       startLink()
       upload()
       return
     }
-    guard defaults.bool(forKey: "active") || Uploader.pending(dir) > 0 || defaults.object(forKey: "endAt") != nil else { return }
-    let killed = defaults.bool(forKey: "active")
-    defaults.set(false, forKey: "active")
-    upload()
-    if killed {
-      uploader?.note = ["code": "killed", "count": Uploader.pending(dir)]
-      DeviceLog.app(DeviceLog.mine(), "killed", "上次用手机麦克风录音时被系统终止，没有自动恢复", level: "warn")
-      if last > 0 { defaults.set(last, forKey: "endAt") }  // close the conversation the kill left open
+    switch MicKillRecovery.launchAction(wasActive: wasActive, source: source, hasCredentials: hasCredentials, foreground: foregroundApp) {
+    case .none:
+      guard Uploader.pending(dir) > 0 || defaults.object(forKey: "endAt") != nil else { return }
+      upload()
+      endAfterQueue()
+    case .clearStale:
+      defaults.set(false, forKey: "active")
+      defaults.removeObject(forKey: "micActiveAt")
+      guard Uploader.pending(dir) > 0 || defaults.object(forKey: "endAt") != nil else { return }
+      upload()
+      endAfterQueue()
+    case .deferUntilForeground:
+      // Keep `active == true` so returning to the foreground auto-recovers without losing the user's recording intent.
+      let savedAt = (defaults.object(forKey: "micActiveAt") as? NSNumber)?.int64Value ?? 0
+      micRecoveryPending = true
+      micRecoveryAt = last > 0 ? last : (savedAt > 0 ? savedAt : now())
+      micRecovery = MicKillRecovery.recoveryNote(code: "killed", at: micRecoveryAt)
+      upload()
+      if last > 0 { defaults.set(last, forKey: "endAt") }
+      endAfterQueue()
+    case .autoRecoverNow:
+      let savedAt = (defaults.object(forKey: "micActiveAt") as? NSNumber)?.int64Value ?? 0
+      micRecoveryPending = true
+      micRecoveryAt = last > 0 ? last : (savedAt > 0 ? savedAt : now())
+      upload()
+      if last > 0 { defaults.set(last, forKey: "endAt") }
+      recoverMicAfterKill(force: true)
     }
-    endAfterQueue()  // unless a new recording takes over first
   }
 
   /// One uploader for the queue directory; a new start only refreshes its settings, so no piece goes twice.
@@ -539,9 +787,16 @@ enum Recorder {
 /// it, and the next run re-anchors the wall time. Everything that starts or stops the engine runs on the main
 /// thread; the run and the files belong to `q`.
 final class Slicer {
+  /// PlayAndRecord options for phone-microphone capture (#547): mixable with other apps, Bluetooth A2DP output kept
+  /// available without pulling AirPods into HFP call mic, and defaultToSpeaker routes to bottom speaker when no wired
+  /// or Bluetooth headphones are connected (connected headphones still take precedence).
+  static let audioCategoryOptions: AVAudioSession.CategoryOptions = [.mixWithOthers, .allowBluetoothA2DP, .defaultToSpeaker]
+
   var foreground = true
   private(set) var files = 0
   private(set) var error: Any?  // a code the app words (recorder_status.dart), or the system's own message
+  var isInterrupted: Bool { gapFrom != nil }
+  var isRetrying: Bool { resumeRetry.active }
   private let dir: URL
   private var fgS: Int, bgS: Int  // set on q
   private var engine = AVAudioEngine()  // new after a media services reset
@@ -551,6 +806,10 @@ final class Slicer {
   private var anchorMs: Int64 = 0, fileSlice = 0
   private var gapFrom: Int64?  // main: the system stopped the recording at this time and it has not resumed yet
   private var observers: [NSObjectProtocol] = []
+  private var resumeRetry = MicResumeRetry()  // main: bounded foreground backoff retries after transient route errors
+  private var retryWork: DispatchWorkItem?  // main
+  private var stopped = false  // main: set on manual stop so no delayed retry can restart recording
+  private var interruptNotice = MicInterruptNotice()  // main
   // What the server's timeline says of this recording, as device-log events of the phone's audio name:
   // why it heard nothing (mic_lost, its reason, then mic_back), and when the phone played media aloud (media_on/off)
   private let device = Recorder.defaults.string(forKey: "device") ?? "phone"  // the pieces' device (Recorder.upload)
@@ -564,6 +823,17 @@ final class Slicer {
 
   func setSlices(fg: Int, bg: Int) { q.async { self.fgS = fg; self.bgS = bg } }
 
+  func setForeground(_ on: Bool) {
+    foreground = on
+    if !on { cancelRetry() }
+  }
+
+  private func cancelRetry() {
+    retryWork?.cancel()
+    retryWork = nil
+    resumeRetry.cancel()
+  }
+
   func start() throws {
     try activate()
     try restart()
@@ -571,33 +841,47 @@ final class Slicer {
     let nc = NotificationCenter.default, session = AVAudioSession.sharedInstance()
     observers = [
       nc.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] n in
-        guard let self, let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
+        guard let self, !self.stopped, let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
         // ended: resume whether or not it says shouldResume. It may never come; then the app coming to the front resumes
         if AVAudioSession.InterruptionType(rawValue: raw) == .began {
+          self.cancelRetry()
           self.pause()
           // a call, or another app (or Siri) took the microphone: iOS says neither which nor whose. CallKit's
           // CXCallObserver would tell a call, but the App Store in China refuses apps that link CallKit
           self.lose("interrupted")
-        } else { self.resume() }
+          if let from = self.gapFrom { Recorder.applyNotice(self.interruptNotice.onInterruptionBegan(at: from)) }
+        } else {
+          self.resume(retryInForeground: self.foreground)
+        }
       },
       // the output moved (headphones in or out): whether media is aloud may have changed with it
       nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: nil) { [weak self] _ in
         self?.q.async { self?.checkMedia() }
       },
       nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) { [weak self] _ in
-        guard let self else { return }
+        guard let self, !self.stopped else { return }
+        self.cancelRetry()
         self.pause()
         self.engine = AVAudioEngine()  // every audio object of before is dead; the session is set up again in resume
-        self.resume()
+        self.resume(retryInForeground: self.foreground)
       },
       nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] n in
-        guard let self, n.object as AnyObject === self.engine, self.gapFrom == nil else { return }
-        do { try self.restart() } catch { self.pause(); self.failed("routeFailed", error) }
+        guard let self, !self.stopped, n.object as AnyObject === self.engine, self.gapFrom == nil else { return }
+        do { try self.restart() } catch {
+          self.pause()
+          self.failed("routeFailed", error)
+          if self.foreground, let gen = self.resumeRetry.beginCycle(now: ProcessInfo.processInfo.systemUptime, force: true) {
+            self.scheduleNextRetry(gen: gen)
+          }
+        }
       },
     ]
   }
 
   func stop() {
+    stopped = true
+    cancelRetry()
+    Recorder.applyNotice(interruptNotice.onRecoveredOrStopped())
     observers.forEach(NotificationCenter.default.removeObserver)
     q.sync {
       mediaTimer?.cancel()
@@ -612,13 +896,14 @@ final class Slicer {
   }
 
   /// Mixable, so playing a video or a podcast neither silences it nor interrupts the recording (.record did both);
-  /// recording is passive and leaves the output where the user has it: .allowBluetoothA2DP keeps AirPods available as
-  /// an output (playAndRecord hides them otherwise; A2DP is output only). No .allowBluetooth: the input would move to
-  /// the AirPods' call microphone. No .defaultToSpeaker: it would force the sound off headphones. .measurement: no
-  /// voice processing.
+  /// recording is passive and keeps playback on the user's output: .allowBluetoothA2DP keeps AirPods/Bluetooth
+  /// headphones available as an output (playAndRecord hides them otherwise; A2DP is output only), and
+  /// .defaultToSpeaker routes playback to the bottom speaker instead of the top earpiece when no wired or Bluetooth
+  /// headphones are connected (connected headphones still take precedence). No .allowBluetooth: the input would move
+  /// to the AirPods' call microphone. .measurement: no voice processing.
   private func activate() throws {
     let session = AVAudioSession.sharedInstance()
-    try session.setCategory(.playAndRecord, mode: .measurement, options: [.mixWithOthers, .allowBluetoothA2DP])
+    try session.setCategory(.playAndRecord, mode: .measurement, options: Self.audioCategoryOptions)
     if #available(iOS 14.5, *) { try session.setPrefersNoInterruptionsFromSystemAlerts(true) }  // a call as a banner: only answering it interrupts
     try session.setActive(true)
   }
@@ -631,24 +916,64 @@ final class Slicer {
   }
 
   /// Records again after a pause (interruption over, media services back, the app back in front). iOS may refuse
-  /// to start recording from the background: then the gap stays open, the page says since when and the server
-  /// gets its start as the end of the recording, and the next try is when the app comes to the front.
-  func resume() {
-    guard let from = gapFrom else { return }
+  /// to start recording from the background: then the gap stays open, a local reminder notification alerts the user,
+  /// the server gets its start as the end of the recording, and returning to the foreground runs bounded retries
+  /// (0.5 s / 1.5 s / 3.0 s) so transient post-call audio-route teardown errors self-heal reliably.
+  func resume(retryInForeground: Bool = false, force: Bool = false) {
+    guard !stopped, gapFrom != nil else { return }
+    if retryInForeground && foreground {
+      guard let gen = resumeRetry.beginCycle(now: ProcessInfo.processInfo.systemUptime, force: force) else { return }
+      retryWork?.cancel()
+      retryWork = nil
+      attemptResume(gen: gen, allowRetry: true)
+    } else {
+      cancelRetry()
+      attemptResume(gen: nil, allowRetry: false)
+    }
+  }
+
+  private func attemptResume(gen: UInt64?, allowRetry: Bool) {
+    guard !stopped, let from = gapFrom else {
+      cancelRetry()
+      return
+    }
     do {
       try activate()
       try restart()
+      cancelRetry()
       gapFrom = nil
       error = nil
+      Recorder.applyNotice(interruptNotice.onRecoveredOrStopped())
       Recorder.resumed(after: from)
       if lost != nil { lost = nil; DeviceLog.app(device, "mic_back", "手机麦克风接着录了") }
-    } catch { failed("resumeFailed", error) }
+      if #available(iOS 17.0, *) { Glance.tick(urgent: true) }
+    } catch {
+      failed("resumeFailed", error)
+      if allowRetry, let gen { scheduleNextRetry(gen: gen) }
+    }
+  }
+
+  private func scheduleNextRetry(gen: UInt64) {
+    guard let next = resumeRetry.nextDelay(foreground: foreground, canRetry: !stopped && gapFrom != nil,
+                                           now: ProcessInfo.processInfo.systemUptime),
+          next.generation == gen else { return }
+    let work = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.retryWork = nil
+      guard self.resumeRetry.isValid(next.generation, foreground: self.foreground,
+                                     canRetry: !self.stopped && self.gapFrom != nil) else { return }
+      self.attemptResume(gen: next.generation, allowRetry: true)
+    }
+    retryWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + next.delay, execute: work)
   }
 
   private func failed(_ code: String, _ e: Error) {
-    error = ["code": code, "at": gapFrom ?? Recorder.now(), "detail": e.localizedDescription]
+    let from = gapFrom ?? Recorder.now()
+    error = ["code": code, "at": from, "detail": e.localizedDescription]
     lose(code == "routeFailed" ? "route" : "system")  // resumeFailed after an interruption: its reason stays
-    Recorder.gap(from: gapFrom ?? Recorder.now())
+    Recorder.gap(from: from)
+    Recorder.applyNotice(interruptNotice.onResumeFailed(at: from, foreground: foreground))
   }
 
   /// The microphone heard nothing from now: why (interrupted, route, system), once until it records again.

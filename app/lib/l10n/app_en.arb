@@ -469,5 +469,12 @@
   "beanBleSlowReconnectAsked": "Bluetooth disconnected; reconnecting in ~15–25 s",
   "beanBleSlowReconnectCooldownTip": "Reconnected recently; wait about a minute before trying again",
   "beanBleSlowReconnectBusy": "Cannot reconnect during Wi‑Fi transfer or firmware update",
-  "beanBleSlowReconnectNotConnected": "Bean is not connected right now"
+  "beanBleSlowReconnectNotConnected": "Bean is not connected right now",
+  "micResumingTitle": "Resuming phone microphone recording…",
+  "micResumingBody": "Automatically reactivating the microphone…",
+  "micInterruptedBannerTitle": "Recording paused by interruption",
+  "micKilledBannerTitle": "Previous recording was ended by the system",
+  "micKilledBody": "The app was ended in the background and could not auto-resume. Tap to resume recording.",
+  "micKilledPermissionBody": "Could not auto-resume after relaunch. Check microphone permission and tap to resume.",
+  "micResumeNow": "Resume recording"
 }
