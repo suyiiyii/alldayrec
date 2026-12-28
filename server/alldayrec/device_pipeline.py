@@ -523,9 +523,9 @@ async def pipeline(device: str):
                 marks = await anyio.to_thread.run_sync(label, dia, segs, j["vs"], limiter=threads.INFER)
         engine = segs[0]["engine"] if segs else None
         by_label = {}
-        for g in segs:  # final_rows keys confidence by label
+        for g in segs:  # summary log for st.refine["speakers"]; rows keep per-segment confidence
             by_label[g["speaker"]] = max(by_label.get(g["speaker"], 0.0), g["confidence"])
-        lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, base, len(x) / SR, by_label, 0.0, at, 0.0)
+        lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, base, len(x) / SR, None, 0.0, at, 0.0)
         st.voiced += [{"start": iso(at(g["start_ms"] / 1000)), "dur": (g["end_ms"] - g["start_ms"]) / 1000,
                           "e": dia.E[m[0] - 1] if m else None,  # music: no turn mates, so relabel keeps it S?
                           "key": group_key(g, iso(base)), "track": track_key(g, iso(base)),
@@ -735,10 +735,7 @@ async def pipeline(device: str):
             log.warning("%s draft pass failed: %r", device, e)
             st.draft = {"error": str(e)[:200]}
             return False
-        by_label = {}
-        for g in segs:
-            by_label[g["speaker"]] = max(by_label.get(g["speaker"], 0.0), g["confidence"])
-        lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, t0, len(x) / SR, by_label, sent, at, edge)
+        lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, t0, len(x) / SR, None, sent, at, edge)
         kept = [m for g, m in zip(segs, marks) if m and at(g["start_ms"] / 1000) < hi]  # sentences left open come back next pass
         ddia.rollback(kept[-1] if kept else m0)
         hi = max(hi, at(sent))  # rows that went out early near the window's end: never draft them twice

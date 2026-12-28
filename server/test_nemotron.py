@@ -442,3 +442,71 @@ def test_interrupted_download_is_a_startup_error(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="IncompleteRead"):
         nemotron.load(None)
     assert not list(tmp_path.iterdir())  # no model or partial file remains
+
+
+def test_relabel_preserves_guard_split_mixed_track():
+    """A mixed track split by GUARD must not be re-merged by distinct_tracks at the end of relabel."""
+    me = np.array([1.0, 0.0, 0.0])
+    # cos(ext, me) = 0.30 < GUARD (0.60), like external speech mixed with a brief real owner interjection.
+    ext = np.array([0.30, np.sqrt(1.0 - 0.30 ** 2), 0.0])
+    # 3 prior owner utterances (for MIN_ME=3), 10x10s on track 0 (same ext voice -> claims S1),
+    # then a mixed track 1: 10x5s (50s) external speech + 1.4s real owner + 0.5s short owner reply.
+    E = [me] * 3 + [ext] * 10 + [ext] * 10 + [me, me]
+    dur = [2.0] * 3 + [10.0] * 10 + [5.0] * 10 + [1.4, 0.5]
+    tracks = [None] * 3 + [(1, 0)] * 10 + [(1, 1)] * 12
+    groups = [("alone", i) if t is None else ("track", *t) for i, t in enumerate(tracks)]
+    out = diarist.relabel(E, dur, {"mic": me}, groups=groups, tracks=tracks)
+    assert out[:3] == ["我"] * 3
+    ext_labels = out[13:23]
+    assert "我" not in ext_labels and len(set(ext_labels)) == 1
+    assert out[23] == "我" and out[24] == "我"
+
+
+def test_distinct_tracks_rejects_minority_vote_hijack():
+    """When a track's majority label is claimed by another track, a minority vote (<50%) cannot hijack it."""
+    labels = ["S1", "S1", "我"]
+    durations = [105.0, 53.0, 1.4]
+    tracks = [(1, 0), (1, 1), (1, 1)]
+    nid = diarist.distinct_tracks(labels, durations, tracks, nid=1)
+    assert labels[0] == "S1"
+    assert labels[1] == labels[2] and labels[1].startswith("S") and labels[1] not in ("S1", "S?", "我")
+    assert nid == 2
+
+    # Even a 49% minority vote cannot hijack a track after its 51% majority label is claimed.
+    labels2 = ["S1", "S1", "我"]
+    diarist.distinct_tracks(labels2, [100.0, 51.0, 49.0], [(1, 0), (1, 1), (1, 1)], nid=1)
+    assert labels2[0] == "S1" and labels2[1] == labels2[2] == "S2"
+
+    # Normal two-speaker conversation with a short reply keeps both labels intact.
+    labels3 = ["S1", "我"]
+    diarist.distinct_tracks(labels3, [10.0, 0.6], [(1, 0), (1, 1)], nid=1)
+    assert labels3 == ["S1", "我"]
+
+    # Zero-duration segments do not crash and fall back to a fresh speaker id.
+    labels4 = ["S1", "我"]
+    diarist.distinct_tracks(labels4, [0.0, 0.0], [(1, 0), (1, 1)], nid=1)
+    assert len(set(labels4)) == 2 and all(l.startswith("S") and l != "S?" for l in labels4)
+
+
+def test_final_rows_keeps_per_row_confidence_and_weights_merged_segs():
+    """final_rows computes each row's confidence from its own segments instead of piece-wide speaker max."""
+    t0 = dt.datetime(2026, 12, 28, 12, 20, 0)
+    segs = [
+        {"start_ms": 0, "end_ms": 3000, "speaker": "我", "confidence": 0.345, "text": "low"},
+        {"start_ms": 10000, "end_ms": 11360, "speaker": "我", "confidence": 0.714, "text": "high"},
+        {"start_ms": 20000, "end_ms": 23000, "speaker": "我", "confidence": 0.345, "text": "a"},
+        {"start_ms": 23500, "end_ms": 24500, "speaker": "我", "confidence": 0.714, "text": "b"},
+        {"start_ms": 35000, "end_ms": 35000, "speaker": "S2", "confidence": 0.2, "text": "z1"},
+        {"start_ms": 35000, "end_ms": 35000, "speaker": "S2", "confidence": 0.6, "text": "z2"},
+        {"start_ms": 45000, "end_ms": 47000, "speaker": "S3", "text": "legacy"},
+    ]
+    _, _, rows = transcript.final_rows(
+        segs, {g["speaker"]: g["speaker"] for g in segs}, t0, 60.0,
+        conf={"我": 0.999, "S3": 0.88}, since=0.0, edge=0.0,
+    )
+    assert [r["text"] for r in rows] == ["low", "high", "ab", "z1z2", "legacy"]
+    assert rows[0]["speaker_confidence"] == 0.345
+    assert rows[1]["speaker_confidence"] == 0.714
+    assert rows[2]["speaker_confidence"] == round((0.345 * 3.0 + 0.714 * 1.0) / 4.0, 3)
+    assert rows[3]["speaker_confidence"] == 0.4
+    assert rows[4]["speaker_confidence"] == 0.88
