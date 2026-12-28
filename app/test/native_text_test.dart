@@ -28,6 +28,7 @@ final codes = <Map<String, Object?>>[
   {'code': 'permission'}, {'code': 'notStarted'}, {'code': 'listen', 'detail': 'busy'}, {'code': 'updating'}, {'code': 'linked'},
   {'code': 'noModel'}, {'code': 'model', 'want': 'LR-X1', 'model': 'LR-P3'}, {'code': 'same', 'version': '20261011.164128-098861b'},
   {'code': 'lowBattery', 'battery': 15, 'min': 20},
+  {'code': 'lowBattery', 'battery': 20, 'mv': 3640, 'min': 20, 'minMv': 3650},
   {'code': 'lowBattery', 'mv': 3580, 'minMv': 3650},
   {'code': 'lowBattery', 'min': 20},
   {'code': 'sha256'}, {'code': 'zip', 'detail': 'bad zip'},

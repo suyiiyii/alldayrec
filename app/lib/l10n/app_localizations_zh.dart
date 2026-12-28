@@ -377,6 +377,20 @@ class AppLocalizationsZh extends AppLocalizations {
   String get startUpdate => '开始升级';
 
   @override
+  String get forceLowBatteryAction => '忽略低电继续';
+
+  @override
+  String get forceLowBatteryTitle => '忽略低电限制继续升级？';
+
+  @override
+  String forceLowBatteryBody(Object min, Object minVolts) {
+    return '当前电量或电压低于建议值（$min% / $minVolts V）。若实际电量不足，升级中途断电会中断更新；仅在确认电量读数异常或设备实际有电时强制继续。';
+  }
+
+  @override
+  String get forceLowBatteryConfirm => '仍要升级';
+
+  @override
   String seconds(Object seconds) {
     return '$seconds 秒';
   }

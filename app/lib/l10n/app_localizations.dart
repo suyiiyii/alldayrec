@@ -734,6 +734,30 @@ abstract class AppLocalizations {
   /// **'开始升级'**
   String get startUpdate;
 
+  /// No description provided for @forceLowBatteryAction.
+  ///
+  /// In zh, this message translates to:
+  /// **'忽略低电继续'**
+  String get forceLowBatteryAction;
+
+  /// No description provided for @forceLowBatteryTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'忽略低电限制继续升级？'**
+  String get forceLowBatteryTitle;
+
+  /// No description provided for @forceLowBatteryBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前电量或电压低于建议值（{min}% / {minVolts} V）。若实际电量不足，升级中途断电会中断更新；仅在确认电量读数异常或设备实际有电时强制继续。'**
+  String forceLowBatteryBody(Object min, Object minVolts);
+
+  /// No description provided for @forceLowBatteryConfirm.
+  ///
+  /// In zh, this message translates to:
+  /// **'仍要升级'**
+  String get forceLowBatteryConfirm;
+
   /// No description provided for @seconds.
   ///
   /// In zh, this message translates to:
