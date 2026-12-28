@@ -14,7 +14,7 @@ const TABS: { to: string; label: string; icon: IconName; under: RegExp }[] = [
     to: "/",
     label: "title.timeline",
     icon: "list",
-    under: /^\/($|conversations|c\/|calendar|todos)/,
+    under: /^\/($|conversations|c\/|episode\/|calendar|todos)/,
   },
   { to: "/live", label: "title.live", icon: "captions", under: /^\/live/ },
   { to: "/speakers", label: "title.people", icon: "users", under: /^\/(speakers|p\/)/ },

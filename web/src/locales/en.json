@@ -26,6 +26,7 @@
     "me": "Me",
     "todos": "To-dos",
     "conversation": "Conversation",
+    "episode": "Continued session",
     "calendar": "Calendar",
     "progress": "Progress",
     "people": "People",
@@ -412,7 +413,29 @@
   "convItem": {
     "media": "Media · ",
     "todos": "{n} to-do | {n} to-dos",
-    "untitled": "(Untitled)"
+    "untitled": "(Untitled)",
+    "episodeParts": "{n} parts",
+    "episodeInterruptions": "{n} interruption | {n} interruptions"
+  },
+  "episode": {
+    "unmerge": "Split into segments",
+    "unmergeConfirm": "This will losslessly split the session back into its {n} original conversations, keeping all summaries and to-do marks intact. It will not auto-merge again.",
+    "unmergeConfirmBtn": "Split back",
+    "unmergedToast": "Split back into {n} separate conversations",
+    "unmergedBanner": "This continued session was split back",
+    "unmergedHint": "All original segments and to-do marks are restored:",
+    "missing": "Continued session not found",
+    "speechMin": "{n} min speech",
+    "flowTitle": "Session timeline",
+    "partN": "Part {n}",
+    "rawPart": "Segment",
+    "openRawSegment": "Open original L1 segment",
+    "interruptionBanner": "Interrupted call {from}–{to} ({dur})",
+    "silenceBanner": "Brief absence · {min} min quiet ({from}–{to})",
+    "cutInterruptionTag": "Extracted call here",
+    "untitledCall": "Extracted call",
+    "viewInterruption": "Open extracted call",
+    "dedupTodosHint": "Deduplicated across parts"
   },
   "dayPicker": {
     "prev": "Previous day",

@@ -5,7 +5,7 @@
 // several times, each time (TodoSources)
 import { computed, ref } from "vue";
 import { t as tr } from "../i18n";
-import { hhmm, type TodoView } from "../lib/api";
+import { convPath, hhmm, type TodoView } from "../lib/api";
 import { useMutation } from "../lib/mutation";
 import { speakerList } from "../lib/speakers";
 import { toast } from "../lib/toast";
@@ -36,7 +36,9 @@ const when = computed(() =>
     .join(" · "),
 );
 const to = computed(
-  () => `/c/${t.conv}` + (t.at ? "?" + new URLSearchParams({ tab: "transcript", at: t.at }) : ""),
+  () =>
+    convPath(t.conv, t.episode_id ? "episode" : undefined) +
+    (t.at ? "?" + new URLSearchParams({ tab: "transcript", at: t.at }) : ""),
 );
 const hint = computed(() => (t.done_hint && !t.mark && !autoUndone(t.id, t.done_hint) ? t.done_hint : null));
 const { busy, run } = useMutation();
@@ -97,7 +99,7 @@ function guard(e: MouseEvent) {
         </RouterLink>
         <div v-if="hint" class="hint">
           <RouterLink
-            :to="{ path: `/c/${hint.conv}`, query: hint.at ? { tab: 'transcript', at: hint.at } : {} }"
+            :to="{ path: convPath(hint.conv ?? ''), query: hint.at ? { tab: 'transcript', at: hint.at } : {} }"
             >{{
               tr("todoItem.maybeDone", { q: tr("todoItem.quote", { q: cut(hint.quote ?? "", 40) }) })
             }}</RouterLink

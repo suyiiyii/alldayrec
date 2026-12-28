@@ -4,7 +4,7 @@
 // 撤销 opens it again; changed tells the page to load its lists again
 import { computed } from "vue";
 import { t } from "../i18n";
-import { hhmm, type TodoView } from "../lib/api";
+import { convPath, hhmm, type TodoView } from "../lib/api";
 import { useMutation } from "../lib/mutation";
 import { speakerLabel } from "../lib/speakers";
 import { toast } from "../lib/toast";
@@ -32,7 +32,7 @@ const said = ({ auto: a }: TodoView) =>
     .filter(Boolean)
     .join(" ");
 const to = (x: TodoView) => ({
-  path: `/c/${x.auto!.conv}`,
+  path: convPath(x.auto!.conv!),
   query: x.auto!.at ? { tab: "transcript", at: x.auto!.at } : {},
 });
 const undo = (x: TodoView) =>

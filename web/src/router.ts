@@ -31,6 +31,12 @@ export const router = createRouter({
       meta: { title: "title.conversation" },
     },
     {
+      path: "/episode/:id",
+      component: () => import("./pages/Episode.vue"),
+      props: true,
+      meta: { title: "title.episode" },
+    },
+    {
       path: "/calendar",
       component: () => import("./pages/Calendar.vue"),
       meta: { title: "title.calendar" },
