@@ -11,8 +11,21 @@ import subprocess
 import sys
 import tempfile
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from telemetry_ci import (  # noqa: E402
+    build_symbol_upload_cmd,
+    collect_build_defines,
+    is_github_hosted_ci,
+    sanitized_build_env,
+    validate_sentry_upload_env,
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / "app"
+SYMBOL_TOOL = APP / "tools/upload_telemetry_symbols.py"
 SECRET_NAMES = (
     "ANDROID_KEYSTORE_BASE64", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS",
     "ANDROID_KEY_PASSWORD", "ANDROID_SIGNING_CERT_SHA256",
@@ -45,6 +58,10 @@ def context():
         if any(not os.environ.get(name) for name in SECRET_NAMES):
             raise SystemExit("Formal APK release requires all five ANDROID signing secrets; no test-signing fallback")
         fingerprint(os.environ["ANDROID_SIGNING_CERT_SHA256"])
+        _, telemetry_flags = collect_build_defines(
+            os.environ, default_channel="github_apk", default_env="production", allow_injection=True
+        )
+        validate_sentry_upload_env(os.environ, require_sentry=telemetry_flags["has_sentry"])
     return version, code, commit, formal, tag
 
 
@@ -57,9 +74,16 @@ def quiet_keytool(arguments, env):
 
 def build():
     version, code, commit, formal, tag = context()
-    env = os.environ.copy()
-    env.pop("ANDROID_KEYSTORE_BASE64", None)
-    env.pop("ANDROID_SIGNING_CERT_SHA256", None)
+    dart_defines, telemetry_flags = collect_build_defines(
+        os.environ, default_channel="github_apk", default_env="production", allow_injection=formal
+    )
+    sentry_upload_ready = validate_sentry_upload_env(
+        os.environ, require_sentry=formal and telemetry_flags["has_sentry"]
+    )
+    env = sanitized_build_env(
+        os.environ,
+        extra_strip_keys=("ANDROID_KEYSTORE_BASE64", "ANDROID_SIGNING_CERT_SHA256"),
+    )
     # System properties override the repository's local 8GiB Gradle defaults.
     env["GRADLE_OPTS"] = (
         '-Dorg.gradle.jvmargs="-Xmx1536m -XX:MaxMetaspaceSize=512m -XX:ReservedCodeCacheSize=128m" '
@@ -71,6 +95,8 @@ def build():
     apk.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="apk-signing-", dir=os.environ["RUNNER_TEMP"]) as private:
         keystore = Path(private) / "signer.keystore"
+        dart_symbols = Path(private) / "dart-symbols"
+        dart_symbols.mkdir(parents=True, exist_ok=True)
         env["LR_ANDROID_KEYSTORE_PATH"] = str(keystore)
         if formal:
             try:
@@ -96,7 +122,12 @@ def build():
         if formal and cert_sha256 != fingerprint(os.environ["ANDROID_SIGNING_CERT_SHA256"]):
             raise SystemExit("Original signing certificate SHA256 does not match ANDROID_SIGNING_CERT_SHA256")
         subprocess.run(["flutter", "pub", "get", "--enforce-lockfile"], cwd=APP, env=env, check=True)
-        subprocess.run(["flutter", "build", "apk", "--release", "--no-pub", "--no-android-gradle-daemon"], cwd=APP, env=env, check=True)
+        build_cmd = [
+            "flutter", "build", "apk", "--release", "--no-pub", "--no-android-gradle-daemon",
+            f"--split-debug-info={dart_symbols}",
+            *dart_defines,
+        ]
+        subprocess.run(build_cmd, cwd=APP, env=env, check=True)
         tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
         verify = capture([str(tools / "apksigner"), "verify", "--verbose", "--print-certs", str(apk)], env=env)
         signers = re.findall(r"Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]+)", verify)
@@ -105,6 +136,27 @@ def build():
         badging = capture([str(tools / "aapt"), "dump", "badging", str(apk)], env=env)
         if f"versionName='{version}'" not in badging or f"versionCode='{int(code)}'" not in badging:
             raise SystemExit("Built APK version differs from pubspec.yaml")
+
+        # Host-path leak gate and pre-release Sentry symbol upload (symbols upload strictly BEFORE release).
+        mapping = APP / "build/app/outputs/mapping/release/mapping.txt"
+        native_libs_dir = APP / "build/app/intermediates/merged_native_libs/release/mergeReleaseNativeLibs/out/lib"
+        dart_symbol_inputs = [dart_symbols] if any(dart_symbols.rglob("*")) else []
+        native_lib_inputs = [native_libs_dir] if native_libs_dir.is_dir() and any(native_libs_dir.rglob("*.so")) else []
+        if dart_symbol_inputs or native_lib_inputs or mapping.is_file():
+            upload_cmd = build_symbol_upload_cmd(
+                SYMBOL_TOOL,
+                dry_run=not (formal and telemetry_flags["has_sentry"] and sentry_upload_ready),
+                allow_github_runner_paths=is_github_hosted_ci(os.environ),
+                android_native_libs=native_lib_inputs,
+                dart_symbols=dart_symbol_inputs,
+                android_mapping=mapping if mapping.is_file() else None,
+                apk=apk if mapping.is_file() else None,
+                python_executable=sys.executable,
+            )
+            subprocess.run(upload_cmd, cwd=ROOT, env=os.environ, check=True)
+        elif formal and telemetry_flags["has_sentry"]:
+            raise SystemExit("Telemetry DSN is configured, but no Dart/ProGuard/native symbol files were produced")
+
         output = ROOT / "dist/apk"
         if output.exists():
             shutil.rmtree(output)
@@ -119,6 +171,7 @@ def build():
             "source_commit": commit, "version_name": version, "version_code": int(code),
             "model": "android-universal", "release_tag": tag, "signing": kind,
             "signing_certificate_sha256": cert_sha256, "apk": packaged.name,
+            "telemetry_configured": telemetry_flags["telemetry_configured"],
             "toolchain": {
                 "flutter": flutter["frameworkVersion"], "flutter_commit": flutter["frameworkRevision"],
                 "dart": flutter["dartSdkVersion"], "android_api": "37.0", "android_plugin_api": "36",

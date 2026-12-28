@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:live_record/main.dart' as app;
+import 'package:live_record/consent.dart';
 import 'package:live_record/home.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/settings_page.dart';
@@ -16,9 +17,29 @@ void main() {
         [const Locale('zh'), const Locale('zh'), const Locale('zh'), const Locale('en'), const Locale('en'), const Locale('en')]);
   });
 
-  test('the privacy policy in the app\'s language', () {
-    expect(lookupAppLocalizations(const Locale('zh')).privacyPolicyUrl, 'https://suyiiyii.github.io/alldayrec/reference/app-privacy.html');
-    expect(lookupAppLocalizations(const Locale('en')).privacyPolicyUrl, 'https://suyiiyii.github.io/alldayrec/en/reference/app-privacy.html');
+  test('the privacy policy in the app\'s language and build-time URL overrides', () {
+    final zh = lookupAppLocalizations(const Locale('zh'));
+    final en = lookupAppLocalizations(const Locale('en'));
+    expect(zh.privacyPolicyUrl, 'https://suyiiyii.github.io/alldayrec/reference/app-privacy.html');
+    expect(en.privacyPolicyUrl, 'https://suyiiyii.github.io/alldayrec/en/reference/app-privacy.html');
+    // Default (empty overrides): falls back to open-source docs site.
+    expect(privacyPolicyUrlFor(zh, overrideUrl: '', overrideUrlZh: '', overrideUrlEn: ''), zh.privacyPolicyUrl);
+    expect(privacyPolicyUrlFor(en, overrideUrl: '', overrideUrlZh: '', overrideUrlEn: ''), en.privacyPolicyUrl);
+    // Generic override applies to both locales.
+    const generic = 'https://example.invalid/privacy';
+    expect(privacyPolicyUrlFor(zh, overrideUrl: generic, overrideUrlZh: '', overrideUrlEn: ''), generic);
+    expect(privacyPolicyUrlFor(en, overrideUrl: generic, overrideUrlZh: '', overrideUrlEn: ''), generic);
+    // Locale-specific overrides take precedence over generic override.
+    const zhOverride = 'https://example.invalid/privacy-zh';
+    const enOverride = 'https://example.invalid/privacy-en';
+    expect(privacyPolicyUrlFor(zh, overrideUrl: generic, overrideUrlZh: zhOverride, overrideUrlEn: enOverride), zhOverride);
+    expect(privacyPolicyUrlFor(en, overrideUrl: generic, overrideUrlZh: zhOverride, overrideUrlEn: enOverride), enOverride);
+    expect(privacyPolicyUrlFor(zh, overrideUrl: generic, overrideUrlZh: '', overrideUrlEn: enOverride), generic);
+    // Malformed, whitespace-containing, hostless, or non-HTTP(S) overrides safely fall back.
+    expect(privacyPolicyUrlFor(zh, overrideUrl: 'javascript:alert(1)', overrideUrlZh: 'not-a-url', overrideUrlEn: ''), zh.privacyPolicyUrl);
+    expect(privacyPolicyUrlFor(en, overrideUrl: '   ', overrideUrlZh: '', overrideUrlEn: 'ftp://example.invalid/p'), en.privacyPolicyUrl);
+    expect(privacyPolicyUrlFor(zh, overrideUrl: 'https://example.invalid/privacy policy', overrideUrlZh: 'https://:80/privacy', overrideUrlEn: ''), zh.privacyPolicyUrl);
+    expect(privacyPolicyUrlFor(en, overrideUrl: 'https:///privacy', overrideUrlZh: '', overrideUrlEn: 'https://example.invalid/p\nbar'), en.privacyPolicyUrl);
   });
 
   // flutter test's locale is en_US: the pages in English

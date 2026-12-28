@@ -1,7 +1,7 @@
 name: app
 on:
   pull_request:  # only on PRs: main gets what a green PR ran
-    paths: ['app/**', 'fixtures/**', '.github/workflows/app.yml', '.github/scripts/apk-toolchain.sh']
+    paths: ['app/**', 'fixtures/**', '.github/workflows/app.yml', '.github/scripts/apk-toolchain.sh', '.github/scripts/telemetry_ci.py', '.github/scripts/test_telemetry_ci.py']
 
 concurrency:  # a new push to a PR cancels its run still going
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -46,6 +46,8 @@ jobs:
         run: bash ../.github/scripts/apk-toolchain.sh
       - run: flutter analyze
       - run: flutter test -j 4  # test/: the add-recorder list's order (mergeNearby)
+      - run: python3 tools/upload_telemetry_symbols.py --selftest
+      - run: python3 ../.github/scripts/test_telemetry_ci.py -v
       # the iPhone's BLE record stream (Store.swift: mirror, 'T' dating, Ogg), event log (DeviceLog.swift), firmware update
       # checks (Dfu.swift) and listening (Listen.swift): Foundation only
       - run: swiftc -o "$RUNNER_TEMP/storecheck" ios/Runner/Store.swift ios/Runner/DeviceLog.swift ios/Runner/Dfu.swift ios/Runner/Listen.swift "$PWD/ios/StoreCheck/main.swift" && "$RUNNER_TEMP/storecheck"  # absolute main.swift lets #filePath locate the shared fixture; RUNNER_TEMP avoids shared /tmp
