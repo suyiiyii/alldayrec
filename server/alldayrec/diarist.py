@@ -141,11 +141,16 @@ class Diarist:
         return self.ids[i], round(best[1], 3)
 
 
+TRACK_MAJORITY = 0.5  # minimum share of a track's voted duration required to claim a label in distinct_tracks
+
+
 def distinct_tracks(labels, durations, tracks, nid=0):
     """Keep local track IDs one-to-one with labels inside each piece, including during
     conversation-wide relabelling. Cluster votes from long speech can name a track.
     A track without long votes may keep its short segments' voiceprint match, but only
-    after every long track has claimed its label.
+    after every long track has claimed its label. A candidate (track, name) must hold at
+    least TRACK_MAJORITY (50%) of that track's voted duration so a minority label cannot
+    hijack the track when its dominant label is already claimed by another track.
     """
     pieces = {}
     for i, key in enumerate(tracks):
@@ -154,17 +159,22 @@ def distinct_tracks(labels, durations, tracks, nid=0):
             pieces.setdefault(piece, {}).setdefault(track, []).append(i)
     used = set(labels)
     for members in pieces.values():
-        long_votes, short_votes = {}, {}
+        long_votes, short_votes, track_totals = {}, {}, {}
         for track, indices in members.items():
             known = [i for i in indices if labels[i] not in (None, "S?")]
             anchors = [i for i in known if durations[i] >= MIN_DUR]
             votes = long_votes if anchors else short_votes
+            total = 0.0
             for i in anchors or known:
                 pair = track, labels[i]
                 votes[pair] = votes.get(pair, 0.) + durations[i]
+                total += durations[i]
+            track_totals[track] = total
         chosen = {}
         for votes in (long_votes, short_votes):
-            for track, name in sorted(votes, key=votes.get, reverse=True):
+            eligible = {pair: dur for pair, dur in votes.items()
+                        if track_totals[pair[0]] > 0.0 and dur >= track_totals[pair[0]] * TRACK_MAJORITY}
+            for track, name in sorted(eligible, key=eligible.get, reverse=True):
                 if track not in chosen and name not in chosen.values():
                     chosen[track] = name
         for track, indices in members.items():
@@ -173,6 +183,7 @@ def distinct_tracks(labels, durations, tracks, nid=0):
                 while f"S{nid}" in used:
                     nid += 1
                 chosen[track] = f"S{nid}"
+                used.add(chosen[track])
             for i in indices:
                 labels[i] = chosen[track]
     return nid
@@ -199,11 +210,17 @@ def relabel(E: list, dur: list[float], bank: dict[str, np.ndarray], groups: list
             units.setdefault(k, []).append(i)
     long = lambda m: [i for i in m if dur[i] >= MIN_DUR]
     units = {k: m for k, m in units.items() if long(m)}  # a unit needs one sentence long enough to trust its voiceprint
+    split_groups: set = set()
+    split_tracks: set = set()
     if groups is not None and guard is not None:  # the engine may give two people one id in a piece: such a group falls apart
         for k in list(units):
             m = _unit(np.mean([E[i] for i in long(units[k])], 0))
             if any(float(E[i] @ m) < guard for i in long(units[k])):
-                for i in units.pop(k):
+                split_groups.add(k)
+                members = units.pop(k)
+                if tracks:
+                    split_tracks.update(tracks[i] for i in members if tracks[i] is not None)
+                for i in members:
                     units[("alone", i)] = [i]
         units = {k: m for k, m in units.items() if long(m)}
     ks = list(units)
@@ -238,7 +255,7 @@ def relabel(E: list, dur: list[float], bank: dict[str, np.ndarray], groups: list
             # A preceding short reply may have no embedding or a weaker match.
             tracked = bool(tracks) and tracks[i] is not None
             mates = [out[j] for j, kk in enumerate(keys) if kk == k and out[j]
-                     and (not tracked or dur[j] >= MIN_DUR)] if groups is not None else []
+                     and (not tracked or dur[j] >= MIN_DUR)] if groups is not None and k not in split_groups else []
             if mates:
                 out[i] = max(set(mates), key=mates.count)  # its turn mates' label
             elif E[i] is not None and cents:
@@ -247,7 +264,9 @@ def relabel(E: list, dur: list[float], bank: dict[str, np.ndarray], groups: list
             else:
                 out[i] = "S?"
     if tracks:
-        distinct_tracks(out, dur, tracks)
+        active_tracks = [None if t in split_tracks else t for t in tracks] if split_tracks else tracks
+        if any(t is not None for t in active_tracks):
+            distinct_tracks(out, dur, active_tracks)
     return out
 
 

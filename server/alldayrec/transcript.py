@@ -416,6 +416,23 @@ def label_sentences(dia, embed, segs: list[dict], x: np.ndarray, music=None, tur
     return label(dia, segs, voices(embed, segs, x, music, turns, diarize, trace))
 
 
+def _row_confidence(segs: list[dict], speaker: str, conf: dict | None = None) -> float | None:
+    """Row confidence from its own constituent segments: pass through a single segment's
+    confidence, take the duration-weighted mean when multiple segments merge (falling back
+    to simple mean if total duration is zero), or fall back to `conf[speaker]` when no
+    segment carries a per-segment confidence."""
+    scored = [(float(g["confidence"]), max(0.0, (g.get("end_ms", 0) - g.get("start_ms", 0)) / 1000.0))
+              for g in segs if g.get("confidence") is not None]
+    if not scored:
+        return (conf or {}).get(speaker)
+    if len(scored) == 1:
+        return scored[0][0]
+    total = sum(d for _, d in scored)
+    if total > 0.0:
+        return round(sum(c * d for c, d in scored) / total, 3)
+    return round(sum(c for c, _ in scored) / len(scored), 3)
+
+
 def final_rows(segs: list[dict], names: dict, t0: dt.datetime, win_s: float, conf: dict | None = None,
                since: float = EDGE_S, at=None, edge: float = EDGE_S) -> tuple[dt.datetime, dt.datetime, list[dict]]:
     """Second pass: the diarized speaker turns of one window become the final rows for [from, to).
@@ -445,7 +462,7 @@ def final_rows(segs: list[dict], names: dict, t0: dt.datetime, win_s: float, con
     went = [r for r in keep[:cut] if r["text"].strip()]
     out = [dict(id="f" + at(r["a"]).strftime("%Y%m%d%H%M%S%f")[:17], start=at(r["a"]).isoformat(timespec="milliseconds"),
                 end=at(r["b"]).isoformat(timespec="milliseconds"), speaker=r["speaker"], text=r["text"].strip(),
-                speaker_confidence=(conf or {}).get(r["speaker"]), state="final") | ({"music": 1} if r["music"] else {})
+                speaker_confidence=_row_confidence(r["segs"], r["speaker"], conf), state="final") | ({"music": 1} if r["music"] else {})
            for r in went]
     for r in rows:
         for g in r["segs"]:  # the row it went in, its place in out (db seg_emb's sentence: device_pipeline.seg_embs); None: none
