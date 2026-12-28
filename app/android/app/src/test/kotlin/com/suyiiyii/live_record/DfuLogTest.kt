@@ -86,6 +86,13 @@ class DfuLogTest {
         assertEquals(null, no(battery = null, mv = 3650, charge = "battery"))
         assertEquals(null, no(battery = 5, mv = 3400, charge = "charging"))
         assertEquals(null, no(battery = 5, mv = 3400, charge = "full"))
+        assertEquals(null, no(battery = 0, mv = 1400, charge = "usb_idle"))
+        assertEquals(null, no(battery = null, mv = 600, charge = "usb_idle"))
+        assertEquals("model", no(want = "LR-X1", battery = 0, mv = 1400, charge = "usb_idle"))
+        assertEquals("same", no(running = version, battery = 0, mv = 1400, charge = "usb_idle"))
+        assertEquals("sha256", no(sha256 = "ab".repeat(31) + "ac", battery = 0, mv = 1400, charge = "usb_idle"))
+        assertEquals("linked", no(linked = true, battery = 0, mv = 1400, charge = "usb_idle"))
+        assertEquals("noModel", no(model = null, battery = 0, mv = 1400, charge = "usb_idle"))
         assertEquals(
             mapOf("code" to "lowBattery", "min" to 20, "minMv" to 3650, "battery" to 15, "mv" to 3610),
             Dfu.refusal("LR-P3", "LR-P3", "AA:BB", false, sha, sha, version, running, 15, 3610, "battery"),
@@ -101,6 +108,7 @@ class DfuLogTest {
         Dfu.busy = true
         try {
             assertEquals("updating", no(battery = 5, mv = 3400, charge = "battery", allowLowBattery = true))
+            assertEquals("updating", no(battery = 0, mv = 1400, charge = "usb_idle"))
         } finally {
             Dfu.busy = false
         }

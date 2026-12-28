@@ -758,6 +758,18 @@ abstract class AppLocalizations {
   /// **'仍要升级'**
   String get forceLowBatteryConfirm;
 
+  /// No description provided for @dfuUsbIdleWarn.
+  ///
+  /// In zh, this message translates to:
+  /// **'已插电 · 充电异常：虽已插电但电池电量极低或未检出，升级期间切勿碰触充电线以免断电'**
+  String get dfuUsbIdleWarn;
+
+  /// No description provided for @dfuUsbIdleWarnNow.
+  ///
+  /// In zh, this message translates to:
+  /// **'已插电 · 充电异常（当前 {reading}）：虽已插电但电池电量极低或未检出，升级期间切勿碰触充电线以免断电'**
+  String dfuUsbIdleWarnNow(Object reading);
+
   /// No description provided for @seconds.
   ///
   /// In zh, this message translates to:
@@ -1399,6 +1411,12 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'已充满'**
   String get charged;
+
+  /// No description provided for @chargeAnomaly.
+  ///
+  /// In zh, this message translates to:
+  /// **'已插电 · 充电异常'**
+  String get chargeAnomaly;
 
   /// No description provided for @caseBattery.
   ///

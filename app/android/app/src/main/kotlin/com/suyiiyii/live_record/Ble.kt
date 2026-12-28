@@ -89,8 +89,10 @@ object Ble {
     fun extra(r: ScanResult, i: Int) = r.scanRecord?.getManufacturerSpecificData(0xFFFF)?.getOrNull(i)?.toInt()?.and(0xff) ?: -1
 
     /** What the recorder runs on, from its status read (firmware lr_power.h, byte 47): "battery", "charging" (a board
-     *  that cannot read its charger says so whenever it is on USB), "full"; null: an older firmware. */
-    fun charge(status: ByteArray): String? = status.getOrNull(47)?.toInt()?.let { listOf("battery", "charging", "full").getOrNull(it) }
+     *  that cannot read its charger says so whenever it is on USB), "full", "usb_idle" (on USB, charger idle / not
+     *  charging); null: an older firmware or unknown state. */
+    fun charge(status: ByteArray): String? =
+        status.getOrNull(47)?.toInt()?.and(0xff)?.let { listOf("battery", "charging", "full", "usb_idle").getOrNull(it) }
     const val CHARGE_EVERY_MS = 5_000L  // that byte read this often while no READ runs: a plug or unplug shows within seconds
 
     /** The card as the board sees it (byte 48 bits 1-3, firmware lr_store.h): "ok" (it records to it, or it is full or
@@ -109,6 +111,20 @@ object Ble {
     /** The board's PDM gain in force (status byte 53, int8 in 0.5 dB steps, 0 = 0x28: firmware lr_store.h), dB: sent as
      *  hw mic_gain_db; null: an older firmware (53 bytes). */
     fun micGainDb(status: ByteArray): Double? = status.getOrNull(53)?.let { it / 2.0 }
+
+    /** Filtered battery voltage from TIME bytes 55-56 (uint16 LE, mV); null on older 55-byte firmware or when 0. */
+    fun batteryMv(status: ByteArray): Int? {
+        if (status.size < 57) return null
+        val v = ByteBuffer.wrap(status).order(ByteOrder.LITTLE_ENDIAN).getShort(55).toInt() and 0xffff
+        return v.takeIf { it > 0 }
+    }
+
+    /** Unfiltered battery voltage from TIME bytes 57-58 (uint16 LE, mV); null on older <59-byte firmware or when 0. */
+    fun rawBatteryMv(status: ByteArray): Int? {
+        if (status.size < 59) return null
+        val v = ByteBuffer.wrap(status).order(ByteOrder.LITTLE_ENDIAN).getShort(57).toInt() and 0xffff
+        return v.takeIf { it > 0 }
+    }
 
     /** CTRL 0x08 ACK: the mirror has [f] up to [have], all of it (of other files it says nothing). */
     fun ack(f: Long, have: Long): ByteArray =
@@ -684,6 +700,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             // the card's size as it answered, file system or not: formatCard's code
             "card_kb" to if (raw.size > 52) t.getInt(49).toLong() and 0xffffffffL else null,
             "mic_gain_db" to Ble.micGainDb(raw),
+            "mv" to Ble.batteryMv(raw), "raw_mv" to Ble.rawBatteryMv(raw),
             // a backlog read in the background: what is left, and when it is done at this pace
             "backlog_kb" to left, "backlog_eta_s" to if (rate > 0 && left > 0) (left * 1024 / rate).toLong() else null,
             "live_gaps" to liveGaps,  // holes in LIVE the card could not fill this session (follow())

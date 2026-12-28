@@ -27,10 +27,10 @@ object Dfu {
     const val MIN_BATTERY_PCT = 20
     const val MIN_BATTERY_MV = 3650
 
-    /** Refuses OTA on battery below 20% or 3.65 V (3650 mV) to prevent mid-flash brownout; external power
-     *  ("charging" / "full") bypasses the floor. */
+    /** Refuses OTA on battery below 20% or 3.65 V (3650 mV) to prevent mid-flash brownout; external USB power
+     *  ("charging" / "full" / "usb_idle") bypasses the floor (for "usb_idle", the app warns not to disturb the cable). */
     fun lowBatteryRefusal(battery: Int?, mv: Int?, charge: String?): Map<String, Any?>? {
-        if (charge == "charging" || charge == "full") return null
+        if (charge == "charging" || charge == "full" || charge == "usb_idle") return null
         val pctLow = battery != null && battery < MIN_BATTERY_PCT
         val mvLow = mv != null && mv > 0 && mv < MIN_BATTERY_MV
         if (!pctLow && !mvLow) return null

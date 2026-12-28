@@ -55,6 +55,7 @@
     <string name="on_battery">On battery</string>
     <string name="charging">Charging</string>
     <string name="charged">Charged</string>
+    <string name="charge_anomaly">Plugged in · charging issue</string>
     <string name="card_full">Card full</string>
     <string name="card_busy">Card unavailable; eject on computer and unplug USB</string>
     <string name="card_none">No card in</string>

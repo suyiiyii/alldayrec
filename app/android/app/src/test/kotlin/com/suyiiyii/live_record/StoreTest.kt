@@ -451,4 +451,20 @@ class BleStatusTest {
         assertEquals(-16, Ble.store(status(-16)))
         assertEquals(-5, Ble.store(status(-5)))
     }
+
+    @Test fun batteryVoltage() {
+        fun u16(v: Int) = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(v.toShort()).array()
+        val legacy55 = ByteArray(55)
+        assertNull(Ble.batteryMv(legacy55))
+        assertNull(Ble.rawBatteryMv(legacy55))
+        assertNull(Ble.batteryMv(legacy55 + byteArrayOf(0xec.toByte())))
+        assertNull(Ble.batteryMv(legacy55 + u16(0)))
+        val withAvg = legacy55 + u16(1400)
+        assertEquals(1400, Ble.batteryMv(withAvg))
+        assertNull(Ble.rawBatteryMv(withAvg))
+        val withBoth = legacy55 + u16(3820) + u16(3845)
+        assertEquals(3820, Ble.batteryMv(withBoth))
+        assertEquals(3845, Ble.rawBatteryMv(withBoth))
+        assertNull(Ble.rawBatteryMv(legacy55 + u16(3820) + u16(0)))
+    }
 }

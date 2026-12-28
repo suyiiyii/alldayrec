@@ -34,10 +34,12 @@ void main() {
       expect(isDfuBatteryTooLow(battery: 25, mv: 0, charge: 'battery'), isFalse);
     });
 
-    test('allows charging and full regardless of battery percentage or voltage', () {
+    test('allows charging, full, and usb_idle regardless of battery percentage or voltage', () {
       expect(isDfuBatteryTooLow(battery: 5, mv: 3400, charge: 'charging'), isFalse);
       expect(isDfuBatteryTooLow(battery: 0, mv: 3300, charge: 'charging'), isFalse);
       expect(isDfuBatteryTooLow(battery: 10, mv: 3500, charge: 'full'), isFalse);
+      expect(isDfuBatteryTooLow(battery: 0, mv: 1400, charge: 'usb_idle'), isFalse);
+      expect(isDfuBatteryTooLow(battery: null, mv: 600, charge: 'usb_idle'), isFalse);
     });
   });
 
@@ -164,6 +166,48 @@ void main() {
           final btn = t.widget<FilledButton>(find.widgetWithText(FilledButton, '开始升级'));
           expect(btn.onPressed, isNotNull);
           await t.tap(find.text('开始升级'));
+          await t.pumpAndSettle();
+        },
+      );
+      expect(got, DfuConfirmAction.start);
+    });
+
+    testWidgets('usb_idle allows update with explicit cable-disturbance warning', (tester) async {
+      final got = await openDialog(
+        tester,
+        battery: 0,
+        mv: 1400,
+        charge: 'usb_idle',
+        interact: (t) async {
+          expect(find.text('忽略低电继续'), findsNothing);
+          expect(find.textContaining('已插电 · 充电异常（当前 0% · 1.40 V）'), findsOneWidget);
+          expect(find.textContaining('切勿碰触充电线'), findsOneWidget);
+          expect(find.textContaining('先拔掉录音设备的 USB'), findsNothing);
+          expect(find.byIcon(Icons.battery_alert_rounded), findsOneWidget);
+          final btn = t.widget<FilledButton>(find.widgetWithText(FilledButton, '开始升级'));
+          expect(btn.onPressed, isNotNull);
+          await t.tap(find.text('开始升级'));
+          await t.pumpAndSettle();
+        },
+      );
+      expect(got, DfuConfirmAction.start);
+    });
+
+    testWidgets('legacy 0% + full shows charging anomaly cable warning in English and allows update', (tester) async {
+      final got = await openDialog(
+        tester,
+        locale: const Locale('en'),
+        battery: 0,
+        mv: null,
+        charge: 'full',
+        interact: (t) async {
+          expect(find.text('Force update'), findsNothing);
+          expect(find.textContaining('Plugged in · charging issue (now 0%)'), findsOneWidget);
+          expect(find.textContaining('do not touch the charging cable'), findsOneWidget);
+          expect(find.textContaining('Unplug the recorder'), findsNothing);
+          final btn = t.widget<FilledButton>(find.widgetWithText(FilledButton, 'Start update'));
+          expect(btn.onPressed, isNotNull);
+          await t.tap(find.text('Start update'));
           await t.pumpAndSettle();
         },
       );
@@ -335,6 +379,19 @@ void main() {
       expect(args['battery'], 80);
       expect(args['mv'], 4000);
       expect(args['charge'], 'battery');
+    });
+
+    testWidgets('usb_idle starts update directly without force override and forwards charge+mv', (tester) async {
+      final args = await runFirmwarePageUpdate(
+        tester,
+        hw: {'fw': '20261227.000000-1111111', 'battery': 0, 'mv': 1400, 'charge': 'usb_idle'},
+        expectForce: false,
+      );
+      expect(args, isNotNull);
+      expect(args!['allowLowBattery'], isFalse);
+      expect(args['battery'], 0);
+      expect(args['mv'], 1400);
+      expect(args['charge'], 'usb_idle');
     });
   });
 }
