@@ -1,0 +1,96 @@
+name: iOS release symbols build
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Telemetry channel (explicitly chosen per dispatch, never overridden by repo secrets)
+        required: true
+        default: testflight
+        type: choice
+        options:
+          - testflight
+          - app_store
+      environment:
+        description: Telemetry environment (explicitly chosen per dispatch)
+        required: true
+        default: testflight
+        type: choice
+        options:
+          - testflight
+          - production
+      upload_symbols:
+        description: Upload dSYM/Dart symbols to Sentry (keep false for --no-codesign builds to avoid orphan UUIDs)
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      PUB_HOSTED_URL: https://pub.flutter-io.cn  # matches app/pubspec.lock for --enforce-lockfile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check version and optional telemetry/Sentry secrets
+        env: &ios_telemetry_secrets
+          # Channel and environment come strictly from dispatch inputs so repo-level secrets cannot override testflight.
+          LR_TELEMETRY_CHANNEL: ${{ inputs.channel }}
+          LR_TELEMETRY_ENV: ${{ inputs.environment }}
+          IOS_UPLOAD_SYMBOLS: ${{ inputs.upload_symbols }}
+          LR_TELEMETRY_DSN: ${{ secrets.LR_TELEMETRY_DSN || '' }}
+          LR_TELEMETRY_HEARTBEAT_URL: ${{ secrets.LR_TELEMETRY_HEARTBEAT_URL || '' }}
+          LR_PRIVACY_POLICY_URL: ${{ secrets.LR_PRIVACY_POLICY_URL || '' }}
+          LR_PRIVACY_POLICY_URL_ZH: ${{ secrets.LR_PRIVACY_POLICY_URL_ZH || '' }}
+          LR_PRIVACY_POLICY_URL_EN: ${{ secrets.LR_PRIVACY_POLICY_URL_EN || '' }}
+          SENTRY_URL: ${{ secrets.SENTRY_URL || '' }}
+          SENTRY_ORG: ${{ secrets.SENTRY_ORG || '' }}
+          SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT || '' }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN || '' }}
+        run: python3 .github/scripts/ios-build.py --check
+      - name: Set up pinned Flutter
+        run: |
+          flutter_version=3.47.5
+          flutter_commit=6a19cca56475dbfba1478ee68d7bd0c2ef891da1
+          flutter_root="$RUNNER_TEMP/ios-flutter"
+          git clone --quiet --depth 1 --branch "$flutter_version" https://github.com/flutter/flutter.git "$flutter_root"
+          [[ $(git -C "$flutter_root" rev-parse HEAD) == "$flutter_commit" ]] || {
+            echo "Flutter must be the official $flutter_version commit $flutter_commit" >&2
+            exit 1
+          }
+          echo "$flutter_root/bin" >> "$GITHUB_PATH"
+          "$flutter_root/bin/flutter" config --no-analytics
+          "$flutter_root/bin/flutter" precache --ios
+      - name: Install pinned sentry-cli when live symbol upload is explicitly requested
+        env:
+          IOS_UPLOAD_SYMBOLS: ${{ inputs.upload_symbols }}
+          LR_TELEMETRY_DSN: ${{ secrets.LR_TELEMETRY_DSN || '' }}
+        run: |
+          if [[ "$IOS_UPLOAD_SYMBOLS" == "true" && -n "$LR_TELEMETRY_DSN" ]]; then
+            npm install --prefix "$RUNNER_TEMP/sentry-cli" --no-save @sentry/cli@4.9.0
+            echo "$RUNNER_TEMP/sentry-cli/node_modules/.bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build iOS release, verify PrivacyInfo, check host paths and (if enabled) upload symbols
+        env: *ios_telemetry_secrets
+        run: python3 .github/scripts/ios-build.py
+      - name: Upload build metadata and checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ios-build-meta-${{ github.sha }}-${{ github.run_id }}
+          path: dist/ios/*
+          retention-days: 3
+          if-no-files-found: error
+      - name: Clean temporary symbol tools
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/sentry-cli"

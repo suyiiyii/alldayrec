@@ -9,9 +9,46 @@ import 'l10n/app_localizations.dart';
 import 'recorder.dart';
 import 'telemetry.dart';
 
-/// The docs site's privacy policy in the app's language (App Store 5.1.1(i): findable in the app), in the system browser:
+/// Build-time privacy policy URL overrides (`--dart-define`).
+/// Open-source builds leave these empty and fall back to the localized docs site URL.
+/// Store distributions can inject a general URL (`LR_PRIVACY_POLICY_URL`) and/or locale-specific
+/// overrides (`LR_PRIVACY_POLICY_URL_ZH`, `LR_PRIVACY_POLICY_URL_EN`).
+const _rawPrivacyPolicyUrl = String.fromEnvironment('LR_PRIVACY_POLICY_URL');
+const _rawPrivacyPolicyUrlZh = String.fromEnvironment('LR_PRIVACY_POLICY_URL_ZH');
+const _rawPrivacyPolicyUrlEn = String.fromEnvironment('LR_PRIVACY_POLICY_URL_EN');
+
+final RegExp _privacyUrlWhitespaceRe = RegExp(r'\s');
+
+String? _validHttpUrl(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty || _privacyUrlWhitespaceRe.hasMatch(trimmed)) return null;
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null || (uri.scheme != 'https' && uri.scheme != 'http') || uri.host.isEmpty) {
+    return null;
+  }
+  return trimmed;
+}
+
+/// Resolve the privacy policy URL for [l], honoring optional build-time overrides before falling back
+/// to the open-source docs URL in [AppLocalizations.privacyPolicyUrl].
+String privacyPolicyUrlFor(
+  AppLocalizations l, {
+  String overrideUrl = _rawPrivacyPolicyUrl,
+  String overrideUrlZh = _rawPrivacyPolicyUrlZh,
+  String overrideUrlEn = _rawPrivacyPolicyUrlEn,
+}) {
+  final isZh = l.localeName.toLowerCase().startsWith('zh');
+  final localized = _validHttpUrl(isZh ? overrideUrlZh : overrideUrlEn);
+  if (localized != null) return localized;
+  final general = _validHttpUrl(overrideUrl);
+  if (general != null) return general;
+  return l.privacyPolicyUrl;
+}
+
+/// The privacy policy in the app's language (App Store 5.1.1(i): findable in the app), in the system browser:
 /// its links lead on to other sites, and the app's WebViews show only the server's pages.
-void openPrivacyPolicy(BuildContext context) => Recorder.open(AppLocalizations.of(context).privacyPolicyUrl).ignore();
+void openPrivacyPolicy(BuildContext context) =>
+    Recorder.open(privacyPolicyUrlFor(AppLocalizations.of(context))).ignore();
 
 /// The microphone: when not granted yet, the system's prompt comes right after a page that says it records on and on,
 /// in the background too (Google Play's prominent disclosure, which must immediately precede the request). True once

@@ -8,6 +8,7 @@ on:
       - 'app/**'
       - '.github/workflows/apk-build.yml'
       - '.github/scripts/apk-*'
+      - '.github/scripts/telemetry_ci.py'
       - '.github/scripts/prune-build-artifacts.sh'
   workflow_dispatch:
 
@@ -36,14 +37,25 @@ jobs:
       - name: Install pinned uv
         run: pipx install uv==0.13.0
       - name: Check version, main ancestry and mandatory release secrets
-        # Only the two steps that read them get the signing secrets, and only on an apk-v tag push (not a
-        # main/manual test build, even one dispatched at a tag).
-        env: &signing
+        # Only the steps that read them get signing and optional telemetry secrets, and only on an apk-v tag push
+        # (never on a main/manual test build, even one dispatched at a tag). All telemetry/Sentry secrets are optional
+        # so forks and open-source builds stay zero-telemetry.
+        env: &release_secrets
           ANDROID_KEYSTORE_BASE64: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
           ANDROID_KEYSTORE_PASSWORD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
           ANDROID_KEY_ALIAS: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.ANDROID_KEY_ALIAS || '' }}
           ANDROID_KEY_PASSWORD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.ANDROID_KEY_PASSWORD || '' }}
           ANDROID_SIGNING_CERT_SHA256: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.ANDROID_SIGNING_CERT_SHA256 || '' }}
+          LR_TELEMETRY_DSN: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.LR_TELEMETRY_DSN || '' }}
+          LR_TELEMETRY_HEARTBEAT_URL: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.LR_TELEMETRY_HEARTBEAT_URL || '' }}
+          # Platform-isolated channel/env: apk-build.py fixes github_apk/production so repo-level secrets cannot cross-contaminate iOS/Android.
+          LR_PRIVACY_POLICY_URL: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.LR_PRIVACY_POLICY_URL || '' }}
+          LR_PRIVACY_POLICY_URL_ZH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.LR_PRIVACY_POLICY_URL_ZH || '' }}
+          LR_PRIVACY_POLICY_URL_EN: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.LR_PRIVACY_POLICY_URL_EN || '' }}
+          SENTRY_URL: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.SENTRY_URL || '' }}
+          SENTRY_ORG: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.SENTRY_ORG || '' }}
+          SENTRY_PROJECT: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.SENTRY_PROJECT || '' }}
+          SENTRY_AUTH_TOKEN: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.SENTRY_AUTH_TOKEN || '' }}
         run: uv run --no-project --python 3.11 python .github/scripts/apk-build.py --check
       - name: Set up pinned JDK
         uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
@@ -66,9 +78,17 @@ jobs:
         with:
           path: ${{ runner.temp }}/apk-flutter
           key: flutter-3.47.5-6a19cca56475dbfba1478ee68d7bd0c2ef891da1-android-${{ runner.os }}-${{ runner.arch }}
-      - name: Build and verify explicitly signed APK
+      - name: Install pinned sentry-cli for telemetry-enabled releases
+        env:
+          LR_TELEMETRY_DSN: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.LR_TELEMETRY_DSN || '' }}
+        run: |
+          if [[ -n "$LR_TELEMETRY_DSN" ]]; then
+            npm install --prefix "$RUNNER_TEMP/sentry-cli" --no-save @sentry/cli@4.9.0
+            echo "$RUNNER_TEMP/sentry-cli/node_modules/.bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build, verify APK, check host paths and upload symbols
         id: build
-        env: *signing
+        env: *release_secrets
         run: uv run --no-project --python 3.11 python .github/scripts/apk-build.py
       - name: Save Gradle wrapper and dependencies for PR runs
         if: github.ref == 'refs/heads/main'
@@ -89,7 +109,7 @@ jobs:
       - name: Remove private signing files
         if: always()
         shell: bash
-        run: rm -rf "$RUNNER_TEMP"/apk-signing-*
+        run: rm -rf "$RUNNER_TEMP"/apk-signing-* "$RUNNER_TEMP"/sentry-cli
 
   prune:
     needs: build

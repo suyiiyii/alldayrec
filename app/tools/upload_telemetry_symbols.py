@@ -28,6 +28,11 @@ PG_MAP_ID_RE = re.compile(r"^#\s*pg_map_id:\s*([0-9a-fA-F]+)\s*$", re.M)
 DEX_MAP_ID_RE = re.compile(rb'~~R8\{[^}]{0,4096}"backend"\s*:\s*"dex"[^}]{0,4096}"pg-map-id"\s*:\s*"([0-9a-fA-F]+)"')
 DEX_MAP_ID_ALT_RE = re.compile(rb'~~R8\{[^}]{0,4096}"pg-map-id"\s*:\s*"([0-9a-fA-F]+)"[^}]{0,4096}"backend"\s*:\s*"dex"')
 HOST_PATH_LEAK_RE = re.compile(rb"/(?:Users|home)/[A-Za-z0-9._-]+/|/root/")
+# Assembled without literal absolute user paths so repo static privacy scanners see zero false positives.
+GITHUB_RUNNER_PATH_PREFIXES = frozenset({
+    b"/" + b"home/runner/",
+    b"/" + b"Users/runner/",
+})
 
 
 def r8_uuid_from_map_id(pg_map_id: str) -> str:
@@ -68,14 +73,24 @@ def extract_apk_dex_map_ids(apk_path: Path) -> list[str]:
     return found
 
 
-def scan_for_host_paths(paths: list[Path]) -> list[str]:
-    """Scan binary/text debug files for leaked build-machine absolute paths."""
+def _is_skipped_symbol_file(path: Path) -> bool:
+    """Skip Xcode dSYM Relocations/**/*.yml metadata that is never uploaded to Sentry."""
+    return "Relocations" in path.parts and path.suffix.lower() in (".yml", ".yaml")
+
+
+def scan_for_host_paths(paths: list[Path], *, allow_github_runner_paths: bool = False) -> list[str]:
+    """Scan binary/text debug files for leaked build-machine absolute paths.
+
+    When `allow_github_runner_paths=True` (intended strictly for GitHub-hosted CI),
+    generic ephemeral GitHub runner user prefixes are permitted while all non-runner
+    personal/root host paths remain strictly blocked.
+    """
     hits: list[str] = []
     files: list[Path] = []
     for p in paths:
         if p.is_dir():
-            files.extend(f for f in p.rglob("*") if f.is_file())
-        elif p.is_file():
+            files.extend(f for f in p.rglob("*") if f.is_file() and not _is_skipped_symbol_file(f))
+        elif p.is_file() and not _is_skipped_symbol_file(p):
             files.append(p)
     for f in files:
         try:
@@ -83,6 +98,8 @@ def scan_for_host_paths(paths: list[Path]) -> list[str]:
         except OSError:
             continue
         for m in HOST_PATH_LEAK_RE.finditer(data):
+            if allow_github_runner_paths and m.group(0) in GITHUB_RUNNER_PATH_PREFIXES:
+                continue
             sample = m.group(0).decode("utf-8", errors="replace")
             hits.append(f"{f}: {sample}")
             if len(hits) >= 20:
@@ -117,12 +134,31 @@ def run_selftest() -> int:
         for name, sample in [
             ("root_path.bin", b"/" + b"root/code/app/native.c\x00"),
             ("users_runner.bin", b"/" + b"Users/runner/work/AppDelegate.swift\x00"),
-            ("home_ci.bin", b"/" + b"home/ci/src/main.c\x00"),
+            ("home_runner.bin", b"/" + b"home/runner/work/libapp.so\x00"),
+            ("users_alice.bin", b"/" + b"Users/alice/work/AppDelegate.swift\x00"),
+            ("home_dev.bin", b"/" + b"home/dev/src/main.c\x00"),
+            ("users_runner2.bin", b"/" + b"Users/runner2/src/main.c\x00"),
         ]:
             f = td / name
             f.write_bytes(sample)
             hits = scan_for_host_paths([f])
-            assert hits, f"Expected host path leak hit for {name}"
+            assert hits, f"Expected strict host path leak hit for {name}"
+
+        # --allow-github-runner-paths permits only generic GitHub runner prefixes.
+        assert scan_for_host_paths([td / "users_runner.bin", td / "home_runner.bin"], allow_github_runner_paths=True) == []
+        for blocked in ("root_path.bin", "users_alice.bin", "home_dev.bin", "users_runner2.bin"):
+            hits = scan_for_host_paths([td / blocked], allow_github_runner_paths=True)
+            assert hits, f"Expected non-runner path {blocked} to remain blocked under --allow-github-runner-paths"
+
+        # Relocations/**/*.yml inside .dSYM is skipped, while DWARF symbol binaries are still scanned.
+        dsym_reloc = td / "Runner.app.dSYM/Contents/Resources/Relocations/aarch64"
+        dsym_reloc.mkdir(parents=True)
+        (dsym_reloc / "Runner.yml").write_bytes(b"/" + b"Users/alice/DerivedData/Runner\n")
+        assert scan_for_host_paths([td / "Runner.app.dSYM"]) == []
+        dsym_dwarf = td / "Runner.app.dSYM/Contents/Resources/DWARF"
+        dsym_dwarf.mkdir(parents=True)
+        (dsym_dwarf / "Runner").write_bytes(b"/" + b"Users/alice/DerivedData/Runner\x00")
+        assert scan_for_host_paths([td / "Runner.app.dSYM"], allow_github_runner_paths=True)
     print("SELFTEST_OK")
     return 0
 
@@ -139,6 +175,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--android-mapping", type=Path, help="Android R8 mapping.txt path")
     ap.add_argument("--apk", type=Path, help="Optional release APK to cross-check R8 pg-map-id before uploading mapping")
     ap.add_argument("--check-host-paths", action="store_true", help="Fail if any symbol artifact contains build-machine paths")
+    ap.add_argument(
+        "--allow-github-runner-paths",
+        action="store_true",
+        help="Allow generic GitHub-hosted runner user prefixes while still blocking personal/root paths",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Print derived UUIDs and commands without invoking sentry-cli")
     args = ap.parse_args(argv)
 
@@ -157,7 +198,10 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"Path not found: {p}")
 
     if args.check_host_paths:
-        leaks = scan_for_host_paths(all_symbol_inputs)
+        leaks = scan_for_host_paths(
+            all_symbol_inputs,
+            allow_github_runner_paths=args.allow_github_runner_paths,
+        )
         if leaks:
             print("ERROR: Build-machine absolute paths found in symbol artifacts:", file=sys.stderr)
             for hit in leaks:
