@@ -46,7 +46,7 @@ type: reference
 
 | 变量 | 示例值 | 不设时 | 说明 |
 |---|---|---|---|
-| `ENGINE` | `qwen` | `qwen` | 定稿层的语音识别引擎：`qwen`、`volc`、`stepfun-sse`、`stepfun`、`stepfun-file`、`local`。见[如何更换语音识别引擎](../how-to/change-asr-engine.md) |
+| `ENGINE` | `qwen` | `qwen` | 定稿层的语音识别引擎：`qwen`、`volc`、`stepfun-sse`、`stepfun`、`stepfun-file`、`assemblyai`、`local`。见[如何更换语音识别引擎](../how-to/change-asr-engine.md) |
 | `DASHSCOPE_API_KEY` | 空 | — | 阿里云百炼（DashScope）的 key，北京区。`qwen` 和 `qwen-stream` 用 |
 
 ### 必填：大模型
@@ -78,6 +78,11 @@ type: reference
 | `STEPFUN_API_KEY` | 空 | — | 阶跃星辰的 key，`stepfun`、`stepfun-sse` 用 |
 | `STEPFUN_SSE_URL` | 空 | `https://api.stepfun.com/v1/audio/asr/sse` | 阶跃 SSE 接口；默认是按量付费的地址，Step Plan 用 `.../step_plan/v1/audio/asr/sse` |
 | `LOCAL_ASR_URL` | 空 | k2-fsa/sherpa-onnx 的 GitHub Release | `local` 的模型包（约 136 MB）从哪里下载；镜像站上同一个模型包也行（按 sha256 校验） |
+| `ASSEMBLYAI_API_KEY` | 空 | — | AssemblyAI 的 API key，`assemblyai` 用 |
+| `ASSEMBLYAI_BASE_URL` | 空 | `https://api.assemblyai.com` | AssemblyAI 接口基址；欧盟数据驻留可设 `https://api.eu.assemblyai.com`，也可填自建代理 |
+| `ASSEMBLYAI_SPEECH_MODEL` | 空 | `universal-2` | AssemblyAI 的 `speech_models` 列表（逗号分隔），默认 `universal-2` |
+| `ASSEMBLYAI_LANGUAGE` | 空 | 空（自动检测） | AssemblyAI 固定语言代码（`language_code`，如 `en`、`zh`）；留空时启用 `language_detection=true` |
+| `ASSEMBLYAI_SPEAKER_LABELS` | `1` | `1` | AssemblyAI 单场说话人分离（`speaker_labels`）；设 `0` 关闭 |
 | `UI_LANG` | `zh` | `zh` | 大模型写的内容（摘要、待办、实时分析、每日回顾、「问 AI」回答等）用的语言：`zh` 或 `en`。`tenants.json` 里的 `lang` 优先。没选过语言的浏览器打开网页时也用它；App 的界面不受影响 |
 | `RECAP_AT` | `10:00` | `10:00` | 每天这个时刻写昨天的回顾；设为空就不写 |
 | `SPLIT_MIN_S` | `600` | `600` | 一段对话从开始到结束至少这么多秒时，写摘要前多做一次大模型调用，看其中是否从某处起已是另一段互不相干的对话（只按 5 分钟静默切分，商场、路上的人声会把几段连成一段），是就从那里切开，各段分别写摘要；`0` 表示不切。迟到音频不会把切开的两段重新合并。这次调用带 `reasoning_effort`，需要接受它的接口（推理模型）；用的模型不支持时设为 `0`。已有的对话用 `python -m alldayrec.split --since YYYY-MM-DD` 回填（见该文件开头的说明） |

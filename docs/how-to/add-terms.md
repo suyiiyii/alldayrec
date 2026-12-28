@@ -27,6 +27,7 @@ description: "在「我的 → 热词和术语」里记下常说的人名、公�
 | `qwen`（定稿）、`qwen-stream`（初稿） | 百炼的即时热词 `vocabulary`，每个词权重 4 | 2000 个；含中文的词不超过 15 个字符，纯英文的不超过 7 个单词，超出的词不传 |
 | `volc` | 火山的直传热词 `corpus.context` | 5000 个；每个词不超过 9 个字，超出的词不传 |
 | `stepfun-sse`、`stepfun` | StepFun 的 `hotwords` | 500 个 |
+| `assemblyai` | AssemblyAI 的 `keyterms_prompt` | 200 个；每个词不超过 50 个字符且不超过 6 个单词 |
 | `stepfun-file`、`local` | 不传热词 | — |
 
 `stepfun` 的说话人和断句来自文件模式的识别服务，那一路不传热词；文字来自 SSE，那一路会传。
