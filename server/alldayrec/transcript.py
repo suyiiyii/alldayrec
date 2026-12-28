@@ -8,7 +8,7 @@ from functools import cache
 
 import numpy as np
 
-from alldayrec import infer
+from alldayrec import compute, infer
 from alldayrec.diarist import distinct_tracks
 from alldayrec.segmenter import SR
 
@@ -287,17 +287,31 @@ def _log_music_errors(errors: list[tuple[float, Exception]], checked: int):
                 len(errors), checked, sample_s, kinds[0], extra)
 
 
+def _fallback_anon_label(eng_spk, mapping: dict[str, str]) -> str | None:
+    if not eng_spk or eng_spk == "S?":
+        return None
+    key = str(eng_spk)
+    if key not in mapping:
+        mapping[key] = f"S{len(mapping) + 1}"
+    return mapping[key]
+
+
 def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diarize=None, trace=None) -> list:
     """label_sentences' voiceprints, the diarist untouched: per sentence None (too short to embed, or music: music 1)
     or its parts (split_speakers) each with the voiceprint dia.add takes. A sentence with no samples in x is too short.
     music failing on a sentence's samples (the service's 400, 413 or 422: compute.py) is music not heard: as with
     MUSIC_DETECT=0, never the piece failed and its engine call made again, and failures within a piece are summarised
-    into a single warning. Nothing here depends on another piece: the final layer runs it for several pieces at once
-    and labels them in order (label)."""
+    into a single warning. When voiceprint policy blocks cross-day embedding or remote inference degrades
+    (`compute.InferDegraded`), remote `/embed` calls are skipped and single-session anonymous speaker labels from
+    `engine_speaker` are preserved without blocking ASR or downstream summaries."""
     out, music_errors, music_checked = [], [], 0
     for g in segs:
         g["engine_speaker"] = g.get("speaker")
-    tracks = _tracked_parts(segs, x, diarize, trace) if diarize else {}
+    from alldayrec import voiceprints
+    embed_allowed = (embed is not None) and voiceprints.policy_allows_embed()
+    degraded = not embed_allowed
+    anon_map: dict[str, str] = {}
+    tracks = _tracked_parts(segs, x, diarize, trace) if (diarize and embed_allowed) else {}
     try:
         for i, g in enumerate(segs):
             a, b = g["start_ms"] / 1000, g["end_ms"] / 1000
@@ -310,18 +324,42 @@ def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diari
             if (short and i not in tracks) or g.get("music"):
                 out.append(None)
                 continue
+            if degraded:
+                p = {**g}
+                if lbl := _fallback_anon_label(p.get("engine_speaker"), anon_map):
+                    p["_degraded_speaker"] = lbl
+                out.append([(p, None)])
+                continue
             if i in tracks:
                 parts = tracks[i]
             elif diarize and g.get("words") and not _word_bounds(g, len(x) * 1000 / SR):
                 parts = [g]  # no usable boundaries: keep the engine text intact
             else:
-                parts = split_speakers(g, x, embed, turns)
+                try:
+                    parts = split_speakers(g, x, embed, turns)
+                except compute.InferDegraded:
+                    degraded = True
+                    parts = [g]
             es = []
             for p in parts:
+                if degraded:
+                    if lbl := _fallback_anon_label(p.get("engine_speaker"), anon_map):
+                        p["_degraded_speaker"] = lbl
+                    es.append(None)
+                    continue
                 if len(parts) > 1 or i in tracks:
                     pa, pb = p["start_ms"] / 1000, p["end_ms"] / 1000
                     y = x[int(pa * SR):int(min(pb, pa + 15) * SR)]
-                es.append(None if i in tracks and len(y) < SR // 10 else embed(y))
+                if i in tracks and len(y) < SR // 10:
+                    es.append(None)
+                else:
+                    try:
+                        es.append(embed(y))
+                    except compute.InferDegraded:
+                        degraded = True
+                        if lbl := _fallback_anon_label(p.get("engine_speaker"), anon_map):
+                            p["_degraded_speaker"] = lbl
+                        es.append(None)
             out.append(list(zip(parts, es)))
     finally:
         _log_music_errors(music_errors, music_checked)
@@ -343,7 +381,8 @@ def label(dia, segs: list[dict], vs: list) -> list:
         done = []
         for p, e in v:
             if e is None:
-                p["speaker"], p["confidence"] = "S?", 0.
+                fallback = p.pop("_degraded_speaker", None)
+                p["speaker"], p["confidence"] = (fallback or "S?"), 0.
             else:
                 p["speaker"], p["confidence"] = dia.add(e, (p["end_ms"] - p["start_ms"]) / 1000)
             if done and "track" not in p and done[-1][0]["speaker"] == p["speaker"]:  # the diarist hears one person after all: one part

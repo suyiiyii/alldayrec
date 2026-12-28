@@ -91,10 +91,15 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
         log.info("late span %s: %.0f s of %.0f s left to another device in the same place", span["id"],
                  sum(b - a for a, b in skip) / 1000, sum(b - a for a, b in ranges) / 1000)
         ranges = late_store.subtract(ranges, skip)
-    vp = owner_npz()
-    with np.load(vp) if vp.exists() else nullcontext({}) as bank:
-        owner = dict(bank)
-        dia = Diarist(owner, people={k: e for k, (_, e) in db.people().items()})
+    from alldayrec import voiceprints
+    if voiceprints.policy_allows_vault():
+        vp = owner_npz()
+        with np.load(vp) if vp.exists() else nullcontext({}) as bank:
+            owner = dict(bank)
+            dia = Diarist(owner, people={k: e for k, (_, e) in db.people().items()})
+    else:
+        owner = {}
+        dia = Diarist({}, people={})
     rows, embeddings, windows, bad = [], {}, [], []
     # Renames during model calls teach this diarist just like a live one.
     T().dias.append(dia)
@@ -147,15 +152,18 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
         # new sentences: a fresh Diarist's first few S? labels must not become permanent.
         gs = [(base, g, m) for base, _, segs, marks in windows for g, m in zip(segs, marks)]
         es = [dia.E[m[0] - 1] if m else None for _, _, m in gs]
-        labels = await anyio.to_thread.run_sync(
-            lambda: relabel(es, [(g["end_ms"] - g["start_ms"]) / 1000 for _, g, _ in gs], owner,
-                            [group_key(g, iso(base)) or ("alone", i) for i, (base, g, _) in enumerate(gs)],
-                            people=dia.people, tracks=[track_key(g, iso(base)) for base, g, _ in gs]), limiter=threads.INFER)
-        for (_, g, _), e, label in zip(gs, es, labels):
-            if "track" in g or re.fullmatch(r"S(?:\d+|\?)", g["speaker"]):
-                g["speaker"] = label
-            if e is not None and ("track" not in g or g["end_ms"] - g["start_ms"] >= MIN_DUR * 1000):
-                embeddings.setdefault(g["speaker"], []).append(e)
+        if gs and any(e is not None for e in es):
+            eff_owner = owner if voiceprints.policy_allows_vault() else {}
+            eff_people = dia.people if voiceprints.policy_allows_vault() else {}
+            labels = await anyio.to_thread.run_sync(
+                lambda: relabel(es, [(g["end_ms"] - g["start_ms"]) / 1000 for _, g, _ in gs], eff_owner,
+                                [group_key(g, iso(base)) or ("alone", i) for i, (base, g, _) in enumerate(gs)],
+                                people=eff_people, tracks=[track_key(g, iso(base)) for base, g, _ in gs]), limiter=threads.INFER)
+            for (_, g, _), e, label in zip(gs, es, labels):
+                if "track" in g or re.fullmatch(r"S(?:\d+|\?)", g["speaker"]):
+                    g["speaker"] = label
+                if e is not None and ("track" not in g or g["end_ms"] - g["start_ms"] >= MIN_DUR * 1000):
+                    embeddings.setdefault(g["speaker"], []).append(e)
         for base, n, segs, _ in windows:
             rs = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, base, n / SR, since=0, edge=0)[2]
             for g in segs:
@@ -210,7 +218,8 @@ async def conversation_vectors(span: dict) -> dict:
         vs = {r["label"]: db.vec(r["e"]) for r in db.conn().execute("SELECT * FROM voices WHERE conv = ? AND e IS NOT NULL", (c["id"],))
               if not g or sounds.verified(r["used"])}  # BG_GATE: one not shown free of music under it is made again below
         missing = set(c["participants"]) - set(vs)
-        if missing and state.get("embed"):
+        from alldayrec import compute, voiceprints
+        if missing and state.get("embed") and voiceprints.policy_allows_embed():
             # Closed conversations may not have reached the five-minute voices loop (or be historical).
             rs = conversation_rows(c)
             for label in missing:
@@ -222,7 +231,10 @@ async def conversation_vectors(span: dict) -> dict:
                     if b - a < 1500 or sounds.under_music(r, "late"):  # music under it (BG_GATE): no voiceprint from it
                         continue
                     x = await anyio.to_thread.run_sync(read_exact, span["device"], a, b, limiter=threads.MEDIA)
-                    es.append(await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER))
+                    try:
+                        es.append(await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER))
+                    except compute.InferDegraded:
+                        break
                     if len(es) >= 4:
                         break
                 if es:
@@ -280,7 +292,7 @@ async def processor():
             with anyio.fail_after(LATE_PROCESS_TIMEOUT_S) as limit:
                 deadline = limit.deadline
                 async with anyio.create_task_group() as tg:
-                    if compute.REMOTE is not None:  # INFER_URL; without it as before
+                    if compute.REMOTE is not None and not getattr(compute.REMOTE, "fail_fast", False):  # INFER_URL; without it or in fail_fast mode skip blocking hold
                         tg.start_soon(hold, limit)
                     await process(span)
                     tg.cancel_scope.cancel()

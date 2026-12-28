@@ -65,6 +65,7 @@ from alldayrec import store
 from alldayrec import tenant
 from alldayrec import threads
 from alldayrec import transcript
+from alldayrec import voiceprints
 from alldayrec import ws
 from alldayrec.core import state
 from alldayrec.device_pipeline import pipeline

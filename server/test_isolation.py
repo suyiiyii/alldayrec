@@ -219,6 +219,11 @@ REQUESTS = {
     ("GET", "/api/voiceprint/compare"): ("GET", "/api/voiceprint/compare", dict(params={"sentence": "f1", "person": "MARKa人"})),
     ("GET", "/api/voiceprint/nearest"): ("GET", "/api/voiceprint/nearest", dict(params={"sentence": "f1"})),  # a's people only
     ("GET", "/api/transcript/window"): ("GET", "/api/transcript/window", dict(params={"at": AT, "device": DEV})),
+    ("GET", "/api/voiceprints/state"): ("GET", "/api/voiceprints/state", {}),
+    ("GET", "/api/voiceprints/clips"): ("GET", "/api/voiceprints/clips", {}),
+    ("POST", "/api/voiceprints/clips/skip"): ("POST", "/api/voiceprints/clips/skip", {}),
+    ("POST", "/api/voiceprints/ignore"): ("POST", "/api/voiceprints/ignore", dict(json={"embedding": [1.0] + [0.0] * 191, "label": "tv"})),
+    ("DELETE", "/api/voiceprints"): ("DELETE", "/api/voiceprints", {}),
 }
 SHARED = {  # routes with no tenant data: the same for every tenant, by design
     "/": "the web app's page", "/conversations": "page", "/c/{conv_id}": "page", "/episode/{ep_id}": "page", "/record": "page", "/import": "page", "/speakers": "page",

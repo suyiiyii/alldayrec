@@ -161,10 +161,14 @@ async def pipeline(device: str):
                     st.wake.set()
             del st.draft_utts[:-200]
 
+    from alldayrec import voiceprints
     from alldayrec.diarist import Diarist, relabel
-    bank = {k: e for k, (_, e) in db.people().items()}
-    vp = owner_npz()
-    owner = dict(np.load(vp)) if vp.exists() else {}  # a new instance has nobody's voiceprint yet: nobody is 我 (selfvoice)
+    if voiceprints.policy_allows_vault():
+        bank = {k: e for k, (_, e) in db.people().items()}
+        vp = owner_npz()
+        owner = dict(np.load(vp)) if vp.exists() else {}  # a new instance has nobody's voiceprint yet: nobody is 我 (selfvoice)
+    else:
+        bank, owner = {}, {}
     embed, dia, grouper = state["embed"], Diarist(owner, people=bank), Grouper(open_=db.kv(f"open_conversation:{device}"))
     ddia = Diarist(owner, people=bank)  # the drafts' own clustering: it never touches the final labels
     T().dias.extend([dia, ddia])  # a rename on the conversation page teaches every diarist of the tenant a name
@@ -212,12 +216,14 @@ async def pipeline(device: str):
         many changed; None when its voices do not cover its rows (a restart lost the earlier ones)."""
         vs = [v for v in st.voiced if rec["start"] <= v["start"] <= rec["end"]]
         rows = db.sentences(rec["start"], rec["end"], inclusive=True, source=device)
-        if not vs or not rows:
+        if not vs or not rows or all(v["e"] is None for v in vs):
             return None
+        eff_owner = owner if voiceprints.policy_allows_vault() else {}
+        eff_people = dia.people if voiceprints.policy_allows_vault() else {}
         # Tracked parts can touch exactly. Use the row assigned by final_rows so
         # the next speaker's first word never votes for the preceding row.
-        labels = relabel([v["e"] for v in vs], [v["dur"] for v in vs], owner,
-                         [v["key"] or ("alone", i) for i, v in enumerate(vs)], people=dia.people,
+        labels = relabel([v["e"] for v in vs], [v["dur"] for v in vs], eff_owner,
+                         [v["key"] or ("alone", i) for i, v in enumerate(vs)], people=eff_people,
                          tracks=[v["track"] for v in vs])
         changed, missing = 0, 0
         for r in rows:

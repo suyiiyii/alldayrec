@@ -18,7 +18,9 @@ from fastapi.responses import FileResponse, Response
 
 from alldayrec import audio
 from alldayrec import bank
+from alldayrec import compute
 from alldayrec import db
+from alldayrec import voiceprints
 from alldayrec import diarist
 from alldayrec import gain
 from alldayrec import hints
@@ -151,6 +153,7 @@ def apply_rename(conv_id: str, frm: str, to: str) -> tuple[dict, list[dict], dic
         if to != "我" and not speakers.ANON.fullmatch(to):  # the user's name: never asked about as the diarist's (voice check)
             # shortcut: one kv list growing a key per rename; a table if it reaches tens of thousands
             db.put_kv("named", sorted(set(db.kv("named") or []) | {f"{conv_id}|{to}"}), t)
+            db.ensure_contact(t, to)
         if frm != "我" and not speakers.ANON.fullmatch(frm):  # what these sentences taught the people bank as frm
             before["enrolled"] = bank.forget(t, frm, before["rows"])
     if before.get("enrolled"):
@@ -169,6 +172,9 @@ def learnable(conv_id: str, to: str, hit: list[dict]) -> list[dict]:
     "media_view": none played aloud or broadcast (summary.not_live), the line's voice is not the person's."""
     if to == "我" or re.fullmatch(r"S\d+", to) or not state.get("embed"):
         return []
+    decision = voiceprints.evaluate_policy()
+    if not (decision.allowed and decision.enabled and not decision.geo_blocked and decision.allow_other):
+        return []
     away = summary.not_live(db.summary(conv_id)) if T().media_view else []
     return sorted(({**r, "conv": conv_id} for r in hit if not summary.in_media(r, away) and db.seconds(r) >= bank.LEARN_MIN_S),
                   key=lambda r: r["start"])[:ENROLL]
@@ -183,6 +189,8 @@ async def label_voice(c: dict, label: str, rs: list[dict]) -> dict | None:
     """A label's voices row in conversation c (voices_loop's), from its sentences rs: the mean voiceprint of up to 4 of
     >= 1.5 s, the longest, each capped at 15 s; one with music under it (BG_GATE) is not one of the 4, n and speech_s
     count it still. used: those it is made of. None: no sentence of it to hear here."""
+    if not voiceprints.policy_allows_embed():
+        return None
     long = list(itertools.islice((r for r in sorted((r for r in rs if db.seconds(r) >= 1.5), key=db.seconds, reverse=True) if not sounds.under_music(r, "voices")), 4))
     es, ls, used = [], [], []
     for r in long:
@@ -190,7 +198,10 @@ async def label_voice(c: dict, label: str, rs: list[dict]) -> dict | None:
             x = await routes_audio.cut(r["start"], min(r["end"], (dt.datetime.fromisoformat(r["start"]) + dt.timedelta(seconds=15)).isoformat()), "pcm", r.get("source"))
         except HTTPException:
             continue
-        es.append(await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER))
+        try:
+            es.append(await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER))
+        except compute.InferDegraded:
+            break
         used.append(r)
         if (lv := selfvoice.level(x)) is not None:
             ls.append(lv)
@@ -251,6 +262,8 @@ def learn_me(to: str, vs: list[tuple[np.ndarray, float] | None], befores: list[d
     ME_MIN_S of speech with a voiceprint learns nothing. Another name: nothing to say. vs: one per befores."""
     if to != "我":
         return {}
+    if not voiceprints.policy_allows_vault():
+        return {"learned": False}
     # a label without one: an open conversation, too little speech, no recording here
     vs, convs = [v for v in vs if v], [b["conv"] for v, b in zip(vs, befores) if v]
     s = sum(x for _, x in vs)
@@ -260,8 +273,12 @@ def learn_me(to: str, vs: list[tuple[np.ndarray, float] | None], befores: list[d
     if bank:
         shutil.copyfile(owner_npz(), owner_npz().with_name(owner_npz().name + ".prev"))
     k = befores[0]["me"] = f"me-{secrets.token_hex(4)}"
-    save_owner({**bank, k: selfvoice.unit(sum(x * selfvoice.unit(e) for e, x in vs)).astype(np.float32)})
+    centroid = selfvoice.unit(sum(x * selfvoice.unit(e) for e, x in vs)).astype(np.float32)
+    save_owner({**bank, k: centroid})
     db.put_kv("me_centroids", {**(db.kv("me_centroids") or {}), k: [f"{c}|我" for c in convs]})
+    with db.tx() as t:
+        for (e, dur), conv_id in zip(vs, convs):
+            voiceprints.upsert_vote(t, name="我", role="owner", embedding=e, source_conv_id=conv_id, quality_score=min(1.0, dur / 15.0))
     ws.note(f"「我」的声音：多记住了一种（{round(s)} 秒），从下一段对话起认出", "state")
     return {"learned": True}
 
@@ -271,12 +288,29 @@ def forget_me(key: str | None = None, voice: str | None = None):
     once `voice` (conv|我, 不是他) leaves their list. No centroid left: no npz, nobody is 我."""
     # ponytail: a centroid of several voices keeps the share of one taken out until its last goes; keep each voice's
     # vector and speech with the list and recompute it if a mixed one ever lets others in
-    m = {k: [x for x in vs if x != voice] for k, vs in (db.kv("me_centroids") or {}).items()}
+    orig = db.kv("me_centroids") or {}
+    m = {k: [x for x in vs if x != voice] for k, vs in orig.items()}
     gone = {k for k, vs in m.items() if not vs} | ({key} if key else set())
+    removed_convs: set[str] = set()
+    if voice and "|" in voice:
+        removed_convs.add(db.resolve_conversation(voice.split("|", 1)[0]))
+    for k in gone:
+        for entry in orig.get(k) or ():
+            if "|" in entry:
+                removed_convs.add(db.resolve_conversation(entry.split("|", 1)[0]))
     db.put_kv("me_centroids", {k: vs for k, vs in m.items() if k not in gone})
     bank = owner_bank()
     if [bank.pop(k) for k in gone if k in bank]:
         save_owner(bank)
+    with db.tx() as t:
+        if not bank:
+            t.execute("DELETE FROM voiceprint_vault WHERE role = 'owner'")
+        elif removed_convs:
+            ph = ",".join("?" * len(removed_convs))
+            t.execute(
+                f"DELETE FROM voiceprint_vault WHERE role = 'owner' AND source_conv_id IN ({ph})",
+                sorted(removed_convs),
+            )
 
 
 def keep_undo(befores: list[dict]) -> str:
@@ -321,6 +355,21 @@ async def speaker_undo(body: dict):
             db.undo_todo_rename(b["conv"], b.get("todo_labels") or {}, b["to"], t)
             bank.forget(t, b["to"], b["rows"])  # learnt already (enroll); a later one skips sentences no longer to's
             bank.restore(t, b.get("enrolled") or [])
+            # Drop orphan empty contact created solely by the undone rename (keep any with profile, aliases, notes, or active speech)
+            undone_name = b.get("to")
+            if undone_name and undone_name != "我" and not speakers.ANON.fullmatch(undone_name):
+                in_conv = t.execute(
+                    "SELECT 1 FROM conversations c, json_each(c.participants) j WHERE j.value = ? LIMIT 1",
+                    (undone_name,),
+                ).fetchone()
+                has_meta = (
+                    t.execute("SELECT 1 FROM profiles WHERE name = ? LIMIT 1", (undone_name,)).fetchone()
+                    or t.execute("SELECT 1 FROM aliases WHERE name = ? LIMIT 1", (undone_name,)).fetchone()
+                    or t.execute("SELECT 1 FROM people WHERE name = ? LIMIT 1", (undone_name,)).fetchone()
+                    or t.execute("SELECT 1 FROM voiceprint_vault WHERE name = ? LIMIT 1", (undone_name,)).fetchone()
+                )
+                if not in_conv and not has_meta:
+                    t.execute("DELETE FROM contacts WHERE name = ? AND notes = '' AND profile_body IS NULL AND aliases = '[]'", (undone_name,))
     T().speakers["at"] = 0.0
     bank.sync(*{x for b in bs if "to" in b for x in (b["from"], b["to"])})
     for b in bs:  # 「这是我」's centroid: one a click, two for a rename with its 一起改
@@ -352,6 +401,8 @@ async def enroll(to: str, rows: list[dict]):
     under it (sounds.under_music, BG_GATE), teaches nothing. A failure is logged: it must not end the tenant's tasks
     beside it."""
     try:
+        if not voiceprints.policy_allows_embed():
+            return
         labels, bg = {}, 0  # conv: [(row, voiceprint)]; rows of one rename are one conversation's label
         for r in rows:
             if r.get("music"):
@@ -363,7 +414,10 @@ async def enroll(to: str, rows: list[dict]):
                 x = await routes_audio.cut(r["start"], min(r["end"], (dt.datetime.fromisoformat(r["start"]) + dt.timedelta(seconds=15)).isoformat()), "pcm", r.get("source"))
             except HTTPException:  # history conversations have no recording here
                 continue
-            labels.setdefault(r.get("conv"), []).append((r, await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER)))
+            try:
+                labels.setdefault(r.get("conv"), []).append((r, await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER)))
+            except compute.InferDegraded:
+                break
         if not labels and bg:
             ws.note(f"{to}：记住了 0 句的声纹，{bg} 句有背景音乐没用上", "state")
         if labels:
@@ -835,11 +889,15 @@ async def alias_set(body: dict):
     alias, name = (body.get("alias") or "").strip(), (body.get("name") or "").strip()
     if not alias or len(alias) > 20 or alias == name:
         raise HTTPException(400, "bad alias")
+    prev_row = db.conn().execute("SELECT name FROM aliases WHERE alias = ?", (alias,)).fetchone()
     if name:
         check_name(name)
         db.conn().execute("INSERT OR REPLACE INTO aliases VALUES (?, ?)", (alias, name))
+        db.sync_contact_aliases(db.conn(), name)
     else:
         db.conn().execute("DELETE FROM aliases WHERE alias = ?", (alias,))
+    if prev_row and prev_row[0] and prev_row[0] != name:
+        db.sync_contact_aliases(db.conn(), prev_row[0])
     T().speakers["at"] = 0.0
     return db.aliases()
 

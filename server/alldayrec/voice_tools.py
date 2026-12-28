@@ -91,7 +91,10 @@ def sentence(ref: str) -> dict:
 def from_audio(r: dict, frm: float, to: float) -> np.ndarray:
     """The voiceprint of [frm, to] s into row r, decoded and embedded under the limits above (Refused when one
     cannot be had now)."""
+    from alldayrec import voiceprints
     global cool_until
+    if not voiceprints.policy_allows_embed():
+        raise Refused("声纹提取已被当前策略禁用", 403)
     if compute.REMOTE and time.monotonic() < cool_until:
         raise Refused("推理服务刚才没有回应，过半分钟再试", 503)
     if not CALLS.acquire(blocking=False):

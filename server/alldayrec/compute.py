@@ -35,6 +35,8 @@ log = logging.getLogger(__name__)
 
 DIM = 192  # ReDimNet2 B6's voiceprint
 BACKOFF_S = (2.0, 60.0)  # the wait after a first failure, doubling up to the last
+DEFAULT_CIRCUIT_TIMEOUT_S = 15.0  # non-blocking circuit-breaker mode: single request timeout
+DEFAULT_CIRCUIT_OPEN_S = 60.0     # non-blocking circuit-breaker mode: skip remote calls for this long after outage
 LOG_EVERY_S = 60
 BAD_SAMPLE_STATUSES = (400, 413, 422)  # this call's samples: no try helps, not a service outage
 CALLS: Counter = Counter()  # (op, result) -> calls; result: remote, retried (after failed tries), error (a failed try)
@@ -55,6 +57,17 @@ def sample_error_reason(e: BaseException) -> str | None:
 class Stopping(BaseException):
     """The server stops while a call waits for the service. No Exception: no caller takes it for a failure of its
     own (late.processor's except would spend the span's tries)."""
+
+
+class InferDegraded(RuntimeError):
+    """Raised in non-blocking circuit-breaker mode when remote inference times out, fails (5xx/network),
+    or is short-circuited while the breaker is open. Callers degrade gracefully without blocking ASR or summaries."""
+
+    def __init__(self, op: str, reason: str, *, circuit_open: bool = False):
+        super().__init__(f"infer {op} degraded ({reason})")
+        self.op = op
+        self.reason = reason
+        self.circuit_open = circuit_open
 
 
 class Compute(Protocol):
@@ -107,17 +120,39 @@ def frames(r: dict) -> np.ndarray:
 
 
 class Remote:
-    def __init__(self, url: str, token: str, timeout: float, scene: dict | None = None):
+    def __init__(
+        self,
+        url: str,
+        token: str,
+        timeout: float,
+        scene: dict | None = None,
+        *,
+        fail_fast: bool = False,
+        circuit_open_s: float = DEFAULT_CIRCUIT_OPEN_S,
+    ):
         """scene: a Remote for sound.py's calls only, its backoff its own (a service without /scene holds up no
-        voiceprint): the scene model files (and sha256) it needs in /health's "scene" instead of models()."""
+        voiceprint): the scene model files (and sha256) it needs in /health's "scene" instead of models().
+        fail_fast: non-blocking circuit-breaker mode (single attempt up to `timeout`, then open breaker for
+        `circuit_open_s` raising InferDegraded so pipelines never stall on remote inference outages)."""
         import httpx2
         # ok: the models checked (same_models); a scene Remote's before its first call, no score taken unchecked
         self.url, self._lock, self.ok, self.need = url.rstrip("/"), threading.Lock(), scene is None, scene
+        self.timeout = float(timeout)
+        self.fail_fast = bool(fail_fast)
+        self.circuit_open_s = max(0.0, float(circuit_open_s))
+        self.circuit_until = 0.0
+        self._probing = False
         self.down_since, self.next_try, self.wait, self.logged = None, 0.0, 0.0, -LOG_EVERY_S
         self.f32, self.warned = False, False  # f32: the service takes float32 bodies (its /health's formats)
         # trust_env=False: the service is on a private network, never through a proxy from the environment
         self.http = httpx2.Client(timeout=httpx2.Timeout(timeout, connect=2), trust_env=False,
                                   headers={"Authorization": f"Bearer {token}"})  # thread-safe, keeps connections
+
+    def circuit_open(self) -> bool:
+        return self.fail_fast and time.monotonic() < self.circuit_until
+
+    def circuit_remaining_s(self) -> float:
+        return max(0.0, self.circuit_until - time.monotonic()) if self.fail_fast else 0.0
 
     def down_seconds(self) -> float:
         return 0.0 if self.down_since is None else time.monotonic() - self.down_since
@@ -140,8 +175,75 @@ class Remote:
                           ", INFER_TOKEN is not the service's" if status == 401 else ", check INFER_URL" if status == 404
                           else "", now - self.down_since, self.wait)
 
+    def _trip_circuit(self, op: str, e: Exception) -> str:
+        status = getattr(getattr(e, "response", None), "status_code", 0)
+        err = f"{type(e).__name__} {status or ''}".strip() if not isinstance(e, ValueError) else str(e)
+        with self._lock:
+            now = time.monotonic()
+            if self.down_since is None:
+                self.down_since = now
+            self.wait = self.circuit_open_s
+            self.circuit_until = max(self.circuit_until, now + self.circuit_open_s)
+            self.next_try = max(self.next_try, self.circuit_until)
+            CALLS[op, "error"] += 1
+            CALLS[op, "degraded"] += 1
+            if now - self.logged >= LOG_EVERY_S:
+                self.logged = now
+                log.error(
+                    "infer service %s degraded: %s; circuit open for %.0f s (skipping remote voiceprint)",
+                    op, err, self.circuit_open_s,
+                )
+        return err
+
     def _post(self, op: str, x: np.ndarray, parse):
-        """parse(the service's answer), once one comes: every failure is tried again (failed())."""
+        """parse(the service's answer). In default self-hosted mode retries with exponential backoff;
+        in non-blocking circuit-breaker mode (`fail_fast=True`) makes one attempt up to `self.timeout`
+        and opens the breaker for `self.circuit_open_s`, raising `InferDegraded` without stalling callers."""
+        if self.fail_fast:
+            if STOP.is_set():
+                raise Stopping
+            is_probe = False
+            with self._lock:
+                now = time.monotonic()
+                if now < self.circuit_until:
+                    CALLS[op, "circuit_open"] += 1
+                    raise InferDegraded(op, "circuit_open", circuit_open=True)
+                if self.circuit_until > 0.0:
+                    if self._probing:
+                        CALLS[op, "circuit_open"] += 1
+                        raise InferDegraded(op, "circuit_open", circuit_open=True)
+                    self._probing = True
+                    is_probe = True
+            try:
+                if not self.ok:
+                    self.ok = self.same_models()
+                body, kind = self._body(x)
+                r = self.http.post(
+                    f"{self.url}/{op}",
+                    content=body,
+                    headers={"Content-Type": kind},
+                    timeout=self.timeout,
+                )
+                r.raise_for_status()
+                out = parse(r.json())
+            except Exception as e:
+                if is_probe:
+                    with self._lock:
+                        self._probing = False
+                if (status := getattr(getattr(e, "response", None), "status_code", 0)) in BAD_SAMPLE_STATUSES:
+                    with self._lock:
+                        CALLS[op, "error"] += 1
+                    log.error("infer service %s: %d, %.3f s of samples %s; not tried again", op, status, len(x) / 16000,
+                              {400: "it does not take (none, or not finite)", 413: "over its limit"}.get(status, "its model will not take"))
+                    raise
+                reason = self._trip_circuit(op, e)
+                raise InferDegraded(op, reason, circuit_open=False) from e
+            self._back()
+            with self._lock:
+                self._probing = False
+                CALLS[op, "remote"] += 1
+            return out
+
         tries = 0
         while True:
             while (w := self.next_try - time.monotonic()) > 0:  # the service failing: no try before the backoff's
@@ -164,7 +266,8 @@ class Remote:
                 tries += 1
                 continue
             self._back()
-            CALLS[op, "retried" if tries else "remote"] += 1
+            with self._lock:
+                CALLS[op, "retried" if tries else "remote"] += 1
             return out
 
     def once(self, op: str, x: np.ndarray, parse, timeout: float):
@@ -176,7 +279,8 @@ class Remote:
         body, kind = self._body(x)
         r = self.http.post(f"{self.url}/{op}", content=body, headers={"Content-Type": kind}, timeout=timeout)
         r.raise_for_status()
-        CALLS[op, "remote"] += 1
+        with self._lock:
+            CALLS[op, "remote"] += 1
         return parse(r.json())
 
     def _body(self, x: np.ndarray) -> tuple[bytes, str]:
@@ -196,12 +300,14 @@ class Remote:
         with self._lock:
             if self.down_since is not None:
                 log.warning("infer service back after %.0f s", time.monotonic() - self.down_since)
-            self.down_since, self.next_try, self.wait = None, 0.0, 0.0
+            self.down_since, self.next_try, self.wait, self.circuit_until, self._probing = None, 0.0, 0.0, 0.0, False
 
     def up(self) -> bool:
         """For a caller waiting for the service with no call of its own (the late processor, before it claims a span):
-        True unless it is failing or unchecked since start (ok). Then, a try due, /health asked once (a failure is a
-        failed try, the backoff as for a call)."""
+        True unless it is failing or unchecked since start (ok). In fail-fast circuit-breaker mode always returns True
+        so late ASR processing never stalls on remote inference outages."""
+        if self.fail_fast:
+            return True
         if self.ok and self.down_since is None:
             return True
         if time.monotonic() < self.next_try:
@@ -254,7 +360,11 @@ def load() -> Compute:
         return Local()
     if not os.environ.get("INFER_TOKEN"):
         raise SystemExit("INFER_URL needs INFER_TOKEN")
-    REMOTE = r = Remote(url, os.environ["INFER_TOKEN"], float(os.environ.get("INFER_TIMEOUT", "30")))
+    fail_fast = os.environ.get("INFER_CIRCUIT_BREAKER", "0").strip().lower() in ("1", "true", "yes", "on")
+    default_timeout = str(DEFAULT_CIRCUIT_TIMEOUT_S) if fail_fast else "30"
+    timeout_s = float(os.environ.get("INFER_TIMEOUT", default_timeout))
+    circuit_open_s = float(os.environ.get("INFER_CIRCUIT_OPEN_S", str(DEFAULT_CIRCUIT_OPEN_S)))
+    REMOTE = r = Remote(url, os.environ["INFER_TOKEN"], timeout_s, fail_fast=fail_fast, circuit_open_s=circuit_open_s)
     try:
         r.same_models()
     except Exception as e:

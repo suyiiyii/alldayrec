@@ -562,6 +562,36 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 |---|---|---|
 | `GET` | A sentence's voiceprint (or a stretch's) against every known person, 我 and its conversation's labels, the closest n first (voice_tools.nearest). | `sentence` (query, string)<br>`from_s?` (query, number)<br>`to_s?` (query, number)<br>`n?` (query, integer) |
 
+### `/api/voiceprints`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `DELETE` | Atomically clear all biometric voiceprint data (`voiceprint_vault`, `voices`, `apart`, `seg_emb`, `enrolled`, `people`, `people_samples`), `owner-redimnet2.npz`, and local `voices.clip` files while keeping `contacts`, conversations, summaries, todos, and text profiles intact. | — |
+
+### `/api/voiceprints/state`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | Current voiceprint learning state (`disabled \| geo_blocked \| collecting \| ready_to_confirm \| active`) and clip selector rate-limit metadata. | — |
+
+### `/api/voiceprints/clips`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | Clean single-speaker clips from closed conversations within the last 48 hours for confirmation cards. | `limit?` (query, integer) |
+
+### `/api/voiceprints/clips/skip`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Record a voiceprint card skip so cooldown and daily cap automatically back off. | — |
+
+### `/api/voiceprints/ignore`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Mark a recurring non-person voice (`not_a_person`, such as TV or podcasts) as `role=ignored` so it stops popping cards. | body: JSON object |
+
 ### `/api/audio`
 
 | Method | Description | Parameters |
