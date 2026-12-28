@@ -28,9 +28,11 @@ never beside a trim apply or purge of the tenant.
 import argparse
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -53,6 +55,9 @@ MERGE_MAX_BYTES = int(os.environ.get("MERGE_MAX_BYTES", str(32 * 1024 * 1024))) 
 MERGE_MAX_S = int(os.environ.get("MERGE_MAX_S", "1800"))  # or the first of them came this long ago
 EVERY_S = 30  # loop(): how often it looks
 RETRY_MAX_S = 600  # a failed seal or merge is tried again 30 s, 60 s, ... up to this later
+SEAL_MODE = os.environ.get("SEAL_MODE", "hour")  # hour (legacy self-hosted default) | conv (per-conversation Opus)
+CONV_SLICE_S = int(os.environ.get("CONV_SLICE_S", "600"))  # long conversations sliced at 10-minute boundaries
+CONV_OPUS_BITRATE = os.environ.get("CONV_OPUS_BITRATE", "24k")
 
 _locks = threading.Lock()  # T().store_locks
 
@@ -237,8 +242,242 @@ def due() -> list[tuple[str, str]]:
             (now - MERGE_IDLE_S * 1000, MERGE_MAX_BYTES, now - MERGE_MAX_S * 1000))]
 
 
+def conv_audio_path(conv_id: str, part: int = 0, total_parts: int = 1) -> str:
+    """Relative object/file path for a single-conversation sealed Opus archive.
+    Single slice: audio/conv/<conv_id>.opus; multi-slice (> CONV_SLICE_S): audio/conv/<conv_id>_p01.opus, ..."""
+    safe = re.sub(r"[^\w.-]", "_", conv_id)
+    if total_parts <= 1:
+        return f"audio/conv/{safe}.opus"
+    return f"audio/conv/{safe}_p{part + 1:02d}.opus"
+
+
+def _write_conv_object(rel_path: str, data: bytes, sha: str, *, force: bool = False) -> str:
+    """Write a standalone conversation Opus object to S3 (when STORAGE=s3) or local recordings dir atomically."""
+    size = len(data)
+    if on():
+        head = store.s3().head(rel_path)
+        if head is not None and head[:2] == (size, sha):
+            return "s3:" + rel_path
+        replaces = head[2] if (head is not None and force and head[2]) else None
+        store.s3().write(rel_path, data, sha, replaces=replaces)
+        got = store.s3().head(rel_path)
+        if got is None or got[:2] != (size, sha):
+            raise store.Unreachable(f"{rel_path}: uploaded conversation audio does not match expected size/sha256")
+        return "s3:" + rel_path
+    part = rel_path + ".part"
+    src = T().recordings / part
+    dst = T().recordings / rel_path
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with open(src, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(src, dst)
+    store.sync_dirs({dst.parent})
+    return rel_path
+
+
+def _drop_exclusive_conv_pieces(conv: dict) -> list[str]:
+    """Delete pieces rows belonging exclusively to `conv` (never touching pieces shared with another conversation
+    or pieces whose tail extends past `finalized_to:<device>` / overlaps open `late_spans`) and delete their backing
+    files/objects once no remaining pieces row references them."""
+    cid = conv["id"]
+    device = conv.get("device")
+    a_ms, b_ms = db.ms(conv["start"]), db.ms(conv["end"])
+    with db.tx(durable=True) as t:
+        to_del, touched = db.exclusive_conv_pieces(t, [cid], device, a_ms, b_ms, require_finalized=True)
+        if to_del:
+            t.executemany("DELETE FROM pieces WHERE device = ? AND start_ms = ?", to_del)
+            t.executemany("DELETE FROM cold_starts WHERE device = ? AND start_ms = ?", to_del)
+    deleted: list[str] = []
+    for p in sorted(touched):
+        try:
+            if audio.delete_unreferenced_audio(p):
+                deleted.append(p)
+        except Exception as exc:
+            log.warning("seal: failed to remove superseded source audio %s: %s", p, exc)
+    return deleted
+
+
+def seal_conversation(conv_id: str, *, slice_s: int | None = None, drop_pieces: bool = False, force: bool = False) -> dict:
+    """Seal a closed conversation's audio into standalone Opus object(s) (`audio/conv/<conv_id>.opus`,
+    sliced into `slice_s`-second segments, default 600 s / 10 min, for long conversations).
+
+    Respects tenant `audio_retention_days`: when set to 0, writes 0 bytes to storage and optionally purges
+    the conversation's raw audio pieces once finalized.
+    """
+    conv = db.conversation(conv_id)
+    if not conv:
+        return {"conv_id": conv_id, "skipped": "not_found", "objects": [], "bytes": 0}
+    cid = conv["id"]
+
+    if db.audio_retention_days() == 0:
+        purged = _drop_exclusive_conv_pieces(conv) if drop_pieces else []
+        return {"conv_id": cid, "skipped": "retention_0", "objects": [], "bytes": 0, "purged_sources": purged}
+
+    with lock(f"conv:{cid}"):
+        existing = db.conversation_audio_rows(cid)
+        if existing and not force:
+            return {
+                "conv_id": cid,
+                "skipped": "already_sealed",
+                "parts": len(existing),
+                "objects": [r["path"] for r in existing],
+                "bytes": sum(r["size"] for r in existing),
+            }
+
+        a_ms, b_ms = db.ms(conv["start"]), db.ms(conv["end"])
+        if b_ms <= a_ms:
+            return {"conv_id": cid, "skipped": "empty_span", "objects": [], "bytes": 0}
+
+        seg_ms = max(1, int(slice_s if slice_s is not None else CONV_SLICE_S)) * 1000
+        device = conv.get("device")
+        # When force-resealing, prefer original raw `pieces` if still present to avoid double lossy Opus transcoding.
+        has_raw_pieces = (
+            db.conn().execute(
+                "SELECT 1 FROM pieces WHERE (? IS NULL OR device = ?) AND start_ms < ? AND start_ms + seconds * 1000 > ? LIMIT 1",
+                (device, device, b_ms, a_ms),
+            ).fetchone()
+            is not None
+        )
+        use_conv_audio = not (force and has_raw_pieces)
+        encoded_parts: list[tuple[int, int, bytes, str]] = []
+        t_ms = a_ms
+        while t_ms < b_ms:
+            hi_ms = min(b_ms, t_ms + seg_ms)
+            pcm = audio.cut(
+                dt.datetime.fromtimestamp(t_ms / 1000),
+                dt.datetime.fromtimestamp(hi_ms / 1000),
+                "pcm",
+                device=device,
+                apply_gain=False,
+                pad_ms=0,
+                use_conv_audio=use_conv_audio,
+            )
+            if pcm is not None and len(pcm):
+                opus_bytes = audio.encode_opus(pcm, bitrate=CONV_OPUS_BITRATE)
+                sha = hashlib.sha256(opus_bytes).hexdigest()
+                encoded_parts.append((t_ms, hi_ms, opus_bytes, sha))
+            t_ms = hi_ms
+
+        if not encoded_parts:
+            return {"conv_id": cid, "skipped": "no_audio", "objects": [], "bytes": 0}
+
+        total = len(encoded_parts)
+        now_iso = dt.datetime.now().isoformat(timespec="seconds")
+        rows: list[dict] = []
+        for idx, (s_lo, s_hi, opus_bytes, sha) in enumerate(encoded_parts):
+            rel_path = conv_audio_path(cid, idx, total)
+            stored_path = _write_conv_object(rel_path, opus_bytes, sha, force=force)
+            rows.append({
+                "conv_id": cid,
+                "part": idx,
+                "device": device,
+                "start_ms": s_lo,
+                "end_ms": s_hi,
+                "path": stored_path,
+                "size": len(opus_bytes),
+                "sha256": sha,
+                "codec": "opus",
+                "created_at": now_iso,
+            })
+
+        old_paths = {r["path"] for r in existing}
+        new_paths = {r["path"] for r in rows}
+        db.put_conversation_audio(rows)
+        for stale in sorted(old_paths - new_paths):
+            with contextlib.suppress(Exception):
+                store.of(stale).delete(stale)
+
+        purged_sources = _drop_exclusive_conv_pieces(conv) if drop_pieces else []
+        return {
+            "conv_id": cid,
+            "parts": len(rows),
+            "objects": [r["path"] for r in rows],
+            "bytes": sum(r["size"] for r in rows),
+            "purged_sources": purged_sources,
+        }
+
+
+def _backoff_conv(retry: dict, key: str, reason) -> int:
+    n = retry.get(key, (0, 0))[0] + 1
+    retry[key] = (n, time.monotonic() + min(RETRY_MAX_S, 30 * 2 ** (n - 1)))
+    log.warning("store: %s failed (%d): %s", key, n, reason)
+    return n
+
+
+def seal_pending_conversations(
+    limit: int | None = None,
+    *,
+    drop_pieces: bool = False,
+    retry: dict | None = None,
+) -> list[dict]:
+    """Seal closed, finalized conversations that still have unsealed source `pieces` (avoids empty-table spins in
+    0d/30d/90d modes). When `retry` is provided, tracks independent exponential backoff per `conv:{cid}` so a
+    failing or undecodable conversation never blocks subsequent conversations or spins in a hot decode loop."""
+    c = db.conn()
+    if c.execute("SELECT 1 FROM pieces LIMIT 1").fetchone() is None:
+        return []
+    q = (
+        "SELECT id FROM conversations WHERE id NOT IN (SELECT DISTINCT conv_id FROM conversation_audio) "
+        "ORDER BY start ASC"
+    )
+    out: list[dict] = []
+    now_mono = time.monotonic()
+    for (cid,) in c.execute(q).fetchall():
+        if limit is not None and len(out) >= int(limit):
+            break
+        rkey = f"conv:{cid}"
+        if retry is not None and retry.get(rkey, (0, 0))[1] > now_mono:
+            continue
+        conv = db.conversation(cid)
+        if not conv:
+            continue
+        dev = conv.get("device")
+        a_ms, b_ms = db.ms(conv["start"]), db.ms(conv["end"])
+        if dev:
+            fin = db.kv(f"finalized_to:{dev}")
+            if fin is None or db.ms(fin) < b_ms:
+                continue
+            if c.execute(
+                "SELECT 1 FROM late_spans WHERE device = ? AND status NOT IN ('done', 'failed') AND start_ms < ? AND end_ms > ?",
+                (dev, b_ms, a_ms),
+            ).fetchone():
+                continue
+        # Only process conversations that still have overlapping raw pieces (prevents 0d/retention spin).
+        has_piece = (
+            c.execute(
+                "SELECT 1 FROM pieces WHERE (? IS NULL OR device = ?) AND start_ms < ? AND start_ms + seconds * 1000 > ? LIMIT 1",
+                (dev, dev, b_ms, a_ms),
+            ).fetchone()
+            is not None
+        )
+        if not has_piece:
+            if retry is not None:
+                retry.pop(rkey, None)
+            continue
+        try:
+            res = seal_conversation(cid, drop_pieces=drop_pieces)
+        except Exception as e:
+            if retry is None:
+                raise
+            _backoff_conv(retry, rkey, e)
+            continue
+        if retry is not None:
+            if res.get("skipped") == "no_audio":
+                _backoff_conv(retry, rkey, "no decodable audio")
+            else:
+                retry.pop(rkey, None)
+        out.append(res)
+    return out
+
+
 def step():
     """One look: every seal (and merge) due, each failure backed off on its own."""
+    if SEAL_MODE == "conv":
+        with store.timed("seal_conv"):
+            seal_pending_conversations(drop_pieces=True, retry=T().store_retry)
+        return
     retry = T().store_retry
     for what, path in due():
         if retry.get(path, (0, 0))[1] > time.monotonic():

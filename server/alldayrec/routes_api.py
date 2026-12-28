@@ -95,6 +95,33 @@ async def lang_put(body: dict):
     return {"lang": T().lang}
 
 
+def _retention_view(days: int | None) -> dict:
+    return {
+        "audio_retention_days": days,
+        "mode": "forever" if days is None else f"{days}d",
+        "allowed": list(db.AUDIO_RETENTION_DAYS_ALLOWED),
+    }
+
+
+@router.get("/api/audio-retention")
+async def audio_retention_get():
+    """Tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days."""
+    days = await anyio.to_thread.run_sync(db.audio_retention_days, limiter=threads.DB)
+    return _retention_view(days)
+
+
+@router.put("/api/audio-retention")
+async def audio_retention_put(body: dict):
+    """Update tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days."""
+    if not isinstance(body, dict) or "audio_retention_days" not in body:
+        raise HTTPException(400, "audio_retention_days is required (null/'forever', 0, 30, or 90)")
+    try:
+        days = await anyio.to_thread.run_sync(db.set_audio_retention_days, body["audio_retention_days"], limiter=threads.DB)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return _retention_view(days)
+
+
 @router.get("/api/sentences")
 async def sentences(date: str | None = None):
     day = dt.date.fromisoformat(date) if date else dt.date.today()
@@ -748,6 +775,17 @@ async def conversation(conv_id: str):
             "rows": conversation_rows(c), "standby": colocate.stood_by(c.get("device"), c["start"], c["end"]), **({"sounds": tags} if tags else {}),
             **({"media_view": True} if T().media_view else {}),
             **({"todo_gate": "on"} if gate_on else {})}
+
+
+@router.delete("/api/conversation/{conv_id}")
+async def conversation_delete(conv_id: str):
+    """Hard-delete a single conversation across all live tables, FTS indexes, episode links, and backing audio."""
+    res = await anyio.to_thread.run_sync(db.delete_conversation, conv_id, limiter=threads.DB)
+    if not res:
+        raise HTTPException(404, "no such conversation")
+    await episodes.broadcast_invalidated()
+    await ws.broadcast({"type": "conversation_deleted", "id": res["id"]})
+    return res
 
 
 @router.post("/api/conversation/{conv_id}/live")

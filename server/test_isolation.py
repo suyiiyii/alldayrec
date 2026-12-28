@@ -170,6 +170,9 @@ REQUESTS = {
     ("POST", "/api/recap/{date}"): ("POST", f"/api/recap/{TODAY}", {}),
     ("GET", "/api/tags"): ("GET", "/api/tags", {}),
     ("GET", "/api/conversation/{conv_id}"): ("GET", f"/api/conversation/{CID}", {}),
+    ("DELETE", "/api/conversation/{conv_id}"): ("DELETE", "/api/conversation/not-present", {}),  # none of a's: 404 (keeps CID for later checks)
+    ("GET", "/api/audio-retention"): ("GET", "/api/audio-retention", {}),
+    ("PUT", "/api/audio-retention"): ("PUT", "/api/audio-retention", dict(json={"audio_retention_days": 30})),
     ("GET", "/api/episode/{ep_id}"): ("GET", "/api/episode/e20260101100000", {}),
     ("POST", "/api/episode/{ep_id}/unmerge"): ("POST", "/api/episode/e20260101100000/unmerge", {}),
     ("POST", "/api/conversation/{conv_id}/feedback"): ("POST", f"/api/conversation/{CID}/feedback", dict(json={"text": "不对"})),
@@ -475,7 +478,7 @@ def test_asr_requests(two, monkeypatch):
 def test_nothing_per_person_in_a_module():
     """The modules the server runs keep no mutable state at module level but these (none of them a person's): a cache
     or a dict added there would be shared by every tenant."""
-    allowed = {"core": {"TENANTS", "state", "NO_CACHE"}, "asr": {"PROVIDERS", "refused_at", "REJECTED"}, "monitor": {"CHARGE"}, "db": {"_local"}, "ask": {"TOOLS", "SPECS"},
+    allowed = {"core": {"TENANTS", "state", "NO_CACHE"}, "asr": {"PROVIDERS", "refused_at", "REJECTED"}, "monitor": {"CHARGE"}, "db": {"_local", "_on_conversation_deleted_hooks", "_path_generations"}, "ask": {"TOOLS", "SPECS"},
                "conversations": {"IGNORE"}, "hints": {"NOT_NAMES"}, "mcp_server": {"SERVER", "S", "CURSOR", "DATE", "READ", "TOOLS", "N", "EVIDENCE", "GREP_EVIDENCE", "READ_LIST", "SOUND_WORDS", "SPAN", "REF"},
                "infer": {"MODELS", "SOURCES", "@cache _vad"},  # the model files' hashes and URLs; the VAD model, loaded once for everyone
                "local_asr": {"FILES"},  # the model files' hashes (its recognizer is one for everyone too, like the VAD)
