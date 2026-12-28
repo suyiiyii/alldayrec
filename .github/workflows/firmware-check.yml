@@ -37,6 +37,8 @@ jobs:
           cc -w -I$d -o $d/usb_check test/usb_check.c && $d/usb_check  # CDC 1200 bps touch and VBUS charge detection (src/usb.c)
           cc -o $d/led_check test/led_check.c && $d/led_check  # the one-LED boards' flash codes (src/led_code.h)
           cc -o $d/power_check test/power_check.c && $d/power_check  # when a low battery turns it off (src/lr_power.h)
+          mkdir -p $d/zephyr/{bluetooth,sys,drivers} $d/hal $d/haly && touch $d/hal/nrf_gpio.h $d/hal/nrf_power.h $d/nrfx_power.h $d/zephyr/bluetooth/conn.h $d/zephyr/bluetooth/hci.h $d/zephyr/kernel.h $d/zephyr/sys/atomic.h $d/zephyr/drivers/sensor.h $d/haly/nrfy_gpio.h $d/zephyr/devicetree.h
+          cc -w -I$d -o $d/power_rt_check test/power_rt_check.c && $d/power_rt_check  # runtime charge debounce, cold-start guard, USB POWER log, pof_mask_cnt, PDM_CLK sleep (src/lr_power.c)
           cc -o $d/switch_check test/switch_check.c && $d/switch_check  # LR-P3's switch debounce, LR-N5-S's key (src/lr_switch.h)
           cc -o $d/card_check test/card_check.c && $d/card_check  # a card that does not mount: blank or a volume all the same (src/card_marks.h)
           cc -o $d/health_check test/health_check.c && $d/health_check  # the mic's HEALTH counts (src/mic_health.h)

@@ -20,6 +20,7 @@
 
 #include "buzzer_seq.h"
 #include "config.h"
+#include "lr_power.h"
 
 #define PWM NRF_PWM2  // not in the devicetree (pwm0 is the XIAO's LED), so no driver touches it
 static uint16_t seq[BUZ_PERIODS + 1];
@@ -56,6 +57,7 @@ int buzzer_segment(void)
         atomic_clear(&busy);
         return -EPERM;
     }
+    lr_pof_mask();
     PWM->SEQ[0].PTR = (uint32_t)seq;
     PWM->SEQ[0].CNT = n;
     PWM->EVENTS_STOPPED = 0;
@@ -73,18 +75,34 @@ int buzzer_segment(void)
         }
     }
     PWM->ENABLE = 0;
+    if (lr_pof_mask_count() == 1) {
+        k_msleep(5);  // standalone segment: let VDD rail recover before re-enabling POFWARN
+    }
+    lr_pof_unmask();
     atomic_clear(&busy);
     return stopped ? 0 : -ETIMEDOUT;
 }
 
 int buzzer_beep(int ms)
 {
+    if (ms <= 0) {
+        return 0;
+    }
+    lr_pof_mask();
+    int err = 0;
+    bool played = false;
     for (int t = 0; t < ms; t += BUZ_SEG_MS) {
-        int e = buzzer_segment();
-
-        if (e) {
-            return e;
+        err = buzzer_segment();
+        if (err != -EPERM && err != -EBUSY) {
+            played = true;
+        }
+        if (err) {
+            break;
         }
     }
-    return 0;
+    if (played) {
+        k_msleep(5);  // let VDD rail settle after buzzer inductive pulse before re-enabling POFWARN
+    }
+    lr_pof_unmask();
+    return err;
 }

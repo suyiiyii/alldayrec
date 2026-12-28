@@ -85,10 +85,16 @@ static void wake(void)
 /* Enter Deep Power-Down (B9h) when idle (~1 uA standby instead of ~15-50 uA) and suspend SPIM3. */
 static void doze(void)
 {
+    if (!device_is_ready(spi)) {
+        return;
+    }
 #ifdef CONFIG_LR_SPIM3_PM
     enum pm_device_state st;
     if (pm_device_state_get(spi, &st) == 0 && st == PM_DEVICE_STATE_SUSPENDED) {
-        return;
+        if (dpd) {
+            return;
+        }
+        spi_resume();
     }
 #endif
     if (!dpd && !op(0xB9)) {

@@ -73,7 +73,8 @@
     "charge": {
       "battery": "用电池",
       "charging": "充电中",
-      "full": "已充满"
+      "full": "已充满",
+      "usb_idle": "已插电 · 充电异常"
     },
     "thermal": {
       "warm": "微热",

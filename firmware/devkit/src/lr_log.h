@@ -66,8 +66,8 @@
  *                   before its restart (CONFIG_LR_PARK; the wake's RESETREAS is SREQ): b seconds parked (bits 0-27,
  *                   saturating) | what woke it << 28 (lr_power.h LR_WAKE_*: 1 the switch, 2 USB, 4 charging, 8 the
  *                   battery back at 3.6 V; several at once possible), x the battery only with 8, else 0. b with a 0
- *                   on a board with CHRG (LR-N4): 0x100 | its level, 0 charging, 1 not (USB on a board that cannot
- *                   see VBUS)
+ *                   on a board with CHRG (LR-N4/R2C): 0x100 | its level (0 charging, 1 not); on USB also
+ *                   bit 9 (0x200) | debounced lr_charge() << 10 (logged every 5 min and on charge state changes)
  *    30 LIVE_LOST   a records, b bytes left out of LIVE; on the card all the same, the phone READs them. x 0: in a
  *                   row, its queue full (the link stalled), by the next one that goes; x 1: queued, then lost
  *                   to the link (gone, or the phone unsubscribed; a record cut short counts whole), once the queue is
