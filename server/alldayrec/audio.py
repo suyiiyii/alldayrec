@@ -13,8 +13,10 @@ import contextlib
 import ctypes
 import ctypes.util
 import datetime as dt
+import fcntl
 import io
 import logging
+import math
 import os
 import re
 import signal
@@ -773,13 +775,13 @@ def piece_blocks(p, end):
             yield blocks(), skip
 
 
-def piece_window(p, offset, count, exact=False):
+def piece_window(p, offset, count, exact=False, apply_gain=True):
     """Only decode the requested samples of a long import, with 2 s codec preroll.
     Short device pieces retain samples()'s exact Opus priming/dehum/AAC behavior. Both with the device's offset (gain.py).
     exact: a long AAC also to its samples at upload, past its seconds (to the ms), so one decoded short is seen.
     """
     if p["seconds"] <= WHOLE_S:
-        x = samples(p)
+        x = samples(p) if apply_gain else samples(p, apply_gain=False)
         return None if x is None else x[offset:offset + count]
     if gone(p):
         return None
@@ -803,7 +805,8 @@ def piece_window(p, offset, count, exact=False):
                     return None
                 decoded_pcm, _ = decoded
                 decoded_pcm.seek(offset * 2, os.SEEK_CUR)
-                return gain.apply(np.frombuffer(decoded_pcm.read(count * 2), np.int16), p["device"], at)
+                raw = np.frombuffer(decoded_pcm.read(count * 2), np.int16)
+                return gain.apply(raw, p["device"], at) if apply_gain else raw
         mov = header[4:8] == b"ftyp"
         args = ["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", *(["-ss", str(seek)] if seek else []),
                 *(["-f", "mov"] if mov else []), "-i", source.name,
@@ -813,7 +816,8 @@ def piece_window(p, offset, count, exact=False):
         if decode_process(args, pcm):
             return None
         pcm.seek(0)
-        return gain.apply(np.frombuffer(pcm.read(count * 2), np.int16), p["device"], at)
+        raw = np.frombuffer(pcm.read(count * 2), np.int16)
+        return gain.apply(raw, p["device"], at) if apply_gain else raw
 
 
 def gone(p) -> bool:
@@ -847,7 +851,7 @@ def read(p) -> bytes:
         raise
 
 
-def samples(p) -> np.ndarray | None:
+def samples(p, apply_gain: bool = True) -> np.ndarray | None:
     """A pieces row's audio, decoded, a recorder's going on from the piece before it (decode, primed), without its
     board's 10 ms hum (dehum) and with its device's calibration offset (gain.apply). Every reader takes pieces from
     here (the pipeline, playback, listening), long imports from piece_window and piece_blocks, which apply it too; the
@@ -864,17 +868,19 @@ def samples(p) -> np.ndarray | None:
     if (x is not None and is_sliced and prev is None
             and db.conn().execute("SELECT 1 FROM cold_starts WHERE device = ? AND start_ms = ?", (p["device"], p["start_ms"])).fetchone()):
         x = warmed(x)  # the first of a kept stretch (trim.py): the piece before it, its decoder's priming, is gone
-    return x if x is None else gain.apply(x, p["device"], p["start_ms"])
+    if x is None or not apply_gain:
+        return x
+    return gain.apply(x, p["device"], p["start_ms"])
 
 
-def fresh(p, end: float) -> tuple[float, np.ndarray] | None:
+def fresh(p, end: float, apply_gain: bool = True) -> tuple[float, np.ndarray] | None:
     """A pieces row's audio after `end` (unix ms: where its device's audio a reader has taken so far ends) and where
     that starts (unix ms); None when the piece adds nothing (all of it before `end`: not decoded; not audio). Pieces
     of a device may overlap (10-12: 859 of 3184 of LR-P3-BDAE's, by 22 s median, up to 60 s): a reader taking
     them in start order whole went back in time at the second copy and heard what was said there twice."""
     if p["start_ms"] + p["seconds"] * 1000 <= end:
         return None
-    x = samples(p)
+    x = samples(p) if apply_gain else samples(p, apply_gain=False)
     k = max(0, round((end - p["start_ms"]) * SR / 1000))
     return None if x is None or k >= len(x) else (p["start_ms"] + k * 1000 / SR, x[k:])
 
@@ -1232,18 +1238,155 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
                 yield item
 
 
+def encode_opus(pcm: np.ndarray, bitrate: str = "24k") -> bytes:
+    """Encode 16 kHz mono int16 PCM samples into a standalone Ogg Opus stream."""
+    raw = gain.to16(pcm).tobytes()
+    out = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-f", "s16le", "-ar", str(SR), "-ac", "1",
+         "-i", "pipe:0", "-c:a", "libopus", "-b:a", bitrate, "-f", "ogg", "pipe:1"],
+        input=raw,
+        capture_output=True,
+    )
+    if out.returncode or not out.stdout:
+        raise RuntimeError(f"opus encode failed (rc={out.returncode}): {out.stderr.decode(errors='replace')[:200]}")
+    return out.stdout
+
+
+def _conv_audio_window(ca, offset: int, count: int, apply_gain: bool = True) -> np.ndarray | None:
+    """Decode [offset, offset+count) samples from a per-conversation sealed Opus object (local or s3:)."""
+    path = ca["path"]
+    if not path.startswith("s3:") and not store.local().exists(path):
+        f = T().recordings / path
+        if f not in T().gone:
+            T().gone.add(f)
+            log.warning("stored conversation audio missing: %s", f)
+        return None
+    dur_s = max(0.0, (ca["end_ms"] - ca["start_ms"]) / 1000.0)
+    dev = ca["device"] or ""
+    at = ca["start_ms"] + offset * 1000 / SR
+    if dur_s <= WHOLE_S:
+        body = store.of(path).read(path, 0, ca["size"])
+        x = decode(body)
+        if x is None:
+            return None
+        w = x[offset:offset + count]
+        if not len(w):
+            return None
+        return gain.apply(w, dev, at) if (apply_gain and dev) else w
+    seek = max(0, offset // SR - 2)
+    with tempfile.NamedTemporaryFile(suffix=".opus") as src, tempfile.TemporaryFile() as pcm:
+        done = 0
+        while done < ca["size"]:
+            chunk = store.of(path).read(path, done, min(ca["size"] - done, COPY_BYTES))
+            if not chunk:
+                break
+            src.write(chunk)
+            done += len(chunk)
+        src.flush()
+        args = ["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", *(["-ss", str(seek)] if seek else []),
+                "-i", src.name,
+                "-af", f"aresample={SR}:first_pts=0,atrim=start_sample={offset - seek * SR},asetpts=PTS-STARTPTS",
+                "-t", str(count / SR),
+                "-f", "s16le", "-ac", "1", "-ar", str(SR), "pipe:1"]
+        if decode_process(args, pcm):
+            return None
+        pcm.seek(0)
+        raw = np.frombuffer(pcm.read(count * 2), np.int16)
+        if not len(raw):
+            return None
+        return gain.apply(raw, dev, at) if (apply_gain and dev) else raw
+
+
+def _audio_path_still_used(path: str) -> bool:
+    return (
+        db.conn().execute("SELECT 1 FROM pieces WHERE path = ? LIMIT 1", (path,)).fetchone() is not None
+        or db.conn().execute("SELECT 1 FROM conversation_audio WHERE path = ? LIMIT 1", (path,)).fetchone() is not None
+    )
+
+
+def delete_unreferenced_audio(path: str) -> bool:
+    """Safely delete an audio file/object ONLY if no DB rows in `pieces` or `conversation_audio` still point to it.
+
+    For local files, acquires `_append` and cross-process `flock(LOCK_EX)` and re-checks DB after taking the flock
+    so neither in-process `/api/chunks` uploads nor standalone `trim retention` processes can suffer a TOCTOU unlink race.
+    """
+    if not path.startswith("s3:"):
+        with _append:
+            if _audio_path_still_used(path):
+                return False
+            f = T().recordings / path
+            try:
+                h = open(f, "rb")
+            except FileNotFoundError:
+                h = None
+            if h is not None:
+                with h:
+                    fcntl.flock(h, fcntl.LOCK_EX)
+                    if _audio_path_still_used(path):
+                        return False
+                    store.local().delete(path)
+            else:
+                if _audio_path_still_used(path):
+                    return False
+                store.local().delete(path)
+            with db.tx(durable=True) as t:
+                t.execute("DELETE FROM store_objects WHERE path = ?", (path,))
+            return True
+    if _audio_path_still_used(path):
+        return False
+    store.s3().delete(path)
+    with db.tx(durable=True) as t:
+        t.execute("DELETE FROM store_objects WHERE path = ?", (path.removeprefix("s3:"),))
+    return True
+
+
 def cut(a: dt.datetime, b: dt.datetime, fmt: str, device: str | None = None, placed: dict | None = None,
-        cache: dict | None = None) -> bytes | np.ndarray | None:
-    """[a, b] (+0.2 s each side) of one device (any when None) as `fmt`, or None when no stored audio covers it: wav
-    to be played (played(): a recorder's louder where it has no offset), played_s16le those samples as raw int16 bytes
-    (used by conversation export to skip WAV framing), pcm the samples as the models get them (voiceprints: int16,
-    float32 where an offset is set), s16le those as int16 bytes; all with each sample's offset (samples). Each piece is
-    put at its own time and where none has audio (before the first, between two, after the last) it is silence: a
-    second of the cut is a second of the recording, so the conversation player's windows and the sentence it highlights
-    stay on time. placed: its "first_ms" set to the time of the first sample a piece put in (X-Gain-Db).
-    cache: optional per-export dict reused across consecutive windows so pieces straddling window edges are decoded once
-    and pruned once the window passes their end."""
+        cache: dict | None = None, apply_gain: bool = True, pad_ms: int = 200,
+        use_conv_audio: bool = True) -> bytes | np.ndarray | None:
+    """[a, b] (+pad_ms each side, default 0.2 s) of one device (any when None) as `fmt`, or None when no stored audio
+    covers it: wav to be played (played(): a recorder's louder where it has no offset), played_s16le those samples as
+    raw int16 bytes (used by conversation export to skip WAV framing), pcm the samples as the models get them
+    (voiceprints: int16, float32 where an offset is set), s16le those as int16 bytes; all with each sample's offset
+    (samples). Reads per-conversation sealed Opus objects (conversation_audio) when present and seamlessly falls back
+    to legacy hourly/staging pieces for full backward compatibility."""
     a_ms, b_ms = int(a.timestamp() * 1000), int(b.timestamp() * 1000)
+    at = a_ms - pad_ms
+    need = int(((b - a).total_seconds() + 2 * pad_ms / 1000.0) * SR)
+    if need <= 0:
+        return None
+    cut_end_ms = at + need * 1000 / SR
+    parts = []  # (where in the cut, samples, device)
+
+    # 1. Per-conversation sealed Opus objects (O(1) per-conversation archive), honoring full [at, cut_end_ms) pad span
+    conv_objs = []
+    if use_conv_audio:
+        try:
+            q_end = math.ceil(cut_end_ms)
+            if device is None:
+                conv_objs = db.conn().execute(
+                    "SELECT * FROM conversation_audio WHERE start_ms < ? AND end_ms > ? ORDER BY start_ms, part",
+                    (q_end, at),
+                ).fetchall()
+            else:
+                conv_objs = db.conn().execute(
+                    "SELECT * FROM conversation_audio WHERE (device = ? OR device IS NULL) AND start_ms < ? AND end_ms > ? ORDER BY start_ms, part",
+                    (device, q_end, at),
+                ).fetchall()
+        except Exception:
+            conv_objs = []
+
+    for ca in conv_objs:
+        off = round((ca["start_ms"] - at) * SR / 1000)
+        total_samples = max(0, round((ca["end_ms"] - ca["start_ms"]) * SR / 1000))
+        lo = max(0, -off)
+        hi = min(total_samples, need - off)
+        if lo >= hi:
+            continue
+        w = _conv_audio_window(ca, lo, hi - lo, apply_gain=apply_gain)
+        if w is not None and len(w):
+            parts.append((off + lo, w, ca["device"] or (device or "")))
+
+    # 2. Legacy / unsealed pieces (fills uncovered ranges or serves legacy self-hosted stores verbatim)
     if device is None:
         pieces = db.conn().execute(
             "SELECT * FROM pieces WHERE start_ms <= ? AND start_ms + seconds * 1000 >= ? ORDER BY start_ms",
@@ -1252,10 +1395,8 @@ def cut(a: dt.datetime, b: dt.datetime, fmt: str, device: str | None = None, pla
         pieces = db.conn().execute(
             "SELECT * FROM pieces WHERE device = ? AND start_ms <= ? AND start_ms + seconds * 1000 >= ? ORDER BY start_ms",
             (device, b_ms, a_ms)).fetchall()
-    at, need = a_ms - 200, int(((b - a).total_seconds() + 0.4) * SR)  # the cut's first sample (unix ms), its length
-    cut_end_ms = at + need * 1000 / SR
-    cached_pieces = cache.setdefault("pieces", {}) if cache is not None else None
-    parts, end = [], {}  # (where in the cut, samples, device)
+    cached_pieces = cache.setdefault("pieces" if apply_gain else "raw_pieces", {}) if cache is not None else None
+    end = {}
     for p in pieces:
         if round((p["start_ms"] - at) * SR / 1000) >= need:
             break
@@ -1273,14 +1414,14 @@ def cut(a: dt.datetime, b: dt.datetime, fmt: str, device: str | None = None, pla
                 start, x = p["start_ms"] + k * 1000 / SR, full[k:]
             else:
                 if cached_pieces is not None and p["start_ms"] + p["seconds"] * 1000 > cut_end_ms - 500:
-                    full = samples(p)
+                    full = samples(p) if apply_gain else samples(p, apply_gain=False)
                     cached_pieces[key] = full
                     k = max(0, round((previous - p["start_ms"]) * SR / 1000))
                     if full is None or k >= len(full):
                         continue
                     start, x = p["start_ms"] + k * 1000 / SR, full[k:]
                 else:
-                    got = fresh(p, previous)
+                    got = fresh(p, previous) if apply_gain else fresh(p, previous, apply_gain=False)
                     if got is None:
                         continue
                     start, x = got
@@ -1297,7 +1438,7 @@ def cut(a: dt.datetime, b: dt.datetime, fmt: str, device: str | None = None, pla
         if lo >= hi:
             continue
         if x is None:
-            x = piece_window(p, skip + lo, hi - lo)
+            x = piece_window(p, skip + lo, hi - lo) if apply_gain else piece_window(p, skip + lo, hi - lo, apply_gain=False)
             if x is not None:
                 end[p["device"]] = start + (lo + len(x)) * 1000 / SR
         else:

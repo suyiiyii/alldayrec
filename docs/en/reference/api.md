@@ -207,6 +207,13 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 | `GET` | What the models write this tenant's summaries, recaps and answers in (tenant.py): {"lang": "zh"} or "en". | — |
 | `PUT` | The language from the next model call on; existing summaries keep theirs (重新生成 rewrites one). | body: JSON object |
 
+### `/api/audio-retention`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | Tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | — |
+| `PUT` | Update tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | body: JSON object |
+
 ### `/api/sentences`
 
 | Method | Description | Parameters |
@@ -387,6 +394,7 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 | Method | Description | Parameters |
 |---|---|---|
 | `GET` | (no docstring) | `conv_id` (path, string) |
+| `DELETE` | Hard-delete a single conversation across all live tables, FTS indexes, episode links, and backing audio. | `conv_id` (path, string) |
 
 ### `/api/conversation/{conv_id}/live`
 

@@ -75,6 +75,14 @@ CREATE TABLE IF NOT EXISTS pieces (           -- uploaded audio pieces, the inge
                                                                                                 -- (NULL before 11-16)
 CREATE INDEX IF NOT EXISTS pieces_device ON pieces(device, start_ms);  -- each device's stream and backlog
 CREATE INDEX IF NOT EXISTS pieces_end ON pieces(device, start_ms + seconds * 1000);  -- where its audio ends: backlog, a stream's start, pending
+CREATE TABLE IF NOT EXISTS conversation_audio (  -- seal.py: per-conversation sealed Opus objects (O(1) delete friendly)
+    conv_id TEXT NOT NULL, part INTEGER NOT NULL DEFAULT 0, device TEXT,
+    start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+    path TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT,
+    codec TEXT NOT NULL DEFAULT 'opus', created_at TEXT NOT NULL,
+    PRIMARY KEY (conv_id, part));
+CREATE INDEX IF NOT EXISTS conversation_audio_range ON conversation_audio(device, start_ms, end_ms);
+CREATE INDEX IF NOT EXISTS conversation_audio_path ON conversation_audio(path);
 CREATE TABLE IF NOT EXISTS store_objects (    -- STORAGE=s3 (seal.py): each hour file (and import) on its way to an object;
     path TEXT PRIMARY KEY,                          -- path: the local file, s3:path the object; its rows' start_ms
     lo_ms INTEGER NOT NULL, hi_ms INTEGER NOT NULL,  -- in [lo, hi]. state: open (local), sealing, sealed (the object),
@@ -355,18 +363,67 @@ def init():
 
 
 _MAX_THREAD_CONNS = 8  # cap per-thread open SQLite connections (tests open one tmp DB per test)
+_gen_lock = threading.Lock()
+_path_generations: dict[str, int] = {}  # normalized abs path -> generation bumped by invalidate_path()
+
+
+def _norm_path_key(path: Path | str) -> str:
+    s = str(path)
+    return s if s == ":memory:" else os.path.abspath(s)
+
+
+def _file_inode(path: Path) -> tuple[int, int] | None:
+    if str(path) == ":memory:":
+        return None
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _close_cached_conn(path: Path) -> None:
+    conns = getattr(_local, "c", None)
+    meta = getattr(_local, "c_meta", None)
+    if meta is not None:
+        meta.pop(path, None)
+    if conns and (old_conn := conns.pop(path, None)) is not None:
+        cache = getattr(_local, "conv_cache", None)
+        if cache:
+            cache.pop(id(old_conn), None)
+        try:
+            old_conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def invalidate_path(path: Path | str) -> int:
+    """Bump the generation for `path` and immediately close any cached handle on this thread.
+
+    Worker threads holding stale connections to `path` detect the bumped generation (or changed inode)
+    on their next `conn()` call (including when serving another tenant via piggyback sweep) and close them.
+    """
+    key = _norm_path_key(path)
+    with _gen_lock:
+        gen = _path_generations.get(key, 0) + 1
+        _path_generations[key] = gen
+    conns = getattr(_local, "c", None)
+    if conns:
+        for p in [p for p in list(conns) if _norm_path_key(p) == key]:
+            _close_cached_conn(p)
+    return gen
 
 
 def close_thread():
     """Close all SQLite connections cached on this thread (for test teardown)."""
     conns = getattr(_local, "c", None)
     if conns:
-        for c in list(conns.values()):
-            try:
-                c.close()
-            except sqlite3.Error:
-                pass
+        for p in list(conns):
+            _close_cached_conn(p)
         conns.clear()
+    meta = getattr(_local, "c_meta", None)
+    if meta:
+        meta.clear()
     cache = getattr(_local, "conv_cache", None)
     if cache:
         cache.clear()
@@ -377,21 +434,37 @@ def conn() -> sqlite3.Connection:
     path = tenant.T().db
     if not hasattr(_local, "c"):
         _local.c = {}
-    if (c := _local.c.get(path)) is None:
+    if not hasattr(_local, "c_meta"):
+        _local.c_meta = {}
+
+    # Piggyback-sweep any invalidated connections on this thread so unmounted tenants do not leak FDs.
+    if _path_generations and _local.c:
+        for p, oc in list(_local.c.items()):
+            if p == path or oc.in_transaction:
+                continue
+            p_key = _norm_path_key(p)
+            cur_g = _path_generations.get(p_key, 0)
+            if _local.c_meta.get(p, (0, None))[0] != cur_g:
+                _close_cached_conn(p)
+
+    key = _norm_path_key(path)
+    cur_gen = _path_generations.get(key, 0)
+    c = _local.c.get(path)
+    if c is not None:
+        conn_gen, conn_ino = _local.c_meta.get(path, (0, None))
+        cur_ino = _file_inode(path)
+        if conn_gen != cur_gen or (conn_ino is not None and cur_ino is not None and cur_ino != conn_ino):
+            if not c.in_transaction:
+                _close_cached_conn(path)
+                c = None
+    if c is None:
         while len(_local.c) >= _MAX_THREAD_CONNS:
             victim = next(((p, oc) for p, oc in _local.c.items() if not oc.in_transaction), None)
             if victim is None:
                 break
-            old_path, old_conn = victim
-            del _local.c[old_path]
-            cache = getattr(_local, "conv_cache", None)
-            if cache:
-                cache.pop(id(old_conn), None)
-            try:
-                old_conn.close()
-            except sqlite3.Error:
-                pass
+            _close_cached_conn(victim[0])
         c = _local.c[path] = sqlite3.connect(path, isolation_level=None, timeout=30)  # autocommit outside tx()
+        _local.c_meta[path] = (cur_gen, _file_inode(path))
         _functions(c)
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA synchronous=NORMAL")
@@ -3168,3 +3241,609 @@ def invalidate_episodes_for_convs(conv_ids, c: sqlite3.Connection) -> list[dict]
     if affected_days:
         stale_recaps(affected_days, c)
     return invalidated
+
+
+# Per-conversation sealed audio index, audio retention policy, and hard conversation deletion
+
+AUDIO_RETENTION_DAYS_ALLOWED = (None, 0, 30, 90)
+_on_conversation_deleted_hooks: list = []
+
+
+def normalize_audio_retention(value) -> int | None:
+    """Validate and normalize audio_retention_days: None/'forever' (default), 0, 30, or 90."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("audio_retention_days must be null/'forever', 0, 30, or 90")
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("", "null", "none", "forever"):
+            return None
+        if v in ("0", "30", "90"):
+            return int(v)
+        raise ValueError("audio_retention_days must be null/'forever', 0, 30, or 90")
+    if isinstance(value, int) and value in (0, 30, 90):
+        return value
+    raise ValueError("audio_retention_days must be null/'forever', 0, 30, or 90")
+
+
+def audio_retention_days() -> int | None:
+    """Tenant's configured original audio retention period in days; None means forever (default)."""
+    raw = kv("audio_retention_days")
+    if raw is None:
+        return None
+    try:
+        return normalize_audio_retention(raw)
+    except ValueError:
+        return None
+
+
+def set_audio_retention_days(value, c: sqlite3.Connection | None = None) -> int | None:
+    """Persist validated audio_retention_days (None/'forever', 0, 30, 90) in tenant kv."""
+    days = normalize_audio_retention(value)
+    put_kv("audio_retention_days", days, c)
+    return days
+
+
+def conversation_audio_rows(conv_id: str, c: sqlite3.Connection | None = None) -> list[dict]:
+    """Ordered per-conversation sealed Opus objects for conv_id (resolved through aliases)."""
+    con = c or conn()
+    cid = resolve_conversation(conv_id)
+    try:
+        rows = con.execute(
+            "SELECT * FROM conversation_audio WHERE conv_id = ? ORDER BY part ASC",
+            (cid,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [dict(r) for r in rows]
+
+
+def put_conversation_audio(rows: list[dict], c: sqlite3.Connection | None = None) -> None:
+    """Replace a conversation's sealed audio rows atomically."""
+    if not rows:
+        return
+    conv_id = rows[0]["conv_id"]
+    now = dt.datetime.now().isoformat(timespec="seconds")
+
+    def _write(t: sqlite3.Connection):
+        t.execute("DELETE FROM conversation_audio WHERE conv_id = ?", (conv_id,))
+        t.executemany(
+            """INSERT INTO conversation_audio
+               (conv_id, part, device, start_ms, end_ms, path, size, sha256, codec, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (
+                    r["conv_id"],
+                    int(r.get("part", idx)),
+                    r.get("device"),
+                    int(r["start_ms"]),
+                    int(r["end_ms"]),
+                    r["path"],
+                    int(r["size"]),
+                    r.get("sha256"),
+                    r.get("codec") or "opus",
+                    r.get("created_at") or now,
+                )
+                for idx, r in enumerate(rows)
+            ],
+        )
+
+    if c is not None:
+        _write(c)
+    else:
+        with tx(durable=True) as t:
+            _write(t)
+
+
+def register_on_conversation_deleted(fn):
+    """Register a callback `fn(conv_id)` invoked after a conversation is hard-deleted (e.g. voiceprint retraction)."""
+    if fn not in _on_conversation_deleted_hooks:
+        _on_conversation_deleted_hooks.append(fn)
+    return fn
+
+
+def unregister_on_conversation_deleted(fn) -> None:
+    """Remove a previously registered `on_conversation_deleted` callback."""
+    if fn in _on_conversation_deleted_hooks:
+        _on_conversation_deleted_hooks.remove(fn)
+
+
+def on_conversation_deleted(conv_id: str) -> None:
+    """Post-delete hook slot for downstream consumers (e.g. voiceprint pool retraction)."""
+    for fn in list(_on_conversation_deleted_hooks):
+        try:
+            fn(conv_id)
+        except Exception:
+            log.exception("on_conversation_deleted hook %r failed for %s", fn, conv_id)
+
+
+def _all_alias_ids(t: sqlite3.Connection, canonical_id: str) -> list[str]:
+    """Return [canonical_id, ...old_ids] for every alias transitively pointing to canonical_id."""
+    found = {canonical_id}
+    frontier = [canonical_id]
+    while frontier:
+        ph = ",".join("?" * len(frontier))
+        rows = t.execute(f"SELECT old FROM conversation_aliases WHERE new IN ({ph})", frontier).fetchall()
+        nxt = [r[0] for r in rows if r[0] not in found]
+        found.update(nxt)
+        frontier = nxt
+    return sorted(found)
+
+
+def exclusive_conv_pieces(
+    t: sqlite3.Connection,
+    exclude_conv_ids: list[str],
+    device: str | None,
+    a_ms: int,
+    b_ms: int,
+    *,
+    require_finalized: bool = False,
+) -> tuple[list[tuple[str, int]], set[str]]:
+    """Return `(pieces_to_delete, touched_paths)` for pieces overlapping `[a_ms, b_ms]` that are NOT
+    shared with any other conversation (`id NOT IN exclude_conv_ids`).
+
+    Crucially checks other conversations against the FULL bounding span of the candidate pieces
+    `[min(p_start), max(p_end)]`, so a long imported piece spanning two non-overlapping conversations
+    A and B is never deleted when A is deleted or sealed.
+    When `require_finalized=True` (used by seal drop_pieces), also keeps any piece whose tail extends past
+    `finalized_to:<device>` or overlaps an open `late_spans` entry so untranscribed tail audio is never lost.
+    """
+    piece_rows = t.execute(
+        "SELECT device, start_ms, seconds, path FROM pieces WHERE (? IS NULL OR device = ?) AND start_ms < ? AND start_ms + seconds * 1000 > ?",
+        (device, device, b_ms, a_ms),
+    ).fetchall()
+    if not piece_rows:
+        return [], set()
+
+    min_p_start = min(r[1] for r in piece_rows)
+    max_p_end = max(round(r[1] + r[2] * 1000) for r in piece_rows)
+    span_lo = dt.datetime.fromtimestamp(min_p_start / 1000).isoformat(timespec="milliseconds")
+    span_hi = dt.datetime.fromtimestamp(max_p_end / 1000).isoformat(timespec="milliseconds")
+
+    ex_ph = ",".join("?" * len(exclude_conv_ids))
+    other_convs = t.execute(
+        f"SELECT start, end, device FROM conversations WHERE id NOT IN ({ex_ph}) "
+        f"AND (? IS NULL OR device IS NULL OR device = ?) AND start < ? AND end > ?",
+        [*exclude_conv_ids, device, device, span_hi, span_lo],
+    ).fetchall()
+    other_ranges = [(ms(r[0]), ms(r[1]), r[2]) for r in other_convs]
+
+    finalized: dict[str, int] = {}
+    if require_finalized:
+        for k, v in t.execute("SELECT key, value FROM kv WHERE substr(key, 1, 13) = 'finalized_to:'").fetchall():
+            at = json.loads(v)
+            if at:
+                finalized[k[13:]] = ms(at)
+
+    to_del: list[tuple[str, int]] = []
+    touched: set[str] = set()
+    for pr in piece_rows:
+        p_dev, p_start = pr[0], pr[1]
+        p_end = round(p_start + pr[2] * 1000)
+        if any(
+            (o_dev is None or o_dev == p_dev) and o_a < p_end and o_b > p_start
+            for o_a, o_b, o_dev in other_ranges
+        ):
+            continue
+        if require_finalized and p_dev:
+            fin = finalized.get(p_dev)
+            if fin is None or p_end > fin:
+                continue
+            if t.execute(
+                "SELECT 1 FROM late_spans WHERE device = ? AND status NOT IN ('done', 'failed') AND start_ms < ? AND end_ms > ? LIMIT 1",
+                (p_dev, p_end, p_start),
+            ).fetchone():
+                continue
+        to_del.append((p_dev, p_start))
+        touched.add(pr[3])
+    return to_del, touched
+
+
+def _scrub_profile_body(prof: dict, deleted_ids: set[str]) -> tuple[bool, bool, dict]:
+    """Filter deleted conversation/episode references out of a profiles.body JSON object.
+    Returns `(changed, keep_row, updated_prof)`."""
+    changed = False
+
+    def _src_keep(src_list) -> tuple[list, bool]:
+        nonlocal changed
+        if not isinstance(src_list, list):
+            return src_list, False
+        kept = []
+        had_any = len(src_list) > 0
+        for s in src_list:
+            ref = s.get("conv") if isinstance(s, dict) else (s if isinstance(s, str) else None)
+            if ref in deleted_ids:
+                changed = True
+                continue
+            kept.append(s)
+        return kept, had_any
+
+    if "who_src" in prof and isinstance(prof["who_src"], list):
+        kept_who, had_who = _src_keep(prof["who_src"])
+        if changed and had_who:
+            prof["who_src"] = kept_who
+            if not kept_who:
+                prof["who"] = ""
+
+    remaining_items = 0
+    for key in ("facts", "recent", "mentions", "open"):
+        items = prof.get(key)
+        if not isinstance(items, list):
+            continue
+        new_items = []
+        for item in items:
+            if not isinstance(item, dict):
+                new_items.append(item)
+                continue
+            if "src" in item and isinstance(item["src"], list):
+                kept_src, had_src = _src_keep(item["src"])
+                if had_src and not kept_src:
+                    continue
+                if len(kept_src) != len(item["src"]):
+                    item = {**item, "src": kept_src}
+            new_items.append(item)
+        prof[key] = new_items
+        remaining_items += len(new_items)
+
+    # For v1 profiles (no who_src), clear unverified free-text `who` whenever profile items were scrubbed.
+    if changed and "who_src" not in prof and prof.get("who"):
+        prof["who"] = ""
+
+    has_who = bool((prof.get("who") or "").strip())
+    keep_row = (not changed) or remaining_items > 0 or has_who
+    return changed, keep_row, prof
+
+
+def delete_conversation(conv_id: str) -> dict | None:
+    """Hard-delete a single conversation across all live tables, FTS indexes, episodes, profiles, recaps,
+    voice clips, and backing audio objects/files; invokes `on_conversation_deleted(conv_id)` on completion.
+
+    Returns a summary dict or None if the conversation does not exist.
+    """
+    cid = resolve_conversation(conv_id)
+    conv = conversation(cid)
+    if not conv:
+        return None
+
+    from alldayrec import audio
+    from alldayrec import bank
+    from alldayrec import store
+
+    device = conv.get("device")
+    start_iso, end_iso = conv["start"], conv["end"]
+    a_ms, b_ms = ms(start_iso), ms(end_iso)
+
+    counts: dict[str, int] = {}
+    affected_names: set[str] = set()
+    candidate_clips: set[str] = set()
+    conv_audio_paths: list[str] = []
+    candidate_piece_paths: set[str] = set()
+    invalidated_episodes: list[dict] = []
+
+    with tx(durable=True) as t:
+        all_ids = _all_alias_ids(t, cid)
+        id_ph = ",".join("?" * len(all_ids))
+
+        # 1. Episode cascade: capture ALL linked episodes (active AND unmerged), sync surviving sibling marks,
+        #    then hard-delete those episodes, their member rows, and episode-scoped todo metadata (no summary residual).
+        linked_ep_ids = [
+            r[0]
+            for r in t.execute(
+                f"SELECT DISTINCT episode_id FROM episode_members WHERE conv_id IN ({id_ph})", all_ids
+            ).fetchall()
+        ]
+        invalidated_episodes = invalidate_episodes_for_convs(all_ids, t)
+        ep_days: set[str] = set()
+        if linked_ep_ids:
+            ep_ph = ",".join("?" * len(linked_ep_ids))
+            for r in t.execute(f"SELECT start, end FROM episodes WHERE id IN ({ep_ph})", linked_ep_ids).fetchall():
+                if r[0]:
+                    ep_days.add(r[0][:10])
+                if r[1]:
+                    ep_days.add(r[1][:10])
+            counts["episode_members"] = t.execute(
+                f"DELETE FROM episode_members WHERE episode_id IN ({ep_ph}) OR conv_id IN ({id_ph})",
+                [*linked_ep_ids, *all_ids],
+            ).rowcount
+            counts["episodes"] = t.execute(f"DELETE FROM episodes WHERE id IN ({ep_ph})", linked_ep_ids).rowcount
+        else:
+            counts["episode_members"] = t.execute(
+                f"DELETE FROM episode_members WHERE conv_id IN ({id_ph})", all_ids
+            ).rowcount
+            counts["episodes"] = 0
+
+        # 2. Sentences + FTS (sentences_fts, sentences_fts_meta) + drafts
+        sent_rows = t.execute(
+            "SELECT rowid, id, source, start FROM sentences WHERE start >= ? AND start <= ? AND (? IS NULL OR source = ?)",
+            (start_iso, end_iso, device, device),
+        ).fetchall()
+        sent_rowids = [r[0] for r in sent_rows]
+        sent_ids = [r[1] for r in sent_rows if r[1]]
+        if sent_rowids:
+            search_index.delete_sentences(t, sent_rowids)
+            rid_ph = ",".join("?" * len(sent_rowids))
+            counts["sentences"] = t.execute(f"DELETE FROM sentences WHERE rowid IN ({rid_ph})", sent_rowids).rowcount
+        else:
+            counts["sentences"] = 0
+        counts["drafts"] = t.execute(
+            "DELETE FROM drafts WHERE start >= ? AND start <= ? AND (? IS NULL OR source = ?)",
+            (start_iso, end_iso, device, device),
+        ).rowcount
+
+        # 3. Summaries + summaries_fts (also collect todo_ids before removing summaries)
+        conv_todo_ids: set[str] = set()
+        sum_del = 0
+        for aid in all_ids:
+            srow = t.execute("SELECT body FROM summaries WHERE conversation = ?", (aid,)).fetchone()
+            if srow:
+                sum_del += 1
+                try:
+                    sbody = json.loads(srow[0])
+                    ts = sbody.get("todos") or []
+                    if ts:
+                        conv_todo_ids.update(todo_ids(aid, ts))
+                except (TypeError, ValueError):
+                    pass
+            delete_summary(aid, t)
+        counts["summaries"] = sum_del
+
+        # 4. Segment embeddings (seg_emb)
+        seg_del = 0
+        if sent_rowids:
+            rid_ph = ",".join("?" * len(sent_rowids))
+            seg_del += t.execute(f"DELETE FROM seg_emb WHERE sentence IN ({rid_ph})", sent_rowids).rowcount
+        seg_del += t.execute(
+            "DELETE FROM seg_emb WHERE (? IS NULL OR device = ?) AND start_ms >= ? AND start_ms <= ? "
+            "AND NOT EXISTS (SELECT 1 FROM sentences s WHERE s.rowid = seg_emb.sentence AND s.source = seg_emb.device AND s.start = seg_emb.sentence_start)",
+            (device, device, a_ms, b_ms),
+        ).rowcount
+        counts["seg_emb"] = seg_del
+
+        # 5. Voices, apart, enrolled (+ recompute people bank) & voice clip filenames
+        voice_rows = t.execute(
+            f"SELECT conv, label, clip FROM voices WHERE conv IN ({id_ph})", all_ids
+        ).fetchall()
+        voice_keys = [f"{r[0]}|{r[1]}" for r in voice_rows if r[1] is not None]
+        candidate_clips.update(r[2] for r in voice_rows if r[2])
+        apart_del = 0
+        if voice_keys:
+            vk_ph = ",".join("?" * len(voice_keys))
+            apart_del += t.execute(f"DELETE FROM apart WHERE voice IN ({vk_ph})", voice_keys).rowcount
+        for aid in all_ids:
+            pref = f"{aid}|"
+            apart_del += t.execute("DELETE FROM apart WHERE substr(voice, 1, ?) = ?", (len(pref), pref)).rowcount
+        counts["apart"] = apart_del
+        counts["voices"] = t.execute(f"DELETE FROM voices WHERE conv IN ({id_ph})", all_ids).rowcount
+
+        enr_clauses = [f"conv IN ({id_ph})"]
+        enr_args: list = list(all_ids)
+        if sent_rowids:
+            rid_ph = ",".join("?" * len(sent_rowids))
+            enr_clauses.append(f"row IN ({rid_ph})")
+            enr_args.extend(sent_rowids)
+        enr_where = " OR ".join(enr_clauses)
+        for (name,) in t.execute(f"SELECT DISTINCT name FROM enrolled WHERE {enr_where}", enr_args).fetchall():
+            affected_names.add(name)
+        counts["enrolled"] = t.execute(f"DELETE FROM enrolled WHERE {enr_where}", enr_args).rowcount
+        for name in sorted(affected_names):
+            bank.recompute(t, name)
+
+        # 6. Name hints, timelines, feedback, curations (incl. curations.parts), sound_wrong
+        counts["name_hints"] = t.execute(f"DELETE FROM name_hints WHERE conv IN ({id_ph})", all_ids).rowcount
+        counts["timelines"] = t.execute(f"DELETE FROM timelines WHERE conversation IN ({id_ph})", all_ids).rowcount
+        counts["feedback"] = t.execute(f"DELETE FROM feedback WHERE conv IN ({id_ph})", all_ids).rowcount
+        cur_del = t.execute(f"DELETE FROM curations WHERE conv IN ({id_ph})", all_ids).rowcount
+        all_ids_set = set(all_ids)
+        for cur_id, parts_json in t.execute("SELECT id, parts FROM curations WHERE parts != '[]'").fetchall():
+            try:
+                parts_list = json.loads(parts_json)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parts_list, list) and any(p in all_ids_set for p in parts_list):
+                kept_parts = [p for p in parts_list if p not in all_ids_set]
+                if not kept_parts:
+                    cur_del += t.execute("DELETE FROM curations WHERE id = ?", (cur_id,)).rowcount
+                else:
+                    t.execute("UPDATE curations SET parts = ? WHERE id = ?", (json.dumps(kept_parts, ensure_ascii=False), cur_id))
+        counts["curations"] = cur_del
+        counts["sound_wrong"] = t.execute(f"DELETE FROM sound_wrong WHERE conv IN ({id_ph})", all_ids).rowcount
+
+        # 7. Stars & reports
+        star_clauses = [f"conv IN ({id_ph})", "((? IS NULL OR device = ?) AND start >= ? AND start <= ?)"]
+        star_args: list = [*all_ids, device, device, start_iso, end_iso]
+        if sent_ids:
+            sid_ph = ",".join("?" * len(sent_ids))
+            star_clauses.append(f"id IN ({sid_ph})")
+            star_args.extend(sent_ids)
+        counts["stars"] = t.execute(f"DELETE FROM stars WHERE {' OR '.join(star_clauses)}", star_args).rowcount
+
+        rep_clauses = ["((? IS NULL OR device = ?) AND start >= ? AND start <= ?)"]
+        rep_args: list = [device, device, start_iso, end_iso]
+        if sent_ids:
+            sid_ph = ",".join("?" * len(sent_ids))
+            rep_clauses.append(f"sentence IN ({sid_ph})")
+            rep_args.extend(sent_ids)
+        counts["reports"] = t.execute(f"DELETE FROM reports WHERE {' OR '.join(rep_clauses)}", rep_args).rowcount
+
+        # 8. Todo tables (conv IDs + deleted episode IDs): exact substr prefix matching (safe against '_' / '%')
+        todo_owners = list(dict.fromkeys([*all_ids, *linked_ep_ids]))
+        own_ph = ",".join("?" * len(todo_owners))
+        for tbl, col in (("todo_marks", "id"), ("todo_auto", "todo"), ("todo_gate", "todo")):
+            for (tid,) in t.execute(f"SELECT DISTINCT {col} FROM {tbl} WHERE conv IN ({own_ph})", todo_owners).fetchall():
+                conv_todo_ids.add(tid)
+        for oid in todo_owners:
+            pref = f"{oid}:"
+            plen = len(pref)
+            for (tid,) in t.execute(
+                "SELECT id FROM todo_same WHERE substr(id, 1, ?) = ? OR substr(head, 1, ?) = ?",
+                (plen, pref, plen, pref),
+            ).fetchall():
+                if tid.startswith(pref):
+                    conv_todo_ids.add(tid)
+
+        tm_del = t.execute(f"DELETE FROM todo_marks WHERE conv IN ({own_ph})", todo_owners).rowcount
+        ta_del = t.execute(
+            f"DELETE FROM todo_auto WHERE conv IN ({own_ph}) OR src IN ({own_ph})", [*todo_owners, *todo_owners]
+        ).rowcount
+        tg_del = t.execute(f"DELETE FROM todo_gate WHERE conv IN ({own_ph})", todo_owners).rowcount
+        ts_del = 0
+        for oid in todo_owners:
+            pref = f"{oid}:"
+            plen = len(pref)
+            tm_del += t.execute("DELETE FROM todo_marks WHERE substr(id, 1, ?) = ?", (plen, pref)).rowcount
+            ta_del += t.execute("DELETE FROM todo_auto WHERE substr(todo, 1, ?) = ?", (plen, pref)).rowcount
+            tg_del += t.execute("DELETE FROM todo_gate WHERE substr(todo, 1, ?) = ?", (plen, pref)).rowcount
+            ts_del += t.execute(
+                "DELETE FROM todo_same WHERE substr(id, 1, ?) = ? OR substr(head, 1, ?) = ?",
+                (plen, pref, plen, pref),
+            ).rowcount
+        if conv_todo_ids:
+            tlist = sorted(conv_todo_ids)
+            tph = ",".join("?" * len(tlist))
+            tm_del += t.execute(f"DELETE FROM todo_marks WHERE id IN ({tph})", tlist).rowcount
+            ta_del += t.execute(f"DELETE FROM todo_auto WHERE todo IN ({tph})", tlist).rowcount
+            tg_del += t.execute(f"DELETE FROM todo_gate WHERE todo IN ({tph})", tlist).rowcount
+            ts_del += t.execute(f"DELETE FROM todo_same WHERE id IN ({tph}) OR head IN ({tph})", [*tlist, *tlist]).rowcount
+        counts["todo_marks"] = tm_del
+        counts["todo_auto"] = ta_del
+        counts["todo_same"] = ts_del
+        counts["todo_gate"] = tg_del
+
+        # 9. Scrub profiles.body referencing deleted conversations/episodes
+        deleted_ref_ids = set(todo_owners)
+        prof_updated = 0
+        for pname, pbody in t.execute("SELECT name, body FROM profiles").fetchall():
+            try:
+                prof = json.loads(pbody)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(prof, dict):
+                continue
+            changed, keep_row, updated = _scrub_profile_body(prof, deleted_ref_ids)
+            if changed:
+                prof_updated += 1
+                if keep_row:
+                    t.execute("UPDATE profiles SET body = ? WHERE name = ?", (json.dumps(updated, ensure_ascii=False), pname))
+                else:
+                    t.execute("DELETE FROM profiles WHERE name = ?", (pname,))
+        counts["profiles_scrubbed"] = prof_updated
+
+        # 10. Conversation aliases
+        counts["conversation_aliases"] = t.execute(
+            f"DELETE FROM conversation_aliases WHERE old IN ({id_ph}) OR new IN ({id_ph})",
+            [*all_ids, *all_ids],
+        ).rowcount
+
+        # 11. Per-conversation sealed audio objects (conversation_audio)
+        ca_rows = t.execute(
+            f"SELECT path FROM conversation_audio WHERE conv_id IN ({id_ph})", all_ids
+        ).fetchall()
+        counts["conversation_audio"] = t.execute(
+            f"DELETE FROM conversation_audio WHERE conv_id IN ({id_ph})", all_ids
+        ).rowcount
+        for (p,) in ca_rows:
+            if p not in conv_audio_paths:
+                conv_audio_paths.append(p)
+
+        # 12. Exclusive audio pieces (verified against FULL bounding span of candidate pieces!)
+        pieces_to_del, touched_piece_paths = exclusive_conv_pieces(t, all_ids, device, a_ms, b_ms)
+        if pieces_to_del:
+            t.executemany("DELETE FROM pieces WHERE device = ? AND start_ms = ?", pieces_to_del)
+            t.executemany("DELETE FROM cold_starts WHERE device = ? AND start_ms = ?", pieces_to_del)
+        counts["pieces"] = len(pieces_to_del)
+        candidate_piece_paths.update(touched_piece_paths)
+
+        # 13. Per-conversation kv metadata, cached recaps, and conversations row
+        for aid in all_ids:
+            for k in (
+                f"conversation_revision:{aid}",
+                f"episode_checked:{aid}",
+                f"episode_unmerged_lock:{aid}",
+                f"split_checked:{aid}",
+                f"curated_depth:{aid}",
+                f"curated_checked:{aid}",
+            ):
+                t.execute("DELETE FROM kv WHERE key = ?", (k,))
+        counts["conversations"] = t.execute(f"DELETE FROM conversations WHERE id IN ({id_ph})", all_ids).rowcount
+
+        # Purge cached kv['recap:{day}'] for affected days (and any recap referencing deleted IDs) so 0 deleted text survives
+        affected_days = {start_iso[:10], end_iso[:10]} | ep_days
+        recaps_cleared = 0
+        for rkey, rval in t.execute("SELECT key, value FROM kv WHERE substr(key, 1, 6) = 'recap:'").fetchall():
+            day = rkey[6:]
+            hit = day in affected_days
+            if not hit:
+                try:
+                    rdata = json.loads(rval)
+                except (TypeError, ValueError):
+                    rdata = None
+                if isinstance(rdata, dict):
+                    hit = any(
+                        isinstance(item, dict) and item.get("conv") in deleted_ref_ids
+                        for item in (*(rdata.get("highlights") or []), *(rdata.get("todos") or []))
+                    )
+            if hit:
+                t.execute("DELETE FROM kv WHERE key = ?", (rkey,))
+                bump_kv(f"recap_revision:{day}", t)
+                recaps_cleared += 1
+        counts["recaps_cleared"] = recaps_cleared
+
+        # Determine which voice clips are now completely unreferenced
+        unreferenced_clips = [
+            clip
+            for clip in sorted(candidate_clips)
+            if Path(clip).name == clip
+            and t.execute("SELECT 1 FROM voices WHERE clip = ? LIMIT 1", (clip,)).fetchone() is None
+        ]
+
+    # Post-commit: clear in-memory caches, sync people bank, remove unreferenced clips & audio objects, fire hook
+    cache = getattr(_local, "conv_cache", None)
+    if cache:
+        cache.pop(id(conn()), None)
+    if (cur_t := tenant.current.get(None)) is not None:
+        cur_t.tags["at"] = 0.0
+        cur_t.speakers["at"] = 0.0
+    if affected_names:
+        bank.sync(*sorted(affected_names))
+
+    deleted_clips: list[str] = []
+    clips_dir = tenant.T().data / "voices" / "clips"
+    for clip in unreferenced_clips:
+        clip_path = clips_dir / clip
+        if clip_path.is_file():
+            try:
+                clip_path.unlink(missing_ok=True)
+                deleted_clips.append(clip)
+            except OSError as exc:
+                log.warning("delete_conversation %s: failed to remove clip %s: %s", cid, clip, exc)
+
+    deleted_audio: list[str] = []
+    failed_audio: list[str] = []
+    for p in conv_audio_paths:
+        try:
+            store.of(p).delete(p)
+            deleted_audio.append(p)
+        except Exception as exc:
+            log.warning("delete_conversation %s: failed to delete audio %s: %s", cid, p, exc)
+            failed_audio.append(p)
+    for p in sorted(candidate_piece_paths):
+        if p in conv_audio_paths:
+            continue
+        try:
+            if audio.delete_unreferenced_audio(p):
+                deleted_audio.append(p)
+        except Exception as exc:
+            log.warning("delete_conversation %s: failed to delete piece audio %s: %s", cid, p, exc)
+            failed_audio.append(p)
+
+    on_conversation_deleted(cid)
+    return {
+        "id": cid,
+        "deleted": True,
+        "counts": counts,
+        "deleted_audio": deleted_audio,
+        "failed_audio": failed_audio,
+        "deleted_clips": deleted_clips,
+        "invalidated_episodes": invalidated_episodes,
+    }

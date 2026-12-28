@@ -438,14 +438,230 @@ def report(hours: list[dict]) -> dict:
     return out
 
 
+_UNSET = object()
+
+
+def _is_audio_finalized(c, device: str | None, start_ms: int, end_ms: int, finalized: dict[str, int],
+                        *, require_voiced: bool = False, voiced_convs: set[str] | None = None,
+                        allow_closed_conv: bool = True) -> bool:
+    """Return True when raw audio [start_ms, end_ms] is safe to drop under retention policy
+    (transcription finalized, no open late span, and optionally voiceprint extracted)."""
+    if device:
+        if c.execute(
+            "SELECT 1 FROM late_spans WHERE device = ? AND status NOT IN ('done', 'failed') AND start_ms < ? AND end_ms > ?",
+            (device, end_ms, start_ms),
+        ).fetchone():
+            return False
+        fin = finalized.get(device)
+        is_fin = fin is not None and fin >= end_ms
+        if not is_fin and allow_closed_conv:
+            # Strict containment: a closed conversation must fully cover [s_iso, e_iso] (not merely overlap a long piece).
+            s_iso = dt.datetime.fromtimestamp(start_ms / 1000).isoformat(timespec="milliseconds")
+            e_iso = dt.datetime.fromtimestamp(end_ms / 1000).isoformat(timespec="milliseconds")
+            is_fin = c.execute(
+                "SELECT 1 FROM conversations WHERE (device = ? OR device IS NULL) AND start <= ? AND end >= ? LIMIT 1",
+                (device, s_iso, e_iso),
+            ).fetchone() is not None
+        if not is_fin:
+            return False
+    if require_voiced:
+        s_iso = dt.datetime.fromtimestamp(start_ms / 1000).isoformat(timespec="milliseconds")
+        e_iso = dt.datetime.fromtimestamp(end_ms / 1000).isoformat(timespec="milliseconds")
+        cov = c.execute(
+            "SELECT id FROM conversations WHERE (? IS NULL OR device = ? OR device IS NULL) AND start <= ? AND end >= ?",
+            (device, device, e_iso, s_iso),
+        ).fetchall()
+        vset = voiced_convs if voiced_convs is not None else db.voiced_conversations()
+        if any(r[0] not in vset for r in cov):
+            return False
+    return True
+
+
+def purge_conversation_audio(conv_id: str, *, dry: bool = False) -> dict:
+    """Delete ONLY the raw audio (conversation_audio objects and exclusive pieces) of one conversation,
+    leaving transcript sentences, summaries, todos, FTS indexes, and people profiles intact. Idempotent."""
+    conv = db.conversation(conv_id)
+    if not conv:
+        return {"conv_id": conv_id, "deleted_objects": 0, "deleted_pieces": 0, "paths": []}
+    cid = conv["id"]
+    device = conv.get("device")
+    a_ms, b_ms = db.ms(conv["start"]), db.ms(conv["end"])
+
+    conv_audio_paths: list[str] = []
+    touched_piece_paths: set[str] = set()
+    del_ca = 0
+    del_pieces = 0
+
+    with db.tx(durable=True) as t:
+        ca_rows = t.execute("SELECT path FROM conversation_audio WHERE conv_id = ?", (cid,)).fetchall()
+        del_ca = len(ca_rows)
+        for (p,) in ca_rows:
+            if p not in conv_audio_paths:
+                conv_audio_paths.append(p)
+        if not dry and ca_rows:
+            t.execute("DELETE FROM conversation_audio WHERE conv_id = ?", (cid,))
+
+        to_del, touched_piece_paths = db.exclusive_conv_pieces(t, [cid], device, a_ms, b_ms)
+        del_pieces = len(to_del)
+        if not dry and to_del:
+            t.executemany("DELETE FROM pieces WHERE device = ? AND start_ms = ?", to_del)
+            t.executemany("DELETE FROM cold_starts WHERE device = ? AND start_ms = ?", to_del)
+        if dry:
+            del_set = set(to_del)
+            dry_paths = list(conv_audio_paths)
+            for p in sorted(touched_piece_paths):
+                rem = t.execute("SELECT device, start_ms FROM pieces WHERE path = ?", (p,)).fetchall()
+                if all((r[0], r[1]) in del_set for r in rem) and p not in dry_paths:
+                    dry_paths.append(p)
+            return {
+                "conv_id": cid,
+                "deleted_conv_audio": del_ca,
+                "deleted_pieces": del_pieces,
+                "deleted_objects": len(dry_paths),
+                "paths": dry_paths,
+            }
+
+    deleted_paths: list[str] = []
+    for p in conv_audio_paths:
+        try:
+            store.of(p).delete(p)
+            deleted_paths.append(p)
+        except Exception as exc:
+            log.warning("retention: failed to delete audio %s: %s", p, exc)
+    for p in sorted(touched_piece_paths):
+        if p in conv_audio_paths:
+            continue
+        try:
+            if audio.delete_unreferenced_audio(p):
+                deleted_paths.append(p)
+        except Exception as exc:
+            log.warning("retention: failed to delete piece audio %s: %s", p, exc)
+
+    return {
+        "conv_id": cid,
+        "deleted_conv_audio": del_ca,
+        "deleted_pieces": del_pieces,
+        "deleted_objects": len(deleted_paths),
+        "paths": deleted_paths,
+    }
+
+
+def enforce_audio_retention(
+    now_ms: int | None = None,
+    *,
+    retention_days=_UNSET,
+    require_voiced: bool = False,
+    dry: bool = False,
+) -> dict:
+    """Idempotent scheduled cleanup enforcing tenant `audio_retention_days` (`None`/forever, `0`, `30`, `90`).
+
+    Deletes ONLY expired raw audio objects (`conversation_audio` + `pieces` + unreferenced backing files/objects).
+    Never deletes transcript sentences, FTS indexes, summaries, todos, episodes, or people profiles.
+    """
+    days = db.audio_retention_days() if retention_days is _UNSET else db.normalize_audio_retention(retention_days)
+    if days is None:
+        return {
+            "retention_days": None,
+            "mode": "forever",
+            "deleted_conv_audio": 0,
+            "deleted_pieces": 0,
+            "deleted_objects": 0,
+            "skipped_unfinalized": 0,
+            "paths": [],
+        }
+
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    cutoff_ms = now if days == 0 else now - days * 86400_000
+
+    c = db.conn()
+    finalized = {
+        k.removeprefix("finalized_to:"): db.ms(at)
+        for k, v in c.execute("SELECT key, value FROM kv WHERE key LIKE 'finalized_to:%'").fetchall()
+        if (at := json.loads(v))
+    }
+    voiced_convs = db.voiced_conversations() if require_voiced else None
+
+    ca_to_del: list[tuple[str, int, str]] = []
+    pieces_to_del: list[tuple[str, int, str]] = []
+    skipped = 0
+
+    for r in c.execute("SELECT conv_id, part, device, start_ms, end_ms, path FROM conversation_audio WHERE end_ms <= ?", (cutoff_ms,)).fetchall():
+        if not _is_audio_finalized(c, r["device"], r["start_ms"], r["end_ms"], finalized,
+                                   require_voiced=require_voiced, voiced_convs=voiced_convs,
+                                   allow_closed_conv=(days > 0)):
+            skipped += 1
+            continue
+        ca_to_del.append((r["conv_id"], r["part"], r["path"]))
+
+    for r in c.execute("SELECT device, start_ms, seconds, path FROM pieces WHERE start_ms + seconds * 1000 <= ?", (cutoff_ms,)).fetchall():
+        p_end = round(r["start_ms"] + r["seconds"] * 1000)
+        if not _is_audio_finalized(c, r["device"], r["start_ms"], p_end, finalized,
+                                   require_voiced=require_voiced, voiced_convs=voiced_convs,
+                                   allow_closed_conv=(days > 0)):
+            skipped += 1
+            continue
+        pieces_to_del.append((r["device"], r["start_ms"], r["path"]))
+
+    conv_audio_paths: list[str] = []
+    for _, _, p in ca_to_del:
+        if p not in conv_audio_paths:
+            conv_audio_paths.append(p)
+
+    touched_piece_paths = {p for _, _, p in pieces_to_del}
+    del_piece_keys = {(d, s) for d, s, _ in pieces_to_del}
+
+    if not dry:
+        with db.tx(durable=True) as t:
+            if ca_to_del:
+                t.executemany("DELETE FROM conversation_audio WHERE conv_id = ? AND part = ?",
+                              [(cid, part) for cid, part, _ in ca_to_del])
+            if pieces_to_del:
+                t.executemany("DELETE FROM pieces WHERE device = ? AND start_ms = ?",
+                              [(d, s) for d, s, _ in pieces_to_del])
+                t.executemany("DELETE FROM cold_starts WHERE device = ? AND start_ms = ?",
+                              [(d, s) for d, s, _ in pieces_to_del])
+        deleted_paths: list[str] = []
+        for p in conv_audio_paths:
+            try:
+                store.of(p).delete(p)
+                deleted_paths.append(p)
+            except Exception as exc:
+                log.warning("retention: failed to delete expired audio %s: %s", p, exc)
+        for p in sorted(touched_piece_paths):
+            if p in conv_audio_paths:
+                continue
+            try:
+                if audio.delete_unreferenced_audio(p):
+                    deleted_paths.append(p)
+            except Exception as exc:
+                log.warning("retention: failed to delete expired piece audio %s: %s", p, exc)
+    else:
+        deleted_paths = list(conv_audio_paths)
+        for p in sorted(touched_piece_paths):
+            rem = c.execute("SELECT device, start_ms FROM pieces WHERE path = ?", (p,)).fetchall()
+            if all((r[0], r[1]) in del_piece_keys for r in rem):
+                if p not in deleted_paths:
+                    deleted_paths.append(p)
+
+    return {
+        "retention_days": days,
+        "mode": f"{days}d",
+        "deleted_conv_audio": len(ca_to_del),
+        "deleted_pieces": len(pieces_to_del),
+        "deleted_objects": len(deleted_paths),
+        "skipped_unfinalized": skipped,
+        "paths": deleted_paths,
+    }
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    a.add_argument("cmd", choices=("vad", "plan", "apply", "purge"))
+    a.add_argument("cmd", choices=("vad", "plan", "apply", "purge", "retention"))
     a.add_argument("--tenant", help="a tenant of DATA_DIR/tenants.json")
     a.add_argument("--db", help="a live.db (with --recordings), not a tenant's")
     a.add_argument("--recordings")
     a.add_argument("--vad", help="vad's output")
-    a.add_argument("--now", help="vad, plan: as if it were then (ISO, the instance's wall clock): what was trimmable then")
+    a.add_argument("--now", help="vad, plan, retention: as if it were then (ISO, the instance's wall clock)")
     a.add_argument("--shard", default="0/1", help="vad: i/k, the i-th of k parts")
     a.add_argument("--limit", type=int, help="apply: at most this many hour files")
     a.add_argument("--allow-unscened", action="store_true", help="plan, apply: drop audio the scene model has not "
@@ -454,6 +670,7 @@ def main():
     a.add_argument("--confirm-backup", metavar="WHEN", help="purge: when (ISO, the instance's wall clock) a backup began "
                    "that was checked to hold the recordings: only originals trimmed before it are deleted")
     a.add_argument("--yes", action="store_true", help="purge: delete (without: only say what would go)")
+    a.add_argument("--dry-run", action="store_true", help="retention: only report what would be deleted")
     o = a.parse_args()
     if o.cmd in ("apply", "purge") and (not o.tenant or o.db or o.recordings):
         a.error(f"{o.cmd} takes --tenant only")
@@ -475,6 +692,8 @@ def main():
     if o.cmd == "plan":
         return print(json.dumps(report(plan(load_vad(o.vad), now_ms, o.allow_unscened)), ensure_ascii=False))
     with lock():
+        if o.cmd == "retention":
+            return print(json.dumps(enforce_audio_retention(now_ms, dry=o.dry_run), ensure_ascii=False))
         if o.cmd == "purge":
             backup = db.ms(o.confirm_backup)
             if backup > time.time() * 1000:

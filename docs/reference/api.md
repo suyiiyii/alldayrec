@@ -207,6 +207,13 @@ type: reference
 | `GET` | What the models write this tenant's summaries, recaps and answers in (tenant.py): {"lang": "zh"} or "en". | — |
 | `PUT` | The language from the next model call on; existing summaries keep theirs (重新生成 rewrites one). | body: JSON object |
 
+### `/api/audio-retention`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `GET` | Tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | — |
+| `PUT` | Update tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | body: JSON object |
+
 ### `/api/sentences`
 
 | 方法 | 说明 | 参数 |
@@ -387,6 +394,7 @@ type: reference
 | 方法 | 说明 | 参数 |
 |---|---|---|
 | `GET` | （无说明） | `conv_id` (path, string) |
+| `DELETE` | Hard-delete a single conversation across all live tables, FTS indexes, episode links, and backing audio. | `conv_id` (path, string) |
 
 ### `/api/conversation/{conv_id}/live`
 

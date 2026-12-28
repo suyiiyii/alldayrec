@@ -256,7 +256,7 @@ class S3:
         return self.head(path) is not None
 
     def delete(self, path):
-        self.request("DELETE", self.key(path), (200, 204)).close()
+        self.request("DELETE", self.key(path), (200, 204, 404)).close()
 
 
 def chunks(f: BinaryIO, size: int):
