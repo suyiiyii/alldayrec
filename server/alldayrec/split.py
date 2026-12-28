@@ -215,6 +215,7 @@ def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[di
         if not cuts:
             db.put_kv(f"split_checked:{cid}", revision or 0, t)
             return None
+        db.invalidate_episodes_for_convs([cid], t)
         c = db.conversation(cid)
         rows = db.sentences(c["start"], c["end"], True, device)
         edges = [c["start"], *cuts]
@@ -314,6 +315,8 @@ async def check(c: dict, revision, dry: bool = False) -> list[dict]:
     for p in parts or []:
         enqueue_summary(p)
         await ws.broadcast({"type": "conversation", **p})
+    from alldayrec import episodes
+    await episodes.broadcast_invalidated()
     return cuts if parts else []
 
 
@@ -329,6 +332,7 @@ def unsplit(parts: list[dict], walls: list[str], undone: list[str], revisions: l
         if any(db.resolve_conversation(p["id"]) != p["id"] or db.kv(f"conversation_revision:{p['id']}") != r
                for p, r in zip(parts, revisions)):
             return [], []
+        db.invalidate_episodes_for_convs([p["id"] for p in parts], t)
         for p, at in zip(parts[1:], walls):
             if at not in undone:
                 kept.append(p)
@@ -416,6 +420,8 @@ async def recheck(since: str, apply: bool = False) -> dict:
         merged, gone = unsplit(parts, ch["walls"], undone, revisions)
         if not merged:
             out[-1]["undone"] = []  # changed during the call
+        from alldayrec import episodes
+        await episodes.broadcast_invalidated()
         for c in merged:
             enqueue_summary(c)
             await ws.broadcast({"type": "conversation", **c})

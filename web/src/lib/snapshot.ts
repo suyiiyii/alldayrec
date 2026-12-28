@@ -135,6 +135,11 @@ export function pruneForeignSnapshots(origin: string, account: string, storage: 
 export function slimConversation(c: Conversation): Conversation {
   return {
     id: c.id,
+    ...(c.kind ? { kind: c.kind } : {}),
+    ...(c.episode_id ? { episode_id: c.episode_id } : {}),
+    ...(c.member_count !== undefined ? { member_count: c.member_count } : {}),
+    ...(c.interruption_count !== undefined ? { interruption_count: c.interruption_count } : {}),
+    ...(c.member_ids?.length ? { member_ids: c.member_ids.slice(0, 12) } : {}),
     start: c.start,
     end: c.end,
     participants: (c.participants ?? []).slice(0, 12),
@@ -157,6 +162,8 @@ export function slimDue(d: Due): Due {
   return {
     id: d.id,
     conv: d.conv,
+    ...(d.episode_id ? { episode_id: d.episode_id } : {}),
+    ...(d.source_conv ? { source_conv: d.source_conv } : {}),
     text: d.text.slice(0, MAX_TODO_CHARS),
     ...(d.short ? { short: d.short.slice(0, MAX_TITLE_CHARS) } : {}),
     due: d.due ?? null,

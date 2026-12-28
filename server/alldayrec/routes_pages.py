@@ -75,6 +75,7 @@ def _cached_file(request: Request, path: Path, cache_headers: dict[str, str], *,
 @router.get("/todos")
 @router.get("/conversations")
 @router.get("/c/{conv_id}")
+@router.get("/episode/{ep_id}")
 @router.get("/record")
 @router.get("/import")
 @router.get("/speakers")
@@ -84,7 +85,7 @@ def _cached_file(request: Request, path: Path, cache_headers: dict[str, str], *,
 @router.get("/terms")
 @router.get("/p/{name}")
 @router.get("/device/{name}")
-async def page(request: Request, conv_id: str = "", name: str = ""):
+async def page(request: Request, conv_id: str = "", ep_id: str = "", name: str = ""):
     index = DIST / "index.html"
     if not index.is_file():  # a checkout without the web app built: the API works, the pages don't
         return PlainTextResponse(f"the web app is not built: cd web && pnpm install && pnpm build (into {DIST})", 503)

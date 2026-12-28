@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
 import sqlite3
@@ -157,6 +158,31 @@ CREATE TABLE IF NOT EXISTS curations (       -- curator.py: S1 Curator Agent dec
     model TEXT, prompt_version INTEGER,
     unsplit_at TEXT);                        -- non-NULL: rolled back via unsplit_curation()
 CREATE INDEX IF NOT EXISTS curations_conv ON curations(conv);
+CREATE TABLE IF NOT EXISTS episodes (        -- episodes.py: L2 logical sessions grouping same-session interrupted/resumed L1 segments
+    id TEXT PRIMARY KEY,
+    device TEXT,
+    start TEXT NOT NULL,
+    end TEXT NOT NULL,
+    participants TEXT NOT NULL,              -- JSON list of union participants
+    speech_s REAL NOT NULL DEFAULT 0,
+    sentences INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',   -- active | unmerged
+    summary TEXT NOT NULL,                   -- JSON unified summary (title, summary, topics, deduplicated todos/decisions, etc.)
+    cut_markers TEXT NOT NULL DEFAULT '[]',  -- JSON list of interruption / >5 min silence gap markers between consecutive members
+    reason TEXT NOT NULL DEFAULT '',
+    model TEXT,
+    prompt_version INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    unmerged_at TEXT);                       -- non-NULL: rolled back via unmerge_episode()
+CREATE INDEX IF NOT EXISTS episodes_start ON episodes(start);
+CREATE INDEX IF NOT EXISTS episodes_status_start ON episodes(status, start);
+CREATE TABLE IF NOT EXISTS episode_members ( -- episodes.py: ordered L1 conversations belonging to an L2 episode
+    episode_id TEXT NOT NULL,
+    conv_id TEXT NOT NULL,
+    ord INTEGER NOT NULL,
+    PRIMARY KEY (episode_id, conv_id));
+CREATE INDEX IF NOT EXISTS episode_members_conv ON episode_members(conv_id);
 CREATE TABLE IF NOT EXISTS timelines (conversation TEXT PRIMARY KEY, body TEXT NOT NULL);  -- the live analysis as it stood at the close
 CREATE TABLE IF NOT EXISTS feedback (conv TEXT NOT NULL, at TEXT NOT NULL, text TEXT NOT NULL);  -- what the owner says a summary got wrong, read back in batches
 CREATE TABLE IF NOT EXISTS todo_marks (       -- 完成 / 不对 on one todo (todo_ids), at: when; a row dropped is the undo
@@ -2017,7 +2043,11 @@ def todo_by_text(conv: str, text: str) -> tuple[str, dict] | None:
 
 
 def todo(id: str) -> dict | None:
-    """The todo with this id, from its conversation's summary."""
+    """The todo with this id, from its conversation's summary or an active L2 episode's summary."""
+    cid = id.split(":", 1)[0]
+    if episodes_enabled() and (ep := episode(cid)) and ep.get("status") == "active":
+        ts = (ep.get("summary") or {}).get("todos") or []
+        return next((t for i, t in zip(todo_ids(ep["id"], ts), ts) if i == id), None)
     id = resolve_todo(id)
     return next((t for i, t in _todos(id.split(":", 1)[0]) if i == id), None)
 
@@ -2169,12 +2199,23 @@ def move_todos(c: sqlite3.Connection, ids: dict[str, str]):
 
 
 def todos_since(lo: str, hi: str) -> list[tuple[dict, str, dict]]:
-    """(conversation, id, todo) of the done summaries of the conversations started in [lo, hi), the newest first."""
+    """(conversation_or_episode, id, todo) of the done summaries started in [lo, hi), newest first.
+    When episodes are enabled for the tenant, active episode members are excluded and replaced by their episode's
+    deduplicated todos."""
+    member_map = active_episode_member_map()
     out = []
     for r in conn().execute("SELECT c.*, s.body FROM conversations c JOIN summaries s ON s.conversation = c.id"
                             " WHERE c.start >= ? AND c.start < ? AND s.status = 'done' ORDER BY c.start DESC", (lo, hi)):
-        conv, ts = _conversation(r), json.loads(r["body"]).get("todos") or []
+        conv = _conversation(r)
+        if conv["id"] in member_map:
+            continue
+        ts = json.loads(r["body"]).get("todos") or []
         out += [(conv, i, t) for i, t in zip(todo_ids(conv["id"], ts), ts)]
+    if episodes_enabled():
+        for ep in episodes(lo, hi, status="active"):
+            ts = (ep.get("summary") or {}).get("todos") or []
+            out += [(ep, i, t) for i, t in zip(todo_ids(ep["id"], ts), ts)]
+        out.sort(key=lambda x: x[0]["start"], reverse=True)
     return out
 
 
@@ -2183,20 +2224,74 @@ def sources(ids: set[str]) -> list[dict]:
     out = []
     for i in sorted(ids):
         cid = i.split(":", 1)[0]
-        if (t := todo(i)) is not None and (c := conversation(cid)):
-            out.append({"id": i, "conv": cid, "at": t.get("at"), "quote": t.get("quote"), "title": (summary(cid) or {}).get("title"), "start": c["start"]})
+        if (t := todo(i)) is not None:
+            if episodes_enabled() and (ep := episode(cid)) and ep.get("status") == "active":
+                out.append({"id": i, "conv": ep["id"], "episode_id": ep["id"], "at": t.get("at"), "quote": t.get("quote"),
+                            "title": (ep.get("summary") or {}).get("title"), "start": ep["start"]})
+            elif c := conversation(cid):
+                out.append({"id": i, "conv": cid, "at": t.get("at"), "quote": t.get("quote"), "title": (summary(cid) or {}).get("title"), "start": c["start"]})
     return out
 
 
 def mark_todos(ids: list[str], mark: str | None):
-    """Mark these todos done or wrong; None drops their marks (the undo)."""
-    ids = [resolve_todo(i) for i in ids]
-    with tx() as c:
-        if mark is None:
-            c.executemany("DELETE FROM todo_marks WHERE id = ?", [(i,) for i in ids])
+    """Mark these todos done or wrong; None drops their marks (the undo).
+    Marks explicitly set or cleared on an active L2 episode todo mirror onto its mapped L1 source_todo_ids,
+    and marks set or cleared on an L1 todo mirror onto its active L2 episode todo when all mapped source todos
+    for that episode item share the same mark state."""
+    resolved: list[str] = []
+    mirrored: list[str] = []
+    touched_l1: list[str] = []
+    ep_on = episodes_enabled()
+    for raw_id in ids:
+        cid = raw_id.split(":", 1)[0]
+        if ep_on and (ep := episode(cid)) and ep.get("status") == "active":
+            resolved.append(raw_id)
+            ts = (ep.get("summary") or {}).get("todos") or []
+            matched = next((t for tid, t in zip(todo_ids(ep["id"], ts), ts) if tid == raw_id), None)
+            for src_id in (matched or {}).get("source_todo_ids") or []:
+                if isinstance(src_id, str) and ":" in src_id:
+                    mirrored.append(resolve_todo(src_id))
         else:
-            now = dt.datetime.now().isoformat(timespec="seconds")
-            c.executemany("INSERT OR REPLACE INTO todo_marks VALUES (?, ?, ?, ?)", [(i, i.split(":", 1)[0], mark, now) for i in ids])
+            r_id = resolve_todo(raw_id)
+            resolved.append(r_id)
+            touched_l1.append(r_id)
+    all_ids = list(dict.fromkeys(resolved + mirrored))
+    with tx() as c:
+        now = dt.datetime.now().isoformat(timespec="seconds")
+        if mark is None:
+            c.executemany("DELETE FROM todo_marks WHERE id = ?", [(i,) for i in all_ids])
+        else:
+            c.executemany("INSERT OR REPLACE INTO todo_marks VALUES (?, ?, ?, ?)", [(i, i.split(":", 1)[0], mark, now) for i in all_ids])
+
+        # Bidirectional sync: L1 -> active Episode todo when all mapped source_todo_ids share the same mark state
+        if ep_on and touched_l1:
+            touched_set = set(touched_l1)
+            seen_eps: set[str] = set()
+            for l1_tid in touched_l1:
+                l1_cid = l1_tid.split(":", 1)[0]
+                ep = episode_for_conversation(l1_cid, active_only=True, c=c)
+                if not ep or ep["id"] in seen_eps:
+                    continue
+                seen_eps.add(ep["id"])
+                ep_ts = (ep.get("summary") or {}).get("todos") or []
+                for ep_tid, ep_t in zip(todo_ids(ep["id"], ep_ts), ep_ts):
+                    srcs = [resolve_todo(s) for s in (ep_t.get("source_todo_ids") or []) if isinstance(s, str) and ":" in s]
+                    if not srcs or not (touched_set & set(srcs)):
+                        continue
+                    ph = ",".join("?" * len(srcs))
+                    cur_marks = {
+                        r[0]: r[1]
+                        for r in c.execute(f"SELECT id, mark FROM todo_marks WHERE id IN ({ph})", srcs).fetchall()
+                    }
+                    states = {cur_marks.get(s) for s in srcs}
+                    if len(states) == 1:
+                        unified_mark = next(iter(states))
+                        if unified_mark is None:
+                            c.execute("DELETE FROM todo_marks WHERE id = ?", (ep_tid,))
+                        else:
+                            c.execute("INSERT OR REPLACE INTO todo_marks VALUES (?, ?, ?, ?)", (ep_tid, ep["id"], unified_mark, now))
+                    else:
+                        c.execute("DELETE FROM todo_marks WHERE id = ?", (ep_tid,))
 
 
 def preserve_todos(conv: str, old: list[dict], new: list[dict], c: sqlite3.Connection) -> list[dict]:
@@ -2278,20 +2373,40 @@ def due_todos(day: str) -> list[dict]:
     stale: past due over 7 days, over 3 for a due said as the same or the next day (SAME_DAY). Only summaries from prompt
     v8 on date them. Not closed: no mark, none automatic that closes it (shut_todos), and not folded by todo_gate when on.
     Todos merged as one (todo_same) are one, the newest said with a due (a due put off is the one that counts), with
-    sources: where each was said."""
+    sources: where each was said. When tenant episodes is on, active episode member L1 todos are excluded and replaced by
+    their episode's deduplicated todos."""
     closed, shut, folded, al, auto, same, newest = closed_todos(), shut_todos(), folded_todos(), aliases(), auto_marks(), same_todos(), {}
+    member_map = active_episode_member_map()
     for r in conn().execute("SELECT c.*, s.body FROM summaries s JOIN conversations c ON c.id = s.conversation"
                             " WHERE s.prompt_version >= 8 AND s.status = 'done'"):
-        conv, s = _conversation(r), json.loads(r["body"])
+        conv = _conversation(r)
+        if conv["id"] in member_map:
+            continue
+        s = json.loads(r["body"])
         for i, t in visible_todos(conv["id"], s.get("todos") or [], folded=folded):
             said = t.get("at") or conv["start"]
             if t.get("owner") == "我" and t.get("due_date") and i not in shut and said > newest.get(h := same.get(i, i), ("",))[0]:
                 newest[h] = (said, conv, s, i, t)
+    if episodes_enabled():
+        for ep in episodes(status="active"):
+            s = ep.get("summary") or {}
+            ts = s.get("todos") or []
+            for i, t in zip(todo_ids(ep["id"], ts), ts):
+                if i in folded:
+                    continue
+                said = t.get("at") or ep["start"]
+                if t.get("owner") == "我" and t.get("due_date") and i not in shut and said > newest.get(h := same.get(i, i), ("",))[0]:
+                    newest[h] = (said, ep, s, i, t)
     out = []
     for h, (_, conv, s, i, t) in newest.items():
         if t["due_date"] <= day:
             age = (dt.date.fromisoformat(day) - dt.date.fromisoformat(t["due_date"])).days
-            out.append({**todo_view(conv, s, i, t, closed, al, auto), "age_days": age,
+            extra = {}
+            if conv.get("kind") == "episode":
+                extra["episode_id"] = conv["id"]
+                if t.get("source_conv"):
+                    extra["source_conv"] = t["source_conv"]
+            out.append({**todo_view(conv, s, i, t, closed, al, auto), **extra, "age_days": age,
                         "stale": age > (3 if any(w in (t.get("due") or "") for w in SAME_DAY) else 7),
                         **({"sources": sources(group_of(h, same))} if h in same.values() else {})})
     return sorted(out, key=lambda t: (t["due_date"], t["conv"]))
@@ -2299,12 +2414,21 @@ def due_todos(day: str) -> list[dict]:
 
 def auto_todos(since: str) -> list[dict]:
     """The todos (anyone's) closed automatically since then and not undone, one per group, the last judged first: as the
-    due list has them (todo_view) with their owner, and with sources when merged. Folded todos are excluded when todo_gate is on."""
+    due list has them (todo_view) with their owner, and with sources when merged. Folded todos are excluded when todo_gate is on;
+    active episode member L1 todos are excluded when episodes is on."""
     closed, folded, al, auto, same, out = closed_todos(), folded_todos(), aliases(), auto_marks(), same_todos(), {}
+    member_map = active_episode_member_map()
     for i, r in auto.items():
+        cid = i.split(":", 1)[0]
+        if cid in member_map:
+            continue
         if r["kind"] in CLOSE and r["at"] >= since and i not in folded and (h := same.get(i, i)) not in out and (t := todo(i)) is not None:
-            c = conversation(i.split(":", 1)[0])
-            out[h] = {**todo_view(c, summary(c["id"]) or {}, i, t, closed, al, auto), "owner": t.get("owner")}
+            if episodes_enabled() and (ep := episode(cid)) and ep.get("status") == "active":
+                out[h] = {**todo_view(ep, ep.get("summary") or {}, i, t, closed, al, auto), "episode_id": ep["id"], "owner": t.get("owner")}
+            elif c := conversation(cid):
+                out[h] = {**todo_view(c, summary(c["id"]) or {}, i, t, closed, al, auto), "owner": t.get("owner")}
+            else:
+                continue
             if len(g := group_of(i, same)) > 1:
                 out[h]["sources"] = sources(g)
     return sorted(out.values(), key=lambda v: v["auto"]["judged_at"], reverse=True)
@@ -2313,8 +2437,9 @@ def auto_todos(since: str) -> list[dict]:
 def auto_closed_on(day: str) -> int:
     """How many todos (groups) were closed automatically on day (YYYY-MM-DD) and stay so, excluding folded todos when todo_gate is on."""
     folded = folded_todos()
+    member_map = active_episode_member_map()
     return len({(r["todo"], r["kind"], r["at"]) for i, r in auto_marks().items()
-                if r["kind"] in CLOSE and r["at"][:10] == day and i not in folded})
+                if r["kind"] in CLOSE and r["at"][:10] == day and i not in folded and i.split(":", 1)[0] not in member_map})
 
 
 def put_todo_gates(rows: list[dict], c: sqlite3.Connection | None = None):
@@ -2759,3 +2884,287 @@ def curations(conv_id: str | None = None) -> list[dict]:
             d[k] = json.loads(d[k])
         out.append(d)
     return out
+
+
+# L2 Episodes (episodes.py)
+
+def episodes_enabled() -> bool:
+    """Tenant-isolated switch for L2 Episodes: off by default in multi-tenant servers (opt in per tenant via
+    `"episodes": true` in tenants.json). `EPISODES_ENABLED=0` globally disables; `EPISODES_ENABLED=1` enables only
+    in single-tenant setups."""
+    env = os.environ.get("EPISODES_ENABLED")
+    if env is not None and env.strip().lower() in ("0", "false", "off", "no"):
+        return False
+    t = tenant.current.get(None)
+    if t is not None and t.episodes:
+        return True
+    if env is not None and env.strip().lower() in ("1", "true", "on", "yes"):
+        from alldayrec import core
+        return len(core.TENANTS) <= 1
+    return False
+
+
+def _episode_row(r: sqlite3.Row, member_ids: list[str]) -> dict:
+    cut_markers = json.loads(r["cut_markers"]) if r["cut_markers"] else []
+    summ = json.loads(r["summary"]) if r["summary"] else {}
+    interruption_count = sum(1 for m in cut_markers if isinstance(m, dict) and m.get("kind") == "interruption")
+    return {
+        "id": r["id"],
+        "kind": "episode",
+        "episode_id": r["id"],
+        "device": r["device"],
+        "start": r["start"],
+        "end": r["end"],
+        "state": "closed",
+        "participants": json.loads(r["participants"]) if r["participants"] else [],
+        "speech_s": r["speech_s"],
+        "sentences": r["sentences"],
+        "status": r["status"],
+        "summary": summ,
+        "cut_markers": cut_markers,
+        "member_ids": member_ids,
+        "member_count": len(member_ids),
+        "interruption_count": interruption_count,
+        "reason": r["reason"] or "",
+        "model": r["model"],
+        "prompt_version": r["prompt_version"],
+        "created_at": r["created_at"],
+        "updated_at": r["updated_at"],
+        "unmerged_at": r["unmerged_at"],
+    }
+
+
+def _episode_members_map(ep_ids: list[str], c: sqlite3.Connection | None = None) -> dict[str, list[str]]:
+    if not ep_ids:
+        return {}
+    con = c or conn()
+    out: dict[str, list[str]] = {eid: [] for eid in ep_ids}
+    for i in range(0, len(ep_ids), 500):
+        chunk = ep_ids[i : i + 500]
+        ph = ",".join("?" * len(chunk))
+        for r in con.execute(
+            f"SELECT episode_id, conv_id FROM episode_members WHERE episode_id IN ({ph}) ORDER BY episode_id, ord ASC",
+            chunk,
+        ).fetchall():
+            out.setdefault(r["episode_id"], []).append(r["conv_id"])
+    return out
+
+
+def episode(ep_id: str, c: sqlite3.Connection | None = None) -> dict | None:
+    """Fetch one L2 episode by ID with ordered member_ids, or None."""
+    con = c or conn()
+    try:
+        r = con.execute("SELECT * FROM episodes WHERE id = ?", (ep_id,)).fetchone()
+    except sqlite3.OperationalError:
+        return None  # legacy read-only DB from before episodes migration
+    if not r:
+        return None
+    members = _episode_members_map([ep_id], con).get(ep_id, [])
+    return _episode_row(r, members)
+
+
+def episodes(lo: str | None = None, hi: str | None = None, *, status: str | None = "active",
+             c: sqlite3.Connection | None = None) -> list[dict]:
+    """L2 episodes: all newest first, or [lo, hi) by start oldest first."""
+    con = c or conn()
+    clauses, args = [], []
+    if status is not None:
+        clauses.append("status = ?")
+        args.append(status)
+    if lo:
+        clauses.append("start >= ? AND start < ?")
+        args.extend((lo, hi))
+    q = "SELECT * FROM episodes" + (" WHERE " + " AND ".join(clauses) if clauses else "")
+    q += " ORDER BY start ASC" if lo else " ORDER BY start DESC"
+    try:
+        rows = con.execute(q, args).fetchall()
+    except sqlite3.OperationalError:
+        return []  # legacy read-only DB from before episodes migration
+    if not rows:
+        return []
+    mmap = _episode_members_map([r["id"] for r in rows], con)
+    return [_episode_row(r, mmap.get(r["id"], [])) for r in rows]
+
+
+def episode_for_conversation(conv_id: str, *, active_only: bool = True,
+                             c: sqlite3.Connection | None = None) -> dict | None:
+    """Return the L2 episode containing conv_id (resolved through aliases), or None."""
+    con = c or conn()
+    cid = resolve_conversation(conv_id)
+    sql = ("SELECT e.id FROM episode_members em JOIN episodes e ON e.id = em.episode_id"
+           " WHERE em.conv_id = ?" + (" AND e.status = 'active'" if active_only else "") +
+           " ORDER BY e.updated_at DESC LIMIT 1")
+    try:
+        r = con.execute(sql, (cid,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return episode(r["id"], con) if r else None
+
+
+def active_episode_member_map(c: sqlite3.Connection | None = None) -> dict[str, str]:
+    """Map of {conv_id: episode_id} for all active L2 episodes; empty dict when tenant episodes is off."""
+    if not episodes_enabled():
+        return {}
+    con = c or conn()
+    try:
+        rows = con.execute(
+            "SELECT em.conv_id, em.episode_id FROM episode_members em"
+            " JOIN episodes e ON e.id = em.episode_id WHERE e.status = 'active'"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {r["conv_id"]: r["episode_id"] for r in rows}
+
+
+def unmerged_episode_peers(conv_id: str, c: sqlite3.Connection | None = None) -> set[str]:
+    """All peer conversation IDs that were explicitly unmerged from an episode alongside conv_id.
+
+    Automatic L1-mutation invalidations (`reason = 'invalidated_by_l1_mutation'`) are excluded so
+    newly settled L1 conversations remain eligible for fresh L2 evaluation."""
+    con = c or conn()
+    cid = resolve_conversation(conv_id)
+    peers: set[str] = set()
+    lock = kv(f"episode_unmerged_lock:{cid}")
+    if isinstance(lock, dict):
+        peers.update(p for p in (lock.get("peers") or []) if isinstance(p, str))
+    try:
+        rows = con.execute(
+            "SELECT em2.conv_id FROM episode_members em1"
+            " JOIN episodes e ON e.id = em1.episode_id"
+            " JOIN episode_members em2 ON em2.episode_id = e.id"
+            " WHERE em1.conv_id = ? AND e.status = 'unmerged'"
+            " AND COALESCE(e.reason, '') != 'invalidated_by_l1_mutation' AND em2.conv_id != ?",
+            (cid, cid),
+        ).fetchall()
+        peers.update(r["conv_id"] for r in rows)
+    except sqlite3.OperationalError:
+        pass
+    return peers
+
+
+def put_episode(ep: dict, member_ids: list[str], c: sqlite3.Connection | None = None) -> None:
+    """Atomically upsert an L2 episode and its ordered member list (enforces len(member_ids) >= 2)."""
+    if len(member_ids) < 2:
+        raise ValueError("L2 episode must contain at least 2 member conversations (lazy creation)")
+
+    def _write(t: sqlite3.Connection):
+        now = dt.datetime.now().isoformat(timespec="seconds")
+        created = ep.get("created_at") or now
+        updated = ep.get("updated_at") or now
+        t.execute(
+            """INSERT OR REPLACE INTO episodes
+               (id, device, start, end, participants, speech_s, sentences, status, summary, cut_markers,
+                reason, model, prompt_version, created_at, updated_at, unmerged_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                ep["id"],
+                ep.get("device"),
+                ep["start"],
+                ep["end"],
+                json.dumps(ep.get("participants") or [], ensure_ascii=False),
+                float(ep.get("speech_s") or 0.0),
+                int(ep.get("sentences") or 0),
+                ep.get("status") or "active",
+                json.dumps(ep.get("summary") or {}, ensure_ascii=False),
+                json.dumps(ep.get("cut_markers") or [], ensure_ascii=False),
+                ep.get("reason") or "",
+                ep.get("model"),
+                ep.get("prompt_version"),
+                created,
+                updated,
+                ep.get("unmerged_at"),
+            ),
+        )
+        t.execute("DELETE FROM episode_members WHERE episode_id = ?", (ep["id"],))
+        t.executemany(
+            "INSERT INTO episode_members (episode_id, conv_id, ord) VALUES (?, ?, ?)",
+            [(ep["id"], cid, idx) for idx, cid in enumerate(member_ids)],
+        )
+
+    if c is not None:
+        _write(c)
+    else:
+        with tx() as t:
+            _write(t)
+
+
+def mark_episode_unmerged(ep_id: str, c: sqlite3.Connection | None = None, *, reason: str | None = None) -> str:
+    """Mark an L2 episode as unmerged (keeps rows for audit & idempotency)."""
+    now = dt.datetime.now().isoformat(timespec="seconds")
+    con = c or conn()
+    if reason is not None:
+        con.execute(
+            "UPDATE episodes SET status = 'unmerged', reason = ?, unmerged_at = ?, updated_at = ? WHERE id = ?",
+            (reason, now, now, ep_id),
+        )
+    else:
+        con.execute(
+            "UPDATE episodes SET status = 'unmerged', unmerged_at = ?, updated_at = ? WHERE id = ?",
+            (now, now, ep_id),
+        )
+    return now
+
+
+def invalidate_episodes_for_convs(conv_ids, c: sqlite3.Connection) -> list[dict]:
+    """Atomically unmerge any active L2 Episode containing one of `conv_ids` during an L1 structural mutation
+    (split.apply, split.unsplit, late_merge.merge, late_merge.attach).
+
+    Syncs any Episode todo_marks back onto their mapped L1 source_todo_ids (INSERT OR REPLACE), clears
+    episode_checked so the mutated L1 parts can be re-evaluated once settled, and intentionally does NOT write
+    a permanent episode_unmerged_lock. Records invalidated episodes on the current tenant for async WS broadcast."""
+    cids = list(dict.fromkeys(cid for cid in conv_ids if isinstance(cid, str) and cid))
+    if not cids:
+        return []
+    ph = ",".join("?" * len(cids))
+    try:
+        ep_ids = [
+            r[0]
+            for r in c.execute(
+                f"SELECT DISTINCT e.id FROM episodes e"
+                f" JOIN episode_members em ON em.episode_id = e.id"
+                f" WHERE e.status = 'active' AND em.conv_id IN ({ph})",
+                cids,
+            ).fetchall()
+        ]
+    except sqlite3.OperationalError:
+        return []
+    if not ep_ids:
+        return []
+
+    invalidated: list[dict] = []
+    affected_days: set[str] = set()
+    for ep_id in ep_ids:
+        ep = episode(ep_id, c)
+        if not ep or ep.get("status") != "active":
+            continue
+        member_ids = list(ep.get("member_ids") or [])
+        ep_todos = (ep.get("summary") or {}).get("todos") or []
+        ep_marks = {
+            r[0]: (r[1], r[2])
+            for r in c.execute("SELECT id, mark, at FROM todo_marks WHERE conv = ?", (ep_id,)).fetchall()
+        }
+        for tid, td in zip(todo_ids(ep_id, ep_todos), ep_todos):
+            if tid not in ep_marks:
+                continue
+            mk, at = ep_marks[tid]
+            for src_id in td.get("source_todo_ids") or []:
+                if isinstance(src_id, str) and ":" in src_id:
+                    resolved = resolve_todo(src_id)
+                    c.execute(
+                        "INSERT OR REPLACE INTO todo_marks VALUES (?, ?, ?, ?)",
+                        (resolved, resolved.split(":", 1)[0], mk, at),
+                    )
+        mark_episode_unmerged(ep_id, c, reason="invalidated_by_l1_mutation")
+        for mid in member_ids:
+            put_kv(f"episode_checked:{mid}", None, c)
+        if ep.get("start"):
+            affected_days.add(ep["start"][:10])
+        if ep.get("end"):
+            affected_days.add(ep["end"][:10])
+        rec = {"id": ep_id, "member_ids": member_ids}
+        invalidated.append(rec)
+        if (cur_t := tenant.current.get(None)) is not None:
+            cur_t.invalidated_episodes.append(rec)
+    if affected_days:
+        stale_recaps(affected_days, c)
+    return invalidated

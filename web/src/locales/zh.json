@@ -26,6 +26,7 @@
     "me": "我的",
     "todos": "待办",
     "conversation": "对话",
+    "episode": "续接会话",
     "calendar": "日历",
     "progress": "处理进度",
     "people": "人物",
@@ -412,7 +413,29 @@
   "convItem": {
     "media": "媒体 · ",
     "todos": "{n} 条待办",
-    "untitled": "（无标题）"
+    "untitled": "（无标题）",
+    "episodeParts": "{n} 段续接",
+    "episodeInterruptions": "插播 {n} 通话"
+  },
+  "episode": {
+    "unmerge": "拆回独立片段",
+    "unmergeConfirm": "将把这场续接会话无损拆回原来的 {n} 段独立对话，并保留所有原始摘要与待办标记；后续不会再自动重聚。",
+    "unmergeConfirmBtn": "确认拆回",
+    "unmergedToast": "已拆回 {n} 段独立对话",
+    "unmergedBanner": "该续接会话已拆回独立片段",
+    "unmergedHint": "原始各段对话和待办标记已完整恢复，可直接查看：",
+    "missing": "找不到这场续接会话",
+    "speechMin": "有效语音 {n} 分钟",
+    "flowTitle": "续接脉络",
+    "partN": "片段 {n}",
+    "rawPart": "原段",
+    "openRawSegment": "查看原始 L1 片段",
+    "interruptionBanner": "插播独立通话 {from}–{to}（{dur}）",
+    "silenceBanner": "短暂离席静音 {min} 分钟（{from}–{to}）",
+    "cutInterruptionTag": "此处抽离插播通话",
+    "untitledCall": "独立插播通话",
+    "viewInterruption": "查看被抽离通话",
+    "dedupTodosHint": "跨片段已去重"
   },
   "dayPicker": {
     "prev": "前一天",

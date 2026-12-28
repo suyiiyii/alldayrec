@@ -18,6 +18,7 @@ import { t } from "../i18n";
 import { clipAnswer, reportMail, reportTo } from "../lib/app";
 import {
   ApiError,
+  convPath,
   errorTitle,
   get,
   getWithHeaders,
@@ -121,7 +122,7 @@ const yesterday = shiftDay(today(), -1);
 interface Reply {
   q?: string; // the question, as typed or heard
   answer: string;
-  sources: { id: string; start: string; title?: string | null; at?: string; ref?: string }[];
+  sources: { id: string; kind?: string; start: string; title?: string | null; at?: string; ref?: string }[];
   calls: unknown[];
   secs: number;
 }
@@ -163,7 +164,7 @@ async function askAI(text: string) {
 const answer = computed(() => {
   const by = new Map((reply.value?.sources ?? []).map((s) => [s.ref ?? s.id, s]));
   return (reply.value?.answer ?? "")
-    .split(/(c\d{14}(?:-[A-Za-z0-9_]+)?(?: \d\d:\d\d:\d\d)?)/)
+    .split(/([ce]\d{14}(?:-[A-Za-z0-9_]+)?(?: \d\d:\d\d:\d\d)?)/)
     .map((x) => ({ t: x, s: by.get(x) ?? by.get(x.split(" ")[0]) ?? by.get(x.split("-")[0]) }));
 });
 
@@ -469,6 +470,8 @@ const { connected, send } = useSocket((m) => {
   else if (m.type === "summary") {
     const c = items.value.find((x) => x.id === m.conversation);
     if (c) c.summary = { ...m };
+  } else if (m.type === "episode" || m.type === "episode_unmerged") {
+    void restart();
   } else if (m.type === "conversation") {
     const i = items.value.findIndex((c) => c.id === m.id);
     if (i >= 0) items.value[i] = { ...items.value[i], ...m };
@@ -630,7 +633,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
             ><RouterLink
               v-if="p.s"
               :to="{
-                path: '/c/' + p.s.id,
+                path: convPath(p.s.id, p.s.kind),
                 query: p.s.at ? { tab: 'transcript', at: p.s.at } : {},
               }"
               :title="p.s.title ?? ''"

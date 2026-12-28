@@ -34,6 +34,10 @@ is collected or accepted.
 "curator" (optional, false): true enables the S1 post-summary Curator Agent (curator.py) when summary.py's semantic
 sentinel flags detached_spans (4 DB-only read-only tools, atomic wall splits, curated_depth=1 anti-recursion). Off by
 default in multi-tenant setups so other tenants remain untouched; a single-tenant setup may also opt in via CURATOR_ENABLED=1.
+"episodes" (optional, false): true enables L2 Episode same-session aggregation (episodes.py): lazily groups
+same-day, short-gap interrupted/resumed L1 segments after L1 Curator settles, generates a unified summary and
+deduplicated todos/decisions, folds member cards on the timeline, and supports lossless reversible unmerge. Off by
+default in multi-tenant setups so other tenants remain untouched; a single-tenant setup may also opt in via EPISODES_ENABLED=1.
 "todo_gate" (optional, "off"): "off", "shadow", or "on". "shadow" runs L0-final and the 5-dim todo gate on any
 un-gated todo IDs after a conversation's summary finishes or regenerates and writes verdicts to todo_gate (keeping
 prior verdicts and restored_at intact) without changing the UI or todo_auto; "on" folds gated-out todos on the
@@ -86,6 +90,7 @@ class Tenant:
     media_view: bool = False  # tenants.json's "media_view": media, broadcasts and live speech told apart (summary.MEDIA_SYSTEM)
     client_perf: bool = False  # tenants.json's "client_perf": sanitized web/WebView profiling (perf.ingest_client)
     curator: bool = False  # tenants.json's "curator": S1 post-summary Curator Agent (curator.py)
+    episodes: bool = False  # tenants.json's "episodes": L2 Episode same-session aggregation (episodes.py)
     todo_gate: str = "off"  # tenants.json's "todo_gate": off | shadow | on (todo_gate.py)
     # its state in memory: what its pages see and what its pipelines run on
     clients: set = field(default_factory=set)       # its WebSockets
@@ -120,6 +125,8 @@ class Tenant:
     mcp_active: dict = field(default_factory=dict)  # active calls by link id; concurrent readers share the gate
     summaries: tuple = None                         # (send, receive): its conversations waiting for a summary
     todo_gate_sem: anyio.Semaphore | None = None    # summaries._gate_background: caps concurrent background todo_gate calls
+    episode_lock: anyio.Lock | None = None          # episodes.py: serializes L2 Episode evaluation per tenant
+    invalidated_episodes: list = field(default_factory=list)  # db.invalidate_episodes_for_convs: pending WS episode_unmerged broadcasts
     late_queued: set[str] = field(default_factory=set)  # dirty late summaries already queued/in flight
     late_pace: list = field(default_factory=list)  # late.processor: (audio ms, wall s) of its last 10 spans done (late_store.pending)
     late_claim: tuple | None = None                # late.processor: (span id, time.time()) of the span it took last
@@ -165,7 +172,7 @@ def load(path: Path = FILE) -> list[Tenant]:
         raise SystemExit(f"{path}: no tenants file (DATA_DIR; see tenant.py)")
     if path.stat().st_mode & 0o077:
         raise SystemExit(f"{path}: others can read it, and it holds every token: chmod 600")
-    expected = 'expected a JSON array of objects with string fields id, token, data, recordings, optional lang (zh or en), sound, seg_emb, persona_v2, place, place_sensitive, voice_tools, media_view, client_perf, curator (true or false) and todo_gate (off, shadow or on)'
+    expected = 'expected a JSON array of objects with string fields id, token, data, recordings, optional lang (zh or en), sound, seg_emb, persona_v2, place, place_sensitive, voice_tools, media_view, client_perf, curator, episodes (true or false) and todo_gate (off, shadow or on)'
 
     def invalid(reason):
         # Never include configuration values or decoder excerpts: they may contain tokens.
@@ -195,7 +202,7 @@ def load(path: Path = FILE) -> list[Tenant]:
             invalid(f"entry {i}: lang (or UI_LANG) must be one of {', '.join(LANGS)}")
         if not isinstance(x.get("sound", False), bool):
             invalid(f"entry {i}: sound must be true or false")
-        for key in ("seg_emb", "persona_v2", "place", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator"):
+        for key in ("seg_emb", "persona_v2", "place", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator", "episodes"):
             if not isinstance(x.get(key, False), bool):
                 invalid(f"entry {i}: {key} must be true or false")
         if "todo_gate" in x and (not isinstance(x["todo_gate"], str) or x["todo_gate"] not in TODO_GATES):
@@ -205,6 +212,7 @@ def load(path: Path = FILE) -> list[Tenant]:
                  place_sensitive=x.get("place_sensitive", False),
                  voice_tools=x.get("voice_tools", False), media_view=x.get("media_view", False),
                  client_perf=x.get("client_perf", False), curator=x.get("curator", False),
+                 episodes=x.get("episodes", False),
                  todo_gate=x.get("todo_gate", "off")) for x in config]
     each = [[getattr(t, k) for t in ts] for k in ("id", "token", "data", "recordings")]  # two sharing a store would see each other's
     if not ts or any(len(set(x)) < len(x) for x in each) or (len(ts) > 1 and not all(each[1])):

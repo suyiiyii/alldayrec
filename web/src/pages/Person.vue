@@ -8,6 +8,7 @@ import { t } from "../i18n";
 import {
   ApiError,
   call,
+  convPath,
   hhmm,
   hhmmss,
   post,
@@ -75,7 +76,7 @@ const day = (iso: string) => iso.slice(0, 10);
 const stamp = (iso: string, seconds = false) =>
   day(iso) + " " + (seconds ? hhmmss(iso) : hhmm(iso));
 const link = (id: string, at?: string | null) =>
-  "/c/" + encodeURIComponent(id) + (at ? "#" + encodeURIComponent(at) : "");
+  convPath(id) + (at ? "#" + encodeURIComponent(at) : "");
 
 watch(
   [path, () => props.revision, retry],

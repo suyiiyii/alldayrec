@@ -3,7 +3,7 @@ import { computed } from "vue";
 import { intl, lang, t } from "../i18n";
 import Icon from "./Icon.vue";
 import TodoItem from "./TodoItem.vue";
-import { hhmm, type Recap } from "../lib/api";
+import { convPath, hhmm, type Recap } from "../lib/api";
 import { shiftDay, today } from "../lib/calendar";
 import { open as unmarked } from "../lib/todos";
 import { labelText } from "../lib/speakers";
@@ -17,9 +17,7 @@ const hasRecap = computed(
 );
 // a conversation, or one of its topics, opens 原文 at that sentence
 const link = (id: string, at?: string | null) =>
-  at
-    ? { path: "/c/" + encodeURIComponent(id), query: { tab: "transcript", at } }
-    : "/c/" + encodeURIComponent(id);
+  at ? { path: convPath(id), query: { tab: "transcript", at } } : convPath(id);
 // what closed itself that day, and what is due today: only on yesterday's recap, read this morning
 const autoLine = computed(() => {
   const a = props.recap.auto;
