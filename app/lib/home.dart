@@ -844,8 +844,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       webPerf.setEnabled(false, persist: true);
       await _clearWebSession();
     }
-    // the source changed under a running recorder: stop it; with the BLE recorder as the new source the ticker starts it
-    final changed = running && status['source'] != s.source;
+    // the source changed under a running recorder (or pending post-kill mic recovery): stop/clear it
+    final changed = (running && status['source'] != s.source) || (s.source == 'ble' && status['micRecovery'] != null);
     if (changed) await _stop();
     autoStarted = DateTime(2000);
     if (!mounted) return;
@@ -864,7 +864,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   Future<void> _setSource(String source) async {
     settings!.source = source;
     await settings!.save();
-    if (running && status['source'] != source) await _stop();
+    if ((running && status['source'] != source) || (source == 'ble' && status['micRecovery'] != null)) await _stop();
     autoStarted = DateTime(2000);
     if (mounted) setState(() {});
   }
@@ -916,17 +916,63 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     SystemNavigator.pop();
   }
 
-  Future<void> _start() async {
+  Future<String?> _start({bool checkPermission = true}) async {
     final l = AppLocalizations.of(context);
-    if (settings!.source == 'mic' && !await micPermission(context)) return setState(() => note = l.noMicPermission);
+    if (checkPermission && settings!.source == 'mic' && !await micPermission(context)) {
+      if (mounted) setState(() => note = l.noMicPermission);
+      return l.noMicPermission;
+    }
+    if (!mounted) return null;
     note = '';
     try {
       final s = settings!;
       await Recorder.start(server: s.server, token: s.token, device: s.device, archive: s.archive, source: s.source,
           slices: await Slices.fetch(s) ?? await Slices.cached());
+      return null;
     } on PlatformException catch (e) {
-      setState(() => note = l.cannotStartRecording(platformText(context, e)));
+      if (!mounted) return null;
+      final msg = l.cannotStartRecording(platformText(context, e));
+      setState(() => note = msg);
+      return msg;
     }
+  }
+
+  void _showSnack(String message) {
+    if (!mounted || message.isEmpty) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text(message), behavior: SnackBarBehavior.floating));
+  }
+
+  Future<void> _resumeMic() async {
+    final l = AppLocalizations.of(context);
+    if (running) {
+      final ok = await Recorder.resume();
+      final s = await Recorder.status();
+      if (!mounted) return;
+      setState(() => status = s);
+      if (!ok && s['error'] != null && s['micRetrying'] != true) {
+        _showSnack(l.cannotStartRecording(nativeText(context, s['error'])));
+      }
+      return;
+    }
+    if (!await micPermission(context)) {
+      if (!mounted) return;
+      setState(() => note = l.noMicPermission);
+      _showSnack(l.noMicPermission);
+      return;
+    }
+    final resumed = await Recorder.resume();
+    var s = await Recorder.status();
+    if (!mounted) return;
+    String? err;
+    if (!resumed && s['running'] != true && s['micRetrying'] != true) {
+      err = await _start(checkPermission: false);
+      s = await Recorder.status();
+      if (!mounted) return;
+    }
+    setState(() => status = s);
+    if (err != null) _showSnack(err);
   }
 
   Future<void> _stop() async {
@@ -935,7 +981,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     while ((await Recorder.status())['running'] == true) {
       await Future.delayed(const Duration(milliseconds: 500));
     }
-    setState(() => stopping = false);
+    final s = await Recorder.status();
+    if (mounted) setState(() { status = s; stopping = false; });
   }
 
   @override
@@ -949,7 +996,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         actions: [
           if (settings != null)
             StatusChip(status: status, ble: ble, stopping: stopping, onPressed: _statusSheet,
-                warn: status['error'] != null || status['note'] != null || note.isNotEmpty),
+                warn: status['error'] != null || status['note'] != null || status['micRecovery'] != null || note.isNotEmpty),
           if (page < webs.length && _signedIn)  // the WebView can get stuck
             IconButton(icon: const Icon(Icons.refresh), tooltip: l.refresh, visualDensity: VisualDensity.compact,
                 onPressed: () => _retry(page, userInitiated: true)),
@@ -960,6 +1007,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           : Column(children: [
               UpdateBanner(key: updates),
               if (ble) BeanSlowBanner(status: status, onWifi: _askBeanWifi, onReconnect: status['dfuBusy'] != true ? _askBeanReconnect : null),
+              if (!ble) MicRecoveryBanner(status: status, stopping: stopping, onResume: _resumeMic, onStop: _stop),
               Expanded(child: IndexedStack(index: page, children: [  // keeps the WebView alive across pages
               for (final (i, w) in webs.indexed)
                 !_signedIn
@@ -1246,6 +1294,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// This phone's microphone as the source: what waits to be uploaded, and start/stop here.
   List<Widget> _micBody(BuildContext context) {
     final s = status, l = AppLocalizations.of(context), cs = Theme.of(context).colorScheme, n = (s['pending'] as num?) ?? 0;
+    final interrupted = running && micBannerKind(s, ble: false) == MicBannerKind.interrupted;
     return [
       ..._tileRow([
         if (n > 0)
@@ -1253,6 +1302,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
               value: sizeText(((s['pendingBytes'] as num?) ?? 0) ~/ 1024),
               sub: s['uploading'] == true && !running ? l.uploadingLeftover(n) : l.piecesPending(n)),
       ]),
+      if (interrupted) ...[
+        const SizedBox(height: 12),
+        FilledButton.tonalIcon(
+          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(44)),
+          onPressed: stopping ? null : _resumeMic,
+          icon: const Icon(Icons.mic_rounded),
+          label: Text(l.micResumeNow),
+        ),
+      ],
       const SizedBox(height: 12),
       FilledButton.icon(
         style: FilledButton.styleFrom(backgroundColor: running ? recordingRed : null, minimumSize: const Size.fromHeight(48)),

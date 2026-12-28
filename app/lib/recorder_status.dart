@@ -702,3 +702,100 @@ class BeanSlowBanner extends StatelessWidget {
     );
   }
 }
+
+/// Which phone-microphone recovery banner to show in [Home], if any.
+enum MicBannerKind { interrupted, killed, killedPermission }
+
+/// Determines whether the top phone-microphone interruption/post-kill recovery banner should show for [status].
+/// Never shown in BLE recorder mode or during normal uninterrupted recording/idle states.
+MicBannerKind? micBannerKind(Map status, {required bool ble}) {
+  if (ble) return null;
+  final running = status['running'] == true;
+  if (!running) {
+    final rec = status['micRecovery'];
+    if (rec is Map) {
+      return rec['code'] == 'killedPermission' ? MicBannerKind.killedPermission : MicBannerKind.killed;
+    }
+    return null;
+  }
+  final err = status['error'];
+  if (err is Map && const {'interrupted', 'resumeFailed', 'routeFailed'}.contains(err['code'])) {
+    return MicBannerKind.interrupted;
+  }
+  return null;
+}
+
+/// Calm in-app banner shown when iOS phone-microphone recording was interrupted (e.g. phone/VoIP call) or terminated
+/// in the background and could not immediately auto-resume: offers a one-tap Resume CTA and a Stop button to clear the
+/// persisted recording state intentionally.
+class MicRecoveryBanner extends StatelessWidget {
+  final Map status;
+  final bool stopping;
+  final EdgeInsetsGeometry margin;
+  final VoidCallback onResume;
+  final VoidCallback onStop;
+  const MicRecoveryBanner({
+    super.key,
+    required this.status,
+    required this.onResume,
+    required this.onStop,
+    this.stopping = false,
+    this.margin = const EdgeInsets.fromLTRB(12, 8, 12, 4),
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final kind = micBannerKind(status, ble: false);
+    if (kind == null) return const SizedBox.shrink();
+    final t = Theme.of(context), cs = t.colorScheme, l = AppLocalizations.of(context);
+    final retrying = status['micRetrying'] == true;
+    final title = retrying
+        ? l.micResumingTitle
+        : kind == MicBannerKind.interrupted
+            ? l.micInterruptedBannerTitle
+            : l.micKilledBannerTitle;
+    final body = retrying
+        ? l.micResumingBody
+        : switch (kind) {
+            MicBannerKind.interrupted => nativeText(context, status['error']),
+            MicBannerKind.killedPermission => l.micKilledPermissionBody,
+            MicBannerKind.killed => l.micKilledBody,
+          };
+    return Padding(
+      padding: margin,
+      child: Material(
+        color: cs.errorContainer.withValues(alpha: 0.45),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: cs.error.withValues(alpha: 0.35)),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+            Row(children: [
+              Icon(retrying ? Icons.sync_rounded : Icons.mic_off_rounded, size: 18, color: cs.error),
+              const SizedBox(width: 6),
+              Expanded(child: Text(title, style: t.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600))),
+            ]),
+            const SizedBox(height: 4),
+            Text(body, style: t.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+            const SizedBox(height: 6),
+            Wrap(spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+              FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                icon: const Icon(Icons.mic_rounded, size: 16),
+                label: Text(l.micResumeNow),
+                onPressed: stopping ? null : onResume,
+              ),
+              TextButton(
+                style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                onPressed: stopping ? null : onStop,
+                child: Text(l.stop),
+              ),
+            ]),
+          ]),
+        ),
+      ),
+    );
+  }
+}

@@ -1729,4 +1729,28 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get beanBleSlowReconnectNotConnected =>
       'Bean is not connected right now';
+
+  @override
+  String get micResumingTitle => 'Resuming phone microphone recording…';
+
+  @override
+  String get micResumingBody => 'Automatically reactivating the microphone…';
+
+  @override
+  String get micInterruptedBannerTitle => 'Recording paused by interruption';
+
+  @override
+  String get micKilledBannerTitle =>
+      'Previous recording was ended by the system';
+
+  @override
+  String get micKilledBody =>
+      'The app was ended in the background and could not auto-resume. Tap to resume recording.';
+
+  @override
+  String get micKilledPermissionBody =>
+      'Could not auto-resume after relaunch. Check microphone permission and tap to resume.';
+
+  @override
+  String get micResumeNow => 'Resume recording';
 }

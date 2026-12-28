@@ -1000,5 +1000,12 @@
   "beanBleSlowReconnectAsked": "已断开蓝牙，约 15–25 秒后重新连接",
   "beanBleSlowReconnectCooldownTip": "刚尝试过重新连接，请稍等约 1 分钟后再试",
   "beanBleSlowReconnectBusy": "当前正在快传或升级固件，暂不重新连接",
-  "beanBleSlowReconnectNotConnected": "录音豆当前未连接，无需重新连接"
+  "beanBleSlowReconnectNotConnected": "录音豆当前未连接，无需重新连接",
+  "micResumingTitle": "正在恢复手机麦克风录音…",
+  "micResumingBody": "正在自动重新激活麦克风，请稍候。",
+  "micInterruptedBannerTitle": "录音已被打断暂停",
+  "micKilledBannerTitle": "上次录音被系统中断",
+  "micKilledBody": "App 在后台被系统回收，未能自动恢复录音，点击即可一键续录。",
+  "micKilledPermissionBody": "重新打开 App 后未能自动续录，请确认麦克风权限后点击续录。",
+  "micResumeNow": "一键续录"
 }
