@@ -4,7 +4,7 @@ type: reference
 
 # Web pages and app settings
 
-The web pages come in Chinese and English: pick one under **语言 · Language** on the 「我的」 (Me) page. The choice is kept in that browser, and it also switches the language the LLM writes in (summaries, recaps, "ask AI" answers and more) to match; see `lang` in [Configuration](./configuration.md). A browser that hasn't picked one uses the server's language setting. The web pages and the app both follow the system's dark mode.
+The web pages come in Chinese and English: pick one under **语言 · Language** on the 「我的」 (Me) page (in the app, under Me › Data and preferences › Page language). The choice is kept in that browser, and it also switches the language the LLM writes in (summaries, recaps, "ask AI" answers and more) to match; see `lang` in [Configuration](./configuration.md). A browser that hasn't picked one uses the server's language setting. The web pages and the app both follow the system's dark mode.
 
 ## Web pages
 
@@ -19,7 +19,7 @@ The server serves the web pages (`web/` builds into `server/alldayrec/static/dis
 | `/episode/<id>` | Episode (L2) | Unified detail view for interrupted/resumed same-session L1 segments: unified summary, continuation flow with clickable interruption dividers, deduplicated to-dos and decisions, stitched playback, and one-tap lossless unmerge |
 | `/calendar` | 日历 (Calendar) | How many conversations each day has |
 | `/speakers` | 人物 (People) | Find people by name, review conversations and to-dos, or organize voices |
-| `/me` | 我的 (Me) | At the top, the account card: in a browser, this server's address and whether it is connected; in the app, the account or server you are signed in to (tap to manage it). Four groups follow. **设备与采集** (Devices and capture): every device that has recorded, with its battery (a Feishu recorder bean also shows its charging case's), free card space and lag (devices with no audio for over 7 days, none at all, or archived fold under 「其他设备」 (Other devices)), and links to progress, connecting a phone and web recording (the last two only in a browser). **记录与记忆** (Records and memory): 「收藏」 (Starred) and 「账户内的问题记录」 (Reports saved in this account) (tap to unfold; each sentence opens its conversation's transcript, or the live page at its time while the conversation goes on), memory, to-dos, imports and terms. **数据与偏好** (Data and preferences): audio retention and clearing voiceprints (in the app, they open its own page), connecting AI, and the page language. **通用** (General): the version and, in the app, a link to its settings |
+| `/me` | 我的 (Me) | At the top, this server's address and whether it is connected; four groups follow. Opened from the app's Device status and records, it leaves out the account, data and settings the app has on pages of its own. **设备与采集** (Devices and capture): every device that has recorded, with its battery (a Feishu recorder bean also shows its charging case's), free card space and lag (devices with no audio for over 7 days, none at all, or archived fold under 「其他设备」 (Other devices)), and links to progress, connecting a phone and web recording (the last two only in a browser). **记录与记忆** (Records and memory): 「收藏」 (Starred) and 「账户内的问题记录」 (Reports saved in this account) (tap to unfold; each sentence opens its conversation's transcript, or the live page at its time while the conversation goes on), memory, to-dos, imports and terms. **数据与偏好** (Data and preferences): audio retention, clearing voiceprints, connecting AI (in the app, under Records and memory) and the page language. **通用** (General): the version |
 | `/progress` | 处理进度 (Progress) | How far along transcription and summaries are, AI calls and the system log |
 | `/device/<name>` | 设备日志 (Device log) | One device's events and status history |
 | `/connect` | 连接手机 (Connect a phone) | The Android app download, the QR code to sign in by scanning (with the app: fills in the address and token; with the phone camera: opens the web UI signed in), and the settings for connecting AI (MCP) |
@@ -65,7 +65,7 @@ Of the app's four bottom tabs, **时间线** (Timeline), **实时** (Live) and *
 | 查找周边录音豆 (Find nearby recorders) | Which recorder beans are nearby and how strong their signal is |
 | 上传 (Upload) | The phone's upload queue, and how far the server has processed this device's audio |
 | 设备状态与记录 (Device status and records) | The web page `/me`: battery, card, progress, starred, memory, to-dos, imports, connecting AI |
-| 数据与偏好 (Data and preferences) | Audio retention and clearing voiceprints (where the server supports them), and whether the lock screen shows what is being said |
+| 数据与偏好 (Data and preferences) | Audio retention and clearing voiceprints (where the server supports them), whether the lock screen shows what is being said, and the page language |
 | 设置 (Settings) | See below |
 
 ### Switching accounts with pending audio
@@ -86,7 +86,7 @@ If you record offline on account A and switch to B, B can upload only its own re
 | 检查更新 (Check for updates) | A build installed from an app store gets a button to its store page; an Android build installed from an APK asks the server for a newer one |
 | 隐私政策, 版本与开源许可 (Privacy policy, Version and licenses) | The privacy policy opens in the browser |
 
-A switch takes effect at once. When you build your own iOS store version, name its App Store page with `--dart-define=LR_IOS_STORE_URL=https://apps.apple.com/app/id<your app ID>`; without it there is no button.
+A switch takes effect at once (Keep recordings on the phone, changed while recording, from the next recording on); one that cannot be saved goes back and says so. When you build your own iOS store version, name its App Store page with `--dart-define=LR_IOS_STORE_URL=https://apps.apple.com/app/id<your app ID>`; without it there is no button.
 
 ### Capture gain and what is reported
 
