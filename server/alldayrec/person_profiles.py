@@ -31,10 +31,10 @@ def latest_speech(name: str, convs: list[dict], through: str = "") -> list[dict]
         if len(result) >= 5 and c["end"] <= result[4]["at"]:
             break
         spans = summary.not_live(c.get("summary"))
-        for r in db.conn().execute(
-                "SELECT start, text FROM sentences WHERE start >= ? AND start <= ? AND speaker = ? "
-                "AND (? IS NULL OR source = ?) AND NOT coalesce(music, 0) AND text != '' ORDER BY start DESC",
-                (c["start"], min(c["end"], through + "Z") if through else c["end"], name, c.get("device"), c.get("device"))):
+        for r in reversed(db.conversation_records(c)):
+            if (r["speaker"] != name or r["music"] or not r["text"]
+                    or (through and r["start"][:10] > through)):
+                continue
             if not summary.in_media(r, spans):
                 result.append({"conv": c["id"], "at": r["start"], "quote": r["text"][:100]})
                 result.sort(key=lambda x: x["at"], reverse=True)
@@ -114,16 +114,16 @@ def mentions(name: str, limit: int = 30, per_conv: int = 3) -> list[dict]:
     its conversation; at most per_conv from one conversation (a name said over and over in one talk)."""
     terms = [name] + [a for a, n in db.aliases().items() if n == name]
     out, per = [], {}
-    for r in db.conn().execute(f"SELECT start, source FROM sentences WHERE ({' OR '.join('instr(text, ?)' for _ in terms)}) "
+    for r in db.conn().execute(f"SELECT start, source, id FROM sentences WHERE ({' OR '.join('instr(text, ?)' for _ in terms)}) "
                                "AND coalesce(speaker, '') != ? ORDER BY start DESC", (*terms, name)):
         c = db.conn().execute("SELECT c.id, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id WHERE c.start <= ? "
-                              "AND c.end >= ? AND (c.device IS NULL OR c.device IS ?) ORDER BY c.start DESC", (r[0], r[0], r[1])).fetchone()
+                              "AND c.end >= ? AND (c.device IS NULL OR c.device IS ?) ORDER BY c.start DESC, c.rowid DESC LIMIT 1", (r[0], r[0], r[1])).fetchone()
         if not c or per.get(c[0], 0) >= per_conv:
             continue
         per[c[0]] = per.get(c[0], 0) + 1
         t = dt.datetime.fromisoformat(r[0])
         near = db.sentences((t - dt.timedelta(minutes=1)).isoformat(), (t + dt.timedelta(minutes=1)).isoformat(), source=r[1])
-        i = next((k for k, x in enumerate(near) if x["start"] == r[0]), 0)
+        i = next((k for k, x in enumerate(near) if x["start"] == r[0] and x["id"] == r[2]), 0)
         out.append({"conv": c[0], "title": (json.loads(c[1]) if c[1] else {}).get("title"), "at": r[0],
                     "rows": [x for x in near[max(0, i - 2):i + 3] if x.get("text")]})
         if len(out) == limit:

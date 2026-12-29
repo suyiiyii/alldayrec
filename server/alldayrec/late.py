@@ -167,6 +167,7 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
             for r in rs:
                 r.update(source=span["device"], engine=segs[0]["engine"], shown_at=iso(dt.datetime.now()))
             rows += rs
+        db.identify_finals(span["device"], rows)
         return rows, {k: late_merge.unit(np.mean(es, 0)) for k, es in embeddings.items()}, bad
     finally:
         T().dias.remove(dia)

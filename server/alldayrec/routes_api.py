@@ -231,19 +231,22 @@ async def transcript_window(
             db._normalize_at(at)
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
-    return await anyio.to_thread.run_sync(
-        lambda: db.context_window(
-            conv_id=conv_id,
-            at=at,
-            device=device,
-            before_n=before_n,
-            after_n=after_n,
-            around_s=around_s,
-            rowid=rowid,
-            sentence_id=sentence_id,
-        ),
-        limiter=threads.DB,
-    )
+    try:
+        return await anyio.to_thread.run_sync(
+            lambda: db.context_window(
+                conv_id=conv_id,
+                at=at,
+                device=device,
+                before_n=before_n,
+                after_n=after_n,
+                around_s=around_s,
+                rowid=rowid,
+                sentence_id=sentence_id,
+            ),
+            limiter=threads.DB,
+        )
+    except db.AmbiguousSentence as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/api/sounds/day")

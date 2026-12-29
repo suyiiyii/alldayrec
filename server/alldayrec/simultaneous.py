@@ -16,11 +16,8 @@ MIN_DISTINCT = 3
 
 
 def _speech(record: dict) -> list[tuple[int, str]]:
-    rows = db.conn().execute(
-        "SELECT start, text FROM sentences WHERE source=? AND start>=? AND start<=? ORDER BY start",
-        (record["device"], record["start"], record["end"]),
-    )
-    return [(db.ms(at), re.sub(r"[\W_]+", "", (text or '').casefold())) for at, text in rows]
+    return [(db.ms(r["start"]), re.sub(r"[\W_]+", "", (r["text"] or "").casefold()))
+            for r in db.conversation_records(dict(record))]
 
 
 def _same(a: list[tuple[int, str]], b: list[tuple[int, str]]) -> bool:

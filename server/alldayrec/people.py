@@ -103,8 +103,7 @@ def apply_rename(conv_id: str, frm: str, to: str) -> tuple[dict, list[dict], dic
         keys = (f"{conv_id}|{frm}", f"{conv_id}|{to}")
         # its device's rows only (conversation_rows): another device recording the same minutes has labels of its own
         before |= {"to": to, "after": c["participants"], "hints": db.name_hints(conv_id).get(conv_id),
-                   "rows": [r[0] for r in t.execute("SELECT rowid FROM sentences WHERE start >= ? AND start <= ? AND speaker = ? AND (? IS NULL OR source = ?)",
-                                                    (c["start"], c["end"], frm, c.get("device"), c.get("device")))],
+                   "rows": [r["rowid"] for r in db.conversation_records(c) if r["speaker"] == frm],
                    "voices": [tuple(r) for r in t.execute("SELECT * FROM voices WHERE conv = ? AND label IN (?, ?)", (conv_id, frm, to))],
                    "apart": [tuple(r) for r in t.execute("SELECT voice, grp FROM apart WHERE voice IN (?, ?)", keys)]}
         t.execute(f"UPDATE sentences SET speaker = ? WHERE rowid IN ({','.join('?' * len(before['rows']))})", (to, *before["rows"]))

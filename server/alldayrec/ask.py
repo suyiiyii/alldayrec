@@ -169,7 +169,7 @@ def t_conversation(id, with_transcript=True):
                 seen.add(mc["id"])
                 ms = db.summary(mc["id"]) or {}
                 rows = [{**r, "text": _clean_text(r["text"])} if r.get("text") else r
-                        for r in db.sentences(mc["start"], mc["end"], inclusive=True, source=mc.get("device"))]
+                        for r in db.conversation_sentences(mc)]
                 t_part = summary.transcript(rows, T().media_view and ms)
                 if t_part:
                     parts.append(t_part)
@@ -185,7 +185,7 @@ def t_conversation(id, with_transcript=True):
            "title": s.get("title")}
     if with_transcript:
         rows = [{**r, "text": _clean_text(r["text"])} if r.get("text") else r
-                for r in db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device"))]
+                for r in db.conversation_sentences(c)]
         t = summary.transcript(rows, T().media_view and s)
         out["transcript"] = t[:TRANSCRIPT_CHARS] + (f"\n…（截断，共 {len(t)} 字）" if len(t) > TRANSCRIPT_CHARS else "")
     return out
@@ -381,7 +381,7 @@ def sources(answer: str) -> list[dict]:
                         mc = db.conversation(mid)
                         if not mc:
                             continue
-                        at = next((r["start"] for r in db.sentences(mc["start"], mc["end"], inclusive=True, source=mc.get("device"))
+                        at = next((r["start"] for r in db.conversation_sentences(mc)
                                    if r["start"][11:19] == hms), None)
                         if at:
                             break
@@ -391,7 +391,7 @@ def sources(answer: str) -> list[dict]:
             continue
         c = db.conversation(x) or db.conversation(x.split("-")[0])
         if c and (c["id"], hms) not in out:
-            at = next((r["start"] for r in db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device"))
+            at = next((r["start"] for r in db.conversation_sentences(c)
                        if r["start"][11:19] == hms), None) if hms else None
             out[c["id"], hms] = {"id": c["id"], "start": c["start"], "title": (db.summary(c["id"]) or {}).get("title"),
                                  **({"at": at, "ref": m[0]} if at else {})}

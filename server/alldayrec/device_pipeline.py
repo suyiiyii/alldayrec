@@ -6,7 +6,6 @@ import json
 import logging
 import math
 import os
-import re
 import time
 
 import anyio
@@ -202,10 +201,8 @@ async def pipeline(device: str):
     else:
         ws.note(f"{device}：开始处理", "state")
 
-    def record(c: dict) -> dict:
-        cid = "c" + c["start"].replace("-", "").replace(":", "").replace("T", "")[:14]
-        if (other := db.conversation(cid)) and other.get("device") != device:  # two devices starting the same second
-            cid += "-" + re.sub(r"[^\w]", "_", device)
+    def record(c: dict, reserved: set[str]) -> dict:
+        cid = db.new_conversation_id(device, c["start"], reserved)
         return {"id": cid, "start": c["start"], "end": c["end"], "participants": c["participants"],
                 "sentences": len(c["sentences"]), "speech_s": round(c["speech_s"], 1), "device": device}
 
@@ -213,7 +210,7 @@ async def pipeline(device: str):
         """A closed conversation's final rows labelled again with all its sentences in view (diarist.relabel), and how
         many changed; None when its voices do not cover its rows (a restart lost the earlier ones)."""
         vs = [v for v in st.voiced if rec["start"] <= v["start"] <= rec["end"]]
-        rows = db.sentences(rec["start"], rec["end"], inclusive=True, source=device)
+        rows = db.conversation_sentences(rec)
         if not vs or not rows or all(v["e"] is None for v in vs):
             return None
         eff_owner = owner if voiceprints.policy_allows_vault() else {}
@@ -225,9 +222,10 @@ async def pipeline(device: str):
                          tracks=[v["track"] for v in vs],
                          pyannote_reviewed=[bool(v.get("pyannote_reviewed")) for v in vs])
         changed, missing = 0, 0
+        tied = len(rows) != len({r["start"] for r in rows})
         for r in rows:
             mine = [(v["dur"], lab) for v, lab in zip(vs, labels)
-                    if (v["row"] == r["start"] if diarize else r["start"] <= v["start"] <= r["end"])]
+                    if (v["row"] == r["id"] if diarize or tied else r["start"] <= v["start"] <= r["end"])]
             if not mine:
                 missing += 1
                 continue
@@ -241,9 +239,10 @@ async def pipeline(device: str):
         """One transaction: the piece's rows (and its segments' voiceprints, embs: seg_embs, whose failure leaves the
         rest) replace [lo, hi), closed conversations (with the live analysis that overlaps one), the finalized time,
         the open conversation. Coverage belongs only to this device."""
-        recs = [record(c) for c in closed]
         lv = st.live
         with db.tx() as t:
+            reserved: set[str] = set()
+            recs = [record(c, reserved) for c in closed]
             if rows is not None:
                 ids = db.replace_sentences(t, lo, iso(hi), rows, device)
                 if embs and not db.put_seg_embs(t, device, rows, ids, embs):
@@ -506,12 +505,13 @@ async def pipeline(device: str):
         for g in segs:  # summary log for st.refine["speakers"]; rows keep per-segment confidence
             by_label[g["speaker"]] = max(by_label.get(g["speaker"], 0.0), g["confidence"])
         lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, base, len(x) / SR, None, 0.0, at, 0.0)
+        db.identify_finals(device, rows)
         reviewed = bool(j["trace"].pyannote_reviewed)
         st.voiced += [{"start": iso(at(g["start_ms"] / 1000)), "dur": (g["end_ms"] - g["start_ms"]) / 1000,
                           "e": dia.E[m[0] - 1] if m else None,  # music: no turn mates, so relabel keeps it S?
                           "key": group_key(g, iso(base)), "track": track_key(g, iso(base)),
                           "pyannote_reviewed": bool(g.get("pyannote_reviewed") or reviewed),
-                          "row": rows[g["row"]]["start"] if diarize and g["row"] is not None else None}
+                          "row": rows[g["row"]]["id"] if g["row"] is not None else None}
                          for g, m in zip(segs, marks)]
         with open(T().data / f"{lo.date()}.passes.jsonl", "a") as f:  # every piece's raw engine output, for tracing lost rows
             ranges = [[iso(dt.datetime.fromtimestamp(x / 1000)) for x in r] for r in heard]

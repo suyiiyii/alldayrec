@@ -189,14 +189,14 @@ def remap_rows(t, c: dict, mapping: dict):
     if not changes:
         return
     cases = " ".join("WHEN ? THEN ?" for _ in changes)
-    t.execute(f"UPDATE sentences SET speaker = CASE speaker {cases} ELSE speaker END WHERE source = ? AND start >= ? AND start <= ?",
-              (*[x for pair in changes for x in pair], c.get("device"), c["start"], c["end"]))
+    rowids = [r["rowid"] for r in db.conversation_records(c)]
+    args = [x for pair in changes for x in pair]
+    t.executemany(f"UPDATE sentences SET speaker = CASE speaker {cases} ELSE speaker END WHERE rowid=?",
+                  ((*args, rid) for rid in rowids))
 
 
 def record(group: dict, device: str) -> dict:
-    cid = "c" + group["start"].replace("-", "").replace(":", "").replace("T", "")[:14]
-    if db.conversation(cid) or db.conn().execute("SELECT 1 FROM conversation_aliases WHERE old = ?", (cid,)).fetchone():
-        cid += "-" + re.sub(r"[^\w]", "_", device) + "-" + hashlib.sha1(group["start"].encode()).hexdigest()[:8]
+    cid = db.new_conversation_id(device, group["start"])
     return {**group, "id": cid, "device": device, "sentences": len(group["sentences"])}
 
 
@@ -344,7 +344,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                 for c in cs:
                     for label, e in existing_vectors.get(c["id"], {}).items():
                         if label in c["participants"] and not t.execute("SELECT 1 FROM voices WHERE conv = ? AND label = ? AND e IS NOT NULL", (c["id"], label)).fetchone():
-                            prior = [r for r in db.sentences(c["start"], c["end"], True, device) if r["id"] not in new_ids]
+                            prior = [r for r in db.conversation_sentences(c) if r["id"] not in new_ids]
                             put_voice(t, voice_record(c["id"], label, e, prior, device))
                 target = {k: v for k, v in existing_vectors.get(early["id"], {}).items() if k in early["participants"]}
                 used = set(early["participants"]) | set(target)
@@ -365,7 +365,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                         put_voice(t, voice_record(early["id"], lab, unit(np.mean(es, 0)), rs, device))
                 early["start"] = min([early["start"]] + [c["start"] for c in later] + [r["start"] for r in rs])
                 early["end"] = max([early["end"]] + [c["end"] for c in later] + [r["end"] for r in rs])
-                all_rows = db.sentences(early["start"], early["end"], True, device)
+                all_rows = db.conversation_sentences(early)
                 early.update(sentences=len(all_rows), speech_s=round(sum(db.seconds(r)
                              for r in all_rows if r.get("speaker") not in IGNORE), 1),
                              participants=sorted({r["speaker"] for r in all_rows if r.get("speaker") and r["speaker"] not in IGNORE}))

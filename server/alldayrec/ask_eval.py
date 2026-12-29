@@ -121,7 +121,7 @@ def _pick_q12(done: list[dict], S) -> dict | None:
     sentence citation matching the exact target sentence's full timestamp second (YYYY-MM-DDTHH:MM:SS)."""
     by_len = sorted(done, key=lambda c: (-(c.get("sentences") or 0), -(c.get("speech_s") or 0), c["id"]))
     for c in by_len[:40]:
-        rows = db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device"))
+        rows = db.conversation_sentences(c)
         lines = [(r, f"[{r['start'][11:19]}] {r.get('speaker') or 'S?'}: {r['text']}") for r in rows if r.get("text")]
         if not lines:
             continue
@@ -183,7 +183,7 @@ def _pick_q13(convs: list[dict], done: list[dict], S, cutoff_day: str) -> dict |
     pool = [c for c in done if c["start"] < cutoff_day] or done
     checked_terms: set[str] = set()
     for c in pool[:80]:
-        rows = db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device"))
+        rows = db.conversation_sentences(c)
         for r in rows:
             if not r.get("text") or len(r["text"]) < 6:
                 continue
@@ -210,7 +210,7 @@ def _pick_q14(done: list[dict], cutoff_day: str) -> dict | None:
     pool = [c for c in done if c["start"] < cutoff_day] or done
     checked_pairs: set[tuple[str, str]] = set()
     for c in pool[:100]:
-        rows = db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device"))
+        rows = db.conversation_sentences(c)
         for r in rows:
             txt = r.get("text") or ""
             if len(txt) < 6:
@@ -255,7 +255,7 @@ def _pick_q15(done: list[dict], cutoff_day: str) -> dict | None:
         return freq_cache[k]
 
     for c in pool[:100]:
-        rows = db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device"))
+        rows = db.conversation_sentences(c)
         for r in rows:
             txt = r.get("text") or ""
             terms = _content_terms(txt)

@@ -17,11 +17,14 @@ def sentence(sid: str, conv_id: str | None) -> tuple[dict, dict]:
     c = find_conversation(conv_id or "")
     if not c:
         raise HTTPException(404, "no such conversation")
-    r = db.conn().execute("SELECT rowid, * FROM sentences WHERE id = ? AND start >= ? AND start <= ? AND (? IS NULL OR source = ?)",
-                          (sid, c["start"], c["end"], c.get("device"), c.get("device"))).fetchone()
-    if not r:
+    refs = db.sentence_refs(sid, c.get("device"), any_device=c.get("device") is None)
+    members = {r["rowid"] for r in db.conversation_records(c)}
+    matches = [r for r in refs if r["rowid"] in members]
+    if not matches:
         raise HTTPException(404, "no such sentence")
-    return c, dict(r)
+    if len(matches) != 1:
+        raise HTTPException(409, "ambiguous sentence id")
+    return c, dict(matches[0])
 
 
 @router.get("/api/stars")
@@ -31,7 +34,7 @@ async def stars():
     of the list."""
     return [dict(r) for r in db.conn().execute(
         # MATERIALIZED: conv_at once a star (inlined, each use of s.conv would run it again); conv: an old star's
-        f"WITH s AS MATERIALIZED (SELECT id, at, device, COALESCE(conv, {db.conv_at('stars')}) AS conv FROM stars)"
+        f"WITH s AS MATERIALIZED (SELECT id, at, device, COALESCE({db.conv_at('stars')}, conv) AS conv FROM stars)"
         " SELECT s.id, s.conv, s.at, s.device, x.start, x.end, x.speaker, x.text, c.start AS conv_start, json_extract(m.body, '$.title') AS title"
         " FROM s JOIN sentences x ON x.id = s.id AND x.source IS s.device"
         " LEFT JOIN conversations c ON c.id = s.conv LEFT JOIN summaries m ON m.conversation = s.conv ORDER BY s.at DESC")]
@@ -40,16 +43,29 @@ async def stars():
 @router.put("/api/sentences/{sid}/star")
 async def star(sid: str, body: dict):
     """A final row of `device`, its conversation closed or still going on."""
-    r = db.conn().execute("SELECT source, start FROM sentences WHERE id = ? AND source IS ?", (sid, body.get("device"))).fetchone()
-    if not r:
+    refs = db.sentence_refs(sid, body.get("device"))
+    if not refs:
         raise HTTPException(404, "no such sentence")
-    db.conn().execute("INSERT OR IGNORE INTO stars (id, at, device, start) VALUES (?, ?, ?, ?)",
-                      (sid, dt.datetime.now().isoformat(timespec="seconds"), r["source"], r["start"]))
+    if len(refs) != 1:
+        raise HTTPException(409, "ambiguous sentence id")
+    r = refs[0]
+    with db.tx() as t:
+        existing = t.execute("SELECT device, start FROM stars WHERE id = ?", (r["id"],)).fetchone()
+        if existing and (existing["device"], existing["start"]) != (r["source"], r["start"]):
+            raise HTTPException(409, "ambiguous sentence id")
+        t.execute("INSERT OR IGNORE INTO stars (id, at, device, start) VALUES (?, ?, ?, ?)",
+                  (r["id"], dt.datetime.now().isoformat(timespec="seconds"), r["source"], r["start"]))
     return {"starred": True}
 
 
 @router.delete("/api/sentences/{sid}/star")
 async def unstar(sid: str):
+    if not db.conn().execute("SELECT 1 FROM stars WHERE id = ?", (sid,)).fetchone():
+        refs = db.sentence_refs(sid, any_device=True)
+        if len(refs) > 1:
+            raise HTTPException(409, "ambiguous sentence id")
+        if refs:
+            sid = refs[0]["id"]
     db.conn().execute("DELETE FROM stars WHERE id = ?", (sid,))
     return {"starred": False}
 

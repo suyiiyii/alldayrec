@@ -61,7 +61,7 @@ def find_conversation(conv_id: str) -> dict | None:
 
 def conversation_rows(c: dict) -> list[dict]:
     """Its device's rows in its time; a conversation from before per-device pipelines (no device) takes every row."""
-    return db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device"))
+    return db.conversation_sentences(c)
 
 
 def queue_summary(c: dict, keep: bool = False):
