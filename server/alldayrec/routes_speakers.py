@@ -17,6 +17,7 @@ from alldayrec import person_candidates, voiceprints
 from alldayrec.core import all_conversations, conversation_rows, find_conversation
 from alldayrec.people import canonical_voice_key, evidence_enabled, name_check, speaker_groups, voice_key
 from alldayrec.person_profiles import latest_speech
+from alldayrec import tenant
 from alldayrec.tenant import T
 from alldayrec.voice_learning import enroll_soon, voice_of
 
@@ -475,7 +476,7 @@ async def person(name: str):
         raise HTTPException(404, str(exc)) from exc
 
 
-@router.post("/api/person/{name}/profile")
+@router.post("/api/person/{name}/profile", dependencies=[Depends(tenant.processing_request)])
 async def person_profile(name: str):
     """Made (or made again) now: one chat call, some seconds."""
     try:

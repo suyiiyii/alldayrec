@@ -10,7 +10,7 @@ import tempfile
 import time
 
 import anyio.to_thread
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
@@ -26,6 +26,7 @@ from alldayrec import quality
 from alldayrec import threads
 from alldayrec import ws
 from alldayrec.core import iso
+from alldayrec import tenant
 from alldayrec.tenant import T
 from alldayrec.conversations import GAP_S
 from alldayrec.transcript import overlaps
@@ -34,7 +35,7 @@ log = logging.getLogger("live")
 router = APIRouter()
 
 
-@router.post("/api/late-backfill")
+@router.post("/api/late-backfill", dependencies=[Depends(tenant.processing_request)])
 async def late_backfill(days: int = 30, dry_run: bool = True, include_failed: bool = False):
     """Inspect historical missed speech, or enqueue it. Authenticated by the same tenant token as uploads.
     include_failed: failed late spans of those days are queued again too (late_store.requeue)."""
@@ -44,7 +45,7 @@ async def late_backfill(days: int = 30, dry_run: bool = True, include_failed: bo
     return await scan(days, dry_run, include_failed)
 
 
-@router.post("/api/late-requeue")
+@router.post("/api/late-requeue", dependencies=[Depends(tenant.processing_request)])
 async def late_requeue(device: str | None = None):
     """Failed late spans (of one device when given; the progress page's Retry) waiting again with three new tries."""
     return {"requeued": await anyio.to_thread.run_sync(late_store.requeue, device, limiter=threads.DB)}
@@ -92,7 +93,7 @@ def talk(device: str) -> dict | None:
 BAD_AUDIO = "could not decode"  # /api/chunks' detail for a piece that is not audio: see chunk()
 
 
-@router.post("/api/chunks")
+@router.post("/api/chunks", dependencies=[Depends(tenant.processing_request)])
 async def chunk(request: Request, device: str, start: int, n: int | None = None, hold: int | None = None,
                 capture_gain_db: float | None = None, glance: bool = False):
     """One self-contained audio file (the apps' Opus or AAC pieces), `start` its device time in unix ms, `n` the 16 kHz
@@ -114,6 +115,8 @@ async def chunk(request: Request, device: str, start: int, n: int | None = None,
             async for block in request.stream():
                 await body.write(block)
             await body.flush()
+            # A long upload can outlive admission. A refusal must leave the source queued on the client.
+            await tenant.require_processing()
             size = await anyio.to_thread.run_sync(lambda: os.fstat(body.wrapped.fileno()).st_size)
             seconds = await anyio.to_thread.run_sync(audio.save_file, device, start, body.wrapped, kind, n, saved, limiter=threads.MEDIA)
     except subprocess.TimeoutExpired:
@@ -210,7 +213,7 @@ class ImportBatch(BaseModel):
     new_device_name: str | None = Field(default=None, min_length=1, max_length=80)
 
 
-@router.post("/api/import-batches")
+@router.post("/api/import-batches", dependencies=[Depends(tenant.processing_request)])
 def import_batch(body: ImportBatch):
     """Reserve an independent `import-*` upload key with an optional existing or new historical source. Use the same
     request_id for a retry and the returned batch as device for all chunks and the end marker."""

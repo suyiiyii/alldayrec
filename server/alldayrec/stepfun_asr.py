@@ -13,7 +13,7 @@ import numpy as np
 
 from alldayrec import gain
 from alldayrec import net
-from alldayrec import threads
+from alldayrec import tenant, threads
 
 URL = os.environ.get("STEPFUN_SSE_URL") or "https://api.stepfun.com/v1/audio/asr/sse"  # pay-as-you-go; /step_plan/v1/... is the Plan's
 ACCOUNT = "https://api.stepfun.com/v1/accounts"  # the pay-as-you-go account the key draws on
@@ -50,6 +50,7 @@ async def sse(x: np.ndarray, on_sentence=None, words=()) -> list[dict]:
                "Content-Type": "application/json", "Accept": "text/event-stream"}
     with net.errors():
         async with net.client(60) as c:
+            await tenant.wait_processing()
             asr._submitted("stepfun-sse")
             async with c.stream("POST", URL, content=body, headers=headers) as r:
                 if r.status_code >= 400:

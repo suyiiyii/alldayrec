@@ -22,6 +22,7 @@ from alldayrec import live
 from alldayrec import perf
 from alldayrec import qwen_stream
 from alldayrec import summary
+from alldayrec import tenant
 from alldayrec import threads
 from alldayrec import ws
 from alldayrec.conversations import counts_as_speech, IGNORE, Grouper
@@ -125,7 +126,9 @@ async def pipeline(device: str):
     async def feed():
         """The device's audio stream into the final layer's segmenter, the next stretch only while not full()."""
         nonlocal waiting
+        await tenant.wait_processing()
         async for t, x in audio.stream(device, st.done_to, spent=fcost):
+            await tenant.wait_processing()
             while full():
                 waiting = True
                 await anyio.sleep(0.1)
@@ -141,7 +144,9 @@ async def pipeline(device: str):
         """The draft layer's own stream: the device's newest DRAFT_BACK_S of audio, whatever the final layer is busy
         with. A backlog (a phone back after hours offline sends them at once) is skipped here and finalized in order
         by the final layer; fed through feed(), drafts waited until it was all final (10-06: hours)."""
+        await tenant.wait_processing()
         async for t, x in audio.stream(device, None, edge_s=DRAFT_BACK_S, spent=dcost):
+            await tenant.wait_processing()
             st.edge_end = t + dt.timedelta(seconds=len(x) / SR)
             with perf.timed(dcost, "vad_ms"):
                 try:
@@ -855,6 +860,7 @@ async def pipeline(device: str):
                 continue
             if not drafting():
                 continue
+            await tenant.wait_processing()
             catch_up("实时流，")
             base = max(dseg.audio_base, dseg.sample_at(st.draft_to))
             if dseg.samples <= base:

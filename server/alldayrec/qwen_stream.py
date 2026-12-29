@@ -10,7 +10,7 @@ import uuid
 import websockets
 
 from alldayrec import asr
-from alldayrec import qwen_asr
+from alldayrec import qwen_asr, tenant
 
 MODEL = "qwen-audio-3.1-asr-flash-streaming"
 URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
@@ -44,6 +44,11 @@ class Session:
             "task_group": "audio", "task": "asr", "function": "recognition", "model": MODEL,
             "parameters": {"format": "pcm", "sample_rate": 16000, "language_hints": ["zh", "en"],
                            **({"vocabulary": dict.fromkeys(words, qwen_asr.WEIGHT)} if words else {})}, "input": {}}})
+        try:
+            await tenant.require_processing()
+        except BaseException:
+            await self.ws.close()
+            raise
         self.attempts.append("qwen-stream")
         await self.ws.send(request)
         m = json.loads(await self.ws.recv())
@@ -58,6 +63,7 @@ class Session:
     async def send(self, pcm: bytes):
         for k in range(0, len(pcm), FRAME):
             packet = pcm[k:k + FRAME]
+            await tenant.require_processing()
             await self.ws.send(packet)
             self.sent_seconds += len(packet) / PCM_BYTES_PER_S
 

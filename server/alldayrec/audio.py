@@ -680,14 +680,18 @@ def save_file(device, start_ms, source, content_type, n=None, report=None):
         return r[0]
     ext = _ext(content_type)
     prev = before(device, start_ms, COPY_BYTES) if ext == "ogg" and size <= COPY_BYTES else None
+    from alldayrec.tenant import require_processing_now
     with decoded_file(source, ext == "aac", n, prev) as decoded:
         if decoded is None:
+            require_processing_now()
             store.local().write(rejected(device, start_ms, ext), source)
             return None
         pcm, count = decoded
         env = []
         h = file_health(pcm, count, env)
         env = b"".join(env)
+    # The admission decision can change while a large import is being decoded.
+    require_processing_now()
     return _index(device, start_ms, ext, source, size, count, n, h, env, report)
 
 

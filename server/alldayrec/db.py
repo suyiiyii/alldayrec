@@ -45,6 +45,11 @@ def init():
     with tx() as c:
         db_schema.upgrade(c, resolve_todo=resolve_todo, todo_by_text=todo_by_text,
                           backfill_contacts=_migrate_contacts_and_vault)
+        initial = tenant.T().initial_audio_retention_days
+        if initial is not None:
+            # A stored JSON null is an explicit choice and must survive remounts.
+            c.execute("INSERT OR IGNORE INTO kv(key,value) VALUES ('audio_retention_days',?)",
+                      (json.dumps(normalize_audio_retention(initial)),))
 
     # Derived state can be rebuilt on every start. Don't hold the migration's write
     # lock during clustering, or during the FTS downgrade path (requires autocommit).
