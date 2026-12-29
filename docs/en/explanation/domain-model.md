@@ -80,7 +80,7 @@ The `kv` keys for a device `<d>`:
 | Profile | A named person's profile, each line with its sources | `name` | `profiles` | The person page (`profiles.py`) | Updated after a summary of a conversation the person took part in | — |
 | Todo gate | L0 rule and 5-dim LLM admission verdicts for candidate to-dos | The todo's `id` | `todo_gate` | `todo_gate.py` (tenant `todo_gate` `shadow` / `on`) | User restore sets `restored_at`; already-gated IDs are not re-judged | Raw to-dos stay intact |
 | S1 curation trace | Audit trace of semantic sentinel & Curator Agent call extraction | Autoincrement `id` | `curations` | `curator.py` (tenant `curator` on) | Lossless undo sets `unsplit_at` | Kept |
-| L2 Episode | Logical session folding same-day interrupted/resumed L1 segments | `id` | `episodes`, `episode_members` | `episodes.py` (tenant `episodes` on; always ≥ 2 members) | Additional continuations merged or unified summary refreshed | Lossless `unmerge` marks `unmerged`, restores L1 cards, writes lock markers |
+| L2 Episode | Logical session folding interrupted/resumed L1 segments | `id` | `episodes`, `episode_members` | `episodes.py` (tenant `episodes` on; always ≥ 2 members) | Additional continuations merged or unified summary refreshed | Lossless `unmerge` marks `unmerged`, restores L1 cards, writes lock markers |
 | Daily recap | The recap of the day before | Date | `recap:<date>` in `kv` | `summaries.py` | Marked stale when late audio changes a conversation of that day | — |
 
 ### People
@@ -335,7 +335,7 @@ Before a conversation of at least 10 minutes (`SPLIT_MIN_S`) is summarized, `spl
 After an L1 summary completes, two opt-in higher layers run strictly in series:
 
 - **S1 Curator (`curator.py`)**: when the summary sentinel flags embedded calls (`detached_spans`) and `curated_depth == 0`, the Curator Agent verifies them with 4 local read-only DB tools, applies atomic wall splits (`split.apply(..., force=True)`) with `curated_depth = 1` anti-recursion and an audit row in `curations`, and supports lossless rollback via `split.unsplit()`.
-- **L2 `Episode` (`episodes.py`)**: runs only once the target L1, any S1 sibling parts, and recent same-day lookback candidates (within 60 min) have left `pending` / `curator.due`; lazily folds ≥ 2 same-session L1 segments into a unified summary with deduplicated to-dos/decisions while keeping all original L1 summaries and user marks intact, with idempotent 100% lossless rollback via `unmerge_episode`.
+- **L2 `Episode` (`episodes.py`)**: runs only once the target L1, any S1 sibling parts, and recent lookback candidates (within 60 min) have left `pending` / `curator.due`; lazily folds ≥ 2 same-session L1 segments into a unified summary with deduplicated to-dos/decisions while keeping all original L1 summaries and user marks intact, with idempotent 100% lossless rollback via `unmerge_episode`.
 
 New recordings are archived by device and hour. Audio is kept forever by default. In Me, choose 90, 30 or 0 days for automatic removal. Text, summaries and to-dos remain available.
 
@@ -442,3 +442,18 @@ Suppose a release shifts from Friday to Monday. Save the new decision with `supe
 - Query `GET /api/memory` by one of `id`, `conversation`, `person`, `project` or `kind`. A source query can return records from old summaries or profiles at revision 0 before they have their own rows. Person queries include members of the same group until the merge is undone.
 - Use `POST /api/memory` to create a fact, decision or project, or to edit a record by `id` and `revision`. Include the returned `origin` for revision 0. Re-read after a 409 conflict. Sources append and link lists replace the previous lists. Todos keep their existing completion state. Read access permits queries. Edits require full access.
 - `memory_items` holds current values, `memory_sources` cites conversations and identifiable utterances, `memory_links` stores relationships and `memory_revisions` retains history. Regeneration preserves manual edits. Lookup by id also retrieves retired claims and their history.
+
+### Optional long-term memory
+
+Enable `memory_capture` for an individual account and open **Me → Long-term memory**. Browse facts, preferences, events, projects, todos and decisions. Follow a citation to the original conversation. The same name may refer to several projects. Automatic links require matching evidence for both the subject and the work involved. The related view includes records from the whole conversation, including other matters discussed there.
+
+- Events and preferences are categories of facts. The `fact` filter on `GET /api/memory` includes all three. Select `plain_fact`, `event` or `preference` for just one category. An event may have an explicit date in `effective_at`. When no date can be verified, consult the cited words.
+- Extraction uses final utterances at summary time, including when closing a live analysis. Even standalone exchanges under ten seconds can qualify. New facts, preferences, events and projects require identifiable evidence. Reports and inferences have separate labels. An inference needs a reason and at least two distinct utterances.
+- Decisions can include quoted reasons and alternatives. Todos keep their owner and recipient separate. If someone promises to send you the drawings, they own the task. One conversation supports an interpretation of that occasion. A recurring pattern needs independent occasions. A new date can replace an earlier plan when the subject, action and explicit change are supported by the source. Both records remain available.
+- Built-in Ask can search records with conversation evidence by keyword, including revisions and explicit decision replacements. Check the cited transcript for mistakes or omissions, especially when a change of plans has no recorded replacement link.
+
+### Interrupted conversations and shared recordings
+
+With Episodes enabled, non-overlapping turns on another device or across midnight may continue an earlier discussion. This requires an explicit resumption, material in common and two verified excerpts within the lookback window. Ambiguous candidates stay separate. For mixed-device sessions the player selects the device of the current segment or links back to its conversation if the source cannot be established. A replayed source retains its own identifiers.
+
+Day lists and recaps can group recordings that overlap strongly and contain multiple matching phrases. The original conversations stay searchable. The calendar counts stored segments, which may differ from the number of distinct exchanges.

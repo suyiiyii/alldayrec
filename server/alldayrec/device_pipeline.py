@@ -162,7 +162,8 @@ async def pipeline(device: str):
     from alldayrec.diarist import Diarist, relabel
     initial_stamp = voiceprints.matching_stamp()
     owner, bank = voiceprints.matching_banks()
-    embed, dia, grouper = state["embed"], Diarist(owner, people=bank), Grouper(open_=db.kv(f"open_conversation:{device}"))
+    embed, dia = state["embed"], Diarist(owner, people=bank)
+    grouper = Grouper(open_=db.kv(f"open_conversation:{device}"), capture=T().memory_capture)
     ddia = Diarist(owner, people=bank)  # the drafts' own clustering: it never touches the final labels
     T().dias.extend([dia, ddia])  # a rename on the conversation page teaches every diarist of the tenant a name
     stamps = {dia: initial_stamp, ddia: initial_stamp}

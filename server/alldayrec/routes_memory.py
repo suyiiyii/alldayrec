@@ -10,6 +10,7 @@ from alldayrec import memory, threads
 
 router = APIRouter()
 Kind = Literal["todo", "decision", "fact", "project"]
+FilterKind = Literal["todo", "decision", "fact", "project", "event", "preference", "plain_fact"]
 
 
 class Evidence(BaseModel):
@@ -46,9 +47,9 @@ def _authorize(request: Request, *, write=False):
 
 @router.get("/api/memory")
 async def memory_list(request: Request, id: str | None = None, conversation: str | None = None, person: str | None = None,
-                      project: str | None = None, kind: Kind | None = None, origin: str | None = None,
+                      project: str | None = None, kind: FilterKind | None = None, origin: str | None = None,
                       limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0)):
-    """Read by id (add origin for a legacy record with revision 0), conversation or episode, person, project, or kind."""
+    """Read by id (add origin for a legacy record with revision 0), conversation or episode, person, project, or kind. The fact filter includes events and preferences. Use plain_fact for other facts."""
     _authorize(request)
     try:
         items = await anyio.to_thread.run_sync(memory.lookup, id, conversation, person, project, kind, limit, offset, origin, limiter=threads.DB)

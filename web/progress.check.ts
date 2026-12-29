@@ -93,14 +93,16 @@ class Socket {
   close() {}
 }
 Object.assign(globalThis, {
-  window: { setInterval: () => 0 },
-  document: { hidden: false, addEventListener() {}, removeEventListener() {} },
-  location: { protocol: "https:", host: "example.test" },
+  window: { setInterval: () => 0, addEventListener() {}, removeEventListener() {} },
+  document: { cookie: "", hidden: false, addEventListener() {}, removeEventListener() {} },
+  location: { protocol: "https:", host: "example.test", origin: "https://example.test" },
   cancelAnimationFrame() {},
   WebSocket: Socket,
 });
-globalThis.fetch = async (input) =>
-  Response.json(
+let memoryRequests = 0;
+globalThis.fetch = async (input) => {
+  if (String(input).startsWith("/api/memory")) memoryRequests++;
+  return Response.json(
     String(input).startsWith("/api/status")
       ? status
       : String(input).startsWith("/api/calls")
@@ -112,6 +114,7 @@ globalThis.fetch = async (input) =>
             }
           : [],
   );
+};
 const server = await createServer({
   configFile: false,
   server: { middlewareMode: true },
@@ -366,6 +369,7 @@ try {
   });
   await nextTick();
   assert.deepEqual(meOrder(), ["LR-N4-0001", "LR-P3-0002", "LR-X1-0003", "LR-X1-0004"]);
+  assert.equal(memoryRequests, 0, "no memory queries when disabled");
   meApp.unmount();
 } finally {
   await server.close();

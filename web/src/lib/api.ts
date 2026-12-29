@@ -37,7 +37,7 @@ export const MIN_SPEECH_S = 60; // server summary.MIN_SPEECH_S: a conversation i
 // a fragment: too little speech for a summary (its title is its first sentence); the time line folds a day's away
 // an L2 Episode (kind === "episode") is never folded as a fragment
 export const isFragment = (c: Conversation) =>
-  c.kind !== "episode" && (c.speech_s ?? Infinity) < MIN_SPEECH_S && (c.summary?.media_share ?? 0) < MOSTLY_MEDIA;
+  c.kind !== "episode" && !c.summary?.important_short && (c.speech_s ?? Infinity) < MIN_SPEECH_S && (c.summary?.media_share ?? 0) < MOSTLY_MEDIA;
 // Route path for a conversation or L2 Episode card / todo / recap link
 export const convPath = (id: string, kind?: string) =>
   (kind === "episode" || id.startsWith("e") ? "/episode/" : "/c/") + encodeURIComponent(id);
@@ -106,7 +106,15 @@ export interface Place {
     | { kind: "sound"; event: SoundEvent; minutes: number } // minutes as the sound layer measured them
   )[];
 }
+interface ContinuationSource {
+  conv_id: string;
+  sentence_id: string;
+  at: string;
+  quote: string;
+}
 export interface Summary {
+  important_short?: boolean;
+  continuations?: { previous: ContinuationSource; resumed: ContinuationSource }[];
   conversation: string;
   status: "pending" | "done" | "failed";
   error?: string | null;
@@ -208,6 +216,7 @@ export interface CutMarker {
 }
 
 export interface EpisodeMember {
+  device?: string | null;
   id: string;
   start: string;
   end: string;
@@ -219,6 +228,7 @@ export interface EpisodeMember {
 }
 
 export interface EpisodeSegment {
+  device?: string | null;
   conv_id: string;
   start: string;
   end: string;
@@ -466,6 +476,7 @@ export interface Upgrade {
 }
 
 export interface Status {
+  memory_capture?: boolean; // opt-in recording memories
   balance?: Balance | null; // StepFun's prepaid account
   sound_events?: true; // the tenant's sound is on: sound tags, bars and the sound filter (lib/sounds.ts)
   client_perf?: true; // opt-in client profiling enabled for this tenant (lib/webPerf.ts)
@@ -694,7 +705,20 @@ let authHooks: AuthSessionHooks | null = null;
 let inFlightRefresh: Promise<boolean> | null = null;
 let authRevision = 0;
 
+// In-memory views of private data must also disappear before a WebView is reused.
+const sessionListeners = new Set<() => void>();
+export function onSessionEnd(listener: () => void) {
+  sessionListeners.add(listener);
+  return () => sessionListeners.delete(listener);
+}
+function endSessionViews() {
+  for (const clear of sessionListeners) clear();
+}
+
 export function configureAuthHooks(hooks: AuthSessionHooks | null): void {
+  authHooks?.signal?.removeEventListener("abort", endSessionViews);
+  if (hooks !== authHooks) endSessionViews();
+  hooks?.signal?.addEventListener("abort", endSessionViews, { once: true });
   authHooks = hooks;
   inFlightRefresh = null;
   authRevision = 0;
@@ -740,6 +764,7 @@ function withAuthHeader(init?: RequestInit): RequestInit | undefined {
 }
 
 export async function logoutSession(refreshToken?: string): Promise<void> {
+  endSessionViews();
   try {
     await fetch(
       "/api/auth/logout",
@@ -803,7 +828,10 @@ async function request<T>(path: string, init?: RequestInit, retried = false): Pr
   }
   if (r.status === 401) {
     // A managed host clears snapshots only on confirmed revocation/sign-out.
-    if (!hooks?.signal) clearAllSnapshots();
+    if (!hooks?.signal) {
+      endSessionViews();
+      clearAllSnapshots();
+    }
     authHooks?.onUnauthorized?.();
   }
   const raw = typeof j.detail === "string" ? j.detail : "";

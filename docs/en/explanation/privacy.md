@@ -104,3 +104,7 @@ Retained audio can be replayed. Changes to `/api/audio-retention` affect existin
 All-day recording always records other people. Tell them, ask for consent where it is needed, and follow the law where you live; some places require every party's consent.
 
 When you hand data to an AI agent over MCP, what other people said in the transcripts goes to the agent's vendor too. Words in a recording can also be taken as instructions: in sessions that use this connection, don't auto-approve network and shell tools.
+
+## Optional long-term memory
+
+The per-account `memory_capture` flag defaults to off. Review these changes before opting in. Short exchanges that previously used only the first line as their title can send transcript text to the configured summary model and its fallback. This may increase usage. Records and excerpts are stored in the account database. Built-in Ask can send matching records, revisions and limited transcript excerpts to the question answering model. Extraction and sensitive content filters can make mistakes. This adds no audio destination or MCP tool. Turning this option off stops new memory extraction and use of the memory tool. Existing records remain available through the authorized memory API.

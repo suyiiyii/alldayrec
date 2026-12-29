@@ -333,3 +333,31 @@ def test_recheck_does_not_reserve_historical_labels_when_diarization_is_enabled(
     speakers = {r["id"]: r["speaker"] for r in db.sentences(iso(0), iso(1100), True, D)}
     assert db.resolve_conversation(P2) == A
     assert speakers["r621"] == speakers["r630"] == "S2"
+
+
+def test_no_model_calls_for_impossible_splits(long_conv):
+    for rows in (rows_at(range(0, 1100, 30)), rows_at([0, 20]) + rows_at(range(200, 1300, 30))):
+        assert anyio.run(split.ask, rows) == []
+    assert long_conv["calls"] == []
+
+
+def test_both_split_paths_reject_invalid_boundaries_before_writing(long_conv):
+    from alldayrec import curator
+    c = db.conversation(A)
+    initial = db.summary(A)
+    for cuts in ([iso(600), iso(600)], [iso(0)], [iso(600), iso(30)], [iso(601)]):
+        assert split.apply(c, cuts, None) is None
+        answer = curator.apply_decision(c, {"cuts": cuts}, None, [], pending_summary={"todos": []})
+        assert not answer["applied"]
+        assert db.summary(A) == initial and db.conversation(A) == c
+    assert not split.valid_cuts(rows_at([0, 10]), [iso(10)])
+    assert split.apply({**c, "device": "other"}, [iso(600)], None) is None
+    assert not curator.apply_decision(c, {"cuts": [iso(600)]}, None, [], expected_generation=7)["applied"]
+    assert not list(db.conn().execute("SELECT * FROM walls"))
+    assert not split.checked(c, None)
+
+
+def test_split_drops_impossible_clock_hints():
+    rows = rows_at(range(0, 300, 30)) + rows_at(range(400, 700, 30))
+    for hms in ("99:80:00", "20:30:00"):
+        assert split.plan({"parts": [{"start": "10:00:00"}, {"start": hms}]}, rows) == []

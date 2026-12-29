@@ -13,6 +13,7 @@ from alldayrec import ask
 from alldayrec import db
 from alldayrec import episodes
 from alldayrec import summary
+from alldayrec import simultaneous
 from alldayrec.speakers import ANON
 
 SYSTEM = """你在给我写某一天的每日回顾，第二天早上看。输入是那天每段对话的摘要（带 [对话 id]），和一个编了号的待办清单（那天里我要做的事）。
@@ -34,6 +35,23 @@ def _next(day: str) -> str:
     return (dt.date.fromisoformat(day) + dt.timedelta(days=1)).isoformat()
 
 
+def _included(c: dict) -> bool:
+    if c.get("speech_s") is None or c["speech_s"] >= summary.min_speech_s(c):
+        return True
+    # A short excerpt may carry a confirmed date or promise even without a full summary.
+    s = c.get("summary") or {}
+    if s.get("summary") or any(not t.get("unsupported") for k in ("todos", "decisions") for t in s.get(k) or []):
+        return True
+    if not summary.capturing():
+        return False
+    # A short schedule change can be the only useful observation. Read the actual
+    # retained event rather than turning its thumbnail title into a day's conclusion.
+    from alldayrec import memory
+    conn = db.conn()
+    return any(memory.capture_stands(conn, item) for item in conn.execute(
+        "SELECT * FROM memory_items WHERE origin=? AND kind='fact' AND active=1", ("capture:" + c["id"],)))
+
+
 def day_data(day: str) -> tuple[list[dict], dict[str, tuple[dict, dict]]]:
     """The day's conversations, once: the light directory (id, start, end, title, participants and topics with their
     sentence times) and a lookup of every conversation and summary of that day for highlight anchors. Straight from
@@ -48,11 +66,10 @@ def day_data(day: str) -> tuple[list[dict], dict[str, tuple[dict, dict]]]:
         convs = episodes.fold_day_conversations(convs)
     by_id = {c["id"]: (c, c.get("summary") or {}) for c in convs}
     out = []
-    for c in convs:
-        if c.get("speech_s") is not None and c["speech_s"] < summary.min_speech_s(c):
-            continue
+    for c in simultaneous.observations([c for c in convs if _included(c)]):
         s = c.get("summary") or {}
-        out.append({"id": c["id"], "start": c["start"], "end": c["end"], "title": s.get("title") or "",
+        out.append({"id": c["id"], **({"other_recordings": c["other_recordings"]} if c.get("other_recordings") else {}),
+                    "start": c["start"], "end": c["end"], "title": s.get("title") or "",
                     "participants": c.get("participants") or [],
                     "topics": [{"title": t["title"], "at": t.get("at")}
                                for t in s.get("topics") or [] if isinstance(t, dict) and t.get("title")]})
@@ -86,7 +103,8 @@ async def make(day: str) -> dict | None:
     raw_convs = db.conversations(day, _next(day))
     if episodes.enabled():
         raw_convs = episodes.fold_day_conversations(raw_convs)
-    convs = [c for c in raw_convs if (c["summary"] or {}).get("status") == "done" and c["summary"].get("title")]
+    convs = simultaneous.observations([c for c in raw_convs if _included(c)
+                                        and (c["summary"] or {}).get("status") == "done" and c["summary"].get("title")])
     if not convs:
         return None
     actions = ask.TodoContext()
@@ -96,7 +114,7 @@ async def make(day: str) -> dict | None:
     listing = "\n".join(f"#{i}{' →' + t['to'] if t['to'] else ''} {t['text']}{'（' + t['due'] + '）' if t['due'] else ''}"
                         for i, t in enumerate(todos, 1)) or "（没有）"
     msgs = [{"role": "system", "content": SYSTEM + "\n" + summary.lang_line()},
-            {"role": "user", "content": f"{day} 的对话摘要：\n\n{ask.digest(convs)}\n\n待办清单：\n{listing}"}]
+            {"role": "user", "content": f"{day} 的对话摘要：\n\n{ask.digest(convs, grouped=True)}\n\n待办清单：\n{listing}"}]
     res, raw = await summary.faithful(msgs, *await summary.complete(msgs, timeout=120, kind="recap"), msgs[1]["content"], "recap")
     ids = {c["id"] for c in convs}
     participants = {who for c in convs for who in c.get("participants", [])}

@@ -367,12 +367,14 @@ def test_lookback_caps_at_3_non_interruption_candidates(ep_tenant):
 # ==================== 4. HARD GUARDRAIL 2: GLOBAL DEDUP & 100% LOSSLESS UNMERGE ====================
 
 
-def test_hard_guardrail_2_global_dedup_and_lossless_idempotent_unmerge_with_lock(ep_tenant, monkeypatch):
+@pytest.mark.parametrize("capture", [False, True])
+def test_hard_guardrail_2_global_dedup_and_lossless_idempotent_unmerge_with_lock(ep_tenant, monkeypatch, capture):
     """Verify:
     1) Active Episode hides member L1 raw todos/decisions in due_todos, todos_since, recap, person, ask, search;
     2) Pre-merge L1 marks AND during-merge Episode marks are BOTH preserved 100% losslessly on unmerge;
     3) Repeated unmerge is idempotent;
     4) Unmerge writes lock markers preventing immediate re-aggregation on the next summary cycle."""
+    ep_tenant.memory_capture = capture
     c1 = _seed_conv("c20261020100000", "10:00:00", "10:15:00", summ={
         "status": "done", "title": "Sprint sync part 1", "summary": "Discussed launch checklist",
         "todos": [
@@ -447,6 +449,7 @@ def test_hard_guardrail_2_global_dedup_and_lossless_idempotent_unmerge_with_lock
     assert due_texts == ["Notify QA team", "Pick up package", "Ship release notes"]
     ship_todo = next(x for x in due if x["text"] == "Ship release notes")
     assert ship_todo["episode_id"] == ep_id
+    assert ep["summary"]["todos"][0]["source_todo_ids"] == [c1_tids[0], c2_tids[0]]
     # Member L1 todos must NOT appear
     assert all(x["conv"] not in (c1["id"], c2["id"]) for x in due)
 
@@ -1145,3 +1148,226 @@ def test_p2_judge_non_dict_and_mixed_interruption_silence_gap(ep_tenant, monkeyp
     assert verdict["target_id"] is None
 
 
+
+
+def _handoff_pair(*, device="rec-next", day="2026-10-21", previous_status="done", resume="继续讨论展厅灯光的色温"):
+    old = _seed_conv("c20261020233000", "23:30:00", "23:40:00",
+                     rows=[("old-sid", DAY + "T23:39:00.000", DAY + "T23:39:09.000", "S1", "展厅灯光的色温还没定")],
+                     summ={"status": previous_status, "title": "展厅"})
+    clock = "00:01:00" if day != DAY else "23:41:00"
+    new = _seed_conv("c-next", clock, "00:10:00" if day != DAY else "23:52:00", day=day, device=device,
+                     rows=[("new-sid", day + "T" + clock + ".000", day + "T" + clock + ".900", "S1", resume)],
+                     summ={"status": "done", "title": "展厅"})
+    return old, new
+
+
+def _handoff_judge(monkeypatch, old, **changes):
+    calls = []
+
+    async def complete(msgs, timeout=120, kind="episode_judge"):
+        calls.append(kind)
+        if kind == "episode_judge":
+            reply = {"same_session": True, "target_id": old["id"], "interruption_kind": "brief_absence",
+                     "confidence": 0.91, "reason": "接着讨论色温",
+                     "previous_quote": "展厅灯光的色温还没定", "resumed_quote": "继续讨论展厅灯光的色温"}
+            return {**reply, **changes}, {"model": "fake"}
+        assert kind == "episode_summary"
+        return {"title": "灯光", "summary": "讨论色温", "todos": [], "decisions": []}, {"model": "fake"}
+
+    monkeypatch.setattr(summary, "complete", complete)
+    return calls
+
+
+@pytest.mark.parametrize(("device", "day"), [(DEV, "2026-10-21"), ("rec-next", DAY), ("rec-next", "2026-10-21")])
+def test_handoff_requires_grounded_links_and_keeps_each_source(ep_tenant, monkeypatch, device, day):
+    old, new = _handoff_pair(device=device, day=day, previous_status="pending")
+    calls = _handoff_judge(monkeypatch, old)
+    assert anyio.run(episodes.evaluate_conversation, new)["action"] == "not_settled"
+    assert not calls
+    db.put_summary({"conversation": old["id"], "prompt_version": summary.PROMPT_VERSION, "status": "done"})
+    # The earlier member finishes last, and must wake the next device/day.
+    anyio.run(episodes.evaluate_settled_after_summary, old)
+    assert calls == ["episode_judge", "episode_summary"]
+    ep, = db.episodes()
+    detail = episodes.episode_detail(ep["id"])
+    assert detail["device"] == (DEV if device == DEV else None)
+    for field in ("members", "segments"):
+        assert [m["device"] for m in detail[field]] == [DEV, device]
+    assert [(r["conv_id"], r["source"]) for r in detail["rows"]] == [(old["id"], DEV), (new["id"], device)]
+    link, = detail["summary"]["continuations"]
+    for key, conv, sid in (("previous", old, "old-sid"), ("resumed", new, "new-sid")):
+        evidence = link[key]
+        row, = core.conversation_rows(conv)
+        assert evidence == {"conv_id": conv["id"], "sentence_id": sid, "at": row["start"], "quote": row["text"]}
+    assert episodes.search_with_episodes(device=device)[0]["id"] == ep["id"]
+    assert episodes.search_with_episodes(device=DEV)[0]["id"] == ep["id"]
+    assert episodes.search_with_episodes(device="unrelated") == []
+    if day != DAY:
+        assert [c["id"] for c in ask.t_day(DAY)["conversations"]] == [ep["id"]]
+        assert ask.t_day(day)["conversations"] == []
+        hit, = episodes.search_with_episodes("继续讨论", after=day, device=device, exact=True)
+        assert hit["id"] == ep["id"]
+        assert hit["hits"][0]["id"] == "new-sid"
+    ep_tenant.episodes = False
+    assert [c["id"] for c in episodes.fold_day_conversations([old, new])] == [old["id"], new["id"]]
+    ep_tenant.episodes = True
+    episodes.unmerge_episode(ep["id"])
+    assert not episodes.find_candidates(new)
+    assert [c["id"] for c in episodes.fold_day_conversations([old, new])] == [old["id"], new["id"]]
+
+
+@pytest.mark.parametrize("change", [{"previous_quote": None}, {"resumed_quote": "继续讨论编造的内容"},
+                                    {"confidence": float("nan")}, {"confidence": True}, {"resumed_quote": "展厅灯光的色温"}])
+def test_handoff_drops_unverified_or_topic_only_join(ep_tenant, monkeypatch, change):
+    old, new = _handoff_pair()
+    calls = _handoff_judge(monkeypatch, old, **change)
+    assert anyio.run(episodes.evaluate_conversation, new)["action"] == "standalone"
+    assert calls == ["episode_judge"] and db.episodes() == []
+
+
+def test_simultaneous_recorders_are_not_episode_candidates(ep_tenant, monkeypatch):
+    old = _seed_conv("c-first", "10:00:00", "10:10:01", summ={"status": "done"})
+    new = _seed_conv("c-other", "10:10:00", "10:20:00", device="other", summ={"status": "done"})
+    calls = _handoff_judge(monkeypatch, old)
+    assert anyio.run(episodes.evaluate_conversation, new)["action"] == "standalone"
+    assert not calls
+
+
+def test_ask_todos_filters_cross_midnight_episode_by_evidence_clock(ep_tenant, monkeypatch):
+    old, new = _handoff_pair()
+    _handoff_judge(monkeypatch, old)
+    ep = anyio.run(episodes.evaluate_conversation, new)["episode"]
+    ep["summary"]["todos"] = [
+        {"text": "查看样片", "owner": "我", "at": DAY + "T23:39:00.000"},
+        {"text": "选个色温", "owner": "我", "at": "2026-10-21T00:01:00.000"},
+    ]
+    db.put_episode(ep, ep["member_ids"])
+    one, = ask.t_todos(DAY, "2026-10-21")
+    two, = ask.t_todos("2026-10-21", "2026-10-22")
+    assert one["text"] == "查看样片" and one["date"] == DAY + "T23:39"
+    assert two["text"] == "选个色温" and two["date"] == "2026-10-21T00:01"
+    assert one["id"] == two["id"] == ep["id"]
+    assert not ask.t_todos("2026-10-21", "2026-10-22", "S1")
+    assert ask.t_todos(DAY, "2026-10-22") == [one, two]
+
+
+def test_handoff_does_not_accept_revision_changed_during_judgement(ep_tenant, monkeypatch):
+    old, new = _handoff_pair()
+    _handoff_judge(monkeypatch, old)
+    complete = summary.complete
+
+    async def changed(*args, **kwargs):
+        if kwargs.get("kind") == "episode_judge":
+            db.put_kv(f"conversation_revision:{old['id']}", 1)
+        return await complete(*args, **kwargs)
+
+    monkeypatch.setattr(summary, "complete", changed)
+    assert anyio.run(episodes.evaluate_conversation, new)["action"] == "stale"
+    assert not db.episodes() and db.kv(f"episode_checked:{new['id']}") is None
+
+
+def test_resume_cue_cannot_join_unrelated_discussions(ep_tenant, monkeypatch):
+    old, new = _handoff_pair(resume="继续商量公园绿化方案")
+    calls = _handoff_judge(monkeypatch, old, resumed_quote="继续商量公园绿化方案")
+    assert anyio.run(episodes.evaluate_conversation, new)["action"] == "standalone"
+    assert calls == ["episode_judge"] and not db.episodes()
+
+
+@pytest.mark.parametrize("refs", [[], ["#1", "#2"], ["#2"]])
+@pytest.mark.parametrize("different", [
+    {"to": "甲", "quote": "稿件发给甲"},
+    {"owner": "甲"},
+    {"text": "发送稿件初稿"},
+    {"text": "发送稿件并验收"},
+    {"project": "黄桥"},
+])
+def test_episode_done_does_not_mark_another_delivery(ep_tenant, monkeypatch, refs, different):
+    task = {"owner": "我", "to": "乙", "text": "发送稿件", "quote": "稿件发给乙"}
+    first = {**task, **different}
+    _, new, episode, ids = _commit_delivery(monkeypatch, [first], [task], {**task, "source_refs": refs})
+    assert episode["source_conv"] == new["id"]
+    assert episode["source_todo_ids"] == [ids[1]]
+    db.mark_todos([episode["id"]], "done")
+    assert db.closed_todos().get(ids[0]) is None
+    assert db.closed_todos()[ids[1]] == "done"
+    episodes.unmerge_episode("e-delivery")
+    assert db.closed_todos().get(ids[0]) is None
+    assert db.closed_todos()[ids[1]] == "done"
+
+
+def _commit_delivery(monkeypatch, first, second, combined, *, mark=None):
+    def seed(cid, device, clock, end, items):
+        at = f"{DAY}T{clock}.000"
+        return _seed_conv(cid, clock, end, device=device,
+                          rows=[(cid + "-line", at, at[:-3] + "900", "我", items[0]["quote"])],
+                          summ={"status": "done", "todos": [dict(item, at=at) for item in items]})
+
+    old = seed("c-old", DEV, "10:00:00", "10:15:00", first)
+    new = seed("c-new", "other", "10:40:00", "10:50:00", second)
+    ids = [tid for c in (old, new) for tid in db.todo_ids(c["id"], db.summary(c["id"])["todos"])]
+    if mark:
+        db.mark_todos([ids[0]], mark)
+
+    async def complete(msgs, timeout, kind):
+        assert kind == "episode_summary"
+        return {"title": "稿件", "todos": [{"at": "10:40:00", **combined}]}, {"model": "fake"}
+
+    monkeypatch.setattr(summary, "complete", complete)
+    result, _ = anyio.run(episodes.resummarize_episode, "e-delivery", [old, new], [])
+    ep = episodes.commit_episode("e-delivery", [old, new], {}, result, [], "续接", "fake")
+    todo, = ep["summary"]["todos"]
+    return old, new, todo, ids
+
+
+@pytest.mark.parametrize("role", [{"owner": "S1"}, {"to": "S1"}, {"owner": "未知"}, {"to": "S?"}])
+def test_episode_anon_roles_are_local_even_with_explicit_refs(ep_tenant, monkeypatch, role):
+    task = {"owner": "我", "to": "乙", "text": "发送稿件", "quote": "交付稿件", **role}
+    _, _, todo, ids = _commit_delivery(monkeypatch, [task], [task], dict(task, source_refs=["#1", "#2"]), mark="wrong")
+    assert todo["source_todo_ids"] == [ids[1]]
+    db.mark_todos([todo["id"]], "done")
+    episodes.unmerge_episode("e-delivery")
+    assert [db.closed_todos().get(t) for t in ids] == ["wrong", "done"]
+
+
+@pytest.mark.parametrize("change", [
+    {"source_refs": ["#1"]}, {"source_refs": ["#999"]}, {"source_refs": "#2"},
+    {"quote": "稿件发给甲"}, {"text": "发送稿件并验收"}, {"owner": "甲"}, {"to": "甲"},
+])
+def test_bad_episode_reference_cannot_inject_a_direct_mark_target(ep_tenant, monkeypatch, change):
+    task = {"owner": "我", "to": "乙", "text": "发送稿件", "quote": "稿件发给乙"}
+    first = dict(task, to="甲", quote="稿件发给甲")
+    reply = {**task, "source_refs": ["#2"], "source_todo_ids": [f"c-old:{DAY}T10:00:00.000"], **change}
+    _, _, todo, ids = _commit_delivery(monkeypatch, [first], [task], reply, mark="dismiss")
+    assert not todo.get("source_todo_ids")
+    assert todo["id"] not in db.closed_todos()
+    db.mark_todos([todo["id"]], "done")
+    episodes.unmerge_episode("e-delivery")
+    assert [db.closed_todos().get(t) for t in ids] == ["dismiss", None]
+
+
+@pytest.mark.parametrize("refs", [[], ["#2"]])
+def test_episode_does_not_guess_between_identical_member_actions(ep_tenant, monkeypatch, refs):
+    task = {"owner": "我", "to": "乙", "text": "发送稿件", "quote": "稿件发给乙"}
+    _, _, todo, ids = _commit_delivery(monkeypatch, [task], [task, task], dict(task, source_refs=refs))
+    assert not todo.get("source_todo_ids")
+    db.mark_todos([todo["id"]], "wrong")
+    episodes.unmerge_episode("e-delivery")
+    assert not set(ids).intersection(db.closed_todos())
+
+
+@pytest.mark.parametrize("first_quote", ["稿件发给甲", "请发初稿给客户", "发定稿并跟进验收"])
+def test_delivery_scope_in_quote_rejects_conflicting_explicit_ref(ep_tenant, monkeypatch, first_quote):
+    quote = "稿件发给乙" if first_quote.endswith("甲") else "请发定稿给客户"
+    task = {"owner": "我", "text": "发送稿件", "quote": quote}
+    first = dict(task, quote=first_quote)
+    _, _, todo, ids = _commit_delivery(monkeypatch, [first], [task], dict(task, source_refs=["#1", "#2"]))
+    assert todo["source_todo_ids"] == [ids[1]]
+
+
+def test_exact_named_repeat_preserves_both_verified_sources(ep_tenant, monkeypatch):
+    task = {"owner": "我", "to": "乙", "text": "发送稿件", "quote": "稿件发给乙"}
+    _, _, todo, ids = _commit_delivery(monkeypatch, [task], [task], dict(task, source_refs=["#1", "#2"]))
+    assert todo["source_todo_ids"] == ids
+    db.mark_todos([todo["id"]], "done")
+    episodes.unmerge_episode("e-delivery")
+    assert [db.closed_todos().get(t) for t in ids] == ["done", "done"]

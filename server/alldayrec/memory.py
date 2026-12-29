@@ -9,7 +9,7 @@ import hashlib
 import json
 import uuid
 
-from alldayrec import db
+from alldayrec import db, tenant
 
 
 class Conflict(ValueError):
@@ -62,6 +62,24 @@ def _item(i, kind, text, effective, origin, sources, person=None, todo=None):
                 person_id=person, todo_id=todo, revision=0, manual=False, active=True, details="{}")
 
 
+def _context(c, row, ref):
+    """Recheck the primary line against its owning device. A mention or a display name is not an actor."""
+    from alldayrec.memory_extract import context
+
+    if not tenant.T().memory_capture or not row.get("object") or not ref["sentence_id"]:
+        return {}
+    lines = c.execute(
+        "SELECT s.speaker,s.text FROM sentences s WHERE s.id=? AND s.start=? AND instr(s.text,?) "
+        f"AND {db._owner_sql('s.start', 's.source')}=? LIMIT 2",
+        (ref["sentence_id"], ref["at"], ref["quote"], ref["conversation"])).fetchall()
+    if len(lines) != 1:
+        return {}
+    subject, line = lines[0]
+    if subject != "我" and not c.execute("SELECT 1 FROM contacts WHERE name=?", (subject,)).fetchone():
+        return {}
+    return context(row, ref["quote"], line, subject)
+
+
 def _summary(c, origin, cid, body):
     if not isinstance(body, dict):
         return
@@ -96,8 +114,24 @@ def _summary(c, origin, cid, body):
                 i = _key(kind, origin, ref["at"], ref["quote"], text)
             item = _item(i, kind, text, _date(row.get("effective_at")), origin, [ref], todo=live)
             if live:
-                item["details"] = json.dumps({k: row[k] for k in ("owner", "to", "due", "due_date", "due_certainty", "unsupported")
+                item["details"] = json.dumps({k: row[k] for k in ("owner", "to", "due", "due_date", "due_certainty", "unsupported", "project")
                                               if k in row}, ensure_ascii=False)
+            if kind == "decision" and not episode:
+                details = _context(c, row, ref)
+                if reason := _str(row.get("reason")):
+                    refs = _citations(c, source, [row.get("reason_source")])
+                    if refs:
+                        details["reason"] = reason
+                        item["sources"].extend(refs)
+                options = row.get("alternatives")
+                if isinstance(options, list) and isinstance(row.get("alternative_sources"), list):
+                    for option, raw in zip(options, row["alternative_sources"]):
+                        if _str(option) and (refs := _citations(c, source, [raw])):
+                            details.setdefault("alternatives", []).append(_str(option))
+                            item["sources"].extend(refs)
+                if (len(item["sources"]) > 1 or row.get("sentence_id")) and ref["sentence_id"]:
+                    details["primary_source"] = {k: ref[k] for k in ("at", "quote", "sentence_id")}
+                item["details"] = json.dumps(details, ensure_ascii=False)
             if live and episode and isinstance(row.get("source_todo_ids"), list):
                 item["source_todo_ids"] = [s for s in row["source_todo_ids"]
                                            if isinstance(s, str) and s.partition(":")[0] in members]
@@ -132,8 +166,43 @@ def retire(c, origin):
     c.execute("UPDATE memory_items SET active=0 WHERE origin=? AND active=1", (origin,))
 
 
-def _sync(c, origin, records):
-    retire(c, origin)
+def _match_corrections(c, origin, grouped):
+    """Rephrasing a single corrected claim must not create a competing copy.
+    Never guess when several facts share evidence, or match by words alone.
+    """
+    fixed = c.execute("SELECT id,kind,details FROM memory_items WHERE origin=? AND manual=1 "
+                      "AND kind IN ('fact','decision')", (origin,)).fetchall()
+    if not fixed:
+        return
+
+    def key(item, refs):
+        data = json.loads(item["details"])
+        if item["kind"] == "decision" and "primary_source" in data:
+            refs = [data["primary_source"]]
+        anchors = frozenset((r["sentence_id"], r["quote"]) for r in refs if r["sentence_id"])
+        return item["kind"], data.get("category"), data.get("subject"), anchors
+
+    candidates = {}
+    for i, item in grouped.items():
+        if item["kind"] in ("fact", "decision"):
+            candidates.setdefault(key(item, item["sources"]), []).append(i)
+    matched = {}
+    for old in fixed:
+        k = key(old, c.execute("SELECT sentence_id,quote FROM memory_sources WHERE item_id=? AND origin=?",
+                               (old["id"], origin)))
+        if k[-1]:
+            matched.setdefault(k, []).append(old["id"])
+    for k, ids in matched.items():
+        if len(ids) == len(candidates.get(k, [])) == 1 and ids[0] not in grouped:
+            new_id, old_id = candidates[k][0], ids[0]
+            record = grouped.pop(new_id)
+            record["id"] = old_id
+            grouped[old_id] = record
+
+
+def _sync(c, origin, records, *, partial=False):
+    if not partial:
+        retire(c, origin)
     grouped = {}
     for record in records:
         i = record["id"]
@@ -141,11 +210,20 @@ def _sync(c, origin, records):
             grouped[i]["sources"].extend(record["sources"])
         else:
             grouped[i] = record
+    if origin.startswith(("summary:", "capture:")):
+        _match_corrections(c, origin, grouped)
     for i, record in grouped.items():
         old = c.execute("SELECT text,effective_at,details,manual FROM memory_items WHERE id=?", (i,)).fetchone()
         if old and old["manual"]:
             # A later summary may add a due date but cannot erase the wording or evidence the user kept.
             record.update(text=old["text"], effective_at=old["effective_at"])
+            if record["kind"] == "fact":
+                record["details"] = old["details"]
+            elif record["kind"] == "decision":
+                preserved = json.loads(old["details"])
+                if primary := json.loads(record["details"]).get("primary_source"):
+                    preserved.setdefault("primary_source", primary)
+                record["details"] = json.dumps(preserved, ensure_ascii=False)
         if old is None:
             c.execute("INSERT INTO memory_items VALUES (:id,:kind,:text,:effective_at,:person_id,:todo_id,0,0,:origin,1,:details)", record)
         else:
@@ -165,10 +243,136 @@ def _sync(c, origin, records):
             changed["citations"] = [dict(conversation=cid, at=at, sentence_id=sid) for cid, at, sid, _ in sorted(current)]
         if changed:
             _revise(c, i, dict(by=origin, **changed))
+        if origin.startswith(("summary:", "capture:")) and record["kind"] in ("decision", "fact"):
+            # Index possible matches only. Recheck the live evidence at read time, including after late arrivals.
+            data = json.loads(record["details"])
+            c.execute("DELETE FROM memory_links WHERE item_id=? AND relation='context'", (i,))
+            if data.get("subject") and data.get("object") and data.get("basis") != "reported":
+                ctx = _key("context", data.get("category", "decision"), data["subject"], data["object"].casefold())
+                c.execute("INSERT INTO memory_links VALUES (?,'context',?)", (i, ctx))
         c.execute("DELETE FROM memory_links WHERE item_id=? AND relation='source_todo'", (i,))
         for live in record.get("source_todo_ids", ()):
             target = c.execute("SELECT id FROM memory_items WHERE todo_id=?", (live,)).fetchone()
             c.execute("INSERT OR IGNORE INTO memory_links VALUES (?,'source_todo',?)", (i, target[0] if target else live))
+
+
+def _citations(c, cid, values):
+    """Bind only literal, uniquely owned quotes. Never guess across overlapping devices."""
+    refs = []
+    for raw in _rows(values):
+        if not _str(raw.get("quote")) or not _str(raw.get("sentence_id")):
+            continue
+        ref = _source(c, cid, raw)
+        if ref["sentence_id"] and ref not in refs:
+            refs.append(ref)
+    return refs
+
+
+def _captured(c, cid, values):
+    """The extractor can't set an id, alter a transcript or assert a new identity."""
+    origin = "capture:" + cid
+    for candidate in _rows(values):
+        category = candidate.get("kind")
+        basis = candidate.get("basis")
+        text = _str(candidate.get("text"))
+        if not text or category not in ("event", "preference", "fact", "project"):
+            continue
+        if basis not in ("explicit", "reported", "inferred"):
+            continue
+        sources = _citations(c, cid, candidate.get("sources"))
+        if not sources:
+            continue
+        context = _context(c, candidate, sources[0]) if basis != "reported" else {}
+        if category == "project":
+            if basis != "explicit" or not any(text in src["quote"] for src in sources):
+                continue
+            # An unqualified name is a mention local to this conversation, not a project identity.
+            name = " ".join(text.casefold().split())
+            scoped = (context and context["object"].casefold() not in (name, name + "项目")
+                      and text in sources[0]["quote"] and all(_speaker_is(c, r, context["subject"]) for r in sources))
+            if scoped:
+                i = _key("project", "scoped", name, context["subject"], context["object"].casefold())
+                details = dict(basis=basis, link_basis="scoped", **context)
+            else:
+                i = _key("project", "mention", name, cid)
+                details = dict(basis=basis, link_basis="mention")
+            record = _item(i, "project", text, None, "auto:project", sources)
+        else:
+            details = {"category": category, "basis": basis, **context}
+            if context:
+                details["primary_source"] = {k: sources[0][k] for k in ("at", "quote", "sentence_id")}
+            if category != "event" or basis != "explicit":
+                details.pop("change", None)
+            if basis == "inferred":
+                rationale = _str(candidate.get("rationale"))
+                if not rationale or len({r["sentence_id"] for r in sources}) < 2:
+                    continue
+                details["rationale"] = rationale
+            subject = _str(candidate.get("subject"))
+            person = None
+            if subject:
+                details["subject"] = subject
+                # A display name alone can refer to several people. Only accept
+                # a known speaker on one of the source rows, by canonical key.
+                if basis != "reported" and all(_speaker_is(c, ref, subject) for ref in sources):
+                    match = c.execute("SELECT id FROM contacts WHERE name=?", (subject,)).fetchone()
+                    person = match[0] if match else None
+            i = _key(category, origin, subject, text, sorted(s["sentence_id"] for s in sources))
+            record = _item(i, "fact", text, _date(candidate.get("effective_at")), origin, sources, person=person)
+        record["details"] = json.dumps(details, ensure_ascii=False)
+        yield record
+
+
+def _refresh_project(c, i):
+    # Editing a project explicitly freezes the user's selection of members.
+    if not c.execute("SELECT 1 FROM memory_items WHERE id=? AND origin='auto:project' AND manual=0", (i,)).fetchone():
+        return
+    c.execute("DELETE FROM memory_links WHERE item_id=? AND relation='member'", (i,))
+    c.execute("INSERT INTO memory_links SELECT DISTINCT ?, 'member', conversation FROM memory_sources WHERE item_id=?", (i, i))
+    c.execute("UPDATE memory_items SET active=EXISTS (SELECT 1 FROM memory_sources WHERE item_id=?) WHERE id=?", (i, i))
+
+
+def _sync_projects(c, cid, projects, *, partial=False):
+    """Update only this producer's evidence. Keep other conversations and user-owned projects."""
+    previous = {}
+    for i, at, sid, quote in c.execute(
+        "SELECT item_id, at, sentence_id, quote FROM memory_sources WHERE conversation=? AND origin='auto:project'", (cid,)
+    ):
+        previous.setdefault(i, set()).add((at, sid, quote))
+    for i in previous.keys() | projects.keys():
+        refs = projects[i]["sources"] if i in projects else []
+        current = {(r["at"], r["sentence_id"], r["quote"]) for r in refs}
+        if partial and previous.get(i):
+            if i not in projects:
+                continue
+            for at, sid, quote in previous[i] - current:
+                refs.append(dict(conversation=cid, at=at, sentence_id=sid, quote=quote))
+            current |= previous[i]
+        if previous.get(i, set()) == current:
+            continue
+        old = c.execute("SELECT manual FROM memory_items WHERE id=?", (i,)).fetchone()
+        if old and old[0]:
+            continue
+        if not old:
+            c.execute("INSERT INTO memory_items VALUES (:id,'project',:text,NULL,NULL,NULL,0,0,:origin,1,:details)", projects[i])
+        c.execute("DELETE FROM memory_sources WHERE item_id=? AND conversation=? AND origin='auto:project'", (i, cid))
+        _save_sources(c, i, "auto:project", refs)
+        _refresh_project(c, i)
+        _revise(c, i, dict(by="summary:" + cid, citations=[
+            dict(conversation=cid, at=at, sentence_id=sid) for at, sid, _ in sorted(current)]))
+
+
+def sync_capture(c, cid, values, *, partial=False):
+    claims, projects = [], {}
+    for record in _captured(c, cid, values):
+        if record["kind"] != "project":
+            claims.append(record)
+        elif record["id"] in projects:
+            projects[record["id"]]["sources"].extend(record["sources"])
+        else:
+            projects[record["id"]] = record
+    _sync(c, "capture:" + cid, claims, partial=partial)
+    _sync_projects(c, cid, projects, partial=partial)
 
 
 def sync_summary(c, cid, body, *, episode=False):
@@ -176,6 +380,14 @@ def sync_summary(c, cid, body, *, episode=False):
         return  # a retry, split or merge can carry a pending placeholder
     origin = ("episode:" if episode else "summary:") + cid
     _sync(c, origin, _summary(c, origin, cid, body))
+    if not episode and isinstance(body.get("memories"), list):
+        sync_capture(c, cid, body["memories"], partial=body.get("memories_partial") is True)
+
+
+def retire_summary(c, cid):
+    retire(c, "summary:" + cid)
+    retire(c, "capture:" + cid)
+    _sync_projects(c, cid, {})
 
 
 def sync_profile(c, person, body):
@@ -189,35 +401,66 @@ def move_todo(c, old, new):
 
 def relink(c, previous, where):
     """Called inside the split/merge transaction. Untimed references stay with the first part."""
+    moved_projects = set()
     for row in c.execute("SELECT rowid, * FROM memory_sources WHERE conversation=?", (previous,)).fetchall():
         dest = where(row["at"])
         if dest != previous:
             origin = row["origin"]
-            if origin == "summary:" + previous:
-                origin = "summary:" + dest
+            if origin == "auto:project":
+                moved_projects.add(row["item_id"])
+            elif origin in ("summary:" + previous, "capture:" + previous):
+                origin = origin.partition(":")[0] + ":" + dest
                 c.execute("UPDATE memory_items SET origin=? WHERE id=?", (origin, row["item_id"]))
             c.execute("UPDATE OR REPLACE memory_sources SET conversation=?, origin=? WHERE rowid=?", (dest, origin, row["rowid"]))
     replacement = where("")
     if replacement != previous:
         c.execute("UPDATE OR REPLACE memory_links SET target=? WHERE relation='member' AND target=?", (replacement, previous))
+    for i in moved_projects:
+        _refresh_project(c, i)
 
 
 def purge_sources(c, ids):
     """Internal hard cleanup only. Remove a deleted source from every producer, including retired records."""
-    for cid in ids:
+    deleted, removed = set(ids), set()
+    for cid in deleted:
         touched = [r[0] for r in c.execute("SELECT item_id FROM memory_sources WHERE conversation=?"
-                                          " UNION SELECT id FROM memory_items WHERE origin IN (?,?)",
-                                          (cid, "summary:" + cid, "episode:" + cid))]
+                                          " UNION SELECT id FROM memory_items WHERE origin IN (?,?,?)",
+                                          (cid, "summary:" + cid, "episode:" + cid, "capture:" + cid))]
         c.execute("DELETE FROM memory_links WHERE relation='member' AND target=?", (cid,))
         c.execute("DELETE FROM memory_sources WHERE conversation=?", (cid,))
         for i in touched:
-            if c.execute("SELECT 1 FROM memory_sources WHERE item_id=?", (i,)).fetchone() and not c.execute(
-                    "SELECT 1 FROM memory_items WHERE id=? AND origin IN (?,?)", (i, "summary:" + cid, "episode:" + cid)).fetchone():
+            owned = c.execute("SELECT 1 FROM memory_items WHERE id=? AND origin IN (?,?,?)",
+                              (i, "summary:" + cid, "episode:" + cid, "capture:" + cid)).fetchone()
+            if not owned and c.execute("SELECT 1 FROM memory_sources WHERE item_id=? "
+                                       "UNION SELECT 1 FROM memory_links WHERE item_id=? AND relation='member'",
+                                       (i, i)).fetchone():
                 continue
+            removed.add(i)
             c.execute("DELETE FROM memory_links WHERE item_id=? OR target=?", (i, i))
             c.execute("DELETE FROM memory_sources WHERE item_id=?", (i,))
             c.execute("DELETE FROM memory_revisions WHERE item_id=?", (i,))
             c.execute("DELETE FROM memory_items WHERE id=?", (i,))
+    # Shared projects and later corrections can outlive a source. Scrub history too, even if the citation
+    # had already been withdrawn. Keep revision numbers stable so an old editor cannot reuse a version.
+    origins = {producer + ":" + i for producer in ("summary", "capture", "episode") for i in deleted}
+    rows = c.execute("SELECT item_id,revision,body FROM memory_revisions WHERE EXISTS "
+                     "(SELECT 1 FROM json_each(?) WHERE instr(body,value))", (json.dumps(sorted(deleted | removed)),))
+    for item, revision, body in rows.fetchall():
+        event = json.loads(body)
+        if event.get("by") in origins or event.get("other") in removed:
+            event = {"by": "purged"}
+        else:
+            if "citations" in event:
+                event["citations"] = [s for s in event["citations"] if s.get("conversation") not in deleted]
+            if "members" in event:
+                event["members"] = [member for member in event["members"] if member not in deleted]
+            if "same" in event:
+                event["same"] = [i for i in event["same"] if i not in removed]
+            if event.get("supersedes") in removed:
+                event.pop("supersedes")
+        clean = json.dumps(event, ensure_ascii=False)
+        if clean != body:
+            c.execute("UPDATE memory_revisions SET body=? WHERE item_id=? AND revision=?", (clean, item, revision))
 
 
 def _legacy(c, origin):
@@ -258,6 +501,76 @@ def record_marks(c, direct, mirrored, actor):
             _revise(c, row[0], dict(**event, mark=marks.get(live)))
 
 
+def revised(c, item):
+    """A citation, a link or a task mark alone doesn't change the wording."""
+    return bool(item["manual"] and (item["origin"] == "manual" or c.execute(
+        "SELECT 1 FROM memory_revisions r JOIN memory_items i ON i.id=r.item_id WHERE i.id=? "
+        "AND json_extract(r.body,'$.by')='user' AND json_extract(r.body,'$.text')=i.text LIMIT 1",
+        (item["id"],)).fetchone()))
+
+
+def related(c, item, details, conversation=""):
+    """Derive current links from a bounded set of candidates, never from a supplied id or insertion order."""
+    if not tenant.T().memory_capture or not details.get("object") or not details.get("subject"):
+        return {}
+    category = details.get("category", item["kind"])
+    chronology = category in ("decision", "event")
+    if not chronology and details.get("basis") != "inferred":
+        return {}
+    # Stay conservative on ambiguous or oversize groups. Manual links and revisions always stand on their own.
+    peers = c.execute("""
+        SELECT i.*,s.conversation,s.at,s.quote,s.sentence_id,v.start,v.end,
+               (SELECT em.episode_id FROM episode_members em JOIN episodes e
+                  ON e.id=em.episode_id AND e.status='active' WHERE em.conv_id=v.id LIMIT 1) AS episode
+        FROM memory_links a JOIN memory_links b ON b.target=a.target AND b.relation='context'
+        JOIN memory_items i ON i.id=b.item_id AND i.active=1
+        JOIN memory_sources s ON s.item_id=i.id AND s.origin=i.origin
+            AND s.sentence_id=json_extract(i.details,'$.primary_source.sentence_id')
+            AND s.quote=json_extract(i.details,'$.primary_source.quote')
+        JOIN conversations v ON v.id=s.conversation
+        WHERE a.item_id=? AND a.relation='context'
+          AND NOT EXISTS (SELECT 1 FROM memory_links l WHERE l.relation='supersedes'
+                          AND (l.item_id=i.id OR l.target=i.id))
+        ORDER BY s.at LIMIT 33
+    """, (item["id"],)).fetchall()
+    if not 2 <= len(peers) <= 32:
+        return {}
+    valid = []
+    for peer in peers:
+        if revised(c, peer) or not _speaker_is(c, peer, details["subject"]) or not capture_stands(c, peer):
+            continue
+        if chronology and json.loads(peer["details"]).get("basis", "explicit") != "explicit":
+            continue
+        valid.append(peer)
+    current = next((p for p in valid if p["id"] == item["id"]), None)
+    if not current:
+        return {}
+    if not chronology:
+        # Two quotes in one discussion, a repeated recording and a second device are still one observation.
+        if conversation:
+            return {}
+        independent = []
+        for p in valid:
+            if p["conversation"] == current["conversation"] or current["episode"] and current["episode"] == p["episode"]:
+                continue
+            if p["start"][:10] == current["start"][:10] or p["start"] <= current["end"] and current["start"] <= p["end"]:
+                continue
+            independent.append(p)
+        other = [p["id"] for p in independent if p["text"] != current["text"]]
+        if other:
+            return {"counter": other[-2:]}
+        return {"scope": "multiple_sessions"} if independent else {}
+    # A new assertion without a change marker is not a correction. Multiple possible predecessors
+    # or simultaneous copies are ambiguous; refrain from choosing a winner.
+    links = {}
+    for prev, nxt in zip(valid, valid[1:]):
+        if (nxt["at"] > prev["at"] and json.loads(nxt["details"]).get("change")
+                and sum(p["at"] in (prev["at"], nxt["at"]) for p in valid) == 2):
+            links[prev["id"]] = nxt
+    return {"previous": next((i for i, p in links.items() if p["id"] == item["id"]), None),
+            "next": links.get(item["id"]), "links": links}
+
+
 def _read(c, item, detail=False):
     i = item["id"]
     if "sources" not in item:
@@ -265,14 +578,24 @@ def _read(c, item, detail=False):
         refs = {}
         for r in c.execute("SELECT conversation,at,sentence_id,quote FROM memory_sources WHERE item_id=? "
                            "ORDER BY at,conversation,sentence_id,length(quote) DESC,quote", (i,)):
-            refs.setdefault((r["conversation"], r["at"], r["sentence_id"] or r["quote"]), dict(r))
+            # A decision, its reason and another option can share one sentence.
+            detail_key = r["quote"] if item["kind"] == "decision" else ""
+            refs.setdefault((r["conversation"], r["at"], r["sentence_id"] or r["quote"], detail_key), dict(r))
         item["sources"] = list(refs.values())
     item["active"], item["manual"] = bool(item["active"]), bool(item["manual"])
+    item["revised"] = revised(c, item)
     item["details"] = json.loads(item["details"])
+    derived = related(c, item, item["details"])
+    if item["details"].get("basis") == "inferred":
+        item["details"]["scope"] = derived.get("scope", "single_session")
+        if derived.get("counter"):
+            item["details"]["counter"] = derived["counter"]
     links = list(c.execute("SELECT relation,target FROM memory_links WHERE item_id=? ORDER BY target", (i,)))
-    if item["kind"] == "decision":
-        item["supersedes"] = next((t for r, t in links if r == "supersedes"), None)
+    if item["kind"] == "decision" or item["details"].get("category") == "event":
+        item["supersedes"] = next((t for r, t in links if r == "supersedes"), derived.get("previous"))
         item["superseded_by"] = [r[0] for r in c.execute("SELECT item_id FROM memory_links WHERE target=? AND relation='supersedes'", (i,))]
+        if derived.get("next"):
+            item["superseded_by"].append(derived["next"]["id"])
     if item["kind"] == "project":
         item["members"] = [t for r, t in links if r == "member"]
     same = {t for r, t in links if r in ("same", "source_todo")}
@@ -292,6 +615,43 @@ def _read(c, item, detail=False):
         item["history"] = [dict(revision=r[0], edited_at=r[1], **json.loads(r[2])) for r in c.execute(
             "SELECT revision, edited_at, body FROM memory_revisions WHERE item_id=? ORDER BY revision", (i,))]
     return item
+
+
+def _speaker_is(c, ref, subject):
+    # Old imports may have identical ids and clocks on different devices.
+    return bool(c.execute(
+        "SELECT 1 FROM sentences s WHERE s.id=? AND s.start=? AND s.speaker=? "
+        f"AND instr(s.text,?) AND {db._owner_sql('s.start','s.source')}=? LIMIT 1",
+        (ref["sentence_id"], ref["at"], subject, ref["quote"], ref["conversation"]),
+    ).fetchone())
+
+
+def capture_stands(c, item):
+    """A corrected speaker label invalidates a claim about the original speaker immediately."""
+    if item["kind"] == "decision" and item["origin"].startswith("summary:"):
+        details = json.loads(item["details"])
+        if not (subject := details.get("subject")) or revised(c, item):
+            return True
+        primary = details.get("primary_source") or {}
+        ref = c.execute("SELECT * FROM memory_sources WHERE item_id=? AND origin=? "
+                        "AND sentence_id=? AND at=? AND quote=?",
+                        (item["id"], item["origin"], primary.get("sentence_id"),
+                         primary.get("at"), primary.get("quote"))).fetchone()
+        return bool(ref and _speaker_is(c, ref, subject))
+    if not item["origin"].startswith(("capture:", "auto:project")) or revised(c, item):
+        return True
+    details = json.loads(item["details"])
+    subject = details.get("subject")
+    inferred = details.get("basis") == "inferred"
+    if not subject and not inferred:
+        return True
+    refs = c.execute("SELECT * FROM memory_sources WHERE item_id=? AND origin!='manual'", (item["id"],)).fetchall()
+    if inferred and not item["manual"]:
+        if len({r["sentence_id"] for r in refs}) < 2 or len({r["conversation"] for r in refs}) != 1:
+            return False
+        if any(not _source(c, ref["conversation"], dict(ref))["sentence_id"] for ref in refs):
+            return False
+    return bool(refs) and (not subject or all(_speaker_is(c, ref, subject) for ref in refs))
 
 
 def _profile_stands(c, origin):
@@ -335,23 +695,40 @@ def lookup(id=None, conversation=None, person=None, project=None, kind=None, lim
         args = (cid, cid, "episode:" + cid)
         origins = ["summary:" + cid, "episode:" + cid]
     elif project:
+        root = c.execute("SELECT * FROM memory_items WHERE id=? AND kind='project' AND (active=1 OR manual=1)", (project,)).fetchone()
+        if not root or not capture_stands(c, root):
+            return []
         condition = ("id IN (SELECT item_id FROM memory_sources WHERE conversation IN "
                      "(SELECT target FROM memory_links WHERE item_id=? AND relation='member')) "
                      "OR origin IN (SELECT 'episode:' || target FROM memory_links WHERE item_id=? AND relation='member') "
                      "OR (kind='project' AND id=?)")
         args = (project, project, project)
+    elif kind in ("event", "preference", "plain_fact"):
+        category = "fact" if kind == "plain_fact" else kind
+        condition, args = "kind='fact' AND COALESCE(json_extract(details, '$.category'),'fact')=?", (category,)
     else:
         condition, args = "kind=?", (kind,)
     visible = "" if id else " AND (active=1 OR manual=1)"
-    rows = c.execute(f"SELECT * FROM memory_items WHERE ({condition}){visible} ORDER BY id", args)
+    # Show recent evidence first in the optional shelf. Keep the original API order otherwise.
+    order = "id"
+    if kind and tenant.T().memory_capture:
+        order = "(SELECT max(s.at) FROM memory_sources s WHERE s.item_id=memory_items.id) DESC, id"
+    rows = c.execute(f"SELECT * FROM memory_items WHERE ({condition}){visible} ORDER BY {order}", args)
     projected = {r["id"]: r for origin in origins for r in _legacy(c, origin) if not id or r["id"] == id}
     records = map(dict, rows)
     if projected:
         projected.update({r["id"]: r for r in records})
         records = (projected[i] for i in sorted(projected))
     result, valid = [], {}
+    folded = db.folded_todos() if not id and kind in (None, "todo") else set()
     for record in records:
+        if record.get("todo_id") in folded:
+            continue
         origin = record["origin"]
+        if record["active"] and not capture_stands(c, record):
+            if not id:
+                continue
+            record["active"] = False
         if record["active"] and origin.startswith("profile:"):
             if origin not in valid:
                 valid[origin] = _profile_stands(c, origin)
@@ -397,7 +774,10 @@ def decision_context(conversation_ids, limit=40):
               JOIN memory_sources s ON s.conversation=r.conv
               JOIN memory_items i ON i.id=s.item_id
               WHERE i.kind='decision' AND (i.manual OR EXISTS (
-                SELECT 1 FROM memory_links WHERE relation='supersedes' AND target=i.id))
+                SELECT 1 FROM memory_links WHERE relation='supersedes' AND target=i.id)
+                OR (:capture AND i.active AND EXISTS (
+                    SELECT 1 FROM memory_links a JOIN memory_links b ON b.target=a.target AND b.relation='context'
+                    WHERE a.item_id=i.id AND a.relation='context' AND b.item_id!=i.id)))
               LIMIT :limit
         ), chain(cid,root,id) AS (
             SELECT cid,root,root FROM roots
@@ -406,7 +786,8 @@ def decision_context(conversation_ids, limit=40):
               LIMIT :budget
         )
         SELECT h.cid,h.root,i.id,substr(i.text,1,320),i.manual,s.conversation,s.at,
-               EXISTS (SELECT 1 FROM memory_links l WHERE l.target=i.id AND l.relation='supersedes')
+               EXISTS (SELECT 1 FROM memory_links l WHERE l.target=i.id AND l.relation='supersedes'),
+               i.origin,i.details
         FROM chain h JOIN memory_items i ON i.id=h.id JOIN memory_sources s ON s.item_id=i.id
         WHERE i.kind='decision' AND (i.active OR i.manual OR (h.id=h.root AND s.sentence_id!=''))
           AND (i.origin NOT LIKE 'episode:%' OR (:episodes AND EXISTS
@@ -418,16 +799,26 @@ def decision_context(conversation_ids, limit=40):
                 AND {db._owner_sql('x.start', 'x.source')}=s.conversation))
           AND (h.id!=h.root OR EXISTS (SELECT 1 FROM requested WHERE cid=h.cid AND conv=s.conversation))
         ORDER BY h.cid,h.root,h.id!=h.root,s.at DESC LIMIT :budget
-    """, dict(ids=json.dumps(ids), episodes=db.episodes_enabled(), limit=cap, budget=cap*8))
+    """, dict(ids=json.dumps(ids), episodes=db.episodes_enabled(), capture=tenant.T().memory_capture,
+              limit=cap, budget=cap*8))
     out, found = {}, {}
-    for cid, root, item, text, manual, conv, at, replaced in rows:
+    for cid, root, item, text, manual, conv, at, replaced, origin, details in rows:
         if item != root and (replaced or (cid, root, root) not in found):
             continue
         parent = found.get((cid, root, root))
         if (cid, root, item) not in found:
-            entry = {"text": text, "manual": bool(manual), "sources": []}
+            row = dict(id=item, origin=origin, manual=manual, kind="decision")
+            entry = {"text": text, "manual": revised(c, row), "sources": []}
             if item == root:
                 entry.update(superseded=bool(replaced), successors=[])
+                if not replaced and not entry["manual"]:
+                    derived = related(c, row, json.loads(details))
+                    if not (end := derived.get("next")):
+                        continue
+                    while end["id"] in derived["links"]:
+                        end = derived["links"][end["id"]]
+                    entry.update(superseded=True, successors=[dict(
+                        text=end["text"][:320], manual=False, sources=[dict(conversation=end["conversation"], at=end["at"])])])
                 out.setdefault(cid, []).append(entry)
             elif len(parent["successors"]) < 3:
                 parent["successors"].append(entry)
@@ -528,7 +919,7 @@ def edit(patch):
         _save_sources(c, i, "manual", refs)
         c.execute("UPDATE memory_items SET text=?, effective_at=?, person_id=?, manual=1 WHERE id=?", (text, effective, person, i))
         event = {k: patch[k] for k in ("effective_at", "person_id", "members", "same", "supersedes") if k in patch}
-        if "text" in patch:
+        if "text" in patch and text != item["text"]:
             event["text"] = text
         if refs:
             event["citations"] = [{k: r[k] for k in ("conversation", "sentence_id", "at")} for r in refs]

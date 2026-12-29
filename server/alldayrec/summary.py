@@ -6,7 +6,7 @@
     LLM_FALLBACK_BASE_URL, LLM_FALLBACK_API_KEY, LLM_FALLBACK_MODEL   a backup endpoint, all three set or none (off):
         any call above (every kind) that times out, gets a 429 or a 5xx, or cannot connect is sent there once
 
-A conversation with less than MIN_SPEECH_S of speech gets no call: its title is its first sentence.
+Short conversations keep a first-line title by default. Opted-in tenants can capture evidence from short speech.
 """
 import datetime as dt
 import json
@@ -284,11 +284,20 @@ async def complete(messages: list[dict], timeout: int = 300, kind: str = "summar
     return json.loads(raw["choices"][0]["message"]["content"]), raw
 
 
+def capturing() -> bool:
+    return bool(getattr(tenant.current.get(None), "memory_capture", False))
+
+
 def instructions(known_tags: list[str], start: str, todos: str = "", terms: str = "") -> str:
     """SYSTEM, the tags in use, the hotwords (terms: terms_line), the todo context (todo_context), the day the
     conversation started (start: its ISO start), which due_date counts from, and the language to write in."""
     d = dt.datetime.fromisoformat(start)
-    return ((MEDIA_SYSTEM if T().media_view else SYSTEM) + ("\n已有标签：" + "、".join(known_tags) if known_tags else "") + ("\n" + terms if terms else "") + ("\n" + todos if todos else "")
+    rules = MEDIA_SYSTEM if T().media_view else SYSTEM
+    if capturing():
+        from alldayrec import memory_extract
+        rules += memory_extract.RULES
+    return (rules
+            + ("\n已有标签：" + "、".join(known_tags) if known_tags else "") + ("\n" + terms if terms else "") + ("\n" + todos if todos else "")
             + f"\n这段对话开始于 {d:%Y-%m-%d}（周{'一二三四五六日'[d.weekday()]}）{d:%H:%M}。\n" + calendar(d.date()) + "\n" + lang_line())
 
 
@@ -380,7 +389,14 @@ async def faithful(messages: list[dict], res, raw: dict, source: str, kind: str 
     """A reply whose prose has a number that is not in source (what the model was given) is asked for once more, with
     those numbers named; what still has one is dropped (pruned). A failed second call keeps the first reply, pruned."""
     have = numbers(source, cn=True)
-    if not isinstance(res, dict) or not (bad := unsourced(res, have)):
+    # Validate optional claims against their own sources, including after a number retry.
+    # Pruning a malformed list down to [] would retire every record from an earlier run.
+    capture = kind in ("summary", "live") and capturing()
+
+    def prose(reply):
+        return {k: v for k, v in reply.items() if k != "memories"} if capture else reply
+
+    if not isinstance(res, dict) or not (bad := unsourced(prose(res), have)):
         return res, raw
     log.info("%s: numbers not in the source %s, asking again", kind, sorted(bad))
     try:
@@ -390,7 +406,10 @@ async def faithful(messages: list[dict], res, raw: dict, source: str, kind: str 
             res, raw = again, raw2
     except Exception as e:  # HTTP errors, timeouts, a reply that is not JSON: the first one, pruned
         log.warning("%s: the number check's second call failed: %r", kind, e)
-    return pruned(res, have), raw
+    cleaned = pruned(prose(res), have)
+    if capture and "memories" in res:
+        cleaned["memories"] = res["memories"]
+    return cleaned, raw
 
 
 def day(x) -> str | None:
@@ -562,10 +581,16 @@ async def summarize(conv: dict, rows: list[dict], known_tags: list[str] = ()) ->
     base = {"conversation": conv["id"], "prompt_version": version(),
             "created_at": dt.datetime.now().isoformat(timespec="seconds"), "error": None,
             **({"curated_depth": depth} if depth >= 1 else {})}
-    if conv.get("speech_s", 0) < min_speech_s(conv) or not rows:
+    short = conv.get("speech_s", 0) < min_speech_s(conv)
+    short_note = ""
+    if short and capturing() and conv.get("state") != "open":
+        from alldayrec import memory_extract
+        if any(map(memory_extract.speech, rows)):
+            short_note = "\n" + memory_extract.SHORT
+    if not rows or (short and not short_note):
         first = next((r["text"] for r in rows if r.get("text")), "")
         return {**base, "status": "done", "model": None, "title": first[:20], "summary": "", **{k: [] for k in lists()}}
-    todos = todo_context(conv)
+    todos = todo_context(conv) + short_note
     # only a hint: the phone cannot tell its media from people talking over it, the model splits as media_spans says
     note = "".join(f"\n（手机报告：{x['from'][11:19]} 到 {x['to'][11:19]} 它在外放音乐或视频；这段里在场的人说的话照常算）" for x in played(conv, rows))
     return result(conv, rows, *await chat(transcript(rows) + note, list(known_tags), conv["start"], todos))
@@ -604,7 +629,7 @@ def typed(res: dict) -> tuple[dict, list[str]]:
     return out, bad
 
 
-def result(conv: dict, rows: list[dict], res: dict, raw: dict) -> dict:
+def result(conv: dict, rows: list[dict], res: dict, raw: dict, *, episode: bool = False) -> dict:
     """A model's reply in the SYSTEM format as the stored summary; a reply that is not an object raises (the worker
     tries again), a field of another type is dropped (typed)."""
     if not isinstance(res, dict):
@@ -612,10 +637,26 @@ def result(conv: dict, rows: list[dict], res: dict, raw: dict) -> dict:
     res, bad = typed(res)
     if bad:
         log.warning("summary %s: dropped the reply's %s (not in the format)", conv["id"], ", ".join(bad))
-    res = anchor(res, rows)
+    # Retain the supplied clock strings for strict matching: anchor() picks the first match within a second.
+    reply = res
+    res = anchor(dict(reply), rows)
+    capture = not episode and capturing()
+    if capture:
+        from alldayrec import memory_extract
+        res.pop("memories", None)
+        res.pop("memories_partial", None)
+        memory_extract.attach(reply, res, rows)
+    # A short title on its own can be a fragment. A verified correction, date or
+    # promise should still have a normal entry without exposing extracted records.
+    meaningful = capture and (conv.get("speech_s") or 0) < MIN_SPEECH_S and (
+        any(not x.get("unsupported") for key in ("decisions", "todos") for x in res.get(key, []))
+        or any(x.get("basis") == "explicit" and x.get("kind") in ("event", "fact", "preference")
+               for x in res.get("memories", [])))
     depth = _curated_depth(conv)
     return {"conversation": conv["id"], "prompt_version": version(), "created_at": dt.datetime.now().isoformat(timespec="seconds"),
             "error": None, "status": "done", "model": raw.get("model"), "usage": raw.get("usage"),
+            **({"important_short": True} if meaningful else {}),
+            **({k: res[k] for k in ("memories", "memories_partial") if k in res} if capture else {}),
             "media_share": media_share(rows, not_live({k: res.get(k) for k in lists()})),  # off: a stray broadcast_spans counts not
             **({"curated_depth": depth} if depth >= 1 else {}),
             **{k: res.get(k) or ("" if k in ("title", "summary") else []) for k in ("title", "summary", *lists())}}

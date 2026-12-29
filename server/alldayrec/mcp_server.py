@@ -123,6 +123,8 @@ def day(date: str) -> str:
     out = [f"# {d['date']} 共 {d['count']} 段"]
     for c in d["conversations"]:
         out.append(brief(c))
+        if c.get("other_recordings"):
+            out.append("  同录来源：" + " ".join(f"`{alt['id']}`" for alt in c["other_recordings"]))
         out += [f"  待办：{'；'.join(c['todos'])}"] if c["todos"] else []
         out += [f"  决定：{'；'.join(c['decisions'])}"] if c["decisions"] else []
     return "\n".join(out) + "\n\n（正在录的对话要等收尾后才出现在这里）"

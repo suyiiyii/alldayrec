@@ -371,7 +371,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                     continue
                 cs, rs = comp["convs"], comp["rows"]
                 if not cs:
-                    for group in split(rs):
+                    for group in split(rs, capture=T().memory_capture):
                         rec = record(group, device)
                         db.insert_conversation(t, rec)
                         for label in rec["participants"]:
@@ -430,11 +430,8 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
             db.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None}, t)
             db.bump_kv(f"conversation_revision:{c['id']}", t)
             db.put_kv(f"late_summary:{c['id']}", True, t)
-            # Preserve the cached recap and references; regenerate once its new summaries have finished. Only a
-            # non-fragment conversation (enough speech for a summary) changes what the recap says; fragment-only
-            # changes leave it alone. The days are the conversation's own and those of the conversations merged into
-            # it, not every day this span touched.
-            if (c.get("speech_s") or 0) >= MIN_SPEECH_S:
+            # Regenerate only affected days. A short fragment can carry a commitment when capture is enabled.
+            if T().memory_capture or (c.get("speech_s") or 0) >= MIN_SPEECH_S:
                 db.stale_recaps(stale_days.get(c["id"]) or {c["start"][:10], c["end"][:10]}, t)
         db.record_processed(t, device, subtract(remaining, bad), "late")
         if not undecodable(t, current, remaining, bad):

@@ -22,10 +22,10 @@ import {
   post,
   type CutMarker,
   type EpisodeDetail,
-  type Row,
 } from "../lib/api";
 import { track, trackClose, trackOpen, trackSeek } from "../lib/audio";
 import { dayLabel } from "../lib/calendar";
+import { episodeTrackAt, episodeTracks } from "../lib/episodePlayback";
 import { useMutation } from "../lib/mutation";
 import { labelText, speakerLabel } from "../lib/speakers";
 import { loadStars } from "../lib/stars";
@@ -63,25 +63,49 @@ const tab = computed<Tab>(() =>
 const setTab = (next: Tab) =>
   next === tab.value ? Promise.resolve() : router.push({ query: next === "transcript" ? { tab: next } : {} });
 
-const ownDevice = computed(() => ep.value?.device ?? ep.value?.rows.find((r) => r.source)?.source ?? "");
-const starts = computed(() => (ep.value?.rows ?? []).map((r) => Date.parse(r.start)));
+const tracks = computed(() => ep.value && episodeTracks(ep.value));
+const segmented = computed(() => !tracks.value?.whole);
+const crossDay = computed(() => ep.value?.start.slice(0, 10) !== ep.value?.end.slice(0, 10));
+const clock = (time: string, seconds = false) =>
+  (crossDay.value ? time.slice(5, 10) + " " : "") + (seconds ? hhmmss(time) : hhmm(time));
+const selected = ref<string>();
+const currentRows = computed(() => !segmented.value ? ep.value?.rows ?? [] :
+  ep.value?.segments.find((seg) => seg.conv_id === selected.value)?.rows ?? []);
+const starts = computed(() => currentRows.value.map((r) => Date.parse(r.start)));
 const jumped = ref(false);
 const hit = computed(() =>
   track.playing || track.at !== track.from || jumped.value
-    ? (ep.value?.rows[Math.max(0, rowAt(starts.value, track.at))]?.start ?? "")
+    ? currentRows.value[Math.max(0, rowAt(starts.value, track.at))]?.start ?? ""
     : "",
 );
-const rowEl = (start: string) => document.querySelector(`[data-start="${CSS.escape(start)}"]`);
-const seekRow = (r: Row) => trackSeek(Date.parse(r.start), true);
-
-async function jumpToAt(at: string | null | undefined, startAudio = false) {
-  if (!at) return;
-  trackSeek(Date.parse(at), startAudio);
+const rowEl = (start: string) => document.querySelector(
+  (selected.value ? '[data-member="' + CSS.escape(selected.value) + '"]' : '') + '[data-start="' + CSS.escape(start) + '"]',
+);
+function seek(at: string, startAudio: boolean, member?: string) {
+  const ms = Date.parse(at);
+  if (!Number.isFinite(ms) || !tracks.value) return;
+  const next = episodeTrackAt(tracks.value, ms, member);
+  if (!next) {
+    trackClose();
+    selected.value = member;
+    if (member && startAudio)
+      void router.push({ path: "/c/" + encodeURIComponent(member), query: { tab: "transcript", at } });
+    return;
+  }
+  if (next.member !== selected.value) trackClose();
+  selected.value = next.member;
+  trackOpen(next.from, next.to, next.device);
+  trackSeek(ms, startAudio);
   jumped.value = true;
+}
+
+async function jumpToAt(at: string | null | undefined, member?: string) {
+  if (!at) return;
+  seek(at, false, member);
   await setTab("transcript");
   await nextTick();
   const target = rowEl(at) ?? (hit.value ? rowEl(hit.value) : null);
-  target?.scrollIntoView({ block: "center", behavior: startAudio ? "smooth" : "auto" });
+  target?.scrollIntoView({ block: "center", behavior: "auto" });
 }
 
 // Group cut_markers by the segment ID they appear right after
@@ -109,15 +133,19 @@ async function load() {
     ep.value = x;
     missing.value = false;
     failed.value = null;
-    if (x.status === "active" && x.rows.length) {
-      trackOpen(Date.parse(x.start), Date.parse(x.end), ownDevice.value);
+    const whole = tracks.value?.whole;
+    if (whole && x.rows.length) trackOpen(whole.from, whole.to, whole.device);
+    else {
+      trackClose();
+      selected.value = undefined;
+      jumped.value = false;
     }
     const targetAt =
       (typeof route.query.at === "string" && route.query.at) ||
       (route.hash ? decodeURIComponent(route.hash.slice(1)) : "");
     if (targetAt) {
       await nextTick();
-      void jumpToAt(targetAt, false);
+      void jumpToAt(targetAt);
     }
   } catch (e) {
     if (id !== props.id) return;
@@ -133,6 +161,7 @@ async function doUnmerge() {
       `/api/episode/${encodeURIComponent(id)}/unmerge`,
     );
     confirmUnmerge.value = false;
+    trackClose();
     if (ep.value) ep.value = { ...ep.value, status: "unmerged" };
     toast(t("episode.unmergedToast", { n: res.member_ids.length }));
   });
@@ -148,6 +177,9 @@ onUnmounted(() => {
 watch(
   () => props.id,
   () => {
+    trackClose();
+    selected.value = undefined;
+    jumped.value = false;
     ep.value = null;
     missing.value = false;
     failed.value = null;
@@ -214,7 +246,7 @@ watch(
             :to="'/c/' + encodeURIComponent(m.id)"
           >
             <span class="seg-tag">{{ t("episode.partN", { n: idx + 1 }) }}</span>
-            <span class="seg-time">{{ hhmm(m.start) }}–{{ hhmm(m.end) }}</span>
+            <span class="seg-time">{{ clock(m.start) }}–{{ clock(m.end) }}</span>
             <span class="seg-title">{{ m.title || t("convItem.untitled") }}</span>
             <Icon name="chevron-right" :size="16" />
           </RouterLink>
@@ -230,7 +262,7 @@ watch(
         </div>
         <h1>{{ s?.title ? said(s.title) : t("convItem.untitled") }}</h1>
         <div class="meta">
-          <span>{{ dayLabel(ep.start.slice(0, 10)) }} {{ hhmm(ep.start) }}–{{ hhmm(ep.end) }}</span>
+          <span>{{ dayLabel(ep.start.slice(0, 10)) }} {{ hhmm(ep.start) }}–{{ crossDay ? dayLabel(ep.end.slice(0, 10)) + ' ' : '' }}{{ hhmm(ep.end) }}</span>
           · <span>{{ t("common.min", { n: minutes(ep) }) }}</span>
           <template v-if="ep.speech_s != null">
             · <span>{{ t("episode.speechMin", { n: Math.max(1, Math.round(ep.speech_s / 60)) }) }}</span>
@@ -274,10 +306,11 @@ watch(
                 <button
                   type="button"
                   class="flow-seg-main"
-                  @click="jumpToAt(ep.segments[idx]?.rows[0]?.start ?? m.start)"
+                  @click="jumpToAt(ep.segments.find((seg) => seg.conv_id === m.id)?.rows[0]?.start ?? m.start, m.id)"
                 >
                   <span class="seg-tag">{{ t("episode.partN", { n: idx + 1 }) }}</span>
-                  <span class="seg-time">{{ hhmm(m.start) }}–{{ hhmm(m.end) }}</span>
+                  <span class="seg-time">{{ clock(m.start) }}–{{ clock(m.end) }}</span>
+                  <span v-if="segmented && m.device" class="seg-device">{{ m.device }}</span>
                   <span class="seg-title">{{ m.title ? said(m.title) : t("convItem.untitled") }}</span>
                 </button>
                 <RouterLink
@@ -294,8 +327,8 @@ watch(
                     <Icon name="smartphone" :size="15" />
                     <span class="marker-label">{{
                       t("episode.interruptionBanner", {
-                        from: hhmm(mk.from),
-                        to: hhmm(mk.to),
+                        from: clock(mk.from),
+                        to: clock(mk.to),
                         dur: formatDuration(mk.duration_s),
                       })
                     }}</span>
@@ -314,8 +347,8 @@ watch(
                   <span>{{
                     t("episode.silenceBanner", {
                       min: mk.gap_min ?? Math.max(5, Math.round(mk.duration_s / 60)),
-                      from: hhmm(mk.from),
-                      to: hhmm(mk.to),
+                      from: clock(mk.from),
+                      to: clock(mk.to),
                     })
                   }}</span>
                 </div>
@@ -323,6 +356,17 @@ watch(
             </template>
           </div>
         </section>
+
+        <details v-if="s?.continuations?.length && ep.status === 'active'" class="card connections">
+          <summary>{{ t("episode.evidence") }}</summary>
+          <div v-for="(link, idx) in s.continuations" :key="idx">
+            <RouterLink v-for="side in (['previous', 'resumed'] as const)" :key="side"
+              :to="{ path: '/c/' + encodeURIComponent(link[side].conv_id), query: { tab: 'transcript', at: link[side].at } }">
+              <b>{{ t(`episode.${side}`) }} · {{ clock(link[side].at, true) }}</b>
+              {{ link[side].quote }}
+            </RouterLink>
+          </div>
+        </details>
 
         <!-- Unified Topics -->
         <section v-if="s?.topics?.length" class="card">
@@ -342,7 +386,7 @@ watch(
               <b>{{ said(tp.title) }}</b>
             </button>
             <button v-if="tp.at" type="button" class="at-jump" @click="jumpToAt(tp.at)">
-              {{ hhmmss(tp.at) }}
+              {{ clock(tp.at, true) }}
             </button>
             <ul v-if="shown('s' + i)" class="points">
               <li v-for="p in tp.points" :key="p">{{ said(p) }}</li>
@@ -372,7 +416,7 @@ watch(
                     }}{{ td.due_certainty === "tentative" ? " · " + t("todoItem.tentative") : "" }}
                   </span>
                   <button v-if="td.at" type="button" class="at-jump" @click="jumpToAt(td.at)">
-                    {{ hhmmss(td.at) }}
+                    {{ clock(td.at, true) }}
                   </button>
                   <span v-if="markOf(td)" :class="{ done: markOf(td) === 'done' }">{{ t(`conv.marked.${markOf(td)}`) }}</span>
                 </div>
@@ -390,7 +434,7 @@ watch(
               <div>
                 {{ said(d.text) }}
                 <button v-if="d.at" type="button" class="at-jump" @click="jumpToAt(d.at)">
-                  {{ hhmmss(d.at) }}
+                  {{ clock(d.at, true) }}
                 </button>
               </div>
               <div v-if="d.quote" class="quote">{{ t("conv.quote", { q: d.quote }) }}</div>
@@ -414,7 +458,7 @@ watch(
                   class="at-jump"
                   @click="jumpToAt(p.points_at[pi])"
                 >
-                  {{ hhmmss(p.points_at[pi]!) }}
+                  {{ clock(p.points_at[pi]!, true) }}
                 </button>
               </li>
             </ul>
@@ -431,7 +475,7 @@ watch(
             <li v-for="(a, i) in s.ai_requests" :key="i">
               {{ said(a.text) }}
               <button v-if="a.at" type="button" class="at-jump" @click="jumpToAt(a.at)">
-                {{ hhmmss(a.at) }}
+                {{ clock(a.at, true) }}
               </button>
             </li>
           </ul>
@@ -441,11 +485,17 @@ watch(
       <!-- STITCHED TRANSCRIPT TAB -->
       <template v-else>
         <div class="card transcript-card">
+          <p v-if="segmented" class="muted">{{ t("episode.segmented") }}</p>
           <template v-for="(seg, idx) in ep.segments" :key="seg.conv_id">
             <div class="seg-header">
               <div class="seg-header-left">
                 <span class="seg-tag">{{ t("episode.partN", { n: idx + 1 }) }}</span>
-                <span class="seg-time">{{ hhmm(seg.start) }}–{{ hhmm(seg.end) }}</span>
+                <span class="seg-time">{{ clock(seg.start) }}–{{ clock(seg.end) }}</span>
+                <span v-if="segmented && seg.device" class="seg-device">{{ seg.device }}</span>
+                <button v-if="segmented && tracks?.parts.has(seg.conv_id)" class="btn-ghost part-play" type="button"
+                  @click="seek(seg.start, true, seg.conv_id)">
+                  <Icon name="play" :size="14" />{{ t("episode.playPart") }}
+                </button>
                 <span v-if="seg.title" class="seg-header-title">{{ said(seg.title) }}</span>
               </div>
               <RouterLink class="seg-open" :to="'/c/' + encodeURIComponent(seg.conv_id)">
@@ -457,8 +507,9 @@ watch(
               v-for="r in seg.rows"
               :key="r.id + r.start"
               :row="r"
-              :hit="hit === r.start"
-              :seek="ownDevice ? seekRow : undefined"
+              :data-member="seg.conv_id"
+              :hit="hit === r.start && (!segmented || seg.conv_id === selected)"
+              :seek="row => seek(row.start, true, seg.conv_id)"
             />
 
             <!-- Explicit cut / interruption / silence divider between stitched segments -->
@@ -473,7 +524,7 @@ watch(
                     {{ mk.title || t("episode.untitledCall") }}
                   </div>
                   <div class="cut-meta">
-                    {{ hhmmss(mk.from) }}–{{ hhmmss(mk.to) }} · {{ formatDuration(mk.duration_s) }}
+                    {{ clock(mk.from, true) }}–{{ clock(mk.to, true) }} · {{ formatDuration(mk.duration_s) }}
                   </div>
                 </div>
                 <RouterLink
@@ -489,16 +540,16 @@ watch(
                 <span>{{
                   t("episode.silenceBanner", {
                     min: mk.gap_min ?? Math.max(5, Math.round(mk.duration_s / 60)),
-                    from: hhmm(mk.from),
-                    to: hhmm(mk.to),
+                    from: clock(mk.from),
+                    to: clock(mk.to),
                   })
                 }}</span>
               </div>
             </template>
           </template>
         </div>
-        <PlayerBar v-if="ownDevice && ep.rows.length" />
       </template>
+      <PlayerBar v-if="track.device && (tab === 'transcript' || track.playing)" />
     </template>
   </main>
 </template>
@@ -671,6 +722,16 @@ section > h3 {
   font-size: var(--fs-xs);
   color: var(--muted);
 }
+.connections summary { cursor: pointer; }
+.connections a {
+  display: block;
+  font-size: var(--fs-sm);
+  margin-top: var(--space-2);
+  overflow-wrap: anywhere;
+}
+.connections b { display: block; }
+.seg-device { overflow-wrap: anywhere; font-size: var(--fs-xs); color: var(--muted); }
+.part-play { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-xs); }
 .flow-list {
   display: flex;
   flex-direction: column;
@@ -710,7 +771,7 @@ section > h3 {
   font-weight: 600;
 }
 .seg-time {
-  flex: none;
+  min-width: 0;
   font-size: var(--fs-xs);
   color: var(--muted);
   font-variant-numeric: tabular-nums;

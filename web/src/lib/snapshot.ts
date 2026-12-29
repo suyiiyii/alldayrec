@@ -156,6 +156,7 @@ export function slimConversation(c: Conversation): Conversation {
           status: c.summary.status,
           ...(c.summary.title ? { title: c.summary.title.slice(0, MAX_TITLE_CHARS) } : {}),
           ...(c.summary.summary ? { summary: c.summary.summary.slice(0, MAX_GIST_CHARS) } : {}),
+          ...(c.summary.important_short ? { important_short: true } : {}),
           ...(c.summary.media_share !== undefined ? { media_share: c.summary.media_share } : {}),
         }
       : null,

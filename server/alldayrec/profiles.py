@@ -90,7 +90,7 @@ SYSTEM_V2 = """你在为录音者（「我」）整理一个人（下面叫 TA�
  "open": [{"text": "还没了结的事：TA 答应的、我答应 TA 的、约好的", "src": ["E4"]}]}
 规则：
 - who、facts 和 recent 只能根据 TA 原句写，src 里只放 TA 原句。别人（包括我）说 TA 的话只进 mentions，并写明是谁说的；不得把别人的转述写成 TA 本人的经历或观点。
-- facts 里性格、说话风格、作息习惯这类写 "kind": "trait"，其余写 "fact"。证据不到 5 天时不写 trait。
+- 一次明确的自述保留原意，写 "kind":"fact"。性格、说话风格、作息习惯等行为推断写 "kind":"trait"。每条 trait 须分别引用至少 5 个独立日期、不同场景的 TA 原句，同场重复、同录、转述不算多次。检查与该推断不一致的原话，另列 counter_src 证据编号，没有就给空数组。有反例时只保留各次自述，不概括成长期规律。
 - 不推断、不写敏感属性：健康和疾病、性取向、宗教、政治立场、民族、犯罪记录、收入存款负债等财务细节。TA 自己说到了也不写。
 指 TA 时写名字或 TA，不用他、她。每条都写依据的证据编号 src；不写证据里没有的内容。每类不超过 8 条，没有就给空数组。"""
 PROMPT_VERSION_V2 = 2
@@ -139,16 +139,20 @@ def segment(name: str, rows: list[dict], s: dict) -> tuple[list[dict], str | Non
     return own, None
 
 
-def evidence_v2(name: str, convs: list[dict], mentions: list[dict], rows=lambda c: c["rows"]) -> tuple[str, dict[str, dict], dict]:
+def evidence_v2(name: str, convs: list[dict], mentions: list[dict], rows=lambda c: c["rows"], sessions=None) -> tuple[str, dict[str, dict], dict]:
     """The model's input, what each E-number points at ({conv, at, start, title, kind: self, me or mention}), and what
     went in (used: each conversation's sha; conversations, days, skipped). convs: the person's conversations newest
     first with their stored summary (db.conversations), the first CONVS that give evidence taken; rows(c): its rows.
     mentions: v1's, each with its conversation's summary and rows (summary, conv_rows)."""
     lines, ev, used, days, skipped, n = [f"这个人：{name}"], {}, {}, set(), {}, 0
 
-    def add(kind: str, text: str, conv: str, at: str | None, start: str, title: str | None):
+    def add(kind: str, text: str, conv: str, at: str | None, start: str, title: str | None, end=None):
         e = f"E{len(ev) + 1}"
         ev[e] = {"conv": conv, "at": at, "start": start, "title": title, "kind": kind}
+        if end:
+            ev[e]["end"] = end
+        if sessions and conv in sessions:
+            ev[e]["episode"] = sessions[conv]
         lines.append(f"[{e}] {text}")
     for c in convs:
         if n == CONVS:
@@ -170,7 +174,7 @@ def evidence_v2(name: str, convs: list[dict], mentions: list[dict], rows=lambda 
         for r in sorted(keep + mine, key=lambda r: r["start"]):
             who = "TA" if r.get("speaker") == name else "我"
             add("self" if who == "TA" else "me", f"{who} 原句 {r['start'][:16].replace('T', ' ')}《{title or ''}》：{r['text'][:150]}",
-                c["id"], r["start"], c["start"], title)
+                c["id"], r["start"], c["start"], title, c.get("end"))
         used[c["id"]] = sha(rs, s)
         days.add(c["start"][:10])
         n += 1
@@ -192,6 +196,21 @@ def evidence_v2(name: str, convs: list[dict], mentions: list[dict], rows=lambda 
                                    "days": len(days), "skipped": skipped}
 
 
+def trait_stands(sources, sessions=None):
+    """Independent days must come from this claim's own citations, never the total profile coverage."""
+    seen, days, end = set(), set(), ""
+    for r in sorted(sources, key=lambda s: s.get("start") or ""):
+        cid, start = r.get("conv"), r.get("start") or ""
+        if r.get("kind") != "self" or not cid or len(start) < 10:
+            return False
+        scene = ((sessions.get(cid) if sessions is not None else r.get("episode")) or cid)
+        if start > end and scene not in seen:
+            days.add(start[:10])
+        end = max(end, r.get("end") or start)
+        seen.add(scene)
+    return len(days) >= TRAIT_DAYS
+
+
 def check_v2(res: dict, ev: dict[str, dict], days: int) -> dict:
     """check()'s, and who says it from what is cited, not from the model: by self only when every sentence a line cites
     is the person's own; citing anyone else's at all (a mention, mine) makes it others'. who, facts and recent are
@@ -204,14 +223,15 @@ def check_v2(res: dict, ev: dict[str, dict], days: int) -> dict:
     out.update(who=who[0]["text"] if own else "", who_src=who[0]["src"] if own else [])
     moved = [] if own else who
     kinds = {k: {str(x.get("text")): x.get("kind") for x in res.get(k) or [] if isinstance(x, dict)} for k in LISTS}
+    counter = {str(x.get("text")) for x in res.get("facts") or [] if isinstance(x, dict) and x.get("counter_src")}
     for k in LISTS:
         lines = []
         for x in out[k] + (moved if k == "mentions" else []):
             x["by"] = by(x)
             if k == "facts" and kinds[k].get(x["text"]) == "trait":
-                if days < TRAIT_DAYS:
+                if days < TRAIT_DAYS or x["text"] in counter or not trait_stands(x["src"]):
                     continue
-                x["kind"] = "trait"
+                x.update(kind="trait", basis="inferred", scope="multiple_sessions")
             if k in ("facts", "recent") and x["by"] != "self":
                 moved.append(x)
                 continue
