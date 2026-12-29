@@ -162,8 +162,9 @@ def test_v2_profile_void_after_a_relabel(monkeypatch):
     with pytest.raises(HTTPException) as e:
         anyio.run(person_profile, "S1")
     assert e.value.status_code == 400, "no profile of an unnamed voice"
-    tenant.T().persona_v2 = False  # off: the stored profile is shown as it is, the next one made as before
-    assert anyio.run(person, "张三")["profile"]["prompt_version"] == profiles.PROMPT_VERSION_V2
+    tenant.T().persona_v2 = False  # changing generation mode must not revive stale evidence
+    assert db.profile("张三")["prompt_version"] == profiles.PROMPT_VERSION_V2
+    assert anyio.run(person, "张三")["profile"] is None
     anyio.run(make_profile, "张三")
     assert asked[-1][0]["content"].startswith(profiles.SYSTEM + "\n") and "[E1] 对话" in asked[-1][1]["content"]
 

@@ -27,6 +27,8 @@ import { anonymous, speakerLabel } from "../lib/speakers";
 import { loadSpeech, type SpeechReview } from "../lib/speech";
 import { toast } from "../lib/toast";
 import Person from "./Person.vue";
+import PersonEditor from "../components/PersonEditor.vue";
+import { caption, type Identity } from "../lib/identity";
 
 const router = useRouter();
 const route = useRoute();
@@ -38,6 +40,17 @@ onUnmounted(() => viewport.removeEventListener("change", resize));
 
 const groups = ref<Speaker[]>([]);
 const names = ref<string[]>([]);
+const identities = ref<Identity[]>();
+const byName = computed(() => new Map(identities.value?.map((p) => [p.name, p])));
+const byId = computed(() => new Map(identities.value?.map((p) => [p.id, p])));
+function describe(name: string) {
+  const p = byName.value.get(name);
+  return p ? caption(p) : name;
+}
+function parentName(name: string) {
+  const p = byName.value.get(name);
+  return p?.parent_id ? byId.value.get(p.root_id)?.name : "";
+}
 const othersN = ref(0);
 const loaded = ref(false);
 const fromSnapshot = ref(false);
@@ -69,6 +82,9 @@ const directory = computed(() => {
   for (const name of names.value) {
     if (isContact(name) && !people.has(name)) people.set(name, undefined);
   }
+  for (const p of identities.value ?? []) {
+    if (!people.has(p.name)) people.set(p.name, undefined);
+  }
   return people;
 });
 const contacts = useTemplateRef<HTMLElement>("contacts");
@@ -76,7 +92,7 @@ const saved = window.history.state;
 const search = ref<string>(saved?.peopleSearch ?? "");
 const results = computed(() => {
   const q = search.value.trim().toLocaleLowerCase();
-  return [...directory.value].filter(([name]) => name.toLocaleLowerCase().includes(q));
+  return [...directory.value].filter(([name]) => describe(name).toLocaleLowerCase().includes(q));
 });
 const requested = computed(() => route.query.person ?? route.params.name);
 const organizing = computed(() => route.query.voices === "1" || requested.value === "我");
@@ -84,6 +100,7 @@ const selected = computed(() => {
   const name = requested.value;
   return !organizing.value && typeof name === "string" && isContact(name) ? name : "";
 });
+const identity = computed(() => byName.value.get(selected.value));
 const active = computed(() => directory.value.get(selected.value));
 const tab = computed(() => (typeof route.query.tab === "string" ? route.query.tab : undefined));
 const inDetail = computed(() => !!selected.value || organizing.value);
@@ -183,7 +200,8 @@ async function decide(reviewed: NameEvidence, action: "dismiss" | "confirm") {
       if (controller.signal.aborted) return;
       if (item.value?.id !== reviewed.id || !fresh.every(Boolean)) {
         toast(t("evidence.changed"));
-        evidence.value = [];
+        identities.value = undefined;
+      evidence.value = [];
         await load();
         return;
       }
@@ -213,11 +231,12 @@ async function load() {
   if (fromSnapshot.value) refreshing.value = true;
   try {
     const [r, n] = await Promise.all([
-      get<SpeakerList>("/api/speakers"),
+      get<SpeakerList & { identities?: Identity[] }>("/api/speakers"),
       get<string[]>("/api/names"),
     ]);
     if (id !== loadId || controller.signal.aborted) return;
     [groups.value, othersN.value, names.value] = [r.cards, r.others, n];
+    identities.value = r.identities;
     evidence.value = r.evidence ?? [];
     failed.value = null;
     fromSnapshot.value = false;
@@ -233,6 +252,7 @@ async function load() {
       groups.value = [];
       names.value = [];
       othersN.value = 0;
+      identities.value = undefined;
       evidence.value = [];
       fromSnapshot.value = false;
     }
@@ -242,6 +262,12 @@ async function load() {
   loaded.value = true;
 }
 void load();
+
+async function created(name: string) {
+  search.value = "";
+  await load();
+  if (byName.value.has(name) && !controller.signal.aborted) select(name);
+}
 
 async function changed(from: string | null, to?: string | null) {
   await load();
@@ -338,6 +364,7 @@ const title = (g: Speaker) =>
           <Icon name="volume-2" :size="17" />{{ t("peopleHub.organize") }}
         </button>
       </div>
+      <PersonEditor v-if="identities" :directory="identities" @saved="created" />
       <label v-if="directory.size" class="search">
         <Icon name="search" :size="18" />
         <input
@@ -380,9 +407,10 @@ const title = (g: Speaker) =>
           <Avatar :name="name" :size="38" />
           <span class="summary">
             <span class="line">
-              <span class="label" :title="name">{{ name }}</span>
+              <span class="label" :title="describe(name)">{{ describe(name) }}</span>
               <time v-if="g?.last" :datetime="g.last">{{ heard(g.last) }}</time>
             </span>
+            <span v-if="parentName(name)" class="subject">{{ t("identity.linked", { name: parentName(name) }) }}</span>
             <span v-if="g?.samples[0]?.title" class="subject">{{ g.samples[0].title }}</span>
           </span>
           <Icon v-if="!wide" name="chevron-right" :size="16" />
@@ -397,7 +425,18 @@ const title = (g: Speaker) =>
         }}
       </button>
       <section v-if="selected" class="person-panel">
+        <PersonEditor
+          v-if="identity && identities"
+          :key="identity.id"
+          :directory="identities"
+          :person="identity"
+          @select="select"
+          @saved="load"
+        />
+        <Skeleton v-if="!loaded && !active" />
         <Person
+          v-else-if="!identity || active || names.includes(selected)"
+          :display-name="identity?.display_name"
           :key="selected"
           :name="selected"
           :similar-count="active?.suggested.length ?? 0"
@@ -420,6 +459,7 @@ const title = (g: Speaker) =>
                 :mutation="mutation(active.id)"
                 :title="selected"
                 :names="names"
+                :identities="identities"
                 :changed="changed"
                 :undo="undo"
               />
@@ -427,6 +467,10 @@ const title = (g: Speaker) =>
             <p v-else class="meta">{{ t("peopleHub.noVoice") }}</p>
           </template>
         </Person>
+        <div v-else class="empty">
+          <h2>{{ describe(selected) }}</h2>
+          {{ t("peopleHub.noVoice") }}
+        </div>
       </section>
       <section v-else-if="organizing" class="voice-inbox">
         <h2>{{ t("peopleHub.organize") }}</h2>
@@ -537,6 +581,7 @@ const title = (g: Speaker) =>
                 :mutation="mutation(g.id)"
                 :title="title(g)"
                 :names="names"
+                :identities="identities"
                 :changed="changed"
                 :undo="undo"
               />

@@ -2,14 +2,17 @@
 
 Only synthetic PCM and fixed embeddings: exercise the real voices loop, store and naming handlers without models.
 """
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
+from pathlib import Path
 import threading
 
 import anyio
 import numpy as np
 import pytest
+from fastapi import HTTPException
 
-from alldayrec import audio_window, bank, core, db, people, routes_speakers, routes_voices, selfvoice, summaries, summary, tenant, voice_learning, ws
+from alldayrec import audio_window, bank, core, db, people, routes_speakers, routes_voices, selfvoice, summaries, summary, tenant, voice_learning, voiceprints, ws
 
 SR = 16000
 VOICE = np.array([1.0, 0, 0, 0])
@@ -269,6 +272,92 @@ def test_finished_summary_makes_stored_voice_eligible_without_reembedding(audio_
     assert card["convs"] == 1 and card["candidates"][0]["speech_s"] == 48
     assert [tuple(r) for r in db.conn().execute("SELECT * FROM voices")] == before
     assert len(audio_store) == cuts, "finished summaries use the stored voiceprint; no extraction or short clips needed"
+
+
+def test_wipe_during_voice_extraction_discards_the_whole_round(audio_store, monkeypatch):
+    sample([6.0] * 3)
+    extract = routes_voices.label_voice
+
+    async def clear_after_extraction(*args):
+        result = await extract(*args)
+        assert result is not None
+        await anyio.to_thread.run_sync(voiceprints.clear_voiceprints)
+        return result
+
+    monkeypatch.setattr(routes_voices, "label_voice", clear_after_extraction)
+    voices_round(monkeypatch)
+    assert voiceprints.clear_generation() == 1
+    assert not db.voiced_conversations() and not db.voices()
+
+
+def test_wipe_during_candidate_build_does_not_restore_card_or_bank(audio_store, monkeypatch):
+    for hour in (9, 11, 13):
+        sample([30.0] * 3, "done", hour)
+    build = routes_voices.self_card
+
+    async def clear_after_card(*args):
+        card = await build(*args)
+        await anyio.to_thread.run_sync(voiceprints.clear_voiceprints)
+        return card
+
+    monkeypatch.setattr(routes_voices, "self_card", clear_after_card)
+    voices_round(monkeypatch)
+    assert voiceprints.clear_generation() == 1
+    assert db.kv("selfvoice") is None and not core.owner_npz().exists()
+
+
+def test_wipe_during_self_answer_rejects_old_card(audio_store, monkeypatch):
+    db.put_kv("selfvoice", {"card": {"why": "rule", "convs": 1,
+                                    "candidates": [{"p": 0.9, "bank": VOICE.tolist()}]}})
+
+    def clear_after_read(members):
+        voiceprints.clear_voiceprints()
+        return VOICE
+
+    monkeypatch.setattr(routes_voices.sounds, "gating", lambda: True)
+    monkeypatch.setattr(routes_voices, "self_bank", clear_after_read)
+    with pytest.raises(HTTPException) as exc:
+        anyio.run(routes_voices.self_answer, {"answer": 0})
+    assert exc.value.status_code == 409
+    assert db.kv("selfvoice") is None and not core.owner_npz().exists()
+    assert not voiceprints.list_vault("owner")
+
+
+def test_new_enrollment_waits_for_post_commit_owner_cleanup(audio_store, monkeypatch):
+    team = tenant.T()
+    bank.save_owner({"old": VOICE})
+    deleting, release, learning = threading.Event(), threading.Event(), threading.Event()
+    unlink, owner_path = Path.unlink, core.owner_npz()
+
+    def hold_delete(path, *args, **kwargs):
+        if path == owner_path:
+            deleting.set()
+            assert release.wait(timeout=5)
+        return unlink(path, *args, **kwargs)
+
+    def read_bank():
+        assert db.conn().in_transaction
+        learning.set()
+        return bank.owner_bank()
+
+    monkeypatch.setattr(Path, "unlink", hold_delete)
+    monkeypatch.setattr(voice_learning, "owner_bank", read_bank)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        wipe = pool.submit(tenant.call, team, voiceprints.clear_voiceprints)
+        try:
+            assert deleting.wait(timeout=5)
+            generation = voiceprints.clear_generation()
+            assert generation == 1 and team.owner_lock.locked()
+            create = pool.submit(tenant.call, team, voice_learning.learn_me, "我",
+                                 [(VOICE, 60.0)], [{"conv": "new"}], generation)
+            assert learning.wait(timeout=5) and not create.done()
+        finally:
+            release.set()
+        assert wipe.result(timeout=5)["deleted_files"]["owner_npz"]
+        assert create.result(timeout=5)["learned"]
+    saved = bank.owner_bank()
+    assert len(saved) == 1 and "old" not in saved and not owner_path.with_name(owner_path.name + ".prev").exists()
+    assert len(voiceprints.list_vault("owner")) == 1
 
 
 def test_self_rule_uses_total_sentence_seconds(audio_store, monkeypatch):

@@ -12,7 +12,7 @@ const server = await createServer({
       name: "people-pages",
       transform(source, id) {
         if (!id.endsWith(".vue")) return;
-        if (/\/(Speakers|Person|VoiceGroup|SpeechExcerpt|NameCheck|TodoMarks)\.vue$/.test(id))
+        if (/\/(Speakers|Person|PersonEditor|PersonPicker|VoiceGroup|SpeechExcerpt|NameCheck|TodoMarks)\.vue$/.test(id))
           return compilePage(source, id);
         return "export default { render: () => null }";
       },
@@ -180,6 +180,11 @@ Object.assign(globalThis, {
     pause() {}
   },
 });
+let blankDirectory = false;
+const homonyms = ["Coach", "Designer"].map((role, i) => ({
+  id: "person-" + i, name: i ? "Sam #2" : "Sam", display_name: "Sam", nickname: "", role,
+  parent_id: i ? "person-0" : null, root_id: "person-0", feedback_id: i ? 7 : null,
+}));
 globalThis.fetch = async (input, init) => {
   assert.ok(typeof input === "string");
   const url = input;
@@ -189,6 +194,11 @@ globalThis.fetch = async (input, init) => {
     assert.ok(typeof init.body === "string" || !init.body);
     submitted = JSON.parse(init.body || "{}");
   }
+  if (blankDirectory && url === "/api/speakers") return Response.json({ cards: [], identities: homonyms, others: 0 });
+  if (blankDirectory && url === "/api/names") return Response.json([]);
+  if (blankDirectory && url === "/api/people/person-1") return Response.json({
+    ...homonyms[1], members: homonyms, conversations: [], feedback: [],
+  });
   if (url === "/api/speakers") return Response.json({ cards, evidence, others: 1 });
   if (url === "/api/speakers?others=1")
     return Response.json({ cards: [{ ...group, id: "quiet", name: null }], others: 0 });
@@ -555,6 +565,26 @@ try {
     desktop.app.unmount();
     assert.deepEqual(unexpected, []);
     wide = false;
+
+    // Two contacts can share their name before either one has any recording. A deep link
+    // should wait for the directory, then open that exact key without fetching a missing profile.
+    blankDirectory = true;
+    calls.length = 0;
+    const blank = await mount("/speakers?person=Sam%20%232");
+    assert.deepEqual(calls, ["/api/speakers", "/api/names"]);
+    const panel = find(blank.root, ".person-panel");
+    assert.ok(text(panel).includes("Designer"));
+    await click(button(panel, t("identity.edit")));
+    assert.equal(calls.at(-1), "/api/people/person-1");
+    assert.ok(text(panel).includes(t("identity.split")));
+    assert.ok(text(panel).includes("Coach"));
+    await click(find(blank.root, ".back-people"));
+    await type(find(blank.root, ".directory"), "Designer", "search");
+    assert.equal(ui(blank.root, ".contact").length, 1);
+    assert.ok(text(find(blank.root, ".contact")).includes("Sam #2"));
+    blank.app.unmount();
+    blankDirectory = false;
+    assert.deepEqual(unexpected, []);
   }
   console.log(
     "people ok: navigation, profiles, playback, filters, to-dos, voices and evidence, zh/en",

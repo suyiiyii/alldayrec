@@ -43,6 +43,7 @@
     "server": "服务器出错了，稍后再试",
     "http": "请求没有成功（{status}）",
     "code": {
+      "person_ambiguous": "有重名或改过名的人物，请从已有的人物中选择。",
       "demo": "这是在线体验，部署自己的实例后可用",
       "speakers_changed": "说话人分组已经变了，刷新页面再试",
       "undo_gone": "这次改名已经不能撤销了",
@@ -1170,6 +1171,38 @@
     "skip": "不用了",
     "togetherDone": "又改了 {n} 段对话，摘要重新生成中",
     "twoPeople": "这几段听起来像两个人，请先到「人物」的「整理声音」里拆开再改。"
+  },
+  "identity": {
+    "edit": "编辑人物、合并与历史",
+    "create": "新增人物",
+    "display": "显示名",
+    "nick": "昵称",
+    "role": "角色",
+    "key": "历史录音仍使用「{name}」作为标签。",
+    "different": "可以重名。每次新增都会建立独立的人物。",
+    "saved": "已保存人物",
+    "members": "合并的人物",
+    "keep": "合并只汇总对话。原来的录音标签和声纹各自保留，可随时撤销。",
+    "split": "撤销合并",
+    "recordings": "共同的对话列表（{n}）",
+    "merge": "合并到",
+    "choose": "选择已有的人物",
+    "reason": "合并理由（可选）",
+    "confirm": "确认合并",
+    "merged": "已合并人物",
+    "separated": "已撤销合并",
+    "more": "显示更多",
+    "history": "最近的操作记录",
+    "reload": "人物已变化，请重新打开。",
+    "linked": "已合并到 {name}",
+    "event": {
+      "create": "新增人物",
+      "edit": "编辑人物",
+      "merge": "合并人物",
+      "split": "撤销合并",
+      "assign": "纠正说话人",
+      "undo": "撤销纠正"
+    }
   },
   "peopleHub": {
     "organize": "整理声音",

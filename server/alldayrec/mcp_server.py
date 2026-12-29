@@ -462,7 +462,7 @@ def mark_todo(id: str, text: str, mark: str) -> str:
         raise Bad("没有这条待办：id 和 text 要照抄 todos / due / conversation 的结果")
     if found[0] in db.closed_todos():
         return "这条待办已经标记过了"
-    db.mark_todos([found[0]], mark)
+    db.mark_todos([found[0]], mark, actor="mcp")
     return f"好了，「{text}」标成了{'完成' if mark == 'done' else '不对'}"
 
 

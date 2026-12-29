@@ -13,7 +13,7 @@ from alldayrec import bank
 from alldayrec import core
 from alldayrec import db
 from alldayrec import audio_window
-from alldayrec import routes_speakers
+from alldayrec import routes_speakers, tenant, voice_learning, voiceprints
 from alldayrec.people import apply_rename, keep_undo
 from alldayrec.routes_speakers import check_name, rename, speaker_undo
 from alldayrec.voice_learning import enroll
@@ -133,6 +133,63 @@ def test_rename_away_forgets_and_undo_restores(store):
     assert ledger() == was and db.people()["张三"][0] == 6 and "李四" not in db.people()
     anyio.run(routes_speakers.speaker_detach, {"conv": c1, "label": "张三", "group": "张三"})
     assert db.people()["张三"][0] == 3
+
+
+def test_clear_during_suggestion_lookup_prevents_learning(store, monkeypatch):
+    from alldayrec import people
+
+    cid = conv(1, "S1", [A, A, A])
+
+    async def cleared(*args):
+        voiceprints.clear_voiceprints()
+        return {"voices": ["retired"]}
+
+    monkeypatch.setattr(people, "earlier", cleared)
+    result = anyio.run(rename, cid, {"from": "S1", "to": "Sam"})
+    assert result["also"] is None and result["voiceprints"] == 0
+    assert not db.people() and not db.conn().execute("SELECT 1 FROM enrolled").fetchone()
+    assert db.conversation(cid)["participants"] == ["Sam"]
+
+
+def test_clear_rejects_saved_and_in_flight_undo(store):
+    cid = conv(1, "S1", [A, A, A])
+    anyio.run(rename, cid, {"from": "S1", "to": "Sam"})
+    key = anyio.run(rename, cid, {"from": "Sam", "to": "Pat"})["undo"]
+    snapshots = tenant.T().undo[key]
+    assert snapshots[0]["voices"] and snapshots[0]["enrolled"]
+    voiceprints.clear_voiceprints()
+    assert not tenant.T().undo
+    assert keep_undo(snapshots) is None
+    # The HTTP worker can wipe the vault after another request has read its
+    # local undo token but before that request enters its write transaction.
+    tenant.T().undo[key] = snapshots
+    with pytest.raises(HTTPException) as error:
+        anyio.run(speaker_undo, {"undo": key})
+    assert error.value.status_code == 409
+    assert not ledger() and not db.people() and not db.voices() and not voiceprints.list_vault("other")
+    assert db.conversation(cid)["participants"] == ["Pat"] and db.contact("Sam")
+    # New corrections still work after a wipe.
+    recent = anyio.run(rename, cid, {"from": "Pat", "to": "Alex"})
+    assert ledger() and anyio.run(speaker_undo, {"undo": recent["undo"]}) == {"undone": 1}
+
+
+def test_clear_while_enrolling_discards_old_embeddings_and_delayed_undo(store, monkeypatch):
+    cid = conv(1, "S1", [A, A, A])
+    epoch = voiceprints.clear_generation()
+    original = audio_window.cut
+
+    async def clear_during_cut(*args):
+        if voiceprints.clear_generation() == epoch:
+            await anyio.to_thread.run_sync(voiceprints.clear_voiceprints)
+        return await original(*args)
+
+    monkeypatch.setattr(audio_window, "cut", clear_during_cut)
+    result = anyio.run(rename, cid, {"from": "S1", "to": "Sam"})
+    assert voiceprints.clear_generation() == epoch + 1
+    assert result["undo"] is None and not tenant.T().undo
+    assert not ledger() and not db.people() and not db.voices()
+    assert not voice_learning.learn_me("我", [(A, 60.0)], [{"conv": cid}], epoch)["learned"]
+    assert not voiceprints.list_vault("owner") and not core.owner_npz().exists()
 
 
 def test_split_named_card_and_undo(store):

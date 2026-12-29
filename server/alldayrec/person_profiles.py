@@ -18,6 +18,10 @@ class AnonymousSpeaker(ValueError):
     """An anonymous label cannot identify a person across conversations."""
 
 
+class ProfileChanged(ValueError):
+    """Attribution changed during generation."""
+
+
 class NoProfileEvidence(ValueError):
     """There are no eligible quotes to support a profile."""
 
@@ -98,8 +102,12 @@ async def person(name: str):
     mine = [row for _, group, row in picked.values() if group == "mine"]
     top = lambda d, n: sorted(d, key=lambda k: -d[k])[:n]
     pf = db.profile(name)
-    if pf and T().persona_v2 and not await anyio.to_thread.run_sync(profile_stands, pf, limiter=threads.DB):
-        pf = None  # made from labels or words since changed (or by v1): void, made again on the next click
+    if pf:
+        if T().persona_v2 or "used" in pf:
+            if not await anyio.to_thread.run_sync(profile_stands, pf, limiter=threads.DB):
+                pf = None  # made from labels or words since changed (or by v1)
+        elif not legacy_profile_stands(pf):
+            pf = None
     extra = {}
     if evidence_enabled():
         extra["speech"] = await anyio.to_thread.run_sync(latest_speech, name, convs, limiter=threads.DB)
@@ -131,6 +139,18 @@ def mentions(name: str, limit: int = 30, per_conv: int = 3) -> list[dict]:
     return out
 
 
+def _assignment_version(name: str) -> int:
+    if name == "我":
+        return db.kv("self_assignment_version") or 0
+    row = db.conn().execute("SELECT assignment_version FROM contacts WHERE name=?", (name,)).fetchone()
+    return row[0] if row else 0
+
+
+def legacy_profile_stands(pf: dict) -> bool:
+    """V1 profiles predate sentence hashes. Keep old profiles until a speaker correction."""
+    return _assignment_version(pf.get("name", "")) == pf.get("assignment_version", 0)
+
+
 def profile_stands(pf: dict) -> bool:
     """A v2 profile's conversations still hold what it was made from (profiles.fresh)."""
     now = {}
@@ -157,6 +177,7 @@ async def make_profile(name: str, auto: bool = False) -> dict:
     persona_v2: from what they said themselves in the 40 latest conversations that can tell (profiles.evidence_v2),
     only of a named person, and no call when none can; auto (a refresh after a summary): none either when the model
     would be asked just what it was last time, the stored one kept up to the conversations as they are now."""
+    version = _assignment_version(name)
     if T().persona_v2:
         if speakers.ANON.fullmatch(name):  # an unnamed voice: nobody the owner named or confirmed
             raise AnonymousSpeaker("[not_named] 只给命名过的人写档案")
@@ -168,10 +189,17 @@ async def make_profile(name: str, auto: bool = False) -> dict:
             pf.update(upto=upto, used=made["used"], skipped=made["skipped"])
         else:
             pf = await profiles.profile_v2(name, text, ev, made, upto)
-        db.put_profile(pf)
+        with db.tx():
+            if version != _assignment_version(name):
+                raise ProfileChanged("[speakers_changed] speaker attribution changed")
+            db.put_profile(pf)
         return pf
     p = await person(name)
     ms = await anyio.to_thread.run_sync(mentions, name, limiter=threads.DB)
     pf = await profiles.profile(name, p["conversations"][:40], (p["theirs"] + p["mine"])[:30], ms)
-    db.put_profile(pf)
+    pf["assignment_version"] = version
+    with db.tx():
+        if not legacy_profile_stands(pf):
+            raise ProfileChanged("[speakers_changed] speaker attribution changed")
+        db.put_profile(pf)
     return pf

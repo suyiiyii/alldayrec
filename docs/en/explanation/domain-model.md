@@ -89,12 +89,18 @@ The `kv` keys for a device `<d>`:
 | Speaker label | Who said a sentence: 我 (me), a name, `S1` `S2`…, or `S?` (too short, or music) | — | `sentences.speaker` | Voiceprint clustering at finalization (`diarist.py`, `label_sentences` in `transcript.py`) | See [Speaker labels](#speaker-labels) | With its sentence |
 | Voice | One label of one conversation: its mean voiceprint and a sample clip | `(conv, label)`, written `conv\|label` elsewhere | `voices` | Every 5 minutes for conversations closed in the last 3 days (`voices_loop` in `routes_voices.py`); the late layer | Follows its label on a rename | — |
 | Apart pin | A voice marked as not belonging to a group | `(voice, grp)` | `apart` | 不是 (not this person) and 拆开 (split) on the person page | Follows renames and merges | — |
-| Person | A named person's voiceprints: up to 5 samples, the nearest one names a cluster | `name` | `people` (the mean), `people_samples` | The first sentence learnt for the name | Remade from `enrolled` after each sentence learnt or taken back: one sample per conversation, the most alike merged down to 5 (`bank.py`) | — |
+| Voice samples | A named person's voiceprints: up to 5 samples, the nearest one names a cluster | `name` | `people` (the mean), `people_samples` | The first sentence learnt for the name | Remade from `enrolled` after each sentence learnt or taken back: one sample per conversation, the most alike merged down to 5 (`bank.py`) | — |
 | Enrolled sentence | Which sentence taught a person's voiceprint, one row each | None; `row` is the sentence's `rowid` | `enrolled` | Learning after a rename (`enroll`) | Rows are deleted when a rename moves the sentences away or is undone | — |
 | Alias | Another name for a person | `alias` | `aliases` | The web pages | — | — |
-| Contact | Pure-text contact metadata (zero biometrics) | `name` | `contacts` | Naming / contact directory (`voiceprints.py`) | Renames and alias updates | Survives one-click voiceprint wipe |
+| Person | Display name, nickname and role, with a permanent key for old recordings | `id` | `contacts` | A named speaker or the People page | Edit these attributes using the id | Survives voiceprint clearing |
+| Person group | A reversible link from a member to a parent | `member_id` | `person_links` | Merge two roots | Undo that merge by its `feedback_id` | Both ids remain valid after undo |
+| Person feedback | A person's edits, attribution corrections and merge decisions | `id` | `person_feedback` | A user action | Undo adds an event | Independent of profile refresh and voiceprint clearing |
 | Voiceprint vault | Physically isolated biometric vectors (ReDimNet2 B6, 1 vote per conversation) | `(name, role, model_version, source_conv_id)` | `voiceprint_vault` | Voiceprint confirmation or rename learning (`voiceprints.py`) | Managed by the voiceprint policy | Atomically purged by `DELETE /api/voiceprints` |
 | My voiceprint | The person who records | — | `owner-redimnet2.npz` in the data directory | The 哪个是你 (which one is you) card, a yes on the 这是你吗 (is this you) card, or renaming a label to 我 | Same | Purged with `DELETE /api/voiceprints` |
+
+Two people can share a display name. The People page shows their nicknames, roles and recording labels. A correction can send `person_id` to the conversation rename, sentence speaker or voice group naming endpoint. A typed name that matches multiple people with `check` enabled requires an explicit choice. Old clients can still send an exact recording label.
+
+`GET /api/people/{person_id}` lists a group's members and distinct conversations. A merge keeps each person's original labels, profile and samples. Undoing the link restores the previous groups even after a restart. Editing a display name leaves past transcripts intact. Correcting a speaker changes the attributed words and invalidates profiles that rely on that attribution.
 
 ## Relationships
 
@@ -259,6 +265,20 @@ erDiagram
         text id
         text speaker
     }
+    contacts {
+        text id PK
+        text name UK
+        text display_name
+    }
+    person_links {
+        text member_id PK
+        text parent_id
+        int feedback_id
+    }
+    person_feedback {
+        int id PK
+        text person_id
+    }
     people {
         text name PK
     }
@@ -283,8 +303,13 @@ erDiagram
     sentences }o..o{ voices : "speaker = label"
     sentences ||--o{ enrolled : "row = rowid"
     people ||--o{ enrolled : "name"
-    people ||--o{ aliases : "name"
-    people ||--o| profiles : "name"
+    contacts ||--o| people : "name"
+    contacts ||--o{ aliases : "name"
+    contacts ||--o| profiles : "name"
+    contacts ||--o{ person_feedback : "person_id"
+    contacts ||--o| person_links : "member_id"
+    contacts ||--o{ person_links : "parent_id"
+    person_feedback ||--o| person_links : "feedback_id"
 ```
 
 ## Layers
@@ -403,3 +428,11 @@ The late layer only inserts sentences and never replaces any: it skips a sentenc
 - [Architecture and data flow](./architecture.md): the parts, how audio comes in, where each engine's speakers come from.
 - [Data layout](../reference/data.md): what each table and file holds.
 - [Configuration](../reference/configuration.md): which values on this page environment variables can change.
+
+## Long-lived records and evidence
+
+Suppose a release shifts from Friday to Monday. Save the new decision with `supersedes` pointing to the first decision. Both discussions retain their original evidence. Use `same` to link repeated mentions. A fact can take effect on a date (`effective_at`) different from when someone mentioned it (`at`). Project `members` can span conversations and active episodes without joining their boundaries.
+
+- Query `GET /api/memory` by one of `id`, `conversation`, `person`, `project` or `kind`. A source query can return records from old summaries or profiles at revision 0 before they have their own rows. Person queries include members of the same group until the merge is undone.
+- Use `POST /api/memory` to create a fact, decision or project, or to edit a record by `id` and `revision`. Include the returned `origin` for revision 0. Re-read after a 409 conflict. Sources append and link lists replace the previous lists. Todos keep their existing completion state. Read access permits queries. Edits require full access.
+- `memory_items` holds current values, `memory_sources` cites conversations and identifiable utterances, `memory_links` stores relationships and `memory_revisions` retains history. Regeneration preserves manual edits. Lookup by id also retrieves retired claims and their history.

@@ -9,7 +9,7 @@ import time
 import anyio.to_thread
 import numpy as np
 
-from alldayrec import bank, db, diarist, hints, selfvoice, speakers, summary, threads, ws
+from alldayrec import bank, db, diarist, hints, person_identity, selfvoice, speakers, summary, threads, voiceprints, ws
 from alldayrec.conversations import IGNORE
 from alldayrec.core import all_conversations, conversation_rows, find_conversation, queue_summary, state
 from alldayrec.tenant import T
@@ -82,6 +82,11 @@ async def earlier(conv_id: str, label: str) -> dict | None:
     return {"voices": vs, "n": len(vs), "group": g["id"], **({"suggestion": x["id"]} if x is not g else {})} if vs else None
 
 
+def _row_ref(r) -> tuple:
+    # SQLite can reuse a rowid after a finalization pass replaces a sentence.
+    return r["id"], r["source"], r["start"]
+
+
 def apply_rename(conv_id: str, frm: str, to: str) -> tuple[dict, list[dict], dict]:
     """One label of one conversation becomes a name: its rows, the participants, its voice and pins change in one
     transaction, and the summary is redone. Also returns up to ENROLL of its sentences to teach the diarist that voice
@@ -102,8 +107,9 @@ def apply_rename(conv_id: str, frm: str, to: str) -> tuple[dict, list[dict], dic
     with db.tx() as t:
         keys = (f"{conv_id}|{frm}", f"{conv_id}|{to}")
         # its device's rows only (conversation_rows): another device recording the same minutes has labels of its own
+        refs = {r["rowid"]: _row_ref(r) for r in db.conversation_records(c) if r["speaker"] == frm}
         before |= {"to": to, "after": c["participants"], "hints": db.name_hints(conv_id).get(conv_id),
-                   "rows": [r["rowid"] for r in db.conversation_records(c) if r["speaker"] == frm],
+                   "rows": list(refs), "refs": refs, "generation": voiceprints.clear_generation(t),
                    "voices": [tuple(r) for r in t.execute("SELECT * FROM voices WHERE conv = ? AND label IN (?, ?)", (conv_id, frm, to))],
                    "apart": [tuple(r) for r in t.execute("SELECT voice, grp FROM apart WHERE voice IN (?, ?)", keys)]}
         t.execute(f"UPDATE sentences SET speaker = ? WHERE rowid IN ({','.join('?' * len(before['rows']))})", (to, *before["rows"]))
@@ -120,7 +126,7 @@ def apply_rename(conv_id: str, frm: str, to: str) -> tuple[dict, list[dict], dic
         if to != "我" and not speakers.ANON.fullmatch(to):  # the user's name: never asked about as the diarist's (voice check)
             # shortcut: one kv list growing a key per rename; a table if it reaches tens of thousands
             db.put_kv("named", sorted(set(db.kv("named") or []) | {f"{conv_id}|{to}"}), t)
-            db.ensure_contact(t, to)
+        person_identity.observe_label(t, before)
         if frm != "我" and not speakers.ANON.fullmatch(frm):  # what these sentences taught the people bank as frm
             before["enrolled"] = bank.forget(t, frm, before["rows"])
     if before.get("enrolled"):
@@ -133,17 +139,24 @@ def apply_rename(conv_id: str, frm: str, to: str) -> tuple[dict, list[dict], dic
     return {"participants": c["participants"], "renamed": len(hit), "voiceprints": len(long)}, long, before
 
 
-def keep_undo(befores: list[dict]) -> str:
+def keep_undo(befores: list[dict]) -> str | None:
     """The id that takes back the renames (apply_rename's befores) of one click."""
     u = T().undo
-    u[k := secrets.token_hex(8)] = befores
-    while len(u) > UNDO_KEEP:
-        del u[next(iter(u))]
-    return k
+    with db.tx() as t:
+        generation = voiceprints.clear_generation(t)
+        if any(b.get("generation") != generation for b in befores):
+            return None  # these snapshots predate a wipe during the asynchronous work
+        u[k := secrets.token_hex(8)] = befores
+        for old in list(u)[:-UNDO_KEEP]:
+            u.pop(old, None)
+        return k
 
 
-async def rename_label(conv_id: str, frm: str, to: str, *, check: bool = False) -> dict:
+async def rename_label(conv_id: str, frm: str, to: str, *, check: bool = False,
+                       generation: int | None = None) -> dict:
     """Rename a label, including previous voice suggestions, learning and the undo record."""
+    if generation is None:
+        generation = voiceprints.clear_generation()
     _, to = db.resolve_voice(conv_id, to)
     conv_id, frm = db.resolve_voice(conv_id, frm)
     if check and (q := await anyio.to_thread.run_sync(name_check, [(conv_id, frm)], to, limiter=threads.DB)):
@@ -151,8 +164,11 @@ async def rename_label(conv_id: str, frm: str, to: str, *, check: bool = False) 
     also = None if speakers.ANON.fullmatch(to) else await earlier(conv_id, frm)
     me = [await voice_of_me(conv_id, frm)] if to == "我" else []  # before the merge deletes its voice
     r, rows, before = apply_rename(conv_id, frm, to)
-    await enroll_soon(to, rows)
-    return {**r, **learn_me(to, me, [before]), "undo": keep_undo([before]), "also": also}
+    if before["generation"] != generation:
+        # Keep the text edit without reusing evidence from a retired voice bank.
+        return {**r, "voiceprints": 0, "undo": keep_undo([before]), "also": None}
+    await enroll_soon(to, rows, generation)
+    return {**r, **learn_me(to, me, [before], generation), "undo": keep_undo([before]), "also": also}
 
 
 def undo_changes(key: str | None) -> dict:
@@ -161,15 +177,24 @@ def undo_changes(key: str | None) -> dict:
     if not bs:
         raise UndoUnavailable("[undo_gone] 这次改名已经不能撤销了")
     with db.tx() as t:
+        generation = voiceprints.clear_generation(t)
+        if any(b.get("generation") != generation for b in bs):
+            raise UndoUnavailable("[undo_gone] 这次改名已经不能撤销了")
         for b in reversed(bs):  # one conversation's renames in a row: the last first
             if "pins" in b:  # 拆开 of an unnamed card: the pins it added
                 t.executemany("DELETE FROM apart WHERE voice = ? AND grp = ?", b["pins"])
                 continue
-            now = t.execute("SELECT participants FROM conversations WHERE id = ?", (b["conv"],)).fetchone()
-            if not now or json.loads(now[0]) != b["after"]:
+            now = db.conversation(b["conv"])
+            if not now or now["id"] != b["conv"] or now["participants"] != b["after"]:
                 raise UndoUnavailable("[undo_gone] 这次改名已经不能撤销了")
-            t.execute(f"UPDATE sentences SET speaker = ? WHERE speaker = ? AND rowid IN ({','.join('?' * len(b['rows']))})",
-                      (b["from"], b["to"], *b["rows"]))
+            current = {r["rowid"]: _row_ref(r) for r in db.conversation_records(now)}
+            if any(current.get(rid) != ref for rid, ref in b["refs"].items()):
+                raise UndoUnavailable("[undo_gone] 这次改名已经不能撤销了")
+            restored = t.execute(f"UPDATE sentences SET speaker = ? WHERE speaker = ? AND rowid IN ({','.join('?' * len(b['rows']))})",
+                                 (b["from"], b["to"], *b["rows"]))
+            # The set of participants can be unchanged after an intervening sentence correction.
+            if restored.rowcount != len(b["rows"]):
+                raise UndoUnavailable("[undo_gone] 这次改名已经不能撤销了")
             if b.get("music"):  # a ♪ row given to someone (routes_sentences): heard as music again
                 t.execute(f"UPDATE sentences SET music = 1 WHERE speaker = ? AND rowid IN ({','.join('?' * len(b['music']))})",
                           (b["from"], *b["music"]))
@@ -184,26 +209,16 @@ def undo_changes(key: str | None) -> dict:
             db.undo_todo_rename(b["conv"], b.get("todo_labels") or {}, b["to"], t)
             bank.forget(t, b["to"], b["rows"])  # learnt already (enroll); a later one skips sentences no longer to's
             bank.restore(t, b.get("enrolled") or [])
-            # Drop orphan empty contact created solely by the undone rename (keep any with profile, aliases, notes, or active speech)
-            undone_name = b.get("to")
-            if undone_name and undone_name != "我" and not speakers.ANON.fullmatch(undone_name):
-                in_conv = t.execute(
-                    "SELECT 1 FROM conversations c, json_each(c.participants) j WHERE j.value = ? LIMIT 1",
-                    (undone_name,),
-                ).fetchone()
-                has_meta = (
-                    t.execute("SELECT 1 FROM profiles WHERE name = ? LIMIT 1", (undone_name,)).fetchone()
-                    or t.execute("SELECT 1 FROM aliases WHERE name = ? LIMIT 1", (undone_name,)).fetchone()
-                    or t.execute("SELECT 1 FROM people WHERE name = ? LIMIT 1", (undone_name,)).fetchone()
-                    or t.execute("SELECT 1 FROM voiceprint_vault WHERE name = ? LIMIT 1", (undone_name,)).fetchone()
-                )
-                if not in_conv and not has_meta:
-                    t.execute("DELETE FROM contacts WHERE name = ? AND notes = '' AND profile_body IS NULL AND aliases = '[]'", (undone_name,))
+            # Keep the original id: corrections and merge history can outlive voice learning.
+            person_identity.observe_label(t, b, undo=True)
     T().speakers["at"] = 0.0
     bank.sync(*{x for b in bs if "to" in b for x in (b["from"], b["to"])})
     for b in bs:  # 「这是我」's centroid: one a click, two for a rename with its 一起改
         if k := b.get("me"):
-            forget_me(key=k)
+            # The file rewrite must not race a worker wiping the owner's bank.
+            with db.tx() as t:
+                if generation == voiceprints.clear_generation(t):
+                    forget_me(key=k)
     for cid in dict.fromkeys(b["conv"] for b in bs if "conv" in b):
         queue_summary(find_conversation(cid), keep=True)
     b = bs[0]
@@ -360,9 +375,11 @@ async def rename_sentence(c: dict, r: dict, original_conv: str | None, to: str) 
         keys = (f"{c['id']}|{frm}", f"{c['id']}|{to}")
         with db.tx() as t:  # undo_rename's shape: the voices and pins as they are (unchanged), put back as they were
             before = {"conv": c["id"], "from": frm, "to": to, "participants": c["participants"], "after": after, "hints": None,
+                      "generation": voiceprints.clear_generation(t), "refs": {r["rowid"]: _row_ref(r)},
                       "rows": [r["rowid"]], "music": [r["rowid"]] if r.get("music") else [],
                       "voices": [tuple(v) for v in t.execute("SELECT * FROM voices WHERE conv = ? AND label IN (?, ?)", (c["id"], frm, to))],
                       "apart": [tuple(v) for v in t.execute("SELECT voice, grp FROM apart WHERE voice IN (?, ?)", keys)]}
+            person_identity.observe_label(t, before, sentence=r)
             t.execute("UPDATE sentences SET speaker = ?, music = NULL WHERE rowid = ?", (to, r["rowid"]))
             t.execute("UPDATE conversations SET participants = ? WHERE id = ?", (json.dumps(after, ensure_ascii=False), c["id"]))
             if frm != "我" and not speakers.ANON.fullmatch(frm):  # what it taught the people bank as frm (bank.py)
@@ -374,12 +391,13 @@ async def rename_sentence(c: dict, r: dict, original_conv: str | None, to: str) 
         learn = to != "我" and not re.fullmatch(r"S\d+", to) and state.get("embed")
         rows = [{**r, "conv": c["id"], "music": None}] if learn and db.seconds(r) >= bank.LEARN_MIN_S else []
         ws.note(f"对话 {c['start'][11:19]}：{r['start'][11:19]} 这一句 {frm} 改为 {to}", "state")
-    await enroll_soon(to, rows)
+    await enroll_soon(to, rows, before["generation"])
     return {"speaker": to, "participants": after, "voiceprints": len(rows), "undo": keep_undo([before])}
 
 
 async def name_voices(ms: list[dict], to: str, undo: str | None = None) -> dict:
     """Apply reviewed names as one undoable action, skipping stale labels."""
+    generation = voiceprints.clear_generation()
     rows, befores, me = [], [], []
     for m in ms:
         if m["label"] == to:
@@ -393,8 +411,8 @@ async def name_voices(ms: list[dict], to: str, undo: str | None = None) -> dict:
         rows += more
         befores.append(before)
         me.append(v)
-    await enroll_soon(to, rows)
-    learnt = learn_me(to, me, befores)
+    await enroll_soon(to, rows, generation)
+    learnt = learn_me(to, me, befores, generation)
     first = T().undo.pop(undo, []) if undo is not None else []  # 一起改: its rename's undo goes into this one's
     return {"renamed": len(befores), **learnt, "undo": keep_undo(first + befores) if first or befores else None}
 
@@ -415,7 +433,7 @@ def split_voices(gid: str, g: dict, ms: list[dict]) -> dict:
             out = ms if gid not in want else [m for m in g["members"] if voice_key(m) not in want]
             pins = [(voice_key(m), gid) for m in out if not t.execute("SELECT 1 FROM apart WHERE voice = ? AND grp = ?", (voice_key(m), gid)).fetchone()]
             t.executemany("INSERT INTO apart VALUES (?, ?)", pins)
-            befores.append({"pins": pins})
+            befores.append({"pins": pins, "generation": voiceprints.clear_generation(t)})
             ms = out
     T().speakers["at"] = 0.0
     if g["name"]:

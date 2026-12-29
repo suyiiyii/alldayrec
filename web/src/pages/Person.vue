@@ -24,6 +24,7 @@ import { open } from "../lib/todos";
 
 const props = defineProps<{
   name: string;
+  displayName?: string;
   similarCount?: number;
   aliasSuggestions?: { name: string; n: number }[];
   revision?: number;
@@ -213,7 +214,7 @@ const conversations = computed(() => {
     <div class="identity">
       <Avatar :name="name" :size="52" />
       <div>
-        <h2>{{ speakerLabel(name) }}</h2>
+        <h2>{{ displayName ?? speakerLabel(name) }}</h2>
         <div v-if="p" class="muted" :title="t('person.first', { at: stamp(p.first) })">
           {{ t("person.meta", { at: heard(p.last), n: p.count }, p.count) }}
         </div>

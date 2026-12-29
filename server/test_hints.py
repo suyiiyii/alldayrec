@@ -103,7 +103,7 @@ def test_speaker_list_is_what_the_cards_show(tmp_path):
         db.insert_voices(t, [{"conv": cid, "label": "S1", "device": "mic", "n": 3, "speech_s": 5.0, "clip_start": f"{T}0{i}.000",
                               "clip_end": f"{T}0{i}.500", "e": np.array(e)}
                              for i, (cid, e) in enumerate(zip(convs, ([1.0, 0, 0, 0], [1.0, 0, 0, 0], [0, 1.0, 0, 0])))])
-    assert anyio.run(routes_speakers.speaker_list) == {"cards": [], "others": 2}, "10 s and 5 s: folded"
+    assert anyio.run(routes_speakers.speaker_list) == {"cards": [], "others": 2, "identities": []}, "10 s and 5 s: folded"
     g = next(g for g in anyio.run(routes_speakers.speaker_list, True)["cards"] if g["count"] == 2)
     assert set(g) == {"id", "name", "count", "speech_s", "last", "co", "samples", "called", "suggested"}
     assert g["samples"][0] == {"conv": convs[1], "label": "S1", "start": "2026-10-05T10:00:01", "clip_start": f"{T}01.000",

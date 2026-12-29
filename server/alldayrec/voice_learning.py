@@ -82,7 +82,7 @@ async def voice_of_me(conv: str, label: str) -> tuple[np.ndarray, float] | None:
     return (v["e"], v["speech_s"]) if v else None
 
 
-def learn_me(to: str, vs: list[tuple[np.ndarray, float] | None], befores: list[dict]) -> dict:
+def learn_me(to: str, vs: list[tuple[np.ndarray, float] | None], befores: list[dict], generation: int | None = None) -> dict:
     """「这是我」: voices (voice_of) renamed 我 in one click become one more centroid of 我's voiceprint, their unit mean
     weighted by speech. A centroid, not a mean into the old one: the diarist takes the best of them (Diarist.add), and a
     voice split from 我 is one the old centroids missed (another recorder, another room); a mean would pull the old
@@ -98,14 +98,16 @@ def learn_me(to: str, vs: list[tuple[np.ndarray, float] | None], befores: list[d
     s = sum(x for _, x in vs)
     if s < ME_MIN_S or not befores:
         return {"learned": False}
-    bank = owner_bank()
-    if bank:
-        shutil.copyfile(owner_npz(), owner_npz().with_name(owner_npz().name + ".prev"))
-    k = befores[0]["me"] = f"me-{secrets.token_hex(4)}"
-    centroid = selfvoice.unit(sum(x * selfvoice.unit(e) for e, x in vs)).astype(np.float32)
-    save_owner({**bank, k: centroid})
-    db.put_kv("me_centroids", {**(db.kv("me_centroids") or {}), k: [f"{c}|我" for c in convs]})
     with db.tx() as t:
+        if generation is not None and generation != voiceprints.clear_generation(t):
+            return {"learned": False}
+        bank = owner_bank()
+        if bank:
+            shutil.copyfile(owner_npz(), owner_npz().with_name(owner_npz().name + ".prev"))
+        k = befores[0]["me"] = f"me-{secrets.token_hex(4)}"
+        centroid = selfvoice.unit(sum(x * selfvoice.unit(e) for e, x in vs)).astype(np.float32)
+        save_owner({**bank, k: centroid})
+        db.put_kv("me_centroids", {**(db.kv("me_centroids") or {}), k: [f"{c}|我" for c in convs]})
         for (e, dur), conv_id in zip(vs, convs):
             voiceprints.upsert_vote(t, name="我", role="owner", embedding=e, source_conv_id=conv_id, quality_score=min(1.0, dur / 15.0))
     ws.note(f"「我」的声音：多记住了一种（{round(s)} 秒），从下一段对话起认出", "state")
@@ -117,21 +119,21 @@ def forget_me(key: str | None = None, voice: str | None = None):
     once `voice` (conv|我, 不是他) leaves their list. No centroid left: no npz, nobody is 我."""
     # ponytail: a centroid of several voices keeps the share of one taken out until its last goes; keep each voice's
     # vector and speech with the list and recompute it if a mixed one ever lets others in
-    orig = db.kv("me_centroids") or {}
-    m = {k: [x for x in vs if x != voice] for k, vs in orig.items()}
-    gone = {k for k, vs in m.items() if not vs} | ({key} if key else set())
-    removed_convs: set[str] = set()
-    if voice and "|" in voice:
-        removed_convs.add(db.resolve_conversation(voice.split("|", 1)[0]))
-    for k in gone:
-        for entry in orig.get(k) or ():
-            if "|" in entry:
-                removed_convs.add(db.resolve_conversation(entry.split("|", 1)[0]))
-    db.put_kv("me_centroids", {k: vs for k, vs in m.items() if k not in gone})
-    bank = owner_bank()
-    if [bank.pop(k) for k in gone if k in bank]:
-        save_owner(bank)
     with db.tx() as t:
+        orig = db.kv("me_centroids") or {}
+        m = {k: [x for x in vs if x != voice] for k, vs in orig.items()}
+        gone = {k for k, vs in m.items() if not vs} | ({key} if key else set())
+        removed_convs: set[str] = set()
+        if voice and "|" in voice:
+            removed_convs.add(db.resolve_conversation(voice.split("|", 1)[0]))
+        for k in gone:
+            for entry in orig.get(k) or ():
+                if "|" in entry:
+                    removed_convs.add(db.resolve_conversation(entry.split("|", 1)[0]))
+        db.put_kv("me_centroids", {k: vs for k, vs in m.items() if k not in gone})
+        bank = owner_bank()
+        if [bank.pop(k) for k in gone if k in bank]:
+            save_owner(bank)
         if not bank:
             t.execute("DELETE FROM voiceprint_vault WHERE role = 'owner'")
         elif removed_convs:
@@ -142,18 +144,20 @@ def forget_me(key: str | None = None, voice: str | None = None):
             )
 
 
-async def enroll_soon(to: str, rows: list[dict]):
+async def enroll_soon(to: str, rows: list[dict], generation: int | None = None):
     """rows (apply_rename's) teach the diarist to's voice in the tenant's tasks, one after another, after the rename's
     answer: a group of 10 conversations took 40 s, and the page waited on all of it (10-24). Without the tenant's tasks
     (a test) here and now."""
     if rows:
+        if generation is None:
+            generation = voiceprints.clear_generation()
         if T().tg:
-            T().tg.start_soon(enroll, to, rows, name=f"enroll:{to}")
+            T().tg.start_soon(enroll, to, rows, generation, name=f"enroll:{to}")
         else:
-            await enroll(to, rows)
+            await enroll(to, rows, generation)
 
 
-async def enroll(to: str, rows: list[dict]):
+async def enroll(to: str, rows: list[dict], generation: int | None = None):
     """Each row's voiceprint (from the recording, when still here) into to's in the people bank and the diarists: those
     bank.pick keeps (alike within their label, not what 我 could have said, at most CAP a click), recorded each in
     the ledger (bank.learn) so that an undo or 不是 takes them back out; a row heard as music (music.py), or with music
@@ -161,6 +165,10 @@ async def enroll(to: str, rows: list[dict]):
     beside it."""
     try:
         if not voiceprints.policy_allows_embed():
+            return
+        if generation is None:
+            generation = voiceprints.clear_generation()
+        elif generation != voiceprints.clear_generation():
             return
         labels, bg = {}, 0  # conv: [(row, voiceprint)]; rows of one rename are one conversation's label
         for r in rows:
@@ -184,6 +192,8 @@ async def enroll(to: str, rows: list[dict]):
             had = db.people().get(to)
             keep = bank.pick([[e for _, e in l] for _, l in ls], had and had[1], (owner_bank() if T().owner is None else T().owner).values())
             with db.tx() as t:
+                if generation != voiceprints.clear_generation(t):
+                    return
                 n = sum(bank.learn(t, to, conv, [l[j] for i2, j in keep if i2 == i]) for i, (conv, l) in enumerate(ls))
             bank.sync(to)
             ws.note(f"{to}：记住了 {n} 句的声纹" + (f"，{k} 句没用上" if (k := sum(map(len, labels.values())) - n) else "")

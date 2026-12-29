@@ -12,7 +12,7 @@ import numpy as np
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, Response
 
-from alldayrec import audio, bank, db, gain, hints, people, person_profiles, selfvoice, speakers, summary, threads
+from alldayrec import audio, bank, db, gain, hints, people, person_identity, person_profiles, selfvoice, speakers, summary, threads
 from alldayrec.core import all_conversations, conversation_rows, find_conversation
 from alldayrec.people import LIKE_MIN, canonical_voice_key, evidence_enabled, name_check, speaker_groups, voice_key
 from alldayrec.person_profiles import latest_speech
@@ -29,13 +29,24 @@ async def names():
     return list(db.names())
 
 
+def _assignment(body: dict, key: str) -> str:
+    try:
+        return person_identity.assignment(body, key)
+    except person_identity.MissingPerson as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except person_identity.Changed as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.post("/api/conversation/{conv_id}/rename")
 async def rename(conv_id: str, body: dict):
     """One label renamed; with a name the conversation has already, a merge; to 我, its voice learnt too (learn_me).
     The answer's undo takes it back (POST /api/speakers/undo); its also, the label's voice in earlier conversations
     still unnamed (earlier) for 一起改 (POST /api/speakers/name with them). With check, a name typed in: nothing renamed
     and {check} when there is a person it may be already (name_check)."""
-    frm, to = body.get("from", ""), (body.get("to") or "").strip()
+    frm, to = body.get("from", ""), _assignment(body, "to")
     try:
         return await people.rename_label(conv_id, frm, to, check=bool(body.get("check")))
     except people.UnknownConversation as exc:
@@ -149,7 +160,7 @@ async def decide_evidence(body: dict):
     for item in current["pair"]:
         if not valid_hint(item, current["name"]) or name_check([(item["conv"], item["label"])], current["name"]):
             raise HTTPException(409, "[speakers_changed] 说话人分组已经变了，刷新页面再试")
-    name = current["name"].strip()
+    name = _assignment({"name": current["name"], "hint": True}, "name")
     check_name(name)
     return await people.name_voices(current["pair"], name)
 
@@ -160,7 +171,7 @@ async def speaker_list(others: bool = False):
     how many other voices there are; ?others=1 the cards of those. Cards as the page shows them (the home uplink is slow:
     whole groups were 706 KB on one instance); GET /api/speakers/{id} has a group whole, its member voices with it."""
     gs = await anyio.to_thread.run_sync(speaker_groups, limiter=threads.DB)
-    extra = {}
+    extra = {} if others else {"identities": person_identity.directory()}
     if not others and evidence_enabled():
         extra["evidence"] = await anyio.to_thread.run_sync(name_evidence, limiter=threads.DB)
     return {**extra, "cards": [{**card(g), "id": g["id"], "name": g["name"], "suggested": [{**card(x), "id": x["id"], "score": x["score"]} for x in g["suggested"]]}
@@ -234,7 +245,7 @@ async def speaker_name(body: dict):
     without a group, or one no longer there (一起改 after a rename), the voices alone; with voices, undo (the rename's
     answer) is taken back by this answer's undo too. The answer comes when the store has it; the voice is learnt after
     (enroll_soon), 我's before it (learn_me)."""
-    to = (body.get("name") or "").strip()
+    to = _assignment(body, "name")
     check_name(to)
     g, vs = None, body.get("voices")
     try:
@@ -386,7 +397,8 @@ async def person(name: str):
     """Everything about one named speaker: their conversations newest first with what they said there, the open todos
     they own (merged as one, as /api/todos/due), and what I promised them."""
     try:
-        return await person_profiles.person(name)
+        profile = await person_profiles.person(name)
+        return {**profile, "identity": person_identity.get_by_name(name)}
     except person_profiles.NoConversations as exc:
         raise HTTPException(404, str(exc)) from exc
 
@@ -400,6 +412,8 @@ async def person_profile(name: str):
         raise HTTPException(404, str(exc)) from exc
     except person_profiles.AnonymousSpeaker as exc:
         raise HTTPException(400, str(exc)) from exc
+    except person_profiles.ProfileChanged as exc:
+        raise HTTPException(409, str(exc)) from exc
     except person_profiles.NoProfileEvidence as exc:
         raise HTTPException(422, str(exc)) from exc
     except HTTPException:

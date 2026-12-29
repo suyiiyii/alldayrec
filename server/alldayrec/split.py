@@ -215,6 +215,8 @@ def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[di
         if not cuts:
             db.put_kv(f"split_checked:{cid}", revision or 0, t)
             return None
+        from alldayrec import memory
+        memory.materialize(t, "summary:" + cid)
         db.invalidate_episodes_for_convs([cid], t)
         c = db.conversation(cid)
         rows = db.conversation_sentences(c)
@@ -280,6 +282,7 @@ def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[di
                 if (voice in m or grp in m) and all(k in m for k in (voice, grp) if k.startswith(cid + "|")):
                     t.execute("INSERT OR IGNORE INTO apart VALUES (?, ?)", (m.get(voice, voice), m.get(grp, grp)))
 
+        memory.relink(t, cid, where)
         for name, body in t.execute("SELECT name, body FROM profiles").fetchall():
             if (new := relink(json.loads(body), cid, where, owner)) != json.loads(body):
                 t.execute("UPDATE profiles SET body = ? WHERE name = ?", (json.dumps(new, ensure_ascii=False), name))

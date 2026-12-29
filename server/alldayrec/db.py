@@ -76,10 +76,6 @@ def blob_f16(e) -> bytes:
 _ANON_SPEAKER_RE = re.compile(r"S(\d+|\?)")
 
 
-def contact_id_for_name(name: str) -> str:
-    return "c_" + hashlib.sha256(name.strip().encode("utf-8")).hexdigest()[:16]
-
-
 def ensure_contact(
     c: sqlite3.Connection,
     name: str,
@@ -96,7 +92,8 @@ def ensure_contact(
         if profile_body is not None and row[1] != profile_body:
             c.execute("UPDATE contacts SET profile_body = ?, updated_at = ? WHERE id = ?", (profile_body, ts, row[0]))
         return row[0]
-    cid = contact_id_for_name(clean)
+    # Keep existing IDs (including the historical name-derived ones) and make only new IDs opaque.
+    cid = "c_" + secrets.token_hex(16)
     alias_list = [r[0] for r in c.execute("SELECT alias FROM aliases WHERE name = ? ORDER BY alias", (clean,)).fetchall()]
     prof = profile_body
     if prof is None:
@@ -108,7 +105,9 @@ def ensure_contact(
         (cid, clean, json.dumps(alias_list, ensure_ascii=False), prof, ts, ts),
     )
     r = c.execute("SELECT id FROM contacts WHERE name = ?", (clean,)).fetchone()
-    return r[0] if r else cid
+    if not r:
+        raise sqlite3.IntegrityError("contact creation failed")
+    return r[0]
 
 
 def sync_contact_aliases(c: sqlite3.Connection, name: str) -> None:
@@ -176,7 +175,8 @@ def _migrate_contacts_and_vault(vault_new: bool) -> None:
     """Idempotently backfill pure-text `contacts` once (gated by `kv['contacts_backfilled_v1']`) and
     losslessly migrate existing biometrics into `voiceprint_vault` when the table is newly created."""
     backfilled = bool(kv("contacts_backfilled_v1"))
-    if backfilled and not vault_new:
+    participants_done = bool(kv("contact_participants_v2"))
+    if backfilled and participants_done and not vault_new:
         return
     ts = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     with tx() as c:
@@ -205,6 +205,17 @@ def _migrate_contacts_and_vault(vault_new: bool) -> None:
                     sync_contact_aliases(c, nm)
             put_kv("contacts_backfilled_v1", True, c)
 
+        # Older single-sentence corrections added participants without a contact. Only scan
+        # this metadata once on upgrade, never rewrite transcripts, voice samples or old ids.
+        if backfilled and not participants_done:
+            for (nm,) in c.execute(
+                "SELECT DISTINCT j.value FROM conversations c,json_each(c.participants) j "
+                "WHERE json_valid(c.participants) AND j.type='text' AND NOT EXISTS "
+                "(SELECT 1 FROM contacts WHERE name=j.value)"
+            ).fetchall():
+                ensure_contact(c, nm, now=ts)
+        if not participants_done:
+            put_kv("contact_participants_v2", True, c)
         if not vault_new:
             return
 
@@ -517,6 +528,8 @@ def _conversation(r: sqlite3.Row) -> dict:
 
 
 def insert_conversation(c: sqlite3.Connection, conv: dict):
+    for label in conv.get("participants") or ():
+        ensure_contact(c, label)
     # OR REPLACE: a same-second id would otherwise abort the finalization transaction and stop the pipeline
     c.execute(f"INSERT OR REPLACE INTO conversations ({','.join(C_COLS)}) VALUES ({','.join('?' * len(C_COLS))})",
               tuple(json.dumps(conv[k], ensure_ascii=False) if k == "participants" else conv.get(k) for k in C_COLS))
@@ -1844,15 +1857,20 @@ def summary(conv_id: str) -> dict | None:
 
 def put_summary(s: dict, c: sqlite3.Connection | None = None):
     def _write(t: sqlite3.Connection):
+        from alldayrec import memory
+
         cid = s["conversation"]
-        old = t.execute("SELECT rowid FROM summaries WHERE conversation = ?", (cid,)).fetchone()
+        old = t.execute("SELECT rowid, status FROM summaries WHERE conversation = ?", (cid,)).fetchone()
         if old:
+            if old[1] == "done":
+                memory.materialize(t, "summary:" + cid)
             search_index.delete_summary_rowid(t, old[0])
         cur = t.execute(
             "INSERT OR REPLACE INTO summaries VALUES (?, ?, ?, ?)",
             (cid, s["status"], s.get("prompt_version"), json.dumps(s, ensure_ascii=False)),
         )
         search_index.index_summary(t, cur.lastrowid, s)
+        memory.sync_summary(t, cid, s)
 
     if c is not None:
         _write(c)
@@ -1868,6 +1886,8 @@ def delete_summary(conv_id: str, c: sqlite3.Connection | None = None):
         if old:
             search_index.delete_summary_rowid(t, old[0])
         t.execute("DELETE FROM summaries WHERE conversation = ?", (conv_id,))
+        from alldayrec import memory
+        memory.retire(t, "summary:" + conv_id)
 
     if c is not None:
         _delete(c)
@@ -2073,7 +2093,9 @@ def merge_same(ids: list[str], model: str | None = None):
 
 def move_todos(c: sqlite3.Connection, ids: dict[str, str]):
     """Todos given new ids (a merge, a split; old to new): their automatic marks, gate verdicts and groups follow."""
+    from alldayrec import memory
     for old, new in ids.items():
+        memory.move_todo(c, old, new)
         c.execute("UPDATE todo_auto SET todo = ?, conv = ? WHERE todo = ?", (new, new.split(":", 1)[0], old))
         c.execute("UPDATE todo_gate SET todo = ?, conv = ? WHERE todo = ?", (new, new.split(":", 1)[0], old))
         c.execute("UPDATE todo_same SET id = ? WHERE id = ?", (new, old))
@@ -2115,7 +2137,7 @@ def sources(ids: set[str]) -> list[dict]:
     return out
 
 
-def mark_todos(ids: list[str], mark: str | None):
+def mark_todos(ids: list[str], mark: str | None, *, actor: str = "user"):
     """Mark these todos done or wrong; None drops their marks (the undo).
     Marks explicitly set or cleared on an active L2 episode todo mirror onto its mapped L1 source_todo_ids,
     and marks set or cleared on an L1 todo mirror onto its active L2 episode todo when all mapped source todos
@@ -2166,6 +2188,7 @@ def mark_todos(ids: list[str], mark: str | None):
                         for r in c.execute(f"SELECT id, mark FROM todo_marks WHERE id IN ({ph})", srcs).fetchall()
                     }
                     states = {cur_marks.get(s) for s in srcs}
+                    mirrored.append(ep_tid)
                     if len(states) == 1:
                         unified_mark = next(iter(states))
                         if unified_mark is None:
@@ -2175,6 +2198,9 @@ def mark_todos(ids: list[str], mark: str | None):
                     else:
                         c.execute("DELETE FROM todo_marks WHERE id = ?", (ep_tid,))
 
+        from alldayrec import memory
+        memory.record_marks(c, resolved, mirrored, actor)
+
 
 def preserve_todos(conv: str, old: list[dict], new: list[dict], c: sqlite3.Connection) -> list[dict]:
     """Pin a uniquely matched action to its old ID; keep unmatched marked actions unchanged. Marks never move.
@@ -2183,7 +2209,8 @@ def preserve_todos(conv: str, old: list[dict], new: list[dict], c: sqlite3.Conne
     hand, an automatic one (todo_auto: its evidence and undo stay shown) or a group of the same (todo_same)."""
     marks = {r[0] for r in c.execute("SELECT id FROM todo_marks WHERE conv = ? UNION SELECT todo FROM todo_auto WHERE conv = ? AND kind != 'seen'"
                                      " UNION SELECT todo FROM todo_gate WHERE conv = ? AND restored_at IS NOT NULL"
-                                     " UNION SELECT id FROM todo_same UNION SELECT head FROM todo_same", (conv, conv, conv))
+                                     " UNION SELECT todo_id FROM memory_items WHERE origin=? AND manual=1 AND todo_id IS NOT NULL"
+                                     " UNION SELECT id FROM todo_same UNION SELECT head FROM todo_same", (conv, conv, conv, "summary:" + conv))
              if r[0].split(":", 1)[0] == conv}
     before = list(zip(todo_ids(conv, old), old))
     after = [{k: v for k, v in t.items() if k not in ("id", "mark")} for t in new]
@@ -2514,9 +2541,14 @@ def profile(name: str) -> dict | None:
 def put_profile(p: dict):
     p = resolve_references(p)
     body = json.dumps(p, ensure_ascii=False)
-    c = conn()
-    c.execute("INSERT OR REPLACE INTO profiles VALUES (?, ?)", (p["name"], body))
-    ensure_contact(c, p["name"], profile_body=body)
+    from alldayrec import memory
+    with tx() as c:
+        person = ensure_contact(c, p["name"], profile_body=body)
+        if person:
+            memory.materialize(c, "profile:" + person)
+        c.execute("INSERT OR REPLACE INTO profiles VALUES (?, ?)", (p["name"], body))
+        if person:
+            memory.sync_profile(c, person, p)
 
 
 def resolve_references(value):
@@ -2938,6 +2970,8 @@ def put_episode(ep: dict, member_ids: list[str], c: sqlite3.Connection | None = 
 
     def _write(t: sqlite3.Connection):
         now = dt.datetime.now().isoformat(timespec="seconds")
+        from alldayrec import memory
+        memory.materialize(t, "episode:" + ep["id"])
         created = ep.get("created_at") or now
         updated = ep.get("updated_at") or now
         t.execute(
@@ -2969,6 +3003,10 @@ def put_episode(ep: dict, member_ids: list[str], c: sqlite3.Connection | None = 
             "INSERT INTO episode_members (episode_id, conv_id, ord) VALUES (?, ?, ?)",
             [(ep["id"], cid, idx) for idx, cid in enumerate(member_ids)],
         )
+        if (ep.get("status") or "active") == "active":
+            memory.sync_summary(t, ep["id"], ep.get("summary") or {}, episode=True)
+        else:
+            memory.retire(t, "episode:" + ep["id"])
 
     if c is not None:
         _write(c)
@@ -2979,6 +3017,9 @@ def put_episode(ep: dict, member_ids: list[str], c: sqlite3.Connection | None = 
 
 def mark_episode_unmerged(ep_id: str, c: sqlite3.Connection | None = None, *, reason: str | None = None) -> str:
     """Mark an L2 episode as unmerged (keeps rows for audit & idempotency)."""
+    if c is None:
+        with tx() as t:
+            return mark_episode_unmerged(ep_id, t, reason=reason)
     now = dt.datetime.now().isoformat(timespec="seconds")
     con = c or conn()
     if reason is not None:
@@ -2991,6 +3032,8 @@ def mark_episode_unmerged(ep_id: str, c: sqlite3.Connection | None = None, *, re
             "UPDATE episodes SET status = 'unmerged', unmerged_at = ?, updated_at = ? WHERE id = ?",
             (now, now, ep_id),
         )
+    from alldayrec import memory
+    memory.retire(con, "episode:" + ep_id)
     return now
 
 
@@ -3368,6 +3411,9 @@ def delete_conversation(conv_id: str) -> dict | None:
                 f"DELETE FROM episode_members WHERE conv_id IN ({id_ph})", all_ids
             ).rowcount
             counts["episodes"] = 0
+
+        from alldayrec import memory
+        memory.purge_sources(t, [*all_ids, *linked_ep_ids])
 
         # 2. Sentences + FTS (sentences_fts, sentences_fts_meta) + drafts
         sent_rows = conversation_records(conv)
