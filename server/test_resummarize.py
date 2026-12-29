@@ -137,7 +137,9 @@ def test_failed_retry_waits_for_this_attempt_before_next_post(tmp_path, monkeypa
 
 def test_new_versions_leave_the_old_media_prompt_outdated(monkeypatch):
     """Old media_view summaries at 19 are redone by both new prompts; polling accepts a higher version than asked."""
-    assert (r.PROMPT_VERSION, r.MEDIA_VERSION) == (22, 23)
+    assert (r.PROMPT_VERSION, r.MEDIA_VERSION) == (24, 25)
+    for old_version in (22, 23):
+        assert r.due(conv("old", old_version)) is None
     old_media = conv("old", 19)
     assert r.due(old_media) is None and r.due(old_media, r.MEDIA_VERSION) is None
     assert r.due(conv("default", r.PROMPT_VERSION)) == "current"

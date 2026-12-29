@@ -1939,9 +1939,42 @@ def _todos(conv: str) -> list[tuple[str, dict]]:
     return list(zip(todo_ids(conv, todos), todos))
 
 
+def revised_todos() -> dict[str, str]:
+    """Current user-edited action text by live ID. A new source or link alone is not a wording change."""
+    c = conn()
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_revisions'").fetchone():
+        return {}  # read-only exports from before the memory schema
+    rows = c.execute(
+        "SELECT m.todo_id,m.text FROM memory_items m WHERE m.kind='todo' AND m.manual=1 AND m.active=1"
+        " AND m.todo_id IS NOT NULL AND EXISTS (SELECT 1 FROM memory_revisions r WHERE r.item_id=m.id"
+        " AND json_extract(r.body,'$.by')='user' AND json_extract(r.body,'$.text')=m.text)")
+    changed, originals = {}, {}
+    for tid, text in rows:
+        cid = tid.partition(":")[0]
+        if cid not in originals:
+            originals[cid] = dict(_todos(cid))
+            if not originals[cid] and episodes_enabled() and (ep := episode(cid)) and ep["status"] == "active":
+                ts = (ep.get("summary") or {}).get("todos") or []
+                originals[cid] = dict(zip(todo_ids(cid, ts), ts))
+        original = originals[cid].get(tid)
+        if original and original.get("text") != text:
+            changed[tid] = text
+    return changed
+
+
+def todo_revision(tid: str, edits: dict[str, str]) -> dict:
+    return {"text": edits[tid], "revised": True} if tid in edits else {}
+
+
 def todo_by_text(conv: str, text: str) -> tuple[str, dict] | None:
-    """Id and todo of conv's summary with this text (the recaps before ids, the marks before todo_marks name one by it)."""
-    return next(((i, t) for i, t in _todos(conv) if t.get("text") == text), None)
+    """Match the current displayed wording only. An ambiguous name must not mark an arbitrary action."""
+    rows = _todos(conv)
+    if not rows and episodes_enabled() and (ep := episode(conv)) and ep["status"] == "active":
+        ts = (ep.get("summary") or {}).get("todos") or []
+        rows = list(zip(todo_ids(conv, ts), ts))
+    edits = revised_todos()
+    hits = [(i, {**t, **todo_revision(i, edits)}) for i, t in rows if edits.get(i, t.get("text")) == text]
+    return hits[0] if len(hits) == 1 else None
 
 
 def todo(id: str) -> dict | None:
@@ -1967,9 +2000,28 @@ def resolve_todo(id: str) -> str:
     return id
 
 
+def _dismissed(c: sqlite3.Connection) -> dict[str, str]:
+    """Map to dismissal time. Read-only exports can predate this table."""
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='todo_dismissals'").fetchone():
+        return {}
+    return dict(c.execute("SELECT id, at FROM todo_dismissals"))
+
+
+def _marked(c: sqlite3.Connection) -> dict[str, str]:
+    return dict(c.execute("SELECT id, mark FROM todo_marks"))
+
+
 def closed_todos() -> dict[str, str]:
-    """Id to mark (done, wrong) of the marked todos: they leave the due list and the recaps."""
-    return {r[0]: r[1] for r in conn().execute("SELECT id, mark FROM todo_marks")}
+    """Direct user actions for display. Dismissal is never evidence of completion."""
+    c = conn()
+    return dict.fromkeys(_dismissed(c), "dismiss") | _marked(c)
+
+
+def todo_outcome(state: str | None) -> str:
+    """A manual completion is a historical mark, possibly from the original bulk-clear UI."""
+    if state == "done":
+        return "user_marked_done"
+    return state if state in ("auto_done", "auto_dropped") else "unknown"
 
 
 def wrong_todos(device: str | None, n: int = 20) -> list[dict]:
@@ -2009,10 +2061,15 @@ def auto_marks() -> dict[str, dict]:
     """Todo id to its standing automatic mark (a todo_auto row): the newest not undone that closes it, else the newest
     hint; a group's (todo_same) stands for each of its todos. A group with a todo marked by hand (todo_marks) has none:
     a mark always beats an automatic one."""
-    marks, same, by = closed_todos(), same_todos(), {}
+    marks, same, by = _marked(conn()), same_todos(), {}
+    edited_groups = {same.get(i, i) for i in revised_todos()}
+    rank = {"hint": 0, "stale": 1, "done": 2, "dropped": 2}
     for r in conn().execute("SELECT * FROM todo_auto WHERE undone_at IS NULL AND kind != 'seen' ORDER BY at, rowid"):
         h = same.get(r["todo"], r["todo"])
-        if r["kind"] in CLOSE or by.get(h, {}).get("kind") not in CLOSE:
+        if h in edited_groups:
+            continue
+        # A timer or weak hint cannot replace an evidenced resolution, even if it arrives later.
+        if h not in by or rank[r["kind"]] >= rank[by[h]["kind"]]:
             by[h] = dict(r)
     groups, out = _groups(same), {}
     for h, r in by.items():
@@ -2021,16 +2078,31 @@ def auto_marks() -> dict[str, dict]:
     return out
 
 
-def shut_todos() -> dict[str, str]:
-    """Id to why each closed todo is closed: its mark (done, wrong) or an automatic one (auto_done, auto_dropped,
-    auto_stale); a group's for each of its todos. Closed todos leave the due list, the recaps and the resolve pass."""
-    marks, same = closed_todos(), same_todos()
-    out = {i: "auto_" + r["kind"] for i, r in auto_marks().items() if r["kind"] in CLOSE}
+def _todo_states(*, include_hidden: bool) -> dict[str, str]:
+    """Expand the effective state to every member. User result marks override automatic evidence."""
+    marks, same = _marked(conn()), same_todos()
     groups = _groups(same)
+    out = {i: "auto_" + r["kind"] for i, r in auto_marks().items()
+           if r["kind"] in ("done", "dropped") or include_hidden and r["kind"] == "stale"}
+    if include_hidden:
+        for i in _dismissed(conn()):
+            for k in groups.get(same.get(i, i), {i}):
+                if out.get(k) not in ("auto_done", "auto_dropped"):
+                    out[k] = "dismiss"
     for i, m in marks.items():
         for k in groups.get(same.get(i, i), {i}):
             out[k] = marks.get(k, m)
     return out
+
+
+def fulfillment_todos() -> dict[str, str]:
+    """Result marks for evidence processing. Hidden promises can still receive subsequent evidence."""
+    return _todo_states(include_hidden=False)
+
+
+def shut_todos() -> dict[str, str]:
+    """Reasons to exclude a todo from due lists and recaps. Use todo_outcome for questions about results."""
+    return _todo_states(include_hidden=True)
 
 
 def auto_view(r: dict | None) -> dict | None:
@@ -2051,10 +2123,10 @@ def add_auto(rows: list[dict]) -> list[dict]:
     later than the one undone; stale only once."""
     took = []
     with tx() as c:
-        marks, same = closed_todos(), same_todos()
+        marks, same, edits = _marked(c), same_todos(), revised_todos()
         for r in rows:
             ids = group_of(r["todo"], same)
-            if ids & marks.keys():
+            if ids & marks.keys() or ids & edits.keys():
                 continue
             q = ",".join("?" * len(ids))
             had = c.execute(f"SELECT kind, at_said, undone_at FROM todo_auto WHERE todo IN ({q}) AND kind != 'seen'", (*ids,)).fetchall()
@@ -2083,6 +2155,8 @@ def merge_same(ids: list[str], model: str | None = None):
     with tx() as c:
         same = same_todos()
         heads = {same.get(i, i) for i in ids}
+        if any(same.get(i, i) in heads for i in revised_todos()):
+            return
         groups = _groups(same)
         all_ids = set(ids).union(*(groups.get(h, {h}) for h in heads))
         head = min(all_ids)
@@ -2096,6 +2170,7 @@ def move_todos(c: sqlite3.Connection, ids: dict[str, str]):
     from alldayrec import memory
     for old, new in ids.items():
         memory.move_todo(c, old, new)
+        c.execute("UPDATE todo_dismissals SET id = ?, conv = ? WHERE id = ?", (new, new.split(":", 1)[0], old))
         c.execute("UPDATE todo_auto SET todo = ?, conv = ? WHERE todo = ?", (new, new.split(":", 1)[0], old))
         c.execute("UPDATE todo_gate SET todo = ?, conv = ? WHERE todo = ?", (new, new.split(":", 1)[0], old))
         c.execute("UPDATE todo_same SET id = ? WHERE id = ?", (new, old))
@@ -2137,69 +2212,103 @@ def sources(ids: set[str]) -> list[dict]:
     return out
 
 
-def mark_todos(ids: list[str], mark: str | None, *, actor: str = "user"):
-    """Mark these todos done or wrong; None drops their marks (the undo).
-    Marks explicitly set or cleared on an active L2 episode todo mirror onto its mapped L1 source_todo_ids,
-    and marks set or cleared on an L1 todo mirror onto its active L2 episode todo when all mapped source todos
-    for that episode item share the same mark state."""
-    resolved: list[str] = []
-    mirrored: list[str] = []
-    touched_l1: list[str] = []
-    ep_on = episodes_enabled()
-    for raw_id in ids:
-        cid = raw_id.split(":", 1)[0]
-        if ep_on and (ep := episode(cid)) and ep.get("status") == "active":
-            resolved.append(raw_id)
-            ts = (ep.get("summary") or {}).get("todos") or []
-            matched = next((t for tid, t in zip(todo_ids(ep["id"], ts), ts) if tid == raw_id), None)
-            for src_id in (matched or {}).get("source_todo_ids") or []:
-                if isinstance(src_id, str) and ":" in src_id:
-                    mirrored.append(resolve_todo(src_id))
-        else:
-            r_id = resolve_todo(raw_id)
-            resolved.append(r_id)
-            touched_l1.append(r_id)
-    all_ids = list(dict.fromkeys(resolved + mirrored))
-    with tx() as c:
-        now = dt.datetime.now().isoformat(timespec="seconds")
-        if mark is None:
-            c.executemany("DELETE FROM todo_marks WHERE id = ?", [(i,) for i in all_ids])
-        else:
-            c.executemany("INSERT OR REPLACE INTO todo_marks VALUES (?, ?, ?, ?)", [(i, i.split(":", 1)[0], mark, now) for i in all_ids])
+class MarkConflict(ValueError):
+    """The client is trying to dismiss a result or undo a mark that has changed."""
 
-        # Bidirectional sync: L1 -> active Episode todo when all mapped source_todo_ids share the same mark state
-        if ep_on and touched_l1:
-            touched_set = set(touched_l1)
-            seen_eps: set[str] = set()
-            for l1_tid in touched_l1:
-                l1_cid = l1_tid.split(":", 1)[0]
-                ep = episode_for_conversation(l1_cid, active_only=True, c=c)
+
+def set_todo_mark(c: sqlite3.Connection, tid: str, mark: str | None, at: str):
+    """The caller owns the transaction. A visibility action must never overwrite a result."""
+    cid = tid.partition(":")[0]
+    if mark == "dismiss":
+        c.execute("INSERT OR IGNORE INTO todo_dismissals (id,conv,at) SELECT ?,?,? "
+                  "WHERE NOT EXISTS (SELECT 1 FROM todo_marks WHERE id=?)", (tid, cid, at, tid))
+    else:
+        c.execute("DELETE FROM todo_dismissals WHERE id=?", (tid,))
+        if mark is None:
+            c.execute("DELETE FROM todo_marks WHERE id=?", (tid,))
+        else:
+            c.execute("INSERT OR REPLACE INTO todo_marks VALUES (?,?,?,?)", (tid, cid, mark, at))
+
+
+def restore_episode_marks(c: sqlite3.Connection, ep: dict):
+    """Sync marks to their original sources on unmerge, including a structural invalidation."""
+    eid = ep["id"]
+    marks = {r[0]: (r[1], r[2]) for r in c.execute(
+        "SELECT id,'dismiss',at FROM todo_dismissals WHERE conv=? UNION ALL "
+        "SELECT id,mark,at FROM todo_marks WHERE conv=?", (eid, eid))}
+    todos = (ep.get("summary") or {}).get("todos") or []
+    for tid, t in zip(todo_ids(eid, todos), todos):
+        if tid in marks:
+            for source in t.get("source_todo_ids") or []:
+                if isinstance(source, str) and ":" in source:
+                    set_todo_mark(c, resolve_todo(source), *marks[tid])
+
+
+def mark_todos(ids: list[str], mark: str | None, *, actor: str = "user", if_mark: str | None = None):
+    """Set a user result or dismiss from reminders, mirroring through current episode membership.
+    Resolve aliases and check conditional undo under the same write lock as the update."""
+    with tx(durable=True) as c:
+        before = closed_todos()
+        direct = list(dict.fromkeys(resolve_todo(i) for i in ids))
+        if if_mark is not None and any(before.get(i) != if_mark or not todo(i) for i in direct):
+            raise MarkConflict("mark changed")
+        same = same_todos()
+        groups = _groups(same)
+        targets = dict.fromkeys(direct, mark)
+        ep_on = episodes_enabled()
+        # A grouped reminder has a single dismissal. Its other mentions must stay reversible as well.
+        # Completing it explicitly clears dismissals but does not assign a result to another source.
+        pending = list(direct)
+        while pending:
+            tid = pending.pop()
+            value = targets[tid]
+            if value == "dismiss" and before.get(tid) in ("done", "wrong"):
+                raise MarkConflict("already marked")
+            if if_mark == "dismiss" and before.get(tid) in ("done", "wrong"):
+                raise MarkConflict("source mark changed")
+            for peer in groups.get(same.get(tid, tid), ()):
+                if peer not in targets and (value == "dismiss" or before.get(peer) == "dismiss"):
+                    targets[peer] = "dismiss" if value == "dismiss" else None
+                    pending.append(peer)
+            cid = tid.partition(":")[0]
+            if not ep_on or not (ep := episode(cid, c)) or ep["status"] != "active":
+                continue
+            ts = (ep.get("summary") or {}).get("todos") or []
+            matched = next((t for key, t in zip(todo_ids(cid, ts), ts) if key == tid), {})
+            for source in matched.get("source_todo_ids") or []:
+                if not isinstance(source, str) or ":" not in source:
+                    continue
+                src = resolve_todo(source)
+                if src not in targets:
+                    targets[src] = value
+                    pending.append(src)
+
+        now = dt.datetime.now().isoformat(timespec="microseconds")
+        for tid, value in targets.items():
+            set_todo_mark(c, tid, value, now)
+        # An L2 item inherits a value only if all of its source items agree.
+        if ep_on:
+            after = before | targets
+            seen_eps = set()
+            for cid in {tid.partition(":")[0] for tid in targets}:
+                ep = episode_for_conversation(cid, active_only=True, c=c)
                 if not ep or ep["id"] in seen_eps:
                     continue
                 seen_eps.add(ep["id"])
-                ep_ts = (ep.get("summary") or {}).get("todos") or []
-                for ep_tid, ep_t in zip(todo_ids(ep["id"], ep_ts), ep_ts):
-                    srcs = [resolve_todo(s) for s in (ep_t.get("source_todo_ids") or []) if isinstance(s, str) and ":" in s]
-                    if not srcs or not (touched_set & set(srcs)):
+                ts = (ep.get("summary") or {}).get("todos") or []
+                for tid, item in zip(todo_ids(ep["id"], ts), ts):
+                    srcs = {resolve_todo(s) for s in item.get("source_todo_ids") or []
+                            if isinstance(s, str) and ":" in s}
+                    if not srcs.intersection(targets):
                         continue
-                    ph = ",".join("?" * len(srcs))
-                    cur_marks = {
-                        r[0]: r[1]
-                        for r in c.execute(f"SELECT id, mark FROM todo_marks WHERE id IN ({ph})", srcs).fetchall()
-                    }
-                    states = {cur_marks.get(s) for s in srcs}
-                    mirrored.append(ep_tid)
-                    if len(states) == 1:
-                        unified_mark = next(iter(states))
-                        if unified_mark is None:
-                            c.execute("DELETE FROM todo_marks WHERE id = ?", (ep_tid,))
-                        else:
-                            c.execute("INSERT OR REPLACE INTO todo_marks VALUES (?, ?, ?, ?)", (ep_tid, ep["id"], unified_mark, now))
-                    else:
-                        c.execute("DELETE FROM todo_marks WHERE id = ?", (ep_tid,))
+                    values = {after.get(s) for s in srcs}
+                    value = next(iter(values)) if len(values) == 1 else None
+                    if after.get(tid) != value:
+                        set_todo_mark(c, tid, value, now)
+                        targets[tid] = value
 
         from alldayrec import memory
-        memory.record_marks(c, resolved, mirrored, actor)
+        memory.record_marks(c, direct, [i for i in targets if i not in direct], actor)
 
 
 def preserve_todos(conv: str, old: list[dict], new: list[dict], c: sqlite3.Connection) -> list[dict]:
@@ -2208,9 +2317,10 @@ def preserve_todos(conv: str, old: list[dict], new: list[dict], c: sqlite3.Conne
     so a removed action's ID (including a cached recap's) cannot be reused by another action. A mark here is one by
     hand, an automatic one (todo_auto: its evidence and undo stay shown) or a group of the same (todo_same)."""
     marks = {r[0] for r in c.execute("SELECT id FROM todo_marks WHERE conv = ? UNION SELECT todo FROM todo_auto WHERE conv = ? AND kind != 'seen'"
+                                     " UNION SELECT id FROM todo_dismissals WHERE conv = ?"
                                      " UNION SELECT todo FROM todo_gate WHERE conv = ? AND restored_at IS NOT NULL"
                                      " UNION SELECT todo_id FROM memory_items WHERE origin=? AND manual=1 AND todo_id IS NOT NULL"
-                                     " UNION SELECT id FROM todo_same UNION SELECT head FROM todo_same", (conv, conv, conv, "summary:" + conv))
+                                     " UNION SELECT id FROM todo_same UNION SELECT head FROM todo_same", (conv, conv, conv, conv, "summary:" + conv))
              if r[0].split(":", 1)[0] == conv}
     before = list(zip(todo_ids(conv, old), old))
     after = [{k: v for k, v in t.items() if k not in ("id", "mark")} for t in new]
@@ -2266,14 +2376,16 @@ def undo_todo_rename(conv: str, changed: dict, to: str, c: sqlite3.Connection):
     put_summary(s, c)
 
 
-def todo_view(conv: dict, s: dict, i: str, t: dict, closed: dict, al: dict, auto: dict) -> dict:
+def todo_view(conv: dict, s: dict, i: str, t: dict, closed: dict, al: dict, auto: dict,
+              edits: dict[str, str] | None = None) -> dict:
     """A todo as the pages show it: with its id and mark, the sentence it came from, whom it is to (an alias as its
     person; none given: the others in the conversation), the conversation's title and start, and its automatic mark
     (auto: auto_marks'): a hint as done_hint, one that closes it as auto."""
+    edits = revised_todos() if edits is None else edits
     to, a = al.get(t.get("to"), t.get("to")), auto.get(i)
     return {"id": i, "mark": closed.get(i), "done_hint": auto_view(a) if a and a["kind"] == "hint" else None,
             "auto": auto_view(a) if a and a["kind"] in CLOSE else None, "conv": conv["id"], "text": t.get("text"), "to": t.get("to"),
-            **{k: t.get(k) for k in ("due", "due_date", "due_certainty", "at", "quote")}, "title": s.get("title"), "start": conv["start"],
+            **todo_revision(i, edits), **{k: t.get(k) for k in ("due", "due_date", "due_certainty", "at", "quote")}, "title": s.get("title"), "start": conv["start"],
             "with": [to] if to else [al.get(p, p) for p in conv["participants"] if p not in ("我", "S?")]}
 
 
@@ -2286,6 +2398,7 @@ def due_todos(day: str) -> list[dict]:
     their episode's deduplicated todos."""
     closed, shut, folded, al, auto, same, newest = closed_todos(), shut_todos(), folded_todos(), aliases(), auto_marks(), same_todos(), {}
     member_map = active_episode_member_map()
+    edits = revised_todos()
     for r in conn().execute("SELECT c.*, s.body FROM summaries s JOIN conversations c ON c.id = s.conversation"
                             " WHERE s.prompt_version >= 8 AND s.status = 'done'"):
         conv = _conversation(r)
@@ -2294,7 +2407,7 @@ def due_todos(day: str) -> list[dict]:
         s = json.loads(r["body"])
         for i, t in visible_todos(conv["id"], s.get("todos") or [], folded=folded):
             said = t.get("at") or conv["start"]
-            if t.get("owner") == "我" and t.get("due_date") and i not in shut and said > newest.get(h := same.get(i, i), ("",))[0]:
+            if not t.get("unsupported") and t.get("owner") == "我" and t.get("due_date") and i not in shut and said > newest.get(h := same.get(i, i), ("",))[0]:
                 newest[h] = (said, conv, s, i, t)
     if episodes_enabled():
         for ep in episodes(status="active"):
@@ -2304,7 +2417,7 @@ def due_todos(day: str) -> list[dict]:
                 if i in folded:
                     continue
                 said = t.get("at") or ep["start"]
-                if t.get("owner") == "我" and t.get("due_date") and i not in shut and said > newest.get(h := same.get(i, i), ("",))[0]:
+                if not t.get("unsupported") and t.get("owner") == "我" and t.get("due_date") and i not in shut and said > newest.get(h := same.get(i, i), ("",))[0]:
                     newest[h] = (said, ep, s, i, t)
     out = []
     for h, (_, conv, s, i, t) in newest.items():
@@ -2315,10 +2428,44 @@ def due_todos(day: str) -> list[dict]:
                 extra["episode_id"] = conv["id"]
                 if t.get("source_conv"):
                     extra["source_conv"] = t["source_conv"]
-            out.append({**todo_view(conv, s, i, t, closed, al, auto), **extra, "age_days": age,
+            out.append({**todo_view(conv, s, i, t, closed, al, auto, edits), **extra, "age_days": age,
                         "stale": age > (3 if any(w in (t.get("due") or "") for w in SAME_DAY) else 7),
                         **({"sources": sources(group_of(h, same))} if h in same.values() else {})})
     return sorted(out, key=lambda t: (t["due_date"], t["conv"]))
+
+
+def dismissed_todos() -> list[dict]:
+    """User-hidden reminders, latest first. Keep the individual origin reachable after a partial episode undo."""
+    marked, auto, al, same = closed_todos(), auto_marks(), aliases(), same_todos()
+    hidden = _dismissed(conn())
+    edits = revised_todos()
+    members = active_episode_member_map()
+    groups = _groups(same)
+    mirrored = set()
+    for eid in set(members.values()) & {tid.partition(":")[0] for tid in hidden}:
+        ep = episode(eid)
+        todos = ((ep or {}).get("summary") or {}).get("todos") or []
+        for tid, t in zip(todo_ids(eid, todos), todos):
+            if tid in hidden:
+                mirrored.update(t.get("source_todo_ids") or [])
+    out = {}
+    for tid, at in sorted(hidden.items(), key=lambda x: x[1], reverse=True):
+        head = same.get(tid, tid)
+        if tid in mirrored or head in out or marked.get(tid) != "dismiss":
+            continue
+        if not (t := todo(tid)):
+            continue
+        cid = tid.partition(":")[0]
+        if episodes_enabled() and (ep := episode(cid)) and ep["status"] == "active":
+            row = {**todo_view(ep, ep.get("summary") or {}, tid, t, marked, al, auto, edits), "episode_id": cid}
+        elif conv := conversation(cid):
+            row = todo_view(conv, summary(cid) or {}, tid, t, marked, al, auto, edits)
+        else:
+            continue
+        out[head] = {**row, "owner": t.get("owner"), "dismissed_at": at}
+        if head in groups:
+            out[head]["sources"] = sources(groups[head])
+    return list(out.values())
 
 
 def auto_todos(since: str) -> list[dict]:
@@ -2327,15 +2474,16 @@ def auto_todos(since: str) -> list[dict]:
     active episode member L1 todos are excluded when episodes is on."""
     closed, folded, al, auto, same, out = closed_todos(), folded_todos(), aliases(), auto_marks(), same_todos(), {}
     member_map = active_episode_member_map()
+    edits = revised_todos()
     for i, r in auto.items():
         cid = i.split(":", 1)[0]
         if cid in member_map:
             continue
         if r["kind"] in CLOSE and r["at"] >= since and i not in folded and (h := same.get(i, i)) not in out and (t := todo(i)) is not None:
             if episodes_enabled() and (ep := episode(cid)) and ep.get("status") == "active":
-                out[h] = {**todo_view(ep, ep.get("summary") or {}, i, t, closed, al, auto), "episode_id": ep["id"], "owner": t.get("owner")}
+                out[h] = {**todo_view(ep, ep.get("summary") or {}, i, t, closed, al, auto, edits), "episode_id": ep["id"], "owner": t.get("owner")}
             elif c := conversation(cid):
-                out[h] = {**todo_view(c, summary(c["id"]) or {}, i, t, closed, al, auto), "owner": t.get("owner")}
+                out[h] = {**todo_view(c, summary(c["id"]) or {}, i, t, closed, al, auto, edits), "owner": t.get("owner")}
             else:
                 continue
             if len(g := group_of(i, same)) > 1:
@@ -3070,22 +3218,7 @@ def invalidate_episodes_for_convs(conv_ids, c: sqlite3.Connection) -> list[dict]
         if not ep or ep.get("status") != "active":
             continue
         member_ids = list(ep.get("member_ids") or [])
-        ep_todos = (ep.get("summary") or {}).get("todos") or []
-        ep_marks = {
-            r[0]: (r[1], r[2])
-            for r in c.execute("SELECT id, mark, at FROM todo_marks WHERE conv = ?", (ep_id,)).fetchall()
-        }
-        for tid, td in zip(todo_ids(ep_id, ep_todos), ep_todos):
-            if tid not in ep_marks:
-                continue
-            mk, at = ep_marks[tid]
-            for src_id in td.get("source_todo_ids") or []:
-                if isinstance(src_id, str) and ":" in src_id:
-                    resolved = resolve_todo(src_id)
-                    c.execute(
-                        "INSERT OR REPLACE INTO todo_marks VALUES (?, ?, ?, ?)",
-                        (resolved, resolved.split(":", 1)[0], mk, at),
-                    )
+        restore_episode_marks(c, ep)
         mark_episode_unmerged(ep_id, c, reason="invalidated_by_l1_mutation")
         for mid in member_ids:
             put_kv(f"episode_checked:{mid}", None, c)
@@ -3524,7 +3657,7 @@ def delete_conversation(conv_id: str) -> dict | None:
         # 8. Todo tables (conv IDs + deleted episode IDs): exact substr prefix matching (safe against '_' / '%')
         todo_owners = list(dict.fromkeys([*all_ids, *linked_ep_ids]))
         own_ph = ",".join("?" * len(todo_owners))
-        for tbl, col in (("todo_marks", "id"), ("todo_auto", "todo"), ("todo_gate", "todo")):
+        for tbl, col in (("todo_marks", "id"), ("todo_dismissals", "id"), ("todo_auto", "todo"), ("todo_gate", "todo")):
             for (tid,) in t.execute(f"SELECT DISTINCT {col} FROM {tbl} WHERE conv IN ({own_ph})", todo_owners).fetchall():
                 conv_todo_ids.add(tid)
         for oid in todo_owners:
@@ -3537,6 +3670,7 @@ def delete_conversation(conv_id: str) -> dict | None:
                 if tid.startswith(pref):
                     conv_todo_ids.add(tid)
 
+        t.execute(f"DELETE FROM todo_dismissals WHERE conv IN ({own_ph})", todo_owners)
         tm_del = t.execute(f"DELETE FROM todo_marks WHERE conv IN ({own_ph})", todo_owners).rowcount
         ta_del = t.execute(
             f"DELETE FROM todo_auto WHERE conv IN ({own_ph}) OR src IN ({own_ph})", [*todo_owners, *todo_owners]
@@ -3546,6 +3680,7 @@ def delete_conversation(conv_id: str) -> dict | None:
         for oid in todo_owners:
             pref = f"{oid}:"
             plen = len(pref)
+            t.execute("DELETE FROM todo_dismissals WHERE substr(id, 1, ?) = ?", (plen, pref))
             tm_del += t.execute("DELETE FROM todo_marks WHERE substr(id, 1, ?) = ?", (plen, pref)).rowcount
             ta_del += t.execute("DELETE FROM todo_auto WHERE substr(todo, 1, ?) = ?", (plen, pref)).rowcount
             tg_del += t.execute("DELETE FROM todo_gate WHERE substr(todo, 1, ?) = ?", (plen, pref)).rowcount
@@ -3556,6 +3691,7 @@ def delete_conversation(conv_id: str) -> dict | None:
         if conv_todo_ids:
             tlist = sorted(conv_todo_ids)
             tph = ",".join("?" * len(tlist))
+            t.execute(f"DELETE FROM todo_dismissals WHERE id IN ({tph})", tlist)
             tm_del += t.execute(f"DELETE FROM todo_marks WHERE id IN ({tph})", tlist).rowcount
             ta_del += t.execute(f"DELETE FROM todo_auto WHERE todo IN ({tph})", tlist).rowcount
             tg_del += t.execute(f"DELETE FROM todo_gate WHERE todo IN ({tph})", tlist).rowcount

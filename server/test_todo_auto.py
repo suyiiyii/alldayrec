@@ -274,11 +274,10 @@ def test_put_off_due_counts(store, monkeypatch):
 
 
 @pytest.mark.parametrize("said,kind,want", [("报告还没发", "hint", "hint"), ("I will send the report tomorrow", "seen", "seen"),
-                                            ("报告昨天发给老王了", "done", "done"), ("报告应该已经发了吧", "done", "done"),
-                                            ("报告并未发出", "done", "done"), ("快递到了", "done", "hint")])
-def test_tone_is_the_models(said, kind, want):
-    """The tone of a sentence is the model's call (no word list): its hint or seen stays, its done stays done, a denial
-    too (the prompt's counter-examples, measured on the test instance); only a sentence with nothing of the task hints."""
+                                            ("报告昨天发给老王了", "done", "done"), ("报告应该已经发了吧", "done", "hint"),
+                                            ("报告并未发出", "done", "seen"), ("快递到了", "done", "hint")])
+def test_model_cannot_close_on_a_denial_or_a_guess(said, kind, want):
+    """Negative and uncertain evidence can only weaken a judgment, never upgrade it."""
     rows = [dict(id="r0", start="2026-11-03T10:00:00.000", speaker="我", text=said)]
     cands = [({"id": A}, "t1", {"owner": "我", "text": "发报告 report", "to": "老王"})]
     found, _ = todo_auto.judged({"id": B}, rows, cands, [], {"todos": [{"n": 1, "kind": kind, "s": "s1", "reason": "r"}]}, "m")
@@ -324,3 +323,67 @@ def test_split_and_fallback_keep_undo(tmp_path, monkeypatch):
         db.put_summary(old, t)  # what the worker's fallback does when the summary fails
     db.init()
     assert db.conn().execute("SELECT count(*) FROM todo_auto").fetchone()[0] == 1 and not db.done_hints()
+
+
+@pytest.mark.parametrize("hide", ["dismiss", "auto_stale"])
+def test_later_evidence_can_resolve_a_hidden_promise_without_renewing_a_reminder(store, monkeypatch, hide):
+    tid = store["report"]
+    if hide == "dismiss":
+        db.mark_todos([tid], "dismiss")
+    else:
+        todo_auto.age_out("2026-11-10")
+    assert db.shut_todos()[tid] == hide
+    assert db.todo_outcome(db.shut_todos()[tid]) == "unknown"
+    assert tid not in db.fulfillment_todos()
+    reply(monkeypatch, {"todos": []})
+    run(B)
+    assert db.shut_todos()[tid] == hide and tid not in db.fulfillment_todos()
+    reply(monkeypatch, {"todos": [{"n": 1, "kind": "done", "s": "s2"}]})
+    run(B)
+    assert db.fulfillment_todos()[tid] == "auto_done"
+    assert db.auto_marks()[tid]["sentence"] == f"{B}-1"
+    assert tid not in {t["id"] for t in db.due_todos("2026-11-11")}
+
+
+def test_resolve_rechecks_the_prior_action_after_a_delayed_rewrite(store):
+    conv_b = db.conversation(B)
+    cands, own = todo_auto.candidates(conv_b)
+    old = db.summary(A)
+    old["todos"][0]["text"] = "验收报告"
+    db.put_summary(old)
+    proposed = {"todos": [{"n": 1, "kind": "done", "s": "s2"}], "same": [[1, 5]]}
+    assert not todo_auto.keep(conv_b, rows(B), cands, own, proposed, {"model": "stub"})
+    assert not db.auto_marks() and not db.same_todos()
+
+
+def test_same_object_cannot_merge_different_phases_or_steps(store):
+    s = db.summary(A)
+    s["todos"] = [todo(text, "10:00:01", to="客户")
+                  for text in ("把初稿发给客户", "把定稿发给客户", "验收定稿", "提交定稿")]
+    db.put_summary(s)
+    draft, final, acceptance, delivery = db.todo_ids(A, s["todos"])
+    assert not todo_auto.same_ok({draft, final})
+    assert not todo_auto.same_ok({final, acceptance})
+    assert todo_auto.same_ok({final, delivery})
+
+
+@pytest.mark.parametrize("change", ["text", "citation"])
+def test_recheck_memory_revision_in_candidates_and_at_commit(store, change):
+    from alldayrec import memory
+
+    conv_b = db.conversation(B)
+    cands, own = todo_auto.candidates(conv_b)
+    tid = store["report"]
+    item, = memory.lookup(id=tid)
+    patch = {"text": "复核报告"} if change == "text" else {"sources": [{"conversation": B}]}
+    memory.edit(dict(id=item["id"], revision=item["revision"], **patch))
+    fresh, _ = todo_auto.candidates(conv_b)
+    proposed = {"todos": [{"n": 1, "kind": "done", "s": "s2"}], "same": [[1, 5]]}
+    took = todo_auto.keep(conv_b, rows(B), cands, own, proposed, {"model": "stub"})
+    if change == "text":
+        assert tid not in {i for _, i, t in fresh}
+        assert not took and not db.same_todos() and not db.auto_marks()
+        assert memory.lookup(id=tid)[0]["text"] == "复核报告"
+    else:
+        assert tid in {i for _, i, t in fresh}
+        assert took[0]["kind"] == "done" and db.group_of(tid) == {tid, store["again"]}

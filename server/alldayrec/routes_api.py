@@ -550,10 +550,13 @@ async def recap_get(date: str = ""):
     else:
         closed, shut, folded, al, auto, todos = db.closed_todos(), db.shut_todos(), db.folded_todos(), db.aliases(), db.auto_marks(), []
         member_map = db.active_episode_member_map()
+        edits = db.revised_todos()
         for x in r.get("todos") or []:
+            if x.get("id") in shut or x.get("id") in folded:
+                continue
             xc = x["conv"]
-            if xc in member_map:
-                continue  # member L1 todo superseded by its active L2 episode
+            if xc in member_map or x.get("unsupported"):
+                continue  # superseded by an active episode or missing evidence
             ep = db.episode(xc) if episodes.enabled() else None
             if ep and ep.get("status") == "active":
                 c, s = ep, ep.get("summary") or {}
@@ -567,9 +570,11 @@ async def recap_get(date: str = ""):
                 matches = [(i, t) for i, t in pairs if t.get("owner") == "我" and t.get("text") == x["text"]
                            and all(t.get(k) == x[k] for k in ("to", "due") if k in x)]
             if c and len(matches) == 1:
-                if matches[0][1].get("owner") != "我":  # a resolved action owned by someone else is not an orphan of mine
+                if matches[0][1].get("owner") != "我" or matches[0][1].get("unsupported"):
                     continue
-                v = {**x, **db.todo_view(c, s, *matches[0], closed, al, auto)}
+                v = {**x, **db.todo_view(c, s, *matches[0], closed, al, auto, edits)}
+                if v.get("revised"):
+                    v["short"] = v["text"]
                 if c.get("kind") == "episode":
                     v["episode_id"] = c["id"]
             else:
@@ -600,16 +605,18 @@ async def recap_get(date: str = ""):
 
 @router.get("/api/todos/due")
 async def todos_due():
-    """My todos due today or before, not marked done or wrong, with how stale each is (db.due_todos)."""
+    """My dated reminders due today or earlier, excluding dismissed, folded and closed items."""
     return db.due_todos(dt.date.today().isoformat())
 
 
-MARKS = ("done", "wrong")
+MARKS = ("done", "wrong", "dismiss")
 
 
 @router.get("/api/todos/auto")
-async def todos_auto(days: int = 14):
-    """The todos closed automatically in the last days (db.auto_todos), anyone's: why, and the sentence."""
+async def todos_auto(days: int = 14, dismissed: bool = False):
+    """Recent automatic decisions. Set dismissed=true to list user-dismissed reminders of any age instead."""
+    if dismissed:
+        return db.dismissed_todos()
     return db.auto_todos((dt.datetime.now() - dt.timedelta(days=days)).isoformat(timespec="seconds"))
 
 
@@ -621,33 +628,43 @@ async def todo_auto_undo(todo_id: str):
     return {"id": todo_id, "undone": db.undo_auto(todo_id)}
 
 
+def _mark_todos(ids, mark, if_mark=None):
+    if mark not in (*MARKS, None) or if_mark not in (*MARKS, None) or (if_mark is not None and mark is not None):
+        raise HTTPException(400, "use done, wrong, dismiss or null; if_mark is only valid on undo")
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 500 or not all(isinstance(i, str) and i for i in ids):
+        raise HTTPException(400, "ids must be a list of todo ids")
+    try:
+        with db.tx(durable=True):
+            if mark is not None and not all(db.todo(i) for i in ids):
+                raise HTTPException(404, "no such todo")
+            db.mark_todos(ids, mark, if_mark=if_mark)
+    except db.MarkConflict as exc:
+        raise HTTPException(409, "todo mark changed; refresh and try again") from exc
+
+
 @router.put("/api/todos/{todo_id}/mark")
 async def todo_mark(todo_id: str, body: dict):
-    """完成 (done) or 不对 (wrong) on one todo, by its id (db.todo_ids); a mark again replaces it."""
-    if body.get("mark") not in MARKS:
-        raise HTTPException(400, "mark is done or wrong")
-    if not db.todo(todo_id):
-        raise HTTPException(404, "no such todo")
-    db.mark_todos([todo_id], body["mark"])
+    """Set done, wrong or dismiss. Dismissal does not record completion or replace an explicit result."""
+    if body.get("mark") is None:
+        raise HTTPException(400, "mark is done, wrong or dismiss")
+    _mark_todos([todo_id], body["mark"], body.get("if_mark"))
     return {"id": todo_id, "mark": body["mark"]}
 
 
 @router.delete("/api/todos/{todo_id}/mark")
-async def todo_unmark(todo_id: str):
-    """The undo: the todo is open again."""
-    db.mark_todos([todo_id], None)
+async def todo_unmark(todo_id: str, if_mark: str | None = None):
+    """Clear one user action. An optional if_mark protects against undoing a newer, different mark."""
+    _mark_todos([todo_id], None, if_mark)
     return {"id": todo_id, "mark": None}
 
 
 @router.post("/api/todos/marks")
 async def todo_marks(body: dict):
-    """Many todos at once: {ids, mark}, mark done or wrong, or null to drop their marks (the bulk undo)."""
+    """Apply done, wrong, dismiss or null to ids atomically. For a conditional undo include if_mark, e.g. dismiss."""
     ids, mark = body.get("ids"), body.get("mark")
-    if not isinstance(ids, list) or not ids or len(ids) > 500 or mark not in (*MARKS, None):
-        raise HTTPException(400, "ids is a list of todo ids, mark done, wrong or null")
-    if mark and (bad := [i for i in ids if not isinstance(i, str) or not db.todo(i)]):
-        raise HTTPException(404, f"no such todo: {bad[:5]}")
-    db.mark_todos(ids, mark)
+    if "mark" not in body:
+        raise HTTPException(400, "mark is required")
+    _mark_todos(ids, mark, body.get("if_mark"))
     return {"ids": ids, "mark": mark}
 
 
@@ -775,9 +792,10 @@ async def conversation(conv_id: str):
     gate_on = T().todo_gate == "on"
     if s and s.get("todos"):  # each todo with its id and mark, for 完成 / 不对 (/api/todos/{id}/mark), its automatic one, and its gate when on
         auto = db.auto_marks()
+        edits = db.revised_todos()
         gates = db.todo_gates(conv_id) if gate_on else {}
-        s["todos"] = [{**t, "id": i, "mark": closed.get(i),
-                       **{k: v[k] for v in [db.todo_view(c, s, i, t, closed, {}, auto)] for k in ("done_hint", "auto")},
+        s["todos"] = [{**t, "id": i, "mark": closed.get(i), **db.todo_revision(i, edits),
+                       **{k: v[k] for v in [db.todo_view(c, s, i, t, closed, {}, auto, edits)] for k in ("done_hint", "auto")},
                        **({"gate": db.gate_view(gates.get(i))} if gate_on and i in gates else {})}
                       for i, t in zip(db.todo_ids(conv_id, s["todos"]), s["todos"])]
     tags = await anyio.to_thread.run_sync(sound_events.tags, c, limiter=threads.DB)

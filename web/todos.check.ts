@@ -2,8 +2,13 @@
 // one on the same todo (a newer sentence closed it again) shows, it is another mark; so does another todo's on the
 // same sentence.
 import assert from "node:assert/strict";
-import type { AutoMark, TodoGate } from "./src/lib/api.ts";
-import { autoUndone, gateReasonKey, isFolded, restoredOf, setRestored, showGateReason, undoAuto } from "./src/lib/todos.ts";
+import type { AutoMark, Due, TodoGate } from "./src/lib/api.ts";
+import {
+  autoUndone, bulkLimit, dismissEarlier, gateReasonKey, isFolded, listRevision, markOf,
+  marks, recentDue, restoredOf, setMarks, setRestored, showGateReason, undoAuto,
+} from "./src/lib/todos.ts";
+import { toasted } from "./src/lib/toast.ts";
+import { i18n, t } from "./src/i18n.ts";
 
 const calls: string[] = [];
 globalThis.fetch = async (url, init) => {
@@ -76,4 +81,81 @@ assert.equal(showGateReason({ decision: "fold", l0_rule: "l0_due_now", reason: "
 assert.equal(showGateReason({ decision: "fold", horizon: "immediate", reason: "当场顺手动作" }, "即时动作"), true);
 assert.equal(showGateReason({ decision: "fold", horizon: "immediate", reason: "即时动作" }, "即时动作"), false);
 
+// A reminder is a display choice. No batch may silently report that work was completed.
+const earlier = (id: string, stale = true): Due => ({
+  id, text: "Call", conv: "demo", age_days: stale ? 10 : 0, due_date: "2026-12-01", stale,
+});
+const old = earlier("a");
+const second = earlier("b");
+const today = earlier("today", false);
+const marked = { ...earlier("closed"), mark: "done" as const };
+assert.deepEqual(recentDue([old, today, second, marked]), [today]);
+assert.deepEqual(recentDue([old]), []);
+const changes: { method: string; path: string; body: unknown }[] = [];
+let conflict = false;
+Object.defineProperty(globalThis, "localStorage", { value: undefined });
+Object.assign(globalThis, { window: { setTimeout() { return 0; } } });
+globalThis.fetch = async (url, init) => {
+  changes.push({
+    method: init!.method!,
+    path: String(url),
+    body: init?.body ? JSON.parse(String(init.body)) : null,
+  });
+  return Response.json({}, { status: conflict ? 409 : 200 });
+};
+await dismissEarlier([old, marked, today, second]);
+assert.deepEqual(changes.at(-1), {
+  method: "POST", path: "/api/todos/marks", body: { ids: ["a", "b"], mark: "dismiss" },
+});
+assert.equal(markOf(old), "dismiss");
+assert.equal(markOf(today), null);
+assert.equal(markOf(marked), "done");
+assert.equal(toasted.msg, t("todos.dismissedCount", 2));
+assert.equal(typeof toasted.undo, "function");
+toasted.undo!();
+await new Promise((resolve) => setImmediate(resolve));
+assert.deepEqual(changes.at(-1)?.body, { ids: ["a", "b"], mark: null, if_mark: "dismiss" });
+assert.equal(markOf(old), null);
+assert.equal(markOf(second), null);
+await dismissEarlier([old]);
+assert.deepEqual(changes.at(-1), {
+  method: "PUT", path: "/api/todos/a/mark", body: { mark: "dismiss" },
+});
+await setMarks([old.id], null, "dismiss");
+assert.deepEqual(changes.at(-1), {
+  method: "POST", path: "/api/todos/marks", body: { ids: ["a"], mark: null, if_mark: "dismiss" },
+});
+await dismissEarlier([old, second]);
+marks[second.id] = "done";
+conflict = true;
+const before = listRevision.value;
+toasted.undo!();
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(markOf(second), "done", "late undo cannot erase an explicit result");
+assert.equal(toasted.msg, t("todoMarks.changed"));
+assert.ok(listRevision.value > before, "refresh after a conflict");
+for (const previous of ["done", "wrong"] as const) {
+  marks[old.id] = previous;
+  const revision = listRevision.value;
+  await assert.rejects(setMarks([old.id], null, previous), { message: t("todoMarks.changed") });
+  assert.deepEqual(changes.at(-1), {
+    method: "POST", path: "/api/todos/marks", body: { ids: [old.id], mark: null, if_mark: previous },
+  });
+  assert.ok(!(old.id in marks), "a rejected undo must invalidate the stale local mark");
+  assert.ok(listRevision.value > revision);
+}
+conflict = false;
+const many = Array.from({ length: bulkLimit + 1 }, (_, i) => earlier("batch" + i));
+await dismissEarlier(many);
+assert.equal((changes.at(-1)!.body as { ids: string[] }).ids.length, bulkLimit);
+assert.equal(markOf(many.at(-1)!), null);
+for (const language of ["zh", "en"] as const) {
+  i18n.global.locale.value = language;
+  for (const action of ["done", "wrong", "dismiss"]) {
+    for (const key of [`conv.marked.${action}`, `todoMarks.${action}Toast`]) assert.notEqual(t(key), key);
+  }
+  assert.notEqual(t("conv.marked.done"), t("autoTodos.done"));
+  assert.notEqual(t("conv.marked.dismiss"), t("conv.marked.done"));
+  assert.doesNotMatch(t("me.todosDue", 2), /未处理|未完成|still open/i);
+}
 console.log("todos ok");

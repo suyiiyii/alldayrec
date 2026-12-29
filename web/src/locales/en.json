@@ -13,6 +13,7 @@
     "hourMin": "{h} h {m} min",
     "back": "Back",
     "retry": "Retry",
+    "revised": "Edited by user",
     "undo": "Undo",
     "undone": "Undone",
     "loading": "Loading",
@@ -302,8 +303,9 @@
     "madeLive": "AI summary · {at}, by {model}, written by the live analysis",
     "noteThanks": "Thanks, we'll use this to improve",
     "marked": {
-      "done": "Done",
-      "wrong": "Marked wrong"
+      "done": "Marked done",
+      "wrong": "Marked wrong",
+      "dismiss": "Dismissed"
     },
     "renamedBack": "Changed back to {to}",
     "merged": "Merged {from} into {to}",
@@ -392,7 +394,7 @@
       "l0SameConvDup": "Duplicate",
       "l0CrossConvRepeat": "Repeated",
       "aiOrMedia": "AI / media",
-      "closed": "Already done",
+      "closed": "Status or progress update",
       "thirdParty": "Others",
       "immediate": "Immediate",
       "vague": "Non-actionable",
@@ -530,8 +532,8 @@
     "lastAudio": "Last audio"
   },
   "dueTodos": {
-    "title": "Due to-dos",
-    "more": "{n} more earlier to-do | {n} more earlier to-dos"
+    "title": "Recent commitments",
+    "more": "{n} more commitment | {n} more commitments"
   },
   "listen": {
     "connecting": "Connecting…",
@@ -602,9 +604,9 @@
   },
   "me": {
     "todos": "To-dos",
-    "todosSub": "Due to-dos; clear the long-overdue ones in one tap",
-    "todosDue": "{n} due, still open",
-    "todosNone": "Nothing due",
+    "todosSub": "Review commitments, sources and dismissed reminders",
+    "todosDue": "{n} recent commitment | {n} recent commitments",
+    "todosNone": "View past commitments and dismissed reminders",
     "connect": "Connect a phone",
     "connectSub": "Scan with the app to sign in to this server",
     "progress": "Progress",
@@ -1363,36 +1365,46 @@
     "promised": "promised to {who}",
     "with": "with {who}",
     "conv": "Conversation {t}",
-    "overdue": "{n} day overdue | {n} days overdue",
+    "overdue": "Due date {n} day ago | Due date {n} days ago",
     "tentative": "tentative",
-    "maybeDone": "Maybe done: {q}",
+    "maybeDone": "AI suggests this may be done · {q}",
     "done": "Done",
     "said": "Said once | Said {n} times",
-    "notDone": "Not done yet"
+    "notDone": "Dismiss this suggestion"
   },
   "todoMarks": {
     "doneToast": "Marked done",
     "wrongToast": "Marked wrong",
-    "done": "Done",
+    "done": "Mark as done",
     "markDone": "Mark as done",
     "more": "More",
-    "notTodo": "Wrong: not a to-do"
+    "notTodo": "Wrong: not a to-do",
+    "dismiss": "Dismiss reminder",
+    "dismissToast": "Reminder dismissed",
+    "restore": "Restore",
+    "changed": "This entry changed. Refresh before trying again."
   },
   "autoTodos": {
     "title": "Sorted automatically",
-    "done": "Done",
-    "dropped": "Dropped",
-    "stale": "Probably not needed",
-    "hint": "Maybe done",
-    "why": "{kind}: {reason}"
+    "done": "AI suggests completion",
+    "dropped": "AI suggests cancellation",
+    "stale": "No longer highlighted · outcome unknown",
+    "hint": "AI suggests this may be done",
+    "why": "{kind} · {reason}"
   },
   "todos": {
-    "week": "This week",
-    "old": "Earlier",
-    "cleared": "Marked {n} to-do as handled | Marked {n} to-dos as handled",
-    "none": "Nothing due",
-    "clearAll": "Mark all as handled",
-    "oldHint": "Over a week overdue, or over three days for ones said as “later” or “tomorrow”"
+    "week": "Recent dates",
+    "old": "Earlier commitments",
+    "about": "Dates come from the recordings. Some items may already be done.",
+    "dismissedCount": "Dismissed {n} reminder | Dismissed {n} reminders",
+    "none": "No reminders to show",
+    "dismissAll": "Dismiss all",
+    "dismissBatch": "Dismiss first {n}",
+    "oldHint": "The date has passed. The outcome is unknown. You can still review the source after dismissing.",
+    "history": "Dismissed reminders",
+    "historyEmpty": "No dismissed reminders",
+    "historyHint": "Dismissing a reminder leaves its outcome unchanged.",
+    "failed": "Could not load to-dos"
   },
   "topicTimeline": {
     "now": "Ongoing",

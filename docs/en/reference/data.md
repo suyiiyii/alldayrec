@@ -84,6 +84,7 @@ Each piece with raw scores also records two flags. `diarization.pyannote_reviewe
 | `sound_wrong` | 「不对」 (wrong) marks on sound tags: the device, start and end ms, the event, the model it came from, the conversation id (none for a stretch of the sound bar outside conversations); see [Sound events](#sound-events-sound-events) below |
 | `feedback` | Users' corrections to summaries |
 | `todo_marks` | 「完成」 (Done) or 「不对」 (Wrong) marks on to-dos (since v0.2.0) |
+| `todo_dismissals` | Dismissed reminders. Dismissal leaves the outcome unknown. Older bulk actions wrote a completion mark, so keep that mark without inferring what happened. |
 | `todo_gate` | To-do admission gate metadata (written when `todo_gate` is `shadow` or `on`): 5-dim verdicts, keep/fold decision, L0 rule or reason, model, prompt version, fail-open flag and user restore timestamp; raw to-dos stay intact |
 | `stars` | Starred sentences: the sentence id, device and start, its conversation (only stars from before this change have one; the rest are looked up when read, as for reports), when it was starred (since v0.3.0) |
 | `reports` | 「上报问题」 (Report a problem): the note, when it was reported, the page (live or conversation), the sentence id, device and start, (its conversation is not stored: it is looked up when read, as the closed conversation on that device whose span holds the start; none means the conversation is still going on, or the row is in no conversation), and the row as it read then (text, speaker, start and end, draft or final, device, ASR engine) |
@@ -113,8 +114,8 @@ A prompt change leaves existing summaries intact; `summaries.prompt_version` rec
 uv run python -m alldayrec.resummarize --days 30 --dry-run
 uv run python -m alldayrec.resummarize --days 30 --limit 1
 uv run python -m alldayrec.resummarize --days 30 --delay 5
-# a tenant with media_view on: its summaries go to 23
-uv run python -m alldayrec.resummarize --days 7 --version 23 --dry-run
+# a tenant with media_view on: its summaries go to 25
+uv run python -m alldayrec.resummarize --days 7 --version 25 --dry-run
 ```
 
 The window includes today and the previous N−1 calendar dates in the command's timezone, based on conversation start. Only closed conversations with at least 60 seconds of speech are processed. Older, open, pending and current-version summaries are skipped, as are short conversations with a manually requested summary. Check one before expanding the run. A rerun skips completed upgrades. Each redo finishes before the next starts, with a default 5-second gap; HTTP and model 429s back off, up to `--max-delay` (600 seconds). A timeout (`--timeout`, default 1800 seconds) or uncertain HTTP result stops the run: check whether the server is still processing before restarting. Failures exit with code 1. Output counts completed/failed/skipped, processed conversations' todos and marked todos before/after, and model calls made meanwhile (including other background work).

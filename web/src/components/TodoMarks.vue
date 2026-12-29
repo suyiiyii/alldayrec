@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 完成 / 不对 on one todo by its id (lib/todos.ts), each with 撤销 in its toast. 完成 is the round tick (ticked: a tap
+// 完成 / 不对 / 收起 on one todo by its id (lib/todos.ts), each with 撤销 in its toast. 完成 is the round tick (ticked: a tap
 // opens it again), 不对 sits in the ⋯ menu, 撤销 there once marked (few clicks per todo: Bee's users turned off
 // review that asked for one on every line)
 import { computed, ref } from "vue";
@@ -23,12 +23,8 @@ async function mark(m: Mark | null) {
   opened.value = false;
   await run(() =>
     m
-      ? markWithUndo(
-          [props.id],
-          m,
-          t(m === "done" ? "todoMarks.doneToast" : "todoMarks.wrongToast"),
-        )
-      : setMarks([props.id], null).then(() => toast(t("common.undone"))),
+      ? markWithUndo([props.id], m, t(`todoMarks.${m}Toast`))
+      : setMarks([props.id], null, now.value).then(() => toast(t("common.undone"))),
   );
   if (error.value) toast(error.value); // as its 完成 says it: inline, it squeezed the todo's text in its row
 }
@@ -37,7 +33,11 @@ defineExpose({ mark }); // TodoItem's swipe
 
 <template>
   <span class="marks">
+    <button v-if="now === 'dismiss'" class="btn-ghost restore" :disabled="busy" @click="mark(null)">
+      {{ t("todoMarks.restore") }}
+    </button>
     <button
+      v-else
       class="check"
       :class="{ on: now === 'done', wrong: now === 'wrong' }"
       :disabled="busy"
@@ -47,7 +47,7 @@ defineExpose({ mark }); // TodoItem's swipe
     >
       <Icon :name="now === 'wrong' ? 'x' : 'check'" :size="16" />
     </button>
-    <details ref="menu" class="more" :open="opened" @toggle="opened = menu!.open">
+    <details ref="menu" class="more" :open="opened" @toggle="opened = !!menu?.open">
       <summary
         :title="t('todoMarks.more')"
         :aria-label="t('todoMarks.more')"
@@ -56,12 +56,20 @@ defineExpose({ mark }); // TodoItem's swipe
         <Icon name="more-horizontal" :size="18" />
       </summary>
       <div class="menu" :class="{ left }">
-        <button v-if="now" class="btn-ghost" :disabled="busy" @click="mark(null)">
+        <button v-if="now && now !== 'dismiss'" class="btn-ghost" :disabled="busy" @click="mark(null)">
           {{ t("common.undo") }}
         </button>
-        <button v-else class="btn-ghost wrong" :disabled="busy" @click="mark('wrong')">
-          {{ t("todoMarks.notTodo") }}
-        </button>
+        <template v-else>
+          <button v-if="now === 'dismiss'" class="btn-ghost" :disabled="busy" @click="mark('done')">
+            {{ t("todoMarks.markDone") }}
+          </button>
+          <button v-else class="btn-ghost" :disabled="busy" @click="mark('dismiss')">
+            {{ t("todoMarks.dismiss") }}
+          </button>
+          <button class="btn-ghost wrong" :disabled="busy" @click="mark('wrong')">
+            {{ t("todoMarks.notTodo") }}
+          </button>
+        </template>
       </div>
     </details>
   </span>
@@ -111,6 +119,16 @@ defineExpose({ mark }); // TodoItem's swipe
 .more[open] summary {
   background: var(--accent-soft);
   color: var(--accent);
+}
+.restore {
+  padding: 0;
+  white-space: nowrap;
+  min-height: 32px;
+}
+.menu button {
+  display: block;
+  text-align: start;
+  width: 100%;
 }
 .menu {
   position: absolute;

@@ -7,7 +7,7 @@ whole timeline. When the conversation closes, one more turn asks the same agent 
 """
 import json
 
-from alldayrec.summary import complete, faithful, instructions, lang_line, terms_line, transcript
+from alldayrec.summary import EVIDENCE_RULES, complete, faithful, instructions, lang_line, terms_line, transcript
 
 FIELDS = ("points", "decisions", "todos", "open_questions")
 # shortcut: music here is still 外放 (v18's wording) for the topic timeline; the closing summary takes media_view's
@@ -17,18 +17,19 @@ SYSTEM = """你在一段正在进行的对话现场（开会、讨论、聊天�
 之后每一轮收到当前的议题列表（#编号 [开始时间] 标题）和刚定稿的一段新转写，每行「[时间] 说话人: 文本」。「我」是录音者本人，S1、S2… 是其他人（同一个人可能被拆成多个标签），S? 是太短没认出来的句子。转写有错别字和同音误识别，按意图理解。
 所有说话人（「我」、其他标签或姓名）都用同一标准区分听众：对电脑或手机上的 AI 助手（Claude、Codex、ChatGPT 等）做语音输入、下指令的话不是会议内容，跳过。特征是给 AI 布置任务、提到代码文件日志命令、连续说话没人接话；不能仅凭独白或祈使语气把对人的话算成对 AI。夹在 AI 请求之间的对人说话和人类回应，仍按人的对话提取，保留原说话人主体。
 外放的视频、电视、直播、播客、音乐也不是在场的人说的，不写成议题、不写成谁的观点；在场的人围绕它聊起来时，才记成「在看/听什么、大家怎么说」。线上会议和电话不算外放。
+""" + EVIDENCE_RULES + """
 每一轮只输出对时间线的修改，一个 JSON 对象：
 {"ops": [
   {"op": "add", "title": "不超过 16 字", "start": "议题第一句的时间 HH:MM:SS，必须是转写里出现的时间", "points": ["谁提了什么主张或信息，每条一句"], "decisions": ["已经定下来的事"], "todos": [{"who": "谁做，「我」或说话人标签或名字", "what": "做什么"}], "open_questions": ["提出来了但还没定的问题"]},
   {"op": "update", "topic": 编号, "points": [...]},
   {"op": "remove", "topic": 编号}
 ]}
-- 每一轮的新转写都要落到时间线上：延续已有议题就 update 它、把新的要点补进去；聊到了别的事就 add 新议题。闲聊、家常、玩游戏、运动也是议题，照样记
+- 只在有值得保留的新信息时更新。延续已有议题就 update 它，另有重要事件才 add 新议题。已有议题是暂定解读，后续定稿优先。
 - update 只写要改的字段，列表字段给改完后的完整列表；同一件事别拆成很多个，一两句插话不单开
 - 主要改最近的议题；后面的内容改变了对前面的理解（结论变了、待办落实了、问题有了答案）也可以改前面的
 - 两个议题其实是一件事：update 其中一个，remove 另一个
-- 一个议题的 points 2~4 条；没有的字段给空数组
-- 只有新转写全是听不清的碎片、没有任何内容时才输出 {"ops": []}。只写转写里有的，不要编"""
+- 一个议题的 points 最多 4 条，只记录有依据的变化
+- 寒暄、重复、听不清或没有新增信息时输出 {"ops": []}。只写转写里有的，不要编"""
 FINAL = "对话已经结束。这一轮不要输出议题操作，改为给整段对话写最终总结，要求如下：\n"
 
 
@@ -41,10 +42,10 @@ def background(convs: list[dict]) -> str:
             continue
         lines = [f"## {c['start'][11:16]}–{c['end'][11:16]} {s['title']}（参与：{'、'.join(c['participants']) or '—'}）", s.get("summary") or ""]
         lines += [f"- {p['who']}：{'；'.join(p.get('points') or [])}" for p in s.get("people") or []]
-        lines += [f"- 待办：{t.get('owner') or '未知'} {t.get('text', '')}" for t in s.get("todos") or []]
-        lines += [f"- 决定：{d.get('text', '')}" for d in s.get("decisions") or []]
+        lines += [f"- 待办：{t.get('owner') or '未知'} {t.get('text', '')}" for t in s.get("todos") or [] if not t.get("unsupported")]
+        lines += [f"- 决定：{d.get('text', '')}" for d in s.get("decisions") or [] if not d.get("unsupported")]
         parts.append("\n".join(x for x in lines if x))
-    return "今天在这段对话之前的对话（只作背景）：\n\n" + ("\n\n".join(parts) or "（没有）")
+    return "今天在这段对话之前的对话（只作历史背景，不说明仍待办或目前有效）：\n\n" + ("\n\n".join(parts) or "（没有）")
 
 
 def new(start: str, device: str, earlier: list[dict]) -> dict:

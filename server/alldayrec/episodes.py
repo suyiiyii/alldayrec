@@ -817,7 +817,7 @@ async def resummarize_episode(
 def _sync_inherited_marks(ep_id: str, todos: list[dict], c) -> None:
     """If an Episode todo maps to L1 source_todo_ids that were ALL marked with the same mark before merge,
     inherit that mark onto the Episode todo ID (without touching original L1 todo_marks)."""
-    existing_marks = {r[0]: r[1] for r in c.execute("SELECT id, mark FROM todo_marks").fetchall()}
+    existing_marks = db.closed_todos()
     now = dt.datetime.now().isoformat(timespec="seconds")
     for tid, td in zip(db.todo_ids(ep_id, todos), todos):
         if tid in existing_marks:
@@ -828,8 +828,8 @@ def _sync_inherited_marks(ep_id: str, todos: list[dict], c) -> None:
         marks = {existing_marks.get(s) for s in src_ids}
         if len(marks) == 1:
             mk = next(iter(marks))
-            if mk in ("done", "wrong"):
-                c.execute("INSERT OR IGNORE INTO todo_marks VALUES (?, ?, ?, ?)", (tid, ep_id, mk, now))
+            if mk in ("done", "wrong", "dismiss"):
+                db.set_todo_mark(c, tid, mk, now)
 
 
 def commit_episode(
@@ -931,25 +931,7 @@ def unmerge_episode(ep_id: str) -> dict | None:
                 "unmerged_at": ep.get("unmerged_at"),
             }
 
-        # Belt-and-suspenders sync: ensure any user mark placed on an Episode todo while active is present on its
-        # mapped L1 source_todo_ids (db.mark_todos already mirrors live marks, this also catches direct writes).
-        ep_todos = (ep.get("summary") or {}).get("todos") or []
-        ep_marks = {
-            r[0]: (r[1], r[2])
-            for r in t.execute("SELECT id, mark, at FROM todo_marks WHERE conv = ?", (ep_id,)).fetchall()
-        }
-        for tid, td in zip(db.todo_ids(ep_id, ep_todos), ep_todos):
-            if tid not in ep_marks:
-                continue
-            mk, at = ep_marks[tid]
-            for src_id in td.get("source_todo_ids") or []:
-                if isinstance(src_id, str) and ":" in src_id:
-                    resolved = db.resolve_todo(src_id)
-                    t.execute(
-                        "INSERT OR REPLACE INTO todo_marks VALUES (?, ?, ?, ?)",
-                        (resolved, resolved.split(":", 1)[0], mk, at),
-                    )
-
+        db.restore_episode_marks(t, ep)
         unmerged_at = db.mark_episode_unmerged(ep_id, t)
 
         # Lock every member pair against re-merging on future summary rounds
@@ -1211,6 +1193,7 @@ def episode_detail(ep_id: str) -> dict | None:
         return None
     closed = db.closed_todos()
     auto = db.auto_marks()
+    edits = db.revised_todos()
     al = db.aliases()
     gate_on = tenant.T().todo_gate == "on"
 
@@ -1222,7 +1205,8 @@ def episode_detail(ep_id: str) -> dict | None:
                 **td,
                 "id": i,
                 "mark": closed.get(i),
-                **{k: v[k] for v in [db.todo_view(ep, summ, i, td, closed, al, auto)] for k in ("done_hint", "auto")},
+                **db.todo_revision(i, edits),
+                **{k: v[k] for v in [db.todo_view(ep, summ, i, td, closed, al, auto, edits)] for k in ("done_hint", "auto")},
                 **({"gate": db.gate_view(gates.get(i))} if gate_on and i in gates else {}),
             }
             for i, td in zip(db.todo_ids(ep_id, summ["todos"]), summ["todos"])

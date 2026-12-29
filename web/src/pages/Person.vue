@@ -20,7 +20,7 @@ import { heard } from "../lib/calendar";
 import { useMutation } from "../lib/mutation";
 import { labelText, speakerLabel, speakerList } from "../lib/speakers";
 import { toast } from "../lib/toast";
-import { open } from "../lib/todos";
+import { markConflict, open } from "../lib/todos";
 
 const props = defineProps<{
   name: string;
@@ -80,7 +80,7 @@ const link = (id: string, at?: string | null) =>
   convPath(id) + (at ? "#" + encodeURIComponent(at) : "");
 
 watch(
-  [path, () => props.revision, retry],
+  [path, () => props.revision, retry, markConflict],
   async ([url], [previous], cleanup) => {
     const controller = new AbortController();
     cleanup(() => controller.abort());
@@ -510,6 +510,7 @@ const conversations = computed(() => {
                           ? t("person.promisedMe")
                           : t("person.promisedTo", { to: speakerLabel(x.to) })
                       }}</span>
+                      <small v-if="x.revised" class="muted">{{ t("common.revised") }} · </small>
                       {{ x.text }}
                       <span v-if="x.due" class="muted due" :title="t('person.due')"
                         ><Icon name="clock" :size="14" /> {{ x.due }}</span

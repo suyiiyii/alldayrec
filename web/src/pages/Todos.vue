@@ -1,34 +1,62 @@
 <script setup lang="ts">
-// 待办: my todos due today or before in three groups: 今天, 本周 (past due, not stale), 更早 (stale: greyed, cleared
-// at once with 全部标为已处理). A marked one leaves at once; the toast's 撤销 brings it back. Below, folded, the todos
-// closed automatically (AutoTodos); an undo there loads both lists again
-import { computed, onMounted, ref } from "vue";
+// Hide a reminder without making a claim about the result. Fetch the history only when opened.
+import { computed, ref, watch } from "vue";
 import AppHeader from "../components/AppHeader.vue";
 import AutoTodos from "../components/AutoTodos.vue";
 import Icon from "../components/Icon.vue";
 import Skeleton from "../components/Skeleton.vue";
 import TodoItem from "../components/TodoItem.vue";
 import { t } from "../i18n";
-import { get, type Due, type TodoView } from "../lib/api";
+import { errorTitle, get, type Due, type TodoView } from "../lib/api";
 import { useMutation } from "../lib/mutation";
-import { markWithUndo, open } from "../lib/todos";
+import { bulkLimit, dismissEarlier, listRevision, markOf, open } from "../lib/todos";
 
 const due = ref<Due[] | null>(null);
 const auto = ref<TodoView[]>([]);
 const { busy, error, detail, run } = useMutation();
-const load = () =>
-  run(async () => {
-    [due.value, auto.value] = await Promise.all([
+const failed = ref<unknown>();
+const historyOpen = ref(false);
+const history = ref<TodoView[] | null>(null);
+const historyFailed = ref<unknown>();
+const reload = () => listRevision.value++;
+
+watch(listRevision, async (_, __, onCleanup) => {
+  let live = true;
+  onCleanup(() => { live = false; });
+  failed.value = null;
+  try {
+    const [current, automatic] = await Promise.all([
       get<Due[]>("/api/todos/due"),
       get<TodoView[]>("/api/todos/auto"),
     ]);
-  });
-onMounted(load);
+    if (live) [due.value, auto.value] = [current, automatic];
+  } catch (e) {
+    if (live) failed.value = e;
+  }
+}, { immediate: true });
+
+watch([historyOpen, listRevision], async ([expanded], _, onCleanup) => {
+  history.value = null;
+  historyFailed.value = null;
+  if (!expanded) return;
+  let live = true;
+  onCleanup(() => { live = false; });
+  try {
+    const rows = await get<TodoView[]>("/api/todos/auto", { dismissed: "true" });
+    if (live) history.value = rows.filter((x) => x.mark === "dismiss");
+  } catch (e) {
+    if (live) historyFailed.value = e;
+  }
+});
+const dismissed = computed(() => history.value?.filter((x) => markOf(x) === "dismiss"));
+function toggleHistory(event: Event) {
+  historyOpen.value = (event.currentTarget as HTMLDetailsElement).open;
+}
 const latest = (ts: Due[]) => [...ts].sort((a, b) => b.due_date.localeCompare(a.due_date));
 const groups = computed(() => {
   const ts = open(due.value ?? []);
   return [
-    { key: "today", title: t("common.today"), items: ts.filter((x) => !x.age_days) },
+    { key: "today", title: t("common.today"), items: ts.filter((x) => !x.age_days && !x.stale) },
     {
       key: "week",
       title: t("todos.week"),
@@ -37,14 +65,7 @@ const groups = computed(() => {
     { key: "old", title: t("todos.old"), items: latest(ts.filter((x) => x.stale)) },
   ].filter((g) => g.items.length);
 });
-const clear = (ts: Due[]) =>
-  run(() =>
-    markWithUndo(
-      ts.map((x) => x.id),
-      "done",
-      t("todos.cleared", ts.length),
-    ),
-  );
+const dismiss = (items: Due[]) => run(() => dismissEarlier(items));
 </script>
 
 <template>
@@ -55,18 +76,19 @@ const clear = (ts: Due[]) =>
     >
     <h1>{{ t("title.todos") }}</h1>
     <p v-if="error" class="bad" role="alert" :title="detail">{{ error }}</p>
-    <Skeleton v-if="!due && !error" />
-    <div v-else-if="due && !groups.length" class="card empty">
-      <Icon name="check" :size="48" />
-      <p>{{ t("todos.none") }}</p>
-    </div>
+    <p v-if="failed" class="bad" role="alert" :title="errorTitle(failed)">
+      {{ t("todos.failed") }} <button class="btn-ghost" @click="reload">{{ t("common.retry") }}</button>
+    </p>
+    <Skeleton v-else-if="!due" />
+    <p v-else-if="!groups.length" class="card muted">{{ t("todos.none") }}</p>
+    <p v-else class="hint">{{ t("todos.about") }}</p>
     <section v-for="g in groups" :key="g.key" class="card" :class="g.key">
       <div class="head">
         <h2>
           {{ g.title }}<span class="n">{{ g.items.length }}</span>
         </h2>
-        <button v-if="g.key === 'old'" class="btn" :disabled="busy" @click="clear(g.items)">
-          {{ t("todos.clearAll") }}
+        <button v-if="g.key === 'old'" class="btn" :disabled="busy" @click="dismiss(g.items)">
+          {{ g.items.length > bulkLimit ? t("todos.dismissBatch", { n: bulkLimit }) : t("todos.dismissAll") }}
         </button>
       </div>
       <p v-if="g.key === 'old'" class="hint">{{ t("todos.oldHint") }}</p>
@@ -74,7 +96,27 @@ const clear = (ts: Due[]) =>
         <TodoItem v-for="x in g.items" :key="x.id" :t="x" />
       </ul>
     </section>
-    <AutoTodos :items="auto" @changed="load" />
+    <details class="card history" @toggle="toggleHistory">
+      <summary>
+        <Icon class="chev" name="chevron-right" :size="16" />
+        {{ t("todos.history") }}
+        <span v-if="dismissed" class="n">{{ dismissed.length }}</span>
+      </summary>
+      <template v-if="historyOpen">
+        <p v-if="historyFailed" class="bad" role="alert" :title="errorTitle(historyFailed)">
+          {{ t("todos.failed") }} <button class="btn-ghost" @click="reload">{{ t("common.retry") }}</button>
+        </p>
+        <p v-else-if="!dismissed" class="hint" role="status">{{ t("common.loading") }}</p>
+        <p v-else-if="!dismissed.length" class="hint">{{ t("todos.historyEmpty") }}</p>
+        <template v-else>
+          <p class="hint">{{ t("todos.historyHint") }}</p>
+          <ul>
+            <TodoItem v-for="x in dismissed" :key="x.id" :t="x" />
+          </ul>
+        </template>
+      </template>
+    </details>
+    <AutoTodos :items="auto" @changed="reload" />
   </main>
 </template>
 
@@ -113,7 +155,24 @@ ul {
   margin: var(--space-2) 0 0;
   padding-left: 0;
 }
-/* stale: the todos greyed */
+main > .hint {
+  margin-bottom: var(--space-3);
+}
+.history > summary {
+  display: flex;
+  align-items: center;
+  list-style: none;
+  gap: var(--space-1);
+  min-height: 36px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.history > summary::-webkit-details-marker {
+  display: none;
+}
+.history[open] .chev {
+  transform: rotate(90deg);
+}
 .old :deep(.what) {
   color: var(--fg-2);
 }

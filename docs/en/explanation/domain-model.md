@@ -70,6 +70,7 @@ The `kv` keys for a device `<d>`:
 | Summary | A conversation's title, summary, points, todos, decisions and tags, and which sentences were said to an AI, played aloud (`media_spans`) or broadcast (`broadcast_spans`, tenant `media_view`; runs the user marked 改回现场 in `live_spans`, kept when it is written again) | `conversation` | `summaries` (`body` is JSON) | A `pending` row when the conversation closes (`commit`); the summary workers write it (`summaries.py`) | Rewritten after a rename, a speaker correction or a late merge | `pending` → `done` or `failed` |
 | Todo | One todo in a summary | The conversation `id` plus the time it was said, with `#2`, `#3` for later ones at the same time; `preserve_todos` keeps the old `id` when the summary is written again | `todos` in `summaries.body`; no table of its own | The summary | A new summary | With its summary |
 | Todo mark | 完成 (done) or 不对 (wrong) on a todo | The todo's `id` | `todo_marks` | The web pages | Deleting the row is the undo | — |
+| Dismissal | Hide a reminder without claiming completion | Todo ID | `todo_dismissals` | Web | Restoring it removes the dismissal | — |
 | Automatic mark | Done, dropped, probably not needed, or a hint, judged automatically, with the reason, the sentence and the model | The todo's `id` | `todo_auto` | `todo_auto.py` (after each summary, once a day) | The undo only sets `undone_at`; the row stays; a mark by hand wins | Counts while `undone_at` is empty |
 | Duplicate todos | The same task said in several conversations | Each todo's `id` points to the group's first | `todo_same` | `todo_auto.py` | Merged only, never split | — |
 | Star | A starred final sentence | The sentence's `id` | `stars`, with its device and start; its conversation is looked up when read (older stars keep `conv`) | The web pages | Splits and merges change older stars' `conv` | Deleted when unstarred |
@@ -221,6 +222,10 @@ erDiagram
     feedback {
         text conv
     }
+    todo_dismissals {
+        text id PK
+        text conv
+    }
     todo_marks {
         text id PK
         text conv
@@ -241,6 +246,7 @@ erDiagram
     conversations ||--o| timelines : "conversation"
     conversations ||--o| name_hints : "conv"
     conversations ||--o{ feedback : "conv"
+    summaries ||--o{ todo_dismissals : "todo id"
     summaries ||--o{ todo_marks : "todo id"
     conversations ||--o{ stars : "conv"
     sentences ||--o{ stars : "id"

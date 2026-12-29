@@ -1,9 +1,10 @@
-import { reactive } from "vue";
+import { reactive, ref } from "vue";
 import { t } from "../i18n.ts";
-import { post, type AutoMark, type Mark, type TodoGate } from "./api.ts";
+import { ApiError, post, type AutoMark, type Due, type Mark, type TodoGate } from "./api.ts";
+import { clearTimelineSnapshot } from "./snapshot.ts";
 import { toast } from "./toast.ts";
 
-// 完成 / 不对 on todos by id (server db.todo_id) and the undo. A mark set on this page wins over the one a todo came
+// 完成 / 不对 / 收起 on todos by id (server db.todo_id) and the undo. A mark set on this page wins over the one a todo came
 // with, so every list (they show open todos only) and the conversation page change at once, and an undo brings a
 // todo back where it was
 export const marks = reactive<Record<string, Mark | null>>({});
@@ -11,13 +12,41 @@ type Markable = { id?: string; mark?: Mark | null };
 export const markOf = (t: Markable) => (t.id && t.id in marks ? marks[t.id] : (t.mark ?? null));
 export const open = <T extends Markable>(ts: T[]) => ts.filter((t) => !markOf(t));
 
-export async function setMarks(ids: string[], mark: Mark | null) {
+// Stale items stay reachable on /todos but must not count as active reminders.
+export const recentDue = (items: Due[]) => open(items).filter((x) => !x.stale);
+export const bulkLimit = 500; // /api/todos/marks
+export const listRevision = ref(0);
+export const markConflict = ref(0);
+
+export async function setMarks(ids: string[], mark: Mark | null, previous?: Mark | null) {
   const one = `/api/todos/${encodeURIComponent(ids[0])}/mark`;
-  if (ids.length > 1) await post("/api/todos/marks", { ids, mark });
-  else if (mark) await post(one, { mark }, "PUT");
-  else await post(one, undefined, "DELETE");
+  try {
+    // A stale toast must not undo a different action from another page or device.
+    if (mark === null) {
+      if (!previous) throw new Error(t("todoMarks.changed"));
+      await post("/api/todos/marks", { ids, mark, if_mark: previous });
+    } else if (ids.length > 1) await post("/api/todos/marks", { ids, mark });
+    else await post(one, { mark }, "PUT");
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409) {
+      for (const id of ids) if (marks[id] === (previous ?? null)) delete marks[id];
+      clearTimelineSnapshot();
+      markConflict.value++;
+      listRevision.value++;
+      throw new Error(t("todoMarks.changed"));
+    }
+    throw e;
+  }
   for (const id of ids) marks[id] = mark;
+  clearTimelineSnapshot();
+  listRevision.value++;
 }
+
+export const dismissEarlier = (items: Due[]) => {
+  const ids = open(items).filter((x) => x.stale).slice(0, bulkLimit).map((x) => x.id);
+  if (!ids.length) return Promise.resolve();
+  return markWithUndo(ids, "dismiss", t("todos.dismissedCount", ids.length));
+};
 
 // the undo of a todo's automatic marks (server db.undo_auto): it is open again. The marks undone here, by the todo
 // and the evidence (another todo on the same sentence stays; a later mark, on a newer sentence, shows again), for the
@@ -35,7 +64,7 @@ export async function markWithUndo(ids: string[], mark: Mark, msg: string) {
   await setMarks(ids, mark);
   toast(msg, {
     undo: () =>
-      void setMarks(ids, null).then(
+      void setMarks(ids, null, mark).then(
         () => toast(t("common.undone")),
         (e: Error) => toast(e.message),
       ),

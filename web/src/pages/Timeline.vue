@@ -39,6 +39,7 @@ import { hasNative, inApp, openNative, stage } from "../lib/app";
 import { calendar, dayLabel, loadCalendar, shiftDay, today } from "../lib/calendar";
 import { useHeaderFollow } from "../lib/headerFollow";
 import { clearTimelineSnapshot, readTimelineSnapshot, writeTimelineSnapshot } from "../lib/snapshot";
+import { recentDue } from "../lib/todos";
 import { useSocket, useWatch } from "../lib/socket";
 import { SOUND_EVENTS } from "../lib/sounds";
 import { toast } from "../lib/toast";
@@ -96,7 +97,7 @@ if (initialSnap && initialSnap.items.length > 0) {
 function saveSnapshot() {
   if (!top.value || fromSnapshot.value) return;
   if (items.value.length > 0) {
-    writeTimelineSnapshot({ items: items.value, tags: tags.value, due: due.value });
+    writeTimelineSnapshot({ items: items.value, tags: tags.value, due: recentDue(due.value) });
   } else {
     clearTimelineSnapshot();
   }
