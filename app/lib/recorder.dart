@@ -67,7 +67,10 @@ class Recorder {
   static Future<void> foreground(bool on) => _ch.invokeMethod('foreground', {'on': on});
   static Future<Map> status() async => (await _ch.invokeMethod('status')) as Map;
   static Future<String> deviceName() async => (await _ch.invokeMethod('deviceName')) as String;
-  static Future<void> open(String url) => _ch.invokeMethod('open', {'url': url});  // in the system browser (Safari)
+  /// In the system browser (Safari), or the app a market:// link names. False when nothing on this phone opens it
+  /// (Android; iOS does not say).
+  static Future<bool> open(String url) async => await _ch.invokeMethod('open', {'url': url}) != false;
+  static Future<String> packageName() async => (await _ch.invokeMethod('packageName')) as String;  // Android only
   static Future<String> cacheDir() async => (await _ch.invokeMethod('cacheDir')) as String;  // the app's own, shareable (share)
   /// A file of cacheDir() to the system share sheet (导出音频), answered as it opens: the file is the app's to read after.
   static Future<void> share(String path, String type) => _ch.invokeMethod('share', {'path': path, 'type': type});

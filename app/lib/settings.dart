@@ -10,6 +10,10 @@ import 'recorder.dart';
 /// /app.apk offer), and pieces left over go up from 上传's button, not by themselves.
 const store = bool.fromEnvironment('LR_STORE');
 
+/// This build's App Store page (`--dart-define=LR_IOS_STORE_URL=https://apps.apple.com/app/id...`): 检查更新 links to it
+/// only when it is set.
+const iosStoreUrl = String.fromEnvironment('LR_IOS_STORE_URL');
+
 /// The Android package name (`--dart-define=LR_APPLICATION_ID=com.example.app`, build.gradle.kts): the recordings'
 /// folder under Android/data is named after it.
 const _applicationId = String.fromEnvironment('LR_APPLICATION_ID');

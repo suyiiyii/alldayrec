@@ -8,7 +8,6 @@ import 'package:http/testing.dart';
 import 'package:live_record/account_auth.dart';
 import 'package:live_record/home.dart';
 import 'package:live_record/l10n/app_localizations.dart';
-import 'package:live_record/settings_page.dart';
 import 'package:live_record/web_skeleton.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 // webview_flutter's transitive platform interface (keeps pubspec.lock untouched)
@@ -399,45 +398,52 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     expect(views.loadedUris.length, 1);
 
-    Future<void> openSettings() async {
+    Future<void> openAccount() async {
       await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
       await tester.pump();
-      await tester.tap(find.widgetWithText(ListTile, 'Settings'));
+      await tester.tap(find.byKey(const Key('account_card')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 600));
     }
 
-    Future<void> tapSave() async {
-      final settingsScroll = find.descendant(of: find.byType(SettingsPage), matching: find.byType(Scrollable)).first;
-      await tester.scrollUntilVisible(find.widgetWithText(FilledButton, 'Save'), 200, scrollable: settingsScroll);
-      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+    Future<void> tapConnect() async {
+      await tester.ensureVisible(find.widgetWithText(FilledButton, 'Connect'));
+      await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 600));
       // Dismiss the floating snack bar so the bottom NavigationBar is unobstructed for the next tap
       await tester.pump(const Duration(seconds: 5));
     }
 
-    // Open Me -> Settings, save without changing server or token -> NO cleanup
-    await openSettings();
-    await tapSave();
+    // Me -> the account card, connect without changing server or token -> NO cleanup
+    await openAccount();
+    await tapConnect();
     expect(views.clearCacheCalls, 0);
     expect(views.clearLocalStorageCalls, 0);
     expect(views.clearCookiesCalls, 0);
 
-    // Open Me -> Settings, change token to tok-b -> full cleanup + reload with tok-b
-    await openSettings();
+    // Me -> the account card, change token to tok-b -> full cleanup + reload with tok-b
+    await openAccount();
     await tester.enterText(find.widgetWithText(TextField, 'tok-a'), 'tok-b');
-    await tapSave();
+    await tapConnect();
     expect(views.clearCacheCalls, 1);
     expect(views.clearLocalStorageCalls, 1);
     expect(views.clearCookiesCalls, 1);
     expect(views.jsCalls.any((s) => s.contains('__alldayrecClearSnapshots')), isTrue);
     expect(views.loadedUris.last.queryParameters['token'], 'tok-b');
 
-    // Open Me -> Settings, clear token (sign out) -> full cleanup + connection page shown
-    await openSettings();
-    await tester.enterText(find.widgetWithText(TextField, 'tok-b'), '');
-    await tapSave();
+    // Me -> the account card, sign out (cancelled first) -> full cleanup + connection page shown
+    await openAccount();
+    for (final answer in [find.text('Cancel'), find.byKey(const Key('account_leave_confirm'))]) {
+      expect(views.clearCacheCalls, 1);
+      await tester.ensureVisible(find.byKey(const Key('account_sign_out')));
+      await tester.tap(find.byKey(const Key('account_sign_out')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.tap(answer);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+    }
     expect(views.clearCacheCalls, 2);
     expect(views.clearLocalStorageCalls, 2);
     expect(views.clearCookiesCalls, 2);
@@ -468,7 +474,7 @@ void main() {
     // Open Me -> Device status and more (/me modal WebView)
     await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
     await tester.pump();
-    await tester.tap(find.widgetWithText(ListTile, 'Device status and more'));
+    await tester.tap(find.widgetWithText(ListTile, 'Device status and records'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
 

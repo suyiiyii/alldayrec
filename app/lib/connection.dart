@@ -54,9 +54,11 @@ class ConnectionForm extends StatefulWidget {
   const ConnectionForm({
     super.key,
     required this.initialServer,
+    this.initialToken = '',
     required this.onConnect,
   });
   final String initialServer;
+  final String initialToken;
   final Future<void> Function(String, String) onConnect;
 
   @override
@@ -65,7 +67,7 @@ class ConnectionForm extends StatefulWidget {
 
 class _ConnectionFormState extends State<ConnectionForm> {
   late final server = TextEditingController(text: widget.initialServer);
-  final tokenController = TextEditingController();
+  late final tokenController = TextEditingController(text: widget.initialToken);
   final form = GlobalKey<FormState>();
   bool busy = false, reveal = false;
 

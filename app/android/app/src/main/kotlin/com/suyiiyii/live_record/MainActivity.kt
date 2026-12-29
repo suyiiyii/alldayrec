@@ -164,11 +164,14 @@ class MainActivity : FlutterActivity() {
                     result.success(mapOf("wifi" to (step != null && step["step"] != "done"), "wifiStep" to step, "wifiNote" to b?.wifiNote,
                         "syncDone" to (b?.syncDoneKb ?: 0L), "syncTotal" to (b?.syncTotalKb ?: 0L), "sync" to b?.ledger))
                 }
-                "open" -> {  // a link out of the server's pages, the privacy policy: the default browser
-                    try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(call.argument<String>("url"))).addCategory(Intent.CATEGORY_BROWSABLE)) } catch (e: Exception) { Log.w("live-record", "open: $e") }
-                    result.success(null)
+                "open" -> {  // a link out of the server's pages, the privacy policy: the default browser; false: nothing opens it
+                    result.success(try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(call.argument<String>("url"))).addCategory(Intent.CATEGORY_BROWSABLE))
+                        true
+                    } catch (e: Exception) { Log.w("live-record", "open: $e"); false })
                 }
-                "version" -> result.success(DeviceLog.version)  // 我的 › 关于
+                "packageName" -> result.success(packageName)  // its page in the app store (update.dart)
+                "version" -> result.success(DeviceLog.version)  // 设置 › 版本与开源许可
                 "cacheDir" -> result.success(cacheDir.path)
                 "share" -> {  // 导出音频: a file under cacheDir/share (res/xml/share_paths.xml) to the system share sheet
                     val uri = FileProvider.getUriForFile(this, "$packageName.share", File(call.argument<String>("path")!!))

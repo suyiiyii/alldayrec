@@ -74,7 +74,7 @@ flutter:
   # the material Icons class.
   uses-material-design: true
   generate: true  # lib/l10n: app_zh.arb (template) and app_en.arb → AppLocalizations
-  # into the licenses page (我的 › 关于) with the Dart packages': the iOS Swift packages and the code ported into Runner
+  # into the licenses page (设置 › 版本与开源许可) with the Dart packages': the iOS Swift packages and the code ported into Runner
   # (THIRD_PARTY_NOTICES.md); each file is its name, a blank line, then the license
   licenses:
     - licenses/NordicDFU.txt

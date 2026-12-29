@@ -49,10 +49,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get notSignedIn => 'Not signed in';
 
   @override
-  String get deviceStatusAndMore => 'Device status and more';
+  String get deviceStatusAndMore => 'Device status and records';
 
   @override
-  String get deviceStatusAndMoreSub => 'Battery, card, processing, AI access';
+  String get deviceStatusAndMoreSub =>
+      'Battery, processing, starred, memory, to-dos, imports';
 
   @override
   String get upload => 'Upload';
@@ -999,12 +1000,12 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String iosUpdateHow(Object version) {
-    return 'This is version $version. The iPhone app updates through the App Store';
+    return 'This is version $version. The iPhone app updates through the App Store.';
   }
 
   @override
   String storeUpdateHow(Object version) {
-    return 'This is version $version. It updates through the app store you installed it from';
+    return 'This is version $version, installed from an app store. Updates come from the store.';
   }
 
   @override
@@ -1333,7 +1334,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String noteUploadUnauthorized(Object detail) {
-    return 'Upload refused ($detail): signed out. Scan the code to sign in again and save: it retries at once; the pieces not sent stay on the phone';
+    return 'Upload refused ($detail): signed out. Scan the code again in Me › Account: it retries at once; the pieces not sent stay on the phone';
   }
 
   @override
@@ -1782,9 +1783,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get micResumeNow => 'Resume recording';
 
   @override
-  String get privacyDataSection => 'Privacy & data';
-
-  @override
   String get audioRetentionTitle => 'Original audio retention';
 
   @override
@@ -1832,8 +1830,77 @@ class AppLocalizationsEn extends AppLocalizations {
   String get clearVoiceprintsFailed => 'Could not clear voiceprints';
 
   @override
-  String get switchToManagedAccount => 'Sign in with managed account';
+  String get switchToManagedAccount => 'Switch to a managed account';
 
   @override
-  String get switchToSelfHosted => 'Switch to self-hosted server';
+  String get switchToSelfHosted => 'Switch to a self-hosted server';
+
+  @override
+  String get account => 'Account';
+
+  @override
+  String get modeManaged => 'Managed account';
+
+  @override
+  String get modeSelfHosted => 'Self-hosted server';
+
+  @override
+  String get connectionMode => 'Connection';
+
+  @override
+  String get signOut => 'Sign out';
+
+  @override
+  String get signOutConfirmTitle => 'Sign out of this connection?';
+
+  @override
+  String get signOutConfirmBody =>
+      'Any recording in progress stops. Audio not uploaded yet stays on this phone and resumes when you reconnect the same account.';
+
+  @override
+  String get signOutFailed => 'Couldn\'t sign out. Try again later.';
+
+  @override
+  String get groupRecording => 'Recording and devices';
+
+  @override
+  String get groupRecords => 'Records and data';
+
+  @override
+  String get groupGeneral => 'General';
+
+  @override
+  String get dataPreferences => 'Data and preferences';
+
+  @override
+  String get dataPreferencesSub => 'Audio retention, voiceprints, lock screen';
+
+  @override
+  String get dataUnavailable =>
+      'Retention and voiceprint settings aren\'t available: the server can\'t be reached or is an older version.';
+
+  @override
+  String get settingsSub => 'Recording, diagnostics, updates, about';
+
+  @override
+  String get termsOfService => 'Terms of service';
+
+  @override
+  String get openAppStore => 'Open the App Store';
+
+  @override
+  String get openPlayStore => 'Open Google Play';
+
+  @override
+  String get storeOpenFailed =>
+      'Couldn\'t open the app store. Search for AllDayRec there.';
+
+  @override
+  String get lockScreenSection => 'Lock screen';
+
+  @override
+  String get versionAndLicenses => 'Version and licenses';
+
+  @override
+  String get close => 'Close';
 }
