@@ -194,3 +194,29 @@ def test_unknown_source_never_exports_unrelated_recorder(two):
     client = TestClient(server.app)
     assert client.get("/api/conversation/c0", headers=A).json()["audio_available"] is False
     assert client.get("/api/conversation/c0/audio?fmt=wav", headers=A).status_code == 410
+
+
+@pytest.mark.parametrize("has_own_row", [False, True])
+def test_legacy_export_uses_only_the_first_owned_source(two, has_own_row):
+    # The first sentence now belongs to a later device-specific conversation.
+    # It cannot supply either the microphone or the availability of the older one.
+    def seed():
+        with db.tx() as c:
+            c.execute("UPDATE conversations SET start=? WHERE id='c1'", (f"{DAY}T10:58:01.000",))
+            if has_own_row:
+                db.insert_sentences(c, [dict(id="s2", start=f"{DAY}T10:59:35.000", end=f"{DAY}T10:59:39.000",
+                                             speaker="S2", text="other", source=OTHER)])
+
+    tenant.call(two[0], seed)
+    client = TestClient(server.app)
+    detail = client.get("/api/conversation/c0", headers=A).json()
+    assert [r["source"] for r in detail["rows"]] == ([OTHER] if has_own_row else [])
+    assert detail["audio_available"] is has_own_row
+    result = client.get("/api/conversation/c0/audio?fmt=wav", headers=A)
+    if not has_own_row:
+        assert result.status_code == 410
+        return
+    assert result.status_code == 200
+    samples = pcm(result.content)
+    assert not samples[:50 * SR].any()
+    assert samples[70 * SR:100 * SR].any()

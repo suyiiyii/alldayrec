@@ -17,7 +17,7 @@ from alldayrec import gain
 from alldayrec import audio_window
 from alldayrec import threads
 from alldayrec.core import NO_CACHE
-from alldayrec.core import conversation_rows
+from alldayrec.core import conversation_source
 from alldayrec.core import find_conversation
 
 router = APIRouter()
@@ -56,12 +56,7 @@ async def conversation_audio(conv_id: str, fmt: str = "m4a"):
     a_ms, b_ms = (round(dt.datetime.fromisoformat(c[k]).timestamp() * 1000) for k in ("start", "end"))
     if b_ms - a_ms > EXPORT_MAX_S * 1000:
         raise HTTPException(413, "Conversation too long to export: over 3 hours")
-    device = c.get("device")
-    if not device:
-        # Legacy exports infer the recording source from the first observed row.
-        # Even if a newer device-specific conversation owns it, never mix microphones.
-        device = next((r["source"] for r in conversation_rows({**c, "id": None}) if r.get("source")), None)
-
+    device = conversation_source(c)
     if not await anyio.to_thread.run_sync(audio.has_recording, c, device, limiter=threads.DB):
         raise HTTPException(410, "Original audio unavailable")
 

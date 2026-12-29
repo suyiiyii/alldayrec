@@ -33,7 +33,7 @@ from alldayrec import summary
 from alldayrec import tenant
 from alldayrec import threads
 from alldayrec import ws
-from alldayrec.core import conversation_rows, find_conversation, queue_summary, tag_counts
+from alldayrec.core import conversation_rows, conversation_source, find_conversation, queue_summary, tag_counts
 from alldayrec.monitor import status
 from alldayrec.summaries import write_recap
 from alldayrec.tenant import T
@@ -782,7 +782,7 @@ async def conversation(conv_id: str):
                       for i, t in zip(db.todo_ids(conv_id, s["todos"]), s["todos"])]
     tags = await anyio.to_thread.run_sync(sound_events.tags, c, limiter=threads.DB)
     rows = conversation_rows(c)
-    device = c.get("device") or next((r["source"] for r in rows if r.get("source")), None)
+    device = conversation_source(c, rows)
     available = await anyio.to_thread.run_sync(audio.has_recording, c, device, limiter=threads.DB)
     return {**c, "audio_available": available, "summary": s, "timeline": live.public(t) if (t := db.timeline(conv_id)) else None, "feedback": db.feedback(conv_id),
             "rows": rows, "standby": colocate.stood_by(c.get("device"), c["start"], c["end"]), **({"sounds": tags} if tags else {}),
