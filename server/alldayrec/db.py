@@ -664,7 +664,7 @@ def _all_convs_cached(c: sqlite3.Connection):
     cur = c.cursor()
     cur.row_factory = None
     convs = cur.execute(
-        "SELECT id, start, end, device, rowid FROM conversations ORDER BY start DESC, rowid DESC"
+        "SELECT id, start, end, device, rowid FROM conversations ORDER BY start DESC, id DESC"
     ).fetchall()
     conv_idx = _build_conv_index(convs)
     conv_map = {cid: (cs, ce, cd) for cid, cs, ce, cd, _ in convs}
@@ -752,19 +752,9 @@ def _text_instr_clause(col: str, needle: str) -> tuple[str, str]:
 
 
 def _legacy_search(q: str = "", tag: str = "", who: str = "", after: str = "", before: str = "", limit: int = 30,
-                   local: bool = False, device: str = "") -> list[dict]:
+                   local: bool = False, device: str = "", before_id: str = "") -> list[dict]:
     """Pre-FTS5 conversation search (used while backfill is still running, and when q is empty)."""
-    clauses, args = [], []
-    for value, clause in (
-        (after, "c.start >= ?"),
-        (before, "c.start < ?"),
-        (device, "c.device = ?"),
-        (who, "EXISTS (SELECT 1 FROM json_each(c.participants) WHERE value = ?)"),
-        (tag, "EXISTS (SELECT 1 FROM json_each(s.body, '$.tags') WHERE value = ?)"),
-    ):
-        if value:
-            clauses.append(clause)
-            args.append(value)
+    clauses, args = _conv_filters(after, before, who, tag, device, before_id=before_id)
     if q:
         rx = local_terms.query(conn(), q, kv("ignored_local_terms") or []) if local and local_terms.enabled() else None
         fields = "json_extract(s.body, '$.title', '$.summary', '$.tags', '$.todos', '$.decisions')"
@@ -791,7 +781,7 @@ def _legacy_search(q: str = "", tag: str = "", who: str = "", after: str = "", b
     query = "SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
     if clauses:
         query += " WHERE " + " AND ".join(clauses)
-    query += " ORDER BY c.start DESC LIMIT ?"
+    query += " ORDER BY c.start DESC, c.id DESC LIMIT ?"
     args.append(limit if limit > 0 else -1)
     return [{**_conversation(r), "summary": json.loads(r["body"]) if r["body"] else None}
             for r in conn().execute(query, args)]
@@ -1212,8 +1202,12 @@ def context_windows(rowids: list[int], before_n: int = 5, after_n: int = 5) -> l
     return out
 
 
-def _conv_filters(after: str, before: str, who: str, tag: str, device: str, *, summary_alias: str = "s") -> tuple[list[str], list]:
+def _conv_filters(after: str, before: str, who: str, tag: str, device: str, *, summary_alias: str = "s", before_id: str = "") -> tuple[list[str], list]:
     clauses, args = [], []
+    if before and before_id:
+        clauses.append("(c.start, c.id) < (?, ?)")
+        args.extend((before, before_id))
+        before = ""
     for value, clause in (
         (after, "c.start >= ?"),
         (before, "c.start < ?"),
@@ -1250,16 +1244,17 @@ def _search_conversations_instr(
     limit: int,
     sort_mode: str,
     device: str,
+    before_id: str,
 ) -> list[dict]:
     needles = [cq.exact_literal] if cq.exact_literal else list(cq.instr_terms)
-    conv_clauses, conv_args = _conv_filters(after, before, who, tag, device)
+    conv_clauses, conv_args = _conv_filters(after, before, who, tag, device, before_id=before_id)
     sent_args = [_text_instr_clause("t.text", n)[1] for n in needles]
 
     # Scan candidate conversations satisfying metadata filters, then check summary plain text + owned sentences
     where_sql = (" WHERE " + " AND ".join(conv_clauses)) if conv_clauses else ""
     rows = c.execute(
         f"SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id{where_sql}"
-        f" ORDER BY c.start DESC, c.rowid DESC",
+        f" ORDER BY c.start DESC, c.id DESC",
         conv_args,
     ).fetchall()
     if not rows:
@@ -1309,6 +1304,7 @@ def search(
     device: str = "",
     exact: bool = False,
     fuzzy: bool = True,
+    before_id: str = "",
 ) -> list[dict]:
     """Closed conversations, with L2+L1 FTS5 search, BM25+time-decay ranking, and Top-2 sentence hits.
 
@@ -1319,23 +1315,23 @@ def search(
     - exact=True and automatic instr fallback always order newest-first (c.start DESC), ignoring sort='relevance'.
     """
     if not (q and q.strip()):
-        return _legacy_search("", tag, who, after, before, limit, local, device)
+        return _legacy_search("", tag, who, after, before, limit, local, device, before_id)
 
     c = conn()
     if not search_index.is_ready(c):
-        return _legacy_search(q, tag, who, after, before, limit, local, device)
+        return _legacy_search(q, tag, who, after, before, limit, local, device, before_id)
 
     sort_mode = sort or "relevance"
     cq = search_index.compile_query(c, q, local=local, exact=exact)
     if cq.mode == "empty":
-        return _legacy_search("", tag, who, after, before, limit, local, device)
+        return _legacy_search("", tag, who, after, before, limit, local, device, before_id)
     if cq.mode == "instr":
         return _search_conversations_instr(
-            c, cq, tag=tag, who=who, after=after, before=before, limit=limit, sort_mode=sort_mode, device=device
+            c, cq, tag=tag, who=who, after=after, before=before, limit=limit, sort_mode=sort_mode, device=device, before_id=before_id
         )
 
     now_jd = _now_jd()
-    conv_clauses, conv_args = _conv_filters(after, before, who, tag, device, summary_alias="sm")
+    conv_clauses, conv_args = _conv_filters(after, before, who, tag, device, summary_alias="sm", before_id=before_id)
     conv_where_sql = (" WHERE " + " AND ".join(conv_clauses)) if conv_clauses else ""
     l1_extra_sql = (" AND " + " AND ".join(conv_clauses)) if conv_clauses else ""
     has_conv_filters = bool(after or before or who or tag or device)
@@ -1363,13 +1359,13 @@ def search(
                     _valid_convs_cache = cur.execute(
                         f"SELECT c.id, c.start, c.end, c.device, c.rowid FROM conversations c"
                         f" LEFT JOIN summaries sm ON sm.conversation = c.id{conv_where_sql}"
-                        f" ORDER BY c.start DESC, c.rowid DESC",
+                        f" ORDER BY c.start DESC, c.id DESC",
                         conv_args,
                     ).fetchall()
                 else:
                     _valid_convs_cache = cur.execute(
                         f"SELECT c.id, c.start, c.end, c.device, c.rowid FROM conversations c{conv_where_sql}"
-                        f" ORDER BY c.start DESC, c.rowid DESC",
+                        f" ORDER BY c.start DESC, c.id DESC",
                         conv_args,
                     ).fetchall()
                 _valid_cid_set_cache = {cid for cid, _, _, _, _ in _valid_convs_cache}

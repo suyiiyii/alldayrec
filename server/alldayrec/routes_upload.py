@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from alldayrec import account_time
 from alldayrec import audio
-from alldayrec import db
+from alldayrec import db, time_protocol as tp
 from alldayrec import device_pipeline
 from alldayrec import device_registry
 from alldayrec import gain
@@ -264,6 +264,7 @@ async def device_log_upload(device: str, events: list[DeviceEvent]):
 @router.get("/api/device-log")
 async def device_log(device: str, since: str, until: str | None = None):
     """A device's events, status reports and audio by the minute (audio.minutes) in [since, until)."""
+    since, until = tp.query_time(since), tp.query_time(until) if until else until
     return {"events": db.device_log(device, since, until), "status": db.device_statuses(device, since, until),
             "audio": audio.minutes(device, db.ms(since), db.ms(until) if until else 1 << 62)}
 
@@ -307,7 +308,7 @@ async def phone_spans(since: str, until: str):
     except ValueError:
         raise HTTPException(400, "since is an ISO time")
     clock = account_time.clock()
-    spans = db.phone_spans(clock.boundary(since), clock.boundary(until))
+    spans = db.phone_spans(tp.query_time(since), tp.query_time(until) if until != "9999" else until)
     if clock.account:
         for item in spans:
             for key in ("from", "to"):
@@ -320,7 +321,7 @@ async def phone_spans(since: str, until: str):
 async def calls(since: str):
     """Calls, measured operations and provider submissions since the requested boundary. These are not invoices."""
     try:
-        start = account_time.clock().boundary(since) if since else ""
+        start = tp.query_time(since) if since else ""
         start_ms = db.ms(start) if start else 0
     except (ValueError, OverflowError, OSError):
         raise HTTPException(400, "since must be an ISO date or timestamp")
@@ -404,7 +405,7 @@ async def perf_client_day(day: str, kind: str | None = None, limit: int = 500):
 async def upgrades(device: str, since: str):
     """A device's firmware updates begun since `since`, oldest first: what its app logged joined with the recorder's DFU
     and BOOT records (db.upgrades)."""
-    return db.upgrades(device, since)
+    return db.upgrades(device, tp.query_time(since))
 
 
 @router.get("/api/client-config")

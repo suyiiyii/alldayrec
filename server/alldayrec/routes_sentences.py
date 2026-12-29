@@ -6,6 +6,7 @@ import json
 from fastapi import APIRouter, HTTPException, Request
 
 from alldayrec import db, people, person_identity, recognition_feedback
+from alldayrec import time_protocol as tp
 from alldayrec.core import find_conversation
 
 router = APIRouter()
@@ -78,7 +79,10 @@ async def report(sid: str, body: dict, request: Request = None):
     one in two."""
     if request is not None and recognition_feedback.recipient(request) is not None:
         raise HTTPException(409, "review the submission first")
-    note, page, snap = body.get("note"), body.get("page"), db.snapshot(body.get("row"))
+    row = body.get("row")
+    if isinstance(row, dict):
+        row = tp.convert(row, tp.storage)
+    note, page, snap = body.get("note"), body.get("page"), db.snapshot(row)
     if not (isinstance(note, str) and 0 < len(note := note.strip()) <= 2000 and page in ("live", "conversation") and len(sid) <= 80 and snap):
         raise HTTPException(400, "bad report")
     with db.tx(durable=True) as t:

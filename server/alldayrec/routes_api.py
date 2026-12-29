@@ -6,14 +6,16 @@ import logging
 import math
 import time
 import uuid
+from typing import Annotated
 
 import anyio
 import anyio.to_thread
 import numpy as np
-from fastapi import APIRouter, Depends, BackgroundTasks, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response
 
 from alldayrec import account_time
+from alldayrec import time_protocol as tp
 from alldayrec import ask
 from alldayrec import asr
 from alldayrec import audio
@@ -140,26 +142,24 @@ async def timezone_put(body: dict):
         raise HTTPException(400, str(exc)) from None
 
 
-def _day_range(clock, date):
-    try:
-        return clock.bounds(date or clock.now().date().isoformat())
-    except (ValueError, OverflowError):
-        raise HTTPException(400, "date is YYYY-MM-DD") from None
+From = Annotated[str | None, Query(alias="from")]
 
 
 @router.get("/api/sentences")
-async def sentences(date: str | None = None):
+async def sentences(date: str | None = None, start: From = None, to: str | None = None):
+    """Final and draft rows starting in the requested half-open day or interval."""
+    _, lo, hi = tp.bounds(date, start, to)
     clock = account_time.clock()
-    lo, hi = _day_range(clock, date)
     drafts = db.drafts(lo, hi)
     rows = merge_drafts(db.sentences(lo, hi), drafts, {d: db.kv(f"finalized_to:{d}") for d in {r.get("source") for r in drafts}})
     return [clock.annotate(row) for row in rows]
 
 
 @router.get("/api/conversations")
-async def conversations(date: str | None = None):
+async def conversations(date: str | None = None, start: From = None, to: str | None = None):
+    """Open and closed conversations by start in the requested day or interval."""
+    _, lo, hi = tp.bounds(date, start, to)
     clock = account_time.clock()
-    lo, hi = _day_range(clock, date)
     open_convs = [
         {**st.conversation, "state": "open"}
         for st in T().devices.values()
@@ -206,15 +206,17 @@ async def search(response: Response, q: str = "", tag: str = "", who: str = "", 
     only so many conversations per call, it may stop before `limit`: then the header X-Searched-To is where it
     stopped, the `before` to go on with. In unfiltered timeline browsing, `sources=true` adds links to
     strongly matching parallel captures as `other_recordings`. Use `before_id` alongside `before` to page across tied starts."""
+    after, before = tp.query_time(after), tp.query_time(before)
     if sort not in ("", "relevance", "time"):
         raise HTTPException(400, "sort is relevance or time")
     clock = account_time.clock()
-    after, before = clock.boundary(after), clock.boundary(before)
     if sound and sound_events.model():
         if sound not in ("music", "vehicle", "quiet"):
             raise HTTPException(400, "sound is music, vehicle or quiet")
+        cursor = {}
         cs, to = await anyio.to_thread.run_sync(
-            lambda: sound_events.search(sound, q, tag, who, after, before, limit, True, sort=sort, exact=bool(exact)),
+            lambda: sound_events.search(sound, q, tag, who, after, before, limit, True, sort=sort, exact=bool(exact),
+                                        before_id=before_id, cursor=cursor),
             limiter=threads.DB,
         )
         if episodes.enabled():
@@ -223,13 +225,15 @@ async def search(response: Response, q: str = "", tag: str = "", who: str = "", 
                 limiter=threads.DB,
             )
         if to:
-            response.headers["X-Searched-To"] = to
+            response.headers["X-Searched-To"] = tp.instant(to) if tp.utc.get() else to
+            if cursor:
+                response.headers["X-Searched-Id"] = cursor["id"]
         return [clock.annotate(c) for c in cs]
     def load():
         timeline = sources and not (q or tag or who or after or sound)
         cards = episodes.search_with_episodes(
             q, tag, who, after, before, limit, local=True, sort=sort, exact=bool(exact), with_sound_tags=True,
-            before_id=before_id if timeline else None,
+            before_id=before_id if timeline or tp.utc.get() or before_id else None,
         )
         if timeline:
             cards = simultaneous.associate(cards)
@@ -259,8 +263,9 @@ async def transcript_window(
         raise HTTPException(400, "around_s must be finite and >= 0")
     if at is not None:
         try:
+            at = tp.local(at.strip()).isoformat()
             db._normalize_at(at)
-        except ValueError as e:
+        except (ValueError, OverflowError) as e:
             raise HTTPException(400, str(e)) from None
     try:
         return await anyio.to_thread.run_sync(
@@ -281,13 +286,12 @@ async def transcript_window(
 
 
 @router.get("/api/sounds/day")
-async def sounds_day(date: str):
-    """The day's sound events by device, as runs of minutes (sound_events.day): [] while the tenant's sound is off."""
-    try:
-        dt.date.fromisoformat(date)
-    except ValueError:
-        raise HTTPException(400, "date is YYYY-MM-DD") from None
-    return await anyio.to_thread.run_sync(sound_events.day, date, limiter=threads.DB)
+async def sounds_day(date: str = "", start: From = None, to: str | None = None):
+    """Sound event runs per device in the requested day or interval."""
+    if not date and start is None:
+        raise HTTPException(400, "missing day")
+    _, lo, hi = tp.bounds(date, start, to)
+    return await anyio.to_thread.run_sync(sound_events.day, lo, hi, limiter=threads.DB)
 
 
 @router.post("/api/sounds/wrong")
@@ -324,6 +328,8 @@ async def ask_ai(body: dict):
     q = (body.get("q") or "").strip()
     if not q or len(q) > 500:
         raise HTTPException(400, "empty or too long")
+    zone = account_time.viewer.get() or tp.zone(body)
+    previous = account_time.viewer.set(zone)
     try:
         return await ask.ask(q)
     except HTTPException:
@@ -331,6 +337,8 @@ async def ask_ai(body: dict):
     except Exception as e:  # HTTP errors, timeouts
         log.warning("ask failed: %r", e)
         raise HTTPException(502, f"[llm_failed] 模型调用失败：{e!r}"[:300])
+    finally:
+        account_time.viewer.reset(previous)
 
 
 @router.post("/api/ask/live/{device}", dependencies=[Depends(tenant.processing_request)])
@@ -578,7 +586,7 @@ async def mcp_links_revoke(link_id: str, request: Request):
 
 
 @router.get("/api/recap")
-async def recap_get(date: str = ""):
+async def recap_get(date: str = "", start: From = None, to: str | None = None):
     """A day's recap, the newest one when no day is given; null when there is none. Its todos as the due list has them
     (id, the sentence, whom to), a todo closed since left out; auto: how many todos closed automatically that day
     (closed) and, on yesterday's, how many of mine are due today (due). Always carries the day's light L1 index
@@ -586,9 +594,16 @@ async def recap_get(date: str = ""):
     answer is the directory alone. Each highlight gets the sentence time it rests on (derived from its conversation's
     topics/decisions, else its start)."""
     clock = account_time.clock()
-    if date:
-        r = recap.cached(date, clock)
-        index, by_id = recap.day_data(date)
+    if date or start is not None or to is not None:
+        date, lo, hi = tp.bounds(date, start, to)
+        body = db.kv(f"recap:{date}")
+        r = None
+        if body:
+            # Pre-zone recaps used storage midnight. Compare both endpoints even for an explicit partial day.
+            source = account_time.for_zone(body.get("timezone"))
+            if (not body.get("timezone") or source.account) and tuple(map(tp.local, source.bounds(date))) == (tp.local(lo), tp.local(hi)):
+                r = body
+        index, by_id = recap.day_data(date, bounds=(lo, hi))
     else:
         r = next((body for value, in db.conn().execute("SELECT value FROM kv WHERE key LIKE 'recap:%' ORDER BY key DESC")
                   if (body := json.loads(value)) and recap.in_zone(body, clock)), None)
@@ -880,6 +895,7 @@ async def live_mark(conv_id: str, body: dict, on: bool) -> dict:
     c = find_conversation(conv_id)
     if not c or not T().media_view:  # off: as if the route were not there
         raise HTTPException(404, "no such conversation")
+    body = tp.convert(body, tp.storage)
     a, b, s = body.get("from"), body.get("to"), db.summary(c["id"])
     if not (isinstance(a, str) and isinstance(b, str) and a <= b):
         raise HTTPException(400, "from <= to: the first and last row's start")

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localYmd } from "../lib/time";
 // 自动整理: the todos closed automatically (server todo_auto.py), anyone's, folded under the open ones in three groups:
 // done, dropped, stale. Each shows why and the sentence it rests on (a tap opens the transcript there, highlighted), and
 // 撤销 opens it again; changed tells the page to load its lists again
@@ -25,7 +26,7 @@ const groups = computed(() =>
 // the sentence: when, who, what
 const said = ({ auto: a }: TodoView) =>
   [
-    a!.at!.slice(5, 10) + " " + hhmm(a!.at!),
+    localYmd(a!.at!).slice(5) + " " + hhmm(a!.at!),
     a!.speaker && speakerLabel(a!.speaker),
     a!.quote && t("todoItem.quote", { q: a!.quote }),
   ]

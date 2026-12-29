@@ -3,10 +3,9 @@ from typing import Literal
 
 import anyio.to_thread
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from alldayrec import memory, threads
+from alldayrec import memory, threads, time_protocol as tp
 
 router = APIRouter()
 Kind = Literal["todo", "decision", "fact", "project"]
@@ -55,7 +54,7 @@ async def memory_list(request: Request, id: str | None = None, conversation: str
         items = await anyio.to_thread.run_sync(memory.lookup, id, conversation, person, project, kind, limit, offset, origin, limiter=threads.DB)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return JSONResponse({"items": items}, headers={"Cache-Control": "no-store"})
+    return tp.ProtocolJSON({"items": items}, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/api/memory")
@@ -63,11 +62,11 @@ async def memory_edit(request: Request, body: Edit):
     """Create a decision, fact or project, or revise a record by id and revision. Sources append, lists replace."""
     _authorize(request, write=True)
     try:
-        item = await anyio.to_thread.run_sync(memory.edit, body.model_dump(exclude_unset=True), limiter=threads.DB)
+        item = await anyio.to_thread.run_sync(memory.edit, tp.convert(body.model_dump(exclude_unset=True), tp.storage), limiter=threads.DB)
     except KeyError as exc:
         raise HTTPException(404, "unknown record") from exc
     except memory.Conflict as exc:
         raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return JSONResponse(item, headers={"Cache-Control": "no-store"})
+    return tp.ProtocolJSON(item, headers={"Cache-Control": "no-store"})

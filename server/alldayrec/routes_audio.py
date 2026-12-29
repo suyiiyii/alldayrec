@@ -174,6 +174,8 @@ async def cut(start: str, end: str, fmt: str, device: str | None = None, placed:
     """Translate recording failures at the HTTP boundary."""
     try:
         return await audio_window.cut(start, end, fmt, device, placed)
+    except (ValueError, OverflowError) as exc:
+        raise HTTPException(400, "invalid audio timestamps") from exc
     except audio_window.NoRecording as exc:
         raise HTTPException(404, str(exc)) from exc
     except audio_window.Unavailable as exc:

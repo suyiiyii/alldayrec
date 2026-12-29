@@ -40,7 +40,7 @@ const barDev = computed(() => {
   const talking =
     going.find((d) => d.device === props.device) ??
     going.reduce<DeviceStatus | null>(
-      (a, d) => (a && a.conversation!.end > d.conversation!.end ? a : d),
+      (a, d) => (a && Date.parse(a.conversation!.end) > Date.parse(d.conversation!.end) ? a : d),
       null,
     );
   return talking ?? ds.find((d) => d.device === props.status?.device) ?? null;
@@ -52,7 +52,7 @@ const current = computed(() => {
   return (
     (c &&
       props.lives.find(
-        (l) => l.device === barDev.value!.device && l.start <= c.end && l.upto >= c.start,
+        (l) => l.device === barDev.value!.device && Date.parse(l.start) <= Date.parse(c.end) && Date.parse(l.upto) >= Date.parse(c.start),
       )) ||
     null
   );
@@ -277,7 +277,7 @@ watch(
       <div class="meta">
         {{
           t(
-            current.start > doneTo(current.device) ? "livePanel.metaDraft" : "livePanel.meta",
+            Date.parse(current.start) > (Date.parse(doneTo(current.device)) || 0) ? "livePanel.metaDraft" : "livePanel.meta",
             { from: hhmmss(current.start), upto: hhmmss(current.upto), n: current.sentences },
             current.sentences,
           )

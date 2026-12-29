@@ -46,7 +46,7 @@ class _UploadPageState extends State<UploadPage> {
     if (!s.hasUploadCredentials || s.token.isEmpty) return;
     try {
       final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-      final req = await c.getUrl(Uri.parse('${s.server}/api/status'));
+      final req = await c.getUrl(Uri.parse('${s.server}/api/status?time=utc'));
       req.headers.set('Authorization', 'Bearer ${s.token}');
       final res = await req.close().timeout(const Duration(seconds: 15));
       final body = jsonDecode(await res.transform(utf8.decoder).join()) as Map;
@@ -63,7 +63,7 @@ class _UploadPageState extends State<UploadPage> {
 
   static String _at(Object? v) {
     if (v == null) return '—';
-    final t = v is int ? DateTime.fromMillisecondsSinceEpoch(v) : DateTime.tryParse('$v');
+    final t = v is int ? DateTime.fromMillisecondsSinceEpoch(v) : DateTime.tryParse('$v')?.toLocal();
     if (t == null) return '—';
     String two(int n) => n.toString().padLeft(2, '0');
     return '${two(t.month)}-${two(t.day)} ${two(t.hour)}:${two(t.minute)}';

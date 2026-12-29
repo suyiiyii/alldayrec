@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localStamp, localYmd } from "../lib/time";
 import { computed, ref, watch } from "vue";
 import AppHeader from "../components/AppHeader.vue";
 import LineChart from "../components/LineChart.vue";
@@ -81,7 +82,7 @@ watch(
     const my = ++seq;
     hi.value = Date.now();
     lo.value = hi.value - hours.value * 3600_000;
-    const q = { device: props.name, since: local(lo.value) };
+    const q = { device: props.name, since: new Date(lo.value).toISOString() };
     const got = await Promise.all([
       get<DeviceLog>("/api/device-log", q),
       get<Upgrade[]>("/api/upgrades", q),
@@ -89,7 +90,7 @@ watch(
     if (my === seq) [log.value, ups.value] = got; // a range picked meanwhile: its answer, not this older one
     get<Quality>("/api/quality", {
       device: props.name,
-      since: q.since.slice(0, 10),
+      since: localYmd(q.since),
       until: local(hi.value).slice(0, 10),
     }).then(
       (r) => my === seq && (quality.value = r),
@@ -227,7 +228,7 @@ const qline = (s: QualityStats) =>
   });
 const secs = (s: number) =>
   s < 120 ? t("common.sec", { n: Math.round(s) }) : t("common.min", { n: Math.round(s / 60) });
-const when = (at: string) => (hours.value >= 24 ? `${at.slice(5, 10)} ` : "") + at.slice(11, 19);
+const when = (at: string) => (hours.value >= 24 ? `${localYmd(at).slice(5)} ` : "") + localStamp(at).slice(11, 19);
 </script>
 
 <template>

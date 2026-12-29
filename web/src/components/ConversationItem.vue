@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localYmd } from "../lib/time";
 import { computed } from "vue";
 import { convPath, hhmm, hhmmss, hitSegments, MOSTLY_MEDIA, type Conversation } from "../lib/api";
 import { dayLabel } from "../lib/calendar";
@@ -15,10 +16,9 @@ const media = computed(() => !isEp.value && (c.summary?.media_share ?? 0) >= MOS
 const toPath = computed(() => convPath(c.id, c.kind));
 const partCount = computed(() => c.member_count ?? c.member_ids?.length ?? 0);
 const interruptCount = computed(() => c.interruption_count ?? 0);
-const when = computed(() => {
-  const start = c.start_local ?? c.start;
-  return dated ? `${dayLabel(start.slice(0, 10))} ${hhmm(start)}` : hhmm(start);
-});
+const when = computed(() =>
+  dated ? `${dayLabel(localYmd(c.start))} ${hhmm(c.start)}` : hhmm(c.start),
+);
 </script>
 
 <template>

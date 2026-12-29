@@ -1438,7 +1438,7 @@ def search_with_episodes(
     member_map = db.active_episode_member_map() if enabled() else {}
     paged_sources = before_id is not None and not q
     if not member_map and not paged_sources:
-        res = db.search(q, tag, who, after, before, limit, local=local, sort=sort, device=device, exact=exact, fuzzy=fuzzy)
+        res = db.search(q, tag, who, after, before, limit, local=local, sort=sort, device=device, exact=exact, fuzzy=fuzzy, before_id=before_id or "")
         return sound_events.with_tags(res) if with_sound_tags else res
 
     # Path A: empty q (home timeline browsing) — exact pagination by merging standalone L1s + active Episodes
@@ -1483,7 +1483,7 @@ def search_with_episodes(
 
     # Path B: keyword search — search L1s (over-fetching slightly for folded members) + active Episode unified summaries
     fetch_lim = max(limit * 3, 60) if limit > 0 else 0
-    raw_hits = db.search(q, tag, who, after, before, fetch_lim, local=local, sort=sort, device=device, exact=exact, fuzzy=fuzzy)
+    raw_hits = db.search(q, tag, who, after, before, fetch_lim, local=local, sort=sort, device=device, exact=exact, fuzzy=fuzzy, before_id=before_id or "")
 
     out: list[dict] = []
     ep_pos: dict[str, int] = {}
@@ -1522,7 +1522,9 @@ def search_with_episodes(
         eid = ep["id"]
         if eid in ep_pos:
             continue
-        if not _episode_matches_filters(ep, tag=tag, who=who, after=after, before=before, device=device):
+        if before and before_id and (ep["start"], eid) >= (before, before_id):
+            continue
+        if not _episode_matches_filters(ep, tag=tag, who=who, after=after, before="" if before_id else before, device=device):
             continue
         if _episode_summary_matches_q(ep, q):
             card = episode_card(ep)

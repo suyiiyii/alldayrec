@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import { legacyLabel } from "../lib/time";
 import { computed } from "vue";
 import { intl, lang, t } from "../i18n";
 import Icon from "./Icon.vue";
 import TodoItem from "./TodoItem.vue";
 import { convPath, hhmm, type Recap } from "../lib/api";
-import { shiftDay, today } from "../lib/calendar";
+import { shiftDay, deviceToday } from "../lib/calendar";
 import { open as unmarked } from "../lib/todos";
 import { labelText } from "../lib/speakers";
 
@@ -23,12 +24,12 @@ const autoLine = computed(() => {
   const a = props.recap.auto;
   const parts = [
     a?.closed && t("recapCard.autoClosed", a.closed),
-    a?.due && props.recap.date === shiftDay(today(), -1) && t("recapCard.dueToday", a.due),
+    a?.due && props.recap.date === shiftDay(deviceToday(), -1) && t("recapCard.dueToday", a.due),
   ];
   return parts.filter(Boolean).join(" · ");
 });
 const when = computed(() =>
-  props.recap.date === shiftDay(today(), -1)
+  props.recap.date === shiftDay(deviceToday(), -1)
     ? t("recapCard.yesterday")
     : t("recapCard.of", {
         day:
@@ -82,7 +83,7 @@ const when = computed(() =>
       <ul class="dir">
         <li v-for="e in index" :key="e.id">
           <RouterLink class="conv" :to="link(e.id, e.start)">
-            <span class="time">{{ hhmm(e.start_local ?? e.start) }}</span>
+            <span class="time">{{ hhmm(legacyLabel(e.start, e.start_local)) }}</span>
             <span class="ctitle">{{ labelText(e.title || t("conv.untitled"), e.participants) }}</span>
           </RouterLink>
           <ul v-if="e.topics.length" class="topics">
@@ -103,7 +104,7 @@ const when = computed(() =>
     <ul class="dir">
       <li v-for="e in index" :key="e.id">
         <RouterLink class="conv" :to="link(e.id, e.start)">
-          <span class="time">{{ hhmm(e.start_local ?? e.start) }}</span>
+          <span class="time">{{ hhmm(legacyLabel(e.start, e.start_local)) }}</span>
           <span class="ctitle">{{ labelText(e.title || t("conv.untitled"), e.participants) }}</span>
         </RouterLink>
         <ul v-if="e.topics.length" class="topics">

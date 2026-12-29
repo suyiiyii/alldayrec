@@ -48,17 +48,17 @@ export function ownerOf<C extends { start: string; end: string; device?: string 
     else by.set(c.device ?? "", [c]);
   }
   for (const l of by.values())
-    l.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+    l.sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
   const of = (l: C[] | undefined, at: string) => {
     let lo = 0,
       hi = l?.length ?? 0;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (l![mid].start <= at) lo = mid + 1;
+      if (Date.parse(l![mid].start) <= Date.parse(at)) lo = mid + 1;
       else hi = mid;
     }
     const c = l?.[lo - 1];
-    return c && at <= c.end ? c : undefined;
+    return c && Date.parse(at) <= Date.parse(c.end) ? c : undefined;
   };
   return (r: { start: string; source?: string }) =>
     (r.source ? of(by.get(r.source), r.start) : undefined) ?? of(by.get(""), r.start);
@@ -79,7 +79,7 @@ export function runsOf<R extends { start: string; source?: string }, C extends {
   const add = (r: R, target: string) => {
     const c = convOf(r),
       g = going(r),
-      key = c ? "c" + c.id : g && r.start >= g ? "g" + r.source : "l" + loose;
+      key = c ? "c" + c.id : g && Date.parse(r.start) >= Date.parse(g) ? "g" + r.source : "l" + loose;
     if (key[0] !== "l") loose++;
     let run = by.get(key);
     if (!run) {

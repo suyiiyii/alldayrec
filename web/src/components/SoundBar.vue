@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import { get } from "../lib/api";
-import { isoLocal } from "../lib/track";
+import { localDayBoundsUtc } from "../lib/time";
 import { t } from "../i18n";
 import {
   markWrong,
@@ -26,7 +26,7 @@ const picked = ref<{ device: string; run: SoundRun; at: number } | null>(null);
 const audio = ref("");
 const busy = ref(false); // one 不对 at a time: a double tap would keep two rows, undoing only one
 onMounted(() =>
-  get<SoundDay[]>("/api/sounds/day", { date: day }).then(
+  get<SoundDay[]>("/api/sounds/day", { date: day, ...localDayBoundsUtc(day) }).then(
     (d) => (days.value = d),
     () => {},
   ),
@@ -49,8 +49,9 @@ const hours = computed(() => {
     step = n <= 6 ? 1 : n <= 12 ? 3 : 6;
   return Array.from({ length: Math.floor(n / step) + 1 }, (_, i) => span.value.lo + i * step * 60);
 });
-const hh = (m: number) => String(Math.floor(m / 60) % 24).padStart(2, "0") + ":00";
-const clock = (ms: number) => isoLocal(ms).slice(11, 16);
+const clock = (ms: number) => new Date(ms).toTimeString().slice(0, 5);
+const hh = (m: number) => clock(t0.value + m * 60_000);
+const instant = (ms: number) => new Date(ms).toISOString();
 
 function pick(e: MouseEvent, d: SoundDay) {
   const svg = e.currentTarget as SVGSVGElement,
@@ -83,10 +84,10 @@ function go() {
   if (p.run.conv)
     void router.push({
       path: "/c/" + p.run.conv,
-      query: { tab: "transcript", at: isoLocal(Math.max(p.at, p.run.from)) },
+      query: { tab: "transcript", at: instant(Math.max(p.at, p.run.from)) },
     });
   else
-    audio.value = `/api/audio?${new URLSearchParams({ start: isoLocal(p.at), end: isoLocal(p.at + 60_000), device: p.device })}`;
+    audio.value = `/api/audio?${new URLSearchParams({ start: instant(p.at), end: instant(p.at + 60_000), device: p.device })}`;
 }
 </script>
 

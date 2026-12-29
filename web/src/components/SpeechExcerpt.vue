@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localYmd } from "../lib/time";
 import { computed, onMounted, onUnmounted, ref, shallowRef } from "vue";
 import { t } from "../i18n";
 import { hhmmss, type Row, type SpeechQuote } from "../lib/api";
@@ -57,7 +58,7 @@ const hasContext = computed(() => lines.value.some((line) => line.neighbor));
 const visible = computed(() => lines.value.filter((line) => context.value || !line.neighbor));
 const original = computed(() => excerpt.value?.candidate?.start ?? props.entry.at);
 const playing = (r?: Row) => !!r && player.playing === r.id;
-const stamp = (at: string) => at.slice(0, 10) + " " + hhmmss(at);
+const stamp = (at: string) => localYmd(at) + " " + hhmmss(at);
 </script>
 
 <template>
@@ -106,7 +107,7 @@ const stamp = (at: string) => at.slice(0, 10) + " " + hhmmss(at);
           <template v-if="row && row.start !== original">
             ·
             {{
-              row.start.slice(0, 10) === original.slice(0, 10)
+              localYmd(row.start) === localYmd(original)
                 ? hhmmss(row.start)
                 : stamp(row.start)
             }}

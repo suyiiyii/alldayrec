@@ -5,7 +5,6 @@ import { computed } from "vue";
 import { t } from "../i18n";
 import { hhmmss, type Conversation, type Row } from "../lib/api";
 import { play, player } from "../lib/audio";
-import { isoLocal } from "../lib/track";
 import Icon from "./Icon.vue";
 
 const { at, c } = defineProps<{ at?: string | null; c: Conversation & { rows?: Row[] } }>();
@@ -15,7 +14,7 @@ function hear() {
   const end = Math.min(Date.parse(at!) + 10_000, Date.parse(c.end));
   play(
     key.value,
-    `/api/audio?${new URLSearchParams({ start: at!, end: isoLocal(end), ...(c.device && { device: c.device }) })}`,
+    `/api/audio?${new URLSearchParams({ start: at!, end: new Date(end).toISOString(), ...(c.device && { device: c.device }) })}`,
   );
 }
 </script>

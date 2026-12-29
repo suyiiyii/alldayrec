@@ -17,6 +17,13 @@ type: reference
 - `tenants.json` 里只有一个租户、且它的 token 为空时，不做认证。
 - 写固件的接口（`POST /api/firmware`、`PATCH /api/firmware/{model}/{version}`）另外要 `X-Firmware-Token: <FIRMWARE_TOKEN>`。
 
+## 时刻和本地日期
+
+- REST 请求带 `X-Time-Format: utc` 或查询参数 `time=utc`，网页推送连接用 `/ws?time=utc`。时刻返回 RFC 3339 UTC 字符串（后缀 `Z`）。未协商时沿用服务器当地时间。Unix 数值、时长、纯日期和 ID 保持原样。
+- `/api/sentences`、`/api/conversations`、`/api/sounds/day` 和 `/api/recap` 优先使用 `from`（含）和 `to`（不含）。分别取设备日历当天和次日的零点，转换成带偏移的时刻。不要固定加 24 小时。对话按开始时刻归属，回顾只复用覆盖区间相同的缓存。
+- 按日查询也可传 `date=YYYY-MM-DD`。上述接口、`/api/days`、`/api/calendar`、`/api/search`、`/api/ask` 和 `/mcp` 支持查询参数 `tz`（如 `Asia/Shanghai`），可回退到 `tz_offset_min`（东为正，如 `480`）。不提供时沿用账号时区，未设置的账号使用服务器日历。查看时区不会修改账号设置。固定偏移无法表达夏令时变化。
+- 按时间翻页时原样回传末条的 `start` 和 `id` 作为 `before` 和 `before_id`。声音搜索提前暂停时改用响应头 `X-Searched-To` 和 `X-Searched-Id`。
+
 ## 不在下表里的
 
 - 请求体是原始字节、不在 OpenAPI 里的：`POST /api/chunks` 的请求体是一个完整的音频文件，`POST /api/firmware` 的请求体是一个固件包。
@@ -243,13 +250,13 @@ type: reference
 
 | 方法 | 说明 | 参数 |
 |---|---|---|
-| `GET` | （无说明） | `date?` (query, string) |
+| `GET` | Final and draft rows starting in the requested half-open day or interval. | `date?` (query, string)<br>`from?` (query, string)<br>`to?` (query, string) |
 
 ### `/api/conversations`
 
 | 方法 | 说明 | 参数 |
 |---|---|---|
-| `GET` | （无说明） | `date?` (query, string) |
+| `GET` | Open and closed conversations by start in the requested day or interval. | `date?` (query, string)<br>`from?` (query, string)<br>`to?` (query, string) |
 
 ### `/api/days`
 
@@ -279,7 +286,7 @@ type: reference
 
 | 方法 | 说明 | 参数 |
 |---|---|---|
-| `GET` | The day's sound events by device, as runs of minutes (sound_events.day): [] while the tenant's sound is off. | `date` (query, string) |
+| `GET` | Sound event runs per device in the requested day or interval. | `date?` (query, string)<br>`from?` (query, string)<br>`to?` (query, string) |
 
 ### `/api/sounds/wrong`
 
@@ -337,7 +344,7 @@ type: reference
 
 | 方法 | 说明 | 参数 |
 |---|---|---|
-| `GET` | A day's recap, the newest one when no day is given; null when there is none. | `date?` (query, string) |
+| `GET` | A day's recap, the newest one when no day is given; null when there is none. | `date?` (query, string)<br>`from?` (query, string)<br>`to?` (query, string) |
 
 ### `/api/todos/due`
 

@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import { localYmd } from "../lib/time";
 // The same todo said several times (server db.sources): 提到 N 次, each time it was said opening the transcript there
 import { t } from "../i18n";
 import { convPath, hhmm, type Source } from "../lib/api";
 
 defineProps<{ sources: Source[] }>();
-const when = (s: Source) => (s.at ?? s.start).slice(5, 10) + " " + hhmm(s.at ?? s.start);
+const when = (s: Source) => localYmd((s.at ?? s.start)).slice(5) + " " + hhmm(s.at ?? s.start);
 const to = (s: Source) => ({
   path: convPath(s.conv, s.episode_id ? "episode" : undefined),
   query: s.at ? { tab: "transcript", at: s.at } : {},
