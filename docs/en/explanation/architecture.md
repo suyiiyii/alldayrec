@@ -4,18 +4,18 @@ type: explanation
 
 # Architecture and data flow
 
-AllDayRec is a Python server plus several clients. Audio comes in from an open-source recorder, a Feishu recorder bean, the phone apps, a browser, or imported files. The server runs speech detection, fixed gain calibration, and voiceprints locally, combines your chosen cloud or local ASR and LLM to produce layered L1+S1+L2 conversations, to-dos, `persona_v2` profiles, and daily recaps, stores everything in SQLite (with FTS5 bigram full-text search), and lets you keep, seal per conversation as Opus, or expire original audio under a 4-tier retention policy.
+AllDayRec is a Python server plus several clients. Audio comes in from an open-source recorder, a Feishu recorder bean, the phone apps, a browser, or imported files. The server runs speech detection, fixed gain calibration, and voiceprints locally, combines your chosen cloud or local ASR and LLM to produce layered L1+S1+L2 conversations, to-dos, `persona_v2` profiles, and daily recaps, stores everything in SQLite (with FTS5 bigram full-text search), and archives audio hourly with a choice of four retention policies.
 
 <a class="only-light" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261229c.png">
 <picture>
   <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-en-light-20261229c.png">
-  <img alt="AllDayRec system architecture: open-source BLE recorders, Feishu bean, phone apps, browser /record, and file import upload Opus chunks to the self-hosted server; the server handles per-conversation Opus sealing and retention, FireRed VAD, dual-layer ASR, ReDimNet2 voiceprints (optionally on a standalone --infer node), L1+S1+L2 Episode memory, persona_v2, and FTS5 indexing; Web/App, full-text search, remote MCP, and CLI read the same tenant store" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261229c.png">
+  <img alt="AllDayRec system architecture: open-source BLE recorders, Feishu bean, phone apps, browser /record, and file import upload Opus chunks to the self-hosted server; the server handles hourly storage and audio retention, FireRed VAD, dual-layer ASR, ReDimNet2 voiceprints (optionally on a standalone --infer node), L1+S1+L2 Episode memory, persona_v2, and FTS5 indexing; Web/App, full-text search, remote MCP, and CLI read the same tenant store" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261229c.png">
 </picture>
 </a>
 <a class="only-dark" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-dark-20261229c.png">
 <picture>
   <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-en-dark-20261229c.png">
-  <img alt="AllDayRec system architecture: open-source BLE recorders, Feishu bean, phone apps, browser /record, and file import upload Opus chunks to the self-hosted server; the server handles per-conversation Opus sealing and retention, FireRed VAD, dual-layer ASR, ReDimNet2 voiceprints (optionally on a standalone --infer node), L1+S1+L2 Episode memory, persona_v2, and FTS5 indexing; Web/App, full-text search, remote MCP, and CLI read the same tenant store" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-dark-20261229c.png">
+  <img alt="AllDayRec system architecture: open-source BLE recorders, Feishu bean, phone apps, browser /record, and file import upload Opus chunks to the self-hosted server; the server handles hourly storage and audio retention, FireRed VAD, dual-layer ASR, ReDimNet2 voiceprints (optionally on a standalone --infer node), L1+S1+L2 Episode memory, persona_v2, and FTS5 indexing; Web/App, full-text search, remote MCP, and CLI read the same tenant store" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-dark-20261229c.png">
 </picture>
 </a>
 
@@ -75,7 +75,7 @@ Biometric vectors and pure-text contacts are physically separated (`server/allda
 
 - **Separate `contacts` and `voiceprint_vault` tables**: pure-text contact metadata lives in `contacts` (zero biometrics), while ReDimNet2 B6 embeddings live in `voiceprint_vault` keyed by `model_version` (`redimnet2-b6`) with at most one active vote per `(name, role, model_version, source_conv_id)` so a single long meeting never dominates a person's mean vector.
 - **Clean confirmation clips and ignore list**: `/api/voiceprints/state` reports the learning state (`disabled | geo_blocked | collecting | ready_to_confirm | active`), `/api/voiceprints/clips` serves clean single-speaker clips from the last 48 hours for confirmation cards, `/api/voiceprints/clips/skip` applies cooldown backoff, and `/api/voiceprints/ignore` marks recurring non-person voices (such as TV or podcasts) as `ignored` so they stop popping cards.
-- **Precise retraction and one-click wipe**: hard-deleting a conversation invokes `retract_conversation` to retract only that conversation's voiceprint votes and recompute affected speakers; `DELETE /api/voiceprints` atomically purges all biometric tables (`voiceprint_vault`, `voices`, `apart`, `seg_emb`, `enrolled`, `people`, `people_samples`), `owner-redimnet2.npz`, and local `voices/clips/` files while keeping `contacts`, conversations, summaries, to-dos, and text profiles intact.
+- **Clear voiceprints.** `DELETE /api/voiceprints` atomically purges all biometric tables (`voiceprint_vault`, `voices`, `apart`, `seg_emb`, `enrolled`, `people`, `people_samples`), `owner-redimnet2.npz`, and local `voices/clips/` files while keeping `contacts`, conversations, summaries, to-dos, and text profiles intact.
 - **Pluggable policy gate**: `VoiceprintPolicyProvider` (default `AllowAllVoiceprintPolicy`, allowing all operations for self-hosted deployments) lets external deployments gate cross-day voiceprint storage or remote `/embed` calls without embedding external rules in the public core.
 
 ## The compute interface
@@ -121,7 +121,7 @@ Audio under an offset plays back at that offset alone; a recorder's audio under 
 
 ## Where recordings are kept
 
-Every read and write of recording bytes in `server/alldayrec/audio.py` goes through one storage interface (`store.py`; setting `STORE_IMPL=opendal` switches to Apache OpenDAL in `store_opendal.py`): append (local only), read by position and length, write whole, exists, delete. Each piece's row in the `pieces` table holds its path, position and length. By default (`STORAGE=local`) every recording is in the `recordings` directory. With `STORAGE=s3` and the default hourly mode (`SEAL_MODE=hour`), an hour file lives like this:
+Every read and write of recording bytes in `server/alldayrec/audio.py` goes through one storage interface (`store.py`; setting `STORE_IMPL=opendal` switches to Apache OpenDAL in `store_opendal.py`): append (local only), read by position and length, write whole, exists, delete. Each piece's row in the `pieces` table holds its path, position and length. By default (`STORAGE=local`) every recording is in the `recordings` directory. With `STORAGE=s3`, an hour file lives like this:
 
 1. **Open (local)**: the hour's pieces are appended to its local file as before; the client is answered only after the fsync and the index row's commit.
 2. **Sealed**: once the hour is over and no piece has come for `SEAL_IDLE_S` (default 600) seconds, a background task uploads the whole file as one object, checks its size and SHA-256 (the PUT is signed with the content's SHA-256, so the store refuses bytes that arrive otherwise), points those rows at the object (paths starting with `s3:`) in one transaction, and only then deletes the local file. Local disk therefore holds about the current hour and the one being sealed.
@@ -145,13 +145,14 @@ uv run python -m alldayrec.trim purge --tenant main --confirm-backup 2026-11-12T
 uv run python -m alldayrec.trim purge --tenant main --confirm-backup 2026-11-12T03:00 --yes   # deletes them
 ```
 
-### Per-conversation Opus sealing, cascading hard delete, and 4-tier audio retention
+### Hourly storage and retention
 
-Alongside hourly sealing (`SEAL_MODE=hour`) and offline silence trimming (`trim.py`), the server supports conversation-granular audio lifecycle controls:
+New recordings are archived by device and hour. Audio is kept forever by default. In Me, choose 90, 30 or 0 days for automatic removal. Text, summaries and to-dos remain available.
 
-- **Per-conversation Opus sealing (`SEAL_MODE=conv`)**: once a conversation closes, finalization advances past its end, and no late spans remain open, `seal.py` encodes it into standalone Opus object(s) (`audio/conv/<conv_id>.opus`, split at `CONV_SLICE_S`—default 600 s—into `_p01.opus`, `_p02.opus` for long sessions, at `CONV_OPUS_BITRATE`, default `24k`), records them in `conversation_audio`, and drops raw `pieces` belonging exclusively to that conversation. Deleting one conversation then reclaims its audio in O(1) without rewriting hour-long archives.
-- **Cascading hard delete (`DELETE /api/conversation/{id}`)**: removes a single conversation across all live tables (sentences, summaries, timelines, to-do marks and gate rows, stars, feedback), FTS5 search indexes, L2 `Episode` links, voiceprint votes (`retract_conversation`), and backing audio (`conversation_audio` and exclusive `pieces`) in one coordinated purge.
-- **4-tier original audio retention (`GET / PUT /api/audio-retention`)**: each tenant can pick `forever` (`null`, default), `90` days, `30` days, or `0` days. At `0` days, sealing writes zero bytes and purges exclusive raw pieces once finalized (keeping transcripts, summaries, and to-dos); at `30` or `90` days, expired audio is reclaimed automatically.
+- Expiration follows capture time. Zero days schedules cleanup after processing. Pending transcription, late uploads or remaining references to a shared file can delay physical reclamation. Failed deletes are queued durably and retried.
+- Playback still resolves legacy Opus objects by their indexes. Splitting and grouping conversations do not rewrite hourly files. The old single-conversation delete endpoint has been retired.
+- Read the policy with `GET /api/audio-retention` and change it with `PUT /api/audio-retention`. Before upgrading, review existing tenant settings and preview cleanup on a separate copy.
+- To preview, run `uv run python -m alldayrec.trim retention --tenant ID` from the server directory. This does not execute cleanup. Stop the tenant and all older writers before using `--yes` to apply it offline. The offline lock cannot protect against older writers that do not implement it.
 
 ## Conversations, L1 + S1 + L2 layered memory & profiles {#conversations-summaries-and-the-recap}
 

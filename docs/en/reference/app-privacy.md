@@ -17,9 +17,9 @@ You enter your server address and sign-in token in Settings, or connect by scann
 
 You or someone you trust operates and maintains that server. On a shared server, your sign-in token determines which tenant’s data you can access. Server and tenant configuration determines what is kept, how long original audio is retained, and which external speech-recognition services, language models, and AI assistants can access it. Before connecting to a server operated by someone else, ask the administrator which external services are enabled and how they protect and retain data, and make sure you have permission to send recorded content to those services. See [Where your data goes](../explanation/privacy.md).
 
-### Original audio retention and conversation deletion
+### Original audio retention
 
-The self-hosted server supports configuring original audio retention (forever by default, or automatic cleanup after 90 days, 30 days, or 0 days immediately after transcription) as well as hard deletion of individual conversations. Actual enforcement, backup schedules, and disk cleanup are controlled by you or your server administrator.
+New recordings are archived by device and hour. Audio is kept forever by default. In Me, choose 90, 30 or 0 days for automatic removal. Text, summaries and to-dos remain available. Your self-hosted server administrator controls backups and cleanup.
 
 ### Voiceprints and external AI assistants
 

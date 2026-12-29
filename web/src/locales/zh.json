@@ -1471,6 +1471,7 @@
     "openInBrowser": "这里存不了文件，请在浏览器里打开这个页面再导出"
   },
   "exportAudio": {
+    "unavailable": "这段对话的原音已不可用，仍可导出文字。",
     "menu": "导出音频",
     "m4a": "导出音频（M4A）",
     "wav": "导出无损 WAV",

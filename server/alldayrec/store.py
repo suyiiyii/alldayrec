@@ -50,6 +50,16 @@ class Storage(Protocol):
     def delete(self, path: str): ...
 
 
+@contextlib.contextmanager
+def media_lock(*, offline=False):
+    """One lock beside the tenant DB. Live workers and writers share it; an offline cleanup needs exclusivity."""
+    path = T().db.resolve()
+    with open(path.with_name(path.name + ".media.lock"), "a") as f:
+        mode = fcntl.LOCK_EX if offline else fcntl.LOCK_SH
+        fcntl.flock(f, mode | fcntl.LOCK_NB)
+        yield
+
+
 def appending(f: Path) -> BinaryIO:
     """f opened to append, under its lock (flock, held till it is closed). trim.py's purge deletes an old hour file
     under it: an append that waited for it finds the name gone or a new file there, and opens again (a new hour file,

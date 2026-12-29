@@ -569,7 +569,7 @@ def _sync_owner_from_vault_or_clear(now: dt.datetime | None = None) -> None:
 def retract_conversation(conv_id: str) -> dict:
     """Retract all voiceprint votes contributed by `conv_id` and recompute affected speaker means.
 
-    Hooked directly into PR-3 `db.on_conversation_deleted` so `DELETE /api/conversation/{id}` automatically
+    Hooked into `db.on_conversation_deleted` so internal data cleanup
     keeps `voiceprint_vault`, `people`, `people_samples`, and owner centroids consistent.
     """
     from alldayrec import bank

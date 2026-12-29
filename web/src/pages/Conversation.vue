@@ -302,6 +302,7 @@ function stopAudioExport() {
 async function exportAudio(fmt: AudioFmt) {
   const x = c.value!;
   if (import.meta.env.MODE === "demo") return toast(t("err.code.demo")); // the online demo has no recordings
+  if (x.audio_available === false) return toast(t("exportAudio.unavailable"));
   if (Date.parse(x.end) - Date.parse(x.start) > AUDIO_MAX_MS) return toast(t("exportAudio.tooLong"));
   const url = audioUrl(x.id, fmt);
   if (audioTo === "download") {
@@ -335,7 +336,8 @@ async function exportAudio(fmt: AudioFmt) {
   } catch (e) {
     if (!mine()) return; // left the conversation or the page: its own abort says nothing here
     audio.value = null;
-    toast(t((e as Error).message === "413" ? "exportAudio.tooLong" : "exportAudio.failed"));
+    const code = (e as Error).message;
+    toast(t(code === "410" ? "exportAudio.unavailable" : code === "413" ? "exportAudio.tooLong" : "exportAudio.failed"));
   } finally {
     stopTick();
     if (mine()) audioRun = null;

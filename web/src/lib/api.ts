@@ -226,6 +226,7 @@ export interface EpisodeSegment {
 }
 
 export interface Conversation {
+  audio_available?: boolean; // absent on older servers
   id: string;
   kind?: "episode";
   episode_id?: string;

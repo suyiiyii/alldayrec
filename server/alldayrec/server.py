@@ -49,6 +49,7 @@ from alldayrec import monitor
 from alldayrec import music
 from alldayrec import perf
 from alldayrec import quality
+from alldayrec import retention
 from alldayrec import routes_api
 from alldayrec import routes_audio
 from alldayrec import routes_pages
@@ -284,8 +285,18 @@ async def lifespan(app):
                         tg.start_soon(supervised, "balance", balance_loop, name="balance")
                     if monitor.LOOP_STALL_MS > 0:
                         tg.start_soon(supervised, "stalls", loop_stalls, name="stalls")
-                    for t in tenant.snapshot(core.TENANTS):
+                    initial = tenant.snapshot(core.TENANTS)
+                    for t in initial:
+                        t.started, t.stopped = anyio.Event(), anyio.Event()
                         tg.start_soon(run_tenant, t, name=f"tenant:{t.id}")
+                    # Offline maintenance may already own the media lock. Never
+                    # advertise readiness for a tenant whose workers failed to start.
+                    for t in initial:
+                        await t.started.wait()
+                        if t._start_error is not None:
+                            raise t._start_error
+                        if t.stopped.is_set():
+                            raise RuntimeError(f"tenant {t.id} stopped during startup")
                     yield
                 finally:
                     _runtime.stop()
@@ -316,12 +327,13 @@ async def run_tenant(t: tenant.Tenant):
             if t.closed:
                 return
         t.recordings.mkdir(parents=True, exist_ok=True)
-        with anyio.CancelScope() as t.scope:
+        with store.media_lock(), anyio.CancelScope() as t.scope:
             with tenant.LOCK:
                 if t.closed:
                     return
             async with anyio.create_task_group() as t.tg:
                 for name, fn in (("pipeline", pipelines), ("status", status_loop), ("summary", summary_worker), ("voices", voices_loop), ("late", late_processor),
+                                 ("retention", retention.loop),
                                  *((("recap", recap_loop),) if RECAP_AT else ()), *((("store", seal.loop),) if seal.on() else ()),
                                  *((("sound", sounds.loop),) if sounds.on() else ()), *((("quality", quality.loop),) if quality.ON else ())):
                     t.tg.start_soon(supervised, name, fn, name=f"{name}:{t.id}")

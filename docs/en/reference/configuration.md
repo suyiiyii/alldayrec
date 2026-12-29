@@ -117,9 +117,6 @@ Unset, every recording stays in the `recordings` directory (`STORAGE=local`), as
 | `MERGE_IDLE_S` | `90` | `90` | A sealed hour's staged late pieces are merged into its object once none has come for this many seconds |
 | `MERGE_MAX_BYTES` | `33554432` | 32 MiB | ... or as soon as they add up to this many bytes |
 | `MERGE_MAX_S` | `1800` | `1800` | ... or as soon as the first of them has waited this many seconds |
-| `SEAL_MODE` | `hour` | `hour` | Sealing granularity: `hour` (default, hourly archive files) or `conv` (per-conversation standalone Opus objects `audio/conv/<conv_id>.opus` recorded in `conversation_audio`, dropping exclusive raw pieces for O(1) hard delete and 4-tier retention) |
-| `CONV_SLICE_S` | `600` | `600` | Slice duration in seconds for long conversations when `SEAL_MODE=conv` (default 10 minutes) |
-| `CONV_OPUS_BITRATE` | `24k` | `24k` | Opus bitrate used when encoding per-conversation archives in `SEAL_MODE=conv` |
 
 - One object is at most 5 GB: that is one PUT's limit, and the legacy driver does no multipart upload (`STORE_IMPL=opendal` streams files larger than 5 MiB via S3 Multipart Upload while keeping the 5 GB cap for rollback parity; this requires the store to enforce conditional headers on `CompleteMultipartUpload`, and a bucket lifecycle rule to abort incomplete multipart uploads is recommended). A file over 5 GB (only a very large import can be one) stays on local disk with an error in the log, and reads as usual.
 - With the object store unreachable, uploads are written to local disk as ever; sealing and merging retry after 30 s, 60 s, ... up to 10 minutes, and local disk grows. Sealed audio cannot be read meanwhile: playback answers 503 and transcription waits at that piece until the store is back.

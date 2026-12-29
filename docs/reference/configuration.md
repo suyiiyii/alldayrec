@@ -117,9 +117,6 @@ type: reference
 | `MERGE_IDLE_S` | `90` | `90` | 一个已封存的小时这么多秒没有再来迟到的块，就把暂存的块合并进对象 |
 | `MERGE_MAX_BYTES` | `33554432` | 32 MiB | 暂存的块加起来到这么多字节就马上合并 |
 | `MERGE_MAX_S` | `1800` | `1800` | 最早暂存的一块等了这么多秒就马上合并 |
-| `SEAL_MODE` | `hour` | `hour` | 封存粒度：`hour`（默认，按小时文件封存）或 `conv`（按单段已结束对话封存为独立 Opus 对象 `audio/conv/<conv_id>.opus`，写入 `conversation_audio` 表后清理独享原始块，配合 `DELETE /api/conversation/{id}` 与 `/api/audio-retention` 实现 O(1) 回收） |
-| `CONV_SLICE_S` | `600` | `600` | `SEAL_MODE=conv` 时超长对话的单分片时长（秒，默认 10 分钟） |
-| `CONV_OPUS_BITRATE` | `24k` | `24k` | `SEAL_MODE=conv` 时单对话封存 Opus 编码码率 |
 
 - 一个对象最大 5 GB：这是一次 PUT 的上限，服务器不做分片上传（`STORE_IMPL=opendal` 对大于 5 MiB 的文件流式写入时会走 S3 Multipart Upload，仍保持 5 GB 上限以兼容回滚；需对象存储支持在 `CompleteMultipartUpload` 上执行条件头，且建议给桶配置生命周期规则清理异常中断留下的未完成分片）。超过 5 GB 的文件（只可能是很大的导入文件）留在本地磁盘，日志里报错，照常能读。
 - 对象存储连不上时，上传照常写进本地；封存和合并按 30 秒、60 秒……最长 10 分钟的间隔重试，本地文件会变多。已封存的录音这时读不到：播放返回 503，转写停在那一块，等恢复后继续。

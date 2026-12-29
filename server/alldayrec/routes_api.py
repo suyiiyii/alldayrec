@@ -781,21 +781,13 @@ async def conversation(conv_id: str):
                        **({"gate": db.gate_view(gates.get(i))} if gate_on and i in gates else {})}
                       for i, t in zip(db.todo_ids(conv_id, s["todos"]), s["todos"])]
     tags = await anyio.to_thread.run_sync(sound_events.tags, c, limiter=threads.DB)
-    return {**c, "summary": s, "timeline": live.public(t) if (t := db.timeline(conv_id)) else None, "feedback": db.feedback(conv_id),
-            "rows": conversation_rows(c), "standby": colocate.stood_by(c.get("device"), c["start"], c["end"]), **({"sounds": tags} if tags else {}),
+    rows = conversation_rows(c)
+    device = c.get("device") or next((r["source"] for r in rows if r.get("source")), None)
+    available = await anyio.to_thread.run_sync(audio.has_recording, c, device, limiter=threads.DB)
+    return {**c, "audio_available": available, "summary": s, "timeline": live.public(t) if (t := db.timeline(conv_id)) else None, "feedback": db.feedback(conv_id),
+            "rows": rows, "standby": colocate.stood_by(c.get("device"), c["start"], c["end"]), **({"sounds": tags} if tags else {}),
             **({"media_view": True} if T().media_view else {}),
             **({"todo_gate": "on"} if gate_on else {})}
-
-
-@router.delete("/api/conversation/{conv_id}")
-async def conversation_delete(conv_id: str):
-    """Hard-delete a single conversation across all live tables, FTS indexes, episode links, and backing audio."""
-    res = await anyio.to_thread.run_sync(db.delete_conversation, conv_id, limiter=threads.DB)
-    if not res:
-        raise HTTPException(404, "no such conversation")
-    await episodes.broadcast_invalidated()
-    await ws.broadcast({"type": "conversation_deleted", "id": res["id"]})
-    return res
 
 
 @router.post("/api/conversation/{conv_id}/live")

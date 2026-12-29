@@ -478,12 +478,12 @@ def test_clip_selector_filtering_rate_limit_cooldown_and_skip_backoff(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 5. Omi Slot 2: One-vote-per-conversation & PR-3 DELETE /api/conversation/{id} -> retract_conversation
+# 5. Omi Slot 2: One-vote-per-conversation & internal retraction
 # ---------------------------------------------------------------------------
 
 def test_one_vote_per_conv_and_delete_conversation_retracts_voiceprint(tmp_path, monkeypatch):
     """Multiple sentences from one conversation cast exactly ONE vote in voiceprint_vault;
-    deleting that conversation via DELETE /api/conversation/{id} fires PR-3 db.on_conversation_deleted
+    internal cleanup of that conversation fires db.on_conversation_deleted
     -> voiceprints.retract_conversation(conv_id), removing that conv's vote and recomputing affected speaker mean."""
     t = _make_tenant(tmp_path, "retract", "tok-ret")
     monkeypatch.setattr(core, "TENANTS", [t])
@@ -528,10 +528,13 @@ def test_one_vote_per_conv_and_delete_conversation_retracts_voiceprint(tmp_path,
     assert len(bob_rows) == 2
     assert {r["source_conv_id"] for r in bob_rows} == {"c_a", "c_b"}
 
-    # Delete c_a via HTTP API (PR-3 DELETE /api/conversation/{id} -> db.on_conversation_deleted -> retract_conversation)
+    # The retired HTTP method cannot trigger the internal cascade.
     client = TestClient(server.app)
     resp = client.delete("/api/conversation/c_a", headers={"Authorization": "Bearer tok-ret"})
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 405, resp.text
+    assert db.conversation("c_a") is not None
+    assert len(voiceprints.list_vault("other")) == 2
+    assert db.delete_conversation("c_a")["deleted"]
 
     # c_a votes gone for both Bob and owner; c_b vote remains and Bob's people bank recomputed to v2
     bob_after = [r for r in voiceprints.list_vault("other") if r["name"] == "Bob"]
@@ -546,7 +549,8 @@ def test_one_vote_per_conv_and_delete_conversation_retracts_voiceprint(tmp_path,
 
     # Now delete c_b as well -> Bob removed from voiceprint_vault and people, yet contacts[Bob] survives!
     resp2 = client.delete("/api/conversation/c_b", headers={"Authorization": "Bearer tok-ret"})
-    assert resp2.status_code == 200, resp2.text
+    assert resp2.status_code == 405, resp2.text
+    assert db.delete_conversation("c_b")["deleted"]
     assert voiceprints.list_vault("other") == []
     assert voiceprints.list_vault("owner") == []
     assert "Bob" not in db.people()

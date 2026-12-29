@@ -1,4 +1,4 @@
-"""Tests for per-conversation Opus sealing, full cascade hard deletion (18+ tables & FTS),
+"""Tests for legacy per-conversation Opus playback, internal cascade consistency (18+ tables & FTS),
 and 4-tier original audio retention (forever/0/30/90)."""
 import datetime as dt
 import hashlib
@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from starlette.testclient import TestClient
 
-from alldayrec import audio, core, db, seal, server, store, tenant, trim
+from alldayrec import audio, core, db, retention, seal, server, store, tenant, trim
 
 
 def _tone_ogg(seconds: float, freq: int = 440) -> bytes:
@@ -39,6 +39,8 @@ class MemoryS3:
 
     def write(self, path: str, data, sha: str | None = None, replaces: str | None = None) -> str:
         k = self._k(path)
+        if not isinstance(data, bytes):
+            data.seek(0)  # same file contract as store.S3.write(), including after file_sha()
         raw = data if isinstance(data, bytes) else data.read()
         digest = sha or hashlib.sha256(raw).hexdigest()
         if k in self.objects and replaces is None:
@@ -63,6 +65,9 @@ class MemoryS3:
             raise store.Unreachable(f"missing object: {path}")
         return item[0][pos:pos + size]
 
+    def download(self, path, f):
+        f.write(self.objects[self._k(path)][0])
+
     def delete(self, path: str):
         k = self._k(path)
         self.deletes.append(k)
@@ -78,11 +83,32 @@ def _setup_app_tenant(tmp_path, monkeypatch, tid: str = "t1", token: str = "tok-
     return t
 
 
+def _legacy_archive(cid, *, slice_s=600, drop_pieces=False):
+    """Seed a pre-hourly-format test fixture directly. No production code writes these objects."""
+    conv = db.conversation(cid)
+    a, b = db.ms(conv["start"]), db.ms(conv["end"])
+    rows = []
+    for i, start in enumerate(range(a, b, slice_s * 1000)):
+        end = min(start + slice_s * 1000, b)
+        path = f"audio/conv/{cid}" + (f"_p{i+1:02d}" if b-a > slice_s * 1000 else "") + ".opus"
+        if seal.on():
+            path = "s3:" + path
+        body = _tone_ogg((end-start)/1000)
+        store.of(path).write(path, body)
+        rows.append(dict(conv_id=cid, part=i, device=conv["device"], start_ms=start, end_ms=end, path=path,
+                         size=len(body), sha256=hashlib.sha256(body).hexdigest()))
+    db.put_conversation_audio(rows)
+    if drop_pieces:
+        with db.tx() as c:
+            c.execute("DELETE FROM pieces WHERE device=? AND start_ms>=? AND start_ms+seconds*1000<=?",
+                      (conv["device"], a, b))
+    return {"parts": len(rows), "objects": [r["path"] for r in rows]}
+
+
 def test_seal_conversation_local_single_sliced_and_legacy_compat(tmp_path, monkeypatch):
     """Per-conversation Opus sealing supports single object (audio/conv/<id>.opus), 10-min sliced long
     conversations (_p01/_p02...), and keeps legacy hourly chunk playback 100% backward compatible."""
     t = _setup_app_tenant(tmp_path, monkeypatch)
-    assert seal.CONV_SLICE_S == 600  # 10-minute default slice window
 
     base_ms = int(dt.datetime(2026, 10, 2, 10, 0, 0).timestamp() * 1000)
     # Short conversation (4 s -> single audio/conv/<id>.opus)
@@ -128,12 +154,12 @@ def test_seal_conversation_local_single_sliced_and_legacy_compat(tmp_path, monke
             db.insert_conversation(c, conv)
     db.put_kv("finalized_to:phone", _iso(legacy_ms + 10_000))
 
-    res_short = seal.seal_conversation("c_short", drop_pieces=True)
+    res_short = _legacy_archive("c_short", drop_pieces=True)
     assert res_short["parts"] == 1
     assert res_short["objects"] == ["audio/conv/c_short.opus"]
     assert (t.recordings / "audio/conv/c_short.opus").read_bytes()[:4] == b"OggS"
 
-    res_long = seal.seal_conversation("c_long", slice_s=3, drop_pieces=True)
+    res_long = _legacy_archive("c_long", slice_s=3, drop_pieces=True)
     assert res_long["parts"] == 3
     assert res_long["objects"] == [
         "audio/conv/c_long_p01.opus",
@@ -171,7 +197,7 @@ def test_seal_conversation_local_single_sliced_and_legacy_compat(tmp_path, monke
 
 
 def test_seal_conversation_s3_and_o1_delete(tmp_path, monkeypatch):
-    """STORAGE=s3 seals per-conversation Opus objects (s3:audio/conv/<id>.opus) and DELETE removes only that object."""
+    """Read historical S3 Opus objects. The retired public DELETE cannot change them."""
     t = _setup_app_tenant(tmp_path, monkeypatch)
     mem = MemoryS3()
     monkeypatch.setattr(store, "STORAGE", "s3")
@@ -187,8 +213,8 @@ def test_seal_conversation_s3_and_o1_delete(tmp_path, monkeypatch):
         db.insert_conversation(c, c2)
     db.put_kv("finalized_to:phone", _iso(base_ms + 130_000))
 
-    r_a = seal.seal_conversation("c_s3_a", drop_pieces=True)
-    r_b = seal.seal_conversation("c_s3_b", drop_pieces=True)
+    r_a = _legacy_archive("c_s3_a", drop_pieces=True)
+    r_b = _legacy_archive("c_s3_b", drop_pieces=True)
     assert r_a["objects"] == ["s3:audio/conv/c_s3_a.opus"]
     assert r_b["objects"] == ["s3:audio/conv/c_s3_b.opus"]
     assert mem.exists("audio/conv/c_s3_a.opus") and mem.exists("audio/conv/c_s3_b.opus")
@@ -199,8 +225,9 @@ def test_seal_conversation_s3_and_o1_delete(tmp_path, monkeypatch):
     # Delete c_s3_a -> O(1) delete of its object; c_s3_b unaffected & still playable
     client = TestClient(server.app)
     resp = client.delete("/api/conversation/c_s3_a", headers={"Authorization": f"Bearer {t.token}"})
-    assert resp.status_code == 200
-    assert "s3:audio/conv/c_s3_a.opus" in resp.json()["deleted_audio"]
+    assert resp.status_code in (404, 405)
+    assert db.conversation("c_s3_a") is not None
+    assert "s3:audio/conv/c_s3_a.opus" in db.delete_conversation("c_s3_a")["deleted_audio"]
     assert not mem.exists("audio/conv/c_s3_a.opus")
     assert mem.exists("audio/conv/c_s3_b.opus")
     assert audio.cut(dt.datetime.fromisoformat(c1["start"]), dt.datetime.fromisoformat(c1["end"]), "wav", "phone") is None
@@ -208,7 +235,7 @@ def test_seal_conversation_s3_and_o1_delete(tmp_path, monkeypatch):
 
 
 def test_delete_conversation_full_cascade_zero_residual_and_hook(tmp_path, monkeypatch):
-    """DELETE /api/conversation/{conv_id} atomically clears ALL 18+ live tables, FTS5 tables
+    """The internal delete helper atomically clears ALL 18+ live tables, FTS5 tables
     (sentences_fts, sentences_fts_meta, summaries_fts), episode links, voice clips, audio files,
     recomputes people bank, and invokes on_conversation_deleted(conv_id) without harming sibling conversations."""
     t = _setup_app_tenant(tmp_path, monkeypatch)
@@ -363,7 +390,7 @@ def test_delete_conversation_full_cascade_zero_residual_and_hook(tmp_path, monke
         )
 
     # Seal c_del_target to standalone Opus (keeping c_keep_sibling on legacy piece)
-    seal_res = seal.seal_conversation("c_del_target", drop_pieces=False)
+    seal_res = _legacy_archive("c_del_target", drop_pieces=False)
     assert seal_res["objects"] == ["audio/conv/c_del_target.opus"]
     assert (t.recordings / "audio/conv/c_del_target.opus").is_file()
 
@@ -374,14 +401,15 @@ def test_delete_conversation_full_cascade_zero_residual_and_hook(tmp_path, monke
         client = TestClient(server.app)
         hdr = {"Authorization": f"Bearer {t.token}"}
         resp = client.delete("/api/conversation/c_del_old_alias", headers=hdr)
-        assert resp.status_code == 200, resp.text
-        body = resp.json()
+        assert resp.status_code in (404, 405)
+        assert db.conversation("c_del_target") is not None
+        body = db.delete_conversation("c_del_old_alias")
         assert body["deleted"] is True and body["id"] == "c_del_target"
         assert "audio/conv/c_del_target.opus" in body["deleted_audio"]
         assert body["invalidated_episodes"][0]["id"] == "ep_shared_1"
 
-        # Deleting again returns 404
-        assert client.delete("/api/conversation/c_del_target", headers=hdr).status_code == 404
+        assert db.delete_conversation("c_del_target") is None
+        assert client.delete("/api/conversation/c_del_target", headers=hdr).status_code in (404, 405)
     finally:
         db.unregister_on_conversation_deleted(hook_calls.append)
 
@@ -503,7 +531,7 @@ def test_audio_retention_cleanup_idempotent_and_preserves_text_profiles(tmp_path
     # Set finalized_to past c_1d before sealing with drop_pieces=True, then add an unfinalized piece after finalized_to
     db.put_kv("finalized_to:phone", _iso(now_ms - 1 * day_ms + 10_000))
     for cid, _, _ in specs:
-        seal.seal_conversation(cid, drop_pieces=True)
+        _legacy_archive(cid, drop_pieces=True)
 
     live_ms = now_ms - 60_000  # 1 minute ago, NOT finalized yet
     assert audio.save("phone", live_ms, _tone_ogg(2, 500), "audio/ogg") > 1.5
@@ -545,12 +573,12 @@ def test_audio_retention_cleanup_idempotent_and_preserves_text_profiles(tmp_path
     assert not (t.recordings / "audio/conv/c_1d.opus").exists()
     assert db.conn().execute("SELECT count(*) FROM pieces WHERE start_ms = ?", (live_ms,)).fetchone()[0] == 1
 
-    # In 0-day mode, seal_conversation writes 0 bytes to storage
+    # No new per-conversation Opus objects in 0-day mode
     c_zero = {"id": "c_zero_new", "start": _iso(live_ms), "end": _iso(live_ms + 2000), "participants": ["我"], "speech_s": 2.0, "sentences": 1, "source": "phone", "device": "phone"}
     with db.tx() as c:
         db.insert_conversation(c, c_zero)
-    r_seal0 = seal.seal_conversation("c_zero_new", drop_pieces=False)
-    assert r_seal0["skipped"] == "retention_0" and r_seal0["bytes"] == 0 and r_seal0["objects"] == []
+    seal.step()
+    assert db.conversation_audio_rows("c_zero_new") == []
     assert not (t.recordings / "audio/conv/c_zero_new.opus").exists()
 
     # Once live_ms is finalized, 0-day cleanup removes it cleanly and idempotently
@@ -593,12 +621,12 @@ def test_cross_tenant_delete_and_retention_isolation(tmp_path, monkeypatch):
             "source": "phone",
             "device": "phone",
         })
-    seal.seal_conversation("c_only_in_b", drop_pieces=True)
+    _legacy_archive("c_only_in_b", drop_pieces=True)
 
     client = TestClient(server.app)
     assert client.put("/api/audio-retention", json={"audio_retention_days": 30}, headers={"Authorization": "Bearer tok-a"}).status_code == 200
     assert client.get("/api/audio-retention", headers={"Authorization": "Bearer tok-b"}).json()["audio_retention_days"] is None
-    assert client.delete("/api/conversation/c_only_in_b", headers={"Authorization": "Bearer tok-a"}).status_code == 404
+    assert client.delete("/api/conversation/c_only_in_b", headers={"Authorization": "Bearer tok-a"}).status_code in (404, 405)
 
     tenant.enter(tb)
     assert db.conversation("c_only_in_b") is not None
@@ -607,7 +635,7 @@ def test_cross_tenant_delete_and_retention_isolation(tmp_path, monkeypatch):
 
 def test_shared_long_piece_preserved_across_non_overlapping_convs(tmp_path, monkeypatch):
     """[P0-1] A single long piece spanning non-overlapping conversations A and B MUST NOT be deleted when A is
-    hard-deleted, sealed with drop_pieces=True, or audio-purged; B's audio remains intact and playable."""
+    removed internally or its legacy audio expires. B's audio remains intact and playable."""
     _setup_app_tenant(tmp_path, monkeypatch)
     base_ms = int(dt.datetime(2026, 10, 7, 10, 0, 0).timestamp() * 1000)
     # Single 12-second piece covering [10:00:00, 10:00:12]
@@ -621,12 +649,14 @@ def test_shared_long_piece_preserved_across_non_overlapping_convs(tmp_path, monk
         db.insert_conversation(c, conv_b)
     db.put_kv("finalized_to:phone", _iso(base_ms + 20_000))
 
-    # 1. Sealing A with drop_pieces=True must keep the shared piece for B
-    seal.seal_conversation("c_shared_a", drop_pieces=True)
+    # A's old archive and B's shared source can coexist.
+    _legacy_archive("c_shared_a")
     assert db.conn().execute("SELECT count(*) FROM pieces WHERE start_ms = ?", (base_ms,)).fetchone()[0] == 1
 
-    # 2. purge_conversation_audio(A) must keep the shared piece for B
-    trim.purge_conversation_audio("c_shared_a")
+    # Only A's archive expires. The piece spans the cutoff and still belongs to B.
+    db.set_audio_retention_days(30)
+    res = trim.enforce_audio_retention(base_ms + 5000 + 30 * 86400_000)
+    assert res["deleted_conv_audio"] == 1 and res["deleted_pieces"] == 0
     assert db.conn().execute("SELECT count(*) FROM pieces WHERE start_ms = ?", (base_ms,)).fetchone()[0] == 1
 
     # 3. Hard-deleting A must STILL keep the shared piece so B's audio plays cleanly!
@@ -724,7 +754,8 @@ def test_delete_conversation_scrubs_episodes_profiles_recaps_kv_and_underscore_i
 
     client = TestClient(server.app)
     hdr = {"Authorization": f"Bearer {t.token}"}
-    assert client.delete("/api/conversation/c_1", headers=hdr).status_code == 200
+    assert client.delete("/api/conversation/c_1", headers=hdr).status_code in (404, 405)
+    assert db.delete_conversation("c_1") is not None
 
     # 1. Both active & unmerged episodes + their todo tables are 0 residual
     assert client.get("/api/episode/ep_act", headers=hdr).status_code == 404
@@ -762,67 +793,57 @@ def test_delete_conversation_scrubs_episodes_profiles_recaps_kv_and_underscore_i
     assert c.execute("SELECT count(*) FROM todo_gate WHERE todo = 'cX1:t1'").fetchone()[0] == 1
 
 
-def test_seal_mode_conv_backoff_and_no_empty_spin(tmp_path, monkeypatch):
-    """[P1-1] SEAL_MODE=conv skips unfinalized conversations (including finalized_to=None), avoids empty
-    re-scans when 0d has no pieces left, backs off per `conv:{cid}` on error or `no_audio` without blocking
-    subsequent healthy conversations, and skips backed-off conversations on the next step()."""
-    t = _setup_app_tenant(tmp_path, monkeypatch)
-    monkeypatch.setattr(seal, "SEAL_MODE", "conv")
-    base_ms = int(dt.datetime(2026, 10, 9, 10, 0, 0).timestamp() * 1000)
-    assert audio.save("phone", base_ms, _tone_ogg(2, 440), "audio/ogg") > 1.5
-    with db.tx() as c:
-        db.insert_conversation(c, {"id": "c_unfin", "start": _iso(base_ms), "end": _iso(base_ms + 2000), "participants": ["我"], "speech_s": 2.0, "sentences": 1, "source": "phone", "device": "phone"})
-
-    # finalized_to:phone is None -> must skip!
-    assert seal.seal_pending_conversations(drop_pieces=True) == []
-    assert db.conn().execute("SELECT count(*) FROM pieces WHERE start_ms = ?", (base_ms,)).fetchone()[0] == 1
-
-    # Set retention=0 and finalize -> first run drops pieces, second run does 0 work (no spin!)
+def test_zero_day_defers_until_finalized_and_does_not_upload(tmp_path, monkeypatch):
+    _setup_app_tenant(tmp_path, monkeypatch)
+    mem = MemoryS3()
+    monkeypatch.setattr(store, "STORAGE", "s3")
+    monkeypatch.setattr(store, "_s3", mem)
+    base_ms = int(dt.datetime(2026, 10, 9, 10).timestamp() * 1000)
     db.set_audio_retention_days(0)
-    db.put_kv("finalized_to:phone", _iso(base_ms + 5000))
-    res1 = seal.seal_pending_conversations(drop_pieces=True)
-    assert len(res1) == 1 and res1[0]["skipped"] == "retention_0"
-    assert db.conn().execute("SELECT count(*) FROM pieces").fetchone()[0] == 0
-    assert seal.seal_pending_conversations(drop_pieces=True) == []
-
-    # Per-conversation independent backoff (no head-of-line blocking + no_audio hot-loop prevention)
-    db.set_audio_retention_days(None)
-    t1_ms = base_ms + 10_000
-    t2_ms = base_ms + 20_000
-    t3_ms = base_ms + 30_000
-    assert audio.save("phone", t1_ms, _tone_ogg(2, 440), "audio/ogg") > 1.5
-    assert audio.save("phone", t2_ms, _tone_ogg(2, 520), "audio/ogg") > 1.5
-    assert audio.save("phone", t3_ms, _tone_ogg(2, 660), "audio/ogg") > 1.5
-    with db.tx() as c:
-        db.insert_conversation(c, {"id": "c_err", "start": _iso(t1_ms), "end": _iso(t1_ms + 2000), "participants": ["我"], "speech_s": 2.0, "sentences": 1, "source": "phone", "device": "phone"})
-        db.insert_conversation(c, {"id": "c_noaudio", "start": _iso(t2_ms), "end": _iso(t2_ms + 2000), "participants": ["我"], "speech_s": 2.0, "sentences": 1, "source": "phone", "device": "phone"})
-        db.insert_conversation(c, {"id": "c_ok", "start": _iso(t3_ms), "end": _iso(t3_ms + 2000), "participants": ["我"], "speech_s": 2.0, "sentences": 1, "source": "phone", "device": "phone"})
-    db.put_kv("finalized_to:phone", _iso(t3_ms + 10_000))
-
-    real_seal_conv = seal.seal_conversation
-    attempted: list[str] = []
-
-    def flaky_seal(cid, **kw):
-        attempted.append(cid)
-        if cid == "c_err":
-            raise RuntimeError("transient encode failure")
-        if cid == "c_noaudio":
-            return {"conv_id": cid, "skipped": "no_audio", "objects": [], "bytes": 0}
-        return real_seal_conv(cid, **kw)
-
-    monkeypatch.setattr(seal, "seal_conversation", flaky_seal)
+    assert audio.save("phone", base_ms, _tone_ogg(2), "audio/ogg") > 1.5
+    db.conn().execute("UPDATE store_objects SET seal_at=0")
     seal.step()
-    assert attempted == ["c_err", "c_noaudio", "c_ok"]
-    # Healthy c_ok sealed immediately despite earlier c_err and c_noaudio failures!
-    assert (t.recordings / "audio/conv/c_ok.opus").is_file()
-    assert "conv:c_err" in t.store_retry
-    assert "conv:c_noaudio" in t.store_retry
-    assert "conv:c_ok" not in t.store_retry
+    assert not mem.puts
+    assert trim.enforce_audio_retention(base_ms + 5000)["deleted_pieces"] == 0
+    db.put_kv("finalized_to:phone", _iso(base_ms + 5000))
+    assert trim.enforce_audio_retention(base_ms + 5000)["deleted_pieces"] == 1
+    assert trim.enforce_audio_retention(base_ms + 5000)["deleted_objects"] == 0
+    assert not seal.due()
+    assert not mem.puts
 
-    # Next step() skips both backed-off conversations (0 hot-loop retries!)
+
+def test_hourly_backoff_independent_and_no_per_conversation_writes(tmp_path, monkeypatch):
+    t = _setup_app_tenant(tmp_path, monkeypatch)
+    mem = MemoryS3()
+    monkeypatch.setattr(store, "STORAGE", "s3")
+    monkeypatch.setattr(store, "_s3", mem)
+    monkeypatch.setenv("SEAL_MODE", "conv")  # retired setting cannot turn the legacy writer back on
+    base = int(dt.datetime(2026, 10, 9, 10).timestamp() * 1000)
+    for i in range(3):
+        assert audio.save("phone", base + 3600000 * i, _tone_ogg(2), "audio/ogg") > 1.5
+    paths = [r[0] for r in db.conn().execute("SELECT path FROM pieces ORDER BY start_ms")]
+    db.conn().execute("UPDATE store_objects SET seal_at=0")
+    write, attempted = mem.write, []
+
+    def flaky(path, *args, **kw):
+        attempted.append(path)
+        if path in paths[:2]:
+            raise store.Unreachable("test outage")
+        return write(path, *args, **kw)
+
+    monkeypatch.setattr(mem, "write", flaky)
+    seal.step()
+    assert sorted(attempted) == sorted(paths)
+    assert set(t.store_retry) == set(paths[:2])
+    assert mem.exists(paths[2])
+    assert db.conn().execute("SELECT count(*) FROM conversation_audio").fetchone()[0] == 0
     attempted.clear()
     seal.step()
-    assert attempted == []
+    assert not attempted
+    monkeypatch.setattr(mem, "write", write)
+    t.store_retry.clear()
+    seal.step()
+    assert all(mem.exists(path) for path in paths)
 
 
 def test_seal_drop_pieces_preserves_piece_extending_past_finalized_to(tmp_path, monkeypatch):
@@ -836,14 +857,16 @@ def test_seal_drop_pieces_preserves_piece_extending_past_finalized_to(tmp_path, 
         db.insert_conversation(c, {"id": "c_head", "start": _iso(base_ms), "end": _iso(base_ms + 4000), "participants": ["我"], "speech_s": 4.0, "sentences": 1, "source": "phone", "device": "phone"})
     db.put_kv("finalized_to:phone", _iso(base_ms + 5000))
 
-    res = seal.seal_conversation("c_head", drop_pieces=True)
+    res = _legacy_archive("c_head")
     assert res["parts"] == 1 and (t.recordings / "audio/conv/c_head.opus").is_file()
+    db.set_audio_retention_days(0)
+    assert trim.enforce_audio_retention(base_ms + 20000)["deleted_pieces"] == 0
     # Piece tail [12:00:05, 12:00:12] is NOT finalized -> piece MUST NOT be deleted!
     assert db.conn().execute("SELECT count(*) FROM pieces WHERE start_ms = ?", (base_ms,)).fetchone()[0] == 1
 
     # Once finalized_to advances past 12:00:12 (and no open late_spans), exclusive piece can be dropped cleanly.
     db.put_kv("finalized_to:phone", _iso(base_ms + 15_000))
-    seal._drop_exclusive_conv_pieces(db.conversation("c_head"))
+    assert trim.enforce_audio_retention(base_ms + 20000)["deleted_pieces"] == 1
     assert db.conn().execute("SELECT count(*) FROM pieces WHERE start_ms = ?", (base_ms,)).fetchone()[0] == 0
 
 
@@ -873,7 +896,7 @@ def test_conv_audio_cut_pad_boundary_across_slices(tmp_path, monkeypatch):
     with db.tx() as c:
         db.insert_conversation(c, {"id": "c_pad", "start": _iso(base_ms), "end": _iso(base_ms + 6000), "participants": ["我"], "speech_s": 6.0, "sentences": 1, "source": "phone", "device": "phone"})
     db.put_kv("finalized_to:phone", _iso(base_ms + 10_000))
-    res = seal.seal_conversation("c_pad", slice_s=3, drop_pieces=True)
+    res = _legacy_archive("c_pad", slice_s=3, drop_pieces=True)
     assert res["parts"] == 2
 
     # Cut starting EXACTLY at slice-2 start (base_ms + 3000) with default pad_ms=200 -> first 200ms (3200 samples)
