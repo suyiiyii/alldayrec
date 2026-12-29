@@ -31,6 +31,7 @@ import anyio.from_thread
 import anyio.lowlevel
 import anyio.to_thread
 from fastapi import FastAPI
+from alldayrec import time_protocol
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.requests import ClientDisconnect
 
@@ -422,14 +423,14 @@ app.add_middleware(perf.Requests)  # inside Tenants (added after it): each reque
 app.add_middleware(auth.Tenants)
 # the routers in this order: the routes match as they did when they were all in this file (test_routes_snapshot.py)
 app.include_router(routes_pages.router)
-app.include_router(routes_upload.router)
-app.include_router(routes_api.router)
-app.include_router(routes_people.router)
-app.include_router(routes_memory.router)
-app.include_router(routes_speakers.router)
-app.include_router(routes_voices.router)
-app.include_router(routes_audio.router)
-app.include_router(routes_sentences.router)
+app.include_router(routes_upload.router, **time_protocol.options())
+app.include_router(routes_api.router, **time_protocol.options())
+app.include_router(routes_people.router, **time_protocol.options())
+app.include_router(routes_memory.router, **time_protocol.options())
+app.include_router(routes_speakers.router, **time_protocol.options())
+app.include_router(routes_voices.router, **time_protocol.options())
+app.include_router(routes_audio.router, **time_protocol.options())
+app.include_router(routes_sentences.router, **time_protocol.options())
 app.include_router(ws.router)
 
 

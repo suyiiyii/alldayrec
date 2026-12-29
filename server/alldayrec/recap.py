@@ -69,18 +69,18 @@ def waiting(c: dict) -> bool:
     return body.get("status") != "done" or bool(body.get("error"))
 
 
-def _view(day: str, clock: account_time.Clock, *, ready_only=False):
+def _view(day: str, clock: account_time.Clock, *, ready_only=False, bounds=None):
     def eligible(c):
         return _included(c) and (not ready_only or (not waiting(c) and c["summary"].get("title")))
-    rows, members = simultaneous.daily(*clock.bounds(day), include=eligible)
+    rows, members = simultaneous.daily(*(bounds or clock.bounds(day)), include=eligible)
     return rows, {cid: (c, c.get("summary") or {}) for cid, c in members.items()}
 
 
-def day_data(day: str) -> tuple[list[dict], dict[str, tuple[dict, dict]]]:
+def day_data(day: str, *, bounds=None) -> tuple[list[dict], dict[str, tuple[dict, dict]]]:
     """The same eligible observations as the recap, including pending directory entries for navigation."""
     clock = account_time.clock()
     try:
-        rows, by_id = _view(day, clock)
+        rows, by_id = _view(day, clock, bounds=bounds)
     except (ValueError, OverflowError):
         return [], {}
     out = []

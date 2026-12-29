@@ -150,13 +150,13 @@ def test_window_at_normalization_and_timezone_rejection(tmp_path):
             {"id": "s2", "start": "2026-10-01T10:00:25.000", "end": "2026-10-01T10:00:27.000", "speaker": "我", "text": "晚句", "source": "mic"},
         ])
 
-    # Timezone-aware timestamps rejected with ValueError (and HTTP 400)
+    # The DB still rejects aware values. HTTP normalizes them at the boundary.
     for tz_at in ("2026-10-01T02:00:15Z", "2026-10-01T10:00:15+08:00", "2026-10-01T10:00:15-05:00"):
         with pytest.raises(ValueError, match="timezone"):
             db.context_window(at=tz_at, device="mic")
-        with pytest.raises(HTTPException) as exc:
-            anyio.run(lambda a=tz_at: routes_api.transcript_window(at=a, device="mic"))
-        assert exc.value.status_code == 400, tz_at
+        expected = dt.datetime.fromisoformat(tz_at).astimezone().replace(tzinfo=None)
+        assert anyio.run(lambda a=tz_at: routes_api.transcript_window(at=a, device="mic")) == db.context_window(
+            at=expected.isoformat(), device="mic")
 
     # Space-separated timestamp works identically to 'T' in both count and around_s modes
     w_space_cnt = db.context_window(at="2026-10-01 10:00:15", device="mic", before_n=1, after_n=1)
@@ -319,8 +319,8 @@ def test_http_transcript_window_endpoint(tmp_path, monkeypatch):
         {"rowid": rids[1], "around_s": float("nan")},
         {"rowid": rids[1], "around_s": float("inf")},
         {"at": "not-a-timestamp"},
-        {"at": "2026-10-01T10:00:10Z"},
-        {"at": "2026-10-01T10:00:10+08:00"},
+        {"at": "2026-10-01T10:00:10ZZ"},
+        {"at": "2026-10-01T10:00:10+28:00"},
     ):
         with pytest.raises(HTTPException) as exc:
             anyio.run(lambda kw=kwargs: routes_api.transcript_window(**kw))

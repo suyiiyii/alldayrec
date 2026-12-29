@@ -87,6 +87,13 @@ type: reference
 - `tenants.json` 里只有一个租户、且它的 token 为空时，不做认证。
 - 写固件的接口（`POST /api/firmware`、`PATCH /api/firmware/{{model}}/{{version}}`）另外要 `X-Firmware-Token: <FIRMWARE_TOKEN>`。
 
+## 时刻和本地日期
+
+- REST 请求带 `X-Time-Format: utc` 或查询参数 `time=utc`，网页推送连接用 `/ws?time=utc`。时刻返回 RFC 3339 UTC 字符串（后缀 `Z`）。未协商时沿用服务器当地时间。Unix 数值、时长、纯日期和 ID 保持原样。
+- `/api/sentences`、`/api/conversations`、`/api/sounds/day` 和 `/api/recap` 优先使用 `from`（含）和 `to`（不含）。分别取设备日历当天和次日的零点，转换成带偏移的时刻。不要固定加 24 小时。对话按开始时刻归属，回顾只复用覆盖区间相同的缓存。
+- 按日查询也可传 `date=YYYY-MM-DD`。上述接口、`/api/days`、`/api/calendar`、`/api/search`、`/api/ask` 和 `/mcp` 支持查询参数 `tz`（如 `Asia/Shanghai`），可回退到 `tz_offset_min`（东为正，如 `480`）。不提供时沿用账号时区，未设置的账号使用服务器日历。查看时区不会修改账号设置。固定偏移无法表达夏令时变化。
+- 按时间翻页时原样回传末条的 `start` 和 `id` 作为 `before` 和 `before_id`。声音搜索提前暂停时改用响应头 `X-Searched-To` 和 `X-Searched-Id`。
+
 ## 不在下表里的
 
 - 请求体是原始字节、不在 OpenAPI 里的：`POST /api/chunks` 的请求体是一个完整的音频文件，`POST /api/firmware` 的请求体是一个固件包。
@@ -120,6 +127,13 @@ the server's OpenAPI. Each description is the first sentence of the endpoint fun
 - Without a valid token, HTTP answers 401 and a WebSocket is closed with 4401.
 - When `tenants.json` has a single tenant whose token is empty, there is no authentication.
 - The firmware writes (`POST /api/firmware`, `PATCH /api/firmware/{{model}}/{{version}}`) also need `X-Firmware-Token: <FIRMWARE_TOKEN>`.
+
+## Instants and calendar days
+
+- Send `X-Time-Format: utc` or `time=utc` on REST requests and connect to `/ws?time=utc` for RFC 3339 UTC timestamps ending in `Z`. Older clients keep server wall times. Epoch numbers, durations, dates and IDs stay unchanged.
+- For `/api/sentences`, `/api/conversations`, `/api/sounds/day` and `/api/recap`, pass both `from` (inclusive) and `to` (exclusive) as offset timestamps. These take precedence over `date`. Construct both local midnights separately because a day can span 23 or 25 hours. Conversations belong to their start day. Only an identical interval can reuse a cached recap.
+- Alternatively, send `date=YYYY-MM-DD`. These routes, `/api/days`, `/api/calendar`, `/api/search`, `/api/ask` and `/mcp` accept the query parameter `tz` (e.g. `America/New_York`) with a fallback `tz_offset_min` (minutes east of UTC). The account calendar defaults to the server zone. A viewer override never changes the account setting. Fixed offsets cannot represent daylight saving transitions.
+- For chronological pagination, echo the last `start` and `id` as `before` and `before_id`. When a sound scan pauses early, use its `X-Searched-To` and `X-Searched-Id` headers instead.
 
 ## Not in the tables
 

@@ -393,6 +393,11 @@ def t_window(id="", at="", before=8, after=8):
     cid, at_s = (id or "").strip(), (at or "").strip()
     if not cid and not at_s:
         return {"error": "需要提供对话 id 或时间 at"}
+    if at_s and not _HMS_ONLY.fullmatch(at_s):
+        try:
+            at_s = account_time.clock().wall(at_s)
+        except ValueError as exc:
+            return {"error": str(exc)}
     target_cid = cid
     if cid:
         ep = db.episode(cid) if db.episodes_enabled() else None
@@ -498,7 +503,7 @@ def system(now: dt.datetime) -> str:
     return SYSTEM.format(days=DIGEST_DAYS, today=now.date().isoformat(), weekday="一二三四五六日"[now.weekday()], lo=lo,
                          transcript_chars=TRANSCRIPT_CHARS,
                          lang=summary.lang_line(), terms=terms and terms + "搜原文时也用同音、近音的写法再搜一次。\n") + \
-        digest(convs)
+        digest(convs) + (f"\n日期和时间按 {clock.name} 显示。" if clock.name else "")
 
 
 def sources(answer: str) -> list[dict]:

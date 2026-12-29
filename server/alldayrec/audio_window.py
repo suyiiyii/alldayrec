@@ -1,10 +1,9 @@
 """Bounded, asynchronous access to a recording for both playback and voice sampling."""
-import datetime as dt
 import logging
 
 import anyio.to_thread
 
-from alldayrec import audio, store, threads
+from alldayrec import audio, store, threads, time_protocol
 
 log = logging.getLogger("live")
 
@@ -19,7 +18,7 @@ class NoRecording(Unavailable):
 
 async def cut(start: str, end: str, fmt: str, device: str | None = None, placed: dict | None = None):
     """Read at most two minutes off the event loop, returning bytes or PCM samples."""
-    a, b = dt.datetime.fromisoformat(start), dt.datetime.fromisoformat(end)
+    a, b = time_protocol.local(start), time_protocol.local(end)
     try:
         out = await anyio.to_thread.run_sync(audio.cut, a, b, fmt, device, placed, limiter=threads.MEDIA) if 0 < (b - a).total_seconds() <= 120 else None
     except audio.DecoderTerminated as exc:

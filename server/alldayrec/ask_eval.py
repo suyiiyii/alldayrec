@@ -10,7 +10,7 @@ The lines carry the question and the answer: keep them local, report only the nu
 On the server host against an instance, read only, nothing left there (the modules go to a temp dir,
 ASK_LLM_* / LLM_* / LOCAL_TERMS_* come from its .env):
     cd server; { echo 'set -e; d=$(mktemp -d); trap "rm -rf $d" EXIT; base64 -d <<"X" | tar -xzC $d'
-      tar -cz alldayrec/{__init__,account_time,ask,ask_eval,conversations,core,db,db_connection,db_schema,device_registry,infer,local_asr,local_terms,memory,net,search_index,simultaneous,speakers,summary,tenant,threads,vad_postprocessor,ws}.py | base64; echo X
+      tar -cz alldayrec/{__init__,account_time,ask,ask_eval,conversations,core,db,db_connection,db_schema,device_registry,infer,local_asr,local_terms,memory,net,search_index,simultaneous,speakers,summary,tenant,threads,time_protocol,vad_postprocessor,ws}.py | base64; echo X
       echo 'eval "$(grep -E "^((ASK_)?LLM_(BASE_URL|API_KEY|MODEL|EXTRA)|LLM_FALLBACK_(BASE_URL|API_KEY|MODEL)|LOCAL_TERMS_(TENANTS|SEEDS))=" <install dir>/.env | sed "s/^/export /")"'
       echo 'cd $d && <install dir>/server/.venv/bin/python -m alldayrec.ask_eval <install dir>/data/live.db "$@"'; } > eval.sh
     ssh <user>@<host> 'bash -s -- --first 3' < eval.sh > sample.jsonl

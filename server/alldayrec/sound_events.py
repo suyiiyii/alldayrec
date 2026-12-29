@@ -219,29 +219,29 @@ def devices(a: int, b: int) -> list[str]:
     return out
 
 
-def day(date: str) -> list[dict]:
+def day(date: str, end: str | None = None) -> list[dict]:
     """Each device's runs (runs()) of the day: [{device, runs}], none while off."""
     from alldayrec import account_time
-    a, b = map(ms, account_time.clock().bounds(date))
+    a, b = map(ms, (date, end) if end else account_time.clock().bounds(date))
     return [{"device": x, "runs": r} for x in devices(a, b) if (r := runs(x, a, b))]
 
 
 def search(sound_: str, q: str = "", tag: str = "", who: str = "", after: str = "", before: str = "", limit: int = 30,
-           local: bool = False, sort: str = "", exact: bool = False) -> tuple[list[dict], str | None]:
+           local: bool = False, sort: str = "", exact: bool = False, before_id: str = "", cursor: dict | None = None) -> tuple[list[dict], str | None]:
     """db.search's conversations that have the tag `sound_` (music, vehicle or quiet), newest first, each with its
     sounds, and where it stopped looking: having looked at SCAN of them before `limit` were found, the start of the
     last one looked at (the next call's `before` for the rest), else None. Always scans in chronological order
     (sort='time') when the sound filter is active so X-Searched-To cursor pagination never drops older matches.
     Off: db.search's, the filter ignored (as before it was one), and None."""
     if not (name := model()):
-        return db.search(q, tag, who, after, before, limit, local, sort=sort, exact=exact), None
+        return db.search(q, tag, who, after, before, limit, local, sort=sort, exact=exact, before_id=before_id), None
     first = db.conn().execute("SELECT min(start_ms) FROM sounds WHERE model = ?", (sound.model_id(name),)).fetchone()[0]
     if first is None:
         return [], None
     after = max(after, dt.datetime.fromtimestamp(first / 1000 - 86400).isoformat(timespec="seconds"))  # none before the first scores
     out, seen, limit = [], 0, limit if limit > 0 else 10 ** 9
     while True:
-        cs = db.search(q, tag, who, after, before, n := min(50, SCAN - seen), local, sort="time", exact=exact)
+        cs = db.search(q, tag, who, after, before, n := min(50, SCAN - seen), local, sort="time", exact=exact, before_id=before_id)
         for c in cs:
             if (s := tags(c)) and any(x["event"] == sound_ for x in s["events"]):
                 out.append({**c, "sounds": s})
@@ -250,7 +250,9 @@ def search(sound_: str, q: str = "", tag: str = "", who: str = "", after: str = 
         seen += len(cs)
         if len(cs) < n:
             return out, None
-        before = cs[-1]["start"]
+        before, before_id = cs[-1]["start"], cs[-1]["id"]
+        if cursor is not None:
+            cursor["id"] = before_id
         if seen >= SCAN:
             return out, before
 

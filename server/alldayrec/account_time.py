@@ -2,6 +2,7 @@
 import datetime as dt
 import functools
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
@@ -25,6 +26,7 @@ def instance() -> ZoneInfo | None:
 
 # Immutable instance configuration and IANA catalog only. Account settings stay in the bound database.
 INSTANCE = instance()
+viewer = ContextVar[dt.tzinfo | None]("viewer", default=None)
 IANA_NAMES = frozenset(available_timezones() - {"localtime", "posixrules"})
 
 
@@ -40,12 +42,12 @@ def set_zone(name: str) -> dict:
 @dataclass(frozen=True)
 class Clock:
     storage: ZoneInfo | None
-    account: ZoneInfo | None = None
+    account: dt.tzinfo | None = None
 
     @property
     def name(self):
         zone = self.account or self.storage
-        return zone.key if zone else None
+        return str(zone) if zone else None
 
     def info(self) -> dict:
         return {"timezone": self.name, "source": "account" if self.account else "instance",
@@ -108,9 +110,12 @@ class Clock:
 
     def wall(self, value: str) -> str:
         """Convert a user-selected local wall time, refusing a DST gap or repeated hour."""
+        raw = dt.datetime.fromisoformat(value)
+        if raw.tzinfo:
+            return self.boundary(value)
         if not self.account:
             return value
-        raw = dt.datetime.fromisoformat(value).replace(tzinfo=self.account)
+        raw = raw.replace(tzinfo=self.account)
         if raw.utcoffset() != raw.replace(fold=1).utcoffset():
             raise ValueError(f"{value} 在 {self.name} 不存在或对应两个时刻，请扩大查询时间范围")
         return raw.astimezone(self.storage).replace(tzinfo=None).isoformat(timespec="milliseconds")
@@ -123,6 +128,13 @@ class Clock:
 
     def boundary(self, day: str) -> str:
         """Date-only filters use local midnight. Opaque pagination cursors pass through."""
+        if len(day) > 10:
+            try:
+                raw = dt.datetime.fromisoformat(day)
+            except ValueError:
+                return day
+            if raw.tzinfo:
+                return raw.astimezone(self.storage).replace(tzinfo=None).isoformat(timespec="milliseconds")
         if not self.account or len(day) != 10:
             return day
         try:
@@ -156,4 +168,7 @@ def for_zone(zone: str | None) -> Clock:
 
 
 def clock(c=None) -> Clock:
+    # Explicit viewer overrides are scoped to interactive requests. Writes always use the bound account.
+    if c is None and (zone := viewer.get()) is not None:
+        return Clock(INSTANCE, zone)
     return for_zone(db.kv("timezone", c))

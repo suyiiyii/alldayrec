@@ -7,6 +7,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from alldayrec import account_time
 from alldayrec import tenant
+from alldayrec import time_protocol
 from alldayrec.tenant import T
 
 router = APIRouter()
@@ -18,7 +19,7 @@ async def broadcast(msg: dict):
         msg = account_time.clock().annotate(msg)
     for ws in clients:
         try:
-            await ws.send_json(msg)
+            await ws.send_json(time_protocol.convert(msg) if getattr(ws, "query_params", {}).get("time") == "utc" else msg)
         except Exception:
             T().clients.discard(ws)
 
