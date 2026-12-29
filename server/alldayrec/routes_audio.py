@@ -45,9 +45,8 @@ _export_cache: contextvars.ContextVar[dict | None] = contextvars.ContextVar("_ex
 
 @router.get("/api/conversation/{conv_id}/audio")
 async def conversation_audio(conv_id: str, fmt: str = "m4a"):
-    """导出音频: a conversation's [start, end] of its device's audio as the conversation player plays it (its gain;
-    a conversation without a device: its first row's device, as the page's player), silence where none was kept, as a
-    file: m4a (AAC mono 24 kbps, sent once encoded) or wav (16 kHz mono 16 bit, sent as it is cut). Cut WINDOW_MS at a
+    """Export a conversation's audio; silence fills partial gaps, HTTP 410 if unavailable or its source is unknown.
+    Use the recorder's gain and the first known row source for a legacy conversation without a device. Formats: m4a (AAC mono 24 kbps, sent once encoded) or wav (16 kHz mono 16 bit, sent as it is cut). Cut WINDOW_MS at a
     time: memory does not grow with its length. AllDayRec-<date>-<HHMM>.<fmt>, as 导出原文's names (web lib/export.ts fileName)."""
     if fmt not in ("m4a", "wav"):
         raise HTTPException(400, "fmt: m4a or wav")

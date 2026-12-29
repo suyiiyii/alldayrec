@@ -285,8 +285,18 @@ async def lifespan(app):
                         tg.start_soon(supervised, "balance", balance_loop, name="balance")
                     if monitor.LOOP_STALL_MS > 0:
                         tg.start_soon(supervised, "stalls", loop_stalls, name="stalls")
-                    for t in tenant.snapshot(core.TENANTS):
+                    initial = tenant.snapshot(core.TENANTS)
+                    for t in initial:
+                        t.started, t.stopped = anyio.Event(), anyio.Event()
                         tg.start_soon(run_tenant, t, name=f"tenant:{t.id}")
+                    # Offline maintenance may already own the media lock. Never
+                    # advertise readiness for a tenant whose workers failed to start.
+                    for t in initial:
+                        await t.started.wait()
+                        if t._start_error is not None:
+                            raise t._start_error
+                        if t.stopped.is_set():
+                            raise RuntimeError(f"tenant {t.id} stopped during startup")
                     yield
                 finally:
                     _runtime.stop()

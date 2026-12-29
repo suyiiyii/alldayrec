@@ -430,3 +430,24 @@ def test_legacy_archive_without_device_is_reported_and_kept(tmp_path, monkeypatc
     assert result["skipped_no_device"] == result["skipped_unfinalized"] == 1
     assert "without a source device" in caplog.text
     assert (t.recordings / path).exists() and db.conversation_audio_rows("legacy")
+
+
+def test_static_startup_rejects_offline_lock_and_can_restart(tmp_path, monkeypatch):
+    t = _setup_app_tenant(tmp_path, monkeypatch)
+    for name in ("pipelines", "summary_worker", "voices_loop", "recap_loop", "status_loop", "late_processor", "metrics_loop"):
+        monkeypatch.setattr(server, name, anyio.sleep_forever)
+    monkeypatch.setattr(server.search_index, "backfill_loop", anyio.sleep_forever)
+    monkeypatch.setattr(retention, "loop", anyio.sleep_forever)
+
+    async def run():
+        with anyio.fail_after(5):
+            with store.media_lock(offline=True):
+                with pytest.raises(BaseExceptionGroup) as exc:
+                    async with server.lifespan(server.app):
+                        pytest.fail("server reported ready while offline maintenance owned the database")
+                assert exc.value.subgroup(BlockingIOError) is not None
+                assert t.stopped.is_set() and t.tg is None
+            async with server.lifespan(server.app):
+                assert t.started.is_set() and t.tg is not None and not t.stopped.is_set()
+            assert t.stopped.is_set()
+    anyio.run(run)

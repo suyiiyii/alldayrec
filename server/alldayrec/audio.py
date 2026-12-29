@@ -1254,10 +1254,12 @@ def has_recording(conversation: dict, device: str | None) -> bool:
     # A partially covered export still needs silence for holes. Do not manufacture
     # an entirely silent file after expiry, or read another recorder instead.
     con = db.conn()
-    where = "device=? AND " if device is not None else ""
-    args = (device, b_ms, a_ms) if device is not None else (b_ms, a_ms)
-    if con.execute(f"SELECT 1 FROM pieces WHERE {where}start_ms < ? AND start_ms+seconds*1000 > ? LIMIT 1",
-                   args).fetchone():
+    if device is None:
+        # With no known source, an unrelated device in the same time window
+        # is not evidence that this conversation can be played.
+        return False
+    if con.execute("SELECT 1 FROM pieces WHERE device=? AND start_ms < ? AND start_ms+seconds*1000 > ? LIMIT 1",
+                   (device, b_ms, a_ms)).fetchone():
         return True
     return con.execute(
         "SELECT 1 FROM conversation_audio WHERE conv_id=? AND start_ms < ? AND end_ms > ? LIMIT 1",

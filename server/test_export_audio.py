@@ -182,3 +182,15 @@ def test_expired_audio_cannot_export_as_silence(two, fmt):
     detail = client.get("/api/conversation/c1", headers=A)
     assert detail.status_code == 200 and len(detail.json()["rows"]) == 1
     assert detail.json()["audio_available"] is False
+
+
+def test_unknown_source_never_exports_unrelated_recorder(two):
+    def orphan():
+        with db.tx() as c:
+            c.execute("DELETE FROM conversations WHERE id='c1'")
+            c.execute("UPDATE sentences SET source=NULL")
+            c.execute("DELETE FROM pieces WHERE device=?", (DEV,))
+    tenant.call(two[0], orphan)
+    client = TestClient(server.app)
+    assert client.get("/api/conversation/c0", headers=A).json()["audio_available"] is False
+    assert client.get("/api/conversation/c0/audio?fmt=wav", headers=A).status_code == 410
