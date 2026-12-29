@@ -189,7 +189,8 @@ class Settings {
     if (!await (await SharedPreferences.getInstance()).setBool(key, on)) throw StateError('Could not save $key');
   }
 
-  /// Persists the lock-screen summary switch bound to [ownerKey]; unknown owners fail closed to `false`.
+  /// Persists the lock-screen summary switch bound to [ownerKey]; unknown owners fail closed to `false`
+  /// and reject attempts to enable `glance=true` so UI, storage, native, and push bridge stay consistent.
   static Future<void> keepGlance(bool on, {String? ownerKey}) async {
     final p = await SharedPreferences.getInstance();
     final owner = ownerKey?.trim() ?? '';
@@ -198,6 +199,7 @@ class Settings {
       if (p.containsKey('glance_owner') && !await p.remove('glance_owner')) {
         throw StateError('Could not clear glance_owner');
       }
+      if (on) throw StateError('Cannot enable glance without an account owner');
       return;
     }
     if (!await p.setBool('glance', on)) throw StateError('Could not save glance');

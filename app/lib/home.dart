@@ -1046,13 +1046,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   Future<void> _syncLiveSummaryAndTokens(Settings s, int generation, {required bool forceClear}) async {
     bool current() => mounted && generation == _sessionGen;
     if (!current()) return;
-    await Recorder.glance(s.glance);
+    final hasOwner = s.glanceOwner?.trim().isNotEmpty ?? false;
+    final glanceEnabled = s.glance && hasOwner;
+    if (s.glance != glanceEnabled) s.glance = glanceEnabled;
+    await Recorder.glance(glanceEnabled);
     if (!current()) return;
-    if (forceClear || !s.glance) {
+    if (forceClear || !glanceEnabled) {
       await Recorder.clearLiveSummary();
       if (!current()) return;
     }
-    final glanceEnabled = s.glance;
     final deviceId = s.device;
     final appVer = version;
     unawaited(() async {

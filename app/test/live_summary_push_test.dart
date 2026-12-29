@@ -11,6 +11,27 @@ import 'package:live_record/recorder.dart';
 import 'package:live_record/settings.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+class _ManagedTestAdapter extends SelfHostedAuthAdapter {
+  _ManagedTestAdapter(String? id)
+      : currentSession = AccountSession(
+          server: 'https://data.example.invalid',
+          accessToken: 'sample',
+          uploadToken: 'bg-up',
+          accountId: id,
+        );
+  @override
+  AuthMode get mode => AuthMode.managed;
+  @override
+  final AccountSession currentSession;
+  @override
+  Future<AccountSession?> restoreSession({
+    required String savedServer,
+    required String savedToken,
+    required String deviceName,
+  }) async =>
+      currentSession;
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -599,4 +620,72 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
   });
+
+  for (final id in ['sample-id', null]) {
+    testWidgets('Managed DataPage lock-screen switch enforces owner consistency, accountId=$id', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final adapter = _ManagedTestAdapter(id);
+      final bridge = LiveSummaryPushBridge.instance;
+      final seen = <bool>[];
+      final native = <bool>[];
+      bridge.addGlanceListener(seen.add);
+      const ch = MethodChannel('live_record/recorder');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(ch, (call) async {
+        if (call.method == 'deviceName') return 'UnitPhone';
+        if (call.method == 'version') return '1.0.0+1';
+        if (['status', 'recorder', 'permissions'].contains(call.method)) return <String, Object>{};
+        if (call.method == 'glance') native.add((call.arguments as Map)['on'] as bool);
+        if (call.method == 'pushTokens') return <Object>[];
+        return null;
+      });
+      tester.view.physicalSize = const Size(390, 1600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        locale: const Locale('en'),
+        home: Home(authAdapter: adapter),
+      ));
+      await tester.pumpAndSettle();
+      for (final label in ['Me', 'Data and preferences']) {
+        await tester.tap(find.text(label).last);
+        await tester.pumpAndSettle();
+      }
+
+      final sw = find.byKey(const Key('lock_screen_talk_switch'));
+      expect(tester.widget<SwitchListTile>(sw).value, isFalse);
+      expect(bridge.glanceEnabled, isFalse);
+      expect(native.last, isFalse);
+
+      seen.clear();
+      native.clear();
+      await tester.tap(sw);
+      await tester.pumpAndSettle();
+
+      final prefs = await SharedPreferences.getInstance();
+      final owner = Settings.glanceOwnerKey(
+        server: adapter.currentSession.server,
+        accountId: id,
+        authMode: 'managed',
+      );
+      final saved = prefs.getBool('glance');
+      final ui = tester.widget<SwitchListTile>(sw).value;
+      final storedOwner = prefs.getString('glance_owner');
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+
+      expect(storedOwner, owner);
+      expect(saved, id != null);
+      expect([
+        ui,
+        native.contains(true),
+        seen.contains(true),
+        bridge.glanceEnabled,
+      ], everyElement(id != null));
+    });
+  }
 }
