@@ -25,7 +25,7 @@ Each tenant has two directories, both set in `tenants.json`: `data` (the databas
 
 | Path | Content |
 |---|---|
-| `live.db` | The SQLite database, see the table below; its schema is defined in [`server/alldayrec/db.py`](https://github.com/suyiiyii/alldayrec/blob/main/server/alldayrec/db.py) |
+| `live.db` | The SQLite database, see the table below; its schema is defined in [`server/alldayrec/db_schema.py`](https://github.com/suyiiyii/alldayrec/blob/main/server/alldayrec/db_schema.py) |
 | `<date>.passes.jsonl` | The engine's raw output from each transcription pass |
 | `owner-redimnet2.npz` | The voiceprint of 「我」 (me) |
 | `voices/clips/` | Voice clips of the speakers |

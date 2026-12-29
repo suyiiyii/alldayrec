@@ -11,299 +11,19 @@ import os
 import re
 import secrets
 import sqlite3
-import threading
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 
-from alldayrec import local_terms
-from alldayrec import search_index
-from alldayrec import tenant
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS mcp_links (
-    id TEXT PRIMARY KEY, label TEXT NOT NULL, secret_hash TEXT NOT NULL UNIQUE,
-    prefix TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT,
-    can_write INTEGER NOT NULL DEFAULT 0);  -- 1: the link may call mark_todo
-CREATE TABLE IF NOT EXISTS sentences (       -- final rows; a finalization pass replaces the ones starting in [from, to)
-    id TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, speaker TEXT, speaker_confidence REAL, text TEXT,
-    source TEXT, engine TEXT, shown_at TEXT, dictation TEXT,  -- dictation: the app dictated into (history rows)
-    music INTEGER, late INTEGER NOT NULL DEFAULT 0, late_job INTEGER);  -- late: insert-only rows protected from a live replay
-CREATE INDEX IF NOT EXISTS sentences_start ON sentences(start);
-CREATE INDEX IF NOT EXISTS sentences_source_start ON sentences(source, start);
-CREATE INDEX IF NOT EXISTS sentences_id_source ON sentences(id, source);  -- a row by its id (relabel); id first: on (source, id) a
-                                                                          -- pass's DELETE (start range and source) took it and walked the device's history
-CREATE TABLE IF NOT EXISTS drafts (          -- the draft layer's rows (only while a page watches); kept after final rows cover their time
-    id TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, speaker TEXT, speaker_confidence REAL, text TEXT,
-    source TEXT, engine TEXT, shown_at TEXT);
-CREATE INDEX IF NOT EXISTS drafts_start ON drafts(start);
-CREATE TABLE IF NOT EXISTS conversations (
-    id TEXT PRIMARY KEY, start TEXT NOT NULL, end TEXT NOT NULL, participants TEXT NOT NULL, speech_s REAL,
-    sentences INTEGER NOT NULL, source TEXT, device TEXT);  -- device: its sentences' source
-CREATE INDEX IF NOT EXISTS conversations_start ON conversations(start);
-CREATE TABLE IF NOT EXISTS summaries (        -- body: the summary as the API returns it
-    conversation TEXT PRIMARY KEY, status TEXT NOT NULL, prompt_version INTEGER, body TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS summaries_done_hints ON summaries(conversation)  -- init reads these few (prompt v15-v17), not every body
-    WHERE status = 'done' AND json_array_length(body, '$.done_hints') > 0;
-CREATE TABLE IF NOT EXISTS voices (           -- one label of one conversation; label and e NULL: no recording, not retried
-    conv TEXT NOT NULL, label TEXT, device TEXT, n INTEGER, speech_s REAL, k INTEGER, e BLOB,
-    clip TEXT, clip_start TEXT, clip_end TEXT, clip_text TEXT, level REAL,  -- level: dBFS of its sentences (selfvoice.level)
-    used TEXT,  -- the sentences e is made of, written while BG_GATE is on (sounds.verified); last: undo inserts rows by position
-    UNIQUE (conv, label));
-CREATE TABLE IF NOT EXISTS apart (voice TEXT NOT NULL, grp TEXT NOT NULL, PRIMARY KEY (voice, grp));
-CREATE TABLE IF NOT EXISTS people (name TEXT PRIMARY KEY, n INTEGER NOT NULL, e BLOB NOT NULL);  -- bank.py: the mean of enrolled
-CREATE TABLE IF NOT EXISTS people_samples (   -- bank.fill: a name's voiceprints (e: k x dim) made from enrolled when it
-    name TEXT PRIMARY KEY, n INTEGER NOT NULL, e BLOB NOT NULL);  -- had n sentences; people.e stays the mean (code before reads it)
-CREATE TABLE IF NOT EXISTS enrolled (          -- bank.py: what taught each people row: a sentence (row: its rowid in sentences,
-    name TEXT NOT NULL, conv TEXT, row INTEGER, n INTEGER NOT NULL, e BLOB NOT NULL);  -- n 1, e its voiceprint), or with row
-CREATE INDEX IF NOT EXISTS enrolled_name ON enrolled(name);  -- NULL the people row as it was before this table (n its sentences)
-CREATE TABLE IF NOT EXISTS contacts (          -- pure-text contact directory (zero biometrics; survives voiceprint wipe)
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE,
-    aliases TEXT NOT NULL DEFAULT '[]',
-    profile_body TEXT,
-    notes TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS voiceprint_vault (  -- isolated biometric embeddings (ReDimNet2 B6, 1 vote per source_conv_id)
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    contact_id TEXT REFERENCES contacts(id) ON DELETE SET NULL,
-    name TEXT,
-    role TEXT NOT NULL CHECK (role IN ('owner', 'other', 'ignored')),
-    model_version TEXT NOT NULL DEFAULT 'redimnet2-b6',
-    embedding_f16 BLOB NOT NULL,
-    source_conv_id TEXT,
-    quality_score REAL NOT NULL DEFAULT 1.0,
-    created_at TEXT NOT NULL,
-    expires_at TEXT,
-    last_matched_at TEXT);
-CREATE INDEX IF NOT EXISTS voiceprint_vault_contact ON voiceprint_vault(contact_id, role, model_version);
-CREATE INDEX IF NOT EXISTS voiceprint_vault_conv ON voiceprint_vault(source_conv_id);
-CREATE INDEX IF NOT EXISTS voiceprint_vault_role_model ON voiceprint_vault(role, model_version);
-CREATE INDEX IF NOT EXISTS voiceprint_vault_expires ON voiceprint_vault(expires_at) WHERE expires_at IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS voiceprint_vault_one_vote
-    ON voiceprint_vault(COALESCE(name, ''), role, model_version, source_conv_id)
-    WHERE source_conv_id IS NOT NULL AND role != 'ignored';
-CREATE TABLE IF NOT EXISTS aliases (alias TEXT PRIMARY KEY, name TEXT NOT NULL);  -- another way a person is called (A哥 = A)
-CREATE TABLE IF NOT EXISTS terms (term TEXT PRIMARY KEY, at TEXT NOT NULL);  -- 热词和术语 the owner keeps (hotwords), at: set
-CREATE TABLE IF NOT EXISTS name_hints (conv TEXT PRIMARY KEY, body TEXT NOT NULL);  -- hints.py: what each label was called; suggestions only
-CREATE TABLE IF NOT EXISTS profiles (name TEXT PRIMARY KEY, body TEXT NOT NULL);  -- profiles.py: a named person's profile, every line with its sources
-CREATE TABLE IF NOT EXISTS pieces (           -- uploaded audio pieces, the ingest queue; size bytes at pos of path (the
-    device TEXT NOT NULL, start_ms INTEGER NOT NULL, seconds REAL NOT NULL, path TEXT NOT NULL,  -- hour file, relative
-    pos INTEGER, size INTEGER, n INTEGER,                                                       -- to the recordings dir;
-    received_ms INTEGER, rms REAL, hum REAL, zero_ms INTEGER, full INTEGER,                     -- n: samples the client wrote;
-    env BLOB, samples INTEGER,                                                                  -- received_ms: when it came
-    PRIMARY KEY (start_ms, device));                                                            -- (NULL before 10-07);
-                                                                                                -- rms..full: audio.health();
-                                                                                                -- env: audio.envelope() (colocate.py);
-                                                                                                -- samples: what it decoded to
-                                                                                                -- (NULL before 11-16)
-CREATE INDEX IF NOT EXISTS pieces_device ON pieces(device, start_ms);  -- each device's stream and backlog
-CREATE INDEX IF NOT EXISTS pieces_end ON pieces(device, start_ms + seconds * 1000);  -- where its audio ends: backlog, a stream's start, pending
-CREATE TABLE IF NOT EXISTS conversation_audio (  -- seal.py: per-conversation sealed Opus objects (O(1) delete friendly)
-    conv_id TEXT NOT NULL, part INTEGER NOT NULL DEFAULT 0, device TEXT,
-    start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
-    path TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT,
-    codec TEXT NOT NULL DEFAULT 'opus', created_at TEXT NOT NULL,
-    PRIMARY KEY (conv_id, part));
-CREATE INDEX IF NOT EXISTS conversation_audio_range ON conversation_audio(device, start_ms, end_ms);
-CREATE INDEX IF NOT EXISTS conversation_audio_path ON conversation_audio(path);
-CREATE TABLE IF NOT EXISTS store_objects (    -- STORAGE=s3 (seal.py): each hour file (and import) on its way to an object;
-    path TEXT PRIMARY KEY,                          -- path: the local file, s3:path the object; its rows' start_ms
-    lo_ms INTEGER NOT NULL, hi_ms INTEGER NOT NULL,  -- in [lo, hi]. state: open (local), sealing, sealed (the object),
-    state TEXT NOT NULL, seal_at INTEGER,           -- local (over one PUT: stays on disk); seal_at: when it may be sealed;
-    size INTEGER, sha256 TEXT, etag TEXT,           -- sealed: the object's (etag: a merge replaces only that version);
-                                                    -- late pieces go to staging/<path w/o ext>.<gen>.<ext>,
-    gen INTEGER NOT NULL DEFAULT 0,                 -- late_*: those staged since the last merge (received_ms, bytes);
-    late_first INTEGER, late_last INTEGER, late_bytes INTEGER NOT NULL DEFAULT 0,  -- intent: what the upload under way
-    intent TEXT);                                   -- makes the object (size, sha256, the rows to move), till it is done
-CREATE TABLE IF NOT EXISTS trims (            -- trim.py: an hour file cut down to its pieces near speech. path: the
-    path TEXT PRIMARY KEY, copy TEXT NOT NULL,      -- original (s3: an object), its kept rows now in copy; state: writing
-    state TEXT NOT NULL, at INTEGER NOT NULL,       -- (copy being made), abandoned (a copy being deleted), trimmed (at:
-    device TEXT, size INTEGER, sha256 TEXT,         -- when), purging / purged (original deleted), whole (all kept,
-    kept_size INTEGER, kept_sha256 TEXT,            -- nothing written); size, sha256: the original's; kept_*: the copy's;
-    pieces INTEGER, kept INTEGER, seconds REAL, kept_seconds REAL,  -- rows: every row of it as it was (zlib'd JSON),
-    rows BLOB, purged INTEGER, backup INTEGER);     -- for a restore from the backup; backup: the one purge was told has it
-CREATE TABLE IF NOT EXISTS cold_starts (       -- trim.py: pieces whose piece right before was dropped by a trim (a
-    device TEXT NOT NULL, start_ms INTEGER NOT NULL, PRIMARY KEY (device, start_ms));  -- recorder's: audio.warmed)
-CREATE TABLE IF NOT EXISTS late_spans (
-    id INTEGER PRIMARY KEY, device TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
-    first_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'waiting',
-    tries INTEGER NOT NULL DEFAULT 0, note TEXT, next_ms INTEGER NOT NULL DEFAULT 0,
-    ready INTEGER NOT NULL DEFAULT 0, done_ms INTEGER, ranges TEXT NOT NULL, seam_ms INTEGER,
-    stops INTEGER NOT NULL DEFAULT 0);  -- stops: claims given back by late_store.stopped()
-CREATE INDEX IF NOT EXISTS late_spans_queue ON late_spans(status, start_ms);
-CREATE INDEX IF NOT EXISTS late_spans_device ON late_spans(device, status);
-CREATE TABLE IF NOT EXISTS processed_audio (  -- layer final / late: transcribed; standby: left to another device (colocate.py)
-    device TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, layer TEXT NOT NULL,
-    PRIMARY KEY(device, start_ms, end_ms, layer));
-CREATE INDEX IF NOT EXISTS processed_audio_range ON processed_audio(device, end_ms);
-CREATE TABLE IF NOT EXISTS sounds (            -- sounds.py: a scene model's raw output over one stretch of a device's decoded
-    device TEXT NOT NULL, model TEXT NOT NULL,      -- audio (<= 300 s, piece-less time in it only as gaps). model: <name>@<sha256 12>
-    start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,  -- (sound.MODELS); frame i: start_ms + i * hop_ms, window_ms long
-    hop_ms INTEGER NOT NULL, window_ms INTEGER NOT NULL, n INTEGER NOT NULL,  -- (to end_ms at most; mn10_as's last up to 12 s)
-    db BLOB NOT NULL,                               -- int8 x n: each frame's level, dBFS, as recorded
-    top BLOB,                                       -- zlib(n x K x (uint16 class, float16 score)); NULL past the model's keep_days
-    minutes BLOB NOT NULL,                          -- zlib: per wall-clock minute (by each frame's middle): minute (unix),
-    gaps TEXT NOT NULL,                             -- frames, float16 mean x classes, uint8 frames >= 0.2 x classes. gaps: JSON
-    gain_db REAL NOT NULL DEFAULT 0,                -- [[a, b] ms] in the row with no piece (zeros to the model, not covered).
-    at INTEGER NOT NULL,                            -- gain_db: the gain its input got before the model (none yet: 0)
-    PRIMARY KEY (device, model, start_ms));         -- audio that would not decode has no row (a hole, tried again)
-CREATE INDEX IF NOT EXISTS sounds_end ON sounds(device, model, end_ms);
-CREATE TABLE IF NOT EXISTS quality (           -- quality.py (QUALITY=1): one window of a device's speech, its first and
-    device TEXT NOT NULL, start_ms INTEGER NOT NULL,  -- last sample's time (unix ms), speech_ms of it (the rest of the 9.01 s
-    end_ms INTEGER NOT NULL, speech_ms INTEGER NOT NULL,  -- repeated); model: dnsmos-p808@<sha256 12>; p808: its raw MOS;
-    model TEXT NOT NULL, p808 REAL NOT NULL,        -- clip: the share of samples at |x| >= 32700, rms_db the level, both as
-    clip REAL NOT NULL, rms_db REAL NOT NULL, at INTEGER NOT NULL,  -- recorded (offset undone); at: when scored
-    PRIMARY KEY (device, start_ms));
-CREATE TABLE IF NOT EXISTS sound_wrong (        -- sound_events.py: the owner's 不对 on a sound event (event) of [start_ms,
-    id INTEGER PRIMARY KEY, at TEXT NOT NULL,       -- end_ms) of device (a conversation's tag: conv), as the model (its id,
-    device TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,  -- sounds.model) said it; at: when. For
-    event TEXT NOT NULL, model TEXT NOT NULL, conv TEXT);  -- the gold labels later; a row dropped is the undo
-CREATE TABLE IF NOT EXISTS seg_emb (          -- tenant "seg_emb" only: the voiceprint the final layer's diarist took of each
-    device TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,  -- engine segment (transcript.voices: its
-    part INTEGER NOT NULL, engine_speaker TEXT,     -- first 15 s) or part, unix ms; part: of one split_speakers cut (1 on,
-                                                    -- each its own even when label() joins them again), 0 whole
-    model TEXT NOT NULL, e BLOB NOT NULL,           -- model: <file>@<sha256 12> (infer.MODELS); e: float16 x dim
-    gain_db REAL NOT NULL DEFAULT 0,                -- the gain its audio was given before the model (dB; 0: as decoded)
-    sentence INTEGER NOT NULL,                      -- its row's rowid in sentences: segments overlap and two rows can
-    seg INTEGER NOT NULL,                           -- start in one ms (one id); seg: its engine segment's place in the
-    sentence_start TEXT NOT NULL,                   -- piece (0 on); sentence_start: that row's start as it went in.
-    PRIMARY KEY (sentence, seg, part));             -- Goes with its sentence (replace_sentences), its audio (trim.py)
--- A voiceprint's sentence: rowid = sentence AND source = device AND start = sentence_start, else none (its own span
--- tells nothing: final_rows can end a row before a segment in it starts).
--- shortcut: sentences has no INTEGER PRIMARY KEY, so a rowid holds only while the file is copied whole (the backup
--- API; docs/how-to/backup.md); a SQL dump or INSERT ... SELECT renumbers it: the rule leaves orphans (trim.py drops
--- them with their audio) and mixes up only two rows of one device starting in one ms. To take a logical import, give
--- sentences an explicit INTEGER PRIMARY KEY in a controlled migration (enrolled.row too)
-CREATE INDEX IF NOT EXISTS seg_emb_audio ON seg_emb(device, start_ms);  -- trim.py's delete with the audio
-CREATE TABLE IF NOT EXISTS conversation_aliases (old TEXT PRIMARY KEY, new TEXT NOT NULL, labels TEXT NOT NULL DEFAULT '{}');
-CREATE TABLE IF NOT EXISTS walls (device TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (device, at));  -- split.py: where a later part starts; late audio never merges across
-CREATE TABLE IF NOT EXISTS curations (       -- curator.py: S1 Curator Agent decisions, tool traces and applied splits
-    id INTEGER PRIMARY KEY, conv TEXT NOT NULL, device TEXT, at TEXT NOT NULL,
-    mode TEXT NOT NULL, curated_depth INTEGER NOT NULL DEFAULT 0,
-    action TEXT NOT NULL,                    -- summary action: extract | keep_and_highlight | dismiss
-    spans TEXT NOT NULL,                     -- JSON list of validated per-span decisions
-    applied_cuts TEXT NOT NULL,              -- JSON list of ISO cut timestamps applied (empty when not split)
-    parts TEXT NOT NULL,                     -- JSON list of resulting conversation IDs (empty when not split)
-    tool_trace TEXT NOT NULL,                -- JSON list of read-only tool calls and compact outputs
-    reason TEXT NOT NULL DEFAULT '',
-    model TEXT, prompt_version INTEGER,
-    unsplit_at TEXT);                        -- non-NULL: rolled back via unsplit_curation()
-CREATE INDEX IF NOT EXISTS curations_conv ON curations(conv);
-CREATE TABLE IF NOT EXISTS episodes (        -- episodes.py: L2 logical sessions grouping same-session interrupted/resumed L1 segments
-    id TEXT PRIMARY KEY,
-    device TEXT,
-    start TEXT NOT NULL,
-    end TEXT NOT NULL,
-    participants TEXT NOT NULL,              -- JSON list of union participants
-    speech_s REAL NOT NULL DEFAULT 0,
-    sentences INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'active',   -- active | unmerged
-    summary TEXT NOT NULL,                   -- JSON unified summary (title, summary, topics, deduplicated todos/decisions, etc.)
-    cut_markers TEXT NOT NULL DEFAULT '[]',  -- JSON list of interruption / >5 min silence gap markers between consecutive members
-    reason TEXT NOT NULL DEFAULT '',
-    model TEXT,
-    prompt_version INTEGER,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    unmerged_at TEXT);                       -- non-NULL: rolled back via unmerge_episode()
-CREATE INDEX IF NOT EXISTS episodes_start ON episodes(start);
-CREATE INDEX IF NOT EXISTS episodes_status_start ON episodes(status, start);
-CREATE TABLE IF NOT EXISTS episode_members ( -- episodes.py: ordered L1 conversations belonging to an L2 episode
-    episode_id TEXT NOT NULL,
-    conv_id TEXT NOT NULL,
-    ord INTEGER NOT NULL,
-    PRIMARY KEY (episode_id, conv_id));
-CREATE INDEX IF NOT EXISTS episode_members_conv ON episode_members(conv_id);
-CREATE TABLE IF NOT EXISTS timelines (conversation TEXT PRIMARY KEY, body TEXT NOT NULL);  -- the live analysis as it stood at the close
-CREATE TABLE IF NOT EXISTS feedback (conv TEXT NOT NULL, at TEXT NOT NULL, text TEXT NOT NULL);  -- what the owner says a summary got wrong, read back in batches
-CREATE TABLE IF NOT EXISTS todo_marks (       -- 完成 / 不对 on one todo (todo_ids), at: when; a row dropped is the undo
-    id TEXT PRIMARY KEY, conv TEXT NOT NULL, mark TEXT NOT NULL CHECK (mark IN ('done', 'wrong')), at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS todo_auto (        -- what todo_auto.py found about a todo (todo_ids) of conv, never deleted:
-    todo TEXT NOT NULL, conv TEXT NOT NULL,   -- done / dropped close it on a quote, stale (no quote) as 可能不需要了, hint
-    kind TEXT NOT NULL CHECK (kind IN ('done', 'dropped', 'stale', 'hint', 'seen')),  -- only shows, seen: talked about, open
-    reason TEXT NOT NULL, src TEXT, sentence TEXT, at_said TEXT, speaker TEXT, quote TEXT,  -- the sentence (its id, start) in src
-    model TEXT, at TEXT NOT NULL, undone_at TEXT,  -- at: when judged; the undo keeps the row and its quote closes it no more
-    UNIQUE (todo, kind, src, sentence));
-CREATE INDEX IF NOT EXISTS todo_auto_todo ON todo_auto(todo);
-CREATE TABLE IF NOT EXISTS todo_same (       -- duplicates (todo_auto.py): each todo of a group to its first one; by: the
-    id TEXT PRIMARY KEY, head TEXT NOT NULL, model TEXT, at TEXT NOT NULL);  -- model that said so, at: when
-CREATE TABLE IF NOT EXISTS todo_gate (       -- todo_gate.py: admission gate metadata per todo (todo_ids), never deletes raw todo
-    todo TEXT PRIMARY KEY, conv TEXT NOT NULL,
-    decision TEXT NOT NULL CHECK (decision IN ('keep', 'fold')),
-    l0_rule TEXT,                            -- NULL or l0_due_now | l0_same_conv_dup | l0_cross_conv_repeat
-    horizon TEXT, status TEXT, audience TEXT, relation TEXT, specificity TEXT,
-    reason TEXT NOT NULL DEFAULT '',
-    model TEXT, prompt_version INTEGER,
-    fail_open INTEGER NOT NULL DEFAULT 0,
-    judged_at TEXT NOT NULL,
-    restored_at TEXT);                       -- non-NULL: owner restored a folded todo back to main list
-CREATE INDEX IF NOT EXISTS todo_gate_conv ON todo_gate(conv);
-CREATE TABLE IF NOT EXISTS stars (id TEXT PRIMARY KEY, conv TEXT, at TEXT NOT NULL,  -- 收藏: a final sentence (id, device, start), when;
-    device TEXT, start TEXT);                       -- conv: stars from before 11-16 only (the rest: db.conv_at, as read)
-CREATE TABLE IF NOT EXISTS reports (              -- 上报问题 on one row, any state: the owner's note, the row as it read (row: JSON
-    id INTEGER PRIMARY KEY, at TEXT NOT NULL,       -- text speaker start end state device engine), the page (live or
-    note TEXT NOT NULL, page TEXT NOT NULL,         -- conversation); its conversation: db.conv_at, as read
-    sentence TEXT NOT NULL, device TEXT, start TEXT NOT NULL, row TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);  -- per device: finalized_to:<d>, draft_to:<d>, open_conversation:<d>, end_at:<d>, live:<d>
-CREATE TABLE IF NOT EXISTS device_log (       -- what happened to a device, as its phone uploads it. src 'rec': the recorder's
-    device TEXT NOT NULL, src TEXT NOT NULL,  -- own event log (firmware lr_log.h), seq that log's, data its record (boot t
-    seq INTEGER NOT NULL, at TEXT,            -- code x a b); any other src: an app's events, seq its own. at: when, put on
-    data TEXT NOT NULL, PRIMARY KEY (device, src, seq));  -- the clock by the phone; NULL when it could not be
-CREATE INDEX IF NOT EXISTS device_log_at ON device_log(device, at);
-CREATE INDEX IF NOT EXISTS device_log_app ON device_log(at) WHERE src != 'rec';  -- the apps' events of every device (phone_spans)
-CREATE TABLE IF NOT EXISTS device_status (    -- every status a client read from a BLE recorder (battery, card, firmware)
-    device TEXT NOT NULL, at TEXT NOT NULL, body TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS device_status_at ON device_status(device, at);
-CREATE TABLE IF NOT EXISTS device_gain (      -- gain.py: a device's gain from since_ms (unix ms) on, each column its newest
-    device TEXT NOT NULL, since_ms INTEGER NOT NULL,  -- non-NULL value: capture_db, what the device set (reported) or
-    capture_db REAL, offset_db REAL,          -- someone wrote down; offset_db, the calibration offset every reader gets
-    source TEXT NOT NULL, note TEXT,          -- (none: 0). source: manual (set by hand), reported (by its client)
-    PRIMARY KEY (device, since_ms, source));
-CREATE TABLE IF NOT EXISTS calls (            -- every ASR and LLM call: how it went and what it took, never what it said.
-    at TEXT NOT NULL, kind TEXT NOT NULL,     -- kind: final, draft (ASR); summary, split, curate, curate_sentinel, hints, profile, recap, resolve, todo_gate, live, ask (LLM)
-    engine TEXT NOT NULL, device TEXT,        -- engine: the provider or model; device: whose audio (ASR)
-    ms INTEGER NOT NULL, error TEXT,          -- error: NULL when it answered, else its class, code and first words
-    audio_s REAL, sent_s REAL,                -- ASR: the window, and what was sent of it (silences squeezed)
-    prompt_tokens INTEGER, completion_tokens INTEGER);
-CREATE INDEX IF NOT EXISTS calls_at ON calls(at);
-CREATE TABLE IF NOT EXISTS balances (at TEXT NOT NULL, provider TEXT NOT NULL, cny REAL NOT NULL);  -- a prepaid account, hourly
--- what the server spent (perf.py), kept perf.KEEP_DAYS. The process's own (stalls, samples): in the first tenant's store
-CREATE TABLE IF NOT EXISTS perf_stalls (      -- the event loop held up (monitor.loop_stalls): a row per log line, at its end;
-    at TEXT NOT NULL, ms INTEGER NOT NULL,    -- frames: where the loop was; suppressed: the stalls since the last row
-    frames TEXT NOT NULL, suppressed INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS perf_stalls_at ON perf_stalls(at);
-CREATE TABLE IF NOT EXISTS perf_samples (     -- the process each minute: s since the last row, cpu_s self + children in it;
-    at TEXT NOT NULL, s REAL NOT NULL, cpu_s REAL NOT NULL,  -- rss_mb Linux only; hwm_mb: rss high-water mark; lag: the
-    rss_mb REAL, hwm_mb REAL, lag_p50_ms REAL, lag_p99_ms REAL, lag_max_ms REAL,  -- event loop's beat late by;
-    threads TEXT, queued INTEGER, clients INTEGER);  -- threads: per pool (threads.py) busy on average, most waiting
-CREATE INDEX IF NOT EXISTS perf_samples_at ON perf_samples(at);
-CREATE TABLE IF NOT EXISTS perf_requests (    -- HTTP requests: one of perf.SLOW_MS or more (n NULL; at its end), and per
-    at TEXT NOT NULL, method TEXT NOT NULL,   -- minute, method, route and status all of them (n; ms the slowest, p50,
-    route TEXT NOT NULL, status INTEGER NOT NULL, n INTEGER,  -- p95); bytes: of the response bodies
-    ms REAL NOT NULL, p50 REAL, p95 REAL, bytes INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS perf_requests_at ON perf_requests(at);
-CREATE TABLE IF NOT EXISTS perf_pieces (      -- a device's final pieces and draft passes (device_pipeline): ms each step took;
-    at TEXT NOT NULL, device TEXT NOT NULL, layer TEXT NOT NULL,  -- decode, vad, fed_s: its layer's stream since the
-    piece_s REAL, sentences INTEGER,          -- layer's last row (the draft layer's while no page watches: rows of its own,
-    decode_ms REAL, vad_ms REAL, fed_s REAL,  -- piece_s NULL, beside the final rows)
-    asr_ms REAL, embed_ms REAL, commit_ms REAL);
-CREATE INDEX IF NOT EXISTS perf_pieces_at ON perf_pieces(at);
-CREATE TABLE IF NOT EXISTS perf_client (      -- sanitized web & WebView profiling (perf.ingest_client), kept perf.KEEP_DAYS
-    at TEXT NOT NULL, kind TEXT NOT NULL,     -- kind: load, nav, cache, api, longtask, avail, ws, webview, error
-    source TEXT NOT NULL, platform TEXT NOT NULL,  -- source: web | app; platform: ios | android | web
-    app_ver TEXT NOT NULL, route TEXT NOT NULL,    -- sanitized version and normalized route template
-    name TEXT NOT NULL, ok INTEGER,           -- sub-event name; ok: 1 ok/complete, 0 fail/blank/timeout/error, NULL neutral
-    ms REAL, data TEXT);                      -- primary ms duration; compact sanitized JSON details
-CREATE INDEX IF NOT EXISTS perf_client_at ON perf_client(at);
-CREATE INDEX IF NOT EXISTS perf_client_kind_at ON perf_client(kind, at);
-"""
+from alldayrec import db_schema, local_terms, search_index, tenant
+from alldayrec.db_connection import (
+    _MAX_THREAD_CONNS, _local, _metadata_contains, checkpoint_and_close,
+    close_thread, conn, invalidate_path, read_only, tx,
+)
+from alldayrec.db_schema import SCHEMA, TODO_MARKS
 
 log = logging.getLogger(__name__)
-_local = threading.local()  # .c: this thread's connection per file, .conv_cache: per-connection conversation interval index
 
 
 def open_db(path: Path, recordings: Path | None = None) -> tenant.Tenant:
@@ -315,245 +35,21 @@ def open_db(path: Path, recordings: Path | None = None) -> tenant.Tenant:
 
 
 def init():
-    """The current tenant's store made or brought up to date (the server, for each tenant at the start), its data dir
-    too (a first start: an empty volume)."""
+    """Prepare the current tenant store before starting any of its workers."""
     tenant.T().db.parent.mkdir(parents=True, exist_ok=True)
-    marks_new = conn().execute("SELECT 1 FROM sqlite_master WHERE name = 'todo_marks'").fetchone() is None
-    enrolled_new = conn().execute("SELECT 1 FROM sqlite_master WHERE name = 'enrolled'").fetchone() is None
-    vault_new = conn().execute("SELECT 1 FROM sqlite_master WHERE name = 'voiceprint_vault'").fetchone() is None
-    old_stars = conn().execute("SELECT \"notnull\" FROM pragma_table_info('stars') WHERE name = 'conv'").fetchone()
-    if old_stars and old_stars[0]:  # 11-16: a star had to name a closed conversation; now its sentence's device and start
-        conn().execute("ALTER TABLE stars RENAME TO stars_old")
-    conn().executescript(SCHEMA)
-    # 11-16: a summary's done_hints (prompt v15-v17) become hint rows, the summaries keep theirs. Each start, only the
-    # ones not there yet (undone ones are there): a start cut off halfway, or a store put back, is caught up the next time.
-    # There by the todo and the sentence's start, wherever it is now: a split moves the row's src, the summary's stays
     with tx() as c:
-        for cid, device, body in c.execute("SELECT c.id, c.device, s.body FROM summaries s JOIN conversations c ON c.id = s.conversation"
-                                           " WHERE s.status = 'done' AND json_array_length(s.body, '$.done_hints') > 0").fetchall():
-            s = json.loads(body)
-            for h in s["done_hints"]:
-                tid = resolve_todo(h["id"])
-                if c.execute("SELECT 1 FROM todo_auto WHERE todo = ? AND kind = 'hint' AND at_said IS ?", (tid, h.get("at"))).fetchone():
-                    continue
-                r = c.execute("SELECT id, speaker FROM sentences WHERE start = ? AND (? IS NULL OR source = ?)", (h.get("at"), device, device)).fetchone()
-                c.execute("INSERT OR IGNORE INTO todo_auto VALUES (?, ?, 'hint', '', ?, ?, ?, ?, ?, ?, ?, NULL)",
-                          (tid, tid.split(":", 1)[0], cid, r and r[0], h.get("at"), r and r[1], h.get("quote"),
-                           s.get("model"), s.get("created_at") or dt.datetime.now().isoformat(timespec="seconds")))
-    if conn().execute("SELECT 1 FROM sqlite_master WHERE name = 'stars_old'").fetchone():
-        with tx() as c:
-            c.execute("INSERT OR IGNORE INTO stars SELECT s.id, s.conv, s.at, x.source, x.start FROM stars_old s"
-                      " LEFT JOIN conversations k ON k.id = s.conv LEFT JOIN sentences x ON x.id = s.id"
-                      " AND x.start >= k.start AND x.start <= k.end AND (k.device IS NULL OR x.source = k.device)")
-            c.execute("DROP TABLE stars_old")
-    if enrolled_new:  # 10-25: the people bank was a running mean; what it learnt before stays, as one row each
-        conn().execute("INSERT INTO enrolled SELECT name, NULL, NULL, n, e FROM people")
-    if marks_new:  # 10-24: marks were feedback lines (TODO_MARKS) keyed by the todo's text; the lines stay, the log for the prompt
-        with tx() as c:
-            for conv, at, text in c.execute("SELECT conv, at, text FROM feedback").fetchall():
-                for mark, prefix in zip(("done", "wrong"), TODO_MARKS):
-                    if text.startswith(prefix) and (found := todo_by_text(conv, text[len(prefix):])):
-                        c.execute("INSERT OR IGNORE INTO todo_marks VALUES (?, ?, ?, ?)", (found[0], conv, mark, at))
-    if "can_write" not in {r[1] for r in conn().execute("PRAGMA table_info(mcp_links)")}:  # 11-09: links made before could write
-        conn().execute("ALTER TABLE mcp_links ADD COLUMN can_write INTEGER NOT NULL DEFAULT 1")
-    if "music" not in {r[1] for r in conn().execute("PRAGMA table_info(sentences)")}:  # 10-25: songs kept out of voiceprints
-        conn().execute("ALTER TABLE sentences ADD COLUMN music INTEGER")
-    if "late" not in {r[1] for r in conn().execute("PRAGMA table_info(sentences)")}:
-        conn().execute("ALTER TABLE sentences ADD COLUMN late INTEGER NOT NULL DEFAULT 0")
-    if "late_job" not in {r[1] for r in conn().execute("PRAGMA table_info(sentences)")}:
-        conn().execute("ALTER TABLE sentences ADD COLUMN late_job INTEGER")
-    if "seam_ms" not in {r[1] for r in conn().execute("PRAGMA table_info(late_spans)")}:
-        conn().execute("ALTER TABLE late_spans ADD COLUMN seam_ms INTEGER")
-    if "stops" not in {r[1] for r in conn().execute("PRAGMA table_info(late_spans)")}:
-        conn().execute("ALTER TABLE late_spans ADD COLUMN stops INTEGER NOT NULL DEFAULT 0")
-    if "unsplit_at" not in {r[1] for r in conn().execute("PRAGMA table_info(curations)")}:
-        conn().execute("ALTER TABLE curations ADD COLUMN unsplit_at TEXT")
+        db_schema.upgrade(c, resolve_todo=resolve_todo, todo_by_text=todo_by_text,
+                          backfill_contacts=_migrate_contacts_and_vault)
+
+    # Derived state can be rebuilt on every start. Don't hold the migration's write
+    # lock during clustering, or during the FTS downgrade path (requires autocommit).
     from alldayrec import bank  # 11-09: a name's samples, for a store from before them or written by code before them
     for (name,) in conn().execute("SELECT p.name FROM people p LEFT JOIN people_samples s ON s.name = p.name "
                                   "WHERE s.n IS NOT p.n").fetchall():
         bank.fill(name)
-    if "used" not in {r[1] for r in conn().execute("PRAGMA table_info(voices)")}:  # 11-17: voices made before BG_GATE: not known
-        conn().execute("ALTER TABLE voices ADD COLUMN used TEXT")
-    # 11-27 (#355): a live voice was written as device 'live'; now its conversation's recorder. Those before 10-02 (no
-    # conversations.device) stay 'live'; LIVE_VOICE takes both
-    conn().execute("UPDATE voices SET device = (SELECT c.device FROM conversations c WHERE c.id = voices.conv) "
-                   "WHERE device = 'live' AND (SELECT c.device FROM conversations c WHERE c.id = voices.conv) IS NOT NULL")
-    if "env" not in {r[1] for r in conn().execute("PRAGMA table_info(pieces)")}:  # 11-05: colocate.py; older pieces have none
-        conn().execute("ALTER TABLE pieces ADD COLUMN env BLOB")
-    if "samples" not in {r[1] for r in conn().execute("PRAGMA table_info(pieces)")}:  # 11-16: sounds.py's exact coverage; older pieces have none
-        conn().execute("ALTER TABLE pieces ADD COLUMN samples INTEGER")
-    for col in ("kind", "dictation_share"):  # 10-24: 口述 (history rows imported as dictation) no longer a kind of its own
-        if col in {r[1] for r in conn().execute("PRAGMA table_info(conversations)")}:
-            conn().execute(f"ALTER TABLE conversations DROP COLUMN {col}")
-    if (lang := kv("lang")) in tenant.LANGS:  # PUT /api/lang's, over tenants.json's
+    if (lang := kv("lang")) in tenant.LANGS:
         tenant.T().lang = lang
-    _migrate_contacts_and_vault(vault_new=vault_new)
     search_index.ensure_schema(conn())
-
-
-_MAX_THREAD_CONNS = 8  # cap per-thread open SQLite connections (tests open one tmp DB per test)
-_gen_lock = threading.Lock()
-_path_generations: dict[str, int] = {}  # normalized abs path -> generation bumped by invalidate_path()
-
-
-def _norm_path_key(path: Path | str) -> str:
-    s = str(path)
-    return s if s == ":memory:" else os.path.abspath(s)
-
-
-def _file_inode(path: Path) -> tuple[int, int] | None:
-    if str(path) == ":memory:":
-        return None
-    try:
-        st = os.stat(path)
-        return (st.st_dev, st.st_ino)
-    except OSError:
-        return None
-
-
-def _close_cached_conn(path: Path) -> None:
-    conns = getattr(_local, "c", None)
-    meta = getattr(_local, "c_meta", None)
-    if meta is not None:
-        meta.pop(path, None)
-    if conns and (old_conn := conns.pop(path, None)) is not None:
-        cache = getattr(_local, "conv_cache", None)
-        if cache:
-            cache.pop(id(old_conn), None)
-        try:
-            old_conn.close()
-        except sqlite3.Error:
-            pass
-
-
-def invalidate_path(path: Path | str) -> int:
-    """Bump the generation for `path` and immediately close any cached handle on this thread.
-
-    Worker threads holding stale connections to `path` detect the bumped generation (or changed inode)
-    on their next `conn()` call (including when serving another tenant via piggyback sweep) and close them.
-    """
-    key = _norm_path_key(path)
-    with _gen_lock:
-        gen = _path_generations.get(key, 0) + 1
-        _path_generations[key] = gen
-    conns = getattr(_local, "c", None)
-    if conns:
-        for p in [p for p in list(conns) if _norm_path_key(p) == key]:
-            _close_cached_conn(p)
-    return gen
-
-
-def close_thread():
-    """Close all SQLite connections cached on this thread (for test teardown)."""
-    conns = getattr(_local, "c", None)
-    if conns:
-        for p in list(conns):
-            _close_cached_conn(p)
-        conns.clear()
-    meta = getattr(_local, "c_meta", None)
-    if meta:
-        meta.clear()
-    cache = getattr(_local, "conv_cache", None)
-    if cache:
-        cache.clear()
-
-
-def conn() -> sqlite3.Connection:
-    """The current tenant's store, on this thread's connection to it."""
-    path = tenant.T().db
-    if not hasattr(_local, "c"):
-        _local.c = {}
-    if not hasattr(_local, "c_meta"):
-        _local.c_meta = {}
-
-    # Piggyback-sweep any invalidated connections on this thread so unmounted tenants do not leak FDs.
-    if _path_generations and _local.c:
-        for p, oc in list(_local.c.items()):
-            if p == path or oc.in_transaction:
-                continue
-            p_key = _norm_path_key(p)
-            cur_g = _path_generations.get(p_key, 0)
-            if _local.c_meta.get(p, (0, None))[0] != cur_g:
-                _close_cached_conn(p)
-
-    key = _norm_path_key(path)
-    cur_gen = _path_generations.get(key, 0)
-    c = _local.c.get(path)
-    if c is not None:
-        conn_gen, conn_ino = _local.c_meta.get(path, (0, None))
-        cur_ino = _file_inode(path)
-        if conn_gen != cur_gen or (conn_ino is not None and cur_ino is not None and cur_ino != conn_ino):
-            if not c.in_transaction:
-                _close_cached_conn(path)
-                c = None
-    if c is None:
-        while len(_local.c) >= _MAX_THREAD_CONNS:
-            victim = next(((p, oc) for p, oc in _local.c.items() if not oc.in_transaction), None)
-            if victim is None:
-                break
-            _close_cached_conn(victim[0])
-        c = _local.c[path] = sqlite3.connect(path, isolation_level=None, timeout=30)  # autocommit outside tx()
-        _local.c_meta[path] = (cur_gen, _file_inode(path))
-        _functions(c)
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA synchronous=NORMAL")
-    return c
-
-
-def _lower_contains(text: str | None, needle_lower: str) -> bool:
-    return isinstance(text, str) and needle_lower in text.lower()
-
-
-def _summary_contains(body: str | None, needle_lower: str) -> bool:
-    if not body:
-        return False
-    try:
-        summ = json.loads(body)
-    except (TypeError, ValueError):
-        return False
-    return needle_lower in " ".join(search_index.summary_plain_parts(summ)).lower()
-
-
-def _functions(c: sqlite3.Connection):
-    """Row access and search()'s function, once per connection: redefining a function while a statement on the
-    connection is still stepping fails."""
-    c.row_factory = sqlite3.Row
-    c.create_function("metadata_contains", 3, _metadata_contains, deterministic=True)
-    c.create_function("local_match", 2, local_terms.matches, deterministic=True)
-    c.create_function("metadata_contains", 2, _metadata_contains, deterministic=True)
-    c.create_function("lower_contains", 2, _lower_contains, deterministic=True)
-    c.create_function("summary_contains", 2, _summary_contains, deterministic=True)
-
-
-def read_only(path) -> sqlite3.Connection:
-    """A script's connection to a copy of a store that it only reads (never open_db: it writes the schema)."""
-    c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
-    _functions(c)
-    return c
-
-
-@contextmanager
-def tx(durable=False):
-    """durable: the commit is on disk when this returns, for writes a client is told are kept (synchronous=FULL; under
-    WAL, NORMAL's latest commits can be lost to an OS crash or power cut)."""
-    c = conn()
-    if c.in_transaction:  # inside another tx(): a part of it, committed or rolled back with it
-        yield c
-        return
-    if durable:
-        c.execute("PRAGMA synchronous=FULL")
-    try:
-        c.execute("BEGIN IMMEDIATE")
-        try:
-            yield c
-            c.execute("COMMIT")
-        except BaseException:
-            if c.in_transaction:  # a failed COMMIT may leave it open: the PRAGMA below would fail and hide why
-                c.execute("ROLLBACK")
-            raise
-    finally:
-        if durable:
-            c.execute("PRAGMA synchronous=NORMAL")
 
 
 def vec(b: bytes | None) -> np.ndarray | None:
@@ -671,7 +167,7 @@ def contact(name: str) -> dict | None:
     }
 
 
-def _migrate_contacts_and_vault(*, vault_new: bool) -> None:
+def _migrate_contacts_and_vault(vault_new: bool) -> None:
     """Idempotently backfill pure-text `contacts` once (gated by `kv['contacts_backfilled_v1']`) and
     losslessly migrate existing biometrics into `voiceprint_vault` when the table is newly created."""
     backfilled = bool(kv("contacts_backfilled_v1"))
@@ -749,6 +245,9 @@ def _migrate_contacts_and_vault(*, vault_new: bool) -> None:
                             "VALUES (NULL, '我', 'owner', 'redimnet2-b6', ?, NULL, 1.0, ?, NULL, ?)",
                             (blob_f16(unit_v), ts, ts),
                         )
+            except sqlite3.Error:
+                # A failed SQL write must not leave a partially populated, now "existing" vault.
+                raise
             except Exception as exc:
                 log.warning("voiceprint_vault migration skipped owner npz %s: %s", owner_file, exc)
 
@@ -960,13 +459,6 @@ def last_conversation(device: str, since: str) -> dict | None:
     r = conn().execute("SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
                        " WHERE c.start >= ? AND c.device = ? ORDER BY c.start DESC LIMIT 1", (since, device)).fetchone()
     return {**_conversation(r), "summary": json.loads(r["body"]) if r["body"] else None} if r else None
-
-
-def _metadata_contains(fields: str | None, q: str, rx: str | None = None) -> bool:
-    # Keep Python's Unicode lower() and JSON spacing/escaping: queries may themselves
-    # contain JSON punctuation. SQLite extracts only the searchable fields, not the body.
-    meta = json.loads(fields) if fields else [None] * 5
-    return q in json.dumps(meta, ensure_ascii=False).lower() or bool(rx and local_terms.metadata(meta, rx))
 
 
 def _now_jd() -> float:
@@ -2306,7 +1798,6 @@ def add_feedback(conv_id: str, text: str):
     conn().execute("INSERT INTO feedback VALUES (?, ?, ?)", (conv_id, dt.datetime.now().isoformat(timespec="seconds"), text))
 
 
-TODO_MARKS = ("待办完成：", "待办不对：")  # before todo_marks, 完成 / 不对 were feedback lines: the mark, then the todo's text
 SAME_DAY = ("待会", "等下", "一会", "今晚", "晚上", "下午", "今天", "明天")  # a due said like this is stale 3 days after, not 7
 
 

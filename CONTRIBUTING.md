@@ -12,7 +12,7 @@ Two recorders of one tenant in one place transcribe once (`server/alldayrec/colo
 
 Only speech detection and speaker identity run on this machine, both on onnxruntime (`server/alldayrec/infer.py`, no torch; the server downloads its model files into `MODELS_DIR` at start and accepts only the ones with the sha256 pinned there; `export_onnx.py` is how the maintainer makes a new release file); sentence splitting, diarization and transcription come from the cloud ASR engine `ENGINE` names (default `qwen`: one Alibaba Bailian / DashScope key).
 
-Page: http://127.0.0.1:8770/ . Data, per tenant: `<data>/live.db` (SQLite: sentences, drafts, conversations, summaries, voices, the upload queue, the recorders' event logs and status reports — page `/device/<name>`; schema in `server/alldayrec/db.py`), `<date>.passes.jsonl` (raw engine output per pass).
+Page: http://127.0.0.1:8770/ . Data, per tenant: `<data>/live.db` (SQLite: sentences, drafts, conversations, summaries, voices, the upload queue, the recorders' event logs and status reports — page `/device/<name>`; schema in `server/alldayrec/db_schema.py`), `<date>.passes.jsonl` (raw engine output per pass).
 
 Tests and tooling in `server/`: `test_live.py`, `replay_case.py` (replay a case through candidate pipelines), `score_case.py` (score against a case's `gt.jsonl`), `eval_all.sh`.
 

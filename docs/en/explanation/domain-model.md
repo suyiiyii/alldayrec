@@ -101,7 +101,7 @@ The `kv` keys for a device `<d>`:
 
 ### By device and time
 
-The core rule: objects relate by "same device, overlapping time". The schema in `db.py` has no `FOREIGN KEY` at all. Where an object refers to another by `id`, it only stores the value; the code keeps them consistent by changing them in one transaction.
+Speech and audio are related by device and time. `db_schema.py` owns the schema and upgrades, and `db_connection.py` owns connections and transactions. Some links have explicit foreign keys, such as the voiceprint vault reference to contacts. The writer maintains application-level references such as conversations and todos in one transaction.
 
 - **Which conversation a sentence belongs to** is not stored on the sentence. `conversation_rows` in `core.py` looks it up each time: the sentences of the conversation's device whose start lies within its start and end, both included. When a conversation's start or end changes, its sentences change with it.
 - **The `Grouper` cuts conversations** (`conversations.py`). It takes final sentences in time order. It closes the open conversation after a 300 s pause between sentences (`GAP_S`), after 4 hours (`MAX_S`), when the recorder stops, or after 20 minutes with no event at all (`IDLE_S`, the safety net). A conversation with less than 10 s of speech (`MIN_S`) is dropped; its sentences stay. Sentences labelled `S?` or 远处 (far away) and the like belong to the conversation but neither extend it nor count as speech.
