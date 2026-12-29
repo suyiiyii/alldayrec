@@ -31,6 +31,8 @@ from typing import Protocol
 
 import numpy as np
 
+from alldayrec.music import heard as _music_heard
+
 log = logging.getLogger(__name__)
 
 DIM = 192  # ReDimNet2 B6's voiceprint
@@ -86,10 +88,47 @@ class Compute(Protocol):
 
 class Local:
     def __init__(self):
-        from alldayrec import infer, music, sound, transcript
-        self.embed, self.music = infer.embedder(), music.heard  # the session built here, before the event loop starts
+        from alldayrec import infer, sound, transcript
+        self.embed = infer.embedder()  # the session built here, before the event loop starts
         self.segment = transcript.segment  # its session at the first call, as before
         self.scene = sound.scores  # its sessions at the first call
+
+    def music_evidence(self, x: np.ndarray) -> tuple[bool, dict]:
+        from alldayrec import music
+        return music.evidence(x)
+
+    def music(self, x: np.ndarray) -> bool:
+        return self.music_evidence(x)[0]
+
+
+def music_evidence(detector, x: np.ndarray) -> tuple[bool, dict | None]:
+    """Run exactly the configured detector. A custom bool callback or override has no implicit scores."""
+    if detector is _music_heard:
+        from alldayrec import music
+        return music.evidence(x)
+    method = getattr(detector, "__func__", None)
+    if any(method is f for f in _MUSIC_METHODS):
+        return detector.__self__.music_evidence(x)
+    return bool(detector(x)), None
+
+
+def _music_reply(reply: dict) -> tuple[bool, dict | None]:
+    """Optional metadata cannot break a valid legacy annotation or cause a second request."""
+    from alldayrec.infer import YAMNET
+    detected = bool(reply["music"])
+    scores = reply.get("scores")
+    if not isinstance(scores, dict) or scores.get("model") != YAMNET:
+        return detected, None
+    fields = ("music", "speech", "score", "threshold")
+    for key in fields:
+        value = scores.get(key)
+        lo = 0 if key in ("music", "speech") else -1
+        if type(value) not in (float, int) or not lo <= value <= 1:
+            return detected, None
+    if (abs(scores["music"] - scores["speech"] - scores["score"]) > 1e-5
+            or (scores["score"] >= scores["threshold"]) != detected):
+        return detected, None
+    return detected, {"model": YAMNET, **{k: float(scores[k]) for k in fields}}
 
 
 def models() -> dict:
@@ -323,8 +362,11 @@ class Remote:
     def embed(self, x: np.ndarray) -> np.ndarray:
         return self._post("embed", x, voiceprint)
 
+    def music_evidence(self, x: np.ndarray) -> tuple[bool, dict | None]:
+        return self._post("music", x, _music_reply)
+
     def music(self, x: np.ndarray) -> bool:
-        return self._post("music", x, lambda r: bool(r["music"]))
+        return self.music_evidence(x)[0]
 
     def segment(self, x: np.ndarray) -> np.ndarray:
         return self._post("segment", x, frames)
@@ -349,6 +391,11 @@ class Remote:
             raise ValueError(f"the service has other models ({h.get('models')}, dim {h.get('dim')}) than this server "
                              f"({models()}, dim {DIM})")
         return True
+
+
+# Only these original bound methods delegate to the scored path. A bool-only
+# replacement, including an override on a subclass, must be used as supplied.
+_MUSIC_METHODS = (Local.music, Remote.music)
 
 
 def load() -> Compute:

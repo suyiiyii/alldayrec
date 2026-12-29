@@ -36,7 +36,7 @@ def latest_speech(name: str, convs: list[dict], through: str = "") -> list[dict]
             break
         spans = summary.not_live(c.get("summary"))
         for r in reversed(db.conversation_records(c)):
-            if (r["speaker"] != name or r["music"] or not r["text"]
+            if (r["speaker"] != name or not r["text"]
                     or (through and r["start"][:10] > through)):
                 continue
             if not summary.in_media(r, spans):

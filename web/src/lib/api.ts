@@ -13,7 +13,7 @@ export interface Row {
   state?: string;
   error?: string;
   dictation?: string;
-  music?: number; // 1: the server heard music here (a song played aloud): no voiceprint, speaker S?
+  music?: number; // 1: music may accompany a speaker
   source?: string; // the device that recorded it
   engine?: string; // the ASR that heard it
 }
@@ -949,7 +949,14 @@ export interface SpeechQuote {
   at: string;
   quote: string;
 }
+export interface NameCandidate {
+  person_id: string;
+  name_match: boolean;
+  voice_matches: 0 | 1 | 2 | null;
+  previous: string | null;
+}
 export interface NameEvidence {
+  candidates?: NameCandidate[];
   id: string;
   name: string;
   pair: (SpeechQuote & { label: string; kind: NameHint["kind"] })[];

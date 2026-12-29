@@ -47,7 +47,10 @@ class Refused(Exception):
 
 
 def on() -> bool:
-    return T().voice_tools
+    if not T().voice_tools:
+        return False
+    from alldayrec import voiceprints
+    return voiceprints.policy_allows_others()
 
 
 def model() -> str:
@@ -93,7 +96,7 @@ def from_audio(r: dict, frm: float, to: float) -> np.ndarray:
     cannot be had now)."""
     from alldayrec import voiceprints
     global cool_until
-    if not voiceprints.policy_allows_embed():
+    if not voiceprints.policy_allows_others() or not voiceprints.may_extract_at(r["start"]):
         raise Refused("声纹提取已被当前策略禁用", 403)
     if compute.REMOTE and time.monotonic() < cool_until:
         raise Refused("推理服务刚才没有回应，过半分钟再试", 503)
@@ -123,6 +126,9 @@ def from_audio(r: dict, frm: float, to: float) -> np.ndarray:
 def kept(r: dict) -> list[dict]:
     """The row's voiceprints in seg_emb (by db seg_emb's rule, of today's model): each engine segment or part of one,
     its span in the sentence (s) and unit vector."""
+    from alldayrec import voiceprints
+    if not voiceprints.policy_allows_others() or not voiceprints.may_extract_at(r["start"]):
+        return []
     t0 = db.ms(r["start"])
     return [{"from": round((a - t0) / 1000, 2), "to": round((b - t0) / 1000, 2), "e": unit(np.frombuffer(e, np.float16))}
             for a, b, e in db.conn().execute("SELECT start_ms, end_ms, e FROM seg_emb WHERE sentence = ? AND device IS ? "
@@ -158,15 +164,22 @@ def people(row: int | None, conv: str | None = None) -> dict[str, dict]:
     the sentence of rowid `row` (it taught that name) is made again without it (left_out); taught by it alone: E None.
     我's centroids cannot be made again without one sentence: taught says one of them was learnt from conv (「这是我」,
     kv me_centroids; one picked on the 「哪个是你？」 card is not said)."""
+    from alldayrec import voiceprints
+    if not voiceprints.policy_allows_others():
+        return {}
     # shortcut: enrolled.row is a rowid, gone (or another row's) once its sentence is finalized again; the sentence is
     # then not left out (scores high). Upgrade with sentences' explicit INTEGER PRIMARY KEY (db seg_emb's note)
     out = {name: {"E": _rows(E), "left_out": False} for name, (_, E) in db.people().items()}
     if row is not None:
+        expired = voiceprints.expired_sources("other")
         for (name,) in db.conn().execute("SELECT DISTINCT name FROM enrolled WHERE row = ?", (row,)).fetchall():
+            if name in expired:
+                out.pop(name, None)
+                continue
             rest = [(c, rw, n, db.vec(e)) for c, rw, n, e in db.conn().execute(
                 "SELECT conv, row, n, e FROM enrolled WHERE name = ? AND row IS NOT ?", (name, row))]
             out[name] = {"E": bank.samples(rest) if rest else None, "left_out": True}
-    me = T().owner if T().owner is not None else bank.owner_bank()
+    me = bank.current_owner()
     if me:
         mine = {k for k, vs in (db.kv("me_centroids") or {}).items() if conv and f"{db.resolve_conversation(conv)}|我" in vs}
         out["我"] = {"E": np.array([unit(v) for v in me.values()]), "left_out": False, "taught": bool(mine & set(me))}
@@ -176,11 +189,16 @@ def people(row: int | None, conv: str | None = None) -> dict[str, dict]:
 def labels(conv: str | None, r: dict) -> dict[str, dict]:
     """A conversation's labels' voiceprints (voices: up to 4 of its longest sentences each), each saying whether the
     sentence r is one of them (in_it; not known for a row made before BG_GATE kept what it used: None)."""
+    from alldayrec import voiceprints
+    if not voiceprints.policy_allows_others():
+        return {}
     if not conv:
         return {}
     out = {}
-    for label, e, used in db.conn().execute("SELECT label, e, used FROM voices WHERE conv = ? AND e IS NOT NULL",
-                                            (db.resolve_conversation(conv),)):
+    for label, e, used, start in db.conn().execute(
+            "SELECT label,e,used,clip_start FROM voices WHERE conv=? AND e IS NOT NULL", (db.resolve_conversation(conv),)):
+        if not voiceprints.may_extract_at(start, used):
+            continue
         inside = None if used is None else any(a == r["start"] and d == r["source"] for a, _, d in json.loads(used))
         out[label] = {"E": unit(db.vec(e))[None], "in_it": inside}
     return out

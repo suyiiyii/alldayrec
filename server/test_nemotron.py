@@ -96,7 +96,10 @@ def test_unusable_words_fallback_and_music(caplog):
     assert "track" not in g and "legacy splitting" in caplog.text and "private input" not in caplog.text
     s = [dict(g)]
     transcript.label_sentences(d, embed, s, x, music=lambda y: True, diarize=lambda *_: [0, 1])
-    assert len(s) == 1 and s[0]["music"] and s[0]["speaker"] == "S?"
+    assert len(s) == 2 and all(part["music"] for part in s)
+    assert [part["track"] for part in s] == [0, 1]
+    assert len({part["speaker"] for part in s}) == 2 and all(part["speaker"] != "S?" for part in s)
+    assert "".join(part["text"] for part in s) == g["text"]
 
 
 def test_space_and_original_timing():

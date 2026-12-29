@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS mcp_links (
 CREATE TABLE IF NOT EXISTS sentences (       -- final rows; a finalization pass replaces the ones starting in [from, to)
     id TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, speaker TEXT, speaker_confidence REAL, text TEXT,
     source TEXT, engine TEXT, shown_at TEXT, dictation TEXT,  -- dictation: the app dictated into (history rows)
-    music INTEGER, late INTEGER NOT NULL DEFAULT 0, late_job INTEGER);  -- late: insert-only rows protected from a live replay
+    music INTEGER, words TEXT, processing TEXT,  -- optional JSON for new finals: capture-clock alignment and provenance
+    late INTEGER NOT NULL DEFAULT 0, late_job INTEGER);  -- late: insert-only rows protected from a live replay
 CREATE INDEX IF NOT EXISTS sentences_start ON sentences(start);
 CREATE INDEX IF NOT EXISTS sentences_source_start ON sentences(source, start);
 CREATE INDEX IF NOT EXISTS sentences_id_source ON sentences(id, source);  -- a row by its id (relabel); id first: on (source, id) a
@@ -377,6 +378,11 @@ def _upgrade_columns(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE mcp_links ADD COLUMN can_write INTEGER NOT NULL DEFAULT 1")
     if "music" not in {r[1] for r in c.execute("PRAGMA table_info(sentences)")}:  # 10-25: songs kept out of voiceprints
         c.execute("ALTER TABLE sentences ADD COLUMN music INTEGER")
+    # No inference or historical rewriting at startup. Legacy rows retain their exact ids and text.
+    columns = {r[1] for r in c.execute("PRAGMA table_info(sentences)")}
+    for column in ("words", "processing"):
+        if column not in columns:
+            c.execute(f"ALTER TABLE sentences ADD COLUMN {column} TEXT")
     if "late" not in {r[1] for r in c.execute("PRAGMA table_info(sentences)")}:
         c.execute("ALTER TABLE sentences ADD COLUMN late INTEGER NOT NULL DEFAULT 0")
     if "late_job" not in {r[1] for r in c.execute("PRAGMA table_info(sentences)")}:

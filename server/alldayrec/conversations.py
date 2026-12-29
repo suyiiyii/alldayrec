@@ -12,11 +12,29 @@ The state is one open conversation; the caller stores `open` so a restart contin
 import datetime as dt
 import time
 
+from alldayrec import db
+
 # GAP_S: gpt-6-luna judged 180 pauses from 112 days of history: 2-5 min apart 62 % were still the same
 # conversation, 5-10 min 45 %, 10-20 min 43 % (artifacts/record/history/gap_judge-*.jsonl)
 GAP_S, MIN_S, MAX_S, IDLE_S = 300, 10, 4 * 3600, 20 * 60
 IGNORE = {"远处", "far", "不确定", "未知", "unknown", "S?", "外放媒体"}  # S?: too short for a voiceprint; 外放媒体: old history labels
 P = dt.datetime.fromisoformat
+
+
+def counts_as_speech(row: dict) -> bool:
+    """Speech and identity are independent. Never add an unknown label to the roster."""
+    label = row.get("speaker")
+    if label in ("远处", "far", "外放媒体") or row.get("media") or row.get("broadcast"):
+        return False
+    text = row.get("text")
+    if text is None:
+        return label not in IGNORE  # legacy boundary-only rows
+    # A non-speech placeholder carries no words, even if the provider returned a speaker.
+    words = text.strip().casefold()
+    tag = words.strip("[]【】()（）<>").strip()
+    if words != tag and tag in ("音乐", "music", "silence", "静音", "noise", "噪音", "inaudible", "听不清"):
+        return False
+    return any(c.isalnum() for c in words)
 
 
 class Grouper:
@@ -27,14 +45,14 @@ class Grouper:
         self.last_event = time.time()
 
     def sentence(self, s: dict) -> list[dict]:
-        a, b = P(s["start"]), P(s["end"])
+        a = P(s["start"])
         out = self._close_if_stale(a)
         if self.open is None:  # an S? sentence opens one too: with ENGINE=local a conversation often starts with short ones
             self.open = dict(start=s["start"], end=s["end"], sentences=[], speech_s=0.0)
         self.open["sentences"].append(s)
-        if s.get("speaker") not in IGNORE:  # an ignored speaker neither extends it nor counts as speech
+        if counts_as_speech(s):
             self.open["end"] = max(self.open["end"], s["end"])
-            self.open["speech_s"] += (b - a).total_seconds()
+            self.open["speech_s"] += db.seconds(s)
         return self._touch(out)
 
     def advance(self, t: dt.datetime) -> list[dict]:

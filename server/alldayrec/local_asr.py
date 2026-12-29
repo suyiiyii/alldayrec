@@ -99,7 +99,7 @@ def pieces(x: np.ndarray) -> list[tuple[int, int]]:
     return out + [(s, len(x))]
 
 
-def tokens(rec, x: np.ndarray) -> list[tuple[str, int, int]]:
+def tokens(rec, x: np.ndarray, measured: set[int] | None = None) -> list[tuple[str, int, int]]:
     """x decoded piece by piece: its tokens (text, start_ms, end_ms) in x, a token ending where the next starts (at
     most TOKEN_MS later), the last at the piece's end. A CJK token comes as ' 字', a word's first BPE piece as ' Git'."""
     out, xf = [], x.astype(np.float32) / 32768
@@ -108,9 +108,14 @@ def tokens(rec, x: np.ndarray) -> list[tuple[str, int, int]]:
         st.accept_waveform(SR, xf[a:b])
         rec.decode_stream(st)
         toks, ts = list(st.result.tokens), list(st.result.timestamps)
-        if len(ts) != len(toks):  # no times (not seen with X-ASR): the tokens spread over the piece
+        duration = (b - a) / SR
+        timed = (len(ts) == len(toks) and all(isinstance(t, (int, float, np.floating)) and 0 <= t < duration for t in ts)
+                 and all(left <= right for left, right in zip(ts, ts[1:])))
+        if not timed:  # internal sentence grouping only, never returned as observed token timing
             ts = np.linspace(0, (b - a) / SR, len(toks), endpoint=False).tolist()
         for tok, t0, t1 in zip(toks, ts, ts[1:] + [(b - a) / SR]):
+            if measured is not None and timed:
+                measured.add(len(out))
             out.append((tok, round(a / 16 + t0 * 1000), round(a / 16 + min(t1, t0 + TOKEN_MS / 1000) * 1000)))
     return out
 
@@ -120,14 +125,16 @@ def text(toks: list[str]) -> str:
     return re.sub(r"(?<=[^\x00-\x7f]) (?=[^\x00-\x7f])", "", "".join(toks)).strip()
 
 
-def sentences(toks: list[tuple[str, int, int]]) -> list[dict]:
+def sentences(toks: list[tuple[str, int, int]], measured: set[int] | None = None) -> list[dict]:
     """Tokens -> [{start_ms, end_ms, text}]: a sentence ends after a token ending in END, or before one starting over
     PAUSE_MS after the last ended; punctuation alone joins the sentence before it."""
     segs, cur = [], None
-    for tok, a, b in toks:
+    for i, (tok, a, b) in enumerate(toks):
+        observed = a if measured and i in measured else None
         if PUNCT.fullmatch(tok.strip()):
             if cur:
                 cur["toks"].append(tok)
+                cur["starts"].append(observed)
                 if tok.rstrip()[-1] in END:
                     segs.append(cur)
                     cur = None
@@ -136,24 +143,47 @@ def sentences(toks: list[tuple[str, int, int]]) -> list[dict]:
             segs.append(cur)
             cur = None
         if cur is None:
-            cur = {"toks": [], "start_ms": a, "end_ms": b}
+            cur = {"toks": [], "starts": [], "start_ms": a, "end_ms": b}
         cur["toks"].append(tok)
+        cur["starts"].append(observed)
         cur["end_ms"] = b
         if tok.rstrip()[-1:] in tuple(END):
             segs.append(cur)
             cur = None
     if cur:
         segs.append(cur)
-    return [{"start_ms": g["start_ms"], "end_ms": g["end_ms"], "text": t} for g in segs if (t := text(g["toks"]))]
+    out = []
+    for g in segs:
+        t = text(g["toks"])
+        if not t:
+            continue
+        row = {"start_ms": g["start_ms"], "end_ms": g["end_ms"], "text": t}
+        if measured:
+            # The recognizer gives starts only. Preserve spaces and punctuation from the rendered transcript.
+            starts, pos = [], 0
+            for tok, start in zip(g["toks"], g["starts"]):
+                word = tok.strip()
+                if not word:
+                    continue
+                i = t.find(word, pos)
+                if i < 0:
+                    break
+                starts.append({"text": t[pos:i + len(word)], "start_ms": start})
+                pos = i + len(word)
+            if pos == len(t) and any(w["start_ms"] is not None for w in starts):
+                row["_token_starts"] = starts
+        out.append(row)
+    return out
 
 
-def _transcribe(x: np.ndarray) -> list[dict]:
-    return sentences(tokens(recognizer(), x))
+def _transcribe(x: np.ndarray, retain_starts: bool = False) -> list[dict]:
+    measured = set() if retain_starts else None
+    return sentences(tokens(recognizer(), x, measured), measured)
 
 
 async def transcribe(x: np.ndarray, partial=None) -> list[dict]:
     """x: 16 kHz int16 PCM -> [{start_ms, end_ms, text}] (no speaker), in a thread under threads.ASR; no partial answers."""
-    return await anyio.to_thread.run_sync(_transcribe, x, limiter=threads.ASR)
+    return await anyio.to_thread.run_sync(_transcribe, x, True, limiter=threads.ASR)
 
 
 if __name__ == "__main__":

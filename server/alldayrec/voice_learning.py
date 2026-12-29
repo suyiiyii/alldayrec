@@ -39,13 +39,18 @@ async def label_voice(c: dict, label: str, rs: list[dict]) -> dict | None:
     count it still. used: those it is made of. None: no sentence of it to hear here."""
     if not voiceprints.policy_allows_embed():
         return None
+    generation = voiceprints.clear_generation()
     long = list(itertools.islice((r for r in sorted((r for r in rs if db.seconds(r) >= 1.5), key=db.seconds, reverse=True) if not sounds.under_music(r, "voices")), 4))
     es, ls, used = [], [], []
     for r in long:
+        if not voiceprints.may_extract_at(r["start"]):
+            continue
         try:
             x = await audio_window.cut(r["start"], min(r["end"], (dt.datetime.fromisoformat(r["start"]) + dt.timedelta(seconds=15)).isoformat()), "pcm", r.get("source"))
         except audio_window.Unavailable:
             continue
+        if generation != voiceprints.clear_generation() or not voiceprints.policy_allows_embed():
+            return None
         try:
             es.append(await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER))
         except compute.InferDegraded:
@@ -53,7 +58,7 @@ async def label_voice(c: dict, label: str, rs: list[dict]) -> dict | None:
         used.append(r)
         if (lv := selfvoice.level(x)) is not None:
             ls.append(lv)
-    if not es:
+    if not es or generation != voiceprints.clear_generation() or not voiceprints.policy_allows_embed():
         return None
     e = np.mean(es, 0)
     best = min(used, key=lambda r: abs(db.seconds(r) - 6))
@@ -66,14 +71,26 @@ async def label_voice(c: dict, label: str, rs: list[dict]) -> dict | None:
 def voice_of(conv: str, label: str) -> tuple[np.ndarray, float] | None:
     """A label's voiceprint in one conversation (the voices table: a mean of its longest sentences) and its speech.
     BG_GATE in effect (sounds.gating): None for one not shown free of music under its sentences (sounds.verified)."""
-    g = sounds.gating()
-    r = db.conn().execute(f"SELECT e, speech_s{', used' if g else ''} FROM voices WHERE conv = ? AND label = ? AND e IS NOT NULL", (conv, label)).fetchone()
-    return (db.vec(r[0]), r[1] or 0.0) if r and (not g or sounds.verified(r[2])) else None
+    if not voiceprints.policy_allows_others():
+        return None
+    r = db.conn().execute("SELECT e,speech_s,used,clip_start FROM voices WHERE conv=? AND label=? AND e IS NOT NULL",
+                          (conv, label)).fetchone()
+    if not r or not voiceprints.may_extract_at(r["clip_start"], r["used"]) or (sounds.gating() and not sounds.verified(r["used"])):
+        return None
+    return db.vec(r["e"]), r["speech_s"] or 0.0
 
 
 async def voice_of_me(conv: str, label: str) -> tuple[np.ndarray, float] | None:
     """voice_of, for learn_me: a voice voice_of holds back (BG_GATE) made again here from the label's sentences, those
     with music under them left out (label_voice; not stored); None as voice_of when the label has no voice at all."""
+    if not voiceprints.policy_allows_vault():
+        return None
+    if not voiceprints.policy_allows_others():
+        # A user can identify their own turn without granting access to a mixed-speaker bank.
+        c = find_conversation(conv)
+        v = c and await label_voice(c, label, [r for r in conversation_rows(c)
+                                                if r.get("speaker") == label and not r.get("music")])
+        return (v["e"], v["speech_s"]) if v else None
     if (v := voice_of(conv, label)) or not sounds.gating() or not db.conn().execute(
             "SELECT 1 FROM voices WHERE conv = ? AND label = ? AND e IS NOT NULL", (conv, label)).fetchone():
         return v
@@ -102,7 +119,9 @@ def learn_me(to: str, vs: list[tuple[np.ndarray, float] | None], befores: list[d
         if generation is not None and generation != voiceprints.clear_generation(t):
             return {"learned": False}
         bank = owner_bank()
-        if bank:
+        if not voiceprints.policy_allows_vault():
+            return {"learned": False}
+        if bank and owner_npz().is_file() and not owner_npz().is_symlink():
             shutil.copyfile(owner_npz(), owner_npz().with_name(owner_npz().name + ".prev"))
         k = befores[0]["me"] = f"me-{secrets.token_hex(4)}"
         centroid = selfvoice.unit(sum(x * selfvoice.unit(e) for e, x in vs)).astype(np.float32)
@@ -120,6 +139,8 @@ def forget_me(key: str | None = None, voice: str | None = None):
     # ponytail: a centroid of several voices keeps the share of one taken out until its last goes; keep each voice's
     # vector and speech with the list and recompute it if a mixed one ever lets others in
     with db.tx() as t:
+        if not voiceprints.policy_allows_vault():
+            return
         orig = db.kv("me_centroids") or {}
         m = {k: [x for x in vs if x != voice] for k, vs in orig.items()}
         gone = {k for k, vs in m.items() if not vs} | ({key} if key else set())
@@ -164,7 +185,7 @@ async def enroll(to: str, rows: list[dict], generation: int | None = None):
     under it (sounds.under_music, BG_GATE), teaches nothing. A failure is logged: it must not end the tenant's tasks
     beside it."""
     try:
-        if not voiceprints.policy_allows_embed():
+        if not voiceprints.policy_allows_others():
             return
         if generation is None:
             generation = voiceprints.clear_generation()
@@ -172,7 +193,7 @@ async def enroll(to: str, rows: list[dict], generation: int | None = None):
             return
         labels, bg = {}, 0  # conv: [(row, voiceprint)]; rows of one rename are one conversation's label
         for r in rows:
-            if r.get("music"):
+            if r.get("music") or r.get("dictation") or not voiceprints.may_extract_at(r["start"]):
                 continue
             if sounds.under_music(r, "enroll"):
                 bg += 1
@@ -181,6 +202,8 @@ async def enroll(to: str, rows: list[dict], generation: int | None = None):
                 x = await audio_window.cut(r["start"], min(r["end"], (dt.datetime.fromisoformat(r["start"]) + dt.timedelta(seconds=15)).isoformat()), "pcm", r.get("source"))
             except audio_window.Unavailable:  # history conversations have no recording here
                 continue
+            if not voiceprints.policy_allows_others() or generation != voiceprints.clear_generation():
+                return
             try:
                 labels.setdefault(r.get("conv"), []).append((r, await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER)))
             except compute.InferDegraded:
@@ -190,9 +213,9 @@ async def enroll(to: str, rows: list[dict], generation: int | None = None):
         if labels:
             ls = list(labels.items())
             had = db.people().get(to)
-            keep = bank.pick([[e for _, e in l] for _, l in ls], had and had[1], (owner_bank() if T().owner is None else T().owner).values())
+            keep = bank.pick([[e for _, e in l] for _, l in ls], had and had[1], bank.current_owner().values())
             with db.tx() as t:
-                if generation != voiceprints.clear_generation(t):
+                if generation != voiceprints.clear_generation(t) or not voiceprints.policy_allows_others():
                     return
                 n = sum(bank.learn(t, to, conv, [l[j] for i2, j in keep if i2 == i]) for i, (conv, l) in enumerate(ls))
             bank.sync(to)

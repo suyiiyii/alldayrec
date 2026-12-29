@@ -1224,6 +1224,18 @@
     "noTasks": "暂时没有需要整理的声音。"
   },
   "evidence": {
+    "choose": "两段发言都来自谁？",
+    "compare": "不同日期出现了称呼「{name}」，两段声音也相近。请核对说话人和上下文。",
+    "select": "选择符合两段发言的人",
+    "sameName": "称呼相符",
+    "differentName": "称呼不同",
+    "similar0": "两段都不像已有声音样本",
+    "similar1": "仅一段与已有声音样本相近",
+    "similar2": "两段都与已有声音样本相近",
+    "noSample": "暂无可比声音样本",
+    "previous": "查看此前手动标注的对话",
+    "review": "核对归属",
+    "unknown": "暂不确定",
     "suggestions": "姓名建议（{n}）",
     "ask": "两段声音都是「{name}」吗？",
     "detail": "核对两段「待确认」的发言。姓名线索可能来自别人。",
@@ -1420,7 +1432,7 @@
     "speaking": "正在说",
     "noText": "这一句没能识别出文字",
     "dictation": "口述→{to}",
-    "music": "听着像在放音乐：不取声纹",
+    "music": "这段可能有背景音乐",
     "empty": "（空）",
     "starred": "已收藏"
   },

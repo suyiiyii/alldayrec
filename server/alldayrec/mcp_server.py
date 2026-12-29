@@ -658,7 +658,12 @@ def handle(msg, headers, write: bool = True) -> tuple[int, dict | None]:
         if tool == "mark_todo" and not write:
             text, bad, structured = "这个连接只读，不能标记待办：要标就在网页上点「完成」「不对」，或在设置页新建一个允许标记待办的连接", True, None
         else:
+            if tool in VOICE:
+                from alldayrec import voiceprints
+                stamp = voiceprints.matching_stamp()
             text, bad, structured = call(tool, dict(args))
+            if tool in VOICE and (not voice_tools.on() or stamp != voiceprints.matching_stamp()):
+                text, bad, structured = "声纹访问权限已变化，请刷新后重试", True, None
         chars = len(text) if not bad else f"{len(text)} error"
         return ok({"content": [{"type": "text", "text": text}], "isError": bad, **({"structuredContent": structured} if structured else {})})
     finally:

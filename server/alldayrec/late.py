@@ -6,14 +6,13 @@ import os
 import re
 import subprocess
 import time
-from contextlib import nullcontext
 
 import anyio
 import numpy as np
 
-from alldayrec import asr, audio, compute, db, late_merge, late_store, sounds, store, threads, ws
+from alldayrec import alignment, asr, audio, compute, db, late_merge, late_store, sounds, store, threads, ws
 from alldayrec.conversations import GAP_S
-from alldayrec.core import conversation_rows, diarizer, iso, owner_npz, state
+from alldayrec.core import conversation_rows, diarizer, iso, state
 from alldayrec.diarist import MIN_DUR, Diarist, relabel
 from alldayrec.segmenter import CHUNK_S, CUT_SEARCH_S, SR, Segmenter, next_cut, speech_in
 from alldayrec.tenant import T
@@ -85,14 +84,9 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
         return [], {}, []  # the final reader invalidated this claim during lookahead
     ranges = json.loads(span["ranges"])
     from alldayrec import voiceprints
-    if voiceprints.policy_allows_vault():
-        vp = owner_npz()
-        with np.load(vp) if vp.exists() else nullcontext({}) as bank:
-            owner = dict(bank)
-            dia = Diarist(owner, people={k: e for k, (_, e) in db.people().items()})
-    else:
-        owner = {}
-        dia = Diarist({}, people={})
+    stamp = voiceprints.matching_stamp()
+    owner, others = voiceprints.matching_banks()
+    dia = Diarist(owner, people=others)
     rows, embeddings, windows, bad = [], {}, [], []
     # Renames during model calls teach this diarist just like a live one.
     T().dias.append(dia)
@@ -126,10 +120,12 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
                     # Preserve the provider's sentences, sharing word dicts for the raw track scores.
                     raw = [dict(s) for s in segs]
                     trace = TrackTrace()
+                    voiceprints.restrict_segments(segs, lambda seconds: base + dt.timedelta(seconds=seconds))
                     marks = await anyio.to_thread.run_sync(
                         label_sentences, dia, state["embed"], segs, x, state["music"], state["turns"], diarizer(), trace, limiter=threads.INFER)
                     # Clamp providers' edge jitter to this exact uncovered range before final_rows.
                     for g in segs:
+                        g.pop("_no_voice", None)
                         g["start_ms"] = max(0, min(n * 1000 / SR, g["start_ms"]))
                         g["end_ms"] = max(g["start_ms"], min(n * 1000 / SR, g["end_ms"]))
                     windows.append((base, n, segs, marks, bool(trace.pyannote_reviewed)))
@@ -145,9 +141,9 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
         # new sentences: a fresh Diarist's first few S? labels must not become permanent.
         gs = [(base, g, m, reviewed) for base, _, segs, marks, reviewed in windows for g, m in zip(segs, marks)]
         es = [dia.E[m[0] - 1] if m else None for _, _, m, _ in gs]
-        if gs and any(e is not None for e in es):
-            eff_owner = owner if voiceprints.policy_allows_vault() else {}
-            eff_people = dia.people if voiceprints.policy_allows_vault() else {}
+        if gs and any(e is not None for e in es) and stamp == voiceprints.matching_stamp() and stamp[1]:
+            eff_owner = owner
+            eff_people = dia.people if stamp[2] else {}
             labels = await anyio.to_thread.run_sync(
                 lambda: relabel(es, [(g["end_ms"] - g["start_ms"]) / 1000 for _, g, _, _ in gs], eff_owner,
                                 [group_key(g, iso(base)) or ("alone", i) for i, (base, g, _, _) in enumerate(gs)],
@@ -159,14 +155,24 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
                     g["speaker"] = label
                 if e is not None and ("track" not in g or g["end_ms"] - g["start_ms"] >= MIN_DUR * 1000):
                     embeddings.setdefault(g["speaker"], []).append(e)
-        for base, n, segs, _, reviewed in windows:
+        for base, n, segs, marks, reviewed in windows:
             rs = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, base, n / SR, since=0, edge=0)[2]
+            alignment.attach(rs, segs, lambda s: base + dt.timedelta(seconds=s), layer="late", commit=state.get("commit"))
+            if T().seg_emb and stamp[2] and stamp == voiceprints.matching_stamp():
+                from alldayrec.device_pipeline import seg_embs
+                # Share the final layer's time/model/gain encoding. Only committed rows may own a sample.
+                vs = [[(g, dia.E[m[0] - 1])] if m else None for g, m in zip(segs, marks)]
+                for entry in seg_embs(span["device"], segs, vs, lambda s: base + dt.timedelta(seconds=s)):
+                    rs[entry[8]].setdefault("_late_embs", []).append((*entry[:8], 0, entry[9]))
             for g in segs:
                 if track_key(g, 0) is not None and not reviewed and g["row"] is not None:
                     rs[g["row"]]["_tracked"] = True  # only for attach(), never persisted
             for r in rs:
                 r.update(source=span["device"], engine=segs[0]["engine"], shown_at=iso(dt.datetime.now()))
             rows += rs
+        voiceprints.filter_labels(rows, stamp)
+        if not stamp[2] or stamp != voiceprints.matching_stamp():
+            embeddings.clear()
         db.identify_finals(span["device"], rows)
         return rows, {k: late_merge.unit(np.mean(es, 0)) for k, es in embeddings.items()}, bad
     finally:
@@ -205,28 +211,35 @@ async def quiet_seam(span):
 
 
 async def conversation_vectors(span: dict) -> dict:
+    from alldayrec import voiceprints
+    if not voiceprints.policy_allows_others():
+        return {}
     lo = iso(dt.datetime.fromtimestamp(span["start_ms"] / 1000) - dt.timedelta(seconds=GAP_S))
     hi = iso(dt.datetime.fromtimestamp(span["end_ms"] / 1000) + dt.timedelta(seconds=GAP_S))
     cs = [db._conversation(r) for r in db.conn().execute(
         "SELECT * FROM conversations WHERE device = ? AND start <= ? AND end >= ?", (span["device"], hi, lo))]
     out, g = {}, sounds.gating()
     for c in cs:
+        if not voiceprints.may_extract_at(c["end"]):
+            continue
         vs = {r["label"]: db.vec(r["e"]) for r in db.conn().execute("SELECT * FROM voices WHERE conv = ? AND e IS NOT NULL", (c["id"],))
-              if not g or sounds.verified(r["used"])}  # BG_GATE: one not shown free of music under it is made again below
+              if voiceprints.may_extract_at(r["clip_start"] or c["start"], r["used"]) and (not g or sounds.verified(r["used"]))}  # BG_GATE: one not shown free of music under it is made again below
         missing = set(c["participants"]) - set(vs)
-        from alldayrec import compute, voiceprints
-        if missing and state.get("embed") and voiceprints.policy_allows_embed():
+        from alldayrec import compute
+        if missing and state.get("embed") and voiceprints.policy_allows_others():
             # Closed conversations may not have reached the five-minute voices loop (or be historical).
             rs = conversation_rows(c)
             for label in missing:
                 es = []
-                for r in sorted((r for r in rs if r.get("speaker") == label and not r.get("music")),
+                for r in sorted((r for r in rs if r.get("speaker") == label and r.get("text") and not r.get("dictation")),
                                 key=lambda r: (r["end"], r["start"]), reverse=True):
                     a = round(dt.datetime.fromisoformat(r["start"]).timestamp() * 1000)
                     b = min(a + 15_000, round(dt.datetime.fromisoformat(r["end"]).timestamp() * 1000))
-                    if b - a < 1500 or sounds.under_music(r, "late"):  # music under it (BG_GATE): no voiceprint from it
+                    if b - a < 1500 or not voiceprints.may_extract_at(r["start"]) or sounds.under_music(r, "late"):  # music under it (BG_GATE): no voiceprint from it
                         continue
                     x = await anyio.to_thread.run_sync(read_exact, span["device"], a, b, limiter=threads.MEDIA)
+                    if not voiceprints.policy_allows_others():
+                        return {}
                     try:
                         es.append(await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER))
                     except compute.InferDegraded:
@@ -240,6 +253,8 @@ async def conversation_vectors(span: dict) -> dict:
 
 
 async def process(span: dict):
+    from alldayrec import voiceprints
+    span["_voice_stamp"] = voiceprints.matching_stamp()
     rows, vectors, bad = await transcribe(span)
     existing = await conversation_vectors(span) if rows else {}
     changed, removed = late_merge.attach(span, rows, vectors, existing, bad)

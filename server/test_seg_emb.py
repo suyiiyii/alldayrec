@@ -175,6 +175,7 @@ def test_none_for_a_row_the_late_layer_protected(tmp_path, monkeypatch):
 def passes(segs: list[dict], vs: list, lo: float, hi: float, late=()):
     """One final pass over [lo, hi) s of segs (each its own voice, vs as voices() gives) as device_pipeline commits
     it: final_rows, replace_sentences, put_seg_embs; late: (start, end) s of late rows there before."""
+    T().seg_emb = True  # synthetic opted-in storage fixture
     t0 = dt.datetime(2026, 10, 1, 10)
     at = lambda s: t0 + dt.timedelta(seconds=s)
     for a, b in late:
@@ -293,6 +294,7 @@ def test_a_dump_restore_renumbers_rows_and_never_mixes_them_up(tmp_path):
     iso = lambda s: core.iso(t0 + dt.timedelta(seconds=s))
     row = lambda i, a, dev: dict(id=i, start=iso(a), end=iso(a + 1), source=dev, text=i, speaker="S1")
     db.open_db(tmp_path / "live.db")
+    T().seg_emb = True  # seed a retained segment before the backup round trip
     c = db.conn()
     rows = [row("gone", 0, "mic"), row("A", 10, "mic"), row("B", 20, "other")]
     with db.tx():

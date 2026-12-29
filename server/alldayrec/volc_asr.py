@@ -18,7 +18,7 @@ import uuid
 import anyio
 import numpy as np
 
-from alldayrec import gain
+from alldayrec import alignment, gain
 
 URL = "wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_{mode}"
 RESOURCE = "volc.seedasr.sauc.duration"
@@ -66,8 +66,9 @@ def parse(data: bytes) -> dict:
 
 
 def utterances(payload: dict | None) -> list[dict]:
-    """The definite sentences of one answer: [{text, start_ms, end_ms, speaker?}]."""
+    """The definite sentences of one answer: [{text, start_ms, end_ms, speaker?, words?}]."""
     return [{"text": u["text"], "start_ms": u["start_time"], "end_ms": u["end_time"],
+             **({"words": words} if (words := alignment.provider_words(u.get("words"), u["text"], "start_time", "end_time")) else {}),
              **({"speaker": "SPEAKER_" + str(u["additions"]["speaker_id"])} if u.get("additions", {}).get("speaker_id") is not None else {})}
             for u in (payload or {}).get("result", {}).get("utterances", []) if u.get("definite", True)]
 

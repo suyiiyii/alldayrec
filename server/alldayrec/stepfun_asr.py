@@ -89,9 +89,24 @@ def spread(deltas: list[dict], end_ms: float | None = None) -> list[dict]:
                 step = (b - a) / len(run)
                 for k, x in enumerate(run):
                     x["start_time"], x["end_time"] = round(a + k * step), round(a + (k + 1) * step)
+                    x["_spread"] = True  # grouping only, never a measured character time
         out += run
         i = j
     return out
+
+
+def _append(seg: dict, d: dict, *, file_bound=False) -> None:
+    """Keep even untimed text in order so later offsets refer to the exact SSE wording.
+    A file job supplies speaker boundaries, not timings for the SSE text that replaced its words."""
+    text = d["delta"]
+    seg["text"] += text
+    a, b = d.get("start_time"), d.get("end_time")
+    token = {"text": text, "start_ms": None}
+    if not d.get("_spread") and a is not None and (b is None or b > a):
+        token["start_ms"] = a
+        if b is not None and (not file_bound or b <= seg["end_ms"]):
+            token["end_ms"] = b
+    seg.setdefault("_token_starts", []).append(token)
 
 
 def sentences(deltas: list[dict]) -> list[dict]:
@@ -102,19 +117,25 @@ def sentences(deltas: list[dict]) -> list[dict]:
         t, a, b = d.get("delta") or "", d.get("start_time"), d.get("end_time")
         if not t:
             continue
-        if cur and a is not None and a - cur["end_ms"] > GAP_MS:
+        if cur and a is not None and cur["end_ms"] is not None and a - cur["end_ms"] > GAP_MS:
             segs.append(cur)
             cur = None
         if cur is None:
             cur = {"text": "", "start_ms": a, "end_ms": b}
-        cur["text"] += t
-        cur["end_ms"] = b if b is not None else cur["end_ms"]
+        _append(cur, d)
+        if a is not None and cur["start_ms"] is None:
+            cur["start_ms"] = a
+        if b is not None:
+            cur["end_ms"] = b
+        elif a is not None:
+            # No measured end. Keep the sentence up to the last known point, never fill a duration.
+            cur["end_ms"] = max(a, cur["end_ms"] or a)
         if t.rstrip()[-1:] in END:
             segs.append(cur)
             cur = None
     if cur:
         segs.append(cur)
-    return [g for g in segs if g["text"].strip() and g["start_ms"] is not None]
+    return [g for g in segs if g["text"].strip() and g["start_ms"] is not None and g["end_ms"] is not None]
 
 
 def merge(deltas: list[dict], file_segs: list[dict]) -> list[dict]:
@@ -133,7 +154,7 @@ def merge(deltas: list[dict], file_segs: list[dict]) -> list[dict]:
         if best is None or dist(best) > REACH_MS:
             left.append(d)
         else:
-            best["text"] += d["delta"]
+            _append(best, d, file_bound=True)
     return sorted([g for g in turns if g["text"].strip()] + sentences(left), key=lambda g: g["start_ms"])
 
 

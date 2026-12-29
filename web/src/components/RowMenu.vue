@@ -122,7 +122,6 @@ async function fix(to: string, person_id?: string, check = false) {
       { conv: c.id, to, person_id, ...(check && { check }) },
     );
     r.speaker = to; // the live page's row; the conversation page loads again
-    r.music = undefined; // given to someone, a ♪ row is a voice (the server clears it too)
     emit("changed");
     toast(t(res.voiceprints ? "rowMenu.fixedLearn" : "rowMenu.fixed", { to: speakerLabel(to) }), {
       undo: () => void undo(r, res.undo, from, music),

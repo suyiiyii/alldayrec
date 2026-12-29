@@ -1,4 +1,4 @@
-"""Music detection (music.py): sentences it hears as music get no voiceprint and keep music 1 in the store; the model
+"""Music detection (music.py): sentences it hears as music can retain speech and music 1 in the store; the model
 itself on numpy-made audio, only where yamnet.onnx is (not in CI)."""
 import datetime as dt
 import sqlite3
@@ -24,21 +24,20 @@ class Dia:
         return (self.n,)
 
 
-def test_music_sentences_get_no_voiceprint(monkeypatch):
-    """A sentence heard as music: S?, no embed call, no diarist mark, music 1 on its row; it never joins a neighbour's
-    row (a song's S? next to a short S? sentence of a person)."""
+def test_music_annotation_does_not_veto_speech(monkeypatch):
+    """A background event cannot decide who spoke or suppress a voice."""
     from alldayrec import transcript
-    monkeypatch.setattr(transcript, "TURN_GAP_S", 1.0)  # the two S? rows would join without the music flag
+    monkeypatch.setattr(transcript, "TURN_GAP_S", 1.0)  # same geometry with music detection on or off
     x = np.zeros(10 * SR, np.int16)
     x[3 * SR:6 * SR] = 1000  # "music" here
     new = lambda: [dict(start_ms=a, end_ms=b, speaker="0", text=t) for a, b, t in
-                   [(0, 2000, "你好"), (3000, 5500, "啦啦啦"), (5600, 5800, "嗯"), (6500, 9000, "我们走吧")]]
+                   [(0, 2000, "你好"), (3000, 5500, "周五发定稿"), (5600, 5800, "嗯"), (6500, 9000, "我们走吧")]]
     segs, embedded = new(), []
     marks = label_sentences(Dia(), lambda y: embedded.append(len(y)) or np.ones(3), segs, x, lambda y: bool(y.any()))
-    assert [g["speaker"] for g in segs] == ["S1", "S?", "S?", "S1"] and [g.get("music") for g in segs] == [None, 1, None, None]
-    assert marks == [(1,), None, None, (2,)] and len(embedded) == 2
+    assert [g["speaker"] for g in segs] == ["S1", "S1", "S?", "S1"] and [g.get("music") for g in segs] == [None, 1, None, None]
+    assert marks == [(1,), (2,), None, (3,)] and len(embedded) == 3
     _, _, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, dt.datetime(2026, 10, 25, 9), 10.0, since=0.0, edge=0.0)
-    assert [(r["text"], r.get("music")) for r in rows] == [("你好", None), ("啦啦啦", 1), ("嗯", None), ("我们走吧", None)], rows
+    assert [(r["text"], r.get("music")) for r in rows] == [("你好", None), ("周五发定稿", 1), ("嗯", None), ("我们走吧", None)], rows
     label_sentences(Dia(), lambda y: np.ones(3), segs := new(), x)  # no music callable (the drafts, MUSIC_DETECT=0): as before
     assert [g["speaker"] for g in segs] == ["S1", "S1", "S?", "S1"]
 
@@ -345,3 +344,80 @@ def test_enroll_skips_music(tmp_path, monkeypatch):
         db.insert_sentences(t, [row(1), row(4)])
     anyio.run(voice_learning.enroll, "甲", [row(1, music=1), row(4)])
     assert cut == ["2026-10-25T10:00:04"] and db.people()["甲"][0] == 1
+
+
+def test_music_never_decides_turn_boundaries_or_identity():
+    from alldayrec.transcript import group_key
+    base = dt.datetime(2026, 10, 1, 8)
+    parts = [dict(start_ms=0, end_ms=1200, speaker="S1", text="明天"),
+             dict(start_ms=1210, end_ms=2300, speaker="S1", text="我负责发送定稿", engine_speaker="A")]
+    def rows():
+        return final_rows(parts, {"S1": "S1"}, base, 3, since=0, edge=0)[2]
+    before, = rows()
+    key = group_key(parts[1], 1)
+    parts[1]["music"] = 1
+    after, = rows()
+    assert after.pop("music") == 1
+    assert after == before and key is not None and group_key(parts[1], 1) == key
+
+
+def test_yamnet_annotation_uses_scene_model_with_distinct_input_levels(monkeypatch):
+    from alldayrec import sound
+    levels = []
+    class Session:
+        def run(self, _, inputs):
+            levels.append(float(np.mean(inputs["wav"])))
+            return [np.ones((1, 521), dtype=np.float32)]
+    monkeypatch.setattr(sound, "_session", lambda name: Session() if name == "yamnet" else pytest.fail(name))
+    x = np.full(SR // 2, 100, dtype=np.int16)
+    assert music.score(x) == 0
+    assert sound.scores("yamnet", x).shape == (1, 521)
+    assert levels == pytest.approx([.1, 100 / 32768])
+
+
+def test_recheck_permission_before_each_embedding(monkeypatch):
+    from alldayrec import transcript, voiceprints
+    calls = []
+    monkeypatch.setattr(voiceprints, "policy_allows_embed", lambda: not calls)
+    segs = [dict(start_ms=1000*i, end_ms=1000*i+900, speaker="A", text="ok") for i in range(3)]
+    result = transcript.voices(lambda y: calls.append(len(y)) or np.ones(3), segs, np.ones(3*SR, np.int16))
+    assert len(calls) == 1 and all(item[0][1] is None for item in result[1:])
+
+
+def test_clear_boundary_does_not_reembed_old_audio_or_block_new_speech(monkeypatch):
+    from alldayrec import transcript, voiceprints
+    monkeypatch.setattr(voiceprints, "policy_allows_embed", lambda: True)
+    x = np.repeat(np.array([1, 2], dtype=np.int16), SR)
+    segs = [dict(start_ms=0, end_ms=1000, text="old", speaker="A", _no_voice=True),
+            dict(start_ms=1000, end_ms=2000, text="new", speaker="B")]
+    seen = []
+    vs = transcript.voices(lambda y: seen.append(set(y)) or np.ones(4), segs, x,
+                           diarize=lambda *a: pytest.fail("whole-window inference crosses the clear boundary"))
+    assert seen == [{2}] and vs[0][0][1] is None
+
+
+def test_music_scores_saved_with_exact_capture_times(tmp_path, monkeypatch):
+    from alldayrec import alignment, sound, transcript, device_pipeline, voiceprints
+    db.open_db(tmp_path / "scores.db")
+    monkeypatch.setattr(voiceprints, "policy_allows_embed", lambda: True)
+    start = dt.datetime(2026, 10, 25, 9)
+    def clock(seconds):
+        return start + dt.timedelta(seconds=seconds if seconds < 1 else seconds + 600)
+    def detections(wav):
+        scores = np.zeros((1, 521), dtype=np.float32)
+        scores[0, 132], scores[0, 0] = .8, .25
+        return scores
+    monkeypatch.setattr(sound, "yamnet_scores", detections)
+    x = np.zeros(16000, np.int16)
+    parts = [dict(start_ms=0, end_ms=1000, speaker="S1", text="明天我来")]
+    vs = transcript.voices(lambda y: np.ones(3), parts, x, music=music.heard)
+    transcript.label(Dia(), parts, vs)
+    _, _, rows = final_rows(parts, {"S1": "S1"}, start, 1, since=0, edge=0, at=clock)
+    alignment.attach(rows, parts, clock, layer="final")
+    row, = rows
+    event, = row["processing"]["music_windows"]
+    assert row["music"] == 1 and row["speaker"] == "S1"
+    assert event["speech"] == pytest.approx(.25) and event["music"] == pytest.approx(.8)
+    assert event["end_ms"] - event["start_ms"] == 1000
+    emb, = device_pipeline.seg_embs("mic", parts, vs, clock)
+    assert emb[2] - emb[1] == 1000

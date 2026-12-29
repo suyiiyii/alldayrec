@@ -219,9 +219,14 @@ def _migrate_contacts_and_vault(vault_new: bool) -> None:
         if not vault_new:
             return
 
+        from alldayrec import voiceprints
+        policy = voiceprints.evaluate_policy()
+        if not (policy.allowed and policy.enabled and not policy.geo_blocked):
+            return
         # Group existing enrolled ledger rows by (name, conv) -> 1 vote per source conversation in voiceprint_vault
         grouped: dict[tuple[str, str | None], list[tuple[int, np.ndarray]]] = {}
-        for nm, conv, n_cnt, emb_b in c.execute("SELECT name, conv, n, e FROM enrolled").fetchall():
+        ledger = c.execute("SELECT name, conv, n, e FROM enrolled") if policy.allow_other else ()
+        for nm, conv, n_cnt, emb_b in ledger:
             if not nm or nm == "我" or _ANON_SPEAKER_RE.fullmatch(nm):
                 continue
             v = vec(emb_b)
@@ -246,7 +251,7 @@ def _migrate_contacts_and_vault(vault_new: bool) -> None:
 
         # Migrate owner-redimnet2.npz centroids if present on disk and not yet in vault
         owner_file = tenant.T().data / "owner-redimnet2.npz"
-        if owner_file.is_file():
+        if owner_file.is_file() and not owner_file.is_symlink():
             try:
                 with np.load(owner_file) as z:
                     for key in z.files:
@@ -338,11 +343,20 @@ def reports() -> list[dict]:
 
 # sentences
 
-S_COLS = ("id", "start", "end", "speaker", "speaker_confidence", "text", "source", "engine", "shown_at", "dictation", "music")
+D_COLS = ("id", "start", "end", "speaker", "speaker_confidence", "text", "source", "engine", "shown_at")
+_FINAL_COLS = D_COLS + ("dictation", "music")
+_EVIDENCE_COLS = ("words", "processing")
+S_COLS = _FINAL_COLS + _EVIDENCE_COLS
 
 
 def _sentence(r: sqlite3.Row) -> dict:
-    return {k: r[k] for k in S_COLS if r[k] is not None} | {"state": "final"}
+    fields = r.keys()
+    out = {k: r[k] for k in _FINAL_COLS if k in fields and r[k] is not None} | {"state": "final"}
+    # Read-only snapshots can predate these columns. Never synthesize evidence for such rows.
+    for key in _EVIDENCE_COLS:
+        if key in fields and r[key] is not None:
+            out[key] = json.loads(r[key])
+    return out
 
 
 def sentences(lo: str, hi: str, inclusive: bool = False, source: str | None = None) -> list[dict]:
@@ -456,6 +470,9 @@ def ms(s: str) -> int:
 
 def seconds(r: dict) -> float:
     """How long a row (or anything with ISO start and end) lasts, in seconds."""
+    if isinstance(r, dict) and isinstance(meta := r.get("processing"), dict):
+        if type(ms := meta.get("audio_ms")) is int and ms > 0:
+            return ms / 1000
     return (dt.datetime.fromisoformat(r["end"]) - dt.datetime.fromisoformat(r["start"])).total_seconds()
 
 
@@ -463,10 +480,15 @@ def put_seg_embs(c: sqlite3.Connection, source: str, rows: list[dict], ids: list
     """A pass's voiceprints (device_pipeline.seg_embs: each with its row's place in the pass's rows) beside the rows
     replace_sentences put in (ids: what it returned), none for a row it did not. False: none written (logged, a key
     already there too); the rows stay, for the voiceprints are only beside them."""
+    from alldayrec import voiceprints
+    if not tenant.T().seg_emb or not voiceprints.policy_allows_others():  # raw segments can include anyone
+        return False
+    cutoff = voiceprints.extraction_cutoff_ms()
     c.execute("SAVEPOINT seg_emb")
     try:
         c.executemany("INSERT INTO seg_emb VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                      [(*e[:8], ids[e[8]], e[9], rows[e[8]]["start"]) for e in embs if ids[e[8]] is not None])
+                      [(*e[:8], ids[e[8]], e[9], rows[e[8]]["start"]) for e in embs if ids[e[8]] is not None
+                       and (cutoff is None or e[1] > cutoff and ms(rows[e[8]]["start"]) > cutoff)])
     except Exception as e:
         if not c.in_transaction:  # SQLite dropped the whole transaction (disk full, I/O): the rows are gone too
             raise
@@ -482,7 +504,12 @@ def put_seg_embs(c: sqlite3.Connection, source: str, rows: list[dict], ids: list
 def insert_sentences(c: sqlite3.Connection, rows: list[dict]) -> list[int]:
     """Their rowids, in order."""
     q = f"INSERT INTO sentences ({','.join(S_COLS)}) VALUES ({','.join('?' * len(S_COLS))})"
-    rids = [c.execute(q, tuple(r.get(k) for k in S_COLS)).lastrowid for r in rows]
+    rids = []
+    for row in rows:
+        values = [row.get(k) for k in _FINAL_COLS]
+        values.extend(json.dumps(row[k], ensure_ascii=False, separators=(",", ":")) if row.get(k) is not None else None
+                      for k in _EVIDENCE_COLS)
+        rids.append(c.execute(q, values).lastrowid)
     search_index.index_sentences(c, ((rid, r.get("text"), r.get("start")) for rid, r in zip(rids, rows)))
     return rids
 
@@ -495,9 +522,6 @@ def processed(device: str, start_ms: int, end_ms: int, layer: str | None = None)
 
 def record_processed(t, device: str, ranges: list, layer: str):
     t.executemany("INSERT OR IGNORE INTO processed_audio VALUES (?,?,?,?)", [(device, a, b, layer) for a, b in ranges if b > a])
-
-
-D_COLS = S_COLS[:-2]  # a draft has no dictation, no music
 
 
 def drafts(lo: str, hi: str | None = None, source: str | None = None) -> list[dict]:
@@ -2609,8 +2633,14 @@ LIVE_VOICE = "(voices.device = 'live' OR voices.device = (SELECT c.device FROM c
 
 def voices() -> list[dict]:
     """Every voice with a voiceprint; live: LIVE_VOICE."""
+    from alldayrec import voiceprints
+    if not voiceprints.policy_allows_others():
+        return []
+    cutoff = voiceprints.extraction_cutoff_ms()
     return [{k: r[k] for k in V_COLS if r[k] is not None} | {"e": vec(r["e"]), "live": bool(r["live"])}
-            for r in conn().execute(f"SELECT *, {LIVE_VOICE} AS live FROM voices WHERE e IS NOT NULL")]
+            for r in conn().execute(f"SELECT *, {LIVE_VOICE} AS live FROM voices WHERE e IS NOT NULL"
+                                    " AND NOT EXISTS (SELECT 1 FROM conversation_aliases a WHERE a.old=voices.conv)")
+            if cutoff is None or (at := voiceprints.sample_ms(r["clip_start"], r["used"])) is not None and at > cutoff]
 
 
 def voiced_conversations() -> set[str]:
@@ -2618,6 +2648,9 @@ def voiced_conversations() -> set[str]:
 
 
 def insert_voices(c: sqlite3.Connection, vs: list[dict]):
+    from alldayrec import voiceprints
+    if not voiceprints.policy_allows_others():
+        return
     c.executemany(f"INSERT OR REPLACE INTO voices ({','.join(V_COLS)}) VALUES ({','.join('?' * len(V_COLS))})",
                   [tuple(blob(v[k]) if k == "e" and v.get(k) is not None else v.get(k) for k in V_COLS) for v in vs])
 
@@ -2628,8 +2661,17 @@ def apart() -> set[tuple[str, str]]:
 
 def people() -> dict[str, tuple[int, np.ndarray]]:
     """name: (sentences that taught it, its voiceprints k x dim: bank.samples; not made yet for these n: the mean)."""
+    from alldayrec import voiceprints
+    if not voiceprints.policy_allows_others():
+        return {}
+    # The sweeper can lag. Never match a legacy cache still containing an expired vote.
+    excluded = voiceprints.expired_sources("other")
     out = {}
     for name, n, e, sn, s in conn().execute("SELECT p.name, p.n, p.e, s.n, s.e FROM people p LEFT JOIN people_samples s ON s.name = p.name"):
+        if name in excluded:
+            if pooled := voiceprints.vault_pool_mean(name):
+                out[name] = (pooled[0], pooled[1][None])
+            continue
         m = vec(e)
         out[name] = (n, vec(s).reshape(-1, len(m)) if sn == n else m[None])
     return out

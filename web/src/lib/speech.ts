@@ -40,7 +40,7 @@ export function matchSpeech(c: SpeechSource, ref: SpeechQuote | NameQuote, name:
   const deviceRows = c.rows.filter((r) => !c.device || !r.source || r.source === c.device);
   const rows = deviceRows.filter((r) => r.text);
   const live = (r: Row) =>
-    !r.music && !inSpans(r, c.summary?.media_spans) && !inSpans(r, c.summary?.broadcast_spans);
+    !inSpans(r, c.summary?.media_spans) && !inSpans(r, c.summary?.broadcast_spans);
   // hints.check and latest_speech keep the first 80 and 100 Unicode characters respectively.
   const matches = rows.filter(
     (r) =>

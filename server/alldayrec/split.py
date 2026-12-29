@@ -45,8 +45,8 @@ import urllib.request
 
 import anyio
 
-from alldayrec import db, late_merge, late_store, summary, threads, ws
-from alldayrec.conversations import IGNORE
+from alldayrec import db, late_merge, late_store, summary, threads, voiceprints, ws
+from alldayrec.conversations import counts_as_speech, IGNORE
 from alldayrec.core import conversation_rows, enqueue_summary
 from alldayrec.tenant import T
 
@@ -145,7 +145,7 @@ def snap(rows: list[dict], cuts: list[dict]) -> list[dict]:
 
 
 def speech(rows: list[dict]) -> float:
-    return sum(db.seconds(r) for r in rows if r.get("speaker") not in IGNORE)
+    return sum(db.seconds(r) for r in rows if counts_as_speech(r))
 
 
 def keep(rows: list[dict], cuts: list[dict]) -> list[dict]:
@@ -267,7 +267,8 @@ def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[di
         # each part keeps the voiceprints of the labels it holds, recounted on its own rows (voices_loop recomputes only
         # recent conversations); a pin keeping a voice apart holds in every part with that label
         labels = [{r.get("speaker") for r in p["sentences"]} for p in parts]
-        old = [dict(v) for v in t.execute("SELECT * FROM voices WHERE conv = ?", (cid,))]
+        permitted = voiceprints.policy_allows_others() and voiceprints.may_extract_at(c["start"])
+        old = [dict(v) for v in t.execute("SELECT * FROM voices WHERE conv = ?", (cid,))] if permitted else []
         t.execute("DELETE FROM voices WHERE conv = ?", (cid,))
         for v in old:
             for pid, p, ls in zip(ids, parts, labels):
@@ -336,8 +337,13 @@ def unsplit(parts: list[dict], walls: list[str], undone: list[str], revisions: l
     gone); nothing when a part changed since revisions."""
     device, kept, gone, grown = parts[0]["device"], [parts[0]], [], set()
     with db.tx() as t:
-        voices = lambda cid: {r["label"]: db.vec(r["e"]) for r in t.execute("SELECT label, e FROM voices WHERE conv = ? AND e IS NOT NULL",
-                                                                            (cid,)) if late_merge.ANON.fullmatch(r["label"] or "")}
+        def voices(part):
+            if not voiceprints.policy_allows_others() or not voiceprints.may_extract_at(part["start"]):
+                return {}
+            return {r["label"]: db.vec(r["e"]) for r in t.execute(
+                "SELECT label, e FROM voices WHERE conv = ? AND e IS NOT NULL", (part["id"],))
+                if late_merge.ANON.fullmatch(r["label"] or "")}
+
         if any(db.resolve_conversation(p["id"]) != p["id"] or db.kv(f"conversation_revision:{p['id']}") != r
                for p, r in zip(parts, revisions)):
             return [], []
@@ -350,9 +356,9 @@ def unsplit(parts: list[dict], walls: list[str], undone: list[str], revisions: l
             # before a new S2 that is not p's S2. A label with no close voiceprint gets a new number: one person under
             # two labels can be merged later, two people under one cannot be told apart again.
             early = kept[-1]
-            target = voices(early["id"])
+            target = voices(early)
             used = {r["speaker"] for r in db.conversation_sentences(early) if r.get("speaker")} | set(target)
-            mapping = late_merge.label_map(p["participants"], voices(p["id"]), target, used)
+            mapping = late_merge.label_map(p["participants"], voices(p), target, used)
             late_merge.remap_rows(t, p, mapping)
             late_merge.merge(t, early, p, mapping)
             t.execute("DELETE FROM walls WHERE device = ? AND at = ?", (device, at))

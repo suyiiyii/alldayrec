@@ -63,14 +63,22 @@ def _session(name: str):
     return infer.session(MODELS[name]["file"], 1)
 
 
+def yamnet_scores(wav: np.ndarray) -> np.ndarray:
+    """Float samples at the caller's level. The model is shared, never the tenant's samples."""
+    name = "yamnet"
+    session = _session(name)
+    step = YAMNET_CALL * MODELS[name]["hop"]
+    n = len(windows(name, len(wav)))
+    return np.concatenate([session.run(None, {"wav": wav[a:a + step + 15600 - MODELS[name]["hop"]]})[0][:YAMNET_CALL]
+                           for a in range(0, max(len(wav), 1), step)])[:n]
+
+
 def scores(name: str, x: np.ndarray) -> np.ndarray:
     """int16 samples -> the model's scores, len(windows(name, len(x))) x classes float32: compute.Local's scene."""
-    s, f = _session(name), x.astype(np.float32) / 32768
-    if name == "yamnet":  # in calls of YAMNET_CALL frames, each with the next frame's overlap: the same frames as one call
-        step = YAMNET_CALL * MODELS[name]["hop"]
-        n = len(windows(name, len(x)))
-        return np.concatenate([s.run(None, {"wav": f[a:a + step + 15600 - MODELS[name]["hop"]]})[0][:YAMNET_CALL]
-                               for a in range(0, max(len(f), 1), step)])[:n]
+    f = x.astype(np.float32) / 32768
+    if name == "yamnet":
+        return yamnet_scores(f)
+    s = _session(name)
     # a window under MN10_MIN (a hole of a few ms) zero-padded, as YAMNet's own framing pads
     return np.stack([s.run(None, {"wav": np.pad(f[a:a + n], (0, max(0, MN10_MIN - n)))[None]})[0].reshape(-1)
                      for a, n in windows(name, len(x))])

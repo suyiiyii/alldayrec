@@ -11,7 +11,7 @@ import numpy as np
 
 from alldayrec import compute, infer
 from alldayrec.diarist import distinct_tracks
-from alldayrec.segmenter import SR
+from alldayrec.segmenter import SR, sample_edge
 
 
 log = logging.getLogger("live")
@@ -281,14 +281,18 @@ def track_key(g, piece):
 def group_key(g, piece):
     if "track" in g:
         return None if g.get("pyannote_reviewed") else ("track", piece, g["track"])
-    if g.get("engine_speaker") and not g.get("music") and not g.get("split"):
+    if g.get("engine_speaker") and not g.get("split"):
         return (piece, g["engine_speaker"])
     return None
 
 
-def is_music(music, y: np.ndarray, errors: list[tuple[float, Exception]] | None = None) -> bool:
+def is_music(music, y: np.ndarray, errors: list[tuple[float, Exception]] | None = None, *, segment=None) -> bool:
     try:
-        return music(y)
+        heard, scores = compute.music_evidence(music, y)
+        if scores is not None and segment is not None:
+            start = segment["start_ms"]
+            segment["_music_window"] = {**scores, "start_ms": start, "end_ms": start + len(y) * 1000 / SR}
+        return heard
     except Exception as e:
         if errors is not None:
             errors.append((len(y) / SR, e))
@@ -317,7 +321,7 @@ def _fallback_anon_label(eng_spk, mapping: dict[str, str]) -> str | None:
 
 
 def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diarize=None, trace=None) -> list:
-    """label_sentences' voiceprints, the diarist untouched: per sentence None (too short to embed, or music: music 1)
+    """label_sentences' voiceprints, the diarist untouched: per sentence None (too short to embed)
     or its parts (split_speakers) each with the voiceprint dia.add takes. A sentence with no samples in x is too short.
     music failing on a sentence's samples (the service's 400, 413 or 422: compute.py) is music not heard: as with
     MUSIC_DETECT=0, never the piece failed and its engine call made again, and failures within a piece are summarised
@@ -331,7 +335,18 @@ def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diari
     embed_allowed = (embed is not None) and voiceprints.policy_allows_embed()
     degraded = not embed_allowed
     anon_map: dict[str, str] = {}
-    tracks = _tracked_parts(segs, x, diarize, trace) if (diarize and embed_allowed) else {}
+    # The diarizer and the turn detector may inspect surrounding audio. Do not send a window
+    # that spans a clearing boundary to either. Eligible individual utterances still work.
+    restricted = any(g.get("_no_voice") for g in segs)
+    if restricted:
+        turns = None
+    tracks = _tracked_parts(segs, x, diarize, trace) if (diarize and embed_allowed and not restricted) else {}
+
+    def checked_embed(samples):
+        if not voiceprints.policy_allows_embed():
+            raise compute.InferDegraded("embed", "not authorized")
+        return embed(samples)
+
     try:
         for i, g in enumerate(segs):
             a, b = g["start_ms"] / 1000, g["end_ms"] / 1000
@@ -339,24 +354,29 @@ def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diari
             short = b - a < 0.3 or not len(y)
             if not short and music:
                 music_checked += 1
-                if is_music(music, y, music_errors):
+                if is_music(music, y, music_errors, segment=g):
                     g["music"] = 1
-            if (short and i not in tracks) or g.get("music"):
+            if short and i not in tracks:
                 out.append(None)
                 continue
-            if degraded:
+            if degraded or g.get("_no_voice"):
                 p = {**g}
                 if lbl := _fallback_anon_label(p.get("engine_speaker"), anon_map):
                     p["_degraded_speaker"] = lbl
                 out.append([(p, None)])
                 continue
             if i in tracks:
+                # Track parts were made before the independent acoustic annotation.
                 parts = tracks[i]
+                for part in parts:
+                    for key in ("music", "_music_window"):
+                        if key in g:
+                            part[key] = g[key]
             elif diarize and g.get("words") and not _word_bounds(g, len(x) * 1000 / SR):
                 parts = [g]  # no usable boundaries: keep the engine text intact
             else:
                 try:
-                    parts = split_speakers(g, x, embed, turns)
+                    parts = split_speakers(g, x, checked_embed, turns)
                 except compute.InferDegraded:
                     degraded = True
                     parts = [g]
@@ -374,7 +394,7 @@ def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diari
                     es.append(None)
                 else:
                     try:
-                        es.append(embed(y))
+                        es.append(checked_embed(y))
                     except compute.InferDegraded:
                         degraded = True
                         if lbl := _fallback_anon_label(p.get("engine_speaker"), anon_map):
@@ -389,7 +409,7 @@ def voices(embed, segs: list[dict], x: np.ndarray, music=None, turns=None, diari
 def label(dia, segs: list[dict], vs: list) -> list:
     """Speaker labels from the conversation clustering, in time order, of segs and their voices(); returns the diarist
     mark after each sentence (None when too short to embed) so a pass can take back the sentences it leaves open. A
-    sentence voices() heard as music, or too short, gets S?. A sentence two people said (split_speakers) becomes its
+    sentence too short to label gets S?. Music can accompany speech. A sentence two people said becomes its
     parts in segs, in place, each with `split` (its place, 1 on) and a label of its own."""
     marks, out = [], []
     for g, v in zip(segs, vs):
@@ -467,10 +487,14 @@ def final_rows(segs: list[dict], names: dict, t0: dt.datetime, win_s: float, con
     inside the window jumps it). `edge` is how close to the window end a row may end: 0 when the window ends in
     a pause the VAD saw.
     """
+    at = at or (lambda s: t0 + dt.timedelta(seconds=s))
     rows = []
     for g in sorted(segs, key=lambda g: g["start_ms"]):
         a, b, who = g["start_ms"] / 1000, g["end_ms"] / 1000, names[g["speaker"]]
-        if rows and rows[-1]["speaker"] == who and rows[-1]["music"] == g.get("music") and a - rows[-1]["b"] < TURN_GAP_S:
+        if (rows and who != "S?" and rows[-1]["speaker"] == who and a - rows[-1]["b"] < TURN_GAP_S
+                and abs((at(a) - sample_edge(at, rows[-1]["b"], end=True)).total_seconds()
+                        - (a - rows[-1]["b"])) <= .001):
+            rows[-1]["music"] = rows[-1]["music"] or g.get("music")
             rows[-1]["b"], rows[-1]["text"] = b, rows[-1]["text"] + g["text"]
             rows[-1]["segs"].append(g)
         else:
@@ -479,10 +503,9 @@ def final_rows(segs: list[dict], names: dict, t0: dt.datetime, win_s: float, con
     keep = [r for r in rows if r["a"] >= lo - 0.05]  # turns are clipped to `since` by the caller
     cut = next((i for i, r in enumerate(keep) if r["b"] > hi), len(keep))
     to = keep[cut]["a"] if cut < len(keep) else hi
-    at = at or (lambda s: t0 + dt.timedelta(seconds=s))
     went = [r for r in keep[:cut] if r["text"].strip()]
     out = [dict(id="f" + at(r["a"]).strftime("%Y%m%d%H%M%S%f")[:17], start=at(r["a"]).isoformat(timespec="milliseconds"),
-                end=at(r["b"]).isoformat(timespec="milliseconds"), speaker=r["speaker"], text=r["text"].strip(),
+                end=sample_edge(at, r["b"], end=True).isoformat(timespec="milliseconds"), speaker=r["speaker"], text=r["text"].strip(),
                 speaker_confidence=_row_confidence(r["segs"], r["speaker"], conf), state="final") | ({"music": 1} if r["music"] else {})
            for r in went]
     for r in rows:

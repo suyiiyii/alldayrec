@@ -6,7 +6,7 @@ POST /embed, /music, /segment and /scene/<model> (one of SOUND_MODEL's, sound.py
 samples (application/octet-stream), or float32 ones at int16's scale (F32, application/x-f32le: a device's calibrated
 audio, gain.py; finite, else 400), at most MAX_S s, /segment SEG_S, else 413, with "Authorization: Bearer
 $INFER_TOKEN"; samples the model will not take (onnxruntime's InvalidArgument) 422, like 413 the call's, not the
-service's failure; the answer {"embedding": [192 floats]}, {"music": bool}, {"frames": [589 x 7 floats]} (pyannote's
+service's failure; the answer {"embedding": [192 floats]}, {"music": bool} with optional class means, score, threshold and model in scores, {"frames": [589 x 7 floats]} (pyannote's
 log-probabilities, transcript.segment) or {"shape": [frames, classes], "scores": base64 float16} (sound.encode; one
 call at a time, threads.SOUND).
 GET /health: {"ok": true}, with the token also its model files' sha256, compute.DIM, formats (the bodies it takes: the
@@ -94,7 +94,10 @@ async def embed(request: Request):
 
 @app.post("/music")
 async def music_(request: Request):
-    return await run("music", request, lambda x: {"music": bool(state["compute"].music(x))})
+    def classify(x):
+        detected, scores = compute.music_evidence(state["compute"].music, x)
+        return {"music": detected, **({"scores": scores} if scores is not None else {})}
+    return await run("music", request, classify)
 
 
 @app.post("/segment")

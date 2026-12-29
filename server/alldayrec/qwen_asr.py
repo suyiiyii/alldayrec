@@ -17,7 +17,7 @@ import wave
 import anyio
 import numpy as np
 
-from alldayrec import gain
+from alldayrec import alignment, gain
 from alldayrec import net
 
 MODEL = os.environ.get("QWEN_ASR_MODEL") or "qwen-audio-3.1-asr-flash-filetrans"
@@ -56,9 +56,11 @@ def sentences(transcripts: list[dict]) -> list[dict]:
         for s in t.get("sentences", []):
             if not s.get("text", "").strip():
                 continue
-            words = [{"start_ms": w["begin_time"], "end_ms": w["end_time"], "text": w.get("text", "") + (w.get("punctuation") or "")}
-                     for w in s.get("words") or []]
-            out.append({"start_ms": s["begin_time"], "end_ms": min(s["end_time"], words[-1]["end_ms"]) if words else s["end_time"],
+            words = alignment.provider_words(s.get("words"), s["text"], "begin_time", "end_time")
+            end = s["end_time"]
+            if words and isinstance(words[-1]["end_ms"], (int, float)) and words[-1]["end_ms"] > s["begin_time"]:
+                end = min(end, words[-1]["end_ms"])
+            out.append({"start_ms": s["begin_time"], "end_ms": end,
                         "text": s["text"], "speaker": None if s.get("speaker_id") is None else f"SPEAKER_{s['speaker_id']}",
                         **({"words": words} if words else {})})
     return out
