@@ -13,6 +13,7 @@ from alldayrec import hints
 from alldayrec import live
 from alldayrec import late_store
 from alldayrec import place
+from alldayrec import push_dispatch
 from alldayrec import recap
 from alldayrec import split
 from alldayrec import speakers
@@ -138,6 +139,8 @@ async def summarize_loop(gate_tg=None):
             ws.note(f"对话 {c['start'][11:19]} 的摘要" + (f"：{res['title']}" if res["status"] == "done" else f"生成失败：{res['error']}"),
                  "state" if res["status"] == "done" else "error")
             await ws.broadcast({"type": "summary", **res})
+            if res["status"] == "done":
+                await push_dispatch.emit_for_summary(c, res)
             if res["status"] == "done" and episodes.enabled():
                 try:
                     await episodes.evaluate_settled_after_summary(c)
