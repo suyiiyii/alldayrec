@@ -45,7 +45,8 @@ class RunnerTests: XCTestCase {
 
   func testMicKillRecoveryLaunchActions() {
     XCTAssertEqual(MicKillRecovery.launchAction(wasActive: false, source: "mic", hasCredentials: true, foreground: true), .none)
-    XCTAssertEqual(MicKillRecovery.launchAction(wasActive: true, source: "ble", hasCredentials: true, foreground: true), .none)
+    XCTAssertEqual(MicKillRecovery.launchAction(wasActive: true, source: "ble", hasCredentials: true, foreground: true), .restoreBLE)
+    XCTAssertEqual(MicKillRecovery.launchAction(wasActive: true, source: "ble", hasCredentials: false, foreground: true), .clearStale)
     XCTAssertEqual(MicKillRecovery.launchAction(wasActive: true, source: "mic", hasCredentials: false, foreground: true), .clearStale)
     XCTAssertEqual(MicKillRecovery.launchAction(wasActive: true, source: "mic", hasCredentials: true, foreground: true), .autoRecoverNow)
     XCTAssertEqual(MicKillRecovery.launchAction(wasActive: true, source: "mic", hasCredentials: true, foreground: false), .deferUntilForeground)

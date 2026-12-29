@@ -1289,19 +1289,73 @@ abstract class AppLocalizations {
   /// No description provided for @serverAddress.
   ///
   /// In zh, this message translates to:
-  /// **'地址'**
+  /// **'服务器地址'**
   String get serverAddress;
+
+  /// No description provided for @connectServer.
+  ///
+  /// In zh, this message translates to:
+  /// **'连接服务器'**
+  String get connectServer;
+
+  /// No description provided for @connectAction.
+  ///
+  /// In zh, this message translates to:
+  /// **'连接'**
+  String get connectAction;
+
+  /// No description provided for @connectionRequired.
+  ///
+  /// In zh, this message translates to:
+  /// **'请先连接服务器'**
+  String get connectionRequired;
+
+  /// No description provided for @uploadsPaused.
+  ///
+  /// In zh, this message translates to:
+  /// **'上传已暂停，连接后可继续。'**
+  String get uploadsPaused;
+
+  /// No description provided for @noMicInput.
+  ///
+  /// In zh, this message translates to:
+  /// **'未检测到麦克风声音，请检查静音设置或音频输入。'**
+  String get noMicInput;
+
+  /// No description provided for @invalidServer.
+  ///
+  /// In zh, this message translates to:
+  /// **'请输入完整的 HTTP 或 HTTPS 地址。'**
+  String get invalidServer;
+
+  /// No description provided for @tokenRequired.
+  ///
+  /// In zh, this message translates to:
+  /// **'请输入访问令牌。'**
+  String get tokenRequired;
+
+  /// No description provided for @hideToken.
+  ///
+  /// In zh, this message translates to:
+  /// **'隐藏令牌'**
+  String get hideToken;
+
+  /// No description provided for @showToken.
+  ///
+  /// In zh, this message translates to:
+  /// **'显示令牌'**
+  String get showToken;
 
   /// No description provided for @serverHint.
   ///
   /// In zh, this message translates to:
-  /// **'http://100.x.y.z:8770 或 https://your.server'**
+  /// **'https://example.com'**
   String get serverHint;
 
   /// No description provided for @scanToSignIn.
   ///
   /// In zh, this message translates to:
-  /// **'扫码登录'**
+  /// **'扫码连接'**
   String get scanToSignIn;
 
   /// No description provided for @deviceName.
@@ -2453,31 +2507,31 @@ abstract class AppLocalizations {
   /// No description provided for @consentTitle.
   ///
   /// In zh, this message translates to:
-  /// **'开始之前'**
+  /// **'欢迎使用 AllDayRec'**
   String get consentTitle;
 
   /// No description provided for @consentServer.
   ///
   /// In zh, this message translates to:
-  /// **'录音和运行日志只发到你自己填的服务器。'**
+  /// **'录音和运行日志仅发送至你连接的服务器。'**
   String get consentServer;
 
   /// No description provided for @consentEngines.
   ///
   /// In zh, this message translates to:
-  /// **'这台服务器可能按它的配置，把音频交给语音识别服务、把文字交给大模型服务处理。'**
+  /// **'服务器可能使用第三方服务转写音频、分析文本。'**
   String get consentEngines;
 
   /// No description provided for @consentBackground.
   ///
   /// In zh, this message translates to:
-  /// **'开始录音后会一直录：App 在后台、锁屏时也在录，直到你停止。'**
+  /// **'录音会在后台和锁屏时继续，直到手动停止。'**
   String get consentBackground;
 
   /// No description provided for @consentPeople.
   ///
   /// In zh, this message translates to:
-  /// **'录音前请告知身边的人。'**
+  /// **'录音前，请先告知在场人员。'**
   String get consentPeople;
 
   /// No description provided for @consentAgree.
@@ -2501,13 +2555,13 @@ abstract class AppLocalizations {
   /// No description provided for @micDisclosureTitle.
   ///
   /// In zh, this message translates to:
-  /// **'用麦克风持续录音'**
+  /// **'麦克风权限'**
   String get micDisclosureTitle;
 
   /// No description provided for @micDisclosureBody.
   ///
   /// In zh, this message translates to:
-  /// **'AllDayRec 会用这台手机的麦克风持续录音：开始后一直录，App 在后台、锁屏时也在录，直到你停止。录音只发到你自己填的服务器。\n\n接下来系统会询问麦克风权限。'**
+  /// **'AllDayRec 使用麦克风录音。录音会在后台和锁屏时继续，直到手动停止。音频仅发送至你连接的服务器。'**
   String get micDisclosureBody;
 
   /// No description provided for @micDisclosureGo.
@@ -2741,13 +2795,13 @@ abstract class AppLocalizations {
   /// No description provided for @telemetryConsentTitle.
   ///
   /// In zh, this message translates to:
-  /// **'参与匿名崩溃与性能诊断'**
+  /// **'分享匿名崩溃与性能诊断'**
   String get telemetryConsentTitle;
 
   /// No description provided for @telemetryConsentBody.
   ///
   /// In zh, this message translates to:
-  /// **'仅发送去隐私后的崩溃堆栈与基础运行诊断，不含录音、文字、人名或服务器地址；随时可在设置中关闭或预览原文。'**
+  /// **'不含录音、转写、人名或服务器地址。可在设置中预览或关闭。'**
   String get telemetryConsentBody;
 
   /// No description provided for @telemetrySection.

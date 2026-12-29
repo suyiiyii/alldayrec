@@ -443,6 +443,7 @@ String nativeText(BuildContext context, Object? v) {
     'dfuRefused' => l.dfuRefused(detail),
     'dfuDropped' => l.dfuDropped,
     'dfuNoBootloader' => l.dfuNoBootloader,
+    'connectionRequired' => l.connectionRequired,
     'permission' => l.errPermission,
     'notStarted' => l.errNotStarted,
     'notConnected' => l.errNotConnected,
@@ -797,5 +798,29 @@ class MicRecoveryBanner extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+bool showMicWarning(Map status) =>
+    status['running'] == true && status['source'] == 'mic' &&
+    status['micRetrying'] != true && (status['micQuietMs'] as num? ?? 0) >= 5000;
+
+class MicWarning extends StatelessWidget {
+  const MicWarning({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final ink = dark ? const Color(0xffffdfa0) : const Color(0xff714500);
+    return Semantics(liveRegion: true, child: ColoredBox(
+      color: dark ? const Color(0xff473518) : const Color(0xfffff2d6),
+      child: Padding(padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+        child: Row(children: [
+          Icon(Icons.mic_off_outlined, color: ink, size: 21),
+          const SizedBox(width: 12),
+          Expanded(child: Text(AppLocalizations.of(context).noMicInput,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: ink))),
+        ])),
+    ));
   }
 }

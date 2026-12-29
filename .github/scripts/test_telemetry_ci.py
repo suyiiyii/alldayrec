@@ -83,8 +83,6 @@ class TelemetryCiTests(unittest.TestCase):
             "LR_TELEMETRY_DSN": dsn,
             "LR_TELEMETRY_HEARTBEAT_URL": "https://relay.example.invalid/api/v1/heartbeat",
             "LR_PRIVACY_POLICY_URL": "https://docs.example.invalid/privacy",
-            "LR_PRIVACY_POLICY_URL_ZH": "https://docs.example.invalid/privacy-zh",
-            "LR_PRIVACY_POLICY_URL_EN": "https://docs.example.invalid/privacy-en",
         }
         defines, flags = collect_build_defines(env, default_channel="github_apk", allow_injection=True)
         self.assertEqual(
@@ -95,8 +93,6 @@ class TelemetryCiTests(unittest.TestCase):
                 "--dart-define=LR_TELEMETRY_CHANNEL=github_apk",
                 "--dart-define=LR_TELEMETRY_ENV=production",
                 "--dart-define=LR_PRIVACY_POLICY_URL=https://docs.example.invalid/privacy",
-                "--dart-define=LR_PRIVACY_POLICY_URL_ZH=https://docs.example.invalid/privacy-zh",
-                "--dart-define=LR_PRIVACY_POLICY_URL_EN=https://docs.example.invalid/privacy-en",
             ],
         )
         self.assertTrue(flags["telemetry_configured"])

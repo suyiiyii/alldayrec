@@ -19,6 +19,54 @@ class UploaderTest {
     @get:Rule val tmp = TemporaryFolder()  // deleted after each test, failed or not
     private fun f(start: Long, dev: String = "LR-EMU-BEEF") = File("$start@$dev.ogg")
 
+    @Test fun foregroundUploadAndRelinkRecheckCredentialsOnDelivery() {
+        val values = mutableMapOf<String, String>()
+        val prefs = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
+            if (method.name == "getString") values[args[0] as String] else null
+        } as SharedPreferences
+        assertEquals(null, prefs.uploadTarget())
+        values["server"] = "example.com"
+        values["token"] = "test"
+        assertEquals(null, prefs.uploadTarget())
+        values["server"] = "https://example.com"
+        assertEquals("https://example.com", prefs.uploadTarget()?.server)
+        values.remove("token")  // logout between request and service delivery
+        assertEquals(null, prefs.uploadTarget())
+        values["token"] = " "
+        assertEquals(null, prefs.uploadTarget())
+        values.clear()
+        assertEquals(null, prefs.uploadTarget())
+    }
+
+    @Test fun unconfiguredQueueKeepsAudio() {
+        val prefs = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, _, _ -> null } as SharedPreferences
+        val dir = tmp.newFolder()
+        val file = File(dir, "1000.ogg").apply { writeBytes(ByteArray(32)) }
+        for (bad in listOf("", "host", "https://", "http:///path", "ftp://example.com")) {
+            assertEquals(null, UploadTarget.from(bad, "test"))
+        }
+        assertEquals(null, UploadTarget.from("https://example.com", ""))
+        val up = Uploader(prefs, dir, "", "test", "phone", null).apply { start() }
+        try {
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (up.note == null && System.nanoTime() < until) Thread.sleep(10)
+            assertEquals("connectionRequired", up.note?.get("code"))
+            assertEquals(32L, file.length())
+            assertEquals(0, up.sent)
+        } finally { up.running = false; up.join(2000) }
+    }
+
+    @Test fun silentMic() {
+        val mic = MicInput(16000)
+        val quiet = ByteArray(640) { if (it % 2 == 0) 1 else 0 }
+        repeat(249) { mic.observe(quiet, quiet.size) }
+        assertEquals(4980, mic.quietMs)
+        mic.observe(quiet, quiet.size)
+        assertEquals(5000, mic.quietMs)
+        mic.observe(byteArrayOf(-2, -1), 2)
+        assertEquals(0, mic.quietMs)
+    }
+
     @Test fun batch() {
         val now = (0 until 3).map { f(1_000_000L + it * 1000) }
         assertEquals(now, Uploader.batch(now + f(900_000)))  // the backlog piece is older: not in it
@@ -62,7 +110,7 @@ class UploaderTest {
                 c.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
             } } catch (_: Exception) {}
         }.start()
-        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "", "phone", null).apply { start() }
+        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "test", "phone", null).apply { start() }
         try {
             assertEquals("/api/chunks?device=D3200-0A0B&start=1000&hold=500", got.poll(5, TimeUnit.SECONDS))
             assertEquals("/api/hold/release?device=D3200-0A0B", got.poll(5, TimeUnit.SECONDS))
@@ -91,7 +139,7 @@ class UploaderTest {
                 c.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
             } } catch (_: Exception) {}
         }.start()
-        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "", "phone", null).apply { start() }
+        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "test", "phone", null).apply { start() }
         try {
             assertEquals(listOf(900_000L, 1000L, 61_000L).map { "/api/chunks?device=D3200-0A0B&start=$it" },
                          List(3) { got.poll(5, TimeUnit.SECONDS) })
@@ -128,7 +176,7 @@ class UploaderTest {
                 c.getOutputStream().write("HTTP/1.1 $code X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
             } } catch (_: Exception) {}
         }.start()
-        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "", "phone", null).apply { start() }
+        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "test", "phone", null).apply { start() }
         try {
             val until = System.currentTimeMillis() + 15_000
             while (kv.isNotEmpty() && System.currentTimeMillis() < until) Thread.sleep(100)
@@ -173,7 +221,7 @@ class UploaderTest {
             } } catch (_: Exception) {}
         }.start()
         val slicer = Slicer(dir, 1, 20, 60).also { RecorderService.slicer = it }
-        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "", "phone", null).apply { start() }
+        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "test", "phone", null).apply { start() }
         fun sent(start: Long) {  // gone from the queue: taken, and its answer applied
             val f = File(dir, "$start.ogg").apply { writeBytes(ByteArray(64)) }
             val until = System.currentTimeMillis() + 5000
@@ -242,7 +290,7 @@ class UploaderTest {
                 c.getOutputStream().write("HTTP/1.1 $code X\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray())
             } } catch (_: Exception) {}
         }.start()
-        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "", "phone", null).apply { start() }
+        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "test", "phone", null).apply { start() }
         try {
             assertEquals("400 /api/chunks?device=phone&start=1000&capture_gain_db=0", got.poll(5, TimeUnit.SECONDS))
             assertEquals("stopped: no second try", null, got.poll(3, TimeUnit.SECONDS))

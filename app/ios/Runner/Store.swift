@@ -675,18 +675,20 @@ struct MicInterruptNotice: Equatable {
   }
 }
 
-/// Persisted active phone-microphone recovery decision at launch (after iOS reclaims the app in the background).
+/// Persisted recording recovery decision at launch (after iOS reclaims the app in the background).
 enum MicKillRecovery {
   enum LaunchAction: Equatable {
     case none
     case clearStale
+    case restoreBLE
     case autoRecoverNow
     case deferUntilForeground
   }
 
   static func launchAction(wasActive: Bool, source: String?, hasCredentials: Bool, foreground: Bool) -> LaunchAction {
-    guard wasActive, source != "ble" else { return .none }
+    guard wasActive else { return .none }
     guard hasCredentials else { return .clearStale }
+    if source == "ble" { return .restoreBLE }
     return foreground ? .autoRecoverNow : .deferUntilForeground
   }
 
@@ -760,5 +762,33 @@ extension Store {
       i -= 1
     }
     return nil
+  }
+}
+
+/// The queue reads one immutable snapshot so a server change cannot mix two accounts.
+struct UploadTarget: Equatable {
+  let server: String
+  let token: String
+
+  init?(_ server: String?, _ token: String?) {
+    guard let server, let token, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          server.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+          let u = URLComponents(string: server), ["https", "http"].contains(u.scheme?.lowercased() ?? ""),
+          let host = u.host, !host.isEmpty, u.user == nil, u.password == nil,
+          u.fragment == nil, u.query == nil, (1...65535).contains(u.port ?? 443), u.url != nil else { return nil }
+    self.server = server
+    self.token = token
+  }
+}
+
+/// Continuous time below -85 dBFS, independent of slice duration and UI polling.
+struct MicInput {
+  private var quietSamples = 0
+  var quietMs: Int { quietSamples / 16 } // resampled 16 kHz mono
+
+  mutating func observe(_ pcm: UnsafeBufferPointer<Float>) {
+    guard !pcm.isEmpty else { return }
+    let energy = pcm.reduce(Float.zero) { $0 + $1 * $1 }
+    quietSamples = energy < Float(pcm.count) * 3.16228e-9 ? min(80000, quietSamples + pcm.count) : 0
   }
 }

@@ -50,8 +50,6 @@ jobs:
           LR_TELEMETRY_HEARTBEAT_URL: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.LR_TELEMETRY_HEARTBEAT_URL || '' }}
           # Platform-isolated channel/env: apk-build.py fixes github_apk/production so repo-level secrets cannot cross-contaminate iOS/Android.
           LR_PRIVACY_POLICY_URL: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.LR_PRIVACY_POLICY_URL || '' }}
-          LR_PRIVACY_POLICY_URL_ZH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.LR_PRIVACY_POLICY_URL_ZH || '' }}
-          LR_PRIVACY_POLICY_URL_EN: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.LR_PRIVACY_POLICY_URL_EN || '' }}
           SENTRY_URL: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.SENTRY_URL || '' }}
           SENTRY_ORG: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.SENTRY_ORG || '' }}
           SENTRY_PROJECT: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/apk-v') && secrets.SENTRY_PROJECT || '' }}

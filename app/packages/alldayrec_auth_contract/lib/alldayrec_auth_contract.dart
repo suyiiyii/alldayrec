@@ -105,7 +105,11 @@ class AccountUiHost {
   /// Optional callback allowing a managed sign-in screen to switch to self-hosted server setup.
   final VoidCallback? onSwitchToSelfHosted;
 
+  /// Inline connection fields, for providers that offer both modes on one screen.
+  final Widget? selfHostedForm;
+
   const AccountUiHost({
+    this.selfHostedForm,
     required this.onSessionChanged,
     required this.onSignedOut,
     required this.openExternalUrl,
@@ -122,6 +126,9 @@ abstract class AccountAuthAdapter {
   AuthMode get mode;
 
   AccountSession? get currentSession;
+
+  /// Optional distribution policy, available before sign-in without restoring a session.
+  String? get privacyPolicyUrl => null;
 
   /// Register a host callback invoked when a managed session expires or fails refresh.
   void addSessionExpiredListener(VoidCallback listener) => _sessionExpiredListeners.add(listener);

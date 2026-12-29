@@ -32,7 +32,7 @@ enum Recorder {
   private static var lifecycleObservers: [NSObjectProtocol] = []
   private static var noticeGeneration: UInt64 = 0  // main: invalidates stale async notification callbacks
   private static var hasCredentials: Bool {
-    !(defaults.string(forKey: "server") ?? "").isEmpty && !(defaults.string(forKey: "token") ?? "").isEmpty
+    UploadTarget(defaults.string(forKey: "server"), defaults.string(forKey: "token")) != nil
   }
   /// The device's conversation from the latest upload's answer (`talk`, SU-776), and when it came (wall ms).
   @Shared static var talk: [String: Any]? = nil
@@ -50,7 +50,11 @@ enum Recorder {
     FlutterMethodChannel(name: "live_record/recorder", binaryMessenger: messenger).setMethodCallHandler { call, result in
       let a = call.arguments as? [String: Any] ?? [:]
       switch call.method {
-      case "start": result(start(a).map { FlutterError(code: "start", message: $0, details: nil) })
+      case "start":
+        guard UploadTarget(a["server"] as? String, a["token"] as? String) != nil else {
+          result(FlutterError(code: "connectionRequired", message: nil, details: nil)); return
+        }
+        result(start(a).map { FlutterError(code: "start", message: $0, details: nil) })
       case "stop": stop(); result(nil)
       case "resume": result(resumeMicFromUser())
       case "foreground":
@@ -101,8 +105,7 @@ enum Recorder {
           applyNotice(.clear)
         }
         if let u = uploader {
-          u.server = a["server"] as? String ?? ""
-          u.token = a["token"] as? String ?? ""
+          u.target = UploadTarget(a["server"] as? String, a["token"] as? String)
           u.haltedAt = 0
           if let c = u.note?["code"] as? String, ["uploadUnauthorized", "uploadRefused"].contains(c) { u.note = nil }
         }
@@ -281,7 +284,7 @@ enum Recorder {
     let q = Uploader.files(dir)
     let bytes = q.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
     let l = link, b = bean
-    return ["running": slicer != nil || l != nil || b != nil, "uploading": uploader != nil && !q.isEmpty, "files": slicer?.files ?? l?.files ?? b?.files ?? NSNull(),
+    return ["micQuietMs": slicer?.micQuietMs ?? 0, "running": slicer != nil || l != nil || b != nil, "uploading": uploader != nil && !q.isEmpty, "files": slicer?.files ?? l?.files ?? b?.files ?? NSNull(),
             "slice": slicer?.sliceS() ?? (l != nil || b != nil ? sliceS() : nil) ?? NSNull(), "error": slicer?.error ?? NSNull(), "sent": uploader?.sent ?? NSNull(),
             "pending": q.count, "pendingBytes": bytes, "oldest": q.first.flatMap { Store.piece($0)?.start } ?? NSNull(),
             "note": uploader?.note ?? NSNull(), "interruptedAt": interruptedAt ?? NSNull(),
@@ -332,6 +335,7 @@ enum Recorder {
   static func sliceS() -> Int { max(1, defaults.integer(forKey: foregroundApp ? "foreground" : "background")) }
 
   private static func start(_ a: [String: Any]) -> String? {
+    guard UploadTarget(a["server"] as? String, a["token"] as? String) != nil else { return "connectionRequired" }
     if slicer != nil || link != nil || bean != nil { return nil }
     for k in ["server", "token", "device", "source"] { defaults.set(a[k] as? String ?? "", forKey: k) }
     defaults.set(a["archive"] as? Bool ?? true, forKey: "archive")
@@ -667,12 +671,10 @@ enum Recorder {
     if #available(iOS 17.0, *) { Glance.run() }
     let wasActive = defaults.bool(forKey: "active")
     let source = defaults.string(forKey: "source")
-    if wasActive && source == "ble" {
+    switch MicKillRecovery.launchAction(wasActive: wasActive, source: source, hasCredentials: hasCredentials, foreground: foregroundApp) {
+    case .restoreBLE:
       startLink()
       upload()
-      return
-    }
-    switch MicKillRecovery.launchAction(wasActive: wasActive, source: source, hasCredentials: hasCredentials, foreground: foregroundApp) {
     case .none:
       guard Uploader.pending(dir) > 0 || defaults.object(forKey: "endAt") != nil else { return }
       upload()
@@ -680,9 +682,6 @@ enum Recorder {
     case .clearStale:
       defaults.set(false, forKey: "active")
       defaults.removeObject(forKey: "micActiveAt")
-      guard Uploader.pending(dir) > 0 || defaults.object(forKey: "endAt") != nil else { return }
-      upload()
-      endAfterQueue()
     case .deferUntilForeground:
       // Keep `active == true` so returning to the foreground auto-recovers without losing the user's recording intent.
       let savedAt = (defaults.object(forKey: "micActiveAt") as? NSNumber)?.int64Value ?? 0
@@ -704,11 +703,11 @@ enum Recorder {
 
   /// One uploader for the queue directory; a new start only refreshes its settings, so no piece goes twice.
   private static func upload() {
+    guard hasCredentials else { return }
     let archive = defaults.bool(forKey: "archive")
       ? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("recordings") : nil
     let u = uploader ?? Uploader(dir: dir)
-    u.server = defaults.string(forKey: "server") ?? ""
-    u.token = defaults.string(forKey: "token") ?? ""
+    u.target = UploadTarget(defaults.string(forKey: "server"), defaults.string(forKey: "token"))
     u.device = defaults.string(forKey: "device") ?? "phone"
     u.archive = archive
     u.haltedAt = 0  // a start tries a refused queue again, with the server and token it brings
@@ -803,6 +802,8 @@ final class Slicer {
   private let out = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: OpusPieces.rate, channels: 1, interleaved: false)!
   private let q = DispatchQueue(label: "slicer")  // owns run, anchorMs, fileSlice
   private var run: OpusPieces?
+  private var inputLevel = MicInput() // owned by q
+  @Shared private(set) var micQuietMs = 0
   private var anchorMs: Int64 = 0, fileSlice = 0
   private var gapFrom: Int64?  // main: the system stopped the recording at this time and it has not resumed yet
   private var observers: [NSObjectProtocol] = []
@@ -1062,11 +1063,18 @@ final class Slicer {
     }
     if let err { error = "\(err)"; return }
     guard o.frameLength > 0 else { return }
-    Capture.louder(UnsafeMutableBufferPointer(start: o.floatChannelData![0], count: Int(o.frameLength)))
-    q.async { do { try run.write(o) } catch { self.error = "\(error)" } }
+    q.async {
+      let samples = UnsafeMutableBufferPointer(start: o.floatChannelData![0], count: Int(o.frameLength))
+      self.inputLevel.observe(UnsafeBufferPointer(samples))
+      self.micQuietMs = self.inputLevel.quietMs
+      Capture.louder(samples)
+      do { try run.write(o) } catch { self.error = "\(error)" }
+    }
   }
 
   private func finishRun() {  // on q
+    inputLevel = MicInput()
+    micQuietMs = 0
     do { try run?.finish() } catch { self.error = "\(error)" }
     run = nil
   }
@@ -1079,7 +1087,8 @@ final class Slicer {
 /// as one request, as on Android (each is a whole Ogg stream, so their bytes in a row decode as one): with 1 s pieces
 /// one request per piece cannot keep up when a request takes over a second.
 final class Uploader: Thread {
-  var server = "", token = "", device = "phone", archive: URL?
+  @Shared var target: UploadTarget? = nil
+  var device = "phone", archive: URL?
   private(set) var sent = 0
   var note: [String: Any]?  // a code the app words (recorder_status.dart)
   private let dir: URL
@@ -1125,6 +1134,12 @@ final class Uploader: Thread {
   override func main() { while true { autoreleasepool(invoking: pass) } }
 
   private func pass() {
+    guard let account = target else {
+      if note?["code"] as? String != "connectionRequired" { note = ["code": "connectionRequired"] }
+      Thread.sleep(forTimeInterval: 1)
+      return
+    }
+    if note?["code"] as? String == "connectionRequired" { note = nil }
     if UploadAnswer.waits(haltedAt: haltedAt, now: Recorder.now(), beanWifi: UploadPath.device != nil) { Thread.sleep(forTimeInterval: 2); return }
     // a recorder's pieces from its hold (a bean's: its live transfer) on go first: what is said now, ahead of a
     // backlog read off its card or left by an outage (11-20: after a Wi-Fi fast transfer the live page waited 4 min)
@@ -1139,10 +1154,12 @@ final class Uploader: Thread {
     let hold = p.device.flatMap(Recorder.hold).map { "&hold=\($0)" } ?? ""
     do {
       var got: Data?
-      let code = try post("\(server)/api/chunks?device=\(enc(p.device ?? device))&start=\(p.start)" + (p.n.map { "&n=\($0)" } ?? "") + hold
+      let body = try b.reduce(Data()) { $0 + (try Data(contentsOf: $1)) }
+      guard target == account else { return }  // signed out or switched during queue or file I/O
+      let code = try post(account, "/api/chunks?device=\(enc(p.device ?? device))&start=\(p.start)" + (p.n.map { "&n=\($0)" } ?? "") + hold
                           + (p.gainDb.map { String(format: "&capture_gain_db=%g", $0) } ?? "")
                           + (Recorder.defaults.bool(forKey: "glance") ? "&glance=1" : ""),
-                          try b.reduce(Data()) { $0 + (try Data(contentsOf: $1)) }, f.pathExtension == "ogg" ? "audio/ogg" : "audio/aac",
+                          body, f.pathExtension == "ogg" ? "audio/ogg" : "audio/aac",
                           reply: { got = $0 })
       let answer = UploadAnswer.of(code, got)
       if answer == .ok, let got {
@@ -1187,7 +1204,7 @@ final class Uploader: Thread {
       fails += 1
       if fails == 1 {
         failedAt = Recorder.now()
-        DeviceLog.app(p.device ?? device, "upload_fail", "上传失败：\(DeviceLog.why(error, server: server))", level: "error")
+        DeviceLog.app(p.device ?? device, "upload_fail", "上传失败：\(DeviceLog.why(error, server: account.server))", level: "error")
       }
       note = ["code": "uploadFailed", "detail": error.localizedDescription]
       if #available(iOS 17.0, *) { Glance.requestTick() }
@@ -1211,7 +1228,8 @@ final class Uploader: Thread {
   /// True: the server took it.
   @discardableResult func end(_ atMs: Int64, device ble: String? = nil) -> Bool {
     do {
-      let code = try post("\(server)/api/chunks/end?device=\(enc(ble ?? device))&t=\(atMs)", Data(), nil)
+      guard let account = target else { return false }
+      let code = try post(account, "/api/chunks/end?device=\(enc(ble ?? device))&t=\(atMs)", Data(), nil)
       if code == 200 {
         if note?["code"] as? String == "endFailed" { note = nil }
       } else {
@@ -1225,9 +1243,9 @@ final class Uploader: Thread {
   /// GET /api/coverage (BeanSync.cover()): the device's first bind and the spans [from, to) of it the server has; nil
   /// unless the server answered it (offline, an older server's 404).
   func coverage(_ device: String, _ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])? {
-    guard let u = URL(string: "\(server)/api/coverage?device=\(enc(device))&since=\(since)&until=\(until)") else { return nil }
+    guard let target, let u = URL(string: "\(target.server)/api/coverage?device=\(enc(device))&since=\(since)&until=\(until)") else { return nil }
     var r = URLRequest(url: u, timeoutInterval: 10)
-    r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    r.setValue("Bearer \(target.token)", forHTTPHeaderField: "Authorization")
     var code = 0, got: Data?
     let done = DispatchSemaphore(value: 0)
     Uploader.session.dataTask(with: r) { data, resp, _ in code = (resp as? HTTPURLResponse)?.statusCode ?? 0; got = data; done.signal() }.resume()
@@ -1257,7 +1275,8 @@ final class Uploader: Thread {
   func report(_ device: String, _ hw: [String: Any]) {
     Thread.detachNewThread { [self] in
       let body = hw.merging(Recorder.phone()) { a, _ in a }.merging(queued(device)) { a, _ in a }
-      _ = try? post("\(server)/api/device-status?device=\(enc(device))", (try? JSONSerialization.data(withJSONObject: body)) ?? Data(), "application/json")
+      guard let account = target else { return }
+      _ = try? post(account, "/api/device-status?device=\(enc(device))", (try? JSONSerialization.data(withJSONObject: body)) ?? Data(), "application/json")
     }
   }
 
@@ -1303,11 +1322,11 @@ final class Uploader: Thread {
   }()
 
   /// `reply` gets the body of a 2xx answer.
-  private func post(_ url: String, _ body: Data, _ type: String?, reply: (Data) -> Void = { _ in }) throws -> Int {
-    guard let u = URL(string: url) else { throw URLError(.badURL) }
+  private func post(_ account: UploadTarget, _ url: String, _ body: Data, _ type: String?, reply: (Data) -> Void = { _ in }) throws -> Int {
+    guard let u = URL(string: account.server + url) else { throw URLError(.badURL) }
     var r = URLRequest(url: u, timeoutInterval: 60)
     r.httpMethod = "POST"
-    r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    r.setValue("Bearer \(account.token)", forHTTPHeaderField: "Authorization")
     if let type { r.setValue(type, forHTTPHeaderField: "Content-Type") }
     // the request finishes even if iOS would suspend the app meanwhile (the BLE link keeps it awake only while the
     // recorder sends): up to the ~30 s iOS gives

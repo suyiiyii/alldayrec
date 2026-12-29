@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'account_auth.dart';
 import 'l10n/app_localizations.dart';
 import 'qr_scan_page.dart';
+import 'recorder.dart';
 import 'settings.dart';
 import 'telemetry.dart';
 import 'telemetry_preview_page.dart';
@@ -154,7 +155,12 @@ class _SettingsPageState extends State<SettingsPage> {
     FocusScope.of(context).unfocus();
     final s = widget.settings;
     if (_adapter.mode == AuthMode.selfHosted) {
-      s.server = server.text.trim().replaceFirst(RegExp(r'/$'), '');
+      final address = server.text.trim().replaceFirst(RegExp(r'/+$'), '');
+      if (token.text.trim().isNotEmpty && !validServer(address)) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(AppLocalizations.of(context).invalidServer)));
+        return;
+      }
+      s.server = address;
       s.token = token.text.trim();
     }
     s.archive = archive;

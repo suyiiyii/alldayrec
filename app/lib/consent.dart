@@ -5,17 +5,13 @@ import 'package:flutter/material.dart';
 import 'package:record/record.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'account_auth.dart';
 import 'l10n/app_localizations.dart';
 import 'recorder.dart';
 import 'telemetry.dart';
 
-/// Build-time privacy policy URL overrides (`--dart-define`).
-/// Open-source builds leave these empty and fall back to the localized docs site URL.
-/// Store distributions can inject a general URL (`LR_PRIVACY_POLICY_URL`) and/or locale-specific
-/// overrides (`LR_PRIVACY_POLICY_URL_ZH`, `LR_PRIVACY_POLICY_URL_EN`).
+/// Optional single policy for a distribution. Other builds use the localized project docs.
 const _rawPrivacyPolicyUrl = String.fromEnvironment('LR_PRIVACY_POLICY_URL');
-const _rawPrivacyPolicyUrlZh = String.fromEnvironment('LR_PRIVACY_POLICY_URL_ZH');
-const _rawPrivacyPolicyUrlEn = String.fromEnvironment('LR_PRIVACY_POLICY_URL_EN');
 
 final RegExp _privacyUrlWhitespaceRe = RegExp(r'\s');
 
@@ -29,26 +25,15 @@ String? _validHttpUrl(String raw) {
   return trimmed;
 }
 
-/// Resolve the privacy policy URL for [l], honoring optional build-time overrides before falling back
-/// to the open-source docs URL in [AppLocalizations.privacyPolicyUrl].
-String privacyPolicyUrlFor(
-  AppLocalizations l, {
-  String overrideUrl = _rawPrivacyPolicyUrl,
-  String overrideUrlZh = _rawPrivacyPolicyUrlZh,
-  String overrideUrlEn = _rawPrivacyPolicyUrlEn,
-}) {
-  final isZh = l.localeName.toLowerCase().startsWith('zh');
-  final localized = _validHttpUrl(isZh ? overrideUrlZh : overrideUrlEn);
-  if (localized != null) return localized;
-  final general = _validHttpUrl(overrideUrl);
-  if (general != null) return general;
-  return l.privacyPolicyUrl;
-}
+String privacyPolicyUrlFor(AppLocalizations l, {String overrideUrl = _rawPrivacyPolicyUrl}) =>
+    _validHttpUrl(overrideUrl) ?? l.privacyPolicyUrl;
 
-/// The privacy policy in the app's language (App Store 5.1.1(i): findable in the app), in the system browser:
-/// its links lead on to other sites, and the app's WebViews show only the server's pages.
-void openPrivacyPolicy(BuildContext context) =>
-    Recorder.open(privacyPolicyUrlFor(AppLocalizations.of(context))).ignore();
+/// Open the distribution or project policy in the system browser.
+void openPrivacyPolicy(BuildContext context) {
+  final l = AppLocalizations.of(context);
+  final policy = AccountAuthRegistry.instance.privacyPolicyUrl;
+  Recorder.open(_validHttpUrl(policy ?? '') ?? privacyPolicyUrlFor(l)).ignore();
+}
 
 /// The microphone: when not granted yet, the system's prompt comes right after a page that says it records on and on,
 /// in the background too (Google Play's prominent disclosure, which must immediately precede the request). True once
@@ -139,42 +124,50 @@ class _ConsentState extends State<Consent> {
     if (agreed == null) return const Scaffold();
     final l = AppLocalizations.of(context), t = Theme.of(context);
     final showTelemetry = Telemetry.instance.config.isConfigured;
-    Widget point(IconData icon, String text) => ListTile(
-        contentPadding: EdgeInsets.zero, leading: Icon(icon, color: t.colorScheme.primary), title: Text(text));
-    return Scaffold(
-      body: SafeArea(
-        child: ListView(padding: const EdgeInsets.fromLTRB(24, 48, 24, 24), children: [
-          Text(l.consentTitle, style: t.textTheme.headlineSmall),
-          const SizedBox(height: 24),
-          point(Icons.dns_outlined, l.consentServer),
-          point(Icons.graphic_eq_rounded, l.consentEngines),
+    final cs = t.colorScheme;
+    Widget point(IconData icon, String text) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Icon(icon, size: 22, color: cs.primary),
+        const SizedBox(width: 16),
+        Expanded(child: Text(text, style: t.textTheme.bodyLarge?.copyWith(height: 1.4))),
+      ]),
+    );
+    return Scaffold(body: SafeArea(child: Center(child: SingleChildScrollView(
+      padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+      child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 420),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Icon(Icons.graphic_eq_rounded, color: cs.primary, size: 56),
+          const SizedBox(height: 16),
+          Text(l.consentTitle, textAlign: TextAlign.center,
+            style: t.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w600, letterSpacing: -0.5)),
+          const SizedBox(height: 28),
           point(Icons.mic_none_rounded, l.consentBackground),
-          point(Icons.record_voice_over_outlined, l.consentPeople),
+          point(Icons.people_outline, l.consentPeople),
+          point(Icons.dns_outlined, l.consentServer),
+          point(Icons.notes_rounded, l.consentEngines),
           if (showTelemetry) ...[
-            const SizedBox(height: 12),
-            Card.outlined(
-              margin: EdgeInsets.zero,
-              child: CheckboxListTile(
-                key: const Key('consent_telemetry_checkbox'),
-                controlAffinity: ListTileControlAffinity.leading,
-                value: telemetryOptIn,
-                onChanged: _submitting ? null : (v) => setState(() => telemetryOptIn = v ?? false),
-                title: Text(l.telemetryConsentTitle),
-                subtitle: Text(l.telemetryConsentBody),
-              ),
+            const Divider(height: 36),
+            CheckboxListTile(
+              key: const Key('consent_telemetry_checkbox'),
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              value: telemetryOptIn,
+              onChanged: _submitting ? null : (v) => setState(() => telemetryOptIn = v ?? false),
+              title: Text(l.telemetryConsentTitle, style: t.textTheme.titleSmall),
+              subtitle: Text(l.telemetryConsentBody, style: t.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
             ),
           ],
-          const SizedBox(height: 16),
-          Align(alignment: AlignmentDirectional.centerStart,
-              child: TextButton(onPressed: () => openPrivacyPolicy(context), child: Text(l.privacyPolicy))),
-          const SizedBox(height: 16),
+          const SizedBox(height: 20),
           FilledButton(
             key: const Key('consent_agree_button'),
+            style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
             onPressed: _submitting ? null : _agree,
             child: Text(l.consentAgree),
           ),
-        ]),
-      ),
-    );
+          TextButton(onPressed: () => openPrivacyPolicy(context), child: Text(l.privacyPolicy)),
+        ])),
+    ))));
   }
 }

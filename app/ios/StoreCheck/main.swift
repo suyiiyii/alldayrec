@@ -1042,13 +1042,33 @@ do {
   check(MicInterruptNotice.copy(zh: false).body.contains("resume"), true, "English notice body")
 }
 
-// MicKillRecovery: persisted active mic launch decisions.
+// MicKillRecovery: persisted recording launch decisions.
 do {
   check(MicKillRecovery.launchAction(wasActive: false, source: "mic", hasCredentials: true, foreground: true), .none, "inactive mic")
-  check(MicKillRecovery.launchAction(wasActive: true, source: "ble", hasCredentials: true, foreground: true), .none, "ble handled by startLink")
+  for fg in [true, false] {
+    check(MicKillRecovery.launchAction(wasActive: false, source: "ble", hasCredentials: true, foreground: fg), .none, "inactive BLE")
+    check(MicKillRecovery.launchAction(wasActive: true, source: "ble", hasCredentials: true, foreground: fg), .restoreBLE, "restore configured BLE")
+    for target in [UploadTarget("host", "test"), UploadTarget("https://example.com", ""), UploadTarget(nil, nil)] {
+      check(MicKillRecovery.launchAction(wasActive: true, source: "ble", hasCredentials: target != nil, foreground: fg),
+            .clearStale, "never start a BLE link without a valid account")
+    }
+  }
   check(MicKillRecovery.launchAction(wasActive: true, source: "mic", hasCredentials: false, foreground: true), .clearStale, "signed out clears stale active")
   check(MicKillRecovery.launchAction(wasActive: true, source: "mic", hasCredentials: true, foreground: true), .autoRecoverNow, "foreground relaunch auto-recovers")
   check(MicKillRecovery.launchAction(wasActive: true, source: "mic", hasCredentials: true, foreground: false), .deferUntilForeground, "background relaunch defers until foreground")
 }
 
+for raw in ["", "server", "://", "https://", "http:///path", "ftp://example.com"] {
+  check(UploadTarget(raw, "test") == nil, true, "pause unconfigured upload")
+}
+check(UploadTarget("https://example.com", "") == nil, true, "missing credential")
+check(UploadTarget("http://localhost:8770", "test")?.server, "http://localhost:8770", "valid upload target")
+var micInput = MicInput()
+let quietBuffer = [Float](repeating: 0.000001, count: 1600)
+for _ in 0..<49 { quietBuffer.withUnsafeBufferPointer { micInput.observe($0) } }
+check(micInput.quietMs, 4900, "short pause")
+quietBuffer.withUnsafeBufferPointer { micInput.observe($0) }
+check(micInput.quietMs, 5000, "silent input")
+[Float](repeating: 0.0001, count: 100).withUnsafeBufferPointer { micInput.observe($0) }
+check(micInput.quietMs, 0, "input recovered")
 print("storecheck ok")

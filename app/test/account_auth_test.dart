@@ -379,6 +379,11 @@ void main() {
     // Unauthenticated managed mode renders adapter's sign-in slot instead of self-hosted prompt.
     expect(find.byKey(const Key('fake_managed_sign_in')), findsOneWidget);
 
+    expect(find.byType(NavigationBar), findsNothing);
+    expect(find.byType(ActionChip), findsNothing);
+    await tester.tap(find.byKey(const Key('fake_managed_sign_in')));
+    await tester.pumpAndSettle();
+
     // Me tab renders managed entries and Settings renders managed account + privacy slots.
     await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
     await tester.pumpAndSettle();
@@ -387,7 +392,7 @@ void main() {
     await tester.tap(find.widgetWithText(ListTile, 'Settings'));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('fake_managed_account_section')), findsOneWidget);
-    expect(find.text('Scan to sign in'), findsNothing);
+    expect(find.text('Scan QR code'), findsNothing);
     await tester.scrollUntilVisible(find.byKey(const Key('fake_managed_privacy_ext')), 150);
     expect(find.byKey(const Key('fake_managed_privacy_ext')), findsOneWidget);
 
@@ -397,6 +402,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(accountCalls.isNotEmpty, isTrue);
     expect(accountCalls.last['token'], '');
+    expect(find.byType(NavigationBar), findsNothing);
+    expect(find.byType(ActionChip), findsNothing);
 
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
@@ -444,7 +451,7 @@ void main() {
 
     await tester.tap(find.widgetWithText(ListTile, 'Settings'));
     await tester.pumpAndSettle();
-    expect(find.text('Scan to sign in'), findsOneWidget);
+    expect(find.text('Scan QR code'), findsOneWidget);
     expect(find.byKey(const Key('settings_switch_to_managed_button')), findsOneWidget);
 
     // User explicitly switching to managed mode returns cleanly to managed sign-in screen.
@@ -452,6 +459,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('fake_managed_sign_in')), findsOneWidget);
     expect(accountCalls.last['token'], '');
+    expect(find.byType(NavigationBar), findsNothing);
+    expect(find.byType(ActionChip), findsNothing);
 
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
@@ -487,7 +496,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Switched to self-hosted empty view with option to return to managed sign-in.
-    expect(find.text('Open settings'), findsOneWidget);
+    expect(find.text('Connect to a server'), findsOneWidget);
     expect(find.byKey(const Key('empty_switch_to_managed_button')), findsOneWidget);
 
     // Switch back to managed sign-in.
@@ -509,6 +518,8 @@ void main() {
 
     expect(find.byKey(const Key('fake_managed_sign_in')), findsOneWidget);
     expect(accountCalls.last['token'], '');
+    expect(find.byType(NavigationBar), findsNothing);
+    expect(find.byType(ActionChip), findsNothing);
 
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();

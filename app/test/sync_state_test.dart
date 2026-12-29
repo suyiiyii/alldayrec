@@ -26,7 +26,7 @@ void main() {
       tester.view.physicalSize = const Size(1170, 2532);  // a phone, 390 wide
       tester.view.devicePixelRatio = 3;
       addTearDown(tester.view.reset);
-      SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'source': 'ble'});
+      SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'token': 'test', 'source': 'ble'});
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'), (call) async {
         if (call.method == 'recorder') return {'name': hw['name'], 'model': hw['model']};
         if (call.method == 'status') return status;

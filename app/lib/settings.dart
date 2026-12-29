@@ -37,7 +37,7 @@ class Settings {
   /// Credential sent to the native background recorder/uploader (`uploadToken` when present, else `token`).
   String get effectiveUploadToken => uploadToken.trim().isNotEmpty ? uploadToken.trim() : token.trim();
 
-  bool get hasUploadCredentials => server.trim().isNotEmpty && effectiveUploadToken.isNotEmpty;
+  bool get hasUploadCredentials => validServer(server) && effectiveUploadToken.isNotEmpty;
 
   static Future<Settings> load() async {
     final p = await SharedPreferences.getInstance(), s = Settings();
@@ -80,7 +80,7 @@ class Slices {
   /// Also caches the tenant's optional `client_perf` flag when present.
   static Future<Map<String, int>?> fetch(Settings s, {void Function(bool enabled)? onClientPerf}) async {
     final bearer = s.effectiveUploadToken;
-    if (s.server.trim().isEmpty || bearer.isEmpty) return null;
+    if (!s.hasUploadCredentials) return null;
     try {
       final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
       final req = await c.getUrl(Uri.parse('${s.server}/api/client-config'));

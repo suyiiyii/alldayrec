@@ -34,7 +34,7 @@ void main() {
     await tester.tap(find.text('go'));
     await tester.pumpAndSettle();
     if (tap != null) {
-      expect(find.textContaining('also while the app is in the background'), findsOneWidget);
+      expect(find.textContaining('even in the background or when locked'), findsOneWidget);
       expect(asked, [false]);  // nothing asked of the system while the page shows
       await tester.tap(find.text(tap));
       await tester.pumpAndSettle();
