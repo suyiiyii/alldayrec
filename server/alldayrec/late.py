@@ -139,7 +139,7 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
                     for g in segs:
                         g["start_ms"] = max(0, min(n * 1000 / SR, g["start_ms"]))
                         g["end_ms"] = max(g["start_ms"], min(n * 1000 / SR, g["end_ms"]))
-                    windows.append((base, n, segs, marks))
+                    windows.append((base, n, segs, marks, bool(trace.pyannote_reviewed)))
                     lo, hi = base, base + dt.timedelta(seconds=n / SR)
                     with open(T().data / f"{lo.date()}.passes.jsonl", "a") as f:
                         f.write(json.dumps({"at": iso(dt.datetime.now()), "layer": "late", "device": span["device"],
@@ -150,24 +150,26 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
                     break
         # The live layer relabels at close with all the evidence in view. Do the same for these
         # new sentences: a fresh Diarist's first few S? labels must not become permanent.
-        gs = [(base, g, m) for base, _, segs, marks in windows for g, m in zip(segs, marks)]
-        es = [dia.E[m[0] - 1] if m else None for _, _, m in gs]
+        gs = [(base, g, m, reviewed) for base, _, segs, marks, reviewed in windows for g, m in zip(segs, marks)]
+        es = [dia.E[m[0] - 1] if m else None for _, _, m, _ in gs]
         if gs and any(e is not None for e in es):
             eff_owner = owner if voiceprints.policy_allows_vault() else {}
             eff_people = dia.people if voiceprints.policy_allows_vault() else {}
             labels = await anyio.to_thread.run_sync(
-                lambda: relabel(es, [(g["end_ms"] - g["start_ms"]) / 1000 for _, g, _ in gs], eff_owner,
-                                [group_key(g, iso(base)) or ("alone", i) for i, (base, g, _) in enumerate(gs)],
-                                people=eff_people, tracks=[track_key(g, iso(base)) for base, g, _ in gs]), limiter=threads.INFER)
-            for (_, g, _), e, label in zip(gs, es, labels):
+                lambda: relabel(es, [(g["end_ms"] - g["start_ms"]) / 1000 for _, g, _, _ in gs], eff_owner,
+                                [group_key(g, iso(base)) or ("alone", i) for i, (base, g, _, _) in enumerate(gs)],
+                                people=eff_people, tracks=[track_key(g, iso(base)) for base, g, _, _ in gs],
+                                pyannote_reviewed=[bool(g.get("pyannote_reviewed") or reviewed) for _, g, _, reviewed in gs]),
+                limiter=threads.INFER)
+            for (_, g, _, _), e, label in zip(gs, es, labels):
                 if "track" in g or re.fullmatch(r"S(?:\d+|\?)", g["speaker"]):
                     g["speaker"] = label
                 if e is not None and ("track" not in g or g["end_ms"] - g["start_ms"] >= MIN_DUR * 1000):
                     embeddings.setdefault(g["speaker"], []).append(e)
-        for base, n, segs, _ in windows:
+        for base, n, segs, _, reviewed in windows:
             rs = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, base, n / SR, since=0, edge=0)[2]
             for g in segs:
-                if "track" in g and g["row"] is not None:
+                if track_key(g, 0) is not None and not reviewed and g["row"] is not None:
                     rs[g["row"]]["_tracked"] = True  # only for attach(), never persisted
             for r in rs:
                 r.update(source=span["device"], engine=segs[0]["engine"], shown_at=iso(dt.datetime.now()))

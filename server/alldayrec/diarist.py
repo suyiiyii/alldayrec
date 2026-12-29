@@ -194,7 +194,7 @@ GUARD = float(os.environ.get("DIAR_GUARD", "0.6"))  # an engine group whose long
 
 def relabel(E: list, dur: list[float], bank: dict[str, np.ndarray], groups: list | None = None,
             people: dict[str, np.ndarray] | None = None, th: float = TH, guard: float | None = GUARD,
-            tracks: list | None = None) -> list[str]:
+            tracks: list | None = None, pyannote_reviewed: list[bool] | None = None) -> list[str]:
     """Labels for a whole conversation at once, after it closed: the online labels of a sentence were fixed with only
     the sentences before it. E: unit voiceprints (None: too short to embed); dur: seconds; groups: per sentence a key
     the engine gives (its speaker id within one piece): sentences sharing one are clustered as one unit, their mean
@@ -203,6 +203,12 @@ def relabel(E: list, dur: list[float], bank: dict[str, np.ndarray], groups: list
     appearance; a sentence in no cluster joins the nearest labelled centroid at JOIN, else S?."""
     bank_v = [_unit(v) for v in bank.values()]
     people = {k: _rows(v) for k, v in (people or {}).items()}
+    if pyannote_reviewed is not None:
+        reviewed = [bool(r) for r in pyannote_reviewed]
+        if groups is not None:
+            groups = [("alone", i) if rev else k for i, (k, rev) in enumerate(zip(groups, reviewed))]
+        if tracks is not None:
+            tracks = [None if rev else t for t, rev in zip(tracks, reviewed)]
     keys = groups if groups is not None else list(range(len(E)))
     units: dict = {}
     for i, k in enumerate(keys):

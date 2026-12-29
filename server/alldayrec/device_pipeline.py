@@ -224,7 +224,8 @@ async def pipeline(device: str):
         # the next speaker's first word never votes for the preceding row.
         labels = relabel([v["e"] for v in vs], [v["dur"] for v in vs], eff_owner,
                          [v["key"] or ("alone", i) for i, v in enumerate(vs)], people=eff_people,
-                         tracks=[v["track"] for v in vs])
+                         tracks=[v["track"] for v in vs],
+                         pyannote_reviewed=[bool(v.get("pyannote_reviewed")) for v in vs])
         changed, missing = 0, 0
         for r in rows:
             mine = [(v["dur"], lab) for v, lab in zip(vs, labels)
@@ -526,9 +527,11 @@ async def pipeline(device: str):
         for g in segs:  # summary log for st.refine["speakers"]; rows keep per-segment confidence
             by_label[g["speaker"]] = max(by_label.get(g["speaker"], 0.0), g["confidence"])
         lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, base, len(x) / SR, None, 0.0, at, 0.0)
+        reviewed = bool(j["trace"].pyannote_reviewed)
         st.voiced += [{"start": iso(at(g["start_ms"] / 1000)), "dur": (g["end_ms"] - g["start_ms"]) / 1000,
                           "e": dia.E[m[0] - 1] if m else None,  # music: no turn mates, so relabel keeps it S?
                           "key": group_key(g, iso(base)), "track": track_key(g, iso(base)),
+                          "pyannote_reviewed": bool(g.get("pyannote_reviewed") or reviewed),
                           "row": rows[g["row"]]["start"] if diarize and g["row"] is not None else None}
                          for g, m in zip(segs, marks)]
         with open(T().data / f"{lo.date()}.passes.jsonl", "a") as f:  # every piece's raw engine output, for tracing lost rows
