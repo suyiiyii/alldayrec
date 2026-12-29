@@ -52,7 +52,9 @@ from alldayrec import quality
 from alldayrec import retention
 from alldayrec import routes_api
 from alldayrec import routes_audio
+from alldayrec import routes_memory
 from alldayrec import routes_pages
+from alldayrec import routes_people
 from alldayrec import routes_sentences
 from alldayrec import routes_speakers
 from alldayrec import routes_upload
@@ -422,6 +424,8 @@ app.add_middleware(auth.Tenants)
 app.include_router(routes_pages.router)
 app.include_router(routes_upload.router)
 app.include_router(routes_api.router)
+app.include_router(routes_people.router)
+app.include_router(routes_memory.router)
 app.include_router(routes_speakers.router)
 app.include_router(routes_voices.router)
 app.include_router(routes_audio.router)

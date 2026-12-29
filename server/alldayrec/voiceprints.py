@@ -15,6 +15,7 @@ Design invariants:
   and retention policies without hardcoding commercial logic in the public repository.
 """
 from collections.abc import Mapping
+from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
 import datetime as dt
@@ -552,18 +553,19 @@ def _sync_owner_from_vault_or_clear(now: dt.datetime | None = None) -> None:
     """Rebuild `owner-redimnet2.npz` and in-memory `T().owner`/`T().dias` banks from remaining `owner` vault rows."""
     from alldayrec.bank import save_owner
 
-    remaining = list_vault("owner", now=now, bypass_policy=True)
-    if remaining:
-        bank_dict = {
-            "vault-" + str(r["id"]): r["embedding"].astype(np.float32)
-            for r in remaining
-            if r["embedding"] is not None
-        }
-        save_owner(bank_dict)
-    else:
-        save_owner({})
-    for dia in T().dias:
-        dia.set_bank(T().owner or {})
+    with db.tx():
+        remaining = list_vault("owner", now=now, bypass_policy=True)
+        if remaining:
+            bank_dict = {
+                "vault-" + str(r["id"]): r["embedding"].astype(np.float32)
+                for r in remaining
+                if r["embedding"] is not None
+            }
+            save_owner(bank_dict)
+        else:
+            save_owner({})
+        for dia in T().dias:
+            dia.set_bank(T().owner or {})
 
 
 def retract_conversation(conv_id: str) -> dict:
@@ -701,6 +703,11 @@ def purge_expired(
 # One-click clear voiceprint library (`DELETE /api/voiceprints`)
 # ---------------------------------------------------------------------------
 
+def clear_generation(c=None) -> int:
+    """Fence previously captured embeddings and undo snapshots after a tenant wipe."""
+    return db.kv("voiceprints_clear_generation", c) or 0
+
+
 def clear_voiceprints() -> dict:
     """Atomically wipe all biometric voiceprint data and local voice clips for the active tenant.
 
@@ -715,57 +722,71 @@ def clear_voiceprints() -> dict:
     counts: dict[str, int] = {}
     clip_names: list[str] = []
 
-    with db.tx(durable=True) as t:
-        # Preserve text contact names before clearing legacy people table
-        for (pname,) in t.execute("SELECT name FROM people WHERE name != '我'").fetchall():
-            if pname and not _ANON_RE.fullmatch(pname):
-                db.ensure_contact(t, pname)
-
-        clip_names = [
-            r[0]
-            for r in t.execute("SELECT DISTINCT clip FROM voices WHERE clip IS NOT NULL AND clip != ''").fetchall()
-            if r[0]
-        ]
-
-        for table in (
-            "voiceprint_vault",
-            "voices",
-            "apart",
-            "seg_emb",
-            "enrolled",
-            "people",
-            "people_samples",
-        ):
-            counts[table] = t.execute(f"DELETE FROM {table}").rowcount
-
-        for kv_key in ("selfvoice", "voicecheck", "me_centroids", "voiceprint_selector"):
-            t.execute("DELETE FROM kv WHERE key = ?", (kv_key,))
-
-    # Reset in-memory tenant caches & diarists
     cur_t = T()
-    cur_t.owner = {}
-    for dia in list(cur_t.dias):
-        dia.set_bank({})
-        dia.people.clear()
-    cur_t.speakers["at"] = 0.0
-    cur_t.speakers["groups"] = None
-    cur_t.speakers["vec"] = {}
-    cur_t.hotwords["at"] = 0.0
+    with ExitStack() as locks:
+        with db.tx(durable=True) as t:
+            # An undo may already have taken its snapshot out of memory, or be
+            # waiting for background enrollment. Fence it in the same transaction.
+            generation = db.bump_kv("voiceprints_clear_generation", t)
+            # Preserve text contact names before clearing legacy people table
+            for (pname,) in t.execute("SELECT name FROM people WHERE name != '我'").fetchall():
+                if pname and not _ANON_RE.fullmatch(pname):
+                    db.ensure_contact(t, pname)
 
-    # Safely remove owner-redimnet2.npz (and sidecar .prev / .tmp.npz), refusing symlinks
-    npz = owner_npz()
-    owner_removed = False
-    for p in (npz, npz.with_name(npz.name + ".prev"), cur_t.data / "owner-redimnet2.tmp.npz"):
-        if p.is_symlink():
-            log.warning("clear_voiceprints: refusing to unlink symlink %s", p)
-            continue
-        if p.is_file():
-            try:
-                p.unlink(missing_ok=True)
-                if p == npz:
-                    owner_removed = True
-            except OSError as exc:
-                log.warning("clear_voiceprints: failed to delete %s: %s", p, exc)
+            clip_names = [
+                r[0]
+                for r in t.execute("SELECT DISTINCT clip FROM voices WHERE clip IS NOT NULL AND clip != ''").fetchall()
+                if r[0]
+            ]
+
+            for table in (
+                "voiceprint_vault",
+                "voices",
+                "apart",
+                "seg_emb",
+                "enrolled",
+                "people",
+                "people_samples",
+            ):
+                counts[table] = t.execute(f"DELETE FROM {table}").rowcount
+
+            for kv_key in ("selfvoice", "voicecheck", "me_centroids", "voiceprint_selector"):
+                t.execute("DELETE FROM kv WHERE key = ?", (kv_key,))
+
+            # The new generation becomes visible at commit. Block new file reads
+            # and writes until the previous owner bank and its sidecars are gone.
+            locks.enter_context(cur_t.owner_lock)
+
+        # No SQL or external policy hooks while holding only the owner lock.
+        # Reset in-memory tenant caches & diarists
+        # Drop raw voice and enrollment vectors, preserving any new edits that
+        # another request made after this wipe committed on the worker thread.
+        for key, snapshots in list(cur_t.undo.items()):
+            if any(b.get("generation", 0) < generation for b in snapshots):
+                cur_t.undo.pop(key, None)
+        cur_t.owner = {}
+        for dia in list(cur_t.dias):
+            dia.set_bank({})
+            dia.people.clear()
+        cur_t.speakers["at"] = 0.0
+        cur_t.speakers["groups"] = None
+        cur_t.speakers["vec"] = {}
+        cur_t.hotwords["at"] = 0.0
+
+        # Safely remove owner-redimnet2.npz (and sidecar .prev / .tmp.npz), refusing symlinks
+        npz = owner_npz()
+        owner_removed = False
+        for p in (npz, npz.with_name(npz.name + ".prev"), cur_t.data / "owner-redimnet2.tmp.npz"):
+            if p.is_symlink():
+                log.warning("clear_voiceprints: refusing to unlink symlink %s", p)
+                continue
+            if p.is_file():
+                try:
+                    p.unlink(missing_ok=True)
+                    if p == npz:
+                        owner_removed = True
+                except OSError as exc:
+                    log.warning("clear_voiceprints: failed to delete %s: %s", p, exc)
 
     # Safely remove all local short clip files referenced by voices.clip (no traversal, no symlinks)
     raw_clips_dir = cur_t.data / "voices" / "clips"

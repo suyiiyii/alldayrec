@@ -450,6 +450,39 @@ type: reference
 |---|---|---|
 | `POST` | Write a conversation's summary again with the current prompt (重新生成, the backfill script resummarize.py). | `conv_id` (path, string) |
 
+### `/api/people`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `GET` | Stable person ids, original label keys, editable names and current group roots. | — |
+| `POST` | Create a separate identity even for a name already in use. | body: JSON PersonCreate {`display_name`, `nickname`, `role`} |
+
+### `/api/people/{person_id}`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `GET` | Group members, distinct conversations and the latest 50 user decisions. | `person_id` (path, string) |
+| `PATCH` | Update display name, nickname or role without changing transcript labels or generated profiles. | `person_id` (path, string)<br>body: JSON PersonEdit {`display_name`, `nickname`, `role`} |
+
+### `/api/people/{person_id}/merge`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Group this root under `target_id` and return a reversible `feedback_id`. | `person_id` (path, string)<br>body: JSON Merge {`target_id`, `reason`} |
+
+### `/api/people/{person_id}/split`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Undo an active merge in this group by feedback_id, restoring the original identities and their members. | `person_id` (path, string)<br>body: JSON Split {`feedback_id`} |
+
+### `/api/memory`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `GET` | Read by id (add origin for a legacy record with revision 0), conversation or episode, person, project, or kind. | `id?` (query, string)<br>`conversation?` (query, string)<br>`person?` (query, string)<br>`project?` (query, string)<br>`kind?` (query, string)<br>`origin?` (query, string)<br>`limit?` (query, integer)<br>`offset?` (query, integer) |
+| `POST` | Create a decision, fact or project, or revise a record by id and revision. | body: JSON Edit {`id`, `revision`, `origin`, `kind`, `text`, `effective_at`, `person_id`, `sources`, `members`, `same`, `supersedes`} |
+
 ### `/api/names`
 
 | 方法 | 说明 | 参数 |

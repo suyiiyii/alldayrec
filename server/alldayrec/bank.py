@@ -39,20 +39,22 @@ LEARN_MIN_S = 2.0
 def save_owner(bank: dict[str, np.ndarray]):
     """我's voiceprint, whole or not at all (a restart loads it like a hand-made one); the pipelines take it from their
     next conversation on (device_pipeline: T().owner). No centroid left: no file, nobody is 我."""
-    if bank:
-        tmp = T().data / "owner-redimnet2.tmp.npz"
-        np.savez(tmp, **bank)
-        os.replace(tmp, owner_npz())
-    else:
-        owner_npz().unlink(missing_ok=True)
-    T().owner = bank
+    with T().owner_lock:
+        if bank:
+            tmp = T().data / "owner-redimnet2.tmp.npz"
+            np.savez(tmp, **bank)
+            os.replace(tmp, owner_npz())
+        else:
+            owner_npz().unlink(missing_ok=True)
+        T().owner = bank
 
 
 def owner_bank() -> dict[str, np.ndarray]:
-    if not owner_npz().exists():
-        return {}
-    with np.load(owner_npz()) as z:
-        return dict(z)
+    with T().owner_lock:
+        if not owner_npz().exists():
+            return {}
+        with np.load(owner_npz()) as z:
+            return dict(z)
 
 
 def unit(v) -> np.ndarray:

@@ -37,6 +37,7 @@ async def voices_loop():
         await anyio.sleep(300)
         if not state.get("embed") or not voiceprints.policy_allows_embed():
             continue
+        generation = voiceprints.clear_generation()
         seen, convs = await anyio.to_thread.run_sync(lambda: (db.voiced_conversations(), all_conversations()), limiter=threads.DB)
         since = (dt.date.today() - dt.timedelta(days=3)).isoformat()
         for c in convs:
@@ -53,12 +54,16 @@ async def voices_loop():
                 if v := await label_voice(c, label, rs):
                     out.append(v)
             with db.tx() as t:
+                if generation != voiceprints.clear_generation(t):
+                    break  # discard this round, including its already computed embeddings
                 if db.resolve_conversation(c["id"]) != c["id"] or db.kv(f"conversation_revision:{c['id']}") != revision:
                     continue
                 db.insert_voices(t, out or [{"conv": c["id"]}])
                 if sounds.BG_GATE:  # what each is made of, to be checked again with the scores there are then (sounds.verified)
                     t.executemany("UPDATE voices SET used = ? WHERE conv = ? AND label = ?", [(json.dumps(v["used"]), v["conv"], v["label"]) for v in out])
             T().speakers["at"] = 0.0
+        if generation != voiceprints.clear_generation():
+            continue
         try:
             await self_round()
         except Exception:
@@ -94,6 +99,7 @@ async def self_round():
     voiceprint (a hand-made npz, or the one picked here)."""
     if not voiceprints.policy_allows_embed():
         return
+    generation = voiceprints.clear_generation()
     st = await anyio.to_thread.run_sync(db.kv, "selfvoice", limiter=threads.DB) or {}
     if owner_npz().exists() or st.get("card"):  # the card up waits for the user; nothing else changes st meanwhile
         return
@@ -107,7 +113,10 @@ async def self_round():
         st["card"] = await self_card(cands[:selfvoice.SHOW], vs, why, n)
         st.pop("wait", None)
         log.info("self voice card (%s): %s", why, [(c["p"], c["convs"], len(c["clips"])) for c in st["card"]["candidates"]])
-    db.put_kv("selfvoice", st)
+    with db.tx() as t:
+        if generation != voiceprints.clear_generation(t) or owner_npz().exists():
+            return
+        db.put_kv("selfvoice", st, t)
     if why:
         ws.note("「哪个是你？」可以确认了：到「对话」页听一听，选出你自己的声音", "state")
         await ws.broadcast({"type": "self"})
@@ -165,6 +174,8 @@ async def self_answer(body: dict, request: Request = None):
     decision = voiceprints.evaluate_policy(hdrs)
     if not (decision.allowed and decision.enabled and not decision.geo_blocked):
         raise HTTPException(403, f"[voiceprints_blocked] {decision.reason}")
+    generation = voiceprints.clear_generation()
+    unit_bank = None
     st = db.kv("selfvoice") or {}
     card, a, now, learned = st.get("card"), body.get("answer"), dt.datetime.now(), {}
     if not card or owner_npz().exists():
@@ -182,23 +193,23 @@ async def self_answer(body: dict, request: Request = None):
             learned = {"learned": 0, "reason": "background_music"}
         else:
             unit_bank = selfvoice.unit(bank).astype(np.float32)
-            save_owner({"self": unit_bank})
-            with db.tx() as t:
-                voiceprints.upsert_vote(
-                    t,
-                    name="我",
-                    role="owner",
-                    embedding=unit_bank,
-                    source_conv_id=None,
-                    quality_score=1.0,
-                )
             st["confirmed"] = {"at": now.isoformat(timespec="seconds"), "pick": a}
     else:
         raise HTTPException(400, "bad answer")
     st["log"] = st.get("log", []) + [{"at": now.isoformat(timespec="seconds"), "why": card["why"], "convs": card["convs"],
                                       "p": [x["p"] for x in card["candidates"]], "answer": a, **learned}]
     st["card"] = None
-    db.put_kv("selfvoice", st)
+    with db.tx() as t:
+        # Revalidate after self_bank / self_cands. Only the original pending
+        # card, still unanswered in this generation, may publish an owner.
+        if (generation != voiceprints.clear_generation(t) or owner_npz().exists()
+                or (db.kv("selfvoice", t) or {}).get("card") != card):
+            raise HTTPException(409, "[no_pending_voice] 没有待确认的声音，刷新页面再试")
+        db.put_kv("selfvoice", st, t)
+        if unit_bank is not None:
+            if voiceprints.upsert_vote(t, name="我", role="owner", embedding=unit_bank) is None:
+                raise HTTPException(403, "[voiceprints_blocked] voiceprint learning disabled")
+            save_owner({"self": unit_bank})
     if "confirmed" in st:
         ws.note(f"「我」的声音已确认（第 {a + 1} 个）：从下一段对话起认出「我」，已有的对话不变", "state")
     await ws.broadcast({"type": "self"})
@@ -216,6 +227,7 @@ async def check_round():
     without one is passed over for good), and of kind c, sentences a yes would teach; of kind a, CHECK_ME_DAY a day."""
     if not voiceprints.policy_allows_embed():
         return
+    generation = voiceprints.clear_generation()
     st = await anyio.to_thread.run_sync(db.kv, "voicecheck", limiter=threads.DB) or {}
     today = dt.date.today().isoformat()
     day = (st.get("day") if (st.get("day") or [None])[0] == today else [today, 0]) + [0]
@@ -243,7 +255,10 @@ async def check_round():
             st["day"] = [today, day[1] + 1, day[2] + (c["kind"] == "a")]
             log.info("voice check card %s %.3f", c["kind"], c["score"])
             break
-    db.put_kv("voicecheck", st)
+    with db.tx() as t:
+        if generation != voiceprints.clear_generation(t):
+            return
+        db.put_kv("voicecheck", st, t)
     if st.get("card") or gone:
         await ws.broadcast({"type": "voicecheck"})
 
@@ -307,11 +322,13 @@ async def check_answer(body: dict, request: Request = None):
         raise HTTPException(403, f"[voiceprints_blocked] {decision.reason}")
     if body.get("answer") not in ("yes", "no", "later"):
         raise HTTPException(400, "bad answer")
-    st, a, learned = db.kv("voicecheck") or {}, body["answer"], {}
-    if not (c := st.get("card")):
-        raise HTTPException(409, "[no_pending_voice] 没有待确认的声音，刷新页面再试")
-    st["card"] = None
-    db.put_kv("voicecheck", st)  # taken before any await: a second answer (another page) finds no card, learns nothing twice
+    with db.tx() as t:
+        generation = voiceprints.clear_generation(t)
+        st, a, learned = db.kv("voicecheck") or {}, body["answer"], {}
+        if not (c := st.get("card")):
+            raise HTTPException(409, "[no_pending_voice] 没有待确认的声音，刷新页面再试")
+        st["card"] = None
+        db.put_kv("voicecheck", st)  # taken before any await: a second answer (another page) finds no card, learns nothing twice
     try:
         if a == "yes" and c["kind"] == "a" and (c["conv"], c["label"]) in named():
             raise HTTPException(409, "named by the user since")  # their name is not overwritten with 我
@@ -321,7 +338,7 @@ async def check_answer(body: dict, request: Request = None):
             if not (rows := taught_by(c)):
                 raise HTTPException(409, "renamed since")  # the label's sentences gone: nothing to teach, not an empty ok
             if rows := [r for r in rows if not sounds.under_music(r, "check")]:
-                await enroll_soon(c["name"], rows)
+                await enroll_soon(c["name"], rows, generation)
             else:  # every one with music under it (BG_GATE): a yes that taught nothing, said so
                 learned = {"learned": 0, "reason": "background_music"}
         elif a == "no" and c["kind"] == "c":
@@ -333,9 +350,12 @@ async def check_answer(body: dict, request: Request = None):
     except (HTTPException, people.InvalidRename, people.UnknownConversation) as e:  # stale card
         log.warning("voice check %s %s: %s", c["conv"], c["label"], e.detail if isinstance(e, HTTPException) else str(e))
         a = "stale"
-    st = db.kv("voicecheck") or {}  # a round may have popped the next card meanwhile
-    st["log"] = (st.get("log") or [])[-199:] + [{"at": dt.datetime.now().isoformat(timespec="seconds"), "kind": c["kind"], "score": c["score"], "answer": a}]
-    db.put_kv("voicecheck", st)
+    with db.tx() as t:
+        if generation != voiceprints.clear_generation(t):
+            return {"ok": False}
+        st = db.kv("voicecheck") or {}  # a round may have popped the next card meanwhile
+        st["log"] = (st.get("log") or [])[-199:] + [{"at": dt.datetime.now().isoformat(timespec="seconds"), "kind": c["kind"], "score": c["score"], "answer": a}]
+        db.put_kv("voicecheck", st)
     await ws.broadcast({"type": "voicecheck"})
     return {"ok": a != "stale", **learned}
 

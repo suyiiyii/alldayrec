@@ -105,7 +105,10 @@ def voice_record(cid: str, label: str, e, rows: list[dict], device: str) -> dict
 
 def merge(t, early: dict, later: dict, mapping: dict) -> dict:
     """Every stored conversation reference: relational columns, structured JSON, voice keys and todo IDs."""
+    from alldayrec import memory
     old, new = later["id"], early["id"]
+    for cid in (old, new):
+        memory.materialize(t, "summary:" + cid)
     db.invalidate_episodes_for_convs([old, new], t)
     ids, voices = {old: new}, {f"{old}|{k}": f"{new}|{v}" for k, v in mapping.items()}
     # Todo identity includes its conversation. Pin a unique identity first, then rewrite cached recap IDs.
@@ -165,6 +168,7 @@ def merge(t, early: dict, later: dict, mapping: dict) -> dict:
             target_tl.setdefault("merged", []).append(timeline)
             timeline = target_tl
         db.put_timeline(new, timeline, t)
+    memory.relink(t, old, lambda _: new)
     db.delete_summary(old, t)
     for table, col in (("timelines", "conversation"), ("name_hints", "conv")):
         t.execute(f"DELETE FROM {table} WHERE {col} = ?", (old,))

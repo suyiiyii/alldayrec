@@ -43,6 +43,7 @@
     "server": "Something went wrong on the server. Try again later",
     "http": "The request didn't go through ({status})",
     "code": {
+      "person_ambiguous": "Names can repeat or change. Choose an existing person from the list.",
       "demo": "This is the online demo. Run your own instance to use it",
       "speakers_changed": "The speaker groups have changed. Refresh the page and try again",
       "undo_gone": "This rename can no longer be undone",
@@ -1170,6 +1171,38 @@
     "skip": "No thanks",
     "togetherDone": "{n} more conversation renamed, rewriting its summary | {n} more conversations renamed, rewriting their summaries",
     "twoPeople": "These sound like two people. Split the group in People › Organize voices first."
+  },
+  "identity": {
+    "edit": "Edit person, groups and history",
+    "create": "Add person",
+    "display": "Display name",
+    "nick": "Nickname",
+    "role": "Role",
+    "key": "Recordings keep the label “{name}”.",
+    "different": "A new person is separate, even with the same display name.",
+    "saved": "Person saved",
+    "members": "Grouped people",
+    "keep": "Grouping combines conversation lists. Original labels and voiceprints stay separate. You can undo a merge at any time.",
+    "split": "Undo merge",
+    "recordings": "Combined conversations ({n})",
+    "merge": "Merge into",
+    "choose": "Choose an existing person",
+    "reason": "Reason for merging (optional)",
+    "confirm": "Confirm merge",
+    "merged": "People grouped",
+    "separated": "Merge undone",
+    "more": "Show more",
+    "history": "Recent changes",
+    "reload": "People changed. Please reopen.",
+    "linked": "Grouped under {name}",
+    "event": {
+      "create": "Added person",
+      "edit": "Edited person",
+      "merge": "Merged people",
+      "split": "Undid merge",
+      "assign": "Corrected speaker",
+      "undo": "Undid correction"
+    }
   },
   "peopleHub": {
     "organize": "Organize voices",

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PersonPicker from "./PersonPicker.vue";
 import { computed, onBeforeUnmount, ref, useTemplateRef } from "vue";
 import { t } from "../i18n";
 import { get, hhmmss, post, type LabelSuggestions, type NameCheck as Check, type Row } from "../lib/api";
@@ -77,14 +78,14 @@ type Also = { voices: string[]; n: number; group: string; suggestion?: string };
 type Renamed = { renamed: number; voiceprints: number; learned?: boolean; undo: string; also: Also | null };
 type Done = { msg: string; undo: string; back: string }; // a rename's toast: its undo id, what 撤销 then says
 const done = (d: Done) => toast(d.msg, { undo: () => void undo(d.undo, d.back), ms: 10_000 });
-async function rename(from: string, to: string, check = false) {
+async function rename(from: string, to: string, check = false, person_id?: string, hint = false) {
   const c = props.conv;
   if (!c) return;
   const merge = c.participants.includes(to) || c.rows.some((r) => r.speaker === to);
   await run(async () => {
     const r = await post<Renamed | { check: Check }>(
       `/api/conversation/${encodeURIComponent(c.id)}/rename`,
-      { from, to, ...(check && { check: true }) },
+      { from, to, person_id, ...(hint && { hint }), ...(check && { check: true }) },
     );
     if ("check" in r) {
       ask.value = { to, check: r.check };
@@ -182,7 +183,8 @@ async function alias(name: string, of: string) {
     await props.reload();
   });
 }
-defineExpose({ open, close, rename, alias, hear, saving, error, detail });
+const suggest = (from: string, to: string) => rename(from, to, false, undefined, true);
+defineExpose({ open, close, rename, suggest, alias, hear, saving, error, detail });
 </script>
 
 <template>
@@ -223,7 +225,7 @@ defineExpose({ open, close, rename, alias, hear, saving, error, detail });
         <div v-if="maybe.length" class="line">
           <span class="muted">{{ t("conv.maybe") }}</span>
           <span v-for="g in maybe" :key="g.name" class="guess">
-            <button :disabled="saving" @click="rename(editing, g.name)">{{ g.name }}</button>
+            <button :disabled="saving" @click="suggest(editing, g.name)">{{ g.name }}</button>
             <button v-if="g.row" class="btn-ghost at" :title="t('conv.hear')" @click="toggle(g.row)">
               <Icon :name="player.playing === g.row.id ? 'square' : 'play'" :size="12" />{{ hhmmss(g.row.start) }}
             </button>
@@ -242,6 +244,7 @@ defineExpose({ open, close, rename, alias, hear, saving, error, detail });
             {{ t("conv.profile") }}
           </RouterLink>
         </div>
+        <PersonPicker :key="editing" :exclude="editing" :disabled="saving" @choose="(p) => rename(editing, p.name, false, p.id)" />
         <form class="line" @submit.prevent="newName.trim() && save()">
           <input
             ref="box"

@@ -50,12 +50,31 @@ CREATE TABLE IF NOT EXISTS enrolled (          -- bank.py: what taught each peop
 CREATE INDEX IF NOT EXISTS enrolled_name ON enrolled(name);  -- NULL the people row as it was before this table (n its sentences)
 CREATE TABLE IF NOT EXISTS contacts (          -- pure-text contact directory (zero biometrics; survives voiceprint wipe)
     id TEXT PRIMARY KEY,
-    name TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL UNIQUE,               -- immutable key used in historical transcripts, profiles and links
     aliases TEXT NOT NULL DEFAULT '[]',
     profile_body TEXT,
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL);
+    updated_at TEXT NOT NULL,
+    display_name TEXT,                       -- NULL means use the original name. Homonyms are allowed
+    nickname TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    assignment_version INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS person_feedback (
+    id INTEGER PRIMARY KEY,
+    person_id TEXT REFERENCES contacts(id),       -- no contact for the owner or anonymous labels
+    action TEXT NOT NULL,
+    other_id TEXT REFERENCES contacts(id),
+    at TEXT NOT NULL,
+    details TEXT NOT NULL);                  -- explicit user observations, separate from generated profiles
+CREATE INDEX IF NOT EXISTS person_feedback_by_person ON person_feedback(person_id, id);
+CREATE INDEX IF NOT EXISTS person_feedback_by_peer ON person_feedback(other_id, id);
+CREATE TABLE IF NOT EXISTS person_links (
+    member_id TEXT PRIMARY KEY REFERENCES contacts(id),
+    parent_id TEXT NOT NULL REFERENCES contacts(id),
+    feedback_id INTEGER NOT NULL UNIQUE REFERENCES person_feedback(id),
+    CHECK (member_id != parent_id));
+CREATE INDEX IF NOT EXISTS person_links_parent ON person_links(parent_id);
 CREATE TABLE IF NOT EXISTS voiceprint_vault (  -- isolated biometric embeddings (ReDimNet2 B6, 1 vote per source_conv_id)
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     contact_id TEXT REFERENCES contacts(id) ON DELETE SET NULL,
@@ -292,6 +311,31 @@ CREATE TABLE IF NOT EXISTS perf_pieces (      -- a device's final pieces and dra
     decode_ms REAL, vad_ms REAL, fed_s REAL,  -- piece_s NULL, beside the final rows)
     asr_ms REAL, embed_ms REAL, commit_ms REAL);
 CREATE INDEX IF NOT EXISTS perf_pieces_at ON perf_pieces(at);
+
+-- Stable records are independent of any one generated summary. A todo's initial id stays
+-- stable while its live todo_id can move on a conversation split or merge.
+CREATE TABLE IF NOT EXISTS memory_items (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL, effective_at TEXT,
+    person_id TEXT, todo_id TEXT UNIQUE, revision INTEGER NOT NULL, manual INTEGER NOT NULL,
+    origin TEXT NOT NULL, active INTEGER NOT NULL, details TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS memory_items_kind ON memory_items(kind,id);
+CREATE INDEX IF NOT EXISTS memory_todo_head ON todo_same(head);
+CREATE INDEX IF NOT EXISTS memory_items_origin ON memory_items(origin);
+CREATE INDEX IF NOT EXISTS memory_items_person ON memory_items(person_id);
+CREATE TABLE IF NOT EXISTS memory_sources (
+    item_id TEXT NOT NULL, origin TEXT NOT NULL, conversation TEXT NOT NULL,
+    at TEXT NOT NULL, sentence_id TEXT NOT NULL, quote TEXT NOT NULL,
+    PRIMARY KEY(item_id, origin, conversation, at, sentence_id, quote));
+CREATE INDEX IF NOT EXISTS memory_sources_origin ON memory_sources(origin);
+CREATE INDEX IF NOT EXISTS memory_sources_conv ON memory_sources(conversation);
+CREATE TABLE IF NOT EXISTS memory_links (
+    item_id TEXT NOT NULL, relation TEXT NOT NULL, target TEXT NOT NULL,
+    PRIMARY KEY(item_id, relation, target));
+CREATE INDEX IF NOT EXISTS memory_links_target ON memory_links(target);
+CREATE TABLE IF NOT EXISTS memory_revisions (
+    item_id TEXT NOT NULL, revision INTEGER NOT NULL, edited_at TEXT NOT NULL, body TEXT NOT NULL,
+    PRIMARY KEY(item_id, revision));
+
 CREATE TABLE IF NOT EXISTS perf_client (      -- sanitized web & WebView profiling (perf.ingest_client), kept perf.KEEP_DAYS
     at TEXT NOT NULL, kind TEXT NOT NULL,     -- kind: load, nav, cache, api, longtask, avail, ws, webview, error
     source TEXT NOT NULL, platform TEXT NOT NULL,  -- source: web | app; platform: ios | android | web
@@ -319,6 +363,11 @@ def _create_tables(c: sqlite3.Connection) -> None:
 
 
 def _upgrade_columns(c: sqlite3.Connection) -> None:
+    contacts = {r[1] for r in c.execute("PRAGMA table_info(contacts)")}
+    for column, definition in (("display_name", "TEXT"), ("nickname", "TEXT NOT NULL DEFAULT ''"),
+                               ("role", "TEXT NOT NULL DEFAULT ''"), ("assignment_version", "INTEGER NOT NULL DEFAULT 0")):
+        if column not in contacts:
+            c.execute(f"ALTER TABLE contacts ADD COLUMN {column} {definition}")
     if "can_write" not in {r[1] for r in c.execute("PRAGMA table_info(mcp_links)")}:  # 11-09: links made before could write
         c.execute("ALTER TABLE mcp_links ADD COLUMN can_write INTEGER NOT NULL DEFAULT 1")
     if "music" not in {r[1] for r in c.execute("PRAGMA table_info(sentences)")}:  # 10-25: songs kept out of voiceprints

@@ -12,8 +12,8 @@ from alldayrec import audio_window, people, person_profiles, routes_audio, route
 def test_route_import_boundaries():
     # Include lazy imports in error/retraction paths, not just the import-time graph.
     root = Path(people.__file__).parent
-    services = {"people", "person_profiles", "voice_learning", "audio_window"}
-    for name in services | {"summaries", "speaker_eval", "voiceprints", "voice_tools", "routes_voices", "routes_sentences"}:
+    services = {"people", "person_identity", "person_profiles", "voice_learning", "audio_window"}
+    for name in services | {"summaries", "speaker_eval", "voiceprints", "voice_tools", "routes_voices", "routes_sentences", "routes_speakers", "routes_people"}:
         for node in ast.walk(ast.parse((root / f"{name}.py").read_text(encoding="utf-8"))):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 targets = [alias.name for alias in node.names]

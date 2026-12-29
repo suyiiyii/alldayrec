@@ -37,6 +37,8 @@ An AI connection secret is returned only at creation; the database keeps its has
 
 ## People profiles
 
+You can edit a person's display name, nickname and role without changing earlier transcripts. Grouping people combines conversation lists and keeps the original voice samples separate. Person edits, merge reasons and label corrections are stored in the tenant database, including reversal records. Clearing voiceprints keeps this textual history.
+
 The 「AI 档案」 (AI profile) on a person's page is written by the LLM from your conversations with someone: who they are, what is known about them, what they are busy with, what others say about them, and what is still open. Every line cites where it came from. The tenant's `persona_v2` (see [Configuration](../reference/configuration.md#tenants-json)) picks the evidence; the two cases are below.
 
 **By default (`persona_v2` off)**
@@ -44,7 +46,7 @@ The 「AI 档案」 (AI profile) on a person's page is written by the LLM from y
 - **What goes out**: when a profile is made, to the LLM at `LLM_BASE_URL`: the 40 latest conversations with the person, each with its title, summary (first 300 characters) and their points in it; their to-dos and yours to them (at most 30, with text and due date); and the sentences where someone else said their name or an alias (at most 30), each with the two sentences either side as transcribed, with speaker labels.
 - **What is kept**: the `profiles` table of `live.db`, one row a person: each line of the profile, the conversations it cites (for to-dos and mentions also the sentence's time), and the model and usage that made it. A cited conversation opens as the whole conversation; a to-do or mention, at that sentence.
 - **Rules**: the prompt asks for evidence numbers on each line, and a line citing none that was given is dropped. Nothing else: the prompt asks for facts such as family and habits, does not tell what they said from what others said, forbids no sensitive attributes and needs no number of days.
-- **After a rename**: the old profile stays shown; the next one made uses the new labels.
+- A speaker correction hides earlier profiles of the named participants until they are refreshed. Editing a display name leaves attribution unchanged.
 
 **With `persona_v2` on**
 
@@ -53,7 +55,7 @@ The 「AI 档案」 (AI profile) on a person's page is written by the LLM from y
 - **Who said it**: decided by the code from what a line cites, not by the model. A line is theirs only when every sentence it cites is their own; citing anyone else's (a mention, or yours) at all makes it what others say. The same holds for who they are: one resting on others' words moves to what others say.
 - **What is never written**: the prompt forbids inferring or writing health, sexual orientation, religion, political views, ethnicity, criminal records or financial details, even when they said it themselves; this rests on the prompt alone, the code does not filter it. With under 5 days of evidence, no character traits or habits: the prompt asks so, and the code drops lines the model marks as a trait; one it does not mark gets through.
 - **What is kept**: as above, plus a hash (not the content) of each conversation it cites, to tell whether the profile still holds. A citation opens at the sentence.
-- **After a rename**: after a rename, merge or split of speakers or conversations, once a conversation it used changed, the old profile is void and no longer shown, and the next one is made from the new labels. With the flag turned off again, stored profiles are shown as they are.
+- **After a rename**: after a rename, merge or split of speakers or conversations, once a conversation it used changed, the old profile is void and no longer shown, and the next one is made from the new labels. Turning off the flag keeps invalid profiles hidden.
 
 **Either way**
 

@@ -89,12 +89,18 @@ description: "服务器里有哪些对象（上传块、定稿段、句子、对
 | 说话人标签 | 一句话是谁说的：「我」、人名、`S1` `S2`…，或 `S?`（太短或音乐） | — | `sentences.speaker` | 定稿时由声纹聚类给出（`diarist.py`、`transcript.py` 的 `label_sentences`） | 见下文[说话人标签](#说话人标签) | 随句子 |
 | 声音 | 一段对话里一个标签的平均声纹和一段示例音频 | `(conv, label)`，别处写成 `conv\|label` | `voices` | 每 5 分钟给最近 3 天结束的对话补算（`routes_voices.py` 的 `voices_loop`）；迟到层 | 改名时跟着标签走 | — |
 | 不是这个人 | 一个声音被标成「不属于这一组」 | `(voice, grp)` | `apart` | 人物页的「不是」「拆开」 | 改名、合并时跟着改 | — |
-| 人 | 一个有名字的人的声纹：最多 5 个样本，聚类跟最近的那个比 | `name` | `people`（均值）、`people_samples` | 第一次有句子学进这个名字 | 每学一句或撤一句，从 `enrolled` 重新生成：每段对话一个样本，最像的两两合并，直到剩 5 个（`bank.py`） | — |
+| 声音样本 | 一个有名字的人的声纹：最多 5 个样本，聚类跟最近的那个比 | `name` | `people`（均值）、`people_samples` | 第一次有句子学进这个名字 | 每学一句或撤一句，从 `enrolled` 重新生成：每段对话一个样本，最像的两两合并，直到剩 5 个（`bank.py`） | — |
 | 声纹来源 | 一个人的声纹是从哪句学来的，一句一行 | 无；`row` 是句子的 `rowid` | `enrolled` | 改名后学声纹（`enroll`） | 改走、撤销时删掉对应行 | — |
 | 别名 | 一个人的另一个称呼 | `alias` | `aliases` | 网页 | — | — |
-| 联系人目录 | 纯文本人物元数据（零生物特征） | `name` | `contacts` | 命名/导入联系人（`voiceprints.py`） | 改名、别名更新 | 一键清除声纹时完整保留 |
+| 人物 | 显示名、昵称、角色和历史录音使用的固定标签 | `id` | `contacts` | 对话出现已命名说话人或在人物页新增 | 按 ID 编辑人物属性 | 清除声纹后保留 |
+| 人物分组 | 从成员到上级人物的可撤销关联 | `member_id` | `person_links` | 合并两个分组的根人物 | 按对应的 `feedback_id` 撤销 | 两个旧 ID 都能继续访问 |
+| 人物反馈 | 编辑属性、纠正发言归属、合并人物的记录 | `id` | `person_feedback` | 用户操作 | 撤销追加记录 | 重新生成画像和清除声纹后保留 |
 | 声纹库 | 物理隔离的生物特征向量（ReDimNet2 B6，每对话最多一票） | `(name, role, model_version, source_conv_id)` | `voiceprint_vault` | 确认声纹卡片或改名学习（`voiceprints.py`） | 按声纹策略维护 | `DELETE /api/voiceprints` 一键原子清空 |
 | 「我」的声纹 | 录音者本人 | — | data 目录下的 `owner-redimnet2.npz` | 「哪个是你」卡片、「这是你吗」卡片，或把标签改成「我」 | 同左 | `DELETE /api/voiceprints` 一并清空 |
+
+两个人可以同名。人物页显示昵称、角色和录音标签以供区分。纠正一段对话、单句或一组声音的归属时可以传 `person_id`。手动输入名称并启用 `check` 时，遇到重名要先选人。旧客户端仍可传原来的录音标签。
+
+`GET /api/people/{person_id}` 汇总分组内的成员和对话，同一段对话只列一次。合并保留双方原来的录音标签、画像和声音样本。服务重启后也可以撤销合并，恢复原分组。编辑显示名不改历史转录。纠正说话人会改变发言归属，依赖这一归属的旧画像随之失效。
 
 ## 关系
 
@@ -259,6 +265,20 @@ erDiagram
         text id
         text speaker
     }
+    contacts {
+        text id PK
+        text name UK
+        text display_name
+    }
+    person_links {
+        text member_id PK
+        text parent_id
+        int feedback_id
+    }
+    person_feedback {
+        int id PK
+        text person_id
+    }
     people {
         text name PK
     }
@@ -283,8 +303,13 @@ erDiagram
     sentences }o..o{ voices : "speaker = label"
     sentences ||--o{ enrolled : "row = rowid"
     people ||--o{ enrolled : "name"
-    people ||--o{ aliases : "name"
-    people ||--o| profiles : "name"
+    contacts ||--o| people : "name"
+    contacts ||--o{ aliases : "name"
+    contacts ||--o| profiles : "name"
+    contacts ||--o{ person_feedback : "person_id"
+    contacts ||--o| person_links : "member_id"
+    contacts ||--o{ person_links : "parent_id"
+    person_feedback ||--o| person_links : "feedback_id"
 ```
 
 ## 层
@@ -403,3 +428,11 @@ flowchart TD
 - [架构与数据流](./architecture.md)：组成部分、音频怎么进来、各引擎的说话人从哪里来。
 - [数据目录](../reference/data.md)：每张表、每个文件存什么。
 - [配置项](../reference/configuration.md)：本页的值里哪些可以用环境变量调整。
+
+## 长期信息与证据
+
+例如，上周决定周五发版，本周改到下周一。保存第二条决定时用 `supersedes` 指向第一条。两次讨论各自保留原句。再次提到同一件事可用 `same` 关联。事实的 `effective_at` 是生效时间，证据的 `at` 是发言时间，两者可以不同。项目用 `members` 串联多个对话或有效场次，各自的边界保持不变。
+
+- `GET /api/memory` 用 `id`、`conversation`、`person`、`project` 或 `kind` 之一查询。查看旧摘要或画像时，尚未存为独立条目的内容可按来源读取，版本为 0。按人物查会包含同组成员的证据，撤销合并后各自可查。
+- `POST /api/memory` 可新建事实、决定、项目，或带上 `id` 和 `revision` 修订已有条目。修订版本 0 时一并带上返回的 `origin`。冲突返回 409，重新读取再修改。来源列表追加，关联列表整组替换。待办沿用原完成状态。读权限可查询，修改需要完整权限。
+- `memory_items` 保存当前值，`memory_sources` 引用对话和可定位的发言，`memory_links` 记录关联，`memory_revisions` 保存历史版本。重新生成摘要或画像时保留用户修订。按 ID 可以回查失效的推断及其历史。

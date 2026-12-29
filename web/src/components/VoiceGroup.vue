@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PersonPicker from "./PersonPicker.vue";
 import { onBeforeUnmount, ref, watch } from "vue";
 import { lang, t } from "../i18n";
 import {
@@ -11,6 +12,7 @@ import {
   type Voice,
 } from "../lib/api";
 import { play, player, stopClip } from "../lib/audio";
+import type { Identity } from "../lib/identity";
 import type { useMutation } from "../lib/mutation";
 import { likeness, speakerLabel } from "../lib/speakers";
 import { toast } from "../lib/toast";
@@ -23,6 +25,7 @@ const props = defineProps<{
   g: Speaker;
   title: string;
   names: string[];
+  identities?: Identity[];
   mutation: ReturnType<typeof useMutation>;
   changed: (from: string | null, to?: string) => Promise<void>;
   undo: (id: string, from?: string, to?: string | null) => Promise<void>;
@@ -140,7 +143,7 @@ async function name(
   to: string,
   what: string,
   suggestion?: string,
-  only: { voices?: string[]; all?: boolean; check?: boolean } = {},
+  only: { hint?: boolean; person_id?: string; voices?: string[]; all?: boolean; check?: boolean } = {},
 ) {
   to = to.trim();
   if (!to) return;
@@ -213,7 +216,7 @@ async function detach(g: Speaker, v: Voice) {
       <span>{{ t("speakers.called") }}</span>
       <span v-for="x in g.called" :key="x.name" class="alias">
         <span>{{ t("speakers.calledIn", { name: x.name, n: x.n }) }}</span>
-        <button class="chip" :disabled="busy" @click="name(g, x.name, title)">
+        <button class="chip" :disabled="busy" @click="name(g, x.name, title, undefined, { hint: true })">
           {{ t("speakers.nameAs", { name: x.name }) }}
         </button>
       </span>
@@ -371,6 +374,13 @@ async function detach(g: Speaker, v: Voice) {
       <button class="btn-ghost" @click="clearDecision">{{ t("speakers.cancel") }}</button>
     </div>
   </div>
+  <PersonPicker
+    v-if="editing && identities"
+    :directory="identities"
+    :exclude="g.name"
+    :disabled="busy"
+    @choose="(p) => name(g, p.name, title, undefined, { person_id: p.id })"
+  />
   <div v-if="editing && names.length" class="chips">
     <button
       v-for="n in names.filter((n) => n !== g.name).slice(0, 12)"

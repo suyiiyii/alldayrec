@@ -5,7 +5,7 @@ import datetime as dt
 import json
 from fastapi import APIRouter, HTTPException
 
-from alldayrec import db, people
+from alldayrec import db, people, person_identity
 from alldayrec.core import find_conversation
 
 router = APIRouter()
@@ -101,8 +101,10 @@ async def sentence_speaker(sid: str, body: dict):
     heard as music (S?: always the row alone) given to someone is a voice: its music flag goes, the undo puts it back."""
     c, r = sentence(sid, body.get("conv"))
     try:
-        return await people.rename_sentence(c, r, body.get("conv"), (body.get("to") or "").strip())
-    except people.UnknownConversation as exc:
+        return await people.rename_sentence(c, r, body.get("conv"), person_identity.assignment(body, "to"))
+    except person_identity.Changed as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (people.UnknownConversation, person_identity.MissingPerson) as exc:
         raise HTTPException(404, str(exc)) from exc
-    except people.InvalidRename as exc:
+    except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

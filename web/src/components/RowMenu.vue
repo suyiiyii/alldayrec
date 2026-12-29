@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PersonPicker from "./PersonPicker.vue";
 import { computed, nextTick, ref, useTemplateRef } from "vue";
 import { useRoute } from "vue-router";
 import { t } from "../i18n";
@@ -108,7 +109,7 @@ async function toFix() {
   void place();
   names.value = await get<string[]>("/api/names").catch(() => []);
 }
-async function fix(to: string) {
+async function fix(to: string, person_id?: string, check = false) {
   if (!to) return;
   const r = row.value!,
     c = conv.value!,
@@ -118,7 +119,7 @@ async function fix(to: string) {
   try {
     const res = await post<{ voiceprints: number; undo: string }>(
       `/api/sentences/${encodeURIComponent(r.id)}/speaker`,
-      { conv: c.id, to },
+      { conv: c.id, to, person_id, ...(check && { check }) },
     );
     r.speaker = to; // the live page's row; the conversation page loads again
     r.music = undefined; // given to someone, a ♪ row is a voice (the server clears it too)
@@ -222,11 +223,12 @@ async function undo(r: Row, id: string, from: string, music?: number) {
           </button>
         </div>
       </form>
-      <form v-else class="fix" @submit.prevent="fix(name.trim())">
+      <form v-else class="fix" @submit.prevent="fix(name.trim(), undefined, true)">
         <p class="who">{{ t("rowMenu.fixWho") }}</p>
         <button v-for="p in choices" :key="p" type="button" class="item" @click="fix(p)">
           <Avatar :name="p" />{{ speakerLabel(p) }}
         </button>
+        <PersonPicker :exclude="row.speaker" @choose="(p) => fix(p.name, p.id)" />
         <div class="new">
           <input
             v-model="name"

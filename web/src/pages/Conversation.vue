@@ -535,7 +535,7 @@ function edit(label: string) {
             <a class="at" :href="'#' + h.at" @click.prevent="listen(h.at)"
               ><Icon name="play" :size="12" />{{ hhmmss(h.at) }}</a
             >
-            <button v-if="anon(h.who)" :disabled="speaker?.saving" @click="speaker?.rename(h.who, h.canon)">
+            <button v-if="anon(h.who)" :disabled="speaker?.saving" @click="speaker?.suggest(h.who, h.canon)">
               {{ t("conv.renameTo", { name: h.canon }) }}
             </button>
             <button v-else-if="h.canon === h.name" :disabled="speaker?.saving" @click="speaker?.alias(h.name, h.who)">
@@ -548,7 +548,7 @@ function edit(label: string) {
               <Icon :name="player.playing === `${id}|${l.who}` ? 'square' : 'play'" :size="14" /></button
             ><span class="who">{{ speakerLabel(l.who) }}</span
             >{{ t("conv.like", { likeness: likeness(l.score), name: l.name }) }}
-            <button :disabled="speaker?.saving" @click="speaker?.rename(l.who, l.name)">
+            <button :disabled="speaker?.saving" @click="speaker?.suggest(l.who, l.name)">
               {{ t("conv.isName", { name: l.name }) }}
             </button>
           </li>
@@ -557,7 +557,7 @@ function edit(label: string) {
               <Icon :name="player.playing === `${id}|${e.who}` ? 'square' : 'play'" :size="14" /></button
             ><span class="who">{{ speakerLabel(e.who) }}</span
             >{{ t("conv.elsewhere", { n: e.convs, name: e.name }, e.convs) }}
-            <button :disabled="speaker?.saving" @click="speaker?.rename(e.who, e.name)">
+            <button :disabled="speaker?.saving" @click="speaker?.suggest(e.who, e.name)">
               {{ t("conv.renameTo", { name: e.name }) }}
             </button>
           </li>
