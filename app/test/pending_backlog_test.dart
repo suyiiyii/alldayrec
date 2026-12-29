@@ -101,4 +101,51 @@ void main() {
     expect(color(), Colors.orange.shade700);
     await tester.pumpWidget(const SizedBox());
   });
+
+  for (final (locale, label) in [(const Locale('en'), 'To upload'), (const Locale('zh'), '待传')]) {
+    testWidgets('375px mic status panel shows full $label tile without ellipsis truncation', (tester) async {
+      tester.view.physicalSize = const Size(375, 667);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'token': 'test', 'source': 'mic'});
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async => switch (call.method) {
+            'deviceName' => 'Phone',
+            'version' => '1.8.0+137',
+            'nearby' => <Object>[],
+            'status' => {
+              'running': false,
+              'source': 'mic',
+              'uploading': false,
+              'pending': 12,
+              'pendingBytes': 65536,
+            },
+            'recorder' || 'permissions' => <String, Object>{},
+            _ => null,
+          });
+      addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, null));
+      await tester.pumpWidget(MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        locale: locale,
+        home: const Home(),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(ActionChip));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+
+      final labelFinder = find.text(label);
+      expect(labelFinder, findsOneWidget);
+      final labelWidget = tester.widget<Text>(labelFinder);
+      expect(labelWidget.overflow, isNot(TextOverflow.ellipsis));
+      // Lone mic tile spans the sheet instead of being squeezed to 1/3 width (109px) on a 375px screen.
+      final cardFinder = find.ancestor(of: labelFinder, matching: find.byType(Card));
+      expect(tester.getSize(cardFinder).width, greaterThan(300));
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+    });
+  }
 }

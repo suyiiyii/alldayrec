@@ -107,4 +107,39 @@ void main() {
       expect(taps, 1);
     });
   }
+
+  test('authErrored survives the 401 body finish, forces fromStart over reload, and limits auto-reload per token', () {
+    final target = Uri.parse('https://example.invalid/');
+    final w = WebLoad()
+      ..started()
+      ..finished();
+    expect([w.loaded, w.authErrored], [true, false]);
+
+    // A 401 response body still triggers onPageFinished; authErrored must remain set until a clean 200 finish.
+    w
+      ..started()
+      ..httpAuthError(target)
+      ..finished();
+    expect(w.authErrored, isTrue);
+    expect(w.authErrorTarget, target);
+
+    final calls = <String>[];
+    w.load(reload: () => calls.add('reload'), fromStart: () => calls.add('fromStart'));
+    expect(calls, ['fromStart']);
+
+    // Each renewed token may claim at most one automatic recovery reload.
+    expect(w.claimAutoReload(''), isFalse);
+    expect(w.claimAutoReload('jwt-2'), isTrue);
+    expect(w.loadedToken, 'jwt-2');
+    expect(w.claimAutoReload('jwt-2'), isFalse);
+    expect(w.claimAutoReload('jwt-3'), isTrue);
+
+    // Clean 200 load clears authErrored and restores normal reload().
+    w
+      ..started()
+      ..finished();
+    expect([w.loaded, w.authErrored, w.authErrorTarget], [true, false, null]);
+    w.load(reload: () => calls.add('reload'), fromStart: () => calls.add('fromStart'));
+    expect(calls, ['fromStart', 'reload']);
+  });
 }

@@ -25,6 +25,8 @@ class RecordingWebViews extends WebViewPlatform {
   int clearCookiesCalls = 0;
   int reloadCalls = 0;
   Completer<String?>? uaCompleter;
+  Completer<void>? cookieWriteHold;
+  bool waitingOnCookieWrite = false;
 
   @override
   PlatformWebViewController createPlatformWebViewController(PlatformWebViewControllerCreationParams params) {
@@ -50,7 +52,14 @@ class RecordingCookieManager extends PlatformWebViewCookieManager {
   RecordingCookieManager(this.views, super.params) : super.implementation();
   final RecordingWebViews views;
   @override
-  Future<void> setCookie(WebViewCookie cookie) async => views.cookies.add(cookie);
+  Future<void> setCookie(WebViewCookie cookie) async {
+    final hold = views.cookieWriteHold;
+    if (hold != null) {
+      views.waitingOnCookieWrite = true;
+      await hold.future;
+    }
+    views.cookies.add(cookie);
+  }
   @override
   Future<bool> clearCookies() async {
     views.clearCookiesCalls++;
@@ -63,10 +72,16 @@ class RecordingController extends PlatformWebViewController {
   final RecordingWebViews views;
   RecordingDelegate? delegate;
   Uri? lastUri;
+  bool forceNullCurrentUrl = false;
+  Completer<String?>? currentUrlCompleter;
   final channels = <String, JavaScriptChannelParams>{};
 
   @override
-  Future<String?> currentUrl() async => lastUri?.toString();
+  Future<String?> currentUrl() async {
+    if (currentUrlCompleter != null) return currentUrlCompleter!.future;
+    if (forceNullCurrentUrl) return null;
+    return lastUri?.toString();
+  }
 
   @override
   Future<String?> getUserAgent() => views.uaCompleter?.future ?? Future.value('Mozilla/5.0 Test');
@@ -162,6 +177,7 @@ class _TestProvider extends SelfHostedAuthAdapter {
     server: 'https://example.invalid', accountId: 'a', accessToken: 'old', uploadToken: 'bg',
   );
   int rotations = 0;
+  bool failRefresh = false;
   @override
   AuthMode get mode => AuthMode.managed;
   @override
@@ -172,10 +188,16 @@ class _TestProvider extends SelfHostedAuthAdapter {
   }) async => session;
   @override
   Future<AccountSession?> refreshSession() async {
+    if (failRefresh) return null;
     rotations++;
     session = session!.copyWith(accessToken: 'new-$rotations');
     await notifySessionRefreshed(session!);
     return session;
+  }
+
+  Future<void> pushRefreshedToken(String token) async {
+    session = session!.copyWith(accessToken: token);
+    await notifySessionRefreshed(session!);
   }
   @override
   Uri webViewUri(AccountSession session, String path) => Uri.parse('${session.server}$path');
@@ -631,6 +653,327 @@ void main() {
     await tester.pump();
     expect(views.reloadCalls, 0);
     expect(views.loadedUris.map((u) => u.path).toList(), ['/', '/']);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('cold start background refresh recovers authErrored and stale visible tabs once per token',
+      (tester) async {
+    final views = RecordingWebViews();
+    final adapter = _TestProvider()..failRefresh = true;
+    WebViewPlatform.instance = views;
+    SharedPreferences.setMockInitialValues({});
+    _mockRecorder(tester);
+
+    await tester.pumpWidget(MaterialApp(
+      home: Home(authAdapter: adapter),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: const Locale('en'),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final c = views.controllers.single;
+    final target = c.lastUri!;
+    expect(views.loadedHeaders.single['Authorization'], 'Bearer old');
+
+    // Timeline hits 401 while refresh transiently fails; WebView still fires onPageFinished for the 401 body.
+    final error401 = HttpResponseError(response: WebResourceResponse(uri: target, statusCode: 401));
+    c.delegate!.onHttpError!(error401);
+    c.delegate!.onPageFinished!(target.toString());
+    await tester.pump();
+    expect(views.loadedUris, hasLength(1));
+
+    // Background refresh rotates to new-1 -> _onAdapterSessionRefreshed writes cookies and auto-reloads Timeline ONCE.
+    await adapter.pushRefreshedToken('new-1');
+    await tester.pump();
+    expect(views.cookies.last.value, 'new-1');
+    expect(views.loadedUris, [target, target]);
+    expect(views.loadedHeaders.last['Authorization'], 'Bearer new-1');
+
+    // Repeated 401 or duplicate refresh for the SAME token must NOT trigger an infinite reload loop.
+    c.delegate!.onHttpError!(error401);
+    await adapter.pushRefreshedToken('new-1');
+    await tester.pump();
+    expect(views.loadedUris, hasLength(2));
+
+    // Clean 200 completion clears authErrored; subsequent background refresh updates cookies without reloading healthy tab.
+    c.delegate!.onPageStarted!(target.toString());
+    c.delegate!.onPageFinished!(target.toString());
+    await tester.pump();
+    await adapter.pushRefreshedToken('new-2');
+    await tester.pump();
+    expect(views.cookies.last.value, 'new-2');
+    expect(views.loadedUris, hasLength(2));
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('onHttpError 401 reloads with synced cookies when token already rotated, and manual refresh recovers 401 without reload()',
+      (tester) async {
+    final views = RecordingWebViews();
+    final adapter = _TestProvider()..failRefresh = true;
+    WebViewPlatform.instance = views;
+    SharedPreferences.setMockInitialValues({});
+    _mockRecorder(tester);
+
+    await tester.pumpWidget(MaterialApp(
+      home: Home(authAdapter: adapter),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: const Locale('en'),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final c = views.controllers.single;
+    final target = c.lastUri!;
+    // First mark the tab as previously loaded (200 OK).
+    c.delegate!.onPageFinished!(target.toString());
+    await tester.pump();
+
+    // Background refresh rotates token to new-1 (healthy loaded tab does NOT auto-reload).
+    await adapter.pushRefreshedToken('new-1');
+    await tester.pump();
+    expect(views.loadedUris, hasLength(1));
+
+    // Later an in-flight navigation initiated with the old token receives 401 -> onHttpError sees token already rotated,
+    // skips redundant refreshSession(), syncs cookies and navigates with loadRequest once.
+    final cookiesBefore401 = views.cookies.length;
+    final error401 = HttpResponseError(response: WebResourceResponse(uri: target, statusCode: 401));
+    c.delegate!.onHttpError!(error401);
+    await tester.pump();
+    expect(adapter.rotations, 0);
+    expect(views.cookies.length, greaterThan(cookiesBefore401));
+    expect(views.cookies.last.value, 'new-1');
+    expect(views.loadedUris, [target, target]);
+    expect(views.loadedHeaders.last['Authorization'], 'Bearer new-1');
+    expect(views.reloadCalls, 0);
+
+    // Suppose that load also hits 401 (still on new-1, failRefresh=true -> no auto-loop) and finishes its 401 body.
+    c.delegate!.onHttpError!(error401);
+    c.delegate!.onPageFinished!(target.toString());
+    await tester.pump();
+    expect(views.loadedUris, hasLength(2));
+
+    // User taps the AppBar Refresh button: must sync cookies and call loadRequest (not reload()) because tab is authErrored.
+    final cookiesBeforeManual = views.cookies.length;
+    await tester.tap(find.byIcon(Icons.refresh));
+    await tester.pump();
+    await tester.pump();
+    expect(views.cookies.length, greaterThan(cookiesBeforeManual));
+    expect(views.cookies.last.value, 'new-1');
+    expect(views.reloadCalls, 0);
+    expect(views.loadedUris, [target, target, target]);
+    expect(views.loadedHeaders.last['Authorization'], 'Bearer new-1');
+
+    // Manual refresh must NOT reset autoReloadedToken: another 401 + duplicate refresh for the SAME token stays at 3 loads.
+    c.delegate!.onHttpError!(error401);
+    await adapter.pushRefreshedToken('new-1');
+    await tester.pump();
+    expect(views.loadedUris, hasLength(3));
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('iOS null-URI 401 recovers for both (401 -> onPageFinished -> refresh) and (401 -> refresh -> onPageFinished)',
+      (tester) async {
+    // Timing 1: /m -> 401 (request=null, response.uri=null) -> onPageFinished -> refresh completes -> auto loadRequest #2.
+    final views1 = RecordingWebViews();
+    final adapter1 = _TestProvider()..failRefresh = true;
+    WebViewPlatform.instance = views1;
+    SharedPreferences.setMockInitialValues({});
+    _mockRecorder(tester);
+
+    await tester.pumpWidget(MaterialApp(
+      home: Home(authAdapter: adapter1),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: const Locale('en'),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final c1 = views1.controllers.single;
+    final mUri = Uri.parse('https://example.invalid/m');
+    c1.lastUri = mUri;
+    const ios401 = HttpResponseError(response: WebResourceResponse(uri: null, statusCode: 401));
+    c1.delegate!.onHttpError!(ios401);
+    c1.delegate!.onPageFinished!(mUri.toString());
+    await tester.pump();
+    expect(views1.loadedUris, hasLength(1));
+
+    // Refresh completes after onPageFinished -> writes new-1 cookie and automatically issues 2nd loadRequest to /m.
+    await adapter1.pushRefreshedToken('new-1');
+    await tester.pump();
+    expect(views1.cookies.last.value, 'new-1');
+    expect(views1.loadedUris, hasLength(2));
+    expect(views1.loadedUris.last, mUri);
+    expect(views1.loadedHeaders.last['Authorization'], 'Bearer new-1');
+
+    // If the 2nd load also hits null-URI 401 and finishes, manual Refresh uses loadRequest (not reload()).
+    c1.delegate!.onHttpError!(ios401);
+    c1.delegate!.onPageFinished!(mUri.toString());
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.refresh));
+    await tester.pump();
+    await tester.pump();
+    expect(views1.reloadCalls, 0);
+    expect(views1.loadedUris, hasLength(3));
+    expect(views1.loadedUris.last.path, '/');
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 5));
+
+    // Timing 2: /m -> 401 (null URI, uncommitted null currentUrl) -> refresh completes -> onPageFinished -> recovers cleanly.
+    final views2 = RecordingWebViews();
+    final adapter2 = _TestProvider()..failRefresh = true;
+    WebViewPlatform.instance = views2;
+    SharedPreferences.setMockInitialValues({});
+    _mockRecorder(tester);
+
+    await tester.pumpWidget(MaterialApp(
+      home: Home(authAdapter: adapter2),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: const Locale('en'),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final c2 = views2.controllers.single..forceNullCurrentUrl = true;
+    c2.delegate!.onHttpError!(ios401);
+    await adapter2.pushRefreshedToken('new-1');
+    c2.delegate!.onPageFinished!(mUri.toString());
+    await tester.pump();
+    expect(views2.cookies.last.value, 'new-1');
+    expect(views2.loadedUris, hasLength(2));
+    expect(views2.loadedUris.last.path, '/');
+    expect(views2.loadedHeaders.last['Authorization'], 'Bearer new-1');
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('Android subresource 401 and late async 401 callbacks never hijack or mark the tab authErrored',
+      (tester) async {
+    final views = RecordingWebViews();
+    final adapter = _TestProvider()..failRefresh = true;
+    WebViewPlatform.instance = views;
+    SharedPreferences.setMockInitialValues({});
+    _mockRecorder(tester);
+
+    await tester.pumpWidget(MaterialApp(
+      home: Home(authAdapter: adapter),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: const Locale('en'),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final c = views.controllers.single;
+    final mUri = Uri.parse('https://example.invalid/m');
+    c.lastUri = mUri;
+    c.delegate!.onPageFinished!(mUri.toString());
+    await tester.pump();
+
+    // Same-origin subresources (/assets/preview.png and /media/thumb.png) return 401 via Android onHttpError.
+    final asset401 = HttpResponseError(
+      request: WebResourceRequest(uri: Uri.parse('https://example.invalid/assets/preview.png')),
+      response: const WebResourceResponse(uri: null, statusCode: 401),
+    );
+    final media401 = HttpResponseError(
+      request: WebResourceRequest(uri: Uri.parse('https://example.invalid/media/thumb.png')),
+      response: const WebResourceResponse(uri: null, statusCode: 401),
+    );
+    c.delegate!.onHttpError!(asset401);
+    c.delegate!.onHttpError!(media401);
+    await tester.pump();
+
+    // Background token rotation must NOT reload or navigate the healthy tab to the subresource image.
+    await adapter.pushRefreshedToken('new-1');
+    await tester.pump();
+    expect(views.loadedUris, hasLength(1));
+    expect(views.loadedUris.every((u) => !u.path.contains('preview.png') && !u.path.contains('thumb.png')), isTrue);
+
+    // Manual Refresh uses reload() on the healthy tab and never navigates to the subresource image.
+    await tester.tap(find.byIcon(Icons.refresh));
+    await tester.pump();
+    await tester.pump();
+    expect(views.reloadCalls, 1);
+    expect(views.loadedUris, hasLength(1));
+
+    // Late async onHttpError callback from a previous navigation must be ignored once a newer navigation starts.
+    final delayed = Completer<String?>();
+    c.currentUrlCompleter = delayed;
+    c.delegate!.onHttpError!(HttpResponseError(
+      request: WebResourceRequest(uri: mUri),
+      response: const WebResourceResponse(uri: null, statusCode: 401),
+    ));
+    // A newer main-frame navigation starts and finishes before the stale currentUrl() future resolves.
+    c.currentUrlCompleter = null;
+    c.delegate!.onPageStarted!('https://example.invalid/c/99');
+    c.delegate!.onPageFinished!('https://example.invalid/c/99');
+    delayed.complete(mUri.toString());
+    await tester.pump();
+    await adapter.pushRefreshedToken('new-2');
+    await tester.pump();
+    expect(views.loadedUris, hasLength(1));
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('navigation during slow setCookie invalidates older 401 and never pulls tab back', (tester) async {
+    final views = RecordingWebViews();
+    final adapter = _TestProvider()..failRefresh = true;
+    WebViewPlatform.instance = views;
+    SharedPreferences.setMockInitialValues({});
+    _mockRecorder(tester);
+
+    await tester.pumpWidget(MaterialApp(
+      home: Home(authAdapter: adapter),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: const Locale('en'),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final c = views.controllers.single;
+    final old = c.lastUri!;
+    c.delegate!.onPageFinished!(old.toString());
+    await tester.pump();
+    await adapter.pushRefreshedToken('new-1');
+    await tester.pump();
+    expect(views.loadedUris, [old]);
+
+    // Pause setCookie inside onHttpError's _applyWebViewCookies, then navigate the tab to /c/99.
+    views.cookieWriteHold = Completer<void>();
+    c.delegate!.onHttpError!(HttpResponseError(
+      request: WebResourceRequest(uri: old),
+      response: const WebResourceResponse(uri: null, statusCode: 401),
+    ));
+    await tester.pump();
+    expect(views.waitingOnCookieWrite, isTrue);
+
+    final newer = old.resolve('/c/99');
+    c.lastUri = newer;
+    c.delegate!.onPageStarted!(newer.toString());
+    c.delegate!.onPageFinished!(newer.toString());
+    await tester.pump();
+    expect(c.lastUri, newer);
+
+    // Once setCookie finishes, the stale 401 must NOT call loadRequest('/') and pull /c/99 back to '/'.
+    views.cookieWriteHold!.complete();
+    await tester.pump();
+    expect(c.lastUri, newer);
+    expect(views.loadedUris, [old]);
 
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 5));

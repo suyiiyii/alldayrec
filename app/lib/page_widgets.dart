@@ -56,7 +56,13 @@ Widget statTile(BuildContext context,
           Row(children: [
             Icon(icon, color: color, size: 22),
             const SizedBox(width: 6),
-            Flexible(child: Text(label, style: t.textTheme.labelLarge?.copyWith(color: cs.onSurfaceVariant), overflow: TextOverflow.ellipsis)),
+            Flexible(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: AlignmentDirectional.centerStart,
+                child: Text(label, maxLines: 1, style: t.textTheme.labelLarge?.copyWith(color: cs.onSurfaceVariant)),
+              ),
+            ),
           ]),
           const SizedBox(height: 10),
           // a narrow tile (three in a row) shrinks a long value rather than wrapping it
