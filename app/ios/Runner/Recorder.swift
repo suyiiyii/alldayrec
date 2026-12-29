@@ -18,7 +18,7 @@ enum Recorder {
   static var bean: BeanLink?  // or a Feishu recorder bean (Bean.swift)
   static var nearby: Nearby?  // the add-recorder page's scan, while it is open
   static var probe: CBCentralManager?  // whether Bluetooth is on, for that page
-  static var uploader: Uploader?
+  @Shared static var uploader: Uploader? = nil
   static var interruptedAt: Int64?
   static var foregroundApp = true
   static var messenger: FlutterBinaryMessenger?  // for a deep link from the Live Activity while the app runs
@@ -31,19 +31,50 @@ enum Recorder {
   private static var micRecoveryWork: DispatchWorkItem?
   private static var lifecycleObservers: [NSObjectProtocol] = []
   private static var noticeGeneration: UInt64 = 0  // main: invalidates stale async notification callbacks
-  private static var hasCredentials: Bool {
-    UploadTarget(defaults.string(forKey: "server"), defaults.string(forKey: "token")) != nil
-  }
+  private static var hasCredentials: Bool { queue.target != nil }
   /// The device's conversation from the latest upload's answer (`talk`, SU-776), and when it came (wall ms).
   @Shared static var talk: [String: Any]? = nil
   @Shared static var talkAt: Int64 = 0
   static var markedAt: Int64 = 0  // 标记这一刻, last pressed (wall ms)
-  static let defaults = UserDefaults(suiteName: "recorder")!
-  static let dir: URL = {
-    let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("chunks")
-    try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-    return d
-  }()
+  private static let accounts = UploadQueues(
+    support: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0],
+    settings: UserDefaults(suiteName: "recorder")!, suite: "recorder")
+  @Shared private(set) static var queue = accounts.restore()
+  static var defaults: UserDefaults { queue.prefs }
+  static var dir: URL { queue.chunks }
+
+  /// Main thread only. An already running producer never learns another owner's paths.
+  private static func selectAccount(_ a: [String: Any], resumeQueue: Bool) {
+    let next = accounts.select(UploadTarget(a["server"] as? String, a["token"] as? String),
+                               accountId: a["accountId"] as? String)
+    if queue.refresh(from: next) {
+      uploader?.retry()
+    } else {
+      queue.revoke()
+      uploader?.cancel()
+      if slicer != nil || link != nil || bean != nil { stop() }
+      uploader = nil
+      cancelMicRecoveryRetry()
+      micRecoveryPending = false
+      micRecovery = nil
+      defaults.set(false, forKey: "active")
+      defaults.removeObject(forKey: "micActiveAt")
+      interruptedAt = nil
+      talk = nil
+      talkAt = 0
+      markedAt = 0
+      applyNotice(.clear)
+      queue = next
+      if #available(iOS 17.0, *) { Glance.privacyChanged() }
+      DeviceLog.start(dir: next.support, prefs: next.prefs, target: { next.target })
+      next.recoverPieces()
+      RecordingToday.bootstrap(queue: dir, archive: archiveURL(), prefs: defaults, now: now())
+    }
+    if resumeQueue && hasCredentials && uploader == nil && queue.hasBacklog {
+      upload()
+      endAfterQueue()
+    }
+  }
 
   static func register(_ messenger: FlutterBinaryMessenger) {
     Recorder.messenger = messenger
@@ -92,22 +123,13 @@ enum Recorder {
         result(nil)
       case "deviceName": result(UIDevice.current.name)  // "iPhone" since iOS 16 without the user-assigned-device-name entitlement
       case "upload": if Uploader.pending(dir) > 0 { upload() }; result(nil)
-      case "account":  // settings saved (a new server or token, a scan to sign in again): the queue goes there now, a refused
-        // one tries again (Uploader.haltedAt); with a recorder as the source no start would bring them
-        for k in ["server", "token"] { defaults.set(a[k] as? String ?? "", forKey: k) }
-        if !hasCredentials {
-          cancelMicRecoveryRetry()
-          micRecoveryPending = false
-          micRecovery = nil
-          defaults.set(false, forKey: "active")
-          defaults.removeObject(forKey: "micActiveAt")
-          if uploader?.note?["code"] as? String == "killed" { uploader?.note = nil }
-          applyNotice(.clear)
-        }
-        if let u = uploader {
-          u.target = UploadTarget(a["server"] as? String, a["token"] as? String)
-          u.haltedAt = 0
-          if let c = u.note?["code"] as? String, ["uploadUnauthorized", "uploadRefused"].contains(c) { u.note = nil }
+      case "account":
+        if a["verifyOnly"] as? Bool == true {
+          if !queue.verifiesManaged(server: a["server"] as? String, accountId: a["accountId"] as? String) {
+            selectAccount([:], resumeQueue: false)
+          }
+        } else {
+          selectAccount(a, resumeQueue: true)
         }
         if #available(iOS 17.0, *) { Glance.requestTick(urgent: true) }
         result(nil)
@@ -182,6 +204,7 @@ enum Recorder {
           DispatchQueue.main.async { result(err ?? FlutterError(code: "notConnected", message: nil, details: nil)) }
         }
       case "unbind":  // the recorder forgets every phone (when connected); this iPhone's keys stay (no API: Settings)
+        let defaults = Recorder.defaults, link = Recorder.link
         Thread.detachNewThread {
           let name = defaults.string(forKey: "bleName")
           // first: the link must not reconnect when the recorder drops it
@@ -320,8 +343,13 @@ enum Recorder {
   /// here, the link's connect request waits for the recorder's reboot and wakes the app for it.
   static func relink() {
     guard slicer == nil, link == nil, bean == nil, defaults.string(forKey: "source") == "ble" else { return }
-    _ = start(Dictionary(uniqueKeysWithValues: ["server", "token", "device", "source", "archive", "foreground", "background"]
-      .compactMap { k in defaults.object(forKey: k).map { (k, $0) } }))
+    guard let target = queue.target else { return }
+    var values = Dictionary(uniqueKeysWithValues: ["device", "source", "archive", "foreground", "background"]
+      .compactMap { k in defaults.object(forKey: k).map { (k, $0) } })
+    values["server"] = target.server
+    values["token"] = target.token
+    values["accountId"] = queue.accountId
+    _ = start(values)
   }
 
   /// New lengths from the server (the "slices" call, or Uploader from an upload's answer): the running slicer cuts its
@@ -336,8 +364,9 @@ enum Recorder {
 
   private static func start(_ a: [String: Any]) -> String? {
     guard UploadTarget(a["server"] as? String, a["token"] as? String) != nil else { return "connectionRequired" }
+    selectAccount(a, resumeQueue: false)
     if slicer != nil || link != nil || bean != nil { return nil }
-    for k in ["server", "token", "device", "source"] { defaults.set(a[k] as? String ?? "", forKey: k) }
+    for k in ["device", "source"] { defaults.set(a[k] as? String ?? "", forKey: k) }
     defaults.set(a["archive"] as? Bool ?? true, forKey: "archive")
     defaults.set(a["foreground"] as? Int ?? 1, forKey: "foreground")
     defaults.set(a["background"] as? Int ?? 20, forKey: "background")
@@ -373,19 +402,21 @@ enum Recorder {
 
   private static func startLink() {
     let fm = FileManager.default
-    let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    let support = queue.support
+    upload()
+    let sender = uploader
     if Bean.isBean(defaults.string(forKey: "bleName")) {  // one recorder at a time: a bean has its own link
       bean = BeanLink(chunks: dir, state: support.appendingPathComponent("bean"), sliceS: sliceS, report: { name, hw in
-        uploader?.report(name, hw)
+        sender?.report(name, hw)
         if #available(iOS 17.0, *) { Glance.requestTick() }  // battery, link and sync change the card as they happen
       })
       bean!.start()
       return
     }
     let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]  // undated audio: in the Files app, as on Android
-    link = BleLink(chunks: dir, undated: docs.appendingPathComponent("undated"), mirrors: support.appendingPathComponent("recorder"),
+    link = BleLink(chunks: dir, undated: queue.documentFolder(docs, "undated"), mirrors: support.appendingPathComponent("recorder"),
                    sliceS: sliceS, report: { name, hw in
-      uploader?.report(name, hw)
+      sender?.report(name, hw)
       if #available(iOS 17.0, *) { Glance.requestTick() }
     })
     link!.start()
@@ -421,16 +452,19 @@ enum Recorder {
   /// Once every piece is up (however long that takes, across suspensions), the saved end, unless recording started
   /// or resumed meanwhile (which removes it).
   private static func endAfterQueue(_ done: @escaping () -> Void = {}) {
+    let owner = queue, sender = uploader
+    guard let at = owner.timestamp("endAt"), let sender, owner.target != nil else { done(); return }
     Thread.detachNewThread {
-      while autoreleasepool(invoking: { Uploader.pending(dir) > 0 && defaults.object(forKey: "endAt") != nil }) {  // see Uploader.main
-        Thread.sleep(forTimeInterval: 0.5)
+      defer { done() }
+      while let account = owner.target, owner.timestamp("endAt") == at {
+        if autoreleasepool(invoking: { Uploader.pending(owner.chunks) == 0 }) {
+          let device = owner.prefs.string(forKey: "endDevice")
+          guard owner.timestamp("endAt") == at else { continue }
+          if sender.end(at, device: device, account: account) {
+            owner.acknowledgeEnd("endAt", at: at, target: account)
+          } else { Thread.sleep(forTimeInterval: 5) }
+        } else { Thread.sleep(forTimeInterval: 0.5) }
       }
-      if let at = defaults.object(forKey: "endAt") as? Int64 {  // the server may close the conversation now
-        uploader?.end(at, device: defaults.string(forKey: "endDevice"))
-        defaults.removeObject(forKey: "endAt")
-        defaults.removeObject(forKey: "endDevice")
-      }
-      done()
     }
   }
 
@@ -640,7 +674,11 @@ enum Recorder {
     Store.pieceCreated = { RecordingToday.pieceFinished($0) }  // before any link can write a piece
     // app/ios/e2e/run.sh: settings in the launch environment (only devicectl or a debugger sets one); null removes a key
     if let j = ProcessInfo.processInfo.environment["LR_E2E"], let d = try? JSONSerialization.jsonObject(with: Data(j.utf8)) as? [String: Any] {
-      for (k, v) in d {
+      _ = queue  // snapshot any pre-upgrade credentials before applying test settings
+      if d.keys.contains("server") || d.keys.contains("token") {
+        queue = accounts.select(UploadTarget(d["server"] as? String, d["token"] as? String), accountId: d["accountId"] as? String)
+      }
+      for (k, v) in d where !["server", "token", "accountId", UploadQueues.selection].contains(k) {
         let u = k.hasPrefix("flutter.") ? UserDefaults.standard : defaults  // flutter.*: the Dart side's shared_preferences
         if v is NSNull { u.removeObject(forKey: k) } else { u.set(v, forKey: k) }
       }
@@ -650,7 +688,8 @@ enum Recorder {
     if let s = ProcessInfo.processInfo.environment["LR_E2E_KILL"].flatMap(Double.init) {
       DispatchQueue.main.asyncAfter(deadline: .now() + s) { kill(getpid(), SIGKILL) }
     }
-    DeviceLog.start(dir: dir.deletingLastPathComponent(), prefs: defaults)
+    let restored = queue
+    DeviceLog.start(dir: restored.support, prefs: restored.prefs, target: { restored.target })
     foregroundApp = UIApplication.shared.applicationState != .background
     installLifecycleObservers()
     // what the app says of itself: this launch (in the background: iOS brought it back for the
@@ -659,24 +698,15 @@ enum Recorder {
     DeviceLog.app(DeviceLog.mine(), "launch", foregroundApp ? "App 启动" : "App 启动（在后台被系统拉起）")
     MXMetricManager.shared.add(Metrics.shared)
     permissions(UIApplication.shared.backgroundRefreshStatus)
-    let fm = FileManager.default
-    var last: Int64 = 0
-    for f in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
-      let m = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate).map { Int64($0.timeIntervalSince1970 * 1000) } ?? 0
-      last = max(last, m)
-      if f.lastPathComponent.contains(".part.") {  // no sample count: <start>_g<dB>.ogg (or <start>.aac from the app before)
-        try? fm.moveItem(at: f, to: dir.appendingPathComponent(f.lastPathComponent.replacingOccurrences(of: ".part.", with: ".")))
-      }
-    }
+    let last = queue.recoverPieces()
     if #available(iOS 17.0, *) { Glance.run() }
     let wasActive = defaults.bool(forKey: "active")
     let source = defaults.string(forKey: "source")
     switch MicKillRecovery.launchAction(wasActive: wasActive, source: source, hasCredentials: hasCredentials, foreground: foregroundApp) {
     case .restoreBLE:
       startLink()
-      upload()
     case .none:
-      guard Uploader.pending(dir) > 0 || defaults.object(forKey: "endAt") != nil else { return }
+      guard queue.hasBacklog else { return }
       upload()
       endAfterQueue()
     case .clearStale:
@@ -704,14 +734,10 @@ enum Recorder {
   /// One uploader for the queue directory; a new start only refreshes its settings, so no piece goes twice.
   private static func upload() {
     guard hasCredentials else { return }
-    let archive = defaults.bool(forKey: "archive")
-      ? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("recordings") : nil
-    let u = uploader ?? Uploader(dir: dir)
-    u.target = UploadTarget(defaults.string(forKey: "server"), defaults.string(forKey: "token"))
+    let u = uploader ?? Uploader(owner: queue)
     u.device = defaults.string(forKey: "device") ?? "phone"
-    u.archive = archive
-    u.haltedAt = 0  // a start tries a refused queue again, with the server and token it brings
-    if let c = u.note?["code"] as? String, ["uploadUnauthorized", "uploadRefused"].contains(c) { u.note = nil }
+    u.archive = archiveURL()
+    u.retry()
     if uploader == nil { uploader = u; u.start() }
   }
 
@@ -720,13 +746,8 @@ enum Recorder {
   /// Where finished pieces are archived while the 设置 › 保存录音 switch is on (nil: they are dropped after upload).
   static func archiveURL() -> URL? {
     guard defaults.bool(forKey: "archive") else { return nil }
-    return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("recordings")
+    return queue.documentFolder(FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0], "recordings")
   }
-
-  /// Where the server's finalization waits for a recorder's backlog (BleLink.holdAhead), nil: it does not.
-  static func hold(_ tag: String) -> Int64? { (defaults.object(forKey: "hold:\(tag)") as? NSNumber)?.int64Value }
-  /// Where a bean's latest live transfer began (BeanIo.liveFrom), nil: none yet.
-  static func liveFrom(_ tag: String) -> Int64? { (defaults.object(forKey: "live:\(tag)") as? NSNumber)?.int64Value }
 
   /// The phone, for the status sent with its recorder's: this build, the system, the model identifier
   /// (iPhone18,1; never the name the person gave the phone), its battery and whether it saves power or runs hot (iOS
@@ -778,574 +799,6 @@ enum Recorder {
     f.dateFormat = "HH:mm:ss"
     return f.string(from: Date(timeIntervalSince1970: Double(ms) / 1000))
   }
-}
-
-/// The input node's stream, resampled to 16 kHz mono and encoded as Ogg Opus pieces (OggOpus.swift) whose length
-/// follows the app state, each named by the wall time of its first sample and its sample count. A run is one
-/// encoder over continuous audio; an interruption (a call), a route change (AirPods) or a media services reset ends
-/// it, and the next run re-anchors the wall time. Everything that starts or stops the engine runs on the main
-/// thread; the run and the files belong to `q`.
-final class Slicer {
-  /// PlayAndRecord options for phone-microphone capture (#547): mixable with other apps, Bluetooth A2DP output kept
-  /// available without pulling AirPods into HFP call mic, and defaultToSpeaker routes to bottom speaker when no wired
-  /// or Bluetooth headphones are connected (connected headphones still take precedence).
-  static let audioCategoryOptions: AVAudioSession.CategoryOptions = [.mixWithOthers, .allowBluetoothA2DP, .defaultToSpeaker]
-
-  var foreground = true
-  private(set) var files = 0
-  private(set) var error: Any?  // a code the app words (recorder_status.dart), or the system's own message
-  var isInterrupted: Bool { gapFrom != nil }
-  var isRetrying: Bool { resumeRetry.active }
-  private let dir: URL
-  private var fgS: Int, bgS: Int  // set on q
-  private var engine = AVAudioEngine()  // new after a media services reset
-  private let out = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: OpusPieces.rate, channels: 1, interleaved: false)!
-  private let q = DispatchQueue(label: "slicer")  // owns run, anchorMs, fileSlice
-  private var run: OpusPieces?
-  private var inputLevel = MicInput() // owned by q
-  @Shared private(set) var micQuietMs = 0
-  private var anchorMs: Int64 = 0, fileSlice = 0
-  private var gapFrom: Int64?  // main: the system stopped the recording at this time and it has not resumed yet
-  private var observers: [NSObjectProtocol] = []
-  private var resumeRetry = MicResumeRetry()  // main: bounded foreground backoff retries after transient route errors
-  private var retryWork: DispatchWorkItem?  // main
-  private var stopped = false  // main: set on manual stop so no delayed retry can restart recording
-  private var interruptNotice = MicInterruptNotice()  // main
-  // What the server's timeline says of this recording, as device-log events of the phone's audio name:
-  // why it heard nothing (mic_lost, its reason, then mic_back), and when the phone played media aloud (media_on/off)
-  private let device = Recorder.defaults.string(forKey: "device") ?? "phone"  // the pieces' device (Recorder.upload)
-  private var lost: String?  // main: the reason of the mic_lost sent, until its mic_back
-  private var aloud = false  // q: media_on sent, until its media_off
-  private var mediaTimer: DispatchSourceTimer?  // q
-
-  init(dir: URL, fgS: Int, bgS: Int) { self.dir = dir; self.fgS = fgS; self.bgS = bgS }
-
-  func sliceS() -> Int { foreground ? fgS : bgS }
-
-  func setSlices(fg: Int, bg: Int) { q.async { self.fgS = fg; self.bgS = bg } }
-
-  func setForeground(_ on: Bool) {
-    foreground = on
-    if !on { cancelRetry() }
-  }
-
-  private func cancelRetry() {
-    retryWork?.cancel()
-    retryWork = nil
-    resumeRetry.cancel()
-  }
-
-  func start() throws {
-    try activate()
-    try restart()
-    watchMedia()
-    let nc = NotificationCenter.default, session = AVAudioSession.sharedInstance()
-    observers = [
-      nc.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] n in
-        guard let self, !self.stopped, let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
-        // ended: resume whether or not it says shouldResume. It may never come; then the app coming to the front resumes
-        if AVAudioSession.InterruptionType(rawValue: raw) == .began {
-          self.cancelRetry()
-          self.pause()
-          // a call, or another app (or Siri) took the microphone: iOS says neither which nor whose. CallKit's
-          // CXCallObserver would tell a call, but the App Store in China refuses apps that link CallKit
-          self.lose("interrupted")
-          if let from = self.gapFrom { Recorder.applyNotice(self.interruptNotice.onInterruptionBegan(at: from)) }
-        } else {
-          self.resume(retryInForeground: self.foreground)
-        }
-      },
-      // the output moved (headphones in or out): whether media is aloud may have changed with it
-      nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: nil) { [weak self] _ in
-        self?.q.async { self?.checkMedia() }
-      },
-      nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) { [weak self] _ in
-        guard let self, !self.stopped else { return }
-        self.cancelRetry()
-        self.pause()
-        self.engine = AVAudioEngine()  // every audio object of before is dead; the session is set up again in resume
-        self.resume(retryInForeground: self.foreground)
-      },
-      nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] n in
-        guard let self, !self.stopped, n.object as AnyObject === self.engine, self.gapFrom == nil else { return }
-        do { try self.restart() } catch {
-          self.pause()
-          self.failed("routeFailed", error)
-          if self.foreground, let gen = self.resumeRetry.beginCycle(now: ProcessInfo.processInfo.systemUptime, force: true) {
-            self.scheduleNextRetry(gen: gen)
-          }
-        }
-      },
-    ]
-  }
-
-  func stop() {
-    stopped = true
-    cancelRetry()
-    Recorder.applyNotice(interruptNotice.onRecoveredOrStopped())
-    observers.forEach(NotificationCenter.default.removeObserver)
-    q.sync {
-      mediaTimer?.cancel()
-      mediaTimer = nil
-      if aloud { aloud = false; DeviceLog.app(device, "media_off", "停止录音，不再看手机外放") }
-    }
-    if lost != nil { lost = nil; DeviceLog.app(device, "mic_back", "停止录音") }
-    engine.inputNode.removeTap(onBus: 0)
-    engine.stop()
-    q.sync { finishRun() }
-    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-  }
-
-  /// Mixable, so playing a video or a podcast neither silences it nor interrupts the recording (.record did both);
-  /// recording is passive and keeps playback on the user's output: .allowBluetoothA2DP keeps AirPods/Bluetooth
-  /// headphones available as an output (playAndRecord hides them otherwise; A2DP is output only), and
-  /// .defaultToSpeaker routes playback to the bottom speaker instead of the top earpiece when no wired or Bluetooth
-  /// headphones are connected (connected headphones still take precedence). No .allowBluetooth: the input would move
-  /// to the AirPods' call microphone. .measurement: no voice processing.
-  private func activate() throws {
-    let session = AVAudioSession.sharedInstance()
-    try session.setCategory(.playAndRecord, mode: .measurement, options: Self.audioCategoryOptions)
-    if #available(iOS 14.5, *) { try session.setPrefersNoInterruptionsFromSystemAlerts(true) }  // a call as a banner: only answering it interrupts
-    try session.setActive(true)
-  }
-
-  /// The system took the microphone: the piece being written ends here and the gap starts.
-  private func pause() {
-    if gapFrom == nil { gapFrom = Recorder.now() }
-    error = ["code": "interrupted", "at": gapFrom!]
-    q.sync { finishRun() }
-  }
-
-  /// Records again after a pause (interruption over, media services back, the app back in front). iOS may refuse
-  /// to start recording from the background: then the gap stays open, a local reminder notification alerts the user,
-  /// the server gets its start as the end of the recording, and returning to the foreground runs bounded retries
-  /// (0.5 s / 1.5 s / 3.0 s) so transient post-call audio-route teardown errors self-heal reliably.
-  func resume(retryInForeground: Bool = false, force: Bool = false) {
-    guard !stopped, gapFrom != nil else { return }
-    if retryInForeground && foreground {
-      guard let gen = resumeRetry.beginCycle(now: ProcessInfo.processInfo.systemUptime, force: force) else { return }
-      retryWork?.cancel()
-      retryWork = nil
-      attemptResume(gen: gen, allowRetry: true)
-    } else {
-      cancelRetry()
-      attemptResume(gen: nil, allowRetry: false)
-    }
-  }
-
-  private func attemptResume(gen: UInt64?, allowRetry: Bool) {
-    guard !stopped, let from = gapFrom else {
-      cancelRetry()
-      return
-    }
-    do {
-      try activate()
-      try restart()
-      cancelRetry()
-      gapFrom = nil
-      error = nil
-      Recorder.applyNotice(interruptNotice.onRecoveredOrStopped())
-      Recorder.resumed(after: from)
-      if lost != nil { lost = nil; DeviceLog.app(device, "mic_back", "手机麦克风接着录了") }
-      if #available(iOS 17.0, *) { Glance.tick(urgent: true) }
-    } catch {
-      failed("resumeFailed", error)
-      if allowRetry, let gen { scheduleNextRetry(gen: gen) }
-    }
-  }
-
-  private func scheduleNextRetry(gen: UInt64) {
-    guard let next = resumeRetry.nextDelay(foreground: foreground, canRetry: !stopped && gapFrom != nil,
-                                           now: ProcessInfo.processInfo.systemUptime),
-          next.generation == gen else { return }
-    let work = DispatchWorkItem { [weak self] in
-      guard let self else { return }
-      self.retryWork = nil
-      guard self.resumeRetry.isValid(next.generation, foreground: self.foreground,
-                                     canRetry: !self.stopped && self.gapFrom != nil) else { return }
-      self.attemptResume(gen: next.generation, allowRetry: true)
-    }
-    retryWork = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + next.delay, execute: work)
-  }
-
-  private func failed(_ code: String, _ e: Error) {
-    let from = gapFrom ?? Recorder.now()
-    error = ["code": code, "at": from, "detail": e.localizedDescription]
-    lose(code == "routeFailed" ? "route" : "system")  // resumeFailed after an interruption: its reason stays
-    Recorder.gap(from: from)
-    Recorder.applyNotice(interruptNotice.onResumeFailed(at: from, foreground: foreground))
-  }
-
-  /// The microphone heard nothing from now: why (interrupted, route, system), once until it records again.
-  private func lose(_ reason: String) {
-    if lost != nil { return }
-    lost = reason
-    let why = ["interrupted": "通话中，或麦克风被其他 App 或 Siri 占用", "route": "麦克风切换后没能接着录"][reason] ?? "系统暂停了录音"
-    DeviceLog.app(device, "mic_lost", "手机麦克风没在录：\(why)", level: "warn", fields: ["reason": reason])
-  }
-
-  /// Every 2 s while recording: another app plays music or video (not mixable: secondaryAudioShouldBeSilencedHint, so
-  /// not navigation prompts or a silent keep-alive) and not into headphones or another room's speaker (the microphone
-  /// hears it). A Bluetooth speaker, CarPlay, AirPlay and HDMI count as headphones: no telling where they play, and
-  /// leaving media unmarked costs less than marking people as media. Not while interrupted (a call is on the receiver).
-  private func watchMedia() {
-    let t = DispatchSource.makeTimerSource(queue: q)
-    t.schedule(deadline: .now() + 2, repeating: 2, leeway: .seconds(1))
-    t.setEventHandler { [weak self] in self?.checkMedia() }
-    t.resume()
-    q.sync { mediaTimer = t }
-  }
-
-  private static let quiet: Set<AVAudioSession.Port> = [.headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .usbAudio, .carAudio, .airPlay, .HDMI]
-
-  private func checkMedia() {  // on q
-    let s = AVAudioSession.sharedInstance()
-    if run == nil { return }  // interrupted, or between runs: keep what was said
-    let now = s.secondaryAudioShouldBeSilencedHint && !s.currentRoute.outputs.contains { Slicer.quiet.contains($0.portType) }
-    if now == aloud || mediaTimer == nil { return }
-    aloud = now
-    DeviceLog.app(device, now ? "media_on" : "media_off", now ? "手机在外放音乐或视频" : "手机停止外放")
-  }
-
-  /// (Re)attach the tap with the input's current format and start a new run at the current wall time. Each tap
-  /// has its own resampler and run, so a buffer of the old tap still on its way cannot reach the new ones.
-  private func restart() throws {
-    let input = engine.inputNode
-    input.removeTap(onBus: 0)
-    engine.stop()
-    let format = input.outputFormat(forBus: 0)
-    guard let resampler = AVAudioConverter(from: format, to: out) else { throw NSError(domain: "Slicer", code: 1, userInfo: [NSLocalizedDescriptionKey: "no input (\(format))"]) }
-    let run = try q.sync { () throws -> OpusPieces in
-      finishRun()
-      anchorMs = Recorder.now()
-      let r = try OpusPieces(open: { [unowned self] first in
-        fileSlice = sliceS()
-        return dir.appendingPathComponent(String(format: "%lld_g%g.part.ogg", anchorMs + first * 1000 / Int64(OpusPieces.rate), Capture.gainDb))
-      }, full: { [unowned self] n in  // the slice length is up, or the state changed to a shorter slice that is already over
-        let sr = Int64(OpusPieces.rate), state = sliceS()
-        return n >= Int64(fileSlice) * sr || (state < fileSlice && n >= Int64(state) * sr)
-      }, closed: { [unowned self] url, _, n in  // <start>_g<dB>.part.ogg becomes <start>_g<dB>_<n>.ogg (Store.piece)
-        let dest = url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent.replacingOccurrences(of: ".part.ogg", with: "_\(n).ogg"))
-        do {
-          try FileManager.default.moveItem(at: url, to: dest)
-          Store.pieceCreated?(dest)
-        } catch {}
-        files += 1
-      })
-      self.run = r
-      return r
-    }
-    input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buf, _ in self?.convert(buf, resampler, run) }
-    logCapture()
-    engine.prepare()
-    try engine.start()
-  }
-
-  /// How this run captures, in the device log when a value changed (also across runs and launches: DeviceLog.appChanged):
-  /// the app's gain, the session mode and the system's own input gain (whether iOS lets it be set: level calibration,
-  /// 11-19 E5). Records only.
-  private func logCapture() {
-    let s = AVAudioSession.sharedInstance()
-    let f: [String: Any] = ["capture_gain_db": Capture.gainDb, "session_mode": s.mode.rawValue, "input_gain": s.inputGain,
-                            "input_gain_settable": s.isInputGainSettable]
-    DeviceLog.appChanged(device, "capture", String(format: "采集：App 增益 %+g dB · %@ · 系统输入增益 %.2f（%@）", Capture.gainDb,
-                                                   s.mode.rawValue, s.inputGain, s.isInputGainSettable ? "可调" : "不可调"), fields: f)
-  }
-
-  private func convert(_ buf: AVAudioPCMBuffer, _ resampler: AVAudioConverter, _ run: OpusPieces) {
-    guard let o = AVAudioPCMBuffer(pcmFormat: out, frameCapacity: AVAudioFrameCount(Double(buf.frameLength) * out.sampleRate / buf.format.sampleRate) + 16)
-    else { return }
-    var fed = false, err: NSError?
-    resampler.convert(to: o, error: &err) { _, status in
-      if fed { status.pointee = .noDataNow; return nil }
-      fed = true; status.pointee = .haveData; return buf
-    }
-    if let err { error = "\(err)"; return }
-    guard o.frameLength > 0 else { return }
-    q.async {
-      let samples = UnsafeMutableBufferPointer(start: o.floatChannelData![0], count: Int(o.frameLength))
-      self.inputLevel.observe(UnsafeBufferPointer(samples))
-      self.micQuietMs = self.inputLevel.quietMs
-      Capture.louder(samples)
-      do { try run.write(o) } catch { self.error = "\(error)" }
-    }
-  }
-
-  private func finishRun() {  // on q
-    inputLevel = MicInput()
-    micQuietMs = 0
-    do { try run?.finish() } catch { self.error = "\(error)" }
-    run = nil
-  }
-}
-
-/// Uploads the .ogg files (.aac from the app before) in start order; a file is archived or deleted once the server has it,
-/// so the directory is the offline queue. What an answer means is UploadAnswer (Store.swift): a 5xx or no answer is tried
-/// again, forever; a piece the server says it cannot decode leaves the queue; any other 4xx stops the uploads with the
-/// queue kept (haltedAt). The BLE recorder's back-to-back pieces waiting together go
-/// as one request, as on Android (each is a whole Ogg stream, so their bytes in a row decode as one): with 1 s pieces
-/// one request per piece cannot keep up when a request takes over a second.
-final class Uploader: Thread {
-  @Shared var target: UploadTarget? = nil
-  var device = "phone", archive: URL?
-  private(set) var sent = 0
-  var note: [String: Any]?  // a code the app words (recorder_status.dart)
-  private let dir: URL
-  @Shared private var fails = 0      // in a row, and since when (unix ms)
-  var uploadFails: Int { fails }     // the status' uploadFails: for the lock screen's upload warning
-  private var failedAt: Int64 = 0
-  @Shared private var okAt: Int64 = 0  // the last upload the server took (unix ms; 0: none since the launch)
-  /// When an answer no retry fixes came (UploadAnswer .auth, .refused; unix ms, 0: none): nothing goes up, the queue
-  /// stays, until settings saved in the app or a start clear it (Recorder "account", Recorder.upload, with the server and
-  /// token they bring), or UploadAnswer.haltMs on, when it tries once more.
-  @Shared var haltedAt: Int64 = 0
-
-  init(dir: URL) { self.dir = dir }
-
-  /// The latest upload's answer said the live page is open (slice.watched): until a minute after it, for BeanSync
-  /// (BeanLink.watched()); monotonic ms that go on while the phone sleeps (systemUptime does not).
-  @Shared static var watchedUntil: Int64 = 0
-  static func monoMs() -> Int64 { Int64(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1_000_000) }
-
-  /// The first pieces of the queue of one BLE recorder that follow each other (a stop or a kill leaves a gap), at most
-  /// 30: one request, one stretch from its first piece's start. Following means later: with what is said now first,
-  /// the backlog after it is older and goes on its own. The microphone's go one at a time, each with its n.
-  private func batch(_ q: [URL]) -> [URL] {
-    guard let d = Store.piece(q[0])?.device else { return [q[0]] }
-    var out = [q[0]]
-    for f in q.dropFirst() {
-      guard out.count < 30, let p = Store.piece(f), p.device == d, (1...1500).contains(p.start - Store.piece(out.last!)!.start) else { break }
-      out.append(f)
-    }
-    return out
-  }
-
-  static func files(_ dir: URL) -> [URL] {
-    ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
-      .compactMap { f in Store.piece(f).map { (f, $0.start) } }
-      .sorted { $0.1 < $1.1 }.map { $0.0 }
-  }
-
-  static func pending(_ dir: URL) -> Int { files(dir).count }
-
-  /// A pool per pass: this thread never ends, and what Foundation autoreleases on it (the directory listed every second,
-  /// each batch read) would otherwise stay for good.
-  override func main() { while true { autoreleasepool(invoking: pass) } }
-
-  private func pass() {
-    guard let account = target else {
-      if note?["code"] as? String != "connectionRequired" { note = ["code": "connectionRequired"] }
-      Thread.sleep(forTimeInterval: 1)
-      return
-    }
-    if note?["code"] as? String == "connectionRequired" { note = nil }
-    if UploadAnswer.waits(haltedAt: haltedAt, now: Recorder.now(), beanWifi: UploadPath.device != nil) { Thread.sleep(forTimeInterval: 2); return }
-    // a recorder's pieces from its hold (a bean's: its live transfer) on go first: what is said now, ahead of a
-    // backlog read off its card or left by an outage (11-20: after a Wi-Fi fast transfer the live page waited 4 min)
-    let all = Uploader.files(dir), ahead = { (f: URL) in
-      Store.piece(f).map { p in p.device.flatMap { Recorder.hold($0) ?? Recorder.liveFrom($0) }.map { p.start >= $0 } ?? false } ?? false
-    }
-    let q = all.filter(ahead) + all.filter { !ahead($0) }
-    ends(q)
-    guard let f = q.first, let p = Store.piece(f) else { Thread.sleep(forTimeInterval: 1); return }
-    let b = batch(q)
-    // the hold with every upload while there is one: the server lets go when an upload comes without it
-    let hold = p.device.flatMap(Recorder.hold).map { "&hold=\($0)" } ?? ""
-    do {
-      var got: Data?
-      let body = try b.reduce(Data()) { $0 + (try Data(contentsOf: $1)) }
-      guard target == account else { return }  // signed out or switched during queue or file I/O
-      let code = try post(account, "/api/chunks?device=\(enc(p.device ?? device))&start=\(p.start)" + (p.n.map { "&n=\($0)" } ?? "") + hold
-                          + (p.gainDb.map { String(format: "&capture_gain_db=%g", $0) } ?? "")
-                          + (Recorder.defaults.bool(forKey: "glance") ? "&glance=1" : ""),
-                          body, f.pathExtension == "ogg" ? "audio/ogg" : "audio/aac",
-                          reply: { got = $0 })
-      let answer = UploadAnswer.of(code, got)
-      if answer == .ok, let got {
-        Uploader.slices(got)
-        Recorder.talk = (try? JSONSerialization.jsonObject(with: got) as? [String: Any])?["talk"] as? [String: Any]
-        Recorder.talkAt = Recorder.now()
-      }
-      switch answer {
-      case .ok:
-        note = nil  // first: an archive failure in keep() below must stay visible
-        haltedAt = 0
-        okAt = Recorder.now()
-        if fails > 0 {
-          let s = (okAt - failedAt) / 1000
-          DeviceLog.app(p.device ?? device, "upload_ok", "上传恢复（之前连续失败 \(fails) 次，\(s < 120 ? "\(s) 秒" : "\(s / 60) 分钟")）",
-                        fields: ["fails": fails, "ms": okAt - failedAt])
-        }
-        fails = 0
-        b.forEach(keep); sent += b.count
-        if #available(iOS 17.0, *) { Glance.requestTick() }
-      case .badAudio:  // the server keeps the bytes (recordings/rejected/); this phone says it lost them
-        let bytes = b.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
-        DeviceLog.app(p.device ?? device, "upload_rejected", "服务端无法解码 \(b.count) 块（起于 \(Recorder.clock(p.start))，\(bytes / 1024) KB），已丢弃",
-                      level: "error", fields: ["start": p.start, "pieces": b.count, "bytes": bytes])
-        // a bean's file with these in it stays on the bean (BeanSync.confirmed): said before they leave the queue
-        if let d = p.device {
-          let k = "refused:\(d)", u = Recorder.defaults
-          u.set(Array(Set((u.stringArray(forKey: k) ?? []) + b.compactMap { Store.piece($0).map { "\($0.start)" } })), forKey: k)
-        }
-        b.forEach { try? FileManager.default.removeItem(at: $0) }; note = ["code": "rejected"]
-        if #available(iOS 17.0, *) { Glance.requestTick() }
-      case .auth, .refused:  // not the server's "not audio": a proxy's, a token's; the pieces stay
-        haltedAt = Recorder.now()
-        let n = Uploader.pending(dir)
-        DeviceLog.app(p.device ?? device, "upload_refused", "上传被拒绝（HTTP \(code)），暂停上传，\(n) 块留在手机上；保存设置后马上再试，否则 30 分钟后再试",
-                      level: "error", fields: ["code": code, "pieces": n])
-        note = ["code": answer == .auth ? "uploadUnauthorized" : "uploadRefused", "detail": "HTTP \(code)"]
-        if #available(iOS 17.0, *) { Glance.requestTick() }
-      case .retry: throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
-      }
-    } catch {
-      fails += 1
-      if fails == 1 {
-        failedAt = Recorder.now()
-        DeviceLog.app(p.device ?? device, "upload_fail", "上传失败：\(DeviceLog.why(error, server: account.server))", level: "error")
-      }
-      note = ["code": "uploadFailed", "detail": error.localizedDescription]
-      if #available(iOS 17.0, *) { Glance.requestTick() }
-      Thread.sleep(forTimeInterval: 5 * Double(min(fails, 6)))
-    }
-  }
-
-  /// The piece lengths in the server's answer to an upload (`slice`, shorter while the live page is open; iOS cuts only
-  /// by foreground and background): from here because Dart, which asks /api/client-config, does not run in the
-  /// background.
-  private static func slices(_ reply: Data) {
-    let d = Recorder.defaults
-    guard let s = (try? JSONSerialization.jsonObject(with: reply) as? [String: Any])?["slice"] as? [String: Any] else { return }
-    watchedUntil = Store.watchedUntil(s, now: monoMs())
-    guard let fg = s["foreground"] as? Int, let bg = s["background"] as? Int, min(fg, bg) >= 1,
-          fg != d.integer(forKey: "foreground") || bg != d.integer(forKey: "background") else { return }  // on a change only: an answer a second
-    NSLog("live-record slices from the server: fg=%d bg=%d", fg, bg)
-    DispatchQueue.main.async { Recorder.slices(s) }
-  }
-
-  /// True: the server took it.
-  @discardableResult func end(_ atMs: Int64, device ble: String? = nil) -> Bool {
-    do {
-      guard let account = target else { return false }
-      let code = try post(account, "/api/chunks/end?device=\(enc(ble ?? device))&t=\(atMs)", Data(), nil)
-      if code == 200 {
-        if note?["code"] as? String == "endFailed" { note = nil }
-      } else {
-        note = ["code": "endFailed", "detail": "HTTP \(code)"]
-      }
-      if #available(iOS 17.0, *) { Glance.requestTick() }
-      return code == 200
-    } catch { note = ["code": "endFailed", "detail": error.localizedDescription]; if #available(iOS 17.0, *) { Glance.requestTick() }; return false }
-  }
-
-  /// GET /api/coverage (BeanSync.cover()): the device's first bind and the spans [from, to) of it the server has; nil
-  /// unless the server answered it (offline, an older server's 404).
-  func coverage(_ device: String, _ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])? {
-    guard let target, let u = URL(string: "\(target.server)/api/coverage?device=\(enc(device))&since=\(since)&until=\(until)") else { return nil }
-    var r = URLRequest(url: u, timeoutInterval: 10)
-    r.setValue("Bearer \(target.token)", forHTTPHeaderField: "Authorization")
-    var code = 0, got: Data?
-    let done = DispatchSemaphore(value: 0)
-    Uploader.session.dataTask(with: r) { data, resp, _ in code = (resp as? HTTPURLResponse)?.statusCode ?? 0; got = data; done.signal() }.resume()
-    done.wait()
-    guard code == 200, let o = got.flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }),
-          let bind = (o["first_bind"] as? NSNumber)?.int64Value, let spans = o["spans"] as? [[NSNumber]] else { return nil }
-    return (bind, spans.compactMap { $0.count == 2 ? ($0[0].int64Value, $0[1].int64Value) : nil })
-  }
-
-  /// A bean's recording end (`end:<device>`, BeanLink: the bean stopped and all of it is up): told once none of its
-  /// pieces is left, again until the server takes it, as on Android (10-25: a bean's end never reached the server).
-  private func ends(_ q: [URL]) {
-    let d = Recorder.defaults
-    for k in d.dictionaryRepresentation().keys where k.hasPrefix("end:") {
-      let device = String(k.dropFirst(4)), at = (d.object(forKey: k) as? NSNumber)?.int64Value ?? 0
-      let left = q.compactMap { Store.piece($0) }.filter { $0.device == device }.map(\.start)
-      if left.contains(where: { $0 >= at }) { d.removeObject(forKey: k); continue }  // recording again: no end
-      if !left.isEmpty || Recorder.now() < endDue[k] ?? 0 { continue }
-      if end(at, device: device) { endDue[k] = nil; if (d.object(forKey: k) as? NSNumber)?.int64Value == at { d.removeObject(forKey: k) } }
-      else { endDue[k] = Recorder.now() + 5000 }  // the pieces meanwhile go on
-    }
-  }
-  private var endDue: [String: Int64] = [:]  // an end that failed: not tried again before (this thread only)
-
-  /// What the phone last read from its BLE recorder, for the server's progress page, with the phone's own state and this
-  /// recorder's upload queue; best effort, off this thread.
-  func report(_ device: String, _ hw: [String: Any]) {
-    Thread.detachNewThread { [self] in
-      let body = hw.merging(Recorder.phone()) { a, _ in a }.merging(queued(device)) { a, _ in a }
-      guard let account = target else { return }
-      _ = try? post(account, "/api/device-status?device=\(enc(device))", (try? JSONSerialization.data(withJSONObject: body)) ?? Data(), "application/json")
-    }
-  }
-
-  /// `device`'s pieces waiting (how many, KB, the oldest's age in s) and how uploads go: failures in a row, s since the
-  /// last one the server took (nil: none since the launch).
-  func queued(_ device: String) -> [String: Any] {
-    let q = Uploader.files(dir).filter { Store.piece($0)?.device == device }, now = Recorder.now()
-    let bytes = q.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
-    return ["queue_n": q.count, "queue_kb": bytes / 1024, "queue_age_s": q.first.flatMap { Store.piece($0).map { (now - $0.start) / 1000 } } ?? NSNull(),
-            "upload_fails": fails, "upload_ok_s": okAt > 0 ? (now - okAt) / 1000 : NSNull()]
-  }
-
-  private func keep(_ f: URL) {
-    let fm = FileManager.default
-    guard let archive else {
-      // Not saved on disk: count the piece in today's total before it leaves the queue.
-      RecordingToday.addDeleted(f)
-      try? fm.removeItem(at: f)
-      return
-    }
-    let fmt = DateFormatter()
-    fmt.locale = Locale(identifier: "en_US_POSIX"); fmt.dateFormat = "yyyy-MM-dd"
-    let day = archive.appendingPathComponent(fmt.string(from: Date(timeIntervalSince1970: Double(Store.piece(f)!.start) / 1000)))
-    do {
-      try fm.createDirectory(at: day, withIntermediateDirectories: true)
-      let dest = day.appendingPathComponent(f.lastPathComponent)
-      try? fm.removeItem(at: dest)
-      try fm.moveItem(at: f, to: dest)
-      RecordingToday.pieceFinished(dest)  // idempotent: usually already counted when the piece finished
-    } catch {
-      note = ["code": "archiveFailed", "detail": error.localizedDescription]
-      RecordingToday.addDeleted(f)
-      try? fm.removeItem(at: f)
-    }
-  }
-
-  /// No URL cache: the shared session's kept ~25 KB for every new URL, and each upload's has its piece's start in it
-  /// (memory grew with the audio sent, 10-28).
-  private static let session: URLSession = {
-    let c = URLSessionConfiguration.default
-    c.urlCache = nil
-    return URLSession(configuration: c)
-  }()
-
-  /// `reply` gets the body of a 2xx answer.
-  private func post(_ account: UploadTarget, _ url: String, _ body: Data, _ type: String?, reply: (Data) -> Void = { _ in }) throws -> Int {
-    guard let u = URL(string: account.server + url) else { throw URLError(.badURL) }
-    var r = URLRequest(url: u, timeoutInterval: 60)
-    r.httpMethod = "POST"
-    r.setValue("Bearer \(account.token)", forHTTPHeaderField: "Authorization")
-    if let type { r.setValue(type, forHTTPHeaderField: "Content-Type") }
-    // the request finishes even if iOS would suspend the app meanwhile (the BLE link keeps it awake only while the
-    // recorder sends): up to the ~30 s iOS gives
-    var task = UIBackgroundTaskIdentifier.invalid
-    let release = { DispatchQueue.main.async { if task != .invalid { UIApplication.shared.endBackgroundTask(task); task = .invalid } } }
-    task = UIApplication.shared.beginBackgroundTask(withName: "upload", expirationHandler: release)  // not ended on expiry = killed
-    defer { release() }
-    var code = 0, err: Error?, got: Data?
-    let done = DispatchSemaphore(value: 0)
-    Uploader.session.uploadTask(with: r, from: body) { data, resp, e in
-      code = (resp as? HTTPURLResponse)?.statusCode ?? 0; got = data; err = e; done.signal()
-    }.resume()
-    done.wait()
-    if let err { throw err }
-    if let got { reply(got) }  // whatever the code: the upload reads a 400's detail (UploadAnswer)
-    return code
-  }
-
-  private func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? s }
 }
 
 /// What iOS reports of the app afterwards (MetricKit): every day how its processes ended in front and in

@@ -1,0 +1,175 @@
+package com.suyiiyii.live_record
+
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.media.MediaRecorder
+import android.util.Log
+import java.io.File
+import java.nio.ByteBuffer
+
+/** Opus frames from the microphone's encoder cut into self-contained Ogg files whose length depends on the app state,
+ *  named by the wall time of their first frame. With the BLE recorder as the source (`ble`) the microphone stays off:
+ *  BleLink makes the pieces, as long as sliceS() says, and counts them in `files`. */
+class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: Int, @Volatile var offS: Int,
+             private val ble: Boolean = false, private val am: AudioManager? = null, private val device: String = "phone") {
+    private val events = DeviceLog.channel()
+    @Volatile var foreground = true
+    @Volatile var screenOff = false
+    @Volatile private var running = false
+    @Volatile var files = 0
+    @Volatile var error: String? = null
+    /** The BLE recorder's name: pieces carry it in their file name (start, '@', device name, then .ogg) and go up as that device. */
+    @Volatile var tag: String? = null
+    private var thread: Thread? = null
+    private val sr = 16000
+    val input = MicInput(sr)
+
+    // the piece being written; only the slicer thread touches these
+    private var format: MediaFormat? = null
+    private var muxer: MediaMuxer? = null
+    private var track = 0
+    private var part: File? = null
+    private var fileStartUs = 0L
+    private var fileSlice = 0
+
+    fun sliceS() = if (screenOff) offS else if (foreground) fgS else bgS
+
+    fun start() {
+        android.util.Log.i("live-record", "slicer start fg=$fgS bg=$bgS off=$offS ble=$ble")
+        running = true
+        if (!ble) thread = Thread { try { micLoop() } catch (e: Exception) { error = e.toString() } }.also { it.start() }
+    }
+
+    fun stop() { android.util.Log.i("live-record", "slicer stop"); running = false; thread?.join(5000) }
+
+    /** One Opus packet at `ptsUs` after `wallMs`: rotates at a frame boundary when the slice length is up, or the
+     *  length now is shorter and the piece is already that long (the app came to the front, a page started watching),
+     *  as on iOS. */
+    private fun write(buf: ByteBuffer, offset: Int, size: Int, flags: Int, wallMs: Long, ptsUs: Long) {
+        val state = sliceS()
+        if (muxer != null && (ptsUs - fileStartUs >= fileSlice * 1_000_000L ||
+                (state < fileSlice && ptsUs - fileStartUs >= state * 1_000_000L))) closeFile()
+        if (muxer == null) {
+            part = File(dir, "${wallMs + ptsUs / 1000}${tag?.let { "@$it" } ?: ""}.part")
+            muxer = MediaMuxer(part!!.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG).also {
+                track = it.addTrack(format!!)
+                it.start()
+            }
+            fileStartUs = ptsUs
+            fileSlice = state
+        }
+        muxer!!.writeSampleData(track, buf, MediaCodec.BufferInfo().apply { set(offset, size, ptsUs - fileStartUs, flags) })
+    }
+
+    private fun closeFile() {
+        muxer?.let { it.stop(); it.release() }
+        muxer = null
+        part?.let { it.renameTo(File(it.path.removeSuffix(".part") + ".ogg")); files++ }
+        part = null
+    }
+
+    // What the server's timeline says of this recording, as device-log events of the phone's audio
+    // name: why it heard nothing (mic_lost, its reason, then mic_back), and when the phone played media aloud (media_on/off)
+    private var lost: String? = null  // the mic_lost sent, until its mic_back; the slicer thread's
+    private var aloud = false         // media_on sent, until its media_off
+
+    /** Since Android 10 the system silences a recording while a call or another app holds the microphone (the app gets
+     *  zeros, no error): its recording configuration says so. Media counts as aloud while something plays and no
+     *  headphones are connected; a Bluetooth or BLE speaker counts as headphones (no telling them apart: leaving media
+     *  unmarked costs less than marking people as media). This app's own 收听 counts as media (isMusicActive cannot
+     *  tell whose): only a note for the summary's model. */
+    private fun watch(rec: AudioRecord) {
+        val am = am ?: return
+        if (rec.activeRecordingConfiguration?.isClientSilenced == true) {
+            if (lost == null) {
+                val call = am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION
+                lost = if (call) "call" else "other_app"  // Android names no app
+                events.app(device, "mic_lost", "手机麦克风没在录：${if (call) "通话中" else "麦克风被其他 App 占用"}", "warn", mapOf("reason" to lost))
+            }
+            return  // not media meanwhile: a call plays on the receiver
+        } else if (lost != null) {
+            lost = null
+            events.app(device, "mic_back", "手机麦克风接着录了")
+        }
+        val now = am.isMusicActive && am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).none { it.type in QUIET }
+        if (now != aloud) {
+            aloud = now
+            events.app(device, if (now) "media_on" else "media_off", if (now) "手机在外放音乐或视频" else "手机停止外放")
+        }
+    }
+
+    companion object {
+        /** The app adds no gain of its own (the phone is louder than the standard already), and each microphone piece
+         *  goes up with it (capture_gain_db); MIC until the 11-19 AGC test picks a source. A change needs a new
+         *  calibration. */
+        const val CAPTURE_GAIN_DB = 0
+        const val SOURCE = MediaRecorder.AudioSource.MIC
+        private val QUIET = setOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_HEARING_AID)
+    }
+
+    private fun micLoop() {
+        val startWall = System.currentTimeMillis()
+        val minBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val rec = AudioRecord(SOURCE, sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 4)
+        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+        codec.configure(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, sr, 1).apply {
+            setInteger(MediaFormat.KEY_BIT_RATE, 24000)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, sr * 2)  // one second of PCM
+        }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        codec.start()
+        rec.startRecording()
+        events.appChanged(device, "capture", "采集：App 增益 $CAPTURE_GAIN_DB dB · 音源 MIC", mapOf("capture_gain_db" to CAPTURE_GAIN_DB, "audio_source" to "MIC"))
+        // The encoder's own header says pre-skip 104: its 6.5 ms lookahead counted at 16 kHz, in a 48 kHz field
+        // (AOSP C2SoftOpusEnc), and every piece repeated it, cutting 2.2 ms of real audio at each seam. The
+        // encoder runs on across pieces, so only the run's first piece has the delay to skip: 6.5 ms = 312 at 48 kHz.
+        val rest = Ble.opusFormat(0)
+        format = Ble.opusFormat(312)
+        val pcm = ByteArray(sr * 2 / 50)  // 20 ms
+        var samples = 0L                  // fed to the encoder
+        val info = MediaCodec.BufferInfo()
+        var reads = 0
+
+        fun drain(eos: Boolean) {
+            while (true) {
+                val i = codec.dequeueOutputBuffer(info, if (eos) 10000 else 0)
+                if (i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
+                if (i < 0) { if (eos && i == MediaCodec.INFO_TRY_AGAIN_LATER) continue else break }
+                if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                    write(codec.getOutputBuffer(i)!!, info.offset, info.size, info.flags, startWall, info.presentationTimeUs)
+                    format = rest
+                }
+                codec.releaseOutputBuffer(i, false)
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+            }
+        }
+
+        while (running) {
+            val n = rec.read(pcm, 0, pcm.size)
+            if (++reads % 100 == 0) watch(rec)  // every 2 s
+            if (n <= 0) continue
+            input.observe(pcm, n)
+            val i = codec.dequeueInputBuffer(100_000)
+            if (i >= 0) {
+                codec.getInputBuffer(i)!!.apply { clear(); put(pcm, 0, n) }
+                codec.queueInputBuffer(i, 0, n, samples * 1_000_000L / sr, 0)
+                samples += n / 2
+            }
+            drain(false)
+        }
+        rec.stop(); rec.release()
+        if (lost != null) { lost = null; events.app(device, "mic_back", "停止录音") }
+        if (aloud) { aloud = false; events.app(device, "media_off", "停止录音，不再看手机外放") }
+        val i = codec.dequeueInputBuffer(100_000)
+        if (i >= 0) codec.queueInputBuffer(i, 0, 0, samples * 1_000_000L / sr, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+        drain(true)
+        closeFile()
+        codec.stop(); codec.release()
+    }
+}

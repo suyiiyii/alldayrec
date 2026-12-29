@@ -51,8 +51,9 @@ mixin FastProgress<T extends StatefulWidget> on State<T> {
 
   Future<void> _progress() async {
     if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;  // no frames behind: no reads
+    final timer = fast;
     final p = await Recorder.progress();
-    if (!mounted || fast == null) return;
+    if (!mounted || timer == null || !identical(timer, fast)) return;
     if (p['wifi'] != true) { _fast(false); fastOver(); return; }
     final st = fastStatus;
     setState(() => fastStatus = {...st, 'wifiStep': p['wifiStep'], 'wifiNote': p['wifiNote'], 'syncDone': p['syncDone'],

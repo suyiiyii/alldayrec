@@ -740,13 +740,16 @@ do {
 
   // through the real queue: the fields sit in the event's data beside kind and text
   let dir = tmp()
-  DeviceLog.start(dir: dir, prefs: UserDefaults(suiteName: "storecheck-\(UUID().uuidString)")!)
+  let originalSuite = "storecheck-\(UUID().uuidString)"
+  let original = UserDefaults(suiteName: originalSuite)!
+  defer { original.removePersistentDomain(forName: originalSuite) }
+  DeviceLog.start(dir: dir, prefs: original)
   _ = DfuLog(device: "LR-P3-116C", from: old, to: new, bytes: 343133, sha256: sha, battery: 83)
   let line = try! String(contentsOf: dir.appendingPathComponent("devlog.jsonl"), encoding: .utf8)
   let e = try! JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any], data = e["data"] as! [String: Any]
   check([e["device"], data["kind"], data["step"], data["to"]].map { $0 as? String }, ["LR-P3-116C", "dfu", "start", new], "queued event")
 
-  // the capture event (Recorder.swift logCapture): once per values, not per recording; the last ones in prefs, so a
+  // the capture event (Slicer.swift logCapture): once per values, not per recording; the last ones in prefs, so a
   // relaunch with the same values adds none
   let capture = { (g: Double) in DeviceLog.appChanged("phone", "capture", "采集", fields: ["capture_gain_db": g, "input_gain": Float(0.501)]) }
   capture(6); capture(6)
@@ -755,6 +758,16 @@ do {
     ((try! JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any])["data"] as! [String: Any])["capture_gain_db"] as? Double
   }
   check(kinds, [nil, 6, 0], "capture: logged when a value changed")
+  let other = tmp(), otherSuite = "storecheck-\(UUID().uuidString)"
+  let active = UserDefaults(suiteName: otherSuite)!
+  defer { active.removePersistentDomain(forName: otherSuite) }
+  DeviceLog.start(dir: other, prefs: active)
+  DeviceLog.app("old", "ended", "old", owner: original)
+  DeviceLog.took("old", [], next: 13, owner: original)
+  check(active.integer(forKey: "logNext:old"), 0, "late BLE replies do not advance another account's cursor")
+  check(FileManager.default.fileExists(atPath: other.appendingPathComponent("devlog.jsonl").path), false, "stale log rejected")
+  DeviceLog.app("new", "started", "new", owner: active)
+  check(FileManager.default.fileExists(atPath: other.appendingPathComponent("devlog.jsonl").path), true, "new account log")
   let suite = "storecheck-\(UUID().uuidString)"
   check(DeviceLog.changed(UserDefaults(suiteName: suite)!, "logLast:capture:phone", "a"), true, "first value")
   check(DeviceLog.changed(UserDefaults(suiteName: suite)!, "logLast:capture:phone", "a"), false, "same value after a relaunch")

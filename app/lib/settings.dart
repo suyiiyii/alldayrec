@@ -34,16 +34,16 @@ class Settings {
   bool archive = true;
   bool glance = false;  // 锁屏显示对话内容 (SU-776): the conversation on the lock screen too; off, only the recording's state
 
-  /// Credential sent to the native background recorder/uploader (`uploadToken` when present, else `token`).
-  String get effectiveUploadToken => uploadToken.trim().isNotEmpty ? uploadToken.trim() : token.trim();
+  /// Only self-hosted servers use their interactive token for background uploads.
+  String get effectiveUploadToken => authMode == 'managed' || uploadToken.trim().isNotEmpty ? uploadToken.trim() : token.trim();
 
   bool get hasUploadCredentials => validServer(server) && effectiveUploadToken.isNotEmpty;
 
   static Future<Settings> load() async {
     final p = await SharedPreferences.getInstance(), s = Settings();
     s.server = p.getString('server') ?? s.server;
-    s.token = p.getString('token') ?? '';
     s.authMode = p.getString('auth_mode');
+    s.token = s.authMode == 'managed' ? '' : p.getString('token') ?? '';
     s.device = (await Recorder.deviceName()).replaceAll(RegExp(r'[^\p{L}\p{N}._-]+', unicode: true), '_');
     s.archive = p.getBool('archive') ?? true;
     s.glance = p.getBool('glance') ?? false;
@@ -53,8 +53,12 @@ class Settings {
 
   Future<void> save({bool persistToken = true}) async {
     final p = await SharedPreferences.getInstance();
-    await p.setString('server', server);
-    if (persistToken) {
+    // Never pair the former server's secret with another host after a partial save.
+    if (p.getString('server') != server && p.containsKey('token')) {
+      if (!await p.remove('token')) throw StateError('Could not clear previous credentials');
+    }
+    if (!await p.setString('server', server)) throw StateError('Could not save server');
+    if (persistToken && authMode != 'managed') {
       await p.setString('token', token);
     } else {
       await p.remove('token');
@@ -64,7 +68,6 @@ class Settings {
     }
     await p.setBool('archive', archive);
     await p.setBool('glance', glance);
-    await Recorder.glance(glance);  // the native side shows it and asks the server for the topic
     await p.setString('source', source);
   }
 }
@@ -78,31 +81,42 @@ class Slices {
 
   /// The server's lengths, stored; null when it cannot be asked (offline, an older server).
   /// Also caches the tenant's optional `client_perf` flag when present.
-  static Future<Map<String, int>?> fetch(Settings s, {void Function(bool enabled)? onClientPerf}) async {
-    final bearer = s.effectiveUploadToken;
-    if (!s.hasUploadCredentials) return null;
+  static Future<Map<String, int>?> fetch(Settings s, {
+    void Function(bool enabled)? onClientPerf,
+    bool Function()? stillCurrent,
+  }) async {
+    final server = s.server, bearer = s.effectiveUploadToken;
+    bool current() => (stillCurrent?.call() ?? true) && s.server == server && s.effectiveUploadToken == bearer;
+    if (!s.hasUploadCredentials || !current()) return null;
+    final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
-      final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-      final req = await c.getUrl(Uri.parse('${s.server}/api/client-config'));
+      final req = await c.getUrl(Uri.parse('$server/api/client-config'));
+      if (!current()) return null;
       req.headers.set('Authorization', 'Bearer $bearer');
       final res = await req.close().timeout(const Duration(seconds: 15));
+      if (!current() || res.statusCode != HttpStatus.ok) return null;
       final body = jsonDecode(await res.transform(utf8.decoder).join()) as Map;
-      c.close();
+      if (!current()) return null;
       final p = await SharedPreferences.getInstance();
+      if (!current()) return null;
       if (body['client_perf'] is bool) {
         final on = body['client_perf'] as bool;
         await p.setBool('client_perf', on);
+        if (!current()) return null;
         onClientPerf?.call(on);
       }
       final got = (body['slice'] as Map).cast<String, dynamic>();
       final out = {for (final k in defaultSlices.keys) k: (got[k] as num?)?.toInt() ?? defaultSlices[k]!};
       if (out.values.any((v) => v < 1)) return null;
       for (final e in out.entries) {
+        if (!current()) return null;
         await p.setInt('slice_${e.key}', e.value);
       }
-      return out;
+      return current() ? out : null;
     } catch (_) {
       return null;
+    } finally {
+      c.close(force: true);
     }
   }
 }

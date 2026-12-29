@@ -798,6 +798,19 @@ do {
   let dayKey = GlanceDay().key(start)
   check(RecordingToday.seconds(now: start, queue: queueDir, archive: nil, prefs: prefs), 2, "deleted piece keeps its seconds")
   check((prefs.dictionary(forKey: "glanceDeleted")?[dayKey] as? NSNumber)?.doubleValue, 2.0, "deleted seconds persisted")
+  let otherSuite = suite + "-other"
+  let other = UserDefaults(suiteName: otherSuite)!
+  defer { other.removePersistentDomain(forName: otherSuite) }
+  let otherDir = root.appendingPathComponent("other", isDirectory: true)
+  RecordingToday.bootstrap(queue: otherDir, archive: nil, prefs: other, now: start)
+  try! Data(oggPage(granule: 96_000)).write(to: piece)
+  RecordingToday.pieceFinished(piece, queue: queueDir)
+  RecordingToday.addDeleted(piece, queue: queueDir)
+  RecordingToday.flush()
+  check(RecordingToday.seconds(now: start, queue: otherDir, archive: nil, prefs: other), 0, "late accounting cannot cross accounts")
+  RecordingToday.bootstrap(queue: queueDir, archive: nil, prefs: prefs, now: start)
+  RecordingToday.flush()
+  check(RecordingToday.seconds(now: start, queue: queueDir, archive: nil, prefs: prefs), 2, "original ledger restored")
 }
 
 // MARK: OTA / DFU updating mode, throttling, idle preservation, decision table and Codable compatibility

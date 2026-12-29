@@ -24,6 +24,7 @@ import 'pause_button.dart';
 import 'recorder.dart';
 import 'recorder_page.dart';
 import 'recorder_status.dart';
+import 'session_controller.dart';
 import 'settings.dart';
 import 'settings_page.dart';
 import 'telemetry.dart';
@@ -254,7 +255,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   @override
   set fastStatus(Map s) => status = s;
   @override
-  void fastOver() => Recorder.status().then((s) => mounted ? setState(() => status = s) : null);
+  void fastOver() {
+    final generation = _sessionGen;
+    Recorder.status().then((s) {
+      if (mounted && generation == _sessionGen) setState(() => status = s);
+    });
+  }
   Settings? settings;
   Map status = fakeStatus.isEmpty ? {} : cannedStatus(fakeStatus);
   String note = '';
@@ -279,9 +285,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   String? ua;
   Future<void>? _uaFuture;
   String? _pendingLink;  // a Live Activity tap waiting for settings to load
-  String _activeServer = '', _activeToken = '';  // last committed session identity for cleanup detection
+  final _sessions = SessionController();
+  final _managedModals = <WebViewController>{};
+  String get _activeServer => _sessions.server;
+  String get _activeToken => _sessions.token;
   String? _pageEtag;  // entry HTML ETag for detecting frontend deploys on app resume
-  int _sessionGen = 0;  // bumped on cleanup/account switch to ignore stale async work
+  int get _sessionGen => _sessions.generation;
 
   static const paths = ['/', '/live', '/speakers'];
   static const prewarmDelay = Duration(seconds: 2);
@@ -303,7 +312,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       server: s.server,
       accessToken: s.token,
       uploadToken: s.uploadToken,
-      accountId: cur?.accountId,
+      accountId: _activeMode == AuthMode.managed ? cur?.accountId : null,
       displayLabel: cur?.displayLabel,
       metadata: cur?.metadata ?? const {},
     );
@@ -321,16 +330,35 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   bool _handlingSessionExpired = false;
 
+  Future<void> _onAdapterSessionRefreshed(AccountSession next) => _sessions.serialize(() async {
+    final s = settings;
+    if (!mounted || s == null || _activeMode != AuthMode.managed ||
+        !_sessions.rotate(s, next, _adapter.currentSession)) {
+      return;
+    }
+    webPerf.configure(server: s.server, auth: s.token, appVer: version);
+    await _writeCookies(next);
+  });
+
   void _onAdapterSessionExpired() {
     if (!mounted || _handlingSessionExpired || _activeMode != AuthMode.managed) return;
+    final generation = _sessionGen;
     _handlingSessionExpired = true;
-    unawaited(_handleAdapterSignedOut().whenComplete(() {
+    unawaited(_sessions.serialize(() async {
+      if (mounted && generation == _sessionGen && _activeMode == AuthMode.managed &&
+          _adapter.currentSession?.isSignedIn != true) {
+        await _clearAccount();
+      }
+    }).whenComplete(() {
       _handlingSessionExpired = false;
     }));
   }
 
   void _switchToSelfHostedMode() {
-    if (_hasManagedPlugin && !_signedIn) setState(() => _activeMode = AuthMode.selfHosted);
+    if (_hasManagedPlugin && !_signedIn) {
+      _sessions.bind(null);
+      setState(() => _activeMode = AuthMode.selfHosted);
+    }
   }
 
   Future<void> _switchToManagedMode() async {
@@ -346,61 +374,34 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   void initState() {
     super.initState();
     _installedAdapter.addSessionExpiredListener(_onAdapterSessionExpired);
+    _installedAdapter.addSessionRefreshedListener(_onAdapterSessionRefreshed);
     debugServer.onUnbound = () => _setSource('mic');  // as the recorder page's unbinding
     WidgetsBinding.instance.addObserver(this);
     BeanSlowDismissed.load();
     Recorder.listenLinks(_onDeepLink);
     _consumePendingLink();
+    final installed = _installedAdapter;
     Settings.load().then((s) async {
-      if (_hasManagedPlugin) {
-        final restored = await _installedAdapter.restoreSession(
-          savedServer: s.server,
-          savedToken: s.token,
-          deviceName: s.device,
-        );
-        if (restored != null && restored.isSignedIn && validServer(restored.server)) {
-          _activeMode = AuthMode.managed;
-          s.authMode = 'managed';
-          s.server = restored.server;
-          s.token = restored.accessToken;
-          s.uploadToken = restored.uploadToken;
-        } else if (validServer(s.server) && s.token.trim().isNotEmpty && s.authMode != 'managed') {
-          // Legacy self-hosted upgrade or active self-hosted session: preserve credentials with zero interruption.
-          _activeMode = AuthMode.selfHosted;
-          await _selfHostedFallback.restoreSession(
-            savedServer: s.server,
-            savedToken: s.token,
-            deviceName: s.device,
-          );
-        } else {
-          _activeMode = AuthMode.managed;
-          s.server = '';
-          s.token = '';
-          s.uploadToken = '';
-        }
-      } else {
-        _activeMode = AuthMode.selfHosted;
-        await _selfHostedFallback.restoreSession(
-          savedServer: s.server,
-          savedToken: s.token,
-          deviceName: s.device,
-        );
-      }
-      if (!mounted) return;
+      if (!mounted || !identical(installed, _installedAdapter)) return;
+      final mode = await _sessions.restore(s, installed, _selfHostedFallback);
+      if (!mounted || !identical(installed, _installedAdapter)) return;
+      _activeMode = mode;
       webPerf.configure(server: s.server, auth: s.token);
       await webPerf.loadCached();
-      if (!s.hasUploadCredentials) {
-        if ((await Recorder.status())['running'] == true && mounted) await _stop();
+      if (!mounted || !identical(installed, _installedAdapter)) return;
+      if (!validServer(s.server) || s.token.trim().isEmpty) {
+        final previous = await Recorder.status();
+        if (mounted && (previous['running'] == true || previous['micRecovery'] != null)) await _stop();
         await Recorder.account('', '', uploadToken: '');
-      } else if (_activeMode == AuthMode.managed) {
-        await Recorder.account(s.server, s.token, uploadToken: s.uploadToken);
+      } else {
+        _sessions.bind(mode == AuthMode.managed
+            ? installed.currentSession
+            : AccountSession(server: s.server, accessToken: s.token));
+        // A cold start can follow a kill between saving credentials and selecting the native queue.
+        await _sessions.syncRecorder(s);
       }
-      if (!mounted) return;
-      setState(() {
-        settings = s;
-        _activeServer = s.server;
-        _activeToken = s.token;
-      });
+      if (!mounted || !identical(installed, _installedAdapter)) return;
+      setState(() => settings = s);
       // Apply any cold-start deep link (e.g. alldayrec://live) before deciding which tab to load first.
       await _consumePendingLink();
       if (!mounted) return;
@@ -415,18 +416,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (defaultTargetPlatform == TargetPlatform.android) Recorder.cleaned().then((at) => at != null && mounted ? _cleaned(at) : null);
     ticker = Timer.periodic(const Duration(seconds: 2), (_) async {  // the service may be running from before this UI opened
       if (fakeStatus.isNotEmpty) return setState(() => status = cannedStatus(fakeStatus));
+      final generation = _sessionGen;
       if (++ticks % 150 == 0) _slices();  // every 5 min: the server may have changed the lengths
       final s = await Recorder.status();
-      if (!mounted) return;
+      if (!mounted || generation != _sessionGen) return;
       // uploading does not wait for recording: pieces left over (a stop, a kill, a lost network) go now. Not in a store
       // build: its data-sync service must be one the person starts (Play's foreground-service rules), 上传's 立即上传
       if (!store && s['running'] != true && s['uploading'] != true && (s['pending'] ?? 0) > 0 && _signedIn && settings?.hasUploadCredentials == true) {
         await Recorder.upload();
+        if (!mounted || generation != _sessionGen) return;
       }
-      if (mounted) {
-        setState(() => status = s);
-        fastFor(s);  // a fast transfer: the chip and the panel every [fastEvery], as the device page
-      }
+      setState(() => status = s);
+      fastFor(s);  // a fast transfer: the chip and the panel every [fastEvery], as the device page
       // the BLE recorder records by itself: with it as the source the link just runs, no start/stop (a failed start,
       // e.g. a permission still to grant, is tried again every 30 s)
       if (ble && !Recorder.hold && s['dfuBusy'] != true && s['running'] != true && _signedIn && settings?.hasUploadCredentials == true &&
@@ -443,13 +444,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final oldAdapter = oldWidget.authAdapter ?? AccountAuthRegistry.instance;
     if (!identical(oldAdapter, _installedAdapter)) {
       oldAdapter.removeSessionExpiredListener(_onAdapterSessionExpired);
+      oldAdapter.removeSessionRefreshedListener(_onAdapterSessionRefreshed);
       _installedAdapter.addSessionExpiredListener(_onAdapterSessionExpired);
+      _installedAdapter.addSessionRefreshedListener(_onAdapterSessionRefreshed);
+      if (_signedIn) unawaited(_handleAdapterSignedOut());
     }
   }
 
   @override
   void dispose() {
     _installedAdapter.removeSessionExpiredListener(_onAdapterSessionExpired);
+    _installedAdapter.removeSessionRefreshedListener(_onAdapterSessionRefreshed);
+    _sessions.bind(null);
     ticker?.cancel();
     _prewarmTimer?.cancel();
     _cancelShare();
@@ -506,13 +512,28 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   }
 
+  /// Drop the previous account's cached recorder details and any outstanding fast-transfer timer.
+  void resetRecorderView() {
+    fast?.cancel();
+    fast = null;
+    if (!mounted) return;
+    setState(() {
+      status = fakeStatus.isEmpty ? {} : cannedStatus(fakeStatus);
+      stopping = false;
+      note = '';
+      autoStarted = DateTime(2000);
+    });
+  }
+
   /// Ask the server for piece lengths; a running recorder switches to them at its next piece.
   Future<void> _slices() async {
     final s = settings;
-    if (s == null) return;
+    if (s == null || !_signedIn) return;
+    final generation = _sessionGen;
+    bool current() => mounted && generation == _sessionGen && identical(settings, s) && _signedIn;
     webPerf.configure(server: s.server, auth: s.token, appVer: version);
-    final got = await Slices.fetch(s, onClientPerf: (on) => webPerf.setEnabled(on));
-    if (got != null && running) await Recorder.slices(got);
+    final got = await Slices.fetch(s, stillCurrent: current, onClientPerf: (on) => webPerf.setEnabled(on));
+    if (got != null && current() && running) await Recorder.slices(got);
   }
 
   bool get running => status['running'] == true;
@@ -555,11 +576,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     WebLoad? modalLoad,
     VoidCallback? onModalChanged,
     VoidCallback? onModalReload,
+    bool Function()? modalActive,
   }) {
     // the web pages play audio from script (the conversation player's next window, a seek): no tap needed for that
     // the microphone for a page's getUserMedia (问 AI's hold-to-talk, /record) once the app has it: Android's WebView
     // refuses without this, iOS's would ask again for each page on top of the app's own prompt
     late final WebViewController c;
+    final generation = _sessionGen;
+    final adapter = _adapter;
+    bool active() => mounted && generation == _sessionGen && _signedIn && identical(adapter, _adapter) &&
+        (tab != null ? identical(webs[tab], c) : modalActive?.call() == true);
     WebLoad? currentLoad() => tab != null ? loads[tab] : modalLoad;
     c = WebViewController.fromPlatformCreationParams(
         WebViewPlatform.instance is WebKitWebViewPlatform
@@ -567,7 +593,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             : const PlatformWebViewControllerCreationParams(),
         onPermissionRequest: (r) async {
           final own = sameOrigin(await c.currentUrl(), settings?.server ?? '');
-          final ok = own && r.types.difference({WebViewPermissionResourceType.microphone}).isEmpty && mounted && await micPermission(context);
+          final ok = own && active() && r.types.difference({WebViewPermissionResourceType.microphone}).isEmpty && mounted && await micPermission(context);
           ok ? r.grant() : r.deny();
         });
     c.setBackgroundColor(Colors.transparent);  // the scaffold/skeleton shows through until the page paints (no white flash)
@@ -580,21 +606,41 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (p is WebKitWebViewController) p.setInspectable(true);  // Safari's Develop menu on a Mac the phone trusts
     if (p is WebKitWebViewController) p.setAllowsBackForwardNavigationGestures(true);  // iOS: swipe from the left edge = back
     if (ua != null) c.setUserAgent(ua);
+    WebSessionBridge? bridge;
+    if (adapter.mode == AuthMode.managed && _signedIn && (tab != null || modalLoad != null)) {
+      if (modalLoad != null) _managedModals.add(c);
+      bridge = WebSessionBridge(
+        sessions: _sessions,
+        adapter: adapter,
+        active: active,
+        currentUrl: c.currentUrl,
+        evaluate: c.runJavaScriptReturningResult,
+        reply: c.runJavaScript,
+      );
+      c.addJavaScriptChannel('AllDayRecSession', onMessageReceived: (m) => bridge!.receive(m.message).ignore());
+    }
     return c
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       // Keep the WebView HTTP cache intact across launches: index.html uses no-cache + ETag (304) and
       // hashed /assets/* are immutable. Cache, cookies and snapshots are cleared only on server/account switch or logout.
       // the app's own pages from a page's button (web lib/app.ts openNative)
       ..addJavaScriptChannel('AllDayRec', onMessageReceived: (m) async {
-        if (sameOrigin(await c.currentUrl(), settings?.server ?? '')) _native(m.message);
+        if (sameOrigin(await c.currentUrl(), settings?.server ?? '') && active()) _native(m.message);
       })
       ..addJavaScriptChannel('AllDayRecPerf', onMessageReceived: (m) async {
-        if (tab != null && sameOrigin(await c.currentUrl(), settings?.server ?? '')) {
+        if (tab != null && sameOrigin(await c.currentUrl(), settings?.server ?? '') && active()) {
           webPerf.onWebMessage(tab, _tabPaths[tab], m.message);
         }
       })
       // the web page hides its own navigation in the app: it reads ua; an older server's page only Android's own mark
       ..setNavigationDelegate(NavigationDelegate(
+          onHttpError: bridge == null ? null : (error) async {
+            if (error.response?.statusCode != 401) return;
+            final target = error.request?.uri ?? error.response?.uri;
+            if (target != null && await bridge!.retryDocument(target) && active()) {
+              await c.loadRequest(target, headers: adapter.webViewHeaders(_currentSession()));
+            }
+          },
           onNavigationRequest: (r) {
             final wLoad = currentLoad();
             return navigation(r, settings?.server ?? '', (u) => Recorder.open(u).ignore(),
@@ -611,6 +657,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           onPageStarted: (tab == null && modalLoad == null)
               ? null
               : (u) {
+                  if (!active()) return;
+                  bridge?.started(u);
                   currentLoad()?.started();
                   if (tab != null) {
                     webPerf.onPageStarted(tab, u.isEmpty ? _tabPaths[tab] : u,
@@ -618,6 +666,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
                   }
                 },
           onPageFinished: (u) {
+            if (!active()) return;
             c.runJavaScript("document.documentElement.classList.add('in-app')").ignore();
             if (tab != null) {
               webPerf.onPageFinished(tab, u.isEmpty ? _tabPaths[tab] : u,
@@ -632,6 +681,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             }
           },
           onWebResourceError: (e) {
+            if (!active()) return;
             final wLoad = currentLoad();
             final mainFailed = wLoad != null && wLoad.error(e);
             if (tab != null) {
@@ -671,20 +721,23 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
               if (onModalReload != null) _modalReloads[c] = onModalReload;
             }
           },
-          onUrlChange: tab == null ? null : (u) => u.url != null ? _follow(tab, u.url!) : null));
+          onUrlChange: tab == null ? null : (u) => active() && u.url != null ? _follow(tab, u.url!) : null));
   }
 
   Uri _url(String path) => _adapter.webViewUri(_currentSession(), path);
 
-  Future<void> _applyWebViewCookies(AccountSession session) async {
+  Future<void> _applyWebViewCookies(AccountSession session) => _sessions.serialize(() async {
+    if (_sessions.owns(session)) await _writeCookies(session);
+  });
+
+  Future<void> _writeCookies(AccountSession session) async {
+    if (WebViewPlatform.instance == null) return;
     final cookies = _adapter.webViewCookies(session);
     if (cookies.isEmpty) return;
-    try {
-      final mgr = WebViewCookieManager();
-      for (final c in cookies) {
-        await mgr.setCookie(WebViewCookie(name: c.name, value: c.value, domain: c.domain, path: c.path));
-      }
-    } catch (_) {}
+    final mgr = WebViewCookieManager();
+    for (final c in cookies) {
+      await mgr.setCookie(WebViewCookie(name: c.name, value: c.value, domain: c.domain, path: c.path));
+    }
   }
 
   Future<void> _ensureUa(WebViewController probe) {
@@ -725,9 +778,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
     webPerf.onTrigger(tab, targetPath, trigger, visible: tab == page && trigger != 'prewarm');
     final session = _currentSession();
-    await _applyWebViewCookies(session);
+    await _applyWebViewCookies(session).catchError((Object _) {});
     if (!mounted || gen != _sessionGen || webs[tab] != w) return;
-    final headers = _adapter.webViewHeaders(session);
+    final headers = _adapter.webViewHeaders(_currentSession());
     if (headers.isEmpty) {
       w.loadRequest(_url(targetPath));
     } else {
@@ -783,9 +836,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     _prewarmTimer?.cancel();
     _prewarmTimer = null;
     _pageEtag = null;
-    _sessionGen++;
     dropped.clear();
     _modalReloads.clear();
+    Future<void> disconnect(WebViewController w) => w
+        .runJavaScript("try{window.__alldayrecDisconnectSession?.();window.__alldayrecClearSnapshots?.();localStorage.clear();sessionStorage.clear();}catch(_){}")
+        .timeout(const Duration(milliseconds: 300))
+        .catchError((_) {});
+    final pages = <WebViewController>{..._managedModals};
+    _managedModals.clear();
     WebViewController? cleaner;
     for (var i = 0; i < webs.length; i++) {
       loads[i].timer?.cancel();
@@ -795,14 +853,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       final w = webs[i];
       if (w != null) {
         cleaner ??= w;
-        await w
-            .runJavaScript("try{window.__alldayrecClearSnapshots?.();localStorage.clear();sessionStorage.clear();}catch(_){}")
-            .timeout(const Duration(milliseconds: 300))
-            .catchError((_) {});
+        pages.add(w);
       }
       webs[i] = null;
     }
     if (WebViewPlatform.instance == null) return;
+    await Future.wait(pages.map(disconnect));
     final target = cleaner ?? _web();
     await target.clearCache().catchError((_) {});
     await target.clearLocalStorage().catchError((_) {});
@@ -931,21 +987,26 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   /// A web page (设备状态与更多: /me) in a WebView of its own, there while open;
   /// back (the key or the app bar's arrow) closes a dialog on the page, then goes through its history, as in the tabs' WebViews.
-  void _openWeb(String title, String path) {
-    final session = _currentSession();
-    unawaited(_applyWebViewCookies(session));
+  Future<void> _openWeb(String title, String path) async {
+    final generation = _sessionGen;
+    await _applyWebViewCookies(_currentSession()).catchError((Object _) {});
+    if (!mounted || !_signedIn || generation != _sessionGen) return;
+    var open = true;
     _open(
       title,
       _ModalWebPage(
         createController: (load, onChanged, onReload) => _web(
           modalLoad: load,
+          modalActive: () => open,
           onModalChanged: onChanged,
           onModalReload: onReload,
         ),
         url: _url(path),
-        headers: _adapter.webViewHeaders(session),
+        headers: () => mounted && _signedIn && generation == _sessionGen ? _adapter.webViewHeaders(_currentSession()) : null,
         closeDialog: _closeDialog,
         onDisposeController: (c) {
+          open = false;
+          _managedModals.remove(c);
           dropped.remove(c);
           _modalReloads.remove(c);
         },
@@ -953,9 +1014,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     );
   }
 
-  Future<void> _applyAdapterSession(AccountSession session) async {
+  Future<void> _applyAdapterSession(AccountSession session) => _sessions.serialize(() async {
     final s = settings;
-    if (s == null) return;
+    final current = _adapter.currentSession;
+    if (!mounted || s == null || _activeMode != AuthMode.managed || current?.accountId != session.accountId ||
+        current?.server != session.server || current?.accessToken != session.accessToken ||
+        current?.uploadToken != session.uploadToken) {
+      return;
+    }
     if (!validServer(session.server) || !session.isSignedIn) throw const FormatException('Invalid session');
     final reason = webCleanupReason(
       previousServer: _activeServer,
@@ -966,6 +1032,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final sessionChanged = reason != WebCleanupReason.none ||
         _normalizeServer(_activeServer) != _normalizeServer(session.server) ||
         _activeToken.trim() != session.accessToken.trim();
+    // Invalidate in-flight starts before mutating shared settings or yielding to storage.
+    if (!_signedIn || _sessions.accountId != session.accountId || _activeServer != session.server) {
+      s.glance = false;
+    }
+    _sessions.bind(null);
+    resetRecorderView();
     _activeMode = AuthMode.managed;
     s.authMode = 'managed';
     s.server = session.server;
@@ -973,14 +1045,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     s.uploadToken = session.uploadToken;
     await s.save(persistToken: false);
     webPerf.configure(server: s.server, auth: s.token, appVer: version);
-    await Recorder.account(s.server, s.token, uploadToken: s.uploadToken);
-    _activeServer = s.server;
-    _activeToken = s.token;
+    _sessions.bind(session);
+    if (!_sessions.owns(_adapter.currentSession)) return _clearAccount();
+    await _sessions.syncRecorder(s);
+    await Recorder.glance(s.glance);
     if (reason != WebCleanupReason.none) {
       webPerf.setEnabled(false, persist: true);
       await _clearWebSession();
     }
-    await _applyWebViewCookies(session);
+    await _writeCookies(session).catchError((Object _) {});
     autoStarted = DateTime(2000);
     if (!mounted) return;
     Navigator.popUntil(context, (r) => r.isFirst);
@@ -989,33 +1062,42 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       unawaited(_ensureTabLoaded(0));
     }
     _slices();
-  }
+  });
 
-  Future<void> _handleAdapterSignedOut() async {
+  Future<void> _handleAdapterSignedOut() => _sessions.serialize(_clearAccount);
+
+  Future<void> _clearAccount() async {
     final s = settings;
     if (s == null) return;
-    _activeServer = '';
-    _activeToken = '';
-    if (running || (await Recorder.status())['running'] == true) {
-      if (!mounted) return;
-      await _stop();
+    _sessions.bind(null);
+    // Detach even if the host cannot report progress or has a stuck microphone.
+    try {
+      final previous = await Recorder.status().timeout(const Duration(seconds: 2));
+      if (running || previous['running'] == true || previous['micRecovery'] != null) {
+        await Recorder.stop().timeout(const Duration(seconds: 2));
+      }
+    } on Exception {
+      // Changing the native account below also stops any producer for the old owner.
     }
+    resetRecorderView();
+    await Recorder.account('', '', uploadToken: '');
     s.server = '';
     s.token = '';
     s.uploadToken = '';
+    s.glance = false;
     _activeMode = _installedAdapter.mode;
     s.authMode = _activeMode.name;
     await s.save(persistToken: _adapter.mode == AuthMode.selfHosted);
     webPerf.configure(server: '', auth: '', appVer: version);
     webPerf.setEnabled(false, persist: true);
-    await Recorder.account('', '', uploadToken: '');
     await _clearWebSession();
     if (!mounted) return;
     Navigator.popUntil(context, (r) => r.isFirst);
     setState(() => page = 0);
   }
 
-  Future<void> _saved() async {
+  Future<void> _saved() => _sessions.serialize(() async {
+    if (!mounted) return;
     final s = settings!;
     final reason = webCleanupReason(
       previousServer: _activeServer,
@@ -1030,14 +1112,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       s.authMode = 'selfHosted';
     }
     if (!validServer(s.server) || s.token.trim().isEmpty) {
-      await _handleAdapterSignedOut();
+      await _clearAccount();
       return;
+    }
+    if (sessionChanged) {
+      s.glance = false;
+      _sessions.bind(null);
+      resetRecorderView();
     }
     await s.save(persistToken: _adapter.mode == AuthMode.selfHosted);
     webPerf.configure(server: s.server, auth: s.token, appVer: version);
-    await Recorder.account(s.server, s.token, uploadToken: s.uploadToken);
-    _activeServer = s.server;
-    _activeToken = s.token;
+    if (sessionChanged) _sessions.bind(_currentSession());
+    await _sessions.syncRecorder(s);
+    await Recorder.glance(s.glance);
     if (reason != WebCleanupReason.none) {
       webPerf.setEnabled(false, persist: true);
       await _clearWebSession();
@@ -1055,7 +1142,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (_signedIn && (sessionChanged || !_tabRequested[0])) {
       unawaited(_ensureTabLoaded(0));
     }
-  }
+  });
 
   /// The recorder page binds (ble) or unbinds (mic): the source follows, a running recorder of the other source stops;
   /// with the BLE recorder the ticker starts the link.
@@ -1121,17 +1208,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       return l.connectionRequired;
     }
     final generation = _sessionGen;
+    bool current() => mounted && generation == _sessionGen && _signedIn && settings!.hasUploadCredentials &&
+        _sessions.owns(_currentSession()) && (_activeMode != AuthMode.managed || _sessions.owns(_adapter.currentSession));
     if (checkPermission && settings!.source == 'mic' && !await micPermission(context)) {
       if (mounted) setState(() => note = l.noMicPermission);
       return l.noMicPermission;
     }
-    if (!mounted || generation != _sessionGen || !_signedIn) return l.connectionRequired;
+    if (!current()) return l.connectionRequired;
     note = '';
     try {
       final s = settings!;
-      final slices = await Slices.fetch(s) ?? await Slices.cached();
-      if (!mounted || generation != _sessionGen || !_signedIn) return l.connectionRequired;
-      await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, device: s.device, archive: s.archive, source: s.source,
+      final slices = await Slices.fetch(s, stillCurrent: current) ?? await Slices.cached();
+      if (!current()) return l.connectionRequired;
+      await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, accountId: _sessions.accountId, device: s.device, archive: s.archive, source: s.source,
           slices: slices);
       return null;
     } on PlatformException catch (e) {
@@ -1151,11 +1240,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   Future<void> _resumeMic() async {
     final l = AppLocalizations.of(context);
-    if (!_signedIn) return _showSnack(l.connectionRequired);
+    final generation = _sessionGen;
+    bool current() => mounted && _signedIn && settings!.hasUploadCredentials && generation == _sessionGen;
+    if (!current()) return _showSnack(l.connectionRequired);
     if (running) {
       final ok = await Recorder.resume();
       final s = await Recorder.status();
-      if (!mounted) return;
+      if (!mounted || !current()) return;
       setState(() => status = s);
       if (!ok && s['error'] != null && s['micRetrying'] != true) {
         _showSnack(l.cannotStartRecording(nativeText(context, s['error'])));
@@ -1163,19 +1254,20 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       return;
     }
     if (!await micPermission(context)) {
-      if (!mounted) return;
+      if (!mounted || !current()) return;
       setState(() => note = l.noMicPermission);
       _showSnack(l.noMicPermission);
       return;
     }
+    if (!mounted || !current()) return;
     final resumed = await Recorder.resume();
     var s = await Recorder.status();
-    if (!mounted) return;
+    if (!mounted || !current()) return;
     String? err;
     if (!resumed && s['running'] != true && s['micRetrying'] != true) {
       err = await _start(checkPermission: false);
       s = await Recorder.status();
-      if (!mounted) return;
+      if (!mounted || !current()) return;
     }
     setState(() => status = s);
     if (err != null) _showSnack(err);
@@ -1589,14 +1681,14 @@ class LoadFailed extends StatelessWidget {
 class _ModalWebPage extends StatefulWidget {
   final WebViewController Function(WebLoad load, VoidCallback onChanged, VoidCallback onReload) createController;
   final Uri url;
-  final Map<String, String> headers;
+  final Map<String, String>? Function() headers;
   final Future<bool> Function(WebViewController c) closeDialog;
   final void Function(WebViewController c) onDisposeController;
 
   const _ModalWebPage({
     required this.createController,
     required this.url,
-    this.headers = const {},
+    required this.headers,
     required this.closeDialog,
     required this.onDisposeController,
   });
@@ -1610,11 +1702,8 @@ class _ModalWebPageState extends State<_ModalWebPage> {
   late final WebViewController _controller;
 
   void _loadFromStart() {
-    if (widget.headers.isEmpty) {
-      _controller.loadRequest(widget.url);
-    } else {
-      _controller.loadRequest(widget.url, headers: widget.headers);
-    }
+    final headers = widget.headers();
+    if (headers != null) _controller.loadRequest(widget.url, headers: headers);
   }
 
   void _reloadFromState() {

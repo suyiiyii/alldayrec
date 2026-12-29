@@ -59,6 +59,8 @@ object Dfu {
     }
 
     fun start(ctx: Context, address: String, name: String, zip: File) {
+        val prefs = RecordingAccount.prefs(ctx)
+        val session = RecordingAccount.epoch(ctx)
         DfuServiceInitiator.createDfuNotificationChannel(ctx)
         DfuServiceListenerHelper.registerProgressListener(ctx, object : DfuProgressListenerAdapter() {
             var asked = false  // the recorder was told to reboot into its bootloader: the next start is there
@@ -73,7 +75,7 @@ object Dfu {
             override fun onDfuCompleted(a: String) {
                 log?.done(); state = say("dfuDone"); busy = false
                 // what the page shows until the link reads it
-                log?.let { ctx.getSharedPreferences("recorder", Context.MODE_PRIVATE).edit().putString("bleFw", it.to).apply() }
+                log?.let { prefs.edit().putString("bleFw", it.to).apply() }
                 ended()
             }
             override fun onDfuAborted(a: String) { log?.fail(null, "升级已取消"); state = say("dfuAborted"); busy = false; ended() }
@@ -83,7 +85,7 @@ object Dfu {
                 android.util.Log.w("live-record", "dfu error $error type $errorType: $message")
                 ended()
             }
-            fun ended() { DfuServiceListenerHelper.unregisterProgressListener(ctx, this); RecorderService.relink(ctx) }
+            fun ended() { DfuServiceListenerHelper.unregisterProgressListener(ctx, this); if (RecordingAccount.epoch(ctx) == session) RecorderService.relink(ctx) }
         })
         state = say("dfuPreparing"); busy = true
         android.util.Log.i("live-record", "dfu ${zip.name} to $address")

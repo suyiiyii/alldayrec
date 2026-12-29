@@ -29,10 +29,10 @@ class AccountSession {
 
   bool get isSignedIn => server.trim().isNotEmpty && accessToken.trim().isNotEmpty;
 
-  /// Dedicated background upload credential when present; falls back to [accessToken].
+  /// Only a self-hosted session without an account ID can use its static credential for uploads.
   String get effectiveUploadToken {
     final up = uploadToken.trim();
-    return up.isNotEmpty ? up : accessToken.trim();
+    return up.isNotEmpty || accountId != null ? up : accessToken.trim();
   }
 
   bool get hasUploadCredentials => server.trim().isNotEmpty && effectiveUploadToken.isNotEmpty;
@@ -122,6 +122,19 @@ class AccountUiHost {
 /// Pluggable authentication and account UI adapter contract.
 abstract class AccountAuthAdapter {
   final Set<VoidCallback> _sessionExpiredListeners = <VoidCallback>{};
+  final _rotations = <Future<void> Function(AccountSession)>{};
+
+  /// Update the currently mounted account without navigating or reopening the recorder.
+  void addSessionRefreshedListener(Future<void> Function(AccountSession) listener) => _rotations.add(listener);
+  void removeSessionRefreshedListener(Future<void> Function(AccountSession) listener) => _rotations.remove(listener);
+
+  /// Wait for the host to install the new access cookie before WebView requests replay.
+  @protected
+  Future<void> notifySessionRefreshed(AccountSession session) async {
+    for (final listener in _rotations.toList()) {
+      await listener(session);
+    }
+  }
 
   AuthMode get mode;
 
@@ -130,7 +143,7 @@ abstract class AccountAuthAdapter {
   /// Optional distribution policy, available before sign-in without restoring a session.
   String? get privacyPolicyUrl => null;
 
-  /// Register a host callback invoked when a managed session expires or fails refresh.
+  /// Register a host callback invoked when a managed session is definitively rejected.
   void addSessionExpiredListener(VoidCallback listener) => _sessionExpiredListeners.add(listener);
 
   /// Unregister a previously registered session-expired callback.
@@ -152,7 +165,8 @@ abstract class AccountAuthAdapter {
   });
 
   /// Attempt a single-flight session refresh after HTTP 401.
-  /// Returns the updated [AccountSession], or null if refresh is unsupported or failed.
+  /// Returns the updated session, or null when refresh is unavailable. Only a
+  /// definitive rejection notifies expiration. Keep credentials after a transient failure.
   Future<AccountSession?> refreshSession();
 
   /// Revoke session / device upload credentials and clear local credential storage.

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:live_record/account_auth.dart';
 import 'package:live_record/home.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/settings_page.dart';
@@ -17,6 +18,8 @@ import 'package:webview_flutter_platform_interface/webview_flutter_platform_inte
 class RecordingWebViews extends WebViewPlatform {
   final controllers = <RecordingController>[];
   final loadedUris = <Uri>[];
+  final loadedHeaders = <Map<String, String>>[];
+  final cookies = <WebViewCookie>[];
   final jsCalls = <String>[];
   int clearCacheCalls = 0;
   int clearLocalStorageCalls = 0;
@@ -48,6 +51,8 @@ class RecordingCookieManager extends PlatformWebViewCookieManager {
   RecordingCookieManager(this.views, super.params) : super.implementation();
   final RecordingWebViews views;
   @override
+  Future<void> setCookie(WebViewCookie cookie) async => views.cookies.add(cookie);
+  @override
   Future<bool> clearCookies() async {
     views.clearCookiesCalls++;
     return true;
@@ -59,6 +64,10 @@ class RecordingController extends PlatformWebViewController {
   final RecordingWebViews views;
   RecordingDelegate? delegate;
   Uri? lastUri;
+  final channels = <String, JavaScriptChannelParams>{};
+
+  @override
+  Future<String?> currentUrl() async => lastUri?.toString();
 
   @override
   Future<String?> getUserAgent() => views.uaCompleter?.future ?? Future.value('Mozilla/5.0 Test');
@@ -68,6 +77,7 @@ class RecordingController extends PlatformWebViewController {
   Future<void> loadRequest(LoadRequestParams params) async {
     lastUri = params.uri;
     views.loadedUris.add(params.uri);
+    views.loadedHeaders.add(params.headers);
     delegate?.onPageStarted?.call(params.uri.toString());
   }
 
@@ -91,9 +101,10 @@ class RecordingController extends PlatformWebViewController {
   @override
   Future<void> runJavaScript(String javaScript) async => views.jsCalls.add(javaScript);
   @override
-  Future<Object> runJavaScriptReturningResult(String javaScript) async => 0;
+  Future<Object> runJavaScriptReturningResult(String javaScript) async =>
+      javaScript.contains('__alldayrecPendingRefresh') ? true : 0;
   @override
-  Future<void> addJavaScriptChannel(JavaScriptChannelParams javaScriptChannelParams) async {}
+  Future<void> addJavaScriptChannel(JavaScriptChannelParams params) async => channels[params.name] = params;
   @override
   Future<void> setPlatformNavigationDelegate(PlatformNavigationDelegate handler) async {
     if (handler is RecordingDelegate) delegate = handler;
@@ -108,6 +119,7 @@ class RecordingDelegate extends PlatformNavigationDelegate {
   PageEventCallback? onPageStarted;
   PageEventCallback? onPageFinished;
   WebResourceErrorCallback? onWebResourceError;
+  HttpResponseErrorCallback? onHttpError;
   UrlChangeCallback? onUrlChange;
 
   @override
@@ -120,6 +132,8 @@ class RecordingDelegate extends PlatformNavigationDelegate {
   Future<void> setOnWebResourceError(WebResourceErrorCallback cb) async => onWebResourceError = cb;
   @override
   Future<void> setOnUrlChange(UrlChangeCallback cb) async => onUrlChange = cb;
+  @override
+  Future<void> setOnHttpError(HttpResponseErrorCallback cb) async => onHttpError = cb;
 }
 
 class RecordingWidget extends PlatformWebViewWidget {
@@ -144,7 +158,86 @@ void _mockRecorder(WidgetTester tester, {String? initialLink}) {
   });
 }
 
+class _TestProvider extends SelfHostedAuthAdapter {
+  AccountSession? session = const AccountSession(
+    server: 'https://example.invalid', accountId: 'a', accessToken: 'old', uploadToken: 'bg',
+  );
+  int rotations = 0;
+  @override
+  AuthMode get mode => AuthMode.managed;
+  @override
+  AccountSession? get currentSession => session;
+  @override
+  Future<AccountSession?> restoreSession({
+    required String savedServer, required String savedToken, required String deviceName,
+  }) async => session;
+  @override
+  Future<AccountSession?> refreshSession() async {
+    rotations++;
+    session = session!.copyWith(accessToken: 'new-$rotations');
+    await notifySessionRefreshed(session!);
+    return session;
+  }
+  @override
+  Uri webViewUri(AccountSession session, String path) => Uri.parse('${session.server}$path');
+  @override
+  Map<String, String> webViewHeaders(AccountSession session) => {'Authorization': 'Bearer ${session.accessToken}'};
+  @override
+  List<AccountWebViewCookie> webViewCookies(AccountSession session) =>
+      [AccountWebViewCookie(name: 'access', value: session.accessToken, domain: 'example.invalid')];
+
+  void expire() {
+    session = null;
+    notifySessionExpired();
+  }
+}
+
 void main() {
+  testWidgets('Managed document and API 401s update cookies before replay; sign-out disconnects the old channel',
+      (tester) async {
+    final views = RecordingWebViews();
+    final adapter = _TestProvider();
+    WebViewPlatform.instance = views;
+    SharedPreferences.setMockInitialValues({});
+    _mockRecorder(tester);
+    await tester.pumpWidget(MaterialApp(
+      home: Home(authAdapter: adapter),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: const Locale('en'),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    final c = views.controllers.single;
+    final target = c.lastUri!;
+    expect(target.query, isEmpty);
+    expect(views.cookies.single.value, 'old');
+    final error = HttpResponseError(response: WebResourceResponse(uri: target, statusCode: 401));
+    c.delegate!.onHttpError!(error);
+    await tester.pump();
+    expect(views.loadedUris, [target, target]);
+    expect(views.loadedHeaders.last['Authorization'], 'Bearer new-1');
+    expect(views.cookies.last.value, 'new-1');
+    c.delegate!.onHttpError!(error);
+    await tester.pump();
+    expect(views.loadedUris, hasLength(2));
+    final channel = c.channels['AllDayRecSession']!;
+    channel.onMessageReceived(const JavaScriptMessage(message: '1-2-3-4'));
+    await tester.pump();
+    expect(views.cookies.last.value, 'new-2');
+    expect(views.jsCalls.last, 'window.__alldayrecSessionResult?.("1-2-3-4", true)');
+    expect(views.loadedUris, hasLength(2));
+    adapter.expire();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    channel.onMessageReceived(const JavaScriptMessage(message: '1-2-3-4'));
+    await tester.pump();
+    expect(adapter.rotations, 2);
+    expect(views.jsCalls.any((js) => js.contains("__alldayrecDisconnectSession")), isTrue);
+    expect(views.clearCookiesCalls, 1);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   test('webCleanupReason triggers only on server change, account change, or sign-out', () {
     expect(
       webCleanupReason(previousServer: '', previousToken: '', nextServer: 'https://a.example', nextToken: 't1'),
@@ -219,6 +312,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
 
+    expect(views.controllers.first.channels, isNot(contains('AllDayRecSession')));
     // Only Timeline loads at cold start; zero cache clearing
     expect(views.loadedUris.map((u) => u.path).toList(), ['/']);
     expect(views.clearCacheCalls, 0);

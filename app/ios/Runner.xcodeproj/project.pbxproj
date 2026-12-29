@@ -14,6 +14,10 @@
 		74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74858FAE1ED2DC5600515810 /* AppDelegate.swift */; };
 		7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */; };
 		A1B2C3D42F0000000000A001 /* Recorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A002 /* Recorder.swift */; };
+		A1B2C3D42F0000000000C101 /* UploadQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000C102 /* UploadQueue.swift */; };
+		A1B2C3D42F0000000000C111 /* Uploader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000C112 /* Uploader.swift */; };
+		A1B2C3D42F0000000000C121 /* Slicer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000C122 /* Slicer.swift */; };
+		A1B2C3D42F0000000000C131 /* BeanSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000C132 /* BeanSync.swift */; };
 		A1B2C3D42F0000000000A003 /* OggOpus.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A004 /* OggOpus.swift */; };
 		A1B2C3D42F0000000000A005 /* Store.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A006 /* Store.swift */; };
 		A1B2C3D42F0000000000A007 /* Ble.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A008 /* Ble.swift */; };
@@ -97,6 +101,10 @@
 		74858FAE1ED2DC5600515810 /* AppDelegate.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A002 /* Recorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Recorder.swift; sourceTree = "<group>"; };
+		A1B2C3D42F0000000000C102 /* UploadQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadQueue.swift; sourceTree = "<group>"; };
+		A1B2C3D42F0000000000C112 /* Uploader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Uploader.swift; sourceTree = "<group>"; };
+		A1B2C3D42F0000000000C122 /* Slicer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Slicer.swift; sourceTree = "<group>"; };
+		A1B2C3D42F0000000000C132 /* BeanSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BeanSync.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A004 /* OggOpus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OggOpus.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A006 /* Store.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Store.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A008 /* Ble.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ble.swift; sourceTree = "<group>"; };
@@ -229,6 +237,10 @@
 				5B776A000000000000000007 /* live-activity-silent.aiff */,
 				5B776A00000000000000000B /* RecordingToday.swift */,
 				A1B2C3D42F0000000000A002 /* Recorder.swift */,
+				A1B2C3D42F0000000000C102 /* UploadQueue.swift */,
+				A1B2C3D42F0000000000C112 /* Uploader.swift */,
+				A1B2C3D42F0000000000C122 /* Slicer.swift */,
+				A1B2C3D42F0000000000C132 /* BeanSync.swift */,
 				A1B2C3D42F0000000000A004 /* OggOpus.swift */,
 				A1B2C3D42F0000000000A006 /* Store.swift */,
 				A1B2C3D42F0000000000A008 /* Ble.swift */,
@@ -469,6 +481,10 @@
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				A1B2C3D42F0000000000A001 /* Recorder.swift in Sources */,
+				A1B2C3D42F0000000000C101 /* UploadQueue.swift in Sources */,
+				A1B2C3D42F0000000000C111 /* Uploader.swift in Sources */,
+				A1B2C3D42F0000000000C121 /* Slicer.swift in Sources */,
+				A1B2C3D42F0000000000C131 /* BeanSync.swift in Sources */,
 				A1B2C3D42F0000000000A003 /* OggOpus.swift in Sources */,
 				A1B2C3D42F0000000000A005 /* Store.swift in Sources */,
 				A1B2C3D42F0000000000A007 /* Ble.swift in Sources */,

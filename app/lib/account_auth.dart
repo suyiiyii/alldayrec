@@ -74,16 +74,33 @@ class AccountPrivacyApi {
     final owned = client == null;
     final c = client ?? http.Client();
     try {
-      var res = await send(c, settings.token.trim());
-      if (res.statusCode == 401 && adapter != null) {
-        final refreshed = await adapter.refreshSession();
-        if (refreshed != null && refreshed.isSignedIn) {
+      final bearer = settings.token.trim();
+      final base = _base(settings);
+      final initial = adapter?.currentSession;
+      final mode = settings.authMode;
+      bool sameAccount(AccountSession? session) =>
+          initial != null && session != null && session.isSignedIn &&
+          _base(settings) == base && settings.authMode == mode &&
+          initial.server == session.server && initial.accountId == session.accountId &&
+          initial.uploadToken == session.uploadToken &&
+          initial.server.trim().replaceFirst(RegExp(r'/+$'), '') == base &&
+          (settings.token == bearer || settings.token == session.accessToken);
+      final managed = adapter?.mode == AuthMode.managed;
+      if (managed && (initial?.accessToken != bearer || !sameAccount(initial))) {
+        throw StateError('Session changed');
+      }
+      var res = await send(c, bearer);
+      if (res.statusCode == 401 && adapter?.mode == AuthMode.managed &&
+          sameAccount(adapter?.currentSession)) {
+        final current = adapter!.currentSession!;
+        final refreshed = current.accessToken != bearer ? current : await adapter.refreshSession();
+        if (sameAccount(refreshed) && adapter.currentSession?.accessToken == refreshed!.accessToken) {
           settings.token = refreshed.accessToken;
-          if (refreshed.uploadToken.trim().isNotEmpty) {
-            settings.uploadToken = refreshed.uploadToken;
-          }
           res = await send(c, refreshed.accessToken.trim());
         }
+      }
+      if (managed ? !sameAccount(adapter?.currentSession) : settings.token.trim() != bearer || _base(settings) != base) {
+        throw StateError('Session changed');
       }
       return res;
     } finally {

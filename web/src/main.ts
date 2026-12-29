@@ -3,6 +3,7 @@ import App from "./App.vue";
 import { i18n, setLang } from "./i18n";
 import { get } from "./lib/api";
 import { inApp } from "./lib/app";
+import { installNativeSession } from "./lib/nativeSession";
 import { installSelectionGuard } from "./lib/selection";
 import { installWebPerf } from "./lib/webPerf";
 import { router } from "./router";
@@ -10,6 +11,7 @@ import "./style.css";
 
 // in the app (lib/app.ts): it has its own navigation
 if (inApp) document.documentElement.classList.add("in-app");
+installNativeSession();
 // iOS WebKit applies :active (style.css's press feedback) on a touch only where some touch listener is
 document.addEventListener("touchstart", () => {}, { passive: true });
 installSelectionGuard();

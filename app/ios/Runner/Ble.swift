@@ -288,6 +288,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   @Shared private(set) var listening: Listen?  // the recorder's sound played on this phone too (Listen.swift)
 
   private let prefs = Recorder.defaults
+  private let owner = Recorder.queue
+  private let sender = Recorder.uploader
   private let chunks: URL, undated: URL, mirrors: URL
   private let sliceS: () -> Int
   private let report: (String, [String: Any]) -> Void
@@ -439,7 +441,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     conn = nil  // its session ends at its next step
     abort()
     guard p === peripheral else { return }  // an old link, already given up
-    DeviceLog.disconnected(tag ?? p.identifier.uuidString, error?.localizedDescription)
+    DeviceLog.disconnected(tag ?? p.identifier.uuidString, error?.localizedDescription, owner: prefs)
     lastSeen = Recorder.now()
     if BleLink.stale(error) { forgotten(p) }
     // a pairing that did not finish (a dialog left alone) waits a little; unbound or kicked: no reconnecting
@@ -1077,7 +1079,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   /// every upload): a minute before the first piece that goes ahead of it (its start, as pieces() will put it,
   /// may still move by the clock's drift). Set before that piece exists, so no upload has it without the hold.
   private func holdAhead(_ m: Mirror) {
-    guard ahead >= 0, let tag, Recorder.hold(tag) == nil, let at = m.nextStart(from: ahead) else { return }
+    guard ahead >= 0, let tag, owner.hold(tag) == nil, let at = m.nextStart(from: ahead) else { return }
     prefs.set(at - Self.holdMarginMs, forKey: "hold:\(tag)")
     Ble.log("hold \(tag) at \(at - Self.holdMarginMs): the backlog goes up after what is said now")
   }
@@ -1087,7 +1089,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   /// No backlog left, and none of its pieces waiting to go up: the server may finalize past the hold. The last READ's
   /// bytes are cut first, and the backlog runs up to where LIVE began, the hold plus its margin (Mirror.up).
   private func unhold(_ m: Mirror) throws {
-    guard let tag, let h = Recorder.hold(tag), behind(m) == 0 else { return }
+    guard let tag, let h = owner.hold(tag), behind(m) == 0 else { return }
     try pieces(m)
     guard !coverWait, m.up(chunks, before: h + Self.holdMarginMs) else { return }  // the closed files not cut yet
     prefs.removeObject(forKey: "hold:\(tag)")
@@ -1109,7 +1111,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         if next < from { Ble.log("devlog \(tag): log restarted at \(next) (had \(from))"); from = 0; continue }
         var packets: [[UInt8]] = []
         while let d = data.poll() { packets.append(d) }  // its DATA came before the reply
-        DeviceLog.took(tag, packets, next: next)
+        DeviceLog.took(tag, packets, next: next, owner: prefs)
         Ble.log("devlog \(tag): \(packets.count) packets from \(from), next \(next)")
         return
       }
@@ -1132,8 +1134,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     covering = true; coverAt = Date()
     let now = Recorder.now()
     Thread.detachNewThread { [self] in
-      let c = Recorder.uploader?.coverage(tag, now - 31 * 86_400_000 + 60_000, now + 60_000)
-      guard self.tag == tag else { covering = false; return }  // re-bound meanwhile: not the recorder's now
+      let c = sender?.coverage(tag, now - 31 * 86_400_000 + 60_000, now + 60_000)
+      guard owner.target != nil, self.tag == tag else { covering = false; return }  // re-bound meanwhile: not the recorder's now
       cover = c.map { Coverage(device: tag, bind: $0.bind, spans: $0.spans) }
       if c == nil && !coverFailed { DeviceLog.app(tag, "coverage", "问不到服务端已有哪些（离线，或服务端没有这个接口），照旧都上传", level: "warn") }
       if let c, coverFailed || !coverSaid {

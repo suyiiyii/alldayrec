@@ -157,7 +157,7 @@ object Ble {
         return FindLogEntry(device, text, level, path, shownTarget, sec, elapsed, error)
     }
 
-    fun logFind(path: String, target: String?, seconds: Int, ms: Long, error: String?) {
+    fun logFind(path: String, target: String?, seconds: Int, ms: Long, error: String?, events: DeviceLog.Channel) {
         val e = findLogEntry(path, target, seconds, ms, error, DeviceLog.mine())
         val fields = LinkedHashMap<String, Any?>(6).apply {
             put("path", e.path)
@@ -167,7 +167,7 @@ object Ble {
             put("ok", e.error == null)
             if (e.error != null) put("error", e.error)
         }
-        DeviceLog.app(e.device, "find", e.text, e.level, fields)
+        events.app(e.device, "find", e.text, e.level, fields)
     }
 }
 
@@ -175,6 +175,7 @@ object Ble {
  *  (BeanLink.kt), with the flags byte they advertise (a bean has no binding of ours to say: state 0). */
 @SuppressLint("MissingPermission")
 class Nearby(private val ctx: Context) {
+    private val events = DeviceLog.channel()
     private class Seen(val address: String, val rssi: Int, val state: Int, val mv: Int, val card: Int, val busy: Boolean, val at: Long, val flags: Int = -1)
     private val seen = java.util.concurrent.ConcurrentHashMap<String, Seen>()
     private val devices = java.util.concurrent.ConcurrentHashMap<String, BluetoothDevice>()
@@ -209,13 +210,13 @@ class Nearby(private val ctx: Context) {
         var outErr: String? = null
         if (!adapter.isEnabled) {
             outErr = "bluetoothOff"
-            Ble.logFind("nearby", target, secInt, 0L, outErr)
+            Ble.logFind("nearby", target, secInt, 0L, outErr, events)
             return outErr
         }
         val dev = devices[address] ?: try { adapter.getRemoteDevice(address) } catch (_: Exception) { null }
         if (dev == null) {
             outErr = "findNotFound"
-            Ble.logFind("nearby", target, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr)
+            Ble.logFind("nearby", target, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr, events)
             return outErr
         }
         val sec = secInt.toByte()
@@ -255,7 +256,7 @@ class Nearby(private val ctx: Context) {
         } finally {
             try { gatt?.disconnect() } catch (_: Exception) {}
             try { gatt?.close() } catch (_: Exception) {}
-            Ble.logFind("nearby", target ?: dev.name, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr)
+            Ble.logFind("nearby", target ?: dev.name, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr, events)
         }
     }
 
@@ -280,6 +281,8 @@ class Nearby(private val ctx: Context) {
 class BleLink(private val ctx: Context, private val prefs: SharedPreferences, private val chunks: File, private val undated: File,
               private val sliceS: () -> Int, private val onPiece: (Int) -> Unit,
               private val onName: (String) -> Unit, private val report: (String, Map<String, Any?>) -> Unit) {
+    private val events = DeviceLog.channel()
+    private val uploads = RecorderService.uploader
     companion object {
         // what Android reports when the link cannot be encrypted with the keys it has
         val AUTH_FAILED = setOf("GATT 5", "GATT 15", "GATT 137")
@@ -299,14 +302,14 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                 BluetoothAdapter.STATE_TURNING_OFF -> {
                     Log.i("live-record", "ble adapter off")
                     // the link goes without a disconnect callback (gatt is gone first): said here
-                    DeviceLog.app(DeviceLog.mine(), "bluetooth", "手机蓝牙关了" + if (gatt != null) "，连接随之断开" else "", "warn", mapOf("on" to false))
+                    events.app(DeviceLog.mine(), "bluetooth", "手机蓝牙关了" + if (gatt != null) "，连接随之断开" else "", "warn", mapOf("on" to false))
                     main.removeCallbacksAndMessages(null)
                     gatt?.let { abort(it) }
                     gatt?.close(); gatt = null
                     state = say("bluetoothOff")
                 }
                 BluetoothAdapter.STATE_ON -> {
-                    DeviceLog.app(DeviceLog.mine(), "bluetooth", "手机蓝牙开了", fields = mapOf("on" to true))
+                    events.app(DeviceLog.mine(), "bluetooth", "手机蓝牙开了", fields = mapOf("on" to true))
                     if (on && gatt == null) { Log.i("live-record", "ble adapter on"); main.removeCallbacksAndMessages(null); scan() }
                 }
             }
@@ -437,7 +440,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     private fun <T> step(code: String, what: String, block: () -> T): T {
         state = say(code)
         val t0 = android.os.SystemClock.elapsedRealtime()
-        return block().also { val ms = android.os.SystemClock.elapsedRealtime() - t0; Log.i("live-record", "ble $code: $ms ms"); DeviceLog.step(what, ms) }
+        return block().also { val ms = android.os.SystemClock.elapsedRealtime() - t0; Log.i("live-record", "ble $code: $ms ms"); events.step(what, ms) }
     }
 
     private fun session(g: BluetoothGatt) {
@@ -476,11 +479,11 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                 prefs.edit().remove("bindPending").remove("bindForce").apply()
                 Log.i("live-record", "ble bound $name")
             }
-            val m = Mirror(File(ctx.filesDir, "recorder/${Ble.tag(name)}"))
+            val m = Mirror(File(chunks.parentFile, "recorder/${Ble.tag(name)}"))
             mirrorName = Ble.tag(name); boot = st.boot
             if (m.reused(st.boot.toLong(), st.frame, st.at, chunks, undated, mirrorName)) {
                 Log.w("live-record", "ble boot ${st.boot} was counted before: the mirror's files and 'T' records of it dropped")
-                DeviceLog.app(mirrorName, "boot_reused", "开机号 ${st.boot} 以前用过：手机上这个开机号的旧 TIME 记录和文件状态作废，卡上的文件从头再取",
+                events.app(mirrorName, "boot_reused", "开机号 ${st.boot} 以前用过：手机上这个开机号的旧 TIME 记录和文件状态作废，卡上的文件从头再取",
                               "warn", mapOf("boot" to st.boot, "frame" to st.frame))
             }
             open = -1; liveFloor = -1; ahead = -1; reading = null; needList = true; listFull = false; liveRead = true; stalls.clear()
@@ -523,8 +526,8 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                 if (reading != null) took = takeData(g, m) || took
                 if (!live0 && !liveRead) {  // the live file caught up: LIVE from here on
                     live0 = true
-                    DeviceLog.read(mirrorName, { write(g, Ble.STORE, Ble.CTRL, it) }, ctrl, data)
-                    DeviceLog.connected(mirrorName)
+                    events.read(mirrorName, { write(g, Ble.STORE, Ble.CTRL, it) }, ctrl, data)
+                    events.connected(mirrorName)
                     state = say("connected")
                 }
                 if (reading == null) nextRead(g, m)
@@ -543,7 +546,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                         ack()
                         endRead(g, m)
                         ack()
-                        DeviceLog.read(mirrorName, { write(g, Ble.STORE, Ble.CTRL, it) }, ctrl, data)
+                        events.read(mirrorName, { write(g, Ble.STORE, Ble.CTRL, it) }, ctrl, data)
                         clean(g, m, ::ack)
                     }
                     unhold(m)
@@ -575,7 +578,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     private fun kicked(g: BluetoothGatt, why: String) {
         Log.w("live-record", "ble kicked: $why")
         prefs.edit().putBoolean("bleKicked", true).apply()
-        DeviceLog.app(Ble.tag(prefs.getString("bleName", null) ?: g.device.address), "kicked", "录音设备不再认这台手机（$why），不再重连", "error")
+        events.app(Ble.tag(prefs.getString("bleName", null) ?: g.device.address), "kicked", "录音设备不再认这台手机（$why），不再重连", "error")
         state = say("kicked")
         g.disconnect()
     }
@@ -586,7 +589,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         jobs.put { g ->
             write(g, Ble.STORE, Ble.CTRL, le(ByteArray(5)).put(0x20).putInt(s).array())  // PAUSE
             pausedUntil = if (s > 0) System.currentTimeMillis() + s * 1000L else 0L
-            DeviceLog.app(mirrorName, if (s > 0) "pause" else "resume", if (s > 0) "暂停录音 ${if (s % 60 == 0) "${s / 60} 分钟" else "$s 秒"}" else "恢复录音")
+            events.app(mirrorName, if (s > 0) "pause" else "resume", if (s > 0) "暂停录音 ${if (s % 60 == 0) "${s / 60} 分钟" else "$s 秒"}" else "恢复录音")
             Log.i("live-record", "ble pause $s s")
         }
     }
@@ -598,7 +601,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         val secInt = seconds.coerceIn(0, 60)
         val target = prefs.getString("bleName", null) ?: mirrorName.takeIf { it.isNotEmpty() }
         if (gatt == null) {
-            if (logNotConnected) Ble.logFind("bound", target, secInt, 0L, "notConnected")
+            if (logNotConnected) Ble.logFind("bound", target, secInt, 0L, "notConnected", events)
             return "notConnected"
         }
         val sec = secInt.toByte()
@@ -617,7 +620,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             }
         }
         val outErr = try { done.get(8, TimeUnit.SECONDS) } catch (_: Exception) { "findTimeout" }
-        Ble.logFind("bound", target, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr)
+        Ble.logFind("bound", target, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr, events)
         return outErr
     }
 
@@ -663,7 +666,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             try {
                 val err = reply(g, le(ByteArray(5)).put(9).putInt(code.toInt()).array(), 0x89, 180_000)?.get(5)?.toInt()
                 Log.i("live-record", "ble format card: ${err ?: "no answer"}")
-                if (err != null) DeviceLog.app(mirrorName, "format", if (err == 0) "格式化存储卡：完成" else "格式化存储卡：没有完成（$err）")
+                if (err != null) events.app(mirrorName, "format", if (err == 0) "格式化存储卡：完成" else "格式化存储卡：没有完成（$err）")
                 status(g, prefs.getString("bleName", null) ?: g.device.name ?: g.device.address)  // the new size, the card's state
                 done.complete(err)
             } finally { done.complete(null) }
@@ -770,11 +773,11 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         if (liveFloor < 0) liveFloor = open
         if (err != 0) {  // the card failed (opendir, readdir): what it left out is still on it
             Log.w("live-record", "ble LIST error $err")
-            DeviceLog.app(mirrorName, "list_error", "列录音设备上的文件出错（$err），只列到 ${r.size} 个：没列到的先不当成已删", "warn",
+            events.app(mirrorName, "list_error", "列录音设备上的文件出错（$err），只列到 ${r.size} 个：没列到的先不当成已删", "warn",
                 mapOf("err" to err, "files" to r.size))
         }
         for ((f, was, now) in m.listed(r, open, err != 0)) {
-            DeviceLog.app(mirrorName, "list_size", "录音设备上的文件 ${f.toString(16)} 长度变了：${was / 1024} KB → ${now / 1024} KB",
+            events.app(mirrorName, "list_size", "录音设备上的文件 ${f.toString(16)} 长度变了：${was / 1024} KB → ${now / 1024} KB",
                 fields = mapOf("file" to f, "from" to was, "to" to now))
         }
         needList = false
@@ -823,7 +826,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             Log.i("live-record", "ble caught up: $caught B in $s s")
             syncNote = say("synced", "at" to System.currentTimeMillis(), "kb" to caught / 1024)
             if (caught > 0) {
-                DeviceLog.app(mirrorName, "sync", "补传 ${caught / 1024} KB，用时 $s s" +
+                events.app(mirrorName, "sync", "补传 ${caught / 1024} KB，用时 $s s" +
                     (if (m.had + m.before > 0) "；没上传的：服务端已有 ${m.had / 1000} s，第一次绑定之前录的 ${m.before / 1000} s" else ""),
                     fields = mapOf("kb" to caught / 1024, "had_s" to m.had / 1000, "before_s" to m.before / 1000))
                 m.had = 0; m.before = 0
@@ -902,7 +905,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             }
             got > 0 || stopped -> stalls.remove(r.f)
             (stalls[r.f] ?: 0) >= 3 -> m.noMore(r.f)?.let { was ->  // the card has no more of it
-                DeviceLog.app(mirrorName, "read_short", "录音设备上的文件 ${r.f.toString(16)} 连续几次没读出东西：这次先按手机已有的 ${m.have(r.f) / 1024} KB 算（列表上是 ${was / 1024} KB），再列一次文件之前不删",
+                events.app(mirrorName, "read_short", "录音设备上的文件 ${r.f.toString(16)} 连续几次没读出东西：这次先按手机已有的 ${m.have(r.f) / 1024} KB 算（列表上是 ${was / 1024} KB），再列一次文件之前不删",
                     "warn", mapOf("file" to r.f, "size" to was, "have" to m.have(r.f)))
             }
             else -> stalls[r.f] = (stalls[r.f] ?: 0) + 1
@@ -942,7 +945,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         liveGaps++
         settleUntil = android.os.SystemClock.elapsedRealtime() + 3000
         Log.i("live-record", "ble LIVE hole in %08X the card cannot fill (card ${hw["store"]}): a new file".format(open))
-        if (liveGaps == 1) DeviceLog.app(mirrorName, "live_gap", "实时音频断了一小段，录音设备上没有卡可以补，从新文件接着收", "warn")
+        if (liveGaps == 1) events.app(mirrorName, "live_gap", "实时音频断了一小段，录音设备上没有卡可以补，从新文件接着收", "warn")
         subscribe(g, Ble.STORE, Ble.LIVE, on = false)
         subscribe(g, Ble.STORE, Ble.LIVE)
     }
@@ -990,13 +993,13 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         covering = true; coverAt = now
         val tag = mirrorName; val t = System.currentTimeMillis()
         Thread {
-            val c = RecorderService.uploader?.coverage(tag, t - 31 * 86_400_000L + 60_000, t + 60_000)
+            val c = uploads?.coverage(tag, t - 31 * 86_400_000L + 60_000, t + 60_000)
             if (mirrorName != tag) { covering = false; return@Thread }  // re-bound meanwhile: not the recorder's now
             cover = c?.let { Coverage(tag, it.first, it.second) }
-            if (c == null && !coverFailed) DeviceLog.app(tag, "coverage", "问不到服务端已有哪些（离线，或服务端没有这个接口），照旧都上传", "warn")
+            if (c == null && !coverFailed) events.app(tag, "coverage", "问不到服务端已有哪些（离线，或服务端没有这个接口），照旧都上传", "warn")
             if (c != null && (coverFailed || !coverSaid)) {
                 coverSaid = true
-                DeviceLog.app(tag, "coverage", "服务端近 31 天已有 ${c.second.size} 段：卡上录完的文件里，服务端已有的、第一次绑定之前录的都不再上传",
+                events.app(tag, "coverage", "服务端近 31 天已有 ${c.second.size} 段：卡上录完的文件里，服务端已有的、第一次绑定之前录的都不再上传",
                     fields = mapOf("spans" to c.second.size, "first_bind" to c.first))
             }
             coverFailed = c == null
@@ -1018,12 +1021,12 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             Log.i("live-record", "ble DELETE %08X: $err".format(f))
             if (err != 0 && err != -2) { refused += f; why = err; continue }
             val other = f in m.served  // some of it the server had already: not sent again
-            DeviceLog.app(mirrorName, "delete", "删录音设备上的文件 ${f.toString(16)}（${m.have(f) / 1024} KB，已全部上传${if (other) "，有的服务端原来就有" else ""}）：" + if (err == 0) "删了" else "卡上已经没有",
+            events.app(mirrorName, "delete", "删录音设备上的文件 ${f.toString(16)}（${m.have(f) / 1024} KB，已全部上传${if (other) "，有的服务端原来就有" else ""}）：" + if (err == 0) "删了" else "卡上已经没有",
                 fields = mapOf("file" to f, "size" to m.have(f), "err" to err, "coverage" to other))
             m.drop(f)  // gone (-2: not on this card)
         }
         // once each time what is refused changes, not each minute (a card that fails refuses every file)
-        if (refused.isNotEmpty()) DeviceLog.appChanged(mirrorName, "delete_refused", "录音设备没删成 ${refused.size} 个已全部上传的文件（$why）：${refused.joinToString("、") { it.toString(16) }}",
+        if (refused.isNotEmpty()) events.appChanged(mirrorName, "delete_refused", "录音设备没删成 ${refused.size} 个已全部上传的文件（$why）：${refused.joinToString("、") { it.toString(16) }}",
             mapOf("files" to refused, "err" to why), "warn")
     }
 
@@ -1037,7 +1040,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                 g.close()
                 if (gatt !== g) return  // an old link, already given up (Bluetooth turned off)
                 gatt = null
-                DeviceLog.disconnected(mirrorName.ifEmpty { Ble.tag(g.device.name ?: g.device.address) }, status)
+                events.disconnected(mirrorName.ifEmpty { Ble.tag(g.device.name ?: g.device.address) }, status)
                 lastSeen = System.currentTimeMillis()
                 // a pairing that did not finish (a dialog left alone) waits a little; unbound or kicked: no reconnecting
                 val wait = if (pairingFailed) 30_000L else 0L

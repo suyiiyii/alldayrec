@@ -2,7 +2,7 @@
 // against ws/soundcore's byte vectors (fixtures/bean-crypto.json, 0BSD), and BeanSync against a fake bean (FakeBean
 // below: synthetic keys, files and audio, a made-up serial and MAC; nothing of a real bean). CryptoKit and CommonCrypto,
 // so macOS only (CI: the app workflow's bean-check job):
-//   cd app/ios && swiftc -o /tmp/beancheck Runner/Bean.swift Runner/Store.swift "$PWD/BeanCheck/main.swift" && /tmp/beancheck
+//   cd app/ios && swiftc -o /tmp/beancheck Runner/Bean.swift Runner/BeanSync.swift Runner/Store.swift "$PWD/BeanCheck/main.swift" && /tmp/beancheck
 import CryptoKit
 import Foundation
 import Network

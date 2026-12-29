@@ -26,6 +26,8 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   @Shared private var linkState: [String: Any]
   @Shared private var inSession = false
   private let prefs = Recorder.defaults
+  private let owner = Recorder.queue
+  private let sender = Recorder.uploader
   private let sliceS: () -> Int
   private let onReport: (String, [String: Any]) -> Void
   private let q = DispatchQueue(label: "bean", autoreleaseFrequency: .workItem)  // CoreBluetooth's: its callbacks, and every call into it
@@ -358,7 +360,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
       inSession = false
       q.sync { if central?.state == .poweredOn { central?.cancelPeripheralConnection(p) } }
       peripheral = nil; cmd = nil
-      if established { lastSeen = Recorder.now(); DeviceLog.disconnected(name, downWhy) }
+      if established { lastSeen = Recorder.now(); DeviceLog.disconnected(name, downWhy, owner: prefs) }
     }
     DeviceLog.app(name, "connect", (path == "request" ? "连接请求等到了豆子" : "扫描发现豆子") + "，开始连接", fields: ["path": path])
     _ = try step("connecting", "连接") {
@@ -451,16 +453,16 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   func bootNow() -> Int64 { Uploader.monoMs() }
   func heat() -> [String: Any] { Recorder.heat() }
   func liveUnits() -> Int { sliceS() * 50 }
-  func watched() -> Bool { Uploader.monoMs() < Uploader.watchedUntil }
+  func watched() -> Bool { Uploader.monoMs() < (sender?.watchedUntil ?? 0) }
 
   func log(_ kind: String, _ text: String, _ level: String?, _ fields: [String: Any], _ at: Int64?) {
     Ble.log("bean \(kind): \(text)")
-    DeviceLog.app(name, kind, text, level: level, fields: kind == "bean_connect_step" ? fields.merging(["phase": phase ?? NSNull()]) { $1 } : fields, at: at)
+    DeviceLog.app(name, kind, text, level: level, fields: kind == "bean_connect_step" ? fields.merging(["phase": phase ?? NSNull()]) { $1 } : fields, at: at, owner: prefs)
   }
 
   func report(_ hw: [String: Any]) { onReport(name, hw.merging(["name": name, "rssi": rssi ?? NSNull()]) { $1 }) }
   func hold(_ at: Int64?) { if let at { prefs.set(at, forKey: "hold:\(name)") } else { prefs.removeObject(forKey: "hold:\(name)") } }
-  func held() -> Int64? { Recorder.hold(name) }
+  func held() -> Int64? { owner.hold(name) }
   func liveFrom(_ at: Int64) { prefs.set(at, forKey: "live:\(name)") }
   func end(_ at: Int64) { prefs.set(at, forKey: "end:\(name)") }  // Uploader.ends() sends it
   func wifiKeep(_ open: Bool, _ fastAt: Int64) {
@@ -517,7 +519,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     log("bean_wifi_ble", text, "warn", fields, nil)
   }
   func refused() -> Set<Int64> { Set((prefs.stringArray(forKey: "refused:\(name)") ?? []).compactMap { Int64($0) }) }
-  func coverage(_ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])? { Recorder.uploader?.coverage(name, since, until) }
+  func coverage(_ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])? { sender?.coverage(name, since, until) }
   /// A Bluetooth headset shares the phone's radio (BluetoothHFP: AirPods in call mode), as may a call or a recording
   /// (category PlayAndRecord: this app's voice question too), and Wi-Fi; power, and whether the app is in front.
   func phoneState() -> [String: Any] {
