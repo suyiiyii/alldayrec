@@ -186,6 +186,16 @@ Color hwBatteryColor(ColorScheme cs, Map hw, {bool linked = true}) {
   return batteryColor(cs, b);
 }
 
+/// Whether the pieces waiting to go up (`pending`, `oldest`: when the first of them began) are worth showing. While it
+/// records and nothing failed, one or two are always on their way: only a real backlog counts, 3 pieces or one 45 s old.
+/// Stopped, or with an error, any piece left does.
+bool shouldShowPendingBacklog(Map s, {int? nowMs}) {
+  final n = (s['pending'] as num?) ?? 0, oldest = s['oldest'] as num?;
+  if (n <= 0) return false;
+  if (s['running'] != true || s['note'] != null || n >= 3) return true;
+  return oldest != null && (nowMs ?? DateTime.now().millisecondsSinceEpoch) - oldest >= 45000;
+}
+
 /// How close a recorder is by its signal (dBm): 2 right here, 1 nearby, 0 farther away.
 int signalLevel(int rssi) => rssi > -60 ? 2 : rssi > -80 ? 1 : 0;
 

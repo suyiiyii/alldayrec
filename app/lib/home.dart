@@ -1621,7 +1621,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   List<Widget> _bleBody(BuildContext context) {
     final s = status, hw = (s['hw'] as Map?) ?? {}, l = AppLocalizations.of(context), cs = Theme.of(context).colorScheme;
     final battery = hw['battery'] as int?, rssi = hw['rssi'] as int?, y = syncSpec(s), eta = y.etaS;
-    final left = y.totalKb - y.doneKb, pending = (s['pending'] as num?) ?? 0;
+    final left = y.totalKb - y.doneKb, pending = shouldShowPendingBacklog(s) ? s['pending'] as num : 0;
     final owed = y.owedS > 0 ? y.owedS : y.stuckS;  // a bean's recording not on the phone yet (beanOwed)
     final syncing = const ['catching', 'wifi', 'stuck'].contains(y.phase);  // as the top bar's chip
     final pausedMin = pauseLeftMin(s);
@@ -1681,7 +1681,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final interrupted = running && micBannerKind(s, ble: false) == MicBannerKind.interrupted;
     return [
       ..._tileRow([
-        if (n > 0)
+        if (shouldShowPendingBacklog(s))
           statTile(context, icon: Icons.cloud_upload_rounded, color: cs.primary, label: l.toUpload,
               value: sizeText(((s['pendingBytes'] as num?) ?? 0) ~/ 1024),
               sub: s['uploading'] == true && !running ? l.uploadingLeftover(n) : l.piecesPending(n)),

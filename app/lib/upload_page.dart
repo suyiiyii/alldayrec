@@ -75,6 +75,7 @@ class _UploadPageState extends State<UploadPage> {
   Widget build(BuildContext context) {
     final t = Theme.of(context), cs = t.colorScheme, srv = server, l = AppLocalizations.of(context);
     final pending = (st['pending'] ?? 0) as int, bytes = (st['pendingBytes'] ?? 0) as num;
+    final backlog = shouldShowPendingBacklog(st);  // else the one or two on their way: the tile stays calm
     final running = st['running'] == true, uploading = st['uploading'] == true;
     final (String chip, Color chipColor, IconData chipIcon) = running
         ? (l.recordingUploading, Colors.red.shade600, Icons.fiber_manual_record_rounded)
@@ -99,10 +100,10 @@ class _UploadPageState extends State<UploadPage> {
           child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             statTile(context,
                 icon: Icons.inventory_2_rounded,
-                color: pending > 0 ? Colors.orange.shade700 : Colors.green.shade600,
+                color: backlog ? Colors.orange.shade700 : Colors.green.shade600,
                 label: l.toUpload,
                 value: pending == 0 ? '0' : l.pieces(pending),
-                sub: pending == 0 ? l.noBacklog : l.pendingSub(_size(bytes), _at(st['oldest']))),
+                sub: !backlog ? l.noBacklog : l.pendingSub(_size(bytes), _at(st['oldest']))),
             const SizedBox(width: 12),
             statTile(context,
                 icon: Icons.cloud_done_rounded, color: cs.primary, label: l.sentThisRun, value: l.pieces(st['sent'] ?? 0), sub: l.sinceStart),
