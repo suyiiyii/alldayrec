@@ -82,10 +82,12 @@ AllDayRec is an all-day recording and personal memory service that runs on your 
 
 ## Architecture & Evolution
 
-<a href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261229.png">
+<a href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261229c.png">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-dark-20261229.png">
-  <img alt="AllDayRec system architecture: open-source BLE recorders, phone apps, browser /record, and file import upload Opus chunks to the self-hosted server; the server handles per-conversation Opus sealing and retention, FireRed VAD, dual-layer ASR, ReDimNet2 voiceprints (optionally on a standalone --infer node), L1+S1+L2 Episode memory, Todo Gate, persona_v2, and FTS5 indexing; Web, App, remote MCP, and CLI read the same tenant store" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261229.png">
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-en-dark-20261229c.png">
+  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-en-light-20261229c.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-dark-20261229c.png">
+  <img alt="AllDayRec system architecture: open-source BLE recorders, Feishu bean, phone apps, browser /record, and file import upload Opus chunks to the self-hosted server; the server handles per-conversation Opus sealing and retention, FireRed VAD, dual-layer ASR, ReDimNet2 voiceprints (optionally on a standalone --infer node), L1+S1+L2 Episode memory, persona_v2, and FTS5 indexing; Web/App, full-text search, remote MCP, and CLI read the same tenant store" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261229c.png">
 </picture>
 </a>
 

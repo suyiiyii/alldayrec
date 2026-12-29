@@ -6,18 +6,20 @@ type: explanation
 
 AllDayRec is a Python server plus several clients. Audio comes in from an open-source recorder, a Feishu recorder bean, the phone apps, a browser, or imported files. The server runs speech detection, fixed gain calibration, and voiceprints locally, combines your chosen cloud or local ASR and LLM to produce layered L1+S1+L2 conversations, to-dos, `persona_v2` profiles, and daily recaps, stores everything in SQLite (with FTS5 bigram full-text search), and lets you keep, seal per conversation as Opus, or expire original audio under a 4-tier retention policy.
 
-<a class="only-light" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261229.png">
+<a class="only-light" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261229c.png">
 <picture>
-  <img alt="AllDayRec system architecture: open-source BLE recorders, phone apps, browser /record, and file import upload Opus chunks to the self-hosted server; the server handles per-conversation Opus sealing and retention, FireRed VAD, dual-layer ASR, ReDimNet2 voiceprints (optionally on a standalone --infer node), L1+S1+L2 Episode memory, Todo Gate, persona_v2, and FTS5 indexing; Web, App, remote MCP, and CLI read the same tenant store" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261229.png">
+  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-en-light-20261229c.png">
+  <img alt="AllDayRec system architecture: open-source BLE recorders, Feishu bean, phone apps, browser /record, and file import upload Opus chunks to the self-hosted server; the server handles per-conversation Opus sealing and retention, FireRed VAD, dual-layer ASR, ReDimNet2 voiceprints (optionally on a standalone --infer node), L1+S1+L2 Episode memory, persona_v2, and FTS5 indexing; Web/App, full-text search, remote MCP, and CLI read the same tenant store" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261229c.png">
 </picture>
 </a>
-<a class="only-dark" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-dark-20261229.png">
+<a class="only-dark" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-dark-20261229c.png">
 <picture>
-  <img alt="AllDayRec system architecture: open-source BLE recorders, phone apps, browser /record, and file import upload Opus chunks to the self-hosted server; the server handles per-conversation Opus sealing and retention, FireRed VAD, dual-layer ASR, ReDimNet2 voiceprints (optionally on a standalone --infer node), L1+S1+L2 Episode memory, Todo Gate, persona_v2, and FTS5 indexing; Web, App, remote MCP, and CLI read the same tenant store" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-dark-20261229.png">
+  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-en-dark-20261229c.png">
+  <img alt="AllDayRec system architecture: open-source BLE recorders, Feishu bean, phone apps, browser /record, and file import upload Opus chunks to the self-hosted server; the server handles per-conversation Opus sealing and retention, FireRed VAD, dual-layer ASR, ReDimNet2 voiceprints (optionally on a standalone --infer node), L1+S1+L2 Episode memory, persona_v2, and FTS5 indexing; Web/App, full-text search, remote MCP, and CLI read the same tenant store" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-dark-20261229c.png">
 </picture>
 </a>
 
-The vector sources for these diagrams live on the `assets` branch at `svg/architecture-wide-en-{light,dark}-20261229.svg` (an earlier draw.io diagram is in [`docs/diagrams/architecture.drawio`](https://github.com/suyiiyii/alldayrec/blob/main/docs/diagrams/architecture.drawio)).
+The editable source is [`docs/diagrams/architecture.drawio`](https://github.com/suyiiyii/alldayrec/blob/main/docs/diagrams/architecture.drawio) (open in draw.io); exported vector SVGs live on the `assets` branch at `svg/architecture-{wide,narrow}-en-{light,dark}-20261229c.svg`.
 
 ## The parts
 
