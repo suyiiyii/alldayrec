@@ -18,6 +18,14 @@ Tests and tooling in `server/`: `test_live.py`, `replay_case.py` (replay a case 
 
 ## Code boundaries and regression checks
 
+Read the [target architecture](docs/ARCHITECTURE.md) and [domain model](docs/DOMAIN.md)
+when changing ownership or lifecycle rules. The processing description above and the
+[runtime guide](docs/en/explanation/architecture.md) describe the shipped implementation.
+For each migration, name the observable behavior that changes, test the old data path,
+and document how to recover without losing audio or confirmed edits. Keep the same
+business rule behind HTTP, MCP and background jobs. Update both language editions
+of the user docs when a behavior ships.
+
 - `server/alldayrec/pipeline_state.py` owns each device's typed in-memory state. Finalization and the independent draft reader keep separate cursors; persisted rows and public API payloads remain dictionaries. `server/alldayrec/volc_asr.py` shares the WebSocket session/packet lifecycle while keeping full-result and streaming-result accumulation separate.
 - `server/alldayrec/db.py` applies search bounds, membership filters and result limits in SQLite (JSON1 required), with transcript fallback in the same query. Metadata matching retains Python's Unicode case handling; only returned results decode full summary bodies. Name counts read participants without loading summaries.
 - `app/lib/main.dart` contains startup and the application root; `home.dart` owns navigation and the recording lifecycle. `settings.dart`, `recorder.dart`, and `recorder_status.dart` separate configuration, native-channel calls and status presentation; individual pages import their actual dependencies.

@@ -107,7 +107,9 @@ export default withMermaid(defineConfig({
     "PRODUCT.md",
     "DESIGN.md",
     "SECURITY.md",
-  ], // parts/: pieces other pages include; public/: served as is; PRODUCT/DESIGN/SECURITY: repo principles for people and AI, not site pages
+    "ARCHITECTURE.md",
+    "DOMAIN.md",
+  ], // Exclude includes, static assets and repository-only engineering guides.
   sitemap: { hostname: host + base },
   head: [
     ["meta", { name: "keywords", content: KEYWORDS }],
@@ -137,7 +139,7 @@ export default withMermaid(defineConfig({
     plugins: [
       llmstxt({
         domain: host,
-        ignoreFiles: ["index.md", "en/index.md", "parts/**", "PRODUCT.md", "DESIGN.md", "SECURITY.md"],
+        ignoreFiles: ["index.md", "en/index.md", "parts/**", "PRODUCT.md", "DESIGN.md", "SECURITY.md", "ARCHITECTURE.md", "DOMAIN.md"],
         customTemplateVariables: {
           title: "AllDayRec docs / AllDayRec 文档",
           description:
