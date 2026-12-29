@@ -32,7 +32,8 @@ Almost every object carries a device (`device` or `source`) and a time range. Th
 
 | Object | What it is | Unique key | Stored in | Created by | Changed by | Lifecycle |
 |---|---|---|---|---|---|---|
-| Uploaded piece | The audio of one upload | `(device, start_ms)` | `pieces` table + `recordings/chunks/<device>/<date>/<HH>.<ext>` | `POST /api/chunks` (`audio.save`, `audio.save_file`) | A longer copy with the same device and start replaces the row; a copy as long or shorter does not | Server code never deletes it |
+| Uploaded piece | The audio of one upload | `(device, start_ms)` | `pieces` table + `recordings/chunks/<device>/<date>/<HH>.<ext>` | `POST /api/chunks` (`audio.save`, `audio.save_file`) | A longer copy with the same device and start replaces the row; a copy as long or shorter does not | Kept by default; exclusive pieces are reclaimed by per-conversation Opus sealing, hard delete, or audio retention |
+| Sealed conversation audio | Standalone Opus object(s) encoded for one closed conversation | `(conv_id, part)` | `conversation_audio` + `audio/conv/<conv_id>.opus` (sliced past `CONV_SLICE_S`) | `seal.seal_conversation` (`SEAL_MODE=conv`) | Replaced on force-reseal | O(1) deleted by `DELETE /api/conversation/{id}` or 4-tier retention |
 | Final piece | Audio the final layer sends to the engine at once | None | Memory | `final_piece` in `device_pipeline.py` | — | Dropped from memory after its commit |
 | Processed coverage | A time range a layer has processed, pauses included | `(device, start_ms, end_ms, layer)` | `processed_audio` | A final piece's commit (`final` or `standby`); a late span's commit (`late`, and `standby` for the parts another device in the same place has) | When a device stops standing by, its `standby` rows of the last 300 s are deleted and that audio goes to the late layer (`colocate.resume`) | Kept |
 | Late span | Audio that arrived after the final layer had read past its time | `id` | `late_spans` | An upload found late (`late_store.record`); a device that stops standing by (`colocate.resume`); a historical scan (`late_backfill.py`) | The late processor: splits it, sets its status, counts tries | `waiting` → `processing` → `done`, or `deferred`, `failed` (a retry, `late_store.requeue`: back to `waiting`) |
@@ -77,6 +78,9 @@ The `kv` keys for a device `<d>`:
 | Feedback | What the user says a summary got wrong | None | `feedback` | The web pages | — | Kept; read when summaries are written |
 | Name hints | What each label was called in a conversation; only for suggesting names | `conv` | `name_hints` | After a summary is done (`hints.py`) | Follows a rename | — |
 | Profile | A named person's profile, each line with its sources | `name` | `profiles` | The person page (`profiles.py`) | Updated after a summary of a conversation the person took part in | — |
+| Todo gate | L0 rule and 5-dim LLM admission verdicts for candidate to-dos | The todo's `id` | `todo_gate` | `todo_gate.py` (tenant `todo_gate` `shadow` / `on`) | User restore sets `restored_at`; already-gated IDs are not re-judged | Raw to-dos stay intact |
+| S1 curation trace | Audit trace of semantic sentinel & Curator Agent call extraction | Autoincrement `id` | `curations` | `curator.py` (tenant `curator` on) | Lossless undo sets `unsplit_at` | Kept |
+| L2 Episode | Logical session folding same-day interrupted/resumed L1 segments | `id` | `episodes`, `episode_members` | `episodes.py` (tenant `episodes` on; always ≥ 2 members) | Additional continuations merged or unified summary refreshed | Lossless `unmerge` marks `unmerged`, restores L1 cards, writes lock markers |
 | Daily recap | The recap of the day before | Date | `recap:<date>` in `kv` | `summaries.py` | Marked stale when late audio changes a conversation of that day | — |
 
 ### People
@@ -89,7 +93,9 @@ The `kv` keys for a device `<d>`:
 | Person | A named person's voiceprints: up to 5 samples, the nearest one names a cluster | `name` | `people` (the mean), `people_samples` | The first sentence learnt for the name | Remade from `enrolled` after each sentence learnt or taken back: one sample per conversation, the most alike merged down to 5 (`bank.py`) | — |
 | Enrolled sentence | Which sentence taught a person's voiceprint, one row each | None; `row` is the sentence's `rowid` | `enrolled` | Learning after a rename (`enroll`) | Rows are deleted when a rename moves the sentences away or is undone | — |
 | Alias | Another name for a person | `alias` | `aliases` | The web pages | — | — |
-| My voiceprint | The person who records | — | `owner-redimnet2.npz` in the data directory | The 哪个是你 (which one is you) card, a yes on the 这是你吗 (is this you) card, or renaming a label to 我 | Same | — |
+| Contact | Pure-text contact metadata (zero biometrics) | `name` | `contacts` | Naming / contact directory (`voiceprints.py`) | Renames and alias updates | Survives one-click voiceprint wipe |
+| Voiceprint vault | Physically isolated biometric vectors (ReDimNet2 B6, 1 vote per conversation) | `(name, role, model_version, source_conv_id)` | `voiceprint_vault` | Voiceprint confirmation or rename learning (`voiceprints.py`) | Conversation hard delete triggers `retract_conversation` | Atomically purged by `DELETE /api/voiceprints` |
+| My voiceprint | The person who records | — | `owner-redimnet2.npz` in the data directory | The 哪个是你 (which one is you) card, a yes on the 这是你吗 (is this you) card, or renaming a label to 我 | Same | Purged with `DELETE /api/voiceprints` |
 
 ## Relationships
 
@@ -296,6 +302,13 @@ The server runs three transcription layers over one audio stream and two AI laye
 | Summary | Queued when a conversation closes; 4 workers (`SUMMARY_WORKERS`) | `conversation_rows`; when a live analysis exists, its agent writes the final summary | `summaries`; then `name_hints`, and `profiles` that already exist |
 
 Before a conversation of at least 10 minutes (`SPLIT_MIN_S`) is summarized, `split.py` checks whether to split it. On a split, the first part keeps the `id`; each later part becomes a new conversation with a row in `walls`, and each part is queued for its own summary. A conversation with less than 60 s of speech gets no LLM call; its title is its first sentence (`summary.py`).
+
+After an L1 summary completes, two opt-in higher layers run strictly in series:
+
+- **S1 Curator (`curator.py`)**: when the summary sentinel flags embedded calls (`detached_spans`) and `curated_depth == 0`, the Curator Agent verifies them with 4 local read-only DB tools, applies atomic wall splits (`split.apply(..., force=True)`) with `curated_depth = 1` anti-recursion and an audit row in `curations`, and supports lossless rollback via `split.unsplit()`.
+- **L2 `Episode` (`episodes.py`)**: runs only once the target L1, any S1 sibling parts, and recent same-day lookback candidates (within 60 min) have left `pending` / `curator.due`; lazily folds ≥ 2 same-session L1 segments into a unified summary with deduplicated to-dos/decisions while keeping all original L1 summaries and user marks intact, with idempotent 100% lossless rollback via `unmerge_episode`.
+
+Single-conversation hard delete (`DELETE /api/conversation/{id}`) cascades across live tables (sentences, summaries, timelines, to-do marks and gate rows, stars, feedback), FTS5 search indexes, L2 `Episode` links, that conversation's votes in `voiceprint_vault`, and exclusive backing audio (`conversation_audio` and exclusive `pieces`).
 
 ## The processing loop
 

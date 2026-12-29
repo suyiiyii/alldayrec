@@ -27,6 +27,23 @@ When a key is missing, the server doesn't start, and the log says `not set: <mis
 
 Whichever engine you use, you need the three LLM settings (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`).
 
+## Using AssemblyAI Universal-2: `ENGINE=assemblyai`
+
+For English or multilingual batch transcription with engine-side speaker diarization, set `ENGINE=assemblyai` and configure `ASSEMBLYAI_API_KEY` in `.env`:
+
+```ini
+ENGINE=assemblyai
+ASSEMBLYAI_API_KEY=<your AssemblyAI key>
+# Use https://api.eu.assemblyai.com for EU data residency
+ASSEMBLYAI_BASE_URL=https://api.assemblyai.com
+ASSEMBLYAI_SPEECH_MODEL=universal-2
+# Leave empty for automatic language detection, or set e.g. en / zh
+ASSEMBLYAI_LANGUAGE=
+ASSEMBLYAI_SPEAKER_LABELS=1
+```
+
+By default it uses `universal-2` with single-session speaker labels, refined by local voiceprints for cross-conversation speaker identity; hotwords are passed through automatically unless `HOTWORDS=0`.
+
 ## No ASR key at all: `ENGINE=local`
 
 `local` runs the X-ASR zh-en model with sherpa-onnx in the server process. It outputs text only, and speakers come from the server's own voiceprints. On far-field audio, it does worse than `qwen`.

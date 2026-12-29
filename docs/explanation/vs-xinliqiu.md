@@ -47,7 +47,7 @@ description: "开源的全天录音 AllDayRec（全天录）和 OPPO AI 心力�
 
 - <a href="../demo/" target="_self">在线体验</a>：示例数据，打开就能看时间线、对话和实时页。
 - [第一次跑起来](../tutorial/first-run.md)：用 Docker 跑起服务器，在网页上看到第一句转写。
-- [如何安装并连接手机 App](../how-to/install-app.md)：安卓 APK，或从 App Store 安装 iOS 版。
+- [如何安装并连接手机 App](../how-to/install-app.md)：从 App Store、Google Play 或 GitHub Releases APK 安装客户端。
 - 和钉钉 A1、Plaud、Bee、Omi 的对比见[简介与定位](./intro.md#和市面产品比)。
 
 [^xlq]: [极客公园，OPPO AI 心力球体验（2026-10-16；重量、续航、收音、声纹、今日 / 项目 / 觉察、只留文字、PCC 私密云、微信飞书问答、MCP、适配机型）](https://www.geekpark.net/news/372428)

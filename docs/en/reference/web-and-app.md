@@ -12,10 +12,11 @@ The server serves the web pages (`web/` builds into `server/alldayrec/static/dis
 
 | Address | Page | Content |
 |---|---|---|
-| `/` (also `/conversations`) | 时间线 (Timeline) | Every conversation by day, newest first. On today with no filter, the conversation going on (tap **全屏** (Full screen) to go to `/live`) and the due to-dos sit at the top; each past day opens with its recap, and short conversations without a summary fold into one line. At the top: a day picker, **日历** (Calendar), the search box, **问 AI** (Ask AI; a round button at the bottom right on a phone) and tags |
+| `/` (also `/conversations`) | 时间线 (Timeline) | Every conversation by day, newest first; with L2 `Episode` enabled, interrupted/resumed same-session segments fold into a single card. On today with no filter, the conversation going on (tap **全屏** (Full screen) to go to `/live`) and the due to-dos sit at the top; each past day opens with its recap and lightweight index, and short conversations without a summary fold into one line. At the top: a day picker, **日历** (Calendar), FTS5 full-text search box, **问 AI** (Ask AI; a round button at the bottom right on a phone) and tags |
 | `/live` | 实时 (Live) | The live captions and analysis of the conversation going on; you can also pick a day to read its transcript |
 | `/todos` | 待办 (To-dos) | To-dos due today or earlier that aren't marked yet, in three groups: 「今天」 (Today), 「本周」 (This week), 「更早」 (Earlier). Tap the round check to mark one done (or swipe left on a phone); the **⋯** menu can mark it **不对，不是待办** (Wrong: not a to-do); tap the text to open the original quote. The 「更早」 group has **全部标为已处理** (Mark all as handled); if you marked one by mistake, tap **撤销** (Undo) in the notice |
-| `/c/<id>` | 对话 (Conversation) | One conversation's summary and transcript; tap a line to play from there |
+| `/c/<id>` | 对话 (Conversation) | One conversation's summary, to-dos (with expandable folded section and one-tap restore when Todo Gate is on), and transcript; tap a line to play from there, copy or export TXT / SRT, or export m4a / WAV audio (single-conversation cascading hard delete is available via `DELETE /api/conversation/{id}`; there is no web button yet) |
+| `/episode/<id>` | Episode (L2) | Unified detail view for interrupted/resumed same-session L1 segments: unified summary, continuation flow with clickable interruption dividers, deduplicated to-dos and decisions, stitched playback, and one-tap lossless unmerge |
 | `/calendar` | 日历 (Calendar) | How many conversations each day has |
 | `/speakers` | 人物 (People) | Find people by name, review conversations and to-dos, or organize voices |
 | `/me` | 我的 (Me) | Every device that has recorded, with its battery (a Feishu recorder bean also shows its charging case's), free card space and lag (those whose last recording is over 7 days old fold under 「更早的设备」 (Earlier devices)), the sentences under 「收藏」 (Starred) and 「我上报的问题」 (Reported problems) (each opens its conversation's transcript, or the live page at its time while the conversation goes on), links to the to-dos and the pages below, and the page language |
@@ -57,7 +58,7 @@ Of the app's four bottom tabs, **时间线** (Timeline), **实时** (Live) and *
 
 | Entry | Content |
 |---|---|
-| 录音设备 (Recorder) | The bound Bluetooth recorder: battery (a Feishu recorder bean also shows its charging case's), card, pause, live listening, offline recording sync, firmware update, unbind (a Feishu recorder bean has no pause, live listening or firmware update; on the phone (iPhone and Android alike) it has Wi‑Fi fast transfer instead: while it does not record, its hotspot fetches the audio not sent yet, fast) |
+| 录音设备 (Recorder) | The bound Bluetooth recorder: battery (a Feishu recorder bean also shows its charging case's), card, custom alias, Find Nearby Recorders (LED flash / buzzer ring), pause, live listening, offline recording sync, firmware update (with 20% low-battery guard and live progress in iOS Live Activity / Dynamic Island), unbind (a Feishu recorder bean has no pause, live listening or firmware update; on the phone (iPhone and Android alike) it has Wi‑Fi fast transfer instead: while it does not record, its hotspot fetches the audio not sent yet, fast) |
 | 设备状态与更多 (Device status and more) | The web page `/me`: battery, card, progress, connecting AI |
 | 上传 (Upload) | The phone's upload queue, and how far the server has processed this device's audio |
 | 设置 (Settings) | See below |

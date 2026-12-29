@@ -15,15 +15,17 @@ iPhone App 和安卓 App（1.5.5 起）也能直接连接飞书录音豆，见[�
 | 型号 | 板子 | 固件变体（`lr.sh`） |
 |---|---|---|
 | `LR-X1` | Seeed XIAO nRF52840 Sense（板载麦克风）+ SD 模块 + 电池 | `sdmod` |
-| `LR-P3` | ProMicro nRF52840（兼容 nice!nano）+ SD 模块 + PDM 麦克风（SEL 接 3V）+ 拨动开关 + 电池，飞线焊好装进 3D 打印外壳 | `promicro-p3` |
+| `LR-P3` | Pro Micro nRF52840（nice!nano V2 兼容版）+ SD 模块 + PDM 麦克风（SEL 接 3V）+ 拨动开关 + 电池，飞线焊好装进 3D 打印外壳 | `promicro-p3` |
 
-每台设备的蓝牙名是型号加身份地址的末两个字节，形如 `LR-P3-XXXX`；地址跟着芯片走，刷固件不会变。
+- **更小的卡片式录音设备（开发中）**：自研板卡，板载存储、蜂鸣器和按键；固件已支持同系列自研录音板卡。完成首板实测后会在 Releases 和文档里公布型号、零件与复刻说明。
+
+每台设备的蓝牙名是型号加身份地址的末两个字节，形如 `LR-P3-XXXX`；地址跟着芯片走，刷固件不会变。在 App 里可以查找附近设备、让它闪灯或响铃（带蜂鸣器的机型）并设置自定义别名。
 
 ## LR-P3 零件
 
 | 零件 | 型号 / 规格 |
 |---|---|
-| 主板 | ProMicro nRF52840（nice!nano v2 克隆） |
+| 主板 | Pro Micro nRF52840（nice!nano V2 兼容版） |
 | SD 模块 | 3.3 V 迷你 TF 卡模块；卡用 2 GB SDSC 就够，固件只认 FAT32 或 exFAT |
 | 麦克风 | PDM 麦克风小板 WMM7040DTHN0（SEL 接 3V） |
 | 电池 | 602030 300 mAh 锂电池（自带保护板） |
@@ -41,4 +43,4 @@ iPhone App 和安卓 App（1.5.5 起）也能直接连接飞书录音豆，见[�
 
 用 nRF Connect SDK v2.7.0 构建，比如 `./lr.sh build promicro-p3`、`./lr.sh flash promicro-p3`。新焊好的板子先刷 [`firmware/selftest`](https://github.com/suyiiyii/alldayrec/tree/main/firmware/selftest) 跑整机自检。固件最初基于 [Omi](https://github.com/BasedHardware/omi) devkit。
 
-App 的 **录音设备 › 固件更新** 列出这个型号在服务器上发布过的固件，点了才升级。
+App 的 **录音设备 › 固件更新** 列出这个型号在服务器上发布过的固件，点了才经蓝牙 OTA 升级（电量低于 20% 默认阻止以防中途断电，可在确认后手动放行；iPhone 锁屏与灵动岛实时展示进度）。USB 口用于充电与 CDC 串口日志输出。

@@ -5,7 +5,13 @@ description: "安装 AllDayRec 手机 App（安卓从 Google Play 或 APK，iOS 
 
 # 如何安装并连接手机 App
 
-App 录手机麦克风或蓝牙录音设备，把音频上传到你的服务器，并显示服务器的网页。界面跟随手机的系统语言：中文或英文（1.5.1 起）。
+App 录手机麦克风或蓝牙录音设备，把音频上传到你的服务器，并显示服务器的网页。界面跟随手机的系统语言：中文或英文（1.5.1 起）。支持 iOS 锁屏实时活动与灵动岛（含蓝牙固件 OTA 进度）、查找附近录音设备（闪灯 / 蜂鸣器响铃 / 自定义别名）、20% 低电量 OTA 保护与本机 USB 调试接口；商店版与自编译版的数据边界见 [App 隐私政策](../reference/app-privacy.md)。
+
+<div class="home-badges">
+  <a href="https://apps.apple.com/app/id6838781769"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-app-store-zh-20261229.svg" alt="下载 App，请前往 App Store"></a>
+  <a href="https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-google-play-zh-20261229.svg" alt="下载应用，请到 Google Play"></a>
+  <a href="https://github.com/suyiiyii/alldayrec/releases"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-android-apk-zh-20261229.svg" alt="从 GitHub Releases 下载 Android APK"></a>
+</div>
 
 ::: info 适用版本
 安卓可以从 [Google Play](https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec) 安装，也可以安装 [Releases](https://github.com/suyiiyii/alldayrec/releases) 里最新的 `apk-v*` 版本。1.5.1 起的安卓 App 能连 `https://` 和 `http://`（Tailscale、局域网）服务器，见[如何让手机连上服务器](./remote-access.md)。

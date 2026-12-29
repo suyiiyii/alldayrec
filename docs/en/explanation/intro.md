@@ -9,13 +9,15 @@ AllDayRec is an all-day recording and memory service that runs on your own serve
 
 ## What it looks like
 
-![Live captions and the live summary](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/live-captions-en-summary-20261026.gif)
+| ![Live captions and AI topic summary](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/live-en-20261229.png) | ![Timeline with L2 Episode and Daily Recap](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/timeline-feed-en-20261229.png) | ![L2 Episode detail](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/episode-en-20261229.png) |
+|:--:|:--:|:--:|
+| Live captions &amp; AI topic summary | Timeline: L2 Episode folded card &amp; Daily Recap | L2 Episode: unified summary, interruption divider &amp; deduplicated to-dos |
 
-The Live page: captions come up as people speak, and the AI live summary keeps up. Below, the web UI on a phone, filled with made-up data.
+| ![persona_v2 person profile](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/person-en-20261229.png) | ![FTS5 full-text search](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/search-en-20261229.png) | ![Native iPhone app](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/ios-timeline-en-20261229.png) |
+|:--:|:--:|:--:|
+| `persona_v2` sentence-grounded profile | FTS5 bigram search &amp; highlighted hits | Native iOS app |
 
-| ![Timeline](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/timeline-en-named-20261026c.png) | ![One conversation](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/conversation-en-summary-20261026.png) |
-|:--:|:--:|
-| Timeline: the conversation going on, due to-dos, each day's conversations | One conversation: the summary, to-dos and decisions, each with its audio one tap away |
+All screenshots are captured from the real server, web UI, and iOS simulator using isolated fictional sample data.
 
 ## Why
 
@@ -27,12 +29,12 @@ The Live page: captions come up as people speak, and the AI live summary keeps u
 
 ## What it does
 
-- **Use the devices you already have.** The [Feishu recorder bean](../how-to/bind-recorder.md#feishu-recorder-bean) and the [open-source recorder](../reference/hardware.md) connect to the app and sync live; recordings from other devices can be [imported](../how-to/import-recordings.md); with no device at all, the Android app, the iPhone app and a browser record directly.
-- **Transcribes in two layers.** The final transcript comes from a cloud ASR engine (default: Alibaba Cloud Bailian Qwen, about ¥0.05 per hour of audio), and drafts show within seconds while a page is open; `ENGINE=local` transcribes on your machine instead.
-- **Knows who spoke.** It learns your own voice and remembers the names you give others.
-- **Remembers.** Conversation summaries, to-dos with due dates, a daily recap, and full-text search.
-- **Opens up.** A web UI, a remote MCP endpoint (Claude Code, Codex, Cursor), a CLI.
-- **Imports recordings.** Audio files you already have can be [imported](../how-to/import-recordings.md) from the Me page.
+- **Multi-source capture & open hardware.** Record with iPhone ([App Store](https://apps.apple.com/app/id6838781769)), Android ([Google Play](https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec) / [APK](https://github.com/suyiiyii/alldayrec/releases)), or browser `/record`; live-sync a [Feishu recorder bean](../how-to/bind-recorder.md#feishu-recorder-bean) or [open-source BLE recorder](../reference/hardware.md); or [import existing audio files](../how-to/import-recordings.md).
+- **Dual-layer ASR & local voiceprints.** Cloud finalization supports Alibaba Cloud Bailian Qwen, Volcengine Doubao Seed-ASR 2.0, StepFun, and AssemblyAI Universal-2, or local `ENGINE=local`; streaming drafts appear within seconds while a page is open. Local pure-NumPy voiceprint clustering (optionally offloaded to `alldayrec --infer`).
+- **L1 + S1 + L2 layered memory.** Strictly linear L1 segments underneath; opt-in S1 Curator extracts embedded phone calls and L2 `Episode` folds interrupted same-session segments into one unified card with deduplicated to-dos and lossless unmerge.
+- **Speaker recognition & `persona_v2`.** Recognizes your voice and named people with audio clip confirmation and one-click voiceprint wipe via `DELETE /api/voiceprints`; opt-in `persona_v2` builds sentence-grounded profiles with clickable timestamps.
+- **Todo Gate, FTS5 & remote MCP.** Opt-in 5-dimension Todo Gate filters casual remarks (with one-tap restore), and `todo_auto` auto-closes items when later speech confirms completion or cancellation; daily recaps; SQLite FTS5 bigram search; remote MCP separated into web/cloud AI (revocable read-only links) and local agents.
+- **Audio ownership & isolated multi-tenancy.** Keeps original audio by default with per-conversation Opus sealing, cascading hard delete, and 4-tier retention (forever / 90 / 30 / 0 days), plus runtime dynamic tenants and pluggable `AuthProvider` hooks.
 
 ## How it compares
 

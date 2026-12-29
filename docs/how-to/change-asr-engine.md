@@ -27,6 +27,23 @@ description: "用 .env 里的 ENGINE 更换定稿用的语音识别引擎（默�
 
 大模型的三项（`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`）不管用哪个引擎都要填。
 
+## 使用 AssemblyAI Universal-2：`ENGINE=assemblyai`
+
+需要英文或多语种批量转写（含引擎说话人分离）时，可将 `ENGINE` 设为 `assemblyai`，并在 `.env` 中填入 `ASSEMBLYAI_API_KEY`：
+
+```ini
+ENGINE=assemblyai
+ASSEMBLYAI_API_KEY=<你的 AssemblyAI key>
+# 欧盟数据驻留可改为 https://api.eu.assemblyai.com
+ASSEMBLYAI_BASE_URL=https://api.assemblyai.com
+ASSEMBLYAI_SPEECH_MODEL=universal-2
+# 留空启用自动语种检测；固定语种可填 en、zh 等
+ASSEMBLYAI_LANGUAGE=
+ASSEMBLYAI_SPEAKER_LABELS=1
+```
+
+默认启用 `universal-2` 模型与单场说话人分离，再由服务端本地声纹完成跨对话认人与校准；热词会随请求透传（`HOTWORDS=0` 可关闭）。
+
 ## 不用任何语音识别 key：`ENGINE=local`
 
 `local` 在服务器进程里用 sherpa-onnx 跑 X-ASR 中英模型，只出文字，说话人靠服务器自己的声纹区分；远场录音的效果比 `qwen` 差。

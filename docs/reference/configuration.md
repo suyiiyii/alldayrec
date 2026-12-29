@@ -27,7 +27,10 @@ type: reference
 | `voice_tools` | 可选，默认 `false`。`true`：接入的 AI 助手（MCP 的 `voiceprint`、`voice_compare`、`voice_nearest`，HTTP 的 `GET /api/voiceprint*`）可以读任意一句（或句里一段）的声纹，和别的句子、认出名字的人、「我」、对话里的标签比相似度，用来自己核对是谁说的。只读：`seg_emb` 存过的直接用，没存的从录音现算、算完不存，所以不开 `seg_emb` 也能用。现算一次最多 15 秒录音，整个进程同时只算一个，多的立刻返回「正在算别的声纹」；用推理服务（`INFER_URL`）时只试一次、最多 10 秒，失败后 30 秒内直接报错；推理服务被标成故障时也直接报错，等定稿的调用把它恢复。都不影响定稿。`false` 时这些工具和接口都不存在。和 `seg_emb` 是两个独立的决定：`seg_emb` 管「把所有人的声纹存进库」，`voice_tools` 管「允许 AI 助手读声纹」。见[隐私](../explanation/privacy.md) |
 | `place` | 可选，默认 `false`。`true`：每段对话写完摘要后，再单独调用一次大模型（`calls` 里记作 `place`），根据转写、这段的环境声音和时间推断「可能在哪里」，附上依据（哪句话、哪类声音），存进摘要的 `place` 字段，显示在对话页摘要顶部；没把握时不显示，医院、宗教场所、警局法院这类敏感场所默认不推断（见下面的 `place_sensitive`）。摘要的其他字段一个不改，人物档案不受影响。见[隐私](../explanation/privacy.md#可能在哪里)。`false` 时和以前完全一样。每段约 6 千个输入 token（主要是转写） |
 | `place_sensitive` | 可选，默认 `false`。开了 `place` 时才有用。`true`：看病的地方、宗教场所、政治集会、警局法院、戒断机构、性少数相关场所也照常推断和显示，提示词去掉这类禁令（`prompt_version` 3），代码也不再按敏感词过滤；要有原句依据等其他规则不变。见[隐私](../explanation/privacy.md#可能在哪里)。`false` 时和没有这个开关完全一样 |
-| `media_view` | 可选，默认 `false`。`true`：摘要按三类分开录音里的声音（`prompt_version` 21）：外放媒体（视频、电视、播客等，`media_spans`），广播、提示音和音乐（地铁报站、导航、纯音乐，`broadcast_spans`），其余是现场说话；免提打电话、线上会议算现场，对方是参与者。两类都不进摘要正文、人物、待办和决定。对话页原文里每段外放标「外放」、广播标「广播/提示音」，灰显并默认折叠，旁边的「改回现场」把这一段改成现场说话，之后重新生成摘要也保留；改错了在同一位置点「恢复为外放」（或「恢复为广播/提示音」）撤销。把标签改名成别人、声纹确认答「是」教别人的声纹时，这两类里的句子不学；改名成「我」用的是这个标签整体的声纹，不逐句跳过，只有大半落在这两类里的标签不当候选；AI 助手读到的原文（MCP 的 `transcript`、「问 AI」）在这些行上标（外放）、（广播）。见[隐私](../explanation/privacy.md#外放和广播)。已有摘要不重写，要重做用 `resummarize --version 21`（见[数据目录](./data.md)）。`false` 时和以前完全一样 |
+| `media_view` | 可选，默认 `false`。`true`：摘要按三类分开录音里的声音（`prompt_version` 23）：外放媒体（视频、电视、播客等，`media_spans`），广播、提示音和音乐（地铁报站、导航、纯音乐，`broadcast_spans`），其余是现场说话；免提打电话、线上会议算现场，对方是参与者。两类都不进摘要正文、人物、待办和决定。对话页原文里每段外放标「外放」、广播标「广播/提示音」，灰显并默认折叠，旁边的「改回现场」把这一段改成现场说话，之后重新生成摘要也保留；改错了在同一位置点「恢复为外放」（或「恢复为广播/提示音」）撤销。把标签改名成别人、声纹确认答「是」教别人的声纹时，这两类里的句子不学；改名成「我」用的是这个标签整体的声纹，不逐句跳过，只有大半落在这两类里的标签不当候选；AI 助手读到的原文（MCP 的 `transcript`、「问 AI」）在这些行上标（外放）、（广播）。见[隐私](../explanation/privacy.md#外放和广播)。已有摘要不重写，要重做用 `resummarize --version 23`（见[数据目录](./data.md)）。`false` 时和以前完全一样 |
+| `client_perf` | 可选，默认 `false`。`true`：接受网页与 App WebView 上报的脱敏性能事件（`POST /api/perf/client`），存入该租户的 `perf_client` 表并聚合输出 `lr_client_*` Prometheus 指标，不含任何转写正文或音频。`false` 时拒收（403）且零采集 |
+| `curator` | 可选，默认 `false`。`true`：启用 S1 摘要期语义策展 Agent（`curator.py`），在摘要语义哨兵标出疑似 `detached_spans` 且 `curated_depth=0` 时，仅调用 4 个库内只读工具核实并原子拆出独立插播通话（支持无损拆回）。多租户下默认按租户显式开启；单租户也可在 `.env` 设 `CURATOR_ENABLED=1` |
+| `episodes` | 可选，默认 `false`。`true`：启用 L2 `Episode` 同场聚合（`episodes.py`），在 L1 摘要与 S1 Curator 落定后，惰性聚合同一天、近 60 分钟内被打断或短暂离席后续接的多段 L1 对话（成员 ≥ 2），生成统一摘要与去重待办/决定，时间线折叠为单张逻辑卡片，支持一键无损拆回（`POST /api/episode/{id}/unmerge`）。多租户下默认按租户显式开启；单租户也可在 `.env` 设 `EPISODES_ENABLED=1` |
 | `todo_gate` | 可选，默认 `"off"`，取 `"off"` / `"shadow"` / `"on"`。`"shadow"`：每次对话摘要生成或重算完成（`status=done`）且含**尚未判过的候选待办 id** 时，另起独立后台任务，仅对未判过的待办 id 跑 L0 规则（R1 纯即时词、R2 同对话冗余、R3 7 天内跨对话重复长原句；显式提醒「提醒我 / 帮我记 / 记一下 / 别忘了 / 加到提醒事项」跳过 R1、R3 与 5 维门控一律保留，仅同对话同一 `(at, owner)` 抽出重复条目时 R2 照常折叠多余副本）和 5 维大模型门控（`calls` 里记作 `todo_gate`，复用 `LLM_*` 配置；出错或超时一律 fail-open 保留），已判过的待办（含用户手动恢复的 `restored_at`）不重判、不覆盖，不阻塞摘要 worker（每租户后台门控并发受 `TODO_GATE_CONCURRENCY` 限制，默认 `2`），把判定写进 `todo_gate` 表，不删不改原始待办，界面和自动整理（`todo_auto`）完全照旧。`"on"`：对话页把被折叠的待办收进「已折叠 N 条」，可展开查看原因并一键「恢复」（持久化，支持撤销）；`/todos`、人物页、每日回顾、`todo_auto`（自动整理列表、计数与跟踪池）与 AI 助手查询（含对话详情）只看保留或已恢复的待办。服务启动时不会自动回填未触发重算的历史旧对话。`"off"` 时完全不运行门控 |
 
 - 位置：`DATA_DIR/tenants.json`（见下面的 `DATA_DIR`）。Docker 镜像里 `DATA_DIR` 是 `/data`，也就是宿主机的 `data/tenants.json`。
@@ -86,6 +89,8 @@ type: reference
 | `UI_LANG` | `zh` | `zh` | 大模型写的内容（摘要、待办、实时分析、每日回顾、「问 AI」回答等）用的语言：`zh` 或 `en`。`tenants.json` 里的 `lang` 优先。没选过语言的浏览器打开网页时也用它；App 的界面不受影响 |
 | `RECAP_AT` | `10:00` | `10:00` | 每天这个时刻写昨天的回顾；设为空就不写 |
 | `SPLIT_MIN_S` | `600` | `600` | 一段对话从开始到结束至少这么多秒时，写摘要前多做一次大模型调用，看其中是否从某处起已是另一段互不相干的对话（只按 5 分钟静默切分，商场、路上的人声会把几段连成一段），是就从那里切开，各段分别写摘要；`0` 表示不切。迟到音频不会把切开的两段重新合并。这次调用带 `reasoning_effort`，需要接受它的接口（推理模型）；用的模型不支持时设为 `0`。已有的对话用 `python -m alldayrec.split --since YYYY-MM-DD` 回填（见该文件开头的说明） |
+| `CURATOR_ENABLED` | 空 | 空（按租户配置） | S1 摘要期 Curator Agent 全局控制：`0` 全局禁用；多租户下请在 `tenants.json` 按租户设 `"curator": true`；`1` 仅在单租户下全局开启 |
+| `EPISODES_ENABLED` | 空 | 空（按租户配置） | L2 `Episode` 同场聚合全局控制：`0` 全局禁用；多租户下请在 `tenants.json` 按租户设 `"episodes": true`；`1` 仅在单租户下全局开启 |
 | `LATE_SETTLE_S` | `180` | `180` | 迟到音频停止增长后等待的秒数；设备结束、释放补传等待，或录音豆的状态报告说手机既不缺豆子上的录音、也没有待传的块时，立即处理。正在进行的对话结束后再补转写 |
 | `LATE_PROCESS_TIMEOUT_S` | `1800` | `1800` | 单段补转写的最长处理秒数；每份最多 30 分钟音频，因此处理须快于实时（含说话人识别，RTF < 1）；超时退避重试，最多三次后保留失败原因 |
 | `TZ` | `Asia/Shanghai` | 系统的时区 | 对话日期和 `RECAP_AT` 用的时区。Docker 容器的系统时区是 UTC；`TZ=` 设为空也是 UTC |
@@ -112,6 +117,9 @@ type: reference
 | `MERGE_IDLE_S` | `90` | `90` | 一个已封存的小时这么多秒没有再来迟到的块，就把暂存的块合并进对象 |
 | `MERGE_MAX_BYTES` | `33554432` | 32 MiB | 暂存的块加起来到这么多字节就马上合并 |
 | `MERGE_MAX_S` | `1800` | `1800` | 最早暂存的一块等了这么多秒就马上合并 |
+| `SEAL_MODE` | `hour` | `hour` | 封存粒度：`hour`（默认，按小时文件封存）或 `conv`（按单段已结束对话封存为独立 Opus 对象 `audio/conv/<conv_id>.opus`，写入 `conversation_audio` 表后清理独享原始块，配合 `DELETE /api/conversation/{id}` 与 `/api/audio-retention` 实现 O(1) 回收） |
+| `CONV_SLICE_S` | `600` | `600` | `SEAL_MODE=conv` 时超长对话的单分片时长（秒，默认 10 分钟） |
+| `CONV_OPUS_BITRATE` | `24k` | `24k` | `SEAL_MODE=conv` 时单对话封存 Opus 编码码率 |
 
 - 一个对象最大 5 GB：这是一次 PUT 的上限，服务器不做分片上传（`STORE_IMPL=opendal` 对大于 5 MiB 的文件流式写入时会走 S3 Multipart Upload，仍保持 5 GB 上限以兼容回滚；需对象存储支持在 `CompleteMultipartUpload` 上执行条件头，且建议给桶配置生命周期规则清理异常中断留下的未完成分片）。超过 5 GB 的文件（只可能是很大的导入文件）留在本地磁盘，日志里报错，照常能读。
 - 对象存储连不上时，上传照常写进本地；封存和合并按 30 秒、60 秒……最长 10 分钟的间隔重试，本地文件会变多。已封存的录音这时读不到：播放返回 503，转写停在那一块，等恢复后继续。
@@ -226,7 +234,9 @@ uv run python -m alldayrec.sounds backfill --db <副本>/live.db --recordings <�
 | `INFER_GRAPH_OPT` | `all` | onnxruntime 图优化级别：`all` 或 `extended`（不用 NCHWc 卷积布局；部分 Intel CPU 上快数倍，AMD 上慢约 10 %） | `infer.py` |
 | `INFER_URL` | 空 | 独立推理服务（`alldayrec --infer` 启动）的地址，例如 `https://infer.example.com`。设了以后声纹、音乐检测和 pyannote 只在那里算，服务器不下载、也不加载这三个模型；服务失败时调用等它恢复，按 2 秒起、翻倍到 60 秒的间隔一直重试。空：在服务器进程里算 | `compute.py` |
 | `INFER_TOKEN` | 空 | 推理服务的令牌。设了 `INFER_URL` 时必填，服务器和 `alldayrec --infer` 两边设成同一个值 | `compute.py`、`infer_server.py` |
-| `INFER_TIMEOUT` | `30` | 每次尝试等推理服务回答的秒数（连接：2 秒） | `compute.py` |
+| `INFER_TIMEOUT` | `30`（开启 `INFER_CIRCUIT_BREAKER` 且未显式设置时为 `15`） | 每次尝试等推理服务回答的秒数（连接：2 秒）；开启 `INFER_CIRCUIT_BREAKER` 且未显式设置时默认 `15` 秒，否则 `30` 秒 | `compute.py` |
+| `INFER_CIRCUIT_BREAKER` | `0` | 设成 `1` / `true` 时启用远端推理非阻塞熔断：除 `400` / `413` / `422` 坏样本外，任何失败或超时后立刻打开熔断器并抛出 `InferDegraded`，冷却期内快速跳过远程声纹，不阻塞 ASR 与摘要链路 | `compute.py` |
+| `INFER_CIRCUIT_OPEN_S` | `60` | `INFER_CIRCUIT_BREAKER` 熔断器打开后的冷却秒数，到期后放行单次探针恢复 | `compute.py` |
 | `INFER_HOST`、`INFER_PORT` | `127.0.0.1`、`8771` | `alldayrec --infer` 监听的地址和端口（`--port` 也只改它的端口；它自己的变量，共用 `.env` 时不会拿到服务器的 `HOST`、`PORT`） | `infer_server.py` |
 | `MUSIC_DETECT` | `1` | 定稿时听出是音乐（外放的歌、伴奏和人声差不多一样响）的句子不取声纹，说话人记为 `S?`，不会进人物页；仍然转写，转写行上有音符图标。把这句的说话人纠正成某个人，它就算人声：音符去掉，照常学声纹。0 关闭 | `music.py` |
 | `BG_GATE`、`BG_MUSIC_MIN` | `0`、`0.23` | 句下背景音乐把关：设成 1 时，人声下面压着音乐的句子（和这句重叠的 `mn10_as` 10 秒帧里，Music 分数最高的达到 `BG_MUSIC_MIN`）不拿来学声纹：不进人物的声纹登记，不算进对话的声纹（把标签改成「我」也就学不到它；开关打开前、或者分数到之前就建好的对话声纹，每次「我」要从它学、或者补录的音频要和它比对时，都按当时已有的分数重新检查一遍，用到的句子里有压着音乐的就去掉这些句子重新算；开关打开前建的不知道用了哪些句子，一律重新算），不当「哪个是你」「这是你吗」「这是 P 吗」卡片的试听片段；已经命名的人在「这是 P 吗」卡片上的句子全被挡时，回答「是」返回 `learned: 0` 和 `reason: background_music`。这句照常转写，说话人照常标，也不加音符（和 `MUSIC_DETECT` 不同）。生效的前提是租户开了环境声音（`"sound": true`），并且 `SOUND_MODEL` 里有 `mn10_as`；没有录音设备（没有 `source`）的句子，会查同一租户下所有设备的分数；不满足，或者这段还没算出分数时，和关闭时一样，只计数 `lr_bg_gate_unscored_total`；被挡掉的句数计 `lr_bg_gate_skipped_total`。两个都按 `use` 分，即在哪里判的（`enroll`：人物的声纹登记，`voices`：对话的声纹，`cached`：重新检查已建好的对话声纹，`late`、`clip`、`check`），同一句可能在几处各计一次。0.23 是暂定值，来自 74 个没有音乐的样本窗（误报约 5%），样本太少，以后要在新数据上复测。打开以后的代价见[可选：环境声音](#可选-环境声音) | `sounds.py` |

@@ -43,6 +43,7 @@ Each piece with raw scores also records two flags. `diarization.pyannote_reviewe
 | `chunks/<device>/<date>/<HH>.<ext>` | One file per device per hour; each piece that arrives is appended to it as is, and its position and length in the file are recorded in the `pieces` table of `live.db`. The extension follows the upload's `Content-Type`: `ogg`, `webm`, `aac`, otherwise `bin` |
 | `chunks/<device>/<date>/<HH>.trim.<ext>` | A trimmed hour (`trim.py`): the pieces of the hour file near speech, copied as they are, in order; an object of the same name (`s3:`) when the hour was sealed |
 | `staging/chunks/<device>/<date>/<HH>.<ext>.<gen>` | Only with `STORAGE=s3`: late pieces of an hour already sealed, kept here until merged into its object. A row whose `pieces.path` starts with `s3:` is then in the object store (`<S3_PREFIX><tenant id>/<path>`): [Where recordings are kept](../explanation/architecture.md#where-recordings-are-kept) |
+| `audio/conv/<conv_id>.opus` | Per-conversation sealed Opus archive when `SEAL_MODE=conv` (sliced into `_p01.opus`, `_p02.opus` past `CONV_SLICE_S`); stored as an `s3:` object under `STORAGE=s3` and indexed in `conversation_audio` |
 | `rejected/<device>/<start>.<ext>` | Uploads that failed to decode (the endpoint returned 400), kept as they are for inspection |
 
 ## The tables of live.db
@@ -58,11 +59,15 @@ Each piece with raw scores also records two flags. `diarization.pyannote_reviewe
 | `apart` | Voices marked 「不是这个人」 (Not this person) |
 | `people` | Voiceprints of people with recognized names |
 | `enrolled` | The sentences each person's voiceprint was learnt from, one row each; an undo or a split takes them back out |
+| `contacts` | Pure-text contact directory (zero biometrics; survives one-click voiceprint wipe) |
+| `voiceprint_vault` | Physically isolated biometric voiceprints (ReDimNet2 B6, at most one active vote per conversation; retracted on conversation hard delete and atomically purged by `DELETE /api/voiceprints`) |
 | `aliases` | Other names of a person |
 | `terms` | Terms: each term and when it was added or changed |
 | `name_hints` | What each label was called in a conversation (used only to suggest names) |
 | `profiles` | People cards of people with recognized names, each row with its source |
 | `pieces` | The index of uploaded pieces, which is also the processing queue; `samples` is how many samples (16 kHz) a piece decoded to at its upload, NULL for pieces from before v0.5.0 |
+| `conversation_audio` | Index of per-conversation sealed Opus objects (`SEAL_MODE=conv`): part paths, spans, sizes, SHA-256, and codec for O(1) single-conversation delete |
+| `store_objects` | State machine for `STORAGE=s3` sealing and late-piece merges (size, SHA-256, ETag, staged bytes, crash-recovery intents) |
 | `trims` | Hour files trimmed (`trim.py`): the original, the copy kept, its state, and every index row as it was before (for a restore from a backup) |
 | `cold_starts` | Recorder pieces whose piece right before was dropped by a trim: their start is faded in on reading |
 | `late_spans` | Exact late-audio intervals, processing state and retry counts (since v0.4.0) |
@@ -70,6 +75,9 @@ Each piece with raw scores also records two flags. `diarization.pyannote_reviewe
 | `seg_emb` | Written only with `seg_emb` on in `tenants.json`: each final recognized segment's voiceprint, one row per segment (a split sentence's parts a row each, with their own span and vector): device, start and end (unix ms), which part of a split sentence (0: not split), the engine's speaker, the model file with its sha256's first 12 characters, the fp16 vector, `gain_db` (the calibration offset, in dB, its audio was given before the model: `device_gain`'s `offset_db`, none registered: 0; a segment over the time an offset starts has its start's), its sentence's `rowid` in `sentences` (`sentence`: segments can overlap and two sentences can start in the same ms, so neither a span nor a sentence id tells whose it is), its engine segment's place in its piece (`seg`, from 0), and that sentence's `start` as it went in (`sentence_start`); one row per `(sentence, seg, part)`, a second write of one is an error, never an overwrite. Kept only with its own sentence when that went in (none for one the late layer protected), deleted with its own sentence (finalized again) and its audio (a `trim.py` trim); a failed write is only logged and counted (the device status's `seg_emb_failed`), the sentences go in all the same. A voiceprint belongs to a sentence only when that row's `rowid` is its `sentence`, its `source` is the `device` and its `start` is the `sentence_start`, all three exactly (a segment's span tells nothing: a row can end before a segment in it starts); otherwise it belongs to none, finalizing again leaves it, and a trim drops it with its audio. A `rowid` is sure to hold only while the whole database file is copied as it is (the stopped-server archive, the SQLite backup API); rebuilding it from a SQL dump or `INSERT … SELECT` renumbers it, which leaves the voiceprints no one's, and only two sentences of one device starting in the same ms can be mixed up. So restore only whole databases, see [Backup and restore](../how-to/backup.md#restore) (since v0.5.0) |
 | `conversation_aliases` | Old conversation links and speaker labels mapped to the retained conversation (since v0.4.0) |
 | `walls` | Where long conversations were split (one row per device and time): late audio never merges the two sides back (since v0.5.0) |
+| `curations` | S1 Curator Agent decisions, read-only DB tool traces, extracted parts, and lossless unsplit timestamps |
+| `episodes` | L2 logical sessions: unified summary JSON, member count, time bounds, status (`active` / `unmerged`), and lock markers |
+| `episode_members` | Ordered L1 conversation membership and interruption/silence cut markers for each L2 episode |
 | `sounds` | Environmental sound scores (only with [environmental sound](./configuration.md#optional-environmental-sound) on): one row per device, model and stretch of decoded audio, see [Environmental sound](#environmental-sound-sounds) below |
 | `quality` | Daily sound quality's scores (only with [daily sound quality](./configuration.md#optional-daily-sound-quality) on): a row per 9 s of a device's speech, DNSMOS P.808's raw score, the clipped share, the level |
 | `sound_wrong` | 「不对」 (wrong) marks on sound tags: the device, start and end ms, the event, the model it came from, the conversation id (none for a stretch of the sound bar outside conversations); see [Sound events](#sound-events-sound-events) below |
@@ -89,6 +97,7 @@ Each piece with raw scores also records two flags. `diarization.pyannote_reviewe
 | `perf_samples` | The process, one row a minute: CPU seconds, memory, loop lag, thread pool use, queued pieces, open pages (only in the first tenant's store; since v0.3.0) |
 | `perf_requests` | HTTP requests: one row for each that took 50 ms or more, and each minute one row per method, route and status (since v0.3.0) |
 | `perf_pieces` | How long each step of each final piece and draft pass took: decode, VAD, ASR, voiceprints, store (since v0.3.0) |
+| `perf_client` | Sanitized frontend and WebView profiling events when tenant `client_perf` is enabled (timings and routes only, no content; kept 90 days) |
 
 The `perf_` tables hold durations and resource use only, never content, and keep 90 days. `GET /api/perf?day=YYYY-MM-DD` reads one day; `python -m alldayrec.perf export <live.db> <YYYY-MM-DD>` exports one from a copy of the store.
 
@@ -101,8 +110,8 @@ A prompt change leaves existing summaries intact; `summaries.prompt_version` rec
 uv run python -m alldayrec.resummarize --days 30 --dry-run
 uv run python -m alldayrec.resummarize --days 30 --limit 1
 uv run python -m alldayrec.resummarize --days 30 --delay 5
-# a tenant with media_view on: its summaries go to 21
-uv run python -m alldayrec.resummarize --days 7 --version 21 --dry-run
+# a tenant with media_view on: its summaries go to 23
+uv run python -m alldayrec.resummarize --days 7 --version 23 --dry-run
 ```
 
 The window includes today and the previous N−1 calendar dates in the command's timezone, based on conversation start. Only closed conversations with at least 60 seconds of speech are processed. Older, open, pending and current-version summaries are skipped, as are short conversations with a manually requested summary. Check one before expanding the run. A rerun skips completed upgrades. Each redo finishes before the next starts, with a default 5-second gap; HTTP and model 429s back off, up to `--max-delay` (600 seconds). A timeout (`--timeout`, default 1800 seconds) or uncertain HTTP result stops the run: check whether the server is still processing before restarting. Failures exit with code 1. Output counts completed/failed/skipped, processed conversations' todos and marked todos before/after, and model calls made meanwhile (including other background work).

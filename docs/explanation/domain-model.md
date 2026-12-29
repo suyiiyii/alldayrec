@@ -32,7 +32,8 @@ description: "服务器里有哪些对象（上传块、定稿段、句子、对
 
 | 对象 | 是什么 | 唯一键 | 存在哪 | 谁创建 | 谁修改 | 生命周期 |
 |---|---|---|---|---|---|---|
-| 上传块 | 一次上传的音频 | `(device, start_ms)` | `pieces` 表 + `recordings/chunks/<设备>/<日期>/<HH>.<扩展名>` | `POST /api/chunks`（`audio.save`、`audio.save_file`） | 同一设备、同一开始时刻再传一次更长的，替换这一行；一样长或更短的不替换 | 服务端代码不删除 |
+| 上传块 | 一次上传的音频 | `(device, start_ms)` | `pieces` 表 + `recordings/chunks/<设备>/<日期>/<HH>.<扩展名>` | `POST /api/chunks`（`audio.save`、`audio.save_file`） | 同一设备、同一开始时刻再传一次更长的，替换这一行；一样长或更短的不替换 | 默认保留；单对话 Opus 封存、硬删除或原音留存策略触发时清理独享块 |
+| 单对话封存音频 | 一段已结束对话独立编码的 Opus 文件/对象 | `(conv_id, part)` | `conversation_audio` + `audio/conv/<conv_id>.opus`（超 `CONV_SLICE_S` 分片） | `seal.seal_conversation`（`SEAL_MODE=conv`） | 强制重封存时替换 | 随 `DELETE /api/conversation/{id}` 或四档留存策略 O(1) 删除 |
 | 定稿段 | 定稿层一次送给引擎的音频 | 无 | 内存 | `device_pipeline.py` 的 `final_piece` | — | 提交后从内存里丢掉 |
 | 处理覆盖 | 某层已经处理过的一段时间，含停顿 | `(device, start_ms, end_ms, layer)` | `processed_audio` | 定稿段提交（`final` 或 `standby`），迟到区间提交（`late`，留给同处另一台的部分记 `standby`） | 一台设备从备用转回转写时，删掉之前 300 秒的 `standby` 记录，把那段交给迟到层（`colocate.resume`） | 一直保留 |
 | 迟到区间 | 到得太晚、定稿层已经读过去的一段音频 | `id` | `late_spans` | 上传时判定为迟到（`late_store.record`）；备用转回（`colocate.resume`）；历史补扫（`late_backfill.py`） | 迟到处理器：拆分、改状态、记重试 | `waiting` → `processing` → `done`，或 `deferred`、`failed`（重试：`late_store.requeue`，回到 `waiting`） |
@@ -77,6 +78,9 @@ description: "服务器里有哪些对象（上传块、定稿段、句子、对
 | 反馈 | 用户说总结哪里错了 | 无 | `feedback` | 网页 | — | 一直保留，写下一次总结时读 |
 | 称呼线索 | 每个标签在对话里被怎么称呼，只用于建议名字 | `conv` | `name_hints` | 总结完成后（`hints.py`） | 改名时跟着改 | — |
 | 人物卡片 | 一个有名字的人的介绍，每行带出处 | `name` | `profiles` | 人物页（`profiles.py`） | 这个人参加的对话总结完成后更新 | — |
+| 待办门控 | 候选待办的 L0 规则与 5 维大模型准入判定 | 待办 `id` | `todo_gate` | `todo_gate.py`（租户 `todo_gate` 为 `shadow` / `on`） | 用户点「恢复」写 `restored_at`；已判过的不重判 | 不删除原始待办 |
+| S1 策展记录 | 语义哨兵与 Curator Agent 对插播通话的查证与拆段审计 | 自增 `id` | `curations` | `curator.py`（租户开了 `curator`） | 无损撤回时写 `unsplit_at` | 一直保留 |
+| L2 同场聚合 | 将同一天被打断/短暂离席后续接的多段 L1 对话折成统一视图 | `id` | `episodes`、`episode_members` | `episodes.py`（租户开了 `episodes`，成员 ≥ 2） | 新续接段并入或重算统一摘要 | 一键无损拆回（`unmerge`）标 `unmerged`，恢复 L1 展示并写防重聚锁 |
 | 每日回顾 | 前一天的回顾 | 日期 | `kv` 的 `recap:<日期>` | `summaries.py` | 迟到音频改动那天的对话后标为过时 | — |
 
 ### 人侧
@@ -89,7 +93,9 @@ description: "服务器里有哪些对象（上传块、定稿段、句子、对
 | 人 | 一个有名字的人的声纹：最多 5 个样本，聚类跟最近的那个比 | `name` | `people`（均值）、`people_samples` | 第一次有句子学进这个名字 | 每学一句或撤一句，从 `enrolled` 重新生成：每段对话一个样本，最像的两两合并，直到剩 5 个（`bank.py`） | — |
 | 声纹来源 | 一个人的声纹是从哪句学来的，一句一行 | 无；`row` 是句子的 `rowid` | `enrolled` | 改名后学声纹（`enroll`） | 改走、撤销时删掉对应行 | — |
 | 别名 | 一个人的另一个称呼 | `alias` | `aliases` | 网页 | — | — |
-| 「我」的声纹 | 录音者本人 | — | data 目录下的 `owner-redimnet2.npz` | 「哪个是你」卡片、「这是你吗」卡片，或把标签改成「我」 | 同左 | — |
+| 联系人目录 | 纯文本人物元数据（零生物特征） | `name` | `contacts` | 命名/导入联系人（`voiceprints.py`） | 改名、别名更新 | 一键清除声纹时完整保留 |
+| 声纹库 | 物理隔离的生物特征向量（ReDimNet2 B6，每对话最多一票） | `(name, role, model_version, source_conv_id)` | `voiceprint_vault` | 确认声纹卡片或改名学习（`voiceprints.py`） | 对话硬删除触发 `retract_conversation` 撤票重算 | `DELETE /api/voiceprints` 一键原子清空 |
+| 「我」的声纹 | 录音者本人 | — | data 目录下的 `owner-redimnet2.npz` | 「哪个是你」卡片、「这是你吗」卡片，或把标签改成「我」 | 同左 | `DELETE /api/voiceprints` 一并清空 |
 
 ## 关系
 
@@ -296,6 +302,13 @@ erDiagram
 | 总结 | 对话关闭后排队，4 个 worker（`SUMMARY_WORKERS`） | `conversation_rows`；有实时分析时用它的 Agent 写最终总结 | `summaries`；之后 `name_hints`，以及已有卡片的 `profiles` |
 
 说话满 10 分钟的对话（`SPLIT_MIN_S`）在写总结前先检查要不要切开（`split.py`）：切开时第一段保留原 `id`，后面几段建新对话、写 `walls`，各自排队写总结。说话不到 60 秒的对话不调大模型，标题取第一句（`summary.py`）。
+
+在 L1 摘要完成之后，两条可选高层流水线严格串行推进：
+
+- **S1 Curator（`curator.py`）**：摘要语义哨兵标出疑似插播通话（`detached_spans`）且 `curated_depth == 0` 时，调用 4 个只读库内工具查证；集齐独立实证后以 `split.apply(..., force=True)` 原子落墙拆段，并记 `curations` 与 `curated_depth = 1` 防止递归，支持 `split.unsplit()` 无损撤回。
+- **L2 `Episode`（`episodes.py`）**：仅在目标 L1、同场 S1 拆分兄弟段及当日近 60 分钟前序候选全部脱离 `pending`/`curator.due` 后触发；惰性聚合 ≥ 2 段同场续接 L1 对话，生成统一摘要与去重待办/决定，完整保留每段 L1 原始摘要与待办标记，并支持 `unmerge_episode` 幂等 100% 无损拆回。
+
+单段对话硬删除（`DELETE /api/conversation/{id}`）会在同一协调路径中级联清理该对话的句子、摘要、实时时间线、待办标记与门控、收藏、反馈、FTS5 索引、L2 `Episode` 关联、`voiceprint_vault` 中由该对话贡献的投票以及独享的底层音频（`conversation_audio` 与独享 `pieces`）。
 
 ## 处理循环
 

@@ -43,6 +43,7 @@ type: reference
 | `chunks/<设备名>/<日期>/<HH>.<扩展名>` | 每台设备每小时一个文件，收到的音频块原样追加在后面；每块在文件里的位置和长度记在 `live.db` 的 `pieces` 表里。扩展名按上传时的 `Content-Type`：`ogg`、`webm`、`aac`，其他是 `bin` |
 | `chunks/<设备名>/<日期>/<HH>.trim.<扩展名>` | 修剪过的小时（`trim.py`）：原小时文件里有人说话附近的块，按原样、按顺序拷过来；在对象存储里时是 `s3:` 开头的同名对象 |
 | `staging/chunks/<设备名>/<日期>/<HH>.<扩展名>.<代>` | 只在 `STORAGE=s3` 时有：已封存的小时又来的迟到块，合并进对象前先存在这里。这时 `pieces.path` 以 `s3:` 开头的块在对象存储里（`<S3_PREFIX><租户 id>/<路径>`），见[录音存在哪里](../explanation/architecture.md#录音存在哪里) |
+| `audio/conv/<conv_id>.opus` | `SEAL_MODE=conv` 时每段已结束对话独立封存的 Opus 音频（超过 `CONV_SLICE_S` 时按 `_p01.opus`、`_p02.opus`… 分片）；启用 `STORAGE=s3` 时存为对象存储里的 `s3:` 对象，索引在 `conversation_audio` 表 |
 | `rejected/<设备名>/<开始时刻>.<扩展名>` | 解码失败（接口返回 400）的上传，原样留着供检查 |
 
 ## live.db 的表
@@ -58,11 +59,15 @@ type: reference
 | `apart` | 被标成「不是这个人」的声音 |
 | `people` | 认出名字的人的声纹 |
 | `enrolled` | 每个人的声纹是从哪些句子学来的，一句一行；撤销和拆开时据此减掉 |
+| `contacts` | 纯文本联系人目录（零生物特征；一键清除声纹时完整保留） |
+| `voiceprint_vault` | 物理隔离的生物特征声纹库（绑定 ReDimNet2 B6 模型版本，对同一人同一对话强制最多一票；随对话硬删除撤票，随 `DELETE /api/voiceprints` 一键清空） |
 | `aliases` | 一个人的别名 |
 | `terms` | 热词和术语：每个词和添加或修改的时刻 |
 | `name_hints` | 每个标签在对话里被怎么称呼（只用于建议名字） |
 | `profiles` | 认出名字的人的人物卡片，每一行带出处 |
 | `pieces` | 上传的音频块索引，也是处理队列；`samples` 是块上传时解出来的样本数（16 kHz），v0.5.0 之前的块没有（NULL） |
+| `conversation_audio` | 单对话封存 Opus 音频索引（`SEAL_MODE=conv`）：每段对话的分片路径、起止毫秒、字节数、SHA-256 与编解码器，支持单对话 O(1) 硬删除 |
+| `store_objects` | `STORAGE=s3` 下的对象封存与合并状态机记录（大小、SHA-256、ETag、待合并暂存字节与崩溃恢复意图） |
 | `trims` | 修剪过的小时文件（`trim.py`）：原件、保留下来的副本、状态，和修剪前的全部索引行（从备份恢复用） |
 | `cold_starts` | 紧挨着的前一块被修剪丢掉的录音豆块：读出来时开头渐入 |
 | `late_spans` | 迟到录音的精确区间、处理状态与重试次数（v0.4.0 起有） |
@@ -70,6 +75,9 @@ type: reference
 | `seg_emb` | 只在 `tenants.json` 的 `seg_emb` 打开时写：每个定稿识别分段的声纹，一段一行（拆句的每部分各一行、各用自己的起止和向量）：设备、起止毫秒（unix）、拆句后的第几部分（没拆为 0）、引擎给的说话人、模型文件和 sha256 前 12 位、fp16 向量、`gain_db`（这段音频送进模型前乘的标定偏移，单位 dB，`device_gain` 的 `offset_db`，没有登记为 0；一段跨过偏移的生效时刻时记它起点的）、它所在句子在 `sentences` 里的 `rowid`（`sentence`：分段可能互相重叠，两句也可能同一毫秒开始，靠起止时间和句子 id 都分不清归属）、它的引擎分段在这一块里的序号（`seg`，从 0 起）、写入时这句的 `start`（`sentence_start`）；每个 `(sentence, seg, part)` 只有一行，重复写入报错，不覆盖。只跟着写进库里的句子存（被后补层保护而没写进去的句子不存），和它自己的句子（重新定稿）、它的音频（`trim.py` 修剪）一起删；写失败只记日志和计数（设备状态的 `seg_emb_failed`），不影响定稿。一条声纹属于哪句：这句的 `rowid` 等于 `sentence`、设备（`source`）等于 `device`、`start` 等于 `sentence_start`，三条都相等才算（分段的起止说明不了归属：一句可以在它里面某段开始之前就结束）；否则不属于任何句子，重新定稿也不删它，跟它的音频一起被修剪删掉。`rowid` 只在整个库文件原样复制时保证不变（停机打包、SQLite 备份接口）；用 SQL dump 或 `INSERT … SELECT` 重建会重新编号，声纹就成了不属于任何句子的，只有同一台设备上同一毫秒开始的两句之间可能张冠李戴。所以只能按[备份与恢复](../how-to/backup.md#恢复)整库恢复（v0.5.0 起有） |
 | `conversation_aliases` | 合并前的对话网址和说话人标签到保留对话的映射（v0.4.0 起有） |
 | `walls` | 长对话切开的位置（每台设备一个时刻一行）：迟到音频不会把两边重新合并（v0.5.0 起有） |
+| `curations` | S1 Curator Agent 的语义策展判定、只读工具轨迹、拆分片段与无损撤回时间戳 |
+| `episodes` | L2 同场聚合逻辑会话：统一摘要 JSON、成员数、起止时间、状态（`active` / `unmerged`）与防重聚标记 |
+| `episode_members` | L2 `Episode` 对应的有序 L1 对话成员关系与插播/离席分隔元数据 |
 | `sounds` | 环境声音的打分（开了[环境声音](./configuration.md#可选-环境声音)才有）：每台设备、每个模型、每段解出来的连续音频一行，见下面的[环境声音](#环境声音-sounds) |
 | `quality` | 音质日报的逐窗打分（开了[音质日报](./configuration.md#可选-音质日报)才有）：每台设备每 9 秒语音一行，DNSMOS P.808 原始分、削波占比、电平 |
 | `sound_wrong` | 声音标签上点的「不对」：设备、起止毫秒、事件、当时用的模型、对话 id（声音条上点的、不在对话里的那一段为空），见下面的[声音事件](#声音事件-sound-events) |
@@ -89,6 +97,7 @@ type: reference
 | `perf_samples` | 进程每分钟一行：CPU 秒、内存、循环延迟、各线程池占用、排队的音频块、打开的网页数（只在第一个租户的库里；v0.3.0 起有） |
 | `perf_requests` | HTTP 请求：用时 50 ms 及以上的每个一行，另外每分钟按方法、路由、状态码各一行汇总（v0.3.0 起有） |
 | `perf_pieces` | 每个定稿块和初稿轮次各步骤的耗时：解码、VAD、识别、声纹、写库（v0.3.0 起有） |
+| `perf_client` | 租户开启 `client_perf` 时记录的脱敏前端与 WebView 性能事件（仅耗时与路由，不含内容；保留 90 天） |
 
 `perf_` 开头的表只记耗时和资源用量，不记内容，保留 90 天。`GET /api/perf?day=YYYY-MM-DD` 读一天的；从数据库副本导出用 `python -m alldayrec.perf export <live.db> <YYYY-MM-DD>`。
 
@@ -101,8 +110,8 @@ type: reference
 uv run python -m alldayrec.resummarize --days 30 --dry-run
 uv run python -m alldayrec.resummarize --days 30 --limit 1
 uv run python -m alldayrec.resummarize --days 30 --delay 5
-# 租户开了 media_view：它的摘要要到 21
-uv run python -m alldayrec.resummarize --days 7 --version 21 --dry-run
+# 租户开了 media_view：它的摘要要到 23
+uv run python -m alldayrec.resummarize --days 7 --version 23 --dry-run
 ```
 
 范围按运行机器的日历日期，含今天共 N 天，只处理在范围内开始、已结束且说话至少 60 秒的对话；更早、仍进行中、pending 和已在当前提示词版本的跳过。先单段检查，再扩大范围；中断后重跑会跳过已完成的。单段不足 60 秒的「立即总结」保留。每段等待完成后再处理下一段，默认间隔 5 秒，`--max-delay` 默认 600 秒；HTTP 429 和模型 429 都退避。`--timeout` 默认 1800 秒，超时或 HTTP 结果不明时停止，先检查服务端是否仍在处理，再重跑。失败退出码为 1；输出完成、失败、跳过数量，已处理对话的待办与已标记数前后对比，以及期间的模型调用数（含其他后台任务）。

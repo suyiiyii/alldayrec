@@ -82,6 +82,12 @@ description: "在 Linux 或 macOS 机器上用 Docker Compose 长期运行 AllDa
 docker compose up -d --build
 ```
 
+## 进阶能力（按需开启）
+
+- **对象存储与单对话 Opus 封存**：设置 `STORAGE=s3`（可选 `STORE_IMPL=opendal`）将录音封存至兼容 S3 的对象存储；设置 `SEAL_MODE=conv` 改为按单段对话封存独立 Opus 对象，便于 O(1) 硬删除与四档原音留存策略（`/api/audio-retention`）。
+- **独立推理节点**：在另一台有空闲 CPU/GPU 的机器上运行 `alldayrec --infer`，在 `.env` 填入 `INFER_URL` 与 `INFER_TOKEN`（可选 `INFER_CIRCUIT_BREAKER=1` 开启非阻塞熔断），主服务器即可卸载 ReDimNet2、YAMNet 与 pyannote 推理。
+- **L1 + S1 + L2 分层记忆与门控**：在 `tenants.json` 为租户开启 `"curator": true`、`"episodes": true`、`"persona_v2": true` 或 `"todo_gate": "on"`（单租户也可在 `.env` 设 `CURATOR_ENABLED=1` / `EPISODES_ENABLED=1`），详见[配置项](../reference/configuration.md)。
+
 ## 数据在哪
 
 所有数据都在 `./data`：`tenants.json`、模型文件（`data/models`），以及每个人的数据库和原始录音（快速开始里是 `data/main`）。完整的目录结构见[数据目录](../reference/data.md)，备份见[如何备份与恢复](./backup.md)。

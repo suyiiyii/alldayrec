@@ -35,7 +35,7 @@ Run `server/tenants.sh add <id>`. It adds a tenant to the last instance and crea
 
 ## Notes
 
-- The server reads `tenants.json` only at startup. Restart it after a change.
+- With static `tenants.json`, the server reads the file only at startup; restart after editing. For programmatic hot-mounting/unmounting or custom authentication, the server also exposes runtime dynamic tenant hooks (`server.register_tenant()` / `unregister_tenant()`) and the pluggable `AuthProvider` protocol; see [Architecture and data flow](../explanation/architecture.md#dynamic-multi-tenancy-authprovider-hooks).
 - No two tenants may share an `id`, `token`, `data` or `recordings`; otherwise the server refuses to start.
 - `tenants.json` must have mode 600 (readable only by you); otherwise the server refuses to start.
 - The server skips authentication only when there is a single tenant and its token is empty. Once there is a second person, everyone needs a token.

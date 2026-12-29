@@ -6,10 +6,10 @@ titleTemplate: "AllDayRec（全天录）：:title"
 hero:
   name: AllDayRec（全天录）
   text: 全天记录，让 Agent 更懂你
-  tagline: 用你已有的设备记录每一天：戴着录、用手机录，或导入其他设备的录音，都整理成你自己服务器上、Agent 能查询的个人记忆。<br>读作 all day rec。
+  tagline: 用你已有的设备记录每一天：戴着录、用手机录，或导入其他设备的录音，整理成运行在你自己服务器上、每句话都能回听原声、AI Agent 可经 MCP 检索的个人记忆。<br>读作 all day rec。
   image:
-    src: https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/live-captions-zh-summary-20261026.gif
-    alt: 实时页：边说边出字幕，AI 实时摘要跟着更新（示例数据）
+    src: https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/live-zh-20261229.png
+    alt: 实时页：实时流式字幕与 AI 实时议题摘要（示例数据）
   actions:
     # the online demo is pages of its own next to the docs: target keeps the docs' router from taking the link
     - theme: brand
@@ -20,35 +20,69 @@ hero:
       text: 快速开始
       link: /tutorial/first-run
     - theme: alt
+      text: 系统架构
+      link: /explanation/architecture
+    - theme: alt
       text: GitHub
       link: https://github.com/suyiiyii/alldayrec
 features:
-  - title: 用你已有的设备
-    details: 飞书录音豆和开源录音设备直接连 App 实时同步；其他设备的录音文件可以导入；没有设备，安卓、iPhone App 和浏览器都能直接录。
-    link: /how-to/bind-recorder
-  - title: 两层转写
-    details: 定稿交给云端语音识别（默认阿里云百炼千问，约 ¥0.05/小时音频），页面开着时几秒内出初稿；也可以 <code>ENGINE=local</code> 在本机转写。
+  - title: 多端采集与开放硬件
+    details: iPhone（App Store）、Android（Google Play / APK）、浏览器直录与音频文件导入；支持开源录音设备（LR-X1 / LR-P3）与飞书录音豆实时同步。
+    link: /how-to/install-app
+  - title: 两层转写与本地声纹
+    details: 本机运行 FireRed VAD 与 ReDimNet2 声纹（纯 NumPy 聚类，可拆独立 <code>--infer</code> 节点）；云端定稿支持千问、豆包、阶跃、AssemblyAI Universal-2，也可 <code>ENGINE=local</code> 本机转写。
     link: /how-to/change-asr-engine
-  - title: 认人
-    details: 认得出你自己，记得你给别人起的名字。
-  - title: 记忆
-    details: 对话摘要、待办和截止日期、每日回顾、全文搜索。
-  - title: 开放
-    details: 网页、远程 MCP 端点（Claude Code、Codex、Cursor）、命令行。
+  - title: L1 + S1 + L2 分层记忆
+    details: 底层 L1 严格线性切分；可选 S1 Curator 抽离插播通话，L2 <code>Episode</code> 将同场打断续接折叠为统一摘要与去重待办，支持一键无损拆回。
+    link: /explanation/architecture
+  - title: 声纹认人与 persona_v2
+    details: 认出自己与已命名人物，支持原声复核与一键清空声纹（<code>DELETE /api/voiceprints</code>）；可选 <code>persona_v2</code> 仅以本人原句为证据生成侧写，源对话改动自动失效重算。
+    link: /explanation/privacy
+  - title: 待办闸门、FTS5 与 MCP
+    details: 可选五维 Todo Gate 过滤闲聊（支持一键恢复），后续对话提到完成或放弃时自动闭环待办（<code>todo_auto</code>）；SQLite FTS5 二元组检索；远程 MCP 端点按网页/云端 AI（可作废只读链接）与本地 Agent 分别接入。
     link: /how-to/connect-mcp
-  - title: 导入已有录音
-    details: 在网页上选录音文件导入。
-    link: /how-to/import-recordings
+  - title: 原音掌控与隔离多租户
+    details: 零软件降噪、固定电平校准；支持 S3 / OpenDAL 对象存储、单对话 Opus 封存、级联硬删除与四档原音留存（永久 / 90 天 / 30 天 / 0 天），单进程多租户隔离。
+    link: /reference/configuration
 ---
 
-<div class="vp-doc" style="max-width: 688px; margin: 48px auto 0; padding: 0 24px">
+<div class="vp-doc" style="max-width: 960px; margin: 40px auto 0; padding: 0 24px">
 
-## 文档
+## 获取客户端
 
-- [教程](./tutorial/first-run.md)：从零开始用 Docker 跑起服务器，在网页上看到第一句转写。
-- [操作指南](./how-to/deploy-docker.md)：部署、让手机连上、绑定录音设备、导入录音、接入 MCP、升级和备份。
-- [参考](./reference/configuration.md)：配置项、HTTP API、MCP 工具、命令行、数据目录、模型文件和硬件。
-- [说明](./explanation/intro.md)：它是什么、和市面产品比、架构与数据流、隐私、语音识别评测、局限与路线图。
+<div class="home-badges">
+  <a href="https://apps.apple.com/app/id6838781769"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-app-store-zh-20261229.svg" alt="下载 App，请前往 App Store"></a>
+  <a href="https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-google-play-zh-20261229.svg" alt="下载应用，请到 Google Play"></a>
+  <a href="https://github.com/suyiiyii/alldayrec/releases"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-android-apk-zh-20261229.svg" alt="从 GitHub Releases 下载 Android APK"></a>
+</div>
+
+## 界面一览
+
+<div class="home-gallery">
+  <figure>
+    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/timeline-feed-zh-20261229.png" alt="时间线：L2 同场续接合并卡片、昨日回顾与每日对话">
+    <figcaption>时间线与 L2 同场合并卡片</figcaption>
+  </figure>
+  <figure>
+    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/episode-zh-20261229.png" alt="L2 Episode 详情：统一摘要、插播通话分隔条与去重待办">
+    <figcaption>L2 Episode 统一详情与无损拆回</figcaption>
+  </figure>
+  <figure>
+    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/person-zh-20261229.png" alt="persona_v2 人物侧写：每条事实附带原句时间戳可回听">
+    <figcaption>persona_v2 原句实证人物档案</figcaption>
+  </figure>
+  <figure>
+    <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/search-zh-20261229.png" alt="FTS5 二元组全文检索与高亮定位">
+    <figcaption>FTS5 全文检索与高亮定位</figcaption>
+  </figure>
+</div>
+
+## 文档导航
+
+- [教程](./tutorial/first-run.md)：从零开始跑起服务器，在网页上看到第一句转写。
+- [操作指南](./how-to/run-uvx.md)：uvx / Docker / 源码部署、安装并连接 App、绑定录音设备、导入录音、更换 ASR、接入 MCP、多租户、备份与升级。
+- [参考](./reference/configuration.md)：配置项、HTTP API、MCP 工具、命令行 `lr.py`、网页与 App、数据目录、模型文件、硬件与隐私政策。
+- [说明](./explanation/intro.md)：产品定位、架构与数据流、领域模型、隐私与数据去向、语音识别评测、局限与路线图。
 
 给 AI Agent 的入口：<a href="./llms.txt" target="_self">llms.txt</a>（全部页面的目录）、<a href="./llms-full.txt" target="_self">llms-full.txt</a>（全部内容合成一个文件）、<a href="./SKILL.md" target="_self">SKILL.md</a>（部署并连接 AllDayRec 的 Agent 技能文件）。每一页把地址里的 `.html` 换成 `.md` 就是它的 Markdown 原文。
 

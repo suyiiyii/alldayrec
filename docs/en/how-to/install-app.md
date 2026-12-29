@@ -5,7 +5,13 @@ description: "Install the AllDayRec phone app (Android from Google Play or APK, 
 
 # How to install and connect the phone app
 
-The app records the phone's mic or a BLE recorder, uploads the audio to your server and shows the server's web pages. Its UI follows the phone's system language: Chinese or English (since 1.5.1).
+The app records the phone's mic or a BLE recorder, uploads the audio to your server and shows the server's web pages. Its UI follows the phone's system language: Chinese or English (since 1.5.1). It supports iOS lock-screen Live Activity and Dynamic Island (including BLE firmware OTA progress), Find Nearby Recorders (LED flash, buzzer ring, custom aliases), a 20% low-battery OTA guard, and a local USB debug interface. For data boundaries in store vs. self-built copies, see the [App privacy policy](../reference/app-privacy.md).
+
+<div class="home-badges">
+  <a href="https://apps.apple.com/app/id6838781769"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-app-store-en-20261229.svg" alt="Download on the App Store"></a>
+  <a href="https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-google-play-en-20261229.svg" alt="Get it on Google Play"></a>
+  <a href="https://github.com/suyiiyii/alldayrec/releases"><img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/badge-android-apk-en-20261229.svg" alt="Download Android APK from GitHub Releases"></a>
+</div>
 
 ::: info Version
 On Android you can install from [Google Play](https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec) or install the newest `apk-v*` release from [Releases](https://github.com/suyiiyii/alldayrec/releases). Android builds since 1.5.1 connect to `https://` and to `http://` servers (Tailscale, LAN), see [Reach the server from a phone](./remote-access.md).
