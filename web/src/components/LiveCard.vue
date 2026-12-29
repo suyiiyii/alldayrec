@@ -10,7 +10,7 @@ import { useLive } from "../lib/live";
 
 // 时间线's first card while a conversation goes on (shown only then): the sentence being said last on one line, from the
 // live page's data, the live analysis of its device under it, and 全屏 to the live page
-const { rows, partials, status, lives } = useLive(ref(today()));
+const { rows, partials, status, lives } = useLive(computed(today));
 // the sentence being said in a conversation going on (a device's from its conversation's start): a partial if there is
 // one, else the newest row
 const line = computed(() => {

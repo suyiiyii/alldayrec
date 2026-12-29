@@ -3,7 +3,13 @@ import { clearAllSnapshots } from "./snapshot.ts";
 import type { ConvSounds } from "./sounds.ts";
 import { notifyClientPerf, recordApiPerf } from "./webPerf.ts";
 
-export interface Row {
+// Display labels only. Seek positions, sentence references, durations and list cursors use start/end.
+interface LocalTimes {
+  start_local?: string;
+  end_local?: string;
+  timezone_warning?: string;
+}
+export interface Row extends LocalTimes {
   id: string;
   start: string;
   end: string;
@@ -152,7 +158,7 @@ export interface Summary {
   created_at?: string;
 }
 
-export interface SearchHit {
+export interface SearchHit extends LocalTimes {
   id: string;
   start: string;
   end: string;
@@ -215,7 +221,7 @@ export interface CutMarker {
   gap_min?: number;
 }
 
-export interface EpisodeMember {
+export interface EpisodeMember extends LocalTimes {
   device?: string | null;
   id: string;
   start: string;
@@ -227,7 +233,7 @@ export interface EpisodeMember {
   summary?: string;
 }
 
-export interface EpisodeSegment {
+export interface EpisodeSegment extends LocalTimes {
   device?: string | null;
   conv_id: string;
   start: string;
@@ -236,7 +242,7 @@ export interface EpisodeSegment {
   rows: (Row & { conv_id?: string })[];
 }
 
-export interface Conversation {
+export interface Conversation extends LocalTimes {
   audio_available?: boolean; // absent on older servers
   id: string;
   kind?: "episode";
@@ -532,6 +538,17 @@ export interface Balance {
 }
 export interface Calls {
   calls: CallSum[];
+  usage?: {
+    operations: number;
+    calls: number;
+    attempts: number;
+    failures: number;
+    submitted_ms: number;
+    input_tokens: number;
+    output_tokens: number;
+    first_ms: number | null;
+    last_ms: number | null;
+  };
   balance: Balance | null;
 }
 
@@ -541,7 +558,7 @@ export interface RecapTopic {
   at: string | null; // the sentence the topic starts at
 }
 // One conversation in the day's light L1 index (from conversations + summaries, no LLM call)
-export interface RecapIndexEntry {
+export interface RecapIndexEntry extends LocalTimes {
   id: string;
   start: string;
   end: string;
@@ -882,6 +899,8 @@ export const hhmm = (iso: string) => iso.slice(11, 16);
 // GET /api/phone-spans: a phone recording with its microphone heard nothing (kind mic, reason: why) or played media
 // aloud (kind media); to null: still going
 export interface PhoneSpan {
+  from_local?: string;
+  to_local?: string | null;
   device: string;
   kind: "mic" | "media";
   reason: string | null;
@@ -892,8 +911,8 @@ const WHY = ["call", "other_app", "interrupted", "route"]; // interrupted: iOS, 
 // short: without "the phone heard nothing" (进度's row says it)
 export const micGap = (s: PhoneSpan, short = false) =>
   t(`api.micGap${short ? "Short" : ""}${s.to ? "" : "Open"}`, {
-    from: hhmm(s.from),
-    to: s.to ? hhmm(s.to) : "",
+    from: hhmm(s.from_local ?? s.from),
+    to: s.to ? hhmm(s.to_local ?? s.to) : "",
     why: t(`api.micWhy.${WHY.includes(s.reason ?? "") ? s.reason : "system"}`),
   });
 // A persisted no-progress expiry, or a hold its phone has not said for 5 min: the phone went away with older audio still on the recorder's card

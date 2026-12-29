@@ -451,6 +451,9 @@ const retryLate = (device: string) =>
         <b>{{ t("progress.callsTitle") }}</b
         ><span class="muted">{{ t("common.today") }}</span>
       </div>
+      <p v-if="calls.usage?.calls" class="muted">
+        {{ t("progress.usageSummary", { operations: calls.usage.operations, attempts: calls.usage.attempts }) }}
+      </p>
       <div v-if="balance" class="call">
         <b>{{ t("progress.balanceTitle") }}</b
         >{{ " " }}<span :class="{ bad: balance.low }">{{ balance.text }}</span>

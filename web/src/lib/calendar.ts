@@ -1,4 +1,5 @@
 import { ref } from "vue";
+import { accountZone } from "./accountTime.ts";
 import { intl, lang, t } from "../i18n.ts";
 import { get, hhmm } from "./api.ts";
 
@@ -12,14 +13,16 @@ export interface DayInfo {
 export const calendar = ref<Record<string, DayInfo>>({});
 let pending: Promise<void> | null = null;
 export function loadCalendar(force = false) {
-  if (!pending || force)
-    pending = get<Record<string, DayInfo>>("/api/calendar").then((c) => {
-      calendar.value = c;
+  if (!pending || force) {
+    const request = get<Record<string, DayInfo>>("/api/calendar").then((c) => {
+      if (pending === request) calendar.value = c;
     });
+    pending = request;
+  }
   return pending;
 }
 
-export const today = () => new Date().toLocaleDateString("sv");
+export const today = () => new Date().toLocaleDateString("sv", { timeZone: accountZone.value });
 
 export function shiftDay(day: string, n: number) {
   const t = new Date(day + "T12:00:00");

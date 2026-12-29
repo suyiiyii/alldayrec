@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
+import { accountZone } from "../lib/accountTime";
 import { useRouter } from "vue-router";
 import AppHeader from "../components/AppHeader.vue";
 import Icon from "../components/Icon.vue";
@@ -14,12 +15,13 @@ import { calendar, loadCalendar, monthLabel } from "../lib/calendar";
 const router = useRouter();
 const loaded = ref(false),
   failed = ref<{ msg: string; title: string } | null>(null);
-onMounted(() =>
+const load = () =>
   loadCalendar(true).then(
     () => (loaded.value = true),
     (e) => (failed.value = { msg: (e as Error).message, title: errorTitle(e) }),
-  ),
-);
+  );
+onMounted(load);
+watch(accountZone, load);
 const months = computed(() => {
   const by: Record<string, { conversations: number; min: number }> = {};
   for (const [d, x] of Object.entries(calendar.value)) {

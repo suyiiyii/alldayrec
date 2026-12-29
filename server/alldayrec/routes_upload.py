@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from alldayrec import account_time
 from alldayrec import audio
 from alldayrec import db
 from alldayrec import device_pipeline
@@ -302,13 +303,25 @@ async def phone_spans(since: str, until: str):
         dt.datetime.fromisoformat(since)
     except ValueError:
         raise HTTPException(400, "since is an ISO time")
-    return db.phone_spans(since, until)
+    clock = account_time.clock()
+    spans = db.phone_spans(clock.boundary(since), clock.boundary(until))
+    if clock.account:
+        for item in spans:
+            for key in ("from", "to"):
+                if item.get(key):
+                    item[key + "_local"] = clock.local(item[key])[0]
+    return spans
 
 
 @router.get("/api/calls")
 async def calls(since: str):
-    """The ASR and LLM calls since `since`, by kind and engine (db.calls), and the StepFun balance (db.balance)."""
-    return {"calls": db.calls(since), "balance": db.balance("stepfun")}
+    """Calls, measured operations and provider submissions since the requested boundary. These are not invoices."""
+    try:
+        start = account_time.clock().boundary(since) if since else ""
+        start_ms = db.ms(start) if start else 0
+    except (ValueError, OverflowError, OSError):
+        raise HTTPException(400, "since must be an ISO date or timestamp")
+    return {"calls": db.calls(start), "usage": db.usage_totals(start_ms), "balance": db.balance("stepfun")}
 
 
 @router.get("/api/perf")

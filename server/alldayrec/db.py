@@ -2520,10 +2520,12 @@ def auto_todos(since: str) -> list[dict]:
 
 def auto_closed_on(day: str) -> int:
     """How many todos (groups) were closed automatically on day (YYYY-MM-DD) and stay so, excluding folded todos when todo_gate is on."""
+    from alldayrec import account_time
+    clock = account_time.clock()
     folded = folded_todos()
     member_map = active_episode_member_map()
     return len({(r["todo"], r["kind"], r["at"]) for i, r in auto_marks().items()
-                if r["kind"] in CLOSE and r["at"][:10] == day and i not in folded and i.split(":", 1)[0] not in member_map})
+                if r["kind"] in CLOSE and clock.day(r["at"]) == day and i not in folded and i.split(":", 1)[0] not in member_map})
 
 
 def put_todo_gates(rows: list[dict], c: sqlite3.Connection | None = None):
@@ -2776,9 +2778,25 @@ def bump_kv(key: str, c: sqlite3.Connection | None = None) -> int:
 
 def stale_recaps(days, c: sqlite3.Connection | None = None):
     """Mark each day's cached recap stale (it is redone once its summaries are in) and bump its revision."""
-    for day in days:
-        if recap := kv(f"recap:{day}"):
-            put_kv(f"recap:{day}", {**recap, "stale": True}, c)
+    from alldayrec import account_time
+    # Travel may leave a previous zone's cache at a different date. Check that
+    # cache's own calendar, including the largest IANA offset difference (26h).
+    stamps = set(days)
+    candidates = {when[:10] for when in stamps}
+    for when in stamps:
+        if len(when) > 10:
+            base = dt.date.fromisoformat(when[:10])
+            candidates.update((base + dt.timedelta(days=i)).isoformat() for i in (-2, -1, 1, 2))
+    for day in candidates:
+        stale = False
+        for key in (f"recap:{day}", f"recap_empty:{day}"):
+            body = kv(key, c)
+            if body:
+                clock = account_time.for_zone(body.get("timezone"))
+                if any(clock.day(when) == day for when in stamps):
+                    put_kv(key, {**body, "stale": True}, c)
+                    stale = True
+        if stale:
             bump_kv(f"recap_revision:{day}", c)
 
 
@@ -2917,12 +2935,35 @@ def device_status(device: str) -> dict | None:
 # what the ASR and LLM calls took
 
 def add_call(kind: str, engine: str, device: str | None, ms: int, error: str | None = None, audio_s: float | None = None,
-             sent_s: float | None = None, prompt_tokens: int | None = None, completion_tokens: int | None = None):
-    if tenant.current.get(None) is None:  # a script on a read-only copy (db.conn replaced), a test without a store: no ledger
+             sent_s: float | None = None, prompt_tokens: int | None = None, completion_tokens: int | None = None, *,
+             operation: str | None = None, attempts: list[str] | None = None):
+    if tenant.current.get(None) is None:
         return
-    conn().execute("INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                   (dt.datetime.now().isoformat(timespec="milliseconds"), kind, engine, device, ms, error, audio_s, sent_s,
-                    prompt_tokens, completion_tokens))
+    at = time.time()
+    stamp = dt.datetime.fromtimestamp(at).isoformat(timespec="milliseconds")
+    event = secrets.token_hex(16)
+    # A provider attempt is a submission, not an invoice or a new user operation.
+    submitted = [engine] if attempts is None else attempts
+    def millis(value):
+        return None if value is None else max(0, round(1000 * value))
+    with tx() as c:
+        c.execute("INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                  (stamp, kind, engine, device, ms, error, audio_s, sent_s, prompt_tokens, completion_tokens))
+        c.execute("INSERT INTO call_usage(id,operation,at_ms,kind,engine,attempts,providers,ok,latency_ms,"
+                  "audio_ms,sent_ms,input_tokens,output_tokens) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (event, operation or event, int(at * 1000), kind, engine, len(submitted), json.dumps(submitted),
+                   int(error is None), ms, millis(audio_s), millis(sent_s), prompt_tokens, completion_tokens))
+
+
+def usage_totals(start_ms: int, end_ms: int | None = None) -> dict:
+    """All operations in this tenant's measured interval. Do not extrapolate counts from legacy records."""
+    row = conn().execute(
+        "SELECT COUNT(DISTINCT operation), COUNT(*), COALESCE(SUM(attempts),0), COALESCE(SUM(1-ok),0),"
+        " COALESCE(SUM(sent_ms * CASE WHEN engine IN ('qwen-stream','volc') THEN min(1,attempts) ELSE attempts END),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),"
+        " MIN(at_ms), MAX(at_ms) FROM call_usage WHERE at_ms>=? AND at_ms<?",
+        (start_ms, end_ms if end_ms is not None else 2**63 - 1)).fetchone()
+    return dict(zip(("operations","calls","attempts","failures","submitted_ms","input_tokens","output_tokens",
+                     "first_ms","last_ms"), row))
 
 
 def calls(lo: str) -> list[dict]:
@@ -3270,9 +3311,9 @@ def invalidate_episodes_for_convs(conv_ids, c: sqlite3.Connection) -> list[dict]
         for mid in member_ids:
             put_kv(f"episode_checked:{mid}", None, c)
         if ep.get("start"):
-            affected_days.add(ep["start"][:10])
+            affected_days.add(ep["start"])
         if ep.get("end"):
-            affected_days.add(ep["end"][:10])
+            affected_days.add(ep["end"])
         rec = {"id": ep_id, "member_ids": member_ids}
         invalidated.append(rec)
         if (cur_t := tenant.current.get(None)) is not None:
@@ -3573,14 +3614,14 @@ def delete_conversation(conv_id: str) -> dict | None:
             ).fetchall()
         ]
         invalidated_episodes = invalidate_episodes_for_convs(all_ids, t)
-        ep_days: set[str] = set()
+        ep_times: set[str] = set()
         if linked_ep_ids:
             ep_ph = ",".join("?" * len(linked_ep_ids))
             for r in t.execute(f"SELECT start, end FROM episodes WHERE id IN ({ep_ph})", linked_ep_ids).fetchall():
                 if r[0]:
-                    ep_days.add(r[0][:10])
+                    ep_times.add(r[0])
                 if r[1]:
-                    ep_days.add(r[1][:10])
+                    ep_times.add(r[1])
             counts["episode_members"] = t.execute(
                 f"DELETE FROM episode_members WHERE episode_id IN ({ep_ph}) OR conv_id IN ({id_ph})",
                 [*linked_ep_ids, *all_ids],
@@ -3806,7 +3847,9 @@ def delete_conversation(conv_id: str) -> dict | None:
         counts["conversations"] = t.execute(f"DELETE FROM conversations WHERE id IN ({id_ph})", all_ids).rowcount
 
         # Purge cached kv['recap:{day}'] for affected days (and any recap referencing deleted IDs) so 0 deleted text survives
-        affected_days = {start_iso[:10], end_iso[:10]} | ep_days
+        from alldayrec import account_time
+        affected = {start_iso, end_iso} | ep_times
+        affected_days = {stamp[:10] for stamp in affected}
         recaps_cleared = 0
         for rkey, rval in t.execute("SELECT key, value FROM kv WHERE substr(key, 1, 6) = 'recap:'").fetchall():
             day = rkey[6:]
@@ -3817,7 +3860,10 @@ def delete_conversation(conv_id: str) -> dict | None:
                 except (TypeError, ValueError):
                     rdata = None
                 if isinstance(rdata, dict):
-                    hit = any(
+                    if zone := rdata.get("timezone"):
+                        clock = account_time.for_zone(zone)
+                        hit = any(clock.day(stamp) == day for stamp in affected)
+                    hit = hit or any(
                         isinstance(item, dict) and item.get("conv") in deleted_ref_ids
                         for item in (*(rdata.get("highlights") or []), *(rdata.get("todos") or []))
                     )

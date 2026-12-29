@@ -108,3 +108,9 @@ When you hand data to an AI agent over MCP, what other people said in the transc
 ## Optional long-term memory
 
 The per-account `memory_capture` flag defaults to off. Review these changes before opting in. Short exchanges that previously used only the first line as their title can send transcript text to the configured summary model and its fallback. This may increase usage. Records and excerpts are stored in the account database. Built-in Ask can send matching records, revisions and limited transcript excerpts to the question answering model. Extraction and sensitive content filters can make mistakes. This adds no audio destination or MCP tool. Turning this option off stops new memory extraction and use of the memory tool. Existing records remain available through the authorized memory API.
+
+## Sharing an identification or transcription problem
+
+On a server with a feedback recipient, open the menu for one transcript line and select **Report a problem**. Only the description is included by default. You can add the selected sentence. Before sending, check the preview, purpose and retention period. Changing the content resets consent. Sending does not change a transcript, share adjacent conversation lines or attach audio. It does not authorize reuse for model training or a permanent evaluation set.
+
+The copy has an expiry time. The service keeps a separate account link for account deletion. Access stops at expiry and scheduled cleanup removes the copy. Backup retention is managed separately. On a self-hosted server without a recipient, the existing reporting action records an issue in your own account.

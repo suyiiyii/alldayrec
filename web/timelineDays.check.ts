@@ -22,3 +22,14 @@ assert.deepEqual(days[0].continuing, [ep]);
 assert.equal(timelineDays([{ ...night, end: "2027-01-01T00:00:00.000+08:00" }], true).length, 1);
 const duplicate = { ...other, other_recordings: [{ id: night.id, device: "phone" }] };
 assert.deepEqual(timelineDays([duplicate, night], true)[0].continuing, []);
+
+const local = { ...night, start_local: "2027-01-01T08:40:00+09:00", end_local: "2027-01-01T09:05:00+09:00" };
+const [localDay, extra] = timelineDays([local], true);
+assert.equal(localDay.day, "2027-01-01");
+assert.equal(localDay.convs[0]?.start, night.start, "pagination and playback retain the source clock");
+assert.equal(localDay.convs[0]?.id, night.id);
+assert.equal(extra, undefined);
+const midnight = { ...local, end_local: "2027-01-02T00:00:00.000+09:00" };
+assert.equal(timelineDays([midnight], true).length, 1);
+const ongoing = { ...midnight, end_local: "2027-01-02T00:00:01.000+09:00" };
+assert.equal(timelineDays([ongoing], true)[0]?.continuing[0], ongoing);

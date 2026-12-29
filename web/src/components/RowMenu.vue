@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import PersonPicker from "./PersonPicker.vue";
-import { computed, nextTick, ref, useTemplateRef } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from "vue";
 import { useRoute } from "vue-router";
 import { t } from "../i18n";
-import { get, hhmm, hhmmss, post, type Row } from "../lib/api";
+import { ApiError, get, hhmm, hhmmss, onSessionEnd, post, type Row } from "../lib/api";
+import { approvedCopy, checkPolicy, feedbackPath, previewCopy, type FeedbackPolicy } from "../lib/feedback";
 import { copyText } from "../lib/clipboard";
+import { resolveScope } from "../lib/snapshot";
 import { clearSelection, isEditable } from "../lib/selection";
 import { anonymous, speakerLabel } from "../lib/speakers";
 import { setStar, starred } from "../lib/stars";
@@ -14,7 +16,7 @@ import Icon from "./Icon.vue";
 
 // What a long press (or a right click) on a sentence offers, one per page (open(row, x, y, conv)): 复制, 收藏,
 // 纠正说话人, this sentence alone (POST /api/sentences/{id}/speaker; 撤销 for 10 s), and 上报问题 with a note (POST
-// /api/sentences/{id}/report). A phone and the app get a sheet from the bottom, a mouse a small menu at the pointer:
+// locally or, after preview and consent, as a separate text copy). A phone and the app get a sheet from the bottom, a mouse a small menu at the pointer:
 // one modal <dialog> either way, so Escape and a tap outside close it. Every row can be reported; a final row can be
 // starred, its conversation going on too; only a final row of a closed conversation (conv) can be fixed: an open
 // one's rows are all relabelled when it closes. A draft and the sentence being said are copied or reported only.
@@ -47,14 +49,18 @@ function open(r: Row, x: number, y: number, c?: Conv | null) {
 async function place() {
   if (sheet.value) return;
   await nextTick();
-  const r = dlg.value!.getBoundingClientRect();
+  if (!dlg.value?.open) return;
+  const r = dlg.value.getBoundingClientRect();
   at.value = {
     left: Math.max(8, Math.min(x0, innerWidth - r.width - 8)) + "px",
     top: Math.max(8, Math.min(y0, innerHeight - r.height - 8)) + "px",
   };
 }
 const close = () => dlg.value?.close();
-const onClose = () => clearSelection(true);
+function onClose() {
+  clearSelection(true);
+  resetReport();
+}
 const onContextMenu = (e: MouseEvent) => {
   if (!isEditable(e.target)) e.preventDefault();
 };
@@ -131,34 +137,88 @@ async function fix(to: string, person_id?: string, check = false) {
     toast((e as Error).message);
   }
 }
-// 上报问题: what is wrong with this row, kept with the row as it reads now (a draft may be gone by the time it is looked at)
-const note = ref(""),
-  sending = ref(false),
-  box = useTemplateRef<HTMLTextAreaElement>("box");
-async function toReport() {
+// Resolve the destination before collecting consent. A failed preview never falls back to local reports.
+const note = ref(""), selectedText = ref(""), include = ref(false), consent = ref(false);
+const policy = ref<FeedbackPolicy | null>(null);
+const sending = ref(false), reportError = ref("");
+const box = useTemplateRef<HTMLTextAreaElement>("box");
+const preview = computed(() => previewCopy(note.value, selectedText.value, include.value));
+let generation = 0;
+const account = () => resolveScope()?.account ?? "";
+let reportAccount = "";
+function sameAccount() {
+  if (reportAccount === account()) return true;
+  resetReport();
+  close();
+  toast(t("rowMenu.changedSession"));
+  return false;
+}
+function resetReport() {
+  generation++;
+  policy.value = null;
+  note.value = selectedText.value = reportError.value = "";
+  include.value = consent.value = sending.value = false;
+}
+const unsubscribe = onSessionEnd(() => { resetReport(); close(); });
+onBeforeUnmount(() => { unsubscribe(); resetReport(); });
+watch([note, include], () => { consent.value = false; }, { flush: "sync" });
+watch([preview, reportError], () => { if (mode.value === "report") void place(); });
+function toReport() {
+  resetReport();
   mode.value = "report";
-  note.value = "";
-  await place();
-  await nextTick();
-  box.value?.focus();
+  reportAccount = account();
+  selectedText.value = row.value?.text ?? ""; // a live draft may change while the form is open
+  void loadPolicy();
+}
+async function loadPolicy() {
+  if (!sameAccount()) return;
+  const request = ++generation;
+  policy.value = null;
+  reportError.value = "";
+  consent.value = include.value = false;
+  try {
+    const result = checkPolicy(await get<FeedbackPolicy>(feedbackPath));
+    if (request !== generation || !sameAccount()) return;
+    policy.value = result;
+    await place();
+    await nextTick();
+    if (request === generation) box.value?.focus();
+  } catch {
+    if (request === generation) reportError.value = t("rowMenu.policyFailed");
+  }
 }
 async function report() {
-  const r = row.value!,
-    text = note.value.trim();
-  if (!text || sending.value) return;
+  const recipient = policy.value, copy = preview.value, r = row.value;
+  if (!recipient || !copy || sending.value || !r || !sameAccount()) return;
+  const request = generation;
   sending.value = true;
+  reportError.value = "";
   try {
-    await post(`/api/sentences/${encodeURIComponent(r.id)}/report`, {
-      note: text,
-      page: route.path.startsWith("/c/") ? "conversation" : "live", // its conversation: the server's
-      row: r,
-    });
+    if (recipient.mode === "local") {
+      const saved = await post<{ id: number }>(`/api/sentences/${encodeURIComponent(r.id)}/report`, {
+        note: copy.note, page: route.path.startsWith("/c/") ? "conversation" : "live", row: r,
+      });
+      if (!Number.isInteger(saved?.id)) throw new Error();
+    } else {
+      const payload = approvedCopy(recipient, copy, consent.value);
+      if (!payload) return;
+      const saved = await post<{ accepted: boolean }>(feedbackPath, payload);
+      if (saved?.accepted !== true) throw new Error();
+    }
+    if (request !== generation) return;
     close();
-    toast(t("rowMenu.reported"));
+    toast(t(recipient.mode === "local" ? "rowMenu.reported" : "rowMenu.sentForReview"));
   } catch (e) {
-    toast((e as Error).message); // the form stays open with the note
+    if (request !== generation) return;
+    if (e instanceof ApiError && (e.status === 409 || e.status === 403)) {
+      policy.value = null;
+      consent.value = false;
+      reportError.value = t("rowMenu.reviewAgain");
+    } else {
+      reportError.value = t("rowMenu.submitFailed");
+    }
   } finally {
-    sending.value = false;
+    if (request === generation) sending.value = false;
   }
 }
 async function undo(r: Row, id: string, from: string, music?: number) {
@@ -178,15 +238,16 @@ async function undo(r: Row, id: string, from: string, music?: number) {
   <dialog
     ref="dlg"
     class="rowmenu"
-    :class="sheet ? 'sheet' : 'pop'"
+    :class="[sheet ? 'sheet' : 'pop', { reviewing: mode === 'report' }]"
     :style="sheet ? undefined : at"
     :aria-label="t('rowMenu.title')"
-    @click.self="close"
+    @click.self="!sending && close()"
+    @cancel="sending && $event.preventDefault()"
     @close="onClose"
     @contextmenu="onContextMenu"
   >
     <div v-if="row" class="in">
-      <div class="head">
+      <div v-if="mode !== 'report' || policy?.mode === 'local'" class="head">
         <span class="meta">{{ hhmmss(row.start) }} · {{ speakerLabel(row.speaker) }}</span>
         <span class="quote">{{ head }}{{ more ? "…" : "" }}</span>
       </div>
@@ -207,18 +268,45 @@ async function undo(r: Row, id: string, from: string, music?: number) {
         </button>
       </template>
       <form v-else-if="mode === 'report'" class="report" @submit.prevent="report">
-        <textarea
-          ref="box"
-          v-model="note"
-          rows="3"
-          maxlength="2000"
-          :aria-label="t('rowMenu.reportWhat')"
-          :placeholder="t('rowMenu.reportWhat')"
-        ></textarea>
+        <strong>{{ t("rowMenu.report") }}</strong>
+        <p v-if="!policy && !reportError" role="status">{{ t("common.loading") }}</p>
+        <template v-if="policy">
+          <p v-if="policy.mode === 'local'" class="muted">{{ t("rowMenu.localReport") }}</p>
+          <p v-else class="muted">{{ t("rowMenu.reviewPurpose", { days: policy.retention_days }) }}</p>
+          <textarea
+            ref="box"
+            v-model="note"
+            rows="3"
+            maxlength="2000"
+            :disabled="sending"
+            :aria-label="t('rowMenu.reportWhat')"
+            :placeholder="t('rowMenu.reportWhat')"
+          ></textarea>
+          <template v-if="policy.mode === 'text'">
+            <label v-if="selectedText.trim() && selectedText.length <= 4000">
+              <input v-model="include" type="checkbox" :disabled="sending" />
+              {{ t("rowMenu.includeSentence") }}
+            </label>
+            <div class="preview">
+              <strong>{{ t("rowMenu.preview") }}</strong>
+              <p>{{ note.trim() || t("rowMenu.reportWhat") }}</p>
+              <template v-if="include">
+                <strong>{{ t("rowMenu.sentence") }}</strong>
+                <p>{{ selectedText }}</p>
+              </template>
+            </div>
+            <label>
+              <input v-model="consent" type="checkbox" :disabled="sending || !preview" />
+              {{ t("rowMenu.consent") }}
+            </label>
+          </template>
+        </template>
+        <p v-if="reportError" class="bad" role="alert">{{ reportError }}</p>
         <div class="acts">
-          <button type="button" class="btn-ghost" @click="close">{{ t("rowMenu.cancel") }}</button>
-          <button class="btn-primary" :disabled="!note.trim() || sending">
-            {{ t("rowMenu.reportSend") }}
+          <button type="button" class="btn-ghost" :disabled="sending" @click="close">{{ t("rowMenu.cancel") }}</button>
+          <button v-if="!policy && reportError" type="button" class="btn" @click="loadPolicy">{{ t("common.retry") }}</button>
+          <button v-if="policy" class="btn-primary" :disabled="!preview || sending || (policy.mode === 'text' && !consent)">
+            {{ t(policy.mode === "local" ? "rowMenu.saveLocal" : "rowMenu.reportSend") }}
           </button>
         </div>
       </form>
@@ -391,6 +479,14 @@ async function undo(r: Row, id: string, from: string, music?: number) {
   gap: var(--space-2);
   padding: var(--space-2) var(--space-4);
 }
+.pop.reviewing { width: min(390px, 94vw); }
+.reviewing { max-height: 90dvh; overflow-y: auto; }
+.report p { margin: 0; overflow-wrap: anywhere; font-size: var(--fs-sm); }
+.report label { display: flex; align-items: flex-start; gap: var(--space-2); font-size: var(--fs-sm); cursor: pointer; }
+.report input[type="checkbox"] { width: 18px; height: 18px; flex: none; margin: 2px 0; }
+.report .preview { border-radius: var(--radius-sm); padding: var(--space-2); background: var(--bg); }
+.preview strong { font-size: var(--fs-xs); color: var(--muted); }
+.preview p { white-space: pre-wrap; max-height: 14dvh; overflow: auto; }
 .report textarea {
   width: 100%;
   padding: var(--space-2) var(--space-3);

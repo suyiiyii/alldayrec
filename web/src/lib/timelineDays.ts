@@ -17,12 +17,13 @@ export function timelineDays(items: Conversation[], browse: boolean, selected = 
     return byDay.get(day)!;
   };
   for (const c of items) {
-    const first = c.start.slice(0, 10);
+    const first = (c.start_local ?? c.start).slice(0, 10);
     const group = bucket(first);
     group.convs.push(c);
     group.frags += +isFragment(c);
-    const last = c.end.slice(0, 10);
-    if (browse && last > first && (!selected || last <= selected) && !/^00:00:00(?:\.0+)?(?:Z|[+-]\d{2}:?\d{2})?$/.test(c.end.slice(11))) {
+    const end = c.end_local ?? c.end;
+    const last = end.slice(0, 10);
+    if (browse && last > first && (!selected || last <= selected) && !/^00:00:00(?:\.0+)?(?:Z|[+-]\d{2}:?\d{2})?$/.test(end.slice(11))) {
       bucket(last).continuing.push(c);
     }
   }

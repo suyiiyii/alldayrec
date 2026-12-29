@@ -15,6 +15,7 @@ import Skeleton from "../components/Skeleton.vue";
 import UpdatingBar from "../components/UpdatingBar.vue";
 import VoiceCheck from "../components/VoiceCheck.vue";
 import { t } from "../i18n";
+import { accountZone } from "../lib/accountTime";
 import { timelineDays } from "../lib/timelineDays";
 import { foldRecordings, invalidateRecording } from "../lib/recordings";
 import { clipAnswer, reportMail, reportTo } from "../lib/app";
@@ -120,7 +121,7 @@ const next = computed(() =>
       )
     : null,
 );
-const yesterday = shiftDay(today(), -1);
+const yesterday = computed(() => shiftDay(today(), -1));
 
 // 问 AI: the words in the search box (or the sheet's) as a question (POST /api/ask, 10-30 s); [c…] in the answer link
 // to the conversation, [c… HH:MM:SS] to that sentence in its transcript. The answer is kept for the tab: back from a
@@ -220,7 +221,7 @@ function talkFailed(why: string, mic: boolean) {
 // there till the page is full or nothing is left
 async function search(before: string, beforeId = "") {
   const out: Conversation[] = [];
-  let b = before || (day.value ? shiftDay(day.value, 1) + "T00:00:00" : "");
+  let b = before || (day.value ? shiftDay(day.value, 1) : "");
   for (;;) {
     const [cs, h] = await getWithHeaders<Conversation[]>("/api/search", {
       q: q.value,
@@ -329,16 +330,20 @@ const feed = (g: (typeof days.value)[number]) =>
 // stretches too, today's again with each reload of the list
 watch(days, (ds) => {
   if (q.value || tag.value || sound.value) return;
+  const zone = accountZone.value;
   for (const { day: d } of ds)
     if (d === today() || !(d in gaps.value))
-      get<PhoneSpan[]>("/api/phone-spans", { since: d + "T00:00:00", until: shiftDay(d, 1) + "T00:00:00" })
-        .then((ss) => (gaps.value[d] = ss.filter((s) => s.kind === "mic" && s.from.startsWith(d)))) // on the day it began
+      get<PhoneSpan[]>("/api/phone-spans", { since: d, until: shiftDay(d, 1) })
+        .then((ss) => {
+          if (accountZone.value === zone)
+            gaps.value[d] = ss.filter((s) => s.kind === "mic" && (s.from_local ?? s.from).startsWith(d));
+        })
         .catch(() => {});
   for (const { day: d } of ds)
     if (d < today() && !(d in recaps.value)) {
       recaps.value[d] = null;
       get<Recap | null>("/api/recap", { date: d })
-        .then((r) => (recaps.value[d] = r))
+        .then((r) => { if (accountZone.value === zone) recaps.value[d] = r; })
         .catch(() => {});
     }
 });
@@ -347,6 +352,13 @@ let timer = 0;
 watch(q, () => {
   clearTimeout(timer);
   timer = window.setTimeout(sync, 300);
+});
+watch(accountZone, () => {
+  recaps.value = {};
+  gaps.value = {};
+  loadDue();
+  void loadCalendar(true).catch(() => {});
+  void restart();
 });
 watch([tag, sound, day, sort], sync);
 watch(day, () => window.scrollTo(0, 0));
@@ -406,7 +418,8 @@ function spy() {
       find.value?.getBoundingClientRect().bottom ?? 0,
       pull.value?.getBoundingClientRect().bottom ?? 0,
     ) + 8;
-  let d = items.value[0]?.start.slice(0, 10) ?? day.value;
+  const first = items.value[0];
+  let d = (first?.start_local ?? first?.start)?.slice(0, 10) ?? day.value;
   for (const el of document.querySelectorAll<HTMLElement>("[data-day]"))
     if (el.getBoundingClientRect().top < edge) d = el.dataset.day!;
   seen.value = d;
@@ -420,14 +433,19 @@ watch(more, (el, old) => {
 });
 // the page's loads (重试 again); only the list's failure is said: the socket pushes the status every 2 s, and the
 // calendar only marks the picker's days
-async function init() {
+function loadDue() {
+  const zone = accountZone.value;
   get<Due[]>("/api/todos/due").then(
     (d) => {
+      if (zone !== accountZone.value) return;
       due.value = d;
       saveSnapshot();
     },
     () => {},
   );
+}
+async function init() {
+  loadDue();
   get<Record<string, number>>("/api/tags").then(
     (ts) => {
       tags.value = Object.entries(ts).slice(0, 40);
@@ -698,7 +716,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
         </template>
         <RouterLink v-for="c in g.continuing" :key="'carry-' + c.id" class="continuation" :to="convPath(c.id, c.kind)">
           <Icon name="chevron-right" :size="16" />
-          <span>{{ t("timeline.continued", { time: hhmm(c.end) }) }}</span>
+          <span>{{ t("timeline.continued", { time: hhmm(c.end_local ?? c.end) }) }}</span>
           <strong>{{ c.summary?.title || t("convItem.untitled") }}</strong>
         </RouterLink>
       </section>

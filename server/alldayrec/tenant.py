@@ -77,6 +77,14 @@ LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 LOCK = threading.RLock()
 
 
+@dataclass(frozen=True)
+class ChatOptions:
+    """Optional transport settings injected by a host for this tenant's configured chat endpoints."""
+    endpoints: tuple[str, ...]
+    headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    attempts: int = 1
+
+
 @dataclass(eq=False)
 class Tenant:
     id: str     # the metrics' instance label, the logs' tag
@@ -134,6 +142,7 @@ class Tenant:
     mcp_active: dict = field(default_factory=dict)  # active calls by link id; concurrent readers share the gate
     summaries: tuple = None                         # (send, receive): its conversations waiting for a summary
     todo_gate_sem: anyio.Semaphore | None = None    # summaries._gate_background: caps concurrent background todo_gate calls
+    recap_lock: anyio.Lock | None = None  # serializes scheduled and manual writes within this account
     episode_lock: anyio.Lock | None = None          # episodes.py: serializes L2 Episode evaluation per tenant
     invalidated_episodes: list = field(default_factory=list)  # db.invalidate_episodes_for_convs: pending WS episode_unmerged broadcasts
     late_queued: set[str] = field(default_factory=set)  # dirty late summaries already queued/in flight
@@ -149,6 +158,8 @@ class Tenant:
     stopped: anyio.Event | None = None              # set once run_tenant exits and releases its tasks
     closed: bool = False                            # set under LOCK when unregistering to reject racing WS accepts
     _start_error: BaseException | None = None       # captured startup failure from run_tenant without crashing lifespan
+
+    chat_options: ChatOptions | None = field(default=None, repr=False)
 
     def __post_init__(self):
         self.data, self.recordings = Path(self.data), Path(self.recordings)
@@ -313,6 +324,7 @@ def from_config(cfg: dict | Tenant, *, default_lang: str | None = None) -> Tenan
         lang=lang,
         db=Path(db_path) if db_path is not None else None,
         todo_gate=todo_gate,
+        chat_options=cfg.get("chat_options") if isinstance(cfg.get("chat_options"), ChatOptions) else None,
         **flags,
     )
 

@@ -378,9 +378,10 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                             if label in vectors:
                                 put_voice(t, voice_record(rec["id"], label, vectors[label], group["sentences"], device, sampled.get(label)))
                         changed.append(rec)
-                        stale_days[rec["id"]] = {rec["start"][:10], rec["end"][:10]}
+                        stale_days[rec["id"]] = {rec["start"], rec["end"]}
                     continue
                 early, *later = cs
+                original_times = {stamp for prior in cs for stamp in (prior["start"], prior["end"])}
                 new_ids = {r["id"] for r in kept}
                 for c in cs:
                     for label, e in existing_vectors.get(c["id"], {}).items():
@@ -420,8 +421,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                     t.execute("UPDATE voices SET n = ?, speech_s = ? WHERE conv = ? AND label = ?",
                               (len(labeled), sum(db.seconds(r) for r in labeled), early["id"], label))
                 changed.append(early)
-                stale_days[early["id"]] = ({early["start"][:10], early["end"][:10]}
-                                           | {d for c in later for d in (c["start"][:10], c["end"][:10])})
+                stale_days[early["id"]] = original_times | {early["start"], early["end"]}
         if changed or removed:
             db.invalidate_episodes_for_convs([c["id"] for c in changed] + list(removed), t)
         for c in changed:
@@ -432,7 +432,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
             db.put_kv(f"late_summary:{c['id']}", True, t)
             # Regenerate only affected days. A short fragment can carry a commitment when capture is enabled.
             if T().memory_capture or (c.get("speech_s") or 0) >= MIN_SPEECH_S:
-                db.stale_recaps(stale_days.get(c["id"]) or {c["start"][:10], c["end"][:10]}, t)
+                db.stale_recaps(stale_days[c["id"]], t)
         db.record_processed(t, device, subtract(remaining, bad), "late")
         if not undecodable(t, current, remaining, bad):
             t.execute("UPDATE late_spans SET status = 'done', done_ms = ?, note = NULL WHERE id = ?",

@@ -9,11 +9,13 @@ import json
 import logging
 import re
 import time
+import secrets
 import urllib.error
 
 import anyio
 import anyio.to_thread
 
+from alldayrec import account_time
 from alldayrec import db
 from alldayrec import local_asr
 from alldayrec import memory
@@ -119,6 +121,7 @@ def _with_notes(row: dict, notes: dict) -> dict:
 def digest(convs: list[dict], *, grouped=False) -> str:
     """Conversations by their summaries, each headed by its [id] and time (the model cites the ids); none without one."""
     actions = TodoContext()
+    clock = account_time.clock()
     convs = [c for c in convs if (c.get("summary") or {}).get("status") == "done" and c["summary"].get("title")]
     if not grouped:
         convs = simultaneous.observations(convs)
@@ -126,7 +129,8 @@ def digest(convs: list[dict], *, grouped=False) -> str:
     parts = []
     for c in convs:
         s = c.get("summary") or {}
-        lines = [f"## [{c['id']}] {c['start'][:16].replace('T', ' ')}–{c['end'][11:16]} {s['title']}"
+        start, end = clock.local(c["start"])[0], clock.local(c["end"])[0]
+        lines = [f"## [{c['id']}] {start[:16].replace('T', ' ')}–{end[11:16]} {s['title']}"
                  f"（参与：{'、'.join(c['participants']) or '—'}）", s.get("summary") or ""]
         if s.get("topics"):  # the summary is one sentence (prompt v11): what else was talked about
             lines.append("- 议题：" + "；".join(f"{x.get('title') or ''}（{'；'.join(x['points'])}）" if x.get("points") else str(x.get("title") or "")
@@ -148,9 +152,10 @@ def digest(convs: list[dict], *, grouped=False) -> str:
 
 # tools: thin views of db, small enough to send back
 
-def _brief(c: dict) -> dict:
+def _brief(c: dict, clock=None) -> dict:
     s = c.get("summary") or {}
-    return {"id": c["id"], "start": c["start"][:16], "end": c["end"][11:16],
+    clock = clock or account_time.clock()
+    return {"id": c["id"], "start": clock.local(c["start"])[0][:16], "end": clock.local(c["end"])[0][11:16],
             "participants": c["participants"], "title": s.get("title"), "summary": s.get("summary")}
 
 
@@ -178,8 +183,9 @@ def t_search(q="", after="", before="", who="", tag="", limit=20, sort="time", e
     if sort_mode not in ("time", "relevance"):
         raise ValueError("sort 只能是 time 或 relevance")
     from alldayrec import episodes
+    clock = account_time.clock()
     found = episodes.search_with_episodes(
-        q, tag, who, after, before, max(1, min(int(limit), 40)),
+        q, tag, who, clock.boundary(after), clock.boundary(before), max(1, min(int(limit), 40)),
         local=True, sort=sort_mode, exact=bool(exact), with_sound_tags=False,
     )
     out = []
@@ -189,7 +195,7 @@ def t_search(q="", after="", before="", who="", tag="", limit=20, sort="time", e
             txt = _clean_text(h.get("text") or "")
             if txt:
                 snip = txt[:SEARCH_HIT_CHARS] + ("…" if len(txt) > SEARCH_HIT_CHARS else "")
-                hits.append(f"[{c['id']} {h['start'][11:19]}] {h.get('speaker') or 'S?'}: {snip}")
+                hits.append(f"[{c['id']} {clock.local(h['start'])[0][11:19]}] {h.get('speaker') or 'S?'}: {snip}")
                 break  # 1 compact hit per conversation to keep tool_chars low
         out.append({**b, "hits": hits} if hits else b)
     return out
@@ -198,23 +204,21 @@ def t_search(q="", after="", before="", who="", tag="", limit=20, sort="time", e
 def briefs(cs: list[dict]) -> list[dict]:
     """Search results as the tools give them: the brief, the summary's first 160 characters, the tags."""
     notes = decision_notes(cs)
-    return [_with_notes({**_brief(c), "summary": ((c["summary"] or {}).get("summary") or "")[:160],
+    clock = account_time.clock()
+    return [_with_notes({**_brief(c, clock), "summary": ((c["summary"] or {}).get("summary") or "")[:160],
                          "tags": (c["summary"] or {}).get("tags")}, notes) for c in cs]
 
 
 def t_day(date):
     """The day's conversations by their start, and how many: the model miscounts a long list."""
-    from alldayrec import episodes
-    cs = db.conversations(date[:10], _next_day(date))
-    if episodes.enabled():
-        cs = episodes.fold_day_conversations(cs)
-    cs = simultaneous.observations(cs)
+    clock = account_time.clock()
+    cs, _ = simultaneous.daily(*clock.bounds(date[:10]))
     actions, notes = TodoContext(), decision_notes(cs)
     items = []
     for c in cs:
         todos = [f"{t.get('text')}（{t['status_note']}）" for _, t in actions.rows(c)]
         decisions = [d.get("text") for d in (c["summary"] or {}).get("decisions") or [] if not d.get("unsupported")]
-        item = _with_notes({**_brief(c), "todos": todos, "decisions": decisions}, notes)
+        item = _with_notes({**_brief(c, clock), "todos": todos, "decisions": decisions}, notes)
         if c.get("other_recordings"):
             item["other_recordings"] = c["other_recordings"]
         items.append(item)
@@ -244,7 +248,7 @@ def t_conversation(id, with_transcript=True):
                 ms = db.summary(mc["id"]) or {}
                 rows = [{**r, "text": _clean_text(r["text"])} if r.get("text") else r
                         for r in db.conversation_sentences(mc)]
-                t_part = summary.transcript(rows, T().media_view and ms)
+                t_part = summary.transcript(rows, T().media_view and ms, display=True)
                 if t_part:
                     parts.append(t_part)
             t = "\n".join(parts)
@@ -261,7 +265,7 @@ def t_conversation(id, with_transcript=True):
     if with_transcript:
         rows = [{**r, "text": _clean_text(r["text"])} if r.get("text") else r
                 for r in db.conversation_sentences(c)]
-        t = summary.transcript(rows, T().media_view and s)
+        t = summary.transcript(rows, T().media_view and s, display=True)
         out["transcript"] = t[:TRANSCRIPT_CHARS] + (f"\n…（截断，共 {len(t)} 字）" if len(t) > TRANSCRIPT_CHARS else "")
     return _with_notes(out, decision_notes([c]))
 
@@ -306,7 +310,9 @@ def t_todos(after, before, owner=""):
             lo = (dt.date.fromisoformat(after[:10]) - dt.timedelta(days=1)).isoformat()
         except (ValueError, OverflowError):
             pass
-    cs = db.conversations(lo, before)
+    clock = account_time.clock()
+    cs = db.conversations(clock.boundary(lo), clock.boundary(before))
+    after, before = clock.boundary(after), clock.boundary(before)
     if folded:
         cs = episodes.fold_day_conversations(cs, include_continuing=True)
     fields = ("owner", "to", "text", "due", "due_certainty", "quote", "status_note")
@@ -320,15 +326,14 @@ def t_todos(after, before, owner=""):
                 at = c["start"]
             if (after and at < after) or (before and at >= before):
                 continue
-            result.append({"id": c["id"], "date": at[:16], **{k: t.get(k) for k in fields}, "todo_id": i})
+            result.append({"id": c["id"], "date": clock.local(at)[0][:16], **{k: t.get(k) for k in fields}, "todo_id": i})
     return result[:80]
 
 
 def t_calendar(month):
     """Per day: conversations and speech minutes, as the calendar page counts them."""
     return {d: {"conversations": n, "speech_min": round(s / 60, 1)}
-            for d, n, s in db.conn().execute("SELECT substr(start, 1, 10), count(*), coalesce(sum(speech_s), 0) "
-                                             "FROM conversations WHERE start LIKE ? GROUP BY 1", (month[:7] + "%",))}
+            for d, n, s in account_time.clock().counts(month=month[:7])}
 
 
 def t_grep(q, after="", before="", limit=10, around=2, exact=False, sort="relevance"):
@@ -339,10 +344,13 @@ def t_grep(q, after="", before="", limit=10, around=2, exact=False, sort="releva
     sort_mode = sort or "relevance"
     if sort_mode not in ("relevance", "time"):
         raise ValueError("sort 只能是 relevance 或 time")
-    rs = db.search_sentences(q, after=after, before=before, limit=limit, sort=sort_mode, exact=bool(exact), local=True)
+    clock = account_time.clock()
+    rs = db.search_sentences(q, after=clock.boundary(after), before=clock.boundary(before), limit=limit, sort=sort_mode, exact=bool(exact), local=True)
     if not rs:
         return "没有找到匹配的句子"
     windows = db.context_windows([r["rowid"] for r in rs], before_n=around, after_n=around)
+    rs = clock.display_rows(rs)
+    windows = [clock.display_rows(win) for win in windows]
     if around == 0:
         lines = []
         for r, win in zip(rs, windows):
@@ -368,13 +376,14 @@ def _resolve_conv_time(c: dict, hms_raw: str) -> str | None:
     if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
         raise ValueError(f"时间格式不对：{hms_raw!r}")
     hms = f"{hh:02d}:{mm:02d}:{ss:02d}"
-    lo, hi = c["start"][:19], c["end"][:19]
+    clock = account_time.clock()
+    lo, hi = clock.local(c["start"])[0][:19], clock.local(c["end"])[0][:19]
     d = dt.date.fromisoformat(lo[:10])
     d_end = dt.date.fromisoformat(hi[:10])
     while d <= d_end:
         cand = f"{d.isoformat()}T{hms}"
         if lo <= cand <= hi:
-            return cand
+            return clock.wall(cand)
         d += dt.timedelta(days=1)
     return None
 
@@ -416,6 +425,7 @@ def t_window(id="", at="", before=8, after=8):
             if _clean_text(r.get("text") or "")]
     if not rows:
         return {"error": "没有找到对应的原文"}
+    rows = account_time.clock().display_rows(rows)
     anchor = next((r for r in rows if r.get("hit")), rows[0])
     anchor_day = anchor["start"][:10]
     return f"{anchor_day}（共 {len(rows)} 句）\n" + "\n".join(_fmt_window_line(w, anchor_day) for w in rows)
@@ -477,9 +487,11 @@ MEMORY_GUIDE = """
 
 
 def system(now: dt.datetime) -> str:
+    clock = account_time.clock()
+    now = clock.now(now)
     lo = (now.date() - dt.timedelta(days=DIGEST_DAYS - 1)).isoformat()
     terms = summary.terms_line()  # a name the transcript misheard: searched for as listed too
-    convs = db.conversations(lo, _next_day(now.date().isoformat()))
+    convs = db.conversations(clock.boundary(lo), clock.boundary(_next_day(now.date().isoformat())))
     if db.episodes_enabled():
         from alldayrec import episodes
         convs = episodes.fold_day_conversations(convs)
@@ -493,6 +505,23 @@ def sources(answer: str) -> list[dict]:
     """The conversations (or active L2 episodes) the answer cites, in order, those that exist (a device suffix the
     model added or broke is dropped); a citation of one sentence ([id HH:MM:SS], kept by checked) once more with `at`,
     that sentence's start, and `ref`, the citation as written."""
+    clock = account_time.clock()
+
+    def anchor(members, hms):
+        if not hms:
+            return None
+        matches = []
+        for member in members:
+            if not member:
+                continue
+            for row in db.conversation_sentences(member):
+                local, warning = clock.local(row["start"])
+                if local[11:19] == hms:
+                    if warning or matches:
+                        return None
+                    matches.append(row["start"])
+        return matches[0] if matches else None
+
     out = {}
     ep_on = db.episodes_enabled()
     for m in re.finditer(f"{AT.pattern}|({ID.pattern})", answer):
@@ -500,24 +529,14 @@ def sources(answer: str) -> list[dict]:
         ep = (db.episode(x) or db.episode(x.split("-")[0])) if ep_on else None
         if ep and ep.get("status") == "active":
             if (ep["id"], hms) not in out:
-                at = None
-                if hms:
-                    for mid in ep.get("member_ids") or []:
-                        mc = db.conversation(mid)
-                        if not mc:
-                            continue
-                        at = next((r["start"] for r in db.conversation_sentences(mc)
-                                   if r["start"][11:19] == hms), None)
-                        if at:
-                            break
+                at = anchor((db.conversation(mid) for mid in ep.get("member_ids") or []), hms)
                 out[ep["id"], hms] = {"id": ep["id"], "kind": "episode", "start": ep["start"],
                                       "title": (ep.get("summary") or {}).get("title"),
                                       **({"at": at, "ref": m[0]} if at else {})}
             continue
         c = db.conversation(x) or db.conversation(x.split("-")[0])
         if c and (c["id"], hms) not in out:
-            at = next((r["start"] for r in db.conversation_sentences(c)
-                       if r["start"][11:19] == hms), None) if hms else None
+            at = anchor([c], hms)
             out[c["id"], hms] = {"id": c["id"], "start": c["start"], "title": (db.summary(c["id"]) or {}).get("title"),
                                  **({"at": at, "ref": m[0]} if at else {})}
     return list(out.values())
@@ -633,6 +652,7 @@ def run_tool(name: str, args: str) -> tuple[str, object]:
 
 async def call(msgs: list[dict], **extra) -> dict:
     """summary.call, once more after a 429 (the relay's accounts rate-limit for a while): Retry-After seconds, at most 30."""
+    extra["_operation"] = secrets.token_hex(16)
     try:
         return await summary.call(msgs, timeout=120, kind="ask", **extra)
     except urllib.error.HTTPError as e:

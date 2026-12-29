@@ -14,9 +14,11 @@ import logging
 import os
 import re
 import time
+import secrets
 import urllib.error
 from decimal import Decimal
 
+from alldayrec import account_time
 from alldayrec import db
 from alldayrec import net
 from alldayrec import tenant
@@ -82,7 +84,7 @@ detached_spans 是语义哨兵：仅当这段对话另有主线活动（如现�
 媒体里的声音即使有姓名也不是现场参与人；媒体里的话不是任何在场的人说的：不进 people、todos、decisions、topics，不要写成「我」说的或做的。
 所有说话人对 AI 说的话只进 ai_requests，不进 todos、decisions、people、topics；ai_requests 每句请求各一条，即使同一说话人在同一个 ai_spans 段内连续请求也不合并；每条保留该句说话人的主体和原句时间，不把其他标签改成「我」。夹在 AI 请求之间的对人说话和人类回应，仍按人的对话提取。todos 只收人要做的事：我答应别人的、别人答应的、明确接受的委托、我明确承诺要做的。
 todos 的 owner 是要去做这件事的人，不是说这句话的人：我答应替对方做的事，owner 是「我」、to 是对方；在场的 S1 接受我的委托，owner 是 S1、to 是「我」。仅被询问、收到请求或未拒绝均不足以表明接受。
-due_date 不要自己推算：相对的说法只从最后附的日期表里选（表里写了每天是星期几、本周还是下周），今天、今晚是表里的今天，现在、立刻、马上、待会儿、等下这类即时说法不给 due_date（写 null，不是今天），明天、后天、周五、下周一、下下周三按表里的星期和周次找；原句的时间比开始时间早，说明过了午夜，那句话是第二天说的，从表里的下一天算起。说了几月几号的照写。「X 之前」「X 之内」取最后一天，「X 之后」取之后的第一天（国庆之后 = 国庆假期结束后的第一天）。说不出是哪一天（过几天、以后、有空、下周、最近）或者 due 是 null 时写 null，不要猜。
+due_date 不要自己推算：相对的说法只从最后附的日期表里选（表里写了每天是星期几、本周还是下周），今天、今晚是表里的今天，现在、立刻、马上、待会儿、等下这类即时说法不给 due_date（写 null，不是今天），明天、后天、周五、下周一、下下周三按表里的星期和周次找；有当地日期对照时，今天、明天以原句对应的当地日期为准。没有对照时，原句的时间比开始时间早，说明过了午夜，那句话是第二天说的，从表里的下一天算起。说了几月几号的照写。「X 之前」「X 之内」取最后一天，「X 之后」取之后的第一天（国庆之后 = 国庆假期结束后的第一天）。说不出是哪一天（过几天、以后、有空、下周、最近）或者 due 是 null 时写 null，不要猜。
 只是讨论过、提到过的日期（那天是周三、上次 5 号去的、周五有个会）不是待办的截止，due 和 due_date 都写 null；这条只管日期，不改变哪些话算待办。due_certainty 只说截止的日子有多确定：说定了那天做完写 confirmed，「大概」「争取」「尽量」「看情况」这类没说死的写 tentative。它不放宽哪些话算待办：没人答应的提议、对 AI 的吩咐照旧不是待办。
 任何说话人对 AI 助手的吩咐（帮我查、改、跑、开分支、合并、部署、派人去调研……）说得再像吩咐人，也只进 ai_requests，不是任何人的待办。这种话前后没有人用人的口吻接话，常常是一个人连着说一长段；其他标签也可能在对 AI 说话，仍按该标签或姓名记录主体，不据语气改写成「我」。
 people 只列在这段里说了实质内容的标签（观点、信息、经历、提问、表态），「我」在最前；S?、只有附和的、只说了一两句零碎话（问一句、喊人、接一句玩笑、递东西）的都不列。人多的闲聊挑主要说话的几个，一般不超过 8 个。按这个人自己的话写，不要写成别人对他的评价。
@@ -180,7 +182,8 @@ def media_suffix(kind: str | None) -> str:
     return "（外放）" if kind == "media" else "（广播）" if kind == "broadcast" else ""
 
 
-def transcript(rows: list[dict], s: dict | None | bool = None, summaries: dict[str, dict | None] | None = None) -> str:
+def transcript(rows: list[dict], s: dict | None | bool = None, summaries: dict[str, dict | None] | None = None,
+               *, display=False) -> str:
     """Only what any recording has: who spoke is known, who was spoken to is the model's call. With its summary s,
     per-conversation summaries, or pre-tagged row['media'] (an agent's read, tenant "media_view"): a line played aloud
     or broadcast marked so (外放, 广播). Explicit s=False suppresses media marks even when rows carry a 'media' tag."""
@@ -192,7 +195,11 @@ def transcript(rows: list[dict], s: dict | None | bool = None, summaries: dict[s
         if summaries is not None:
             return media_suffix(media_kind(r, summaries.get(r.get("conv_id"))))
         return media_suffix(r.get("media"))
-    return "\n".join(f'[{r["start"][11:19]}] {r.get("speaker") or "S?"}{tag(r)}: {r["text"]}' for r in rows if r.get("text"))
+    # Media spans and ASR anchors always use the original times, even when readers see a local clock.
+    clock = account_time.clock() if display else None
+    def hms(stamp):
+        return (clock.local(stamp)[0] if clock else stamp)[11:19]
+    return "\n".join(f'[{hms(r["start"])}] {r.get("speaker") or "S?"}{tag(r)}: {r["text"]}' for r in rows if r.get("text"))
 
 
 def failover(e: Exception) -> bool:
@@ -202,7 +209,7 @@ def failover(e: Exception) -> bool:
     return isinstance(e, (TimeoutError, urllib.error.URLError))
 
 
-async def call(messages: list[dict], timeout: int = 300, kind: str = "summary", on_delta=None, **extra) -> dict:
+async def call(messages: list[dict], timeout: int = 300, kind: str = "summary", on_delta=None, *, _operation=None, **extra) -> dict:
     """One chat call, extra fields as they are (tools, response_format): the raw response; raises on HTTP errors. Kept
     in the calls table as `kind` (summary, split, hints, profile, recap, resolve, live, ask): time, tokens, the error, never the text;
     a call cut off (the task cancelled) too, as CancelledError. on_delta: streamed (stream: true), each piece of the
@@ -211,22 +218,23 @@ async def call(messages: list[dict], timeout: int = 300, kind: str = "summary", 
     a streamed reply has begun (its pieces are out)."""
     env = lambda k: kind == "ask" and os.environ.get("ASK_" + k) or os.environ[k]
     more = json.loads(os.environ.get("ASK_LLM_EXTRA") or "{}") if kind == "ask" else {}  # the ask endpoint's own fields
+    operation = _operation or secrets.token_hex(16)
     started = False
     async def piece(text):
         nonlocal started
         started = True
         await on_delta(text)
     try:
-        return await _call(env("LLM_BASE_URL"), env("LLM_API_KEY"), env("LLM_MODEL"), "", messages, timeout, kind, on_delta and piece, {**more, **extra})
+        return await _call(env("LLM_BASE_URL"), env("LLM_API_KEY"), env("LLM_MODEL"), "", messages, timeout, kind, on_delta and piece, {**more, **extra}, operation=operation)
     except Exception as e:
         fb = [os.environ.get(f"LLM_FALLBACK_{k}") for k in ("BASE_URL", "API_KEY", "MODEL")]
         if not all(fb) or started or not failover(e):
             raise
         log.warning("llm %s: %s, once more on the fallback provider", kind, type(e).__name__)
-        return await _call(*fb, "fallback:", messages, timeout, kind, on_delta, extra)
+        return await _call(*fb, "fallback:", messages, timeout, kind, on_delta, extra, operation=operation)
 
 
-async def _call(base: str, key: str, model: str, mark: str, messages, timeout, kind, on_delta, extra) -> dict:
+async def _call(base: str, key: str, model: str, mark: str, messages, timeout, kind, on_delta, extra, *, operation=None) -> dict:
     """One endpoint's chat call (call), its calls row's engine mark + model."""
     req = {"model": model, "messages": messages, **extra}
     if on_delta:
@@ -234,11 +242,36 @@ async def _call(base: str, key: str, model: str, mark: str, messages, timeout, k
     t, usage, err = time.perf_counter(), {}, None
     url, body = base.rstrip("/") + "/chat/completions", json.dumps(req).encode()
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    options = getattr(tenant.current.get(None), "chat_options", None)
+    retries = 1
+    if options and base.rstrip("/") in options.endpoints:
+        retries = max(1, options.attempts)
+        reserved = {key.lower() for key in headers}
+        headers.update((k, v) for k, v in options.headers if k.lower() not in reserved)
+    submitted = []
+    received = False
+
+    async def lines():
+        nonlocal received
+        async for line in net.lines("POST", url, timeout, content=body, headers=headers):
+            received = True
+            yield line
     try:
-        if on_delta:
-            out = await stream_reply(net.lines("POST", url, timeout, content=body, headers=headers), on_delta)
-        else:
-            out = json.loads((await net.request("POST", url, timeout, content=body, headers=headers)).content)
+        for attempt in range(retries):
+            submitted.append(mark + model)
+            try:
+                if on_delta:
+                    out = await stream_reply(lines(), on_delta)
+                else:
+                    out = json.loads((await net.request("POST", url, timeout, content=body, headers=headers)).content)
+                break
+            except urllib.error.HTTPError:
+                raise  # an HTTP response is not a transport failure
+            except urllib.error.URLError:
+                if received or attempt + 1 >= retries:
+                    raise
+                import anyio
+                await anyio.sleep(0.3 * (attempt + 1))
         usage = out.get("usage") or {}
         return out
     except BaseException as e:
@@ -246,7 +279,8 @@ async def _call(base: str, key: str, model: str, mark: str, messages, timeout, k
         raise
     finally:
         db.add_call(kind, mark + model, None, round((time.perf_counter() - t) * 1000), err,
-                    prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"))
+                    prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
+                    operation=operation, attempts=submitted)
 
 
 async def stream_reply(lines, on_delta) -> dict:
@@ -288,10 +322,28 @@ def capturing() -> bool:
     return bool(getattr(tenant.current.get(None), "memory_capture", False))
 
 
+def date_map(rows: list[dict]) -> str:
+    """Show local date changes without changing the HH:MM:SS keys used by all extractors."""
+    clock = account_time.clock()
+    if not clock.account:
+        return ""
+    lines = []
+    previous = None
+    for r in rows:
+        stamp = r["start"]
+        local, warning = clock.local(stamp)
+        key = local[:10], local[-6:], stamp[:10], warning
+        if key != previous:
+            lines.append(f"从原文 [{stamp[11:19]}] 起，当地 {local[:19]}{local[-6:]}" + ("（时刻有歧义，不推算日期）" if warning else ""))
+            previous = key
+    return (f"\n当地日期对照（{clock.name}）。相对日期按下列当地日期推算。"
+            "所有引用、at、from、to、start 照抄方括号内的原始时钟。\n" + "\n".join(lines))
+
+
 def instructions(known_tags: list[str], start: str, todos: str = "", terms: str = "") -> str:
     """SYSTEM, the tags in use, the hotwords (terms: terms_line), the todo context (todo_context), the day the
     conversation started (start: its ISO start), which due_date counts from, and the language to write in."""
-    d = dt.datetime.fromisoformat(start)
+    d = dt.datetime.fromisoformat(account_time.clock().local(start)[0])
     rules = MEDIA_SYSTEM if T().media_view else SYSTEM
     if capturing():
         from alldayrec import memory_extract
@@ -590,7 +642,7 @@ async def summarize(conv: dict, rows: list[dict], known_tags: list[str] = ()) ->
     if not rows or (short and not short_note):
         first = next((r["text"] for r in rows if r.get("text")), "")
         return {**base, "status": "done", "model": None, "title": first[:20], "summary": "", **{k: [] for k in lists()}}
-    todos = todo_context(conv) + short_note
+    todos = todo_context(conv) + short_note + date_map(rows)
     # only a hint: the phone cannot tell its media from people talking over it, the model splits as media_spans says
     note = "".join(f"\n（手机报告：{x['from'][11:19]} 到 {x['to'][11:19]} 它在外放音乐或视频；这段里在场的人说的话照常算）" for x in played(conv, rows))
     return result(conv, rows, *await chat(transcript(rows) + note, list(known_tags), conv["start"], todos))
@@ -640,6 +692,23 @@ def result(conv: dict, rows: list[dict], res: dict, raw: dict, *, episode: bool 
     # Retain the supplied clock strings for strict matching: anchor() picks the first match within a second.
     reply = res
     res = anchor(dict(reply), rows)
+    if res.get("todos") and (clock := account_time.clock()).account:
+        # Correct a provider's date only for a literal, directly quoted day with a unique source.
+        # A missing deadline or an uncertain clock cannot create a reminder.
+        offsets = {"今天": 0, "今晚": 0, "明天": 1, "后天": 2, "today": 0, "tonight": 0, "tomorrow": 1}
+        for item in res["todos"]:
+            due = (item.get("due") or "").strip().casefold()
+            quote = (item.get("quote") or "").casefold()
+            if due not in offsets or not item.get("due_date") or item.get("unsupported") or due not in quote:
+                continue
+            hits = [r for r in rows if r["start"] == item.get("at") and quote in (r.get("text") or "").casefold()]
+            if len(hits) != 1:
+                continue
+            local, warning = clock.local(hits[0]["start"])
+            if warning:
+                item["due_date"] = item["due_certainty"] = None
+            else:
+                item["due_date"] = (dt.date.fromisoformat(local[:10]) + dt.timedelta(days=offsets[due])).isoformat()
     capture = not episode and capturing()
     if capture:
         from alldayrec import memory_extract

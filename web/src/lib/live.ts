@@ -1,5 +1,6 @@
 import { computed, ref, watch, type Ref } from "vue";
 import { get, type Conversation, type LiveState, type Row, type Status } from "./api";
+import { accountZone } from "./accountTime";
 import { shiftDay, today } from "./calendar";
 import { useSocket, useWatch } from "./socket";
 
@@ -8,8 +9,8 @@ import { useSocket, useWatch } from "./socket";
 // day other than today is loaded once and gets no pushes (reload: again, after a speaker was fixed). page: the live
 // page (its watch asks for short pieces).
 export function useLive(day: Ref<string>, page = false) {
-  const now = today(); // as the page opened: one left open past midnight keeps following the stream
-  const live = computed(() => day.value === now);
+  const now = computed(today); // as the page opened: one left open past midnight keeps following the stream
+  const live = computed(() => day.value === now.value);
   const shownDay = () => (live.value ? today() : day.value);
   const rows = ref<Row[]>([]),
     partials = ref<Record<string, Row>>({}), // per device, the sentence being said now (DRAFT_ENGINE qwen-stream)
@@ -51,14 +52,14 @@ export function useLive(day: Ref<string>, page = false) {
   }
 
   async function load() {
-    const d = shownDay();
+    const d = shownDay(), zone = accountZone.value;
     const [rs, cs, ls, st] = await Promise.all([
       get<Row[]>("/api/sentences", { date: d }),
       get<Conversation[]>("/api/conversations", { date: d }),
       get<LiveState[]>("/api/live"),
       get<Status>("/api/status"), // at once, not at the first push 2 s later
     ]);
-    if (d !== shownDay()) return; // another day was picked meanwhile
+    if (d !== shownDay() || zone !== accountZone.value) return; // another day was picked meanwhile
     rows.value = rs;
     lives.value = ls;
     status.value = st;
@@ -66,7 +67,8 @@ export function useLive(day: Ref<string>, page = false) {
     cs.forEach(addConv);
     ready.value = true;
   }
-  watch(day, () => {
+  watch([day, accountZone], () => {
+    partials.value = {};
     ready.value = false;
     void load();
   });
@@ -76,12 +78,17 @@ export function useLive(day: Ref<string>, page = false) {
     // Read the clock on every push: a view following today rolls over without remounting.
     const d = shownDay(),
       nextDay = shiftDay(d, 1);
-    // /api/sentences selects row starts in [date, next date), in the recording's local wall time.
-    const inDay = (r: { start: string }) => d <= r.start && r.start < nextDay;
+    // Match /api/sentences by the account date. Finalization windows still use source timestamps.
+    const inDay = (r: { start: string; start_local?: string }) => {
+      const start = r.start_local ?? r.start;
+      return d <= start && start < nextDay;
+    };
     // rows and conversations of another day than the one shown are not for this page
     if (m.type === "final") {
-      if (live.value && m.from < nextDay && m.to > d)
-        finalize({ ...m, rows: m.rows.filter(inDay) });
+      if (!live.value) return;
+      const rs = m.rows.filter(inDay);
+      if (rs.length || rows.value.some((r) => m.from <= r.start && r.start < m.to))
+        finalize({ ...m, rows: rs });
     } else if (m.type === "draft") {
       const rs = m.rows.filter(inDay);
       if (live.value && rs.length) addDrafts({ ...m, rows: rs });

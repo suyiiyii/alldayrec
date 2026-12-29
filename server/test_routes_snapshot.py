@@ -63,6 +63,8 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("PUT", "/api/lang", "lang_put"),
     ("GET", "/api/audio-retention", "audio_retention_get"),
     ("PUT", "/api/audio-retention", "audio_retention_put"),
+    ("GET", "/api/timezone", "timezone_get"),
+    ("PUT", "/api/timezone", "timezone_put"),
     ("GET", "/api/sentences", "sentences"),
     ("GET", "/api/conversations", "conversations"),
     ("GET", "/api/days", "days"),
@@ -152,6 +154,8 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("DELETE", "/api/sentences/{sid}/star", "unstar"),
     ("POST", "/api/sentences/{sid}/report", "report"),
     ("GET", "/api/reports", "reports"),
+    ("GET", "/api/recognition-feedback", "feedback_policy"),
+    ("POST", "/api/recognition-feedback", "send_feedback"),
     ("POST", "/api/sentences/{sid}/speaker", "sentence_speaker"),
     ("WS", "/ws", "ws_endpoint"),
 ]

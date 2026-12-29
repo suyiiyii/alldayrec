@@ -88,18 +88,28 @@ Used for conversation summaries, to-dos, "ask AI" and the daily recap. Any OpenA
 | `ASSEMBLYAI_LANGUAGE` | empty | empty (auto-detect) | Fixed AssemblyAI `language_code` (e.g. `en`, `zh`); empty enables `language_detection=true` |
 | `ASSEMBLYAI_SPEAKER_LABELS` | `1` | `1` | AssemblyAI single-session speaker diarization (`speaker_labels`); `0` turns it off |
 | `UI_LANG` | `zh` | `zh` | The language of what the LLM writes (summaries, to-dos, live analysis, the daily recap, "ask AI" answers and more): `zh` or `en`. A `lang` in `tenants.json` wins. The web pages use it too in a browser that hasn't picked a language; the app's UI doesn't change |
-| `RECAP_AT` | `10:00` | `10:00` | The time of day the server writes yesterday's recap; set it empty for no recap |
+| `RECAP_AT` | `07:00` | `07:00` | Generate the previous day's recap at this account-local time. An empty value disables automatic recaps. Manual regeneration and reminder expiry remain available |
 | `SPLIT_MIN_S` | `600` | `600` | Before a conversation at least this many seconds long (start to end) is summarized, one more LLM call checks whether an unrelated conversation began inside it (splitting only on 5 quiet minutes lets voices around, in a mall or on the street, chain several into one) and splits it there, each part with its own summary; `0` never splits. Late audio never merges the parts back. The call sends `reasoning_effort`, so it needs an endpoint that accepts it (a reasoning model); set `0` when yours does not. Existing conversations: `python -m alldayrec.split --since YYYY-MM-DD` (see the top of that file) |
 | `CURATOR_ENABLED` | empty | empty (per-tenant) | Global control for the S1 Curator Agent: `0` disables globally; in multi-tenant setups enable per tenant via `"curator": true` in `tenants.json`; `1` enables globally in single-tenant setups only |
 | `EPISODES_ENABLED` | empty | empty (per-tenant) | Global control for L2 `Episode` aggregation: `0` disables globally; in multi-tenant setups enable per tenant via `"episodes": true` in `tenants.json`; `1` enables globally in single-tenant setups only |
 | `LATE_SETTLE_S` | `180` | `180` | Seconds after the last extension before late audio is processed; end/hold release, or a bean's status saying its phone lacks none of the bean's recording and has no piece left to send, settles it immediately. Spans near an open conversation wait for it to close |
 | `LATE_PROCESS_TIMEOUT_S` | `1800` | `1800` | Maximum seconds for one late-audio job; each job contains at most 30 minutes of audio, so processing must be faster than real time (including diarization, RTF < 1); timeouts back off and stop after three attempts, retaining the failure reason |
-| `TZ` | `Asia/Shanghai` | the system time zone | The time zone for conversation dates and `RECAP_AT`. A Docker container's system time zone is UTC; an empty `TZ=` means UTC too |
+| `TZ` | `Asia/Shanghai` | the system time zone | The instance zone used for offset-free capture timestamps and the default for accounts without a zone. Docker defaults to UTC. Empty `TZ=` also means UTC |
 | `REFINE_EVERY_S` | `20` | `30` | Draft layer: run once after this many seconds without a pause |
 | `TURN_GAP_S` | `0` | `1.0` | Above 0, joins adjacent sentences of the same speaker less than this many seconds apart into one line; 0 keeps the engine's own sentence split |
 | `FIRMWARE_TOKEN` | empty | none | The token needed, besides the tenant token, to upload recorder firmware (`firmware/devkit/lr_release.py`); empty means no uploads |
 | `VM_INGEST_URL` | empty | none | A VictoriaMetrics import URL (e.g. `https://example.com/api/v1/import/prometheus`); the server pushes `lr_*` metrics to it every minute; empty means no push |
 | `VM_INGEST_USER`, `VM_INGEST_PASSWORD` | empty | empty | Basic auth for pushing metrics |
+
+### Account time zone and daily recap
+
+Clients send an IANA name such as `{"timezone":"Asia/Shanghai"}` to `PUT /api/timezone`. The last valid update received from any device on the account wins. `GET /api/timezone` reports the selected zone, its source and the instance zone. The calendar, date filters and recap directory follow the new zone. A conversation spanning midnight stays on its start date. A local day may last 23 or 25 hours across a daylight saving change.
+
+Keep the instance `TZ` stable. Original `start` and `end` values remain the playback anchors and pagination cursors. After a client sets a zone, lists also include offset-bearing `start_local` and `end_local`. Old records without offsets cannot distinguish the two occurrences of a repeated hour. A `timezone_warning` identifies ambiguous or skipped wall times and unknown instance zones.
+
+The calendar counts original conversations and speech time per device. Daily answers and recaps count verified simultaneous recordings as one exchange. An exchange spanning midnight belongs to the earliest recording's day. Each transcript remains available. Recaps skip short fragments without useful information. Transcript links keep their original timestamps. A deadline such as “tomorrow” uses the account's local date at the time of the statement.
+
+A day without usable summaries can have an empty recap. If some summaries fail or are queued, the available summaries can still produce a partial recap. The scheduler revisits only dates it actually queued in the past seven calendar days. New inputs refresh the result, with up to three automatic attempts per version. Older uploads refresh only affected dates with an existing recap or an empty-day marker. Changing zones does not launch a historical backfill. The directory omits recaps from other zones. To regenerate one day, use `POST /api/recap/{YYYY-MM-DD}`.
 
 ### Optional: recordings in object storage
 

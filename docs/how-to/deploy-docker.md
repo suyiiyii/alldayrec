@@ -59,7 +59,7 @@ description: "在 Linux 或 macOS 机器上用 Docker Compose 长期运行 AllDa
 
 ### 时区
 
-容器默认用 UTC。`.env.example` 里有 `TZ=Asia/Shanghai`：对话的日期和每日回顾的时间 `RECAP_AT` 都按这个时区算。删掉这一行就用 UTC。
+容器默认用 UTC。`.env.example` 里的 `TZ=Asia/Shanghai` 设置实例时区。部署后请保持这个值稳定。客户端同步[账号时区](../reference/configuration.md#账号时区与每日回顾)后，日期和每日回顾时间 `RECAP_AT` 按账号时区计算。
 
 ### 固定镜像版本
 

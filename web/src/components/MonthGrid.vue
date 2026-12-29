@@ -22,7 +22,7 @@ const cells = computed(() => {
 });
 // 0 (none) .. 1 (two hours or more of speech)
 const heat = (min: number) => Math.min(1, Math.log1p(min) / Math.log1p(120));
-const now = today();
+const now = computed(today);
 // Monday first: 一..日, or the language's short names (2024-01-01 was a Monday)
 const weekdays = computed(() =>
   lang() === "zh"
