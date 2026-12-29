@@ -72,17 +72,17 @@ def sentence(ref: str) -> dict:
             raise Refused(f"没有这段对话：{cid!r}", 404)
         if not TIME.fullmatch(at):
             raise Refused(f"「对话 id@时:分:秒」的时间要写成 HH:MM:SS，不是 {at!r}")
-        rows = [dict(r) for r in db.conn().execute(
-            "SELECT rowid, * FROM sentences WHERE start >= ? AND start <= ? AND (? IS NULL OR source = ?) ORDER BY start",
-            (c["start"], c["end"], c.get("device"), c.get("device"))) if r["start"][11:19] == at]
+        rows = [dict(r) for r in db.conversation_records(c) if r["start"][11:19] == at]
         if not rows:
             raise Refused(f"对话 {c['id']} 里没有 {at} 开始的句子：时间照抄 transcript 每行开头的", 404)
     else:
-        rows = [dict(r) for r in db.conn().execute("SELECT rowid, * FROM sentences WHERE id = ?", (ref,))]
+        rows = [dict(r) for r in db.sentence_refs(ref, any_device=True)]
         if not rows:
             raise Refused(f"没有这句：{ref!r}（写成「对话 id@时:分:秒」：grep 每行的对话 id 和时间，或 transcript 每行开头的时间）", 404)
         if len({r["source"] for r in rows}) > 1:
             raise Refused("两台设备都有这个句子 id：改写成「对话 id@时:分:秒」")
+        if len(rows) > 1:
+            raise Refused("句子 id 对应多条发言，请提供唯一的句子 id")
     r = rows[0]
     c = db.conn().execute(f"SELECT {db.conv_at('s')} FROM (SELECT ? AS start, ? AS device) s", (r["start"], r["source"])).fetchone()
     return {**r, "conv": c[0]}

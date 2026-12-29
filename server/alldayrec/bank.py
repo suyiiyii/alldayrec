@@ -133,8 +133,11 @@ def learn(t, name: str, conv: str | None, sentences: list[tuple[dict, np.ndarray
     k = 0
     kept_embs: list[np.ndarray] = []
     for r, e in sentences:
-        row = t.execute("SELECT rowid FROM sentences WHERE start = ? AND source IS ? AND speaker = ?",
-                        (r["start"], r.get("source"), name)).fetchone()
+        candidates = t.execute(
+            "SELECT rowid FROM sentences WHERE start = ? AND source IS ? AND speaker = ? AND (? IS NULL OR id = ?) LIMIT 2",
+            (r["start"], r.get("source"), name, r.get("id"), r.get("id")),
+        ).fetchall()
+        row = candidates[0] if len(candidates) == 1 else None
         if row:
             t.execute("INSERT INTO enrolled VALUES (?, ?, ?, 1, ?)", (name, conv, row[0], db.blob(e)))
             kept_embs.append(unit(e))

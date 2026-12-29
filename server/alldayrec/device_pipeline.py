@@ -6,7 +6,6 @@ import json
 import logging
 import math
 import os
-import re
 import time
 
 import anyio
@@ -202,18 +201,20 @@ async def pipeline(device: str):
     else:
         ws.note(f"{device}：开始处理", "state")
 
-    def record(c: dict) -> dict:
-        cid = "c" + c["start"].replace("-", "").replace(":", "").replace("T", "")[:14]
-        if (other := db.conversation(cid)) and other.get("device") != device:  # two devices starting the same second
-            cid += "-" + re.sub(r"[^\w]", "_", device)
+    def record(c: dict, reserved: set[str]) -> dict:
+        cid = db.new_conversation_id(device, c["start"], reserved)
         return {"id": cid, "start": c["start"], "end": c["end"], "participants": c["participants"],
                 "sentences": len(c["sentences"]), "speech_s": round(c["speech_s"], 1), "device": device}
 
-    def relabel_rows(rec: dict) -> tuple[list[dict], int] | None:
+    def relabel_rows(rec: dict, following: str | None) -> tuple[list[dict], int, list[int]] | None:
         """A closed conversation's final rows labelled again with all its sentences in view (diarist.relabel), and how
         many changed; None when its voices do not cover its rows (a restart lost the earlier ones)."""
-        vs = [v for v in st.voiced if rec["start"] <= v["start"] <= rec["end"]]
-        rows = db.sentences(rec["start"], rec["end"], inclusive=True, source=device)
+        def belongs(start: str) -> bool:
+            return rec["start"] <= start <= rec["end"] and (following is None or start < following)
+
+        vs = [v for v in st.voiced if belongs(v["start"])]
+        records = [r for r in db.conversation_records(rec) if belongs(r["start"])]
+        rows = [db._sentence(r) for r in records]
         if not vs or not rows or all(v["e"] is None for v in vs):
             return None
         eff_owner = owner if voiceprints.policy_allows_vault() else {}
@@ -225,39 +226,44 @@ async def pipeline(device: str):
                          tracks=[v["track"] for v in vs],
                          pyannote_reviewed=[bool(v.get("pyannote_reviewed")) for v in vs])
         changed, missing = 0, 0
+        tied = len(rows) != len({r["start"] for r in rows})
         for r in rows:
             mine = [(v["dur"], lab) for v, lab in zip(vs, labels)
-                    if (v["row"] == r["start"] if diarize else r["start"] <= v["start"] <= r["end"])]
+                    if (v["row"] == r["id"] if diarize or tied else r["start"] <= v["start"] <= r["end"])]
             if not mine:
                 missing += 1
                 continue
             new = max(mine)[1]  # a row of several sentences: its longest one's
             if new != r.get("speaker"):
                 r["speaker"], changed = new, changed + 1
-        return (rows, changed) if missing <= len(rows) // 10 else None
+        return (rows, changed, [r["rowid"] for r in records]) if missing <= len(rows) // 10 else None
 
     async def commit(closed: list[dict], rows: list[dict] | None = None, lo: str = "", hi: dt.datetime | None = None, coverage=None,
                      embs: list[tuple] = ()):
         """One transaction: the piece's rows (and its segments' voiceprints, embs: seg_embs, whose failure leaves the
         rest) replace [lo, hi), closed conversations (with the live analysis that overlaps one), the finalized time,
         the open conversation. Coverage belongs only to this device."""
-        recs = [record(c) for c in closed]
         lv = st.live
         with db.tx() as t:
+            reserved: set[str] = set()
+            recs = [record(c, reserved) for c in closed]
             if rows is not None:
                 ids = db.replace_sentences(t, lo, iso(hi), rows, device)
                 if embs and not db.put_seg_embs(t, device, rows, ids, embs):
                     st.seg_emb_failed += 1
                 db.record_processed(t, device, coverage or [], "final")
             attached, relabelled = False, []
-            for rec in recs:
-                if (rl := relabel_rows(rec)) and rl[1]:  # every label again, with the whole conversation in view
-                    t.executemany("UPDATE sentences SET speaker = ? WHERE source = ? AND id = ?", [(r["speaker"], device, r["id"]) for r in rl[0]])
+            for index, rec in enumerate(recs):
+                successor = recs[index + 1] if index + 1 < len(recs) else grouper.open
+                following = successor["start"] if successor else None
+                if (rl := relabel_rows(rec, following)) and rl[1]:
+                    t.executemany("UPDATE sentences SET speaker = ? WHERE rowid = ?",
+                                  [(r["speaker"], rid) for r, rid in zip(rl[0], rl[2])])
                     rec["participants"] = sorted({r["speaker"] for r in rl[0] if r.get("speaker") and r["speaker"] not in IGNORE}, key=str)
-                    relabelled.append((rec, rl[0], rl[1]))
+                    relabelled.append((rec, rl[0], rl[1], following))
                     if lv and overlaps(lv, rec):
                         lv = {**lv, "drafted": True}  # its agent saw other labels: the closing turn resends the final transcript
-                st.voiced = [v for v in st.voiced if v["start"] > rec["end"]]
+                st.voiced = [v for v in st.voiced if v["start"] > rec["end"] or (following and v["start"] >= following)]
                 db.insert_conversation(t, rec)
                 db.put_summary({"conversation": rec["id"], "status": "pending", "error": None}, t)
                 if lv and overlaps(lv, rec):
@@ -282,11 +288,12 @@ async def pipeline(device: str):
             st.finalized(hi, time.time())
         if rows is not None:
             await ws.broadcast({"type": "final", "device": device, "from": lo, "to": iso(hi), "rows": rows})
-        for rec, rs, n in relabelled:
+        for rec, rs, n, following in relabelled:
             log.info("%s relabelled %d of %d rows of %s", device, n, len(rs), rec["id"])
             ws.note(f"对话 {rec['start'][11:19]}：整段重新认人，{len(rs)} 句里改了 {n} 句", "state")
+            until = iso(dt.datetime.fromisoformat(rec["end"]) + dt.timedelta(milliseconds=1))
             await ws.broadcast({"type": "final", "device": device, "from": rec["start"],
-                             "to": iso(dt.datetime.fromisoformat(rec["end"]) + dt.timedelta(milliseconds=1)), "rows": rs})
+                                "to": min(following, until) if following else until, "rows": rs})
         for rec in recs:
             dia.reset()
             ddia.reset()
@@ -506,12 +513,13 @@ async def pipeline(device: str):
         for g in segs:  # summary log for st.refine["speakers"]; rows keep per-segment confidence
             by_label[g["speaker"]] = max(by_label.get(g["speaker"], 0.0), g["confidence"])
         lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, base, len(x) / SR, None, 0.0, at, 0.0)
+        db.identify_finals(device, rows)
         reviewed = bool(j["trace"].pyannote_reviewed)
         st.voiced += [{"start": iso(at(g["start_ms"] / 1000)), "dur": (g["end_ms"] - g["start_ms"]) / 1000,
                           "e": dia.E[m[0] - 1] if m else None,  # music: no turn mates, so relabel keeps it S?
                           "key": group_key(g, iso(base)), "track": track_key(g, iso(base)),
                           "pyannote_reviewed": bool(g.get("pyannote_reviewed") or reviewed),
-                          "row": rows[g["row"]]["start"] if diarize and g["row"] is not None else None}
+                          "row": rows[g["row"]]["id"] if g["row"] is not None else None}
                          for g, m in zip(segs, marks)]
         with open(T().data / f"{lo.date()}.passes.jsonl", "a") as f:  # every piece's raw engine output, for tracing lost rows
             ranges = [[iso(dt.datetime.fromtimestamp(x / 1000)) for x in r] for r in heard]

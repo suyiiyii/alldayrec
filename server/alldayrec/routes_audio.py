@@ -57,7 +57,11 @@ async def conversation_audio(conv_id: str, fmt: str = "m4a"):
     a_ms, b_ms = (round(dt.datetime.fromisoformat(c[k]).timestamp() * 1000) for k in ("start", "end"))
     if b_ms - a_ms > EXPORT_MAX_S * 1000:
         raise HTTPException(413, "Conversation too long to export: over 3 hours")
-    device = c.get("device") or next((r["source"] for r in conversation_rows(c) if r.get("source")), None)
+    device = c.get("device")
+    if not device:
+        # Legacy exports infer the recording source from the first observed row.
+        # Even if a newer device-specific conversation owns it, never mix microphones.
+        device = next((r["source"] for r in conversation_rows({**c, "id": None}) if r.get("source")), None)
 
     async def pcm():
         tok = _export_cache.set({})

@@ -7,8 +7,8 @@ split and the usual summary.
     SPLIT_MIN_S   a conversation this many seconds long (end - start) is checked; 0 turns splitting off (600)
 
 The first part keeps the conversation's id; later parts get their own (late_merge.record). References that belong to a
-later part move with it: todos and their marks, stars, name hints, voices, profile and recap citations; feedback and
-enrolled samples stay with the first part, and so does the live analysis's timeline. Each cut is stored as a wall
+later part move with it: todos and their marks, stars, enrolled rows, name hints, voices, profile and recap citations.
+Feedback and the live analysis's timeline stay with the first part. Each cut is stored as a wall
 (table walls) that late audio never merges across.
 
 Backfill on the running server (POST /api/split), one conversation at a time:
@@ -217,7 +217,7 @@ def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[di
             return None
         db.invalidate_episodes_for_convs([cid], t)
         c = db.conversation(cid)
-        rows = db.sentences(c["start"], c["end"], True, device)
+        rows = db.conversation_sentences(c)
         edges = [c["start"], *cuts]
         parts = [part([r for r in rows if a <= r["start"] and (b is None or r["start"] < b)]) for a, b in zip(edges, cuts + [None])]
         parts[0]["start"], parts[-1]["end"] = c["start"], c["end"]  # the outer bounds stay
@@ -247,6 +247,12 @@ def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[di
         starts = {r["id"]: r["start"] for r in rows}  # a star (its id: the sentence's) goes to its sentence's part
         for sid, in t.execute("SELECT id FROM stars WHERE conv = ?", (cid,)).fetchall():
             t.execute("UPDATE stars SET conv = ? WHERE id = ?", (where(starts.get(sid)), sid))
+        # Move only samples grounded in a sentence; aggregate legacy samples have no row.
+        for sample_id, at, source in t.execute(
+                "SELECT e.rowid, s.start, s.source FROM enrolled e JOIN sentences s ON s.rowid=e.row "
+                "WHERE e.conv=?", (cid,)).fetchall():
+            if (device is None or device == source) and c["start"] <= at <= c["end"]:
+                t.execute("UPDATE enrolled SET conv=? WHERE rowid=?", (where(at), sample_id))
         # its place was the whole conversation's: not shown again if the part's summary fails and the old one stays
         db.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None, "todos": todos[0]}, t)
         for pid, ts in zip(ids[1:], todos[1:]):
@@ -342,7 +348,7 @@ def unsplit(parts: list[dict], walls: list[str], undone: list[str], revisions: l
             # two labels can be merged later, two people under one cannot be told apart again.
             early = kept[-1]
             target = voices(early["id"])
-            used = {r["speaker"] for r in db.sentences(early["start"], early["end"], True, device) if r.get("speaker")} | set(target)
+            used = {r["speaker"] for r in db.conversation_sentences(early) if r.get("speaker")} | set(target)
             mapping = late_merge.label_map(p["participants"], voices(p["id"]), target, used)
             late_merge.remap_rows(t, p, mapping)
             late_merge.merge(t, early, p, mapping)
@@ -350,7 +356,7 @@ def unsplit(parts: list[dict], walls: list[str], undone: list[str], revisions: l
             kept[-1] = {**kept[-1], "end": max(kept[-1]["end"], p["end"])}
             gone.append(p["id"])
             grown.add(kept[-1]["id"])
-        merged = [{**c, **part(db.sentences(c["start"], c["end"], True, device)), "start": c["start"], "end": c["end"]}
+        merged = [{**c, **part(db.conversation_sentences(c)), "start": c["start"], "end": c["end"]}
                   for c in kept if c["id"] in grown]
         for c in merged:
             db.insert_conversation(t, {**c, "sentences": len(c["sentences"])})

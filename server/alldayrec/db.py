@@ -259,14 +259,26 @@ def _migrate_contacts_and_vault(vault_new: bool) -> None:
 
 # stars and reports
 
+def _owner_sql(start: str, source: str, *, legacy: bool = True) -> str:
+    """Same precedence as _resolve_conv_for_rows. Only pass internal SQL expressions.
+
+    Stars and reports require a device match. Transcript readers also support recordings
+    from before a conversation carried a device.
+    """
+    match = f"k.device = {source}"
+    if legacy:
+        match = f"(k.device IS NULL OR {match})"
+    return (f"(SELECT k.id FROM conversations k WHERE k.start <= {start} AND k.end >= {start}"
+            f" AND {match} ORDER BY k.start DESC, k.rowid DESC LIMIT 1)")
+
+
 def conv_at(table: str) -> str:
     """SQL for the closed conversation of a star's or a report's device whose span holds its start, as it is read: a
     split or a merge moves it with nothing to rewrite, a read writes nothing. Two parts that touch both hold the cut:
     the later one has it (a split's later part starts on that row). NULL: no closed one of that device holds it (its
     conversation goes on, or its words made none: a pause a split cut at, too few to keep, a stop and a start again).
     One indexed lookup per row (conversations_start)."""
-    return (f"(SELECT c.id FROM conversations c WHERE c.start <= {table}.start AND c.end >= {table}.start"
-            f" AND c.device = {table}.device ORDER BY c.start DESC LIMIT 1)")
+    return _owner_sql(f"{table}.start", f"{table}.device", legacy=False)
 
 
 SNAPSHOT = (("text", 2000), ("speaker", 40), ("start", 26), ("end", 26), ("state", 10), ("source", 80), ("engine", 40))  # the longest
@@ -327,6 +339,88 @@ def sentences(lo: str, hi: str, inclusive: bool = False, source: str | None = No
     op = "<=" if inclusive else "<"
     return [_sentence(r) for r in conn().execute(f"SELECT * FROM sentences WHERE start >= ? AND start {op} ? AND (? IS NULL OR source = ?) ORDER BY start",
                                                  (lo, hi, source, source))]
+
+
+def identify_finals(device: str, rows: list[dict]) -> None:
+    """Assign an opaque, reproducible identity before persisting or broadcasting final rows.
+
+    Keep the former millisecond id as a lookup prefix. Include the exact source, the recording
+    interval and the words, but never the inferred speaker or wall clock of the model run.
+    An ordinal distinguishes simultaneous identical turns in the same finalization window.
+    """
+    occurrences: dict[tuple, int] = {}
+    for row in rows:
+        key = (device, row["start"], row["end"], row.get("text"))
+        occurrences[key] = n = occurrences.get(key, 0) + 1
+        prefix = "f" + dt.datetime.fromisoformat(row["start"]).strftime("%Y%m%d%H%M%S%f")[:17]
+        raw = json.dumps([*key, n], ensure_ascii=False, separators=(",", ":")).encode()
+        row["id"] = prefix + "-" + hashlib.sha256(raw).hexdigest()[:24]
+
+
+class AmbiguousSentence(ValueError):
+    """An old id identifies several utterances in the requested scope."""
+
+
+def sentence_refs(sid: str, device: str | None = None, *, any_device: bool = False) -> list[sqlite3.Row]:
+    """Resolve a stored id first, then a legacy time prefix. Callers must reject ambiguous edits."""
+    scope, args = ("", ()) if any_device else (" AND source IS ?", (device,))
+    sql = "SELECT rowid, * FROM sentences WHERE "
+    rows = conn().execute(sql + "id = ?" + scope + " ORDER BY rowid", (sid, *args)).fetchall()
+    if not rows and re.fullmatch(r"f[0-9]{17}", sid):
+        rows = conn().execute(sql + "id GLOB ?" + scope + " ORDER BY rowid", (sid + "-*", *args)).fetchall()
+    return rows
+
+
+def conversation_records(conv: dict) -> list[sqlite3.Row]:
+    """Each sentence belongs to the latest start, then the latest row for tied conversation starts.
+
+    A touching end stays inclusive when no following conversation owns it. A NULL-device legacy
+    conversation is eligible for all sources, as in _resolve_conv. A caller without an id explicitly
+    asks for the whole window (e.g. split recheck). A merge can pass expanded bounds before committing.
+    """
+    src = conv.get("device")
+    clause, device = (" AND source = ?", (src,)) if src is not None else ("", ())
+    rows = conn().execute(
+        "SELECT rowid, * FROM sentences WHERE start >= ? AND start <= ?" + clause + " ORDER BY start, rowid",
+        (conv["start"], conv["end"], *device),
+    ).fetchall()
+    if not rows or not conv.get("id"):
+        return rows
+    # Most conversations have no competitor. Check the start index before resolving individual rows.
+    if not conn().execute(
+        "SELECT 1 FROM conversations WHERE start>=? AND start<=? AND id!=?"
+        " AND (device IS NULL OR ? IS NULL OR device=?) LIMIT 1",
+        (conv["start"], conv["end"], conv["id"], src, src),
+    ).fetchone():
+        return rows
+    owners, starts = _resolve_conv_for_rows(conn(), [(r["source"], r["start"]) for r in rows])
+    return [row for row, owner in zip(rows, owners)
+            if owner == conv["id"] or owner is None or starts[owner] < conv["start"]]
+
+
+def conversation_sentences(conv: dict) -> list[dict]:
+    return [_sentence(r) for r in conversation_records(conv)]
+
+
+def new_conversation_id(device: str, start: str, reserved: set[str] | None = None) -> str:
+    """Allocate a fresh L1 id without ever adopting an old alias or another recorder's row.
+
+    Preserve the compact id when free. Conflicts use the original device spelling and full
+    timestamp, so punctuation variants cannot overwrite each other after name normalization.
+    """
+    base = "c" + start.replace("-", "").replace(":", "").replace("T", "")[:14]
+    cid = base
+    n = 0
+    while (reserved and cid in reserved) or conn().execute(
+        "SELECT 1 FROM conversations WHERE id=? UNION ALL SELECT 1 FROM conversation_aliases WHERE old=? LIMIT 1",
+        (cid, cid),
+    ).fetchone():
+        n += 1
+        key = json.dumps([device, start, n], ensure_ascii=False).encode()
+        cid = base + "-" + hashlib.sha256(key).hexdigest()[:16]
+    if reserved is not None:
+        reserved.add(cid)
+    return cid
 
 
 def replace_sentences(c: sqlite3.Connection, lo: str, hi: str, rows: list[dict], source: str) -> list[int | None]:
@@ -650,7 +744,8 @@ def _legacy_search(q: str = "", tag: str = "", who: str = "", after: str = "", b
         clauses.append(f"""({meta}
             OR EXISTS (SELECT 1 FROM sentences t
                        WHERE t.start >= c.start AND t.start <= c.end
-                       AND (c.device IS NULL OR t.source = c.device) AND ({text})))""")
+                       AND (c.device IS NULL OR t.source = c.device) AND ({text})
+                       AND c.id = {_owner_sql("t.start", "t.source")}))""")
     query = "SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
     if clauses:
         query += " WHERE " + " AND ".join(clauses)
@@ -688,10 +783,7 @@ def _search_sentences_instr(
     lim = limit if limit > 0 else -1
     rows = c.execute(
         f"""SELECT s.rowid, s.id, s.start, s.end, s.speaker, s.text, s.source,
-                   (SELECT k.id FROM conversations k
-                    WHERE k.start <= s.start AND k.end >= s.start
-                      AND (k.device IS NULL OR k.device = s.source)
-                    ORDER BY k.start DESC, k.rowid DESC LIMIT 1) AS conv_id
+                   {_owner_sql("s.start", "s.source")} AS conv_id
             FROM sentences s
             WHERE {' AND '.join(clauses)}
             ORDER BY s.start DESC, s.rowid DESC
@@ -940,10 +1032,13 @@ def _resolve_anchor(c: sqlite3.Connection, cur: sqlite3.Cursor, *, conv_id: str 
         return None if (row is None or (dev is not None and row[6] != dev)) else (row[6], row, dt.datetime.fromisoformat(row[2]))
     if sentence_id:
         src = dev if dev is not None else (conv.get("device") if conv else None)
-        sql, args = ((f"SELECT {_WIN_COLS} FROM sentences WHERE id = ? AND source = ? ORDER BY start ASC, rowid ASC LIMIT 1", (sentence_id, src))
-                     if src is not None else (f"SELECT {_WIN_COLS} FROM sentences WHERE id = ? ORDER BY start ASC, rowid ASC LIMIT 1", (sentence_id,)))
-        row = cur.execute(sql, args).fetchone()
-        return None if row is None else (row[6], row, dt.datetime.fromisoformat(row[2]))
+        matches = sentence_refs(sentence_id, src, any_device=src is None)
+        if len(matches) > 1:
+            raise AmbiguousSentence("ambiguous sentence id")
+        if not matches:
+            return None
+        row = tuple(matches[0][k] for k in _WIN_COLS.split(", "))
+        return row[6], row, dt.datetime.fromisoformat(row[2])
     raw_at = at if at else (conv["start"] if conv else None)
     if not raw_at:
         return None
@@ -3275,12 +3370,8 @@ def delete_conversation(conv_id: str) -> dict | None:
             counts["episodes"] = 0
 
         # 2. Sentences + FTS (sentences_fts, sentences_fts_meta) + drafts
-        sent_rows = t.execute(
-            "SELECT rowid, id, source, start FROM sentences WHERE start >= ? AND start <= ? AND (? IS NULL OR source = ?)",
-            (start_iso, end_iso, device, device),
-        ).fetchall()
-        sent_rowids = [r[0] for r in sent_rows]
-        sent_ids = [r[1] for r in sent_rows if r[1]]
+        sent_rows = conversation_records(conv)
+        sent_rowids = [r["rowid"] for r in sent_rows]
         if sent_rowids:
             search_index.delete_sentences(t, sent_rowids)
             rid_ph = ",".join("?" * len(sent_rowids))
@@ -3288,8 +3379,9 @@ def delete_conversation(conv_id: str) -> dict | None:
         else:
             counts["sentences"] = 0
         counts["drafts"] = t.execute(
-            "DELETE FROM drafts WHERE start >= ? AND start <= ? AND (? IS NULL OR source = ?)",
-            (start_iso, end_iso, device, device),
+            "DELETE FROM drafts WHERE start >= ? AND start <= ? AND (? IS NULL OR source = ?)"
+            f" AND {_owner_sql('drafts.start', 'drafts.source')} = ?",
+            (start_iso, end_iso, device, device, cid),
         ).rowcount
 
         # 3. Summaries + summaries_fts (also collect todo_ids before removing summaries)
@@ -3371,21 +3463,17 @@ def delete_conversation(conv_id: str) -> dict | None:
         counts["sound_wrong"] = t.execute(f"DELETE FROM sound_wrong WHERE conv IN ({id_ph})", all_ids).rowcount
 
         # 7. Stars & reports
-        star_clauses = [f"conv IN ({id_ph})", "((? IS NULL OR device = ?) AND start >= ? AND start <= ?)"]
-        star_args: list = [*all_ids, device, device, start_iso, end_iso]
-        if sent_ids:
-            sid_ph = ",".join("?" * len(sent_ids))
-            star_clauses.append(f"id IN ({sid_ph})")
-            star_args.extend(sent_ids)
-        counts["stars"] = t.execute(f"DELETE FROM stars WHERE {' OR '.join(star_clauses)}", star_args).rowcount
-
-        rep_clauses = ["((? IS NULL OR device = ?) AND start >= ? AND start <= ?)"]
-        rep_args: list = [device, device, start_iso, end_iso]
-        if sent_ids:
-            sid_ph = ",".join("?" * len(sent_ids))
-            rep_clauses.append(f"sentence IN ({sid_ph})")
-            rep_args.extend(sent_ids)
-        counts["reports"] = t.execute(f"DELETE FROM reports WHERE {' OR '.join(rep_clauses)}", rep_args).rowcount
+        # Old time-only ids may belong to two different devices. A touching sentence,
+        # its star and its report follow exactly the same member assignment.
+        counts["stars"] = t.execute(
+            f"DELETE FROM stars WHERE COALESCE({_owner_sql('stars.start', 'stars.device')},conv) IN ({id_ph})",
+            all_ids,
+        ).rowcount
+        counts["reports"] = t.execute(
+            "DELETE FROM reports WHERE start >= ? AND start <= ?"
+            f" AND {_owner_sql('reports.start', 'reports.device')} = ?",
+            (start_iso, end_iso, cid),
+        ).rowcount
 
         # 8. Todo tables (conv IDs + deleted episode IDs): exact substr prefix matching (safe against '_' / '%')
         todo_owners = list(dict.fromkeys([*all_ids, *linked_ep_ids]))

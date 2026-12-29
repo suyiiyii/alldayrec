@@ -184,13 +184,20 @@ def conversation(id: str) -> tuple[str, dict]:
     if s["tags"]:
         out.append("\n标签：" + "、".join(s["tags"]))
     row = db.conversation(id) or {}
-    rows = db.sentences(row["start"], row["end"], inclusive=True, source=row.get("device")) if row else []
-    by = {r["start"]: n for n, r in enumerate(rows)}
+    rows = db.conversation_sentences(row) if row else []
+    by: dict[str, list[int]] = {}
+    for n, r in enumerate(rows):
+        by.setdefault(r["start"], []).append(n)
 
     def said(x: dict) -> dict | None:
-        """The sentence a quote cites, only when the quote is said there (or runs on into the next two)."""
-        n = by.get(x.get("at"))
-        return rows[n] if n is not None and summary.grounded(x.get("quote"), x.get("at"), rows[n:n + 3]) else None
+        """An exact start may have several turns. Attach evidence only to an unambiguous match."""
+        turns = by.get(x.get("at"), [])
+        if len(turns) > 1:
+            matches = [rows[n] for n in turns if summary.grounded(x.get("quote"), x.get("at"), [rows[n]])]
+            return matches[0] if len(matches) == 1 else None
+        if turns and summary.grounded(x.get("quote"), x.get("at"), rows[turns[0]:turns[0] + 3]):
+            return rows[turns[0]]
+        return None
     ev = [evidence(id, r, x.get("quote"), r and x.get("at"), kind=k, text=x.get("text", ""))
           for k, xs in (("todo", [t for _, t in shown_todos]), ("decision", s["decisions"])) for x in xs for r in [said(x)]]
     return "\n".join(out) + f"\n\n（原文 {row.get('sentences')} 句，用 transcript 看）", {"evidence": ev}
@@ -200,7 +207,7 @@ def transcript(id: str) -> str:
     c = db.conversation(id)
     if not c:
         raise Bad("没有这段对话：id 照抄 day / search 结果里的")
-    rows = db.sentences(c["start"], c["end"], inclusive=True, source=c.get("device"))
+    rows = db.conversation_sentences(c)
     return f"# `{id}` 原文 {len(rows)} 句\n" + summary.transcript(rows, T().media_view and db.summary(id))
 
 
