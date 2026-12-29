@@ -616,7 +616,21 @@
     "reportsEmpty": "长按一句话，点「上报问题」",
     "older": "更早的设备（{n} 台）",
     "terms": "热词和术语",
-    "termsSub": "人名、公司、产品、术语，转写和摘要照这里写"
+    "termsSub": "人名、公司、产品、术语，转写和摘要照这里写",
+    "retention": "原音留存策略",
+    "retentionSub": "控制原始录音在服务器上的保留时长，不影响文字转写与摘要",
+    "retentionForever": "永久",
+    "retentionDays": "{days} 天",
+    "retentionZero": "0 天",
+    "retentionSaved": "已更新原音留存策略",
+    "clearVoiceprints": "清除声纹库",
+    "clearVoiceprintsSub": "删除所有声纹特征与声音切片，保留人物档案与文字转写",
+    "clearVoiceprintsBtn": "清除",
+    "clearVoiceprintsConfirmTitle": "清除全部声纹？",
+    "clearVoiceprintsConfirmBody": "将立即永久删除当前账号下所有声纹向量与声音切片，无法撤销。人物档案、联系人姓名、历史转写与摘要均会完整保留。",
+    "clearVoiceprintsConfirmAction": "确认清除",
+    "clearVoiceprintsCancel": "取消",
+    "clearVoiceprintsDone": "声纹库已清空"
   },
   "import": {
     "pick": "选择录音文件",

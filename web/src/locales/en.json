@@ -616,7 +616,21 @@
     "reportsEmpty": "Press and hold a sentence, then Report a problem",
     "older": "Earlier devices ({n})",
     "terms": "Terms",
-    "termsSub": "Names, companies, products and jargon, spelled right in transcripts and summaries"
+    "termsSub": "Names, companies, products and jargon, spelled right in transcripts and summaries",
+    "retention": "Original audio retention",
+    "retentionSub": "How long original audio stays on the server; transcripts and summaries are unaffected",
+    "retentionForever": "Forever",
+    "retentionDays": "{days}d",
+    "retentionZero": "0d",
+    "retentionSaved": "Audio retention policy updated",
+    "clearVoiceprints": "Clear voiceprints",
+    "clearVoiceprintsSub": "Delete stored voiceprints and voice clips while keeping people profiles and transcripts",
+    "clearVoiceprintsBtn": "Clear",
+    "clearVoiceprintsConfirmTitle": "Clear all voiceprints?",
+    "clearVoiceprintsConfirmBody": "This permanently deletes all voiceprint embeddings and voice clips for this account. Contacts, profiles, transcripts, and summaries remain intact.",
+    "clearVoiceprintsConfirmAction": "Clear voiceprints",
+    "clearVoiceprintsCancel": "Cancel",
+    "clearVoiceprintsDone": "Voiceprints cleared"
   },
   "import": {
     "pick": "Choose audio files",

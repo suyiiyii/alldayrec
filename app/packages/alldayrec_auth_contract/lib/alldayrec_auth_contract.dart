@@ -1,0 +1,219 @@
+import 'package:flutter/material.dart';
+
+/// Authentication mode for the client.
+///
+/// - [selfHosted]: user-supplied server URL + static bearer token (default open-source behavior).
+/// - [managed]: pluggable account provider with short-lived interactive session tokens and
+///   a dedicated revocable background upload token.
+enum AuthMode { selfHosted, managed }
+
+/// Active account credentials and non-secret display metadata.
+///
+/// [toString] never includes bearer or upload tokens.
+class AccountSession {
+  final String server;
+  final String accessToken;
+  final String uploadToken;
+  final String? accountId;
+  final String? displayLabel;
+  final Map<String, Object?> metadata;
+
+  const AccountSession({
+    required this.server,
+    required this.accessToken,
+    this.uploadToken = '',
+    this.accountId,
+    this.displayLabel,
+    this.metadata = const {},
+  });
+
+  bool get isSignedIn => server.trim().isNotEmpty && accessToken.trim().isNotEmpty;
+
+  /// Dedicated background upload credential when present; falls back to [accessToken].
+  String get effectiveUploadToken {
+    final up = uploadToken.trim();
+    return up.isNotEmpty ? up : accessToken.trim();
+  }
+
+  bool get hasUploadCredentials => server.trim().isNotEmpty && effectiveUploadToken.isNotEmpty;
+
+  AccountSession copyWith({
+    String? server,
+    String? accessToken,
+    String? uploadToken,
+    String? accountId,
+    String? displayLabel,
+    Map<String, Object?>? metadata,
+  }) =>
+      AccountSession(
+        server: server ?? this.server,
+        accessToken: accessToken ?? this.accessToken,
+        uploadToken: uploadToken ?? this.uploadToken,
+        accountId: accountId ?? this.accountId,
+        displayLabel: displayLabel ?? this.displayLabel,
+        metadata: metadata ?? this.metadata,
+      );
+
+  @override
+  String toString() =>
+      'AccountSession(server: $server, signedIn: $isSignedIn, hasUploadToken: ${uploadToken.trim().isNotEmpty}, accountId: $accountId)';
+}
+
+/// Cookie to inject into embedded WebViews for cookie-authenticated managed servers.
+///
+/// [toString] never includes [value].
+class AccountWebViewCookie {
+  final String name;
+  final String value;
+  final String domain;
+  final String path;
+
+  const AccountWebViewCookie({
+    required this.name,
+    required this.value,
+    required this.domain,
+    this.path = '/',
+  });
+
+  @override
+  String toString() => 'AccountWebViewCookie(name: $name, domain: $domain, path: $path)';
+}
+
+/// Optional entry rendered in the Me tab by a pluggable [AccountAuthAdapter].
+class AccountMeEntry {
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+  final VoidCallback onTap;
+
+  const AccountMeEntry({
+    required this.icon,
+    required this.title,
+    this.subtitle,
+    required this.onTap,
+  });
+}
+
+/// Host callbacks supplied to UI slots built by an [AccountAuthAdapter].
+class AccountUiHost {
+  final Future<void> Function(AccountSession session) onSessionChanged;
+  final Future<void> Function() onSignedOut;
+  final void Function(String url) openExternalUrl;
+  final String deviceName;
+  final Future<void> Function()? onStopRecording;
+
+  /// Optional callback allowing a managed sign-in screen to switch to self-hosted server setup.
+  final VoidCallback? onSwitchToSelfHosted;
+
+  const AccountUiHost({
+    required this.onSessionChanged,
+    required this.onSignedOut,
+    required this.openExternalUrl,
+    required this.deviceName,
+    this.onStopRecording,
+    this.onSwitchToSelfHosted,
+  });
+}
+
+/// Pluggable authentication and account UI adapter contract.
+abstract class AccountAuthAdapter {
+  final Set<VoidCallback> _sessionExpiredListeners = <VoidCallback>{};
+
+  AuthMode get mode;
+
+  AccountSession? get currentSession;
+
+  /// Register a host callback invoked when a managed session expires or fails refresh.
+  void addSessionExpiredListener(VoidCallback listener) => _sessionExpiredListeners.add(listener);
+
+  /// Unregister a previously registered session-expired callback.
+  void removeSessionExpiredListener(VoidCallback listener) => _sessionExpiredListeners.remove(listener);
+
+  /// Notify all registered host listeners that the current session is no longer valid.
+  @protected
+  void notifySessionExpired() {
+    for (final listener in List<VoidCallback>.of(_sessionExpiredListeners)) {
+      listener();
+    }
+  }
+
+  /// Restore any persisted session at app startup.
+  Future<AccountSession?> restoreSession({
+    required String savedServer,
+    required String savedToken,
+    required String deviceName,
+  });
+
+  /// Attempt a single-flight session refresh after HTTP 401.
+  /// Returns the updated [AccountSession], or null if refresh is unsupported or failed.
+  Future<AccountSession?> refreshSession();
+
+  /// Revoke session / device upload credentials and clear local credential storage.
+  Future<void> signOut();
+
+  /// Build the WebView target URI for [path].
+  Uri webViewUri(AccountSession session, String path);
+
+  /// Optional cookies to apply to WebViews before loading [session.server].
+  List<AccountWebViewCookie> webViewCookies(AccountSession session) => const [];
+
+  /// Optional extra headers for WebView initial loads.
+  Map<String, String> webViewHeaders(AccountSession session) => const {};
+
+  /// Subtitle shown in the Me header.
+  String accountSubtitle(AccountSession? session, {required String notSignedInLabel});
+
+  /// Optional custom sign-in page shown when not signed in (null uses default self-hosted prompt).
+  Widget? buildSignInPage(BuildContext context, AccountUiHost host) => null;
+
+  /// Optional account settings card replacing the raw server/token inputs in managed mode.
+  Widget? buildAccountSettingsSection(BuildContext context, AccountUiHost host) => null;
+
+  /// Optional privacy/compliance/account-deletion extension slot inside Settings.
+  Widget? buildPrivacyExtension(BuildContext context, AccountUiHost host) => null;
+
+  /// Optional extra entries for the Me tab (empty in self-hosted mode).
+  List<AccountMeEntry> buildMeEntries(BuildContext context, AccountUiHost host) => const [];
+}
+
+/// Default open-source self-hosted adapter (URL + static bearer token).
+class SelfHostedAuthAdapter extends AccountAuthAdapter {
+  AccountSession? _session;
+
+  @override
+  AuthMode get mode => AuthMode.selfHosted;
+
+  @override
+  AccountSession? get currentSession => _session;
+
+  @override
+  Future<AccountSession?> restoreSession({
+    required String savedServer,
+    required String savedToken,
+    required String deviceName,
+  }) async {
+    _session = AccountSession(server: savedServer, accessToken: savedToken);
+    return _session;
+  }
+
+  @override
+  Future<AccountSession?> refreshSession() async => null;
+
+  @override
+  Future<void> signOut() async {
+    _session = null;
+  }
+
+  @override
+  Uri webViewUri(AccountSession session, String path) {
+    final base = Uri.parse('${session.server}$path');
+    return base.replace(queryParameters: {...base.queryParameters, 'token': session.accessToken});
+  }
+
+  @override
+  String accountSubtitle(AccountSession? session, {required String notSignedInLabel}) {
+    if (session == null || session.accessToken.trim().isEmpty) return notSignedInLabel;
+    final host = Uri.tryParse(session.server)?.host;
+    return (host != null && host.isNotEmpty) ? host : session.server;
+  }
+}

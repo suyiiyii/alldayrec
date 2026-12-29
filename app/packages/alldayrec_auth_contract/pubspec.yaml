@@ -1,0 +1,11 @@
+name: alldayrec_auth_contract
+description: Pluggable account authentication and settings slot contracts for AllDayRec.
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.13.4
+
+dependencies:
+  flutter:
+    sdk: flutter

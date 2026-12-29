@@ -10,6 +10,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
+import 'account_auth.dart';
 import 'app_link.dart';
 import 'audio_progress.dart';
 import 'consent.dart';
@@ -240,7 +241,8 @@ class WebLoad {
 }
 
 class Home extends StatefulWidget {
-  const Home({super.key});
+  final AccountAuthAdapter? authAdapter;
+  const Home({super.key, this.authAdapter});
   @override
   State<Home> createState() => _HomeState();
 }
@@ -283,20 +285,138 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   static const paths = ['/', '/live', '/speakers'];
   static const prewarmDelay = Duration(seconds: 2);
 
+  final SelfHostedAuthAdapter _selfHostedFallback = SelfHostedAuthAdapter();
+  late AuthMode _activeMode = _installedAdapter.mode;
+
+  AccountAuthAdapter get _installedAdapter => widget.authAdapter ?? AccountAuthRegistry.instance;
+  bool get _hasManagedPlugin => _installedAdapter.mode == AuthMode.managed;
+  AccountAuthAdapter get _adapter =>
+      (_hasManagedPlugin && _activeMode == AuthMode.managed) ? _installedAdapter : _selfHostedFallback;
+
   bool get _signedIn => settings != null && settings!.server.trim().isNotEmpty && settings!.token.trim().isNotEmpty;
+
+  AccountSession _currentSession() {
+    final s = settings!;
+    final cur = _adapter.currentSession;
+    return AccountSession(
+      server: s.server,
+      accessToken: s.token,
+      uploadToken: s.uploadToken,
+      accountId: cur?.accountId,
+      displayLabel: cur?.displayLabel,
+      metadata: cur?.metadata ?? const {},
+    );
+  }
+
+  AccountUiHost _uiHost() => AccountUiHost(
+        onSessionChanged: _applyAdapterSession,
+        onSignedOut: _handleAdapterSignedOut,
+        openExternalUrl: (u) => Recorder.open(u).ignore(),
+        deviceName: settings?.device ?? 'phone',
+        onStopRecording: running ? _stop : null,
+        onSwitchToSelfHosted: _hasManagedPlugin ? _switchToSelfHostedMode : null,
+      );
+
+  bool _handlingSessionExpired = false;
+
+  void _onAdapterSessionExpired() {
+    if (!mounted || _handlingSessionExpired || _activeMode != AuthMode.managed) return;
+    _handlingSessionExpired = true;
+    unawaited(_handleAdapterSignedOut().whenComplete(() {
+      _handlingSessionExpired = false;
+    }));
+  }
+
+  void _switchToSelfHostedMode() {
+    if (!_hasManagedPlugin) return;
+    final s = settings;
+    if (s != null) {
+      s.authMode = 'selfHosted';
+      unawaited(s.save(persistToken: true));
+    }
+    setState(() => _activeMode = AuthMode.selfHosted);
+  }
+
+  Future<void> _switchToManagedMode() async {
+    if (!_hasManagedPlugin) return;
+    final s = settings;
+    if (s != null) {
+      final wasSignedInSelfHosted = _activeMode == AuthMode.selfHosted && _signedIn;
+      if (wasSignedInSelfHosted) {
+        if (running) await _stop();
+        s.server = '';
+        s.token = '';
+        s.uploadToken = '';
+        webPerf.configure(server: '', auth: '', appVer: version);
+        webPerf.setEnabled(false, persist: true);
+        await Recorder.account('', '', uploadToken: '');
+        _activeServer = '';
+        _activeToken = '';
+        await _clearWebSession();
+      }
+      s.authMode = 'managed';
+      await s.save(persistToken: false);
+    }
+    if (!mounted) return;
+    Navigator.popUntil(context, (r) => r.isFirst);
+    setState(() {
+      _activeMode = AuthMode.managed;
+      page = 0;
+    });
+  }
 
   @override
   void initState() {
     super.initState();
+    _installedAdapter.addSessionExpiredListener(_onAdapterSessionExpired);
     debugServer.onUnbound = () => _setSource('mic');  // as the recorder page's unbinding
     WidgetsBinding.instance.addObserver(this);
     BeanSlowDismissed.load();
     Recorder.listenLinks(_onDeepLink);
     _consumePendingLink();
     Settings.load().then((s) async {
+      if (_hasManagedPlugin) {
+        final restored = await _installedAdapter.restoreSession(
+          savedServer: s.server,
+          savedToken: s.token,
+          deviceName: s.device,
+        );
+        if (restored != null && restored.isSignedIn) {
+          _activeMode = AuthMode.managed;
+          s.authMode = 'managed';
+          s.server = restored.server;
+          s.token = restored.accessToken;
+          s.uploadToken = restored.uploadToken;
+        } else if (s.server.trim().isNotEmpty && s.token.trim().isNotEmpty && s.authMode != 'managed') {
+          // Legacy self-hosted upgrade or active self-hosted session: preserve credentials with zero interruption.
+          _activeMode = AuthMode.selfHosted;
+          await _selfHostedFallback.restoreSession(
+            savedServer: s.server,
+            savedToken: s.token,
+            deviceName: s.device,
+          );
+        } else {
+          _activeMode = s.authMode == 'selfHosted' ? AuthMode.selfHosted : AuthMode.managed;
+          if (_activeMode == AuthMode.managed) {
+            s.server = '';
+            s.token = '';
+            s.uploadToken = '';
+          }
+        }
+      } else {
+        _activeMode = AuthMode.selfHosted;
+        await _selfHostedFallback.restoreSession(
+          savedServer: s.server,
+          savedToken: s.token,
+          deviceName: s.device,
+        );
+      }
       if (!mounted) return;
       webPerf.configure(server: s.server, auth: s.token);
       await webPerf.loadCached();
+      if (_activeMode == AuthMode.managed && s.hasUploadCredentials) {
+        await Recorder.account(s.server, s.token, uploadToken: s.uploadToken);
+      }
       if (!mounted) return;
       setState(() {
         settings = s;
@@ -322,7 +442,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (!mounted) return;
       // uploading does not wait for recording: pieces left over (a stop, a kill, a lost network) go now. Not in a store
       // build: its data-sync service must be one the person starts (Play's foreground-service rules), 上传's 立即上传
-      if (!store && s['running'] != true && s['uploading'] != true && (s['pending'] ?? 0) > 0 && settings?.token.isNotEmpty == true) {
+      if (!store && s['running'] != true && s['uploading'] != true && (s['pending'] ?? 0) > 0 && settings?.hasUploadCredentials == true) {
         await Recorder.upload();
       }
       if (mounted) {
@@ -331,7 +451,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       }
       // the BLE recorder records by itself: with it as the source the link just runs, no start/stop (a failed start,
       // e.g. a permission still to grant, is tried again every 30 s)
-      if (ble && !Recorder.hold && s['dfuBusy'] != true && s['running'] != true && settings!.token.isNotEmpty &&
+      if (ble && !Recorder.hold && s['dfuBusy'] != true && s['running'] != true && settings?.hasUploadCredentials == true &&
           DateTime.now().difference(autoStarted).inSeconds >= 30) {
         autoStarted = DateTime.now();
         await _start();
@@ -340,7 +460,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   }
 
   @override
+  void didUpdateWidget(covariant Home oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldAdapter = oldWidget.authAdapter ?? AccountAuthRegistry.instance;
+    if (!identical(oldAdapter, _installedAdapter)) {
+      oldAdapter.removeSessionExpiredListener(_onAdapterSessionExpired);
+      _installedAdapter.addSessionExpiredListener(_onAdapterSessionExpired);
+    }
+  }
+
+  @override
   void dispose() {
+    _installedAdapter.removeSessionExpiredListener(_onAdapterSessionExpired);
     ticker?.cancel();
     _prewarmTimer?.cancel();
     _cancelShare();
@@ -565,9 +696,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           onUrlChange: tab == null ? null : (u) => u.url != null ? _follow(tab, u.url!) : null));
   }
 
-  Uri _url(String path) {
-    final base = Uri.parse('${settings!.server}$path');
-    return base.replace(queryParameters: {...base.queryParameters, 'token': settings!.token});  // ?token= sets the cookie
+  Uri _url(String path) => _adapter.webViewUri(_currentSession(), path);
+
+  Future<void> _applyWebViewCookies(AccountSession session) async {
+    final cookies = _adapter.webViewCookies(session);
+    if (cookies.isEmpty) return;
+    try {
+      final mgr = WebViewCookieManager();
+      for (final c in cookies) {
+        await mgr.setCookie(WebViewCookie(name: c.name, value: c.value, domain: c.domain, path: c.path));
+      }
+    } catch (_) {}
   }
 
   Future<void> _ensureUa(WebViewController probe) {
@@ -590,7 +729,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   }
 
   Future<void> _ensureTabLoaded(int tab, {String? path, String trigger = 'tab_switch'}) async {
-    if (!_signedIn || tab < 0 || tab >= webs.length) return;
+    if (!_signedIn || tab < 0 || tab >= webs.length || WebViewPlatform.instance == null) return;
     if (path == null && _tabRequested[tab]) return;
     final gen = _sessionGen;
     final targetPath = path ?? paths[tab];
@@ -607,7 +746,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       loads[tab] = WebLoad();
     }
     webPerf.onTrigger(tab, targetPath, trigger, visible: tab == page && trigger != 'prewarm');
-    w.loadRequest(_url(targetPath));
+    final session = _currentSession();
+    await _applyWebViewCookies(session);
+    if (!mounted || gen != _sessionGen || webs[tab] != w) return;
+    final headers = _adapter.webViewHeaders(session);
+    if (headers.isEmpty) {
+      w.loadRequest(_url(targetPath));
+    } else {
+      w.loadRequest(_url(targetPath), headers: headers);
+    }
     if (mounted) setState(() {});
   }
 
@@ -677,6 +824,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       }
       webs[i] = null;
     }
+    if (WebViewPlatform.instance == null) return;
     final target = cleaner ?? _web();
     await target.clearCache().catchError((_) {});
     await target.clearLocalStorage().catchError((_) {});
@@ -806,6 +954,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// A web page (设备状态与更多: /me) in a WebView of its own, there while open;
   /// back (the key or the app bar's arrow) closes a dialog on the page, then goes through its history, as in the tabs' WebViews.
   void _openWeb(String title, String path) {
+    final session = _currentSession();
+    unawaited(_applyWebViewCookies(session));
     _open(
       title,
       _ModalWebPage(
@@ -815,6 +965,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           onModalReload: onReload,
         ),
         url: _url(path),
+        headers: _adapter.webViewHeaders(session),
         closeDialog: _closeDialog,
         onDisposeController: (c) {
           dropped.remove(c);
@@ -822,6 +973,63 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         },
       ),
     );
+  }
+
+  Future<void> _applyAdapterSession(AccountSession session) async {
+    final s = settings;
+    if (s == null) return;
+    final reason = webCleanupReason(
+      previousServer: _activeServer,
+      previousToken: _activeToken,
+      nextServer: session.server,
+      nextToken: session.accessToken,
+    );
+    final sessionChanged = reason != WebCleanupReason.none ||
+        _normalizeServer(_activeServer) != _normalizeServer(session.server) ||
+        _activeToken.trim() != session.accessToken.trim();
+    _activeMode = AuthMode.managed;
+    s.authMode = 'managed';
+    s.server = session.server;
+    s.token = session.accessToken;
+    s.uploadToken = session.uploadToken;
+    await s.save(persistToken: false);
+    webPerf.configure(server: s.server, auth: s.token, appVer: version);
+    await Recorder.account(s.server, s.token, uploadToken: s.uploadToken);
+    _activeServer = s.server;
+    _activeToken = s.token;
+    if (reason != WebCleanupReason.none) {
+      webPerf.setEnabled(false, persist: true);
+      await _clearWebSession();
+    }
+    await _applyWebViewCookies(session);
+    autoStarted = DateTime(2000);
+    if (!mounted) return;
+    Navigator.popUntil(context, (r) => r.isFirst);
+    setState(() => page = 0);
+    if (_signedIn && (sessionChanged || !_tabRequested[0])) {
+      unawaited(_ensureTabLoaded(0));
+    }
+    _slices();
+  }
+
+  Future<void> _handleAdapterSignedOut() async {
+    final s = settings;
+    if (s == null) return;
+    if (running) await _stop();
+    s.server = '';
+    s.token = '';
+    s.uploadToken = '';
+    s.authMode = _activeMode == AuthMode.managed ? 'managed' : 'selfHosted';
+    await s.save(persistToken: _adapter.mode == AuthMode.selfHosted);
+    webPerf.configure(server: '', auth: '', appVer: version);
+    webPerf.setEnabled(false, persist: true);
+    await Recorder.account('', '', uploadToken: '');
+    _activeServer = '';
+    _activeToken = '';
+    await _clearWebSession();
+    if (!mounted) return;
+    Navigator.popUntil(context, (r) => r.isFirst);
+    setState(() => page = 0);
   }
 
   Future<void> _saved() async {
@@ -835,9 +1043,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final sessionChanged = reason != WebCleanupReason.none ||
         _normalizeServer(_activeServer) != _normalizeServer(s.server) ||
         _activeToken.trim() != s.token.trim();
-    await s.save();
+    if (_activeMode == AuthMode.selfHosted) {
+      s.authMode = 'selfHosted';
+    }
+    await s.save(persistToken: _adapter.mode == AuthMode.selfHosted);
     webPerf.configure(server: s.server, auth: s.token, appVer: version);
-    await Recorder.account(s.server, s.token);
+    await Recorder.account(s.server, s.token, uploadToken: s.uploadToken);
     _activeServer = s.server;
     _activeToken = s.token;
     if (reason != WebCleanupReason.none) {
@@ -926,7 +1137,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     note = '';
     try {
       final s = settings!;
-      await Recorder.start(server: s.server, token: s.token, device: s.device, archive: s.archive, source: s.source,
+      await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, device: s.device, archive: s.archive, source: s.source,
           slices: await Slices.fetch(s) ?? await Slices.cached());
       return null;
     } on PlatformException catch (e) {
@@ -1011,7 +1222,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
               Expanded(child: IndexedStack(index: page, children: [  // keeps the WebView alive across pages
               for (final (i, w) in webs.indexed)
                 !_signedIn
-                    ? _Empty(onSetup: _openSettings)
+                    ? (_adapter.buildSignInPage(context, _uiHost()) ??
+                        _Empty(
+                          onSetup: _openSettings,
+                          onSwitchToManaged:
+                              (_hasManagedPlugin && _activeMode == AuthMode.selfHosted) ? _switchToManagedMode : null,
+                        ))
                     : w == null
                         ? WebTabSkeleton(tab: i, active: page == i)
                         : Stack(children: [
@@ -1045,7 +1261,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     ));
   }
 
-  void _openSettings() => _open(AppLocalizations.of(context).settings, SettingsPage(settings: settings!, onSaved: _saved));
+  void _openSettings() => _open(
+      AppLocalizations.of(context).settings,
+      SettingsPage(
+        settings: settings!,
+        onSaved: _saved,
+        authAdapter: _adapter,
+        uiHost: _uiHost(),
+        onSwitchToManaged: (_hasManagedPlugin && _activeMode == AuthMode.selfHosted) ? _switchToManagedMode : null,
+      ));
   void _openRecorder() => _open(AppLocalizations.of(context).recorder, RecorderPage(onSource: _setSource));
   void _openFindRecorders() => _open(AppLocalizations.of(context).findRecorders, const FindRecordersPage());
 
@@ -1129,6 +1353,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// 我的: this phone, and the native pages.
   Widget _me(ColorScheme cs) {
     final s = settings!, l = AppLocalizations.of(context);
+    final host = _uiHost();
+    final extraMeEntries = _adapter.buildMeEntries(context, host);
     Widget entry(IconData icon, String title, VoidCallback onTap, [String? sub, VoidCallback? onLongPress]) => ListTile(
         leading: Icon(icon), title: Text(title), subtitle: sub == null ? null : Text(sub), onTap: onTap, onLongPress: onLongPress,
         trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant));
@@ -1136,9 +1362,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       ListTile(
         leading: CircleAvatar(backgroundColor: cs.primaryContainer, child: Icon(Icons.smartphone_rounded, color: cs.onPrimaryContainer)),
         title: Text(s.device),
-        subtitle: Text(s.token.isEmpty ? l.notSignedIn : Uri.tryParse(s.server)?.host ?? s.server),
+        subtitle: Text(_adapter.accountSubtitle(_signedIn ? _currentSession() : null, notSignedInLabel: l.notSignedIn)),
       ),
       const Divider(),
+      for (final extra in extraMeEntries) entry(extra.icon, extra.title, extra.onTap, extra.subtitle),
       entry(Icons.bluetooth_outlined, l.recorder, _openRecorder),
       entry(Icons.radar_rounded, l.findRecorders, _openFindRecorders),
       entry(Icons.devices_outlined, l.deviceStatusAndMore, s.token.isEmpty ? _openSettings : () => _openWeb(l.deviceStatusAndMore, '/me'),
@@ -1344,7 +1571,8 @@ class LoadFailed extends StatelessWidget {
 
 class _Empty extends StatelessWidget {
   final VoidCallback onSetup;
-  const _Empty({required this.onSetup});
+  final VoidCallback? onSwitchToManaged;
+  const _Empty({required this.onSetup, this.onSwitchToManaged});
   @override
   Widget build(BuildContext context) => Center(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
@@ -1353,6 +1581,14 @@ class _Empty extends StatelessWidget {
           Text(AppLocalizations.of(context).emptyNotSignedIn),
           const SizedBox(height: 12),
           OutlinedButton(onPressed: onSetup, child: Text(AppLocalizations.of(context).goToSettings)),
+          if (onSwitchToManaged != null) ...[
+            const SizedBox(height: 8),
+            TextButton(
+              key: const Key('empty_switch_to_managed_button'),
+              onPressed: onSwitchToManaged,
+              child: Text(AppLocalizations.of(context).switchToManagedAccount),
+            ),
+          ],
         ]),
       );
 }
@@ -1362,12 +1598,14 @@ class _Empty extends StatelessWidget {
 class _ModalWebPage extends StatefulWidget {
   final WebViewController Function(WebLoad load, VoidCallback onChanged, VoidCallback onReload) createController;
   final Uri url;
+  final Map<String, String> headers;
   final Future<bool> Function(WebViewController c) closeDialog;
   final void Function(WebViewController c) onDisposeController;
 
   const _ModalWebPage({
     required this.createController,
     required this.url,
+    this.headers = const {},
     required this.closeDialog,
     required this.onDisposeController,
   });
@@ -1380,16 +1618,24 @@ class _ModalWebPageState extends State<_ModalWebPage> {
   final WebLoad _load = WebLoad();
   late final WebViewController _controller;
 
+  void _loadFromStart() {
+    if (widget.headers.isEmpty) {
+      _controller.loadRequest(widget.url);
+    } else {
+      _controller.loadRequest(widget.url, headers: widget.headers);
+    }
+  }
+
   void _reloadFromState() {
     if (!mounted || ModalRoute.of(context)?.isActive != true) return;
     setState(() {});
-    _load.load(reload: _controller.reload, fromStart: () => _controller.loadRequest(widget.url));
+    _load.load(reload: _controller.reload, fromStart: _loadFromStart);
   }
 
   void _retry() {
     if (!mounted) return;
     setState(() => _load.retrying());
-    _load.load(reload: _controller.reload, fromStart: () => _controller.loadRequest(widget.url));
+    _load.load(reload: _controller.reload, fromStart: _loadFromStart);
   }
 
   @override
@@ -1401,7 +1647,8 @@ class _ModalWebPageState extends State<_ModalWebPage> {
         if (mounted) setState(() {});
       },
       _reloadFromState,
-    )..loadRequest(widget.url);
+    );
+    _loadFromStart();
   }
 
   @override

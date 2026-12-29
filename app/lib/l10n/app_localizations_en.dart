@@ -1753,4 +1753,60 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get micResumeNow => 'Resume recording';
+
+  @override
+  String get privacyDataSection => 'Privacy & data';
+
+  @override
+  String get audioRetentionTitle => 'Original audio retention';
+
+  @override
+  String get audioRetentionSub =>
+      'Choose how long original audio stays on the server. Transcripts and summaries are unaffected.';
+
+  @override
+  String get audioRetentionForever => 'Forever';
+
+  @override
+  String audioRetentionDays(int days) {
+    return '$days days';
+  }
+
+  @override
+  String get audioRetentionZero => '0 days (no audio kept)';
+
+  @override
+  String get audioRetentionSaved => 'Audio retention policy updated';
+
+  @override
+  String get audioRetentionFailed => 'Could not update audio retention policy';
+
+  @override
+  String get clearVoiceprintsTitle => 'Clear voiceprints';
+
+  @override
+  String get clearVoiceprintsSub =>
+      'Delete all stored voiceprint embeddings and voice clips. Contacts, profiles, and transcripts stay intact.';
+
+  @override
+  String get clearVoiceprintsConfirmTitle => 'Clear all voiceprints?';
+
+  @override
+  String get clearVoiceprintsConfirmBody =>
+      'This permanently deletes all voiceprint embeddings and voice clips for this account. Contacts, profiles, transcripts, and summaries will be kept.';
+
+  @override
+  String get clearVoiceprintsAction => 'Clear voiceprints';
+
+  @override
+  String get clearVoiceprintsDone => 'Voiceprints cleared';
+
+  @override
+  String get clearVoiceprintsFailed => 'Could not clear voiceprints';
+
+  @override
+  String get switchToManagedAccount => 'Sign in with managed account';
+
+  @override
+  String get switchToSelfHosted => 'Switch to self-hosted server';
 }

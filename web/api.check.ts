@@ -1,7 +1,27 @@
 // node --experimental-strip-types web/api.check.ts: a failed call says its HTTP status, 0 when nothing answered. The
 // conversation page shows 找不到这段对话 on a 404 only; any other failure is a load to try again.
 import assert from "node:assert/strict";
-import { ApiError, beanBehind, card, caseText, chargeText, fold, get, hitSegments, holdLeft, lateBehind, micGap, type DeviceStatus, type Row } from "./src/lib/api.ts";
+import {
+  ApiError,
+  beanBehind,
+  card,
+  caseText,
+  chargeText,
+  clearVoiceprints,
+  configureAuthHooks,
+  fold,
+  get,
+  getAudioRetention,
+  getVoiceprintState,
+  hitSegments,
+  holdLeft,
+  lateBehind,
+  logoutSession,
+  micGap,
+  setAudioRetention,
+  type DeviceStatus,
+  type Row,
+} from "./src/lib/api.ts";
 import { i18n } from "./src/i18n.ts";
 
 async function failure(answer: () => Promise<Response>) {
@@ -117,3 +137,88 @@ const longSegs = hitSegments(longText, [[100, 102]], 50);
 assert.equal(longSegs[0].text, "…");
 assert.equal(longSegs.some((s) => s.hit && s.text === "声纹"), true);
 assert.equal(longSegs.at(-1)?.text, "…");
+
+// Audio retention, voiceprint clear, and single-flight 401 refresh/logout hooks
+{
+  let token = "expired-access";
+  let refreshCount = 0;
+  let unauthorizedCount = 0;
+  let logoutCalls = 0;
+  let deleteVpCalls = 0;
+  let savedDays: number | null | undefined = undefined;
+
+  configureAuthHooks({
+    getAccessToken: () => token,
+    onUnauthorized: () => {
+      unauthorizedCount++;
+    },
+  });
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const auth = new Headers(init?.headers).get("Authorization");
+    if (url === "/api/auth/refresh" && method === "POST") {
+      refreshCount++;
+      await new Promise((r) => setTimeout(r, 10));
+      token = "fresh-access";
+      return Response.json({ access_token: token }, { status: 200 });
+    }
+    if (url === "/api/auth/logout" && method === "POST") {
+      logoutCalls++;
+      return Response.json({ ok: true }, { status: 200 });
+    }
+    if (auth !== "Bearer fresh-access") {
+      return Response.json({ detail: "expired" }, { status: 401 });
+    }
+    if (url === "/api/audio-retention" && method === "GET") {
+      return Response.json({ audio_retention_days: null, mode: "forever", allowed: [null, 0, 30, 90] });
+    }
+    if (url === "/api/audio-retention" && method === "PUT") {
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { audio_retention_days: number | null };
+      savedDays = parsed.audio_retention_days;
+      return Response.json({ audio_retention_days: savedDays, mode: savedDays === null ? "forever" : `${savedDays}d`, allowed: [null, 0, 30, 90] });
+    }
+    if (url === "/api/voiceprints/state" && method === "GET") {
+      return Response.json({ voice_learning_state: "active", allowed: true });
+    }
+    if (url === "/api/voiceprints" && method === "DELETE") {
+      deleteVpCalls++;
+      return Response.json({ ok: true });
+    }
+    return Response.json({ detail: "not found" }, { status: 404 });
+  }) as typeof fetch;
+
+  // Concurrent 401 calls share a single POST /api/auth/refresh and both replay cleanly.
+  const [ret, vp] = await Promise.all([getAudioRetention(), getVoiceprintState()]);
+  assert.equal(refreshCount, 1);
+  assert.equal(ret.audio_retention_days, null);
+  assert.equal(vp.voice_learning_state, "active");
+
+  const updated = await setAudioRetention(30);
+  assert.equal(savedDays, 30);
+  assert.equal(updated.audio_retention_days, 30);
+
+  const cleared = await clearVoiceprints();
+  assert.equal(deleteVpCalls, 1);
+  assert.equal(cleared.ok, true);
+
+  await logoutSession("ref-1");
+  assert.equal(logoutCalls, 1);
+
+  // When refresh fails, onUnauthorized fires and 401 ApiError is thrown without looping.
+  token = "revoked";
+  globalThis.fetch = (async () => Response.json({ detail: "unauthorized" }, { status: 401 })) as typeof fetch;
+  await assert.rejects(() => getAudioRetention(), (e: unknown) => e instanceof ApiError && e.status === 401);
+  assert.equal(unauthorizedCount, 1);
+
+  // Self-hosted default (authHooks == null): 401 must NOT probe /api/auth/refresh.
+  configureAuthHooks(null);
+  const selfHostedUrls: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    selfHostedUrls.push(String(input));
+    return Response.json({ detail: "unauthorized" }, { status: 401 });
+  }) as typeof fetch;
+  await assert.rejects(() => getAudioRetention(), (e: unknown) => e instanceof ApiError && e.status === 401);
+  assert.deepEqual(selfHostedUrls, ["/api/audio-retention"]);
+}
