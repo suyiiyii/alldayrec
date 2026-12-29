@@ -75,7 +75,7 @@ def device_status(device: str, st: PipelineState) -> dict:
             "last_speech": st.last_speech.isoformat(timespec="seconds") if st.last_speech else None,
             "refine": st.refine, "conversation": st.conversation, "drafting": st.drafting, "draft": st.draft,
             "seg_emb_failed": st.seg_emb_failed,  # pieces whose segment voiceprints were not kept (logged)
-            "standby": st.standby,  # its speech left to this device in the same place (colocate.py): audio kept, not transcribed
+            "standby": None,  # keep the field for older clients; every device transcribes its own speech
             "analyzing": st.analyzing,  # the live analysis is running
             "draft_to": st.draft_to.isoformat(timespec="seconds") if st.draft_to else None,
             # how far behind what one reads now is: its newest sentence's end to its showing; the median a diagnosis

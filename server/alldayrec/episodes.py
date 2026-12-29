@@ -1366,24 +1366,25 @@ def search_with_episodes(
     exact: bool = False,
     fuzzy: bool = True,
     with_sound_tags: bool = True,
+    before_id: str | None = None,
 ) -> list[dict]:
     """Timeline and search query that folds active L2 Episode members into 1 main Episode card while preserving
     exact `before` cursor pagination and deduplicated search results. Falls back 100% unchanged when disabled."""
-    if not enabled():
-        res = db.search(q, tag, who, after, before, limit, local=local, sort=sort, device=device, exact=exact, fuzzy=fuzzy)
-        return sound_events.with_tags(res) if with_sound_tags else res
-
-    member_map = db.active_episode_member_map()
-    if not member_map:
+    member_map = db.active_episode_member_map() if enabled() else {}
+    paged_sources = before_id is not None and not q
+    if not member_map and not paged_sources:
         res = db.search(q, tag, who, after, before, limit, local=local, sort=sort, device=device, exact=exact, fuzzy=fuzzy)
         return sound_events.with_tags(res) if with_sound_tags else res
 
     # Path A: empty q (home timeline browsing) — exact pagination by merging standalone L1s + active Episodes
     if not (q and q.strip()):
         clauses, args = [], []
+        if before and before_id:
+            clauses.append("(c.start, c.id) < (?, ?)")
+            args.extend([before, before_id])
         for value, clause in (
             (after, "c.start >= ?"),
-            (before, "c.start < ?"),
+            (before if not before_id else "", "c.start < ?"),
             (device, "c.device = ?"),
             (who, "EXISTS (SELECT 1 FROM json_each(c.participants) WHERE value = ?)"),
             (tag, "EXISTS (SELECT 1 FROM json_each(s.body, '$.tags') WHERE value = ?)"),
@@ -1391,13 +1392,14 @@ def search_with_episodes(
             if value:
                 clauses.append(clause)
                 args.append(value)
-        clauses.append(
-            "c.id NOT IN (SELECT em.conv_id FROM episode_members em JOIN episodes e ON e.id = em.episode_id WHERE e.status = 'active')"
-        )
+        if member_map:
+            clauses.append(
+                "c.id NOT IN (SELECT em.conv_id FROM episode_members em JOIN episodes e ON e.id = em.episode_id WHERE e.status = 'active')"
+            )
         lim = limit if limit > 0 else -1
         sql = (
             "SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
-            " WHERE " + " AND ".join(clauses) + " ORDER BY c.start DESC LIMIT ?"
+            " WHERE " + (" AND ".join(clauses) or "1") + " ORDER BY c.start DESC, c.id DESC LIMIT ?"
         )
         standalone = [
             {**db._conversation(r), "summary": json.loads(r["body"]) if r["body"] else None}
@@ -1405,8 +1407,9 @@ def search_with_episodes(
         ]
         eps = [
             episode_card(ep)
-            for ep in db.episodes(status="active")
-            if _episode_matches_filters(ep, tag=tag, who=who, after=after, before=before, device=device)
+            for ep in (db.episodes(status="active") if member_map else [])
+            if _episode_matches_filters(ep, tag=tag, who=who, after=after, before=before if not before_id else "", device=device)
+            and (not (before and before_id) or (ep["start"], ep["id"]) < (before, before_id))
         ]
         merged = sorted(standalone + eps, key=lambda x: (x["start"], x["id"]), reverse=True)
         if limit > 0:

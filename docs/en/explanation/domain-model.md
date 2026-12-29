@@ -35,8 +35,8 @@ Almost every object carries a device (`device` or `source`) and a time range. Th
 | Uploaded piece | The audio of one upload | `(device, start_ms)` | `pieces` table + `recordings/chunks/<device>/<date>/<HH>.<ext>` | `POST /api/chunks` (`audio.save`, `audio.save_file`) | A longer copy with the same device and start replaces the row; a copy as long or shorter does not | Kept by default; exclusive pieces are reclaimed by per-conversation Opus sealing, hard delete, or audio retention |
 | Sealed conversation audio | Standalone Opus object(s) encoded for one closed conversation | `(conv_id, part)` | `conversation_audio` + `audio/conv/<conv_id>.opus` (sliced past `CONV_SLICE_S`) | `seal.seal_conversation` (`SEAL_MODE=conv`) | Replaced on force-reseal | O(1) deleted by `DELETE /api/conversation/{id}` or 4-tier retention |
 | Final piece | Audio the final layer sends to the engine at once | None | Memory | `final_piece` in `device_pipeline.py` | — | Dropped from memory after its commit |
-| Processed coverage | A time range a layer has processed, pauses included | `(device, start_ms, end_ms, layer)` | `processed_audio` | A final piece's commit (`final` or `standby`); a late span's commit (`late`, and `standby` for the parts another device in the same place has) | When a device stops standing by, its `standby` rows of the last 300 s are deleted and that audio goes to the late layer (`colocate.resume`) | Kept |
-| Late span | Audio that arrived after the final layer had read past its time | `id` | `late_spans` | An upload found late (`late_store.record`); a device that stops standing by (`colocate.resume`); a historical scan (`late_backfill.py`) | The late processor: splits it, sets its status, counts tries | `waiting` → `processing` → `done`, or `deferred`, `failed` (a retry, `late_store.requeue`: back to `waiting`) |
+| Processed coverage | Time this device has processed, including pauses | `(device, start_ms, end_ms, layer)` | `processed_audio` | Final piece (`final`) or late span (`late`) commit | Late uploads check only this device’s coverage | Kept, including historical `standby` ranges |
+| Late span | Audio that arrived after the final layer had read past its time | `id` | `late_spans` | An upload found late (`late_store.record`) or a historical scan (`late_backfill.py`) | The late processor: splits it, sets its status, counts tries | `waiting` → `processing` → `done`, or `deferred`, `failed` (a retry, `late_store.requeue`: back to `waiting`) |
 | Device progress | Each device's cursors and flags | Key name | `kv` table | The pipeline and the upload endpoints | Same | See [The processing loop](#the-processing-loop) |
 
 The `kv` keys for a device `<d>`:
@@ -51,7 +51,6 @@ The `kv` keys for a device `<d>`:
 | `hold:<d>` | The phone has older audio still to send; the final layer waits at this time | `audio.hold`, `audio.held` |
 | `end_at:<d>` | When the recorder stopped | `POST /api/chunks/end` |
 | `first_bind:<d>` | When the device was first bound (unix ms): its audio from then on is this account's; binding it to another phone or unbinding it never changes this. Set the first time it is needed: the device's first app `connect` event; with none, its first piece (a piece's time can be a recorder's unset clock); with neither, that moment is returned and not kept, so the first connect or piece still sets it | `db.first_bind` (`GET /api/coverage`, `POST /api/device-log` with a `connect`) |
-| `standby:<d>` | Which device this device stands by for, and from when (`since`) | `colocate.decide`, `colocate.take` |
 
 ### Text
 
@@ -295,9 +294,8 @@ The server runs three transcription layers over one audio stream and two AI laye
 | Layer | When it runs | Reads | Writes |
 |---|---|---|---|
 | Final | Always, per device (`final_loop` in `device_pipeline.py`) | The device's stream from `finalized_to`, without what lies after a `hold` or what the late layer has processed | `sentences`, `processed_audio` (`final`), `conversations`, `summaries` (`pending`), `timelines`; `finalized_to`, `open_conversation`, `live` in `kv` |
-| └ Standby | A branch of the final layer: another device of the tenant records the same sound in the same place (their levels rise and fall together, `colocate.py`) | The level envelopes of both devices' pieces (`pieces.env`) | Only `processed_audio` (`standby`), and `finalized_to` moves on. No engine call, no sentences, conversations, drafts or live analysis. Of the two, the one that hears better transcribes and the other stands by (`colocate.quality`: how many dB its speech is above its floor, less for speech too quiet, missing frames and clipping). It transcribes again when the other device sends no audio for 90 s or the two stop correlating; in the second case, what it left to the other in the last 300 s goes to the late layer. A standby that hears better by 6 dB or more in each of the last two 300 s windows takes over, and the other stands by; back in one place after parting, the one that stood by stands by again, switching only by this rule, unless either had no audio for 90 s in between (off overnight: judged as one just started). A device that just started waits, up to 180 s after the piece, for a window to be judged on |
-| Draft | A page watches, the device had new audio in the last 120 s, and it is not standing by (`drafting`) | The device's newest 300 s of audio (`edge_feed`, skipping any backlog) | `drafts`; `draft_to` in `kv` |
-| Late | One serial processor per tenant (`processor` in `late.py`) | `late_spans`; pieces read at exact times (`read_exact`) | `sentences` (`late = 1`), new or merged `conversations`, `voices`, `conversation_aliases`, `processed_audio` (`late` or `standby`), `summaries` (written again) |
+| Draft | A page watches and the device had new audio in the last 120 s (`drafting`) | The device's newest 300 s of audio (`edge_feed`, skipping any backlog) | `drafts`; `draft_to` in `kv` |
+| Late | One serial processor per tenant (`processor` in `late.py`) | `late_spans`; pieces read at exact times (`read_exact`) | `sentences` (`late = 1`), new or merged `conversations`, `voices`, `conversation_aliases`, `processed_audio` (`late`), `summaries` (written again) |
 | Live analysis | A page is in front, the conversation going on has 60 s of speech, then after every 120 s of new speech; or 立即总结 (summarize now) is pressed | The open conversation's final sentences plus drafts (`open_view`) | `live:<d>` in `kv`; `timelines` when the conversation closes |
 | Summary | Queued when a conversation closes; 4 workers (`SUMMARY_WORKERS`) | `conversation_rows`; when a live analysis exists, its agent writes the final summary | `summaries`; then `name_hints`, and `profiles` that already exist |
 
@@ -322,13 +320,10 @@ flowchart TD
     D -- "yes" --> E{"speech<br/>in it?"}
     E -- "no" --> T
     D -- "not yet" --> W["wait 2 s"] --> D
-    E -- "yes" --> F{"colocate<br/>.decide"}
-    F -- "left to another<br/>device here" --> T
-    F -- "transcribe" --> G["engine<br/>voiceprint labels"]
-    F -- "wait" --> W
+    E -- "yes" --> G["engine<br/>voiceprint labels"]
     G -- "fails" --> R["take back voiceprints<br/>wait 10 s<br/>cursor unchanged"] --> W
     G -- "ok" --> H["Grouper<br/>sentences into conversations<br/>closed after a 300 s pause"]
-    H --> T["commit in one transaction<br/>move finalized_to<br/>no speech: cursor only<br/>left to another: standby"]
+    H --> T["commit in one transaction<br/>move finalized_to<br/>record this device’s coverage"]
     T --> D
 ```
 
@@ -396,7 +391,7 @@ flowchart TD
     K -- "no" --> K
     K -- "yes" --> O{"A conversation<br/>going on within<br/>300 s?"}
     O -- "yes" --> DF["deferred<br/>wait for it to close"] --> K
-    O -- "no" --> X["Parts another device<br/>here transcribed: standby<br/>the rest cut by next_cut<br/>transcribed, labelled"]
+    O -- "no" --> X["Unprocessed intervals on this device<br/>cut by next_cut<br/>transcribed, labelled"]
     X --> Y["One transaction<br/>insert sentences only<br/>late = 1, into a neighbour<br/>or a new conversation<br/>two conversations with<br/>no 300 s gap left merge<br/>conversation_aliases"]
     Y --> Z["processed_audio late<br/>span done<br/>changed conversations<br/>summarized again"]
 ```

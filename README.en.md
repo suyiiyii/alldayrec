@@ -154,6 +154,8 @@ Details: [How to run from source](https://suyiiyii.github.io/alldayrec/en/how-to
 
 Scan the QR code on the web UI's **Connect** page to pair your phone app. See [Install and connect the phone app](https://suyiiyii.github.io/alldayrec/en/how-to/install-app.html) and [Reach the server from a phone](https://suyiiyii.github.io/alldayrec/en/how-to/remote-access.html).
 
+When several devices record at the same time, the server transcribes each source independently. Offline uploads follow each device’s recording time. A paid transcription provider may charge for each source.
+
 ## Hardware
 
 For all-day wear, connect one of these recorders:

@@ -136,6 +136,10 @@ export function slimConversation(c: Conversation): Conversation {
   return {
     id: c.id,
     ...(c.kind ? { kind: c.kind } : {}),
+    ...(c.other_recordings?.length ? {
+      device: c.device,
+      other_recordings: c.other_recordings.map(({ id, device }) => ({ id, device })),
+    } : {}),
     ...(c.episode_id ? { episode_id: c.episode_id } : {}),
     ...(c.member_count !== undefined ? { member_count: c.member_count } : {}),
     ...(c.interruption_count !== undefined ? { interruption_count: c.interruption_count } : {}),

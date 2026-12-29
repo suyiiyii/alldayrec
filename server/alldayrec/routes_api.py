@@ -26,6 +26,7 @@ from alldayrec import mcp_server
 from alldayrec import mcp_links
 from alldayrec import qwen_stream
 from alldayrec import recap
+from alldayrec import simultaneous
 from alldayrec import sound_events
 from alldayrec import split
 from alldayrec import summary
@@ -168,13 +169,14 @@ async def calendar():
 
 @router.get("/api/search")
 async def search(response: Response, q: str = "", tag: str = "", who: str = "", after: str = "", before: str = "", limit: int = 30,
-                 sound: str = "", sort: str = "", exact: int = 0):
+                 sound: str = "", sort: str = "", exact: int = 0, sources: bool = False, before_id: str = ""):
     """db.search; `before` is the start of the last one already shown. When q is non-empty, sort defaults to
     `relevance` (or `time`), and each conversation includes Top-2 `hits`. sound (music, vehicle, quiet): only those
     with that sound tag (sound_events.search; the tenant's sound off: ignored). When `sound` is set, `sort` is
     ignored and conversations are always scanned newest-first so `X-Searched-To` pagination stays exact. Looking at
     only so many conversations per call, it may stop before `limit`: then the header X-Searched-To is where it
-    stopped, the `before` to go on with."""
+    stopped, the `before` to go on with. In unfiltered timeline browsing, `sources=true` adds links to
+    strongly matching parallel captures as `other_recordings`. Use `before_id` alongside `before` to page across tied starts."""
     if sort not in ("", "relevance", "time"):
         raise HTTPException(400, "sort is relevance or time")
     if sound and sound_events.model():
@@ -192,12 +194,17 @@ async def search(response: Response, q: str = "", tag: str = "", who: str = "", 
         if to:
             response.headers["X-Searched-To"] = to
         return cs
-    return await anyio.to_thread.run_sync(
-        lambda: episodes.search_with_episodes(
-            q, tag, who, after, before, limit, local=True, sort=sort, exact=bool(exact), with_sound_tags=True
-        ),
-        limiter=threads.DB,
-    )
+    def load():
+        timeline = sources and not (q or tag or who or after or sound)
+        cards = episodes.search_with_episodes(
+            q, tag, who, after, before, limit, local=True, sort=sort, exact=bool(exact), with_sound_tags=True,
+            before_id=before_id if timeline else None,
+        )
+        if timeline:
+            return simultaneous.associate(cards)
+        return cards
+
+    return await anyio.to_thread.run_sync(load, limiter=threads.DB)
 
 
 @router.get("/api/transcript/window")

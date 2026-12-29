@@ -242,7 +242,7 @@ type: reference
 
 | 方法 | 说明 | 参数 |
 |---|---|---|
-| `GET` | db.search; `before` is the start of the last one already shown. | `q?` (query, string)<br>`tag?` (query, string)<br>`who?` (query, string)<br>`after?` (query, string)<br>`before?` (query, string)<br>`limit?` (query, integer)<br>`sound?` (query, string)<br>`sort?` (query, string)<br>`exact?` (query, integer) |
+| `GET` | db.search; `before` is the start of the last one already shown. | `q?` (query, string)<br>`tag?` (query, string)<br>`who?` (query, string)<br>`after?` (query, string)<br>`before?` (query, string)<br>`limit?` (query, integer)<br>`sound?` (query, string)<br>`sort?` (query, string)<br>`exact?` (query, integer)<br>`sources?` (query, boolean)<br>`before_id?` (query, string) |
 
 ### `/api/transcript/window`
 
