@@ -354,6 +354,24 @@ def test_upload_talk_includes_live_summary_fields_when_analysis_is_valid(tmp_pat
     assert talk["stale_after"] > talk["updated_at"]
 
 
+def test_placeholder_summary_strings_are_skipped_consistently():
+    now = 1_767_034_800.0
+    iso = lambda ts: dt.datetime.fromtimestamp(ts).isoformat(timespec="milliseconds")
+    conv = {
+        "id": "c_placeholder",
+        "speech_s": 40,
+        "sentences": 3,
+        "end": iso(now - 10),
+    }
+    for shell in ("无摘要", "暂无", "无内容", "无", "...", "…", "-", "--", "none", "N/A", "null"):
+        payload = push_dispatch.build_live_summary_payload(
+            conv,
+            {"status": "done", "title": "周会", "summary": shell, "created_at": iso(now - 5)},
+            now=now,
+        )
+        assert payload is None, f"expected placeholder {shell!r} to be skipped"
+
+
 async def _noop_async():
     return None
 

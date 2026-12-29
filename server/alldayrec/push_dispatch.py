@@ -9,7 +9,6 @@ coupling credentials or vendor SDKs into the public repository.
 """
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 import logging
 import os
@@ -176,7 +175,7 @@ async def emit_live_summary(
     try:
         with anyio.fail_after(timeout_s):
             await get_push_dispatcher().dispatch_live_summary(event)
-    except (cancel_exc, asyncio.CancelledError):
+    except cancel_exc:
         raise
     except TimeoutError:
         log.warning(
@@ -325,7 +324,7 @@ async def emit_for_summary(
             now=now,
             stale_after_s=stale_after_s,
         )
-    except (cancel_exc, asyncio.CancelledError):
+    except cancel_exc:
         raise
     except Exception as exc:
         log.warning("live summary payload build failed: %r", exc)

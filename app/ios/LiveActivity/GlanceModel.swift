@@ -90,14 +90,13 @@ struct GlanceTalk: Codable, Hashable {
   }
 
   var effectiveTitle: String? {
-    if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
-    if let t = topic?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
+    if let t = GlanceModel.cleanSummaryText(title) { return t }
+    if let t = GlanceModel.cleanSummaryText(topic) { return t }
     return nil
   }
 
   var effectiveSummary: String? {
-    guard let s = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
-    return s
+    GlanceModel.cleanSummaryText(summary)
   }
 
   var effectiveSpeakers: [String] {
@@ -499,6 +498,23 @@ enum GlanceModel {
   static let dfuProgressMinStep = 5                         // minimum % step for throttled OTA refreshes
   static let dfuProgressMinGapS: TimeInterval = 2
 
+  private static let shellTexts: Set<String> = [
+    "无", "暂无", "无内容", "无摘要", "none", "n/a", "null", "empty",
+  ]
+
+  /// Normalizes whitespace and rejects placeholder/punctuation-only shells (aligned with Server & Android).
+  static func cleanSummaryText(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let collapsed = raw
+      .components(separatedBy: .whitespacesAndNewlines)
+      .filter { !$0.isEmpty }
+      .joined(separator: " ")
+    guard !collapsed.isEmpty else { return nil }
+    if shellTexts.contains(collapsed.lowercased()) { return nil }
+    let hasContentScalar = collapsed.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+    return hasContentScalar ? collapsed : nil
+  }
+
   /// Lowercase hex encoding for ActivityKit APNs push tokens.
   static func hexToken(_ data: Data) -> String {
     data.map { String(format: "%02x", $0) }.joined()
@@ -508,6 +524,14 @@ enum GlanceModel {
   /// preventing remote summary pushes from targeting or overwriting an active firmware transfer.
   static func shouldObserveUpdateToken(mode: GlanceMode) -> Bool {
     mode != .updating
+  }
+
+  /// True when switching between a push-capable live summary activity and a strictly local `.updating` (OTA/DFU)
+  /// activity. Reusing the existing activity in-place would leak an `apns_live_update` token into OTA or lose push
+  /// capability when returning to live summary.
+  static func needsActivityReplacement(existingMode: GlanceMode?, targetMode: GlanceMode) -> Bool {
+    guard let existingMode else { return false }
+    return (existingMode == .updating) != (targetMode == .updating)
   }
 
   /// Returns the live summary to render only when the activity is not `.updating`, not stale, and not expired.

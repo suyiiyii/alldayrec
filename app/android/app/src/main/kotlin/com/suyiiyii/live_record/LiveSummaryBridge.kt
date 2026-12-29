@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
+import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -28,7 +29,7 @@ data class LiveSummaryPayload(
 ) {
     fun isActive(nowSec: Long): Boolean {
         if (event != EVENT_ACTIVE) return false
-        if (summary.isBlank()) return false
+        if (cleanText(summary).isEmpty()) return false
         if (staleAfter > 0L && nowSec >= staleAfter) return false
         return true
     }
@@ -40,6 +41,17 @@ data class LiveSummaryPayload(
         const val MESSAGE_TYPE = "live_summary"
 
         private val safeConvId = Regex("^[A-Za-z0-9._-]+$")
+        private val whitespace = Regex("\\s+")
+        private val shellTexts = setOf("无", "暂无", "无内容", "无摘要", "none", "n/a", "null", "empty")
+
+        /** Strips whitespace and rejects placeholder/punctuation-only shells (aligned with Server & iOS). */
+        fun cleanText(raw: String?): String {
+            val cleaned = raw?.replace(whitespace, " ")?.trim().orEmpty()
+            if (cleaned.isEmpty()) return ""
+            if (cleaned.lowercase(Locale.ROOT) in shellTexts) return ""
+            if (cleaned.none { Character.isLetterOrDigit(it) }) return ""
+            return cleaned
+        }
 
         fun defaultDeepLink(conversationId: String): String {
             val cid = conversationId.trim()
@@ -87,8 +99,8 @@ data class LiveSummaryPayload(
             val event = dataMap["event"]?.trim()?.lowercase().orEmpty()
             if (event != EVENT_ACTIVE && event != EVENT_DISMISS) return null
             val conversationId = dataMap["conversation_id"]?.trim().orEmpty()
-            val title = dataMap["title"]?.trim().orEmpty()
-            val summary = dataMap["summary"]?.trim().orEmpty()
+            val title = cleanText(dataMap["title"])
+            val summary = cleanText(dataMap["summary"])
             val speakers = parseSpeakers(dataMap["speakers"])
             val parsedCount = dataMap["speaker_count"]?.trim()?.toIntOrNull()
             val speakerCount = maxOf(parsedCount ?: 0, speakers.size)
@@ -115,8 +127,8 @@ data class LiveSummaryPayload(
         fun fromTalkJson(talk: JSONObject?, nowSec: Long): LiveSummaryPayload? {
             if (talk == null) return null
             if (talk.optString("state") != "done" || !talk.optBoolean("summarized", false)) return null
-            val title = talk.optString("title", "").trim()
-            val summary = talk.optString("summary", "").trim()
+            val title = cleanText(talk.optString("title", ""))
+            val summary = cleanText(talk.optString("summary", ""))
             if (summary.isEmpty()) return null
             val conversationId = talk.optString("conversation_id", "").trim()
                 .ifEmpty { talk.optString("conversationId", "").trim() }
@@ -146,11 +158,13 @@ data class LiveSummaryPayload(
     }
 }
 
-/** Monotonic version store unifying FCM push and Uploader.talk fallback by `(conversationId, updatedAt)` so
- *  dismissed summaries cannot be resurrected by stale `Uploader.talk` and stale `dismiss` cannot clear a newer summary. */
+/** Monotonic version store unifying FCM push and Uploader.talk fallback by `(conversationId, updatedAt)` and
+ *  a global high-water mark so dismissed summaries and older cross-conversation `Uploader.talk` snapshots cannot
+ *  resurrect after a newer conversation was shown or dismissed. */
 object LiveSummaryStore {
     private const val MAX_DISMISSED_KEYS = 64
     private var activePayload: LiveSummaryPayload? = null
+    private var globalMinUpdatedAt: Long = 0L
     private val dismissedVersions = LinkedHashMap<String, Long>()
 
     @Synchronized
@@ -167,12 +181,16 @@ object LiveSummaryStore {
     @Synchronized
     fun applyActive(payload: LiveSummaryPayload, nowSec: Long): Boolean {
         if (!payload.isActive(nowSec)) return false
+        if (payload.updatedAt < globalMinUpdatedAt) return false
         val cid = payload.conversationId.trim()
         val dismissedAt = if (cid.isNotEmpty()) dismissedVersions[cid] else null
         if (dismissedAt != null && payload.updatedAt <= dismissedAt) return false
         val cur = current(nowSec)
         if (cur != null && payload.updatedAt < cur.updatedAt) return false
         activePayload = payload
+        if (payload.updatedAt > globalMinUpdatedAt) {
+            globalMinUpdatedAt = payload.updatedAt
+        }
         RecorderService.liveSummary = payload
         return true
     }
@@ -184,9 +202,11 @@ object LiveSummaryStore {
         val cur = current(nowSec)
         if (cid.isEmpty()) {
             if (updatedAt > 0L && cur != null && cur.updatedAt > updatedAt) return false
+            val floor = maxOf(updatedAt, cur?.updatedAt ?: 0L, nowSec)
             if (cur != null && cur.conversationId.isNotBlank()) {
-                recordDismiss(cur.conversationId, maxOf(updatedAt, cur.updatedAt, nowSec))
+                recordDismiss(cur.conversationId, floor)
             }
+            if (floor > globalMinUpdatedAt) globalMinUpdatedAt = floor
             activePayload = null
             RecorderService.liveSummary = null
             RecorderService.talk = null
@@ -199,10 +219,14 @@ object LiveSummaryStore {
             maxOf(cur?.takeIf { it.conversationId == cid }?.updatedAt ?: 0L, nowSec)
         }
         recordDismiss(cid, dismissVersion)
-        clearTalkIfMatches(cid)
-        if (cur == null) return true
+        clearTalkIfStaleOrMatches(cid, dismissVersion)
+        if (cur == null) {
+            if (dismissVersion > globalMinUpdatedAt) globalMinUpdatedAt = dismissVersion
+            return true
+        }
         if (cur.conversationId != cid) return false
         if (cur.updatedAt > dismissVersion) return false
+        if (dismissVersion > globalMinUpdatedAt) globalMinUpdatedAt = dismissVersion
         activePayload = null
         RecorderService.liveSummary = null
         return true
@@ -212,6 +236,7 @@ object LiveSummaryStore {
     @Synchronized
     fun clearAll() {
         activePayload = null
+        globalMinUpdatedAt = 0L
         dismissedVersions.clear()
         RecorderService.liveSummary = null
         RecorderService.talk = null
@@ -230,11 +255,12 @@ object LiveSummaryStore {
         }
     }
 
-    private fun clearTalkIfMatches(cid: String) {
+    private fun clearTalkIfStaleOrMatches(cid: String, dismissVersion: Long) {
         val t = RecorderService.talk ?: return
         val talkCid = t.optString("conversation_id", "").trim()
             .ifEmpty { t.optString("conversationId", "").trim() }
-        if (talkCid.isEmpty() || talkCid == cid) {
+        val talkUpdatedAt = t.optLong("updated_at", t.optLong("updatedAt", 0L))
+        if (talkCid.isEmpty() || talkCid == cid || (talkUpdatedAt > 0L && talkUpdatedAt <= dismissVersion)) {
             RecorderService.talk = null
             RecorderService.talkAt = 0L
         }
@@ -305,7 +331,7 @@ object LiveSummaryNotificationPlanner {
                 silent = true,
             )
         }
-        val title = payload.title.ifBlank { fallbackSummaryTitle }
+        val title = LiveSummaryPayload.cleanText(payload.title).ifBlank { fallbackSummaryTitle }
         val speakerLine = when {
             payload.speakers.isNotEmpty() -> {
                 val head = payload.speakers.take(MAX_DISPLAY_SPEAKERS).joinToString(" · ")
@@ -315,7 +341,7 @@ object LiveSummaryNotificationPlanner {
             payload.speakerCount > 0 -> speakerCountText(payload.speakerCount)
             else -> null
         }
-        val body = listOfNotNull(speakerLine, payload.summary.ifBlank { null }).joinToString("\n")
+        val body = listOfNotNull(speakerLine, LiveSummaryPayload.cleanText(payload.summary).ifBlank { null }).joinToString("\n")
         val promote = sdkInt >= MIN_LIVE_UPDATES_SDK
         val chip = if (promote) truncateChip(title) else null
         return LiveSummaryNotificationSpec(

@@ -398,7 +398,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         await Recorder.account('', '', uploadToken: '');
         await Recorder.glance(false);
         await Recorder.clearLiveSummary();
-        await LiveSummaryPushBridge.instance.notifyAccountCleared();
+        unawaited(LiveSummaryPushBridge.instance.notifyAccountCleared());
       } else {
         final restoredSession = mode == AuthMode.managed
             ? installed.currentSession
@@ -1030,11 +1030,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   String? _ownerKeyFor(Settings s, AuthMode mode, AccountSession? session) => Settings.glanceOwnerKey(
         server: s.server,
         accountId: mode == AuthMode.managed ? session?.accountId : null,
+        token: mode == AuthMode.selfHosted ? s.token : null,
         authMode: mode.name,
       );
 
-  /// Synchronizes native `glance` permission and clears stale live summaries BEFORE pulling/registering push tokens.
-  /// Any generation change across async boundaries immediately discards stale token pulls.
+  /// Synchronizes native `glance` permission and clears stale live summaries before kicking off
+  /// plugin callbacks and push-token pulls asynchronously. Slow or hanging plugin listeners never
+  /// block first-frame rendering or account switches, while still running strictly after native
+  /// privacy sync and guarded by [generation].
   Future<void> _syncLiveSummaryAndTokens(Settings s, int generation, {required bool forceClear}) async {
     bool current() => mounted && generation == _sessionGen;
     if (!current()) return;
@@ -1044,13 +1047,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       await Recorder.clearLiveSummary();
       if (!current()) return;
     }
-    await LiveSummaryPushBridge.instance.notifyGlanceChanged(s.glance);
-    if (!current()) return;
-    await LiveSummaryPushBridge.instance.syncFromNative(
-      deviceId: s.device,
-      appVersion: version,
-      stillCurrent: current,
-    );
+    final glanceEnabled = s.glance;
+    final deviceId = s.device;
+    final appVer = version;
+    unawaited(() async {
+      if (!current()) return;
+      await LiveSummaryPushBridge.instance.notifyGlanceChanged(glanceEnabled);
+      if (!current()) return;
+      await LiveSummaryPushBridge.instance.syncFromNative(
+        deviceId: deviceId,
+        appVersion: appVer,
+        stillCurrent: current,
+      );
+    }());
   }
 
   Future<void> _applyAdapterSession(AccountSession session) => _sessions.serialize(() async {
@@ -1131,7 +1140,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     await Recorder.account('', '', uploadToken: '');
     await Recorder.glance(false);
     await Recorder.clearLiveSummary();
-    await LiveSummaryPushBridge.instance.notifyAccountCleared();
+    unawaited(LiveSummaryPushBridge.instance.notifyAccountCleared());
     s.server = '';
     s.token = '';
     s.uploadToken = '';

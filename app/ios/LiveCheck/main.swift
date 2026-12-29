@@ -958,6 +958,12 @@ do {
   let titleOnlyState = GlanceState(mode: .recording, source: "mic", talk: titleOnlyTalk)
   check(GlanceModel.shouldShowLiveActivity(state: titleOnlyState, glanceEnabled: true, nowSec: nowSec), false,
         "title-only state does not show Live Activity")
+  for shell in ["无摘要", "暂无", "无内容", "无", "...", "…", "-", "--", "none", "N/A", "null"] {
+    let shellTalk = GlanceTalk(going: false, people: 1, minutes: 0, topic: nil, summarized: true, todos: 0,
+                               conversationId: "c_shell", title: "周会", summary: shell,
+                               speakers: ["Alice"], updatedAt: nowSec, staleAfter: nowSec + 1800)
+    check(shellTalk.hasLiveSummary, false, "placeholder summary '\(shell)' must be treated as empty")
+  }
 
   // 3. Strict on-demand gate: recording without valid summary NEVER shows; OTA always allowed; glance off hides summary
   let plainRecording = GlanceState(mode: .recording, source: "mic", todayS: 600)
@@ -1005,9 +1011,14 @@ do {
                                             existingRemoteStale: false, glanceEnabled: true, nowSec: nowSec),
         otaUpdating, "OTA takes priority over live summary")
 
-  // 6. OTA activities must never observe/report apns_live_update tokens (P1-6)
+  // 6. OTA activities must never observe/report apns_live_update tokens (P1-6),
+  //    and switching between live summary and OTA must replace the activity (never reuse in-place)
   check(GlanceModel.shouldObserveUpdateToken(mode: .updating), false, "OTA never observes apns_live_update token")
   check(GlanceModel.shouldObserveUpdateToken(mode: .recording), true, "live summary observes apns_live_update token")
+  check(GlanceModel.needsActivityReplacement(existingMode: .recording, targetMode: .updating), true, "summary -> OTA replaces activity")
+  check(GlanceModel.needsActivityReplacement(existingMode: .updating, targetMode: .recording), true, "OTA -> summary replaces activity")
+  check(GlanceModel.needsActivityReplacement(existingMode: .recording, targetMode: .recording), false, "summary -> summary updates in place")
+  check(GlanceModel.needsActivityReplacement(existingMode: .updating, targetMode: .updating), false, "OTA -> OTA updates in place")
 
   // 7. Compact Dynamic Island spec for live summary and APNs hex token encoding
   check(GlanceModel.islandSpec(decoded, stale: false, nowSec: nowSec),

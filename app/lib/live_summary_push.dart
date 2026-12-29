@@ -106,12 +106,18 @@ class LiveSummaryPushBridge {
 
   final Set<PushTokenListener> _tokenListeners = <PushTokenListener>{};
   final Set<PushTokenRevokedListener> _tokenRevokedListeners = <PushTokenRevokedListener>{};
+  final StreamController<PushTokenEvent> _tokenRevokedController = StreamController<PushTokenEvent>.broadcast();
   final Set<PushGlanceListener> _glanceListeners = <PushGlanceListener>{};
   final Set<PushAccountClearListener> _accountClearListeners = <PushAccountClearListener>{};
   final Map<String, PushTokenEvent> _cachedTokens = <String, PushTokenEvent>{};
+  final Set<String> _revokedActivityIds = <String>{};
+  int _activityClearEpoch = 0;
   bool _glanceEnabled = false;
 
   bool get glanceEnabled => _glanceEnabled;
+
+  /// Broadcast stream of revoked activity-scoped `apns_live_update` token events for downstream plugins.
+  Stream<PushTokenEvent> get onTokenRevoked => _tokenRevokedController.stream;
 
   Map<String, PushTokenEvent> get cachedTokens => Map<String, PushTokenEvent>.unmodifiable(_cachedTokens);
 
@@ -138,6 +144,22 @@ class LiveSummaryPushBridge {
 
   void removeAccountClearListener(PushAccountClearListener listener) => _accountClearListeners.remove(listener);
 
+  void _markActivityRevoked(String? activityId) {
+    final id = activityId?.trim() ?? '';
+    if (id.isEmpty) return;
+    _revokedActivityIds.remove(id);
+    _revokedActivityIds.add(id);
+    while (_revokedActivityIds.length > 128) {
+      _revokedActivityIds.remove(_revokedActivityIds.first);
+    }
+  }
+
+  bool _isRevokedActivity(PushTokenEvent event) {
+    if (!event.isActivityScoped) return false;
+    final id = event.activityId;
+    return id != null && _revokedActivityIds.contains(id);
+  }
+
   Future<PushTokenEvent?> onNativeTokenEvent(
     Map<Object?, Object?> raw, {
     String? defaultDeviceId,
@@ -148,19 +170,22 @@ class LiveSummaryPushBridge {
       defaultDeviceId: defaultDeviceId,
       defaultAppVersion: defaultAppVersion,
     );
-    if (event == null) return null;
+    if (event == null || _isRevokedActivity(event)) return null;
     _cachedTokens[event.cacheKey] = event;
     for (final listener in List<PushTokenListener>.of(_tokenListeners)) {
+      if (_isRevokedActivity(event)) return null;
       await _invokeSafe(() => listener(event));
     }
     return event;
   }
 
   /// Handles native notification that an activity-scoped `apns_live_update` token ended.
-  /// Device-level tokens (`apns_live_start`, `fcm`) are preserved.
+  /// Marks the `activity_id` revoked so concurrent snapshot pulls or late deliveries cannot resurrect it,
+  /// while keeping device-level tokens (`apns_live_start`, `fcm`) intact.
   Future<List<PushTokenEvent>> onNativeTokenRevoked(Map<Object?, Object?> raw) async {
     final actId = PushTokenEvent._nonEmptyString(raw['activity_id']);
     final tok = PushTokenEvent._nonEmptyString(raw['token']);
+    _markActivityRevoked(actId);
     final removed = <PushTokenEvent>[];
     final keysToRemove = <String>[];
     _cachedTokens.forEach((key, ev) {
@@ -173,7 +198,8 @@ class LiveSummaryPushBridge {
       }
     });
     for (final k in keysToRemove) {
-      _cachedTokens.remove(k);
+      final ev = _cachedTokens.remove(k);
+      _markActivityRevoked(ev?.activityId);
     }
     if (removed.isEmpty && actId != null) {
       final synthetic = PushTokenEvent(
@@ -185,6 +211,9 @@ class LiveSummaryPushBridge {
       removed.add(synthetic);
     }
     for (final ev in removed) {
+      if (_tokenRevokedController.hasListener) {
+        _tokenRevokedController.add(ev);
+      }
       for (final listener in List<PushTokenRevokedListener>.of(_tokenRevokedListeners)) {
         await _invokeSafe(() => listener(ev));
       }
@@ -195,6 +224,7 @@ class LiveSummaryPushBridge {
   /// Removes all activity-scoped `apns_live_update` tokens while preserving device-level
   /// `apns_live_start` and `fcm` tokens.
   Future<List<PushTokenEvent>> clearActivityUpdateTokens() async {
+    _activityClearEpoch++;
     final removed = <PushTokenEvent>[];
     final keys = _cachedTokens.entries
         .where((e) => e.value.isActivityScoped)
@@ -202,9 +232,15 @@ class LiveSummaryPushBridge {
         .toList(growable: false);
     for (final key in keys) {
       final ev = _cachedTokens.remove(key);
-      if (ev != null) removed.add(ev);
+      if (ev != null) {
+        _markActivityRevoked(ev.activityId);
+        removed.add(ev);
+      }
     }
     for (final ev in removed) {
+      if (_tokenRevokedController.hasListener) {
+        _tokenRevokedController.add(ev);
+      }
       for (final listener in List<PushTokenRevokedListener>.of(_tokenRevokedListeners)) {
         await _invokeSafe(() => listener(ev));
       }
@@ -213,18 +249,30 @@ class LiveSummaryPushBridge {
   }
 
   /// Pull any native push tokens generated before Flutter attached (e.g. cold-start APNs/FCM tokens).
-  /// Drops stale results immediately when [stillCurrent] turns false across async gaps (account switch/logout).
+  /// Drops stale results immediately when [stillCurrent] turns false or an activity token is revoked
+  /// while the snapshot is being fetched or iterated.
   Future<List<PushTokenEvent>> syncFromNative({
     String? deviceId,
     String? appVersion,
     bool Function()? stillCurrent,
   }) async {
     if (stillCurrent?.call() == false) return const [];
+    final snapshotEpoch = _activityClearEpoch;
     final rawList = await Recorder.pushTokens();
     if (stillCurrent?.call() == false) return const [];
     final events = <PushTokenEvent>[];
     for (final raw in rawList) {
       if (stillCurrent?.call() == false) return const [];
+      final candidate = PushTokenEvent.fromMap(
+        raw,
+        defaultDeviceId: deviceId,
+        defaultAppVersion: appVersion,
+      );
+      if (candidate == null) continue;
+      if (candidate.isActivityScoped &&
+          (_activityClearEpoch != snapshotEpoch || _isRevokedActivity(candidate))) {
+        continue;
+      }
       final parsed = await onNativeTokenEvent(
         raw,
         defaultDeviceId: deviceId,
@@ -259,6 +307,8 @@ class LiveSummaryPushBridge {
     _glanceListeners.clear();
     _accountClearListeners.clear();
     _cachedTokens.clear();
+    _revokedActivityIds.clear();
+    _activityClearEpoch = 0;
     _glanceEnabled = false;
   }
 

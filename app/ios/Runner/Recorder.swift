@@ -247,13 +247,24 @@ enum Recorder {
           talk = nil
           talkAt = 0
         }
-        if #available(iOS 17.0, *) { if on { Glance.tick(urgent: true) } else { Glance.clearLiveSummary() } }
-        result(nil)
+        if #available(iOS 17.0, *) {
+          if on {
+            Glance.tick(urgent: true)
+            result(nil)
+          } else {
+            Glance.clearLiveSummary { result(nil) }
+          }
+        } else {
+          result(nil)
+        }
       case "clearLiveSummary":
         talk = nil
         talkAt = 0
-        if #available(iOS 17.0, *) { Glance.clearLiveSummary() }
-        result(nil)
+        if #available(iOS 17.0, *) {
+          Glance.clearLiveSummary { result(nil) }
+        } else {
+          result(nil)
+        }
       case "pushTokens":
         if #available(iOS 17.0, *) { result(Glance.cachedPushTokens()) } else { result([]) }
       case "dfu":  // a package from the server for `model`: only onto a recorder that said it is that model (DfuRun.swift)
@@ -1030,8 +1041,9 @@ enum Glance {
   }
 
   /// Immediately dismiss every non-OTA Live Activity and revoke its `apns_live_update` token
-  /// (called on glance off, logout, or account switch).
-  static func clearLiveSummary() {
+  /// (called on glance off, logout, or account switch). Invokes `completion` on MainActor only after
+  /// every `Activity.end(..., dismissalPolicy: .immediate)` finishes.
+  static func clearLiveSummary(completion: (() -> Void)? = nil) {
     pendingReset = true
     Task { @MainActor in
       let liveActivities = Activity<RecordingAttributes>.activities.filter { $0.content.state.mode != .updating }
@@ -1046,6 +1058,7 @@ enum Glance {
         shown = nil; shownId = nil; shownAt = .distantPast
       }
       await performTick(urgent: true)
+      completion?()
     }
   }
 
@@ -1355,7 +1368,12 @@ enum Glance {
       }
     }
 
-    if plan.startNow {
+    let replaceForModeSwitch = GlanceModel.needsActivityReplacement(
+      existingMode: primaryEntry?.0.content.state.mode,
+      targetMode: st.mode)
+    if plan.startNow || replaceForModeSwitch {
+      // Never reuse a push-enabled summary activity in-place for OTA (or vice versa):
+      // end all existing activities and revoke any apns_live_update tokens first, then start fresh.
       for (a, _) in entries {
         await a.end(nil, dismissalPolicy: .immediate)
         revokeUpdateToken(activityId: a.id)

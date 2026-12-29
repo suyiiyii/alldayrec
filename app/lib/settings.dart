@@ -1,10 +1,67 @@
 // Persisted client configuration and server-managed recording slice lengths.
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'recorder.dart';
+
+/// Standard FIPS 180-4 SHA-256 returning the first 16 lowercase hex chars (64-bit irreversible tag).
+/// Used only to bind self-hosted `glance` consent to a `(server, credential)` pair without ever
+/// persisting plaintext tokens in `glance_owner`.
+String _shortSha256Hex(String input) {
+  const k = <int>[
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  final src = utf8.encode(input);
+  final bitLen = src.length * 8;
+  final padLen = ((src.length + 9 + 63) ~/ 64) * 64;
+  final buf = Uint8List(padLen)..setRange(0, src.length, src);
+  buf[src.length] = 0x80;
+  final bd = ByteData.sublistView(buf);
+  bd.setUint32(padLen - 8, (bitLen ~/ 0x100000000) & 0xffffffff, Endian.big);
+  bd.setUint32(padLen - 4, bitLen & 0xffffffff, Endian.big);
+
+  var h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  var h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  int rrot(int x, int n) => ((x >>> n) | (x << (32 - n))) & 0xffffffff;
+  final w = Uint32List(64);
+  for (var offset = 0; offset < padLen; offset += 64) {
+    for (var i = 0; i < 16; i++) {
+      w[i] = bd.getUint32(offset + i * 4, Endian.big);
+    }
+    for (var i = 16; i < 64; i++) {
+      final s0 = rrot(w[i - 15], 7) ^ rrot(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      final s1 = rrot(w[i - 2], 17) ^ rrot(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xffffffff;
+    }
+    var a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (var i = 0; i < 64; i++) {
+      final s1 = rrot(e, 6) ^ rrot(e, 11) ^ rrot(e, 25);
+      final ch = (e & f) ^ ((~e & 0xffffffff) & g);
+      final t1 = (h + s1 + ch + k[i] + w[i]) & 0xffffffff;
+      final s0 = rrot(a, 2) ^ rrot(a, 13) ^ rrot(a, 22);
+      final maj = (a & b) ^ (a & c) ^ (b & c);
+      final t2 = (s0 + maj) & 0xffffffff;
+      h = g; g = f; f = e; e = (d + t1) & 0xffffffff;
+      d = c; c = b; b = a; a = (t1 + t2) & 0xffffffff;
+    }
+    h0 = (h0 + a) & 0xffffffff; h1 = (h1 + b) & 0xffffffff;
+    h2 = (h2 + c) & 0xffffffff; h3 = (h3 + d) & 0xffffffff;
+    h4 = (h4 + e) & 0xffffffff; h5 = (h5 + f) & 0xffffffff;
+    h6 = (h6 + g) & 0xffffffff; h7 = (h7 + h) & 0xffffffff;
+  }
+  final hex = h0.toRadixString(16).padLeft(8, '0') + h1.toRadixString(16).padLeft(8, '0');
+  return hex;
+}
 
 /// An app-store build (`--dart-define=LR_STORE=true`, read by build.gradle.kts too): its store updates it (no
 /// /app.apk offer), and pieces left over go up from 上传's button, not by themselves.
@@ -41,14 +98,18 @@ class Settings {
   bool get hasUploadCredentials => validServer(server) && effectiveUploadToken.isNotEmpty;
 
   /// Stable owner key scoping persisted `glance` consent to a single server/account.
+  /// Self-hosted accounts bind `(server, irreversible hash of token)` so switching accounts on the
+  /// same host never inherits prior consent and never stores plaintext tokens.
   /// Returns null when the account owner is unknown (fail-closed to `glance = false`).
-  static String? glanceOwnerKey({required String server, String? accountId, String? authMode}) {
+  static String? glanceOwnerKey({required String server, String? accountId, String? token, String? authMode}) {
     final normServer = server.trim().replaceFirst(RegExp(r'/+$'), '');
     if (normServer.isEmpty) return null;
     final id = accountId?.trim() ?? '';
     if (id.isNotEmpty) return 'managed|$normServer|$id';
     if (authMode == 'managed') return null;
-    return 'self|$normServer';
+    final cred = token?.trim() ?? '';
+    if (cred.isEmpty) return null;
+    return 'self|$normServer|${_shortSha256Hex('$normServer\u0000$cred')}';
   }
 
   /// Resolves persisted `glance` strictly for [ownerKey]; unknown or mismatched owners default to `false`.
@@ -67,7 +128,7 @@ class Settings {
     s.device = (await Recorder.deviceName()).replaceAll(RegExp(r'[^\p{L}\p{N}._-]+', unicode: true), '_');
     s.archive = p.getBool('archive') ?? true;
     s.glanceOwner = p.getString('glance_owner');
-    final inferredOwner = glanceOwnerKey(server: s.server, authMode: s.authMode);
+    final inferredOwner = glanceOwnerKey(server: s.server, token: s.token, authMode: s.authMode);
     s.glance = inferredOwner != null && s.glanceOwner == inferredOwner ? (p.getBool('glance') ?? false) : false;
     s.source = p.getString('source') ?? 'mic';
     return s;
@@ -76,28 +137,45 @@ class Settings {
   Future<void> save({bool persistToken = true, String? glanceOwner}) async {
     final p = await SharedPreferences.getInstance();
     if (glanceOwner != null) this.glanceOwner = glanceOwner;
+    final prevServer = p.getString('server') ?? '';
+    final prevToken = p.getString('token') ?? '';
+    final prevOwner = p.getString('glance_owner') ?? '';
+    final owner = this.glanceOwner?.trim() ?? '';
+    final credsChanged = prevServer != server ||
+        (persistToken && authMode != 'managed' && prevToken != token) ||
+        prevOwner != owner;
+    // Fail-closed crash window guard: before mutating credentials, persist glance=false and clear
+    // the previous glance_owner, verifying disk writes succeed so a mid-save crash never inherits
+    // the former account's lock-screen consent.
+    if (credsChanged || owner.isEmpty || !glance) {
+      if (!await p.setBool('glance', false)) {
+        throw StateError('Could not reset lock-screen summary consent before credential update');
+      }
+      if (p.containsKey('glance_owner') && !await p.remove('glance_owner')) {
+        throw StateError('Could not clear previous lock-screen summary owner');
+      }
+    }
     // Never pair the former server's secret with another host after a partial save.
-    if (p.getString('server') != server && p.containsKey('token')) {
+    if (prevServer != server && p.containsKey('token')) {
       if (!await p.remove('token')) throw StateError('Could not clear previous credentials');
     }
     if (!await p.setString('server', server)) throw StateError('Could not save server');
     if (persistToken && authMode != 'managed') {
-      await p.setString('token', token);
-    } else {
-      await p.remove('token');
+      if (!await p.setString('token', token)) throw StateError('Could not save credentials');
+    } else if (p.containsKey('token')) {
+      if (!await p.remove('token')) throw StateError('Could not remove credentials');
     }
     if (authMode != null) {
       await p.setString('auth_mode', authMode!);
     }
     await p.setBool('archive', archive);
-    final owner = this.glanceOwner?.trim() ?? '';
     if (owner.isEmpty) {
       glance = false;
-      await p.setBool('glance', false);
-      await p.remove('glance_owner');
+      if (!await p.setBool('glance', false)) throw StateError('Could not save lock-screen summary consent');
+      if (p.containsKey('glance_owner')) await p.remove('glance_owner');
     } else {
-      await p.setBool('glance', glance);
-      await p.setString('glance_owner', owner);
+      if (!await p.setBool('glance', glance)) throw StateError('Could not save lock-screen summary consent');
+      if (!await p.setString('glance_owner', owner)) throw StateError('Could not save lock-screen summary owner');
     }
     await p.setString('source', source);
   }

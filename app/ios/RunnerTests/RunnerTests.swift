@@ -115,9 +115,31 @@ class RunnerTests: XCTestCase {
         glanceEnabled: true,
         nowSec: nowMs / 1000))
 
-      // P1-6: Hardware OTA activities never observe or report apns_live_update tokens.
+      // P1-6: Hardware OTA activities never observe or report apns_live_update tokens,
+      // and transitioning between summary and OTA requires replacing the activity (never reusing in-place).
       XCTAssertFalse(GlanceModel.shouldObserveUpdateToken(mode: .updating))
       XCTAssertTrue(GlanceModel.shouldObserveUpdateToken(mode: .recording))
+      XCTAssertTrue(GlanceModel.needsActivityReplacement(existingMode: .recording, targetMode: .updating))
+      XCTAssertTrue(GlanceModel.needsActivityReplacement(existingMode: .updating, targetMode: .recording))
+      XCTAssertFalse(GlanceModel.needsActivityReplacement(existingMode: .recording, targetMode: .recording))
+      XCTAssertFalse(GlanceModel.needsActivityReplacement(existingMode: .updating, targetMode: .updating))
+      XCTAssertFalse(GlanceModel.needsActivityReplacement(existingMode: nil, targetMode: .updating))
+
+      // P1-7: Placeholder empty summaries are filtered identically to Server and Android.
+      for shell in ["无摘要", "暂无", "无内容", "无", "...", "…", "-", "--", "none", "N/A", "null"] {
+        let shellTalk = GlanceTalk(going: false, people: 1, minutes: 0, topic: nil, summarized: true, todos: 0,
+                                   conversationId: "c_shell", title: "周会", summary: shell,
+                                   speakers: ["Alice"], updatedAt: nowMs / 1000, staleAfter: nowMs / 1000 + 1800)
+        XCTAssertFalse(shellTalk.hasLiveSummary, "placeholder summary '\(shell)' must be skipped")
+      }
+
+      // P1-6: clearLiveSummary invokes completion only after its async teardown completes.
+      let cleared = expectation(description: "clearLiveSummary completion")
+      Glance.clearLiveSummary {
+        XCTAssertTrue(Thread.isMainThread)
+        cleared.fulfill()
+      }
+      wait(for: [cleared], timeout: 3.0)
     }
   }
 

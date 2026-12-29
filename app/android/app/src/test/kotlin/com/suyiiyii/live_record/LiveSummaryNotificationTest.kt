@@ -110,6 +110,24 @@ class LiveSummaryNotificationTest {
         )
         assertNull(LiveSummaryPayload.fromTalkJson(titleOnlyTalk, nowSec))
 
+        // Placeholder summaries (aligned with Server & iOS) are treated as empty and skipped.
+        for (shell in listOf("无摘要", "暂无", "无内容", "无", "...", "…", "-", "--", "none", "N/A", "null")) {
+            val shellPayload = LiveSummaryPayload.fromDataMap(activeDataMap + ("summary" to shell))!!
+            assertFalse("placeholder '$shell' must not activate", shellPayload.isActive(nowSec))
+            val shellTalk = JSONObject(
+                mapOf(
+                    "state" to "done",
+                    "summarized" to true,
+                    "conversation_id" to "c_shell",
+                    "title" to "周会",
+                    "summary" to shell,
+                    "updated_at" to nowSec,
+                    "stale_after" to nowSec + 1800,
+                ),
+            )
+            assertNull("placeholder '$shell' talk must be skipped", LiveSummaryPayload.fromTalkJson(shellTalk, nowSec))
+        }
+
         // Expired past stale_after returns to minimal silent keep-alive.
         val parsed = LiveSummaryPayload.fromDataMap(activeDataMap)!!
         val expired = LiveSummaryNotificationPlanner.build(
@@ -345,6 +363,58 @@ class LiveSummaryNotificationTest {
         // Dismiss for a different conversation MUST NOT clear c1
         assertFalse(LiveSummaryStore.applyDismiss("c_other", t1 + 100, t1 + 70))
         assertEquals("补充了新决定。", LiveSummaryStore.current(t1 + 70)?.summary)
+    }
+
+    @Test
+    fun crossConversationDismissHighWaterMarkBlocksStaleTalkResurrection() {
+        val base = nowSec
+        // 1. Upload fallback caches conversation A(updatedAt = base + 100).
+        val talkA = JSONObject(
+            mapOf(
+                "state" to "done",
+                "summarized" to true,
+                "conversation_id" to "conv_A",
+                "title" to "旧对话 A",
+                "summary" to "旧对话 A 的摘要。",
+                "updated_at" to (base + 100),
+                "stale_after" to (base + 1900),
+            ),
+        )
+        RecorderService.talk = talkA
+        RecorderService.talkAt = (base + 100) * 1000L
+        val payloadA = LiveSummaryPayload.fromTalkJson(talkA, base + 105)!!
+        assertTrue(LiveSummaryStore.applyActive(payloadA, base + 105))
+
+        // 2. Push delivers newer conversation B(updatedAt = base + 110).
+        val payloadB = payloadA.copy(
+            conversationId = "conv_B",
+            title = "新对话 B",
+            summary = "新对话 B 的摘要。",
+            updatedAt = base + 110,
+            staleAfter = base + 1910,
+        )
+        assertTrue(LiveSummaryStore.applyActive(payloadB, base + 110))
+        assertEquals("conv_B", LiveSummaryStore.current(base + 110)?.conversationId)
+
+        // 3. Push dismisses B at base + 120.
+        assertTrue(LiveSummaryStore.applyDismiss("conv_B", base + 120, base + 120))
+        assertNull(LiveSummaryStore.current(base + 120))
+        assertNull(RecorderService.talk)
+
+        // 4. Stale fallback A(100) arriving later MUST NOT resurrect across conversations!
+        assertFalse(LiveSummaryStore.applyActive(payloadA, base + 125))
+        assertNull(LiveSummaryStore.current(base + 125))
+
+        // 5. Genuinely newer conversation C(125) IS accepted.
+        val payloadC = payloadA.copy(
+            conversationId = "conv_C",
+            title = "最新对话 C",
+            summary = "最新对话 C 的摘要。",
+            updatedAt = base + 125,
+            staleAfter = base + 1925,
+        )
+        assertTrue(LiveSummaryStore.applyActive(payloadC, base + 125))
+        assertEquals("conv_C", LiveSummaryStore.current(base + 125)?.conversationId)
     }
 
     @Test
