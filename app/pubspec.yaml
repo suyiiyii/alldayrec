@@ -48,6 +48,10 @@ dependencies:
   image_picker_android: ^0.8.13+25
   image_picker_platform_interface: ^2.11.2
   sentry_flutter: 10.10.0
+  alldayrec_auth_contract:
+    path: packages/alldayrec_auth_contract
+  alldayrec_auth_provider:
+    path: packages/alldayrec_auth_provider
 dev_dependencies:
   flutter_test:
     sdk: flutter

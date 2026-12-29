@@ -1675,4 +1675,58 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get micResumeNow => '一键续录';
+
+  @override
+  String get privacyDataSection => '隐私与数据';
+
+  @override
+  String get audioRetentionTitle => '原音留存策略';
+
+  @override
+  String get audioRetentionSub => '控制原始录音在服务器上的保留时长，不影响文字转写与摘要。';
+
+  @override
+  String get audioRetentionForever => '永久';
+
+  @override
+  String audioRetentionDays(int days) {
+    return '$days 天';
+  }
+
+  @override
+  String get audioRetentionZero => '0 天（不留原音）';
+
+  @override
+  String get audioRetentionSaved => '已更新原音留存策略';
+
+  @override
+  String get audioRetentionFailed => '更新原音留存策略失败，请稍后重试';
+
+  @override
+  String get clearVoiceprintsTitle => '清除声纹库';
+
+  @override
+  String get clearVoiceprintsSub => '删除所有已学习的声纹特征与声音切片；人物档案、联系人与文字转写会完整保留。';
+
+  @override
+  String get clearVoiceprintsConfirmTitle => '清除全部声纹？';
+
+  @override
+  String get clearVoiceprintsConfirmBody =>
+      '将立即永久删除当前账号下所有声纹向量与声音切片，无法撤销。人物档案、联系人姓名、历史转写与摘要均会完整保留。';
+
+  @override
+  String get clearVoiceprintsAction => '确认清除';
+
+  @override
+  String get clearVoiceprintsDone => '声纹库已清空';
+
+  @override
+  String get clearVoiceprintsFailed => '清除声纹失败，请稍后重试';
+
+  @override
+  String get switchToManagedAccount => '返回托管账号登录';
+
+  @override
+  String get switchToSelfHosted => '切换到自托管服务器';
 }

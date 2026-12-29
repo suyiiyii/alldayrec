@@ -5,7 +5,22 @@ import Avatar from "../components/Avatar.vue";
 import DeviceCard from "../components/DeviceCard.vue";
 import Icon, { type IconName } from "../components/Icon.vue";
 import { lang, setLang, t, type Lang } from "../i18n";
-import { engines, get, hhmm, post, type Due, type Recorder, type Row, type Status } from "../lib/api";
+import {
+  clearVoiceprints,
+  engines,
+  get,
+  getAudioRetention,
+  getVoiceprintState,
+  hhmm,
+  post,
+  setAudioRetention,
+  type AudioRetentionPolicy,
+  type Due,
+  type Recorder,
+  type Row,
+  type Status,
+  type VoiceprintLearningState,
+} from "../lib/api";
 import { inApp } from "../lib/app";
 import { dayLabel } from "../lib/calendar";
 import { useSocket } from "../lib/socket";
@@ -19,9 +34,23 @@ import { toast } from "../lib/toast";
 // the conversation goes on), then the pages that are not a daily read
 const status = ref<Status | null>(null);
 const due = ref<Due[] | null>(null);
+const audioRetention = ref<AudioRetentionPolicy | null>(null);
+const retentionSaving = ref(false);
+const voiceprintState = ref<VoiceprintLearningState | null>(null);
+const clearingVoiceprints = ref(false);
+const clearDialog = ref<HTMLDialogElement | null>(null);
+
 const load = async () => (status.value = await get<Status>("/api/status"));
 onMounted(load);
 onMounted(async () => (due.value = await get<Due[]>("/api/todos/due").catch(() => null)));
+onMounted(async () => {
+  if (import.meta.env.MODE === "demo") return;
+  audioRetention.value = await getAudioRetention().catch(() => null);
+});
+onMounted(async () => {
+  if (import.meta.env.MODE === "demo") return;
+  voiceprintState.value = await getVoiceprintState().catch(() => null);
+});
 useSocket((m) => m.type === "status" && (status.value = m), load);
 const STARS = 3; // the newest; the rest folded
 // the devices by name (the status every 2 s must not swap the cards under a finger, 11-13): one whose pipeline runs as
@@ -77,6 +106,56 @@ const LINKS = computed(() => {
       ? all.filter((l) => l.to !== "/connect")
       : all;
 });
+
+const RETENTION_ORDER: (number | null)[] = [null, 90, 30, 0];
+const retentionChoices = computed(() => {
+  const allowed = audioRetention.value?.allowed;
+  if (!allowed?.length) return RETENTION_ORDER;
+  return RETENTION_ORDER.filter((d) => allowed.includes(d));
+});
+const retentionLabel = (days: number | null) =>
+  days === null
+    ? t("me.retentionForever")
+    : days === 0
+      ? t("me.retentionZero")
+      : t("me.retentionDays", { days });
+
+async function pickRetention(days: number | null) {
+  if (retentionSaving.value || !audioRetention.value || audioRetention.value.audio_retention_days === days) return;
+  retentionSaving.value = true;
+  try {
+    audioRetention.value = await setAudioRetention(days);
+    toast(t("me.retentionSaved"));
+  } catch (e) {
+    toast(e instanceof Error ? e.message : String(e));
+  } finally {
+    retentionSaving.value = false;
+  }
+}
+
+function askClearVoiceprints() {
+  if (clearingVoiceprints.value) return;
+  clearDialog.value?.showModal();
+}
+
+function closeClearDialog() {
+  clearDialog.value?.close();
+}
+
+async function confirmClearVoiceprints() {
+  if (clearingVoiceprints.value) return;
+  clearingVoiceprints.value = true;
+  try {
+    await clearVoiceprints();
+    clearDialog.value?.close();
+    voiceprintState.value = await getVoiceprintState().catch(() => voiceprintState.value);
+    toast(t("me.clearVoiceprintsDone"));
+  } catch (e) {
+    toast(e instanceof Error ? e.message : String(e));
+  } finally {
+    clearingVoiceprints.value = false;
+  }
+}
 
 // the page's language, kept in this browser; the server's too: the models write summaries, recaps and answers in it
 const LANGS: [Lang, string][] = [
@@ -155,6 +234,43 @@ function pick(l: Lang) {
         >
         <Icon name="chevron-right" :size="18" class="go" />
       </RouterLink>
+      <div v-if="audioRetention !== null" class="link setting-stack" data-testid="me-audio-retention">
+        <div class="setting-head">
+          <Icon name="clock" :size="22" />
+          <span class="text"
+            ><b>{{ t("me.retention") }}</b
+            ><span class="muted">{{ t("me.retentionSub") }}</span></span
+          >
+        </div>
+        <span class="chips" role="group" :aria-label="t('me.retention')">
+          <button
+            v-for="days in retentionChoices"
+            :key="String(days)"
+            class="chip"
+            :class="{ on: audioRetention.audio_retention_days === days }"
+            :disabled="retentionSaving"
+            :data-retention="days === null ? 'forever' : String(days)"
+            @click="pickRetention(days)"
+          >
+            {{ retentionLabel(days) }}
+          </button>
+        </span>
+      </div>
+      <div v-if="voiceprintState !== null" class="link" data-testid="me-clear-voiceprints">
+        <Icon name="trash-2" :size="22" class="danger-icon" />
+        <span class="text"
+          ><b>{{ t("me.clearVoiceprints") }}</b
+          ><span class="muted">{{ t("me.clearVoiceprintsSub") }}</span></span
+        >
+        <button
+          class="chip danger-btn"
+          :disabled="clearingVoiceprints"
+          data-testid="me-clear-voiceprints-btn"
+          @click="askClearVoiceprints"
+        >
+          {{ t("me.clearVoiceprintsBtn") }}
+        </button>
+      </div>
       <div class="link">
         <Icon name="globe" :size="22" />
         <span class="text"
@@ -184,6 +300,25 @@ function pick(l: Lang) {
         >
       </div>
     </div>
+
+    <dialog ref="clearDialog" class="confirm-dialog" @click.self="closeClearDialog">
+      <h3>{{ t("me.clearVoiceprintsConfirmTitle") }}</h3>
+      <p class="muted">{{ t("me.clearVoiceprintsConfirmBody") }}</p>
+      <div class="dialog-actions">
+        <button type="button" class="chip" :disabled="clearingVoiceprints" @click="closeClearDialog">
+          {{ t("me.clearVoiceprintsCancel") }}
+        </button>
+        <button
+          type="button"
+          class="chip danger-solid"
+          :disabled="clearingVoiceprints"
+          data-testid="me-clear-voiceprints-confirm"
+          @click="confirmClearVoiceprints"
+        >
+          {{ t("me.clearVoiceprintsConfirmAction") }}
+        </button>
+      </div>
+    </dialog>
   </main>
 </template>
 
@@ -229,8 +364,64 @@ h1 {
 a.link {
   color: var(--fg);
 }
-.link > .icon:first-child {
+.link > .icon:first-child,
+.setting-head > .icon:first-child {
   color: var(--accent);
+}
+.link > .danger-icon:first-child {
+  color: var(--danger, #c62828);
+}
+.setting-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+}
+.setting-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding-left: calc(22px + var(--space-3));
+}
+.danger-btn {
+  flex: none;
+  color: var(--danger, #c62828);
+  border-color: color-mix(in srgb, var(--danger, #c62828) 40%, var(--line));
+}
+.danger-solid {
+  background: var(--danger, #c62828);
+  border-color: var(--danger, #c62828);
+  color: #fff;
+}
+.confirm-dialog {
+  max-width: min(350px, calc(100vw - 32px));
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg, 16px);
+  padding: var(--space-4);
+  background: var(--surface, var(--bg));
+  color: var(--fg);
+}
+.confirm-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+}
+.confirm-dialog h3 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--fs-md);
+}
+.confirm-dialog p {
+  margin: 0 0 var(--space-4);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+}
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
 }
 .text {
   flex: 1;

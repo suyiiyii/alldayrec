@@ -6,12 +6,24 @@ class Recorder {
   static Future<void> start({
     required String server,
     required String token,
+    String? uploadToken,
     required String device,
     required bool archive,
     required String source,
     required Map<String, int> slices,
-  }) => _ch.invokeMethod('start', {
-        'server': server, 'token': token, 'device': device, 'archive': archive, 'source': source, ...slices});
+  }) {
+    final separated = uploadToken?.trim() ?? '';
+    final effective = separated.isNotEmpty ? separated : token;
+    return _ch.invokeMethod('start', {
+      'server': server,
+      'token': effective,
+      if (separated.isNotEmpty) 'uploadToken': separated,
+      'device': device,
+      'archive': archive,
+      'source': source,
+      ...slices,
+    });
+  }
   static Future<void> slices(Map<String, int> slices) => _ch.invokeMethod('slices', slices);  // a running recorder takes them at once
   static Future<void> stop() => _ch.invokeMethod('stop');
   /// Explicitly retries resuming an interrupted or post-kill iOS phone-microphone recording.
@@ -24,7 +36,15 @@ class Recorder {
   }
   static Future<void> upload() => _ch.invokeMethod('upload');  // pieces left and not recording: send them anyway
   // the server and token saved: the upload queue goes there now, also one the server refused (no start needed)
-  static Future<void> account(String server, String token) => _ch.invokeMethod('account', {'server': server, 'token': token});
+  static Future<void> account(String server, String token, {String? uploadToken}) {
+    final separated = uploadToken?.trim() ?? '';
+    final effective = separated.isNotEmpty ? separated : token;
+    return _ch.invokeMethod('account', {
+      'server': server,
+      'token': effective,
+      if (separated.isNotEmpty) 'uploadToken': separated,
+    });
+  }
   static Future<void> foreground(bool on) => _ch.invokeMethod('foreground', {'on': on});
   static Future<Map> status() async => (await _ch.invokeMethod('status')) as Map;
   static Future<String> deviceName() async => (await _ch.invokeMethod('deviceName')) as String;

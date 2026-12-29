@@ -24,14 +24,26 @@ const defaultSlices = {'foreground': 1, 'background': 20, 'screenOff': 60};
 
 class Settings {
   String server = '', token = '';  // your server: typed in 设置 or scanned from the web page's 连接手机 QR
+  /// Dedicated background upload credential when supplied by a managed auth adapter.
+  /// Stored only in secure storage (never in plain SharedPreferences); empty in self-hosted mode.
+  String uploadToken = '';
+  /// Persisted auth mode selection (`'selfHosted'` or `'managed'`); null for legacy installs.
+  String? authMode;
   String device = 'phone';  // the phone's own name from the system settings, not set here (BLE audio goes up as the board's name)
   String source = 'mic';  // 'mic' or 'ble' (the BLE recorder)
   bool archive = true;
   bool glance = false;  // 锁屏显示对话内容 (SU-776): the conversation on the lock screen too; off, only the recording's state
+
+  /// Credential sent to the native background recorder/uploader (`uploadToken` when present, else `token`).
+  String get effectiveUploadToken => uploadToken.trim().isNotEmpty ? uploadToken.trim() : token.trim();
+
+  bool get hasUploadCredentials => server.trim().isNotEmpty && effectiveUploadToken.isNotEmpty;
+
   static Future<Settings> load() async {
     final p = await SharedPreferences.getInstance(), s = Settings();
     s.server = p.getString('server') ?? s.server;
     s.token = p.getString('token') ?? '';
+    s.authMode = p.getString('auth_mode');
     s.device = (await Recorder.deviceName()).replaceAll(RegExp(r'[^\p{L}\p{N}._-]+', unicode: true), '_');
     s.archive = p.getBool('archive') ?? true;
     s.glance = p.getBool('glance') ?? false;
@@ -39,10 +51,17 @@ class Settings {
     return s;
   }
 
-  Future<void> save() async {
+  Future<void> save({bool persistToken = true}) async {
     final p = await SharedPreferences.getInstance();
     await p.setString('server', server);
-    await p.setString('token', token);
+    if (persistToken) {
+      await p.setString('token', token);
+    } else {
+      await p.remove('token');
+    }
+    if (authMode != null) {
+      await p.setString('auth_mode', authMode!);
+    }
     await p.setBool('archive', archive);
     await p.setBool('glance', glance);
     await Recorder.glance(glance);  // the native side shows it and asks the server for the topic
@@ -60,11 +79,12 @@ class Slices {
   /// The server's lengths, stored; null when it cannot be asked (offline, an older server).
   /// Also caches the tenant's optional `client_perf` flag when present.
   static Future<Map<String, int>?> fetch(Settings s, {void Function(bool enabled)? onClientPerf}) async {
-    if (s.token.isEmpty) return null;
+    final bearer = s.effectiveUploadToken;
+    if (s.server.trim().isEmpty || bearer.isEmpty) return null;
     try {
       final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
       final req = await c.getUrl(Uri.parse('${s.server}/api/client-config'));
-      req.headers.set('Authorization', 'Bearer ${s.token}');
+      req.headers.set('Authorization', 'Bearer $bearer');
       final res = await req.close().timeout(const Duration(seconds: 15));
       final body = jsonDecode(await res.transform(utf8.decoder).join()) as Map;
       c.close();
@@ -131,14 +151,15 @@ class RecorderAliases {
 /// The server stops waiting for the older audio on a recorder's card (its hold) once this phone no longer has
 /// the recorder: unbound, or another bound in its place. The backlog will not come from here; without this the server
 /// waited 12 h after the phone last said the hold (10-07: LR-P3-116C, 17:47 to 05:47). Best effort.
-Future<void> releaseHold(String name) async {
+Future<void> releaseHold(String name, {Settings? settings}) async {
   try {
-    final s = await Settings.load();
-    if (s.token.isEmpty) return;
+    final s = settings ?? await Settings.load();
+    final bearer = s.effectiveUploadToken;
+    if (s.server.trim().isEmpty || bearer.isEmpty) return;
     final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     final dev = Uri.encodeQueryComponent(name.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_'));  // as its audio goes up
     final req = await c.postUrl(Uri.parse('${s.server}/api/hold/release?device=$dev'));
-    req.headers.set('Authorization', 'Bearer ${s.token}');
+    req.headers.set('Authorization', 'Bearer $bearer');
     await (await req.close().timeout(const Duration(seconds: 15))).drain<void>();
     c.close();
   } catch (_) {}

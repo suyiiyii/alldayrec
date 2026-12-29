@@ -1,0 +1,13 @@
+name: alldayrec_auth_provider
+description: Default open-source self-hosted auth provider for AllDayRec.
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.13.4
+
+dependencies:
+  flutter:
+    sdk: flutter
+  alldayrec_auth_contract:
+    path: ../alldayrec_auth_contract

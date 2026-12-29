@@ -653,21 +653,123 @@ export class ApiError extends Error {
 }
 export const errorTitle = (e: unknown) => (e instanceof ApiError ? e.detail : "");
 
+export interface AudioRetentionPolicy {
+  audio_retention_days: number | null;
+  mode?: string;
+  allowed?: (number | null)[];
+}
+
+export interface VoiceprintLearningState {
+  state?: string;
+  voice_learning_state?: string;
+  allowed?: boolean;
+  enabled?: boolean;
+  geo_blocked?: boolean;
+  allow_other?: boolean;
+}
+
+export interface VoiceprintClearResult {
+  ok?: boolean;
+  [key: string]: unknown;
+}
+
+export interface AuthSessionHooks {
+  /** Optional bearer token provider for managed SPA sessions. */
+  getAccessToken?: () => string | null | undefined;
+  /** Optional custom single-flight session refresher invoked on HTTP 401. */
+  refreshSession?: () => Promise<boolean>;
+  /** Optional callback fired when a 401 cannot be recovered by refresh. */
+  onUnauthorized?: () => void;
+  /** Whether to automatically attempt POST /api/auth/refresh on 401 (default: true when authHooks is configured, false in unconfigured self-hosted mode). */
+  autoRefreshOn401?: boolean;
+}
+
+let authHooks: AuthSessionHooks | null = null;
+let inFlightRefresh: Promise<boolean> | null = null;
+
+export function configureAuthHooks(hooks: AuthSessionHooks | null): void {
+  authHooks = hooks;
+}
+
+async function defaultRefreshSession(): Promise<boolean> {
+  try {
+    const r = await fetch("/api/auth/refresh", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ set_cookies: true }),
+    });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function tryRefreshSession(): Promise<boolean> {
+  if (inFlightRefresh) return inFlightRefresh;
+  const run = (authHooks?.refreshSession ?? defaultRefreshSession)()
+    .catch(() => false)
+    .finally(() => {
+      inFlightRefresh = null;
+    });
+  inFlightRefresh = run;
+  return run;
+}
+
+function withAuthHeader(init?: RequestInit): RequestInit | undefined {
+  const token = authHooks?.getAccessToken?.()?.trim();
+  if (!token) return init;
+  const headers = new Headers(init?.headers ?? undefined);
+  if (!headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  return { ...init, headers };
+}
+
+export async function logoutSession(refreshToken?: string): Promise<void> {
+  try {
+    await fetch(
+      "/api/auth/logout",
+      withAuthHeader({
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(refreshToken ? { refresh_token: refreshToken } : {}),
+      }),
+    );
+  } catch {
+    // best-effort logout
+  } finally {
+    clearAllSnapshots();
+  }
+}
+
 export async function call<T>(path: string, init?: RequestInit): Promise<T> {
   return (await request<T>(path, init))[0];
 }
 
 // call(), with the response's headers (a list that says in one where it stopped)
-async function request<T>(path: string, init?: RequestInit): Promise<[T, Headers]> {
+async function request<T>(path: string, init?: RequestInit, retried = false): Promise<[T, Headers]> {
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
   const method = init?.method ?? "GET";
   const elapsed = () => (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
   let r: Response;
   try {
-    r = await fetch(path, init);
+    r = await fetch(path, withAuthHeader(init));
   } catch (e) {
     recordApiPerf(path, method, 0, elapsed(), "network");
     throw new ApiError(t("err.network"), `${path}: ${e}`);
+  }
+  if (
+    r.status === 401 &&
+    !retried &&
+    !path.startsWith("/api/auth/") &&
+    (authHooks?.autoRefreshOn401 ?? Boolean(authHooks))
+  ) {
+    const refreshed = await tryRefreshSession();
+    if (refreshed) {
+      return request<T>(path, init, true);
+    }
   }
   const j = await r.json().catch(() => ({}));
   if (r.ok) {
@@ -677,7 +779,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<[T, Headers
     recordApiPerf(path, method, r.status, elapsed());
     return [j, r.headers];
   }
-  if (r.status === 401) clearAllSnapshots();
+  if (r.status === 401) {
+    clearAllSnapshots();
+    authHooks?.onUnauthorized?.();
+  }
   const raw = typeof j.detail === "string" ? j.detail : "";
   const code = /^\[([a-z_]+)\] /.exec(raw)?.[1] ?? "";
   const said = code ? raw.slice(code.length + 3) : raw;
@@ -715,6 +820,12 @@ export function post<T>(path: string, body?: unknown, method = "POST"): Promise<
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 }
+
+export const getAudioRetention = () => get<AudioRetentionPolicy>("/api/audio-retention");
+export const setAudioRetention = (days: number | null) =>
+  post<AudioRetentionPolicy>("/api/audio-retention", { audio_retention_days: days }, "PUT");
+export const getVoiceprintState = () => get<VoiceprintLearningState>("/api/voiceprints/state");
+export const clearVoiceprints = () => post<VoiceprintClearResult>("/api/voiceprints", undefined, "DELETE");
 
 export const hhmm = (iso: string) => iso.slice(11, 16);
 // GET /api/phone-spans: a phone recording with its microphone heard nothing (kind mic, reason: why) or played media

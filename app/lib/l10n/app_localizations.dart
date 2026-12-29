@@ -2941,6 +2941,108 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'一键续录'**
   String get micResumeNow;
+
+  /// No description provided for @privacyDataSection.
+  ///
+  /// In zh, this message translates to:
+  /// **'隐私与数据'**
+  String get privacyDataSection;
+
+  /// No description provided for @audioRetentionTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'原音留存策略'**
+  String get audioRetentionTitle;
+
+  /// No description provided for @audioRetentionSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'控制原始录音在服务器上的保留时长，不影响文字转写与摘要。'**
+  String get audioRetentionSub;
+
+  /// No description provided for @audioRetentionForever.
+  ///
+  /// In zh, this message translates to:
+  /// **'永久'**
+  String get audioRetentionForever;
+
+  /// No description provided for @audioRetentionDays.
+  ///
+  /// In zh, this message translates to:
+  /// **'{days} 天'**
+  String audioRetentionDays(int days);
+
+  /// No description provided for @audioRetentionZero.
+  ///
+  /// In zh, this message translates to:
+  /// **'0 天（不留原音）'**
+  String get audioRetentionZero;
+
+  /// No description provided for @audioRetentionSaved.
+  ///
+  /// In zh, this message translates to:
+  /// **'已更新原音留存策略'**
+  String get audioRetentionSaved;
+
+  /// No description provided for @audioRetentionFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'更新原音留存策略失败，请稍后重试'**
+  String get audioRetentionFailed;
+
+  /// No description provided for @clearVoiceprintsTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'清除声纹库'**
+  String get clearVoiceprintsTitle;
+
+  /// No description provided for @clearVoiceprintsSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'删除所有已学习的声纹特征与声音切片；人物档案、联系人与文字转写会完整保留。'**
+  String get clearVoiceprintsSub;
+
+  /// No description provided for @clearVoiceprintsConfirmTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'清除全部声纹？'**
+  String get clearVoiceprintsConfirmTitle;
+
+  /// No description provided for @clearVoiceprintsConfirmBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'将立即永久删除当前账号下所有声纹向量与声音切片，无法撤销。人物档案、联系人姓名、历史转写与摘要均会完整保留。'**
+  String get clearVoiceprintsConfirmBody;
+
+  /// No description provided for @clearVoiceprintsAction.
+  ///
+  /// In zh, this message translates to:
+  /// **'确认清除'**
+  String get clearVoiceprintsAction;
+
+  /// No description provided for @clearVoiceprintsDone.
+  ///
+  /// In zh, this message translates to:
+  /// **'声纹库已清空'**
+  String get clearVoiceprintsDone;
+
+  /// No description provided for @clearVoiceprintsFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'清除声纹失败，请稍后重试'**
+  String get clearVoiceprintsFailed;
+
+  /// No description provided for @switchToManagedAccount.
+  ///
+  /// In zh, this message translates to:
+  /// **'返回托管账号登录'**
+  String get switchToManagedAccount;
+
+  /// No description provided for @switchToSelfHosted.
+  ///
+  /// In zh, this message translates to:
+  /// **'切换到自托管服务器'**
+  String get switchToSelfHosted;
 }
 
 class _AppLocalizationsDelegate
