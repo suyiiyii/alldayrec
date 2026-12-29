@@ -7,7 +7,7 @@ import { computed, onMounted, ref } from "vue";
 import { t } from "../i18n";
 import { get, hhmm, post } from "../lib/api";
 import { play, player } from "../lib/audio";
-import { dayLabel, today } from "../lib/calendar";
+import { dayLabel, deviceToday } from "../lib/calendar";
 import { checkDone } from "../lib/speakers";
 import Icon from "./Icon.vue";
 
@@ -35,7 +35,7 @@ const HINT = { a: "voiceCheck.hintMe", b: "voiceCheck.hint", c: "voiceCheck.hint
 const clipId = computed(() => "check" + (card.value?.clip.start ?? ""));
 const heard = computed(() => player.heard.has(clipId.value));
 // the conversation's start; up to two days back: then its day too
-const when = (iso: string) => (localYmd(iso) === today() ? "" : dayLabel(localYmd(iso)) + " ") + hhmm(iso);
+const when = (iso: string) => (localYmd(iso) === deviceToday() ? "" : dayLabel(localYmd(iso)) + " ") + hhmm(iso);
 const src = (c: Card["clip"]) =>
   `/api/audio?${new URLSearchParams({ start: c.start, end: c.end, ...(c.device && { device: c.device }) })}`;
 

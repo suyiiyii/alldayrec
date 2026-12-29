@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { intl, lang, t } from "../i18n";
-import { calendar, today } from "../lib/calendar";
+import { calendar, deviceToday } from "../lib/calendar";
 
 // One month, Monday first: each day with sentences shows its conversation count, shaded by speech minutes;
 // days without any are not clickable.
@@ -22,7 +22,7 @@ const cells = computed(() => {
 });
 // 0 (none) .. 1 (two hours or more of speech)
 const heat = (min: number) => Math.min(1, Math.log1p(min) / Math.log1p(120));
-const now = computed(today);
+
 // Monday first: 一..日, or the language's short names (2024-01-01 was a Monday)
 const weekdays = computed(() =>
   lang() === "zh"
@@ -41,7 +41,7 @@ const weekdays = computed(() =>
       <button
         v-else
         class="cell"
-        :class="{ on: c.day === selected, today: c.day === now, empty: !c.info }"
+        :class="{ on: c.day === selected, today: c.day === deviceToday(), empty: !c.info }"
         :disabled="!c.info"
         :style="c.info ? { '--heat': heat(c.info.speech_min) } : {}"
         :title="

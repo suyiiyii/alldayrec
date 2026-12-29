@@ -40,7 +40,7 @@ import {
 } from "../lib/api";
 import { answerParts, answerView, recallAnswer, rememberAnswer, type AskResult } from "../lib/ask";
 import { hasNative, inApp, openNative, stage } from "../lib/app";
-import { calendar, dayLabel, loadCalendar, shiftDay, today, useCalendarClock, localDayBoundsUtc, localYmd } from "../lib/calendar";
+import { calendar, dayLabel, loadCalendar, shiftDay, deviceToday, useCalendarClock, localDayBoundsUtc, localYmd } from "../lib/calendar";
 import { useHeaderFollow } from "../lib/headerFollow";
 import { clearTimelineSnapshot, readTimelineSnapshot, resolveScope, writeTimelineSnapshot } from "../lib/snapshot";
 import { recentDue } from "../lib/todos";
@@ -342,14 +342,14 @@ watch(days, (ds) => {
   if (q.value || tag.value || sound.value) return;
   const currentGaps = gaps.value, currentRecaps = recaps.value;
   for (const { day: d } of ds)
-    if (d === today() || !(d in gaps.value)) {
+    if (d === deviceToday() || !(d in gaps.value)) {
       const { from, to } = localDayBoundsUtc(d);
       get<PhoneSpan[]>("/api/phone-spans", { since: from, until: to })
         .then((ss) => (currentGaps[d] = ss.filter((s) => s.kind === "mic" && localYmd(s.from) === d))) // on the day it began
         .catch(() => {});
     }
   for (const { day: d } of ds)
-    if (d < today() && !(d in recaps.value)) {
+    if (d < deviceToday() && !(d in recaps.value)) {
       recaps.value[d] = null;
       get<Recap | null>("/api/recap", { date: d, ...localDayBoundsUtc(d) })
         .then((r) => (currentRecaps[d] = r))
@@ -394,7 +394,7 @@ watch(
     void restart();
   },
 );
-const pick = (d: string) => (day.value = d === today() ? "" : d);
+const pick = (d: string) => (day.value = d === deviceToday() ? "" : d);
 
 // The day picker follows the finger (useHeaderFollow). A wide screen: the pinned search bar goes up by --lift under
 // the header, its picker out of sight, once it has been pinned that far. A phone (the bar scrolls away with the page):
@@ -572,7 +572,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
       </template>
       <div ref="mark" />
       <div ref="find" class="find">
-        <DayPicker :day="seen || day || today()" @pick="pick">
+        <DayPicker :day="seen || day || deviceToday()" @pick="pick">
           <RouterLink class="cal" to="/calendar">{{ t("title.calendar") }}</RouterLink>
         </DayPicker>
         <div class="q">
@@ -635,7 +635,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
       </div>
       <!-- a phone: the picker again, over the top, as the page is pulled back (above) -->
       <div ref="pull" class="pull">
-        <DayPicker :day="seen || day || today()" @pick="pick">
+        <DayPicker :day="seen || day || deviceToday()" @pick="pick">
           <RouterLink class="cal" to="/calendar">{{ t("title.calendar") }}</RouterLink>
         </DayPicker>
       </div>

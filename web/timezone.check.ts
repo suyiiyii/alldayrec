@@ -1,8 +1,18 @@
 import assert from "node:assert/strict";
 import { dayWindow, hhmm, localDayBoundsUtc, localWithOffset, localYmd, viewerZone } from "./src/lib/time.ts";
+import { accountZone } from "./src/lib/accountTime.ts";
+import { deviceToday, today } from "./src/lib/calendar.ts";
 import { snapshotKey } from "./src/lib/snapshot.ts";
 import { timelineDays } from "./src/lib/timelineDays.ts";
 import type { Conversation } from "./src/lib/api.ts";
+
+// A second device can update the account while this device keeps browsing its own day.
+for (const zone of ["Pacific/Kiritimati", "Pacific/Honolulu"]) {
+  accountZone.value = zone;
+  assert.equal(today(), new Date().toLocaleDateString("sv", { timeZone: zone }));
+  assert.equal(deviceToday(), new Date().toLocaleDateString("sv"));
+}
+accountZone.value = undefined;
 
 const key = () => snapshotKey("example", "sample", "timeline");
 const keys = new Set<string>();

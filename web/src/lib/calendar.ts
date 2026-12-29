@@ -1,4 +1,5 @@
 import { onMounted, onUnmounted, ref } from "vue";
+import { accountZone } from "./accountTime.ts";
 import { localYmd, ymd, zoneKey } from "./time.ts";
 export { localDayBoundsUtc, localYmd } from "./time.ts";
 import { intl, lang, t } from "../i18n.ts";
@@ -27,7 +28,10 @@ export function loadCalendar(force = false) {
   return pending;
 }
 
-export const today = () => ymd(new Date());
+// Keep the account calendar for callers that follow the shared settings.
+// Device-bound views must agree with the midnights sent in their requests.
+export const today = () => new Date().toLocaleDateString("sv", { timeZone: accountZone.value });
+export const deviceToday = () => ymd(new Date());
 
 export function shiftDay(day: string, n: number) {
   const t = new Date(localYmd(day) + "T12:00:00");
@@ -37,9 +41,9 @@ export function shiftDay(day: string, n: number) {
 
 /** When someone was last heard, from an ISO time: 今天 HH:MM, 昨天 HH:MM, else MM-DD. */
 export const heard = (iso: string) =>
-  localYmd(iso) === today()
+  localYmd(iso) === deviceToday()
     ? t("common.todayAt", { t: hhmm(iso) })
-    : localYmd(iso) === shiftDay(today(), -1)
+    : localYmd(iso) === shiftDay(deviceToday(), -1)
       ? t("common.yesterdayAt", { t: hhmm(iso) })
       : localYmd(iso).slice(5);
 
@@ -64,7 +68,7 @@ export const monthLabel = (m: string) =>
 
 // The device can change date or zone without a navigation (including while asleep).
 export function useCalendarClock() {
-  const read = () => ({ day: today(), zone: zoneKey() });
+  const read = () => ({ day: deviceToday(), zone: zoneKey() });
   const clock = ref(read());
   function refresh() {
     const next = read();

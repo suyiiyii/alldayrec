@@ -5,7 +5,7 @@ import { intl, lang, t } from "../i18n";
 import Icon from "./Icon.vue";
 import TodoItem from "./TodoItem.vue";
 import { convPath, hhmm, type Recap } from "../lib/api";
-import { shiftDay, today } from "../lib/calendar";
+import { shiftDay, deviceToday } from "../lib/calendar";
 import { open as unmarked } from "../lib/todos";
 import { labelText } from "../lib/speakers";
 
@@ -24,12 +24,12 @@ const autoLine = computed(() => {
   const a = props.recap.auto;
   const parts = [
     a?.closed && t("recapCard.autoClosed", a.closed),
-    a?.due && props.recap.date === shiftDay(today(), -1) && t("recapCard.dueToday", a.due),
+    a?.due && props.recap.date === shiftDay(deviceToday(), -1) && t("recapCard.dueToday", a.due),
   ];
   return parts.filter(Boolean).join(" · ");
 });
 const when = computed(() =>
-  props.recap.date === shiftDay(today(), -1)
+  props.recap.date === shiftDay(deviceToday(), -1)
     ? t("recapCard.yesterday")
     : t("recapCard.of", {
         day:

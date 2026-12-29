@@ -2,7 +2,7 @@
 import { localYmd } from "../lib/time";
 import { t } from "../i18n";
 import { card, caughtUp, chargeText, hhmm, type DeviceStatus, type Recorder } from "../lib/api";
-import { today } from "../lib/calendar";
+import { deviceToday } from "../lib/calendar";
 
 // A device as a status card (我的); a tap opens its own page. The third tile: how far behind the words come up while
 // it records, else when its audio last came. One with no pipeline (a Recorder) shows its hw and last audio
@@ -29,7 +29,7 @@ const cardTile = (d: Card) =>
 // today: the time; before: how many days ago
 const seen = (iso: string | null) => {
   if (!iso) return "—";
-  const days = Math.round((+new Date(today()) - +new Date(localYmd(iso))) / 86400000);
+  const days = Math.round((+new Date(deviceToday()) - +new Date(localYmd(iso))) / 86400000);
   return days < 1 ? hhmm(iso) : days === 1 ? t("common.yesterday") : t("common.daysAgo", days);
 };
 </script>
