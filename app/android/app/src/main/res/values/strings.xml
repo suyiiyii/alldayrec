@@ -77,4 +77,7 @@
     <string name="action_mark">Mark this moment</string>
     <string name="chip_recording">Recording</string>
     <string name="chip_paused">Paused</string>
+    <string name="keepalive_running">AllDayRec running silently</string>
+    <string name="live_summary_title">Latest conversation summary</string>
+    <string name="live_summary_speakers">%1$d speakers</string>
 </resources>

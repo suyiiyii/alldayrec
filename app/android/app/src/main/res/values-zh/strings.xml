@@ -75,4 +75,7 @@
     <string name="action_mark">标记这一刻</string>
     <string name="chip_recording">录音中</string>
     <string name="chip_paused">已暂停</string>
+    <string name="keepalive_running">AllDayRec 静默运行中</string>
+    <string name="live_summary_title">最新对话总结</string>
+    <string name="live_summary_speakers">%1$d 位说话人</string>
 </resources>

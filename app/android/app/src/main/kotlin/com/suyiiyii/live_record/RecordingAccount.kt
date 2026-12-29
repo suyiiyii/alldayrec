@@ -113,6 +113,7 @@ internal object RecordingAccount {
             { key -> QueueIdentity.root(ctx.filesDir, key).exists() }) { RecorderService.detach() }
         if (previous != next) {
             RecorderService.glance = prefs(ctx, next).getBoolean("glance", false)
+            LiveSummaryPushReceiver.clear(ctx)
             DeviceLog.selectAccount(ctx)
         } else {
             RecorderService.uploader?.refresh(target)
