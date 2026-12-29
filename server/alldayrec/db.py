@@ -372,7 +372,7 @@ def sentence_refs(sid: str, device: str | None = None, *, any_device: bool = Fal
 
 
 def conversation_records(conv: dict) -> list[sqlite3.Row]:
-    """Each sentence belongs to the latest starting conversation on that device (rowid breaks ties).
+    """Each sentence belongs to the latest start, then the latest row for tied conversation starts.
 
     A touching end stays inclusive when no following conversation owns it. A NULL-device legacy
     conversation is eligible for all sources, as in _resolve_conv. A caller without an id explicitly

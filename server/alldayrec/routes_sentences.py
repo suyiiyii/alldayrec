@@ -34,9 +34,10 @@ async def stars():
     of the list."""
     return [dict(r) for r in db.conn().execute(
         # MATERIALIZED: conv_at once a star (inlined, each use of s.conv would run it again); conv: an old star's
-        f"WITH s AS MATERIALIZED (SELECT id, at, device, COALESCE({db.conv_at('stars')}, conv) AS conv FROM stars)"
+        f"WITH s AS MATERIALIZED (SELECT id, at, device, start, COALESCE({db.conv_at('stars')}, conv) AS conv FROM stars)"
         " SELECT s.id, s.conv, s.at, s.device, x.start, x.end, x.speaker, x.text, c.start AS conv_start, json_extract(m.body, '$.title') AS title"
-        " FROM s JOIN sentences x ON x.id = s.id AND x.source IS s.device"
+        " FROM s JOIN sentences x ON x.rowid = (SELECT min(v.rowid) FROM sentences v"
+        " WHERE v.id = s.id AND v.source IS s.device AND (s.start IS NULL OR v.start = s.start))"
         " LEFT JOIN conversations c ON c.id = s.conv LEFT JOIN summaries m ON m.conversation = s.conv ORDER BY s.at DESC")]
 
 

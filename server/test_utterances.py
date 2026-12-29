@@ -212,3 +212,25 @@ def test_same_start_decision_evidence_resolves_by_quote(tmp_path):
                         "decisions": [{"text": "choose", "quote": rows[0]["text"], "at": at(0)}]}, t)
     _, result = mcp_server.conversation(cid)
     assert result["evidence"][0]["sentence"] == rows[0]["id"]
+
+
+def test_legacy_star_with_two_same_ms_rows_only_shows_one(tmp_path):
+    db.open_db(tmp_path / "stars.db")
+    sid = "f20260101101000000"
+    with db.tx() as t:
+        db.insert_sentences(t, [dict(row(at(0), at(1), s), id=sid) for s in ("first", "second")])
+        t.execute("INSERT INTO stars(id,at,device,start) VALUES(?,?,?,?)", (sid, at(2), "mic", at(0)))
+    assert [s["text"] for s in anyio.run(routes_sentences.stars)] == ["first"]
+
+
+def test_legacy_conv_same_start_respects_existing_search_order(tmp_path):
+    db.open_db(tmp_path / "legacy.db")
+    with db.tx() as t:
+        db.insert_sentences(t, [dict(row(at(0), at(1), "evidence"), id="f0")])
+        db.insert_conversation(t, conversation("specific", at(0), at(3)))
+        db.insert_conversation(t, conversation("older", at(0), at(3), device=None))
+    for n in (1, 40):
+        ids, _ = db._resolve_conv_for_rows(db.conn(), [("mic", at(0))] * n)
+        assert ids == ["older"] * n  # same start, later rowid, as in legacy search
+    assert len(core.conversation_rows(db.conversation("older"))) == 1
+    assert not core.conversation_rows(db.conversation("specific"))
