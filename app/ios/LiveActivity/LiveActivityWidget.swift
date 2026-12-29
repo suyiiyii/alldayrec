@@ -15,21 +15,22 @@ struct RecordingLiveActivity: Widget {
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: RecordingAttributes.self) { ctx in
       LockScreenView(s: ctx.state, stale: ctx.isStale)
-        .widgetURL(GlanceLink.url(for: ctx.state))
+        .widgetURL(GlanceLink.url(for: ctx.state, stale: ctx.isStale))
     } dynamicIsland: { ctx in
       let s = ctx.state
+      let isStale = ctx.isStale
       return DynamicIsland {
-        DynamicIslandExpandedRegion(.leading) { ExpandedLeading(s: s, stale: ctx.isStale) }
-        DynamicIslandExpandedRegion(.trailing) { ExpandedTrailing(s: s) }
-        DynamicIslandExpandedRegion(.bottom) { ExpandedBottom(s: s, stale: ctx.isStale) }
+        DynamicIslandExpandedRegion(.leading) { ExpandedLeading(s: s, stale: isStale) }
+        DynamicIslandExpandedRegion(.trailing) { ExpandedTrailing(s: s, stale: isStale) }
+        DynamicIslandExpandedRegion(.bottom) { ExpandedBottom(s: s, stale: isStale) }
       } compactLeading: {
-        CompactLeadingView(s: s)
+        CompactLeadingView(s: s, stale: isStale)
       } compactTrailing: {
-        CompactTrailingView(s: s)
+        CompactTrailingView(s: s, stale: isStale)
       } minimal: {
-        MinimalView(s: s)
+        MinimalView(s: s, stale: isStale)
       }
-      .widgetURL(GlanceLink.url(for: s))
+      .widgetURL(GlanceLink.url(for: s, stale: isStale))
     }
   }
 }

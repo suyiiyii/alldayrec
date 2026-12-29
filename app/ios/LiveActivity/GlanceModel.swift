@@ -116,15 +116,21 @@ struct GlanceTalk: Codable, Hashable {
     max(people, effectiveSpeakers.count)
   }
 
-  /// True only when a finalized conversation analysis produced real user-visible content.
+  /// True only when a finalized conversation analysis produced a non-empty summary body
+  /// (strictly aligned with Server and Android: title-only without summary never activates).
   var hasLiveSummary: Bool {
-    if effectiveSummary != nil { return true }
-    return summarized && effectiveTitle != nil
+    effectiveSummary != nil
   }
 
   func isExpired(at nowSec: Int64) -> Bool {
     guard let staleAfter, staleAfter > 0 else { return false }
     return nowSec >= staleAfter
+  }
+
+  /// True only when the live summary is actively displayable (neither ActivityKit-stale nor past staleAfter).
+  func isDisplayableLiveSummary(stale: Bool, nowSec: Int64) -> Bool {
+    guard !stale, hasLiveSummary else { return false }
+    return !isExpired(at: nowSec)
   }
 }
 
@@ -200,8 +206,7 @@ struct GlanceState: Codable, Hashable {
     dfuKbps = try c.decodeIfPresent(Double.self, forKey: .dfuKbps)
   }
 
-  /// What a scheduled `.pending` activity may carry: no conversation, mark, battery, device name or queue state,
-  /// because it activates hours later in the background. The first tick after activation refreshes the real state.
+  /// Neutral snapshot stripping any conversation, device, queue or OTA fields.
   var neutralForPending: GlanceState {
     var n = self
     n.mode = .recording
@@ -264,6 +269,7 @@ enum GlanceCompactTrailing: Equatable {
   case updateDone     // OTA succeeded (brief hold until reconnect or dfuResultHoldS)
   case updateFailed   // OTA failed (brief hold for dfuResultHoldS)
   case liveSummary(title: String?, people: Int) // Silent on-demand finalized conversation summary
+  case hiddenSummary  // Stale/expired live summary while app is suspended: hide all text/links
 }
 
 /// Unified Dynamic Island compact & minimal presentation so leading, trailing, minimal and severity colour never
@@ -427,12 +433,16 @@ enum GlanceLink {
     return parts[0]
   }
 
-  /// Best destination for a Live Activity tap: OTA opens device, live summary opens that conversation, else legacy route.
-  static func url(for state: GlanceState) -> URL? {
+  /// Best destination for a Live Activity tap: OTA opens device, active non-stale live summary opens that
+  /// conversation, stale/expired live summary exposes no deep link (`nil`), else legacy route.
+  static func url(for state: GlanceState, stale: Bool = false,
+                  nowSec: Int64 = Int64(Date().timeIntervalSince1970)) -> URL? {
     if state.mode == .updating { return URL(string: "\(scheme)://device") }
-    if let talk = state.talk, talk.hasLiveSummary, let cid = talk.conversationId, let u = conversationURL(id: cid) {
-      return u
+    if let talk = GlanceModel.activeDisplayTalk(state, stale: stale, nowSec: nowSec) {
+      if let cid = talk.conversationId, let u = conversationURL(id: cid) { return u }
+      return URL(string: "\(scheme)://live")
     }
+    if state.talk != nil { return nil }
     return url(source: state.source, uploadIssue: state.uploadIssue?.rawValue)
   }
 
@@ -494,26 +504,45 @@ enum GlanceModel {
     data.map { String(format: "%02x", $0) }.joined()
   }
 
+  /// Hardware OTA activities (`mode == .updating`) must NEVER subscribe to or report `apns_live_update` tokens,
+  /// preventing remote summary pushes from targeting or overwriting an active firmware transfer.
+  static func shouldObserveUpdateToken(mode: GlanceMode) -> Bool {
+    mode != .updating
+  }
+
+  /// Returns the live summary to render only when the activity is not `.updating`, not stale, and not expired.
+  static func activeDisplayTalk(_ state: GlanceState, stale: Bool, nowSec: Int64) -> GlanceTalk? {
+    guard state.mode != .updating, let talk = state.talk,
+          talk.isDisplayableLiveSummary(stale: stale, nowSec: nowSec) else { return nil }
+    return talk
+  }
+
+  /// True when a suspended Live Activity carries a stale/expired/invalid summary whose content must be hidden.
+  static func isHiddenStaleSummary(_ state: GlanceState, stale: Bool, nowSec: Int64) -> Bool {
+    state.mode != .updating && state.talk != nil && activeDisplayTalk(state, stale: stale, nowSec: nowSec) == nil
+  }
+
   /// Strict on-demand Live Activity gate:
   /// - Hardware OTA (`mode == .updating`) stays enabled on the shared base.
   /// - Generic "recording/idle" Live Activities are suppressed; only a non-expired finalized conversation
   ///   summary (`talk.hasLiveSummary`) is shown, and only while `glanceEnabled` is true.
-  static func shouldShowLiveActivity(state: GlanceState?, glanceEnabled: Bool, nowSec: Int64) -> Bool {
+  static func shouldShowLiveActivity(state: GlanceState?, glanceEnabled: Bool, nowSec: Int64, stale: Bool = false) -> Bool {
     guard let state else { return false }
     if state.mode == .updating { return true }
-    guard glanceEnabled, let talk = state.talk, talk.hasLiveSummary else { return false }
-    return !talk.isExpired(at: nowSec)
+    guard glanceEnabled, let talk = state.talk, talk.isDisplayableLiveSummary(stale: stale, nowSec: nowSec) else { return false }
+    return true
   }
 
-  /// Resolve what Live Activity content should remain active, preserving a valid remote APNs Push-to-Start
-  /// summary when local upload memory has no newer summary, while immediately dismissing on privacy off or expiry.
+  /// Resolve what Live Activity content should remain active, preserving a valid non-stale remote APNs Push-to-Start
+  /// summary when local upload memory has no newer summary, while immediately dismissing on privacy off, stale, or expiry.
   static func resolveLiveSummaryState(localState: GlanceState?, existingRemoteState: GlanceState?,
+                                      existingRemoteStale: Bool = false,
                                       glanceEnabled: Bool, nowSec: Int64) -> GlanceState? {
     if let local = localState, local.mode == .updating { return local }
     guard glanceEnabled else { return nil }
-    let localValid = shouldShowLiveActivity(state: localState, glanceEnabled: true, nowSec: nowSec)
+    let localValid = shouldShowLiveActivity(state: localState, glanceEnabled: true, nowSec: nowSec, stale: false)
     let remoteCandidate = existingRemoteState?.mode == .updating ? nil : existingRemoteState
-    let remoteValid = shouldShowLiveActivity(state: remoteCandidate, glanceEnabled: true, nowSec: nowSec)
+    let remoteValid = shouldShowLiveActivity(state: remoteCandidate, glanceEnabled: true, nowSec: nowSec, stale: existingRemoteStale)
     if localValid && remoteValid {
       let localUpdated = localState?.talk?.updatedAt ?? 0
       let remoteUpdated = remoteCandidate?.talk?.updatedAt ?? 0
@@ -670,7 +699,8 @@ enum GlanceModel {
   }
 
   /// Unified compact and minimal Dynamic Island presentation for `s`.
-  static func islandSpec(_ s: GlanceState) -> GlanceIslandSpec {
+  static func islandSpec(_ s: GlanceState, stale: Bool = false,
+                         nowSec: Int64 = Int64(Date().timeIntervalSince1970)) -> GlanceIslandSpec {
     let sev = severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
                        behindDeferred: s.behindDeferred, dfuStage: s.dfuStage)
     if s.mode == .updating {
@@ -684,12 +714,19 @@ enum GlanceModel {
       }
       return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: trailing)
     }
-    if let talk = s.talk, talk.hasLiveSummary {
+    if let talk = activeDisplayTalk(s, stale: stale, nowSec: nowSec) {
       return GlanceIslandSpec(
         severity: .normal,
         leadingSymbol: "text.bubble.fill",
         minimalSymbol: "text.bubble.fill",
         trailing: .liveSummary(title: talk.effectiveTitle, people: talk.effectiveSpeakerCount))
+    }
+    if isHiddenStaleSummary(s, stale: stale, nowSec: nowSec) {
+      return GlanceIslandSpec(
+        severity: .normal,
+        leadingSymbol: "circle.fill",
+        minimalSymbol: "circle.fill",
+        trailing: .hiddenSummary)
     }
     if s.mode == .away {
       let sym = modeSymbol(mode: .away, source: s.source)

@@ -9,6 +9,7 @@ coupling credentials or vendor SDKs into the public repository.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 import os
@@ -17,12 +18,15 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
+import anyio
+
 from alldayrec import tenant
 
 log = logging.getLogger("live")
 
 SCHEMA_VERSION = 1
 DEFAULT_STALE_AFTER_S = max(60, int(os.environ.get("LIVE_SUMMARY_STALE_AFTER_S", "1800")))
+DEFAULT_DISPATCH_TIMEOUT_S = max(0.5, float(os.environ.get("LIVE_SUMMARY_DISPATCH_TIMEOUT_S", "5.0")))
 MAX_TITLE_CHARS = 60
 MAX_SUMMARY_CHARS = 160
 
@@ -157,10 +161,30 @@ def get_push_dispatcher() -> PushDispatcher:
     return _dispatcher
 
 
-async def emit_live_summary(event: LiveSummaryEvent) -> None:
-    """Dispatch one live-summary event; failures are logged and never interrupt summary persistence."""
+async def emit_live_summary(
+    event: LiveSummaryEvent,
+    *,
+    timeout: float | None = None,
+) -> None:
+    """Dispatch one live-summary event with timeout and error isolation.
+
+    Dispatcher exceptions and timeouts are logged so they never slow down or interrupt
+    summary persistence, while task cancellation (`CancelledError`) still propagates.
+    """
+    timeout_s = DEFAULT_DISPATCH_TIMEOUT_S if timeout is None else max(0.01, float(timeout))
+    cancel_exc = anyio.get_cancelled_exc_class()
     try:
-        await get_push_dispatcher().dispatch_live_summary(event)
+        with anyio.fail_after(timeout_s):
+            await get_push_dispatcher().dispatch_live_summary(event)
+    except (cancel_exc, asyncio.CancelledError):
+        raise
+    except TimeoutError:
+        log.warning(
+            "live summary push dispatch timed out after %.2fs for %s (%s)",
+            timeout_s,
+            event.payload.conversation_id,
+            event.payload.event,
+        )
     except Exception as exc:
         log.warning(
             "live summary push dispatch failed for %s (%s): %r",
@@ -199,9 +223,12 @@ def build_live_summary_payload(
     Returns `None` (strict silent skip) when:
     - summary status is not `"done"`;
     - there is no speech (`speech_s <= 0` or `sentences == 0` when present);
-    - the summary was a short-speech short-circuit (`model is None` with empty `summary`);
-    - both `title` and `summary` are empty or meaningless shells; or
-    - the conversation ended longer ago than `stale_after_s` (default 30 min).
+    - cleaned `summary` body is empty (title-only or short-speech short-circuit never activates); or
+    - the finalized summary or conversation end has aged past `stale_after_s` (default 30 min).
+
+    `updated_at` and `stale_after` are anchored to the persisted summary `created_at` (falling back
+    to `conv["end"]`) rather than current wall-clock read time so repeated uploads/reads never
+    extend TTL.
     """
     if not isinstance(conv, dict) or not isinstance(summary_row, dict):
         return None
@@ -222,20 +249,23 @@ def build_live_summary_payload(
     title = _clean_text(summary_row.get("title"), MAX_TITLE_CHARS)
     summary_text = _clean_text(summary_row.get("summary"), MAX_SUMMARY_CHARS)
 
-    # Short-speech short-circuit (`summary.summarize`: model=None, summary="", title=first[:20]):
-    # never wake or illuminate the user's lock screen when no real analysis ran.
-    if summary_row.get("model") is None and not summary_text:
-        return None
-    if not title and not summary_text:
+    # Strict cross-repo contract: finalized summary body must be non-empty.
+    if not summary_text:
         return None
 
     now_val = time.time() if now is None else float(now)
     ttl = DEFAULT_STALE_AFTER_S if stale_after_s is None else max(1, int(stale_after_s))
     end_ts = _parse_iso_ts(conv.get("end"))
-    if end_ts is not None and (now_val - end_ts) > ttl:
+    if end_ts is not None and (now_val - end_ts) >= ttl:
         return None
 
-    now_ts = int(now_val)
+    created_ts = _parse_iso_ts(summary_row.get("created_at"))
+    anchor_ts = created_ts if created_ts is not None else (end_ts if end_ts is not None else now_val)
+    updated_at = int(anchor_ts)
+    stale_after = updated_at + ttl
+    if int(now_val) >= stale_after:
+        return None
+
     speakers = _extract_speakers(conv, summary_row)
     speaker_count = len(speakers) if speakers else max(0, int(conv.get("people") or 0))
     return LiveSummaryPayload(
@@ -246,8 +276,8 @@ def build_live_summary_payload(
         summary=summary_text,
         speakers=speakers,
         speaker_count=speaker_count,
-        updated_at=now_ts,
-        stale_after=now_ts + ttl,
+        updated_at=updated_at,
+        stale_after=stale_after,
         deep_link=conversation_deep_link(conversation_id),
     )
 
@@ -283,16 +313,24 @@ async def emit_for_summary(
     tenant_id: str | None = None,
     now: float | None = None,
     stale_after_s: int | None = None,
+    timeout: float | None = None,
 ) -> LiveSummaryEvent | None:
-    """Gate and dispatch a finalized conversation summary; returns the emitted event or `None`."""
-    event = build_live_summary_event(
-        conv,
-        summary_row,
-        tenant_id=tenant_id,
-        now=now,
-        stale_after_s=stale_after_s,
-    )
+    """Gate and dispatch a finalized conversation summary; malformed inputs and dispatch errors never raise."""
+    cancel_exc = anyio.get_cancelled_exc_class()
+    try:
+        event = build_live_summary_event(
+            conv,
+            summary_row,
+            tenant_id=tenant_id,
+            now=now,
+            stale_after_s=stale_after_s,
+        )
+    except (cancel_exc, asyncio.CancelledError):
+        raise
+    except Exception as exc:
+        log.warning("live summary payload build failed: %r", exc)
+        return None
     if event is None:
         return None
-    await emit_live_summary(event)
+    await emit_live_summary(event, timeout=timeout)
     return event

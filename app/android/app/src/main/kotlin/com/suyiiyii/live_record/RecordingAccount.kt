@@ -112,7 +112,10 @@ internal object RecordingAccount {
         val next = QueueIdentity.bind(index(ctx), previous, { prefs(ctx, it) }, target, accountId,
             { key -> QueueIdentity.root(ctx.filesDir, key).exists() }) { RecorderService.detach() }
         if (previous != next) {
-            RecorderService.glance = prefs(ctx, next).getBoolean("glance", false)
+            // Fail closed on account switch / sign-out until Flutter syncs the account-owned glance preference.
+            RecorderService.glance = false
+            RecorderService.glanceKnown = true
+            prefs(ctx, next).edit().putBoolean("glance", false).apply()
             LiveSummaryPushReceiver.clear(ctx)
             DeviceLog.selectAccount(ctx)
         } else {

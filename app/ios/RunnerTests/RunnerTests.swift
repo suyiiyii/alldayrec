@@ -87,6 +87,37 @@ class RunnerTests: XCTestCase {
       XCTAssertFalse(GlanceModel.shouldShowLiveActivity(state: withSummary, glanceEnabled: false, nowSec: nowMs / 1000))
       XCTAssertEqual(withSummary?.talk?.conversationId, "c2026123001")
       XCTAssertEqual(withSummary?.talk?.speakers, ["Alice", "Bob"])
+
+      // P1-7: Title-only without non-empty summary must never activate live summary.
+      let titleOnlyTalk: [String: Any] = [
+        "state": "done",
+        "summarized": true,
+        "conversation_id": "c2026123002",
+        "title": "仅有标题",
+        "summary": "   ",
+        "updated_at": 1_767_034_800,
+        "stale_after": 1_767_036_600,
+      ]
+      let titleOnlyState = Glance.state(runningStatus, talk: titleOnlyTalk, talkAt: nowMs, glance: true, markedAt: 0, todayS: 300, now: nowMs)
+      XCTAssertFalse(GlanceModel.shouldShowLiveActivity(state: titleOnlyState, glanceEnabled: true, nowSec: nowMs / 1000))
+
+      // P1-4: Stale or expired live summary hides title/body/deep-link and dismisses on resume.
+      let activeState = withSummary!
+      XCTAssertNotNil(GlanceModel.activeDisplayTalk(activeState, stale: false, nowSec: nowMs / 1000))
+      XCTAssertNil(GlanceModel.activeDisplayTalk(activeState, stale: true, nowSec: nowMs / 1000))
+      XCTAssertTrue(GlanceModel.isHiddenStaleSummary(activeState, stale: true, nowSec: nowMs / 1000))
+      XCTAssertNil(GlanceLink.url(for: activeState, stale: true, nowSec: nowMs / 1000))
+      XCTAssertEqual(GlanceModel.islandSpec(activeState, stale: true, nowSec: nowMs / 1000).trailing, .hiddenSummary)
+      XCTAssertNil(GlanceModel.resolveLiveSummaryState(
+        localState: plain,
+        existingRemoteState: activeState,
+        existingRemoteStale: true,
+        glanceEnabled: true,
+        nowSec: nowMs / 1000))
+
+      // P1-6: Hardware OTA activities never observe or report apns_live_update tokens.
+      XCTAssertFalse(GlanceModel.shouldObserveUpdateToken(mode: .updating))
+      XCTAssertTrue(GlanceModel.shouldObserveUpdateToken(mode: .recording))
     }
   }
 

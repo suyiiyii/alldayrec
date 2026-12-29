@@ -283,13 +283,10 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         val nowMs = System.currentTimeMillis()
         RecorderService.talkAt = nowMs
         if (RecorderService.glance) {
-            val payload = LiveSummaryPayload.fromTalkJson(parsed, nowMs / 1000L)
-            if (payload != null) {
-                val cur = RecorderService.liveSummary
-                if (cur == null || payload.updatedAt >= cur.updatedAt) {
-                    RecorderService.liveSummary = payload
-                    RecorderService.refreshLiveSummary()
-                }
+            val nowSec = nowMs / 1000L
+            val payload = LiveSummaryPayload.fromTalkJson(parsed, nowSec)
+            if (payload != null && LiveSummaryStore.applyActive(payload, nowSec)) {
+                RecorderService.refreshLiveSummary()
             }
         }
     }

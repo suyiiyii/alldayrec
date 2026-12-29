@@ -140,6 +140,12 @@ class Recorder {
       );
       return null;
     }
+    if (call.method == 'pushTokenRevoked' && call.arguments is Map) {
+      await LiveSummaryPushBridge.instance.onNativeTokenRevoked(
+        (call.arguments as Map).cast<Object?, Object?>(),
+      );
+      return null;
+    }
     return null;
   }
   /// A link that arrived before Flutter was listening (cold start); null when there is none.

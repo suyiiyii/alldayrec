@@ -148,6 +148,8 @@ enum Words {
       }
       if let title, !title.isEmpty { return title }
       return people > 0 ? t("\(people) 人", "\(people) ppl") : t("对话摘要", "Summary")
+    case .hiddenSummary:
+      return ""
     }
   }
 
@@ -486,11 +488,18 @@ struct LockScreenView: View {
 
   var body: some View {
     let p = GlancePalette(scheme: scheme)
-    let isLiveSummary = s.mode != .updating && s.talk?.hasLiveSummary == true
-    let tone = isLiveSummary ? p.normal : p.severityColor(severity(s))
+    let nowSec = Int64(Date().timeIntervalSince1970)
+    let activeTalk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec)
+    let hiddenStale = GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec)
+    let tone = activeTalk != nil ? p.normal : p.severityColor(severity(s))
     Group {
-      if s.mode != .updating, let talk = s.talk, talk.hasLiveSummary {
+      if let talk = activeTalk {
         LiveSummaryLockScreenView(talk: talk, stale: stale, palette: p)
+      } else if hiddenStale {
+        // ActivityKit marked the card stale or staleAfter elapsed while the app is suspended:
+        // hide all conversation title, speakers, and summary text completely.
+        Color.clear
+          .frame(maxWidth: .infinity, minHeight: 1, maxHeight: 1)
       } else {
         let chips = Words.chips(s, stale: stale)
         VStack(alignment: .leading, spacing: 4) {
@@ -564,38 +573,45 @@ struct LockScreenView: View {
 @available(iOS 17.0, *)
 struct CompactLeadingView: View {
   let s: RecordingAttributes.ContentState
+  var stale: Bool = false
 
   var body: some View {
-    CompactLeading(s: s)
+    CompactLeading(s: s, stale: stale)
   }
 }
 
 @available(iOS 17.0, *)
 private struct CompactLeading: View {
   let s: RecordingAttributes.ContentState
+  let stale: Bool
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)  // the Dynamic Island is always black
-    let spec = GlanceModel.islandSpec(s)
-    let tone = p.severityColor(spec.severity)
-    ZStack {
-      Circle().fill(tone.opacity(0.25))
-      Image(systemName: spec.leadingSymbol)
-        .font(.system(.caption, design: .rounded, weight: .bold))
-        .foregroundStyle(tone)
-    }.frame(width: 24, height: 24)
+    let spec = GlanceModel.islandSpec(s, stale: stale)
+    if spec.trailing == .hiddenSummary {
+      EmptyView()
+    } else {
+      let tone = p.severityColor(spec.severity)
+      ZStack {
+        Circle().fill(tone.opacity(0.25))
+        Image(systemName: spec.leadingSymbol)
+          .font(.system(.caption, design: .rounded, weight: .bold))
+          .foregroundStyle(tone)
+      }.frame(width: 24, height: 24)
+    }
   }
 }
 
 @available(iOS 17.0, *)
 struct CompactTrailingView: View {
   let s: RecordingAttributes.ContentState
+  var stale: Bool = false
 
   var body: some View {
     if #available(iOS 27.0, *) {
-      LimitedCompactTrailing(s: s)
+      LimitedCompactTrailing(s: s, stale: stale)
     } else {
-      CompactTrailingContent(s: s, limited: false)
+      CompactTrailingContent(s: s, stale: stale, limited: false)
     }
   }
 }
@@ -603,56 +619,67 @@ struct CompactTrailingView: View {
 @available(iOS 27.0, *)
 private struct LimitedCompactTrailing: View {
   let s: RecordingAttributes.ContentState
+  let stale: Bool
   @Environment(\.isDynamicIslandLimitedInWidth) private var limited
 
   var body: some View {
-    CompactTrailingContent(s: s, limited: limited)
+    CompactTrailingContent(s: s, stale: stale, limited: limited)
   }
 }
 
 @available(iOS 17.0, *)
 private struct CompactTrailingContent: View {
   let s: RecordingAttributes.ContentState
+  let stale: Bool
   let limited: Bool
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)  // the Dynamic Island is always black
-    let spec = GlanceModel.islandSpec(s)
-    let tone = p.severityColor(spec.severity)
-    let emphasized: Bool = {
-      switch spec.trailing {
-      case .alert, .lowBattery, .updating, .updateDone, .updateFailed: return true
-      case .today, .battery, .recording, .liveSummary: return false
-      }
-    }()
-    let isSummary: Bool = {
-      if case .liveSummary = spec.trailing { return true }
-      return false
-    }()
-    Text(Words.compactTrailing(spec.trailing, limited: limited))
-      .font(.system(.caption2, design: .rounded, weight: emphasized ? .bold : .semibold))
-      .monospacedDigit()
-      .foregroundStyle(isSummary ? .white.opacity(0.92) : tone)
-      .lineLimit(1)
-      .minimumScaleFactor(0.75)
-      .frame(maxWidth: isSummary && !limited ? 92 : 48, alignment: .trailing)
+    let spec = GlanceModel.islandSpec(s, stale: stale)
+    if spec.trailing == .hiddenSummary {
+      EmptyView()
+    } else {
+      let tone = p.severityColor(spec.severity)
+      let emphasized: Bool = {
+        switch spec.trailing {
+        case .alert, .lowBattery, .updating, .updateDone, .updateFailed: return true
+        case .today, .battery, .recording, .liveSummary, .hiddenSummary: return false
+        }
+      }()
+      let isSummary: Bool = {
+        if case .liveSummary = spec.trailing { return true }
+        return false
+      }()
+      Text(Words.compactTrailing(spec.trailing, limited: limited))
+        .font(.system(.caption2, design: .rounded, weight: emphasized ? .bold : .semibold))
+        .monospacedDigit()
+        .foregroundStyle(isSummary ? .white.opacity(0.92) : tone)
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .frame(maxWidth: isSummary && !limited ? 92 : 48, alignment: .trailing)
+    }
   }
 }
 
 @available(iOS 17.0, *)
 struct MinimalView: View {
   let s: RecordingAttributes.ContentState
+  var stale: Bool = false
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)  // the Dynamic Island is always black
-    let spec = GlanceModel.islandSpec(s)
-    let tone = p.severityColor(spec.severity)
-    ZStack {
-      Circle().fill(tone.opacity(0.25))
-      Image(systemName: spec.minimalSymbol)
-        .font(.system(.caption, design: .rounded, weight: .bold))
-        .foregroundStyle(tone)
-    }.frame(width: 24, height: 24)
+    let spec = GlanceModel.islandSpec(s, stale: stale)
+    if spec.trailing == .hiddenSummary {
+      EmptyView()
+    } else {
+      let tone = p.severityColor(spec.severity)
+      ZStack {
+        Circle().fill(tone.opacity(0.25))
+        Image(systemName: spec.minimalSymbol)
+          .font(.system(.caption, design: .rounded, weight: .bold))
+          .foregroundStyle(tone)
+      }.frame(width: 24, height: 24)
+    }
   }
 }
 
@@ -665,7 +692,8 @@ struct ExpandedLeading: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)
-    if s.mode != .updating, let talk = s.talk, talk.hasLiveSummary {
+    let nowSec = Int64(Date().timeIntervalSince1970)
+    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec) {
       HStack(spacing: 6) {
         Image(systemName: "text.bubble.fill")
           .font(.system(.subheadline, design: .rounded, weight: .semibold))
@@ -675,6 +703,8 @@ struct ExpandedLeading: View {
           .foregroundStyle(.white)
           .lineLimit(1)
       }
+    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec) {
+      EmptyView()
     } else {
       let tone = p.severityColor(severity(s))
       VStack(alignment: .leading, spacing: 1) {
@@ -692,10 +722,12 @@ struct ExpandedLeading: View {
 @available(iOS 17.0, *)
 struct ExpandedTrailing: View {
   let s: RecordingAttributes.ContentState
+  var stale: Bool = false
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)
-    if s.mode != .updating, let talk = s.talk, talk.hasLiveSummary {
+    let nowSec = Int64(Date().timeIntervalSince1970)
+    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec) {
       Group {
         if let clock = Words.summaryClock(talk.updatedAt) {
           Text(clock).monospacedDigit()
@@ -706,6 +738,8 @@ struct ExpandedTrailing: View {
       .font(.system(.caption, design: .rounded, weight: .semibold))
       .foregroundStyle(.white.opacity(0.72))
       .lineLimit(1)
+    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec) {
+      EmptyView()
     } else {
       let tone = p.severityColor(severity(s))
       Group {
@@ -736,7 +770,8 @@ struct ExpandedBottom: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)
-    if s.mode != .updating, let talk = s.talk, talk.hasLiveSummary {
+    let nowSec = Int64(Date().timeIntervalSince1970)
+    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec) {
       let speakers = talk.effectiveSpeakers
       let count = talk.effectiveSpeakerCount
       VStack(alignment: .leading, spacing: 6) {
@@ -752,6 +787,8 @@ struct ExpandedBottom: View {
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
+    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec) {
+      EmptyView()
     } else {
       let tone = p.severityColor(severity(s))
       let chips = Words.chips(s, stale: stale)

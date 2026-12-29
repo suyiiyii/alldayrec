@@ -75,6 +75,7 @@ def test_payload_contract_truncation_and_strict_silent_gates():
         "conversation": conv["id"],
         "status": "done",
         "model": "test-model",
+        "created_at": now_dt.isoformat(timespec="seconds"),
         "title": "A" * 80,
         "summary": "B" * 200,
         "people": [{"who": "Alice", "points": ["x"]}, {"who": "Charlie", "points": ["y"]}],
@@ -90,11 +91,17 @@ def test_payload_contract_truncation_and_strict_silent_gates():
     assert len(data["summary"]) == 160 and data["summary"].endswith("…")
     assert data["speakers"] == ["Alice", "Charlie", "Bob"]
     assert data["speaker_count"] == 3
-    assert data["updated_at"] == int(now_ts)
-    assert data["stale_after"] == int(now_ts) + 1800
+    assert data["updated_at"] == int(dt.datetime.fromisoformat(res["created_at"]).timestamp())
+    assert data["stale_after"] == data["updated_at"] + 1800
     assert data["deep_link"] == "alldayrec://conversation/c20261230020000"
 
-    # Strict gates: skip on short-circuit (model=None + empty summary), no speech, empty shell, failed, or stale.
+    # Strict gates: skip on title-only without summary (P1-7), short-circuit, no speech, empty shell, failed, or stale.
+    assert push_dispatch.build_live_summary_payload(
+        conv, {**res, "title": "仅有标题", "summary": ""}, now=now_ts
+    ) is None
+    assert push_dispatch.build_live_summary_payload(
+        conv, {**res, "title": "仅有标题", "summary": "   "}, now=now_ts
+    ) is None
     assert push_dispatch.build_live_summary_payload(
         conv, {"conversation": conv["id"], "status": "done", "model": None, "title": "嗯好", "summary": ""}, now=now_ts
     ) is None
@@ -112,6 +119,78 @@ def test_payload_contract_truncation_and_strict_silent_gates():
     ) is None
     stale_conv = {**conv, "end": (now_dt - dt.timedelta(minutes=31)).isoformat(timespec="milliseconds")}
     assert push_dispatch.build_live_summary_payload(stale_conv, res, now=now_ts, stale_after_s=1800) is None
+
+
+def test_repeated_reads_do_not_renew_stale_after_and_expire_cleanly():
+    created_dt = dt.datetime(2026, 12, 30, 10, 0, 0)
+    created_ts = created_dt.timestamp()
+    conv = {
+        "id": "c_no_renew",
+        "start": (created_dt - dt.timedelta(minutes=5)).isoformat(timespec="milliseconds"),
+        "end": (created_dt - dt.timedelta(seconds=5)).isoformat(timespec="milliseconds"),
+        "participants": ["Alice"],
+        "speech_s": 120.0,
+        "sentences": 8,
+        "device": "phone",
+    }
+    res = {
+        "conversation": conv["id"],
+        "status": "done",
+        "model": "test-llm",
+        "created_at": created_dt.isoformat(timespec="seconds"),
+        "title": "定稿复核",
+        "summary": "定稿后重复读取不得延长过期时间。",
+    }
+
+    first = push_dispatch.build_live_summary_payload(conv, res, now=created_ts + 1, stale_after_s=1800)
+    late = push_dispatch.build_live_summary_payload(conv, res, now=created_ts + 1794, stale_after_s=1800)
+    assert first is not None and late is not None
+    assert first.updated_at == late.updated_at == int(created_ts)
+    assert first.stale_after == late.stale_after == int(created_ts) + 1800
+
+    # Once 1800s passes from persisted created_at/end, repeated reads return None instead of renewing.
+    assert push_dispatch.build_live_summary_payload(conv, res, now=created_ts + 1800, stale_after_s=1800) is None
+
+
+def test_emit_for_summary_isolates_malformed_input_and_times_out_hanging_dispatcher():
+    # Malformed fields (e.g. non-numeric speech_s) must never raise out of emit_for_summary.
+    bad = anyio.run(
+        push_dispatch.emit_for_summary,
+        {"id": "c_bad", "speech_s": "not-a-number"},
+        {"conversation": "c_bad", "status": "done", "title": "x", "summary": "y"},
+    )
+    assert bad is None
+
+    # Hanging dispatcher times out cleanly without stalling summary persistence.
+    class HangingDispatcher:
+        async def dispatch_live_summary(self, event: push_dispatch.LiveSummaryEvent) -> None:
+            await anyio.sleep(10)
+
+    push_dispatch.register_push_dispatcher(HangingDispatcher())
+    now_dt = dt.datetime.now()
+    conv = {"id": "c_hang", "end": now_dt.isoformat(timespec="milliseconds"), "speech_s": 120.0, "sentences": 5}
+    res = {
+        "conversation": "c_hang",
+        "status": "done",
+        "model": "test-llm",
+        "created_at": now_dt.isoformat(timespec="seconds"),
+        "title": "超时保护",
+        "summary": "挂起插件在超时后释放控制权。",
+    }
+    t0 = time.monotonic()
+    emitted = anyio.run(lambda: push_dispatch.emit_for_summary(conv, res, timeout=0.05))
+    elapsed = time.monotonic() - t0
+    assert emitted is not None
+    assert elapsed < 1.0
+
+    # External cancellation must propagate rather than being swallowed.
+    async def check_cancel():
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await push_dispatch.emit_live_summary(emitted, timeout=5.0)
+        return scope.cancelled_caught
+
+    assert anyio.run(check_cancel) is True
 
 
 def test_summaries_hook_emits_on_valid_summary_skips_short_and_isolates_errors(tmp_path, monkeypatch):

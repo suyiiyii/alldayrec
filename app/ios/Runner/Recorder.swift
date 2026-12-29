@@ -567,6 +567,7 @@ enum Recorder {
     slicer?.setForeground(foregroundApp)
     if foregroundApp {
       onForeground(force: forceRecover)
+      if #available(iOS 17.0, *) { Glance.tick(urgent: true) }
     } else {
       cancelMicRecoveryRetry()
     }
@@ -875,19 +876,18 @@ enum Glance {
   private static var shownId: String?
   private static var shownAt = Date.distantPast
   private static var startRefusedSaid = false
-  private static var scheduleRefusedSaid = false
   private static var busy = false
   private static var pendingKick = false
   private static var pendingUrgent = false
   private static var pendingReset = false
   private static var tickWaiters: [CheckedContinuation<Void, Never>] = []
   private static var delayedTick: DispatchWorkItem?
-  private static var scheduleBackoffUntil = Date.distantPast
   private static var syncWatch = GlanceSyncWatch()
   private static var idleWatch = GlanceIdleWatch()
   private static var pushTokenTasksStarted = false
   private static var observedUpdateActivityIds = Set<String>()
-  private static var latestPushTokens: [String: [String: Any]] = [:]
+  private static var latestStartToken: [String: Any]?
+  private static var latestUpdateTokens: [String: [String: Any]] = [:]
 
   static func run() {  // at launch, on main
     guard timer == nil else { return }
@@ -909,9 +909,12 @@ enum Glance {
     timer = t
   }
 
-  /// Cached silent-push token events (`apns_live_start` / `apns_live_update`) for cold-start Flutter sync.
+  /// Cached silent-push token events (`apns_live_start` + live non-OTA `apns_live_update`) for cold-start Flutter sync.
   static func cachedPushTokens() -> [[String: Any]] {
-    Array(latestPushTokens.values)
+    var out: [[String: Any]] = []
+    if let start = latestStartToken { out.append(start) }
+    out.append(contentsOf: latestUpdateTokens.values)
+    return out
   }
 
   /// Re-deliver any cached ActivityKit push tokens once Flutter attaches its MethodChannel.
@@ -919,7 +922,7 @@ enum Glance {
     DispatchQueue.main.async {
       guard let m = Recorder.messenger else { return }
       let ch = FlutterMethodChannel(name: "live_record/recorder", binaryMessenger: m)
-      for payload in latestPushTokens.values {
+      for payload in cachedPushTokens() {
         ch.invokeMethod("pushToken", arguments: payload)
       }
     }
@@ -936,24 +939,59 @@ enum Glance {
       "device_id": Recorder.defaults.string(forKey: "device") ?? UIDevice.current.name,
       "app_version": DeviceLog.version,
     ]
-    if let activityId, !activityId.isEmpty {
+    if kind == "apns_live_start" {
+      latestStartToken = payload
+    } else if let activityId, !activityId.isEmpty {
       payload["activity_id"] = activityId
+      latestUpdateTokens[activityId] = payload
+    } else {
+      return
     }
-    latestPushTokens[kind] = payload
     if let m = Recorder.messenger {
       FlutterMethodChannel(name: "live_record/recorder", binaryMessenger: m).invokeMethod("pushToken", arguments: payload)
     }
   }
 
+  /// Clears a finished/dismissed live-summary activity's `apns_live_update` token from cache and notifies Flutter,
+  /// while keeping device-level `apns_live_start` intact.
+  @MainActor
+  private static func revokeUpdateToken(activityId: String) {
+    observedUpdateActivityIds.remove(activityId)
+    let removed = latestUpdateTokens.removeValue(forKey: activityId)
+    guard let removed else { return }
+    var payload: [String: Any] = [
+      "platform": "ios",
+      "kind": "apns_live_update",
+      "activity_id": activityId,
+    ]
+    if let tok = removed["token"] as? String {
+      payload["token"] = tok
+    }
+    if let m = Recorder.messenger {
+      FlutterMethodChannel(name: "live_record/recorder", binaryMessenger: m).invokeMethod("pushTokenRevoked", arguments: payload)
+    }
+  }
+
   @MainActor
   private static func observePushTokens(for activity: Activity<RecordingAttributes>) {
+    guard GlanceModel.shouldObserveUpdateToken(mode: activity.content.state.mode) else { return }
     let id = activity.id
     guard observedUpdateActivityIds.insert(id).inserted else { return }
     Task {
       for await tokenData in activity.pushTokenUpdates {
+        let allowed = GlanceModel.shouldObserveUpdateToken(mode: activity.content.state.mode)
+        if !allowed { continue }
         await MainActor.run { emitPushToken(kind: "apns_live_update", tokenData: tokenData, activityId: id) }
       }
-      _ = await MainActor.run { observedUpdateActivityIds.remove(id) }
+      await MainActor.run { revokeUpdateToken(activityId: id) }
+    }
+    Task {
+      for await state in activity.activityStateUpdates {
+        if state == .ended || state == .dismissed {
+          await MainActor.run { revokeUpdateToken(activityId: id) }
+          break
+        }
+      }
     }
   }
 
@@ -968,7 +1006,7 @@ enum Glance {
       }
     }
     Task { @MainActor in
-      for a in Activity<RecordingAttributes>.activities {
+      for a in Activity<RecordingAttributes>.activities where GlanceModel.shouldObserveUpdateToken(mode: a.content.state.mode) {
         observePushTokens(for: a)
       }
     }
@@ -991,12 +1029,18 @@ enum Glance {
     requestTick(urgent: true)
   }
 
-  /// Immediately dismiss every non-OTA Live Activity (called on glance off, logout, or account switch).
+  /// Immediately dismiss every non-OTA Live Activity and revoke its `apns_live_update` token
+  /// (called on glance off, logout, or account switch).
   static func clearLiveSummary() {
     pendingReset = true
     Task { @MainActor in
-      for a in Activity<RecordingAttributes>.activities where a.content.state.mode != .updating {
+      let liveActivities = Activity<RecordingAttributes>.activities.filter { $0.content.state.mode != .updating }
+      for a in liveActivities {
         await a.end(nil, dismissalPolicy: .immediate)
+        revokeUpdateToken(activityId: a.id)
+      }
+      for staleId in Array(latestUpdateTokens.keys) {
+        revokeUpdateToken(activityId: staleId)
       }
       if shown?.mode != .updating {
         shown = nil; shownId = nil; shownAt = .distantPast
@@ -1008,11 +1052,6 @@ enum Glance {
   /// Schedule a main-actor tick without blocking the caller.
   static func tick(urgent: Bool = false) {
     Task { @MainActor in await performTick(urgent: urgent) }
-  }
-
-  static var supportsScheduled: Bool {
-    if #available(iOS 26.0, *) { return true }
-    return false
   }
 
   private static func severity(of s: RecordingAttributes.ContentState) -> GlanceSeverity {
@@ -1046,9 +1085,9 @@ enum Glance {
       guard glance, let t = talk else { return nil }
       let stateStr = t["state"] as? String
       let convId = (t["conversation_id"] as? String) ?? (t["conversationId"] as? String)
-      let title = (t["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-      let summary = (t["summary"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-      let speakers = (t["speakers"] as? [String])?.filter { !$0.isEmpty }
+      let title = (t["title"] as? String).flatMap { let s = $0.trimmingCharacters(in: .whitespacesAndNewlines); return s.isEmpty ? nil : s }
+      let summary = (t["summary"] as? String).flatMap { let s = $0.trimmingCharacters(in: .whitespacesAndNewlines); return s.isEmpty ? nil : s }
+      let speakers = (t["speakers"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
       let updatedAt = (t["updated_at"] as? NSNumber)?.int64Value ?? (t["updatedAt"] as? NSNumber)?.int64Value
       let staleAfter = (t["stale_after"] as? NSNumber)?.int64Value ?? (t["staleAfter"] as? NSNumber)?.int64Value
       let summarized = t["summarized"] as? Bool == true
@@ -1141,16 +1180,22 @@ enum Glance {
     let targetStale = staleDate(for: st, now: now)
     do {
       let activity: Activity<RecordingAttributes>
-      do {
-        // Prefer pushType: .token so APNs Push-to-Update/End can silently refresh or dismiss the summary.
-        activity = try Activity.request(attributes: RecordingAttributes(startedAt: now),
-                                        content: content(st, staleDate: targetStale), pushType: .token)
-      } catch {
-        // Self-hosted builds or simulators without push entitlements fall back cleanly to local updates.
+      if st.mode == .updating {
+        // Hardware OTA stays strictly local: never request or report an APNs push-to-update token.
         activity = try Activity.request(attributes: RecordingAttributes(startedAt: now),
                                         content: content(st, staleDate: targetStale), pushType: nil)
+      } else {
+        do {
+          // Prefer pushType: .token so APNs Push-to-Update/End can silently refresh or dismiss the summary.
+          activity = try Activity.request(attributes: RecordingAttributes(startedAt: now),
+                                          content: content(st, staleDate: targetStale), pushType: .token)
+        } catch {
+          // Self-hosted builds or simulators without push entitlements fall back cleanly to local updates.
+          activity = try Activity.request(attributes: RecordingAttributes(startedAt: now),
+                                          content: content(st, staleDate: targetStale), pushType: nil)
+        }
+        observePushTokens(for: activity)
       }
-      observePushTokens(for: activity)
       shown = st; shownId = activity.id; shownAt = now; startRefusedSaid = false
       return true
     } catch {
@@ -1162,34 +1207,7 @@ enum Glance {
     }
   }
 
-  /// iOS 26+ foreground only: schedule the next activity to start as the current one reaches the 8-hour limit. The
-  /// pending card gets a neutral snapshot (no conversation, mark, battery or queue state) and the first tick after it
-  /// activates refreshes the real state. One foreground visit schedules one replacement (16 hours total in background).
-  private static func schedule(at: Date, state st: RecordingAttributes.ContentState) {
-    guard UIApplication.shared.applicationState == .active else { return }  // request(start:) is foreground-only
-    if #available(iOS 26.0, *) {
-      guard ActivityAuthorizationInfo().areActivitiesEnabled, Date() >= scheduleBackoffUntil else { return }
-      let body: LocalizedStringResource = Words.zh ? "录音仍在进行" : "Recording continues"
-      let alert = AlertConfiguration(title: "AllDayRec", body: body, sound: .named("live-activity-silent.aiff"))
-      let neutral = st.neutralForPending
-      do {
-        _ = try Activity.request(attributes: RecordingAttributes(startedAt: at),
-                                 content: content(neutral, staleDate: at.addingTimeInterval(GlanceModel.staleAfterS)),
-                                 pushType: nil, style: .standard, alertConfiguration: alert, start: at)
-        Recorder.defaults.set(at.timeIntervalSince1970, forKey: "glancePendingAt")
-        scheduleBackoffUntil = .distantPast
-        scheduleRefusedSaid = false
-      } catch {
-        scheduleBackoffUntil = Date().addingTimeInterval(60)  // retry after a minute, not every 2 s tick
-        if !scheduleRefusedSaid {
-          scheduleRefusedSaid = true
-          DeviceLog.app(DeviceLog.mine(), "live_activity", "锁屏实时活动续期没排上：\(error)", level: "warn")
-        }
-      }
-    }
-  }
-
-  /// Called when the app is terminated normally: no Live Activity may outlive the recording. Wait briefly for
+  /// Called when the app is terminated normally: no Live Activity may outlive the session. Wait briefly for
   /// Activity.end; keep the stored pending target when the wait timed out so the next launch can clean it up.
   static func shutdown() {
     let all = Activity<RecordingAttributes>.activities
@@ -1205,6 +1223,8 @@ enum Glance {
         Recorder.defaults.removeObject(forKey: "glancePendingAt")
       }
     }
+    latestUpdateTokens.removeAll()
+    observedUpdateActivityIds.removeAll()
     shown = nil; shownId = nil; shownAt = .distantPast
     syncWatch.reset()
     idleWatch.reset()
@@ -1298,35 +1318,30 @@ enum Glance {
     }
     let activeSorted = entries.filter { $0.1 == .active || $0.1 == .stale }
       .sorted { ($0.0.attributes.startedAt ?? .distantPast) > ($1.0.attributes.startedAt ?? .distantPast) }
-    let existingRemoteState = activeSorted.first?.0.content.state
+    let primaryEntry = activeSorted.first
+    let existingRemoteState = primaryEntry?.0.content.state
+    let existingRemoteStale = primaryEntry?.1 == .stale
     let glanceEnabled = Recorder.defaults.bool(forKey: "glance")
     let rawState = currentState(nowMs: nowMs)
     let st = GlanceModel.resolveLiveSummaryState(
       localState: rawState,
       existingRemoteState: existingRemoteState,
+      existingRemoteStale: existingRemoteStale,
       glanceEnabled: glanceEnabled,
       nowSec: nowSec)
-    let storedPending = Recorder.defaults.double(forKey: "glancePendingAt")
-    let storedTarget = storedPending > 0 ? Date(timeIntervalSince1970: storedPending) : nil
-    let dirtyPending = entries.contains { item in
-      guard item.1 == .pending else { return false }
-      let c = item.0.content.state
-      return c.talk != nil || c.markedAt != nil || c.battery != nil || c.deviceName != nil || c.uploadIssue != nil ||
-        c.behindS > 0 || c.pendingPieces > 0 || c.todayS > 0 || c.mode != .recording || c.pausedUntil != nil ||
-        c.dfuStage != nil || c.dfuPct != nil || c.dfuKbps != nil
-    }
-    let reset = pendingReset || dirtyPending
+    let reset = pendingReset || entries.contains { $0.1 == .pending }
     pendingReset = false
     let appActive = UIApplication.shared.applicationState == .active
-    // Live summary activities expire at stale_after (default 30 min) and must stay strictly silent:
-    // never schedule an 8-hour AlertConfiguration renewal for them.
-    let allowScheduled = st?.mode == .updating && supportsScheduled
+    // Neither live summaries (30 min TTL) nor short OTA transfers ever schedule 8-hour "Recording continues" renewals.
     let plan = GlanceModel.plan(recording: st != nil,
                                 activities: entries.map { GlanceActivity(startedAt: $0.0.attributes.startedAt, state: $0.1) },
-                                pendingTarget: reset ? nil : storedTarget,
-                                appActive: appActive, supportsScheduled: allowScheduled, now: now)
+                                pendingTarget: nil,
+                                appActive: appActive, supportsScheduled: false, now: now)
     if plan.endAll {
-      for (a, _) in entries { await a.end(nil, dismissalPolicy: .immediate) }
+      for (a, _) in entries {
+        await a.end(nil, dismissalPolicy: .immediate)
+        revokeUpdateToken(activityId: a.id)
+      }
       Recorder.defaults.removeObject(forKey: "glancePendingAt")
       shown = nil; shownId = nil; shownAt = .distantPast
       return
@@ -1334,24 +1349,28 @@ enum Glance {
     guard let st else { return }
 
     if plan.endExtraActive {
-      for (a, _) in activeSorted.dropFirst() { await a.end(nil, dismissalPolicy: .immediate) }
+      for (a, _) in activeSorted.dropFirst() {
+        await a.end(nil, dismissalPolicy: .immediate)
+        revokeUpdateToken(activityId: a.id)
+      }
     }
 
     if plan.startNow {
-      for (a, _) in entries { await a.end(nil, dismissalPolicy: .immediate) }
+      for (a, _) in entries {
+        await a.end(nil, dismissalPolicy: .immediate)
+        revokeUpdateToken(activityId: a.id)
+      }
       Recorder.defaults.removeObject(forKey: "glancePendingAt")
       // Re-read after the awaits: settings or recording state may have changed meanwhile.
       let againMs = Recorder.now()
       let fresh = GlanceModel.resolveLiveSummaryState(
         localState: currentState(nowMs: againMs),
         existingRemoteState: nil,
+        existingRemoteStale: false,
         glanceEnabled: Recorder.defaults.bool(forKey: "glance"),
         nowSec: againMs / 1000)
       if let fresh, UIApplication.shared.applicationState == .active {
-        let startedAt = Date()
-        if startNow(fresh, now: startedAt), fresh.mode == .updating, supportsScheduled {
-          schedule(at: startedAt.addingTimeInterval(GlanceModel.maxActivityS + GlanceModel.scheduleGapS), state: fresh)
-        }
+        _ = startNow(fresh, now: Date())
       } else {
         shown = nil; shownId = nil; shownAt = .distantPast
       }
@@ -1359,14 +1378,17 @@ enum Glance {
     }
 
     let pendingActivities = entries.filter { $0.1 == .pending }
-    if plan.endPending {
-      for (a, _) in pendingActivities { await a.end(nil, dismissalPolicy: .immediate) }
+    if plan.endPending || !pendingActivities.isEmpty {
+      for (a, _) in pendingActivities {
+        await a.end(nil, dismissalPolicy: .immediate)
+        revokeUpdateToken(activityId: a.id)
+      }
       Recorder.defaults.removeObject(forKey: "glancePendingAt")
-    } else if reset && pendingActivities.isEmpty {
+    } else if reset {
       Recorder.defaults.removeObject(forKey: "glancePendingAt")
     }
 
-    if plan.update, let primary = activeSorted.first {
+    if plan.update, let primary = primaryEntry {
       let newId = shownId != primary.0.id
       let contentChanged = shown != st
       var severityChanged = true
@@ -1380,7 +1402,6 @@ enum Glance {
         scheduleDelayedTick(after: GlanceModel.minUpdateGapS - nowDate.timeIntervalSince(shownAt))
       }
     }
-    if let at = plan.scheduleAt, st.mode == .updating { schedule(at: at, state: st) }
   }
 }
 

@@ -32,12 +32,32 @@ class Settings {
   String device = 'phone';  // the phone's own name from the system settings, not set here (BLE audio goes up as the board's name)
   String source = 'mic';  // 'mic' or 'ble' (the BLE recorder)
   bool archive = true;
-  bool glance = false;  // 锁屏显示对话内容 (SU-776): the conversation on the lock screen too; off, only the recording's state
+  bool glance = false;  // 锁屏显示对话内容: on-demand silent finalized summary; always scoped to glanceOwner
+  String? glanceOwner;
 
   /// Only self-hosted servers use their interactive token for background uploads.
   String get effectiveUploadToken => authMode == 'managed' || uploadToken.trim().isNotEmpty ? uploadToken.trim() : token.trim();
 
   bool get hasUploadCredentials => validServer(server) && effectiveUploadToken.isNotEmpty;
+
+  /// Stable owner key scoping persisted `glance` consent to a single server/account.
+  /// Returns null when the account owner is unknown (fail-closed to `glance = false`).
+  static String? glanceOwnerKey({required String server, String? accountId, String? authMode}) {
+    final normServer = server.trim().replaceFirst(RegExp(r'/+$'), '');
+    if (normServer.isEmpty) return null;
+    final id = accountId?.trim() ?? '';
+    if (id.isNotEmpty) return 'managed|$normServer|$id';
+    if (authMode == 'managed') return null;
+    return 'self|$normServer';
+  }
+
+  /// Resolves persisted `glance` strictly for [ownerKey]; unknown or mismatched owners default to `false`.
+  static Future<bool> resolveGlanceForOwner(String? ownerKey) async {
+    if (ownerKey == null || ownerKey.isEmpty) return false;
+    final p = await SharedPreferences.getInstance();
+    if (p.getString('glance_owner') != ownerKey) return false;
+    return p.getBool('glance') ?? false;
+  }
 
   static Future<Settings> load() async {
     final p = await SharedPreferences.getInstance(), s = Settings();
@@ -46,13 +66,16 @@ class Settings {
     s.token = s.authMode == 'managed' ? '' : p.getString('token') ?? '';
     s.device = (await Recorder.deviceName()).replaceAll(RegExp(r'[^\p{L}\p{N}._-]+', unicode: true), '_');
     s.archive = p.getBool('archive') ?? true;
-    s.glance = p.getBool('glance') ?? false;
+    s.glanceOwner = p.getString('glance_owner');
+    final inferredOwner = glanceOwnerKey(server: s.server, authMode: s.authMode);
+    s.glance = inferredOwner != null && s.glanceOwner == inferredOwner ? (p.getBool('glance') ?? false) : false;
     s.source = p.getString('source') ?? 'mic';
     return s;
   }
 
-  Future<void> save({bool persistToken = true}) async {
+  Future<void> save({bool persistToken = true, String? glanceOwner}) async {
     final p = await SharedPreferences.getInstance();
+    if (glanceOwner != null) this.glanceOwner = glanceOwner;
     // Never pair the former server's secret with another host after a partial save.
     if (p.getString('server') != server && p.containsKey('token')) {
       if (!await p.remove('token')) throw StateError('Could not clear previous credentials');
@@ -67,7 +90,15 @@ class Settings {
       await p.setString('auth_mode', authMode!);
     }
     await p.setBool('archive', archive);
-    await p.setBool('glance', glance);
+    final owner = this.glanceOwner?.trim() ?? '';
+    if (owner.isEmpty) {
+      glance = false;
+      await p.setBool('glance', false);
+      await p.remove('glance_owner');
+    } else {
+      await p.setBool('glance', glance);
+      await p.setString('glance_owner', owner);
+    }
     await p.setString('source', source);
   }
 }

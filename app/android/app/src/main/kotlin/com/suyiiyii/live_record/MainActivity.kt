@@ -347,6 +347,7 @@ class MainActivity : FlutterActivity() {
                 "glance" -> {  // 设置 › 锁屏显示对话内容 (SU-776): the conversation on the lock screen too; uploads ask for its topic
                     val on = call.argument<Boolean>("on") == true
                     RecorderService.glance = on
+                    RecorderService.glanceKnown = true
                     RecordingAccount.prefs(this).edit().putBoolean("glance", on).apply()
                     if (!on) LiveSummaryPushReceiver.clear(this) else RecorderService.refreshLiveSummary()
                     result.success(null)

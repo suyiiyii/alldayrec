@@ -47,7 +47,7 @@ class RecorderService : Service() {
             activeService?.retireAccount()
             talk = null
             talkAt = 0
-            liveSummary = null
+            LiveSummaryStore.clearAll()
             markedAt = 0
             interruptedAt = 0
             startedAt = 0
@@ -74,6 +74,8 @@ class RecorderService : Service() {
         /** 设置 › 锁屏显示对话内容 (prefs glance; MainActivity "glance"): the conversation on the lock screen too, and the
          *  uploads ask for its topic (the server's live analysis runs for it). */
         @Volatile var glance = false
+        /** True once this process has explicitly synced `glance` from Flutter, account switch, or service start. */
+        @Volatile var glanceKnown = false
         @Volatile var startedAt = 0L  // this recording's start (wall ms), the notification's elapsed time
         const val TALK_MS = 180_000L  // an answer older than this (no uploads: offline, stopped) is not shown
         const val LOW_BATTERY = 20  // the recorder's battery at or below this is said first
@@ -282,6 +284,7 @@ class RecorderService : Service() {
             .createNotificationChannel(LiveSummaryNotificationPlanner.createSilentChannel(getString(R.string.recording_channel)))
         registerReceiver(screen, IntentFilter().apply { addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON) })
         glance = RecordingAccount.prefs(this).getBoolean("glance", false)
+        glanceKnown = true
         DeviceLog.start(this, "录音服务启动")
         Thread {
             while (alive) {
@@ -464,13 +467,8 @@ class RecorderService : Service() {
 
     private fun activeLiveSummary(nowSec: Long): LiveSummaryPayload? {
         if (!glance) return null
-        val remote = liveSummary?.takeIf { it.isActive(nowSec) }
-        val fallback = LiveSummaryPayload.fromTalkJson(talk, nowSec)
-        return when {
-            remote != null && fallback != null -> if (fallback.updatedAt > remote.updatedAt) fallback else remote
-            remote != null -> remote
-            else -> fallback
-        }
+        LiveSummaryPayload.fromTalkJson(talk, nowSec)?.let { LiveSummaryStore.applyActive(it, nowSec) }
+        return LiveSummaryStore.current(nowSec)
     }
 
     private fun shownNow(): Shown {
@@ -507,6 +505,7 @@ class RecorderService : Service() {
 
     private fun foreground(type: Int) = synchronized(this) {
         shown = shownNow().also { startForeground(1, notification(it), type) }
+        LiveSummaryPushReceiver.cancelStandalone(this)
     }
 
     /** The notification stays strictly silent: checked every 2 s, posted only when what it says changed, and
@@ -517,6 +516,7 @@ class RecorderService : Service() {
             shown = n
             getSystemService(NotificationManager::class.java).notify(1, notification(n))
         }
+        if (shown != null) LiveSummaryPushReceiver.cancelStandalone(this)
     }
 
     private fun refreshIfForeground(): Boolean = synchronized(this) {
@@ -526,6 +526,7 @@ class RecorderService : Service() {
             shown = n
             getSystemService(NotificationManager::class.java).notify(1, notification(n))
         }
+        LiveSummaryPushReceiver.cancelStandalone(this)
         true
     }
 

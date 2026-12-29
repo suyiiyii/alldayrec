@@ -79,7 +79,7 @@ class LiveSummaryNotificationTest {
         assertNull(none.deepLink)
         assertTrue(none.silent)
 
-        // Empty title & summary shell never lights up.
+        // Empty title & summary shell or title-only without summary never lights up (P1-7).
         val emptyPayload = LiveSummaryPayload(
             event = "active",
             conversationId = "c_empty",
@@ -88,6 +88,27 @@ class LiveSummaryNotificationTest {
             staleAfter = nowSec + 1800,
         )
         assertFalse(emptyPayload.isActive(nowSec))
+
+        val titleOnlyPayload = LiveSummaryPayload(
+            event = "active",
+            conversationId = "c_title_only",
+            title = "仅有标题没有正文",
+            summary = "   ",
+            staleAfter = nowSec + 1800,
+        )
+        assertFalse(titleOnlyPayload.isActive(nowSec))
+        val titleOnlyTalk = JSONObject(
+            mapOf(
+                "state" to "done",
+                "summarized" to true,
+                "conversation_id" to "c_title_only",
+                "title" to "仅有标题没有正文",
+                "summary" to "   ",
+                "updated_at" to nowSec,
+                "stale_after" to nowSec + 1800,
+            ),
+        )
+        assertNull(LiveSummaryPayload.fromTalkJson(titleOnlyTalk, nowSec))
 
         // Expired past stale_after returns to minimal silent keep-alive.
         val parsed = LiveSummaryPayload.fromDataMap(activeDataMap)!!
@@ -176,18 +197,37 @@ class LiveSummaryNotificationTest {
 
     @Test
     fun api36GuardOnlyEnablesLiveUpdatesOnSdk36AndAbove() {
-        class FakeNotificationBuilder {
+        // Real Android 36.1 / 37 signature: setRequestPromotedOngoing(boolean) + setShortCriticalText(String)
+        class FakeApi37Builder {
             var promoted: Boolean? = null
-            var chip: CharSequence? = null
+            var chip: String? = null
 
             @Suppress("unused")
-            fun setRequestPromotedOngoing(value: Boolean): FakeNotificationBuilder {
+            fun setRequestPromotedOngoing(value: Boolean): FakeApi37Builder {
                 promoted = value
                 return this
             }
 
             @Suppress("unused")
-            fun setShortCriticalText(text: CharSequence?): FakeNotificationBuilder {
+            fun setShortCriticalText(text: String?): FakeApi37Builder {
+                chip = text
+                return this
+            }
+        }
+
+        // Real Android 36.0 signature: NO setRequestPromotedOngoing(boolean), only addExtras(Bundle) + setShortCriticalText(String)
+        class FakeApi360Builder {
+            var addExtrasCalled = false
+            var chip: String? = null
+
+            @Suppress("unused")
+            fun addExtras(@Suppress("UNUSED_PARAMETER") extras: android.os.Bundle?): FakeApi360Builder {
+                addExtrasCalled = true
+                return this
+            }
+
+            @Suppress("unused")
+            fun setShortCriticalText(text: String?): FakeApi360Builder {
                 chip = text
                 return this
             }
@@ -204,10 +244,11 @@ class LiveSummaryNotificationTest {
             fallbackSummaryTitle = "最新对话总结",
             speakerCountText = { "$it 位说话人" },
         )
-        val b35 = FakeNotificationBuilder()
+        val b35 = FakeApi37Builder()
         assertFalse(LiveSummaryNotificationPlanner.applyApi36LiveUpdate(b35, spec35.promoteLiveUpdate, spec35.shortCriticalText, sdkInt = 35))
         assertNull(b35.promoted)
         assertNull(b35.chip)
+        assertFalse(LiveSummaryNotificationPlanner.standaloneOngoing(spec35))
 
         val spec36 = LiveSummaryNotificationPlanner.build(
             payload = payload,
@@ -221,10 +262,89 @@ class LiveSummaryNotificationTest {
         )
         assertTrue(spec36.promoteLiveUpdate)
         assertEquals("晚间发版对齐", spec36.shortCriticalText)
-        val b36 = FakeNotificationBuilder()
-        assertTrue(LiveSummaryNotificationPlanner.applyApi36LiveUpdate(b36, spec36.promoteLiveUpdate, spec36.shortCriticalText, sdkInt = 36))
-        assertEquals(true, b36.promoted)
-        assertEquals("晚间发版对齐", b36.chip)
+        assertTrue(LiveSummaryNotificationPlanner.standaloneOngoing(spec36))
+        assertEquals(1_790_000L, LiveSummaryNotificationPlanner.standaloneTimeoutMs(payload, nowSec + 10))
+        assertEquals(0L, LiveSummaryNotificationPlanner.standaloneTimeoutMs(payload, nowSec + 1800))
+
+        // API 36.1 / 37 path
+        val b37 = FakeApi37Builder()
+        assertTrue(LiveSummaryNotificationPlanner.applyApi36LiveUpdate(b37, spec36.promoteLiveUpdate, spec36.shortCriticalText, sdkInt = 36))
+        assertEquals(true, b37.promoted)
+        assertEquals("晚间发版对齐", b37.chip)
+
+        // API 36.0 path: falls back to official extra without skipping setShortCriticalText(String)
+        val b360 = FakeApi360Builder()
+        val capturedExtras = mutableMapOf<String, Boolean>()
+        assertTrue(
+            LiveSummaryNotificationPlanner.applyApi36LiveUpdate(
+                b360,
+                spec36.promoteLiveUpdate,
+                spec36.shortCriticalText,
+                sdkInt = 36,
+            ),
+        )
+        assertTrue(b360.addExtrasCalled)
+        assertEquals("晚间发版对齐", b360.chip)
+
+        val b360ExtraCheck = FakeApi360Builder()
+        assertTrue(
+            LiveSummaryNotificationPlanner.applyApi36LiveUpdate(
+                b360ExtraCheck,
+                spec36.promoteLiveUpdate,
+                spec36.shortCriticalText,
+                sdkInt = 36,
+                extraApplier = { _, k, v -> capturedExtras[k] = v; true },
+            ),
+        )
+        assertEquals(true, capturedExtras[LiveSummaryNotificationPlanner.EXTRA_REQUEST_PROMOTED_ONGOING])
+        assertEquals("晚间发版对齐", b360ExtraCheck.chip)
+    }
+
+    @Test
+    fun monotonicStorePreventsDismissResurrectionAndStaleDismissOverwrite() {
+        val t1 = nowSec
+        val p1 = LiveSummaryPayload.fromDataMap(
+            activeDataMap + ("conversation_id" to "c1") + ("updated_at" to "$t1") + ("stale_after" to "${t1 + 1800}"),
+        )!!
+        RecorderService.talk = JSONObject(
+            mapOf(
+                "state" to "done",
+                "summarized" to true,
+                "conversation_id" to "c1",
+                "title" to "晚间发版对齐",
+                "summary" to "确认双端静默灵动岛方案。",
+                "updated_at" to t1,
+                "stale_after" to t1 + 1800,
+            ),
+        )
+        RecorderService.talkAt = t1 * 1000L
+
+        assertTrue(LiveSummaryStore.applyActive(p1, t1))
+        assertEquals("c1", LiveSummaryStore.current(t1)?.conversationId)
+
+        // Dismiss clears both active summary and cached Uploader.talk
+        assertTrue(LiveSummaryStore.applyDismiss("c1", t1, t1 + 10))
+        assertNull(LiveSummaryStore.current(t1 + 10))
+        assertNull(RecorderService.liveSummary)
+        assertNull(RecorderService.talk)
+
+        // Late Uploader.talk or FCM active with same or older updatedAt MUST NOT resurrect dismissed summary
+        assertFalse(LiveSummaryStore.applyActive(p1, t1 + 15))
+        assertFalse(LiveSummaryStore.applyActive(p1.copy(updatedAt = t1 - 5), t1 + 15))
+        assertNull(LiveSummaryStore.current(t1 + 15))
+
+        // A genuinely newer version (updatedAt > dismissedAt) IS accepted
+        val p2 = p1.copy(updatedAt = t1 + 60, staleAfter = t1 + 1860, summary = "补充了新决定。")
+        assertTrue(LiveSummaryStore.applyActive(p2, t1 + 60))
+        assertEquals("补充了新决定。", LiveSummaryStore.current(t1 + 60)?.summary)
+
+        // A stale dismiss (updatedAt < current) MUST NOT clear the newer active summary
+        assertFalse(LiveSummaryStore.applyDismiss("c1", t1 + 30, t1 + 65))
+        assertEquals("补充了新决定。", LiveSummaryStore.current(t1 + 65)?.summary)
+
+        // Dismiss for a different conversation MUST NOT clear c1
+        assertFalse(LiveSummaryStore.applyDismiss("c_other", t1 + 100, t1 + 70))
+        assertEquals("补充了新决定。", LiveSummaryStore.current(t1 + 70)?.summary)
     }
 
     @Test
@@ -242,14 +362,30 @@ class LiveSummaryNotificationTest {
         assertEquals("fcm-test-token-123", receivedTokens.single()["token"])
         assertEquals(1, LiveSummaryPushReceiver.cachedTokens(ctx).size)
 
-        // 2. Remote payload ignored when glance is off.
-        RecorderService.glance = false
-        LiveSummaryPushReceiver.onRemotePayload(ctx, activeDataMap)
+        // 2. Signed-out account (scope=OFF) ignores remote payload even if stale glance pref was true (P0-1).
+        prefs.edit().putString("scope", QueueIdentity.OFF).putBoolean("glance", true).apply()
+        RecorderService.glance = true
+        RecorderService.glanceKnown = true
+        val freshNow = System.currentTimeMillis() / 1000L
+        LiveSummaryPushReceiver.onRemotePayload(
+            ctx,
+            activeDataMap + ("updated_at" to "$freshNow") + ("stale_after" to "${freshNow + 1800}"),
+        )
         assertNull(RecorderService.liveSummary)
 
-        // 3. Remote payload stored when glance is on, then cleared by dismiss.
+        // 3. Signed-in account with glance=false ignores remote payload even if disk pref still had true.
+        prefs.edit().putString("scope", "acct-1").putBoolean("glance", true).apply()
+        RecorderService.glance = false
+        RecorderService.glanceKnown = true
+        LiveSummaryPushReceiver.onRemotePayload(
+            ctx,
+            activeDataMap + ("updated_at" to "$freshNow") + ("stale_after" to "${freshNow + 1800}"),
+        )
+        assertNull(RecorderService.liveSummary)
+
+        // 4. Signed-in + glance=true stores payload, then dismiss clears liveSummary and talk.
         RecorderService.glance = true
-        val freshNow = System.currentTimeMillis() / 1000L
+        RecorderService.glanceKnown = true
         LiveSummaryPushReceiver.onRemotePayload(
             ctx,
             activeDataMap + ("updated_at" to "$freshNow") + ("stale_after" to "${freshNow + 1800}"),
@@ -259,14 +395,14 @@ class LiveSummaryNotificationTest {
 
         LiveSummaryPushReceiver.onRemotePayload(
             ctx,
-            mapOf("type" to "live_summary", "event" to "dismiss", "conversation_id" to "c2026123001"),
+            mapOf("type" to "live_summary", "event" to "dismiss", "conversation_id" to "c2026123001", "updated_at" to "$freshNow"),
         )
         assertNull(RecorderService.liveSummary)
 
-        // 4. Account detach (logout / account switch) clears liveSummary immediately.
+        // 5. Account detach (logout / account switch) clears liveSummary immediately.
         LiveSummaryPushReceiver.onRemotePayload(
             ctx,
-            activeDataMap + ("updated_at" to "$freshNow") + ("stale_after" to "${freshNow + 1800}"),
+            activeDataMap + ("conversation_id" to "c2026123002") + ("updated_at" to "${freshNow + 5}") + ("stale_after" to "${freshNow + 1805}"),
         )
         assertNotNull(RecorderService.liveSummary)
         RecorderService.detach()

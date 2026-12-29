@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
 import org.json.JSONArray
@@ -27,7 +28,7 @@ data class LiveSummaryPayload(
 ) {
     fun isActive(nowSec: Long): Boolean {
         if (event != EVENT_ACTIVE) return false
-        if (title.isBlank() && summary.isBlank()) return false
+        if (summary.isBlank()) return false
         if (staleAfter > 0L && nowSec >= staleAfter) return false
         return true
     }
@@ -116,7 +117,7 @@ data class LiveSummaryPayload(
             if (talk.optString("state") != "done" || !talk.optBoolean("summarized", false)) return null
             val title = talk.optString("title", "").trim()
             val summary = talk.optString("summary", "").trim()
-            if (title.isEmpty() && summary.isEmpty()) return null
+            if (summary.isEmpty()) return null
             val conversationId = talk.optString("conversation_id", "").trim()
                 .ifEmpty { talk.optString("conversationId", "").trim() }
             val speakers = parseSpeakersJson(talk.optJSONArray("speakers"))
@@ -145,6 +146,101 @@ data class LiveSummaryPayload(
     }
 }
 
+/** Monotonic version store unifying FCM push and Uploader.talk fallback by `(conversationId, updatedAt)` so
+ *  dismissed summaries cannot be resurrected by stale `Uploader.talk` and stale `dismiss` cannot clear a newer summary. */
+object LiveSummaryStore {
+    private const val MAX_DISMISSED_KEYS = 64
+    private var activePayload: LiveSummaryPayload? = null
+    private val dismissedVersions = LinkedHashMap<String, Long>()
+
+    @Synchronized
+    fun current(nowSec: Long): LiveSummaryPayload? {
+        val cur = activePayload ?: return null
+        if (!cur.isActive(nowSec)) {
+            activePayload = null
+            RecorderService.liveSummary = null
+            return null
+        }
+        return cur
+    }
+
+    @Synchronized
+    fun applyActive(payload: LiveSummaryPayload, nowSec: Long): Boolean {
+        if (!payload.isActive(nowSec)) return false
+        val cid = payload.conversationId.trim()
+        val dismissedAt = if (cid.isNotEmpty()) dismissedVersions[cid] else null
+        if (dismissedAt != null && payload.updatedAt <= dismissedAt) return false
+        val cur = current(nowSec)
+        if (cur != null && payload.updatedAt < cur.updatedAt) return false
+        activePayload = payload
+        RecorderService.liveSummary = payload
+        return true
+    }
+
+    /** Applies a `dismiss` event monotonically. Returns true if the active display was cleared (or none was active). */
+    @Synchronized
+    fun applyDismiss(conversationId: String, updatedAt: Long, nowSec: Long): Boolean {
+        val cid = conversationId.trim()
+        val cur = current(nowSec)
+        if (cid.isEmpty()) {
+            if (updatedAt > 0L && cur != null && cur.updatedAt > updatedAt) return false
+            if (cur != null && cur.conversationId.isNotBlank()) {
+                recordDismiss(cur.conversationId, maxOf(updatedAt, cur.updatedAt, nowSec))
+            }
+            activePayload = null
+            RecorderService.liveSummary = null
+            RecorderService.talk = null
+            RecorderService.talkAt = 0L
+            return true
+        }
+        val dismissVersion = if (updatedAt > 0L) {
+            updatedAt
+        } else {
+            maxOf(cur?.takeIf { it.conversationId == cid }?.updatedAt ?: 0L, nowSec)
+        }
+        recordDismiss(cid, dismissVersion)
+        clearTalkIfMatches(cid)
+        if (cur == null) return true
+        if (cur.conversationId != cid) return false
+        if (cur.updatedAt > dismissVersion) return false
+        activePayload = null
+        RecorderService.liveSummary = null
+        return true
+    }
+
+    /** Unconditional clear (glance turned off, logout, or account switch). */
+    @Synchronized
+    fun clearAll() {
+        activePayload = null
+        dismissedVersions.clear()
+        RecorderService.liveSummary = null
+        RecorderService.talk = null
+        RecorderService.talkAt = 0L
+    }
+
+    private fun recordDismiss(cid: String, version: Long) {
+        val existing = dismissedVersions[cid]
+        if (existing == null || version > existing) {
+            dismissedVersions.remove(cid)
+            dismissedVersions[cid] = version
+            while (dismissedVersions.size > MAX_DISMISSED_KEYS) {
+                val oldest = dismissedVersions.keys.firstOrNull() ?: break
+                dismissedVersions.remove(oldest)
+            }
+        }
+    }
+
+    private fun clearTalkIfMatches(cid: String) {
+        val t = RecorderService.talk ?: return
+        val talkCid = t.optString("conversation_id", "").trim()
+            .ifEmpty { t.optString("conversationId", "").trim() }
+        if (talkCid.isEmpty() || talkCid == cid) {
+            RecorderService.talk = null
+            RecorderService.talkAt = 0L
+        }
+    }
+}
+
 /** Pure rendering specification for Android's silent foreground / live-summary notification. */
 data class LiveSummaryNotificationSpec(
     val active: Boolean,
@@ -161,6 +257,8 @@ object LiveSummaryNotificationPlanner {
     const val MIN_LIVE_UPDATES_SDK = 36
     const val MAX_CHIP_CHARS = 12
     const val MAX_DISPLAY_SPEAKERS = 4
+    const val DEFAULT_STANDALONE_TTL_MS = 1_800_000L
+    const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
 
     /** Channel contract: IMPORTANCE_LOW, zero sound, zero vibration, zero launcher badge. */
     data class SilentChannelPolicy(
@@ -231,26 +329,68 @@ object LiveSummaryNotificationPlanner {
         )
     }
 
-    /** Safely applies Android 16 (API 36+) Live Updates flags without crashing on older SDKs or JVM test doubles. */
+    /** Computes remaining milliseconds before a cold-start standalone summary notification must auto-dismiss.
+     *  Returns <= 0 when the summary is already expired. */
+    fun standaloneTimeoutMs(payload: LiveSummaryPayload, nowSec: Long): Long {
+        if (payload.staleAfter > 0L) {
+            return (payload.staleAfter - nowSec) * 1000L
+        }
+        return DEFAULT_STANDALONE_TTL_MS
+    }
+
+    /** Android 16+ promoted Live Updates require an ongoing notification (paired with `setTimeoutAfter` for auto-exit). */
+    fun standaloneOngoing(spec: LiveSummaryNotificationSpec): Boolean = spec.promoteLiveUpdate
+
+    /** Safely applies Android 16 (API 36+) Live Updates flags without crashing on older SDKs or JVM test doubles.
+     *  Decouples promoted-ongoing (API 36.1+ `setRequestPromotedOngoing(boolean)` with API 36.0 official extra
+     *  `"android.requestPromotedOngoing"` fallback) from `setShortCriticalText(String)` (verified Android 36/37 signature). */
     fun applyApi36LiveUpdate(
         builder: Any,
         promote: Boolean,
         shortCriticalText: String?,
         sdkInt: Int = Build.VERSION.SDK_INT,
+        extraApplier: ((Any, String, Boolean) -> Boolean)? = null,
     ): Boolean {
         if (sdkInt < MIN_LIVE_UPDATES_SDK || !promote) return false
-        return runCatching {
+        var appliedAny = false
+
+        val promotedByMethod = runCatching {
             val promoteMethod = builder.javaClass.getMethod("setRequestPromotedOngoing", Boolean::class.javaPrimitiveType)
             promoteMethod.invoke(builder, true)
-            if (!shortCriticalText.isNullOrBlank()) {
-                val chipMethod = builder.javaClass.getMethod("setShortCriticalText", CharSequence::class.java)
-                chipMethod.invoke(builder, shortCriticalText)
-            }
             true
-        }.getOrElse {
-            Log.w("live-record", "API 36 Live Update flags unavailable: ${it.message}")
-            false
+        }.getOrDefault(false)
+        if (promotedByMethod) {
+            appliedAny = true
+        } else {
+            val promotedByExtra = if (extraApplier != null) {
+                runCatching { extraApplier(builder, EXTRA_REQUEST_PROMOTED_ONGOING, true) }.getOrDefault(false)
+            } else {
+                runCatching {
+                    val extras = Bundle().apply { putBoolean(EXTRA_REQUEST_PROMOTED_ONGOING, true) }
+                    val addExtras = builder.javaClass.getMethod("addExtras", Bundle::class.java)
+                    addExtras.invoke(builder, extras)
+                    true
+                }.getOrElse {
+                    Log.w("live-record", "API 36 promoted-ongoing extra unavailable: ${it.message}")
+                    false
+                }
+            }
+            if (promotedByExtra) appliedAny = true
         }
+
+        if (!shortCriticalText.isNullOrBlank()) {
+            val chipApplied = runCatching {
+                val chipMethod = builder.javaClass.getMethod("setShortCriticalText", String::class.java)
+                chipMethod.invoke(builder, shortCriticalText)
+                true
+            }.getOrElse {
+                Log.w("live-record", "API 36 setShortCriticalText(String) unavailable: ${it.message}")
+                false
+            }
+            if (chipApplied) appliedAny = true
+        }
+
+        return appliedAny
     }
 }
 
@@ -294,17 +434,37 @@ object LiveSummaryPushReceiver {
     fun onRemotePayload(context: Context, dataMap: Map<String, String?>) {
         val payload = LiveSummaryPayload.fromDataMap(dataMap) ?: return
         val appCtx = context.applicationContext ?: context
-        val glanceEnabled = RecorderService.glance || runCatching {
-            RecordingAccount.prefs(appCtx).getBoolean("glance", false)
-        }.getOrDefault(false)
+        val signedIn = runCatching { RecordingAccount.scope(appCtx) != QueueIdentity.OFF }.getOrDefault(false)
+        val glanceEnabled = signedIn && if (RecorderService.glanceKnown) {
+            RecorderService.glance
+        } else {
+            runCatching { RecordingAccount.prefs(appCtx).getBoolean("glance", false) }.getOrDefault(false)
+        }
         val nowSec = System.currentTimeMillis() / 1000L
 
-        if (!glanceEnabled || payload.event == LiveSummaryPayload.EVENT_DISMISS || !payload.isActive(nowSec)) {
+        if (!glanceEnabled) {
             clear(appCtx)
             return
         }
 
-        RecorderService.liveSummary = payload
+        if (payload.event == LiveSummaryPayload.EVENT_DISMISS) {
+            val cleared = LiveSummaryStore.applyDismiss(payload.conversationId, payload.updatedAt, nowSec)
+            if (cleared) {
+                cancelStandalone(appCtx)
+                RecorderService.refreshLiveSummary()
+            }
+            return
+        }
+
+        if (!payload.isActive(nowSec)) {
+            if (LiveSummaryStore.current(nowSec) == null) {
+                cancelStandalone(appCtx)
+                RecorderService.refreshLiveSummary()
+            }
+            return
+        }
+
+        if (!LiveSummaryStore.applyActive(payload, nowSec)) return
         if (RecorderService.refreshLiveSummary()) {
             cancelStandalone(appCtx)
             return
@@ -315,7 +475,7 @@ object LiveSummaryPushReceiver {
     /** Clears active live summary state, cancels any standalone summary notification, and restores minimal FGS copy. */
     @JvmStatic
     fun clear(context: Context) {
-        RecorderService.liveSummary = null
+        LiveSummaryStore.clearAll()
         val appCtx = context.applicationContext ?: context
         cancelStandalone(appCtx)
         RecorderService.refreshLiveSummary()
@@ -340,7 +500,8 @@ object LiveSummaryPushReceiver {
     internal fun resetForTest() {
         cachedFcmEvent = null
         flutterEmitter = null
-        RecorderService.liveSummary = null
+        RecorderService.glanceKnown = false
+        LiveSummaryStore.clearAll()
     }
 
     private fun buildTokenEvent(context: Context, token: String): Map<String, Any?> {
@@ -357,7 +518,7 @@ object LiveSummaryPushReceiver {
         )
     }
 
-    private fun cancelStandalone(context: Context) {
+    internal fun cancelStandalone(context: Context) {
         runCatching {
             context.getSystemService(NotificationManager::class.java)?.cancel(LIVE_SUMMARY_NOTIFICATION_ID)
         }
@@ -366,6 +527,11 @@ object LiveSummaryPushReceiver {
     private fun postStandaloneSilentSummary(context: Context, payload: LiveSummaryPayload, nowSec: Long) {
         runCatching {
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            val remainingMs = LiveSummaryNotificationPlanner.standaloneTimeoutMs(payload, nowSec)
+            if (remainingMs <= 0L) {
+                nm.cancel(LIVE_SUMMARY_NOTIFICATION_ID)
+                return
+            }
             nm.createNotificationChannel(
                 LiveSummaryNotificationPlanner.createSilentChannel(context.getString(R.string.recording_channel)),
             )
@@ -393,15 +559,17 @@ object LiveSummaryPushReceiver {
                 openIntent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
+            val ongoing = LiveSummaryNotificationPlanner.standaloneOngoing(spec)
             val builder = Notification.Builder(context, RecorderService.CHANNEL)
                 .setContentTitle(spec.title)
                 .setContentText(spec.body)
                 .setStyle(Notification.BigTextStyle().bigText(spec.body))
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                 .setContentIntent(open)
-                .setOngoing(false)
-                .setAutoCancel(true)
+                .setOngoing(ongoing)
+                .setAutoCancel(!ongoing)
                 .setOnlyAlertOnce(true)
+                .setTimeoutAfter(remainingMs)
             LiveSummaryNotificationPlanner.applyApi36LiveUpdate(
                 builder,
                 promote = spec.promoteLiveUpdate,

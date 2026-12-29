@@ -1,7 +1,15 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:live_record/account_auth.dart';
+import 'package:live_record/home.dart';
+import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/live_summary_push.dart';
 import 'package:live_record/recorder.dart';
+import 'package:live_record/settings.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -111,5 +119,101 @@ void main() {
     expect(tokens.map((e) => e.kind), ['apns_live_start', 'apns_live_update']);
     expect(tokens.last.activityId, 'act-9');
     expect(links, ['alldayrec://conversation/c2026123001']);
+
+    // P1-6: revoking / signing out purges apns_live_update and never replays dead activity_id,
+    // while retaining device-level apns_live_start.
+    final revoked = <PushTokenEvent>[];
+    LiveSummaryPushBridge.instance.addTokenRevokedListener(revoked.add);
+    await LiveSummaryPushBridge.instance.notifyAccountCleared();
+    expect(revoked.map((e) => e.activityId), ['act-9']);
+
+    final replayedAfterLogout = <PushTokenEvent>[];
+    LiveSummaryPushBridge.instance.addTokenListener(replayedAfterLogout.add, replayCached: true);
+    expect(replayedAfterLogout.map((e) => e.kind), ['apns_live_start']);
+  });
+
+  test('syncFromNative discards stale tokens if account generation changed mid-flight', () async {
+    final completer = Completer<List<Object?>>();
+    final tokens = <PushTokenEvent>[];
+    final bridge = LiveSummaryPushBridge.forTest();
+    bridge.addTokenListener(tokens.add);
+    var gen = 1;
+
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('live_record/recorder'), (call) {
+      if (call.method == 'pushTokens') return completer.future;
+      return null;
+    });
+
+    final pending = bridge.syncFromNative(stillCurrent: () => gen == 1);
+    gen = 2; // account switched before native returned
+    const hexS = '112233445566';
+    completer.complete([
+      {'platform': 'ios', 'kind': 'apns_live_start', 'token': hexS},
+    ]);
+    final result = await pending;
+    expect(result, isEmpty);
+    expect(tokens, isEmpty);
+    expect(bridge.cachedTokens, isEmpty);
+  });
+
+  testWidgets('Cold start syncs glance(false) and clearLiveSummary strictly before pushTokens', (tester) async {
+    // Even if a legacy/mismatched glance=true lingers without a matching glance_owner, cold start fails closed.
+    SharedPreferences.setMockInitialValues({
+      'server': 'https://self.example.invalid',
+      'token': 'tok-1',
+      'auth_mode': 'selfHosted',
+      'glance': true,
+    });
+    final sequence = <String>[];
+    bool? glanceArg;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
+        (call) async {
+      if (call.method == 'deviceName') return 'TestPhone';
+      if (call.method == 'version') return '1.8.0+1';
+      if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
+      if (call.method == 'glance') {
+        glanceArg = (call.arguments as Map)['on'] as bool?;
+        sequence.add('glance:$glanceArg');
+      } else if (call.method == 'clearLiveSummary') {
+        sequence.add('clearLiveSummary');
+      } else if (call.method == 'pushTokens') {
+        sequence.add('pushTokens');
+        return const <Object>[];
+      }
+      return null;
+    });
+
+    await tester.pumpWidget(MaterialApp(
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: const Locale('en'),
+      home: Home(authAdapter: SelfHostedAuthAdapter()),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(glanceArg, isFalse);
+    final idxGlance = sequence.indexOf('glance:false');
+    final idxClear = sequence.indexOf('clearLiveSummary');
+    final idxTokens = sequence.indexOf('pushTokens');
+    expect(idxGlance, greaterThanOrEqualTo(0), reason: 'sequence=$sequence');
+    expect(idxClear, greaterThan(idxGlance), reason: 'sequence=$sequence');
+    expect(idxTokens, greaterThan(idxClear), reason: 'sequence=$sequence');
+
+    // Verify account-scoped glance owner resolution.
+    final ownerA = Settings.glanceOwnerKey(server: 'https://self.example.invalid', authMode: 'selfHosted');
+    final ownerB = Settings.glanceOwnerKey(server: 'https://other.example.invalid', authMode: 'selfHosted');
+    final s = Settings()
+      ..server = 'https://self.example.invalid'
+      ..token = 'tok-1'
+      ..authMode = 'selfHosted'
+      ..glance = true;
+    await s.save(glanceOwner: ownerA);
+    expect(await Settings.resolveGlanceForOwner(ownerA), isTrue);
+    expect(await Settings.resolveGlanceForOwner(ownerB), isFalse);
+    expect(await Settings.resolveGlanceForOwner(null), isFalse);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
   });
 }
