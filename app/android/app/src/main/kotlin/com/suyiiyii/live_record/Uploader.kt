@@ -278,10 +278,19 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         Log.i("live-record", "slices from the server: fg=$fg bg=$bg off=$off")
     }
 
-    /** The device's conversation in the answer (`talk`, SU-776), for the notification; none: none going on or just over. */
+    /** The device's conversation in the answer (`talk`, SU-776), plus upload-response live-summary fallback. */
     private fun talk(reply: ByteArray) {
-        RecorderService.talk = try { org.json.JSONObject(String(reply)).optJSONObject("talk") } catch (_: Exception) { null }
-        RecorderService.talkAt = System.currentTimeMillis()
+        val parsed = try { org.json.JSONObject(String(reply)).optJSONObject("talk") } catch (_: Exception) { null }
+        RecorderService.talk = parsed
+        val nowMs = System.currentTimeMillis()
+        RecorderService.talkAt = nowMs
+        if (RecorderService.glance) {
+            val nowSec = nowMs / 1000L
+            val payload = LiveSummaryPayload.fromTalkJson(parsed, nowSec)
+            if (payload != null && LiveSummaryStore.applyActive(payload, nowSec)) {
+                RecorderService.refreshLiveSummary()
+            }
+        }
     }
 
     private fun keep(f: File) {

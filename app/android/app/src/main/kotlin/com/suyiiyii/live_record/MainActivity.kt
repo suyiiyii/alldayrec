@@ -23,6 +23,22 @@ import java.io.File
 class MainActivity : FlutterActivity() {
     private var nearby: Nearby? = null  // the add-recorder page's scan, while it is open
     private var picked: MethodChannel.Result? = null  // a web page's file picker, open: its answer (onActivityResult)
+    private var recorderChannel: MethodChannel? = null
+    private var pendingDeepLink: String? = null
+
+    private fun captureDeepLink(intent: Intent?) {
+        val raw = intent?.getStringExtra(LiveSummaryPushReceiver.EXTRA_DEEP_LINK)?.takeIf { it.startsWith("alldayrec://") }
+            ?: intent?.dataString?.takeIf { it.startsWith("alldayrec://") }
+            ?: return
+        pendingDeepLink = raw
+        recorderChannel?.let { ch -> runOnUiThread { ch.invokeMethod("deepLink", raw) } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureDeepLink(intent)
+    }
 
     private fun granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
@@ -91,6 +107,8 @@ class MainActivity : FlutterActivity() {
     /** The page gone for good (back, or the system took it), not turned: the debug interface (Dart's) went with its
      *  engine, so the native side's goes too; the recorder service may live on (debugReset() covers a new engine). */
     override fun onDestroy() {
+        LiveSummaryPushReceiver.attachFlutterEmitter(null)
+        recorderChannel = null
         if (!isChangingConfigurations) debug(mapOf("action" to "on", "on" to false))
         super.onDestroy()
     }
@@ -100,7 +118,13 @@ class MainActivity : FlutterActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)  // the page is meant to be watched
         DeviceLog.start(this, "打开界面")
         Telemetry.register(this, engine.dartExecutor.binaryMessenger)
-        MethodChannel(engine.dartExecutor.binaryMessenger, "live_record/recorder").setMethodCallHandler { call, result ->
+        val ch = MethodChannel(engine.dartExecutor.binaryMessenger, "live_record/recorder")
+        recorderChannel = ch
+        captureDeepLink(intent)
+        LiveSummaryPushReceiver.attachFlutterEmitter { event ->
+            runOnUiThread { recorderChannel?.invokeMethod("pushToken", event) }
+        }
+        ch.setMethodCallHandler { call, result ->
             when (call.method) {
                 "start" -> {
                     val account = UploadTarget.from(call.argument("server"), call.argument("token"))
@@ -324,9 +348,22 @@ class MainActivity : FlutterActivity() {
                     if (RecorderService.pause(call.argument<Int>("s")!!)) result.success(null) else result.error("notConnected", null, null)
                 }
                 "glance" -> {  // 设置 › 锁屏显示对话内容 (SU-776): the conversation on the lock screen too; uploads ask for its topic
-                    RecorderService.glance = call.argument<Boolean>("on")!!
-                    RecordingAccount.prefs(this).edit().putBoolean("glance", RecorderService.glance).apply()
+                    val on = call.argument<Boolean>("on") == true
+                    RecorderService.glance = on
+                    RecorderService.glanceKnown = true
+                    RecordingAccount.prefs(this).edit().putBoolean("glance", on).apply()
+                    if (!on) LiveSummaryPushReceiver.clear(this) else RecorderService.refreshLiveSummary()
                     result.success(null)
+                }
+                "clearLiveSummary" -> {
+                    LiveSummaryPushReceiver.clear(this)
+                    result.success(null)
+                }
+                "pushTokens" -> result.success(LiveSummaryPushReceiver.cachedTokens(this))
+                "takeLink" -> {
+                    val link = pendingDeepLink
+                    pendingDeepLink = null
+                    result.success(link)
                 }
                 "dfu" -> {  // a package from the server for `model`: only onto a recorder that said it is that model
                     val p = RecordingAccount.prefs(this)

@@ -921,4 +921,111 @@ do {
   check(roundTrip, uploading, "updating GlanceState round-trips")
 }
 
+// MARK: silent on-demand live summary (Push-to-Start / Push-to-Update contract + visibility gate)
+
+do {
+  let nowSec: Int64 = 1_767_034_800
+
+  // 1. APNs Push-to-Start/Update JSON contract decodes cleanly even when legacy keys are omitted
+  let apnsJson = #"{"mode":"recording","talk":{"going":true,"title":"产品评审","summary":"确定双端静默灵动岛方案。","speakers":["Alice","Bob"],"people":2,"conversationId":"c2026123001","summarized":true,"updatedAt":1767034800,"staleAfter":1767036600}}"#
+  let decoded = try! JSONDecoder().decode(GlanceState.self, from: Data(apnsJson.utf8))
+  check(decoded.mode, .recording, "apns mode decodes")
+  check(decoded.talk?.conversationId, "c2026123001", "apns conversationId decodes")
+  check(decoded.talk?.title, "产品评审", "apns title decodes")
+  check(decoded.talk?.summary, "确定双端静默灵动岛方案。", "apns summary decodes")
+  check(decoded.talk?.speakers, ["Alice", "Bob"], "apns speakers decode")
+  check(decoded.talk?.people, 2, "apns people decodes")
+  check(decoded.talk?.summarized, true, "apns summarized decodes")
+  check(decoded.talk?.updatedAt, 1_767_034_800, "apns updatedAt decodes")
+  check(decoded.talk?.staleAfter, 1_767_036_600, "apns staleAfter decodes")
+  check(decoded.talk?.hasLiveSummary, true, "apns payload has live summary")
+  check(GlanceLink.url(for: decoded, stale: false, nowSec: nowSec)?.absoluteString, "alldayrec://conversation/c2026123001", "tap opens conversation detail")
+  check(GlanceLink.host(URL(string: "alldayrec://conversation/c2026123001")!), "conversation", "conversation host accepted")
+  check(GlanceLink.host(URL(string: "alldayrec://conversation/..")!), nil, "traversal conversation link rejected")
+  check(GlanceLink.host(URL(string: "alldayrec://conversation/")!), nil, "empty conversation link rejected")
+
+  // 2. Legacy GlanceTalk JSON still decodes without crashing; title-only without summary is NOT active (P1-7)
+  let legacyTalkJson = #"{"going":true,"people":2,"minutes":5,"topic":"周会","summarized":false,"todos":0}"#
+  let legacyTalk = try! JSONDecoder().decode(GlanceTalk.self, from: Data(legacyTalkJson.utf8))
+  check(legacyTalk.going, true, "legacy talk going")
+  check(legacyTalk.topic, "周会", "legacy talk topic")
+  check(legacyTalk.hasLiveSummary, false, "unfinalized legacy going talk is not a live summary")
+
+  let titleOnlyTalk = GlanceTalk(going: false, people: 2, minutes: 0, topic: nil, summarized: true, todos: 0,
+                                 conversationId: "c_title_only", title: "仅有标题没有正文", summary: "   ",
+                                 speakers: ["Alice"], updatedAt: nowSec, staleAfter: nowSec + 1800)
+  check(titleOnlyTalk.hasLiveSummary, false, "title-only with blank summary never activates live summary")
+  let titleOnlyState = GlanceState(mode: .recording, source: "mic", talk: titleOnlyTalk)
+  check(GlanceModel.shouldShowLiveActivity(state: titleOnlyState, glanceEnabled: true, nowSec: nowSec), false,
+        "title-only state does not show Live Activity")
+  for shell in ["无摘要", "暂无", "无内容", "无", "...", "…", "-", "--", "none", "N/A", "null"] {
+    let shellTalk = GlanceTalk(going: false, people: 1, minutes: 0, topic: nil, summarized: true, todos: 0,
+                               conversationId: "c_shell", title: "周会", summary: shell,
+                               speakers: ["Alice"], updatedAt: nowSec, staleAfter: nowSec + 1800)
+    check(shellTalk.hasLiveSummary, false, "placeholder summary '\(shell)' must be treated as empty")
+  }
+
+  // 3. Strict on-demand gate: recording without valid summary NEVER shows; OTA always allowed; glance off hides summary
+  let plainRecording = GlanceState(mode: .recording, source: "mic", todayS: 600)
+  check(GlanceModel.shouldShowLiveActivity(state: plainRecording, glanceEnabled: true, nowSec: nowSec), false,
+        "plain recording suppresses self-drawn Live Activity")
+  let otaUpdating = GlanceState(mode: .updating, source: "ble", dfuStage: .uploading, dfuPct: 40)
+  check(GlanceModel.shouldShowLiveActivity(state: otaUpdating, glanceEnabled: false, nowSec: nowSec), true,
+        "hardware OTA still allowed even when glance is off")
+  check(GlanceModel.shouldShowLiveActivity(state: decoded, glanceEnabled: false, nowSec: nowSec), false,
+        "glance off hides live summary immediately")
+  check(GlanceModel.shouldShowLiveActivity(state: decoded, glanceEnabled: true, nowSec: nowSec), true,
+        "glance on + valid non-expired summary shows")
+  check(GlanceModel.shouldShowLiveActivity(state: decoded, glanceEnabled: true, nowSec: 1_767_036_600), false,
+        "expired summary past staleAfter is dismissed")
+
+  // 4. Stale / expired hiding across all views and deep links (P1-4)
+  check(decoded.talk?.isDisplayableLiveSummary(stale: false, nowSec: nowSec), true, "fresh summary is displayable")
+  check(decoded.talk?.isDisplayableLiveSummary(stale: true, nowSec: nowSec), false, "isStale hides summary")
+  check(decoded.talk?.isDisplayableLiveSummary(stale: false, nowSec: 1_767_036_600), false, "staleAfter hides summary")
+  check(GlanceModel.activeDisplayTalk(decoded, stale: false, nowSec: nowSec) != nil, true, "fresh activeDisplayTalk present")
+  check(GlanceModel.activeDisplayTalk(decoded, stale: true, nowSec: nowSec), nil, "stale activeDisplayTalk is nil")
+  check(GlanceModel.activeDisplayTalk(decoded, stale: false, nowSec: 1_767_036_600), nil, "expired activeDisplayTalk is nil")
+  check(GlanceModel.isHiddenStaleSummary(decoded, stale: true, nowSec: nowSec), true, "isStale marks hidden summary")
+  check(GlanceModel.isHiddenStaleSummary(decoded, stale: false, nowSec: 1_767_036_600), true, "expired marks hidden summary")
+  check(GlanceLink.url(for: decoded, stale: false, nowSec: nowSec)?.absoluteString, "alldayrec://conversation/c2026123001", "fresh deep link")
+  check(GlanceLink.url(for: decoded, stale: true, nowSec: nowSec), nil, "stale hides deep link")
+  check(GlanceLink.url(for: decoded, stale: false, nowSec: 1_767_036_600), nil, "expired hides deep link")
+  check(GlanceModel.islandSpec(decoded, stale: true, nowSec: nowSec).trailing, .hiddenSummary, "stale island hides title/summary")
+  check(GlanceModel.islandSpec(decoded, stale: false, nowSec: 1_767_036_600).trailing, .hiddenSummary, "expired island hides title/summary")
+
+  // 5. Preserves remote APNs Push-to-Start summary when local recording has no talk, dismisses on glance off, stale, or expiry
+  check(GlanceModel.resolveLiveSummaryState(localState: plainRecording, existingRemoteState: decoded,
+                                            existingRemoteStale: false, glanceEnabled: true, nowSec: nowSec),
+        decoded, "preserves active remote APNs live summary")
+  check(GlanceModel.resolveLiveSummaryState(localState: plainRecording, existingRemoteState: decoded,
+                                            existingRemoteStale: true, glanceEnabled: true, nowSec: nowSec),
+        nil, "stale remote APNs live summary is dismissed on resume")
+  check(GlanceModel.resolveLiveSummaryState(localState: plainRecording, existingRemoteState: decoded,
+                                            existingRemoteStale: false, glanceEnabled: false, nowSec: nowSec),
+        nil, "glance off dismisses remote APNs live summary")
+  check(GlanceModel.resolveLiveSummaryState(localState: plainRecording, existingRemoteState: decoded,
+                                            existingRemoteStale: false, glanceEnabled: true, nowSec: 1_767_036_601),
+        nil, "expired remote APNs live summary is dismissed")
+  check(GlanceModel.resolveLiveSummaryState(localState: otaUpdating, existingRemoteState: decoded,
+                                            existingRemoteStale: false, glanceEnabled: true, nowSec: nowSec),
+        otaUpdating, "OTA takes priority over live summary")
+
+  // 6. OTA activities must never observe/report apns_live_update tokens (P1-6),
+  //    and switching between live summary and OTA must replace the activity (never reuse in-place)
+  check(GlanceModel.shouldObserveUpdateToken(mode: .updating), false, "OTA never observes apns_live_update token")
+  check(GlanceModel.shouldObserveUpdateToken(mode: .recording), true, "live summary observes apns_live_update token")
+  check(GlanceModel.needsActivityReplacement(existingMode: .recording, targetMode: .updating), true, "summary -> OTA replaces activity")
+  check(GlanceModel.needsActivityReplacement(existingMode: .updating, targetMode: .recording), true, "OTA -> summary replaces activity")
+  check(GlanceModel.needsActivityReplacement(existingMode: .recording, targetMode: .recording), false, "summary -> summary updates in place")
+  check(GlanceModel.needsActivityReplacement(existingMode: .updating, targetMode: .updating), false, "OTA -> OTA updates in place")
+
+  // 7. Compact Dynamic Island spec for live summary and APNs hex token encoding
+  check(GlanceModel.islandSpec(decoded, stale: false, nowSec: nowSec),
+        GlanceIslandSpec(severity: .normal, leadingSymbol: "text.bubble.fill", minimalSymbol: "text.bubble.fill",
+                         trailing: .liveSummary(title: "产品评审", people: 2)),
+        "live summary compact island spec")
+  check(GlanceModel.hexToken(Data([0x0a, 0xbc, 0x00, 0xff])), "0abc00ff", "hex token lowercase encoding")
+}
+
 print("livecheck ok")

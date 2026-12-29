@@ -22,6 +22,7 @@ from alldayrec import device_registry
 from alldayrec import gain
 from alldayrec import late_store
 from alldayrec import perf
+from alldayrec import push_dispatch
 from alldayrec import quality
 from alldayrec import threads
 from alldayrec import ws
@@ -87,7 +88,21 @@ def talk(device: str) -> dict | None:
     if not c or (dt.datetime.now() - dt.datetime.fromisoformat(c["end"])).total_seconds() > TALK_DONE_S:
         return None
     s = c["summary"] or {}
-    return {"state": "done", "end": c["end"], "summarized": s.get("status") == "done", "todos": len(s.get("todos") or [])}
+    out = {"state": "done", "end": c["end"], "summarized": s.get("status") == "done", "todos": len(s.get("todos") or [])}
+    if s.get("status") == "done":
+        live_payload = push_dispatch.build_live_summary_payload(c, s)
+        if live_payload is not None:
+            out.update({
+                "conversation_id": live_payload.conversation_id,
+                "title": live_payload.title,
+                "summary": live_payload.summary,
+                "speakers": live_payload.speakers,
+                "speaker_count": live_payload.speaker_count,
+                "updated_at": live_payload.updated_at,
+                "stale_after": live_payload.stale_after,
+                "deep_link": live_payload.deep_link,
+            })
+    return out
 
 
 BAD_AUDIO = "could not decode"  # /api/chunks' detail for a piece that is not audio: see chunk()

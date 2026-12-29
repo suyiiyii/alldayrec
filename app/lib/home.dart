@@ -20,6 +20,7 @@ import 'data_page.dart';
 import 'debug_server.dart';
 import 'find_recorders_page.dart';
 import 'l10n/app_localizations.dart';
+import 'live_summary_push.dart';
 import 'page_widgets.dart';
 import 'add_recorder_page.dart';
 import 'pause_button.dart';
@@ -395,15 +396,27 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       await webPerf.loadCached();
       if (!mounted || !identical(installed, _installedAdapter)) return;
       if (!validServer(s.server) || s.token.trim().isEmpty) {
+        s.glance = false;
+        s.glanceOwner = null;
         final previous = await Recorder.status();
         if (mounted && (previous['running'] == true || previous['micRecovery'] != null)) await _stop();
         await Recorder.account('', '', uploadToken: '');
+        await Recorder.glance(false);
+        await Recorder.clearLiveSummary();
+        unawaited(LiveSummaryPushBridge.instance.notifyAccountCleared());
       } else {
-        _sessions.bind(mode == AuthMode.managed
+        final restoredSession = mode == AuthMode.managed
             ? installed.currentSession
-            : AccountSession(server: s.server, accessToken: s.token));
+            : AccountSession(server: s.server, accessToken: s.token);
+        final ownerKey = _ownerKeyFor(s, mode, restoredSession);
+        s.glance = await Settings.resolveGlanceForOwner(ownerKey);
+        s.glanceOwner = ownerKey;
+        if (!mounted || !identical(installed, _installedAdapter)) return;
+        _sessions.bind(restoredSession);
+        final generation = _sessionGen;
         // A cold start can follow a kill between saving credentials and selecting the native queue.
         await _sessions.syncRecorder(s);
+        await _syncLiveSummaryAndTokens(s, generation, forceClear: true);
       }
       if (!mounted || !identical(installed, _installedAdapter)) return;
       setState(() => settings = s);
@@ -1019,6 +1032,43 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     );
   }
 
+  String? _ownerKeyFor(Settings s, AuthMode mode, AccountSession? session) => Settings.glanceOwnerKey(
+        server: s.server,
+        accountId: mode == AuthMode.managed ? session?.accountId : null,
+        token: mode == AuthMode.selfHosted ? s.token : null,
+        authMode: mode.name,
+      );
+
+  /// Synchronizes native `glance` permission and clears stale live summaries before kicking off
+  /// plugin callbacks and push-token pulls asynchronously. Slow or hanging plugin listeners never
+  /// block first-frame rendering or account switches, while still running strictly after native
+  /// privacy sync and guarded by [generation].
+  Future<void> _syncLiveSummaryAndTokens(Settings s, int generation, {required bool forceClear}) async {
+    bool current() => mounted && generation == _sessionGen;
+    if (!current()) return;
+    final hasOwner = s.glanceOwner?.trim().isNotEmpty ?? false;
+    final glanceEnabled = s.glance && hasOwner;
+    if (s.glance != glanceEnabled) s.glance = glanceEnabled;
+    await Recorder.glance(glanceEnabled);
+    if (!current()) return;
+    if (forceClear || !glanceEnabled) {
+      await Recorder.clearLiveSummary();
+      if (!current()) return;
+    }
+    final deviceId = s.device;
+    final appVer = version;
+    unawaited(() async {
+      if (!current()) return;
+      await LiveSummaryPushBridge.instance.notifyGlanceChanged(glanceEnabled, stillCurrent: current);
+      if (!current()) return;
+      await LiveSummaryPushBridge.instance.syncFromNative(
+        deviceId: deviceId,
+        appVersion: appVer,
+        stillCurrent: current,
+      );
+    }());
+  }
+
   Future<void> _applyAdapterSession(AccountSession session) => _sessions.serialize(() async {
     final s = settings;
     final current = _adapter.currentSession;
@@ -1037,8 +1087,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final sessionChanged = reason != WebCleanupReason.none ||
         _normalizeServer(_activeServer) != _normalizeServer(session.server) ||
         _activeToken.trim() != session.accessToken.trim();
+    final ownerKey = Settings.glanceOwnerKey(
+      server: session.server,
+      accountId: session.accountId,
+      authMode: AuthMode.managed.name,
+    );
     // Invalidate in-flight starts before mutating shared settings or yielding to storage.
-    if (!_signedIn || _sessions.accountId != session.accountId || _activeServer != session.server) {
+    if (!_signedIn || _sessions.accountId != session.accountId || _activeServer != session.server ||
+        s.glanceOwner != ownerKey) {
       s.glance = false;
     }
     _sessions.bind(null);
@@ -1048,12 +1104,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     s.server = session.server;
     s.token = session.accessToken;
     s.uploadToken = session.uploadToken;
-    await s.save(persistToken: false);
+    s.glanceOwner = ownerKey;
+    await s.save(persistToken: false, glanceOwner: ownerKey);
     webPerf.configure(server: s.server, auth: s.token, appVer: version);
     _sessions.bind(session);
+    final generation = _sessionGen;
     if (!_sessions.owns(_adapter.currentSession)) return _clearAccount();
     await _sessions.syncRecorder(s);
-    await Recorder.glance(s.glance);
+    await _syncLiveSummaryAndTokens(s, generation, forceClear: !s.glance || sessionChanged || reason != WebCleanupReason.none);
+    if (!mounted || generation != _sessionGen) return;
     if (reason != WebCleanupReason.none) {
       webPerf.setEnabled(false, persist: true);
       await _clearWebSession();
@@ -1086,10 +1145,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
     resetRecorderView();
     await Recorder.account('', '', uploadToken: '');
+    await Recorder.glance(false);
+    await Recorder.clearLiveSummary();
+    unawaited(LiveSummaryPushBridge.instance.notifyAccountCleared());
     s.server = '';
     s.token = '';
     s.uploadToken = '';
     s.glance = false;
+    s.glanceOwner = null;
     _activeMode = _installedAdapter.mode;
     s.authMode = _activeMode.name;
     await s.save(persistToken: _adapter.mode == AuthMode.selfHosted);
@@ -1120,16 +1183,27 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       await _clearAccount();
       return;
     }
-    if (sessionChanged) {
+    final ownerKey = _ownerKeyFor(
+      s,
+      _activeMode,
+      _activeMode == AuthMode.managed ? _adapter.currentSession : null,
+    );
+    if (sessionChanged || s.glanceOwner != ownerKey) {
       s.glance = false;
+    }
+    if (sessionChanged) {
       _sessions.bind(null);
       resetRecorderView();
     }
-    await s.save(persistToken: _adapter.mode == AuthMode.selfHosted);
+    s.glanceOwner = ownerKey;
+    final persist = _adapter.mode == AuthMode.selfHosted;
+    await s.save(persistToken: persist, glanceOwner: ownerKey);
     webPerf.configure(server: s.server, auth: s.token, appVer: version);
     if (sessionChanged) _sessions.bind(_currentSession());
+    final generation = _sessionGen;
     await _sessions.syncRecorder(s);
-    await Recorder.glance(s.glance);
+    await _syncLiveSummaryAndTokens(s, generation, forceClear: !s.glance || sessionChanged);
+    if (!mounted || generation != _sessionGen) return;
     if (reason != WebCleanupReason.none) {
       webPerf.setEnabled(false, persist: true);
       await _clearWebSession();
@@ -1156,8 +1230,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (!mounted || generation != _sessionGen) throw StateError('Session changed');
       Future<void> set(bool v) async {
         apply(v);
-        await Settings.keep(key, v);
-        if (key == 'glance') await _syncGlance();
+        if (key == 'glance') {
+          final owner = settings!.glanceOwner ??
+              _ownerKeyFor(
+                settings!,
+                _activeMode,
+                _activeMode == AuthMode.managed ? _adapter.currentSession : null,
+              );
+          settings!.glanceOwner = owner;
+          await Settings.keepGlance(v, ownerKey: owner);
+          await _syncGlance();
+        } else {
+          await Settings.keep(key, v);
+        }
       }
       try {
         await set(on);
@@ -1169,7 +1254,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   }
 
   /// 锁屏显示对话内容 to the native side, on and off alike: the one place for what else follows that switch.
-  Future<void> _syncGlance() => Recorder.glance(settings!.glance);
+  Future<void> _syncGlance() => _syncLiveSummaryAndTokens(settings!, _sessionGen, forceClear: !settings!.glance);
 
   /// The recorder page binds (ble) or unbinds (mic): the source follows, a running recorder of the other source stops;
   /// with the BLE recorder the ticker starts the link.
@@ -1497,6 +1582,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       case AppLink.upload:
         Navigator.popUntil(context, (r) => r.isFirst);
         _open(l.upload, UploadPage(settings: s));
+      case AppLink.conversation:
+        final convId = appLinkConversationId(raw);
+        if (convId == null) return;
+        Navigator.popUntil(context, (r) => r.isFirst);
+        unawaited(_ensureTabLoaded(0, path: '/c/${Uri.encodeComponent(convId)}', trigger: 'deep_link'));
+        _show(0);
     }
   }
 

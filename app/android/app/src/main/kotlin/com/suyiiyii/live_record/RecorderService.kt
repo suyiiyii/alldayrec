@@ -47,10 +47,17 @@ class RecorderService : Service() {
             activeService?.retireAccount()
             talk = null
             talkAt = 0
+            LiveSummaryStore.clearAll()
             markedAt = 0
             interruptedAt = 0
             startedAt = 0
             Uploader.watchedUntil = 0
+        }
+
+        /** Triggers an immediate foreground notification refresh when the service is active; returns true if running. */
+        internal fun refreshLiveSummary(): Boolean {
+            val svc = activeService ?: return false
+            return svc.refreshIfForeground()
         }
         @Volatile var slicer: Slicer? = null
         @Volatile var uploader: Uploader? = null
@@ -61,10 +68,14 @@ class RecorderService : Service() {
         /** The device's conversation from the latest upload's answer (`talk`, SU-776), and when it came (wall ms). */
         @Volatile var talk: org.json.JSONObject? = null
         @Volatile var talkAt = 0L
+        /** Latest finalized silent live summary (from FCM data-only push or upload-response fallback). */
+        @Volatile var liveSummary: LiveSummaryPayload? = null
         @Volatile var markedAt = 0L  // the notification's 标记这一刻, last pressed (wall ms)
         /** 设置 › 锁屏显示对话内容 (prefs glance; MainActivity "glance"): the conversation on the lock screen too, and the
          *  uploads ask for its topic (the server's live analysis runs for it). */
         @Volatile var glance = false
+        /** True once this process has explicitly synced `glance` from Flutter, account switch, or service start. */
+        @Volatile var glanceKnown = false
         @Volatile var startedAt = 0L  // this recording's start (wall ms), the notification's elapsed time
         const val TALK_MS = 180_000L  // an answer older than this (no uploads: offline, stopped) is not shown
         const val LOW_BATTERY = 20  // the recorder's battery at or below this is said first
@@ -270,9 +281,10 @@ class RecorderService : Service() {
         super.onCreate()
         activeService = this
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
-            .createNotificationChannel(NotificationChannel(CHANNEL, getString(R.string.recording_channel), NotificationManager.IMPORTANCE_LOW))
+            .createNotificationChannel(LiveSummaryNotificationPlanner.createSilentChannel(getString(R.string.recording_channel)))
         registerReceiver(screen, IntentFilter().apply { addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON) })
         glance = RecordingAccount.prefs(this).getBoolean("glance", false)
+        glanceKnown = true
         DeviceLog.start(this, "录音服务启动")
         Thread {
             while (alive) {
@@ -444,52 +456,111 @@ class RecorderService : Service() {
     @Volatile private var alive = true
     private var shown: Shown? = null  // what the notification says; null: not in the foreground
 
-    /** What the notification says: notice()'s title and text, the title over it when there is one (headline()), the
-     *  conversation line (talkLine()), the mark's feedback, and whether to show the conversation on the lock screen. */
-    private data class Shown(val title: String, val text: String, val talk: String?, val marked: String?,
-                             val paused: Boolean, val pausable: Boolean)
+    /** What the foreground notification displays: either an on-demand silent live summary or minimal silent keep-alive. */
+    private data class Shown(
+        val spec: LiveSummaryNotificationSpec,
+        val paused: Boolean,
+        val pausable: Boolean,
+        val marked: String?,
+        val uploadingOnly: Boolean,
+    )
+
+    private fun activeLiveSummary(nowSec: Long): LiveSummaryPayload? {
+        if (!glance) return null
+        LiveSummaryPayload.fromTalkJson(talk, nowSec)?.let { LiveSummaryStore.applyActive(it, nowSec) }
+        return LiveSummaryStore.current(nowSec)
+    }
 
     private fun shownNow(): Shown {
-        val s = status(RecordingAccount.chunks(this)); val now = System.currentTimeMillis()
+        val s = status(RecordingAccount.chunks(this))
+        val now = System.currentTimeMillis()
+        val nowSec = now / 1000L
         val str = { id: Int, a: Array<out Any?> -> getString(id, *a) }
-        val (title, text) = notice(s, now, str)
-        // the conversation only when the person turned it on: a private notification still shows in full on a lock
-        // screen unless the system's 隐藏敏感内容 is on, so leaving it out is the only sure way
-        return Shown(headline(s, now, str) ?: title, text, if (glance) talkLine(talk, talkAt, now, str) else null,
-            markedAt.takeIf { now - it < 60_000 }?.let { getString(R.string.notice_marked, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(it))) },
-            (s["pausedUntil"] as Long? ?: 0L) > now, slicer != null && s["connected"] == true)
+        val (keepAliveTitle, keepAliveBody) = if (s["running"] == true) {
+            getString(R.string.keepalive_running) to ""
+        } else {
+            notice(s, now, str)
+        }
+        val spec = LiveSummaryNotificationPlanner.build(
+            payload = activeLiveSummary(nowSec),
+            glanceEnabled = glance,
+            nowSec = nowSec,
+            sdkInt = android.os.Build.VERSION.SDK_INT,
+            keepAliveTitle = keepAliveTitle,
+            keepAliveBody = keepAliveBody,
+            fallbackSummaryTitle = getString(R.string.live_summary_title),
+            speakerCountText = { n -> getString(R.string.live_summary_speakers, n) },
+        )
+        val marked = markedAt.takeIf { now - it < 60_000 }?.let {
+            getString(R.string.notice_marked, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(it)))
+        }
+        return Shown(
+            spec = spec,
+            paused = (s["pausedUntil"] as Long? ?: 0L) > now,
+            pausable = slicer != null && s["connected"] == true,
+            marked = marked,
+            uploadingOnly = slicer == null,
+        )
     }
 
     private fun foreground(type: Int) = synchronized(this) {
         shown = shownNow().also { startForeground(1, notification(it), type) }
+        LiveSummaryPushReceiver.cancelStandalone(this)
     }
 
-    /** The notification follows the status (link, catch-up, upload errors, battery): checked every 2 s, posted only
-     *  when what it says changed, far below the 5 posts a second Android allows an app before dropping them (10-06:
-     *  it was set once at the start and never again). Never out of the foreground: a post after stopForeground
-     *  would leave a stray notification. */
+    /** The notification stays strictly silent: checked every 2 s, posted only when what it says changed, and
+     *  never out of the foreground. */
     private fun refresh() = synchronized(this) {
         val n = shownNow()
-        if (shown != null && n != shown) { shown = n; getSystemService(NotificationManager::class.java).notify(1, notification(n)) }
+        if (shown != null && n != shown) {
+            shown = n
+            getSystemService(NotificationManager::class.java).notify(1, notification(n))
+        }
+        if (shown != null) LiveSummaryPushReceiver.cancelStandalone(this)
+    }
+
+    private fun refreshIfForeground(): Boolean = synchronized(this) {
+        if (shown == null) return false
+        val n = shownNow()
+        if (n != shown) {
+            shown = n
+            getSystemService(NotificationManager::class.java).notify(1, notification(n))
+        }
+        LiveSummaryPushReceiver.cancelStandalone(this)
+        true
     }
 
     private fun background() = synchronized(this) { shown = null; stopForeground(STOP_FOREGROUND_REMOVE) }
 
-    /** The status for anyone who sees the phone, with the conversation line when the person turned it on (设置 ›
-     *  锁屏显示对话内容, off by default). While a recorder is connected: 暂停 5 分钟 (继续录音 when paused) and 标记这一刻. */
+    /** Silent foreground notification: minimal quiet keep-alive when no finalized summary is active;
+     *  renders title + speakers + 1-2 line summary (and Android 16+ Live Updates) strictly on demand. */
     private fun notification(n: Shown): Notification {
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val text = listOfNotNull(n.talk, n.marked, n.text.ifEmpty { null }).joinToString("\n")
-        return Notification.Builder(this, CHANNEL).setContentTitle(n.title).setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(text))  // a long upload error in full when expanded
-            .setSmallIcon(if (slicer == null) android.R.drawable.stat_sys_upload else android.R.drawable.ic_btn_speak_now)
-            .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).apply {
-                if (slicer != null && startedAt > 0) setWhen(startedAt).setShowWhen(true).setUsesChronometer(true)  // recorded so long
-                if (android.os.Build.VERSION.SDK_INT >= 36 && slicer != null) {  // Android 16: a Live Update chip in the status bar
-                    setRequestPromotedOngoing(true)
-                    setShortCriticalText(getString(if (n.paused) R.string.chip_paused else R.string.chip_recording))
-                }
-                if (n.pausable) {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            n.spec.deepLink?.let { putExtra(LiveSummaryPushReceiver.EXTRA_DEEP_LINK, it) }
+        }
+        val open = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val text = listOfNotNull(n.spec.body.ifBlank { null }, n.marked).joinToString("\n")
+        return Notification.Builder(this, CHANNEL)
+            .setContentTitle(n.spec.title)
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setSmallIcon(if (n.uploadingOnly) android.R.drawable.stat_sys_upload else android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .apply {
+                LiveSummaryNotificationPlanner.applyApi36LiveUpdate(
+                    this,
+                    promote = n.spec.promoteLiveUpdate,
+                    shortCriticalText = n.spec.shortCriticalText,
+                )
+                if (!n.spec.active && n.pausable) {
                     addAction(action(if (n.paused) R.string.action_resume else R.string.action_pause, "pause", if (n.paused) 0 else PAUSE_S))
                     addAction(action(R.string.action_mark, "mark", 0))
                 }

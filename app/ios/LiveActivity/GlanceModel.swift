@@ -12,14 +12,125 @@ enum GlanceDfuStage: String, Codable, Hashable {
   case preparing, connecting, rebooting, starting, uploading, done, failed
 }
 
-/// The device's conversation from the latest upload's answer (the server's `talk`): going on, or closed a while ago.
+/// The device's conversation from the latest upload's answer (`talk`) or a silent APNs live-summary push.
 struct GlanceTalk: Codable, Hashable {
   var going: Bool
-  var people = 0
-  var minutes = 0
+  var people: Int
+  var minutes: Int
   var topic: String?
-  var summarized = false
-  var todos = 0
+  var summarized: Bool
+  var todos: Int
+  var conversationId: String?
+  var title: String?
+  var summary: String?
+  var speakers: [String]?
+  var updatedAt: Int64?
+  var staleAfter: Int64?
+
+  init(going: Bool = false, people: Int = 0, minutes: Int = 0, topic: String? = nil,
+       summarized: Bool = false, todos: Int = 0, conversationId: String? = nil,
+       title: String? = nil, summary: String? = nil, speakers: [String]? = nil,
+       updatedAt: Int64? = nil, staleAfter: Int64? = nil) {
+    self.going = going
+    self.people = people
+    self.minutes = minutes
+    self.topic = topic
+    self.summarized = summarized
+    self.todos = todos
+    self.conversationId = conversationId
+    self.title = title
+    self.summary = summary
+    self.speakers = speakers
+    self.updatedAt = updatedAt
+    self.staleAfter = staleAfter
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case going, people, minutes, topic, summarized, todos
+    case conversationId, title, summary, speakers, updatedAt, staleAfter
+    case conversation_id, speaker_count, updated_at, stale_after
+  }
+
+  /// Accepts both camelCase APNs/local keys and snake_case server JSON keys without failing on omitted optional fields.
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    going = try c.decodeIfPresent(Bool.self, forKey: .going) ?? false
+    let decodedPeople = try c.decodeIfPresent(Int.self, forKey: .people)
+    let decodedCount = try c.decodeIfPresent(Int.self, forKey: .speaker_count)
+    people = decodedPeople ?? decodedCount ?? 0
+    minutes = try c.decodeIfPresent(Int.self, forKey: .minutes) ?? 0
+    topic = try c.decodeIfPresent(String.self, forKey: .topic)
+    summarized = try c.decodeIfPresent(Bool.self, forKey: .summarized) ?? false
+    todos = try c.decodeIfPresent(Int.self, forKey: .todos) ?? 0
+    conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId)
+      ?? c.decodeIfPresent(String.self, forKey: .conversation_id)
+    title = try c.decodeIfPresent(String.self, forKey: .title)
+    summary = try c.decodeIfPresent(String.self, forKey: .summary)
+    speakers = try c.decodeIfPresent([String].self, forKey: .speakers)
+    updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt)
+      ?? c.decodeIfPresent(Int64.self, forKey: .updated_at)
+    staleAfter = try c.decodeIfPresent(Int64.self, forKey: .staleAfter)
+      ?? c.decodeIfPresent(Int64.self, forKey: .stale_after)
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(going, forKey: .going)
+    try c.encode(people, forKey: .people)
+    try c.encode(minutes, forKey: .minutes)
+    try c.encodeIfPresent(topic, forKey: .topic)
+    try c.encode(summarized, forKey: .summarized)
+    try c.encode(todos, forKey: .todos)
+    try c.encodeIfPresent(conversationId, forKey: .conversationId)
+    try c.encodeIfPresent(title, forKey: .title)
+    try c.encodeIfPresent(summary, forKey: .summary)
+    try c.encodeIfPresent(speakers, forKey: .speakers)
+    try c.encodeIfPresent(updatedAt, forKey: .updatedAt)
+    try c.encodeIfPresent(staleAfter, forKey: .staleAfter)
+  }
+
+  var effectiveTitle: String? {
+    if let t = GlanceModel.cleanSummaryText(title) { return t }
+    if let t = GlanceModel.cleanSummaryText(topic) { return t }
+    return nil
+  }
+
+  var effectiveSummary: String? {
+    GlanceModel.cleanSummaryText(summary)
+  }
+
+  var effectiveSpeakers: [String] {
+    var seen = Set<String>()
+    var out: [String] = []
+    for raw in speakers ?? [] {
+      let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !cleaned.isEmpty, cleaned != "S?", !seen.contains(cleaned) else { continue }
+      seen.insert(cleaned)
+      out.append(cleaned)
+    }
+    return out
+  }
+
+  var effectiveSpeakerCount: Int {
+    max(people, effectiveSpeakers.count)
+  }
+
+  /// True only when a finalized conversation analysis produced a non-empty summary body
+  /// (strictly aligned with Server and Android: title-only without summary never activates).
+  var hasLiveSummary: Bool {
+    effectiveSummary != nil
+  }
+
+  func isExpired(at nowSec: Int64) -> Bool {
+    guard let staleAfter, staleAfter > 0 else { return false }
+    return nowSec >= staleAfter
+  }
+
+  /// True only when the live summary is actively displayable (neither ActivityKit-stale nor past staleAfter).
+  func isDisplayableLiveSummary(stale: Bool, nowSec: Int64) -> Bool {
+    guard !stale, hasLiveSummary else { return false }
+    return !isExpired(at: nowSec)
+  }
 }
 
 /// What the Live Activity carries. Kept here so the widget, the app and LiveCheck share the same Codable shape.
@@ -94,8 +205,7 @@ struct GlanceState: Codable, Hashable {
     dfuKbps = try c.decodeIfPresent(Double.self, forKey: .dfuKbps)
   }
 
-  /// What a scheduled `.pending` activity may carry: no conversation, mark, battery, device name or queue state,
-  /// because it activates hours later in the background. The first tick after activation refreshes the real state.
+  /// Neutral snapshot stripping any conversation, device, queue or OTA fields.
   var neutralForPending: GlanceState {
     var n = self
     n.mode = .recording
@@ -157,6 +267,8 @@ enum GlanceCompactTrailing: Equatable {
   case updating(Int?) // OTA in progress: percentage while uploading, nil before upload starts
   case updateDone     // OTA succeeded (brief hold until reconnect or dfuResultHoldS)
   case updateFailed   // OTA failed (brief hold for dfuResultHoldS)
+  case liveSummary(title: String?, people: Int) // Silent on-demand finalized conversation summary
+  case hiddenSummary  // Stale/expired live summary while app is suspended: hide all text/links
 }
 
 /// Unified Dynamic Island compact & minimal presentation so leading, trailing, minimal and severity colour never
@@ -297,10 +409,49 @@ enum GlanceLink {
     URL(string: "\(scheme)://\(target(source: source, uploadIssue: uploadIssue))")
   }
 
+  static func isValidConversationId(_ id: String) -> Bool {
+    guard !id.isEmpty, id != ".", id != ".." else { return false }
+    return id.unicodeScalars.allSatisfy { s in
+      (s.value >= 48 && s.value <= 57)     // 0-9
+        || (s.value >= 65 && s.value <= 90)  // A-Z
+        || (s.value >= 97 && s.value <= 122) // a-z
+        || s.value == 45 || s.value == 46 || s.value == 95 // - . _
+    }
+  }
+
+  static func conversationURL(id: String) -> URL? {
+    let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard isValidConversationId(trimmed) else { return nil }
+    return URL(string: "\(scheme)://conversation/\(trimmed)")
+  }
+
+  static func conversationId(_ url: URL) -> String? {
+    guard url.scheme?.lowercased() == scheme, url.host?.lowercased() == "conversation" else { return nil }
+    let parts = url.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+    guard parts.count == 1, isValidConversationId(parts[0]) else { return nil }
+    return parts[0]
+  }
+
+  /// Best destination for a Live Activity tap: OTA opens device, active non-stale live summary opens that
+  /// conversation, stale/expired live summary exposes no deep link (`nil`), else legacy route.
+  static func url(for state: GlanceState, stale: Bool = false,
+                  nowSec: Int64 = Int64(Date().timeIntervalSince1970)) -> URL? {
+    if state.mode == .updating { return URL(string: "\(scheme)://device") }
+    if let talk = GlanceModel.activeDisplayTalk(state, stale: stale, nowSec: nowSec) {
+      if let cid = talk.conversationId, let u = conversationURL(id: cid) { return u }
+      return URL(string: "\(scheme)://live")
+    }
+    if state.talk != nil { return nil }
+    return url(source: state.source, uploadIssue: state.uploadIssue?.rawValue)
+  }
+
   /// The host of one of our links, or nil for anything else.
   static func host(_ url: URL) -> String? {
     guard url.scheme?.lowercased() == scheme else { return nil }
     let host = url.host?.lowercased() ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+    if host == "conversation" {
+      return conversationId(url) != nil ? "conversation" : nil
+    }
     return ["live", "device", "upload"].contains(host) ? host : nil
   }
 }
@@ -346,6 +497,85 @@ enum GlanceModel {
   static let dfuResultHoldS: TimeInterval = 15              // brief terminal state after dfuDone/dfuFailed
   static let dfuProgressMinStep = 5                         // minimum % step for throttled OTA refreshes
   static let dfuProgressMinGapS: TimeInterval = 2
+
+  private static let shellTexts: Set<String> = [
+    "无", "暂无", "无内容", "无摘要", "none", "n/a", "null", "empty",
+  ]
+
+  /// Normalizes whitespace and rejects placeholder/punctuation-only shells (aligned with Server & Android).
+  static func cleanSummaryText(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let collapsed = raw
+      .components(separatedBy: .whitespacesAndNewlines)
+      .filter { !$0.isEmpty }
+      .joined(separator: " ")
+    guard !collapsed.isEmpty else { return nil }
+    if shellTexts.contains(collapsed.lowercased()) { return nil }
+    let hasContentScalar = collapsed.unicodeScalars.contains { CharacterSet.alphanumerics.contains($0) }
+    return hasContentScalar ? collapsed : nil
+  }
+
+  /// Lowercase hex encoding for ActivityKit APNs push tokens.
+  static func hexToken(_ data: Data) -> String {
+    data.map { String(format: "%02x", $0) }.joined()
+  }
+
+  /// Hardware OTA activities (`mode == .updating`) must NEVER subscribe to or report `apns_live_update` tokens,
+  /// preventing remote summary pushes from targeting or overwriting an active firmware transfer.
+  static func shouldObserveUpdateToken(mode: GlanceMode) -> Bool {
+    mode != .updating
+  }
+
+  /// True when switching between a push-capable live summary activity and a strictly local `.updating` (OTA/DFU)
+  /// activity. Reusing the existing activity in-place would leak an `apns_live_update` token into OTA or lose push
+  /// capability when returning to live summary.
+  static func needsActivityReplacement(existingMode: GlanceMode?, targetMode: GlanceMode) -> Bool {
+    guard let existingMode else { return false }
+    return (existingMode == .updating) != (targetMode == .updating)
+  }
+
+  /// Returns the live summary to render only when the activity is not `.updating`, not stale, and not expired.
+  static func activeDisplayTalk(_ state: GlanceState, stale: Bool, nowSec: Int64) -> GlanceTalk? {
+    guard state.mode != .updating, let talk = state.talk,
+          talk.isDisplayableLiveSummary(stale: stale, nowSec: nowSec) else { return nil }
+    return talk
+  }
+
+  /// True when a suspended Live Activity carries a stale/expired/invalid summary whose content must be hidden.
+  static func isHiddenStaleSummary(_ state: GlanceState, stale: Bool, nowSec: Int64) -> Bool {
+    state.mode != .updating && state.talk != nil && activeDisplayTalk(state, stale: stale, nowSec: nowSec) == nil
+  }
+
+  /// Strict on-demand Live Activity gate:
+  /// - Hardware OTA (`mode == .updating`) stays enabled on the shared base.
+  /// - Generic "recording/idle" Live Activities are suppressed; only a non-expired finalized conversation
+  ///   summary (`talk.hasLiveSummary`) is shown, and only while `glanceEnabled` is true.
+  static func shouldShowLiveActivity(state: GlanceState?, glanceEnabled: Bool, nowSec: Int64, stale: Bool = false) -> Bool {
+    guard let state else { return false }
+    if state.mode == .updating { return true }
+    guard glanceEnabled, let talk = state.talk, talk.isDisplayableLiveSummary(stale: stale, nowSec: nowSec) else { return false }
+    return true
+  }
+
+  /// Resolve what Live Activity content should remain active, preserving a valid non-stale remote APNs Push-to-Start
+  /// summary when local upload memory has no newer summary, while immediately dismissing on privacy off, stale, or expiry.
+  static func resolveLiveSummaryState(localState: GlanceState?, existingRemoteState: GlanceState?,
+                                      existingRemoteStale: Bool = false,
+                                      glanceEnabled: Bool, nowSec: Int64) -> GlanceState? {
+    if let local = localState, local.mode == .updating { return local }
+    guard glanceEnabled else { return nil }
+    let localValid = shouldShowLiveActivity(state: localState, glanceEnabled: true, nowSec: nowSec, stale: false)
+    let remoteCandidate = existingRemoteState?.mode == .updating ? nil : existingRemoteState
+    let remoteValid = shouldShowLiveActivity(state: remoteCandidate, glanceEnabled: true, nowSec: nowSec, stale: existingRemoteStale)
+    if localValid && remoteValid {
+      let localUpdated = localState?.talk?.updatedAt ?? 0
+      let remoteUpdated = remoteCandidate?.talk?.updatedAt ?? 0
+      return remoteUpdated > localUpdated ? remoteCandidate : localState
+    }
+    if localValid { return localState }
+    if remoteValid { return remoteCandidate }
+    return nil
+  }
 
   /// Active DFU stage to show in the Live Activity, or nil when no update is running or holding its terminal state.
   static func dfuStage(busy: Bool, code: String?, endedAtMs: Int64?, connected: Bool, nowMs: Int64) -> GlanceDfuStage? {
@@ -493,7 +723,8 @@ enum GlanceModel {
   }
 
   /// Unified compact and minimal Dynamic Island presentation for `s`.
-  static func islandSpec(_ s: GlanceState) -> GlanceIslandSpec {
+  static func islandSpec(_ s: GlanceState, stale: Bool = false,
+                         nowSec: Int64 = Int64(Date().timeIntervalSince1970)) -> GlanceIslandSpec {
     let sev = severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
                        behindDeferred: s.behindDeferred, dfuStage: s.dfuStage)
     if s.mode == .updating {
@@ -506,6 +737,20 @@ enum GlanceModel {
       default: trailing = .updating(nil)
       }
       return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: trailing)
+    }
+    if let talk = activeDisplayTalk(s, stale: stale, nowSec: nowSec) {
+      return GlanceIslandSpec(
+        severity: .normal,
+        leadingSymbol: "text.bubble.fill",
+        minimalSymbol: "text.bubble.fill",
+        trailing: .liveSummary(title: talk.effectiveTitle, people: talk.effectiveSpeakerCount))
+    }
+    if isHiddenStaleSummary(s, stale: stale, nowSec: nowSec) {
+      return GlanceIslandSpec(
+        severity: .normal,
+        leadingSymbol: "circle.fill",
+        minimalSymbol: "circle.fill",
+        trailing: .hiddenSummary)
     }
     if s.mode == .away {
       let sym = modeSymbol(mode: .away, source: s.source)
