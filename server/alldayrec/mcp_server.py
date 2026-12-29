@@ -174,7 +174,8 @@ def conversation(id: str) -> tuple[str, dict]:
         out.append(f"\n## {p['who']}\n" + "\n".join(f"- {x}" for x in p.get("points") or []))
     for t in s["topics"]:
         out.append(f"\n## 话题：{t.get('title')}（{hm(t.get('at'))}）\n" + "\n".join(f"- {x}" for x in t.get("points") or []))
-    shown_todos = list(ask.TodoContext().rows(id, s["todos"]))
+    # Keep the original IDs. Filtering a sibling at the same time must not renumber this one.
+    shown_todos = [(t["id"], t) for t in s["todos"]]
     if shown_todos:
         out.append("\n## 待办\n" + "\n".join(f"- {todo(t)}  原话 {hm(t.get('at'))}：{t.get('quote', '')}"
                                              + ("（已标记）" if i in closed else "") + f"（{t['status_note']}）" for i, t in shown_todos))

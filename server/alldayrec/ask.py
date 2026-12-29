@@ -214,7 +214,7 @@ def t_day(date):
 def t_conversation(id, with_transcript=True):
     if db.episodes_enabled() and (ep := db.episode(id)) and ep.get("status") == "active":
         s = ep.get("summary") or {}
-        vis_todos = [t for _, t in TodoContext().rows(ep, s.get("todos") or [])] if s.get("todos") is not None else None
+        vis_todos = [{**t, "id": i} for i, t in TodoContext().rows(ep, s.get("todos") or [])] if s.get("todos") is not None else None
         out = {
             **_brief(ep),
             "kind": "episode",
@@ -244,7 +244,7 @@ def t_conversation(id, with_transcript=True):
     if not c:
         return {"error": "没有这段对话"}
     s = db.summary(id) or {}
-    vis_todos = [t for _, t in TodoContext().rows(c, s.get("todos") or [])] if s.get("todos") is not None else None
+    vis_todos = [{**t, "id": i} for i, t in TodoContext().rows(c, s.get("todos") or [])] if s.get("todos") is not None else None
     out = {**_brief(c), "summary": {**{k: s.get(k) for k in ("summary", "people", "tags", "topics", "ai_requests")},
                         "decisions": [d for d in s.get("decisions") or [] if not d.get("unsupported")], "todos": vis_todos},
            "title": s.get("title")}

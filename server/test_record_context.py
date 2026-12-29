@@ -112,3 +112,17 @@ def test_rewording_keeps_later_evidence_on_person_and_search(store):
     for value in (ask.t_person("S1"), mcp_server.person("S1"), ask.t_search("launch"),
                   ask.t_conversation(A), mcp_server.conversation(A)[0]):
         assert "pause for review" in str(value) and "已被取代" in str(value)
+
+
+def test_filtered_same_time_action_cannot_lend_its_mark_to_a_sibling(store):
+    body = db.summary(A)
+    original = body["todos"][0]
+    body["todos"] = [dict(original, text="unverified", unsupported=True), original]
+    db.put_summary(body)
+    hidden, kept = db.todo_ids(A, body["todos"])
+    db.mark_todos([hidden], "done")
+    shown, = ask.t_conversation(A, False)["summary"]["todos"]
+    assert shown["id"] == kept and shown["status_note"] == "结果未知"
+    reply, _ = mcp_server.conversation(A)
+    assert "call Lee" in reply and "结果未知" in reply
+    assert "曾标记为完成" not in reply and "unverified" not in reply
