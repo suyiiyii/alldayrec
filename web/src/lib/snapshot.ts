@@ -146,6 +146,8 @@ export function slimConversation(c: Conversation): Conversation {
     ...(c.member_ids?.length ? { member_ids: c.member_ids.slice(0, 12) } : {}),
     start: c.start,
     end: c.end,
+    ...(c.start_local && { start_local: c.start_local }),
+    ...(c.end_local && { end_local: c.end_local }),
     participants: (c.participants ?? []).slice(0, 12),
     sentences: c.sentences,
     ...(c.speech_s !== undefined ? { speech_s: c.speech_s } : {}),

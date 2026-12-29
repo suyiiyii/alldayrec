@@ -88,7 +88,11 @@ async def transcribe(x: np.ndarray, words=()) -> list[dict]:
         "channel_id": [0], "language_hints": ["zh", "en"], "diarization_enabled": True,
         "special_word_filter": json.dumps({"system_reserved_filter": False}),
         **({"vocabulary": dict.fromkeys(words, WEIGHT)} if words else {})}}
-    r = await net.request("POST", f"{BASE}/services/audio/asr/transcription", 60, content=json.dumps(body).encode(),
+    from alldayrec import asr
+
+    payload = json.dumps(body).encode()
+    asr._submitted("qwen")
+    r = await net.request("POST", f"{BASE}/services/audio/asr/transcription", 60, content=payload,
                           headers={**auth, "X-DashScope-Async": "enable", "X-DashScope-OssResourceResolve": "enable"})
     task = json.loads(r.content)["output"]["task_id"]
     deadline = time.monotonic() + WAIT_S

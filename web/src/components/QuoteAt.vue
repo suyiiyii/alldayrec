@@ -3,12 +3,12 @@
 // about 10 s of the recording from it, right here, ■ while it plays; its time opens 原文 there (jump)
 import { computed } from "vue";
 import { t } from "../i18n";
-import { hhmmss, type Conversation } from "../lib/api";
+import { hhmmss, type Conversation, type Row } from "../lib/api";
 import { play, player } from "../lib/audio";
 import { isoLocal } from "../lib/track";
 import Icon from "./Icon.vue";
 
-const { at, c } = defineProps<{ at?: string | null; c: Conversation }>();
+const { at, c } = defineProps<{ at?: string | null; c: Conversation & { rows?: Row[] } }>();
 defineEmits<{ jump: [at: string] }>();
 const key = computed(() => `${c.id}|${at}`);
 function hear() {
@@ -34,7 +34,7 @@ function hear() {
         :size="14"
       /></button
     ><a :href="'#' + at" :title="t('conv.toTranscript')" @click.prevent="$emit('jump', at)">{{
-      hhmmss(at)
+      hhmmss(c.rows?.find((row) => row.start === at)?.start_local ?? at)
     }}</a></span
   >
 </template>

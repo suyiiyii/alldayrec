@@ -149,6 +149,14 @@ try {
     );
     final(drafts, [], `${day.value}T00:00:00`, `${day.value}T00:01:00`);
     assert.deepEqual(store.rows.value, [], "empty finals still remove covered drafts");
+    const zoned = {
+      ...row("across-zones", yesterday, "23:30:00"),
+      start_local: day.value + "T08:30:00+09:00",
+    };
+    final(drafts, [zoned]);
+    assert.deepEqual(store.rows.value.map((r) => r.id), [zoned.id]);
+    final(drafts, [], zoned.start, zoned.end);
+    assert.deepEqual(store.rows.value, [], "source-time final windows still clear a locally dated row");
     day.value = yesterday;
     await nextTick();
     await loaded();

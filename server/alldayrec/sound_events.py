@@ -221,8 +221,8 @@ def devices(a: int, b: int) -> list[str]:
 
 def day(date: str) -> list[dict]:
     """Each device's runs (runs()) of the day: [{device, runs}], none while off."""
-    d = dt.date.fromisoformat(date)
-    a, b = ms(d.isoformat()), ms((d + dt.timedelta(days=1)).isoformat())
+    from alldayrec import account_time
+    a, b = map(ms, account_time.clock().bounds(date))
     return [{"device": x, "runs": r} for x in devices(a, b) if (r := runs(x, a, b))]
 
 

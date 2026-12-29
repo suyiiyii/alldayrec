@@ -7,7 +7,8 @@ whole timeline. When the conversation closes, one more turn asks the same agent 
 """
 import json
 
-from alldayrec.summary import EVIDENCE_RULES, complete, faithful, instructions, lang_line, terms_line, transcript
+from alldayrec import account_time
+from alldayrec.summary import EVIDENCE_RULES, complete, date_map, faithful, instructions, lang_line, terms_line, transcript
 
 FIELDS = ("points", "decisions", "todos", "open_questions")
 # shortcut: music here is still 外放 (v18's wording) for the topic timeline; the closing summary takes media_view's
@@ -36,11 +37,12 @@ FINAL = "对话已经结束。这一轮不要输出议题操作，改为给整�
 def background(convs: list[dict]) -> str:
     """Today's earlier conversations, each by its summary: who and what this one may refer to."""
     parts = []
+    clock = account_time.clock()
     for c in convs:
         s = c.get("summary") or {}
         if s.get("status") != "done" or not s.get("title"):
             continue
-        lines = [f"## {c['start'][11:16]}–{c['end'][11:16]} {s['title']}（参与：{'、'.join(c['participants']) or '—'}）", s.get("summary") or ""]
+        lines = [f"## {clock.local(c['start'])[0][11:16]}–{clock.local(c['end'])[0][11:16]} {s['title']}（参与：{'、'.join(c['participants']) or '—'}）", s.get("summary") or ""]
         lines += [f"- {p['who']}：{'；'.join(p.get('points') or [])}" for p in s.get("people") or []]
         lines += [f"- 待办：{t.get('owner') or '未知'} {t.get('text', '')}" for t in s.get("todos") or [] if not t.get("unsupported")]
         lines += [f"- 决定：{d.get('text', '')}" for d in s.get("decisions") or [] if not d.get("unsupported")]
@@ -132,7 +134,7 @@ async def final(state: dict, rows: list[dict], known_tags: list[str], start: str
     (due dates count from it; the draft layer may have started the open one on the other side of midnight); todos:
     summary.todo_context's."""
     terms = terms_line()
-    msgs = state["messages"] + [{"role": "user", "content": f"{final_turn(state, rows)}\n\n{FINAL}{instructions(known_tags, start, todos, terms)}"}]
+    msgs = state["messages"] + [{"role": "user", "content": f"{final_turn(state, rows)}\n\n{FINAL}{instructions(known_tags, start, todos + date_map(rows), terms)}"}]
     return await faithful(msgs, *await complete(msgs, kind="live"), "\n".join([*(r.get("text") or "" for r in rows), *known_tags, start, todos, terms]), "live")
 
 

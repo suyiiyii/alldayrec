@@ -40,8 +40,8 @@ const GAP_MS = 5 * 60 * 1000; // a quiet stretch this long gets a mark, so conve
 const CATCHUP_MS = 2 * 60 * 1000; // final rows this far short of a device's drafts (or newest audio): a backlog being finalized
 const route = useRoute(),
   router = useRouter();
-const today = todayOf();
-const day = computed(() => (route.query.day as string | undefined) || today);
+const today = computed(todayOf);
+const day = computed(() => (route.query.day as string | undefined) || today.value);
 const { live, rows, partials, convs, status, lives, ready, going, connected, doneTo, reload } =
   useLive(day, true);
 const now = computed(() => recordingNow(status.value?.devices ?? []));
@@ -125,7 +125,7 @@ const timeline = computed(() => {
   let lastEnd = 0;
   for (const { s, it } of ev) {
     if (it.k === "row") {
-      if (lastEnd && +new Date(s) - lastEnd > GAP_MS) out.push({ k: "gap", key: "g" + s, at: s });
+      if (lastEnd && +new Date(s) - lastEnd > GAP_MS) out.push({ k: "gap", key: "g" + s, at: it.r.start_local ?? s });
       lastEnd = +new Date(it.r.end);
     }
     out.push(it);
@@ -166,10 +166,10 @@ const stops = computed<Stop[]>(() => {
     w: ws[i],
     group: i,
     time: c
-      ? `${hhmm(c.start)}–${hhmm(c.end)}`
+      ? `${hhmm(c.start_local ?? c.start)}–${hhmm(c.end_local ?? c.end)}`
       : key[0] === "g"
-        ? `${hhmm(rows[0].start)} · ${t("scrub.going")}`
-        : `${hhmm(rows[0].start)}–${hhmm(rows.at(-1)!.end)} · ${t("scrub.loose")}`,
+        ? `${hhmm(rows[0].start_local ?? rows[0].start)} · ${t("scrub.going")}`
+        : `${hhmm(rows[0].start_local ?? rows[0].start)}–${hhmm(rows.at(-1)!.end_local ?? rows.at(-1)!.end)} · ${t("scrub.loose")}`,
     title: c?.summary?.status === "done" ? c.summary.title : undefined,
     sub:
       (c?.participants ?? [...new Set(rows.map((r) => r.speaker).filter((x) => x !== undefined))])
@@ -209,7 +209,7 @@ async function loadSug() {
 }
 const refresh = () => Promise.all([reload(), picked.value && loadSug()]);
 
-const go = (d: string) => router.push({ query: d === today ? {} : { day: d } });
+const go = (d: string) => router.push({ query: d === today.value ? {} : { day: d } });
 watch(day, () => {
   follow.value = live.value;
   window.scrollTo(0, 0);
@@ -388,8 +388,8 @@ function jump(start: string, scrub = false) {
             t(
               "live.convEnd",
               {
-                from: hhmmss(it.c.start),
-                to: hhmmss(it.c.end),
+                from: hhmmss(it.c.start_local ?? it.c.start),
+                to: hhmmss(it.c.end_local ?? it.c.end),
                 who: it.c.participants.map(speakerLabel).join(t("common.list")) || "—",
                 n: it.c.sentences,
               },
@@ -422,7 +422,7 @@ function jump(start: string, scrub = false) {
           </div>
         </div>
         <RouterLink v-if="last" class="card last" :to="'/c/' + last.id">
-          <span class="muted">{{ t("live.last", { at: hhmm(last.end) }) }}</span>
+          <span class="muted">{{ t("live.last", { at: hhmm(last.end_local ?? last.end) }) }}</span>
           <b>{{ convLink(last) }}</b>
           <Icon name="chevron-right" :size="18" />
         </RouterLink>

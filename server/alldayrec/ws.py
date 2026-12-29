@@ -5,6 +5,7 @@ import time
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from alldayrec import account_time
 from alldayrec import tenant
 from alldayrec.tenant import T
 
@@ -12,7 +13,10 @@ router = APIRouter()
 
 
 async def broadcast(msg: dict):
-    for ws in list(T().clients):
+    clients = list(T().clients)
+    if clients and msg.get("type") in ("conversation", "final", "draft", "partial", "live"):
+        msg = account_time.clock().annotate(msg)
+    for ws in clients:
         try:
             await ws.send_json(msg)
         except Exception:

@@ -2,6 +2,7 @@ import { createApp } from "vue";
 import App from "./App.vue";
 import { i18n, setLang } from "./i18n";
 import { get } from "./lib/api";
+import { installAccountTime } from "./lib/accountTime";
 import { inApp } from "./lib/app";
 import { installNativeSession } from "./lib/nativeSession";
 import { installSelectionGuard } from "./lib/selection";
@@ -17,6 +18,7 @@ document.addEventListener("touchstart", () => {}, { passive: true });
 installSelectionGuard();
 // the online demo (vp build --mode demo): its snapshot, clock and socket in place before anything asks (demo.ts)
 if (import.meta.env.MODE === "demo") await import("./demo");
+else installAccountTime();
 // the language picked on 我的 in this browser; none: the browser's, then the tenant's (what the models write in)
 const picked = localStorage.lang;
 setLang(

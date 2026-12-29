@@ -155,7 +155,7 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | The ASR and LLM calls since `since`, by kind and engine (db.calls), and the StepFun balance (db.balance). | `since` (query, string) |
+| `GET` | Calls, measured operations and provider submissions since the requested boundary. | `since` (query, string) |
 
 ### `/api/perf`
 
@@ -231,6 +231,13 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 |---|---|---|
 | `GET` | Tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | — |
 | `PUT` | Update tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | body: JSON object |
+
+### `/api/timezone`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | Return this account's time zone and the instance zone used to interpret offset-free timestamps. | — |
+| `PUT` | Set this account's IANA time zone. | body: JSON object |
 
 ### `/api/sentences`
 
@@ -690,6 +697,13 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 | Method | Description | Parameters |
 |---|---|---|
 | `GET` | Every 上报问题, the newest first: the note, the page, the row as it read then (row), the closed conversation that holds its start (none: it goes on, then going, or its words made none). | — |
+
+### `/api/recognition-feedback`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | Choose local storage or preview an optional text recipient's purpose, retention and one-use grant. | — |
+| `POST` | Send the approved note and optional single sentence. | body: JSON object |
 
 ### `/api/sentences/{sid}/speaker`
 

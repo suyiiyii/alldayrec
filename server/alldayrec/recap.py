@@ -8,10 +8,12 @@ is the model's wording. Kept in kv recap:<date> by summaries.py. The model is su
     uv run python -m alldayrec.recap <live.db> <date>...      # recaps of those days from a db opened read only, as JSON lines
 """
 import datetime as dt
+import hashlib
+import json
 
+from alldayrec import account_time
 from alldayrec import ask
 from alldayrec import db
-from alldayrec import episodes
 from alldayrec import summary
 from alldayrec import simultaneous
 from alldayrec.speakers import ANON
@@ -52,28 +54,44 @@ def _included(c: dict) -> bool:
         "SELECT * FROM memory_items WHERE origin=? AND kind='fact' AND active=1", ("capture:" + c["id"],)))
 
 
+def in_zone(body: dict, clock: account_time.Clock) -> bool:
+    """Old recaps used instance dates. Never mix a different day's account index under their headlines."""
+    return body.get("timezone", clock.storage.key if clock.storage else None) == clock.name
+
+
+def cached(day: str, clock: account_time.Clock) -> dict | None:
+    body = db.kv(f"recap:{day}")
+    return body if body and in_zone(body, clock) else None
+
+
+def waiting(c: dict) -> bool:
+    body = c.get("summary") or {}
+    return body.get("status") != "done" or bool(body.get("error"))
+
+
+def _view(day: str, clock: account_time.Clock, *, ready_only=False):
+    def eligible(c):
+        return _included(c) and (not ready_only or (not waiting(c) and c["summary"].get("title")))
+    rows, members = simultaneous.daily(*clock.bounds(day), include=eligible)
+    return rows, {cid: (c, c.get("summary") or {}) for cid, c in members.items()}
+
+
 def day_data(day: str) -> tuple[list[dict], dict[str, tuple[dict, dict]]]:
-    """The day's conversations, once: the light directory (id, start, end, title, participants and topics with their
-    sentence times) and a lookup of every conversation and summary of that day for highlight anchors. Straight from
-    conversations + summaries, no LLM call. Fragments (too little speech for a summary) are left out of the directory:
-    the time line folds them away too."""
+    """The same eligible observations as the recap, including pending directory entries for navigation."""
+    clock = account_time.clock()
     try:
-        hi = _next(day)
-    except ValueError:
+        rows, by_id = _view(day, clock)
+    except (ValueError, OverflowError):
         return [], {}
-    convs = db.conversations(day, hi)
-    if episodes.enabled():
-        convs = episodes.fold_day_conversations(convs)
-    by_id = {c["id"]: (c, c.get("summary") or {}) for c in convs}
     out = []
-    for c in simultaneous.observations([c for c in convs if _included(c)]):
+    for c in rows:
         s = c.get("summary") or {}
         out.append({"id": c["id"], **({"other_recordings": c["other_recordings"]} if c.get("other_recordings") else {}),
                     "start": c["start"], "end": c["end"], "title": s.get("title") or "",
                     "participants": c.get("participants") or [],
                     "topics": [{"title": t["title"], "at": t.get("at")}
                                for t in s.get("topics") or [] if isinstance(t, dict) and t.get("title")]})
-    return out, by_id
+    return [clock.annotate(c) for c in out], by_id
 
 
 def day_index(day: str) -> list[dict]:
@@ -98,15 +116,11 @@ def highlight_at(text: str, s: dict, conv: dict) -> str:
     return best[1] if best and len(words & best[0]) >= 2 else conv["start"]
 
 
-async def make(day: str) -> dict | None:
-    """The recap of a day (YYYY-MM-DD); None when no conversation of it has a summary. Raises on HTTP and JSON errors."""
-    raw_convs = db.conversations(day, _next(day))
-    if episodes.enabled():
-        raw_convs = episodes.fold_day_conversations(raw_convs)
-    convs = simultaneous.observations([c for c in raw_convs if _included(c)
-                                        and (c["summary"] or {}).get("status") == "done" and c["summary"].get("title")])
+def inputs(day: str):
+    clock = account_time.clock()
+    convs, _ = _view(day, clock, ready_only=True)
     if not convs:
-        return None
+        return [], [], []
     actions = ask.TodoContext()
     todos = [{"id": i, "conv": c["id"], "text": t.get("text") or "", "to": t.get("to"), "due": t.get("due")}
              for c in convs for i, t in actions.rows(c)
@@ -115,6 +129,22 @@ async def make(day: str) -> dict | None:
                         for i, t in enumerate(todos, 1)) or "（没有）"
     msgs = [{"role": "system", "content": SYSTEM + "\n" + summary.lang_line()},
             {"role": "user", "content": f"{day} 的对话摘要：\n\n{ask.digest(convs, grouped=True)}\n\n待办清单：\n{listing}"}]
+    return convs, todos, msgs
+
+
+def version(day: str) -> str:
+    """Hash only this account/day's actual inputs and source revisions, not generation time."""
+    convs, todos, msgs = inputs(day)
+    revisions = [(c["id"], db.kv(f"conversation_revision:{c['id']}")) for c in convs]
+    data = [day, account_time.clock().name, db.kv(f"recap_revision:{day}"), revisions, msgs, todos]
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+async def make(day: str) -> dict | None:
+    """Generate one day's recap. No provider request for a day without usable summaries."""
+    convs, todos, msgs = inputs(day)
+    if not convs:
+        return None
     res, raw = await summary.faithful(msgs, *await summary.complete(msgs, timeout=120, kind="recap"), msgs[1]["content"], "recap")
     ids = {c["id"] for c in convs}
     participants = {who for c in convs for who in c.get("participants", [])}

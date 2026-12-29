@@ -1,12 +1,14 @@
 """The ASR providers (PROVIDERS) and the one way the pipelines call them (engine_segs): the audio squeezed and lifted,
 sentences with times and speakers back, ENGINE_FALLBACK on a failure, every try in the calls table."""
 import base64
+import contextvars
 import hashlib
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import time
 import urllib.error
 
@@ -68,6 +70,29 @@ def refused(e: Exception) -> bool:
     return isinstance(e, RuntimeError) and bool(BAD_PARAMS.search(str(e)))
 
 
+class _Attempts(list[str]):
+    """A window is submitted whole over HTTP. A WebSocket can reject it before any PCM arrives."""
+    pcm_bytes = 0
+
+    def sent_seconds(self, engine, samples):
+        return self.pcm_bytes / (2 * SR) if engine == "volc" else samples / SR
+
+
+# Child tasks for a combined job inherit this operation's list, never another request's.
+_submissions: contextvars.ContextVar[_Attempts | None] = contextvars.ContextVar("asr_submissions", default=None)
+
+
+def _submitted(name: str):
+    """Call immediately before a recognition request, after preparation and upload, once per dispatch."""
+    if (attempts := _submissions.get()) is not None:
+        attempts.append(name)
+
+
+def _sent_pcm(size: int):
+    if (attempts := _submissions.get()) is not None:
+        attempts.pcm_bytes += size
+
+
 async def hinted(engine: str, endpoint: str, call, limit: int, fits=lambda w: True):
     """call(words) with the hotwords (hotwords(limit, fits)); one the engine refuses with them (refused) is tried once
     more at once without, and that engine at that endpoint gets none for REFUSED_S: a refusal must not fail every window."""
@@ -122,7 +147,7 @@ def _model(engine: str, seg: dict) -> str | None:
 
 
 async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=None, engine: str = ENGINE, kind: str = "final",
-                      device: str | None = None) -> list[dict]:
+                      device: str | None = None, *, operation: str | None = None) -> list[dict]:
     """Sentences with times and speaker ids for a window of audio, from `engine` (PROVIDERS), or ENGINE_FALLBACK when
     it fails; each carries `engine`, and `fallback` (why) when it came from ENGINE_FALLBACK. speech: the VAD speech in
     x, (start, end) seconds; the provider gets sent_audio (silences squeezed, quiet audio lifted), the times come back in x.
@@ -130,6 +155,7 @@ async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=
     in the calls table as `kind` (final, draft) of `device`, one cut off (the task cancelled) too, as CancelledError."""
     xs, spans = sent_audio(x, speech, device)
     why = None
+    operation = operation or secrets.token_hex(16)
     for name in dict.fromkeys(filter(None, (engine, ENGINE_FALLBACK))):
         def mark(gs, name=name):
             marked = []
@@ -143,17 +169,23 @@ async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=
                 marked.append(seg)
             return squeeze.unsqueeze(marked, spans, len(x) / squeeze.MS)
         t = time.perf_counter()
+        attempts = _Attempts()
+        context_handle = _submissions.set(attempts)
         try:
             segs = await PROVIDERS[name](xs, partial and (lambda gs: partial(mark(gs))))
         except BaseException as e:
             e = threads.first(e)  # stepfun and volc run parts of a call side by side: their error as before
-            db.add_call(kind, name, device, round((time.perf_counter() - t) * 1000), failure(e), len(x) / SR, len(xs) / SR)
+            db.add_call(kind, name, device, round((time.perf_counter() - t) * 1000), failure(e), len(x) / SR, attempts.sent_seconds(name, len(xs)),
+                        operation=operation, attempts=attempts)
             if not isinstance(e, Exception):  # cancelled: no fallback
                 raise
             log.warning("asr %s: %.0f of %.0f s sent, failed after %.1f s: %r", name, len(xs) / SR, len(x) / SR, time.perf_counter() - t, e)
             why = (f"{why}; " if why else "") + f"{name}: {e!r}"[:200]
             continue
-        db.add_call(kind, name, device, round((time.perf_counter() - t) * 1000), None, len(x) / SR, len(xs) / SR)
+        finally:
+            _submissions.reset(context_handle)
+        db.add_call(kind, name, device, round((time.perf_counter() - t) * 1000), None, len(x) / SR, attempts.sent_seconds(name, len(xs)),
+                    operation=operation, attempts=attempts)
         log.info("asr %s: %.0f of %.0f s sent, %.1f s, %d sentences%s", name, len(xs) / SR, len(x) / SR, time.perf_counter() - t,
                  len(segs), f" (fallback; {why})" if why else "")
         return mark(segs)
@@ -250,7 +282,10 @@ async def diarize(x: np.ndarray, model: str = FILE_MODELS[0]) -> list[dict]:
     url = await upload(ogg, "audio/ogg")
     auth = {"Authorization": "Basic " + base64.b64encode(os.environ["ASR_SERVICE_BASIC_AUTH"].encode()).decode()}
     service = os.environ["ASR_SERVICE_URL"]
-    job = json.loads(await _http(f"{service}/audio/transcriptions", json.dumps({"audio_url": url, "model": model}).encode(),
+    payload = json.dumps({"audio_url": url, "model": model}).encode()
+    provider = model.partition("-")[0]
+    _submitted(provider + "-file" if provider in ("stepaudio", "doubao") else "stepfun-file")
+    job = json.loads(await _http(f"{service}/audio/transcriptions", payload,
                                  {**auth, "Content-Type": "application/json"}))["job_id"]
     t_job = time.perf_counter()
     for _ in range(120):

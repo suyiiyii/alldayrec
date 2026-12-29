@@ -270,4 +270,11 @@ assert.equal(gotEp.items[0].cut_markers, undefined, "episode detail cut_markers 
 assert.equal(gotEp.due[0].episode_id, "e20261227100000-01");
 assert.equal(gotEp.due[0].source_conv, "c20261227100000");
 
+
+const raw = sampleConv(3);
+const local = { start_local: "2026-12-28T00:03:00+14:00", end_local: "2026-12-28T00:04:00+14:00" };
+const saved = slimConversation({ ...raw, ...local });
+assert.equal(saved.start, raw.start);
+assert.equal(saved.start_local, local.start_local);
+assert.equal(saved.end_local, local.end_local);
 console.log("snapshot.check.ts: all assertions passed");

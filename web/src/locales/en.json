@@ -414,6 +414,7 @@
     "toTranscript": "See this sentence in the transcript"
   },
   "convItem": {
+    "timezoneWarning": "The original UTC offset is uncertain. The time shown may be approximate.",
     "media": "Media · ",
     "todos": "{n} to-do | {n} to-dos",
     "untitled": "(Untitled)",
@@ -684,8 +685,8 @@
     "starsEmpty": "Press and hold a sentence to copy it, star it, report a problem or fix who said it",
     "starsAll": "All {n}",
     "starsLess": "Show less",
-    "reports": "Reported problems",
-    "reportsEmpty": "Press and hold a sentence, then Report a problem",
+    "reports": "Reports saved in this account",
+    "reportsEmpty": "No reports saved in this account",
     "older": "Earlier devices ({n})",
     "terms": "Terms",
     "termsSub": "Names, companies, products and jargon, spelled right in transcripts and summaries",
@@ -902,6 +903,7 @@
     "micGaps": "Heard nothing",
     "callsTitle": "Transcription and AI calls",
     "balanceTitle": "ASR balance (StepFun)",
+    "usageSummary": "Measured operations: {operations}. Provider submissions: {attempts}. Retries and fallback can add submissions. These counts do not indicate charges.",
     "noCalls": "No calls yet today",
     "summaries": "Summaries",
     "summariesPending": "Waiting",
@@ -1515,7 +1517,19 @@
     "reportWhat": "What's wrong here?",
     "reportSend": "Send",
     "cancel": "Cancel",
-    "reported": "Reported"
+    "localReport": "Your note and a snapshot of this sentence stay in your account. Assistants with report access can read them.",
+    "saveLocal": "Save report",
+    "reviewPurpose": "The service team uses only the previewed text to investigate recognition errors. No audio, surrounding text or evaluation use. Access ends after {days} days, followed by scheduled cleanup. A separate link allows deletion when you close your account.",
+    "includeSentence": "Include this sentence",
+    "preview": "Description to send",
+    "sentence": "Attached transcript",
+    "consent": "I agree to send the text shown above to the service team.",
+    "sentForReview": "Sent to the service team",
+    "policyFailed": "Could not verify where this report would go. Try again.",
+    "changedSession": "Account changed. Refresh the page and try again.",
+    "reviewAgain": "Review the submission and give permission again.",
+    "submitFailed": "Could not confirm submission. Try again.",
+    "reported": "Saved in your account"
   },
   "terms": {
     "intro": "Put the names, companies, products and jargon you use here: speech recognition listens for them, and summaries and answers fix words that sound like them.",

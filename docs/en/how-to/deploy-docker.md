@@ -59,7 +59,7 @@ If this Bailian key is restricted to specific models in the console, calls to th
 
 ### Time zone
 
-The container uses UTC by default. `.env.example` has `TZ=Asia/Shanghai`: conversation dates and the daily recap time `RECAP_AT` follow this time zone. Delete that line to use UTC.
+The container defaults to UTC. `.env.example` sets the instance zone to `TZ=Asia/Shanghai`. Keep this stable after deployment. Once a client sets an [account time zone](../reference/configuration.md#account-time-zone-and-daily-recap), dates and the daily recap time `RECAP_AT` follow the account zone.
 
 ### Pin an image version
 

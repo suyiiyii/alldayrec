@@ -15,6 +15,7 @@ import logging
 import re
 import time
 
+from alldayrec import account_time
 from alldayrec import ask
 from alldayrec import db
 from alldayrec import sound_events
@@ -44,7 +45,7 @@ class Bad(Exception):
 
 
 def hm(t: str | None) -> str:
-    return t[11:16] if t else "--:--"
+    return account_time.clock().local(t)[0][11:16] if t else "--:--"
 
 
 def day_of(s: str, what: str = "date") -> str:
@@ -108,8 +109,11 @@ def heard(cid: str, s=...) -> str:
 
 def calendar(month: str = "") -> str:
     if not month:
-        rows = db.conn().execute("SELECT substr(start, 1, 7), count(DISTINCT substr(start, 1, 10)), count(*), coalesce(sum(speech_s), 0) "
-                                 "FROM conversations GROUP BY 1 ORDER BY 1 DESC").fetchall()
+        months = {}
+        for d, count, seconds in account_time.clock().counts():
+            days, n, total = months.get(d[:7], (0, 0, 0))
+            months[d[:7]] = (days + 1, n + count, total + seconds)
+        rows = [(m, *values) for m, values in months.items()]
         return "# 每个月\n" + "\n".join(f"- {m}：{d} 天有对话，共 {n} 段，说话 {s / 60:.0f} 分钟" for m, d, n, s in rows)
     if not re.fullmatch(r"\d{4}-\d{2}", month):
         raise Bad(f"month 要写成 YYYY-MM，不是 {month!r}")
@@ -139,6 +143,8 @@ def search(q: str = "", who: str = "", tag: str = "", after: str = "", before: s
     if sort_mode not in ("time", "relevance"):
         raise Bad("sort 只能是 time 或 relevance")
     after, before = day_of(after, "after") if after else "", day_of(before, "before") if before else ""
+    clock = account_time.clock()
+    after, before = clock.boundary(after), clock.boundary(before)
     if sound:
         found, to = sound_events.search(sound, q, tag, who, after, before, limit, local=True, exact=bool(exact))
         cs = [{**b, "sounds": c.get("sounds"), "hits": c.get("hits") or []} for b, c in zip(ask.briefs(found), found)]
@@ -146,14 +152,14 @@ def search(q: str = "", who: str = "", tag: str = "", after: str = "", before: s
         found = db.search(q, tag, who, after, before, limit, local=True, sort=sort_mode, exact=bool(exact))
         cs, to = [{**b, "hits": c.get("hits") or []} for b, c in zip(ask.briefs(found), found)], None
     is_time = not (q and q.strip()) or bool(sound) or bool(exact) or sort_mode == "time"
-    more = (f"（只列了最新的 {limit} 段；更早的：before 设成 {cs[-1]['start']} 再搜）" if len(cs) == limit and is_time else
+    more = (f"（只列了最新的 {limit} 段；更早的：before 设成 {found[-1]['start'][:16]} 再搜）" if len(cs) == limit and is_time else
             f"（按相关度列了前 {limit} 段；可缩小 after/before 时间范围）" if len(cs) == limit else
             f"（这次只查到 {to} 为止；更早的：before 设成 {to} 再搜）" if to else "")
 
     def fmt(c: dict) -> str:
         line = brief(c) + (f"\n  标签：{'、'.join(c['tags'])}" if c.get("tags") else "")
         if c.get("hits"):
-            line += "".join(f"\n  命中：[{h['start'][11:19]}] {h.get('speaker') or 'S?'}: {h['text']}" for h in c["hits"] if h.get("text"))
+            line += "".join(f"\n  命中：[{clock.local(h['start'])[0][11:19]}] {h.get('speaker') or 'S?'}: {h['text']}" for h in c["hits"] if h.get("text"))
         return line
 
     return f"# 搜到 {len(cs)} 段{more}\n" + "\n".join(fmt(c) for c in cs)
@@ -212,7 +218,7 @@ def transcript(id: str) -> str:
     if not c:
         raise Bad("没有这段对话：id 照抄 day / search 结果里的")
     rows = db.conversation_sentences(c)
-    return f"# `{id}` 原文 {len(rows)} 句\n" + summary.transcript(rows, T().media_view and db.summary(id))
+    return f"# `{id}` 原文 {len(rows)} 句\n" + summary.transcript(rows, T().media_view and db.summary(id), display=True)
 
 
 def transcript_at(date: str, start: str, end: str = "", around_s: float | None = None, device: str = "") -> str:
@@ -220,12 +226,18 @@ def transcript_at(date: str, start: str, end: str = "", around_s: float | None =
     window around start, and per-conversation media_view (外放 / 广播) marks."""
     d = day_of(date)
     start_lo, _ = _parse_hms(start)
+    clock = account_time.clock()
+    def wall(part):
+        try:
+            return clock.wall(f"{d}T{part}")
+        except ValueError as exc:
+            raise Bad(str(exc)) from None
     if around_s is not None:
         sec = float(around_s)
         if sec != sec or sec in (float("inf"), float("-inf")) or sec < 0:
             raise Bad(f"around_s 必须是 0 到 {int(db.CONTEXT_WINDOW_MAX_S)} 之间的数")
         sec = min(sec, db.CONTEXT_WINDOW_MAX_S)
-        center_iso = f"{d}T{start_lo}" if len(start_lo) == 8 else f"{d}T{start_lo}:00"
+        center_iso = wall(start_lo if len(start_lo) == 8 else start_lo + ":00")
         if device:
             rs = db.context_window(at=center_iso, device=device, around_s=sec)
             by = {device: rs} if rs else {}
@@ -251,13 +263,13 @@ def transcript_at(date: str, start: str, end: str = "", around_s: float | None =
         dev_note = f"（设备 {device}）" if device else ""
         out = [f"# {d} {start} ±{sec:g}s{dev_note} 原文 {total} 句（最近几分钟还没定稿的不在里面）"]
         for src, rs in by.items():
-            out += ([f"\n## {src or '手机'}"] if len(by) > 1 else []) + [summary.transcript(rs)]
+            out += ([f"\n## {src or '手机'}"] if len(by) > 1 else []) + [summary.transcript(clock.display_rows(rs))]
         return "\n".join(out)
 
     if not end:
         raise Bad("不填 around_s 时要填 end（HH:MM 或 HH:MM:SS）")
     _, end_hi = _parse_hms(end)
-    rows = db.sentences(f"{d}T{start_lo}", f"{d}T{end_hi}", inclusive=True, source=device or None)
+    rows = db.sentences(wall(start_lo), wall(end_hi), inclusive=True, source=device or None)
     db.annotate_media(rows)
     dev_note = f"（设备 {device}）" if device else ""
     out = [f"# {d} {start}-{end}{dev_note} 原文 {len(rows)} 句（最近几分钟还没定稿的不在里面）"]
@@ -265,7 +277,7 @@ def transcript_at(date: str, start: str, end: str = "", around_s: float | None =
     for r in rows:
         by.setdefault(r.get("source"), []).append(r)
     for src, rs in by.items():
-        out += ([f"\n## {src or '手机'}"] if len(by) > 1 else []) + [summary.transcript(rs)]
+        out += ([f"\n## {src or '手机'}"] if len(by) > 1 else []) + [summary.transcript(clock.display_rows(rs))]
     return "\n".join(out)
 
 
@@ -273,11 +285,17 @@ def sounds(date: str, start: str = "00:00", end: str = "23:59") -> str:
     """Each device's minutes of [start, end] of the day as runs of the same sound events (sound_events.runs)."""
     d = day_of(date)
     check_hm(start, end)
-    a, b = sound_events.ms(f"{d}T{start:0>5}"), sound_events.ms(f"{d}T{end:0>5}") + 60000
+    clock = account_time.clock()
+    try:
+        a, b = sound_events.ms(clock.wall(f"{d}T{start:0>5}")), sound_events.ms(clock.wall(f"{d}T{end:0>5}")) + 60000
+    except ValueError as exc:
+        raise Bad(str(exc)) from None
+    def hm(ms):
+        return clock.now(dt.datetime.fromtimestamp(ms / 1000, dt.timezone.utc)).strftime("%H:%M")
     out = [f"# {d} {start}-{end} 的环境声音：模型从声音猜的，每一条都是「可能」，会错；外放的视频和电话也算「有人说话」。没列出的时间没有声音数据（没录，或者还没算）"]
     for x in sound_events.devices(a, b):
         rs = sound_events.runs(x, a, b)
-        out += [f"\n## {x}"] + [f"- {sound_events.hm(r['from'])}-{sound_events.hm(r['to'])} "
+        out += [f"\n## {x}"] + [f"- {hm(r['from'])}-{hm(r['to'])} "
                                 + ("、".join(SOUND_WORDS[e] for e in sound_events.EVENTS if e in r["events"]) or "听得到声音，但不是上面几类")
                                 + (f" `{r['conv']}`" if r["conv"] else "") for r in rs]
     return "\n".join(out) if len(out) > 1 else out[0] + "\n\n这段时间没有声音数据"
@@ -305,23 +323,25 @@ def grep(q: str, after: str = "", before: str = "", limit: int = 30, around: int
         raise Bad("sort 只能是 relevance 或 time")
     after_d = day_of(after, "after") if after else ""
     before_d = day_of(before, "before") if before else ""
-    rs = db.search_sentences(q, after=after_d, before=before_d, limit=limit, sort=sort_mode, exact=bool(exact), local=True)
+    clock = account_time.clock()
+    rs = db.search_sentences(q, after=clock.boundary(after_d), before=clock.boundary(before_d), limit=limit, sort=sort_mode, exact=bool(exact), local=True)
     windows = db.context_windows([r["rowid"] for r in rs], before_n=around, after_n=around)
     is_time = bool(exact) or sort_mode == "time" or (bool(rs) and rs[0].get("match_kind") == "instr")
     more = (f"（只列了最新的 {limit} 句；更早的：before 设成 {rs[-1]['start'][:19]} 再找）" if len(rs) == limit and is_time else
             f"（按相关度列了前 {limit} 句；可缩小 after/before 时间范围）" if len(rs) == limit else "")
+    display = clock.display_rows(rs)
     if around == 0:
         body = "\n".join(
             f"- {r['start'][5:10]} {r['start'][11:19]} {(r['speaker'] or 'S?') + summary.media_suffix(win[0].get('media') if win else None)}：{r['text']}"
             + (f" `{r['conv_id']}`" if r["conv_id"] else "")
-            for r, win in zip(rs, windows)
+            for r, win in zip(display, windows)
         )
     else:
         blocks = []
-        for r, win in zip(rs, windows):
+        for r, win in zip(display, windows):
             cid_tag = f" `{r['conv_id']}`" if r["conv_id"] else ""
             header = f"### {r['start'][5:10]} {r['start'][11:19]}{cid_tag}"
-            blocks.append(header + "\n" + _fmt_window(win, r["start"][:10]))
+            blocks.append(header + "\n" + _fmt_window(clock.display_rows(win), r["start"][:10]))
         body = "\n\n".join(blocks)
     ev = [evidence(r["conv_id"], {"id": r["id"], "speaker": r["speaker"]}, r["text"], r["start"]) for r in rs]
     win_struct = [
@@ -345,7 +365,7 @@ def grep(q: str, after: str = "", before: str = "", limit: int = 30, around: int
 
 
 def todos(after: str = "", before: str = "", owner: str = "") -> str:
-    today = dt.date.today()
+    today = account_time.clock().now().date()
     after = day_of(after or (today - dt.timedelta(days=6)).isoformat(), "after")
     before = day_of(before or (today + dt.timedelta(days=1)).isoformat(), "before")
     ts, closed = ask.t_todos(after, before, owner), db.closed_todos()
@@ -355,7 +375,7 @@ def todos(after: str = "", before: str = "", owner: str = "") -> str:
 
 
 def due() -> str:
-    ts = db.due_todos(dt.date.today().isoformat())
+    ts = db.due_todos(account_time.clock().now().date().isoformat())
     return f"# 今天和以前到期、还没标记的待办 {len(ts)} 条（结果未知）\n" + "\n".join(
         f"- {t['due_date']} 到期 {todo({**t, 'owner': '我'})} `{t['conv']}`" for t in ts)
 

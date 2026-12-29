@@ -155,7 +155,7 @@ type: reference
 
 | 方法 | 说明 | 参数 |
 |---|---|---|
-| `GET` | The ASR and LLM calls since `since`, by kind and engine (db.calls), and the StepFun balance (db.balance). | `since` (query, string) |
+| `GET` | Calls, measured operations and provider submissions since the requested boundary. | `since` (query, string) |
 
 ### `/api/perf`
 
@@ -231,6 +231,13 @@ type: reference
 |---|---|---|
 | `GET` | Tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | — |
 | `PUT` | Update tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | body: JSON object |
+
+### `/api/timezone`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `GET` | Return this account's time zone and the instance zone used to interpret offset-free timestamps. | — |
+| `PUT` | Set this account's IANA time zone. | body: JSON object |
 
 ### `/api/sentences`
 
@@ -690,6 +697,13 @@ type: reference
 | 方法 | 说明 | 参数 |
 |---|---|---|
 | `GET` | Every 上报问题, the newest first: the note, the page, the row as it read then (row), the closed conversation that holds its start (none: it goes on, then going, or its words made none). | — |
+
+### `/api/recognition-feedback`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `GET` | Choose local storage or preview an optional text recipient's purpose, retention and one-use grant. | — |
+| `POST` | Send the approved note and optional single sentence. | body: JSON object |
 
 ### `/api/sentences/{sid}/speaker`
 

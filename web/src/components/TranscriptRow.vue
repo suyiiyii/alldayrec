@@ -60,7 +60,7 @@ const press = useLongPress((x, y) => menu?.(row, x, y));
           :name="player.failed.has(row.id) ? 'x' : player.playing === row.id ? 'square' : 'play'"
           :size="14"
         /></button
-      >{{ hhmmss(row.start) }}
+      >{{ hhmmss(row.start_local ?? row.start) }}
     </div>
     <div class="spk" :class="{ me: row.speaker === '我' }">
       <template v-if="now && !row.speaker">{{ t("transcriptRow.speaking") }}</template>

@@ -14,13 +14,23 @@ from alldayrec import qwen_asr
 
 MODEL = "qwen-audio-3.1-asr-flash-streaming"
 URL = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
-FRAME = 32000  # bytes a message: 1 s of 16 kHz int16
+PCM_BYTES_PER_S = 16_000 * 2  # 16 kHz int16
+FRAME = PCM_BYTES_PER_S  # bytes in one message
+
+
+def usage(session, duration):
+    """A refused run-task has no audio. Count only PCM frames handed off on the accepted session."""
+    return dict(attempts=getattr(session, "attempts", None), sent_s=getattr(session, "sent_seconds", duration))
 
 
 class Session:
     """One recognition task: send(pcm) as the audio comes, finish() when no more comes; results() yields each sentence
     as it changes, {start_ms, end_ms, text, final}, ms since the first sample sent, until the task has finished.
     Raises on task-failed and on a connection closed before the task finished."""
+
+    def __init__(self):
+        self.attempts = []
+        self.sent_seconds = 0.0
 
     async def __aenter__(self):
         return await asr.hinted("qwen-stream", URL, self.start, qwen_asr.HOTWORDS, qwen_asr.fits)  # the file job's hotwords
@@ -30,10 +40,12 @@ class Session:
         # no permessage-deflate: PCM hardly compresses, and deflating a page's first 300 s in one send held the event loop up to 0.76 s
         self.ws = await websockets.connect(URL, additional_headers={"Authorization": f"Bearer {os.environ['DASHSCOPE_API_KEY']}"}, max_size=None,
                                            compression=None)
-        await self.ws.send(json.dumps({"header": {"action": "run-task", "task_id": self.task, "streaming": "duplex"}, "payload": {
+        request = json.dumps({"header": {"action": "run-task", "task_id": self.task, "streaming": "duplex"}, "payload": {
             "task_group": "audio", "task": "asr", "function": "recognition", "model": MODEL,
             "parameters": {"format": "pcm", "sample_rate": 16000, "language_hints": ["zh", "en"],
-                           **({"vocabulary": dict.fromkeys(words, qwen_asr.WEIGHT)} if words else {})}, "input": {}}}))
+                           **({"vocabulary": dict.fromkeys(words, qwen_asr.WEIGHT)} if words else {})}, "input": {}}})
+        self.attempts.append("qwen-stream")
+        await self.ws.send(request)
         m = json.loads(await self.ws.recv())
         if m["header"]["event"] != "task-started":
             await self.ws.close()
@@ -45,7 +57,9 @@ class Session:
 
     async def send(self, pcm: bytes):
         for k in range(0, len(pcm), FRAME):
-            await self.ws.send(pcm[k:k + FRAME])
+            packet = pcm[k:k + FRAME]
+            await self.ws.send(packet)
+            self.sent_seconds += len(packet) / PCM_BYTES_PER_S
 
     async def finish(self):
         await self.ws.send(json.dumps({"header": {"action": "finish-task", "task_id": self.task, "streaming": "duplex"}, "payload": {"input": {}}}))

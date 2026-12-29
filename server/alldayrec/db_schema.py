@@ -295,6 +295,15 @@ CREATE TABLE IF NOT EXISTS calls (            -- every ASR and LLM call: how it 
     audio_s REAL, sent_s REAL,                -- ASR: the window, and what was sent of it (silences squeezed)
     prompt_tokens INTEGER, completion_tokens INTEGER);
 CREATE INDEX IF NOT EXISTS calls_at ON calls(at);
+-- Written atomically with the legacy calls row. No audio, prompt,
+-- response, HTTP headers, or account identifiers. Retain legacy insert compatibility.
+CREATE TABLE IF NOT EXISTS call_usage (
+    id TEXT PRIMARY KEY, operation TEXT NOT NULL, at_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL, engine TEXT NOT NULL, attempts INTEGER NOT NULL CHECK(attempts >= 0),
+    providers TEXT NOT NULL, ok INTEGER NOT NULL, latency_ms INTEGER NOT NULL,
+    audio_ms INTEGER, sent_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER);
+CREATE INDEX IF NOT EXISTS usage_by_time ON call_usage(at_ms,operation);
+
 CREATE TABLE IF NOT EXISTS balances (at TEXT NOT NULL, provider TEXT NOT NULL, cny REAL NOT NULL);  -- a prepaid account, hourly
 -- what the server spent (perf.py), kept perf.KEEP_DAYS. The process's own (stalls, samples): in the first tenant's store
 CREATE TABLE IF NOT EXISTS perf_stalls (      -- the event loop held up (monitor.loop_stalls): a row per log line, at its end;
