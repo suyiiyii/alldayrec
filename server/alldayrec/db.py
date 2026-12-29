@@ -2955,9 +2955,9 @@ def add_call(kind: str, engine: str, device: str | None, ms: int, error: str | N
                    int(error is None), ms, millis(audio_s), millis(sent_s), prompt_tokens, completion_tokens))
 
 
-def usage_totals(start_ms: int, end_ms: int | None = None) -> dict:
+def usage_totals(start_ms: int, end_ms: int | None = None, *, connection: sqlite3.Connection | None = None) -> dict:
     """All operations in this tenant's measured interval. Do not extrapolate counts from legacy records."""
-    row = conn().execute(
+    row = (connection if connection is not None else conn()).execute(
         "SELECT COUNT(DISTINCT operation), COUNT(*), COALESCE(SUM(attempts),0), COALESCE(SUM(1-ok),0),"
         " COALESCE(SUM(sent_ms * CASE WHEN engine IN ('qwen-stream','volc') THEN min(1,attempts) ELSE attempts END),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),"
         " MIN(at_ms), MAX(at_ms) FROM call_usage WHERE at_ms>=? AND at_ms<?",

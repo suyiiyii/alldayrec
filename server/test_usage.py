@@ -98,3 +98,18 @@ def test_rate_limited_ask_retries_one_logical_turn(configured, monkeypatch):
     anyio.run(ask.call, [])
     stats = db.usage_totals(0)
     assert (stats["operations"], stats["attempts"], stats["calls"], stats["input_tokens"]) == (1,2,2,8)
+
+
+def test_usage_operator_read_only_calendar_range(configured):
+    import sqlite3
+    from contextlib import closing
+
+    db.add_call("voice", "qwen-stream", None, 5, sent_s=2.5, attempts=["first", "second"])
+    first = db.usage_totals(0)
+    assert first["submitted_ms"] == 2500 and first["attempts"] == 2
+    stamp = first["first_ms"]
+    with closing(sqlite3.connect(configured.db.as_uri() + "?mode=ro", uri=True)) as source:
+        db.open_db(configured.data / "second.db")
+        assert not db.usage_totals(0)["operations"]
+        assert db.usage_totals(stamp, stamp + 1, connection=source) == first
+        assert not db.usage_totals(0, stamp, connection=source)["calls"]
