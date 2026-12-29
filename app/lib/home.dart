@@ -18,6 +18,7 @@ import 'connection.dart';
 import 'debug_server.dart';
 import 'find_recorders_page.dart';
 import 'l10n/app_localizations.dart';
+import 'live_summary_push.dart';
 import 'page_widgets.dart';
 import 'add_recorder_page.dart';
 import 'pause_button.dart';
@@ -399,6 +400,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             : AccountSession(server: s.server, accessToken: s.token));
         // A cold start can follow a kill between saving credentials and selecting the native queue.
         await _sessions.syncRecorder(s);
+        unawaited(LiveSummaryPushBridge.instance.notifyGlanceChanged(s.glance));
+        unawaited(LiveSummaryPushBridge.instance.syncFromNative(deviceId: s.device, appVersion: version));
       }
       if (!mounted || !identical(installed, _installedAdapter)) return;
       setState(() => settings = s);
@@ -1049,6 +1052,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (!_sessions.owns(_adapter.currentSession)) return _clearAccount();
     await _sessions.syncRecorder(s);
     await Recorder.glance(s.glance);
+    if (!s.glance || reason != WebCleanupReason.none) {
+      await Recorder.clearLiveSummary();
+    }
+    unawaited(LiveSummaryPushBridge.instance.notifyGlanceChanged(s.glance));
+    unawaited(LiveSummaryPushBridge.instance.syncFromNative(deviceId: s.device, appVersion: version));
     if (reason != WebCleanupReason.none) {
       webPerf.setEnabled(false, persist: true);
       await _clearWebSession();
@@ -1081,6 +1089,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
     resetRecorderView();
     await Recorder.account('', '', uploadToken: '');
+    await Recorder.glance(false);
+    await Recorder.clearLiveSummary();
+    await LiveSummaryPushBridge.instance.notifyAccountCleared();
     s.server = '';
     s.token = '';
     s.uploadToken = '';
@@ -1125,6 +1136,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (sessionChanged) _sessions.bind(_currentSession());
     await _sessions.syncRecorder(s);
     await Recorder.glance(s.glance);
+    if (!s.glance || sessionChanged) {
+      await Recorder.clearLiveSummary();
+    }
+    unawaited(LiveSummaryPushBridge.instance.notifyGlanceChanged(s.glance));
+    if (sessionChanged) {
+      unawaited(LiveSummaryPushBridge.instance.syncFromNative(deviceId: s.device, appVersion: version));
+    }
     if (reason != WebCleanupReason.none) {
       webPerf.setEnabled(false, persist: true);
       await _clearWebSession();
@@ -1435,6 +1453,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       case AppLink.upload:
         Navigator.popUntil(context, (r) => r.isFirst);
         _open(l.upload, UploadPage(settings: s));
+      case AppLink.conversation:
+        final convId = appLinkConversationId(raw);
+        if (convId == null) return;
+        Navigator.popUntil(context, (r) => r.isFirst);
+        unawaited(_ensureTabLoaded(0, path: '/c/${Uri.encodeComponent(convId)}', trigger: 'deep_link'));
+        _show(0);
     }
   }
 

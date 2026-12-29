@@ -1,6 +1,8 @@
 // Native recorder bridge and process-wide BLE link hold.
 import 'package:flutter/services.dart';
 
+import 'live_summary_push.dart';
+
 bool validServer(String server) {
   final uri = Uri.tryParse(server);
   return uri != null && (uri.scheme == 'https' || uri.scheme == 'http') &&
@@ -90,22 +92,55 @@ class Recorder {
   static Future<void> pause(int s) => _ch.invokeMethod('pause', {'s': s});  // 0: record again
   /// 设置 › 锁屏显示对话内容: the conversation on the lock screen and the notification's public version too.
   static Future<void> glance(bool on) => _ch.invokeMethod('glance', {'on': on});
-  /// A Live Activity tap: the native side delivers alldayrec://live|device|upload while the app runs.
+
+  /// Immediately dismiss any active Live Activity or silent live-summary notification.
+  static Future<void> clearLiveSummary() async {
+    try {
+      await _ch.invokeMethod<void>('clearLiveSummary');
+    } on MissingPluginException {
+      // Older native host without explicit live-summary dismissal.
+    }
+  }
+
+  /// Fetch any native silent-push tokens generated before Flutter attached.
+  static Future<List<Map<Object?, Object?>>> pushTokens() async {
+    try {
+      final raw = await _ch.invokeListMethod<dynamic>('pushTokens');
+      if (raw == null) return const [];
+      return raw.whereType<Map<Object?, Object?>>().toList(growable: false);
+    } on MissingPluginException {
+      return const [];
+    }
+  }
+
+  static void Function(String link)? _onDeepLink;
+
+  /// Listen for native-to-Flutter calls on `live_record/recorder` (`deepLink` and `pushToken`).
   static void listenLinks(void Function(String link) onLink) {
-    _ch.setMethodCallHandler((call) async {
-      if (call.method == 'deepLink') {
-        final raw = call.arguments is String ? call.arguments as String : null;
-        String? pending;
-        try {
-          pending = await takeLink();
-        } on Object {
-          pending = null;
-        }
-        final link = pending != null && pending.isNotEmpty ? pending : raw;
-        if (link != null && link.isNotEmpty) onLink(link);
+    _onDeepLink = onLink;
+    _ch.setMethodCallHandler(_handleNativeCall);
+  }
+
+  static Future<Object?> _handleNativeCall(MethodCall call) async {
+    if (call.method == 'deepLink') {
+      final raw = call.arguments is String ? call.arguments as String : null;
+      String? pending;
+      try {
+        pending = await takeLink();
+      } on Object {
+        pending = null;
       }
+      final link = pending != null && pending.isNotEmpty ? pending : raw;
+      if (link != null && link.isNotEmpty) _onDeepLink?.call(link);
       return null;
-    });
+    }
+    if (call.method == 'pushToken' && call.arguments is Map) {
+      await LiveSummaryPushBridge.instance.onNativeTokenEvent(
+        (call.arguments as Map).cast<Object?, Object?>(),
+      );
+      return null;
+    }
+    return null;
   }
   /// A link that arrived before Flutter was listening (cold start); null when there is none.
   static Future<String?> takeLink() async => _ch.invokeMethod<String>('takeLink');
