@@ -43,7 +43,7 @@ const when = computed(() =>
 </script>
 
 <template>
-  <details class="card recap" :open="open">
+  <details v-if="hasRecap" class="card recap" :open="open">
     <summary>
       <span class="meta"
         ><Icon class="chev" name="chevron-right" :size="14" />{{ when }} ·
@@ -52,34 +52,32 @@ const when = computed(() =>
       >
       <div v-if="recap.headline" class="title">{{ labelText(recap.headline) }}</div>
     </summary>
-    <template v-if="hasRecap">
-      <ul v-if="recap.highlights.length">
-        <li v-for="(h, i) in recap.highlights" :key="i">
-          <RouterLink v-if="h.conv" :to="link(h.conv, h.at)"
-            >{{ labelText(h.text, h.participants)
-            }}<Icon class="go" name="chevron-right" :size="16" /></RouterLink
-          ><template v-else>{{ labelText(h.text, h.participants) }}</template>
+    <ul v-if="recap.highlights.length">
+      <li v-for="(h, i) in recap.highlights" :key="i">
+        <RouterLink v-if="h.conv" :to="link(h.conv, h.at)"
+          >{{ labelText(h.text, h.participants)
+          }}<Icon class="go" name="chevron-right" :size="16" /></RouterLink
+        ><template v-else>{{ labelText(h.text, h.participants) }}</template>
+      </li>
+    </ul>
+    <RouterLink v-if="autoLine" class="auto" to="/todos">{{ autoLine }}</RouterLink>
+    <template v-if="todos.length">
+      <div class="sub">{{ t("recapCard.mine") }}</div>
+      <ul class="todos">
+        <TodoItem v-for="x in todos" :key="x.id ?? x.text" :t="x" />
+      </ul>
+    </template>
+    <template v-if="recap.people.length">
+      <div class="sub">{{ t("recapCard.people") }}</div>
+      <ul>
+        <li v-for="p in recap.people" :key="p.who">
+          {{ t("recapCard.person", { who: p.who, note: p.note }) }}
         </li>
       </ul>
-      <RouterLink v-if="autoLine" class="auto" to="/todos">{{ autoLine }}</RouterLink>
-      <template v-if="todos.length">
-        <div class="sub">{{ t("recapCard.mine") }}</div>
-        <ul class="todos">
-          <TodoItem v-for="x in todos" :key="x.id ?? x.text" :t="x" />
-        </ul>
-      </template>
-      <template v-if="recap.people.length">
-        <div class="sub">{{ t("recapCard.people") }}</div>
-        <ul>
-          <li v-for="p in recap.people" :key="p.who">
-            {{ t("recapCard.person", { who: p.who, note: p.note }) }}
-          </li>
-        </ul>
-      </template>
     </template>
     <details v-if="index.length" class="index" :open="!recap.headline">
       <summary>
-        <Icon class="chev" name="chevron-right" :size="12" />{{ t("recapCard.index", index.length) }}
+        <Icon class="chev" name="chevron-right" :size="12" />{{ t("recapCard.dayIndex") }}
       </summary>
       <ul class="dir">
         <li v-for="e in index" :key="e.id">
@@ -95,6 +93,26 @@ const when = computed(() =>
         </li>
       </ul>
     </details>
+  </details>
+  <details v-else-if="index.length" class="card recap" :open="open">
+    <summary>
+      <span class="meta"
+        ><Icon class="chev" name="chevron-right" :size="14" />{{ t("recapCard.index", index.length) }}</span
+      >
+    </summary>
+    <ul class="dir">
+      <li v-for="e in index" :key="e.id">
+        <RouterLink class="conv" :to="link(e.id, e.start)">
+          <span class="time">{{ hhmm(e.start) }}</span>
+          <span class="ctitle">{{ labelText(e.title || t("conv.untitled"), e.participants) }}</span>
+        </RouterLink>
+        <ul v-if="e.topics.length" class="topics">
+          <li v-for="(tp, i) in e.topics" :key="i">
+            <RouterLink :to="link(e.id, tp.at || e.start)">{{ labelText(tp.title, e.participants) }}</RouterLink>
+          </li>
+        </ul>
+      </li>
+    </ul>
   </details>
 </template>
 
