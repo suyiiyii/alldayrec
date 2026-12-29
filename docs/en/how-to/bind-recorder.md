@@ -16,6 +16,11 @@ A BLE recorder (such as [LR-P3](../reference/hardware.md)) has to be bound to a 
 
 When the list marks a recorder "已绑定其他手机" (Bound to another phone), you can tap **强制绑定** (Force bind): the recorder binds to this phone, and the previous phone can no longer connect to it. When it is marked "正连着其他手机" (Connected to another phone), first unbind it on that phone, or turn off that phone's Bluetooth.
 
+## Find nearby recorders, aliases, and OTA updates
+
+- **Find nearby recorders**: from the **录音设备** (Recorder) page, open **Find nearby recorders** to locate nearby open-source recorders by signal strength, trigger LED flash or buzzer ring (on models with a buzzer), and set custom aliases.
+- **BLE firmware updates (OTA) and low-battery guard**: firmware updates run over BLE from **录音设备 › 固件更新** (Recorder › Firmware update), with live progress on the iPhone lock screen and Dynamic Island. Below 20% battery, the app blocks OTA by default to prevent mid-update power loss (with an explicit override if needed). Open-source recorders sync audio and receive firmware updates over BLE; USB is used for charging and CDC serial logs.
+
 ## Unbind
 
 On the **录音设备** page, tap **解除绑定** (Unbind).

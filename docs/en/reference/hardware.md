@@ -15,15 +15,17 @@ The iPhone app and the Android app (1.5.5 and later) also connect to a Feishu re
 | Model | Board | Firmware variant (`lr.sh`) |
 |---|---|---|
 | `LR-X1` | Seeed XIAO nRF52840 Sense (built-in mic) + SD module + battery | `sdmod` |
-| `LR-P3` | ProMicro nRF52840 (nice!nano compatible) + SD module + PDM mic (SEL to 3V) + slide switch + battery, fly-wired and closed in a 3D-printed case | `promicro-p3` |
+| `LR-P3` | Pro Micro nRF52840 (nice!nano V2 compatible) + SD module + PDM mic (SEL to 3V) + slide switch + battery, fly-wired and closed in a 3D-printed case | `promicro-p3` |
 
-Each device's Bluetooth name is its model plus the last two bytes of its identity address, like `LR-P3-XXXX`. The address belongs to the chip, so flashing firmware doesn't change it.
+- **Smaller card-shaped recorder (in development)**: our own board with onboard storage, a buzzer and a button; the firmware already supports our newer in-house recorder boards. Model name, parts list and build notes will be published after first-article testing.
+
+Each device's Bluetooth name is its model plus the last two bytes of its identity address, like `LR-P3-XXXX`. The address belongs to the chip, so flashing firmware doesn't change it. In the app you can find nearby recorders, flash or ring them (on models with a buzzer), and set custom aliases.
 
 ## LR-P3 parts
 
 | Part | Model / spec |
 |---|---|
-| Board | ProMicro nRF52840 (nice!nano v2 clone) |
+| Board | Pro Micro nRF52840 (nice!nano V2 compatible) |
 | SD module | 3.3 V mini TF card module; a 2 GB SDSC card is enough, and the firmware reads only FAT32 or exFAT |
 | Microphone | PDM microphone board WMM7040DTHN0 (SEL to 3V) |
 | Battery | 602030 300 mAh lithium battery (with its own protection board) |
@@ -41,4 +43,4 @@ Each device's Bluetooth name is its model plus the last two bytes of its identit
 
 Build it with nRF Connect SDK v2.7.0, e.g. `./lr.sh build promicro-p3`, `./lr.sh flash promicro-p3`. On a newly soldered board, flash [`firmware/selftest`](https://github.com/suyiiyii/alldayrec/tree/main/firmware/selftest) first and run the full self-test. The firmware started from the [Omi](https://github.com/BasedHardware/omi) devkit.
 
-The app's **录音设备 › 固件更新** (Recorders › Firmware update) lists the firmware released on the server for this model; it upgrades only when you tap one.
+The app's **录音设备 › 固件更新** (Recorders › Firmware update) lists the firmware released on the server for this model and updates over BLE OTA when tapped (blocked below 20% battery by default with an explicit override; iPhone lock screen and Dynamic Island show live progress). USB is used for charging and CDC serial logs.

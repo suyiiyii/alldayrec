@@ -47,7 +47,7 @@ As of 2026-10-26. "No" means no published source code or way to host it yourself
 
 - <a href="../../demo/" target="_self">Try the demo</a>: made-up data; the timeline, conversations and the Live page open right away.
 - [Your first transcript](../tutorial/first-run.md): run the server with Docker and see the first transcript on the web page.
-- [How to install and connect the phone app](../how-to/install-app.md): the Android APK, or the iOS app from the App Store.
+- [How to install and connect the phone app](../how-to/install-app.md): install from the App Store, Google Play, or GitHub Releases APK.
 - For DingTalk A1, Plaud, Bee and Omi, see [What AllDayRec is](./intro.md#how-it-compares).
 
 [^xlq]: [GeekPark, OPPO AI 心力球 hands-on (2026-10-16; weight, battery, pickup, voiceprint, Today / Projects / Awareness, text only, PCC private cloud, WeChat and Feishu Q&A, MCP, supported phones), Chinese](https://www.geekpark.net/news/372428)

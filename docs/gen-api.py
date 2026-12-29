@@ -81,7 +81,7 @@ type: reference
 
 ## 认证
 
-- 除了 `GET /api/health`，每个请求都要带一个租户的 token：请求头 `Authorization: Bearer <token>`，或者 cookie `token`。
+- 除了 `GET /api/health`（以及自定义 `AuthProvider` / `VoiceprintPolicyProvider` 显式声明的公开路径），每个请求都要带一个租户的 token：请求头 `Authorization: Bearer <token>`，或者 cookie `token`；集成方也可通过 `auth.install_provider()` 注入自定义鉴权与最小权限 scope 检查（未授权返回 403 / WebSocket 4403）。
 - 任何一个 GET 页面带上 `?token=<token>` 打开一次，服务器会设置一年有效的 cookie，再 303 跳转到去掉 token 的地址。
 - 没有有效 token：HTTP 返回 401，WebSocket 以 4401 关闭。
 - `tenants.json` 里只有一个租户、且它的 token 为空时，不做认证。
@@ -90,7 +90,7 @@ type: reference
 ## 不在下表里的
 
 - 请求体是原始字节、不在 OpenAPI 里的：`POST /api/chunks` 的请求体是一个完整的音频文件，`POST /api/firmware` 的请求体是一个固件包。
-- 返回的内容：表里只有请求。上传录音时用到的两个：`POST /api/chunks` 返回 `{{"seconds": 这块的秒数, "slice": {{…}}}}`，`GET /api/client-config` 返回 `{{"slice": {{…}}}}`。`slice` 是 App 现在每块音频该切的秒数（`foreground`、`background`、`screenOff`）；实时页 `/live` 开着时，`background` 和 `screenOff` 不超过 `SLICE_WATCHED_S`（见[配置](./configuration.md)）。
+- 返回的内容：表里只有请求。上传录音时用到的两个：`POST /api/chunks` 返回 `{{"seconds": 这块的秒数, "slice": {{…}}}}`，`GET /api/client-config` 返回 `{{"slice": {{…}}, "client_perf": <布尔值>}}`。`slice` 是 App 现在每块音频该切的秒数（`foreground`、`background`、`screenOff`）；实时页 `/live` 开着时，`background` 和 `screenOff` 不超过 `SLICE_WATCHED_S`（见[配置](./configuration.md)）。
 - `GET /ws`：WebSocket，服务器向网页推送这个租户的更新。
 - `GET /api/ask/voice/ws`：WebSocket，说出的问题边说边识别。网页发二进制消息（16 kHz 单声道 int16 PCM，小端，约每 0.1 秒一块），松手时发 `{{"type": "end"}}`（可带 `diag`：麦克风的采样率、帧数、电平等，只进服务器日志，不含声音），要取消就直接关掉连接（关闭原因写进日志和调用记录）；服务器推回 `{{"type": "partial", "text"}}`（到目前为止听到的字），最后一条 `{{"type": "final", "text"}}`（没听到字时为空）或 `{{"type": "error", "error"}}`，然后关闭。最多 60 秒音频。
 - 网页本身的路由（`/`、`/live`、`/conversations` 等）和 `/assets/*`，见[网页与 App](./web-and-app.md)。
@@ -115,7 +115,7 @@ the server's OpenAPI. Each description is the first sentence of the endpoint fun
 
 ## Authentication
 
-- Every request except `GET /api/health` needs a tenant's token: the header `Authorization: Bearer <token>`, or the cookie `token`.
+- Every request except `GET /api/health` (and any public paths declared by a plugged `AuthProvider` / `VoiceprintPolicyProvider`) needs a tenant's token: the header `Authorization: Bearer <token>`, or the cookie `token`. External deployments can also register a custom `AuthProvider` via `auth.install_provider()` with least-privilege scope enforcement (403 / WebSocket 4403 on unauthorized routes).
 - Open any GET page once with `?token=<token>`: the server sets a cookie valid for a year and redirects (303) to the address without the token.
 - Without a valid token, HTTP answers 401 and a WebSocket is closed with 4401.
 - When `tenants.json` has a single tenant whose token is empty, there is no authentication.
@@ -124,7 +124,7 @@ the server's OpenAPI. Each description is the first sentence of the endpoint fun
 ## Not in the tables
 
 - Bodies of raw bytes, which OpenAPI does not describe: the body of `POST /api/chunks` is one whole audio file, the body of `POST /api/firmware` a firmware package.
-- What the endpoints answer: the tables give only the requests. The two used when uploading audio: `POST /api/chunks` answers `{{"seconds": the piece's seconds, "slice": {{…}}}}`, `GET /api/client-config` answers `{{"slice": {{…}}}}`. `slice` holds the seconds per piece the apps cut now (`foreground`, `background`, `screenOff`); while the 实时 (Live) page `/live` is open, `background` and `screenOff` are at most `SLICE_WATCHED_S` (see [Configuration](./configuration.md)).
+- What the endpoints answer: the tables give only the requests. The two used when uploading audio: `POST /api/chunks` answers `{{"seconds": the piece's seconds, "slice": {{…}}}}`, `GET /api/client-config` answers `{{"slice": {{…}}, "client_perf": <bool>}}`. `slice` holds the seconds per piece the apps cut now (`foreground`, `background`, `screenOff`); while the 实时 (Live) page `/live` is open, `background` and `screenOff` are at most `SLICE_WATCHED_S` (see [Configuration](./configuration.md)).
 - `GET /ws`: a WebSocket on which the server pushes the tenant's updates to the web pages.
 - `GET /api/ask/voice/ws`: a WebSocket that hears a spoken question while it is said. The page sends binary messages (16 kHz mono int16 PCM, little-endian, a block about every 0.1 s) and `{{"type": "end"}}` when the user lets go (optionally with `diag`: the microphone's rate, frames, levels and such, for the server log only, never the sound), or just closes the socket to drop it (the close reason goes to the log and the calls table); the server pushes `{{"type": "partial", "text"}}` (the words so far), then one `{{"type": "final", "text"}}` (empty when nothing was heard) or `{{"type": "error", "error"}}`, and closes. 60 seconds of audio at most.
 - The web app's own routes (`/`, `/live`, `/conversations` and so on) and `/assets/*`: see [Web pages and app settings](./web-and-app.md).

@@ -4,22 +4,20 @@ type: explanation
 
 # 架构与数据流
 
-AllDayRec 是一个 Python 服务器加几个客户端。音频从录音设备或手机进来，服务器在本机做语音检测和声纹，语音识别用云端或本机引擎，摘要交给你配置的大模型，结果存进 SQLite，原始录音一直留在磁盘上。
+AllDayRec 是一个 Python 服务器加多个客户端。音频从开源录音设备、飞书录音豆、手机 App、浏览器或导入文件进来，服务器在本机完成语音检测、固定电平校准和声纹识别，结合你自选的云端或本机 ASR 与大模型，输出 L1+S1+L2 分层对话、待办、`persona_v2` 人物档案和每日回顾；结果存进 SQLite（支持 FTS5 二元组全文检索），原始录音可按需长期留存、按对话 Opus 封存或按四档策略自动清理。
 
-<a class="only-light" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-name-20261026.png">
+<a class="only-light" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261229.png">
 <picture>
-  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-light-name-20261026.png">
-  <img alt="架构图：开源录音设备、飞书录音豆和手机麦克风经手机 App 上传，浏览器的 /record 页直接上传；自部署服务器先存下音频，再做语音检测、语音识别、认人，大模型写摘要；网页、MCP 和命令行读取结果" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-name-20261026.png">
+  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按对话 Opus 封存与留存治理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、Todo Gate、persona_v2 与 FTS5 索引；Web、App、远程 MCP 与 CLI 共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261229.png">
 </picture>
 </a>
-<a class="only-dark" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-name-20261026.png">
+<a class="only-dark" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-20261229.png">
 <picture>
-  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-dark-name-20261026.png">
-  <img alt="架构图：开源录音设备、飞书录音豆和手机麦克风经手机 App 上传，浏览器的 /record 页直接上传；自部署服务器先存下音频，再做语音检测、语音识别、认人，大模型写摘要；网页、MCP 和命令行读取结果" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-name-20261026.png">
+  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按对话 Opus 封存与留存治理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、Todo Gate、persona_v2 与 FTS5 索引；Web、App、远程 MCP 与 CLI 共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-20261229.png">
 </picture>
 </a>
 
-图的源文件是 [`docs/diagrams/architecture.drawio`](https://github.com/suyiiyii/alldayrec/blob/main/docs/diagrams/architecture.drawio)，用 draw.io 打开编辑。
+架构图矢量源文件位于 `assets` 分支的 `svg/architecture-wide-zh-{light,dark}-20261229.svg`（历史草图见 [`docs/diagrams/architecture.drawio`](https://github.com/suyiiyii/alldayrec/blob/main/docs/diagrams/architecture.drawio)）。
 
 ## 组成部分
 
@@ -61,16 +59,26 @@ AllDayRec 是一个 Python 服务器加几个客户端。音频从录音设备�
 
 本地引擎和云端引擎的准确率对比见[语音识别评测](./asr-benchmark.md)。
 
-## 认人
+## 认人与声纹留存清除
 
-声纹模型 ReDimNet2 在本机 CPU 上跑。服务器认得出「我」（录音者本人），在一段对话里把其他人分成 S1、S2…；太短、认不出来的句子标成 S?。你在网页上给某个标签起了名字，之后的对话里同一个声音就会被认出来。
+声纹模型 ReDimNet2 B6 在本机 CPU（或独立 `--infer` 节点）上运行，聚类采用纯 NumPy 实现（不依赖 `scipy` / `scikit-learn`）。服务器认得出「我」（录音者本人），在一段对话里把其他人分成 `S1`、`S2`…；太短或听成音乐的句子标成 `S?`。你在网页上给某个标签起了名字，之后的对话里同一个声音就会被认出来。
+
+声纹与人物目录在数据库里物理分离（`server/alldayrec/voiceprints.py`）：
+
+- **纯文本目录与声纹分表**：纯文本联系人元数据保存在 `contacts`（零生物特征）；生物特征向量保存在 `voiceprint_vault`（绑定模型版本 `redimnet2-b6`，对 `(name, role, model_version, source_conv_id)` 强制单对话最多一票，防止单场长会扭曲某人的均值声纹）。
+- **单人清晰片段确认与降噪**：服务端提供 `/api/voiceprints/state`（学习状态 `disabled | geo_blocked | collecting | ready_to_confirm | active`）、`/api/voiceprints/clips`（近 48 小时已结束对话的清晰单人片段，供确认卡片试听）、`/api/voiceprints/clips/skip`（跳过自动退避）与 `/api/voiceprints/ignore`（将电视/播客等高频非人声标为 `ignored`，不再反复弹窗）。
+- **精准撤票与一键清空**：单对话硬删除会自动回调 `retract_conversation`，仅撤回该对话贡献的声纹投票并重算受影响人物；`DELETE /api/voiceprints` 可一键原子清除全部生物特征表（`voiceprint_vault`、`voices`、`apart`、`seg_emb`、`enrolled`、`people`、`people_samples`）、`owner-redimnet2.npz` 及本地 `voices/clips/` 音频片段，同时完整保留 `contacts`、对话、摘要、待办与纯文本档案。
+- **可插拔声纹策略钩子**：`VoiceprintPolicyProvider`（默认 `AllowAllVoiceprintPolicy`，对自托管全部放行）允许二次集成方按租户或请求头注入跨日声纹读写、远程 `/embed` 与策略开关控制，无需在公开核心硬编码外部规则。
 
 ## 计算接口
 
 声纹、音乐检测和换人检测（pyannote，找一句话里换人的位置）是服务器里最重的三项计算，都放在同一个计算接口后面（`server/alldayrec/compute.py` 的 `Compute`）。接口只收 16 kHz 的 int16 采样，返回声纹向量、「是不是音乐」或一段 10 秒音频的逐帧说话人概率，不读数据库，不读音频文件，也不知道是哪个租户的数据。
 
 - **默认在进程内计算**：不设 `INFER_URL` 时，服务器自己用 onnxruntime 算，和以前完全一样。
-- **独立推理服务**：用同一个命令加参数启动的 `alldayrec --infer` 只提供这三项计算，可以部署在另一台机器上，比如有空闲 CPU 或 GPU 的机器。服务器设了 `INFER_URL` 和 `INFER_TOKEN` 后，把采样 POST 给它，自己不加载、也不下载这三个模型，服务器那台机器不用为它们花 CPU 和内存。推理服务停了、卡住了、回 401 或 403，或者返回的不是声纹、不是逐帧概率时，这次调用就等它恢复：2 秒后再试，然后 4 秒、8 秒，最长每 60 秒试一次，直到成功。这期间上传照常收音频、落盘、入库，网页照常能打开；只是这台设备的转写和说话人识别在排队，服务恢复后自动追上，一句不少。迟到区间（补传的旧录音）在服务失败期间不认领，重启后第一次核对 `/health` 没通过时也一样：服务器不先付这段的 ASR，也不用掉它的重试次数，只按退避时间去问 `/health`，通了才开始处理。已经在处理的区间等服务恢复，等的时间不算它的超时；这时停服会退回认领和这次的重试次数。同一个区间最多退回 3 次（每次认领都要重新付 ASR），只有服务在它处理时反复挂掉、又反复停服才会用完，之后按普通中断算，重试满 3 次标成 `failed`。声纹学习（改说话人以后学声纹、生成自己声音的卡片）也要等服务恢复。错误日志每分钟最多一条，`lr_infer_down_seconds` 给出服务已经失败了多久，可以用来告警。启动时服务器带令牌请求一次服务的 `/health`，核对模型文件和声纹维度；和服务器的不一致时，每次调用也照样等，日志里写明原因。采样按 16 位整数发（`application/octet-stream`）；登记了标定偏移的设备的音频按 32 位浮点发（`application/x-f32le`，见[电平和增益](#电平和增益)），前提是服务的 `/health` 在 `formats` 里列了 `f32le`；旧版服务收到的是取整到 16 位的音频，日志里警告一次。升级时先升推理服务，再升服务器。
+- **独立推理服务**：用同一个命令加参数启动的 `alldayrec --infer` 只提供这三项计算，可以部署在另一台机器上，比如有空闲 CPU 或 GPU 的机器。服务器设了 `INFER_URL` 和 `INFER_TOKEN` 后，把采样 POST 给它，自己不加载、也不下载这三个模型，服务器那台机器不用为它们花 CPU 和内存。默认自托管模式下，推理服务停了、卡住了、回 401 或 403，或者返回无效结果时，调用按指数退避等待它恢复（2 秒、4 秒、8 秒，最长 60 秒）直到成功，不丢任何一句声纹。
+- **可选非阻塞熔断模式**：需要保证远端推理异常时绝不阻塞 ASR 与摘要链路时，可设 `INFER_CIRCUIT_BREAKER=1`（未显式设 `INFER_TIMEOUT` 时单次超时默认 15 秒；打开窗口 `INFER_CIRCUIT_OPEN_S`，默认 60 秒）。除 `400` / `413` / `422` 坏样本外，任何失败或超时后立刻打开熔断器并抛出 `InferDegraded`，后续调用在冷却期内快速短路降级（跳过远程声纹），ASR 定稿与摘要照常推进；冷却期过后由单个探针试探恢复。
+
+以下默认退避细节适用于未开启 `INFER_CIRCUIT_BREAKER` 时：这期间上传照常收音频、落盘、入库，网页照常能打开；只是这台设备的转写和说话人识别在排队，服务恢复后自动追上，一句不少。迟到区间（补传的旧录音）在服务失败期间不认领，重启后第一次核对 `/health` 没通过时也一样：服务器不先付这段的 ASR，也不用掉它的重试次数，只按退避时间去问 `/health`，通了才开始处理。已经在处理的区间等服务恢复，等的时间不算它的超时；这时停服会退回认领和这次的重试次数。同一个区间最多退回 3 次（每次认领都要重新付 ASR），只有服务在它处理时反复挂掉、又反复停服才会用完，之后按普通中断算，重试满 3 次标成 `failed`。声纹学习（改说话人以后学声纹、生成自己声音的卡片）也要等服务恢复。错误日志每分钟最多一条，`lr_infer_down_seconds` 给出服务已经失败了多久，可以用来告警。启动时服务器带令牌请求一次服务的 `/health`，核对模型文件和声纹维度；和服务器的不一致时，每次调用也照样等，日志里写明原因。采样按 16 位整数发（`application/octet-stream`）；登记了标定偏移的设备的音频按 32 位浮点发（`application/x-f32le`，见[电平和增益](#电平和增益)），前提是服务的 `/health` 在 `formats` 里列了 `f32le`；旧版服务收到的是取整到 16 位的音频，日志里警告一次。升级时先升推理服务，再升服务器。
 
 语音检测（VAD）、ffmpeg 解码和聚类认人留在服务器进程里。VAD 每台设备一路，要带着上一块的状态往下算，单次计算比一次网络往返还轻。解码读的是磁盘上的音频，聚类读的是这个租户的声纹库，这几项都必须和库、音频放在一起。部署：
 
@@ -105,7 +113,7 @@ INFER_TOKEN=<同一个令牌>
 
 ## 录音存在哪里
 
-`server/alldayrec/audio.py` 里所有对录音字节的读写都经过一个存储接口（`store.py`）：追加（只在本地）、按位置和长度读、整个写、是否存在、删除。每一块在 `pieces` 表里记着路径、位置和长度。默认 `STORAGE=local`，录音全在 `recordings` 目录里。`STORAGE=s3` 时，一个小时文件这样走完一生：
+`server/alldayrec/audio.py` 里所有对录音字节的读写都经过一个存储接口（`store.py`；`STORE_IMPL=opendal` 时切换到基于 Apache OpenDAL 的 `store_opendal.py`）：追加（只在本地）、按位置和长度读、整个写、是否存在、删除。每一块在 `pieces` 表里记着路径、位置和长度。默认 `STORAGE=local`，录音全在 `recordings` 目录里。`STORAGE=s3` 时默认按小时文件封存（`SEAL_MODE=hour`），一个小时文件这样走完一生：
 
 1. **开着（本地）**：这一小时的块照旧追加到本地的小时文件，fsync 之后、索引行提交之后才回复客户端。
 2. **封存**：这一小时过去、又 `SEAL_IDLE_S`（默认 600）秒没有新块时，后台把整个文件上传成一个对象，核对大小和 SHA-256（PUT 时按内容的 SHA-256 签名，存储收到的字节不对会拒收），在一个事务里把这些块的路径改成对象（`s3:` 开头），然后才删本地文件。所以本地一般只有当前这一小时和正在封存的那一小时。
@@ -129,18 +137,38 @@ uv run python -m alldayrec.trim purge --tenant main --confirm-backup 2026-11-12T
 uv run python -m alldayrec.trim purge --tenant main --confirm-backup 2026-11-12T03:00 --yes   # 真删
 ```
 
-## 对话、摘要和回顾
+### 单对话 Opus 封存、级联硬删除与四档原音留存
 
-句子按时间归成对话：5 分钟没有人说话、录音设备停了，或者一段对话满 4 小时，它就结束。说话少于 10 秒的对话不保留成一段对话（句子还在转写里）。
+除了传统的按小时封存（`SEAL_MODE=hour`）与离线静音修剪（`trim.py`），服务端还支持按对话粒度的音频封存与生命周期治理：
 
-只按时间分，商场、路上周围的人声会把几段互不相干的对话连成一段。所以较长的对话（`SPLIT_MIN_S`，默认 10 分钟）写摘要前，再让大模型按内容看一遍：从某处起换了人、换了事，而且那里确实停顿过，就从那里切成几段，各写各的摘要。切开的地方之后不会被迟到音频重新合并。
+- **单对话 Opus 封存（`SEAL_MODE=conv`）**：对话结束且定稿推进超过其末尾、无待补迟到区间后，`seal.py` 将该段对话编码为独立 Opus 对象（`audio/conv/<conv_id>.opus`，超长对话按 `CONV_SLICE_S` 默认 600 秒切分为 `_p01.opus`、`_p02.opus`…，码率由 `CONV_OPUS_BITRATE` 默认 `24k` 控制），写入 `conversation_audio` 表后释放仅属于该对话的原始 `pieces` 块。回放优先读取独立封存对象，删除单段对话时可直接 O(1) 回收对象，无需重写整小时文件。
+- **全量级联硬删除（`DELETE /api/conversation/{id}`）**：在单个事务内连同其句子、摘要、实时时间线、待办标记与门控记录、收藏、反馈、FTS5 索引项、L2 `Episode` 关联、该对话贡献的声纹投票（`retract_conversation`）及独享底层音频（`conversation_audio` 与独享 `pieces`）一并彻底清除。
+- **四档原音留存策略（`GET / PUT /api/audio-retention`）**：租户可自主选择 `forever`（`null`，默认永久留存）、`90` 天、`30` 天或 `0` 天。设为 `0` 天时，定稿并完成封存判定后不写入音频存储并清理该对话独享的原始音频块（保留文字转写、摘要与待办）；设为 `30` 或 `90` 天时，过期音频由留存清理流程按天回收。
 
-对话结束后，服务器用你配置的大模型写摘要：标题、摘要、每个人的要点、待办（带截止日期）、决定和标签。说话不到 60 秒的对话不调大模型，标题取第一句。摘要写完后再调一次大模型，对照前 14 天还没关的待办：有原话说做完了、不做了的自动关掉，只是推测的只提示，同一件事说了几次的并成一条；每天把过期 7 天以上、之后没人再提的待办收进「可能不需要了」。每条都留着理由和原话，可以撤销（`todo_auto.py`）。每天 `RECAP_AT`（默认 10:00）写前一天的回顾。
+## 对话、L1 + S1 + L2 分层记忆与人物侧写 {#对话、摘要和回顾}
 
-「问 AI」用同一个大模型回答关于你过去的问题：最近几天的摘要放在提示词里，更早的或者更细的内容通过查询数据库的工具找到，每个说法都带出处对话的 id。
+AllDayRec 将录音整理拆成清晰的分层，底层 L1 保持严格线性不可变，上层聚合与过滤全部可逆：
+
+1. **L1 线性硬切（底层原子对话）**：句子按时间归成对话：5 分钟没有人说话、录音设备停了，或者一段对话满 4 小时，它就结束。说话少于 10 秒的对话不保留成一段对话（句子还在转写里）。较长的对话（`SPLIT_MIN_S`，默认 10 分钟）写摘要前，先让大模型按内容看一遍：换了人、换了事且存在真实停顿就落墙（`walls`）切开，各写各的摘要，切开处之后不会被迟到音频重新合并。
+2. **摘要、Todo Gate 与待办自动闭环**：对话结束后，服务器用你配置的大模型写摘要：标题、摘要、每个人的要点、待办（带截止日期）、决定和标签（说话不到 60 秒的对话不调大模型，标题取第一句）。租户开启 `todo_gate`（`"shadow"` 影子模式或 `"on"` 正式折叠）时，摘要完成后另起独立后台任务，对未判过的待办跑 L0 确定性规则与五维大模型门控，将随口闲聊或非承诺项折叠进对话页「已折叠」区并支持一键恢复。摘要写完后再运行 `todo_auto.py`，对照前 14 天未关待办自动闭环已完成/放弃项、合并重复待办，并每天把过期 7 天以上无人再提的收进「可能不需要了」（每条留理由和原话，可撤销）。每天 `RECAP_AT`（默认 10:00）生成前一天回顾与轻量目录。
+3. **S1 语义哨兵与 Curator Agent（可选：`curator: true` 或单租户 `CURATOR_ENABLED=1`）**：当主线对话（如开会、聊天）中嵌有一通独立插播电话或面向录音者本人的个人业务 IVR 时，摘要期的语义哨兵标出疑似 `detached_spans`，由 `curator.py` 仅调用 4 个纯库内只读工具（`search_history`、`get_neighbor_context`、`check_speaker_isolation`、`inspect_turn_rhythm`）查证；集齐独立实证后按规则执行 `extract`（原子插墙拆成独立片段并记 `curations`、`curated_depth=1` 防递归，支持无损拆回）、`keep_and_highlight`（极短确认电话保留高亮防摘要漏吞）或 `dismiss`（旁观第三人通话等不拆）。
+4. **L2 `Episode` 同场聚合（可选：`episodes: true` 或单租户 `EPISODES_ENABLED=1`）**：在 L1 摘要与 S1 Curator 全部落定后，对同一天、近 60 分钟内因插播电话或短暂离席（静音 > 5 分钟）被打断后续接的 L1 片段惰性聚合（成员数始终 ≥ 2，单段绝不套壳）。`episodes.py` 拼出带插播/离席分隔线的统一视图，生成统一标题、摘要和跨段去重待办/决定，时间线折叠为单张逻辑卡片，详情页 `/episode/<id>` 支持点击插播分隔条跳转独立通话，并支持 `POST /api/episode/{id}/unmerge` **一键 100% 无损拆回**（完整保留所有 L1 原摘要与待办标记并写入防重聚锁）。
+5. **`persona_v2` 原句实证人物侧写（可选：`persona_v2: true`）**：只给已命名人物生成档案，不再用摘要要点，改以该人物自己经声纹确认的原句作为证据（过滤碎片、外放、广播、口述与对 AI 说的话），每条事实附可点击回听的原句时间锚点，并在 `profiles` 中保存源对话内容哈希——说话人改名、拆分或合并导致源对话变动后，旧档案自动失效并按新标签重算。
+6. **全文检索与「问 AI」**：服务端维护 SQLite FTS5 二元组全文索引（`search_index.py`），返回按相关度排序的对话与原句高亮；「问 AI」结合近几日摘要与 `search` / `grep` / `transcript_at` 等数据库工具回答问题，每条结论附出处对话 id。
+
+## 动态多租户与 `AuthProvider` 扩展点
+
+一台服务器可以在同一个进程内隔离运行多个租户（每人独立的 `live.db`、录音目录、token 与内存态，当前租户通过无默认值的 `contextvars.ContextVar` 传递，越界抛 `LookupError`）。除静态 `tenants.json` 外，服务端提供两类面向二次集成的公开扩展钩子：
+
+- **运行时动态租户挂载/卸载**：`server.py` 暴露 `register_tenant()` / `unregister_tenant()`（及同步包装 `register_tenant_sync()` / `unregister_tenant_sync()`），支持在进程运行期间动态启动或优雅回收某个租户的后台流水线与 WebSocket 会话，无需重启整进程。
+- **可插拔 `AuthProvider` 协议（`server/alldayrec/auth.py`）**：默认使用 `tenants.json` 的静态 Bearer token / HttpOnly Cookie 认证；外部集成方可通过 `auth.install_provider(app, provider)` 注册自定义 `AuthProvider`（实现 `is_public_path`、`authenticate`、`authorize`、`router`），挂载自定义登录/会话路由并执行最小权限 scope 检查（如仅允许 `POST /api/chunks`、`POST /api/chunks/end`、`POST /api/hold/release`、`GET /api/client-config` 的 `upload` 作用域，拒绝未授权路由返回 403 / WebSocket 4403）。
+
+## 可观测性与性能采集
+
+- **Prometheus 指标推送与独立推理 `/metrics`**：主服务端在配置 `VM_INGEST_URL` 后每分钟向 VictoriaMetrics / Prometheus 导入接口推送 `lr_*` 指标（不含转写正文或音频）；独立推理节点 `alldayrec --infer` 另暴露 `GET /metrics`（需 `INFER_TOKEN`）。
+- **服务端性能表与 `/api/perf`**：事件循环卡顿监控（`LOOP_STALL_MS`）、每分钟资源采样、慢 HTTP 请求与转写各阶段耗时存入 `perf_stalls`、`perf_samples`、`perf_requests`、`perf_pieces`（保留 90 天，仅记耗时与计数），通过 `GET /api/perf?day=YYYY-MM-DD` 查看。
+- **可选前端与 WebView 性能采集（`client_perf`）**：租户在 `tenants.json` 显式开启 `"client_perf": true` 后，网页与 App WebView 可经 `POST /api/perf/client` 上报脱敏渲染与首屏耗时，存入 `perf_client` 表并聚合输出 `lr_client_*` 指标；关闭时服务端拒收（403）且零采集。
 
 ## 谁在读这些数据
 
 网页、App 里的网页、[MCP 端点](../reference/mcp.md)和[命令行](../reference/cli.md)读的都是同一个租户的数据库。数据库是 SQLite，你也可以自己直接读，表结构见[数据目录](../reference/data.md)，表之间怎么关联、处理循环怎样推进见[领域模型](./domain-model.md)。
-
-一台服务器可以服务好几个人，每个人一个 token、一个数据库和一个录音目录（`tenants.json`），在同一个进程里互相隔离。

@@ -9,9 +9,10 @@ AllDayRec starts from one idea: a whole day of audio is very private data and be
 
 ## What stays on your server
 
-- The original audio: one file per device per hour, kept for good (see [Data layout](../reference/data.md)).
-- The database `live.db`: transcripts, conversations, summaries, to-dos, speakers, voiceprints.
-- Speaker recognition: FireRedVAD detects speech and ReDimNet2 extracts voiceprints on the local CPU. You can recognize speakers without allowing external assistants to read voiceprints.
+- The original audio: kept for good by default, one file per device per hour (see [Data layout](../reference/data.md)); you can also enable per-conversation Opus sealing (`SEAL_MODE=conv`), hard-delete any single conversation and its audio via `DELETE /api/conversation/{id}`, or set a 4-tier retention policy (`null` / `"forever"`, `90`, `30`, or `0` days) via `/api/audio-retention`.
+- The database `live.db`: transcripts, conversations, L2 `Episode` views, summaries, to-dos, pure-text contacts (`contacts`), and the isolated biometric store (`voiceprint_vault`).
+- Speaker recognition & one-click voiceprint wipe: FireRedVAD detects speech and ReDimNet2 extracts voiceprints on the local CPU without exposing voiceprints to external assistants. Pure-text contacts (`contacts`) and biometric vectors (`voiceprint_vault`) live in separate tables; `DELETE /api/voiceprints` atomically purges all biometric tables, `owner-redimnet2.npz`, and local voice clips while keeping `contacts`, conversations, summaries, to-dos, and text profiles intact.
+- Frontend and WebView profiling (`client_perf` in `tenants.json`, off by default): when enabled, accepts sanitized page/WebView timing events (`POST /api/perf/client`) into `perf_client` and exports aggregated `lr_client_*` metrics without any transcript text or audio; when off, the server rejects requests with 403 and collects nothing.
 - Extra storage of per-segment voiceprints (`seg_emb` in `tenants.json`, off by default): when on, the voiceprint taken of each recognized segment at finalization is kept in the `seg_emb` table of `live.db`. These are the voiceprints of everyone speaking near the wearer, passers-by who never agreed to it included, kept for later clustering and speaker review. If external access is separately enabled, the tools below can also query saved vectors. Turning off extra storage stops new per-segment copies in this table; when sentences are finalized again or audio is trimmed, their voiceprints go in the same transaction; deleting this person's `live.db` deletes them all.
 - External access to voiceprints (`voice_tools` in `tenants.json`, off by default): when on, an AI agent connected over MCP (a read-only AI connection link included) and any client with this tenant's token can read the voiceprint vector of any sentence and its similarity scores, and the agent may send them to its model vendor. These are the voiceprints of everyone speaking in the recordings, passers-by who never agreed to it included, and how well each matches the people you named and 「我」 (me). A voiceprint is biometric and can identify a person; one not kept is made on the fly and never written. Off, these tools are not in `tools/list`, and calling them or the HTTP routes answers that they don't exist.
 
@@ -23,7 +24,7 @@ There is no account to sign up for. Web/API access uses the tokens in `tenants.j
 |---|---|---|
 | Audio pieces | The ASR service you pick in `ENGINE` (and `DRAFT_ENGINE`, `ENGINE_FALLBACK`) | Every transcription. A layer set to `local` sends nothing |
 | A question said aloud (「问 AI」 (Ask AI), hold to talk) | Alibaba Bailian's streaming speech recognition, only when one of `ENGINE`, `DRAFT_ENGINE`, `ENGINE_FALLBACK` is already `qwen` or `qwen-stream`; otherwise the service of the row above | As it is said; when the streaming recognition fails, the whole of it goes to the service of the row above |
-| Transcript text | The LLM service that `LLM_BASE_URL` points at | When it writes summaries, name hints, people cards, the daily recap, the live analysis and place guesses (tenant `place` on), and when it answers 「问 AI」 (Ask AI). A conversation with under 60 seconds of speech gets no summary, unless 「立即总结」 (Summarize now) was tapped while it was going on |
+| Transcript text | The LLM service that `LLM_BASE_URL` points at | When it writes summaries, name hints, people cards, the daily recap, the live analysis, place guesses (tenant `place` on), S1 Curator checks (`curator` on), L2 `Episode` matching and unified summaries (`episodes` on), 5-dim Todo Gate checks (`todo_gate` on/shadow), and when it answers 「问 AI」 (Ask AI). A conversation with under 60 seconds of speech gets no summary, unless 「立即总结」 (Summarize now) was tapped while it was going on |
 | The transcripts and summaries your AI agent looks up | The vendor behind your own AI agent | Once you connect it over [MCP](../how-to/connect-mcp.md), each time the agent calls a tool |
 | Voiceprint vectors and similarity scores (`voice_tools` on) | The vendor behind your own AI agent | When the agent calls `voiceprint`, `voice_compare`, `voice_nearest` |
 | Metrics (`lr_*`, no content) | `VM_INGEST_URL` | Once a minute, only when that variable is set |
@@ -92,9 +93,9 @@ With the tenant's `"media_view": true`, the model call that writes a summary als
 - **What uses it**: sentences of either kind are no evidence for people profiles, give no name hints, and teach no one else's voiceprint on a rename or a voice check (renaming to 我 takes the label's voiceprint as a whole, not line by line; a label mostly in either kind is never a candidate for 我); the transcripts your AI assistant reads mark them （外放） and （广播）. A broadcast such as a subway's next stop or navigation can back the place guess (with `place` on); a video or TV played aloud cannot.
 - **Turning it off**: remove `"media_view"` (or set it to `false`) and restart: new summaries use the former prompt and the conversation page folds 媒体 (media) as before; the fields already kept stay in their summaries.
 
-## Why keep the original audio
+## Why keep the original audio by default
 
-Some similar products delete the audio once it is transcribed. AllDayRec does the opposite: every line plays back, so a wrong transcript has the original to be checked against, and old days can be transcribed again when a better model comes along. The cost is disk space, and you have to keep these recordings safe yourself.
+Some similar products delete the audio once it is transcribed. AllDayRec keeps the original audio by default: every line plays back so you can verify any transcript, and old days can be re-transcribed when a better model arrives. If you prefer tighter retention or less disk usage, you can turn on per-conversation Opus sealing, switch `/api/audio-retention` to `90`, `30`, or `0` days (or `null` / `"forever"`), or hard-delete individual conversations at any time.
 
 ## Recording other people
 

@@ -82,6 +82,12 @@ Uncomment the `# build: .` line in `docker-compose.yml`, then run:
 docker compose up -d --build
 ```
 
+## Optional capabilities
+
+- **Object storage & per-conversation Opus sealing**: set `STORAGE=s3` (optionally `STORE_IMPL=opendal`) to archive audio to an S3-compatible store; set `SEAL_MODE=conv` to seal standalone Opus objects per conversation for O(1) hard delete and 4-tier original audio retention (`/api/audio-retention`).
+- **Standalone inference node**: run `alldayrec --infer` on another machine with spare CPU/GPU and set `INFER_URL` and `INFER_TOKEN` (optionally `INFER_CIRCUIT_BREAKER=1` for non-blocking failover) so the main server offloads ReDimNet2, YAMNet, and pyannote.
+- **L1 + S1 + L2 memory & Todo Gate**: enable `"curator": true`, `"episodes": true`, `"persona_v2": true`, or `"todo_gate": "on"` per tenant in `tenants.json` (single-tenant setups may also set `CURATOR_ENABLED=1` / `EPISODES_ENABLED=1` in `.env`); see [Configuration](../reference/configuration.md).
+
 ## Where the data lives
 
 All data is in `./data`: `tenants.json`, the model files (`data/models`), and each person's database and original audio (`data/main` in the quickstart). The full layout is in [Data layout](../reference/data.md); for backups, see [Back up and restore](./backup.md).

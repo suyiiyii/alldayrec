@@ -66,3 +66,40 @@ html.dark .only-light {
     height: auto;
   }
 }
+/* Home page official store badges and responsive screenshot showcase */
+.home-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  margin: 16px 0 28px;
+}
+.home-badges a {
+  display: inline-flex;
+  line-height: 0;
+}
+.home-badges img {
+  height: 42px;
+  width: auto;
+}
+.home-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 16px;
+  margin: 16px 0 32px;
+}
+.home-gallery figure {
+  margin: 0;
+  text-align: center;
+}
+.home-gallery img {
+  width: 100%;
+  border-radius: 16px;
+  border: 1px solid var(--vp-c-divider);
+  box-shadow: var(--vp-shadow-2);
+}
+.home-gallery figcaption {
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--vp-c-text-2);
+}

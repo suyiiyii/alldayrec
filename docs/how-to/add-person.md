@@ -35,7 +35,7 @@ type: how-to
 
 ## 注意
 
-- 服务器只在启动时读 `tenants.json`，改完要重启。
+- 静态配置方式下，服务器只在启动时读 `tenants.json`，改完要重启。需要编程式热挂载/卸载租户或自定义鉴权时，服务端还暴露运行时动态租户 API（`server.register_tenant()` / `unregister_tenant()`）与可插拔 `AuthProvider` 钩子，见[架构与数据流](../explanation/architecture.md#动态多租户与-authprovider-扩展点)。
 - 每个租户的 `id`、`token`、`data`、`recordings` 都不能和别人重复，否则服务器拒绝启动。
 - `tenants.json` 的权限必须是 600（只有自己能读），否则服务器拒绝启动。
 - 只有一个租户、且它的 token 为空时才不做认证；有了第二个人，每个人都必须有 token。

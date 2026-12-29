@@ -9,13 +9,15 @@ description: "AllDayRec（全天录）：开源的全天录音，让 Agent 更�
 
 ## 界面一览
 
-![实时字幕和实时摘要](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/live-captions-zh-summary-20261026.gif)
+| ![实时字幕与 AI 实时摘要](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/live-zh-20261229.png) | ![时间线与 L2 同场合并卡片](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/timeline-feed-zh-20261229.png) | ![L2 Episode 统一详情](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/episode-zh-20261229.png) |
+|:--:|:--:|:--:|
+| 实时字幕与 AI 实时摘要 | 时间线：L2 同场续接合并卡片与昨日回顾 | L2 Episode：统一摘要、插播通话分隔条与去重待办 |
 
-实时页：边说边出字幕，AI 实时摘要跟着更新。下面是网页在手机上的样子，数据都是示例。
+| ![persona_v2 人物档案](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/person-zh-20261229.png) | ![FTS5 全文检索](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/search-zh-20261229.png) | ![iPhone App 原生界面](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/ios-timeline-zh-20261229.png) |
+|:--:|:--:|:--:|
+| `persona_v2` 原句实证人物侧写 | FTS5 二元组全文检索与高亮定位 | iPhone App 原生界面 |
 
-| ![时间线](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/timeline-zh-named-20261026c.png) | ![一段对话](https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/conversation-zh-summary-20261026.png) |
-|:--:|:--:|
-| 时间线：进行中的对话、到期待办、每天的对话 | 一段对话：摘要、待办和决定，每条都能点开听原声 |
+以上截图均由真实服务端、网页与 iOS 模拟器在隔离示例数据上实拍。
 
 ## 为什么做这个
 
@@ -27,12 +29,12 @@ description: "AllDayRec（全天录）：开源的全天录音，让 Agent 更�
 
 ## 能做什么
 
-- **用你已有的设备。** [飞书录音豆](../how-to/bind-recorder.md#飞书录音豆)和[开源录音设备](../reference/hardware.md)直接连 App 实时同步；其他设备的录音文件可以[导入](../how-to/import-recordings.md)；没有设备，安卓、iPhone App 和浏览器都能直接录。
-- **两层转写。** 定稿交给云端语音识别（默认阿里云百炼千问，约 ¥0.05/小时音频），页面开着时几秒内出初稿；也可以 `ENGINE=local` 在本机转写。
-- **认人。** 认得出你自己，记得你给别人起的名字。
-- **记忆。** 对话摘要、待办和截止日期、每日回顾、全文搜索。
-- **开放。** 网页、远程 MCP 端点（Claude Code、Codex、Cursor）、命令行。
-- **导入已有录音。** 在网页「我的」页把录音文件[导入](../how-to/import-recordings.md)。
+- **多端采集与开放硬件。** iPhone（[App Store](https://apps.apple.com/app/id6838781769)）、Android（[Google Play](https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec) / [APK](https://github.com/suyiiyii/alldayrec/releases)）、浏览器 `/record` 页直接录；[飞书录音豆](../how-to/bind-recorder.md#飞书录音豆)与[开源录音设备](../reference/hardware.md)直连 App 实时同步；已有音频文件可从网页[批量导入](../how-to/import-recordings.md)。
+- **两层转写与本地声纹。** 定稿支持阿里云百炼千问、火山引擎豆包 Seed-ASR 2.0、阶跃星辰、AssemblyAI Universal-2，也可 `ENGINE=local` 本机转写；页面开着时几秒内出流式初稿。本机纯 NumPy 声纹聚类（可拆独立 `--infer` 节点）。
+- **L1 + S1 + L2 分层记忆。** 底层 L1 严格线性切分；可选 S1 Curator 抽离插播通话，L2 `Episode` 同场聚合折叠卡片并生成统一摘要与去重待办，一键无损拆回。
+- **认人与 `persona_v2`。** 认出自己和已命名人物，支持语音片段确认与通过 `DELETE /api/voiceprints` 一键清空声纹；可选 `persona_v2` 仅以人物本人原句生成带时间戳出处的侧写。
+- **待办闸门、FTS5 与远程 MCP。** 可选五维 Todo Gate 过滤随口闲聊（支持一键恢复），后续对话提到完成或放弃时由 `todo_auto` 自动闭环并保留原话证据；每日回顾；SQLite FTS5 全文检索；远程 MCP 按网页/云端 AI（可作废只读链接）与本地 Agent 分别接入。
+- **原音掌控与隔离多租户。** 默认长期保留原音，并支持单对话 Opus 封存、级联硬删除与四档原音留存策略（永久 / 90 天 / 30 天 / 0 天）；单进程多租户隔离，支持运行时动态挂载与 `AuthProvider` 扩展点。
 
 ## 和市面产品比
 
