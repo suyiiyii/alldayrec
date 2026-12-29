@@ -112,6 +112,7 @@ class LiveSummaryPushBridge {
   final Map<String, PushTokenEvent> _cachedTokens = <String, PushTokenEvent>{};
   final Set<String> _revokedActivityIds = <String>{};
   int _activityClearEpoch = 0;
+  int _glanceEpoch = 0;
   bool _glanceEnabled = false;
 
   bool get glanceEnabled => _glanceEnabled;
@@ -164,19 +165,30 @@ class LiveSummaryPushBridge {
     Map<Object?, Object?> raw, {
     String? defaultDeviceId,
     String? defaultAppVersion,
+    bool Function()? stillCurrent,
+    int? expectedActivityEpoch,
   }) async {
+    if (stillCurrent?.call() == false) return null;
     final event = PushTokenEvent.fromMap(
       raw,
       defaultDeviceId: defaultDeviceId,
       defaultAppVersion: defaultAppVersion,
     );
-    if (event == null || _isRevokedActivity(event)) return null;
+    if (event == null) return null;
+    bool invalidNow() =>
+        stillCurrent?.call() == false ||
+        _isRevokedActivity(event) ||
+        (event.isActivityScoped &&
+            expectedActivityEpoch != null &&
+            _activityClearEpoch != expectedActivityEpoch);
+    if (invalidNow()) return null;
     _cachedTokens[event.cacheKey] = event;
     for (final listener in List<PushTokenListener>.of(_tokenListeners)) {
-      if (_isRevokedActivity(event)) return null;
+      if (invalidNow()) return null;
       await _invokeSafe(() => listener(event));
+      if (invalidNow()) return null;
     }
-    return event;
+    return invalidNow() ? null : event;
   }
 
   /// Handles native notification that an activity-scoped `apns_live_update` token ended.
@@ -277,23 +289,41 @@ class LiveSummaryPushBridge {
         raw,
         defaultDeviceId: deviceId,
         defaultAppVersion: appVersion,
+        stillCurrent: stillCurrent,
+        expectedActivityEpoch: snapshotEpoch,
       );
-      if (parsed != null) events.add(parsed);
+      if (stillCurrent?.call() == false) return const [];
+      if (parsed == null) continue;
+      if (parsed.isActivityScoped &&
+          (_activityClearEpoch != snapshotEpoch || _isRevokedActivity(parsed))) {
+        continue;
+      }
+      events.add(parsed);
     }
+    if (stillCurrent?.call() == false) return const [];
+    events.removeWhere(
+      (e) => e.isActivityScoped && (_activityClearEpoch != snapshotEpoch || _isRevokedActivity(e)),
+    );
     return events;
   }
 
-  Future<void> notifyGlanceChanged(bool enabled) async {
+  Future<void> notifyGlanceChanged(bool enabled, {bool Function()? stillCurrent}) async {
+    if (stillCurrent?.call() == false) return;
+    final epoch = ++_glanceEpoch;
     _glanceEnabled = enabled;
     if (!enabled) {
       await clearActivityUpdateTokens();
+      if (stillCurrent?.call() == false || _glanceEpoch != epoch) return;
     }
     for (final listener in List<PushGlanceListener>.of(_glanceListeners)) {
+      if (stillCurrent?.call() == false || _glanceEpoch != epoch) return;
       await _invokeSafe(() => listener(enabled));
+      if (stillCurrent?.call() == false || _glanceEpoch != epoch) return;
     }
   }
 
   Future<void> notifyAccountCleared() async {
+    _glanceEpoch++;
     _glanceEnabled = false;
     await clearActivityUpdateTokens();
     for (final listener in List<PushAccountClearListener>.of(_accountClearListeners)) {
@@ -309,6 +339,7 @@ class LiveSummaryPushBridge {
     _cachedTokens.clear();
     _revokedActivityIds.clear();
     _activityClearEpoch = 0;
+    _glanceEpoch = 0;
     _glanceEnabled = false;
   }
 

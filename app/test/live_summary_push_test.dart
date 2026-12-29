@@ -382,4 +382,221 @@ void main() {
     expect(late, isNull);
     expect(bridge.cachedTokens.values.any((e) => e.activityId == 'act-race'), isFalse);
   });
+
+  test('syncFromNative stops dispatching to subsequent listeners on mid-delivery generation change', () async {
+    final bridge = LiveSummaryPushBridge.forTest();
+    final entered = Completer<void>();
+    final gate = Completer<void>();
+    final listener2Seen = <String>[];
+    var generation = 1;
+
+    bridge.addTokenListener((_) async {
+      entered.complete();
+      await gate.future;
+    });
+    bridge.addTokenListener((e) => listener2Seen.add('${e.kind}@$generation'));
+
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('live_record/recorder'), (call) async {
+      if (call.method == 'pushTokens') {
+        return const [
+          {'platform': 'ios', 'kind': 'apns_live_start', 'token': 'start1'},
+        ];
+      }
+      return null;
+    });
+
+    final syncing = bridge.syncFromNative(stillCurrent: () => generation == 1);
+    await entered.future;
+    generation = 2;
+    await bridge.notifyAccountCleared();
+    gate.complete();
+    final result = await syncing;
+
+    expect(listener2Seen, isEmpty);
+    expect(result, isEmpty);
+  });
+
+  test('syncFromNative returns empty when activity_id is revoked during final listener', () async {
+    final bridge = LiveSummaryPushBridge.forTest();
+    final entered = Completer<void>();
+    final gate = Completer<void>();
+
+    bridge.addTokenListener((_) async {
+      entered.complete();
+      await gate.future;
+    });
+
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('live_record/recorder'), (call) async {
+      if (call.method == 'pushTokens') {
+        return const [
+          {'platform': 'ios', 'kind': 'apns_live_update', 'activity_id': 'act-end', 'token': 'upd1'},
+        ];
+      }
+      return null;
+    });
+
+    final syncing = bridge.syncFromNative();
+    await entered.future;
+    await bridge.onNativeTokenRevoked({'activity_id': 'act-end'});
+    gate.complete();
+    final result = await syncing;
+
+    expect(bridge.cachedTokens, isEmpty);
+    expect(result, isEmpty);
+  });
+
+  testWidgets('Disposed Home A slow glance listener never delivers stale true after Home B mounts', (tester) async {
+    const host = 'https://switch.example.invalid';
+    final ownerA = Settings.glanceOwnerKey(server: host, token: 'accA', authMode: 'selfHosted')!;
+    final ownerB = Settings.glanceOwnerKey(server: host, token: 'accB', authMode: 'selfHosted')!;
+    SharedPreferences.setMockInitialValues({});
+    await (Settings()
+          ..server = host
+          ..token = 'accA'
+          ..authMode = 'selfHosted'
+          ..glance = true
+          ..glanceOwner = ownerA)
+        .save();
+
+    final gate = Completer<void>();
+    var blocked = false;
+    final secondSeen = <bool>[];
+    LiveSummaryPushBridge.instance.addGlanceListener((enabled) async {
+      if (enabled) {
+        blocked = true;
+        await gate.future;
+      }
+    });
+    LiveSummaryPushBridge.instance.addGlanceListener(secondSeen.add);
+
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
+        (call) async {
+      if (call.method == 'deviceName') return 'UnitPhone';
+      if (call.method == 'version') return '1.8.0+1';
+      if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
+      if (call.method == 'pushTokens') return const <Object>[];
+      return null;
+    });
+
+    Widget app() => MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          locale: const Locale('en'),
+          home: Home(authAdapter: SelfHostedAuthAdapter()),
+        );
+
+    await tester.pumpWidget(app());
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(blocked, isTrue);
+
+    // Dispose Home A, switch persisted account to B(glance=false), mount Home B.
+    await tester.pumpWidget(const SizedBox());
+    await (Settings()
+          ..server = host
+          ..token = 'accB'
+          ..authMode = 'selfHosted'
+          ..glance = false
+          ..glanceOwner = ownerB)
+        .save();
+    await tester.pumpWidget(app());
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(secondSeen, [false]);
+
+    // Release Home A's blocked listener: listener #2 must never receive stale `true`.
+    gate.complete();
+    await tester.pump();
+    expect(secondSeen, [false]);
+    expect(LiveSummaryPushBridge.instance.glanceEnabled, isFalse);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('DataPage lock-screen switch on -> off -> on notifies push bridge and clears on off', (tester) async {
+    const host = 'https://data.example.invalid';
+    final owner = Settings.glanceOwnerKey(server: host, token: 'tokD', authMode: 'selfHosted')!;
+    SharedPreferences.setMockInitialValues({});
+    await (Settings()
+          ..server = host
+          ..token = 'tokD'
+          ..authMode = 'selfHosted'
+          ..glance = false
+          ..glanceOwner = owner)
+        .save();
+
+    final nativeCalls = <String>[];
+    final bridgeGlance = <bool>[];
+    LiveSummaryPushBridge.instance.addGlanceListener(bridgeGlance.add);
+
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
+        (call) async {
+      if (call.method == 'deviceName') return 'UnitPhone';
+      if (call.method == 'version') return '1.8.0+1';
+      if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
+      if (call.method == 'glance') {
+        nativeCalls.add('glance:${(call.arguments as Map)['on']}');
+      } else if (call.method == 'clearLiveSummary') {
+        nativeCalls.add('clear');
+      } else if (call.method == 'pushTokens') {
+        nativeCalls.add('push');
+        return const <Object>[];
+      }
+      return null;
+    });
+
+    tester.view.physicalSize = const Size(390, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(MaterialApp(
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: const Locale('en'),
+      home: Home(authAdapter: SelfHostedAuthAdapter()),
+    ));
+    await tester.pumpAndSettle();
+
+    // Navigate to Me tab -> Data & Preferences -> toggle lock-screen talk ON -> OFF -> ON.
+    await tester.tap(find.text('Me').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Data and preferences').last);
+    await tester.pumpAndSettle();
+
+    nativeCalls.clear();
+    bridgeGlance.clear();
+
+    final sw = find.byKey(const Key('lock_screen_talk_switch'));
+    expect(sw, findsOneWidget);
+
+    // 1. OFF -> ON
+    await tester.tap(sw);
+    await tester.pumpAndSettle();
+    expect(nativeCalls, containsAllInOrder(['glance:true', 'push']));
+    expect(nativeCalls, isNot(contains('clear')));
+    expect(bridgeGlance, [true]);
+    expect(await Settings.resolveGlanceForOwner(owner), isTrue);
+
+    // 2. ON -> OFF (must clear live summary & notify bridge)
+    nativeCalls.clear();
+    await tester.tap(sw);
+    await tester.pumpAndSettle();
+    expect(nativeCalls, containsAllInOrder(['glance:false', 'clear', 'push']));
+    expect(bridgeGlance, [true, false]);
+    expect(await Settings.resolveGlanceForOwner(owner), isFalse);
+
+    // 3. OFF -> ON
+    nativeCalls.clear();
+    await tester.tap(sw);
+    await tester.pumpAndSettle();
+    expect(nativeCalls, containsAllInOrder(['glance:true', 'push']));
+    expect(bridgeGlance, [true, false, true]);
+    expect(await Settings.resolveGlanceForOwner(owner), isTrue);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+  });
 }

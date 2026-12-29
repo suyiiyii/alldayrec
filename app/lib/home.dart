@@ -1057,7 +1057,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final appVer = version;
     unawaited(() async {
       if (!current()) return;
-      await LiveSummaryPushBridge.instance.notifyGlanceChanged(glanceEnabled);
+      await LiveSummaryPushBridge.instance.notifyGlanceChanged(glanceEnabled, stillCurrent: current);
       if (!current()) return;
       await LiveSummaryPushBridge.instance.syncFromNative(
         deviceId: deviceId,
@@ -1228,8 +1228,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (!mounted || generation != _sessionGen) throw StateError('Session changed');
       Future<void> set(bool v) async {
         apply(v);
-        await Settings.keep(key, v);
-        if (key == 'glance') await _syncGlance();
+        if (key == 'glance') {
+          final owner = settings!.glanceOwner ??
+              _ownerKeyFor(
+                settings!,
+                _activeMode,
+                _activeMode == AuthMode.managed ? _adapter.currentSession : null,
+              );
+          settings!.glanceOwner = owner;
+          await Settings.keepGlance(v, ownerKey: owner);
+          await _syncGlance();
+        } else {
+          await Settings.keep(key, v);
+        }
       }
       try {
         await set(on);
@@ -1241,7 +1252,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   }
 
   /// 锁屏显示对话内容 to the native side, on and off alike: the one place for what else follows that switch.
-  Future<void> _syncGlance() => Recorder.glance(settings!.glance);
+  Future<void> _syncGlance() => _syncLiveSummaryAndTokens(settings!, _sessionGen, forceClear: !settings!.glance);
 
   /// The recorder page binds (ble) or unbinds (mic): the source follows, a running recorder of the other source stops;
   /// with the BLE recorder the ticker starts the link.
