@@ -19,11 +19,16 @@ import numpy as np
 from alldayrec import db_schema, local_terms, search_index, tenant
 from alldayrec.db_connection import (
     _MAX_THREAD_CONNS, _local, _metadata_contains, checkpoint_and_close,
-    close_thread, conn, invalidate_path, read_only, tx,
+    close_thread, conn, invalidate_path, read_only, transaction,
 )
 from alldayrec.db_schema import SCHEMA, TODO_MARKS
 
 log = logging.getLogger(__name__)
+
+
+def tx(durable=False):
+    """Respect the connection selected by offline, read-only tools as well as live tenants."""
+    return transaction(conn(), durable=durable)
 
 
 def open_db(path: Path, recordings: Path | None = None) -> tenant.Tenant:

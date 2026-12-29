@@ -104,3 +104,15 @@ def test_nested_rollback_restores_durability_and_tenant_isolation(tmp_path):
         assert check.execute("SELECT lower_contains(value, 'committed') FROM kv WHERE key='label'").fetchone()[0]
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
             check.execute("UPDATE kv SET value = 'changed'")
+
+
+def test_readonly_tool_transaction_does_not_open_writer(tmp_path, monkeypatch):
+    t = db.open_db(tmp_path / "check.db")
+    db.put_kv("evidence", "kept")
+    with closing(db.read_only(t.db)) as ro:
+        with monkeypatch.context() as m:
+            m.setattr(db, "conn", lambda: ro)
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                with db.tx() as c:
+                    db.put_kv("evidence", "changed", c)
+    assert db.kv("evidence") == "kept"

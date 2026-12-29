@@ -194,10 +194,9 @@ def read_only(path) -> sqlite3.Connection:
 
 
 @contextmanager
-def tx(durable=False):
+def transaction(c: sqlite3.Connection, durable=False):
     """durable: the commit is on disk when this returns, for writes a client is told are kept (synchronous=FULL; under
     WAL, NORMAL's latest commits can be lost to an OS crash or power cut)."""
-    c = conn()
     if c.in_transaction:  # inside another tx(): a part of it, committed or rolled back with it
         yield c
         return
