@@ -435,3 +435,28 @@ def test_rewording_cannot_hide_a_superseding_decision(store):
     assert all(not x["superseded"] for x in memory.decision_context([B]).get(B, []))
     db.conn().execute("UPDATE sentences SET text='unrelated' WHERE id=?", (store[0]["id"],))
     assert not memory.decision_context([A])
+
+
+@pytest.mark.parametrize("main_idx", [0, 1])
+def test_split_decision_follows_primary_utterance_not_reason(store, main_idx):
+    first, reason = store[main_idx], store[1 - main_idx]
+    def citation(row):
+        return dict(at=row["start"], sentence_id=row["id"], quote=row["text"])
+    statement = dict(text="proposal", **citation(first))
+    body = dict(conversation=A, title="Review", status="done", decisions=[
+        dict(statement, reason=reason["text"], reason_source=citation(reason))])
+    db.put_summary(body)
+    old = one("decision")
+    memory.edit(dict(id=old["id"], revision=old["revision"], text="still undecided"))
+    parts = split.apply(db.conversation(A), [at(20)], None)
+    main, other = parts[main_idx]["id"], parts[1 - main_idx]["id"]
+    assert memory.lookup(id=old["id"])[0]["origin"] == "summary:" + main
+    db.put_summary(dict(body, conversation=main, decisions=[dict(statement, text="restated")]))
+    db.put_summary(dict(body, conversation=other, decisions=[]))
+    current, = memory.lookup(kind="decision")
+    assert current["id"] == old["id"] and current["text"] == "still undecided"
+    with db.tx() as conn:
+        memory.purge_sources(conn, [other])
+    surviving, = memory.lookup(id=old["id"])
+    assert surviving["text"] == "still undecided"
+    assert {s["conversation"] for s in surviving["sources"]} == {main}

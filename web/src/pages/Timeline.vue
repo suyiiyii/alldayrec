@@ -28,6 +28,7 @@ import {
   hhmm,
   lateBehind,
   micGap,
+  onSessionEnd,
   post,
   type Conversation,
   type PhoneSpan,
@@ -35,10 +36,11 @@ import {
   type Recap,
   type Status,
 } from "../lib/api";
+import { answerParts, answerView, recallAnswer, rememberAnswer, type AskResult } from "../lib/ask";
 import { hasNative, inApp, openNative, stage } from "../lib/app";
 import { calendar, dayLabel, loadCalendar, shiftDay, today } from "../lib/calendar";
 import { useHeaderFollow } from "../lib/headerFollow";
-import { clearTimelineSnapshot, readTimelineSnapshot, writeTimelineSnapshot } from "../lib/snapshot";
+import { clearTimelineSnapshot, readTimelineSnapshot, resolveScope, writeTimelineSnapshot } from "../lib/snapshot";
 import { recentDue } from "../lib/todos";
 import { useSocket, useWatch } from "../lib/socket";
 import { SOUND_EVENTS } from "../lib/sounds";
@@ -123,40 +125,39 @@ const yesterday = shiftDay(today(), -1);
 // 问 AI: the words in the search box (or the sheet's) as a question (POST /api/ask, 10-30 s); [c…] in the answer link
 // to the conversation, [c… HH:MM:SS] to that sentence in its transcript. The answer is kept for the tab: back from a
 // cited conversation it is still there
-interface Reply {
-  q?: string; // the question, as typed or heard
-  answer: string;
-  sources: { id: string; kind?: string; start: string; title?: string | null; at?: string; ref?: string }[];
-  calls: unknown[];
-  secs: number;
-}
-const kept = () => {
-  try {
-    return JSON.parse(sessionStorage.getItem("ask") ?? "null") as Reply | null;
-  } catch {
-    return null;
-  }
-};
-const reply = ref<Reply | null>(kept()),
+const account = () => resolveScope()?.account ?? "";
+let owner = account();
+const reply = ref(recallAnswer(owner)),
   question = ref(reply.value?.q ?? ""),
   asking = ref(false),
   askErr = ref(""),
   askErrTitle = ref("");
 let asked = 0; // the newest question: an older one's answer (10-30 s) that lands after it is dropped
-watch(reply, (r) => {
-  try {
-    sessionStorage.setItem("ask", JSON.stringify(r));
-  } catch {}
-});
+watch(reply, (r) => rememberAnswer(owner, r), { flush: "sync" });
+function clearAnswer() {
+  asked++;
+  reply.value = null;
+  question.value = askErr.value = askErrTitle.value = "";
+  asking.value = false;
+}
+function checkAccount() {
+  if (account() !== owner) {
+    owner = account();
+    clearAnswer();
+  }
+}
+const unsubscribe = onSessionEnd(clearAnswer);
 async function askAI(text: string) {
+  checkAccount();
   const my = ++asked;
   asking.value = true;
   askErr.value = "";
   question.value = text;
   const t0 = Date.now();
   try {
-    const r = await post<Reply>("/api/ask", { q: text });
-    if (my === asked) reply.value = { ...r, q: text, secs: Math.round((Date.now() - t0) / 1000) };
+    const r = await post<AskResult>("/api/ask", { q: text });
+    checkAccount();
+    if (my === asked) reply.value = answerView(r, text, Math.round((Date.now() - t0) / 1000));
   } catch (e) {
     if (my === asked) {
       askErr.value = String((e as Error).message ?? e);
@@ -165,12 +166,7 @@ async function askAI(text: string) {
   }
   if (my === asked) asking.value = false;
 }
-const answer = computed(() => {
-  const by = new Map((reply.value?.sources ?? []).map((s) => [s.ref ?? s.id, s]));
-  return (reply.value?.answer ?? "")
-    .split(/([ce]\d{14}(?:-[A-Za-z0-9_]+)?(?: \d\d:\d\d:\d\d)?)/)
-    .map((x) => ({ t: x, s: by.get(x) ?? by.get(x.split(" ")[0]) ?? by.get(x.split("-")[0]) }));
-});
+const answer = computed(() => answerParts(reply.value));
 
 // a phone (and inside the app): asking is a round button that opens a sheet (a modal <dialog>); the answer comes up
 // on top of the page
@@ -449,16 +445,25 @@ async function init() {
 }
 onMounted(() => {
   window.addEventListener("scroll", spy, { passive: true });
+  window.addEventListener("focus", checkAccount);
+  window.cookieStore?.addEventListener("change", checkAccount);
   void init();
 });
 onUnmounted(() => {
   clearTimeout(timer); // sync() writes the current route's query: not the next page's
   io.disconnect();
+  asked++;
+  unsubscribe();
+  window.removeEventListener("focus", checkAccount);
+  window.cookieStore?.removeEventListener("change", checkAccount);
   window.removeEventListener("scroll", spy);
 });
 const { connected, send } = useSocket((m) => {
   // summaries arrive every few seconds while old ones are redone: patch the card, never reload the list
-  if (m.type === "status") status.value = m;
+  if (m.type === "status") {
+    checkAccount();
+    status.value = m;
+  }
   else if (m.type === "self") selfCard.value?.load(); // 「哪个是你？」 popped or was answered
   else if (m.type === "voicecheck") checkCard.value?.load(); // 「这是你吗？」 the same
   else if (m.type === "conversation_removed" || m.type === "conversation_deleted") {
@@ -614,16 +619,13 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
           }}{{
             !asking && reply
               ? " · " +
-                t("timeline.askStats", { n: reply.calls.length, s: reply.secs }, reply.calls.length)
+                t("timeline.askStats", { n: reply.count, s: reply.secs }, reply.count)
               : ""
           }}
           <button
             class="x btn-ghost"
             :title="t('timeline.close')"
-            @click="
-              reply = null;
-              askErr = '';
-            "
+            @click="clearAnswer"
           >
             <Icon name="x" :size="18" />
           </button>
@@ -632,6 +634,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
         <div v-if="asking" class="muted">{{ t("timeline.asking") }}</div>
         <div v-else-if="askErr" class="bad" :title="askErrTitle">{{ askErr }}</div>
         <div v-else class="answer">
+          <div v-if="reply?.memory" class="muted">{{ t("memory.searched") }}</div>
           <template v-for="(p, i) in answer" :key="i"
             ><RouterLink
               v-if="p.s"

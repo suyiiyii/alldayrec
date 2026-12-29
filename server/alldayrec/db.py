@@ -1884,6 +1884,9 @@ def put_summary(s: dict, c: sqlite3.Connection | None = None):
         from alldayrec import memory
 
         cid = s["conversation"]
+        # Only the tenant's memory store consumes extractions. Never copy them
+        # into the public summary projection or re-ingest them on metadata edits.
+        stored = {k: v for k, v in s.items() if k not in ("memories", "memories_partial")}
         old = t.execute("SELECT rowid, status FROM summaries WHERE conversation = ?", (cid,)).fetchone()
         if old:
             if old[1] == "done":
@@ -1891,10 +1894,10 @@ def put_summary(s: dict, c: sqlite3.Connection | None = None):
             search_index.delete_summary_rowid(t, old[0])
         cur = t.execute(
             "INSERT OR REPLACE INTO summaries VALUES (?, ?, ?, ?)",
-            (cid, s["status"], s.get("prompt_version"), json.dumps(s, ensure_ascii=False)),
+            (cid, s["status"], s.get("prompt_version"), json.dumps(stored, ensure_ascii=False)),
         )
-        search_index.index_summary(t, cur.lastrowid, s)
-        memory.sync_summary(t, cid, s)
+        search_index.index_summary(t, cur.lastrowid, stored)
+        memory.sync_summary(t, cid, s if tenant.T().memory_capture else stored)
 
     if c is not None:
         _write(c)
@@ -1911,7 +1914,7 @@ def delete_summary(conv_id: str, c: sqlite3.Connection | None = None):
             search_index.delete_summary_rowid(t, old[0])
         t.execute("DELETE FROM summaries WHERE conversation = ?", (conv_id,))
         from alldayrec import memory
-        memory.retire(t, "summary:" + conv_id)
+        memory.retire_summary(t, conv_id)
 
     if c is not None:
         _delete(c)

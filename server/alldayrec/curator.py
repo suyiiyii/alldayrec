@@ -854,23 +854,14 @@ def compute_cuts(rows: list[dict], extract_spans: list[dict]) -> list[str]:
     n = len(rows)
     for sp in extract_spans:
         fi, li = sp["first_idx"], sp["last_idx"]
+        if not 0 <= fi <= li < n:
+            return []
         if fi > 0:
             cut_indices.add(fi)
         if li + 1 < n:
             cut_indices.add(li + 1)
-    if not cut_indices:
-        return []
-    first_start = rows[0]["start"]
-    cuts: list[str] = []
-    for idx in sorted(cut_indices):
-        ts = rows[idx]["start"]
-        if ts > first_start and (not cuts or ts > cuts[-1]):
-            cuts.append(ts)
-    edges = [first_start, *cuts]
-    for a, b in zip(edges, cuts + [None]):
-        if not any(a <= r["start"] and (b is None or r["start"] < b) for r in rows):
-            return []
-    return cuts
+    cuts = [rows[idx]["start"] for idx in sorted(cut_indices)]
+    return cuts if split.valid_cuts(rows, cuts) else []
 
 
 # ==================== AGENT EXECUTION ====================
@@ -1034,6 +1025,7 @@ def apply_decision(
     model: str | None = None,
     pending_summary: dict | None = None,
     write_summary_on_no_split: bool = True,
+    expected_generation: int | None = None,
 ) -> dict:
     """Atomically apply a validated Curator Agent decision (extract walls or keep_and_highlight or dismiss).
 
@@ -1046,8 +1038,9 @@ def apply_decision(
 
     with db.tx() as t:
         if (
-            db.resolve_conversation(cid) != cid
-            or db.kv(f"conversation_revision:{cid}") != revision
+            not split.current(conv, revision)
+            or (expected_generation is not None and expected_generation != tenant.T().summary_generations.get(cid))
+            or (cuts and not split.valid_cuts(conversation_rows(conv), cuts))
             or depth(cid) != 0
         ):
             return {"applied": False, "action": "stale", "parts": [], "cuts": [], "highlights": []}
@@ -1177,6 +1170,7 @@ async def curate(
                 model=model_name,
                 pending_summary=pending_summary,
                 write_summary_on_no_split=write_summary_on_no_split,
+                expected_generation=expected_generation,
             ),
             limiter=threads.DB,
         )

@@ -108,6 +108,10 @@ async def person(name: str):
                 pf = None  # made from labels or words since changed (or by v1)
         elif not legacy_profile_stands(pf):
             pf = None
+    if pf and "used" in pf:
+        # A later merge can reveal that older evidence came from a single meeting.
+        pf = {**pf, "facts": [f for f in pf.get("facts") or []
+                              if f.get("kind") != "trait" or profiles.trait_stands(f.get("src") or [], member_map)]}
     extra = {}
     if evidence_enabled():
         extra["speech"] = await anyio.to_thread.run_sync(latest_speech, name, convs, limiter=threads.DB)
@@ -169,7 +173,7 @@ def profile_inputs(name: str) -> tuple[str, dict, dict, str | None]:
     for m in ms:
         c = find_conversation(m["conv"])
         m.update(summary=db.summary(c["id"]), conv_rows=conversation_rows(c))
-    return *profiles.evidence_v2(name, convs, ms, conversation_rows), convs[0]["start"]
+    return *profiles.evidence_v2(name, convs, ms, conversation_rows, db.active_episode_member_map()), convs[0]["start"]
 
 
 async def make_profile(name: str, auto: bool = False) -> dict:

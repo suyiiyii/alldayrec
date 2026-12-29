@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from "vue";
 import AppHeader from "../components/AppHeader.vue";
 import Avatar from "../components/Avatar.vue";
 import DeviceCard from "../components/DeviceCard.vue";
@@ -13,6 +13,7 @@ import {
   getAudioRetention,
   getVoiceprintState,
   hhmm,
+  onSessionEnd,
   post,
   setAudioRetention,
   type AudioRetentionPolicy,
@@ -25,6 +26,8 @@ import {
 import { inApp } from "../lib/app";
 import { dayLabel } from "../lib/calendar";
 import { loadRegistry, type DeviceRegistry, type RegisteredDevice } from "../lib/deviceRegistry";
+import { memoryAccess } from "../lib/memory";
+import { resolveScope } from "../lib/snapshot";
 import { useSocket } from "../lib/socket";
 import { speakerLabel } from "../lib/speakers";
 import { loadStars, stars } from "../lib/stars";
@@ -35,6 +38,22 @@ import { toast } from "../lib/toast";
 // reported ones (a long press on a row; each opens its conversation's 原文 there, or the live page at that time while
 // the conversation goes on), then the pages that are not a daily read
 const status = ref<Status | null>(null);
+const MemoryShelf = defineAsyncComponent(() => import("../components/MemoryShelf.vue"));
+const memoryScope = ref<string | null>(null);
+const access = memoryAccess(() => resolveScope()?.account ?? "", (scope) => { memoryScope.value = scope; });
+const unsubscribe = onSessionEnd(access.clear);
+onMounted(() => {
+  window.cookieStore?.addEventListener("change", access.check);
+  window.addEventListener("focus", access.check);
+  document.addEventListener("visibilitychange", access.check);
+});
+onBeforeUnmount(() => {
+  window.cookieStore?.removeEventListener("change", access.check);
+  window.removeEventListener("focus", access.check);
+  document.removeEventListener("visibilitychange", access.check);
+  unsubscribe();
+  access.clear();
+});
 const registry = ref<DeviceRegistry | null>(null);
 function updateEntry(updated: RegisteredDevice) {
   const devices = registry.value?.devices;
@@ -56,7 +75,10 @@ const voiceprintState = ref<VoiceprintLearningState | null>(null);
 const clearingVoiceprints = ref(false);
 const clearDialog = ref<HTMLDialogElement | null>(null);
 
-const load = async () => (status.value = await get<Status>("/api/status"));
+async function load() {
+  const next = await access.refresh(() => get<Status>("/api/status"));
+  if (next) status.value = next;
+}
 onMounted(load);
 onMounted(async () => (due.value = await get<Due[]>("/api/todos/due").catch(() => null)));
 onMounted(async () => {
@@ -67,7 +89,13 @@ onMounted(async () => {
   if (import.meta.env.MODE === "demo") return;
   voiceprintState.value = await getVoiceprintState().catch(() => null);
 });
-useSocket((m) => m.type === "status" && (status.value = m), load);
+useSocket((m) => {
+  if (m.type !== "status") return;
+  // This socket may still be connected to the account previously open in a different tab.
+  access.check();
+  if (m.memory_capture !== true && memoryScope.value !== null) access.clear();
+  status.value = m;
+}, load);
 const STARS = 3; // the newest; the rest folded
 // the devices by name (the status every 2 s must not swap the cards under a finger, 11-13): one whose pipeline runs as
 // its full status; one that last recorded more than OLD_DAYS ago folded at the bottom
@@ -219,6 +247,7 @@ function pick(l: Lang) {
       <DeviceCard v-for="d in recorders.archived" :key="d.device" :d="d" :alias="recorders.entries.get(d.device)?.alias" />
       <DeviceEditor v-for="d in recorders.archivedExtra" :key="d.id" :entry="d" compact @saved="updateEntry" />
     </details>
+    <MemoryShelf v-if="memoryScope !== null" :key="memoryScope" :account="memoryScope" />
     <section class="card stars">
       <h2><Icon name="star" :size="18" />{{ t("me.stars") }}</h2>
       <p v-if="!stars.length" class="muted">{{ t("me.starsEmpty") }}</p>

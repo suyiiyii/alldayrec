@@ -93,3 +93,30 @@ def associate(cards: list[dict]) -> list[dict]:
         if alternatives:
             card["other_recordings"] = alternatives
     return cards
+
+
+def observations(cards: list[dict]) -> list[dict]:
+    """One entry per shared recording in this result; never stitch transcripts or drop the source links.
+
+    A chain of pairwise matches is insufficient to establish that every member heard the
+    same conversation. Keep an alternative separate unless it matches every current member.
+    """
+    if len({c.get("device") for c in cards if c.get("device")}) < 2:
+        return cards
+    found = associate([dict(c) for c in cards])
+    ids = {c["id"] for c in found}
+    by_member = {}
+    result = []
+    for card in found:
+        matches = {r["id"] for r in card.pop("other_recordings", []) if r["id"] in ids}
+        group = next((by_member[i] for i in sorted(matches)
+                      if i in by_member and by_member[i][1] <= matches), None)
+        if group is None:
+            result.append(card)
+            by_member[card["id"]] = card, {card["id"]}
+            continue
+        main, members = group
+        members.add(card["id"])
+        main.setdefault("other_recordings", []).append({"id": card["id"], "device": card["device"]})
+        by_member[card["id"]] = group
+    return result

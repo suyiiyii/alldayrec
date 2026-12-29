@@ -109,11 +109,11 @@ def asked(reply: dict, rows: list[dict]) -> list[dict]:
     out = []
     for x in merged(reply.get("parts") or [])[1:]:
         hms = x.get("start")
-        if not isinstance(hms, str) or not re.fullmatch(r"\d\d:\d\d:\d\d", hms):
+        if not rows or not isinstance(hms, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d", hms):
             continue
         d = lambda r: abs(sec(r["start"][11:19]) - sec(hms))
         i = min(range(len(rows)), key=lambda i: min(d(rows[i]), 86400 - d(rows[i])))  # past midnight too
-        if i:
+        if i and min(d(rows[i]), 86400 - d(rows[i])) <= REACH_S:
             out.append({"i": i, "scene": str(x.get("scene") or "")[:30]})
     return out
 
@@ -168,6 +168,10 @@ def plan(reply: dict, rows: list[dict]) -> list[dict]:
 async def ask(rows: list[dict]) -> list[dict]:
     """The cuts that stand in every one of CALLS calls made side by side (the model is not the same twice; a wrong cut
     seldom comes every time), [{i, scene}]; raises on any call error."""
+    # All accepted cuts must be pauses with enough speech on both sides.
+    # Run the same filter before spending three calls on an impossible split.
+    if not keep(rows, [{"i": i} for i, _ in pauses(rows)]):
+        return []
     plans = []
 
     async def one():
@@ -203,23 +207,50 @@ def relink(value, cid: str, where, owner: dict):
     return out
 
 
+def valid_cuts(rows: list[dict], cuts: list[str]) -> bool:
+    """Both split paths must preserve whole, non-empty, uniquely owned row ranges."""
+    if not rows or not cuts or not all(isinstance(c, str) for c in cuts) or cuts != sorted(set(cuts)):
+        return False
+    remaining = set(cuts)
+    if rows[0]["start"] in remaining:
+        return False
+    end = rows[0]["end"]
+    for row in rows[1:]:
+        if row["start"] in remaining:
+            if end > row["start"]:
+                return False
+            remaining.remove(row["start"])
+        end = max(end, row["end"])
+    return not remaining
+
+
+def current(c: dict, revision) -> bool:
+    live = db.conversation(c["id"])
+    generation = c.get("_summary_generation")
+    return (bool(live and c.get("device"))
+            and (generation is None or generation == T().summary_generations.get(c["id"]))
+            and all(c.get(k) == live.get(k) for k in ("id", "device", "start", "end"))
+            and db.kv(f"conversation_revision:{c['id']}") == revision)
+
+
 def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[dict] | None:
     """Split c at cuts (the ISO starts of its later parts) in one transaction; mark it checked when there are none.
     The parts, or None when nothing was split (none, or c changed since revision). force=True skips the split_checked
     short-circuit (for post-summary curator splits) while still enforcing conversation identity and revision guards."""
     cid, device = c["id"], c["device"]
     with db.tx() as t:
-        if (db.resolve_conversation(cid) != cid or db.kv(f"conversation_revision:{cid}") != revision
-                or (not force and db.kv(f"split_checked:{cid}") == (revision or 0))):
+        if not current(c, revision) or (not force and db.kv(f"split_checked:{cid}") == (revision or 0)):
             return None
         if not cuts:
             db.put_kv(f"split_checked:{cid}", revision or 0, t)
             return None
+        c = db.conversation(cid)
+        rows = db.conversation_sentences(c)
+        if not valid_cuts(rows, cuts):
+            return None
         from alldayrec import memory
         memory.materialize(t, "summary:" + cid)
         db.invalidate_episodes_for_convs([cid], t)
-        c = db.conversation(cid)
-        rows = db.conversation_sentences(c)
         edges = [c["start"], *cuts]
         parts = [part([r for r in rows if a <= r["start"] and (b is None or r["start"] < b)]) for a, b in zip(edges, cuts + [None])]
         parts[0]["start"], parts[-1]["end"] = c["start"], c["end"]  # the outer bounds stay

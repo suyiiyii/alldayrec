@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ApiError, configureAuthHooks, get } from "./src/lib/api.ts";
+import { ApiError, configureAuthHooks, get, onSessionEnd } from "./src/lib/api.ts";
 import { installNativeSession } from "./src/lib/nativeSession.ts";
 
 const original = globalThis.fetch;
@@ -80,8 +80,12 @@ try {
     requestsAfterLogin++;
     return new Promise<Response>((resolve) => { finish = resolve; });
   };
+  let privateViewCleared = 0;
+  const unsubscribe = onSessionEnd(() => { privateViewCleared++; });
   const staleSuccess = get("/api/old-profile");
   host.__alldayrecDisconnectSession?.();
+  assert.equal(privateViewCleared, 1);
+  unsubscribe();
   finish(response(200));
   const changed = (e: unknown) => e instanceof ApiError && e.code === "session_changed";
   await assert.rejects(() => staleSuccess, changed);

@@ -141,7 +141,22 @@ def test_v2_hearsay_is_never_their_own():
     assert [(x["text"], x["by"]) for x in got["facts"]] == [("要去上海", "self")], "hearsay moved; a trait needs 5 days"
     assert got["recent"] == [] and [x["text"] for x in got["mentions"]] == ["李四说 TA 要搬家", "要搬家", "下个月搬家"]
     assert [(x["text"], x["by"]) for x in got["open"]] == [("我要发合同", "others"), ("TA 周五回来再谈", "self")], "hearsay is no promise"
-    assert [x["kind"] for x in profiles.check_v2(res, ev, days=5)["facts"] if x["text"] == "做事稳妥"] == ["trait"]
+    assert not [x for x in profiles.check_v2(res, ev, days=5)["facts"] if x["text"] == "做事稳妥"]
+
+
+def test_trait_needs_its_own_independent_scenes_and_no_counterexample():
+    ev = {str(d): dict(conv=f"c{d}", start=f"2026-06-0{d}T09:00", kind="self") for d in range(1, 6)}
+    trait = dict(text="通常早到", kind="trait", src=list(ev), counter_src=[])
+    facts = lambda: profiles.check_v2({"facts": [trait]}, ev, days=8)["facts"]
+    assert facts()[0]["scope"] == "multiple_sessions"
+    trait["counter_src"] = ["6"]
+    assert not facts()
+    trait["counter_src"] = []
+    ev["1"]["episode"] = ev["2"]["episode"] = "one"
+    assert not facts()
+    ev["1"].pop("episode")
+    ev["1"]["end"] = "2026-06-02T09:05"
+    assert not facts()
 
 
 def test_v2_profile_void_after_a_relabel(monkeypatch):

@@ -38,10 +38,11 @@ def counts_as_speech(row: dict) -> bool:
 
 
 class Grouper:
-    def __init__(self, gap_s=GAP_S, min_s=MIN_S, max_s=MAX_S, idle_s=IDLE_S, open_: dict | None = None):
+    def __init__(self, gap_s=GAP_S, min_s=MIN_S, max_s=MAX_S, idle_s=IDLE_S, open_: dict | None = None, *, capture=False):
         """open_: the conversation a restart continues."""
         self.gap, self.min, self.max, self.idle = gap_s, min_s, max_s, idle_s
         self.open = open_
+        self.capture = capture
         self.last_event = time.time()
 
     def sentence(self, s: dict) -> list[dict]:
@@ -74,7 +75,8 @@ class Grouper:
 
     def _close(self) -> list[dict]:
         c, self.open = self.open, None
-        if c["speech_s"] < self.min:
+        # The optional extractor can keep a brief commitment. A silence or noise marker is not speech.
+        if c["speech_s"] < self.min and not (self.capture and c["speech_s"] > 0):
             return []
         c["participants"] = sorted({x.get("speaker") for x in c["sentences"] if x.get("speaker") and x["speaker"] not in IGNORE}, key=str)
         c["state"] = "closed"

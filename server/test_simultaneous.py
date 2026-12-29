@@ -92,3 +92,29 @@ def test_match_coverage_is_symmetric_at_threshold():
     b = list(zip((0, 24000, 51000), WORDS[:3])) + [(100000, "y")]
     assert not _same(a, b)
     assert not _same(b, a)
+
+
+def test_two_devices_one_observation_for_answers_and_recap(tmp_path, monkeypatch):
+    import anyio
+    from alldayrec import ask, mcp_server, recap, summary
+    db.open_db(tmp_path / "observations.db")
+    originals = [add_capture("recorder"), add_capture("phone", 1, [s.upper()+"!" for s in WORDS])]
+    add_capture("separate", 2, ["A separate event in another room"] * 4)
+    day = "2026-02-03"
+    day_view = ask.t_day(day)
+    assert day_view["count"] == len(recap.day_index(day)) == 2
+    linked, = [r for r in day_view["conversations"] if r.get("other_recordings")]
+    assert {linked["id"], linked["other_recordings"][0]["id"]} == set(originals)
+    assert all(cid in mcp_server.day(day) for cid in originals)
+    assert all(ask.t_conversation(cid)["transcript"] for cid in originals)
+
+    async def complete(messages, **kwargs):
+        prompt = messages[-1]["content"]
+        assert prompt.count("## [") == 2 and all(cid in prompt for cid in originals)
+        return {"headline": ""}, {}
+    async def faithful(messages, res, raw, *args):
+        return res, raw
+    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(summary, "faithful", faithful)
+    assert anyio.run(recap.make, day)["conversations"] == 2
+    assert len(db.conversations()) == 3

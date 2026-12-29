@@ -130,6 +130,8 @@ async def summarize_loop(gate_tg=None):
                 if res["status"] == "done":
                     res["todos"] = db.preserve_todos(c["id"], (old or {}).get("todos") or [], res.get("todos") or [], t)
                 db.put_summary(res, t)
+                res.pop("memories", None)
+                res.pop("memories_partial", None)
                 late_store.summary_done(c["id"], t)
             if media != summary.media_labels(rows, summary.not_live(old)):
                 T().speakers["at"] = 0.0  # media eligibility changed; voiceprints and the pending self card stay intact

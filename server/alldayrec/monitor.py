@@ -132,6 +132,7 @@ def status() -> dict:
             "commit": state["commit"], "chunks": T().chunks, "lang": T().lang,
             "engine": asr.ENGINE, "draft_engine": asr.DRAFT_ENGINE, "fallback_engine": asr.ENGINE_FALLBACK or None,  # the pages word them
             **({"sound_events": True} if sound_events.model() else {}),  # the pages' sound tags, bar and filter (none while off)
+            **({"memory_capture": True} if T().memory_capture else {}),
             **({"client_perf": True} if T().client_perf else {})}  # opt-in client profiling switch (none while off)
 
 
