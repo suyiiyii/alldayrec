@@ -194,7 +194,7 @@ def test_recap_counts(store, monkeypatch):
 @pytest.mark.parametrize("cut_off", [False, True])
 def test_carries_over_old_done_hints(tmp_path, monkeypatch, cut_off):
     """Summaries of prompt v15-v17 kept done_hints in their bodies: they become hint rows, once each, an undone one too.
-    cut_off: a start that stopped after the tables were made, before the rows were copied, copies them the next time."""
+    cut_off: an interrupted upgrade rolls back the new table and copies its rows on the next start."""
     db.open_db(tmp_path / "t.db")
     with db.tx() as t:
         db.insert_conversation(t, conv(A))
@@ -210,7 +210,8 @@ def test_carries_over_old_done_hints(tmp_path, monkeypatch, cut_off):
             m.setattr(db, "resolve_todo", lambda i: (_ for _ in ()).throw(KeyboardInterrupt))  # stopped inside the copy
             with pytest.raises(KeyboardInterrupt):
                 db.init()
-        assert db.conn().execute("SELECT count(*) FROM todo_auto").fetchone()[0] == 0
+        assert db.conn().execute("SELECT 1 FROM sqlite_schema WHERE name='todo_auto'").fetchone() is None
+        assert db.summary(B)["done_hints"][0]["id"] == report
     db.init()
     assert db.done_hints()[report] == {"kind": "hint", "reason": "", "conv": B, "at": "2026-11-03T10:00:01.000", "sentence": f"{B}-1",
                                            "speaker": "我", "quote": "发了。", "model": "old", "judged_at": "2026-11-03T11:00:00"}

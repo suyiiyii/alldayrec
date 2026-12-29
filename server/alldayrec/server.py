@@ -17,7 +17,6 @@ import logging
 import importlib.util
 import os
 import shutil
-import sqlite3
 import subprocess
 import threading
 from pathlib import Path
@@ -124,34 +123,11 @@ _runtime = _TenantRuntime()
 
 def _close_tenant_db(t: tenant.Tenant) -> None:
     """Close this thread's cached SQLite connection for ``t.db``, checkpointing WAL and invalidating cross-thread caches."""
-    conns = getattr(db._local, "c", None)
-    if conns:
-        c = conns.pop(t.db, None)
-        if c is not None:
-            cache = getattr(db._local, "conv_cache", None)
-            if cache:
-                cache.pop(id(c), None)
-            try:
-                if not c.in_transaction and t.db.exists():
-                    c.execute("PRAGMA busy_timeout=50")
-                    row = c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                    if row is not None and row[0]:
-                        log.warning(
-                            "wal_checkpoint(TRUNCATE) busy=%s (log=%s, checkpointed=%s) for tenant %s",
-                            row[0], row[1], row[2], t.id,
-                        )
-            except sqlite3.Error:
-                log.warning("wal_checkpoint(TRUNCATE) failed for tenant %s", t.id, exc_info=True)
-            try:
-                c.close()
-            except sqlite3.Error:
-                pass
-    invalidate = getattr(db, "invalidate_path", None)
-    if callable(invalidate):
-        try:
-            invalidate(t.db)
-        except Exception:
-            log.warning("db.invalidate_path failed for tenant %s", t.id, exc_info=True)
+    db.checkpoint_and_close(t)
+    try:
+        db.invalidate_path(t.db)
+    except Exception:
+        log.warning("db.invalidate_path failed for tenant %s", t.id, exc_info=True)
 
 
 def _init_tenant_store(t: tenant.Tenant) -> None:

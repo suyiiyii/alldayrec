@@ -25,7 +25,7 @@ type: reference
 
 | 路径 | 内容 |
 |---|---|
-| `live.db` | SQLite 数据库，见下表；结构定义在 [`server/alldayrec/db.py`](https://github.com/suyiiyii/alldayrec/blob/main/server/alldayrec/db.py) |
+| `live.db` | SQLite 数据库，见下表；结构定义在 [`server/alldayrec/db_schema.py`](https://github.com/suyiiyii/alldayrec/blob/main/server/alldayrec/db_schema.py) |
 | `<日期>.passes.jsonl` | 每一遍转写时引擎的原始输出 |
 | `owner-redimnet2.npz` | 「我」的声纹 |
 | `voices/clips/` | 说话人的声音片段 |
