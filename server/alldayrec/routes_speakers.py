@@ -9,15 +9,16 @@ import re
 
 import anyio.to_thread
 import numpy as np
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 
 from alldayrec import audio, bank, db, gain, hints, people, person_identity, person_profiles, selfvoice, speakers, summary, threads
+from alldayrec import person_candidates, voiceprints
 from alldayrec.core import all_conversations, conversation_rows, find_conversation
-from alldayrec.people import LIKE_MIN, canonical_voice_key, evidence_enabled, name_check, speaker_groups, voice_key
+from alldayrec.people import canonical_voice_key, evidence_enabled, name_check, speaker_groups, voice_key
 from alldayrec.person_profiles import latest_speech
 from alldayrec.tenant import T
-from alldayrec.voice_learning import voice_of
+from alldayrec.voice_learning import enroll_soon, voice_of
 
 log = logging.getLogger("live")
 router = APIRouter()
@@ -72,100 +73,165 @@ async def speaker_undo(body: dict):
 MERGE_SUGGEST = float(os.environ.get("MERGE_SUGGEST", "0.45"))
 
 
-def valid_hint(item: dict, name: str) -> bool:
-    c = find_conversation(item["conv"])
-    if not c or c["id"] != item["conv"] or name in c["participants"]:
-        return False
+def _reviewed(item, name):
+    """Re-anchor a direct name clue and identify every current line the user would change."""
+    c = db.conversation(item["conv"])
+    label = item["label"]
+    if not c or c["id"] != item["conv"] or label not in c["participants"] or name in c["participants"]:
+        return None
     rows = conversation_rows(c)
-    spans = summary.not_live(db.summary(item["conv"]))
-    if item["label"] in summary.media_labels(rows, spans):
-        return False
-    request = {"who": item["label"], "name": name, "kind": item["kind"], "at": item["at"][11:19]}
-    return any(h["at"] == item["at"] and h["quote"] == item["quote"]
-               for h in hints.check({"names": [request]}, rows))
+    s = db.summary(c["id"]) or {}
+    excluded = summary.not_live(s) + (s.get("ai_spans") or [])
+    requests = {a["at"] for a in s.get("ai_requests") or [] if a.get("at")}
+    request = {"who": label, "name": name, "kind": item["kind"], "at": item["at"][11:19]}
+    if not any(h["at"] == item["at"] and h["quote"] == item["quote"] for h in hints.check({"names": [request]}, rows)):
+        return None
+    if not any(x["who"] == label and x["name"] == name and x.get("kind") == item["kind"] and
+               x["at"] == item["at"] and x.get("quote") == item["quote"]
+               for x in hints.shown(db.name_hints(c["id"]).get(c["id"]), s)):
+        return None
+    # Never let media, dictation or a name merely mentioned near a turn stand in for a speaker.
+    affected = []
+    for r in rows:
+        if r["start"] == item["at"] or r.get("speaker") == label:
+            if summary.in_media(r, excluded) or r["start"] in requests or r.get("dictation"):
+                return None
+            affected.append([r.get(k) for k in ("id", "source", "start", "end", "speaker", "text")])
+    return c, affected
 
 
-def name_evidence() -> list[dict]:
-    """One pair per new name. No identity or reference vector is learned by reading this list."""
-    known = set(db.names()) | set(db.aliases()) | hints.NOT_NAMES
-    bank_samples = list(db.people().values())
-    pool = {}
-    checked = {}
+def _dismissal(name, pair):
+    return "dismissed-pair:" + hashlib.sha256(json.dumps([name, pair]).encode()).hexdigest()
 
-    def verified(r, name):
-        key = (r["conv"], r["label"], name, r["at"], r["quote"], r["kind"])
-        if key not in checked:
-            checked[key] = valid_hint(r, name)
-        return checked[key]
 
+def _proposal(name, pair, directory, generation, cache):
+    keys = [voice_key(r) for r in pair]
+    if any(k in directory.apart for k in (tuple(keys), tuple(reversed(keys)))):
+        return None
+    vectors = []
+    for row in pair:
+        key = voice_key(row)
+        if key not in cache:
+            v = voice_of(row["conv"], row["label"])
+            cache[key] = selfvoice.unit(v[0]) if v else None
+        if cache[key] is None:
+            return None
+        vectors.append(cache[key])
+    u, v = vectors
+    if u.shape != v.shape or not u @ v >= 0.70:
+        return None
+    # Honour prior dismissals even though the new review token binds more than the two vectors.
+    legacy = hashlib.sha256(json.dumps([name, pair]).encode() + u.tobytes() + v.tobytes()).hexdigest()
+    if db.kv(_dismissal(name, pair)) or db.kv("dismissed-pair:" + legacy):
+        return None
+    reviewed = [_reviewed(r, name) for r in pair]
+    if not all(reviewed):
+        return None
+    a, b = (r[0] for r in reviewed)
+    if max(a["start"], b["start"]) < min(a["end"], b["end"]):
+        return None  # two devices at the same event, even if the clues straddle midnight
+    present = set(a["participants"] + b["participants"])
+    choices, reserved = directory.choices(name, pair, vectors, present)
+    if reserved and not choices:
+        return None
+    # A stale tab must not attach newly arrived lines, a renamed person or a new group of homonyms.
+    selected = [directory.people[x["person_id"]] for x in choices]
+    state = [generation, legacy, [x[1] for x in reviewed], choices, selected]
+    token = hashlib.sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+    return {"name": name, "pair": pair, "id": token, **({"candidates": choices} if choices else {})}
+
+
+def name_evidence(identities=None) -> list[dict]:
+    """One cross-day pair per name clue. Reading suggestions never learns a name or reference vector."""
+    if not voiceprints.policy_allows_others():
+        return []
+    generation = voiceprints.clear_generation()
+    directory = person_candidates.Directory(identities)
+    pool, cache = {}, {}
     for cid, h in db.name_hints().items():
         if not h.get("names"):
             continue
-        summary_row = db.summary(cid)
-        for x in hints.shown(h, summary_row):
-            if not x.get("quote"):
-                continue
+        for x in hints.shown(h, db.summary(cid)):
             name, label = x["name"], x["who"]
-            if not (2 <= len(name) <= 20 and name.strip() == name and name.isprintable()) or name in known or speakers.ANON.fullmatch(name):
+            if not (isinstance(name, str) and 2 <= len(name) <= 20 and name.strip() == name and name.isprintable()):
                 continue
-            if not re.fullmatch(r"S[0-9]+", label):
-                known.add(name)  # a possible alias of a named voice: leave that decision to the ordinary editor
+            if (name in hints.NOT_NAMES or any(ch in name for ch in "|/") or speakers.ANON.fullmatch(name)
+                    or not isinstance(label, str) or not re.fullmatch(r"S[0-9]+", label)):
                 continue
-            if not (v := voice_of(cid, label)):
+            if not hints.direct(x.get("kind"), name, x.get("quote")):
                 continue
-            row = db.conn().execute("SELECT participants FROM conversations WHERE id = ?", (cid,)).fetchone()
-            if not row or label not in json.loads(row[0]):
-                continue
-            u = selfvoice.unit(v[0])
-            if any(samples.shape[1] != len(u) or np.max(samples @ u) >= LIKE_MIN for _, samples in bank_samples):
-                continue
-            rec = {"conv": cid, "label": label, "kind": x.get("kind"), "at": x["at"], "quote": x["quote"]}
-            pool.setdefault(name, []).append((rec, u))
+            rec = {"conv": cid, "label": label, "kind": x["kind"], "at": x["at"], "quote": x["quote"]}
+            pool.setdefault(name, []).append(rec)
     out = []
-    apart = db.apart()
     for name, options in pool.items():
-        if name in known:
-            continue
-        options.sort(key=lambda e: e[0]["at"], reverse=True)
-        for (a, u), (b, v) in itertools.combinations(options, 2):
-            if a["conv"] == b["conv"] or a["at"][:10] == b["at"][:10] or u.shape != v.shape or not (u @ v >= 0.70):
+        options.sort(key=lambda e: e["at"], reverse=True)
+        for a, b in itertools.combinations(options, 2):
+            if a["conv"] == b["conv"] or a["at"][:10] == b["at"][:10]:
                 continue
-            keys = [voice_key(a), voice_key(b)]
-            if (keys[0], keys[1]) in apart or (keys[1], keys[0]) in apart:
-                continue
-            pair = [a, b]
-            if not all(verified(r, name) for r in pair):
-                continue
-            token = hashlib.sha256(json.dumps([name, pair]).encode() + u.tobytes() + v.tobytes()).hexdigest()
-            if not db.kv("dismissed-pair:" + token):
-                out.append({"name": name, "pair": pair, "id": token})
-            break
+            if db.kv(_dismissal(name, [a, b])):
+                break
+            if suggestion := _proposal(name, [a, b], directory, generation, cache):
+                out.append(suggestion)
+                break
+    if generation != voiceprints.clear_generation() or not voiceprints.policy_allows_others():
+        return []
     return sorted(out, key=lambda e: e["pair"][0]["at"], reverse=True)
 
 
-@router.post("/api/speakers/evidence")
+async def _review_access(request: Request, response: Response):
+    auth = request.scope.get("auth")
+    if request.scope.get("auth_public") or request.scope.get("mcp_link_id"):
+        raise HTTPException(403, "tenant access required")
+    if auth is not None and auth.scopes is not None and "*" not in auth.scopes:
+        if request.method != "GET" or "read" not in auth.scopes:
+            raise HTTPException(403, "insufficient access")
+    response.headers["Cache-Control"] = "no-store"
+
+
+@router.post("/api/speakers/evidence", dependencies=[Depends(_review_access)])
 async def decide_evidence(body: dict):
     """Accept only the two voices actually reviewed, while the same evidence is still available."""
     if not evidence_enabled():
         raise HTTPException(404)
     if body.get("action") not in ("dismiss", "confirm"):
         raise HTTPException(400, "bad action")
+    if not voiceprints.policy_allows_others():
+        raise HTTPException(403, "[voiceprints_blocked] Voice review is unavailable")
     pairs = await anyio.to_thread.run_sync(name_evidence, limiter=threads.DB)
     current = next((p for p in pairs if p["id"] == body.get("id")), None)
+    changed = HTTPException(409, "[speakers_changed] 说话人分组已经变了，刷新页面再试")
     if not current:
-        raise HTTPException(409, "[speakers_changed] 说话人分组已经变了，刷新页面再试")
-    if body["action"] == "dismiss":
-        db.put_kv("dismissed-pair:" + current["id"], True)
-        return {"renamed": 0}
-    for item in current["pair"]:
-        if not valid_hint(item, current["name"]) or name_check([(item["conv"], item["label"])], current["name"]):
-            raise HTTPException(409, "[speakers_changed] 说话人分组已经变了，刷新页面再试")
-    name = _assignment({"name": current["name"], "hint": True}, "name")
-    check_name(name)
-    return await people.name_voices(current["pair"], name)
+        raise changed
+    clue, pair = current["name"], current["pair"]
+    with db.tx(durable=True):
+        if not voiceprints.policy_allows_others():
+            raise HTTPException(403, "[voiceprints_blocked] Voice review is unavailable")
+        generation = voiceprints.clear_generation()
+        if _proposal(clue, pair, person_candidates.Directory(), generation, {}) != current:
+            raise changed
+        if body["action"] == "dismiss":
+            db.put_kv(_dismissal(clue, pair), True)
+            return {"renamed": 0}
+        if current.get("candidates"):
+            pid = body.get("person_id")
+            if not any(pid == option["person_id"] for option in current["candidates"]):
+                raise changed
+            name = _assignment({"person_id": pid}, "name")
+        else:
+            if "person_id" in body or name_check([(r["conv"], r["label"]) for r in pair], clue):
+                raise changed
+            name = _assignment({"name": clue, "hint": True}, "name")
+        check_name(name)
+        # Apply both or neither. Network and inference work stays outside the transaction.
+        try:
+            renamed = [people.apply_rename(r["conv"], r["label"], name) for r in pair]
+        except (people.InvalidRename, people.UnknownConversation) as exc:
+            raise changed from exc
+    await enroll_soon(name, [row for _, rows, _ in renamed for row in rows], generation)
+    return {"renamed": len(renamed), "undo": people.keep_undo([before for _, _, before in renamed])}
 
 
-@router.get("/api/speakers")
+@router.get("/api/speakers", dependencies=[Depends(_review_access)])
 async def speaker_list(others: bool = False):
     """The speakers page's cards of people (named, or OTHERS_MIN_S of speech over OTHERS_MIN_CONVS conversations) and
     how many other voices there are; ?others=1 the cards of those. Cards as the page shows them (the home uplink is slow:
@@ -173,7 +239,10 @@ async def speaker_list(others: bool = False):
     gs = await anyio.to_thread.run_sync(speaker_groups, limiter=threads.DB)
     extra = {} if others else {"identities": person_identity.directory()}
     if not others and evidence_enabled():
-        extra["evidence"] = await anyio.to_thread.run_sync(name_evidence, limiter=threads.DB)
+        extra["evidence"] = await anyio.to_thread.run_sync(name_evidence, extra["identities"], limiter=threads.DB)
+    if not voiceprints.policy_allows_others():
+        gs = []
+        extra.pop("evidence", None)
     return {**extra, "cards": [{**card(g), "id": g["id"], "name": g["name"], "suggested": [{**card(x), "id": x["id"], "score": x["score"]} for x in g["suggested"]]}
                       for g in gs if g["minor"] == others],
             "others": sum(g["minor"] for g in gs)}
@@ -300,6 +369,9 @@ def label_suggestions(c: dict, groups: list[dict], vec: dict, hs: dict | None, a
     alike, or both called the same), and per unnamed label the named speaker its voice is near and the names its
     voice was called in other conversations."""
     cid, rows = c["id"], conversation_rows(c)
+    permitted = voiceprints.policy_allows_others()
+    if not permitted:
+        groups, vec = [], {}
     n = {}
     for r in rows:
         n[r.get("speaker")] = n.get(r.get("speaker"), 0) + 1
@@ -344,7 +416,7 @@ def label_suggestions(c: dict, groups: list[dict], vec: dict, hs: dict | None, a
                     not any(y["who"] == p and y["canon"] == x["name"] for y in names):  # one other is too often a mixed group
                 elsewhere.append({"who": p, "name": x["name"], "convs": len(others)})
     clips = {r[0]: {"clip": r[1], "clip_start": r[2], "clip_end": r[3]} for r in db.conn().execute(
-        "SELECT label, clip, clip_start, clip_end FROM voices WHERE conv = ? AND e IS NOT NULL", (cid,))}  # to hear a label
+        "SELECT label, clip, clip_start, clip_end FROM voices WHERE conv = ? AND e IS NOT NULL", (cid,))} if permitted else {}
     return {"names": names, "merge": merge, "like": like, "elsewhere": elsewhere, "clips": clips, "asked": hs is not None}
 
 
@@ -429,6 +501,8 @@ async def voice_clip(name: str):
     (clip_start NULL: the history generator wrote none) takes gain.only_db, its device's one offset for all time; else
     (several, or the first from after 0) it is served as stored, logged and counted (lr_gain_untimed_clips_total).
     Revalidated each time (no-cache): an offset set later must not meet a cached copy."""
+    if not voiceprints.policy_allows_others():
+        raise HTTPException(403, "[voiceprints_blocked] Voice review is unavailable")
     p = T().data / "voices" / "clips" / name  # the history voices' samples
     if not re.fullmatch(r"[\w.-]+\.ogg", name) or not p.is_file():
         raise HTTPException(404, "no such clip")

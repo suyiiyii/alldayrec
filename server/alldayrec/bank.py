@@ -50,11 +50,27 @@ def save_owner(bank: dict[str, np.ndarray]):
 
 
 def owner_bank() -> dict[str, np.ndarray]:
+    from alldayrec import voiceprints
+    if not voiceprints.policy_allows_vault():
+        return {}
+    if db.kv("voiceprints_owner_rebuild") or voiceprints.expired_sources("owner"):
+        return {f"vault-{v['id']}": v["embedding"] for v in voiceprints.list_vault("owner")
+                if v["embedding"] is not None}
     with T().owner_lock:
-        if not owner_npz().exists():
+        if owner_npz().is_symlink() or not owner_npz().exists():
             return {}
         with np.load(owner_npz()) as z:
             return dict(z)
+
+
+def current_owner():
+    """An in-memory owner cannot bypass expiry or a pending disk rebuild."""
+    from alldayrec import voiceprints
+    if not voiceprints.policy_allows_vault():
+        return {}
+    if T().owner is None or db.kv("voiceprints_owner_rebuild") or voiceprints.expired_sources("owner"):
+        return owner_bank()
+    return T().owner
 
 
 def unit(v) -> np.ndarray:
@@ -116,11 +132,17 @@ def fill(name: str) -> None:
     """The name's samples from its ledger, outside the write transaction: samples() clusters its conversations,
     O(n^2) (11-09, one core: 300 of them 18 ms, 1000 0.18 s, 3000 1.6 s); kept only if its n is what the ledger had."""
     # shortcut: n alone says the ledger did not move meanwhile; a forget and a learn of as many between would slip by
+    from alldayrec import voiceprints
+    if not voiceprints.policy_allows_others():
+        return
+    generation = voiceprints.clear_generation()
     rows = db.conn().execute("SELECT conv, row, n, e FROM enrolled WHERE name = ?", (name,)).fetchall()
     if not rows:
         return
     n, E = sum(r[2] for r in rows), samples([(c, r, k, db.vec(e)) for c, r, k, e in rows])
     with db.tx() as t:
+        if generation != voiceprints.clear_generation(t) or not voiceprints.policy_allows_others():
+            return
         if t.execute("SELECT 1 FROM people WHERE name = ? AND n = ?", (name, n)).fetchone():
             t.execute("INSERT OR REPLACE INTO people_samples VALUES (?, ?, ?)", (name, n, db.blob(E)))
 
@@ -129,10 +151,10 @@ def learn(t, name: str, conv: str | None, sentences: list[tuple[dict, np.ndarray
     """Sentences (a row of sentences, its voiceprint) into the name's ledger, each only while it still says `name` (an
     undo of the rename can come before the learning: it took 40 s for a card of 10 conversations). How many."""
     from alldayrec import voiceprints
-    if not voiceprints.policy_allows_vault():
+    if not voiceprints.policy_allows_others():
         return 0
     conv = db.resolve_conversation(conv) if conv else conv
-    k = 0
+    pending = []
     kept_embs: list[np.ndarray] = []
     for r, e in sentences:
         candidates = t.execute(
@@ -141,20 +163,22 @@ def learn(t, name: str, conv: str | None, sentences: list[tuple[dict, np.ndarray
         ).fetchall()
         row = candidates[0] if len(candidates) == 1 else None
         if row:
-            t.execute("INSERT INTO enrolled VALUES (?, ?, ?, 1, ?)", (name, conv, row[0], db.blob(e)))
+            pending.append((name, conv, row[0], db.blob(e)))
             kept_embs.append(unit(e))
-            k += 1
+    k = len(pending)
     if k:
-        recompute(t, name)
         mean_e = unit(np.mean(kept_embs, axis=0))
-        voiceprints.upsert_vote(
+        if voiceprints.upsert_vote(
             t,
             name=name,
             role="other",
             embedding=mean_e,
             source_conv_id=conv,
             quality_score=min(1.0, k / 5.0),
-        )
+        ) is None:
+            return 0
+        t.executemany("INSERT INTO enrolled VALUES (?, ?, ?, 1, ?)", pending)
+        recompute(t, name)
     return k
 
 
@@ -167,7 +191,7 @@ def _sync_vault_for_convs(t, name: str, convs: set[str]) -> None:
                 "DELETE FROM voiceprint_vault WHERE name = ? AND role = 'other' AND source_conv_id = ?",
                 (name, conv),
             )
-        else:
+        elif voiceprints.policy_allows_others():
             total = sum(r[0] for r in rem) or 1
             mean_v = unit(sum(r[0] * db.vec(r[1]) for r in rem) / total)
             voiceprints.upsert_vote(
@@ -177,12 +201,14 @@ def _sync_vault_for_convs(t, name: str, convs: set[str]) -> None:
                 embedding=mean_v,
                 source_conv_id=conv,
                 quality_score=min(1.0, total / 5.0),
-                bypass_policy=True,
             )
 
 
 def forget(t, name: str, rows: list[int]) -> list[tuple]:
     """The ledger rows of these sentences (rowids) taken out of the name's; what they were, for an undo (restore)."""
+    from alldayrec import voiceprints
+    if not voiceprints.policy_allows_others():
+        return []
     q = f"FROM enrolled WHERE name = ? AND row IN ({','.join('?' * len(rows))})"
     gone = [tuple(r) for r in t.execute("SELECT * " + q, (name, *rows))]
     if gone:
@@ -193,6 +219,9 @@ def forget(t, name: str, rows: list[int]) -> list[tuple]:
 
 
 def restore(t, gone: list[tuple]) -> None:
+    from alldayrec import voiceprints
+    if not gone or not voiceprints.policy_allows_others():
+        return
     t.executemany("INSERT INTO enrolled VALUES (?, ?, ?, ?, ?)", gone)
     for name in {g[0] for g in gone}:
         recompute(t, name)
@@ -241,6 +270,11 @@ def relearn(t) -> list[dict]:
 def sync(*names: str) -> None:
     """The names' voiceprints as the store has them now, into every diarist of the tenant (after the transaction):
     their samples made first (fill)."""
+    from alldayrec import voiceprints
+    if not voiceprints.policy_allows_others():
+        for dia in T().dias:
+            dia.people.clear()
+        return
     for name in names:
         fill(name)
     people = db.people()

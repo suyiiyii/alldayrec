@@ -12,7 +12,7 @@ type: reference
 | `redimnet2-b6.onnx` | [ReDimNet2](https://github.com/PalabraAI/redimnet2) B6 | 声纹 | MIT（训练数据见下） | 本仓库的 [`models-v1`](https://github.com/suyiiyii/alldayrec/releases/tag/models-v1) Release |
 | `pyannote-segmentation-3.0.onnx` | [pyannote segmentation-3.0](https://huggingface.co/pyannote/segmentation-3.0)（sherpa-onnx 的 ONNX 导出） | 找出一句话里换人的地方（`SPLIT_TURNS`） | MIT | 本仓库的 `models-v1` Release |
 | `diar_frontend.onnx`、`diar_step.onnx`、`diar_config.json` | [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) | 按词分配说话人（仅 `DIAR_ENGINE=nemotron` 下载，约 399 MB） | OpenMDW-1.1 (NVIDIA) | [DimQ1 FP32 ONNX](https://huggingface.co/DimQ1/nemotron-3-diarization-onnx/tree/abdef3b34628e38018558aeb701478c9a67458f8) |
-| `yamnet.onnx` | [YAMNet](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet) | 听出音乐：外放的歌不取声纹（`MUSIC_DETECT`）；环境声音（`SOUND_MODEL` 里有 `yamnet` 时） | Apache-2.0 | 本仓库的 `models-v1` Release |
+| `yamnet.onnx` | [YAMNet](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet) | 音乐标注（`MUSIC_DETECT`）与环境声音（在 `SOUND_MODEL` 启用 `yamnet`）共享模型，分别按各自时窗和电平计算 | Apache-2.0 | 本仓库的 `models-v1` Release |
 | `mn10_as.onnx` | [EfficientAT](https://github.com/fschmid56/EfficientAT) mn10_as | 环境声音（[`SOUND_MODEL`](./configuration.md#可选-环境声音) 里有 `mn10_as` 时才下载） | MIT | 本仓库的 `models-v1` Release |
 | `dnsmos-p808.onnx` | [DNSMOS](https://github.com/microsoft/DNS-Challenge/tree/master/DNSMOS) P.808（`DNSMOS/model_v8.onnx` 原样，上游提交 `785ab12`） | 音质日报（[`QUALITY=1`](./configuration.md#可选-音质日报) 时才下载） | CC BY 4.0（Microsoft） | 本仓库的 `models-v1` Release |
 

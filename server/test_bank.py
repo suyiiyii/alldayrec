@@ -1,6 +1,7 @@
 """The people bank as a ledger (bank.py): what a rename teaches is filtered, recorded per sentence and taken back
 by the undo either way round; a card that sounds like two people is not named whole without asking, and 拆开 moves a
 half out in one transaction with an undo; a NULL row that drifted is learnt again (relearn)."""
+import datetime as dt
 import subprocess
 import sys
 
@@ -168,9 +169,22 @@ def test_clear_rejects_saved_and_in_flight_undo(store):
     assert error.value.status_code == 409
     assert not ledger() and not db.people() and not db.voices() and not voiceprints.list_vault("other")
     assert db.conversation(cid)["participants"] == ["Pat"] and db.contact("Sam")
-    # New corrections still work after a wipe.
+    # Edits still work but cannot recreate the wiped samples from the original recording.
     recent = anyio.run(rename, cid, {"from": "Pat", "to": "Alex"})
-    assert ledger() and anyio.run(speaker_undo, {"undo": recent["undo"]}) == {"undone": 1}
+    assert not ledger() and db.conversation(cid)["participants"] == ["Alex"]
+    assert anyio.run(speaker_undo, {"undo": recent["undo"]}) == {"undone": 1}
+    assert not ledger() and db.conversation(cid)["participants"] == ["Pat"]
+    start = dt.datetime.fromisoformat(db.kv("voiceprints_cleared_at")) + dt.timedelta(seconds=1)
+    fresh = "c" + start.strftime("%Y%m%d%H%M%S")
+    end = start + dt.timedelta(seconds=4)
+    with db.tx() as t:
+        db.insert_sentences(t, [dict(id="new", start=core.iso(start), end=core.iso(end),
+                                     speaker="S1", source="mic", text="new")])
+        db.insert_conversation(t, dict(id=fresh, start=core.iso(start), end=core.iso(end),
+                                       participants=["S1"], sentences=1, device="mic", speech_s=4))
+    SAID[core.iso(start)] = A
+    anyio.run(rename, fresh, {"from": "S1", "to": "Alex"})
+    assert ledger() == [("Alex", fresh, 1)]
 
 
 def test_clear_while_enrolling_discards_old_embeddings_and_delayed_undo(store, monkeypatch):
@@ -285,8 +299,7 @@ def test_relearn(store, tmp_path):
 
 
 def test_music_row_given_to_someone(store):
-    """A ♪ row (S?, music 1) given to someone is a voice: no music flag, learnt like any fixed sentence; the undo puts
-    S? and the flag back, and takes the learning out."""
+    """A person can be corrected without erasing the acoustic annotation."""
     from alldayrec.routes_sentences import sentence_speaker
     c = conv(1, "S1", [A, A, A, A])
     db.conn().execute("UPDATE sentences SET speaker = 'S?', music = 1 WHERE id = '1-2'")
@@ -301,7 +314,7 @@ def test_music_row_given_to_someone(store):
             check_name(bad)
     r = anyio.run(sentence_speaker, "1-2", {"conv": c, "to": "张三"})
     row = lambda: tuple(db.conn().execute("SELECT speaker, music FROM sentences WHERE id = '1-2'").fetchone())
-    assert row() == ("张三", None) and r["voiceprints"] == 1 and len(ledger()) == len(was) + 1
+    assert row() == ("张三", 1) and r["voiceprints"] == 1 and len(ledger()) == len(was) + 1
     anyio.run(speaker_undo, {"undo": r["undo"]})
     assert row() == ("S?", 1) and ledger() == was
 

@@ -17,7 +17,7 @@ def rows():
                  music=i == MUSIC, dictation="notes" if i == DICTATED else None) for i, (w, x) in enumerate(TEXTS)]
 
 
-SPANS = {"media_spans": [{"from": "2026-10-20T10:00:02.000", "to": "2026-10-20T10:00:02.000"}],
+SPANS = {"media_spans": [{"from": "2026-10-20T10:00:05.000", "to": "2026-10-20T10:00:05.000"}, {"from": "2026-10-20T10:00:02.000", "to": "2026-10-20T10:00:02.000"}],
          "ai_spans": [{"from": "2026-10-20T10:00:03.000", "to": "2026-10-20T10:00:03.000"}]}
 
 
@@ -92,7 +92,7 @@ def test_prompt_marks_media_and_ai_lines(tmp_path):
     conv = {"start": START, "end": "2026-10-20T10:00:03.900"}
     user = place.prompt(conv, rows(), SPANS, None)[1]["content"]
     assert "[10:00:02] S2（外放）: 欢迎来到海边乐园" in user and "[10:00:03] 我（对AI）: 帮我查一下明天的会" in user
-    assert "[10:00:05] S2（歌词）: 回家吧" in user and "[10:00:06] 我（口述）: 我到家了" in user
+    assert "[10:00:05] S2（外放）: 回家吧" in user and "[10:00:06] 我（口述）: 我到家了" in user
     assert "[10:00:00] 我: 上高速了" in user and "没有可用的环境声音" in user and "2026-10-20（周二）10:00" in user
     assert "（引擎或路噪，车、地铁、飞机都算）（vehicle）18 分钟" in place.sound_block({"covered": 30, "vehicle": 18, "music": 0})
 
@@ -236,7 +236,7 @@ def test_sensitive_on_still_needs_a_sentence():
     """Open, every other rule holds: no sentence said to people (a video's, a song's, a dictation, to an AI, none, a
     sound alone): no place; a detail no kept sentence says: none."""
     r = [*rows(), dict(rows()[0], id="r9", start="2026-10-20T10:00:09.000", text="我们到社区卫生服务中心了")]
-    spans = {"media_spans": [{"from": r[-1]["start"], "to": r[-1]["start"]}], "ai_spans": SPANS["ai_spans"]}
+    spans = {"media_spans": [*SPANS["media_spans"], {"from": r[-1]["start"], "to": r[-1]["start"]}], "ai_spans": SPANS["ai_spans"]}
     for at in ("10:00:09", "10:00:03", "10:00:05", "10:00:06", "10:09:99"):
         res = {"label": "其他", "detail": "社区卫生服务中心", "confidence": "high", "evidence": [{"kind": "line", "at": at}]}
         assert place.checked(res, r, spans, None, open_=True) == {"label": None}, at

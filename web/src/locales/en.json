@@ -1224,6 +1224,18 @@
     "noTasks": "No voices to organize right now."
   },
   "evidence": {
+    "choose": "Who spoke in both excerpts?",
+    "compare": "The name “{name}” came up on different days. The voices sound similar. Check the speakers and the context.",
+    "select": "Choose one person for both excerpts",
+    "sameName": "Name matches",
+    "differentName": "Different name",
+    "similar0": "Neither voice matches existing samples",
+    "similar1": "One voice resembles existing samples",
+    "similar2": "Both voices resemble existing samples",
+    "noSample": "No samples for comparison",
+    "previous": "View an earlier manual assignment",
+    "review": "Review selection",
+    "unknown": "Not sure",
     "suggestions": "Name suggestions ({n})",
     "ask": "Are both voices {name}?",
     "detail": "Compare the two candidate voices. Someone else may have said the name.",
@@ -1420,7 +1432,7 @@
     "speaking": "Speaking",
     "noText": "No text recognized in this sentence",
     "dictation": "Dictation → {to}",
-    "music": "Sounds like music playing: no voiceprint taken",
+    "music": "Possible background music",
     "empty": "(empty)",
     "starred": "Starred"
   },

@@ -226,9 +226,12 @@ def test_v2_mentions_skip_rows_the_gates_skip():
 def test_v2_a_tv_is_no_crowd():
     d = "2026-10-03T10:00:00.000"
     rs = [row(d, 0, 60, "张三", "我下周要去上海")] + [row(d, 70 + i * 3, 2, f"S{i}", "广告", music=True) for i in range(9)]
-    assert profiles.segment("张三", rs, {"ai_spans": [], "media_spans": []}) == (rs[:1], None), "labels of music played"
+    media = {"media_spans": [{"from": rs[1]["start"], "to": rs[-1]["start"]}]}
+    assert profiles.segment("张三", rs, media) == (rs[:1], None), "broadcast speakers are not a crowd"
+    assert profiles.heard(dict(rs[0], music=True), media), "speech with background music remains evidence"
+    assert not profiles.heard(rs[-1], media)
     rs += [row(d, 100 + i * 3, 2, f"S{i + 9}", "看看") for i in range(9)]
-    assert profiles.segment("张三", rs, {"ai_spans": [], "media_spans": []})[1] == "crowd"
+    assert profiles.segment("张三", rs, media)[1] == "crowd"
 
 
 def test_v2_refresh_asks_nothing_twice(monkeypatch):

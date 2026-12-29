@@ -118,9 +118,9 @@ def sha(rows: list[dict], s: dict | None) -> str:
 
 
 def heard(r: dict, s: dict) -> bool:
-    """A row a person said to people: not music, not dictated, not said to an AI (ai_spans: 口述), not played aloud."""
+    """A row a person said to people: not dictated, not said to an AI (ai_spans: 口述), not played aloud."""
     spans = (s.get("ai_spans") or []) + summary.not_live(s)
-    return not r.get("music") and not r.get("dictation") and not summary.in_media(r, spans)
+    return not r.get("dictation") and not summary.in_media(r, spans)
 
 
 def segment(name: str, rows: list[dict], s: dict) -> tuple[list[dict], str | None]:

@@ -12,7 +12,7 @@ import anyio
 import anyio.to_thread
 import numpy as np
 
-from alldayrec import asr
+from alldayrec import alignment, asr
 from alldayrec import audio
 from alldayrec import compute
 from alldayrec import db
@@ -24,10 +24,10 @@ from alldayrec import qwen_stream
 from alldayrec import summary
 from alldayrec import threads
 from alldayrec import ws
-from alldayrec.conversations import IGNORE, Grouper
-from alldayrec.core import diarizer, iso, owner_npz, queue_summary, state
+from alldayrec.conversations import counts_as_speech, IGNORE, Grouper
+from alldayrec.core import diarizer, iso, queue_summary, state
 from alldayrec.pipeline_state import PipelineState
-from alldayrec.segmenter import BUFFER_S, MERGE_GAP_S, SR, Segmenter, next_cut, speech_in
+from alldayrec.segmenter import BUFFER_S, MERGE_GAP_S, SR, Segmenter, next_cut, sample_edge, speech_in
 from alldayrec.tenant import T
 from alldayrec.transcript import EDGE_S, TrackTrace, clip_turns, final_rows, group_key, label, label_sentences, overlaps, track_key, voices
 
@@ -79,11 +79,11 @@ def seg_embs(device: str, segs: list[dict], vs: list, at) -> list[tuple]:
     final_rows left them) and the segment's place in vs; none for a part in no row. No new inference; db.put_seg_embs
     puts the rowid and the start for the row."""
     model = f"{infer.EMB}@{infer.MODELS[infer.EMB][:12]}"
-    ts = lambda s: db.ms(iso(at(s / 1000)))  # as its row's start: db.ms of the same iso
+    ts = lambda s, end=False: db.ms(iso(sample_edge(at, s / 1000, end=end)))  # as its row's start: db.ms of the same iso
     rows = {id(o): g["row"] for g in segs for o in (g, *(g.get("words") or []))}
     # a part is in segs, or label() joined it again into one holding its first word (by identity: segments overlap)
     row = lambda p: rows.get(id(p if id(p) in rows or not p.get("words") else p["words"][0]))
-    return [(device, ts(p["start_ms"]), ts(p["end_ms"]), k if len(v) > 1 else 0, p.get("engine_speaker"), model,
+    return [(device, ts(p["start_ms"]), ts(p["end_ms"], True), k if len(v) > 1 else 0, p.get("engine_speaker"), model,
              np.asarray(e, np.float16).tobytes(), gain.offset_db(device, ts(p["start_ms"])) or 0.0, r, i)
             # gain_db: the offset x (as voices() embeds it; lift: the engine's) has at the segment's start; one over a
             # since_ms of the offset (gain.py) is recorded at its start's, the later part's not said
@@ -160,15 +160,28 @@ async def pipeline(device: str):
 
     from alldayrec import voiceprints
     from alldayrec.diarist import Diarist, relabel
-    if voiceprints.policy_allows_vault():
-        bank = {k: e for k, (_, e) in db.people().items()}
-        vp = owner_npz()
-        owner = dict(np.load(vp)) if vp.exists() else {}  # a new instance has nobody's voiceprint yet: nobody is 我 (selfvoice)
-    else:
-        bank, owner = {}, {}
+    initial_stamp = voiceprints.matching_stamp()
+    owner, bank = voiceprints.matching_banks()
     embed, dia, grouper = state["embed"], Diarist(owner, people=bank), Grouper(open_=db.kv(f"open_conversation:{device}"))
     ddia = Diarist(owner, people=bank)  # the drafts' own clustering: it never touches the final labels
     T().dias.extend([dia, ddia])  # a rename on the conversation page teaches every diarist of the tenant a name
+    stamps = {dia: initial_stamp, ddia: initial_stamp}
+
+    def refresh_bank(recognizer):
+        # Reset on the owning pipeline, never while the worker is updating the cluster arrays.
+        nonlocal owner
+        stamp = voiceprints.matching_stamp()
+        if stamps[recognizer] != stamp:
+            fresh_owner, fresh_people = voiceprints.matching_banks()
+            recognizer.reset()
+            recognizer.set_bank(fresh_owner)
+            recognizer.people = fresh_people
+            stamps[recognizer] = stamp
+            if recognizer is dia:
+                owner = fresh_owner
+                st.voiced.clear()
+        return stamp
+
     live_failed = 0.0
 
     def open_view() -> dict | None:
@@ -180,7 +193,7 @@ async def pipeline(device: str):
             o = None  # the drafts begin after the open conversation's gap: a new one
         if not o and not ds:
             return None
-        speech = sum(db.seconds(r) for r in ds if r.get("speaker") not in IGNORE)
+        speech = sum(db.seconds(r) for r in ds if counts_as_speech(r))
         rows = (o["sentences"] if o else []) + ds
         # people from one layer: the drafts' own clustering labels the same voice apart from the final rows
         said = {r["speaker"] for r in (o["sentences"] if o and o["sentences"] else ds) if r.get("speaker") and r["speaker"] not in IGNORE}
@@ -217,8 +230,10 @@ async def pipeline(device: str):
         rows = [db._sentence(r) for r in records]
         if not vs or not rows or all(v["e"] is None for v in vs):
             return None
-        eff_owner = owner if voiceprints.policy_allows_vault() else {}
-        eff_people = dia.people if voiceprints.policy_allows_vault() else {}
+        if stamps[dia] != voiceprints.matching_stamp() or not stamps[dia][1]:
+            return None
+        eff_owner = owner
+        eff_people = dia.people if stamps[dia][2] else {}
         # Tracked parts can touch exactly. Use the row assigned by final_rows so
         # the next speaker's first word never votes for the preceding row.
         labels = relabel([v["e"] for v in vs], [v["dur"] for v in vs], eff_owner,
@@ -239,12 +254,18 @@ async def pipeline(device: str):
         return (rows, changed, [r["rowid"] for r in records]) if missing <= len(rows) // 10 else None
 
     async def commit(closed: list[dict], rows: list[dict] | None = None, lo: str = "", hi: dt.datetime | None = None, coverage=None,
-                     embs: list[tuple] = ()):
+                     embs: list[tuple] = (), voice_stamp=None):
         """One transaction: the piece's rows (and its segments' voiceprints, embs: seg_embs, whose failure leaves the
         rest) replace [lo, hi), closed conversations (with the live analysis that overlaps one), the finalized time,
         the open conversation. Coverage belongs only to this device."""
         lv = st.live
         with db.tx() as t:
+            if voice_stamp is not None and voice_stamp != voiceprints.matching_stamp():
+                voiceprints.filter_labels(rows, voice_stamp)
+                st.voiced.clear()
+                embs = ()
+                for c in closed:
+                    c["participants"] = sorted({r["speaker"] for r in c["sentences"] if r.get("speaker") and r["speaker"] not in IGNORE})
             reserved: set[str] = set()
             recs = [record(c, reserved) for c in closed]
             if rows is not None:
@@ -382,7 +403,9 @@ async def pipeline(device: str):
 
     def rebank():
         nonlocal owner
-        if not grouper.open and T().owner is not None and T().owner is not owner:
+        if (not grouper.open and T().owner is not None and T().owner is not owner
+                and voiceprints.policy_allows_vault() and not voiceprints.expired_sources("owner")
+                and not db.kv("voiceprints_owner_rebuild")):
             owner = T().owner  # 我 picked on the card (self_answer): from the next conversation on, never the open one
             dia.set_bank(owner)
             ddia.set_bank(owner)
@@ -443,6 +466,8 @@ async def pipeline(device: str):
             async with embeds:
                 with perf.timed(j["cost"], "embed_ms"):  # with music.py's YAMNet when on
                     j["trace"] = TrackTrace()
+                    j["voice_stamp"] = voiceprints.matching_stamp()
+                    voiceprints.restrict_segments(segs, j["at"])
                     j["vs"] = await anyio.to_thread.run_sync(
                         voices, embed, segs, j["x"], state["music"], state["turns"], diarize, j["trace"], limiter=threads.INFER)
             j["segs"] = segs
@@ -468,6 +493,7 @@ async def pipeline(device: str):
             return True
         at, t = j["at"], time.perf_counter()
         was_open = bool(grouper.open)
+        stamp = refresh_bank(dia)
         m0 = dia.mark()
         perf.add(fcost, **j["cost"])  # a failed try's too, as before
         j["cost"] = {}
@@ -476,6 +502,8 @@ async def pipeline(device: str):
             if j["error"]:
                 raise j["error"]
             segs = list(j["segs"])  # label() puts a split sentence's parts in it: a retry starts from the engine's again
+            if j.get("voice_stamp") != stamp:
+                j["vs"] = [None] * len(segs)
             with perf.timed(fcost, "embed_ms"):
                 marks = await anyio.to_thread.run_sync(label, dia, segs, j["vs"], limiter=threads.INFER)
         except Exception as e:
@@ -508,15 +536,18 @@ async def pipeline(device: str):
             ws.note(f"{device}：定稿推理持续样本错误（{reason}，已重试 {tries} 次），本块 {len(segs)} 句保留文字并降级为 S?", "error")
             with perf.timed(fcost, "embed_ms"):
                 marks = await anyio.to_thread.run_sync(label, dia, segs, j["vs"], limiter=threads.INFER)
+        voiceprints.filter_labels(segs, stamp)
         engine = segs[0]["engine"] if segs else None
         by_label = {}
         for g in segs:  # summary log for st.refine["speakers"]; rows keep per-segment confidence
+            g.pop("_no_voice", None)
             by_label[g["speaker"]] = max(by_label.get(g["speaker"], 0.0), g["confidence"])
         lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, base, len(x) / SR, None, 0.0, at, 0.0)
+        alignment.attach(rows, segs, at, layer="final", commit=state.get("commit"))
         db.identify_finals(device, rows)
         reviewed = bool(j["trace"].pyannote_reviewed)
         st.voiced += [{"start": iso(at(g["start_ms"] / 1000)), "dur": (g["end_ms"] - g["start_ms"]) / 1000,
-                          "e": dia.E[m[0] - 1] if m else None,  # music: no turn mates, so relabel keeps it S?
+                          "e": dia.E[m[0] - 1] if m else None,  # no embedding leaves the row anonymous
                           "key": group_key(g, iso(base)), "track": track_key(g, iso(base)),
                           "pyannote_reviewed": bool(g.get("pyannote_reviewed") or reviewed),
                           "row": rows[g["row"]]["id"] if g["row"] is not None else None}
@@ -534,14 +565,14 @@ async def pipeline(device: str):
         closed = [c for r in rows for c in grouper.sentence(r)]
         closed += grouper.advance(hi)
         embs = []
-        if T().seg_emb:
+        if T().seg_emb and stamp[2]:
             try:
                 embs = seg_embs(device, segs, j["vs"], at)
             except Exception as e:  # only beside the rows: never holds them up
                 log.warning("%s: segment voiceprints not kept: %r", device, e)
                 st.seg_emb_failed += 1
         with perf.timed(fcost, "commit_ms"):
-            await commit(closed, rows, iso(lo), hi, heard, embs=embs)
+            await commit(closed, rows, iso(lo), hi, heard, embs=embs, voice_stamp=stamp)
         final_row(len(x) / SR, len(rows))
         st.refine = {"at": dt.datetime.now().isoformat(timespec="seconds"), "ms": round((j["took"] + time.perf_counter() - t) * 1000),
                         "engine": engine, "speakers": by_label, "changed": len(rows), "piece_s": round(len(x) / SR),
@@ -629,6 +660,7 @@ async def pipeline(device: str):
             st.latency.append(round((shown - dt.datetime.fromisoformat(r["end"])).total_seconds(), 1))
         del st.latency[:-10]
         with db.tx() as t:
+            voiceprints.filter_labels(rows, stamps[ddia])
             db.insert_drafts(t, rows)
             db.put_kv(f"draft_to:{device}", iso(upto), t)
         st.draft_to = upto
@@ -680,6 +712,7 @@ async def pipeline(device: str):
             if not segs:
                 return
             with perf.timed(dcost, "embed_ms"):
+                voiceprints.restrict_segments(segs, at)
                 await anyio.to_thread.run_sync(label_sentences, ddia, embed, segs, x, limiter=threads.INFER)
             rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, t0, len(x) / SR, None, sent, at, 0.0)[2]
             sent = segs[-1]["end_ms"] / 1000
@@ -691,6 +724,7 @@ async def pipeline(device: str):
         async def call():
             with send, perf.timed(dcost, "asr_ms"):  # closed when the call ends, and with it the answers
                 got.append(await asr.engine_segs(x, speech_in(dseg, a0, len(x)), send.send_nowait, engine, "draft", device))
+        refresh_bank(ddia)
         m0 = ddia.mark()
         try:
             with answers:
@@ -702,13 +736,17 @@ async def pipeline(device: str):
             raw = got[0]
             segs = clip_turns(raw, sent)
             with perf.timed(dcost, "embed_ms"):
+                voiceprints.restrict_segments(segs, at)
                 marks = await anyio.to_thread.run_sync(label_sentences, ddia, embed, segs, x, limiter=threads.INFER)
+                for g in segs:
+                    g.pop("_no_voice", None)
         except Exception as e:
             e = threads.first(e)
             ddia.rollback(m0)
             log.warning("%s draft pass failed: %r", device, e)
             st.draft = {"error": str(e)[:200]}
             return False
+        voiceprints.filter_labels(segs, stamps[ddia])
         lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, t0, len(x) / SR, None, sent, at, edge)
         kept = [m for g, m in zip(segs, marks) if m and at(g["start_ms"] / 1000) < hi]  # sentences left open come back next pass
         ddia.rollback(kept[-1] if kept else m0)
@@ -774,6 +812,8 @@ async def pipeline(device: str):
         st.partial = None
         seg = {"start_ms": 0, "end_ms": (b - a) * 1000 // SR, "text": g["text"], "speaker": None}
         x = dseg.audio[max(0, a - dseg.audio_base):max(0, b - dseg.audio_base)]
+        refresh_bank(ddia)
+        voiceprints.restrict_segments([seg], at)
         await anyio.to_thread.run_sync(label_sentences, ddia, embed, [seg], x, limiter=threads.INFER)
         rows = final_rows([seg], {seg["speaker"]: seg["speaker"]}, at(0), (b - a) / SR, None, 0.0, at, 0.0)[2]
         await publish_drafts(rows, at((b - a) / SR), "qwen-stream")

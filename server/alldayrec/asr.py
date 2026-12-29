@@ -1,6 +1,7 @@
 """The ASR providers (PROVIDERS) and the one way the pipelines call them (engine_segs): the audio squeezed and lifted,
 sentences with times and speakers back, ENGINE_FALLBACK on a failure, every try in the calls table."""
 import base64
+import hashlib
 import json
 import logging
 import math
@@ -12,7 +13,7 @@ import urllib.error
 import anyio
 import numpy as np
 
-from alldayrec import assemblyai_asr
+from alldayrec import alignment, assemblyai_asr
 from alldayrec import db
 from alldayrec import gain
 from alldayrec import local_asr
@@ -94,6 +95,32 @@ def sent_audio(x: np.ndarray, speech: list[tuple[float, float]], device: str | N
     return gain.to16(squeeze.lift(xs), device), spans
 
 
+def _model(engine: str, seg: dict) -> str | None:
+    """Record the selected recognizer, not its endpoint, request, credentials or any provider error."""
+    if engine == "local":
+        return local_asr.NAME
+    if engine == "volc":
+        return "doubao-seed-asr-2.0"
+    if engine in ("stepfun", "stepfun-sse"):
+        return "stepaudio-2.5-asr"
+    if engine == "stepfun-file":
+        name = seg.get("_file_model")
+        if not name or name not in FILE_MODELS:
+            return None
+    elif engine == "qwen":
+        name = qwen_asr.MODEL
+    elif engine == "assemblyai":
+        models = assemblyai_asr.speech_models()
+        if len(models) != 1:
+            return None  # the provider chose from multiple requested models
+        name = models[0]
+    else:
+        return None
+    if re.fullmatch(r"(?:qwen-audio-|stepaudio-|doubao-seedasr-|universal-)[0-9][a-z0-9.-]*", name):
+        return name
+    return "custom@" + hashlib.sha256(name.encode()).hexdigest()[:12]
+
+
 async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=None, engine: str = ENGINE, kind: str = "final",
                       device: str | None = None) -> list[dict]:
     """Sentences with times and speaker ids for a window of audio, from `engine` (PROVIDERS), or ENGINE_FALLBACK when
@@ -104,7 +131,17 @@ async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=
     xs, spans = sent_audio(x, speech, device)
     why = None
     for name in dict.fromkeys(filter(None, (engine, ENGINE_FALLBACK))):
-        mark = lambda gs, name=name: squeeze.unsqueeze([{**g, "engine": name, **({"fallback": why} if why else {})} for g in gs], spans, len(x) / squeeze.MS)
+        def mark(gs, name=name):
+            marked = []
+            for g in gs:
+                seg = alignment.prepare(g, len(xs) / squeeze.MS, spans)
+                seg["engine"] = name
+                seg["_asr_model"] = _model(name, g)
+                seg.pop("_file_model", None)
+                if why:
+                    seg["fallback"] = why
+                marked.append(seg)
+            return squeeze.unsqueeze(marked, spans, len(x) / squeeze.MS)
         t = time.perf_counter()
         try:
             segs = await PROVIDERS[name](xs, partial and (lambda gs: partial(mark(gs))))
@@ -223,6 +260,7 @@ async def diarize(x: np.ndarray, model: str = FILE_MODELS[0]) -> list[dict]:
                      t_up - t_enc, t_job - t_up, time.perf_counter() - t_job)
             for g in r["segments"]:
                 g["engine"] = model.split("-")[0]
+                g["_file_model"] = model
             return r["segments"]
         if r["status"] == "FAILED":
             err = str(r.get("error"))

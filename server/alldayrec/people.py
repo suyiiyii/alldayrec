@@ -66,6 +66,8 @@ async def earlier(conv_id: str, label: str) -> dict | None:
     voice's half. voices: conv|label each; group (and suggestion): where they are, for speaker_name to test again; None
     when there are none. No await unless there are some: then the k-means (0.5 s for 3000 voices, 2 s more for
     k-means on 3000 voices) in a DB thread, not INFER's: a rename never waits on voiceprints or a remote infer down."""
+    if not voiceprints.policy_allows_others():
+        return None
     k, start = f"{conv_id}|{label}", conv_start(conv_id)
     # shortcut: none before the groups were first made (seconds of work, not here); the conversation page makes them
     gs, vec = T().speakers["groups"] or [], T().speakers["vec"]  # the card whole yet: after the rename it is made again without it
@@ -97,7 +99,7 @@ def apply_rename(conv_id: str, frm: str, to: str) -> tuple[dict, list[dict], dic
     c = find_conversation(conv_id)
     if not c:
         raise UnknownConversation("no such conversation")
-    if not to or to == "S?" or len(to) > 20 or not to.isprintable() or to == frm or frm == "S?":  # S?: music and odd rows, one at a time only
+    if not to or to == "S?" or len(to) > 20 or not to.isprintable() or to == frm or frm == "S?":  # S?: unknown speakers, one at a time only
         raise InvalidRename("bad name")
     hit = [r for r in conversation_rows(c) if r.get("speaker") == frm]
     if not hit:
@@ -110,15 +112,16 @@ def apply_rename(conv_id: str, frm: str, to: str) -> tuple[dict, list[dict], dic
         refs = {r["rowid"]: _row_ref(r) for r in db.conversation_records(c) if r["speaker"] == frm}
         before |= {"to": to, "after": c["participants"], "hints": db.name_hints(conv_id).get(conv_id),
                    "rows": list(refs), "refs": refs, "generation": voiceprints.clear_generation(t),
-                   "voices": [tuple(r) for r in t.execute("SELECT * FROM voices WHERE conv = ? AND label IN (?, ?)", (conv_id, frm, to))],
+                   "voices": [tuple(r) for r in t.execute("SELECT * FROM voices WHERE conv = ? AND label IN (?, ?)", (conv_id, frm, to))] if voiceprints.policy_allows_others() else [],
                    "apart": [tuple(r) for r in t.execute("SELECT voice, grp FROM apart WHERE voice IN (?, ?)", keys)]}
         t.execute(f"UPDATE sentences SET speaker = ? WHERE rowid IN ({','.join('?' * len(before['rows']))})", (to, *before["rows"]))
         t.execute("UPDATE conversations SET participants = ? WHERE id = ?", (json.dumps(c["participants"], ensure_ascii=False), conv_id))
-        if t.execute("SELECT 1 FROM voices WHERE conv = ? AND label = ?", (conv_id, to)).fetchone():
-            t.execute("DELETE FROM voices WHERE conv = ? AND label = ?", (conv_id, frm))  # a merge: the label's own voice stays
-        else:
-            t.execute("UPDATE voices SET label = ? WHERE conv = ? AND label = ?", (to, conv_id, frm))  # voices and pins follow
-        t.execute("UPDATE OR REPLACE apart SET voice = ? WHERE voice = ?", keys[::-1])
+        if voiceprints.policy_allows_others():
+            if t.execute("SELECT 1 FROM voices WHERE conv = ? AND label = ?", (conv_id, to)).fetchone():
+                t.execute("DELETE FROM voices WHERE conv = ? AND label = ?", (conv_id, frm))  # a merge: the label's own voice stays
+            else:
+                t.execute("UPDATE voices SET label = ? WHERE conv = ? AND label = ?", (to, conv_id, frm))  # voices and pins follow
+            t.execute("UPDATE OR REPLACE apart SET voice = ? WHERE voice = ?", keys[::-1])
         if h := db.name_hints(conv_id).get(conv_id):  # the names it was called go with it
             h["names"] = [{**x, **{k: to for k in ("who", "by") if x.get(k) == frm}} for x in h["names"]]
             db.put_name_hints(h, t)
@@ -195,15 +198,13 @@ def undo_changes(key: str | None) -> dict:
             # The set of participants can be unchanged after an intervening sentence correction.
             if restored.rowcount != len(b["rows"]):
                 raise UndoUnavailable("[undo_gone] 这次改名已经不能撤销了")
-            if b.get("music"):  # a ♪ row given to someone (routes_sentences): heard as music again
-                t.execute(f"UPDATE sentences SET music = 1 WHERE speaker = ? AND rowid IN ({','.join('?' * len(b['music']))})",
-                          (b["from"], *b["music"]))
             t.execute("UPDATE conversations SET participants = ? WHERE id = ?", (json.dumps(b["participants"], ensure_ascii=False), b["conv"]))
-            t.execute("DELETE FROM voices WHERE conv = ? AND label IN (?, ?)", (b["conv"], b["from"], b["to"]))
-            for v in b["voices"]:
-                t.execute(f"INSERT INTO voices VALUES ({','.join('?' * len(v))})", v)
-            t.execute("DELETE FROM apart WHERE voice IN (?, ?)", (f"{b['conv']}|{b['from']}", f"{b['conv']}|{b['to']}"))
-            t.executemany("INSERT INTO apart VALUES (?, ?)", b["apart"])
+            if voiceprints.policy_allows_others():
+                t.execute("DELETE FROM voices WHERE conv = ? AND label IN (?, ?)", (b["conv"], b["from"], b["to"]))
+                for v in b["voices"]:
+                    t.execute(f"INSERT INTO voices VALUES ({','.join('?' * len(v))})", v)
+                t.execute("DELETE FROM apart WHERE voice IN (?, ?)", (f"{b['conv']}|{b['from']}", f"{b['conv']}|{b['to']}"))
+                t.executemany("INSERT INTO apart VALUES (?, ?)", b["apart"])
             if b["hints"]:
                 db.put_name_hints(b["hints"], t)
             db.undo_todo_rename(b["conv"], b.get("todo_labels") or {}, b["to"], t)
@@ -287,6 +288,8 @@ def self_voices() -> list[dict]:
 
 def speaker_groups() -> list[dict]:
     """Takes seconds (every conversation and voice): kept 10 min, redone after a rename or new voices."""
+    if not voiceprints.policy_allows_others():
+        return []
     if evidence_enabled():
         # The warm-up and a simultaneous first page load share one tenant's build.
         with T().speaker_groups_lock:
@@ -295,6 +298,7 @@ def speaker_groups() -> list[dict]:
 
 
 def _speaker_groups(*, batched: bool) -> list[dict]:
+    generation = voiceprints.clear_generation()
     _speakers = T().speakers
     if _speakers["groups"] is not None and time.time() - _speakers["at"] < 600:
         return _speakers["groups"]
@@ -316,6 +320,8 @@ def _speaker_groups(*, batched: bool) -> list[dict]:
     order = lambda g: (g["name"] is not None, g["name"] == "我", -g["count"])  # unnamed and frequent first, 我 last
     out.sort(key=order)
     vec = speakers.centered(vs)
+    if generation != voiceprints.clear_generation() or not voiceprints.policy_allows_others():
+        return []
     _speakers.update(at=0.0 if batched and _speakers["at"] == 0 else time.time(), groups=out, vec=vec)
     return out
 
@@ -376,11 +382,11 @@ async def rename_sentence(c: dict, r: dict, original_conv: str | None, to: str) 
         with db.tx() as t:  # undo_rename's shape: the voices and pins as they are (unchanged), put back as they were
             before = {"conv": c["id"], "from": frm, "to": to, "participants": c["participants"], "after": after, "hints": None,
                       "generation": voiceprints.clear_generation(t), "refs": {r["rowid"]: _row_ref(r)},
-                      "rows": [r["rowid"]], "music": [r["rowid"]] if r.get("music") else [],
-                      "voices": [tuple(v) for v in t.execute("SELECT * FROM voices WHERE conv = ? AND label IN (?, ?)", (c["id"], frm, to))],
+                      "rows": [r["rowid"]],
+                      "voices": [tuple(v) for v in t.execute("SELECT * FROM voices WHERE conv = ? AND label IN (?, ?)", (c["id"], frm, to))] if voiceprints.policy_allows_others() else [],
                       "apart": [tuple(v) for v in t.execute("SELECT voice, grp FROM apart WHERE voice IN (?, ?)", keys)]}
             person_identity.observe_label(t, before, sentence=r)
-            t.execute("UPDATE sentences SET speaker = ?, music = NULL WHERE rowid = ?", (to, r["rowid"]))
+            t.execute("UPDATE sentences SET speaker = ? WHERE rowid = ?", (to, r["rowid"]))
             t.execute("UPDATE conversations SET participants = ? WHERE id = ?", (json.dumps(after, ensure_ascii=False), c["id"]))
             if frm != "我" and not speakers.ANON.fullmatch(frm):  # what it taught the people bank as frm (bank.py)
                 before["enrolled"] = bank.forget(t, frm, [r["rowid"]])
@@ -389,6 +395,8 @@ async def rename_sentence(c: dict, r: dict, original_conv: str | None, to: str) 
             T().speakers["at"] = 0.0
         queue_summary({**c, "participants": after}, keep=True)
         learn = to != "我" and not re.fullmatch(r"S\d+", to) and state.get("embed")
+        # One explicitly attributed sentence can still be evaluated by the enrollment quality checks.
+        # Changing the person never removes the independent acoustic observation from storage.
         rows = [{**r, "conv": c["id"], "music": None}] if learn and db.seconds(r) >= bank.LEARN_MIN_S else []
         ws.note(f"对话 {c['start'][11:19]}：{r['start'][11:19]} 这一句 {frm} 改为 {to}", "state")
     await enroll_soon(to, rows, before["generation"])

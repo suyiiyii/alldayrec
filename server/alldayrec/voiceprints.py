@@ -19,6 +19,7 @@ from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
 import datetime as dt
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -61,6 +62,7 @@ class VoiceprintPolicyDecision:
     reason: str = "default"
     expires_at: str | None = None
     policy_url: str | None = None
+    segment_max_age_days: int | None = None  # None: no provider-imposed age limit
 
 
 @runtime_checkable
@@ -167,30 +169,149 @@ def evaluate_policy(
 ) -> VoiceprintPolicyDecision:
     """Evaluate the active VoiceprintPolicyProvider for the current (or given) tenant."""
     provider = get_policy_provider()
-    if tenant_id is None:
-        t = tenant.current.get(None)
-        if t is None:
-            return _DEFAULT_POLICY.evaluate("", headers)
-        tenant_id = t.id
-    eff_headers = headers if headers is not None else request_headers.get(None)
-    eff_ip = client_ip if client_ip is not None else request_client_ip.get(None)
+    current = tenant.current.get(None)
+    if tenant_id is None and current is not None:
+        tenant_id = current.id
     try:
-        return provider.evaluate(tenant_id, eff_headers, client_ip=eff_ip)
-    except TypeError:
-        return provider.evaluate(tenant_id, eff_headers)
+        if tenant_id is None and provider is not _DEFAULT_POLICY:
+            return _denied("missing_tenant")
+        if current is not None and current.id == tenant_id and cleanup_pending():
+            return _denied("cleanup_pending")
+        eff_headers = headers if headers is not None else request_headers.get(None)
+        eff_ip = client_ip if client_ip is not None else request_client_ip.get(None)
+        # Retain the old interface without retrying a failing provider with less context.
+        fn = provider.evaluate
+        if provider is not _DEFAULT_POLICY and "client_ip" not in inspect.signature(fn).parameters:
+            d = fn(tenant_id or "", eff_headers)
+        else:
+            d = fn(tenant_id or "", eff_headers, client_ip=eff_ip)
+        if not isinstance(d, VoiceprintPolicyDecision) or not all(
+                type(x) is bool for x in (d.enabled, d.allowed, d.geo_blocked, d.allow_other)):
+            return _denied("invalid_policy")
+        if d.segment_max_age_days is not None and (type(d.segment_max_age_days) is not int or d.segment_max_age_days <= 0):
+            return _denied("invalid_policy")
+        if d.expires_at is not None and _is_expired(d.expires_at, _utc_now()):
+            return _denied("policy_expired")
+        return d
+    except Exception:
+        log.warning("Voiceprint policy unavailable; using anonymous transcription")
+        return _denied("policy_unavailable")
+
+
+def _denied(reason):
+    return VoiceprintPolicyDecision(allowed=False, enabled=False, allow_other=False, reason=reason)
+
+
+def _allowed(d):
+    return d.allowed and d.enabled and not d.geo_blocked
 
 
 def policy_allows_embed(headers: Mapping[str, str] | None = None) -> bool:
-    """True when remote/local cross-day voiceprint embedding is permitted for the active tenant."""
-    if tenant.current.get(None) is None:
-        return True
-    d = evaluate_policy(headers)
-    return bool(d.allowed and d.enabled and not d.geo_blocked)
+    """Permission for temporary voice matching, including owner-only mode."""
+    return _allowed(evaluate_policy(headers))
 
 
 def policy_allows_vault(headers: Mapping[str, str] | None = None) -> bool:
-    """True when reading/writing `voiceprint_vault` is permitted for the active tenant."""
+    """Owner vault access. Mixed or third-party data requires policy_allows_others()."""
     return policy_allows_embed(headers)
+
+
+def policy_allows_others(headers: Mapping[str, str] | None = None) -> bool:
+    d = evaluate_policy(headers)
+    return _allowed(d) and d.allow_other
+
+
+def cleanup_pending() -> bool:
+    t = T()
+    if not t.db.exists():
+        return False
+    job = db.kv("voiceprints_cleanup_pending")
+    return bool(job and job.get("generation") != t.cleanup_generation)
+
+
+def extraction_cutoff_ms() -> int | None:
+    """Do not recreate a cleared or expired voice from a delayed piece or a prior recording."""
+    d = evaluate_policy()
+    if not _allowed(d):
+        return 2**63 - 1
+    cleared = db.kv("voiceprints_cleared_at")
+    cutoff = db.ms(cleared) if cleared else None
+    if d.segment_max_age_days is not None:
+        age_cutoff = int(_utc_now().timestamp() * 1000) - d.segment_max_age_days * 86400000
+        cutoff = max(cutoff, age_cutoff) if cutoff is not None else age_cutoff
+    return cutoff
+
+
+def sample_ms(start, used=None):
+    """The preview can be newer than the first input to a mean. Expire the whole mean with its oldest input."""
+    if used:
+        try:
+            inputs = json.loads(used) if isinstance(used, str) else used
+            if inputs:
+                return min(db.ms(at) for at, _, _ in inputs)
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None  # Unknown evidence cannot authorize a read or justify a deletion.
+    if isinstance(start, (int, float)):
+        return start
+    try:
+        return db.ms(start)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def may_extract_at(start, used=None) -> bool:
+    cutoff = extraction_cutoff_ms()
+    if cutoff is None:
+        return True
+    stamp = sample_ms(start, used)
+    return stamp is not None and stamp > cutoff
+
+
+def restrict_segments(segs, at):
+    cutoff = extraction_cutoff_ms()
+    if cutoff is not None:
+        for g in segs:
+            if round(at(g["start_ms"] / 1000).timestamp() * 1000) <= cutoff:
+                g["_no_voice"] = True
+
+
+def matching_banks():
+    """Load only the identity classes the active tenant is authorized to match."""
+    from alldayrec import bank
+    d = evaluate_policy()
+    if not _allowed(d):
+        return {}, {}
+    return bank.owner_bank(), ({k: e for k, (_, e) in db.people().items()} if d.allow_other else {})
+
+
+def matching_stamp() -> tuple:
+    """A generation for clear/expiry plus both live permissions. No voice data in the stamp."""
+    policy = evaluate_policy()
+    allowed = _allowed(policy)
+    expired = None
+    if allowed:
+        expired = db.conn().execute(
+            "SELECT max(expires_at) FROM voiceprint_vault WHERE expires_at IS NOT NULL AND expires_at<=?",
+            (_iso_utc(_utc_now()),)).fetchone()[0]
+    return clear_generation(), allowed, allowed and policy.allow_other, expired
+
+
+def filter_labels(rows, stamp=None):
+    """An in-flight result can retain anonymous turns, never a name from an obsolete bank."""
+    current = matching_stamp()
+    valid = current[1] and (stamp is None or stamp == current)
+    if valid and current[2]:
+        return
+    n = max((int(s[1:]) for r in rows if (s := r.get("speaker")) and re.fullmatch(r"S[0-9]+", s)), default=0)
+    anon = {}
+    for r in rows:
+        speaker = r.get("speaker")
+        if not speaker or _ANON_RE.fullmatch(speaker) or (valid and speaker == "我"):
+            continue
+        r["speaker"] = anon.setdefault(speaker, f"S{n + len(anon) + 1}")
+        for key in ("confidence", "speaker_confidence"):
+            if key in r:
+                r[key] = 0.0
 
 
 def _utc_now(now: dt.datetime | None = None) -> dt.datetime:
@@ -244,7 +365,7 @@ def _is_expired(expires_at: str | None, now_dt: dt.datetime) -> bool:
     if not expires_at:
         return False
     exp = _parse_iso(expires_at)
-    return exp is not None and exp <= now_dt
+    return exp is None or exp <= now_dt
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +400,7 @@ def upsert_vote(
         decision = evaluate_policy()
         if not (decision.allowed and decision.enabled and not decision.geo_blocked):
             return None
-        if role == "other" and not decision.allow_other:
+        if role != "owner" and not decision.allow_other:
             return None
         if expires_at is None and decision.expires_at is not None:
             expires_at = decision.expires_at
@@ -297,10 +418,19 @@ def upsert_vote(
 
     if role in ("owner", "other") and conv_id is not None:
         existing = t.execute(
-            "SELECT id, embedding_f16, quality_score FROM voiceprint_vault "
+            "SELECT id, embedding_f16, quality_score, expires_at FROM voiceprint_vault "
             "WHERE COALESCE(name, '') = ? AND role = ? AND model_version = ? AND source_conv_id = ? LIMIT 1",
             (clean_name or "", role, model_version, conv_id),
         ).fetchone()
+        if existing is not None and _is_expired(existing[3], now_dt):
+            # A new observation is a new vote. Never renew an expired embedding by mixing it back in.
+            t.execute("DELETE FROM voiceprint_vault WHERE id=?", (existing[0],))
+            if role == "other" and model_version == MODEL_VERSION:
+                t.execute("DELETE FROM enrolled WHERE name=? AND conv IS ?", (clean_name, conv_id))
+                from alldayrec import bank
+                bank.recompute(t, clean_name)
+            db.bump_kv("voiceprints_clear_generation", t)
+            existing = None
         if existing is not None:
             old_v = unpack_f16(existing[1])
             old_q = float(existing[2] or 1.0)
@@ -351,7 +481,7 @@ def record_ignored(
 ) -> int | None:
     """Record a `not_a_person` voiceprint (`role=ignored`) so recurring non-contact voices stop popping cards."""
     decision = evaluate_policy()
-    if not (decision.allowed and decision.enabled and not decision.geo_blocked):
+    if not (_allowed(decision) and decision.allow_other):
         return None
     if expires_at is None and decision.expires_at is not None:
         expires_at = decision.expires_at
@@ -393,8 +523,12 @@ def list_vault(
     bypass_policy: bool = False,
 ) -> list[dict]:
     """Read voiceprint rows from `voiceprint_vault`. Returns empty list when policy blocks access."""
-    if not bypass_policy and not policy_allows_vault():
-        return []
+    if not bypass_policy:
+        d = evaluate_policy()
+        if not _allowed(d) or (not d.allow_other and role not in (None, "owner")):
+            return []
+        if not d.allow_other:
+            role = "owner"
     now_dt = _utc_now(now)
     q = "SELECT id, contact_id, name, role, model_version, embedding_f16, source_conv_id, quality_score, created_at, expires_at, last_matched_at FROM voiceprint_vault WHERE model_version = ?"
     args: list[Any] = [model_version]
@@ -422,6 +556,13 @@ def list_vault(
     return out
 
 
+def expired_sources(role: str) -> set:
+    now = _utc_now()
+    return {name for name, expires in db.conn().execute(
+        "SELECT name, expires_at FROM voiceprint_vault WHERE role=? AND expires_at IS NOT NULL AND model_version=?",
+        (role, MODEL_VERSION)) if _is_expired(expires, now)}
+
+
 def vault_pool_mean(
     name: str,
     *,
@@ -431,6 +572,8 @@ def vault_pool_mean(
     conn=None,
 ) -> tuple[int, np.ndarray] | None:
     """Compute the equal-weighted (1-vote-per-conversation) unit mean for `name` in `voiceprint_vault`."""
+    if not (policy_allows_vault() if role == "owner" else policy_allows_others()):
+        return None
     c = conn or db.conn()
     now_dt = _utc_now(now)
     rows = c.execute(
@@ -466,7 +609,7 @@ def is_ignored_voice(
     now: dt.datetime | None = None,
 ) -> bool:
     """Return True if `(conv_id, label)` or `embedding` matches an entry in the `not_a_person` ignore list."""
-    ignored_rows = list_vault("ignored", model_version=model_version, now=now, bypass_policy=True)
+    ignored_rows = list_vault("ignored", model_version=model_version, now=now)
     if not ignored_rows:
         return False
     key = f"{conv_id}|{label}" if (conv_id and label) else None
@@ -496,9 +639,12 @@ def touch_matched(
     now_iso = _iso_utc(now_dt)
     updated = 0
     with db.tx() as t:
+        d = evaluate_policy()
+        if not _allowed(d):
+            return 0
         for vid in vault_ids:
-            row = t.execute("SELECT created_at, expires_at FROM voiceprint_vault WHERE id = ?", (vid,)).fetchone()
-            if row is None:
+            row = t.execute("SELECT created_at, expires_at, role FROM voiceprint_vault WHERE id = ?", (vid,)).fetchone()
+            if row is None or (row[2] != "owner" and not d.allow_other) or _is_expired(row[1], now_dt):
                 continue
             new_exp = row[1]
             if inactivity_days is not None:
@@ -564,8 +710,11 @@ def _sync_owner_from_vault_or_clear(now: dt.datetime | None = None) -> None:
             save_owner(bank_dict)
         else:
             save_owner({})
+        for sidecar in (owner_npz().with_name(owner_npz().name + ".prev"), T().data / "owner-redimnet2.tmp.npz"):
+            _remove_file(sidecar)
+        db.put_kv("voiceprints_owner_rebuild", None)
         for dia in T().dias:
-            dia.set_bank(T().owner or {})
+            dia.set_bank(T().owner or {} if policy_allows_vault() else {})
 
 
 def retract_conversation(conv_id: str) -> dict:
@@ -611,6 +760,9 @@ def retract_conversation(conv_id: str) -> dict:
         retracted_enrolled = t.execute(f"DELETE FROM enrolled WHERE conv IN ({ph})", ids).rowcount
 
         sync_names, owner_recomputed = _reconcile_affected_speakers(t, affected_other, affected_owner)
+        if owner_recomputed:
+            db.put_kv("voiceprints_owner_rebuild", True, t)
+            T().owner = None
 
     if sync_names:
         bank.sync(*sorted(sync_names))
@@ -626,6 +778,28 @@ def retract_conversation(conv_id: str) -> dict:
         "affected_names": sorted(affected_other),
         "owner_recomputed": affected_owner,
     }
+
+
+def _expire_voices(t, cutoff):
+    """Remove only dated, expired derived samples. Retain an empty processed marker per conversation."""
+    removed, clips = 0, set()
+    for rid, start, used, filename in t.execute(
+        "SELECT rowid,coalesce(first_sample_ms,clip_start),used,clip FROM voices WHERE e IS NOT NULL"
+    ).fetchall():
+        at = sample_ms(start, used)
+        if at is None or at > cutoff:
+            continue
+        t.execute("UPDATE voices SET e=NULL,used=NULL,first_sample_ms=NULL,clip=NULL,clip_text=NULL,clip_start=NULL,clip_end=NULL "
+                  "WHERE rowid=?", (rid,))
+        removed += 1
+        if filename and Path(filename).name == filename and filename not in (".", ".."):
+            clips.add(filename)
+    base = T().data / "voices" / "clips"
+    if not base.is_symlink() and not base.parent.is_symlink():
+        for filename in clips:
+            if not t.execute("SELECT 1 FROM voices WHERE clip=? LIMIT 1", (filename,)).fetchone():
+                _remove_file(base / filename)
+    return removed
 
 
 def purge_expired(
@@ -646,15 +820,20 @@ def purge_expired(
     affected_owner = False
     reasons = {"expires_at": 0, "inactivity": 0, "hard_cap": 0}
 
-    with db.tx() as t:
+    with db.tx(durable=True) as t:
+        # Raw segment embeddings have no usage renewal. Their lifetime starts at acquisition.
+        cutoffs = [d for d in (inact_cutoff, cap_cutoff) if d is not None]
+        segments = (t.execute("DELETE FROM seg_emb WHERE start_ms<=?",
+                              (int(max(cutoffs).timestamp() * 1000),)).rowcount if cutoffs else 0)
+        derived = _expire_voices(t, int(max(cutoffs).timestamp() * 1000)) if cutoffs else 0
         rows = t.execute(
-            "SELECT id, name, role, created_at, expires_at, last_matched_at FROM voiceprint_vault"
+            "SELECT id,name,role,created_at,expires_at,last_matched_at,source_conv_id,model_version FROM voiceprint_vault"
         ).fetchall()
-        for vid, name, role, created_at, expires_at, last_matched_at in rows:
+        for vid, name, role, created_at, expires_at, last_matched_at, conv_id, model in rows:
             reason = None
             created_dt = _parse_iso(created_at)
             matched_dt = _parse_iso(last_matched_at) or created_dt
-            if _is_expired(expires_at, now_dt):
+            if _parse_iso(expires_at) and _is_expired(expires_at, now_dt):
                 reason = "expires_at"
             elif cap_cutoff is not None and created_dt is not None and created_dt <= cap_cutoff:
                 reason = "hard_cap"
@@ -665,9 +844,16 @@ def purge_expired(
                 reasons[reason] += 1
                 if role == "owner":
                     affected_owner = True
-                elif role == "other" and name:
+                elif role == "other" and name and model == MODEL_VERSION:
                     affected_other.add(name)
+                    t.execute("DELETE FROM enrolled WHERE name=? AND conv IS ?", (name, conv_id))
 
+        if expired_ids or segments or derived:
+            generation = db.bump_kv("voiceprints_clear_generation", t)
+            for key in ("selfvoice", "voicecheck"):
+                st = db.kv(key, t)
+                if st and st.get("card"):
+                    db.put_kv(key, {**st, "card": None}, t)
         if expired_ids:
             ph = ",".join("?" * len(expired_ids))
             t.execute(f"DELETE FROM voiceprint_vault WHERE id IN ({ph})", expired_ids)
@@ -675,15 +861,21 @@ def purge_expired(
             # so expired biometrics do not survive in legacy bank tables.
             for name in sorted(affected_other):
                 still = t.execute(
-                    "SELECT 1 FROM voiceprint_vault WHERE name = ? AND role = 'other' LIMIT 1",
-                    (name,),
+                    "SELECT 1 FROM voiceprint_vault WHERE name = ? AND role = 'other' AND model_version=? LIMIT 1",
+                    (name, MODEL_VERSION),
                 ).fetchone()
                 if still is None:
                     t.execute("DELETE FROM enrolled WHERE name = ?", (name,))
             sync_names, owner_recomputed = _reconcile_affected_speakers(t, affected_other, affected_owner, now=now_dt)
         else:
             sync_names, owner_recomputed = set(), False
+        # The owner file and its backup are outside SQLite. Block the stale file and retry after a crash.
+        if owner_recomputed:
+            db.put_kv("voiceprints_owner_rebuild", True, t)
+        owner_recomputed = bool(db.kv("voiceprints_owner_rebuild", t))
 
+    if expired_ids or segments or derived:
+        _drop_matching_cache(generation)
     if sync_names:
         bank.sync(*sorted(sync_names))
     if owner_recomputed:
@@ -693,9 +885,11 @@ def purge_expired(
 
     return {
         "purged": len(expired_ids),
+        "purged_segments": segments,
+        "purged_voices": derived,
         "reasons": reasons,
         "affected_names": sorted(affected_other),
-        "owner_recomputed": affected_owner,
+        "owner_recomputed": owner_recomputed,
     }
 
 
@@ -708,126 +902,119 @@ def clear_generation(c=None) -> int:
     return db.kv("voiceprints_clear_generation", c) or 0
 
 
-def clear_voiceprints() -> dict:
-    """Atomically wipe all biometric voiceprint data and local voice clips for the active tenant.
+def _drop_matching_cache(generation):
+    """Invalidate work captured under the previous grant without rewriting a transcript."""
+    team = T()
+    for key, snapshots in list(team.undo.items()):
+        if any(b.get("generation", 0) < generation for b in snapshots):
+            team.undo.pop(key, None)
+    team.owner = None
+    for dia in list(team.dias):
+        dia.set_bank({})
+        dia.people.clear()
+    team.speakers.update(at=0.0, groups=None, vec={})
+    team.hotwords["at"] = 0.0
 
-    Clears:
-      - Tables: `voiceprint_vault`, `voices`, `apart`, `seg_emb`, `enrolled`, `people`, `people_samples`
-      - Voiceprint-only kv keys: `selfvoice`, `voicecheck`, `me_centroids`, `voiceprint_selector`
-      - Files: `owner-redimnet2.npz` (+ `.prev`, `.tmp.npz`) and every local file referenced by `voices.clip`
-    Preserves intact:
-      - `contacts`, `profiles`, `aliases`, `conversations`, `sentences`, `summaries`, `todo_*`,
-        `stars`, `timelines`, `episodes`, `episode_members`, `name_hints`, and audio recordings.
-    """
-    counts: dict[str, int] = {}
-    clip_names: list[str] = []
 
-    cur_t = T()
-    with ExitStack() as locks:
-        with db.tx(durable=True) as t:
-            # An undo may already have taken its snapshot out of memory, or be
-            # waiting for background enrollment. Fence it in the same transaction.
-            generation = db.bump_kv("voiceprints_clear_generation", t)
-            # Preserve text contact names before clearing legacy people table
-            for (pname,) in t.execute("SELECT name FROM people WHERE name != '我'").fetchall():
-                if pname and not _ANON_RE.fullmatch(pname):
-                    db.ensure_contact(t, pname)
+def invalidate_matching():
+    """A provider calls this after changing consent, including a downgrade to owner-only."""
+    with db.tx(durable=True) as t:
+        generation = db.bump_kv("voiceprints_clear_generation", t)
+        for key in ("selfvoice", "voicecheck"):
+            st = db.kv(key, t)
+            if st and st.get("card"):
+                db.put_kv(key, {**st, "card": None}, t)
+    _drop_matching_cache(generation)
 
-            clip_names = [
-                r[0]
-                for r in t.execute("SELECT DISTINCT clip FROM voices WHERE clip IS NOT NULL AND clip != ''").fetchall()
-                if r[0]
-            ]
 
-            for table in (
-                "voiceprint_vault",
-                "voices",
-                "apart",
-                "seg_emb",
-                "enrolled",
-                "people",
-                "people_samples",
-            ):
-                counts[table] = t.execute(f"DELETE FROM {table}").rowcount
+def _remove_file(path):
+    """Return whether an owned file was removed. Never follow links outside this tenant."""
+    if path.is_symlink():
+        return False
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
 
-            for kv_key in ("selfvoice", "voicecheck", "me_centroids", "voiceprint_selector"):
-                t.execute("DELETE FROM kv WHERE key = ?", (kv_key,))
 
-            # The new generation becomes visible at commit. Block new file reads
-            # and writes until the previous owner bank and its sidecars are gone.
-            locks.enter_context(cur_t.owner_lock)
-
-        # No SQL or external policy hooks while holding only the owner lock.
-        # Reset in-memory tenant caches & diarists
-        # Drop raw voice and enrollment vectors, preserving any new edits that
-        # another request made after this wipe committed on the worker thread.
-        for key, snapshots in list(cur_t.undo.items()):
-            if any(b.get("generation", 0) < generation for b in snapshots):
-                cur_t.undo.pop(key, None)
-        cur_t.owner = {}
-        for dia in list(cur_t.dias):
-            dia.set_bank({})
-            dia.people.clear()
-        cur_t.speakers["at"] = 0.0
-        cur_t.speakers["groups"] = None
-        cur_t.speakers["vec"] = {}
-        cur_t.hotwords["at"] = 0.0
-
-        # Safely remove owner-redimnet2.npz (and sidecar .prev / .tmp.npz), refusing symlinks
-        npz = owner_npz()
-        owner_removed = False
-        for p in (npz, npz.with_name(npz.name + ".prev"), cur_t.data / "owner-redimnet2.tmp.npz"):
-            if p.is_symlink():
-                log.warning("clear_voiceprints: refusing to unlink symlink %s", p)
+def _finish_clear(job):
+    """Retry only outstanding file and provider work. A failed callback must not replay a SQL wipe."""
+    team = T()
+    deleted = {"owner_npz": False, "clips": []}
+    failed = {"generation": job["generation"], "owner": [], "clips": [], "notify": False}
+    for name in job["owner"]:
+        try:
+            if _remove_file(team.data / name) and name == owner_npz().name:
+                deleted["owner_npz"] = True
+        except OSError:
+            failed["owner"].append(name)
+    base = team.data / "voices" / "clips"
+    for name in job["clips"]:
+        if Path(name).name != name or name in (".", ".."):
+            continue
+        try:
+            if base.parent.is_symlink() or base.is_symlink():
                 continue
-            if p.is_file():
-                try:
-                    p.unlink(missing_ok=True)
-                    if p == npz:
-                        owner_removed = True
-                except OSError as exc:
-                    log.warning("clear_voiceprints: failed to delete %s: %s", p, exc)
+            if _remove_file(base / name):
+                deleted["clips"].append(name)
+        except OSError:
+            failed["clips"].append(name)
+    return failed, deleted
 
-    # Safely remove all local short clip files referenced by voices.clip (no traversal, no symlinks)
-    raw_clips_dir = cur_t.data / "voices" / "clips"
-    clips_dir = raw_clips_dir.resolve()
-    deleted_clips: list[str] = []
-    for clip in sorted(set(clip_names)):
-        if Path(clip).name != clip:
-            continue
-        raw_target = raw_clips_dir / clip
-        if raw_target.is_symlink():
-            log.warning("clear_voiceprints: refusing to unlink symlink clip %s", raw_target)
-            continue
-        target = raw_target.resolve()
-        try:
-            target.relative_to(clips_dir)
-        except ValueError:
-            continue
-        if target.is_file():
+
+def clear_voiceprints(*, retry_only=False) -> dict:
+    """Erase the current tenant's biometric material, keeping contacts, words and original recordings.
+    Persist side effects before committing the SQL purge. Retry does not reprocess historical audio.
+    """
+    team = T()
+    counts = {}
+    with team.voice_cleanup_lock:
+        with ExitStack() as locks:
+            with db.tx(durable=True) as t:
+                job = db.kv("voiceprints_cleanup_pending", t)
+                if not job:
+                    if retry_only:
+                        return {"cleared": True}
+                    generation = db.bump_kv("voiceprints_clear_generation", t)
+                    for (name,) in t.execute("SELECT name FROM people WHERE name!='我'").fetchall():
+                        if name and not _ANON_RE.fullmatch(name):
+                            db.ensure_contact(t, name)
+                    npz = owner_npz()
+                    job = dict(generation=generation, owner=[npz.name, npz.name + ".prev", "owner-redimnet2.tmp.npz"],
+                               clips=[x[0] for x in t.execute("SELECT DISTINCT clip FROM voices WHERE clip IS NOT NULL AND clip!=''")],
+                               notify=get_policy_provider() is not _DEFAULT_POLICY)
+                    db.put_kv("voiceprints_cleanup_pending", job, t)
+                    db.put_kv("voiceprints_cleared_at", dt.datetime.now().isoformat(timespec="milliseconds"), t)
+                    for table in ("voiceprint_vault", "voices", "apart", "seg_emb", "enrolled", "people", "people_samples"):
+                        counts[table] = t.execute(f"DELETE FROM {table}").rowcount
+                    for key in ("selfvoice", "voicecheck", "me_centroids", "voiceprint_selector", "voiceprints_owner_rebuild"):
+                        t.execute("DELETE FROM kv WHERE key=?", (key,))
+                locks.enter_context(team.owner_lock)
+                # A new local enrollment can start after commit. The owner lock protects its first read.
+                if not job["notify"] and get_policy_provider() is _DEFAULT_POLICY:
+                    team.cleanup_generation = job["generation"]
+            _drop_matching_cache(job["generation"])
+            team.owner = {}
+            failed, deleted = _finish_clear(job)
+            if failed["owner"] or failed["clips"]:
+                team.cleanup_generation = None
+
+        # Do not call the external policy hook under the SQLite write transaction or owner lock.
+        if job["notify"]:
+            provider = get_policy_provider()
             try:
-                target.unlink(missing_ok=True)
-                deleted_clips.append(clip)
-            except OSError as exc:
-                log.warning("clear_voiceprints: failed to delete clip %s: %s", clip, exc)
-
-    # Notify policy provider (e.g. cloud control DB can reset opt_in = 0)
-    provider = get_policy_provider()
-    hook = getattr(provider, "on_voiceprints_cleared", None)
-    if callable(hook):
-        try:
-            hook(cur_t.id)
-        except Exception:
-            log.exception("VoiceprintPolicyProvider.on_voiceprints_cleared failed for %s", cur_t.id)
-
-    return {
-        "cleared": True,
-        "counts": counts,
-        "deleted_files": {
-            "owner_npz": owner_removed,
-            "clips": deleted_clips,
-        },
-    }
+                if provider is _DEFAULT_POLICY:
+                    raise RuntimeError("waiting for policy provider")
+                provider.on_voiceprints_cleared(team.id)
+            except Exception:
+                log.warning("Voiceprint policy reset pending")
+                failed["notify"] = True
+        remaining = len(failed["owner"]) + len(failed["clips"]) + int(failed["notify"])
+        with db.tx(durable=True) as t:
+            db.put_kv("voiceprints_cleanup_pending", failed if remaining else None, t)
+        team.cleanup_generation = None
+        return {"cleared": not remaining, "pending": remaining, "counts": counts, "deleted_files": deleted}
 
 
 # ---------------------------------------------------------------------------
@@ -979,20 +1166,26 @@ class VoiceprintClipSelector:
 
         # Load voice embeddings indexed by (conv, label) for ignored-voice similarity check
         voice_embs: dict[tuple[str, str], np.ndarray] = {}
-        for r in db.conn().execute("SELECT conv, label, e FROM voices WHERE label IS NOT NULL AND e IS NOT NULL"):
+        candidates = db.conn().execute("SELECT conv, label, e, coalesce(first_sample_ms,clip_start), used FROM voices WHERE label IS NOT NULL AND e IS NOT NULL") if allow_other else ()
+        cutoff_ms = extraction_cutoff_ms()
+        for r in candidates:
+            if cutoff_ms is not None and ((at := sample_ms(r[3], r[4])) is None or at <= cutoff_ms):
+                continue
             v = db.vec(r[2])
             if v is not None:
                 voice_embs[(r[0], r[1])] = v
 
-        has_owner = owner_npz().exists() or bool(list_vault("owner", now=now_dt, bypass_policy=True))
+        has_owner = owner_npz().exists() or bool(list_vault("owner", now=now_dt))
         enrolled_others = {
-            r["name"] for r in list_vault("other", now=now_dt, bypass_policy=True) if r.get("name")
+            r["name"] for r in list_vault("other", now=now_dt) if r.get("name")
         } | {
             r[0] for r in db.conn().execute("SELECT name FROM people WHERE name != '我'").fetchall()
-        }
+        } if allow_other else set()
         clips: list[dict] = []
-
+        cleared_at = db.kv("voiceprints_cleared_at") or ""
         for conv in all_conversations():
+            if (conv.get("end") or "") <= cleared_at:
+                continue
             end_dt = _parse_iso(conv.get("end"))
             if end_dt is None or end_dt < cutoff or end_dt > now_dt + dt.timedelta(minutes=5):
                 continue
@@ -1104,18 +1297,18 @@ def voice_learning_state(
     selector = VoiceprintClipSelector()
     sel_status = selector.status(now_dt)
 
-    owner_rows = list_vault("owner", now=now_dt, bypass_policy=True)
-    other_rows = list_vault("other", now=now_dt, bypass_policy=True)
-    ignored_rows = list_vault("ignored", now=now_dt, bypass_policy=True)
-    people_count = db.conn().execute("SELECT COUNT(*) FROM people").fetchone()[0]
+    allowed = _allowed(decision)
+    others = allowed and decision.allow_other
+    owner_rows = list_vault("owner", now=now_dt) if allowed else []
+    other_rows = list_vault("other", now=now_dt) if others else []
+    ignored_rows = list_vault("ignored", now=now_dt) if others else []
     contacts_count = db.conn().execute("SELECT COUNT(*) FROM contacts").fetchone()[0]
-    owner_enrolled = owner_npz().exists() or len(owner_rows) > 0
-    other_enrolled_names = {r["name"] for r in other_rows if r["name"]} | {
-        r[0] for r in db.conn().execute("SELECT name FROM people WHERE name != '我'").fetchall()
-    }
-
-    pending_self = bool((db.kv("selfvoice") or {}).get("card")) and not owner_npz().exists()
-    pending_check = bool((db.kv("voicecheck") or {}).get("card"))
+    owner_enrolled = allowed and (owner_npz().exists() or bool(owner_rows))
+    people = db.people() if others else {}
+    people_count = len(people)
+    other_enrolled_names = {r["name"] for r in other_rows if r["name"]} | set(people)
+    pending_self = others and bool((db.kv("selfvoice") or {}).get("card")) and not owner_npz().exists()
+    pending_check = others and bool((db.kv("voicecheck") or {}).get("card"))
 
     if decision.geo_blocked:
         st_name = "geo_blocked"

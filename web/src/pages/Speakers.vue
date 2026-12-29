@@ -12,6 +12,7 @@ import { t } from "../i18n";
 import {
   ApiError,
   call,
+  convPath,
   errorTitle,
   get,
   post,
@@ -170,11 +171,19 @@ const evidenceOpen = ref(false);
 const pending = computed(() => evidence.value.filter((x) => !skipped.value.has(x.id)));
 const item = computed(() => (evidenceOpen.value ? pending.value[0] : undefined));
 const confirming = ref("");
+const choice = ref("");
+const choices = computed(() => (item.value?.candidates ?? []).flatMap((match) => {
+  const p = byId.value.get(match.person_id);
+  return p ? [{ ...match, caption: caption(p) }] : [];
+}));
+const target = computed(() => choices.value.find((p) => p.person_id === choice.value));
+const proposed = computed(() => item.value?.candidates?.length ? target.value?.caption : item.value?.name);
 const reviews = ref(new Map<string, SpeechReview>());
 watch(
   () => item.value?.id,
   () => {
     reviews.value.clear();
+    choice.value = "";
     confirming.value = "";
   },
 );
@@ -185,7 +194,10 @@ const deciding = ref(false);
 const controller = new AbortController();
 onUnmounted(() => controller.abort());
 async function decide(reviewed: NameEvidence, action: "dismiss" | "confirm") {
-  if (deciding.value) return;
+  if (deciding.value || reviewed.id !== item.value?.id) return;
+  const selectedId = target.value?.person_id;
+  const name = proposed.value;
+  if (action === "confirm" && !name) return;
   deciding.value = true;
   try {
     if (action === "confirm") {
@@ -198,17 +210,19 @@ async function decide(reviewed: NameEvidence, action: "dismiss" | "confirm") {
         }),
       );
       if (controller.signal.aborted) return;
-      if (item.value?.id !== reviewed.id || !fresh.every(Boolean)) {
+      if (item.value?.id !== reviewed.id || selectedId !== target.value?.person_id || !fresh.every(Boolean)) {
         toast(t("evidence.changed"));
         identities.value = undefined;
-      evidence.value = [];
+        evidence.value = [];
         await load();
         return;
       }
     }
-    const r = await post<{ undo?: string }>("/api/speakers/evidence", { id: reviewed.id, action });
-    if (r.undo)
-      toast(t("evidence.saved", { name: reviewed.name }), {
+    const r = await post<{ undo?: string }>("/api/speakers/evidence", {
+      id: reviewed.id, action, ...(action === "confirm" && selectedId ? { person_id: selectedId } : {}),
+    });
+    if (r.undo && name)
+      toast(t("evidence.saved", { name }), {
         undo: () => void undo(r.undo!),
         ms: 10000,
       });
@@ -491,8 +505,8 @@ const title = (g: Speaker) =>
               {{ t("evidence.suggestions", { n: pending.length }, pending.length) }}
             </button>
             <div v-if="item" :key="item.id">
-              <strong>{{ t("evidence.ask", { name: item.name }) }}</strong>
-              <p class="meta">{{ t("evidence.detail") }}</p>
+              <strong>{{ item.candidates?.length ? t("evidence.choose") : t("evidence.ask", { name: item.name }) }}</strong>
+              <p class="meta">{{ t("evidence.compare", { name: item.name }) }}</p>
               <SpeechExcerpt
                 v-for="row in item.pair"
                 :key="row.conv"
@@ -500,8 +514,24 @@ const title = (g: Speaker) =>
                 :name="item.name"
                 @matched="reviews.set(row.conv, $event)"
               />
-              <template v-if="affected && confirming === item.id">
-                <p class="scope">{{ t("evidence.scope", { name: item.name, n: affected }) }}</p>
+              <fieldset v-if="item.candidates?.length" :disabled="deciding || confirming === item.id">
+                <legend>{{ t("evidence.select") }}</legend>
+                <div v-for="p in choices" :key="p.person_id" class="candidate">
+                  <label>
+                    <input v-model="choice" type="radio" name="identity" :value="p.person_id" />
+                    <span>
+                      <b>{{ p.caption }}</b>
+                      <small>
+                        {{ p.name_match ? t("evidence.sameName") : t("evidence.differentName") }} ·
+                        {{ p.voice_matches == null ? t("evidence.noSample") : t(`evidence.similar${p.voice_matches}`) }}
+                      </small>
+                    </span>
+                  </label>
+                  <RouterLink v-if="p.previous" :to="convPath(p.previous)">{{ t("evidence.previous") }}</RouterLink>
+                </div>
+              </fieldset>
+              <template v-if="affected && proposed && confirming === item.id">
+                <p class="scope">{{ t("evidence.scope", { name: proposed, n: affected }) }}</p>
                 <div class="actions">
                   <button class="btn-primary" :disabled="deciding" @click="decide(item, 'confirm')">
                     {{ t("evidence.confirm") }}
@@ -514,16 +544,16 @@ const title = (g: Speaker) =>
               <div v-else class="actions">
                 <button
                   class="btn-primary"
-                  :disabled="deciding || !affected"
+                  :disabled="deciding || !affected || !proposed"
                   @click="confirming = item.id"
                 >
-                  {{ t("evidence.yes") }}
+                  {{ item.candidates?.length ? t("evidence.review") : t("evidence.yes") }}
                 </button>
                 <button class="btn-ghost" :disabled="deciding" @click="decide(item, 'dismiss')">
                   {{ t("evidence.no") }}
                 </button>
                 <button class="btn-ghost" :disabled="deciding" @click="skipped.add(item.id)">
-                  {{ t("evidence.later") }}
+                  {{ item.candidates?.length ? t("evidence.unknown") : t("evidence.later") }}
                 </button>
               </div>
             </div>
@@ -825,6 +855,19 @@ time {
   margin: var(--space-2) 0 0;
   font-size: var(--fs-sm);
 }
+.evidence fieldset {
+  padding: var(--space-2) 0 0;
+  border: none;
+  margin: var(--space-3) 0;
+  min-width: 0;
+}
+.evidence legend, .candidate a, .candidate small { font-size: var(--fs-sm); }
+.candidate { border-top: 1px solid var(--line); padding: var(--space-2) 0; }
+.candidate label { display: flex; align-items: center; gap: var(--space-2); cursor: pointer; }
+.candidate span { overflow-wrap: anywhere; min-width: 0; }
+.candidate input { width: 18px; height: 18px; flex: none; margin: 0; accent-color: var(--accent); }
+.candidate small { display: block; color: var(--muted); }
+.candidate a { margin-left: calc(18px + var(--space-2)); }
 .evidence .actions button {
   min-height: 44px;
   padding: 0 var(--space-2);

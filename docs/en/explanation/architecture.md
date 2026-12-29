@@ -69,7 +69,7 @@ For the accuracy of the local engine against the cloud engines, see [ASR benchma
 
 ## Knowing who spoke & voiceprint lifecycle
 
-The voiceprint model ReDimNet2 B6 runs on the local CPU (or a standalone `--infer` node), with pure-NumPy clustering (no `scipy` or `scikit-learn` dependency). The server recognizes 「我」 (me: the person recording), and within a conversation it labels other people `S1`, `S2`, and so on; sentences too short to recognize or heard as music are labeled `S?`. Once you give a label a name in the web UI, the same voice is recognized in later conversations.
+The voiceprint model ReDimNet2 B6 runs on the local CPU (or a standalone `--infer` node), with pure-NumPy clustering (no `scipy` or `scikit-learn` dependency). The server recognizes 「我」 (me: the person recording), and within a conversation it labels other people `S1`, `S2`, and so on; a speaker that cannot be separated gets `S?`. Music is annotated independently. Recognizing a person later requires permission and a usable voice sample.
 
 Biometric vectors and pure-text contacts are physically separated (`server/alldayrec/voiceprints.py`):
 

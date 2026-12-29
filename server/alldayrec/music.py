@@ -1,5 +1,5 @@
-"""Music in a sentence's audio (a song played in the room, singing over its accompaniment), so that it never becomes a
-voice: YAMNet (AudioSet's 521 classes, infer.YAMNET) over the sentence brought to -20 dBFS; its score is the mean over
+"""The optional music annotation of a sentence. It can coexist with a speaker identity.
+Model: YAMNet (AudioSet's 521 classes, infer.YAMNET) over the sentence brought to -20 dBFS; its score is the mean over
 YAMNet's 0.96 s frames of P(Music) - P(Speech), and MUSIC_MIN or more is music. The level matters: a song from a
 speaker across the room reaches the recorder at about -61 dBFS (the people talking near it: -43), and as it came
 YAMNet heard silence in it (2 % of the sung sentences scored 0.3).
@@ -12,30 +12,33 @@ and instrumentals alone 100 %, speech alone 0 %, speech over music 43 % with the
 level, 88 % with the music 3 dB louder. CPU: ~8 ms per second of audio on one core of a 16-core desktop, 3 % of what
 the sentence's voiceprint takes.
 
-MUSIC_DETECT=0 turns it off: every sentence gets a voiceprint, as before.
+MUSIC_DETECT=0 turns off this annotation without changing voice extraction.
 """
 import os
-from functools import cache
 
 import numpy as np
 
-from alldayrec import infer
 
 ON = os.environ.get("MUSIC_DETECT", "1") != "0"
 MUSIC_MIN = 0.2
 SPEECH, MUSIC = 0, 132  # YAMNet's class indices (yamnet_class_map.csv)
 
 
-@cache
-def _yamnet():
-    return infer.session(infer.YAMNET, 1)
+def evidence(x: np.ndarray) -> tuple[bool, dict]:
+    """One annotation window, retaining both class means even below the threshold."""
+    from alldayrec.infer import YAMNET
+    from alldayrec.sound import yamnet_scores
+    rms = np.sqrt(np.mean(np.square(x, dtype=np.float64))) / 32768
+    p = yamnet_scores((x * (0.1 / max(rms, 1e-4) / 32768)).astype(np.float32))  # -20 dBFS, at most +60 dB
+    # Keep the original operation order at the threshold, including float32 rounding.
+    margin = float(np.mean(p[:, MUSIC] - p[:, SPEECH]))
+    return margin >= MUSIC_MIN, {"model": YAMNET, "music": float(np.mean(p[:, MUSIC])),
+                                 "speech": float(np.mean(p[:, SPEECH])), "score": margin, "threshold": MUSIC_MIN}
 
 
 def score(x: np.ndarray) -> float:
     """int16 16 kHz samples -> mean P(Music) - P(Speech) over YAMNet's frames, -1 to 1."""
-    rms = np.sqrt(np.mean(np.square(x, dtype=np.float64))) / 32768
-    p = _yamnet().run(None, {"wav": (x * (0.1 / max(rms, 1e-4) / 32768)).astype(np.float32)})[0]  # -20 dBFS, at most +60 dB
-    return float(np.mean(p[:, MUSIC] - p[:, SPEECH]))
+    return evidence(x)[1]["score"]
 
 
 def heard(x: np.ndarray) -> bool:

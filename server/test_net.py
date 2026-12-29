@@ -256,12 +256,12 @@ def test_diarize(monkeypatch):
     x = (np.sin(np.arange(16000) / 5) * 3000).astype(np.int16)
 
     outcome = lambda model: {"status": "COMPLETED", "segments": [dict(seg)]}
-    assert anyio.run(asr.diarize, x) == [{**seg, "engine": "stepaudio"}]
+    assert anyio.run(asr.diarize, x) == [{**seg, "engine": "stepaudio", "_file_model": asr.FILE_MODELS[0]}]
     assert seen == [("POST", "/presign"), ("PUT", "/live.ogg"), ("POST", "/audio/transcriptions"), ("GET", "/jobs/j0"), ("GET", "/jobs/j0")]
 
     outcome = lambda model: {"status": "FAILED", "error": "{'code': 'risk', 'retryable': False}"} if model.startswith("stepaudio") else \
         {"status": "COMPLETED", "segments": [dict(seg)]}
-    assert anyio.run(asr.diarize, x) == [{**seg, "engine": "doubao"}]
+    assert anyio.run(asr.diarize, x) == [{**seg, "engine": "doubao", "_file_model": asr.FILE_MODELS[1]}]
 
     outcome = lambda model: {"status": "FAILED", "error": "UPSTREAM_TASK_FAILED"}
     with pytest.raises(RuntimeError, match="^UPSTREAM_TASK_FAILED$"):

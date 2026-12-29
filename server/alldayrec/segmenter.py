@@ -22,6 +22,16 @@ SQUEEZE_VAD = float(os.environ.get("SQUEEZE_VAD", "0.3"))  # ... silences by thi
 BUFFER_S = 900                             # audio kept for refinement; pieces are fed only while finalization is within BUFFER_S - 300
 
 
+def sample_edge(at, seconds, *, end=False):
+    """A half-open end uses the preceding sample at a discontinuity, a start uses the next."""
+    point = at(seconds)
+    if end and seconds >= 1 / SR:
+        before = at(seconds - 1 / SR)
+        if abs((point - before).total_seconds()) > 0.001:
+            return before + dt.timedelta(seconds=1 / SR)
+    return point
+
+
 class Segmenter:
     """FireRed Stream-VAD over a continuous sample stream; emits (start, end, samples) utterances."""
 

@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS mcp_links (
 CREATE TABLE IF NOT EXISTS sentences (       -- final rows; a finalization pass replaces the ones starting in [from, to)
     id TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, speaker TEXT, speaker_confidence REAL, text TEXT,
     source TEXT, engine TEXT, shown_at TEXT, dictation TEXT,  -- dictation: the app dictated into (history rows)
-    music INTEGER, late INTEGER NOT NULL DEFAULT 0, late_job INTEGER);  -- late: insert-only rows protected from a live replay
+    music INTEGER, words TEXT, processing TEXT,  -- optional JSON for new finals: capture-clock alignment and provenance
+    late INTEGER NOT NULL DEFAULT 0, late_job INTEGER);  -- late: insert-only rows protected from a live replay
 CREATE INDEX IF NOT EXISTS sentences_start ON sentences(start);
 CREATE INDEX IF NOT EXISTS sentences_source_start ON sentences(source, start);
 CREATE INDEX IF NOT EXISTS sentences_id_source ON sentences(id, source);  -- a row by its id (relabel); id first: on (source, id) a
@@ -39,7 +40,8 @@ CREATE INDEX IF NOT EXISTS summaries_done_hints ON summaries(conversation)  -- i
 CREATE TABLE IF NOT EXISTS voices (           -- one label of one conversation; label and e NULL: no recording, not retried
     conv TEXT NOT NULL, label TEXT, device TEXT, n INTEGER, speech_s REAL, k INTEGER, e BLOB,
     clip TEXT, clip_start TEXT, clip_end TEXT, clip_text TEXT, level REAL,  -- level: dBFS of its sentences (selfvoice.level)
-    used TEXT,  -- the sentences e is made of, written while BG_GATE is on (sounds.verified); last: undo inserts rows by position
+    used TEXT,  -- the sentences e is made of, written while BG_GATE is on (sounds.verified)
+    first_sample_ms INTEGER,  -- oldest contributor, independent of the preview or BG_GATE
     UNIQUE (conv, label));
 CREATE TABLE IF NOT EXISTS apart (voice TEXT NOT NULL, grp TEXT NOT NULL, PRIMARY KEY (voice, grp));
 CREATE TABLE IF NOT EXISTS people (name TEXT PRIMARY KEY, n INTEGER NOT NULL, e BLOB NOT NULL);  -- bank.py: the mean of enrolled
@@ -377,6 +379,11 @@ def _upgrade_columns(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE mcp_links ADD COLUMN can_write INTEGER NOT NULL DEFAULT 1")
     if "music" not in {r[1] for r in c.execute("PRAGMA table_info(sentences)")}:  # 10-25: songs kept out of voiceprints
         c.execute("ALTER TABLE sentences ADD COLUMN music INTEGER")
+    # No inference or historical rewriting at startup. Legacy rows retain their exact ids and text.
+    columns = {r[1] for r in c.execute("PRAGMA table_info(sentences)")}
+    for column in ("words", "processing"):
+        if column not in columns:
+            c.execute(f"ALTER TABLE sentences ADD COLUMN {column} TEXT")
     if "late" not in {r[1] for r in c.execute("PRAGMA table_info(sentences)")}:
         c.execute("ALTER TABLE sentences ADD COLUMN late INTEGER NOT NULL DEFAULT 0")
     if "late_job" not in {r[1] for r in c.execute("PRAGMA table_info(sentences)")}:
@@ -389,6 +396,8 @@ def _upgrade_columns(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE curations ADD COLUMN unsplit_at TEXT")
     if "used" not in {r[1] for r in c.execute("PRAGMA table_info(voices)")}:  # 11-17: voices made before BG_GATE: not known
         c.execute("ALTER TABLE voices ADD COLUMN used TEXT")
+    if "first_sample_ms" not in {r[1] for r in c.execute("PRAGMA table_info(voices)")}:
+        c.execute("ALTER TABLE voices ADD COLUMN first_sample_ms INTEGER")
     # 11-27 (#355): a live voice was written as device 'live'; now its conversation's recorder. Those before 10-02 (no
     # conversations.device) stay 'live'; LIVE_VOICE takes both
     c.execute("UPDATE voices SET device = (SELECT c.device FROM conversations c WHERE c.id = voices.conv) "

@@ -5,6 +5,7 @@ its own 48 (10-05), and history can be asked without redoing summaries. A name i
 the model often puts a call on the caller instead of on the one who answers.
 """
 import datetime as dt
+import re
 
 from alldayrec import summary
 from alldayrec.conversations import IGNORE
@@ -27,6 +28,21 @@ async def ask(rows: list[dict]) -> tuple[dict, dict]:
     return await summary.complete([{"role": "system", "content": SYSTEM}, {"role": "user", "content": summary.transcript(rows)}], kind="hints")
 
 
+def direct(kind: str, name: str, text: str) -> bool:
+    """An introduction or a vocative followed by a reply can support a speaker.
+    A name anywhere in a line, including a third-person introduction, cannot do that alone."""
+    if not isinstance(name, str) or not name or not isinstance(text, str):
+        return False
+    label = re.escape(name)
+    if kind == "self":
+        return bool(re.search(rf"(?:^|[，,。.!！?？]\s*)(?:我(?:是|叫|就是)|大家叫我|my name is |i am |i['’]m )"
+                              rf"\s*{label}(?=$|[，,。.!！?？、])", text.strip(), re.I))
+    if kind == "addressed":
+        return bool(re.match(rf"^(?:(?:你好|喂|嗨|hey|hi|hello)[，,！! ]*\s*)?{label}"
+                             rf"(?=$|[，,。.!！?？、：: ]|你|您|请)", text.strip(), re.I))
+    return False
+
+
 def check(res: dict, rows: list[dict], skip: set[str] = frozenset()) -> list[dict]:
     """The model's names that the rows bear out: the quoted row (at its time, holding the name) said by someone else
     and the next row with a known speaker the named label's (addressed: one who answers; the caller talking on is no
@@ -39,12 +55,14 @@ def check(res: dict, rows: list[dict], skip: set[str] = frozenset()) -> list[dic
         if not isinstance(h, dict):
             continue
         who, name, kind = h.get("who"), str(h.get("name") or "").strip(), h.get("kind")
-        if who not in labels or not name or len(name) > 12 or name in NOT_NAMES:
+        if not isinstance(who, str) or who not in labels or not name or len(name) > 12 or name in NOT_NAMES:
             continue
         at = [i for i, r in enumerate(rows) if r["start"][11:19] == h.get("at") and name in r["text"]]
-        if not at:
+        if len(at) != 1:
             continue
         i = at[0]
+        if kind in ("self", "addressed") and not direct(kind, name, rows[i]["text"]):
+            continue
         by = rows[i].get("speaker")
         answer = next((r.get("speaker") for r in rows[i + 1:i + 4] if r.get("speaker") != "S?"), None)
         if kind == "addressed" and by != who and answer == who or kind == "self" and by == who or \

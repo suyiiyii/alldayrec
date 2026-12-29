@@ -783,7 +783,10 @@ def test_late_and_remote_up_non_blocking_under_fail_fast_and_music_retained(tmp_
         vs = transcript.voices(fake_embed, segs, pcm, music=fake_music, turns=None)
         assert music_calls == 1, "YAMNet music detection must stay active when voiceprints are blocked"
         assert embed_calls == 0, "biometric embed must NOT be called when policy blocks"
-        assert segs[0].get("music") == 1 and vs == [None]
+        assert segs[0].get("music") == 1
+        assert vs[0][0][1] is None and vs[0][0][0]["_degraded_speaker"] == "S1"
+        transcript.label(None, segs, vs)
+        assert segs[0]["speaker"] == "S1" and segs[0]["music"] == 1
     finally:
         voiceprints.set_policy_provider(prev)
 

@@ -119,6 +119,8 @@ class Tenant:
     speakers: dict = field(default_factory=lambda: {"at": 0.0, "groups": None, "vec": {}})
     # Acquire after the SQLite write transaction when both are needed.
     owner_lock: threading.Lock = field(default_factory=threading.Lock)
+    voice_cleanup_lock: threading.Lock = field(default_factory=threading.Lock)
+    cleanup_generation: int | None = None
     speaker_groups_lock: threading.Lock = field(default_factory=threading.Lock)
     local_terms_lock: threading.Lock = field(default_factory=threading.Lock)
     local_terms: dict = field(default_factory=dict)

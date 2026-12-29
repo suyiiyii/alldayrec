@@ -42,6 +42,8 @@ To identify an unfamiliar voice, choose **Organize voices** in the list and expa
 
 Set `PERSON_EVIDENCE_TENANTS` to a comma-separated list of tenant IDs on the server. Leave it empty to disable both features.
 
+- If several contacts share the same name, compare each suggestion with their role, previous assignments and available voice evidence. No candidate is preselected. Select the person, check the scope and confirm, or leave it undecided. The system rechecks both excerpts before applying a change.
+
 - In **Organize voices**, expand **Name suggestions** to review one pair of voices from different days at a time. Someone else may have said the **Name clue**, so check the two **Candidate** lines. Play each line, expand **Context** or open the **Transcript**. Choose **Same person**, check the line count and tap **Confirm rename**. All lines carrying those two labels in their respective conversations at submission will be assigned to that name. The system will try to learn the voiceprint. You can undo the change from the notification. **Later** skips the pair for this visit. **Dismiss pair** remembers your decision.
 - In **Overview**, pick a date under **Recent speech** to see up to five conversations through that date. Each entry shows the last line attributed to the speaker, excluding marked music and media. Play the line or expand **Context**. The **Transcript** remains available even when individual clips are unavailable. Labels may be wrong. Hearing a voice does not establish that you met in person.
 

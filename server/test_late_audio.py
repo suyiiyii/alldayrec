@@ -370,7 +370,9 @@ def test_tenant_isolation_and_status_without_live_pipeline(store):
     assert late_store.claim(10**16)["id"] == s["id"]
 
 
-def test_processor_uses_exact_audio_and_logs_late_pass(store, monkeypatch):
+@pytest.mark.parametrize("persist", [False, True])
+def test_processor_uses_exact_audio_and_logs_late_pass(store, monkeypatch, persist):
+    T().seg_emb = persist
     from alldayrec import infer
     monkeypatch.setattr(infer, "StreamVad", EnergyVad)
     monkeypatch.setitem(core.state, "embed", lambda x: E1)
@@ -388,6 +390,10 @@ def test_processor_uses_exact_audio_and_logs_late_pass(store, monkeypatch):
     assert all(p["layer"] == "late" and p["device"] == D for p in trace)
     assert db.conn().execute("SELECT status FROM late_spans").fetchone()[0] == "done"
     assert len(db.sentences("", "z")) >= 1
+    kept = db.conn().execute("SELECT count(*) FROM seg_emb e JOIN sentences s ON e.sentence=s.rowid "
+                             "AND e.device=s.source AND e.sentence_start=s.start WHERE s.late=1").fetchone()[0]
+    assert bool(kept) is persist
+    assert db.conn().execute("SELECT first_sample_ms FROM voices WHERE label='S1'").fetchone()[0] == ms(0)
     assert {r["speaker"] for r in db.sentences("", "z")} == {"S1"}, "close-time evidence resolves the initial S?"
     assert len(db.conversations()) == 1
 
@@ -531,3 +537,13 @@ def test_processor_pace_leaves_out_the_infer_outage(store, monkeypatch):
     anyio.run(run)
     [(audio_ms, wall)] = T().late_pace
     assert audio_ms == 60_000 and wall < 0.15, wall
+
+
+def test_bridge_does_not_name_an_old_anonymous_speaker(store):
+    with db.tx() as t:
+        conv(t, A, 0, 20, ["Existing"])
+        conv(t, B, 500, 515)
+    late_merge.attach(span(250, 265), [row(250, 265, "S?")], {},
+                      {A: {"Existing": E1}, B: {"S1": E1}})
+    assert db.resolve_conversation(B) == A
+    assert db.conn().execute("SELECT speaker FROM sentences WHERE id='f500'").fetchone()[0].startswith("S")
