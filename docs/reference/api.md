@@ -102,6 +102,24 @@ type: reference
 |---|---|---|
 | `POST` | No older audio of the recorder is coming from the phone: it no longer has the recorder (unbound, or another bound in its place), or its backlog is all up and no upload follows to let go (a recorder that stopped). | `device` (query, string) |
 
+### `/api/devices`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `GET` | Recorder identities and import batch source references for this tenant. | — |
+
+### `/api/devices/{device_id}`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `PATCH` | Edit display metadata only. | `device_id` (path, string)<br>body: JSON DeviceEdit {`alias`, `archived`} |
+
+### `/api/import-batches`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Reserve an independent `import-*` upload key with an optional existing or new historical source. | body: JSON ImportBatch {`batch`, `request_id`, `source_device_id`, `new_device_name`} |
+
 ### `/api/device-status`
 
 | 方法 | 说明 | 参数 |

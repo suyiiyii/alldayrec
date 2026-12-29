@@ -704,6 +704,7 @@ def _ext(content_type: str) -> str:
 def _index(device, start_ms, ext, data, size, count, n, h, env, report) -> float:
     """save's and save_file's end: data (size bytes, count samples) appended to its hour file and indexed, its hold's
     progress noted; its seconds, or the kept copy's when one as long came in meanwhile."""
+    from alldayrec import device_registry
     path = str(hour_file(device, start_ms, ext))
     with _append:
         if r := _kept(device, start_ms, size):  # the same piece in two requests at once
@@ -713,6 +714,7 @@ def _index(device, start_ms, ext, data, size, count, n, h, env, report) -> float
         pos = store.of(path).append(path, data)
         received = int(time.time() * 1000)
         with db.tx(durable=True) as t:
+            device_registry.observe(t, device)
             seal.placed(t, path, start_ms, size, received, whole)
             is_late = late_store.record(t, device, start_ms, start_ms + round(count * 1000 / SR), received)
             t.execute("INSERT OR REPLACE INTO pieces (device, start_ms, seconds, path, pos, size, n, received_ms, rms, hum, zero_ms, full, env, samples) "

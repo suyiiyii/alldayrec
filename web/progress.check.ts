@@ -105,7 +105,12 @@ globalThis.fetch = async (input) =>
       ? status
       : String(input).startsWith("/api/calls")
         ? { calls: [] }
-        : [],
+        : String(input).startsWith("/api/devices")
+          ? {
+              devices: [{ id: "history", raw_device: null, alias: "Tape recorder", archived: false }],
+              import_sources: { "import-synthetic": "history" },
+            }
+          : [],
   );
 const server = await createServer({
   configFile: false,
@@ -114,6 +119,8 @@ const server = await createServer({
     {
       name: "check-client-vue",
       transform(source, id) {
+        if (id.endsWith("/lib/importStart.ts"))
+          return "export const duration = async () => 1, guess = async f => ({ at: f.lastModified, from: 'modified' });";
         if (!id.endsWith(".vue")) return;
         // a device card as a section with its name, for the order on 我的
         if (id.endsWith("/components/DeviceCard.vue"))
@@ -128,6 +135,76 @@ const server = await createServer({
 try {
   const { default: Page } = await server.ssrLoadModule("/src/pages/Progress.vue");
   const { default: ImportPage } = await server.ssrLoadModule("/src/pages/Import.vue");
+  // A slow or failed registry lookup must never race a direct /api/chunks upload. Only the old
+  // server's explicit 404 permits this. A retry of a failed file reuses its successful reservation.
+  const realFetch = globalThis.fetch;
+  const findAll = (n: Node, tag: string): Node[] => n.tag === tag ? [n] : n.children.flatMap((c) => findAll(c, tag));
+  const tick = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await nextTick();
+  };
+  for (const legacy of [false, true]) {
+    const calls: string[] = [];
+    let answer!: (response: Response) => void;
+    globalThis.fetch = async (input, options) => {
+      const path = String(input);
+      if (path === "/api/devices") return new Promise<Response>((resolve) => (answer = resolve));
+      if (path === "/api/import-batches") {
+        calls.push("reserve");
+        return Response.json({ batch: JSON.parse(String(options?.body)).batch });
+      }
+      if (path.startsWith("/api/chunks/end")) {
+        calls.push("end");
+        return Response.json({ ok: true });
+      }
+      return realFetch(input, options);
+    };
+    Object.assign(globalThis, { XMLHttpRequest: class {
+      upload = {};
+      status = 200;
+      responseText = '{"seconds":1}';
+      onload!: () => void;
+      open() {}
+      setRequestHeader() {}
+      send() {
+        calls.push("file");
+        if (calls.filter((c) => c === "file").length === 2) this.status = 503;
+        this.onload();
+      }
+    } });
+    const dom = node("root");
+    const batchApp = renderer.createApp(ImportPage);
+    batchApp.component("RouterLink", { render: () => null });
+    batchApp.mount(dom);
+    const files = [1, 2].map((n) => ({ name: `clip-${n}.wav`, lastModified: 1700000000000 + n * 2000 }));
+    await findAll(dom, "input")[0].props.onChange({ target: { files } });
+    await tick();
+    const send = () => findAll(dom, "button").find((b) => b.props.class?.includes("go"))!;
+    const retry = () => findAll(dom, "button").find((b) => b.props.class === "btn")!;
+    assert.ok(send().props.disabled);
+    await send().props.onClick();
+    assert.deepEqual(calls, []);
+    if (!legacy) {
+      answer(Response.json({}, { status: 500 }));
+      await tick();
+      assert.ok(send().props.disabled);
+      await send().props.onClick();
+      assert.deepEqual(calls, []);
+      void retry().props.onClick();
+      await tick();
+      assert.ok(send().props.disabled);
+    }
+    answer(legacy ? Response.json({}, { status: 404 }) : Response.json({ devices: [], import_sources: {} }));
+    await tick();
+    assert.ok(!send().props.disabled);
+    await send().props.onClick();
+    await tick();
+    await retry().props.onClick();
+    await tick();
+    assert.deepEqual(calls, [...(legacy ? [] : ["reserve"]), "file", "file", "file", "end"]);
+    batchApp.unmount();
+  }
+  globalThis.fetch = realFetch;
   const { i18n: pageI18n } = await server.ssrLoadModule("/src/i18n.ts");
   for (const [locale, estimate] of [
     ["zh", null],
@@ -217,6 +294,7 @@ try {
       locale === "zh" ? /已转写 2 \/ 10 分钟音频/ : /Transcribed 2 \/ 10 min of audio/,
     );
     assert.doesNotMatch(text(history), /还剩|Transcribing, about/);
+    assert.match(text(history), /Tape recorder/);
     historyApp.unmount();
   }
   // the cards keep their places while the status every 2 s says another device's audio came last: a tap meant for

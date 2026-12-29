@@ -6,7 +6,7 @@ import { today } from "../lib/calendar";
 // A device as a status card (我的); a tap opens its own page. The third tile: how far behind the words come up while
 // it records, else when its audio last came. One with no pipeline (a Recorder) shows its hw and last audio
 type Card = Recorder & Partial<DeviceStatus>;
-const { d } = defineProps<{ d: Card }>();
+const { d, alias } = defineProps<{ d: Card; alias?: string }>();
 
 // standby: another device in the same place transcribes (its finals wait a few minutes for that one's audio);
 // behind: its finals are short of its audio; offline: no audio in the last 2 min
@@ -36,7 +36,7 @@ const seen = (iso: string | null) => {
 <template>
   <RouterLink class="card dev" :to="`/device/${encodeURIComponent(d.device)}`">
     <div class="dev-top">
-      <b>{{ d.device }}</b>
+      <b>{{ alias || d.device }}</b>
       <span class="badge" :class="badge(d).cls">{{ badge(d).text }}</span>
     </div>
     <p v-if="d.standby" class="sb">{{ t("deviceCard.standbyOf", { d: d.standby }) }}</p>
@@ -77,6 +77,9 @@ const seen = (iso: string | null) => {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
+}
+.dev-top b {
+  overflow-wrap: anywhere;
 }
 /* big enough to read across the room: 已追上 green, 落后 amber, 离线 grey (a recorder switched off is normal) */
 .badge {

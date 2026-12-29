@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import AppHeader from "../components/AppHeader.vue";
 import Avatar from "../components/Avatar.vue";
 import DeviceCard from "../components/DeviceCard.vue";
+import DeviceEditor from "../components/DeviceEditor.vue";
 import Icon, { type IconName } from "../components/Icon.vue";
 import { lang, setLang, t, type Lang } from "../i18n";
 import {
@@ -23,6 +24,7 @@ import {
 } from "../lib/api";
 import { inApp } from "../lib/app";
 import { dayLabel } from "../lib/calendar";
+import { loadRegistry, type DeviceRegistry, type RegisteredDevice } from "../lib/deviceRegistry";
 import { useSocket } from "../lib/socket";
 import { speakerLabel } from "../lib/speakers";
 import { loadStars, stars } from "../lib/stars";
@@ -33,6 +35,20 @@ import { toast } from "../lib/toast";
 // reported ones (a long press on a row; each opens its conversation's 原文 there, or the live page at that time while
 // the conversation goes on), then the pages that are not a daily read
 const status = ref<Status | null>(null);
+const registry = ref<DeviceRegistry | null>(null);
+function updateEntry(updated: RegisteredDevice) {
+  const devices = registry.value?.devices;
+  if (!devices) return;
+  const i = devices.findIndex((d) => d.id === updated.id);
+  if (i !== -1) devices[i] = updated;
+}
+onMounted(async () => {
+  try {
+    registry.value = await loadRegistry();
+  } catch (e) {
+    toast(e instanceof Error ? e.message : String(e));
+  }
+});
 const due = ref<Due[] | null>(null);
 const audioRetention = ref<AudioRetentionPolicy | null>(null);
 const retentionSaving = ref(false);
@@ -58,14 +74,21 @@ const STARS = 3; // the newest; the rest folded
 const OLD_DAYS = 7;
 const recorders = computed(() => {
   const recent: Recorder[] = [],
-    older: Recorder[] = [];
+    older: Recorder[] = [],
+    archived: Recorder[] = [];
+  const entries = new Map(registry.value?.devices.map((entry) => [entry.raw_device, entry]));
   const byName = [...(status.value?.recorders ?? [])].sort((a, b) => (a.device < b.device ? -1 : 1));
   for (const r of byName) {
     const d = status.value?.devices?.find((x) => x.device === r.device);
     const old = !d?.recording && Date.now() - +new Date(r.audio_end ?? 0) > OLD_DAYS * 86400000;
-    (old ? older : recent).push(d ?? r);
+    const entry = entries.get(r.device);
+    (entry?.archived ? archived : old ? older : recent).push(d ?? r);
   }
-  return { recent, older };
+  const streams = new Set(byName.map((r) => r.device));
+  const extra = (registry.value?.devices ?? []).filter((d) => !d.raw_device || !streams.has(d.raw_device));
+  const inactive = extra.filter((d) => !d.archived);
+  const archivedExtra = extra.filter((d) => d.archived);
+  return { recent, older, archived, entries, inactive, archivedExtra, archivedCount: archived.length + archivedExtra.length };
 });
 const allStars = ref(false);
 onMounted(() => void loadStars().catch(() => {}));
@@ -173,14 +196,27 @@ function pick(l: Lang) {
   <AppHeader />
   <main>
     <h1>{{ t("title.me") }}</h1>
-    <DeviceCard v-for="d in recorders.recent" :key="d.device" :d="d" />
+    <DeviceCard v-for="d in recorders.recent" :key="d.device" :d="d" :alias="recorders.entries.get(d.device)?.alias" />
     <details v-if="recorders.older.length" class="older">
       <summary>
         <Icon class="chev" name="chevron-right" :size="16" />{{
           t("me.older", { n: recorders.older.length })
         }}
       </summary>
-      <DeviceCard v-for="d in recorders.older" :key="d.device" :d="d" />
+      <DeviceCard v-for="d in recorders.older" :key="d.device" :d="d" :alias="recorders.entries.get(d.device)?.alias" />
+    </details>
+    <details v-if="recorders.inactive.length" class="older">
+      <summary>
+        <Icon class="chev" name="chevron-right" :size="16" />{{ t("device.inactive", { n: recorders.inactive.length }) }}
+      </summary>
+      <DeviceEditor v-for="d in recorders.inactive" :key="d.id" :entry="d" compact @saved="updateEntry" />
+    </details>
+    <details v-if="recorders.archivedCount" class="older">
+      <summary>
+        <Icon class="chev" name="chevron-right" :size="16" />{{ t("device.archived", { n: recorders.archivedCount }) }}
+      </summary>
+      <DeviceCard v-for="d in recorders.archived" :key="d.device" :d="d" :alias="recorders.entries.get(d.device)?.alias" />
+      <DeviceEditor v-for="d in recorders.archivedExtra" :key="d.id" :entry="d" compact @saved="updateEntry" />
     </details>
     <section class="card stars">
       <h2><Icon name="star" :size="18" />{{ t("me.stars") }}</h2>

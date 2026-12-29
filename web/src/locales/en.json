@@ -444,6 +444,17 @@
     "nextMonth": "Next month"
   },
   "device": {
+    "edit": "Device settings",
+    "alias": "Device nickname",
+    "save": "Save nickname",
+    "saved": "Device details updated",
+    "archive": "Archive device",
+    "restore": "Unarchive device",
+    "archived": "Archived devices ({n})",
+    "inactive": "Historical sources and devices without recordings ({n})",
+    "noRecordings": "No recordings",
+    "history": "Historical source",
+    "archiveHelp": "Archiving only folds the device card. Recording, uploads and playback continue as usual.",
     "days": "{n} day | {n} days",
     "sep": ", ",
     "upgrade": "Firmware update",
@@ -633,6 +644,12 @@
     "clearVoiceprintsDone": "Voiceprints cleared"
   },
   "import": {
+    "source": "Recording device",
+    "unknown": "Unknown device",
+    "newDevice": "Add a historical device",
+    "newDeviceName": "Enter a device name",
+    "archived": " (archived)",
+    "sourceHelp": "This labels the source without changing the device’s binding time or upload progress.",
     "pick": "Choose audio files",
     "lead": "You can pick several. Each file goes into the timeline at its start time; change any guess that is wrong.",
     "from": {

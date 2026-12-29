@@ -88,6 +88,8 @@ Each piece with raw scores also records two flags. `diarization.pyannote_reviewe
 | `reports` | 「上报问题」 (Report a problem): the note, when it was reported, the page (live or conversation), the sentence id, device and start, (its conversation is not stored: it is looked up when read, as the closed conversation on that device whose span holds the start; none means the conversation is still going on, or the row is in no conversation), and the row as it read then (text, speaker, start and end, draft or final, device, ASR engine) |
 | `mcp_links` | AI connection links: the name, the secret's SHA-256 hash and first 8 characters, when it was created and last used; never the secret itself (since v0.4.0) |
 | `kv` | Key-value pairs such as each device's processing progress |
+| `devices` | Tenant-local stable ID, original identifier, nickname and archive state. Historical devices can omit the original identifier. The first binding time remains in `kv` |
+| `import_batches` | Each independent import batch and its optional source device. Its batch key identifies the upload stream and progress |
 | `device_log` | Device events uploaded by the phones, including the recorders' own logs |
 | `device_status` | Recorder status read by the clients (battery, card, firmware) |
 | `device_gain` | Each device's gains by time: device, from when (unix ms), capture gain `capture_db` (reported by the device or written down), calibration offset `offset_db` (applied by the server after decoding, to −26 dBov; none: 0), source (`manual`, `reported`), note. An offset for the device's sensitivity is set from 0 ([Device gain](configuration.md#device-gain-device-gain)). See [Levels and gains](../explanation/architecture.md#levels-and-gains) (since v0.5.0) |

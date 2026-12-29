@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from alldayrec import db_schema, local_terms, search_index, tenant
+from alldayrec import db_schema, device_registry, local_terms, search_index, tenant
 from alldayrec.db_connection import (
     _MAX_THREAD_CONNS, _local, _metadata_contains, checkpoint_and_close,
     close_thread, conn, invalidate_path, read_only, transaction,
@@ -2466,6 +2466,8 @@ def put_device_log(device: str, events: list[dict]):
     """A record sent again replaces the one kept: the same one from a retry, or a new one after the recorder's log was
     erased and its seq started over."""
     with tx() as c:
+        if events:
+            device_registry.observe(c, device)
         c.executemany("INSERT OR REPLACE INTO device_log VALUES (?, ?, ?, ?, ?)",
                       [(device, e["src"], e["seq"], e["at"], json.dumps(e["data"], ensure_ascii=False)) for e in events])
 
@@ -2574,7 +2576,9 @@ def upgrades(device: str, lo: str) -> list[dict]:
 
 
 def add_device_status(device: str, at: str, body: dict):
-    conn().execute("INSERT INTO device_status VALUES (?, ?, ?)", (device, at, json.dumps(body, ensure_ascii=False)))
+    with tx() as c:
+        device_registry.observe(c, device)
+        c.execute("INSERT INTO device_status VALUES (?, ?, ?)", (device, at, json.dumps(body, ensure_ascii=False)))
 
 
 def device_statuses(device: str, lo: str, hi: str | None = None) -> list[dict]:
