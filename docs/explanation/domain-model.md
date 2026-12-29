@@ -35,8 +35,8 @@ description: "服务器里有哪些对象（上传块、定稿段、句子、对
 | 上传块 | 一次上传的音频 | `(device, start_ms)` | `pieces` 表 + `recordings/chunks/<设备>/<日期>/<HH>.<扩展名>` | `POST /api/chunks`（`audio.save`、`audio.save_file`） | 同一设备、同一开始时刻再传一次更长的，替换这一行；一样长或更短的不替换 | 默认保留；单对话 Opus 封存、硬删除或原音留存策略触发时清理独享块 |
 | 单对话封存音频 | 一段已结束对话独立编码的 Opus 文件/对象 | `(conv_id, part)` | `conversation_audio` + `audio/conv/<conv_id>.opus`（超 `CONV_SLICE_S` 分片） | `seal.seal_conversation`（`SEAL_MODE=conv`） | 强制重封存时替换 | 随 `DELETE /api/conversation/{id}` 或四档留存策略 O(1) 删除 |
 | 定稿段 | 定稿层一次送给引擎的音频 | 无 | 内存 | `device_pipeline.py` 的 `final_piece` | — | 提交后从内存里丢掉 |
-| 处理覆盖 | 某层已经处理过的一段时间，含停顿 | `(device, start_ms, end_ms, layer)` | `processed_audio` | 定稿段提交（`final` 或 `standby`），迟到区间提交（`late`，留给同处另一台的部分记 `standby`） | 一台设备从备用转回转写时，删掉之前 300 秒的 `standby` 记录，把那段交给迟到层（`colocate.resume`） | 一直保留 |
-| 迟到区间 | 到得太晚、定稿层已经读过去的一段音频 | `id` | `late_spans` | 上传时判定为迟到（`late_store.record`）；备用转回（`colocate.resume`）；历史补扫（`late_backfill.py`） | 迟到处理器：拆分、改状态、记重试 | `waiting` → `processing` → `done`，或 `deferred`、`failed`（重试：`late_store.requeue`，回到 `waiting`） |
+| 处理覆盖 | 本设备已处理的时间范围，含停顿 | `(device, start_ms, end_ms, layer)` | `processed_audio` | 定稿段提交（`final`）或迟到区间提交（`late`） | 补传时只检查本设备的覆盖 | 保留，旧版 `standby` 仍计入覆盖 |
+| 迟到区间 | 到得太晚、定稿层已经读过去的一段音频 | `id` | `late_spans` | 上传时判定为迟到（`late_store.record`）、历史补扫（`late_backfill.py`） | 迟到处理器：拆分、改状态、记重试 | `waiting` → `processing` → `done`，或 `deferred`、`failed`（重试：`late_store.requeue`，回到 `waiting`） |
 | 设备进度 | 每台设备的游标和标志 | 键名 | `kv` 表 | 处理流程、上传接口 | 同左 | 见下文[处理循环](#处理循环) |
 
 `kv` 里和一台设备 `<d>` 有关的键：
@@ -51,7 +51,6 @@ description: "服务器里有哪些对象（上传块、定稿段、句子、对
 | `hold:<d>` | 手机说还有更早的音频要补传，定稿层在这一刻前等着 | `audio.hold`、`audio.held` |
 | `end_at:<d>` | 录音设备停录的时刻 | `POST /api/chunks/end` |
 | `first_bind:<d>` | 这台设备第一次绑定的时刻（unix ms）：从这一刻起它的音频都算这个账号的，换手机重新绑定、解除绑定都不改它。第一次用到时定下：这台设备最早一条 App `connect` 事件；没有 connect 才用最早一块音频（块的时间可能是豆子没对时的时钟），都没有就返回当时、不存，等第一条 connect 或第一块音频到了再定 | `db.first_bind`（`GET /api/coverage`、带 `connect` 的 `POST /api/device-log`） |
-| `standby:<d>` | 这台设备在给哪台设备当备用，从什么时刻起（`since`） | `colocate.decide`、`colocate.take` |
 
 ### 文字侧
 
@@ -295,9 +294,8 @@ erDiagram
 | 层 | 什么时候跑 | 读 | 写 |
 |---|---|---|---|
 | 定稿层 | 每台设备一直跑（`device_pipeline.py` 的 `final_loop`） | 设备的音频流：从 `finalized_to` 起，跳过 `hold` 之后的和迟到层已处理的 | `sentences`、`processed_audio`（`final`）、`conversations`、`summaries`（`pending`）、`timelines`；`kv` 的 `finalized_to`、`open_conversation`、`live` |
-| └ 备用（standby） | 定稿层里的一个分支：同一租户另一台设备在同一处录着同样的声音（两台的音量起伏相关，`colocate.py`） | 两台设备上传块的音量包络（`pieces.env`） | 只写 `processed_audio`（`standby`）、推进 `finalized_to`；不调引擎，不出句子、对话、草稿和实时分析。两台里听得清楚的那台转写，另一台当备用（`colocate.quality`：说话段电平比底噪高多少 dB，说话太小声、缺帧、削波扣分）。另一台 90 秒没有音频，或两台不再相关，就接着转写；不再相关时，之前 300 秒里留给对方的部分交给迟到层。备用在连续两个 300 秒窗口里都比对方好 6 dB 以上时接过来转写，对方转为备用；分开后再回到一处，原来的备用接着当备用，照这条规则才切；中间有一台 90 秒以上没有音频的（比如隔夜关机），按新开的设备判。新开的设备先等，最多等到这一块之后 180 秒，攒够一个窗口再判 |
-| 草稿层 | 有网页在看、这台设备 120 秒内有新音频、不是备用（`drafting`） | 设备最新 300 秒音频（`edge_feed`，跳过积压） | `drafts`，`kv` 的 `draft_to` |
-| 迟到层 | 每个租户一个串行处理器（`late.py` 的 `processor`） | `late_spans`，按精确时间读上传块（`read_exact`） | `sentences`（`late = 1`）、新建或合并 `conversations`、`voices`、`conversation_aliases`、`processed_audio`（`late` 或 `standby`）、`summaries`（重写） |
+| 草稿层 | 有网页在看、这台设备 120 秒内有新音频（`drafting`） | 设备最新 300 秒音频（`edge_feed`，跳过积压） | `drafts`，`kv` 的 `draft_to` |
+| 迟到层 | 每个租户一个串行处理器（`late.py` 的 `processor`） | `late_spans`，按精确时间读上传块（`read_exact`） | `sentences`（`late = 1`）、新建或合并 `conversations`、`voices`、`conversation_aliases`、`processed_audio`（`late`）、`summaries`（重写） |
 | 实时分析 | 有网页在前台，当前对话说话满 60 秒，之后每多 120 秒新语音；或点「立即总结」 | 进行中对话的定稿句子加草稿（`open_view`） | `kv` 的 `live:<d>`；对话结束时写进 `timelines` |
 | 总结 | 对话关闭后排队，4 个 worker（`SUMMARY_WORKERS`） | `conversation_rows`；有实时分析时用它的 Agent 写最终总结 | `summaries`；之后 `name_hints`，以及已有卡片的 `profiles` |
 
@@ -322,13 +320,10 @@ flowchart TD
     D -- "有" --> E{"这段有人说话？"}
     E -- "没有" --> T
     D -- "没有" --> W["等 2 秒"] --> D
-    E -- "有" --> F{"colocate<br/>.decide"}
-    F -- "交给同处<br/>另一台" --> T
-    F -- "自己转写" --> G["引擎识别<br/>声纹标说话人"]
-    F -- "等一会" --> W
+    E -- "有" --> G["引擎识别<br/>声纹标说话人"]
     G -- "失败" --> R["撤回声纹<br/>等 10 秒<br/>游标不动"] --> W
     G -- "成功" --> H["Grouper<br/>句子归进对话<br/>停顿满 300 秒关闭"]
-    H --> T["一次事务提交<br/>推进 finalized_to<br/>没人说话：只推进游标<br/>交给另一台：记 standby"]
+    H --> T["一次事务提交<br/>推进 finalized_to<br/>记录本设备处理覆盖"]
     T --> D
 ```
 
@@ -396,7 +391,7 @@ flowchart TD
     K -- "否" --> K
     K -- "是" --> O{"300 秒内有<br/>进行中的对话？"}
     O -- "有" --> DF["deferred<br/>等它关闭"] --> K
-    O -- "没有" --> X["同处另一台转写过的<br/>记 standby<br/>其余用 next_cut 切段<br/>识别、认人"]
+    O -- "没有" --> X["本设备尚未处理的区间<br/>用 next_cut 切段<br/>识别、认人"]
     X --> Y["一次事务<br/>只插入句子 late = 1<br/>归进相邻对话或新建<br/>空隙不再满 300 秒的<br/>两段对话合并<br/>写 conversation_aliases"]
     Y --> Z["processed_audio 记 late<br/>区间标 done<br/>改动的对话重写总结"]
 ```

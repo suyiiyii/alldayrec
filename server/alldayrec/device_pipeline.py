@@ -15,7 +15,6 @@ import numpy as np
 
 from alldayrec import asr
 from alldayrec import audio
-from alldayrec import colocate
 from alldayrec import compute
 from alldayrec import db
 from alldayrec import gain
@@ -42,7 +41,6 @@ REFINE_WINDOW_S = int(os.environ.get("REFINE_WINDOW_S", "240"))    # draft layer
 REFINE_MARGIN_S = 1.0                      # audio re-read before the last drafted time: the engine's sentence starts come a little late
 DRAFT_BACK_S = 300                         # a page that opens gets drafts this far back at most (the minutes not final yet)
 LIVE_AUDIO_S = 120                         # a device whose audio came this recently is recording now: drafts and live analysis
-DRAFT_NEAR_S = 10                          # draft layer: how often it looks for another recorder drafting in the same place
 LIVE_EVERY_S = int(os.environ.get("LIVE_EVERY_S", "120"))  # new speech in the open conversation before the live analysis is redone
 GLANCE_EVERY_S = int(os.environ.get("GLANCE_EVERY_S", "300"))  # ... when only a phone's lock screen shows it (glance_until)
 # qwen-stream: a session given no new audio this long is finished by us; the server fails one after 23 s without audio
@@ -108,7 +106,7 @@ async def pipeline(device: str):
     st = T().devices[device] = PipelineState(
         seg=seg, done_to=done0,
         draft_to=dt.datetime.fromisoformat(draft0) if draft0 else None,
-        drafts=db.drafts(iso(done0) if done0 else "", None, device), standby=colocate.standby_of(device))
+        drafts=db.drafts(iso(done0) if done0 else "", None, device))
     if resume:
         log.info("%s resuming after the last finalized row at %s", device, resume)
     fcost, dcost = {}, {}  # what the final and the draft layer spent since their last perf_pieces row (perf.piece)
@@ -239,10 +237,10 @@ async def pipeline(device: str):
         return (rows, changed) if missing <= len(rows) // 10 else None
 
     async def commit(closed: list[dict], rows: list[dict] | None = None, lo: str = "", hi: dt.datetime | None = None, coverage=None,
-                     layer: str = "final", embs: list[tuple] = ()):
+                     embs: list[tuple] = ()):
         """One transaction: the piece's rows (and its segments' voiceprints, embs: seg_embs, whose failure leaves the
         rest) replace [lo, hi), closed conversations (with the live analysis that overlaps one), the finalized time,
-        the open conversation. layer standby: the piece was left to another device."""
+        the open conversation. Coverage belongs only to this device."""
         recs = [record(c) for c in closed]
         lv = st.live
         with db.tx() as t:
@@ -250,7 +248,7 @@ async def pipeline(device: str):
                 ids = db.replace_sentences(t, lo, iso(hi), rows, device)
                 if embs and not db.put_seg_embs(t, device, rows, ids, embs):
                     st.seg_emb_failed += 1
-                db.record_processed(t, device, coverage or [], layer)
+                db.record_processed(t, device, coverage or [], "final")
             attached, relabelled = False, []
             for rec in recs:
                 if (rl := relabel_rows(rec)) and rl[1]:  # every label again, with the whole conversation in view
@@ -382,12 +380,9 @@ async def pipeline(device: str):
             dia.set_bank(owner)
             ddia.set_bank(owner)
 
-    def plan(ahead: bool) -> dict | None:
-        """The next piece after cut_to, or None (not yet). Its kind: gap (no audio, the clock moves on), quiet (no speech,
-        or left to another device), speech (to the engine: prepare). Called only while the feed rests (settled()): where
-        a piece ends depends on the audio fed so far, and so it is the audio one piece at a time had fed. ahead (pieces
-        before it not yet committed): not where another recorder has audio or this one stands by: colocate.decide()
-        reads what this device committed before (resume() hands its standby pieces back), so it waits for them."""
+    def plan() -> dict | None:
+        """Cut the next gap, quiet interval or speech piece on this device's own audio clock.
+        Only cut when settled: the available audio affects pause selection, including when cutting ahead."""
         nonlocal cut_to, gate_at
         if not seg.anchors:
             return None
@@ -421,24 +416,9 @@ async def pipeline(device: str):
         # no speech: nothing to send, the clock still advances. Nor in less than a VAD frame (25 ms), whatever the VAD is
         # in at the newest audio: a store finalized to the ms before this fix left the last samples of a recording here
         speech = len(x) >= SR // 40 and (any(rel(u[0]) < cut for u in known) or seg.speaking())
-        # speech another device in the same place transcribes: none here either (colocate.py); a standby's silence
-        # too, so it takes over when the other goes, speech or not
-        if speech or st.standby:
-            if ahead and (st.standby or colocate.others(device, heard[0][0], heard[-1][1])):
-                return None
-            if (other := colocate.decide(device, heard[0][0], heard[-1][1])) == colocate.WAIT:
-                return None
-            was, st.standby = st.standby, colocate.standby_of(device)
-            if st.standby and not was:
-                ws.note(f"{device}：和 {st.standby} 在同一处，转为备用：音频照存，不转写", "state")
-            elif was and not st.standby:
-                ws.note(f"{device}：不再给 {was} 当备用，从 {base.strftime('%H:%M:%S')} 起接着转写", "state")
-        else:
-            other = None
         cut_to, gate_at = hi, base
-        st.cut_to = hi  # colocate.busy(): done_to..cut_to on its way to the engine
-        j = {"kind": "speech" if speech and not other else "quiet", "base": base, "hi": hi, "x": x, "a0": a0, "at": at,
-             "heard": heard, "other": other, "took": 0.0, "cost": {}, "error": None}
+        j = {"kind": "speech" if speech else "quiet", "base": base, "hi": hi, "x": x, "a0": a0, "at": at,
+             "heard": heard, "took": 0.0, "cost": {}, "error": None}
         if j["kind"] == "speech":  # the loose VAD's speech as it is now (the buffer moves on); done: prepared
             j["speech"], j["done"] = speech_in(seg, a0, len(x)), anyio.Event()
         return j
@@ -470,14 +450,13 @@ async def pipeline(device: str):
         (its engine call or voiceprints: prepare it again). Sample errors (400/413/422, onnxruntime InvalidArgument)
         back off up to FINAL_SAMPLE_ERROR_TRIES and then degrade to S? (keeping ASR text), so later pieces never stall.
         A piece without ASR segments yet retries without a cap, as any other failure: there is no text to keep."""
-        x, base, hi, heard, other = j.get("x"), j["base"], j["hi"], j.get("heard"), j.get("other")
+        x, base, hi, heard = j.get("x"), j["base"], j["hi"], j.get("heard")
         if j["kind"] == "gap":
             await commit(grouper.advance(hi), [], iso(base), hi)
             return True
         if j["kind"] == "quiet":
             with perf.timed(fcost, "commit_ms"):  # no rows: pages still drop their drafts of this time
-                await commit(grouper.advance(hi), [], iso(base), hi, colocate.split(device, other, heard) if other else heard,
-                             "standby" if other else "final")
+                await commit(grouper.advance(hi), [], iso(base), hi, heard)
             final_row(len(x) / SR, 0)
             return True
         at, t = j["at"], time.perf_counter()
@@ -585,8 +564,8 @@ async def pipeline(device: str):
                 while True:
                     rebank()
                     while len(jobs) < FINAL_ASR_CONCURRENCY and settled():
-                        if not (j := plan(bool(jobs))):
-                            if not jobs:  # one at a time: finalized to cut_to, waiting for audio or another device
+                        if not (j := plan()):
+                            if not jobs:  # one at a time: finalized to cut_to, waiting for more audio
                                 gate_at = cut_to
                             break
                         jobs.append(j)
@@ -625,26 +604,10 @@ async def pipeline(device: str):
                 maybe_live()
                 await anyio.sleep(2)
 
-    near = [0.0, None]  # colocate.drafted_by(): when to look again, and what it found
-
     def drafting() -> bool:
-        """A page watches and this device is recording now (its newest audio is recent, backlog or not), not as a standby,
-        nor where another recorder drafts (colocate.drafted_by, every DRAFT_NEAR_S): what it hears the other drafts, so its
-        draft_to keeps up with the other's (not past its own audio, never back): when the other stops or leaves, it
-        drafts on from where the other stopped, not from minutes later. Not drafting clears st.drafting at once: of two
-        drafting as they come to correlate, the first to look stops and the other, looking after, sees it stopped."""
-        ok = (time.time() < T().watch_until and bool(dseg.anchors) and st.edge_end is not None and not st.standby
+        """Only a watcher and this device's live edge determine whether to draft."""
+        ok = (time.time() < T().watch_until and bool(dseg.anchors) and st.edge_end is not None
               and (dt.datetime.now() - st.edge_end).total_seconds() < LIVE_AUDIO_S)
-        if ok and time.monotonic() >= near[0]:
-            was = near[1]
-            near[:] = time.monotonic() + DRAFT_NEAR_S, colocate.drafted_by(device)
-            if near[1] and near[1] != was:
-                log.info("%s: drafts left to %s (same place)", device, near[1])
-                ws.note(f"{device}：{near[1]} 在同一处出初稿，这台先不出", "state")
-        if ok and near[1]:
-            end, o = dseg.time_at(dseg.samples), T().devices.get(near[1])
-            to = min(end, o.draft_to or end) if o else None  # o None: not in this tenant (any more), stay put
-            ok, st.draft_to = False, max((t for t in (st.draft_to, to) if t), default=None)
         if not ok:
             st.drafting = False
         return ok

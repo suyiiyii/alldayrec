@@ -1252,6 +1252,8 @@
     "splitDone": "Moved voices from {n} conversation to a separate group | Moved voices from {n} conversations to a separate group"
   },
   "timeline": {
+    "recordings": "{n} recordings of this conversation",
+    "primary": "Current recording",
     "start": "Get started in three steps",
     "install": "Install the app",
     "installSub": "Install the AllDayRec app on your phone",

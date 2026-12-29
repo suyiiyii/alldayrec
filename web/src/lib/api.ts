@@ -237,6 +237,7 @@ export interface Conversation {
   speech_s?: number; // seconds of speech in it
   device?: string | null; // its rows' source; none: from before per-device pipelines
   summary?: Summary | null;
+  other_recordings?: { id: string; device: string }[]; // independent captures, not episode members
   standby?: string[]; // other recorders that stood by in its time (same place): their audio of it is kept
   sounds?: ConvSounds; // its sound tags (lib/sounds.ts); none while the tenant's sound is off, or it has none
   media_view?: boolean; // GET /api/conversation/{id}: the tenant tells media, broadcasts and live apart (each run folded)

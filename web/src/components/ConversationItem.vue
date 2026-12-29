@@ -104,10 +104,28 @@ const when = computed(() =>
       </div>
       <SoundTags v-if="c.sounds" :s="c.sounds" />
     </RouterLink>
+    <details v-if="c.other_recordings?.length" class="recordings">
+      <summary>{{ t("timeline.recordings", { n: 1 + c.other_recordings.length }) }}</summary>
+      <RouterLink :to="toPath">{{ c.device || t("timeline.primary") }}</RouterLink>
+      <RouterLink v-for="r in c.other_recordings" :key="r.id" :to="convPath(r.id)">{{ r.device }}</RouterLink>
+    </details>
   </div>
 </template>
 
 <style scoped>
+.recordings {
+  color: var(--accent);
+  font-size: var(--fs-sm);
+  padding-inline: var(--space-3);
+}
+.recordings summary { padding-block: 8px; cursor: pointer; }
+.recordings a {
+  display: block;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
 /* the line runs through the gap to the next card; the dot sits level with the card's first line */
 .item {
   position: relative;

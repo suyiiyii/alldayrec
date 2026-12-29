@@ -152,6 +152,8 @@ cd server && uv sync && set -a && . ../.env && set +a && uv run alldayrec
 
 打开网页「连接手机」页扫描二维码即可完成服务端配对；详细步骤见[安装并连接手机 App](https://suyiiyii.github.io/alldayrec/how-to/install-app.html)与[让手机连上服务器](https://suyiiyii.github.io/alldayrec/how-to/remote-access.html)。
 
+多台设备同时录音时，服务器分别转写每台设备的音频。离线补传也按各自的录音时间处理，使用付费转写服务时每路都可能产生费用。
+
 ## 硬件
 
 想全天佩戴，可以接这几种录音设备：

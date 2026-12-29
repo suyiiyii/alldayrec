@@ -11,7 +11,7 @@ from contextlib import nullcontext
 import anyio
 import numpy as np
 
-from alldayrec import asr, audio, colocate, compute, db, late_merge, late_store, sounds, store, threads, ws
+from alldayrec import asr, audio, compute, db, late_merge, late_store, sounds, store, threads, ws
 from alldayrec.conversations import GAP_S
 from alldayrec.core import conversation_rows, diarizer, iso, owner_npz, state
 from alldayrec.diarist import MIN_DUR, Diarist, relabel
@@ -84,13 +84,6 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
     if not await quiet_seam(span):
         return [], {}, []  # the final reader invalidated this claim during lookahead
     ranges = json.loads(span["ranges"])
-    # another device in the same place has it (attach: not this span's)
-    if skip := await anyio.to_thread.run_sync(colocate.left, span["device"], ranges, limiter=threads.MEDIA):
-        with db.tx() as t:
-            db.record_processed(t, span["device"], skip, "standby")
-        log.info("late span %s: %.0f s of %.0f s left to another device in the same place", span["id"],
-                 sum(b - a for a, b in skip) / 1000, sum(b - a for a, b in ranges) / 1000)
-        ranges = late_store.subtract(ranges, skip)
     from alldayrec import voiceprints
     if voiceprints.policy_allows_vault():
         vp = owner_npz()

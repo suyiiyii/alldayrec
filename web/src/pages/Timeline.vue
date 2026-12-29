@@ -15,6 +15,7 @@ import Skeleton from "../components/Skeleton.vue";
 import UpdatingBar from "../components/UpdatingBar.vue";
 import VoiceCheck from "../components/VoiceCheck.vue";
 import { t } from "../i18n";
+import { foldRecordings, invalidateRecording } from "../lib/recordings";
 import { clipAnswer, reportMail, reportTo } from "../lib/app";
 import {
   ApiError,
@@ -218,7 +219,7 @@ function talkFailed(why: string, mic: boolean) {
 
 // a page; the sound filter looks at so many conversations a call and says where it stopped (X-Searched-To): on from
 // there till the page is full or nothing is left
-async function search(before: string) {
+async function search(before: string, beforeId = "") {
   const out: Conversation[] = [];
   let b = before || (day.value ? shiftDay(day.value, 1) + "T00:00:00" : "");
   for (;;) {
@@ -228,6 +229,7 @@ async function search(before: string) {
       ...(sound.value && { sound: sound.value }),
       ...(q.value && { sort: sort.value }),
       before: b,
+      ...(q.value || tag.value || sound.value ? {} : { sources: "true", before_id: beforeId }),
       limit: String(PAGE - out.length),
     });
     out.push(...cs);
@@ -288,7 +290,8 @@ async function page() {
   loading.value = true;
   let cs: Conversation[];
   try {
-    cs = await search(items.value.at(-1)?.start ?? "");
+    const last = items.value.at(-1);
+    cs = await search(last?.start ?? "", last?.id);
   } catch (e) {
     // said where it was asked (the card is pages above); 更早 again is the retry, the pages loaded stay
     if (my === seq) {
@@ -317,8 +320,11 @@ const days = computed(() => {
 // the days whose fragments are out; words or a tag: every result as found
 const unfolded = ref<Record<string, boolean>>({});
 const fold = computed(() => !q.value && !tag.value && !sound.value);
-const shown = (g: (typeof days.value)[number]) =>
-  fold.value && !unfolded.value[g.day] ? g.convs.filter((c) => !isFragment(c)) : g.convs;
+const shown = (g: (typeof days.value)[number]) => {
+  if (!fold.value) return g.convs;
+  const visible = unfolded.value[g.day] ? g.convs : g.convs.filter((c) => !isFragment(c));
+  return foldRecordings(visible);
+};
 // a day's conversations with, in their places, when the phone recording with its microphone heard nothing and why
 // (a call, another app holding it): not a blank stretch; newest first
 const feed = (g: (typeof days.value)[number]) =>
@@ -463,8 +469,10 @@ const { connected, send } = useSocket((m) => {
   if (m.type === "status") status.value = m;
   else if (m.type === "self") selfCard.value?.load(); // 「哪个是你？」 popped or was answered
   else if (m.type === "voicecheck") checkCard.value?.load(); // 「这是你吗？」 the same
-  else if (m.type === "conversation_removed") {
+  else if (m.type === "conversation_removed" || m.type === "conversation_deleted") {
     items.value = items.value.filter((c) => c.id !== m.id);
+    invalidateRecording(items.value, m.id);
+    saveSnapshot();
     void loadCalendar(true);
   }
   else if (m.type === "summary") {
@@ -474,8 +482,11 @@ const { connected, send } = useSocket((m) => {
     void restart();
   } else if (m.type === "conversation") {
     const i = items.value.findIndex((c) => c.id === m.id);
-    if (i >= 0) items.value[i] = { ...items.value[i], ...m };
-    else if (top.value && window.scrollY < 200) restart();
+    if (i >= 0) {
+      invalidateRecording(items.value, m.id);
+      items.value[i] = { ...items.value[i], ...m };
+      saveSnapshot();
+    } else if (top.value && window.scrollY < 200) restart();
   }
 }, restart);
 useWatch(send, connected); // the live card's analysis runs while this page is in front, as on the live page

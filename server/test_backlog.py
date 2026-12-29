@@ -404,14 +404,14 @@ def test_hold_release(tmp_path, monkeypatch):
     assert d["hold"] is None and d["hold_seen"] is None and audio.held(DEVICE) is None
 
 
-def test_status_names_the_standby(tmp_path):
-    """The live page's status line names the recorders recording now and which of them stand by (colocate.py): each
-    device's status carries recording and the one it stands by for."""
+def test_status_ignores_legacy_standby(tmp_path):
+    """Older clients still read the field, but stale selection state cannot reroute new audio."""
     db.open_db(tmp_path / "live.db")
+    db.put_kv(f"standby:{DEVICE}", {"of": "LR-TEST-B", "since": 0})
     save(dt.datetime.now() - dt.timedelta(seconds=5), wav(tone(0, 3)))
-    d = monitor.device_status(DEVICE, pipeline_state.PipelineState(standby="LR-P3-0001"))
-    assert d["recording"] and d["standby"] == "LR-P3-0001", d
-    assert monitor.device_status(DEVICE, pipeline_state.PipelineState())["standby"] is None
+    d = monitor.device_status(DEVICE, pipeline_state.PipelineState())
+    assert d["recording"] and d["standby"] is None, d
+
 
 def test_stop_drops_a_too_short_conversation(tmp_path, monkeypatch):
     """The recorder stops after less than MIN_S of speech (an imported file of a sentence or two): the conversation is

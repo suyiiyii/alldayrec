@@ -41,6 +41,12 @@ The server first saves each piece to disk, then hands it to that device's pipeli
 
 ## Two transcription layers
 
+Each device produces its own drafts and final transcript. Two recorders in the same meeting keep separate sentences and conversations. When one catches up later, the server skips only intervals that device has already processed. A spoken question uses the requested device’s transcript.
+
+The unfiltered timeline can show one card for highly overlapping recordings from different devices when multiple long utterances match at similar times and most of the content agrees. Expand the recording sources to open either original conversation. Search and filtered results retain individual sources. This presentation leaves transcripts and summaries intact and is separate from an Episode that joins consecutive parts of a meeting.
+
+For older clients, each device in `GET /api/status` still has a `standby` field, now always `null`. Historical standby ranges still count as processed, so an upgrade does not transcribe them again. For those conversations, the `standby` list in `GET /api/conversation/{conv_id}` can still identify other recordings available for playback.
+
 The server finds where people speak with FireRedVAD, locally, and then transcribes in two layers:
 
 - **The final layer** runs all the time. It cuts the audio at pauses into pieces of up to 5 minutes and sends each piece once to the ASR engine (`ENGINE`); the result is the final transcript.
