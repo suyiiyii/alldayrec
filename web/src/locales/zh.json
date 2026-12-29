@@ -1252,6 +1252,7 @@
     "splitDone": "已将 {n} 段对话中的声音拆到另一组"
   },
   "timeline": {
+    "continued": "从昨天延续 · 至 {time}",
     "recordings": "同场录音 · {n} 个来源",
     "primary": "当前录音",
     "start": "三步开始",

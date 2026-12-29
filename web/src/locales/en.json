@@ -1252,6 +1252,7 @@
     "splitDone": "Moved voices from {n} conversation to a separate group | Moved voices from {n} conversations to a separate group"
   },
   "timeline": {
+    "continued": "Continued from yesterday · until {time}",
     "recordings": "{n} recordings of this conversation",
     "primary": "Current recording",
     "start": "Get started in three steps",

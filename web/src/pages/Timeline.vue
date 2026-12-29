@@ -15,6 +15,7 @@ import Skeleton from "../components/Skeleton.vue";
 import UpdatingBar from "../components/UpdatingBar.vue";
 import VoiceCheck from "../components/VoiceCheck.vue";
 import { t } from "../i18n";
+import { timelineDays } from "../lib/timelineDays";
 import { foldRecordings, invalidateRecording } from "../lib/recordings";
 import { clipAnswer, reportMail, reportTo } from "../lib/app";
 import {
@@ -24,6 +25,7 @@ import {
   get,
   getWithHeaders,
   isFragment,
+  hhmm,
   lateBehind,
   micGap,
   post,
@@ -306,20 +308,9 @@ async function page() {
   loading.value = false;
 }
 
-// the list by day, newest first
-const days = computed(() => {
-  const out: { day: string; convs: Conversation[]; frags: number }[] = [];
-  for (const c of items.value) {
-    const d = c.start.slice(0, 10);
-    if (out.at(-1)?.day !== d) out.push({ day: d, convs: [], frags: 0 });
-    out.at(-1)!.convs.push(c);
-    out.at(-1)!.frags += +isFragment(c);
-  }
-  return out;
-});
-// the days whose fragments are out; words or a tag: every result as found
 const unfolded = ref<Record<string, boolean>>({});
 const fold = computed(() => !q.value && !tag.value && !sound.value);
+const days = computed(() => timelineDays(items.value, fold.value, day.value));
 const shown = (g: (typeof days.value)[number]) => {
   if (!fold.value) return g.convs;
   const visible = unfolded.value[g.day] ? g.convs : g.convs.filter((c) => !isFragment(c));
@@ -678,7 +669,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
       </template>
       <section v-else v-for="g in days" :key="g.day">
         <h2 class="day" :data-day="g.day">
-          {{ dayLabel(g.day) }} <span class="n">{{ t("calendar.convs", g.convs.length) }}</span>
+          {{ dayLabel(g.day) }} <span v-if="g.convs.length" class="n">{{ t("calendar.convs", g.convs.length) }}</span>
         </h2>
         <RecapCard
           v-if="!q && !tag && !sound && recaps[g.day]"
@@ -701,6 +692,11 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
           <ConversationItem v-if="x.c" :c="x.c" />
           <div v-else class="gap"><Icon name="mic-off" :size="16" />{{ micGap(x.gap!) }}</div>
         </template>
+        <RouterLink v-for="c in g.continuing" :key="'carry-' + c.id" class="continuation" :to="convPath(c.id, c.kind)">
+          <Icon name="chevron-right" :size="16" />
+          <span>{{ t("timeline.continued", { time: hhmm(c.end) }) }}</span>
+          <strong>{{ c.summary?.title || t("convItem.untitled") }}</strong>
+        </RouterLink>
       </section>
       <template v-if="done && !items.length && !reply && !asking">
         <div v-if="q || tag || sound || day" class="empty">
@@ -895,6 +891,21 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
   margin-top: var(--space-3);
 }
 /* a day: 10月24日 周六  3 段对话 — the strongest line of its section */
+.continuation {
+  display: grid;
+  grid-template-columns: 16px 1fr;
+  gap: 2px 6px;
+  padding: 10px 0;
+  color: var(--accent);
+  font-size: var(--fs-sm);
+  align-items: center;
+}
+.continuation strong {
+  grid-column: 2;
+  color: var(--fg);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
 .day {
   font-size: var(--fs-lg);
   font-weight: 600;
