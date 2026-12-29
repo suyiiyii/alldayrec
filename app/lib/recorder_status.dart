@@ -186,14 +186,15 @@ Color hwBatteryColor(ColorScheme cs, Map hw, {bool linked = true}) {
   return batteryColor(cs, b);
 }
 
-/// Whether the pieces waiting to go up (`pending`, `oldest`: when the first of them began) are worth showing. While it
-/// records and nothing failed, one or two are always on their way: only a real backlog counts, 3 pieces or one 45 s old.
-/// Stopped, or with an error, any piece left does.
+/// Whether the pieces waiting to go up (`pending`, `oldestQueued`: since when the longest-waiting one is in the queue) are
+/// worth showing. While it records and nothing failed, one or two are always on their way: only a real backlog counts,
+/// 3 pieces or one waiting for 45 s (not `oldest`, when its audio began: a screen-off piece is 60 s long when it is
+/// queued). Stopped, or with an error, any piece left does.
 bool shouldShowPendingBacklog(Map s, {int? nowMs}) {
-  final n = (s['pending'] as num?) ?? 0, oldest = s['oldest'] as num?;
+  final n = (s['pending'] as num?) ?? 0, since = (s['oldestQueued'] ?? s['oldest']) as num?;
   if (n <= 0) return false;
   if (s['running'] != true || s['note'] != null || n >= 3) return true;
-  return oldest != null && (nowMs ?? DateTime.now().millisecondsSinceEpoch) - oldest >= 45000;
+  return since != null && (nowMs ?? DateTime.now().millisecondsSinceEpoch) - since >= 45000;
 }
 
 /// How close a recorder is by its signal (dBm): 2 right here, 1 nearby, 0 farther away.
@@ -377,8 +378,8 @@ int pauseLeftMin(Map status) {
 /// What the native side says as a code and its values (a map with `code`: the link's state, the upload's note,
 /// the last catch-up, a firmware update's step, a method-channel error; Ble.kt and Ble.swift,
 /// RecorderService.kt and Recorder.swift, Dfu.kt and DfuRun.swift), in words in the app's language. Anything else is a
-/// system's or a library's own message, shown as it is.
-String nativeText(BuildContext context, Object? v) {
+/// system's or a library's own message, shown as it is. managed: signed in with a managed account, no code to scan.
+String nativeText(BuildContext context, Object? v, {bool managed = false}) {
   if (v is! Map) return '${v ?? ''}';
   final l = AppLocalizations.of(context), detail = '${v['detail'] ?? ''}';
   String time(String key) => TimeOfDay.fromDateTime(DateTime.fromMillisecondsSinceEpoch(v[key] as int)).format(context);
@@ -431,7 +432,7 @@ String nativeText(BuildContext context, Object? v) {
     'rejected' => l.noteRejected,
     'uploadFailed' => l.noteUploadFailed(detail),
     'uploadRefused' => l.noteUploadRefused(detail),
-    'uploadUnauthorized' => l.noteUploadUnauthorized(detail),
+    'uploadUnauthorized' => managed ? l.noteUploadUnauthorizedManaged(detail) : l.noteUploadUnauthorized(detail),
     'endFailed' => l.noteEndFailed(detail),
     'archiveFailed' => l.noteArchiveFailed(detail),
     'killed' => l.noteKilled(v['count']),

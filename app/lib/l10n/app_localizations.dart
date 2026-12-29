@@ -2264,6 +2264,12 @@ abstract class AppLocalizations {
   /// **'上传被拒绝（{detail}）：登录已失效。在「我的 › 账号」重新扫码连接后马上重试；没传的录音留在手机上'**
   String noteUploadUnauthorized(Object detail);
 
+  /// No description provided for @noteUploadUnauthorizedManaged.
+  ///
+  /// In zh, this message translates to:
+  /// **'上传被拒绝（{detail}）：登录已失效。在「我的 › 账号」退出，重新登录后马上重试；没传的录音留在手机上'**
+  String noteUploadUnauthorizedManaged(Object detail);
+
   /// No description provided for @noteEndFailed.
   ///
   /// In zh, this message translates to:
@@ -3167,14 +3173,38 @@ abstract class AppLocalizations {
   /// No description provided for @dataPreferencesSub.
   ///
   /// In zh, this message translates to:
-  /// **'原音留存、清除声纹、锁屏显示'**
+  /// **'原音留存、清除声纹、锁屏显示、界面语言'**
   String get dataPreferencesSub;
 
   /// No description provided for @dataUnavailable.
   ///
   /// In zh, this message translates to:
-  /// **'暂时读不到留存和声纹设置：服务器连不上，或版本较旧。'**
+  /// **'留存或声纹设置暂时读不到：服务器连不上，或版本较旧。'**
   String get dataUnavailable;
+
+  /// No description provided for @settingNotSaved.
+  ///
+  /// In zh, this message translates to:
+  /// **'没能保存，已恢复原来的设置，请重试'**
+  String get settingNotSaved;
+
+  /// No description provided for @languageSection.
+  ///
+  /// In zh, this message translates to:
+  /// **'语言'**
+  String get languageSection;
+
+  /// No description provided for @pageLanguage.
+  ///
+  /// In zh, this message translates to:
+  /// **'界面语言'**
+  String get pageLanguage;
+
+  /// No description provided for @pageLanguageHelp.
+  ///
+  /// In zh, this message translates to:
+  /// **'网页部分的界面，和 AI 写的摘要、回顾、回答。App 自己的页面跟随系统语言'**
+  String get pageLanguageHelp;
 
   /// No description provided for @settingsSub.
   ///

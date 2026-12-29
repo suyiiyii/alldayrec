@@ -1281,6 +1281,11 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String noteUploadUnauthorizedManaged(Object detail) {
+    return '上传被拒绝（$detail）：登录已失效。在「我的 › 账号」退出，重新登录后马上重试；没传的录音留在手机上';
+  }
+
+  @override
   String noteEndFailed(Object detail) {
     return '结束信号失败 $detail';
   }
@@ -1790,10 +1795,22 @@ class AppLocalizationsZh extends AppLocalizations {
   String get dataPreferences => '数据与偏好';
 
   @override
-  String get dataPreferencesSub => '原音留存、清除声纹、锁屏显示';
+  String get dataPreferencesSub => '原音留存、清除声纹、锁屏显示、界面语言';
 
   @override
-  String get dataUnavailable => '暂时读不到留存和声纹设置：服务器连不上，或版本较旧。';
+  String get dataUnavailable => '留存或声纹设置暂时读不到：服务器连不上，或版本较旧。';
+
+  @override
+  String get settingNotSaved => '没能保存，已恢复原来的设置，请重试';
+
+  @override
+  String get languageSection => '语言';
+
+  @override
+  String get pageLanguage => '界面语言';
+
+  @override
+  String get pageLanguageHelp => '网页部分的界面，和 AI 写的摘要、回顾、回答。App 自己的页面跟随系统语言';
 
   @override
   String get settingsSub => '录音、诊断、检查更新、关于';

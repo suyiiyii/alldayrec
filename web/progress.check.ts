@@ -379,7 +379,6 @@ try {
   assert.match(text(me), /example\.test/);
   assert.ok(has(me, "section", "me-server"));
   assert.ok(text(me).includes(t("me.connect")));
-  assert.ok(!text(me).includes(t("me.settings")));
   // the server gone after a status: the card says so and offers a retry once the socket stayed down, the devices stay
   const realTimeout = globalThis.setTimeout;
   let late: (() => void) | undefined;
@@ -399,27 +398,56 @@ try {
   await tick();
   assert.ok(!text(me).includes(t("me.unreachable")));
   meApp.unmount();
-  // the app: its answer to the page brings the account card and the rows to its own pages, instead of the server's card
-  // and the settings it has itself
-  const posted: string[] = [];
-  Object.assign(globalThis, { AllDayRec: { postMessage: (m: string) => posted.push(m) } });
-  const inApp = node("root");
-  const appPage = renderer.createApp(MePage);
-  appPage.component("RouterLink", link);
-  appPage.mount(inApp);
-  await tick();
-  assert.deepEqual(posted, ["account-summary"]);
-  (globalThis as any).__alldayrecAccount({ mode: "managed", label: "Example Person", method: "Example ID" });
-  await nextTick();
-  assert.match(text(inApp), /Example Person/);
-  assert.ok(text(inApp).includes(`${t("me.mode.managed")} · Example ID`));
-  assert.ok(!has(inApp, "section", "me-server"));
-  assert.ok(!has(inApp, "div", "me-audio-retention") && !has(inApp, "div", "me-clear-voiceprints"));
-  for (const id of ["me-account", "me-data", "me-settings"])
-    findAll(inApp, "button").find((n) => n.props["data-testid"] === id)!.props.onClick();
-  assert.deepEqual(posted.slice(1), ["account", "data", "settings"]);
-  appPage.unmount();
-  delete (globalThis as any).AllDayRec;
+  // a first load the server refused, then a retry: what was missing comes too, what was there is not asked for again
+  const okFetch = globalThis.fetch;
+  let up = false;
+  const asked: string[] = [];
+  globalThis.fetch = async (input) => {
+    const path = String(input);
+    asked.push(path);
+    if (path.startsWith("/api/reports")) return Response.json([]);
+    if (!up) return new Response("", { status: 503 });
+    if (path.startsWith("/api/audio-retention"))
+      return Response.json({ audio_retention_days: 30, allowed: [null, 90, 30, 0] });
+    if (path.startsWith("/api/voiceprints/state")) return Response.json({ voice_learning_state: "active" });
+    return okFetch(input);
+  };
+  const open = async () => {
+    const root = node("root");
+    const app = renderer.createApp(MePage);
+    app.component("RouterLink", link);
+    app.mount(root);
+    await tick();
+    return { root, app };
+  };
+  const parts = [t("me.retention"), t("me.clearVoiceprints")];
+  const back = async (how: (root: Node) => unknown) => {
+    up = false;
+    const { root, app } = await open();
+    for (const part of parts) assert.ok(!text(root).includes(part), part);
+    up = true;
+    asked.length = 0;
+    await how(root);
+    for (let i = 0; i < 5; i++) await tick();
+    for (const part of parts) assert.ok(text(root).includes(part), part);
+    assert.ok(asked.includes("/api/devices"));
+    assert.ok(!asked.some((path) => path.startsWith("/api/reports")), "a part that came is not asked for again");
+    app.unmount();
+  };
+  await back((root) => findAll(root, "button").find((n) => text(n) === t("common.retry"))!.props.onClick());
+  await back(() => sockets.at(-1)!.onopen!());
+  globalThis.fetch = okFetch;
+  // the app opens it without what it has on pages of its own, and the language alone
+  const at = async (search: string) => {
+    Object.assign(globalThis.location, { search });
+    const { root, app } = await open();
+    const words = text(root);
+    app.unmount();
+    return { words, rows: ["me.stars", "me.ai", "me.about", "me.lang", "me.retention", "me.groupData"].filter((k) => words.includes(t(k))) };
+  };
+  assert.deepEqual((await at("?view=records")).rows, ["me.stars", "me.ai", "me.about"]);
+  assert.deepEqual((await at("?view=language")).rows, ["me.lang"]);
+  Object.assign(globalThis.location, { search: "" });
 } finally {
   await server.close();
 }

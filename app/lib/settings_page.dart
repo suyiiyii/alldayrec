@@ -16,7 +16,7 @@ import 'telemetry_preview_page.dart';
 class SettingsPage extends StatefulWidget {
   final Settings settings;
   final String version;
-  final Future<void> Function(bool on) onKeepRecordings;
+  final Future<void> Function(bool on) onKeepRecordings;  // throws when it did not take
   final VoidCallback onCheckUpdate;
   const SettingsPage({
     super.key,
@@ -31,6 +31,7 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   late bool archive = widget.settings.archive;
+  bool _archiveBusy = false;
   bool telemetryEnabled = false;
   bool telemetryLoading = Telemetry.instance.config.isConfigured;
   bool telemetryBusy = false;
@@ -49,6 +50,23 @@ class _SettingsPageState extends State<SettingsPage> {
       }).catchError((_) {
         if (mounted) setState(() => telemetryLoading = false);
       });
+    }
+  }
+
+  Future<void> _setArchive(bool on) async {
+    final failed = AppLocalizations.of(context).settingNotSaved, messenger = ScaffoldMessenger.of(context);
+    setState(() {
+      archive = on;
+      _archiveBusy = true;
+    });
+    try {
+      await widget.onKeepRecordings(on);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => archive = !on);
+      messenger.showSnackBar(SnackBar(content: Text(failed), behavior: SnackBarBehavior.floating));
+    } finally {
+      if (mounted) setState(() => _archiveBusy = false);
     }
   }
 
@@ -85,10 +103,7 @@ class _SettingsPageState extends State<SettingsPage> {
           title: Text(l.keepRecordings),
           subtitle: Text(Platform.isIOS ? l.keepRecordingsIos : l.keepRecordingsAndroid(applicationId)),
           value: archive,
-          onChanged: (v) {
-            setState(() => archive = v);
-            widget.onKeepRecordings(v);
-          },
+          onChanged: _archiveBusy ? null : _setArchive,
         ),
         FutureBuilder<Map<String, int>>(
           future: Slices.cached(),

@@ -63,16 +63,21 @@ class Settings {
     }
     if (!await p.setString('server', server)) throw StateError('Could not save server');
     if (persistToken && authMode != 'managed') {
-      await p.setString('token', token);
-    } else {
-      await p.remove('token');
+      if (!await p.setString('token', token)) throw StateError('Could not save credentials');
+    } else if (!await p.remove('token')) {
+      throw StateError('Could not clear credentials');
     }
     if (authMode != null) {
-      await p.setString('auth_mode', authMode!);
+      if (!await p.setString('auth_mode', authMode!)) throw StateError('Could not save the mode');
     }
     await p.setBool('archive', archive);
     await p.setBool('glance', glance);
     await p.setString('source', source);
+  }
+
+  /// One switch (archive, glance) by itself.
+  static Future<void> keep(String key, bool on) async {
+    if (!await (await SharedPreferences.getInstance()).setBool(key, on)) throw StateError('Could not save $key');
   }
 }
 

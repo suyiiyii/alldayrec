@@ -45,7 +45,7 @@ void main() {
 
   group('an app-store build links to its page in the store', () {
     late List<String> opened;
-    late bool Function(String url) opens;
+    late bool? Function(String url) opens;
 
     Future<void> show(WidgetTester tester, {String iosUrl = ''}) async {
       opened = [];
@@ -109,6 +109,17 @@ void main() {
       await tester.tap(button);
       await tester.pumpAndSettle();
       expect(opened, ['https://apps.apple.com/app/id0000000000']);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+    testWidgets('iPhone that cannot open it: says so', (tester) async {
+      for (final answer in [false, null]) {  // null: a host that does not say
+        opens = (_) => answer;
+        await show(tester, iosUrl: 'https://apps.apple.com/app/id0000000000');
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+        expect(find.byType(SnackBar), findsOneWidget, reason: '$answer');
+        await tester.pumpWidget(const SizedBox());
+      }
     }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
     testWidgets('iPhone with no page, or not one of the App Store: no button', (tester) async {

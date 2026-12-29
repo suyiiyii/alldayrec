@@ -34,9 +34,8 @@ export const clipAnswer = (a: string) => {
 };
 
 // The app's own pages, opened from a page in it through its WebViews' AllDayRec channel (home.dart: the same apps that
-// add AllDayRecApp to the user agent). add-recorder: 添加录音设备; record: this phone's microphone starts, its panel opens;
-// account, data, settings: 账号, 数据与偏好 and 设置 (an app that answers askAccount has them)
-type Native = "add-recorder" | "record" | "account" | "data" | "settings";
+// add AllDayRecApp to the user agent). add-recorder: 添加录音设备; record: this phone's microphone starts, its panel opens
+type Native = "add-recorder" | "record";
 const channel = () => (globalThis as { AllDayRec?: { postMessage(m: string): void } }).AllDayRec;
 export const hasNative = () => !!channel();
 const postNative = (msg: string) => {
@@ -47,13 +46,6 @@ const postNative = (msg: string) => {
   }
 };
 export const openNative = (page: Native) => postNative(page);
-// The account the app is signed in to, for 我的's account card: its name and how it is connected, never a credential.
-// An app from before the card does not answer
-export type AppAccount = { mode: "managed" | "selfHosted"; label: string; method: string | null };
-export function askAccount(got: (account: AppAccount) => void) {
-  (globalThis as { __alldayrecAccount?: typeof got }).__alldayrecAccount = got;
-  postNative("account-summary");
-}
 // 导出音频 where the page cannot share a file (export.ts audioWay): the app downloads it and opens the share sheet
 export const shareAudio = (id: string, fmt: string) => postNative(`share-audio:${id}:${fmt}`);
 

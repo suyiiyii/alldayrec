@@ -280,6 +280,7 @@ void main() {
     var currentRetention = 90;
     var deleteCalled = 0;
     final lockScreen = <bool>[];
+    var languageOpened = 0;
 
     final api = AccountPrivacyApi(
       client: MockClient((req) async {
@@ -329,6 +330,7 @@ void main() {
           settings: settings,
           adapter: SelfHostedAuthAdapter(),
           onLockScreenTalk: (on) async => lockScreen.add(on),
+          onLanguage: () => languageOpened++,
           privacyApi: api,
         ),
       ),
@@ -358,6 +360,8 @@ void main() {
     await tester.tap(find.byKey(const Key('lock_screen_talk_switch')));
     await tester.pumpAndSettle();
     expect(lockScreen, [true]);
+    await tester.tap(find.byKey(const Key('page_language_tile')));
+    expect(languageOpened, 1);
 
     // Old server (404): says so instead of the controls, zero errors.
     final oldApi = AccountPrivacyApi(client: MockClient((_) async => http.Response('not found', 404)));
@@ -367,7 +371,7 @@ void main() {
       locale: const Locale('en'),
       home: Scaffold(
         body: DataPage(key: const ValueKey('old_server'), settings: settings, adapter: SelfHostedAuthAdapter(),
-            onLockScreenTalk: (_) async {}, privacyApi: oldApi),
+            onLockScreenTalk: (_) async {}, onLanguage: () {}, privacyApi: oldApi),
       ),
     ));
     await tester.pumpAndSettle();
@@ -500,42 +504,48 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('A signed-in managed account switches to a self-hosted server from the account page', (tester) async {
-    SharedPreferences.setMockInitialValues({'auth_mode': 'managed'});
-    final accountCalls = <Map>[];
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
-        (call) async {
-      if (call.method == 'deviceName') return 'TestPhone';
-      if (call.method == 'version') return '1.0.0+1';
-      if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
-      if (call.method == 'account') accountCalls.add(Map.of(call.arguments as Map));
-      return null;
+  for (final stuck in [false, true]) {
+    testWidgets('A signed-in managed account switches to a self-hosted server from the account page${stuck ? ', its recorder stuck running' : ''}', (tester) async {
+      SharedPreferences.setMockInitialValues({'auth_mode': 'managed'});
+      final accountCalls = <Map>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
+          (call) async {
+        if (call.method == 'deviceName') return 'TestPhone';
+        if (call.method == 'version') return '1.0.0+1';
+        if (call.method == 'status' && stuck) return {'running': true, 'source': 'mic'};
+        if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
+        if (call.method == 'account') accountCalls.add(Map.of(call.arguments as Map));
+        return null;
+      });
+      addTearDown(() => tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(const MethodChannel('live_record/recorder'), null));
+      final adapter = _FakeManagedAdapter(const AccountSession(
+          server: 'https://example.invalid', accessToken: 'jwt-1', uploadToken: 'up-1', accountId: 'user-1', displayLabel: 'Managed User'));
+      await tester.pumpWidget(MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        locale: const Locale('en'),
+        home: Home(authAdapter: adapter),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('account_card')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Switch to a self-hosted server'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('account_leave_confirm')));
+      for (var i = 0; stuck && i < 12; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      await tester.pumpAndSettle();
+      expect(adapter.currentSession, isNull);
+      expect(accountCalls.last['token'], '');
+      expect(find.text('Connect to a server'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
     });
-    addTearDown(() => tester.binding.defaultBinaryMessenger
-        .setMockMethodCallHandler(const MethodChannel('live_record/recorder'), null));
-    final adapter = _FakeManagedAdapter(const AccountSession(
-        server: 'https://example.invalid', accessToken: 'jwt-1', uploadToken: 'up-1', accountId: 'user-1', displayLabel: 'Managed User'));
-    await tester.pumpWidget(MaterialApp(
-      localizationsDelegates: AppLocalizations.localizationsDelegates,
-      supportedLocales: AppLocalizations.supportedLocales,
-      locale: const Locale('en'),
-      home: Home(authAdapter: adapter),
-    ));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('account_card')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Switch to a self-hosted server'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('account_leave_confirm')));
-    await tester.pumpAndSettle();
-    expect(adapter.currentSession, isNull);
-    expect(accountCalls.last['token'], '');
-    expect(find.text('Connect to a server'), findsOneWidget);
-    await tester.pumpWidget(const SizedBox());
-    await tester.pumpAndSettle();
-  });
+  }
 
   testWidgets('Dual-mode sign-in switches smoothly between managed and self-hosted, and returns on session expiry',
       (tester) async {

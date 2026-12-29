@@ -158,7 +158,7 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(null)
                 }
-                "status" -> result.success(RecorderService.status(RecordingAccount.chunks(this)))
+                "status" -> RecordingAccount.chunks(this).let { result.success(RecorderService.status(it) + ("oldestQueued" to Uploader.oldestQueued(it))) }
                 "progress" -> {  // the device page's 0.05 s poll from the tap to the fast transfer's end: status() lists the upload queue
                     val b = RecorderService.bean; val step = b?.wifiStep
                     result.success(mapOf("wifi" to (step != null && step["step"] != "done"), "wifiStep" to step, "wifiNote" to b?.wifiNote,

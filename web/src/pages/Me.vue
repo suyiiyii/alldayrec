@@ -24,7 +24,7 @@ import {
   type Status,
   type VoiceprintLearningState,
 } from "../lib/api";
-import { askAccount, inApp, openNative, type AppAccount } from "../lib/app";
+import { inApp } from "../lib/app";
 import { dayLabel } from "../lib/calendar";
 import { loadRegistry, type DeviceRegistry, type RegisteredDevice } from "../lib/deviceRegistry";
 import { memoryAccess } from "../lib/memory";
@@ -35,19 +35,23 @@ import { loadStars, stars } from "../lib/stars";
 import { recentDue } from "../lib/todos";
 import { toast } from "../lib/toast";
 
-// 我的: the account (in the app; in a browser the server), then three groups and the app's settings. Devices: each with
+// 我的: the server (in a browser), then four groups. The app has the account, 数据与偏好 and 设置 on pages of its own: it
+// opens this page with ?view=records without them, and with ?view=language for that setting alone. Devices: each with
 // audio as a status card (the details on its own page), those not in use folded. Records: the starred sentences and the
 // reported ones (a long press on a row; each opens its conversation's 原文 there, or the live page at that time while
 // the conversation goes on), memory, to-dos, imports, terms. Data and preferences: what the server keeps, AI, language
 const DEMO = import.meta.env.MODE === "demo";
-// the app's answer: it has pages of its own for the account, 数据与偏好 and 设置
-const account = ref<AppAccount | null>(null);
-onMounted(() => askAccount((a) => (account.value = a)));
+const view = new URLSearchParams(location.search).get("view");
 const host = location.host;
 const status = ref<Status | null>(null);
 const MemoryShelf = defineAsyncComponent(() => import("../components/MemoryShelf.vue"));
 const memoryScope = ref<string | null>(null);
-const access = memoryAccess(() => resolveScope()?.account ?? "", (scope) => { memoryScope.value = scope; });
+const access = memoryAccess(
+  () => resolveScope()?.account ?? "",
+  (scope) => {
+    memoryScope.value = scope;
+  },
+);
 const unsubscribe = onSessionEnd(access.clear);
 onMounted(() => {
   window.cookieStore?.addEventListener("change", access.check);
@@ -68,13 +72,6 @@ function updateEntry(updated: RegisteredDevice) {
   const i = devices.findIndex((d) => d.id === updated.id);
   if (i !== -1) devices[i] = updated;
 }
-onMounted(async () => {
-  try {
-    registry.value = await loadRegistry();
-  } catch (e) {
-    toast(e instanceof Error ? e.message : String(e));
-  }
-});
 const due = ref<Due[] | null>(null);
 const audioRetention = ref<AudioRetentionPolicy | null>(null);
 const retentionSaving = ref(false);
@@ -82,9 +79,44 @@ const voiceprintState = ref<VoiceprintLearningState | null>(null);
 const clearingVoiceprints = ref(false);
 const clearDialog = ref<HTMLDialogElement | null>(null);
 
+type Report = {
+  id: number;
+  at: string;
+  note: string;
+  start: string;
+  conv: string | null;
+  row: Row;
+};
+const reports = ref<Report[]>([]);
+// what the page asks for once: a part that fails is asked for again at the next retry or reconnect
+const missing = new Set<() => Promise<unknown>>([
+  async () => {
+    try {
+      registry.value = await loadRegistry();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+      throw e;
+    }
+  },
+  async () => (due.value = await get<Due[]>("/api/todos/due")),
+  async () => (reports.value = await get<Report[]>("/api/reports")),
+  loadStars,
+]);
+if (!DEMO) {
+  missing.add(async () => (audioRetention.value = await getAudioRetention()));
+  missing.add(async () => (voiceprintState.value = await getVoiceprintState()));
+}
+function fill() {
+  for (const part of [...missing]) {
+    missing.delete(part);
+    part().catch(() => missing.add(part));
+  }
+}
+
 // the server cannot be reached now; the last status stays, for the devices
 const offline = ref(false);
 async function load() {
+  fill();
   if (!status.value) offline.value = false;
   const next = await access.refresh(() => get<Status>("/api/status"));
   if (next) status.value = next;
@@ -98,15 +130,6 @@ const connection = computed(() =>
       : t("common.loading"),
 );
 onMounted(load);
-onMounted(async () => (due.value = await get<Due[]>("/api/todos/due").catch(() => null)));
-onMounted(async () => {
-  if (DEMO) return;
-  audioRetention.value = await getAudioRetention().catch(() => null);
-});
-onMounted(async () => {
-  if (DEMO) return;
-  voiceprintState.value = await getVoiceprintState().catch(() => null);
-});
 const { connected } = useSocket((m) => {
   if (m.type !== "status") return;
   // This socket may still be connected to the account previously open in a different tab.
@@ -118,8 +141,10 @@ const { connected } = useSocket((m) => {
 let lost: ReturnType<typeof setTimeout> | undefined;
 watch(connected, (on) => {
   clearTimeout(lost);
-  if (on) offline.value = false;
-  else lost = setTimeout(() => (offline.value = true), 5000);
+  if (on) {
+    offline.value = false;
+    fill();
+  } else lost = setTimeout(() => (offline.value = true), 5000);
 });
 onBeforeUnmount(() => clearTimeout(lost));
 // the devices by name (the status every 2 s must not swap the cards under a finger, 11-13): one whose pipeline runs as
@@ -145,10 +170,6 @@ const recorders = computed(() => {
   const folded = older.length + inactive.length + archivedCount;
   return { recent, older, archived, entries, inactive, archivedExtra, archivedCount, folded };
 });
-onMounted(() => void loadStars().catch(() => {}));
-type Report = { id: number; at: string; note: string; start: string; conv: string | null; row: Row };
-const reports = ref<Report[]>([]);
-onMounted(async () => (reports.value = await get<Report[]>("/api/reports").catch(() => [])));
 const there = (conv: string | null | undefined, start: string) =>
   conv
     ? { path: `/c/${conv}`, query: { at: start } }
@@ -168,11 +189,7 @@ const retentionChoices = computed(() => {
   return RETENTION_ORDER.filter((d) => allowed.includes(d));
 });
 const retentionLabel = (days: number | null) =>
-  days === null
-    ? t("me.retentionForever")
-    : days === 0
-      ? t("me.retentionZero")
-      : t("me.retentionDays", { days });
+  days === null ? t("me.retentionForever") : days === 0 ? t("me.retentionZero") : t("me.retentionDays", { days });
 
 async function pickRetention(days: number | null) {
   if (retentionSaving.value || !audioRetention.value || audioRetention.value.audio_retention_days === days) return;
@@ -227,18 +244,8 @@ function pick(l: Lang) {
   <AppHeader />
   <main>
     <h1 class="me-title">{{ t("title.me") }}</h1>
-    <!-- the online demo has no server, and an app from before the card shows the account itself -->
-    <button v-if="account" type="button" class="card account" data-testid="me-account" @click="openNative('account')">
-      <span class="face"><Icon :name="account.mode === 'managed' ? 'user' : 'home'" :size="24" /></span>
-      <span class="text"
-        ><b>{{ account.label }}</b
-        ><span class="muted">{{
-          [t(`me.mode.${account.mode}`), account.method].filter(Boolean).join(" · ")
-        }}</span></span
-      >
-      <Icon name="chevron-right" :size="18" class="muted" />
-    </button>
-    <section v-else-if="!inApp && !DEMO" class="card account" data-testid="me-server">
+    <!-- the online demo has no server; the app shows the account itself: here only that it cannot be reached -->
+    <section v-if="!DEMO && (!inApp || offline)" class="card account" data-testid="me-server">
       <span class="face"><Icon name="globe" :size="24" /></span>
       <span class="text"
         ><b>{{ host }}</b
@@ -247,100 +254,112 @@ function pick(l: Lang) {
       <button v-if="offline" type="button" @click="load">{{ t("common.retry") }}</button>
     </section>
 
-    <h2>{{ t("me.groupDevices") }}</h2>
-    <DeviceCard v-for="d in recorders.recent" :key="d.device" :d="d" :alias="recorders.entries.get(d.device)?.alias" />
-    <p v-if="status && !recorders.recent.length" class="card muted none">
-      {{ t(recorders.folded ? "me.noRecent" : "me.noDevices") }}
-    </p>
-    <details v-if="recorders.folded" class="other">
-      <summary>
-        <Icon class="chev" name="chevron-right" :size="16" />{{ t("me.otherDevices", { n: recorders.folded }) }}
-      </summary>
-      <template v-if="recorders.older.length">
-        <h3>{{ t("me.older", { n: recorders.older.length }) }}</h3>
-        <DeviceCard v-for="d in recorders.older" :key="d.device" :d="d" :alias="recorders.entries.get(d.device)?.alias" />
-      </template>
-      <template v-if="recorders.inactive.length">
-        <h3>{{ t("device.inactive", { n: recorders.inactive.length }) }}</h3>
-        <DeviceEditor v-for="d in recorders.inactive" :key="d.id" :entry="d" compact @saved="updateEntry" />
-      </template>
-      <template v-if="recorders.archivedCount">
-        <h3>{{ t("device.archived", { n: recorders.archivedCount }) }}</h3>
-        <DeviceCard v-for="d in recorders.archived" :key="d.device" :d="d" :alias="recorders.entries.get(d.device)?.alias" />
-        <DeviceEditor v-for="d in recorders.archivedExtra" :key="d.id" :entry="d" compact @saved="updateEntry" />
-      </template>
-    </details>
-    <div class="card list">
-      <MeRow icon="activity" to="/progress" :title="t('me.progress')" :sub="t('me.progressSub')" />
-      <!-- for a browser: the app is a connected phone, and records by itself -->
-      <template v-if="!inApp && !DEMO">
-        <MeRow icon="smartphone" to="/connect" :title="t('me.connect')" :sub="t('me.connectSub')" />
-        <MeRow icon="mic" to="/record" :title="t('me.record')" :sub="t('me.recordSub')" />
-      </template>
-    </div>
-
-    <h2>{{ t("me.groupRecords") }}</h2>
-    <div class="card list">
-      <details class="fold">
-        <summary>
-          <MeRow icon="star" :title="t('me.stars')" :sub="stars.length ? head(stars[0].text ?? '') : t('me.starsEmpty')">
-            <span v-if="stars.length" class="muted">{{ stars.length }}</span>
-            <Icon class="chev muted" name="chevron-right" :size="18" />
-          </MeRow>
-        </summary>
-        <RouterLink v-for="s in stars" :key="s.id" class="quote" :to="there(s.conv, s.start)">
-          <Avatar :name="s.speaker" />
-          <span class="text"
-            ><span class="said">{{ s.text }}</span
-            ><span class="muted sub"
-              >{{ dayLabel(s.start.slice(0, 10)) }} {{ hhmm(s.start) }} · {{ speakerLabel(s.speaker)
-              }}{{ s.title ? " · " + s.title : "" }}</span
-            ></span
-          >
-        </RouterLink>
-      </details>
-      <MemoryShelf v-if="memoryScope !== null" :key="memoryScope" :account="memoryScope" />
-      <MeRow icon="check" to="/todos" :title="t('me.todos')" :sub="todosSub" />
-      <template v-if="!DEMO">
-        <MeRow icon="upload" to="/import" :title="t('me.import')" :sub="t('me.importSub')" />
-        <MeRow icon="captions" to="/terms" :title="t('me.terms')" :sub="t('me.termsSub')" />
-      </template>
-      <details class="fold">
-        <summary>
-          <MeRow
-            icon="alert-circle"
-            :title="t('me.reports')"
-            :sub="reports.length ? head(reports[0].note) : t('me.reportsEmpty')"
-          >
-            <span v-if="reports.length" class="muted">{{ reports.length }}</span>
-            <Icon class="chev muted" name="chevron-right" :size="18" />
-          </MeRow>
-        </summary>
-        <RouterLink v-for="r in reports" :key="r.id" class="quote" :to="there(r.conv, r.start)">
-          <span class="text"
-            ><span class="said">{{ r.note }}</span
-            ><span class="muted sub"
-              >{{ dayLabel(r.start.slice(0, 10)) }} {{ hhmm(r.start) }} ·
-              {{ speakerLabel(r.row.speaker) }}{{ t("me.colon") }}{{ head(r.row.text) }}</span
-            ></span
-          >
-        </RouterLink>
-      </details>
-    </div>
-
-    <h2>{{ t("me.groupData") }}</h2>
-    <div class="card list">
-      <!-- in the app these are on its 数据与偏好 -->
-      <MeRow
-        v-if="account"
-        icon="settings"
-        button
-        :title="t('me.data')"
-        :sub="t('me.dataSub')"
-        data-testid="me-data"
-        @click="openNative('data')"
+    <template v-if="view !== 'language'">
+      <h2>{{ t("me.groupDevices") }}</h2>
+      <DeviceCard
+        v-for="d in recorders.recent"
+        :key="d.device"
+        :d="d"
+        :alias="recorders.entries.get(d.device)?.alias"
       />
-      <template v-else>
+      <p v-if="status && !recorders.recent.length" class="card muted none">
+        {{ t(recorders.folded ? "me.noRecent" : "me.noDevices") }}
+      </p>
+      <details v-if="recorders.folded" class="other">
+        <summary>
+          <Icon class="chev" name="chevron-right" :size="16" />{{ t("me.otherDevices", { n: recorders.folded }) }}
+        </summary>
+        <template v-if="recorders.older.length">
+          <h3>{{ t("me.older", { n: recorders.older.length }) }}</h3>
+          <DeviceCard
+            v-for="d in recorders.older"
+            :key="d.device"
+            :d="d"
+            :alias="recorders.entries.get(d.device)?.alias"
+          />
+        </template>
+        <template v-if="recorders.inactive.length">
+          <h3>{{ t("device.inactive", { n: recorders.inactive.length }) }}</h3>
+          <DeviceEditor v-for="d in recorders.inactive" :key="d.id" :entry="d" compact @saved="updateEntry" />
+        </template>
+        <template v-if="recorders.archivedCount">
+          <h3>{{ t("device.archived", { n: recorders.archivedCount }) }}</h3>
+          <DeviceCard
+            v-for="d in recorders.archived"
+            :key="d.device"
+            :d="d"
+            :alias="recorders.entries.get(d.device)?.alias"
+          />
+          <DeviceEditor v-for="d in recorders.archivedExtra" :key="d.id" :entry="d" compact @saved="updateEntry" />
+        </template>
+      </details>
+      <div class="card list">
+        <MeRow icon="activity" to="/progress" :title="t('me.progress')" :sub="t('me.progressSub')" />
+        <!-- for a browser: the app is a connected phone, and records by itself -->
+        <template v-if="!inApp && !DEMO">
+          <MeRow icon="smartphone" to="/connect" :title="t('me.connect')" :sub="t('me.connectSub')" />
+          <MeRow icon="mic" to="/record" :title="t('me.record')" :sub="t('me.recordSub')" />
+        </template>
+      </div>
+
+      <h2>{{ t("me.groupRecords") }}</h2>
+      <div class="card list">
+        <details class="fold">
+          <summary>
+            <MeRow
+              icon="star"
+              :title="t('me.stars')"
+              :sub="stars.length ? head(stars[0].text ?? '') : t('me.starsEmpty')"
+            >
+              <span v-if="stars.length" class="muted">{{ stars.length }}</span>
+              <Icon class="chev muted" name="chevron-right" :size="18" />
+            </MeRow>
+          </summary>
+          <RouterLink v-for="s in stars" :key="s.id" class="quote" :to="there(s.conv, s.start)">
+            <Avatar :name="s.speaker" />
+            <span class="text"
+              ><span class="said">{{ s.text }}</span
+              ><span class="muted sub"
+                >{{ dayLabel(s.start.slice(0, 10)) }} {{ hhmm(s.start) }} · {{ speakerLabel(s.speaker)
+                }}{{ s.title ? " · " + s.title : "" }}</span
+              ></span
+            >
+          </RouterLink>
+        </details>
+        <MemoryShelf v-if="memoryScope !== null" :key="memoryScope" :account="memoryScope" />
+        <MeRow icon="check" to="/todos" :title="t('me.todos')" :sub="todosSub" />
+        <template v-if="!DEMO">
+          <MeRow icon="upload" to="/import" :title="t('me.import')" :sub="t('me.importSub')" />
+          <MeRow icon="captions" to="/terms" :title="t('me.terms')" :sub="t('me.termsSub')" />
+          <MeRow v-if="view === 'records'" icon="sparkles" to="/connect#ai" :title="t('me.ai')" :sub="t('me.aiSub')" />
+        </template>
+        <details class="fold">
+          <summary>
+            <MeRow
+              icon="alert-circle"
+              :title="t('me.reports')"
+              :sub="reports.length ? head(reports[0].note) : t('me.reportsEmpty')"
+            >
+              <span v-if="reports.length" class="muted">{{ reports.length }}</span>
+              <Icon class="chev muted" name="chevron-right" :size="18" />
+            </MeRow>
+          </summary>
+          <RouterLink v-for="r in reports" :key="r.id" class="quote" :to="there(r.conv, r.start)">
+            <span class="text"
+              ><span class="said">{{ r.note }}</span
+              ><span class="muted sub"
+                >{{ dayLabel(r.start.slice(0, 10)) }} {{ hhmm(r.start) }} · {{ speakerLabel(r.row.speaker)
+                }}{{ t("me.colon") }}{{ head(r.row.text) }}</span
+              ></span
+            >
+          </RouterLink>
+        </details>
+      </div>
+    </template>
+
+    <h2 v-if="!view">{{ t("me.groupData") }}</h2>
+    <div v-if="view !== 'records'" class="card list">
+      <template v-if="!view">
         <MeRow
           v-if="audioRetention !== null"
           icon="clock"
@@ -381,8 +400,8 @@ function pick(l: Lang) {
             {{ t("me.clearVoiceprintsBtn") }}
           </button>
         </MeRow>
+        <MeRow v-if="!DEMO" icon="sparkles" to="/connect#ai" :title="t('me.ai')" :sub="t('me.aiSub')" />
       </template>
-      <MeRow v-if="!DEMO" icon="sparkles" to="/connect#ai" :title="t('me.ai')" :sub="t('me.aiSub')" />
       <MeRow icon="globe" :title="t('me.lang')" :sub="t('me.langSub')">
         <template #below>
           <span class="chips" role="group" :aria-label="t('me.lang')">
@@ -401,17 +420,8 @@ function pick(l: Lang) {
       </MeRow>
     </div>
 
-    <h2>{{ t("me.groupGeneral") }}</h2>
-    <div class="card list">
-      <MeRow
-        v-if="account"
-        icon="smartphone"
-        button
-        :title="t('me.settings')"
-        :sub="t('me.settingsSub')"
-        data-testid="me-settings"
-        @click="openNative('settings')"
-      />
+    <h2 v-if="view !== 'language'">{{ t("me.groupGeneral") }}</h2>
+    <div v-if="view !== 'language'" class="card list">
       <MeRow
         icon="alert-circle"
         :title="t('me.about')"

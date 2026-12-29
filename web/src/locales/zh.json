@@ -711,16 +711,8 @@
     "groupGeneral": "通用",
     "connected": "已连接 · 服务器版本 {commit}",
     "unreachable": "连不上服务器",
-    "mode": {
-      "managed": "托管账号",
-      "selfHosted": "自托管服务器"
-    },
     "memorySub": "从对话里整理的事实、决定和项目，附出处",
-    "colon": "：",
-    "data": "原音、声纹与锁屏",
-    "dataSub": "原音留存、清除声纹、锁屏显示",
-    "settings": "App 设置",
-    "settingsSub": "录音、诊断、检查更新、关于"
+    "colon": "："
   },
   "import": {
     "source": "录音设备",

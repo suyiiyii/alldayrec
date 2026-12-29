@@ -1,6 +1,5 @@
 // Application navigation and shared recording lifecycle; pages receive the live settings/status.
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -376,16 +375,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (mounted && next == AuthMode.selfHosted) _switchToSelfHostedMode();
   }
 
-  /// The signed-in account for the account card on a page (web lib/app.ts askAccount): names only, no credential.
-  String _accountSummary() {
-    final session = _currentSession();
-    return jsonEncode({
-      'mode': _activeMode.name,
-      'label': _adapter.accountSubtitle(session, notSignedInLabel: ''),
-      'method': _adapter.signInMethodLabel(session),
-    });
-  }
-
   @override
   void initState() {
     super.initState();
@@ -641,12 +630,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       // hashed /assets/* are immutable. Cache, cookies and snapshots are cleared only on server/account switch or logout.
       // the app's own pages from a page's button (web lib/app.ts openNative)
       ..addJavaScriptChannel('AllDayRec', onMessageReceived: (m) async {
-        if (!sameOrigin(await c.currentUrl(), settings?.server ?? '') || !active()) return;
-        if (m.message == 'account-summary') {
-          await c.runJavaScript('window.__alldayrecAccount?.(${_accountSummary()})').catchError((_) {});
-        } else {
-          await _native(m.message);
-        }
+        if (sameOrigin(await c.currentUrl(), settings?.server ?? '') && active()) _native(m.message);
       })
       ..addJavaScriptChannel('AllDayRecPerf', onMessageReceived: (m) async {
         if (tab != null && sameOrigin(await c.currentUrl(), settings?.server ?? '') && active()) {
@@ -896,12 +880,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     } else if (page == 'record') {
       if (!ble && !running) await _start();
       if (mounted) _statusSheet();
-    } else if (page == 'account' && _signedIn) {
-      _openAccount();
-    } else if (page == 'data') {
-      _openData();
-    } else if (page == 'settings') {
-      _openSettings();
     } else if (page.startsWith('share-audio:')) {  // share-audio:<conversation id>:<m4a|wav>
       final i = page.lastIndexOf(':');
       await _shareAudio(page.substring('share-audio:'.length, i), page.substring(i + 1));
@@ -1171,12 +1149,27 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   });
 
-  /// A switch on 设置 or 数据与偏好: kept, and in effect, at once.
-  Future<void> _savePreferences() => _sessions.serialize(() async {
-    final s = settings!;
-    await s.save(persistToken: _adapter.mode == AuthMode.selfHosted);
-    await Recorder.glance(s.glance);
-  });
+  /// A switch on 设置 or 数据与偏好: kept and in effect at once; when that fails, back as it was, and it throws.
+  Future<void> _switch(String key, bool on, void Function(bool on) apply) {
+    final generation = _sessionGen;
+    return _sessions.serialize(() async {
+      if (!mounted || generation != _sessionGen) throw StateError('Session changed');
+      Future<void> set(bool v) async {
+        apply(v);
+        await Settings.keep(key, v);
+        if (key == 'glance') await _syncGlance();
+      }
+      try {
+        await set(on);
+      } catch (_) {
+        await set(!on).catchError((Object _) {});
+        rethrow;
+      }
+    });
+  }
+
+  /// 锁屏显示对话内容 to the native side, on and off alike: the one place for what else follows that switch.
+  Future<void> _syncGlance() => Recorder.glance(settings!.glance);
 
   /// The recorder page binds (ble) or unbinds (mic): the source follows, a running recorder of the other source stops;
   /// with the BLE recorder the ticker starts the link.
@@ -1307,14 +1300,29 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (err != null) _showSnack(err);
   }
 
+  /// Stops the recorder and waits for it. A host that hangs or stays running is given up on after 10 s: the button can
+  /// be tried again, and an account being left goes on to _clearAccount, which detaches its recorder.
   Future<void> _stop() async {
     setState(() => stopping = true);
-    await Recorder.stop();
-    while ((await Recorder.status())['running'] == true) {
-      await Future.delayed(const Duration(milliseconds: 500));
+    var waiting = true;
+    Future<void> stopped() async {
+      await Recorder.stop();
+      while (waiting) {
+        final s = await Recorder.status();
+        if (!waiting) return;
+        if (mounted) setState(() => status = s);
+        if (s['running'] != true) return;
+        await Future.delayed(const Duration(milliseconds: 500));
+      }
     }
-    final s = await Recorder.status();
-    if (mounted) setState(() { status = s; stopping = false; });
+    try {
+      await stopped().timeout(const Duration(seconds: 10));
+    } on TimeoutException {
+      // still running: status says so
+    } finally {
+      waiting = false;
+      if (mounted) setState(() => stopping = false);
+    }
   }
 
   Future<void> _connect(String server, String token) async {
@@ -1421,10 +1429,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       DataPage(
         settings: settings!,
         adapter: _adapter,
-        onLockScreenTalk: (on) {
-          settings!.glance = on;
-          return _savePreferences();
-        },
+        onLockScreenTalk: (on) => _switch('glance', on, (v) => settings!.glance = v),
+        onLanguage: () => _openWeb(AppLocalizations.of(context).pageLanguage, '/me?view=language'),
       ));
   void _openSettings() => _open(
       AppLocalizations.of(context).settings,
@@ -1432,8 +1438,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         settings: settings!,
         version: version,
         onKeepRecordings: (on) async {
-          settings!.archive = on;
-          await _savePreferences();
+          await _switch('archive', on, (v) => settings!.archive = v);
           if (mounted && running) _showSnack(AppLocalizations.of(context).savedNextRecording);
         },
         onCheckUpdate: () => updates.currentState?.checkNow(version),
@@ -1529,7 +1534,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         entry(Icons.cloud_upload_outlined, l.upload, () => _open(l.upload, UploadPage(settings: settings!))),
       ]),
       groupCard(context, l.groupRecords, [
-        entry(Icons.folder_outlined, l.deviceStatusAndMore, () => _openWeb(l.deviceStatusAndMore, '/me'), l.deviceStatusAndMoreSub),
+        entry(Icons.folder_outlined, l.deviceStatusAndMore, () => _openWeb(l.deviceStatusAndMore, '/me?view=records'), l.deviceStatusAndMoreSub),
         entry(Icons.tune_rounded, l.dataPreferences, _openData, l.dataPreferencesSub),
       ]),
       groupCard(context, l.groupGeneral, [entry(Icons.settings_outlined, l.settings, _openSettings, l.settingsSub)]),
@@ -1591,7 +1596,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final away = ble && !connected && (s['link'] as Map?)?['code'] == 'away';
     final warn = [
       if (s['error'] != null) l.recordingError(nativeText(context, s['error'])),
-      if (s['note'] != null) nativeText(context, s['note']),  // also when stopped: iOS reports leftovers sent after a kill
+      if (s['note'] != null) nativeText(context, s['note'], managed: _activeMode == AuthMode.managed),  // also when stopped: iOS reports leftovers sent after a kill
       if (!ble && running && s['interruptedAt'] != null)
         l.interruptedRecovered(TimeOfDay.fromDateTime(DateTime.fromMillisecondsSinceEpoch(s['interruptedAt'])).format(context)),
       if (note.isNotEmpty) note,

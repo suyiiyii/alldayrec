@@ -1338,6 +1338,11 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String noteUploadUnauthorizedManaged(Object detail) {
+    return 'Upload refused ($detail): signed out. Sign out in Me › Account and sign in again: it retries at once; the pieces not sent stay on the phone';
+  }
+
+  @override
   String noteEndFailed(Object detail) {
     return 'End signal failed: $detail';
   }
@@ -1873,11 +1878,26 @@ class AppLocalizationsEn extends AppLocalizations {
   String get dataPreferences => 'Data and preferences';
 
   @override
-  String get dataPreferencesSub => 'Audio retention, voiceprints, lock screen';
+  String get dataPreferencesSub =>
+      'Audio retention, voiceprints, lock screen, language';
 
   @override
   String get dataUnavailable =>
-      'Retention and voiceprint settings aren\'t available: the server can\'t be reached or is an older version.';
+      'Audio retention or voiceprint settings aren\'t available: the server can\'t be reached or is an older version.';
+
+  @override
+  String get settingNotSaved =>
+      'Couldn\'t save. The setting is back as it was; try again.';
+
+  @override
+  String get languageSection => 'Language';
+
+  @override
+  String get pageLanguage => 'Page language';
+
+  @override
+  String get pageLanguageHelp =>
+      'The web pages, and the summaries, recaps and answers the AI writes. The app\'s own pages follow the system language';
 
   @override
   String get settingsSub => 'Recording, diagnostics, updates, about';

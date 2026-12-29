@@ -711,16 +711,8 @@
     "groupGeneral": "General",
     "connected": "Connected · server version {commit}",
     "unreachable": "Can't reach the server",
-    "mode": {
-      "managed": "Managed account",
-      "selfHosted": "Self-hosted server"
-    },
     "memorySub": "Facts, decisions and projects from your conversations, with sources",
-    "colon": ": ",
-    "data": "Audio, voiceprints and lock screen",
-    "dataSub": "Audio retention, clear voiceprints, lock screen",
-    "settings": "App settings",
-    "settingsSub": "Recording, diagnostics, updates, about"
+    "colon": ": "
   },
   "import": {
     "source": "Recording device",

@@ -26,6 +26,14 @@ void main() {
     expect(shouldShowPendingBacklog({'running': true, 'pending': 1}), isFalse);  // no age known
   });
 
+  bool queued(int ageMs, {int waitedMs = 0}) => shouldShowPendingBacklog(
+      {'running': true, 'pending': 1, 'oldest': 1000000000 - ageMs, 'oldestQueued': 1000000000 - waitedMs}, nowMs: 1000000000);
+  test('a 60 s piece queued just now is on its way', () => expect(queued(60000), isFalse));
+  test('a piece in the queue for 45 s is a backlog', () {
+    expect(queued(105000, waitedMs: 44999), isFalse);
+    expect(queued(105000, waitedMs: 45000), isTrue);
+  });
+
   for (final source in ['mic', 'ble']) {
     testWidgets('the $source status panel stays still while pieces come and go', (tester) async {
       tester.view.physicalSize = const Size(390, 844);

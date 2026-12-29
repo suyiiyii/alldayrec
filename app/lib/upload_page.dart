@@ -115,7 +115,7 @@ class _UploadPageState extends State<UploadPage> {
             color: cs.errorContainer,
             child: ListTile(
                 leading: Icon(Icons.error_outline_rounded, color: cs.onErrorContainer),
-                title: Text(nativeText(context, st['note']), style: TextStyle(color: cs.onErrorContainer))),
+                title: Text(nativeText(context, st['note'], managed: widget.settings.authMode == 'managed'), style: TextStyle(color: cs.onErrorContainer))),
           ),
         if (pending > 0 && !running && !uploading)
           Padding(

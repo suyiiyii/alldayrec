@@ -1,4 +1,5 @@
-// 我的 › 数据与偏好: how long the server keeps the audio, clearing the voiceprints, and what the lock screen shows.
+// 我的 › 数据与偏好: how long the server keeps the audio, clearing the voiceprints, what the lock screen
+// shows and the pages' language.
 import 'package:flutter/material.dart';
 
 import 'account_auth.dart';
@@ -10,12 +11,14 @@ class DataPage extends StatefulWidget {
   final Settings settings;
   final AccountAuthAdapter adapter;
   final AccountPrivacyApi privacyApi;
-  final Future<void> Function(bool on) onLockScreenTalk;
+  final Future<void> Function(bool on) onLockScreenTalk;  // throws when it did not take
+  final VoidCallback onLanguage;
   const DataPage({
     super.key,
     required this.settings,
     required this.adapter,
     required this.onLockScreenTalk,
+    required this.onLanguage,
     this.privacyApi = const AccountPrivacyApi(),
   });
   @override
@@ -24,6 +27,7 @@ class DataPage extends StatefulWidget {
 
 class _DataPageState extends State<DataPage> {
   late bool glance = widget.settings.glance;
+  bool _glanceBusy = false;
   bool _loading = true;
   AudioRetentionState? _retention;
   bool _retentionBusy = false;
@@ -36,10 +40,11 @@ class _DataPageState extends State<DataPage> {
     _load();
   }
 
+  /// Both, or on a retry the one that is missing.
   Future<void> _load() async {
     final results = await Future.wait<Object?>([
-      widget.privacyApi.fetchAudioRetention(widget.settings, adapter: widget.adapter),
-      widget.privacyApi.supportsVoiceprintClear(widget.settings, adapter: widget.adapter),
+      if (_retention == null) widget.privacyApi.fetchAudioRetention(widget.settings, adapter: widget.adapter) else Future.value(_retention),
+      if (_voiceprintsSupported) Future.value(true) else widget.privacyApi.supportsVoiceprintClear(widget.settings, adapter: widget.adapter),
     ]);
     if (!mounted) return;
     setState(() {
@@ -47,6 +52,23 @@ class _DataPageState extends State<DataPage> {
       _retention = results[0] as AudioRetentionState?;
       _voiceprintsSupported = results[1] == true;
     });
+  }
+
+  Future<void> _setGlance(bool on) async {
+    final failed = AppLocalizations.of(context).settingNotSaved, messenger = ScaffoldMessenger.of(context);
+    setState(() {
+      glance = on;
+      _glanceBusy = true;
+    });
+    try {
+      await widget.onLockScreenTalk(on);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => glance = !on);
+      messenger.showSnackBar(SnackBar(content: Text(failed), behavior: SnackBarBehavior.floating));
+    } finally {
+      if (mounted) setState(() => _glanceBusy = false);
+    }
   }
 
   Future<void> _selectRetention(int? days) async {
@@ -118,19 +140,6 @@ class _DataPageState extends State<DataPage> {
             padding: EdgeInsets.all(20),
             child: Center(child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))),
           ),
-        if (!_loading && retention == null && !_voiceprintsSupported)
-          ListTile(
-            key: const Key('data_unavailable'),
-            leading: const Icon(Icons.cloud_off_outlined),
-            title: Text(l.dataUnavailable, style: t.textTheme.bodyMedium),
-            trailing: TextButton(
-              onPressed: () {
-                setState(() => _loading = true);
-                _load();
-              },
-              child: Text(l.telemetryRetry),
-            ),
-          ),
         if (retention != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
@@ -161,6 +170,19 @@ class _DataPageState extends State<DataPage> {
                 : Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
             onTap: _clearingVoiceprints ? null : _confirmAndClearVoiceprints,
           ),
+        if (!_loading && (retention == null || !_voiceprintsSupported))
+          ListTile(
+            key: const Key('data_unavailable'),
+            leading: const Icon(Icons.cloud_off_outlined),
+            title: Text(l.dataUnavailable, style: t.textTheme.bodyMedium),
+            trailing: TextButton(
+              onPressed: () {
+                setState(() => _loading = true);
+                _load();
+              },
+              child: Text(l.telemetryRetry),
+            ),
+          ),
       ]),
       groupCard(context, l.lockScreenSection, [
         SwitchListTile(
@@ -168,10 +190,16 @@ class _DataPageState extends State<DataPage> {
           title: Text(l.lockScreenTalk),
           subtitle: Text(l.lockScreenTalkHelp),
           value: glance,
-          onChanged: (v) {
-            setState(() => glance = v);
-            widget.onLockScreenTalk(v);
-          },
+          onChanged: _glanceBusy ? null : _setGlance,
+        ),
+      ]),
+      groupCard(context, l.languageSection, [
+        ListTile(
+          key: const Key('page_language_tile'),
+          title: Text(l.pageLanguage),
+          subtitle: Text(l.pageLanguageHelp),
+          trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
+          onTap: widget.onLanguage,
         ),
       ]),
     ]);
