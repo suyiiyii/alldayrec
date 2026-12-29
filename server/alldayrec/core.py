@@ -60,8 +60,16 @@ def find_conversation(conv_id: str) -> dict | None:
 
 
 def conversation_rows(c: dict) -> list[dict]:
-    """Its device's rows in its time; a conversation from before per-device pipelines (no device) takes every row."""
+    """Owned rows of this conversation. Pre-device records can own rows from different sources."""
     return db.conversation_sentences(c)
+
+
+def conversation_source(c: dict, rows: list[dict] | None = None) -> str | None:
+    """Playback and export use the same source. An overlapping conversation cannot lend us its device."""
+    if c.get("device"):
+        return c["device"]
+    owned = rows if rows is not None else conversation_rows(c)
+    return next((r["source"] for r in owned if r.get("source")), None)
 
 
 def queue_summary(c: dict, keep: bool = False):
