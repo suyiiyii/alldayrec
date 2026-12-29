@@ -86,6 +86,8 @@ let status = { recording: true, devices: [imported, live] };
 const sockets: Socket[] = [];
 class Socket {
   onmessage?: (e: { data: string }) => void;
+  onopen?: () => void;
+  onclose?: () => void;
   constructor() {
     sockets.push(this);
   }
@@ -93,7 +95,7 @@ class Socket {
   close() {}
 }
 Object.assign(globalThis, {
-  window: { setInterval: () => 0, addEventListener() {}, removeEventListener() {} },
+  window: { setInterval: () => 0, setTimeout: () => 0, addEventListener() {}, removeEventListener() {} },
   document: { cookie: "", hidden: false, addEventListener() {}, removeEventListener() {} },
   location: { protocol: "https:", host: "example.test", origin: "https://example.test" },
   cancelAnimationFrame() {},
@@ -378,6 +380,24 @@ try {
   assert.ok(has(me, "section", "me-server"));
   assert.ok(text(me).includes(t("me.connect")));
   assert.ok(!text(me).includes(t("me.settings")));
+  // the server gone after a status: the card says so and offers a retry once the socket stayed down, the devices stay
+  const realTimeout = globalThis.setTimeout;
+  let late: (() => void) | undefined;
+  const socket = sockets.at(-1)!;
+  socket.onopen!();
+  await nextTick();
+  globalThis.setTimeout = ((f: () => void) => ((late = f), 0)) as any;
+  socket.onclose!();
+  await nextTick();
+  globalThis.setTimeout = realTimeout;
+  assert.ok(!text(me).includes(t("me.unreachable")), "no word on a short drop");
+  late!();
+  await nextTick();
+  assert.ok(text(me).includes(t("me.unreachable")));
+  assert.equal(meOrder().length, 4);
+  await findAll(me, "button").find((n) => text(n) === t("common.retry"))!.props.onClick();
+  await tick();
+  assert.ok(!text(me).includes(t("me.unreachable")));
   meApp.unmount();
   // the app: its answer to the page brings the account card and the rows to its own pages, instead of the server's card
   // and the settings it has itself

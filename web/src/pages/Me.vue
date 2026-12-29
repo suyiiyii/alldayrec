@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import AppHeader from "../components/AppHeader.vue";
 import Avatar from "../components/Avatar.vue";
 import DeviceCard from "../components/DeviceCard.vue";
@@ -82,17 +82,20 @@ const voiceprintState = ref<VoiceprintLearningState | null>(null);
 const clearingVoiceprints = ref(false);
 const clearDialog = ref<HTMLDialogElement | null>(null);
 
+// the server cannot be reached now; the last status stays, for the devices
 const offline = ref(false);
 async function load() {
-  offline.value = false;
+  if (!status.value) offline.value = false;
   const next = await access.refresh(() => get<Status>("/api/status"));
   if (next) status.value = next;
-  else offline.value = !status.value;
+  if (next || !status.value) offline.value = !next;
 }
 const connection = computed(() =>
-  status.value
-    ? t("me.connected", { commit: status.value.commit || "—" })
-    : t(offline.value ? "me.unreachable" : "common.loading"),
+  offline.value
+    ? t("me.unreachable")
+    : status.value
+      ? t("me.connected", { commit: status.value.commit || "—" })
+      : t("common.loading"),
 );
 onMounted(load);
 onMounted(async () => (due.value = await get<Due[]>("/api/todos/due").catch(() => null)));
@@ -104,13 +107,21 @@ onMounted(async () => {
   if (DEMO) return;
   voiceprintState.value = await getVoiceprintState().catch(() => null);
 });
-useSocket((m) => {
+const { connected } = useSocket((m) => {
   if (m.type !== "status") return;
   // This socket may still be connected to the account previously open in a different tab.
   access.check();
   if (m.memory_capture !== true && memoryScope.value !== null) access.clear();
   status.value = m;
 }, load);
+// a drop the socket mends by itself (it tries every 2 s) is not worth a word
+let lost: ReturnType<typeof setTimeout> | undefined;
+watch(connected, (on) => {
+  clearTimeout(lost);
+  if (on) offline.value = false;
+  else lost = setTimeout(() => (offline.value = true), 5000);
+});
+onBeforeUnmount(() => clearTimeout(lost));
 // the devices by name (the status every 2 s must not swap the cards under a finger, 11-13): one whose pipeline runs as
 // its full status; one that last recorded more than OLD_DAYS ago folded at the bottom
 const OLD_DAYS = 7;
