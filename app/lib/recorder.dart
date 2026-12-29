@@ -70,7 +70,8 @@ class Recorder {
   static Future<Map> status() async => (await _ch.invokeMethod('status')) as Map;
   static Future<String> deviceName() async => (await _ch.invokeMethod('deviceName')) as String;
   /// In the system browser (Safari), or the app a market:// link names. False when nothing on this phone opens it.
-  static Future<bool> open(String url) async => await _ch.invokeMethod('open', {'url': url}) == true;
+  static Future<bool> open(String url, {String? androidPackage}) async =>
+      await _ch.invokeMethod('open', {'url': url, 'package': ?androidPackage}) == true;
   static Future<String> packageName() async => (await _ch.invokeMethod('packageName')) as String;  // Android only
   static Future<String> cacheDir() async => (await _ch.invokeMethod('cacheDir')) as String;  // the app's own, shareable (share)
   /// A file of cacheDir() to the system share sheet (导出音频), answered as it opens: the file is the app's to read after.
@@ -93,7 +94,8 @@ class Recorder {
       _ch.invokeMethod('bind', {'name': name, 'address': address, 'force': force});
   static Future<void> pause(int s) => _ch.invokeMethod('pause', {'s': s});  // 0: record again
   /// 设置 › 锁屏显示对话内容: the conversation on the lock screen and the notification's public version too.
-  static Future<void> glance(bool on) => _ch.invokeMethod('glance', {'on': on});
+  static Future<void> glance(bool on, {required bool pollTalk}) =>
+      _ch.invokeMethod('glance', {'on': on, 'pollTalk': pollTalk});
 
   /// Immediately dismiss any active Live Activity or silent live-summary notification.
   static Future<void> clearLiveSummary() async {

@@ -65,6 +65,8 @@ internal object QueueIdentity {
         if (changed) old.edit().remove("token").remove("server").putBoolean("active", false).apply()
         val selected = prefs(binding.scope)
         selected.edit().putString("server", target?.server).putString("token", target?.token)
+            // An existing token-only queue can acquire a managed owner before Flutter syncs.
+            .apply { if (!accountId.isNullOrBlank()) putBoolean("glancePollTalk", false) }
             .remove("haltedAt").apply()
         return binding.scope
     }

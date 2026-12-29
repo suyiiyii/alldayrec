@@ -190,7 +190,9 @@ class MainActivity : FlutterActivity() {
                 }
                 "open" -> {  // a link out of the server's pages, the privacy policy: the default browser; false: nothing opens it
                     result.success(try {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(call.argument<String>("url"))).addCategory(Intent.CATEGORY_BROWSABLE))
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(call.argument<String>("url"))).addCategory(Intent.CATEGORY_BROWSABLE)
+                        call.argument<String>("package")?.takeIf { it.isNotBlank() }?.let { intent.setPackage(it) }
+                        startActivity(intent)
                         true
                     } catch (e: Exception) { Log.w("live-record", "open: $e"); false })
                 }
@@ -347,11 +349,12 @@ class MainActivity : FlutterActivity() {
                 "pause" -> {  // the connected recorder (an LR board or a bean) keeps nothing for s seconds (0: records again)
                     if (RecorderService.pause(call.argument<Int>("s")!!)) result.success(null) else result.error("notConnected", null, null)
                 }
-                "glance" -> {  // 设置 › 锁屏显示对话内容 (SU-776): the conversation on the lock screen too; uploads ask for its topic
+                "glance" -> {  // 设置 › 锁屏显示对话内容 (SU-776): the conversation on the lock screen too
                     val on = call.argument<Boolean>("on") == true
+                    RecordingAccount.prefs(this).edit().putBoolean("glance", on)
+                        .putBoolean("glancePollTalk", call.argument<Boolean>("pollTalk") == true).apply()
                     RecorderService.glance = on
                     RecorderService.glanceKnown = true
-                    RecordingAccount.prefs(this).edit().putBoolean("glance", on).apply()
                     if (!on) LiveSummaryPushReceiver.clear(this) else RecorderService.refreshLiveSummary()
                     result.success(null)
                 }

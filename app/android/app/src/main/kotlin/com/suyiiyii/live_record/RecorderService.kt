@@ -39,7 +39,8 @@ internal fun SharedPreferences.uploadTarget() = UploadTarget.from(getString("ser
  *  resumes from the config saved in SharedPreferences, noting the interruption. */
 class RecorderService : Service() {
     companion object {
-        const val CHANNEL = "live_record"
+        // Android retains sound settings on existing channels across upgrades.
+        const val CHANNEL = "live_record_silent_v2"
         private var activeService: RecorderService? = null
 
         /** Method-channel calls and service lifecycle transitions are serialized on the main thread. */
@@ -71,8 +72,7 @@ class RecorderService : Service() {
         /** Latest finalized silent live summary (from FCM data-only push or upload-response fallback). */
         @Volatile var liveSummary: LiveSummaryPayload? = null
         @Volatile var markedAt = 0L  // the notification's 标记这一刻, last pressed (wall ms)
-        /** 设置 › 锁屏显示对话内容 (prefs glance; MainActivity "glance"): the conversation on the lock screen too, and the
-         *  uploads ask for its topic (the server's live analysis runs for it). */
+        /** 设置 › 锁屏显示对话内容 (prefs glance; MainActivity "glance"): show the conversation on the lock screen. */
         @Volatile var glance = false
         /** True once this process has explicitly synced `glance` from Flutter, account switch, or service start. */
         @Volatile var glanceKnown = false

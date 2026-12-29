@@ -559,6 +559,7 @@ void main() {
       if (call.method == 'version') return '1.8.0+1';
       if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
       if (call.method == 'glance') {
+        expect((call.arguments as Map)['pollTalk'], isTrue);
         nativeCalls.add('glance:${(call.arguments as Map)['on']}');
       } else if (call.method == 'clearLiveSummary') {
         nativeCalls.add('clear');
@@ -635,7 +636,10 @@ void main() {
         if (call.method == 'deviceName') return 'UnitPhone';
         if (call.method == 'version') return '1.0.0+1';
         if (['status', 'recorder', 'permissions'].contains(call.method)) return <String, Object>{};
-        if (call.method == 'glance') native.add((call.arguments as Map)['on'] as bool);
+        if (call.method == 'glance') {
+          expect((call.arguments as Map)['pollTalk'], isFalse);
+          native.add((call.arguments as Map)['on'] as bool);
+        }
         if (call.method == 'pushTokens') return <Object>[];
         return null;
       });

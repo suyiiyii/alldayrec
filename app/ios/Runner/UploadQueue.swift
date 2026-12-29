@@ -48,6 +48,11 @@ final class UploadQueue {
     return server == active.server
   }
 
+  /// An upload-only managed session cannot read a topic, even before Flutter syncs.
+  var glanceQuery: String {
+    accountId == nil && prefs.bool(forKey: "glance") && prefs.bool(forKey: "glancePollTalk") ? "&glance=1" : ""
+  }
+
   var hasBacklog: Bool {
     if timestamp("endAt") != nil || prefs.dictionaryRepresentation().keys.contains(where: { $0.hasPrefix("end:") }) {
       return true

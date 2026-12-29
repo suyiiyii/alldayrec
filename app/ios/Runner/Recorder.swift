@@ -240,8 +240,9 @@ enum Recorder {
         let ok = pause(a["s"] as? Int ?? 0)
         if #available(iOS 17.0, *), ok { Glance.requestTick(urgent: true) }
         result(ok ? nil : FlutterError(code: "notConnected", message: nil, details: nil))
-      case "glance":  // 设置 › 锁屏显示对话内容 (SU-776): the conversation on the lock screen too; uploads ask for its topic
+      case "glance":  // 设置 › 锁屏显示对话内容 (SU-776): the conversation on the lock screen too
         let on = a["on"] as? Bool == true
+        defaults.set(a["pollTalk"] as? Bool == true, forKey: "glancePollTalk")
         defaults.set(on, forKey: "glance")
         if !on {
           talk = nil
