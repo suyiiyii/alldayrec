@@ -184,12 +184,58 @@ class WebLoad {
   bool loaded = false;  // its page finished once: reload() works from here on
   bool failed = false;  // the last main-frame load failed: the 「加载失败，点重试」 cover shows
   bool recovering = false;  // reloading after webContentProcessTerminated or an explicit user retry
+  bool authErrored = false;  // a main-frame document load returned HTTP 401 and has not yet completed cleanly
+  Uri? authErrorTarget;  // target document URI from the last main-frame HTTP 401
+  String? loadedToken;  // access token active when the tab's last loadRequest was issued
+  String? autoReloadedToken;  // access token already used for an automatic 401/refresh reload (at most once per token)
+  int loadSeq = 0;  // increments on each main-frame navigation start to reject stale async callbacks
+  Uri? _provisionalRefreshTarget;  // guards at-most-once refresh when iOS WKWebView 401 arrives before URL commit
   bool _error = false;  // an error in the load under way (Android still calls onPageFinished after one)
+  bool _authErrorInLoad = false;  // a 401 in the load under way (WebView still calls onPageFinished for the 401 body)
+  int _inPageRefreshDepth = 0;  // active in-page AllDayRecSession JS refresh calls on this tab
   int attempts = 0;  // retries by itself since the last success, return to the front or tap
   Timer? timer;  // the next of those
   static const maxAttempts = 6;  // 2+4+...+64 s ≈ 2 min, then only coming back to the front or a tap
 
-  void started() => _error = false;
+  bool get inPageRefreshing => _inPageRefreshDepth > 0;
+
+  void beginInPageRefresh() => _inPageRefreshDepth++;
+
+  void endInPageRefresh() {
+    if (_inPageRefreshDepth > 0) _inPageRefreshDepth--;
+  }
+
+  void started([String? url]) {
+    loadSeq++;
+    _error = false;
+    _authErrorInLoad = false;
+    if (url != null && _provisionalRefreshTarget != Uri.tryParse(url)) {
+      _provisionalRefreshTarget = null;
+    }
+  }
+
+  /// Main-frame document received HTTP 401: keep authErrored across the 401 body's own onPageFinished.
+  void httpAuthError(Uri target) {
+    authErrored = true;
+    authErrorTarget = target;
+    _authErrorInLoad = true;
+    recovering = false;
+  }
+
+  /// Reserve the single automatic recovery reload allowed for [token] to prevent infinite 401 loops.
+  bool claimAutoReload(String token) {
+    if (token.isEmpty || autoReloadedToken == token) return false;
+    autoReloadedToken = token;
+    loadedToken = token;
+    return true;
+  }
+
+  /// Reserve a single provisional refresh attempt for [target] when iOS WKWebView has no committed currentUrl yet.
+  bool claimProvisionalRefresh(Uri target) {
+    if (_provisionalRefreshTarget == target) return false;
+    _provisionalRefreshTarget = target;
+    return true;
+  }
 
   /// Its load was sent off the server (navigation()): failed, as a load error.
   void blocked() {
@@ -221,10 +267,13 @@ class WebLoad {
   }
 
   void finished() {
-    if (_error) return;
+    if (_error || _authErrorInLoad) return;
     loaded = true;
     failed = false;
     recovering = false;
+    authErrored = false;
+    authErrorTarget = null;
+    _provisionalRefreshTarget = null;
     attempts = 0;
   }
 
@@ -238,8 +287,9 @@ class WebLoad {
   /// waits for coming back to the front).
   bool due(AppLifecycleState? state) => failed && state == AppLifecycleState.resumed;
 
-  /// Loads the page again: from its address if it never loaded (reload() does nothing for it on iOS), else reload.
-  void load({required VoidCallback reload, required VoidCallback fromStart}) => loaded ? reload() : fromStart();
+  /// Loads the page again: from its address if it never loaded (reload() does nothing for it on iOS) or hit 401, else reload.
+  void load({required VoidCallback reload, required VoidCallback fromStart}) =>
+      loaded && !authErrored ? reload() : fromStart();
 
   /// The wait before the next retry by itself; null once they are used up.
   Duration? nextRetry() => attempts < maxAttempts ? Duration(seconds: 2 << attempts++) : null;
@@ -293,6 +343,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   String get _activeServer => _sessions.server;
   String get _activeToken => _sessions.token;
   String? _pageEtag;  // entry HTML ETag for detecting frontend deploys on app resume
+  String? _lastWrittenCookieToken;  // last accessToken written into WebView cookies
   int get _sessionGen => _sessions.generation;
 
   static const paths = ['/', '/live', '/speakers'];
@@ -333,6 +384,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   bool _handlingSessionExpired = false;
 
+  bool _isTrustedDocumentUri(Uri? uri) =>
+      uri != null &&
+      _sessions.trusts(uri.toString()) &&
+      !uri.path.startsWith('/api/') &&
+      !uri.path.startsWith('/assets/');
+
   Future<void> _onAdapterSessionRefreshed(AccountSession next) => _sessions.serialize(() async {
     final s = settings;
     if (!mounted || s == null || _activeMode != AuthMode.managed ||
@@ -341,6 +398,24 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
     webPerf.configure(server: s.server, auth: s.token, appVer: version);
     await _writeCookies(next);
+    if (!mounted || !_signedIn || !_sessions.owns(next)) return;
+    final headers = _adapter.webViewHeaders(next);
+    for (var i = 0; i < webs.length; i++) {
+      final w = webs[i];
+      if (w == null || !_tabRequested[i]) continue;
+      final load = loads[i];
+      if (load.inPageRefreshing) continue;
+      final staleVisibleColdLoad = i == page && !load.loaded &&
+          load.loadedToken != null && load.loadedToken != next.accessToken;
+      if (!load.authErrored && !staleVisibleColdLoad) continue;
+      if (!load.claimAutoReload(next.accessToken)) continue;
+      final target = _isTrustedDocumentUri(load.authErrorTarget) ? load.authErrorTarget! : _url(_tabPaths[i]);
+      if (headers.isEmpty) {
+        unawaited(w.loadRequest(target));
+      } else {
+        unawaited(w.loadRequest(target, headers: headers));
+      }
+    }
   });
 
   void _onAdapterSessionExpired() {
@@ -592,6 +667,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   WebViewController _web({
     int? tab,
     WebLoad? modalLoad,
+    Uri? modalUrl,
     VoidCallback? onModalChanged,
     VoidCallback? onModalReload,
     bool Function()? modalActive,
@@ -635,7 +711,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         evaluate: c.runJavaScriptReturningResult,
         reply: c.runJavaScript,
       );
-      c.addJavaScriptChannel('AllDayRecSession', onMessageReceived: (m) => bridge!.receive(m.message).ignore());
+      c.addJavaScriptChannel('AllDayRecSession', onMessageReceived: (m) {
+        final load = currentLoad();
+        load?.beginInPageRefresh();
+        bridge!.receive(m.message).whenComplete(() => load?.endInPageRefresh()).ignore();
+      });
     }
     return c
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
@@ -653,10 +733,68 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       // the web page hides its own navigation in the app: it reads ua; an older server's page only Android's own mark
       ..setNavigationDelegate(NavigationDelegate(
           onHttpError: bridge == null ? null : (error) async {
-            if (error.response?.statusCode != 401) return;
-            final target = error.request?.uri ?? error.response?.uri;
-            if (target != null && await bridge!.retryDocument(target) && active()) {
-              await c.loadRequest(target, headers: adapter.webViewHeaders(_currentSession()));
+            if (error.response?.statusCode != 401 || !active()) return;
+            final rawTarget = error.request?.uri ?? error.response?.uri;
+            // Android's onReceivedHttpError fires for subresources without isForMainFrame:
+            // reject /api/ and /assets/ before touching WebLoad.
+            if (rawTarget != null && !_isTrustedDocumentUri(rawTarget)) return;
+            final wLoad = currentLoad();
+            final loadSeq = wLoad?.loadSeq;
+            final fallbackDoc = tab != null ? _url(_tabPaths[tab]) : modalUrl;
+            final currentStr = await c.currentUrl();
+            if (!active() || !identical(currentLoad(), wLoad) || (wLoad != null && wLoad.loadSeq != loadSeq)) return;
+            final currentUri = (currentStr != null && currentStr.isNotEmpty) ? Uri.tryParse(currentStr) : null;
+            final Uri? target;
+            if (rawTarget != null) {
+              // Require non-null URI to match the current main document so subresources can never hijack the tab.
+              final matchesCurrent = currentUri != null &&
+                  _isTrustedDocumentUri(currentUri) &&
+                  rawTarget == currentUri;
+              final matchesFallback = currentUri == null &&
+                  _isTrustedDocumentUri(fallbackDoc) &&
+                  rawTarget == fallbackDoc;
+              if (!matchesCurrent && !matchesFallback) return;
+              target = rawTarget;
+            } else {
+              // iOS WKWebView 3.27.0 omits both request and response.uri on HTTP errors:
+              // fall back to the tab's trusted main document URL, or its tab path if uncommitted.
+              if (_isTrustedDocumentUri(currentUri)) {
+                target = currentUri;
+              } else if (_isTrustedDocumentUri(fallbackDoc)) {
+                target = fallbackDoc;
+              } else {
+                return;
+              }
+            }
+            if (target == null) return;
+            final tokenBefore = wLoad?.loadedToken ?? _lastWrittenCookieToken;
+            wLoad?.httpAuthError(target);
+            final before = _currentSession();
+            final alreadyRenewed = tokenBefore != null &&
+                before.accessToken.isNotEmpty &&
+                before.accessToken != tokenBefore;
+            var retried = alreadyRenewed ? true : await bridge!.retryDocument(target);
+            if (!active() || !identical(currentLoad(), wLoad) || (wLoad != null && wLoad.loadSeq != loadSeq)) return;
+            if (!retried && currentUri == null && rawTarget == null &&
+                (wLoad == null || wLoad.claimProvisionalRefresh(target))) {
+              retried = await _sessions.refreshWeb(adapter, generation, target.toString());
+              if (!active() || !identical(currentLoad(), wLoad) || (wLoad != null && wLoad.loadSeq != loadSeq)) return;
+            }
+            final latest = _currentSession();
+            final renewed = retried ||
+                (tokenBefore != null &&
+                    latest.accessToken.isNotEmpty &&
+                    latest.accessToken != tokenBefore);
+            if (!renewed || latest.accessToken.isEmpty) return;
+            if (wLoad != null && !wLoad.claimAutoReload(latest.accessToken)) return;
+            await _applyWebViewCookies(latest).catchError((Object _) {});
+            if (!active() || !identical(currentLoad(), wLoad) || (wLoad != null && wLoad.loadSeq != loadSeq)) return;
+            final current = _currentSession();
+            final headers = adapter.webViewHeaders(current);
+            if (headers.isEmpty) {
+              await c.loadRequest(target);
+            } else {
+              await c.loadRequest(target, headers: headers);
             }
           },
           onNavigationRequest: (r) {
@@ -677,7 +815,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
               : (u) {
                   if (!active()) return;
                   bridge?.started(u);
-                  currentLoad()?.started();
+                  currentLoad()?.started(u);
                   if (tab != null) {
                     webPerf.onPageStarted(tab, u.isEmpty ? _tabPaths[tab] : u,
                         evalJs: (js) => c.runJavaScript(js).ignore());
@@ -756,6 +894,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     for (final c in cookies) {
       await mgr.setCookie(WebViewCookie(name: c.name, value: c.value, domain: c.domain, path: c.path));
     }
+    _lastWrittenCookieToken = session.accessToken;
   }
 
   Future<void> _ensureUa(WebViewController probe) {
@@ -793,12 +932,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     loads[tab].timer?.cancel();
     if (path == null || !loads[tab].loaded) {
       loads[tab] = WebLoad();
+    } else {
+      loads[tab].authErrorTarget = null;
     }
     webPerf.onTrigger(tab, targetPath, trigger, visible: tab == page && trigger != 'prewarm');
     final session = _currentSession();
     await _applyWebViewCookies(session).catchError((Object _) {});
     if (!mounted || gen != _sessionGen || webs[tab] != w) return;
-    final headers = _adapter.webViewHeaders(_currentSession());
+    final current = _currentSession();
+    loads[tab].loadedToken = current.accessToken;
+    final headers = _adapter.webViewHeaders(current);
     if (headers.isEmpty) {
       w.loadRequest(_url(targetPath));
     } else {
@@ -854,6 +997,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     _prewarmTimer?.cancel();
     _prewarmTimer = null;
     _pageEtag = null;
+    _lastWrittenCookieToken = null;
     dropped.clear();
     _modalReloads.clear();
     Future<void> disconnect(WebViewController w) => w
@@ -991,12 +1135,33 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     loads[i].timer?.cancel();
     loads[i].attempts = 0;
     if (userInitiated) setState(() => loads[i].retrying());
-    _load(i);
+    unawaited(_load(i));
   }
 
-  void _load(int i, {String trigger = 'retry'}) {
+  Future<void> _load(int i, {String trigger = 'retry'}) async {
+    final w = webs[i];
+    if (w == null || !_signedIn) return;
+    final gen = _sessionGen;
     webPerf.onTrigger(i, _tabPaths[i], trigger);
-    loads[i].load(reload: webs[i]!.reload, fromStart: () => webs[i]!.loadRequest(_url(_tabPaths[i])));
+    final session = _currentSession();
+    await _applyWebViewCookies(session).catchError((Object _) {});
+    if (!mounted || gen != _sessionGen || !_signedIn || !identical(webs[i], w)) return;
+    final current = _currentSession();
+    final headers = _adapter.webViewHeaders(current);
+    final target = _url(_tabPaths[i]);
+    void fromStart() {
+      loads[i].loadedToken = current.accessToken;
+      if (headers.isEmpty) {
+        w.loadRequest(target);
+      } else {
+        w.loadRequest(target, headers: headers);
+      }
+    }
+    if (loads[i].authErrored) {
+      fromStart();
+    } else {
+      loads[i].load(reload: w.reload, fromStart: fromStart);
+    }
   }
 
   /// One of 我的's entries, over the bottom bar; back (the key or the app bar's arrow) comes back to 我的.
@@ -1009,17 +1174,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final generation = _sessionGen;
     await _applyWebViewCookies(_currentSession()).catchError((Object _) {});
     if (!mounted || !_signedIn || generation != _sessionGen) return;
+    final modalUri = _url(path);
     var open = true;
     _open(
       title,
       _ModalWebPage(
         createController: (load, onChanged, onReload) => _web(
           modalLoad: load,
+          modalUrl: modalUri,
           modalActive: () => open,
           onModalChanged: onChanged,
           onModalReload: onReload,
         ),
-        url: _url(path),
+        url: modalUri,
         headers: () => mounted && _signedIn && generation == _sessionGen ? _adapter.webViewHeaders(_currentSession()) : null,
         closeDialog: _closeDialog,
         onDisposeController: (c) {
@@ -1757,13 +1924,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     ];
   }
 
-  /// The panel's tiles, three to a row: each keeps its width when another is absent.
-  static List<Widget> _tileRow(List<Widget> tiles) => [
+  /// The panel's tiles, padded to [minSlots] so BLE tiles keep their width when another is absent.
+  static List<Widget> _tileRow(List<Widget> tiles, {int minSlots = 3}) => [
         if (tiles.isNotEmpty) ...[
           const SizedBox(height: 16),
           IntrinsicHeight(child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             for (final (i, w) in tiles.indexed) ...[if (i > 0) const SizedBox(width: 8), w],
-            for (var i = tiles.length; i < 3; i++) ...[const SizedBox(width: 8), const Spacer()],
+            for (var i = tiles.length; i < minSlots; i++) ...[const SizedBox(width: 8), const Spacer()],
           ])),
         ],
       ];
@@ -1782,7 +1949,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           statTile(context, icon: Icons.cloud_upload_rounded, color: cs.primary, label: l.toUpload,
               value: sizeText(((s['pendingBytes'] as num?) ?? 0) ~/ 1024),
               sub: s['uploading'] == true && !running ? l.uploadingLeftover(n) : l.piecesPending(n)),
-      ]),
+      ], minSlots: 1),
       if (interrupted) ...[
         const SizedBox(height: 12),
         FilledButton.tonalIcon(
