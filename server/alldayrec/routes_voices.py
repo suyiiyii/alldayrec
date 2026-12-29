@@ -333,7 +333,7 @@ async def check_answer(body: dict, request: Request = None):
         if a == "yes" and c["kind"] == "a" and (c["conv"], c["label"]) in named():
             raise HTTPException(409, "named by the user since")  # their name is not overwritten with 我
         if a == "yes" and c["kind"] != "c":
-            await people.rename_label(c["conv"], c["label"], (c["name"] or "").strip())
+            await people.rename_label(c["conv"], c["label"], (c["name"] or "").strip(), generation=generation)
         elif a == "yes":
             if not (rows := taught_by(c)):
                 raise HTTPException(409, "renamed since")  # the label's sentences gone: nothing to teach, not an empty ok

@@ -135,6 +135,22 @@ def test_rename_away_forgets_and_undo_restores(store):
     assert db.people()["张三"][0] == 3
 
 
+def test_clear_during_suggestion_lookup_prevents_learning(store, monkeypatch):
+    from alldayrec import people
+
+    cid = conv(1, "S1", [A, A, A])
+
+    async def cleared(*args):
+        voiceprints.clear_voiceprints()
+        return {"voices": ["retired"]}
+
+    monkeypatch.setattr(people, "earlier", cleared)
+    result = anyio.run(rename, cid, {"from": "S1", "to": "Sam"})
+    assert result["also"] is None and result["voiceprints"] == 0
+    assert not db.people() and not db.conn().execute("SELECT 1 FROM enrolled").fetchone()
+    assert db.conversation(cid)["participants"] == ["Sam"]
+
+
 def test_clear_rejects_saved_and_in_flight_undo(store):
     cid = conv(1, "S1", [A, A, A])
     anyio.run(rename, cid, {"from": "S1", "to": "Sam"})

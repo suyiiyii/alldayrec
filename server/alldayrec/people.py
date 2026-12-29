@@ -152,16 +152,21 @@ def keep_undo(befores: list[dict]) -> str | None:
         return k
 
 
-async def rename_label(conv_id: str, frm: str, to: str, *, check: bool = False) -> dict:
+async def rename_label(conv_id: str, frm: str, to: str, *, check: bool = False,
+                       generation: int | None = None) -> dict:
     """Rename a label, including previous voice suggestions, learning and the undo record."""
+    if generation is None:
+        generation = voiceprints.clear_generation()
     _, to = db.resolve_voice(conv_id, to)
     conv_id, frm = db.resolve_voice(conv_id, frm)
     if check and (q := await anyio.to_thread.run_sync(name_check, [(conv_id, frm)], to, limiter=threads.DB)):
         return {"check": q}
     also = None if speakers.ANON.fullmatch(to) else await earlier(conv_id, frm)
-    generation = voiceprints.clear_generation()
     me = [await voice_of_me(conv_id, frm)] if to == "我" else []  # before the merge deletes its voice
     r, rows, before = apply_rename(conv_id, frm, to)
+    if before["generation"] != generation:
+        # Keep the text edit without reusing evidence from a retired voice bank.
+        return {**r, "voiceprints": 0, "undo": keep_undo([before]), "also": None}
     await enroll_soon(to, rows, generation)
     return {**r, **learn_me(to, me, [before], generation), "undo": keep_undo([before]), "also": also}
 
