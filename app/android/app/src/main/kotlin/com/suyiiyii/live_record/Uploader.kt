@@ -51,6 +51,10 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
     @Volatile private var okAt = 0L      // the last upload the server took (wall ms; 0: none since the start)
 
     companion object {
+        // Use this queue's permission even when a background service starts before Flutter.
+        internal fun glanceQuery(glance: Boolean, prefs: SharedPreferences): String =
+            if (glance && prefs.getBoolean("glancePollTalk", false)) "&glance=1" else ""
+
         const val MAX_BATCH = 30        // pieces in one request
         const val BATCH_GAP_MS = 1500L  // starts further apart than this are not one stretch (only 1 s pieces get batched)
         const val HALT_MS = 30 * 60_000L  // a refused queue tries again after this on its own (haltedAt)
@@ -144,7 +148,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                 if (!current(account)) continue  // account changed during queue or file I/O
                 val code = post(account, "/api/chunks?device=${enc(deviceOf(b[0]).ifEmpty { device })}&start=${startMs(b[0])}" +
                                 (held?.let { "&hold=$it" } ?: "") + (if (deviceOf(b[0]).isEmpty()) "&capture_gain_db=${Slicer.CAPTURE_GAIN_DB}" else "") +
-                                (if (RecorderService.glance) "&glance=1" else ""),
+                                glanceQuery(RecorderService.glance, prefs),
                                 body, "audio/ogg") { got = it }
                 // A stale success cannot remove a frozen file or publish its conversation in a new account.
                 if (!current(account)) continue

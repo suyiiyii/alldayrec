@@ -49,6 +49,20 @@ class RecordingAccountTest {
 
     private fun endpoint(value: String, server: String = "https://host.invalid") = UploadTarget.from(server, value)!!
 
+    @Test fun onlySelfHostedGlancePollsEvenWhenLegacyQueueBecomesManaged() {
+        val prefs = preferences()
+        val target = endpoint("first")
+        prefs.edit().putString("server", target.server).putString("token", target.token).apply()
+        assertEquals("", Uploader.glanceQuery(true, prefs)) // no permission on upgrade
+        prefs.edit().putBoolean("glancePollTalk", true).apply()
+        assertEquals("&glance=1", Uploader.glanceQuery(true, prefs))
+        assertEquals("", Uploader.glanceQuery(false, prefs))
+        val selected = QueueIdentity.bind(preferences(), QueueIdentity.LEGACY,
+            { if (it == QueueIdentity.LEGACY) prefs else preferences() }, target, "one") {}
+        assertEquals(QueueIdentity.LEGACY, selected)
+        assertEquals("", Uploader.glanceQuery(true, prefs))
+    }
+
     @Test fun flatDirectoryRequiresProof() {
         val a = endpoint("alpha")
         val b = endpoint("bravo")

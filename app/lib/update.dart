@@ -53,7 +53,7 @@ String? appStoreUrl(String raw) {
 Future<bool> openStorePage(String? iosUrl) async {
   if (iosUrl != null) return Recorder.open(iosUrl);
   final id = await Recorder.packageName();
-  return await Recorder.open('market://details?id=$id') ||
+  return await Recorder.open('market://details?id=$id', androidPackage: 'com.android.vending') ||
       await Recorder.open('https://play.google.com/store/apps/details?id=$id');
 }
 

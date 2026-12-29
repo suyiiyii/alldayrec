@@ -95,7 +95,7 @@ final class Uploader: Thread {
       guard target == account else { return }  // signed out or switched during queue or file I/O
       let code = try post(account, "/api/chunks?device=\(enc(p.device ?? device))&start=\(p.start)" + (p.n.map { "&n=\($0)" } ?? "") + hold
                           + (p.gainDb.map { String(format: "&capture_gain_db=%g", $0) } ?? "")
-                          + (owner.prefs.bool(forKey: "glance") ? "&glance=1" : ""),
+                          + owner.glanceQuery,
                           body, f.pathExtension == "ogg" ? "audio/ogg" : "audio/aac",
                           reply: { got = $0 })
       guard owner.matches(account) else { return }

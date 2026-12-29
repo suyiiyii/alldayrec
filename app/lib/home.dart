@@ -401,7 +401,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         final previous = await Recorder.status();
         if (mounted && (previous['running'] == true || previous['micRecovery'] != null)) await _stop();
         await Recorder.account('', '', uploadToken: '');
-        await Recorder.glance(false);
+        await Recorder.glance(false, pollTalk: false);
         await Recorder.clearLiveSummary();
         unawaited(LiveSummaryPushBridge.instance.notifyAccountCleared());
       } else {
@@ -1049,7 +1049,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final hasOwner = s.glanceOwner?.trim().isNotEmpty ?? false;
     final glanceEnabled = s.glance && hasOwner;
     if (s.glance != glanceEnabled) s.glance = glanceEnabled;
-    await Recorder.glance(glanceEnabled);
+    // Managed uploads are write-only. Lock-screen summaries arrive by push.
+    await Recorder.glance(glanceEnabled, pollTalk: _activeMode == AuthMode.selfHosted);
     if (!current()) return;
     if (forceClear || !glanceEnabled) {
       await Recorder.clearLiveSummary();
@@ -1145,7 +1146,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
     resetRecorderView();
     await Recorder.account('', '', uploadToken: '');
-    await Recorder.glance(false);
+    await Recorder.glance(false, pollTalk: false);
     await Recorder.clearLiveSummary();
     unawaited(LiveSummaryPushBridge.instance.notifyAccountCleared());
     s.server = '';

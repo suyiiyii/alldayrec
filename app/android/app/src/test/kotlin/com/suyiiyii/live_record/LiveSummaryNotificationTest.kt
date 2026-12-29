@@ -53,6 +53,7 @@ class LiveSummaryNotificationTest {
     fun silentChannelPolicyIsImportanceLowWithNoSoundVibrationOrBadge() {
         val policy = LiveSummaryNotificationPlanner.channelPolicy
         assertEquals(RecorderService.CHANNEL, policy.channelId)
+        assertFalse(policy.channelId == "live_record")
         assertEquals(NotificationManager.IMPORTANCE_LOW, policy.importance)
         assertFalse(policy.soundEnabled)
         assertFalse(policy.vibrationEnabled)

@@ -54,6 +54,7 @@ void main() {
         if (call.method == 'packageName') return 'com.example.recorder';
         if (call.method != 'open') return null;
         final url = (call.arguments as Map)['url'] as String;
+        expect((call.arguments as Map)['package'], url.startsWith('market:') ? 'com.android.vending' : null);
         opened.add(url);
         return opens(url);
       });
