@@ -75,6 +75,8 @@ function sampleDue(i: number): Due {
     id: `t${i}`,
     conv: `c${i}`,
     text: `Follow up task ${i}`,
+    short: "stale summary",
+    revised: true,
     due: "今天",
     due_date: "2026-12-27",
     age_days: 0,
@@ -135,6 +137,8 @@ assert.equal(gotA.items[0].summary?.people, undefined, "summary detail people st
 assert.equal(gotA.items[0].summary?.topics, undefined, "summary detail topics stripped");
 assert.equal(gotA.items[0].summary?.todos, undefined, "summary detail todos stripped");
 assert.equal(gotA.items[0].summary?.place, undefined, "summary detail place stripped");
+assert.equal(gotA.due[0].revised, true, "a manual edit must keep its provenance in the preview");
+assert.equal(gotA.due[0].short, undefined, "a manual edit supersedes stale recap wording");
 assert.equal(gotA.due[0].quote, undefined, "todo verbatim quote stripped");
 assert.equal(gotA.due[0].sources, undefined, "todo sources stripped");
 

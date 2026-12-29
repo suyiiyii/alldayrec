@@ -244,6 +244,7 @@ def materialize(c, origin):
 
 def record_marks(c, direct, mirrored, actor):
     """History only. Distinguish an explicit action from marks propagated to an episode or its sources."""
+    marks = db.closed_todos()
     for live in dict.fromkeys([*direct, *mirrored]):
         cid = live.partition(":")[0]
         if not c.execute("SELECT 1 FROM memory_items WHERE todo_id=?", (live,)).fetchone():
@@ -253,9 +254,8 @@ def record_marks(c, direct, mirrored, actor):
                     break
         row = c.execute("SELECT id FROM memory_items WHERE todo_id=?", (live,)).fetchone()
         if row:
-            mark = c.execute("SELECT mark FROM todo_marks WHERE id=?", (live,)).fetchone()
             event = dict(by=actor) if live in direct else dict(by="mirror", via=actor)
-            _revise(c, row[0], dict(**event, mark=mark[0] if mark else None))
+            _revise(c, row[0], dict(**event, mark=marks.get(live)))
 
 
 def _read(c, item, detail=False):
@@ -286,8 +286,7 @@ def _read(c, item, detail=False):
         for member in group - {live}:
             other = c.execute("SELECT id FROM memory_items WHERE todo_id=?", (member,)).fetchone()
             same.add(other[0] if other else member)
-        mark = c.execute("SELECT mark FROM todo_marks WHERE id=?", (live,)).fetchone()
-        item.update(mark=mark[0] if mark else None, gate=db.gate_view(db.todo_gate_row(live)))
+        item["gate"] = db.gate_view(db.todo_gate_row(live))
     item["same"] = sorted(same - {i})
     if detail:
         item["history"] = [dict(revision=r[0], edited_at=r[1], **json.loads(r[2])) for r in c.execute(
@@ -367,11 +366,79 @@ def lookup(id=None, conversation=None, person=None, project=None, kind=None, lim
         if len(result) == limit:
             break
     if any(r.get("todo_id") for r in result):
-        states = db.shut_todos()
+        marks, states = db.closed_todos(), db.shut_todos()
         for r in result:
-            if r.get("todo_id"):
-                r["state"] = states.get(r["todo_id"])
+            if tid := r.get("todo_id"):
+                r.update(mark=marks.get(tid), state=states.get(tid), outcome=db.todo_outcome(states.get(tid)))
     return result
+
+
+def decision_context(conversation_ids, limit=40):
+    """Current edits and replacements for the requested conversations. Never expose revisions or unlinked notes.
+    Follow supersession beyond the requested date range. Only the end of each chain is a current alternative.
+    """
+    ids = list(dict.fromkeys(x for x in conversation_ids if isinstance(x, str) and x))
+    cap = max(0, min(limit, 100))
+    if not ids or not cap:
+        return {}
+    c = db.conn()
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_items'").fetchone():
+        return {}  # read-only pre-migration databases
+    # Use the indexed conversation, link target and item lookups. Never read full transcripts or revision bodies.
+    # An inactive Episode cannot contribute a claim, even if an earlier edit kept the item in the user's store.
+    rows = c.execute(f"""
+        WITH RECURSIVE requested(cid,conv) AS (
+            SELECT value,value FROM json_each(:ids)
+            UNION SELECT e.id,em.conv_id FROM json_each(:ids) j
+              JOIN episodes e ON e.id=j.value AND e.status='active' JOIN episode_members em ON em.episode_id=e.id
+              WHERE :episodes
+        ), roots(cid,root) AS (
+            SELECT DISTINCT r.cid,i.id FROM requested r
+              JOIN memory_sources s ON s.conversation=r.conv
+              JOIN memory_items i ON i.id=s.item_id
+              WHERE i.kind='decision' AND (i.manual OR EXISTS (
+                SELECT 1 FROM memory_links WHERE relation='supersedes' AND target=i.id))
+              LIMIT :limit
+        ), chain(cid,root,id) AS (
+            SELECT cid,root,root FROM roots
+            UNION SELECT h.cid,h.root,l.item_id FROM chain h
+              JOIN memory_links l ON l.target=h.id AND l.relation='supersedes'
+              LIMIT :budget
+        )
+        SELECT h.cid,h.root,i.id,substr(i.text,1,320),i.manual,s.conversation,s.at,
+               EXISTS (SELECT 1 FROM memory_links l WHERE l.target=i.id AND l.relation='supersedes')
+        FROM chain h JOIN memory_items i ON i.id=h.id JOIN memory_sources s ON s.item_id=i.id
+        WHERE i.kind='decision' AND (i.active OR i.manual OR (h.id=h.root AND s.sentence_id!=''))
+          AND (i.origin NOT LIKE 'episode:%' OR (:episodes AND EXISTS
+               (SELECT 1 FROM episodes WHERE id=substr(i.origin,9) AND status='active')))
+          AND (EXISTS (SELECT 1 FROM conversations WHERE id=s.conversation)
+               OR (:episodes AND EXISTS (SELECT 1 FROM episodes WHERE id=s.conversation AND status='active')))
+          AND ((s.sentence_id='' AND s.at='' AND s.quote='') OR EXISTS
+               (SELECT 1 FROM sentences x WHERE x.id=s.sentence_id AND x.start=s.at AND instr(x.text,s.quote)
+                AND {db._owner_sql('x.start', 'x.source')}=s.conversation))
+          AND (h.id!=h.root OR EXISTS (SELECT 1 FROM requested WHERE cid=h.cid AND conv=s.conversation))
+        ORDER BY h.cid,h.root,h.id!=h.root,s.at DESC LIMIT :budget
+    """, dict(ids=json.dumps(ids), episodes=db.episodes_enabled(), limit=cap, budget=cap*8))
+    out, found = {}, {}
+    for cid, root, item, text, manual, conv, at, replaced in rows:
+        if item != root and (replaced or (cid, root, root) not in found):
+            continue
+        parent = found.get((cid, root, root))
+        if (cid, root, item) not in found:
+            entry = {"text": text, "manual": bool(manual), "sources": []}
+            if item == root:
+                entry.update(superseded=bool(replaced), successors=[])
+                out.setdefault(cid, []).append(entry)
+            elif len(parent["successors"]) < 3:
+                parent["successors"].append(entry)
+            else:
+                continue
+            found[cid, root, item] = entry
+        refs = found[cid, root, item]["sources"]
+        ref = {"conversation": conv, "at": at}
+        if len(refs) < 3 and ref not in refs:
+            refs.append(ref)
+    return out
 
 
 def _require_item(c, i, target, kind):

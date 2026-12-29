@@ -79,7 +79,7 @@ import { timeWeights } from "../lib/scrub";
 import { labelText, likeness, speakerColor, speakerLabel } from "../lib/speakers";
 import { loadStars } from "../lib/stars";
 import { toast } from "../lib/toast";
-import { gateReasonKey, isFolded, markOf, restoreWithUndo, showGateReason } from "../lib/todos";
+import { gateReasonKey, isFolded, markConflict, markOf, restoreWithUndo, showGateReason } from "../lib/todos";
 import { foldShare, rowAt, talkShare } from "../lib/track";
 
 const props = defineProps<{ id: string }>();
@@ -116,6 +116,7 @@ const toLive = (rows: Row[], kind: string) => setLive(rows[0].start, rows.at(-1)
 const markAt = (r: Row) => (view.value ? s.value?.live_spans?.find((x) => x.from === r.start) : undefined);
 
 // a reload that fails (the server restarting, the network) keeps what is shown; the socket's resync loads it again
+watch(markConflict, load);
 async function load() {
   const id = props.id;
   try {
@@ -723,7 +724,7 @@ function edit(label: string) {
               <li v-for="(td, i) in visibleTodos" :key="td.id ?? i" class="todo">
                 <TodoMarks v-if="td.id" :id="td.id" :mark="td.mark" />
                 <div class="body">
-                  <div>{{ said(td.text) }}</div>
+                  <div><small v-if="td.revised" class="muted">{{ t("common.revised") }} · </small>{{ td.revised ? td.text : said(td.text) }}</div>
                   <div class="sub">
                     <span class="who"
                       ><Avatar :name="td.owner" :size="20" />{{
@@ -732,7 +733,7 @@ function edit(label: string) {
                     ><span v-if="td.due" class="due"
                       >{{ td.due }}{{ td.due_date ? " · " + td.due_date.slice(5) : ""
                       }}{{ td.due_certainty === "tentative" ? " · " + t("todoItem.tentative") : "" }}</span
-                    ><QuoteAt :at="td.at" :c="c" @jump="jump" /><span v-if="markOf(td)" class="done">{{ t(`conv.marked.${markOf(td)}`) }}</span>
+                    ><QuoteAt :at="td.at" :c="c" @jump="jump" /><span v-if="markOf(td)" :class="{ done: markOf(td) === 'done' }">{{ t(`conv.marked.${markOf(td)}`) }}</span>
                   </div>
                   <div v-if="td.quote" class="quote">{{ t("conv.quote", { q: td.quote }) }}</div>
                   <div v-if="td.unsupported" class="unsupported">{{ t("conv.unsupported") }}</div>
@@ -743,9 +744,9 @@ function edit(label: string) {
                     >{{ t("todoItem.maybeDone", { q: t("conv.quote", { q: td.done_hint.quote ?? "" }) }) }}</RouterLink
                   >
                   <RouterLink
-                    v-if="td.auto && !markOf(td)"
+                    v-if="td.auto && (!markOf(td) || markOf(td) === 'dismiss')"
                     class="hint"
-                    :to="{ path: `/c/${td.auto.conv}`, query: td.auto.at ? { tab: 'transcript', at: td.auto.at } : {} }"
+                    :to="td.auto.conv ? { path: `/c/${td.auto.conv}`, query: td.auto.at ? { tab: 'transcript', at: td.auto.at } : {} } : '/todos'"
                     >{{ t("autoTodos.why", { kind: t(`autoTodos.${td.auto.kind}`), reason: td.auto.reason }) }}</RouterLink
                   >
                 </div>
@@ -761,7 +762,7 @@ function edit(label: string) {
                 <li v-for="(td, i) in foldedTodos" :key="td.id ?? i" class="todo folded-item">
                   <div class="body">
                     <div class="folded-top">
-                      <div class="folded-text">{{ said(td.text) }}</div>
+                      <div class="folded-text"><small v-if="td.revised" class="muted">{{ t("common.revised") }} · </small>{{ td.revised ? td.text : said(td.text) }}</div>
                       <button
                         v-if="td.id"
                         class="btn-ghost restore-btn"

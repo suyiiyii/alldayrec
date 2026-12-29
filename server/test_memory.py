@@ -172,20 +172,21 @@ def test_project_spans_conversations_and_episodes(store):
     assert EP in memory.lookup(id=project["id"])[0]["members"]
 
 
-def test_split_then_merge_follows_todo_and_manual_anchors(store):
+@pytest.mark.parametrize("mark", ["wrong", "dismiss"])
+def test_split_then_merge_follows_todo_and_manual_anchors(store, mark):
     todo = one("todo")
-    db.mark_todos([todo["id"]], "wrong")
+    db.mark_todos([todo["id"]], mark)
     manual = memory.edit(dict(kind="fact", text="called Lee", sources=[dict(conversation=A, sentence_id=store[1]["id"])]))
     parts = split.apply(db.conversation(A), [at(20)], None)
     later = parts[1]["id"]
     moved = one("todo", later)
-    assert moved["id"] == todo["id"] and moved["todo_id"].startswith(later + ":") and moved["mark"] == "wrong"
+    assert moved["id"] == todo["id"] and moved["todo_id"].startswith(later + ":") and moved["mark"] == mark
     assert one("fact", later)["id"] == manual["id"]
     project = memory.edit(dict(kind="project", text="Launch", members=[later]))
     revisions = [db.kv("conversation_revision:" + p["id"]) for p in parts]
     split.unsplit(parts, [at(20)], [at(20)], revisions)
     joined, = memory.lookup(id=todo["id"])
-    assert joined["todo_id"].startswith(A + ":") and joined["mark"] == "wrong"
+    assert joined["todo_id"].startswith(A + ":") and joined["mark"] == mark
     assert joined["sources"][0]["conversation"] == A
     assert memory.lookup(id=project["id"])[0]["members"] == [A]
     assert one("fact", A)["sources"][0]["sentence_id"] == store[1]["id"]
@@ -364,3 +365,73 @@ def test_person_link_exposes_both_profiles_without_reassigning_evidence(store):
     assert memory.lookup(person=a["id"]) == [first]
     assert memory.lookup(person=b["id"]) == [second]
     assert memory.lookup(person="missing") == []
+
+
+def test_decision_context_chains_and_source_limits(store):
+    a = one("decision")
+    b = memory.edit(dict(kind="decision", text="interim", supersedes=a["id"], sources=[dict(conversation=B, at=at(120))]))
+    end = memory.edit(dict(kind="decision", text="on hold", supersedes=b["id"], sources=[dict(conversation=B, at=at(140))]))
+    memory.edit(dict(id=end["id"], revision=end["revision"], text="pending review"))
+    secret = memory.edit(dict(kind="decision", text="unrelated private note"))
+    changes = db.conn().total_changes
+    found = memory.decision_context([A])
+    assert list(found) == [A] and len(found[A]) == 1
+    old = found[A][0]
+    assert old["superseded"] and old["text"] == "launch Friday"
+    assert old["successors"] == [dict(text="pending review", manual=True, sources=[dict(conversation=B, at=at(140))])]
+    assert not any(s in str(found) for s in (secret["text"], "interim", "on hold", "quote", "history"))
+    assert not memory.decision_context(["missing"])
+    assert not memory.decision_context([A], limit=0)
+    assert sum(map(len, memory.decision_context([A, B], limit=1).values())) <= 1
+    assert db.conn().total_changes == changes
+
+
+def test_decision_context_checks_current_owner_and_tenant(store, tmp_path):
+    item = one("decision")
+    memory.edit(dict(id=item["id"], revision=1, text="paused"))
+    assert memory.decision_context([A])[A][0]["text"] == "paused"
+    other = tenant.Tenant("other", "", tmp_path / "other", tmp_path / "other")
+    tenant.call(other, db.init)
+    assert tenant.call(other, memory.decision_context, [A]) == {}
+    # A competing conversation now owns the cited utterance.
+    with db.tx() as c:
+        db.insert_conversation(c, dict(id="other-owner", start=at(0), end=at(20), sentences=1, device="mic", participants=["S1"]))
+    assert memory.decision_context([A]) == {}
+
+
+def test_inactive_episode_is_not_a_decision_source(store, monkeypatch):
+    monkeypatch.setattr(db, "episodes_enabled", lambda: True)
+    db.put_episode(dict(id=EP, device="mic", start=at(0), end=at(160), summary=dict(
+        decisions=[dict(text="release", source_conv=A, at=at(0), quote="launch Friday")])), [A, B])
+    old, = [r for r in memory.lookup(conversation=A) if r["origin"] == "episode:" + EP]
+    memory.edit(dict(id=old["id"], revision=1, text="moved"))
+    assert memory.decision_context([EP])[EP][0]["text"] == "moved"
+    with db.tx() as c:
+        db.mark_episode_unmerged(EP, c)
+    assert not memory.decision_context([EP, A])
+
+
+def test_private_replacement_only_retires_the_old_conclusion(store):
+    old = one("decision")
+    memory.edit(dict(kind="decision", text="private context", supersedes=old["id"]))
+    updates = memory.decision_context([A])
+    assert updates[A][0]["superseded"] is True and updates[A][0]["successors"] == []
+    assert "private context" not in str(updates)
+
+
+def test_rewording_cannot_hide_a_superseding_decision(store):
+    old = one("decision")
+    memory.edit(dict(kind="decision", text="on hold", supersedes=old["id"],
+                     sources=[dict(conversation=B, at=at(120))]))
+    refreshed = summary()
+    refreshed["decisions"][0]["text"] = "Launch on Friday"
+    db.put_summary(refreshed)
+    assert memory.lookup(id=old["id"])[0]["active"] is False
+    note, = memory.decision_context([A])[A]
+    assert note["superseded"] and note["text"] == old["text"]
+    assert note["successors"] == [dict(text="on hold", manual=True, sources=[dict(conversation=B, at=at(120))])]
+    # Neither another conversation using the same text nor a missing anchor inherits this relationship.
+    db.put_summary(summary(B, 120))
+    assert all(not x["superseded"] for x in memory.decision_context([B]).get(B, []))
+    db.conn().execute("UPDATE sentences SET text='unrelated' WHERE id=?", (store[0]["id"],))
+    assert not memory.decision_context([A])

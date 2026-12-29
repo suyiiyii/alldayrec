@@ -169,7 +169,7 @@ export function slimDue(d: Due): Due {
     ...(d.episode_id ? { episode_id: d.episode_id } : {}),
     ...(d.source_conv ? { source_conv: d.source_conv } : {}),
     text: d.text.slice(0, MAX_TODO_CHARS),
-    ...(d.short ? { short: d.short.slice(0, MAX_TITLE_CHARS) } : {}),
+    ...(d.revised ? { revised: true } : d.short ? { short: d.short.slice(0, MAX_TITLE_CHARS) } : {}),
     due: d.due ?? null,
     due_date: d.due_date,
     due_certainty: d.due_certainty ?? null,

@@ -28,7 +28,7 @@ import { loadRegistry, type DeviceRegistry, type RegisteredDevice } from "../lib
 import { useSocket } from "../lib/socket";
 import { speakerLabel } from "../lib/speakers";
 import { loadStars, stars } from "../lib/stars";
-import { open } from "../lib/todos";
+import { recentDue } from "../lib/todos";
 import { toast } from "../lib/toast";
 
 // 我的: each device with audio as a status card (the details on its own page), the starred sentences and the
@@ -103,6 +103,7 @@ const there = (conv: string | null | undefined, start: string) =>
 const head = (s = "") => [...s].slice(0, 24).join("") + ([...s].length > 24 ? "…" : "");
 
 const LINKS = computed(() => {
+  const count = due.value ? recentDue(due.value).length : 0;
   const all: { to: string; icon: IconName; title: string; sub: string }[] = [
     {
       to: "/todos",
@@ -110,8 +111,8 @@ const LINKS = computed(() => {
       title: t("me.todos"),
       sub: !due.value
         ? t("me.todosSub")
-        : open(due.value).length
-          ? t("me.todosDue", open(due.value).length)
+        : count
+          ? t("me.todosDue", count)
           : t("me.todosNone"),
     },
     { to: "/connect", icon: "smartphone", title: t("me.connect"), sub: t("me.connectSub") },

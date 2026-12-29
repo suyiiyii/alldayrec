@@ -33,13 +33,18 @@ def test_odd_todo_keeps_due_todos(tmp_path):
     db.open_db(tmp_path / "t.db")
     c = {"id": "c20261026100000", "start": "2026-10-26T10:00:00.000", "end": "2026-10-26T10:10:00.000", "participants": ["我"],
          "sentences": 1, "speech_s": 600.0, "device": "mic"}
-    rows = [dict(id="1", start=c["start"], end="2026-10-26T10:00:05.000", speaker="我", text="x", source="mic")]
+    rows = [dict(id="1", start=c["start"], end="2026-10-26T10:00:05.000", speaker="我", text="我明天买票，也会交报告", source="mic")]
     with db.tx() as t:
         db.insert_sentences(t, rows)
         db.insert_conversation(t, c)
     todo = {"owner": "我", "due": "明天", "due_date": "2026-10-27", "at": "09:00:00"}  # at: no row of the conversation
     db.put_summary(summary.result(c, rows, {"title": "t", "summary": "s", "todos": [
-        {**todo, "text": ["买菜"]}, {**todo, "text": "交报告", "due": 1}, {**todo, "text": "买票"}]}, {"model": "m"}))
+        {**todo, "text": ["买菜"]}, {**todo, "text": "交报告", "due": 1, "at": "10:00:00", "quote": "交报告"},
+        {**todo, "text": "买票", "at": "10:00:00", "quote": "我明天买票"},
+        {**todo, "text": "寄文件", "quote": "我明天寄文件"}]}, {"model": "m"}))
+    actions = db.summary(c["id"])["todos"]
+    assert [t["text"] for t in actions] == ["交报告", "买票", "寄文件"]
+    assert actions[0]["due"] is None and actions[2]["unsupported"]
     assert [t["text"] for t in db.due_todos("2026-10-27")] == ["买票"]
 
 

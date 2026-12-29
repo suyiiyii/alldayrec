@@ -72,8 +72,8 @@ export interface Feedback {
   at: string;
   text: string;
 }
-// 完成 / 不对 on a todo (lib/todos.ts)
-export type Mark = "done" | "wrong";
+// 完成 / 不对 / 收起 on a todo (lib/todos.ts)
+export type Mark = "done" | "wrong" | "dismiss";
 
 export interface TodoGate {
   decision: "keep" | "fold";
@@ -126,6 +126,7 @@ export interface Summary {
     unsupported?: boolean; // its quote is not in the transcript (server summary.grounded)
     id?: string; // in a conversation's summary: the todo's id (server db.todo_id) and its mark
     mark?: Mark | null;
+    revised?: boolean; // user-edited wording, never the original quote
     done_hint?: DoneHint | null;
     auto?: AutoMark | null;
     gate?: TodoGate | null;
@@ -577,6 +578,7 @@ export interface Source {
 export interface TodoView {
   id?: string; // none: a recap's todo from before ids whose text names no todo of a summary (no marks then)
   mark?: Mark | null;
+  revised?: boolean;
   done_hint?: DoneHint | null;
   auto?: AutoMark | null; // closed automatically (GET /api/todos/auto)
   sources?: Source[]; // the same todo said several times: each
@@ -598,7 +600,7 @@ export interface TodoView {
   age_days?: number; // in the due list (Due)
   stale?: boolean;
 }
-// GET /api/todos/due: my todos due today or before (summary prompt v8 dates them), not marked done or wrong; age_days
+// GET /api/todos/due: my todos due today or before (summary prompt v8 dates them), not marked done, wrong or dismissed; age_days
 // past due, stale: over 7 days, over 3 for one said as 待会儿, 晚上, 明天… (server db.SAME_DAY)
 export interface Due extends TodoView {
   id: string;
@@ -962,6 +964,7 @@ export interface SpeakerList {
 export interface Todo {
   id?: string; // the todo's id (server db.todo_ids) for 完成 / 不对
   mark?: Mark | null;
+  revised?: boolean;
   owner?: string;
   to?: string | null;
   text: string;

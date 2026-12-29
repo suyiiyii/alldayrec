@@ -84,6 +84,7 @@ type: reference
 | `sound_wrong` | 声音标签上点的「不对」：设备、起止毫秒、事件、当时用的模型、对话 id（声音条上点的、不在对话里的那一段为空），见下面的[声音事件](#声音事件-sound-events) |
 | `feedback` | 用户对摘要的纠正 |
 | `todo_marks` | 待办上的「完成」或「不对」标记（v0.2.0 起有） |
+| `todo_dismissals` | 已收起提醒，收起本身不说明履行结果。旧版批量清理写过完成标记，历史标记原样保留，不由此推断事情已经办完。 |
 | `todo_gate` | 待办准入门控元数据（`todo_gate` 设为 `shadow` 或 `on` 时写入）：5 维判定、保留/折叠结论、命中的 L0 规则或理由、模型与 prompt 版本、fail-open 标记及用户「恢复」时间，不修改原始待办 |
 | `stars` | 收藏的句子：句子 id、设备、开始时刻、所在对话（只有这次改动前的收藏存了；其余读的时候现查，同上报）、收藏的时刻（v0.3.0 起有） |
 | `reports` | 「上报问题」：用户写的问题、上报时刻、来源页面（live 或 conversation）、句子 id、设备、开始时刻、（所在对话不存：读的时候现查这台设备上起止包含这句开始时刻的已结束对话；没有就是对话还在进行，或这句不在任何对话里），以及那一句当时的样子（原文、说话人、起止、初稿或定稿、设备、转写引擎） |
@@ -113,8 +114,8 @@ type: reference
 uv run python -m alldayrec.resummarize --days 30 --dry-run
 uv run python -m alldayrec.resummarize --days 30 --limit 1
 uv run python -m alldayrec.resummarize --days 30 --delay 5
-# 租户开了 media_view：它的摘要要到 23
-uv run python -m alldayrec.resummarize --days 7 --version 23 --dry-run
+# 租户开了 media_view：它的摘要要到 25
+uv run python -m alldayrec.resummarize --days 7 --version 25 --dry-run
 ```
 
 范围按运行机器的日历日期，含今天共 N 天，只处理在范围内开始、已结束且说话至少 60 秒的对话；更早、仍进行中、pending 和已在当前提示词版本的跳过。先单段检查，再扩大范围；中断后重跑会跳过已完成的。单段不足 60 秒的「立即总结」保留。每段等待完成后再处理下一段，默认间隔 5 秒，`--max-delay` 默认 600 秒；HTTP 429 和模型 429 都退避。`--timeout` 默认 1800 秒，超时或 HTTP 结果不明时停止，先检查服务端是否仍在处理，再重跑。失败退出码为 1；输出完成、失败、跳过数量，已处理对话的待办与已标记数前后对比，以及期间的模型调用数（含其他后台任务）。

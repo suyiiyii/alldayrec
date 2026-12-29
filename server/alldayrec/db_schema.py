@@ -232,6 +232,10 @@ CREATE TABLE IF NOT EXISTS timelines (conversation TEXT PRIMARY KEY, body TEXT N
 CREATE TABLE IF NOT EXISTS feedback (conv TEXT NOT NULL, at TEXT NOT NULL, text TEXT NOT NULL);  -- what the owner says a summary got wrong, read back in batches
 CREATE TABLE IF NOT EXISTS todo_marks (       -- 完成 / 不对 on one todo (todo_ids), at: when; a row dropped is the undo
     id TEXT PRIMARY KEY, conv TEXT NOT NULL, mark TEXT NOT NULL CHECK (mark IN ('done', 'wrong')), at TEXT NOT NULL);
+-- Dismissal changes reminders only. Preserve the old done/wrong constraint and every historic mark.
+CREATE TABLE IF NOT EXISTS todo_dismissals (
+    id TEXT PRIMARY KEY, conv TEXT NOT NULL, at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS todo_dismissals_conv ON todo_dismissals(conv);
 CREATE TABLE IF NOT EXISTS todo_auto (        -- what todo_auto.py found about a todo (todo_ids) of conv, never deleted:
     todo TEXT NOT NULL, conv TEXT NOT NULL,   -- done / dropped close it on a quote, stale (no quote) as 可能不需要了, hint
     kind TEXT NOT NULL CHECK (kind IN ('done', 'dropped', 'stale', 'hint', 'seen')),  -- only shows, seen: talked about, open
@@ -322,6 +326,7 @@ CREATE INDEX IF NOT EXISTS memory_items_kind ON memory_items(kind,id);
 CREATE INDEX IF NOT EXISTS memory_todo_head ON todo_same(head);
 CREATE INDEX IF NOT EXISTS memory_items_origin ON memory_items(origin);
 CREATE INDEX IF NOT EXISTS memory_items_person ON memory_items(person_id);
+CREATE INDEX IF NOT EXISTS memory_edited_todos ON memory_items(todo_id) WHERE kind='todo' AND manual=1 AND active=1;
 CREATE TABLE IF NOT EXISTS memory_sources (
     item_id TEXT NOT NULL, origin TEXT NOT NULL, conversation TEXT NOT NULL,
     at TEXT NOT NULL, sentence_id TEXT NOT NULL, quote TEXT NOT NULL,

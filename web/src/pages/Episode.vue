@@ -30,7 +30,7 @@ import { useMutation } from "../lib/mutation";
 import { labelText, speakerLabel } from "../lib/speakers";
 import { loadStars } from "../lib/stars";
 import { toast } from "../lib/toast";
-import { markOf } from "../lib/todos";
+import { markConflict, markOf } from "../lib/todos";
 import { rowAt } from "../lib/track";
 
 const props = defineProps<{ id: string }>();
@@ -100,6 +100,7 @@ function formatDuration(sec: number): string {
   return rem ? t("common.minSec", { m, s: rem }) : t("common.min", { n: m });
 }
 
+watch(markConflict, load);
 async function load() {
   const id = props.id;
   try {
@@ -359,7 +360,7 @@ watch(
             <li v-for="(td, i) in s.todos" :key="td.id ?? i" class="todo">
               <TodoMarks v-if="td.id && ep.status === 'active'" :id="td.id" :mark="td.mark" />
               <div class="body">
-                <div>{{ said(td.text) }}</div>
+                <div><small v-if="td.revised" class="muted">{{ t("common.revised") }} · </small>{{ td.revised ? td.text : said(td.text) }}</div>
                 <div class="sub">
                   <span class="who">
                     <Avatar :name="td.owner" :size="20" />{{
@@ -373,7 +374,7 @@ watch(
                   <button v-if="td.at" type="button" class="at-jump" @click="jumpToAt(td.at)">
                     {{ hhmmss(td.at) }}
                   </button>
-                  <span v-if="markOf(td)" class="done">{{ t(`conv.marked.${markOf(td)}`) }}</span>
+                  <span v-if="markOf(td)" :class="{ done: markOf(td) === 'done' }">{{ t(`conv.marked.${markOf(td)}`) }}</span>
                 </div>
                 <div v-if="td.quote" class="quote">{{ t("conv.quote", { q: td.quote }) }}</div>
               </div>

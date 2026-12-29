@@ -117,7 +117,7 @@ const details = {
   with: [other],
   mine: [{ id: "one:todo", text: "Send slides", conversation: "one", at }],
   theirs: [
-    { id: "two:todo", text: "Read agenda", conversation: "two", at: null },
+    { id: "two:todo", text: "Read agenda", revised: true, conversation: "two", at: null },
     { id: "two:deck", text: "Share deck", conversation: "two", at: null },
   ],
   speech: [{ conv: "recent", at, quote: "Recent quote" }],
@@ -189,6 +189,11 @@ globalThis.fetch = async (input, init) => {
   assert.ok(typeof input === "string");
   const url = input;
   calls.push(url);
+  if (url === "/api/todos/marks" || (url.startsWith("/api/todos/") && url.endsWith("/mark"))) {
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    todoMarks.push({ url, method: init?.method, body });
+    return Response.json({ id: decodeURIComponent(url.split("/")[3]), mark: body?.mark ?? null });
+  }
   if (init?.method === "POST") {
     writes.push(url);
     assert.ok(typeof init.body === "string" || !init.body);
@@ -231,11 +236,6 @@ globalThis.fetch = async (input, init) => {
     return new Promise((_, reject) =>
       init!.signal!.addEventListener("abort", () => reject(Error("closed"))),
     );
-  }
-  if (url.startsWith("/api/todos/") && url.endsWith("/mark")) {
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    todoMarks.push({ url, method: init?.method, body });
-    return Response.json({ id: decodeURIComponent(url.split("/")[3]), mark: body?.mark ?? null });
   }
   if (url === person) return Response.json(details);
   if (url === person + "/profile") return Response.json(profile);
@@ -324,6 +324,7 @@ try {
     assert.equal(calls.length, before, "switching tabs and filtering use the loaded data");
     await select("todos");
     const marked = find(find(root, "#theirs"), ".todo", "Read agenda");
+    assert.ok(text(marked).includes(t("common.revised")), "identify a correction separately from its source");
     assert.equal(ui(marked, ".marks").length, 1, "a todo on the person page carries its 完成 / 不对 marks");
     await click(button(marked, t("todoMarks.notTodo")));
     await flush();
@@ -337,7 +338,9 @@ try {
     toasted.undo!();
     await flush();
     await flush();
-    assert.equal(todoMarks[1]?.method, "DELETE");
+    assert.deepEqual(todoMarks[1], {
+      url: "/api/todos/marks", method: "POST", body: { ids: ["two:todo"], mark: null, if_mark: "wrong" },
+    });
     assert.equal(countOf(tabTodos), "3", "撤销后 tab 计数恢复");
     assert.equal(countOf(find(root, "#theirs", "Read agenda")), "2", "撤销后分组计数恢复");
     assert.equal(find(root, "#theirs", "Read agenda").props.id, "theirs", "撤销 brings it back");
@@ -356,7 +359,9 @@ try {
     toasted.undo!();
     await flush();
     await flush();
-    assert.equal(todoMarks[3]?.method, "DELETE");
+    assert.deepEqual(todoMarks[3], {
+      url: "/api/todos/marks", method: "POST", body: { ids: ["two:todo"], mark: null, if_mark: "done" },
+    });
     assert.equal(countOf(tabTodos), "3", "完成后撤销恢复 tab 计数");
     assert.equal(countOf(find(root, "#theirs", "Read agenda")), "2", "完成后撤销恢复分组计数");
     assert.equal(find(root, "#theirs", "Read agenda").props.id, "theirs", "完成后撤销 brings it back");

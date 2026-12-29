@@ -7,29 +7,35 @@ import { computed, ref } from "vue";
 import { t as tr } from "../i18n";
 import { convPath, hhmm, type TodoView } from "../lib/api";
 import { useMutation } from "../lib/mutation";
-import { speakerList } from "../lib/speakers";
+import { speakerLabel, speakerList } from "../lib/speakers";
 import { toast } from "../lib/toast";
-import { autoUndone, undoAuto } from "../lib/todos";
+import { autoUndone, markOf, undoAuto } from "../lib/todos";
 import Icon from "./Icon.vue";
 import TodoMarks from "./TodoMarks.vue";
 import TodoSources from "./TodoSources.vue";
 
 const { t } = defineProps<{ t: TodoView }>();
 const cut = (s: string, n: number) => ([...s].length > n ? [...s].slice(0, n).join("") + "…" : s);
+const archived = computed(() => markOf(t) === "dismiss");
 const context = computed(() =>
   [
     t.quote && tr("todoItem.quote", { q: cut(t.quote, 40) }),
+    t.owner && t.owner !== "我" && speakerLabel(t.owner),
     t.with?.length &&
       tr(t.to ? "todoItem.promised" : "todoItem.with", { who: speakerList(t.with) }),
     t.title ? cut(t.title, 12) : t.start && tr("todoItem.conv", { t: hhmm(t.start) }),
-    t.at && hhmm(t.at),
+    t.at && (archived.value || t.stale ? t.at.slice(0, 10) + " " + hhmm(t.at) : hhmm(t.at)),
   ]
     .filter(Boolean)
     .join(" · "),
 );
 const when = computed(() =>
   [
-    t.age_days ? tr("todoItem.overdue", { n: t.age_days }, t.age_days) : t.due,
+    t.due_date && (archived.value || t.stale)
+      ? t.due_date
+      : t.age_days
+        ? tr("todoItem.overdue", { n: t.age_days }, t.age_days)
+        : t.due,
     t.due && t.due_certainty === "tentative" && tr("todoItem.tentative"),
   ]
     .filter(Boolean)
@@ -55,7 +61,7 @@ let x0 = NaN,
   y0 = 0,
   swiped = false;
 function down(e: PointerEvent) {
-  if (e.pointerType !== "touch" || !t.id) return;
+  if (e.pointerType !== "touch" || !t.id || markOf(t)) return;
   [x0, y0, swiped] = [e.clientX, e.clientY, false];
 }
 function move(e: PointerEvent) {
@@ -93,10 +99,12 @@ function guard(e: MouseEvent) {
       <div class="body">
         <RouterLink class="main" :to="to" @click.capture="guard">
           <div class="what">
-            {{ t.short ?? t.text }}<span v-if="when" class="when"> · {{ when }}</span>
+            <small v-if="t.revised" class="muted">{{ tr("common.revised") }} · </small>
+            {{ t.revised ? t.text : (t.short ?? t.text) }}<span v-if="when" class="when"> · {{ when }}</span>
           </div>
           <div v-if="context" class="ctx">{{ context }}</div>
         </RouterLink>
+        <div v-if="archived && t.auto" class="ctx">{{ tr(`autoTodos.${t.auto.kind}`) }}</div>
         <div v-if="hint" class="hint">
           <RouterLink
             :to="{ path: convPath(hint.conv ?? ''), query: hint.at ? { tab: 'transcript', at: hint.at } : {} }"
@@ -179,7 +187,7 @@ function guard(e: MouseEvent) {
 .when {
   color: var(--muted);
   font-size: var(--fs-xs);
-  white-space: nowrap; /* 「· 3 days overdue」 in one piece */
+  white-space: nowrap; /* keep a short date on one line */
 }
 .hint {
   display: flex;

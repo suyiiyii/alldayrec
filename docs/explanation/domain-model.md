@@ -70,6 +70,7 @@ description: "服务器里有哪些对象（上传块、定稿段、句子、对
 | 总结 | 对话的标题、摘要、要点、待办、决定、标签，以及哪些句子是对 AI 说的、外放的（`media_spans`）、广播和提示音（`broadcast_spans`，租户开了 `media_view`；用户「改回现场」的记在 `live_spans`，重新生成时保留） | `conversation` | `summaries`（`body` 是 JSON） | 对话关闭时写一行 `pending`（`commit`），总结 worker 生成（`summaries.py`） | 改名、改人、迟到合并后重写 | `pending` → `done` 或 `failed` |
 | 待办 | 总结里的一条待办 | 对话 `id` 加说出它的时刻，同一时刻第二条起加 `#2`、`#3`；重新生成后靠 `preserve_todos` 保住原 `id` | `summaries.body` 的 `todos`，没有单独的表 | 总结 | 重新生成总结 | 随总结 |
 | 待办标记 | 待办上的「完成」或「不对」 | 待办 `id` | `todo_marks` | 网页 | 删除这一行就是撤销 | — |
+| 收起提醒 | 收起后仍可查看原话，结果可以未知 | 待办 `id` | `todo_dismissals` | 网页 | 撤销收起后移除该标记 | — |
 | 自动标记 | 自动判定的完成、取消、可能不需要了、提示，带理由、原句和模型 | 待办 `id` | `todo_auto` | `todo_auto.py`（摘要之后、每天一次） | 撤销只填 `undone_at`，行不删；手动标记优先 | `undone_at` 为空才算数 |
 | 重复待办 | 几段对话里说的同一件事 | 待办 `id` 指向组里最早的一条 | `todo_same` | `todo_auto.py` | 只合并，不拆 | — |
 | 收藏 | 收藏的一句定稿 | 句子 `id` | `stars`，另记设备和开始时刻；所在对话读的时候现查（旧收藏存了 `conv`） | 网页 | 切分、合并时改旧收藏的 `conv` | 取消收藏时删除 |
@@ -221,6 +222,10 @@ erDiagram
     feedback {
         text conv
     }
+    todo_dismissals {
+        text id PK
+        text conv
+    }
     todo_marks {
         text id PK
         text conv
@@ -241,6 +246,7 @@ erDiagram
     conversations ||--o| timelines : "conversation"
     conversations ||--o| name_hints : "conv"
     conversations ||--o{ feedback : "conv"
+    summaries ||--o{ todo_dismissals : "todo id"
     summaries ||--o{ todo_marks : "待办 id"
     conversations ||--o{ stars : "conv"
     sentences ||--o{ stars : "id"

@@ -336,13 +336,13 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | My todos due today or before, not marked done or wrong, with how stale each is (db.due_todos). | — |
+| `GET` | My dated reminders due today or earlier, excluding dismissed, folded and closed items. | — |
 
 ### `/api/todos/auto`
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | The todos closed automatically in the last days (db.auto_todos), anyone's: why, and the sentence. | `days?` (query, integer) |
+| `GET` | Recent automatic decisions. | `days?` (query, integer)<br>`dismissed?` (query, boolean) |
 
 ### `/api/todos/{todo_id}/auto`
 
@@ -354,14 +354,14 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `PUT` | 完成 (done) or 不对 (wrong) on one todo, by its id (db.todo_ids); a mark again replaces it. | `todo_id` (path, string)<br>body: JSON object |
-| `DELETE` | The undo: the todo is open again. | `todo_id` (path, string) |
+| `PUT` | Set done, wrong or dismiss. | `todo_id` (path, string)<br>body: JSON object |
+| `DELETE` | Clear one user action. | `todo_id` (path, string)<br>`if_mark?` (query, string) |
 
 ### `/api/todos/marks`
 
 | Method | Description | Parameters |
 |---|---|---|
-| `POST` | Many todos at once: {ids, mark}, mark done or wrong, or null to drop their marks (the bulk undo). | body: JSON object |
+| `POST` | Apply done, wrong, dismiss or null to ids atomically. | body: JSON object |
 
 ### `/api/todos/{todo_id}/restore`
 

@@ -13,6 +13,7 @@
     "hourMin": "{h} 小时 {m} 分",
     "back": "返回",
     "retry": "重试",
+    "revised": "人工修订",
     "undo": "撤销",
     "undone": "已撤销",
     "loading": "加载中",
@@ -302,8 +303,9 @@
     "madeLive": "AI 摘要 · {at}，由 {model} 生成，会中实时分析写的",
     "noteThanks": "收到，会用来改进",
     "marked": {
-      "done": "已完成",
-      "wrong": "已标不对"
+      "done": "曾标为完成",
+      "wrong": "已标不对",
+      "dismiss": "已收起"
     },
     "renamedBack": "已改回 {to}",
     "merged": "已把 {from} 合并到 {to}",
@@ -392,7 +394,7 @@
       "l0SameConvDup": "同对话重复",
       "l0CrossConvRepeat": "跨对话重复",
       "aiOrMedia": "AI / 外放",
-      "closed": "已闭环",
+      "closed": "状态说明或已有进展",
       "thirdParty": "他人任务",
       "immediate": "即时动作",
       "vague": "非可执行待办",
@@ -530,8 +532,8 @@
     "lastAudio": "最后录音"
   },
   "dueTodos": {
-    "title": "到期的待办",
-    "more": "还有 {n} 条更早的待办"
+    "title": "近期约定",
+    "more": "另有 {n} 条近期约定"
   },
   "listen": {
     "connecting": "连接中…",
@@ -602,9 +604,9 @@
   },
   "me": {
     "todos": "待办",
-    "todosSub": "到期的待办，过期太久的一键清掉",
-    "todosDue": "{n} 条到期未处理",
-    "todosNone": "没有到期的待办",
+    "todosSub": "回看约定、出处和已收起的记录",
+    "todosDue": "近期约定 {n} 条",
+    "todosNone": "查看往期约定和已收起的记录",
     "connect": "连接手机",
     "connectSub": "用 App 扫码登录这台服务器",
     "progress": "处理进度",
@@ -1363,36 +1365,46 @@
     "promised": "答应{who}",
     "with": "和{who}",
     "conv": "对话 {t}",
-    "overdue": "过期 {n} 天",
+    "overdue": "原定 {n} 天前",
     "tentative": "暂定",
-    "maybeDone": "可能已完成：{q}",
+    "maybeDone": "AI 推测可能已完成 · {q}",
     "done": "完成",
     "said": "提到 {n} 次",
-    "notDone": "不是，还没做完"
+    "notDone": "撤销这条推测"
   },
   "todoMarks": {
-    "doneToast": "已完成",
+    "doneToast": "已标为完成",
     "wrongToast": "已标为不对",
-    "done": "完成",
+    "done": "标为完成",
     "markDone": "标为完成",
     "more": "更多",
-    "notTodo": "不对，不是待办"
+    "notTodo": "不对，不是待办",
+    "dismiss": "收起提醒",
+    "dismissToast": "已收起提醒",
+    "restore": "撤销收起",
+    "changed": "这条记录有更新，请刷新后再试"
   },
   "autoTodos": {
     "title": "自动整理",
-    "done": "已完成",
-    "dropped": "已取消",
-    "stale": "可能不需要了",
-    "hint": "可能已完成",
-    "why": "{kind}：{reason}"
+    "done": "AI 判断已完成",
+    "dropped": "AI 判断已取消",
+    "stale": "暂不提醒，结果未知",
+    "hint": "AI 推测可能已完成",
+    "why": "{kind} · {reason}"
   },
   "todos": {
-    "week": "本周",
-    "old": "更早",
-    "cleared": "已把 {n} 条标为已处理",
-    "none": "没有到期的待办",
-    "clearAll": "全部标为已处理",
-    "oldHint": "过期一周以上，说「待会儿」「明天」的过期三天以上"
+    "week": "最近几天",
+    "old": "更早的约定",
+    "about": "按录音中提到的日期整理，有些事可能已经办过。",
+    "dismissedCount": "已收起 {n} 条提醒",
+    "none": "暂无需要提醒的约定",
+    "dismissAll": "全部收起",
+    "dismissBatch": "收起前 {n} 条",
+    "oldHint": "日期已过，结果未确认。收起后仍能回看原话。",
+    "history": "已收起的提醒",
+    "historyEmpty": "没有已收起的提醒",
+    "historyHint": "收起只影响提醒，不改变完成状态。",
+    "failed": "暂时无法读取待办"
   },
   "topicTimeline": {
     "now": "进行中",

@@ -60,6 +60,7 @@ const undo = (x: TodoView) =>
           <div class="row">
             <div class="body">
               <div class="what">
+                <small v-if="x.revised" class="muted">{{ t("common.revised") }} · </small>
                 {{ x.text
                 }}<span v-if="x.owner && x.owner !== '我'" class="who">
                   · {{ speakerLabel(x.owner) }}</span
