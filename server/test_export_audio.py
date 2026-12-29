@@ -181,3 +181,4 @@ def test_expired_audio_cannot_export_as_silence(two, fmt):
     assert "Content-Disposition" not in r.headers
     detail = client.get("/api/conversation/c1", headers=A)
     assert detail.status_code == 200 and len(detail.json()["rows"]) == 1
+    assert detail.json()["audio_available"] is False

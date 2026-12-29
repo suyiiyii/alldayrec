@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from fastapi.responses import StreamingResponse
 
-from alldayrec import audio, db
+from alldayrec import audio
 from alldayrec import gain
 from alldayrec import audio_window
 from alldayrec import threads
@@ -59,21 +59,7 @@ async def conversation_audio(conv_id: str, fmt: str = "m4a"):
         raise HTTPException(413, "Conversation too long to export: over 3 hours")
     device = c.get("device") or next((r["source"] for r in conversation_rows(c) if r.get("source")), None)
 
-    def has_audio():
-        # A partially covered export still needs silence for holes. Do not manufacture
-        # an entirely silent file after expiry, or read another recorder instead.
-        con = db.conn()
-        where = "device=? AND " if device is not None else ""
-        args = (device, b_ms, a_ms) if device is not None else (b_ms, a_ms)
-        if con.execute(f"SELECT 1 FROM pieces WHERE {where}start_ms < ? AND start_ms+seconds*1000 > ? LIMIT 1",
-                       args).fetchone():
-            return True
-        return con.execute(
-            "SELECT 1 FROM conversation_audio WHERE conv_id=? AND start_ms < ? AND end_ms > ? LIMIT 1",
-            (c["id"], b_ms, a_ms),
-        ).fetchone() is not None
-
-    if not await anyio.to_thread.run_sync(has_audio, limiter=threads.DB):
+    if not await anyio.to_thread.run_sync(audio.has_recording, c, device, limiter=threads.DB):
         raise HTTPException(410, "Original audio unavailable")
 
     async def pcm():

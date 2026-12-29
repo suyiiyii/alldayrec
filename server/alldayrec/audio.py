@@ -1248,6 +1248,23 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
                 yield item
 
 
+def has_recording(conversation: dict, device: str | None) -> bool:
+    """Whether any original audio is indexed for playback in this conversation's time span."""
+    a_ms, b_ms = (round(dt.datetime.fromisoformat(conversation[k]).timestamp() * 1000) for k in ("start", "end"))
+    # A partially covered export still needs silence for holes. Do not manufacture
+    # an entirely silent file after expiry, or read another recorder instead.
+    con = db.conn()
+    where = "device=? AND " if device is not None else ""
+    args = (device, b_ms, a_ms) if device is not None else (b_ms, a_ms)
+    if con.execute(f"SELECT 1 FROM pieces WHERE {where}start_ms < ? AND start_ms+seconds*1000 > ? LIMIT 1",
+                   args).fetchone():
+        return True
+    return con.execute(
+        "SELECT 1 FROM conversation_audio WHERE conv_id=? AND start_ms < ? AND end_ms > ? LIMIT 1",
+        (conversation["id"], b_ms, a_ms),
+    ).fetchone() is not None
+
+
 def _conv_audio_window(ca, offset: int, count: int, apply_gain: bool = True) -> np.ndarray | None:
     """Decode [offset, offset+count) samples from a per-conversation sealed Opus object (local or s3:)."""
     path = ca["path"]
