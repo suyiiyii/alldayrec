@@ -51,11 +51,7 @@ object DeviceLog {
             if (::file.isInitialized) return
             this.ctx = ctx.applicationContext
             version = ctx.packageManager.getPackageInfo(ctx.packageName, 0).let { "${it.versionName}+${it.longVersionCode}" }
-            file = File(ctx.filesDir, "devlog.jsonl")
-            prefs = ctx.getSharedPreferences("recorder", Context.MODE_PRIVATE)
-            // src + seq is the server's key: another phone, or this one reinstalled, never writes over these events
-            src = prefs.getString("logSrc", null) ?: "app:${java.util.UUID.randomUUID()}".also { prefs.edit().putString("logSrc", it).apply() }
-            lastSeq = prefs.getLong("logSeq", 0)
+            selectAccount(ctx)
         }
         crashes()
         app(mine(), "launch", "App 启动（$by）")
@@ -63,6 +59,35 @@ object DeviceLog {
         permissions()
         Thread { while (true) { try { send() } catch (e: Exception) { Log.w("live-record", "devlog send: $e") }; Thread.sleep(30_000) } }
             .apply { isDaemon = true; name = "devlog" }.start()
+    }
+
+    fun selectAccount(ctx: Context) = synchronized(lock) {
+        file = File(RecordingAccount.root(ctx), "devlog.jsonl")
+        prefs = RecordingAccount.prefs(ctx)
+        src = prefs.getString("logSrc", null) ?: "app:${java.util.UUID.randomUUID()}".also { prefs.edit().putString("logSrc", it).apply() }
+        lastSeq = prefs.getLong("logSeq", 0)
+        tapped.clear()
+        synchronized(steps) { steps.clear() }
+    }
+
+    /** A previously started worker can finish after another account opens the same device.
+     *  Use the file instance, not path equality, to distinguish A -> B -> A. */
+    fun channel() = synchronized(lock) { Channel(if (::file.isInitialized) file else null) }
+    private fun current(owner: File?, write: () -> Unit): Unit = synchronized(lock) {
+        if (owner != null && owner === file) write()
+    }
+
+    class Channel internal constructor(private val owner: File?) {
+        fun app(device: String, kind: String, text: String, level: String? = null, fields: Map<String, Any?> = emptyMap(), at: Long? = null) =
+            current(owner) { DeviceLog.app(device, kind, text, level, fields, at) }
+        fun appChanged(device: String, kind: String, text: String, fields: Map<String, Any?>, level: String? = null) =
+            current(owner) { DeviceLog.appChanged(device, kind, text, fields, level) }
+        fun connected(device: String) = current(owner) { DeviceLog.connected(device) }
+        fun disconnected(device: String, status: Int) = current(owner) { DeviceLog.disconnected(device, status) }
+        fun step(what: String, ms: Long) = current(owner) { DeviceLog.step(what, ms) }
+        fun read(tag: String, ask: (ByteArray) -> Unit, ctrl: BlockingQueue<ByteArray>, data: BlockingQueue<ByteArray>) {
+            if (owner != null) DeviceLog.read(owner, tag, ask, ctrl, data)
+        }
     }
 
     /** Whose page the app's own events go on: the bound recorder's, else the phone's (its microphone's audio name). */
@@ -113,7 +138,8 @@ object DeviceLog {
     /** LOG (CTRL 0x07 from:u32 -> DATA notifications, then CTRL 0x87 next:u32) from where the last read of this
      *  recorder ended, on the BLE session thread with nothing else in flight. A log that started over (erased: next
      *  below where we were) is read from 0. */
-    fun read(tag: String, ask: (ByteArray) -> Unit, ctrl: BlockingQueue<ByteArray>, data: BlockingQueue<ByteArray>) {
+    private fun read(owner: File, tag: String, ask: (ByteArray) -> Unit, ctrl: BlockingQueue<ByteArray>, data: BlockingQueue<ByteArray>) {
+        val prefs = synchronized(lock) { if (owner !== file) return else DeviceLog.prefs }
         try {
             var from = prefs.getLong("logNext:$tag", 0)
             for (attempt in 0..1) {
@@ -126,11 +152,13 @@ object DeviceLog {
                 val recs = records(generateSequence { data.poll() }.toList())
                 val known = prefs.getString("logTime:$tag", null)?.split(',')?.map(String::toLong)?.let { mapOf(it[0].toInt() to (it[1] to it[2])) }
                 val at = dates(recs, known ?: emptyMap())
-                add(recs.mapIndexed { i, x -> event(tag, "rec", x.seq, at[i], JSONObject().put("boot", x.boot).put("t", x.t).put("code", x.code)
-                                                                                     .put("x", x.x).put("a", x.a).put("b", x.b)) })
-                val e = prefs.edit().putLong("logNext:$tag", cursor(recs, next))
-                recs.lastOrNull { it.code == TIME }?.let { e.putString("logTime:$tag", "${it.boot},${it.t},${it.b shl 32 or it.a}") }
-                e.apply()
+                current(owner) {
+                    add(recs.mapIndexed { i, x -> event(tag, "rec", x.seq, at[i], JSONObject().put("boot", x.boot).put("t", x.t).put("code", x.code)
+                                                                                         .put("x", x.x).put("a", x.a).put("b", x.b)) })
+                    val e = prefs.edit().putLong("logNext:$tag", cursor(recs, next))
+                    recs.lastOrNull { it.code == TIME }?.let { e.putString("logTime:$tag", "${it.boot},${it.t},${it.b shl 32 or it.a}") }
+                    e.apply()
+                }
                 Log.i("live-record", "devlog $tag: ${recs.size} records from $from, next $next")
                 return
             }
@@ -144,11 +172,13 @@ object DeviceLog {
     /** One of the app's events, filed under the device it is about (a recorder's name, or the phone's for its upload);
      *  `fields` go into its data beside kind and text, for the server to read. */
     fun app(device: String, kind: String, text: String, level: String? = null, fields: Map<String, Any?> = emptyMap(), at: Long? = null) {
-        if (!::file.isInitialized) return
-        val now = System.currentTimeMillis()
-        val seq = synchronized(lock) { maxOf(now, lastSeq + 1).also { lastSeq = it; prefs.edit().putLong("logSeq", it).apply() } }
-        add(listOf(event(device, src, seq, at ?: now, JSONObject(fields).put("kind", kind).put("text", text).put("app", version)
-            .apply { if (level != null) put("level", level) })))
+        synchronized(lock) {
+            if (!::file.isInitialized) return
+            val now = System.currentTimeMillis()
+            val seq = maxOf(now, lastSeq + 1).also { lastSeq = it; prefs.edit().putLong("logSeq", it).apply() }
+            add(listOf(event(device, src, seq, at ?: now, JSONObject(fields).put("kind", kind).put("text", text).put("app", version)
+                .apply { if (level != null) put("level", level) })))
+        }
     }
 
     /** As [app], only when `fields` differ from the ones this install last logged as `kind` for `device`: kept in prefs,
@@ -318,21 +348,27 @@ object DeviceLog {
     /** The queue moved aside (new events start a new file) and sent per device; kept for the next round while a
      *  request fails (the server keeps a record sent again once). A batch the server cannot take (400, 422) is dropped. */
     private fun send() {
-        val server = prefs.getString("server", null)?.takeIf { it.isNotEmpty() } ?: return
-        synchronized(lock) { if (file.exists()) file.renameTo(File(file.parentFile, "devlog-${System.currentTimeMillis()}.send")) }
-        val queued = { file.parentFile!!.listFiles { x -> x.name.endsWith(".send") }!!.sortedBy { it.name } }
-        trim(queued(), CAP).takeIf { it > 0 }?.let { app(mine(), "log_dropped", "离线太久，待发的日志超过 ${CAP shr 20} MB，丢掉最早的 ${it / 1024} KB", "warn") }
+        val (batch, target) = synchronized(lock) {
+            val target = prefs.uploadTarget() ?: return
+            if (file.exists()) file.renameTo(File(file.parentFile, "devlog-${System.currentTimeMillis()}.send"))
+            file to target
+        }
+        val queued = { batch.parentFile!!.listFiles { x -> x.name.startsWith("devlog-") && x.name.endsWith(".send") }.orEmpty().sortedBy { it.name } }
+        current(batch) {
+            trim(queued(), CAP).takeIf { it > 0 }?.let { app(mine(), "log_dropped", "离线太久，待发的日志超过 ${CAP shr 20} MB，丢掉最早的 ${it / 1024} KB", "warn") }
+        }
         for (f in queued()) {
             val byDevice = f.readLines().filter(String::isNotBlank).map(::JSONObject).groupBy { it.remove("device") as String }
             var kept = false
             for ((device, events) in byDevice) {
-                val code = post("$server/api/device-log?device=${URLEncoder.encode(device, "UTF-8")}", JSONArray(events).toString().toByteArray())
+                if (synchronized(lock) { file !== batch }) return
+                val code = post(target, device, JSONArray(events).toString().toByteArray())
                 if (code == 200) continue
                 Log.w("live-record", "devlog send $device: HTTP $code")
                 if (code != 400 && code != 422) kept = true
             }
             if (kept) return
-            f.delete()
+            current(batch) { f.delete() }
         }
     }
 
@@ -349,10 +385,10 @@ object DeviceLog {
         return gone
     }
 
-    private fun post(url: String, body: ByteArray): Int = try {
-        val c = URL(url).openConnection() as HttpURLConnection
+    private fun post(target: UploadTarget, device: String, body: ByteArray): Int = try {
+        val c = URL("${target.server}/api/device-log?device=${URLEncoder.encode(device, "UTF-8")}").openConnection() as HttpURLConnection
         c.requestMethod = "POST"; c.connectTimeout = 15_000; c.readTimeout = 30_000; c.doOutput = true
-        c.setRequestProperty("Authorization", "Bearer ${prefs.getString("token", "")}")
+        c.setRequestProperty("Authorization", "Bearer ${target.token}")
         c.setRequestProperty("Content-Type", "application/json")
         c.outputStream.use { it.write(body) }
         c.responseCode.also { code -> (if (code < 400) c.inputStream else c.errorStream)?.use { it.readBytes() } }

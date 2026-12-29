@@ -1,0 +1,110 @@
+// Run against a temporary support directory and disposable defaults domains. No network or device.
+import Foundation
+
+let fm = FileManager.default
+let suite = "upload-check-" + UUID().uuidString
+let root = fm.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+let settings = UserDefaults(suiteName: suite)!
+let sessions = UploadQueues(support: root, settings: settings, suite: suite)
+let server = "https://audio.example.invalid"
+let original = UploadTarget(server, "first")!
+let refreshed = UploadTarget(server, "second")!
+let alternate = UploadTarget(server + "/alternate", "first")!
+let targetB = UploadTarget(server, "third")!
+let tempSuites = [original, refreshed, alternate, targetB].flatMap { target in
+  [nil, "person-a", "person-b", "first"].map { UploadQueues.identity(target, accountId: $0) }
+}
+defer {
+  for suffix in Set(tempSuites + ["signed-out"]) { settings.removePersistentDomain(forName: suite + "." + suffix) }
+  settings.removePersistentDomain(forName: suite)
+  try? fm.removeItem(at: root)
+}
+
+let oldDir = root.appendingPathComponent("chunks", isDirectory: true)
+try fm.createDirectory(at: oldDir, withIntermediateDirectories: true)
+let unknown = oldDir.appendingPathComponent("1700000000000.part.ogg")
+try Data([1]).write(to: unknown)
+let signedOut = sessions.restore()
+precondition(signedOut.target == nil && signedOut.recoverPieces() == 0)
+let a = sessions.select(original, accountId: "person-a")
+precondition(!a.legacy && a.chunks != oldDir)
+precondition(a.key.count == 64 && !a.key.contains("first") && !a.key.contains("person-a"))
+let pieceA = a.chunks.appendingPathComponent("1700000000000@mic").appendingPathExtension("ogg")
+try Data([2]).write(to: pieceA)
+a.prefs.set(10, forKey: "hold:mic")
+a.prefs.set(11, forKey: "live:mic")
+a.prefs.set(20, forKey: "end:mic")
+a.prefs.set(21, forKey: "endAt")
+a.prefs.set("mic", forKey: "endDevice")
+a.prefs.set(["123"], forKey: "refused:mic")
+precondition(a.hasBacklog && a.matches(original))
+precondition(a.refresh(from: sessions.select(refreshed, accountId: "person-a")))
+precondition(!a.matches(original) && a.matches(refreshed))
+a.acknowledgeEnd("end:mic", at: 20, target: original)
+precondition(a.timestamp("end:mic") == 20)
+let restarted = sessions.restore()
+precondition(restarted.chunks == a.chunks && restarted.target == refreshed && restarted.hold("mic") == 10)
+precondition(restarted.verifiesManaged(server: server, accountId: "person-a"))
+precondition(!restarted.verifiesManaged(server: alternate.server, accountId: "person-a"))
+precondition(!restarted.verifiesManaged(server: server, accountId: "person-b"))
+precondition(!restarted.verifiesManaged(server: server, accountId: nil))
+precondition(!restarted.verifiesManaged(server: server, accountId: "  "))
+precondition(restarted.matches(refreshed))
+let b = sessions.select(targetB, accountId: "person-b")
+precondition(!a.refresh(from: b))
+a.revoke()
+precondition(!a.verifiesManaged(server: server, accountId: "person-a"))
+precondition(!a.matches(refreshed) && !a.refresh(from: restarted))
+precondition(!b.hasBacklog && b.chunks != a.chunks && b.liveFrom("mic") == nil && b.hold("mic") == nil)
+precondition(b.timestamp("end:mic") == nil && b.prefs.stringArray(forKey: "refused:mic") == nil)
+precondition(a.documentFolder(root, "recordings") != b.documentFolder(root, "recordings"))
+let pieceB = b.chunks.appendingPathComponent(pieceA.lastPathComponent)
+try Data([3]).write(to: pieceB)
+a.acknowledgeEnd("endAt", at: 21, target: refreshed)
+precondition(a.timestamp("endAt") == 21 && a.prefs.string(forKey: "endDevice") == "mic")
+let restored = sessions.select(original, accountId: "person-a")
+precondition(restored.chunks == pieceA.deletingLastPathComponent() && restored.hasBacklog)
+restored.acknowledgeEnd("endAt", at: 22, target: original)
+precondition(restored.timestamp("endAt") == 21)
+restored.acknowledgeEnd("endAt", at: 21, target: original)
+precondition(restored.timestamp("endAt") == nil && restored.prefs.string(forKey: "endDevice") == nil)
+let otherServer = sessions.select(alternate, accountId: "person-a")
+precondition(!otherServer.hasBacklog && !a.refresh(from: otherServer))
+let selfHosted = sessions.select(original, accountId: nil)
+precondition(!selfHosted.verifiesManaged(server: server, accountId: nil))
+precondition(selfHosted.chunks != a.chunks && !selfHosted.hasBacklog)
+// e2e/run.sh uses this same path derivation to check only its own queue.
+precondition(selfHosted.key == "518ccdca49c0da9420e13d1f1b69471d42825be32fe301baa5f4d2e43a7fefd5")
+precondition(sessions.select(refreshed, accountId: "").chunks != selfHosted.chunks)
+precondition(sessions.select(original, accountId: "first").chunks != selfHosted.chunks)
+_ = sessions.select(nil, accountId: nil)
+precondition(sessions.restore().target == nil)
+precondition(fm.fileExists(atPath: unknown.path))
+let bytesA = try Data(contentsOf: pieceA), bytesB = try Data(contentsOf: pieceB)
+precondition(bytesA == Data([2]) && bytesB == Data([3]))
+
+// A real upgrade can retain the queue in place and promote it to one managed id. Other
+// accounts, same server or same token alone, must not be able to adopt it again.
+let legacy = root.appendingPathComponent("upgrade", isDirectory: true)
+let legacyDir = legacy.appendingPathComponent("chunks", isDirectory: true)
+try fm.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+try Data([4]).write(to: legacyDir.appendingPathComponent(unknown.lastPathComponent))
+settings.removePersistentDomain(forName: suite)
+settings.set(server, forKey: "server")
+settings.set(original.token, forKey: "token")
+settings.set(456, forKey: "hold:mic")
+let upgrade = UploadQueues(support: legacy, settings: settings, suite: suite)
+let first = upgrade.restore()
+precondition(!first.verifiesManaged(server: server, accountId: "person-a"))
+precondition(first.target == original && first.legacy && first.chunks == legacyDir)
+precondition(first.recoverPieces() > 0 && first.hasBacklog)
+precondition(!upgrade.select(alternate, accountId: "person-a").legacy)
+precondition(!upgrade.select(refreshed, accountId: "person-b").legacy)
+let promoted = upgrade.select(original, accountId: "person-a")
+precondition(first.refresh(from: promoted) && promoted.legacy && promoted.hold("mic") == 456)
+precondition(first.refresh(from: upgrade.select(refreshed, accountId: "person-a")))
+precondition(upgrade.restore().legacy && upgrade.restore().target == refreshed)
+precondition(!upgrade.select(original, accountId: "person-b").legacy)
+precondition(!upgrade.select(original, accountId: nil).legacy)
+precondition(upgrade.select(targetB, accountId: "person-a").hasBacklog)
+print("uploadcheck ok")

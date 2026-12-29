@@ -19,7 +19,8 @@ enum DeviceLog {
   static let uptime = 0x80  // before the boot's first frame: t is ms since power-up
 
   private static var file: URL?  // the queue: one JSON event per line, the device it belongs to inside
-  private static var prefs = UserDefaults.standard
+  @Shared private static var prefs = UserDefaults.standard
+  private static var destination: () -> UploadTarget? = { nil }
   private static let lock = NSLock()
   private static var src = ""    // this install's app events: "app:<id made at the first start>"
   private static var lastSeq: Int64 = 0  // an app event's seq: its time in ms, kept increasing (also across restarts)
@@ -30,16 +31,20 @@ enum DeviceLog {
   /// This build, 1.4.6+21: in every app event and status.
   static let version = "\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "?")+\(Bundle.main.infoDictionary?["CFBundleVersion"] ?? "?")"
 
-  static func start(dir: URL, prefs p: UserDefaults) {
+  static func start(dir: URL, prefs p: UserDefaults, target: @escaping () -> UploadTarget? = { nil }) {
     lock.lock()
     defer { lock.unlock() }
-    if file != nil { return }
+    let running = file != nil
+    destination = target
+    steps = []
+    tapped = []
     file = dir.appendingPathComponent("devlog.jsonl")
     prefs = p
     // src + seq is the server's key: another phone, or this one reinstalled, never writes over these events
     src = p.string(forKey: "logSrc") ?? "app:\(UUID().uuidString.lowercased())"
     p.set(src, forKey: "logSrc")
     lastSeq = Int64(p.integer(forKey: "logSeq"))
+    guard !running else { return }
     Thread.detachNewThread {
       while true { autoreleasepool(invoking: send); Thread.sleep(forTimeInterval: 30) }  // a pool per round
     }
@@ -87,13 +92,15 @@ enum DeviceLog {
 
   /// A LOG read of the recorder `tag`: `from` is where to ask from (a log that started over is asked again from 0 by
   /// the caller), `next` its reply; the records go into the queue, dated, and the cursor and the last TIME are kept.
-  static func took(_ tag: String, _ packets: [[UInt8]], next: Int64) {
+  static func took(_ tag: String, _ packets: [[UInt8]], next: Int64, owner: UserDefaults? = nil) {
+    let prefs = owner ?? self.prefs
+    guard prefs === self.prefs else { return }
     let recs = records(packets)
     let k = prefs.string(forKey: "logTime:\(tag)")?.split(separator: ",").compactMap { Int64($0) }
     let at = dates(recs, known: k?.count == 3 ? [Int(k![0]): (k![1], k![2])] : [:])
     add(recs.enumerated().map { i, x in
       event(tag, "rec", x.seq, at[i], ["boot": x.boot, "t": x.t, "code": x.code, "x": x.x, "a": x.a, "b": x.b])
-    })
+    }, owner: prefs)
     prefs.set(cursor(recs, next: next), forKey: "logNext:\(tag)")
     if let t = recs.last(where: { $0.code == time }) { prefs.set("\(t.boot),\(t.t),\(t.b << 32 | t.a)", forKey: "logTime:\(tag)") }
   }
@@ -113,9 +120,10 @@ enum DeviceLog {
 
   /// One of the app's events, filed under the device it is about (a recorder's name, or the phone's for its upload);
   /// `fields` go into its data beside kind and text, for the server to read.
-  static func app(_ device: String, _ kind: String, _ text: String, level: String? = nil, fields: [String: Any] = [:], at: Int64? = nil) {
+  static func app(_ device: String, _ kind: String, _ text: String, level: String? = nil, fields: [String: Any] = [:], at: Int64? = nil, owner: UserDefaults? = nil) {
     lock.lock()
-    guard file != nil else { lock.unlock(); return }
+    let domain = prefs, source = src
+    guard file != nil, owner == nil || owner === domain else { lock.unlock(); return }
     let now = Int64(Date().timeIntervalSince1970 * 1000)
     lastSeq = max(now, lastSeq + 1)
     let seq = lastSeq
@@ -123,7 +131,7 @@ enum DeviceLog {
     lock.unlock()
     var data = fields.merging(["kind": kind, "text": text, "app": version]) { $1 }
     if let level { data["level"] = level }
-    add([event(device, src, seq, at ?? now, data)])
+    add([event(device, source, seq, at ?? now, data)], owner: domain)
   }
 
   /// As app, only when `fields` differ from the ones this install last logged as `kind` for `device`: kept in prefs, so a
@@ -185,9 +193,11 @@ enum DeviceLog {
 
   /// The link went down: why, as CoreBluetooth says it (nil: this phone ended it). The first of an outage dates it, in
   /// prefs: iOS may end the app while it waits and relaunch it for the connection (10-15: 58 min).
-  static func disconnected(_ device: String, _ why: String?) {
+  static func disconnected(_ device: String, _ why: String?, owner: UserDefaults? = nil) {
+    let prefs = owner ?? self.prefs
+    guard prefs === self.prefs else { return }
     if prefs.object(forKey: "downAt") == nil { prefs.set(Int64(Date().timeIntervalSince1970 * 1000), forKey: "downAt") }
-    app(device, "disconnect", "断开（\(why ?? "手机断开")）", level: "warn")
+    app(device, "disconnect", "断开（\(why ?? "手机断开")）", level: "warn", owner: prefs)
   }
 
   //
@@ -209,12 +219,13 @@ enum DeviceLog {
     return (tapN, tapped.filter { ($0["n"] as? Int ?? 0) > n })
   }
 
-  private static func add(_ events: [[String: Any]]) {
+  private static func add(_ events: [[String: Any]], owner: UserDefaults) {
     guard !events.isEmpty else { return }
     var lines = Data()
     for e in events { if let j = try? JSONSerialization.data(withJSONObject: e) { lines.append(j); lines.append(0x0a) } }
     lock.lock()
     defer { lock.unlock() }
+    guard prefs === owner else { return }
     if tapOn {
       for e in events { tapN += 1; tapped.append(e.merging(["n": tapN]) { $1 }) }
       if tapped.count > 2000 { tapped.removeFirst(tapped.count - 2000) }
@@ -227,9 +238,10 @@ enum DeviceLog {
   /// The queue moved aside (new events start a new file) and sent per device; kept for the next round while a request
   /// fails (the server keeps a record sent again once). A batch the server cannot take (400, 422) is dropped.
   private static func send() {
-    guard let f = file, let server = prefs.string(forKey: "server"), !server.isEmpty else { return }
-    let fm = FileManager.default, dir = f.deletingLastPathComponent()
     lock.lock()
+    let current = destination
+    guard let f = file, let account = current() else { lock.unlock(); return }
+    let fm = FileManager.default, dir = f.deletingLastPathComponent()
     try? fm.moveItem(at: f, to: dir.appendingPathComponent("devlog-\(Int64(Date().timeIntervalSince1970 * 1000)).send"))
     lock.unlock()
     let queued = { ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.hasSuffix(".send") }.sorted().map { dir.appendingPathComponent($0) } }
@@ -242,7 +254,9 @@ enum DeviceLog {
       for (device, list) in Dictionary(grouping: events, by: { $0["device"] as? String ?? "" }) {
         let body = (try? JSONSerialization.data(withJSONObject: list.map { $0.filter { $0.key != "device" } })) ?? Data()
         let device = device.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? device
-        let code = post("\(server)/api/device-log?device=\(device)", body)
+        guard current() == account else { return }
+        let code = post("\(account.server)/api/device-log?device=\(device)", body, token: account.token)
+        guard current() == account else { return }
         if code == 200 { continue }
         NSLog("live-record devlog send %@: HTTP %d", device, code)
         if code != 400 && code != 422 { kept = true }
@@ -265,7 +279,7 @@ enum DeviceLog {
     return gone
   }
 
-  private static func post(_ url: String, _ body: Data) -> Int {
+  private static func post(_ url: String, _ body: Data, token: String) -> Int {
     guard let u = URL(string: url) else { return -1 }
     #if canImport(UIKit)
     // the request finishes even if iOS would suspend the app meanwhile, as an upload's
@@ -276,7 +290,7 @@ enum DeviceLog {
     #endif
     var r = URLRequest(url: u, timeoutInterval: 30)
     r.httpMethod = "POST"
-    r.setValue("Bearer \(prefs.string(forKey: "token") ?? "")", forHTTPHeaderField: "Authorization")
+    r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     r.setValue("application/json", forHTTPHeaderField: "Content-Type")
     final class Reply { var code = -1 }
     let reply = Reply(), done = DispatchSemaphore(value: 0)

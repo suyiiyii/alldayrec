@@ -94,10 +94,12 @@ start() {  # the app with these settings (JSON), running: iOS refuses a launch w
     say "the app did not start (locked again?)"
   done
 }
-queue() {  # pieces in the app's upload queue
+queue() {  # Only this test server and credential's queue (UploadQueues.identity).
+  local key
+  key=$(printf '%s\0token\0%s' "$URL" "$TOKEN" | shasum -a 256 | awk '{print $1}')
   rm -rf "$W/left"
   xcrun devicectl device copy from --device "$DEV" --domain-type appDataContainer --domain-identifier $APP \
-    --source "Library/Application Support/chunks" --destination "$W/left" >/dev/null 2>&1 || true
+    --source "Library/Application Support/upload-queues/$key/chunks" --destination "$W/left" >/dev/null 2>&1 || { echo unknown; return; }
   find "$W/left" -name '*.ogg' 2>/dev/null | wc -l | tr -d ' '
 }
 restore() {  # the app's own settings back, as soon as it ran with the test's; pieces still queued go to the test server
@@ -110,11 +112,19 @@ restore() {  # the app's own settings back, as soon as it ran with the test's; p
   python3 - "$W/backup" > "$W/restore.json" <<'EOF'
 import json, plistlib, sys
 from pathlib import Path
-d = {k: None for k in ["source", "active", "bleName", "bleId", "bindPending", "bindForce", "bleKicked", "bleModel", "bleFw",
-                       "foreground", "background", "archive", "server", "token", "device", "flutter.source", "flutter.server",
-                       "flutter.token", "flutter.archive"]}
+# Recorder and device settings now live in their own domains. They were not modified
+# by this test. Restore the active selection only, never combine different users' plists.
+d = {k: None for k in ["server", "token", "accountId", "flutter.source", "flutter.server",
+                       "flutter.token", "flutter.archive", "flutter.consented"]}
 for f in Path(sys.argv[1]).glob("*.plist"):
-    d.update(plistlib.load(open(f, "rb")))
+    prefs = plistlib.load(open(f, "rb"))
+    if f.name == "recorder.plist":
+        auth = prefs.get("uploadSelectionV1", prefs)
+        for k in ("server", "token", "accountId"):
+            d[k] = auth.get(k)
+    for k in d:
+        if k.startswith("flutter.") and k in prefs:
+            d[k] = prefs[k]
 print(json.dumps(d))
 EOF
   start "$(cat "$W/restore.json")"

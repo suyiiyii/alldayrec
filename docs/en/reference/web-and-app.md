@@ -64,6 +64,14 @@ Of the app's four bottom tabs, **时间线** (Timeline), **实时** (Live) and *
 | 设置 (Settings) | See below |
 | 关于 (About) | The app version |
 
+### Switching accounts with pending audio
+
+If you record offline on account A and switch to B, B can upload only its own recordings. The phone keeps A’s queue for when you reconnect as A. A temporary network outage preserves the queue. Signing out stops recording for that account. Conversation text on the lock screen is off by default after an account change.
+
+- Self-hosted queues use the server address and static credential. Changing either selects a separate queue. Finish pending uploads before rotating a credential.
+- With account sign-in, the app handles web renewal and uses a separate credential for background uploads. If this credential cannot be obtained, the phone can reuse one it already holds only for the same server and account.
+- Files from older versions stay in their original locations. The app never assigns unverified files to the next account. Signing out keeps copies already saved or exported on the phone.
+
 ### App settings
 
 | Setting | Description |
@@ -72,7 +80,7 @@ Of the app's four bottom tabs, **时间线** (Timeline), **实时** (Live) and *
 | Token | The tenant token |
 | 扫码登录 (Scan to sign in) | Scans the QR code on the web page **连接手机** (Connect a phone), then fills in and saves the address and token |
 | 设备名 (Device name) | Read-only, taken from the phone name in the system settings; a Bluetooth recorder's audio is uploaded under the recorder's own name |
-| 本地保留录音 (Keep recordings on the phone) | Keeps a copy on the phone after upload: on iOS in the Files app › On My iPhone › AllDayRec › recordings › date; on Android in `Android/data/com.suyiiyii.live_record/files/recordings/<date>/` |
+| Keep recordings on the phone | Keeps dated copies after upload. On iOS, look under Files › On My iPhone › AllDayRec › recordings in the account folder. On Android, look in the account’s `recordings` folder under `Android/data/com.suyiiyii.live_record/files/accounts/`. Existing copies stay in their original recordings folder. |
 | 切片长度（服务端下发） (Piece length, set by the server) | Read-only: seconds of audio per piece in the foreground and in the background (and with the screen off on Android), set by the server's `SLICE_*` variables |
 
 ### Capture gain and what is reported

@@ -10,7 +10,7 @@ enum RecordingToday {
   private static let lock = NSLock()
   private static let q = DispatchQueue(label: "alldayrec.today", qos: .utility)
   private static var ledger = TodayLedger()
-  private static var started = false
+  private static var activeQueue: URL?
   private static var userDefaults: UserDefaults?
 
   static func bootstrap(queue: URL, archive: URL?, prefs: UserDefaults, now: Int64) {
@@ -33,8 +33,9 @@ enum RecordingToday {
 
   private static func ensureStarted(queue: URL, archive: URL?, prefs: UserDefaults, now: Int64) {
     lock.lock()
-    if started { lock.unlock(); return }
-    started = true
+    if activeQueue == queue { lock.unlock(); return }
+    activeQueue = queue
+    ledger = TodayLedger()
     userDefaults = prefs
     lock.unlock()
     let todayKey = day.key(now)
@@ -54,18 +55,20 @@ enum RecordingToday {
       prefs.removeObject(forKey: "glanceDayBaseS")
     }
     lock.lock()
+    guard activeQueue == queue else { lock.unlock(); return }
     ledger.restore(deleted: persisted)
     lock.unlock()
-    scan(queue)
-    if let archive { scan(archive.appendingPathComponent(todayKey)) }
+    scan(queue, owner: queue)
+    if let archive { scan(archive.appendingPathComponent(todayKey), owner: queue) }
   }
 
-  private static func scan(_ dir: URL) {
+  private static func scan(_ dir: URL, owner: URL) {
     guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
     for f in files {
       guard let p = Store.piece(f) else { continue }
       let name = f.lastPathComponent
       lock.lock()
+      guard activeQueue == owner else { lock.unlock(); return }
       let known = ledger.seenLive.contains(name) || ledger.deletedSeen.contains(name)
       let cached = ledger.durations[name]
       lock.unlock()
@@ -73,15 +76,18 @@ enum RecordingToday {
       guard let sec = cached ?? Store.pieceSeconds(f), sec > 0 else { continue }
       let key = day.key(p.start)
       lock.lock()
+      guard activeQueue == owner else { lock.unlock(); return }
       ledger.addLive(name: name, day: key, seconds: sec)
       lock.unlock()
     }
   }
 
   /// A piece finished writing in the queue (or was archived): add its seconds once, keyed by the piece's start day.
-  static func pieceFinished(_ f: URL) {
+  static func pieceFinished(_ f: URL, queue: URL? = nil) {
     let name = f.lastPathComponent
+    let owner = queue ?? f.deletingLastPathComponent()
     lock.lock()
+    guard activeQueue == owner else { lock.unlock(); return }
     let known = ledger.seenLive.contains(name) || ledger.deletedSeen.contains(name)
     let cached = ledger.durations[name]
     lock.unlock()
@@ -91,6 +97,7 @@ enum RecordingToday {
       guard let sec = cached ?? Store.pieceSeconds(f), sec > 0 else { return }
       let key = day.key(p.start)
       lock.lock()
+      guard activeQueue == owner else { lock.unlock(); return }
       ledger.addLive(name: name, day: key, seconds: sec)
       lock.unlock()
     }
@@ -99,10 +106,11 @@ enum RecordingToday {
   /// A piece about to be deleted after upload (saving off): move its seconds to that day's persisted total.
   /// The uploader removes the file right after this returns and a recorder piece's duration comes from its final
   /// Ogg page, so the piece and its seconds are read here, on the calling thread, before the async ledger update.
-  static func addDeleted(_ f: URL) {
+  static func addDeleted(_ f: URL, queue: URL? = nil) {
     let name = f.lastPathComponent
     guard let p = Store.piece(f) else { return }
     lock.lock()
+    guard let owner = activeQueue, queue == nil || queue == owner else { lock.unlock(); return }
     if ledger.deletedSeen.contains(name) { lock.unlock(); return }
     let cached = ledger.durations[name]
     lock.unlock()
@@ -110,12 +118,12 @@ enum RecordingToday {
     let key = day.key(p.start)
     q.async {
       lock.lock()
-      if ledger.deletedSeen.contains(name) { lock.unlock(); return }
+      if activeQueue != owner || ledger.deletedSeen.contains(name) { lock.unlock(); return }
       ledger.delete(name: name, day: key, seconds: sec)
       ledger.pruneDeleted()
-      let snapshot = ledger.deleted
+      let snapshot = ledger.deleted, prefs = userDefaults
       lock.unlock()
-      userDefaults?.set(snapshot, forKey: "glanceDeleted")
+      prefs?.set(snapshot, forKey: "glanceDeleted")
     }
   }
 }

@@ -75,4 +75,5 @@ jobs:
         working-directory: app
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - run: swiftc -o "$RUNNER_TEMP/beancheck" ios/Runner/Bean.swift ios/Runner/Store.swift "$PWD/ios/BeanCheck/main.swift" && "$RUNNER_TEMP/beancheck"
+      - run: swiftc -o "$RUNNER_TEMP/uploadcheck" ios/Runner/UploadQueue.swift ios/Runner/Store.swift "$PWD/ios/UploadCheck/main.swift" && "$RUNNER_TEMP/uploadcheck"
+      - run: swiftc -o "$RUNNER_TEMP/beancheck" ios/Runner/Bean.swift ios/Runner/BeanSync.swift ios/Runner/Store.swift "$PWD/ios/BeanCheck/main.swift" && "$RUNNER_TEMP/beancheck"

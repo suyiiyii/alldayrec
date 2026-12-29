@@ -273,6 +273,8 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
     private val GONE = ByteArray(0)
     private val notes = LinkedBlockingQueue<ByteArray>()
 
+    private val events = DeviceLog.channel()
+    private val uploads = RecorderService.uploader
     private val io = object : BeanSync.Io {
         override fun send(frame: ByteArray) {
             wifi?.let { check(Bean.allowed(frame, sync.deletable, wifi = true)) { "not sent: ${Bean.hex(frame)}" }; return it.send(frame) }
@@ -292,7 +294,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         override fun watched() = SystemClock.elapsedRealtime() < Uploader.watchedUntil
         override fun log(kind: String, text: String, level: String?, fields: Map<String, Any?>, at: Long?) {
             Log.i("live-record", "bean $kind: $text")
-            DeviceLog.app(name, kind, text, level,
+            events.app(name, kind, text, level,
                 if (kind == "bean_connect_step") fields + ("phase" to connectionPhase) else fields, at)
         }
         override fun report(hw: Map<String, Any?>) = onReport(name, hw + mapOf("name" to name, "rssi" to rssi))
@@ -305,7 +307,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         }.apply()
         override fun wifiKept() = prefs.getBoolean("wifiOpen:$name", false) to prefs.getLong("wifiAt:$name", 0)
         override fun refused() = prefs.getStringSet("refused:$name", null).orEmpty().map(String::toLong).toSet()
-        override fun coverage(since: Long, until: Long) = RecorderService.uploader?.coverage(name, since, until)
+        override fun coverage(since: Long, until: Long) = uploads?.coverage(name, since, until)
         override fun end(at: Long) { prefs.edit().putLong("end:$name", at).commit() }  // Uploader.ends() sends it
         override fun piece() = onPiece(1)
         /** A Bluetooth headset shares the phone's radio (SCO: a headset in call mode), as may a call or a recording
@@ -343,7 +345,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         }
     }
 
-    private val sync: BeanSync = BeanSync(name, File(ctx.filesDir, "bean/$name.json"), chunks, io)
+    private val sync: BeanSync = BeanSync(name, File(chunks.parentFile, "bean/$name.json"), chunks, io)
     private val thread = Thread { loop() }
 
     val state get() = if (inSession) sync.state else linkState
@@ -440,7 +442,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
             rssi = r.rssi
             if (flags != advFlags || r.isConnectable != advConnectable) {
                 advFlags = flags; advConnectable = r.isConnectable
-                DeviceLog.app(name, "bean_adv", "豆子在广播：标志 0x%02X（%s），%s，信号 %d dBm".format(flags,
+                events.app(name, "bean_adv", "豆子在广播：标志 0x%02X（%s），%s，信号 %d dBm".format(flags,
                     if (flags >= 0 && flags and 0x80 != 0) "已绑定厂商 App" else "未绑定厂商 App", if (r.isConnectable) "可连接" else "不可连接", r.rssi),
                     fields = mapOf("flags" to flags, "connectable" to r.isConnectable, "rssi" to r.rssi))
             }
@@ -450,7 +452,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
                 val idle = power.isDeviceIdleMode
                 val text = "系统扫描发现豆子，开始重连（interactive=$interactive，deviceIdle=$idle）"
                 Log.i("live-record", "bean connect: $text")
-                DeviceLog.app(name, "connect", text, fields = mapOf("path" to "pendingIntent",
+                events.app(name, "connect", text, fields = mapOf("path" to "pendingIntent",
                     "interactive" to interactive, "deviceIdle" to idle))
             }
         }
@@ -500,7 +502,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         val timed = fields + ("atElapsedMs" to SystemClock.elapsedRealtime())
         beanTiming {
             Log.i("live-record", "bean scan: $timed")
-            DeviceLog.app(name, "bean_scan", "扫描阶段计时（请求模式，非实际模式）", fields = timed)
+            events.app(name, "bean_scan", "扫描阶段计时（请求模式，非实际模式）", fields = timed)
         }
     }
 
@@ -530,7 +532,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
                 val elapsed = SystemClock.elapsedRealtime() - t0
                 steps.append(if (steps.isEmpty()) "" else "，").append("$what $elapsed ms")
                 beanTiming {
-                    DeviceLog.app(name, "bean_connect_step", what, fields = mapOf("step" to what, "elapsedMs" to elapsed,
+                    events.app(name, "bean_connect_step", what, fields = mapOf("step" to what, "elapsedMs" to elapsed,
                         "phase" to connectionPhase))
                 }
             }
@@ -562,7 +564,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
             capture?.close(); capture = null
             gatt?.let { it.disconnect(); it.close() }
             gatt = null
-            if (up) { lastSeen = System.currentTimeMillis(); DeviceLog.disconnected(name, downStatus) }
+            if (up) { lastSeen = System.currentTimeMillis(); events.disconnected(name, downStatus) }
         }
     }
 

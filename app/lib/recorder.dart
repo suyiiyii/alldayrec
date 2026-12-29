@@ -15,13 +15,14 @@ class Recorder {
     required String server,
     required String token,
     String? uploadToken,
+    String? accountId,
     required String device,
     required bool archive,
     required String source,
     required Map<String, int> slices,
   }) {
     final separated = uploadToken?.trim() ?? '';
-    final effective = separated.isNotEmpty ? separated : token;
+    final effective = separated.isNotEmpty || accountId != null ? separated : token;
     if (!validServer(server) || effective.trim().isEmpty) {
       throw PlatformException(code: 'connectionRequired');
     }
@@ -29,6 +30,7 @@ class Recorder {
       'server': server,
       'token': effective,
       if (separated.isNotEmpty) 'uploadToken': separated,
+      if (accountId != null && accountId.isNotEmpty) 'accountId': accountId,
       'device': device,
       'archive': archive,
       'source': source,
@@ -46,14 +48,20 @@ class Recorder {
     }
   }
   static Future<void> upload() => _ch.invokeMethod('upload');  // pieces left and not recording: send them anyway
-  // the server and token saved: the upload queue goes there now, also one the server refused (no start needed)
-  static Future<void> account(String server, String token, {String? uploadToken}) {
+  // Offline restore: keep an existing native uploader only for the exact same owner.
+  // Older hosts also fail closed because no credentials are included in this call.
+  static Future<void> verifyAccount(String server, String? accountId) =>
+      _ch.invokeMethod('account', {'server': server, 'accountId': accountId, 'verifyOnly': true});
+
+  // Stable managed identity lets the native queue reject uploads belonging to another account.
+  static Future<void> account(String server, String token, {String? uploadToken, String? accountId}) {
     final separated = uploadToken?.trim() ?? '';
-    final effective = separated.isNotEmpty ? separated : token;
+    final effective = separated.isNotEmpty || accountId != null ? separated : token;
     return _ch.invokeMethod('account', {
       'server': server,
       'token': effective,
       if (separated.isNotEmpty) 'uploadToken': separated,
+      if (accountId != null && accountId.isNotEmpty) 'accountId': accountId,
     });
   }
   static Future<void> foreground(bool on) => _ch.invokeMethod('foreground', {'on': on});

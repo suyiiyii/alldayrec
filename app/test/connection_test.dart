@@ -69,6 +69,7 @@ void main() {
     (tester) async {
       SharedPreferences.setMockInitialValues({
         'server': 'invalid',
+        'glance': true,
         'token': 'test',
         'source': 'ble',
       });
@@ -120,6 +121,7 @@ void main() {
       await tester.tap(find.text('Connect'));
       await tester.pumpAndSettle();
       expect(find.byType(NavigationBar), findsOneWidget);
+      expect((await SharedPreferences.getInstance()).getBool('glance'), isFalse);
       expect(
         (await SharedPreferences.getInstance()).getString('server'),
         'http://localhost:8770',

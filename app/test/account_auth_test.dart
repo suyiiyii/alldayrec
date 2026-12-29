@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -9,6 +10,7 @@ import 'package:live_record/account_auth.dart';
 import 'package:live_record/home.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/recorder.dart';
+import 'package:live_record/session_controller.dart';
 import 'package:live_record/settings.dart';
 import 'package:live_record/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -16,6 +18,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 class _FakeManagedAdapter extends AccountAuthAdapter {
   AccountSession? _session;
   int refreshCalls = 0;
+  bool transientFailure = false;
   AccountSession? nextRefreshedSession;
 
   _FakeManagedAdapter([this._session]);
@@ -25,6 +28,8 @@ class _FakeManagedAdapter extends AccountAuthAdapter {
 
   @override
   AccountSession? get currentSession => _session;
+
+  void replayExpiry() => notifySessionExpired();
 
   @override
   Future<AccountSession?> restoreSession({
@@ -37,8 +42,10 @@ class _FakeManagedAdapter extends AccountAuthAdapter {
   @override
   Future<AccountSession?> refreshSession() async {
     refreshCalls++;
+    if (transientFailure) return null;
     if (nextRefreshedSession != null) {
       _session = nextRefreshedSession;
+      await notifySessionRefreshed(_session!);
       return _session;
     }
     _session = null;
@@ -171,6 +178,7 @@ void main() {
       server: 'https://cloud.example.invalid',
       token: 'jwt-1',
       uploadToken: 'up-1',
+      accountId: 'user-1',
       device: 'TestPhone',
       archive: true,
       source: 'mic',
@@ -179,6 +187,7 @@ void main() {
     expect(calls.last.method, 'start');
     expect((calls.last.arguments as Map)['token'], 'up-1');
     expect((calls.last.arguments as Map)['uploadToken'], 'up-1');
+    expect((calls.last.arguments as Map)['accountId'], 'user-1');
 
     // Settings.save(persistToken: false) removes plain SharedPreferences token.
     SharedPreferences.setMockInitialValues({'server': 'https://old.example.invalid', 'token': 'plain-1'});
@@ -189,6 +198,11 @@ void main() {
     expect(s.effectiveUploadToken, 'up-1');
     await s.save(persistToken: false);
     final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('token'), isNull);
+    s.authMode = 'managed';
+    s.uploadToken = '';
+    expect(s.hasUploadCredentials, isFalse);
+    await s.save();
     expect(prefs.getString('token'), isNull);
   });
 
@@ -414,7 +428,7 @@ void main() {
       (tester) async {
     SharedPreferences.setMockInitialValues({
       'server': 'https://old-selfhosted.example.invalid',
-      'token': 'legacy-static-tok',
+      'token': 'old-key',
     });
     final accountCalls = <Map>[];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
@@ -442,7 +456,9 @@ void main() {
     expect(find.byKey(const Key('fake_managed_sign_in')), findsNothing);
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getString('server'), 'https://old-selfhosted.example.invalid');
-    expect(prefs.getString('token'), 'legacy-static-tok');
+    expect(prefs.getString('token'), 'old-key');
+    // The native process could still point at a previous account after a killed settings save.
+    expect(accountCalls.single, {'server': 'https://old-selfhosted.example.invalid', 'token': 'old-key'});
 
     // Me tab shows existing self-hosted server host; Settings exposes switch back to managed account.
     await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
@@ -511,6 +527,20 @@ void main() {
     expect(find.byKey(const Key('fake_managed_sign_in')), findsNothing);
     expect(accountCalls.last['token'], 'up-1');
 
+    expect(accountCalls.last['accountId'], 'user-1');
+    final count = accountCalls.length;
+    // A delayed notification from an older session must not sign out the current owner.
+    adapter.replayExpiry();
+    await tester.pump();
+    expect(accountCalls, hasLength(count));
+    adapter.nextRefreshedSession = adapter.currentSession!.copyWith(accessToken: 'renewed');
+    await adapter.refreshSession();
+    adapter.transientFailure = true;
+    expect(await adapter.refreshSession(), isNull);
+    await tester.pump();
+    expect(accountCalls, hasLength(count));
+    expect(find.byKey(const Key('fake_managed_sign_in')), findsNothing);
+    adapter.transientFailure = false;
     adapter.nextRefreshedSession = null;
     expect(await adapter.refreshSession(), isNull);
     await tester.pump();
@@ -523,5 +553,178 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
+  });
+  const a = AccountSession(
+    server: 'https://example.invalid',
+    accessToken: 'jwt-a',
+    uploadToken: 'up-a',
+    accountId: 'a',
+  );
+  final b = a.copyWith(accountId: 'b', accessToken: 'jwt-b', uploadToken: 'up-b');
+  Settings activeSettings() => Settings()
+    ..authMode = 'managed'
+    ..server = a.server
+    ..token = a.accessToken
+    ..uploadToken = a.uploadToken;
+
+  test('Offline restore verifies the bound owner without disclosing the interactive credential', () async {
+    final offline = a.copyWith(uploadToken: '');
+    expect(offline.hasUploadCredentials, isFalse);
+    final host = SessionController()..bind(offline);
+    final settings = activeSettings()..uploadToken = '';
+    final calls = <MethodCall>[];
+    const channel = MethodChannel('live_record/recorder');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await host.syncRecorder(settings);
+    expect(calls.single.method, 'account');
+    expect(calls.single.arguments, {'server': a.server, 'accountId': 'a', 'verifyOnly': true});
+    host.bind(b);
+    await host.syncRecorder(settings);
+    expect(calls, hasLength(1));
+    expect(() => Recorder.start(server: a.server, token: a.accessToken, accountId: 'a',
+        device: 'phone', archive: false, source: 'mic', slices: {}), throwsA(isA<PlatformException>()));
+    expect(calls, hasLength(1));
+  });
+
+  test('WebView refresh checks the top frame, origin, account generation and document replay count', () async {
+    final settings = activeSettings();
+    final host = SessionController()..bind(a);
+    final adapter = _FakeManagedAdapter(a)..nextRefreshedSession = a.copyWith(accessToken: 'jwt-2');
+    final replies = <String>[];
+    String? url = 'https://untrusted.invalid/';
+    var mainFrame = true;
+    var open = true;
+    final bridge = WebSessionBridge(
+      sessions: host,
+      adapter: adapter,
+      active: () => open,
+      currentUrl: () async => url,
+      evaluate: (_) async => mainFrame,
+      reply: (reply) async => replies.add(reply),
+    );
+    adapter.addSessionRefreshedListener((next) async {
+      expect(host.rotate(settings, next, adapter.currentSession), isTrue);
+    });
+    const id = '1-2-3-4';
+    for (final page in [null, 'data:,1', 'http://example.invalid', 'https://example.invalid:444', 'https://bad.invalid']) {
+      url = page;
+      await bridge.receive(id);
+    }
+    url = 'https://example.invalid/';
+    final document = Uri.parse(url);
+    mainFrame = false;
+    await bridge.receive(id);
+    mainFrame = true;
+    await bridge.receive('1-2-3-4";arbitrary()');
+    expect(adapter.refreshCalls, 0);
+    await bridge.receive(id);
+    expect(replies.single, 'window.__alldayrecSessionResult?.("1-2-3-4", true)');
+    expect(settings.token, 'jwt-2');
+    expect(settings.uploadToken, a.uploadToken);
+    expect(await bridge.retryDocument(Uri.parse('https://example.invalid/api/thing')), isFalse);
+    expect(await bridge.retryDocument(document), isTrue);
+    bridge.started(document.toString());
+    expect(await bridge.retryDocument(document), isFalse);
+    open = false;
+    await bridge.receive(id);
+    open = true;
+    host.bind(null);
+    host.bind(a);
+    await bridge.receive(id);
+    expect(adapter.refreshCalls, 2);
+    expect(replies, hasLength(1));
+  });
+
+  test('An obsolete privacy 401 cannot replay a destructive operation or mutate the new account', () async {
+    final adapter = _FakeManagedAdapter(a)..nextRefreshedSession = b;
+    final settings = activeSettings();
+    final pending = Completer<http.Response>();
+    final entered = Completer<void>();
+    var requests = 0;
+    final api = AccountPrivacyApi(client: MockClient((request) async {
+      requests++;
+      entered.complete();
+      return pending.future;
+    }));
+    final result = api.clearVoiceprints(settings, adapter: adapter);
+    await entered.future;
+    adapter._session = b;
+    settings.token = b.accessToken;
+    settings.uploadToken = b.uploadToken;
+    pending.complete(http.Response('', 401));
+    await expectLater(result, throwsStateError);
+    expect(requests, 1);
+    expect(adapter.refreshCalls, 0);
+    expect(settings.token, b.accessToken);
+    expect(settings.uploadToken, b.uploadToken);
+  });
+
+  test('Only a bound account can rotate, and cookie writes finish before the next account', () async {
+    final host = SessionController()..bind(a);
+    final settings = activeSettings();
+    expect(host.rotate(settings, b, b), isFalse);
+    expect(host.rotate(settings, a.copyWith(uploadToken: 'other'), a), isFalse);
+    expect(settings.token, a.accessToken);
+    final entered = Completer<void>(), resume = Completer<void>();
+    final events = <String>[];
+    final write = host.serialize(() async {
+      entered.complete();
+      await resume.future;
+      events.add('cookie-a');
+    });
+    await entered.future;
+    final clear = host.serialize(() async {
+      host.bind(null);
+      events.add('clear');
+    });
+    final attach = host.serialize(() async {
+      host.bind(b);
+      events.add('cookie-b');
+    });
+    resume.complete();
+    await Future.wait([write, clear, attach]);
+    expect(events, ['cookie-a', 'clear', 'cookie-b']);
+    expect(host.rotate(settings, a, a), isFalse);
+    expect(host.owns(b), isTrue);
+  });
+
+  testWidgets('Revocation clears post-kill recovery while a temporary outage preserves it', (tester) async {
+    SharedPreferences.setMockInitialValues({'auth_mode': 'managed', 'glance': true});
+    final calls = <MethodCall>[];
+    final channel = const MethodChannel('live_record/recorder');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'deviceName') return 'TestPhone';
+      if (call.method == 'version') return '1.0.0+1';
+      if (call.method == 'status') {
+        return {'running': false, 'micRecovery': {'code': 'killed', 'at': 1800000000000}};
+      }
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, null));
+    final adapter = _FakeManagedAdapter(a)..transientFailure = true;
+    await tester.pumpWidget(MaterialApp(
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: const Locale('en'),
+      home: Home(authAdapter: adapter),
+    ));
+    await tester.pumpAndSettle();
+    await adapter.refreshSession();
+    await tester.pump();
+    expect(calls.where((c) => c.method == 'stop'), isEmpty);
+    adapter.transientFailure = false;
+    await adapter.refreshSession();
+    await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'stop'), hasLength(1));
+    expect(calls.lastWhere((c) => c.method == 'account').arguments, {'server': '', 'token': ''});
+    expect((await SharedPreferences.getInstance()).getBool('glance'), isFalse);
+    expect(find.byKey(const Key('fake_managed_sign_in')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
   });
 }

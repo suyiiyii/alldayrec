@@ -676,6 +676,8 @@ export interface VoiceprintClearResult {
 }
 
 export interface AuthSessionHooks {
+  /** A native host aborts outstanding requests before clearing cookies and local snapshots. */
+  signal?: AbortSignal;
   /** Optional bearer token provider for managed SPA sessions. */
   getAccessToken?: () => string | null | undefined;
   /** Optional custom single-flight session refresher invoked on HTTP 401. */
@@ -688,9 +690,12 @@ export interface AuthSessionHooks {
 
 let authHooks: AuthSessionHooks | null = null;
 let inFlightRefresh: Promise<boolean> | null = null;
+let authRevision = 0;
 
 export function configureAuthHooks(hooks: AuthSessionHooks | null): void {
   authHooks = hooks;
+  inFlightRefresh = null;
+  authRevision = 0;
 }
 
 async function defaultRefreshSession(): Promise<boolean> {
@@ -710,9 +715,13 @@ async function defaultRefreshSession(): Promise<boolean> {
 async function tryRefreshSession(): Promise<boolean> {
   if (inFlightRefresh) return inFlightRefresh;
   const run = (authHooks?.refreshSession ?? defaultRefreshSession)()
+    .then((ok) => {
+      if (ok && inFlightRefresh === run) authRevision++;
+      return ok;
+    })
     .catch(() => false)
     .finally(() => {
-      inFlightRefresh = null;
+      if (inFlightRefresh === run) inFlightRefresh = null;
     });
   inFlightRefresh = run;
   return run;
@@ -755,9 +764,14 @@ async function request<T>(path: string, init?: RequestInit, retried = false): Pr
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
   const method = init?.method ?? "GET";
   const elapsed = () => (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
+  const hooks = authHooks;
+  const revision = authRevision;
+  const current = () => hooks === authHooks && !hooks?.signal?.aborted;
+  if (!current()) throw new ApiError(t("err.auth"), "Session changed", "session_changed", 401);
   let r: Response;
   try {
-    r = await fetch(path, withAuthHeader(init));
+    const options = hooks?.signal && !init?.signal ? { ...init, signal: hooks.signal } : init;
+    r = await fetch(path, withAuthHeader(options));
   } catch (e) {
     recordApiPerf(path, method, 0, elapsed(), "network");
     throw new ApiError(t("err.network"), `${path}: ${e}`);
@@ -765,15 +779,19 @@ async function request<T>(path: string, init?: RequestInit, retried = false): Pr
   if (
     r.status === 401 &&
     !retried &&
+    current() &&
+    path.startsWith("/api/") &&
     !path.startsWith("/api/auth/") &&
-    (authHooks?.autoRefreshOn401 ?? Boolean(authHooks))
+    (hooks?.autoRefreshOn401 ?? Boolean(hooks))
   ) {
-    const refreshed = await tryRefreshSession();
-    if (refreshed) {
+    // A late 401 may belong to a request sent before another caller refreshed.
+    const refreshed = revision !== authRevision || await tryRefreshSession();
+    if (refreshed && current()) {
       return request<T>(path, init, true);
     }
   }
   const j = await r.json().catch(() => ({}));
+  if (!current()) throw new ApiError(t("err.auth"), "Session changed", "session_changed", 401);
   if (r.ok) {
     if (path.startsWith("/api/status") && j && typeof j === "object") {
       notifyClientPerf((j as { client_perf?: boolean }).client_perf === true);
@@ -782,7 +800,8 @@ async function request<T>(path: string, init?: RequestInit, retried = false): Pr
     return [j, r.headers];
   }
   if (r.status === 401) {
-    clearAllSnapshots();
+    // A managed host clears snapshots only on confirmed revocation/sign-out.
+    if (!hooks?.signal) clearAllSnapshots();
     authHooks?.onUnauthorized?.();
   }
   const raw = typeof j.detail === "string" ? j.detail : "";
