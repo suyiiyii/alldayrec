@@ -86,6 +86,8 @@ let status = { recording: true, devices: [imported, live] };
 const sockets: Socket[] = [];
 class Socket {
   onmessage?: (e: { data: string }) => void;
+  onopen?: () => void;
+  onclose?: () => void;
   constructor() {
     sockets.push(this);
   }
@@ -93,7 +95,7 @@ class Socket {
   close() {}
 }
 Object.assign(globalThis, {
-  window: { setInterval: () => 0, addEventListener() {}, removeEventListener() {} },
+  window: { setInterval: () => 0, setTimeout: () => 0, addEventListener() {}, removeEventListener() {} },
   document: { cookie: "", hidden: false, addEventListener() {}, removeEventListener() {} },
   location: { protocol: "https:", host: "example.test", origin: "https://example.test" },
   cancelAnimationFrame() {},
@@ -128,7 +130,7 @@ const server = await createServer({
         // a device card as a section with its name, for the order on 我的
         if (id.endsWith("/components/DeviceCard.vue"))
           return 'import { h } from "vue"; export default { props: ["d"], render() { return h("section", this.d.device) } }';
-        if (!/\/pages\/(Progress|Import|Me)\.vue$/.test(id))
+        if (!/\/(pages\/(Progress|Import|Me)|components\/MeRow)\.vue$/.test(id))
           return "export default { render: () => null }";
         return compilePage(source, id);
       },
@@ -332,6 +334,7 @@ try {
   app.unmount();
   // 我的: its device cards, recent and folded, keep their places the same way
   const { default: MePage } = await server.ssrLoadModule("/src/pages/Me.vue");
+  const { t } = await server.ssrLoadModule("/src/i18n.ts");
   const rec = (device: string, audio_end: string) => ({
     device,
     audio_start: audio_end,
@@ -349,7 +352,8 @@ try {
   });
   const me = node("root");
   const meApp = renderer.createApp(MePage);
-  meApp.component("RouterLink", { template: "", render: () => null });
+  const link = { render(this: any) { return h("a", this.$slots.default?.()); } };
+  meApp.component("RouterLink", link);
   meApp.mount(me);
   await new Promise((resolve) => setTimeout(resolve, 0));
   await nextTick();
@@ -370,7 +374,80 @@ try {
   await nextTick();
   assert.deepEqual(meOrder(), ["LR-N4-0001", "LR-P3-0002", "LR-X1-0003", "LR-X1-0004"]);
   assert.equal(memoryRequests, 0, "no memory queries when disabled");
+  // a browser: the server it is connected to, a phone to connect, and what the server keeps set here
+  const has = (root: Node, key: string, id: string) => findAll(root, key).some((n) => n.props["data-testid"] === id);
+  assert.match(text(me), /example\.test/);
+  assert.ok(has(me, "section", "me-server"));
+  assert.ok(text(me).includes(t("me.connect")));
+  // the server gone after a status: the card says so and offers a retry once the socket stayed down, the devices stay
+  const realTimeout = globalThis.setTimeout;
+  let late: (() => void) | undefined;
+  const socket = sockets.at(-1)!;
+  socket.onopen!();
+  await nextTick();
+  globalThis.setTimeout = ((f: () => void) => ((late = f), 0)) as any;
+  socket.onclose!();
+  await nextTick();
+  globalThis.setTimeout = realTimeout;
+  assert.ok(!text(me).includes(t("me.unreachable")), "no word on a short drop");
+  late!();
+  await nextTick();
+  assert.ok(text(me).includes(t("me.unreachable")));
+  assert.equal(meOrder().length, 4);
+  await findAll(me, "button").find((n) => text(n) === t("common.retry"))!.props.onClick();
+  await tick();
+  assert.ok(!text(me).includes(t("me.unreachable")));
   meApp.unmount();
+  // a first load the server refused, then a retry: what was missing comes too, what was there is not asked for again
+  const okFetch = globalThis.fetch;
+  let up = false;
+  const asked: string[] = [];
+  globalThis.fetch = async (input) => {
+    const path = String(input);
+    asked.push(path);
+    if (path.startsWith("/api/reports")) return Response.json([]);
+    if (!up) return new Response("", { status: 503 });
+    if (path.startsWith("/api/audio-retention"))
+      return Response.json({ audio_retention_days: 30, allowed: [null, 90, 30, 0] });
+    if (path.startsWith("/api/voiceprints/state")) return Response.json({ voice_learning_state: "active" });
+    return okFetch(input);
+  };
+  const open = async () => {
+    const root = node("root");
+    const app = renderer.createApp(MePage);
+    app.component("RouterLink", link);
+    app.mount(root);
+    await tick();
+    return { root, app };
+  };
+  const parts = [t("me.retention"), t("me.clearVoiceprints")];
+  const back = async (how: (root: Node) => unknown) => {
+    up = false;
+    const { root, app } = await open();
+    for (const part of parts) assert.ok(!text(root).includes(part), part);
+    up = true;
+    asked.length = 0;
+    await how(root);
+    for (let i = 0; i < 5; i++) await tick();
+    for (const part of parts) assert.ok(text(root).includes(part), part);
+    assert.ok(asked.includes("/api/devices"));
+    assert.ok(!asked.some((path) => path.startsWith("/api/reports")), "a part that came is not asked for again");
+    app.unmount();
+  };
+  await back((root) => findAll(root, "button").find((n) => text(n) === t("common.retry"))!.props.onClick());
+  await back(() => sockets.at(-1)!.onopen!());
+  globalThis.fetch = okFetch;
+  // the app opens it without what it has on pages of its own, and the language alone
+  const at = async (search: string) => {
+    Object.assign(globalThis.location, { search });
+    const { root, app } = await open();
+    const words = text(root);
+    app.unmount();
+    return { words, rows: ["me.stars", "me.ai", "me.about", "me.lang", "me.retention", "me.groupData"].filter((k) => words.includes(t(k))) };
+  };
+  assert.deepEqual((await at("?view=records")).rows, ["me.stars", "me.ai", "me.about"]);
+  assert.deepEqual((await at("?view=language")).rows, ["me.lang"]);
+  Object.assign(globalThis.location, { search: "" });
 } finally {
   await server.close();
 }

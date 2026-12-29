@@ -40,7 +40,7 @@ The sources for the third-party products are in [What AllDayRec is](../explanati
 
 Each batch gets a separate upload key starting with `import-` and the import time. Edit the batch name before uploading. Past imports shows both the batch and its source. Picking an existing device leaves its first binding time, coverage and upload progress unchanged. A new historical device can be selected again for later imports.
 
-Open a recorder from Me and expand Device settings to rename or archive it. Manage historical sources and devices without recordings in their own section on Me. Archiving folds the card while recording and playback continue. Expand Archived devices to find a device and unarchive it.
+Open a recorder from Me and expand Device settings to rename or archive it. Manage historical sources and devices without recordings under Other devices on Me. Archiving folds the card while recording and playback continue. Expand Other devices to find a device and unarchive it.
 
 A conversation with less than 10 seconds of speech is not kept as a conversation; its sentences stay in the transcript (see [Architecture and data flow](../explanation/architecture.md#conversations-summaries-and-the-recap)).
 

@@ -10,6 +10,10 @@ import 'recorder.dart';
 /// /app.apk offer), and pieces left over go up from 上传's button, not by themselves.
 const store = bool.fromEnvironment('LR_STORE');
 
+/// This build's App Store page (`--dart-define=LR_IOS_STORE_URL=https://apps.apple.com/app/id...`): 检查更新 links to it
+/// only when it is set.
+const iosStoreUrl = String.fromEnvironment('LR_IOS_STORE_URL');
+
 /// The Android package name (`--dart-define=LR_APPLICATION_ID=com.example.app`, build.gradle.kts): the recordings'
 /// folder under Android/data is named after it.
 const _applicationId = String.fromEnvironment('LR_APPLICATION_ID');
@@ -59,16 +63,21 @@ class Settings {
     }
     if (!await p.setString('server', server)) throw StateError('Could not save server');
     if (persistToken && authMode != 'managed') {
-      await p.setString('token', token);
-    } else {
-      await p.remove('token');
+      if (!await p.setString('token', token)) throw StateError('Could not save credentials');
+    } else if (!await p.remove('token')) {
+      throw StateError('Could not clear credentials');
     }
     if (authMode != null) {
-      await p.setString('auth_mode', authMode!);
+      if (!await p.setString('auth_mode', authMode!)) throw StateError('Could not save the mode');
     }
     await p.setBool('archive', archive);
     await p.setBool('glance', glance);
     await p.setString('source', source);
+  }
+
+  /// One switch (archive, glance) by itself.
+  static Future<void> keep(String key, bool on) async {
+    if (!await (await SharedPreferences.getInstance()).setBool(key, on)) throw StateError('Could not save $key');
   }
 }
 

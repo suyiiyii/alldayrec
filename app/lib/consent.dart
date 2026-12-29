@@ -35,6 +35,9 @@ void openPrivacyPolicy(BuildContext context) {
   Recorder.open(_validHttpUrl(policy ?? '') ?? privacyPolicyUrlFor(l)).ignore();
 }
 
+/// The distribution's terms of service; null when it has none.
+String? termsOfServiceUrl() => _validHttpUrl(AccountAuthRegistry.instance.termsOfServiceUrl ?? '');
+
 /// The microphone: when not granted yet, the system's prompt comes right after a page that says it records on and on,
 /// in the background too (Google Play's prominent disclosure, which must immediately precede the request). True once
 /// granted; false when the person declines here or at the system's prompt. Android only: iOS asks as before, its own

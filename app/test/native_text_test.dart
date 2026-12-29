@@ -69,7 +69,12 @@ void main() {
     expect(nativeText(zh, {'code': 'scanning', 'name': 'LR-P3-2420'}), '正在找 LR-P3-2420');
     expect(nativeText(zh, {'code': 'dfuProgress', 'pct': 42, 'kbps': 1.94}), '升级中 42% · 1.9 KB/s');
     expect(nativeText(zh, {'code': 'dfuFailed', 'why': 'dfuNoConnect'}), '升级失败：连不上录音设备（录音设备还在就再试一次，不见了就插 USB 用 lr.sh flash 刷）');
+    const refused = {'code': 'uploadUnauthorized', 'detail': 'HTTP 401'};  // only a self-hosted connection has a code to scan
+    expect(nativeText(zh, refused), contains('扫码'));
+    expect(nativeText(zh, refused, managed: true), allOf(contains('重新登录'), isNot(contains('扫码'))));
     final en = await contextIn(tester, const Locale('en'));
+    expect(nativeText(en, refused), contains('Scan the code'));
+    expect(nativeText(en, refused, managed: true), allOf(contains('sign in again'), isNot(contains('Scan'))));
     expect(nativeText(en, {'code': 'dfuFailed', 'why': 'dfuRefused', 'detail': 'Write not permitted'}),
         'Update failed: The recorder refused update mode (Write not permitted) (recorder still there: try again; gone: plug it into USB and flash it with lr.sh flash)');
     expect(nativeText(en, {'code': 'dfuFailed', 'detail': 'Device disconnected'}), startsWith('Update failed: Device disconnected ('));

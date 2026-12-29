@@ -56,6 +56,16 @@ class UploaderTest {
         } finally { up.running = false; up.join(2000) }
     }
 
+    @Test fun waitsSinceThePieceWasQueuedNotSinceItsAudio() {
+        val dir = tmp.newFolder()
+        assertEquals(null, Uploader.oldestQueued(dir))
+        File(dir, "1000.ogg").apply { writeBytes(ByteArray(8)) }.setLastModified(900_000)  // a card's backlog, read just now
+        File(dir, "61000.ogg").apply { writeBytes(ByteArray(8)) }.setLastModified(121_000)
+        File(dir, "2000.part").apply { writeBytes(ByteArray(8)) }.setLastModified(1_000)  // still being written
+        assertEquals(121_000L, Uploader.oldestQueued(dir))
+        assertEquals(1000L, Uploader.startMs(Uploader.queue(dir).first()))
+    }
+
     @Test fun silentMic() {
         val mic = MicInput(16000)
         val quiet = ByteArray(640) { if (it % 2 == 0) 1 else 0 }

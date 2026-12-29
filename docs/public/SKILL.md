@@ -74,7 +74,7 @@ server refuses to start with an empty one). Choose with the user:
 Never expose a server whose token is empty.
 
 Then the user opens the web page **at the address the phone will use** (not `127.0.0.1`), goes to 连接手机 (Connect
-a phone, `/connect`), and in the app taps 我的 › 设置 › 扫码登录 (Me › Settings › Scan to sign in) to scan the QR code:
+a phone, `/connect`), and in the app taps 扫码连接 (Scan QR code; on the first page, or once signed in under 我的 (Me) › the account card):
 the QR code carries the address picked under 手机用哪个地址 (Address for the phone). In Docker the server can't list the
 computer's addresses, so open the page at the computer's LAN or Tailscale IP, or type it under 自己填 (Enter it
 yourself). App install (Android from Google Play or GitHub Releases APK, iOS from the App Store,

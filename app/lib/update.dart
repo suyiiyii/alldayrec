@@ -1,19 +1,21 @@
 // The Android app's own updates: the server's /app.apk (server/apk.py reads its version) offered at the top of the home
 // page when its build number is higher than this build's, downloaded by the system's DownloadManager (MainActivity
 // "download": it carries on with the app closed and resumes after a drop) and handed to the system installer. Checked at
-// start and, back in front, once a day, and at once from 我的 › 检查更新; iPhone builds come through the App Store (TestFlight
+// start and, back in front, once a day, and at once from 设置 › 检查更新; iPhone builds come through the App Store (TestFlight
 // builds too: the TestFlight app tells its testers itself, and an App Store build may not name it, guideline 2.2), and
 // so does an Android app-store build (settings.dart store): stores allow no other updates.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Platform;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'l10n/app_localizations.dart';
+import 'recorder.dart';
 import 'settings.dart';
 
 const _ch = MethodChannel('live_record/recorder');
@@ -32,7 +34,7 @@ String day(DateTime t) => t.toIso8601String().substring(0, 10);
 
 enum UpdateCheck { newer, latest, signedOut, offline, unauthorized, noApk, failed }
 
-/// What 我的 › 检查更新 tells from /api/app/latest's status and (decoded) body.
+/// What 设置 › 检查更新 tells from /api/app/latest's status and (decoded) body.
 UpdateCheck checkResult(int status, Object? latest, int mine) => switch (status) {
       200 when apkOffer(latest, mine, 0) != null => UpdateCheck.newer,
       200 when latest is Map && latest['versionCode'] is int => UpdateCheck.latest,
@@ -40,6 +42,41 @@ UpdateCheck checkResult(int status, Object? latest, int mine) => switch (status)
       404 => UpdateCheck.noApk,  // also a server without the route
       _ => UpdateCheck.failed,
     };
+
+/// [raw] when it is a page of the App Store, else null: no button rather than a dead link.
+String? appStoreUrl(String raw) {
+  final u = Uri.tryParse(raw.trim());
+  return u != null && u.scheme == 'https' && u.host == 'apps.apple.com' && u.path.length > 1 ? u.toString() : null;
+}
+
+/// This app's page in its store. Android: the store app by the running package's name, else Google Play in the browser.
+Future<bool> openStorePage(String? iosUrl) async {
+  if (iosUrl != null) return Recorder.open(iosUrl);
+  final id = await Recorder.packageName();
+  return await Recorder.open('market://details?id=$id') ||
+      await Recorder.open('https://play.google.com/store/apps/details?id=$id');
+}
+
+/// 检查更新 in a build that its app store updates: the version, and a button to the app's page there.
+Future<void> showStoreUpdate(BuildContext context, String version, {String iosUrl = iosStoreUrl}) {
+  final l = AppLocalizations.of(context), messenger = ScaffoldMessenger.of(context);
+  final ios = defaultTargetPlatform == TargetPlatform.iOS, url = ios ? appStoreUrl(iosUrl) : null;
+  Future<void> open(BuildContext c) async {
+    Navigator.pop(c);
+    final opened = await openStorePage(url).catchError((Object _) => false);
+    if (!opened) messenger.showSnackBar(SnackBar(content: Text(l.storeOpenFailed), behavior: SnackBarBehavior.floating));
+  }
+
+  return showDialog(context: context, builder: (c) => AlertDialog(
+        title: Text(l.checkUpdate),
+        content: Text(ios ? l.iosUpdateHow(version) : l.storeUpdateHow(version)),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: Text(l.close)),
+          if (!ios || url != null)
+            FilledButton(key: const Key('open_store_button'), onPressed: () => open(c), child: Text(ios ? l.openAppStore : l.openPlayStore)),
+        ],
+      ));
+}
 
 class UpdateBanner extends StatefulWidget {
   const UpdateBanner({super.key});
@@ -76,7 +113,7 @@ class UpdateBannerState extends State<UpdateBanner> with WidgetsBindingObserver 
     if (Platform.isAndroid && !store && DateTime.now().difference(checked).inHours >= 24) _check();
   }
 
-  /// The offer from the server's answer, its closing ignored when asked for [now]. What it found is for 我的 › 检查更新
+  /// The offer from the server's answer, its closing ignored when asked for [now]. What it found is for 设置 › 检查更新
   /// only (with the error, when there was one): at start and back in front no token, offline, a 401 or a server
   /// without the route only mean no offer (and another try next time in front).
   Future<(UpdateCheck, Object?)> _check({bool now = false}) async {
@@ -107,17 +144,11 @@ class UpdateBannerState extends State<UpdateBanner> with WidgetsBindingObserver 
     }
   }
 
-  /// 我的 › 检查更新: this build's [version] and, on Android, the server's answer now; a newer one is offered in the
+  /// 设置 › 检查更新: this build's [version] and, on Android, the server's answer now; a newer one is offered in the
   /// banner too and downloads from here as from there.
   Future<void> checkNow(String version) async {
     final l = AppLocalizations.of(context);
-    if (!Platform.isAndroid || store) {
-      return showDialog(context: context, builder: (c) => AlertDialog(
-            title: Text(l.checkUpdate),
-            content: Text(store ? l.storeUpdateHow(version) : l.iosUpdateHow(version)),
-            actions: [TextButton(onPressed: () => Navigator.pop(c), child: Text(l.ok))],
-          ));
-    }
+    if (!Platform.isAndroid || store) return showStoreUpdate(context, version);
     final found = _check(now: true);
     return showDialog(context: context, builder: (c) => FutureBuilder(future: found, builder: (c, snap) {
           final (r, e) = snap.data ?? (null, null);
@@ -137,7 +168,10 @@ class UpdateBannerState extends State<UpdateBanner> with WidgetsBindingObserver 
             }),
             actions: [
               if (r == UpdateCheck.newer && o != null && progress == null)
-                TextButton(onPressed: () { Navigator.pop(c); _download(); }, child: Text(l.update)),
+                TextButton(onPressed: () {
+                  Navigator.popUntil(c, (r) => r.isFirst);  // to the banner, which shows the download
+                  _download();
+                }, child: Text(l.update)),
               TextButton(onPressed: () => Navigator.pop(c), child: Text(l.ok)),
             ],
           );

@@ -13,7 +13,7 @@ Builds compiled directly from the public open-source repository with default bui
 
 ## Self-hosted mode data flow
 
-You enter your server address and sign-in token in Settings, or connect by scanning a QR code. The app sends recordings, phone and optional recorder status, and app logs (including crash logs) to that self-hosted server. The server also receives what you type or say on its pages, including searches, questions, and people names. An `https://` connection encrypts data in transit; an `http://` connection does not.
+You enter your server address and sign-in token on the Account page, or connect by scanning a QR code. The app sends recordings, phone and optional recorder status, and app logs (including crash logs) to that self-hosted server. The server also receives what you type or say on its pages, including searches, questions, and people names. An `https://` connection encrypts data in transit; an `http://` connection does not.
 
 You or someone you trust operates and maintains that server. On a shared server, your sign-in token determines which tenant’s data you can access. Server and tenant configuration determines what is kept, how long original audio is retained, and which external speech-recognition services, language models, and AI assistants can access it. Before connecting to a server operated by someone else, ask the administrator which external services are enabled and how they protect and retain data, and make sure you have permission to send recorded content to those services. See [Where your data goes](../explanation/privacy.md).
 

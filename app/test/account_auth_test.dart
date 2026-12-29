@@ -7,12 +7,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:live_record/account_auth.dart';
+import 'package:live_record/account_page.dart';
+import 'package:live_record/data_page.dart';
 import 'package:live_record/home.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/recorder.dart';
 import 'package:live_record/session_controller.dart';
 import 'package:live_record/settings.dart';
-import 'package:live_record/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _FakeManagedAdapter extends AccountAuthAdapter {
@@ -64,6 +65,9 @@ class _FakeManagedAdapter extends AccountAuthAdapter {
   @override
   String accountSubtitle(AccountSession? session, {required String notSignedInLabel}) =>
       session?.displayLabel ?? notSignedInLabel;
+
+  @override
+  String? signInMethodLabel(AccountSession session) => 'Example ID';
 
   @override
   Widget? buildSignInPage(BuildContext context, AccountUiHost host) => Center(
@@ -270,11 +274,13 @@ void main() {
     expect(await oldApi.supportsVoiceprintClear(settings), isFalse);
   });
 
-  testWidgets('SettingsPage renders retention + clear voiceprints when supported and hides on old servers',
+  testWidgets('DataPage renders retention + clear voiceprints when supported and says so on old servers',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     var currentRetention = 90;
     var deleteCalled = 0;
+    final lockScreen = <bool>[];
+    var languageOpened = 0;
 
     final api = AccountPrivacyApi(
       client: MockClient((req) async {
@@ -320,18 +326,17 @@ void main() {
       supportedLocales: AppLocalizations.supportedLocales,
       locale: const Locale('en'),
       home: Scaffold(
-        body: SettingsPage(
+        body: DataPage(
           settings: settings,
-          onSaved: () async {},
+          adapter: SelfHostedAuthAdapter(),
+          onLockScreenTalk: (on) async => lockScreen.add(on),
+          onLanguage: () => languageOpened++,
           privacyApi: api,
         ),
       ),
     ));
     await tester.pumpAndSettle();
-    await tester.drag(find.byType(ListView), const Offset(0, -400));
-    await tester.pumpAndSettle();
-
-    expect(find.byKey(const Key('settings_privacy_data_card')), findsOneWidget);
+    expect(find.byKey(const Key('data_unavailable')), findsNothing);
     expect(find.byKey(const Key('retention_chip_forever')), findsOneWidget);
     expect(find.byKey(const Key('retention_chip_90')), findsOneWidget);
     expect(find.byKey(const Key('retention_chip_30')), findsOneWidget);
@@ -343,31 +348,39 @@ void main() {
     await tester.pumpAndSettle();
     expect(currentRetention, 30);
 
-    await tester.ensureVisible(find.byKey(const Key('settings_clear_voiceprints_tile')));
+    await tester.ensureVisible(find.byKey(const Key('clear_voiceprints_tile')));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('settings_clear_voiceprints_tile')));
+    await tester.tap(find.byKey(const Key('clear_voiceprints_tile')));
     await tester.pumpAndSettle();
     expect(find.text('Clear all voiceprints?'), findsOneWidget);
     expect(find.textContaining('Contacts, profiles, transcripts'), findsOneWidget);
     await tester.tap(find.byKey(const Key('confirm_clear_voiceprints_button')));
     await tester.pumpAndSettle();
     expect(deleteCalled, 1);
+    await tester.tap(find.byKey(const Key('lock_screen_talk_switch')));
+    await tester.pumpAndSettle();
+    expect(lockScreen, [true]);
+    await tester.tap(find.byKey(const Key('page_language_tile')));
+    expect(languageOpened, 1);
 
-    // Old server (404): section hidden, zero errors.
+    // Old server (404): says so instead of the controls, zero errors.
     final oldApi = AccountPrivacyApi(client: MockClient((_) async => http.Response('not found', 404)));
     await tester.pumpWidget(MaterialApp(
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       supportedLocales: AppLocalizations.supportedLocales,
       locale: const Locale('en'),
       home: Scaffold(
-        body: SettingsPage(key: const ValueKey('old_server'), settings: settings, onSaved: () async {}, privacyApi: oldApi),
+        body: DataPage(key: const ValueKey('old_server'), settings: settings, adapter: SelfHostedAuthAdapter(),
+            onLockScreenTalk: (_) async {}, onLanguage: () {}, privacyApi: oldApi),
       ),
     ));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('settings_privacy_data_card')), findsNothing);
+    expect(find.byKey(const Key('data_unavailable')), findsOneWidget);
+    expect(find.byKey(const Key('clear_voiceprints_tile')), findsNothing);
+    expect(find.byKey(const Key('lock_screen_talk_switch')), findsOneWidget);
   });
 
-  testWidgets('Home and SettingsPage mount managed adapter slots without modifying self-hosted flow', (tester) async {
+  testWidgets('Me shows the managed account; its page has the adapter slots, sign-out and account deletion one tap away', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final accountCalls = <Map>[];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
@@ -398,20 +411,21 @@ void main() {
     await tester.tap(find.byKey(const Key('fake_managed_sign_in')));
     await tester.pumpAndSettle();
 
-    // Me tab renders managed entries and Settings renders managed account + privacy slots.
+    // Me tab: the account card and managed entries; its page: the managed account + privacy slots.
     await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
     await tester.pumpAndSettle();
     expect(find.text('Account & Plan'), findsOneWidget);
 
-    await tester.tap(find.widgetWithText(ListTile, 'Settings'));
+    expect(find.text('Managed User'), findsOneWidget);
+    expect(find.text('Managed account · Example ID'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('account_card')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('fake_managed_account_section')), findsOneWidget);
+    expect(find.byKey(const Key('account_sign_out')), findsNothing);  // the section has its own
     expect(find.text('Scan QR code'), findsNothing);
-    await tester.scrollUntilVisible(find.byKey(const Key('fake_managed_privacy_ext')), 150);
     expect(find.byKey(const Key('fake_managed_privacy_ext')), findsOneWidget);
 
-    // Scroll back up to sign out and confirm empty upload credentials go to native recorder.
-    await tester.scrollUntilVisible(find.byKey(const Key('fake_managed_sign_out')), -150);
+    // Signing out sends empty upload credentials to the native recorder.
     await tester.tap(find.byKey(const Key('fake_managed_sign_out')));
     await tester.pumpAndSettle();
     expect(accountCalls.isNotEmpty, isTrue);
@@ -460,18 +474,26 @@ void main() {
     // The native process could still point at a previous account after a killed settings save.
     expect(accountCalls.single, {'server': 'https://old-selfhosted.example.invalid', 'token': 'old-key'});
 
-    // Me tab shows existing self-hosted server host; Settings exposes switch back to managed account.
+    // Me tab shows the existing self-hosted server's host; its page offers the managed account.
     await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
     await tester.pumpAndSettle();
     expect(find.text('old-selfhosted.example.invalid'), findsOneWidget);
 
-    await tester.tap(find.widgetWithText(ListTile, 'Settings'));
+    expect(find.text('Self-hosted server'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('account_card')));
     await tester.pumpAndSettle();
     expect(find.text('Scan QR code'), findsOneWidget);
-    expect(find.byKey(const Key('settings_switch_to_managed_button')), findsOneWidget);
 
-    // User explicitly switching to managed mode returns cleanly to managed sign-in screen.
-    await tester.tap(find.byKey(const Key('settings_switch_to_managed_button')));
+    // Switching to managed mode asks first, then returns cleanly to the managed sign-in screen.
+    await tester.ensureVisible(find.byKey(const Key('account_switch_mode')));
+    await tester.tap(find.byKey(const Key('account_switch_mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AccountPage), findsOneWidget);
+    await tester.tap(find.byKey(const Key('account_switch_mode')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('account_leave_confirm')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('fake_managed_sign_in')), findsOneWidget);
     expect(accountCalls.last['token'], '');
@@ -481,6 +503,49 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
   });
+
+  for (final stuck in [false, true]) {
+    testWidgets('A signed-in managed account switches to a self-hosted server from the account page${stuck ? ', its recorder stuck running' : ''}', (tester) async {
+      SharedPreferences.setMockInitialValues({'auth_mode': 'managed'});
+      final accountCalls = <Map>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
+          (call) async {
+        if (call.method == 'deviceName') return 'TestPhone';
+        if (call.method == 'version') return '1.0.0+1';
+        if (call.method == 'status' && stuck) return {'running': true, 'source': 'mic'};
+        if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
+        if (call.method == 'account') accountCalls.add(Map.of(call.arguments as Map));
+        return null;
+      });
+      addTearDown(() => tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(const MethodChannel('live_record/recorder'), null));
+      final adapter = _FakeManagedAdapter(const AccountSession(
+          server: 'https://example.invalid', accessToken: 'jwt-1', uploadToken: 'up-1', accountId: 'user-1', displayLabel: 'Managed User'));
+      await tester.pumpWidget(MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        locale: const Locale('en'),
+        home: Home(authAdapter: adapter),
+      ));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('account_card')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Switch to a self-hosted server'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('account_leave_confirm')));
+      for (var i = 0; stuck && i < 12; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      await tester.pumpAndSettle();
+      expect(adapter.currentSession, isNull);
+      expect(accountCalls.last['token'], '');
+      expect(find.text('Connect to a server'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+    });
+  }
 
   testWidgets('Dual-mode sign-in switches smoothly between managed and self-hosted, and returns on session expiry',
       (tester) async {

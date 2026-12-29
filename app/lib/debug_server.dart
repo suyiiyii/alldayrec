@@ -1,6 +1,6 @@
 // The app's debug interface (SU-710): an agent on a computer drives the app and the bean over USB (Android: adb forward,
 // iOS: iproxy; app/tools/appdebug.py does both), instead of someone tapping each step. Off unless turned on on the phone
-// (我的 › 关于, long press), off again after `life`; it listens on the phone's own address only and wants the token the
+// (设置 › 版本与开源许可, long press), off again after `life`; it listens on the phone's own address only and wants the token the
 // phone shows with each request. Every call goes into the device log (debug_call: who, what, its parameters, the answer).
 // What it does is not undone after: the agent asked for it (the owner, 12-12).
 //
@@ -379,7 +379,7 @@ final debugServer = DebugServer();
 /// process, its recorder service, outlives an engine closed with the interface on, and this one starts with it off.
 Future<void> debugReset() => Recorder.debug('on', {'on': false}).then((_) {}, onError: (_) {});
 
-/// 我的 › 关于, long press: the debug interface on, once the person says so; off when it is on.
+/// 设置 › 版本与开源许可, long press: the debug interface on, once the person says so; off when it is on.
 Future<void> toggleDebug(BuildContext context) async {
   if (debugServer.on) return debugServer.stop();
   final l = AppLocalizations.of(context);

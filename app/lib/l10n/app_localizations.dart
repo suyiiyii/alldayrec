@@ -173,13 +173,13 @@ abstract class AppLocalizations {
   /// No description provided for @deviceStatusAndMore.
   ///
   /// In zh, this message translates to:
-  /// **'设备状态与更多'**
+  /// **'设备状态与记录'**
   String get deviceStatusAndMore;
 
   /// No description provided for @deviceStatusAndMoreSub.
   ///
   /// In zh, this message translates to:
-  /// **'电量、存储卡、处理进度、接入 AI'**
+  /// **'电量、处理进度、收藏、记忆、待办、导入'**
   String get deviceStatusAndMoreSub;
 
   /// No description provided for @upload.
@@ -1751,13 +1751,13 @@ abstract class AppLocalizations {
   /// No description provided for @iosUpdateHow.
   ///
   /// In zh, this message translates to:
-  /// **'当前版本 {version}。iPhone 版在 App Store 更新'**
+  /// **'当前版本 {version}。iPhone 版通过 App Store 更新。'**
   String iosUpdateHow(Object version);
 
   /// No description provided for @storeUpdateHow.
   ///
   /// In zh, this message translates to:
-  /// **'当前版本 {version}。这个版本在你安装它的应用商店更新'**
+  /// **'当前版本 {version}。这是应用商店版本，更新由应用商店提供。'**
   String storeUpdateHow(Object version);
 
   /// No description provided for @resume.
@@ -2261,8 +2261,14 @@ abstract class AppLocalizations {
   /// No description provided for @noteUploadUnauthorized.
   ///
   /// In zh, this message translates to:
-  /// **'上传被拒绝（{detail}）：登录已失效。重新扫码登录并保存后马上重试；没传的录音留在手机上'**
+  /// **'上传被拒绝（{detail}）：登录已失效。在「我的 › 账号」重新扫码连接后马上重试；没传的录音留在手机上'**
   String noteUploadUnauthorized(Object detail);
+
+  /// No description provided for @noteUploadUnauthorizedManaged.
+  ///
+  /// In zh, this message translates to:
+  /// **'上传被拒绝（{detail}）：登录已失效。在「我的 › 账号」退出，重新登录后马上重试；没传的录音留在手机上'**
+  String noteUploadUnauthorizedManaged(Object detail);
 
   /// No description provided for @noteEndFailed.
   ///
@@ -2996,12 +3002,6 @@ abstract class AppLocalizations {
   /// **'一键续录'**
   String get micResumeNow;
 
-  /// No description provided for @privacyDataSection.
-  ///
-  /// In zh, this message translates to:
-  /// **'隐私与数据'**
-  String get privacyDataSection;
-
   /// No description provided for @audioRetentionTitle.
   ///
   /// In zh, this message translates to:
@@ -3089,7 +3089,7 @@ abstract class AppLocalizations {
   /// No description provided for @switchToManagedAccount.
   ///
   /// In zh, this message translates to:
-  /// **'返回托管账号登录'**
+  /// **'切换到托管账号'**
   String get switchToManagedAccount;
 
   /// No description provided for @switchToSelfHosted.
@@ -3097,6 +3097,162 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'切换到自托管服务器'**
   String get switchToSelfHosted;
+
+  /// No description provided for @account.
+  ///
+  /// In zh, this message translates to:
+  /// **'账号'**
+  String get account;
+
+  /// No description provided for @modeManaged.
+  ///
+  /// In zh, this message translates to:
+  /// **'托管账号'**
+  String get modeManaged;
+
+  /// No description provided for @modeSelfHosted.
+  ///
+  /// In zh, this message translates to:
+  /// **'自托管服务器'**
+  String get modeSelfHosted;
+
+  /// No description provided for @connectionMode.
+  ///
+  /// In zh, this message translates to:
+  /// **'连接方式'**
+  String get connectionMode;
+
+  /// No description provided for @signOut.
+  ///
+  /// In zh, this message translates to:
+  /// **'退出登录'**
+  String get signOut;
+
+  /// No description provided for @signOutConfirmTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'退出当前连接？'**
+  String get signOutConfirmTitle;
+
+  /// No description provided for @signOutConfirmBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在进行的录音会停止。还没上传的录音留在这台手机上，重新连接同一账号后继续上传。'**
+  String get signOutConfirmBody;
+
+  /// No description provided for @signOutFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'没能退出，请稍后重试'**
+  String get signOutFailed;
+
+  /// No description provided for @groupRecording.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音与设备'**
+  String get groupRecording;
+
+  /// No description provided for @groupRecords.
+  ///
+  /// In zh, this message translates to:
+  /// **'记录与数据'**
+  String get groupRecords;
+
+  /// No description provided for @groupGeneral.
+  ///
+  /// In zh, this message translates to:
+  /// **'通用'**
+  String get groupGeneral;
+
+  /// No description provided for @dataPreferences.
+  ///
+  /// In zh, this message translates to:
+  /// **'数据与偏好'**
+  String get dataPreferences;
+
+  /// No description provided for @dataPreferencesSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'原音留存、清除声纹、锁屏显示、界面语言'**
+  String get dataPreferencesSub;
+
+  /// No description provided for @dataUnavailable.
+  ///
+  /// In zh, this message translates to:
+  /// **'留存或声纹设置暂时读不到：服务器连不上，或版本较旧。'**
+  String get dataUnavailable;
+
+  /// No description provided for @settingNotSaved.
+  ///
+  /// In zh, this message translates to:
+  /// **'没能保存，已恢复原来的设置，请重试'**
+  String get settingNotSaved;
+
+  /// No description provided for @languageSection.
+  ///
+  /// In zh, this message translates to:
+  /// **'语言'**
+  String get languageSection;
+
+  /// No description provided for @pageLanguage.
+  ///
+  /// In zh, this message translates to:
+  /// **'界面语言'**
+  String get pageLanguage;
+
+  /// No description provided for @pageLanguageHelp.
+  ///
+  /// In zh, this message translates to:
+  /// **'网页部分的界面，和 AI 写的摘要、回顾、回答。App 自己的页面跟随系统语言'**
+  String get pageLanguageHelp;
+
+  /// No description provided for @settingsSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音、诊断、检查更新、关于'**
+  String get settingsSub;
+
+  /// No description provided for @termsOfService.
+  ///
+  /// In zh, this message translates to:
+  /// **'服务条款'**
+  String get termsOfService;
+
+  /// No description provided for @openAppStore.
+  ///
+  /// In zh, this message translates to:
+  /// **'前往 App Store'**
+  String get openAppStore;
+
+  /// No description provided for @openPlayStore.
+  ///
+  /// In zh, this message translates to:
+  /// **'前往 Google Play'**
+  String get openPlayStore;
+
+  /// No description provided for @storeOpenFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'打不开应用商店，请在商店里搜索 AllDayRec'**
+  String get storeOpenFailed;
+
+  /// No description provided for @lockScreenSection.
+  ///
+  /// In zh, this message translates to:
+  /// **'锁屏'**
+  String get lockScreenSection;
+
+  /// No description provided for @versionAndLicenses.
+  ///
+  /// In zh, this message translates to:
+  /// **'版本与开源许可'**
+  String get versionAndLicenses;
+
+  /// No description provided for @close.
+  ///
+  /// In zh, this message translates to:
+  /// **'关闭'**
+  String get close;
 }
 
 class _AppLocalizationsDelegate

@@ -48,10 +48,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get notSignedIn => '还没登录';
 
   @override
-  String get deviceStatusAndMore => '设备状态与更多';
+  String get deviceStatusAndMore => '设备状态与记录';
 
   @override
-  String get deviceStatusAndMoreSub => '电量、存储卡、处理进度、接入 AI';
+  String get deviceStatusAndMoreSub => '电量、处理进度、收藏、记忆、待办、导入';
 
   @override
   String get upload => '上传';
@@ -967,12 +967,12 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String iosUpdateHow(Object version) {
-    return '当前版本 $version。iPhone 版在 App Store 更新';
+    return '当前版本 $version。iPhone 版通过 App Store 更新。';
   }
 
   @override
   String storeUpdateHow(Object version) {
-    return '当前版本 $version。这个版本在你安装它的应用商店更新';
+    return '当前版本 $version。这是应用商店版本，更新由应用商店提供。';
   }
 
   @override
@@ -1277,7 +1277,12 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String noteUploadUnauthorized(Object detail) {
-    return '上传被拒绝（$detail）：登录已失效。重新扫码登录并保存后马上重试；没传的录音留在手机上';
+    return '上传被拒绝（$detail）：登录已失效。在「我的 › 账号」重新扫码连接后马上重试；没传的录音留在手机上';
+  }
+
+  @override
+  String noteUploadUnauthorizedManaged(Object detail) {
+    return '上传被拒绝（$detail）：登录已失效。在「我的 › 账号」退出，重新登录后马上重试；没传的录音留在手机上';
   }
 
   @override
@@ -1703,9 +1708,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get micResumeNow => '一键续录';
 
   @override
-  String get privacyDataSection => '隐私与数据';
-
-  @override
   String get audioRetentionTitle => '原音留存策略';
 
   @override
@@ -1751,8 +1753,86 @@ class AppLocalizationsZh extends AppLocalizations {
   String get clearVoiceprintsFailed => '清除声纹失败，请稍后重试';
 
   @override
-  String get switchToManagedAccount => '返回托管账号登录';
+  String get switchToManagedAccount => '切换到托管账号';
 
   @override
   String get switchToSelfHosted => '切换到自托管服务器';
+
+  @override
+  String get account => '账号';
+
+  @override
+  String get modeManaged => '托管账号';
+
+  @override
+  String get modeSelfHosted => '自托管服务器';
+
+  @override
+  String get connectionMode => '连接方式';
+
+  @override
+  String get signOut => '退出登录';
+
+  @override
+  String get signOutConfirmTitle => '退出当前连接？';
+
+  @override
+  String get signOutConfirmBody => '正在进行的录音会停止。还没上传的录音留在这台手机上，重新连接同一账号后继续上传。';
+
+  @override
+  String get signOutFailed => '没能退出，请稍后重试';
+
+  @override
+  String get groupRecording => '录音与设备';
+
+  @override
+  String get groupRecords => '记录与数据';
+
+  @override
+  String get groupGeneral => '通用';
+
+  @override
+  String get dataPreferences => '数据与偏好';
+
+  @override
+  String get dataPreferencesSub => '原音留存、清除声纹、锁屏显示、界面语言';
+
+  @override
+  String get dataUnavailable => '留存或声纹设置暂时读不到：服务器连不上，或版本较旧。';
+
+  @override
+  String get settingNotSaved => '没能保存，已恢复原来的设置，请重试';
+
+  @override
+  String get languageSection => '语言';
+
+  @override
+  String get pageLanguage => '界面语言';
+
+  @override
+  String get pageLanguageHelp => '网页部分的界面，和 AI 写的摘要、回顾、回答。App 自己的页面跟随系统语言';
+
+  @override
+  String get settingsSub => '录音、诊断、检查更新、关于';
+
+  @override
+  String get termsOfService => '服务条款';
+
+  @override
+  String get openAppStore => '前往 App Store';
+
+  @override
+  String get openPlayStore => '前往 Google Play';
+
+  @override
+  String get storeOpenFailed => '打不开应用商店，请在商店里搜索 AllDayRec';
+
+  @override
+  String get lockScreenSection => '锁屏';
+
+  @override
+  String get versionAndLicenses => '版本与开源许可';
+
+  @override
+  String get close => '关闭';
 }

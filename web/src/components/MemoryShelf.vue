@@ -10,6 +10,7 @@ import {
 import { resolveScope } from "../lib/snapshot";
 import { speakerLabel } from "../lib/speakers";
 import Icon from "./Icon.vue";
+import MeRow from "./MeRow.vue";
 
 const props = defineProps<{ account: string }>();
 const panel = ref<HTMLDetailsElement>();
@@ -65,10 +66,11 @@ const timeLabel = (iso: string) => localStamp(iso).slice(0, 16);
 </script>
 
 <template>
-  <details ref="panel" class="card memories" @toggle="toggle">
+  <details ref="panel" class="memories" @toggle="toggle">
     <summary>
-      <Icon name="list" :size="18" /><b>{{ t("memory.title") }}</b>
-      <Icon name="chevron-right" class="arrow" :size="18" />
+      <MeRow icon="list" :title="t('memory.title')" :sub="t('me.memorySub')">
+        <Icon name="chevron-right" class="arrow muted" :size="18" />
+      </MeRow>
     </summary>
     <template v-if="query">
       <div class="filters" role="group" :aria-label="t('memory.title')">
@@ -172,14 +174,13 @@ const timeLabel = (iso: string) => localStamp(iso).slice(0, 16);
 <style scoped>
 .memories { container-type: inline-size; overflow-wrap: anywhere; scroll-margin-top: 64px; }
 summary { cursor: pointer; }
-.memories > summary, .filters, .meta, .evidence, .pager {
+.filters, .meta, .evidence, .pager {
   display: flex;
   align-items: center;
   gap: var(--space-2);
 }
 .memories > summary::-webkit-details-marker { display: none; }
-.memories > summary .icon { color: var(--accent); }
-.arrow { margin-left: auto; }
+.memories[open] { padding-bottom: var(--space-3); }
 .memories[open] > summary .arrow { transform: rotate(90deg); }
 .meta { flex-wrap: wrap; }
 .superseded { color: var(--muted); }

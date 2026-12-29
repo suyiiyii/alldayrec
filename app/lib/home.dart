@@ -11,10 +11,12 @@ import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
 import 'account_auth.dart';
+import 'account_page.dart';
 import 'app_link.dart';
 import 'audio_progress.dart';
 import 'consent.dart';
 import 'connection.dart';
+import 'data_page.dart';
 import 'debug_server.dart';
 import 'find_recorders_page.dart';
 import 'l10n/app_localizations.dart';
@@ -279,7 +281,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   Timer? _prewarmTimer;
   int ticks = 0;
   String version = '';
-  final updates = GlobalKey<UpdateBannerState>();  // 我的 › 检查更新 asks the banner
+  final updates = GlobalKey<UpdateBannerState>();  // 设置 › 检查更新 asks the banner
   // the WebViews' user agent: the system's with AllDayRecApp/<version> (android|ios), so a page knows it is in the app
   // (web lib/app.ts; iOS's WebView says nothing of it by itself); set before their first load
   String? ua;
@@ -361,13 +363,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   }
 
-  Future<void> _switchToManagedMode() async {
-    if (!_hasManagedPlugin) return;
-    if (_signedIn) {
-      await _handleAdapterSignedOut();
-    } else {
-      setState(() => _activeMode = AuthMode.managed);
-    }
+  void _switchToManagedMode() {
+    if (_hasManagedPlugin && !_signedIn) setState(() => _activeMode = AuthMode.managed);
+  }
+
+  /// 账号's 退出登录 and its switch to the other mode: signed out, then [next]'s sign-in page.
+  Future<void> _leave(AuthMode next) async {
+    if (running) await _stop();  // while the account's credentials still work
+    await _adapter.signOut();
+    await _handleAdapterSignedOut();
+    if (mounted && next == AuthMode.selfHosted) _switchToSelfHostedMode();
   }
 
   @override
@@ -865,8 +870,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     await WebViewCookieManager().clearCookies().catchError((_) => false);
   }
 
-  /// A page's button for one of the app's own pages (web lib/app.ts openNative): add-recorder, or record (this phone's
-  /// microphone starts, if it is the source, and the status panel opens on it).
+  /// A page's button for one of the app's own pages (web lib/app.ts openNative): add-recorder, record (this phone's
+  /// microphone starts, if it is the source, and the status panel opens on it), account, data or settings.
   Future<void> _native(String page) async {
     if (!mounted || settings == null) return;
     if (page == 'add-recorder') {
@@ -985,7 +990,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   void _open(String title, Widget body) =>
       Navigator.push(context, MaterialPageRoute(builder: (_) => Scaffold(appBar: AppBar(title: Text(title)), body: body)));
 
-  /// A web page (设备状态与更多: /me) in a WebView of its own, there while open;
+  /// A web page (设备状态与记录: /me) in a WebView of its own, there while open;
   /// back (the key or the app bar's arrow) closes a dialog on the page, then goes through its history, as in the tabs' WebViews.
   Future<void> _openWeb(String title, String path) async {
     final generation = _sessionGen;
@@ -1144,6 +1149,28 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   });
 
+  /// A switch on 设置 or 数据与偏好: kept and in effect at once; when that fails, back as it was, and it throws.
+  Future<void> _switch(String key, bool on, void Function(bool on) apply) {
+    final generation = _sessionGen;
+    return _sessions.serialize(() async {
+      if (!mounted || generation != _sessionGen) throw StateError('Session changed');
+      Future<void> set(bool v) async {
+        apply(v);
+        await Settings.keep(key, v);
+        if (key == 'glance') await _syncGlance();
+      }
+      try {
+        await set(on);
+      } catch (_) {
+        await set(!on).catchError((Object _) {});
+        rethrow;
+      }
+    });
+  }
+
+  /// 锁屏显示对话内容 to the native side, on and off alike: the one place for what else follows that switch.
+  Future<void> _syncGlance() => Recorder.glance(settings!.glance);
+
   /// The recorder page binds (ble) or unbinds (mic): the source follows, a running recorder of the other source stops;
   /// with the BLE recorder the ticker starts the link.
   Future<void> _setSource(String source) async {
@@ -1273,14 +1300,29 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (err != null) _showSnack(err);
   }
 
+  /// Stops the recorder and waits for it. A host that hangs or stays running is given up on after 10 s: the button can
+  /// be tried again, and an account being left goes on to _clearAccount, which detaches its recorder.
   Future<void> _stop() async {
     setState(() => stopping = true);
-    await Recorder.stop();
-    while ((await Recorder.status())['running'] == true) {
-      await Future.delayed(const Duration(milliseconds: 500));
+    var waiting = true;
+    Future<void> stopped() async {
+      await Recorder.stop();
+      while (waiting) {
+        final s = await Recorder.status();
+        if (!waiting) return;
+        if (mounted) setState(() => status = s);
+        if (s['running'] != true) return;
+        await Future.delayed(const Duration(milliseconds: 500));
+      }
     }
-    final s = await Recorder.status();
-    if (mounted) setState(() { status = s; stopping = false; });
+    try {
+      await stopped().timeout(const Duration(seconds: 10));
+    } on TimeoutException {
+      // still running: status says so
+    } finally {
+      waiting = false;
+      if (mounted) setState(() => stopping = false);
+    }
   }
 
   Future<void> _connect(String server, String token) async {
@@ -1317,7 +1359,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   }
 
   Widget _tabs(BuildContext context) {
-    final cs = Theme.of(context).colorScheme, l = AppLocalizations.of(context);
+    final l = AppLocalizations.of(context);
     final titles = [l.tabTimeline, l.tabLive, l.tabPeople, l.tabMe];
     return PopScope(canPop: false, onPopInvokedWithResult: (didPop, _) => didPop ? null : _back(), child: Scaffold(
       appBar: AppBar(
@@ -1357,7 +1399,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
                             if (loads[i].failed)
                               Positioned.fill(child: LoadFailed(onRetry: () => _retry(i, userInitiated: true))),  // over Android's error page too
                           ]),
-              _me(cs),
+              _me(),
             ]))]),
       bottomNavigationBar: NavigationBar(
         selectedIndex: page,
@@ -1372,14 +1414,34 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     ));
   }
 
+  void _openAccount() => _open(
+      AppLocalizations.of(context).account,
+      AccountPage(
+        adapter: _adapter,
+        session: _currentSession(),
+        host: _uiHost(),
+        onConnect: _connect,
+        onSignOut: _leave,
+        bothModes: _hasManagedPlugin,
+      ));
+  void _openData() => _open(
+      AppLocalizations.of(context).dataPreferences,
+      DataPage(
+        settings: settings!,
+        adapter: _adapter,
+        onLockScreenTalk: (on) => _switch('glance', on, (v) => settings!.glance = v),
+        onLanguage: () => _openWeb(AppLocalizations.of(context).pageLanguage, '/me?view=language'),
+      ));
   void _openSettings() => _open(
       AppLocalizations.of(context).settings,
       SettingsPage(
         settings: settings!,
-        onSaved: _saved,
-        authAdapter: _adapter,
-        uiHost: _uiHost(),
-        onSwitchToManaged: (_hasManagedPlugin && _activeMode == AuthMode.selfHosted) ? _switchToManagedMode : null,
+        version: version,
+        onKeepRecordings: (on) async {
+          await _switch('archive', on, (v) => settings!.archive = v);
+          if (mounted && running) _showSnack(AppLocalizations.of(context).savedNextRecording);
+        },
+        onCheckUpdate: () => updates.currentState?.checkNow(version),
       ));
   void _openRecorder() => _open(AppLocalizations.of(context).recorder, RecorderPage(onSource: _setSource));
   void _openFindRecorders() => _open(AppLocalizations.of(context).findRecorders, const FindRecordersPage());
@@ -1457,32 +1519,25 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   }
 
-  /// 我的: this phone, and the native pages.
-  Widget _me(ColorScheme cs) {
-    final s = settings!, l = AppLocalizations.of(context);
-    final host = _uiHost();
-    final extraMeEntries = _adapter.buildMeEntries(context, host);
-    Widget entry(IconData icon, String title, VoidCallback onTap, [String? sub, VoidCallback? onLongPress]) => ListTile(
-        leading: Icon(icon), title: Text(title), subtitle: sub == null ? null : Text(sub), onTap: onTap, onLongPress: onLongPress,
+  /// 我的: the account, then what is used often, then the app's settings.
+  Widget _me() {
+    final l = AppLocalizations.of(context), cs = Theme.of(context).colorScheme;
+    Widget entry(IconData icon, String title, VoidCallback onTap, [String? sub]) => ListTile(
+        leading: Icon(icon), title: Text(title), subtitle: sub == null ? null : Text(sub), onTap: onTap,
         trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant));
-    return ListView(children: [
-      ListTile(
-        leading: CircleAvatar(backgroundColor: cs.primaryContainer, child: Icon(Icons.smartphone_rounded, color: cs.onPrimaryContainer)),
-        title: Text(s.device),
-        subtitle: Text(_adapter.accountSubtitle(_signedIn ? _currentSession() : null, notSignedInLabel: l.notSignedIn)),
-      ),
-      const Divider(),
-      for (final extra in extraMeEntries) entry(extra.icon, extra.title, extra.onTap, extra.subtitle),
-      entry(Icons.bluetooth_outlined, l.recorder, _openRecorder),
-      entry(Icons.radar_rounded, l.findRecorders, _openFindRecorders),
-      entry(Icons.devices_outlined, l.deviceStatusAndMore, s.token.isEmpty ? _openSettings : () => _openWeb(l.deviceStatusAndMore, '/me'),
-          l.deviceStatusAndMoreSub),
-      entry(Icons.cloud_upload_outlined, l.upload, () => _open(l.upload, UploadPage(settings: s))),
-      entry(Icons.settings_outlined, l.settings, _openSettings),
-      entry(Icons.info_outline, l.about, () => showAboutDialog(context: context, applicationName: 'AllDayRec', applicationVersion: version),
-          version, () => toggleDebug(context)),  // the debug interface (debug_server.dart)
-      entry(Icons.privacy_tip_outlined, l.privacyPolicy, () => openPrivacyPolicy(context)),
-      entry(Icons.system_update_outlined, l.checkUpdate, () => updates.currentState?.checkNow(version)),
+    return ListView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 24), children: [
+      accountCard(context, _adapter, _currentSession(), onTap: _openAccount),
+      for (final extra in _adapter.buildMeEntries(context, _uiHost())) entry(extra.icon, extra.title, extra.onTap, extra.subtitle),
+      groupCard(context, l.groupRecording, [
+        entry(Icons.bluetooth_outlined, l.recorder, _openRecorder),
+        entry(Icons.radar_rounded, l.findRecorders, _openFindRecorders),
+        entry(Icons.cloud_upload_outlined, l.upload, () => _open(l.upload, UploadPage(settings: settings!))),
+      ]),
+      groupCard(context, l.groupRecords, [
+        entry(Icons.folder_outlined, l.deviceStatusAndMore, () => _openWeb(l.deviceStatusAndMore, '/me?view=records'), l.deviceStatusAndMoreSub),
+        entry(Icons.tune_rounded, l.dataPreferences, _openData, l.dataPreferencesSub),
+      ]),
+      groupCard(context, l.groupGeneral, [entry(Icons.settings_outlined, l.settings, _openSettings, l.settingsSub)]),
     ]);
   }
 
@@ -1541,7 +1596,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final away = ble && !connected && (s['link'] as Map?)?['code'] == 'away';
     final warn = [
       if (s['error'] != null) l.recordingError(nativeText(context, s['error'])),
-      if (s['note'] != null) nativeText(context, s['note']),  // also when stopped: iOS reports leftovers sent after a kill
+      if (s['note'] != null) nativeText(context, s['note'], managed: _activeMode == AuthMode.managed),  // also when stopped: iOS reports leftovers sent after a kill
       if (!ble && running && s['interruptedAt'] != null)
         l.interruptedRecovered(TimeOfDay.fromDateTime(DateTime.fromMillisecondsSinceEpoch(s['interruptedAt'])).format(context)),
       if (note.isNotEmpty) note,
@@ -1571,7 +1626,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   List<Widget> _bleBody(BuildContext context) {
     final s = status, hw = (s['hw'] as Map?) ?? {}, l = AppLocalizations.of(context), cs = Theme.of(context).colorScheme;
     final battery = hw['battery'] as int?, rssi = hw['rssi'] as int?, y = syncSpec(s), eta = y.etaS;
-    final left = y.totalKb - y.doneKb, pending = (s['pending'] as num?) ?? 0;
+    final left = y.totalKb - y.doneKb, pending = shouldShowPendingBacklog(s) ? s['pending'] as num : 0;
     final owed = y.owedS > 0 ? y.owedS : y.stuckS;  // a bean's recording not on the phone yet (beanOwed)
     final syncing = const ['catching', 'wifi', 'stuck'].contains(y.phase);  // as the top bar's chip
     final pausedMin = pauseLeftMin(s);
@@ -1631,7 +1686,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final interrupted = running && micBannerKind(s, ble: false) == MicBannerKind.interrupted;
     return [
       ..._tileRow([
-        if (n > 0)
+        if (shouldShowPendingBacklog(s))
           statTile(context, icon: Icons.cloud_upload_rounded, color: cs.primary, label: l.toUpload,
               value: sizeText(((s['pendingBytes'] as num?) ?? 0) ~/ 1024),
               sub: s['uploading'] == true && !running ? l.uploadingLeftover(n) : l.piecesPending(n)),
