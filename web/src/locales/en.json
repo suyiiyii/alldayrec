@@ -1036,7 +1036,8 @@
     "person": "{who}: {note}",
     "autoClosed": "Closed {n} to-do automatically | Closed {n} to-dos automatically",
     "dueToday": "{n} due today",
-    "index": "Day index ({n})"
+    "index": "Day index ({n})",
+    "dayIndex": "Day index"
   },
   "record": {
     "recording": "Recording",
