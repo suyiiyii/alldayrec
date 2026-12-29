@@ -11,6 +11,7 @@ AllDayRec（`suyiiyii/alldayrec`）是开源、自部署的全天录音与个人
 
 - [目标架构](docs/ARCHITECTURE.md) 给出模块职责、依赖方向和故障恢复边界。新增写入路径前，先找已有的业务入口。
 - [领域模型](docs/DOMAIN.md) 定义实体身份、归属、修订和删除。改动采集、转写、对话、人物或记忆时，用其中的场景验收。
+- 改动 AI 的提取、推断、展示或提醒时，先读 [AI 产品原则](docs/PRODUCT.md#ai-产品原则)，再按 [AI 输出验收](docs/DESIGN.md#ai-输出验收) 核对用户实际看到的内容。
 - [当前数据流](docs/explanation/architecture.md)、[对象与处理循环](docs/explanation/domain-model.md)、[存储格式](docs/reference/data.md) 和运行代码描述现状。迁移中以测试证明新旧行为的差异，分批同步中英文使用文档。
 
 ## 原则文档（按需读取，每篇 ≤70 行）
