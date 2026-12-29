@@ -510,3 +510,159 @@ def test_final_rows_keeps_per_row_confidence_and_weights_merged_segs():
     assert rows[2]["speaker_confidence"] == round((0.345 * 3.0 + 0.714 * 1.0) / 4.0, 3)
     assert rows[3]["speaker_confidence"] == 0.4
     assert rows[4]["speaker_confidence"] == 0.88
+
+
+def test_pyannote_reviewed_skips_piece_track_binding_and_keeps_normal_tracks(monkeypatch):
+    """When Nemotron falls back to 3-channel pyannote review, piece-level 1-to-1 track binding is skipped;
+    normal non-fallback pieces still preserve track separation for short replies."""
+    me = np.array([1.0, 0.0, 0.0])
+    other = np.array([0.0, 1.0, 0.0])
+    x = np.ones(14 * SR, np.int16)
+
+    def build_model(reviewed):
+        model = nemotron.Engine(None, None, None, None)
+        if reviewed:
+            # Weak Nemotron frames (<0.5) trigger _review(), which merges all words onto track 0.
+            q_weak = np.full((len(x) // 160, 8), 0.1, dtype=np.float32)
+            monkeypatch.setattr(model, "frames", lambda _: q_weak)
+            monkeypatch.setattr(
+                nemotron, "_review",
+                lambda *_: (np.arange(10, len(x) * 1000 / SR, 20), np.tile(np.array([[0.95, 0.02, 0.03]]), (len(x) // 320, 1))),
+            )
+        else:
+            q_strong = np.zeros((len(x) // 160, 8), dtype=np.float32)
+            q_strong[:, 0] = 0.95
+            q_strong[550:610, 0], q_strong[550:610, 1] = 0.05, 0.95
+            monkeypatch.setattr(model, "frames", lambda _: q_strong)
+        return model
+
+    # Case A: pyannote_reviewed=True -> track_key & group_key are None, distinct_tracks skipped even when
+    # two distinct voices share pyannote track 0 across a pause.
+    dia = diarist.Diarist({"mic": me})
+    for _ in range(3):
+        dia.add(me, 2.0)
+    for _ in range(2):
+        dia.add(other, 2.0)
+    segs = [
+        sentence(500, [("alpha", 3000)]),
+        sentence(6000, [("beta", 3000)]),
+    ]
+    trace = transcript.TrackTrace()
+    embed = lambda y: me if len(y) > 0 and embed_calls.pop(0) == "me" else other
+    embed_calls = ["me", "other"]
+    transcript.label_sentences(dia, embed, segs, x, diarize=build_model(True), trace=trace)
+    assert trace.pyannote_reviewed is True
+    assert all(g.get("pyannote_reviewed") is True for g in segs)
+    assert all(transcript.track_key(g, "p1") is None for g in segs)
+    assert all(transcript.group_key(g, "p1") is None for g in segs)
+    assert segs[0]["speaker"] == "我" and segs[1]["speaker"] != "我"
+
+    # Also works when caller omits trace on nemotron.Engine (trace=None).
+    segs_no_trace = [sentence(500, [("alpha", 3000)]), sentence(6000, [("beta", 3000)])]
+    embed_calls = ["me", "other"]
+    transcript.label_sentences(dia, embed, segs_no_trace, x, diarize=build_model(True))
+    assert all(g.get("pyannote_reviewed") is True for g in segs_no_trace)
+    assert segs_no_trace[0]["speaker"] == "我" and segs_no_trace[1]["speaker"] != "我"
+
+    # Case B: pyannote_reviewed=False -> normal two-speaker short reply keeps 1-to-1 track separation.
+    dia2 = diarist.Diarist({"mic": me})
+    for _ in range(3):
+        dia2.add(me, 2.0)
+    segs_ok = [sentence(500, [("long", 5000), ("uh", 500), ("more", 5000)])]
+    trace_ok = transcript.TrackTrace()
+    transcript.label_sentences(dia2, lambda _: me, segs_ok, x, diarize=build_model(False), trace=trace_ok)
+    assert trace_ok.pyannote_reviewed is False
+    assert all(not g.get("pyannote_reviewed") for g in segs_ok)
+    assert all(transcript.track_key(g, "p2") is not None for g in segs_ok)
+    assert segs_ok[0]["speaker"] == segs_ok[2]["speaker"] == "我" and segs_ok[1]["speaker"] != "我"
+
+
+def test_relabel_pyannote_reviewed_skips_track_and_group_binding_and_is_backward_compatible():
+    """relabel() skips group/track forcing for pyannote_reviewed=True pieces while keeping normal pieces
+    and legacy callers (pyannote_reviewed=None) intact."""
+    me = np.array([1.0, 0.0, 0.0])
+    # Craft two voices in a mixed pyannote track whose individual cosines to the track mean are >= GUARD (0.60),
+    # while the external voice is far from the owner bank (cos=0.30 < OWNER_MIN).
+    # Mean of 4x me + 2x ext has cos(ext, mean) > 0.60, so GUARD alone does not split it.
+    ext = np.array([0.30, np.sqrt(1.0 - 0.30 ** 2), 0.0])
+    # Piece 1 (pyannote_reviewed=True): 4x real me + 2x external on the same pyannote track (1, 0)
+    # Piece 2 (pyannote_reviewed=False): normal two-speaker piece with a short reply on track (2, 1)
+    E = [me, me, me, me, ext, ext, me, me, me]
+    dur = [4.0, 4.0, 4.0, 4.0, 2.5, 2.5, 4.0, 0.4, 4.0]
+    tracks = [(1, 0)] * 6 + [(2, 0), (2, 1), (2, 0)]
+    groups = [("track", *t) for t in tracks]
+
+    # Legacy behavior (pyannote_reviewed omitted / None): GUARD does not split piece 1 (min_cos > 0.60),
+    # so piece 1 merges into one unit.
+    legacy = diarist.relabel(E, dur, {"mic": me}, groups=groups, tracks=tracks)
+    assert legacy[4] == "我" and legacy[5] == "我"
+    assert legacy[6] == legacy[8] == "我" and legacy[7] != "我"
+
+    # With pyannote_reviewed=[True]*6 + [False]*3: piece 1 skips track/group binding so external voices
+    # are separated from "我", while piece 2 still keeps its 1-to-1 track separation for the short reply.
+    out = diarist.relabel(
+        E, dur, {"mic": me}, groups=groups, tracks=tracks,
+        pyannote_reviewed=[True] * 6 + [False] * 3,
+    )
+    assert out[:4] == ["我"] * 4
+    assert out[4] != "我" and out[5] != "我" and out[4] == out[5]
+    assert out[6] == out[8] == "我" and out[7] != "我"
+
+
+@pytest.mark.parametrize("backfill", [False, True], ids=["live", "late"])
+def test_pyannote_reviewed_propagates_through_live_and_late_pipelines(tmp_path, monkeypatch, backfill):
+    """Both device_pipeline (live close relabel) and late.transcribe propagate pyannote_reviewed=True
+    and keep distinct voices separated even when pyannote merges them onto track 0."""
+    me = np.array([1.0, 0.0, 0.0])
+    # cos(ext, me)=0.30, and with 3x me + 1x ext on one track, min_cos to mean > GUARD (0.60);
+    # only skipping pyannote_reviewed track/group binding separates ext from "我".
+    ext = np.array([0.30, np.sqrt(1.0 - 0.30 ** 2), 0.0])
+
+    async def provider(x, partial=None):
+        return [
+            sentence(500, [("one", 3000)]),
+            sentence(4000, [("two", 5500)]),
+            sentence(10000, [("three", 5500)]),
+            sentence(16000, [("four", 2200)]),
+        ]
+
+    rig(tmp_path, monkeypatch, provider)
+    tenant.T().watch_until = 0
+    np.savez(tmp_path / "owner-redimnet2.npz", mic=me)
+    # Deterministic by segment length (2.2 s -> ext, >=3.0 s -> me), immune to draft passes.
+    monkeypatch.setitem(core.state, "embed", lambda y: ext if len(y) < round(2.6 * SR) else me)
+
+    model = nemotron.Engine(None, None, None, None)
+    monkeypatch.setattr(model, "frames", lambda x: np.full((len(x) // 160, 8), 0.1, dtype=np.float32))
+    monkeypatch.setattr(
+        nemotron, "_review",
+        lambda x, _: (np.arange(10, len(x) * 1000 / SR, 20), np.tile(np.array([[0.95, 0.02, 0.03]]), (len(x) // 320, 1))),
+    )
+    monkeypatch.setitem(core.state, "diarize", model)
+    monkeypatch.delenv("DIAR_TENANTS", raising=False)
+
+    body = wav(tone(1, 20))
+    if backfill:
+        audio.save(D, ms(0), body, "audio/wav")
+        rows, vectors, bad = anyio.run(late.transcribe, span(0, 20))
+        assert not bad
+        assert all(not r.get("_tracked") for r in rows)
+    else:
+        base = dt.datetime.fromtimestamp(round(time.time()) - 60)
+        save(base, body)
+        db.put_kv(f"end_at:{DEVICE}", core.iso(base + dt.timedelta(seconds=20)))
+        async def run():
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(device_pipeline.pipeline, DEVICE)
+                with anyio.fail_after(20):
+                    while db.kv(f"end_at:{DEVICE}") or not db.sentences("", "z"):
+                        await anyio.sleep(.05)
+                tg.cancel_scope.cancel()
+        anyio.run(run)
+        rows = db.sentences("", "z")
+
+    assert len(rows) >= 2
+    assert all(r["speaker"] == "我" for r in rows[:-1])
+    assert rows[-1]["speaker"] != "我"
+    trace = json.loads(next(tmp_path.glob("*.passes.jsonl")).read_text().splitlines()[0])
+    assert trace["diarization"]["pyannote_reviewed"] is True

@@ -366,3 +366,36 @@ def test_faithful(monkeypatch):
     assert [t["text"] for t in res["todos"]] == ["下单 5900 的沙发", "退 40 元"] and res["decisions"] == reply["decisions"]
     asked.clear()
     assert anyio.run(summary.faithful, [], {"title": "好"}, {}, "") == ({"title": "好"}, {}) and not asked, "nothing to check: no second call"
+
+
+@pytest.mark.parametrize("media_view", [False, True])
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_media_spans_guardrails_in_prompts_and_anchor_unchanged(tmp_path, media_view, lang):
+    """media_spans rules include both continuity and right-endpoint guardrails without breaking schema/anchor."""
+    from alldayrec.tenant import T
+    db.open_db(tmp_path / "t.db")
+    T().media_view = media_view
+    T().lang = lang
+    prompt = summary.instructions(["work"], "2026-10-26T10:00:00")
+    keep_line = "语义连贯的外放视频、音频或广播片段，不因其中非「我」说话人标签（如 S1/S2/S?）偶发抖动或切换而强行截断。"
+    stop_line = "media_spans 必须逐行避开「我」及在场真人的任何插话或短句（哪怕只有几个字，或紧跟在媒体末尾）：必须在其前一句精确结束 to、在其后下一句媒体另起新段，绝不把「我」或现场真人短句吞入区间。"
+    assert keep_line in prompt and stop_line in prompt
+    assert prompt.index(keep_line) < prompt.index(stop_line)
+    if media_view:
+        assert "broadcast_spans 是广播、提示音和音乐的连续时间段" in prompt
+        assert prompt.index(stop_line) < prompt.index("broadcast_spans 是广播、提示音和音乐的连续时间段")
+
+    rows = [
+        dict(start="2026-10-26T10:00:01.000", end="2026-10-26T10:00:05.000", speaker="S1", text="媒体讲解一"),
+        dict(start="2026-10-26T10:00:06.000", end="2026-10-26T10:00:10.000", speaker="S2", text="媒体讲解二"),
+        dict(start="2026-10-26T10:00:12.000", end="2026-10-26T10:00:14.000", speaker="我", text="我去拿一下水"),
+    ]
+    res = summary.result({"id": "c_guard", "start": rows[0]["start"], "speech_s": 120.0}, rows, {
+        "title": "测试",
+        "summary": "外放讲解后我去拿水",
+        "media_spans": [{"from": "10:00:01", "to": "10:00:06"}],
+    }, {"model": "m"})
+    assert res["media_spans"] == [{"from": rows[0]["start"], "to": rows[1]["start"]}]
+    assert summary.in_media(rows[0], res["media_spans"])
+    assert summary.in_media(rows[1], res["media_spans"])
+    assert not summary.in_media(rows[2], res["media_spans"])

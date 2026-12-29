@@ -1,6 +1,7 @@
 """A window's engine sentences become rows: the turns already final clipped off, speakers labelled by the diarist, the
 final rows of a span, and how drafts and live analyses line up with them."""
 import datetime as dt
+import inspect
 import logging
 import os
 from dataclasses import dataclass
@@ -220,9 +221,21 @@ def _tracked_parts(segs, x, diarize, trace=None):
         times.extend(bounds)
     if not times or len(x) < SR // 10:
         return {}
+    active_trace = trace
     try:
         bounds = np.asarray(times)
-        tracks = diarize(x, bounds, trace=trace) if trace is not None else diarize(x, bounds)
+        if active_trace is not None:
+            tracks = diarize(x, bounds, trace=active_trace)
+        else:
+            try:
+                sig = inspect.signature(diarize)
+            except (TypeError, ValueError):
+                sig = None
+            if sig and ("trace" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())):
+                active_trace = TrackTrace()
+                tracks = diarize(x, bounds, trace=active_trace)
+            else:
+                tracks = diarize(x, bounds)
     except Exception as exc:
         log.warning("diarization unavailable (%s); using legacy splitting for this piece", type(exc).__name__)
         tracks = None
@@ -232,6 +245,7 @@ def _tracked_parts(segs, x, diarize, trace=None):
                 word["track_top2"] = trace.top2[start + j]
     if tracks is None:
         return {}
+    reviewed = bool(active_trace and active_trace.pyannote_reviewed)
     out = {}
     for i, start in offsets.items():
         g = segs[i]
@@ -245,22 +259,28 @@ def _tracked_parts(segs, x, diarize, trace=None):
                 continue
             new = tracks[start + j]
             if track is not None and new != track:
-                parts.append(dict(_part(g, words[left:j]), track=track))
+                part = dict(_part(g, words[left:j]), track=track)
+                if reviewed:
+                    part["pyannote_reviewed"] = True
+                parts.append(part)
                 left = j
             track = new
         if track is not None:
-            parts.append(dict(_part(g, words[left:]), track=track))
+            part = dict(_part(g, words[left:]), track=track)
+            if reviewed:
+                part["pyannote_reviewed"] = True
+            parts.append(part)
             out[i] = parts
     return out
 
 
 def track_key(g, piece):
-    return (piece, g["track"]) if "track" in g else None
+    return (piece, g["track"]) if "track" in g and not g.get("pyannote_reviewed") else None
 
 
 def group_key(g, piece):
     if "track" in g:
-        return ("track", piece, g["track"])
+        return None if g.get("pyannote_reviewed") else ("track", piece, g["track"])
     if g.get("engine_speaker") and not g.get("music") and not g.get("split"):
         return (piece, g["engine_speaker"])
     return None
@@ -396,12 +416,13 @@ def label(dia, segs: list[dict], vs: list) -> list:
                 p["split"] = k
             out.append(p)
             marks.append(m)
-    if any("track" in g for g in out):
+    keys = [track_key(g, 0) for g in out]
+    if any(k is not None for k in keys):
         names = [g["speaker"] for g in out]
         durations = [(g["end_ms"] - g["start_ms"]) / 1000 for g in out]
-        dia.nid = distinct_tracks(names, durations, [track_key(g, 0) for g in out], dia.nid)
-        for g, name, mark in zip(out, names, marks):
-            if "track" in g:
+        dia.nid = distinct_tracks(names, durations, keys, dia.nid)
+        for g, key, name, mark in zip(out, keys, names, marks):
+            if key is not None:
                 # Confidence is the original voiceprint score, even if this track lost a name conflict.
                 g["speaker"] = name
                 if mark:
