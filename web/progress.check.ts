@@ -128,7 +128,7 @@ const server = await createServer({
         // a device card as a section with its name, for the order on 我的
         if (id.endsWith("/components/DeviceCard.vue"))
           return 'import { h } from "vue"; export default { props: ["d"], render() { return h("section", this.d.device) } }';
-        if (!/\/pages\/(Progress|Import|Me)\.vue$/.test(id))
+        if (!/\/(pages\/(Progress|Import|Me)|components\/MeRow)\.vue$/.test(id))
           return "export default { render: () => null }";
         return compilePage(source, id);
       },
@@ -332,6 +332,7 @@ try {
   app.unmount();
   // 我的: its device cards, recent and folded, keep their places the same way
   const { default: MePage } = await server.ssrLoadModule("/src/pages/Me.vue");
+  const { t } = await server.ssrLoadModule("/src/i18n.ts");
   const rec = (device: string, audio_end: string) => ({
     device,
     audio_start: audio_end,
@@ -349,7 +350,8 @@ try {
   });
   const me = node("root");
   const meApp = renderer.createApp(MePage);
-  meApp.component("RouterLink", { template: "", render: () => null });
+  const link = { render(this: any) { return h("a", this.$slots.default?.()); } };
+  meApp.component("RouterLink", link);
   meApp.mount(me);
   await new Promise((resolve) => setTimeout(resolve, 0));
   await nextTick();
@@ -370,7 +372,34 @@ try {
   await nextTick();
   assert.deepEqual(meOrder(), ["LR-N4-0001", "LR-P3-0002", "LR-X1-0003", "LR-X1-0004"]);
   assert.equal(memoryRequests, 0, "no memory queries when disabled");
+  // a browser: the server it is connected to, a phone to connect, and what the server keeps set here
+  const has = (root: Node, key: string, id: string) => findAll(root, key).some((n) => n.props["data-testid"] === id);
+  assert.match(text(me), /example\.test/);
+  assert.ok(has(me, "section", "me-server"));
+  assert.ok(text(me).includes(t("me.connect")));
+  assert.ok(!text(me).includes(t("me.settings")));
   meApp.unmount();
+  // the app: its answer to the page brings the account card and the rows to its own pages, instead of the server's card
+  // and the settings it has itself
+  const posted: string[] = [];
+  Object.assign(globalThis, { AllDayRec: { postMessage: (m: string) => posted.push(m) } });
+  const inApp = node("root");
+  const appPage = renderer.createApp(MePage);
+  appPage.component("RouterLink", link);
+  appPage.mount(inApp);
+  await tick();
+  assert.deepEqual(posted, ["account-summary"]);
+  (globalThis as any).__alldayrecAccount({ mode: "managed", label: "Example Person", method: "Example ID" });
+  await nextTick();
+  assert.match(text(inApp), /Example Person/);
+  assert.ok(text(inApp).includes(`${t("me.mode.managed")} · Example ID`));
+  assert.ok(!has(inApp, "section", "me-server"));
+  assert.ok(!has(inApp, "div", "me-audio-retention") && !has(inApp, "div", "me-clear-voiceprints"));
+  for (const id of ["me-account", "me-data", "me-settings"])
+    findAll(inApp, "button").find((n) => n.props["data-testid"] === id)!.props.onClick();
+  assert.deepEqual(posted.slice(1), ["account", "data", "settings"]);
+  appPage.unmount();
+  delete (globalThis as any).AllDayRec;
 } finally {
   await server.close();
 }
