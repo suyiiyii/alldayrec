@@ -12,9 +12,11 @@ from fastapi import HTTPException
 from alldayrec import bank
 from alldayrec import core
 from alldayrec import db
-from alldayrec import routes_audio
+from alldayrec import audio_window
 from alldayrec import routes_speakers
-from alldayrec.routes_speakers import apply_rename, check_name, enroll, keep_undo, rename, speaker_undo
+from alldayrec.people import apply_rename, keep_undo
+from alldayrec.routes_speakers import check_name, rename, speaker_undo
+from alldayrec.voice_learning import enroll
 
 A, B, C = np.eye(4)[0], np.eye(4)[1], np.array([0.5, np.sqrt(0.75), 0, 0])  # C: 0.5 from A, a third person
 
@@ -44,7 +46,7 @@ def store(tmp_path, monkeypatch):
 
     async def cut(start, end, fmt, device=None):  # int16 audio that says which sentence it is
         return np.frombuffer(start.ljust(24).encode(), np.int16)
-    monkeypatch.setattr(routes_audio, "cut", cut)
+    monkeypatch.setattr(audio_window, "cut", cut)
     monkeypatch.setitem(core.state, "embed", lambda x: SAID[x.tobytes().decode().strip()])
 
 
@@ -234,7 +236,7 @@ def test_music_row_given_to_someone(store):
     anyio.run(rename, c, {"from": "S1", "to": "张三"})
     was = ledger()
     with pytest.raises(HTTPException):
-        apply_rename(c, "S?", "张三")  # every S? row of it at once: no
+        anyio.run(rename, c, {"from": "S?", "to": "张三"})  # every S? row of it at once: no
     for bad in ("张\n三", "张三\x07"):  # a name goes into the prompts and the engines (db.hotwords): one line
         with pytest.raises(HTTPException):
             anyio.run(rename, c, {"from": "张三", "to": bad})

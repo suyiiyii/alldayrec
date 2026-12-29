@@ -3,17 +3,10 @@
 rename (POST /api/speakers/undo)."""
 import datetime as dt
 import json
-import re
 from fastapi import APIRouter, HTTPException
 
-from alldayrec import bank
-from alldayrec import db
-from alldayrec import speakers
-from alldayrec import ws
-from alldayrec.conversations import IGNORE
-from alldayrec.core import conversation_rows, find_conversation, queue_summary, state
-from alldayrec.routes_speakers import apply_rename, enroll_soon, keep_undo
-from alldayrec.tenant import T
+from alldayrec import db, people
+from alldayrec.core import find_conversation
 
 router = APIRouter()
 
@@ -90,31 +83,9 @@ async def sentence_speaker(sid: str, body: dict):
     summary. A named person's voice is learnt from it after the answer (enroll); 我 and S<n> teach nothing here. A row
     heard as music (S?: always the row alone) given to someone is a voice: its music flag goes, the undo puts it back."""
     c, r = sentence(sid, body.get("conv"))
-    frm, to = r.get("speaker") or "", (body.get("to") or "").strip()
-    _, to = db.resolve_voice(body.get("conv") or c["id"], to)
-    if not to or to == "S?" or len(to) > 20 or not to.isprintable() or to == frm:
-        raise HTTPException(400, "bad name")
-    if frm in c["participants"] and sum(x.get("speaker") == frm for x in conversation_rows(c)) == 1:
-        res, rows, before = apply_rename(c["id"], frm, to)
-        after = res["participants"]
-    else:
-        after = c["participants"] + ([to] if to not in c["participants"] and to not in IGNORE else [])
-        keys = (f"{c['id']}|{frm}", f"{c['id']}|{to}")
-        with db.tx() as t:  # undo_rename's shape: the voices and pins as they are (unchanged), put back as they were
-            before = {"conv": c["id"], "from": frm, "to": to, "participants": c["participants"], "after": after, "hints": None,
-                      "rows": [r["rowid"]], "music": [r["rowid"]] if r.get("music") else [],
-                      "voices": [tuple(v) for v in t.execute("SELECT * FROM voices WHERE conv = ? AND label IN (?, ?)", (c["id"], frm, to))],
-                      "apart": [tuple(v) for v in t.execute("SELECT voice, grp FROM apart WHERE voice IN (?, ?)", keys)]}
-            t.execute("UPDATE sentences SET speaker = ?, music = NULL WHERE rowid = ?", (to, r["rowid"]))
-            t.execute("UPDATE conversations SET participants = ? WHERE id = ?", (json.dumps(after, ensure_ascii=False), c["id"]))
-            if frm != "我" and not speakers.ANON.fullmatch(frm):  # what it taught the people bank as frm (bank.py)
-                before["enrolled"] = bank.forget(t, frm, [r["rowid"]])
-        bank.sync(frm)
-        if after != c["participants"]:
-            T().speakers["at"] = 0.0
-        queue_summary({**c, "participants": after}, keep=True)
-        learn = to != "我" and not re.fullmatch(r"S\d+", to) and state.get("embed")
-        rows = [{**r, "conv": c["id"], "music": None}] if learn and db.seconds(r) >= bank.LEARN_MIN_S else []
-        ws.note(f"对话 {c['start'][11:19]}：{r['start'][11:19]} 这一句 {frm} 改为 {to}", "state")
-    await enroll_soon(to, rows)
-    return {"speaker": to, "participants": after, "voiceprints": len(rows), "undo": keep_undo([before])}
+    try:
+        return await people.rename_sentence(c, r, body.get("conv"), (body.get("to") or "").strip())
+    except people.UnknownConversation as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except people.InvalidRename as exc:
+        raise HTTPException(400, str(exc)) from exc

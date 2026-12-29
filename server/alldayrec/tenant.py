@@ -122,7 +122,7 @@ class Tenant:
     local_terms: dict = field(default_factory=dict)
     local_terms_until: float = 0.0
     hotwords: dict = field(default_factory=lambda: {"at": 0.0, "words": []})  # db.hotwords, a few seconds old at most
-    undo: dict = field(default_factory=dict)        # renames that can be taken back, by undo id (routes_speakers.keep_undo)
+    undo: dict = field(default_factory=dict)        # renames that can be taken back, by undo id (people.keep_undo)
     requests: dict = field(default_factory=dict)    # its HTTP requests this minute by (method, route, status): (ms, bytes) each (perf)
     mcp_gate: threading.Condition = field(default_factory=threading.Condition)  # atomic liveness check + execution leases, in workers
     mcp_active: dict = field(default_factory=dict)  # active calls by link id; concurrent readers share the gate

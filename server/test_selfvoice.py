@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from alldayrec import core
 from alldayrec import db
 from alldayrec import device_pipeline
-from alldayrec import routes_audio
+from alldayrec import audio_window
 from alldayrec import routes_voices
 from alldayrec import selfvoice as sv
 from alldayrec import tenant
@@ -115,7 +115,7 @@ def test_card_round_trip(tmp_path, monkeypatch):
     async def cut(start, end, fmt, device=None):
         n = int((dt.datetime.fromisoformat(end) - dt.datetime.fromisoformat(start)).total_seconds() * SR)
         return (np.ones(n) * amp[start]).astype(np.int16)
-    monkeypatch.setattr(routes_audio, "cut", cut)
+    monkeypatch.setattr(audio_window, "cut", cut)
     monkeypatch.setitem(core.state, "embed", lambda x: local_noisy(ME) if x.max() > 2000 else local_noisy(FR))
     monkeypatch.setattr(ws, "broadcast", lambda m: anyio.sleep(0))
     with db.tx() as t:

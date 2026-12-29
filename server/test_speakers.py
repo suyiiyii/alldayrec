@@ -4,7 +4,8 @@ other voices folded."""
 import anyio
 import numpy as np
 
-from alldayrec import db
+from alldayrec import audio_window, db, voice_learning
+from alldayrec.people import conv_start
 from alldayrec import routes_speakers
 from alldayrec import speakers
 
@@ -46,7 +47,7 @@ def test_minor_voices_fold(tmp_path):
           voice("c20261005100004", "S2", -B, speech_s=60), voice("c20261005100005", "S1", -B, speech_s=60)]  # 120 s: folded
     with db.tx() as t:
         for v in vs:
-            db.insert_conversation(t, {"id": v["conv"], "start": routes_speakers.conv_start(v["conv"]), "end": routes_speakers.conv_start(v["conv"]),
+            db.insert_conversation(t, {"id": v["conv"], "start": conv_start(v["conv"]), "end": conv_start(v["conv"]),
                                        "participants": [v["label"]], "sentences": 1, "speech_s": v["speech_s"]})
         db.insert_voices(t, [{**v, "e": np.array(v["e"])} for v in vs])
     people = anyio.run(routes_speakers.speaker_list)
@@ -64,7 +65,7 @@ def test_live_voices_keep_their_recorder(tmp_path):
     convs = [("c20261005100000", "rec-a"), ("c20261005100001", "rec-b"), ("c20260930100000", None)]  # None: before 10-02
     with db.tx() as t:
         for cid, dev in convs:
-            db.insert_conversation(t, {"id": cid, "start": routes_speakers.conv_start(cid), "end": routes_speakers.conv_start(cid),
+            db.insert_conversation(t, {"id": cid, "start": conv_start(cid), "end": conv_start(cid),
                                        "participants": ["S1", "张三"], "sentences": 2, "speech_s": 9.0, "device": dev})
         vs = [v | {"device": "live"} for cid, _ in convs for v in (voice(cid, "S1", A), voice(cid, "张三", B))]
         vs += [voice("h1", "张三", B) | {"device": "mic-x"}, voice("h2", "S1", C) | {"device": "mic-y"}]  # history: no conversation
@@ -88,10 +89,10 @@ def test_live_writers_take_the_recorder(monkeypatch):
 
     async def cut(a, b, fmt, device=None):
         return np.zeros(16000, np.int16)
-    monkeypatch.setattr(routes_speakers.routes_audio, "cut", cut)
+    monkeypatch.setattr(audio_window, "cut", cut)
     monkeypatch.setitem(core.state, "embed", lambda x: np.ones(4) / 2)
     rs = [{"start": "2026-10-05T10:00:00", "end": "2026-10-05T10:00:03", "speaker": "S1", "text": "x"}]
-    v = anyio.run(routes_speakers.label_voice, {"id": "c20261005100000", "device": "rec-a"}, "S1", rs)
+    v = anyio.run(voice_learning.label_voice, {"id": "c20261005100000", "device": "rec-a"}, "S1", rs)
     assert v["device"] == "rec-a"
     assert late_merge.voice_record("c20261005100000", "S1", np.ones(4) / 2, rs, "rec-b")["device"] == "rec-b"
 

@@ -11,7 +11,7 @@ from starlette.testclient import TestClient
 from alldayrec import core
 from alldayrec import db
 from alldayrec import mcp_server
-from alldayrec import routes_audio
+from alldayrec import audio_window
 from alldayrec import routes_sentences
 from alldayrec import server
 from alldayrec import split
@@ -45,7 +45,7 @@ def store(tmp_path, monkeypatch):
     async def audio(start, end, fmt, device=None):
         cut.append((start, device))
         return np.zeros(1600, np.int16)
-    monkeypatch.setattr(routes_audio, "cut", audio)
+    monkeypatch.setattr(audio_window, "cut", audio)
     monkeypatch.setitem(core.state, "embed", lambda x: np.array([0.0, 1, 0, 0]))
     return cut
 

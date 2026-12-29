@@ -6,7 +6,7 @@ import anyio
 import pytest
 from fastapi import HTTPException
 
-from alldayrec import core, db, profiles, routes_api, routes_speakers, summaries, summary, ws
+from alldayrec import core, db, profiles, routes_api, summaries, summary, voice_learning, ws
 
 
 class Done(Exception):
@@ -126,7 +126,7 @@ def test_voiceprints_skip_lines_played_aloud(store, monkeypatch, on):
     c, rows = conversation()
     db.put_summary({"conversation": c["id"], "status": "done", "media_spans": [{"from": rows[0]["start"], "to": rows[1]["start"]}],
                     "broadcast_spans": [{"from": rows[4]["start"], "to": rows[4]["start"]}]})
-    got = [r["id"] for r in routes_speakers.learnable(c["id"], "张三", rows)]
+    got = [r["id"] for r in voice_learning.learnable(c["id"], "张三", rows)]
     assert got == (["r2", "r3", "r5"] if on else [r["id"] for r in rows])
 
 

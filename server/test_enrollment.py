@@ -9,7 +9,7 @@ import anyio
 import numpy as np
 import pytest
 
-from alldayrec import core, db, routes_audio, routes_speakers, routes_voices, selfvoice, summaries, summary, tenant, ws
+from alldayrec import audio_window, bank, core, db, people, routes_speakers, routes_voices, selfvoice, summaries, summary, tenant, voice_learning, ws
 
 SR = 16000
 VOICE = np.array([1.0, 0, 0, 0])
@@ -29,7 +29,7 @@ def audio_store(tmp_path, monkeypatch):
         n = round((dt.datetime.fromisoformat(end) - dt.datetime.fromisoformat(start)).total_seconds() * SR)
         return (3000 * np.sin(2 * np.pi * 180 * np.arange(n) / SR)).astype(np.int16)
 
-    monkeypatch.setattr(routes_audio, "cut", cut)
+    monkeypatch.setattr(audio_window, "cut", cut)
     monkeypatch.setitem(core.state, "embed", lambda x: VOICE.copy())
     return cuts
 
@@ -142,7 +142,7 @@ def test_single_sample_can_be_confirmed_as_me(audio_store, monkeypatch, duration
     result = anyio.run(routes_speakers.speaker_name, {"group": other[0]["id"], "name": "我", "all": True})
     assert result["learned"] and result["renamed"] == 1
     assert [g["name"] for g in anyio.run(routes_speakers.speaker_list)["cards"]] == ["我"]
-    assert np.allclose(next(iter(routes_speakers.owner_bank().values())), VOICE)
+    assert np.allclose(next(iter(bank.owner_bank().values())), VOICE)
 
 
 @pytest.mark.parametrize("durations,learned", [([4.9, 4.9], False), ([2.0] * 4, False), ([5.0, 5.0], True),
@@ -160,22 +160,20 @@ def test_total_sentence_seconds_gate_learning_me(audio_store, monkeypatch, durat
 
 
 def test_missing_audio_does_not_reduce_total_sentence_seconds(audio_store, monkeypatch):
-    from fastapi import HTTPException
-
     c, rows = sample([8.0, 7.0, 6.0, 5.0, 4.0])
-    cut = routes_audio.cut
+    cut = audio_window.cut
 
     async def partial(start, end, fmt, device=None):
         if start == rows[0]["start"]:
-            raise HTTPException(404, "synthetic missing audio")
+            raise audio_window.NoRecording("synthetic missing audio")
         return (await cut(start, end, fmt, device))[:SR]  # each available cut returns only one second
 
-    monkeypatch.setattr(routes_audio, "cut", partial)
+    monkeypatch.setattr(audio_window, "cut", partial)
     voices_round(monkeypatch)
     v, = db.voices()
     assert v["k"] == 3 and v["speech_s"] == 30.0
     assert len(audio_store) == 3 and v["clip_start"] != rows[0]["start"]
-    assert routes_speakers.learn_me("我", [routes_speakers.voice_of(c["id"], "S1")], [{"conv": c["id"]}])["learned"]
+    assert voice_learning.learn_me("我", [voice_learning.voice_of(c["id"], "S1")], [{"conv": c["id"]}])["learned"]
 
 
 def test_fragment_voices_keep_merge_suggestions_and_previews(audio_store, monkeypatch):
@@ -240,7 +238,7 @@ def test_later_media_summary_keeps_enrollment(audio_store, monkeypatch, confirm)
     assert [tuple(r) for r in db.conn().execute("SELECT * FROM voices")] == before
     assert (core.owner_npz().read_bytes() if confirm else None) == owner
     assert (db.kv("selfvoice") or {}).get("card") is None
-    assert all(v["media"] for v in routes_speakers.classified_voices())
+    assert all(v["media"] for v in people.classified_voices())
     assert bool(anyio.run(routes_speakers.speaker_list)["cards"]) == confirm
     assert bool(anyio.run(routes_speakers.speaker_list, True)["cards"]) != confirm
 
@@ -284,14 +282,14 @@ def test_self_rule_uses_total_sentence_seconds(audio_store, monkeypatch):
 
 def test_self_none_counts_only_finished_non_media_conversations_off_loop(audio_store, monkeypatch):
     loop_thread, calls = threading.get_ident(), []
-    classify = routes_speakers.classified_voices
+    classify = people.classified_voices
 
     def checked(convs=None):
         calls.append(threading.get_ident())
         assert calls[-1] != loop_thread, "classification must not block the event loop"
         return classify(convs)
 
-    monkeypatch.setattr(routes_speakers, "classified_voices", checked)
+    monkeypatch.setattr(people, "classified_voices", checked)
     for hour, status in ((9, "done"), (11, "failed"), (13, "pending"), (15, None), (17, "media")):
         sample([6.0] * 4, status, hour)
     db.put_kv("selfvoice", {"first_at": (dt.datetime.now() - dt.timedelta(days=2)).isoformat()})

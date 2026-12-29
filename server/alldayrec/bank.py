@@ -12,12 +12,14 @@ by renames before the filter) is learnt again from the name's voices; without --
     python -m alldayrec.bank relearn <live.db> --apply    then restart the server: the diarists load the bank at start
     python -m alldayrec.bank relearn --tenant ID [--apply]    the tenant's store; BG_GATE by its "sound" (tenants.json)
 """
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
 
 from alldayrec import cluster, db, sounds, speakers, tenant
+from alldayrec.core import owner_npz
 from alldayrec.diarist import OWNER_MIN, _rows
 from alldayrec.tenant import T
 
@@ -32,6 +34,25 @@ SAMPLES = 5
 # A sentence teaches the bank from this long on (shorter ones are still named: diarist.MIN_DUR). 1.5, 2 and 3 s
 # replayed the same; 2 s voiceprints are the steadier.
 LEARN_MIN_S = 2.0
+
+
+def save_owner(bank: dict[str, np.ndarray]):
+    """我's voiceprint, whole or not at all (a restart loads it like a hand-made one); the pipelines take it from their
+    next conversation on (device_pipeline: T().owner). No centroid left: no file, nobody is 我."""
+    if bank:
+        tmp = T().data / "owner-redimnet2.tmp.npz"
+        np.savez(tmp, **bank)
+        os.replace(tmp, owner_npz())
+    else:
+        owner_npz().unlink(missing_ok=True)
+    T().owner = bank
+
+
+def owner_bank() -> dict[str, np.ndarray]:
+    if not owner_npz().exists():
+        return {}
+    with np.load(owner_npz()) as z:
+        return dict(z)
 
 
 def unit(v) -> np.ndarray:

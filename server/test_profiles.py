@@ -12,7 +12,8 @@ from fastapi import HTTPException
 from alldayrec import db
 from alldayrec import profiles
 from alldayrec import summary
-from alldayrec.routes_speakers import alias_set, make_profile, mentions, person, profile_inputs, rename
+from alldayrec.person_profiles import make_profile, mentions, profile_inputs
+from alldayrec.routes_speakers import alias_set, person, person_profile, rename
 from alldayrec import tenant
 
 T = "2026-10-05T10:00:"
@@ -159,7 +160,7 @@ def test_v2_profile_void_after_a_relabel(monkeypatch):
     anyio.run(rename, "c4", {"from": "我", "to": "S9"})  # c4's other voice was someone else, not me
     assert anyio.run(person, "张三")["profile"] is None, "made on labels since changed: void"
     with pytest.raises(HTTPException) as e:
-        anyio.run(make_profile, "S1")
+        anyio.run(person_profile, "S1")
     assert e.value.status_code == 400, "no profile of an unnamed voice"
     tenant.T().persona_v2 = False  # off: the stored profile is shown as it is, the next one made as before
     assert anyio.run(person, "张三")["profile"]["prompt_version"] == profiles.PROMPT_VERSION_V2
@@ -173,7 +174,7 @@ def test_v2_no_call_without_evidence(monkeypatch):
     with db.tx() as t:
         t.execute("UPDATE summaries SET body = json_set(body, '$.status', 'pending') WHERE conversation IN ('c1', 'c4')")
     with pytest.raises(HTTPException) as e:
-        anyio.run(make_profile, "张三")
+        anyio.run(person_profile, "张三")
     assert e.value.status_code == 422
 
 

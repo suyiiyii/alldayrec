@@ -105,7 +105,7 @@ def day(man: dict) -> list[list[tuple[int, str, float]]]:
 def run(pack: Path) -> dict:
     """Every rate of the day, in points."""
     from alldayrec import infer
-    from alldayrec.routes_speakers import ENROLL
+    from alldayrec.voice_learning import ENROLL
     infer.fetch()
     infer.check()
     embed = infer.embedder()

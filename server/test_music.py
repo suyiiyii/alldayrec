@@ -331,17 +331,17 @@ def test_score():
 def test_enroll_skips_music(tmp_path, monkeypatch):
     """A rename or a one-sentence fix teaches a name from its rows: never from one heard as music."""
     import anyio
-    from alldayrec import core, routes_speakers
+    from alldayrec import audio_window, core, voice_learning
     db.open_db(tmp_path / "t.db")
     cut = []
 
     async def fake_cut(a, b, fmt, device=None):
         cut.append(a)
         return np.zeros(SR, np.int16)
-    monkeypatch.setattr(routes_speakers.routes_audio, "cut", fake_cut)
+    monkeypatch.setattr(audio_window, "cut", fake_cut)
     monkeypatch.setitem(core.state, "embed", lambda x: np.ones(4) / 2)
     row = lambda s, **k: dict(id=str(s), start=f"2026-10-25T10:00:0{s}", end=f"2026-10-25T10:00:0{s + 2}", speaker="甲", **k)
     with db.tx() as t:  # learnt only while the sentence bears the name (bank.learn)
         db.insert_sentences(t, [row(1), row(4)])
-    anyio.run(routes_speakers.enroll, "甲", [row(1, music=1), row(4)])
+    anyio.run(voice_learning.enroll, "甲", [row(1, music=1), row(4)])
     assert cut == ["2026-10-25T10:00:04"] and db.people()["甲"][0] == 1

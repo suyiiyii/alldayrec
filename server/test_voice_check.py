@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from fastapi import HTTPException
 
-from alldayrec import bank, core, db, routes_audio, routes_speakers, routes_voices, selfvoice
+from alldayrec import bank, core, db, audio_window, people, routes_voices, selfvoice
 
 E = np.eye(8)
 ME, P = E[0], E[1]
@@ -55,9 +55,9 @@ def store(tmp_path, monkeypatch):
 
     async def cut(start, end, fmt, device=None):  # the sentence's start, then a second of tone: loud enough for a level
         return np.frombuffer(start.ljust(24).encode() + (3000 * np.sin(np.arange(SR) / 5)).astype(np.int16).tobytes(), np.int16)
-    monkeypatch.setattr(routes_audio, "cut", cut)
+    monkeypatch.setattr(audio_window, "cut", cut)
     monkeypatch.setitem(core.state, "embed", lambda x: SAID[x[:12].tobytes().decode().strip()])
-    routes_speakers.save_owner({"self": ME.astype(np.float32)})
+    bank.save_owner({"self": ME.astype(np.float32)})
     with db.tx() as t:  # P, taught from a conversation of its own
         db.conn().execute("INSERT INTO enrolled VALUES ('P', 'c-old', 1, 1, ?)", (db.blob(P),))
         bank.recompute(t, "P")
@@ -150,8 +150,8 @@ def test_names_the_user_gave_not_asked(store, monkeypatch):
     """A label the user named is not the diarist's to check (c) nor asked as 我 (a), though it taught nothing."""
     cp, cq = conv(1, "S1", near(P, 0.9)), conv(2, "S1", near(ME, 0.68))
     embed = core.state.pop("embed")  # nothing learnt: no recording to learn from
-    routes_speakers.apply_rename(cp, "S1", "P")
-    routes_speakers.apply_rename(cq, "S1", "Q")
+    people.apply_rename(cp, "S1", "P")
+    people.apply_rename(cq, "S1", "Q")
     core.state["embed"] = embed
     assert [r[0] for r in db.conn().execute("SELECT conv FROM enrolled")] == ["c-old"]
     anyio.run(routes_voices.check_round)

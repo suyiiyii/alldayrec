@@ -21,7 +21,7 @@ from alldayrec import todo_auto
 from alldayrec import todo_gate
 from alldayrec import ws
 from alldayrec.core import all_conversations, conversation_rows, queue_summary, tag_counts
-from alldayrec.routes_speakers import make_profile
+from alldayrec.person_profiles import make_profile
 from alldayrec.tenant import T
 
 log = logging.getLogger("live")
