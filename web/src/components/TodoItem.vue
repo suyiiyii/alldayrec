@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localYmd } from "../lib/time";
 // One of my todos in two lines: what, then where it came from (the sentence, whom it is to, the conversation, the
 // time said); a tap opens the transcript at that sentence. On a phone a swipe left of 60 px marks it done. Under it
 // a sentence that suggests it is done (a hint: it opens that sentence, × undoes the hint) and, for the same todo said
@@ -24,7 +25,7 @@ const context = computed(() =>
     t.with?.length &&
       tr(t.to ? "todoItem.promised" : "todoItem.with", { who: speakerList(t.with) }),
     t.title ? cut(t.title, 12) : t.start && tr("todoItem.conv", { t: hhmm(t.start) }),
-    t.at && (archived.value || t.stale ? t.at.slice(0, 10) + " " + hhmm(t.at) : hhmm(t.at)),
+    t.at && (archived.value || t.stale ? localYmd(t.at) + " " + hhmm(t.at) : hhmm(t.at)),
   ]
     .filter(Boolean)
     .join(" · "),

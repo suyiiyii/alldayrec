@@ -27,7 +27,7 @@ import {
 } from "../lib/api";
 import { t } from "../i18n";
 import { hasNative, inApp, openNative } from "../lib/app";
-import { loadCalendar, today as todayOf } from "../lib/calendar";
+import { loadCalendar, localYmd } from "../lib/calendar";
 import { useHeaderFollow } from "../lib/headerFollow";
 import { useLive } from "../lib/live";
 import { recordingNow } from "../lib/progress";
@@ -40,10 +40,10 @@ const GAP_MS = 5 * 60 * 1000; // a quiet stretch this long gets a mark, so conve
 const CATCHUP_MS = 2 * 60 * 1000; // final rows this far short of a device's drafts (or newest audio): a backlog being finalized
 const route = useRoute(),
   router = useRouter();
-const today = computed(todayOf);
-const day = computed(() => (route.query.day as string | undefined) || today.value);
-const { live, rows, partials, convs, status, lives, ready, going, connected, doneTo, reload } =
-  useLive(day, true);
+const selected = computed(() => route.query.at ? localYmd(String(route.query.at)) : String(route.query.day || ""));
+const { live, rows, partials, convs, status, lives, ready, going, connected, doneTo, reload, shownDay: day, clock } =
+  useLive(selected, true);
+const today = computed(() => clock.value.day);
 const now = computed(() => recordingNow(status.value?.devices ?? []));
 const said = computed(() => new Set(Object.values(partials.value))); // the sentences being said now
 // the summary card while a conversation goes on; with none, the idle card under the captions says what the
@@ -52,7 +52,7 @@ const side = computed(() => live.value && going.value);
 const idle = computed(() => live.value && ready.value && !going.value && !said.value.size);
 const framed = window.top !== window.self; // the captions inside /record
 const last = computed(() =>
-  convs.value.reduce<Conversation | null>((a, c) => (a && a.end > c.end ? a : c), null),
+  convs.value.reduce<Conversation | null>((a, c) => (a && Date.parse(a.end) > Date.parse(c.end) ? a : c), null),
 );
 const hit = ref("");
 const follow = ref(true);
@@ -74,8 +74,8 @@ const catchups = computed(() =>
     if (!from || imported.value.has(d.device)) return [];
     const to =
       rows.value
-        .filter((r) => r.state === "draft" && r.source === d.device && r.start >= from)
-        .reduce<string | null>((a, r) => (a && a < r.start ? a : r.start), null) ?? d.received_to;
+        .filter((r) => r.state === "draft" && r.source === d.device && Date.parse(r.start) >= Date.parse(from))
+        .reduce<string | null>((a, r) => (a && Date.parse(a) < Date.parse(r.start) ? a : r.start), null) ?? d.received_to;
     if (!to || (!d.hold && +new Date(to) - +new Date(from) <= CATCHUP_MS)) return [];
     const kb = d.hw?.backlog_kb,
       eta = d.hold ? d.hw?.backlog_eta_s : d.eta_s;
@@ -120,7 +120,7 @@ const timeline = computed(() => {
     })),
     ...convs.value.map((c) => ({ s: c.end, it: { k: "conv", key: "c" + c.id, c } as Item })),
     ...catchups.value,
-  ].sort((a, b) => (a.s < b.s ? -1 : a.s > b.s ? 1 : 0)); // stable: a divider stays after rows starting at its end
+  ].sort((a, b) => Date.parse(a.s) - Date.parse(b.s)); // stable: a divider stays after rows starting at its end
   const out: Item[] = [];
   let lastEnd = 0;
   for (const { s, it } of ev) {
@@ -302,7 +302,7 @@ async function toAt() {
   clearTimeout(atWait);
   await nextTick();
   jump(best);
-  void router.replace({ query: { ...route.query, at: undefined } });
+  void router.replace({ query: { ...route.query, day: localYmd(at), at: undefined } });
 }
 watch(() => ready.value && route.query.at && timeline.value.length, () => void toAt(), { immediate: true });
 // scrub: from the rail, at once and nothing lit (lighting a row paints the whole day's list again, at every stop)

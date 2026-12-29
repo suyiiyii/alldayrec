@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localStamp } from "../lib/time";
 import { onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import { t } from "../i18n";
 import { convPath, get, onSessionEnd } from "../lib/api";
@@ -60,7 +61,7 @@ function sourceLink(source: Evidence) {
   const at = evidenceTime(source);
   return { path: convPath(source.conversation), query: at ? { at } : {} };
 }
-const timeLabel = (iso: string) => iso.slice(0, 16).replace("T", " ");
+const timeLabel = (iso: string) => localStamp(iso).slice(0, 16);
 </script>
 
 <template>

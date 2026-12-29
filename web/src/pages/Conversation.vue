@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localStamp, localYmd } from "../lib/time";
 // One conversation: its title, time and people, its tags and sound tags (SoundTags, each with 不对), then two tabs. 摘要 (the default): how much recording it rests on, the
 // summary (one sentence since prompt v11, the lead), topics with their points (a tap on a title folds it), todos,
 // decisions, each person's points, 让 AI 做的事 (folded under its heading); speaker labels in what the model wrote read
@@ -406,7 +407,7 @@ async function regen() {
 const made = computed(() =>
   s.value?.model
     ? t(s.value.via === "live" ? "conv.madeLive" : "conv.made", {
-        at: (s.value.created_at ?? "").slice(5, 16).replace("T", " "),
+        at: localStamp(s.value.created_at ?? "").slice(5, 16),
         model: s.value.model,
       })
     : "",
@@ -494,7 +495,7 @@ function edit(label: string) {
         {{ s?.status === "done" ? s.title || t("conv.untitled") : t("conv.at", { t: hhmm(c.start_local ?? c.start) }) }}
       </h1>
       <div class="muted meta">
-        {{ dayLabel((c.start_local ?? c.start).slice(0, 10)) }} {{ hhmm(c.start_local ?? c.start) }}–{{ hhmm(c.end_local ?? c.end) }} ·
+        {{ dayLabel(localYmd(c.start)) }} {{ hhmm(c.start) }}–{{ hhmm(c.end) }} ·
         {{ t("common.min", { n: minutes(c) }) }}
         <span v-if="c.timezone_warning"> · {{ t("convItem.timezoneWarning") }}</span>
       </div>
@@ -649,7 +650,7 @@ function edit(label: string) {
         </button>
         <p v-if="noteError" class="bad" role="alert" :title="noteDetail">{{ noteError }}</p>
         <div v-for="(f, i) in c.feedback" :key="i" class="muted said">
-          {{ f.at.slice(5, 16).replace("T", " ") }} {{ f.text }}
+          {{ localStamp(f.at).slice(5, 16) }} {{ f.text }}
         </div>
       </section>
 

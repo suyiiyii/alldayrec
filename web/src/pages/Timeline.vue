@@ -10,6 +10,7 @@ import Icon from "../components/Icon.vue";
 import LiveCard from "../components/LiveCard.vue";
 import RecapCard from "../components/RecapCard.vue";
 import SelfVoice from "../components/SelfVoice.vue";
+import { localStamp } from "../lib/time";
 import SoundBar from "../components/SoundBar.vue";
 import Skeleton from "../components/Skeleton.vue";
 import UpdatingBar from "../components/UpdatingBar.vue";
@@ -39,7 +40,7 @@ import {
 } from "../lib/api";
 import { answerParts, answerView, recallAnswer, rememberAnswer, type AskResult } from "../lib/ask";
 import { hasNative, inApp, openNative, stage } from "../lib/app";
-import { calendar, dayLabel, loadCalendar, shiftDay, today } from "../lib/calendar";
+import { calendar, dayLabel, loadCalendar, shiftDay, today, useCalendarClock, localDayBoundsUtc, localYmd } from "../lib/calendar";
 import { useHeaderFollow } from "../lib/headerFollow";
 import { clearTimelineSnapshot, readTimelineSnapshot, resolveScope, writeTimelineSnapshot } from "../lib/snapshot";
 import { recentDue } from "../lib/todos";
@@ -121,7 +122,14 @@ const next = computed(() =>
       )
     : null,
 );
-const yesterday = computed(() => shiftDay(today(), -1));
+const { clock } = useCalendarClock();
+const yesterday = computed(() => shiftDay(clock.value.day, -1));
+watch(clock, () => {
+  recaps.value = {};
+  gaps.value = {};
+  seen.value = "";
+  void init();
+});
 
 // 问 AI: the words in the search box (or the sheet's) as a question (POST /api/ask, 10-30 s); [c…] in the answer link
 // to the conversation, [c… HH:MM:SS] to that sentence in its transcript. The answer is kept for the tab: back from a
@@ -221,7 +229,7 @@ function talkFailed(why: string, mic: boolean) {
 // there till the page is full or nothing is left
 async function search(before: string, beforeId = "") {
   const out: Conversation[] = [];
-  let b = before || (day.value ? shiftDay(day.value, 1) : "");
+  let b = before || (day.value ? localDayBoundsUtc(day.value).to : "");
   for (;;) {
     const [cs, h] = await getWithHeaders<Conversation[]>("/api/search", {
       q: q.value,
@@ -229,13 +237,15 @@ async function search(before: string, beforeId = "") {
       ...(sound.value && { sound: sound.value }),
       ...(q.value && { sort: sort.value }),
       before: b,
-      ...(q.value || tag.value || sound.value ? {} : { sources: "true", before_id: beforeId }),
+      before_id: beforeId,
+      ...(q.value || tag.value || sound.value ? {} : { sources: "true" }),
       limit: String(PAGE - out.length),
     });
     out.push(...cs);
     const to = h.get("X-Searched-To");
     if (!to || out.length >= PAGE) return out;
     b = to;
+    beforeId = h.get("X-Searched-Id") ?? "";
   }
 }
 // the filters into the URL, which loads the list (below)
@@ -325,25 +335,24 @@ const feed = (g: (typeof days.value)[number]) =>
       c: null,
       gap: s,
     })),
-  ].sort((a, b) => (a.at < b.at ? 1 : -1));
+  ].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 // each past day's recap, asked once as the day comes into the list (null: none, or still on its way); its silent
 // stretches too, today's again with each reload of the list
 watch(days, (ds) => {
   if (q.value || tag.value || sound.value) return;
-  const zone = accountZone.value;
+  const currentGaps = gaps.value, currentRecaps = recaps.value;
   for (const { day: d } of ds)
-    if (d === today() || !(d in gaps.value))
-      get<PhoneSpan[]>("/api/phone-spans", { since: d, until: shiftDay(d, 1) })
-        .then((ss) => {
-          if (accountZone.value === zone)
-            gaps.value[d] = ss.filter((s) => s.kind === "mic" && (s.from_local ?? s.from).startsWith(d));
-        })
+    if (d === today() || !(d in gaps.value)) {
+      const { from, to } = localDayBoundsUtc(d);
+      get<PhoneSpan[]>("/api/phone-spans", { since: from, until: to })
+        .then((ss) => (currentGaps[d] = ss.filter((s) => s.kind === "mic" && localYmd(s.from) === d))) // on the day it began
         .catch(() => {});
+    }
   for (const { day: d } of ds)
     if (d < today() && !(d in recaps.value)) {
       recaps.value[d] = null;
-      get<Recap | null>("/api/recap", { date: d })
-        .then((r) => { if (accountZone.value === zone) recaps.value[d] = r; })
+      get<Recap | null>("/api/recap", { date: d, ...localDayBoundsUtc(d) })
+        .then((r) => (currentRecaps[d] = r))
         .catch(() => {});
     }
 });
@@ -418,8 +427,7 @@ function spy() {
       find.value?.getBoundingClientRect().bottom ?? 0,
       pull.value?.getBoundingClientRect().bottom ?? 0,
     ) + 8;
-  const first = items.value[0];
-  let d = (first?.start_local ?? first?.start)?.slice(0, 10) ?? day.value;
+  let d = items.value[0] ? localYmd(items.value[0].start) : day.value;
   for (const el of document.querySelectorAll<HTMLElement>("[data-day]"))
     if (el.getBoundingClientRect().top < edge) d = el.dataset.day!;
   seen.value = d;
@@ -661,7 +669,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
                 query: p.s.at ? { tab: 'transcript', at: p.s.at } : {},
               }"
               :title="p.s.title ?? ''"
-              >{{ (p.s.at ?? p.s.start).slice(5, p.s.at ? 19 : 16).replace("T", " ") }}</RouterLink
+              >{{ localStamp(p.s.at ?? p.s.start).slice(5, p.s.at ? 19 : 16) }}</RouterLink
             ><template v-else>{{ p.t }}</template></template
           >
         </div>
@@ -698,7 +706,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
           :recap="recaps[g.day]!"
           :open="g.day === yesterday"
         />
-        <SoundBar v-if="sounds && fold" :key="g.day" :day="g.day" />
+        <SoundBar v-if="sounds && fold" :key="clock.zone + g.day" :day="g.day" />
         <button
           v-if="fold && g.frags"
           class="frags"

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localYmd } from "../lib/time";
 import { computed, onMounted, ref } from "vue";
 import AppHeader from "../components/AppHeader.vue";
 import Icon from "../components/Icon.vue";
@@ -192,7 +193,7 @@ const days = computed(() =>
     ),
   ].sort(),
 );
-const when = (iso: string) => `${dayLabel(iso.slice(0, 10))} ${hhmm(iso)}`;
+const when = (iso: string) => `${dayLabel(localYmd(iso))} ${hhmm(iso)}`;
 const span = (a: string, b: string) =>
   a.slice(0, 10) === b.slice(0, 10) ? `${when(a)}–${hhmm(b)}` : `${when(a)} – ${when(b)}`;
 const progress = (dev: string) => {
@@ -320,7 +321,7 @@ const progress = (dev: string) => {
         v-for="r in status.imports"
         :key="r.device"
         class="batch-row"
-        :to="{ path: '/', query: { day: (r.audio_start ?? r.audio_end ?? '').slice(0, 10) } }"
+        :to="{ path: '/', query: { day: localYmd(r.audio_start ?? r.audio_end ?? '') } }"
       >
         <span class="text"
           ><b>{{ r.device }}</b

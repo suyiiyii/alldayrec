@@ -75,7 +75,7 @@ await createTimeSync(env).sync();
 assert.equal(writes.length, 3);
 for (const zone of ["Pacific/Kiritimati", "Pacific/Honolulu"]) {
   accountZone.value = zone;
-  assert.equal(today(), new Date().toLocaleDateString("sv", { timeZone: zone }));
+  assert.equal(today(), new Date().toLocaleDateString("sv"), "a second device cannot change this viewer’s day");
 }
 
 // Exercise the installed SPA lifecycle and HTTP payload without a service or a platform clock change.

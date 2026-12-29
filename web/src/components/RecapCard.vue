@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { legacyLabel } from "../lib/time";
 import { computed } from "vue";
 import { intl, lang, t } from "../i18n";
 import Icon from "./Icon.vue";
@@ -82,7 +83,7 @@ const when = computed(() =>
       <ul class="dir">
         <li v-for="e in index" :key="e.id">
           <RouterLink class="conv" :to="link(e.id, e.start)">
-            <span class="time">{{ hhmm(e.start_local ?? e.start) }}</span>
+            <span class="time">{{ hhmm(legacyLabel(e.start, e.start_local)) }}</span>
             <span class="ctitle">{{ labelText(e.title || t("conv.untitled"), e.participants) }}</span>
           </RouterLink>
           <ul v-if="e.topics.length" class="topics">
@@ -103,7 +104,7 @@ const when = computed(() =>
     <ul class="dir">
       <li v-for="e in index" :key="e.id">
         <RouterLink class="conv" :to="link(e.id, e.start)">
-          <span class="time">{{ hhmm(e.start_local ?? e.start) }}</span>
+          <span class="time">{{ hhmm(legacyLabel(e.start, e.start_local)) }}</span>
           <span class="ctitle">{{ labelText(e.title || t("conv.untitled"), e.participants) }}</span>
         </RouterLink>
         <ul v-if="e.topics.length" class="topics">

@@ -1,3 +1,5 @@
+import { hhmm, viewerZone, localWithOffset } from "./time.ts";
+export { hhmm, hhmmss, localYmd, localDayBoundsUtc } from "./time.ts";
 import { i18n, t } from "../i18n.ts";
 import { clearAllSnapshots } from "./snapshot.ts";
 import type { ConvSounds } from "./sounds.ts";
@@ -29,7 +31,7 @@ export interface Span {
   to: string;
 }
 export const inSpans = (r: Row, spans?: Span[]) =>
-  !!spans?.some((x) => x.from <= r.start && r.start <= x.to);
+  !!spans?.some((x) => Date.parse(x.from) <= Date.parse(r.start) && Date.parse(r.start) <= Date.parse(x.to));
 // a row played aloud (media) or, in a tenant that tells them apart (media_view), broadcast; the conversation page folds
 // these, its export marks them
 export const mediaKind = (c: Pick<Conversation, "summary" | "media_view">, r: Row) =>
@@ -815,7 +817,11 @@ async function request<T>(path: string, init?: RequestInit, retried = false): Pr
   let r: Response;
   try {
     const options = hooks?.signal && !init?.signal ? { ...init, signal: hooks.signal } : init;
-    r = await fetch(path, withAuthHeader(options));
+    const headers = new Headers(options?.headers);
+    headers.set("X-Time-Format", "utc");
+    const calendar = /^\/api\/(?:days|calendar|sentences|conversations|sounds\/day|recap|search|ask|phone-spans|device-log|calls|upgrades|todos\/due)(?:\?|$)/.test(path);
+    const url = calendar ? path + (path.includes("?") ? "&" : "?") + new URLSearchParams(viewerZone()) : path;
+    r = await fetch(url, withAuthHeader({ ...options, headers }));
   } catch (e) {
     recordApiPerf(path, method, 0, elapsed(), "network");
     throw new ApiError(t("err.network"), `${path}: ${e}`);
@@ -841,6 +847,10 @@ async function request<T>(path: string, init?: RequestInit, retried = false): Pr
       notifyClientPerf((j as { client_perf?: boolean }).client_perf === true);
     }
     recordApiPerf(path, method, r.status, elapsed());
+    // These lists also use the date prefix in links. Preserve the offset through navigation.
+    if ((path === "/api/stars" || path === "/api/reports") && Array.isArray(j)) {
+      for (const item of j) if (item.start) item.start = localWithOffset(item.start);
+    }
     return [j, r.headers];
   }
   if (r.status === 401) {
@@ -895,7 +905,6 @@ export const setAudioRetention = (days: number | null) =>
 export const getVoiceprintState = () => get<VoiceprintLearningState>("/api/voiceprints/state");
 export const clearVoiceprints = () => post<VoiceprintClearResult>("/api/voiceprints", undefined, "DELETE");
 
-export const hhmm = (iso: string) => iso.slice(11, 16);
 // GET /api/phone-spans: a phone recording with its microphone heard nothing (kind mic, reason: why) or played media
 // aloud (kind media); to null: still going
 export interface PhoneSpan {
@@ -923,7 +932,6 @@ export const holdLeft = (d: DeviceStatus) =>
     : d.hold && d.hold_seen && Date.now() - +new Date(d.hold_seen) > 5 * 60_000
       ? t("api.holdLeft", { seen: hhmm(d.hold_seen), until: hhmm(d.hold_until ?? "") })
       : "";
-export const hhmmss = (iso: string) => iso.slice(11, 19);
 // a Feishu bean's recording not on its phone yet, as the phone last said (the app's BeanSync.owe()): held back by a
 // live page being open (this one, likely), until the bean stops, or being read; none once that is over 3 min old (the
 // phone says it each minute)

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localYmd } from "../lib/time";
 // One L2 Episode (same-session interrupted/resumed continuation): unified title, summary, topics, deduplicated todos
 // & decisions, stitched chronological transcript across all member L1 segments with clear interruption/silence-gap
 // dividers + one-click jump to extracted calls, and an idempotent lossless "拆回独立片段" (unmerge) button.
@@ -66,22 +67,9 @@ const setTab = (next: Tab) =>
 
 const tracks = computed(() => ep.value && episodeTracks(ep.value));
 const segmented = computed(() => !tracks.value?.whole);
-const crossDay = computed(() => {
-  const item = ep.value;
-  return item && (item.start_local ?? item.start).slice(0, 10) !== (item.end_local ?? item.end).slice(0, 10);
-});
-const localTimes = computed(() => {
-  const labels = new Map<string, string>();
-  for (const row of ep.value?.rows ?? []) {
-    if (row.start_local) labels.set(row.start, row.start_local);
-    if (row.end_local) labels.set(row.end, row.end_local);
-  }
-  return labels;
-});
-const clock = (at: string, seconds = false) => {
-  const time = localTimes.value.get(at) ?? at;
-  return (crossDay.value ? time.slice(5, 10) + " " : "") + (seconds ? hhmmss(time) : hhmm(time));
-};
+const crossDay = computed(() => ep.value && localYmd(ep.value.start) !== localYmd(ep.value.end));
+const clock = (time: string, seconds = false) =>
+  (crossDay.value ? localYmd(time).slice(5) + " " : "") + (seconds ? hhmmss(time) : hhmm(time));
 const selected = ref<string>();
 const currentRows = computed(() => !segmented.value ? ep.value?.rows ?? [] :
   ep.value?.segments.find((seg) => seg.conv_id === selected.value)?.rows ?? []);
@@ -280,7 +268,7 @@ watch(
         </div>
         <h1>{{ s?.title ? said(s.title) : t("convItem.untitled") }}</h1>
         <div class="meta">
-          <span>{{ dayLabel((ep.start_local ?? ep.start).slice(0, 10)) }} {{ hhmm(ep.start_local ?? ep.start) }}–{{ crossDay ? dayLabel((ep.end_local ?? ep.end).slice(0, 10)) + ' ' : '' }}{{ hhmm(ep.end_local ?? ep.end) }}</span>
+          <span>{{ dayLabel(localYmd(ep.start)) }} {{ hhmm(ep.start) }}–{{ crossDay ? dayLabel(localYmd(ep.end)) + ' ' : '' }}{{ hhmm(ep.end) }}</span>
           · <span>{{ t("common.min", { n: minutes(ep) }) }}</span>
           <span v-if="ep.timezone_warning"> · {{ t("convItem.timezoneWarning") }}</span>
           <template v-if="ep.speech_s != null">

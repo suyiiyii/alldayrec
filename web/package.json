@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vp dev",
+    "typecheck": "vue-tsc -b",
     "build": "vue-tsc -b && vp build",
     "preview": "vp preview"
   },
