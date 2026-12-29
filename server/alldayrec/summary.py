@@ -216,6 +216,7 @@ async def call(messages: list[dict], timeout: int = 300, kind: str = "summary", 
     reply's text awaited as on_delta(text) as it comes, the response put together as a whole one (stream_reply).
     A failure worth it (failover) goes once to LLM_FALLBACK_* when set, its row's engine `fallback:<model>`; not once
     a streamed reply has begun (its pieces are out)."""
+    await tenant.wait_processing()
     env = lambda k: kind == "ask" and os.environ.get("ASK_" + k) or os.environ[k]
     more = json.loads(os.environ.get("ASK_LLM_EXTRA") or "{}") if kind == "ask" else {}  # the ask endpoint's own fields
     operation = _operation or secrets.token_hex(16)
@@ -258,6 +259,7 @@ async def _call(base: str, key: str, model: str, mark: str, messages, timeout, k
             yield line
     try:
         for attempt in range(retries):
+            await tenant.wait_processing()
             submitted.append(mark + model)
             try:
                 if on_delta:

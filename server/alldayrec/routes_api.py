@@ -10,7 +10,7 @@ import uuid
 import anyio
 import anyio.to_thread
 import numpy as np
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, BackgroundTasks, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response
 
 from alldayrec import account_time
@@ -58,7 +58,7 @@ async def live_now():
     return [clock.annotate(live.public(st.live)) for st in T().devices.values() if st.live]
 
 
-@router.post("/api/live/{device}")
+@router.post("/api/live/{device}", dependencies=[Depends(tenant.processing_request)])
 async def live_ask(device: str):
     """立即总结 (the live page's button): the device's live analysis now; 409 with why not."""
     st = T().devices.get(device)
@@ -318,7 +318,7 @@ async def sound_wrongs():
     return sound_events.wrongs()
 
 
-@router.post("/api/ask")
+@router.post("/api/ask", dependencies=[Depends(tenant.processing_request)])
 async def ask_ai(body: dict):
     """A question about my own past answered from this app's data (ask.py), in 10-30 s: {answer, sources, calls, usage}."""
     q = (body.get("q") or "").strip()
@@ -326,12 +326,14 @@ async def ask_ai(body: dict):
         raise HTTPException(400, "empty or too long")
     try:
         return await ask.ask(q)
+    except HTTPException:
+        raise
     except Exception as e:  # HTTP errors, timeouts
         log.warning("ask failed: %r", e)
         raise HTTPException(502, f"[llm_failed] 模型调用失败：{e!r}"[:300])
 
 
-@router.post("/api/ask/live/{device}")
+@router.post("/api/ask/live/{device}", dependencies=[Depends(tenant.processing_request)])
 async def ask_live(device: str, body: dict, tasks: BackgroundTasks):
     """A question said to the device (its button held, then let go) between `start` and `end`, unix ms on the clock of
     its /api/chunks pieces: {id} at once; its words are taken from the device's live transcript, the answer streamed
@@ -347,7 +349,7 @@ async def ask_live(device: str, body: dict, tasks: BackgroundTasks):
     return {"id": id}
 
 
-@router.post("/api/ask/voice")
+@router.post("/api/ask/voice", dependencies=[Depends(tenant.processing_request)])
 async def ask_voice(request: Request):
     """Deprecated: the page streams its PCM on the WebSocket /api/ask/voice/ws since 2026-11; kept for pages cached before.
     A question said aloud (what the browser's MediaRecorder wrote, webm, ogg or mp4; iPhone's mp4 came out as its first
@@ -362,6 +364,8 @@ async def ask_voice(request: Request):
         raise HTTPException(400, "[bad_audio] 不是一段能听的录音，或超过一分钟")
     try:
         segs = await asr.engine_segs(x, [], engine=voice_engine(), kind="voice")
+    except HTTPException:
+        raise
     except Exception as e:  # engine_segs: the last engine's error once the fallback failed too
         log.warning("ask voice failed: %r", e)
         raise HTTPException(502, f"[asr_failed] 语音识别失败：{e!r}"[:300])
@@ -388,6 +392,9 @@ async def ask_voice_ws(ws: WebSocket):
     voice_engine. At most VOICE_MAX_S of audio (the rest is dropped, and the question ends there) and VOICE_MAX_S + 5 s
     of socket; a page gone closes the stream at once. Each try in the calls table as `voice`, audio_s the seconds
     received. Nothing kept."""
+    if not await tenant.processing_allowed():
+        await ws.close(code=4402, reason="processing_paused")
+        return
     await ws.accept()
     cap = VOICE_MAX_S * audio.SR * 2
     pcm, said, out = bytearray(), [""], {}  # the sentences ended, then the one being said
@@ -437,6 +444,9 @@ async def ask_voice_ws(ws: WebSocket):
                     m = await ws.receive()
                     if m["type"] == "websocket.disconnect":
                         raise WebSocketDisconnect(m.get("code", 1000), m.get("reason") or "")
+                    if not await tenant.processing_allowed():
+                        await ws.close(code=4402, reason="processing_paused")
+                        raise WebSocketDisconnect(4402, "processing_paused")
                     if b := m.get("bytes"):
                         b = b[:min(len(b) & ~1, cap - len(pcm))]  # whole samples
                         pcm += b
@@ -470,6 +480,9 @@ async def ask_voice_ws(ws: WebSocket):
                     secs, operation=operation, **qwen_stream.usage(session, secs))
     reply = {"type": "final", "text": out.get("text", "")}
     if "text" not in out and pcm:
+        if not await tenant.processing_allowed():
+            await ws.close(code=4402, reason="processing_paused")
+            return
         try:
             segs = await asr.engine_segs(np.frombuffer(bytes(pcm), np.int16), [], engine=voice_engine(),
                                          kind="voice", operation=operation)
@@ -731,7 +744,7 @@ async def todo_unrestore(todo_id: str):
     return {"id": todo_id, "restored": False, "restored_at": None}
 
 
-@router.post("/api/recap/{date}")
+@router.post("/api/recap/{date}", dependencies=[Depends(tenant.processing_request)])
 async def recap_redo(date: str):
     """Write a day's recap again (15-20 s), e.g. after its summaries were redone."""
     try:
@@ -740,6 +753,8 @@ async def recap_redo(date: str):
         raise HTTPException(400, "date is YYYY-MM-DD")
     try:
         r = await write_recap(date)
+    except HTTPException:
+        raise
     except Exception as e:
         log.warning("recap %s failed: %r", date, e)
         raise HTTPException(502, f"[llm_failed] 模型调用失败：{e!r}"[:300])
@@ -906,7 +921,7 @@ async def feedback():
             for f in db.feedback()]
 
 
-@router.post("/api/split")
+@router.post("/api/split", dependencies=[Depends(tenant.processing_request)])
 async def split_backfill(since: str, apply: bool = False):
     """Split the long conversations started since a day that are not checked yet, one at a time (the backfill script
     split.py). Without apply it only lists the cuts: the model calls are made, nothing is written."""
@@ -922,7 +937,7 @@ async def split_backfill(since: str, apply: bool = False):
     return out
 
 
-@router.post("/api/split/recheck")
+@router.post("/api/split/recheck", dependencies=[Depends(tenant.processing_request)])
 async def split_recheck(since: str, apply: bool = False):
     """Ask again for the conversations split since a day and merge back the parts whose cut no longer stands (split.py
     --recheck); apply asks the model anew, so the cuts it undoes can differ from a dry run's, but it only ever undoes
@@ -934,7 +949,7 @@ async def split_recheck(since: str, apply: bool = False):
     return await split.recheck(since, apply)
 
 
-@router.post("/api/conversation/{conv_id}/summarize")
+@router.post("/api/conversation/{conv_id}/summarize", dependencies=[Depends(tenant.processing_request)])
 async def resummarize(conv_id: str):
     """Write a conversation's summary again with the current prompt (重新生成, the backfill script resummarize.py). The
     old summary stays until the new one is written, and stays if every try fails; the old todos' marks carry over."""

@@ -18,7 +18,7 @@ import uuid
 import anyio
 import numpy as np
 
-from alldayrec import alignment, gain
+from alldayrec import alignment, gain, tenant
 
 URL = "wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_{mode}"
 RESOURCE = "volc.seedasr.sauc.duration"
@@ -92,6 +92,7 @@ async def _session(x: np.ndarray, mode: str, pace_s: float, options: dict, consu
     # ping_interval=None: while packets pour in faster than real time the server does not answer pings in time
     async with websockets.connect(URL.format(mode=mode), additional_headers=headers, max_size=None, ping_interval=None) as ws:
         request = frame(FULL_CLIENT, POS_SEQ, 1, json.dumps(req).encode())
+        await tenant.wait_processing()
         asr._submitted("volc")
         await ws.send(request)
         first = parse(await ws.recv())
@@ -114,6 +115,7 @@ async def _session(x: np.ndarray, mode: str, pace_s: float, options: dict, consu
             tg.start_soon(reader)
             for i, pk in enumerate(packets, start=2):
                 end = i == len(packets) + 1
+                await tenant.wait_processing()
                 await ws.send(frame(AUDIO_ONLY, NEG_WITH_SEQ if end else POS_SEQ, -i if end else i, pk))
                 asr._sent_pcm(len(pk))
                 if pace_s:

@@ -105,6 +105,7 @@ async def hinted(engine: str, endpoint: str, call, limit: int, fits=lambda w: Tr
     except Exception as e:
         if not refused(e):
             raise
+        await tenant.wait_processing()
         out = await call([])
         refused_at[key] = time.monotonic()
         REJECTED[engine] = REJECTED.get(engine, 0) + 1
@@ -157,6 +158,10 @@ async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=
     why = None
     operation = operation or secrets.token_hex(16)
     for name in dict.fromkeys(filter(None, (engine, ENGINE_FALLBACK))):
+        if kind == "voice":
+            await tenant.require_processing()
+        else:
+            await tenant.wait_processing()
         def mark(gs, name=name):
             marked = []
             for g in gs:
@@ -265,6 +270,7 @@ async def upload(data: bytes, content_type: str) -> str:
     download_url}, then a presigned PUT); its download URL, for a provider to fetch."""
     up = json.loads(await _http(os.environ["ASR_UPLOAD_BRIDGE_URL"], json.dumps({"filename": "live." + content_type.split("/")[1], "content_type": content_type}).encode(),
                                 {"Authorization": f"Bearer {os.environ['ASR_UPLOAD_BRIDGE_TOKEN']}", "Content-Type": "application/json"}))
+    await tenant.wait_processing()
     await _http(up["upload_url"], data, {"Content-Type": content_type}, "PUT")
     return up["download_url"]
 
@@ -284,6 +290,7 @@ async def diarize(x: np.ndarray, model: str = FILE_MODELS[0]) -> list[dict]:
     service = os.environ["ASR_SERVICE_URL"]
     payload = json.dumps({"audio_url": url, "model": model}).encode()
     provider = model.partition("-")[0]
+    await tenant.wait_processing()
     _submitted(provider + "-file" if provider in ("stepaudio", "doubao") else "stepfun-file")
     job = json.loads(await _http(f"{service}/audio/transcriptions", payload,
                                  {**auth, "Content-Type": "application/json"}))["job_id"]

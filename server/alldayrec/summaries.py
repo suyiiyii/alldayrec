@@ -19,6 +19,7 @@ from alldayrec import simultaneous
 from alldayrec import split
 from alldayrec import speakers
 from alldayrec import summary
+from alldayrec import tenant
 from alldayrec import todo_auto
 from alldayrec import todo_gate
 from alldayrec import ws
@@ -58,6 +59,8 @@ async def summarize(c: dict, tags: list[str]) -> dict:
 async def summarize_loop(gate_tg=None):
     while True:
         c = await T().summaries[1].receive()
+        # A worker can already be waiting on receive when its account pauses.
+        await tenant.wait_processing()
         generation = c.get("_summary_generation")
         try:
             # A late merge may remove a queued conversation or grow one during a model call.
@@ -367,7 +370,7 @@ async def refresh_stale_recaps(now: dt.datetime | None = None):
 
 
 async def recap_tick(now: dt.datetime | None = None):
-    if not RECAP_AT:
+    if not RECAP_AT or not await tenant.processing_allowed():
         return
     local = account_time.clock().now(now)
     if local.time() >= dt.time.fromisoformat(RECAP_AT):

@@ -18,7 +18,7 @@ import anyio
 import numpy as np
 
 from alldayrec import gain
-from alldayrec import net
+from alldayrec import net, tenant
 from alldayrec.segmenter import SR
 
 DEFAULT_BASE_URL = "https://api.assemblyai.com"
@@ -143,6 +143,8 @@ async def _request(method: str, url: str, *, secret: str, timeout: float, deadli
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"assemblyai request timed out after {WAIT_S:.0f} s")
+        if method == "POST":
+            await tenant.wait_processing()
         try:
             if submission:
                 asr._submitted("assemblyai")

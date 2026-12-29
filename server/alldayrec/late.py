@@ -15,6 +15,7 @@ from alldayrec.conversations import GAP_S
 from alldayrec.core import conversation_rows, diarizer, iso, state
 from alldayrec.diarist import MIN_DUR, Diarist, relabel
 from alldayrec.segmenter import CHUNK_S, CUT_SEARCH_S, SR, Segmenter, next_cut, speech_in
+from alldayrec import tenant
 from alldayrec.tenant import T
 from alldayrec.transcript import TrackTrace, final_rows, group_key, label_sentences, track_key
 
@@ -290,7 +291,8 @@ async def hold(limit: anyio.CancelScope):
     while True:
         await anyio.sleep(1)
         now = anyio.current_time()
-        if compute.REMOTE.down_since is not None:
+        if ((compute.REMOTE is not None and not getattr(compute.REMOTE, "fail_fast", False)
+             and compute.REMOTE.down_since is not None) or not await tenant.processing_allowed()):
             limit.deadline += now - t
         t = now
 
@@ -298,6 +300,7 @@ async def hold(limit: anyio.CancelScope):
 async def processor():
     late_store.recover()
     while True:
+        await tenant.wait_processing()  # before claiming a span or consuming a retry
         r = compute.REMOTE
         # INFER_URL, the service failing (or unchecked since start): no claim, so no try spent and no ASR paid for a
         # span that would only wait; claimed once it answers (up() asks /health as the backoff allows)
@@ -314,7 +317,7 @@ async def processor():
             with anyio.fail_after(LATE_PROCESS_TIMEOUT_S) as limit:
                 deadline = limit.deadline
                 async with anyio.create_task_group() as tg:
-                    if compute.REMOTE is not None and not getattr(compute.REMOTE, "fail_fast", False):  # INFER_URL; without it or in fail_fast mode skip blocking hold
+                    if T().processing_policy or (compute.REMOTE is not None and not getattr(compute.REMOTE, "fail_fast", False)):
                         tg.start_soon(hold, limit)
                     await process(span)
                     tg.cancel_scope.cancel()

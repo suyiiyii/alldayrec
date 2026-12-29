@@ -18,7 +18,7 @@ import anyio
 import numpy as np
 
 from alldayrec import alignment, gain
-from alldayrec import net
+from alldayrec import net, tenant
 
 MODEL = os.environ.get("QWEN_ASR_MODEL") or "qwen-audio-3.1-asr-flash-filetrans"
 BASE = "https://dashscope.aliyuncs.com/api/v1"
@@ -71,6 +71,7 @@ async def upload(data: bytes, auth: dict) -> str:
     p = json.loads((await net.request("GET", f"{BASE}/uploads", 60, params={"action": "getPolicy", "model": MODEL},
                                       headers=auth)).content)["data"]
     key = f"{p['upload_dir']}/live.wav"
+    await tenant.wait_processing()
     await net.request("POST", p["upload_host"], 60, files={"file": ("live.wav", data, "audio/wav")}, data={
         "OSSAccessKeyId": p["oss_access_key_id"], "Signature": p["signature"], "policy": p["policy"], "key": key,
         "x-oss-object-acl": p["x_oss_object_acl"], "x-oss-forbid-overwrite": p["x_oss_forbid_overwrite"],
@@ -91,6 +92,7 @@ async def transcribe(x: np.ndarray, words=()) -> list[dict]:
     from alldayrec import asr
 
     payload = json.dumps(body).encode()
+    await tenant.wait_processing()
     asr._submitted("qwen")
     r = await net.request("POST", f"{BASE}/services/audio/asr/transcription", 60, content=payload,
                           headers={**auth, "X-DashScope-Async": "enable", "X-DashScope-OssResourceResolve": "enable"})
