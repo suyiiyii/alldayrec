@@ -238,7 +238,8 @@ def test_cached_recap_keeps_historical_mark_filter(tmp_path):
 @pytest.mark.parametrize("to", ["Bob", "Alice"])
 def test_marked_todos_survive_rename_merge_and_undo(tmp_path, monkeypatch, to):
     import json
-    from alldayrec.routes_speakers import apply_rename, keep_undo, speaker_undo
+    from alldayrec.people import apply_rename, keep_undo
+    from alldayrec.routes_speakers import speaker_undo
     old = [dict(owner="S1", to="我", text="发文档", quote="文档给你", at="2026-10-01T10:01:00.000"),
            dict(owner="我", to="S1", text="买票", quote="票给你", at="2026-10-01T10:02:00.000"),
            dict(owner="Alice", to="我", text="约会议", quote="约个会议", at="2026-10-01T10:03:00.000")]
@@ -328,7 +329,8 @@ def test_legacy_recap_scopes_match_to_my_todos(tmp_path, mark, cached_id):
 
 @pytest.mark.parametrize("mark", ["done", "wrong"])
 def test_undo_this_is_me_omits_carried_other_person_action(tmp_path, monkeypatch, mark):
-    from alldayrec.routes_speakers import apply_rename, keep_undo, speaker_undo
+    from alldayrec.people import apply_rename, keep_undo
+    from alldayrec.routes_speakers import speaker_undo
     old = [mine("发送资料", "2026-10-01", owner="S1", at="2026-10-01T10:01:00.000", quote="我发送资料")]
     store(tmp_path, old)
     id = db.todo_ids(C1, old)[0]

@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from alldayrec import compute
 from alldayrec import db
-from alldayrec import routes_audio
+from alldayrec import audio_window, people
 from alldayrec import selfvoice
 from alldayrec import sounds
 from alldayrec import threads
@@ -18,7 +18,9 @@ from alldayrec import voice_tools
 from alldayrec import voiceprints
 from alldayrec import ws
 from alldayrec.core import all_conversations, conversation_rows, find_conversation, owner_npz, state
-from alldayrec.routes_speakers import enroll_soon, label_voice, learnable, owner_bank, rename, save_owner, self_voices, speaker_detach, speaker_groups, voice_of
+from alldayrec.bank import owner_bank, save_owner
+from alldayrec.people import self_voices, speaker_groups
+from alldayrec.voice_learning import enroll_soon, label_voice, learnable, voice_of
 from alldayrec.tenant import T
 
 log = logging.getLogger("live")
@@ -123,8 +125,8 @@ async def self_card(cands: list[dict], vs: list[dict], why: str, n: int) -> dict
                 continue
             for r in await anyio.to_thread.run_sync(selfvoice.shortlist, conversation_rows(conv), m["label"], limiter=threads.DB):
                 try:
-                    x = await routes_audio.cut(r["start"], r["end"], "pcm", r.get("source"))
-                except HTTPException:
+                    x = await audio_window.cut(r["start"], r["end"], "pcm", r.get("source"))
+                except audio_window.Unavailable:
                     continue
                 try:
                     emb = await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER)
@@ -268,8 +270,8 @@ async def check_clip(c: dict) -> dict | None:
     pool = []
     for r in await anyio.to_thread.run_sync(selfvoice.shortlist, conversation_rows(conv), c["label"], limiter=threads.DB):
         try:
-            x = await routes_audio.cut(r["start"], r["end"], "pcm", r.get("source"))
-        except HTTPException:
+            x = await audio_window.cut(r["start"], r["end"], "pcm", r.get("source"))
+        except audio_window.Unavailable:
             continue
         try:
             emb = await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER)
@@ -314,7 +316,7 @@ async def check_answer(body: dict, request: Request = None):
         if a == "yes" and c["kind"] == "a" and (c["conv"], c["label"]) in named():
             raise HTTPException(409, "named by the user since")  # their name is not overwritten with 我
         if a == "yes" and c["kind"] != "c":
-            await rename(c["conv"], {"from": c["label"], "to": c["name"]})
+            await people.rename_label(c["conv"], c["label"], (c["name"] or "").strip())
         elif a == "yes":
             if not (rows := taught_by(c)):
                 raise HTTPException(409, "renamed since")  # the label's sentences gone: nothing to teach, not an empty ok
@@ -323,13 +325,13 @@ async def check_answer(body: dict, request: Request = None):
             else:  # every one with music under it (BG_GATE): a yes that taught nothing, said so
                 learned = {"learned": 0, "reason": "background_music"}
         elif a == "no" and c["kind"] == "c":
-            await speaker_detach({"conv": c["conv"], "label": c["label"], "group": c["name"]})
+            people.detach_voice(c["conv"], c["label"], c["name"])
         elif a == "no":
             conv, label = db.resolve_voice(c["conv"], c["label"])
             db.conn().execute("INSERT OR IGNORE INTO apart VALUES (?, ?)", (f"{conv}|{label}", c["name"]))
             T().speakers["at"] = 0.0
-    except HTTPException as e:  # renamed or gone since the card popped: the card goes, nothing done
-        log.warning("voice check %s %s: %s", c["conv"], c["label"], e.detail)
+    except (HTTPException, people.InvalidRename, people.UnknownConversation) as e:  # stale card
+        log.warning("voice check %s %s: %s", c["conv"], c["label"], e.detail if isinstance(e, HTTPException) else str(e))
         a = "stale"
     st = db.kv("voicecheck") or {}  # a round may have popped the next card meanwhile
     st["log"] = (st.get("log") or [])[-199:] + [{"at": dt.datetime.now().isoformat(timespec="seconds"), "kind": c["kind"], "score": c["score"], "answer": a}]

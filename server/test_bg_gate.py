@@ -8,7 +8,7 @@ import anyio
 import numpy as np
 import pytest
 
-from alldayrec import core, db, routes_speakers, routes_voices, selfvoice, sound, sounds
+from alldayrec import bank, core, db, routes_speakers, routes_voices, selfvoice, sound, sounds, voice_learning
 from alldayrec.tenant import T
 from test_enrollment import SR, audio_store, sample, voices_round  # noqa: F401 (the fixture)
 
@@ -123,13 +123,13 @@ def test_learn_me_cached_voice(audio_store, gate, monkeypatch, built_on, score, 
 def test_voice_of_cached_voice(audio_store, gate, monkeypatch, built_on):
     """voice_of holds back a cached voice not shown free of music; 我's is made again without the sentence under it."""
     c, rows = cached(monkeypatch, [6.0, 6.0], built_on)
-    assert (routes_speakers.voice_of(c["id"], "S1") is not None) == built_on, "made before the gate: not known"
+    assert (voice_learning.voice_of(c["id"], "S1") is not None) == built_on, "made before the gate: not known"
     music(rows[0]["start"], 6, 0.5)  # the first sentence only, scored after the voice was made
-    assert routes_speakers.voice_of(c["id"], "S1") is None
+    assert voice_learning.voice_of(c["id"], "S1") is None
     n = len(audio_store)
-    e, speech = anyio.run(routes_speakers.voice_of_me, c["id"], "S1")
+    e, speech = anyio.run(voice_learning.voice_of_me, c["id"], "S1")
     assert speech == 12.0 and [a for a, _, _ in audio_store[n:]] == [rows[1]["start"]], "made again from the second only"
-    assert anyio.run(routes_speakers.voice_of_me, c["id"], "S2") is None, "no voice at all: none made"
+    assert anyio.run(voice_learning.voice_of_me, c["id"], "S2") is None, "no voice at all: none made"
 
 
 @pytest.mark.parametrize("built_on,score", [(False, 0.1), (True, 0.1), (False, 0.5), (True, 0.5)])
@@ -150,10 +150,10 @@ def test_merged_voice_not_known(audio_store, gate, monkeypatch):
     """A voice merged into (late_merge.put_voice, as late, split and unsplit do): its used gone, so made again."""
     from alldayrec import late_merge
     c, rows = cached(monkeypatch, [6.0, 6.0], True)
-    assert routes_speakers.voice_of(c["id"], "S1") is not None
+    assert voice_learning.voice_of(c["id"], "S1") is not None
     with db.tx() as t:
         late_merge.put_voice(t, {"conv": c["id"], "label": "S1", "e": db.blob(np.ones(4, np.float32))})
-    assert db.conn().execute("SELECT used FROM voices").fetchone()[0] is None and routes_speakers.voice_of(c["id"], "S1") is None
+    assert db.conn().execute("SELECT used FROM voices").fetchone()[0] is None and voice_learning.voice_of(c["id"], "S1") is None
 
 
 def test_shortlist(audio_store, gate):
@@ -265,8 +265,8 @@ def test_self_answer_drops_a_voice_scored_after_card(audio_store, gate, monkeypa
     card = self_card()
     music(rows2[0]["start"], 6, 0.5)
     assert anyio.run(routes_voices.self_answer, {"answer": 0}) == {"ok": True}
-    assert not np.allclose(routes_speakers.owner_bank()["self"], selfvoice.unit(card["candidates"][0]["bank"]), atol=1e-3)
-    assert np.allclose(routes_speakers.owner_bank()["self"], clean, atol=1e-6)
+    assert not np.allclose(bank.owner_bank()["self"], selfvoice.unit(card["candidates"][0]["bank"]), atol=1e-3)
+    assert np.allclose(bank.owner_bank()["self"], clean, atol=1e-6)
     assert sorted(card["candidates"][0]["members"]) == [[c1["id"], "S1"], [c2["id"], "S1"]], "one candidate of both"
 
 
@@ -275,7 +275,7 @@ def test_self_answer_learns_voices_shown_free(audio_store, gate, monkeypatch):
     c, rows = cached(monkeypatch, [6.0, 6.0], True)
     card = self_card()
     assert anyio.run(routes_voices.self_answer, {"answer": 0}) == {"ok": True}
-    assert np.allclose(routes_speakers.owner_bank()["self"], selfvoice.unit(card["candidates"][0]["bank"]))
+    assert np.allclose(bank.owner_bank()["self"], selfvoice.unit(card["candidates"][0]["bank"]))
 
 
 def relearn_store(monkeypatch, built_on: bool, score: float | None) -> list:

@@ -12,10 +12,11 @@ from fastapi import HTTPException
 from alldayrec import core
 from alldayrec import db
 from alldayrec import hints
-from alldayrec import routes_audio
+from alldayrec import audio_window
 from alldayrec import routes_speakers
 from alldayrec import tenant
-from alldayrec.routes_speakers import alias_set, apply_rename, keep_undo, label_suggestions, person, rename, speaker_undo
+from alldayrec.people import apply_rename, keep_undo
+from alldayrec.routes_speakers import alias_set, label_suggestions, person, rename, speaker_undo
 
 T = "2026-10-05T10:00:"
 ROWS = [dict(start=T + "01.000", end=T + "02.000", speaker="S1", text="老张，你来一下"),
@@ -128,7 +129,7 @@ def test_rename_answers_before_the_voice_is_learnt(tmp_path, monkeypatch):
         await gate.wait()
         cut.append(start)
         return np.zeros(1600, np.int16)
-    monkeypatch.setattr(routes_audio, "cut", audio)
+    monkeypatch.setattr(audio_window, "cut", audio)
     monkeypatch.setitem(core.state, "embed", lambda x: np.array([0.0, 1, 0, 0]))
 
     async def run():

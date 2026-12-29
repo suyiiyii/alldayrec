@@ -550,7 +550,7 @@ def _reconcile_affected_speakers(
 
 def _sync_owner_from_vault_or_clear(now: dt.datetime | None = None) -> None:
     """Rebuild `owner-redimnet2.npz` and in-memory `T().owner`/`T().dias` banks from remaining `owner` vault rows."""
-    from alldayrec.routes_speakers import save_owner
+    from alldayrec.bank import save_owner
 
     remaining = list_vault("owner", now=now, bypass_policy=True)
     if remaining:

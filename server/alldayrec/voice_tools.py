@@ -166,8 +166,7 @@ def people(row: int | None, conv: str | None = None) -> dict[str, dict]:
             rest = [(c, rw, n, db.vec(e)) for c, rw, n, e in db.conn().execute(
                 "SELECT conv, row, n, e FROM enrolled WHERE name = ? AND row IS NOT ?", (name, row))]
             out[name] = {"E": bank.samples(rest) if rest else None, "left_out": True}
-    from alldayrec.routes_speakers import owner_bank
-    me = T().owner if T().owner is not None else owner_bank()
+    me = T().owner if T().owner is not None else bank.owner_bank()
     if me:
         mine = {k for k, vs in (db.kv("me_centroids") or {}).items() if conv and f"{db.resolve_conversation(conv)}|我" in vs}
         out["我"] = {"E": np.array([unit(v) for v in me.values()]), "left_out": False, "taught": bool(mine & set(me))}

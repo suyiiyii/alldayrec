@@ -192,7 +192,7 @@ CHECK_DAY, CHECK_ME_DAY = 4, 1  # cards a day: all kinds, kind a
 CHECK_H = 48     # from conversations that ended this recently
 NEAR = 0.1     # under PEOPLE_MIN: "others <= 0.63" (diarist): the band between
 NEAR_ME = 0.03   # under OWNER_MIN: 0.6-0.7 was a yes 10 % of the time, 0.65-0.7 19 %, 0.67-0.7 28 %
-ME_S = 10.0      # routes_speakers.ME_MIN_S: what 「这是我」 needs to learn 我's voice
+ME_S = 10.0      # voice_learning.ME_MIN_S: what 「这是我」 needs to learn 我's voice
 AUTO_MARGIN = 0.08  # c: the replay's auto samples at 0.05 named more strangers, at 0.12 learnt no fewer wrong ones
 
 

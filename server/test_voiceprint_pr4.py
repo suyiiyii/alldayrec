@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from alldayrec import bank, compute, core, db, diarist, hints, routes_speakers, routes_voices, server, tenant, transcript, voiceprints
+from alldayrec import bank, compute, core, db, diarist, hints, routes_voices, server, tenant, transcript, voice_learning, voiceprints
 
 
 def _unit(seed: int, dim: int = 192) -> np.ndarray:
@@ -723,7 +723,7 @@ def test_self_and_voice_check_answer_blocked_by_policy_and_self_vault_sync(tmp_p
 
         # forget_me removes owner rows from both owner-redimnet2.npz and voiceprint_vault
         db.put_kv("me_centroids", {"self": ["c1|我"]})
-        routes_speakers.forget_me(key="self")
+        voice_learning.forget_me(key="self")
         assert not (t.data / "owner-redimnet2.npz").exists()
         assert voiceprints.list_vault("owner") == []
     finally:
