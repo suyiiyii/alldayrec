@@ -54,6 +54,8 @@ def _sources(c, item, details, conversation):
 
 def _view(c, item, profiles, conversation):
     origin = item["origin"]
+    if origin.startswith("episode:") and not db.episodes_enabled():
+        return None
     if not memory.capture_stands(c, item):
         return None
     if origin.startswith("profile:") and not item["manual"]:

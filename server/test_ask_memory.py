@@ -278,3 +278,24 @@ def test_decision_reasons_beyond_the_excerpt_are_not_sent(ready):
     assert hit["sources"][0]["quote"].endswith("…")
     assert "extra review time" not in str(hit) and "Monday" not in str(hit)
     assert "reason" not in hit and "alternatives" not in hit
+
+
+def test_disabled_or_unmerged_episode_has_no_current_claim(ready):
+    ready.episodes = True
+    ep = "e20260101100000"
+    row = dict(text="Release agreement", source_conv=A, at=AT, quote="Launch Friday")
+    db.put_episode(dict(id=ep, device="desk", start=AT, end=AT.replace("01T", "02T"),
+                        summary=dict(decisions=[row])), [A, B])
+    item, = [m for m in memory.lookup(conversation=A) if m["origin"] == "episode:" + ep]
+    assert memory_search.search("agreement")
+    ready.episodes = False
+    assert not memory_search.search("agreement")
+    ready.episodes = True
+    memory.edit(dict(id=item["id"], revision=item["revision"], text="Updated agreement"))
+    assert memory_search.search("Updated")
+    with db.tx() as c:
+        db.mark_episode_unmerged(ep, c)
+    assert not memory_search.search("Updated")
+    assert not any(m["id"] == item["id"] for m in memory.lookup(conversation=A))
+    history, = memory.lookup(id=item["id"])
+    assert not history["active"] and history["text"] == "Updated agreement"

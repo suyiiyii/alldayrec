@@ -166,3 +166,26 @@ def test_hard_cleanup_scrubs_shared_history_without_losing_other_project_sources
         assert kept["members"] == ["second"] and kept["sources"] == [second]
         assert "first" not in str(kept["history"]) and first["sentence_id"] not in str(kept["history"])
         assert second["sentence_id"] in str(kept["history"])
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_pause_supersedes_both_recordings_of_the_same_decision(store, offset):
+    from test_simultaneous import add_capture
+    words = ["星桥发布确定周五上线", "发送当天全部负责人通知", "不要遗漏设计稿审核", "上架后请观察数据统计"]
+    ids = []
+    for device, delay in (("mic1", 0), ("mic2", offset)):
+        cid = add_capture(device, delay, words)
+        ids.append(cid)
+        db.conn().execute("UPDATE sentences SET speaker='我' WHERE source=?", (device,))
+        conv = db.conversation(cid)
+        rows = db.conversation_sentences(conv)
+        decision = dict(text="星桥发布周五", subject="我", object="星桥发布",
+                        at=rows[0]["start"][11:19], quote=words[0])
+        db.put_summary(summary.result(conv, rows, dict(title="发布", decisions=[decision]), {}))
+    capture("thu", 40, "星桥发布先暂停，等验收后再定", change="paused")
+    updated = memory.decision_context(ids)
+    assert set(updated) == set(ids)
+    assert all(updated[cid][0]["successors"][0]["sources"][0]["conversation"] == "thu" for cid in ids)
+    current, *historical = memory_search.search("周五", kind="decision")
+    assert current["change"] == "paused"
+    assert len(historical) == 2 and all(r["superseded"] for r in historical)

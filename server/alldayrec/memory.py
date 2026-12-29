@@ -402,16 +402,30 @@ def move_todo(c, old, new):
 def relink(c, previous, where):
     """Called inside the split/merge transaction. Untimed references stay with the first part."""
     moved_projects = set()
+    # The primary assertion owns a decision. A reason, alternative or added citation may land
+    # in another segment and must follow its own utterance without taking the decision with it.
+    owners = {}
+    for item, origin, at in c.execute(
+            "SELECT i.id,i.origin,coalesce(json_extract(i.details,'$.primary_source.at'),min(s.at)) "
+            "FROM memory_items i JOIN memory_sources s ON s.item_id=i.id AND s.origin=i.origin "
+            "WHERE i.origin IN (?,?) AND s.conversation=? GROUP BY i.id",
+            ("summary:" + previous, "capture:" + previous, previous)).fetchall():
+        dest = where(at)
+        if dest != previous:
+            new_origin = origin.partition(":")[0] + ":" + dest
+            owners[item, origin] = new_origin
+            c.execute("UPDATE memory_items SET origin=? WHERE id=?", (new_origin, item))
     for row in c.execute("SELECT rowid, * FROM memory_sources WHERE conversation=?", (previous,)).fetchall():
         dest = where(row["at"])
-        if dest != previous:
-            origin = row["origin"]
-            if origin == "auto:project":
-                moved_projects.add(row["item_id"])
-            elif origin in ("summary:" + previous, "capture:" + previous):
-                origin = origin.partition(":")[0] + ":" + dest
-                c.execute("UPDATE memory_items SET origin=? WHERE id=?", (origin, row["item_id"]))
-            c.execute("UPDATE OR REPLACE memory_sources SET conversation=?, origin=? WHERE rowid=?", (dest, origin, row["rowid"]))
+        origin = owners.get((row["item_id"], row["origin"]), row["origin"])
+        if dest != previous and origin == "auto:project":
+            moved_projects.add(row["item_id"])
+        if dest != previous or origin != row["origin"]:
+            c.execute("UPDATE OR REPLACE memory_sources SET conversation=?, origin=? WHERE rowid=?",
+                      (dest, origin, row["rowid"]))
+    for (item, old_origin), new_origin in owners.items():
+        c.execute("UPDATE OR REPLACE memory_sources SET origin=? WHERE item_id=? AND origin=?",
+                  (new_origin, item, old_origin))
     replacement = where("")
     if replacement != previous:
         c.execute("UPDATE OR REPLACE memory_links SET target=? WHERE relation='member' AND target=?", (replacement, previous))
@@ -519,7 +533,7 @@ def related(c, item, details, conversation=""):
         return {}
     # Stay conservative on ambiguous or oversize groups. Manual links and revisions always stand on their own.
     peers = c.execute("""
-        SELECT i.*,s.conversation,s.at,s.quote,s.sentence_id,v.start,v.end,
+        SELECT i.*,s.conversation,s.at,s.quote,s.sentence_id,v.start,v.end,v.device,
                (SELECT em.episode_id FROM episode_members em JOIN episodes e
                   ON e.id=em.episode_id AND e.status='active' WHERE em.conv_id=v.id LIMIT 1) AS episode
         FROM memory_links a JOIN memory_links b ON b.target=a.target AND b.relation='context'
@@ -560,13 +574,33 @@ def related(c, item, details, conversation=""):
         if other:
             return {"counter": other[-2:]}
         return {"scope": "multiple_sessions"} if independent else {}
-    # A new assertion without a change marker is not a correction. Multiple possible predecessors
-    # or simultaneous copies are ambiguous; refrain from choosing a winner.
+    # Different recorders can share an observation. Match the entire conversation
+    # AND the cited utterance; a common project name or timestamp is not enough.
+    from alldayrec import simultaneous
+    groups = []
+    for peer in valid:
+        candidates = [group for group in reversed(groups) if
+                      abs(db.ms(peer["at"]) - db.ms(group[0]["at"])) <= simultaneous.MAX_OFFSET_MS
+                      and peer["quote"] == group[0]["quote"]
+                      and all(p["device"] != peer["device"] for p in group)]
+        for group in candidates:
+            cards = [dict(id=p["conversation"], device=p["device"], start=p["start"], end=p["end"])
+                     for p in (*group, peer)]
+            if len(simultaneous.observations(cards)) == 1:
+                group.append(peer)
+                break
+        else:
+            groups.append([peer])
     links = {}
-    for prev, nxt in zip(valid, valid[1:]):
-        if (nxt["at"] > prev["at"] and json.loads(nxt["details"]).get("change")
-                and sum(p["at"] in (prev["at"], nxt["at"]) for p in valid) == 2):
-            links[prev["id"]] = nxt
+    for left, right in zip(groups, groups[1:]):
+        if (min(p["at"] for p in right) <= max(p["at"] for p in left)
+                or not all(json.loads(p["details"]).get("change") for p in right)):
+            continue
+        if any(p["at"] in (left[0]["at"], right[0]["at"]) for g in groups
+               if g is not left and g is not right for p in g):
+            continue
+        for prev in left:
+            links[prev["id"]] = right[0]
     return {"previous": next((i for i, p in links.items() if p["id"] == item["id"]), None),
             "next": links.get(item["id"]), "links": links}
 
@@ -628,6 +662,10 @@ def _speaker_is(c, ref, subject):
 
 def capture_stands(c, item):
     """A corrected speaker label invalidates a claim about the original speaker immediately."""
+    if item["origin"].startswith("episode:"):
+        return bool(c.execute(
+            "SELECT 1 FROM episodes WHERE id=? AND status='active'",
+            (item["origin"].removeprefix("episode:"),)).fetchone())
     if item["kind"] == "decision" and item["origin"].startswith("summary:"):
         details = json.loads(item["details"])
         if not (subject := details.get("subject")) or revised(c, item):
@@ -725,7 +763,7 @@ def lookup(id=None, conversation=None, person=None, project=None, kind=None, lim
         if record.get("todo_id") in folded:
             continue
         origin = record["origin"]
-        if record["active"] and not capture_stands(c, record):
+        if (record["active"] or origin.startswith("episode:")) and not capture_stands(c, record):
             if not id:
                 continue
             record["active"] = False
