@@ -1,6 +1,7 @@
-import { computed, ref, watch, type Ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch, type Ref } from "vue";
 import { get, type Conversation, type LiveState, type Row, type Status } from "./api";
-import { shiftDay, today } from "./calendar";
+import { loadCalendar, useCalendarClock } from "./calendar";
+import { dayWindow, localDayBoundsUtc, zoned } from "./time";
 import { useSocket, useWatch } from "./socket";
 
 // One day's sentences as the server pushes them (final rows replacing drafts, the sentence being said as a partial),
@@ -8,9 +9,10 @@ import { useSocket, useWatch } from "./socket";
 // day other than today is loaded once and gets no pushes (reload: again, after a speaker was fixed). page: the live
 // page (its watch asks for short pieces).
 export function useLive(day: Ref<string>, page = false) {
-  const now = today(); // as the page opened: one left open past midnight keeps following the stream
-  const live = computed(() => day.value === now);
-  const shownDay = () => (live.value ? today() : day.value);
+  const { clock, refresh } = useCalendarClock();
+  const shownDay = computed(() => day.value || clock.value.day);
+  const live = computed(() => shownDay.value === clock.value.day);
+  let bounds = dayWindow(shownDay.value);
   const rows = ref<Row[]>([]),
     partials = ref<Record<string, Row>>({}), // per device, the sentence being said now (DRAFT_ENGINE qwen-stream)
     convs = ref<Conversation[]>([]),
@@ -26,22 +28,26 @@ export function useLive(day: Ref<string>, page = false) {
   function doneTo(device: string) {
     const s = status.value?.devices?.find((d) => d.device === device)?.done_to ?? "",
       f = finalTo[device] ?? "";
-    return s > f ? s : f;
+    return !f || Date.parse(s) > Date.parse(f) ? s : f;
   }
   function finalize(m: { device?: string; from: string; to: string; rows: Row[] }) {
-    if (m.device) finalTo[m.device] = m.to;
+    const end = Date.parse(m.to), start = Date.parse(m.from);
+    if (m.device && (!finalTo[m.device] || Date.parse(finalTo[m.device]) < end)) finalTo[m.device] = m.to;
+    if (m.device && Date.parse(partials.value[m.device]?.start) < end) delete partials.value[m.device];
     rows.value = rows.value
       .filter((r) =>
         r.state === "draft"
-          ? !(r.source === m.device && r.start < m.to)
-          : !(m.from <= r.start && r.start < m.to && (!m.device || r.source === m.device)),
+          ? !(r.source === m.device && Date.parse(r.start) < end)
+          : !(start <= Date.parse(r.start) && Date.parse(r.start) < end && (!m.device || r.source === m.device)),
       )
       .concat(m.rows);
   }
   function addDrafts(m: { device: string; rows: Row[] }) {
-    const to = finalTo[m.device] || "";
+    const to = doneTo(m.device);
     delete partials.value[m.device]; // the sentence it showed has ended: now a draft row
-    rows.value = rows.value.concat(m.rows.filter((r) => r.start >= to));
+    const ids = new Set(m.rows.map((r) => r.id));
+    rows.value = rows.value.filter((r) => r.state !== "draft" || r.source !== m.device || !ids.has(r.id))
+      .concat(m.rows.filter((r) => !to || Date.parse(r.start) >= Date.parse(to)));
   }
   function addConv(c: Conversation) {
     if (c.state === "open") return;
@@ -50,38 +56,67 @@ export function useLive(day: Ref<string>, page = false) {
     else convs.value.push(c);
   }
 
+  // Retain pushes received while the REST snapshot is in flight. Older requests
+  // cannot repopulate the page after midnight, a zone change or a reconnect.
+  let pending: any[] | null = null;
   async function load() {
-    const d = shownDay();
-    const [rs, cs, ls, st] = await Promise.all([
-      get<Row[]>("/api/sentences", { date: d }),
-      get<Conversation[]>("/api/conversations", { date: d }),
-      get<LiveState[]>("/api/live"),
-      get<Status>("/api/status"), // at once, not at the first push 2 s later
-    ]);
-    if (d !== shownDay()) return; // another day was picked meanwhile
-    rows.value = rs;
-    lives.value = ls;
-    status.value = st;
-    convs.value = [];
-    cs.forEach(addConv);
-    ready.value = true;
+    const date = shownDay.value;
+    bounds = dayWindow(date);
+    const params = { date, ...localDayBoundsUtc(date) };
+    const queue: any[] = [];
+    pending = queue;
+    try {
+      const [rs, cs, ls, st] = await Promise.all([
+        get<Row[]>("/api/sentences", params),
+        get<Conversation[]>("/api/conversations", params),
+        get<LiveState[]>("/api/live"),
+        get<Status>("/api/status"),
+      ]);
+      refresh();
+      if (pending !== queue) return;
+      rows.value = rs.filter(bounds.inDay);
+      lives.value = ls;
+      status.value = st;
+      convs.value = [];
+      cs.forEach(addConv);
+      for (const message of queue) apply(message);
+      ready.value = true;
+    } finally {
+      if (pending === queue) pending = null;
+    }
   }
-  watch(day, () => {
+  watch([day, clock], () => {
     ready.value = false;
+    rows.value = [];
+    convs.value = [];
+    partials.value = {};
+    lives.value = [];
+    for (const device in finalTo) delete finalTo[device];
+    void loadCalendar(true);
     void load();
-  });
+  }, { flush: "sync" });
+  function resume() {
+    if (document.hidden) return;
+    const previous = clock.value;
+    refresh();
+    if (previous === clock.value) {
+      partials.value = {};
+      void load();
+    }
+  }
+  onMounted(() => document.addEventListener("visibilitychange", resume));
+  onUnmounted(() => document.removeEventListener("visibilitychange", resume));
   void load();
 
-  const { connected, send } = useSocket((m) => {
-    // Read the clock on every push: a view following today rolls over without remounting.
-    const d = shownDay(),
-      nextDay = shiftDay(d, 1);
-    // /api/sentences selects row starts in [date, next date), in the recording's local wall time.
-    const inDay = (r: { start: string }) => d <= r.start && r.start < nextDay;
-    // rows and conversations of another day than the one shown are not for this page
+  function apply(m: any) {
+    const { inDay, intersects } = bounds;
     if (m.type === "final") {
-      if (live.value && m.from < nextDay && m.to > d)
-        finalize({ ...m, rows: m.rows.filter(inDay) });
+      if (!live.value) return;
+      const next = m.rows.filter(inDay);
+      // On legacy sockets the final window is a storage clock, independent of an account label.
+      const legacy = !zoned(m.from) && (next.length || rows.value.some(r =>
+        r.start_local && Date.parse(m.from) <= Date.parse(r.start) && Date.parse(r.start) < Date.parse(m.to)));
+      if (intersects(m.from, m.to) || legacy) finalize({ ...m, rows: next });
     } else if (m.type === "draft") {
       const rs = m.rows.filter(inDay);
       if (live.value && rs.length) addDrafts({ ...m, rows: rs });
@@ -96,8 +131,13 @@ export function useLive(day: Ref<string>, page = false) {
     } else if (m.type === "live") {
       lives.value = lives.value.filter((l) => l.device !== m.device).concat(m.live ? [m.live] : []);
     } else if (m.type === "status") status.value = m;
-  }, load);
+  }
+  const { connected, send } = useSocket((m) => {
+    refresh();
+    if (m.type !== "event") pending?.push(m);
+    apply(m);
+  }, resume);
   useWatch(send, connected, () => live.value, page);
 
-  return { live, rows, partials, convs, status, lives, ready, going, connected, doneTo, reload: load };
+  return { live, shownDay, clock, rows, partials, convs, status, lives, ready, going, connected, doneTo, reload: load };
 }

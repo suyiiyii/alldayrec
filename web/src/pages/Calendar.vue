@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import AppHeader from "../components/AppHeader.vue";
 import Icon from "../components/Icon.vue";
@@ -7,19 +7,21 @@ import MonthGrid from "../components/MonthGrid.vue";
 import Skeleton from "../components/Skeleton.vue";
 import { t } from "../i18n";
 import { errorTitle } from "../lib/api";
-import { calendar, loadCalendar, monthLabel } from "../lib/calendar";
+import { calendar, loadCalendar, monthLabel, useCalendarClock } from "../lib/calendar";
 
 // Every month with sentences, newest first: a day's conversations and speech minutes, a tap opens its conversations.
 // loaded: an instance with nothing recorded yet has no months, which is not loading
 const router = useRouter();
 const loaded = ref(false),
   failed = ref<{ msg: string; title: string } | null>(null);
-onMounted(() =>
+const { clock } = useCalendarClock();
+const load = () =>
   loadCalendar(true).then(
     () => (loaded.value = true),
     (e) => (failed.value = { msg: (e as Error).message, title: errorTitle(e) }),
-  ),
-);
+  );
+onMounted(load);
+watch(clock, load);
 const months = computed(() => {
   const by: Record<string, { conversations: number; min: number }> = {};
   for (const [d, x] of Object.entries(calendar.value)) {

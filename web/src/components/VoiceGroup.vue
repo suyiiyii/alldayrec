@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localStamp, localYmd } from "../lib/time";
 import PersonPicker from "./PersonPicker.vue";
 import { onBeforeUnmount, ref, watch } from "vue";
 import { lang, t } from "../i18n";
@@ -40,7 +41,7 @@ const editing = ref(false),
 
 const mins = (s: number) =>
   s < 60 ? t("common.sec", { n: Math.round(s) }) : t("common.min", { n: Math.round(s / 60) });
-const day = (iso: string) => `${iso.slice(5, 10)} ${iso.slice(11, 16)}`;
+const day = (iso: string) => `${localYmd(iso).slice(5)} ${localStamp(iso).slice(11, 16)}`;
 const voiceId = (v: Sample) => `${v.conv}|${v.label}`;
 function stop(v: Sample) {
   if (player.playing === voiceId(v)) stopClip();

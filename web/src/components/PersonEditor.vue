@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localStamp } from "../lib/time";
 import { computed, ref, watch } from "vue";
 import { t } from "../i18n";
 import { convPath, get, post } from "../lib/api";
@@ -106,7 +107,7 @@ async function group(edge?: Identity) {
           <details v-if="current.conversations.length">
             <summary>{{ t("identity.recordings", { n: current.conversations.length }) }}</summary>
             <RouterLink v-for="c in current.conversations.slice(0, shown)" :key="c.id" :to="convPath(c.id)">
-              {{ c.start.slice(0, 19).replace("T", " ") }}
+              {{ localStamp(c.start) }}
             </RouterLink>
             <button v-if="current.conversations.length > shown" @click="shown += 20">{{ t("identity.more") }}</button>
           </details>

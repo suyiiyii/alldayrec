@@ -94,7 +94,7 @@ enum Recorder {
         setForegroundApp(on, urgentGlance: true)
         result(nil)
       case "slices": slices(a); result(nil)
-      case "status": result(status())
+      case "status": result(status().merging(["oldestQueued": Uploader.oldestQueued(dir) ?? NSNull()]) { $1 })
       case "takeLink":
         result(DeepLink.take())  // a Live Activity tap before Flutter was ready
       case "progress":  // the device page's 0.05 s poll from the tap to the fast transfer's end: status() lists the upload queue
@@ -102,8 +102,8 @@ enum Recorder {
         result(["wifi": step != nil && step?["step"] as? String != "done", "wifiStep": step ?? NSNull(), "wifiNote": b?.wifiNote ?? NSNull(),
                 "syncDone": b?.syncDoneKb ?? 0, "syncTotal": b?.syncTotalKb ?? 0, "sync": b?.ledger ?? NSNull()] as [String: Any])
       case "open":  // a link out of the server's pages, the privacy policy: Safari
-        if let s = a["url"] as? String, let u = URL(string: s) { UIApplication.shared.open(u) }
-        result(nil)
+        guard let s = a["url"] as? String, let u = URL(string: s) else { return result(false) }
+        UIApplication.shared.open(u, options: [:]) { ok in result(ok) }
       case "version": result(DeviceLog.version)  // 我的 › 关于
       case "cacheDir": result(NSTemporaryDirectory())
       case "share":  // 导出音频: a file to the system share sheet, answered as it opens (as Android's): no way out of the sheet

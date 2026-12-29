@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localYmd } from "../lib/time";
 import { computed, ref, watch } from "vue";
 import Avatar from "../components/Avatar.vue";
 import Icon from "../components/Icon.vue";
@@ -73,7 +74,7 @@ const newAlias = ref("");
 const generation = ref(useMutation());
 const aliasEdit = ref(useMutation());
 const path = computed(() => "/api/person/" + encodeURIComponent(props.name));
-const day = (iso: string) => iso.slice(0, 10);
+const day = (iso: string) => localYmd(iso);
 const stamp = (iso: string, seconds = false) =>
   day(iso) + " " + (seconds ? hhmmss(iso) : hhmm(iso));
 const link = (id: string, at?: string | null) =>

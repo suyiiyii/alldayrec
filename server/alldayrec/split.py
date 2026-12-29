@@ -323,7 +323,7 @@ def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[di
         for key, body in t.execute("SELECT key, value FROM kv WHERE key LIKE 'recap:%' OR key LIKE 'live:%'").fetchall():
             if body is not None and (new := relink(json.loads(body), cid, where, owner)) != json.loads(body):
                 db.put_kv(key, new, t)
-        db.stale_recaps({c["start"][:10], c["end"][:10]}, t)  # a cached recap is redone once the parts' summaries are in
+        db.stale_recaps({c["start"], c["end"]}, t)  # a cached recap is redone once the parts' summaries are in
 
         for cut in cuts:
             t.execute("INSERT OR IGNORE INTO walls VALUES (?, ?)", (device, cut))
@@ -408,7 +408,7 @@ def unsplit(parts: list[dict], walls: list[str], undone: list[str], revisions: l
             db.bump_kv(f"conversation_revision:{c['id']}", t)
             db.put_kv(f"curated_depth:{c['id']}", None, t)
             db.put_kv(f"curated_checked:{c['id']}", None, t)
-            db.stale_recaps({c["start"][:10], c["end"][:10]}, t)
+            db.stale_recaps({c["start"], c["end"]}, t)
         for old in gone:
             db.put_kv(f"curated_depth:{old}", None, t)
             db.put_kv(f"curated_checked:{old}", None, t)

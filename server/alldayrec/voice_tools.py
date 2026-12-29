@@ -21,6 +21,7 @@ from alldayrec import audio
 from alldayrec import bank
 from alldayrec import compute
 from alldayrec import core
+from alldayrec import account_time
 from alldayrec import db
 from alldayrec import infer
 from alldayrec import store
@@ -75,7 +76,8 @@ def sentence(ref: str) -> dict:
             raise Refused(f"没有这段对话：{cid!r}", 404)
         if not TIME.fullmatch(at):
             raise Refused(f"「对话 id@时:分:秒」的时间要写成 HH:MM:SS，不是 {at!r}")
-        rows = [dict(r) for r in db.conversation_records(c) if r["start"][11:19] == at]
+        clock = account_time.clock()
+        rows = [dict(r) for r in db.conversation_records(c) if clock.local(r["start"])[0][11:19] == at]
         if not rows:
             raise Refused(f"对话 {c['id']} 里没有 {at} 开始的句子：时间照抄 transcript 每行开头的", 404)
     else:

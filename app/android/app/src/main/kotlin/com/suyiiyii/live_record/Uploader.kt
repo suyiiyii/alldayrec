@@ -60,6 +60,8 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         fun queue(dir: File) = dir.listFiles { f -> f.name.endsWith(".ogg") }?.sortedBy { it.name } ?: emptyList()
         /** A piece's file name is its start (ms) and, for the BLE recorder, '@' and the device name before .ogg */
         fun startMs(f: File) = f.nameWithoutExtension.substringBefore('@').toLong()
+        /** Since when (ms) the longest-waiting piece is in the queue: closed as it is queued (0: gone up meanwhile). */
+        fun oldestQueued(dir: File) = queue(dir).map { it.lastModified() }.filter { it > 0 }.minOrNull()
         fun deviceOf(f: File) = f.nameWithoutExtension.substringAfter('@', "")
 
         enum class Answer { OK, BAD_AUDIO, AUTH, REFUSED, RETRY }

@@ -18,7 +18,7 @@ import anyio
 import numpy as np
 
 from alldayrec import gain
-from alldayrec import net
+from alldayrec import net, tenant
 from alldayrec.segmenter import SR
 
 DEFAULT_BASE_URL = "https://api.assemblyai.com"
@@ -134,14 +134,20 @@ def _is_retryable(exc: Exception) -> bool:
     return isinstance(exc, (TimeoutError, urllib.error.URLError))
 
 
-async def _request(method: str, url: str, *, secret: str, timeout: float, deadline: float, **kw):
+async def _request(method: str, url: str, *, secret: str, timeout: float, deadline: float, submission=False, **kw):
     """Send one HTTP request via net.request with bounded retries on 429/5xx/transport failures.
     4xx auth/param errors (400/401/403/404/422) fail immediately without retry; API key is redacted from errors."""
+    from alldayrec import asr
+
     for attempt in range(MAX_RETRIES + 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"assemblyai request timed out after {WAIT_S:.0f} s")
+        if method == "POST":
+            await tenant.wait_processing()
         try:
+            if submission:
+                asr._submitted("assemblyai")
             return await net.request(method, url, min(timeout, remaining), **kw)
         except Exception as e:
             if not _is_retryable(e) or attempt >= MAX_RETRIES:
@@ -363,6 +369,7 @@ async def transcribe(x: np.ndarray, words=()) -> list[dict]:
     sub_resp = await _request(
         "POST",
         f"{base}/v2/transcript",
+        submission=True,
         secret=key,
         timeout=REQUEST_TIMEOUT_S,
         deadline=deadline,

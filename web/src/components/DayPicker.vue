@@ -3,7 +3,7 @@ import { computed, onMounted, ref, useTemplateRef, watch } from "vue";
 import Icon from "./Icon.vue";
 import MonthGrid from "./MonthGrid.vue";
 import { t } from "../i18n";
-import { calendar, dayLabel, loadCalendar, monthLabel, neighbour, today } from "../lib/calendar";
+import { calendar, dayLabel, loadCalendar, monthLabel, neighbour, deviceToday } from "../lib/calendar";
 
 // < 10月1日 周三 >: the arrows go to the nearest day with sentences, the date opens a month of them
 const props = defineProps<{ day: string }>();
@@ -30,7 +30,7 @@ watch(
 onMounted(() => loadCalendar());
 
 const prev = computed(() => neighbour(props.day, -1));
-const next = computed(() => neighbour(props.day, 1) ?? (props.day < today() ? today() : undefined));
+const next = computed(() => neighbour(props.day, 1) ?? (props.day < deviceToday() ? deviceToday() : undefined));
 const info = computed(() => calendar.value[props.day]);
 function shiftMonth(n: number) {
   const [y, m] = month.value.split("-").map(Number);
@@ -54,7 +54,7 @@ function pick(d: string) {
       <Icon name="chevron-left" />
     </button>
     <button class="label" @click="toggle">
-      {{ day === today() ? t("common.today") : dayLabel(day) }}
+      {{ day === deviceToday() ? t("common.today") : dayLabel(day) }}
       <span v-if="info" class="sub">{{ t("calendar.convs", info.conversations) }}</span>
     </button>
     <button
@@ -75,7 +75,7 @@ function pick(d: string) {
         <button class="arrow" :title="t('dayPicker.nextMonth')" @click="shiftMonth(1)">
           <Icon name="chevron-right" />
         </button>
-        <button class="today" @click="pick(today())">{{ t("common.today") }}</button>
+        <button class="today" @click="pick(deviceToday())">{{ t("common.today") }}</button>
       </div>
       <MonthGrid :month="month" :selected="day" @pick="pick" />
     </div>

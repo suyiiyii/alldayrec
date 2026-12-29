@@ -21,7 +21,7 @@ export function useSocket(onMessage: (m: any) => void, onResync: () => void) {
     if (stopped || ws) return;
     clearTimeout(retry);
     retry = 0;
-    ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+    ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?time=utc`);
     last = Date.now();
     ws.onopen = () => {
       const now = Date.now();

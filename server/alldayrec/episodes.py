@@ -36,6 +36,7 @@ from typing import Any
 import anyio
 import anyio.to_thread
 
+from alldayrec import account_time
 from alldayrec import curator
 from alldayrec import db
 from alldayrec import sound_events
@@ -817,7 +818,8 @@ async def resummarize_episode(
                     f"{' → ' + td['to'] if td.get('to') else ''}：{td.get('text') or ''}"
                     f"{'（截止 ' + td['due'] + '）' if td.get('due') else ''}"
                 )
-        cal = summary.calendar(dt.date.fromisoformat(ordered[0]["start"][:10]))
+        day = account_time.clock().day(ordered[0]["start"])
+        cal = summary.calendar(dt.date.fromisoformat(day)) + summary.date_map(all_rows)
         terms = summary.terms_line()
         return rows_by_conv, stitched, all_rows, l1_todos, ref_map, ref_lines, member_summaries_lines, cal, terms
 
@@ -826,7 +828,7 @@ async def resummarize_episode(
     )
     user_msg = (
         f"Episode ID: {ep_id}\n"
-        f"日期: {ordered[0]['start'][:10]}  起止: {ordered[0]['start'][11:19]}–{ordered[-1]['end'][11:19]}\n"
+        f"原始时钟日期: {ordered[0]['start'][:10]}  起止: {ordered[0]['start'][11:19]}–{ordered[-1]['end'][11:19]}\n"
         + (f"{terms}\n" if terms else "")
         + f"\n## 各子段原有摘要（仅供参考）\n" + "\n".join(member_summaries_lines)
         + f"\n\n## 各子段原有待办（请去重合并，保留对应 source_refs 编号）\n"
@@ -972,7 +974,7 @@ def commit_episode(
         _sync_inherited_marks(ep_id, unified["todos"], t)
         if evaluated_conv_id:
             _set_checked(evaluated_conv_id, expected_revs.get(evaluated_conv_id), t)
-        affected_days = {m["start"][:10] for m in ordered}
+        affected_days = {m["start"] for m in ordered}
         db.stale_recaps(affected_days, t)
         return db.episode(ep_id, t)
 
@@ -1021,7 +1023,7 @@ def unmerge_episode(ep_id: str) -> dict | None:
         for cid in member_ids:
             c = db.conversation(cid)
             if c:
-                affected_days.add(c["start"][:10])
+                affected_days.add(c["start"])
         if affected_days:
             db.stale_recaps(affected_days, t)
 
@@ -1436,7 +1438,7 @@ def search_with_episodes(
     member_map = db.active_episode_member_map() if enabled() else {}
     paged_sources = before_id is not None and not q
     if not member_map and not paged_sources:
-        res = db.search(q, tag, who, after, before, limit, local=local, sort=sort, device=device, exact=exact, fuzzy=fuzzy)
+        res = db.search(q, tag, who, after, before, limit, local=local, sort=sort, device=device, exact=exact, fuzzy=fuzzy, before_id=before_id or "")
         return sound_events.with_tags(res) if with_sound_tags else res
 
     # Path A: empty q (home timeline browsing) — exact pagination by merging standalone L1s + active Episodes
@@ -1481,7 +1483,7 @@ def search_with_episodes(
 
     # Path B: keyword search — search L1s (over-fetching slightly for folded members) + active Episode unified summaries
     fetch_lim = max(limit * 3, 60) if limit > 0 else 0
-    raw_hits = db.search(q, tag, who, after, before, fetch_lim, local=local, sort=sort, device=device, exact=exact, fuzzy=fuzzy)
+    raw_hits = db.search(q, tag, who, after, before, fetch_lim, local=local, sort=sort, device=device, exact=exact, fuzzy=fuzzy, before_id=before_id or "")
 
     out: list[dict] = []
     ep_pos: dict[str, int] = {}
@@ -1520,7 +1522,9 @@ def search_with_episodes(
         eid = ep["id"]
         if eid in ep_pos:
             continue
-        if not _episode_matches_filters(ep, tag=tag, who=who, after=after, before=before, device=device):
+        if before and before_id and (ep["start"], eid) >= (before, before_id):
+            continue
+        if not _episode_matches_filters(ep, tag=tag, who=who, after=after, before="" if before_id else before, device=device):
             continue
         if _episode_summary_matches_q(ep, q):
             card = episode_card(ep)

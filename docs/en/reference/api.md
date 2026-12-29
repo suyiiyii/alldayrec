@@ -17,6 +17,13 @@ the server's OpenAPI. Each description is the first sentence of the endpoint fun
 - When `tenants.json` has a single tenant whose token is empty, there is no authentication.
 - The firmware writes (`POST /api/firmware`, `PATCH /api/firmware/{model}/{version}`) also need `X-Firmware-Token: <FIRMWARE_TOKEN>`.
 
+## Instants and calendar days
+
+- Send `X-Time-Format: utc` or `time=utc` on REST requests and connect to `/ws?time=utc` for RFC 3339 UTC timestamps ending in `Z`. Older clients keep server wall times. Epoch numbers, durations, dates and IDs stay unchanged.
+- For `/api/sentences`, `/api/conversations`, `/api/sounds/day` and `/api/recap`, pass both `from` (inclusive) and `to` (exclusive) as offset timestamps. These take precedence over `date`. Construct both local midnights separately because a day can span 23 or 25 hours. Conversations belong to their start day. Only an identical interval can reuse a cached recap.
+- Alternatively, send `date=YYYY-MM-DD`. These routes, `/api/days`, `/api/calendar`, `/api/search`, `/api/ask` and `/mcp` accept the query parameter `tz` (e.g. `America/New_York`) with a fallback `tz_offset_min` (minutes east of UTC). The account calendar defaults to the server zone. A viewer override never changes the account setting. Fixed offsets cannot represent daylight saving transitions.
+- For chronological pagination, echo the last `start` and `id` as `before` and `before_id`. When a sound scan pauses early, use its `X-Searched-To` and `X-Searched-Id` headers instead.
+
 ## Not in the tables
 
 - Bodies of raw bytes, which OpenAPI does not describe: the body of `POST /api/chunks` is one whole audio file, the body of `POST /api/firmware` a firmware package.
@@ -155,7 +162,7 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | The ASR and LLM calls since `since`, by kind and engine (db.calls), and the StepFun balance (db.balance). | `since` (query, string) |
+| `GET` | Calls, measured operations and provider submissions since the requested boundary. | `since` (query, string) |
 
 ### `/api/perf`
 
@@ -232,17 +239,24 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 | `GET` | Tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | — |
 | `PUT` | Update tenant's original audio retention policy: null/'forever' (default), 0, 30, or 90 days. | body: JSON object |
 
+### `/api/timezone`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | Return this account's time zone and the instance zone used to interpret offset-free timestamps. | — |
+| `PUT` | Set this account's IANA time zone. | body: JSON object |
+
 ### `/api/sentences`
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | (no docstring) | `date?` (query, string) |
+| `GET` | Final and draft rows starting in the requested half-open day or interval. | `date?` (query, string)<br>`from?` (query, string)<br>`to?` (query, string) |
 
 ### `/api/conversations`
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | (no docstring) | `date?` (query, string) |
+| `GET` | Open and closed conversations by start in the requested day or interval. | `date?` (query, string)<br>`from?` (query, string)<br>`to?` (query, string) |
 
 ### `/api/days`
 
@@ -272,7 +286,7 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | The day's sound events by device, as runs of minutes (sound_events.day): [] while the tenant's sound is off. | `date` (query, string) |
+| `GET` | Sound event runs per device in the requested day or interval. | `date?` (query, string)<br>`from?` (query, string)<br>`to?` (query, string) |
 
 ### `/api/sounds/wrong`
 
@@ -330,7 +344,7 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | A day's recap, the newest one when no day is given; null when there is none. | `date?` (query, string) |
+| `GET` | A day's recap, the newest one when no day is given; null when there is none. | `date?` (query, string)<br>`from?` (query, string)<br>`to?` (query, string) |
 
 ### `/api/todos/due`
 
@@ -690,6 +704,13 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 | Method | Description | Parameters |
 |---|---|---|
 | `GET` | Every 上报问题, the newest first: the note, the page, the row as it read then (row), the closed conversation that holds its start (none: it goes on, then going, or its words made none). | — |
+
+### `/api/recognition-feedback`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | Choose local storage or preview an optional text recipient's purpose, retention and one-use grant. | — |
+| `POST` | Send the approved note and optional single sentence. | body: JSON object |
 
 ### `/api/sentences/{sid}/speaker`
 

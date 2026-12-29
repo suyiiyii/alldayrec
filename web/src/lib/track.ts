@@ -1,5 +1,5 @@
 // The conversation player's arithmetic (lib/audio.ts plays it). No Vue here: track.check.ts runs it under plain
-// node. Times are unix ms; the API's are local wall-clock strings without a zone, parsed with Date.parse
+// node. Times are unix ms; requests use UTC instants
 import { anonymous } from "./speakers.ts";
 
 export const WINDOW = 110_000; // one /api/audio request: the server cuts at most 120 s (routes_audio.py cut())
@@ -12,7 +12,7 @@ export const windowStart = (k: number) =>
   k < FIRST.length ? FIRST.slice(0, k).reduce((a, b) => a + b, 0) : 40_000 + (k - FIRST.length) * WINDOW;
 export const windowLen = (k: number) => (k < FIRST.length ? FIRST[k] : WINDOW);
 
-// a time as the API writes it: local, no zone, to the ms (2026-10-24T09:30:12.200)
+// datetime-local input: local, no zone, to the ms (2026-10-24T09:30:12.200)
 export const isoLocal = (ms: number) =>
   new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 23);
 
@@ -22,7 +22,7 @@ export const isoLocal = (ms: number) =>
 export function windowAsk(from: number, to: number, k: number): [string, string] | null {
   const a = from + windowStart(k),
     b = Math.min(a + windowLen(k), to);
-  return b - a > 400 ? [isoLocal(a + 200), isoLocal(b - 200)] : null;
+  return b - a > 400 ? [new Date(a + 200).toISOString(), new Date(b - 200).toISOString()] : null;
 }
 
 // the last of the rows (their starts, in order) started by ms: its index, -1 before the first

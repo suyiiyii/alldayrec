@@ -1,3 +1,4 @@
+import { localYmd } from "./time.ts";
 // 导出 (the conversation page's ⋯): one conversation's sentences as TXT or SRT, made here from what the page loaded
 // (/api/conversation/{id}: its final rows only), then copied, downloaded or shared. export.check.ts runs toTxt, toSrt
 // and fileName under plain node
@@ -36,8 +37,8 @@ function rowsOf(c: Conv) {
 
 // 2026-12-01 14:05–14:40, then a sentence a line: 「14:05:03 说话人 2：……」. Two devices: each one's under [设备 n]
 export function toTxt(c: Conv) {
-  const day = c.start.slice(0, 10),
-    endDay = c.end.slice(0, 10);
+  const day = localYmd(c.start),
+    endDay = localYmd(c.end);
   const out = [`${day} ${hhmm(c.start)}–${endDay === day ? "" : endDay + " "}${hhmm(c.end)}`];
   const { rows, many } = rowsOf(c);
   const devs = many ? [...new Set(rows.map((x) => x.dev))] : [0];
@@ -53,6 +54,7 @@ export function toTxt(c: Conv) {
 // ms from the zoneless local time's own fields: Date.parse would read it in the browser's zone, an hour off across a
 // DST change
 const ms = (iso: string) => {
+  if (/(?:Z|[+-]\d\d:\d\d)$/.test(iso)) return Date.parse(iso);
   const [y, mo, d, h, mi, s, frac = "0"] = iso.split(/[^\d]/);
   return Date.UTC(+y, +mo - 1, +d, +h, +mi, +s, +frac.padEnd(3, "0").slice(0, 3));
 };
@@ -66,7 +68,7 @@ export function toSrt(c: Conv) {
   const t0 = ms(c.start);
   const { rows, many } = rowsOf(c);
   return rows
-    .sort((a, b) => (a.r.start < b.r.start ? -1 : a.r.start > b.r.start ? 1 : 0))
+    .sort((a, b) => ms(a.r.start) - ms(b.r.start))
     .map(({ r, dev }, i) => {
       const a = Math.max(0, ms(r.start) - t0),
         e = ms(r.end) - t0,
@@ -80,7 +82,7 @@ export function toSrt(c: Conv) {
 // AllDayRec-2026-12-01-1405.txt: the date and time it started, no title or names (they go wherever the file is sent);
 // the server names the audio so too (routes_audio.py conversation_audio)
 export const fileName = (c: Pick<Conv, "start">, ext: "txt" | "srt" | AudioFmt) =>
-  `AllDayRec-${c.start.slice(0, 10)}-${c.start.slice(11, 13)}${c.start.slice(14, 16)}.${ext}`;
+  `AllDayRec-${localYmd(c.start)}-${hhmm(c.start).replace(":", "")}.${ext}`;
 
 // 复制全文, inside the tap
 export async function copyAll(text: string) {

@@ -95,6 +95,7 @@ Each piece with raw scores also records two flags. `diarization.pyannote_reviewe
 | `device_log` | Device events uploaded by the phones, including the recorders' own logs |
 | `device_status` | Recorder status read by the clients (battery, card, firmware) |
 | `device_gain` | Each device's gains by time: device, from when (unix ms), capture gain `capture_db` (reported by the device or written down), calibration offset `offset_db` (applied by the server after decoding, to −26 dBov; none: 0), source (`manual`, `reported`), note. An offset for the device's sensitivity is set from 0 ([Device gain](configuration.md#device-gain-device-gain)). See [Levels and gains](../explanation/architecture.md#levels-and-gains) (since v0.5.0) |
+| `call_usage` | Measured operations, submissions, retries, call results, submitted audio and token usage. No text or audio content. Not a bill. |
 | `calls` | Duration, result and usage of each ASR and LLM call, without content |
 | `balances` | Prepaid account balances, recorded hourly |
 | `perf_stalls` | Times the event loop was held up: when it ended, how many milliseconds, in which functions (only in the first tenant's store; since v0.3.0) |

@@ -315,7 +315,10 @@ def age_out(day: str) -> list[dict]:
     due (the last: its own, another of its group, a seen or hint row) put as stale, the last mention as its evidence; the
     rows kept. Older todos are left as they are (the due list's 更早)."""
     shut, folded, same, last = db.shut_todos(), db.folded_todos(), db.same_todos(), {}
-    todos = db.todos_since((dt.date.fromisoformat(day) - dt.timedelta(days=WINDOW_DAYS)).isoformat(), day + "T99")
+    from alldayrec import account_time
+    clock = account_time.clock()
+    lo = (dt.date.fromisoformat(day) - dt.timedelta(days=WINDOW_DAYS)).isoformat()
+    todos = db.todos_since(clock.boundary(lo), clock.bounds(day)[1])
     for c, i, t in todos:
         h, at = same.get(i, i), t.get("at") or c["start"]
         if at > last.get(h, ("",))[0]:
@@ -331,7 +334,7 @@ def age_out(day: str) -> list[dict]:
     out, now, en = [], dt.datetime.now().isoformat(timespec="seconds"), summary.lang_line() == summary.EN
     for h, (_, i, due) in due_of.items():
         at, src, sentence, quote, speaker = last[h]
-        since = max(due, at[:10])
+        since = max(due, clock.day(at))
         if (dt.date.fromisoformat(day) - dt.date.fromisoformat(since)).days > STALE_DAYS:
             reason = (f"Due {due}; not mentioned for {STALE_DAYS}+ days since" if en else f"截止 {due}，之后 {STALE_DAYS} 天以上没人再提")
             out.append({"todo": i, "kind": "stale", "reason": reason, "src": src, "sentence": sentence, "at_said": at, "speaker": speaker,

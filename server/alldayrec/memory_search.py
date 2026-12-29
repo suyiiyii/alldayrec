@@ -1,7 +1,7 @@
 """Bounded read projection for the optional built-in memory tool. No history or implicit backfill."""
 import json
 
-from alldayrec import db, memory
+from alldayrec import account_time, db, memory
 from alldayrec.tenant import T
 
 
@@ -19,6 +19,7 @@ def _sources(c, item, details, conversation):
     key = (primary["sentence_id"], primary["at"], primary["quote"]) if primary else (None, None, None)
     # Even a long list of later alternatives cannot displace the decision itself.
     reason = details.get("reason") if decision else None
+    clock = account_time.clock(c)
     refs = []
     for cid, at, sid, quote in c.execute(
         "SELECT DISTINCT conversation,at,sentence_id,quote FROM memory_sources "
@@ -43,8 +44,9 @@ def _sources(c, item, details, conversation):
             if len(rows) == 1 and rows[0]["id"] == sid and rows[0]["start"] == at:
                 text = rows[0]["text"] or ""
                 excerpt = _clip(quote, 110)
-                if excerpt and quote in text:
-                    ref = {"ref": f"[{cid} {at[11:19]}]", "speaker": _clip(rows[0]["speaker"], 40), "quote": excerpt}
+                local, warning = clock.local(at)
+                if excerpt and quote in text and not warning:
+                    ref = {"ref": f"[{cid} {local[11:19]}]", "speaker": _clip(rows[0]["speaker"], 40), "quote": excerpt}
         if ref not in refs:
             refs.append(ref)
         if len(refs) == (3 if decision else 2):

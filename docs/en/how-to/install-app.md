@@ -52,9 +52,9 @@ An app you install with a free Apple ID stops opening after 7 days and has to be
 ## Connect to the server
 
 1. In a browser on your computer, open the web UI at an address the phone can reach (see [Reach the server from a phone](./remote-access.md)), then open **连接手机** (`/connect`).
-2. In the app, open **我的 › 设置** (Me › Settings), tap **扫码登录** (Scan to sign in) and scan the QR code on the web page. The app fills in and saves the server address and token for you.
+2. In the app, open **我的** (Me), tap the account card at the top, then **扫码连接** (Scan QR code), and scan the QR code on the web page. The app fills in and saves the server address and token for you. Before you sign in, the button is on the app's first page.
 
-If scanning isn't convenient, fill in **地址** (Address) and **Token** by hand in **设置**, then tap **保存** (Save).
+If scanning isn't convenient, fill in **服务器地址** (Server URL) and **Token** by hand on the same page, then tap **连接** (Connect).
 
 ## Next steps
 

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localYmd } from "../lib/time";
 // One L2 Episode (same-session interrupted/resumed continuation): unified title, summary, topics, deduplicated todos
 // & decisions, stitched chronological transcript across all member L1 segments with clear interruption/silence-gap
 // dividers + one-click jump to extracted calls, and an idempotent lossless "拆回独立片段" (unmerge) button.
@@ -24,6 +25,7 @@ import {
   type EpisodeDetail,
 } from "../lib/api";
 import { track, trackClose, trackOpen, trackSeek } from "../lib/audio";
+import { accountZone } from "../lib/accountTime";
 import { dayLabel } from "../lib/calendar";
 import { episodeTrackAt, episodeTracks } from "../lib/episodePlayback";
 import { useMutation } from "../lib/mutation";
@@ -65,9 +67,9 @@ const setTab = (next: Tab) =>
 
 const tracks = computed(() => ep.value && episodeTracks(ep.value));
 const segmented = computed(() => !tracks.value?.whole);
-const crossDay = computed(() => ep.value?.start.slice(0, 10) !== ep.value?.end.slice(0, 10));
+const crossDay = computed(() => ep.value && localYmd(ep.value.start) !== localYmd(ep.value.end));
 const clock = (time: string, seconds = false) =>
-  (crossDay.value ? time.slice(5, 10) + " " : "") + (seconds ? hhmmss(time) : hhmm(time));
+  (crossDay.value ? localYmd(time).slice(5) + " " : "") + (seconds ? hhmmss(time) : hhmm(time));
 const selected = ref<string>();
 const currentRows = computed(() => !segmented.value ? ep.value?.rows ?? [] :
   ep.value?.segments.find((seg) => seg.conv_id === selected.value)?.rows ?? []);
@@ -125,14 +127,18 @@ function formatDuration(sec: number): string {
 }
 
 watch(markConflict, load);
-async function load() {
-  const id = props.id;
+watch(accountZone, () => { if (ep.value) void fetchEpisode(true); });
+function load() { return fetchEpisode(false); }
+async function fetchEpisode(labelsOnly: boolean): Promise<void> {
+  const id = props.id, zone = accountZone.value;
   try {
     const x = await get<EpisodeDetail>(`/api/episode/${encodeURIComponent(id)}`);
     if (id !== props.id) return;
+    if (zone !== accountZone.value) return fetchEpisode(labelsOnly);
     ep.value = x;
     missing.value = false;
     failed.value = null;
+    if (labelsOnly) return; // never restart a segment or seek again on a time zone change
     const whole = tracks.value?.whole;
     if (whole && x.rows.length) trackOpen(whole.from, whole.to, whole.device);
     else {
@@ -246,7 +252,7 @@ watch(
             :to="'/c/' + encodeURIComponent(m.id)"
           >
             <span class="seg-tag">{{ t("episode.partN", { n: idx + 1 }) }}</span>
-            <span class="seg-time">{{ clock(m.start) }}–{{ clock(m.end) }}</span>
+            <span class="seg-time">{{ clock(m.start_local ?? m.start) }}–{{ clock(m.end_local ?? m.end) }}</span>
             <span class="seg-title">{{ m.title || t("convItem.untitled") }}</span>
             <Icon name="chevron-right" :size="16" />
           </RouterLink>
@@ -262,8 +268,9 @@ watch(
         </div>
         <h1>{{ s?.title ? said(s.title) : t("convItem.untitled") }}</h1>
         <div class="meta">
-          <span>{{ dayLabel(ep.start.slice(0, 10)) }} {{ hhmm(ep.start) }}–{{ crossDay ? dayLabel(ep.end.slice(0, 10)) + ' ' : '' }}{{ hhmm(ep.end) }}</span>
+          <span>{{ dayLabel(localYmd(ep.start)) }} {{ hhmm(ep.start) }}–{{ crossDay ? dayLabel(localYmd(ep.end)) + ' ' : '' }}{{ hhmm(ep.end) }}</span>
           · <span>{{ t("common.min", { n: minutes(ep) }) }}</span>
+          <span v-if="ep.timezone_warning"> · {{ t("convItem.timezoneWarning") }}</span>
           <template v-if="ep.speech_s != null">
             · <span>{{ t("episode.speechMin", { n: Math.max(1, Math.round(ep.speech_s / 60)) }) }}</span>
           </template>
@@ -309,7 +316,7 @@ watch(
                   @click="jumpToAt(ep.segments.find((seg) => seg.conv_id === m.id)?.rows[0]?.start ?? m.start, m.id)"
                 >
                   <span class="seg-tag">{{ t("episode.partN", { n: idx + 1 }) }}</span>
-                  <span class="seg-time">{{ clock(m.start) }}–{{ clock(m.end) }}</span>
+                  <span class="seg-time">{{ clock(m.start_local ?? m.start) }}–{{ clock(m.end_local ?? m.end) }}</span>
                   <span v-if="segmented && m.device" class="seg-device">{{ m.device }}</span>
                   <span class="seg-title">{{ m.title ? said(m.title) : t("convItem.untitled") }}</span>
                 </button>
@@ -490,7 +497,7 @@ watch(
             <div class="seg-header">
               <div class="seg-header-left">
                 <span class="seg-tag">{{ t("episode.partN", { n: idx + 1 }) }}</span>
-                <span class="seg-time">{{ clock(seg.start) }}–{{ clock(seg.end) }}</span>
+                <span class="seg-time">{{ clock(seg.start_local ?? seg.start) }}–{{ clock(seg.end_local ?? seg.end) }}</span>
                 <span v-if="segmented && seg.device" class="seg-device">{{ seg.device }}</span>
                 <button v-if="segmented && tracks?.parts.has(seg.conv_id)" class="btn-ghost part-play" type="button"
                   @click="seek(seg.start, true, seg.conv_id)">

@@ -18,7 +18,7 @@ import uuid
 import anyio
 import numpy as np
 
-from alldayrec import alignment, gain
+from alldayrec import alignment, gain, tenant
 
 URL = "wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_{mode}"
 RESOURCE = "volc.seedasr.sauc.duration"
@@ -76,6 +76,7 @@ def utterances(payload: dict | None) -> list[dict]:
 async def _session(x: np.ndarray, mode: str, pace_s: float, options: dict, consume, *, empty_packet: bool = False) -> dict:
     """Send one request while consuming answers; a reader failure cancels the sender."""
     import websockets
+    from alldayrec import asr
     headers = {"X-Api-Key": os.environ["VOLC_ASR_KEY"], "X-Api-Resource-Id": RESOURCE,
                "X-Api-Connect-Id": str(uuid.uuid4()), "X-Api-Request-Id": str(uuid.uuid4())}
     req = {"user": {"uid": "live-record"},
@@ -90,7 +91,10 @@ async def _session(x: np.ndarray, mode: str, pace_s: float, options: dict, consu
     responses, t0 = 0, time.perf_counter()
     # ping_interval=None: while packets pour in faster than real time the server does not answer pings in time
     async with websockets.connect(URL.format(mode=mode), additional_headers=headers, max_size=None, ping_interval=None) as ws:
-        await ws.send(frame(FULL_CLIENT, POS_SEQ, 1, json.dumps(req).encode()))
+        request = frame(FULL_CLIENT, POS_SEQ, 1, json.dumps(req).encode())
+        await tenant.wait_processing()
+        asr._submitted("volc")
+        await ws.send(request)
         first = parse(await ws.recv())
         if first["type"] == SERVER_ERROR:
             raise RuntimeError(f"{first['code']}: {first['payload']}")
@@ -111,7 +115,9 @@ async def _session(x: np.ndarray, mode: str, pace_s: float, options: dict, consu
             tg.start_soon(reader)
             for i, pk in enumerate(packets, start=2):
                 end = i == len(packets) + 1
+                await tenant.wait_processing()
                 await ws.send(frame(AUDIO_ONLY, NEG_WITH_SEQ if end else POS_SEQ, -i if end else i, pk))
+                asr._sent_pcm(len(pk))
                 if pace_s:
                     await anyio.sleep(pace_s)
             tg.cancel_scope.deadline = anyio.current_time() + 120  # the answer to the last packet

@@ -12,7 +12,7 @@ import anyio
 import anyio.to_thread
 import numpy as np
 
-from alldayrec import alignment, asr
+from alldayrec import account_time, alignment, asr
 from alldayrec import audio
 from alldayrec import compute
 from alldayrec import db
@@ -22,6 +22,7 @@ from alldayrec import live
 from alldayrec import perf
 from alldayrec import qwen_stream
 from alldayrec import summary
+from alldayrec import tenant
 from alldayrec import threads
 from alldayrec import ws
 from alldayrec.conversations import counts_as_speech, IGNORE, Grouper
@@ -125,7 +126,9 @@ async def pipeline(device: str):
     async def feed():
         """The device's audio stream into the final layer's segmenter, the next stretch only while not full()."""
         nonlocal waiting
+        await tenant.wait_processing()
         async for t, x in audio.stream(device, st.done_to, spent=fcost):
+            await tenant.wait_processing()
             while full():
                 waiting = True
                 await anyio.sleep(0.1)
@@ -141,7 +144,9 @@ async def pipeline(device: str):
         """The draft layer's own stream: the device's newest DRAFT_BACK_S of audio, whatever the final layer is busy
         with. A backlog (a phone back after hours offline sends them at once) is skipped here and finalized in order
         by the final layer; fed through feed(), drafts waited until it was all final (10-06: hours)."""
+        await tenant.wait_processing()
         async for t, x in audio.stream(device, None, edge_s=DRAFT_BACK_S, spent=dcost):
+            await tenant.wait_processing()
             st.edge_end = t + dt.timedelta(seconds=len(x) / SR)
             with perf.timed(dcost, "vad_ms"):
                 try:
@@ -292,6 +297,12 @@ async def pipeline(device: str):
                     db.put_timeline(rec["id"], lv, t)
                     rec["via_live"] = True  # its agent writes the final summary
                     attached = True
+            # The first upload after days offline may take this ordinary path, without a late span.
+            # A midnight-spanning peer can move the day's single observation to the preceding day.
+            affected = {stamp for r in recs if T().memory_capture or r["speech_s"] >= summary.MIN_SPEECH_S
+                        for stamp in (r["start"], r["end"])}
+            if affected:
+                db.stale_recaps(affected, t)
             if hi:
                 # to the µs, the sample it is (Segmenter.sample_at): to the ms, a restart took the last samples
                 # before it as not final yet (10-24: 11 samples alone to the engine, again and again)
@@ -346,7 +357,12 @@ async def pipeline(device: str):
         o = open_view()
         if o is None:  # it closed between the start and now
             return
-        lv = st.live if st.live and overlaps(st.live, o) else live.new(o["start"], device, db.conversations(o["start"][:10], o["start"]))
+        if st.live and overlaps(st.live, o):
+            lv = st.live
+        else:
+            clock = account_time.clock()
+            lo = clock.boundary(clock.day(o["start"]))
+            lv = live.new(o["start"], device, db.conversations(lo, o["start"]))
         rows, speech = [r for r in o["sentences"] if r.get("text")], o["speech_s"]
         try:
             res = await live.analyze(lv, rows)
@@ -844,13 +860,15 @@ async def pipeline(device: str):
                 continue
             if not drafting():
                 continue
+            await tenant.wait_processing()
             catch_up("实时流，")
             base = max(dseg.audio_base, dseg.sample_at(st.draft_to))
             if dseg.samples <= base:
                 continue  # nothing to send: the server would end the session after 23 s and count it failed
             sent, t, err, finished = base, time.perf_counter(), None, False
+            session = qwen_stream.Session()
             try:
-                async with qwen_stream.Session() as s, anyio.create_task_group() as tg:
+                async with session as s, anyio.create_task_group() as tg:
                     async def pump():
                         nonlocal sent, finished
                         new = time.perf_counter()
@@ -872,8 +890,10 @@ async def pipeline(device: str):
                     st.draft_to = max(st.draft_to, dseg.time_at(sent))
                     db.put_kv(f"draft_to:{device}", iso(st.draft_to))
                 log.info("%s draft stream ended after %.0f s, %.0f s of audio", device, time.perf_counter() - t, (sent - base) / SR)
-            except Exception as e:
+            except BaseException as e:
                 err = threads.first(e)
+                if not isinstance(err, Exception):
+                    raise
                 log.warning("%s draft stream failed after %.0f s: %r", device, time.perf_counter() - t, err)
                 st.draft = {"error": str(err)[:200]}
                 if down is None:
@@ -881,7 +901,10 @@ async def pipeline(device: str):
                     log.warning("%s draft stream down: draft passes by %s until a session works, one tried every %d s",
                                 device, asr.ENGINE_FALLBACK or asr.window_engine(), STREAM_RETRY_S)
                 retry_at = time.monotonic() + STREAM_RETRY_S
-            db.add_call("draft", "qwen-stream", device, round((time.perf_counter() - t) * 1000), err and asr.failure(err), (sent - base) / SR, (sent - base) / SR)
+            finally:
+                duration = (sent - base) / SR
+                db.add_call("draft", "qwen-stream", device, round((time.perf_counter() - t) * 1000), err and asr.failure(err),
+                            duration, **qwen_stream.usage(session, duration))
             st.partial = None
             await ws.broadcast({"type": "partial", "device": device, "row": None})
 

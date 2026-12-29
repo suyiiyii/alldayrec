@@ -45,6 +45,11 @@ def init():
     with tx() as c:
         db_schema.upgrade(c, resolve_todo=resolve_todo, todo_by_text=todo_by_text,
                           backfill_contacts=_migrate_contacts_and_vault)
+        initial = tenant.T().initial_audio_retention_days
+        if initial is not None:
+            # A stored JSON null is an explicit choice and must survive remounts.
+            c.execute("INSERT OR IGNORE INTO kv(key,value) VALUES ('audio_retention_days',?)",
+                      (json.dumps(normalize_audio_retention(initial)),))
 
     # Derived state can be rebuilt on every start. Don't hold the migration's write
     # lock during clustering, or during the FTS downgrade path (requires autocommit).
@@ -659,7 +664,7 @@ def _all_convs_cached(c: sqlite3.Connection):
     cur = c.cursor()
     cur.row_factory = None
     convs = cur.execute(
-        "SELECT id, start, end, device, rowid FROM conversations ORDER BY start DESC, rowid DESC"
+        "SELECT id, start, end, device, rowid FROM conversations ORDER BY start DESC, id DESC"
     ).fetchall()
     conv_idx = _build_conv_index(convs)
     conv_map = {cid: (cs, ce, cd) for cid, cs, ce, cd, _ in convs}
@@ -747,19 +752,9 @@ def _text_instr_clause(col: str, needle: str) -> tuple[str, str]:
 
 
 def _legacy_search(q: str = "", tag: str = "", who: str = "", after: str = "", before: str = "", limit: int = 30,
-                   local: bool = False, device: str = "") -> list[dict]:
+                   local: bool = False, device: str = "", before_id: str = "") -> list[dict]:
     """Pre-FTS5 conversation search (used while backfill is still running, and when q is empty)."""
-    clauses, args = [], []
-    for value, clause in (
-        (after, "c.start >= ?"),
-        (before, "c.start < ?"),
-        (device, "c.device = ?"),
-        (who, "EXISTS (SELECT 1 FROM json_each(c.participants) WHERE value = ?)"),
-        (tag, "EXISTS (SELECT 1 FROM json_each(s.body, '$.tags') WHERE value = ?)"),
-    ):
-        if value:
-            clauses.append(clause)
-            args.append(value)
+    clauses, args = _conv_filters(after, before, who, tag, device, before_id=before_id)
     if q:
         rx = local_terms.query(conn(), q, kv("ignored_local_terms") or []) if local and local_terms.enabled() else None
         fields = "json_extract(s.body, '$.title', '$.summary', '$.tags', '$.todos', '$.decisions')"
@@ -786,7 +781,7 @@ def _legacy_search(q: str = "", tag: str = "", who: str = "", after: str = "", b
     query = "SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id"
     if clauses:
         query += " WHERE " + " AND ".join(clauses)
-    query += " ORDER BY c.start DESC LIMIT ?"
+    query += " ORDER BY c.start DESC, c.id DESC LIMIT ?"
     args.append(limit if limit > 0 else -1)
     return [{**_conversation(r), "summary": json.loads(r["body"]) if r["body"] else None}
             for r in conn().execute(query, args)]
@@ -1207,8 +1202,12 @@ def context_windows(rowids: list[int], before_n: int = 5, after_n: int = 5) -> l
     return out
 
 
-def _conv_filters(after: str, before: str, who: str, tag: str, device: str, *, summary_alias: str = "s") -> tuple[list[str], list]:
+def _conv_filters(after: str, before: str, who: str, tag: str, device: str, *, summary_alias: str = "s", before_id: str = "") -> tuple[list[str], list]:
     clauses, args = [], []
+    if before and before_id:
+        clauses.append("(c.start, c.id) < (?, ?)")
+        args.extend((before, before_id))
+        before = ""
     for value, clause in (
         (after, "c.start >= ?"),
         (before, "c.start < ?"),
@@ -1245,16 +1244,17 @@ def _search_conversations_instr(
     limit: int,
     sort_mode: str,
     device: str,
+    before_id: str,
 ) -> list[dict]:
     needles = [cq.exact_literal] if cq.exact_literal else list(cq.instr_terms)
-    conv_clauses, conv_args = _conv_filters(after, before, who, tag, device)
+    conv_clauses, conv_args = _conv_filters(after, before, who, tag, device, before_id=before_id)
     sent_args = [_text_instr_clause("t.text", n)[1] for n in needles]
 
     # Scan candidate conversations satisfying metadata filters, then check summary plain text + owned sentences
     where_sql = (" WHERE " + " AND ".join(conv_clauses)) if conv_clauses else ""
     rows = c.execute(
         f"SELECT c.*, s.body FROM conversations c LEFT JOIN summaries s ON s.conversation = c.id{where_sql}"
-        f" ORDER BY c.start DESC, c.rowid DESC",
+        f" ORDER BY c.start DESC, c.id DESC",
         conv_args,
     ).fetchall()
     if not rows:
@@ -1304,6 +1304,7 @@ def search(
     device: str = "",
     exact: bool = False,
     fuzzy: bool = True,
+    before_id: str = "",
 ) -> list[dict]:
     """Closed conversations, with L2+L1 FTS5 search, BM25+time-decay ranking, and Top-2 sentence hits.
 
@@ -1314,23 +1315,23 @@ def search(
     - exact=True and automatic instr fallback always order newest-first (c.start DESC), ignoring sort='relevance'.
     """
     if not (q and q.strip()):
-        return _legacy_search("", tag, who, after, before, limit, local, device)
+        return _legacy_search("", tag, who, after, before, limit, local, device, before_id)
 
     c = conn()
     if not search_index.is_ready(c):
-        return _legacy_search(q, tag, who, after, before, limit, local, device)
+        return _legacy_search(q, tag, who, after, before, limit, local, device, before_id)
 
     sort_mode = sort or "relevance"
     cq = search_index.compile_query(c, q, local=local, exact=exact)
     if cq.mode == "empty":
-        return _legacy_search("", tag, who, after, before, limit, local, device)
+        return _legacy_search("", tag, who, after, before, limit, local, device, before_id)
     if cq.mode == "instr":
         return _search_conversations_instr(
-            c, cq, tag=tag, who=who, after=after, before=before, limit=limit, sort_mode=sort_mode, device=device
+            c, cq, tag=tag, who=who, after=after, before=before, limit=limit, sort_mode=sort_mode, device=device, before_id=before_id
         )
 
     now_jd = _now_jd()
-    conv_clauses, conv_args = _conv_filters(after, before, who, tag, device, summary_alias="sm")
+    conv_clauses, conv_args = _conv_filters(after, before, who, tag, device, summary_alias="sm", before_id=before_id)
     conv_where_sql = (" WHERE " + " AND ".join(conv_clauses)) if conv_clauses else ""
     l1_extra_sql = (" AND " + " AND ".join(conv_clauses)) if conv_clauses else ""
     has_conv_filters = bool(after or before or who or tag or device)
@@ -1358,13 +1359,13 @@ def search(
                     _valid_convs_cache = cur.execute(
                         f"SELECT c.id, c.start, c.end, c.device, c.rowid FROM conversations c"
                         f" LEFT JOIN summaries sm ON sm.conversation = c.id{conv_where_sql}"
-                        f" ORDER BY c.start DESC, c.rowid DESC",
+                        f" ORDER BY c.start DESC, c.id DESC",
                         conv_args,
                     ).fetchall()
                 else:
                     _valid_convs_cache = cur.execute(
                         f"SELECT c.id, c.start, c.end, c.device, c.rowid FROM conversations c{conv_where_sql}"
-                        f" ORDER BY c.start DESC, c.rowid DESC",
+                        f" ORDER BY c.start DESC, c.id DESC",
                         conv_args,
                     ).fetchall()
                 _valid_cid_set_cache = {cid for cid, _, _, _, _ in _valid_convs_cache}
@@ -2520,10 +2521,12 @@ def auto_todos(since: str) -> list[dict]:
 
 def auto_closed_on(day: str) -> int:
     """How many todos (groups) were closed automatically on day (YYYY-MM-DD) and stay so, excluding folded todos when todo_gate is on."""
+    from alldayrec import account_time
+    clock = account_time.clock()
     folded = folded_todos()
     member_map = active_episode_member_map()
     return len({(r["todo"], r["kind"], r["at"]) for i, r in auto_marks().items()
-                if r["kind"] in CLOSE and r["at"][:10] == day and i not in folded and i.split(":", 1)[0] not in member_map})
+                if r["kind"] in CLOSE and clock.day(r["at"]) == day and i not in folded and i.split(":", 1)[0] not in member_map})
 
 
 def put_todo_gates(rows: list[dict], c: sqlite3.Connection | None = None):
@@ -2776,9 +2779,25 @@ def bump_kv(key: str, c: sqlite3.Connection | None = None) -> int:
 
 def stale_recaps(days, c: sqlite3.Connection | None = None):
     """Mark each day's cached recap stale (it is redone once its summaries are in) and bump its revision."""
-    for day in days:
-        if recap := kv(f"recap:{day}"):
-            put_kv(f"recap:{day}", {**recap, "stale": True}, c)
+    from alldayrec import account_time
+    # Travel may leave a previous zone's cache at a different date. Check that
+    # cache's own calendar, including the largest IANA offset difference (26h).
+    stamps = set(days)
+    candidates = {when[:10] for when in stamps}
+    for when in stamps:
+        if len(when) > 10:
+            base = dt.date.fromisoformat(when[:10])
+            candidates.update((base + dt.timedelta(days=i)).isoformat() for i in (-2, -1, 1, 2))
+    for day in candidates:
+        stale = False
+        for key in (f"recap:{day}", f"recap_empty:{day}"):
+            body = kv(key, c)
+            if body:
+                clock = account_time.for_zone(body.get("timezone"))
+                if any(clock.day(when) == day for when in stamps):
+                    put_kv(key, {**body, "stale": True}, c)
+                    stale = True
+        if stale:
             bump_kv(f"recap_revision:{day}", c)
 
 
@@ -2917,12 +2936,35 @@ def device_status(device: str) -> dict | None:
 # what the ASR and LLM calls took
 
 def add_call(kind: str, engine: str, device: str | None, ms: int, error: str | None = None, audio_s: float | None = None,
-             sent_s: float | None = None, prompt_tokens: int | None = None, completion_tokens: int | None = None):
-    if tenant.current.get(None) is None:  # a script on a read-only copy (db.conn replaced), a test without a store: no ledger
+             sent_s: float | None = None, prompt_tokens: int | None = None, completion_tokens: int | None = None, *,
+             operation: str | None = None, attempts: list[str] | None = None):
+    if tenant.current.get(None) is None:
         return
-    conn().execute("INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                   (dt.datetime.now().isoformat(timespec="milliseconds"), kind, engine, device, ms, error, audio_s, sent_s,
-                    prompt_tokens, completion_tokens))
+    at = time.time()
+    stamp = dt.datetime.fromtimestamp(at).isoformat(timespec="milliseconds")
+    event = secrets.token_hex(16)
+    # A provider attempt is a submission, not an invoice or a new user operation.
+    submitted = [engine] if attempts is None else attempts
+    def millis(value):
+        return None if value is None else max(0, round(1000 * value))
+    with tx() as c:
+        c.execute("INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                  (stamp, kind, engine, device, ms, error, audio_s, sent_s, prompt_tokens, completion_tokens))
+        c.execute("INSERT INTO call_usage(id,operation,at_ms,kind,engine,attempts,providers,ok,latency_ms,"
+                  "audio_ms,sent_ms,input_tokens,output_tokens) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (event, operation or event, int(at * 1000), kind, engine, len(submitted), json.dumps(submitted),
+                   int(error is None), ms, millis(audio_s), millis(sent_s), prompt_tokens, completion_tokens))
+
+
+def usage_totals(start_ms: int, end_ms: int | None = None, *, connection: sqlite3.Connection | None = None) -> dict:
+    """All operations in this tenant's measured interval. Do not extrapolate counts from legacy records."""
+    row = (connection if connection is not None else conn()).execute(
+        "SELECT COUNT(DISTINCT operation), COUNT(*), COALESCE(SUM(attempts),0), COALESCE(SUM(1-ok),0),"
+        " COALESCE(SUM(sent_ms * CASE WHEN engine IN ('qwen-stream','volc') THEN min(1,attempts) ELSE attempts END),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),"
+        " MIN(at_ms), MAX(at_ms) FROM call_usage WHERE at_ms>=? AND at_ms<?",
+        (start_ms, end_ms if end_ms is not None else 2**63 - 1)).fetchone()
+    return dict(zip(("operations","calls","attempts","failures","submitted_ms","input_tokens","output_tokens",
+                     "first_ms","last_ms"), row))
 
 
 def calls(lo: str) -> list[dict]:
@@ -3270,9 +3312,9 @@ def invalidate_episodes_for_convs(conv_ids, c: sqlite3.Connection) -> list[dict]
         for mid in member_ids:
             put_kv(f"episode_checked:{mid}", None, c)
         if ep.get("start"):
-            affected_days.add(ep["start"][:10])
+            affected_days.add(ep["start"])
         if ep.get("end"):
-            affected_days.add(ep["end"][:10])
+            affected_days.add(ep["end"])
         rec = {"id": ep_id, "member_ids": member_ids}
         invalidated.append(rec)
         if (cur_t := tenant.current.get(None)) is not None:
@@ -3573,14 +3615,14 @@ def delete_conversation(conv_id: str) -> dict | None:
             ).fetchall()
         ]
         invalidated_episodes = invalidate_episodes_for_convs(all_ids, t)
-        ep_days: set[str] = set()
+        ep_times: set[str] = set()
         if linked_ep_ids:
             ep_ph = ",".join("?" * len(linked_ep_ids))
             for r in t.execute(f"SELECT start, end FROM episodes WHERE id IN ({ep_ph})", linked_ep_ids).fetchall():
                 if r[0]:
-                    ep_days.add(r[0][:10])
+                    ep_times.add(r[0])
                 if r[1]:
-                    ep_days.add(r[1][:10])
+                    ep_times.add(r[1])
             counts["episode_members"] = t.execute(
                 f"DELETE FROM episode_members WHERE episode_id IN ({ep_ph}) OR conv_id IN ({id_ph})",
                 [*linked_ep_ids, *all_ids],
@@ -3806,7 +3848,9 @@ def delete_conversation(conv_id: str) -> dict | None:
         counts["conversations"] = t.execute(f"DELETE FROM conversations WHERE id IN ({id_ph})", all_ids).rowcount
 
         # Purge cached kv['recap:{day}'] for affected days (and any recap referencing deleted IDs) so 0 deleted text survives
-        affected_days = {start_iso[:10], end_iso[:10]} | ep_days
+        from alldayrec import account_time
+        affected = {start_iso, end_iso} | ep_times
+        affected_days = {stamp[:10] for stamp in affected}
         recaps_cleared = 0
         for rkey, rval in t.execute("SELECT key, value FROM kv WHERE substr(key, 1, 6) = 'recap:'").fetchall():
             day = rkey[6:]
@@ -3817,7 +3861,10 @@ def delete_conversation(conv_id: str) -> dict | None:
                 except (TypeError, ValueError):
                     rdata = None
                 if isinstance(rdata, dict):
-                    hit = any(
+                    if zone := rdata.get("timezone"):
+                        clock = account_time.for_zone(zone)
+                        hit = any(clock.day(stamp) == day for stamp in affected)
+                    hit = hit or any(
                         isinstance(item, dict) and item.get("conv") in deleted_ref_ids
                         for item in (*(rdata.get("highlights") or []), *(rdata.get("todos") or []))
                     )

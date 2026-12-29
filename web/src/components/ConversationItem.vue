@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localYmd } from "../lib/time";
 import { computed } from "vue";
 import { convPath, hhmm, hhmmss, hitSegments, MOSTLY_MEDIA, type Conversation } from "../lib/api";
 import { dayLabel } from "../lib/calendar";
@@ -16,7 +17,7 @@ const toPath = computed(() => convPath(c.id, c.kind));
 const partCount = computed(() => c.member_count ?? c.member_ids?.length ?? 0);
 const interruptCount = computed(() => c.interruption_count ?? 0);
 const when = computed(() =>
-  dated ? `${dayLabel(c.start.slice(0, 10))} ${hhmm(c.start)}` : hhmm(c.start),
+  dated ? `${dayLabel(localYmd(c.start))} ${hhmm(c.start)}` : hhmm(c.start),
 );
 </script>
 
@@ -62,7 +63,7 @@ const when = computed(() =>
           class="hit"
           :to="{ path: toPath, query: { tab: 'transcript', at: h.start } }"
         >
-          <span class="hit-at">{{ hhmmss(h.start) }}</span>
+          <span class="hit-at">{{ hhmmss(h.start_local ?? h.start) }}</span>
           <span class="hit-body"
             ><span v-if="h.speaker" class="hit-who">{{ speakerLabel(h.speaker) }}：</span
             ><template v-for="(seg, i) in hitSegments(h.text, h.spans)" :key="i"

@@ -31,6 +31,7 @@ import anyio.from_thread
 import anyio.lowlevel
 import anyio.to_thread
 from fastapi import FastAPI
+from alldayrec import time_protocol
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.requests import ClientDisconnect
 
@@ -73,7 +74,7 @@ from alldayrec.core import state
 from alldayrec.device_pipeline import pipeline
 from alldayrec.monitor import balance_loop, loop_stalls, metrics_loop, status_loop
 from alldayrec.routes_voices import voices_loop
-from alldayrec.summaries import RECAP_AT, recap_loop, summary_worker
+from alldayrec.summaries import RECAP_AT, age_out_loop, recap_loop, summary_worker
 from alldayrec.late import processor as late_processor
 from alldayrec.tenant import T
 
@@ -335,7 +336,7 @@ async def run_tenant(t: tenant.Tenant):
                     return
             async with anyio.create_task_group() as t.tg:
                 for name, fn in (("pipeline", pipelines), ("status", status_loop), ("summary", summary_worker), ("voices", voices_loop), ("late", late_processor),
-                                 ("retention", retention.loop),
+                                 ("retention", retention.loop), ("todo_age_out", age_out_loop),
                                  *((("recap", recap_loop),) if RECAP_AT else ()), *((("store", seal.loop),) if seal.on() else ()),
                                  *((("sound", sounds.loop),) if sounds.on() else ()), *((("quality", quality.loop),) if quality.ON else ())):
                     t.tg.start_soon(supervised, name, fn, name=f"{name}:{t.id}")
@@ -422,14 +423,14 @@ app.add_middleware(perf.Requests)  # inside Tenants (added after it): each reque
 app.add_middleware(auth.Tenants)
 # the routers in this order: the routes match as they did when they were all in this file (test_routes_snapshot.py)
 app.include_router(routes_pages.router)
-app.include_router(routes_upload.router)
-app.include_router(routes_api.router)
-app.include_router(routes_people.router)
-app.include_router(routes_memory.router)
-app.include_router(routes_speakers.router)
-app.include_router(routes_voices.router)
-app.include_router(routes_audio.router)
-app.include_router(routes_sentences.router)
+app.include_router(routes_upload.router, **time_protocol.options())
+app.include_router(routes_api.router, **time_protocol.options())
+app.include_router(routes_people.router, **time_protocol.options())
+app.include_router(routes_memory.router, **time_protocol.options())
+app.include_router(routes_speakers.router, **time_protocol.options())
+app.include_router(routes_voices.router, **time_protocol.options())
+app.include_router(routes_audio.router, **time_protocol.options())
+app.include_router(routes_sentences.router, **time_protocol.options())
 app.include_router(ws.router)
 
 

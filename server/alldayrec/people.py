@@ -353,7 +353,7 @@ def describe(members: list[dict], convs: dict, called: dict[str, set[str]]) -> d
 
 def evidence_enabled() -> bool:
     ids = os.environ.get("PERSON_EVIDENCE_TENANTS", "").split(",")
-    return bool(T().id) and T().id in {i.strip() for i in ids}
+    return bool(T().id) and (T().person_evidence or T().id in {i.strip() for i in ids})
 
 
 def voice_key(m: dict) -> str:

@@ -27,7 +27,7 @@ const open = ref(false);
       {{
         t(
           kind ? `mediaFold.${kind}` : "mediaFold.line",
-          { from: hhmmss(rows[0].start), to: hhmmss(rows.at(-1)!.end), n: rows.length },
+          { from: hhmmss(rows[0].start_local ?? rows[0].start), to: hhmmss(rows.at(-1)!.end_local ?? rows.at(-1)!.end), n: rows.length },
           rows.length,
         )
       }}

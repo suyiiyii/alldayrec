@@ -27,7 +27,7 @@ import {
 } from "../lib/api";
 import { t } from "../i18n";
 import { hasNative, inApp, openNative } from "../lib/app";
-import { loadCalendar, today as todayOf } from "../lib/calendar";
+import { loadCalendar, localYmd } from "../lib/calendar";
 import { useHeaderFollow } from "../lib/headerFollow";
 import { useLive } from "../lib/live";
 import { recordingNow } from "../lib/progress";
@@ -40,10 +40,10 @@ const GAP_MS = 5 * 60 * 1000; // a quiet stretch this long gets a mark, so conve
 const CATCHUP_MS = 2 * 60 * 1000; // final rows this far short of a device's drafts (or newest audio): a backlog being finalized
 const route = useRoute(),
   router = useRouter();
-const today = todayOf();
-const day = computed(() => (route.query.day as string | undefined) || today);
-const { live, rows, partials, convs, status, lives, ready, going, connected, doneTo, reload } =
-  useLive(day, true);
+const selected = computed(() => route.query.at ? localYmd(String(route.query.at)) : String(route.query.day || ""));
+const { live, rows, partials, convs, status, lives, ready, going, connected, doneTo, reload, shownDay: day, clock } =
+  useLive(selected, true);
+const today = computed(() => clock.value.day);
 const now = computed(() => recordingNow(status.value?.devices ?? []));
 const said = computed(() => new Set(Object.values(partials.value))); // the sentences being said now
 // the summary card while a conversation goes on; with none, the idle card under the captions says what the
@@ -52,7 +52,7 @@ const side = computed(() => live.value && going.value);
 const idle = computed(() => live.value && ready.value && !going.value && !said.value.size);
 const framed = window.top !== window.self; // the captions inside /record
 const last = computed(() =>
-  convs.value.reduce<Conversation | null>((a, c) => (a && a.end > c.end ? a : c), null),
+  convs.value.reduce<Conversation | null>((a, c) => (a && Date.parse(a.end) > Date.parse(c.end) ? a : c), null),
 );
 const hit = ref("");
 const follow = ref(true);
@@ -74,8 +74,8 @@ const catchups = computed(() =>
     if (!from || imported.value.has(d.device)) return [];
     const to =
       rows.value
-        .filter((r) => r.state === "draft" && r.source === d.device && r.start >= from)
-        .reduce<string | null>((a, r) => (a && a < r.start ? a : r.start), null) ?? d.received_to;
+        .filter((r) => r.state === "draft" && r.source === d.device && Date.parse(r.start) >= Date.parse(from))
+        .reduce<string | null>((a, r) => (a && Date.parse(a) < Date.parse(r.start) ? a : r.start), null) ?? d.received_to;
     if (!to || (!d.hold && +new Date(to) - +new Date(from) <= CATCHUP_MS)) return [];
     const kb = d.hw?.backlog_kb,
       eta = d.hold ? d.hw?.backlog_eta_s : d.eta_s;
@@ -120,12 +120,12 @@ const timeline = computed(() => {
     })),
     ...convs.value.map((c) => ({ s: c.end, it: { k: "conv", key: "c" + c.id, c } as Item })),
     ...catchups.value,
-  ].sort((a, b) => (a.s < b.s ? -1 : a.s > b.s ? 1 : 0)); // stable: a divider stays after rows starting at its end
+  ].sort((a, b) => Date.parse(a.s) - Date.parse(b.s)); // stable: a divider stays after rows starting at its end
   const out: Item[] = [];
   let lastEnd = 0;
   for (const { s, it } of ev) {
     if (it.k === "row") {
-      if (lastEnd && +new Date(s) - lastEnd > GAP_MS) out.push({ k: "gap", key: "g" + s, at: s });
+      if (lastEnd && +new Date(s) - lastEnd > GAP_MS) out.push({ k: "gap", key: "g" + s, at: it.r.start_local ?? s });
       lastEnd = +new Date(it.r.end);
     }
     out.push(it);
@@ -166,10 +166,10 @@ const stops = computed<Stop[]>(() => {
     w: ws[i],
     group: i,
     time: c
-      ? `${hhmm(c.start)}–${hhmm(c.end)}`
+      ? `${hhmm(c.start_local ?? c.start)}–${hhmm(c.end_local ?? c.end)}`
       : key[0] === "g"
-        ? `${hhmm(rows[0].start)} · ${t("scrub.going")}`
-        : `${hhmm(rows[0].start)}–${hhmm(rows.at(-1)!.end)} · ${t("scrub.loose")}`,
+        ? `${hhmm(rows[0].start_local ?? rows[0].start)} · ${t("scrub.going")}`
+        : `${hhmm(rows[0].start_local ?? rows[0].start)}–${hhmm(rows.at(-1)!.end_local ?? rows.at(-1)!.end)} · ${t("scrub.loose")}`,
     title: c?.summary?.status === "done" ? c.summary.title : undefined,
     sub:
       (c?.participants ?? [...new Set(rows.map((r) => r.speaker).filter((x) => x !== undefined))])
@@ -209,7 +209,7 @@ async function loadSug() {
 }
 const refresh = () => Promise.all([reload(), picked.value && loadSug()]);
 
-const go = (d: string) => router.push({ query: d === today ? {} : { day: d } });
+const go = (d: string) => router.push({ query: d === today.value ? {} : { day: d } });
 watch(day, () => {
   follow.value = live.value;
   window.scrollTo(0, 0);
@@ -302,7 +302,7 @@ async function toAt() {
   clearTimeout(atWait);
   await nextTick();
   jump(best);
-  void router.replace({ query: { ...route.query, at: undefined } });
+  void router.replace({ query: { ...route.query, day: localYmd(at), at: undefined } });
 }
 watch(() => ready.value && route.query.at && timeline.value.length, () => void toAt(), { immediate: true });
 // scrub: from the rail, at once and nothing lit (lighting a row paints the whole day's list again, at every stop)
@@ -388,8 +388,8 @@ function jump(start: string, scrub = false) {
             t(
               "live.convEnd",
               {
-                from: hhmmss(it.c.start),
-                to: hhmmss(it.c.end),
+                from: hhmmss(it.c.start_local ?? it.c.start),
+                to: hhmmss(it.c.end_local ?? it.c.end),
                 who: it.c.participants.map(speakerLabel).join(t("common.list")) || "—",
                 n: it.c.sentences,
               },
@@ -422,7 +422,7 @@ function jump(start: string, scrub = false) {
           </div>
         </div>
         <RouterLink v-if="last" class="card last" :to="'/c/' + last.id">
-          <span class="muted">{{ t("live.last", { at: hhmm(last.end) }) }}</span>
+          <span class="muted">{{ t("live.last", { at: hhmm(last.end_local ?? last.end) }) }}</span>
           <b>{{ convLink(last) }}</b>
           <Icon name="chevron-right" :size="18" />
         </RouterLink>

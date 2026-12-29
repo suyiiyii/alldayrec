@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localStamp, localYmd } from "../lib/time";
 // One conversation: its title, time and people, its tags and sound tags (SoundTags, each with 不对), then two tabs. 摘要 (the default): how much recording it rests on, the
 // summary (one sentence since prompt v11, the lead), topics with their points (a tap on a title folds it), todos,
 // decisions, each person's points, 让 AI 做的事 (folded under its heading); speaker labels in what the model wrote read
@@ -52,6 +53,7 @@ import {
   type Row,
 } from "../lib/api";
 import { player, track, trackClose, trackOpen, trackSeek } from "../lib/audio";
+import { accountZone } from "../lib/accountTime";
 import { dayLabel } from "../lib/calendar";
 import { hasNative, shareAudio } from "../lib/app";
 import {
@@ -117,11 +119,13 @@ const markAt = (r: Row) => (view.value ? s.value?.live_spans?.find((x) => x.from
 
 // a reload that fails (the server restarting, the network) keeps what is shown; the socket's resync loads it again
 watch(markConflict, load);
-async function load() {
-  const id = props.id;
+watch(accountZone, () => { if (c.value) void load(); });
+async function load(): Promise<void> {
+  const id = props.id, zone = accountZone.value;
   try {
     const x = await get<NonNullable<typeof c.value>>(`/api/conversation/${encodeURIComponent(id)}`);
     if (id !== props.id) return; // another conversation opened meanwhile (back/forward): not its
+    if (zone !== accountZone.value) return load();
     c.value = x;
     if (x.id !== id) {
       await router.replace({ path: `/c/${encodeURIComponent(x.id)}`, query: route.query, hash: route.hash });
@@ -247,7 +251,7 @@ const scrubStops = computed<Stop[]>(() => {
     start: r.start,
     w: ws[i],
     group: Math.floor((at[i] - from) / 300_000),
-    time: hhmmss(r.start),
+    time: hhmmss(r.start_local ?? r.start),
     title: r.text,
     sub: r.speaker ? speakerLabel(r.speaker) : undefined,
   }));
@@ -403,7 +407,7 @@ async function regen() {
 const made = computed(() =>
   s.value?.model
     ? t(s.value.via === "live" ? "conv.madeLive" : "conv.made", {
-        at: (s.value.created_at ?? "").slice(5, 16).replace("T", " "),
+        at: localStamp(s.value.created_at ?? "").slice(5, 16),
         model: s.value.model,
       })
     : "",
@@ -488,11 +492,12 @@ function edit(label: string) {
     </div>
     <template v-else-if="c">
       <h1>
-        {{ s?.status === "done" ? s.title || t("conv.untitled") : t("conv.at", { t: hhmm(c.start) }) }}
+        {{ s?.status === "done" ? s.title || t("conv.untitled") : t("conv.at", { t: hhmm(c.start_local ?? c.start) }) }}
       </h1>
       <div class="muted meta">
-        {{ dayLabel(c.start.slice(0, 10)) }} {{ hhmm(c.start) }}–{{ hhmm(c.end) }} ·
+        {{ dayLabel(localYmd(c.start)) }} {{ hhmm(c.start) }}–{{ hhmm(c.end) }} ·
         {{ t("common.min", { n: minutes(c) }) }}
+        <span v-if="c.timezone_warning"> · {{ t("convItem.timezoneWarning") }}</span>
       </div>
       <div v-if="c.participants.length" class="people">
         <template v-for="p in people.shown" :key="p">
@@ -534,7 +539,7 @@ function edit(label: string) {
               >{{ t("conv.aliasOf", { name: h.name, canon: h.canon }) }}</template
             >
             <a class="at" :href="'#' + h.at" @click.prevent="listen(h.at)"
-              ><Icon name="play" :size="12" />{{ hhmmss(h.at) }}</a
+              ><Icon name="play" :size="12" />{{ hhmmss(c.rows.find((r) => r.start === h.at)?.start_local ?? h.at) }}</a
             >
             <button v-if="anon(h.who)" :disabled="speaker?.saving" @click="speaker?.suggest(h.who, h.canon)">
               {{ t("conv.renameTo", { name: h.canon }) }}
@@ -645,7 +650,7 @@ function edit(label: string) {
         </button>
         <p v-if="noteError" class="bad" role="alert" :title="noteDetail">{{ noteError }}</p>
         <div v-for="(f, i) in c.feedback" :key="i" class="muted said">
-          {{ f.at.slice(5, 16).replace("T", " ") }} {{ f.text }}
+          {{ localStamp(f.at).slice(5, 16) }} {{ f.text }}
         </div>
       </section>
 

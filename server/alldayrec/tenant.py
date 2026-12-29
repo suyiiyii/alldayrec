@@ -54,6 +54,7 @@ import secrets
 import sys
 import threading
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -72,9 +73,17 @@ DATA_DIR = Path(os.environ.get("DATA_DIR") or (Path.home() / "Library/Applicatio
 FILE = DATA_DIR / "tenants.json"
 LANGS = ("zh", "en")
 TODO_GATES = ("off", "shadow", "on")
-BOOL_FLAGS = ("memory_capture", "sound", "seg_emb", "persona_v2", "place", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator", "episodes")
+BOOL_FLAGS = ("person_evidence", "memory_capture", "sound", "seg_emb", "persona_v2", "place", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator", "episodes")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 LOCK = threading.RLock()
+
+
+@dataclass(frozen=True)
+class ChatOptions:
+    """Optional transport settings injected by a host for this tenant's configured chat endpoints."""
+    endpoints: tuple[str, ...]
+    headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    attempts: int = 1
 
 
 @dataclass(eq=False)
@@ -95,6 +104,7 @@ class Tenant:
     client_perf: bool = False  # tenants.json's "client_perf": sanitized web/WebView profiling (perf.ingest_client)
     curator: bool = False  # tenants.json's "curator": S1 post-summary Curator Agent (curator.py)
     episodes: bool = False  # tenants.json's "episodes": L2 Episode same-session aggregation (episodes.py)
+    person_evidence: bool = False
     memory_capture: bool = False  # opt-in extraction from closed conversations and recall in built-in Ask
     todo_gate: str = "off"  # tenants.json's "todo_gate": off | shadow | on (todo_gate.py)
     # its state in memory: what its pages see and what its pipelines run on
@@ -134,6 +144,7 @@ class Tenant:
     mcp_active: dict = field(default_factory=dict)  # active calls by link id; concurrent readers share the gate
     summaries: tuple = None                         # (send, receive): its conversations waiting for a summary
     todo_gate_sem: anyio.Semaphore | None = None    # summaries._gate_background: caps concurrent background todo_gate calls
+    recap_lock: anyio.Lock | None = None  # serializes scheduled and manual writes within this account
     episode_lock: anyio.Lock | None = None          # episodes.py: serializes L2 Episode evaluation per tenant
     invalidated_episodes: list = field(default_factory=list)  # db.invalidate_episodes_for_convs: pending WS episode_unmerged broadcasts
     late_queued: set[str] = field(default_factory=set)  # dirty late summaries already queued/in flight
@@ -150,6 +161,10 @@ class Tenant:
     closed: bool = False                            # set under LOCK when unregistering to reject racing WS accepts
     _start_error: BaseException | None = None       # captured startup failure from run_tenant without crashing lifespan
 
+    chat_options: ChatOptions | None = field(default=None, repr=False)
+    processing_policy: Callable[[str], bool] | None = field(default=None, repr=False)
+    initial_audio_retention_days: int | None = None
+
     def __post_init__(self):
         self.data, self.recordings = Path(self.data), Path(self.recordings)
         self.db = Path(self.db) if self.db else self.data / "live.db"
@@ -161,6 +176,59 @@ class Tenant:
     def __del__(self):  # a test's or a script's tenant, gone: its queue with it (an unclosed stream warns)
         for x in self.summaries or ():
             x.close()
+
+
+_interactive = contextvars.ContextVar("processing_request", default=False)
+
+
+def processing_allowed_now() -> bool:
+    """Synchronous check for a worker already outside the event loop."""
+    t = current.get(None)
+    check = getattr(t, "processing_policy", None)
+    if check is None:
+        return True
+    try:
+        return check(t.id) is True
+    except Exception:
+        # A temporary policy outage must not submit work or discard queued input.
+        return False
+
+
+async def processing_allowed() -> bool:
+    """Optional host admission for new work. Never consulted for historical reads."""
+    if getattr(current.get(None), "processing_policy", None) is None:
+        return True
+    return await anyio.to_thread.run_sync(processing_allowed_now)
+
+
+def require_processing_now():
+    if not processing_allowed_now():
+        from fastapi import HTTPException
+        raise HTTPException(402, "processing_paused", headers={"Cache-Control": "no-store"})
+
+
+async def require_processing():
+    if getattr(current.get(None), "processing_policy", None) is not None:
+        await anyio.to_thread.run_sync(require_processing_now)
+
+
+async def processing_request():
+    """HTTP admission before a handler can enqueue or store input. Recheck at submission."""
+    await require_processing()
+    previous = _interactive.set(True)
+    try:
+        yield
+    finally:
+        _interactive.reset(previous)
+
+
+async def wait_processing():
+    """Keep background work pending and cancellable. A foreground request gets an immediate refusal."""
+    if _interactive.get():
+        await require_processing()
+        return
+    while not await processing_allowed():
+        await anyio.sleep(2)
 
 
 def T() -> Tenant:
@@ -305,14 +373,20 @@ def from_config(cfg: dict | Tenant, *, default_lang: str | None = None) -> Tenan
     db_path = cfg.get("db")
     if db_path is not None and not isinstance(db_path, (str, Path)):
         raise ValueError("tenant db path must be a path or null")
+    policy = cfg.get("processing_policy")
+    if policy is not None and not callable(policy):
+        raise ValueError("tenant processing_policy must be callable")
     return Tenant(
         id=tid,
+        processing_policy=policy,
+        initial_audio_retention_days=cfg.get("initial_audio_retention_days"),
         token=tok,
         data=Path(data),
         recordings=Path(recordings),
         lang=lang,
         db=Path(db_path) if db_path is not None else None,
         todo_gate=todo_gate,
+        chat_options=cfg.get("chat_options") if isinstance(cfg.get("chat_options"), ChatOptions) else None,
         **flags,
     )
 

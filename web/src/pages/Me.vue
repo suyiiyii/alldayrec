@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import AppHeader from "../components/AppHeader.vue";
 import Avatar from "../components/Avatar.vue";
 import DeviceCard from "../components/DeviceCard.vue";
 import DeviceEditor from "../components/DeviceEditor.vue";
-import Icon, { type IconName } from "../components/Icon.vue";
+import Icon from "../components/Icon.vue";
+import MeRow from "../components/MeRow.vue";
 import { lang, setLang, t, type Lang } from "../i18n";
 import {
   clearVoiceprints,
@@ -34,13 +35,23 @@ import { loadStars, stars } from "../lib/stars";
 import { recentDue } from "../lib/todos";
 import { toast } from "../lib/toast";
 
-// 我的: each device with audio as a status card (the details on its own page), the starred sentences and the
+// 我的: the server (in a browser), then four groups. The app has the account, 数据与偏好 and 设置 on pages of its own: it
+// opens this page with ?view=records without them, and with ?view=language for that setting alone. Devices: each with
+// audio as a status card (the details on its own page), those not in use folded. Records: the starred sentences and the
 // reported ones (a long press on a row; each opens its conversation's 原文 there, or the live page at that time while
-// the conversation goes on), then the pages that are not a daily read
+// the conversation goes on), memory, to-dos, imports, terms. Data and preferences: what the server keeps, AI, language
+const DEMO = import.meta.env.MODE === "demo";
+const view = new URLSearchParams(location.search).get("view");
+const host = location.host;
 const status = ref<Status | null>(null);
 const MemoryShelf = defineAsyncComponent(() => import("../components/MemoryShelf.vue"));
 const memoryScope = ref<string | null>(null);
-const access = memoryAccess(() => resolveScope()?.account ?? "", (scope) => { memoryScope.value = scope; });
+const access = memoryAccess(
+  () => resolveScope()?.account ?? "",
+  (scope) => {
+    memoryScope.value = scope;
+  },
+);
 const unsubscribe = onSessionEnd(access.clear);
 onMounted(() => {
   window.cookieStore?.addEventListener("change", access.check);
@@ -61,13 +72,6 @@ function updateEntry(updated: RegisteredDevice) {
   const i = devices.findIndex((d) => d.id === updated.id);
   if (i !== -1) devices[i] = updated;
 }
-onMounted(async () => {
-  try {
-    registry.value = await loadRegistry();
-  } catch (e) {
-    toast(e instanceof Error ? e.message : String(e));
-  }
-});
 const due = ref<Due[] | null>(null);
 const audioRetention = ref<AudioRetentionPolicy | null>(null);
 const retentionSaving = ref(false);
@@ -75,28 +79,74 @@ const voiceprintState = ref<VoiceprintLearningState | null>(null);
 const clearingVoiceprints = ref(false);
 const clearDialog = ref<HTMLDialogElement | null>(null);
 
+type Report = {
+  id: number;
+  at: string;
+  note: string;
+  start: string;
+  conv: string | null;
+  row: Row;
+};
+const reports = ref<Report[]>([]);
+// what the page asks for once: a part that fails is asked for again at the next retry or reconnect
+const missing = new Set<() => Promise<unknown>>([
+  async () => {
+    try {
+      registry.value = await loadRegistry();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+      throw e;
+    }
+  },
+  async () => (due.value = await get<Due[]>("/api/todos/due")),
+  async () => (reports.value = await get<Report[]>("/api/reports")),
+  loadStars,
+]);
+if (!DEMO) {
+  missing.add(async () => (audioRetention.value = await getAudioRetention()));
+  missing.add(async () => (voiceprintState.value = await getVoiceprintState()));
+}
+function fill() {
+  for (const part of [...missing]) {
+    missing.delete(part);
+    part().catch(() => missing.add(part));
+  }
+}
+
+// the server cannot be reached now; the last status stays, for the devices
+const offline = ref(false);
 async function load() {
+  fill();
+  if (!status.value) offline.value = false;
   const next = await access.refresh(() => get<Status>("/api/status"));
   if (next) status.value = next;
+  if (next || !status.value) offline.value = !next;
 }
+const connection = computed(() =>
+  offline.value
+    ? t("me.unreachable")
+    : status.value
+      ? t("me.connected", { commit: status.value.commit || "—" })
+      : t("common.loading"),
+);
 onMounted(load);
-onMounted(async () => (due.value = await get<Due[]>("/api/todos/due").catch(() => null)));
-onMounted(async () => {
-  if (import.meta.env.MODE === "demo") return;
-  audioRetention.value = await getAudioRetention().catch(() => null);
-});
-onMounted(async () => {
-  if (import.meta.env.MODE === "demo") return;
-  voiceprintState.value = await getVoiceprintState().catch(() => null);
-});
-useSocket((m) => {
+const { connected } = useSocket((m) => {
   if (m.type !== "status") return;
   // This socket may still be connected to the account previously open in a different tab.
   access.check();
   if (m.memory_capture !== true && memoryScope.value !== null) access.clear();
   status.value = m;
 }, load);
-const STARS = 3; // the newest; the rest folded
+// a drop the socket mends by itself (it tries every 2 s) is not worth a word
+let lost: ReturnType<typeof setTimeout> | undefined;
+watch(connected, (on) => {
+  clearTimeout(lost);
+  if (on) {
+    offline.value = false;
+    fill();
+  } else lost = setTimeout(() => (offline.value = true), 5000);
+});
+onBeforeUnmount(() => clearTimeout(lost));
 // the devices by name (the status every 2 s must not swap the cards under a finger, 11-13): one whose pipeline runs as
 // its full status; one that last recorded more than OLD_DAYS ago folded at the bottom
 const OLD_DAYS = 7;
@@ -116,47 +166,20 @@ const recorders = computed(() => {
   const extra = (registry.value?.devices ?? []).filter((d) => !d.raw_device || !streams.has(d.raw_device));
   const inactive = extra.filter((d) => !d.archived);
   const archivedExtra = extra.filter((d) => d.archived);
-  return { recent, older, archived, entries, inactive, archivedExtra, archivedCount: archived.length + archivedExtra.length };
+  const archivedCount = archived.length + archivedExtra.length;
+  const folded = older.length + inactive.length + archivedCount;
+  return { recent, older, archived, entries, inactive, archivedExtra, archivedCount, folded };
 });
-const allStars = ref(false);
-onMounted(() => void loadStars().catch(() => {}));
-type Report = { id: number; at: string; note: string; start: string; conv: string | null; row: Row };
-const reports = ref<Report[]>([]),
-  allReports = ref(false);
-onMounted(async () => (reports.value = await get<Report[]>("/api/reports").catch(() => [])));
 const there = (conv: string | null | undefined, start: string) =>
   conv
     ? { path: `/c/${conv}`, query: { at: start } }
     : { path: "/live", query: { day: start.slice(0, 10), at: start } };
 const head = (s = "") => [...s].slice(0, 24).join("") + ([...s].length > 24 ? "…" : "");
 
-const LINKS = computed(() => {
-  const count = due.value ? recentDue(due.value).length : 0;
-  const all: { to: string; icon: IconName; title: string; sub: string }[] = [
-    {
-      to: "/todos",
-      icon: "check",
-      title: t("me.todos"),
-      sub: !due.value
-        ? t("me.todosSub")
-        : count
-          ? t("me.todosDue", count)
-          : t("me.todosNone"),
-    },
-    { to: "/connect", icon: "smartphone", title: t("me.connect"), sub: t("me.connectSub") },
-    { to: "/progress", icon: "activity", title: t("me.progress"), sub: t("me.progressSub") },
-    { to: "/connect#ai", icon: "sparkles", title: t("me.ai"), sub: t("me.aiSub") },
-    { to: "/record", icon: "mic", title: t("me.record"), sub: t("me.recordSub") },
-    { to: "/import", icon: "upload", title: t("me.import"), sub: t("me.importSub") },
-    { to: "/terms", icon: "list", title: t("me.terms"), sub: t("me.termsSub") },
-  ];
-  // the online demo (src/demo.ts) has no phone, AI service or recorder to connect and takes no uploads: 待办 and 处理进度 only
-  // in the app the phone is connected already: 连接手机 is for another one, from a browser
-  return import.meta.env.MODE === "demo"
-    ? all.filter((l) => l.to === "/todos" || l.to === "/progress")
-    : inApp
-      ? all.filter((l) => l.to !== "/connect")
-      : all;
+const todosSub = computed(() => {
+  if (!due.value) return t("me.todosSub");
+  const n = recentDue(due.value).length;
+  return n ? t("me.todosDue", n) : t("me.todosNone");
 });
 
 const RETENTION_ORDER: (number | null)[] = [null, 90, 30, 0];
@@ -166,11 +189,7 @@ const retentionChoices = computed(() => {
   return RETENTION_ORDER.filter((d) => allowed.includes(d));
 });
 const retentionLabel = (days: number | null) =>
-  days === null
-    ? t("me.retentionForever")
-    : days === 0
-      ? t("me.retentionZero")
-      : t("me.retentionDays", { days });
+  days === null ? t("me.retentionForever") : days === 0 ? t("me.retentionZero") : t("me.retentionDays", { days });
 
 async function pickRetention(days: number | null) {
   if (retentionSaving.value || !audioRetention.value || audioRetention.value.audio_retention_days === days) return;
@@ -224,159 +243,205 @@ function pick(l: Lang) {
 <template>
   <AppHeader />
   <main>
-    <h1>{{ t("title.me") }}</h1>
-    <DeviceCard v-for="d in recorders.recent" :key="d.device" :d="d" :alias="recorders.entries.get(d.device)?.alias" />
-    <details v-if="recorders.older.length" class="older">
-      <summary>
-        <Icon class="chev" name="chevron-right" :size="16" />{{
-          t("me.older", { n: recorders.older.length })
-        }}
-      </summary>
-      <DeviceCard v-for="d in recorders.older" :key="d.device" :d="d" :alias="recorders.entries.get(d.device)?.alias" />
-    </details>
-    <details v-if="recorders.inactive.length" class="older">
-      <summary>
-        <Icon class="chev" name="chevron-right" :size="16" />{{ t("device.inactive", { n: recorders.inactive.length }) }}
-      </summary>
-      <DeviceEditor v-for="d in recorders.inactive" :key="d.id" :entry="d" compact @saved="updateEntry" />
-    </details>
-    <details v-if="recorders.archivedCount" class="older">
-      <summary>
-        <Icon class="chev" name="chevron-right" :size="16" />{{ t("device.archived", { n: recorders.archivedCount }) }}
-      </summary>
-      <DeviceCard v-for="d in recorders.archived" :key="d.device" :d="d" :alias="recorders.entries.get(d.device)?.alias" />
-      <DeviceEditor v-for="d in recorders.archivedExtra" :key="d.id" :entry="d" compact @saved="updateEntry" />
-    </details>
-    <MemoryShelf v-if="memoryScope !== null" :key="memoryScope" :account="memoryScope" />
-    <section class="card stars">
-      <h2><Icon name="star" :size="18" />{{ t("me.stars") }}</h2>
-      <p v-if="!stars.length" class="muted">{{ t("me.starsEmpty") }}</p>
-      <RouterLink
-        v-for="s in allStars ? stars : stars.slice(0, STARS)"
-        :key="s.id"
-        class="star"
-        :to="there(s.conv, s.start)"
+    <h1 class="me-title">{{ t("title.me") }}</h1>
+    <!-- the online demo has no server; the app shows the account itself: here only that it cannot be reached -->
+    <section v-if="!DEMO && (!inApp || offline)" class="card account" data-testid="me-server">
+      <span class="face"><Icon name="globe" :size="24" /></span>
+      <span class="text"
+        ><b>{{ host }}</b
+        ><span :class="offline ? 'bad' : 'muted'">{{ connection }}</span></span
       >
-        <Avatar :name="s.speaker" />
-        <span class="text"
-          ><span class="said">{{ s.text }}</span
-          ><span class="muted sub"
-            >{{ dayLabel(s.start.slice(0, 10)) }} {{ hhmm(s.start) }} · {{ speakerLabel(s.speaker)
-            }}{{ s.title ? " · " + s.title : "" }}</span
-          ></span
-        >
-      </RouterLink>
-      <button v-if="stars.length > STARS" class="btn-ghost all" @click="allStars = !allStars">
-        {{ allStars ? t("me.starsLess") : t("me.starsAll", { n: stars.length }) }}
-      </button>
+      <button v-if="offline" type="button" @click="load">{{ t("common.retry") }}</button>
     </section>
-    <section class="card stars reports">
-      <h2><Icon name="alert-circle" :size="18" />{{ t("me.reports") }}</h2>
-      <p v-if="!reports.length" class="muted">{{ t("me.reportsEmpty") }}</p>
-      <RouterLink
-        v-for="r in allReports ? reports : reports.slice(0, STARS)"
-        :key="r.id"
-        class="star"
-        :to="there(r.conv, r.start)"
-      >
-        <span class="text"
-          ><span class="said">{{ r.note }}</span
-          ><span class="muted sub"
-            >{{ dayLabel(r.start.slice(0, 10)) }} {{ hhmm(r.start) }} ·
-            {{ speakerLabel(r.row.speaker) }}：{{ head(r.row.text) }}</span
-          ></span
+
+    <template v-if="view !== 'language'">
+      <h2>{{ t("me.groupDevices") }}</h2>
+      <DeviceCard
+        v-for="d in recorders.recent"
+        :key="d.device"
+        :d="d"
+        :alias="recorders.entries.get(d.device)?.alias"
+      />
+      <p v-if="status && !recorders.recent.length" class="card muted none">
+        {{ t(recorders.folded ? "me.noRecent" : "me.noDevices") }}
+      </p>
+      <details v-if="recorders.folded" class="other">
+        <summary>
+          <Icon class="chev" name="chevron-right" :size="16" />{{ t("me.otherDevices", { n: recorders.folded }) }}
+        </summary>
+        <template v-if="recorders.older.length">
+          <h3>{{ t("me.older", { n: recorders.older.length }) }}</h3>
+          <DeviceCard
+            v-for="d in recorders.older"
+            :key="d.device"
+            :d="d"
+            :alias="recorders.entries.get(d.device)?.alias"
+          />
+        </template>
+        <template v-if="recorders.inactive.length">
+          <h3>{{ t("device.inactive", { n: recorders.inactive.length }) }}</h3>
+          <DeviceEditor v-for="d in recorders.inactive" :key="d.id" :entry="d" compact @saved="updateEntry" />
+        </template>
+        <template v-if="recorders.archivedCount">
+          <h3>{{ t("device.archived", { n: recorders.archivedCount }) }}</h3>
+          <DeviceCard
+            v-for="d in recorders.archived"
+            :key="d.device"
+            :d="d"
+            :alias="recorders.entries.get(d.device)?.alias"
+          />
+          <DeviceEditor v-for="d in recorders.archivedExtra" :key="d.id" :entry="d" compact @saved="updateEntry" />
+        </template>
+      </details>
+      <div class="card list">
+        <MeRow icon="activity" to="/progress" :title="t('me.progress')" :sub="t('me.progressSub')" />
+        <!-- for a browser: the app is a connected phone, and records by itself -->
+        <template v-if="!inApp && !DEMO">
+          <MeRow icon="smartphone" to="/connect" :title="t('me.connect')" :sub="t('me.connectSub')" />
+          <MeRow icon="mic" to="/record" :title="t('me.record')" :sub="t('me.recordSub')" />
+        </template>
+      </div>
+
+      <h2>{{ t("me.groupRecords") }}</h2>
+      <div class="card list">
+        <details class="fold">
+          <summary>
+            <MeRow
+              icon="star"
+              :title="t('me.stars')"
+              :sub="stars.length ? head(stars[0].text ?? '') : t('me.starsEmpty')"
+            >
+              <span v-if="stars.length" class="muted">{{ stars.length }}</span>
+              <Icon class="chev muted" name="chevron-right" :size="18" />
+            </MeRow>
+          </summary>
+          <RouterLink v-for="s in stars" :key="s.id" class="quote" :to="there(s.conv, s.start)">
+            <Avatar :name="s.speaker" />
+            <span class="text"
+              ><span class="said">{{ s.text }}</span
+              ><span class="muted sub"
+                >{{ dayLabel(s.start.slice(0, 10)) }} {{ hhmm(s.start) }} · {{ speakerLabel(s.speaker)
+                }}{{ s.title ? " · " + s.title : "" }}</span
+              ></span
+            >
+          </RouterLink>
+        </details>
+        <MemoryShelf v-if="memoryScope !== null" :key="memoryScope" :account="memoryScope" />
+        <MeRow icon="check" to="/todos" :title="t('me.todos')" :sub="todosSub" />
+        <template v-if="!DEMO">
+          <MeRow icon="upload" to="/import" :title="t('me.import')" :sub="t('me.importSub')" />
+          <MeRow icon="captions" to="/terms" :title="t('me.terms')" :sub="t('me.termsSub')" />
+          <MeRow v-if="view === 'records'" icon="sparkles" to="/connect#ai" :title="t('me.ai')" :sub="t('me.aiSub')" />
+        </template>
+        <details class="fold">
+          <summary>
+            <MeRow
+              icon="alert-circle"
+              :title="t('me.reports')"
+              :sub="reports.length ? head(reports[0].note) : t('me.reportsEmpty')"
+            >
+              <span v-if="reports.length" class="muted">{{ reports.length }}</span>
+              <Icon class="chev muted" name="chevron-right" :size="18" />
+            </MeRow>
+          </summary>
+          <RouterLink v-for="r in reports" :key="r.id" class="quote" :to="there(r.conv, r.start)">
+            <span class="text"
+              ><span class="said">{{ r.note }}</span
+              ><span class="muted sub"
+                >{{ dayLabel(r.start.slice(0, 10)) }} {{ hhmm(r.start) }} · {{ speakerLabel(r.row.speaker)
+                }}{{ t("me.colon") }}{{ head(r.row.text) }}</span
+              ></span
+            >
+          </RouterLink>
+        </details>
+      </div>
+    </template>
+
+    <h2 v-if="!view">{{ t("me.groupData") }}</h2>
+    <div v-if="view !== 'records'" class="card list">
+      <template v-if="!view">
+        <MeRow
+          v-if="audioRetention !== null"
+          icon="clock"
+          :title="t('me.retention')"
+          :sub="t('me.retentionSub')"
+          data-testid="me-audio-retention"
         >
-      </RouterLink>
-      <button v-if="reports.length > STARS" class="btn-ghost all" @click="allReports = !allReports">
-        {{ allReports ? t("me.starsLess") : t("me.starsAll", { n: reports.length }) }}
-      </button>
-    </section>
-    <div class="card list">
-      <RouterLink v-for="l in LINKS" :key="l.to" class="link" :to="l.to">
-        <Icon :name="l.icon" :size="22" />
-        <span class="text"
-          ><b>{{ l.title }}</b
-          ><span class="muted">{{ l.sub }}</span></span
+          <template #below>
+            <span class="chips" role="group" :aria-label="t('me.retention')">
+              <button
+                v-for="days in retentionChoices"
+                :key="String(days)"
+                class="chip"
+                :class="{ on: audioRetention.audio_retention_days === days }"
+                :aria-pressed="audioRetention.audio_retention_days === days"
+                :disabled="retentionSaving"
+                :data-retention="days === null ? 'forever' : String(days)"
+                @click="pickRetention(days)"
+              >
+                {{ retentionLabel(days) }}
+              </button>
+            </span>
+          </template>
+        </MeRow>
+        <MeRow
+          v-if="voiceprintState !== null"
+          icon="trash-2"
+          :title="t('me.clearVoiceprints')"
+          :sub="t('me.clearVoiceprintsSub')"
+          data-testid="me-clear-voiceprints"
         >
-        <Icon name="chevron-right" :size="18" class="go" />
-      </RouterLink>
-      <div v-if="audioRetention !== null" class="link setting-stack" data-testid="me-audio-retention">
-        <div class="setting-head">
-          <Icon name="clock" :size="22" />
-          <span class="text"
-            ><b>{{ t("me.retention") }}</b
-            ><span class="muted">{{ t("me.retentionSub") }}</span></span
-          >
-        </div>
-        <span class="chips" role="group" :aria-label="t('me.retention')">
           <button
-            v-for="days in retentionChoices"
-            :key="String(days)"
-            class="chip"
-            :class="{ on: audioRetention.audio_retention_days === days }"
-            :disabled="retentionSaving"
-            :data-retention="days === null ? 'forever' : String(days)"
-            @click="pickRetention(days)"
+            class="chip danger"
+            :disabled="clearingVoiceprints"
+            data-testid="me-clear-voiceprints-btn"
+            @click="askClearVoiceprints"
           >
-            {{ retentionLabel(days) }}
+            {{ t("me.clearVoiceprintsBtn") }}
           </button>
-        </span>
-      </div>
-      <div v-if="voiceprintState !== null" class="link" data-testid="me-clear-voiceprints">
-        <Icon name="trash-2" :size="22" class="danger-icon" />
-        <span class="text"
-          ><b>{{ t("me.clearVoiceprints") }}</b
-          ><span class="muted">{{ t("me.clearVoiceprintsSub") }}</span></span
-        >
-        <button
-          class="chip danger-btn"
-          :disabled="clearingVoiceprints"
-          data-testid="me-clear-voiceprints-btn"
-          @click="askClearVoiceprints"
-        >
-          {{ t("me.clearVoiceprintsBtn") }}
-        </button>
-      </div>
-      <div class="link">
-        <Icon name="globe" :size="22" />
-        <span class="text"
-          ><b>{{ t("me.lang") }}</b
-          ><span class="muted">{{ t("me.langSub") }}</span></span
-        >
-        <span class="langs">
-          <button
-            v-for="[l, name] in LANGS"
-            :key="l"
-            class="chip"
-            :class="{ on: lang() === l }"
-            @click="pick(l)"
-          >
-            {{ name }}
-          </button>
-        </span>
-      </div>
-      <div class="link">
-        <Icon name="alert-circle" :size="22" />
-        <span class="text"
-          ><b>{{ t("me.about") }}</b
-          ><span class="muted"
-            >AllDayRec · {{ t("me.version", { commit: status?.commit || "—" })
-            }}{{ status?.engine ? " · " + t("me.engine", { engine: engines(status) }) : "" }}</span
-          ></span
-        >
-      </div>
+        </MeRow>
+        <MeRow v-if="!DEMO" icon="sparkles" to="/connect#ai" :title="t('me.ai')" :sub="t('me.aiSub')" />
+      </template>
+      <MeRow icon="globe" :title="t('me.lang')" :sub="t('me.langSub')">
+        <template #below>
+          <span class="chips" role="group" :aria-label="t('me.lang')">
+            <button
+              v-for="[l, name] in LANGS"
+              :key="l"
+              class="chip"
+              :class="{ on: lang() === l }"
+              :aria-pressed="lang() === l"
+              @click="pick(l)"
+            >
+              {{ name }}
+            </button>
+          </span>
+        </template>
+      </MeRow>
+    </div>
+
+    <h2 v-if="view !== 'language'">{{ t("me.groupGeneral") }}</h2>
+    <div v-if="view !== 'language'" class="card list">
+      <MeRow
+        icon="alert-circle"
+        :title="t('me.about')"
+        :sub="
+          `AllDayRec · ${t('me.version', { commit: status?.commit || '—' })}` +
+          (status?.engine ? ' · ' + t('me.engine', { engine: engines(status) }) : '')
+        "
+      />
     </div>
 
     <dialog ref="clearDialog" class="confirm-dialog" @click.self="closeClearDialog">
       <h3>{{ t("me.clearVoiceprintsConfirmTitle") }}</h3>
       <p class="muted">{{ t("me.clearVoiceprintsConfirmBody") }}</p>
       <div class="dialog-actions">
-        <button type="button" class="chip" :disabled="clearingVoiceprints" @click="closeClearDialog">
+        <button type="button" :disabled="clearingVoiceprints" @click="closeClearDialog">
           {{ t("me.clearVoiceprintsCancel") }}
         </button>
         <button
           type="button"
-          class="chip danger-solid"
+          class="danger-solid"
           :disabled="clearingVoiceprints"
           data-testid="me-clear-voiceprints-confirm"
           @click="confirmClearVoiceprints"
@@ -389,21 +454,76 @@ function pick(l: Lang) {
 </template>
 
 <style scoped>
+main {
+  max-width: 680px;
+}
 h1 {
   margin: var(--space-3) 0 var(--space-4);
 }
-/* the devices idle 7+ days: a grey line that opens to their cards, its chevron turning */
-.older > summary {
+/* the app's own bar has the page's name */
+:global(html.in-app main > h1.me-title) {
+  display: none;
+}
+h2 {
+  margin: var(--space-5) var(--space-1) var(--space-2);
+  font-size: var(--fs-sm);
+  color: var(--muted);
+}
+h3 {
+  margin: var(--space-2) var(--space-1);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--muted);
+}
+.account {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  border: 0;
+  color: var(--fg);
+  font-size: var(--fs-md);
+  text-align: start;
+}
+.face {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.account .text > span {
+  font-size: var(--fs-sm);
+}
+.none {
+  font-size: var(--fs-sm);
+}
+/* the devices not in use: a grey line that opens to their cards, its chevron turning */
+.other > summary {
   display: flex;
   align-items: center;
   gap: var(--space-1);
-  padding: var(--space-1) 0 var(--space-3);
+  min-height: 36px;
+  margin-bottom: var(--space-2);
   font-size: var(--fs-sm);
   color: var(--muted);
+}
+summary {
   cursor: pointer;
   list-style: none;
 }
-.older > summary::-webkit-details-marker {
+summary::-webkit-details-marker {
   display: none;
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -411,65 +531,41 @@ h1 {
     transition: transform 0.15s;
   }
 }
-.older[open] .chev {
+details[open] > summary .chev {
   transform: rotate(90deg);
 }
 /* one card, a row each, a line between */
 .list {
   padding: 0 var(--space-4);
 }
-.link {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-3) 0;
-}
-.link + .link {
+.list > * + * {
   border-top: 1px solid var(--line);
-}
-a.link {
-  color: var(--fg);
-}
-.link > .icon:first-child,
-.setting-head > .icon:first-child {
-  color: var(--accent);
-}
-.link > .danger-icon:first-child {
-  color: var(--danger, #c62828);
-}
-.setting-stack {
-  flex-direction: column;
-  align-items: stretch;
-  gap: var(--space-2);
-}
-.setting-head {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
 }
 .chips {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
-  padding-left: calc(22px + var(--space-3));
+  margin-top: var(--space-2);
 }
-.danger-btn {
-  flex: none;
-  color: var(--danger, #c62828);
-  border-color: color-mix(in srgb, var(--danger, #c62828) 40%, var(--line));
+.chips .chip {
+  min-height: 32px;
+}
+.chip.danger {
+  color: var(--err);
+  background: var(--err-soft);
 }
 .danger-solid {
-  background: var(--danger, #c62828);
-  border-color: var(--danger, #c62828);
-  color: #fff;
+  border-color: var(--err);
+  background: var(--err);
+  color: var(--surface);
 }
 .confirm-dialog {
   max-width: min(350px, calc(100vw - 32px));
   width: 100%;
   border: 1px solid var(--line);
-  border-radius: var(--radius-lg, 16px);
+  border-radius: var(--radius);
   padding: var(--space-4);
-  background: var(--surface, var(--bg));
+  background: var(--surface);
   color: var(--fg);
 }
 .confirm-dialog::backdrop {
@@ -478,6 +574,8 @@ a.link {
 .confirm-dialog h3 {
   margin: 0 0 var(--space-2);
   font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--fg);
 }
 .confirm-dialog p {
   margin: 0 0 var(--space-4);
@@ -489,51 +587,15 @@ a.link {
   justify-content: flex-end;
   gap: var(--space-2);
 }
-.text {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-.text .muted {
-  font-size: var(--fs-sm);
-}
-.go {
-  color: var(--muted);
-}
-.langs {
-  display: flex;
-  gap: var(--space-2);
-}
-.stars h2 {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  margin: 0 0 var(--space-1);
-  font-size: var(--fs-md);
-}
-.stars h2 .icon {
-  color: var(--warn);
-  fill: currentColor;
-}
-.reports h2 .icon {
-  fill: none;
-}
-.stars > p {
-  margin: 0;
-  font-size: var(--fs-sm);
-}
-.star {
+.quote {
   display: flex;
   align-items: flex-start;
   gap: var(--space-3);
   padding: var(--space-3) 0;
+  border-top: 1px solid var(--line);
   color: var(--fg);
 }
-.star + .star {
-  border-top: 1px solid var(--line);
-}
-.star .avatar {
+.quote .avatar {
   margin-top: 2px;
 }
 .said {
@@ -542,11 +604,7 @@ a.link {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.text .sub {
+.sub {
   font-size: var(--fs-xs);
-}
-.all {
-  width: 100%;
-  margin-top: var(--space-1);
 }
 </style>

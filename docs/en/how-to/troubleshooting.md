@@ -45,7 +45,7 @@ After you upload a batch of files, call `POST /api/chunks/end` once. See [Import
 
 1. Check the computer’s current LAN address and port. With WSL 2 in NAT mode and port forwarding set up, use the Windows Wi-Fi adapter’s address. Check that the forwarding and firewall rules still match the current network.
 2. On the same trusted network, open `http://<computer-address>:8770/api/health` in the phone’s browser (adjust the port as needed). This check needs no token. If it times out, check the address, port and whether the network allows devices to reach each other.
-3. Once you see `{"ok":true}`, open **Me → Settings** in the app. Change only **Address** to the new address of the same server (e.g. `http://192.168.1.20:8770`, without `/api/health`), keep the token and tap **Save**. If recording is in progress, the change takes effect the next time you start recording.
+3. Once you see `{"ok":true}`, open **Me** in the app and tap the account card at the top. Change only **Server URL** to the new address of the same server (e.g. `http://192.168.1.20:8770`, without `/api/health`), keep the token and tap **Connect**. If recording is in progress, the change takes effect the next time you start recording.
 
 ## The app on the iPhone no longer opens
 

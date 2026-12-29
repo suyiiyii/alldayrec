@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The app's debug interface from a Mac (app/lib/debug_server.dart, SU-710): forwards the port over USB (Android: adb
 forward, iOS: iproxy), sends the token the phone shows, and prints JSON lines an agent reads. Python's standard library
-only. Turn the interface on first on the phone: 我的 › 关于, long press.
+only. Turn the interface on first on the phone: 我的 › 设置 › 版本与开源许可, long press.
 
   appdebug.py --android --token abcd2345 state
   appdebug.py --ios --token abcd2345 call POST /bean/read '{"file": 1797057139, "from": 138019}'

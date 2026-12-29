@@ -13,7 +13,7 @@ import numpy as np
 
 from alldayrec import gain
 from alldayrec import net
-from alldayrec import threads
+from alldayrec import tenant, threads
 
 URL = os.environ.get("STEPFUN_SSE_URL") or "https://api.stepfun.com/v1/audio/asr/sse"  # pay-as-you-go; /step_plan/v1/... is the Plan's
 ACCOUNT = "https://api.stepfun.com/v1/accounts"  # the pay-as-you-go account the key draws on
@@ -42,28 +42,33 @@ async def sse(x: np.ndarray, on_sentence=None, words=()) -> list[dict]:
     (spread: every reader, final and draft, gets them so); on_sentence(deltas so far) whenever one ends a sentence or
     starts one after a pause (see sentences), as each arrives.
     Raises on an HTTP error (402 balance, 429 rate, 451 refused) and unless transcript.text.done arrives (a cut stream)."""
+    from alldayrec import asr
+
     body = await anyio.to_thread.run_sync(_body, x, words, limiter=threads.MEDIA)  # a 5 min window is 13 MB of JSON: ~35 ms, off the event loop
     out = []
+    headers = {"Authorization": f"Bearer {os.environ['STEPFUN_API_KEY']}", "User-Agent": "curl/8",
+               "Content-Type": "application/json", "Accept": "text/event-stream"}
     with net.errors():
-        async with net.client(60) as c, c.stream("POST", URL, content=body, headers={
-                "Authorization": f"Bearer {os.environ['STEPFUN_API_KEY']}", "User-Agent": "curl/8",
-                "Content-Type": "application/json", "Accept": "text/event-stream"}) as r:
-            if r.status_code >= 400:
-                raise RuntimeError(f"stepfun sse HTTP {r.status_code}: {(await r.aread())[:200].decode(errors='replace')}")
-            async for line in r.aiter_lines():
-                if not line.startswith("data:"):
-                    continue
-                m = json.loads(line[5:])
-                if m.get("type") == "transcript.text.delta":
-                    t, a = (m.get("delta") or "").rstrip(), m.get("start_time")
-                    pause = bool(out) and a is not None and a - (out[-1].get("end_time") or a) > GAP_MS
-                    out.append(m)
-                    if on_sentence and (pause or t[-1:] and t[-1] in END):
-                        on_sentence(spread(out))
-                elif m.get("type") == "transcript.text.done":
-                    return spread(out, len(x) / 16)  # x's ms at 16 kHz
-                elif "error" in m or m.get("type", "").endswith("error"):
-                    raise RuntimeError(f"stepfun sse: {str(m)[:200]}")
+        async with net.client(60) as c:
+            await tenant.wait_processing()
+            asr._submitted("stepfun-sse")
+            async with c.stream("POST", URL, content=body, headers=headers) as r:
+                if r.status_code >= 400:
+                    raise RuntimeError(f"stepfun sse HTTP {r.status_code}: {(await r.aread())[:200].decode(errors='replace')}")
+                async for line in r.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    m = json.loads(line[5:])
+                    if m.get("type") == "transcript.text.delta":
+                        t, a = (m.get("delta") or "").rstrip(), m.get("start_time")
+                        pause = bool(out) and a is not None and a - (out[-1].get("end_time") or a) > GAP_MS
+                        out.append(m)
+                        if on_sentence and (pause or t[-1:] and t[-1] in END):
+                            on_sentence(spread(out))
+                    elif m.get("type") == "transcript.text.done":
+                        return spread(out, len(x) / 16)  # x's ms at 16 kHz
+                    elif "error" in m or m.get("type", "").endswith("error"):
+                        raise RuntimeError(f"stepfun sse: {str(m)[:200]}")
     raise RuntimeError(f"stepfun sse: no transcript.text.done after {len(out)} deltas")
 
 

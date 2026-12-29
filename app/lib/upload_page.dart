@@ -46,7 +46,7 @@ class _UploadPageState extends State<UploadPage> {
     if (!s.hasUploadCredentials || s.token.isEmpty) return;
     try {
       final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-      final req = await c.getUrl(Uri.parse('${s.server}/api/status'));
+      final req = await c.getUrl(Uri.parse('${s.server}/api/status?time=utc'));
       req.headers.set('Authorization', 'Bearer ${s.token}');
       final res = await req.close().timeout(const Duration(seconds: 15));
       final body = jsonDecode(await res.transform(utf8.decoder).join()) as Map;
@@ -63,7 +63,7 @@ class _UploadPageState extends State<UploadPage> {
 
   static String _at(Object? v) {
     if (v == null) return '—';
-    final t = v is int ? DateTime.fromMillisecondsSinceEpoch(v) : DateTime.tryParse('$v');
+    final t = v is int ? DateTime.fromMillisecondsSinceEpoch(v) : DateTime.tryParse('$v')?.toLocal();
     if (t == null) return '—';
     String two(int n) => n.toString().padLeft(2, '0');
     return '${two(t.month)}-${two(t.day)} ${two(t.hour)}:${two(t.minute)}';
@@ -75,6 +75,7 @@ class _UploadPageState extends State<UploadPage> {
   Widget build(BuildContext context) {
     final t = Theme.of(context), cs = t.colorScheme, srv = server, l = AppLocalizations.of(context);
     final pending = (st['pending'] ?? 0) as int, bytes = (st['pendingBytes'] ?? 0) as num;
+    final backlog = shouldShowPendingBacklog(st);  // else the one or two on their way: the tile stays calm
     final running = st['running'] == true, uploading = st['uploading'] == true;
     final (String chip, Color chipColor, IconData chipIcon) = running
         ? (l.recordingUploading, Colors.red.shade600, Icons.fiber_manual_record_rounded)
@@ -99,10 +100,10 @@ class _UploadPageState extends State<UploadPage> {
           child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             statTile(context,
                 icon: Icons.inventory_2_rounded,
-                color: pending > 0 ? Colors.orange.shade700 : Colors.green.shade600,
+                color: backlog ? Colors.orange.shade700 : Colors.green.shade600,
                 label: l.toUpload,
                 value: pending == 0 ? '0' : l.pieces(pending),
-                sub: pending == 0 ? l.noBacklog : l.pendingSub(_size(bytes), _at(st['oldest']))),
+                sub: !backlog ? l.noBacklog : l.pendingSub(_size(bytes), _at(st['oldest']))),
             const SizedBox(width: 12),
             statTile(context,
                 icon: Icons.cloud_done_rounded, color: cs.primary, label: l.sentThisRun, value: l.pieces(st['sent'] ?? 0), sub: l.sinceStart),
@@ -114,7 +115,7 @@ class _UploadPageState extends State<UploadPage> {
             color: cs.errorContainer,
             child: ListTile(
                 leading: Icon(Icons.error_outline_rounded, color: cs.onErrorContainer),
-                title: Text(nativeText(context, st['note']), style: TextStyle(color: cs.onErrorContainer))),
+                title: Text(nativeText(context, st['note'], managed: widget.settings.authMode == 'managed'), style: TextStyle(color: cs.onErrorContainer))),
           ),
         if (pending > 0 && !running && !uploading)
           Padding(

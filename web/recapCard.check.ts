@@ -42,7 +42,7 @@ try {
   const date = shiftDay(today(), -1);
   const index = [
     { id: "c1", start: `${date}T09:00:00`, end: `${date}T09:10:00`, title: "Morning standup", participants: [], topics: [] },
-    { id: "c2", start: `${date}T10:00:00`, end: `${date}T10:20:00`, title: "Design review", participants: [], topics: [] },
+    { id: "c2", start_local: `${date}T21:15:00+10:00`, start: `${date}T10:00:00`, end: `${date}T10:20:00`, title: "Design review", participants: [], topics: [] },
   ];
   const base = { date, conversations: index.length, headline: "", highlights: [], todos: [], people: [], index };
   for (const lang of ["zh", "en"]) {
@@ -56,6 +56,7 @@ try {
     assert.equal(bare.split(indexTitle).length - 1, 1, "the day's count appears once");
     assert.ok(bare.includes("Morning standup") && bare.includes("Design review"), bare);
     assert.equal((bare.match(/<details/g) ?? []).length, 1, "no nested empty recap shell");
+    assert.ok(bare.includes("21:15") && !bare.includes("10:00"), bare);
     assert.match(bare, /<details[^>]*\bopen\b/, bare);
     // with an LLM recap: the header keeps the count and the directory toggle is count-free
     const full = (
@@ -66,6 +67,7 @@ try {
     ).replace(/&#39;/g, "'");
     const header = `${t("recapCard.yesterday")} · ${t("calendar.convs", index.length)}`;
     assert.ok(full.includes(header), full);
+    assert.ok(full.includes("21:15") && !full.includes("10:00"), full);
     assert.ok(full.includes(t("recapCard.dayIndex")), full);
     assert.ok(!full.includes(indexTitle), full);
     assert.equal(full.split(t("calendar.convs", index.length)).length - 1, 1, "conversation count once");

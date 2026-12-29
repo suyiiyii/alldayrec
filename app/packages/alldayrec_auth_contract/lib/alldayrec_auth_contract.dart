@@ -143,6 +143,9 @@ abstract class AccountAuthAdapter {
   /// Optional distribution policy, available before sign-in without restoring a session.
   String? get privacyPolicyUrl => null;
 
+  /// Optional terms of service of the distribution, listed in Settings when set.
+  String? get termsOfServiceUrl => null;
+
   /// Register a host callback invoked when a managed session is definitively rejected.
   void addSessionExpiredListener(VoidCallback listener) => _sessionExpiredListeners.add(listener);
 
@@ -181,19 +184,23 @@ abstract class AccountAuthAdapter {
   /// Optional extra headers for WebView initial loads.
   Map<String, String> webViewHeaders(AccountSession session) => const {};
 
-  /// Subtitle shown in the Me header.
+  /// The account's name on the Me tab's account card (an email, a server's host).
   String accountSubtitle(AccountSession? session, {required String notSignedInLabel});
+
+  /// Optional sign-in method shown beside the connection mode on the account card (a provider's name).
+  String? signInMethodLabel(AccountSession session) => null;
 
   /// Optional custom sign-in page shown when not signed in (null uses default self-hosted prompt).
   Widget? buildSignInPage(BuildContext context, AccountUiHost host) => null;
 
-  /// Optional account settings card replacing the raw server/token inputs in managed mode.
+  /// Optional account card at the top of the Account page in managed mode, with its own sign-out.
+  /// Without one the page offers a plain sign-out.
   Widget? buildAccountSettingsSection(BuildContext context, AccountUiHost host) => null;
 
-  /// Optional privacy/compliance/account-deletion extension slot inside Settings.
+  /// Optional privacy/compliance/account-deletion slot on the Account page, below the account card.
   Widget? buildPrivacyExtension(BuildContext context, AccountUiHost host) => null;
 
-  /// Optional extra entries for the Me tab (empty in self-hosted mode).
+  /// Optional extra entries under the Me tab's account card (empty in self-hosted mode).
   List<AccountMeEntry> buildMeEntries(BuildContext context, AccountUiHost host) => const [];
 }
 

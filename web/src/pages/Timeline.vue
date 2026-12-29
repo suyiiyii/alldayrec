@@ -10,11 +10,13 @@ import Icon from "../components/Icon.vue";
 import LiveCard from "../components/LiveCard.vue";
 import RecapCard from "../components/RecapCard.vue";
 import SelfVoice from "../components/SelfVoice.vue";
+import { localStamp } from "../lib/time";
 import SoundBar from "../components/SoundBar.vue";
 import Skeleton from "../components/Skeleton.vue";
 import UpdatingBar from "../components/UpdatingBar.vue";
 import VoiceCheck from "../components/VoiceCheck.vue";
 import { t } from "../i18n";
+import { accountZone } from "../lib/accountTime";
 import { timelineDays } from "../lib/timelineDays";
 import { foldRecordings, invalidateRecording } from "../lib/recordings";
 import { clipAnswer, reportMail, reportTo } from "../lib/app";
@@ -38,7 +40,7 @@ import {
 } from "../lib/api";
 import { answerParts, answerView, recallAnswer, rememberAnswer, type AskResult } from "../lib/ask";
 import { hasNative, inApp, openNative, stage } from "../lib/app";
-import { calendar, dayLabel, loadCalendar, shiftDay, today } from "../lib/calendar";
+import { calendar, dayLabel, loadCalendar, shiftDay, deviceToday, useCalendarClock, localDayBoundsUtc, localYmd } from "../lib/calendar";
 import { useHeaderFollow } from "../lib/headerFollow";
 import { clearTimelineSnapshot, readTimelineSnapshot, resolveScope, writeTimelineSnapshot } from "../lib/snapshot";
 import { recentDue } from "../lib/todos";
@@ -120,7 +122,14 @@ const next = computed(() =>
       )
     : null,
 );
-const yesterday = shiftDay(today(), -1);
+const { clock } = useCalendarClock();
+const yesterday = computed(() => shiftDay(clock.value.day, -1));
+watch(clock, () => {
+  recaps.value = {};
+  gaps.value = {};
+  seen.value = "";
+  void init();
+});
 
 // 问 AI: the words in the search box (or the sheet's) as a question (POST /api/ask, 10-30 s); [c…] in the answer link
 // to the conversation, [c… HH:MM:SS] to that sentence in its transcript. The answer is kept for the tab: back from a
@@ -220,7 +229,7 @@ function talkFailed(why: string, mic: boolean) {
 // there till the page is full or nothing is left
 async function search(before: string, beforeId = "") {
   const out: Conversation[] = [];
-  let b = before || (day.value ? shiftDay(day.value, 1) + "T00:00:00" : "");
+  let b = before || (day.value ? localDayBoundsUtc(day.value).to : "");
   for (;;) {
     const [cs, h] = await getWithHeaders<Conversation[]>("/api/search", {
       q: q.value,
@@ -228,13 +237,15 @@ async function search(before: string, beforeId = "") {
       ...(sound.value && { sound: sound.value }),
       ...(q.value && { sort: sort.value }),
       before: b,
-      ...(q.value || tag.value || sound.value ? {} : { sources: "true", before_id: beforeId }),
+      before_id: beforeId,
+      ...(q.value || tag.value || sound.value ? {} : { sources: "true" }),
       limit: String(PAGE - out.length),
     });
     out.push(...cs);
     const to = h.get("X-Searched-To");
     if (!to || out.length >= PAGE) return out;
     b = to;
+    beforeId = h.get("X-Searched-Id") ?? "";
   }
 }
 // the filters into the URL, which loads the list (below)
@@ -324,21 +335,24 @@ const feed = (g: (typeof days.value)[number]) =>
       c: null,
       gap: s,
     })),
-  ].sort((a, b) => (a.at < b.at ? 1 : -1));
+  ].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
 // each past day's recap, asked once as the day comes into the list (null: none, or still on its way); its silent
 // stretches too, today's again with each reload of the list
 watch(days, (ds) => {
   if (q.value || tag.value || sound.value) return;
+  const currentGaps = gaps.value, currentRecaps = recaps.value;
   for (const { day: d } of ds)
-    if (d === today() || !(d in gaps.value))
-      get<PhoneSpan[]>("/api/phone-spans", { since: d + "T00:00:00", until: shiftDay(d, 1) + "T00:00:00" })
-        .then((ss) => (gaps.value[d] = ss.filter((s) => s.kind === "mic" && s.from.startsWith(d)))) // on the day it began
+    if (d === deviceToday() || !(d in gaps.value)) {
+      const { from, to } = localDayBoundsUtc(d);
+      get<PhoneSpan[]>("/api/phone-spans", { since: from, until: to })
+        .then((ss) => (currentGaps[d] = ss.filter((s) => s.kind === "mic" && localYmd(s.from) === d))) // on the day it began
         .catch(() => {});
+    }
   for (const { day: d } of ds)
-    if (d < today() && !(d in recaps.value)) {
+    if (d < deviceToday() && !(d in recaps.value)) {
       recaps.value[d] = null;
-      get<Recap | null>("/api/recap", { date: d })
-        .then((r) => (recaps.value[d] = r))
+      get<Recap | null>("/api/recap", { date: d, ...localDayBoundsUtc(d) })
+        .then((r) => (currentRecaps[d] = r))
         .catch(() => {});
     }
 });
@@ -347,6 +361,13 @@ let timer = 0;
 watch(q, () => {
   clearTimeout(timer);
   timer = window.setTimeout(sync, 300);
+});
+watch(accountZone, () => {
+  recaps.value = {};
+  gaps.value = {};
+  loadDue();
+  void loadCalendar(true).catch(() => {});
+  void restart();
 });
 watch([tag, sound, day, sort], sync);
 watch(day, () => window.scrollTo(0, 0));
@@ -373,7 +394,7 @@ watch(
     void restart();
   },
 );
-const pick = (d: string) => (day.value = d === today() ? "" : d);
+const pick = (d: string) => (day.value = d === deviceToday() ? "" : d);
 
 // The day picker follows the finger (useHeaderFollow). A wide screen: the pinned search bar goes up by --lift under
 // the header, its picker out of sight, once it has been pinned that far. A phone (the bar scrolls away with the page):
@@ -406,7 +427,7 @@ function spy() {
       find.value?.getBoundingClientRect().bottom ?? 0,
       pull.value?.getBoundingClientRect().bottom ?? 0,
     ) + 8;
-  let d = items.value[0]?.start.slice(0, 10) ?? day.value;
+  let d = items.value[0] ? localYmd(items.value[0].start) : day.value;
   for (const el of document.querySelectorAll<HTMLElement>("[data-day]"))
     if (el.getBoundingClientRect().top < edge) d = el.dataset.day!;
   seen.value = d;
@@ -420,14 +441,19 @@ watch(more, (el, old) => {
 });
 // the page's loads (重试 again); only the list's failure is said: the socket pushes the status every 2 s, and the
 // calendar only marks the picker's days
-async function init() {
+function loadDue() {
+  const zone = accountZone.value;
   get<Due[]>("/api/todos/due").then(
     (d) => {
+      if (zone !== accountZone.value) return;
       due.value = d;
       saveSnapshot();
     },
     () => {},
   );
+}
+async function init() {
+  loadDue();
   get<Record<string, number>>("/api/tags").then(
     (ts) => {
       tags.value = Object.entries(ts).slice(0, 40);
@@ -546,7 +572,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
       </template>
       <div ref="mark" />
       <div ref="find" class="find">
-        <DayPicker :day="seen || day || today()" @pick="pick">
+        <DayPicker :day="seen || day || deviceToday()" @pick="pick">
           <RouterLink class="cal" to="/calendar">{{ t("title.calendar") }}</RouterLink>
         </DayPicker>
         <div class="q">
@@ -609,7 +635,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
       </div>
       <!-- a phone: the picker again, over the top, as the page is pulled back (above) -->
       <div ref="pull" class="pull">
-        <DayPicker :day="seen || day || today()" @pick="pick">
+        <DayPicker :day="seen || day || deviceToday()" @pick="pick">
           <RouterLink class="cal" to="/calendar">{{ t("title.calendar") }}</RouterLink>
         </DayPicker>
       </div>
@@ -643,7 +669,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
                 query: p.s.at ? { tab: 'transcript', at: p.s.at } : {},
               }"
               :title="p.s.title ?? ''"
-              >{{ (p.s.at ?? p.s.start).slice(5, p.s.at ? 19 : 16).replace("T", " ") }}</RouterLink
+              >{{ localStamp(p.s.at ?? p.s.start).slice(5, p.s.at ? 19 : 16) }}</RouterLink
             ><template v-else>{{ p.t }}</template></template
           >
         </div>
@@ -680,7 +706,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
           :recap="recaps[g.day]!"
           :open="g.day === yesterday"
         />
-        <SoundBar v-if="sounds && fold" :key="g.day" :day="g.day" />
+        <SoundBar v-if="sounds && fold" :key="clock.zone + g.day" :day="g.day" />
         <button
           v-if="fold && g.frags"
           class="frags"
@@ -698,7 +724,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
         </template>
         <RouterLink v-for="c in g.continuing" :key="'carry-' + c.id" class="continuation" :to="convPath(c.id, c.kind)">
           <Icon name="chevron-right" :size="16" />
-          <span>{{ t("timeline.continued", { time: hhmm(c.end) }) }}</span>
+          <span>{{ t("timeline.continued", { time: hhmm(c.end_local ?? c.end) }) }}</span>
           <strong>{{ c.summary?.title || t("convItem.untitled") }}</strong>
         </RouterLink>
       </section>

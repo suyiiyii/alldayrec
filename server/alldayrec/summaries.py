@@ -6,6 +6,7 @@ import os
 
 import anyio
 
+from alldayrec import account_time
 from alldayrec import curator
 from alldayrec import db
 from alldayrec import episodes
@@ -15,9 +16,11 @@ from alldayrec import late_store
 from alldayrec import place
 from alldayrec import push_dispatch
 from alldayrec import recap
+from alldayrec import simultaneous
 from alldayrec import split
 from alldayrec import speakers
 from alldayrec import summary
+from alldayrec import tenant
 from alldayrec import todo_auto
 from alldayrec import todo_gate
 from alldayrec import ws
@@ -57,6 +60,8 @@ async def summarize(c: dict, tags: list[str]) -> dict:
 async def summarize_loop(gate_tg=None):
     while True:
         c = await T().summaries[1].receive()
+        # A worker can already be waiting on receive when its account pauses.
+        await tenant.wait_processing()
         generation = c.get("_summary_generation")
         try:
             # A late merge may remove a queued conversation or grow one during a model call.
@@ -251,80 +256,147 @@ async def resolve_todos(c: dict):
         ws.note(f"对话 {c['start'][11:19]}：自动整理了 {len(closed)} 条待办，可在待办页撤销", "state")
 
 
-RECAP_AT = os.environ.get("RECAP_AT", "10:00")  # yesterday's recap (recap.py) is written then; empty: never
-
-
-async def write_recap(day: str) -> dict | None:
-    version = [(c["id"], db.kv(f"conversation_revision:{c['id']}"), c["summary"]) for c in db.conversations(day, recap._next(day))]
-    r = await recap.make(day)
-    after = [(c["id"], db.kv(f"conversation_revision:{c['id']}"), c["summary"]) for c in db.conversations(day, recap._next(day))]
-    if after != version:
-        return db.kv(f"recap:{day}")
-    if r:
-        db.put_kv(f"recap:{day}", r)
-    return r
-
-
+RECAP_AT = os.environ.get("RECAP_AT", "07:00")  # account wall clock. An explicit empty string disables automatic recaps.
 RECAP_RETRY_DELAYS = (60, 300, 1800)
+RECAP_PENDING_DAYS = 7  # revisit only dates that actually reached the scheduler
+
+
+def _recap_lock():
+    t = T()
+    if t.recap_lock is None:
+        t.recap_lock = anyio.Lock()
+    return t.recap_lock
+
+
+async def write_recap(day: str, *, automatic=False, now_s=None) -> dict | None:
+    """Serialize retries, manual requests and the morning job. Never commit yesterday's old input over new data."""
+    clock = account_time.clock()
+    lock = _recap_lock()
+    waiting = lock.locked()
+    async with lock:
+        if account_time.clock() != clock:
+            return None
+        old = recap.cached(day, clock)
+        pending_key = f"recap_pending:{day}"
+        pending_day = db.kv(pending_key)
+        recovering = bool(pending_day and recap.in_zone(pending_day, clock))
+        partial = False
+        if automatic:
+            if old and not old.get("stale") and not recovering:
+                return old
+            if now_s is None:
+                now_s = clock.now().timestamp()
+            _, members = simultaneous.daily(*clock.bounds(day))
+            raw = members.values()
+            partial = any(map(recap.waiting, raw))
+            today = dt.datetime.fromtimestamp(now_s, clock.account or clock.storage).date()
+            recent = 0 < (today - dt.date.fromisoformat(day)).days <= RECAP_PENDING_DAYS
+            if partial and recent and not recovering:
+                db.put_kv(pending_key, {"timezone": clock.name})
+            if partial and not any(not recap.waiting(c) and c["summary"].get("title") for c in raw):
+                return old
+        version = recap.version(day)
+        if (automatic or waiting) and old and old.get("input_version") == version and not old.get("stale"):
+            if recovering and not partial:
+                with db.tx() as c:
+                    c.execute("DELETE FROM kv WHERE key=?", (pending_key,))
+                    if old.pop("partial", None):
+                        db.put_kv(f"recap:{day}", old, c)
+            return old
+        retry_key = f"recap_retry:{day}"
+        if automatic:
+            if (db.kv(f"recap_empty:{day}") or {}).get("input_version") == version:
+                if recovering and not partial:
+                    db.conn().execute("DELETE FROM kv WHERE key=?", (pending_key,))
+                return None
+            retry = db.kv(retry_key) or {}
+            if retry.get("input_version") != version:
+                retry = {"tries": 0, "next": 0}
+            if retry["tries"] >= len(RECAP_RETRY_DELAYS):
+                if not retry.get("logged"):
+                    db.put_kv(retry_key, {**retry, "logged": True})
+                    log.warning("recap %s: stopped after %d attempts (interrupted)", day, retry["tries"])
+                return old
+            if now_s < retry["next"]:
+                return old
+            # Charge before sending, including a process restart after provider acceptance.
+            tries = retry["tries"] + 1
+            attempt = {"input_version": version, "revision": db.kv(f"recap_revision:{day}") or 0,
+                       "tries": tries, "next": now_s + RECAP_RETRY_DELAYS[tries - 1]}
+            with db.tx() as c:
+                db.put_kv(retry_key, attempt, c)
+                if recent and not old and not recovering:
+                    db.put_kv(pending_key, {"timezone": clock.name}, c)
+        try:
+            result = await recap.make(day)
+        except Exception as exc:
+            if not automatic:
+                raise
+            exhausted = tries == len(RECAP_RETRY_DELAYS)
+            db.put_kv(retry_key, {**attempt, "error": type(exc).__name__, "logged": exhausted})
+            if exhausted:
+                log.warning("recap %s: stopped after %d attempts (%s)", day, tries, type(exc).__name__)
+            return old
+        with db.tx() as c:
+            if recap.version(day) != version:
+                return recap.cached(day, account_time.clock())
+            if result:
+                result = {**result, "timezone": clock.name, "input_version": version}
+                if partial:
+                    result["partial"] = True
+                db.put_kv(f"recap:{day}", result, c)
+                c.execute("DELETE FROM kv WHERE key=?", (f"recap_empty:{day}",))
+            else:
+                if old:
+                    c.execute("DELETE FROM kv WHERE key=?", (f"recap:{day}",))
+                db.put_kv(f"recap_empty:{day}", {"input_version": version, "timezone": clock.name}, c)
+            db.put_kv(retry_key, None, c)
+            if automatic and not partial:
+                c.execute("DELETE FROM kv WHERE key=?", (pending_key,))
+        return result
 
 
 async def refresh_stale_recaps(now: dt.datetime | None = None):
-    """Three persisted attempts per changed input generation; keep the old recap after exhaustion."""
-    now_s = (now or dt.datetime.now()).timestamp()
-    for key, body in db.conn().execute("SELECT key,value FROM kv WHERE key LIKE 'recap:%'").fetchall():
-        if not body or not json.loads(body).get("stale"):
-            continue
-        day = key.split(":", 1)[1]
-        revision = db.kv(f"recap_revision:{day}") or 0
-        retry = db.kv(f"recap_retry:{day}") or {}
-        if retry.get("revision") != revision:
-            retry = {"revision": revision, "tries": 0, "next": 0}
-        if retry["tries"] >= len(RECAP_RETRY_DELAYS):
-            if not retry.get("logged"):
-                db.put_kv(f"recap_retry:{day}", {**retry, "logged": True})
-                log.warning("stale recap %s: stopped after %d attempts (%s)", day, retry["tries"], retry.get("error") or "interrupted")
-            continue
-        if now_s < retry["next"]:
-            continue
-        if any((c["summary"] or {}).get("status") != "done" or (c["summary"] or {}).get("error")
-               for c in db.conversations(day, recap._next(day))):
-            continue
-        # Charge before sending: cancellation/deploy after the provider accepted a request must not reset its budget.
-        tries = retry["tries"] + 1
-        attempt = {"revision": revision, "tries": tries, "next": now_s + RECAP_RETRY_DELAYS[tries - 1]}
-        db.put_kv(f"recap_retry:{day}", attempt)
-        try:
-            result = await write_recap(day)
-            if not result or result.get("stale"):
-                raise RuntimeError("recap input changed")
-        except Exception as e:
-            db.put_kv(f"recap_retry:{day}", {**attempt, "error": type(e).__name__, "logged": tries == len(RECAP_RETRY_DELAYS)})
-            if tries == len(RECAP_RETRY_DELAYS):
-                log.warning("stale recap %s: stopped after %d attempts (%s)", day, tries, type(e).__name__)
-        else:
-            db.put_kv(f"recap_retry:{day}", None)
+    """Regenerate only affected cached days. Changing zones never initiates a historical backfill."""
+    clock = account_time.clock()
+    local = clock.now(now)
+    now_s = local.timestamp()
+    first = (local.date() - dt.timedelta(days=RECAP_PENDING_DAYS)).isoformat()
+    db.conn().execute("DELETE FROM kv WHERE key GLOB 'recap_pending:*' AND key < ?", ("recap_pending:" + first,))
+    stale = db.conn().execute("SELECT key,value FROM kv WHERE (key GLOB 'recap:*' OR key GLOB 'recap_empty:*') "
+                              "AND json_extract(value,'$.stale')=1 OR key GLOB 'recap_pending:*'").fetchall()
+    days = {key.split(":", 1)[1] for key, body in stale if recap.in_zone(json.loads(body), clock)}
+    for day in sorted(days, reverse=True):
+        if account_time.clock() != clock:
+            return
+        await write_recap(day, automatic=True, now_s=now_s)
+
+
+async def recap_tick(now: dt.datetime | None = None):
+    if not RECAP_AT or not await tenant.processing_allowed():
+        return
+    local = account_time.clock().now(now)
+    if local.time() >= dt.time.fromisoformat(RECAP_AT):
+        yesterday = (local.date() - dt.timedelta(days=1)).isoformat()
+        await write_recap(yesterday, automatic=True, now_s=local.timestamp())
+    await refresh_stale_recaps(local)
 
 
 async def recap_loop():
-    """Yesterday's recap at RECAP_AT, or at the start once that has passed and it is missing (a day without summaries
-    gets none); a failed one is tried again in an hour."""
-    at = dt.time.fromisoformat(RECAP_AT)
+    """Poll the account wall clock, including travel, skipped hours and repeated hours."""
     while True:
-        now = dt.datetime.now()
-        if db.kv("todo_age_out") != (today := now.date().isoformat()):  # once a day, before the recap counts what closed
-            db.put_kv("todo_age_out", today)  # first: one that fails is tried tomorrow, not every minute
-            try:
-                todo_auto.age_out(today)
-            except Exception as e:  # a locked store: the recaps go on
-                log.warning("todo age-out %s failed: %r", today, e)
-        await refresh_stale_recaps(now)
-        day = (now.date() - dt.timedelta(days=1)).isoformat()
-        if now.time() >= at and db.kv(f"recap:{day}") is None:
-            try:
-                await write_recap(day)
-            except Exception as e:  # HTTP errors, timeouts, a reply that is not JSON
-                log.warning("recap %s failed: %r", day, e)
-                await anyio.sleep(3600)
-                continue
-        nxt = dt.datetime.combine(now.date() + dt.timedelta(days=now.time() >= at), at)
-        await anyio.sleep(min(60.0, max(1.0, (nxt - dt.datetime.now()).total_seconds())))
+        await recap_tick()
+        await anyio.sleep(60)
+
+
+def age_out_tick(now: dt.datetime | None = None):
+    today = account_time.clock().now(now).date().isoformat()
+    if db.kv("todo_age_out") != today:
+        db.put_kv("todo_age_out", today)
+        todo_auto.age_out(today)
+
+
+async def age_out_loop():
+    while True:
+        age_out_tick()
+        await anyio.sleep(60)

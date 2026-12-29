@@ -5,12 +5,11 @@ import Icon from "./Icon.vue";
 import LivePanel from "./LivePanel.vue";
 import type { Row } from "../lib/api";
 import { t } from "../i18n";
-import { today } from "../lib/calendar";
 import { useLive } from "../lib/live";
 
 // 时间线's first card while a conversation goes on (shown only then): the sentence being said last on one line, from the
 // live page's data, the live analysis of its device under it, and 全屏 to the live page
-const { rows, partials, status, lives } = useLive(ref(today()));
+const { rows, partials, status, lives } = useLive(ref(""));
 // the sentence being said in a conversation going on (a device's from its conversation's start): a partial if there is
 // one, else the newest row
 const line = computed(() => {
@@ -23,9 +22,9 @@ const line = computed(() => {
     rs
       .filter((r) => {
         const f = from.get(r.source ?? "");
-        return f !== undefined && r.start >= f;
+        return f !== undefined && Date.parse(r.start) >= Date.parse(f);
       })
-      .reduce<Row | null>((a, r) => (a && a.start > r.start ? a : r), null);
+      .reduce<Row | null>((a, r) => (a && Date.parse(a.start) > Date.parse(r.start) ? a : r), null);
   return newest(Object.values(partials.value)) ?? newest(rows.value);
 });
 const isNow = (r: Row) => Object.values(partials.value).includes(r);
@@ -39,7 +38,7 @@ watch(
       was &&
       r &&
       was.source === r.source &&
-      (r.start === was.start || (r.start < was.end && was.start < r.end));
+      (r.start === was.start || (Date.parse(r.start) < Date.parse(was.end) && Date.parse(was.start) < Date.parse(r.end)));
     if (r && !same) key.value = r.source + r.start;
   },
   { immediate: true },

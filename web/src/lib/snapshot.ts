@@ -1,3 +1,4 @@
+import { zoneKey } from "./time.ts";
 // Account-scoped lightweight SWR list snapshots in localStorage.
 // Isolated by server origin + opaque server-set `lr_scope` cookie (or "demo" in demo build).
 // Only stores slim list-rendering fields: never audio, clips, transcripts, or large detail blocks.
@@ -12,7 +13,7 @@ export const MAX_SPEAKERS = 120;
 const MAX_TITLE_CHARS = 120;
 const MAX_GIST_CHARS = 240;
 const MAX_TODO_CHARS = 160;
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 export interface StorageLike {
   readonly length: number;
@@ -88,7 +89,7 @@ function scopePrefix(origin: string, account: string): string {
 }
 
 export function snapshotKey(origin: string, account: string, page: "timeline" | "speakers"): string {
-  return `${scopePrefix(origin, account)}${page}`;
+  return `${scopePrefix(origin, account)}utc2:${zoneKey()}:${page}`;
 }
 
 function byteLength(text: string): number {
@@ -146,6 +147,8 @@ export function slimConversation(c: Conversation): Conversation {
     ...(c.member_ids?.length ? { member_ids: c.member_ids.slice(0, 12) } : {}),
     start: c.start,
     end: c.end,
+    ...(c.start_local && { start_local: c.start_local }),
+    ...(c.end_local && { end_local: c.end_local }),
     participants: (c.participants ?? []).slice(0, 12),
     sentences: c.sentences,
     ...(c.speech_s !== undefined ? { speech_s: c.speech_s } : {}),

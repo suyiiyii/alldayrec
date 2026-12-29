@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localYmd } from "../lib/time";
 import { computed, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from "vue";
 import AppHeader from "../components/AppHeader.vue";
 import Listen from "../components/Listen.vue";
@@ -63,9 +64,9 @@ useSocket(
 const when = (iso?: string | null) =>
   !iso
     ? "—"
-    : iso.slice(0, 10) === new Date().toLocaleDateString("sv")
+    : localYmd(iso) === new Date().toLocaleDateString("sv")
       ? hhmm(iso)
-      : `${iso.slice(5, 10)} ${hhmm(iso)}`;
+      : `${localYmd(iso).slice(5)} ${hhmm(iso)}`;
 // behind_s grows during pauses. left_s counts received audio past this device's finalization cursor.
 const topDevice = computed(() =>
   status.value?.devices?.find((d) => d.device === status.value?.device),
@@ -77,13 +78,13 @@ const calls = ref<Calls | null>(null);
 const today = () => {
   const d = new Date();
   d.setHours(0, 0, 0, 0);
-  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  return d.toISOString();
 };
 const loadCalls = async () => (calls.value = await get<Calls>("/api/calls", { since: today() }));
 // today's stretches a phone recording with its microphone heard nothing, and why; the last 3 per device
 const spans = ref<PhoneSpan[]>([]);
 const loadSpans = async () =>
-  (spans.value = await get<PhoneSpan[]>("/api/phone-spans", { since: today(), until: "9999" }));
+  (spans.value = await get<PhoneSpan[]>("/api/phone-spans", { since: today(), until: new Date().toISOString() }));
 const micGaps = (device: string) =>
   spans.value.filter((s) => s.kind === "mic" && s.device === device).slice(-3);
 let tick = 0;
@@ -139,7 +140,7 @@ const balance = computed(() => {
   const rate = b.per_day == null ? "" : t("progress.perDay", { n: b.per_day });
   const left = b.days_left == null ? "" : t("progress.daysLeft", b.days_left);
   return {
-    text: t("progress.balance", { cny: b.cny, at: b.at.slice(11, 16), rate, left }),
+    text: t("progress.balance", { cny: b.cny, at: hhmm(b.at), rate, left }),
     low: b.days_left != null && b.days_left < 3,
   };
 });
@@ -153,7 +154,7 @@ const ups = ref<Record<string, Upgrade | undefined>>({});
 watch(
   () => devices.value.map((d) => d.device).join("\n"),
   async (names) => {
-    const since = new Date(Date.now() - 30 * 86400_000).toISOString().slice(0, 10);
+    const since = new Date(Date.now() - 30 * 86400_000).toISOString();
     for (const device of names ? names.split("\n") : [])
       ups.value[device] = (await get<Upgrade[]>("/api/upgrades", { device, since })).at(-1);
   },
@@ -169,7 +170,7 @@ onMounted(async () => {
 });
 const newest = computed(() => Math.max(apk.value, ...devices.value.map((d) => build(d.hw?.app))));
 const outdated = (d: DeviceStatus) => !!d.hw?.app && !d.hw.store_build && build(d.hw.app) < newest.value;
-const at = (iso: string | null) => (iso ? `${iso.slice(5, 10)} ${iso.slice(11, 16)}` : "—");
+const at = (iso: string | null) => (iso ? `${localYmd(iso).slice(5)} ${hhmm(iso)}` : "—");
 function span(s: number) {
   const m = Math.round(s / 60);
   return m >= 60
@@ -281,7 +282,7 @@ const retryLate = (device: string) =>
             ? status.refine.error
               ? t("progress.refineFailed", { e: status.refine.error })
               : t("progress.refineLast", {
-                  at: status.refine.at.slice(11),
+                  at: hhmmss(status.refine.at),
                   s: (status.refine.ms / 1000).toFixed(0),
                 })
             : t("progress.refineWaiting")
@@ -373,7 +374,7 @@ const retryLate = (device: string) =>
           d.refine?.error
             ? t("progress.failedE", { e: d.refine.error })
             : d.refine
-              ? `${d.refine.at.slice(11)} · ${(d.refine.ms / 1000).toFixed(0)} s`
+              ? `${hhmmss(d.refine.at)} · ${(d.refine.ms / 1000).toFixed(0)} s`
               : "—"
         }}</span>
         <span>{{ t("progress.conv") }}</span
@@ -381,7 +382,7 @@ const retryLate = (device: string) =>
           d.conversation
             ? t(
                 "progress.convVal",
-                { at: d.conversation.start.slice(11, 16), n: d.conversation.sentences },
+                { at: hhmm(d.conversation.start), n: d.conversation.sentences },
                 d.conversation.sentences,
               )
             : t("progress.none")
@@ -451,6 +452,9 @@ const retryLate = (device: string) =>
         <b>{{ t("progress.callsTitle") }}</b
         ><span class="muted">{{ t("common.today") }}</span>
       </div>
+      <p v-if="calls.usage?.calls" class="muted">
+        {{ t("progress.usageSummary", { operations: calls.usage.operations, attempts: calls.usage.attempts }) }}
+      </p>
       <div v-if="balance" class="call">
         <b>{{ t("progress.balanceTitle") }}</b
         >{{ " " }}<span :class="{ bad: balance.low }">{{ balance.text }}</span>

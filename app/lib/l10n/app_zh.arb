@@ -17,8 +17,8 @@
   "settings": "设置",
   "recorder": "录音设备",
   "notSignedIn": "还没登录",
-  "deviceStatusAndMore": "设备状态与更多",
-  "deviceStatusAndMoreSub": "电量、存储卡、处理进度、接入 AI",
+  "deviceStatusAndMore": "设备状态与记录",
+  "deviceStatusAndMoreSub": "电量、处理进度、收藏、记忆、待办、导入",
   "upload": "上传",
   "about": "关于",
   "catchingUp": "补传中",
@@ -578,13 +578,13 @@
       "error": {}
     }
   },
-  "iosUpdateHow": "当前版本 {version}。iPhone 版在 App Store 更新",
+  "iosUpdateHow": "当前版本 {version}。iPhone 版通过 App Store 更新。",
   "@iosUpdateHow": {
     "placeholders": {
       "version": {}
     }
   },
-  "storeUpdateHow": "当前版本 {version}。这个版本在你安装它的应用商店更新",
+  "storeUpdateHow": "当前版本 {version}。这是应用商店版本，更新由应用商店提供。",
   "@storeUpdateHow": {
     "placeholders": {
       "version": {}
@@ -786,8 +786,14 @@
       "detail": {}
     }
   },
-  "noteUploadUnauthorized": "上传被拒绝（{detail}）：登录已失效。重新扫码登录并保存后马上重试；没传的录音留在手机上",
+  "noteUploadUnauthorized": "上传被拒绝（{detail}）：登录已失效。在「我的 › 账号」重新扫码连接后马上重试；没传的录音留在手机上",
   "@noteUploadUnauthorized": {
+    "placeholders": {
+      "detail": {}
+    }
+  },
+  "noteUploadUnauthorizedManaged": "上传被拒绝（{detail}）：登录已失效。在「我的 › 账号」退出，重新登录后马上重试；没传的录音留在手机上",
+  "@noteUploadUnauthorizedManaged": {
     "placeholders": {
       "detail": {}
     }
@@ -1017,7 +1023,6 @@
   "micKilledBody": "App 在后台被系统回收，未能自动恢复录音，点击即可一键续录。",
   "micKilledPermissionBody": "重新打开 App 后未能自动续录，请确认麦克风权限后点击续录。",
   "micResumeNow": "一键续录",
-  "privacyDataSection": "隐私与数据",
   "audioRetentionTitle": "原音留存策略",
   "audioRetentionSub": "控制原始录音在服务器上的保留时长，不影响文字转写与摘要。",
   "audioRetentionForever": "永久",
@@ -1033,6 +1038,32 @@
   "clearVoiceprintsAction": "确认清除",
   "clearVoiceprintsDone": "声纹库已清空",
   "clearVoiceprintsFailed": "清除声纹失败，请稍后重试",
-  "switchToManagedAccount": "返回托管账号登录",
-  "switchToSelfHosted": "切换到自托管服务器"
+  "switchToManagedAccount": "切换到托管账号",
+  "switchToSelfHosted": "切换到自托管服务器",
+  "account": "账号",
+  "modeManaged": "托管账号",
+  "modeSelfHosted": "自托管服务器",
+  "connectionMode": "连接方式",
+  "signOut": "退出登录",
+  "signOutConfirmTitle": "退出当前连接？",
+  "signOutConfirmBody": "正在进行的录音会停止。还没上传的录音留在这台手机上，重新连接同一账号后继续上传。",
+  "signOutFailed": "没能退出，请稍后重试",
+  "groupRecording": "录音与设备",
+  "groupRecords": "记录与数据",
+  "groupGeneral": "通用",
+  "dataPreferences": "数据与偏好",
+  "dataPreferencesSub": "原音留存、清除声纹、锁屏显示、界面语言",
+  "dataUnavailable": "留存或声纹设置暂时读不到：服务器连不上，或版本较旧。",
+  "settingNotSaved": "没能保存，已恢复原来的设置，请重试",
+  "languageSection": "语言",
+  "pageLanguage": "界面语言",
+  "pageLanguageHelp": "网页部分的界面，和 AI 写的摘要、回顾、回答。App 自己的页面跟随系统语言",
+  "settingsSub": "录音、诊断、检查更新、关于",
+  "termsOfService": "服务条款",
+  "openAppStore": "前往 App Store",
+  "openPlayStore": "前往 Google Play",
+  "storeOpenFailed": "打不开应用商店，请在商店里搜索 AllDayRec",
+  "lockScreenSection": "锁屏",
+  "versionAndLicenses": "版本与开源许可",
+  "close": "关闭"
 }

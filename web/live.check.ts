@@ -21,7 +21,7 @@ class Socket {
   }
 }
 Object.assign(globalThis, {
-  window: { setInterval: () => 0 },
+  window: { setInterval: () => 0, addEventListener() {}, removeEventListener() {} },
   document: { hidden: false, addEventListener() {}, removeEventListener() {} },
   location: { protocol: "https:", host: "example.test" },
   WebSocket: Socket,
@@ -85,7 +85,7 @@ try {
     // Live.vue and LiveCard.vue share this store.
     const socket = mount(page);
     await loaded();
-    assert.ok(requests.includes(`/api/sentences?date=${day.value}`));
+    assert.ok(requests.some((url) => url.startsWith("/api/sentences?date=" + day.value + "&from=") && url.includes("&to=")));
     final(socket, [row("today", day.value)]);
     final(socket, [row("old-import", yesterday)]);
     assert.deepEqual(
@@ -149,6 +149,14 @@ try {
     );
     final(drafts, [], `${day.value}T00:00:00`, `${day.value}T00:01:00`);
     assert.deepEqual(store.rows.value, [], "empty finals still remove covered drafts");
+    const zoned = {
+      ...row("across-zones", yesterday, "23:30:00"),
+      start_local: day.value + "T08:30:00+09:00",
+    };
+    final(drafts, [zoned]);
+    assert.deepEqual(store.rows.value.map((r) => r.id), [zoned.id]);
+    final(drafts, [], zoned.start, zoned.end);
+    assert.deepEqual(store.rows.value, [], "source-time final windows still clear a locally dated row");
     day.value = yesterday;
     await nextTick();
     await loaded();
@@ -161,13 +169,18 @@ try {
     mock.timers.setTime(openedAt);
     day.value = today();
     const openedDay = day.value;
+    day.value = ""; // follow today
     const socket = mount(page);
     await loaded();
     assert.equal(store.live.value, true);
+    final(socket, [row("previous", openedDay)]);
+    socket.push({ type: "partial", device: "mic", row: row("previous-partial", openedDay) });
     mock.timers.setTime(openedAt + 2 * 60 * 1000); // 00:01, without changing the caller's day ref
     const currentDay = today();
     assert.notEqual(currentDay, openedDay);
     final(socket, [row("after-midnight", currentDay, "00:01:00")]);
+    assert.deepEqual(store.partials.value, {});
+    await loaded();
     final(socket, [row("old-import", openedDay, "23:58:00")]);
     assert.deepEqual(
       store.rows.value.map((r) => r.id),
@@ -192,7 +205,7 @@ try {
     await nextTick();
     await loaded();
     assert.equal(store.live.value, false);
-    assert.ok(requests.includes(`/api/sentences?date=${day.value}`));
+    assert.ok(requests.some((url) => url.startsWith("/api/sentences?date=" + day.value + "&from=") && url.includes("&to=")));
     final(socket, [row("current-push", currentDay)]);
     final(socket, [row("past-push", day.value)]);
     assert.deepEqual(store.rows.value, [], "picked past dates remain fetch-only after midnight");
@@ -213,6 +226,31 @@ try {
       ["past-conversation"],
     );
     app!.unmount();
+  }
+  const oldZone = process.env.TZ;
+  try {
+    process.env.TZ = "Asia/Shanghai";
+    mock.timers.setTime(Date.parse("2026-12-29T18:25:00Z"));
+    day.value = "";
+    const socket = mount(true);
+    await loaded();
+    const sh = { ...row("sh", today()), start: "2026-12-29T18:25:00Z", end: "2026-12-29T18:25:01Z" };
+    const earlier = { ...sh, id: "la", start: "2026-12-29T15:59:59Z", end: "2026-12-29T16:00:00Z" };
+    final(socket, [earlier, sh]);
+    assert.deepEqual(store.rows.value.map((r) => r.id), ["sh"]);
+    socket.push({ type: "partial", device: "mic", row: sh });
+    process.env.TZ = "America/Los_Angeles";
+    final(socket, [earlier]);
+    await loaded();
+    assert.equal(store.shownDay.value, "2026-12-29");
+    assert.deepEqual(store.rows.value.map((r) => r.id), ["la"]);
+    assert.deepEqual(store.partials.value, {});
+    const query = new URL(requests.filter((u) => u.startsWith("/api/sentences?")).at(-1)!, "https://example.test").searchParams;
+    assert.equal(query.get("from"), "2026-12-29T08:00:00.000Z");
+    assert.equal(query.get("tz"), "America/Los_Angeles");
+  } finally {
+    if (oldZone) process.env.TZ = oldZone;
+    else delete process.env.TZ;
   }
   console.log("useLive date filtering checks passed");
 } finally {

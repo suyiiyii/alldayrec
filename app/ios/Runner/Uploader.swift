@@ -60,6 +60,12 @@ final class Uploader: Thread {
 
   static func pending(_ dir: URL) -> Int { files(dir).count }
 
+  /// Since when (ms) the longest-waiting piece is in the queue: a piece is closed as it is queued. Its name is its start.
+  static func oldestQueued(_ dir: URL) -> Int64? {
+    files(dir).compactMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+      .min().map { Int64($0.timeIntervalSince1970 * 1000) }
+  }
+
   /// A pool per pass: this thread lives until an account switch, and what Foundation autoreleases on it (the directory listed every second,
   /// each batch read) would otherwise stay for good.
   override func main() { while !isCancelled && target != nil { autoreleasepool(invoking: pass) } }

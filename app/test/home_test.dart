@@ -3,7 +3,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:live_record/main.dart' as app;
+import 'package:live_record/account_page.dart';
 import 'package:live_record/consent.dart';
+import 'package:live_record/data_page.dart';
 import 'package:live_record/home.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/settings_page.dart';
@@ -76,12 +78,26 @@ void main() {
     await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
     await tester.pumpAndSettle();
     expect(find.byType(ActionChip), findsOneWidget);  // the status is on every tab
-    expect(find.text('1.0.0+1'), findsOneWidget);
-    expect(find.widgetWithText(ListTile, 'Privacy policy'), findsOneWidget);  // App Store 5.1.1(i)
-    for (final entry in <String, Type>{'Settings': SettingsPage, 'Upload': UploadPage, 'Recorder': RecorderPage}.entries) {
+    expect(find.byKey(const Key('account_card')), findsOneWidget);
+    for (final entry in <String, Type>{
+      '127.0.0.1': AccountPage,
+      'Data and preferences': DataPage,
+      'Settings': SettingsPage,
+      'Upload': UploadPage,
+      'Recorder': RecorderPage,
+    }.entries) {
+      await tester.ensureVisible(find.widgetWithText(ListTile, entry.key));
+      await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(ListTile, entry.key));
       await tester.pumpAndSettle();
       expect(find.byType(entry.value), findsOneWidget);
+      if (entry.value == SettingsPage) {
+        final row = find.widgetWithText(ListTile, 'Privacy policy');  // App Store 5.1.1(i)
+        await tester.scrollUntilVisible(row, 200, scrollable: find.descendant(of: find.byType(SettingsPage), matching: find.byType(Scrollable)).first);
+        expect(row, findsOneWidget);
+        expect(find.byKey(const Key('settings_check_update')), findsOneWidget);
+        expect(find.text('1.0.0+1'), findsOneWidget);
+      }
       await tester.pageBack();
       await tester.pumpAndSettle();
       expect(find.byType(entry.value), findsNothing);  // gone with its route, polling and all

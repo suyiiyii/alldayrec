@@ -120,3 +120,28 @@ def observations(cards: list[dict]) -> list[dict]:
         main.setdefault("other_recordings", []).append({"id": card["id"], "device": card["device"]})
         by_member[card["id"]] = group
     return result
+
+
+def daily(lo: str, hi: str, *, include=None) -> tuple[list[dict], dict[str, dict]]:
+    """Assign an observation to the earliest verified source, even on opposite sides of midnight."""
+    from alldayrec.conversations import MAX_S
+    # associate() requires 80% overlap. Only starts within a quarter of the longest L1
+    # can match across either boundary. Never enumerate unrelated days.
+    margin = dt.timedelta(seconds=MAX_S / 4)
+    rows = db.conversations((dt.datetime.fromisoformat(lo) - margin).isoformat(),
+                            (dt.datetime.fromisoformat(hi) + margin).isoformat())
+    if db.episodes_enabled():
+        from alldayrec import episodes
+        rows = episodes.fold_day_conversations(rows)
+    by_id = {c["id"]: c for c in rows}
+    result, members = [], {}
+    for card in observations(rows):
+        if not lo <= card["start"] < hi:
+            continue
+        group = [by_id[card["id"]], *(by_id[link["id"]] for link in card.get("other_recordings", []))]
+        members.update((c["id"], c) for c in group)
+        primary = next((c for c in group if not include or include(c)), None)
+        if primary:
+            peers = [{"id": c["id"], "device": c.get("device")} for c in group if c is not primary]
+            result.append({**primary, "other_recordings": peers} if peers else primary)
+    return result, members

@@ -20,6 +20,28 @@ Widget sectionCard(BuildContext context, String title, Widget child) {
       ));
 }
 
+/// A named group of rows (我的, 账号, 数据与偏好, 设置): the name over one card, a line between the rows.
+Widget groupCard(BuildContext context, String title, List<Widget> rows, {Key? key}) {
+  final t = Theme.of(context), cs = t.colorScheme;
+  return Column(key: key, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+    Padding(
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 8),
+      child: Semantics(header: true, child: Text(title, style: t.textTheme.labelLarge?.copyWith(color: cs.onSurfaceVariant))),
+    ),
+    Card.filled(
+      margin: EdgeInsets.zero,
+      color: cs.surfaceContainer,
+      clipBehavior: Clip.antiAlias,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        for (final (i, row) in rows.indexed) ...[
+          if (i > 0) Divider(height: 1, indent: 16, endIndent: 16, color: cs.outlineVariant.withValues(alpha: 0.5)),
+          row,
+        ],
+      ]),
+    ),
+  ]);
+}
+
 /// One number with its icon, a line under it and, given a fraction, a bar (battery, card, queue).
 Widget statTile(BuildContext context,
     {required IconData icon, required Color color, required String label, required String value, String? sub, double? fraction}) {
