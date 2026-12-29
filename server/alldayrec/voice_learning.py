@@ -73,9 +73,9 @@ def voice_of(conv: str, label: str) -> tuple[np.ndarray, float] | None:
     BG_GATE in effect (sounds.gating): None for one not shown free of music under its sentences (sounds.verified)."""
     if not voiceprints.policy_allows_others():
         return None
-    r = db.conn().execute("SELECT e,speech_s,used,clip_start FROM voices WHERE conv=? AND label=? AND e IS NOT NULL",
+    r = db.conn().execute("SELECT e,speech_s,used,coalesce(first_sample_ms,clip_start) AS sample_at FROM voices WHERE conv=? AND label=? AND e IS NOT NULL",
                           (conv, label)).fetchone()
-    if not r or not voiceprints.may_extract_at(r["clip_start"], r["used"]) or (sounds.gating() and not sounds.verified(r["used"])):
+    if not r or not voiceprints.may_extract_at(r["sample_at"], r["used"]) or (sounds.gating() and not sounds.verified(r["used"])):
         return None
     return db.vec(r["e"]), r["speech_s"] or 0.0
 

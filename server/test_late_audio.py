@@ -393,6 +393,7 @@ def test_processor_uses_exact_audio_and_logs_late_pass(store, monkeypatch, persi
     kept = db.conn().execute("SELECT count(*) FROM seg_emb e JOIN sentences s ON e.sentence=s.rowid "
                              "AND e.device=s.source AND e.sentence_start=s.start WHERE s.late=1").fetchone()[0]
     assert bool(kept) is persist
+    assert db.conn().execute("SELECT first_sample_ms FROM voices WHERE label='S1'").fetchone()[0] == ms(0)
     assert {r["speaker"] for r in db.sentences("", "z")} == {"S1"}, "close-time evidence resolves the initial S?"
     assert len(db.conversations()) == 1
 

@@ -271,6 +271,8 @@ def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[di
         old = [dict(v) for v in t.execute("SELECT * FROM voices WHERE conv = ?", (cid,))] if permitted else []
         t.execute("DELETE FROM voices WHERE conv = ?", (cid,))
         for v in old:
+            # A split changes the preview without re-embedding. Preserve even a legacy row's original date.
+            v["first_sample_ms"] = voiceprints.sample_ms(v["first_sample_ms"] or v["clip_start"], v["used"])
             for pid, p, ls in zip(ids, parts, labels):
                 if v["label"] is None:
                     db.insert_voices(t, [{"conv": pid}])
@@ -341,8 +343,8 @@ def unsplit(parts: list[dict], walls: list[str], undone: list[str], revisions: l
             if not voiceprints.policy_allows_others() or not voiceprints.may_extract_at(part["start"]):
                 return {}
             return {r["label"]: db.vec(r["e"]) for r in t.execute(
-                "SELECT label, e FROM voices WHERE conv = ? AND e IS NOT NULL", (part["id"],))
-                if late_merge.ANON.fullmatch(r["label"] or "")}
+                "SELECT label,e,used,coalesce(first_sample_ms,clip_start) AS sample_at FROM voices WHERE conv = ? AND e IS NOT NULL", (part["id"],))
+                if late_merge.ANON.fullmatch(r["label"] or "") and voiceprints.may_extract_at(r["sample_at"], r["used"])}
 
         if any(db.resolve_conversation(p["id"]) != p["id"] or db.kv(f"conversation_revision:{p['id']}") != r
                for p, r in zip(parts, revisions)):

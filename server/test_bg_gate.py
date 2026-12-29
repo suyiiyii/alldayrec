@@ -202,7 +202,8 @@ def test_off_is_as_before(audio_store, monkeypatch):
     voices_round(monkeypatch)
     v, = db.voices()
     assert v["k"] == 4 and rows[0]["start"] in [a for a, _, _ in audio_store]
-    assert db.conn().execute("SELECT used FROM voices").fetchone()[0] is None
+    first, preview, used = db.conn().execute("SELECT first_sample_ms,clip_start,used FROM voices").fetchone()
+    assert used is None and first == db.ms(rows[0]["start"]) < db.ms(preview)
     assert renamed(c, "Alex") and "Alex" in db.people()
     assert selfvoice.shortlist(rows, "S1", per=5) and not any(k.startswith("bg_") for k, _ in T().scene_stats)
 

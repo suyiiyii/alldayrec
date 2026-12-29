@@ -2640,7 +2640,7 @@ def voices() -> list[dict]:
     return [{k: r[k] for k in V_COLS if r[k] is not None} | {"e": vec(r["e"]), "live": bool(r["live"])}
             for r in conn().execute(f"SELECT *, {LIVE_VOICE} AS live FROM voices WHERE e IS NOT NULL"
                                     " AND NOT EXISTS (SELECT 1 FROM conversation_aliases a WHERE a.old=voices.conv)")
-            if cutoff is None or (at := voiceprints.sample_ms(r["clip_start"], r["used"])) is not None and at > cutoff]
+            if cutoff is None or (at := voiceprints.sample_ms(r["first_sample_ms"] or r["clip_start"], r["used"])) is not None and at > cutoff]
 
 
 def voiced_conversations() -> set[str]:
@@ -2651,8 +2651,10 @@ def insert_voices(c: sqlite3.Connection, vs: list[dict]):
     from alldayrec import voiceprints
     if not voiceprints.policy_allows_others():
         return
-    c.executemany(f"INSERT OR REPLACE INTO voices ({','.join(V_COLS)}) VALUES ({','.join('?' * len(V_COLS))})",
-                  [tuple(blob(v[k]) if k == "e" and v.get(k) is not None else v.get(k) for k in V_COLS) for v in vs])
+    cols = (*V_COLS, "first_sample_ms")
+    c.executemany(f"INSERT OR REPLACE INTO voices ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                  [tuple(blob(v[k]) if k == "e" and v.get(k) is not None else v.get(k) for k in V_COLS)
+                   + (voiceprints.sample_ms(v.get("first_sample_ms") or v.get("clip_start"), v.get("used")),) for v in vs])
 
 
 def apart() -> set[tuple[str, str]]:

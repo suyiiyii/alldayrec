@@ -66,8 +66,8 @@ async def voices_loop():
                 if db.resolve_conversation(c["id"]) != c["id"] or db.kv(f"conversation_revision:{c['id']}") != revision:
                     continue
                 db.insert_voices(t, out or [{"conv": c["id"]}])
-                # Record all contributors for the learning gate and for retention of mixed-age averages.
-                if sounds.BG_GATE or cutoff is not None:
+                # The learning gate needs full provenance. insert_voices records retention even with the gate off.
+                if sounds.BG_GATE:
                     t.executemany("UPDATE voices SET used = ? WHERE conv = ? AND label = ?", [(json.dumps(v["used"]), v["conv"], v["label"]) for v in out])
             T().speakers["at"] = 0.0
         if generation != voiceprints.clear_generation():
@@ -289,8 +289,8 @@ async def check_clip(c: dict) -> dict | None:
     """The card's clip: of the label's sentences, the one sounding most like its voice and least like the name asked
     about (selfvoice.shortlist, pick); none when the recording is not here."""
     conv = db.conversation(c["conv"])
-    v = conv and db.conn().execute("SELECT e,clip_start,used FROM voices WHERE conv = ? AND label = ?", (c["conv"], c["label"])).fetchone()
-    if not v or not voiceprints.may_extract_at(v["clip_start"], v["used"]):
+    v = conv and db.conn().execute("SELECT e,coalesce(first_sample_ms,clip_start) AS sample_at,used FROM voices WHERE conv = ? AND label = ?", (c["conv"], c["label"])).fetchone()
+    if not v or not voiceprints.may_extract_at(v["sample_at"], v["used"]):
         return None
     pool = []
     for r in await anyio.to_thread.run_sync(selfvoice.shortlist, conversation_rows(conv), c["label"], limiter=threads.DB):
@@ -476,10 +476,10 @@ async def voiceprints_ignore(body: dict, request: Request):
             elif conv_id and label:
                 cid, lbl = db.resolve_voice(conv_id, label)
                 row = db.conn().execute(
-                    "SELECT e,clip_start,used FROM voices WHERE conv = ? AND label = ? AND e IS NOT NULL",
+                    "SELECT e,coalesce(first_sample_ms,clip_start) AS sample_at,used FROM voices WHERE conv = ? AND label = ? AND e IS NOT NULL",
                     (cid, lbl),
                 ).fetchone()
-                if row is not None and voiceprints.may_extract_at(row["clip_start"], row["used"]):
+                if row is not None and voiceprints.may_extract_at(row["sample_at"], row["used"]):
                     emb = db.vec(row[0])
             if emb is None:
                 raise HTTPException(400, "embedding or known (conv_id, label) with voiceprint required")

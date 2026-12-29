@@ -196,7 +196,7 @@ def labels(conv: str | None, r: dict) -> dict[str, dict]:
         return {}
     out = {}
     for label, e, used, start in db.conn().execute(
-            "SELECT label,e,used,clip_start FROM voices WHERE conv=? AND e IS NOT NULL", (db.resolve_conversation(conv),)):
+            "SELECT label,e,used,coalesce(first_sample_ms,clip_start) FROM voices WHERE conv=? AND e IS NOT NULL", (db.resolve_conversation(conv),)):
         if not voiceprints.may_extract_at(start, used):
             continue
         inside = None if used is None else any(a == r["start"] and d == r["source"] for a, _, d in json.loads(used))

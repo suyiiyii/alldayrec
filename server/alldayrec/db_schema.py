@@ -40,7 +40,8 @@ CREATE INDEX IF NOT EXISTS summaries_done_hints ON summaries(conversation)  -- i
 CREATE TABLE IF NOT EXISTS voices (           -- one label of one conversation; label and e NULL: no recording, not retried
     conv TEXT NOT NULL, label TEXT, device TEXT, n INTEGER, speech_s REAL, k INTEGER, e BLOB,
     clip TEXT, clip_start TEXT, clip_end TEXT, clip_text TEXT, level REAL,  -- level: dBFS of its sentences (selfvoice.level)
-    used TEXT,  -- the sentences e is made of, written while BG_GATE is on (sounds.verified); last: undo inserts rows by position
+    used TEXT,  -- the sentences e is made of, written while BG_GATE is on (sounds.verified)
+    first_sample_ms INTEGER,  -- oldest contributor, independent of the preview or BG_GATE
     UNIQUE (conv, label));
 CREATE TABLE IF NOT EXISTS apart (voice TEXT NOT NULL, grp TEXT NOT NULL, PRIMARY KEY (voice, grp));
 CREATE TABLE IF NOT EXISTS people (name TEXT PRIMARY KEY, n INTEGER NOT NULL, e BLOB NOT NULL);  -- bank.py: the mean of enrolled
@@ -395,6 +396,8 @@ def _upgrade_columns(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE curations ADD COLUMN unsplit_at TEXT")
     if "used" not in {r[1] for r in c.execute("PRAGMA table_info(voices)")}:  # 11-17: voices made before BG_GATE: not known
         c.execute("ALTER TABLE voices ADD COLUMN used TEXT")
+    if "first_sample_ms" not in {r[1] for r in c.execute("PRAGMA table_info(voices)")}:
+        c.execute("ALTER TABLE voices ADD COLUMN first_sample_ms INTEGER")
     # 11-27 (#355): a live voice was written as device 'live'; now its conversation's recorder. Those before 10-02 (no
     # conversations.device) stay 'live'; LIVE_VOICE takes both
     c.execute("UPDATE voices SET device = (SELECT c.device FROM conversations c WHERE c.id = voices.conv) "

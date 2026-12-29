@@ -82,26 +82,39 @@ def put_voice(t, v: dict):
     from alldayrec import voiceprints
     if not v.get("label") or not voiceprints.policy_allows_others():
         return
-    if v.get("clip_start") and not voiceprints.may_extract_at(v["clip_start"], v.get("used")):
-        return
     v = {"n": 0, "speech_s": 0.0, "k": 1, **v}
+    v["first_sample_ms"] = voiceprints.sample_ms(v.get("first_sample_ms") or v.get("clip_start"), v.get("used"))
+    if v.get("e") and not voiceprints.may_extract_at(v["first_sample_ms"]):
+        return
+    if v.get("used") and not isinstance(v["used"], str):
+        v["used"] = json.dumps(v["used"])
     old = t.execute("SELECT * FROM voices WHERE conv = ? AND label = ?", (v["conv"], v["label"])).fetchone()
-    if old and voiceprints.may_extract_at(old["clip_start"], old["used"]):
+    if old and voiceprints.may_extract_at(old["first_sample_ms"] or old["clip_start"], old["used"]):
         old = dict(old)
-        es = [(db.vec(x["e"]), x.get("k") or 1) for x in (old, v) if x.get("e")]
+        inputs = [x for x in (old, v) if x.get("e")]
+        es = [(db.vec(x["e"]), x.get("k") or 1) for x in inputs]
+        # Never certify a partial list of contributors as complete for BG_GATE. A mixed mean
+        # still expires with its oldest dated source, even if the retained preview is newer.
+        dates = (voiceprints.sample_ms(x.get("first_sample_ms") or x.get("clip_start"), x.get("used")) for x in inputs)
+        old["first_sample_ms"] = min((at for at in dates if at is not None), default=None)
+        sources = [json.loads(x["used"]) if x.get("used") else None for x in inputs]
+        spans = dict.fromkeys(tuple(s) for group in sources for s in group) if sources and all(sources) else None
+        old["used"] = json.dumps(list(spans)) if spans else None
         old["e"] = db.blob(unit(sum(e * k for e, k in es))) if es else None
         for k in ("n", "speech_s", "k"):
             old[k] = (old.get(k) or 0) + (v.get(k) or 0)
         v = old
-    t.execute(f"INSERT OR REPLACE INTO voices ({','.join(db.V_COLS)}) VALUES ({','.join('?' * len(db.V_COLS))})",
-              tuple(v.get(k) for k in db.V_COLS))
+    cols = (*db.V_COLS, "used", "first_sample_ms")
+    t.execute(f"INSERT OR REPLACE INTO voices ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+              tuple(v.get(k) for k in cols))
 
 
-def voice_record(cid: str, label: str, e, rows: list[dict], device: str) -> dict:
+def voice_record(cid: str, label: str, e, rows: list[dict], device: str, first_sample_ms=None) -> dict:
     rs = [r for r in rows if r.get("speaker") == label and counts_as_speech(r)]
     best = max(rs, key=db.seconds, default=None)
     return {"conv": cid, "label": label, "device": device, "e": db.blob(e), "k": 1, "n": len(rs),
             "speech_s": sum(db.seconds(r) for r in rs),
+            "first_sample_ms": first_sample_ms if first_sample_ms is not None else min((db.ms(r["start"]) for r in rs), default=None),
             **({"clip_start": best["start"], "clip_end": min(best["end"], (P(best["start"]) + dt.timedelta(seconds=10)).isoformat()),
                 "clip_text": best.get("text")} if best else {})}
 
@@ -271,6 +284,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
     stale_days: dict[str, set[str]] = {}
     with db.tx() as t:
         stamp = span.get("_voice_stamp")
+        sampled, prior_ms = span.get("_voice_ms", {}), span.get("_existing_ms", {})
         voiceprints.filter_labels(rows, stamp)
         keep_samples = voiceprints.policy_allows_others() and (stamp is None or stamp == voiceprints.matching_stamp())
         if not keep_samples:
@@ -278,7 +292,9 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
         elif (cutoff := voiceprints.extraction_cutoff_ms()) is not None:
             # An old row must not be renamed from a fresh vector carrying the same anonymous label.
             blocked = {r.get("speaker") for r in rows if db.ms(r["start"]) <= cutoff}
-            vectors = {k: v for k, v in vectors.items() if k not in blocked}
+            vectors = {k: v for k, v in vectors.items() if k not in blocked and (k not in sampled or sampled[k] > cutoff)}
+            existing_vectors = {cid: {k: v for k, v in vs.items() if k not in prior_ms.get(cid, {}) or prior_ms[cid][k] > cutoff}
+                                for cid, vs in existing_vectors.items()}
         current = t.execute("SELECT * FROM late_spans WHERE id=?", (span["id"],)).fetchone()
         if not current or current["status"] in ("done", "failed") or any(current[k] != span[k] for k in ("status", "tries", "ranges")):
             return [], []  # restarted reader/processor invalidated this ASR snapshot, or its commit already succeeded
@@ -360,7 +376,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                         db.insert_conversation(t, rec)
                         for label in rec["participants"]:
                             if label in vectors:
-                                put_voice(t, voice_record(rec["id"], label, vectors[label], group["sentences"], device))
+                                put_voice(t, voice_record(rec["id"], label, vectors[label], group["sentences"], device, sampled.get(label)))
                         changed.append(rec)
                         stale_days[rec["id"]] = {rec["start"][:10], rec["end"][:10]}
                     continue
@@ -370,7 +386,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                     for label, e in existing_vectors.get(c["id"], {}).items():
                         if label in c["participants"] and not t.execute("SELECT 1 FROM voices WHERE conv = ? AND label = ? AND e IS NOT NULL", (c["id"], label)).fetchone():
                             prior = [r for r in db.conversation_sentences(c) if r["id"] not in new_ids]
-                            put_voice(t, voice_record(c["id"], label, e, prior, device))
+                            put_voice(t, voice_record(c["id"], label, e, prior, device, prior_ms.get(c["id"], {}).get(label)))
                 target = {k: v for k, v in existing_vectors.get(early["id"], {}).items() if k in early["participants"]}
                 used = set(early["participants"]) | set(target)
                 # Historical anonymous voices can be renumbered, never promoted to a name on gap repair.
@@ -387,9 +403,11 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
                     r["speaker"] = lm.get(r.get("speaker"), r.get("speaker"))
                     t.execute("UPDATE sentences SET speaker = ? WHERE id = ? AND source = ?", (r["speaker"], r["id"], device))
                 for lab in {r.get("speaker") for r in rs}:
-                    es = [v for k, v in vectors.items() if lm.get(k, k) == lab]
-                    if es:
-                        put_voice(t, voice_record(early["id"], lab, unit(np.mean(es, 0)), rs, device))
+                    keys = [k for k in vectors if lm.get(k, k) == lab]
+                    if keys:
+                        at = min((sampled[k] for k in keys if k in sampled), default=None)
+                        e = unit(np.mean([vectors[k] for k in keys], 0))
+                        put_voice(t, voice_record(early["id"], lab, e, rs, device, at))
                 early["start"] = min([early["start"]] + [c["start"] for c in later] + [r["start"] for r in rs])
                 early["end"] = max([early["end"]] + [c["end"] for c in later] + [r["end"] for r in rs])
                 all_rows = db.conversation_sentences(early)

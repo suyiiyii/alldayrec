@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from fastapi import HTTPException
 
-from alldayrec import bank, core, db, late, mcp_server, people, routes_voices, tenant, voice_learning, voice_tools
+from alldayrec import bank, core, db, late, late_merge, mcp_server, people, routes_voices, tenant, voice_learning, voice_tools
 from alldayrec import voiceprints as vp
 from alldayrec.diarist import Diarist
 
@@ -230,3 +230,27 @@ def test_mean_expires_with_earliest_input_even_with_a_fresh_preview(grant):
     assert vp.purge_expired(now=NOW, inactivity_days=2)["purged_voices"] == 1
     assert db.conn().execute("SELECT e FROM voices WHERE conv='mixed'").fetchone()[0] is None
     assert np.allclose(voice_learning.voice_of("fresh", "S1")[0], B)
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_merged_voice_keeps_first_input_even_without_full_gate_provenance(grant, complete):
+    old = core.iso((NOW - 3*DAY).astimezone().replace(tzinfo=None))
+    recent = core.iso((NOW - DAY).astimezone().replace(tzinfo=None))
+    first, second = [recent, recent, "mic"], [old, old, "mic"]
+    target = dict(conv="mixed", label="S1", clip_start=recent)
+    with db.tx() as t:
+        late_merge.put_voice(t, dict(target, e=db.blob(A), used=json.dumps([first])))
+        assert json.loads(t.execute("SELECT used FROM voices").fetchone()[0]) == [first]
+        late_merge.put_voice(t, dict(target, e=db.blob(B), first_sample_ms=db.ms(old),
+                                     used=[second, first] if complete else None))
+        db.insert_voices(t, [dict(target, conv="fresh", e=A)])
+    row = db.conn().execute("SELECT * FROM voices WHERE conv='mixed'").fetchone()
+    assert row["first_sample_ms"] == db.ms(old) and row["clip_start"] == recent
+    assert (json.loads(row["used"]) if row["used"] else None) == ([first, second] if complete else None)
+    assert np.allclose(voice_learning.voice_of("mixed", "S1")[0], late_merge.unit(A+B))
+    grant.ttl = 2
+    assert [r["conv"] for r in db.voices()] == ["fresh"]
+    assert not voice_learning.voice_of("mixed", "S1") and not voice_tools.labels("mixed", {})
+    assert vp.purge_expired(now=NOW, inactivity_days=2)["purged_voices"] == 1
+    assert db.conn().execute("SELECT first_sample_ms FROM voices WHERE conv='mixed'").fetchone()[0] is None
+    assert np.allclose(voice_learning.voice_of("fresh", "S1")[0], A)

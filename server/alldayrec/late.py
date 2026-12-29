@@ -88,6 +88,7 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
     owner, others = voiceprints.matching_banks()
     dia = Diarist(owner, people=others)
     rows, embeddings, windows, bad = [], {}, [], []
+    sampled = span["_voice_ms"] = {}
     # Renames during model calls teach this diarist just like a live one.
     T().dias.append(dia)
     try:
@@ -150,11 +151,13 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
                                 people=eff_people, tracks=[track_key(g, iso(base)) for base, g, _, _ in gs],
                                 pyannote_reviewed=[bool(g.get("pyannote_reviewed") or reviewed) for _, g, _, reviewed in gs]),
                 limiter=threads.INFER)
-            for (_, g, _, _), e, label in zip(gs, es, labels):
+            for (base, g, _, _), e, label in zip(gs, es, labels):
                 if "track" in g or re.fullmatch(r"S(?:\d+|\?)", g["speaker"]):
                     g["speaker"] = label
                 if e is not None and ("track" not in g or g["end_ms"] - g["start_ms"] >= MIN_DUR * 1000):
                     embeddings.setdefault(g["speaker"], []).append(e)
+                    at = int((base + dt.timedelta(milliseconds=g["start_ms"])).timestamp() * 1000)
+                    sampled[g["speaker"]] = min(at, sampled.get(g["speaker"], at))
         for base, n, segs, marks, reviewed in windows:
             rs = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, base, n / SR, since=0, edge=0)[2]
             alignment.attach(rs, segs, lambda s: base + dt.timedelta(seconds=s), layer="late", commit=state.get("commit"))
@@ -219,18 +222,24 @@ async def conversation_vectors(span: dict) -> dict:
     cs = [db._conversation(r) for r in db.conn().execute(
         "SELECT * FROM conversations WHERE device = ? AND start <= ? AND end >= ?", (span["device"], hi, lo))]
     out, g = {}, sounds.gating()
+    sampled = span["_existing_ms"] = {}
     for c in cs:
         if not voiceprints.may_extract_at(c["end"]):
             continue
-        vs = {r["label"]: db.vec(r["e"]) for r in db.conn().execute("SELECT * FROM voices WHERE conv = ? AND e IS NOT NULL", (c["id"],))
-              if voiceprints.may_extract_at(r["clip_start"] or c["start"], r["used"]) and (not g or sounds.verified(r["used"]))}  # BG_GATE: one not shown free of music under it is made again below
+        vs = {}
+        for r in db.conn().execute("SELECT * FROM voices WHERE conv = ? AND e IS NOT NULL", (c["id"],)):
+            at = voiceprints.sample_ms(r["first_sample_ms"] or r["clip_start"] or c["start"], r["used"])
+            if voiceprints.may_extract_at(at) and (not g or sounds.verified(r["used"])):
+                vs[r["label"]] = db.vec(r["e"])
+                if at is not None:
+                    sampled.setdefault(c["id"], {})[r["label"]] = at
         missing = set(c["participants"]) - set(vs)
         from alldayrec import compute
         if missing and state.get("embed") and voiceprints.policy_allows_others():
             # Closed conversations may not have reached the five-minute voices loop (or be historical).
             rs = conversation_rows(c)
             for label in missing:
-                es = []
+                es, starts = [], []
                 for r in sorted((r for r in rs if r.get("speaker") == label and r.get("text") and not r.get("dictation")),
                                 key=lambda r: (r["end"], r["start"]), reverse=True):
                     a = round(dt.datetime.fromisoformat(r["start"]).timestamp() * 1000)
@@ -244,10 +253,12 @@ async def conversation_vectors(span: dict) -> dict:
                         es.append(await anyio.to_thread.run_sync(state["embed"], x, limiter=threads.INFER))
                     except compute.InferDegraded:
                         break
+                    starts.append(a)
                     if len(es) >= 4:
                         break
                 if es:
                     vs[label] = late_merge.unit(np.mean(es, 0))
+                    sampled.setdefault(c["id"], {})[label] = min(starts)
         out[c["id"]] = vs
     return out
 

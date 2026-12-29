@@ -784,12 +784,12 @@ def _expire_voices(t, cutoff):
     """Remove only dated, expired derived samples. Retain an empty processed marker per conversation."""
     removed, clips = 0, set()
     for rid, start, used, filename in t.execute(
-        "SELECT rowid,clip_start,used,clip FROM voices WHERE e IS NOT NULL AND (clip_start IS NOT NULL OR used IS NOT NULL)"
+        "SELECT rowid,coalesce(first_sample_ms,clip_start),used,clip FROM voices WHERE e IS NOT NULL"
     ).fetchall():
         at = sample_ms(start, used)
         if at is None or at > cutoff:
             continue
-        t.execute("UPDATE voices SET e=NULL,used=NULL,clip=NULL,clip_text=NULL,clip_start=NULL,clip_end=NULL "
+        t.execute("UPDATE voices SET e=NULL,used=NULL,first_sample_ms=NULL,clip=NULL,clip_text=NULL,clip_start=NULL,clip_end=NULL "
                   "WHERE rowid=?", (rid,))
         removed += 1
         if filename and Path(filename).name == filename and filename not in (".", ".."):
@@ -1166,7 +1166,7 @@ class VoiceprintClipSelector:
 
         # Load voice embeddings indexed by (conv, label) for ignored-voice similarity check
         voice_embs: dict[tuple[str, str], np.ndarray] = {}
-        candidates = db.conn().execute("SELECT conv, label, e, clip_start, used FROM voices WHERE label IS NOT NULL AND e IS NOT NULL") if allow_other else ()
+        candidates = db.conn().execute("SELECT conv, label, e, coalesce(first_sample_ms,clip_start), used FROM voices WHERE label IS NOT NULL AND e IS NOT NULL") if allow_other else ()
         cutoff_ms = extraction_cutoff_ms()
         for r in candidates:
             if cutoff_ms is not None and ((at := sample_ms(r[3], r[4])) is None or at <= cutoff_ms):
