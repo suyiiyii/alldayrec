@@ -706,11 +706,19 @@ def _index(device, start_ms, ext, data, size, count, n, h, env, report) -> float
     progress noted; its seconds, or the kept copy's when one as long came in meanwhile."""
     from alldayrec import device_registry
     path = str(hour_file(device, start_ms, ext))
-    with _append:
+    # Protect the fsync-to-index window even for a standalone writer or while the tenant shuts down.
+    with store.media_lock(), _append:
         if r := _kept(device, start_ms, size):  # the same piece in two requests at once
             return r[0]
         whole = count / SR > WHOLE_S
         path = seal.place(path, start_ms, size, whole)
+        # A new upload may reuse a retired hour's path before its failed unlink is retried.
+        # Do not append to stale bytes and send them back into object storage.
+        if db.conn().execute("SELECT 1 FROM audio_retention_pending WHERE path=?", (path,)).fetchone():
+            if not _audio_path_still_used(path):
+                store.local().delete(path)
+            with db.tx(durable=True) as t:
+                t.execute("DELETE FROM audio_retention_pending WHERE path=?", (path,))
         pos = store.of(path).append(path, data)
         received = int(time.time() * 1000)
         with db.tx(durable=True) as t:
@@ -1240,20 +1248,6 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
                 yield item
 
 
-def encode_opus(pcm: np.ndarray, bitrate: str = "24k") -> bytes:
-    """Encode 16 kHz mono int16 PCM samples into a standalone Ogg Opus stream."""
-    raw = gain.to16(pcm).tobytes()
-    out = subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-f", "s16le", "-ar", str(SR), "-ac", "1",
-         "-i", "pipe:0", "-c:a", "libopus", "-b:a", bitrate, "-f", "ogg", "pipe:1"],
-        input=raw,
-        capture_output=True,
-    )
-    if out.returncode or not out.stdout:
-        raise RuntimeError(f"opus encode failed (rc={out.returncode}): {out.stderr.decode(errors='replace')[:200]}")
-    return out.stdout
-
-
 def _conv_audio_window(ca, offset: int, count: int, apply_gain: bool = True) -> np.ndarray | None:
     """Decode [offset, offset+count) samples from a per-conversation sealed Opus object (local or s3:)."""
     path = ca["path"]
@@ -1306,7 +1300,7 @@ def _audio_path_still_used(path: str) -> bool:
     )
 
 
-def delete_unreferenced_audio(path: str) -> bool:
+def delete_unreferenced_audio(path: str, *, forget_store_row: bool = True) -> bool:
     """Safely delete an audio file/object ONLY if no DB rows in `pieces` or `conversation_audio` still point to it.
 
     For local files, acquires `_append` and cross-process `flock(LOCK_EX)` and re-checks DB after taking the flock
@@ -1331,14 +1325,16 @@ def delete_unreferenced_audio(path: str) -> bool:
                 if _audio_path_still_used(path):
                     return False
                 store.local().delete(path)
-            with db.tx(durable=True) as t:
-                t.execute("DELETE FROM store_objects WHERE path = ?", (path,))
+            if forget_store_row:
+                with db.tx(durable=True) as t:
+                    t.execute("DELETE FROM store_objects WHERE path = ?", (path,))
             return True
     if _audio_path_still_used(path):
         return False
     store.s3().delete(path)
-    with db.tx(durable=True) as t:
-        t.execute("DELETE FROM store_objects WHERE path = ?", (path.removeprefix("s3:"),))
+    if forget_store_row:
+        with db.tx(durable=True) as t:
+            t.execute("DELETE FROM store_objects WHERE path = ?", (path.removeprefix("s3:"),))
     return True
 
 

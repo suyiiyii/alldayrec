@@ -1088,3 +1088,22 @@ def test_opendal_lost_response_conditional_write_recovery(s3_both, monkeypatch):
     audio.save("phone", H10 + 3600_000, tone(1, 500), "audio/ogg")
     seal.step()
     assert T().store_calls["seal"][1].get("conflict") == 1, "genuine 412 still raises store.Conflict"
+
+
+def test_hourly_retention_shared_object_on_minio(s3):
+    """Read a surviving piece with both object stores, then expire the final physical reference."""
+    from alldayrec import retention
+
+    kept = sealed_hour()
+    db.put_kv("finalized_to:phone", dt.datetime.fromtimestamp(H10 / 1000 + 4).isoformat())
+    db.set_audio_retention_days(30)
+    at = H10 + 30 * 86400_000
+    first = retention.enforce_audio_retention(at + 2000)
+    assert first["deleted_pieces"] == 1 and first["deleted_objects"] == 0
+    same({H10 + 2000: kept[H10 + 2000]})
+    assert store.s3().exists(HOUR)
+    second = retention.enforce_audio_retention(at + 4000)
+    assert second["paths"] == ["s3:" + HOUR] and second["failed_paths"] == []
+    assert not rows() and not store.s3().exists(HOUR)
+    assert keys(s3) == [] and seal.row(HOUR) is None
+    assert retention.enforce_audio_retention(at + 4000)["deleted_objects"] == 0

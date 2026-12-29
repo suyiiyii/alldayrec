@@ -99,7 +99,6 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("GET", "/api/episode/{ep_id}", "episode_get"),
     ("POST", "/api/episode/{ep_id}/unmerge", "episode_unmerge"),
     ("GET", "/api/conversation/{conv_id}", "conversation"),
-    ("DELETE", "/api/conversation/{conv_id}", "conversation_delete"),
     ("POST", "/api/conversation/{conv_id}/live", "mark_live"),
     ("DELETE", "/api/conversation/{conv_id}/live", "unmark_live"),
     ("POST", "/api/conversation/{conv_id}/feedback", "add_feedback"),

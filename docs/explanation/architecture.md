@@ -4,18 +4,18 @@ type: explanation
 
 # 架构与数据流
 
-AllDayRec 是一个 Python 服务器加多个客户端。音频从开源录音设备、飞书录音豆、手机 App、浏览器或导入文件进来，服务器在本机完成语音检测、固定电平校准和声纹识别，结合你自选的云端或本机 ASR 与大模型，输出 L1+S1+L2 分层对话、待办、`persona_v2` 人物档案和每日回顾；结果存进 SQLite（支持 FTS5 二元组全文检索），原始录音可按需长期留存、按对话 Opus 封存或按四档策略自动清理。
+AllDayRec 是一个 Python 服务器加多个客户端。音频从开源录音设备、飞书录音豆、手机 App、浏览器或导入文件进来，服务器在本机完成语音检测、固定电平校准和声纹识别，结合你自选的云端或本机 ASR 与大模型，输出 L1+S1+L2 分层对话、待办、`persona_v2` 人物档案和每日回顾；结果存进 SQLite（支持 FTS5 二元组全文检索），原音按设备和小时组织，按租户留存策略清理。
 
 <a class="only-light" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261229c.png">
 <picture>
   <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-light-20261229c.png">
-  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、飞书录音豆、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按对话 Opus 封存与留存治理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、persona_v2 与 FTS5 索引；网页/App、全文检索、远程 MCP 与命令行共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261229c.png">
+  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、飞书录音豆、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按小时归档与原音清理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、persona_v2 与 FTS5 索引；网页/App、全文检索、远程 MCP 与命令行共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261229c.png">
 </picture>
 </a>
 <a class="only-dark" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-20261229c.png">
 <picture>
   <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-dark-20261229c.png">
-  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、飞书录音豆、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按对话 Opus 封存与留存治理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、persona_v2 与 FTS5 索引；网页/App、全文检索、远程 MCP 与命令行共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-20261229c.png">
+  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、飞书录音豆、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按小时归档与原音清理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、persona_v2 与 FTS5 索引；网页/App、全文检索、远程 MCP 与命令行共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-20261229c.png">
 </picture>
 </a>
 
@@ -75,7 +75,7 @@ AllDayRec 是一个 Python 服务器加多个客户端。音频从开源录音�
 
 - **纯文本目录与声纹分表**：纯文本联系人元数据保存在 `contacts`（零生物特征）；生物特征向量保存在 `voiceprint_vault`（绑定模型版本 `redimnet2-b6`，对 `(name, role, model_version, source_conv_id)` 强制单对话最多一票，防止单场长会扭曲某人的均值声纹）。
 - **单人清晰片段确认与降噪**：服务端提供 `/api/voiceprints/state`（学习状态 `disabled | geo_blocked | collecting | ready_to_confirm | active`）、`/api/voiceprints/clips`（近 48 小时已结束对话的清晰单人片段，供确认卡片试听）、`/api/voiceprints/clips/skip`（跳过自动退避）与 `/api/voiceprints/ignore`（将电视/播客等高频非人声标为 `ignored`，不再反复弹窗）。
-- **精准撤票与一键清空**：单对话硬删除会自动回调 `retract_conversation`，仅撤回该对话贡献的声纹投票并重算受影响人物；`DELETE /api/voiceprints` 可一键原子清除全部生物特征表（`voiceprint_vault`、`voices`、`apart`、`seg_emb`、`enrolled`、`people`、`people_samples`）、`owner-redimnet2.npz` 及本地 `voices/clips/` 音频片段，同时完整保留 `contacts`、对话、摘要、待办与纯文本档案。
+- **清除声纹**。`DELETE /api/voiceprints` 可一键原子清除全部生物特征表（`voiceprint_vault`、`voices`、`apart`、`seg_emb`、`enrolled`、`people`、`people_samples`）、`owner-redimnet2.npz` 及本地 `voices/clips/` 音频片段，同时完整保留 `contacts`、对话、摘要、待办与纯文本档案。
 - **可插拔声纹策略钩子**：`VoiceprintPolicyProvider`（默认 `AllowAllVoiceprintPolicy`，对自托管全部放行）允许二次集成方按租户或请求头注入跨日声纹读写、远程 `/embed` 与策略开关控制，无需在公开核心硬编码外部规则。
 
 ## 计算接口
@@ -121,7 +121,7 @@ INFER_TOKEN=<同一个令牌>
 
 ## 录音存在哪里
 
-`server/alldayrec/audio.py` 里所有对录音字节的读写都经过一个存储接口（`store.py`；`STORE_IMPL=opendal` 时切换到基于 Apache OpenDAL 的 `store_opendal.py`）：追加（只在本地）、按位置和长度读、整个写、是否存在、删除。每一块在 `pieces` 表里记着路径、位置和长度。默认 `STORAGE=local`，录音全在 `recordings` 目录里。`STORAGE=s3` 时默认按小时文件封存（`SEAL_MODE=hour`），一个小时文件这样走完一生：
+`server/alldayrec/audio.py` 里所有对录音字节的读写都经过一个存储接口（`store.py`；`STORE_IMPL=opendal` 时切换到基于 Apache OpenDAL 的 `store_opendal.py`）：追加（只在本地）、按位置和长度读、整个写、是否存在、删除。每一块在 `pieces` 表里记着路径、位置和长度。默认 `STORAGE=local`，录音全在 `recordings` 目录里。`STORAGE=s3` 时按小时文件封存，一个小时文件这样走完一生：
 
 1. **开着（本地）**：这一小时的块照旧追加到本地的小时文件，fsync 之后、索引行提交之后才回复客户端。
 2. **封存**：这一小时过去、又 `SEAL_IDLE_S`（默认 600）秒没有新块时，后台把整个文件上传成一个对象，核对大小和 SHA-256（PUT 时按内容的 SHA-256 签名，存储收到的字节不对会拒收），在一个事务里把这些块的路径改成对象（`s3:` 开头），然后才删本地文件。所以本地一般只有当前这一小时和正在封存的那一小时。
@@ -145,13 +145,14 @@ uv run python -m alldayrec.trim purge --tenant main --confirm-backup 2026-11-12T
 uv run python -m alldayrec.trim purge --tenant main --confirm-backup 2026-11-12T03:00 --yes   # 真删
 ```
 
-### 单对话 Opus 封存、级联硬删除与四档原音留存
+### 按小时存储与原音留存
 
-除了传统的按小时封存（`SEAL_MODE=hour`）与离线静音修剪（`trim.py`），服务端还支持按对话粒度的音频封存与生命周期治理：
+按设备和小时归档新录音。原音默认永久保留，也可在「我的」中选择 90 天、30 天或 0 天。原音过期后仍保留文字、摘要和待办。
 
-- **单对话 Opus 封存（`SEAL_MODE=conv`）**：对话结束且定稿推进超过其末尾、无待补迟到区间后，`seal.py` 将该段对话编码为独立 Opus 对象（`audio/conv/<conv_id>.opus`，超长对话按 `CONV_SLICE_S` 默认 600 秒切分为 `_p01.opus`、`_p02.opus`…，码率由 `CONV_OPUS_BITRATE` 默认 `24k` 控制），写入 `conversation_audio` 表后释放仅属于该对话的原始 `pieces` 块。回放优先读取独立封存对象，删除单段对话时可直接 O(1) 回收对象，无需重写整小时文件。
-- **全量级联硬删除（`DELETE /api/conversation/{id}`）**：在单个事务内连同其句子、摘要、实时时间线、待办标记与门控记录、收藏、反馈、FTS5 索引项、L2 `Episode` 关联、该对话贡献的声纹投票（`retract_conversation`）及独享底层音频（`conversation_audio` 与独享 `pieces`）一并彻底清除。
-- **四档原音留存策略（`GET / PUT /api/audio-retention`）**：租户可自主选择 `forever`（`null`，默认永久留存）、`90` 天、`30` 天或 `0` 天。设为 `0` 天时，定稿并完成封存判定后不写入音频存储并清理该对话独享的原始音频块（保留文字转写、摘要与待办）；设为 `30` 或 `90` 天时，过期音频由留存清理流程按天回收。
+- 服务端按采集时间检查保留期。0 天在完成处理后清理。尚在定稿、补传或共享文件仍有引用时，物理清理会延后。删除失败的路径进入持久队列，下轮重试。
+- 原有按对话封存的 Opus 对象继续按索引回放。切分或聚合对话无需重写小时文件。旧版的单对话删除接口已撤下。
+- 使用 `GET /api/audio-retention` 查看当前设置，`PUT /api/audio-retention` 修改设置。部署升级前，先核对已有租户的设置和离线副本上的清理预览。
+- 在服务端目录运行 `uv run python -m alldayrec.trim retention --tenant ID` 默认只读预览。离线执行要先停掉该租户和所有旧版写入进程，再显式传入 `--yes`。旧版本不遵守新增的媒体锁，不能依靠此锁保护它们。
 
 ## 对话、L1 + S1 + L2 分层记忆与人物侧写 {#对话、摘要和回顾}
 

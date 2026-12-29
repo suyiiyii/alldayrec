@@ -173,7 +173,6 @@ REQUESTS = {
     ("POST", "/api/recap/{date}"): ("POST", f"/api/recap/{TODAY}", {}),
     ("GET", "/api/tags"): ("GET", "/api/tags", {}),
     ("GET", "/api/conversation/{conv_id}"): ("GET", f"/api/conversation/{CID}", {}),
-    ("DELETE", "/api/conversation/{conv_id}"): ("DELETE", "/api/conversation/not-present", {}),  # none of a's: 404 (keeps CID for later checks)
     ("GET", "/api/audio-retention"): ("GET", "/api/audio-retention", {}),
     ("PUT", "/api/audio-retention"): ("PUT", "/api/audio-retention", dict(json={"audio_retention_days": 30})),
     ("GET", "/api/episode/{ep_id}"): ("GET", "/api/episode/e20260101100000", {}),

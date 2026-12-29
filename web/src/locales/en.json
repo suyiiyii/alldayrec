@@ -1471,6 +1471,7 @@
     "openInBrowser": "Files can't be saved here: open this page in a browser to export"
   },
   "exportAudio": {
+    "unavailable": "Original audio is unavailable. You can still export the transcript.",
     "menu": "Export audio",
     "m4a": "Export audio (M4A)",
     "wav": "Export lossless WAV",

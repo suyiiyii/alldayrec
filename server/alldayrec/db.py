@@ -2436,8 +2436,8 @@ def resolve_references(value):
 
 # pieces and state
 
-def kv(key: str):
-    r = conn().execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+def kv(key: str, c: sqlite3.Connection | None = None):
+    r = (c or conn()).execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
     return json.loads(r[0]) if r else None
 
 
@@ -2988,9 +2988,9 @@ def normalize_audio_retention(value) -> int | None:
     raise ValueError("audio_retention_days must be null/'forever', 0, 30, or 90")
 
 
-def audio_retention_days() -> int | None:
+def audio_retention_days(c: sqlite3.Connection | None = None) -> int | None:
     """Tenant's configured original audio retention period in days; None means forever (default)."""
-    raw = kv("audio_retention_days")
+    raw = kv("audio_retention_days", c)
     if raw is None:
         return None
     try:

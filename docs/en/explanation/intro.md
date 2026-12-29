@@ -34,7 +34,7 @@ All screenshots are captured from the real server, web UI, and iOS simulator usi
 - **L1 + S1 + L2 layered memory.** Strictly linear L1 segments underneath; opt-in S1 Curator extracts embedded phone calls and L2 `Episode` folds interrupted same-session segments into one unified card with deduplicated to-dos and lossless unmerge.
 - **Speaker recognition & `persona_v2`.** Recognizes your voice and named people with audio clip confirmation and one-click voiceprint wipe via `DELETE /api/voiceprints`; opt-in `persona_v2` builds sentence-grounded profiles with clickable timestamps.
 - **Todo Gate, FTS5 & remote MCP.** Opt-in 5-dimension Todo Gate filters casual remarks (with one-tap restore), and `todo_auto` auto-closes items when later speech confirms completion or cancellation; daily recaps; SQLite FTS5 bigram search; remote MCP separated into web/cloud AI (revocable read-only links) and local agents.
-- **Audio ownership & isolated multi-tenancy.** Keeps original audio by default with per-conversation Opus sealing, cascading hard delete, and 4-tier retention (forever / 90 / 30 / 0 days), plus runtime dynamic tenants and pluggable `AuthProvider` hooks.
+- **Audio and tenant isolation.** New recordings are archived by device and hour. Audio is kept forever by default. In Me, choose 90, 30 or 0 days for automatic removal. Text, summaries and to-dos remain available. Each tenant has a separate data directory.
 
 ## How it compares
 

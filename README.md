@@ -65,7 +65,7 @@ AllDayRec（全天录）是一套运行在你自己服务器上的全天录音�
 | **说话人认人与 `persona_v2`** | 自动识别「我」与已命名人物，支持语音证据回听确认、别名合并与外放/广播媒体折叠；可选 **`persona_v2`** 仅以人物本人经声纹验证的原句作为证据生成人物侧写（事实、特征、近期动态、他人提及与未结事项），每条附原句时间锚点，源对话改动后自动失效重算。 |
 | **待办闸门与每日回顾** | 自动提取带截止日期的待办与决定；可选五维 **Todo Gate** 过滤随口闲聊与非承诺项（支持一键恢复）；后续对话提到完成或放弃时自动闭环并保留原话证据；每日定时生成前一天回顾与轻量目录索引。 |
 | **全文检索与远程 MCP** | SQLite FTS5 二元组全文检索，返回按相关度排序的对话与原句高亮；提供 `day`、`search`、`grep`、`transcript_at`、`person`、`due` 等 MCP 工具。网页「接入 AI」分为**网页/云端 AI**（按应用签发可随时作废的默认只读链接 `/mcp/k/<secret>`）与**本地 Agent**（Claude Code、Codex、Cursor、Cherry Studio）。 |
-| **原音掌控、封存与多租户** | 原始音频不做软件 DSP 降噪，仅按设备做 −26 dBov 固定电平校准；支持本地磁盘或 S3 / OpenDAL 对象存储，支持**单对话 Opus 封存**、O(1) 全量级联硬删除与**四档原音留存策略**（永久 / 90 天 / 30 天 / 0 天）。单进程隔离多租户，支持运行时动态热挂载/卸载租户与可插拔 `AuthProvider` 鉴权扩展点。 |
+| **原音掌控、封存与多租户** | 原始音频不做软件 DSP 降噪，仅按设备做 −26 dBov 固定电平校准；支持本地磁盘或 S3 / OpenDAL 对象存储，按小时归档，支持**四档原音留存策略**（永久 / 90 天 / 30 天 / 0 天）。单进程隔离多租户，支持运行时动态热挂载/卸载租户与可插拔 `AuthProvider` 鉴权扩展点。 |
 | **导出与开放数据** | 单段对话转写一键复制或导出 TXT / SRT，音频导出 m4a / WAV；全部结构化数据保存在标准 SQLite（`live.db`），可搭配命令行 `lr.py` 或直接查询，支持 Prometheus 指标推送（`VM_INGEST_URL`；独立 `--infer` 节点提供 `/metrics`）、`/api/perf` 与可选前端可观测指标。 |
 
 ## 界面一览
@@ -85,13 +85,13 @@ AllDayRec（全天录）是一套运行在你自己服务器上的全天录音�
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-dark-20261229c.png">
   <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-light-20261229c.png">
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-20261229c.png">
-  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、飞书录音豆、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按对话 Opus 封存与留存治理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、persona_v2 与 FTS5 索引；网页/App、全文检索、远程 MCP 与命令行共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261229c.png">
+  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、飞书录音豆、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按小时归档与原音清理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、persona_v2 与 FTS5 索引；网页/App、全文检索、远程 MCP 与命令行共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261229c.png">
 </picture>
 </a>
 
 近期核心架构演进：
 
-1. **存储与隐私可控化**：新增 `conversation_audio` 单对话 Opus 封存、OpenDAL / S3 对象存储后端、全量级联硬删除与四档原音留存窗口（永久 / 90 天 / 30 天 / 0 天），原始音频既可长期保留也可按策略自动清理。
+1. **存储与原音留存**。支持本地磁盘与 S3 兼容存储，可选 OpenDAL。按设备和小时归档新录音。原音默认永久保留，也可在「我的」中选择 90 天、30 天或 0 天。原音过期后仍保留文字、摘要和待办。
 2. **记忆分层（L1 → S1 Curator → L2 `Episode`）**：在严格线性的 L1 物理对话层之上，叠加 S1 语义哨兵抽离独立插播通话，并按需在 L2 将同场打断续接的多段折叠为统一 `Episode` 视图，保留所有原始 L1 数据且支持一键无损拆回。
 3. **推理与鉴权解耦**：声纹聚类移除重依赖改用纯 NumPy，重模型可独立部署为 `alldayrec --infer` 节点；服务端新增动态租户热挂载/卸载与可插拔 `AuthProvider` 接口，方便二次集成与多用户隔离运行。
 4. **检索与 Agent 接入升级**：内置 SQLite FTS5 二元组检索与 `transcript_at` / `grep` 上下文窗口原语；可撤销 `/mcp/k/<secret>` 链接严格限定仅访问 `/mcp`、默认只读且全链路剥离凭证日志。

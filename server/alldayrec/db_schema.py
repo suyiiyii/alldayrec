@@ -91,7 +91,9 @@ CREATE TABLE IF NOT EXISTS pieces (           -- uploaded audio pieces, the inge
                                                                                                 -- (NULL before 11-16)
 CREATE INDEX IF NOT EXISTS pieces_device ON pieces(device, start_ms);  -- each device's stream and backlog
 CREATE INDEX IF NOT EXISTS pieces_end ON pieces(device, start_ms + seconds * 1000);  -- where its audio ends: backlog, a stream's start, pending
-CREATE TABLE IF NOT EXISTS conversation_audio (  -- seal.py: per-conversation sealed Opus objects (O(1) delete friendly)
+CREATE INDEX IF NOT EXISTS pieces_path ON pieces(path);  -- only reclaim a backing file after its last reference
+CREATE TABLE IF NOT EXISTS audio_retention_pending (path TEXT PRIMARY KEY);  -- unlinked in DB, physical removal still due
+CREATE TABLE IF NOT EXISTS conversation_audio (  -- legacy per-conversation Opus objects, read until retention expires
     conv_id TEXT NOT NULL, part INTEGER NOT NULL DEFAULT 0, device TEXT,
     start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
     path TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT,

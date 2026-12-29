@@ -784,17 +784,6 @@ async def conversation(conv_id: str):
             **({"todo_gate": "on"} if gate_on else {})}
 
 
-@router.delete("/api/conversation/{conv_id}")
-async def conversation_delete(conv_id: str):
-    """Hard-delete a single conversation across all live tables, FTS indexes, episode links, and backing audio."""
-    res = await anyio.to_thread.run_sync(db.delete_conversation, conv_id, limiter=threads.DB)
-    if not res:
-        raise HTTPException(404, "no such conversation")
-    await episodes.broadcast_invalidated()
-    await ws.broadcast({"type": "conversation_deleted", "id": res["id"]})
-    return res
-
-
 @router.post("/api/conversation/{conv_id}/live")
 async def mark_live(conv_id: str, body: dict):
     """改回现场 (tenant "media_view"): the rows from..to (two rows' starts) of kind media or broadcast were said in the

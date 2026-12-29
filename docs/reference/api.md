@@ -412,7 +412,6 @@ type: reference
 | 方法 | 说明 | 参数 |
 |---|---|---|
 | `GET` | （无说明） | `conv_id` (path, string) |
-| `DELETE` | Hard-delete a single conversation across all live tables, FTS indexes, episode links, and backing audio. | `conv_id` (path, string) |
 
 ### `/api/conversation/{conv_id}/live`
 

@@ -43,7 +43,7 @@ Each piece with raw scores also records two flags. `diarization.pyannote_reviewe
 | `chunks/<device>/<date>/<HH>.<ext>` | One file per device per hour; each piece that arrives is appended to it as is, and its position and length in the file are recorded in the `pieces` table of `live.db`. The extension follows the upload's `Content-Type`: `ogg`, `webm`, `aac`, otherwise `bin` |
 | `chunks/<device>/<date>/<HH>.trim.<ext>` | A trimmed hour (`trim.py`): the pieces of the hour file near speech, copied as they are, in order; an object of the same name (`s3:`) when the hour was sealed |
 | `staging/chunks/<device>/<date>/<HH>.<ext>.<gen>` | Only with `STORAGE=s3`: late pieces of an hour already sealed, kept here until merged into its object. A row whose `pieces.path` starts with `s3:` is then in the object store (`<S3_PREFIX><tenant id>/<path>`): [Where recordings are kept](../explanation/architecture.md#where-recordings-are-kept) |
-| `audio/conv/<conv_id>.opus` | Per-conversation sealed Opus archive when `SEAL_MODE=conv` (sliced into `_p01.opus`, `_p02.opus` past `CONV_SLICE_S`); stored as an `s3:` object under `STORAGE=s3` and indexed in `conversation_audio` |
+| `audio/conv/<conv_id>.opus` | Legacy conversation audio, possibly split across multiple objects. Still readable. |
 | `rejected/<device>/<start>.<ext>` | Uploads that failed to decode (the endpoint returned 400), kept as they are for inspection |
 
 ## The tables of live.db
@@ -60,13 +60,14 @@ Each piece with raw scores also records two flags. `diarization.pyannote_reviewe
 | `people` | Voiceprints of people with recognized names |
 | `enrolled` | The sentences each person's voiceprint was learnt from, one row each; an undo or a split takes them back out |
 | `contacts` | Pure-text contact directory (zero biometrics; survives one-click voiceprint wipe) |
-| `voiceprint_vault` | Physically isolated biometric voiceprints (ReDimNet2 B6, at most one active vote per conversation; retracted on conversation hard delete and atomically purged by `DELETE /api/voiceprints`) |
+| `voiceprint_vault` | Physically isolated biometric voiceprints (ReDimNet2 B6, at most one active vote per conversation; atomically purged by `DELETE /api/voiceprints`) |
 | `aliases` | Other names of a person |
 | `terms` | Terms: each term and when it was added or changed |
 | `name_hints` | What each label was called in a conversation (used only to suggest names) |
 | `profiles` | People cards of people with recognized names, each row with its source |
 | `pieces` | The index of uploaded pieces, which is also the processing queue; `samples` is how many samples (16 kHz) a piece decoded to at its upload, NULL for pieces from before v0.5.0 |
-| `conversation_audio` | Index of per-conversation sealed Opus objects (`SEAL_MODE=conv`): part paths, spans, sizes, SHA-256, and codec for O(1) single-conversation delete |
+| `conversation_audio` | Legacy audio index retained for playback and expiry |
+| `audio_retention_pending` | Unreferenced paths awaiting deletion, retried after failure |
 | `store_objects` | State machine for `STORAGE=s3` sealing and late-piece merges (size, SHA-256, ETag, staged bytes, crash-recovery intents) |
 | `trims` | Hour files trimmed (`trim.py`): the original, the copy kept, its state, and every index row as it was before (for a restore from a backup) |
 | `cold_starts` | Recorder pieces whose piece right before was dropped by a trim: their start is faded in on reading |

@@ -43,7 +43,7 @@ type: reference
 | `chunks/<设备名>/<日期>/<HH>.<扩展名>` | 每台设备每小时一个文件，收到的音频块原样追加在后面；每块在文件里的位置和长度记在 `live.db` 的 `pieces` 表里。扩展名按上传时的 `Content-Type`：`ogg`、`webm`、`aac`，其他是 `bin` |
 | `chunks/<设备名>/<日期>/<HH>.trim.<扩展名>` | 修剪过的小时（`trim.py`）：原小时文件里有人说话附近的块，按原样、按顺序拷过来；在对象存储里时是 `s3:` 开头的同名对象 |
 | `staging/chunks/<设备名>/<日期>/<HH>.<扩展名>.<代>` | 只在 `STORAGE=s3` 时有：已封存的小时又来的迟到块，合并进对象前先存在这里。这时 `pieces.path` 以 `s3:` 开头的块在对象存储里（`<S3_PREFIX><租户 id>/<路径>`），见[录音存在哪里](../explanation/architecture.md#录音存在哪里) |
-| `audio/conv/<conv_id>.opus` | `SEAL_MODE=conv` 时每段已结束对话独立封存的 Opus 音频（超过 `CONV_SLICE_S` 时按 `_p01.opus`、`_p02.opus`… 分片）；启用 `STORAGE=s3` 时存为对象存储里的 `s3:` 对象，索引在 `conversation_audio` 表 |
+| `audio/conv/<conv_id>.opus` | 历史对话封存文件，保留兼容读取，可能有多个分片 |
 | `rejected/<设备名>/<开始时刻>.<扩展名>` | 解码失败（接口返回 400）的上传，原样留着供检查 |
 
 ## live.db 的表
@@ -60,13 +60,14 @@ type: reference
 | `people` | 认出名字的人的声纹 |
 | `enrolled` | 每个人的声纹是从哪些句子学来的，一句一行；撤销和拆开时据此减掉 |
 | `contacts` | 纯文本联系人目录（零生物特征；一键清除声纹时完整保留） |
-| `voiceprint_vault` | 物理隔离的生物特征声纹库（绑定 ReDimNet2 B6 模型版本，对同一人同一对话强制最多一票；随对话硬删除撤票，随 `DELETE /api/voiceprints` 一键清空） |
+| `voiceprint_vault` | 物理隔离的生物特征声纹库（绑定 ReDimNet2 B6 模型版本，对同一人同一对话强制最多一票；随 `DELETE /api/voiceprints` 一键清空） |
 | `aliases` | 一个人的别名 |
 | `terms` | 热词和术语：每个词和添加或修改的时刻 |
 | `name_hints` | 每个标签在对话里被怎么称呼（只用于建议名字） |
 | `profiles` | 认出名字的人的人物卡片，每一行带出处 |
 | `pieces` | 上传的音频块索引，也是处理队列；`samples` 是块上传时解出来的样本数（16 kHz），v0.5.0 之前的块没有（NULL） |
-| `conversation_audio` | 单对话封存 Opus 音频索引（`SEAL_MODE=conv`）：每段对话的分片路径、起止毫秒、字节数、SHA-256 与编解码器，支持单对话 O(1) 硬删除 |
+| `conversation_audio` | 历史按对话封存的音频索引，保留回放和到期清理 |
+| `audio_retention_pending` | 等待清理的无引用文件或对象，失败后重试 |
 | `store_objects` | `STORAGE=s3` 下的对象封存与合并状态机记录（大小、SHA-256、ETag、待合并暂存字节与崩溃恢复意图） |
 | `trims` | 修剪过的小时文件（`trim.py`）：原件、保留下来的副本、状态，和修剪前的全部索引行（从备份恢复用） |
 | `cold_starts` | 紧挨着的前一块被修剪丢掉的录音豆块：读出来时开头渐入 |

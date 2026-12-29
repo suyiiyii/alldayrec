@@ -412,7 +412,6 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 | Method | Description | Parameters |
 |---|---|---|
 | `GET` | (no docstring) | `conv_id` (path, string) |
-| `DELETE` | Hard-delete a single conversation across all live tables, FTS indexes, episode links, and backing audio. | `conv_id` (path, string) |
 
 ### `/api/conversation/{conv_id}/live`
 

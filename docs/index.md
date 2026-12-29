@@ -42,7 +42,7 @@ features:
     details: 可选五维 Todo Gate 过滤闲聊（支持一键恢复），后续对话提到完成或放弃时自动闭环待办（<code>todo_auto</code>）；SQLite FTS5 二元组检索；远程 MCP 端点按网页/云端 AI（可作废只读链接）与本地 Agent 分别接入。
     link: /how-to/connect-mcp
   - title: 原音掌控与隔离多租户
-    details: 零软件降噪、固定电平校准；支持 S3 / OpenDAL 对象存储、单对话 Opus 封存、级联硬删除与四档原音留存（永久 / 90 天 / 30 天 / 0 天），单进程多租户隔离。
+    details: 按设备和小时归档，支持本地磁盘或 S3、四档原音留存及多租户隔离。
     link: /reference/configuration
 ---
 

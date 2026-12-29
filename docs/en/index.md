@@ -42,7 +42,7 @@ features:
     details: Opt-in 5-dimension Todo Gate filters casual remarks (with one-tap restore), and <code>todo_auto</code> auto-closes items when later speech confirms completion or cancellation; SQLite FTS5 bigram full-text search; remote MCP for web/cloud AI (revocable read-only links) and local agents.
     link: /en/how-to/connect-mcp
   - title: Audio ownership & multi-tenant
-    details: Fixed gain calibration without software DSP denoising; S3 / OpenDAL storage, per-conversation Opus sealing, cascading hard delete, 4-tier original audio retention (forever / 90 / 30 / 0 days), and isolated multi-tenancy.
+    details: Hourly storage on local disk or S3, four audio retention choices and isolated tenants.
     link: /en/reference/configuration
 ---
 

@@ -9,7 +9,7 @@ AllDayRec starts from one idea: a whole day of audio is very private data and be
 
 ## What stays on your server
 
-- The original audio: kept for good by default, one file per device per hour (see [Data layout](../reference/data.md)); you can also enable per-conversation Opus sealing (`SEAL_MODE=conv`), hard-delete any single conversation and its audio via `DELETE /api/conversation/{id}`, or set a 4-tier retention policy (`null` / `"forever"`, `90`, `30`, or `0` days) via `/api/audio-retention`.
+- New recordings are archived by device and hour. Audio is kept forever by default. In Me, choose 90, 30 or 0 days for automatic removal. Text, summaries and to-dos remain available.
 - The database `live.db`: transcripts, conversations, L2 `Episode` views, summaries, to-dos, pure-text contacts (`contacts`), and the isolated biometric store (`voiceprint_vault`).
 - Speaker recognition & one-click voiceprint wipe: FireRedVAD detects speech and ReDimNet2 extracts voiceprints on the local CPU without exposing voiceprints to external assistants. Pure-text contacts (`contacts`) and biometric vectors (`voiceprint_vault`) live in separate tables; `DELETE /api/voiceprints` atomically purges all biometric tables, `owner-redimnet2.npz`, and local voice clips while keeping `contacts`, conversations, summaries, to-dos, and text profiles intact.
 - Frontend and WebView profiling (`client_perf` in `tenants.json`, off by default): when enabled, accepts sanitized page/WebView timing events (`POST /api/perf/client`) into `perf_client` and exports aggregated `lr_client_*` metrics without any transcript text or audio; when off, the server rejects requests with 403 and collects nothing.
@@ -95,7 +95,7 @@ With the tenant's `"media_view": true`, the model call that writes a summary als
 
 ## Why keep the original audio by default
 
-Some similar products delete the audio once it is transcribed. AllDayRec keeps the original audio by default: every line plays back so you can verify any transcript, and old days can be re-transcribed when a better model arrives. If you prefer tighter retention or less disk usage, you can turn on per-conversation Opus sealing, switch `/api/audio-retention` to `90`, `30`, or `0` days (or `null` / `"forever"`), or hard-delete individual conversations at any time.
+Retained audio can be replayed. Changes to `/api/audio-retention` affect existing and new recordings for the tenant. Removed audio can no longer be played. Manage backups and local copies on the phone separately.
 
 ## Recording other people
 

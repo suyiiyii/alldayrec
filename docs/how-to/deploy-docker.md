@@ -84,7 +84,7 @@ docker compose up -d --build
 
 ## 进阶能力（按需开启）
 
-- **对象存储与单对话 Opus 封存**：设置 `STORAGE=s3`（可选 `STORE_IMPL=opendal`）将录音封存至兼容 S3 的对象存储；设置 `SEAL_MODE=conv` 改为按单段对话封存独立 Opus 对象，便于 O(1) 硬删除与四档原音留存策略（`/api/audio-retention`）。
+- **按小时归档**。设置 `STORAGE=s3`，可选 `STORE_IMPL=opendal`。旧的 `SEAL_MODE`、`CONV_SLICE_S` 和 `CONV_OPUS_BITRATE` 不再用于新录音，可以从环境中移除。保留历史对象及其索引。
 - **独立推理节点**：在另一台有空闲 CPU/GPU 的机器上运行 `alldayrec --infer`，在 `.env` 填入 `INFER_URL` 与 `INFER_TOKEN`（可选 `INFER_CIRCUIT_BREAKER=1` 开启非阻塞熔断），主服务器即可卸载 ReDimNet2、YAMNet 与 pyannote 推理。
 - **L1 + S1 + L2 分层记忆与门控**：在 `tenants.json` 为租户开启 `"curator": true`、`"episodes": true`、`"persona_v2": true` 或 `"todo_gate": "on"`（单租户也可在 `.env` 设 `CURATOR_ENABLED=1` / `EPISODES_ENABLED=1`），详见[配置项](../reference/configuration.md)。
 

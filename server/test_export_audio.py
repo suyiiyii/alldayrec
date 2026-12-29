@@ -163,3 +163,21 @@ def test_m4a_leaves_nothing(tmp_path, monkeypatch):
     anyio.run(run, windows(), send_ok, (RuntimeError, anyio.BrokenResourceError))
     assert len(procs) == 5 and all(p.returncode is not None for p in procs), "no ffmpeg left"
     assert not list(tmp_path.iterdir()), "no temporary file left"
+
+
+@pytest.mark.parametrize("fmt", ["wav", "m4a"])
+def test_expired_audio_cannot_export_as_silence(two, fmt):
+    # This test needs one owner. The fixture's second, identical legacy interval
+    # is only for the separate legacy playback check, not a second transcript.
+    def expire():
+        with db.tx() as c:
+            c.execute("DELETE FROM conversations WHERE id='c0'")
+            # A different device still has audio in the same time window.
+            c.execute("DELETE FROM pieces WHERE device=?", (DEV,))
+    tenant.call(two[0], expire)
+    client = TestClient(server.app)
+    r = client.get("/api/conversation/c1/audio", params={"fmt": fmt}, headers=A)
+    assert r.status_code == 410
+    assert "Content-Disposition" not in r.headers
+    detail = client.get("/api/conversation/c1", headers=A)
+    assert detail.status_code == 200 and len(detail.json()["rows"]) == 1
