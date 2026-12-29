@@ -21,6 +21,7 @@ from alldayrec import audio
 from alldayrec import compute
 from alldayrec import core
 from alldayrec import db
+from alldayrec.device_registry import imported
 from alldayrec import late_store
 from alldayrec import device_pipeline
 from alldayrec import perf
@@ -91,11 +92,6 @@ def sound(device: str, end: dt.datetime | None) -> dict | None:
     ms = int(end.timestamp() * 1000) if end else 0
     m = audio.minutes(device, ms - 600_000, ms) if end else []
     return {"s": round(sum(r["s"] for r in m), 1), "zero_s": round(sum(r["zero_s"] for r in m), 2), "full": sum(r["full"] for r in m)} if m else None
-
-
-def imported(device: str) -> bool:
-    """A batch the 导入录音 page sent (import-<when>), or the docs' scripts' `import`: not a recorder."""
-    return device == "import" or device.startswith("import-")
 
 
 def recorders(ds: list[dict]) -> list[dict]:

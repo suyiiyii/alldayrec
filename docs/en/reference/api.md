@@ -102,6 +102,24 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 |---|---|---|
 | `POST` | No older audio of the recorder is coming from the phone: it no longer has the recorder (unbound, or another bound in its place), or its backlog is all up and no upload follows to let go (a recorder that stopped). | `device` (query, string) |
 
+### `/api/devices`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | Recorder identities and import batch source references for this tenant. | — |
+
+### `/api/devices/{device_id}`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `PATCH` | Edit display metadata only. | `device_id` (path, string)<br>body: JSON DeviceEdit {`alias`, `archived`} |
+
+### `/api/import-batches`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Reserve an independent `import-*` upload key with an optional existing or new historical source. | body: JSON ImportBatch {`batch`, `request_id`, `source_device_id`, `new_device_name`} |
+
 ### `/api/device-status`
 
 | Method | Description | Parameters |

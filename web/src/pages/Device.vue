@@ -4,6 +4,9 @@ import AppHeader from "../components/AppHeader.vue";
 import LineChart from "../components/LineChart.vue";
 import Skeleton from "../components/Skeleton.vue";
 import { t } from "../i18n";
+import DeviceEditor from "../components/DeviceEditor.vue";
+import { loadRegistry, type RegisteredDevice } from "../lib/deviceRegistry";
+import { toast } from "../lib/toast";
 import {
   caseText,
   chargeText,
@@ -38,6 +41,23 @@ import {
 // its audio sounded and arrived (a point a minute, the server's measure of each piece: levels only), and what
 // happened, the recorder's own event log and the app's, newest first, with each firmware update in a line.
 const props = defineProps<{ name: string }>();
+const entry = ref<RegisteredDevice | null>(null);
+watch(
+  () => props.name,
+  async (name, _, onCleanup) => {
+    let cancelled = false;
+    onCleanup(() => (cancelled = true));
+    entry.value = null;
+    try {
+      const data = await loadRegistry();
+      if (cancelled) return;
+      entry.value = data?.devices.find((d) => d.raw_device === name) ?? null;
+    } catch (e) {
+      if (!cancelled) toast(e instanceof Error ? e.message : String(e));
+    }
+  },
+  { immediate: true },
+);
 const RANGES: [() => string, number][] = [
   [() => t("common.hours", { n: 6 }), 6],
   [() => t("common.hours", { n: 24 }), 24],
@@ -214,7 +234,7 @@ const when = (at: string) => (hours.value >= 24 ? `${at.slice(5, 10)} ` : "") + 
   <AppHeader />
   <main>
     <div class="top">
-      <h2>{{ name }}</h2>
+      <h2>{{ entry?.alias || name }}</h2>
       <span class="ranges">
         <button
           v-for="[l, h] in RANGES"
@@ -226,6 +246,7 @@ const when = (at: string) => (hours.value >= 24 ? `${at.slice(5, 10)} ` : "") + 
         </button>
       </span>
     </div>
+    <DeviceEditor v-if="entry" :key="entry.id" :entry="entry" @saved="entry = $event" />
     <Skeleton v-if="!log" />
     <template v-else>
       <section class="card">
@@ -401,6 +422,7 @@ const when = (at: string) => (hours.value >= 24 ? `${at.slice(5, 10)} ` : "") + 
 }
 h2 {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 .ranges {
   display: flex;

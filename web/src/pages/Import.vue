@@ -3,17 +3,16 @@ import { computed, onMounted, ref } from "vue";
 import AppHeader from "../components/AppHeader.vue";
 import Icon from "../components/Icon.vue";
 import { t } from "../i18n";
-import { get, hhmm, post, type Status } from "../lib/api";
+import { ApiError, get, hhmm, post, type Status } from "../lib/api";
+import { loadRegistry, reserveBatch, type DeviceRegistry, type RegisteredDevice } from "../lib/deviceRegistry";
 import { dayLabel } from "../lib/calendar";
 import { duration, guess, type From } from "../lib/importStart";
 import { useSocket } from "../lib/socket";
 import { importLine } from "../lib/progress";
 import { clock, isoLocal } from "../lib/track";
 
-// 导入录音: the files picked here go up as one batch, a device of its own (import-<when>), each file one piece at its
-// start time, in time order (a device's audio is transcribed once, from its earliest on: a file earlier than where
-// that has got to is only kept), then /api/chunks/end closes the batch's last conversation. The batches sent before
-// (status.imports) are listed under it, apart from the recorders on 我的.
+// One batch has its own import-* stream. The selected source only describes the recording. No chunk, hold
+// or end marker goes to the source device, even if the imported file overlaps a recording from that device.
 interface Item {
   file: File;
   start: number; // unix ms, as guessed or set here
@@ -28,12 +27,36 @@ const items = ref<Item[]>([]);
 const stamp = () => isoLocal(Date.now()).slice(0, 19).replace(/[-:]/g, "").replace("T", "-"); // 20261026-003000
 const label = ref(stamp());
 const device = computed(() => "import-" + (label.value.trim().replace(/\s+/g, "-") || stamp()));
+// undefined: loading / failed. Only an explicit 404 (or the demo) permits unreserved uploads.
+const registry = ref<DeviceRegistry | null>();
+const source = ref("");
+const newName = ref("");
+const reserved = ref("");
+const sourceError = ref("");
+let requestId = "";
+const refreshRegistry = async () => {
+  registry.value = undefined;
+  sourceError.value = "";
+  try {
+    registry.value = await loadRegistry();
+  } catch (e) {
+    sourceError.value = e instanceof Error ? e.message : String(e);
+  }
+};
+onMounted(refreshRegistry);
+const display = (d: RegisteredDevice) =>
+  d.alias && d.raw_device ? `${d.alias} · ${d.raw_device}` : d.alias || d.raw_device || t("import.unknown");
+const sourceName = (batch: string) => {
+  const r = registry.value;
+  const d = r?.devices.find((d) => r.import_sources[batch] === d.id);
+  return d ? display(d) : t("import.unknown");
+};
 const busy = ref(false),
   finished = ref(false),
   endError = ref("");
 // once a file is up the batch's times and name stay: the rest must go after it, under the same name (a file the
 // server refused can still be taken out)
-const locked = computed(() => busy.value || items.value.some((i) => i.state === "done"));
+const locked = computed(() => busy.value || !!reserved.value || items.value.some((i) => i.state === "done"));
 const sorted = computed(() => [...items.value].sort((a, b) => a.start - b.start));
 
 const status = ref<Status | null>(null);
@@ -41,7 +64,12 @@ const load = async () => (status.value = await get<Status>("/api/status"));
 onMounted(load);
 useSocket((m) => m.type === "status" && (status.value = m), load);
 const used = computed(
-  () => !locked.value && !!status.value?.imports?.some((r) => r.device === device.value),
+  () => !locked.value && (!!status.value?.imports?.some((r) => r.device === device.value) ||
+    (registry.value && Object.hasOwn(registry.value.import_sources, device.value))),
+);
+const cannotSend = computed(() =>
+  !!(busy.value || registry.value === undefined || sourceError.value || used.value ||
+    (source.value === "new" && !newName.value.trim())),
 );
 
 async function pick(e: Event) {
@@ -77,7 +105,7 @@ const send = (it: Item) =>
     const x = new XMLHttpRequest();
     x.open(
       "POST",
-      `/api/chunks?device=${encodeURIComponent(device.value)}&start=${Math.round(it.start)}`,
+      `/api/chunks?device=${encodeURIComponent(reserved.value || device.value)}&start=${Math.round(it.start)}`,
     );
     x.setRequestHeader("Content-Type", it.file.type || "application/octet-stream");
     x.upload.onprogress = (e) => e.lengthComputable && (it.sent = e.loaded / e.total);
@@ -100,8 +128,23 @@ const send = (it: Item) =>
   });
 // the files not up yet, in time order, stopping at a failure (retry goes on from there); then the batch's end
 async function go() {
+  if (cannotSend.value) return;
   busy.value = true;
   endError.value = "";
+  if (registry.value && !reserved.value) {
+    try {
+      requestId ||= crypto.getRandomValues(new Uint32Array(4)).join("-");
+      const result = await reserveBatch(device.value, requestId, source.value, newName.value);
+      reserved.value = result.batch;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        endError.value = t("import.nameUsed");
+        requestId = "";
+      } else endError.value = e instanceof Error ? e.message : String(e);
+      busy.value = false;
+      return;
+    }
+  }
   for (const it of sorted.value) {
     if (it.state === "done") continue;
     it.state = "sending";
@@ -118,9 +161,10 @@ async function go() {
   }
   try {
     const last = Math.round(Math.max(...items.value.map(end)));
-    await post(`/api/chunks/end?device=${encodeURIComponent(device.value)}&t=${last}`);
+    await post(`/api/chunks/end?device=${encodeURIComponent(reserved.value || device.value)}&t=${last}`);
     finished.value = true;
     void load();
+    void refreshRegistry();
   } catch (e) {
     endError.value = (e as Error).message;
   }
@@ -129,7 +173,16 @@ async function go() {
 function again() {
   items.value = [];
   finished.value = false;
+  source.value = "";
+  newName.value = "";
+  requestId = "";
+  reserved.value = "";
+  endError.value = "";
   label.value = stamp();
+}
+function removeFile(it: Item) {
+  items.value.splice(items.value.indexOf(it), 1);
+  if (!items.value.length && reserved.value) again();
 }
 // the days the batch's audio falls on, for links to them
 const days = computed(() =>
@@ -185,7 +238,7 @@ const progress = (dev: string) => {
               v-if="!locked || it.state === 'failed'"
               class="btn-ghost x"
               :aria-label="t('import.remove')"
-              @click="items.splice(items.indexOf(it), 1)"
+              @click="removeFile(it)"
             >
               <Icon name="x" :size="18" />
             </button>
@@ -217,7 +270,7 @@ const progress = (dev: string) => {
           </p>
           <p v-else-if="it.state === 'failed'" class="bad sub">
             {{ t("import.failed", { error: it.error }) }}
-            <button class="btn" :disabled="busy" @click="go">{{ t("import.retry") }}</button>
+            <button class="btn" :disabled="cannotSend" @click="go">{{ t("import.retry") }}</button>
           </p>
         </li>
       </ul>
@@ -229,14 +282,32 @@ const progress = (dev: string) => {
           /></span>
         </label>
         <p v-if="used" class="warn">{{ t("import.nameUsed") }}</p>
+        <p v-if="sourceError" class="bad sub">
+          {{ sourceError }}
+          <button class="btn" :disabled="locked" @click="refreshRegistry">{{ t("import.retry") }}</button>
+        </p>
+        <p v-else-if="registry === undefined" class="muted" role="status">{{ t("common.loading") }}</p>
+        <div v-else-if="registry" class="source">
+          <label for="source">{{ t("import.source") }}</label>
+          <select id="source" :value="source" :disabled="locked" @change="source = ($event.target as HTMLSelectElement).value">
+            <option value="">{{ t("import.unknown") }}</option>
+            <option v-for="d in registry.devices" :key="d.id" :value="d.id">
+              {{ display(d) }}{{ d.archived ? t("import.archived") : "" }}
+            </option>
+            <option value="new">{{ t("import.newDevice") }}</option>
+          </select>
+          <input v-if="source === 'new'" v-model="newName" maxlength="80" :disabled="locked"
+            :placeholder="t('import.newDeviceName')" :aria-label="t('import.newDeviceName')" />
+          <span class="muted">{{ t("import.sourceHelp") }}</span>
+        </div>
         <p v-if="endError" class="bad sub">
           {{ t("import.failed", { error: endError }) }}
-          <button class="btn" :disabled="busy" @click="go">{{ t("import.retry") }}</button>
+          <button class="btn" :disabled="cannotSend" @click="go">{{ t("import.retry") }}</button>
         </p>
         <button
           v-if="!items.some((i) => i.state === 'failed') && !endError"
           class="btn-primary go"
-          :disabled="busy || used"
+          :disabled="cannotSend"
           @click="go"
         >
           {{ t("import.go", { n: items.length }, items.length) }}
@@ -253,7 +324,8 @@ const progress = (dev: string) => {
       >
         <span class="text"
           ><b>{{ r.device }}</b
-          ><span class="muted sub"
+          ><span v-if="registry" class="muted sub">{{ t("import.source") }} · {{ sourceName(r.device) }}</span>
+          <span class="muted sub"
             >{{ span(r.audio_start ?? "", r.audio_end ?? "")
             }}{{ progress(r.device) && " · " + progress(r.device) }}</span
           ></span
@@ -360,6 +432,23 @@ progress {
   min-height: 36px;
   padding: 0 var(--space-2);
   width: 12em;
+}
+.source {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  font-size: var(--fs-sm);
+}
+.source select,
+.source input {
+  min-width: 0;
+  width: 100%;
+  min-height: 40px;
+  padding: var(--space-2);
+}
+.source span,
+.text span {
+  overflow-wrap: anywhere;
 }
 .go {
   width: 100%;

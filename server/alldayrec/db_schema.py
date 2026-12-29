@@ -9,6 +9,8 @@ import json
 import sqlite3
 from collections.abc import Callable
 
+from alldayrec import device_registry
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mcp_links (
     id TEXT PRIMARY KEY, label TEXT NOT NULL, secret_hash TEXT NOT NULL UNIQUE,
@@ -236,6 +238,15 @@ CREATE TABLE IF NOT EXISTS reports (              -- 上报问题 on one row, an
     note TEXT NOT NULL, page TEXT NOT NULL,         -- conversation); its conversation: db.conv_at, as read
     sentence TEXT NOT NULL, device TEXT, start TEXT NOT NULL, row TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);  -- per device: finalized_to:<d>, draft_to:<d>, open_conversation:<d>, end_at:<d>, live:<d>
+CREATE TABLE IF NOT EXISTS devices (
+    id TEXT PRIMARY KEY NOT NULL,
+    raw_device TEXT UNIQUE,  -- immutable protocol stream key; NULL for a historical source with no live stream
+    alias TEXT NOT NULL DEFAULT '',
+    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)));
+CREATE TABLE IF NOT EXISTS import_batches (
+    batch TEXT PRIMARY KEY NOT NULL,  -- separate import-* stream for progress, coverage and retransmission
+    source_device_id TEXT REFERENCES devices(id),
+    request_id TEXT UNIQUE);  -- NULL for earlier clients
 CREATE TABLE IF NOT EXISTS device_log (       -- what happened to a device, as its phone uploads it. src 'rec': the recorder's
     device TEXT NOT NULL, src TEXT NOT NULL,  -- own event log (firmware lr_log.h), seq that log's, data its record (boot t
     seq INTEGER NOT NULL, at TEXT,            -- code x a b); any other src: an app's events, seq its own. at: when, put on
@@ -350,6 +361,7 @@ def upgrade(
         c.execute("ALTER TABLE stars RENAME TO stars_old")
     _create_tables(c)
     _upgrade_columns(c)
+    device_registry.discover(c)
 
     # A previous version may have stopped between renaming the old table and copying its rows.
     if c.execute("SELECT 1 FROM sqlite_master WHERE name = 'stars_old'").fetchone():

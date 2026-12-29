@@ -444,6 +444,17 @@
     "nextMonth": "下个月"
   },
   "device": {
+    "edit": "设备设置",
+    "alias": "设备别名",
+    "save": "保存别名",
+    "saved": "设备信息已更新",
+    "archive": "归档设备",
+    "restore": "取消归档",
+    "archived": "已归档的设备（{n} 台）",
+    "inactive": "历史来源与暂无录音的设备（{n} 台）",
+    "noRecordings": "暂无录音",
+    "history": "历史来源",
+    "archiveHelp": "归档只会折叠设备卡片，录音、补传和回放照常进行。",
     "days": "{n} 天",
     "sep": "，",
     "upgrade": "固件升级",
@@ -633,6 +644,12 @@
     "clearVoiceprintsDone": "声纹库已清空"
   },
   "import": {
+    "source": "录音设备",
+    "unknown": "未知设备",
+    "newDevice": "新建历史设备",
+    "newDeviceName": "输入历史设备名称",
+    "archived": "（已归档）",
+    "sourceHelp": "仅用于标记来源，不会改变设备的绑定时间或补传进度。",
     "pick": "选择录音文件",
     "lead": "可以多选。每个文件按开始时间进时间线，猜得不对就改。",
     "from": {

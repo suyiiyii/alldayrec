@@ -35,14 +35,18 @@ The sources for the third-party products are in [What AllDayRec is](../explanati
    - **Modified time**: the file's modified time minus its length. A copied file's modified time is when it was copied, so this guess is often off.
 
    Change any start that is wrong. The page warns when two files overlap, or when a file ends in the future.
-4. Tap Import N files. The files go up oldest first, each with its upload progress. If one fails, tap Retry, or tap × to take it out of the batch.
+4. Under Recording device, choose an existing device, add a historical device, or leave Unknown device selected. Tap Import N files. The files go up oldest first, each with its upload progress. If one fails, tap Retry.
 5. When the upload is done, the page lists the days the conversations fall on; tap a day to open its timeline. Transcription takes a while; Past imports at the bottom of the page shows how long is left.
 
-Each batch has a device name of its own, by default `import-` and the moment of the import (e.g. `import-20261026-093000`); you can change it under Batch name. Batches are listed under Past imports.
+Each batch gets a separate upload key starting with `import-` and the import time. Edit the batch name before uploading. Past imports shows both the batch and its source. Picking an existing device leaves its first binding time, coverage and upload progress unchanged. A new historical device can be selected again for later imports.
+
+Open a recorder from Me and expand Device settings to rename or archive it. Manage historical sources and devices without recordings in their own section on Me. Archiving folds the card while recording and playback continue. Expand Archived devices to find a device and unarchive it.
 
 A conversation with less than 10 seconds of speech is not kept as a conversation; its sentences stay in the transcript (see [Architecture and data flow](../explanation/architecture.md#conversations-summaries-and-the-recap)).
 
 ## Import from a script
+
+Optionally call `POST /api/import-batches` with a new `batch` such as `import-trip` and a unique `request_id` in JSON. Use the same values on retries. Set `source_device_id` to an `id` from `GET /api/devices`, or set `new_device_name` to create a historical device. Omit both for an unknown source. Use the returned `batch` as `device` for every chunk and the end marker. Existing scripts can continue to upload directly.
 
 Importing goes through the HTTP endpoint `POST /api/chunks`: one file per request, the body a whole audio file, decoded by ffmpeg on the server. A script follows three rules, as the web page does:
 

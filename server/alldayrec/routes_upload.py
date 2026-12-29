@@ -12,11 +12,12 @@ import time
 import anyio.to_thread
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from alldayrec import audio
 from alldayrec import db
 from alldayrec import device_pipeline
+from alldayrec import device_registry
 from alldayrec import gain
 from alldayrec import late_store
 from alldayrec import perf
@@ -174,6 +175,54 @@ async def hold_release(device: str):
         ws.note(f"{device} 的旧录音不用再等了，继续定稿")
     audio.hold(device, None)  # clear an expired hold's reason too
     return {"ok": True}
+
+
+@router.get("/api/devices")
+def devices_list():
+    """Recorder identities and import batch source references for this tenant. Archived devices remain accessible."""
+    return device_registry.listing(db.conn())
+
+
+class DeviceEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    alias: str | None = Field(default=None, max_length=80)
+    archived: StrictBool | None = None
+
+
+@router.patch("/api/devices/{device_id}")
+def device_edit(device_id: str, body: DeviceEdit):
+    """Edit display metadata only. Clear a recorder alias with an empty string. Archiving never stops uploads."""
+    if body.alias is None and body.archived is None:
+        raise HTTPException(422, "alias or archived is required")
+    with db.tx() as c:
+        row = device_registry.update(c, device_id, body.alias, body.archived)
+    if row is None:
+        raise HTTPException(404, "unknown device")
+    return row
+
+
+class ImportBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    batch: str = Field(min_length=8, pattern=r"^import-\S+$")
+    request_id: str = Field(min_length=1, max_length=128)
+    source_device_id: str | None = Field(default=None, min_length=1)
+    new_device_name: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+@router.post("/api/import-batches")
+def import_batch(body: ImportBatch):
+    """Reserve an independent `import-*` upload key with an optional existing or new historical source. Use the same
+    request_id for a retry and the returned batch as device for all chunks and the end marker."""
+    if body.source_device_id is not None and body.new_device_name is not None:
+        raise HTTPException(422, "choose one source")
+    try:
+        with db.tx() as c:
+            row = device_registry.reserve_batch(c, body.batch, body.request_id, body.source_device_id, body.new_device_name)
+    except device_registry.BatchConflict:
+        raise HTTPException(409, "import batch already registered") from None
+    if row is None:
+        raise HTTPException(404, "unknown source device")
+    return row
 
 
 @router.post("/api/device-status")
