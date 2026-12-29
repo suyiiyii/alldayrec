@@ -10,11 +10,29 @@ struct RecordingAttributes: ActivityAttributes {
   typealias ContentState = GlanceState
   typealias Talk = GlanceTalk
 
-  /// When this activity began: the 8-hour limit counts from here. Kept in the static attributes so the app can renew
-  /// the card at the right time even after a restart; never shown as a timer.
+  /// When this activity began. Kept in static attributes so APNs Push-to-Start (`attributes: {"startedAt": <unix-sec>}`)
+  /// and local ActivityKit encoding both decode accurately.
   let startedAt: Date?
 
   init(startedAt: Date? = nil) { self.startedAt = startedAt }
+
+  enum CodingKeys: String, CodingKey {
+    case startedAt
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    if let num = try? c.decodeIfPresent(Double.self, forKey: .startedAt) {
+      // APNs Push-to-Start sends unix epoch seconds (>= 1.5e9); default Swift Date encoding uses reference date (2001).
+      startedAt = num >= 1_500_000_000
+        ? Date(timeIntervalSince1970: num)
+        : Date(timeIntervalSinceReferenceDate: num)
+    } else if let str = try? c.decodeIfPresent(String.self, forKey: .startedAt) {
+      startedAt = ISO8601DateFormatter().date(from: str)
+    } else {
+      startedAt = nil
+    }
+  }
 }
 
 /// The app's side of the buttons, set by Recorder at launch: a LiveActivityIntent runs in the app's process. In the

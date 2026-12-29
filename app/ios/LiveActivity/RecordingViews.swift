@@ -142,7 +142,24 @@ enum Words {
       return limited ? t("升", "OTA") : t("升级", "OTA")
     case .updateDone: return t("完成", "Done")
     case .updateFailed: return t("失败", "Failed")
+    case .liveSummary(let title, let people):
+      if limited {
+        return people > 0 ? t("\(people)人", "\(people)") : t("纪要", "Note")
+      }
+      if let title, !title.isEmpty { return title }
+      return people > 0 ? t("\(people) 人", "\(people) ppl") : t("对话摘要", "Summary")
     }
+  }
+
+  static func summaryClock(_ unixSec: Int64?) -> String? {
+    guard let unixSec, unixSec > 0 else { return nil }
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm"
+    return f.string(from: Date(timeIntervalSince1970: Double(unixSec)))
+  }
+
+  static func speakerCountLabel(_ count: Int) -> String {
+    t("\(count) 位说话人", count == 1 ? "1 speaker" : "\(count) speakers")
   }
 
   static func issueText(_ issue: GlanceIssue) -> String {
@@ -357,6 +374,110 @@ struct TalkView: View {
 }
 
 @available(iOS 17.0, *)
+struct SpeakerBadgeRow: View {
+  let speakers: [String]
+  let count: Int
+  let palette: GlancePalette
+
+  var body: some View {
+    HStack(spacing: 4) {
+      if speakers.isEmpty {
+        if count > 0 {
+          Text(Words.speakerCountLabel(count))
+            .font(.system(.caption2, design: .rounded, weight: .semibold))
+            .foregroundStyle(palette.secondary)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(Capsule().fill(palette.chipFill))
+            .overlay(Capsule().stroke(palette.chipStroke, lineWidth: 0.5))
+        }
+      } else {
+        ForEach(Array(speakers.prefix(3).enumerated()), id: \.offset) { _, name in
+          Text(name)
+            .font(.system(.caption2, design: .rounded, weight: .semibold))
+            .foregroundStyle(palette.primary.opacity(0.86))
+            .lineLimit(1)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(Capsule().fill(palette.chipFill))
+            .overlay(Capsule().stroke(palette.chipStroke, lineWidth: 0.5))
+        }
+        let extra = max(0, max(count, speakers.count) - min(3, speakers.count))
+        if extra > 0 {
+          Text("+\(extra)")
+            .font(.system(.caption2, design: .rounded, weight: .semibold))
+            .foregroundStyle(palette.secondary)
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background(Capsule().fill(palette.chipFill))
+        }
+      }
+    }
+  }
+}
+
+@available(iOS 17.0, *)
+struct LiveSummaryLockScreenView: View {
+  let talk: RecordingAttributes.Talk
+  let stale: Bool
+  let palette: GlancePalette
+
+  var body: some View {
+    let tone = palette.normal
+    let speakers = talk.effectiveSpeakers
+    let speakerCount = talk.effectiveSpeakerCount
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
+        HStack(spacing: 4) {
+          Image(systemName: "text.bubble.fill")
+            .font(.system(.caption2, design: .rounded, weight: .bold))
+            .foregroundStyle(tone)
+          Text(Words.t("最新对话总结", "Latest summary"))
+            .font(.system(.caption2, design: .rounded, weight: .semibold))
+            .foregroundStyle(palette.primary.opacity(0.85))
+            .lineLimit(1)
+        }
+        .padding(.horizontal, 7).padding(.vertical, 2)
+        .background(Capsule().fill(palette.chipFill))
+        .overlay(Capsule().stroke(palette.chipStroke, lineWidth: 0.5))
+
+        Spacer(minLength: 4)
+
+        if let clock = Words.summaryClock(talk.updatedAt) {
+          Text(clock)
+            .monospacedDigit()
+            .font(.system(.caption2, design: .rounded, weight: .medium))
+            .foregroundStyle(palette.secondary)
+            .lineLimit(1)
+        } else if stale {
+          Text(Words.t("待更新", "Stale"))
+            .font(.system(.caption2, design: .rounded, weight: .medium))
+            .foregroundStyle(palette.secondary)
+        }
+      }
+
+      if let title = talk.effectiveTitle {
+        Text(title)
+          .font(.system(.subheadline, design: .rounded, weight: .semibold))
+          .foregroundStyle(palette.primary)
+          .lineLimit(1)
+      }
+
+      if let summary = talk.effectiveSummary {
+        Text(summary)
+          .font(.system(.caption, design: .rounded, weight: .regular))
+          .foregroundStyle(palette.primary.opacity(0.82))
+          .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+
+      if !speakers.isEmpty || speakerCount > 0 {
+        SpeakerBadgeRow(speakers: speakers, count: speakerCount, palette: palette)
+      }
+    }
+    .padding(.horizontal, 12).padding(.vertical, 10)
+    .frame(maxWidth: .infinity, maxHeight: 160, alignment: .leading)
+  }
+}
+
+@available(iOS 17.0, *)
 struct LockScreenView: View {
   let s: RecordingAttributes.ContentState
   let stale: Bool
@@ -365,59 +486,66 @@ struct LockScreenView: View {
 
   var body: some View {
     let p = GlancePalette(scheme: scheme)
-    let tone = p.severityColor(severity(s))
-    let chips = Words.chips(s, stale: stale)
-    VStack(alignment: .leading, spacing: 4) {
-      HStack(spacing: 6) {
-        SourcePill(s: s, palette: p)
-        Spacer(minLength: 4)
-        if s.mode == .updating {
-          if let pct = s.dfuPct.map({ max(0, min(100, $0)) }) {
-            Text("\(pct)%").monospacedDigit()
-              .font(.system(.caption, design: .rounded, weight: .bold))
-              .foregroundStyle(tone).lineLimit(1)
-          } else if s.dfuStage != .failed {
-            Text("OTA")
-              .font(.system(.caption2, design: .rounded, weight: .semibold))
-              .foregroundStyle(tone).lineLimit(1)
+    let isLiveSummary = s.mode != .updating && s.talk?.hasLiveSummary == true
+    let tone = isLiveSummary ? p.normal : p.severityColor(severity(s))
+    Group {
+      if s.mode != .updating, let talk = s.talk, talk.hasLiveSummary {
+        LiveSummaryLockScreenView(talk: talk, stale: stale, palette: p)
+      } else {
+        let chips = Words.chips(s, stale: stale)
+        VStack(alignment: .leading, spacing: 4) {
+          HStack(spacing: 6) {
+            SourcePill(s: s, palette: p)
+            Spacer(minLength: 4)
+            if s.mode == .updating {
+              if let pct = s.dfuPct.map({ max(0, min(100, $0)) }) {
+                Text("\(pct)%").monospacedDigit()
+                  .font(.system(.caption, design: .rounded, weight: .bold))
+                  .foregroundStyle(tone).lineLimit(1)
+              } else if s.dfuStage != .failed {
+                Text("OTA")
+                  .font(.system(.caption2, design: .rounded, weight: .semibold))
+                  .foregroundStyle(tone).lineLimit(1)
+              }
+            } else if s.mode == .paused, let u = s.pausedUntil, u > Date() {
+              HStack(spacing: 3) {
+                Image(systemName: "timer").font(.system(.caption2, design: .rounded, weight: .semibold))
+                Text(timerInterval: Date()...u, countsDown: true).monospacedDigit()
+                Text(Words.t("后继续", "left")).font(.system(.caption2, design: .rounded, weight: .medium))
+              }.font(.system(.caption2, design: .rounded, weight: .semibold)).foregroundStyle(tone).lineLimit(1)
+            } else if s.todayS > 0 {
+              HStack(spacing: 3) {
+                Image(systemName: "clock").font(.system(.caption2, design: .rounded, weight: .semibold))
+                Text(Words.today(s.todayS)).font(.system(.caption2, design: .rounded, weight: .medium))
+              }.foregroundStyle(p.secondary).lineLimit(1).minimumScaleFactor(0.8)
+            }
           }
-        } else if s.mode == .paused, let u = s.pausedUntil, u > Date() {
-          HStack(spacing: 3) {
-            Image(systemName: "timer").font(.system(.caption2, design: .rounded, weight: .semibold))
-            Text(timerInterval: Date()...u, countsDown: true).monospacedDigit()
-            Text(Words.t("后继续", "left")).font(.system(.caption2, design: .rounded, weight: .medium))
-          }.font(.system(.caption2, design: .rounded, weight: .semibold)).foregroundStyle(tone).lineLimit(1)
-        } else if s.todayS > 0 {
-          HStack(spacing: 3) {
-            Image(systemName: "clock").font(.system(.caption2, design: .rounded, weight: .semibold))
-            Text(Words.today(s.todayS)).font(.system(.caption2, design: .rounded, weight: .medium))
-          }.foregroundStyle(p.secondary).lineLimit(1).minimumScaleFactor(0.8)
+          HStack(alignment: .center, spacing: 8) {
+            ZStack {
+              RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tone.opacity(p.dark ? 0.22 : 0.15))
+              Image(systemName: Words.symbol(s)).font(.system(.subheadline, design: .rounded, weight: .semibold)).foregroundStyle(tone)
+            }.frame(width: 28, height: 28)
+            VStack(alignment: .leading, spacing: 0) {
+              Text(Words.status(s)).font(.system(.subheadline, design: .rounded, weight: .semibold)).foregroundStyle(p.primary).lineLimit(1)
+              Text(Words.subtitle(s, stale: stale)).font(.system(.caption2, design: .rounded)).foregroundStyle(p.secondary).lineLimit(1).minimumScaleFactor(0.75)
+            }
+            Spacer(minLength: 0)
+          }
+          if s.mode == .updating, let frac = GlanceModel.dfuProgressFraction(stage: s.dfuStage, pct: s.dfuPct) {
+            ProgressView(value: frac, total: 1.0)
+              .progressViewStyle(.linear)
+              .tint(tone)
+          }
+          if !chips.isEmpty { GlanceChipRow(chips: chips, palette: p) }
+          if let c = s.talk { TalkView(c: c, palette: p) }
+          if s.mode != .updating {
+            ActionButtons(s: s, palette: p)
+          }
         }
-      }
-      HStack(alignment: .center, spacing: 8) {
-        ZStack {
-          RoundedRectangle(cornerRadius: 9, style: .continuous).fill(tone.opacity(p.dark ? 0.22 : 0.15))
-          Image(systemName: Words.symbol(s)).font(.system(.subheadline, design: .rounded, weight: .semibold)).foregroundStyle(tone)
-        }.frame(width: 28, height: 28)
-        VStack(alignment: .leading, spacing: 0) {
-          Text(Words.status(s)).font(.system(.subheadline, design: .rounded, weight: .semibold)).foregroundStyle(p.primary).lineLimit(1)
-          Text(Words.subtitle(s, stale: stale)).font(.system(.caption2, design: .rounded)).foregroundStyle(p.secondary).lineLimit(1).minimumScaleFactor(0.75)
-        }
-        Spacer(minLength: 0)
-      }
-      if s.mode == .updating, let frac = GlanceModel.dfuProgressFraction(stage: s.dfuStage, pct: s.dfuPct) {
-        ProgressView(value: frac, total: 1.0)
-          .progressViewStyle(.linear)
-          .tint(tone)
-      }
-      if !chips.isEmpty { GlanceChipRow(chips: chips, palette: p) }
-      if let c = s.talk { TalkView(c: c, palette: p) }
-      if s.mode != .updating {
-        ActionButtons(s: s, palette: p)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .frame(maxWidth: .infinity, maxHeight: 160, alignment: .leading)
       }
     }
-    .padding(.horizontal, 12).padding(.vertical, 8)
-    .frame(maxWidth: .infinity, maxHeight: 160, alignment: .leading)
     .background {
       if showsBackground {
         ZStack {
@@ -494,16 +622,20 @@ private struct CompactTrailingContent: View {
     let emphasized: Bool = {
       switch spec.trailing {
       case .alert, .lowBattery, .updating, .updateDone, .updateFailed: return true
-      case .today, .battery, .recording: return false
+      case .today, .battery, .recording, .liveSummary: return false
       }
+    }()
+    let isSummary: Bool = {
+      if case .liveSummary = spec.trailing { return true }
+      return false
     }()
     Text(Words.compactTrailing(spec.trailing, limited: limited))
       .font(.system(.caption2, design: .rounded, weight: emphasized ? .bold : .semibold))
       .monospacedDigit()
-      .foregroundStyle(tone)
+      .foregroundStyle(isSummary ? .white.opacity(0.92) : tone)
       .lineLimit(1)
       .minimumScaleFactor(0.75)
-      .frame(maxWidth: 48, alignment: .trailing)
+      .frame(maxWidth: isSummary && !limited ? 92 : 48, alignment: .trailing)
   }
 }
 
@@ -533,14 +665,26 @@ struct ExpandedLeading: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)
-    let tone = p.severityColor(severity(s))
-    VStack(alignment: .leading, spacing: 1) {
+    if s.mode != .updating, let talk = s.talk, talk.hasLiveSummary {
       HStack(spacing: 6) {
-        Image(systemName: Words.symbol(s)).font(.system(.subheadline, design: .rounded, weight: .semibold)).foregroundStyle(tone)
-        Text(Words.status(s)).font(.system(.subheadline, design: .rounded, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+        Image(systemName: "text.bubble.fill")
+          .font(.system(.subheadline, design: .rounded, weight: .semibold))
+          .foregroundStyle(p.normal)
+        Text(talk.effectiveTitle ?? Words.t("最新对话总结", "Latest summary"))
+          .font(.system(.subheadline, design: .rounded, weight: .semibold))
+          .foregroundStyle(.white)
+          .lineLimit(1)
       }
-      Text(Words.source(s)).font(.system(.caption2, design: .rounded, weight: .medium))
-        .foregroundStyle(.white.opacity(0.62)).lineLimit(1)
+    } else {
+      let tone = p.severityColor(severity(s))
+      VStack(alignment: .leading, spacing: 1) {
+        HStack(spacing: 6) {
+          Image(systemName: Words.symbol(s)).font(.system(.subheadline, design: .rounded, weight: .semibold)).foregroundStyle(tone)
+          Text(Words.status(s)).font(.system(.subheadline, design: .rounded, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+        }
+        Text(Words.source(s)).font(.system(.caption2, design: .rounded, weight: .medium))
+          .foregroundStyle(.white.opacity(0.62)).lineLimit(1)
+      }
     }
   }
 }
@@ -551,24 +695,37 @@ struct ExpandedTrailing: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)
-    let tone = p.severityColor(severity(s))
-    Group {
-      if s.mode == .updating {
-        if let pct = s.dfuPct.map({ max(0, min(100, $0)) }) {
-          Text("\(pct)%").monospacedDigit().font(.system(.subheadline, design: .rounded, weight: .semibold))
-        } else if s.dfuStage == .failed {
-          Text(Words.t("失败", "Failed")).font(.system(.subheadline, design: .rounded, weight: .semibold))
-        } else {
-          Text("OTA").font(.system(.caption, design: .rounded, weight: .semibold))
+    if s.mode != .updating, let talk = s.talk, talk.hasLiveSummary {
+      Group {
+        if let clock = Words.summaryClock(talk.updatedAt) {
+          Text(clock).monospacedDigit()
+        } else if talk.effectiveSpeakerCount > 0 {
+          Text(Words.t("\(talk.effectiveSpeakerCount) 人", "\(talk.effectiveSpeakerCount) ppl"))
         }
-      } else if s.mode == .paused, let u = s.pausedUntil, u > Date() {
-        Text(timerInterval: Date()...u, countsDown: true).monospacedDigit().font(.system(.subheadline, design: .rounded, weight: .semibold))
-      } else if s.todayS > 0 {
-        Text(Words.todayShort(s.todayS)).monospacedDigit().font(.system(.subheadline, design: .rounded, weight: .semibold))
-      } else if let b = s.battery {
-        Text("\(b)%").font(.system(.subheadline, design: .rounded, weight: .semibold))
       }
-    }.foregroundStyle(tone).lineLimit(1).minimumScaleFactor(0.75)
+      .font(.system(.caption, design: .rounded, weight: .semibold))
+      .foregroundStyle(.white.opacity(0.72))
+      .lineLimit(1)
+    } else {
+      let tone = p.severityColor(severity(s))
+      Group {
+        if s.mode == .updating {
+          if let pct = s.dfuPct.map({ max(0, min(100, $0)) }) {
+            Text("\(pct)%").monospacedDigit().font(.system(.subheadline, design: .rounded, weight: .semibold))
+          } else if s.dfuStage == .failed {
+            Text(Words.t("失败", "Failed")).font(.system(.subheadline, design: .rounded, weight: .semibold))
+          } else {
+            Text("OTA").font(.system(.caption, design: .rounded, weight: .semibold))
+          }
+        } else if s.mode == .paused, let u = s.pausedUntil, u > Date() {
+          Text(timerInterval: Date()...u, countsDown: true).monospacedDigit().font(.system(.subheadline, design: .rounded, weight: .semibold))
+        } else if s.todayS > 0 {
+          Text(Words.todayShort(s.todayS)).monospacedDigit().font(.system(.subheadline, design: .rounded, weight: .semibold))
+        } else if let b = s.battery {
+          Text("\(b)%").font(.system(.subheadline, design: .rounded, weight: .semibold))
+        }
+      }.foregroundStyle(tone).lineLimit(1).minimumScaleFactor(0.75)
+    }
   }
 }
 
@@ -579,25 +736,43 @@ struct ExpandedBottom: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)
-    let tone = p.severityColor(severity(s))
-    let chips = Words.chips(s, stale: stale)
-    VStack(alignment: .leading, spacing: 6) {
-      if s.mode == .updating {
-        Text(Words.subtitle(s, stale: stale))
-          .font(.system(.caption2, design: .rounded, weight: .medium))
-          .foregroundStyle(.white.opacity(0.84))
-          .lineLimit(1)
-          .minimumScaleFactor(0.75)
-        if let frac = GlanceModel.dfuProgressFraction(stage: s.dfuStage, pct: s.dfuPct) {
-          ProgressView(value: frac, total: 1.0)
-            .progressViewStyle(.linear)
-            .tint(tone)
+    if s.mode != .updating, let talk = s.talk, talk.hasLiveSummary {
+      let speakers = talk.effectiveSpeakers
+      let count = talk.effectiveSpeakerCount
+      VStack(alignment: .leading, spacing: 6) {
+        if !speakers.isEmpty || count > 0 {
+          SpeakerBadgeRow(speakers: speakers, count: count, palette: p)
         }
-        if !chips.isEmpty { GlanceChipRow(chips: chips, palette: p) }
-      } else {
-        if !chips.isEmpty { GlanceChipRow(chips: chips, palette: p) }
-        if let c = s.talk { TalkView(c: c, palette: p) }
-        ActionButtons(s: s, palette: p)
+        if let summary = talk.effectiveSummary {
+          Text(summary)
+            .font(.system(.caption, design: .rounded, weight: .regular))
+            .foregroundStyle(.white.opacity(0.88))
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+    } else {
+      let tone = p.severityColor(severity(s))
+      let chips = Words.chips(s, stale: stale)
+      VStack(alignment: .leading, spacing: 6) {
+        if s.mode == .updating {
+          Text(Words.subtitle(s, stale: stale))
+            .font(.system(.caption2, design: .rounded, weight: .medium))
+            .foregroundStyle(.white.opacity(0.84))
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+          if let frac = GlanceModel.dfuProgressFraction(stage: s.dfuStage, pct: s.dfuPct) {
+            ProgressView(value: frac, total: 1.0)
+              .progressViewStyle(.linear)
+              .tint(tone)
+          }
+          if !chips.isEmpty { GlanceChipRow(chips: chips, palette: p) }
+        } else {
+          if !chips.isEmpty { GlanceChipRow(chips: chips, palette: p) }
+          if let c = s.talk { TalkView(c: c, palette: p) }
+          ActionButtons(s: s, palette: p)
+        }
       }
     }
   }

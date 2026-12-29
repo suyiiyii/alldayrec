@@ -15,7 +15,7 @@ struct RecordingLiveActivity: Widget {
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: RecordingAttributes.self) { ctx in
       LockScreenView(s: ctx.state, stale: ctx.isStale)
-        .widgetURL(GlanceLink.url(source: ctx.state.source, uploadIssue: ctx.state.uploadIssue?.rawValue))
+        .widgetURL(GlanceLink.url(for: ctx.state))
     } dynamicIsland: { ctx in
       let s = ctx.state
       return DynamicIsland {
@@ -29,7 +29,7 @@ struct RecordingLiveActivity: Widget {
       } minimal: {
         MinimalView(s: s)
       }
-      .widgetURL(GlanceLink.url(source: s.source, uploadIssue: s.uploadIssue?.rawValue))
+      .widgetURL(GlanceLink.url(for: s))
     }
   }
 }

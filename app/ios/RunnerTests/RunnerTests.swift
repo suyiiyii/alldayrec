@@ -52,4 +52,42 @@ class RunnerTests: XCTestCase {
     XCTAssertEqual(MicKillRecovery.launchAction(wasActive: true, source: "mic", hasCredentials: true, foreground: false), .deferUntilForeground)
   }
 
+  func testRecordingAttributesDecodesApnsUnixTimestamp() throws {
+    if #available(iOS 16.1, *) {
+      let apnsAttrs = Data(#"{"startedAt":1767034800}"#.utf8)
+      let decoded = try JSONDecoder().decode(RecordingAttributes.self, from: apnsAttrs)
+      XCTAssertEqual(decoded.startedAt, Date(timeIntervalSince1970: 1_767_034_800))
+
+      let local = RecordingAttributes(startedAt: Date(timeIntervalSince1970: 1_767_034_800))
+      let roundTripped = try JSONDecoder().decode(RecordingAttributes.self, from: try JSONEncoder().encode(local))
+      XCTAssertEqual(roundTripped.startedAt?.timeIntervalSince1970 ?? 0, 1_767_034_800, accuracy: 0.001)
+    }
+  }
+
+  func testGlanceStateSuppressesPlainRecordingAndHonorsSilentLiveSummary() {
+    if #available(iOS 17.0, *) {
+      let nowMs: Int64 = 1_767_034_800_000
+      let runningStatus: [String: Any] = ["running": true, "source": "mic", "pending": 0]
+      let plain = Glance.state(runningStatus, talk: nil, talkAt: 0, glance: true, markedAt: 0, todayS: 300, now: nowMs)
+      XCTAssertFalse(GlanceModel.shouldShowLiveActivity(state: plain, glanceEnabled: true, nowSec: nowMs / 1000))
+
+      let liveTalk: [String: Any] = [
+        "state": "done",
+        "summarized": true,
+        "conversation_id": "c2026123001",
+        "title": "晚间同步",
+        "summary": "确认双端推送与隐私红线。",
+        "speakers": ["Alice", "Bob"],
+        "speaker_count": 2,
+        "updated_at": 1_767_034_800,
+        "stale_after": 1_767_036_600,
+      ]
+      let withSummary = Glance.state(runningStatus, talk: liveTalk, talkAt: nowMs, glance: true, markedAt: 0, todayS: 300, now: nowMs)
+      XCTAssertTrue(GlanceModel.shouldShowLiveActivity(state: withSummary, glanceEnabled: true, nowSec: nowMs / 1000))
+      XCTAssertFalse(GlanceModel.shouldShowLiveActivity(state: withSummary, glanceEnabled: false, nowSec: nowMs / 1000))
+      XCTAssertEqual(withSummary?.talk?.conversationId, "c2026123001")
+      XCTAssertEqual(withSummary?.talk?.speakers, ["Alice", "Bob"])
+    }
+  }
+
 }
