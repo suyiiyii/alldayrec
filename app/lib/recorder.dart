@@ -1,6 +1,14 @@
 // Native recorder bridge and process-wide BLE link hold.
 import 'package:flutter/services.dart';
 
+bool validServer(String server) {
+  final uri = Uri.tryParse(server);
+  return uri != null && (uri.scheme == 'https' || uri.scheme == 'http') &&
+      uri.host.isNotEmpty && uri.userInfo.isEmpty && !uri.hasQuery && !uri.hasFragment &&
+      !RegExp(r'[\s\\]').hasMatch(server) && !uri.host.contains('%') &&
+      uri.port > 0 && uri.port <= 65535;
+}
+
 class Recorder {
   static const _ch = MethodChannel('live_record/recorder');
   static Future<void> start({
@@ -14,6 +22,9 @@ class Recorder {
   }) {
     final separated = uploadToken?.trim() ?? '';
     final effective = separated.isNotEmpty ? separated : token;
+    if (!validServer(server) || effective.trim().isEmpty) {
+      throw PlatformException(code: 'connectionRequired');
+    }
     return _ch.invokeMethod('start', {
       'server': server,
       'token': effective,

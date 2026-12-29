@@ -9,6 +9,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
 import android.os.IBinder
@@ -30,6 +31,9 @@ fun say(code: String, vararg kv: Pair<String, Any?>): Map<String, Any?> = mapOf(
 /** Runs each step, one that throws logged and the rest run all the same (the service's 2 s thread: a fast transfer's
  *  wait for BLE, then the notification). */
 fun eachAlone(vararg steps: () -> Unit) = steps.forEach { try { it() } catch (e: Exception) { Log.w("live-record", "2 s thread: $e") } }
+
+/** Recheck on delivery as well: a queued foreground start can arrive after sign-out. */
+internal fun SharedPreferences.uploadTarget() = UploadTarget.from(getString("server", null), getString("token", null))
 
 /** Foreground service that owns recording and uploading, so neither needs the Flutter UI alive. Uploading does not
  *  depend on recording: after a stop (or a launch, or a kill, with pieces left) the service stays up as a dataSync
@@ -102,7 +106,7 @@ class RecorderService : Service() {
             val l = link; val b = bean
             return mapOf(
                 "running" to (slicer != null), "uploading" to (uploader != null), "files" to slicer?.files, "slice" to slicer?.sliceS(),
-                "error" to slicer?.error, "sent" to uploader?.sent, "note" to uploader?.note,
+                "micQuietMs" to slicer?.input?.quietMs, "error" to slicer?.error, "sent" to uploader?.sent, "note" to uploader?.note,
                 "pending" to q.size, "pendingBytes" to q.sumOf { it.length() }, "oldest" to q.firstOrNull()?.let(Uploader::startMs),
                 "interruptedAt" to if (interruptedAt > 0) interruptedAt else null, "link" to (l?.state ?: b?.state),
                 "connected" to (l?.state?.get("code") == "connected" || b?.connected == true), "tag" to slicer?.tag, "hw" to (l?.hw ?: b?.hw),
@@ -116,9 +120,9 @@ class RecorderService : Service() {
          *  From the background the system may refuse a foreground service start: the ticker is left to it then. */
         fun relink(ctx: Context) {
             val p = ctx.getSharedPreferences("recorder", Context.MODE_PRIVATE)
-            if (slicer != null || p.getString("source", "mic") != "ble") return
+            if (slicer != null || p.getString("source", "mic") != "ble" || p.uploadTarget() == null) return
             val i = Intent(ctx, RecorderService::class.java).putExtra("nonce", System.currentTimeMillis())
-            for (k in listOf("server", "token", "device", "source")) i.putExtra(k, p.getString(k, null))
+            for (k in listOf("device", "source")) i.putExtra(k, p.getString(k, null))
             for (k in listOf("foreground", "background", "screenOff")) i.putExtra(k, p.getInt(k, 20))
             i.putExtra("archive", p.getBoolean("archive", true))
             try { ctx.startForegroundService(i) } catch (e: Exception) { Log.w("live-record", "relink after dfu: $e") }
@@ -278,13 +282,19 @@ class RecorderService : Service() {
             return START_STICKY
         }
         if (intent?.action == "upload") {  // from the UI: pieces left (and maybe an end) after a kill or a lost network
-            if (slicer == null) uploadOnly(prefs, dir)
+            if (slicer == null) uploadOnly(prefs, dir, startId)
             return START_STICKY
         }
         if (intent?.action == "pause" || intent?.action == "mark") {  // the notification's buttons (SU-776)
             if (intent.action == "mark") mark() else pause(intent.getIntExtra("s", PAUSE_S))
             refresh()
             return START_STICKY
+        }
+        val account = prefs.uploadTarget()
+        if (account == null) {
+            prefs.edit().putBoolean("active", false).apply()
+            finishUnusedStart(if (intent != null) startId else null)
+            return START_NOT_STICKY
         }
         // a start from the UI carries a fresh nonce; after a kill the system restarts us with no intent or
         // redelivers the old one, so: same or no nonce while the last run was still active = we were killed
@@ -299,11 +309,11 @@ class RecorderService : Service() {
         }
         if (intent?.extras != null) {
             prefs.edit().apply {
-                for (k in listOf("server", "token", "device", "source")) putString(k, intent.getStringExtra(k))
+                for (k in listOf("device", "source")) putString(k, intent.getStringExtra(k))
                 for (k in listOf("foreground", "background", "screenOff")) putInt(k, intent.getIntExtra(k, 20))
                 putBoolean("archive", intent.getBooleanExtra("archive", true))
             }.apply()
-            uploader?.apply { server = prefs.getString("server", "")!!; token = prefs.getString("token", "")!!; haltedAt = 0 }  // a start tries a refused queue again
+            uploader?.apply { target = account; haltedAt = 0 }  // a start tries a refused queue again
             prefs.edit().remove("haltedAt").apply()
         } else if (!prefs.getBoolean("active", false)) {  // restarted after a kill while only uploading, or nothing to do
             // a store build uploads only when the person starts it (上传's 立即上传, a stop): the pieces wait for that
@@ -351,12 +361,23 @@ class RecorderService : Service() {
         uploadOnly(prefs, dir)
     }
 
+    /** An explicit foreground start still needs a notification if the queue emptied or the user signed out
+     *  in transit. Never start the microphone, BLE or an uploader here. Do not stop a newer request. */
+    private fun finishUnusedStart(startId: Int?) {
+        if (startId == null) { background(); stopSelf(); return }
+        if (shown == null) {
+            try { foreground(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) }
+            catch (e: Exception) { Log.w("live-record", "foreground start refused: $e") }
+        }
+        if (stopSelfResult(startId)) background()
+    }
+
     /** Stays up while pieces or an end (Uploader.ends) are left and nothing records; then stops. A refused queue
      *  (Uploader.haltedAt) stops it too: Android 15+ gives a dataSync service 6 h a day, a refused queue would hold it
      *  for good; the app's "upload" brings it back once the halt is over or settings are saved. */
-    private fun uploadOnly(prefs: android.content.SharedPreferences, dir: File) {
+    private fun uploadOnly(prefs: SharedPreferences, dir: File, startId: Int? = null) {
         val left = { Uploader.queue(dir).isNotEmpty() || prefs.all.keys.any { it.startsWith("end:") } }
-        if (!left()) { background(); stopSelf(); return }
+        if (prefs.uploadTarget() == null || !left()) { finishUnusedStart(startId); return }
         try { foreground(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) } catch (e: Exception) {  // Android 15+: the day's 6 h used up
             DeviceLog.app(DeviceLog.mine(), "upload_fgs_refused", "系统不让再开后台上传（${e.message}），" +
                 "${Uploader.queue(dir).size} 块留在手机上，打开 App 后继续", "warn")
@@ -366,7 +387,7 @@ class RecorderService : Service() {
         if (draining) return
         draining = true
         Thread {
-            while (slicer == null && left() && u.running && u.haltedAt == 0L) Thread.sleep(2000)
+            while (slicer == null && left() && u.running && u.target != null && u.haltedAt == 0L) Thread.sleep(2000)
             draining = false
             if (slicer != null || !u.running) return@Thread  // recording again: the service carries on; or stopped (onTimeout, onDestroy)
             if (u.haltedAt > 0) DeviceLog.app(DeviceLog.mine(), "upload_halted_stop", "上传被拒，停止后台上传，" +
@@ -464,8 +485,9 @@ class RecorderService : Service() {
  *  Back-to-back pieces waiting together go as one request (each piece is a whole Ogg stream, so their bytes in a row
  *  decode as one): with 1 s pieces one request per piece cannot keep up when a request takes over a second (10-03:
  *  the queue grew to 16 s). */
-class Uploader(private val prefs: android.content.SharedPreferences, private val dir: File, @Volatile var server: String, @Volatile var token: String, private val device: String,
+class Uploader(private val prefs: android.content.SharedPreferences, private val dir: File, server: String, token: String, private val device: String,
                private val archive: File?) : Thread() {
+    @Volatile var target = UploadTarget.from(server, token)
     @Volatile var running = true
     /** When an answer no retry fixes (answer(): AUTH, REFUSED) came (wall ms; 0: none): nothing goes up, the queue
      *  stays, until settings saved in the app or a start clear it (MainActivity "account", RecorderService.onStartCommand,
@@ -537,7 +559,8 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
      *  told on its own (10-25: the bean's hold stayed on the server until unbind), after the upload that carried it. */
     private fun letGo(q: List<File>) {
         for (d in holding.filter { d -> hold(d) == null && q.none { deviceOf(it) == d } }) try {
-            val code = post("$server/api/hold/release?device=${enc(d)}", ByteArray(0), null)
+            val account = target ?: return
+            val code = post(account, "/api/hold/release?device=${enc(d)}", ByteArray(0), null)
             Log.i("live-record", "hold of $d let go: HTTP $code")
             if (code == 200) holding -= d
         } catch (e: Exception) { Log.w("live-record", "hold of $d not let go: ${e.message}"); sleep(5000) }
@@ -545,6 +568,13 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
 
     override fun run() {
         while (running) {
+            val account = target
+            if (account == null) {
+                note = say("connectionRequired")
+                sleep(1000)
+                continue
+            }
+            if (note?.get("code") == "connectionRequired") note = null
             if (haltedAt > 0) {  // over the half hour the refusal is over, whatever the retry gets: uploadOnly's drain reads it
                 if (System.currentTimeMillis() - haltedAt < HALT_MS) { sleep(2000); continue }
                 haltedAt = 0
@@ -558,10 +588,12 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                 // the hold with every upload while there is one: the server lets go when an upload comes without it
                 val held = hold(deviceOf(b[0]))
                 var got: ByteArray? = null
-                val code = post("$server/api/chunks?device=${enc(deviceOf(b[0]).ifEmpty { device })}&start=${startMs(b[0])}" +
+                val body = b.fold(ByteArray(0)) { acc, f -> acc + f.readBytes() }
+                if (target !== account) continue  // account changed during queue or file I/O
+                val code = post(account, "/api/chunks?device=${enc(deviceOf(b[0]).ifEmpty { device })}&start=${startMs(b[0])}" +
                                 (held?.let { "&hold=$it" } ?: "") + (if (deviceOf(b[0]).isEmpty()) "&capture_gain_db=${Slicer.CAPTURE_GAIN_DB}" else "") +
                                 (if (RecorderService.glance) "&glance=1" else ""),
-                                b.fold(ByteArray(0)) { acc, f -> acc + f.readBytes() }, "audio/ogg") { got = it }
+                                body, "audio/ogg") { got = it }
                 val a = answer(code, got)
                 if (a == Answer.OK) got?.let { slices(it); talk(it) }
                 Log.i("live-record", "upload ${b.size} pieces of ${deviceOf(b[0]).ifEmpty { device }} from ${startMs(b[0])}: HTTP $code $a")
@@ -611,7 +643,8 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
     /** What the phone last read from its BLE recorder, for the server's progress page, with the phone's own state and
      *  this recorder's upload queue; best effort, off this thread. */
     fun report(device: String, hw: Map<String, Any?>) = Thread {
-        try { post("$server/api/device-status?device=${enc(device)}", org.json.JSONObject(hw + DeviceLog.phone() + queued(device)).toString().toByteArray(), "application/json") } catch (_: Exception) {}
+        val account = target ?: return@Thread
+        try { post(account, "/api/device-status?device=${enc(device)}", org.json.JSONObject(hw + DeviceLog.phone() + queued(device)).toString().toByteArray(), "application/json") } catch (_: Exception) {}
     }.start()
 
     /** `device`'s pieces waiting (how many, KB, the oldest's age in s) and how uploads go: failures in a row, s since the
@@ -624,20 +657,24 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
 
     /** GET /api/coverage (BeanSync.cover()): the device's first bind and the spans [from, to) of it the server has; null
      *  unless the server answered it (offline, an older server's 404). */
-    fun coverage(d: String, since: Long, until: Long): Pair<Long, List<LongArray>>? = try {
-        val c = URL("$server/api/coverage?device=${enc(d)}&since=$since&until=$until").openConnection() as HttpURLConnection
-        c.connectTimeout = 10_000; c.readTimeout = 10_000
-        c.setRequestProperty("Authorization", "Bearer $token")
-        if (c.responseCode != 200) { c.errorStream?.use { it.readBytes() }; null } else {
-            val o = org.json.JSONObject(c.inputStream.use { String(it.readBytes()) })
-            val s = o.getJSONArray("spans")
-            o.getLong("first_bind") to (0 until s.length()).map { s.getJSONArray(it).let { a -> longArrayOf(a.getLong(0), a.getLong(1)) } }
-        }
-    } catch (e: Exception) { null }
+    fun coverage(d: String, since: Long, until: Long): Pair<Long, List<LongArray>>? {
+        val account = target ?: return null
+        return try {
+            val c = URL("${account.server}/api/coverage?device=${enc(d)}&since=$since&until=$until").openConnection() as HttpURLConnection
+            c.connectTimeout = 10_000; c.readTimeout = 10_000
+            c.setRequestProperty("Authorization", "Bearer ${account.token}")
+            if (c.responseCode != 200) { c.errorStream?.use { it.readBytes() }; null } else {
+                val o = org.json.JSONObject(c.inputStream.use { String(it.readBytes()) })
+                val s = o.getJSONArray("spans")
+                o.getLong("first_bind") to (0 until s.length()).map { s.getJSONArray(it).let { a -> longArrayOf(a.getLong(0), a.getLong(1)) } }
+            }
+        } catch (e: Exception) { null }
+    }
 
     /** Tells the server device `d` stopped at `atMs`; true: it took it. */
     private fun end(atMs: Long, d: String): Boolean {
-        val code = try { post("$server/api/chunks/end?device=${enc(d)}&t=$atMs", ByteArray(0), null) }
+        val account = target ?: return false
+        val code = try { post(account, "/api/chunks/end?device=${enc(d)}&t=$atMs", ByteArray(0), null) }
                    catch (e: Exception) { Log.w("live-record", "end of $d not sent: ${e.message}"); note = say("endFailed", "detail" to e.message); return false }
         Log.i("live-record", "end of $d at $atMs: HTTP $code")
         if (code != 200) note = say("endFailed", "detail" to "HTTP $code")
@@ -690,10 +727,10 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
     }
 
     /** `reply` gets the body of the answer, whatever its code. */
-    private fun post(url: String, body: ByteArray, type: String?, reply: (ByteArray) -> Unit = {}): Int {
-        val c = URL(url).openConnection() as HttpURLConnection
+    private fun post(account: UploadTarget, url: String, body: ByteArray, type: String?, reply: (ByteArray) -> Unit = {}): Int {
+        val c = URL(account.server + url).openConnection() as HttpURLConnection
         c.requestMethod = "POST"; c.connectTimeout = 15_000; c.readTimeout = 60_000; c.doOutput = true
-        c.setRequestProperty("Authorization", "Bearer $token")
+        c.setRequestProperty("Authorization", "Bearer ${account.token}")
         if (type != null) c.setRequestProperty("Content-Type", type)
         c.outputStream.use { it.write(body) }
         val code = c.responseCode

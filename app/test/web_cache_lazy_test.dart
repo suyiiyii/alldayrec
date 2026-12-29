@@ -340,14 +340,16 @@ void main() {
     expect(views.jsCalls.any((s) => s.contains('__alldayrecClearSnapshots')), isTrue);
     expect(views.loadedUris.last.queryParameters['token'], 'tok-b');
 
-    // Open Me -> Settings, clear token (sign out) -> full cleanup + _Empty shown
+    // Open Me -> Settings, clear token (sign out) -> full cleanup + connection page shown
     await openSettings();
     await tester.enterText(find.widgetWithText(TextField, 'tok-b'), '');
     await tapSave();
     expect(views.clearCacheCalls, 2);
     expect(views.clearLocalStorageCalls, 2);
     expect(views.clearCookiesCalls, 2);
-    expect(find.text('Open settings'), findsWidgets);
+    expect(find.byType(NavigationBar), findsNothing);
+    expect(find.byKey(const Key('connection_page')), findsOneWidget);
+    expect(find.byType(ActionChip), findsNothing);
 
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 5));

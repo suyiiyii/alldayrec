@@ -55,7 +55,7 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>连上录音豆的临时热点，快速取回它录下的音频</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>录音并上传到 AllDayRec 服务端转写</string>
+	<string>使用麦克风录音，并发送至你连接的服务器进行转写。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>扫码登录需要使用摄像头</string>
 	<key>NSPhotoLibraryUsageDescription</key>

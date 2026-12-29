@@ -94,7 +94,7 @@ void main() {
   bool waits(Map w) => const ['asked', 'reopen', 'back'].contains(w['step']);  // Bluetooth waited for (the fake's is down)
   Future<void> open(WidgetTester tester, {Map<String, Object?>? at = const {'step': 'transfer'}, Locale locale = const Locale('en'),
       Widget page = const Scaffold(body: RecorderPage(onSource: _noop))}) async {
-    SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'source': 'ble'});
+    SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'token': 'test', 'source': 'ble'});
     calls = [];
     step = at;
     note = null;

@@ -25,8 +25,6 @@ TELEMETRY_SECRET_ENV_KEYS = (
     "LR_TELEMETRY_CHANNEL",
     "LR_TELEMETRY_ENV",
     "LR_PRIVACY_POLICY_URL",
-    "LR_PRIVACY_POLICY_URL_ZH",
-    "LR_PRIVACY_POLICY_URL_EN",
 )
 
 SENTRY_ENV_KEYS = (
@@ -119,19 +117,16 @@ def collect_build_defines(
         defines.append(f"--dart-define=LR_TELEMETRY_CHANNEL={channel}")
         defines.append(f"--dart-define=LR_TELEMETRY_ENV={telemetry_env}")
 
-    has_privacy_override = False
-    for key in ("LR_PRIVACY_POLICY_URL", "LR_PRIVACY_POLICY_URL_ZH", "LR_PRIVACY_POLICY_URL_EN"):
-        raw = env.get(key, "").strip()
-        if raw:
-            valid = _validate_http_url(key, raw)
-            defines.append(f"--dart-define={key}={valid}")
-            has_privacy_override = True
+    policy = env.get("LR_PRIVACY_POLICY_URL", "").strip()
+    if policy:
+        valid = _validate_http_url("LR_PRIVACY_POLICY_URL", policy)
+        defines.append(f"--dart-define=LR_PRIVACY_POLICY_URL={valid}")
 
     return defines, {
         "telemetry_configured": telemetry_configured,
         "has_sentry": bool(dsn),
         "has_heartbeat": bool(heartbeat_url),
-        "has_privacy_url_override": has_privacy_override,
+        "has_privacy_url_override": bool(policy),
     }
 
 

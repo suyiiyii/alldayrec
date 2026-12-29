@@ -52,8 +52,6 @@ jobs:
           LR_TELEMETRY_DSN: ${{ secrets.LR_TELEMETRY_DSN || '' }}
           LR_TELEMETRY_HEARTBEAT_URL: ${{ secrets.LR_TELEMETRY_HEARTBEAT_URL || '' }}
           LR_PRIVACY_POLICY_URL: ${{ secrets.LR_PRIVACY_POLICY_URL || '' }}
-          LR_PRIVACY_POLICY_URL_ZH: ${{ secrets.LR_PRIVACY_POLICY_URL_ZH || '' }}
-          LR_PRIVACY_POLICY_URL_EN: ${{ secrets.LR_PRIVACY_POLICY_URL_EN || '' }}
           SENTRY_URL: ${{ secrets.SENTRY_URL || '' }}
           SENTRY_ORG: ${{ secrets.SENTRY_ORG || '' }}
           SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT || '' }}

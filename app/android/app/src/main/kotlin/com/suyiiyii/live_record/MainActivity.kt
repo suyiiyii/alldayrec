@@ -112,6 +112,9 @@ class MainActivity : FlutterActivity() {
         MethodChannel(engine.dartExecutor.binaryMessenger, "live_record/recorder").setMethodCallHandler { call, result ->
             when (call.method) {
                 "start" -> {
+                    val account = UploadTarget.from(call.argument("server"), call.argument("token"))
+                    if (account == null)
+                        return@setMethodCallHandler result.error("connectionRequired", null, null)
                     if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
                         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
                     if (call.argument<String>("source") == "ble") {
@@ -121,8 +124,11 @@ class MainActivity : FlutterActivity() {
                             return@setMethodCallHandler result.error("permission", null, null)
                         }
                     }
+                    // A delayed or redelivered intent must never restore credentials cleared by logout.
+                    getSharedPreferences("recorder", MODE_PRIVATE).edit()
+                        .putString("server", account.server).putString("token", account.token).apply()
                     val i = Intent(this, RecorderService::class.java)
-                    for (k in listOf("server", "token", "device", "source")) i.putExtra(k, call.argument<String>(k))
+                    for (k in listOf("device", "source")) i.putExtra(k, call.argument<String>(k))
                     for (k in listOf("foreground", "background", "screenOff")) i.putExtra(k, call.argument<Int>(k)!!)
                     i.putExtra("archive", call.argument<Boolean>("archive") ?: true)
                     i.putExtra("nonce", System.currentTimeMillis())
@@ -146,9 +152,10 @@ class MainActivity : FlutterActivity() {
                 "upload" -> {  // pieces left from a stop, a kill or a lost network: send them without recording; not while refused
                     // and only in the foreground: that resets the day's 6 h of dataSync, from the background (with a battery
                     // exemption) every tick would start a service the system then refuses or times out again
-                    val haltedAt = getSharedPreferences("recorder", MODE_PRIVATE).getLong("haltedAt", 0L)
+                    val prefs = getSharedPreferences("recorder", MODE_PRIVATE)
+                    val haltedAt = prefs.getLong("haltedAt", 0L)
                     if (RecorderService.foregroundApp && RecorderService.slicer == null && RecorderService.uploader == null &&
-                        System.currentTimeMillis() - haltedAt >= Uploader.HALT_MS)
+                        System.currentTimeMillis() - haltedAt >= Uploader.HALT_MS && prefs.uploadTarget() != null)
                         try { startForegroundService(Intent(this, RecorderService::class.java).setAction("upload")) } catch (e: Exception) { Log.w("live-record", "upload: $e") }
                     result.success(null)
                 }
@@ -156,7 +163,7 @@ class MainActivity : FlutterActivity() {
                     // a refused one tries again (Uploader.haltedAt); with a recorder as the source no start would bring them
                     val server = call.argument<String>("server")!!; val token = call.argument<String>("token")!!
                     getSharedPreferences("recorder", MODE_PRIVATE).edit().putString("server", server).putString("token", token).remove("haltedAt").apply()
-                    RecorderService.uploader?.apply { this.server = server; this.token = token; haltedAt = 0 }
+                    RecorderService.uploader?.apply { target = UploadTarget.from(server, token); haltedAt = 0 }
                     result.success(null)
                 }
                 "status" -> result.success(RecorderService.status(File(filesDir, "chunks")))
@@ -414,6 +421,7 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
     @Volatile var tag: String? = null
     private var thread: Thread? = null
     private val sr = 16000
+    val input = MicInput(sr)
 
     // the piece being written; only the slicer thread touches these
     private var format: MediaFormat? = null
@@ -540,6 +548,7 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
             val n = rec.read(pcm, 0, pcm.size)
             if (++reads % 100 == 0) watch(rec)  // every 2 s
             if (n <= 0) continue
+            input.observe(pcm, n)
             val i = codec.dequeueInputBuffer(100_000)
             if (i >= 0) {
                 codec.getInputBuffer(i)!!.apply { clear(); put(pcm, 0, n) }

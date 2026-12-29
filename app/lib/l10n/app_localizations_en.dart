@@ -716,13 +716,41 @@ class AppLocalizationsEn extends AppLocalizations {
   String get server => 'Server';
 
   @override
-  String get serverAddress => 'Address';
+  String get serverAddress => 'Server URL';
 
   @override
-  String get serverHint => 'http://100.x.y.z:8770 or https://your.server';
+  String get connectServer => 'Connect to a server';
 
   @override
-  String get scanToSignIn => 'Scan to sign in';
+  String get connectAction => 'Connect';
+
+  @override
+  String get connectionRequired => 'Connect to a server first.';
+
+  @override
+  String get uploadsPaused => 'Uploads paused. Connect to resume.';
+
+  @override
+  String get noMicInput =>
+      'No microphone input. Check mute settings or the audio source.';
+
+  @override
+  String get invalidServer => 'Enter a valid HTTP or HTTPS URL.';
+
+  @override
+  String get tokenRequired => 'Enter your access token.';
+
+  @override
+  String get hideToken => 'Hide token';
+
+  @override
+  String get showToken => 'Show token';
+
+  @override
+  String get serverHint => 'https://example.com';
+
+  @override
+  String get scanToSignIn => 'Scan QR code';
 
   @override
   String get deviceName => 'Device name';
@@ -1465,22 +1493,22 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get consentTitle => 'Before you start';
+  String get consentTitle => 'Welcome to AllDayRec';
 
   @override
   String get consentServer =>
-      'Recordings and the app\'s logs go only to the server you set up.';
+      'Recordings and app logs go only to the server you connect to.';
 
   @override
   String get consentEngines =>
-      'That server may send the audio to the speech recognition service and the text to the language model it is configured with.';
+      'The server may use third parties to transcribe audio and analyze text.';
 
   @override
   String get consentBackground =>
-      'Once started, it keeps recording, also while the app is in the background or the screen is locked, until you stop it.';
+      'Recording continues in the background and when locked until you stop it.';
 
   @override
-  String get consentPeople => 'Tell the people around you before you record.';
+  String get consentPeople => 'Let others know before recording.';
 
   @override
   String get consentAgree => 'Agree and continue';
@@ -1493,11 +1521,11 @@ class AppLocalizationsEn extends AppLocalizations {
       'https://suyiiyii.github.io/alldayrec/en/reference/app-privacy.html';
 
   @override
-  String get micDisclosureTitle => 'Recording all the time';
+  String get micDisclosureTitle => 'Microphone access';
 
   @override
   String get micDisclosureBody =>
-      'AllDayRec uses this phone\'s microphone to record continuously: once started it keeps recording, also while the app is in the background or the screen is locked, until you stop it. Recordings go only to the server you set up.\n\nThe system asks for the microphone next.';
+      'AllDayRec uses the microphone to record, even in the background or when locked, until you stop recording. Audio goes only to the connected server.';
 
   @override
   String get micDisclosureGo => 'Continue';
@@ -1636,12 +1664,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get beanBleSlowDismiss => 'Got it';
 
   @override
-  String get telemetryConsentTitle =>
-      'Share anonymous crash & diagnostic reports';
+  String get telemetryConsentTitle => 'Share anonymous diagnostics';
 
   @override
   String get telemetryConsentBody =>
-      'Sends only stripped crash stacks and basic health diagnostics—never audio, transcripts, names, or server URLs. You can turn this off or preview the payload anytime in Settings.';
+      'Crash and performance reports exclude audio, transcripts, names and server addresses. Preview or disable in Settings.';
 
   @override
   String get telemetrySection => 'Crash & diagnostic reports';

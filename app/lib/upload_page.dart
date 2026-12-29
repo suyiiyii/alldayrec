@@ -43,7 +43,7 @@ class _UploadPageState extends State<UploadPage> {
     if (!mounted) return;
     final l = AppLocalizations.of(context);  // not before the await: initState calls this
     setState(() => st = phone);
-    if (s.token.isEmpty) return;
+    if (!s.hasUploadCredentials || s.token.isEmpty) return;
     try {
       final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
       final req = await c.getUrl(Uri.parse('${s.server}/api/status'));
@@ -119,7 +119,7 @@ class _UploadPageState extends State<UploadPage> {
         if (pending > 0 && !running && !uploading)
           Padding(
               padding: const EdgeInsets.only(top: 12),
-              child: FilledButton.icon(onPressed: Recorder.upload, icon: const Icon(Icons.cloud_upload_rounded), label: Text(l.uploadNow))),
+              child: !widget.settings.hasUploadCredentials ? Text(l.uploadsPaused) : FilledButton.icon(onPressed: Recorder.upload, icon: const Icon(Icons.cloud_upload_rounded), label: Text(l.uploadNow))),
         sectionCard(
             context,
             l.serverProcessing,

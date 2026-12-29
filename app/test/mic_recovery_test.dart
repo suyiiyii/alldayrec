@@ -66,7 +66,7 @@ void main() {
   });
 
   testWidgets('Home shows MicRecoveryBanner for interrupted live mic and invokes native resume/stop', (tester) async {
-    SharedPreferences.setMockInitialValues({'server': '', 'token': '', 'source': 'mic'});
+    SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'token': 'test', 'source': 'mic'});
     final calls = <String>[];
     Map<String, Object?> nativeStatus = {
       'running': true,
@@ -111,7 +111,7 @@ void main() {
   });
 
   testWidgets('Home shows post-kill MicRecoveryBanner and Stop clears recovery state', (tester) async {
-    SharedPreferences.setMockInitialValues({'server': '', 'token': '', 'source': 'mic'});
+    SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'token': 'test', 'source': 'mic'});
     final calls = <String>[];
     Map<String, Object?> nativeStatus = {
       'running': false,
@@ -153,7 +153,7 @@ void main() {
   testWidgets('Home post-kill Resume keeps banner and shows SnackBar when microphone permission is denied', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     try {
-      SharedPreferences.setMockInitialValues({'server': '', 'token': '', 'source': 'mic'});
+      SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'token': 'test', 'source': 'mic'});
       final calls = <String>[];
       final nativeStatus = <String, Object?>{
         'running': false,
@@ -204,7 +204,7 @@ void main() {
   testWidgets('Home post-kill Resume keeps banner and shows SnackBar when native start throws', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     try {
-      SharedPreferences.setMockInitialValues({'server': '', 'token': '', 'source': 'mic'});
+      SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'token': 'test', 'source': 'mic'});
       final calls = <String>[];
       final nativeStatus = <String, Object?>{
         'running': false,
