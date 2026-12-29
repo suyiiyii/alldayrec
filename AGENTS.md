@@ -5,6 +5,14 @@ AllDayRec（`suyiiyii/alldayrec`）是开源、自部署的全天录音与个人
 - **Codex / OMP / pi / Antigravity**：自动读取根目录 `AGENTS.md`（OMP 与 pi 在同目录优先加载 `AGENTS.md`，不会重复注入 `CLAUDE.md`）。
 - **Claude Code**：通过相对软链 `CLAUDE.md -> AGENTS.md` 读取本文件，并继续独立叠加开发者本机的本地私有配置。
 
+## 开发入口
+
+先定位所改的业务对象，再看对应的当前实现和回归用例。目标设计与已发布能力分开维护。
+
+- [目标架构](docs/ARCHITECTURE.md) 给出模块职责、依赖方向和故障恢复边界。新增写入路径前，先找已有的业务入口。
+- [领域模型](docs/DOMAIN.md) 定义实体身份、归属、修订和删除。改动采集、转写、对话、人物或记忆时，用其中的场景验收。
+- [当前数据流](docs/explanation/architecture.md)、[对象与处理循环](docs/explanation/domain-model.md)、[存储格式](docs/reference/data.md) 和运行代码描述现状。迁移中以测试证明新旧行为的差异，分批同步中英文使用文档。
+
 ## 原则文档（按需读取，每篇 ≤70 行）
 
 改动涉及产品方向、界面文案、数据建模或安全边界时，先读对应原则文档：
