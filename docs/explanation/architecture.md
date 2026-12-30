@@ -4,22 +4,22 @@ type: explanation
 
 # 架构与数据流
 
-AllDayRec 是一个 Python 服务器加多个客户端。音频从开源录音设备、飞书录音豆、手机 App、浏览器或导入文件进来，服务器在本机完成语音检测、固定电平校准和声纹识别，结合你自选的云端或本机 ASR 与大模型，输出 L1+S1+L2 分层对话、待办、`persona_v2` 人物档案和每日回顾；结果存进 SQLite（支持 FTS5 二元组全文检索），原音按设备和小时组织，按租户留存策略清理。
+AllDayRec 是一个 Python 服务器加多个客户端。音频从开源录音设备、安克录音豆、手机 App、浏览器或导入文件进来，服务器在本机完成语音检测、固定电平校准和声纹识别，结合你自选的云端或本机 ASR 与大模型，输出 L1+S1+L2 分层对话、待办、`persona_v2` 人物档案和每日回顾；结果存进 SQLite（支持 FTS5 二元组全文检索），原音按设备和小时组织，按租户留存策略清理。
 
-<a class="only-light" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261229c.png">
+<a class="only-light" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261230.png">
 <picture>
-  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-light-20261229c.png">
-  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、飞书录音豆、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按小时归档与原音清理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、persona_v2 与 FTS5 索引；网页/App、全文检索、远程 MCP 与命令行共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261229c.png">
+  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-light-20261230.png">
+  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、安克录音豆、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按小时归档与原音清理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、persona_v2 与 FTS5 索引；网页/App、全文检索、远程 MCP 与命令行共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261230.png">
 </picture>
 </a>
-<a class="only-dark" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-20261229c.png">
+<a class="only-dark" href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-20261230.png">
 <picture>
-  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-dark-20261229c.png">
-  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、飞书录音豆、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按小时归档与原音清理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、persona_v2 与 FTS5 索引；网页/App、全文检索、远程 MCP 与命令行共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-20261229c.png">
+  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-dark-20261230.png">
+  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、安克录音豆、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按小时归档与原音清理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、persona_v2 与 FTS5 索引；网页/App、全文检索、远程 MCP 与命令行共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-20261230.png">
 </picture>
 </a>
 
-图的可编辑源文件是 [`docs/diagrams/architecture.drawio`](https://github.com/suyiiyii/alldayrec/blob/main/docs/diagrams/architecture.drawio)（可用 draw.io 打开编辑），矢量导出位于 `assets` 分支的 `svg/architecture-{wide,narrow}-zh-{light,dark}-20261229c.svg`。
+图的可编辑源文件是 [`docs/diagrams/architecture.drawio`](https://github.com/suyiiyii/alldayrec/blob/main/docs/diagrams/architecture.drawio)（可用 draw.io 打开编辑），矢量导出位于 `assets` 分支的 `svg/architecture-{wide,narrow}-zh-{light,dark}-20261230.svg`。
 
 ## 组成部分
 

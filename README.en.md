@@ -55,7 +55,7 @@ Record every day with the devices you already have: wear an open-source recorder
 
 ---
 
-AllDayRec is an all-day recording and personal memory service that runs on your own server. Record from morning to night with your phone, an open-source BLE recorder, or a compatible recorder bean. Your server runs local voice activity detection, fixed per-device gain calibration, and local voiceprint diarization alongside your chosen cloud or local ASR and LLM—turning raw audio into live captions, an L1+L2 timeline of conversations, deduplicated to-dos and decisions, sentence-grounded `persona_v2` profiles, and daily recaps. Original audio stays under your control so every line plays back on tap, and your AI agent can search your days over MCP.
+AllDayRec is an all-day recording and personal memory service that runs on your own server. Record from morning to night with your phone, an open-source BLE recorder, or an Anker Soundcore Work. Your server runs local voice activity detection, fixed per-device gain calibration, and local voiceprint diarization alongside your chosen cloud or local ASR and LLM—turning raw audio into live captions, an L1+L2 timeline of conversations, deduplicated to-dos and decisions, sentence-grounded `persona_v2` profiles, and daily recaps. Original audio stays under your control so every line plays back on tap, and your AI agent can search your days over MCP.
 
 ## Capabilities at a Glance
 
@@ -82,12 +82,12 @@ AllDayRec is an all-day recording and personal memory service that runs on your 
 
 ## Architecture & Evolution
 
-<a href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261229c.png">
+<a href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261230.png">
 <picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-en-dark-20261229c.png">
-  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-en-light-20261229c.png">
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-dark-20261229c.png">
-  <img alt="AllDayRec system architecture: open-source BLE recorders, Feishu bean, phone apps, browser /record, and file import upload Opus chunks to the self-hosted server; the server handles hourly storage and audio retention, FireRed VAD, dual-layer ASR, ReDimNet2 voiceprints (optionally on a standalone --infer node), L1+S1+L2 Episode memory, persona_v2, and FTS5 indexing; Web/App, full-text search, remote MCP, and CLI read the same tenant store" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261229c.png">
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-en-dark-20261230.png">
+  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-en-light-20261230.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-dark-20261230.png">
+  <img alt="AllDayRec system architecture: open-source BLE recorders, Anker Soundcore Work, phone apps, browser /record, and file import upload Opus chunks to the self-hosted server; the server handles hourly storage and audio retention, FireRed VAD, dual-layer ASR, ReDimNet2 voiceprints (optionally on a standalone --infer node), L1+S1+L2 Episode memory, persona_v2, and FTS5 indexing; Web/App, full-text search, remote MCP, and CLI read the same tenant store" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-en-light-20261230.png">
 </picture>
 </a>
 
@@ -162,7 +162,7 @@ For all-day wear, connect one of these recorders:
 
 - **Open-source recorder**: build an `LR-X1` (Seeed XIAO nRF52840 Sense, built-in mic) or an `LR-P3` (Pro Micro nRF52840, nice!nano V2 compatible, hand-wired into a 3D-printed case). It records to a memory card all the time and syncs to the phone when connected; in the app you can find nearby recorders, flash or ring them (on models with a buzzer) and set aliases. Parts, wiring and case: [Recorder hardware](https://suyiiyii.github.io/alldayrec/en/reference/hardware.html), [`hardware/lr-p3/`](hardware/lr-p3/README.md), [`firmware/devkit/`](firmware/devkit/README.md).
 - **Smaller card-shaped recorder (in development)**: our own board with onboard storage, a buzzer and a button; the firmware already supports our newer in-house recorder boards. Model name, parts list and build notes will be published after first-article testing.
-- **[Feishu recorder bean D3200](https://suyiiyii.github.io/alldayrec/en/how-to/bind-recorder.html#feishu-recorder-bean)** (飞书录音豆 D3200): the Android app connects to it directly from **Add recorder**.
+- **[Anker Soundcore Work (D3200)](https://suyiiyii.github.io/alldayrec/en/how-to/bind-recorder.html#anker-soundcore-work)**: connect directly from **Add recorder** in the iPhone or Android app.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/hardware/lr-p3/renders/p3-assembled-4view.png" width="380" alt="LR-P3 open-source hand-wired recorder four-view render">
@@ -186,7 +186,7 @@ Issues and PRs are welcome: [issues](https://github.com/suyiiyii/alldayrec/issue
 
 Recording captures other people's voices. Inform participants and obtain consent as required by applicable local law (some jurisdictions require all-party consent). Your data stays on your own server; audio and text are sent only to the ASR and LLM providers you configure. See [Privacy: where your data goes](https://suyiiyii.github.io/alldayrec/en/explanation/privacy.html).
 
-Feishu and other third-party product names belong to their respective owners; this project is not affiliated with them.
+Anker, Soundcore and other third-party product names belong to their respective owners; this project is not affiliated with them.
 
 ## License
 

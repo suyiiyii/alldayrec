@@ -53,7 +53,7 @@
 
 ---
 
-AllDayRec（全天录）是一套运行在你自己服务器上的全天录音与个人记忆服务。用手机、开源蓝牙录音设备或飞书录音豆从早录到晚，服务端在本机完成语音检测、固定增益校准与声纹识别，结合你自选的云端或本地 ASR 与大模型，自动整理成带说话人的实时字幕、L1+L2 同场聚合时间线、待办与决定、`persona_v2` 人物档案和每日回顾。原始音频由你自主掌控，每句话都能点开听原声，你的 AI Agent 可通过远程 MCP 端点直接检索你的每一天。
+AllDayRec（全天录）是一套运行在你自己服务器上的全天录音与个人记忆服务。用手机、开源蓝牙录音设备或安克录音豆从早录到晚，服务端在本机完成语音检测、固定增益校准与声纹识别，结合你自选的云端或本地 ASR 与大模型，自动整理成带说话人的实时字幕、L1+L2 同场聚合时间线、待办与决定、`persona_v2` 人物档案和每日回顾。原始音频由你自主掌控，每句话都能点开听原声，你的 AI Agent 可通过远程 MCP 端点直接检索你的每一天。
 
 ## 核心能力矩阵
 
@@ -80,12 +80,12 @@ AllDayRec（全天录）是一套运行在你自己服务器上的全天录音�
 
 ## 系统架构与演进
 
-<a href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261229c.png">
+<a href="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261230.png">
 <picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-dark-20261229c.png">
-  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-light-20261229c.png">
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-20261229c.png">
-  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、飞书录音豆、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按小时归档与原音清理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、persona_v2 与 FTS5 索引；网页/App、全文检索、远程 MCP 与命令行共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261229c.png">
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-dark-20261230.png">
+  <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-narrow-zh-light-20261230.png">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-dark-20261230.png">
+  <img alt="AllDayRec 系统架构图：开源蓝牙录音硬件、安克录音豆、手机 App、浏览器直录与文件导入上传至自部署服务端；服务端完成按小时归档与原音清理、FireRed VAD、双层 ASR、ReDimNet2 声纹（可拆独立 --infer 节点）、L1+S1+L2 Episode 聚合、persona_v2 与 FTS5 索引；网页/App、全文检索、远程 MCP 与命令行共读同一份租户记忆" src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/img/architecture-wide-zh-light-20261230.png">
 </picture>
 </a>
 
@@ -160,7 +160,7 @@ cd server && uv sync && set -a && . ../.env && set +a && uv run alldayrec
 
 - **开源录音设备**：自己做的 `LR-X1`（Seeed XIAO nRF52840 Sense，板载麦克风）或 `LR-P3`（Pro Micro nRF52840，nice!nano V2 兼容版，飞线手焊并装进 3D 打印外壳）。一直往存储卡里录，连上手机就同步；在 App 里可以查找附近的设备、让它闪灯或响铃（带蜂鸣器的机型），并设置别名。零件、接线和外壳：[录音设备硬件](https://suyiiyii.github.io/alldayrec/reference/hardware.html)、[`hardware/lr-p3/`](hardware/lr-p3/README.md)、[`firmware/devkit/`](firmware/devkit/README.md)。
 - **更小的卡片式录音设备（开发中）**：自研板卡，板载存储、蜂鸣器和按键；固件已支持同系列自研录音板卡。完成首板实测后会在 Releases 和文档里公布型号、零件与复刻说明。
-- **[飞书录音豆 D3200](https://suyiiyii.github.io/alldayrec/how-to/bind-recorder.html#飞书录音豆)**：安卓 App 在「添加录音设备」里直接连接。
+- **[安克录音豆（D3200）](https://suyiiyii.github.io/alldayrec/how-to/bind-recorder.html#安克录音豆)**：在 iPhone 或安卓 App 的「添加录音设备」里直接连接。
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/hardware/lr-p3/renders/p3-assembled-4view.png" width="380" alt="LR-P3 开源手焊录音设备四视图">
@@ -184,7 +184,7 @@ cd server && uv sync && set -a && . ../.env && set +a && uv run alldayrec
 
 录音会记录周围他人的声音。请在使用前告知对话参与者，按当地法律要求取得必要同意（部分司法辖区要求所有参与方明示同意）。数据留在你自己的服务器上，音频与文本只会发送给你显式配置的语音识别与大模型服务商；完整数据去向见[隐私与数据去向](https://suyiiyii.github.io/alldayrec/explanation/privacy.html)。
 
-飞书等第三方产品名称归各自权利人所有，本项目与它们没有隶属或合作关系。
+Anker、Soundcore 等第三方产品名称归各自权利人所有，本项目与它们没有隶属或合作关系。
 
 ## 许可
 

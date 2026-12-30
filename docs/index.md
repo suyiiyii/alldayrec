@@ -27,7 +27,7 @@ hero:
       link: https://github.com/suyiiyii/alldayrec
 features:
   - title: 多端采集与开放硬件
-    details: iPhone（App Store）、Android（Google Play / APK）、浏览器直录与音频文件导入；支持开源录音设备（LR-X1 / LR-P3）与飞书录音豆实时同步。
+    details: iPhone（App Store）、Android（Google Play / APK）、浏览器直录与音频文件导入；支持开源录音设备（LR-X1 / LR-P3）与安克录音豆实时同步。
     link: /how-to/install-app
   - title: 两层转写与本地声纹
     details: 本机运行 FireRed VAD 与 ReDimNet2 声纹（纯 NumPy 聚类，可拆独立 <code>--infer</code> 节点）；云端定稿支持千问、豆包、阶跃、AssemblyAI Universal-2，也可 <code>ENGINE=local</code> 本机转写。

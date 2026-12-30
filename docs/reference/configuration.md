@@ -251,7 +251,7 @@ uv run python -m alldayrec.sounds backfill --db <副本>/live.db --recordings <�
 | `VAD_GAIN_MAX_DB` | `16` | 给 VAD 的特征最多提升多少 dB（只影响语音检测，不影响送给引擎和回放的音频）；在设备的标定偏移之后算（[电平和增益](../explanation/architecture.md#电平和增益)）；0 关闭 | `infer.py` |
 | `ASR_GAIN_MAX_DB` | `16` | 送给引擎的音频最多提升多少 dB；在设备的标定偏移之后算；0 原样送 | `squeeze.py` |
 | `DEHUM` | `1` | 读取录音设备的音频时去掉它 10 ms 周期的哼声；0 关闭 | `audio.py` |
-| `PLAY_GAIN_DB` | `12` | 网页回放和实时收听时，自家录音豆（设备名 `LR-` 开头）的音频调响这么多 dB，峰值限制在 −1 dBFS 以下，不削波；手机、飞书/安克录音豆和导入的录音不变。只影响播放，不影响存储、转写和声纹；0 关闭。登记了标定偏移（`device_gain`）的那段音频（从它的 `since_ms` 起）不再加它，回放只用偏移；等所有录音豆都登记了偏移，这一项就可以删掉 | `audio.py` |
+| `PLAY_GAIN_DB` | `12` | 网页回放和实时收听时，自家录音豆（设备名 `LR-` 开头）的音频调响这么多 dB，峰值限制在 −1 dBFS 以下，不削波；手机、安克录音豆和导入的录音不变。只影响播放，不影响存储、转写和声纹；0 关闭。登记了标定偏移（`device_gain`）的那段音频（从它的 `since_ms` 起）不再加它，回放只用偏移；等所有录音豆都登记了偏移，这一项就可以删掉 | `audio.py` |
 | `SPEAKER_LINK`、`SPEAKER_SUGGEST`、`MERGE_SUGGEST` | `0.5`、`0.6`、`0.45` | 人物页的声纹相似度阈值：并入匿名组、建议给名字、建议合并同一段对话里的两个标签 | `people.py`, `routes_speakers.py` |
 | `DIAR_ENGINE` | `legacy` | 设成 `nemotron` 后，定稿和补传会按词分配说话人。即使配置了 `INFER_URL`，[FP32 模型](./models.md)也在服务器本机运行。首次启用会下载约 399 MB 的文件，校验失败会阻止启动。置信度低时用 pyannote 复核，收尾重标时保留不同轨道的独立标签。草稿、无词时间戳的句子和推理失败的片段沿用原流程。改回 `legacy` 并重启即可关闭，不改历史字幕。 | `nemotron.py` |
 | `PERSON_EVIDENCE_TENANTS` | 空 | 启用跨日称呼确认和最近发言的租户 ID，逗号分隔。留空关闭。 | `people.py` |

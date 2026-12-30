@@ -27,7 +27,7 @@ hero:
       link: https://github.com/suyiiyii/alldayrec
 features:
   - title: Multi-source capture & open hardware
-    details: iPhone (App Store), Android (Google Play / APK), browser recording, and audio file import; live sync with open-source BLE recorders (LR-X1 / LR-P3) and Feishu recorder beans.
+    details: iPhone (App Store), Android (Google Play / APK), browser recording, and audio file import; live sync with open-source BLE recorders (LR-X1 / LR-P3) and Anker Soundcore Work.
     link: /en/how-to/install-app
   - title: Dual-layer ASR & local voiceprints
     details: In-process FireRed VAD and ReDimNet2 voiceprints (pure-NumPy clustering; optional standalone <code>--infer</code> node). Cloud finalization supports Qwen, Doubao, StepFun, and AssemblyAI Universal-2, or local <code>ENGINE=local</code>.
