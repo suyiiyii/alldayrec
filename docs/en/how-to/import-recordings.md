@@ -22,7 +22,7 @@ The sources for the third-party products are in [What AllDayRec is](../explanati
 
 ## Import on the web page
 
-1. Open the web page's Me page and tap Import recordings. In the app: Me › Device status and more › Import recordings.
+1. Open the web page's Me page and tap Import recordings. In the app: Me › Import recordings.
 
    ::: tip Android app
    In Android app 1.5.5 and earlier, Choose audio files does nothing. Import from a browser on the phone or a computer instead.

@@ -639,6 +639,10 @@ export interface Due extends TodoView {
   stale: boolean;
 }
 
+// Free space in the storage's own unit: MB under 1 GB in all (a 16 MB flash is 0.0 GB).
+export const storageText = (free = 0, total = 0) =>
+  total < 1048576 ? `${(free / 1024).toFixed(1)} MB` : `${(free / 1048576).toFixed(1)} GB`;
+
 // Short finalization windows are normal. A recorder with no pipeline has no outstanding audio.
 export const caughtUp = (d: { left_s?: number }) => (d.left_s ?? 0) < 3 * 60;
 export const delayed = (seconds?: number | null) => (seconds ?? 0) >= 10 * 60;

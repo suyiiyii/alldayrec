@@ -24,9 +24,10 @@ void main() {
         ..token = 'jwt'
         ..uploadToken = 'first';
       final flags = <bool>[];
+      final views = <Set<String>>[];
       var current = true;
       final incoming = server.first;
-      final pending = Slices.fetch(settings, stillCurrent: () => current, onClientPerf: flags.add);
+      final pending = Slices.fetch(settings, stillCurrent: () => current, onClientPerf: flags.add, onWebViews: views.add);
       final req = await incoming.timeout(const Duration(seconds: 5));
       expect(req.uri.path, '/api/client-config');
       expect(req.headers.value(HttpHeaders.authorizationHeader), 'Bearer first');
@@ -34,6 +35,7 @@ void main() {
       if (change == 'upload') settings.uploadToken = 'next';
       req.response.write(jsonEncode({
         'client_perf': true,
+        'web_views': ['records', 'saved'],
         'slice': {'foreground': 2, 'background': 3, 'screenOff': 4},
       }));
       await req.response.close();
@@ -42,11 +44,13 @@ void main() {
       if (change == 'unchanged') {
         expect(result, {'foreground': 2, 'background': 3, 'screenOff': 4});
         expect(flags, [true]);
+        expect(views, [{'records', 'saved'}]);
         expect(prefs.getBool('client_perf'), isTrue);
         expect(await Slices.cached(), result);
       } else {
         expect(result, isNull);
         expect(flags, isEmpty);
+        expect(views, isEmpty);
         expect(prefs.getBool('client_perf'), isFalse);
         expect(await Slices.cached(), {...defaultSlices, 'foreground': 5});
       }

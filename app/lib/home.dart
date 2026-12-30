@@ -17,9 +17,7 @@ import 'app_link.dart';
 import 'audio_progress.dart';
 import 'consent.dart';
 import 'connection.dart';
-import 'data_page.dart';
 import 'debug_server.dart';
-import 'find_recorders_page.dart';
 import 'l10n/app_localizations.dart';
 import 'live_summary_push.dart';
 import 'page_widgets.dart';
@@ -619,6 +617,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     });
   }
 
+  /// The views of /me the server says its pages know, for the session that asked. Not known: `records`, which every
+  /// server shows (the whole page where even that is unknown).
+  (int, Set<String>) _webViews = (-1, const {});
+  bool _knowsView(String view) => _webViews.$1 == _sessionGen && _webViews.$2.contains(view);
+
   /// Ask the server for piece lengths; a running recorder switches to them at its next piece.
   Future<void> _slices() async {
     final s = settings;
@@ -626,7 +629,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final generation = _sessionGen;
     bool current() => mounted && generation == _sessionGen && identical(settings, s) && _signedIn;
     webPerf.configure(server: s.server, auth: s.token, appVer: version);
-    final got = await Slices.fetch(s, stillCurrent: current, onClientPerf: (on) => webPerf.setEnabled(on));
+    final got = await Slices.fetch(s, stillCurrent: current, onClientPerf: (on) => webPerf.setEnabled(on),
+        onWebViews: (views) => _webViews = (generation, views));
     if (got != null && current() && running) await Recorder.slices(got);
   }
 
@@ -757,14 +761,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             final Uri? target;
             if (rawTarget != null) {
               // Require non-null URI to match the current main document so subresources can never hijack the tab.
-              final matchesCurrent = currentUri != null &&
-                  _isTrustedDocumentUri(currentUri) &&
-                  rawTarget == currentUri;
-              final matchesFallback = currentUri == null &&
-                  _isTrustedDocumentUri(fallbackDoc) &&
-                  rawTarget == fallbackDoc;
-              if (!matchesCurrent && !matchesFallback) return;
-              target = rawTarget;
+              // A request carries no fragment (/connect#ai): compare without, reload with it.
+              final doc = currentUri ?? fallbackDoc;
+              if (!_isTrustedDocumentUri(doc) || rawTarget.removeFragment() != doc!.removeFragment()) return;
+              target = doc;
             } else {
               // iOS WKWebView 3.27.0 omits both request and response.uri on HTTP errors:
               // fall back to the tab's trusted main document URL, or its tab path if uncommitted.
@@ -1178,7 +1178,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   void _open(String title, Widget body) =>
       Navigator.push(context, MaterialPageRoute(builder: (_) => Scaffold(appBar: AppBar(title: Text(title)), body: body)));
 
-  /// A web page (设备与记录 or 处理进度) in a WebView of its own, there while open;
+  /// A web page (待办, 收藏与记忆, 处理进度...) in a WebView of its own, there while open;
   /// back (the key or the app bar's arrow) closes a dialog on the page, then goes through its history, as in the tabs' WebViews.
   Future<void> _openWeb(String title, String path) async {
     final generation = _sessionGen;
@@ -1408,7 +1408,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   });
 
-  /// A switch on 设置 or 数据与偏好: kept and in effect at once; when that fails, back as it was, and it throws.
+  /// A switch on 设置: kept and in effect at once; when that fails, back as it was, and it throws.
   Future<void> _switch(String key, bool on, void Function(bool on) apply) {
     final generation = _sessionGen;
     return _sessions.serialize(() async {
@@ -1694,13 +1694,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         onSignOut: _leave,
         bothModes: _hasManagedPlugin,
       ));
-  void _openData() {
+  void _openSettings() {
     final generation = _sessionGen;
     _open(
-      AppLocalizations.of(context).dataPreferences,
-      DataPage(
+      AppLocalizations.of(context).settings,
+      SettingsPage(
         settings: settings!,
         adapter: _adapter,
+        version: version,
+        onKeepRecordings: (on) async {
+          await _switch('archive', on, (v) => settings!.archive = v);
+          if (mounted && running) _showSnack(AppLocalizations.of(context).savedNextRecording);
+        },
         onLockScreenTalk: (on) => _switch('glance', on, (v) => settings!.glance = v),
         onLanguage: (lang) {
           if (!mounted || generation != _sessionGen || !_signedIn) return;
@@ -1717,24 +1722,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
             tab?.runJavaScript(script).ignore();
           }
         },
+        onCheckUpdate: () => updates.currentState?.checkNow(version),
+        onWeb: _openWeb,
+        privacyExtra: _adapter.buildPrivacySettings(context, _uiHost()),
       ),
     );
   }
 
-  void _openSettings() => _open(
-      AppLocalizations.of(context).settings,
-      SettingsPage(
-        settings: settings!,
-        version: version,
-        onKeepRecordings: (on) async {
-          await _switch('archive', on, (v) => settings!.archive = v);
-          if (mounted && running) _showSnack(AppLocalizations.of(context).savedNextRecording);
-        },
-        onCheckUpdate: () => updates.currentState?.checkNow(version),
-        onProgress: () => _openWeb(AppLocalizations.of(context).processingProgress, '/progress'),
-      ));
-  void _openRecorder() => _open(AppLocalizations.of(context).recorder, RecorderPage(onSource: _setSource));
-  void _openFindRecorders() => _open(AppLocalizations.of(context).findRecorders, const FindRecordersPage());
+  void _openRecorder() {
+    final l = AppLocalizations.of(context);
+    _open(l.recorder, RecorderPage(onSource: _setSource,
+        onDevices: _knowsView('devices') ? () => _openWeb(l.otherDevices, '/me?view=devices') : null));
+  }
 
   Future<void> _askBeanWifi() async {
     final l = AppLocalizations.of(context), m = ScaffoldMessenger.of(context);
@@ -1815,7 +1814,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   }
 
-  /// 我的: the account, then what is used often, then the app's settings.
+  /// 我的: the account, recording, what was recorded, and the settings.
   Widget _me() {
     final l = AppLocalizations.of(context), cs = Theme.of(context).colorScheme;
     Widget entry(IconData icon, String title, VoidCallback onTap, [String? sub]) => ListTile(
@@ -1824,14 +1823,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     return ListView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 24), children: [
       accountCard(context, _adapter, _currentSession(), onTap: _openAccount),
       for (final extra in _adapter.buildMeEntries(context, _uiHost())) entry(extra.icon, extra.title, extra.onTap, extra.subtitle),
-      groupCard(context, l.groupRecording, [
+      groupCard(context, l.recordingSection, [
         entry(Icons.bluetooth_outlined, l.recorder, _openRecorder),
-        entry(Icons.radar_rounded, l.findRecorders, _openFindRecorders),
         entry(Icons.cloud_upload_outlined, l.upload, () => _open(l.upload, UploadPage(settings: settings!))),
       ]),
-      groupCard(context, l.groupRecords, [
-        entry(Icons.folder_outlined, l.deviceStatusAndMore, () => _openWeb(l.deviceStatusAndMore, '/me?view=records'), l.deviceStatusAndMoreSub),
-        entry(Icons.tune_rounded, l.dataPreferences, _openData, l.dataPreferencesSub),
+      groupCard(context, l.myContent, [
+        entry(Icons.check_circle_outline_rounded, l.todos, () => _openWeb(l.todos, '/todos')),
+        entry(Icons.star_outline_rounded, l.savedAndMemory,
+            () => _openWeb(l.savedAndMemory, _knowsView('saved') ? '/me?view=saved' : '/me?view=records')),
+        entry(Icons.file_upload_outlined, l.importRecordings, () => _openWeb(l.importRecordings, '/import')),
       ]),
       groupCard(context, l.groupGeneral, [entry(Icons.settings_outlined, l.settings, _openSettings, l.settingsSub)]),
     ]);

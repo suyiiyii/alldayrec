@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, useTemplateRef } from "vue";
 import { onBeforeRouteLeave } from "vue-router";
 import { intl, t } from "../i18n";
+import { storageText } from "../lib/api";
 import { oggOpus } from "../lib/ogg";
 import { RecordStream } from "../lib/stream";
 import { verdict } from "../lib/upload";
@@ -259,7 +260,7 @@ async function recorderState(gatt: BluetoothRemoteGATTServer) {
           ? t("record.card.none")
           : st.store
             ? t("record.card.error")
-            : t("record.card.free", { gb: (st.free_kb / 1048576).toFixed(1) });
+            : t("record.card.free", { size: storageText(st.free_kb, st.total_kb) });
   hw.value = t("record.hw", { battery, card });
   await send(`/api/device-status?device=${encodeURIComponent(target())}`, new Blob([JSON.stringify(st)], { type: "application/json" }), "application/json").catch(() => {});
 }

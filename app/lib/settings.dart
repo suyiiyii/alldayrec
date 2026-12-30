@@ -215,9 +215,11 @@ class Slices {
   }
 
   /// The server's lengths, stored; null when it cannot be asked (offline, an older server).
-  /// Also caches the tenant's optional `client_perf` flag when present.
+  /// Also caches the tenant's optional `client_perf` flag when present, and tells the views of /me the server's pages
+  /// know (none from an older server).
   static Future<Map<String, int>?> fetch(Settings s, {
     void Function(bool enabled)? onClientPerf,
+    void Function(Set<String> views)? onWebViews,
     bool Function()? stillCurrent,
   }) async {
     final server = s.server, bearer = s.effectiveUploadToken;
@@ -234,6 +236,8 @@ class Slices {
       if (!current()) return null;
       final p = await SharedPreferences.getInstance();
       if (!current()) return null;
+      final views = body['web_views'];
+      onWebViews?.call({if (views is List) ...views.whereType<String>()});
       if (body['client_perf'] is bool) {
         final on = body['client_perf'] as bool;
         await p.setBool('client_perf', on);

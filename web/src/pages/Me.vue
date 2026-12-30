@@ -24,7 +24,7 @@ import {
   type Status,
   type VoiceprintLearningState,
 } from "../lib/api";
-import { inApp } from "../lib/app";
+import { inApp, ME_VIEWS } from "../lib/app";
 import { dayLabel } from "../lib/calendar";
 import { loadRegistry, type DeviceRegistry, type RegisteredDevice } from "../lib/deviceRegistry";
 import { memoryAccess } from "../lib/memory";
@@ -35,11 +35,12 @@ import { loadStars, stars } from "../lib/stars";
 import { recentDue } from "../lib/todos";
 import { toast } from "../lib/toast";
 
-// 我的: the server (in a browser), then four groups. The app has the account, 数据与偏好 and 设置 on pages of its own: it
-// opens this page with ?view=records without them, and older apps use ?view=language for that setting alone. Devices: each with
-// audio as a status card (the details on its own page), those not in use folded. Records: the starred sentences and the
-// reported ones (a long press on a row; each opens its conversation's 原文 there, or the live page at that time while
-// the conversation goes on), memory, to-dos, imports, terms. Data and preferences: what the server keeps, AI, language
+// 我的: the server (in a browser), then three groups. The app has the account, the to-dos, the imports and 设置 on its own
+// 我的: it opens this page with ?view=saved (the starred sentences, memory, the reports) or ?view=devices alone; 1.8.0
+// uses ?view=records (devices and records) and ?view=language. Devices: each with audio as a status card (the details on
+// its own page), those not in use folded. Records: the starred sentences and the reported ones (a long press on a row;
+// each opens its conversation's 原文 there, or the live page at that time while the conversation goes on), memory,
+// to-dos, imports, terms. Settings: what the server keeps, AI, language, progress, the version
 const DEMO = import.meta.env.MODE === "demo";
 const { view } = defineProps<{ view?: string }>();
 const host = location.host;
@@ -243,7 +244,7 @@ function pick(l: Lang) {
 <template>
   <AppHeader />
   <main>
-    <h1 class="me-title">{{ t(view === "records" ? "me.records" : view === "language" ? "me.lang" : "title.me") }}</h1>
+    <h1 class="me-title">{{ t(ME_VIEWS.get(view ?? "") ?? "title.me") }}</h1>
     <!-- the online demo has no server; the app shows the account itself: here only that it cannot be reached -->
     <section v-if="!DEMO && (!inApp || offline)" class="card account" data-testid="me-server">
       <span class="face"><Icon name="globe" :size="24" /></span>
@@ -254,8 +255,8 @@ function pick(l: Lang) {
       <button v-if="offline" type="button" @click="load">{{ t("common.retry") }}</button>
     </section>
 
-    <template v-if="view !== 'language'">
-      <h2>{{ t("me.groupDevices") }}</h2>
+    <template v-if="!view || view === 'records' || view === 'devices'">
+      <h2 v-if="view !== 'devices'">{{ t("me.groupDevices") }}</h2>
       <DeviceCard
         v-for="d in recorders.recent"
         :key="d.device"
@@ -265,7 +266,7 @@ function pick(l: Lang) {
       <p v-if="status && !recorders.recent.length" class="card muted none">
         {{ t(recorders.folded ? "me.noRecent" : "me.noDevices") }}
       </p>
-      <details v-if="recorders.folded" class="other">
+      <details v-if="recorders.folded" class="other" :open="view === 'devices'">
         <summary>
           <Icon class="chev" name="chevron-right" :size="16" />{{ t("me.otherDevices", { n: recorders.folded }) }}
         </summary>
@@ -297,8 +298,9 @@ function pick(l: Lang) {
         <MeRow icon="smartphone" to="/connect" :title="t('me.connect')" :sub="t('me.connectSub')" />
         <MeRow icon="mic" to="/record" :title="t('me.record')" :sub="t('me.recordSub')" />
       </div>
-
-      <h2>{{ t("me.groupRecords") }}</h2>
+    </template>
+    <template v-if="!view || view === 'records' || view === 'saved'">
+      <h2 v-if="view !== 'saved'">{{ t("me.groupRecords") }}</h2>
       <div class="card list">
         <details class="fold">
           <summary>
@@ -323,8 +325,8 @@ function pick(l: Lang) {
           </RouterLink>
         </details>
         <MemoryShelf v-if="memoryScope !== null" :key="memoryScope" :account="memoryScope" />
-        <MeRow icon="check" to="/todos" :title="t('me.todos')" :sub="todosSub" />
-        <template v-if="!DEMO">
+        <MeRow v-if="view !== 'saved'" icon="check" to="/todos" :title="t('me.todos')" :sub="todosSub" />
+        <template v-if="!DEMO && view !== 'saved'">
           <MeRow icon="upload" to="/import" :title="t('me.import')" :sub="t('me.importSub')" />
           <MeRow icon="captions" to="/terms" :title="t('me.terms')" :sub="t('me.termsSub')" />
           <MeRow v-if="view === 'records'" icon="sparkles" to="/connect#ai" :title="t('me.ai')" :sub="t('me.aiSub')" />
@@ -353,8 +355,8 @@ function pick(l: Lang) {
       </div>
     </template>
 
-    <h2 v-if="!view">{{ t("me.groupData") }}</h2>
-    <div v-if="view !== 'records'" class="card list">
+    <h2 v-if="!view || view === 'records'">{{ t("me.groupGeneral") }}</h2>
+    <div v-if="!view || view === 'language'" class="card list">
       <template v-if="!view">
         <MeRow
           v-if="audioRetention !== null"
@@ -416,8 +418,7 @@ function pick(l: Lang) {
       </MeRow>
     </div>
 
-    <h2 v-if="view !== 'language'">{{ t("me.groupGeneral") }}</h2>
-    <div v-if="view !== 'language'" class="card list">
+    <div v-if="!view || view === 'records'" class="card list">
       <details v-if="!view" class="fold">
         <summary>
           <MeRow icon="activity" :title="t('me.advanced')">

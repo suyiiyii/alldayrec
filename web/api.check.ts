@@ -22,6 +22,7 @@ import {
   setAudioRetention,
   type DeviceStatus,
   type Row,
+  storageText,
 } from "./src/lib/api.ts";
 import { i18n } from "./src/i18n.ts";
 
@@ -55,6 +56,9 @@ assert.match(card({ at: "", store: -19, total_kb: 0, card: "foreign" }), /^无�
 assert.equal(card({ at: "", store: -19, total_kb: 0, card: "none" }), "没插卡或没插好，只能实时上传");
 assert.equal(card({ at: "", store: 0, free_kb: 15872, total_kb: 16282 }), "剩 15.5 / 15.9 MB"); // was 0.0 / 0.0 GB
 assert.equal(card({ at: "", store: 0, free_kb: 31160000, total_kb: 31162368 }), "剩 29.7 / 29.7 GB");
+assert.equal(storageText(15872, 16282), "15.5 MB"); // LR-R2C's flash: was 0.0 GB
+assert.equal(storageText(0, 16282), "0.0 MB");
+assert.equal(storageText(500000, 31162368), "0.5 GB"); // a big card nearly full stays in GB
 const expired = { hold: null, hold_expired: { reason: "stale", seconds: 1200 } } as DeviceStatus;
 assert.equal(holdLeft(expired), "补传等了 20 分钟没有进展，先定稿；之后到的更早录音会补转写");
 i18n.global.locale.value = "en";

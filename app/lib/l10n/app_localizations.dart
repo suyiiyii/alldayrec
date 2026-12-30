@@ -170,22 +170,10 @@ abstract class AppLocalizations {
   /// **'还没登录'**
   String get notSignedIn;
 
-  /// No description provided for @deviceStatusAndMore.
-  ///
-  /// In zh, this message translates to:
-  /// **'设备与记录'**
-  String get deviceStatusAndMore;
-
-  /// No description provided for @deviceStatusAndMoreSub.
-  ///
-  /// In zh, this message translates to:
-  /// **'电量、收藏、记忆、待办、导入'**
-  String get deviceStatusAndMoreSub;
-
   /// No description provided for @upload.
   ///
   /// In zh, this message translates to:
-  /// **'上传'**
+  /// **'上传与处理'**
   String get upload;
 
   /// No description provided for @about.
@@ -3146,35 +3134,11 @@ abstract class AppLocalizations {
   /// **'没能退出，请稍后重试'**
   String get signOutFailed;
 
-  /// No description provided for @groupRecording.
-  ///
-  /// In zh, this message translates to:
-  /// **'录音与设备'**
-  String get groupRecording;
-
-  /// No description provided for @groupRecords.
-  ///
-  /// In zh, this message translates to:
-  /// **'记录与数据'**
-  String get groupRecords;
-
   /// No description provided for @groupGeneral.
   ///
   /// In zh, this message translates to:
   /// **'通用'**
   String get groupGeneral;
-
-  /// No description provided for @dataPreferences.
-  ///
-  /// In zh, this message translates to:
-  /// **'数据与偏好'**
-  String get dataPreferences;
-
-  /// No description provided for @dataPreferencesSub.
-  ///
-  /// In zh, this message translates to:
-  /// **'原音留存、清除声纹、锁屏显示、网页与 AI 摘要语言'**
-  String get dataPreferencesSub;
 
   /// No description provided for @dataUnavailable.
   ///
@@ -3206,12 +3170,6 @@ abstract class AppLocalizations {
   /// **'处理进度'**
   String get processingProgress;
 
-  /// No description provided for @languageSection.
-  ///
-  /// In zh, this message translates to:
-  /// **'语言'**
-  String get languageSection;
-
   /// No description provided for @pageLanguage.
   ///
   /// In zh, this message translates to:
@@ -3227,8 +3185,92 @@ abstract class AppLocalizations {
   /// No description provided for @settingsSub.
   ///
   /// In zh, this message translates to:
-  /// **'录音、诊断、高级、检查更新、关于'**
+  /// **'录音、摘要与 AI、隐私、关于'**
   String get settingsSub;
+
+  /// No description provided for @myContent.
+  ///
+  /// In zh, this message translates to:
+  /// **'我的内容'**
+  String get myContent;
+
+  /// No description provided for @todos.
+  ///
+  /// In zh, this message translates to:
+  /// **'待办'**
+  String get todos;
+
+  /// No description provided for @savedAndMemory.
+  ///
+  /// In zh, this message translates to:
+  /// **'收藏与记忆'**
+  String get savedAndMemory;
+
+  /// No description provided for @importRecordings.
+  ///
+  /// In zh, this message translates to:
+  /// **'导入录音'**
+  String get importRecordings;
+
+  /// No description provided for @summariesAndAi.
+  ///
+  /// In zh, this message translates to:
+  /// **'摘要与 AI'**
+  String get summariesAndAi;
+
+  /// No description provided for @privacyAndData.
+  ///
+  /// In zh, this message translates to:
+  /// **'隐私与数据'**
+  String get privacyAndData;
+
+  /// No description provided for @terms.
+  ///
+  /// In zh, this message translates to:
+  /// **'热词和术语'**
+  String get terms;
+
+  /// No description provided for @termsSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'人名、公司、产品，转写和摘要照这里写'**
+  String get termsSub;
+
+  /// No description provided for @connectAi.
+  ///
+  /// In zh, this message translates to:
+  /// **'接入 AI'**
+  String get connectAi;
+
+  /// No description provided for @connectAiSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'ChatGPT、Claude Code 等'**
+  String get connectAiSub;
+
+  /// No description provided for @phoneRecording.
+  ///
+  /// In zh, this message translates to:
+  /// **'手机录音参数'**
+  String get phoneRecording;
+
+  /// No description provided for @phoneRecordingSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'设备名、切片长度'**
+  String get phoneRecordingSub;
+
+  /// No description provided for @otherDevices.
+  ///
+  /// In zh, this message translates to:
+  /// **'其他设备与日志'**
+  String get otherDevices;
+
+  /// No description provided for @otherDevicesSub.
+  ///
+  /// In zh, this message translates to:
+  /// **'以前用过的设备、电量和日志'**
+  String get otherDevicesSub;
 
   /// No description provided for @termsOfService.
   ///
@@ -3253,12 +3295,6 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'打不开应用商店，请在商店里搜索 AllDayRec'**
   String get storeOpenFailed;
-
-  /// No description provided for @lockScreenSection.
-  ///
-  /// In zh, this message translates to:
-  /// **'锁屏'**
-  String get lockScreenSection;
 
   /// No description provided for @versionAndLicenses.
   ///

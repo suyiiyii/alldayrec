@@ -27,7 +27,7 @@ the server's OpenAPI. Each description is the first sentence of the endpoint fun
 ## Not in the tables
 
 - Bodies of raw bytes, which OpenAPI does not describe: the body of `POST /api/chunks` is one whole audio file, the body of `POST /api/firmware` a firmware package.
-- What the endpoints answer: the tables give only the requests. The two used when uploading audio: `POST /api/chunks` answers `{"seconds": the piece's seconds, "slice": {…}}`, `GET /api/client-config` answers `{"slice": {…}, "client_perf": <bool>}`. `slice` holds the seconds per piece the apps cut now (`foreground`, `background`, `screenOff`); while the 实时 (Live) page `/live` is open, `background` and `screenOff` are at most `SLICE_WATCHED_S` (see [Configuration](./configuration.md)).
+- What the endpoints answer: the tables give only the requests. The two used when uploading audio: `POST /api/chunks` answers `{"seconds": the piece's seconds, "slice": {…}}`, `GET /api/client-config` answers `{"slice": {…}, "client_perf": <bool>, "web_views": [<the views `/me?view=` knows>]}`. `slice` holds the seconds per piece the apps cut now (`foreground`, `background`, `screenOff`); while the 实时 (Live) page `/live` is open, `background` and `screenOff` are at most `SLICE_WATCHED_S` (see [Configuration](./configuration.md)).
 - `GET /ws`: a WebSocket on which the server pushes the tenant's updates to the web pages.
 - `GET /api/ask/voice/ws`: a WebSocket that hears a spoken question while it is said. The page sends binary messages (16 kHz mono int16 PCM, little-endian, a block about every 0.1 s) and `{"type": "end"}` when the user lets go (optionally with `diag`: the microphone's rate, frames, levels and such, for the server log only, never the sound), or just closes the socket to drop it (the close reason goes to the log and the calls table); the server pushes `{"type": "partial", "text"}` (the words so far), then one `{"type": "final", "text"}` (empty when nothing was heard) or `{"type": "error", "error"}`, and closes. 60 seconds of audio at most.
 - The web app's own routes (`/`, `/live`, `/conversations` and so on) and `/assets/*`: see [Web pages and app settings](./web-and-app.md).
@@ -187,7 +187,7 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | What the apps ask on start and while recording: piece lengths per app state (the server changes them without a new build; short pieces in front make drafts quick, long ones in the background save requests) and whether opt-in client profiling (client_perf) is enabled for this tenant. | — |
+| `GET` | What the apps ask on start and while recording: piece lengths per app state (the server changes them without a new build; short pieces in front make drafts quick, long ones in the background save requests), whether opt-in client profiling (client_perf) is enabled for this tenant, and the views of /me this server's pages know (web_views). | — |
 
 ### `/api/app-setup`
 

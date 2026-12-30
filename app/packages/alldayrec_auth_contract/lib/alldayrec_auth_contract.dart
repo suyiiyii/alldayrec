@@ -197,8 +197,11 @@ abstract class AccountAuthAdapter {
   /// Without one the page offers a plain sign-out.
   Widget? buildAccountSettingsSection(BuildContext context, AccountUiHost host) => null;
 
-  /// Optional privacy/compliance/account-deletion slot on the Account page, below the account card.
+  /// Optional account-deletion slot on the Account page, below the account card.
   Widget? buildPrivacyExtension(BuildContext context, AccountUiHost host) => null;
+
+  /// Optional privacy settings of the provider (a region declaration) in Settings, below what the server keeps.
+  Widget? buildPrivacySettings(BuildContext context, AccountUiHost host) => null;
 
   /// Optional extra entries under the Me tab's account card (empty in self-hosted mode).
   List<AccountMeEntry> buildMeEntries(BuildContext context, AccountUiHost host) => const [];

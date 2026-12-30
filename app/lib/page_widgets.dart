@@ -43,7 +43,7 @@ Widget sectionCard(BuildContext context, String title, Widget child, {Widget? he
       ));
 }
 
-/// A named group of rows (我的, 账号, 数据与偏好, 设置): the name over one card, a line between the rows.
+/// A named group of rows (我的, 账号, 设置): the name over one card, a line between the rows.
 Widget groupCard(BuildContext context, String title, List<Widget> rows, {Key? key}) {
   final t = Theme.of(context), cs = t.colorScheme;
   return Column(key: key, crossAxisAlignment: CrossAxisAlignment.stretch, children: [

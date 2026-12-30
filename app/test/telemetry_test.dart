@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:live_record/account_auth.dart';
 import 'package:live_record/consent.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/settings.dart';
@@ -586,7 +587,8 @@ void main() {
         supportedLocales: AppLocalizations.supportedLocales,
         locale: const Locale('zh'),
         home: Scaffold(body: SettingsPage(
-            settings: Settings(), version: '1.0.0+1', onKeepRecordings: (_) async {}, onCheckUpdate: () {}, onProgress: () {})),
+            settings: Settings(), version: '1.0.0+1', adapter: SelfHostedAuthAdapter(), onKeepRecordings: (_) async {},
+            onLockScreenTalk: (_) async {}, onLanguage: (_) {}, onCheckUpdate: () {}, onWeb: (_, _) {})),
       ));
       await tester.pumpAndSettle();
 

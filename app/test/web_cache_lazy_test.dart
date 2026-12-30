@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -6,9 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:live_record/account_auth.dart';
-import 'package:live_record/data_page.dart';
 import 'package:live_record/home.dart';
 import 'package:live_record/l10n/app_localizations.dart';
+import 'package:live_record/settings_page.dart';
 import 'package:live_record/web_skeleton.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 // webview_flutter's transitive platform interface (keeps pubspec.lock untouched)
@@ -483,7 +484,7 @@ void main() {
     WebViewPlatform.instance = views;
     SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'token': 'tok-a'});
     _mockRecorder(tester);
-    tester.view.physicalSize = const Size(390, 1400);
+    tester.view.physicalSize = const Size(390, 2400);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(const MaterialApp(
@@ -501,23 +502,72 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     await tap('Live');
     await tap('Me');
-    await tap('Data and preferences');
-    final notify = tester.widget<DataPage>(find.byType(DataPage)).onLanguage;
+    await tap('Settings');
+    final notify = tester.widget<SettingsPage>(find.byType(SettingsPage)).onLanguage;
     notify('zh');
     await tester.pump();
     final scripts = views.jsCalls.where((s) => s.contains('app-language'));
     expect(scripts.length, greaterThanOrEqualTo(2));
     expect(scripts.every((s) => s.contains('localStorage.lang = "zh"')), isTrue);
     expect(views.loadedUris.any((url) => url.path == '/me'), isFalse);
-    await tester.pageBack();
-    await tester.pumpAndSettle();
-    await tap('Settings');
     expect(find.text('Advanced'), findsOneWidget);
     await tap('Progress');
     expect(views.loadedUris.last.path, '/progress');
     expect(find.widgetWithText(AppBar, 'Progress'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('a server that names its views: only the starred part of /me opens, and the recorder page leads to the devices',
+      (tester) async {
+    final views = RecordingWebViews();
+    WebViewPlatform.instance = views;
+    final previous = HttpOverrides.current;
+    HttpOverrides.global = null;  // real sockets: flutter_test answers every request with 400
+    addTearDown(() => HttpOverrides.global = previous);
+    final server = (await tester.runAsync(() => HttpServer.bind(InternetAddress.loopbackIPv4, 0)))!;
+    var asked = false;
+    server.listen((r) {
+      asked |= r.uri.path == '/api/client-config';
+      r.response.write(r.uri.path == '/api/client-config'
+          ? '{"slice":{"foreground":1,"background":20,"screenOff":60},"web_views":["records","language","saved","devices"]}' : '{}');
+      r.response.close();
+    });
+    SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:${server.port}', 'token': 'tok-a'});
+    _mockRecorder(tester);
+    tester.view.physicalSize = const Size(390, 2400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(const MaterialApp(
+      home: Home(),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: Locale('en'),
+    ));
+    await tester.pump();
+    for (var i = 0; i < 100 && !asked; i++) {  // the page's futures run on pumps, the sockets' outside
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.pump(const Duration(milliseconds: 10));
+    }
+    expect(asked, isTrue);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
+    await tester.pump();
+    Future<void> tap(String label) async {
+      await tester.tap(find.text(label).last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+    await tap('Me');
+    await tap('Starred and memory');
+    expect(views.loadedUris.last.queryParameters['view'], 'saved');
+    await tester.pageBack();
+    await tester.pump(const Duration(seconds: 1));
+    await tap('Recorder');
+    await tap('Other devices and logs');
+    expect(views.loadedUris.last.queryParameters['view'], 'devices');
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 5));
+    await tester.runAsync(() => server.close(force: true));
   });
 
   testWidgets('_openWeb (/me) shows LoadFailed on offline error, retries, recovers after background termination, and cleans up on pop',
@@ -536,10 +586,10 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
 
-    // Open Me -> Device status and more (/me modal WebView)
+    // Open Me -> Starred and memory (/me modal WebView; a server that names no views: 1.8.0's records)
     await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
     await tester.pump();
-    await tester.tap(find.widgetWithText(ListTile, 'Devices and records'));
+    await tester.tap(find.widgetWithText(ListTile, 'Starred and memory'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
 
@@ -554,7 +604,7 @@ void main() {
     channel.onMessageReceived(const JavaScriptMessage(message: 'title:'));
     await tester.pump();
     await tester.pump();
-    expect(find.widgetWithText(AppBar, 'Devices and records'), findsOneWidget);
+    expect(find.widgetWithText(AppBar, 'Starred and memory'), findsOneWidget);
 
     // 1. Offline error before first finish -> LoadFailed appears (not stuck on skeleton)
     meCtrl.delegate!.onWebResourceError!(const WebResourceError(
@@ -978,6 +1028,43 @@ void main() {
     await tester.pump();
     expect(views.loadedUris, hasLength(1));
 
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 5));
+  });
+
+  testWidgets('Android 401 on a page opened at an anchor: the request has none, the reload keeps it', (tester) async {
+    final views = RecordingWebViews();
+    final adapter = _TestProvider();
+    WebViewPlatform.instance = views;
+    SharedPreferences.setMockInitialValues({});
+    _mockRecorder(tester);
+    tester.view.physicalSize = const Size(390, 2400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(MaterialApp(
+      home: Home(authAdapter: adapter),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: const Locale('en'),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    for (final label in ['Me', 'Settings', 'Connect AI']) {
+      await tester.tap(find.text(label).last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+    final page = Uri.parse('https://example.invalid/connect#ai');
+    expect(views.loadedUris.last, page);
+    final before = views.loadedUris.length;
+    views.controllers.last.delegate!.onHttpError!(HttpResponseError(
+      request: WebResourceRequest(uri: page.removeFragment()),
+      response: const WebResourceResponse(uri: null, statusCode: 401),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(views.loadedUris.length, before + 1);
+    expect(views.loadedUris.last, page);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 5));
   });

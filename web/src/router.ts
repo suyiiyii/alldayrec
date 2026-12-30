@@ -1,7 +1,7 @@
 import { watch } from "vue";
 import { createRouter, createWebHashHistory, createWebHistory } from "vue-router";
 import { i18n, t } from "./i18n";
-import { inApp, setModalTitle } from "./lib/app";
+import { inApp, ME_VIEWS, setModalTitle } from "./lib/app";
 import { personPage } from "./lib/people";
 import { toast } from "./lib/toast";
 
@@ -21,7 +21,7 @@ export const router = createRouter({
     {
       path: "/me",
       component: () => import("./pages/Me.vue"),
-      props: (route) => ({ view: route.query.view }),
+      props: ({ query }) => ({ view: ME_VIEWS.has(String(query.view)) ? query.view : undefined }), // an unknown one: all
       meta: { title: "title.me" },
     },
     {
@@ -92,10 +92,7 @@ export const router = createRouter({
   ],
 });
 router.beforeEach((to) => {
-  if (to.path === "/me") {
-    if (to.query.view === "records") to.meta.title = "me.records";
-    if (to.query.view === "language") to.meta.title = "me.lang";
-  }
+  if (to.path === "/me") to.meta.title = ME_VIEWS.get(String(to.query.view)) ?? "title.me";
   if (to.path === "/connect" && to.hash === "#ai") to.meta.title = "me.ai";
 });
 // meta.title: the page's title in locales/*.json, again when the language changes

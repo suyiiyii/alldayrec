@@ -537,7 +537,7 @@ void main() {
     await tester.pumpAndSettle();
   });
 
-  testWidgets('DataPage lock-screen switch on -> off -> on notifies push bridge and clears on off', (tester) async {
+  testWidgets('Settings lock-screen switch on -> off -> on notifies push bridge and clears on off', (tester) async {
     const host = 'https://data.example.invalid';
     final owner = Settings.glanceOwnerKey(server: host, token: 'tokD', authMode: 'selfHosted')!;
     SharedPreferences.setMockInitialValues({});
@@ -582,10 +582,10 @@ void main() {
     ));
     await tester.pumpAndSettle();
 
-    // Navigate to Me tab -> Data & Preferences -> toggle lock-screen talk ON -> OFF -> ON.
+    // Navigate to Me tab -> Settings -> toggle lock-screen talk ON -> OFF -> ON.
     await tester.tap(find.text('Me').last);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Data and preferences').last);
+    await tester.tap(find.text('Settings').last);
     await tester.pumpAndSettle();
 
     nativeCalls.clear();
@@ -623,7 +623,7 @@ void main() {
   });
 
   for (final id in ['sample-id', null]) {
-    testWidgets('Managed DataPage lock-screen switch enforces owner consistency, accountId=$id', (tester) async {
+    testWidgets('Managed Settings lock-screen switch enforces owner consistency, accountId=$id', (tester) async {
       SharedPreferences.setMockInitialValues({});
       final adapter = _ManagedTestAdapter(id);
       final bridge = LiveSummaryPushBridge.instance;
@@ -654,7 +654,7 @@ void main() {
         home: Home(authAdapter: adapter),
       ));
       await tester.pumpAndSettle();
-      for (final label in ['Me', 'Data and preferences']) {
+      for (final label in ['Me', 'Settings']) {
         await tester.tap(find.text(label).last);
         await tester.pumpAndSettle();
       }

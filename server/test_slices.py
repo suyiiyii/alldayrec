@@ -30,6 +30,8 @@ def test_slices(tmp_path, monkeypatch):
         assert cond()
 
     assert cfg() == NORMAL and up() == {"seconds": 2.0, "slice": NORMAL}
+    views = c.get("/api/client-config").json()["web_views"]
+    assert {"records", "language"} <= set(views), "1.8.0 opens these two without asking"
     with c.websocket_connect("/ws") as w:
         w.send_json({"type": "watch", "wake": True, "live": False})  # 今天's live card
         until(lambda: t.watch_until > time.time())

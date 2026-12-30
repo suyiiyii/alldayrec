@@ -1,5 +1,6 @@
 // node --experimental-strip-types router.check.ts: People links and recovery from stale chunks (#327).
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createServer } from "vite-plus";
 
 const assigned: string[] = [];
@@ -79,12 +80,17 @@ try {
   assert.equal(router.resolve(people.fullPath).query.person, name);
   for (const [path, title] of [
     ["/me?view=records", "设备与记录"], ["/me?view=language", "网页与 AI 摘要语言"],
+    ["/me?view=saved", "收藏与记忆"], ["/me?view=devices", "其他设备与日志"], ["/me?view=later", "我的"],
     ["/me", "我的"], ["/connect#ai", "接入 AI"], ["/connect", "连接手机"],
     ["/record", "网页录音"], ["/progress", "处理进度"],
   ]) {
     await router.push(path);
     assert.equal(document.title, title);
   }
+  // the app opens a view alone only where the server names it
+  const { ME_VIEWS } = await server.ssrLoadModule("/src/lib/app.ts");
+  const named = /^WEB_VIEWS = \((.*)\)$/m.exec(readFileSync("../server/alldayrec/routes_upload.py", "utf8"))![1]!;
+  assert.deepEqual(JSON.parse(`[${named}]`), [...ME_VIEWS.keys()]);
   await router.push("/device/LR-N4-0001").catch(() => {});
   assert.deepEqual(assigned, ["/device/LR-N4-0001"], "the page is loaded anew at the log's URL");
   // loaded anew and the chunk still fails: no second reload, no loop

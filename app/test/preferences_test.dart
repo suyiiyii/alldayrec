@@ -1,4 +1,4 @@
-// 设置 and 数据与偏好's switches (kept and told to the native side, or back as they were), and leaving an account whose
+// 设置's switches (kept and told to the native side, or back as they were), and leaving an account whose
 // recorder does not stop.
 import 'dart:convert';
 
@@ -9,10 +9,10 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:live_record/account_auth.dart';
 import 'package:live_record/account_page.dart';
-import 'package:live_record/data_page.dart';
 import 'package:live_record/home.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/settings.dart';
+import 'package:live_record/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 // ignore: depend_on_referenced_packages
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
@@ -70,7 +70,7 @@ void main() {
   testWidgets('the lock screen switch is kept and told to the native side, on, off and on', (tester) async {
     SharedPreferences.setMockInitialValues(signedIn);
     native = idle;
-    await open(tester, ['Me', 'Data and preferences']);
+    await open(tester, ['Me', 'Settings']);
     calls.clear();
     final kept = <bool?>[];
     for (var i = 0; i < 3; i++) {
@@ -88,7 +88,7 @@ void main() {
   testWidgets('a native side that refuses the lock screen switch: it goes back everywhere and says so', (tester) async {
     SharedPreferences.setMockInitialValues(signedIn);
     native = (call) => call.method == 'glance' && (call.arguments as Map)['on'] == true ? throw PlatformException(code: 'x') : idle(call);
-    await open(tester, ['Me', 'Data and preferences']);
+    await open(tester, ['Me', 'Settings']);
     calls.clear();
     await tester.tap(find.byKey(const Key('lock_screen_talk_switch')));
     await tester.pumpAndSettle();
@@ -99,12 +99,12 @@ void main() {
     await close(tester);
   });
 
-  for (final (row, key, was) in [('Data and preferences', 'lock_screen_talk_switch', false), ('Settings', 'settings_keep_recordings_switch', true)]) {
-    testWidgets('$row: a switch that cannot be written goes back and says so', (tester) async {
+  for (final (key, was) in [('lock_screen_talk_switch', false), ('settings_keep_recordings_switch', true)]) {
+    testWidgets('$key: a switch that cannot be written goes back and says so', (tester) async {
       SharedPreferences.setMockInitialValues({});
       SharedPreferencesStorePlatform.instance = _FullDisk({for (final e in signedIn.entries) 'flutter.${e.key}': e.value});
       native = idle;
-      await open(tester, ['Me', row]);
+      await open(tester, ['Me', 'Settings']);
       calls.clear();
       await tester.tap(find.byKey(Key(key)));
       await tester.pumpAndSettle();
@@ -116,6 +116,9 @@ void main() {
   }
 
   testWidgets('one of the two server settings missing: only that one is asked for again', (tester) async {
+    tester.view.physicalSize = const Size(390, 2400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
     final asked = <String>[];
     var up = false;
     final api = AccountPrivacyApi(client: MockClient((req) async {
@@ -127,7 +130,8 @@ void main() {
     await tester.pumpWidget(MaterialApp(
         localizationsDelegates: AppLocalizations.localizationsDelegates, supportedLocales: AppLocalizations.supportedLocales,
         locale: const Locale('en'),
-        home: Scaffold(body: DataPage(
+        home: Scaffold(body: SettingsPage(
+            version: '1', onKeepRecordings: (_) async {}, onCheckUpdate: () {}, onWeb: (_, _) {},
             settings: Settings()..server = 'https://example.invalid'..token = 'test',
             adapter: SelfHostedAuthAdapter(), onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: api))));
     await tester.pumpAndSettle();

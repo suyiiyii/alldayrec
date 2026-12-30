@@ -57,6 +57,9 @@ SLICE_FOREGROUND_S = int(os.environ.get("SLICE_FOREGROUND_S", "1"))   # the apps
 SLICE_BACKGROUND_S = int(os.environ.get("SLICE_BACKGROUND_S", "20"))  # ... in the background             (drafts ~8 s vs ~13 s at 5 s)
 SLICE_SCREEN_OFF_S = int(os.environ.get("SLICE_SCREEN_OFF_S", "60"))  # ... screen off (Android)
 SLICE_WATCHED_S = int(os.environ.get("SLICE_WATCHED_S", "2"))  # ... at most this in both while /live is open
+# the parts of /me an app can open alone (?view=, the web's lib/app.ts ME_VIEWS). 1.8.0 opens records and language
+# without asking: keep both.
+WEB_VIEWS = ("records", "language", "saved", "devices")
 
 
 def slices() -> dict:
@@ -433,10 +436,11 @@ async def upgrades(device: str, since: str):
 @router.get("/api/client-config")
 async def client_config():
     """What the apps ask on start and while recording: piece lengths per app state (the server changes them without
-    a new build; short pieces in front make drafts quick, long ones in the background save requests) and whether
-    opt-in client profiling (client_perf) is enabled for this tenant. The lengths now (slices()), shortened while the
-    live page is open, the same as /api/chunks answers: the app's poll never undoes them."""
-    return {"slice": slices(), "client_perf": T().client_perf}
+    a new build; short pieces in front make drafts quick, long ones in the background save requests), whether
+    opt-in client profiling (client_perf) is enabled for this tenant, and the views of /me this server's pages know
+    (web_views). The lengths now (slices()), shortened while the live page is open, the same as /api/chunks answers:
+    the app's poll never undoes them."""
+    return {"slice": slices(), "client_perf": T().client_perf, "web_views": WEB_VIEWS}
 
 
 @router.get("/api/app-setup")

@@ -424,10 +424,13 @@ try {
     const { root, app } = await open(new URLSearchParams(search).get("view") ?? undefined);
     const words = text(root);
     app.unmount();
-    return { words, rows: ["me.stars", "me.ai", "me.about", "me.lang", "me.retention", "me.groupData", "me.advanced", "me.records"].filter((k) => words.includes(t(k))) };
+    return { words, rows: ["me.stars", "me.ai", "me.about", "me.lang", "me.retention", "me.groupGeneral", "me.advanced", "me.records", "me.todos", "me.reports", "me.noDevices"].filter((k) => words.includes(t(k))) };
   };
-  assert.deepEqual((await at("?view=records")).rows, ["me.stars", "me.ai", "me.about", "me.records"]);
+  const some = (r: string[]) => r.filter((k) => k !== "me.noDevices");
+  assert.deepEqual(some((await at("?view=records")).rows), ["me.stars", "me.ai", "me.about", "me.groupGeneral", "me.records", "me.todos", "me.reports"]);
   assert.deepEqual((await at("?view=language")).rows, ["me.lang"]);
+  assert.deepEqual((await at("?view=saved")).rows, ["me.stars", "me.reports"]);
+  assert.deepEqual(some((await at("?view=devices")).rows), []);  // the device cards only
   assert.ok((await at("")).rows.includes("me.advanced"));
 } finally {
   await server.close();
