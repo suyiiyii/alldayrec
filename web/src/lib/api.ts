@@ -660,8 +660,9 @@ export const card = (h: RecorderStatus) =>
             ? t("api.card.error")
             : h.total_kb
               ? t("api.card.free", {
-                  free: ((h.free_kb ?? 0) / 1048576).toFixed(1),
-                  total: (h.total_kb / 1048576).toFixed(1),
+                  free: ((h.free_kb ?? 0) / (h.total_kb < 1048576 ? 1024 : 1048576)).toFixed(1),
+                  total: (h.total_kb / (h.total_kb < 1048576 ? 1024 : 1048576)).toFixed(1),
+                  unit: h.total_kb < 1048576 ? "MB" : "GB", // a 16 MB flash is 0.0 GB
                 })
               : "—";
 
