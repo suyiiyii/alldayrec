@@ -175,3 +175,11 @@ def test_routes():
 
 def test_middleware():
     assert [m.cls.__name__ for m in server.app.user_middleware] == ["Tenants", "Requests"]
+
+
+def test_progress_routes():
+    paths = {"/api/status", "/api/events", "/api/calls", "/api/perf", "/api/perf/client", "/ws"}
+    assert {(m, p) for m, p, _ in flat(server.app.routes) if p in paths | {"/api/log", "/api/metrics"}} == {
+        ("GET", "/api/status"), ("GET", "/api/events"), ("GET", "/api/calls"), ("WS", "/ws"),
+        ("GET", "/api/perf"), ("GET", "/api/perf/client"), ("POST", "/api/perf/client"),
+    }

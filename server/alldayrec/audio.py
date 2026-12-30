@@ -1141,6 +1141,7 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
         nonlocal waiting
         if waiting != p["start_ms"]:
             waiting = p["start_ms"]
+            log.warning("audio paused at %s: %s", waiting, "storage unreachable" if unreachable else "file missing")
             ws.note(f"{device}：对象存储读不到 {p['path']}，已暂停在这里；恢复后自动继续" if unreachable else
                     f"{device}：音频文件 {p['path']} 缺失，已暂停在这里；文件补上后自动继续", "warn")
         with idle(device, True):
@@ -1212,12 +1213,15 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
                         reason = "无进展" if isinstance(exc, subprocess.TimeoutExpired) else "失败"
                         decode_failures += 1
                         if decode_failures >= DECODE_ATTEMPTS:
+                            log.warning("audio paused at %s after %d decode failures: %s", p["start_ms"], decode_failures, type(exc).__name__)
                             ws.note(f"{device}：音频解码连续 {DECODE_ATTEMPTS} 次{reason}，已暂停；请检查文件后重启服务器", "error")
                             # Keep the piece queued, without skipping audio or letting
                             # lasting() restart the same failing decode forever. A server
                             # restart retries from finalized progress with a fresh budget.
                             with idle(device, edge_s is None):
                                 await anyio.sleep_forever()
+                        log.warning("audio decode at %s failed (%d/%d): %s, retry in 60 s",
+                                    p["start_ms"], decode_failures, DECODE_ATTEMPTS, type(exc).__name__)
                         ws.note(f"{device}：音频解码{reason}，60 s 后重试（{decode_failures}/{DECODE_ATTEMPTS}）", "warn")
                         with idle(device, edge_s is None):
                             await anyio.sleep(60)

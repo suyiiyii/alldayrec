@@ -115,8 +115,40 @@ def convert(data, render=instant):
     return out
 
 
+def managed_view(data, parent=None):
+    """Project stored and live results without changing objects shared with the pipeline."""
+    if isinstance(data, list):
+        return [managed_view(v, parent) for v in data]
+    if not isinstance(data, dict):
+        return data
+    summary = parent == "summary" or data.get("type") == "summary" or ("conversation" in data and "status" in data)
+    out = {}
+    for k, v in data.items():
+        if k in ("engine", "commit", "usage", "prompt_version") or (parent == "processing" and k == "diarization"):
+            continue
+        if k == "model" and parent != "hw":
+            if not summary:
+                continue
+            # The conversation page distinguishes a generated summary from a short recording by truthiness.
+            v = "managed" if v else v
+        elif k == "error" and summary and v:
+            v = ("[resummarize_failed] 重新生成失败，已保留原摘要" if str(v).startswith("[resummarize_failed]")
+                 else "[llm_failed] 摘要生成失败，请稍后重试")
+        elif k == "calls" and "answer" in data:
+            v = []
+        elif isinstance(v, (list, dict)):
+            # Device-log status rows are recorder reports too, without a wrapping hw key.
+            hardware = k == "status" and "events" in data and "audio" in data
+            v = managed_view(v, "hw" if hardware else k)
+        out[k] = v
+    return out
+
+
 class ProtocolJSON(JSONResponse):
     def render(self, content):
+        from alldayrec import auth  # offline time conversion does not require the server
+        if auth.hide_operator_diagnostics():
+            content = managed_view(content)
         return super().render(convert(content) if utc.get() else content)
 
 
