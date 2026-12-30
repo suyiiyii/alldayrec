@@ -261,6 +261,176 @@ def test_paused_worker_can_exit_on_drain(model, monkeypatch):
         owner = tenant.T()
         monkeypatch.setattr(owner, "processing_policy", lambda _: False)
         owner.draining = True
-        with anyio.fail_after(5), pytest.raises(RuntimeError, match="tenant draining"):
+        with anyio.fail_after(5), pytest.raises(tenant.TenantDraining):
             await tenant.wait_processing()
     anyio.run(scenario)
+
+
+def test_paused_sibling_does_not_cancel_summary_worker(model, monkeypatch):
+    owner = tenant.T()
+    notified = []
+
+    async def notify(c, res):
+        assert owner.active_batches == 1
+        notified.append(c["id"])
+
+    monkeypatch.setattr(summaries.push_dispatch, "emit_for_summary", notify)
+
+    async def run():
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(summaries.summary_worker)
+                await anyio.wait_all_tasks_blocked()
+                core.queue_summary(db.conversation(CID))
+                await model.started(1)
+                owner.processing_policy = lambda _: False
+                owner.summaries[0].send_nowait(db.conversation(CID))
+                while not owner.drain_requested.statistics().tasks_waiting:
+                    await anyio.sleep(0.01)
+                owner.draining = True
+                owner.drain_requested.set()
+                await anyio.wait_all_tasks_blocked()
+                assert owner.active_batches == 1
+                await model.finish(0)
+                assert notified == [CID] and owner.active_batches == 0
+                assert not any(e["kind"] == "error" for e in owner.events)
+                tg.cancel_scope.cancel()
+    anyio.run(run)
+
+
+@pytest.mark.parametrize("paused", [True, False])
+def test_drain_on_last_summary_attempt_keeps_pending(model, monkeypatch, paused):
+    owner = tenant.T()
+    attempts = []
+
+    async def retry(delay):
+        return True
+
+    async def attempt(c, tags):
+        attempts.append(c["id"])
+        if len(attempts) == 4:
+            owner.draining = True
+            owner.drain_requested.set()
+            if paused:
+                owner.processing_policy = lambda _: False
+                await tenant.wait_processing()
+        raise ValueError("synthetic model error")
+
+    monkeypatch.setattr(tenant, "retry_when_active", retry)
+    monkeypatch.setattr(summaries, "summarize", attempt)
+
+    async def run():
+        core.queue_summary(db.conversation(CID))
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(summaries.summarize_loop)
+            with anyio.fail_after(3):
+                while len(attempts) < 4 or owner.active_batches:
+                    await anyio.sleep(0.01)
+            assert db.summary(CID)["status"] == "pending"
+            assert not model.pushes and owner.active_batches == 0
+            tg.cancel_scope.cancel()
+    anyio.run(run)
+
+
+@pytest.mark.parametrize("when", ["before", "during", "cancel", "error"])
+def test_drain_counts_background_gate_through_resolution(model, monkeypatch, when):
+    owner = tenant.T()
+    owner.todo_gate = "on"
+    evaluating, release, resolving, finish = (anyio.Event() for _ in range(4))
+
+    async def evaluate(c, expected_revision):
+        evaluating.set()
+        await release.wait()
+        if when == "error":
+            raise ValueError("synthetic gate failure")
+        return []
+
+    async def resolve(c):
+        resolving.set()
+        await finish.wait()
+
+    monkeypatch.setattr(summaries.todo_gate, "evaluate", evaluate)
+    monkeypatch.setattr(summaries, "resolve_todos", resolve)
+
+    async def run():
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(summaries.summary_worker)
+                await anyio.wait_all_tasks_blocked()
+                core.queue_summary(db.conversation(CID))
+                await model.started(1)
+                if when == "before":
+                    owner.draining = True
+                    owner.drain_requested.set()
+                await model.finish(0)
+                await evaluating.wait()
+                assert db.summary(CID)["status"] == "done"
+                assert owner.active_batches == 1
+                if when != "before":
+                    owner.draining = True
+                    owner.drain_requested.set()
+                if when != "cancel":
+                    release.set()
+                    await resolving.wait()
+                    assert owner.active_batches == 1
+                    finish.set()
+                    await anyio.wait_all_tasks_blocked()
+                    assert owner.active_batches == 0
+                tg.cancel_scope.cancel()
+            assert owner.active_batches == 0
+    anyio.run(run)
+
+
+def test_gate_start_failure_releases_both_batches(model, monkeypatch):
+    owner = tenant.T()
+    owner.todo_gate = "shadow"
+
+    class ClosedGroup:
+        def start_soon(self, *args):
+            assert owner.active_batches == 2
+            raise RuntimeError("group closed")
+
+    async def summarize(c, tags):
+        return db.summary(CID)
+
+    monkeypatch.setattr(summaries, "summarize", summarize)
+
+    async def run():
+        owner.summaries[0].send_nowait(db.conversation(CID))
+        with pytest.raises(RuntimeError, match="group closed"):
+            await summaries.summarize_loop(ClosedGroup())
+        assert owner.active_batches == 0
+    anyio.run(run)
+
+
+def test_summary_backoff_parks_after_releasing_batch(model, monkeypatch):
+    owner = tenant.T()
+    owner.processing_policy = lambda _: True
+    exited = anyio.Event()
+
+    async def attempt(c, tags):
+        raise ValueError("synthetic model error")
+
+    async def worker():
+        try:
+            await summaries.summarize_loop()
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(summaries, "summarize", attempt)
+
+    async def run():
+        core.queue_summary(db.conversation(CID))
+        with anyio.fail_after(3):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(worker)
+                while not owner.drain_requested.statistics().tasks_waiting:
+                    await anyio.sleep(0.01)
+                assert owner.active_batches == 1
+                owner.draining = True
+                owner.drain_requested.set()
+                await anyio.wait_all_tasks_blocked()
+                assert owner.active_batches == 0 and not exited.is_set()
+                assert db.summary(CID)["status"] == "pending"
+                tg.cancel_scope.cancel()
+    anyio.run(run)

@@ -185,6 +185,8 @@ async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=
             e = threads.first(e)  # stepfun and volc run parts of a call side by side: their error as before
             db.add_call(kind, name, device, round((time.perf_counter() - t) * 1000), failure(e), len(x) / SR, attempts.sent_seconds(name, len(xs)),
                         operation=operation, attempts=attempts)
+            if isinstance(e, tenant.TenantDraining):
+                raise e  # preserve the handoff signal even inside a provider task group
             if not isinstance(e, Exception):  # cancelled: no fallback
                 raise
             log.warning("asr %s: %.0f of %.0f s sent, failed after %.1f s: %r", name, len(xs) / SR, len(x) / SR, time.perf_counter() - t, e)

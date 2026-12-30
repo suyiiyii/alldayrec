@@ -60,11 +60,9 @@ async def summarize(c: dict, tags: list[str]) -> dict:
 async def summarize_loop(gate_tg=None):
     while True:
         c = await T().summaries[1].receive()
-        # A worker can already be waiting on receive when its account pauses.
-        await tenant.wait_processing()
+        # A queued summary remains pending in the database during handoff.
+        await tenant.wait_processing(park_on_drain=True)
         owner = T()
-        if owner.draining:
-            await anyio.sleep_forever()  # pending summary is durable
         owner.active_batches += 1
         generation = c.get("_summary_generation")
         try:
@@ -85,7 +83,11 @@ async def summarize_loop(gate_tg=None):
                 try:
                     res = await summarize(c, list(tag_counts())[:60])
                     break
+                except tenant.TenantDraining:
+                    raise
                 except Exception as e:  # HTTP errors, timeouts, a reply that is not JSON
+                    if owner.draining:
+                        raise tenant.TenantDraining from e
                     if generation is not None and generation != T().summary_generations.get(c["id"]):
                         break
                     log.warning("summary %s failed: %r", c["id"], e)
@@ -93,10 +95,12 @@ async def summarize_loop(gate_tg=None):
                         c.pop("via_live", None)  # the last try takes the plain summary
                     res = {"conversation": c["id"], "status": "failed", "error": repr(e)[:300]}
                     if delay and not await tenant.retry_when_active(delay):
-                        return  # leave the pending record for recovery after handoff
+                        raise tenant.TenantDraining
             # No await between these guards and the write, including fallback/cleanup side effects.
             if generation is not None and generation != T().summary_generations.get(c["id"]):
                 continue
+            if owner.draining and res["status"] == "failed":
+                raise tenant.TenantDraining
             if db.resolve_conversation(c["id"]) != c["id"] or db.kv(f"conversation_revision:{c['id']}") != revision:
                 continue
             old = db.summary(c["id"])
@@ -161,9 +165,15 @@ async def summarize_loop(gate_tg=None):
                 should_gate = todo_gate.on() and todo_gate.has_ungated(c["id"], res.get("todos"))
                 if should_gate:
                     run_resolve_after = todo_gate.active()
-                    bg_tg = T().tg or gate_tg
+                    bg_tg = owner.tg or gate_tg
                     if bg_tg is not None:
-                        bg_tg.start_soon(_gate_background, dict(c), revision, run_resolve_after)
+                        # Reserve before scheduling so the parent cannot drop the count to zero.
+                        owner.active_batches += 1
+                        try:
+                            bg_tg.start_soon(_gate_background, dict(c), revision, run_resolve_after, owner)
+                        except BaseException:
+                            owner.active_batches -= 1
+                            raise
                     else:
                         await _gate_background(dict(c), revision, run_resolve_after)
                     if not run_resolve_after:
@@ -180,10 +190,14 @@ async def summarize_loop(gate_tg=None):
                         except Exception as e:
                             log.warning("profile %s failed: %r", p, e)
 
+        except tenant.TenantDraining:
+            pass  # keep the pending record for recovery
         finally:
             owner.active_batches -= 1
             if c.get("_late"):
-                T().late_queued.discard(c["id"])
+                owner.late_queued.discard(c["id"])
+        if owner.draining:
+            await anyio.sleep_forever()
 
 
 async def name_hints(c: dict, media: set[str]):
@@ -225,7 +239,15 @@ def _gate_sem() -> anyio.Semaphore:
     return t.todo_gate_sem
 
 
-async def _gate_background(c: dict, revision, run_resolve: bool):
+async def _gate_background(c: dict, revision, run_resolve: bool, owner: tenant.Tenant | None = None):
+    try:
+        await _run_gate(c, revision, run_resolve)
+    finally:
+        if owner is not None:
+            owner.active_batches -= 1
+
+
+async def _run_gate(c: dict, revision, run_resolve: bool):
     """Independent background task for todo_gate so it never blocks summary workers.
     Bounded per tenant by TODO_GATE_CONCURRENCY so simultaneous summary completions do not pile up LLM calls.
     In 'on' mode, runs resolve_todos(c) after Gate finishes so folded items stay out of #347 todo_auto."""

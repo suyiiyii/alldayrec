@@ -300,7 +300,7 @@ async def hold(limit: anyio.CancelScope):
 async def processor():
     late_store.recover()
     while True:
-        await tenant.wait_processing()  # before claiming a span or consuming a retry
+        await tenant.wait_processing(park_on_drain=True)  # before claiming a span or consuming a retry
         r = compute.REMOTE
         # INFER_URL, the service failing (or unchecked since start): no claim, so no try spent and no ASR paid for a
         # span that would only wait; claimed once it answers (up() asks /health as the backoff allows)
@@ -332,6 +332,9 @@ async def processor():
                 T().late_pace = [*T().late_pace[-9:], (sum(b - a for a, b in json.loads(span["ranges"])), max(took, 0.001))]
         except Exception as e:
             e = threads.first(e)
+            if isinstance(e, tenant.TenantDraining):
+                late_store.stopped(span, handoff=True)
+                continue
             if isinstance(e, store.Unreachable):  # STORAGE=s3, the store down: not a try; again once it may be back
                 late_store.unreachable(span)
             else:
@@ -343,4 +346,5 @@ async def processor():
             raise
         finally:
             owner.active_batches -= 1
-        late_store.queue_summaries()
+        if not owner.draining:
+            late_store.queue_summaries()

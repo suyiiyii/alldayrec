@@ -179,9 +179,9 @@ async def pipeline(device: str):
     async def feed():
         """The device's audio stream into the final layer's segmenter, the next stretch only while not full()."""
         nonlocal waiting
-        await tenant.wait_processing()
+        await tenant.wait_processing(park_on_drain=True)
         async for t, x in audio.stream(device, st.done_to, spent=fcost):
-            await tenant.wait_processing()
+            await tenant.wait_processing(park_on_drain=True)
             while full():
                 waiting = True
                 await anyio.sleep(0.1)
@@ -197,9 +197,9 @@ async def pipeline(device: str):
         """The draft layer's own stream: the device's newest DRAFT_BACK_S of audio, whatever the final layer is busy
         with. A backlog (a phone back after hours offline sends them at once) is skipped here and finalized in order
         by the final layer; fed through feed(), drafts waited until it was all final (10-06: hours)."""
-        await tenant.wait_processing()
+        await tenant.wait_processing(park_on_drain=True)
         async for t, x in audio.stream(device, None, edge_s=DRAFT_BACK_S, spent=dcost):
-            await tenant.wait_processing()
+            await tenant.wait_processing(park_on_drain=True)
             st.edge_end = t + dt.timedelta(seconds=len(x) / SR)
             with perf.timed(dcost, "vad_ms"):
                 try:
@@ -862,6 +862,8 @@ async def pipeline(device: str):
                             await jobs[0]["done"].wait()
                         continue
                     j = jobs[0]
+                    if isinstance(j.get("error"), tenant.TenantDraining):
+                        return  # join later preparations without committing past this window
                     if not await finish(j):
                         if not await tenant.retry_when_active(j.pop("retry_wait", FINAL_RETRY_S)):
                             # Wait for outstanding submissions before returning from the task group.
@@ -981,6 +983,8 @@ async def pipeline(device: str):
             _assign_anon_speakers(segs, draft_anon_map)
         except Exception as e:
             e = threads.first(e)
+            if isinstance(e, tenant.TenantDraining):
+                await anyio.sleep_forever()
             log.warning("%s draft pass failed: %r", device, e)
             st.draft = {"error": str(e)[:200]}
             return False
@@ -1075,7 +1079,7 @@ async def pipeline(device: str):
                 continue
             if not drafting():
                 continue
-            await tenant.wait_processing()
+            await tenant.wait_processing(park_on_drain=True)
             catch_up("实时流，")
             base = max(dseg.audio_base, dseg.sample_at(st.draft_to))
             if dseg.samples <= base:

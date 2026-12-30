@@ -642,3 +642,60 @@ def test_bridge_does_not_name_an_old_anonymous_speaker(store):
                       {A: {"Existing": E1}, B: {"S1": E1}})
     assert db.resolve_conversation(B) == A
     assert db.conn().execute("SELECT speaker FROM sentences WHERE id='f500'").fetchone()[0].startswith("S")
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_paused_drain_preserves_late_retry_budget(store, monkeypatch, claimed):
+    owner = T()
+    span(0, 20)
+    # Prior outages have used the separate allowance for unplanned stops.
+    db.conn().execute("UPDATE late_spans SET tries=2, stops=3")
+    queued = []
+    monkeypatch.setattr(late.compute, "REMOTE", None)
+    monkeypatch.setattr(late_store, "queue_summaries", lambda: queued.append(True))
+
+    async def process(s):
+        assert claimed and s["tries"] == 3
+        owner.processing_policy = lambda _: False
+        await tenant.wait_processing()
+
+    monkeypatch.setattr(late, "process", process)
+    if not claimed:
+        owner.processing_policy = lambda _: False
+
+    async def run():
+        with anyio.fail_after(3):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(late.processor)
+                while not owner.drain_requested.statistics().tasks_waiting:
+                    await anyio.sleep(0.01)
+                assert owner.active_batches == int(claimed)
+                owner.draining = True
+                owner.drain_requested.set()
+                await anyio.wait_all_tasks_blocked()
+                assert owner.active_batches == 0 and not queued
+                assert db.conn().execute("SELECT status, tries FROM late_spans").fetchone()[:] == ("waiting", 2)
+                tg.cancel_scope.cancel()
+    anyio.run(run)
+
+
+def test_late_completion_during_drain_does_not_queue_summaries(store, monkeypatch):
+    span(0, 20)
+    queued = []
+
+    async def process(s):
+        db.conn().execute("UPDATE late_spans SET status='done' WHERE id=?", (s["id"],))
+        T().draining = True
+        T().drain_requested.set()
+
+    monkeypatch.setattr(late, "process", process)
+    monkeypatch.setattr(late.compute, "REMOTE", None)
+    monkeypatch.setattr(late_store, "queue_summaries", lambda: queued.append(True))
+
+    async def run():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(late.processor)
+            await anyio.wait_all_tasks_blocked()
+            assert T().draining and not queued and T().active_batches == 0
+            tg.cancel_scope.cancel()
+    anyio.run(run)

@@ -6,10 +6,12 @@ import time
 
 import anyio
 import numpy as np
+import pytest
 
 from alldayrec import core
 from alldayrec import db
 from alldayrec import device_pipeline
+from alldayrec import tenant
 from alldayrec import voiceprint_backfill
 from alldayrec.segmenter import Segmenter
 from test_backlog import DEVICE, SR, hear, heard, rig, save, st, tone, wav
@@ -191,13 +193,18 @@ def test_handoff_waits_for_committed_asr(tmp_path, monkeypatch):
     anyio.run(run)
 
 
-def test_failed_asr_is_not_resubmitted_during_drain(tmp_path, monkeypatch):
+@pytest.mark.parametrize("paused", [False, True])
+def test_failed_asr_is_not_resubmitted_during_drain(tmp_path, monkeypatch, paused):
     from alldayrec.tenant import T
     attempts = []
     async def engine(x, partial=None):
         attempts.append(1)
         T().draining = True
         T().drain_requested.set()
+        if paused:
+            T().processing_policy = lambda _: False
+            async with anyio.create_task_group() as providers:
+                providers.start_soon(tenant.wait_processing)
         raise RuntimeError("provider unavailable")
     rig(tmp_path, monkeypatch, engine)
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 120)
@@ -210,5 +217,55 @@ def test_failed_asr_is_not_resubmitted_during_drain(tmp_path, monkeypatch):
                 while not attempts or T().active_batches:
                     await anyio.sleep(.05)
                 assert attempts == [1]
+                assert db.kv(f"finalized_to:{DEVICE}") is None
+                if paused:
+                    assert not any(e["kind"] == "error" for e in T().events)
+                tg.cancel_scope.cancel()
+    anyio.run(run)
+
+
+def test_paused_edge_feed_does_not_cancel_final(tmp_path, monkeypatch):
+    from alldayrec.tenant import T
+    started, release = anyio.Event(), anyio.Event()
+
+    async def engine(x, partial=None):
+        started.set()
+        await release.wait()
+        return heard(x)
+
+    rig(tmp_path, monkeypatch, engine)
+    owner = T()
+    t0 = dt.datetime.fromtimestamp(round(time.time()) - 180)
+    save(t0, wav(np.concatenate([np.zeros(SR, np.int16), tone(1, 3), np.zeros(56*SR, np.int16)])))
+    end = core.iso(t0 + dt.timedelta(seconds=60))
+    db.put_kv(f"end_at:{DEVICE}", end)
+    stream = device_pipeline.audio.stream
+
+    async def streams(*args, **kwargs):
+        if "edge_s" in kwargs:
+            await started.wait()
+            owner.processing_policy = lambda _: False
+            yield t0, np.zeros(SR, np.int16)
+        else:
+            async for chunk in stream(*args, **kwargs):
+                yield chunk
+
+    monkeypatch.setattr(device_pipeline.audio, "stream", streams)
+
+    async def run():
+        with anyio.fail_after(10):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(device_pipeline.pipeline, DEVICE)
+                while not owner.drain_requested.statistics().tasks_waiting:
+                    await anyio.sleep(0.01)
+                owner.draining = True
+                owner.drain_requested.set()
+                await anyio.wait_all_tasks_blocked()
+                assert owner.active_batches == 1
+                release.set()
+                while owner.active_batches:
+                    await anyio.sleep(0.01)
+                assert len(db.sentences(core.iso(t0), end, source=DEVICE)) == 1
+                assert not any(e["kind"] == "error" for e in owner.events)
                 tg.cancel_scope.cancel()
     anyio.run(run)

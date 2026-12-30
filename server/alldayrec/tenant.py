@@ -233,15 +233,26 @@ async def processing_request():
         _interactive.reset(previous)
 
 
-async def wait_processing():
-    """Keep background work pending and cancellable. A foreground request gets an immediate refusal."""
+class TenantDraining(Exception):
+    """A paused submission must give its batch back for handoff."""
+
+
+async def wait_processing(*, park_on_drain: bool = False):
+    """Park idle workers without cancelling siblings. Counted batches must unwind instead."""
     if _interactive.get():
         await require_processing()
         return
     while not await processing_allowed():
-        if T().draining:
-            raise RuntimeError("tenant draining while processing paused")
-        await anyio.sleep(2)
+        owner = T()
+        if not owner.draining:
+            with anyio.move_on_after(2):
+                await owner.drain_requested.wait()
+        if owner.draining:
+            if not park_on_drain:
+                raise TenantDraining
+            break
+    if park_on_drain and T().draining:
+        await anyio.sleep_forever()
 
 
 async def retry_when_active(delay: float) -> bool:
