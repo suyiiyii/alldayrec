@@ -460,6 +460,38 @@ try {
   }
   assert.ok(toasted.n > calm);
   switching.unmount();
+  // a refusal that comes after the view was left is not said there; back on the devices they are asked for again
+  let refuse: (() => void) | undefined;
+  globalThis.fetch = async (input) => {
+    asked.push(String(input));
+    if (!String(input).startsWith("/api/devices")) return okFetch(input);
+    await new Promise<void>((resolve) => (refuse = resolve));
+    return new Response("", { status: 503 });
+  };
+  const leaving = renderer.createApp({ render: () => h(MePage, { view: viewed.value }) });
+  leaving.component("RouterLink", link);
+  viewed.value = "devices";
+  leaving.mount(node("root"));
+  await tick();
+  const said = toasted.n;
+  viewed.value = "saved";
+  await tick();
+  refuse!();
+  await tick();
+  assert.equal(toasted.n, said, "a late refusal of another view");
+  asked.length = 0;
+  viewed.value = "devices";
+  await tick();
+  assert.deepEqual(came(), ["/api/devices"]);
+  refuse!();
+  await tick();
+  assert.equal(toasted.n, said + 1, "one of this view");
+  sockets.at(-1)!.onopen!(); // asked once more, and the page closed before the answer
+  await tick();
+  leaving.unmount();
+  refuse!();
+  await tick();
+  assert.equal(toasted.n, said + 1, "a closed page");
 } finally {
   await server.close();
 }

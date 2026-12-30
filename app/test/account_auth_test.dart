@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,32 +15,6 @@ import 'package:live_record/session_controller.dart';
 import 'package:live_record/settings.dart';
 import 'package:live_record/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-
-class _ClearingLog extends StatefulWidget {
-  final ValueListenable<bool> clearing;
-  final ValueChanged<bool> heard;
-  const _ClearingLog(this.clearing, this.heard, {super.key});
-  @override
-  State<_ClearingLog> createState() => _ClearingLogState();
-}
-
-class _ClearingLogState extends State<_ClearingLog> {
-  void _hear() => widget.heard(widget.clearing.value);
-  @override
-  void initState() {
-    super.initState();
-    widget.clearing.addListener(_hear);
-  }
-
-  @override
-  void dispose() {
-    widget.clearing.removeListener(_hear);
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => const Text('region');
-}
 
 class _FakeManagedAdapter extends AccountAuthAdapter {
   AccountSession? _session;
@@ -143,7 +116,7 @@ class _FakeManagedAdapter extends AccountAuthAdapter {
       );
 
   @override
-  Widget? buildPrivacySettings(BuildContext context, AccountUiHost host, {required ValueListenable<bool> clearing}) =>
+  Widget? buildPrivacySettings(BuildContext context, AccountUiHost host) =>
       const Text('Region', key: Key('fake_managed_privacy_settings'));
 
   @override
@@ -310,7 +283,10 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     var currentRetention = 90;
     var deleteCalled = 0, deleteWorks = true;
+    Completer<void>? held;
     final clears = <(bool, int)>[];  // what the provider's section hears, and the requests made by then
+    final adapter = SelfHostedAuthAdapter(), busy = adapter.consentBusy;
+    busy.addListener(() => clears.add((busy.value, deleteCalled)));
     final lockScreen = <bool>[];
     final languages = <String>[];
     final pages = <(String, String)>[];
@@ -343,6 +319,7 @@ void main() {
         }
         if (req.url.path == '/api/voiceprints' && req.method == 'DELETE') {
           deleteCalled++;
+          await held?.future;
           return http.Response(jsonEncode({'ok': true}), deleteWorks ? 200 : 503);
         }
         return http.Response('not found', 404);
@@ -361,7 +338,7 @@ void main() {
       tester.view.resetDevicePixelRatio();
     });
 
-    await tester.pumpWidget(MaterialApp(
+    Widget page() => MaterialApp(
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       supportedLocales: AppLocalizations.supportedLocales,
       locale: const Locale('en'),
@@ -372,14 +349,15 @@ void main() {
           onKeepRecordings: (_) async {},
           onCheckUpdate: () {},
           onWeb: (title, path) => pages.add((title, path)),
-          privacyExtra: (clearing) => _ClearingLog(clearing, (on) => clears.add((on, deleteCalled)), key: const Key('extra')),
-          adapter: SelfHostedAuthAdapter(),
+          privacyExtra: const Text('region', key: Key('extra')),
+          adapter: adapter,
           onLockScreenTalk: (on) async => lockScreen.add(on),
           onLanguage: languages.add,
           privacyApi: api,
         ),
       ),
-    ));
+    );
+    await tester.pumpWidget(page());
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('data_unavailable')), findsNothing);
     expect(find.byKey(const Key('retention_chip_forever')), findsOneWidget);
@@ -410,6 +388,31 @@ void main() {
     await tester.tap(find.byKey(const Key('confirm_clear_voiceprints_button')));
     await tester.pumpAndSettle();
     expect(clears, [(true, 1), (false, 2)]);
+    // one at a time with the provider's save, also one that began while the question was open
+    final clear = find.byKey(const Key('clear_voiceprints_tile'));
+    await tester.tap(clear);
+    await tester.pumpAndSettle();
+    busy.value = true;
+    await tester.tap(find.byKey(const Key('confirm_clear_voiceprints_button')));
+    await tester.pump(const Duration(seconds: 1));
+    expect(deleteCalled, 2);
+    expect(tester.widget<ListTile>(clear).onTap, isNull);
+    busy.value = false;
+    await tester.pumpAndSettle();
+    // a clear outlives its page: the next one waits for it
+    held = Completer<void>();
+    await tester.tap(clear);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('confirm_clear_voiceprints_button')));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(page());
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.widget<ListTile>(clear).onTap, isNull);
+    held.complete();
+    await tester.pumpAndSettle();
+    expect(deleteCalled, 3);
+    expect(tester.widget<ListTile>(clear).onTap, isNotNull);
     await tester.tap(find.byKey(const Key('lock_screen_talk_switch')));
     await tester.pumpAndSettle();
     expect(lockScreen, [true]);

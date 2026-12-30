@@ -1724,7 +1724,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         },
         onCheckUpdate: () => updates.currentState?.checkNow(version),
         onWeb: _openWeb,
-        privacyExtra: (clearing) => _adapter.buildPrivacySettings(context, _uiHost(), clearing: clearing),
+        privacyExtra: _adapter.buildPrivacySettings(context, _uiHost()),
       ),
     );
   }

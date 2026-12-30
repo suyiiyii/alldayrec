@@ -92,12 +92,16 @@ const reports = ref<Report[]>([]);
 // what the page asks for once, and the views that show it ("" is the whole page): a part that fails is asked for again
 // at the next retry or reconnect
 type Part = [views: string[], load: () => Promise<unknown>];
+let gone = false;
+onBeforeUnmount(() => (gone = true));
+const shown = (views: string[]) => !gone && views.includes(view ?? "");
+const DEVICES = ["", "records", "devices"];
 const missing = new Set<Part>([
-  [["", "records", "devices"], async () => {
+  [DEVICES, async () => {
     try {
       registry.value = await loadRegistry();
     } catch (e) {
-      toast(e instanceof Error ? e.message : String(e));
+      if (shown(DEVICES)) toast(e instanceof Error ? e.message : String(e)); // not over another view by now
       throw e;
     }
   }],
@@ -111,7 +115,7 @@ if (!DEMO) {
 }
 function fill() {
   for (const part of [...missing]) {
-    if (!part[0].includes(view ?? "")) continue;
+    if (!shown(part[0])) continue;
     missing.delete(part);
     part[1]().catch(() => missing.add(part));
   }
