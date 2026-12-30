@@ -1,7 +1,7 @@
 // node --experimental-strip-types progress.check.ts: historical imports have audio progress, live recorders lag.
 import assert from "node:assert/strict";
 import { createServer } from "vite-plus";
-import { h, nextTick } from "vue";
+import { h, nextTick, ref } from "vue";
 import { compilePage, node, renderer, text, type Node } from "./checkPage.ts";
 import { i18n } from "./src/i18n.ts";
 import { caughtUp, delayed, type DeviceStatus, type Row } from "./src/lib/api.ts";
@@ -424,11 +424,74 @@ try {
     const { root, app } = await open(new URLSearchParams(search).get("view") ?? undefined);
     const words = text(root);
     app.unmount();
-    return { words, rows: ["me.stars", "me.ai", "me.about", "me.lang", "me.retention", "me.groupData", "me.advanced", "me.records"].filter((k) => words.includes(t(k))) };
+    return { words, rows: ["me.stars", "me.ai", "me.about", "me.lang", "me.retention", "me.groupGeneral", "me.advanced", "me.records", "me.todos", "me.reports", "me.noDevices"].filter((k) => words.includes(t(k))) };
   };
-  assert.deepEqual((await at("?view=records")).rows, ["me.stars", "me.ai", "me.about", "me.records"]);
+  const some = (r: string[]) => r.filter((k) => k !== "me.noDevices");
+  assert.deepEqual(some((await at("?view=records")).rows), ["me.stars", "me.ai", "me.about", "me.groupGeneral", "me.records", "me.todos", "me.reports"]);
   assert.deepEqual((await at("?view=language")).rows, ["me.lang"]);
+  assert.deepEqual((await at("?view=saved")).rows, ["me.stars", "me.reports"]);
+  assert.deepEqual(some((await at("?view=devices")).rows), []);  // the device cards only
   assert.ok((await at("")).rows.includes("me.advanced"));
+  // each view asks for its own parts only: the devices' refusal is no toast over the starred sentences
+  const { toasted } = await server.ssrLoadModule("/src/lib/toast.ts");
+  const calm = toasted.n;
+  globalThis.fetch = async (input) => {
+    asked.push(String(input));
+    return String(input).startsWith("/api/devices") ? new Response("", { status: 503 }) : okFetch(input);
+  };
+  const all = ["/api/devices", "/api/todos/due", "/api/reports", "/api/stars", "/api/audio-retention", "/api/voiceprints/state"];
+  const came = () => all.filter((p) => asked.some((path) => path.startsWith(p)));
+  const viewed = ref("saved");
+  asked.length = 0;
+  const switching = renderer.createApp({ render: () => h(MePage, { view: viewed.value }) });
+  switching.component("RouterLink", link);
+  switching.mount(node("root"));
+  await tick();
+  assert.deepEqual(came(), ["/api/reports", "/api/stars"]);
+  sockets.at(-1)!.onopen!(); // a reconnect: nothing of another view either
+  await tick();
+  assert.ok(!came().includes("/api/devices"));
+  assert.equal(toasted.n, calm);
+  for (const [view, parts] of [["language", []], ["devices", ["/api/devices"]], ["records", ["/api/devices", "/api/todos/due"]]] as const) {
+    asked.length = 0;
+    viewed.value = view; // what it lacks is asked for now, what came is not again
+    await tick();
+    assert.deepEqual(came(), parts, view);
+  }
+  assert.ok(toasted.n > calm);
+  switching.unmount();
+  // a refusal that comes after the view was left is not said there; back on the devices they are asked for again
+  let refuse: (() => void) | undefined;
+  globalThis.fetch = async (input) => {
+    asked.push(String(input));
+    if (!String(input).startsWith("/api/devices")) return okFetch(input);
+    await new Promise<void>((resolve) => (refuse = resolve));
+    return new Response("", { status: 503 });
+  };
+  const leaving = renderer.createApp({ render: () => h(MePage, { view: viewed.value }) });
+  leaving.component("RouterLink", link);
+  viewed.value = "devices";
+  leaving.mount(node("root"));
+  await tick();
+  const said = toasted.n;
+  viewed.value = "saved";
+  await tick();
+  refuse!();
+  await tick();
+  assert.equal(toasted.n, said, "a late refusal of another view");
+  asked.length = 0;
+  viewed.value = "devices";
+  await tick();
+  assert.deepEqual(came(), ["/api/devices"]);
+  refuse!();
+  await tick();
+  assert.equal(toasted.n, said + 1, "one of this view");
+  sockets.at(-1)!.onopen!(); // asked once more, and the page closed before the answer
+  await tick();
+  leaving.unmount();
+  refuse!();
+  await tick();
+  assert.equal(toasted.n, said + 1, "a closed page");
 } finally {
   await server.close();
 }

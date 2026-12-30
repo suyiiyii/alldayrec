@@ -10,6 +10,15 @@ export const inApp = platformOf(navigator.userAgent);
 // there, the page says to open it in a browser (导出原文, 导出音频)
 export const foreignWebView = (ua: string, channel: boolean) => !!platformOf(ua) && !channel;
 
+// The parts of 我的 the app opens alone (/me?view=) and their titles, as the server tells the app (routes_upload.py
+// WEB_VIEWS). records and language are 1.8.0's: that app opens them without asking.
+export const ME_VIEWS = new Map([
+  ["records", "me.records"],
+  ["language", "me.lang"],
+  ["saved", "me.saved"],
+  ["devices", "me.devices"],
+]);
+
 // Where an AI answer can be reported (Google Play: apps with AI-generated content take reports in the app): an app built
 // with LR_REPORT_EMAIL adds ` AllDayRecReport/<the address, URI-encoded>` after its mark; none (a browser, the other
 // builds) or not an address: no report link

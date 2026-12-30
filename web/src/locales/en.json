@@ -662,6 +662,8 @@
     "connect": "Connect a phone",
     "connectSub": "Scan with the app to sign in to this server",
     "records": "Devices and records",
+    "saved": "Starred and memory",
+    "devices": "Other devices and logs",
     "advanced": "Advanced",
     "progressSub": "How far transcription and summaries are, AI calls and the system log",
     "ai": "Connect AI",
@@ -701,7 +703,6 @@
     "noDevices": "No device has recorded yet",
     "groupDevices": "Devices and capture",
     "groupRecords": "Records and memory",
-    "groupData": "Data and preferences",
     "groupGeneral": "Settings",
     "connected": "Connected · server version {commit}",
     "unreachable": "Can't reach the server",
@@ -1160,7 +1161,7 @@
       "usb": "Card in USB drive mode",
       "none": "No card",
       "error": "Card error",
-      "free": "{gb} GB free on the card"
+      "free": "{size} free on the card"
     },
     "hw": "Battery {battery}% · {card}",
     "dropped": "Bluetooth dropped, reconnecting",

@@ -136,6 +136,8 @@ void main() {
     ));
     await tester.pumpAndSettle();
 
+    await tester.scrollUntilVisible(find.text('查找周边录音豆'), 200);  // only here since it left 我的
+    await tester.scrollUntilVisible(find.text('蓝牙受限，约 0.67×'), -200);
     expect(find.text('蓝牙受限，约 0.67×'), findsOneWidget);
     final cta = find.descendant(of: find.byType(BeanSlowBanner), matching: find.text('Wi‑Fi 快传'));
     expect(cta, findsOneWidget);

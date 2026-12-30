@@ -48,13 +48,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get notSignedIn => '还没登录';
 
   @override
-  String get deviceStatusAndMore => '设备与记录';
-
-  @override
-  String get deviceStatusAndMoreSub => '电量、收藏、记忆、待办、导入';
-
-  @override
-  String get upload => '上传';
+  String get upload => '上传与处理';
 
   @override
   String get about => '关于';
@@ -1779,19 +1773,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get signOutFailed => '没能退出，请稍后重试';
 
   @override
-  String get groupRecording => '录音与设备';
-
-  @override
-  String get groupRecords => '记录与数据';
-
-  @override
   String get groupGeneral => '通用';
-
-  @override
-  String get dataPreferences => '数据与偏好';
-
-  @override
-  String get dataPreferencesSub => '原音留存、清除声纹、锁屏显示、网页与 AI 摘要语言';
 
   @override
   String get dataUnavailable => '留存或声纹设置暂时读不到：服务器连不上，或版本较旧。';
@@ -1809,16 +1791,55 @@ class AppLocalizationsZh extends AppLocalizations {
   String get processingProgress => '处理进度';
 
   @override
-  String get languageSection => '语言';
-
-  @override
   String get pageLanguage => '网页与 AI 摘要语言';
 
   @override
   String get pageLanguageHelp => '仅更改网页和 AI 摘要的语言，App 原生界面跟随系统。';
 
   @override
-  String get settingsSub => '录音、诊断、高级、检查更新、关于';
+  String get settingsSub => '录音、摘要与 AI、隐私、关于';
+
+  @override
+  String get myContent => '我的内容';
+
+  @override
+  String get todos => '待办';
+
+  @override
+  String get savedAndMemory => '收藏与记忆';
+
+  @override
+  String get importRecordings => '导入录音';
+
+  @override
+  String get summariesAndAi => '摘要与 AI';
+
+  @override
+  String get privacyAndData => '隐私与数据';
+
+  @override
+  String get terms => '热词和术语';
+
+  @override
+  String get termsSub => '人名、公司、产品，转写和摘要照这里写';
+
+  @override
+  String get connectAi => '接入 AI';
+
+  @override
+  String get connectAiSub => 'ChatGPT、Claude Code 等';
+
+  @override
+  String get phoneRecording => '手机录音参数';
+
+  @override
+  String get phoneRecordingSub => '设备名、切片长度';
+
+  @override
+  String get otherDevices => '其他设备与日志';
+
+  @override
+  String get otherDevicesSub => '以前用过的设备、电量和日志';
 
   @override
   String get termsOfService => '服务条款';
@@ -1831,9 +1852,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get storeOpenFailed => '打不开应用商店，请在商店里搜索 AllDayRec';
-
-  @override
-  String get lockScreenSection => '锁屏';
 
   @override
   String get versionAndLicenses => '版本与开源许可';

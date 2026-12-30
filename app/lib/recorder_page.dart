@@ -18,7 +18,8 @@ import 'settings.dart';
 /// the firmware page (firmware.dart: versions, notes, the update), unbinding.
 class RecorderPage extends StatefulWidget {
   final Future<void> Function(String source) onSource;  // bound: 'ble'; unbound: back to 'mic'
-  const RecorderPage({super.key, required this.onSource});
+  final VoidCallback? onDevices;  // the devices the server has audio of; null: its pages cannot show them alone
+  const RecorderPage({super.key, required this.onSource, this.onDevices});
   @override
   State<RecorderPage> createState() => _RecorderPageState();
 }
@@ -323,6 +324,10 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
         OutlinedButton.icon(
             onPressed: _openFindPage, icon: const Icon(Icons.radar_rounded), label: Text(l.findRecorders),
             style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48))),
+        if (widget.onDevices != null)
+          TextButton.icon(
+              onPressed: widget.onDevices, icon: const Icon(Icons.devices_other_rounded), label: Text(l.otherDevices),
+              style: TextButton.styleFrom(minimumSize: const Size.fromHeight(48))),
       ]);
     }
     final pausedMin = pauseLeftMin(st);
@@ -451,15 +456,28 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
               onTap: () => _editAlias(name),
             ),
             const Divider(height: 20),
+          ],
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.radar_rounded),
+            title: Text(l.findRecorders),
+            subtitle: Text(l.findRecordersSub),
+            trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
+            onTap: _openFindPage,
+          ),
+          const Divider(height: 20),
+          if (widget.onDevices != null) ...[
             ListTile(
               contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.radar_rounded),
-              title: Text(l.findRecorders),
-              subtitle: Text(l.findRecordersSub),
+              leading: const Icon(Icons.devices_other_rounded),
+              title: Text(l.otherDevices),
+              subtitle: Text(l.otherDevicesSub),
               trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
-              onTap: _openFindPage,
+              onTap: widget.onDevices,
             ),
             const Divider(height: 20),
+          ],
+          if (!bean) ...[
             FirmwareTile(name: name, model: model, fw: fw, dfu: dfu, dfuBusy: st['dfuBusy'] == true),
             const Divider(height: 20),
             // listening on this phone (Listen.swift, Listen.kt): off again when this is folded or the page left

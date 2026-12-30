@@ -49,14 +49,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get notSignedIn => 'Not signed in';
 
   @override
-  String get deviceStatusAndMore => 'Devices and records';
-
-  @override
-  String get deviceStatusAndMoreSub =>
-      'Battery, starred, memory, to-dos, imports';
-
-  @override
-  String get upload => 'Upload';
+  String get upload => 'Upload and processing';
 
   @override
   String get about => 'About';
@@ -1860,20 +1853,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get signOutFailed => 'Couldn\'t sign out. Try again later.';
 
   @override
-  String get groupRecording => 'Recording and devices';
-
-  @override
-  String get groupRecords => 'Records and data';
-
-  @override
   String get groupGeneral => 'General';
-
-  @override
-  String get dataPreferences => 'Data and preferences';
-
-  @override
-  String get dataPreferencesSub =>
-      'Audio retention, voiceprints, lock screen, web and AI summary language';
 
   @override
   String get dataUnavailable =>
@@ -1893,9 +1873,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get processingProgress => 'Progress';
 
   @override
-  String get languageSection => 'Language';
-
-  @override
   String get pageLanguage => 'Web and AI summary language';
 
   @override
@@ -1903,7 +1880,50 @@ class AppLocalizationsEn extends AppLocalizations {
       'Applies to web pages and AI summaries. Native app screens follow the system language.';
 
   @override
-  String get settingsSub => 'Recording, diagnostics, advanced, updates, about';
+  String get settingsSub => 'Recording, summaries and AI, privacy, about';
+
+  @override
+  String get myContent => 'My content';
+
+  @override
+  String get todos => 'To-dos';
+
+  @override
+  String get savedAndMemory => 'Starred and memory';
+
+  @override
+  String get importRecordings => 'Import recordings';
+
+  @override
+  String get summariesAndAi => 'Summaries and AI';
+
+  @override
+  String get privacyAndData => 'Privacy and data';
+
+  @override
+  String get terms => 'Terms';
+
+  @override
+  String get termsSub =>
+      'Names, companies and products, spelled right in transcripts and summaries';
+
+  @override
+  String get connectAi => 'Connect AI';
+
+  @override
+  String get connectAiSub => 'ChatGPT, Claude Code and others';
+
+  @override
+  String get phoneRecording => 'Phone recording details';
+
+  @override
+  String get phoneRecordingSub => 'Device name, piece length';
+
+  @override
+  String get otherDevices => 'Other devices and logs';
+
+  @override
+  String get otherDevicesSub => 'Earlier devices, their battery and logs';
 
   @override
   String get termsOfService => 'Terms of service';
@@ -1917,9 +1937,6 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get storeOpenFailed =>
       'Couldn\'t open the app store. Search for AllDayRec there.';
-
-  @override
-  String get lockScreenSection => 'Lock screen';
 
   @override
   String get versionAndLicenses => 'Version and licenses';

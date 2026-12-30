@@ -10,6 +10,7 @@ export type Node = {
   tag: string;
   text: string;
   children: Node[];
+  options: never[]; // v-model on a select reads it
   parent?: Node;
 };
 export const node = (tag = "", text = ""): Node =>
@@ -18,6 +19,7 @@ export const node = (tag = "", text = ""): Node =>
     text,
     children: [],
     props: {},
+    options: [],
     addEventListener() {},
     getRootNode: () => document,
   });

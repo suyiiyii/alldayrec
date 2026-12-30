@@ -8,12 +8,12 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:live_record/account_auth.dart';
 import 'package:live_record/account_page.dart';
-import 'package:live_record/data_page.dart';
 import 'package:live_record/home.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/recorder.dart';
 import 'package:live_record/session_controller.dart';
 import 'package:live_record/settings.dart';
+import 'package:live_record/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _FakeManagedAdapter extends AccountAuthAdapter {
@@ -114,6 +114,10 @@ class _FakeManagedAdapter extends AccountAuthAdapter {
           ),
         ),
       );
+
+  @override
+  Widget? buildPrivacySettings(BuildContext context, AccountUiHost host) =>
+      const Text('Region', key: Key('fake_managed_privacy_settings'));
 
   @override
   Widget? buildPrivacyExtension(BuildContext context, AccountUiHost host) => const Card.outlined(
@@ -274,13 +278,18 @@ void main() {
     expect(await oldApi.supportsVoiceprintClear(settings), isFalse);
   });
 
-  testWidgets('DataPage renders retention + clear voiceprints when supported and says so on old servers',
+  testWidgets('Settings has retention + clear voiceprints when supported and says so on old servers',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     var currentRetention = 90;
-    var deleteCalled = 0;
+    var deleteCalled = 0, deleteWorks = true;
+    Completer<void>? held;
+    final clears = <(bool, int)>[];  // what the provider's section hears, and the requests made by then
+    final adapter = SelfHostedAuthAdapter(), busy = adapter.consentBusy;
+    busy.addListener(() => clears.add((busy.value, deleteCalled)));
     final lockScreen = <bool>[];
     final languages = <String>[];
+    final pages = <(String, String)>[];
     var reject = true;
 
     final api = AccountPrivacyApi(
@@ -310,7 +319,8 @@ void main() {
         }
         if (req.url.path == '/api/voiceprints' && req.method == 'DELETE') {
           deleteCalled++;
-          return http.Response(jsonEncode({'ok': true}), 200);
+          await held?.future;
+          return http.Response(jsonEncode({'ok': true}), deleteWorks ? 200 : 503);
         }
         return http.Response('not found', 404);
       }),
@@ -321,27 +331,33 @@ void main() {
       ..token = 'tok-1'
       ..device = 'Phone';
 
-    tester.view.physicalSize = const Size(420 * 2, 1600 * 2);
+    tester.view.physicalSize = const Size(420 * 2, 2600 * 2);
     tester.view.devicePixelRatio = 2.0;
     addTearDown(() {
       tester.view.resetPhysicalSize();
       tester.view.resetDevicePixelRatio();
     });
 
-    await tester.pumpWidget(MaterialApp(
+    Widget page() => MaterialApp(
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       supportedLocales: AppLocalizations.supportedLocales,
       locale: const Locale('en'),
       home: Scaffold(
-        body: DataPage(
+        body: SettingsPage(
           settings: settings,
-          adapter: SelfHostedAuthAdapter(),
+          version: '1',
+          onKeepRecordings: (_) async {},
+          onCheckUpdate: () {},
+          onWeb: (title, path) => pages.add((title, path)),
+          privacyExtra: const Text('region', key: Key('extra')),
+          adapter: adapter,
           onLockScreenTalk: (on) async => lockScreen.add(on),
           onLanguage: languages.add,
           privacyApi: api,
         ),
       ),
-    ));
+    );
+    await tester.pumpWidget(page());
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('data_unavailable')), findsNothing);
     expect(find.byKey(const Key('retention_chip_forever')), findsOneWidget);
@@ -364,6 +380,39 @@ void main() {
     await tester.tap(find.byKey(const Key('confirm_clear_voiceprints_button')));
     await tester.pumpAndSettle();
     expect(deleteCalled, 1);
+    expect(clears, [(true, 0), (false, 1)]);  // before the request goes out, and after its answer
+    deleteWorks = false;  // refused or timed out: the server may have done it
+    clears.clear();
+    await tester.tap(find.byKey(const Key('clear_voiceprints_tile')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('confirm_clear_voiceprints_button')));
+    await tester.pumpAndSettle();
+    expect(clears, [(true, 1), (false, 2)]);
+    // one at a time with the provider's save, also one that began while the question was open
+    final clear = find.byKey(const Key('clear_voiceprints_tile'));
+    await tester.tap(clear);
+    await tester.pumpAndSettle();
+    busy.value = true;
+    await tester.tap(find.byKey(const Key('confirm_clear_voiceprints_button')));
+    await tester.pump(const Duration(seconds: 1));
+    expect(deleteCalled, 2);
+    expect(tester.widget<ListTile>(clear).onTap, isNull);
+    busy.value = false;
+    await tester.pumpAndSettle();
+    // a clear outlives its page: the next one waits for it
+    held = Completer<void>();
+    await tester.tap(clear);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('confirm_clear_voiceprints_button')));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpWidget(page());
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.widget<ListTile>(clear).onTap, isNull);
+    held.complete();
+    await tester.pumpAndSettle();
+    expect(deleteCalled, 3);
+    expect(tester.widget<ListTile>(clear).onTap, isNotNull);
     await tester.tap(find.byKey(const Key('lock_screen_talk_switch')));
     await tester.pumpAndSettle();
     expect(lockScreen, [true]);
@@ -379,6 +428,12 @@ void main() {
     expect(languages, ['zh']);
     expect(selected('中文'), isTrue);
     expect(find.text('Web and AI summary language'), findsOneWidget);
+    expect(find.byKey(const Key('extra')), findsOneWidget);
+    for (final row in ['Terms', 'Connect AI', 'Progress']) {
+      await tester.ensureVisible(find.text(row));
+      await tester.tap(find.text(row));
+    }
+    expect(pages, [('Terms', '/terms'), ('Connect AI', '/connect#ai'), ('Progress', '/progress')]);
 
     // Old server (404): says so instead of the controls, zero errors.
     final oldApi = AccountPrivacyApi(client: MockClient((_) async => http.Response('not found', 404)));
@@ -387,7 +442,8 @@ void main() {
       supportedLocales: AppLocalizations.supportedLocales,
       locale: const Locale('en'),
       home: Scaffold(
-        body: DataPage(key: const ValueKey('old_server'), settings: settings, adapter: SelfHostedAuthAdapter(),
+        body: SettingsPage(key: const ValueKey('old_server'), settings: settings, adapter: SelfHostedAuthAdapter(),
+            version: '1', onKeepRecordings: (_) async {}, onCheckUpdate: () {}, onWeb: (_, _) {},
             onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: oldApi),
       ),
     ));
@@ -399,6 +455,9 @@ void main() {
 
   testWidgets('Me shows the managed account; its page has the adapter slots, sign-out and account deletion one tap away', (tester) async {
     SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(390, 1600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
     final accountCalls = <Map>[];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
         (call) async {
@@ -441,6 +500,19 @@ void main() {
     expect(find.byKey(const Key('account_sign_out')), findsNothing);  // the section has its own
     expect(find.text('Scan QR code'), findsNothing);
     expect(find.byKey(const Key('fake_managed_privacy_ext')), findsOneWidget);
+
+    // The provider's privacy settings are in Settings, not with the account.
+    expect(find.byKey(const Key('fake_managed_privacy_settings')), findsNothing);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ListTile, 'Settings'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.byKey(const Key('fake_managed_privacy_settings')), 200,
+        scrollable: find.descendant(of: find.byType(SettingsPage), matching: find.byType(Scrollable)).first);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('account_card')));
+    await tester.pumpAndSettle();
 
     // Signing out sends empty upload credentials to the native recorder.
     await tester.tap(find.byKey(const Key('fake_managed_sign_out')));

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { localYmd } from "../lib/time";
 import { t } from "../i18n";
-import { card, caughtUp, chargeText, hhmm, type DeviceStatus, type Recorder } from "../lib/api";
+import { card, caughtUp, chargeText, hhmm, storageText, type DeviceStatus, type Recorder } from "../lib/api";
 import { deviceToday } from "../lib/calendar";
 
 // A device as a status card (我的); a tap opens its own page. The third tile: how far behind the words come up while
@@ -23,9 +23,9 @@ const badge = (d: Card) =>
 const cardTile = (d: Card) =>
   !d.hw
     ? "—"
-    : !d.hw.store && d.hw.total_kb
-      ? `${((d.hw.free_kb ?? 0) / 1048576).toFixed(1)} GB`
-      : card(d.hw);
+    : d.hw.store
+      ? card(d.hw)
+      : storageText(d.hw.free_kb, d.hw.total_kb);
 // today: the time; before: how many days ago
 const seen = (iso: string | null) => {
   if (!iso) return "—";
@@ -57,7 +57,7 @@ const seen = (iso: string | null) => {
           cardTile(d)
         }}</span>
         <span class="k">{{
-          t(!d.hw?.store && d.hw?.total_kb ? "deviceCard.cardFree" : "deviceCard.card")
+          t(!d.hw?.store && (d.hw?.total_kb ?? 0) > 0 ? "deviceCard.cardFree" : "deviceCard.card")
         }}</span>
       </div>
       <div v-if="d.recording">

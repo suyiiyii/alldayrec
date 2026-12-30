@@ -662,6 +662,8 @@
     "connect": "连接手机",
     "connectSub": "用 App 扫码登录这台服务器",
     "records": "设备与记录",
+    "saved": "收藏与记忆",
+    "devices": "其他设备与日志",
     "advanced": "高级",
     "progressSub": "转写和摘要做到哪了，AI 调用和系统日志",
     "ai": "接入 AI",
@@ -701,7 +703,6 @@
     "noDevices": "还没有设备录过音",
     "groupDevices": "设备与采集",
     "groupRecords": "记录与记忆",
-    "groupData": "数据与偏好",
     "groupGeneral": "设置",
     "connected": "已连接 · 服务器版本 {commit}",
     "unreachable": "连不上服务器",
@@ -1160,7 +1161,7 @@
       "usb": "存储卡在 U 盘模式",
       "none": "没插存储卡",
       "error": "存储卡出错",
-      "free": "卡剩 {gb} GB"
+      "free": "卡剩 {size}"
     },
     "hw": "电量 {battery}% · {card}",
     "dropped": "蓝牙断了，重连中",

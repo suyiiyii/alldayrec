@@ -5,7 +5,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:live_record/main.dart' as app;
 import 'package:live_record/account_page.dart';
 import 'package:live_record/consent.dart';
-import 'package:live_record/data_page.dart';
 import 'package:live_record/home.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/settings_page.dart';
@@ -38,6 +37,9 @@ void main() {
   // flutter test's locale is en_US: the pages in English
   testWidgets('application pages remain navigable and dispose their polling', (tester) async {
     SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'token': 'test'});
+    tester.view.physicalSize = const Size(390, 1600);  // the lists are lazy: every row built
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
     var pending = 0;  // one more each poll: the open status sheet has to follow
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'), (call) async {
       if (call.method == 'deviceName') return 'Smoke phone';
@@ -79,11 +81,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(ActionChip), findsOneWidget);  // the status is on every tab
     expect(find.byKey(const Key('account_card')), findsOneWidget);
+    final rows = tester.widgetList<ListTile>(find.descendant(of: find.byType(ListView).last, matching: find.byType(ListTile)));
+    expect([for (final r in rows) (r.title as Text).data], ['127.0.0.1', 'Recorder', 'Upload and processing',
+        'To-dos', 'Starred and memory', 'Import recordings', 'Settings']);  // on one screen, each once
     for (final entry in <String, Type>{
       '127.0.0.1': AccountPage,
-      'Data and preferences': DataPage,
       'Settings': SettingsPage,
-      'Upload': UploadPage,
+      'Upload and processing': UploadPage,
       'Recorder': RecorderPage,
     }.entries) {
       await tester.ensureVisible(find.widgetWithText(ListTile, entry.key));

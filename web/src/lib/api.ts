@@ -639,9 +639,26 @@ export interface Due extends TodoView {
   stale: boolean;
 }
 
+// A recorder's storage in its own unit: MB under 1 GB in all (a 16 MB flash is 0.0 GB), the free part never less than
+// none or more than all; null when it reports no such numbers.
+const storage = (free?: number | null, total?: number | null) => {
+  if (!Number.isFinite(free) || !Number.isFinite(total) || total! <= 0) return null;
+  const mb = total! < 1048576;
+  const text = (kb: number) => (kb / (mb ? 1024 : 1048576)).toFixed(1);
+  return { free: text(Math.min(Math.max(free!, 0), total!)), total: text(total!), unit: mb ? "MB" : "GB" };
+};
+export const storageText = (free?: number | null, total?: number | null) => {
+  const s = storage(free, total);
+  return s ? `${s.free} ${s.unit}` : "—";
+};
+
 // Short finalization windows are normal. A recorder with no pipeline has no outstanding audio.
 export const caughtUp = (d: { left_s?: number }) => (d.left_s ?? 0) < 3 * 60;
 export const delayed = (seconds?: number | null) => (seconds ?? 0) >= 10 * 60;
+const cardFree = (h: RecorderStatus) => {
+  const s = storage(h.free_kb, h.total_kb);
+  return s ? t("api.card.free", s) : "—";
+};
 // its recorder's card: store is an errno; with nothing mounted this boot (total_kb 0) no card or one not seated (-19,
 // -116: a mount that timed out), as the app's cardState says it; a newer firmware says when it has no file system, or
 // one it cannot use (foreign: GPT, a damaged volume; never formatted from the app)
@@ -658,13 +675,7 @@ export const card = (h: RecorderStatus) =>
           ? t("api.card.none")
           : h.store
             ? t("api.card.error")
-            : h.total_kb
-              ? t("api.card.free", {
-                  free: ((h.free_kb ?? 0) / (h.total_kb < 1048576 ? 1024 : 1048576)).toFixed(1),
-                  total: (h.total_kb / (h.total_kb < 1048576 ? 1024 : 1048576)).toFixed(1),
-                  unit: h.total_kb < 1048576 ? "MB" : "GB", // a 16 MB flash is 0.0 GB
-                })
-              : "—";
+            : cardFree(h);
 
 export interface LogEvent {
   at: string;
