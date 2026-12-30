@@ -120,6 +120,7 @@ class Tenant:
     chunks: dict | None = None                      # its newest upload
     owner: dict | None = None                       # 我's voiceprint picked on its card (selfvoice), for the next conversations
     read_to: dict = field(default_factory=dict)     # audio.stream: per device, the last piece its reader has finished with
+    read_done: dict = field(default_factory=dict)   # ... and where all it has finished with ends (unix ms; kv read_end: the piece it is at too)
     gone: set = field(default_factory=set)          # audio.gone: its recordings found missing, each warned of once
     gain_limited: dict = field(default_factory=dict)  # gain.to16: per device, samples into its soft limiter on the way to int16
     gain_untimed: dict = field(default_factory=dict)  # voice_clip: per device, clips of no time served as stored (offset not one value)

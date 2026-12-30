@@ -122,6 +122,49 @@ def test_piece_starting_behind_the_reader_only_its_overlap_is_late_and_its_new_e
     assert db.kv(f"read_to:{D}") == ms(32) and db.kv(f"read_end:{D}") == ms(40)
 
 
+def test_queue_counts_what_the_reader_hands_out_to_the_sample(store):
+    """queued() looks at the reader's own rows, in its order, from where it is done to: ends to the sample, not the ms
+    their seconds are rounded to, and nothing it has not read counts as read."""
+    x = np.concatenate([tone(i, 1) for i in range(1, 41)])
+    n = 25 * audio.SR
+    cut = lambda a, b: audio.save(D, ms(0) + a * 1000 // audio.SR, wav(x[a:b]), "audio/wav")
+    done = lambda at, end: (T().read_to.update({D: at}), T().read_done.update({D: end}))
+
+    async def read(after=None):  # all there is, then what the reader is done with
+        got = []
+
+        async def take():
+            async for _, y in audio.stream(D, after):
+                got.append(y)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(take)
+            with anyio.fail_after(10):
+                await anyio.sleep(0.1)
+                while audio.queued(D):
+                    await anyio.sleep(0.02)
+            tg.cancel_scope.cancel()
+        return np.concatenate(got)
+
+    # two tails that start behind the reader, one inside the other: the first in start order brings all there is
+    cut(15 * audio.SR, n), cut(12 * audio.SR, 32 * audio.SR), cut(14 * audio.SR, 30 * audio.SR)
+    done(ms(15), ms(25))
+    assert audio.queued(D) == 1
+    # an end 7 samples (0.44 ms) past what was read: 25 s to the ms, 7 samples of new audio all the same
+    db.conn().execute("DELETE FROM pieces")
+    cut(15 * audio.SR, n), cut(16 * audio.SR, n + 7)
+    assert db.conn().execute("SELECT count(DISTINCT start_ms + seconds * 1000) FROM pieces").fetchone()[0] == 1
+    done(ms(15), ms(25))
+    assert audio.queued(D) == 1
+    assert np.array_equal(anyio.run(read), x[15 * audio.SR:n + 7])
+    # one from before the window, never read, over all that waits: it takes nothing off the queue
+    db.conn().execute("DELETE FROM pieces")
+    with db.tx() as t:
+        for a, sec in ((0, 1500), (1000, 10), (1010, 10), (1020, 10)):
+            t.execute("INSERT INTO pieces (device, start_ms, seconds, path) VALUES (?, ?, ?, 'x')", (D, ms(a), sec))
+    done(ms(1000), ms(1010))
+    assert audio.queued(D) == 2
+
+
 def test_piece_long_behind_the_reader_is_late_as_a_whole(store):
     """The reader looks TAIL_MS back for a new end: one starting earlier goes to the late queue with all of it."""
     T().read_to[D] = ms(700)

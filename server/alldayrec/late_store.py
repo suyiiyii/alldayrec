@@ -122,7 +122,7 @@ def reset_reader(device: str, after_ms: int):
     with db.tx() as t:
         db.put_kv(f"read_to:{device}", after_ms - 1, t)
         db.put_kv(f"read_end:{device}", after_ms, t)
-        T().read_to[device] = after_ms - 1
+        T().read_to[device], T().read_done[device] = after_ms - 1, after_ms
         for r in t.execute("SELECT * FROM late_spans WHERE device=? AND status != 'done'", (device,)).fetchall():
             ranges = substantial([[a, min(b, after_ms)] for a, b in json.loads(r["ranges"]) if a < after_ms])
             if ranges == json.loads(r["ranges"]):

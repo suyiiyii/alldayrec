@@ -887,12 +887,21 @@ def samples(p, apply_gain: bool = True) -> np.ndarray | None:
     return gain.apply(x, p["device"], p["start_ms"])
 
 
+# Where a pieces row's audio ends (unix ms), in SQL and in Python, to the sample: its seconds are rounded to the ms (all
+# that rows from before 11-16's `samples` have), a few samples past or short of its end
+END_MS = f"(start_ms + coalesce(samples * 1000.0 / {SR}, seconds * 1000))"
+
+
+def end_ms(p) -> float:
+    return p["start_ms"] + (p["seconds"] * 1000 if p["samples"] is None else p["samples"] * 1000 / SR)
+
+
 def fresh(p, end: float, apply_gain: bool = True) -> tuple[float, np.ndarray] | None:
     """A pieces row's audio after `end` (unix ms: where its device's audio a reader has taken so far ends) and where
     that starts (unix ms); None when the piece adds nothing (all of it before `end`: not decoded; not audio). Pieces
     of a device may overlap (10-12: 859 of 3184 of LR-P3-BDAE's, by 22 s median, up to 60 s): a reader taking
     them in start order whole went back in time at the second copy and heard what was said there twice."""
-    if p["start_ms"] + p["seconds"] * 1000 <= end:
+    if end_ms(p) <= end:
         return None
     x = samples(p) if apply_gain else samples(p, apply_gain=False)
     k = max(0, round((end - p["start_ms"]) * SR / 1000))
@@ -938,14 +947,14 @@ def once(rows, end: float) -> tuple[int, float]:
 
 
 def queued(device: str) -> int:
-    """Pieces of a device its stream has not handed out yet (and will: one another piece covers is not)."""
+    """Pieces of a device its stream has not handed out yet, the one its reader is at included (one waited for, its file
+    not to be read now: stream's wait_file), and will: one that adds nothing to what the reader is done with is not. The
+    rows stream() looks at next, in its order."""
     at = T().read_to.get(device, -1)
-    n = once(db.conn().execute("SELECT start_ms, seconds FROM pieces WHERE device = ? AND start_ms > ? ORDER BY start_ms", (device, at)),
-             covered(device, at))[0]
-    if at >= 0:  # and those that start behind it but end past all it has taken (stream's TAIL)
-        n += db.conn().execute("SELECT count(*) FROM pieces WHERE device = ? AND start_ms <= ? AND start_ms > ? AND start_ms + seconds * 1000 > ?",
-                               (device, at, at - late_store.TAIL_MS, max(at, db.kv(f"read_end:{device}") or 0) + 1)).fetchone()[0]
-    return n
+    taken = T().read_done.get(device, 0) if at >= 0 else 0
+    return once(db.conn().execute(f"SELECT start_ms, ({END_MS} - start_ms) / 1000 FROM pieces WHERE device = ? AND start_ms > ? "
+                                  f"AND (start_ms > ? OR {END_MS} > ?) ORDER BY start_ms",
+                                  (device, at - late_store.TAIL_MS, at, taken)), taken)[0]
 
 
 def backlog(device: str, after: dt.datetime | None) -> tuple[float, dt.datetime | None]:
@@ -1164,7 +1173,8 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
 
     while True:
         if edge_s is None:
-            T().read_to[device] = at  # the reader came back for more, so the piece it had is done
+            # the reader came back for more, so the piece it had is done
+            T().read_to[device], T().read_done[device] = at, taken
         else:
             last = db.conn().execute("SELECT start_ms + seconds * 1000 FROM pieces WHERE device = ? ORDER BY start_ms DESC LIMIT 1", (device,)).fetchone()
             lo = max(last[0] if last else 0, time.time() * 1000) - edge_s * 1000
@@ -1173,7 +1183,7 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
         h = held(device) if edge_s is None else None
         # a piece behind the reader too, when it ends past all taken: a recorder's new file starts with audio it sent before
         query = (f"SELECT * FROM pieces{' INDEXED BY pieces_end' if edge_s else ''} WHERE device = ? AND start_ms > ? "
-                 "AND (start_ms > ? OR start_ms + seconds * 1000 > ?) AND start_ms + seconds * 1000 > ? ORDER BY start_ms LIMIT 1")
+                 f"AND (start_ms > ? OR {END_MS} > ?) AND start_ms + seconds * 1000 > ? ORDER BY start_ms LIMIT 1")
         args = (device, at - late_store.TAIL_MS, at, taken, lo)
         p = db.conn().execute(query, args).fetchone()
         if p is None or h is not None and p["start_ms"] >= h:
@@ -1187,11 +1197,11 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
                 p = None
             if p is not None and edge_s is None:
                 db.put_kv(f"read_to:{device}", max(at, p["start_ms"]), t)
-                db.put_kv(f"read_end:{device}", round(max(taken, p["start_ms"] + p["seconds"] * 1000)), t)
+                db.put_kv(f"read_end:{device}", round(max(taken, end_ms(p))), t)
         if p is None:
             await wait_piece(device, edge_s is None)
             continue
-        stop = p["start_ms"] + p["seconds"] * 1000
+        stop = end_ms(p)
         past = (max(at, p["start_ms"]), max(taken, stop))  # at and taken once this piece is done with
         after_ms = taken if p["start_ms"] <= at else end  # one behind the reader: what it has before `taken` is late audio
         if p["seconds"] > WHOLE_S:

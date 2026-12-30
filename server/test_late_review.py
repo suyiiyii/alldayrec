@@ -45,7 +45,7 @@ def test_restart_mid_late_processing_hands_unfinalized_audio_back_to_live(store,
     db.put_kv(f"finalized_to:{D}", iso(10))
     # Late and past finalized_to (its reader's place was further on then), being processed as the pipeline restarts.
     audio.save(D, ms(0), b"longer", "audio/wav")
-    assert late_store.claim() is None, "a longer resend's new end is the reader's, not late"
+    assert not db.conn().execute("SELECT count(*) FROM late_spans").fetchone()[0], "a longer resend's new end is the reader's, not late"
     with db.tx() as t:
         late_store.enqueue(t, D, ms(10), ms(20), round(time.time() * 1000), True)
     s = late_store.claim()
