@@ -23,6 +23,7 @@ static bool dead;
 static int glitch_reads_left;
 static uint32_t glitch_addr = INV;
 static long skip_page_at, skip_page_n; /* the skip_page_at-th page program from now on is ignored, and the next n-1 */
+static long skip_hdr_n;                /* the next n header programs are ignored */
 static uint8_t stuck_zero;             /* and these bits come out 0 in its first byte instead, when set */
 
 static void sim_reset(uint32_t nsec)
@@ -38,7 +39,7 @@ static void sim_reset(uint32_t nsec)
     dead = false;
     glitch_reads_left = 0;
     glitch_addr = INV;
-    skip_page_at = skip_page_n = 0;
+    skip_page_at = skip_page_n = skip_hdr_n = 0;
     stuck_zero = 0;
 }
 
@@ -70,6 +71,10 @@ static int sim_program(uint32_t addr, const void *buf, uint32_t n)
 {
     assert(addr + n <= sim_nsecs * NOR_SECTOR);
     if (dead) return -EIO;
+    if (n == NOR_HDR && skip_hdr_n > 0) {
+        skip_hdr_n--;
+        return 0;
+    }
     bool torn = hit_cut();
     const uint8_t *src = (const uint8_t *)buf;
     uint32_t limit = torn ? (n / 2) : n;
@@ -385,16 +390,88 @@ static void test_skipped_page_program(void)
             assert(nor_err[NOR_CRC] == 0);
         }
     }
-    /* A sector that never takes it: that one is lost, recording goes on after it */
-    sim_reset(16);
-    assert(nor_mount(&sim_ops, 16, 0) == 0);
-    skip_page_at = 1, skip_page_n = 16 * WRITE_TRIES;
-    assert(nor_append(0x00090001u, buf, sizeof(buf)) == (int)sizeof(buf));
-    assert(nor_flush() == 0 && nor_err[NOR_FAILS] == 1);
-    uint8_t out[64];
-    assert(nor_read(0x00090001u, 0, out, sizeof(out)) == -EIO);
-    assert(nor_read(0x00090001u, NOR_DATA, out, sizeof(out)) == sizeof(out));
     printf("PASS test_skipped_page_program\n");
+}
+
+/* The next sector's payload or header is missed every time it is tried */
+static void miss_all_tries(bool header, long pages)
+{
+    if (header) {
+        skip_hdr_n = WRITE_TRIES;
+    } else {
+        skip_page_at = 1, skip_page_n = pages * WRITE_TRIES;
+    }
+}
+
+/* A sector that takes none of its tries is an error and nothing moves on (it had said OK and gone on: mount's walk
+ * back stopped at the sector without a header, every file before it -ENOENT; or, its header there and its payload not,
+ * the file unreadable past it). What was there before stays, what comes after is written, before and after a remount. */
+static void test_write_tries_run_out(void)
+{
+    enum { A = 0x000A0001u, B, C, D };
+    static uint8_t a[NOR_DATA], b[3 * NOR_DATA], c[NOR_DATA + 100], d[NOR_DATA];
+    fill_pattern(a, A, 0, sizeof(a));
+    fill_pattern(b, B, 0, sizeof(b));
+    fill_pattern(c, C, 0, sizeof(c));
+    fill_pattern(d, D, 0, sizeof(d));
+    for (int header = 0; header < 2; header++) {
+        for (int again = 0; again < 2; again++) { /* B goes on after the error, or ends there as lr_store.c has it */
+            uint32_t b_size = again ? sizeof(b) : NOR_DATA;
+            sim_reset(16);
+            assert(nor_mount(&sim_ops, 16, 0) == 0);
+            assert(nor_append(A, a, sizeof(a)) == (int)sizeof(a));
+            assert(nor_append(B, b, NOR_DATA) == NOR_DATA);
+
+            uint32_t seq = next_seq, sec = wsec;
+            miss_all_tries(header, 16);
+            assert(nor_append(B, b + NOR_DATA, NOR_DATA) == -EIO);
+            assert(skip_page_n == 0 && skip_hdr_n == 0);
+            assert(nor_err[NOR_REWRITES] == WRITE_TRIES - 1 && nor_err[NOR_FAILS] == 1);
+            assert(next_seq == seq && wsec == sec && !wsec_erased && rd_sec == INV);
+            verify_file_exact(A, sizeof(a));
+            verify_file_exact(B, NOR_DATA);
+            uint8_t past[1];
+            assert(nor_read(B, NOR_DATA, past, 1) == 0);
+
+            if (again) {
+                assert(nor_append(B, b + NOR_DATA, 2 * NOR_DATA) == 2 * NOR_DATA);
+            }
+            assert(nor_flush() == 0);
+
+            /* A new file's first sector: no file is left of it, not one of 0 B in the list either */
+            miss_all_tries(header, 16);
+            assert(nor_append(C, c, NOR_DATA) == -EIO);
+            assert(nor_files() == 2 && nor_read(C, 0, past, 1) == -ENOENT);
+            assert(nor_append(C, c, sizeof(c)) == (int)sizeof(c));
+
+            /* The open sector's flush: kept in RAM and written with the next one */
+            miss_all_tries(header, 1);
+            assert(nor_flush() == -EIO && skip_page_n == 0 && skip_hdr_n == 0);
+            verify_file_exact(C, sizeof(c));
+            assert(nor_append(D, d, sizeof(d)) == (int)sizeof(d));
+            assert(nor_flush() == 0 && nor_err[NOR_FAILS] == 3);
+
+            for (int mount = 0; mount < 2; mount++) {
+                assert(nor_files() == 4);
+                verify_file_exact(A, sizeof(a));
+                verify_file_exact(B, b_size);
+                verify_file_exact(C, sizeof(c));
+                verify_file_exact(D, sizeof(d));
+                assert(nor_mount(&sim_ops, 16, 0) == 0);
+            }
+            assert(nor_err[NOR_CRC] == 0 && nor_err[NOR_LOST] == 0);
+
+            /* Power off right after the error: all before it is there */
+            miss_all_tries(header, 16);
+            assert(nor_append(D + 1, d, sizeof(d)) == -EIO);
+            assert(nor_mount(&sim_ops, 16, 0) == 0 && nor_files() == 4);
+            verify_file_exact(A, sizeof(a));
+            verify_file_exact(B, b_size);
+            verify_file_exact(C, sizeof(c));
+            verify_file_exact(D, sizeof(d));
+        }
+    }
+    printf("PASS test_write_tries_run_out\n");
 }
 
 static void test_realistic_lr_store_workload(void)
@@ -445,6 +522,7 @@ int main(void)
     test_power_cut_every_op();
     test_spi_glitch_and_crc();
     test_skipped_page_program();
+    test_write_tries_run_out();
     test_realistic_lr_store_workload();
     printf("ALL SPI NOR RING-LOG TESTS PASSED!\n");
     return 0;

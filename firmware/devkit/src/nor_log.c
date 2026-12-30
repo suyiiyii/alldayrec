@@ -285,7 +285,7 @@ static int commit_open(void)
     /* 3. Payload first (bytes 24..), the 24 B header last as the atomic commit, both read back: the chip now and then
      * misses a whole command (a write enable or a page program, 1 page in ~10,000 on R2C): 256 B stay 0xFF, no error,
      * and under a valid header the file could never be read past that sector again. One that reads back wrong is erased
-     * and written again, pg[] still has it all. */
+     * and written again, pg[] still has it all; WRITE_TRIES of them wrong are an error. */
     struct nor_hdr h = {
         .magic = NOR_MAGIC,
         .seq   = next_seq,
@@ -298,32 +298,28 @@ static int commit_open(void)
     uint8_t hbuf[NOR_HDR];
     pack_hdr(hbuf, &h);
     for (int tries = 1;; tries++) {
-        bool last = tries == WRITE_TRIES, ok = false;
+        bool ok = false;
         err = ops->program(wsec * NOR_SECTOR + NOR_HDR, pg, pg_len);
-        if (!err) {
-            ok = reads_back(wsec * NOR_SECTOR + NOR_HDR, pg, pg_len);
-            if (ok || last) {
-                err = ops->program(wsec * NOR_SECTOR, hbuf, NOR_HDR);
-                ok = ok && !err && reads_back(wsec * NOR_SECTOR, hbuf, NOR_HDR);
-            }
-        }
-        if (!err && !ok && !last) {
-            nor_err[NOR_REWRITES]++;
-            err = ops->erase(wsec);
-        }
-        if (err) {
-            nor_err[NOR_FAILS]++;
-            wsec_erased = false;
-            return err;
+        if (!err && reads_back(wsec * NOR_SECTOR + NOR_HDR, pg, pg_len)) {
+            err = ops->program(wsec * NOR_SECTOR, hbuf, NOR_HDR);
+            ok = !err && reads_back(wsec * NOR_SECTOR, hbuf, NOR_HDR);
         }
         if (ok) {
             break;
         }
-        if (last) {
-            /* shortcut: a worn-out sector loses its 4 KB and recording goes on; skip bad sectors once mount can */
-            nor_err[NOR_FAILS]++;
-            break;
+        if (!err && tries < WRITE_TRIES) {
+            nor_err[NOR_REWRITES]++;
+            err = ops->erase(wsec);
+            if (!err) {
+                continue;
+            }
         }
+        /* Nothing moves on: mount walks back sector by sector, one without a valid header would hide all before it.
+         * shortcut: the next write tries this sector again, a worn-out one takes no more; skip it once mount can */
+        nor_err[NOR_FAILS]++;
+        rd_sec = INV;
+        wsec_erased = false;
+        return err ? err : -EIO;
     }
 
     /* Re-find idx in case drop_oldest_if_owns shifted files[]. */
@@ -576,10 +572,14 @@ int nor_append(uint32_t file, const void *d, uint32_t n)
         if (pg_len == NOR_DATA) {
             int err = commit_open();
             if (err) {
-                /* Roll back uncommitted bytes from size accounting on write error. */
+                /* Roll back uncommitted bytes from size accounting on write error, the file too when it has no other. */
                 idx = find_file(wfile);
                 if (idx >= 0 && files[idx].size >= pg_len) {
                     files[idx].size -= pg_len;
+                }
+                if (idx >= 0 && files[idx].nsecs == 0) {
+                    nfiles--; /* the newest: only that one is written */
+                    wfile = INV;
                 }
                 pg_len = 0;
                 return err;
