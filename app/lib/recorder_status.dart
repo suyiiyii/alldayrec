@@ -74,18 +74,18 @@ String? powerText(AppLocalizations l, Map hw) {
 /// this boot (total_kb 0) is no card or one not seated (-19; a mount that timed out, -116: LR-P3-2420 without one,
 /// 10-07); -28 full; -16 busy (legacy firmware card lent); any other error a card that failed once mounted. A newer firmware says
 /// it too (hw card): 'blank', a card with no file system, can be formatted from here; 'foreign', a GPT card or a FAT/exFAT
-/// volume the board cannot mount, never is (a computer's job: it may still hold files). tile: under 存储卡.
-({String tile, String sub})? cardState(AppLocalizations l, Map hw) {
+/// volume the board cannot mount, never is (a computer's job: it may still hold files). tile: under 存储卡; help: the whole of it, behind the tile's "?".
+({String tile, String sub, String help})? cardState(AppLocalizations l, Map hw) {
   final store = hw['store'] as int?, total = (hw['total_kb'] as num?) ?? 0;
   if (store == null || store == 0) return null;
   return switch (store) {
-    -28 => (tile: l.cardFullTile, sub: l.cardFullSub),
-    -16 => (tile: l.cardBusyTile, sub: l.cardBusySub),
-    _ when hw['card'] == 'blank' => (tile: l.cardBlankTile, sub: l.cardBlankSub),
-    _ when hw['card'] == 'formatting' => (tile: l.cardFormattingTile, sub: l.formatCardWait),
-    _ when hw['card'] == 'foreign' => (tile: l.cardForeignTile, sub: l.cardForeignSub),
-    _ when total == 0 => (tile: l.cardNoneTile, sub: l.cardNoneSub),
-    _ => (tile: l.cardErrorTile, sub: l.cardErrorSub),
+    -28 => (tile: l.cardFullTile, sub: l.cardFullSub, help: l.cardFullSub),
+    -16 => (tile: l.cardBusyTile, sub: l.cardBusySub, help: l.cardBusyHelp),
+    _ when hw['card'] == 'blank' => (tile: l.cardBlankTile, sub: l.cardBlankSub, help: l.cardBlankHelp),
+    _ when hw['card'] == 'formatting' => (tile: l.cardFormattingTile, sub: l.formatCardWait, help: l.formatCardWait),
+    _ when hw['card'] == 'foreign' => (tile: l.cardForeignTile, sub: l.cardForeignSub, help: l.cardForeignHelp),
+    _ when total == 0 => (tile: l.cardNoneTile, sub: l.cardNoneSub, help: l.cardNoneHelp),
+    _ => (tile: l.cardErrorTile, sub: l.cardErrorSub, help: l.cardErrorHelp),
   };
 }
 
@@ -109,6 +109,20 @@ String formatFailText(AppLocalizations l, int err) => switch (err) {
       -19 => l.formatFailNoCard,
       _ => l.formatFailWrite,
     };
+
+/// KB a minute a recorder with a small flash writes at most, by model: the busiest 15 min of 45 recorded nonstop with
+/// VAD off, 9.809 MiB/h. A model not measured is not here and shows its capacity.
+const offlineKbPerMin = {'LR-R2C': 9.809 * 1024 / 60};
+
+/// How long a recorder with under 64 MiB still records away from the phone, in words, at least; null: show its capacity.
+String? offlineText(AppLocalizations l, Object? model, num freeKb, num totalKb) {
+  final rate = offlineKbPerMin[model];
+  if (rate == null || totalKb <= 0 || totalKb >= 65536) return null;
+  final min = freeKb ~/ rate;
+  if (min < 10) return l.offlineUnder10;
+  if (min < 60) return l.offlineMinutes(min ~/ 10 * 10);
+  return l.offlineHours(min % 60 < 30 ? '${min ~/ 60}' : '${min ~/ 60}.5');
+}
 
 /// So many KB as KB, MB (to [mb] decimals) or GB.
 String sizeText(num kb, [int mb = 1]) =>

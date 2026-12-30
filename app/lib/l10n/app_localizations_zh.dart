@@ -264,8 +264,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get listenNeedsLink => '连上录音设备后可以听';
 
   @override
-  String get listenHelp =>
-      '录音设备的声音直接在手机上播放，不经服务器，慢约半秒，离开 App 自动关闭。建议戴耳机，外放会被麦克风收回去';
+  String get listenHelp => '建议戴耳机；收起或离开本页自动关闭';
 
   @override
   String get battery => '电量';
@@ -280,15 +279,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String get fetchingCard => '正在取回卡上的录音';
 
   @override
-  String get syncLiveHelp => '实时上传照常，卡上积压的录音在后台补传；补完前服务端定稿先停在积压处，初稿和实时分析照常';
+  String get syncLiveHelp => '后台补传，实时上传照常';
 
   @override
   String syncFirstHelp(Object left) {
-    return '正在录的这段取完（还差 $left）就开始实时上传，更早的录音之后在后台补传';
+    return '取完正在录的这段（还差 $left）就开始实时上传';
   }
 
   @override
-  String get syncIdleHelp => '连上录音设备时在后台自动取回它离线录下的音频，不耽误实时上传';
+  String get syncIdleHelp => '连上后自动取回离线录音';
 
   @override
   String get deviceManagement => '设备管理';
@@ -325,7 +324,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String listenLegend(Object queued) {
-    return '每秒一行。电平、哼声（50 Hz 及谐波）：dBFS；全0：连续 10 ms 以上全是 0 的毫秒数（麦克风没数据）；满幅：削顶的样本数；丢失：蓝牙丢掉的毫秒数；延迟：从录音设备的麦克风到手机输出的毫秒数，其中 $queued 是手机上的缓冲';
+    return '延迟里有 $queued ms 是手机上的缓冲';
   }
 
   @override
@@ -813,33 +812,31 @@ class AppLocalizationsZh extends AppLocalizations {
   String get cardBusyTile => '暂不可用';
 
   @override
-  String get cardBusySub => '存储卡暂不可用，请先在电脑上推出并拔掉 USB 线，稍后自动恢复；实时上传照常';
+  String get cardBusySub => '在电脑上推出，再拔掉 USB 线';
 
   @override
   String get cardNoneTile => '没插卡';
 
   @override
-  String get cardNoneSub => '没插卡或没插好：只能实时上传，手机不在旁边时录不下来';
+  String get cardNoneSub => '手机不在旁边时录不下来';
 
   @override
   String get cardErrorTile => '出错';
 
   @override
-  String get cardErrorSub => '重插或换一张卡；实时上传照常';
+  String get cardErrorSub => '重插或换一张卡';
 
   @override
   String get cardBlankTile => '未格式化';
 
   @override
-  String get cardBlankSub =>
-      '卡上没有录音设备能用的 FAT32 或 exFAT 文件系统（全新的空白卡，或者 ext4、NTFS 的卡），下面可以格式化；在那之前只能实时上传';
+  String get cardBlankSub => '格式化后才能离线录音';
 
   @override
   String get cardForeignTile => '无法识别';
 
   @override
-  String get cardForeignSub =>
-      '卡上有分区或文件系统，录音设备却用不了（比如在 Mac 上抹成了 GUID 分区表，或者文件系统坏了），卡上可能还有内容。请把卡接到电脑上，先备份，再格式化成 FAT32 或 exFAT（用 MBR 分区方案，或者不分区）；在那之前只能实时上传';
+  String get cardForeignSub => '先在电脑上备份，再格式化';
 
   @override
   String get cardFormattingTile => '格式化中';
@@ -1096,7 +1093,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get beanFetching => '正在取回录音豆里的录音';
 
   @override
-  String get beanSyncHelp => '录音豆没在录音时，取回它录下而这台手机还没有的部分';
+  String get beanSyncHelp => '只取这台手机还没有的部分';
 
   @override
   String get beanUnbindSub => '这台手机不再连它，改用手机麦克风；录音豆本身什么也不改';
@@ -1105,8 +1102,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get beanWifi => 'Wi‑Fi 快传';
 
   @override
-  String get beanWifiSub =>
-      '录音豆没在录音时可用：让它开热点，手机连上去快速取回还没有的录音，取完回到蓝牙。手机会问要不要加入它的网络；期间留在这个页面';
+  String get beanWifiSub => '停录后可用，期间留在这个页面';
 
   @override
   String get beanWifiRecording => '豆子正在录音：先在豆子上停录，再点 Wi‑Fi 快传';
@@ -1844,4 +1840,98 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get close => '关闭';
+
+  @override
+  String helpFor(Object title) {
+    return '$title说明';
+  }
+
+  @override
+  String get howItRecords => '录音方式';
+
+  @override
+  String get recorderUnboundShort => '绑定后开始录音，现在用的是手机麦克风';
+
+  @override
+  String get kickedShort => '已被另一台手机绑定。重新添加可以拿回来，那台手机会断开。';
+
+  @override
+  String get pauseHelp => '暂停期间不录音，之后也补不回来。到时自动继续，也可以提前继续。暂停和继续都要录音设备连着手机。';
+
+  @override
+  String get batteryHelp => '录音设备连着手机时才显示电量；有电压读数时一并显示。「充电异常」表示插着电源，但电池没在充电。';
+
+  @override
+  String get cardHelp => '手机不在旁边时，录音先存在录音设备里，连回后自动补传。卡片上的进度条是剩余空间。';
+
+  @override
+  String cardSize(Object free, Object total) {
+    return '容量：可用 $free，共 $total';
+  }
+
+  @override
+  String offlineHours(Object hours) {
+    return '约 $hours 小时';
+  }
+
+  @override
+  String offlineMinutes(Object minutes) {
+    return '约 $minutes 分钟';
+  }
+
+  @override
+  String get offlineUnder10 => '不足 10 分钟';
+
+  @override
+  String get offlineLeft => '离线可录';
+
+  @override
+  String offlineHelp(Object time) {
+    return '离线可录$time。这是按连续录音时实测的最高用量估算的，并向下取整；安静时用得慢，实际时长随说话多少变化。存满后会覆盖最早的录音。';
+  }
+
+  @override
+  String get cardBusyHelp => '存储卡暂不可用，请先在电脑上推出并拔掉 USB 线，稍后自动恢复；实时上传照常';
+
+  @override
+  String get cardNoneHelp => '没插卡或没插好：只能实时上传，手机不在旁边时录不下来';
+
+  @override
+  String get cardErrorHelp => '重插或换一张卡；实时上传照常';
+
+  @override
+  String get cardBlankHelp =>
+      '卡上没有录音设备能用的 FAT32 或 exFAT 文件系统（全新的空白卡，或者 ext4、NTFS 的卡），下面可以格式化；在那之前只能实时上传';
+
+  @override
+  String get cardForeignHelp =>
+      '卡上有分区或文件系统，录音设备却用不了（比如在 Mac 上抹成了 GUID 分区表，或者文件系统坏了），卡上可能还有内容。请把卡接到电脑上，先备份，再格式化成 FAT32 或 exFAT（用 MBR 分区方案，或者不分区）；在那之前只能实时上传';
+
+  @override
+  String get syncHelp =>
+      '录音设备连上手机后，在后台自动取回它离线录下的音频，不耽误实时上传。补完前，服务端定稿先停在积压处，初稿和实时分析照常。';
+
+  @override
+  String get beanSyncMore => '取回录音豆录下而这台手机还没有的部分：正在录的文件边录边补，已经录完的文件在豆子停录后补传。';
+
+  @override
+  String get manageHelp => '「寻找录音豆」让它蜂鸣并红绿闪灯，按一下它的按键就静音。别名只存在这台手机上。';
+
+  @override
+  String get beanWifiHelp =>
+      '录音豆没在录音时可用：让它开热点，手机连上去快速取回还没有的录音，取完回到蓝牙。手机会问要不要加入它的网络；期间留在这个页面';
+
+  @override
+  String get diagnostics => '设备诊断';
+
+  @override
+  String get diagnosticsSub => '实时监听，排查底噪和断流';
+
+  @override
+  String get diagnosticsHelp =>
+      '录音设备的声音直接在手机上播放，不经服务器，慢约半秒。建议戴耳机，外放会被麦克风收回去。收起这一栏、离开这个页面或离开 App，都会自动关闭。';
+
+  @override
+  String get listenColumns =>
+      '每秒一行。电平、哼声（50 Hz 及谐波）：dBFS；全0：连续 10 ms 以上全是 0 的毫秒数（麦克风没数据）；满幅：削顶的样本数；丢失：蓝牙丢掉的毫秒数；延迟：从录音设备的麦克风到手机输出的毫秒数';
 }

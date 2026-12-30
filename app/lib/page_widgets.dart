@@ -4,17 +4,40 @@ import 'package:flutter/material.dart';
 import 'l10n/app_localizations.dart';
 import 'recorder.dart';
 
-/// A titled block of a native page (recorder, upload).
-Widget sectionCard(BuildContext context, String title, Widget child) {
+/// A "?" that opens a bottom sheet with what a section's short lines leave out; its icon sits at the end of its 48 px target.
+Widget helpButton(BuildContext context, String title, List<String> paragraphs) => IconButton(
+      tooltip: AppLocalizations.of(context).helpFor(title),
+      padding: EdgeInsets.zero,
+      alignment: AlignmentDirectional.centerEnd,
+      icon: Icon(Icons.help_outline_rounded, size: 20, color: Theme.of(context).colorScheme.onSurfaceVariant),
+      onPressed: () => showModalBottomSheet(
+        context: context,
+        showDragHandle: true,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (c) => SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Semantics(header: true, child: Text(title, style: Theme.of(c).textTheme.titleMedium)),
+              for (final p in paragraphs) Padding(padding: const EdgeInsets.only(top: 12), child: Text(p, style: Theme.of(c).textTheme.bodyMedium)),
+            ]),
+          ),
+        ),
+      ),
+    );
+
+/// A titled block of a native page (recorder, upload), with a [help] button (helpButton) by its title.
+Widget sectionCard(BuildContext context, String title, Widget child, {Widget? help}) {
   final t = Theme.of(context), cs = t.colorScheme;
+  final heading = Text(title, style: t.textTheme.labelLarge?.copyWith(color: cs.onSurfaceVariant));
   return Card.filled(
       margin: const EdgeInsets.only(top: 12),
       color: cs.surfaceContainerLow,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+        padding: EdgeInsets.fromLTRB(16, help == null ? 14 : 0, 16, 14),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(title, style: t.textTheme.labelLarge?.copyWith(color: cs.onSurfaceVariant)),
-          const SizedBox(height: 10),
+          if (help == null) ...[heading, const SizedBox(height: 10)] else Row(children: [Expanded(child: heading), help]),
           child,
         ]),
       ));
@@ -44,27 +67,28 @@ Widget groupCard(BuildContext context, String title, List<Widget> rows, {Key? ke
 
 /// One number with its icon, a line under it and, given a fraction, a bar (battery, card, queue).
 Widget statTile(BuildContext context,
-    {required IconData icon, required Color color, required String label, required String value, String? sub, double? fraction}) {
+    {required IconData icon, required Color color, required String label, required String value, String? sub, double? fraction, Widget? help}) {
   final t = Theme.of(context), cs = t.colorScheme;
   return Expanded(
     child: Card.filled(
       margin: EdgeInsets.zero,
       color: cs.surfaceContainerLow,
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.fromLTRB(16, help == null ? 16 : 3, 16, 16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(children: [
             Icon(icon, color: color, size: 22),
             const SizedBox(width: 6),
-            Flexible(
+            Expanded(
               child: FittedBox(
                 fit: BoxFit.scaleDown,
                 alignment: AlignmentDirectional.centerStart,
                 child: Text(label, maxLines: 1, style: t.textTheme.labelLarge?.copyWith(color: cs.onSurfaceVariant)),
               ),
             ),
+            ?help,
           ]),
-          const SizedBox(height: 10),
+          if (help == null) const SizedBox(height: 10),
           // a narrow tile (three in a row) shrinks a long value rather than wrapping it
           FittedBox(fit: BoxFit.scaleDown, alignment: AlignmentDirectional.centerStart,
               child: Text(value, maxLines: 1, style: t.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w600))),
@@ -81,7 +105,7 @@ Widget statTile(BuildContext context,
 }
 
 /// The header of a native page: an icon, a name, and chips saying what is going on.
-Widget heroCard(BuildContext context, {required IconData icon, required String title, required List<Widget> chips}) {
+Widget heroCard(BuildContext context, {required IconData icon, required String title, required List<Widget> chips, Widget? help}) {
   final t = Theme.of(context), cs = t.colorScheme;
   return Card.filled(
     margin: const EdgeInsets.only(top: 8),
@@ -98,6 +122,7 @@ Widget heroCard(BuildContext context, {required IconData icon, required String t
             Wrap(spacing: 8, runSpacing: 6, children: chips),
           ]),
         ),
+        ?help,
       ]),
     ),
   );

@@ -75,6 +75,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
   bool finding = false;
   Timer? timer;
   bool unbinding = false;
+  final diagnostics = ExpansibleController();
   @override
   Map get fastStatus => st;
   @override
@@ -93,10 +94,21 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!TickerMode.valuesOf(context).enabled) _stopListening();  // another page covers this one (a sheet or dialog does not)
+  }
+
+  @override
   void dispose() {
     timer?.cancel();
+    diagnostics.dispose();
+    _stopListening();
     super.dispose();
   }
+
+  /// Off whatever the last status said: a start tapped a moment ago may not be in it yet. Nothing to stop: nothing done.
+  void _stopListening() => Recorder.listen(false).ignore();
 
   Future<void> _loadAliases() async {
     final al = await RecorderAliases.load();
@@ -254,7 +266,8 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     final fw = (hw['fw'] ?? r['fw']) as String?;
     final recording = st['running'] == true, linked = recording && hw.isNotEmpty;
     final live = st['connected'] == true;  // the link is up (its text is for showing, not for comparing)
-    final store = hw['store'] as int?, free = (hw['free_kb'] as num?) ?? 0, total = (hw['total_kb'] as num?) ?? 0;
+    final store = hw['store'] as int?, total = (hw['total_kb'] as num?) ?? 0;
+    final free = ((hw['free_kb'] as num?) ?? 0).clamp(0, total);  // never more than there is, whatever it reports
     final battery = hw['battery'] as int?;
     final y = syncSpec(st), syncLive = (st['syncLive'] as num?) ?? 0;
     final syncing = recording && y.reading && y.phase != 'wifi';  // as the top bar's chip
@@ -280,14 +293,18 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
                 ? (l.connected, Colors.green.shade600, Icons.bluetooth_connected_rounded)
                 : (l.connecting, cs.secondary, Icons.bluetooth_searching_rounded);
 
-    Widget section(String title, Widget child) => sectionCard(context, title, child);
-    Widget stat({required IconData icon, required Color color, required String label, required String value, String? sub, double? fraction}) =>
-        statTile(context, icon: icon, color: color, label: label, value: value, sub: sub, fraction: fraction ?? 0);
+    Widget section(String title, Widget child, List<String> help) =>
+        sectionCard(context, title, child, help: helpButton(context, title, help));
+    Widget stat({required IconData icon, required Color color, required String label, required String value, String? sub, double? fraction,
+            required List<String> help}) =>
+        statTile(context, icon: icon, color: color, label: label, value: value, sub: sub, fraction: fraction ?? 0,
+            help: helpButton(context, label, help));
 
     final card = cardState(l, hw);
     final cardColor = store == null || store == -16 ? cs.outline : store != 0 ? cs.error : free < total * 0.1 ? Colors.orange.shade700 : cs.primary;
-    final (String cardValue, String? cardSub) =
-        !linked ? ('—', null) : card != null ? (card.tile, card.sub) : (sizeText(free), l.cardFreeOf(sizeText(total)));
+    final offline = linked && card == null ? offlineText(l, hw['model'] ?? model, free, total) : null;  // a small flash: time, not MB
+    final (String cardValue, String? cardSub) = !linked ? ('—', null) : card != null ? (card.tile, card.sub)
+        : offline != null ? (offline, l.offlineLeft) : (sizeText(free), l.cardFreeOf(sizeText(total)));
 
     final small = t.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant);
     final add = FilledButton.icon(
@@ -295,10 +312,11 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
         style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)));
     if (name == null) {
       return ListView(padding: const EdgeInsets.fromLTRB(16, 4, 16, 32), children: [
-        heroCard(context, icon: Icons.mic_external_on_rounded, title: l.notBound, chips: [stateChip(l.notBound, cs.outline, Icons.link_off_rounded)]),
+        heroCard(context, icon: Icons.mic_external_on_rounded, title: l.notBound, chips: [stateChip(l.notBound, cs.outline, Icons.link_off_rounded)],
+            help: helpButton(context, l.howItRecords, [l.recorderUnboundHelp])),
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 12),
-          child: Text(l.recorderUnboundHelp, style: small),
+          child: Text(l.recorderUnboundShort, style: small),
         ),
         add,
         const SizedBox(height: 10),
@@ -320,47 +338,31 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
           r['kicked'] == true ? stateChip(l.kickedChip, cs.error, Icons.link_off_rounded) : stateChip(chip, chipColor, chipIcon),
           if (alias != null) Chip(label: Text(name), visualDensity: VisualDensity.compact),
           if (model != null) Chip(label: Text(model), visualDensity: VisualDensity.compact),
-        ]),
+        ], help: helpButton(context, l.howItRecords, [if (r['kicked'] == true) l.kickedHelp, bean ? l.beanRecorderHelp : l.recorderHelp])),
         if (r['kicked'] == true) ...[
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
-            child: Text('${l.kickedHelp}${Platform.isIOS ? l.kickedIosForget(name) : ''}', style: small),
+            child: Text('${l.kickedShort}${Platform.isIOS ? l.kickedIosForget(name) : ''}', style: small),
           ),
           add,
         ],
-        Padding(
-          padding: const EdgeInsets.only(top: 8),
-          child: Text(bean ? l.beanRecorderHelp : l.recorderHelp, style: small),
-        ),
         // pause
         if (!bean) section(l.pauseRecording, Row(children: [
           Expanded(child: Text(!linked ? l.pauseNeedsLink : pausedMin > 0 ? l.pausedResumesIn(pausedMin) : l.recordingNow)),
           if (linked) PauseButton(paused: pausedMin > 0, onDone: _pauseDone, labels: true),
-        ])),
-        // listening on this phone (Listen.swift, Listen.kt)
-        if (!bean) section(l.liveListening, Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            secondary: Icon(Icons.headphones_rounded, color: listen != null ? cs.primary : cs.onSurfaceVariant),
-            title: Text(l.listenOnPhone),
-            subtitle: Text(!linked && listen == null
-                ? l.listenNeedsLink
-                : l.listenHelp),
-            value: listen != null,
-            onChanged: linked || listen != null ? (v) => _call(() => Recorder.listen(v)) : null,
-          ),
-          if (listen != null) ListenLines(lines: listen),
-        ])),
+        ]), [l.pauseHelp]),
         // battery and card
         const SizedBox(height: 12),
         IntrinsicHeight(
           child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             stat(icon: hwBatteryIcon(hw, linked: linked),
                 color: hwBatteryColor(cs, hw, linked: linked), label: l.battery, value: linked && battery != null ? '$battery%' : '—', sub: linked ? powerText(l, hw) : null,
-                fraction: linked && battery != null ? battery / 100 : 0),
+                fraction: linked && battery != null ? battery / 100 : 0, help: [l.batteryHelp]),
             const SizedBox(width: 12),
             stat(icon: Icons.sd_card_rounded, color: cardColor, label: l.card, value: cardValue, sub: cardSub,
-                fraction: linked && total > 0 ? (total - free) / total : 0),
+                fraction: linked && total > 0 ? free / total : 0,  // the space left, as the text
+                help: card != null ? [card.help] : [if (offline != null) l.offlineHelp(offline), l.cardHelp,
+                  if (linked) l.cardSize(sizeText(free), sizeText(total))]),
           ]),
         ),
         if (linked && hw['card'] == 'blank' && (hw['card_kb'] as num? ?? 0) > 0)
@@ -423,7 +425,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
               const SizedBox(width: 8),
               Expanded(child: Text(st['lastSync'] == null ? l.syncIdleHelp : nativeText(context, st['lastSync']))),
             ]),
-        ])),
+        ]), [bean ? l.beanSyncMore : l.syncHelp]),
         // firmware and binding
         section(l.deviceManagement, Column(children: [
           if (!bean) ...[
@@ -460,6 +462,38 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
             const Divider(height: 20),
             FirmwareTile(name: name, model: model, fw: fw, dfu: dfu, dfuBusy: st['dfuBusy'] == true),
             const Divider(height: 20),
+            // listening on this phone (Listen.swift, Listen.kt): off again when this is folded or the page left
+            ExpansionTile(
+              controller: diagnostics,
+              key: const PageStorageKey('diagnostics'),  // still open after scrolling away and back, listening with it
+              tilePadding: EdgeInsets.zero,
+              shape: const Border(),
+              expandedCrossAxisAlignment: CrossAxisAlignment.start,
+              childrenPadding: const EdgeInsets.only(bottom: 8),
+              leading: const Icon(Icons.troubleshoot_rounded),
+              title: Text(l.diagnostics),
+              subtitle: Text(l.diagnosticsSub, style: t.textTheme.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),  // as a ListTile's
+              onExpansionChanged: (open) => open ? null : _call(() => Recorder.listen(false)),
+              children: [
+                Row(children: [
+                  Expanded(child: Text(l.liveListening, style: t.textTheme.labelLarge?.copyWith(color: cs.onSurfaceVariant))),
+                  helpButton(context, l.diagnostics, [l.diagnosticsHelp, l.listenColumns]),
+                ]),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  secondary: Icon(Icons.headphones_rounded, color: listen != null ? cs.primary : cs.onSurfaceVariant),
+                  title: Text(l.listenOnPhone),
+                  subtitle: Text(!linked && listen == null ? l.listenNeedsLink : l.listenHelp),
+                  value: listen != null,
+                  // while it folds away the switch still takes a tap: off only, or it would play on out of sight
+                  onChanged: linked || listen != null
+                      ? (v) { if (!v || diagnostics.isExpanded) _call(() => Recorder.listen(v)); }
+                      : null,
+                ),
+                if (listen != null) ListenLines(lines: listen),
+              ],
+            ),
+            const Divider(height: 20),
           ],
           // #431: the bean's Wi-Fi fast transfer, by hand
           if (bean && const [TargetPlatform.iOS, TargetPlatform.android].contains(t.platform)) ...[  // the tests' too
@@ -479,7 +513,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
             subtitle: Text(bean ? (fetching ? l.beanUnbindAfterSync : l.beanUnbindSub) : fetching ? l.unbindAfterSync : l.unbindSub),
             onTap: fetching ? null : () => _unbind(name, linked, bean),
           ),
-        ])),
+        ]), [bean ? l.beanWifiHelp : l.manageHelp]),
       ]),
     );
   }

@@ -111,7 +111,7 @@
       "blank": "not formatted: format it on the app's recorder page; live upload only until then",
       "foreign": "not readable: the card has a partition or file system the recorder can't use; sort it out on a computer. Live upload only until then",
       "error": "Card error: reinsert or replace it",
-      "free": "{free} / {total} GB free"
+      "free": "{free} / {total} {unit} free"
     },
     "holdLeft": "the phone has been silent since {seen}; waiting until {until} at the latest",
     "holdStale": "No backfill progress for {minutes} min, so finals went on; older audio arriving later will be transcribed afterwards.",

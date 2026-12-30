@@ -271,7 +271,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get listenHelp =>
-      'The recorder\'s sound plays straight on the phone, not through the server, about half a second late; it turns off when you leave the app. Use headphones: the speaker would be picked up by the microphone';
+      'Use headphones; it turns off when you fold this or leave the page';
 
   @override
   String get battery => 'Battery';
@@ -287,16 +287,16 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get syncLiveHelp =>
-      'Live upload carries on and the card\'s backlog uploads in the background; until it is in, the server\'s finals wait at the backlog, drafts and live analysis carry on';
+      'Catching up in the background; live upload carries on';
 
   @override
   String syncFirstHelp(Object left) {
-    return 'Live upload starts once the file being recorded is fetched ($left left); older recordings follow in the background';
+    return 'Live upload starts once the current file is fetched ($left left)';
   }
 
   @override
   String get syncIdleHelp =>
-      'While connected, the audio the recorder recorded offline is fetched in the background without holding up live upload';
+      'Offline recordings are fetched automatically once connected';
 
   @override
   String get deviceManagement => 'Device';
@@ -335,7 +335,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String listenLegend(Object queued) {
-    return 'A line a second. Level, hum (50 Hz and harmonics): dBFS; zeros: ms in runs of 10 ms or more of exact zeros (no data from the mic); clip: clipped samples; lost: ms lost over Bluetooth; delay: ms from the recorder\'s mic to the phone\'s output, $queued of it buffered on the phone';
+    return '$queued ms of the delay is buffered on the phone';
   }
 
   @override
@@ -835,36 +835,31 @@ class AppLocalizationsEn extends AppLocalizations {
   String get cardBusyTile => 'Unavailable';
 
   @override
-  String get cardBusySub =>
-      'Card temporarily unavailable; eject it on the computer and unplug USB to recover; live upload carries on';
+  String get cardBusySub => 'Eject it on the computer, then unplug USB';
 
   @override
   String get cardNoneTile => 'No card';
 
   @override
-  String get cardNoneSub =>
-      'No card, or not seated: live upload only, nothing is recorded while the phone is away';
+  String get cardNoneSub => 'Nothing is recorded while the phone is away';
 
   @override
   String get cardErrorTile => 'Error';
 
   @override
-  String get cardErrorSub =>
-      'Reseat or replace the card; live upload carries on';
+  String get cardErrorSub => 'Reseat or replace the card';
 
   @override
   String get cardBlankTile => 'Not formatted';
 
   @override
-  String get cardBlankSub =>
-      'The card has no FAT32 or exFAT file system the recorder can use (a new blank card, or one with ext4 or NTFS); format it below. Until then, live upload only';
+  String get cardBlankSub => 'Format it to record offline';
 
   @override
   String get cardForeignTile => 'Not readable';
 
   @override
-  String get cardForeignSub =>
-      'The card has a partition or file system the recorder can\'t use (say, erased on a Mac with a GUID partition map, or a damaged file system), and may still hold files. Put it in a computer, back it up, then format it as FAT32 or exFAT (with an MBR partition map, or none). Until then, live upload only';
+  String get cardForeignSub => 'Back it up on a computer, then format it';
 
   @override
   String get cardFormattingTile => 'Formatting';
@@ -1132,8 +1127,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get beanFetching => 'Fetching the recordings on the bean';
 
   @override
-  String get beanSyncHelp =>
-      'While the bean is not recording, the phone fetches what it recorded that this phone does not have yet';
+  String get beanSyncHelp => 'Only what this phone does not have yet';
 
   @override
   String get beanUnbindSub =>
@@ -1144,7 +1138,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get beanWifiSub =>
-      'While the bean is not recording: it opens a hotspot, the phone joins it to fetch what it lacks fast, then goes back to Bluetooth. The phone asks whether to join its network; stay on this page meanwhile';
+      'Available once the bean stops recording; stay on this page meanwhile';
 
   @override
   String get beanWifiRecording =>
@@ -1932,4 +1926,109 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get close => 'Close';
+
+  @override
+  String helpFor(Object title) {
+    return 'About $title';
+  }
+
+  @override
+  String get howItRecords => 'How it records';
+
+  @override
+  String get recorderUnboundShort =>
+      'It records once bound; this phone\'s microphone is used now';
+
+  @override
+  String get kickedShort =>
+      'Another phone bound this recorder. Add it again to take it back; the other phone is pushed out.';
+
+  @override
+  String get pauseHelp =>
+      'Nothing is recorded while paused, and it can\'t be recovered later. Recording resumes by itself when the time is up, or earlier if you resume it. Pausing and resuming need the recorder connected.';
+
+  @override
+  String get batteryHelp =>
+      'Shown while the recorder is connected, with the battery voltage when it reports one. \"Charging issue\" means it is plugged in but the battery is not charging.';
+
+  @override
+  String get cardHelp =>
+      'While the phone is away, recordings are kept on the recorder and uploaded once it is back. The bar shows the space left.';
+
+  @override
+  String cardSize(Object free, Object total) {
+    return 'Capacity: $free free of $total';
+  }
+
+  @override
+  String offlineHours(Object hours) {
+    return 'About $hours h';
+  }
+
+  @override
+  String offlineMinutes(Object minutes) {
+    return 'About $minutes min';
+  }
+
+  @override
+  String get offlineUnder10 => 'Under 10 min';
+
+  @override
+  String get offlineLeft => 'of offline recording';
+
+  @override
+  String offlineHelp(Object time) {
+    return '$time of offline recording. Estimated from the highest usage measured while recording nonstop, rounded down; quiet hours use less, so the actual time varies with how much is said. Once full, the oldest recordings are overwritten.';
+  }
+
+  @override
+  String get cardBusyHelp =>
+      'Card temporarily unavailable; eject it on the computer and unplug USB to recover; live upload carries on';
+
+  @override
+  String get cardNoneHelp =>
+      'No card, or not seated: live upload only, nothing is recorded while the phone is away';
+
+  @override
+  String get cardErrorHelp =>
+      'Reseat or replace the card; live upload carries on';
+
+  @override
+  String get cardBlankHelp =>
+      'The card has no FAT32 or exFAT file system the recorder can use (a new blank card, or one with ext4 or NTFS); format it below. Until then, live upload only';
+
+  @override
+  String get cardForeignHelp =>
+      'The card has a partition or file system the recorder can\'t use (say, erased on a Mac with a GUID partition map, or a damaged file system), and may still hold files. Put it in a computer, back it up, then format it as FAT32 or exFAT (with an MBR partition map, or none). Until then, live upload only';
+
+  @override
+  String get syncHelp =>
+      'While connected, the audio the recorder recorded offline is fetched in the background without holding up live upload. Until it is in, the server\'s finals wait at the backlog; drafts and live analysis carry on.';
+
+  @override
+  String get beanSyncMore =>
+      'The phone fetches what the bean recorded that it does not have yet: the file being recorded is filled in as it records, finished files after the bean stops.';
+
+  @override
+  String get manageHelp =>
+      '\"Find recorder\" makes it beep and flash red and green; press its button to silence it. Aliases are kept on this phone only.';
+
+  @override
+  String get beanWifiHelp =>
+      'While the bean is not recording: it opens a hotspot, the phone joins it to fetch what it lacks fast, then goes back to Bluetooth. The phone asks whether to join its network; stay on this page meanwhile';
+
+  @override
+  String get diagnostics => 'Device diagnostics';
+
+  @override
+  String get diagnosticsSub =>
+      'Live listening, to check for noise and dropouts';
+
+  @override
+  String get diagnosticsHelp =>
+      'The recorder\'s sound plays straight on the phone, not through the server, about half a second late. Use headphones: the speaker would be picked up by the microphone. It turns off when you fold this section, leave the page or leave the app.';
+
+  @override
+  String get listenColumns =>
+      'A line a second. Level, hum (50 Hz and harmonics): dBFS; zeros: ms in runs of 10 ms or more of exact zeros (no data from the mic); clip: clipped samples; lost: ms lost over Bluetooth; delay: ms from the recorder\'s mic to the phone\'s output';
 }
