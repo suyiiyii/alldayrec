@@ -12,6 +12,9 @@ LATE_SETTLE_S = float(os.environ.get("LATE_SETTLE_S", "180"))
 JOIN_MS = 2000
 MIN_LATE_MS = 500  # timestamp jitter and sub-sentence slivers are not a new ASR job
 MAX_LATE_AUDIO_MS = 30 * 60 * 1000  # each part commits independently of later timeouts
+# How far behind the reader's place a piece may start and still have its new end streamed (audio.stream looks no further
+# back, an index range). shortcut: one that starts earlier is late as a whole; a phone's pieces are a minute at most
+TAIL_MS = 600_000
 
 
 def union(ranges):
@@ -54,10 +57,25 @@ def is_late(device: str, start_ms: int) -> bool:
     return start_ms <= cursor or bool(final and start_ms < dt.datetime.fromisoformat(final).timestamp() * 1000)
 
 
+def late_until(device: str, start_ms: int) -> float:
+    """Where a late piece stops being late (unix ms): where what the reader has taken ends. What the piece has after that
+    is new, and audio.stream hands it out: a recorder's new file starts with the last seconds of the one before, so its
+    first piece starts early and ends past everything read. No reader: where the next one starts, finalized_to."""
+    final = db.kv(f"finalized_to:{device}")
+    done = dt.datetime.fromisoformat(final).timestamp() * 1000 if final else 0.0
+    if device not in T().read_to:
+        return done
+    cursor = max(T().read_to[device], db.kv(f"read_to:{device}") or -1)
+    if start_ms <= cursor - TAIL_MS:
+        return float("inf")
+    return max(done, cursor, db.kv(f"read_end:{device}") or 0)
+
+
 def record(t, device: str, start_ms: int, end_ms: int, now_ms: int):
     """Called by both audio save paths before replacing pieces, inside that write transaction."""
     if not is_late(device, start_ms):
         return False
+    end_ms = round(min(end_ms, late_until(device, start_ms)))
     # All these pieces predate this save (including a shorter copy being replaced). A timestamp tie is
     # still earlier: the append lock serializes uploads. NULL receipt times predate the ledger too.
     covered = [(r[0], round(r[0] + r[1] * 1000)) for r in t.execute(
@@ -104,7 +122,7 @@ def reset_reader(device: str, after_ms: int):
     with db.tx() as t:
         db.put_kv(f"read_to:{device}", after_ms - 1, t)
         db.put_kv(f"read_end:{device}", after_ms, t)
-        T().read_to[device] = after_ms - 1
+        T().read_to[device], T().read_done[device] = after_ms - 1, after_ms
         for r in t.execute("SELECT * FROM late_spans WHERE device=? AND status != 'done'", (device,)).fetchall():
             ranges = substantial([[a, min(b, after_ms)] for a, b in json.loads(r["ranges"]) if a < after_ms])
             if ranges == json.loads(r["ranges"]):

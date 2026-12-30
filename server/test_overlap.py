@@ -73,6 +73,7 @@ def test_backlog_counts_once(tmp_path):
     # handed out: the card's 10 and the live pieces reaching past each card piece's end (0 s, then 60 s, 120 s, ... 540 s)
     assert audio.queued(DEVICE) == 20, "a live piece the card's cover whole is not handed out"
     T().read_to[DEVICE] = int(t0.timestamp() * 1000) + 60_000  # its reader has had the pieces to the live one at 60 s
+    T().read_done[DEVICE] = T().read_to[DEVICE] + LIVE_S * 1000
     assert audio.queued(DEVICE) == 9 + 8, "the card's from 67 s on, the live ones from 120 s on"
 
 

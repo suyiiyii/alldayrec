@@ -413,6 +413,58 @@ def test_status_ignores_legacy_standby(tmp_path):
     assert d["recording"] and d["standby"] is None, d
 
 
+def test_end_waits_for_a_tail_the_store_cannot_give_yet(tmp_path, monkeypatch):
+    """A recorder's last piece starts behind the reader and ends past it, and the object store is down as the reader
+    comes to it: taken but not read, it is still on its way, so the recording does not end without it (12-30: the
+    final layer cut at 25 s, 1 s later, and dropped end_at). Once it is read, all of it is finalized."""
+    rig(tmp_path, monkeypatch, hear)
+    monkeypatch.setattr(audio, "GONE_RETRY_S", 0.2)
+    x = np.zeros(32 * SR, np.int16)
+    for i, (a, b) in enumerate(((16, 19), (23, 28))):  # the second goes on past the first piece's end
+        x[a * SR:b * SR] = tone(i, b - a)
+    t0 = dt.datetime.fromtimestamp(round(time.time()) - 900)
+    at = lambda s: t0 + dt.timedelta(seconds=s)
+    finals = lambda: [r["text"] for r in db.sentences(core.iso(t0), core.iso(at(60)), source=DEVICE)]
+    down, tries, read = True, 0, audio.samples
+
+    def samples(p, *a, **kw):
+        nonlocal tries
+        if down and p["start_ms"] == int(at(12).timestamp() * 1000):
+            tries += 1
+            raise audio.store.Unreachable("test outage")
+        return read(p, *a, **kw)
+    monkeypatch.setattr(audio, "samples", samples)
+
+    async def until(ok):
+        with anyio.fail_after(30):
+            while not ok():
+                await anyio.sleep(0.05)
+
+    async def run():
+        nonlocal down
+        save(at(15), wav(x[15 * SR:25 * SR]))
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(device_pipeline.pipeline, DEVICE)
+            await until(lambda: DEVICE in T().read_to and not audio.queued(DEVICE))
+            save(at(12), wav(x[12 * SR:]))
+            db.put_kv(f"end_at:{DEVICE}", core.iso(at(32)))
+            await until(lambda: tries)
+            assert db.kv(f"read_end:{DEVICE}") == int(at(32).timestamp() * 1000), "selected: a save is judged late by it"
+            await anyio.sleep(4)  # the final layer looks every 2 s at the most
+            assert tries > 5 and audio.queued(DEVICE) == 1 and db.kv(f"end_at:{DEVICE}"), "waited for"
+            assert "1" not in finals() and (st().done_to is None or st().done_to < at(24)), (finals(), st().done_to)
+            down = False
+            await until(lambda: not db.kv(f"end_at:{DEVICE}"))
+            assert audio.queued(DEVICE) == 0 and T().read_done[DEVICE] == int(at(32).timestamp() * 1000)
+            assert (at(32) - st().done_to).total_seconds() < 0.5
+            tg.cancel_scope.cancel()
+    anyio.run(run)
+    rows = db.sentences(core.iso(t0), core.iso(at(60)), source=DEVICE)
+    assert [r["text"] for r in rows] == ["0", "1"], rows
+    a, b = (dt.datetime.fromisoformat(rows[1][k]) for k in ("start", "end"))
+    assert abs((a - at(23)).total_seconds()) < 0.5 and abs((b - at(28)).total_seconds()) < 0.5, "one sentence, whole"
+
+
 def test_stop_drops_a_too_short_conversation(tmp_path, monkeypatch):
     """The recorder stops after less than MIN_S of speech (an imported file of a sentence or two): the conversation is
     dropped as too short, and with it goes the open one the pages show and the store keeps (10-24: still 进行中 after

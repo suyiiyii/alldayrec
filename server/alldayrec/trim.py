@@ -96,7 +96,7 @@ def lock():
 def candidates(now_ms: int) -> dict[str, dict]:
     """Every hour file with its rows and why it may not be trimmed now (reason None: it may)."""
     c, out = db.conn(), {}
-    for r in c.execute("SELECT device, start_ms, seconds, path, pos, size, n, received_ms FROM pieces ORDER BY path, pos"):
+    for r in c.execute("SELECT device, start_ms, seconds, path, pos, size, n, samples, received_ms FROM pieces ORDER BY path, pos"):
         out.setdefault(r["path"], {"path": r["path"], "rows": []})["rows"].append(r)
     done = {r[0] for r in c.execute("SELECT path FROM trims WHERE state NOT IN ('writing', 'abandoned')")}  # a crash's: done again
     finalized = {k.removeprefix("finalized_to:"): db.ms(at) for k, v in c.execute("SELECT key, value FROM kv WHERE key LIKE 'finalized_to:%'")

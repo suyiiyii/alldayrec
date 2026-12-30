@@ -36,7 +36,7 @@ description: "服务器里有哪些对象（上传块、定稿段、句子、对
 | 历史对话音频 | 旧版独立 Opus 文件 | `(conv_id, part)` | `conversation_audio` | 旧版本 | 新录音按小时写入 | 按保留期清理 |
 | 定稿段 | 定稿层一次送给引擎的音频 | 无 | 内存 | `device_pipeline.py` 的 `final_piece` | — | 提交后从内存里丢掉 |
 | 处理覆盖 | 本设备已处理的时间范围，含停顿 | `(device, start_ms, end_ms, layer)` | `processed_audio` | 定稿段提交（`final`）或迟到区间提交（`late`） | 补传时只检查本设备的覆盖 | 保留，旧版 `standby` 仍计入覆盖 |
-| 迟到区间 | 到得太晚、定稿层已经读过去的一段音频 | `id` | `late_spans` | 上传时判定为迟到（`late_store.record`）、历史补扫（`late_backfill.py`） | 迟到处理器：拆分、改状态、记重试 | `waiting` → `processing` → `done`，或 `deferred`、`failed`（重试：`late_store.requeue`，回到 `waiting`） |
+| 迟到区间 | 到得太晚、定稿层已经读过去的一段音频。上传块只有读取位置之前的部分算，之后的部分照常进实时流 | `id` | `late_spans` | 上传时判定为迟到（`late_store.record`）、历史补扫（`late_backfill.py`） | 迟到处理器：拆分、改状态、记重试 | `waiting` → `processing` → `done`，或 `deferred`、`failed`（重试：`late_store.requeue`，回到 `waiting`） |
 | 设备进度 | 每台设备的游标和标志 | 键名 | `kv` 表 | 处理流程、上传接口 | 同左 | 见下文[处理循环](#处理循环) |
 
 `kv` 里和一台设备 `<d>` 有关的键：

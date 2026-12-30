@@ -36,7 +36,7 @@ Almost every object carries a device (`device` or `source`) and a time range. Th
 | Legacy archive | Opus object | `(conv_id, part)` | `conversation_audio` | Older versions | New uploads use hourly storage | Expires per policy |
 | Final piece | Audio the final layer sends to the engine at once | None | Memory | `final_piece` in `device_pipeline.py` | — | Dropped from memory after its commit |
 | Processed coverage | Time this device has processed, including pauses | `(device, start_ms, end_ms, layer)` | `processed_audio` | Final piece (`final`) or late span (`late`) commit | Late uploads check only this device’s coverage | Kept, including historical `standby` ranges |
-| Late span | Audio that arrived after the final layer had read past its time | `id` | `late_spans` | An upload found late (`late_store.record`) or a historical scan (`late_backfill.py`) | The late processor: splits it, sets its status, counts tries | `waiting` → `processing` → `done`, or `deferred`, `failed` (a retry, `late_store.requeue`: back to `waiting`) |
+| Late span | Audio that arrived after the final layer had read past its time. Of an upload, only what lies before the reader's place: the rest streams as usual | `id` | `late_spans` | An upload found late (`late_store.record`) or a historical scan (`late_backfill.py`) | The late processor: splits it, sets its status, counts tries | `waiting` → `processing` → `done`, or `deferred`, `failed` (a retry, `late_store.requeue`: back to `waiting`) |
 | Device progress | Each device's cursors and flags | Key name | `kv` table | The pipeline and the upload endpoints | Same | See [The processing loop](#the-processing-loop) |
 
 The `kv` keys for a device `<d>`:

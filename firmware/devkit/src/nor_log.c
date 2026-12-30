@@ -5,6 +5,7 @@
 
 #define NOR_MAGIC 0x314E524Cu /* "LRN1" little-endian */
 #define INV       0xFFFFFFFFu
+#define WRITE_TRIES 3  /* a sector that reads back wrong is erased and written again */
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 
 uint32_t nor_err[NOR_ERR_N];
@@ -38,7 +39,7 @@ static uint32_t next_seq;     /* next sequence number to assign (>= 1) */
 static uint32_t up;           /* files <= up were uploaded/deleted (persisted in NVS) */
 static uint32_t gone;         /* highest file deleted since mount (INV: none) */
 
-static struct nor_ent files[NOR_MAX_FILES];
+static struct nor_ent files[NOR_MAX_FILES + 1];  /* + 1: a new file until its first sector is written (commit_open) */
 static int nfiles;
 static uint32_t wfile;        /* currently open write file (INV: none) */
 static uint8_t pg[NOR_DATA];  /* open sector RAM write buffer */
@@ -232,6 +233,29 @@ static void drop_oldest_if_owns(uint32_t sec)
     }
 }
 
+/* Drop one oldest file when files[] is past NOR_MAX_FILES. */
+static void evict_file_slot(void)
+{
+    if (nfiles <= 0) {
+        return;
+    }
+    if (!files[0].deleted) {
+        nor_err[NOR_LOST]++;
+    }
+    if (cur_file == files[0].file) {
+        cur_file = INV;
+    }
+    memmove(&files[0], &files[1], (size_t)(nfiles - 1) * sizeof(files[0]));
+    nfiles--;
+}
+
+/* What was just programmed is on the chip (read into rd[], whose cached sector goes). */
+static bool reads_back(uint32_t addr, const uint8_t *d, uint32_t n)
+{
+    rd_sec = INV;
+    return !ops->read(addr, rd, n) && !memcmp(rd, d, n);
+}
+
 /* Commit pg[0..pg_len-1] to wsec, maintaining the frontier invariant. */
 static int commit_open(void)
 {
@@ -274,15 +298,10 @@ static int commit_open(void)
         wsec_erased = true;
     }
 
-    /* 3. Program payload FIRST (bytes 24..24+pg_len-1). */
-    err = ops->program(wsec * NOR_SECTOR + NOR_HDR, pg, pg_len);
-    if (err) {
-        nor_err[NOR_FAILS]++;
-        wsec_erased = false;
-        return err;
-    }
-
-    /* 4. Program 24 B header LAST (bytes 0..23) as atomic commit. */
+    /* 3. Payload first (bytes 24..), the 24 B header last as the atomic commit, both read back: the chip now and then
+     * misses a whole command (a write enable or a page program, 1 page in ~10,000 on R2C): 256 B stay 0xFF, no error,
+     * and under a valid header the file could never be read past that sector again. One that reads back wrong is erased
+     * and written again, pg[] still has it all; WRITE_TRIES of them wrong are an error. */
     struct nor_hdr h = {
         .magic = NOR_MAGIC,
         .seq   = next_seq,
@@ -294,11 +313,29 @@ static int commit_open(void)
     };
     uint8_t hbuf[NOR_HDR];
     pack_hdr(hbuf, &h);
-    err = ops->program(wsec * NOR_SECTOR, hbuf, NOR_HDR);
-    if (err) {
+    for (int tries = 1;; tries++) {
+        bool ok = false;
+        err = ops->program(wsec * NOR_SECTOR + NOR_HDR, pg, pg_len);
+        if (!err && reads_back(wsec * NOR_SECTOR + NOR_HDR, pg, pg_len)) {
+            err = ops->program(wsec * NOR_SECTOR, hbuf, NOR_HDR);
+            ok = !err && reads_back(wsec * NOR_SECTOR, hbuf, NOR_HDR);
+        }
+        if (ok) {
+            break;
+        }
+        if (!err && tries < WRITE_TRIES) {
+            nor_err[NOR_REWRITES]++;
+            err = ops->erase(wsec);
+            if (!err) {
+                continue;
+            }
+        }
+        /* Nothing moves on: mount walks back sector by sector, one without a valid header would hide all before it.
+         * shortcut: the next write tries this sector again, a worn-out one takes no more; skip it once mount can */
         nor_err[NOR_FAILS]++;
+        rd_sec = INV;
         wsec_erased = false;
-        return err;
+        return err ? err : -EIO;
     }
 
     /* Re-find idx in case drop_oldest_if_owns shifted files[]. */
@@ -314,9 +351,12 @@ static int commit_open(void)
         }
         e->last_seq = next_seq;
         e->nsecs++;
+        if (nfiles > NOR_MAX_FILES) {
+            evict_file_slot(); /* only now: had the new file's first sector failed, the oldest would be lost for nothing */
+        }
     }
 
-    /* Cache newly committed sector for fast immediate readback. */
+    /* Cache newly committed sector for fast immediate readback (reads_back left the header in rd[]). */
     memcpy(rd, pg, pg_len);
     rd_sec = wsec;
     rd_seq = next_seq;
@@ -328,22 +368,6 @@ static int commit_open(void)
     wsec = frontier;
     wsec_erased = true; /* frontier was just verified/erased in step 1 */
     return 0;
-}
-
-/* Drop one oldest file when files[] hits NOR_MAX_FILES. */
-static void evict_file_slot(void)
-{
-    if (nfiles <= 0) {
-        return;
-    }
-    if (!files[0].deleted) {
-        nor_err[NOR_LOST]++;
-    }
-    if (cur_file == files[0].file) {
-        cur_file = INV;
-    }
-    memmove(&files[0], &files[1], (size_t)(nfiles - 1) * sizeof(files[0]));
-    nfiles--;
 }
 
 int nor_mount(const struct nor_ops *o, uint32_t nsec, uint32_t up_in)
@@ -516,9 +540,6 @@ int nor_append(uint32_t file, const void *d, uint32_t n)
             if (nfiles > 0 && file <= files[nfiles - 1].file) {
                 return -EROFS;
             }
-            if (nfiles >= NOR_MAX_FILES) {
-                evict_file_slot();
-            }
             struct nor_ent *e = &files[nfiles++];
             *e = (struct nor_ent){
                 .file         = file,
@@ -551,10 +572,14 @@ int nor_append(uint32_t file, const void *d, uint32_t n)
         if (pg_len == NOR_DATA) {
             int err = commit_open();
             if (err) {
-                /* Roll back uncommitted bytes from size accounting on write error. */
+                /* Roll back uncommitted bytes from size accounting on write error, the file too when it has no other. */
                 idx = find_file(wfile);
                 if (idx >= 0 && files[idx].size >= pg_len) {
                     files[idx].size -= pg_len;
+                }
+                if (idx >= 0 && files[idx].nsecs == 0) {
+                    nfiles--; /* the newest: only that one is written */
+                    wfile = INV;
                 }
                 pg_len = 0;
                 return err;

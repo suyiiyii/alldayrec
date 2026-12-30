@@ -209,7 +209,7 @@ static int chip_init(uint32_t *nsectors)
 static void count_errors(void)
 {
     static uint32_t seen[NOR_ERR_N];
-    static const uint8_t to[NOR_ERR_N] = {LR_SD_CRC, LR_SD_OTHER, LR_SD_TIMEOUT, LR_SD_ERR_N};
+    static const uint8_t to[NOR_ERR_N] = {LR_SD_CRC, LR_SD_OTHER, LR_SD_TIMEOUT, LR_SD_ERR_N, LR_SD_RETRIED};
     for (int i = 0; i < NOR_ERR_N; i++) {
         uint32_t d = nor_err[i] - seen[i];
         seen[i] = nor_err[i];

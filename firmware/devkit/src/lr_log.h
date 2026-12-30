@@ -82,9 +82,9 @@
  *    33 CARD_SIZE   with CARD_ID: x CSD structure (0: SDSC, 1: SDHC/SDXC), a 512 B sectors, b manufacture date from the
  *                   CID (years since 2000 << 4 | month)
  *    34 SD_ERRORS   the SD driver's failed tries in the last 10 minutes, with SD_WRITES, only when there were any: x
- *                   transfers tried again, a CRC errors (bits 0-15) | timeouts << 16 (no answer, or busy past its
- *                   deadline), b of those timeouts the busy ones (bits 0-15) | other errors << 16 (an error token or
- *                   R1); every field saturates
+ *                   transfers tried again (SPI NOR: sectors that read back wrong and were written again), a CRC
+ *                   errors (bits 0-15) | timeouts << 16 (no answer, or busy past its deadline), b of those timeouts
+ *                   the busy ones (bits 0-15) | other errors << 16 (an error token or R1); every field saturates
  *    35 PHONE       phone mode (lr_store.c): x 0 a phone that acks took the stream, the card left alone from here, a
  *                   bytes the stream was past its ACK; x 1-4, 6 back to the card, a bytes not acked, written as a new
  *                   file (the SEGMENT before it), b ms since the last ACK (bits 0-15) | the most KB not acked in that

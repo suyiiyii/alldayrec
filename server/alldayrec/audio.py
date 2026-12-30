@@ -887,12 +887,21 @@ def samples(p, apply_gain: bool = True) -> np.ndarray | None:
     return gain.apply(x, p["device"], p["start_ms"])
 
 
+# Where a pieces row's audio ends (unix ms), in SQL and in Python, to the sample: its seconds are rounded to the ms (all
+# that rows from before 11-16's `samples` have), a few samples past or short of its end
+END_MS = f"(start_ms + coalesce(samples * 1000.0 / {SR}, seconds * 1000))"
+
+
+def end_ms(p) -> float:
+    return p["start_ms"] + (p["seconds"] * 1000 if p["samples"] is None else p["samples"] * 1000 / SR)
+
+
 def fresh(p, end: float, apply_gain: bool = True) -> tuple[float, np.ndarray] | None:
     """A pieces row's audio after `end` (unix ms: where its device's audio a reader has taken so far ends) and where
     that starts (unix ms); None when the piece adds nothing (all of it before `end`: not decoded; not audio). Pieces
     of a device may overlap (10-12: 859 of 3184 of LR-P3-BDAE's, by 22 s median, up to 60 s): a reader taking
     them in start order whole went back in time at the second copy and heard what was said there twice."""
-    if p["start_ms"] + p["seconds"] * 1000 <= end:
+    if end_ms(p) <= end:
         return None
     x = samples(p) if apply_gain else samples(p, apply_gain=False)
     k = max(0, round((end - p["start_ms"]) * SR / 1000))
@@ -938,10 +947,14 @@ def once(rows, end: float) -> tuple[int, float]:
 
 
 def queued(device: str) -> int:
-    """Pieces of a device its stream has not handed out yet (and will: one another piece covers is not)."""
+    """Pieces of a device its stream has not handed out yet, the one its reader is at included (one waited for, its file
+    not to be read now: stream's wait_file), and will: one that adds nothing to what the reader is done with is not. The
+    rows stream() looks at next, in its order."""
     at = T().read_to.get(device, -1)
-    return once(db.conn().execute("SELECT start_ms, seconds FROM pieces WHERE device = ? AND start_ms > ? ORDER BY start_ms", (device, at)),
-                covered(device, at))[0]
+    taken = T().read_done.get(device, 0) if at >= 0 else 0
+    return once(db.conn().execute(f"SELECT start_ms, ({END_MS} - start_ms) / 1000 FROM pieces WHERE device = ? AND start_ms > ? "
+                                  f"AND (start_ms > ? OR {END_MS} > ?) ORDER BY start_ms",
+                                  (device, at - late_store.TAIL_MS, at, taken)), taken)[0]
 
 
 def backlog(device: str, after: dt.datetime | None) -> tuple[float, dt.datetime | None]:
@@ -1117,9 +1130,10 @@ async def wait_piece(device: str, queue: bool = False):
 async def stream(device: str, after: dt.datetime | None, edge_s: float | None = None, spent: dict | None = None):
     """(start time, samples) of one device in time order, from the piece holding `after` (its first piece when None),
     forever, each moment once (fresh). A piece arriving older than one already handed out is kept for playback but not
-    streamed: a phone that sends what is said now ahead of older audio holds the queue (hold()) until the older audio
-    is in. edge_s: only the device's newest edge_s seconds (before its newest piece's end or the clock, whichever is
-    later), for a reader of what is said now: older pieces, a backlog arriving, are skipped; such a reader is not the
+    streamed, except what it has past the end of all handed out (the rest is late: late_store.late_until). A phone that
+    sends what is said now ahead of older audio holds the queue (hold()) until the older audio is in. edge_s: only the
+    device's newest edge_s seconds (before its newest piece's end or the clock, whichever is later), for a reader of
+    what is said now: older pieces, a backlog arriving, are skipped; such a reader is not the
     device's queue (read_to, queued). spent: the ms its pieces took to decode (decode_ms) and the seconds it handed out
     (fed_s) added to it (perf.piece)."""
     ms = int(after.timestamp() * 1000) if after else 0
@@ -1130,6 +1144,7 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
     # from `after` (or the piece holding it), not from the first piece there is now: that one may be held, older
     # audio after `after` still on its way (a pipeline started mid catch-up took 3 such pieces as late)
     at, lo, end = min(p["start_ms"] - 1, ms) if p else ms, 0, float(ms)
+    taken = float(ms)  # where the pieces taken end, those that did not decode too (end: the samples handed out)
     decode_failures, waiting = 0, None
 
     async def wait_file(p, unreachable: bool = False):
@@ -1159,40 +1174,46 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
 
     while True:
         if edge_s is None:
-            T().read_to[device] = at  # the reader came back for more, so the piece it had is done
+            # the reader came back for more, so the piece it had is done
+            T().read_to[device], T().read_done[device] = at, taken
         else:
             last = db.conn().execute("SELECT start_ms + seconds * 1000 FROM pieces WHERE device = ? ORDER BY start_ms DESC LIMIT 1", (device,)).fetchone()
             lo = max(last[0] if last else 0, time.time() * 1000) - edge_s * 1000
         # the edge reader by the end (pieces_end: its last edge_s); by start (pieces_device), an idle device's reader
         # (at 0: nothing handed out yet) walked all its pieces each second
         h = held(device) if edge_s is None else None
+        # a piece behind the reader too, when it ends past all taken: a recorder's new file starts with audio it sent before
         query = (f"SELECT * FROM pieces{' INDEXED BY pieces_end' if edge_s else ''} WHERE device = ? AND start_ms > ? "
-                 "AND start_ms + seconds * 1000 > ? ORDER BY start_ms LIMIT 1")
-        p = db.conn().execute(query, (device, at, lo)).fetchone()
+                 f"AND (start_ms > ? OR {END_MS} > ?) AND start_ms + seconds * 1000 > ? ORDER BY start_ms LIMIT 1")
+        args = (device, at - late_store.TAIL_MS, at, taken, lo)
+        p = db.conn().execute(query, args).fetchone()
         if p is None or h is not None and p["start_ms"] >= h:
             await wait_piece(device, edge_s is None)
             continue  # idle readers never take a write lock
         # Save's late predicate and selection's cursor advance are serialized by SQLite. An upload
         # cannot slip between the SELECT and advancing the reader and disappear behind it unregistered.
         with db.tx() if edge_s is None else nullcontext(db.conn()) as t:
-            p = t.execute(query, (device, at, lo)).fetchone()
+            p = t.execute(query, args).fetchone()
             if p is not None and h is not None and p["start_ms"] >= h:
                 p = None
             if p is not None and edge_s is None:
-                db.put_kv(f"read_to:{device}", p["start_ms"], t)
-                db.put_kv(f"read_end:{device}", round(p["start_ms"] + p["seconds"] * 1000), t)
+                db.put_kv(f"read_to:{device}", max(at, p["start_ms"]), t)
+                db.put_kv(f"read_end:{device}", round(max(taken, end_ms(p))), t)
         if p is None:
             await wait_piece(device, edge_s is None)
             continue
+        stop = end_ms(p)
+        past = (max(at, p["start_ms"]), max(taken, stop))  # at and taken once this piece is done with
+        after_ms = taken if p["start_ms"] <= at else end  # one behind the reader: what it has before `taken` is late audio
         if p["seconds"] > WHOLE_S:
-            if p["start_ms"] + p["seconds"] * 1000 <= max(end, ms, lo):
-                at = p["start_ms"]  # adds nothing (fresh): not decoded, its file not opened
+            if stop <= max(after_ms, ms, lo):
+                at, taken = past  # adds nothing (fresh): not decoded, its file not opened
                 continue
             if gone(p):  # piece_blocks would fail on it
                 if edge_s is None:
                     await wait_file(p)
                 else:
-                    at = p["start_ms"]
+                    at, taken = past
                 continue
             # Keep both decode and each read off the loop. The context owns temporary files;
             # cancellation/close releases them even while the consumer is waiting on ASR.
@@ -1200,12 +1221,12 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
                 with perf.timed(spent, "decode_ms"):
                     try:
                         blocks, skip = await anyio.to_thread.run_sync(
-                            lambda: stack.enter_context(piece_blocks(p, max(end, ms, lo))), limiter=threads.MEDIA)
+                            lambda: stack.enter_context(piece_blocks(p, max(after_ms, ms, lo))), limiter=threads.MEDIA)
                     except store.Unreachable:
                         if edge_s is None:
                             await wait_file(p, True)
                         else:
-                            at = p["start_ms"]
+                            at, taken = past
                         continue
                     except (subprocess.TimeoutExpired, StoredDecodeError, DecoderTerminated) as exc:
                         # Entry decodes to disk before handing out any PCM. Later
@@ -1234,21 +1255,21 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
                     end = p["start_ms"] + skip * 1000 / SR
                     for item in unfed(x, s, end):
                         yield item
-            at = p["start_ms"]
+            at, taken = past
             continue
         try:
             with perf.timed(spent, "decode_ms"):
-                got = await anyio.to_thread.run_sync(fresh, p, end, limiter=threads.MEDIA)
+                got = await anyio.to_thread.run_sync(fresh, p, after_ms, limiter=threads.MEDIA)
         except store.Unreachable:
             if edge_s is None:
                 await wait_file(p, True)
             else:
-                at = p["start_ms"]
+                at, taken = past
             continue
-        if got is None and edge_s is None and p["start_ms"] + p["seconds"] * 1000 > end and gone(p):  # after the read: gone while read, held too
+        if got is None and edge_s is None and stop > after_ms and gone(p):  # after the read: gone while read, held too
             await wait_file(p)
             continue
-        at = p["start_ms"]
+        at, taken = past
         if got is not None:
             s, x = got
             end = s + len(x) * 1000 / SR
