@@ -62,6 +62,10 @@ async def summarize_loop(gate_tg=None):
         c = await T().summaries[1].receive()
         # A worker can already be waiting on receive when its account pauses.
         await tenant.wait_processing()
+        owner = T()
+        if owner.draining:
+            await anyio.sleep_forever()  # pending summary is durable
+        owner.active_batches += 1
         generation = c.get("_summary_generation")
         try:
             # A late merge may remove a queued conversation or grow one during a model call.
@@ -88,8 +92,8 @@ async def summarize_loop(gate_tg=None):
                     if delay == 300:
                         c.pop("via_live", None)  # the last try takes the plain summary
                     res = {"conversation": c["id"], "status": "failed", "error": repr(e)[:300]}
-                    if delay:
-                        await anyio.sleep(delay)
+                    if delay and not await tenant.retry_when_active(delay):
+                        return  # leave the pending record for recovery after handoff
             # No await between these guards and the write, including fallback/cleanup side effects.
             if generation is not None and generation != T().summary_generations.get(c["id"]):
                 continue
@@ -177,6 +181,7 @@ async def summarize_loop(gate_tg=None):
                             log.warning("profile %s failed: %r", p, e)
 
         finally:
+            owner.active_batches -= 1
             if c.get("_late"):
                 T().late_queued.discard(c["id"])
 

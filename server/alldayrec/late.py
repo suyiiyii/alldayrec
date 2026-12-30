@@ -307,12 +307,16 @@ async def processor():
         if r is not None and not await anyio.to_thread.run_sync(r.up, abandon_on_cancel=True):
             await anyio.sleep(1)
             continue
+        owner = T()
+        if owner.draining:
+            await anyio.sleep_forever()
         span = late_store.claim()
         if not span:
             late_store.queue_summaries()
             await anyio.sleep(2)
             continue
         T().late_claim = (span["id"], time.time())
+        owner.active_batches += 1
         try:
             with anyio.fail_after(LATE_PROCESS_TIMEOUT_S) as limit:
                 deadline = limit.deadline
@@ -337,4 +341,6 @@ async def processor():
             if isinstance(threads.first(e), compute.Stopping):
                 late_store.stopped(span)
             raise
+        finally:
+            owner.active_batches -= 1
         late_store.queue_summaries()

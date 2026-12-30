@@ -214,3 +214,53 @@ def test_all_summary_sources_share_latest_request_guard(model, monkeypatch, firs
         await model.finish(2)
         assert len(model.pushes) == 2
     run_workers(scenario)
+
+
+def test_handoff_waits_until_summary_and_notification_complete(model, monkeypatch):
+    dispatched = []
+    async def notify(c, res):
+        assert tenant.T().active_batches == 1
+        assert db.summary(c["id"])["status"] == "done"
+        dispatched.append(c["id"])
+    monkeypatch.setattr(summaries.push_dispatch, "emit_for_summary", notify)
+    async def scenario():
+        await routes_api.resummarize(CID)
+        await model.started(1)
+        owner = tenant.T()
+        owner.draining = True
+        assert owner.active_batches == 1
+        await model.finish(0)
+        assert owner.active_batches == 0
+        assert dispatched == [CID]
+        assert len(model.calls) == 1
+    run_workers(scenario)
+
+
+def test_drain_wakes_a_worker_in_retry_backoff(model, monkeypatch):
+    async def scenario():
+        owner = tenant.T()
+        monkeypatch.setattr(owner, "processing_policy", lambda _: True)
+        results = []
+
+        async def retry():
+            results.append(await tenant.retry_when_active(300))
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(retry)
+                await anyio.wait_all_tasks_blocked()
+                assert results == []
+                owner.draining = True
+                owner.drain_requested.set()
+        assert results == [False]
+    anyio.run(scenario)
+
+
+def test_paused_worker_can_exit_on_drain(model, monkeypatch):
+    async def scenario():
+        owner = tenant.T()
+        monkeypatch.setattr(owner, "processing_policy", lambda _: False)
+        owner.draining = True
+        with anyio.fail_after(5), pytest.raises(RuntimeError, match="tenant draining"):
+            await tenant.wait_processing()
+    anyio.run(scenario)
