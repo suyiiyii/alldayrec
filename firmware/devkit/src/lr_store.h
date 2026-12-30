@@ -10,10 +10,11 @@
  * captured 10 ms after frame n-1, so a frame's time is its boot's nearest sync record (frame f was epoch e) +
  * (n - f) * 10 ms. The phone is the clock: its TIME writes become the 'T' records.
  *
- * Files: /SD:/LR/BBBBSSSS.BIN (hex boot number, segment). A segment ends at 16 MB, at a reboot, where the card
- * could not take the stream (no card, full, a failed write; a failed card is tried again every minute),
- * and where phone mode ends (below): a file on the card is always the start of the stream's file of that name. Boot 0:
- * there was no card at boot to count boots on; its first segment number is random, so two such boots do not share file
+ * Files: /SD:/LR/BBBBSSSS.BIN (hex boot number, segment). A segment ends at 16 MB (while the card takes the stream,
+ * NAND 4 MB and SPI NOR 256 KB: their rings overwrite whole files), at a reboot, where the card could not take the
+ * stream (no card, full, a failed write; a failed card is tried again every minute), and where phone mode ends (below):
+ * a file on the card is always the start of the stream's file of that name. Boot 0: there was no card at boot to count
+ * boots on; its first segment number is random, so two such boots do not share file
  * names. Records, little endian:
  *   'A' count:u8 first_frame:u32  then count x (len:u8 opus[len])   consecutive frames first_frame, +1, ... (<= 10)
  *   'T' frame:u32 epoch_ms:u64                                      the phone said frame `frame` was at epoch_ms

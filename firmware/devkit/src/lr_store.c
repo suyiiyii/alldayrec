@@ -63,8 +63,10 @@ extern uint32_t transport_frame_no;        // transport.c: frames the codec has 
 #define DIR "/SD:/LR"
 #define REC_FRAMES 10        // a record per 100 ms: a phone following the stream gets each one as it closes
 // a long offline stretch still ends in files a phone can take one by one; NAND/NOR: the ring overwrites whole files,
-// 4 MB (NAND) or 256 KB (8 MB NOR, ~1 min per segment -> ~97% usable ring window) at most lost at a time
-#define SEG_MAX (IS_ENABLED(CONFIG_LR_NOR) ? 256u << 10 : IS_ENABLED(CONFIG_LR_NAND) ? 4u << 20 : 16u << 20)
+// 4 MB (NAND) or 256 KB (8 MB NOR, ~1 min per segment -> ~97% usable ring window) at most lost at a time. In phone mode
+// the ring gets nothing: a file goes on to SD_SEG_MAX, as each new one leaves the old one's end not acked (phone_step)
+#define SD_SEG_MAX (16u << 20)
+#define SEG_MAX (IS_ENABLED(CONFIG_LR_NOR) ? 256u << 10 : IS_ENABLED(CONFIG_LR_NAND) ? 4u << 20 : SD_SEG_MAX)
 #define CHUNK 4096           // SD read size while sending a file
 #define RESERVE_KB CONFIG_LR_STORE_RESERVE_KB  // recording stops (-ENOSPC) below this much free space, resumes at twice it
 #define BATCH CONFIG_LR_STORE_BATCH            // finished records kept in RAM until there are this many bytes
@@ -530,7 +532,7 @@ static void store_emit_locked(uint32_t frame_no, const uint8_t *data, uint16_t l
             write_out();
         }
     }
-    if (seg_size >= SEG_MAX) {
+    if (seg_size >= (phone_mode ? SD_SEG_MAX : SEG_MAX)) {
         next_segment();
     }
     if (!rec_count) {
@@ -1322,8 +1324,8 @@ static int card_up(void)
  * its start, the stream on in it, and onto the card now. why: LR_PHONE's x */
 static void to_card(uint8_t why)
 {
-    phone_mode = false;
     uint32_t n = refile();
+    phone_mode = false;  // after refile: a file past SEG_MAX does not end here a second time (store_emit_locked)
     card_up();  // a card that does not come on keeps them in the ring (card_drain) until it does (retry_card)
     unsigned int key = irq_lock();
     int64_t since = k_uptime_get() - ack_at;

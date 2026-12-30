@@ -37,7 +37,9 @@
 #define CONFIG_LR_STORE_CARD_OFF CARD_OFF
 #define CONFIG_LR_BLE_LONG_INTERVAL BLE_LONG_INT
 #define CONFIG_LR_NAND 0  // the SD card build (NAND: test/nand_check.c)
-#define CONFIG_LR_NOR 0   // SPI NOR: test/nor_check.c
+#ifndef CONFIG_LR_NOR
+#define CONFIG_LR_NOR 0   // SPI NOR: -DCONFIG_LR_NOR=1, nor_files_check only (its log: test/nor_check.c)
+#endif
 #define IS_ENABLED(x) (x)
 #define __DMB()
 static unsigned int irq_lock(void) { return 0; }
@@ -243,7 +245,7 @@ int format_sd_card(uint32_t kb, void *work, uint32_t len) { formats++, format_kb
 
 // a phone following the stream: file -> bytes by offset
 #define FILES 48
-static uint8_t phone[FILES][1 << 18];
+static uint8_t phone[FILES][1 << 19];
 static uint32_t phone_len[FILES];
 static const struct bt_gatt_attr *data_attr, *ctrl_attr;  // READ's: DATA offset:u32 bytes..., CTRL replies
 static uint32_t data_next;                                // the offset the next DATA notification must have
@@ -298,7 +300,7 @@ static int bt_gatt_notify(struct bt_conn *c, const struct bt_gatt_attr *a, const
 }
 
 // the card: /SD:/LR/0001SSSS.BIN -> bytes; BOOT
-static uint8_t card[FILES][1 << 18];
+static uint8_t card[FILES][1 << 19];
 static uint32_t card_len[FILES];
 static int card_fail;  // writes fail with this
 #define RECOVERED (FILES - 2)  // segment FFFF, a reset's RAM written at the next boot (ring_recover)
@@ -524,9 +526,41 @@ static void drain(void)
     k_mutex_unlock(&write_sdcard_mutex);
 }
 
+/* SPI NOR (R2C): files of 256 KB on the flash. In phone mode the same file goes on past that: a new one would leave the
+ * old one's end not acked, and send the phone back to the flash once that and the next are 3/4 of the queue (12-29:
+ * a second new file ~10 s after each 256 KB) */
+static int nor_files_check(void)
+{
+    subscribed = linked = true;
+    seconds(5, false);
+    catch_up(0);
+    uint16_t s = seg;
+    n_logged = 0;
+    while (seg_size < SEG_MAX + 100000) {
+        seconds(5, true);
+        assert(phone_mode && seg == s && n_logged == 0);
+    }
+    assert(card_len[s] < SEG_MAX / 2);
+    holes_ok = true;  // LIVE goes on in the new file past what it starts with, not acked
+    linked = false;  // the link goes, the file longer than the flash's: one new file, not two
+    tick();
+    linked = true;
+    frames(rec_next, 20);
+    assert(!phone_mode && seg == s + 1 && last_code(LR_PHONE) >= 0);
+    n_logged = 0;
+    seconds(80, false);  // on the flash: the next one at 256 KB
+    drain();
+    assert(seg == s + 2 && card_len[s + 1] >= SEG_MAX && card_len[s + 1] < SEG_MAX + 8192);
+    printf("store_check (NOR) ok: %u B in one file in phone mode\n", phone_len[s]);
+    return 0;
+}
+
 int main(void)
 {
     assert(lr_store_init() == 0 && boot == BOOT_FLOOR && store_err == 0);  // a new card, the chip's first boot
+    if (CONFIG_LR_NOR) {
+        return nor_files_check();
+    }
 
     frames(0, 950);       // 9.5 s: several batches
     put_sync(950, 123);   // a phone's TIME
