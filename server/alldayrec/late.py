@@ -300,19 +300,23 @@ async def hold(limit: anyio.CancelScope):
 async def processor():
     late_store.recover()
     while True:
-        await tenant.wait_processing()  # before claiming a span or consuming a retry
+        await tenant.wait_processing(park_on_drain=True)  # before claiming a span or consuming a retry
         r = compute.REMOTE
         # INFER_URL, the service failing (or unchecked since start): no claim, so no try spent and no ASR paid for a
         # span that would only wait; claimed once it answers (up() asks /health as the backoff allows)
         if r is not None and not await anyio.to_thread.run_sync(r.up, abandon_on_cancel=True):
             await anyio.sleep(1)
             continue
+        owner = T()
+        if owner.draining:
+            await anyio.sleep_forever()
         span = late_store.claim()
         if not span:
             late_store.queue_summaries()
             await anyio.sleep(2)
             continue
         T().late_claim = (span["id"], time.time())
+        owner.active_batches += 1
         try:
             with anyio.fail_after(LATE_PROCESS_TIMEOUT_S) as limit:
                 deadline = limit.deadline
@@ -328,6 +332,9 @@ async def processor():
                 T().late_pace = [*T().late_pace[-9:], (sum(b - a for a, b in json.loads(span["ranges"])), max(took, 0.001))]
         except Exception as e:
             e = threads.first(e)
+            if isinstance(e, tenant.TenantDraining):
+                late_store.stopped(span, handoff=True)
+                continue
             if isinstance(e, store.Unreachable):  # STORAGE=s3, the store down: not a try; again once it may be back
                 late_store.unreachable(span)
             else:
@@ -337,4 +344,7 @@ async def processor():
             if isinstance(threads.first(e), compute.Stopping):
                 late_store.stopped(span)
             raise
-        late_store.queue_summaries()
+        finally:
+            owner.active_batches -= 1
+        if not owner.draining:
+            late_store.queue_summaries()

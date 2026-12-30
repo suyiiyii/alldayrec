@@ -1791,7 +1791,7 @@ async def loop() -> None:
     while True:
         try:
             _check_tenant_alive()
-            await tenant.wait_processing()
+            await tenant.wait_processing(park_on_drain=True)
             processed = await process_pending_once()
         except compute.TenantStopping:
             return

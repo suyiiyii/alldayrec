@@ -241,10 +241,15 @@ def claim(now_ms: int | None = None):
             return dict(t.execute("SELECT * FROM late_spans WHERE id = ?", (r["id"],)).fetchone())
 
 
-def stopped(span):
+def stopped(span, *, handoff=False):
     """The server stopped while span waited for the infer service (compute.Stopping): its claim and the try the claim
     counted given back, so outages with restarts never use up its tries. At most 3 times (stops): each claim pays the
-    span's ASR again, so a fourth stop is an interrupted claim as any other (recover() keeps its try)."""
+    span's ASR again, so a fourth stop is an interrupted claim as any other (recover() keeps its try).
+    Planned handoffs do not use this outage budget or consume a retry."""
+    if handoff:
+        db.conn().execute("UPDATE late_spans SET status='waiting', tries=MAX(0, tries-1) "
+                          "WHERE id=? AND status='processing'", (span["id"],))
+        return
     db.conn().execute("UPDATE late_spans SET status='waiting', tries=MAX(0, tries-1), stops=stops+1 "
                       "WHERE id=? AND status='processing' AND stops < 3", (span["id"],))
 

@@ -171,6 +171,10 @@ class Tenant:
     chat_options: ChatOptions | None = field(default=None, repr=False)
     processing_policy: Callable[[str], bool] | None = field(default=None, repr=False)
     initial_audio_retention_days: int | None = None
+    # Event-loop-only admission and completion counters for a graceful tenant handoff.
+    draining: bool = False
+    drain_requested: anyio.Event = field(default_factory=anyio.Event, repr=False)
+    active_batches: int = 0
 
     def __post_init__(self):
         self.data, self.recordings = Path(self.data), Path(self.recordings)
@@ -229,13 +233,39 @@ async def processing_request():
         _interactive.reset(previous)
 
 
-async def wait_processing():
-    """Keep background work pending and cancellable. A foreground request gets an immediate refusal."""
+class TenantDraining(Exception):
+    """A paused submission must give its batch back for handoff."""
+
+
+async def wait_processing(*, park_on_drain: bool = False):
+    """Park idle workers without cancelling siblings. Counted batches must unwind instead."""
     if _interactive.get():
         await require_processing()
         return
     while not await processing_allowed():
-        await anyio.sleep(2)
+        owner = T()
+        if not owner.draining:
+            with anyio.move_on_after(2):
+                await owner.drain_requested.wait()
+        if owner.draining:
+            if not park_on_drain:
+                raise TenantDraining
+            break
+    if park_on_drain and T().draining:
+        await anyio.sleep_forever()
+
+
+async def retry_when_active(delay: float) -> bool:
+    """A voluntary retry must not keep a draining worker or its lock alive."""
+    owner = T()
+    if owner.draining:
+        return False
+    if owner.processing_policy is None:
+        await anyio.sleep(delay)
+        return not owner.draining
+    with anyio.move_on_after(delay):
+        await owner.drain_requested.wait()
+    return not owner.draining
 
 
 def T() -> Tenant:
