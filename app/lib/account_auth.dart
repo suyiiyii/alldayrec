@@ -59,7 +59,7 @@ class AudioRetentionState {
   }
 }
 
-/// HTTP client for generic privacy/retention endpoints (`/api/audio-retention`, `/api/voiceprints*`).
+/// HTTP client for account data and preferences.
 class AccountPrivacyApi {
   final http.Client? client;
   const AccountPrivacyApi({this.client});
@@ -106,6 +106,24 @@ class AccountPrivacyApi {
     } finally {
       if (owned) c.close();
     }
+  }
+
+  /// Read the web and summary language, or save it and return the confirmed selection.
+  Future<String> language(Settings settings, {required AccountAuthAdapter adapter, String? save}) async {
+    final uri = Uri.parse('${_base(settings)}/api/lang');
+    final res = await _sendWithRefresh(settings, (client, bearer) {
+      final headers = {'Authorization': 'Bearer $bearer', 'Content-Type': 'application/json'};
+      return (save == null
+          ? client.get(uri, headers: headers)
+          : client.put(uri, headers: headers, body: jsonEncode({'lang': save})))
+          .timeout(const Duration(seconds: 10));
+    }, adapter: adapter);
+    if (res.statusCode != 200) throw StateError('HTTP ${res.statusCode}');
+    final lang = jsonDecode(res.body)['lang'];
+    if ((lang != 'zh' && lang != 'en') || (save != null && lang != save)) {
+      throw const FormatException('Invalid language response');
+    }
+    return lang as String;
   }
 
   /// Fetch current audio retention policy; returns null if unsupported (e.g. older server / 404) or offline.

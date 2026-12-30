@@ -36,12 +36,12 @@ import { recentDue } from "../lib/todos";
 import { toast } from "../lib/toast";
 
 // 我的: the server (in a browser), then four groups. The app has the account, 数据与偏好 and 设置 on pages of its own: it
-// opens this page with ?view=records without them, and with ?view=language for that setting alone. Devices: each with
+// opens this page with ?view=records without them, and older apps use ?view=language for that setting alone. Devices: each with
 // audio as a status card (the details on its own page), those not in use folded. Records: the starred sentences and the
 // reported ones (a long press on a row; each opens its conversation's 原文 there, or the live page at that time while
 // the conversation goes on), memory, to-dos, imports, terms. Data and preferences: what the server keeps, AI, language
 const DEMO = import.meta.env.MODE === "demo";
-const view = new URLSearchParams(location.search).get("view");
+const { view } = defineProps<{ view?: string }>();
 const host = location.host;
 const status = ref<Status | null>(null);
 const MemoryShelf = defineAsyncComponent(() => import("../components/MemoryShelf.vue"));
@@ -243,7 +243,7 @@ function pick(l: Lang) {
 <template>
   <AppHeader />
   <main>
-    <h1 class="me-title">{{ t("title.me") }}</h1>
+    <h1 class="me-title">{{ t(view === "records" ? "me.records" : view === "language" ? "me.lang" : "title.me") }}</h1>
     <!-- the online demo has no server; the app shows the account itself: here only that it cannot be reached -->
     <section v-if="!DEMO && (!inApp || offline)" class="card account" data-testid="me-server">
       <span class="face"><Icon name="globe" :size="24" /></span>
@@ -293,13 +293,9 @@ function pick(l: Lang) {
           <DeviceEditor v-for="d in recorders.archivedExtra" :key="d.id" :entry="d" compact @saved="updateEntry" />
         </template>
       </details>
-      <div class="card list">
-        <MeRow icon="activity" to="/progress" :title="t('me.progress')" :sub="t('me.progressSub')" />
-        <!-- for a browser: the app is a connected phone, and records by itself -->
-        <template v-if="!inApp && !DEMO">
-          <MeRow icon="smartphone" to="/connect" :title="t('me.connect')" :sub="t('me.connectSub')" />
-          <MeRow icon="mic" to="/record" :title="t('me.record')" :sub="t('me.recordSub')" />
-        </template>
+      <div v-if="!inApp && !DEMO" class="card list">
+        <MeRow icon="smartphone" to="/connect" :title="t('me.connect')" :sub="t('me.connectSub')" />
+        <MeRow icon="mic" to="/record" :title="t('me.record')" :sub="t('me.recordSub')" />
       </div>
 
       <h2>{{ t("me.groupRecords") }}</h2>
@@ -422,6 +418,14 @@ function pick(l: Lang) {
 
     <h2 v-if="view !== 'language'">{{ t("me.groupGeneral") }}</h2>
     <div v-if="view !== 'language'" class="card list">
+      <details v-if="!view" class="fold">
+        <summary>
+          <MeRow icon="activity" :title="t('me.advanced')">
+            <Icon class="chev muted" name="chevron-right" :size="18" />
+          </MeRow>
+        </summary>
+        <MeRow icon="activity" to="/progress" :title="t('title.progress')" :sub="t('me.progressSub')" />
+      </details>
       <MeRow
         icon="alert-circle"
         :title="t('me.about')"

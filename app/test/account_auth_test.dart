@@ -280,10 +280,17 @@ void main() {
     var currentRetention = 90;
     var deleteCalled = 0;
     final lockScreen = <bool>[];
-    var languageOpened = 0;
+    final languages = <String>[];
+    var reject = true;
 
     final api = AccountPrivacyApi(
       client: MockClient((req) async {
+        if (req.url.path == '/api/lang') {
+          if (req.method == 'GET') return http.Response('{"lang":"en"}', 200);
+          expect(req.method, 'PUT');
+          expect(jsonDecode(req.body), {'lang': 'zh'});
+          return reject ? http.Response('', 503) : http.Response('{"lang":"zh"}', 200);
+        }
         if (req.url.path == '/api/audio-retention' && req.method == 'GET') {
           return http.Response(
             jsonEncode({'audio_retention_days': currentRetention, 'allowed': [null, 0, 30, 90]}),
@@ -330,7 +337,7 @@ void main() {
           settings: settings,
           adapter: SelfHostedAuthAdapter(),
           onLockScreenTalk: (on) async => lockScreen.add(on),
-          onLanguage: () => languageOpened++,
+          onLanguage: languages.add,
           privacyApi: api,
         ),
       ),
@@ -360,8 +367,18 @@ void main() {
     await tester.tap(find.byKey(const Key('lock_screen_talk_switch')));
     await tester.pumpAndSettle();
     expect(lockScreen, [true]);
-    await tester.tap(find.byKey(const Key('page_language_tile')));
-    expect(languageOpened, 1);
+    bool selected(String label) => tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, label)).selected;
+    expect(selected('English'), isTrue);
+    await tester.tap(find.text('中文'));
+    await tester.pumpAndSettle();
+    expect(languages, isEmpty);
+    expect(selected('English'), isTrue);
+    reject = false;
+    await tester.tap(find.text('中文'));
+    await tester.pumpAndSettle();
+    expect(languages, ['zh']);
+    expect(selected('中文'), isTrue);
+    expect(find.text('Web and AI summary language'), findsOneWidget);
 
     // Old server (404): says so instead of the controls, zero errors.
     final oldApi = AccountPrivacyApi(client: MockClient((_) async => http.Response('not found', 404)));
@@ -371,7 +388,7 @@ void main() {
       locale: const Locale('en'),
       home: Scaffold(
         body: DataPage(key: const ValueKey('old_server'), settings: settings, adapter: SelfHostedAuthAdapter(),
-            onLockScreenTalk: (_) async {}, onLanguage: () {}, privacyApi: oldApi),
+            onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: oldApi),
       ),
     ));
     await tester.pumpAndSettle();

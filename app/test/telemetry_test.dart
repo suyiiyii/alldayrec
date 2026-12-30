@@ -586,7 +586,7 @@ void main() {
         supportedLocales: AppLocalizations.supportedLocales,
         locale: const Locale('zh'),
         home: Scaffold(body: SettingsPage(
-            settings: Settings(), version: '1.0.0+1', onKeepRecordings: (_) async {}, onCheckUpdate: () {})),
+            settings: Settings(), version: '1.0.0+1', onKeepRecordings: (_) async {}, onCheckUpdate: () {}, onProgress: () {})),
       ));
       await tester.pumpAndSettle();
 

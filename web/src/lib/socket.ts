@@ -8,6 +8,7 @@ const STALE_MS = 15000;
 
 export function useSocket(onMessage: (m: any) => void, onResync: () => void) {
   const connected = ref(false);
+  const disconnected = ref(false); // initial connection is still pending until open or a drop
   let ws: WebSocket | null = null,
     last = 0,
     openedAt = 0,
@@ -26,6 +27,7 @@ export function useSocket(onMessage: (m: any) => void, onResync: () => void) {
     ws.onopen = () => {
       const now = Date.now();
       connected.value = true;
+      disconnected.value = false;
       openedAt = now;
       recordWsPerf(opened ? "reconnect" : "open", {
         downtimeMs: opened && droppedAt ? Math.max(0, now - droppedAt) : undefined,
@@ -46,6 +48,7 @@ export function useSocket(onMessage: (m: any) => void, onResync: () => void) {
       if (stopped || ws !== current) return;
       const now = Date.now();
       droppedAt = now;
+      disconnected.value = true;
       recordWsPerf("close", {
         code: ev?.code,
         wasClean: ev?.wasClean,
@@ -61,6 +64,7 @@ export function useSocket(onMessage: (m: any) => void, onResync: () => void) {
     const now = Date.now();
     droppedAt = now;
     recordWsPerf("stale_drop", { uptimeMs: openedAt ? Math.max(0, now - openedAt) : undefined });
+    disconnected.value = true;
     ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
     ws.close();
     ws = null;
@@ -90,7 +94,7 @@ export function useSocket(onMessage: (m: any) => void, onResync: () => void) {
     ws.send(JSON.stringify(m));
     return true;
   }
-  return { connected, send };
+  return { connected, disconnected, send };
 }
 
 // The live analysis and drafts run only while a page shows today in front (server watch_until): a heartbeat every

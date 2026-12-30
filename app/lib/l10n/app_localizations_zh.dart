@@ -48,10 +48,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get notSignedIn => '还没登录';
 
   @override
-  String get deviceStatusAndMore => '设备状态与记录';
+  String get deviceStatusAndMore => '设备与记录';
 
   @override
-  String get deviceStatusAndMoreSub => '电量、处理进度、收藏、记忆、待办、导入';
+  String get deviceStatusAndMoreSub => '电量、收藏、记忆、待办、导入';
 
   @override
   String get upload => '上传';
@@ -1795,7 +1795,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get dataPreferences => '数据与偏好';
 
   @override
-  String get dataPreferencesSub => '原音留存、清除声纹、锁屏显示、界面语言';
+  String get dataPreferencesSub => '原音留存、清除声纹、锁屏显示、网页与 AI 摘要语言';
 
   @override
   String get dataUnavailable => '留存或声纹设置暂时读不到：服务器连不上，或版本较旧。';
@@ -1804,16 +1804,25 @@ class AppLocalizationsZh extends AppLocalizations {
   String get settingNotSaved => '没能保存，已恢复原来的设置，请重试';
 
   @override
+  String get retryLanguage => '无法读取语言，点此重试';
+
+  @override
+  String get advanced => '高级';
+
+  @override
+  String get processingProgress => '处理进度';
+
+  @override
   String get languageSection => '语言';
 
   @override
-  String get pageLanguage => '界面语言';
+  String get pageLanguage => '网页与 AI 摘要语言';
 
   @override
-  String get pageLanguageHelp => '网页部分的界面，和 AI 写的摘要、回顾、回答。App 自己的页面跟随系统语言';
+  String get pageLanguageHelp => '仅更改网页和 AI 摘要的语言，App 原生界面跟随系统。';
 
   @override
-  String get settingsSub => '录音、诊断、检查更新、关于';
+  String get settingsSub => '录音、诊断、高级、检查更新、关于';
 
   @override
   String get termsOfService => '服务条款';

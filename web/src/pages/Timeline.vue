@@ -111,10 +111,10 @@ const hasFuzzy = computed(() => !!q.value && items.value.some((c) => c.fuzzy));
 const sounds = computed(() => !!status.value?.sound_events);
 const going = computed(() => !!status.value?.devices?.some((d) => d.recording && d.conversation));
 // late audio on the server, its conversations still to come (as /live says it)
-const late = computed(() => (status.value?.devices ?? []).map(lateBehind).filter(Boolean));
+const late = computed(() => lateBehind(status.value?.devices ?? []));
 // a new user's next steps instead of the feed (lib/app.ts stage), until the first conversation; not while one goes on
 const next = computed(() =>
-  ready.value && !failed.value && !going.value
+  ready.value && !failed.value && !going.value && !late.value
     ? stage(
         !!items.value.length || !!Object.keys(calendar.value).length,
         status.value?.recorders?.length ?? 0,
@@ -567,7 +567,7 @@ useWatch(send, connected); // the live card's analysis runs while this page is i
       <UpdatingBar :active="refreshing && fromSnapshot" />
       <template v-if="top">
         <LiveCard v-if="going" />
-        <p v-for="l in late" :key="l" class="late">{{ l }}</p>
+        <p v-if="late" class="late">{{ late }}</p>
         <DueTodos :due="due" />
       </template>
       <div ref="mark" />

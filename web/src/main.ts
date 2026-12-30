@@ -24,9 +24,27 @@ const picked = localStorage.lang;
 setLang(
   picked === "en" || picked === "zh" ? picked : navigator.language.startsWith("zh") ? "zh" : "en",
 );
-if (picked !== "en" && picked !== "zh")
+// Native saves the server preference first, then notifies each loaded WebView.
+// A newly created WebView also reconciles stale storage (for example after a process restart).
+let changed = false;
+if (inApp) {
+  window.addEventListener("app-language", (event) => {
+    event.preventDefault();
+    changed = true;
+    const value = localStorage.lang;
+    if (value === "zh" || value === "en") setLang(value);
+  });
+}
+if (inApp || (picked !== "en" && picked !== "zh"))
   get<{ lang: "zh" | "en" }>("/api/lang").then(
-    (r) => setLang(r.lang),
+    (r) => {
+      if (changed) return;
+      // Another WebView may already have reconciled shared storage during this GET.
+      const current = localStorage.lang;
+      if (current !== picked && (current === "en" || current === "zh")) return setLang(current);
+      if (inApp) localStorage.lang = r.lang;
+      setLang(r.lang);
+    },
     () => {},
   );
 const app = createApp(App).use(router).use(i18n);

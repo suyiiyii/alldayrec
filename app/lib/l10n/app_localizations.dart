@@ -173,13 +173,13 @@ abstract class AppLocalizations {
   /// No description provided for @deviceStatusAndMore.
   ///
   /// In zh, this message translates to:
-  /// **'设备状态与记录'**
+  /// **'设备与记录'**
   String get deviceStatusAndMore;
 
   /// No description provided for @deviceStatusAndMoreSub.
   ///
   /// In zh, this message translates to:
-  /// **'电量、处理进度、收藏、记忆、待办、导入'**
+  /// **'电量、收藏、记忆、待办、导入'**
   String get deviceStatusAndMoreSub;
 
   /// No description provided for @upload.
@@ -3173,7 +3173,7 @@ abstract class AppLocalizations {
   /// No description provided for @dataPreferencesSub.
   ///
   /// In zh, this message translates to:
-  /// **'原音留存、清除声纹、锁屏显示、界面语言'**
+  /// **'原音留存、清除声纹、锁屏显示、网页与 AI 摘要语言'**
   String get dataPreferencesSub;
 
   /// No description provided for @dataUnavailable.
@@ -3188,6 +3188,24 @@ abstract class AppLocalizations {
   /// **'没能保存，已恢复原来的设置，请重试'**
   String get settingNotSaved;
 
+  /// No description provided for @retryLanguage.
+  ///
+  /// In zh, this message translates to:
+  /// **'无法读取语言，点此重试'**
+  String get retryLanguage;
+
+  /// No description provided for @advanced.
+  ///
+  /// In zh, this message translates to:
+  /// **'高级'**
+  String get advanced;
+
+  /// No description provided for @processingProgress.
+  ///
+  /// In zh, this message translates to:
+  /// **'处理进度'**
+  String get processingProgress;
+
   /// No description provided for @languageSection.
   ///
   /// In zh, this message translates to:
@@ -3197,19 +3215,19 @@ abstract class AppLocalizations {
   /// No description provided for @pageLanguage.
   ///
   /// In zh, this message translates to:
-  /// **'界面语言'**
+  /// **'网页与 AI 摘要语言'**
   String get pageLanguage;
 
   /// No description provided for @pageLanguageHelp.
   ///
   /// In zh, this message translates to:
-  /// **'网页部分的界面，和 AI 写的摘要、回顾、回答。App 自己的页面跟随系统语言'**
+  /// **'仅更改网页和 AI 摘要的语言，App 原生界面跟随系统。'**
   String get pageLanguageHelp;
 
   /// No description provided for @settingsSub.
   ///
   /// In zh, this message translates to:
-  /// **'录音、诊断、检查更新、关于'**
+  /// **'录音、诊断、高级、检查更新、关于'**
   String get settingsSub;
 
   /// No description provided for @termsOfService.

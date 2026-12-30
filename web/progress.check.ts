@@ -4,8 +4,8 @@ import { createServer } from "vite-plus";
 import { h, nextTick } from "vue";
 import { compilePage, node, renderer, text, type Node } from "./checkPage.ts";
 import { i18n } from "./src/i18n.ts";
-import type { DeviceStatus } from "./src/lib/api.ts";
-import { importLine, recordingNow, showLiveLag } from "./src/lib/progress.ts";
+import { caughtUp, delayed, type DeviceStatus, type Row } from "./src/lib/api.ts";
+import { importLine, catchingUp, showLiveLag } from "./src/lib/progress.ts";
 
 const imported = {
   device: "import-synthetic",
@@ -19,45 +19,21 @@ assert.equal(showLiveLag(imported), false);
 assert.equal(showLiveLag({ ...imported, recording: true }), false);
 assert.equal(showLiveLag({ device: "recorder-demo", recording: true } as DeviceStatus), true);
 assert.equal(showLiveLag({ device: "recorder-demo", recording: false } as DeviceStatus), false);
-// the live page's status line: who records now, who stands by for one in the same place, the transcribing ones' lag
-const rec = (device: string, more: Partial<DeviceStatus> = {}) =>
-  ({ device, recording: true, latency_s: 3, ...more }) as DeviceStatus;
-assert.deepEqual(
-  recordingNow([
-    rec("LR-P3-0001"),
-    rec("LR-N4-0002", { recording: false, latency_s: 90 }),
-    imported,
-  ]),
-  {
-    main: ["LR-P3-0001"],
-    spare: [],
-    lag: 3,
-  },
-);
-assert.deepEqual(
-  recordingNow([rec("LR-P3-0001"), rec("LR-N4-0002", { standby: "LR-P3-0001", latency_s: 90 })]),
-  {
-    main: ["LR-P3-0001"],
-    spare: ["LR-N4-0002"],
-    lag: 3,
-  },
-);
-assert.deepEqual(recordingNow([rec("LR-P3-0001"), rec("LR-N4-0002", { latency_s: 5 })]), {
-  main: ["LR-P3-0001", "LR-N4-0002"],
-  spare: [],
-  lag: 5,
-});
-// all standing by, for one that stopped: named, but no lag from before they stood by
-assert.deepEqual(recordingNow([rec("LR-N4-0002", { standby: "LR-P3-0001", latency_s: 90 })]), {
-  main: ["LR-N4-0002"],
-  spare: [],
-  lag: null,
-});
-// standing by for one that stopped while another records elsewhere: no 「+1 备用」 beside that other one
-assert.deepEqual(
-  recordingNow([rec("LR-N4-0002", { standby: "LR-P3-0001", latency_s: 90 }), rec("LR-X1-0003")]),
-  { main: ["LR-N4-0002", "LR-X1-0003"], spare: [], lag: 3 },
-);
+const at = (seconds: number) => new Date(seconds * 1000).toISOString();
+const recorder = { device: "test", recording: true, received_to: at(301), latency_s: 45 } as DeviceStatus;
+const draft = (seconds: number, source = "test") => ({ state: "draft", source, start: at(seconds) }) as Row;
+assert.equal(catchingUp(recorder, "", []), false);
+assert.equal(catchingUp({ ...recorder, left_s: 30 }, at(0), []), false);
+assert.equal(catchingUp(recorder, at(0), [draft(200), draft(179)]), false);
+assert.equal(catchingUp(recorder, at(0), [draft(180), draft(30, "other")]), true);
+assert.equal(catchingUp(recorder, at(122), []), false);
+assert.equal(catchingUp(recorder, at(121), []), true);
+assert.equal(catchingUp({ ...recorder, standby: "other" }, at(0), []), false);
+assert.equal(catchingUp({ ...recorder, import_progress: imported.import_progress }, at(0), []), false);
+assert.equal(caughtUp({ left_s: 60 }), true);
+assert.equal(delayed(301.5), false);
+assert.equal(delayed(599), false);
+assert.equal(delayed(600), true);
 i18n.global.locale.value = "en";
 assert.equal(importLine(imported), "Transcribed 2 / 10 min of audio");
 assert.equal(
@@ -246,7 +222,7 @@ try {
     else assert.doesNotMatch(text(batch), /预计完成|ETA/);
     assert.match(text(recorder), locale === "zh" ? /实时延迟/ : /Live lag/);
     assert.match(text(recorder), /8/);
-    // the live page's 「+1 备用」 opens this page: a phone sees the standby's name here
+    // The details still identify the recorder that this standby belongs to.
     const spare = cards.find((c) => text(c).includes("recorder-spare"))!;
     assert.match(text(spare), locale === "zh" ? /和 recorder-demo 在同一处/ : /With recorder-demo/);
     assert.doesNotMatch(text(recorder), /在同一处|With recorder/);
@@ -259,7 +235,13 @@ try {
       assert.ok(line, expected);
       assert.equal(String(line.props.class ?? "").split(" ").includes("bad"), bad);
     };
-    checkFinal(60, true);
+    checkFinal(60, false);
+    sockets.at(-1)!.onmessage!({
+      data: JSON.stringify({ ...status, type: "status",
+        devices: status.devices.map((d) => d.device === live.device ? { ...d, left_s: 600 } : d) }),
+    });
+    await nextTick();
+    checkFinal(600, true);
     // A pause still counts as recording for two minutes. No audio is left on this recorder.
     sockets.at(-1)!.onmessage!({
       data: JSON.stringify({
@@ -412,9 +394,9 @@ try {
     if (path.startsWith("/api/voiceprints/state")) return Response.json({ voice_learning_state: "active" });
     return okFetch(input);
   };
-  const open = async () => {
+  const open = async (view?: string) => {
     const root = node("root");
-    const app = renderer.createApp(MePage);
+    const app = renderer.createApp(MePage, { view });
     app.component("RouterLink", link);
     app.mount(root);
     await tick();
@@ -439,15 +421,14 @@ try {
   globalThis.fetch = okFetch;
   // the app opens it without what it has on pages of its own, and the language alone
   const at = async (search: string) => {
-    Object.assign(globalThis.location, { search });
-    const { root, app } = await open();
+    const { root, app } = await open(new URLSearchParams(search).get("view") ?? undefined);
     const words = text(root);
     app.unmount();
-    return { words, rows: ["me.stars", "me.ai", "me.about", "me.lang", "me.retention", "me.groupData"].filter((k) => words.includes(t(k))) };
+    return { words, rows: ["me.stars", "me.ai", "me.about", "me.lang", "me.retention", "me.groupData", "me.advanced", "me.records"].filter((k) => words.includes(t(k))) };
   };
-  assert.deepEqual((await at("?view=records")).rows, ["me.stars", "me.ai", "me.about"]);
+  assert.deepEqual((await at("?view=records")).rows, ["me.stars", "me.ai", "me.about", "me.records"]);
   assert.deepEqual((await at("?view=language")).rows, ["me.lang"]);
-  Object.assign(globalThis.location, { search: "" });
+  assert.ok((await at("")).rows.includes("me.advanced"));
 } finally {
   await server.close();
 }

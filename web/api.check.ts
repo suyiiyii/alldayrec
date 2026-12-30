@@ -16,6 +16,7 @@ import {
   hitSegments,
   holdLeft,
   lateBehind,
+  requeueLate,
   logoutSession,
   micGap,
   setAudioRetention,
@@ -98,32 +99,29 @@ const media = (r: Row) => !!r.text;
 assert.deepEqual(fold(rs, media).map((g) => (g.k === "fold" ? `F${g.rows.length}` : g.media ? "g" : "r")), ["F3", "r", "g", "g"]);
 const kind = (r: Row) => (r.text === "m" ? "media" : r.text === "b" ? "broadcast" : false);
 assert.deepEqual(fold(rs, kind, 1).map((g) => (g.k === "fold" ? `${g.kind}${g.rows.length}` : "r")), ["media3", "r", "broadcast1", "media1"]);
-// late audio on the server not transcribed yet: its stretches, and about how long; no number when unknown
-const late = (p: DeviceStatus["late_pending"]) => lateBehind({ device: "D3200-0000", late_pending: p });
+// Sum audio, not gaps or elapsed processing time. Round only after combining devices.
+const span = (start: string, end: string): [string, string] => [`2026-12-02T${start}`, `2026-12-02T${end}`];
+const pending = { spans: [span("09:00:00", "09:30:00"), span("19:08:36", "20:06:30")], eta_s: 20, deferred: false };
 i18n.global.locale.value = "zh";
-assert.equal(
-  late({ spans: [["2026-12-02T19:08:36", "2026-12-02T20:06:30"]], eta_s: 250, deferred: false }),
-  "补传音频转写中：D3200-0000 19:08–20:06，约还要 4 分钟",
-);
-assert.equal(
-  late({ spans: [["2026-12-02T09:00:00", "2026-12-02T09:30:00"], ["2026-12-02T19:08:36", "2026-12-02T20:06:30"]], eta_s: 20, deferred: false }),
-  "补传音频转写中：D3200-0000 09:00–09:30、19:08–20:06，约还要 1 分钟",
-);
-assert.equal(
-  late({ spans: [["2026-12-02T19:08:36", "2026-12-02T20:06:30"]], eta_s: null, deferred: false }),
-  "补传音频转写中：D3200-0000 19:08–20:06",
-);
-assert.equal(
-  late({ spans: [["2026-12-02T19:08:36", "2026-12-02T20:06:30"]], eta_s: null, deferred: true }),
-  "补传音频已收到：D3200-0000 19:08–20:06，等当前对话结束后转写",
-);
-assert.equal(late(null), "");
-assert.equal(late(undefined), "");
+assert.equal(lateBehind([{ late_pending: pending }]), "收到约 88 分钟离线补传录音，正在整理。");
+const piece = (minutes: number) => ({ spans: 1, minutes });
+const late = [
+  { late: { waiting: piece(3.4), failed: piece(90), done: piece(20) }, late_pending: pending },
+  { late: { deferred: piece(2.4), processing: piece(0.4) } },
+];
+assert.equal(lateBehind(late), "收到约 6 分钟离线补传录音，正在整理。");
+assert.equal(lateBehind([{ late_pending: null }, {}, { late: { failed: piece(1) } }]), "");
+assert.equal(lateBehind([{ late: { waiting: piece(0.1) } }]), "收到约 1 分钟离线补传录音，正在整理。");
 i18n.global.locale.value = "en";
-assert.equal(
-  late({ spans: [["2026-12-02T19:08:36", "2026-12-02T20:06:30"]], eta_s: 250, deferred: false }),
-  "Transcribing late audio: D3200-0000 19:08–20:06, about 4 min left",
-);
+assert.equal(lateBehind(late), "Processing about 6 min of recordings uploaded after reconnecting.");
+const retries: string[] = [];
+globalThis.fetch = async (url, init) => {
+  retries.push(`${init?.method} ${url}`);
+  return Response.json({ requeued: 1 });
+};
+assert.equal((await requeueLate("phone & mic")).requeued, 1);
+await requeueLate();
+assert.deepEqual(retries, ["POST /api/late-requeue?device=phone%20%26%20mic", "POST /api/late-requeue"]);
 // search hit highlight segments: short sentences keep full text, long sentences window around the first match
 assert.deepEqual(hitSegments("讨论了 Docker 部署和蓝牙断连", [[4, 10], [14, 16]]), [
   { text: "讨论了 ", hit: false },

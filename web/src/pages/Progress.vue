@@ -4,6 +4,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch 
 import AppHeader from "../components/AppHeader.vue";
 import Listen from "../components/Listen.vue";
 import Skeleton from "../components/Skeleton.vue";
+import { inApp } from "../lib/app";
 import { t } from "../i18n";
 import {
   caseText,
@@ -13,7 +14,8 @@ import {
   caughtUp,
   engines,
   get,
-  post,
+  delayed,
+  requeueLate,
   hhmm,
   hhmmss,
   holdLeft,
@@ -234,9 +236,7 @@ const retry = (device: string) =>
   retries.get(device) ?? retries.set(device, useMutation()).get(device)!;
 const retryLate = (device: string) =>
   retry(device).run(async () => {
-    const r = await post<{ requeued: number }>(
-      `/api/late-requeue?device=${encodeURIComponent(device)}`,
-    );
+    const r = await requeueLate(device);
     toast(t("progress.late.requeued", { n: r.requeued }, r.requeued));
   });
 </script>
@@ -244,6 +244,7 @@ const retryLate = (device: string) =>
 <template>
   <AppHeader />
   <main>
+    <h1 v-if="!inApp">{{ t("title.progress") }}</h1>
     <section v-if="status" class="card">
       <div class="top">
         <b>{{ t("progress.overall") }}</b
@@ -260,22 +261,22 @@ const retryLate = (device: string) =>
           <span>{{ t("progress.device") }}</span
           ><span>{{ status.device || t("progress.waitingAudio") }}</span>
           <span>{{ t("progress.arrival") }}</span
-          ><span :class="{ bad: (status.arrival?.lag_s ?? 0) > 30 }">{{
+          ><span :class="{ bad: delayed(status.arrival?.lag_s) }">{{
             t("progress.arrivalVal", { v: sec(status.arrival?.lag_s) })
           }}</span>
           <span>{{ t("progress.draft") }}</span
-          ><span :class="{ bad: status.drafting && (status.latency_s ?? 0) > 30 }">{{
+          ><span :class="{ bad: status.drafting && delayed(status.latency_s) }">{{
             status.drafting
               ? t("progress.draftVal", { v: sec(status.latency_s), m: sec(status.latency_med_s) })
               : t("progress.draftOff")
           }}</span>
           <span>{{ t("progress.final") }}</span
-          ><span :class="{ bad: topDevice && !caughtUp(topDevice) }">{{
+          ><span :class="{ bad: delayed(topDevice?.left_s) }">{{
             t("progress.finalVal", { v: sec(status.final_latency_s), b: sec(topDevice?.left_s) })
           }}</span>
         </template>
         <span>{{ t("progress.queued") }}</span
-        ><span :class="{ bad: topQueued }">{{ t("progress.queuedVal", topQueued) }}</span>
+        ><span :class="{ bad: topQueued && delayed(topDevice?.left_s) }">{{ t("progress.queuedVal", topQueued) }}</span>
         <span>{{ t("progress.speakers") }}</span
         ><span :class="{ bad: status.refine?.error }">{{
           status.refine
@@ -323,7 +324,6 @@ const retryLate = (device: string) =>
           )
         }}</span>
       </div>
-      <!-- standing by: the live page's 「+1 备用」 opens this page, a phone has no hover for its name -->
       <p v-if="d.standby" class="sb">{{ t("deviceCard.standbyOf", { d: d.standby }) }}</p>
       <div class="grid">
         <span>{{ t("progress.received") }}</span
@@ -389,7 +389,7 @@ const retryLate = (device: string) =>
         }}</span>
         <template v-if="showLiveLag(d)">
           <span>{{ t("progress.liveLag") }}</span
-          ><span :class="{ bad: (d.arrival?.lag_s ?? 0) > 300 }">{{ arrived(d) }}</span>
+          ><span :class="{ bad: delayed(d.arrival?.lag_s) }">{{ arrived(d) }}</span>
         </template>
         <span>{{ t("progress.quality") }}</span
         ><span :class="{ bad: noisy(d) }">{{ sound(d) }}</span>

@@ -639,8 +639,9 @@ export interface Due extends TodoView {
   stale: boolean;
 }
 
-// a device's finals are within 30 s of its newest audio; one with no pipeline (a Recorder) has all its audio final
-export const caughtUp = (d: { left_s?: number }) => (d.left_s ?? 0) < 30;
+// Short finalization windows are normal. A recorder with no pipeline has no outstanding audio.
+export const caughtUp = (d: { left_s?: number }) => (d.left_s ?? 0) < 3 * 60;
+export const delayed = (seconds?: number | null) => (seconds ?? 0) >= 10 * 60;
 // its recorder's card: store is an errno; with nothing mounted this boot (total_kb 0) no card or one not seated (-19,
 // -116: a mount that timed out), as the app's cardState says it; a newer firmware says when it has no file system, or
 // one it cannot use (foreign: GPT, a damaged volume; never formatted from the app)
@@ -945,17 +946,24 @@ export const beanBehind = (d: Pick<DeviceStatus, "device" | "hw">, now = Date.no
     eta,
   });
 };
-// late audio the server has and transcribes in turn (late_store.pending): its stretches, and about how long till its
-// sentences show; no number when the server cannot tell (after a restart, or one waits for a conversation to end)
-export const lateBehind = (d: Pick<DeviceStatus, "device" | "late_pending">) => {
-  const p = d.late_pending;
-  if (!p?.spans.length) return "";
-  return t(`api.lateBehind.${p.deferred ? "deferred" : "plain"}`, {
-    device: d.device,
-    spans: p.spans.map(([a, b]) => `${hhmm(a)}–${hhmm(b)}`).join(t("common.list")),
-    eta: p.eta_s ? t("api.lateBehind.eta", { n: Math.max(1, Math.round(p.eta_s / 60)) }) : "",
-  });
-};
+// Use actual audio lengths. Older servers only have stretches (which can include short gaps).
+export function lateBehind(devices: Pick<DeviceStatus, "late" | "late_pending">[]) {
+  let minutes = 0;
+  for (const { late, late_pending } of devices) {
+    if (late) {
+      minutes += (late.waiting?.minutes ?? 0) + (late.processing?.minutes ?? 0) + (late.deferred?.minutes ?? 0);
+    } else {
+      for (const [a, b] of late_pending?.spans ?? []) {
+        const ms = Date.parse(b) - Date.parse(a);
+        if (ms > 0) minutes += ms / 60_000;
+      }
+    }
+  }
+  return minutes > 0 ? t("api.lateBehind", { n: Math.max(1, Math.round(minutes)) }) : "";
+}
+
+export const requeueLate = (device?: string) =>
+  post<{ requeued: number }>(`/api/late-requeue${device ? "?device=" + encodeURIComponent(device) : ""}`);
 // a closed conversation's link text: its summary's title, or how the summary is going
 export const convLink = (c: Conversation) =>
   c.summary?.status === "done"

@@ -102,7 +102,7 @@ const DEMO = import.meta.env.MODE === "demo";
   font-size: var(--fs-sm);
   color: var(--muted);
 }
-:global(html.in-app .back-row) {
+:global(html.in-app:not(.native-title) .back-row) {
   display: flex;
 }
 header {

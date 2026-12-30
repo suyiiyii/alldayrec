@@ -33,7 +33,7 @@
     "people": "People",
     "person": "Person",
     "device": "Device log",
-    "record": "AllDayRec recorder",
+    "record": "Web recording",
     "import": "Import recordings",
     "connect": "Connect a phone",
     "terms": "Terms"
@@ -123,11 +123,7 @@
       "recording": "{n} min of {device}'s audio is still only on the bean; fetched once it stops recording",
       "reading": "{n} min of {device}'s audio is still only on the bean; fetching it{eta}"
     },
-    "lateBehind": {
-      "plain": "Transcribing late audio: {device} {spans}{eta}",
-      "deferred": "Late audio received: {device} {spans}; transcribed once the current conversation ends",
-      "eta": ", about {n} min left"
-    }
+    "lateBehind": "Processing about {n} min of recordings uploaded after reconnecting."
   },
   "calendar": {
     "convs": "{n} conversation | {n} conversations",
@@ -555,19 +551,16 @@
   },
   "live": {
     "catchup": {
-      "eta": ", about {n} min",
-      "plain": "Filling in {device}'s audio {from}–{to}{eta}",
-      "held": "Filling in {device}'s audio {from}–{to}: waiting for older audio on the recorder's card; {hold}, then what is here gets finalized",
-      "card": "Filling in {device}'s audio {from}–{to}: {mb} MB still on the recorder's card is uploading in the background{eta}. Finals pick up after that; live captions and analysis carry on",
-      "phone": "Filling in {device}'s audio {from}–{to}: the phone is still uploading in the background{eta}. Finals pick up after that; live captions and analysis carry on"
+      "eta": ", about {n} min"
     },
     "backToday": "Back to today",
     "reconnecting": "Disconnected, reconnecting…",
-    "notRecording": "Not recording",
-    "recordingLag": "Recording · {d} · captions {v} behind",
-    "standbyMore": "+{n} standby",
-    "standbyOf": "Standby: {d} (another one here transcribes, this one keeps the audio)",
-    "connecting": "Connecting…",
+    "catchingUp": "Earlier recordings are being transcribed.",
+    "failed": "Some audio couldn’t be transcribed.",
+    "retryAll": "Retry all",
+    "retryStarted": "Retrying transcription",
+    "retryDone": "No failed recordings left to retry",
+    "retryFailed": "Couldn’t retry. Please try again later.",
     "convEnd": "Conversation {from}–{to} ended · {who} · {n} sentence · | Conversation {from}–{to} ended · {who} · {n} sentences ·",
     "idle": "No conversation going on",
     "idleWear": "Wear the recorder and start talking: captions show up here as you speak",
@@ -668,7 +661,8 @@
     "todosNone": "View past commitments and dismissed reminders",
     "connect": "Connect a phone",
     "connectSub": "Scan with the app to sign in to this server",
-    "progress": "Progress",
+    "records": "Devices and records",
+    "advanced": "Advanced",
     "progressSub": "How far transcription and summaries are, AI calls and the system log",
     "ai": "Connect AI",
     "aiSub": "Connect web AI like ChatGPT or Grok Bot, or local agents like Claude Code, Codex or Cursor",
@@ -676,8 +670,8 @@
     "recordSub": "No app? Record with the browser's microphone or a Bluetooth recorder",
     "import": "Import recordings",
     "importSub": "Transcribe audio files from a phone or recorder into the timeline",
-    "lang": "Language · 语言",
-    "langSub": "The pages, and the summaries, recaps and answers the AI writes",
+    "lang": "Web and AI summary language",
+    "langSub": "Applies to web pages and AI summaries. Native app screens follow the system language.",
     "about": "About",
     "version": "server version {commit}",
     "engine": "speech engine {engine}",
@@ -708,7 +702,7 @@
     "groupDevices": "Devices and capture",
     "groupRecords": "Records and memory",
     "groupData": "Data and preferences",
-    "groupGeneral": "General",
+    "groupGeneral": "Settings",
     "connected": "Connected · server version {commit}",
     "unreachable": "Can't reach the server",
     "memorySub": "Facts, decisions and projects from your conversations, with sources",

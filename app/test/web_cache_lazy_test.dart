@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:live_record/account_auth.dart';
+import 'package:live_record/data_page.dart';
 import 'package:live_record/home.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/web_skeleton.dart';
@@ -477,6 +478,48 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
   });
 
+  testWidgets('Native preferences notify loaded tabs and Settings opens the progress page', (tester) async {
+    final views = RecordingWebViews();
+    WebViewPlatform.instance = views;
+    SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:1', 'token': 'tok-a'});
+    _mockRecorder(tester);
+    tester.view.physicalSize = const Size(390, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(const MaterialApp(
+      home: Home(),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: Locale('en'),
+    ));
+    Future<void> tap(String label) async {
+      await tester.tap(find.text(label).last);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tap('Live');
+    await tap('Me');
+    await tap('Data and preferences');
+    final notify = tester.widget<DataPage>(find.byType(DataPage)).onLanguage;
+    notify('zh');
+    await tester.pump();
+    final scripts = views.jsCalls.where((s) => s.contains('app-language'));
+    expect(scripts.length, greaterThanOrEqualTo(2));
+    expect(scripts.every((s) => s.contains('localStorage.lang = "zh"')), isTrue);
+    expect(views.loadedUris.any((url) => url.path == '/me'), isFalse);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tap('Settings');
+    expect(find.text('Advanced'), findsOneWidget);
+    await tap('Progress');
+    expect(views.loadedUris.last.path, '/progress');
+    expect(find.widgetWithText(AppBar, 'Progress'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 5));
+  });
+
   testWidgets('_openWeb (/me) shows LoadFailed on offline error, retries, recovers after background termination, and cleans up on pop',
       (tester) async {
     final views = RecordingWebViews();
@@ -496,12 +539,22 @@ void main() {
     // Open Me -> Device status and more (/me modal WebView)
     await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
     await tester.pump();
-    await tester.tap(find.widgetWithText(ListTile, 'Device status and records'));
+    await tester.tap(find.widgetWithText(ListTile, 'Devices and records'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
 
     final meCtrl = views.controllers.last;
     expect(meCtrl.lastUri?.path, '/me');
+    expect(meCtrl.lastUri?.queryParameters['view'], 'records');
+    final channel = meCtrl.channels['AllDayRec']!;
+    channel.onMessageReceived(const JavaScriptMessage(message: 'title:To-dos'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.widgetWithText(AppBar, 'To-dos'), findsOneWidget);
+    channel.onMessageReceived(const JavaScriptMessage(message: 'title:'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.widgetWithText(AppBar, 'Devices and records'), findsOneWidget);
 
     // 1. Offline error before first finish -> LoadFailed appears (not stuck on skeleton)
     meCtrl.delegate!.onWebResourceError!(const WebResourceError(
