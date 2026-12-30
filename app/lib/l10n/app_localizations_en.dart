@@ -49,11 +49,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get notSignedIn => 'Not signed in';
 
   @override
-  String get deviceStatusAndMore => 'Device status and records';
+  String get deviceStatusAndMore => 'Devices and records';
 
   @override
   String get deviceStatusAndMoreSub =>
-      'Battery, processing, starred, memory, to-dos, imports';
+      'Battery, starred, memory, to-dos, imports';
 
   @override
   String get upload => 'Upload';
@@ -1879,7 +1879,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get dataPreferencesSub =>
-      'Audio retention, voiceprints, lock screen, language';
+      'Audio retention, voiceprints, lock screen, web and AI summary language';
 
   @override
   String get dataUnavailable =>
@@ -1890,17 +1890,26 @@ class AppLocalizationsEn extends AppLocalizations {
       'Couldn\'t save. The setting is back as it was; try again.';
 
   @override
+  String get retryLanguage => 'Couldn’t load language. Retry';
+
+  @override
+  String get advanced => 'Advanced';
+
+  @override
+  String get processingProgress => 'Progress';
+
+  @override
   String get languageSection => 'Language';
 
   @override
-  String get pageLanguage => 'Page language';
+  String get pageLanguage => 'Web and AI summary language';
 
   @override
   String get pageLanguageHelp =>
-      'The web pages, and the summaries, recaps and answers the AI writes. The app\'s own pages follow the system language';
+      'Applies to web pages and AI summaries. Native app screens follow the system language.';
 
   @override
-  String get settingsSub => 'Recording, diagnostics, updates, about';
+  String get settingsSub => 'Recording, diagnostics, advanced, updates, about';
 
   @override
   String get termsOfService => 'Terms of service';

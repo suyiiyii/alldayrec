@@ -1,5 +1,6 @@
 // Application navigation and shared recording lifecycle; pages receive the live settings/status.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -669,6 +670,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     WebLoad? modalLoad,
     Uri? modalUrl,
     VoidCallback? onModalChanged,
+    ValueChanged<String>? onModalTitle,
     VoidCallback? onModalReload,
     bool Function()? modalActive,
   }) {
@@ -723,7 +725,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       // hashed /assets/* are immutable. Cache, cookies and snapshots are cleared only on server/account switch or logout.
       // the app's own pages from a page's button (web lib/app.ts openNative)
       ..addJavaScriptChannel('AllDayRec', onMessageReceived: (m) async {
-        if (sameOrigin(await c.currentUrl(), settings?.server ?? '') && active()) _native(m.message);
+        if (!sameOrigin(await c.currentUrl(), settings?.server ?? '') || !active()) return;
+        if (m.message.startsWith('title:')) {
+          if (onModalTitle != null) {
+            onModalTitle(m.message.substring(6));
+            c.runJavaScript("document.documentElement.classList.add('native-title')").ignore();
+          }
+          return;
+        }
+        _native(m.message);
       })
       ..addJavaScriptChannel('AllDayRecPerf', onMessageReceived: (m) async {
         if (tab != null && sameOrigin(await c.currentUrl(), settings?.server ?? '') && active()) {
@@ -1168,7 +1178,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   void _open(String title, Widget body) =>
       Navigator.push(context, MaterialPageRoute(builder: (_) => Scaffold(appBar: AppBar(title: Text(title)), body: body)));
 
-  /// A web page (设备状态与记录: /me) in a WebView of its own, there while open;
+  /// A web page (设备与记录 or 处理进度) in a WebView of its own, there while open;
   /// back (the key or the app bar's arrow) closes a dialog on the page, then goes through its history, as in the tabs' WebViews.
   Future<void> _openWeb(String title, String path) async {
     final generation = _sessionGen;
@@ -1176,10 +1186,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (!mounted || !_signedIn || generation != _sessionGen) return;
     final modalUri = _url(path);
     var open = true;
-    _open(
-      title,
-      _ModalWebPage(
+    final label = ValueNotifier(title);
+    await Navigator.push<void>(context, MaterialPageRoute(builder: (_) => Scaffold(
+      appBar: AppBar(title: ValueListenableBuilder<String>(
+        valueListenable: label,
+        builder: (_, value, _) => Text(value),
+      )),
+      body: _ModalWebPage(
         createController: (load, onChanged, onReload) => _web(
+          onModalTitle: (value) => label.value = value.isEmpty ? title : value,
           modalLoad: load,
           modalUrl: modalUri,
           modalActive: () => open,
@@ -1196,7 +1211,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           _modalReloads.remove(c);
         },
       ),
-    );
+    )));
+    open = false;
+    label.dispose();
   }
 
   String? _ownerKeyFor(Settings s, AuthMode mode, AccountSession? session) => Settings.glanceOwnerKey(
@@ -1677,14 +1694,33 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         onSignOut: _leave,
         bothModes: _hasManagedPlugin,
       ));
-  void _openData() => _open(
+  void _openData() {
+    final generation = _sessionGen;
+    _open(
       AppLocalizations.of(context).dataPreferences,
       DataPage(
         settings: settings!,
         adapter: _adapter,
         onLockScreenTalk: (on) => _switch('glance', on, (v) => settings!.glance = v),
-        onLanguage: () => _openWeb(AppLocalizations.of(context).pageLanguage, '/me?view=language'),
-      ));
+        onLanguage: (lang) {
+          if (!mounted || generation != _sessionGen || !_signedIn) return;
+          // All tabs share storage, but each has its own running Vue app. Older web
+          // bundles have no listener and need a reload to read the new preference.
+          final origin = jsonEncode(Uri.parse(settings!.server).origin);
+          final script = """
+            if (location.origin === $origin) {
+              localStorage.lang = ${jsonEncode(lang)};
+              if (window.dispatchEvent(new Event('app-language', {cancelable: true}))) location.reload();
+            }
+          """;
+          for (final tab in webs) {
+            tab?.runJavaScript(script).ignore();
+          }
+        },
+      ),
+    );
+  }
+
   void _openSettings() => _open(
       AppLocalizations.of(context).settings,
       SettingsPage(
@@ -1695,6 +1731,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           if (mounted && running) _showSnack(AppLocalizations.of(context).savedNextRecording);
         },
         onCheckUpdate: () => updates.currentState?.checkNow(version),
+        onProgress: () => _openWeb(AppLocalizations.of(context).processingProgress, '/progress'),
       ));
   void _openRecorder() => _open(AppLocalizations.of(context).recorder, RecorderPage(onSource: _setSource));
   void _openFindRecorders() => _open(AppLocalizations.of(context).findRecorders, const FindRecordersPage());

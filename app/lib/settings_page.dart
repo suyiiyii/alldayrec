@@ -18,12 +18,14 @@ class SettingsPage extends StatefulWidget {
   final String version;
   final Future<void> Function(bool on) onKeepRecordings;  // throws when it did not take
   final VoidCallback onCheckUpdate;
+  final VoidCallback onProgress;
   const SettingsPage({
     super.key,
     required this.settings,
     required this.version,
     required this.onKeepRecordings,
     required this.onCheckUpdate,
+    required this.onProgress,
   });
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -138,6 +140,9 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ),
         ]),
+      groupCard(context, l.advanced, [
+        ListTile(title: Text(l.processingProgress), trailing: next, onTap: widget.onProgress),
+      ]),
       groupCard(context, l.about, [
         ListTile(key: const Key('settings_check_update'), title: Text(l.checkUpdate), trailing: next, onTap: widget.onCheckUpdate),
         ListTile(title: Text(l.privacyPolicy), trailing: outside, onTap: () => openPrivacyPolicy(context)),

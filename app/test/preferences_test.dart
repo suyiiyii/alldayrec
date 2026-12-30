@@ -120,6 +120,7 @@ void main() {
     var up = false;
     final api = AccountPrivacyApi(client: MockClient((req) async {
       asked.add(req.url.path);
+      if (req.url.path == '/api/lang') return http.Response('{"lang":"zh"}', 200);
       if (req.url.path.endsWith('state')) return http.Response('{}', 200);
       return up ? http.Response(jsonEncode({'audio_retention_days': 30, 'allowed': [null, 30]}), 200) : http.Response('', 503);
     }));
@@ -128,7 +129,7 @@ void main() {
         locale: const Locale('en'),
         home: Scaffold(body: DataPage(
             settings: Settings()..server = 'https://example.invalid'..token = 'test',
-            adapter: SelfHostedAuthAdapter(), onLockScreenTalk: (_) async {}, onLanguage: () {}, privacyApi: api))));
+            adapter: SelfHostedAuthAdapter(), onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: api))));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('clear_voiceprints_tile')), findsOneWidget);
     expect(find.byKey(const Key('data_unavailable')), findsOneWidget);

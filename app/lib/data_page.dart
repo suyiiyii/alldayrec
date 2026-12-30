@@ -12,7 +12,7 @@ class DataPage extends StatefulWidget {
   final AccountAuthAdapter adapter;
   final AccountPrivacyApi privacyApi;
   final Future<void> Function(bool on) onLockScreenTalk;  // throws when it did not take
-  final VoidCallback onLanguage;
+  final ValueChanged<String> onLanguage;
   const DataPage({
     super.key,
     required this.settings,
@@ -27,6 +27,8 @@ class DataPage extends StatefulWidget {
 
 class _DataPageState extends State<DataPage> {
   late bool glance = widget.settings.glance;
+  String? _language;
+  bool _languageBusy = false;
   bool _glanceBusy = false;
   bool _loading = true;
   AudioRetentionState? _retention;
@@ -38,6 +40,25 @@ class _DataPageState extends State<DataPage> {
   void initState() {
     super.initState();
     _load();
+    _changeLanguage();
+  }
+
+  Future<void> _changeLanguage([String? save]) async {
+    if (_languageBusy) return;
+    setState(() => _languageBusy = true);
+    final notify = widget.onLanguage;
+    try {
+      final value = await widget.privacyApi.language(widget.settings, adapter: widget.adapter, save: save);
+      // A successful save still applies if the user already went back.
+      if (save != null) notify(value);
+      if (mounted) setState(() => _language = value);
+    } catch (_) {
+      if (mounted && save != null) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(AppLocalizations.of(context).settingNotSaved)));
+      }
+    } finally {
+      if (mounted) setState(() => _languageBusy = false);
+    }
   }
 
   /// Both, or on a retry the one that is missing.
@@ -194,12 +215,28 @@ class _DataPageState extends State<DataPage> {
         ),
       ]),
       groupCard(context, l.languageSection, [
-        ListTile(
+        Padding(
           key: const Key('page_language_tile'),
-          title: Text(l.pageLanguage),
-          subtitle: Text(l.pageLanguageHelp),
-          trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
-          onTap: widget.onLanguage,
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(l.pageLanguage, style: t.textTheme.bodyLarge),
+            const SizedBox(height: 4),
+            Text(l.pageLanguageHelp, style: t.textTheme.bodyMedium?.copyWith(color: cs.onSurfaceVariant)),
+            const SizedBox(height: 10),
+            if (_language != null)
+              Wrap(spacing: 8, children: [
+                for (final (code, label) in [('zh', '中文'), ('en', 'English')])
+                  ChoiceChip(
+                    label: Text(label),
+                    selected: _language == code,
+                    onSelected: _languageBusy ? null : (_) => _changeLanguage(code),
+                  ),
+              ])
+            else if (_languageBusy)
+              const LinearProgressIndicator()
+            else
+              TextButton.icon(onPressed: _changeLanguage, icon: const Icon(Icons.refresh), label: Text(l.retryLanguage)),
+          ]),
         ),
       ]),
     ]);
