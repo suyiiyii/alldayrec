@@ -20,6 +20,7 @@ from starlette.testclient import TestClient
 
 from alldayrec import asr
 from alldayrec import audio
+from alldayrec import auth
 from alldayrec import core
 from alldayrec import db
 from alldayrec import device_pipeline
@@ -28,10 +29,12 @@ from alldayrec import infer
 from alldayrec import monitor
 from alldayrec import perf
 from alldayrec import pipeline_state
+from alldayrec import routes_api, routes_speakers
 from alldayrec import server
 from alldayrec import sounds
 from alldayrec import summary
 from alldayrec import tenant
+from alldayrec import time_protocol
 from alldayrec import ws
 from test_backlog import PIECE_S, SR, hear, rig, tone, wav
 
@@ -368,6 +371,159 @@ def test_health(two):
     c = TestClient(server.app)  # no `with`: the lifespan does not start
     assert c.get("/api/health").json() == {"ok": True}
     assert c.get("/api/status").status_code == 401
+
+
+class ManagedProvider(auth.BaseAuthProvider):
+    fallback_to_static = True
+    hide_operator_diagnostics = True
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_progress_diagnostics(two, monkeypatch, managed):
+    if managed:
+        monkeypatch.setattr(auth, "_provider", ManagedProvider())
+    monkeypatch.setitem(core.state, "commit", "internal-build")
+    private = {"engine", "draft_engine", "fallback_engine", "commit", "balance"}
+    for t in two:
+        t.memory_capture = True
+        st = t.devices[DEV]
+        st.draft = {"engine": "internal-draft"}
+        st.refine = {"error": "internal-trace"} if t is two[0] else {"at": AT, "ms": 20, "engine": "internal-final"}
+        c = TestClient(server.app, headers={"Authorization": f"Bearer {t.token}"})
+        status = c.get("/api/status").json()
+        assert {"recording", "last_audio", "devices", "recorders", "imports", "lang", "summaries_pending",
+                "memory_capture", "client_perf", "sound_events"} <= status.keys()
+        assert status["devices"][0]["device"] == DEV
+        assert status["refine"] == status["devices"][0]["refine"]
+        calls = c.get("/api/calls", params={"since": TODAY}).json()
+        events = c.get("/api/events").json()
+        if managed:
+            assert private.isdisjoint(status) and "internal-" not in json.dumps(status)
+            assert status["refine"] == ({"error": "—"} if t is two[0] else {"at": AT, "ms": 20})
+            assert calls == {"calls": []} and events == []
+            assert "lr_stepfun_balance" not in tenant.call(t, monitor.metrics)
+        else:
+            assert private <= status.keys() and status["commit"] == "internal-build"
+            assert status["balance"]["cny"] == calls["balance"]["cny"] == 1
+            assert calls["calls"] and events and status["draft"] == st.draft and status["refine"] == st.refine
+        assert "internal-" in str(st.refine)
+        for path in ("/api/perf", "/api/perf/client"):
+            assert c.get(path, params={"day": TODAY}).status_code == (404 if managed else 200)
+
+        async def push():
+            tenant.enter(t)
+            await ws.broadcast(t.events[0])
+            await monitor.status_loop()
+
+        with c.websocket_connect("/ws") as w:
+            task = w.portal.start_task_soon(push)
+            try:
+                if not managed:
+                    assert w.receive_json() == events[0]
+                msg = w.receive_json()
+                assert msg["type"] == "status" and msg["devices"][0]["device"] == DEV
+                assert private.intersection(msg) == (set() if managed else private)
+                assert ("internal-" in json.dumps(msg)) != managed
+            finally:
+                task.cancel()
+
+
+def test_managed_nested_results():
+    raw = {"model": "private-model", "usage": {"prompt_tokens": 7}}
+    summary = {**raw, "conversation": CID, "status": "failed", "error": "private-error"}
+    result = time_protocol.managed_view({
+        "profile": raw, "gate": raw, "episode": {**raw, "summary": summary},
+        "short": {**summary, "model": None}, "hw": {"model": "recorder"},
+        "rows": [{"engine": "private-engine", "processing": {**raw, "commit": "private-build", "timing": "word"}}],
+    })
+    assert "private-" not in json.dumps(result)
+    assert result["episode"]["summary"]["model"] == "managed"
+    assert result["episode"]["summary"]["error"].startswith("[llm_failed]")
+    assert result["short"]["model"] is None and result["hw"]["model"] == "recorder"
+    assert result["rows"] == [{"processing": {"timing": "word"}}]
+    assert summary["model"] == "private-model" and summary["error"] == "private-error"
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_historical_summary(two, monkeypatch, managed):
+    t = two[0]
+    stored = {**tenant.call(t, db.summary, CID), "model": "fixture-model", "error": "[resummarize_failed] fixture-error"}
+    tenant.call(t, db.put_summary, stored)
+    if managed:
+        monkeypatch.setattr(auth, "_provider", ManagedProvider())
+    client = TestClient(server.app, headers={"Authorization": "Bearer ta"})
+    detail = client.get(f"/api/conversation/{CID}").json()["summary"]
+    with client.websocket_connect("/ws") as w:
+        async def push():
+            tenant.enter(t)
+            await ws.broadcast({"type": "summary", **db.summary(CID)})
+        w.portal.call(push)
+        message = w.receive_json()
+    for result in (detail, message):
+        assert result["summary"] == stored["summary"]
+        assert result["model"] == ("managed" if managed else stored["model"])
+        assert result["error"].startswith("[resummarize_failed]")
+        assert ("fixture-error" in result["error"]) != managed
+    assert tenant.call(t, db.summary, CID) == stored
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_provider_errors(two, monkeypatch, managed, caplog):
+    if managed:
+        monkeypatch.setattr(auth, "_provider", ManagedProvider())
+    client = TestClient(server.app, headers={"Authorization": "Bearer ta"})
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("private-provider")
+
+    monkeypatch.setattr(routes_api.ask, "ask", fail)
+    monkeypatch.setattr(routes_api, "write_recap", fail)
+    monkeypatch.setattr(routes_speakers.person_profiles, "make_profile", fail)
+    monkeypatch.setattr(asr, "ENGINE", "fixture")
+    monkeypatch.setattr(asr, "DRAFT_ENGINE", "fixture")
+    monkeypatch.setattr(asr, "ENGINE_FALLBACK", "")
+    monkeypatch.setattr(asr, "engine_segs", fail)
+    for path, body, message in [
+        ("/api/ask", {"json": {"q": "hello"}}, "[llm_failed] 模型调用失败"),
+        (f"/api/recap/{TODAY}", {}, "[llm_failed] 模型调用失败"),
+        ("/api/person/demo/profile", {}, "[llm_failed] 生成失败"),
+        ("/api/ask/voice", {"content": OGG}, "[asr_failed] 语音识别失败"),
+    ]:
+        response = client.post(path, **body)
+        assert response.status_code == 502
+        assert response.json()["detail"] == message + ("" if managed else "：RuntimeError('private-provider')")
+    assert "profile generation failed: RuntimeError('private-provider')" in caplog.text
+    with client.websocket_connect("/api/ask/voice/ws") as w:
+        w.send_bytes(bytes(32000))
+        w.send_json({"type": "end"})
+        assert w.receive_json() == {"type": "error", "error": response.json()["detail"]}
+
+
+def test_balance_policy(two, monkeypatch):
+    async def sample():
+        return 42
+
+    def count(t):
+        return tenant.call(t, lambda: db.conn().execute("SELECT count(*) FROM balances").fetchone()[0])
+
+    monkeypatch.setattr(monitor.stepfun_asr, "balance", sample)
+    before = list(map(count, two))
+    with monkeypatch.context() as patch:
+        patch.setattr(auth, "_provider", ManagedProvider())
+        patch.setattr(monitor.stepfun_asr, "balance", lambda: pytest.fail("managed balance request"))
+        anyio.run(monitor.balance_loop)
+        assert list(map(count, two)) == before
+
+    async def once():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(monitor.balance_loop)
+            with anyio.fail_after(2):
+                while count(two[0]) == before[0]:
+                    await anyio.sleep(0.01)
+            tg.cancel_scope.cancel()
+
+    anyio.run(once)
+    assert list(map(count, two)) == [before[0] + 1, before[1]]
 
 
 def test_websocket(two, monkeypatch):

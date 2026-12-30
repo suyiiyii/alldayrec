@@ -24,7 +24,7 @@ def stored(tmp_path, body=b'not decodable audio', start=START):
 
 
 @pytest.mark.parametrize('failure', ['invalid', 'empty', 'timeout', 'signal9', 'signal15', 'signal15_pcm'])
-def test_lasting_caps_decode_attempts_and_preserves_recording(tmp_path, monkeypatch, failure):
+def test_lasting_caps_decode_attempts_and_preserves_recording(tmp_path, monkeypatch, failure, caplog):
     t = db.open_db(tmp_path / 'live.db')
     path = stored(tmp_path)
     original_bytes = path.read_bytes()
@@ -92,6 +92,8 @@ def test_lasting_caps_decode_attempts_and_preserves_recording(tmp_path, monkeypa
     monkeypatch.setattr(anyio, 'sleep', no_wait)
     anyio.run(run)
     assert len(attempts) == audio.DECODE_ATTEMPTS == 3
+    assert caplog.text.count('retry in 60 s') == 2
+    assert f'audio paused at {START} after 3 decode failures' in caplog.text
     assert '已暂停' in notes[-1] and '重启服务器' in notes[-1]
     assert '重启处理任务' not in ''.join(notes)
     assert t.read_to['fixture'] < START

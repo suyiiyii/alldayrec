@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from alldayrec import account_time
 from alldayrec import audio
+from alldayrec import auth
 from alldayrec import db, time_protocol as tp
 from alldayrec import device_pipeline
 from alldayrec import device_registry
@@ -335,6 +336,8 @@ async def phone_spans(since: str, until: str):
 @router.get("/api/calls")
 async def calls(since: str):
     """Calls, measured operations and provider submissions since the requested boundary. These are not invoices."""
+    if auth.hide_operator_diagnostics():
+        return {"calls": []}
     try:
         start = tp.query_time(since) if since else ""
         start_ms = db.ms(start) if start else 0
@@ -347,6 +350,8 @@ async def calls(since: str):
 async def perf_day(day: str):
     """A day's (YYYY-MM-DD) performance rows in this tenant's store, oldest first (perf.day): {stalls, samples, requests,
     pieces, client}; the event loop's stalls and the process's minutes are in the first tenant's only."""
+    if auth.hide_operator_diagnostics():
+        raise HTTPException(404)
     try:
         dt.date.fromisoformat(day)
     except ValueError:
@@ -401,6 +406,8 @@ async def perf_client_ingest(request: Request):
 @router.get("/api/perf/client")
 async def perf_client_day(day: str, kind: str | None = None, limit: int = 500):
     """A day's (YYYY-MM-DD) sanitized client profiling summary and events in this tenant's store."""
+    if auth.hide_operator_diagnostics():
+        raise HTTPException(404)
     try:
         dt.date.fromisoformat(day)
     except ValueError:

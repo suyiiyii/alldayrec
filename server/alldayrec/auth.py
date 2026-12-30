@@ -104,6 +104,8 @@ class BaseAuthProvider:
     """Convenience base class implementing sensible defaults for AuthProvider plugins."""
 
     fallback_to_static: bool = False
+    # Managed providers set this before installation, including when no tenants exist yet.
+    hide_operator_diagnostics: bool = False
 
     def is_public_path(self, scope: Mapping[str, Any]) -> bool:
         return False
@@ -126,6 +128,16 @@ def get_provider() -> AuthProvider | None:
     """Return the currently installed AuthProvider, or None for default static token auth."""
     with _PROVIDER_LOCK:
         return _provider
+
+
+def hide_operator_diagnostics() -> bool:
+    """Process-wide policy for both background jobs and tenant-facing diagnostics."""
+    return getattr(get_provider(), "hide_operator_diagnostics", False)
+
+
+def provider_error(message: str, exc: Exception) -> str:
+    """Keep the client error code and omit the upstream exception on managed deployments."""
+    return message if hide_operator_diagnostics() else f"{message}：{exc!r}"[:300]
 
 
 def set_provider(provider: AuthProvider | None) -> AuthProvider | None:

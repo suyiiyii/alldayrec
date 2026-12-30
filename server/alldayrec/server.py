@@ -284,7 +284,7 @@ async def lifespan(app):
                 _runtime.start(tg, portal)
                 try:
                     tg.start_soon(supervised, "metrics", metrics_loop, name="metrics")
-                    if os.environ.get("STEPFUN_API_KEY"):
+                    if os.environ.get("STEPFUN_API_KEY") and not auth.hide_operator_diagnostics():
                         tg.start_soon(supervised, "balance", balance_loop, name="balance")
                     if monitor.LOOP_STALL_MS > 0:
                         tg.start_soon(supervised, "stalls", loop_stalls, name="stalls")

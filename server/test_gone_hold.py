@@ -113,7 +113,7 @@ def test_covered_piece_gone_is_passed(tmp_path, monkeypatch, whole_s):
     anyio.run(run)
 
 
-def test_gone_while_read_is_held(tmp_path, monkeypatch):
+def test_gone_while_read_is_held(tmp_path, monkeypatch, caplog):
     """The file goes between the reader picking the piece and reading it: held, not passed over as silence."""
     db.open_db(tmp_path / "t.db")
     monkeypatch.setattr(audio, "GONE_RETRY_S", 0.3)
@@ -137,6 +137,7 @@ def test_gone_while_read_is_held(tmp_path, monkeypatch):
             assert await handed(s, 2, 60) == [a, b], "b is not read as silence: handed once its file is back"
     anyio.run(run)
     assert len(reads) == 3
+    assert caplog.text.count(f"audio paused at {int(b.timestamp() * 1000)}: file missing") == 1
 
 
 def test_long_file_gone_is_held(tmp_path, monkeypatch):

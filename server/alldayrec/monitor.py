@@ -18,6 +18,7 @@ import anyio.to_thread
 
 from alldayrec import asr
 from alldayrec import audio
+from alldayrec import auth
 from alldayrec import compute
 from alldayrec import core
 from alldayrec import db
@@ -120,6 +121,20 @@ def status() -> dict:
         if d not in active:
             done = db.kv(f"finalized_to:{d}")
             ds.append({**device_status(d, PipelineState(done_to=dt.datetime.fromisoformat(done) if done else None)), "hw": db.device_status(d)})
+    diagnostics = {}
+    if auth.hide_operator_diagnostics():
+        # The newest device is also copied to the top level. Never edit shared pipeline state.
+        for d in ds:
+            d.pop("draft", None)
+            refine = d["refine"]
+            if refine:
+                d["refine"] = ({"at": refine["at"], "ms": refine["ms"]} if "at" in refine and "ms" in refine
+                               else {"error": "—"})
+            for bucket in d["late"].values():
+                bucket.pop("note", None)
+    else:
+        diagnostics = {"balance": db.balance("stepfun"), "commit": state["commit"], "engine": asr.ENGINE,
+                       "draft_engine": asr.DRAFT_ENGINE, "fallback_engine": asr.ENGINE_FALLBACK or None}
     top = max(ds, key=lambda d: d["audio_end"] or "", default={"device": None, "audio_end": None, "behind_s": None, "done_to": None,
                                                                  "last_speech": None, "refine": None, "conversation": None, "latency_s": None,
                                                                  "latency_med_s": None, "final_latency_s": None})
@@ -128,9 +143,7 @@ def status() -> dict:
     return {**top, "queued": sum(d["queued"] for d in ds), "devices": ds, "recorders": [r for r in rs if not imported(r["device"])],
             "imports": [r for r in rs if imported(r["device"])], "summaries_pending": summaries, "summary_queue": T().summaries[1].statistics().current_buffer_used,
             "recording": any(d["recording"] for d in ds), "last_audio": max((d["received_to"] for d in ds if d["received_to"]), default=None),
-            "balance": db.balance("stepfun"),
-            "commit": state["commit"], "chunks": T().chunks, "lang": T().lang,
-            "engine": asr.ENGINE, "draft_engine": asr.DRAFT_ENGINE, "fallback_engine": asr.ENGINE_FALLBACK or None,  # the pages word them
+            **diagnostics, "chunks": T().chunks, "lang": T().lang,
             **({"sound_events": True} if sound_events.model() else {}),  # the pages' sound tags, bar and filter (none while off)
             **({"memory_capture": True} if T().memory_capture else {}),
             **({"client_perf": True} if T().client_perf else {})}  # opt-in client profiling switch (none while off)
@@ -145,12 +158,14 @@ async def status_loop():
 
 async def balance_loop():
     """The StepFun balance every hour: what transcription costs a day, and when the money runs out. One account
-    for every tenant: kept in the first one's store, the others' pages show none."""
-    while True:
+    for every tenant: kept in the first one's store only on private deployments."""
+    while not auth.hide_operator_diagnostics():
         try:
             snap = tenant.snapshot(core.TENANTS)
             if snap:
-                tenant.call(snap[0], db.add_balance, "stepfun", await stepfun_asr.balance())
+                balance = await stepfun_asr.balance()
+                if not auth.hide_operator_diagnostics():
+                    tenant.call(snap[0], db.add_balance, "stepfun", balance)
         except Exception as e:
             log.warning("stepfun balance: %r", e)
         await anyio.sleep(3600)
@@ -176,7 +191,7 @@ def metrics() -> str:
     def m(name, v, **labels):
         if v is not None:
             out.append(prom_line(name, {"instance": T().id, **labels}, v))
-    m("lr_up", 1, commit=s["commit"])
+    m("lr_up", 1, commit=state["commit"])
     m("lr_summaries_pending", s["summaries_pending"])
     for d in s["devices"]:
         dev = label(d["device"])
@@ -247,7 +262,7 @@ def metrics() -> str:
         for q in cs["api_quantiles"]:
             m("lr_client_api_latency_seconds", round(q["p50"] / 1000, 4), platform=q["platform"], route=q["route"], quantile="0.5")
             m("lr_client_api_latency_seconds", round(q["p90"] / 1000, 4), platform=q["platform"], route=q["route"], quantile="0.9")
-    b = s["balance"] or {}
+    b = s.get("balance") or {}
     m("lr_stepfun_balance_cny", b.get("cny"))
     m("lr_stepfun_days_left", b.get("days_left"))
     return "\n".join(out) + "\n"

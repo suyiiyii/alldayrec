@@ -15,8 +15,15 @@ router = APIRouter()
 
 async def broadcast(msg: dict):
     clients = list(T().clients)
-    if clients and msg.get("type") in ("conversation", "final", "draft", "partial", "live"):
+    if not clients:
+        return
+    from alldayrec import auth  # the offline Ask bundle uses ws without the server
+    if msg.get("type") in ("conversation", "final", "draft", "partial", "live"):
         msg = account_time.clock().annotate(msg)
+    if auth.hide_operator_diagnostics():
+        if msg.get("type") == "event":
+            return
+        msg = time_protocol.managed_view(msg)
     for ws in clients:
         try:
             await ws.send_json(time_protocol.convert(msg) if getattr(ws, "query_params", {}).get("time") == "utc" else msg)
@@ -26,6 +33,9 @@ async def broadcast(msg: dict):
 
 def note(text: str, kind: str = "info"):
     """One line of the system log the page shows: what arrived, what each pass did, state changes."""
+    from alldayrec import auth
+    if auth.hide_operator_diagnostics():
+        return
     e = {"type": "event", "at": dt.datetime.now().isoformat(timespec="seconds"), "kind": kind, "text": text}
     T().events.append(e)
     del T().events[:-300]

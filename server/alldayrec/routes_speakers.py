@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 
 from alldayrec import audio, bank, db, gain, hints, people, person_identity, person_profiles, selfvoice, speakers, summary, threads
-from alldayrec import person_candidates, voiceprints
+from alldayrec import auth, person_candidates, voiceprints
 from alldayrec.core import all_conversations, conversation_rows, find_conversation
 from alldayrec.people import canonical_voice_key, evidence_enabled, name_check, speaker_groups, voice_key
 from alldayrec.person_profiles import latest_speech
@@ -492,7 +492,8 @@ async def person_profile(name: str):
     except HTTPException:
         raise
     except Exception as e:  # the model: HTTP errors, a reply that is not JSON
-        raise HTTPException(502, f"[llm_failed] 生成失败：{e!r}"[:300])
+        log.warning("profile generation failed: %r", e)
+        raise HTTPException(502, auth.provider_error("[llm_failed] 生成失败", e))
 
 
 @router.get("/api/voice-clip/{name}")

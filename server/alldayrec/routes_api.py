@@ -19,6 +19,7 @@ from alldayrec import time_protocol as tp
 from alldayrec import ask
 from alldayrec import asr
 from alldayrec import audio
+from alldayrec import auth
 from alldayrec import colocate
 from alldayrec import db
 from alldayrec import episodes
@@ -50,7 +51,7 @@ VOICE_END_S = 10  # after the page let go, how long the stream has for its last 
 
 @router.get("/api/events")
 async def events():
-    return T().events
+    return [] if auth.hide_operator_diagnostics() else T().events
 
 
 @router.get("/api/live")
@@ -336,7 +337,7 @@ async def ask_ai(body: dict):
         raise
     except Exception as e:  # HTTP errors, timeouts
         log.warning("ask failed: %r", e)
-        raise HTTPException(502, f"[llm_failed] 模型调用失败：{e!r}"[:300])
+        raise HTTPException(502, auth.provider_error("[llm_failed] 模型调用失败", e))
     finally:
         account_time.viewer.reset(previous)
 
@@ -376,7 +377,7 @@ async def ask_voice(request: Request):
         raise
     except Exception as e:  # engine_segs: the last engine's error once the fallback failed too
         log.warning("ask voice failed: %r", e)
-        raise HTTPException(502, f"[asr_failed] 语音识别失败：{e!r}"[:300])
+        raise HTTPException(502, auth.provider_error("[asr_failed] 语音识别失败", e))
     return {"text": local_asr.text([" " + g["text"] for g in segs])}  # sentences as words: CJK joined, English spaced
 
 
@@ -497,7 +498,7 @@ async def ask_voice_ws(ws: WebSocket):
             reply["text"] = local_asr.text([" " + g["text"] for g in segs])
         except Exception as e:  # engine_segs: the last engine's error once the fallback failed too
             log.warning("ask voice failed: %r", e)
-            reply = {"type": "error", "error": f"[asr_failed] 语音识别失败：{e!r}"[:300]}
+            reply = {"type": "error", "error": auth.provider_error("[asr_failed] 语音识别失败", e)}
     log.info("ask voice: %.2f s of audio, heard %s chars by %s; page %s", secs,
              len(reply["text"]) if "text" in reply else "no", "stream" if "text" in out else "whole",
              json.dumps(diag, ensure_ascii=False)[:800])  # the page's word, quoted: one line whatever it sent
@@ -772,7 +773,7 @@ async def recap_redo(date: str):
         raise
     except Exception as e:
         log.warning("recap %s failed: %r", date, e)
-        raise HTTPException(502, f"[llm_failed] 模型调用失败：{e!r}"[:300])
+        raise HTTPException(502, auth.provider_error("[llm_failed] 模型调用失败", e))
     if not r:
         raise HTTPException(404, "[no_summaries] 那天没有摘要")
     return r
