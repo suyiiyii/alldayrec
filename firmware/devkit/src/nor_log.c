@@ -39,7 +39,7 @@ static uint32_t next_seq;     /* next sequence number to assign (>= 1) */
 static uint32_t up;           /* files <= up were uploaded/deleted (persisted in NVS) */
 static uint32_t gone;         /* highest file deleted since mount (INV: none) */
 
-static struct nor_ent files[NOR_MAX_FILES];
+static struct nor_ent files[NOR_MAX_FILES + 1];  /* + 1: a new file until its first sector is written (commit_open) */
 static int nfiles;
 static uint32_t wfile;        /* currently open write file (INV: none) */
 static uint8_t pg[NOR_DATA];  /* open sector RAM write buffer */
@@ -233,6 +233,22 @@ static void drop_oldest_if_owns(uint32_t sec)
     }
 }
 
+/* Drop one oldest file when files[] is past NOR_MAX_FILES. */
+static void evict_file_slot(void)
+{
+    if (nfiles <= 0) {
+        return;
+    }
+    if (!files[0].deleted) {
+        nor_err[NOR_LOST]++;
+    }
+    if (cur_file == files[0].file) {
+        cur_file = INV;
+    }
+    memmove(&files[0], &files[1], (size_t)(nfiles - 1) * sizeof(files[0]));
+    nfiles--;
+}
+
 /* What was just programmed is on the chip (read into rd[], whose cached sector goes). */
 static bool reads_back(uint32_t addr, const uint8_t *d, uint32_t n)
 {
@@ -335,6 +351,9 @@ static int commit_open(void)
         }
         e->last_seq = next_seq;
         e->nsecs++;
+        if (nfiles > NOR_MAX_FILES) {
+            evict_file_slot(); /* only now: had the new file's first sector failed, the oldest would be lost for nothing */
+        }
     }
 
     /* Cache newly committed sector for fast immediate readback (reads_back left the header in rd[]). */
@@ -349,22 +368,6 @@ static int commit_open(void)
     wsec = frontier;
     wsec_erased = true; /* frontier was just verified/erased in step 1 */
     return 0;
-}
-
-/* Drop one oldest file when files[] hits NOR_MAX_FILES. */
-static void evict_file_slot(void)
-{
-    if (nfiles <= 0) {
-        return;
-    }
-    if (!files[0].deleted) {
-        nor_err[NOR_LOST]++;
-    }
-    if (cur_file == files[0].file) {
-        cur_file = INV;
-    }
-    memmove(&files[0], &files[1], (size_t)(nfiles - 1) * sizeof(files[0]));
-    nfiles--;
 }
 
 int nor_mount(const struct nor_ops *o, uint32_t nsec, uint32_t up_in)
@@ -536,9 +539,6 @@ int nor_append(uint32_t file, const void *d, uint32_t n)
         } else {
             if (nfiles > 0 && file <= files[nfiles - 1].file) {
                 return -EROFS;
-            }
-            if (nfiles >= NOR_MAX_FILES) {
-                evict_file_slot();
             }
             struct nor_ent *e = &files[nfiles++];
             *e = (struct nor_ent){

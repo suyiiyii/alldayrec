@@ -12,7 +12,7 @@
 
 #include "../src/nor_log.c"
 
-#define SIM_MAX_SECS 128
+#define SIM_MAX_SECS 300
 static uint32_t sim_nsecs = 16;
 static uint8_t mem[SIM_MAX_SECS * NOR_SECTOR];
 static uint32_t erase_cnt[SIM_MAX_SECS];
@@ -474,6 +474,51 @@ static void test_write_tries_run_out(void)
     printf("PASS test_write_tries_run_out\n");
 }
 
+/* files[] full: the oldest file goes only once the new one's first sector is written. A new file that never gets there
+ * leaves the oldest listed, so a phone's DELETE of the next one does not take the uploaded pointer past it. */
+static void test_full_list_keeps_oldest_until_written(void)
+{
+    enum { N = NOR_MAX_FILES };
+    static uint8_t d[NOR_DATA];
+    for (int header = 0; header < 2; header++) {
+        for (int flushed = 0; flushed < 2; flushed++) { /* the first sector full, or cut short by a flush */
+            uint32_t len = flushed ? 100 : NOR_DATA;
+            sim_reset(300);
+            assert(nor_mount(&sim_ops, 300, 0) == 0);
+            for (uint32_t f = 1; f <= N; f++) {
+                fill_pattern(d, f, 0, 100);
+                assert(nor_append(f, d, 100) == 100 && nor_flush() == 0);
+            }
+            assert(nor_files() == N && nor_err[NOR_LOST] == 0);
+
+            fill_pattern(d, N + 1, 0, sizeof(d));
+            miss_all_tries(header, flushed ? 1 : 16);
+            if (flushed) {
+                assert(nor_append(N + 1, d, len) == (int)len && nor_flush() == -EIO);
+            } else {
+                assert(nor_append(N + 1, d, len) == -EIO && nor_files() == N);
+            }
+            assert(skip_page_n == 0 && skip_hdr_n == 0 && nor_err[NOR_LOST] == 0);
+            verify_file_exact(1, 100);
+
+            bool moved = true;
+            assert(nor_delete(2, &moved) == 0 && !moved && nor_up() == 0);
+            assert(nor_mount(&sim_ops, 300, nor_up()) == 0 && nor_files() == N);
+            for (uint32_t f = 1; f <= N; f++) {
+                verify_file_exact(f, 100);
+            }
+
+            /* One that is written takes the oldest's place, once */
+            assert(nor_append(N + 1, d, len) == (int)len && nor_flush() == 0);
+            assert(nor_files() == N && nor_err[NOR_LOST] == 1);
+            assert(nor_read(1, 0, d, 1) == -ENOENT);
+            verify_file_exact(2, 100);
+            verify_file_exact(N + 1, len);
+        }
+    }
+    printf("PASS test_full_list_keeps_oldest_until_written\n");
+}
+
 static void test_realistic_lr_store_workload(void)
 {
     sim_reset(64); /* 256 KB chip, 4096 B batches like lr_store.c */
@@ -523,6 +568,7 @@ int main(void)
     test_spi_glitch_and_crc();
     test_skipped_page_program();
     test_write_tries_run_out();
+    test_full_list_keeps_oldest_until_written();
     test_realistic_lr_store_workload();
     printf("ALL SPI NOR RING-LOG TESTS PASSED!\n");
     return 0;
