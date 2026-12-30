@@ -3,6 +3,7 @@ goes into the summary with nothing else of it changed, and with the flag off not
 import anyio
 import pytest
 
+from alldayrec import model_client
 from alldayrec import core, db, place, profiles, sound_events, summaries, summary, tenant
 
 CID = "c20261020100000"
@@ -126,7 +127,7 @@ def model(tmp_path, monkeypatch):
     monkeypatch.setitem(core.state, "embed", None)
     m = Model()
     monkeypatch.setattr(summary, "chat", m.chat)
-    monkeypatch.setattr(summary, "complete", m.complete)
+    monkeypatch.setattr(model_client, "complete", m.complete)
 
     async def quiet(msg):
         pass
@@ -652,9 +653,9 @@ def test_transport_admission_rechecked_at_retry(model, monkeypatch):
         hits.append(1)
         team.place = False
         raise urllib.error.URLError("retry")
-    monkeypatch.setattr(summary.net, "request", submit)
-    with summary.while_current(place.policy_current), pytest.raises(summary.Superseded):
-        anyio.run(summary.call, [])
+    monkeypatch.setattr(model_client.net, "request", submit)
+    with model_client.while_current(place.policy_current), pytest.raises(model_client.Superseded):
+        anyio.run(model_client.call, [])
     assert len(hits) == 1
 
 
@@ -676,6 +677,6 @@ def test_paused_consumer_releases_on_remount_without_resume(model):
                     tenant.call(replacement, disable)
                     assert not place_jobs.enabled()
         assert not team.summary_committed.receivers
-        with summary.while_current(place_jobs.enabled), pytest.raises(summary.Superseded):
-            await summary.call([])
+        with model_client.while_current(place_jobs.enabled), pytest.raises(model_client.Superseded):
+            await model_client.call([])
     anyio.run(run)

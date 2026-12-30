@@ -5,7 +5,8 @@ import os
 
 import anyio
 
-from alldayrec import account_time, db, summary, tenant, todo_auto, todo_gate, ws
+from alldayrec import model_client
+from alldayrec import account_time, db, tenant, todo_auto, todo_gate, ws
 from alldayrec.core import conversation_rows
 from alldayrec.tenant import T
 
@@ -56,7 +57,7 @@ async def _gate_background(c: dict, revision, run_resolve: bool):
     try:
         async with _gate_sem():
             wrote = await gate_todos(c, expected_revision=revision)
-        if wrote and todo_gate.active() and summary.input_current():
+        if wrote and todo_gate.active() and model_client.input_current():
             s = db.summary(c["id"])
             if s and db.resolve_conversation(c["id"]) == c["id"] and db.kv(f"conversation_revision:{c['id']}") == revision:
                 await ws.broadcast({"type": "summary", **s})
@@ -64,7 +65,7 @@ async def _gate_background(c: dict, revision, run_resolve: bool):
         raise
     except Exception as e:
         log.warning("todo_gate background %s failed: %r", c["id"], e)
-    if run_resolve and summary.input_current():
+    if run_resolve and model_client.input_current():
         await resolve_todos(c)
 
 

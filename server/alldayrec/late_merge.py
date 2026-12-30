@@ -8,6 +8,7 @@ import re
 
 import numpy as np
 
+from alldayrec import memory_writes
 from alldayrec import core, db, summary_versions, todo_store
 from alldayrec.conversations import counts_as_speech, GAP_S, IGNORE, MAX_S, split
 from alldayrec.diarist import TH
@@ -127,7 +128,7 @@ def merge(t, early: dict, later: dict, mapping: dict) -> dict:
     db.invalidate_episodes_for_convs([old, new], t)
     ids, voices = {old: new}, {f"{old}|{k}": f"{new}|{v}" for k, v in mapping.items()}
     dst = todo_store.merge_todos(t, old, new, ids, voices, mapping, rewrite)
-    db.put_summary(dst, t)
+    memory_writes.put_summary(dst, t)
     from alldayrec import voiceprints
     if voiceprints.policy_allows_others():
         for v in t.execute("SELECT * FROM voices WHERE conv = ?", (old,)).fetchall():
@@ -172,7 +173,7 @@ def merge(t, early: dict, later: dict, mapping: dict) -> dict:
             timeline = target_tl
         db.put_timeline(new, timeline, t)
     memory.relink(t, old, lambda _: new)
-    db.delete_summary(old, t)
+    memory_writes.delete_summary(old, t)
     for table, col in (("timelines", "conversation"), ("name_hints", "conv")):
         t.execute(f"DELETE FROM {table} WHERE {col} = ?", (old,))
     for name, body in t.execute("SELECT name, body FROM profiles").fetchall():
@@ -412,7 +413,7 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
         for c in changed:
             s = db.summary(c["id"]) or {"conversation": c["id"]}
             # its place was made from fewer rows: not shown again if the new summary fails and the old one stays
-            db.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None}, t)
+            memory_writes.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None}, t)
             db.bump_kv(f"conversation_revision:{c['id']}", t)
             summary_versions.request(t, c["id"], "late")
             db.put_kv(f"late_summary:{c['id']}", True, t)

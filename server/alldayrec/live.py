@@ -8,7 +8,8 @@ whole timeline. When the conversation closes, one more turn asks the same agent 
 import json
 
 from alldayrec import account_time
-from alldayrec.summary import EVIDENCE_RULES, complete, date_map, faithful, instructions, lang_line, terms_line, transcript
+from alldayrec.model_client import complete
+from alldayrec.summary import EVIDENCE_RULES, date_map, faithful, instructions, lang_line, terms_line, transcript
 
 FIELDS = ("points", "decisions", "todos", "open_questions")
 # shortcut: music here is still 外放 (v18's wording) for the topic timeline; the closing summary takes media_view's

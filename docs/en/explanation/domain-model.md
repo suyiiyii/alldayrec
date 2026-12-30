@@ -81,7 +81,7 @@ The `kv` keys for a device `<d>`:
 | Todo gate | L0 rule and 5-dim LLM admission verdicts for candidate to-dos | The todo's `id` | `todo_gate` | `todo_gate.py` (tenant `todo_gate` `shadow` / `on`) | User restore sets `restored_at`; already-gated IDs are not re-judged | Raw to-dos stay intact |
 | S1 curation trace | Audit trace of semantic sentinel & Curator Agent call extraction | Autoincrement `id` | `curations` | `curator.py` (tenant `curator` on) | Lossless undo sets `unsplit_at` | Kept |
 | L2 Episode | Logical session folding interrupted/resumed L1 segments | `id` | `episodes`, `episode_members` | `episodes.py` (tenant `episodes` on; always ≥ 2 members) | Additional continuations merged or unified summary refreshed | Lossless `unmerge` marks `unmerged`, restores L1 cards, writes lock markers |
-| Daily recap | The recap of the day before | Date | `recap:<date>` in `kv` | `summaries.py` | Marked stale when late audio changes a conversation of that day | — |
+| Daily recap | The recap of the day before | Date | `recap:<date>` in `kv` | `recap_schedule.py` | Marked stale when late audio changes a conversation of that day | — |
 
 ### People
 
@@ -340,6 +340,12 @@ Curator checks interruptions before the final body commits. Episode checks membe
 - **L2 `Episode` (`episodes.py`)**: runs only once the target L1, any S1 sibling parts, and recent lookback candidates (within 60 min) have left `pending` / `curator.due`; lazily folds ≥ 2 same-session L1 segments into a unified summary with deduplicated to-dos/decisions while keeping all original L1 summaries and user marks intact, with idempotent 100% lossless rollback via `unmerge_episode`.
 
 New recordings are archived by device and hour. Audio is kept forever by default. In Me, choose 90, 30 or 0 days for automatic removal. Text, summaries and to-dos remain available.
+
+### Evidence, daily recaps and model calls
+
+`memory_writes.py` updates evidence in the transaction that writes the summary, profile or episode. It preserves existing citations before replacing a source. A failed evidence write rolls back the source change. Place, live audio corrections and error notes are metadata patches and do not trigger extraction or further analysis.
+
+`recap_schedule.py` coordinates manual requests, local-time schedules and late-audio recovery under the same tenant lock. `recap.py` selects the day's inputs and generates the recap. Features use `model_client.py` for streaming, retries, permission checks and usage reporting. Each feature owns its prompts, evidence checks and interpretation of the response.
 
 ## The processing loop
 

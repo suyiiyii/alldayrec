@@ -8,6 +8,7 @@ import datetime as dt
 import hashlib
 import json
 
+from alldayrec import model_client
 from alldayrec import db
 from alldayrec import summary
 
@@ -66,7 +67,7 @@ def check(res: dict, ev: dict[str, dict]) -> dict:
 
 async def profile(name: str, convs: list[dict], todos: list[dict], mentions: list[dict]) -> dict:
     text, ev = evidence(name, convs, todos, mentions)
-    res, raw = await summary.complete([{"role": "system", "content": SYSTEM + "\n" + summary.lang_line()}, {"role": "user", "content": text}],
+    res, raw = await model_client.complete([{"role": "system", "content": SYSTEM + "\n" + summary.lang_line()}, {"role": "user", "content": text}],
                                        kind="profile")
     return {"name": name, "prompt_version": PROMPT_VERSION, "at": dt.datetime.now().isoformat(timespec="seconds"),
             "model": raw.get("model"), "usage": raw.get("usage"), "upto": convs[0]["start"] if convs else None,
@@ -254,7 +255,7 @@ def key(text: str, ev: dict[str, dict]) -> str:
 async def profile_v2(name: str, text: str, ev: dict[str, dict], made: dict, upto: str | None) -> dict:
     """evidence_v2's (ev not empty) to the model, its reply checked; a reply that is not an object raises (the stored
     profile stays)."""
-    res, raw = await summary.complete([{"role": "system", "content": SYSTEM_V2 + "\n" + summary.lang_line()}, {"role": "user", "content": text}],
+    res, raw = await model_client.complete([{"role": "system", "content": SYSTEM_V2 + "\n" + summary.lang_line()}, {"role": "user", "content": text}],
                                        kind="profile")
     if not isinstance(res, dict):
         raise ValueError(f"profile reply is a {type(res).__name__}, not an object")

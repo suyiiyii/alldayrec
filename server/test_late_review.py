@@ -7,6 +7,7 @@ import anyio
 import numpy as np
 import pytest
 
+from alldayrec import recap_schedule
 from alldayrec import audio, db, infer, late, late_backfill, late_merge, late_store, summaries
 from alldayrec.tenant import T
 from test_backlog import EnergyVad, tone, wav
@@ -95,7 +96,7 @@ def test_stale_recap_attempts_are_bounded_across_loop_restarts(store, monkeypatc
     async def fail(day):
         calls.append(day)
         raise ValueError("bad JSON")
-    monkeypatch.setattr(summaries.recap, "make", fail)
+    monkeypatch.setattr(recap_schedule.recap, "make", fail)
     real_sleep = anyio.sleep
     async def cycles():
         tick = 0
@@ -106,9 +107,9 @@ def test_stale_recap_attempts_are_bounded_across_loop_restarts(store, monkeypatc
             if tick == 8:
                 raise RuntimeError("end test loop")
             await real_sleep(0)
-        monkeypatch.setattr(summaries.anyio, "sleep", sleep)
+        monkeypatch.setattr(recap_schedule.anyio, "sleep", sleep)
         with pytest.raises(RuntimeError, match="end test loop"):
-            await summaries.recap_loop()
+            await recap_schedule.recap_loop()
     anyio.run(cycles)
     assert len(calls) <= 3
     assert db.kv(f"recap:{day}")["headline"] == "keep"
@@ -166,11 +167,11 @@ def test_retry_budget_survives_restart_and_logs_exhaustion_once(store, monkeypat
     async def fail(day):
         calls.append(day)
         raise ValueError("bad response")
-    monkeypatch.setattr(summaries.recap, "make", fail)
+    monkeypatch.setattr(recap_schedule.recap, "make", fail)
     base = dt.datetime.now()
     for hours in range(6):
         db.open_db(store / "live.db")
-        anyio.run(summaries.refresh_stale_recaps, base + dt.timedelta(hours=hours))
+        anyio.run(recap_schedule.refresh_stale_recaps, base + dt.timedelta(hours=hours))
     assert len(calls) == 3
     assert db.kv(f"recap:{day}")["headline"] == "old recap"
     assert sum("stopped after" in r.message for r in caplog.records) == 1
@@ -330,9 +331,9 @@ def test_recap_budget_is_charged_before_a_mid_request_restart(store, monkeypatch
             calls.append(day)
             entered.set()
             await anyio.sleep_forever()
-        monkeypatch.setattr(summaries.recap, "make", hang)
+        monkeypatch.setattr(recap_schedule.recap, "make", hang)
         async with anyio.create_task_group() as tg:
-            tg.start_soon(summaries.refresh_stale_recaps, now)
+            tg.start_soon(recap_schedule.refresh_stale_recaps, now)
             await entered.wait()
             tg.cancel_scope.cancel()
     base = dt.datetime.now()
@@ -340,7 +341,7 @@ def test_recap_budget_is_charged_before_a_mid_request_restart(store, monkeypatch
         anyio.run(run, base + dt.timedelta(hours=n))
         db.open_db(store / "live.db")
         assert db.kv(f"recap_retry:{day}")["tries"] == n+1
-    anyio.run(summaries.refresh_stale_recaps, base + dt.timedelta(hours=4))
+    anyio.run(recap_schedule.refresh_stale_recaps, base + dt.timedelta(hours=4))
     assert len(calls) == 3
     assert db.kv(f"recap:{day}")["headline"] == "keep"
 

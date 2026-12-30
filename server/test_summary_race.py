@@ -129,7 +129,7 @@ def test_failed_queue_write_keeps_inflight_summary_current(model, monkeypatch, k
         if keep:
             db.put_summary({**db.summary(CID), "error": "previous attempt failed"})
         with monkeypatch.context() as patch:
-            patch.setattr(db, "put_summary", fail_write)
+            patch.setattr(db, "store_summary", fail_write)
             with pytest.raises(RuntimeError, match="synthetic database write failure"):
                 core.queue_summary(db.conversation(CID), keep=keep)
         assert tenant.T().summary_generations[CID] == generation

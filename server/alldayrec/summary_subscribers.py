@@ -5,7 +5,8 @@ from contextlib import contextmanager
 
 import anyio
 
-from alldayrec import db, episodes, people_analysis, summary, tenant, todo_analysis
+from alldayrec import model_client
+from alldayrec import db, episodes, people_analysis, tenant, todo_analysis
 from alldayrec.tenant import T
 
 log = logging.getLogger("live")
@@ -56,9 +57,9 @@ async def drain(key, handle):
                 c, body = db.conversation(cid), db.summary(cid)
                 if c and body and body.get("status") == "done":
                     try:
-                        with summary.while_current(lambda: current(cid, seq)):
+                        with model_client.while_current(lambda: current(cid, seq)):
                             blockers = await handle({**c, "_analysis_sequence": seq}, body, revision) or []
-                    except summary.Superseded:
+                    except model_client.Superseded:
                         pass
                     except tenant.TenantDraining:
                         return False

@@ -6,7 +6,8 @@ from contextlib import contextmanager
 
 import anyio
 
-from alldayrec import db, place, summary, tenant, ws
+from alldayrec import model_client
+from alldayrec import db, place, tenant, ws
 from alldayrec.core import conversation_rows
 from alldayrec.tenant import T
 
@@ -157,13 +158,13 @@ async def process_one():
     owner.active_batches += 1
     try:
         try:
-            with summary.while_current(lambda: enabled() and owner.place_sensitive == sensitive and _current(cid, seq)):
+            with model_client.while_current(lambda: enabled() and owner.place_sensitive == sensitive and _current(cid, seq)):
                 result = await place.infer(c, conversation_rows(c), body)
-        except (summary.Superseded, tenant.TenantDraining):
+        except (model_client.Superseded, tenant.TenantDraining):
             return True
         except Exception as exc:
             if enabled() and not owner.draining and await tenant.processing_allowed():
-                retry = summary.failover(exc) and tries < len(RETRIES)
+                retry = model_client.failover(exc) and tries < len(RETRIES)
                 with db.tx() as t:
                     if not enabled():
                         return True

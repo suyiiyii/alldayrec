@@ -19,6 +19,7 @@ import json
 import logging
 import sys
 
+from alldayrec import model_client
 from alldayrec import db
 from alldayrec import sound_events
 from alldayrec import summary
@@ -154,7 +155,7 @@ def events_of(conv: dict) -> dict | None:
 async def infer(conv: dict, rows: list[dict], s: dict) -> dict:
     """One place call: the place to store (checked), with its prompt version, model and when."""
     events, open_ = events_of(conv), T().place_sensitive
-    res, raw = await summary.complete(prompt(conv, rows, s, events, open_), kind="place")
+    res, raw = await model_client.complete(prompt(conv, rows, s, events, open_), kind="place")
     return {**checked(res, rows, s, events, open_), "prompt_version": OPEN_VERSION if open_ else PROMPT_VERSION, "model": raw.get("model"),
             "at": dt.datetime.now().isoformat(timespec="seconds")}
 
@@ -195,7 +196,7 @@ def keep(conv_id: str, made_from: dict, place: dict, *, sequence=None, guard=Non
                 or now.get("live_spans") != made_from.get("live_spans")
                 or now.get("created_at") != made_from.get("created_at")):
             return False
-        db.put_summary({**now, "place": place}, t)
+        db.patch_summary(t, conv_id, place=place)
     return True
 
 
@@ -214,7 +215,7 @@ async def place(conv: dict, redo: bool = False) -> dict | None:
             return (policy_current() and T().place_sensitive == sensitive
                     and db.conn().execute("SELECT sequence,status,accepted FROM summary_versions WHERE conversation=?",
                                           (conv["id"],)).fetchone() == version)
-        with summary.while_current(valid):
+        with model_client.while_current(valid):
             p = await infer(conv, conversation_rows(conv), s)
         if not await tenant.processing_allowed():
             return None

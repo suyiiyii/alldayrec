@@ -1,6 +1,7 @@
 """People own name suggestions and refreshes of existing profiles, independently of summary production."""
 import logging
 
+from alldayrec import model_client
 from alldayrec import db, hints, person_profiles, speakers, summary, tenant, ws
 from alldayrec.core import conversation_rows
 from alldayrec.tenant import T
@@ -49,7 +50,7 @@ async def name_hints(c: dict, media: set[str]):
         return
     await tenant.wait_processing()
     with db.tx() as t:
-        if (not summary.input_current() or db.resolve_conversation(c["id"]) != c["id"]
+        if (not model_client.input_current() or db.resolve_conversation(c["id"]) != c["id"]
                 or db.kv(f"conversation_revision:{c['id']}") != revision or db.name_hints(c["id"])):
             return
         db.put_name_hints(h, t)

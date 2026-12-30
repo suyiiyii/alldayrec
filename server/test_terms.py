@@ -11,6 +11,7 @@ import pytest
 import websockets
 
 import test_volc_asr as volc_peer
+from alldayrec import model_client
 from alldayrec import ask
 from alldayrec import asr
 from alldayrec import db
@@ -190,7 +191,7 @@ def test_prompts_carry_terms(store, monkeypatch):
     async def complete(messages, **kw):
         seen.append(messages)
         return {"title": "t", "summary": "K8s 1200 灵犀"}, {"model": "m", "choices": [{"message": {"content": "{}"}}]}
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     monkeypatch.setattr(live, "complete", complete)
     line = summary.TERMS.format("K8s 1200、灵犀、Alice、Bob、星河、Carol")
     anyio.run(summary.chat, "[10:00:00] 你好", [], "2026-11-05T10:00:00.000")

@@ -4,10 +4,9 @@ due with no mention go stale, the same todo said twice is one, and the done hint
 import anyio
 import pytest
 
+from alldayrec import model_client
 from alldayrec import todo_analysis
 from alldayrec import db
-from alldayrec import summaries
-from alldayrec import summary
 from alldayrec import todo_auto
 from alldayrec.routes_api import recap_get, todo_auto_undo, todo_mark, todos_auto
 
@@ -51,7 +50,7 @@ def reply(monkeypatch, res):
     async def complete(messages, **kw):
         seen.append(messages)
         return res, {"model": "m1"}
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     return seen
 
 
@@ -168,7 +167,7 @@ def test_no_call_without_open_todos(store, monkeypatch):
 def test_failure_and_bad_reply_keep_nothing(store, monkeypatch):
     async def boom(messages, **kw):
         raise TimeoutError
-    monkeypatch.setattr(summary, "complete", boom)
+    monkeypatch.setattr(model_client, "complete", boom)
     run(B)
     for res in (["not", "an", "object"], {"todos": 3, "same": 5}, {"todos": [{"n": 1, "kind": "done", "s": 2}], "same": [[1, "x", None]]}):
         reply(monkeypatch, res)

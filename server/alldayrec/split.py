@@ -44,6 +44,8 @@ import urllib.request
 
 import anyio
 
+from alldayrec import memory_writes
+from alldayrec import model_client
 from alldayrec import db, late_merge, late_store, summary, threads, voiceprints, ws
 from alldayrec.conversations import counts_as_speech, IGNORE
 from alldayrec import summary_versions, tenant, todo_store
@@ -175,7 +177,7 @@ async def ask(rows: list[dict]) -> list[dict]:
     plans = []
 
     async def one():
-        reply, _ = await summary.complete([{"role": "system", "content": SYSTEM}, {"role": "user", "content": summary.transcript(rows)}],
+        reply, _ = await model_client.complete([{"role": "system", "content": SYSTEM}, {"role": "user", "content": summary.transcript(rows)}],
                                           kind="split", reasoning_effort="high")
         plans.append(plan(reply, rows))
     async with anyio.create_task_group() as tg:
@@ -276,10 +278,10 @@ def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[di
             if (device is None or device == source) and c["start"] <= at <= c["end"]:
                 t.execute("UPDATE enrolled SET conv=? WHERE rowid=?", (where(at), sample_id))
         # its place was the whole conversation's: not shown again if the part's summary fails and the old one stays
-        db.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None, "todos": todos[0]}, t)
+        memory_writes.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None, "todos": todos[0]}, t)
         for pid, ts in zip(ids[1:], todos[1:]):
             # its version too: a part whose summary keeps failing is kept "done" with these todos (due_todos reads them)
-            db.put_summary({"conversation": pid, "status": "pending", "prompt_version": s.get("prompt_version"), "todos": ts}, t)
+            memory_writes.put_summary({"conversation": pid, "status": "pending", "prompt_version": s.get("prompt_version"), "todos": ts}, t)
         if h := db.name_hints(cid).get(cid):
             for pid in ids:
                 db.put_name_hints({**h, "conv": pid, "names": [x for x in h.get("names") or [] if where(x.get("at")) == pid]}, t)
@@ -397,7 +399,7 @@ def unsplit(parts: list[dict], walls: list[str], undone: list[str], revisions: l
             db.insert_conversation(t, {**c, "sentences": len(c["sentences"])})
             # its place was the early part's (late_merge.merge kept it): not shown again if the new summary fails
             s = db.summary(c["id"]) or {"conversation": c["id"]}
-            db.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None}, t)
+            memory_writes.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None}, t)
             summary_versions.request(t, c["id"], "unsplit")
             db.bump_kv(f"conversation_revision:{c['id']}", t)
             db.put_kv(f"curated_depth:{c['id']}", None, t)

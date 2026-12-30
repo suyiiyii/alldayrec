@@ -37,6 +37,8 @@ from typing import Any
 import anyio
 import anyio.to_thread
 
+from alldayrec import memory_writes
+from alldayrec import model_client
 from alldayrec import account_time
 from alldayrec import curator
 from alldayrec import db
@@ -151,7 +153,7 @@ def _summary_stamp(cid):
 
 
 def _summaries_current(expected):
-    return summary.input_current() and all(
+    return model_client.input_current() and all(
         (stamp[1] is None or stamp[1][2] != "pending") and _summary_stamp(cid) == stamp
         for cid, stamp in expected.items()
     )
@@ -677,7 +679,7 @@ async def judge_continuation(
         {"role": "system", "content": JUDGE_SYSTEM},
         {"role": "user", "content": user_msg},
     ]
-    res, raw = await summary.complete(msgs, timeout=120, kind="episode_judge")
+    res, raw = await model_client.complete(msgs, timeout=120, kind="episode_judge")
     if not isinstance(res, dict):
         res = {}
     targets = {u["unit_id"]: u["members"][-1] for u in candidates}
@@ -869,7 +871,7 @@ async def resummarize_episode(
         {"role": "user", "content": user_msg},
     ]
 
-    parsed, raw = await summary.complete(msgs, timeout=180, kind="episode_summary")
+    parsed, raw = await model_client.complete(msgs, timeout=180, kind="episode_summary")
     parsed, raw = await summary.faithful(msgs, parsed, raw, stitched, "episode_summary")
 
     # Normalize via summary.result() semantics over the stitched Episode pseudo-conversation
@@ -1001,7 +1003,7 @@ def commit_episode(
             "updated_at": now,
             "unmerged_at": None,
         }
-        db.put_episode(ep_row, member_ids, t)
+        memory_writes.put_episode(ep_row, member_ids, t)
         _sync_inherited_marks(ep_id, unified["todos"], t)
         if evaluated_conv_id:
             _set_checked(evaluated_conv_id, expected_revs.get(evaluated_conv_id), t)
@@ -1035,7 +1037,7 @@ def unmerge_episode(ep_id: str) -> dict | None:
             }
 
         db.restore_episode_marks(t, ep)
-        unmerged_at = db.mark_episode_unmerged(ep_id, t)
+        unmerged_at = memory_writes.mark_episode_unmerged(ep_id, t)
 
         # Lock every member pair against re-merging on future summary rounds
         for cid in member_ids:

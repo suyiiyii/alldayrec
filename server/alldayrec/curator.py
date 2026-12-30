@@ -39,6 +39,8 @@ from typing import Any
 import anyio
 import anyio.to_thread
 
+from alldayrec import memory_writes
+from alldayrec import model_client
 from alldayrec import core
 from alldayrec import db
 from alldayrec import split
@@ -876,7 +878,7 @@ async def sentinel_scan(conv: dict, rows: list[dict]) -> list[dict]:
         f"参与说话人: {', '.join(conv.get('participants') or [])}\n\n"
         f"### 完整逐字稿（带 >=4s 停顿标记）\n{text}"
     )
-    res, _ = await summary.complete(
+    res, _ = await model_client.complete(
         [{"role": "system", "content": SENTINEL_SYSTEM}, {"role": "user", "content": user_msg}],
         timeout=120,
         kind="curate_sentinel",
@@ -943,7 +945,7 @@ async def analyze(conv: dict, rows: list[dict], detached_spans: list[dict]) -> t
             extra["tools"] = list(TOOL_SCHEMAS)
             extra["tool_choice"] = "auto"
 
-        raw = await summary.call(messages, timeout=180, kind="curate", **extra)
+        raw = await model_client.call(messages, timeout=180, kind="curate", **extra)
         model_name = raw.get("model") or model_name
         msg = (raw.get("choices") or [{}])[0].get("message") or {}
         tcs = msg.get("tool_calls") or []
@@ -1049,7 +1051,7 @@ def apply_decision(
             if pending_summary is not None:
                 old = db.summary(cid) or {"conversation": cid}
                 merged_todos = db.preserve_todos(cid, old.get("todos") or [], pending_summary.get("todos") or [], t)
-                db.put_summary(
+                memory_writes.put_summary(
                     {
                         **old,
                         "status": "pending",
@@ -1070,7 +1072,7 @@ def apply_decision(
                 extra_fields: dict[str, Any] = {"curated_depth": 1}
                 if pid in routed_hl:
                     extra_fields["curated_highlights"] = routed_hl[pid]
-                db.put_summary({**ps, **extra_fields}, t)
+                memory_writes.put_summary({**ps, **extra_fields}, t)
             db.add_curation(
                 cid,
                 conv.get("device"),
@@ -1089,8 +1091,10 @@ def apply_decision(
             return {"applied": True, "action": "extract", "parts": parts, "cuts": cuts, "highlights": highlights}
 
         if write_summary_on_no_split and highlights:
-            s = db.summary(cid) or {"conversation": cid, "status": "done"}
-            db.put_summary({**s, "curated_highlights": highlights}, t)
+            if db.summary(cid):
+                db.patch_summary(t, cid, curated_highlights=highlights)
+            else:
+                memory_writes.put_summary({"conversation": cid, "status": "done", "curated_highlights": highlights}, t)
         db.put_kv(f"curated_checked:{cid}", revision or 0, t)
         db.add_curation(
             cid,
@@ -1292,7 +1296,7 @@ async def _summarize_parts_inline(parts: list[dict]) -> list[dict]:
             res = {**res, "curated_highlights": old["curated_highlights"]}
         with db.tx() as t:
             res["todos"] = db.preserve_todos(p["id"], old.get("todos") or [], res.get("todos") or [], t)
-            db.put_summary(res, t)
+            memory_writes.put_summary(res, t)
             # Offline backfills finish the split locally; no new online inference on remount.
             t.execute("UPDATE summary_versions SET status='offline' WHERE conversation=?", (p["id"],))
         done.append({"id": p["id"], "status": res.get("status"), "title": res.get("title")})

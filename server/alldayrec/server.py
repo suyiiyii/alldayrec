@@ -76,7 +76,8 @@ from alldayrec.core import state
 from alldayrec.device_pipeline import pipeline
 from alldayrec.monitor import balance_loop, loop_stalls, metrics_loop, status_loop
 from alldayrec.routes_voices import voices_loop
-from alldayrec.summaries import RECAP_AT, recap_loop, summary_worker
+from alldayrec.recap_schedule import RECAP_AT, recap_loop
+from alldayrec.summaries import summary_worker
 from alldayrec.todo_analysis import age_out_loop
 from alldayrec.late import processor as late_processor
 from alldayrec.tenant import T

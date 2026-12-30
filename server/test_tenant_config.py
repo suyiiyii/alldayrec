@@ -118,3 +118,15 @@ def test_todo_gate_defaults_off_and_accepts_modes(tmp_path, given, want):
     path.chmod(0o600)
     loaded, = tenant.load(path)
     assert loaded.todo_gate == want
+
+
+def test_deploy_checks_standalone_tenant_before_dependency_sync(tmp_path):
+    """The existing virtualenv can load the new configuration without the new signal package."""
+    config = tmp_path / "tenants.json"
+    config.write_text(json.dumps([dict(ONE, place=True, place_async=True)]))
+    config.chmod(0o600)
+    program = ('import sys\nsys.modules["blinker"] = None\n' + Path(tenant.__file__).read_text()
+               + '\nassert load()[0].place_async\n')
+    result = subprocess.run([sys.executable, "-"], cwd=tmp_path, input=program, capture_output=True,
+                            env={**os.environ, "DATA_DIR": str(tmp_path)}, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr

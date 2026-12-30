@@ -7,6 +7,7 @@ the model often puts a call on the caller instead of on the one who answers.
 import datetime as dt
 import re
 
+from alldayrec import model_client
 from alldayrec import summary
 from alldayrec.conversations import IGNORE
 
@@ -25,7 +26,7 @@ NOT_NAMES = {"我", "你", "他", "她", "您", "大家", "你们", "他们", "�
 
 
 async def ask(rows: list[dict]) -> tuple[dict, dict]:
-    return await summary.complete([{"role": "system", "content": SYSTEM}, {"role": "user", "content": summary.transcript(rows)}], kind="hints")
+    return await model_client.complete([{"role": "system", "content": SYSTEM}, {"role": "user", "content": summary.transcript(rows)}], kind="hints")
 
 
 def direct(kind: str, name: str, text: str) -> bool:

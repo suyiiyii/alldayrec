@@ -4,6 +4,7 @@ import datetime as dt
 import anyio
 import pytest
 
+from alldayrec import model_client
 from alldayrec import db, live, summary, tenant
 
 
@@ -46,7 +47,7 @@ def capture(rows, **response):
 def test_flag_off_preserves_short_summary_and_instructions(store, monkeypatch):
     store.memory_capture = False
     rows = [row(1, "周末排练")]
-    monkeypatch.setattr(summary, "complete", lambda *a, **kw: pytest.fail("extra call"))
+    monkeypatch.setattr(model_client, "complete", lambda *a, **kw: pytest.fail("extra call"))
     assert "memories" not in summary.instructions([], rows[0]["start"])
     saved = anyio.run(summary.summarize, conv(rows, 8), rows)
     assert "memories" not in saved and saved["model"] is None and saved["title"] == rows[0]["text"]
@@ -66,7 +67,7 @@ def test_capture_uses_one_completion_including_short_and_live(store, monkeypatch
         # Invalid optional claims must not bill a numeric faithfulness retry.
         return {"title": "座位", "memories": [good, dict(good, text="第999排")]}, {"model": "stub"}
 
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     monkeypatch.setattr(live, "complete", complete)
     c = conv(rows, 8 if path == "short" else 90)
     if path == "live":
@@ -80,7 +81,7 @@ def test_capture_uses_one_completion_including_short_and_live(store, monkeypatch
 
 
 def test_no_short_model_call_for_silence_music_or_open(store, monkeypatch):
-    monkeypatch.setattr(summary, "complete", lambda *a, **kw: pytest.fail("extra call"))
+    monkeypatch.setattr(model_client, "complete", lambda *a, **kw: pytest.fail("extra call"))
     r = row(3, "你好", "S?")
     for rows, state in (([], "closed"), ([dict(r, text="[音乐]", music=1)], "closed"), ([r], "open")):
         assert anyio.run(summary.summarize, dict(conv([r], 3), state=state), rows)["model"] is None
@@ -180,7 +181,7 @@ def test_numeric_retry_does_not_clear_previous_memory_by_pruning(store, monkeypa
             raise ValueError("no response")
         return second, {}
 
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     res, _ = anyio.run(summary.faithful, [], first, {}, r["text"])
     assert res["summary"] == ""
     saved = summary.result(conv([r]), [r], res, {})

@@ -10,6 +10,7 @@ import sys
 import anyio
 import pytest
 
+from alldayrec import model_client
 from alldayrec import ask
 from alldayrec import ask_eval
 from alldayrec import db
@@ -305,7 +306,7 @@ def test_long_conversation_second_half_mock_llm_and_checked_interception(tmp_pat
             },
         }
 
-    monkeypatch.setattr(summary, "call", fake_llm)
+    monkeypatch.setattr(model_client, "call", fake_llm)
     r = anyio.run(ask.ask, "项目长会后半段说的逆变器型号和报价单号是什么？", dt.datetime(2026, 9, 25, 12))
 
     assert any("SunGrid-X900" in m for m in tool_msgs)
@@ -333,14 +334,14 @@ def test_usage_deepseek_cached_and_absent_cached(tmp_path, monkeypatch):
     async def fake_ds(msgs, timeout=120, kind="ask", **extra):
         return {"choices": [{"message": {"content": "聊过 [c20261001100000]"}}],
                 "usage": {"prompt_tokens": 500, "completion_tokens": 20, "prompt_cache_hit_tokens": 320}}
-    monkeypatch.setattr(summary, "call", fake_ds)
+    monkeypatch.setattr(model_client, "call", fake_ds)
     r1 = anyio.run(ask.ask, "q", dt.datetime(2026, 10, 2, 12))
     assert r1["usage"] == {"prompt": 500, "completion": 20, "cached": 320}
 
     async def fake_plain(msgs, timeout=120, kind="ask", **extra):
         return {"choices": [{"message": {"content": "聊过 [c20261001100000]"}}],
                 "usage": {"prompt_tokens": 500, "completion_tokens": 20}}
-    monkeypatch.setattr(summary, "call", fake_plain)
+    monkeypatch.setattr(model_client, "call", fake_plain)
     r2 = anyio.run(ask.ask, "q", dt.datetime(2026, 10, 2, 12))
     assert r2["usage"] == {"prompt": 500, "completion": 20}
     assert "cached" not in r2["usage"]
@@ -744,7 +745,7 @@ def test_shown_checked_randomized_oracle_20_seeds(seed, tmp_path):
 # ---------------------------------------------------------------------------
 # ask_eval.py: dynamic Q12-Q15 generation, people/ai_requests exclusion,
 # strict Q12 scoring, --first N, token/missing/Q1-Q11 median summary,
-# read-only DB end-to-end, and isolated 26-module tarball verification.
+# read-only DB end-to-end, and isolated 28-module tarball verification.
 # ---------------------------------------------------------------------------
 
 def _build_eval_db(db_path):
@@ -981,7 +982,7 @@ def test_ask_eval_q12_to_q15_generation_strict_scoring_and_summary(tmp_path):
 
 def test_ask_eval_main_readonly_and_isolated_tarball(tmp_path, monkeypatch, capsys):
     """ask_eval.main() runs end-to-end on a read-only live.db (with tenant bound and add_call silenced),
-    and the 26-module list in ask_eval.py's header tar command runs cleanly in an isolated temp dir."""
+    and the 28-module list in ask_eval.py's header tar command runs cleanly in an isolated temp dir."""
     db_path = tmp_path / "ro_eval.db"
     now, _, _ = _build_eval_db(db_path)
 
@@ -992,7 +993,7 @@ def test_ask_eval_main_readonly_and_isolated_tarball(tmp_path, monkeypatch, caps
                 "choices": [{"message": {"content": "聊过芯片选型 [c20261221100000]。"}}],
                 "usage": {"prompt_tokens": 300, "completion_tokens": 15, "prompt_tokens_details": {"cached_tokens": 200}},
             }
-        monkeypatch.setattr(summary, "call", fake_llm)
+        monkeypatch.setattr(model_client, "call", fake_llm)
         tot = ask_eval.main([str(db_path), "--first", "2"], now=now)
         assert tot["total"] == 2 and tot["prompt_tokens"] == 600 and tot["completion_tokens"] == 30 and tot["cached_prompt_tokens"] == 400
         assert tot["missing"] == [] and tot["questions"] == ["Q1", "Q2"] and tot["q1_q11_median_s"] is not None
@@ -1003,11 +1004,11 @@ def test_ask_eval_main_readonly_and_isolated_tarball(tmp_path, monkeypatch, caps
         db.add_call = orig_add_call
         tenant.current.set(tenant.Tenant("local", "", tmp_path, tmp_path, db=db_path))
 
-    # Verify the exact 26-module tar list documented in ask_eval.py's docstring works in an isolated directory
+    # Verify the exact 28-module tar list documented in ask_eval.py's docstring works in an isolated directory
     m = re.search(r"tar -cz alldayrec/\{([^}]+)\}\.py", ask_eval.__doc__ or "")
     assert m, "ask_eval.py docstring must document the tar module list"
     mods = [x.strip() for x in m.group(1).split(",")]
-    assert len(mods) == 26 and {"todo_extraction", "todo_store", "time_protocol", "conversations", "account_time", "simultaneous", "memory", "db_connection", "db_schema", "device_registry"} <= set(mods) and "search_index" in mods and "local_terms" in mods and "tenant" in mods
+    assert len(mods) == 28 and {"memory_writes", "model_client", "todo_extraction", "todo_store", "time_protocol", "conversations", "account_time", "simultaneous", "memory", "db_connection", "db_schema", "device_registry"} <= set(mods) and "search_index" in mods and "local_terms" in mods and "tenant" in mods
     pkg_dir = tmp_path / "isolated" / "alldayrec"
     pkg_dir.mkdir(parents=True)
     src_dir = tenant.Path(ask_eval.__file__).parent

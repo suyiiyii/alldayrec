@@ -13,6 +13,7 @@ import anyio
 import httpx2
 import pytest
 
+from alldayrec import model_client
 from alldayrec import people_analysis
 from alldayrec import todo_analysis
 from alldayrec import ask
@@ -245,7 +246,7 @@ def test_hard_guardrail_1_blocks_episode_until_curator_split_siblings_settle(ep_
     async def fake_faithful(msgs, res, raw, text, kind):
         return res, raw
 
-    monkeypatch.setattr(summary, "complete", fake_complete)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
     monkeypatch.setattr(summary, "faithful", fake_faithful)
 
     # Step 1: P3 finishes while P1 and P2 are still pending -> MUST NOT run LLM or create Episode
@@ -336,7 +337,7 @@ def test_same_session_boundary_excludes_cross_half_day_and_tracks_silence_gap(ep
     async def fake_faithful(msgs, res, raw, text, kind):
         return res, raw
 
-    monkeypatch.setattr(summary, "complete", fake_complete)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
     monkeypatch.setattr(summary, "faithful", fake_faithful)
 
     res_pm1 = anyio.run(lambda: episodes.evaluate_conversation(c_pm1))
@@ -437,7 +438,7 @@ def test_hard_guardrail_2_global_dedup_and_lossless_idempotent_unmerge_with_lock
     async def fake_faithful(msgs, res, raw, text, kind):
         return res, raw
 
-    monkeypatch.setattr(summary, "complete", fake_complete)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
     monkeypatch.setattr(summary, "faithful", fake_faithful)
 
     out = anyio.run(lambda: episodes.evaluate_conversation(c2))
@@ -578,7 +579,7 @@ def test_cli_dry_run_is_strictly_read_only_across_threads_and_apply_persists(tmp
         return res, raw
 
     monkeypatch.setattr(episodes, "find_candidates", spy_find_candidates)
-    monkeypatch.setattr(summary, "complete", fake_complete)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
     monkeypatch.setattr(summary, "faithful", fake_faithful)
 
     # Dry-run CLI (default: no --apply)
@@ -728,7 +729,7 @@ def test_summarize_loop_strict_serial_l1_curator_then_l2(ep_tenant, monkeypatch)
     monkeypatch.setattr(people_analysis, "name_hints", lambda *a, **kw: anyio.sleep(0))
     monkeypatch.setattr(todo_analysis, "resolve_todos", lambda *a, **kw: anyio.sleep(0))
     monkeypatch.setattr(summaries.place, "place", lambda *a, **kw: anyio.sleep(0))
-    monkeypatch.setattr(summary, "complete", fake_complete)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
     monkeypatch.setattr(summary, "faithful", fake_faithful)
     monkeypatch.setattr(summaries.ws, "broadcast", fake_broadcast)
 
@@ -1142,7 +1143,7 @@ def test_p2_judge_non_dict_and_mixed_interruption_silence_gap(ep_tenant, monkeyp
     async def fake_complete(*args, **kwargs):
         return ["not", "a", "dict"], {"model": "test"}
 
-    monkeypatch.setattr(summary, "complete", fake_complete)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
     cands = episodes.find_candidates(c2, day_convs=[c1, c_call, c2])
     assert len(cands) >= 1
     verdict, _raw = anyio.run(episodes.judge_continuation, c2, cands, [c1, c_call, c2])
@@ -1176,7 +1177,7 @@ def _handoff_judge(monkeypatch, old, **changes):
         assert kind == "episode_summary"
         return {"title": "灯光", "summary": "讨论色温", "todos": [], "decisions": []}, {"model": "fake"}
 
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     return calls
 
 
@@ -1256,14 +1257,14 @@ def test_ask_todos_filters_cross_midnight_episode_by_evidence_clock(ep_tenant, m
 def test_handoff_does_not_accept_revision_changed_during_judgement(ep_tenant, monkeypatch):
     old, new = _handoff_pair()
     _handoff_judge(monkeypatch, old)
-    complete = summary.complete
+    complete = model_client.complete
 
     async def changed(*args, **kwargs):
         if kwargs.get("kind") == "episode_judge":
             db.put_kv(f"conversation_revision:{old['id']}", 1)
         return await complete(*args, **kwargs)
 
-    monkeypatch.setattr(summary, "complete", changed)
+    monkeypatch.setattr(model_client, "complete", changed)
     assert anyio.run(episodes.evaluate_conversation, new)["action"] == "stale"
     assert not db.episodes() and db.kv(f"episode_checked:{new['id']}") is None
 
@@ -1314,7 +1315,7 @@ def _commit_delivery(monkeypatch, first, second, combined, *, mark=None):
         assert kind == "episode_summary"
         return {"title": "稿件", "todos": [{"at": "10:40:00", **combined}]}, {"model": "fake"}
 
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     result, _ = anyio.run(episodes.resummarize_episode, "e-delivery", [old, new], [])
     ep = episodes.commit_episode("e-delivery", [old, new], {}, result, [], "续接", "fake")
     todo, = ep["summary"]["todos"]
@@ -1390,7 +1391,7 @@ def test_member_redone_during_handoff_does_not_join(ep_tenant, monkeypatch, kind
     from alldayrec import summary_versions
     old, new = _handoff_pair()
     _handoff_judge(monkeypatch, old)
-    complete = summary.complete
+    complete = model_client.complete
 
     async def change(*args, **kw):
         if kw.get("kind") == kind:
@@ -1400,7 +1401,7 @@ def test_member_redone_during_handoff_does_not_join(ep_tenant, monkeypatch, kind
                     summary_versions.finish(t, old, None, success=True)
         return await complete(*args, **kw)
 
-    monkeypatch.setattr(summary, "complete", change)
+    monkeypatch.setattr(model_client, "complete", change)
     assert anyio.run(episodes.evaluate_conversation, new)["action"] == "stale"
     assert not db.episodes() and db.kv(f"episode_checked:{new['id']}") is None
 

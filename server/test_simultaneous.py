@@ -3,6 +3,7 @@ import datetime as dt
 
 from fastapi.testclient import TestClient
 
+from alldayrec import model_client
 from alldayrec import core, db, server, tenant
 from alldayrec.simultaneous import _same
 
@@ -114,7 +115,7 @@ def test_two_devices_one_observation_for_answers_and_recap(tmp_path, monkeypatch
         return {"headline": ""}, {}
     async def faithful(messages, res, raw, *args):
         return res, raw
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     monkeypatch.setattr(summary, "faithful", faithful)
     assert anyio.run(recap.make, day)["conversations"] == 2
     assert len(db.conversations()) == 3

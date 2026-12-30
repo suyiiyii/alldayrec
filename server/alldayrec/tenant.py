@@ -57,11 +57,11 @@ import threading
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import anyio
-from blinker import Signal
 
 if TYPE_CHECKING:
     from alldayrec.pipeline_state import PipelineState
@@ -182,7 +182,12 @@ class Tenant:
     profiles_through: dict[str, int] = field(default_factory=dict, init=False, repr=False)
     summary_readers: bool = field(default=False, init=False)
     summary_sends: dict = field(default_factory=dict, init=False, repr=False)
-    summary_committed: Signal = field(default_factory=Signal, init=False, repr=False)
+
+    @cached_property
+    def summary_committed(self):
+        # deploy.sh executes tenant.py with the previous virtualenv before installing dependencies.
+        from blinker import Signal
+        return Signal()
 
     def __post_init__(self):
         self.data, self.recordings = Path(self.data), Path(self.recordings)

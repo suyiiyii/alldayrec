@@ -15,6 +15,7 @@ import urllib.error
 import anyio
 import anyio.to_thread
 
+from alldayrec import model_client
 from alldayrec import account_time
 from alldayrec import db
 from alldayrec import local_asr
@@ -656,16 +657,16 @@ def run_tool(name: str, args: str) -> tuple[str, object]:
 
 
 async def call(msgs: list[dict], **extra) -> dict:
-    """summary.call, once more after a 429 (the relay's accounts rate-limit for a while): Retry-After seconds, at most 30."""
+    """model_client.call, once more after a 429 (the relay's accounts rate-limit for a while): Retry-After seconds, at most 30."""
     extra["_operation"] = secrets.token_hex(16)
     try:
-        return await summary.call(msgs, timeout=120, kind="ask", **extra)
+        return await model_client.call(msgs, timeout=120, kind="ask", **extra)
     except urllib.error.HTTPError as e:
         if e.code != 429:
             raise
         wait = (e.headers or {}).get("Retry-After") or ""
         await anyio.sleep(min(float(wait), 30) if wait.replace(".", "", 1).isdigit() else 5)
-        return await summary.call(msgs, timeout=120, kind="ask", **extra)
+        return await model_client.call(msgs, timeout=120, kind="ask", **extra)
 
 
 # a question said to a device: its first word is due within 3 s, and a round of tools costs 1-2 s more (11-01: DeepSeek
@@ -846,7 +847,7 @@ if __name__ == "__main__":
     async def fake(msgs, timeout=300, **extra):
         seen.append((msgs, extra))
         return {"choices": [{"message": next(replies)}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}}
-    summary.call = fake
+    model_client.call = fake
     r = anyio.run(ask, "我什么时候说过复查？", now)
     assert r["answer"].startswith("8 月 1 日") and [x["id"] for x in r["sources"]] == ["c20260801090000"], r
     assert r["calls"] == [{"tool": "grep", "args": '{"q": "复查"}', "chars": len(run_tool("grep", '{"q": "复查"}')[0])}] and r["usage"]["prompt"] == 200, r
@@ -865,7 +866,7 @@ if __name__ == "__main__":
                 raise urllib.error.HTTPError("u", codes.pop(0), "busy", {"Retry-After": "0"}, None)
             return {"choices": [{"message": {"content": "好了"}}]}
         return f
-    summary.call, seen = busy([429]), []
+    model_client.call, seen = busy([429]), []
     assert anyio.run(ask, "x", now)["answer"] == "好了" and len(seen) == 3, "one 429: tried again (then once more for citations)"
     replies, seen = iter([{"content": "有 2 段。"}]), []
     async def once(msgs, timeout=300, **extra):
@@ -873,10 +874,10 @@ if __name__ == "__main__":
         if len(seen) == 2:
             raise urllib.error.HTTPError("u", 502, "bad gateway", {}, None)
         return {"choices": [{"message": next(replies)}]}
-    summary.call = once
+    model_client.call = once
     assert anyio.run(ask, "x", now)["answer"] == "有 2 段。" and len(seen) == 2, "the citation call failing keeps the answer"
     for codes, n in (([429, 429], 2), ([503], 1)):  # a second 429 and any other error: raised, no more tries
-        summary.call, seen, code = busy(codes), [], codes[-1]
+        model_client.call, seen, code = busy(codes), [], codes[-1]
         try:
             anyio.run(ask, "x", now)
             raise SystemExit(f"{code} must raise")

@@ -14,13 +14,13 @@ import httpx2
 import numpy as np
 import pytest
 
+from alldayrec import model_client
 from alldayrec import ask
 from alldayrec import asr
 from alldayrec import db
 from alldayrec import net
 from alldayrec import qwen_asr
 from alldayrec import stepfun_asr
-from alldayrec import summary
 
 
 def mock(monkeypatch, handler):
@@ -108,7 +108,7 @@ def test_llm_call(monkeypatch, llm):
         return httpx2.Response(200, json={"choices": [{"message": {"content": '{"title": "t"}'}}], "model": "m-1",
                                           "usage": {"prompt_tokens": 900, "completion_tokens": 40}})
     mock(monkeypatch, handler)
-    res, raw = anyio.run(functools.partial(summary.complete, [{"role": "user", "content": "秘密"}], kind="recap"))
+    res, raw = anyio.run(functools.partial(model_client.complete, [{"role": "user", "content": "秘密"}], kind="recap"))
     assert res == {"title": "t"} and raw["model"] == "m-1"
     req = seen[0]
     assert str(req.url) == "http://relay/v1/chat/completions" and req.headers["authorization"] == "Bearer k"
@@ -126,7 +126,7 @@ def test_llm_call(monkeypatch, llm):
 def test_llm_failures(monkeypatch, llm, fail, error):
     mock(monkeypatch, fail)
     with pytest.raises((urllib.error.URLError, TimeoutError)):
-        anyio.run(summary.call, [{"role": "user", "content": "秘密"}])
+        anyio.run(model_client.call, [{"role": "user", "content": "秘密"}])
     (c,) = calls()
     assert c["error"] == error and c["ms"] >= 0
     assert [x["failed"] for x in db.calls("")] == [{error.split(":")[0] if "502" not in error else "502": 1}]
@@ -140,7 +140,7 @@ def test_llm_cut_off(monkeypatch, llm):
 
     async def run():
         with anyio.move_on_after(0.2) as scope:
-            await summary.call([{"role": "user", "content": "x"}])
+            await model_client.call([{"role": "user", "content": "x"}])
         assert scope.cancelled_caught
     anyio.run(run)
     (c,) = calls()

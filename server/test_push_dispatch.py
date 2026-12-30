@@ -6,6 +6,7 @@ import anyio
 import pytest
 from starlette.testclient import TestClient
 
+from alldayrec import model_client
 from alldayrec import people_analysis
 from alldayrec import todo_analysis
 from alldayrec import audio
@@ -14,7 +15,6 @@ from alldayrec import db
 from alldayrec import push_dispatch
 from alldayrec import server
 from alldayrec import summaries
-from alldayrec import summary
 from alldayrec.tenant import T
 
 
@@ -248,7 +248,7 @@ def test_summaries_hook_emits_on_valid_summary_skips_short_and_isolates_errors(t
             "tags": [],
         }, {"model": "fake-llm", "usage": {}}
 
-    monkeypatch.setattr(summary, "complete", fake_complete)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
     monkeypatch.setattr(people_analysis, "name_hints", lambda *a, **kw: _noop_async())
     monkeypatch.setattr(todo_analysis, "resolve_todos", lambda *a, **kw: _noop_async())
     monkeypatch.setattr(summaries.place, "place", lambda *a, **kw: _false_async())

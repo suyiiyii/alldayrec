@@ -1954,50 +1954,42 @@ def summary(conv_id: str) -> dict | None:
     return json.loads(r["body"]) if r else None
 
 
-def put_summary(s: dict, c: sqlite3.Connection | None = None):
-    def _write(t: sqlite3.Connection):
-        from alldayrec import memory
-
-        cid = s["conversation"]
-        # Only the tenant's memory store consumes extractions. Never copy them
-        # into the public summary projection or re-ingest them on metadata edits.
-        stored = {k: v for k, v in s.items() if k not in ("memories", "memories_partial")}
-        old = t.execute("SELECT rowid, status FROM summaries WHERE conversation = ?", (cid,)).fetchone()
-        if old:
-            if old[1] == "done":
-                memory.materialize(t, "summary:" + cid)
-            search_index.delete_summary_rowid(t, old[0])
-        cur = t.execute(
-            "INSERT OR REPLACE INTO summaries VALUES (?, ?, ?, ?)",
-            (cid, s["status"], s.get("prompt_version"), json.dumps(stored, ensure_ascii=False)),
-        )
-        search_index.index_summary(t, cur.lastrowid, stored)
-        memory.sync_summary(t, cid, s if tenant.T().memory_capture else stored)
-
-    if c is not None:
-        _write(c)
-    else:
-        with tx() as t:
-            _write(t)
+# Established entry points used by scripts and fixtures. Production writers call the
+# transaction coordinator directly. The row operations below do not derive memories.
+from alldayrec.memory_writes import delete_summary, mark_episode_unmerged, put_episode, put_profile, put_summary
 
 
-def delete_summary(conv_id: str, c: sqlite3.Connection | None = None):
-    """Delete a conversation's summary and its summaries_fts entry atomically (no ghost FTS rows)."""
-    def _delete(t: sqlite3.Connection):
-        old = t.execute("SELECT rowid FROM summaries WHERE conversation = ?", (conv_id,)).fetchone()
-        if old:
-            search_index.delete_summary_rowid(t, old[0])
-        t.execute("DELETE FROM summaries WHERE conversation = ?", (conv_id,))
-        from alldayrec import memory
-        memory.retire_summary(t, conv_id)
-        t.execute("DELETE FROM summary_versions WHERE conversation=?", (conv_id,))
-        t.execute("DELETE FROM place_progress WHERE conversation=?", (conv_id,))
+def store_summary(t, stored):
+    """Write the public projection and its index on the caller's open connection."""
+    cid = stored["conversation"]
+    old = t.execute("SELECT rowid FROM summaries WHERE conversation=?", (cid,)).fetchone()
+    if old:
+        search_index.delete_summary_rowid(t, old[0])
+    cur = t.execute(
+        "INSERT OR REPLACE INTO summaries VALUES (?, ?, ?, ?)",
+        (cid, stored["status"], stored.get("prompt_version"), json.dumps(stored, ensure_ascii=False)),
+    )
+    search_index.index_summary(t, cur.lastrowid, stored)
 
-    if c is not None:
-        _delete(c)
-    else:
-        with tx() as t:
-            _delete(t)
+
+def patch_summary(t, cid, **fields):
+    """Metadata only. Never accept evidence, todos, permissions or status via this path."""
+    allowed = {"place", "error", "curated_highlights", "live_spans", "media_spans", "broadcast_spans", "media_share"}
+    if not fields.keys() <= allowed:
+        raise ValueError("expected summary metadata")
+    row = t.execute("SELECT body FROM summaries WHERE conversation=?", (cid,)).fetchone()
+    if not row:
+        raise LookupError(cid)
+    store_summary(t, {**json.loads(row[0]), **fields})
+
+
+def remove_summary(t, conv_id):
+    old = t.execute("SELECT rowid FROM summaries WHERE conversation = ?", (conv_id,)).fetchone()
+    if old:
+        search_index.delete_summary_rowid(t, old[0])
+    t.execute("DELETE FROM summaries WHERE conversation = ?", (conv_id,))
+    t.execute("DELETE FROM summary_versions WHERE conversation=?", (conv_id,))
+    t.execute("DELETE FROM place_progress WHERE conversation=?", (conv_id,))
 
 
 def timeline(conv_id: str) -> dict | None:
@@ -2141,17 +2133,8 @@ def profile(name: str) -> dict | None:
     return json.loads(r[0]) if r else None
 
 
-def put_profile(p: dict):
-    p = resolve_references(p)
-    body = json.dumps(p, ensure_ascii=False)
-    from alldayrec import memory
-    with tx() as c:
-        person = ensure_contact(c, p["name"], profile_body=body)
-        if person:
-            memory.materialize(c, "profile:" + person)
-        c.execute("INSERT OR REPLACE INTO profiles VALUES (?, ?)", (p["name"], body))
-        if person:
-            memory.sync_profile(c, person, p)
+def store_profile(t, name, body):
+    t.execute("INSERT OR REPLACE INTO profiles VALUES (?, ?)", (name, body))
 
 
 def resolve_references(value):
@@ -2605,65 +2588,44 @@ def unmerged_episode_peers(conv_id: str, c: sqlite3.Connection | None = None) ->
     return peers
 
 
-def put_episode(ep: dict, member_ids: list[str], c: sqlite3.Connection | None = None) -> None:
-    """Atomically upsert an L2 episode and its ordered member list (enforces len(member_ids) >= 2)."""
-    if len(member_ids) < 2:
-        raise ValueError("L2 episode must contain at least 2 member conversations (lazy creation)")
-
-    def _write(t: sqlite3.Connection):
-        now = dt.datetime.now().isoformat(timespec="seconds")
-        from alldayrec import memory
-        memory.materialize(t, "episode:" + ep["id"])
-        created = ep.get("created_at") or now
-        updated = ep.get("updated_at") or now
-        t.execute(
-            """INSERT OR REPLACE INTO episodes
-               (id, device, start, end, participants, speech_s, sentences, status, summary, cut_markers,
-                reason, model, prompt_version, created_at, updated_at, unmerged_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                ep["id"],
-                ep.get("device"),
-                ep["start"],
-                ep["end"],
-                json.dumps(ep.get("participants") or [], ensure_ascii=False),
-                float(ep.get("speech_s") or 0.0),
-                int(ep.get("sentences") or 0),
-                ep.get("status") or "active",
-                json.dumps(ep.get("summary") or {}, ensure_ascii=False),
-                json.dumps(ep.get("cut_markers") or [], ensure_ascii=False),
-                ep.get("reason") or "",
-                ep.get("model"),
-                ep.get("prompt_version"),
-                created,
-                updated,
-                ep.get("unmerged_at"),
-            ),
-        )
-        t.execute("DELETE FROM episode_members WHERE episode_id = ?", (ep["id"],))
-        t.executemany(
-            "INSERT INTO episode_members (episode_id, conv_id, ord) VALUES (?, ?, ?)",
-            [(ep["id"], cid, idx) for idx, cid in enumerate(member_ids)],
-        )
-        if (ep.get("status") or "active") == "active":
-            memory.sync_summary(t, ep["id"], ep.get("summary") or {}, episode=True)
-        else:
-            memory.retire(t, "episode:" + ep["id"])
-
-    if c is not None:
-        _write(c)
-    else:
-        with tx() as t:
-            _write(t)
-
-
-def mark_episode_unmerged(ep_id: str, c: sqlite3.Connection | None = None, *, reason: str | None = None) -> str:
-    """Mark an L2 episode as unmerged (keeps rows for audit & idempotency)."""
-    if c is None:
-        with tx() as t:
-            return mark_episode_unmerged(ep_id, t, reason=reason)
+def store_episode(t, ep, member_ids):
+    """Replace the aggregate and its ordered members before resolving any evidence."""
     now = dt.datetime.now().isoformat(timespec="seconds")
-    con = c or conn()
+    created = ep.get("created_at") or now
+    updated = ep.get("updated_at") or now
+    t.execute(
+        """INSERT OR REPLACE INTO episodes
+           (id, device, start, end, participants, speech_s, sentences, status, summary, cut_markers,
+            reason, model, prompt_version, created_at, updated_at, unmerged_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            ep["id"],
+            ep.get("device"),
+            ep["start"],
+            ep["end"],
+            json.dumps(ep.get("participants") or [], ensure_ascii=False),
+            float(ep.get("speech_s") or 0.0),
+            int(ep.get("sentences") or 0),
+            ep.get("status") or "active",
+            json.dumps(ep.get("summary") or {}, ensure_ascii=False),
+            json.dumps(ep.get("cut_markers") or [], ensure_ascii=False),
+            ep.get("reason") or "",
+            ep.get("model"),
+            ep.get("prompt_version"),
+            created,
+            updated,
+            ep.get("unmerged_at"),
+        ),
+    )
+    t.execute("DELETE FROM episode_members WHERE episode_id = ?", (ep["id"],))
+    t.executemany(
+        "INSERT INTO episode_members (episode_id, conv_id, ord) VALUES (?, ?, ?)",
+        [(ep["id"], cid, idx) for idx, cid in enumerate(member_ids)],
+    )
+
+
+def store_unmerge(con, ep_id, reason):
+    now = dt.datetime.now().isoformat(timespec="seconds")
     if reason is not None:
         con.execute(
             "UPDATE episodes SET status = 'unmerged', reason = ?, unmerged_at = ?, updated_at = ? WHERE id = ?",
@@ -2674,8 +2636,6 @@ def mark_episode_unmerged(ep_id: str, c: sqlite3.Connection | None = None, *, re
             "UPDATE episodes SET status = 'unmerged', unmerged_at = ?, updated_at = ? WHERE id = ?",
             (now, now, ep_id),
         )
-    from alldayrec import memory
-    memory.retire(con, "episode:" + ep_id)
     return now
 
 

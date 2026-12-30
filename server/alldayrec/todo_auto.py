@@ -13,6 +13,7 @@ still get a real outcome later. User marks and undo take precedence in db.
 import datetime as dt
 import re
 
+from alldayrec import model_client
 from alldayrec import db
 from alldayrec import summary
 from alldayrec.speakers import ANON
@@ -293,7 +294,7 @@ async def call(c: dict, rows: list[dict], cands: list, own: list) -> tuple[dict,
             f"这段对话里新出的待办（只用来找重复）：\n{listing(len(cands) + 1, own) or '（没有）'}\n\n"
             "这段对话的原文：\n" + "\n".join(f'[s{n} {r["start"][11:19]}] {r.get("speaker") or "S?"}: {r["text"]}' for n, r in enumerate(rows, 1)))
     msgs = [{"role": "system", "content": SYSTEM + "\n" + summary.lang_line()}, {"role": "user", "content": text}]
-    return await summary.complete(msgs, timeout=120, kind="resolve")
+    return await model_client.complete(msgs, timeout=120, kind="resolve")
 
 
 def keep(c: dict, rows: list[dict], cands: list, own: list, res, raw: dict) -> list[dict]:
@@ -301,7 +302,7 @@ def keep(c: dict, rows: list[dict], cands: list, own: list, res, raw: dict) -> l
     # Re-read the cited task while holding the same transaction as the merge and write.
     # Its text, ownership or manual revisions may have changed during the model call.
     with db.tx(durable=True):
-        if not summary.input_current():
+        if not model_client.input_current():
             return []
         found, groups = judged({**c, "summary": db.summary(c["id"])}, rows, cands, own, res, raw.get("model"))
         touched = {r["todo"] for r in found}.union(*groups)

@@ -6,6 +6,7 @@ import os
 import time
 from pathlib import Path
 
+from alldayrec import memory_writes
 from alldayrec import db, db_connection
 from alldayrec import tenant
 from alldayrec.tenant import T
@@ -79,9 +80,9 @@ def queue_summary(c: dict, keep: bool = False, *, reason="manual"):
     with db.tx() as t:
         old = db.summary(cid) if keep else None
         if not old or old["status"] != "done" and not (old.get("title") or old.get("todos") or old.get("curated_highlights")):
-            db.put_summary({"conversation": cid, "status": "pending", "error": None}, t)
+            memory_writes.put_summary({"conversation": cid, "status": "pending", "error": None}, t)
         elif old.get("error"):
-            db.put_summary({**old, "error": None}, t)
+            db.patch_summary(t, cid, error=None)
         request = summary_versions.request(t, cid, "live" if c.get("via_live") else reason)
         db_connection.after_commit(t, lambda: enqueue_summary(c, request))
 

@@ -1,13 +1,13 @@
 """A question said to a device (POST /api/ask/live/{device}): its words from the live transcript, the answer streamed on
-/ws (ask.live); and an SSE chat stream put together as one response (summary.stream_reply)."""
+/ws (ask.live); and an SSE chat stream put together as one response (model_client.stream_reply)."""
 import datetime as dt
 import json
 
 import anyio
 
+from alldayrec import model_client
 from alldayrec import ask
 from alldayrec import db
-from alldayrec import summary
 from alldayrec import ws
 from alldayrec.core import iso
 from alldayrec.pipeline_state import PipelineState
@@ -28,7 +28,7 @@ def test_stream_reply():
     async def on(t):
         got.append(t)
     tool = lambda i, **f: {"choices": [{"delta": {"tool_calls": [{"index": i, **f}]}}]}
-    r = anyio.run(summary.stream_reply, sse({"choices": [{"delta": {"content": "好"}}]}, {"choices": [{"delta": {"content": "的"}}]},
+    r = anyio.run(model_client.stream_reply, sse({"choices": [{"delta": {"content": "好"}}]}, {"choices": [{"delta": {"content": "的"}}]},
                                             tool(0, id="t1", function={"name": "grep", "arguments": '{"q"'}),
                                             tool(0, function={"arguments": ': "x"}'}), tool(1, id="t2", function={"name": "day", "arguments": "{}"}),
                                             {"choices": [], "usage": {"prompt_tokens": 7}}), on)
@@ -61,7 +61,7 @@ def test_live(tmp_path, monkeypatch):
         for piece in ([m["content"][:3], m["content"][3:]] if m["content"] else []):
             await on_delta(piece)
         return {"choices": [{"message": m}]}
-    monkeypatch.setattr(summary, "call", llm)
+    monkeypatch.setattr(model_client, "call", llm)
     async def grows():
         await anyio.sleep(0.3)
         T().devices["dev"].partial = dict(id="pdev", start=at(2.6), end=at(3.6), text="什么？")

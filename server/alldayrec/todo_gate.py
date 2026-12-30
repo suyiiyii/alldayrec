@@ -14,8 +14,8 @@ import re
 from collections import defaultdict
 from typing import Any
 
+from alldayrec import model_client
 from alldayrec import db, tenant
-from alldayrec import summary
 from alldayrec.tenant import T
 
 log = logging.getLogger("live")
@@ -536,7 +536,7 @@ async def evaluate(
     if llm_candidates:
         msgs = messages(conv, s.get("title"), llm_candidates, lang=lang)
         try:
-            res, raw = await summary.complete(msgs, timeout=GATE_TIMEOUT, kind="todo_gate", temperature=0)
+            res, raw = await model_client.complete(msgs, timeout=GATE_TIMEOUT, kind="todo_gate", temperature=0)
             model = raw.get("model") if isinstance(raw, dict) else None
             parsed = parse_results(res, llm_candidates, model=model, judged_at=now)
             out_rows.extend(parsed[c["todo_id"]] for c in llm_candidates)
@@ -564,7 +564,7 @@ async def evaluate(
 
     await tenant.wait_processing()
     with db.tx() as tx:
-        if not summary.input_current():
+        if not model_client.input_current():
             return []
         if tx.execute("SELECT 1 FROM conversation_aliases WHERE old = ?", (conv["id"],)).fetchone():
             return []

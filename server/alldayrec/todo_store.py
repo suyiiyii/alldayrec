@@ -8,6 +8,7 @@ import json
 import secrets
 import sqlite3
 
+from alldayrec import memory_writes
 from alldayrec import tenant
 
 SAME_DAY = ("待会", "等下", "一会", "今晚", "晚上", "下午", "今天", "明天")  # a due said like this is stale 3 days after, not 7
@@ -453,7 +454,7 @@ def rename_todos(conv: str, frm: str, to: str, c: sqlite3.Connection) -> dict:
         if fields:
             changed[id] = fields
             t.update({k: to for k in fields})
-    db.put_summary(s, c)
+    memory_writes.put_summary(s, c)
     return changed
 
 
@@ -465,7 +466,7 @@ def undo_todo_rename(conv: str, changed: dict, to: str, c: sqlite3.Connection):
         for k, value in changed.get(id, {}).items():
             if t.get(k) == to:
                 t[k] = value
-    db.put_summary(s, c)
+    memory_writes.put_summary(s, c)
 
 
 def todo_view(conv: dict, s: dict, i: str, t: dict, closed: dict, al: dict, auto: dict,
