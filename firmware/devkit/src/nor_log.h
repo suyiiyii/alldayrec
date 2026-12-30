@@ -34,7 +34,7 @@ struct nor_ops {
     int (*erase)(uint32_t sector);
 };
 
-enum { NOR_CRC, NOR_FAILS, NOR_TIMEOUTS, NOR_LOST, NOR_ERR_N };
+enum { NOR_CRC, NOR_FAILS, NOR_TIMEOUTS, NOR_LOST, NOR_REWRITES, NOR_ERR_N };
 extern uint32_t nor_err[NOR_ERR_N];
 
 /* Scan nsectors sectors and recover state; up = highest uploaded/deleted file ID from NVS (0 = none). */

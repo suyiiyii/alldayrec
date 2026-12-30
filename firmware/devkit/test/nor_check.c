@@ -22,6 +22,8 @@ static int cut_mode = 0; /* 0=half-done, 1=garbage-erase, 2=bad-payload-crc */
 static bool dead;
 static int glitch_reads_left;
 static uint32_t glitch_addr = INV;
+static long skip_page_at, skip_page_n; /* the skip_page_at-th page program from now on is ignored, and the next n-1 */
+static uint8_t stuck_zero;             /* and these bits come out 0 in its first byte instead, when set */
 
 static void sim_reset(uint32_t nsec)
 {
@@ -36,6 +38,8 @@ static void sim_reset(uint32_t nsec)
     dead = false;
     glitch_reads_left = 0;
     glitch_addr = INV;
+    skip_page_at = skip_page_n = 0;
+    stuck_zero = 0;
 }
 
 static bool hit_cut(void)
@@ -70,6 +74,12 @@ static int sim_program(uint32_t addr, const void *buf, uint32_t n)
     const uint8_t *src = (const uint8_t *)buf;
     uint32_t limit = torn ? (n / 2) : n;
     for (uint32_t i = 0; i < limit; i++) {
+        if ((i == 0 || (addr + i) % 256 == 0) && skip_page_n > 0 && --skip_page_at <= 0) {
+            skip_page_n--;
+            mem[addr + i] &= (uint8_t)~stuck_zero;
+            i += 255 - (addr + i) % 256;
+            continue;
+        }
         /* Strict SPI NOR physics: a bit may only transition 1 -> 0 without an erase! */
         assert((mem[addr + i] & src[i]) == src[i]);
         mem[addr + i] &= src[i];
@@ -354,6 +364,39 @@ static void test_spi_glitch_and_crc(void)
     printf("PASS test_spi_glitch_and_crc\n");
 }
 
+/* The chip skips a page program without an error (R2C, 12-30: 256 B of 0xFF inside a sector, its header valid, the
+ * file unreadable past it): whichever of a sector's 17 (16 pages and the header) it is, all of the file reads back,
+ * before and after a remount. */
+static void test_skipped_page_program(void)
+{
+    static uint8_t buf[3 * NOR_DATA];
+    for (int bits = 0; bits < 2; bits++) {
+        for (long at = 1; at <= 3 * 17; at++) {
+            sim_reset(16);
+            assert(nor_mount(&sim_ops, 16, 0) == 0);
+            fill_pattern(buf, 0x00090001u, 0, sizeof(buf));
+            skip_page_at = at, skip_page_n = 1, stuck_zero = bits ? 0xFF : 0;
+            assert(nor_append(0x00090001u, buf, sizeof(buf)) == (int)sizeof(buf));
+            assert(nor_flush() == 0);
+            assert(skip_page_n == 0 && nor_err[NOR_REWRITES] == 1 && nor_err[NOR_FAILS] == 0);
+            verify_file_exact(0x00090001u, sizeof(buf));
+            assert(nor_mount(&sim_ops, 16, 0) == 0 && nor_files() == 1);
+            verify_file_exact(0x00090001u, sizeof(buf));
+            assert(nor_err[NOR_CRC] == 0);
+        }
+    }
+    /* A sector that never takes it: that one is lost, recording goes on after it */
+    sim_reset(16);
+    assert(nor_mount(&sim_ops, 16, 0) == 0);
+    skip_page_at = 1, skip_page_n = 16 * WRITE_TRIES;
+    assert(nor_append(0x00090001u, buf, sizeof(buf)) == (int)sizeof(buf));
+    assert(nor_flush() == 0 && nor_err[NOR_FAILS] == 1);
+    uint8_t out[64];
+    assert(nor_read(0x00090001u, 0, out, sizeof(out)) == -EIO);
+    assert(nor_read(0x00090001u, NOR_DATA, out, sizeof(out)) == sizeof(out));
+    printf("PASS test_skipped_page_program\n");
+}
+
 static void test_realistic_lr_store_workload(void)
 {
     sim_reset(64); /* 256 KB chip, 4096 B batches like lr_store.c */
@@ -401,6 +444,7 @@ int main(void)
     test_delete_and_up_pointer();
     test_power_cut_every_op();
     test_spi_glitch_and_crc();
+    test_skipped_page_program();
     test_realistic_lr_store_workload();
     printf("ALL SPI NOR RING-LOG TESTS PASSED!\n");
     return 0;

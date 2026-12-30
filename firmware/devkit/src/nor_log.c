@@ -5,6 +5,7 @@
 
 #define NOR_MAGIC 0x314E524Cu /* "LRN1" little-endian */
 #define INV       0xFFFFFFFFu
+#define WRITE_TRIES 3  /* a sector that reads back wrong is erased and written again */
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 
 uint32_t nor_err[NOR_ERR_N];
@@ -232,6 +233,13 @@ static void drop_oldest_if_owns(uint32_t sec)
     }
 }
 
+/* What was just programmed is on the chip (read into rd[], whose cached sector goes). */
+static bool reads_back(uint32_t addr, const uint8_t *d, uint32_t n)
+{
+    rd_sec = INV;
+    return !ops->read(addr, rd, n) && !memcmp(rd, d, n);
+}
+
 /* Commit pg[0..pg_len-1] to wsec, maintaining the frontier invariant. */
 static int commit_open(void)
 {
@@ -274,15 +282,10 @@ static int commit_open(void)
         wsec_erased = true;
     }
 
-    /* 3. Program payload FIRST (bytes 24..24+pg_len-1). */
-    err = ops->program(wsec * NOR_SECTOR + NOR_HDR, pg, pg_len);
-    if (err) {
-        nor_err[NOR_FAILS]++;
-        wsec_erased = false;
-        return err;
-    }
-
-    /* 4. Program 24 B header LAST (bytes 0..23) as atomic commit. */
+    /* 3. Payload first (bytes 24..), the 24 B header last as the atomic commit, both read back: the chip now and then
+     * misses a whole command (a write enable or a page program, 1 page in ~10,000 on R2C): 256 B stay 0xFF, no error,
+     * and under a valid header the file could never be read past that sector again. One that reads back wrong is erased
+     * and written again, pg[] still has it all. */
     struct nor_hdr h = {
         .magic = NOR_MAGIC,
         .seq   = next_seq,
@@ -294,11 +297,33 @@ static int commit_open(void)
     };
     uint8_t hbuf[NOR_HDR];
     pack_hdr(hbuf, &h);
-    err = ops->program(wsec * NOR_SECTOR, hbuf, NOR_HDR);
-    if (err) {
-        nor_err[NOR_FAILS]++;
-        wsec_erased = false;
-        return err;
+    for (int tries = 1;; tries++) {
+        bool last = tries == WRITE_TRIES, ok = false;
+        err = ops->program(wsec * NOR_SECTOR + NOR_HDR, pg, pg_len);
+        if (!err) {
+            ok = reads_back(wsec * NOR_SECTOR + NOR_HDR, pg, pg_len);
+            if (ok || last) {
+                err = ops->program(wsec * NOR_SECTOR, hbuf, NOR_HDR);
+                ok = ok && !err && reads_back(wsec * NOR_SECTOR, hbuf, NOR_HDR);
+            }
+        }
+        if (!err && !ok && !last) {
+            nor_err[NOR_REWRITES]++;
+            err = ops->erase(wsec);
+        }
+        if (err) {
+            nor_err[NOR_FAILS]++;
+            wsec_erased = false;
+            return err;
+        }
+        if (ok) {
+            break;
+        }
+        if (last) {
+            /* shortcut: a worn-out sector loses its 4 KB and recording goes on; skip bad sectors once mount can */
+            nor_err[NOR_FAILS]++;
+            break;
+        }
     }
 
     /* Re-find idx in case drop_oldest_if_owns shifted files[]. */
@@ -316,7 +341,7 @@ static int commit_open(void)
         e->nsecs++;
     }
 
-    /* Cache newly committed sector for fast immediate readback. */
+    /* Cache newly committed sector for fast immediate readback (reads_back left the header in rd[]). */
     memcpy(rd, pg, pg_len);
     rd_sec = wsec;
     rd_seq = next_seq;
