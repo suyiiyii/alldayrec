@@ -75,6 +75,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
   bool finding = false;
   Timer? timer;
   bool unbinding = false;
+  final diagnostics = ExpansibleController();
   @override
   Map get fastStatus => st;
   @override
@@ -101,6 +102,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
   @override
   void dispose() {
     timer?.cancel();
+    diagnostics.dispose();
     _stopListening();
     super.dispose();
   }
@@ -264,7 +266,8 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     final fw = (hw['fw'] ?? r['fw']) as String?;
     final recording = st['running'] == true, linked = recording && hw.isNotEmpty;
     final live = st['connected'] == true;  // the link is up (its text is for showing, not for comparing)
-    final store = hw['store'] as int?, free = (hw['free_kb'] as num?) ?? 0, total = (hw['total_kb'] as num?) ?? 0;
+    final store = hw['store'] as int?, total = (hw['total_kb'] as num?) ?? 0;
+    final free = ((hw['free_kb'] as num?) ?? 0).clamp(0, total);  // never more than there is, whatever it reports
     final battery = hw['battery'] as int?;
     final y = syncSpec(st), syncLive = (st['syncLive'] as num?) ?? 0;
     final syncing = recording && y.reading && y.phase != 'wifi';  // as the top bar's chip
@@ -358,8 +361,8 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
             const SizedBox(width: 12),
             stat(icon: Icons.sd_card_rounded, color: cardColor, label: l.card, value: cardValue, sub: cardSub,
                 fraction: linked && total > 0 ? free / total : 0,  // the space left, as the text
-                help: [?card?.help, if (offline != null) l.offlineHelp(offline), l.cardHelp,
-                  if (linked && card == null) l.cardSize(sizeText(free), sizeText(total))]),
+                help: card != null ? [card.help] : [if (offline != null) l.offlineHelp(offline), l.cardHelp,
+                  if (linked) l.cardSize(sizeText(free), sizeText(total))]),
           ]),
         ),
         if (linked && hw['card'] == 'blank' && (hw['card_kb'] as num? ?? 0) > 0)
@@ -461,6 +464,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
             const Divider(height: 20),
             // listening on this phone (Listen.swift, Listen.kt): off again when this is folded or the page left
             ExpansionTile(
+              controller: diagnostics,
               key: const PageStorageKey('diagnostics'),  // still open after scrolling away and back, listening with it
               tilePadding: EdgeInsets.zero,
               shape: const Border(),
@@ -481,7 +485,10 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
                   title: Text(l.listenOnPhone),
                   subtitle: Text(!linked && listen == null ? l.listenNeedsLink : l.listenHelp),
                   value: listen != null,
-                  onChanged: linked || listen != null ? (v) => _call(() => Recorder.listen(v)) : null,
+                  // while it folds away the switch still takes a tap: off only, or it would play on out of sight
+                  onChanged: linked || listen != null
+                      ? (v) { if (!v || diagnostics.isExpanded) _call(() => Recorder.listen(v)); }
+                      : null,
                 ),
                 if (listen != null) ListenLines(lines: listen),
               ],

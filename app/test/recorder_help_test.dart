@@ -74,6 +74,21 @@ void main() {
     await close(tester);
   });
 
+  testWidgets('a tap on the switch while it folds away does not start listening again', (tester) async {
+    await listen(tester);
+    final at = tester.getCenter(find.byType(Switch));
+    await tester.tap(find.text('设备诊断'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+    final finger = await tester.startGesture(at);
+    await tester.pump(const Duration(milliseconds: 60));
+    await finger.up();
+    await settle(tester);
+    expect(find.byType(SwitchListTile), findsNothing);
+    expect(listens, [true, false]);
+    await close(tester);
+  });
+
   testWidgets('leaving the page stops listening', (tester) async {
     await listen(tester);
     await tester.pumpWidget(const SizedBox());
@@ -122,6 +137,14 @@ void main() {
     await settle(tester);
     expect(find.textContaining('离线可录约 1.5 小时'), findsOneWidget);
     expect(find.text('容量：可用 15.5 MB，共 15.9 MB'), findsOneWidget);
+    await close(tester);
+  });
+
+  testWidgets('more free than there is counts as all of it', (tester) async {
+    status = {...status, 'hw': {...r2c, 'free_kb': 32768}};
+    await open(tester);
+    expect(find.text('约 1.5 小时'), findsOneWidget);
+    expect(bar(tester), 1);
     await close(tester);
   });
 
@@ -186,6 +209,7 @@ void main() {
           for (final h in helps) {
             expect('$seen', contains(h));
           }
+          if (name.startsWith('card ')) expect('$seen', isNot(contains('录音先存在录音设备里')));  // it is not, just now
         }
         await close(tester);
       }
