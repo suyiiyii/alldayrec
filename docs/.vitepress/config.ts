@@ -71,7 +71,7 @@ const SECTIONS: [zh: string, en: string, pages: [string, string, string][]][] = 
     "Explanation",
     [
       ["简介与定位", "What AllDayRec is", "explanation/intro"],
-      ["和心力球、录音豆对比", "vs 心力球 and the Feishu bean", "explanation/vs-xinliqiu"],
+      ["和心力球、录音豆对比", "vs 心力球 and Anker Soundcore Work", "explanation/vs-xinliqiu"],
       ["架构与数据流", "Architecture and data flow", "explanation/architecture"],
       ["领域模型：块、句子和对话", "Domain model: pieces, sentences and conversations", "explanation/domain-model"],
       ["隐私与数据去向", "Privacy: where your data goes", "explanation/privacy"],

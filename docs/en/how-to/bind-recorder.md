@@ -1,11 +1,11 @@
 ---
 type: how-to
-description: "Bind a BLE recorder like LR-P3, or a Feishu recorder bean, to a phone: it uploads while the phone is near and catches up when it is back. Also force-bind, unbind."
+description: "Bind a BLE recorder like LR-P3, or the Anker Soundcore Work, to a phone: it uploads while the phone is near and catches up when it is back. Also force-bind, unbind."
 ---
 
 # How to bind a recorder
 
-A BLE recorder (such as [LR-P3](../reference/hardware.md)) has to be bound to a phone first. Once bound, it starts recording: when the phone is nearby, it uploads in real time; when the phone is away, it stores the audio on its card and catches up in the background once the phone is back. While unbound, it doesn't record, and the app records with the phone's mic. A Feishu recorder bean binds and records differently, see [Feishu recorder bean](#feishu-recorder-bean).
+A BLE recorder (such as [LR-P3](../reference/hardware.md)) has to be bound to a phone first. Once bound, it starts recording: when the phone is nearby, it uploads in real time; when the phone is away, it stores the audio on its card and catches up in the background once the phone is back. While unbound, it doesn't record, and the app records with the phone's mic. For the [Anker Soundcore Work](#anker-soundcore-work), follow the separate instructions below.
 
 ## Bind
 
@@ -29,11 +29,11 @@ On the **录音设备** page, tap **解除绑定** (Unbind).
 - With the recorder away: only this phone drops the binding. The recorder still remembers it and keeps recording. You can force-bind it later when you add it.
 - iPhone: the app can't delete the system's own pairing record. After unbinding, go to **Settings › Bluetooth › device name › Forget This Device**. To bind the recorder to this iPhone again later, you must forget it there first.
 
-## Feishu recorder bean
+## Anker Soundcore Work
 
-The iPhone app and the Android app (1.5.5 and later) both connect to a Feishu recorder bean directly.
+The iPhone app and the Android app (1.5.5 and later) both connect directly to the Anker Soundcore Work (D3200).
 
-First finish syncing in Feishu, then quit the Feishu app or turn off its Bluetooth permission. The bean connects to one phone at a time: while Feishu holds it, it is missing from the list or marked "正连着其他手机" (Connected to another phone). Recordings Feishu syncs are deleted from the bean, too.
+Finish syncing in the manufacturer's app, then quit that app or turn off its Bluetooth permission. The recorder connects to one phone at a time. While the other app is connected, the recorder may be missing from the list or marked "正连着其他手机" (Connected to another phone). Recordings synced by the manufacturer's app are deleted from the recorder.
 
 1. Open **添加录音设备** (Add recorder) and allow the permissions, as in steps 1 and 2 of [Bind](#bind).
 2. The bean shows up in the list as `D3200-XXXX`, marked "已绑定厂商 App" (Bound to its maker's app) or "未绑定厂商 App" (Not bound to its maker's app). Tap **绑定** (Bind) next to it.
@@ -49,7 +49,7 @@ The binding is kept on this phone only. From then on:
 
 The **录音设备** (Recorder) page has no pause, live listening or firmware update for a bean.
 
-Unbinding only makes this phone forget the bean and switch to its own mic. Nothing changes on the bean: its button still records, Feishu can still connect, and recordings not fetched yet stay on the bean.
+Unbinding only makes this phone forget the bean and switch to its own mic. Nothing changes on the bean: its button still records, the manufacturer's app can still connect, and recordings not fetched yet stay on the bean.
 
 ## Old recordings on the card after a phone change
 
