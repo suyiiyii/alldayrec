@@ -744,7 +744,7 @@ def test_shown_checked_randomized_oracle_20_seeds(seed, tmp_path):
 # ---------------------------------------------------------------------------
 # ask_eval.py: dynamic Q12-Q15 generation, people/ai_requests exclusion,
 # strict Q12 scoring, --first N, token/missing/Q1-Q11 median summary,
-# read-only DB end-to-end, and isolated 24-module tarball verification.
+# read-only DB end-to-end, and isolated 26-module tarball verification.
 # ---------------------------------------------------------------------------
 
 def _build_eval_db(db_path):
@@ -981,7 +981,7 @@ def test_ask_eval_q12_to_q15_generation_strict_scoring_and_summary(tmp_path):
 
 def test_ask_eval_main_readonly_and_isolated_tarball(tmp_path, monkeypatch, capsys):
     """ask_eval.main() runs end-to-end on a read-only live.db (with tenant bound and add_call silenced),
-    and the 24-module list in ask_eval.py's header tar command runs cleanly in an isolated temp dir."""
+    and the 26-module list in ask_eval.py's header tar command runs cleanly in an isolated temp dir."""
     db_path = tmp_path / "ro_eval.db"
     now, _, _ = _build_eval_db(db_path)
 
@@ -1003,11 +1003,11 @@ def test_ask_eval_main_readonly_and_isolated_tarball(tmp_path, monkeypatch, caps
         db.add_call = orig_add_call
         tenant.current.set(tenant.Tenant("local", "", tmp_path, tmp_path, db=db_path))
 
-    # Verify the exact 24-module tar list documented in ask_eval.py's docstring works in an isolated directory
+    # Verify the exact 26-module tar list documented in ask_eval.py's docstring works in an isolated directory
     m = re.search(r"tar -cz alldayrec/\{([^}]+)\}\.py", ask_eval.__doc__ or "")
     assert m, "ask_eval.py docstring must document the tar module list"
     mods = [x.strip() for x in m.group(1).split(",")]
-    assert len(mods) == 24 and {"time_protocol", "conversations", "account_time", "simultaneous", "memory", "db_connection", "db_schema", "device_registry"} <= set(mods) and "search_index" in mods and "local_terms" in mods and "tenant" in mods
+    assert len(mods) == 26 and {"todo_extraction", "todo_store", "time_protocol", "conversations", "account_time", "simultaneous", "memory", "db_connection", "db_schema", "device_registry"} <= set(mods) and "search_index" in mods and "local_terms" in mods and "tenant" in mods
     pkg_dir = tmp_path / "isolated" / "alldayrec"
     pkg_dir.mkdir(parents=True)
     src_dir = tenant.Path(ask_eval.__file__).parent

@@ -134,10 +134,10 @@ def apply_rename(conv_id: str, frm: str, to: str) -> tuple[dict, list[dict], dic
         person_identity.observe_label(t, before)
         if frm != "我" and not speakers.ANON.fullmatch(frm):  # what these sentences taught the people bank as frm
             before["enrolled"] = bank.forget(t, frm, before["rows"])
+        queue_summary(c, keep=True, reason="rename")
     if before.get("enrolled"):
         bank.sync(frm)
     T().speakers["at"] = 0.0
-    queue_summary(c, keep=True)
     long = learnable(conv_id, to, hit)
     ws.note(f"对话 {c['start'][11:19]}：{frm} 改名为 {to}", "state")
     # voiceprints: the sentences queued to learn from (a history conversation without its recording here gives none)
@@ -217,6 +217,8 @@ def undo_changes(key: str | None) -> dict:
             bank.restore(t, b.get("enrolled") or [])
             # Keep the original id: corrections and merge history can outlive voice learning.
             person_identity.observe_label(t, b, undo=True)
+        for cid in dict.fromkeys(b["conv"] for b in bs if "conv" in b):
+            queue_summary(find_conversation(cid), keep=True, reason="undo")
     T().speakers["at"] = 0.0
     bank.sync(*{x for b in bs if "to" in b for x in (b["from"], b["to"])})
     for b in bs:  # 「这是我」's centroid: one a click, two for a rename with its 一起改
@@ -225,8 +227,6 @@ def undo_changes(key: str | None) -> dict:
             with db.tx() as t:
                 if generation == voiceprints.clear_generation(t):
                     forget_me(key=k)
-    for cid in dict.fromkeys(b["conv"] for b in bs if "conv" in b):
-        queue_summary(find_conversation(cid), keep=True)
     b = bs[0]
     ws.note("撤销拆开" if "pins" in b else f"撤销改名：{b['to']} 改回 {b['from']}" if len(bs) == 1 else
             f"撤销改名：{len(bs)} 段对话的 {b['to']} 改回原来的说话人", "state")
@@ -395,10 +395,10 @@ async def rename_sentence(c: dict, r: dict, original_conv: str | None, to: str) 
             t.execute("UPDATE conversations SET participants = ? WHERE id = ?", (json.dumps(after, ensure_ascii=False), c["id"]))
             if frm != "我" and not speakers.ANON.fullmatch(frm):  # what it taught the people bank as frm (bank.py)
                 before["enrolled"] = bank.forget(t, frm, [r["rowid"]])
+            queue_summary({**c, "participants": after}, keep=True, reason="speaker")
         bank.sync(frm)
         if after != c["participants"]:
             T().speakers["at"] = 0.0
-        queue_summary({**c, "participants": after}, keep=True)
         learn = to != "我" and not re.fullmatch(r"S\d+", to) and state.get("embed")
         # One explicitly attributed sentence can still be evaluated by the enrollment quality checks.
         # Changing the person never removes the independent acoustic observation from storage.

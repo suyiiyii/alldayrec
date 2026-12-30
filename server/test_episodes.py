@@ -13,6 +13,8 @@ import anyio
 import httpx2
 import pytest
 
+from alldayrec import people_analysis
+from alldayrec import todo_analysis
 from alldayrec import ask
 from alldayrec import core
 from alldayrec import curator
@@ -723,8 +725,8 @@ def test_summarize_loop_strict_serial_l1_curator_then_l2(ep_tenant, monkeypatch)
             episode_pushes.append(msg)
 
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
-    monkeypatch.setattr(summaries, "name_hints", lambda *a, **kw: anyio.sleep(0))
-    monkeypatch.setattr(summaries, "resolve_todos", lambda *a, **kw: anyio.sleep(0))
+    monkeypatch.setattr(people_analysis, "name_hints", lambda *a, **kw: anyio.sleep(0))
+    monkeypatch.setattr(todo_analysis, "resolve_todos", lambda *a, **kw: anyio.sleep(0))
     monkeypatch.setattr(summaries.place, "place", lambda *a, **kw: anyio.sleep(0))
     monkeypatch.setattr(summary, "complete", fake_complete)
     monkeypatch.setattr(summary, "faithful", fake_faithful)
@@ -1371,3 +1373,57 @@ def test_exact_named_repeat_preserves_both_verified_sources(ep_tenant, monkeypat
     db.mark_todos([todo["id"]], "done")
     episodes.unmerge_episode("e-delivery")
     assert [db.closed_todos().get(t) for t in ids] == ["done", "done"]
+
+
+def test_pending_redo_with_visible_old_body_holds_back_handoff(ep_tenant, monkeypatch):
+    old, new = _handoff_pair()
+    calls = _handoff_judge(monkeypatch, old)
+    core.queue_summary(old, keep=True)
+    assert db.summary(old["id"])["status"] == "done"
+    assert anyio.run(episodes.evaluate_conversation, new)["action"] == "not_settled"
+    assert not calls and not db.episodes() and db.kv(f"episode_checked:{new['id']}") is None
+
+
+@pytest.mark.parametrize("kind", ["episode_judge", "episode_summary"])
+@pytest.mark.parametrize("finish", [True, False])
+def test_member_redone_during_handoff_does_not_join(ep_tenant, monkeypatch, kind, finish):
+    from alldayrec import summary_versions
+    old, new = _handoff_pair()
+    _handoff_judge(monkeypatch, old)
+    complete = summary.complete
+
+    async def change(*args, **kw):
+        if kw.get("kind") == kind:
+            with db.tx() as t:
+                summary_versions.request(t, old["id"], "manual")
+                if finish:
+                    summary_versions.finish(t, old, None, success=True)
+        return await complete(*args, **kw)
+
+    monkeypatch.setattr(summary, "complete", change)
+    assert anyio.run(episodes.evaluate_conversation, new)["action"] == "stale"
+    assert not db.episodes() and db.kv(f"episode_checked:{new['id']}") is None
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_resume_after_earlier_redo_fails_without_another_summary_event(ep_tenant, monkeypatch, legacy):
+    from alldayrec import summary_subscribers, summary_versions
+    old, new = _handoff_pair()
+    calls = _handoff_judge(monkeypatch, old)
+    key = "summary_cursor:episodes"
+    with db.tx() as t:
+        if not legacy:
+            summary_versions.request(t, old["id"], "closed")
+            summary_versions.finish(t, old, None, success=True)
+        db.put_kv(key, 0 if legacy else 1, t)
+        summary_versions.request(t, old["id"], "manual")
+        summary_versions.request(t, new["id"], "closed")
+        summary_versions.finish(t, new, None, success=True)
+    anyio.run(summary_subscribers.drain, key, episodes.on_summary)
+    assert not calls and db.kv(key + ":redo")
+    with db.tx() as t:
+        summary_versions.finish(t, old, None, success=False)
+    anyio.run(summary_subscribers.drain, key, episodes.on_summary)
+    assert calls == ["episode_judge", "episode_summary"]
+    assert db.episodes()[0]["member_ids"] == [old["id"], new["id"]]
+    assert not db.kv(key + ":redo") and db.kv("summary_commit_seq") == (1 if legacy else 2)

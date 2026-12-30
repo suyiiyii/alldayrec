@@ -6,6 +6,8 @@ import anyio
 import pytest
 from starlette.testclient import TestClient
 
+from alldayrec import people_analysis
+from alldayrec import todo_analysis
 from alldayrec import audio
 from alldayrec import core
 from alldayrec import db
@@ -247,8 +249,8 @@ def test_summaries_hook_emits_on_valid_summary_skips_short_and_isolates_errors(t
         }, {"model": "fake-llm", "usage": {}}
 
     monkeypatch.setattr(summary, "complete", fake_complete)
-    monkeypatch.setattr(summaries, "name_hints", lambda *a, **kw: _noop_async())
-    monkeypatch.setattr(summaries, "resolve_todos", lambda *a, **kw: _noop_async())
+    monkeypatch.setattr(people_analysis, "name_hints", lambda *a, **kw: _noop_async())
+    monkeypatch.setattr(todo_analysis, "resolve_todos", lambda *a, **kw: _noop_async())
     monkeypatch.setattr(summaries.place, "place", lambda *a, **kw: _false_async())
 
     emitted: list[push_dispatch.LiveSummaryEvent] = []

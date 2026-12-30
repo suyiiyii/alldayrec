@@ -4,6 +4,7 @@ due with no mention go stale, the same todo said twice is one, and the done hint
 import anyio
 import pytest
 
+from alldayrec import todo_analysis
 from alldayrec import db
 from alldayrec import summaries
 from alldayrec import summary
@@ -55,7 +56,7 @@ def reply(monkeypatch, res):
 
 
 def run(cid):
-    anyio.run(summaries.resolve_todos, {**db.conversation(cid)})
+    anyio.run(todo_analysis.resolve_todos, {**db.conversation(cid)})
 
 
 def test_quote_closes_guess_hints_made_up_dropped(store, monkeypatch):

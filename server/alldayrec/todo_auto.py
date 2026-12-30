@@ -301,6 +301,8 @@ def keep(c: dict, rows: list[dict], cands: list, own: list, res, raw: dict) -> l
     # Re-read the cited task while holding the same transaction as the merge and write.
     # Its text, ownership or manual revisions may have changed during the model call.
     with db.tx(durable=True):
+        if not summary.input_current():
+            return []
         found, groups = judged({**c, "summary": db.summary(c["id"])}, rows, cands, own, res, raw.get("model"))
         touched = {r["todo"] for r in found}.union(*groups)
         if not touched:

@@ -4,7 +4,7 @@ import json
 
 import anyio.to_thread
 
-from alldayrec import db, profiles, speakers, summary, threads
+from alldayrec import db, profiles, speakers, summary, tenant, threads
 from alldayrec.core import all_conversations, conversation_rows, find_conversation
 from alldayrec.people import evidence_enabled
 from alldayrec.tenant import T
@@ -193,8 +193,9 @@ async def make_profile(name: str, auto: bool = False) -> dict:
             pf.update(upto=upto, used=made["used"], skipped=made["skipped"])
         else:
             pf = await profiles.profile_v2(name, text, ev, made, upto)
+        await tenant.wait_processing()
         with db.tx():
-            if version != _assignment_version(name):
+            if not summary.input_current() or version != _assignment_version(name):
                 raise ProfileChanged("[speakers_changed] speaker attribution changed")
             db.put_profile(pf)
         return pf
@@ -202,8 +203,9 @@ async def make_profile(name: str, auto: bool = False) -> dict:
     ms = await anyio.to_thread.run_sync(mentions, name, limiter=threads.DB)
     pf = await profiles.profile(name, p["conversations"][:40], (p["theirs"] + p["mine"])[:30], ms)
     pf["assignment_version"] = version
+    await tenant.wait_processing()
     with db.tx():
-        if not legacy_profile_stands(pf):
+        if not summary.input_current() or not legacy_profile_stands(pf):
             raise ProfileChanged("[speakers_changed] speaker attribution changed")
         db.put_profile(pf)
     return pf

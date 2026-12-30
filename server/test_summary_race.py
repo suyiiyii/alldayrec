@@ -334,6 +334,7 @@ def test_drain_on_last_summary_attempt_keeps_pending(model, monkeypatch, paused)
 
 @pytest.mark.parametrize("when", ["before", "during", "cancel", "error"])
 def test_drain_counts_background_gate_through_resolution(model, monkeypatch, when):
+    from alldayrec import todo_analysis
     owner = tenant.T()
     owner.todo_gate = "on"
     evaluating, release, resolving, finish = (anyio.Event() for _ in range(4))
@@ -349,8 +350,8 @@ def test_drain_counts_background_gate_through_resolution(model, monkeypatch, whe
         resolving.set()
         await finish.wait()
 
-    monkeypatch.setattr(summaries.todo_gate, "evaluate", evaluate)
-    monkeypatch.setattr(summaries, "resolve_todos", resolve)
+    monkeypatch.setattr(todo_analysis.todo_gate, "evaluate", evaluate)
+    monkeypatch.setattr(todo_analysis, "resolve_todos", resolve)
 
     async def run():
         with anyio.fail_after(5):
@@ -363,12 +364,18 @@ def test_drain_counts_background_gate_through_resolution(model, monkeypatch, whe
                     owner.draining = True
                     owner.drain_requested.set()
                 await model.finish(0)
+                if when == "before":
+                    assert db.summary(CID)["status"] == "done"
+                    assert owner.active_batches == 0
+                    assert not evaluating.is_set()
+                    assert db.kv("summary_cursor:todos") < db.kv("summary_commit_seq")
+                    tg.cancel_scope.cancel()
+                    return
                 await evaluating.wait()
                 assert db.summary(CID)["status"] == "done"
                 assert owner.active_batches == 1
-                if when != "before":
-                    owner.draining = True
-                    owner.drain_requested.set()
+                owner.draining = True
+                owner.drain_requested.set()
                 if when != "cancel":
                     release.set()
                     await resolving.wait()
@@ -376,9 +383,28 @@ def test_drain_counts_background_gate_through_resolution(model, monkeypatch, whe
                     finish.set()
                     await anyio.wait_all_tasks_blocked()
                     assert owner.active_batches == 0
+                    assert db.kv("summary_cursor:todos") == db.kv("summary_commit_seq")
                 tg.cancel_scope.cancel()
             assert owner.active_batches == 0
+            if when == "cancel":
+                assert db.kv("summary_cursor:todos") < db.kv("summary_commit_seq")
     anyio.run(run)
+    if when == "before":
+        # Replacement mount resumes the durable todos cursor without losing gate or resolution.
+        db.open_db(owner.db)
+        tenant.T().todo_gate = "on"
+        async def resume():
+            with anyio.fail_after(5):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(summaries.summary_worker)
+                    await evaluating.wait()
+                    release.set()
+                    await resolving.wait()
+                    finish.set()
+                    await anyio.wait_all_tasks_blocked()
+                    assert db.kv("summary_cursor:todos") == db.kv("summary_commit_seq")
+                    tg.cancel_scope.cancel()
+        anyio.run(resume)
 
 
 def test_gate_start_failure_releases_both_batches(model, monkeypatch):
@@ -386,20 +412,16 @@ def test_gate_start_failure_releases_both_batches(model, monkeypatch):
     owner.todo_gate = "shadow"
 
     class ClosedGroup:
-        def start_soon(self, *args):
-            assert owner.active_batches == 2
+        def start_soon(self, *args, **kwargs):
             raise RuntimeError("group closed")
-
-    async def summarize(c, tags):
-        return db.summary(CID)
-
-    monkeypatch.setattr(summaries, "summarize", summarize)
 
     async def run():
         owner.summaries[0].send_nowait(db.conversation(CID))
         with pytest.raises(RuntimeError, match="group closed"):
             await summaries.summarize_loop(ClosedGroup())
         assert owner.active_batches == 0
+        assert not owner.summary_readers
+        assert not owner.summary_committed.receivers
     anyio.run(run)
 
 
@@ -433,4 +455,182 @@ def test_summary_backoff_parks_after_releasing_batch(model, monkeypatch):
                 assert owner.active_batches == 0 and not exited.is_set()
                 assert db.summary(CID)["status"] == "pending"
                 tg.cancel_scope.cancel()
+    anyio.run(run)
+
+
+@pytest.mark.parametrize("via_live", [False, True])
+def test_accepted_summary_baseline(model, monkeypatch, via_live):
+    """Both closing paths preserve identity and marks and publish one public result."""
+    sent = []
+    async def final(tl, rows, *args):
+        return await model.chat(summary.transcript(rows))
+    async def push(c, body):
+        sent.append(body.copy())
+    monkeypatch.setattr(live, "final", final)
+    monkeypatch.setattr(summaries.push_dispatch, "emit_for_summary", push)
+    before = db.closed_todos()
+
+    async def scenario():
+        c = db.conversation(CID)
+        if via_live:
+            c["via_live"] = True
+            db.put_timeline(CID, {"messages": [{"role": "user", "content": "Meeting"}]})
+        core.queue_summary(c, keep=True)
+        await model.started(1)
+        await model.finish(0)
+        body = db.summary(CID)
+        assert body["status"] == "done" and (body.get("via") == "live") == via_live
+        assert sent == [body] and model.pushes == [{"type": "summary", **body}]
+        assert before and db.closed_todos() == before
+        assert db.todo_ids(CID, body["todos"]) == list(before)
+    run_workers(scenario)
+
+
+def test_nested_rename_rollback_has_no_wakeup_or_intent(model):
+    from alldayrec import people
+    before = db.summary(CID)
+    with pytest.raises(RuntimeError, match="rollback"):
+        with db.tx():
+            people.apply_rename(CID, "S1", "Ada")
+            assert tenant.T().summaries[1].statistics().current_buffer_used == 0
+            raise RuntimeError("rollback")
+    assert db.summary(CID) == before
+    assert not db.conn().execute("SELECT * FROM summary_versions").fetchall()
+    assert not tenant.T().summary_generations
+    assert tenant.T().summaries[1].statistics().current_buffer_used == 0
+
+
+@pytest.mark.parametrize("action", ["redo", "rename", "undo"])
+def test_restart_recovers_request_with_old_summary_visible(model, action):
+    from alldayrec import people
+    if action == "redo":
+        anyio.run(routes_api.resummarize, CID)
+    else:
+        _, _, before = people.apply_rename(CID, "S1", "Ada")
+        if action == "undo":
+            people.undo_changes(people.keep_undo([before]))
+    assert db.summary(CID)["status"] == "done"
+    db.open_db(tenant.T().db)  # empty process-local queue, same durable store
+    accepted = []
+    tenant.T().summary_committed.connect(accepted.append, weak=False)
+
+    async def run():
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(summaries.summary_worker)
+                await model.started(1)
+                await model.finish(0)
+                tg.cancel_scope.cancel()
+    anyio.run(run)
+    assert len(accepted) == 1 and len(model.pushes) == 1
+    assert accepted[0].reason == ("manual" if action == "redo" else action)
+    assert model.calls[0]["owner"] == ("Ada" if action == "rename" else "S1")
+    assert db.summary(CID)["summary"] == model.calls[0]["text"]
+
+
+def test_failed_rewrite_is_terminal_without_acceptance(model, monkeypatch):
+    async def fail(*args):
+        raise ValueError("synthetic")
+    async def no_wait(delay):
+        pass
+    monkeypatch.setattr(summaries, "summarize", fail)
+    monkeypatch.setattr(anyio, "sleep", no_wait)
+    events = []
+    tenant.T().summary_committed.connect(events.append, weak=False)
+
+    async def scenario():
+        await routes_api.resummarize(CID)
+        await anyio.wait_all_tasks_blocked()
+        assert db.summary(CID)["title"] == "Before"
+        assert db.conn().execute("SELECT status FROM summary_versions").fetchone()[0] == "failed"
+        assert not events and not model.pushes
+    run_workers(scenario)
+
+
+@pytest.mark.parametrize("module", ["split", "curator"])
+def test_analysis_paused_before_boundary_change(model, monkeypatch, module):
+    from alldayrec import curator, split
+    entered = anyio.Event()
+
+    async def decision(*args):
+        tenant.T().processing_policy = lambda _: False
+        entered.set()
+        if module == "split":
+            return [{"i": 2, "scene": "call"}]
+        return {"action": "extract", "cuts": [START]}, [], "demo"
+
+    def reject(*args, **kwargs):
+        pytest.fail("must not write an analysis decision while processing is paused")
+
+    monkeypatch.setattr(split, "ask", decision)
+    monkeypatch.setattr(split, "apply", reject)
+    monkeypatch.setattr(curator, "analyze", decision)
+    monkeypatch.setattr(curator, "apply_decision", reject)
+
+    async def run():
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                c = db.conversation(CID)
+                if module == "split":
+                    tg.start_soon(split.check, c, None)
+                else:
+                    tg.start_soon(curator.curate, c, {"detached_spans": [START]}, None)
+                await entered.wait()
+                await anyio.wait_all_tasks_blocked()
+                tg.cancel_scope.cancel()
+    anyio.run(run)
+    assert not db.conn().execute("SELECT * FROM summary_versions").fetchall()
+
+
+def test_delayed_split_wakeup_cannot_requeue_user_request(model):
+    c = db.conversation(CID)
+    core.queue_summary(c, keep=True)
+    core.enqueue_summary(c, prepared_by="split")
+    assert tenant.T().summaries[1].statistics().current_buffer_used == 1
+    assert db.kv("summary_request_seq") == 1
+
+
+def test_same_request_across_two_tenant_mounts_calls_model_once(model):
+    team = tenant.T()
+    core.queue_summary(db.conversation(CID), keep=True)
+    second = tenant.Tenant("local", "", team.data, team.recordings, db=team.db)
+
+    async def run():
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(summaries.summarize_loop)
+                await model.started(1)
+                tenant.call(second, tg.start_soon, summaries.summary_worker)
+                await model.started(1)
+                await model.finish(0)
+                await anyio.sleep(0.3)
+                tg.cancel_scope.cancel()
+    anyio.run(run)
+    assert len(model.calls) == len(model.pushes) == 1
+
+
+def test_restart_scan_never_reserves_a_second_request_after_peer_commits(model, monkeypatch):
+    from alldayrec import summary_versions
+    c = db.conversation(CID)
+    core.queue_summary(c, keep=True)
+    peer = tenant.T()
+    team = db.open_db(peer.db)
+    original = summaries.all_conversations
+
+    def finish_during_scan():
+        snapshot = original()
+        def finish():
+            with db.tx() as tx:
+                summary_versions.finish(tx, c, None, success=True)
+        tenant.call(peer, finish)
+        return snapshot
+    monkeypatch.setattr(summaries, "all_conversations", finish_during_scan)
+
+    async def run():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(summaries.summary_worker)
+            await anyio.wait_all_tasks_blocked()
+            assert not model.calls and db.kv("summary_request_seq") == 1
+            assert team.summaries[1].statistics().current_buffer_used == 0
+            tg.cancel_scope.cancel()
     anyio.run(run)

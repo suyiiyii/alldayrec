@@ -9,6 +9,7 @@ import sqlite3
 import anyio
 import pytest
 
+from alldayrec import people_analysis
 from alldayrec import core, db, late_merge, split, summaries, summary
 from alldayrec.tenant import T
 from test_late_audio import A, B, D, E1, E2, E3, conv, iso, row, span, store  # noqa: F401
@@ -172,7 +173,7 @@ def test_summary_worker_splits_then_summarizes_each_part(long_conv):
         return {"title": f"part {len(texts)}", "summary": "s", "todos": []}, {"model": "fake"}
     long_conv["mp"].setattr(summary, "chat", chat)
     long_conv["mp"].setattr(summaries.ws, "broadcast", lambda msg: anyio.sleep(0))
-    long_conv["mp"].setattr(summaries, "name_hints", lambda c, media: anyio.sleep(0))
+    long_conv["mp"].setattr(people_analysis, "name_hints", lambda c, media: anyio.sleep(0))
 
     async def run():
         with anyio.fail_after(5):

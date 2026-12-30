@@ -14,7 +14,7 @@ import re
 from collections import defaultdict
 from typing import Any
 
-from alldayrec import db
+from alldayrec import db, tenant
 from alldayrec import summary
 from alldayrec.tenant import T
 
@@ -562,7 +562,10 @@ async def evaluate(
                     }
                 )
 
+    await tenant.wait_processing()
     with db.tx() as tx:
+        if not summary.input_current():
+            return []
         if tx.execute("SELECT 1 FROM conversation_aliases WHERE old = ?", (conv["id"],)).fetchone():
             return []
         rev_row = tx.execute("SELECT value FROM kv WHERE key = ?", (f"conversation_revision:{conv['id']}",)).fetchone()

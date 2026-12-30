@@ -742,13 +742,20 @@ def _index(device, start_ms, ext, data, size, count, n, h, env, report) -> float
     return count / SR
 
 
+class MissingPiece(FileNotFoundError):
+    """The indexed recording was absent, as distinct from a missing decoder executable."""
+
+
 @contextlib.contextmanager
 def piece_file(p):
     """Isolate one indexed piece from its append-only hour file, in bounded copies."""
     def copy(p, out):
         done = 0
         while done < p["size"]:
-            data = store.of(p["path"]).read(p["path"], p["pos"] + done, min(p["size"] - done, COPY_BYTES))
+            try:
+                data = store.of(p["path"]).read(p["path"], p["pos"] + done, min(p["size"] - done, COPY_BYTES))
+            except FileNotFoundError as exc:
+                raise MissingPiece(p["path"]) from exc
             if not data:
                 raise OSError("stored audio ended early")
             out.write(data)
@@ -865,14 +872,19 @@ def read(p) -> bytes:
         raise
 
 
-def samples(p, apply_gain: bool = True) -> np.ndarray | None:
+def samples(p, apply_gain: bool = True, *, require_file=False) -> np.ndarray | None:
     """A pieces row's audio, decoded, a recorder's going on from the piece before it (decode, primed), without its
     board's 10 ms hum (dehum) and with its device's calibration offset (gain.apply). Every reader takes pieces from
     here (the pipeline, playback, listening), long imports from piece_window and piece_blocks, which apply it too; the
     levels stored at upload (save) and the stored bytes (read) stay those of the piece as it came."""
     if gone(p):
+        if require_file:
+            raise MissingPiece(p["path"])
         return None
-    body, is_ogg = read(p), p["path"].endswith(".ogg")
+    try:
+        body, is_ogg = read(p), p["path"].endswith(".ogg")
+    except FileNotFoundError as exc:
+        raise MissingPiece(p["path"]) from exc
     ps = packets(body) if is_ogg else None
     is_sliced = bool(ps and sliced(ps))
     prev = before(p["device"], p["start_ms"]) if is_sliced else None
@@ -896,14 +908,17 @@ def end_ms(p) -> float:
     return p["start_ms"] + (p["seconds"] * 1000 if p["samples"] is None else p["samples"] * 1000 / SR)
 
 
-def fresh(p, end: float, apply_gain: bool = True) -> tuple[float, np.ndarray] | None:
+def fresh(p, end: float, apply_gain: bool = True, *, require_file=False) -> tuple[float, np.ndarray] | None:
     """A pieces row's audio after `end` (unix ms: where its device's audio a reader has taken so far ends) and where
     that starts (unix ms); None when the piece adds nothing (all of it before `end`: not decoded; not audio). Pieces
     of a device may overlap (10-12: 859 of 3184 of LR-P3-BDAE's, by 22 s median, up to 60 s): a reader taking
     them in start order whole went back in time at the second copy and heard what was said there twice."""
     if end_ms(p) <= end:
         return None
-    x = samples(p) if apply_gain else samples(p, apply_gain=False)
+    if require_file:
+        x = samples(p, apply_gain, require_file=True)
+    else:
+        x = samples(p) if apply_gain else samples(p, apply_gain=False)
     k = max(0, round((end - p["start_ms"]) * SR / 1000))
     return None if x is None or k >= len(x) else (p["start_ms"] + k * 1000 / SR, x[k:])
 
@@ -1222,9 +1237,9 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
                     try:
                         blocks, skip = await anyio.to_thread.run_sync(
                             lambda: stack.enter_context(piece_blocks(p, max(after_ms, ms, lo))), limiter=threads.MEDIA)
-                    except store.Unreachable:
+                    except (MissingPiece, store.Unreachable) as exc:
                         if edge_s is None:
-                            await wait_file(p, True)
+                            await wait_file(p, isinstance(exc, store.Unreachable))
                         else:
                             at, taken = past
                         continue
@@ -1259,15 +1274,15 @@ async def stream(device: str, after: dt.datetime | None, edge_s: float | None = 
             continue
         try:
             with perf.timed(spent, "decode_ms"):
-                got = await anyio.to_thread.run_sync(fresh, p, after_ms, limiter=threads.MEDIA)
-        except store.Unreachable:
+                # Preserve absence observed by the decoder. A restored file may already
+                # exist again when this coroutine resumes. Never advance past that piece.
+                got = await anyio.to_thread.run_sync(
+                    lambda: fresh(p, after_ms, require_file=edge_s is None), limiter=threads.MEDIA)
+        except (MissingPiece, store.Unreachable) as exc:
             if edge_s is None:
-                await wait_file(p, True)
+                await wait_file(p, isinstance(exc, store.Unreachable))
             else:
                 at, taken = past
-            continue
-        if got is None and edge_s is None and stop > after_ms and gone(p):  # after the read: gone while read, held too
-            await wait_file(p)
             continue
         at, taken = past
         if got is not None:

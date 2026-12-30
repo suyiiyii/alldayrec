@@ -8,6 +8,7 @@ import anyio
 import pytest
 from fastapi import HTTPException
 
+from alldayrec import todo_analysis
 from alldayrec import ask
 from alldayrec import core
 from alldayrec import db
@@ -489,7 +490,7 @@ def test_resummarize_gates_only_ungated_ids_and_preserves_existing_and_restored(
     monkeypatch.setattr(todo_gate, "evaluate", spy_eval)
     monkeypatch.setattr(todo_gate, "run_l0_final", spy_l0)
     monkeypatch.setattr(summary, "complete", fake_complete)
-    monkeypatch.setattr(summaries, "resolve_todos", spy_resolve)
+    monkeypatch.setattr(todo_analysis, "resolve_todos", spy_resolve)
 
     async def run():
         await resummarize(C1)
@@ -567,7 +568,7 @@ def test_off_mode_never_gates_first_summary_or_resummarize(tmp_path, monkeypatch
     monkeypatch.setattr(summaries.split, "due", lambda c: False)
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
     monkeypatch.setattr(todo_gate, "evaluate", spy_gate)
-    monkeypatch.setattr(summaries, "resolve_todos", noop_resolve)
+    monkeypatch.setattr(todo_analysis, "resolve_todos", noop_resolve)
 
     async def run():
         core.queue_summary(db.conversation(C1))
@@ -640,7 +641,7 @@ def test_non_first_keep_resummarize_and_evaluate_tx_guard(tmp_path, monkeypatch)
     monkeypatch.setattr(summaries.split, "due", lambda c: False)
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
     monkeypatch.setattr(summary, "complete", fake_complete)
-    monkeypatch.setattr(summaries, "resolve_todos", noop_resolve)
+    monkeypatch.setattr(todo_analysis, "resolve_todos", noop_resolve)
 
     async def run():
         core.queue_summary(db.conversation(C1), keep=True)
@@ -819,7 +820,7 @@ def test_resummarize_l0_r2_dedups_new_id_against_existing_and_restored_gate(tmp_
     monkeypatch.setattr(summaries.split, "due", lambda c: False)
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
     monkeypatch.setattr(summary, "complete", should_not_call_llm)
-    monkeypatch.setattr(summaries, "resolve_todos", noop_resolve)
+    monkeypatch.setattr(todo_analysis, "resolve_todos", noop_resolve)
 
     async def run():
         await resummarize(C1)
@@ -976,7 +977,7 @@ def test_gate_runs_in_independent_background_task_and_orders_resolve(tmp_path, m
     monkeypatch.setattr(summaries.split, "due", lambda c: False)
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
     monkeypatch.setattr(summary, "complete", slow_gate_complete)
-    monkeypatch.setattr(summaries, "resolve_todos", spy_resolve)
+    monkeypatch.setattr(todo_analysis, "resolve_todos", spy_resolve)
 
     async def run():
         core.queue_summary(db.conversation(C1))
@@ -1146,7 +1147,7 @@ def test_failed_summary_manual_redo_and_auto_retry_both_trigger_gate(tmp_path, m
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
     monkeypatch.setattr(summary, "complete", fake_complete)
     monkeypatch.setattr(todo_gate, "evaluate", spy_evaluate)
-    monkeypatch.setattr(summaries, "resolve_todos", noop_resolve)
+    monkeypatch.setattr(todo_analysis, "resolve_todos", noop_resolve)
     monkeypatch.setattr(anyio, "sleep", fast_sleep)
 
     async def run():
@@ -1173,7 +1174,7 @@ def test_failed_summary_manual_redo_and_auto_retry_both_trigger_gate(tmp_path, m
 def test_background_gate_respects_concurrency_semaphore(tmp_path, monkeypatch):
     """Background Gate tasks per tenant are bounded by TODO_GATE_CONCURRENCY semaphore."""
     t = _setup(tmp_path, mode="shadow")
-    monkeypatch.setattr(summaries, "TODO_GATE_CONCURRENCY", 2)
+    monkeypatch.setattr(todo_analysis, "TODO_GATE_CONCURRENCY", 2)
     t.todo_gate_sem = None
 
     active = 0
@@ -1198,7 +1199,7 @@ def test_background_gate_respects_concurrency_semaphore(tmp_path, monkeypatch):
     async def run():
         async with anyio.create_task_group() as tg:
             for i in range(4):
-                tg.start_soon(summaries._gate_background, {"id": f"c{i}"}, None, False)
+                tg.start_soon(todo_analysis._gate_background, {"id": f"c{i}"}, None, False)
             with anyio.fail_after(2):
                 await two_running.wait()
             # Give any uncapped tasks a chance to enter if the semaphore were missing

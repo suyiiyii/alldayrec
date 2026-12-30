@@ -122,14 +122,14 @@ def test_gone_while_read_is_held(tmp_path, monkeypatch, caplog):
     save(b, wav(tone(1, 10)))
     samples, reads, back = audio.samples, [], []
 
-    def vanish(p):  # b's file goes just before its first read and is back for its third: held twice meanwhile
+    def vanish(p, *args, **kwargs):  # b's file goes just before its first read and is back for its third: held twice meanwhile
         if p["start_ms"] == int(b.timestamp() * 1000):
             reads.append(p)
             if len(reads) == 1:
                 back.append(away(b))
             elif len(reads) == 3:
-                back[0]()  # in the reader's own read, not on the clock: a file back between a read and its check is passed (L5)
-        return samples(p)
+                back[0]()
+        return samples(p, *args, **kwargs)
     monkeypatch.setattr(audio, "samples", vanish)
 
     async def run():
@@ -180,3 +180,47 @@ def test_draft_reader_passes_over_a_gone_file(tmp_path, monkeypatch, whole_s):
         async with reading(edge_s=10 * 3600) as s:
             assert await handed(s, 1, 5) == [b]
     anyio.run(run)
+
+
+@pytest.mark.parametrize("missing", ["before_read", "during_read"])
+def test_restored_before_reader_resumes_keeps_first_piece(tmp_path, monkeypatch, missing):
+    """Force the restore into the gap between the worker observing absence and the reader resuming."""
+    db.open_db(tmp_path / "t.db")
+    monkeypatch.setattr(audio, "GONE_RETRY_S", 0.01)
+    start = hour_ago(3) - dt.timedelta(minutes=3)
+    times = [start + dt.timedelta(minutes=i) for i in range(6)]
+    for i, stamp in enumerate(times):
+        save(stamp, wav(tone(i, 3)))
+    target = int(times[3].timestamp() * 1000)
+    restored = []
+    if missing == "before_read":
+        restore = away(times[3])
+        original = audio.gone
+
+        def gone(p):
+            absent = original(p)
+            if absent and p["start_ms"] == target and not restored:
+                restore()
+                restored.append(True)
+            return absent
+        monkeypatch.setattr(audio, "gone", gone)
+    else:
+        original = audio.read
+
+        def read(p):
+            if p["start_ms"] == target and not restored:
+                restore = away(times[3])
+                try:
+                    return original(p)
+                finally:
+                    restore()
+                    restored.append(True)
+            return original(p)
+        monkeypatch.setattr(audio, "read", read)
+
+    async def run():
+        async with reading() as stream:
+            return await handed(stream, 6, 5, to=times[-1])
+
+    assert anyio.run(run) == times
+    assert restored == [True]

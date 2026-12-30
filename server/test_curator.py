@@ -11,6 +11,8 @@ import anyio
 import numpy as np
 import pytest
 
+from alldayrec import people_analysis
+from alldayrec import todo_analysis
 from alldayrec import __main__ as cli_main
 from alldayrec import core, curator, db, late_merge, recap, resummarize, routes_api, split, summaries, summary, tenant
 from alldayrec.tenant import T
@@ -595,8 +597,8 @@ def test_short_curated_part_under_60s_uses_real_summarize_and_no_resummarize_rac
     monkeypatch.setattr(summary, "call", fake_llm_call)
     monkeypatch.setattr(summaries.ws, "broadcast", lambda msg: anyio.sleep(0))
     monkeypatch.setattr(curator.ws, "broadcast", lambda msg: anyio.sleep(0))
-    monkeypatch.setattr(summaries, "name_hints", lambda c, media: anyio.sleep(0))
-    monkeypatch.setattr(summaries, "resolve_todos", lambda c: anyio.sleep(0))
+    monkeypatch.setattr(people_analysis, "name_hints", lambda c, media: anyio.sleep(0))
+    monkeypatch.setattr(todo_analysis, "resolve_todos", lambda c: anyio.sleep(0))
     monkeypatch.setattr(split, "SPLIT_MIN_S", 0)
 
     async def run():
@@ -801,8 +803,8 @@ def test_curated_highlights_preserved_across_resummarize(store, monkeypatch):
 
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
     monkeypatch.setattr(summaries.ws, "broadcast", lambda msg: anyio.sleep(0))
-    monkeypatch.setattr(summaries, "name_hints", lambda c, media: anyio.sleep(0))
-    monkeypatch.setattr(summaries, "resolve_todos", lambda c: anyio.sleep(0))
+    monkeypatch.setattr(people_analysis, "name_hints", lambda c, media: anyio.sleep(0))
+    monkeypatch.setattr(todo_analysis, "resolve_todos", lambda c: anyio.sleep(0))
     monkeypatch.setattr(split, "SPLIT_MIN_S", 0)
 
     async def run():
@@ -1117,8 +1119,8 @@ def test_live_spans_marked_during_curator_not_overwritten(store, monkeypatch):
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
     monkeypatch.setattr(curator, "curate", fake_curate)
     monkeypatch.setattr(summaries.ws, "broadcast", lambda msg: anyio.sleep(0))
-    monkeypatch.setattr(summaries, "name_hints", lambda c, media: anyio.sleep(0))
-    monkeypatch.setattr(summaries, "resolve_todos", lambda c: anyio.sleep(0))
+    monkeypatch.setattr(people_analysis, "name_hints", lambda c, media: anyio.sleep(0))
+    monkeypatch.setattr(todo_analysis, "resolve_todos", lambda c: anyio.sleep(0))
     monkeypatch.setattr(split, "SPLIT_MIN_S", 0)
 
     async def run():

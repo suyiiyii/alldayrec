@@ -6,7 +6,7 @@ import os
 import time
 from pathlib import Path
 
-from alldayrec import db
+from alldayrec import db, db_connection
 from alldayrec import tenant
 from alldayrec.tenant import T
 
@@ -72,22 +72,37 @@ def conversation_source(c: dict, rows: list[dict] | None = None) -> str | None:
     return next((r["source"] for r in owned if r.get("source")), None)
 
 
-def queue_summary(c: dict, keep: bool = False):
-    """keep: the current summary stays until the new one is written. Only the newest request may replace it.
-    Generations live with the tenant's queue/workers; a restart drops all of them together."""
-    old = db.summary(c["id"]) if keep else None
-    if not old or old["status"] != "done" and not (old.get("title") or old.get("todos") or old.get("curated_highlights")):
-        db.put_summary({"conversation": c["id"], "status": "pending", "error": None})
-    elif old.get("error"):
-        db.put_summary({**old, "error": None})
-    enqueue_summary(c)
+def queue_summary(c: dict, keep: bool = False, *, reason="manual"):
+    """Durable intent even when keeping an existing done summary visible during a redo."""
+    from alldayrec import summary_versions
+    cid = c["id"]
+    with db.tx() as t:
+        old = db.summary(cid) if keep else None
+        if not old or old["status"] != "done" and not (old.get("title") or old.get("todos") or old.get("curated_highlights")):
+            db.put_summary({"conversation": cid, "status": "pending", "error": None}, t)
+        elif old.get("error"):
+            db.put_summary({**old, "error": None}, t)
+        request = summary_versions.request(t, cid, "live" if c.get("via_live") else reason)
+        db_connection.after_commit(t, lambda: enqueue_summary(c, request))
 
 
-def enqueue_summary(c: dict):
-    """Advance the request generation without replacing already-persisted summary content."""
+def enqueue_summary(c: dict, request=None, *, prepared_by=None):
+    """Wake a previously reserved request. Legacy pending rows acquire a version on first use."""
+    cid = c["id"]
+    from alldayrec import summary_versions
+    pending = summary_versions.pending(cid)
+    if prepared_by and (not pending or pending["reason"] != prepared_by):
+        return  # a delayed split wake-up must not take over an intervening user redo
+    if request is not None and (not pending or pending["requested"] != request):
+        return
+    if not pending:
+        with db.tx() as t:
+            request = summary_versions.request(t, cid, "late" if c.get("_late") else "recovery")
+    else:
+        request = pending["requested"]
     generations = T().summary_generations
-    generation = generations[c["id"]] = generations.get(c["id"], 0) + 1
-    T().summaries[0].send_nowait({**c, "_summary_generation": generation})
+    generation = generations[cid] = generations.get(cid, 0) + 1
+    T().summaries[0].send_nowait({**c, "_summary_generation": generation, "_summary_request": request})
 
 
 def all_conversations() -> list[dict]:

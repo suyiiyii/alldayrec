@@ -1139,6 +1139,8 @@ async def curate(
 
     try:
         decision, tool_trace, model_name = await analyze(conv, rows, spans_in)
+    except tenant.TenantDraining:
+        raise
     except Exception as e:
         log.warning("curator %s failed: %r", conv["id"], e)
         return {"applied": False, "action": "error", "error": repr(e)[:200], "parts": [], "cuts": [], "highlights": [], "decision": None}
@@ -1159,6 +1161,7 @@ async def curate(
             "model": model_name,
         }
 
+    await tenant.wait_processing()
     try:
         res = await anyio.to_thread.run_sync(
             lambda: apply_decision(
@@ -1185,7 +1188,7 @@ async def curate(
         from alldayrec import episodes
         await episodes.broadcast_invalidated()
         for p in res["parts"]:
-            enqueue_summary(p)
+            enqueue_summary(p, prepared_by="split")
             await ws.broadcast({"type": "conversation", **p})
         ws.note(f"对话 {conv['start'][11:19]}：已拆出插播片段（共 {len(res['parts'])} 段）", "state")
     elif res["applied"] and res["highlights"] and write_summary_on_no_split:
@@ -1290,6 +1293,8 @@ async def _summarize_parts_inline(parts: list[dict]) -> list[dict]:
         with db.tx() as t:
             res["todos"] = db.preserve_todos(p["id"], old.get("todos") or [], res.get("todos") or [], t)
             db.put_summary(res, t)
+            # Offline backfills finish the split locally; no new online inference on remount.
+            t.execute("UPDATE summary_versions SET status='offline' WHERE conversation=?", (p["id"],))
         done.append({"id": p["id"], "status": res.get("status"), "title": res.get("title")})
     return done
 

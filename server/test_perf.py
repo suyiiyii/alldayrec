@@ -56,6 +56,9 @@ def test_pieces_and_read_out(tmp_path, monkeypatch):
     assert acc == {}, "emptied for the layer's next piece"
     old = (dt.date.today() - dt.timedelta(days=perf.KEEP_DAYS + 1)).isoformat()
     db.conn().execute("INSERT INTO perf_pieces (at, device, layer) VALUES (?, 'LR-P3-TEST', 'final')", (old + "T12:00:00.000",))
+    # A previous lifespan test may have recorded beats in its own tenant's minute.
+    monkeypatch.setattr(perf, "_minute", {"lag": [], "busy": dict.fromkeys(perf.POOLS, 0),
+                                        "waiting": dict.fromkeys(perf.POOLS, 0)})
     monkeypatch.setitem(perf._last, "pruned", "")
     perf.sample(0, 0)  # the minute: its row, and once a day the rows of KEEP_DAYS ago dropped
 

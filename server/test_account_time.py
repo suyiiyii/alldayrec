@@ -6,6 +6,7 @@ import anyio
 import pytest
 from fastapi import HTTPException, Response
 
+from alldayrec import todo_analysis
 from alldayrec import account_time, ask, db, late_merge, mcp_server, recap, routes_api, routes_upload, summaries, tenant, ws
 from test_late_audio import A, D, E1, conv, iso, row, span, store  # noqa: F401
 
@@ -177,12 +178,12 @@ def test_disable_automatic_recap_does_not_disable_reminder_expiry(store, monkeyp
     seed()
     monkeypatch.setattr(summaries, "RECAP_AT", "")
     expired = []
-    monkeypatch.setattr(summaries.todo_auto, "age_out", expired.append)
+    monkeypatch.setattr(todo_analysis.todo_auto, "age_out", expired.append)
     monkeypatch.setattr(recap, "make", lambda day: pytest.fail("disabled"))
     now = dt.datetime.fromisoformat(DAY + "T22:00:00+00:00")
     for _ in range(2):
         anyio.run(summaries.recap_tick, now)
-        summaries.age_out_tick(now)
+        todo_analysis.age_out_tick(now)
     assert expired == [TOMORROW]
 
 
