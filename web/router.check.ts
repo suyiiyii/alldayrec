@@ -77,7 +77,14 @@ try {
   assert.equal(people.query.person, name);
   assert.equal(people.matched[0], router.resolve("/speakers").matched[0]);
   assert.equal(router.resolve(people.fullPath).query.person, name);
-  await router.push("/progress");
+  for (const [path, title] of [
+    ["/me?view=records", "设备与记录"], ["/me?view=language", "网页与 AI 摘要语言"],
+    ["/me", "我的"], ["/connect#ai", "接入 AI"], ["/connect", "连接手机"],
+    ["/record", "网页录音"], ["/progress", "处理进度"],
+  ]) {
+    await router.push(path);
+    assert.equal(document.title, title);
+  }
   await router.push("/device/LR-N4-0001").catch(() => {});
   assert.deepEqual(assigned, ["/device/LR-N4-0001"], "the page is loaded anew at the log's URL");
   // loaded anew and the chunk still fails: no second reload, no loop

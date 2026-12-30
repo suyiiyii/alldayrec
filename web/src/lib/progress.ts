@@ -1,5 +1,5 @@
 import { t } from "../i18n.ts";
-import type { DeviceStatus } from "./api.ts";
+import { caughtUp, type DeviceStatus, type Row } from "./api.ts";
 
 export const showLiveLag = (d: DeviceStatus) => !!d.recording && !d.import_progress;
 
@@ -13,17 +13,19 @@ export const importLine = (d: DeviceStatus) => {
     : "";
 };
 
-// the live page's status line: of the recorders recording now, those transcribing and those standing by for one in
-// the same place (colocate.py), and the slowest captions of those transcribing
-export function recordingNow(ds: DeviceStatus[]) {
-  const rec = ds.filter(showLiveLag);
-  const on = new Set(rec.filter((d) => !d.standby).map((d) => d.device));
-  // one standing by for a recorder that stopped takes over in a minute or two: named, but its lag is from before
-  const spare = rec.filter((d) => d.standby && on.has(d.standby));
-  const lags = rec.flatMap((d) => (on.has(d.device) && d.latency_s != null ? [d.latency_s] : []));
-  return {
-    main: rec.filter((d) => !spare.includes(d)).map((d) => d.device),
-    spare: spare.map((d) => d.device),
-    lag: lags.length ? Math.max(...lags) : null,
-  };
+// Drafts follow speech while finals catch up. Look at the gap to the first draft, not the age
+// of the last final alone. Imports and standby recorders do not supply live captions.
+export function catchingUp(d: DeviceStatus, from: string, rows: Row[]) {
+  if (!from || d.import_progress || d.standby) return false;
+  // A recording pause can put the next draft hours away with very little audio left.
+  if (d.left_s != null && caughtUp(d)) return false;
+  const start = Date.parse(from);
+  let draft = Infinity;
+  for (const r of rows) {
+    if (r.state !== "draft" || r.source !== d.device) continue;
+    const at = Date.parse(r.start);
+    if (at >= start) draft = Math.min(draft, at);
+  }
+  const end = draft === Infinity ? Date.parse(d.received_to ?? "") : draft;
+  return end - start >= 3 * 60_000;
 }

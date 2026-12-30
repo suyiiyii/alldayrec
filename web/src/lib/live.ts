@@ -132,12 +132,12 @@ export function useLive(day: Ref<string>, page = false) {
       lives.value = lives.value.filter((l) => l.device !== m.device).concat(m.live ? [m.live] : []);
     } else if (m.type === "status") status.value = m;
   }
-  const { connected, send } = useSocket((m) => {
+  const { connected, disconnected, send } = useSocket((m) => {
     refresh();
     if (m.type !== "event") pending?.push(m);
     apply(m);
   }, resume);
   useWatch(send, connected, () => live.value, page);
 
-  return { live, shownDay, clock, rows, partials, convs, status, lives, ready, going, connected, doneTo, reload: load };
+  return { live, shownDay, clock, rows, partials, convs, status, lives, ready, going, connected, disconnected, doneTo, reload: load };
 }

@@ -1,6 +1,6 @@
 // node --experimental-strip-types web/socket.check.ts
 import assert from "node:assert/strict";
-import { createRenderer, defineComponent, type Ref } from "vue";
+import { createRenderer, defineComponent } from "vue";
 import { useSocket } from "./src/lib/socket.ts";
 import { useMutation } from "./src/lib/mutation.ts";
 
@@ -63,7 +63,7 @@ try {
     createText: () => ({}), createComment: () => ({}), setText() {}, setElementText() {},
     parentNode: () => null, nextSibling: () => null,
   });
-  let socket!: { connected: Ref<boolean>; send: (message: unknown) => boolean };
+  let socket!: ReturnType<typeof useSocket>;
   let resyncs = 0;
   let messages = 0;
   function mount() {
@@ -78,9 +78,11 @@ try {
   }
   let app = mount();
   const first = Socket.instances[0]!;
+  assert.equal(socket.disconnected.value, false, "opening is not a dropped connection");
   first.open();
   assert.equal(socket.connected.value, true);
   first.close();
+  assert.equal(socket.disconnected.value, true);
   assert.equal(socket.connected.value, false);
   app.unmount();
   advance(20000);
@@ -100,6 +102,7 @@ try {
   advance(1000);
   const third = Socket.instances[2]!;
   third.open();
+  assert.equal(socket.disconnected.value, false);
   assert.equal(resyncs, 1);
   assert.equal(socket.send({ hello: 1 }), true);
   assert.deepEqual(third.sent, ['{"hello":1}']);
@@ -109,6 +112,7 @@ try {
   assert.equal(Socket.instances.length, 4);
   assert.equal(third.readyState, 3);
   assert.equal(third.onmessage, null);
+  assert.equal(socket.disconnected.value, true);
   const fourth = Socket.instances[3]!;
   fourth.open();
   assert.equal(resyncs, 2);

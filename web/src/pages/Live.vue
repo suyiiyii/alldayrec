@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from "vue";
-import { I18nT } from "vue-i18n";
 import { useRoute, useRouter } from "vue-router";
 import AppHeader from "../components/AppHeader.vue";
 import DayPicker from "../components/DayPicker.vue";
@@ -18,7 +17,7 @@ import {
   inSpans,
   hhmm,
   hhmmss,
-  holdLeft,
+  requeueLate,
   labelSuggestions,
   lateBehind,
   type Conversation,
@@ -30,21 +29,21 @@ import { hasNative, inApp, openNative } from "../lib/app";
 import { loadCalendar, localYmd } from "../lib/calendar";
 import { useHeaderFollow } from "../lib/headerFollow";
 import { useLive } from "../lib/live";
-import { recordingNow } from "../lib/progress";
+import { catchingUp } from "../lib/progress";
+import { useMutation } from "../lib/mutation";
+import { toast } from "../lib/toast";
 import { atTarget, convWeights, ownerOf, runsOf } from "../lib/scrub";
 import { speakerLabel } from "../lib/speakers";
 import { loadStars } from "../lib/stars";
 
 // One day at a time (?day=YYYY-MM-DD; none: today, which follows the live stream)
 const GAP_MS = 5 * 60 * 1000; // a quiet stretch this long gets a mark, so conversations separate
-const CATCHUP_MS = 2 * 60 * 1000; // final rows this far short of a device's drafts (or newest audio): a backlog being finalized
 const route = useRoute(),
   router = useRouter();
 const selected = computed(() => route.query.at ? localYmd(String(route.query.at)) : String(route.query.day || ""));
-const { live, rows, partials, convs, status, lives, ready, going, connected, doneTo, reload, shownDay: day, clock } =
+const { live, rows, partials, convs, status, lives, ready, going, disconnected, doneTo, reload, shownDay: day, clock } =
   useLive(selected, true);
 const today = computed(() => clock.value.day);
-const now = computed(() => recordingNow(status.value?.devices ?? []));
 const said = computed(() => new Set(Object.values(partials.value))); // the sentences being said now
 // the summary card while a conversation goes on; with none, the idle card under the captions says what the
 // recorders are doing, the last conversation today and how to start one
@@ -61,56 +60,35 @@ type Item =
   | { k: "row"; key: string; r: Row; media?: boolean }
   | { k: "fold"; key: string; rows: Row[] }
   | { k: "conv"; key: string; c: Conversation }
-  | { k: "gap"; key: string; at: string }
-  | { k: "catchup"; key: string; text: string };
-// Per device, the time between its final rows and its drafts (or, with none, its newest audio): the drafts follow
-// what is said now while a backlog (a phone back after hours offline) is finalized in order, so this time is not lost.
-// Held: the phone still reads older audio off the recorder's card in the background; finals wait for it.
-// An import batch (status.imports) is no backlog of now: 导入录音 shows its progress
-const imported = computed(() => new Set((status.value?.imports ?? []).map((r) => r.device)));
-const catchups = computed(() =>
-  (live.value ? (status.value?.devices ?? []) : []).flatMap((d) => {
-    const from = doneTo(d.device);
-    if (!from || imported.value.has(d.device)) return [];
-    const to =
-      rows.value
-        .filter((r) => r.state === "draft" && r.source === d.device && Date.parse(r.start) >= Date.parse(from))
-        .reduce<string | null>((a, r) => (a && Date.parse(a) < Date.parse(r.start) ? a : r.start), null) ?? d.received_to;
-    if (!to || (!d.hold && +new Date(to) - +new Date(from) <= CATCHUP_MS)) return [];
-    const kb = d.hw?.backlog_kb,
-      eta = d.hold ? d.hw?.backlog_eta_s : d.eta_s;
-    const p = {
-      device: d.device,
-      from: hhmm(from),
-      to: hhmm(to),
-      eta: eta ? t("live.catchup.eta", { n: Math.ceil(eta / 60) }) : "",
-      hold: holdLeft(d),
-      mb: kb ? (kb / 1024).toFixed(kb >= 10240 ? 0 : 1) : "",
-    };
-    const it: Item = {
-      k: "catchup",
-      key: "u" + d.device,
-      text: t(
-        !d.hold
-          ? "live.catchup.plain"
-          : p.hold // the phone went away: what it said of the card's backlog then is out of date
-            ? "live.catchup.held"
-            : kb
-              ? "live.catchup.card"
-              : "live.catchup.phone",
-        p,
-      ),
-    };
-    return [{ s: from, it }];
-  }),
-);
-// a bean with its recording not all on the phone: this page open is likely why it waits (the app reads only live then);
-// late audio on the server, its sentences still to come
-const behind = computed(() =>
-  (live.value ? (status.value?.devices ?? []) : [])
-    .flatMap((d) => [beanBehind(d), lateBehind(d)])
-    .filter(Boolean),
-);
+  | { k: "gap"; key: string; at: string };
+
+const devices = computed(() => (live.value ? (status.value?.devices ?? []) : []));
+const failed = computed(() => devices.value.filter((d) => d.late?.failed?.spans));
+const retry = useMutation();
+function retryFailed() {
+  const targets = failed.value;
+  if (!targets.length) return;
+  void retry.run(async () => {
+    const { requeued } = await requeueLate(targets.length === 1 ? targets[0].device : undefined);
+    toast(t(requeued ? "live.retryStarted" : "live.retryDone"));
+  });
+}
+watch(retry.error, (error) => {
+  if (error) toast(t("live.retryFailed"));
+});
+const notice = computed(() => {
+  if (!live.value) return "";
+  if (disconnected.value) return t("live.reconnecting");
+  if (failed.value.length) return t("live.failed");
+  const imported = new Set(status.value?.imports?.map((r) => r.device));
+  return devices.value.some((d) => !imported.has(d.device) && catchingUp(d, doneTo(d.device), rows.value))
+    ? t("live.catchingUp")
+    : "";
+});
+const behind = computed(() => [
+  ...devices.value.map((d) => beanBehind(d)),
+  lateBehind(devices.value),
+].filter(Boolean));
 const timeline = computed(() => {
   const ev = [
     ...rows.value.map((r) => ({ s: r.start, it: { k: "row", key: "s" + r.id, r } as Item })),
@@ -119,7 +97,6 @@ const timeline = computed(() => {
       it: { k: "row", key: r.id, r } as Item,
     })),
     ...convs.value.map((c) => ({ s: c.end, it: { k: "conv", key: "c" + c.id, c } as Item })),
-    ...catchups.value,
   ].sort((a, b) => Date.parse(a.s) - Date.parse(b.s)); // stable: a divider stays after rows starting at its end
   const out: Item[] = [];
   let lastEnd = 0;
@@ -242,8 +219,7 @@ watch(timeline, async () => {
 const headH = ref(0);
 // the day picker follows the finger (useHeaderFollow) where it has the header's line to itself (a phone, the app:
 // nothing beside it); the header and the summary card under it go up by --lift, and stay put in the first rows of the
-// page. A tap on what is left of the header brings it back (kept while the captions follow), and only that (its status
-// line is a link)
+// page. Tapping the remaining header reveals the picker without intercepting retry.
 const head = useTemplateRef<HTMLElement>("head"),
   aside = useTemplateRef<HTMLElement>("aside");
 const phone = matchMedia("(max-width: 600px)");
@@ -259,7 +235,7 @@ const { show, repaint } = useHeaderFollow(pickerH, pickerH, (h) => {
 });
 watch(aside, repaint, { flush: "post" }); // a conversation starting, the picker out of sight
 function reveal(e: Event) {
-  if (!show()) return;
+  if ((e.target as Element).closest(".status") || !show()) return;
   e.preventDefault();
   e.stopPropagation();
 }
@@ -328,34 +304,12 @@ function jump(start: string, scrub = false) {
       <DayPicker :day="day" @pick="go">
         <button v-if="!live" class="back" @click="go(today)">{{ t("live.backToday") }}</button>
       </DayPicker>
-      <!-- recording or not, on which recorders (one standing by for another in the same place: +1 备用, its name on
-           hover and on the progress page a tap opens), and how far behind their newest sentence came up (each status, every 2 s); the rest is on the
-           progress page -->
-      <RouterLink class="status" to="/progress" :title="t('title.progress')">
-        <template v-if="!connected">{{ t("live.reconnecting") }}</template>
-        <template v-else-if="status">
-          <span v-if="status.recording === false">{{ t("live.notRecording") }}</span>
-          <I18nT
-            v-else
-            keypath="live.recordingLag"
-            tag="span"
-            scope="global"
-            :class="{ bad: (now.lag ?? 0) > 30 }"
-          >
-            <template #d
-              >{{ now.main.join(t("common.list"))
-              }}<small
-                v-if="now.spare.length"
-                :title="t('live.standbyOf', { d: now.spare.join(t('common.list')) })"
-              >
-                {{ t("live.standbyMore", { n: now.spare.length }) }}</small
-              ></template
-            >
-            <template #v>{{ now.lag == null ? "—" : t("common.sec", { n: now.lag }) }}</template>
-          </I18nT>
-        </template>
-        <template v-else>{{ t("live.connecting") }}</template>
-      </RouterLink>
+      <div v-if="notice" class="status" role="status">
+        {{ notice }}
+        <button v-if="!disconnected && failed.length" class="chip" :disabled="retry.busy.value" @click="retryFailed">
+          {{ t(failed.length > 1 ? "live.retryAll" : "common.retry") }}
+        </button>
+      </div>
     </div>
   </AppHeader>
   <!-- any day: the captions large; today, the summary card on top (a phone) or on the right (a wide screen) -->
@@ -398,7 +352,6 @@ function jump(start: string, scrub = false) {
           }}
           <RouterLink :to="'/c/' + it.c.id">{{ convLink(it.c) }}</RouterLink>
         </div>
-        <div v-else-if="it.k === 'catchup'" class="gap">{{ it.text }}</div>
         <div v-else class="gap">— {{ hhmm(it.at) }} —</div>
       </template>
       <div v-for="b in behind" :key="b" class="gap">{{ b }}</div>
@@ -471,14 +424,16 @@ function jump(start: string, scrub = false) {
 
 <style scoped>
 .status {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--muted);
   display: flex;
-  gap: 14px;
-  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
 }
-.status small {
-  margin-left: 4px;
+.status button {
+  color: var(--accent);
+  flex-shrink: 0;
+  min-height: 36px;
 }
 .conv {
   color: var(--accent);

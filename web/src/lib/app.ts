@@ -57,3 +57,10 @@ export const shareAudio = (id: string, fmt: string) => postNative(`share-audio:$
 export type Stage = "connect" | "record" | "speak";
 export const stage = (talked: boolean, recorders: number, app: boolean): Stage | null =>
   talked ? null : recorders ? "speak" : app ? "record" : "connect";
+
+// A modal opened by the app has a native title and back button. An empty title restores
+// the original entry label (in the system language) on return to the initial route.
+const entryPath = globalThis.location?.pathname;
+export function setModalTitle(path: string, title: string) {
+  if (window.top === window.self && hasNative()) postNative("title:" + (path === entryPath ? "" : title));
+}

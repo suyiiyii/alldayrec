@@ -351,7 +351,7 @@ async function copy(c: (typeof CLIENTS)[number]) {
 <template>
   <AppHeader />
   <main>
-    <h1>{{ t("title.connect") }}</h1>
+    <h1>{{ t(route.hash === "#ai" ? "me.ai" : "title.connect") }}</h1>
     <ol class="steps">
       <li v-if="!ourApp" class="card step" :class="{ done: phone }">
         <span class="num"

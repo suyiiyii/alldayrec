@@ -33,7 +33,7 @@
     "people": "人物",
     "person": "人物",
     "device": "设备日志",
-    "record": "AllDayRec 录音",
+    "record": "网页录音",
     "import": "导入录音",
     "connect": "连接手机",
     "terms": "热词和术语"
@@ -123,11 +123,7 @@
       "recording": "{device} 上还有 {n} 分钟录音没传到手机，录音豆停录后补",
       "reading": "{device} 上还有 {n} 分钟录音没传到手机，正在补{eta}"
     },
-    "lateBehind": {
-      "plain": "补传音频转写中：{device} {spans}{eta}",
-      "deferred": "补传音频已收到：{device} {spans}，等当前对话结束后转写",
-      "eta": "，约还要 {n} 分钟"
-    }
+    "lateBehind": "收到约 {n} 分钟离线补传录音，正在整理。"
   },
   "calendar": {
     "convs": "{n} 段对话",
@@ -555,19 +551,16 @@
   },
   "live": {
     "catchup": {
-      "eta": "，约 {n} 分钟",
-      "plain": "正在补齐 {device} {from}–{to} 的录音{eta}",
-      "held": "正在补齐 {device} {from}–{to} 的录音；等录音设备卡里更早的录音，{hold}，之后先定稿已有的录音",
-      "card": "正在补齐 {device} {from}–{to} 的录音；录音设备卡里还有 {mb} MB 录音在后台补传{eta}，补完后定稿接上，实时字幕和分析照常",
-      "phone": "正在补齐 {device} {from}–{to} 的录音；手机还在后台补传{eta}，补完后定稿接上，实时字幕和分析照常"
+      "eta": "，约 {n} 分钟"
     },
     "backToday": "回到今天",
     "reconnecting": "连接断开，重连中…",
-    "notRecording": "未在录音",
-    "recordingLag": "录音中 · {d} · 字幕延迟 {v}",
-    "standbyMore": "+{n} 备用",
-    "standbyOf": "备用：{d}（同处另一台在转写，这台只存音频）",
-    "connecting": "连接中…",
+    "catchingUp": "正在补齐之前的录音，文字会陆续显示。",
+    "failed": "有录音转写失败。",
+    "retryAll": "全部重试",
+    "retryStarted": "正在重新转写",
+    "retryDone": "已没有需要重试的录音",
+    "retryFailed": "重试没有成功，请稍后再试。",
     "convEnd": "对话 {from}–{to} 结束 · 参与 {who} · {n} 句 ·",
     "idle": "现在没有进行中的对话",
     "idleWear": "戴上录音设备开口说话，字幕会实时出现在这里",
@@ -668,7 +661,8 @@
     "todosNone": "查看往期约定和已收起的记录",
     "connect": "连接手机",
     "connectSub": "用 App 扫码登录这台服务器",
-    "progress": "处理进度",
+    "records": "设备与记录",
+    "advanced": "高级",
     "progressSub": "转写和摘要做到哪了，AI 调用和系统日志",
     "ai": "接入 AI",
     "aiSub": "接入 ChatGPT、Grok Bot 等网页 AI，或 Claude Code、Codex、Cursor 等本地助手",
@@ -676,8 +670,8 @@
     "recordSub": "没有 App 时，用浏览器的麦克风或蓝牙录音设备录",
     "import": "导入录音",
     "importSub": "把手机或录音笔里的录音文件转写进时间线",
-    "lang": "语言 · Language",
-    "langSub": "界面，和 AI 写的摘要、回顾、回答",
+    "lang": "网页与 AI 摘要语言",
+    "langSub": "仅更改网页和 AI 摘要的语言，App 原生界面跟随系统。",
     "about": "关于",
     "version": "服务器版本 {commit}",
     "engine": "识别引擎 {engine}",
@@ -708,7 +702,7 @@
     "groupDevices": "设备与采集",
     "groupRecords": "记录与记忆",
     "groupData": "数据与偏好",
-    "groupGeneral": "通用",
+    "groupGeneral": "设置",
     "connected": "已连接 · 服务器版本 {commit}",
     "unreachable": "连不上服务器",
     "memorySub": "从对话里整理的事实、决定和项目，附出处",

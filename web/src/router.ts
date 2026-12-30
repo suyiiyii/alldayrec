@@ -1,7 +1,7 @@
 import { watch } from "vue";
 import { createRouter, createWebHashHistory, createWebHistory } from "vue-router";
 import { i18n, t } from "./i18n";
-import { inApp } from "./lib/app";
+import { inApp, setModalTitle } from "./lib/app";
 import { personPage } from "./lib/people";
 import { toast } from "./lib/toast";
 
@@ -18,7 +18,12 @@ export const router = createRouter({
       meta: { title: "title.timeline" },
     },
     { path: "/live", component: () => import("./pages/Live.vue"), meta: { title: "title.live" } },
-    { path: "/me", component: () => import("./pages/Me.vue"), meta: { title: "title.me" } },
+    {
+      path: "/me",
+      component: () => import("./pages/Me.vue"),
+      props: (route) => ({ view: route.query.view }),
+      meta: { title: "title.me" },
+    },
     {
       path: "/todos",
       component: () => import("./pages/Todos.vue"),
@@ -86,10 +91,18 @@ export const router = createRouter({
     { path: "/terms", component: () => import("./pages/Terms.vue"), meta: { title: "title.terms" } },
   ],
 });
+router.beforeEach((to) => {
+  if (to.path === "/me") {
+    if (to.query.view === "records") to.meta.title = "me.records";
+    if (to.query.view === "language") to.meta.title = "me.lang";
+  }
+  if (to.path === "/connect" && to.hash === "#ai") to.meta.title = "me.ai";
+});
 // meta.title: the page's title in locales/*.json, again when the language changes
 const title = () => {
   const k = router.currentRoute.value.meta.title as string | undefined;
   document.title = k ? t(k) : "AllDayRec";
+  if (inApp && k) setModalTitle(router.currentRoute.value.path, document.title);
 };
 router.afterEach(title);
 // A page's chunk that a deploy since this page loaded removed (each build empties dist): a 404, and the tap did
