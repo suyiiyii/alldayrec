@@ -35,6 +35,7 @@ from alldayrec import sounds
 from alldayrec import summary
 from alldayrec import tenant
 from alldayrec import time_protocol
+from alldayrec import voiceprint_backfill
 from alldayrec import ws
 from test_backlog import PIECE_S, SR, hear, rig, tone, wav
 
@@ -578,8 +579,9 @@ def test_pipelines_side_by_side(tmp_path, monkeypatch):
                        wav(np.concatenate([silence[:10 * SR], tone(i, 3), silence[13 * SR:]])), "audio/wav")
         async with anyio.create_task_group() as tg:
             tg.start_soon(device_pipeline.pipeline, DEV)
+            tg.start_soon(voiceprint_backfill.loop)
             for _ in range(120):
-                if len(finals()) >= 2:
+                if len(finals()) >= 2 and not db.has_pending_voiceprints(DEV, "", "~"):
                     break
                 await anyio.sleep(0.5)
             dias[t.id] = list(t.dias)

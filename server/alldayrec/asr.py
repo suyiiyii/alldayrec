@@ -163,9 +163,12 @@ async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=
         else:
             await tenant.wait_processing()
         def mark(gs, name=name):
+            sent_ms = len(xs) / squeeze.MS
             marked = []
             for g in gs:
-                seg = alignment.prepare(g, len(xs) / squeeze.MS, spans)
+                seg = alignment.prepare(g, sent_ms, spans)
+                if float(g.get("start_ms", 0)) >= sent_ms:
+                    seg["_past_end"] = True
                 seg["engine"] = name
                 seg["_asr_model"] = _model(name, g)
                 seg.pop("_file_model", None)

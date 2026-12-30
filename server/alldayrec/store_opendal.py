@@ -102,7 +102,7 @@ def _raise_mapped(method: str, key: str, exc: Exception):
     if isinstance(exc, CONFLICT_ERRORS):
         raise store.Conflict(f"object store: {method} {key}: HTTP 412 {detail}") from None
     if isinstance(exc, oex.NotFound):
-        raise store.Unreachable(f"object store unreachable: {method} {key}: HTTP 404 {detail}") from None
+        raise store.MissingObject(f"object store unreachable: {method} {key}: HTTP 404 {detail}") from None
     raise store.Unreachable(f"object store unreachable: {method} {key}: {detail}") from None
 
 
@@ -113,7 +113,7 @@ def _raise_file_oserror(method: str, key: str, exc: OSError):
     if first.startswith(_CONFLICT_PREFIXES):
         raise store.Conflict(f"object store: {method} {key}: HTTP 412 {detail}") from None
     if first.startswith("NotFound"):
-        raise store.Unreachable(f"object store unreachable: {method} {key}: HTTP 404 {detail}") from None
+        raise store.MissingObject(f"object store unreachable: {method} {key}: HTTP 404 {detail}") from None
     raise store.Unreachable(f"object store unreachable: {method} {key}: {detail}") from None
 
 

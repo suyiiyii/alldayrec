@@ -22,6 +22,7 @@ from alldayrec import db
 from alldayrec import device_pipeline
 from alldayrec import infer_server
 from alldayrec import threads
+from alldayrec import voiceprint_backfill
 from test_backlog import DEVICE, PIECE_S, SR, heard, rig, save, tone, wav
 from test_compute import TOKEN, bound, serve
 
@@ -53,39 +54,52 @@ def fast_retries(monkeypatch, tries: int = 3):
     monkeypatch.setattr(device_pipeline, "FINAL_RETRY_S", 0.05)
     monkeypatch.setattr(device_pipeline, "FINAL_SAMPLE_ERROR_TRIES", tries)
     monkeypatch.setattr(device_pipeline, "FINAL_SAMPLE_ERROR_BACKOFF_S", (0.05, 0.2))
+    monkeypatch.setattr(voiceprint_backfill, "POLL_INTERVAL_S", 0.05)
+    monkeypatch.setattr(voiceprint_backfill, "RETRY_BACKOFF_S", (0.05, 0.2))
+    monkeypatch.setattr(voiceprint_backfill, "SAMPLE_ERROR_TRIES", tries)
+    monkeypatch.setattr(voiceprint_backfill, "SAMPLE_ERROR_BACKOFF_S", (0.05, 0.2))
 
 
 async def run_until_done(timeout_s: float = 30.0):
     async with anyio.create_task_group() as tg:
         tg.start_soon(device_pipeline.pipeline, DEVICE)
+        tg.start_soon(voiceprint_backfill.loop)
         with anyio.fail_after(timeout_s):
-            while db.kv(f"end_at:{DEVICE}"):
-                await anyio.sleep(0.1)
+            while db.kv(f"end_at:{DEVICE}") or db.has_pending_voiceprints(DEVICE, "", "~"):
+                await anyio.sleep(0.05)
         tg.cancel_scope.cancel()
 
 
 @pytest.mark.parametrize("status", [400, 413, 422])
 def test_sample_error_in_embed_degrades_without_repeating_asr(tmp_path, monkeypatch, caplog, status):
-    """Piece 0 hits HTTP 400/413/422 in embed: ASR runs once, embed retries up to FINAL_SAMPLE_ERROR_TRIES with
-    exponential backoff, then piece 0 commits its ASR text as S? and piece 1 commits normally with S1."""
-    asr_calls, embed_calls, waits = [], [], []
-    real_sleep = anyio.sleep
-
-    async def recording_sleep(delay):
-        if delay not in (0.1, 0.25, 1, 2):
-            waits.append(delay)
-        await real_sleep(min(delay, 0.05))
+    """Piece 0 hits HTTP 400/413/422 in async voiceprint embed: ASR runs once and commits text immediately,
+    backfill retries piece 0 up to SAMPLE_ERROR_TRIES with exact 10 -> 20 s exponential backoff on next_at,
+    then skips piece 0 without blocking piece 1 (which labels as S1)."""
+    asr_calls, embed_calls, recorded_delays = [], [], []
 
     async def engine(x, partial=None):
-        segs = heard(x)
+        segs = [{**g, "speaker": None} for g in heard(x)]
         asr_calls.append([g["text"] for g in segs])
         return segs
 
     rig(tmp_path, monkeypatch, engine)
-    monkeypatch.setattr(device_pipeline, "FINAL_SAMPLE_ERROR_TRIES", 3)
-    monkeypatch.setattr(device_pipeline, "FINAL_SAMPLE_ERROR_BACKOFF_S", (10.0, 60.0))
-    monkeypatch.setattr(device_pipeline, "FINAL_RETRY_S", 10.0)
-    monkeypatch.setattr(anyio, "sleep", recording_sleep)
+    monkeypatch.setattr(voiceprint_backfill, "POLL_INTERVAL_S", 0.05)
+    monkeypatch.setattr(voiceprint_backfill, "SAMPLE_ERROR_TRIES", 3)
+    monkeypatch.setattr(voiceprint_backfill, "SAMPLE_ERROR_BACKOFF_S", (10.0, 60.0))
+
+    real_schedule = voiceprint_backfill._schedule_retry
+
+    def capture_schedule(t, device, sentence_id, job_version, tries, delay_s, reason):
+        recorded_delays.append((sentence_id, tries, delay_s, reason))
+        # Record real 10/20s delay above, then persist tiny wait so test completes quickly.
+        ok = real_schedule(t, device, sentence_id, job_version, tries, delay_s, reason)
+        t.execute(
+            "UPDATE voiceprint_jobs SET next_at = ? WHERE device = ? AND sentence_id = ? AND job_version = ?",
+            (time.time() + 0.02, device, sentence_id, int(job_version)),
+        )
+        return ok
+
+    monkeypatch.setattr(voiceprint_backfill, "_schedule_retry", capture_schedule)
 
     def bad_on_piece0(y):
         idx = tone_idx(y)
@@ -103,18 +117,26 @@ def test_sample_error_in_embed_degrades_without_repeating_asr(tmp_path, monkeypa
 
     rows = db.sentences(core.iso(t0), core.iso(t0 + dt.timedelta(seconds=3 * PIECE_S)), source=DEVICE)
     assert [r["text"] for r in rows] == ["0", "1", "2", "3"], rows
-    assert [r["speaker"] for r in rows[:2]] == ["S?", "S?"], "piece 0 degraded to S?"
+    assert [r["speaker"] for r in rows[:2]] == ["S?", "S?"], "piece 0 skipped on sample error, keeping ASR text"
     assert rows[3]["speaker"] == "S1", f"piece 1 must label normally: {rows}"
     assert asr_calls.count(["0", "1"]) == 1 and asr_calls.count(["2", "3"]) == 1, f"paid ASR must not repeat: {asr_calls}"
-    assert embed_calls.count(0) == 3 and embed_calls.count(2) == 1 and embed_calls.count(3) == 1, embed_calls
-    assert waits == [10.0, 20.0], f"expected doubling backoff 10 -> 20, got {waits}"
-    assert any(f"HTTP {status}" in m and "S?" in m for m in caplog.messages), caplog.messages
+    assert embed_calls.count(0) == 3 and embed_calls.count(1) == 3 and embed_calls.count(2) == 1 and embed_calls.count(3) == 1, embed_calls
+    row0_delays = [d for sid, _, d, _ in recorded_delays if sid == rows[0]["id"]]
+    row1_delays = [d for sid, _, d, _ in recorded_delays if sid == rows[1]["id"]]
+    assert row0_delays == [10.0, 20.0], f"expected doubling backoff 10 -> 20 for row 0, got {row0_delays}"
+    assert row1_delays == [10.0, 20.0], f"expected doubling backoff 10 -> 20 for row 1, got {row1_delays}"
+    jobs = {r["sentence_id"]: (r["status"], r["reason"], r["tries"]) for r in db.conn().execute("SELECT sentence_id, status, reason, tries FROM voiceprint_jobs")}
+    assert jobs[rows[0]["id"]] == ("skipped", f"sample_error:HTTP {status}", 2)
+    assert jobs[rows[1]["id"]] == ("skipped", f"sample_error:HTTP {status}", 2)
+    assert jobs[rows[2]["id"]] == ("done", None, 0)
+    assert jobs[rows[3]["id"]] == ("done", None, 0)
+    assert any(f"HTTP {status}" in m for m in caplog.messages), caplog.messages
 
 
 def test_sample_error_end_to_end_via_infer_server_422(tmp_path, monkeypatch):
-    """Full HTTP path (infer_server -> compute.Remote -> voices -> device_pipeline): infer_server returns 422
+    """Full HTTP path (infer_server -> compute.Remote -> voiceprint_backfill): infer_server returns 422
     (InvalidArgument) for piece 0's samples and 200 for piece 1; paid ASR runs once per piece, infer_server is not
-    marked down, piece 0 degrades to S? and piece 1 labels as S1."""
+    marked down, piece 0 is skipped after 3 tries keeping ASR text, and piece 1 labels as S1."""
     asr_calls, server_calls = [], []
     unit = np.eye(192, dtype=np.float32)[1]
 
@@ -137,7 +159,7 @@ def test_sample_error_end_to_end_via_infer_server_422(tmp_path, monkeypatch):
         r = compute.Remote(f"http://127.0.0.1:{sock.getsockname()[1]}", TOKEN, 5.0)
 
         async def engine(x, partial=None):
-            segs = heard(x)
+            segs = [{**g, "speaker": None} for g in heard(x)]
             asr_calls.append([g["text"] for g in segs])
             return segs
 
@@ -156,17 +178,17 @@ def test_sample_error_end_to_end_via_infer_server_422(tmp_path, monkeypatch):
     assert [row["text"] for row in rows] == ["0", "1", "2", "3"], rows
     assert [row["speaker"] for row in rows[:2]] == ["S?", "S?"] and rows[3]["speaker"] == "S1", rows
     assert asr_calls.count(["0", "1"]) == 1 and asr_calls.count(["2", "3"]) == 1, asr_calls
-    assert server_calls.count(0) == 3 and server_calls.count(2) == 1 and server_calls.count(3) == 1, server_calls
-    assert r.down_seconds() == 0 and compute.CALLS["embed", "error"] == 3
+    assert server_calls.count(0) == 3 and server_calls.count(1) == 3 and server_calls.count(2) == 1 and server_calls.count(3) == 1, server_calls
+    assert r.down_seconds() == 0 and compute.CALLS["embed", "error"] == 6
 
 
 def test_sample_error_in_segment_degrades_without_repeating_asr(tmp_path, monkeypatch):
-    """Piece 0 hits HTTP 413 inside turns()/segment() during split_speakers: ASR runs once, retried up to limit,
-    then degraded to S? with text kept; piece 1 commits normally with S1."""
+    """Decoupled 1:1 async voiceprint backfill never calls /segment on the fast primary path or 1:1 backfill,
+    so a broken /segment endpoint neither stalls finalization nor repeats paid ASR."""
     asr_calls, seg_calls = [], []
 
     async def engine(x, partial=None):
-        segs = heard(x)
+        segs = [{**g, "speaker": None} for g in heard(x)]
         asr_calls.append([g["text"] for g in segs])
         for g in segs:
             mid = (g["start_ms"] + g["end_ms"]) // 2
@@ -184,9 +206,7 @@ def test_sample_error_in_segment_degrades_without_repeating_asr(tmp_path, monkey
     def bad_turns(x, a, b):
         idx = tone_idx(x[int(a * SR):int(b * SR)])
         seg_calls.append(idx)
-        if idx in (0, 1):
-            raise http_error(413, "/segment")
-        return []
+        raise http_error(413, "/segment")
 
     monkeypatch.setitem(core.state, "turns", bad_turns)
     t0 = dt.datetime.fromtimestamp(round(time.time()) - 600)
@@ -195,9 +215,9 @@ def test_sample_error_in_segment_degrades_without_repeating_asr(tmp_path, monkey
 
     rows = db.sentences(core.iso(t0), core.iso(t0 + dt.timedelta(seconds=3 * PIECE_S)), source=DEVICE)
     assert [r["text"] for r in rows] == ["0!", "1!", "2!", "3!"], rows
-    assert [r["speaker"] for r in rows[:2]] == ["S?", "S?"] and rows[3]["speaker"] == "S1", rows
+    assert all(r["speaker"] == "S1" for r in rows), rows
     assert asr_calls.count(["0", "1"]) == 1 and asr_calls.count(["2", "3"]) == 1, asr_calls
-    assert seg_calls.count(0) == 3 and seg_calls.count(2) == 1 and seg_calls.count(3) == 1, seg_calls
+    assert seg_calls == [], seg_calls
 
 
 def test_local_onnx_invalid_argument_degrades(tmp_path, monkeypatch):
@@ -205,7 +225,7 @@ def test_local_onnx_invalid_argument_degrades(tmp_path, monkeypatch):
     asr_calls, embed_calls = [], []
 
     async def engine(x, partial=None):
-        segs = heard(x)
+        segs = [{**g, "speaker": None} for g in heard(x)]
         asr_calls.append([g["text"] for g in segs])
         return segs
 
@@ -227,7 +247,7 @@ def test_local_onnx_invalid_argument_degrades(tmp_path, monkeypatch):
     rows = db.sentences(core.iso(t0), core.iso(t0 + dt.timedelta(seconds=3 * PIECE_S)), source=DEVICE)
     assert [r["text"] for r in rows] == ["0", "1", "2", "3"], rows
     assert [r["speaker"] for r in rows[:2]] == ["S?", "S?"] and rows[3]["speaker"] == "S1", rows
-    assert asr_calls.count(["0", "1"]) == 1 and embed_calls.count(0) == 2
+    assert asr_calls.count(["0", "1"]) == 1 and embed_calls.count(0) == 2 and embed_calls.count(1) == 2
 
 
 def test_sample_error_before_asr_segs_keeps_retrying(tmp_path, monkeypatch):

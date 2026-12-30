@@ -10,6 +10,7 @@ import numpy as np
 from alldayrec import core
 from alldayrec import db
 from alldayrec import device_pipeline
+from alldayrec import voiceprint_backfill
 from alldayrec.segmenter import Segmenter
 from test_backlog import DEVICE, SR, hear, heard, rig, save, st, tone, wav
 
@@ -105,6 +106,8 @@ def replay(tmp_path, monkeypatch, t0: dt.datetime, conc: int, asr_s: float, vad_
                     break
                 await anyio.sleep(0.1)
             tg.cancel_scope.cancel()
+        while await voiceprint_backfill.process_pending_once(device=DEVICE):
+            pass
     anyio.run(run)
     c = db.conn()
     return ([tuple(r) for r in c.execute("SELECT start_ms, end_ms, layer FROM processed_audio WHERE device = ? ORDER BY start_ms", (DEVICE,))],

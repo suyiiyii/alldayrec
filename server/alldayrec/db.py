@@ -463,9 +463,82 @@ def replace_sentences(c: sqlite3.Connection, lo: str, hi: str, rows: list[dict],
     # their voiceprints, by row (db seg_emb's rule): a joined row's later segments can start at hi or after (a shorter
     # pass now), another row's can start in this one's span
     c.executemany("DELETE FROM seg_emb WHERE sentence = ? AND device = ? AND sentence_start = ?", gone)
+    c.execute("DELETE FROM voiceprint_jobs WHERE device = ? AND sentence_start >= ? AND sentence_start < ?", (source, lo, hi))
     protected = c.execute("SELECT id, start, end FROM sentences WHERE source = ? AND late = 1 AND start < ? AND end > ?", (source, hi, lo)).fetchall()
     return [None if any(p["id"] == r["id"] or p["start"] < r["end"] and p["end"] > r["start"] for p in protected)
             else insert_sentences(c, [r])[0] for r in rows]
+
+
+def enqueue_voiceprint_jobs(
+    c: sqlite3.Connection,
+    device: str,
+    rows: list[dict],
+    ids: list[int | None],
+    engine_speakers: list[str | None] | None = None,
+    *,
+    allow_owner: bool = True,
+    piece_key: str | None = None,
+    session_ids: list[int | None] | None = None,
+    segments_by_row: list[list[dict]] | None = None,
+) -> int:
+    """Persist pending async voiceprint backfill jobs with unique monotonic job_version per row."""
+    now_iso = dt.datetime.now().isoformat(timespec="seconds")
+    engs = engine_speakers if engine_speakers is not None else [None] * len(rows)
+    sids = session_ids if session_ids is not None else [None] * len(rows)
+    segs_list = segments_by_row if segments_by_row is not None else [None] * len(rows)
+    owner_flag = 1 if allow_owner else 0
+    items = []
+    for r, rid, eng, sid_val, segs in zip(rows, ids, engs, sids, segs_list):
+        if rid is None or not r.get("id"):
+            continue
+        ver = bump_kv("voiceprint_job_seq", c)
+        seg_json = json.dumps(segs, ensure_ascii=False, separators=(",", ":")) if segs else None
+        items.append((
+            device,
+            r["id"],
+            rid,
+            r["start"],
+            r["end"],
+            r.get("speaker"),
+            eng,
+            piece_key,
+            sid_val,
+            seg_json,
+            owner_flag,
+            ver,
+            "pending",
+            0,
+            0.0,
+            None,
+            now_iso,
+            now_iso,
+        ))
+    if not items:
+        return 0
+    c.executemany(
+        "INSERT OR REPLACE INTO voiceprint_jobs "
+        "(device, sentence_id, sentence_rowid, sentence_start, sentence_end, initial_speaker, engine_speaker, "
+        "piece_key, session_id, segments, allow_owner, job_version, status, tries, next_at, reason, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        items,
+    )
+    return len(items)
+
+
+def has_pending_voiceprints(device: str | None, start: str, end: str, c: sqlite3.Connection | None = None) -> bool:
+    """Return True if any finalized sentence in [start, end] for device is still pending async voiceprint backfill."""
+    con = c or conn()
+    if device is None:
+        row = con.execute(
+            "SELECT 1 FROM voiceprint_jobs WHERE status = 'pending' AND sentence_start >= ? AND sentence_start <= ? LIMIT 1",
+            (start, end),
+        ).fetchone()
+    else:
+        row = con.execute(
+            "SELECT 1 FROM voiceprint_jobs WHERE device = ? AND status = 'pending' AND sentence_start >= ? AND sentence_start <= ? LIMIT 1",
+            (device, start, end),
+        ).fetchone()
+    return row is not None
 
 
 def ms(s: str) -> int:
@@ -481,14 +554,15 @@ def seconds(r: dict) -> float:
     return (dt.datetime.fromisoformat(r["end"]) - dt.datetime.fromisoformat(r["start"])).total_seconds()
 
 
-def put_seg_embs(c: sqlite3.Connection, source: str, rows: list[dict], ids: list[int | None], embs: list[tuple]) -> bool:
+def put_seg_embs(c: sqlite3.Connection, source: str, rows: list[dict], ids: list[int | None], embs: list[tuple], *, decision=None) -> bool:
     """A pass's voiceprints (device_pipeline.seg_embs: each with its row's place in the pass's rows) beside the rows
     replace_sentences put in (ids: what it returned), none for a row it did not. False: none written (logged, a key
     already there too); the rows stay, for the voiceprints are only beside them."""
     from alldayrec import voiceprints
-    if not tenant.T().seg_emb or not voiceprints.policy_allows_others():  # raw segments can include anyone
+    others_ok = voiceprints.policy_allows_others() if decision is None else (voiceprints._allowed(decision) and decision.allow_other)
+    if not tenant.T().seg_emb or not others_ok:  # raw segments can include anyone
         return False
-    cutoff = voiceprints.extraction_cutoff_ms()
+    cutoff = voiceprints.extraction_cutoff_ms(decision=decision)
     c.execute("SAVEPOINT seg_emb")
     try:
         c.executemany("INSERT INTO seg_emb VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2667,10 +2741,11 @@ def apart() -> set[tuple[str, str]]:
     return {(r[0], r[1]) for r in conn().execute("SELECT voice, grp FROM apart")}
 
 
-def people() -> dict[str, tuple[int, np.ndarray]]:
+def people(decision=None) -> dict[str, tuple[int, np.ndarray]]:
     """name: (sentences that taught it, its voiceprints k x dim: bank.samples; not made yet for these n: the mean)."""
     from alldayrec import voiceprints
-    if not voiceprints.policy_allows_others():
+    others_ok = voiceprints.policy_allows_others() if decision is None else (voiceprints._allowed(decision) and decision.allow_other)
+    if not others_ok:
         return {}
     # The sweeper can lag. Never match a legacy cache still containing an expired vote.
     excluded = voiceprints.expired_sources("other")
@@ -3644,6 +3719,13 @@ def delete_conversation(conv_id: str) -> dict | None:
             search_index.delete_sentences(t, sent_rowids)
             rid_ph = ",".join("?" * len(sent_rowids))
             counts["sentences"] = t.execute(f"DELETE FROM sentences WHERE rowid IN ({rid_ph})", sent_rowids).rowcount
+            sent_ids = [r["id"] for r in sent_rows if r["id"]]
+            if sent_ids:
+                sid_ph = ",".join("?" * len(sent_ids))
+                t.execute(
+                    f"DELETE FROM voiceprint_jobs WHERE (? IS NULL OR device = ?) AND sentence_id IN ({sid_ph})",
+                    [device, device, *sent_ids],
+                )
         else:
             counts["sentences"] = 0
         counts["drafts"] = t.execute(

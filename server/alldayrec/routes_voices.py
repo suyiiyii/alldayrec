@@ -46,6 +46,8 @@ async def voices_loop():
         for c in convs:
             if c["start"] < since or c["id"] in seen or c["end"] <= cleared_at:
                 continue
+            if db.has_pending_voiceprints(c.get("device"), c["start"], c["end"]):
+                continue
             if generation != voiceprints.clear_generation() or not voiceprints.policy_allows_others():
                 break
             revision = db.kv(f"conversation_revision:{c['id']}")
