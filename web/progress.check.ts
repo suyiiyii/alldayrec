@@ -1,7 +1,7 @@
 // node --experimental-strip-types progress.check.ts: historical imports have audio progress, live recorders lag.
 import assert from "node:assert/strict";
 import { createServer } from "vite-plus";
-import { h, nextTick } from "vue";
+import { h, nextTick, ref } from "vue";
 import { compilePage, node, renderer, text, type Node } from "./checkPage.ts";
 import { i18n } from "./src/i18n.ts";
 import { caughtUp, delayed, type DeviceStatus, type Row } from "./src/lib/api.ts";
@@ -432,6 +432,34 @@ try {
   assert.deepEqual((await at("?view=saved")).rows, ["me.stars", "me.reports"]);
   assert.deepEqual(some((await at("?view=devices")).rows), []);  // the device cards only
   assert.ok((await at("")).rows.includes("me.advanced"));
+  // each view asks for its own parts only: the devices' refusal is no toast over the starred sentences
+  const { toasted } = await server.ssrLoadModule("/src/lib/toast.ts");
+  const calm = toasted.n;
+  globalThis.fetch = async (input) => {
+    asked.push(String(input));
+    return String(input).startsWith("/api/devices") ? new Response("", { status: 503 }) : okFetch(input);
+  };
+  const all = ["/api/devices", "/api/todos/due", "/api/reports", "/api/stars", "/api/audio-retention", "/api/voiceprints/state"];
+  const came = () => all.filter((p) => asked.some((path) => path.startsWith(p)));
+  const viewed = ref("saved");
+  asked.length = 0;
+  const switching = renderer.createApp({ render: () => h(MePage, { view: viewed.value }) });
+  switching.component("RouterLink", link);
+  switching.mount(node("root"));
+  await tick();
+  assert.deepEqual(came(), ["/api/reports", "/api/stars"]);
+  sockets.at(-1)!.onopen!(); // a reconnect: nothing of another view either
+  await tick();
+  assert.ok(!came().includes("/api/devices"));
+  assert.equal(toasted.n, calm);
+  for (const [view, parts] of [["language", []], ["devices", ["/api/devices"]], ["records", ["/api/devices", "/api/todos/due"]]] as const) {
+    asked.length = 0;
+    viewed.value = view; // what it lacks is asked for now, what came is not again
+    await tick();
+    assert.deepEqual(came(), parts, view);
+  }
+  assert.ok(toasted.n > calm);
+  switching.unmount();
 } finally {
   await server.close();
 }

@@ -2,6 +2,7 @@
 // diagnostics, updates and the app itself. The account is on account_page.dart. Each switch takes effect at once.
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'account_auth.dart';
@@ -24,7 +25,7 @@ class SettingsPage extends StatefulWidget {
   final ValueChanged<String> onLanguage;
   final VoidCallback onCheckUpdate;
   final void Function(String title, String path) onWeb;  // opens a page of the server
-  final Widget? privacyExtra;  // a managed provider's own, under 隐私与数据
+  final Widget? Function(ValueListenable<bool> clearing)? privacyExtra;  // a managed provider's own, under 隐私与数据
   const SettingsPage({
     super.key,
     required this.settings,
@@ -56,7 +57,7 @@ class _SettingsPageState extends State<SettingsPage> {
   AudioRetentionState? _retention;
   bool _retentionBusy = false;
   bool _voiceprintsSupported = false;
-  bool _clearingVoiceprints = false;
+  final _clearing = ValueNotifier(false);  // the voiceprints; the provider's section follows it
 
   @override
   void initState() {
@@ -75,6 +76,12 @@ class _SettingsPageState extends State<SettingsPage> {
         if (mounted) setState(() => telemetryLoading = false);
       });
     }
+  }
+
+  @override
+  void dispose() {
+    _clearing.dispose();
+    super.dispose();
   }
 
   Future<void> _setArchive(bool on) async {
@@ -131,17 +138,17 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
-  /// Both, or on a retry the one that is missing.
+  /// Both, or on a retry the one that is missing: one that was there may have been changed meanwhile, and stays.
   Future<void> _load() async {
     final results = await Future.wait<Object?>([
-      if (_retention == null) widget.privacyApi.fetchAudioRetention(widget.settings, adapter: widget.adapter) else Future.value(_retention),
-      if (_voiceprintsSupported) Future.value(true) else widget.privacyApi.supportsVoiceprintClear(widget.settings, adapter: widget.adapter),
+      if (_retention == null) widget.privacyApi.fetchAudioRetention(widget.settings, adapter: widget.adapter) else Future.value(),
+      if (_voiceprintsSupported) Future.value() else widget.privacyApi.supportsVoiceprintClear(widget.settings, adapter: widget.adapter),
     ]);
     if (!mounted) return;
     setState(() {
       _loading = false;
-      _retention = results[0] as AudioRetentionState?;
-      _voiceprintsSupported = results[1] == true;
+      _retention ??= results[0] as AudioRetentionState?;
+      _voiceprintsSupported |= results[1] == true;
     });
   }
 
@@ -181,7 +188,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _confirmAndClearVoiceprints() async {
-    if (_clearingVoiceprints) return;
+    if (_clearing.value) return;
     final l = AppLocalizations.of(context);
     final messenger = ScaffoldMessenger.of(context);
     final confirmed = await showDialog<bool>(
@@ -201,7 +208,7 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
     );
     if (confirmed != true || !mounted) return;
-    setState(() => _clearingVoiceprints = true);
+    setState(() => _clearing.value = true);
     try {
       await widget.privacyApi.clearVoiceprints(widget.settings, adapter: widget.adapter);
       if (!mounted) return;
@@ -210,7 +217,7 @@ class _SettingsPageState extends State<SettingsPage> {
       if (!mounted) return;
       messenger.showSnackBar(SnackBar(content: Text(l.clearVoiceprintsFailed), behavior: SnackBarBehavior.floating));
     } finally {
-      if (mounted) setState(() => _clearingVoiceprints = false);
+      if (mounted) setState(() => _clearing.value = false);
     }
   }
 
@@ -224,7 +231,7 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget build(BuildContext context) {
     final t = Theme.of(context), l = AppLocalizations.of(context), cs = t.colorScheme;
     final retention = _retention;
-    final terms = termsOfServiceUrl();
+    final terms = termsOfServiceUrl(), extra = widget.privacyExtra?.call(_clearing);
     final next = Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant);
     final outside = Icon(Icons.open_in_new_rounded, size: 20, color: cs.onSurfaceVariant);
     Widget web(String title, String path, [String? sub]) =>
@@ -304,10 +311,10 @@ class _SettingsPageState extends State<SettingsPage> {
             key: const Key('clear_voiceprints_tile'),
             title: Text(l.clearVoiceprintsTitle, style: TextStyle(color: cs.error)),
             subtitle: Text(l.clearVoiceprintsSub),
-            trailing: _clearingVoiceprints
+            trailing: _clearing.value
                 ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
                 : Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
-            onTap: _clearingVoiceprints ? null : _confirmAndClearVoiceprints,
+            onTap: _clearing.value ? null : _confirmAndClearVoiceprints,
           ),
         if (!_loading && (retention == null || !_voiceprintsSupported))
           ListTile(
@@ -323,7 +330,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ),
       ]),
-      if (widget.privacyExtra != null) ...[const SizedBox(height: 12), widget.privacyExtra!],
+      if (extra != null) ...[const SizedBox(height: 12), extra],
       if (Telemetry.instance.config.isConfigured)
         groupCard(context, l.telemetrySection, [
           SwitchListTile(

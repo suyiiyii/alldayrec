@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 /// Authentication mode for the client.
@@ -201,7 +202,10 @@ abstract class AccountAuthAdapter {
   Widget? buildPrivacyExtension(BuildContext context, AccountUiHost host) => null;
 
   /// Optional privacy settings of the provider (a region declaration) in Settings, below what the server keeps.
-  Widget? buildPrivacySettings(BuildContext context, AccountUiHost host) => null;
+  /// [clearing] is true while Settings clears the voiceprints, which also resets the consent the server keeps: what was
+  /// read before must not be saved again. Ask the server anew when it turns false (also after a failed request: the
+  /// server may have done it).
+  Widget? buildPrivacySettings(BuildContext context, AccountUiHost host, {required ValueListenable<bool> clearing}) => null;
 
   /// Optional extra entries under the Me tab's account card (empty in self-hosted mode).
   List<AccountMeEntry> buildMeEntries(BuildContext context, AccountUiHost host) => const [];

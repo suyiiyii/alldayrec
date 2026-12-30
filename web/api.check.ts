@@ -59,6 +59,14 @@ assert.equal(card({ at: "", store: 0, free_kb: 31160000, total_kb: 31162368 }), 
 assert.equal(storageText(15872, 16282), "15.5 MB"); // LR-R2C's flash: was 0.0 GB
 assert.equal(storageText(0, 16282), "0.0 MB");
 assert.equal(storageText(500000, 31162368), "0.5 GB"); // a big card nearly full stays in GB
+assert.equal(storageText(-20, 16282), "0.0 MB"); // not -0.0
+assert.equal(storageText(99999, 16282), "15.9 MB"); // never more than there is
+for (const [free, total] of [[0, 0], [5, undefined], [undefined, 16282], [null, 16282], [NaN, 16282], [5, NaN], [5, -1]] as const) {
+  assert.equal(storageText(free, total), "—");
+  assert.equal(card({ at: "", store: 0, free_kb: free as number, total_kb: total }), "—");
+}
+assert.equal(card({ at: "", store: 0, free_kb: 99999, total_kb: 16282 }), "剩 15.9 / 15.9 MB");
+assert.equal(card({ at: "", store: 0, free_kb: -20, total_kb: 16282 }), "剩 0.0 / 15.9 MB");
 const expired = { hold: null, hold_expired: { reason: "stale", seconds: 1200 } } as DeviceStatus;
 assert.equal(holdLeft(expired), "补传等了 20 分钟没有进展，先定稿；之后到的更早录音会补转写");
 i18n.global.locale.value = "en";

@@ -630,7 +630,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     bool current() => mounted && generation == _sessionGen && identical(settings, s) && _signedIn;
     webPerf.configure(server: s.server, auth: s.token, appVer: version);
     final got = await Slices.fetch(s, stillCurrent: current, onClientPerf: (on) => webPerf.setEnabled(on),
-        onWebViews: (views) => _webViews = (generation, views));
+        onWebViews: (views) => setState(() => _webViews = (generation, views)));
     if (got != null && current() && running) await Recorder.slices(got);
   }
 
@@ -1724,15 +1724,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         },
         onCheckUpdate: () => updates.currentState?.checkNow(version),
         onWeb: _openWeb,
-        privacyExtra: _adapter.buildPrivacySettings(context, _uiHost()),
+        privacyExtra: (clearing) => _adapter.buildPrivacySettings(context, _uiHost(), clearing: clearing),
       ),
     );
   }
 
   void _openRecorder() {
     final l = AppLocalizations.of(context);
-    _open(l.recorder, RecorderPage(onSource: _setSource,
-        onDevices: _knowsView('devices') ? () => _openWeb(l.otherDevices, '/me?view=devices') : null));
+    _open(l.recorder, ListenableBuilder(  // the server's views may come while the page is open
+        listenable: rev,
+        builder: (_, _) => RecorderPage(onSource: _setSource,
+            onDevices: _knowsView('devices') ? () => _openWeb(l.otherDevices, '/me?view=devices') : null)));
   }
 
   Future<void> _askBeanWifi() async {

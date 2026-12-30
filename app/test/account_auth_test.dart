@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,6 +16,32 @@ import 'package:live_record/session_controller.dart';
 import 'package:live_record/settings.dart';
 import 'package:live_record/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _ClearingLog extends StatefulWidget {
+  final ValueListenable<bool> clearing;
+  final ValueChanged<bool> heard;
+  const _ClearingLog(this.clearing, this.heard, {super.key});
+  @override
+  State<_ClearingLog> createState() => _ClearingLogState();
+}
+
+class _ClearingLogState extends State<_ClearingLog> {
+  void _hear() => widget.heard(widget.clearing.value);
+  @override
+  void initState() {
+    super.initState();
+    widget.clearing.addListener(_hear);
+  }
+
+  @override
+  void dispose() {
+    widget.clearing.removeListener(_hear);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => const Text('region');
+}
 
 class _FakeManagedAdapter extends AccountAuthAdapter {
   AccountSession? _session;
@@ -116,7 +143,7 @@ class _FakeManagedAdapter extends AccountAuthAdapter {
       );
 
   @override
-  Widget? buildPrivacySettings(BuildContext context, AccountUiHost host) =>
+  Widget? buildPrivacySettings(BuildContext context, AccountUiHost host, {required ValueListenable<bool> clearing}) =>
       const Text('Region', key: Key('fake_managed_privacy_settings'));
 
   @override
@@ -282,7 +309,8 @@ void main() {
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     var currentRetention = 90;
-    var deleteCalled = 0;
+    var deleteCalled = 0, deleteWorks = true;
+    final clears = <(bool, int)>[];  // what the provider's section hears, and the requests made by then
     final lockScreen = <bool>[];
     final languages = <String>[];
     final pages = <(String, String)>[];
@@ -315,7 +343,7 @@ void main() {
         }
         if (req.url.path == '/api/voiceprints' && req.method == 'DELETE') {
           deleteCalled++;
-          return http.Response(jsonEncode({'ok': true}), 200);
+          return http.Response(jsonEncode({'ok': true}), deleteWorks ? 200 : 503);
         }
         return http.Response('not found', 404);
       }),
@@ -344,7 +372,7 @@ void main() {
           onKeepRecordings: (_) async {},
           onCheckUpdate: () {},
           onWeb: (title, path) => pages.add((title, path)),
-          privacyExtra: const Text('region', key: Key('extra')),
+          privacyExtra: (clearing) => _ClearingLog(clearing, (on) => clears.add((on, deleteCalled)), key: const Key('extra')),
           adapter: SelfHostedAuthAdapter(),
           onLockScreenTalk: (on) async => lockScreen.add(on),
           onLanguage: languages.add,
@@ -374,6 +402,14 @@ void main() {
     await tester.tap(find.byKey(const Key('confirm_clear_voiceprints_button')));
     await tester.pumpAndSettle();
     expect(deleteCalled, 1);
+    expect(clears, [(true, 0), (false, 1)]);  // before the request goes out, and after its answer
+    deleteWorks = false;  // refused or timed out: the server may have done it
+    clears.clear();
+    await tester.tap(find.byKey(const Key('clear_voiceprints_tile')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('confirm_clear_voiceprints_button')));
+    await tester.pumpAndSettle();
+    expect(clears, [(true, 1), (false, 2)]);
     await tester.tap(find.byKey(const Key('lock_screen_talk_switch')));
     await tester.pumpAndSettle();
     expect(lockScreen, [true]);

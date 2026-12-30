@@ -23,9 +23,9 @@ const badge = (d: Card) =>
 const cardTile = (d: Card) =>
   !d.hw
     ? "—"
-    : !d.hw.store && d.hw.total_kb
-      ? storageText(d.hw.free_kb, d.hw.total_kb)
-      : card(d.hw);
+    : d.hw.store
+      ? card(d.hw)
+      : storageText(d.hw.free_kb, d.hw.total_kb);
 // today: the time; before: how many days ago
 const seen = (iso: string | null) => {
   if (!iso) return "—";
@@ -57,7 +57,7 @@ const seen = (iso: string | null) => {
           cardTile(d)
         }}</span>
         <span class="k">{{
-          t(!d.hw?.store && d.hw?.total_kb ? "deviceCard.cardFree" : "deviceCard.card")
+          t(!d.hw?.store && (d.hw?.total_kb ?? 0) > 0 ? "deviceCard.cardFree" : "deviceCard.card")
         }}</span>
       </div>
       <div v-if="d.recording">

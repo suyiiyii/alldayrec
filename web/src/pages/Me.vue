@@ -89,30 +89,34 @@ type Report = {
   row: Row;
 };
 const reports = ref<Report[]>([]);
-// what the page asks for once: a part that fails is asked for again at the next retry or reconnect
-const missing = new Set<() => Promise<unknown>>([
-  async () => {
+// what the page asks for once, and the views that show it ("" is the whole page): a part that fails is asked for again
+// at the next retry or reconnect
+type Part = [views: string[], load: () => Promise<unknown>];
+const missing = new Set<Part>([
+  [["", "records", "devices"], async () => {
     try {
       registry.value = await loadRegistry();
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
       throw e;
     }
-  },
-  async () => (due.value = await get<Due[]>("/api/todos/due")),
-  async () => (reports.value = await get<Report[]>("/api/reports")),
-  loadStars,
+  }],
+  [["", "records"], async () => (due.value = await get<Due[]>("/api/todos/due"))],
+  [["", "records", "saved"], async () => (reports.value = await get<Report[]>("/api/reports"))],
+  [["", "records", "saved"], loadStars],
 ]);
 if (!DEMO) {
-  missing.add(async () => (audioRetention.value = await getAudioRetention()));
-  missing.add(async () => (voiceprintState.value = await getVoiceprintState()));
+  missing.add([[""], async () => (audioRetention.value = await getAudioRetention())]);
+  missing.add([[""], async () => (voiceprintState.value = await getVoiceprintState())]);
 }
 function fill() {
   for (const part of [...missing]) {
+    if (!part[0].includes(view ?? "")) continue;
     missing.delete(part);
-    part().catch(() => missing.add(part));
+    part[1]().catch(() => missing.add(part));
   }
 }
+watch(() => view, fill);
 
 // the server cannot be reached now; the last status stays, for the devices
 const offline = ref(false);

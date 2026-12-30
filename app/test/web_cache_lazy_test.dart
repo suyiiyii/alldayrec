@@ -527,11 +527,15 @@ void main() {
     addTearDown(() => HttpOverrides.global = previous);
     final server = (await tester.runAsync(() => HttpServer.bind(InternetAddress.loopbackIPv4, 0)))!;
     var asked = false;
-    server.listen((r) {
-      asked |= r.uri.path == '/api/client-config';
+    final answer = Completer<void>();
+    server.listen((r) async {
+      if (r.uri.path == '/api/client-config') {
+        asked = true;
+        await answer.future;
+      }
       r.response.write(r.uri.path == '/api/client-config'
           ? '{"slice":{"foreground":1,"background":20,"screenOff":60},"web_views":["records","language","saved","devices"]}' : '{}');
-      r.response.close();
+      await r.response.close();
     });
     SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:${server.port}', 'token': 'tok-a'});
     _mockRecorder(tester);
@@ -550,21 +554,29 @@ void main() {
       await tester.pump(const Duration(milliseconds: 10));
     }
     expect(asked, isTrue);
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
-    await tester.pump();
     Future<void> tap(String label) async {
       await tester.tap(find.text(label).last);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
     }
     await tap('Me');
-    await tap('Starred and memory');
-    expect(views.loadedUris.last.queryParameters['view'], 'saved');
-    await tester.pageBack();
-    await tester.pump(const Duration(seconds: 1));
     await tap('Recorder');
+    final devices = find.text('Other devices and logs');
+    expect(devices, findsNothing);
+    answer.complete();  // late, with the page open
+    for (var i = 0; i < 100 && devices.evaluate().isEmpty; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+      await tester.pump(const Duration(milliseconds: 10));
+    }
     await tap('Other devices and logs');
     expect(views.loadedUris.last.queryParameters['view'], 'devices');
+    for (var i = 0; i < 2; i++) {
+      await tester.tap(find.byType(BackButton).last);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+    }
+    await tap('Starred and memory');
+    expect(views.loadedUris.last.queryParameters['view'], 'saved');
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 5));
     await tester.runAsync(() => server.close(force: true));

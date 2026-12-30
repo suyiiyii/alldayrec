@@ -1,5 +1,6 @@
 // 设置's switches (kept and told to the native side, or back as they were), and leaving an account whose
 // recorder does not stop.
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -144,6 +145,40 @@ void main() {
     expect(asked, ['/api/audio-retention']);
     expect(find.byKey(const Key('retention_chip_30')), findsOneWidget);
     expect(find.byKey(const Key('data_unavailable')), findsNothing);
+  });
+
+  testWidgets('a retention saved while the retry for the voiceprints is still out: it stays', (tester) async {
+    tester.view.physicalSize = const Size(390, 2400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    Completer<http.Response>? state;  // the first ask is refused, the retry waits
+    final api = AccountPrivacyApi(client: MockClient((req) async {
+      if (req.url.path == '/api/lang') return http.Response('{"lang":"zh"}', 200);
+      if (req.url.path.endsWith('state')) return state?.future ?? http.Response('', 503);
+      final days = req.method == 'PUT' ? jsonDecode(req.body)['audio_retention_days'] : 90;
+      return http.Response(jsonEncode({'audio_retention_days': days, 'allowed': [null, 90, 30]}), 200);
+    }));
+    await tester.pumpWidget(MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates, supportedLocales: AppLocalizations.supportedLocales,
+        locale: const Locale('en'),
+        home: Scaffold(body: SettingsPage(
+            version: '1', onKeepRecordings: (_) async {}, onCheckUpdate: () {}, onWeb: (_, _) {},
+            settings: Settings()..server = 'https://example.invalid'..token = 'test',
+            adapter: SelfHostedAuthAdapter(), onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: api))));
+    await tester.pumpAndSettle();
+    bool on(String chip) => tester.widget<ChoiceChip>(find.byKey(Key('retention_chip_$chip'))).selected;
+    expect(on('90'), isTrue);
+    state = Completer();
+    await tester.tap(find.text('Retry'));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('retention_chip_30')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(on('30'), isTrue);
+    state.complete(http.Response('{}', 200));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('clear_voiceprints_tile')), findsOneWidget);
+    expect(on('30'), isTrue);
   });
 
   // a host that keeps saying it records, and one that never answers the stop
