@@ -284,6 +284,22 @@ def test_model_cannot_close_on_a_denial_or_a_guess(said, kind, want):
     assert [x["kind"] for x in found] == [want]
 
 
+@pytest.mark.parametrize("said,want", [
+    ("方案最终定稿我已经发给客户王总了", "done"),
+    ("方案最终定稿同事小张已经发给客户王总了", "seen"),
+    ("方案初稿同事小张已经发给客户王总了", "seen"),
+    ("方案初稿我已经发给客户王总了", "seen"),
+    ("同事小张已经把初稿发给王总了", "seen"),
+    ("预算最终定稿我已经发给客户王总了", "seen"),
+])
+def test_fronted_object_still_requires_the_right_actor_and_edition(said, want):
+    rows = [dict(id="r0", start="2026-11-03T10:00:00.000", speaker="我", text=said)]
+    todo = {"owner": "我", "text": "把方案最终定稿发给客户王总", "to": "王总"}
+    proposal = dict(n=1, kind="done", s="s1", actor="我", recipient="王总", action="发给", quote=said)
+    found, _ = todo_auto.judged({"id": B}, rows, [({"id": A}, "t1", todo)], [], {"todos": [proposal]}, "m")
+    assert [x["kind"] for x in found] == [want]
+
+
 def test_overlapping_groups_checked_whole(store, monkeypatch):
     """Two groups of one reply that share a todo: each merge checks the whole group it makes, so 买咖啡 and 看合同 never
     end up one through 咖啡和合同; and a recipient alone is no word in common."""

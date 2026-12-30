@@ -189,8 +189,9 @@ def _direct(part: str, owner: str, task: str, recipient: str) -> bool:
     if len(words) == 1:
         return not re.match(r"(?:[他她]们?|they\b|he\b|she\b)", part, re.I)
     subject = words[0].strip().casefold()
+    # In “报告我已经发了”, check the fronted object against the task just as in “报告已经发了”.
     return (not subject or subject in ("我", "i", owner.casefold()) or
-            subject in task.casefold().replace(recipient.casefold(), ""))
+            subject.removesuffix("我").rstrip() in task.casefold().replace(recipient.casefold(), ""))
 
 
 def _closure(proposal: dict, c: dict, rows: list[dict], k: int, todo: dict, cands: list) -> str:
@@ -210,6 +211,9 @@ def _closure(proposal: dict, c: dict, rows: list[dict], k: int, todo: dict, cand
         delay = (dt.datetime.fromisoformat(row["start"]) - dt.datetime.fromisoformat(prev["start"])).total_seconds()
         if QUESTION.search(prev["text"]) and 0 <= delay <= 30 and not NON_RESULT.search(prev["text"]):
             context = prev["text"]
+    # A conflicting edition (e.g. 初稿 vs 定稿) rules out even a hint without shared terms.
+    if not _compatible(task, context):
+        return "seen"
     if not (_terms(task, recipient) & _terms(context, recipient)):
         return "hint"
     if not owner or owner == "未知" or ANON.fullmatch(owner) or owner != row.get("speaker") or todo.get("unsupported"):
@@ -227,7 +231,7 @@ def _closure(proposal: dict, c: dict, rows: list[dict], k: int, todo: dict, cand
             return "seen"
     if todo.get("project") and not _mentions(context, todo["project"]):
         return "seen"
-    if not _compatible(task, context) or _matches(EDITIONS, task) - _matches(EDITIONS, context):
+    if _matches(EDITIONS, task) - _matches(EDITIONS, context):
         return "seen"
     if kind == "dropped":
         return kind if CANCEL.search(part) else "seen"
