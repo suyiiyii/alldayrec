@@ -109,12 +109,14 @@ def apply_rename(conv_id: str, frm: str, to: str) -> tuple[dict, list[dict], dic
     with db.tx() as t:
         keys = (f"{conv_id}|{frm}", f"{conv_id}|{to}")
         # its device's rows only (conversation_rows): another device recording the same minutes has labels of its own
-        refs = {r["rowid"]: _row_ref(r) for r in db.conversation_records(c) if r["speaker"] == frm}
+        records = [r for r in db.conversation_records(c) if r["speaker"] == frm]
+        refs = {r["rowid"]: _row_ref(r) for r in records}
+        manual_before = {r["rowid"]: (r["speaker_manual"] if "speaker_manual" in r.keys() else 0) for r in records}
         before |= {"to": to, "after": c["participants"], "hints": db.name_hints(conv_id).get(conv_id),
-                   "rows": list(refs), "refs": refs, "generation": voiceprints.clear_generation(t),
+                   "rows": list(refs), "refs": refs, "manual": manual_before, "generation": voiceprints.clear_generation(t),
                    "voices": [tuple(r) for r in t.execute("SELECT * FROM voices WHERE conv = ? AND label IN (?, ?)", (conv_id, frm, to))] if voiceprints.policy_allows_others() else [],
                    "apart": [tuple(r) for r in t.execute("SELECT voice, grp FROM apart WHERE voice IN (?, ?)", keys)]}
-        t.execute(f"UPDATE sentences SET speaker = ? WHERE rowid IN ({','.join('?' * len(before['rows']))})", (to, *before["rows"]))
+        t.execute(f"UPDATE sentences SET speaker = ?, speaker_manual = 1 WHERE rowid IN ({','.join('?' * len(before['rows']))})", (to, *before["rows"]))
         t.execute("UPDATE conversations SET participants = ? WHERE id = ?", (json.dumps(c["participants"], ensure_ascii=False), conv_id))
         if voiceprints.policy_allows_others():
             if t.execute("SELECT 1 FROM voices WHERE conv = ? AND label = ?", (conv_id, to)).fetchone():
@@ -198,6 +200,9 @@ def undo_changes(key: str | None) -> dict:
             # The set of participants can be unchanged after an intervening sentence correction.
             if restored.rowcount != len(b["rows"]):
                 raise UndoUnavailable("[undo_gone] 这次改名已经不能撤销了")
+            if manual_map := b.get("manual"):
+                t.executemany("UPDATE sentences SET speaker_manual = ? WHERE rowid = ?",
+                              [(int(manual_map.get(rid, 0)), rid) for rid in b["rows"]])
             t.execute("UPDATE conversations SET participants = ? WHERE id = ?", (json.dumps(b["participants"], ensure_ascii=False), b["conv"]))
             if voiceprints.policy_allows_others():
                 t.execute("DELETE FROM voices WHERE conv = ? AND label IN (?, ?)", (b["conv"], b["from"], b["to"]))
@@ -382,11 +387,11 @@ async def rename_sentence(c: dict, r: dict, original_conv: str | None, to: str) 
         with db.tx() as t:  # undo_rename's shape: the voices and pins as they are (unchanged), put back as they were
             before = {"conv": c["id"], "from": frm, "to": to, "participants": c["participants"], "after": after, "hints": None,
                       "generation": voiceprints.clear_generation(t), "refs": {r["rowid"]: _row_ref(r)},
-                      "rows": [r["rowid"]],
+                      "rows": [r["rowid"]], "manual": {r["rowid"]: int(r.get("speaker_manual") or 0)},
                       "voices": [tuple(v) for v in t.execute("SELECT * FROM voices WHERE conv = ? AND label IN (?, ?)", (c["id"], frm, to))] if voiceprints.policy_allows_others() else [],
                       "apart": [tuple(v) for v in t.execute("SELECT voice, grp FROM apart WHERE voice IN (?, ?)", keys)]}
             person_identity.observe_label(t, before, sentence=r)
-            t.execute("UPDATE sentences SET speaker = ? WHERE rowid = ?", (to, r["rowid"]))
+            t.execute("UPDATE sentences SET speaker = ?, speaker_manual = 1 WHERE rowid = ?", (to, r["rowid"]))
             t.execute("UPDATE conversations SET participants = ? WHERE id = ?", (json.dumps(after, ensure_ascii=False), c["id"]))
             if frm != "我" and not speakers.ANON.fullmatch(frm):  # what it taught the people bank as frm (bank.py)
                 before["enrolled"] = bank.forget(t, frm, [r["rowid"]])

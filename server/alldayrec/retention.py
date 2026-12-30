@@ -31,7 +31,7 @@ def _key(path: str) -> str:
     return path.removeprefix("s3:")
 
 
-def _eligibility(c, device, cutoff, *, zero, voices_since):
+def _eligibility(c, device, cutoff, *, zero, voices_since, protect_pending_voiceprints=False):
     """Read each cursor once per path, not once per second of an hour-long recording."""
     if not device:
         return lambda _a, _b: False
@@ -56,6 +56,11 @@ def _eligibility(c, device, cutoff, *, zero, voices_since):
         blocked.extend((db.ms(a), db.ms(b)) for a, b in c.execute(
             "SELECT c.start,c.end FROM conversations c WHERE c.device=? AND c.start>=? "
             "AND NOT EXISTS (SELECT 1 FROM voices v WHERE v.conv=c.id)", (device, voices_since)))
+    if protect_pending_voiceprints:
+        # Pending async voiceprint jobs are protected regardless of age until they reach a terminal state.
+        blocked.extend((db.ms(a), db.ms(b)) for a, b in c.execute(
+            "SELECT sentence_start, sentence_end FROM voiceprint_jobs WHERE device=? AND status='pending'",
+            (device,)))
 
     def ready(start, end):
         if end > cutoff or any(a < end and b > start for a, b in blocked):
@@ -71,7 +76,7 @@ def _eligibility(c, device, cutoff, *, zero, voices_since):
     return ready
 
 
-def _expire(path, cutoff, days, *, voices_since, check_policy, dry, reader):
+def _expire(path, cutoff, days, *, voices_since, protect_pending_voiceprints=False, check_policy, dry, reader):
     """Recheck both indexes and the policy under the write lock before detaching a path."""
     key = _key(path)
     with audio._append, (nullcontext(reader or db.conn()) if dry else db.tx(durable=True)) as c:
@@ -86,7 +91,10 @@ def _expire(path, cutoff, days, *, voices_since, check_policy, dry, reader):
 
         def expired(device, start, end):
             if device not in checks:
-                checks[device] = _eligibility(c, device, cutoff, zero=days == 0, voices_since=voices_since)
+                checks[device] = _eligibility(
+                    c, device, cutoff, zero=days == 0, voices_since=voices_since,
+                    protect_pending_voiceprints=protect_pending_voiceprints,
+                )
             return checks[device](start, end)
 
         legacy = c.execute("SELECT a.conv_id, a.part, COALESCE(a.device, c.device), a.start_ms, a.end_ms "
@@ -177,6 +185,7 @@ def enforce_audio_retention(now_ms=None, *, retention_days=_UNSET, require_voice
                         out["failed_paths"].append(path)
                         continue
                 result = _expire(path, cutoff, days, voices_since=voices_since,
+                                 protect_pending_voiceprints=bool(require_voiced),
                                  check_policy=retention_days is _UNSET, dry=dry, reader=reader)
             if result:
                 ca, pieces, skipped, last, no_device = result
@@ -201,7 +210,7 @@ def step():
     days = db.audio_retention_days()
     if days is None and not db.conn().execute("SELECT 1 FROM audio_retention_pending LIMIT 1").fetchone():
         return None
-    need_voices = days == 0 and bool(core.state.get("embed")) and voiceprints.policy_allows_embed()
+    need_voices = days == 0 and bool(core.state.get("embed")) and voiceprints.policy_allows_or_transient()
     try:
         with trim.lock():
             return enforce_audio_retention(require_voiced=need_voices)

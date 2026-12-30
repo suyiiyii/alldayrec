@@ -68,6 +68,7 @@ from alldayrec import store
 from alldayrec import tenant
 from alldayrec import threads
 from alldayrec import transcript
+from alldayrec import voiceprint_backfill
 from alldayrec import voiceprints
 from alldayrec import ws
 from alldayrec.core import state
@@ -154,6 +155,7 @@ def _clear_tenant_memory(t: tenant.Tenant) -> None:
     t.devices.clear()
     t.pipelines.clear()
     t.dias.clear()
+    t.voiceprint_cache.clear()
 
 
 async def register_tenant(tenant_cfg: dict | tenant.Tenant, *, start_tasks: bool = True) -> tenant.Tenant:
@@ -187,6 +189,7 @@ async def register_tenant(tenant_cfg: dict | tenant.Tenant, *, start_tasks: bool
                 with anyio.CancelScope(shield=True):
                     with tenant.LOCK:
                         t.closed = True
+                        t.stop_event.set()
                         tenant.unregister(core.TENANTS, t.id)
                     if t.scope is not None:
                         t.scope.cancel()
@@ -215,6 +218,7 @@ async def unregister_tenant(tenant_id: str, *, timeout: float = 5.0) -> tenant.T
             if t is None:
                 return None
             t.closed = True
+            t.stop_event.set()
             active_clients = list(t.clients)
             t.clients.clear()
         if t.scope is not None:
@@ -234,10 +238,13 @@ async def unregister_tenant(tenant_id: str, *, timeout: float = 5.0) -> tenant.T
                     "unregister_tenant(%s): timed out waiting %.1fs for tenant tasks to stop; deferring teardown",
                     tenant_id, timeout,
                 )
-        if stopped_cleanly:
-            await anyio.to_thread.run_sync(_close_tenant_db, t, limiter=threads.DB)
-            _close_tenant_db(t)
-            _clear_tenant_memory(t)
+        if not stopped_cleanly:
+            raise TimeoutError(
+                f"unregister_tenant({tenant_id}): timed out waiting {timeout:.1f}s for tenant tasks to stop"
+            )
+        await anyio.to_thread.run_sync(_close_tenant_db, t, limiter=threads.DB)
+        _close_tenant_db(t)
+        _clear_tenant_memory(t)
     log.info("unregistered tenant dynamically: %s", tenant_id)
     return t
 
@@ -266,6 +273,7 @@ def unregister_tenant_sync(tenant_id: str, *, timeout: float = 5.0) -> tenant.Te
         if t is None:
             return None
         t.closed = True
+        t.stop_event.set()
         if t.scope is not None:
             t.scope.cancel()
         _close_tenant_db(t)
@@ -326,24 +334,31 @@ async def run_tenant(t: tenant.Tenant):
     t._start_error = None
     started_ok = False
     try:
-        with tenant.LOCK:
-            if t.closed:
-                return
-        t.recordings.mkdir(parents=True, exist_ok=True)
-        with store.media_lock(), anyio.CancelScope() as t.scope:
+        try:
             with tenant.LOCK:
                 if t.closed:
                     return
-            async with anyio.create_task_group() as t.tg:
-                for name, fn in (("pipeline", pipelines), ("status", status_loop), ("summary", summary_worker), ("voices", voices_loop), ("late", late_processor),
-                                 ("retention", retention.loop), ("todo_age_out", age_out_loop),
-                                 *((("recap", recap_loop),) if RECAP_AT else ()), *((("store", seal.loop),) if seal.on() else ()),
-                                 *((("sound", sounds.loop),) if sounds.on() else ()), *((("quality", quality.loop),) if quality.ON else ())):
-                    t.tg.start_soon(supervised, name, fn, name=f"{name}:{t.id}")
-                t.tg.start_soon(search_index.backfill_loop, name=f"fts:{t.id}")
-                started_ok = True
-                if t.started is not None:
-                    t.started.set()
+            t.recordings.mkdir(parents=True, exist_ok=True)
+            with store.media_lock(), anyio.CancelScope() as t.scope:
+                with tenant.LOCK:
+                    if t.closed:
+                        return
+                async with anyio.create_task_group() as t.tg:
+                    for name, fn in (("pipeline", pipelines), ("voiceprint_backfill", voiceprint_backfill.loop),
+                                     ("status", status_loop), ("summary", summary_worker), ("voices", voices_loop), ("late", late_processor),
+                                     ("retention", retention.loop), ("todo_age_out", age_out_loop),
+                                     *((("recap", recap_loop),) if RECAP_AT else ()), *((("store", seal.loop),) if seal.on() else ()),
+                                     *((("sound", sounds.loop),) if sounds.on() else ()), *((("quality", quality.loop),) if quality.ON else ())):
+                        t.tg.start_soon(supervised, name, fn, name=f"{name}:{t.id}")
+                    t.tg.start_soon(search_index.backfill_loop, name=f"fts:{t.id}")
+                    started_ok = True
+                    if t.started is not None:
+                        t.started.set()
+        except* compute.TenantStopping:
+            pass
+        except* compute.Stopping:
+            if not (t.closed or t.stop_event.is_set()) or compute.STOP.is_set():
+                raise
     except Exception as exc:
         if not started_ok:
             t._start_error = exc
@@ -366,6 +381,13 @@ async def supervised(name: str, fn):
         try:
             await fn()
             log.error("task %s ended: returned", name)
+        except compute.TenantStopping:
+            return
+        except compute.Stopping:
+            cur = tenant.current.get(None)
+            if cur is not None and (cur.closed or cur.stop_event.is_set()) and not compute.STOP.is_set():
+                return
+            raise
         except Exception as e:
             log.exception("task %s ended: %r", name, threads.first(e))
         await anyio.sleep(RESTART_S)

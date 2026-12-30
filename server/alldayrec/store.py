@@ -158,6 +158,10 @@ class Conflict(OSError):
     """A conditional PUT refused (412): the key holds an object this one was not to replace (another instance's)."""
 
 
+class MissingObject(Unreachable):
+    """Object store definitively returned 404 (object does not exist)."""
+
+
 class NoETag(OSError):
     """The object store's HEAD gives no ETag: without it a merge cannot replace only the version it read."""
 
@@ -165,7 +169,7 @@ class NoETag(OSError):
 def kind(e: BaseException) -> str:
     """A failure's kind, for lr_store_errors_total: the store down (unreachable, retried till it is back), a write
     refused (conflict) or a store without ETags (no_etag), neither mended by retrying, or anything else."""
-    return {Conflict: "conflict", NoETag: "no_etag", Unreachable: "unreachable"}.get(type(e), "other")
+    return {Conflict: "conflict", NoETag: "no_etag", Unreachable: "unreachable", MissingObject: "unreachable"}.get(type(e), "other")
 
 
 def _object_key(prefix: str, path: str) -> str:
@@ -214,7 +218,8 @@ class S3:
             if r.status_code not in ok:
                 text = r.read()[:200].decode(errors="replace")
                 r.close()
-                raise (Conflict if r.status_code == 412 else Unreachable)(f"object store: {method} {key}: HTTP {r.status_code} {text}")
+                exc_cls = Conflict if r.status_code == 412 else MissingObject if r.status_code == 404 else Unreachable
+                raise exc_cls(f"object store: {method} {key}: HTTP {r.status_code} {text}")
         return r
 
     def append(self, path, data):

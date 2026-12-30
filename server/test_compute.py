@@ -31,6 +31,7 @@ from alldayrec import monitor
 from alldayrec import server
 from alldayrec import threads
 from alldayrec import transcript
+from alldayrec import voiceprint_backfill
 from test_backlog import DEVICE, SR, hear, rig, tone, wav
 from test_late_audio import span, store  # noqa: F401 (store: a fixture)
 
@@ -365,9 +366,9 @@ def test_load(service, monkeypatch, caplog, tmp_path):
 
 
 def test_pipeline_waits_for_the_service(tmp_path, monkeypatch):
-    """The service down for a while: uploads are taken and stored meanwhile, the event loop goes on, the final layer
-    waits; once it is back every sentence of the time it was down gets its voiceprint from it, once, in order (the
-first one alone is S? as with a local model: the diarist's, a lone short sentence)."""
+    """The remote inference service is down: uploads are stored and ASR final text commits immediately
+    without blocking, while `voiceprint_backfill` waits and retries patiently (no circuit breaker); once the
+    service comes back up, every sentence gets its voiceprint once and is backfilled with S1."""
     rig(tmp_path, monkeypatch, hear)
     unit = lambda i: np.eye(192, dtype=np.float32)[i]
     np.savez(tmp_path / "owner-redimnet2.npz", owner=unit(0))
@@ -377,6 +378,7 @@ first one alone is S? as with a local model: the diarist's, a lone short sentenc
     monkeypatch.setitem(infer_server.state, "token", TOKEN)
     monkeypatch.setattr(compute, "CALLS", type(compute.CALLS)())
     monkeypatch.setattr(compute, "BACKOFF_S", (0.5, 1.0))
+    monkeypatch.setattr(voiceprint_backfill, "POLL_INTERVAL_S", 0.1)
     port, url = down()
     r = compute.Remote(url, TOKEN, 5.0)
     monkeypatch.setitem(core.state, "embed", r.embed)
@@ -397,25 +399,27 @@ first one alone is S? as with a local model: the diarist's, a lone short sentenc
             took.append(time.perf_counter() - t)
         db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=20)))
         lag = 0.0
-        for _ in range(30):  # 3 s down after the last upload: the loop is free, the final layer waits
+        for _ in range(30):  # 3 s down after the last upload: text finalizes immediately, backfill waits on infer
             t = time.perf_counter()
             await anyio.sleep(0.1)
             lag = max(lag, time.perf_counter() - t - 0.1)
         assert stored() == 20 and max(took) < 1.0 and lag < 0.3, (stored(), took, lag)
-        assert finals() == [] and r.down_seconds() > 0, "waiting for the service, nothing skipped"
+        assert [s["text"] for s in finals()] == ["0", "1", "2", "3"], "text finalizes immediately even while infer is down"
+        assert db.has_pending_voiceprints(DEVICE, "", "~") and r.down_seconds() > 0, "voiceprint backfill waits for service"
         up.append(await anyio.to_thread.run_sync(serve, bound(port)))
         for _ in range(60):
-            if len(finals()) >= 4:
+            if not db.has_pending_voiceprints(DEVICE, "", "~"):
                 break
-            await anyio.sleep(0.5)
+            await anyio.sleep(0.25)
         rows = finals()
         assert [s["text"] for s in rows] == ["0", "1", "2", "3"], rows
-        assert len(called) == 4 and rows[-1]["speaker"] == "S1", (len(called), rows)  # each sentence's voiceprint, once
+        assert len(called) == 4 and all(s["speaker"] == "S1" for s in rows), (len(called), rows)  # each sentence's voiceprint, once
         assert sum(n for (_, k), n in compute.CALLS.items() if k == "error") > 0, "it was down"
 
     async def run():
         async with anyio.create_task_group() as tg:
             tg.start_soon(device_pipeline.pipeline, DEVICE)
+            tg.start_soon(voiceprint_backfill.loop)
             try:
                 await checks()
             finally:  # the service up before the cancel: it waits for a call in a thread, which waits for the service
@@ -428,17 +432,17 @@ first one alone is S? as with a local model: the diarist's, a lone short sentenc
 
 
 def test_stop_while_the_service_is_down(tmp_path, monkeypatch):
-    """The server stopped while a pipeline and a late span wait for the service: the lifespan ends in a moment (not
-    once the service is back, or at a SIGKILL), raising nothing. The span's claim is given back with the try it counted
-    (tries go up at the claim): three stops in a row during one outage leave it waiting with no try used, not failed.
-    No more than three (each claim pays the span's ASR again): a fourth stop is an interrupted claim, its try kept.
-    A fallback: with the service down the late processor claims nothing (test_no_claim_while_the_service_is_down), so
-    this span's service (r) is not compute.REMOTE here."""
+    """The server stopped while voiceprint backfill and a late span wait for the service: the lifespan ends in a
+    moment (not once the service is back, or at a SIGKILL), raising nothing. The span's claim is given back with the
+    try it counted (tries go up at the claim): three stops in a row during one outage leave it waiting with no try
+    used, not failed. No more than three (each claim pays the span's ASR again): a fourth stop is an interrupted claim,
+    its try kept."""
     rig(tmp_path, monkeypatch, hear)
     monkeypatch.setitem(infer_server.state, "compute", Stub())
     monkeypatch.setitem(infer_server.state, "token", TOKEN)
     monkeypatch.setattr(compute, "CALLS", type(compute.CALLS)())
     monkeypatch.setattr(compute, "BACKOFF_S", (0.5, 1.0))
+    monkeypatch.setattr(voiceprint_backfill, "POLL_INTERVAL_S", 0.1)
     port, url = down()
     r, waiting = compute.Remote(url, TOKEN, 5.0), set()
     monkeypatch.setitem(core.state, "embed", lambda x: waiting.add("pipeline") or r.embed(x))
@@ -454,9 +458,10 @@ def test_stop_while_the_service_is_down(tmp_path, monkeypatch):
         waiting.add("late")
         await anyio.to_thread.run_sync(r.embed, speech())  # not under threads.INFER: the service here needs one
 
-    async def both():  # the server's tasks: a device's pipeline and the late processor
+    async def both():  # the server's tasks: a device's pipeline, async voiceprint backfill and the late processor
         async with anyio.create_task_group() as tg:
             tg.start_soon(device_pipeline.pipeline, DEVICE)
+            tg.start_soon(voiceprint_backfill.loop)
             tg.start_soon(late.processor)
     monkeypatch.setattr(late, "process", late_process)
     monkeypatch.setattr(server, "metrics_loop", both)

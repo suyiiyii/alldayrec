@@ -151,6 +151,12 @@ class Tenant:
     late_pace: list = field(default_factory=list)  # late.processor: (audio ms, wall s) of its last 10 spans done (late_store.pending)
     late_claim: tuple | None = None                # late.processor: (span id, time.time()) of the span it took last
     summary_generations: dict[str, int] = field(default_factory=dict)  # newest queued request per conversation
+    voiceprint_wake: anyio.Event = field(default_factory=anyio.Event)  # set when new finalized rows await async voiceprints
+    voiceprint_cache: dict = field(default_factory=dict)  # per-device in-memory embeddings for active conversation relabeling
+    voiceprint_prune_at: float = 0.0  # monotonic timestamp of last terminal voiceprint_jobs cleanup
+    voiceprint_inflight_lock: threading.Lock = field(default_factory=threading.Lock)  # guards voiceprint_inflight across threads
+    voiceprint_inflight: list = field(default_factory=list)  # active cancellable async backfill infer scopes by clear generation
+    stop_event: threading.Event = field(default_factory=threading.Event)  # set on tenant close/unregister to abort worker threads
     scene_retry: dict = field(default_factory=dict)  # sounds.failed: (device, model) -> [a, b, until ms, tries] of parts that failed
     scene_stats: Counter = field(default_factory=Counter)  # sounds.py: (audio | decode | compute | failed | backlog, model) -> s or n
     client_perf_stats: Counter = field(default_factory=Counter)  # perf.ingest_client: sanitized client profiling counters for metrics()

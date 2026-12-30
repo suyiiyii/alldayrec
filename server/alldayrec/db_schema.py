@@ -20,11 +20,35 @@ CREATE TABLE IF NOT EXISTS sentences (       -- final rows; a finalization pass 
     id TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, speaker TEXT, speaker_confidence REAL, text TEXT,
     source TEXT, engine TEXT, shown_at TEXT, dictation TEXT,  -- dictation: the app dictated into (history rows)
     music INTEGER, words TEXT, processing TEXT,  -- optional JSON for new finals: capture-clock alignment and provenance
-    late INTEGER NOT NULL DEFAULT 0, late_job INTEGER);  -- late: insert-only rows protected from a live replay
+    late INTEGER NOT NULL DEFAULT 0, late_job INTEGER,  -- late: insert-only rows protected from a live replay
+    speaker_manual INTEGER NOT NULL DEFAULT 0);  -- 1: speaker edited by user; background voiceprint backfill never overwrites
 CREATE INDEX IF NOT EXISTS sentences_start ON sentences(start);
 CREATE INDEX IF NOT EXISTS sentences_source_start ON sentences(source, start);
 CREATE INDEX IF NOT EXISTS sentences_id_source ON sentences(id, source);  -- a row by its id (relabel); id first: on (source, id) a
                                                                           -- pass's DELETE (start range and source) took it and walked the device's history
+CREATE TABLE IF NOT EXISTS voiceprint_jobs ( -- persistent async voiceprint backfill queue for finalized sentences
+    device TEXT NOT NULL,
+    sentence_id TEXT NOT NULL,
+    sentence_rowid INTEGER,
+    sentence_start TEXT NOT NULL,
+    sentence_end TEXT NOT NULL,
+    initial_speaker TEXT,
+    engine_speaker TEXT,
+    piece_key TEXT,
+    session_id INTEGER,
+    segments TEXT,
+    allow_owner INTEGER NOT NULL DEFAULT 1,
+    job_version INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'done', 'skipped')),
+    tries INTEGER NOT NULL DEFAULT 0,
+    next_at REAL NOT NULL DEFAULT 0,
+    reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (device, sentence_id));
+CREATE INDEX IF NOT EXISTS voiceprint_jobs_pending ON voiceprint_jobs(status, next_at, device, sentence_start);
+CREATE INDEX IF NOT EXISTS voiceprint_jobs_device_start ON voiceprint_jobs(device, sentence_start);
+CREATE INDEX IF NOT EXISTS voiceprint_jobs_device_session ON voiceprint_jobs(device, session_id, sentence_start);
 CREATE TABLE IF NOT EXISTS drafts (          -- the draft layer's rows (only while a page watches); kept after final rows cover their time
     id TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, speaker TEXT, speaker_confidence REAL, text TEXT,
     source TEXT, engine TEXT, shown_at TEXT);
@@ -397,6 +421,18 @@ def _upgrade_columns(c: sqlite3.Connection) -> None:
         c.execute("ALTER TABLE sentences ADD COLUMN late INTEGER NOT NULL DEFAULT 0")
     if "late_job" not in {r[1] for r in c.execute("PRAGMA table_info(sentences)")}:
         c.execute("ALTER TABLE sentences ADD COLUMN late_job INTEGER")
+    if "speaker_manual" not in {r[1] for r in c.execute("PRAGMA table_info(sentences)")}:
+        c.execute("ALTER TABLE sentences ADD COLUMN speaker_manual INTEGER NOT NULL DEFAULT 0")
+    vp_cols = {r[1] for r in c.execute("PRAGMA table_info(voiceprint_jobs)")}
+    for col, ddl in (
+        ("piece_key", "TEXT"),
+        ("session_id", "INTEGER"),
+        ("segments", "TEXT"),
+        ("allow_owner", "INTEGER NOT NULL DEFAULT 1"),
+        ("job_version", "INTEGER NOT NULL DEFAULT 1"),
+    ):
+        if col not in vp_cols:
+            c.execute(f"ALTER TABLE voiceprint_jobs ADD COLUMN {col} {ddl}")
     if "seam_ms" not in {r[1] for r in c.execute("PRAGMA table_info(late_spans)")}:
         c.execute("ALTER TABLE late_spans ADD COLUMN seam_ms INTEGER")
     if "stops" not in {r[1] for r in c.execute("PRAGMA table_info(late_spans)")}:

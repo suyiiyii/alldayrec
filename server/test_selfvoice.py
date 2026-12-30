@@ -16,6 +16,7 @@ from alldayrec import audio_window
 from alldayrec import routes_voices
 from alldayrec import selfvoice as sv
 from alldayrec import tenant
+from alldayrec import voiceprint_backfill
 from alldayrec import ws
 from test_backlog import DEVICE, PIECE_S, SR, hear, rig, save, tone, wav
 
@@ -186,6 +187,7 @@ def test_pick_reaches_next_conversation(tmp_path, monkeypatch):
         save(t0, pieces[0])
         async with anyio.create_task_group() as tg:
             tg.start_soon(device_pipeline.pipeline, DEVICE)
+            tg.start_soon(voiceprint_backfill.loop)
             for _ in range(60):
                 if "1" in texts():
                     break
@@ -196,7 +198,7 @@ def test_pick_reaches_next_conversation(tmp_path, monkeypatch):
                 save(t0 + dt.timedelta(seconds=PIECE_S * i), pieces.get(i) or wav(silence))
             db.put_kv(f"end_at:{DEVICE}", core.iso(t0 + dt.timedelta(seconds=16 * PIECE_S)))  # the recorder stopped: B closes
             for _ in range(120):
-                if len(db.conversations()) == 2:
+                if len(db.conversations()) == 2 and not db.has_pending_voiceprints(DEVICE, "", "~"):
                     break
                 await anyio.sleep(0.5)
             tg.cancel_scope.cancel()

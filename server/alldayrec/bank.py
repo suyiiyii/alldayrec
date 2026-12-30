@@ -49,9 +49,10 @@ def save_owner(bank: dict[str, np.ndarray]):
         T().owner = bank
 
 
-def owner_bank() -> dict[str, np.ndarray]:
+def owner_bank(decision=None) -> dict[str, np.ndarray]:
     from alldayrec import voiceprints
-    if not voiceprints.policy_allows_vault():
+    allowed = voiceprints.policy_allows_vault() if decision is None else voiceprints._allowed(decision)
+    if not allowed:
         return {}
     if db.kv("voiceprints_owner_rebuild") or voiceprints.expired_sources("owner"):
         return {f"vault-{v['id']}": v["embedding"] for v in voiceprints.list_vault("owner")

@@ -31,6 +31,7 @@ from typing import Protocol
 
 import numpy as np
 
+from alldayrec import tenant
 from alldayrec.music import heard as _music_heard
 
 log = logging.getLogger(__name__)
@@ -57,8 +58,67 @@ def sample_error_reason(e: BaseException) -> str | None:
 
 
 class Stopping(BaseException):
-    """The server stops while a call waits for the service. No Exception: no caller takes it for a failure of its
+    """The server or tenant stops while a call waits for the service. No Exception: no caller takes it for a failure of its
     own (late.processor's except would spend the span's tries)."""
+
+
+class TenantStopping(Stopping):
+    """Single-tenant unmount/close stop signal. Caught at the tenant boundary (`run_tenant` / `supervised`)
+    so stopping one tenant never tears down sibling tenants or the process `lifespan`."""
+
+
+class InferRetryLater(RuntimeError):
+    """Raised by single-attempt remote calls when the service is currently in its backoff window, so
+    an async cancellable caller can wait without holding a worker thread."""
+
+    def __init__(self, wait_s: float):
+        super().__init__(f"infer service backing off for {wait_s:.1f} s")
+        self.wait_s = max(0.0, float(wait_s))
+
+
+def _tenant_stop_event(stop_event: threading.Event | None = None) -> threading.Event | None:
+    if stop_event is not None:
+        return stop_event
+    cur = tenant.current.get(None)
+    return getattr(cur, "stop_event", None) if cur is not None else None
+
+
+def _is_stopping(stop_event: threading.Event | None = None) -> bool:
+    if STOP.is_set():
+        return True
+    if stop_event is not None and stop_event.is_set():
+        return True
+    cur = tenant.current.get(None)
+    if cur is not None and (cur.closed or cur.stop_event.is_set()):
+        return True
+    return False
+
+
+def _raise_if_stopping(stop_event: threading.Event | None = None) -> None:
+    """Raise `Stopping` on process shutdown, or `TenantStopping` when only the active tenant is closing."""
+    if STOP.is_set():
+        raise Stopping
+    if stop_event is not None and stop_event.is_set():
+        raise TenantStopping
+    cur = tenant.current.get(None)
+    if cur is not None and (cur.closed or cur.stop_event.is_set()):
+        raise TenantStopping
+
+
+def _wait_stop(seconds: float, stop_event: threading.Event | None = None) -> bool:
+    """Wait up to `seconds`, returning True immediately when either process STOP or tenant stop_event fires."""
+    ev = _tenant_stop_event(stop_event)
+    if ev is None:
+        return STOP.wait(seconds)
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if _is_stopping(ev):
+            return True
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return _is_stopping(ev)
+        if ev.wait(min(rem, 0.1)):
+            return True
 
 
 class InferDegraded(RuntimeError):
@@ -176,6 +236,7 @@ class Remote:
         import httpx2
         # ok: the models checked (same_models); a scene Remote's before its first call, no score taken unchecked
         self.url, self._lock, self.ok, self.need = url.rstrip("/"), threading.Lock(), scene is None, scene
+        self._token = token
         self.timeout = float(timeout)
         self.fail_fast = bool(fail_fast)
         self.circuit_open_s = max(0.0, float(circuit_open_s))
@@ -285,9 +346,11 @@ class Remote:
 
         tries = 0
         while True:
+            _raise_if_stopping()
             while (w := self.next_try - time.monotonic()) > 0:  # the service failing: no try before the backoff's
-                if STOP.wait(w):
-                    raise Stopping
+                if _wait_stop(w):
+                    _raise_if_stopping()
+            _raise_if_stopping()
             try:
                 if not self.ok:
                     self.ok = self.same_models()
@@ -295,7 +358,11 @@ class Remote:
                 r = self.http.post(f"{self.url}/{op}", content=body, headers={"Content-Type": kind})
                 r.raise_for_status()
                 out = parse(r.json())
+            except Stopping:
+                raise
             except Exception as e:  # refused, a timeout, a 4xx / 5xx, another model, a wrong answer
+                if _is_stopping():
+                    _raise_if_stopping()
                 if (status := getattr(getattr(e, "response", None), "status_code", 0)) in BAD_SAMPLE_STATUSES:  # this call's samples: no try helps
                     CALLS[op, "error"] += 1
                     log.error("infer service %s: %d, %.3f s of samples %s; not tried again", op, status, len(x) / 16000,
@@ -308,6 +375,201 @@ class Remote:
             with self._lock:
                 CALLS[op, "retried" if tries else "remote"] += 1
             return out
+
+    def try_once(self, op: str, x: np.ndarray, parse, *, stop_event: threading.Event | None = None, pre_send=None):
+        """Single bounded remote attempt that respects both process STOP and per-tenant stop_event/closed.
+
+        Used by cancellable async workers (voiceprint_backfill) so retries live in the async queue layer
+        instead of blocking a worker thread forever after tenant unregister/deletion."""
+        _raise_if_stopping(stop_event)
+        if self.fail_fast:
+            if pre_send is not None:
+                pre_send()
+            return self._post(op, x, parse)
+        w = self.next_try - time.monotonic()
+        if w > 0:
+            raise InferRetryLater(w)
+        was_down = self.down_since is not None
+        try:
+            if not self.ok:
+                self.ok = self.same_models()
+            body, kind = self._body(x)
+            _raise_if_stopping(stop_event)
+            if pre_send is not None:
+                pre_send()
+            r = self.http.post(f"{self.url}/{op}", content=body, headers={"Content-Type": kind}, timeout=self.timeout)
+            _raise_if_stopping(stop_event)
+            r.raise_for_status()
+            out = parse(r.json())
+        except Stopping:
+            raise
+        except Exception as e:
+            if _is_stopping(stop_event):
+                _raise_if_stopping(stop_event)
+            if getattr(e, "_voiceprint_abort", False):
+                raise
+            if (status := getattr(getattr(e, "response", None), "status_code", 0)) in BAD_SAMPLE_STATUSES:
+                CALLS[op, "error"] += 1
+                log.error("infer service %s: %d, %.3f s of samples %s; not tried again", op, status, len(x) / 16000,
+                          {400: "it does not take (none, or not finite)", 413: "over its limit"}.get(status, "its model will not take"))
+                raise
+            self.failed(op, e)
+            raise
+        self._back()
+        with self._lock:
+            CALLS[op, "retried" if was_down else "remote"] += 1
+        return out
+
+    def try_embed(self, x: np.ndarray, *, stop_event: threading.Event | None = None, pre_send=None) -> np.ndarray:
+        return self.try_once("embed", x, voiceprint, stop_event=stop_event, pre_send=pre_send)
+
+    def try_music_evidence(self, x: np.ndarray, *, stop_event: threading.Event | None = None, pre_send=None) -> tuple[bool, dict | None]:
+        return self.try_once("music", x, _music_reply, stop_event=stop_event, pre_send=pre_send)
+
+    def _new_async_client(self):
+        import httpx2
+        return httpx2.AsyncClient(
+            timeout=httpx2.Timeout(self.timeout, connect=2),
+            trust_env=False,
+            headers={"Authorization": f"Bearer {self._token}"},
+        )
+
+    async def _async_same_models(self, client, *, stop_event: threading.Event | None = None) -> bool:
+        _raise_if_stopping(stop_event)
+        r = await client.get(f"{self.url}/health")
+        _raise_if_stopping(stop_event)
+        r.raise_for_status()
+        return self._check_health_payload(r.json())
+
+    async def async_try_once(
+        self,
+        op: str,
+        x: np.ndarray,
+        parse,
+        *,
+        stop_event: threading.Event | None = None,
+        pre_send=None,
+    ):
+        """Truly cancellable async single-attempt remote call for `voiceprint_backfill`.
+
+        Cancelling the owning tenant's AnyIO CancelScope aborts the in-flight HTTP request and
+        closes its socket immediately without leaking worker threads or `threads.INFER` slots.
+        `pre_send` runs after `/health` and body serialization, immediately before `client.post(...)`.
+        """
+        import anyio
+
+        _raise_if_stopping(stop_event)
+        if self.fail_fast:
+            is_probe = False
+            with self._lock:
+                now = time.monotonic()
+                if now < self.circuit_until:
+                    CALLS[op, "circuit_open"] += 1
+                    raise InferDegraded(op, "circuit_open", circuit_open=True)
+                if self.circuit_until > 0.0:
+                    if self._probing:
+                        CALLS[op, "circuit_open"] += 1
+                        raise InferDegraded(op, "circuit_open", circuit_open=True)
+                    self._probing = True
+                    is_probe = True
+            try:
+                async with self._new_async_client() as client:
+                    if not self.ok:
+                        self.ok = await self._async_same_models(client, stop_event=stop_event)
+                    body, kind = self._body(x)
+                    _raise_if_stopping(stop_event)
+                    if pre_send is not None:
+                        pre_send()
+                    r = await client.post(
+                        f"{self.url}/{op}",
+                        content=body,
+                        headers={"Content-Type": kind},
+                        timeout=self.timeout,
+                    )
+                    _raise_if_stopping(stop_event)
+                    r.raise_for_status()
+                    out = parse(r.json())
+            except anyio.get_cancelled_exc_class():
+                if is_probe:
+                    with self._lock:
+                        self._probing = False
+                raise
+            except Stopping:
+                if is_probe:
+                    with self._lock:
+                        self._probing = False
+                raise
+            except Exception as e:
+                if is_probe:
+                    with self._lock:
+                        self._probing = False
+                if _is_stopping(stop_event):
+                    _raise_if_stopping(stop_event)
+                if getattr(e, "_voiceprint_abort", False):
+                    raise
+                if (status := getattr(getattr(e, "response", None), "status_code", 0)) in BAD_SAMPLE_STATUSES:
+                    with self._lock:
+                        CALLS[op, "error"] += 1
+                    log.error("infer service %s: %d, %.3f s of samples %s; not tried again", op, status, len(x) / 16000,
+                              {400: "it does not take (none, or not finite)", 413: "over its limit"}.get(status, "its model will not take"))
+                    raise
+                reason = self._trip_circuit(op, e)
+                raise InferDegraded(op, reason, circuit_open=False) from e
+            self._back()
+            with self._lock:
+                self._probing = False
+                CALLS[op, "remote"] += 1
+            return out
+
+        w = self.next_try - time.monotonic()
+        if w > 0:
+            raise InferRetryLater(w)
+        was_down = self.down_since is not None
+        try:
+            async with self._new_async_client() as client:
+                if not self.ok:
+                    self.ok = await self._async_same_models(client, stop_event=stop_event)
+                body, kind = self._body(x)
+                _raise_if_stopping(stop_event)
+                if pre_send is not None:
+                    pre_send()
+                r = await client.post(
+                    f"{self.url}/{op}",
+                    content=body,
+                    headers={"Content-Type": kind},
+                    timeout=self.timeout,
+                )
+                _raise_if_stopping(stop_event)
+                r.raise_for_status()
+                out = parse(r.json())
+        except anyio.get_cancelled_exc_class():
+            raise
+        except Stopping:
+            raise
+        except Exception as e:
+            if _is_stopping(stop_event):
+                _raise_if_stopping(stop_event)
+            if getattr(e, "_voiceprint_abort", False):
+                raise
+            if (status := getattr(getattr(e, "response", None), "status_code", 0)) in BAD_SAMPLE_STATUSES:
+                CALLS[op, "error"] += 1
+                log.error("infer service %s: %d, %.3f s of samples %s; not tried again", op, status, len(x) / 16000,
+                          {400: "it does not take (none, or not finite)", 413: "over its limit"}.get(status, "its model will not take"))
+                raise
+            self.failed(op, e)
+            raise
+        self._back()
+        with self._lock:
+            CALLS[op, "retried" if was_down else "remote"] += 1
+        return out
+
+    async def async_try_embed(self, x: np.ndarray, *, stop_event: threading.Event | None = None, pre_send=None) -> np.ndarray:
+        return await self.async_try_once("embed", x, voiceprint, stop_event=stop_event, pre_send=pre_send)
+
+    async def async_try_music_evidence(
+        self, x: np.ndarray, *, stop_event: threading.Event | None = None, pre_send=None
+    ) -> tuple[bool, dict | None]:
+        return await self.async_try_once("music", x, _music_reply, stop_event=stop_event, pre_send=pre_send)
 
     def once(self, op: str, x: np.ndarray, parse, timeout: float):
         """One try of at most timeout s, none while the service fails or is unchecked (TimeoutError): for a call that
@@ -377,11 +639,7 @@ class Remote:
             raise ValueError(f"scene model {name} not checked against the service: not in this Remote's (SOUND_MODEL)")
         return self._post(f"scene/{name}", x, sound.parse(name, len(x)))
 
-    def same_models(self) -> bool:
-        """GET /health with the token; ValueError when its model files or DIM are not this server's."""
-        r = self.http.get(f"{self.url}/health")
-        r.raise_for_status()
-        h = r.json()
+    def _check_health_payload(self, h: dict) -> bool:
         self.f32 = "f32le" in (h.get("formats") or [])
         if self.need is not None:
             if any((h.get("scene") or {}).get(k) != v for k, v in self.need.items()):
@@ -391,6 +649,12 @@ class Remote:
             raise ValueError(f"the service has other models ({h.get('models')}, dim {h.get('dim')}) than this server "
                              f"({models()}, dim {DIM})")
         return True
+
+    def same_models(self) -> bool:
+        """GET /health with the token; ValueError when its model files or DIM are not this server's."""
+        r = self.http.get(f"{self.url}/health")
+        r.raise_for_status()
+        return self._check_health_payload(r.json())
 
 
 # Only these original bound methods delegate to the scored path. A bool-only

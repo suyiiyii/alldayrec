@@ -14,6 +14,7 @@ import pytest
 from alldayrec import core
 from alldayrec import db
 from alldayrec import device_pipeline
+from alldayrec import voiceprint_backfill
 from alldayrec import trim
 from alldayrec.tenant import T
 from test_backlog import DEVICE as MIC, PIECE_S as P, SR, hear, rig, save, tone, wav
@@ -133,8 +134,9 @@ def finalize(tmp_path, monkeypatch, before=lambda t0: None, want=("1", "2")):
     async def run():
         async with anyio.create_task_group() as tg:
             tg.start_soon(device_pipeline.pipeline, MIC)
+            tg.start_soon(voiceprint_backfill.loop)
             for _ in range(120):
-                if [r["text"] for r in finals()] == list(want):
+                if [r["text"] for r in finals()] == list(want) and not db.has_pending_voiceprints(MIC, "", "~"):
                     break
                 await anyio.sleep(0.5)
             tg.cancel_scope.cancel()

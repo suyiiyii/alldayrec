@@ -202,13 +202,32 @@ def _denied(reason):
     return VoiceprintPolicyDecision(allowed=False, enabled=False, allow_other=False, reason=reason)
 
 
+TRANSIENT_POLICY_REASONS = frozenset({"policy_unavailable", "cleanup_pending"})
+
+
 def _allowed(d):
     return d.allowed and d.enabled and not d.geo_blocked
+
+
+def policy_state(decision: VoiceprintPolicyDecision | None = None) -> tuple[str, VoiceprintPolicyDecision]:
+    """Classify a single policy decision into ('allow' | 'transient' | 'deny', decision)."""
+    d = evaluate_policy() if decision is None else decision
+    if _allowed(d):
+        return "allow", d
+    if d.reason in TRANSIENT_POLICY_REASONS:
+        return "transient", d
+    return "deny", d
 
 
 def policy_allows_embed(headers: Mapping[str, str] | None = None) -> bool:
     """Permission for temporary voice matching, including owner-only mode."""
     return _allowed(evaluate_policy(headers))
+
+
+def policy_allows_or_transient(headers: Mapping[str, str] | None = None) -> bool:
+    """True when policy allows embedding OR is transiently unavailable (do not destructively purge audio)."""
+    d = evaluate_policy(headers)
+    return _allowed(d) or d.reason in TRANSIENT_POLICY_REASONS
 
 
 def policy_allows_vault(headers: Mapping[str, str] | None = None) -> bool:
@@ -229,9 +248,9 @@ def cleanup_pending() -> bool:
     return bool(job and job.get("generation") != t.cleanup_generation)
 
 
-def extraction_cutoff_ms() -> int | None:
+def extraction_cutoff_ms(decision: VoiceprintPolicyDecision | None = None) -> int | None:
     """Do not recreate a cleared or expired voice from a delayed piece or a prior recording."""
-    d = evaluate_policy()
+    d = evaluate_policy() if decision is None else decision
     if not _allowed(d):
         return 2**63 - 1
     cleared = db.kv("voiceprints_cleared_at")
@@ -259,8 +278,8 @@ def sample_ms(start, used=None):
         return None
 
 
-def may_extract_at(start, used=None) -> bool:
-    cutoff = extraction_cutoff_ms()
+def may_extract_at(start, used=None, *, decision: VoiceprintPolicyDecision | None = None) -> bool:
+    cutoff = extraction_cutoff_ms(decision=decision)
     if cutoff is None:
         return True
     stamp = sample_ms(start, used)
@@ -275,18 +294,18 @@ def restrict_segments(segs, at):
                 g["_no_voice"] = True
 
 
-def matching_banks():
+def matching_banks(decision: VoiceprintPolicyDecision | None = None):
     """Load only the identity classes the active tenant is authorized to match."""
     from alldayrec import bank
-    d = evaluate_policy()
+    d = evaluate_policy() if decision is None else decision
     if not _allowed(d):
         return {}, {}
-    return bank.owner_bank(), ({k: e for k, (_, e) in db.people().items()} if d.allow_other else {})
+    return bank.owner_bank(decision=d), ({k: e for k, (_, e) in db.people(decision=d).items()} if d.allow_other else {})
 
 
-def matching_stamp() -> tuple:
+def matching_stamp(decision: VoiceprintPolicyDecision | None = None) -> tuple:
     """A generation for clear/expiry plus both live permissions. No voice data in the stamp."""
-    policy = evaluate_policy()
+    policy = evaluate_policy() if decision is None else decision
     allowed = _allowed(policy)
     expired = None
     if allowed:
@@ -296,9 +315,9 @@ def matching_stamp() -> tuple:
     return clear_generation(), allowed, allowed and policy.allow_other, expired
 
 
-def filter_labels(rows, stamp=None):
+def filter_labels(rows, stamp=None, *, decision: VoiceprintPolicyDecision | None = None):
     """An in-flight result can retain anonymous turns, never a name from an obsolete bank."""
-    current = matching_stamp()
+    current = matching_stamp(decision=decision)
     valid = current[1] and (stamp is None or stamp == current)
     if valid and current[2]:
         return
@@ -988,6 +1007,11 @@ def clear_voiceprints(*, retry_only=False) -> dict:
                     db.put_kv("voiceprints_cleared_at", dt.datetime.now().isoformat(timespec="milliseconds"), t)
                     for table in ("voiceprint_vault", "voices", "apart", "seg_emb", "enrolled", "people", "people_samples"):
                         counts[table] = t.execute(f"DELETE FROM {table}").rowcount
+                    t.execute(
+                        "UPDATE voiceprint_jobs SET status = 'skipped', reason = 'voiceprints_cleared', updated_at = ? "
+                        "WHERE status = 'pending'",
+                        (dt.datetime.now().isoformat(timespec="seconds"),),
+                    )
                     for key in ("selfvoice", "voicecheck", "me_centroids", "voiceprint_selector", "voiceprints_owner_rebuild"):
                         t.execute("DELETE FROM kv WHERE key=?", (key,))
                 locks.enter_context(team.owner_lock)
@@ -995,10 +1019,15 @@ def clear_voiceprints(*, retry_only=False) -> dict:
                 if not job["notify"] and get_policy_provider() is _DEFAULT_POLICY:
                     team.cleanup_generation = job["generation"]
             _drop_matching_cache(job["generation"])
+            team.voiceprint_cache.clear()
             team.owner = {}
             failed, deleted = _finish_clear(job)
             if failed["owner"] or failed["clips"]:
                 team.cleanup_generation = None
+
+        # Cancel and drain all pre-wipe in-flight async backfill HTTP requests outside the SQL tx and owner lock.
+        from alldayrec import voiceprint_backfill
+        voiceprint_backfill.cancel_inflight(team, before_generation=job["generation"])
 
         # Do not call the external policy hook under the SQLite write transaction or owner lock.
         if job["notify"]:
