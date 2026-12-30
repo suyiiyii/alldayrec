@@ -83,6 +83,58 @@ def test_save_reports_late_like_save_file(store, monkeypatch):
     assert tuple(row) == (3, 3, 3 * audio.SR, audio.envelope(np.zeros(3 * audio.SR, np.int16)))
 
 
+def test_piece_starting_behind_the_reader_only_its_overlap_is_late_and_its_new_end_streams(store):
+    """A recorder's new file starts with audio sent before it: its first piece starts behind the reader's and ends past
+    it (12-30: 7.5 s of new speech registered late, heard minutes afterwards)."""
+    x = np.concatenate([tone(i, 1) for i in range(60)])
+    save = lambda a, b: audio.save(D, ms(a), wav(x[round(a * audio.SR):round(b * audio.SR)]), "audio/wav")
+    ranges = lambda: [json.loads(r[0]) for r in db.conn().execute("SELECT ranges FROM late_spans ORDER BY start_ms")]
+    save(15, 25)
+
+    got = []
+
+    async def read():
+        async for _, y in audio.stream(D, None):
+            got.append(y)
+
+    async def until(seconds):  # the reader has been handed that much, and waits for more
+        with anyio.fail_after(10):
+            while sum(map(len, got)) < seconds * audio.SR or audio.queued(D):
+                await anyio.sleep(0.02)
+
+    async def run():
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(read)
+            await until(10)
+            assert not ranges()
+            save(12, 32)
+            assert audio.queued(D) == 1, "the pipeline does not finalize past audio its reader still gets"
+            assert ranges() == [[[ms(12), ms(15)]]], "what is before the reader's place, less what was there"
+            await until(17)
+            save(20, 24), save(26, 31)  # behind the reader and all of it there already: neither late nor handed out
+            save(32, 40)
+            await until(25)
+            tg.cancel_scope.cancel()
+    anyio.run(run)
+    assert ranges() == [[[ms(12), ms(15)]]]
+    heard_x = np.concatenate(got)
+    assert len(heard_x) == 25 * audio.SR and np.array_equal(heard_x, x[15 * audio.SR:40 * audio.SR]), "15-40 s, each moment once"
+    assert db.kv(f"read_to:{D}") == ms(32) and db.kv(f"read_end:{D}") == ms(40)
+
+
+def test_piece_long_behind_the_reader_is_late_as_a_whole(store):
+    """The reader looks TAIL_MS back for a new end: one starting earlier goes to the late queue with all of it."""
+    T().read_to[D] = ms(700)
+    db.put_kv(f"read_to:{D}", ms(700))
+    db.put_kv(f"read_end:{D}", ms(710))
+    with db.tx() as t:
+        late_store.record(t, D, ms(0), ms(720), 1)
+    assert [json.loads(r[0]) for r in db.conn().execute("SELECT ranges FROM late_spans")] == [[[ms(0), ms(720)]]]
+    with db.tx() as t:
+        late_store.record(t, D, ms(705), ms(708), 2)  # started after the reader's: not late, once() skips it
+    assert db.conn().execute("SELECT count(*) FROM late_spans").fetchone()[0] == 1
+
+
 def test_ledger_subtracts_all_prior_coverage_and_preserves_holes(store):
     for start, sec in [(10, 10), (30, 10), (15, 2)]:
         db.conn().execute("INSERT INTO pieces (device,start_ms,seconds,path,received_ms) VALUES (?,?,?,?,?)", (D, ms(start), sec, "x", 1))

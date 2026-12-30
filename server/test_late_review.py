@@ -1,6 +1,7 @@
 """Regression cases from the independent late-audio review; all four must-fixes fail on 6a56f55."""
 import datetime as dt
 import json
+import time
 
 import anyio
 import numpy as np
@@ -42,9 +43,11 @@ def test_restart_mid_late_processing_hands_unfinalized_audio_back_to_live(store,
     db.put_kv(f"read_to:{D}", ms(0))
     db.put_kv(f"read_end:{D}", ms(10))
     db.put_kv(f"finalized_to:{D}", iso(10))
-    # A longer resend's unfinalized tail legitimately enters the late processor.
+    # Late and past finalized_to (its reader's place was further on then), being processed as the pipeline restarts.
     audio.save(D, ms(0), b"longer", "audio/wav")
-    late_store.release(D)
+    assert late_store.claim() is None, "a longer resend's new end is the reader's, not late"
+    with db.tx() as t:
+        late_store.enqueue(t, D, ms(10), ms(20), round(time.time() * 1000), True)
     s = late_store.claim()
     assert s and s["status"] == "processing"
     async def run():
