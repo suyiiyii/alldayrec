@@ -110,9 +110,27 @@ class MainActivity : FlutterActivity() {
         File(getExternalFilesDir(null), "update.apk").delete()  // one left by a download forgotten: the next would be update-1.apk
     }
 
+    private var discovery: ServerDiscovery? = null
+
+    private fun discover(result: MethodChannel.Result) {
+        if (discovery != null || (Build.VERSION.SDK_INT >= 37 && !granted(Manifest.permission.ACCESS_LOCAL_NETWORK))) {
+            return result.success(emptyList<Any>())
+        }
+        val nsd = getSystemService(android.net.nsd.NsdManager::class.java)
+            ?: return result.success(emptyList<Any>())
+        discovery = ServerDiscovery(nsd) { rows ->
+            discovery = null
+            result.success(rows)
+        }
+        discovery?.start()
+    }
+
     /** The page gone for good (back, or the system took it), not turned: the debug interface (Dart's) went with its
      *  engine, so the native side's goes too; the recorder service may live on (debugReset() covers a new engine). */
     override fun onDestroy() {
+        discovery?.finish()
+        network?.success(false)
+        network = null
         LiveSummaryPushReceiver.attachFlutterEmitter(null)
         recorderChannel = null
         if (!isChangingConfigurations) debug(mapOf("action" to "on", "on" to false))
@@ -123,6 +141,10 @@ class MainActivity : FlutterActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == LOCAL_NETWORK) {
+            network?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+            network = null
+        }
         if (requestCode == 4) {
             cameraPermission?.success(granted(Manifest.permission.CAMERA))
             cameraPermission = null
@@ -202,6 +224,8 @@ class MainActivity : FlutterActivity() {
                         requestPermissions(arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK), LOCAL_NETWORK)
                     }
                 }
+                "discoverServers" -> discover(result)
+                "rememberMove" -> result.success(RecordingAccount.rememberMove(this, call.argument("from"), call.argument("to")))
                 "start" -> {
                     val account = UploadTarget.from(call.argument("server"), call.argument("token"))
                     if (account == null)
@@ -561,14 +585,6 @@ class MainActivity : FlutterActivity() {
         val uris = if (clip != null) (0 until clip.itemCount).map { clip.getItemAt(it).uri } else listOfNotNull(data?.data)
         picked?.success(if (resultCode == RESULT_OK) uris.map { it.toString() } else emptyList())
         picked = null
-    }
-
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
-        super.onRequestPermissionsResult(code, permissions, results)
-        if (code == LOCAL_NETWORK) {
-            network?.success(results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
-            network = null
-        }
     }
 
     private companion object {

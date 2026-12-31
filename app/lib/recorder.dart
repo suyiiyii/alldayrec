@@ -16,10 +16,16 @@ bool localServer(String server) {
   final host = Uri.tryParse(server)?.host.toLowerCase() ?? '';
   final ip = InternetAddress.tryParse(host);
   if (ip == null) return host.isNotEmpty && host != 'localhost' && (!host.contains('.') || host.endsWith('.local'));
-  if (ip.isLoopback) return false;
+  return !ip.isLoopback && localAddress(ip);
+}
+
+// Numeric endpoints eligible for direct pairing and discovery.
+bool localAddress(InternetAddress ip) {
+  if (ip.isLoopback) return true;
   final b = ip.rawAddress;
   if (b.length == 16) return ip.isLinkLocal || (b.first & 0xfe) == 0xfc;
-  return ip.isLinkLocal || b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+  return ip.isLinkLocal || b[0] == 10 || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) ||
+      (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
       (b[0] == 192 && b[1] == 168);
 }
 
@@ -51,6 +57,12 @@ class Recorder {
       ...slices,
     });
   }
+  static Future<List> discover(bool prompt) async {
+    if (prompt && !await localNetwork()) return [];
+    return await _ch.invokeListMethod('discoverServers') ?? [];
+  }
+  static Future<bool> rememberMove(String from, String to) async =>
+      await _ch.invokeMethod<bool>('rememberMove', {'from': from, 'to': to}) == true;
   static Future<void> slices(Map<String, int> slices) => _ch.invokeMethod('slices', slices);  // a running recorder takes them at once
   static Future<void> stop() => _ch.invokeMethod('stop');
   /// Explicitly retries resuming an interrupted or post-kill iOS phone-microphone recording.

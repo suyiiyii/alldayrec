@@ -3,4 +3,4 @@
 "NSMicrophoneUsageDescription" = "Record audio and send it to the connected server for transcription.";
 "NSCameraUsageDescription" = "The camera scans the sign-in QR code";
 "NSPhotoLibraryUsageDescription" = "Picks a sign-in QR code image from your photos";
-"NSLocalNetworkUsageDescription" = "Joins the recorder bean's own hotspot to fetch its audio fast";
+"NSLocalNetworkUsageDescription" = "Find and connect to AllDayRec servers on your local network and join the recorder bean’s temporary hotspot to retrieve recordings.";

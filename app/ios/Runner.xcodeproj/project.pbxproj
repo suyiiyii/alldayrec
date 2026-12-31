@@ -15,6 +15,7 @@
 		BD25C9DD634936EC0D8D5AA1 /* QrScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD25C9DD634936EC0D8D5AA2 /* QrScanner.swift */; };
 		7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */; };
 		A1B2C3D42F0000000000A001 /* Recorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000A002 /* Recorder.swift */; };
+		DA61DE612F0000000000A001 /* ServerDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA61DE612F0000000000A002 /* ServerDiscovery.swift */; };
 		A1B2C3D42F0000000000C101 /* UploadQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000C102 /* UploadQueue.swift */; };
 		A1B2C3D42F0000000000C111 /* Uploader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000C112 /* Uploader.swift */; };
 		A1B2C3D42F0000000000C121 /* Slicer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F0000000000C122 /* Slicer.swift */; };
@@ -102,6 +103,7 @@
 		BD25C9DD634936EC0D8D5AA2 /* QrScanner.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = QrScanner.swift; sourceTree = "<group>"; };
 		7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000A002 /* Recorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Recorder.swift; sourceTree = "<group>"; };
+		DA61DE612F0000000000A002 /* ServerDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerDiscovery.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000C102 /* UploadQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadQueue.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000C112 /* Uploader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Uploader.swift; sourceTree = "<group>"; };
 		A1B2C3D42F0000000000C122 /* Slicer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Slicer.swift; sourceTree = "<group>"; };
@@ -238,6 +240,7 @@
 				5B776A000000000000000007 /* live-activity-silent.aiff */,
 				5B776A00000000000000000B /* RecordingToday.swift */,
 				A1B2C3D42F0000000000A002 /* Recorder.swift */,
+				DA61DE612F0000000000A002 /* ServerDiscovery.swift */,
 				A1B2C3D42F0000000000C102 /* UploadQueue.swift */,
 				A1B2C3D42F0000000000C112 /* Uploader.swift */,
 				A1B2C3D42F0000000000C122 /* Slicer.swift */,
@@ -482,6 +485,7 @@
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				A1B2C3D42F0000000000A001 /* Recorder.swift in Sources */,
+				DA61DE612F0000000000A001 /* ServerDiscovery.swift in Sources */,
 				A1B2C3D42F0000000000C101 /* UploadQueue.swift in Sources */,
 				A1B2C3D42F0000000000C111 /* Uploader.swift in Sources */,
 				A1B2C3D42F0000000000C121 /* Slicer.swift in Sources */,

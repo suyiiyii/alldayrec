@@ -63,6 +63,21 @@ class RecordingAccountTest {
         assertEquals("", Uploader.glanceQuery(true, prefs))
     }
 
+    @Test fun verifiedMoveKeepsTheQueueAcrossRestartOnlyForTheSameCredential() {
+        val state = preferences()
+        val stores = mutableMapOf<String, SharedPreferences>()
+        fun prefs(scope: String) = stores.getOrPut(scope) { preferences() }
+        val a = endpoint("first")
+        val b = endpoint("first", "https://new.invalid")
+        val first = QueueIdentity.bind(state, QueueIdentity.OFF, ::prefs, a, null) {}
+        assertFalse(QueueIdentity.rememberMove(state, first, a, b.server, a.server))
+        assertTrue(QueueIdentity.rememberMove(state, first, a, a.server, b.server))
+        assertEquals(first, QueueIdentity.bind(state, first, ::prefs, b, null) { fail() })
+        assertEquals(b.server, prefs(first).uploadTarget()?.server)
+        assertEquals(first, QueueIdentity.bind(state, first, ::prefs, b, null) { fail() })
+        assertNotEquals(first, QueueIdentity.bind(state, first, ::prefs, endpoint("other", b.server), null) {})
+    }
+
     @Test fun flatDirectoryRequiresProof() {
         val a = endpoint("alpha")
         val b = endpoint("bravo")

@@ -713,6 +713,55 @@ class AppLocalizationsEn extends AppLocalizations {
   String get serverAddress => 'Server URL';
 
   @override
+  String get startServer => 'I don’t have a server yet';
+
+  @override
+  String get nearbyServers => 'Nearby servers';
+
+  @override
+  String get searchingServers => 'Looking for servers…';
+
+  @override
+  String get noServersFound =>
+      'No servers found. Check local network access, scan a QR code or enter the address.';
+
+  @override
+  String get manualConnect => 'Connect manually';
+
+  @override
+  String get pairCheck => 'Compare these digits';
+
+  @override
+  String get pairPrompt =>
+      'Compare with the computer or web page. Allow only if the digits match. Otherwise reject. Expires in two minutes.';
+
+  @override
+  String get pairRejected => 'The computer declined the request.';
+
+  @override
+  String get pairExpired => 'Request expired or already used. Try again.';
+
+  @override
+  String get pairForbidden =>
+      'Pairing is disabled or restricted. Connect directly over your local network or Tailscale, without a proxy.';
+
+  @override
+  String get pairLimited => 'Too many requests. Try again later.';
+
+  @override
+  String get pairInvalid => 'Verification failed. Try again.';
+
+  @override
+  String get pairUnavailable =>
+      'Couldn’t pair. Check your connection or scan the QR code.';
+
+  @override
+  String get serverFound => 'New server address verified. Resuming uploads.';
+
+  @override
+  String get startOpenFailed => 'Couldn’t open the browser.';
+
+  @override
   String get connectServer => 'Connect to a server';
 
   @override

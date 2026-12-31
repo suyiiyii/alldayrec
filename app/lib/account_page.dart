@@ -37,7 +37,7 @@ class AccountPage extends StatefulWidget {
   final AccountUiHost host;
 
   /// Another self-hosted server or token.
-  final Future<void> Function(String server, String token) onConnect;
+  final Future<void> Function(String server, String token, {String? serverId}) onConnect;
 
   /// Signs out; the sign-in page of [next] follows.
   final Future<void> Function(AuthMode next) onSignOut;
@@ -92,7 +92,7 @@ class _AccountPageState extends State<AccountPage> {
     final mode = widget.adapter.mode, managed = mode == AuthMode.managed;
     final account = managed ? widget.adapter.buildAccountSettingsSection(context, widget.host) : null;
     final privacy = managed ? widget.adapter.buildPrivacyExtension(context, widget.host) : null;
-    return ListView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 32), children: [
+    return SingleChildScrollView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 32), child: Column(children: [
       account ?? accountCard(context, widget.adapter, widget.session),
       if (!managed)
         groupCard(context, l.server, [
@@ -122,6 +122,6 @@ class _AccountPageState extends State<AccountPage> {
               onTap: () => _leave(mode, l.signOut),
             ),
         ]),
-    ]);
+    ]));
   }
 }
