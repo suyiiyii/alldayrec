@@ -23,7 +23,11 @@ final class UploadQueue {
     self.chunks = root.appendingPathComponent("chunks", isDirectory: true)
     self.target = target
     self.accountId = accountId
-    if target != nil { try? FileManager.default.createDirectory(at: chunks, withIntermediateDirectories: true) }
+    if target != nil {
+      try? FileManager.default.createDirectory(at: chunks, withIntermediateDirectories: true)
+      // Resolve the policy before a background resume or an upload can create the first archive.
+      initializeCopies(global: legacy ? UserDefaults.standard.object(forKey: "flutter.archive") as? Bool : nil)
+    }
   }
 
   /// The same managed principal can renew credentials without interrupting capture.
@@ -156,5 +160,113 @@ struct UploadQueues {
     let key = legacy ? "legacy" : owner
     return UploadQueue(key: key, owner: owner, accountId: id, target: target, root: legacy ? support : folder(key),
                        legacy: legacy, prefs: legacy ? settings : UserDefaults(suiteName: suite + "." + key)!)
+  }
+}
+
+extension UploadQueue {
+  var copies: URL {
+    documentFolder(FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0], "recordings")
+  }
+  var unsaved: URL { support.appendingPathComponent("unsaved-recordings", isDirectory: true) }
+
+  // Only the original flat queue may inherit the old global preference.
+  func initializeCopies(global: Bool?) {
+    guard prefs.dictionary(forKey: "copies") == nil else { return }
+    let old = (legacy ? global : nil) ?? (prefs.object(forKey: "archive") as? Bool)
+    if old ?? FileManager.default.fileExists(atPath: copies.path) { return }
+    chooseCopies(old == false ? 0 : 3)
+  }
+
+  // Missing means an existing owner has not chosen yet. Never expire these files.
+  var copyDays: Int { prefs.dictionary(forKey: "copies")?["days"] as? Int ?? -1 }
+
+  static func isolate(_ file: URL, in folder: URL) throws {
+    let fm = FileManager.default
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    var dest = folder.appendingPathComponent(file.lastPathComponent)
+    if fm.fileExists(atPath: dest.path) {
+      let name = file.deletingPathExtension().lastPathComponent + "@" + UUID().uuidString
+      dest = folder.appendingPathComponent(name).appendingPathExtension(file.pathExtension)
+    }
+    try fm.moveItem(at: file, to: dest)
+  }
+
+  @discardableResult static func archive(_ file: URL, in root: URL, ack: Date?) throws -> URL {
+    guard let piece = Store.piece(file) else { throw CocoaError(.fileReadCorruptFile) }
+    let fmt = DateFormatter()
+    fmt.locale = Locale(identifier: "en_US_POSIX"); fmt.dateFormat = "yyyy-MM-dd"
+    let day = root.appendingPathComponent(fmt.string(from: Date(timeIntervalSince1970: Double(piece.start) / 1000)))
+    let fm = FileManager.default
+    try fm.createDirectory(at: day, withIntermediateDirectories: true)
+    var dest = day.appendingPathComponent(file.lastPathComponent)
+    if let ack {
+      try fm.setAttributes([.modificationDate: ack], ofItemAtPath: file.path)
+    } else {
+      // Retried copies already count toward the persisted daily total. Preserve their ACK mtime.
+      dest = day.appendingPathComponent(file.deletingPathExtension().lastPathComponent + "@recovered")
+        .appendingPathExtension(file.pathExtension)
+    }
+    // Both paths are in this app's container. Replace atomically, without unlinking the prior copy first.
+    if rename(file.path, dest.path) != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    return dest
+  }
+
+  func retryCopies(days: Int, root: URL, export: (URL, Data) throws -> Void) throws {
+    let fm = FileManager.default
+    let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+    for f in try fm.contentsOfDirectory(at: unsaved, includingPropertiesForKeys: Array(keys)) {
+      let values = try f.resourceValues(forKeys: keys)
+      guard days == copyDays, values.isRegularFile == true, values.isSymbolicLink == false,
+            f.lastPathComponent.first?.isNumber == true, Store.piece(f) != nil else { throw CocoaError(.fileWriteNoPermission) }
+      switch days {
+      case -2:
+        guard let data = prefs.dictionary(forKey: "copies")?["bookmark"] as? Data else {
+          throw CocoaError(.fileWriteNoPermission)
+        }
+        try export(f, data)
+        try fm.removeItem(at: f)
+      case 0: try fm.removeItem(at: f) // explicit confirmation in Settings
+      default: try Self.archive(f, in: root, ack: nil)
+      }
+    }
+  }
+
+  func chooseCopies(_ days: Int, bookmark: Data? = nil) {
+    let since = prefs.dictionary(forKey: "copies")?["since"] as? Date ?? Date()
+    var choice: [String: Any] = ["days": days, "since": since]
+    if let bookmark { choice["bookmark"] = bookmark }
+    prefs.set(choice, forKey: "copies")
+    prefs.removeObject(forKey: "copySweep")
+  }
+
+  func maintainCopies(now: Date = Date()) {
+    let days = copyDays
+    guard [3, 30].contains(days),
+          let since = prefs.dictionary(forKey: "copies")?["since"] as? Date,
+          now.timeIntervalSince(since) >= Double(days * 86400),
+          now.timeIntervalSince(prefs.object(forKey: "copySweep") as? Date ?? .distantPast) >= 3600 else { return }
+    prefs.set(now, forKey: "copySweep")
+    DispatchQueue.global(qos: .utility).async { [self] in
+      Self.sweep(copies, days: days, now: now) { copyDays == days }
+    }
+  }
+
+  static func sweep(_ root: URL, days: Int, now: Date, active: () -> Bool) {
+    let fm = FileManager.default
+    guard [3, 30].contains(days),
+          (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
+          let dates = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isSymbolicLinkKey]) else { return }
+    let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
+    for day in dates where day.lastPathComponent.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+      guard (try? day.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
+            let files = try? fm.contentsOfDirectory(at: day, includingPropertiesForKeys: Array(keys)) else { continue }
+      for f in files {
+        guard active() else { return }
+        guard f.lastPathComponent.first?.isNumber == true, Store.piece(f) != nil,
+              let v = try? f.resourceValues(forKeys: keys), v.isRegularFile == true, v.isSymbolicLink == false,
+              let ack = v.contentModificationDate, now.timeIntervalSince(ack) >= Double(days * 86400) else { continue }
+        try? fm.removeItem(at: f)
+      }
+    }
   }
 }

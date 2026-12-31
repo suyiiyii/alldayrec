@@ -188,11 +188,11 @@ void main() {
       uploadToken: 'up-1',
       accountId: 'user-1',
       device: 'TestPhone',
-      archive: true,
       source: 'mic',
       slices: defaultSlices,
     );
     expect(calls.last.method, 'start');
+    expect((calls.last.arguments as Map).containsKey('archive'), isFalse);
     expect((calls.last.arguments as Map)['token'], 'up-1');
     expect((calls.last.arguments as Map)['uploadToken'], 'up-1');
     expect((calls.last.arguments as Map)['accountId'], 'user-1');
@@ -346,7 +346,6 @@ void main() {
         body: SettingsPage(
           settings: settings,
           version: '1',
-          onKeepRecordings: (_) async {},
           onCheckUpdate: () {},
           onWeb: (title, path) => pages.add((title, path)),
           privacyExtra: const Text('region', key: Key('extra')),
@@ -443,7 +442,7 @@ void main() {
       locale: const Locale('en'),
       home: Scaffold(
         body: SettingsPage(key: const ValueKey('old_server'), settings: settings, adapter: SelfHostedAuthAdapter(),
-            version: '1', onKeepRecordings: (_) async {}, onCheckUpdate: () {}, onWeb: (_, _) {},
+            version: '1', onCheckUpdate: () {}, onWeb: (_, _) {},
             onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: oldApi),
       ),
     ));
@@ -798,7 +797,7 @@ void main() {
     await host.syncRecorder(settings);
     expect(calls, hasLength(1));
     expect(() => Recorder.start(server: a.server, token: a.accessToken, accountId: 'a',
-        device: 'phone', archive: false, source: 'mic', slices: {}), throwsA(isA<PlatformException>()));
+        device: 'phone', source: 'mic', slices: {}), throwsA(isA<PlatformException>()));
     expect(calls, hasLength(1));
   });
 

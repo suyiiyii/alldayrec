@@ -26,7 +26,7 @@
     <string name="link_bean_idle">录音豆已连上 · 没在录音</string>
     <string name="link_bean_wifi">Wi-Fi 快传中</string>
     <string name="link_error">录音设备出错：%1$s</string>
-    <string name="note_rejected">服务端无法解码一块，已丢弃</string>
+    <string name="note_rejected">服务端无法解码，已在手机上单独保留</string>
     <string name="note_upload_failed">上传失败 %1$s</string>
     <string name="note_end_failed">结束信号失败 %1$s</string>
     <string name="note_archive_failed">归档失败 %1$s</string>
@@ -45,6 +45,7 @@
     <string name="notice_bean_eta">补完约 %1$s</string>
     <string name="notice_minutes">%1$d 分钟</string>
     <string name="notice_hours_minutes">%1$d 小时 %2$d 分</string>
+    <string name="storage_full">存储空间已满，请释放空间后重新开始录音。</string>
     <string name="notice_recording_error">录音错误 %1$s</string>
     <string name="notice_paused">已暂停，还剩 %1$s 分钟</string>
     <string name="notice_battery">电量 %1$s%%</string>

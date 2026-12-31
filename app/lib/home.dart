@@ -24,6 +24,7 @@ import 'page_widgets.dart';
 import 'add_recorder_page.dart';
 import 'pause_button.dart';
 import 'recorder.dart';
+import 'recording_copies.dart';
 import 'recorder_page.dart';
 import 'recorder_status.dart';
 import 'session_controller.dart';
@@ -465,6 +466,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       final mode = await _sessions.restore(s, installed, _selfHostedFallback);
       if (!mounted || !identical(installed, _installedAdapter)) return;
       _activeMode = mode;
+      if (localServer(s.server) && !await Recorder.localNetwork() && mounted) {
+        _showSnack(AppLocalizations.of(context).localNetworkDenied);
+      }
+      if (!mounted || !identical(installed, _installedAdapter)) return;
       webPerf.configure(server: s.server, auth: s.token);
       await webPerf.loadCached();
       if (!mounted || !identical(installed, _installedAdapter)) return;
@@ -493,6 +498,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       }
       if (!mounted || !identical(installed, _installedAdapter)) return;
       setState(() => settings = s);
+      if (_signedIn) unawaited(_checkStorage());
       // Apply any cold-start deep link (e.g. alldayrec://live) before deciding which tab to load first.
       await _consumePendingLink();
       if (!mounted) return;
@@ -518,6 +524,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         if (!mounted || generation != _sessionGen) return;
       }
       setState(() => status = s);
+      if (_signedIn && ticks % 15 == 0) unawaited(_checkStorage());
       fastFor(s);  // a fast transfer: the chip and the panel every [fastEvery], as the device page
       // the BLE recorder records by itself: with it as the source the link just runs, no start/stop (a failed start,
       // e.g. a permission still to grant, is tried again every 30 s)
@@ -1305,6 +1312,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (!mounted) return;
     Navigator.popUntil(context, (r) => r.isFirst);
     setState(() => page = 0);
+    if (sessionChanged && _signedIn) unawaited(_checkStorage());
     if (_signedIn && (sessionChanged || !_tabRequested[0])) {
       unawaited(_ensureTabLoaded(0));
     }
@@ -1401,6 +1409,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text(running && !changed ? l.savedNextRecording : l.saved), behavior: SnackBarBehavior.floating));
     setState(() => page = 0);
+    if (sessionChanged && _signedIn) unawaited(_checkStorage());
     if (_signedIn && (sessionChanged || !_tabRequested[0])) {
       unawaited(_ensureTabLoaded(0));
     }
@@ -1515,7 +1524,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       final s = settings!;
       final slices = await Slices.fetch(s, stillCurrent: current) ?? await Slices.cached();
       if (!current()) return l.connectionRequired;
-      await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, accountId: _sessions.accountId, device: s.device, archive: s.archive, source: s.source,
+      await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, accountId: _sessions.accountId, device: s.device, source: s.source,
           slices: slices);
       return null;
     } on PlatformException catch (e) {
@@ -1593,7 +1602,39 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   }
 
+  bool _checkingStorage = false, _low = false, _failedCopy = false;
+  int? _prompted;
+
+  Future<void> _checkStorage() async {
+    if (_checkingStorage) return;
+    _checkingStorage = true;
+    final generation = _sessionGen;
+    try {
+      final state = await recordingCopies();
+      if (!mounted || generation != _sessionGen || state == null) return;
+      final l = AppLocalizations.of(context);
+      final low = lowStorage(state['free'] as int?), failed = state['failed'] == true;
+      final warnings = [if (low && !_low) l.copiesLow, if (failed && !_failedCopy) l.copiesFailed];
+      if (warnings.isNotEmpty) _showSnack(warnings.join(' '));
+      _low = low;
+      _failedCopy = failed;
+      if (state['prompt'] == true && _prompted != generation && ModalRoute.of(context)?.isCurrent == true) {
+        _prompted = generation;
+        await chooseCopies(context, -1, upgrade: true);
+      }
+    } on PlatformException {
+      if (mounted) _showSnack(AppLocalizations.of(context).settingNotSaved);
+    } finally {
+      _checkingStorage = false;
+    }
+  }
+
   Future<void> _connect(String server, String token) async {
+    if (localServer(server) && !await Recorder.localNetwork()) {
+      if (mounted) _showSnack(AppLocalizations.of(context).localNetworkDenied);
+      return;
+    }
+    if (!mounted) return;
     final s = settings!;
     _activeMode = AuthMode.selfHosted;
     s.server = server;
@@ -1700,10 +1741,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         settings: settings!,
         adapter: _adapter,
         version: version,
-        onKeepRecordings: (on) async {
-          await _switch('archive', on, (v) => settings!.archive = v);
-          if (mounted && running) _showSnack(AppLocalizations.of(context).savedNextRecording);
-        },
         onLockScreenTalk: (on) => _switch('glance', on, (v) => settings!.glance = v),
         onLanguage: (lang) {
           if (!mounted || generation != _sessionGen || !_signedIn) return;

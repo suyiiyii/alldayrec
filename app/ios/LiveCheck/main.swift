@@ -808,9 +808,13 @@ do {
   RecordingToday.addDeleted(piece, queue: queueDir)
   RecordingToday.flush()
   check(RecordingToday.seconds(now: start, queue: otherDir, archive: nil, prefs: other), 0, "late accounting cannot cross accounts")
-  RecordingToday.bootstrap(queue: queueDir, archive: nil, prefs: prefs, now: start)
+  let copies = root.appendingPathComponent("recordings")
+  let day = copies.appendingPathComponent(dayKey)
+  try! fm.createDirectory(at: day, withIntermediateDirectories: true)
+  try! fm.moveItem(at: piece, to: day.appendingPathComponent(piece.deletingPathExtension().lastPathComponent + "@recovered.ogg"))
+  RecordingToday.bootstrap(queue: queueDir, archive: copies, prefs: prefs, now: start)
   RecordingToday.flush()
-  check(RecordingToday.seconds(now: start, queue: queueDir, archive: nil, prefs: prefs), 2, "original ledger restored")
+  check(RecordingToday.seconds(now: start, queue: queueDir, archive: copies, prefs: prefs), 2, "restored copy counted only once")
 }
 
 // MARK: OTA / DFU updating mode, throttling, idle preservation, decision table and Codable compatibility

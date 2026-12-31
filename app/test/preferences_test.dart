@@ -100,21 +100,47 @@ void main() {
     await close(tester);
   });
 
-  for (final (key, was) in [('lock_screen_talk_switch', false), ('settings_keep_recordings_switch', true)]) {
-    testWidgets('$key: a switch that cannot be written goes back and says so', (tester) async {
-      SharedPreferences.setMockInitialValues({});
-      SharedPreferencesStorePlatform.instance = _FullDisk({for (final e in signedIn.entries) 'flutter.${e.key}': e.value});
-      native = idle;
-      await open(tester, ['Me', 'Settings']);
-      calls.clear();
-      await tester.tap(find.byKey(Key(key)));
-      await tester.pumpAndSettle();
-      expect(shown(tester, key), was);
-      expect(glances(), isNot(contains(true)));
-      expect(find.textContaining("Couldn't save"), findsOneWidget);
-      await close(tester);
-    });
-  }
+  testWidgets('legacy archive asks before expiry, saves once and never interrupts recording', (tester) async {
+    SharedPreferences.setMockInitialValues({...signedIn, 'archive': true});
+    int? saved;
+    native = (call) {
+      if (call.method == 'recordingCopies') {
+        expect(call.arguments, isNull);
+        return {'days': saved ?? -1, 'prompt': saved == null, 'free': 999999999};
+      }
+      if (call.method == 'setRecordingCopies') {
+        saved = call.arguments['days'] as int;
+        return true;
+      }
+      return idle(call);
+    };
+    await open(tester, []);
+    expect(find.textContaining('existing copies'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('copies_3')));
+    await tester.pumpAndSettle();
+    expect(saved, 3);
+    expect(calls.where((c) => c.method == 'stop'), isEmpty);
+    await close(tester);
+    await open(tester, []);
+    expect(find.textContaining('existing copies'), findsNothing);
+    expect(find.textContaining('Less than 1 GB'), findsOneWidget);
+    await close(tester);
+  });
+
+  testWidgets('lock screen: a switch that cannot be written goes back and says so', (tester) async {
+    const key = 'lock_screen_talk_switch';
+    SharedPreferences.setMockInitialValues({});
+    SharedPreferencesStorePlatform.instance = _FullDisk({for (final e in signedIn.entries) 'flutter.${e.key}': e.value});
+    native = idle;
+    await open(tester, ['Me', 'Settings']);
+    calls.clear();
+    await tester.tap(find.byKey(Key(key)));
+    await tester.pumpAndSettle();
+    expect(shown(tester, key), false);
+    expect(glances(), isNot(contains(true)));
+    expect(find.textContaining("Couldn't save"), findsOneWidget);
+    await close(tester);
+  });
 
   testWidgets('one of the two server settings missing: only that one is asked for again', (tester) async {
     tester.view.physicalSize = const Size(390, 2400);
@@ -132,7 +158,7 @@ void main() {
         localizationsDelegates: AppLocalizations.localizationsDelegates, supportedLocales: AppLocalizations.supportedLocales,
         locale: const Locale('en'),
         home: Scaffold(body: SettingsPage(
-            version: '1', onKeepRecordings: (_) async {}, onCheckUpdate: () {}, onWeb: (_, _) {},
+            version: '1', onCheckUpdate: () {}, onWeb: (_, _) {},
             settings: Settings()..server = 'https://example.invalid'..token = 'test',
             adapter: SelfHostedAuthAdapter(), onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: api))));
     await tester.pumpAndSettle();
@@ -162,7 +188,7 @@ void main() {
         localizationsDelegates: AppLocalizations.localizationsDelegates, supportedLocales: AppLocalizations.supportedLocales,
         locale: const Locale('en'),
         home: Scaffold(body: SettingsPage(
-            version: '1', onKeepRecordings: (_) async {}, onCheckUpdate: () {}, onWeb: (_, _) {},
+            version: '1', onCheckUpdate: () {}, onWeb: (_, _) {},
             settings: Settings()..server = 'https://example.invalid'..token = 'test',
             adapter: SelfHostedAuthAdapter(), onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: api))));
     await tester.pumpAndSettle();

@@ -17,7 +17,7 @@ import java.util.Locale
  *  decode as one): with 1 s pieces one request per piece cannot keep up when a request takes over a second (10-03:
  *  the queue grew to 16 s). */
 class Uploader(private val prefs: android.content.SharedPreferences, private val dir: File, server: String, token: String, private val device: String,
-               private val archive: File?) : Thread() {
+               private val archive: File?, private val resolver: android.content.ContentResolver? = null) : Thread() {
     private val events = DeviceLog.channel()
     @Volatile var target = UploadTarget.from(server, token)
         private set
@@ -135,6 +135,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                 if (System.currentTimeMillis() - haltedAt < HALT_MS) { sleep(2000); continue }
                 haltedAt = 0
             }
+            if (archive != null) RecordingCopies.maintain(archive, prefs)
             val q = files()
             letGo(q)
             ends(q)
@@ -161,8 +162,10 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                 if (a == Answer.OK || a == Answer.BAD_AUDIO) { if (held != null) holding += deviceOf(b[0]) else holding -= deviceOf(b[0]) }  // the server took the hold either way
                 when (a) {
                     Answer.OK -> {
-                        b.forEach(::keep); sent += b.size; note = null
+                        note = null
                         okAt = System.currentTimeMillis()
+                        b.forEach { keep(it, okAt) }
+                        sent += b.size
                         if (fails > 0) {
                             val s = (okAt - failedAt) / 1000
                             events.app(deviceOf(b[0]).ifEmpty { device }, "upload_ok", "上传恢复（之前连续失败 $fails 次，${if (s < 120) "$s 秒" else "${s / 60} 分钟"}）",
@@ -170,15 +173,17 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                         }
                         fails = 0
                     }
-                    Answer.BAD_AUDIO -> {  // the server keeps the bytes (recordings/rejected/); this phone says it lost them
+                    Answer.BAD_AUDIO -> {  // quarantine the bytes without blocking later pieces
                         val bytes = b.sumOf { it.length() }
                         events.app(deviceOf(b[0]).ifEmpty { device }, "upload_rejected", "服务端无法解码 ${b.size} 块" +
-                            "（起于 ${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(startMs(b[0])))}，${bytes / 1024} KB），已丢弃",
+                            "（起于 ${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(startMs(b[0])))}，${bytes / 1024} KB），留在手机上",
                             "error", mapOf("start" to startMs(b[0]), "pieces" to b.size, "bytes" to bytes))
                         // a bean's file with these in it stays on the bean (BeanSync.confirmed): said before they leave the queue
                         val k = "refused:${deviceOf(b[0])}"
                         prefs.edit().putStringSet(k, prefs.getStringSet(k, null).orEmpty() + b.map { "${startMs(it)}" }).commit()
-                        b.forEach { it.delete() }; note = say("rejected")
+                        val rejected = File(dir, "rejected").apply { mkdirs() }
+                        b.forEach { RecordingCopies.isolate(it, rejected) }
+                        note = say("rejected")
                     }
                     Answer.AUTH, Answer.REFUSED -> {  // not the server's "not audio": a proxy's, a token's; the pieces stay
                         synchronized(changes) {
@@ -297,11 +302,17 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         }
     }
 
-    private fun keep(f: File) {
+    private fun keep(f: File, ack: Long) {
         if (archive == null) { f.delete(); return }
-        val day = File(archive, SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(startMs(f)))).apply { mkdirs() }
-        try { f.copyTo(File(day, f.name), overwrite = true) } catch (e: Exception) { note = say("archiveFailed", "detail" to e.message) }  // internal -> external: no rename
-        f.delete()
+        val days = prefs.getInt(RecordingCopies.DAYS, RecordingCopies.FOREVER)
+        try {
+            RecordingCopies.acknowledged(f, archive, days, ack) {
+                RecordingCopies.export(checkNotNull(resolver), checkNotNull(prefs.getString(RecordingCopies.TREE, null)), it)
+            }
+        } catch (e: Exception) {
+            note = say("archiveFailed", "detail" to e.javaClass.simpleName)
+            if (f.exists()) throw e // even the same-volume fallback failed: leave queued and back off
+        }
     }
 
     /** `reply` gets the body of the answer, whatever its code. */

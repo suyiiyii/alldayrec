@@ -42,7 +42,11 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
     fun start() {
         android.util.Log.i("live-record", "slicer start fg=$fgS bg=$bgS off=$offS ble=$ble")
         running = true
-        if (!ble) thread = Thread { try { micLoop() } catch (e: Exception) { error = e.toString() } }.also { it.start() }
+        if (!ble) thread = Thread {
+            try { micLoop() } catch (e: Exception) {
+                error = if (dir.usableSpace < 1_000_000 || e.message?.contains("ENOSPC") == true) "storageFull" else e.toString()
+            }
+        }.also { it.start() }
     }
 
     fun stop() { android.util.Log.i("live-record", "slicer stop"); running = false; thread?.join(5000) }
@@ -69,7 +73,7 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
     private fun closeFile() {
         muxer?.let { it.stop(); it.release() }
         muxer = null
-        part?.let { it.renameTo(File(it.path.removeSuffix(".part") + ".ogg")); files++ }
+        part?.let { publishPiece(it); files++ }
         part = null
     }
 
@@ -104,6 +108,13 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
     }
 
     companion object {
+        internal fun publishPiece(part: File, move: (File, File) -> Unit = { from, to ->
+            java.nio.file.Files.move(from.toPath(), to.toPath())
+        }) {
+            if (part.length() == 0L) throw java.io.IOException("Empty recording. Check free space and restart recording.")
+            move(part, File(part.parentFile, part.nameWithoutExtension + ".ogg"))
+        }
+
         /** The app adds no gain of its own (the phone is louder than the standard already), and each microphone piece
          *  goes up with it (capture_gain_db); MIC until the 11-19 AGC test picks a source. A change needs a new
          *  calibration. */
@@ -119,6 +130,14 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
         val minBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val rec = AudioRecord(SOURCE, sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 4)
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+        try {
+            encode(rec, codec, startWall)
+        } finally {
+            try { muxer?.release() } finally { rec.release(); codec.release() }
+        }
+    }
+
+    private fun encode(rec: AudioRecord, codec: MediaCodec, startWall: Long) {
         codec.configure(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, sr, 1).apply {
             setInteger(MediaFormat.KEY_BIT_RATE, 24000)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, sr * 2)  // one second of PCM
@@ -163,13 +182,13 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
             }
             drain(false)
         }
-        rec.stop(); rec.release()
+        rec.stop()
         if (lost != null) { lost = null; events.app(device, "mic_back", "停止录音") }
         if (aloud) { aloud = false; events.app(device, "media_off", "停止录音，不再看手机外放") }
         val i = codec.dequeueInputBuffer(100_000)
         if (i >= 0) codec.queueInputBuffer(i, 0, 0, samples * 1_000_000L / sr, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
         drain(true)
         closeFile()
-        codec.stop(); codec.release()
+        codec.stop()
     }
 }

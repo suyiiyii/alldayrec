@@ -28,7 +28,6 @@ void main() {
           server: s.server,
           token: s.token,
           device: 'phone',
-          archive: false,
           source: 'mic',
           slices: defaultSlices,
         ),

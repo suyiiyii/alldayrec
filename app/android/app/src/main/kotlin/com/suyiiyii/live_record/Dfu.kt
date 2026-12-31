@@ -13,6 +13,16 @@ import java.io.File
  *  the recorder page downloaded from the server (firmware.dart, server/firmware.py). Only while not recording: the
  *  recorder takes one connection at a time. */
 object Dfu {
+    // A DIS software/firmware revision by itself is NOT a bootloader version.
+    private val bootTag = Regex("""(?i)\b(?:bootloader|bl)[\s:=_-]*v?(\d+\.\d+\.\d+)\b""")
+    fun bootVersion(revision: String?) = revision?.let { bootTag.find(it)?.groupValues?.get(1) }
+
+    fun bootRefusal(version: String?, confirmed: Boolean): String? = when {
+        version == "0.6.0" -> "dfuUsbRequired"
+        (version == null || !Regex("""\d+\.\d+\.\d+""").matches(version)) && !confirmed -> "dfuBootUnknown"
+        else -> null
+    }
+
     @Volatile var state: Map<String, Any?>? = null  // a code (say()) the recorder page words
     @Volatile var busy = false  // from start until done, aborted or failed: the app keeps the recorder link down
     @Volatile var log: DfuLog? = null  // the update under way, or the last one until its recorder is back

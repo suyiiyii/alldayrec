@@ -1,6 +1,7 @@
 package com.suyiiyii.live_record
 
 import org.json.JSONObject
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Test
@@ -28,6 +29,7 @@ class NoticeTest {
         arrayOf("syncDone" to done, "syncTotal" to total, "sync" to mapOf("phase" to "catching", "done_kb" to done, "total_kb" to total))
 
     @Test fun link() {
+        assertEquals("服务端无法解码，已在手机上单独保留", RecorderService.said(say("rejected"), zh))
         assertEquals("正在找 LR-X1-567E" to "", ble("link" to say("scanning", "name" to "LR-X1-567E"), "hw" to hw))  // the battery read before is stale
         assertEquals("已连接 · 实时上传" to "电量 68%", ble(*live, "hw" to hw, "pending" to 1, "oldest" to now - 25_000))
         // at connect only the file being recorded holds back LIVE, not the backlog (old firmware: up to 16 MiB; newer firmware: none)
@@ -69,7 +71,7 @@ class NoticeTest {
         assertEquals("Live upload · catching up 1.5 / 44.5 MB" to "Battery 68% · Charging",
             ble(*live, "hw" to hw + ("charge" to "charging"), *kb(1536, 45568), str = en))
         assertEquals("Reading the recorder's status" to "", ble("link" to say("status"), str = en))
-        assertEquals("AllDayRec is uploading · 7 pieces left" to "The server could not decode a piece: dropped",
+        assertEquals("AllDayRec is uploading · 7 pieces left" to "Undecodable audio kept separately on this phone",
             RecorderService.notice(mapOf("running" to false, "pending" to 7, "note" to say("rejected")), now, en))
     }
 
@@ -117,6 +119,12 @@ class NoticeTest {
             ble(*live, "hw" to mapOf("battery" to 90, "store" to 0, "charge" to "full", "mv" to 3949)))
         assertEquals("已连接 · 实时上传" to "电量 90% · 已充满",
             ble(*live, "hw" to mapOf("battery" to 90, "store" to 0, "charge" to "full", "mv" to 3950)))
+    }
+
+    @Test fun storageFull() {
+        val s = mapOf("running" to true, "source" to "mic", "error" to "storageFull", "pending" to 0)
+        assertTrue(RecorderService.notice(s, now, zh).second.contains("存储空间已满"))
+        assertTrue(RecorderService.notice(s, now, en).second.contains("Storage full"))
     }
 
     @Test fun micAndUpload() {

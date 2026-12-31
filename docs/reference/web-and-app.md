@@ -80,7 +80,7 @@ App 的四个底部标签 **时间线**、**实时**、**人物** 显示服务�
 
 | 设置 | 说明 |
 |---|---|
-| 本地保留录音 | 上传后按日期保留副本。iOS 在「文件」App › 我的 iPhone › AllDayRec › recordings 下按账号分目录。安卓在 `Android/data/com.suyiiyii.alldayrec/files/accounts/` 下对应账号的 `recordings` 目录。旧版副本仍在原来的 recordings 目录 |
+| 本地保留录音 | 服务器确认收到后默认保留 3 天，也可选不保留、30 天或一直保留。选定外部文件夹（含 iCloud 云盘）后只在那里长期保存，写入失败时暂存在 App 内，可重试。默认位置如下。iOS 在「文件」App › 我的 iPhone › AllDayRec › recordings 下按账号分目录。安卓在 `Android/data/com.suyiiyii.alldayrec/files/accounts/` 下对应账号的 `recordings` 目录。旧版副本仍在原来的 recordings 目录 |
 | 网页与 AI 摘要语言 | 网页和大模型写内容用的语言，与网页「我的」里的 **语言** 是同一项 |
 | 锁屏显示对话内容 | 锁屏上是否显示正在说的话 |
 | 热词和术语、接入 AI | 网页 `/terms` 和 `/connect` |
@@ -91,7 +91,7 @@ App 的四个底部标签 **时间线**、**实时**、**人物** 显示服务�
 | 高级 › 手机录音参数 › 设备名 | 只读，取自系统设置里的手机名称；蓝牙录音设备的音频按设备自己的名字上传 |
 | 高级 › 手机录音参数 › 切片长度（服务端下发） | 只读，前台、后台（安卓还有熄屏）时每块音频的秒数，由服务器的 `SLICE_*` 变量决定 |
 
-开关拨动后立即生效（「本地保留录音」在录音中拨动，下次开始录音时生效）；没能保存就恢复原样并提示。自己构建 iOS 商店版时，用 `--dart-define=LR_IOS_STORE_URL=https://apps.apple.com/app/id<你的 App ID>` 指定 App Store 页面；没指定就不显示按钮。
+开关拨动后立即生效；没能保存就恢复原样并提示。自己构建 iOS 商店版时，用 `--dart-define=LR_IOS_STORE_URL=https://apps.apple.com/app/id<你的 App ID>` 指定 App Store 页面；没指定就不显示按钮。
 
 ### 采集增益和上报
 

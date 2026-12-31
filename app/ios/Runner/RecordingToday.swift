@@ -65,6 +65,8 @@ enum RecordingToday {
   private static func scan(_ dir: URL, owner: URL) {
     guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
     for f in files {
+      // A restored temporary copy has already been counted by addDeleted when it left the queue.
+      if dir != owner && f.deletingPathExtension().lastPathComponent.hasSuffix("@recovered") { continue }
       guard let p = Store.piece(f) else { continue }
       let name = f.lastPathComponent
       lock.lock()

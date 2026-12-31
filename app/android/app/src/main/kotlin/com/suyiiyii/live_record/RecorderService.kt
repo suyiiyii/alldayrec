@@ -144,7 +144,6 @@ class RecorderService : Service() {
             val i = RecordingAccount.intent(ctx).putExtra("nonce", System.currentTimeMillis())
             for (k in listOf("device", "source")) i.putExtra(k, p.getString(k, null))
             for (k in listOf("foreground", "background", "screenOff")) i.putExtra(k, p.getInt(k, 20))
-            i.putExtra("archive", p.getBoolean("archive", true))
             try { ctx.startForegroundService(i) } catch (e: Exception) { Log.w("live-record", "relink after dfu: $e") }
         }
 
@@ -250,7 +249,7 @@ class RecorderService : Service() {
             val mv = (hw?.get("mv") as Number?)?.toInt()
             val charge = effectiveCharge(hw?.get("charge") as String?, batt, mv)
             return title to listOfNotNull(
-                (s["error"] as String?)?.let { t(R.string.notice_recording_error, it) },
+                (s["error"] as String?)?.let { t(R.string.notice_recording_error, if (it == "storageFull") t(R.string.storage_full) else it) },
                 note,
                 if (paused > 0) t(R.string.notice_paused, (paused + 59_999) / 60_000) else null,
                 hw?.get("battery")?.let { t(R.string.notice_battery, it) },
@@ -305,6 +304,7 @@ class RecorderService : Service() {
             return START_NOT_STICKY
         }
         val prefs = RecordingAccount.prefs(this)
+        RecordingCopies.initialize(this, prefs, File(RecordingAccount.external(this), "recordings"))
         Log.i("live-record", "onStartCommand action=${intent?.action} extras=${intent?.extras != null} slicer=${slicer != null} pid=${Process.myPid()} lastPid=${prefs.getInt("pid", 0)}")
         val dir = RecordingAccount.chunks(this).apply { mkdirs() }
         if (intent?.action == "stop") {
@@ -341,7 +341,6 @@ class RecorderService : Service() {
             prefs.edit().apply {
                 for (k in listOf("device", "source")) putString(k, intent.getStringExtra(k))
                 for (k in listOf("foreground", "background", "screenOff")) putInt(k, intent.getIntExtra(k, 20))
-                putBoolean("archive", intent.getBooleanExtra("archive", true))
             }.apply()
             uploader?.refresh(account)  // a start tries a refused queue again
             prefs.edit().remove("haltedAt").apply()
@@ -382,8 +381,8 @@ class RecorderService : Service() {
 
     private fun ensureUploader(prefs: android.content.SharedPreferences, dir: File): Uploader {
         uploader?.let { return it }
-        val archive = if (prefs.getBoolean("archive", true)) File(RecordingAccount.external(this), "recordings") else null
-        return Uploader(prefs, dir, prefs.getString("server", "")!!, prefs.getString("token", "")!!, prefs.getString("device", "phone")!!, archive)
+        val archive = File(RecordingAccount.external(this), "recordings")
+        return Uploader(prefs, dir, prefs.getString("server", "")!!, prefs.getString("token", "")!!, prefs.getString("device", "phone")!!, archive, contentResolver)
             .also { uploader = it; it.start() }
     }
 

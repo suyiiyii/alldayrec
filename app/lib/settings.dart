@@ -92,7 +92,6 @@ class Settings {
   String? authMode;
   String device = 'phone';  // the phone's own name from the system settings, not set here (BLE audio goes up as the board's name)
   String source = 'mic';  // 'mic' or 'ble' (the BLE recorder)
-  bool archive = true;
   bool glance = false;  // 锁屏显示对话内容: on-demand silent finalized summary; always scoped to glanceOwner
   String? glanceOwner;
 
@@ -130,7 +129,6 @@ class Settings {
     s.authMode = p.getString('auth_mode');
     s.token = s.authMode == 'managed' ? '' : p.getString('token') ?? '';
     s.device = (await Recorder.deviceName()).replaceAll(RegExp(r'[^\p{L}\p{N}._-]+', unicode: true), '_');
-    s.archive = p.getBool('archive') ?? true;
     s.glanceOwner = p.getString('glance_owner');
     final inferredOwner = glanceOwnerKey(server: s.server, token: s.token, authMode: s.authMode);
     s.glance = inferredOwner != null && s.glanceOwner == inferredOwner ? (p.getBool('glance') ?? false) : false;
@@ -172,7 +170,6 @@ class Settings {
     if (authMode != null) {
       if (!await p.setString('auth_mode', authMode!)) throw StateError('Could not save the mode');
     }
-    await p.setBool('archive', archive);
     if (owner.isEmpty) {
       glance = false;
       if (!await p.setBool('glance', false)) throw StateError('Could not save lock-screen summary consent');
@@ -184,7 +181,7 @@ class Settings {
     await p.setString('source', source);
   }
 
-  /// One switch (archive, glance) by itself.
+  /// One switch by itself.
   static Future<void> keep(String key, bool on) async {
     if (!await (await SharedPreferences.getInstance()).setBool(key, on)) throw StateError('Could not save $key');
   }

@@ -10,6 +10,7 @@ import 'debug_server.dart';
 import 'l10n/app_localizations.dart';
 import 'page_widgets.dart';
 import 'recorder.dart';
+import 'recording_copies.dart';
 import 'settings.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -17,7 +18,6 @@ class SettingsPage extends StatefulWidget {
   final AccountAuthAdapter adapter;
   final AccountPrivacyApi privacyApi;
   final String version;
-  final Future<void> Function(bool on) onKeepRecordings;  // throws when it did not take
   final Future<void> Function(bool on) onLockScreenTalk;  // the same
   final ValueChanged<String> onLanguage;
   final VoidCallback onCheckUpdate;
@@ -28,7 +28,6 @@ class SettingsPage extends StatefulWidget {
     required this.settings,
     required this.adapter,
     required this.version,
-    required this.onKeepRecordings,
     required this.onLockScreenTalk,
     required this.onLanguage,
     required this.onCheckUpdate,
@@ -41,8 +40,6 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  late bool archive = widget.settings.archive;
-  bool _archiveBusy = false;
   late bool glance = widget.settings.glance;
   bool _glanceBusy = false;
   String? _language;
@@ -57,23 +54,6 @@ class _SettingsPageState extends State<SettingsPage> {
     super.initState();
     _load();
     _changeLanguage();
-  }
-
-  Future<void> _setArchive(bool on) async {
-    final failed = AppLocalizations.of(context).settingNotSaved, messenger = ScaffoldMessenger.of(context);
-    setState(() {
-      archive = on;
-      _archiveBusy = true;
-    });
-    try {
-      await widget.onKeepRecordings(on);
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => archive = !on);
-      messenger.showSnackBar(SnackBar(content: Text(failed), behavior: SnackBarBehavior.floating));
-    } finally {
-      if (mounted) setState(() => _archiveBusy = false);
-    }
   }
 
   Future<void> _changeLanguage([String? save]) async {
@@ -195,13 +175,7 @@ class _SettingsPageState extends State<SettingsPage> {
         ListTile(title: Text(title), subtitle: sub == null ? null : Text(sub), trailing: next, onTap: () => widget.onWeb(title, path));
     return ListView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 32), children: [
       groupCard(context, l.recordingSection, [
-        SwitchListTile(
-          key: const Key('settings_keep_recordings_switch'),
-          title: Text(l.keepRecordings),
-          subtitle: Text(Platform.isIOS ? l.keepRecordingsIos : l.keepRecordingsAndroid(applicationId)),
-          value: archive,
-          onChanged: _archiveBusy ? null : _setArchive,
-        ),
+        const RecordingCopiesTile(),
       ]),
       groupCard(context, l.summariesAndAi, [
       Padding(

@@ -24,6 +24,8 @@ import java.io.File
 class MainActivity : FlutterActivity() {
     private var nearby: Nearby? = null  // the add-recorder page's scan, while it is open
     private var picked: MethodChannel.Result? = null  // a web page's file picker, open: its answer (onActivityResult)
+    private var folder: Pair<String, MethodChannel.Result>? = null
+    private var network: MethodChannel.Result? = null
     private var recorderChannel: MethodChannel? = null
     private var pendingDeepLink: String? = null
 
@@ -40,6 +42,9 @@ class MainActivity : FlutterActivity() {
         setIntent(intent)
         captureDeepLink(intent)
     }
+
+    private fun boot(p: android.content.SharedPreferences): String? =
+        p.getString("bleBoot", null)?.takeIf { p.getString("bleAddress", null) == p.getString("bleBootAddress", null) }
 
     private fun granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
@@ -126,6 +131,57 @@ class MainActivity : FlutterActivity() {
         }
         ch.setMethodCallHandler { call, result ->
             when (call.method) {
+                "recordingCopies" -> {
+                    val p = RecordingAccount.prefs(this)
+                    val root = File(RecordingAccount.external(this), "recordings")
+                    val days = RecordingCopies.initialize(this, p, root)
+                    val prompt = !p.contains(RecordingCopies.DAYS)
+                    RecordingCopies.maintain(root, p)
+                    result.success(mapOf("days" to days, "prompt" to prompt, "free" to filesDir.usableSpace,
+                        "failed" to (RecordingCopies.pending(File(RecordingAccount.root(this), "chunks")).list()?.isNotEmpty() == true)))
+                }
+                "setRecordingCopies" -> {
+                    val days = call.argument<Int>("days")!!
+                    if (days == RecordingCopies.FOLDER) {
+                        if (folder != null) return@setMethodCallHandler result.error("busy", null, null)
+                        folder = RecordingAccount.scope(this) to result
+                        try {
+                            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION), PICK_FOLDER)
+                        } catch (e: Exception) { folder = null; result.error("folder", null, null) }
+                    } else {
+                        RecordingCopies.save(RecordingAccount.prefs(this), days)
+                        result.success(true)
+                    }
+                }
+                "retryCopies" -> {
+                    val p = RecordingAccount.prefs(this)
+                    val root = File(RecordingAccount.external(this), "recordings")
+                    val days = RecordingCopies.initialize(this, p, root)
+                    if (days != call.argument<Int>("days")) return@setMethodCallHandler result.success(false)
+                    val tree = p.getString(RecordingCopies.TREE, null)
+                    val pending = RecordingCopies.pending(File(RecordingAccount.root(this), "chunks"))
+                    Thread {
+                        val ok = runCatching {
+                            for (file in checkNotNull(pending.listFiles())) {
+                                check(p.getString(RecordingCopies.TREE, null) == tree)
+                                check(p.getInt(RecordingCopies.DAYS, RecordingCopies.FOREVER) == days)
+                                RecordingCopies.retry(file, root, days) {
+                                    RecordingCopies.export(contentResolver, checkNotNull(tree), it)
+                                }
+                            }
+                        }.isSuccess
+                        runOnUiThread { result.success(ok) }
+                    }.start()
+                }
+                "localNetwork" -> {
+                    if (Build.VERSION.SDK_INT < 37 || granted(Manifest.permission.ACCESS_LOCAL_NETWORK)) result.success(true)
+                    else if (network != null) result.success(false)
+                    else {
+                        network = result
+                        requestPermissions(arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK), LOCAL_NETWORK)
+                    }
+                }
                 "start" -> {
                     val account = UploadTarget.from(call.argument("server"), call.argument("token"))
                     if (account == null)
@@ -144,7 +200,6 @@ class MainActivity : FlutterActivity() {
                     val i = RecordingAccount.intent(this)
                     for (k in listOf("device", "source")) i.putExtra(k, call.argument<String>(k))
                     for (k in listOf("foreground", "background", "screenOff")) i.putExtra(k, call.argument<Int>(k)!!)
-                    i.putExtra("archive", call.argument<Boolean>("archive") ?: true)
                     i.putExtra("nonce", System.currentTimeMillis())
                     startForegroundService(i)
                     result.success(null)
@@ -214,7 +269,7 @@ class MainActivity : FlutterActivity() {
                 "recorder" -> {  // the bound BLE recorder, what it last said, and how a firmware update goes
                     val p = RecordingAccount.prefs(this)
                     result.success(mapOf("name" to p.getString("bleName", null), "model" to p.getString("bleModel", null),
-                        "fw" to p.getString("bleFw", null), "dfu" to Dfu.state,
+                        "fw" to p.getString("bleFw", null), "bootloader" to boot(p), "dfu" to Dfu.state,
                         "kicked" to p.getBoolean("bleKicked", false)))
                 }
                 "permissions" -> result.success(mapOf(  // what adding a recorder asks for, and what is granted
@@ -291,7 +346,7 @@ class MainActivity : FlutterActivity() {
                     val p = RecordingAccount.prefs(this)
                     val e = p.edit().putString("bleName", call.argument<String>("name"))
                         .putString("bleAddress", addr).putBoolean("bindPending", true).putBoolean("bindForce", call.argument<Boolean>("force")!!)
-                        .remove("bleKicked").remove("bleModel").remove("bleFw")
+                        .remove("bleKicked").remove("bleBoot").remove("bleModel").remove("bleFw")
                     // the one bound before: its backlog no longer comes from here (Dart: releaseHold)
                     p.getString("bleName", null)?.takeIf { it != call.argument<String>("name") }?.let { e.remove("hold:${Ble.tag(it)}") }
                     e.apply()
@@ -312,7 +367,7 @@ class MainActivity : FlutterActivity() {
                     Thread {
                         val addr = p.getString("bleAddress", null); val name = p.getString("bleName", null)
                         // first: the link must not reconnect when the recorder drops it
-                        val e = p.edit().remove("bleName").remove("bleAddress").remove("bleModel").remove("bleFw").remove("bindPending")
+                        val e = p.edit().remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleModel").remove("bleFw").remove("bindPending")
                             .remove("bindForce").remove("bleKicked")
                         name?.let { e.remove("hold:${Ble.tag(it)}").remove("wifiAt:${Ble.tag(it)}") }  // its backlog no longer comes from here, nor a fast transfer it was in
                         e.commit()
@@ -333,8 +388,12 @@ class MainActivity : FlutterActivity() {
                 "beanWifi" -> {  // the bean's Wi-Fi fast transfer, by hand (#431): its session takes it before the next transfer
                     val b = RecorderService.bean ?: return@setMethodCallHandler result.error("notStarted", null, null)
                     // Android 13+: joining a hotspot by name needs 附近的设备 (neverForLocation), asked at the tap; tap again once allowed
-                    if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.NEARBY_WIFI_DEVICES)) {
-                        requestPermissions(arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES), 3)
+                    val need = buildList {
+                        if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
+                        if (Build.VERSION.SDK_INT >= 37) add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                    }.filterNot(::granted)
+                    if (need.isNotEmpty()) {
+                        requestPermissions(need.toTypedArray(), 3)
                         DeviceLog.app(b.name, "bean_wifi_ask", "要 Wi-Fi 快传（手动）：没有「附近的设备」权限，先申请", "warn", mapOf("permission" to false))
                         return@setMethodCallHandler result.success("permission")
                     }
@@ -392,6 +451,8 @@ class MainActivity : FlutterActivity() {
                 "dfu" -> {  // a package from the server for `model`: only onto a recorder that said it is that model
                     val p = RecordingAccount.prefs(this)
                     val addr = p.getString("bleAddress", null); val model = p.getString("bleModel", null)
+                    val block = Dfu.bootRefusal(boot(p), call.argument<Boolean>("unknownBootConfirmed") == true)
+                    if (block != null) return@setMethodCallHandler result.error(block, null, null)
                     val want = call.argument<String>("model"); val zip = call.argument<ByteArray>("zip")!!
                     val sha = java.security.MessageDigest.getInstance("SHA-256").digest(zip).joinToString("") { "%02x".format(it) }
                     val allowLowBattery = call.argument<Boolean>("allowLowBattery") == true
@@ -462,6 +523,19 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == PICK_FOLDER) {
+            val (scope, result) = folder ?: return
+            folder = null
+            val tree = data?.data
+            if (resultCode != RESULT_OK || tree == null) return result.success(false)
+            try {
+                check(scope == RecordingAccount.scope(this))
+                contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                RecordingCopies.save(RecordingAccount.prefs(this), RecordingCopies.FOLDER, tree.toString())
+                result.success(true)
+            } catch (e: Exception) { result.error("folder", null, null) }
+            return
+        }
         if (requestCode != PICK_FILES) return  // the files a page's picker chose, or none when it was closed
         val clip = data?.clipData
         val uris = if (clip != null) (0 until clip.itemCount).map { clip.getItemAt(it).uri } else listOfNotNull(data?.data)
@@ -469,7 +543,19 @@ class MainActivity : FlutterActivity() {
         picked = null
     }
 
-    private companion object { const val PICK_FILES = 3 }
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, permissions, results)
+        if (code == LOCAL_NETWORK) {
+            network?.success(results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+            network = null
+        }
+    }
+
+    private companion object {
+        const val PICK_FILES = 3
+        const val PICK_FOLDER = 41
+        const val LOCAL_NETWORK = 42
+    }
 }
 
 /** 导出音频's files to the app they are shared to; a class of its own, so no plugin's FileProvider entry clashes with it. */

@@ -1,4 +1,5 @@
 // Native recorder bridge and process-wide BLE link hold.
+import 'dart:io';
 import 'package:flutter/services.dart';
 
 import 'live_summary_push.dart';
@@ -11,7 +12,20 @@ bool validServer(String server) {
       uri.port > 0 && uri.port <= 65535;
 }
 
+bool localServer(String server) {
+  final host = Uri.tryParse(server)?.host.toLowerCase() ?? '';
+  final ip = InternetAddress.tryParse(host);
+  if (ip == null) return host.isNotEmpty && host != 'localhost' && (!host.contains('.') || host.endsWith('.local'));
+  if (ip.isLoopback) return false;
+  final b = ip.rawAddress;
+  if (b.length == 16) return ip.isLinkLocal || (b.first & 0xfe) == 0xfc;
+  return ip.isLinkLocal || b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+      (b[0] == 192 && b[1] == 168);
+}
+
 class Recorder {
+  static Future<bool> localNetwork() async =>
+      !Platform.isAndroid || await _ch.invokeMethod<bool>('localNetwork') == true;
   static const _ch = MethodChannel('live_record/recorder');
   static Future<void> start({
     required String server,
@@ -19,7 +33,6 @@ class Recorder {
     String? uploadToken,
     String? accountId,
     required String device,
-    required bool archive,
     required String source,
     required Map<String, int> slices,
   }) {
@@ -34,7 +47,6 @@ class Recorder {
       if (separated.isNotEmpty) 'uploadToken': separated,
       if (accountId != null && accountId.isNotEmpty) 'accountId': accountId,
       'device': device,
-      'archive': archive,
       'source': source,
       ...slices,
     });

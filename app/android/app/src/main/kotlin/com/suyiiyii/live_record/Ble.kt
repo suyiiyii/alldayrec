@@ -711,6 +711,14 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         if (t.limit() >= 47) pausedUntil = t.getInt(43).toLong().let { if (it > 0) System.currentTimeMillis() + it * 1000 else 0L }
         for ((k, c) in listOf("model" to Ble.MODEL, "fw" to Ble.FW_REV))
             h[k] = (if (fresh) null else hw[k]) ?: try { String(read(g, Ble.DIS, c)) } catch (e: Exception) { null }
+        if (fresh) {
+            // Optional DIS Software Revision (2A28). Older boards expose only the application revision.
+            val software = UUID.fromString(Ble.FW_REV.toString().replaceFirst("2a26", "2a28"))
+            val revision = if (g.getService(Ble.DIS)?.getCharacteristic(software) == null) null
+                else try { String(read(g, Ble.DIS, software)) } catch (e: Exception) { null }
+            val boot = Dfu.bootVersion(revision) ?: Dfu.bootVersion(h["fw"] as? String)
+            prefs.edit().putString("bleBoot", boot).putString("bleBootAddress", g.device.address).apply()
+        }
         hw = h
         prefs.edit().putString("bleModel", h["model"] as String?).putString("bleFw", h["fw"] as String?).apply()  // for an update later
         Dfu.back(h["fw"] as String?)  // the first status after an update, for its log
