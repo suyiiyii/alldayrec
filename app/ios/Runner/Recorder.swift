@@ -236,6 +236,23 @@ enum Recorder {
       case "beanSlowReconnect":  // manual BLE 0.67x slow-mode teardown + 15–25 s delayed reconnect
         guard let b = bean else { return result(FlutterError(code: "notStarted", message: nil, details: nil)) }
         result(b.askSlowReconnect())
+      case "beanControl":
+        guard let b = bean, b.connected else { return result(FlutterError(code: "notConnected", message: nil, details: nil)) }
+        let action: BeanSync.Action
+        switch a["action"] as? String {
+        case "start": action = .start
+        case "stop": action = .stop
+        case "pause": action = .pause(a["seconds"] as? Int ?? 0)
+        case "resume": action = .resume
+        default: return result(FlutterError(code: "beanControlFailed", message: nil, details: nil))
+        }
+        let accepted = b.control(action) { ok in
+          DispatchQueue.main.async {
+            if #available(iOS 17.0, *) { Glance.requestTick(urgent: true) }
+            result(ok ? nil : FlutterError(code: "beanControlFailed", message: nil, details: nil))
+          }
+        }
+        if !accepted { result(FlutterError(code: "beanControlFailed", message: nil, details: nil)) }
       case "pause":  // the connected recorder (an LR board or a bean) keeps nothing for s seconds (0: records again)
         let ok = pause(a["s"] as? Int ?? 0)
         if #available(iOS 17.0, *), ok { Glance.requestTick(urgent: true) }
@@ -350,7 +367,7 @@ enum Recorder {
   @discardableResult static func pause(_ s: Int) -> Bool {
     let ok: Bool
     if let l = link { ok = (try? l.pause(s)) != nil }
-    else if let b = bean, b.connected { b.pause(s); ok = true }  // not connected: the ask would wait for its next session
+    else if let b = bean { ok = b.control(s == 0 ? .resume : .pause(s)) }  // not connected: the ask would wait for its next session
     else { ok = false }
     return ok
   }

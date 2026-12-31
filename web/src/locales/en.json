@@ -144,6 +144,7 @@
     },
     "install": "Install the app",
     "apk": "Download the Android app",
+    "reinstall": "Using the GitHub app from 1.9.0 or earlier? Finish uploading, save any local copies you need, then uninstall the old app. Download the new APK from GitHub, install it and scan again. Keep one version so only one app connects to the recorder.",
     "apkGithub": "Get the Android app on GitHub",
     "ios": "iPhone: the app isn't on the App Store, so build it from source with Xcode. See the {link}.",
     "iosLink": "instructions",

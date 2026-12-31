@@ -352,6 +352,21 @@ class MainActivity : FlutterActivity() {
                         fields = mapOf("vpn" to vpn, "recording" to recording))
                     result.success(if (recording) "recording" else if (vpn) "vpn" else "ok")
                 }
+                "beanControl" -> {
+                    val b = RecorderService.bean
+                    val seconds = call.argument<Int>("seconds") ?: 0
+                    val action = when (call.argument<String>("action")) {
+                        "start" -> BeanSync.Action.START
+                        "stop" -> BeanSync.Action.STOP
+                        "pause" -> BeanSync.Action.PAUSE
+                        "resume" -> BeanSync.Action.RESUME
+                        else -> return@setMethodCallHandler result.error("beanControlFailed", null, null)
+                    }
+                    if (b == null || !b.connected) result.error("notConnected", null, null)
+                    else if (!b.control(action, seconds) { ok ->
+                        runOnUiThread { if (ok) result.success(null) else result.error("beanControlFailed", null, null) }
+                    }) result.error("beanControlFailed", null, null)
+                }
                 "pause" -> {  // the connected recorder (an LR board or a bean) keeps nothing for s seconds (0: records again)
                     if (RecorderService.pause(call.argument<Int>("s")!!)) result.success(null) else result.error("notConnected", null, null)
                 }

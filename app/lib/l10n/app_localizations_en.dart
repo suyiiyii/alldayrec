@@ -1137,8 +1137,25 @@ class AppLocalizationsEn extends AppLocalizations {
   String get beanFeishuNotBound => 'Not bound to its maker\'s app';
 
   @override
+  String get beanControls => 'Bean controls';
+
+  @override
+  String get beanStop => 'Stop recording';
+
+  @override
+  String get beanPauseHint =>
+      'Recording resumes after a pause. Stop cancels the timer and starts syncing finished files.';
+
+  @override
+  String get beanNeedsLink => 'Connect to the bean to control recording.';
+
+  @override
+  String get beanControlFailed =>
+      'The bean did not confirm the change. Check its status and try again.';
+
+  @override
   String get beanRecorderHelp =>
-      'The phone starts the bean recording when it connects. Press its button to stop it until the link drops: on the next connection the phone starts it again. With the phone nearby it uploads as it records. What it records while the phone is away: the file it is recording is filled in as it records, and finished files are fetched after you stop it. Recordings the server has in full are deleted from the bean.';
+      'Use the controls here or the button on the bean. Connecting, reconnecting and finishing a Wi‑Fi transfer leave recording unchanged. Stop keeps Bluetooth connected and fetches finished recordings. A pause ends automatically unless you stop. Files are removed from the bean once the server has them in full.';
 
   @override
   String get beanFetching => 'Fetching the recordings on the bean';
@@ -1159,7 +1176,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get beanWifiRecording =>
-      'The bean is recording: stop it on the bean first, then tap Wi‑Fi fast transfer';
+      'Stop recording before starting a Wi‑Fi fast transfer';
 
   @override
   String get beanWifiPhoneOff =>
@@ -1208,7 +1225,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get beanWifiLeft =>
-      'The app went to the background, so the fast transfer ended; the bean records again once it is back on Bluetooth. To go on, stop it on the bean first, then tap again';
+      'The app went into the background and the fast transfer ended. Sync continues when Bluetooth reconnects. Tap again for a fast transfer.';
 
   @override
   String get beanWifiNoJoin =>

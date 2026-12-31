@@ -80,7 +80,7 @@ If you record offline on account A and switch to B, B can upload only its own re
 
 | Setting | Description |
 |---|---|
-| Keep recordings on the phone | Keeps dated copies after upload. On iOS, look under Files › On My iPhone › AllDayRec › recordings in the account folder. On Android, look in the account’s `recordings` folder under `Android/data/com.suyiiyii.live_record/files/accounts/`. Existing copies stay in their original recordings folder. |
+| Keep recordings on the phone | Keeps dated copies after upload. On iOS, look under Files › On My iPhone › AllDayRec › recordings in the account folder. On Android, look in the account’s `recordings` folder under `Android/data/com.suyiiyii.alldayrec/files/accounts/`. Existing copies stay in their original recordings folder. |
 | 网页与 AI 摘要语言 (Web and AI summary language) | The language of the web pages and of what the LLM writes, the same setting as **Language** on the web Me page |
 | 锁屏显示对话内容 (Show conversations on the lock screen) | Whether the lock screen shows what is being said |
 | 热词和术语, 接入 AI (Terms, Connect AI) | The web pages `/terms` and `/connect` |

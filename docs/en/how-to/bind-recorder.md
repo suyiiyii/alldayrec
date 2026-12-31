@@ -40,14 +40,15 @@ Finish syncing in the manufacturer's app, then quit that app or turn off its Blu
 
 The binding is kept on this phone only. From then on:
 
-- The phone starts the bean recording when it connects. A press of its button stops it until the phone next connects.
-- With the phone nearby, it uploads as it records.
-- With the phone away, the audio stays on the bean. Once the phone is back, it fills in what is missing from the file the bean is recording while it records (Android app 1.5.9 and later, and the iPhone app); finished files are fetched after you stop the bean with its button. Only files recorded after the bean was first bound to this account are fetched; binding it again (another phone, or after an unbind) is not a first binding, so what it recorded in between is fetched too. What the server has already (another phone sent it, say) is not fetched or sent again.
-- While the bean is not recording, you can tap **Wi‑Fi 快传** (Wi‑Fi fast transfer) on the **录音设备** (Recorder) page, on iPhone and Android alike: the bean opens a hotspot, the phone joins it to fetch the audio not sent yet, fast, then goes back to Bluetooth and the bean records again, also when there was nothing to fetch (when not all came, it does not start: tap again). The phone asks whether to join the bean's network; stay on that page while it transfers. Below 30% battery the bean opens no hotspot.
+- Since 1.9.1, connecting, reconnecting, restarting the app and finishing a fast transfer leave the bean's recording state unchanged. Use its button or tap **Start recording** on the **Recorder** page while connected.
+- During recording, choose **Stop recording**, **Pause 15 min** or **Pause 1 hour**. The lock screen and notification pause for 5 minutes. Recording resumes automatically when the pause ends, even after an app restart, or once reconnected if out of range. **Stop recording** cancels the timer.
+- Stop leaves Bluetooth connected. Finished files sync automatically while idle. During recording, the app shows how much is waiting until you stop.
+- With the phone away, the audio stays on the bean. Once the phone is back, it fills in what is missing from the file the bean is recording while it records (Android app 1.5.9 and later, and the iPhone app); finished files are fetched after you stop recording. Only files recorded after the bean was first bound to this account are fetched; binding it again (another phone, or after an unbind) is not a first binding, so what it recorded in between is fetched too. What the server has already (another phone sent it, say) is not fetched or sent again.
+- While the bean is not recording, you can tap **Wi‑Fi 快传** (Wi‑Fi fast transfer) on the **录音设备** (Recorder) page, on iPhone and Android alike: the bean opens a hotspot, the phone joins it to fetch the audio not sent yet, fast, then goes back to Bluetooth without starting a recording. The phone asks whether to join the bean's network; stay on that page while it transfers. Below 30% battery the bean opens no hotspot.
 - While the 实时 (Live) page is open, the phone keeps up with what is said now: if it missed 1 minute or less while away, that is filled first and then it goes on live; a longer gap is filled after the page closes (this also needs server v0.4.0).
 - Files the server has in full are deleted from the bean, one at a time, only while the bean is not recording.
 
-The **录音设备** (Recorder) page has no pause, live listening or firmware update for a bean.
+The **录音设备** (Recorder) page has no live listening or firmware update for a bean.
 
 Unbinding only makes this phone forget the bean and switch to its own mic. Nothing changes on the bean: its button still records, the manufacturer's app can still connect, and recordings not fetched yet stay on the bean.
 

@@ -20,7 +20,7 @@ enum Bean {
 
   /// The commands a bean is sent: its info (01/01), its clock (01/A6), the key exchange (2E/01), its files (1A/0E), a
   /// file's audio (1A/07); a delete (1A/10, DELETE) only of a file the server has whole (delete()); and the start of a
-  /// recording (18/82 01, START: start()), never its stop (00: only an agent's ask, BeanDebug) or pause (02); its Wi-Fi hotspot on (1A/05) and off (1A/02)
+  /// recording (18/82 01, START: start()), stop (00) or pause (02) on explicit request; its Wi-Fi hotspot on (1A/05) and off (1A/02)
   /// for the fast transfer (BeanSync.wifi()). Nothing that binds or unbinds (0B/xx), resets, updates firmware (FF/xx, and
   /// never the OTA service) or reads device logs.
   static let sends: Set<Int> = [0x0101, 0x01A6, 0x2E01, 0x1A0E, 0x1A07, 0x1A05, 0x1A02]
@@ -74,13 +74,13 @@ enum Bean {
   /// right before the write (BeanSync.send, BeanLink.write).
   /// `wifi`: over the hotspot's WebSocket, where Feishu's SDK also sends a file's 1A/0A answered (01) and ends a 1A/07
   /// with 0x1B, no sum (wifiTransfer, wifiDone): those two there only, never over BLE.
-  /// `stop`: the debug interface's stop of a recording (BeanSync.debug(), SU-710) may go now, 18/82 00 then too.
+  /// `stop`: an explicit stop may go now, 18/82 00 then too.
   static func allowed(_ f: [UInt8], _ confirmed: Set<Int64> = [], wifi: Bool = false, stop: Bool = false, pause: Bool = false) -> Bool {
     guard f.count >= 10, f[0] == 0x08, f[1] == 0xEE else { return false }
     let c = Int(f[5]) << 8 | Int(f[6])
     let ok = sends.contains(c) || c == deleteCmd && f.count == 14 && confirmed.contains(u32(f, 9)) || c == startCmd && f.count == 11 && f[9] == 1
       || wifi && c == 0x1A0A && f.count == 11 && f[9] == 1 || stop && c == startCmd && f.count == 11 && f[9] == 0
-      || pause && c == startCmd && f.count == 11 && f[9] == 2  // the person's 暂停 (BeanSync.pause(), SU-776)
+      || pause && c == startCmd && f.count == 11 && f[9] == 2  // the person's 暂停 (BeanSync.control(), SU-776)
     let tail = f[f.count - 1] == sum(f, 0, f.count - 1) || wifi && c == 0x1A07 && f.count == 18 && f[17] == 0x1B
     return ok && u16(f, 7) == f.count && tail
   }
@@ -184,9 +184,9 @@ enum Bean {
   }
   /// Starts recording, as a press of the button does when the bean is idle, but silently (10-25: no vibration).
   static func startFrame() -> [UInt8] { build(0x18, 0x82, [1]) }
-  /// Stops recording (18/82 00): only an agent's ask through the debug interface (BeanSync.debug()), never the sync's own.
+  /// Stops recording (18/82 00): only on explicit request.
   static func stopFrame() -> [UInt8] { build(0x18, 0x82, [0]) }
-  /// Pauses recording (18/82 02), as the button does: only the person's 暂停 (BeanSync.pause()); startFrame() goes on.
+  /// Pauses recording (18/82 02), as the button does: only the person's 暂停 (BeanSync.control()); startFrame() goes on.
   static func pauseFrame() -> [UInt8] { build(0x18, 0x82, [2]) }
 
   /// Frames out of notifications: one may span several, junk before one is skipped, as is a frame whose sum is off.
@@ -598,7 +598,6 @@ enum BeanDebug {
   @Shared static var stopWifi = false  // the fast transfer under way ends (wifiLoop())
   @Shared static var stallMs: Int64 = 10_000  // over Wi-Fi no unit this long after some came: the read stopped (wifiLoop())
   @Shared static var reopens = BeanSync.reopens  // new hotspots after such stops since the tap
-  @Shared static var autoStart = true  // the bean started when nobody stopped it (BeanSync.start())
   @Shared static var maxKbps = 0  // over Wi-Fi the socket read no faster than this, KB/s as bean_wifi_progress says; 0: as it comes
   @Shared static var reasks = 0  // a debug read stalled over Wi-Fi: asked again on the same socket from the next unit, this often
   // SU-722, iOS's TCP to the bean (BeanWifi.connect()): ECN asked for in its SYN, ACKs stretched over several segments
@@ -645,7 +644,7 @@ enum BeanDebug {
   static func pop() { lock.lock(); if !asks.isEmpty { asks.removeFirst() }; lock.unlock() }
   static var queued: Int { lock.lock(); defer { lock.unlock() }; return asks.count }
   static var flags: [String: Any] {
-    ["stall_s": stallMs / 1000, "reopens": reopens, "auto_start": autoStart, "max_kbps": maxKbps, "reasks": reasks,
+    ["stall_s": stallMs / 1000, "reopens": reopens, "max_kbps": maxKbps, "reasks": reasks,
      "ecn": ecn, "ack_stretch": ackStretch, "reconnect_s": reconnectMs / 1000, "reconnects": reconnects, "frame_log": frameLog,
      "keep_files": keepFiles,
      "nodelay": nodelay, "tls_min": tlsMin, "tls_max": tlsMax, "tls_ciphers": tlsCiphers, "alpn": alpn,
@@ -673,7 +672,6 @@ enum BeanDebug {
   static func set(_ f: [String: Any]) -> [String: Any] {
     if let v = f["stall_s"] as? Int { stallMs = Int64(max(1, v)) * 1000 }
     if let v = f["reopens"] as? Int { reopens = max(0, v) }
-    if let v = f["auto_start"] as? Bool { autoStart = v }
     if let v = f["max_kbps"] as? Int { maxKbps = max(0, v) }
     if let v = f["reasks"] as? Int { reasks = max(0, v) }
     if let v = f["ecn"] as? Bool { ecn = v }
@@ -766,7 +764,7 @@ enum BeanDebug {
   }
   static func reset() {
     lock.lock(); asks = []; frames = []; dropped = 0; keptSaid = []; wire = []; wireDropped = 0; lock.unlock()
-    snapshot = [:]; stopWifi = false; stallMs = 10_000; reopens = BeanSync.reopens; autoStart = true; maxKbps = 0; reasks = 0
+    snapshot = [:]; stopWifi = false; stallMs = 10_000; reopens = BeanSync.reopens; maxKbps = 0; reasks = 0
     ecn = true; ackStretch = true; reconnectMs = 3000; reconnects = 3; frameLog = false; keepFiles = false
     nodelay = false; tlsMin = "default"; tlsMax = "default"; tlsCiphers = []; alpn = "default"; udpKeepaliveMs = 0; pingMs = 0
     pong = "auto"; readGapMs = 0; wireLog = false; wsImpl = "default"; readChunk = 65536; mask = "random"; frameMax = 0

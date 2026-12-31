@@ -358,7 +358,7 @@ void main() {
     note = {'code': 'beanWifiLeft'};
     await tester.pump(const Duration(seconds: 2));
     await tester.pump();
-    expect(find.text('停在半路：取回 12 分钟录音，用时 16 秒；剩下的由蓝牙接着取 · App 进了后台，快传已结束；豆子连回蓝牙后会恢复录音。要接着传，先在豆子上停录再点一次'), findsOneWidget);
+    expect(find.text('停在半路：取回 12 分钟录音，用时 16 秒；剩下的由蓝牙接着取 · App 进入后台，快传已结束。蓝牙连回后照常补传，需要快传可再点一次。'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -386,7 +386,7 @@ void main() {
   testWidgets('why one failed, said where the tile is: low battery, recording, the join cancelled', (tester) async {
     for (final (code, want) in [
       ({'code': 'beanWifiLowBattery', 'battery': 20}, '上次 Wi‑Fi 快传没开始：豆子电量 20%，低于 30% 时它不开热点；充到 30% 以上再点'),
-      ({'code': 'beanWifiRecording'}, '豆子正在录音：先在豆子上停录，再点 Wi‑Fi 快传'),
+      ({'code': 'beanWifiRecording'}, '录音豆正在录音，先停止录音，再点 Wi‑Fi 快传'),
       ({'code': 'beanWifiGone'}, '上次 Wi‑Fi 快传没开始：录音豆断开了；连回来后再点一次'),
       ({'code': 'beanWifiUnavailable'}, '上次 Wi‑Fi 快传没成：手机问要不要加入豆子的网络时点了取消，或没找到豆子的热点；已回到蓝牙，可以再点一次'),
     ]) {

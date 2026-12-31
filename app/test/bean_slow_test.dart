@@ -371,6 +371,9 @@ void main() {
 
     // Accepted ('ok') shows snackbar and activates cooldown
     reconnectReply = 'ok';
+    // Let the rejection snackbar clear the reconnect button.
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
     await tester.tap(btn);
     await tester.pumpAndSettle();
     expect(find.text('已断开蓝牙，约 15–25 秒后重新连接'), findsOneWidget);

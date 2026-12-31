@@ -19,7 +19,7 @@ if (ciSigningMode != null) {
 // base64 in -Pdart-defines). None given: the GitHub APK as before.
 // - LR_STORE=true: an app-store build: no self-update, no REQUEST_INSTALL_PACKAGES or REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
 //   (src/store/AndroidManifest.xml), leftovers uploaded only from 上传's button.
-// - LR_APPLICATION_ID=com.example.app: the package name in place of com.suyiiyii.live_record.
+// - LR_APPLICATION_ID=com.example.app: the package name in place of com.suyiiyii.alldayrec.
 val dartDefines = (findProperty("dart-defines") as String?).orEmpty().split(",").filter { it.isNotEmpty() }
     .map { String(Base64.getDecoder().decode(it)) }.associate { it.substringBefore("=") to it.substringAfter("=") }
 val store = dartDefines["LR_STORE"] == "true"
@@ -38,7 +38,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = dartDefines["LR_APPLICATION_ID"]?.takeIf { it.isNotBlank() } ?: "com.suyiiyii.live_record"
+        applicationId = dartDefines["LR_APPLICATION_ID"]?.takeIf { it.isNotBlank() } ?: "com.suyiiyii.alldayrec"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = 29

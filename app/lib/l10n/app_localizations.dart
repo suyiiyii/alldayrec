@@ -1988,10 +1988,40 @@ abstract class AppLocalizations {
   /// **'未绑定厂商 App'**
   String get beanFeishuNotBound;
 
+  /// No description provided for @beanControls.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音豆控制'**
+  String get beanControls;
+
+  /// No description provided for @beanStop.
+  ///
+  /// In zh, this message translates to:
+  /// **'停止录音'**
+  String get beanStop;
+
+  /// No description provided for @beanPauseHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'暂停到时自动继续。停止录音后开始补传，不会自动开录。'**
+  String get beanPauseHint;
+
+  /// No description provided for @beanNeedsLink.
+  ///
+  /// In zh, this message translates to:
+  /// **'连上录音豆后才能控制录音。'**
+  String get beanNeedsLink;
+
+  /// No description provided for @beanControlFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'未确认操作成功，请查看录音豆状态后再试。'**
+  String get beanControlFailed;
+
   /// No description provided for @beanRecorderHelp.
   ///
   /// In zh, this message translates to:
-  /// **'手机连上录音豆就让它开始录音，按一下按键停止，到这次连接断开为止：再连上时手机会让它重新开始录音。手机在附近时边录边传。手机不在时录的：正在录的文件边录边补，已经录完的文件按键停下后补传。服务端收全的录音会从豆子上删掉。'**
+  /// **'用下方按钮或录音豆按键控制录音。连接、重连和 Wi‑Fi 快传结束都不改变录音状态。停止只结束录音，蓝牙保持连接，旧录音自动补传。暂停到时自动继续，期间点停止会取消计时。服务端收全的文件会从豆子上删掉。'**
   String get beanRecorderHelp;
 
   /// No description provided for @beanFetching.
@@ -2027,7 +2057,7 @@ abstract class AppLocalizations {
   /// No description provided for @beanWifiRecording.
   ///
   /// In zh, this message translates to:
-  /// **'豆子正在录音：先在豆子上停录，再点 Wi‑Fi 快传'**
+  /// **'录音豆正在录音，先停止录音，再点 Wi‑Fi 快传'**
   String get beanWifiRecording;
 
   /// No description provided for @beanWifiPhoneOff.
@@ -2099,7 +2129,7 @@ abstract class AppLocalizations {
   /// No description provided for @beanWifiLeft.
   ///
   /// In zh, this message translates to:
-  /// **'App 进了后台，快传已结束；豆子连回蓝牙后会恢复录音。要接着传，先在豆子上停录再点一次'**
+  /// **'App 进入后台，快传已结束。蓝牙连回后照常补传，需要快传可再点一次。'**
   String get beanWifiLeft;
 
   /// No description provided for @beanWifiNoJoin.

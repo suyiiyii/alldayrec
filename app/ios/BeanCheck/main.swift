@@ -153,8 +153,9 @@ final class FakeBean: BeanIo {
   var startable = false
   var debugDeletes: Set<Int64> = [], debugStop = false  // what the debug interface may send besides (SU-710)
   var pausing: () -> Bool = { false }  // BeanSync.pausing: 18/82 02 only while the person's pause goes (SU-776)
-  var pauseAsk: Int?  // the lock screen's 暂停 (BeanIo.pauseAsked)
+  var onReady: (() -> Void)?
   var keptPause: Int64 = 0  // defaults pause:<tag> (BeanIo.pauseKeep)
+  var stopEchoOnly = false
   var pauseLost = false  // 18/82 02 gets no answer
   var starts = 0
   var reports: [[String: Any]] = []
@@ -197,7 +198,7 @@ final class FakeBean: BeanIo {
       if pauseLost && p[0] == 2 { break }
       starts += 1
       push(0x1882, [p[0], frame.last!])
-      if p[0] == 0 { recording = false; open = 0; push(0x1882, [0]) }  // the debug interface's stop: the button's state after
+      if p[0] == 0 && !stopEchoOnly { recording = false; open = 0; push(0x1882, [0]) }  // the debug interface's stop: the button's state after
       else if startable { recording = true; open = t / 1000; rotation(open, wait: 850) }
     case 0x1A07:
       check(p.count == 8, onWifi, "1A/07 over Wi-Fi has no realtime flag, over BLE it has")
@@ -228,7 +229,7 @@ final class FakeBean: BeanIo {
   func liveUnits() -> Int { slice }
   func watched() -> Bool { pageOpen }
   func log(_ kind: String, _ text: String, _ level: String?, _ fields: [String: Any], _ at: Int64?) { logs.append((kind, text)); logFields.append(fields) }
-  func report(_ hw: [String: Any]) { reports.append(hw) }
+  func report(_ hw: [String: Any]) { reports.append(hw); onReady?(); onReady = nil }
   var phoneStateNow: [String: Any] = ["foreground": false, "locked": true, "net": ["wifi"]]
   func phoneState() -> [String: Any] { phoneStateNow }
   var heatNow: [String: Any] = [:]  // BeanIo.heat()'s
@@ -262,7 +263,6 @@ final class FakeBean: BeanIo {
   func dfuBusy() -> Bool { isDfuBusy }
   var slowReconnectAsk = false
   func slowReconnectAsked() -> Bool { defer { slowReconnectAsk = false }; return slowReconnectAsk }
-  func pauseAsked() -> Int? { defer { pauseAsk = nil }; return pauseAsk }
   func pauseKeep(_ until: Int64) { keptPause = until }
   func pauseKept() -> Int64 { keptPause }
   var back = false  // the app in the background (BeanIo.away)
@@ -605,9 +605,7 @@ do {
   check(sync.files[a]!.tries, 0)
 }
 
-/// The owner, 10-26: a bean connected records. An idle bean is started once a connection (18/82 01, nothing else of the
-/// button), goes live from its new file; stopped by hand, it is not started again in the connection, nor in the
-/// reconnect that cuts the head's re-pull; the next connection starts it again (here the bean only echoes: logged).
+/// Only an explicit start begins a file. A physical stop holds across reconnects.
 do {
   let dir = tmp()
   let since = t0 - 3_600_000
@@ -622,19 +620,26 @@ do {
     } else { bean.header(file, 2000 * Int64(Bean.unit)); bean.units(file, Array(from...1999), last: 1999); bean.complete(file) }
   }
   let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  bean.onReady = { sync.request(.start) }
   _ = error(BeanSync.Again.self) { try sync.session(since: since, steps: "") }
   let c = t0 / 1000  // the file the start began
   check(bean.transfers, [[c, 0, 0], [c, 0, 0]])
   check(bean.starts, 1)
-  check(bean.logs.filter { $0.0 == "bean_start" }.map(\.1), ["自动开始录音"])
+  check(bean.sent.filter { $0 == Bean.startFrame() }.count, 1)
   _ = error(BeanSync.Gone.self) { try sync.session(since: since, steps: "") }  // the app's own reconnect: the stop holds
   check(bean.starts, 1)
   check(sync.gap(sync.files[c]!), nil, "all of it on the phone")
   bean.startable = false
   bean.script.append {}  // the wait for its new file
   _ = error(BeanSync.Gone.self) { try sync.session(since: since, steps: "") }  // a new connection
+  check(bean.starts, 1, "a new connection leaves the bean idle")
+  var result: Bool?
+  bean.onReady = { sync.request(.start) { result = $0 } }
+  bean.script = [{}, {}]
+  _ = error(BeanSync.Gone.self) { try sync.session(since: since, steps: "") }
+  check(result, false, "echo only")
+  check(sync.recording, false)
   check(bean.starts, 2)
-  check(bean.logs.last { $0.0 == "bean_start" }!.1.hasPrefix("自动开始录音没成功"), true)
   check(bean.sent.filter { $0[5] == 0x18 }.allSatisfy { $0 == Bean.startFrame() }, true)
 }
 
@@ -1370,9 +1375,7 @@ do {
   check(sync.files[g].map { sync.gap($0) == nil } ?? false, true, "read whole after its own 19")
 }
 
-/// BLE gone before the bean answered 1A/02 after a fast transfer (#262 reviews P3-2, P3-3): the next session sends it
-/// again, `tries` in all, then gives that up, said so, and BLE goes on; none of it a link lost (one start after it: the
-/// transfer got all, the owner 11-27).
+/// Retry 1A/02 after a drop without restarting the bean.
 for drops in [1, BeanSync.tries] {
   let dir = tmp(), chunks = dir.appendingPathComponent("chunks")
   let bean = FakeBean(t0)
@@ -1395,7 +1398,7 @@ for drops in [1, BeanSync.tries] {
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(bean.sent.filter { $0[5] == 0x1A && $0[6] == 0x02 }.count, drops == 1 ? 2 : drops, "1A/02 again after BLE went, \(drops) drops")
   check(bean.logs.contains { $0.0 == "bean_wifi_off" && $0.1.contains("不再发") }, drops == BeanSync.tries)
-  check(bean.starts, starts + 1, "one start, once 1A/02 is settled")
+  check(bean.starts, starts, "BLE returns without a start")
   check(bean.transfers.last!, [b, 0, 0], "then BLE as before")
 }
 
@@ -1781,8 +1784,7 @@ do {
 /// continued-processing task the transfer goes on `awayMs`, then ends, no new hotspot, back to BLE (which turns the
 /// hotspot off); BLE back with the app still in the background
 /// after a stop (a new hotspot due): none opened, the fast transfer ends; gone while the bean opened its hotspot: not
-/// joined, back to BLE. Each time the page says the app left, and the bean records again (nobody there to tap): part
-/// and fail alike, as one that got all.
+/// joined, back to BLE. None of these paths should restart the bean.
 do {
   let dir = tmp(), chunks = dir.appendingPathComponent("chunks")
   let bean = FakeBean(t0)
@@ -1815,7 +1817,7 @@ do {
   check(bean.sent.contains { $0[5] == 0x1A && $0[6] == 0x02 }, true, "BLE back: the hotspot off")
   check(bean.fastHolds, ["on", "off"], "let go once done, after the grace")
   check(bean.joins.count, 1, "no more hotspots")
-  check(bean.starts, starts + 1, "part: the bean records again")
+  check(bean.starts, starts, "BLE returns without a start")
   // a stop, then BLE back with the app in the background
   bean.list(a + 100, 60_000); bean.wifiAsk = true
   bean.onTransfer = { file, from, _ in
@@ -1833,7 +1835,7 @@ do {
   check(bean.sent.filter { $0[5] == 0x1A && $0[6] == 0x05 }.count, 2)
   check([sync.wifiStep?["step"] as? String, sync.wifiStep?["end"] as? String], ["done", "part"])
   check(sync.wifiNote?["code"] as? String, "beanWifiLeft")
-  check(bean.starts, starts + 1, "the bean records again")
+  check(bean.starts, starts, "BLE returns without a start")
   // to the background while the bean opens its hotspot: not joined, back to BLE
   bean.back = false; bean.list(a + 200, 60_000); bean.wifiAsk = true
   bean.onSend = { cmd in if cmd == 0x1A05 { bean.back = true } }
@@ -1848,8 +1850,8 @@ do {
   let offs = bean.sent.filter { $0[5] == 0x1A && $0[6] == 0x02 }.count
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(bean.sent.filter { $0[5] == 0x1A && $0[6] == 0x02 }.count, offs + 1, "BLE back: the hotspot off")
-  check(bean.starts, starts + 1, "fail: the bean records again")
-  // to the background while the bean opens its hotspot, BLE gone before its answer: the bean records again all the same
+  check(bean.starts, starts, "BLE returns without a start")
+  // to the background while the bean opens its hotspot, BLE gone before its answer: the bean stays idle
   bean.list(a + 300, 60_000); bean.wifiAsk = true; bean.dropOnWifi = true
   bean.onSend = { cmd in if cmd == 0x1A05 { bean.back = true } }
   bean.script = Array(repeating: {}, count: 60)
@@ -1861,7 +1863,7 @@ do {
   bean.onSend = { _ in }; bean.dropOnWifi = false; bean.back = false; bean.script = Array(repeating: {}, count: 5)
   starts = bean.starts
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
-  check(bean.starts, starts + 1, "BLE gone at the hotspot: the bean records again")
+  check(bean.starts, starts, "BLE returns without a start")
 }
 
 /// SU-722: iOS 26's continued-processing task (FastTask) running, the app in the background: the transfer goes on past
@@ -1909,7 +1911,7 @@ do {
   }
 }
 
-/// Ended for the background, BLE back only after `wifiWaitMs` (wifiWait at back): the bean records again all the same.
+/// Ended for the background, BLE back only after `wifiWaitMs` (wifiWait at back): the bean stays idle.
 /// A tap after it that stops mid-way with the app in front holds the stop as ever (tap again): the background is the
 /// last tap's, not this one's.
 do {
@@ -1934,7 +1936,7 @@ do {
   var starts = bean.starts
   bean.back = false; bean.task = .none; bean.script = Array(repeating: {}, count: 5)
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
-  check(bean.starts, starts + 1, "BLE back late: the bean records again")
+  check(bean.starts, starts, "BLE returns without a start")
   // a tap again, in front: 500 units, then a stop
   toBack = false; bean.list(a + 100, 60_000); bean.wifiAsk = true
   bean.script = Array(repeating: {}, count: 60)
@@ -2190,10 +2192,7 @@ do {
   check(bean.fastHolds, ["on", "early"], "a skip: the task let go at once (SU-859)")
 }
 
-/// A stop by hand holds across the fast transfer's reconnect (#324: a new connection starts the bean, the app's own
-/// reconnects do not) when the transfer failed (BLE gone before the 1A/05 answer) or got part; one that got all ends it
-/// (the owner, 11-27), also when BLE is back only after `wifiWaitMs`, and so does a tap with nothing to fetch: the bean
-/// stopped by its button, the transfer reads the closed file over Wi-Fi, the next session starts it.
+/// Every Wi-Fi outcome preserves a manual stop, including an empty or complete transfer.
 for kind in ["all", "fail", "late", "part", "none"] {
   let dir = tmp()
   let bean = FakeBean(t0)
@@ -2224,7 +2223,7 @@ for kind in ["all", "fail", "late", "part", "none"] {
     do { try sync.session(since: t0 - 3_600_000, steps: "") } catch {}
     check(bean.logs.contains { $0.0 == "bean_wifi_skip" && $0.1.contains("没有积压") }, true)
     check(sync.wifiStep?["end"] as? String, "none")
-    check(bean.starts, 1, "nothing to fetch: started again")
+    check(bean.starts, 0, "nothing to fetch: stays idle")
   } else {
     let again = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
     check(again.description.contains(["fail": "BLE went", "part": "10 s 没收到单元"][kind] ?? "都取到了"), true, again.description)
@@ -2240,12 +2239,12 @@ for kind in ["all", "fail", "late", "part", "none"] {
     check(bean.starts, 0, "\(kind): no start before BLE is back")
     bean.script = []
     _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
-    check(bean.starts, ["fail", "part"].contains(kind) ? 0 : 1, "\(kind): the reconnect after Wi-Fi " + (["fail", "part"].contains(kind) ? "starts nothing" : "starts it"))
+    check(bean.starts, 0, "Wi-Fi never starts the bean")
     check(bean.sent.contains { $0[5] == 0x1A && $0[6] == 0x02 }, true)
   }
   bean.script = []
   _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
-  check(bean.starts, 1, "\(kind): a link lost (Gone): the next connection starts it again, once")
+  check(bean.starts, 0, "\(kind): a link lost (Gone): still idle")
 }
 
 /// A live read (realtime=1) the bean takes back to unit 0 (11-08 16:42: 20704→0 in one transfer), sends all again fast,
@@ -3026,6 +3025,29 @@ do {
   check(bean.deleted, [a, b])
 }
 
+/// Rebinding starts at "now". A delayed first-bind reply must update the ledger during the same live read.
+do {
+  let dir = tmp(), bean = FakeBean(t0)
+  let old = t0 / 1000 - 3600, live = t0 / 1000
+  bean.list(old, 120_000); bean.list(live, 0); bean.recording = true; bean.open = live
+  bean.holdCover = true
+  bean.cover = { _, _ in (old * 1000, []) }
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  bean.onTransfer = { file, _, _ in
+    bean.header(file, 0xFFFF_FFFF)
+    bean.units(file, Array(0..<350))
+    bean.coverWork.forEach { $0() }; bean.coverWork = []
+    bean.script.append {
+      check(sync.owed["backlog_s"] as? Int64, 120, "first bind during live")
+      check(sync.owed["backlog_held"] as? String, "recording")
+      throw BeanSync.Gone("link dropped")
+    }
+  }
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t0, steps: "") }
+  check(bean.transfers.map { $0[0] }, [live])
+  check(bean.coverAsks.count, 1)
+}
+
 /// The coverage asked off the link's thread (11-24: a request held it up to 10 s, twice, iOS then suspended the app):
 /// the file being recorded is read live while it is asked; the backlog waits for its first answer (what the server has
 /// is not read), then the file the server has whole is read for its length only and goes off the bean.
@@ -3229,9 +3251,7 @@ do {
   check(held, Array(repeating: "recording", count: 7))
 }
 
-/// The report's 6 (11-19 23:53): the app killed in a fast transfer, then relaunched (a new BeanSync, the prefs kept). Its
-/// first connection turns the hotspot off (1A/02) and does not start the bean; the next one does, a link lost or not. A
-/// fast transfer that ends keeps nothing; one begun 30 min or more before the connection holds no start.
+/// A relaunch closes a leftover hotspot. Neither that connection nor later ones start recording.
 do {
   let dir = tmp(), state = dir.appendingPathComponent("state.json"), chunks = dir.appendingPathComponent("chunks")
   let since = t0 - 3_600_000, a = (t0 - 600_000) / 1000
@@ -3260,11 +3280,10 @@ do {
   _ = error(BeanSync.Again.self) { try again.session(since: since, steps: "") }
   check(cmds().prefix(4), [0x2E01, 0x0101, 0x01A6, 0x1A02], "the hotspot off first")
   check(bean.starts, 0, "killed in a fast transfer: no start on the first connection")
-  check(bean.logs.contains { $0.0 == "bean_start" && $0.1.contains("快传途中被关掉") }, true)
   check(bean.kept.open, false); check(bean.kept.fastAt, 0)
   bean.script = [{}]
   _ = error(BeanSync.Gone.self) { try again.session(since: since, steps: "") }  // a new connection, the link not lost before
-  check(bean.starts, 1, "the first connection only: the next records as ever")
+  check(bean.starts, 0, "still idle after reconnect")
   check(cmds().filter { $0 == 0x1A02 }.count, 1)
 
   again = relaunch((false, bean.t - 60_000)); bean.script = [{}]  // killed at the tap (no hotspot yet)
@@ -3272,18 +3291,18 @@ do {
   check(bean.starts, 0)
   again = relaunch(bean.kept); bean.script = [{}]  // relaunched again, the prefs as left: the mark was used once
   _ = error(BeanSync.Gone.self) { try again.session(since: since, steps: "") }
-  check(bean.starts, 1, "the mark used once")
+  check(bean.starts, 0, "the mark used once")
   again = relaunch((false, bean.t - 60_000)); bean.script = [{}]
-  bean.t += BeanSync.fastMs  // the bean first comes 30 min after the relaunch (out of range meanwhile)
+  bean.t += 1_800_000  // the bean first comes 30 min after the relaunch (out of range meanwhile)
   _ = error(BeanSync.Gone.self) { try again.session(since: since, steps: "") }
-  check(bean.starts, 1, "30 min from the fast transfer at the connection, not the relaunch: started")
+  check(bean.starts, 0, "still idle after 30 min")
 
-  again = relaunch((false, 0)); bean.script = [{}]  // a plain relaunch, nothing kept: the start as ever
+  again = relaunch((false, 0)); bean.script = [{}]  // a plain relaunch, nothing kept: still idle
   _ = error(BeanSync.Gone.self) { try again.session(since: since, steps: "") }
-  check(bean.starts, 1); check(cmds().contains(0x1A02), false)
-  again = relaunch((true, bean.t - BeanSync.fastMs - 1)); bean.script = [{}]  // one begun over 30 min ago
+  check(bean.starts, 0); check(cmds().contains(0x1A02), false)
+  again = relaunch((true, bean.t - 1_800_000 - 1)); bean.script = [{}]  // one begun over 30 min ago
   _ = error(BeanSync.Gone.self) { try again.session(since: since, steps: "") }
-  check(bean.starts, 1, "over 30 min: started"); check(cmds().contains(0x1A02), true, "the hotspot still off first")
+  check(bean.starts, 0, "over 30 min: stays idle"); check(cmds().contains(0x1A02), true, "the hotspot still off first")
 
   // SU-866 (12-15 17:43): the first connection after the kill, a tap while BLE reads the backlog: the read stops (Again),
   // and the reconnect it makes is the tap's, no start on it (the bean recording would skip the fast transfer)
@@ -3880,7 +3899,7 @@ do {
   BeanDebug.reset()
 }
 
-/// The asks that change the bean (SU-710): no start of its own with auto_start off; the delete of a file the server has
+/// The asks that change the bean (SU-710): no start of its own; the delete of a file the server has
 /// not confirmed, the start and the stop, each as asked, and nothing put back after.
 do {
   let dir = tmp()
@@ -3888,7 +3907,7 @@ do {
   let a = (t0 - 600_000) / 1000
   bean.list(a, 60_000); bean.startable = true; bean.debugStop = true; bean.debugDeletes = [a]
   let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
-  _ = BeanDebug.set(["auto_start": false])
+  check(BeanDebug.flags["auto_start"] == nil, true)
   BeanDebug.ask(["do": "delete", "file": a])
   BeanDebug.ask(["do": "record", "on": true])
   BeanDebug.ask(["do": "record", "on": false])
@@ -3903,13 +3922,11 @@ do {
   check(bean.sent.last { $0[5] == 0x18 }!, Bean.stopFrame())
   check(bean.recording, false, "stopped, and not started again")
   check(bean.logs.filter { $0.0 == "bean_debug" }.count, 3)
-  check(bean.logs.contains { $0.0 == "bean_start" && $0.1.contains("调试接口关了自动开始录音") }, true)
   check(sync.files[a] == nil, true, "deleted: out of what the phone keeps")
   check(try! String(contentsOf: dir.appendingPathComponent("state.gone.json"), encoding: .utf8), "[[\(a),60000]]",
         "noted as gone, as prune() does: listed again later, it is no backlog")
-  check(BeanDebug.autoStart, false, "stopped by hand: the app's own start stays off after it")
   BeanDebug.reset()
-  check(BeanDebug.autoStart, true, "until the interface closes")
+  check(sync.recording, false, "reset cannot start the bean")
 }
 
 /// A Wi-Fi read the session took as the interface closed (SU-710 review): not done after it.
@@ -3968,7 +3985,7 @@ do {
   bean.script = Array(repeating: {}, count: 8)
   var sync = BeanSync(tag: "D3200-0A0B", stateFile: state, chunks: chunks, io: bean)
   bean.pausing = { [unowned sync] in sync.pausing }
-  bean.pauseAsk = 60
+  bean.onReady = { sync.request(.pause(60)) }
   _ = error(BeanSync.Gone.self) { try sync.session(since: t1 - 1000, steps: "") }
   check(bean.sent.filter { $0 == Bean.pauseFrame() }.count, 1, "one pause sent")
   check(bean.logs.contains { $0 == ("pause", "暂停录音 1 分钟") }, true, "\(bean.logs)")
@@ -3989,20 +4006,43 @@ do {
   bean.recording = false; bean.open = 0; bean.listed = []
   let before = bean.sent.count
   bean.script = Array(repeating: {}, count: 4)
-  bean.pauseAsk = 300
+  bean.onReady = { sync.request(.pause(300)) }
   _ = error(BeanSync.Gone.self) { try sync.session(since: t1 - 1000, steps: "") }
   check(bean.sent.dropFirst(before).contains { $0 == Bean.pauseFrame() }, false, "not recording: no pause")
   check(bean.logs.contains { $0.0 == "pause" && $0.1.contains("没在录音") }, true)
 
-  // the pause's answer lost (it may have paused): START 10 s on, so it never stays paused for good
+  // An unconfirmed pause must never schedule a start.
   bean.recording = true; bean.open = id; bean.list(id, 0); bean.pauseLost = true
   let sent = bean.sent.count
   bean.script = Array(repeating: {}, count: 30)
-  bean.pauseAsk = 300
+  bean.onReady = { sync.request(.pause(300)) }
   _ = error(BeanSync.Gone.self) { try sync.session(since: t1 - 1000, steps: "") }
-  check(bean.logs.contains { $0.0 == "pause" && $0.1.contains("暂停没成") }, true, "\(bean.logs)")
-  check(bean.sent.dropFirst(sent).contains { $0 == Bean.startFrame() }, true, "started again")
+  check(bean.logs.contains { $0.0 == "pause" && $0.1.contains("没成") }, true, "\(bean.logs)")
+  check(bean.sent.dropFirst(sent).contains { $0 == Bean.startFrame() }, false, "failed pause cannot start")
   check(sync.pausedUntil, 0)
+}
+
+/// Stop cancels the persisted pause immediately. An echo alone must not report success.
+for echoOnly in [false, true] {
+  let dir = tmp(), bean = FakeBean(t0)
+  bean.recording = true; bean.open = t0 / 1000; bean.list(bean.open, 0)
+  bean.keptPause = t0 + 5000; bean.stopEchoOnly = echoOnly; bean.debugStop = true
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  var replies: [Bool] = []
+  check(sync.request(.start), false)
+  bean.onReady = {
+    check(sync.request(.stop) { replies.append($0) }, true)
+    check(bean.keptPause, 0)
+    check(sync.request(.start), false)
+  }
+  bean.script = Array(repeating: {}, count: 12)
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t0 - 1000, steps: "") }
+  check(replies, [!echoOnly])
+  check(sync.recording, echoOnly)
+  check(sync.pausedUntil, 0)
+  check(bean.t > t0 + 5000, true)
+  check(bean.sent.filter { $0 == Bean.stopFrame() }.count, 1)
+  check(bean.sent.contains(Bean.startFrame()), false)
 }
 
 /// FastTask's ledger (SU-859): a task a tap. 12-15 17:43 a tap 16 s after a skip went on with the skip's task (100%,

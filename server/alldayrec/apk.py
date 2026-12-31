@@ -7,7 +7,7 @@ import zipfile
 
 
 def version(path) -> dict:
-    """{"versionName", "versionCode"} of the <manifest> element; ValueError when the manifest is not one aapt2 writes."""
+    """{"versionName", "versionCode", "package"} of the <manifest> element; ValueError when the manifest is not one aapt2 writes."""
     b = zipfile.ZipFile(path).read("AndroidManifest.xml")
     strings, at = [], 8  # chunks after the file's own header: the string pool, then elements
     while at < len(b):
@@ -30,11 +30,12 @@ def version(path) -> dict:
             for i in range(count):
                 _, aname, raw, _, _, typ, data = struct.unpack_from("<IIIHBBI", b, at + head + attr_start + i * attr_size)
                 attrs[strings[aname]] = strings[raw] if raw != 0xFFFFFFFF else data if typ == 0x10 else None  # 0x10: decimal int
-            if isinstance(attrs.get("versionCode"), int) and isinstance(attrs.get("versionName"), str):
-                return {"versionName": attrs["versionName"], "versionCode": attrs["versionCode"]}
+            if (isinstance(attrs.get("versionCode"), int) and isinstance(attrs.get("versionName"), str)
+                    and isinstance(attrs.get("package"), str) and attrs["package"]):
+                return {"versionName": attrs["versionName"], "versionCode": attrs["versionCode"], "package": attrs["package"]}
             break
         at += size
-    raise ValueError("no versionCode/versionName on <manifest>")
+    raise ValueError("no versionCode/versionName/package on <manifest>")
 
 
 if __name__ == "__main__":

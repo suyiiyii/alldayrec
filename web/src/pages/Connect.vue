@@ -6,6 +6,7 @@ import { useRoute } from "vue-router";
 import AppHeader from "../components/AppHeader.vue";
 import Icon from "../components/Icon.vue";
 import { lang, t } from "../i18n";
+import { hostedApk, releases } from "../lib/apk";
 import { aiGuide } from "../lib/aiGuide";
 import { get, post, type Status } from "../lib/api";
 import { copyText } from "../lib/clipboard";
@@ -25,15 +26,17 @@ const IOS_DOCS = {
   en: `${DOCS.en}/en/how-to/install-app.html#ios`,
 };
 const apk = ref(false),
+  changedPackage = ref(false),
   phone = ref(false),
   heard = ref(false);
 onMounted(async () => {
   const [a, s, d] = await Promise.all([
-    get("/api/app/latest").catch(() => null), // 404: no APK on this server, the Releases page has one
+    hostedApk(),
     get<Status>("/api/status").catch(() => null),
     get<string[]>("/api/days").catch(() => []),
   ]);
-  apk.value = !!a;
+  apk.value = !!a.version;
+  changedPackage.value = a.changedPackage;
   phone.value = !!s?.recorders?.length; // a phone has sent audio here (devices: only the pipelines running now)
   heard.value = d.length > 0;
 });
@@ -364,12 +367,13 @@ async function copy(c: (typeof CLIENTS)[number]) {
         >
         <div class="body">
           <h2>{{ t("connect.install") }}</h2>
+          <p v-if="changedPackage">{{ t("connect.reinstall") }}</p>
           <p>
-            <a v-if="apk" class="btn btn-primary" href="/app.apk">{{ t("connect.apk") }}</a>
+            <a v-if="apk && !changedPackage" class="btn btn-primary" href="/app.apk">{{ t("connect.apk") }}</a>
             <a
               v-else
               class="btn btn-primary"
-              :href="REPO + '/releases'"
+              :href="releases"
               target="_blank"
               rel="noopener"
               >{{ t("connect.apkGithub") }}</a

@@ -111,9 +111,12 @@ async def app_apk():
 
 
 @router.get("/api/app/latest")
-async def apk_latest():
-    """What /app.apk is: the Android app compares versionCode with its own build number and offers the update."""
+async def apk_latest(package: str = "com.suyiiyii.live_record"):
+    """Offer /app.apk only to its Android package. Clients without a package use the original GitHub ID."""
     p = core.TENANTS[0].data / "live-record.apk"  # every tenant's: the first one's
     if not p.exists():
         raise HTTPException(404, "no apk uploaded")
-    return {**await anyio.to_thread.run_sync(apk.version, p, limiter=threads.DB), "size": p.stat().st_size}
+    version = await anyio.to_thread.run_sync(apk.version, p, limiter=threads.DB)
+    if version["package"] != package:
+        raise HTTPException(404, "no compatible apk")
+    return {**version, "size": p.stat().st_size}

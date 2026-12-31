@@ -472,6 +472,7 @@ String nativeText(BuildContext context, Object? v, {bool managed = false}) {
     'connectionRequired' => l.connectionRequired,
     'permission' => l.errPermission,
     'notStarted' => l.errNotStarted,
+    'beanControlFailed' => l.beanControlFailed,
     'notConnected' => l.errNotConnected,
     'listen' => l.errListen(detail),
     'updating' => l.errUpdating,

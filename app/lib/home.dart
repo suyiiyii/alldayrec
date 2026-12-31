@@ -1926,7 +1926,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final owed = y.owedS > 0 ? y.owedS : y.stuckS;  // a bean's recording not on the phone yet (beanOwed)
     final syncing = const ['catching', 'wifi', 'stuck'].contains(y.phase);  // as the top bar's chip
     final pausedMin = pauseLeftMin(s);
-    final bean = (hw['name'] as String?)?.startsWith('D3200-') == true;  // a Feishu recorder bean: its own button, no pause of ours
+    final bean = ((hw['name'] ?? s['tag']) as String?)?.startsWith('D3200-') == true;
     final tiles = [
       if (battery != null)
         statTile(context,
@@ -1954,7 +1954,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     ];
     return [
       ..._tileRow(tiles),
-      if (connected && !bean) ...[
+      if (bean) ...[
+        const SizedBox(height: 12),
+        BeanControls(connected: connected, recording: hw['recording'] == true, pausedMin: pausedMin, onDone: _pauseNote),
+      ] else if (connected) ...[
         const SizedBox(height: 12),
         Align(alignment: AlignmentDirectional.centerStart, child: PauseButton(paused: pausedMin > 0, onDone: _pauseNote, labels: true)),
       ],

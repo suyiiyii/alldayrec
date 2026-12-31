@@ -1102,8 +1102,23 @@ class AppLocalizationsZh extends AppLocalizations {
   String get beanFeishuNotBound => '未绑定厂商 App';
 
   @override
+  String get beanControls => '录音豆控制';
+
+  @override
+  String get beanStop => '停止录音';
+
+  @override
+  String get beanPauseHint => '暂停到时自动继续。停止录音后开始补传，不会自动开录。';
+
+  @override
+  String get beanNeedsLink => '连上录音豆后才能控制录音。';
+
+  @override
+  String get beanControlFailed => '未确认操作成功，请查看录音豆状态后再试。';
+
+  @override
   String get beanRecorderHelp =>
-      '手机连上录音豆就让它开始录音，按一下按键停止，到这次连接断开为止：再连上时手机会让它重新开始录音。手机在附近时边录边传。手机不在时录的：正在录的文件边录边补，已经录完的文件按键停下后补传。服务端收全的录音会从豆子上删掉。';
+      '用下方按钮或录音豆按键控制录音。连接、重连和 Wi‑Fi 快传结束都不改变录音状态。停止只结束录音，蓝牙保持连接，旧录音自动补传。暂停到时自动继续，期间点停止会取消计时。服务端收全的文件会从豆子上删掉。';
 
   @override
   String get beanFetching => '正在取回录音豆里的录音';
@@ -1121,7 +1136,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get beanWifiSub => '停录后可用，期间留在这个页面';
 
   @override
-  String get beanWifiRecording => '豆子正在录音：先在豆子上停录，再点 Wi‑Fi 快传';
+  String get beanWifiRecording => '录音豆正在录音，先停止录音，再点 Wi‑Fi 快传';
 
   @override
   String get beanWifiPhoneOff => '手机 Wi‑Fi 没开：打开后再点一次 Wi‑Fi 快传';
@@ -1161,7 +1176,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get beanWifiBackground => '上次 Wi‑Fi 快传没成：App 不在前台，手机不让加入热点；快传期间留在这个页面';
 
   @override
-  String get beanWifiLeft => 'App 进了后台，快传已结束；豆子连回蓝牙后会恢复录音。要接着传，先在豆子上停录再点一次';
+  String get beanWifiLeft => 'App 进入后台，快传已结束。蓝牙连回后照常补传，需要快传可再点一次。';
 
   @override
   String get beanWifiNoJoin => '上次 Wi‑Fi 快传没成：手机试了 4 次都没连上豆子的热点，已回到蓝牙，可以再点一次';

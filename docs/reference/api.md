@@ -77,7 +77,7 @@ type: reference
 
 | 方法 | 说明 | 参数 |
 |---|---|---|
-| `GET` | What /app.apk is: the Android app compares versionCode with its own build number and offers the update. | — |
+| `GET` | Offer /app.apk only to its Android package. | `package?` (query, string) |
 
 ### `/api/late-backfill`
 

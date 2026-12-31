@@ -360,7 +360,7 @@ class BeanTest {
         repeat(8) { bean.script += {} }
         var sync = BeanSync("D3200-0A0B", File(dir, "state.json"), File(dir, "chunks"), bean)
         bean.pausing = { sync.pausing }
-        bean.pauseAsk = 60
+        bean.onReady = { sync.request(BeanSync.Action.PAUSE, 60) }
         assertThrows(Exception::class.java) { sync.session(t0 - 1000, "") }
         val paused = bean.sent.filter { it.contentEquals(Bean.pause()) }
         assertEquals("one pause sent", 1, paused.size)
@@ -383,20 +383,45 @@ class BeanTest {
         bean.recording = false; bean.open = 0; bean.listed.clear()
         val before = bean.sent.size
         repeat(4) { bean.script += {} }
-        bean.pauseAsk = 300
+        bean.onReady = { sync.request(BeanSync.Action.PAUSE, 300) }
         assertThrows(Exception::class.java) { sync.session(t0 - 1000, "") }
         assertFalse(bean.sent.drop(before).any { it.contentEquals(Bean.pause()) })
         assertTrue(bean.logs.any { it.first == "pause" && "没在录音" in it.second })
 
-        // the pause's answer lost (it may have paused): START 10 s on, so it never stays paused for good
+        // An unconfirmed pause must never schedule a start.
         bean.recording = true; bean.open = id; bean.listed[id] = 0; bean.pauseLost = true
         val sent = bean.sent.size
         repeat(30) { bean.script += {} }
-        bean.pauseAsk = 300
+        bean.onReady = { sync.request(BeanSync.Action.PAUSE, 300) }
         assertThrows(Exception::class.java) { sync.session(t0 - 1000, "") }
-        assertTrue("${bean.logs}", bean.logs.any { it.first == "pause" && "暂停没成" in it.second })
-        assertTrue("started again", bean.sent.drop(sent).any { it.contentEquals(Bean.start()) })
+        assertTrue("${bean.logs}", bean.logs.any { it.first == "pause" && "没成" in it.second })
+        assertFalse("failed pause cannot start", bean.sent.drop(sent).any { it.contentEquals(Bean.start()) })
         assertEquals(0L, sync.pausedUntil)
+    }
+
+    @Test fun stopCancelsPersistedPauseEvenOnFailure() {
+        for (echoOnly in listOf(false, true)) {
+            val bean = FakeBean(wt0)
+            bean.recording = true; bean.open = wt0 / 1000; bean.listed[bean.open] = 0
+            bean.pauseKept = wt0 + 5000; bean.stopEchoOnly = echoOnly
+            val sync = wifiSync(bean, tmp.newFolder())
+            bean.stopping = { sync.stopping }
+            val replies = mutableListOf<Boolean>()
+            assertFalse(sync.request(BeanSync.Action.START))
+            bean.onReady = {
+                assertTrue(sync.request(BeanSync.Action.STOP) { replies += it })
+                assertEquals(0L, bean.pauseKept)
+                assertFalse(sync.request(BeanSync.Action.START))
+            }
+            repeat(12) { bean.script += {} }
+            assertThrows(IOException::class.java) { sync.session(wt0 - 1000, "") }
+            assertEquals(listOf(!echoOnly), replies)
+            assertEquals(echoOnly, sync.recording)
+            assertEquals(0L, sync.pausedUntil)
+            assertTrue(bean.now > wt0 + 5000)
+            assertEquals(1, bean.sent.count { it.contentEquals(Bean.stop()) })
+            assertFalse(bean.sent.any { it.contentEquals(Bean.start()) })
+        }
     }
 
     @Test fun vanishedFilesDropOnlyServerConfirmedRanges() {
@@ -794,7 +819,7 @@ class BeanTest {
         val state = File(dir, "state.json").apply { writeText("""{"$c":{"a":${c * 1000},"t":-1,"r":0,"h":[[36,7323]]}}""") }
         bean.listed[c] = 7330L * 20
         bean.onTransfer = { file, from, _ -> bean.header(file, 7330L * Bean.UNIT); bean.units(file, (from..7329L).toList(), last = 7329); bean.complete(file) }
-        bean.script += {}  // the auto-start's wait: the bean only echoes
+        bean.script += {}
         val sync = BeanSync("D3200-0A0B", state, File(dir, "chunks"), bean)
         assertThrows(BeanSync.Again::class.java) { sync.session(t0 - 3_600_000, "") }
         assertTrue("the rest not taken", bean.queued > 2000)
@@ -877,11 +902,8 @@ class BeanTest {
         assertEquals(1, bean.logs.count { it.first == "bean_gap_time" })
     }
 
-    /** The owner, 10-26: a bean connected records. An idle bean is started once a connection (18/82 01, nothing
-     *  else of the button), goes live from its new file; stopped by hand, it is not started again in the connection,
-     *  nor in the reconnect that cuts the head's re-pull; the next connection starts it again (here the bean only echoes:
-     *  logged, not asked again). */
-    @Test fun autoStart() {
+    /** Only an explicit start begins a file. A physical stop holds across reconnects. */
+    @Test fun manualStart() {
         val dir = tmp.newFolder()
         val t0 = 1_793_000_000_000L
         val since = t0 - 3_600_000
@@ -896,19 +918,19 @@ class BeanTest {
             } else { bean.header(file, 2000L * Bean.UNIT); bean.units(file, (from..1999L).toList(), last = 1999); bean.complete(file) }
         }
         val sync = BeanSync("D3200-0A0B", File(dir, "state.json"), File(dir, "chunks"), bean)
+        bean.onReady = { sync.request(BeanSync.Action.START) }
         assertThrows(BeanSync.Again::class.java) { sync.session(since, "") }
         val c = t0 / 1000  // the file the start began
         assertEquals(listOf(Triple(c, 0L, false), Triple(c, 0L, false)), bean.transfers)
         assertEquals(1, bean.starts)
-        assertEquals(listOf("自动开始录音"), bean.logs.filter { it.first == "bean_start" }.map { it.second })
+        assertEquals(1, bean.sent.count { it.contentEquals(Bean.start()) })
         assertThrows(IOException::class.java) { sync.session(since, "") }  // the app's own reconnect: the stop holds
         assertEquals(1, bean.starts)
         assertNull("all of it on the phone", sync.gap(sync.files[c]!!))
         bean.startable = false
         bean.script += {}  // the wait for its new file
         assertThrows(IOException::class.java) { sync.session(since, "") }  // a new connection
-        assertEquals(2, bean.starts)
-        assertTrue(bean.logs.last { it.first == "bean_start" }.second.startsWith("自动开始录音没成功"))
+        assertEquals("a new connection leaves the bean idle", 1, bean.starts)
         assertTrue(bean.sent.filter { it[5] == 0x18.toByte() }.all { it.contentEquals(Bean.start()) })
     }
 
@@ -923,6 +945,7 @@ class BeanTest {
             bean.header(file, 0xFFFFFFFFL)
         }
         val sync = BeanSync("D3200-0A0B", File(dir, "state.json"), File(dir, "chunks"), bean)
+        bean.onReady = { sync.request(BeanSync.Action.START) }
         bean.script += {
             assertTrue("new file updates hardware immediately", sync.hw["recording"] == true)
             bean.push(0x0103, byteArrayOf(8, 6))
@@ -955,7 +978,7 @@ class BeanTest {
         val t0 = 1_793_000_000_000L
         val bean = FakeBean(t0)
         val sync = BeanSync("D3200-0A0B", File(dir, "state.json"), File(dir, "chunks"), bean)
-        repeat(3) { bean.script += {} }  // auto-start only echoes: this is still idle
+        repeat(3) { bean.script += {} }
         bean.script += {
             assertFalse(sync.recording)
             assertEquals(false, sync.hw["recording"])
@@ -1009,9 +1032,10 @@ class BeanTest {
         bean.onTransfer = { file, _, _ -> bean.header(file, 10L * Bean.UNIT); bean.units(file, (0L..9L).toList(), last = 9); bean.complete(file) }
         repeat(3) { bean.script += {} }
         val sync = BeanSync("D3200-0A0B", File(dir, "state.json"), File(dir, "chunks"), bean)
+        bean.onReady = { sync.request(BeanSync.Action.START) }
         assertThrows(IOException::class.java) { sync.session(t0 - 3_600_000, "") }
         assertEquals(1, bean.starts)
-        assertEquals(listOf("自动开始录音没成功（答了，3 s 内没开始录新文件），这次连接不再试"), bean.logs.filter { it.first == "bean_start" }.map { it.second })
+        assertTrue(bean.logs.any { "未收到录音状态" in it.second })
         assertFalse(sync.recording)
         assertEquals(false, sync.hw["recording"])
         assertEquals(listOf(Triple(p, 0L, false)), bean.transfers)
@@ -1053,6 +1077,7 @@ class BeanTest {
         }
         repeat(40) { bean.script += {} }
         val sync = BeanSync("D3200-0A0B", File(dir, "state.json"), File(dir, "chunks"), bean)
+        bean.onReady = { sync.request(BeanSync.Action.START) }
         assertEquals("file ${t0 / 1000}: no audio for 30 s", assertThrows(BeanSync.Again::class.java) { sync.session(since, "") }.message)
         assertEquals(1, bean.starts)
         bean.script.clear()
@@ -2078,7 +2103,7 @@ class BeanTest {
         } finally { BeanDebug.on = false; BeanDebug.reset() }
     }
 
-    /** The asks that change the bean (SU-710): no start of its own with auto_start off; the delete of a file the server
+    /** The asks that change the bean (SU-710): no start of its own; the delete of a file the server
      *  has not confirmed, the start and the stop, each as asked, and nothing put back after. */
     @Test fun debugRecordAndDelete() {
         val dir = tmp.newFolder()
@@ -2091,7 +2116,7 @@ class BeanTest {
         assertFalse("never a pause", Bean.allowed(made(0x18, 0x82, 2), stop = true))
         BeanDebug.on = true  // the interface open (MainActivity's debug("on"))
         try {
-            BeanDebug.set(mapOf("auto_start" to false))
+            assertFalse("auto_start" in BeanDebug.flags())
             BeanDebug.ask(mapOf("do" to "delete", "file" to a))
             BeanDebug.ask(mapOf("do" to "record", "on" to true))
             BeanDebug.ask(mapOf("do" to "record", "on" to false))
@@ -2105,10 +2130,8 @@ class BeanTest {
             assertArrayEquals(Bean.stop(), bean.sent.last { it[5] == 0x18.toByte() })
             assertFalse("stopped, and not started again", bean.recording)
             assertEquals(3, bean.logs.count { it.first == "bean_debug" })
-            assertTrue(bean.logs.any { it.first == "bean_start" && "调试接口关了自动开始录音" in it.second })
             assertNull("deleted: out of what the phone keeps", sync.files[a])
             assertEquals("noted as gone, as prune() does: listed again later, it is no backlog", "[[$a,60000]]", File(dir, "state.gone.json").readText())
-            assertFalse("stopped by hand: the app's own start stays off after it", BeanDebug.autoStart)
         } finally { BeanDebug.on = false; BeanDebug.reset() }
     }
 
@@ -2149,9 +2172,7 @@ class BeanTest {
         assertTrue(bean.logs.any { it.first == "bean_debug" && "调试接口关了" in it.second })
     }
 
-    /** The report's 6 (11-19 23:53): the app killed in a fast transfer, then relaunched (a new BeanSync, the prefs kept).
-     *  Its first connection turns the hotspot off (1A/02) and does not start the bean; the next one does, a link lost or
-     *  not. A fast transfer that ends keeps nothing; one begun 30 min or more before the connection holds no start. */
+    /** A relaunch closes a leftover hotspot. Neither that connection nor later ones start recording. */
     @Test fun wifiKilledMidTransferRelaunch() {
         val dir = tmp.newFolder()
         val bean = wifiBean(); val since = wt0 - 3_600_000
@@ -2176,11 +2197,10 @@ class BeanTest {
         assertThrows(BeanSync.Again::class.java) { again.session(since, "") }
         assertEquals("the hotspot off first", listOf(0x2E01, 0x0101, 0x01A6, 0x1A02), bean.sentCmds().take(4))
         assertEquals("killed in a fast transfer: no start on the first connection", 0, bean.starts)
-        assertTrue(bean.logs.any { it.first == "bean_start" && "快传途中被关掉" in it.second })
         assertEquals(false to 0L, bean.kept)
         bean.script += {}
         assertThrows(IOException::class.java) { again.session(since, "") }  // a new connection, the link not lost before
-        assertEquals("the first connection only: the next records as ever", 1, bean.starts)
+        assertEquals("still idle after reconnect", 0, bean.starts)
         assertEquals(1, bean.sentCmds().count { it == 0x1A02 })
 
         again = relaunch(false to bean.now - 60_000)  // killed at the tap (no hotspot yet)
@@ -2188,18 +2208,18 @@ class BeanTest {
         assertEquals(0, bean.starts)
         again = relaunch(bean.kept)  // relaunched again, the prefs as left: the mark was used once
         assertThrows(IOException::class.java) { again.session(since, "") }
-        assertEquals("the mark used once", 1, bean.starts)
+        assertEquals("the mark used once", 0, bean.starts)
         again = relaunch(false to bean.now - 60_000)
-        bean.now += BeanSync.FAST_MS  // the bean first comes 30 min after the relaunch (out of range meanwhile)
+        bean.now += 1_800_000L  // the bean first comes 30 min after the relaunch (out of range meanwhile)
         assertThrows(IOException::class.java) { again.session(since, "") }
-        assertEquals("30 min from the fast transfer at the connection, not the relaunch: started", 1, bean.starts)
+        assertEquals("still idle after 30 min", 0, bean.starts)
 
-        again = relaunch(false to 0L)  // a plain relaunch, nothing kept: the start as ever
+        again = relaunch(false to 0L)  // a plain relaunch, nothing kept: still idle
         assertThrows(IOException::class.java) { again.session(since, "") }
-        assertEquals(1, bean.starts); assertFalse(0x1A02 in bean.sentCmds())
-        again = relaunch(true to bean.now - BeanSync.FAST_MS - 1)  // one begun over 30 min ago
+        assertEquals(0, bean.starts); assertFalse(0x1A02 in bean.sentCmds())
+        again = relaunch(true to bean.now - 1_800_000L - 1)  // one begun over 30 min ago
         assertThrows(IOException::class.java) { again.session(since, "") }
-        assertEquals("over 30 min: started", 1, bean.starts); assertTrue("the hotspot still off first", 0x1A02 in bean.sentCmds())
+        assertEquals("over 30 min: stays idle", 0, bean.starts); assertTrue("the hotspot still off first", 0x1A02 in bean.sentCmds())
 
         // SU-866 (12-15 17:43): the first connection after the kill, a tap while BLE reads the backlog: the read stops
         // (Again), and the reconnect it makes is the tap's, no start on it (the bean recording would skip the fast transfer)
@@ -2861,9 +2881,7 @@ class BeanTest {
         }
     }
 
-    /** BLE gone before the bean answered 1A/02 (iOS #262 reviews): the next session sends it again, TRIES in all, then
-     *  gives that up, said so, and BLE goes on; none of it a link lost (one start after it: the transfer got all,
-     *  the owner 11-27). */
+    /** Retry 1A/02 after a drop without restarting the bean. */
     @Test fun wifiOffRetried() { for (drops in listOf(1, BeanSync.TRIES)) wifiOff(drops) }
     private fun wifiOff(drops: Int) {
         val dir = tmp.newFolder()
@@ -2882,14 +2900,11 @@ class BeanTest {
         assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
         assertEquals("1A/02 again after BLE went, $drops drops", if (drops == 1) 2 else drops, bean.sentCmds().count { it == 0x1A02 })
         assertEquals(drops == BeanSync.TRIES, bean.logs.any { it.first == "bean_wifi_off" && "不再发" in it.second })
-        assertEquals("one start, once 1A/02 is settled", starts + 1, bean.starts)
+        assertEquals("no start after 1A/02", starts, bean.starts)
         assertEquals("then BLE as before", Triple(b, 0L, false), bean.transfers.last())
     }
 
-    /** A stop by hand holds across the fast transfer's reconnect (a new connection starts the bean, the app's own
-     *  reconnects do not) when the transfer failed (BLE gone before the 1A/05 answer) or got part; one that got all
-     *  ends it (the owner, 11-27), also when BLE is back only after WIFI_WAIT_MS, and so does a tap with nothing to
-     *  fetch. */
+    /** Every Wi-Fi outcome preserves a manual stop, including an empty or complete transfer. */
     @Test fun wifiKeepsAStopByHand() { for (kind in listOf("all", "fail", "late", "part", "none")) stopByHand(kind) }
     private fun stopByHand(kind: String) {
         val dir = tmp.newFolder()
@@ -2916,7 +2931,7 @@ class BeanTest {
             runCatching { sync.session(wt0 - 3_600_000, "") }
             assertTrue(bean.logs.any { it.first == "bean_wifi_skip" && "没有积压" in it.second })
             assertEquals("none", sync.wifiStep?.get("end"))
-            assertEquals("nothing to fetch: started again", 1, bean.starts)
+            assertEquals("nothing to fetch: stays idle", 0, bean.starts)
         } else {
             val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
             assertTrue(again.message, (mapOf("fail" to "BLE went", "part" to "10 s 没收到单元")[kind] ?: "都取到了") in again.message!!)
@@ -2931,13 +2946,12 @@ class BeanTest {
             assertEquals("$kind: no start before BLE is back", 0, bean.starts)
             bean.script.clear()
             assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
-            val held = kind == "fail" || kind == "part"
-            assertEquals("$kind: the reconnect after Wi-Fi " + (if (held) "starts nothing" else "starts it"), if (held) 0 else 1, bean.starts)
+            assertEquals("$kind: Wi-Fi never starts the bean", 0, bean.starts)
             assertTrue(0x1A02 in bean.sentCmds())
         }
         bean.script.clear()
         assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
-        assertEquals("$kind: a link lost: the next connection starts it again, once", 1, bean.starts)
+        assertEquals("$kind: a link lost: still idle", 0, bean.starts)
     }
 
     /** A closed file BLE cannot get whole, refused (code 2), ended short (0) or not on the bean (1): given up after its
@@ -3343,6 +3357,28 @@ class BeanTest {
         assertEquals(listOf(a, b), bean.deleted)
     }
 
+    @Test fun rebindShowsClosedFilesDuringLiveRead() {
+        val bean = FakeBean(wt0)
+        val old = wt0 / 1000 - 3600; val live = wt0 / 1000
+        bean.listed[old] = 120_000; bean.listed[live] = 0; bean.recording = true; bean.open = live
+        bean.holdCover = true
+        bean.cover = { _, _ -> old * 1000 to emptyList() }
+        val sync = wifiSync(bean, tmp.newFolder())
+        bean.onTransfer = { file, _, _ ->
+            bean.header(file, 0xFFFF_FFFFL)
+            bean.units(file, (0L until 350).toList())
+            bean.coverWork.forEach { it() }; bean.coverWork.clear()
+            bean.script += {
+                assertEquals(120L, sync.owed["backlog_s"])
+                assertEquals("recording", sync.owed["backlog_held"])
+                throw IOException("link dropped")
+            }
+        }
+        assertThrows(IOException::class.java) { sync.session(wt0, "") }
+        assertEquals(listOf(live), bean.transfers.map { it.first })
+        assertEquals(1, bean.coverAsks.size)
+    }
+
     /** The coverage asked off the link's thread (11-24: a request held it up to 10 s, twice, iOS then suspended the app):
      *  the file being recorded is read live while it is asked; the backlog waits for its first answer (what the server
      *  has is not read), then the file the server has whole is read for its length only and goes off the bean. */
@@ -3510,10 +3546,11 @@ class FakeBean(var now: Long) : BeanSync.Io {
     var starts = 0  // each 18/82 asked
     var onSend: (Int) -> Unit = {}  // after the bean's answer to each command
     var hotspot: () -> Boolean = { false }  // BeanSync.hotspot: 1A/05 and 1A/02 only while it is set
-    var stopping: () -> Boolean = { false }  // BeanSync.stopping: 18/82 00 only while the debug interface asks for it
+    var stopping: () -> Boolean = { false }  // BeanSync.stopping: 18/82 00 only on explicit request
     var pausing: () -> Boolean = { false }  // BeanSync.pausing: 18/82 02 only while the person's pause goes
-    var pauseAsk: Int? = null  // the notification's 暂停 (Io.pauseAsked)
+    var onReady: (() -> Unit)? = null
     var pauseKept = 0L  // prefs pause:<tag> (Io.pauseKeep)
+    var stopEchoOnly = false
     var pauseLost = false  // 18/82 02 gets no answer
     var battery: Byte = 7  // 80% (Bean.pct)
     var wifiAsk = false  // the device page's button (Io.wifiAsked)
@@ -3530,7 +3567,6 @@ class FakeBean(var now: Long) : BeanSync.Io {
     var phoneWifi: () -> Boolean = { true }
     override fun wifiAsked() = wifiAsk.also { wifiAsk = false }
     override fun wifiOn() = phoneWifi()
-    override fun pauseAsked() = pauseAsk.also { pauseAsk = null }
     override fun pauseKeep(until: Long) { pauseKept = until }
     override fun pauseKept() = pauseKept
     var kept = false to 0L  // the prefs (wifiOpen:, wifiAt:): kept across a BeanSync made anew
@@ -3578,7 +3614,7 @@ class FakeBean(var now: Long) : BeanSync.Io {
             0x1882 -> if (pauseLost && p[0] == 2.toByte()) Unit else {  // as the owner's bean (10-25): the command echoed (01 9c) whatever it does, the new file 850 ms on
                 starts++
                 push(0x1882, byteArrayOf(p[0], frame.last()))
-                if (p[0] == 0.toByte()) { recording = false; open = 0; push(0x1882, byteArrayOf(0)) }  // the debug interface's stop
+                if (p[0] == 0.toByte() && !stopEchoOnly) { recording = false; open = 0; push(0x1882, byteArrayOf(0)) }  // the debug interface's stop
                 else if (startable) { recording = true; open = now / 1000; rotation(open, wait = 850) }
             }
             0x1A05 -> if (dropOnWifi) script.addFirst { throw IOException("dropped for the hotspot") }  // BLE goes before the answer
@@ -3613,7 +3649,7 @@ class FakeBean(var now: Long) : BeanSync.Io {
     override fun log(kind: String, text: String, level: String?, fields: Map<String, Any?>, at: Long?) { logs += kind to text; logFields += fields }
     override fun watched() = watched
     val reports = mutableListOf<Map<String, Any?>>()
-    override fun report(hw: Map<String, Any?>) { reports += hw.toMap() }
+    override fun report(hw: Map<String, Any?>) { reports += hw.toMap(); onReady?.invoke(); onReady = null }
     override fun hold(at: Long?) { holds += at; held = at }
     override fun held() = held
     val liveFroms = mutableListOf<Long>()

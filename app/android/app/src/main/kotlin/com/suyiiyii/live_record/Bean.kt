@@ -40,8 +40,8 @@ object Bean {
 
     /** The commands a bean is sent: its info (01/01), its clock (01/A6), the key exchange (2E/01), its files (1A/0E),
      *  a file's audio (1A/07); a delete (1A/10, DELETE) only of a file the server has whole (delete()); and the start of
-     *  a recording (18/82 01, START: start()), its pause (02) only when the person asks for one (BeanSync.pause(), SU-776),
-     *  never its stop (00); its Wi-Fi hotspot on (1A/05) and off
+     *  a recording (18/82 01, START: start()), its pause (02) only when the person asks for one (BeanSync.control(), SU-776),
+     *  stop (00) on explicit request; its Wi-Fi hotspot on (1A/05) and off
      *  (1A/02, HOTSPOT) only while the fast transfer asks for them (BeanSync.hotspot). Nothing that binds or unbinds
      *  (0B/xx), resets, updates firmware (FF/xx, and never the OTA service) or reads device logs. */
     val SENDS = setOf(0x0101, 0x01A6, 0x2E01, 0x1A0E, 0x1A07)
@@ -96,8 +96,8 @@ object Bean {
         val c = (f[5].toInt() and 255) shl 8 or (f[6].toInt() and 255)
         val ok = c in SENDS || hotspot && c in HOTSPOT || c == DELETE && f.size == 14 && u32(f, 9) in confirmed ||
             c == START && f.size == 11 && f[9] == 1.toByte() || wifi && c == 0x1A0A && f.size == 11 && f[9] == 1.toByte() ||
-            stop && c == START && f.size == 11 && f[9] == 0.toByte() ||  // the debug interface's stop (BeanSync.debug(), SU-710)
-            pause && c == START && f.size == 11 && f[9] == 2.toByte()  // the person's 暂停 (BeanSync.pause(), SU-776)
+            stop && c == START && f.size == 11 && f[9] == 0.toByte() ||  // the requested stop
+            pause && c == START && f.size == 11 && f[9] == 2.toByte()  // the person's 暂停 (BeanSync.control(), SU-776)
         val tail = f.last() == sum(f, 0, f.size - 1) || wifi && c == 0x1A07 && f.size == 18 && f[17] == 0x1B.toByte()
         return ok && u16(f, 7) == f.size && tail
     }
@@ -136,9 +136,9 @@ object Bean {
     }
     /** Starts recording, as a press of the button does when the bean is idle, but silently (10-25: no vibration). */
     fun start() = build(0x18, 0x82, byteArrayOf(1))
-    /** Stops recording (18/82 00): only an agent's ask through the debug interface (BeanSync.debug()), never the sync's own. */
+    /** Stops recording (18/82 00): only on explicit request. */
     fun stop() = build(0x18, 0x82, byteArrayOf(0))
-    /** Pauses recording (18/82 02), as the button does: only the person's 暂停 (BeanSync.pause()); start() goes on. */
+    /** Pauses recording (18/82 02), as the button does: only the person's 暂停 (BeanSync.control()); start() goes on. */
     fun pause() = build(0x18, 0x82, byteArrayOf(2))
 
     /** Frames out of notifications: one may span several, junk before one is skipped, as is a frame whose sum is off. */
@@ -320,7 +320,7 @@ object Bean {
 
 /**
  * One bean, session after session (BeanLink connects, then calls session()): the key exchange, its info and clock, its
- * files, its start when idle (start(), once a connection), then one transfer at a time, as the bean allows no more
+ * files, then one transfer at a time, as the bean allows no more
  * and cannot be stopped mid-file: the file being recorded, from where the phone lacks it on to live (plan()), else the
  * oldest file this phone lacks units of (the backlog, files begun since its first bind: `since`, the server's by cover()). Units go
  * into dated Ogg pieces in `chunks` (the Uploader's queue).
@@ -348,7 +348,6 @@ object BeanDebug {
     @Volatile var stopWifi = false  // the fast transfer under way ends (wifiLoop())
     @Volatile var stallMs = 10_000L  // over Wi-Fi no unit this long after some came: the read stopped (wifiLoop())
     @Volatile var reopens = BeanSync.WIFI_REOPENS  // new hotspots after such stops since the tap
-    @Volatile var autoStart = true  // the bean started when nobody stopped it (BeanSync.start())
     @Volatile var keepalive = true  // BeanWifi's UDP keep-alive (iOS has none since 12-10)
     @Volatile var maxKbps = 0  // over Wi-Fi the socket read no faster than this, KB/s as bean_wifi_progress says; 0: as it comes
     @Volatile var reasks = 0  // a debug read stalled over Wi-Fi: asked again on the same socket from the next unit, this often
@@ -382,7 +381,7 @@ object BeanDebug {
     @Synchronized fun peek(): Map<String, Any?>? = asks.firstOrNull()
     @Synchronized fun pop() { asks.removeFirstOrNull() }
     @Synchronized fun queued() = asks.size
-    fun flags() = mapOf("stall_s" to stallMs / 1000, "reopens" to reopens, "auto_start" to autoStart, "keepalive" to keepalive,
+    fun flags() = mapOf("stall_s" to stallMs / 1000, "reopens" to reopens, "keepalive" to keepalive,
         "max_kbps" to maxKbps, "reasks" to reasks, "reconnect_s" to reconnectMs / 1000, "reconnects" to reconnects, "frame_log" to frameLog,
         "keep_files" to keepFiles,
         "read_gap_ms" to readGapMs, "wire_log" to wireLog)
@@ -392,7 +391,6 @@ object BeanDebug {
     fun set(f: Map<*, *>): Map<String, Any?> {
         (f["stall_s"] as? Int)?.let { stallMs = maxOf(1L, it.toLong()) * 1000 }
         (f["reopens"] as? Int)?.let { reopens = maxOf(0, it) }
-        (f["auto_start"] as? Boolean)?.let { autoStart = it }
         (f["keepalive"] as? Boolean)?.let { keepalive = it }
         (f["max_kbps"] as? Int)?.let { maxKbps = maxOf(0, it) }
         (f["reasks"] as? Int)?.let { reasks = maxOf(0, it) }
@@ -451,7 +449,7 @@ object BeanDebug {
     }
     fun reset() {
         synchronized(this) { asks.clear(); frames.clear(); dropped = 0; keptSaid.clear(); wire.clear(); wireDropped = 0 }
-        snapshot = emptyMap(); stopWifi = false; stallMs = 10_000L; reopens = BeanSync.WIFI_REOPENS; autoStart = true; keepalive = true; maxKbps = 0; reasks = 0
+        snapshot = emptyMap(); stopWifi = false; stallMs = 10_000L; reopens = BeanSync.WIFI_REOPENS; keepalive = true; maxKbps = 0; reasks = 0
         reconnectMs = 3000L; reconnects = 3; frameLog = false; keepFiles = false; readGapMs = 0; wireLog = false
     }
 }
