@@ -42,12 +42,14 @@ from alldayrec import auth
 from alldayrec import compute
 from alldayrec import core
 from alldayrec import db
+from alldayrec import discovery
 from alldayrec import firmware
 from alldayrec import infer
 from alldayrec import local_asr
 from alldayrec import nemotron
 from alldayrec import monitor
 from alldayrec import music
+from alldayrec import pairing
 from alldayrec import perf
 from alldayrec import place_jobs
 from alldayrec import quality
@@ -63,6 +65,7 @@ from alldayrec import routes_upload
 from alldayrec import routes_voices
 from alldayrec import seal
 from alldayrec import search_index
+from alldayrec import setup
 from alldayrec import sound_events
 from alldayrec import sounds
 from alldayrec import store
@@ -299,6 +302,8 @@ async def lifespan(app):
                         tg.start_soon(supervised, "balance", balance_loop, name="balance")
                     if monitor.LOOP_STALL_MS > 0:
                         tg.start_soon(supervised, "stalls", loop_stalls, name="stalls")
+                    if pair := getattr(app.state, "pairing", None):
+                        tg.start_soon(discovery.advertise, pair.server_id, pair.host, pair.port)
                     initial = tenant.snapshot(core.TENANTS)
                     for t in initial:
                         t.started, t.stopped = anyio.Event(), anyio.Event()
@@ -459,6 +464,7 @@ app.include_router(routes_voices.router, **time_protocol.options())
 app.include_router(routes_audio.router, **time_protocol.options())
 app.include_router(routes_sentences.router, **time_protocol.options())
 app.include_router(ws.router)
+app.include_router(pairing.router)
 
 
 class TenantTag(logging.Filter):
@@ -482,6 +488,7 @@ def main():
     if engines - asr.PROVIDERS.keys() - {"qwen-stream"} or "qwen-stream" in (asr.ENGINE, asr.ENGINE_FALLBACK):
         raise SystemExit(f"ENGINE, DRAFT_ENGINE, ENGINE_FALLBACK must be one of {', '.join(asr.PROVIDERS)} (DRAFT_ENGINE also qwen-stream), "
                          f"not {', '.join(engines - asr.PROVIDERS.keys())}")
+    desktop = setup.configure(args.port, engines)
     if "volc" in engines and not os.environ.get("VOLC_ASR_KEY"):
         missing.append("VOLC_ASR_KEY")
     if engines & {"stepfun", "stepfun-sse"} and not os.environ.get("STEPFUN_API_KEY"):
@@ -532,12 +539,21 @@ def main():
         state["commit"] = subprocess.run([git, "-C", str(HERE), "rev-parse", "--short", "HEAD"], capture_output=True,
                                          text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
     log.info("tenants: %s", ", ".join(t.id for t in core.TENANTS))
-    log.info("ready on %s:%d", os.environ.get("HOST", "127.0.0.1"), args.port)
+    host = os.getenv("HOST", setup.LOCAL)
+    pair = os.getenv("PAIRING_ENABLED", "1" if desktop else "0") == "1"
+    app.state.pairing = None
+    if pair and host not in tenant.LOOPBACK_HOSTS and auth.get_provider() is None:
+        try:
+            app.state.pairing = pairing.Pairing(discovery.identity(), host, args.port)
+        except (OSError, ValueError):
+            log.warning("Cannot read or create server_id; discovery and direct pairing disabled")
+    log.info("ready on %s:%d", host, args.port)
 
     import uvicorn
     # a page's WebSocket would hold a stop for good: 5 s, then the lifespan cancels every task (pipelines resume from
     # their finalized time on the next start)
-    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=args.port, log_level="warning", access_log=False,
+    uvicorn.run(app, host=host, port=args.port, log_level="warning", access_log=False,
+                proxy_headers=app.state.pairing is None,
                 timeout_graceful_shutdown=5)
 
 

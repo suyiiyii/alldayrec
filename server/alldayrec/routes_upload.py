@@ -434,13 +434,17 @@ async def upgrades(device: str, since: str):
 
 
 @router.get("/api/client-config")
-async def client_config():
+async def client_config(request: Request):
     """What the apps ask on start and while recording: piece lengths per app state (the server changes them without
     a new build; short pieces in front make drafts quick, long ones in the background save requests), whether
     opt-in client profiling (client_perf) is enabled for this tenant, and the views of /me this server's pages know
     (web_views). The lengths now (slices()), shortened while the live page is open, the same as /api/chunks answers:
     the app's poll never undoes them."""
-    return {"slice": slices(), "client_perf": T().client_perf, "web_views": WEB_VIEWS}
+    from alldayrec import pairing
+    result = {"slice": slices(), "client_perf": T().client_perf, "web_views": WEB_VIEWS}
+    if pair := pairing.enabled(request):
+        result.update(server_id=pair.server_id, server_name=pair.name)
+    return result
 
 
 @router.get("/api/app-setup")

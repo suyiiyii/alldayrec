@@ -252,7 +252,13 @@ SHARED = {  # routes with no tenant data: the same for every tenant, by design
     "/api/firmware/latest": "firmware", "/api/firmware/{model}/{version}.zip": "firmware",
     "/api/addresses": "this machine's IPs for the 连接手机 page: the process's, not a tenant's (a token still needed)",
     "/openapi.json": "FastAPI's", "/docs": "FastAPI's", "/docs/oauth2-redirect": "FastAPI's", "/redoc": "FastAPI's",
-    "/api/health": "the one route without a token: {ok: true}, no tenant (test_health)",
+    "/api/health": "no tenant (test_health)",
+    "/api/pair/request": "direct-only when enabled; no tenant (test_pairing)",
+    "/api/pair/status/{request_id}": "initiating peer and poll secret; one approving tenant only (test_pairing)",
+    "/api/pair/verify": "server proof bound to the supplied key id (test_pairing)",
+    "/api/pair/requests": "only pending codes shared by authenticated accounts (test_pairing)",
+    "/api/pair/requests/{request_id}/approve": "binds to the current tenant (test_pairing)",
+    "/api/pair/requests/{request_id}/reject": "closes a pending request (test_pairing)",
 }
 
 

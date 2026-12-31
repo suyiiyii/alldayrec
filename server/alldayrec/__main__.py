@@ -6,6 +6,14 @@ import sys
 
 
 def main():
+    if sys.argv[1:2] == ["pair"]:
+        from alldayrec.setup import pair_cli
+        pair_cli(sys.argv[2:])
+        return
+    if len(sys.argv) > 1 and sys.argv[1] in ("status", "diagnose", "set-key"):
+        from alldayrec.setup import cli
+        cli(sys.argv[1:])
+        return
     if len(sys.argv) > 1 and sys.argv[1] == "curate":
         from alldayrec.curator import main as run
         run(sys.argv[2:])
