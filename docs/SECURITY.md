@@ -11,11 +11,13 @@
 
 ## 2. 真红线（代码与评审零妥协）
 
-1. **认证与公网暴露**：除 `/api/health` 外，所有 HTTP 与 WebSocket 路由必须校验租户 token（Bearer 或 HttpOnly `SameSite=Lax` cookie，常量时间比对 `hmac.compare_digest`）或 MCP 链接（`server/alldayrec/auth.py`）。空 token 仅允许单租户且绑定回环地址（`127.0.0.1` / `localhost` / `::1`），禁止非回环无认证启动；`tenants.json` 强制 `0600` 权限（`server/alldayrec/tenant.py`）。
+1. **认证与公网暴露**：除 `/api/health` 和显式启用的直连配对请求、状态领取及身份验真外，所有 HTTP 与 WebSocket 路由必须校验租户 token（Bearer 或 HttpOnly `SameSite=Lax` cookie，常量时间比对 `hmac.compare_digest`）或 MCP 链接（`server/alldayrec/auth.py`）。空 token 仅允许单租户且绑定回环地址（`127.0.0.1` / `localhost` / `::1`），禁止非回环无认证启动；`tenants.json` 强制 `0600` 权限（`server/alldayrec/tenant.py`）。
 2. **多租户硬隔离**：当前租户经无默认值的 `contextvars.ContextVar` 传递，越界抛 `LookupError`；各租户的 `id`、`token`、`data`、`recordings` 与 SQLite 库严格独立，禁止模块级存放按人状态。新增或改动路由必须同步覆盖 `server/test_isolation.py` 与 `server/test_routes_snapshot.py`。
 3. **可作废 MCP 链接隔离**：`/mcp/k/<secret>` 只能命中 `/mcp`，禁止回落到普通 API 或 Cookie 认证；库内仅存 SHA-256 哈希与短前缀，响应加 `Cache-Control: no-store`，日志与指标剥离凭证路径且不记录工具参数或转写正文（`server/alldayrec/mcp_links.py`、`mcp_server.py`）。
 4. **公开仓与构建安全**：严禁非回环 IP、内网主机名、私人域名、个人姓名/邮箱、密钥、真实设备序列号/UDID 或私有部署路径进入仓库、提交、PR 或构建产物；不在本公开仓注册自建 CI runner（`CONTRIBUTING.md`）；本地 ONNX 模型按固定 SHA-256 校验启动（`server/alldayrec/infer.py`）。
 5. **高敏能力默认关闭与不可逆操作保护**：`tenants.json` 的高敏可选能力（`seg_emb`、`voice_tools`、`place`、`place_sensitive`、`sound`、`persona_v2`）默认 `false`，按租户显式开启；破坏性 schema 变更与批量删用户数据不做自动化执行。
+
+本机安装向导使用独立的回环监听和会话链接。局域网配对仅允许直连私网、Tailscale、链路本地与回环。拒绝代理头，公网部署保持关闭。两分钟内核对数字并以租户身份批准后，原请求方凭领取密钥取一次令牌。身份验真只返回与本次随机数绑定的证明。HTTP 无法防止同一网络上的窃听和中继，请在可信网络使用。
 
 ## 3. 明确接受的权衡（禁止 AI 过度保守）
 

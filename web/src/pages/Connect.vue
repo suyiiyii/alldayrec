@@ -4,6 +4,7 @@ import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { I18nT } from "vue-i18n";
 import { useRoute } from "vue-router";
 import AppHeader from "../components/AppHeader.vue";
+import PairRequests from "../components/PairRequests.vue";
 import Icon from "../components/Icon.vue";
 import { lang, t } from "../i18n";
 import { hostedApk, releases } from "../lib/apk";
@@ -25,6 +26,7 @@ const IOS_DOCS = {
   zh: `${DOCS.zh}/how-to/install-app.html#ios`,
   en: `${DOCS.en}/en/how-to/install-app.html#ios`,
 };
+const importMode = import.meta.env.MODE;
 const apk = ref(false),
   changedPackage = ref(false),
   phone = ref(false),
@@ -86,7 +88,7 @@ onMounted(async () => {
   const saved = load("connect.address"),
     urls = options.value.map((o) => o.url);
   if (saved && !urls.includes(saved)) [pick.value, custom.value] = ["custom", saved];
-  else pick.value = saved || (loopback && urls[1]) || here; // not 127.0.0.1 when there is something better
+  else pick.value = saved || (loopback && found.value?.in_container ? "custom" : (loopback && urls[1]) || here); // not 127.0.0.1 when there is something better
 });
 
 // The QR is this web app's URL with the token: the app's settings page scans it for server + token (no typing; manual
@@ -360,6 +362,7 @@ async function copy(c: (typeof CLIENTS)[number]) {
   <AppHeader />
   <main>
     <h1>{{ t(route.hash === "#ai" ? "me.ai" : "title.connect") }}</h1>
+    <PairRequests v-if="!ourApp && route.hash !== '#ai' && importMode !== 'demo'" />
     <ol class="steps">
       <li v-if="!ourApp" class="card step" :class="{ done: phone }">
         <span class="num"

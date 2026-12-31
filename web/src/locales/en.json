@@ -129,6 +129,39 @@
     "convs": "{n} conversation | {n} conversations",
     "none": "Nothing recorded yet. Once you record, each day's recordings show up here"
   },
+  "pair": {
+    "request": "Phone connection request",
+    "compare": "Allow only if your phone shows the same digits. It will have access to this account. Expires in {seconds} seconds.",
+    "reject": "Reject",
+    "approve": "Digits match, allow",
+    "allowed": "Connection approved.",
+    "denied": "Connection rejected.",
+    "unavailable": "Request expired or unavailable. Try again on your phone."
+  },
+  "setup": {
+    "start": "Set up AllDayRec",
+    "intro": "Use a Bailian (Beijing) key for transcription and summaries. Verification only reads the model list.",
+    "placeholder": "Paste your key",
+    "saved": "Leave blank to use your saved key",
+    "privacy": "The key stays on this computer and is sent to Bailian for verification. Diagnostics omit the key.",
+    "network": "Allow phones to connect?",
+    "checked": "Key verified. Access is still local to this computer.",
+    "http": "Phones on this network will discover this computer. HTTP is unencrypted. Use a trusted network, or Tailscale or HTTPS on public Wi-Fi.",
+    "sleep": "While the computer sleeps or is off, your phone keeps recording. Uploads and transcription resume when it wakes.",
+    "away": "To read your records away from home, install Tailscale on both devices.",
+    "wait": "Preparing to connect your phone",
+    "models": "The first start downloads models. Keep the terminal open. Your QR code will appear automatically.",
+    "verify": "Verify key",
+    "allow": "Allow network access and connect",
+    "busy": "Please wait…",
+    "invalid": "Bailian did not accept the key. Check the region, key and model access.",
+    "limited": "Bailian is rate limiting requests. Try again shortly.",
+    "unavailable": "Check the server connection and terminal, then try again.",
+    "session": "Reopen the latest setup link printed in the terminal.",
+    "auth_required": "Set a login token for the account first.",
+    "login": "Multiple accounts found. Open /connect with your own account after startup.",
+    "slow": "Check the terminal for download or startup details. Open /connect when ready."
+  },
   "connect": {
     "here": "This page's address",
     "kind": {

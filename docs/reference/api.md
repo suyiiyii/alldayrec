@@ -11,7 +11,7 @@ type: reference
 
 ## 认证
 
-- 除了 `GET /api/health`（以及自定义 `AuthProvider` / `VoiceprintPolicyProvider` 显式声明的公开路径），每个请求都要带一个租户的 token：请求头 `Authorization: Bearer <token>`，或者 cookie `token`；集成方也可通过 `auth.install_provider()` 注入自定义鉴权与最小权限 scope 检查（未授权返回 403 / WebSocket 4403）。
+- 除了 `GET /api/health`、显式启用的直连配对入口（`POST /api/pair/request`、`GET /api/pair/status/{request_id}`、`POST /api/pair/verify`）（以及自定义 `AuthProvider` / `VoiceprintPolicyProvider` 显式声明的公开路径），每个请求都要带一个租户的 token：请求头 `Authorization: Bearer <token>`，或者 cookie `token`；集成方也可通过 `auth.install_provider()` 注入自定义鉴权与最小权限 scope 检查（未授权返回 403 / WebSocket 4403）。
 - 任何一个 GET 页面带上 `?token=<token>` 打开一次，服务器会设置一年有效的 cookie，再 303 跳转到去掉 token 的地址。
 - 没有有效 token：HTTP 返回 401，WebSocket 以 4401 关闭。
 - `tenants.json` 里只有一个租户、且它的 token 为空时，不做认证。
@@ -717,3 +717,39 @@ type: reference
 | 方法 | 说明 | 参数 |
 |---|---|---|
 | `POST` | This sentence was said by `to`. | `sid` (path, string)<br>body: JSON object |
+
+### `/api/pair/request`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Start a two-minute request from a directly connected phone. | body: JSON Phone {`device_name`, `platform`, `app_version`} |
+
+### `/api/pair/status/{request_id}`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `GET` | Use X-Pair-Secret from the originating phone. | `request_id` (path, string) |
+
+### `/api/pair/requests`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `GET` | List codes for authenticated comparison. | — |
+
+### `/api/pair/requests/{request_id}/approve`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Approve as this account after comparing the phone's code. | `request_id` (path, string)<br>body: JSON object |
+
+### `/api/pair/requests/{request_id}/reject`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Reject a request. | `request_id` (path, string) |
+
+### `/api/pair/verify`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Prove identity for a fresh nonce without receiving a bearer token. | body: JSON object |

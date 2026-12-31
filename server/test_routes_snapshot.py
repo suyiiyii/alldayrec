@@ -158,6 +158,12 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("POST", "/api/recognition-feedback", "send_feedback"),
     ("POST", "/api/sentences/{sid}/speaker", "sentence_speaker"),
     ("WS", "/ws", "ws_endpoint"),
+    ("POST", "/api/pair/request", "request_pair"),
+    ("GET", "/api/pair/status/{request_id}", "poll"),
+    ("GET", "/api/pair/requests", "pending"),
+    ("POST", "/api/pair/requests/{request_id}/approve", "approve"),
+    ("POST", "/api/pair/requests/{request_id}/reject", "reject"),
+    ("POST", "/api/pair/verify", "verify"),
 ]
 
 

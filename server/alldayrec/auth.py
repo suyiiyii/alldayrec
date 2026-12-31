@@ -223,6 +223,12 @@ class Tenants:
         return await self._dispatch(scope, receive, send, c)
 
     async def _dispatch(self, scope, receive, send, c: HTTPConnection):
+        if scope["type"] == "http" and scope["path"].startswith("/api/pair/"):
+            from alldayrec import pairing
+            if pairing.public(scope):
+                if not pairing.enabled(c):
+                    return await Response(status_code=403)(scope, receive, send)
+                return await self.app({**scope, "auth_public": True}, receive, send)
         if scope["path"].startswith("/mcp/k"):
             # Only this exact, unencoded HTTP path can use a link. Never let a link
             # fall through to bearer/cookie auth, redirects, files or another API.
