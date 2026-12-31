@@ -118,7 +118,6 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(engine)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)  // the page is meant to be watched
         DeviceLog.start(this, "打开界面")
-        Telemetry.register(this, engine.dartExecutor.binaryMessenger)
         val ch = MethodChannel(engine.dartExecutor.binaryMessenger, "live_record/recorder")
         recorderChannel = ch
         captureDeepLink(intent)

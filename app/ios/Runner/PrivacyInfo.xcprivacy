@@ -1,9 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Runner's own Swift/Dart code; embedded plugins and Swift packages (including sentry-cocoa) bring their own
-     manifests. Recordings and everything derived from them go only to the server the person connects to. Builds
-     leave LR_TELEMETRY_DSN and LR_TELEMETRY_HEARTBEAT_URL empty and send no telemetry; a distribution that sets
-     them must declare what it collects here. -->
+<!-- Runner's own Swift/Dart code; the plugins and Swift packages bring their own manifests. Nothing is collected: the app
+     sends to no server of the developer's, only to the one its user sets up. -->
 <plist version="1.0">
 <dict>
 	<key>NSPrivacyTracking</key>

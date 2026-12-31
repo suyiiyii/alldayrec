@@ -55,7 +55,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(Home), findsNothing);  // first launch: nothing records before the consent page is agreed to
     expect(find.widgetWithText(TextButton, 'Privacy policy'), findsOneWidget);  // App Store 5.1.1(i), before agreeing too
-    expect(find.textContaining('developer does not collect'), findsOneWidget);  // true here: no telemetry address in this build
+    expect(find.textContaining('developer does not collect'), findsOneWidget);
     await tester.ensureVisible(find.text('Agree and continue'));
     await tester.tap(find.text('Agree and continue'));
     await tester.pumpAndSettle();

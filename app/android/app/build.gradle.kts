@@ -23,7 +23,6 @@ if (ciSigningMode != null) {
 val dartDefines = (findProperty("dart-defines") as String?).orEmpty().split(",").filter { it.isNotEmpty() }
     .map { String(Base64.getDecoder().decode(it)) }.associate { it.substringBefore("=") to it.substringAfter("=") }
 val store = dartDefines["LR_STORE"] == "true"
-val telemetryTestMode = dartDefines["LR_TELEMETRY_TEST_MODE"] == "true"
 val repoRootPath = rootProject.projectDir.parentFile.parentFile.absolutePath
 val appRootPath = rootProject.projectDir.parentFile.absolutePath
 
@@ -51,7 +50,6 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         buildConfigField("boolean", "STORE", "$store")
-        buildConfigField("boolean", "TELEMETRY_TEST_MODE", "$telemetryTestMode")
         // Strip build-machine paths from any NDK C/C++ debug info (DIF) built locally or in CI.
         externalNativeBuild {
             cmake {
@@ -96,7 +94,6 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName(if (ciSigningMode != null) "ci" else "debug")
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
 }

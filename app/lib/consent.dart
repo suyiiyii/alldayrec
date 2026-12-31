@@ -8,7 +8,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'account_auth.dart';
 import 'l10n/app_localizations.dart';
 import 'recorder.dart';
-import 'telemetry.dart';
 
 /// Optional single policy for a distribution. Other builds use the localized project docs.
 const _rawPrivacyPolicyUrl = String.fromEnvironment('LR_PRIVACY_POLICY_URL');
@@ -82,7 +81,6 @@ class Consent extends StatefulWidget {
 
 class _ConsentState extends State<Consent> {
   bool? agreed;  // null: not read yet
-  bool telemetryOptIn = true;  // default checked on onboarding; strictly zero init until user confirms
   bool _submitting = false;
 
   @override
@@ -90,13 +88,6 @@ class _ConsentState extends State<Consent> {
     super.initState();
     SharedPreferences.getInstance().then((p) async {
       final hasConsented = p.getBool('consented') ?? false;
-      if (hasConsented) {
-        // Subsequent launch: apply previously confirmed choice (existing upgrades default to false).
-        // Fail-open: telemetry errors must never wedge startup on a blank screen.
-        try {
-          await Telemetry.instance.applyStoredConsent(prefs: p);
-        } catch (_) {}
-      }
       if (mounted) setState(() => agreed = hasConsented);
     }).catchError((_) {
       if (mounted) setState(() => agreed = false);
@@ -109,12 +100,6 @@ class _ConsentState extends State<Consent> {
     try {
       final p = await SharedPreferences.getInstance();
       await p.setBool('consented', true);
-      if (Telemetry.instance.config.isConfigured) {
-        // Fail-open: telemetry errors must never block entering the app.
-        try {
-          await Telemetry.instance.setEnabled(telemetryOptIn, prefs: p);
-        } catch (_) {}
-      }
       if (mounted) setState(() => agreed = true);
     } finally {
       if (mounted) setState(() => _submitting = false);
@@ -126,7 +111,6 @@ class _ConsentState extends State<Consent> {
     if (agreed == true) return widget.child;
     if (agreed == null) return const Scaffold();
     final l = AppLocalizations.of(context), t = Theme.of(context);
-    final showTelemetry = Telemetry.instance.config.isConfigured;
     final cs = t.colorScheme;
     Widget point(IconData icon, String text) => Padding(
       padding: const EdgeInsets.symmetric(vertical: 10),
@@ -146,23 +130,11 @@ class _ConsentState extends State<Consent> {
             style: t.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w600, letterSpacing: -0.5)),
           const SizedBox(height: 28),
           point(Icons.code_rounded, l.consentOpenSource),
-          if (!showTelemetry) point(Icons.shield_outlined, l.consentNoCollection),  // a build with a telemetry address asks below
+          point(Icons.shield_outlined, l.consentNoCollection),
           point(Icons.dns_outlined, l.consentServer),
           point(Icons.mic_none_rounded, l.consentBackground),
           point(Icons.people_outline, l.consentPeople),
           point(Icons.notes_rounded, l.consentEngines),
-          if (showTelemetry) ...[
-            const Divider(height: 36),
-            CheckboxListTile(
-              key: const Key('consent_telemetry_checkbox'),
-              contentPadding: EdgeInsets.zero,
-              controlAffinity: ListTileControlAffinity.leading,
-              value: telemetryOptIn,
-              onChanged: _submitting ? null : (v) => setState(() => telemetryOptIn = v ?? false),
-              title: Text(l.telemetryConsentTitle, style: t.textTheme.titleSmall),
-              subtitle: Text(l.telemetryConsentBody, style: t.textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
-            ),
-          ],
           const SizedBox(height: 20),
           FilledButton(
             key: const Key('consent_agree_button'),

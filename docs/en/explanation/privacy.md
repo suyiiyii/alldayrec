@@ -5,7 +5,7 @@ description: "What stays on your server (audio, database, voiceprints), what goe
 
 # Privacy: where your data goes
 
-AllDayRec starts from one idea: a whole day of audio is very private data and belongs on your own machine. But AllDayRec is not fully offline: audio and text go to the services you choose. This page sets out what stays local and what goes to whom. For the iOS and Android apps themselves (including zero telemetry in open-source builds and optional anonymous crash and diagnostic reports in store builds), see the [App privacy policy](../reference/app-privacy.md).
+AllDayRec starts from one idea: a whole day of audio is very private data and belongs on your own machine. But AllDayRec is not fully offline: audio and text go to the services you choose. This page sets out what stays local and what goes to whom. For the iOS and Android apps themselves, see the [App privacy policy](../reference/app-privacy.md).
 
 ## What stays on your server
 

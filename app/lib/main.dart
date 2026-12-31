@@ -2,8 +2,6 @@
 // whose length follows the app state and uploads them in order: on Android RecorderService.kt + Ble.kt (Opus/Ogg,
 // START_STICKY, survives a kill), on iOS Recorder.swift + Ble.swift (Opus/Ogg, `audio` and `bluetooth-central`
 // background modes). This side is settings, status and the pages in a WebView.
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import 'consent.dart';
@@ -11,8 +9,6 @@ import 'debug_server.dart';
 import 'home.dart';
 import 'l10n/app_localizations.dart';
 import 'recorder.dart';
-import 'telemetry_config.dart';
-import 'telemetry_test_driver.dart';
 
 /// The app's language from the system's: Chinese for any zh (zh-Hans, zh-Hant, zh-HK...), English for everything else.
 Locale appLocale(Locale? system) => system?.languageCode == 'zh' ? const Locale('zh') : const Locale('en');
@@ -41,7 +37,4 @@ void main() {
         scaffoldBackgroundColor: const Color(0xff15171e)),  // the web's dark --bg, so page and chrome are one surface
     themeMode: ThemeMode.system,
   ));
-  if (telemetryTestMode) {
-    unawaited(maybeRunTelemetryTestScenario());
-  }
 }
