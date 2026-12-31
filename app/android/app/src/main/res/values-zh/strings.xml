@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="tile_disconnected">请连接录音设备</string>
+    <string name="tile_start">开始录音</string>
+    <string name="tile_stop">停止录音</string>
     <string name="recording_channel">录音中</string>
     <string name="link_scanning">正在找录音设备</string>
     <string name="link_scanning_name">正在找 %1$s</string>

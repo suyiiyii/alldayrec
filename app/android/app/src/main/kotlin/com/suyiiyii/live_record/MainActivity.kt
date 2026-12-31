@@ -27,6 +27,7 @@ class MainActivity : FlutterActivity() {
     private var folder: Pair<String, MethodChannel.Result>? = null
     private var network: MethodChannel.Result? = null
     private var recorderChannel: MethodChannel? = null
+    private var entries: MethodChannel? = null
     private var pendingDeepLink: String? = null
 
     private fun captureDeepLink(intent: Intent?) {
@@ -40,6 +41,7 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        SystemEntries.receive(applicationContext, intent)
         captureDeepLink(intent)
     }
 
@@ -114,6 +116,7 @@ class MainActivity : FlutterActivity() {
      *  engine, so the native side's goes too; the recorder service may live on (debugReset() covers a new engine). */
     override fun onDestroy() {
         LiveSummaryPushReceiver.attachFlutterEmitter(null)
+        SystemEntries.detach(entries)
         recorderChannel = null
         if (!isChangingConfigurations) debug(mapOf("action" to "on", "on" to false))
         super.onDestroy()
@@ -145,6 +148,10 @@ class MainActivity : FlutterActivity() {
         DeviceLog.start(this, "打开界面")
         val ch = MethodChannel(engine.dartExecutor.binaryMessenger, "live_record/recorder")
         recorderChannel = ch
+        entries = MethodChannel(engine.dartExecutor.binaryMessenger, "live_record/entries").also {
+            SystemEntries.attach(applicationContext, it)
+        }
+        SystemEntries.receive(applicationContext, intent)
         captureDeepLink(intent)
         LiveSummaryPushReceiver.attachFlutterEmitter { event ->
             runOnUiThread { recorderChannel?.invokeMethod("pushToken", event) }
