@@ -158,3 +158,55 @@ struct UploadQueues {
                        legacy: legacy, prefs: legacy ? settings : UserDefaults(suiteName: suite + "." + key)!)
   }
 }
+
+extension UploadQueue {
+  var copies: URL {
+    documentFolder(FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0], "recordings")
+  }
+  var unsaved: URL { support.appendingPathComponent("unsaved-recordings", isDirectory: true) }
+
+  // One preference per queue. Missing on upgrade means no expiry until the user chooses.
+  var copyDays: Int {
+    if let saved = prefs.dictionary(forKey: "copies")?["days"] as? Int { return saved }
+    return prefs.object(forKey: "archive") as? Bool == false ? 0 : -1
+  }
+
+  func chooseCopies(_ days: Int, bookmark: Data? = nil) {
+    let since = prefs.dictionary(forKey: "copies")?["since"] as? Date ?? Date()
+    var choice: [String: Any] = ["days": days, "since": since]
+    if let bookmark { choice["bookmark"] = bookmark }
+    prefs.set(choice, forKey: "copies")
+    prefs.removeObject(forKey: "copySweep")
+  }
+
+  func maintainCopies(now: Date = Date()) {
+    let days = copyDays
+    guard [3, 30].contains(days),
+          let since = prefs.dictionary(forKey: "copies")?["since"] as? Date,
+          now.timeIntervalSince(since) >= Double(days * 86400),
+          now.timeIntervalSince(prefs.object(forKey: "copySweep") as? Date ?? .distantPast) >= 3600 else { return }
+    prefs.set(now, forKey: "copySweep")
+    DispatchQueue.global(qos: .utility).async { [self] in
+      Self.sweep(copies, days: days, now: now) { copyDays == days }
+    }
+  }
+
+  static func sweep(_ root: URL, days: Int, now: Date, active: () -> Bool) {
+    let fm = FileManager.default
+    guard [3, 30].contains(days),
+          (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
+          let dates = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isSymbolicLinkKey]) else { return }
+    let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
+    for day in dates where day.lastPathComponent.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil {
+      guard (try? day.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
+            let files = try? fm.contentsOfDirectory(at: day, includingPropertiesForKeys: Array(keys)) else { continue }
+      for f in files {
+        guard active() else { return }
+        guard f.lastPathComponent.first?.isNumber == true, Store.piece(f) != nil,
+              let v = try? f.resourceValues(forKeys: keys), v.isRegularFile == true, v.isSymbolicLink == false,
+              let ack = v.contentModificationDate, now.timeIntervalSince(ack) >= Double(days * 86400) else { continue }
+        try? fm.removeItem(at: f)
+      }
+    }
+  }
+}

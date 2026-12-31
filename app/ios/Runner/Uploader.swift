@@ -11,7 +11,6 @@ final class Uploader: Thread {
   private let owner: UploadQueue
   private var target: UploadTarget? { owner.target }
   @Shared var device = "phone"
-  @Shared var archive: URL? = nil
   @Shared private(set) var sent = 0
   @Shared var note: [String: Any]? = nil  // a code the app words (recorder_status.dart)
   private let dir: URL
@@ -65,6 +64,7 @@ final class Uploader: Thread {
       return
     }
     if note?["code"] as? String == "connectionRequired" { note = nil }
+    owner.maintainCopies()
     if UploadAnswer.waits(haltedAt: haltedAt, now: Recorder.now(), beanWifi: UploadPath.device != nil) { Thread.sleep(forTimeInterval: 2); return }
     // a recorder's pieces from its hold (a bean's: its live transfer) on go first: what is said now, ahead of a
     // backlog read off its card or left by an outage (11-20: after a Wi-Fi fast transfer the live page waited 4 min)
@@ -107,20 +107,23 @@ final class Uploader: Thread {
                         fields: ["fails": fails, "ms": okAt - failedAt], owner: owner.prefs)
         }
         fails = 0
-        b.forEach(keep); sent += b.count
+        try b.forEach(keep); sent += b.count
         alone = max(0, alone - 1)
         if #available(iOS 17.0, *) { Glance.requestTick() }
       case .badAudio where b.count > 1: alone = b.count  // one bad piece must not take the others along
-      case .badAudio:  // the server keeps the bytes (recordings/rejected/); this phone says it lost them
+      case .badAudio:  // quarantine the bytes without blocking later pieces
         let bytes = b.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
-        DeviceLog.app(p.device ?? device, "upload_rejected", "服务端无法解码 \(b.count) 块（起于 \(Recorder.clock(p.start))，\(bytes / 1024) KB），已丢弃",
+        DeviceLog.app(p.device ?? device, "upload_rejected", "服务端无法解码 \(b.count) 块（起于 \(Recorder.clock(p.start))，\(bytes / 1024) KB），留在手机上",
                       level: "error", fields: ["start": p.start, "pieces": b.count, "bytes": bytes], owner: owner.prefs)
         // a bean's file with these in it stays on the bean (BeanSync.confirmed): said before they leave the queue
         if let d = p.device {
           let k = "refused:\(d)", u = owner.prefs
           u.set(Array(Set((u.stringArray(forKey: k) ?? []) + b.compactMap { Store.piece($0).map { "\($0.start)" } })), forKey: k)
         }
-        b.forEach { try? FileManager.default.removeItem(at: $0) }; note = ["code": "rejected"]
+        let rejected = dir.appendingPathComponent("rejected")
+        try FileManager.default.createDirectory(at: rejected, withIntermediateDirectories: true)
+        for f in b { try FileManager.default.moveItem(at: f, to: rejected.appendingPathComponent(f.lastPathComponent)) }
+        note = ["code": "rejected"]
         alone = max(0, alone - 1)
         if #available(iOS 17.0, *) { Glance.requestTick() }
       case .auth, .refused:  // not the server's "not audio": a proxy's, a token's; the pieces stay
@@ -225,28 +228,35 @@ final class Uploader: Thread {
             "upload_fails": fails, "upload_ok_s": okAt > 0 ? (now - okAt) / 1000 : NSNull()]
   }
 
-  private func keep(_ f: URL) {
+  private func keep(_ f: URL) throws {
     let fm = FileManager.default
-    guard let archive else {
-      // Not saved on disk: count the piece in today's total before it leaves the queue.
-      RecordingToday.addDeleted(f, queue: dir)
-      try? fm.removeItem(at: f)
-      return
-    }
-    let fmt = DateFormatter()
-    fmt.locale = Locale(identifier: "en_US_POSIX"); fmt.dateFormat = "yyyy-MM-dd"
-    let day = archive.appendingPathComponent(fmt.string(from: Date(timeIntervalSince1970: Double(Store.piece(f)!.start) / 1000)))
+    let days = owner.copyDays
     do {
-      try fm.createDirectory(at: day, withIntermediateDirectories: true)
-      let dest = day.appendingPathComponent(f.lastPathComponent)
-      try? fm.removeItem(at: dest)
-      try fm.moveItem(at: f, to: dest)
-      RecordingToday.pieceFinished(dest, queue: dir)  // idempotent: usually already counted when the piece finished
+      if days == -2 {
+        guard let data = owner.prefs.dictionary(forKey: "copies")?["bookmark"] as? Data else {
+          throw CocoaError(.fileWriteNoPermission)
+        }
+        try owner.exportCopy(f, bookmark: data)
+      } else if days != 0 {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX"); fmt.dateFormat = "yyyy-MM-dd"
+        let day = owner.copies.appendingPathComponent(fmt.string(from: Date(timeIntervalSince1970: Double(Store.piece(f)!.start) / 1000)))
+        try fm.createDirectory(at: day, withIntermediateDirectories: true)
+        let dest = day.appendingPathComponent(f.lastPathComponent)
+        // Set the ACK date before publishing the file to the sweep.
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(okAt) / 1000)], ofItemAtPath: f.path)
+        try fm.moveItem(at: f, to: dest)
+        RecordingToday.pieceFinished(dest, queue: dir)
+        return
+      }
     } catch {
       note = ["code": "archiveFailed", "detail": error.localizedDescription]
-      RecordingToday.addDeleted(f, queue: dir)
-      try? fm.removeItem(at: f)
+      try fm.createDirectory(at: owner.unsaved, withIntermediateDirectories: true)
+      try fm.moveItem(at: f, to: owner.unsaved.appendingPathComponent(f.lastPathComponent))
+      return
     }
+    RecordingToday.addDeleted(f, queue: dir)
+    try fm.removeItem(at: f)
   }
 
   /// No URL cache: the shared session's kept ~25 KB for every new URL, and each upload's has its piece's start in it
@@ -283,4 +293,23 @@ final class Uploader: Thread {
   }
 
   private func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? s }
+}
+
+extension UploadQueue {
+  func exportCopy(_ source: URL, bookmark: Data) throws {
+    var stale = false
+    let folder = try URL(resolvingBookmarkData: bookmark, options: [.withoutUI], relativeTo: nil, bookmarkDataIsStale: &stale)
+    guard !stale, folder.startAccessingSecurityScopedResource() else { throw CocoaError(.fileWriteNoPermission) }
+    defer { folder.stopAccessingSecurityScopedResource() }
+    var coordination: NSError?, failure: Error?
+    NSFileCoordinator().coordinate(writingItemAt: folder, options: [], error: &coordination) { target in
+      do {
+        // Do not overwrite a previous recording, even across accounts.
+        let name = "AllDayRec-" + source.deletingPathExtension().lastPathComponent + "-" + UUID().uuidString
+        try FileManager.default.copyItem(at: source, to: target.appendingPathComponent(name).appendingPathExtension(source.pathExtension))
+      } catch { failure = error }
+    }
+    if let coordination { throw coordination }
+    if let failure { throw failure }
+  }
 }

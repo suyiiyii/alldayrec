@@ -251,8 +251,8 @@ final class Slicer {
         do {
           try FileManager.default.moveItem(at: url, to: dest)
           Store.pieceCreated?(dest)
-        } catch {}
-        files += 1
+          files += 1
+        } catch { self.error = error.localizedDescription }
       })
       self.run = r
       return r
@@ -285,11 +285,15 @@ final class Slicer {
     if let err { error = "\(err)"; return }
     guard o.frameLength > 0 else { return }
     q.async {
+      guard self.run === run else { return }
       let samples = UnsafeMutableBufferPointer(start: o.floatChannelData![0], count: Int(o.frameLength))
       self.inputLevel.observe(UnsafeBufferPointer(samples))
       self.micQuietMs = self.inputLevel.quietMs
       Capture.louder(samples)
-      do { try run.write(o) } catch { self.error = "\(error)" }
+      do { try run.write(o) } catch {
+        self.error = (error as NSError).code == NSFileWriteOutOfSpaceError ? "storageFull" : error.localizedDescription
+        self.run = nil // leave the partial file for recovery; do not append to a torn page
+      }
     }
   }
 

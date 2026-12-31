@@ -11,6 +11,7 @@ import Flutter
 import MetricKit
 import UIKit
 import UserNotifications
+import UniformTypeIdentifiers
 
 enum Recorder {
   static var slicer: Slicer?
@@ -82,6 +83,36 @@ enum Recorder {
     FlutterMethodChannel(name: "live_record/recorder", binaryMessenger: messenger).setMethodCallHandler { call, result in
       let a = call.arguments as? [String: Any] ?? [:]
       switch call.method {
+      case "recordingCopies":
+        let old = a["legacy"] as? Bool ?? (defaults.object(forKey: "archive") as? Bool)
+        let prompt = defaults.dictionary(forKey: "copies") == nil &&
+          (old ?? FileManager.default.fileExists(atPath: queue.copies.path))
+        if !prompt && defaults.dictionary(forKey: "copies") == nil { queue.chooseCopies(old == false ? 0 : 3) }
+        queue.maintainCopies()
+        let free = try? queue.support.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+        let failed = (try? FileManager.default.contentsOfDirectory(atPath: queue.unsaved.path).isEmpty) == false
+        result(["days": queue.copyDays, "prompt": prompt, "free": free ?? -1, "failed": failed])
+      case "setRecordingCopies":
+        guard let days = a["days"] as? Int, [-2, -1, 0, 3, 30].contains(days) else {
+          result(FlutterError(code: "copies", message: nil, details: nil)); return
+        }
+        if days == -2 { RecordingFolder.shared.choose(queue, result: result) }
+        else { queue.chooseCopies(days); result(true) }
+      case "retryCopies":
+        let owner = queue
+        DispatchQueue.global(qos: .utility).async {
+          do {
+            let fm = FileManager.default
+            for file in try fm.contentsOfDirectory(at: owner.unsaved, includingPropertiesForKeys: nil) {
+              guard let data = owner.prefs.dictionary(forKey: "copies")?["bookmark"] as? Data else {
+                throw CocoaError(.fileWriteNoPermission)
+              }
+              try owner.exportCopy(file, bookmark: data)
+              try fm.removeItem(at: file)
+            }
+            DispatchQueue.main.async { result(true) }
+          } catch { DispatchQueue.main.async { result(false) } }
+        }
       case "start":
         guard UploadTarget(a["server"] as? String, a["token"] as? String) != nil else {
           result(FlutterError(code: "connectionRequired", message: nil, details: nil)); return
@@ -778,7 +809,6 @@ enum Recorder {
     guard hasCredentials else { return }
     let u = uploader ?? Uploader(owner: queue)
     u.device = defaults.string(forKey: "device") ?? "phone"
-    u.archive = archiveURL()
     u.retry()
     if uploader == nil { uploader = u; u.start() }
   }
@@ -787,8 +817,7 @@ enum Recorder {
 
   /// Where finished pieces are archived while the 设置 › 保存录音 switch is on (nil: they are dropped after upload).
   static func archiveURL() -> URL? {
-    guard defaults.bool(forKey: "archive") else { return nil }
-    return queue.documentFolder(FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0], "recordings")
+    return queue.copyDays == 0 ? nil : queue.copies
   }
 
   /// The phone, for the status sent with its recorder's: this build, the system, the model identifier
@@ -1462,5 +1491,42 @@ enum DeepLink {
     guard let link = Recorder.defaults.string(forKey: key), !link.isEmpty else { return nil }
     Recorder.defaults.removeObject(forKey: key)
     return link
+  }
+}
+
+private final class RecordingFolder: NSObject, UIDocumentPickerDelegate {
+  static let shared = RecordingFolder()
+  private var pending: (UploadQueue, FlutterResult)?
+
+  func choose(_ owner: UploadQueue, result: @escaping FlutterResult) {
+    guard pending == nil, var view = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+      .first(where: { $0.activationState == .foregroundActive })?.keyWindow?.rootViewController else {
+      result(FlutterError(code: "folder", message: nil, details: nil)); return
+    }
+    while let next = view.presentedViewController { view = next }
+    pending = (owner, result)
+    let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+    picker.delegate = self
+    picker.modalPresentationStyle = .fullScreen
+    view.present(picker, animated: true)
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    pending?.1(false)
+    pending = nil
+  }
+
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    guard let (owner, result) = pending else { return }
+    pending = nil
+    guard owner === Recorder.queue, let folder = urls.first, folder.startAccessingSecurityScopedResource() else {
+      result(FlutterError(code: "folder", message: nil, details: nil)); return
+    }
+    defer { folder.stopAccessingSecurityScopedResource() }
+    do {
+      let data = try folder.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+      owner.chooseCopies(-2, bookmark: data)
+      result(true)
+    } catch { result(FlutterError(code: "folder", message: nil, details: nil)) }
   }
 }

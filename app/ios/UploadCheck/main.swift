@@ -117,4 +117,20 @@ precondition(upgrade.restore().legacy && upgrade.restore().target == refreshed)
 precondition(!upgrade.select(original, accountId: "person-b").legacy)
 precondition(!upgrade.select(original, accountId: nil).legacy)
 precondition(upgrade.select(targetB, accountId: "person-a").hasBacklog)
+// Only acknowledged files expire. Legacy mtimes and capture dates are not proof of an ACK.
+let copies = root.appendingPathComponent("recordings")
+let dateDir = copies.appendingPathComponent("2001-01-01")
+try FileManager.default.createDirectory(at: dateDir, withIntermediateDirectories: true)
+let acknowledged = dateDir.appendingPathComponent("1000_g0_320.ogg")
+let ack = Date(timeIntervalSince1970: 1700000000)
+try Data([42]).write(to: acknowledged)
+try FileManager.default.setAttributes([.modificationDate: ack], ofItemAtPath: acknowledged.path)
+UploadQueue.sweep(copies, days: 3, now: ack.addingTimeInterval(259199)) { true }
+UploadQueue.sweep(copies, days: 3, now: ack.addingTimeInterval(259200)) { false }
+precondition(FileManager.default.fileExists(atPath: acknowledged.path))
+UploadQueue.sweep(copies, days: 3, now: ack.addingTimeInterval(259200)) { true }
+precondition(!FileManager.default.fileExists(atPath: acknowledged.path))
+precondition(FileManager.default.fileExists(atPath: pieceA.path))
+first.chooseCopies(30)
+precondition(first.copyDays == 30 && b.copyDays != 30)
 print("uploadcheck ok")
