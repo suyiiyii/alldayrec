@@ -1,0 +1,803 @@
+// Home & lock-screen widget snapshot model, server conversation fetcher, and SU-1709 toggle rules.
+// Widgets always display conversation content by default (no privacy toggle); lock-screen widgets on
+// iOS render only recording status and today's duration. Logout or server switch clears the snapshot
+// immediately and drops any in-flight responses from the previous session.
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+
+import 'recorder.dart';
+import 'recorder_status.dart';
+import 'settings.dart';
+
+/// Current recording state rendered by Small / Medium / Large and iOS Lock Screen widgets.
+enum WidgetRecordingState {
+  recording,
+  paused,
+  idle,
+  disconnected,
+  stopped,
+  signedOut;
+
+  static WidgetRecordingState parse(Object? raw) => switch (raw) {
+        'recording' => WidgetRecordingState.recording,
+        'paused' => WidgetRecordingState.paused,
+        'idle' => WidgetRecordingState.idle,
+        'disconnected' => WidgetRecordingState.disconnected,
+        'stopped' => WidgetRecordingState.stopped,
+        _ => WidgetRecordingState.signedOut,
+      };
+}
+
+/// Action decided when the user taps the widget's Start/Stop button.
+enum WidgetToggleKind {
+  startMic,
+  stopMic,
+  beanStart,
+  beanStop,
+  bleStartLink,
+  blePause,
+  bleResume,
+  needSignIn,
+  reject,
+}
+
+/// Pure result of evaluating a widget Start/Stop tap against the current source and link state.
+/// Strictly obeys SU-1709: when the selected source is a recorder bean (or LR board) and it is not
+/// connected, this NEVER falls back to the phone microphone.
+class WidgetToggleDecision {
+  final WidgetToggleKind kind;
+  final String? reasonCode;
+
+  const WidgetToggleDecision(this.kind, {this.reasonCode});
+
+  bool get fallsBackToPhoneMic => false;
+
+  @override
+  bool operator ==(Object other) =>
+      other is WidgetToggleDecision && kind == other.kind && reasonCode == other.reasonCode;
+
+  @override
+  int get hashCode => Object.hash(kind, reasonCode);
+
+  @override
+  String toString() => 'WidgetToggleDecision($kind, reasonCode: $reasonCode)';
+}
+
+/// Evaluates what tapping the widget's Start/Stop control must do.
+/// Never switches a BLE/bean source back to `'mic'`.
+WidgetToggleDecision decideWidgetToggle({
+  required bool signedIn,
+  required String source,
+  required String? boundName,
+  required bool connected,
+  required bool running,
+  required bool hwRecording,
+  required bool paused,
+}) {
+  if (!signedIn) {
+    return const WidgetToggleDecision(WidgetToggleKind.needSignIn, reasonCode: 'notSignedIn');
+  }
+  if (source != 'ble') {
+    return WidgetToggleDecision(running ? WidgetToggleKind.stopMic : WidgetToggleKind.startMic);
+  }
+  final name = boundName?.trim() ?? '';
+  if (name.isEmpty) {
+    return const WidgetToggleDecision(WidgetToggleKind.reject, reasonCode: 'noRecorderBound');
+  }
+  final isBean = name.startsWith('D3200-');
+  if (isBean) {
+    if (!connected) {
+      return const WidgetToggleDecision(WidgetToggleKind.reject, reasonCode: 'beanNotConnected');
+    }
+    return WidgetToggleDecision(
+      (hwRecording || paused) ? WidgetToggleKind.beanStop : WidgetToggleKind.beanStart,
+    );
+  }
+  if (!running) {
+    return const WidgetToggleDecision(WidgetToggleKind.bleStartLink);
+  }
+  if (!connected) {
+    return const WidgetToggleDecision(WidgetToggleKind.reject, reasonCode: 'recorderNotConnected');
+  }
+  return WidgetToggleDecision(paused ? WidgetToggleKind.bleResume : WidgetToggleKind.blePause);
+}
+
+const _widgetShellTexts = <String>{
+  '无',
+  '暂无',
+  '无内容',
+  '无摘要',
+  'none',
+  'n/a',
+  'null',
+  'empty',
+};
+
+final _safeWidgetConvId = RegExp(r'^[A-Za-z0-9._-]+$');
+
+/// Strips whitespace and rejects placeholder shells (aligned with Server, iOS, and Android).
+String? cleanWidgetText(Object? raw) {
+  if (raw is! String) return null;
+  final collapsed = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+  if (collapsed.isEmpty) return null;
+  if (_widgetShellTexts.contains(collapsed.toLowerCase())) return null;
+  if (!RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(collapsed)) return null;
+  return collapsed;
+}
+
+String? _validConvId(Object? raw) {
+  if (raw is! String) return null;
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty || trimmed == '.' || trimmed == '..') return null;
+  return _safeWidgetConvId.hasMatch(trimmed) ? trimmed : null;
+}
+
+int _parseIsoMs(Object? raw) {
+  if (raw is num) {
+    final v = raw.toInt();
+    if (v <= 0) return 0;
+    return v > 100000000000 ? v : v * 1000;
+  }
+  if (raw is String && raw.trim().isNotEmpty) {
+    final dt = DateTime.tryParse(raw.trim());
+    if (dt != null) return dt.millisecondsSinceEpoch;
+  }
+  return 0;
+}
+
+List<String> _cleanSpeakers(Iterable<Object?> raw) {
+  final out = <String>[];
+  final seen = <String>{};
+  for (final item in raw) {
+    if (item is! String) continue;
+    final cleaned = item.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (cleaned.isEmpty || cleaned == 'S?' || !seen.add(cleaned)) continue;
+    out.add(cleaned);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+/// One conversation item stored in the widget snapshot (used by Small, Medium, and Large widgets).
+class WidgetConversation {
+  final String id;
+  final String title;
+  final String summary;
+  final List<String> speakers;
+  final int speakerCount;
+  final int updatedAtMs;
+  final bool ongoing;
+
+  const WidgetConversation({
+    required this.id,
+    required this.title,
+    this.summary = '',
+    this.speakers = const [],
+    this.speakerCount = 0,
+    this.updatedAtMs = 0,
+    this.ongoing = false,
+  });
+
+  String get deepLink => id.isNotEmpty ? 'alldayrec://conversation/$id' : 'alldayrec://live';
+
+  Map<String, Object?> toJson() => {
+        'id': id,
+        'title': title,
+        'summary': summary,
+        'speakers': speakers,
+        'speakerCount': speakerCount > speakers.length ? speakerCount : speakers.length,
+        'updatedAtMs': updatedAtMs,
+        'ongoing': ongoing,
+      };
+
+  static WidgetConversation? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final title = cleanWidgetText(raw['title']) ?? '';
+    final summary = cleanWidgetText(raw['summary']) ?? '';
+    if (title.isEmpty && summary.isEmpty) return null;
+    final id = _validConvId(raw['id']) ?? '';
+    final speakers = raw['speakers'] is List ? _cleanSpeakers(raw['speakers'] as List) : const <String>[];
+    final count = (raw['speakerCount'] as num?)?.toInt() ?? speakers.length;
+    return WidgetConversation(
+      id: id,
+      title: title,
+      summary: summary,
+      speakers: speakers,
+      speakerCount: count > speakers.length ? count : speakers.length,
+      updatedAtMs: (raw['updatedAtMs'] as num?)?.toInt() ?? 0,
+      ongoing: raw['ongoing'] == true,
+    );
+  }
+
+  /// Parses one conversation object returned by `GET /api/conversations`.
+  static WidgetConversation? fromServerConversation(Object? raw, {String? fallbackTopic}) {
+    if (raw is! Map) return null;
+    final id = _validConvId(raw['id']) ?? '';
+    final summaryMap = raw['summary'] is Map ? raw['summary'] as Map : const {};
+    final state = raw['state'] as String?;
+    final ongoing = state == 'open';
+
+    final rawSpeakers = <Object?>[];
+    if (summaryMap['people'] is List) {
+      for (final p in summaryMap['people'] as List) {
+        if (p is Map) rawSpeakers.add(p['who']);
+      }
+    }
+    if (raw['participants'] is List) {
+      rawSpeakers.addAll(raw['participants'] as List);
+    }
+    final speakers = _cleanSpeakers(rawSpeakers);
+    final peopleCount = (raw['people'] as num?)?.toInt() ?? speakers.length;
+
+    String title = cleanWidgetText(summaryMap['title']) ?? '';
+    if (title.isEmpty && summaryMap['topics'] is List && (summaryMap['topics'] as List).isNotEmpty) {
+      final firstTopic = (summaryMap['topics'] as List).first;
+      if (firstTopic is Map) title = cleanWidgetText(firstTopic['title']) ?? '';
+    }
+    if (title.isEmpty && ongoing) {
+      title = cleanWidgetText(fallbackTopic) ?? '';
+    }
+    final summary = cleanWidgetText(summaryMap['summary']) ?? '';
+    if (title.isEmpty && summary.isEmpty && !ongoing) return null;
+
+    final updatedAtMs = _parseIsoMs(summaryMap['created_at']) > 0
+        ? _parseIsoMs(summaryMap['created_at'])
+        : (_parseIsoMs(raw['end']) > 0 ? _parseIsoMs(raw['end']) : _parseIsoMs(raw['start']));
+
+    return WidgetConversation(
+      id: id,
+      title: title,
+      summary: summary,
+      speakers: speakers,
+      speakerCount: peopleCount > speakers.length ? peopleCount : speakers.length,
+      updatedAtMs: updatedAtMs,
+      ongoing: ongoing,
+    );
+  }
+}
+
+/// Canonical `v: 1` snapshot shared identically with iOS WidgetKit and Android AppWidget.
+class WidgetSnapshot {
+  static const int schemaVersion = 1;
+  static const int lowBatteryThreshold = 20;
+  static const int severeRecorderBacklogS = 30 * 60; // 30 min (aligned with GlanceModel)
+  static const int severePhoneBacklogAgeS = 10 * 60; // 10 min (aligned with GlanceModel)
+  static const int uploadFailThreshold = 2;
+  static const int maxRecentConversations = 5;
+
+  final int v;
+  final bool signedIn;
+  final int updatedAtMs;
+  final WidgetRecordingState recordingState;
+  final String source; // 'mic' | 'ble'
+  final String deviceKind; // 'mic' | 'lr' | 'bean'
+  final String? deviceName;
+  final bool connected;
+  final int todaySeconds;
+  final bool lowBattery;
+  final int? batteryPercent;
+  final bool chargeAnomaly;
+  final bool backlogSevere;
+  final String? backlogCode;
+  final int backlogMinutes;
+  final int backlogPieces;
+  final String? actionFeedback;
+  final int actionFeedbackAtMs;
+  final WidgetConversation? current;
+  final List<WidgetConversation> recent;
+
+  const WidgetSnapshot({
+    this.v = schemaVersion,
+    required this.signedIn,
+    required this.updatedAtMs,
+    required this.recordingState,
+    required this.source,
+    required this.deviceKind,
+    this.deviceName,
+    this.connected = false,
+    this.todaySeconds = 0,
+    this.lowBattery = false,
+    this.batteryPercent,
+    this.chargeAnomaly = false,
+    this.backlogSevere = false,
+    this.backlogCode,
+    this.backlogMinutes = 0,
+    this.backlogPieces = 0,
+    this.actionFeedback,
+    this.actionFeedbackAtMs = 0,
+    this.current,
+    this.recent = const [],
+  });
+
+  /// Empty signed-out snapshot with zero residual account or conversation fields.
+  factory WidgetSnapshot.signedOut({int? updatedAtMs}) => WidgetSnapshot(
+        signedIn: false,
+        updatedAtMs: updatedAtMs ?? DateTime.now().millisecondsSinceEpoch,
+        recordingState: WidgetRecordingState.signedOut,
+        source: 'mic',
+        deviceKind: 'mic',
+        deviceName: null,
+        connected: false,
+        todaySeconds: 0,
+        lowBattery: false,
+        batteryPercent: null,
+        chargeAnomaly: false,
+        backlogSevere: false,
+        backlogCode: null,
+        backlogMinutes: 0,
+        backlogPieces: 0,
+        actionFeedback: null,
+        actionFeedbackAtMs: 0,
+        current: null,
+        recent: const [],
+      );
+
+  /// Whether any abnormal alert should be highlighted on the widget (hidden when normal).
+  bool get hasAnomaly => lowBattery || chargeAnomaly || backlogSevere;
+
+  /// Builds a snapshot from native [status], configured [source]/[boundName], and today's [conversations].
+  /// Always includes conversation content by default (no privacy toggle).
+  /// When [conversations] is null (offline), preserves [previous] same-account conversations with
+  /// their original timestamp so offline widgets still display the last known content and time.
+  factory WidgetSnapshot.fromStatusAndConversations({
+    required bool signedIn,
+    required String source,
+    required String? boundName,
+    required Map status,
+    required int nowMs,
+    List<WidgetConversation>? conversations,
+    int? serverTodaySeconds,
+    WidgetSnapshot? previous,
+    String? actionFeedback,
+    int actionFeedbackAtMs = 0,
+  }) {
+    if (!signedIn) {
+      return WidgetSnapshot.signedOut(updatedAtMs: nowMs);
+    }
+
+    final hw = status['hw'] is Map ? status['hw'] as Map : const {};
+    final ble = source == 'ble';
+    final effectiveName =
+        (status['tag'] as String?)?.trim().isNotEmpty == true
+            ? (status['tag'] as String).trim()
+            : ((hw['name'] as String?)?.trim().isNotEmpty == true
+                ? (hw['name'] as String).trim()
+                : boundName?.trim());
+    final isBean = ble && (effectiveName?.startsWith('D3200-') == true);
+    final deviceKind = !ble ? 'mic' : (isBean ? 'bean' : 'lr');
+    final running = status['running'] == true;
+    final connected = ble && status['connected'] == true;
+    final pausedUntil = (status['pausedUntil'] as num?)?.toInt() ?? 0;
+    final paused = connected && pausedUntil > nowMs;
+    final hwRecording = hw['recording'];
+
+    final WidgetRecordingState recordingState;
+    if (!ble) {
+      recordingState = running ? WidgetRecordingState.recording : WidgetRecordingState.stopped;
+    } else if (!connected) {
+      recordingState = WidgetRecordingState.disconnected;
+    } else if (paused) {
+      recordingState = WidgetRecordingState.paused;
+    } else if (hwRecording == false) {
+      recordingState = WidgetRecordingState.idle;
+    } else if (running) {
+      recordingState = WidgetRecordingState.recording;
+    } else {
+      recordingState = WidgetRecordingState.disconnected;
+    }
+
+    // Anomaly-only battery evaluation: hidden when battery > 20% and charging normally.
+    final rawBattery = connected ? (hw['battery'] as num?)?.toInt() : null;
+    final rawMv = connected ? (hw['mv'] as num?)?.toInt() : null;
+    final chargeAnom = connected && isChargeAnomaly(charge: hw['charge'], battery: rawBattery, mv: rawMv);
+    final lowBatt = rawBattery != null && rawBattery <= lowBatteryThreshold;
+
+    // Anomaly-only backlog / upload evaluation (aligned with GlanceModel thresholds).
+    final note = status['note'] is Map ? status['note'] as Map : null;
+    final noteCode = note?['code'] as String?;
+    final uploadHaltedAt = (status['uploadHaltedAt'] as num?)?.toInt() ?? 0;
+    final uploadFails = (status['uploadFails'] as num?)?.toInt() ?? 0;
+    final pending = (status['pending'] as num?)?.toInt() ?? 0;
+    final oldestMs = (status['oldestQueued'] as num?)?.toInt() ?? (status['oldest'] as num?)?.toInt() ?? 0;
+    final pendingAgeS = pending > 0 && oldestMs > 0 ? ((nowMs - oldestMs) ~/ 1000).clamp(0, 1 << 30) : 0;
+
+    final y = syncSpec(status);
+    final deferred = y.held != null || y.phase == 'stuck';
+    int behindS = 0;
+    if (y.owedS > 0) {
+      behindS = y.owedS.toInt();
+    } else if (y.totalKb > y.doneKb) {
+      final leftKb = (y.totalKb - y.doneKb).toInt();
+      final eta = y.etaS?.toInt() ?? 0;
+      behindS = eta > 0 ? eta : (leftKb * 2 ~/ 5);
+    }
+
+    bool backlogSevere = false;
+    String? backlogCode;
+    int backlogMinutes = 0;
+    int backlogPieces = 0;
+
+    const blockedCodes = {'uploadUnauthorized', 'uploadRefused', 'endFailed', 'archiveFailed', 'rejected'};
+    if (uploadHaltedAt > 0 || (noteCode != null && blockedCodes.contains(noteCode))) {
+      backlogSevere = true;
+      backlogCode = 'uploadBlocked';
+    } else if (uploadFails >= uploadFailThreshold) {
+      backlogSevere = true;
+      backlogCode = 'uploadFailing';
+    } else if (!deferred && behindS >= severeRecorderBacklogS) {
+      backlogSevere = true;
+      backlogCode = 'recorderBacklog';
+      backlogMinutes = (behindS + 30) ~/ 60;
+    } else if (pending > 0 && pendingAgeS >= severePhoneBacklogAgeS) {
+      backlogSevere = true;
+      backlogCode = 'phoneBacklog';
+      backlogMinutes = (pendingAgeS + 30) ~/ 60;
+      backlogPieces = pending;
+    }
+
+    // Today's recorded seconds: combine local native ledger and server today's speech seconds.
+    final localTodayS = (status['todayS'] as num?)?.toInt() ?? 0;
+    final srvTodayS = serverTodaySeconds ?? (previous?.signedIn == true ? previous!.todaySeconds : 0);
+    final todaySeconds = localTodayS > srvTodayS ? localTodayS : srvTodayS;
+
+    // Conversations: fresh server list wins; offline preserves previous same-account cache.
+    final List<WidgetConversation> recent;
+    final WidgetConversation? current;
+    final int effectiveUpdatedAtMs;
+    if (conversations != null) {
+      recent = conversations.take(maxRecentConversations).toList(growable: false);
+      current = recent.isNotEmpty ? recent.first : null;
+      effectiveUpdatedAtMs = nowMs;
+    } else if (previous != null && previous.signedIn) {
+      recent = previous.recent;
+      current = previous.current;
+      // Preserve last successful content time if offline with cached items, else nowMs.
+      effectiveUpdatedAtMs = previous.updatedAtMs > 0 ? previous.updatedAtMs : nowMs;
+    } else {
+      recent = const [];
+      current = null;
+      effectiveUpdatedAtMs = nowMs;
+    }
+
+    // Keep feedback briefly (30 s) so user sees why a toggle was rejected (e.g. bean disconnected).
+    String? feedback = actionFeedback;
+    int feedbackAt = actionFeedbackAtMs;
+    if (feedback == null && previous != null && previous.signedIn && previous.actionFeedback != null) {
+      if (nowMs - previous.actionFeedbackAtMs < 30000) {
+        feedback = previous.actionFeedback;
+        feedbackAt = previous.actionFeedbackAtMs;
+      }
+    }
+
+    return WidgetSnapshot(
+      signedIn: true,
+      updatedAtMs: effectiveUpdatedAtMs,
+      recordingState: recordingState,
+      source: ble ? 'ble' : 'mic',
+      deviceKind: deviceKind,
+      deviceName: effectiveName?.isNotEmpty == true ? effectiveName : null,
+      connected: connected,
+      todaySeconds: todaySeconds < 0 ? 0 : todaySeconds,
+      lowBattery: lowBatt,
+      batteryPercent: (lowBatt || chargeAnom) ? rawBattery : null,
+      chargeAnomaly: chargeAnom,
+      backlogSevere: backlogSevere,
+      backlogCode: backlogCode,
+      backlogMinutes: backlogMinutes,
+      backlogPieces: backlogPieces,
+      actionFeedback: feedback,
+      actionFeedbackAtMs: feedback != null ? (feedbackAt > 0 ? feedbackAt : nowMs) : 0,
+      current: current,
+      recent: recent,
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+        'v': v,
+        'signedIn': signedIn,
+        'updatedAtMs': updatedAtMs,
+        'recordingState': recordingState.name,
+        'source': source,
+        'deviceKind': deviceKind,
+        'deviceName': deviceName,
+        'connected': connected,
+        'todaySeconds': todaySeconds,
+        'lowBattery': lowBattery,
+        'batteryPercent': batteryPercent,
+        'chargeAnomaly': chargeAnomaly,
+        'backlogSevere': backlogSevere,
+        'backlogCode': backlogCode,
+        'backlogMinutes': backlogMinutes,
+        'backlogPieces': backlogPieces,
+        'actionFeedback': actionFeedback,
+        'actionFeedbackAtMs': actionFeedbackAtMs,
+        'current': current?.toJson(),
+        'recent': [for (final item in recent) item.toJson()],
+      };
+
+  String encode() => jsonEncode(toJson());
+
+  static WidgetSnapshot? decode(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    try {
+      final map = jsonDecode(raw);
+      return fromJson(map);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static WidgetSnapshot? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final signedIn = raw['signedIn'] == true;
+    final updatedAtMs = (raw['updatedAtMs'] as num?)?.toInt() ?? 0;
+    if (!signedIn) {
+      return WidgetSnapshot.signedOut(updatedAtMs: updatedAtMs);
+    }
+    final recent = <WidgetConversation>[];
+    if (raw['recent'] is List) {
+      for (final item in raw['recent'] as List) {
+        final parsed = WidgetConversation.fromJson(item);
+        if (parsed != null) recent.add(parsed);
+        if (recent.length >= maxRecentConversations) break;
+      }
+    }
+    final current = WidgetConversation.fromJson(raw['current']) ?? (recent.isNotEmpty ? recent.first : null);
+    final source = raw['source'] == 'ble' ? 'ble' : 'mic';
+    final deviceKind = switch (raw['deviceKind']) {
+      'bean' => 'bean',
+      'lr' => 'lr',
+      _ => source == 'ble' ? 'lr' : 'mic',
+    };
+    return WidgetSnapshot(
+      v: (raw['v'] as num?)?.toInt() ?? schemaVersion,
+      signedIn: true,
+      updatedAtMs: updatedAtMs,
+      recordingState: WidgetRecordingState.parse(raw['recordingState']),
+      source: source,
+      deviceKind: deviceKind,
+      deviceName: (raw['deviceName'] as String?)?.trim().isNotEmpty == true ? (raw['deviceName'] as String).trim() : null,
+      connected: raw['connected'] == true,
+      todaySeconds: ((raw['todaySeconds'] as num?)?.toInt() ?? 0).clamp(0, 1 << 30),
+      lowBattery: raw['lowBattery'] == true,
+      batteryPercent: (raw['batteryPercent'] as num?)?.toInt(),
+      chargeAnomaly: raw['chargeAnomaly'] == true,
+      backlogSevere: raw['backlogSevere'] == true,
+      backlogCode: raw['backlogCode'] as String?,
+      backlogMinutes: ((raw['backlogMinutes'] as num?)?.toInt() ?? 0).clamp(0, 1 << 30),
+      backlogPieces: ((raw['backlogPieces'] as num?)?.toInt() ?? 0).clamp(0, 1 << 30),
+      actionFeedback: cleanWidgetText(raw['actionFeedback']),
+      actionFeedbackAtMs: (raw['actionFeedbackAtMs'] as num?)?.toInt() ?? 0,
+      current: current,
+      recent: recent,
+    );
+  }
+}
+
+/// Fetches today's conversations and active live topics from existing read-only server endpoints
+/// (`GET /api/conversations` and `GET /api/live`), with no extra server endpoints required.
+class WidgetServerData {
+  final List<WidgetConversation> conversations;
+  final int serverTodaySeconds;
+
+  const WidgetServerData({
+    required this.conversations,
+    required this.serverTodaySeconds,
+  });
+
+  /// Parses raw JSON bodies of `GET /api/conversations` and optional `GET /api/live`.
+  static WidgetServerData parse(Object? conversationsJson, {Object? liveJson}) {
+    final liveTopicByDevice = <String, String>{};
+    String? anyLiveTopic;
+    if (liveJson is List) {
+      for (final item in liveJson) {
+        if (item is! Map) continue;
+        final topics = item['topics'];
+        if (topics is List && topics.isNotEmpty && topics.last is Map) {
+          final topic = cleanWidgetText((topics.last as Map)['title']);
+          if (topic != null) {
+            anyLiveTopic ??= topic;
+            final dev = item['device'] as String?;
+            if (dev != null && dev.isNotEmpty) liveTopicByDevice[dev] = topic;
+          }
+        }
+      }
+    }
+
+    final parsed = <WidgetConversation>[];
+    var totalSpeechS = 0.0;
+    if (conversationsJson is List) {
+      for (final raw in conversationsJson) {
+        if (raw is! Map) continue;
+        final speech = (raw['speech_s'] as num?)?.toDouble() ?? 0.0;
+        if (speech > 0) totalSpeechS += speech;
+        final dev = raw['device'] as String?;
+        final fallbackTopic = (dev != null ? liveTopicByDevice[dev] : null) ?? anyLiveTopic;
+        final item = WidgetConversation.fromServerConversation(raw, fallbackTopic: fallbackTopic);
+        if (item != null) parsed.add(item);
+      }
+    }
+
+    // Newest first (ongoing conversations prioritized, then by updatedAtMs descending).
+    parsed.sort((a, b) {
+      if (a.ongoing != b.ongoing) return a.ongoing ? -1 : 1;
+      return b.updatedAtMs.compareTo(a.updatedAtMs);
+    });
+
+    return WidgetServerData(
+      conversations: parsed.take(WidgetSnapshot.maxRecentConversations).toList(growable: false),
+      serverTodaySeconds: totalSpeechS.round(),
+    );
+  }
+}
+
+typedef WidgetSnapshotPush = Future<void> Function(String json);
+typedef WidgetSnapshotClear = Future<void> Function();
+
+/// Coordinates fetching today's conversations, merging with native recording status, pushing snapshots
+/// to iOS WidgetKit / Android AppWidget, and clearing immediately on logout or server switch.
+class HomeWidgetController {
+  final WidgetSnapshotPush _push;
+  final WidgetSnapshotClear _clearNative;
+  final http.Client Function() _clientFactory;
+  final int Function() _nowMs;
+
+  WidgetSnapshot? _lastSnapshot;
+  String? _lastEncoded;
+  List<WidgetConversation>? _cachedConversations;
+  int? _cachedServerTodaySeconds;
+  int _lastFetchMs = 0;
+  int _epoch = 0;
+
+  HomeWidgetController({
+    WidgetSnapshotPush? push,
+    WidgetSnapshotClear? clearNative,
+    http.Client Function()? clientFactory,
+    int Function()? nowMs,
+  })  : _push = push ?? Recorder.updateWidgetSnapshot,
+        _clearNative = clearNative ?? Recorder.clearWidgetSnapshot,
+        _clientFactory = clientFactory ?? http.Client.new,
+        _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch);
+
+  WidgetSnapshot? get lastSnapshot => _lastSnapshot;
+
+  /// Immediately clears in-memory caches and native shared widget storage (App Group / SharedPreferences)
+  /// and invalidates any in-flight fetches so old account data can never reappear.
+  Future<void> clear() async {
+    _epoch++;
+    _cachedConversations = null;
+    _cachedServerTodaySeconds = null;
+    _lastFetchMs = 0;
+    final empty = WidgetSnapshot.signedOut(updatedAtMs: _nowMs());
+    _lastSnapshot = empty;
+    _lastEncoded = empty.encode();
+    await _clearNative();
+  }
+
+  /// Fetches today's conversations from `GET /api/conversations` (+ optional `GET /api/live`),
+  /// then pushes the updated snapshot. Drops the result if [stillCurrent] turns false or [clear] ran.
+  Future<void> refreshFromServer({
+    required Settings settings,
+    required Map status,
+    required String? boundName,
+    required bool Function() stillCurrent,
+    bool force = false,
+    Duration minInterval = const Duration(seconds: 45),
+  }) async {
+    if (!stillCurrent() || !validServer(settings.server) || settings.token.trim().isEmpty) return;
+    final now = _nowMs();
+    if (!force && _lastFetchMs > 0 && now - _lastFetchMs < minInterval.inMilliseconds) return;
+    final epoch = _epoch;
+    final server = settings.server.trim().replaceFirst(RegExp(r'/+$'), '');
+    final bearer = settings.token.trim();
+    _lastFetchMs = now;
+
+    final client = _clientFactory();
+    try {
+      final headers = {'Authorization': 'Bearer $bearer'};
+      final convRes = await client
+          .get(Uri.parse('$server/api/conversations'), headers: headers)
+          .timeout(const Duration(seconds: 10));
+      if (!stillCurrent() || epoch != _epoch) return;
+      if (convRes.statusCode != HttpStatus.ok) {
+        // Offline / server error: still push status with preserved same-account cache.
+        await syncStatus(
+          signedIn: true,
+          source: settings.source,
+          boundName: boundName,
+          status: status,
+          stillCurrent: stillCurrent,
+        );
+        return;
+      }
+      final convJson = jsonDecode(utf8.decode(convRes.bodyBytes));
+      Object? liveJson;
+      try {
+        final liveRes = await client
+            .get(Uri.parse('$server/api/live'), headers: headers)
+            .timeout(const Duration(seconds: 5));
+        if (liveRes.statusCode == HttpStatus.ok) {
+          liveJson = jsonDecode(utf8.decode(liveRes.bodyBytes));
+        }
+      } catch (_) {
+        // /api/live is best-effort for active topic enrichment.
+      }
+      if (!stillCurrent() || epoch != _epoch) return;
+      final parsed = WidgetServerData.parse(convJson, liveJson: liveJson);
+      _cachedConversations = parsed.conversations;
+      _cachedServerTodaySeconds = parsed.serverTodaySeconds;
+      await syncStatus(
+        signedIn: true,
+        source: settings.source,
+        boundName: boundName,
+        status: status,
+        stillCurrent: stillCurrent,
+        forcePush: true,
+      );
+    } catch (_) {
+      if (!stillCurrent() || epoch != _epoch) return;
+      await syncStatus(
+        signedIn: true,
+        source: settings.source,
+        boundName: boundName,
+        status: status,
+        stillCurrent: stillCurrent,
+      );
+    } finally {
+      client.close();
+    }
+  }
+
+  /// Recomputes and pushes the widget snapshot from current native [status] and cached server conversations.
+  Future<void> syncStatus({
+    required bool signedIn,
+    required String source,
+    required String? boundName,
+    required Map status,
+    required bool Function() stillCurrent,
+    String? actionFeedback,
+    bool forcePush = false,
+  }) async {
+    if (!stillCurrent()) return;
+    if (!signedIn) {
+      await clear();
+      return;
+    }
+    final epoch = _epoch;
+    final now = _nowMs();
+    final snapshot = WidgetSnapshot.fromStatusAndConversations(
+      signedIn: true,
+      source: source,
+      boundName: boundName,
+      status: status,
+      nowMs: now,
+      conversations: _cachedConversations,
+      serverTodaySeconds: _cachedServerTodaySeconds,
+      previous: _lastSnapshot,
+      actionFeedback: actionFeedback,
+      actionFeedbackAtMs: actionFeedback != null ? now : 0,
+    );
+    if (!stillCurrent() || epoch != _epoch) return;
+    final encoded = snapshot.encode();
+    // Avoid redundant native writes/WidgetKit timeline reloads when nothing visible changed.
+    if (!forcePush && _sameVisiblePayload(_lastSnapshot, snapshot)) return;
+    _lastSnapshot = snapshot;
+    _lastEncoded = encoded;
+    await _push(encoded);
+  }
+
+  static bool _sameVisiblePayload(WidgetSnapshot? a, WidgetSnapshot b) {
+    if (a == null) return false;
+    // Compare everything except sub-minute updatedAtMs jitter when conversations didn't change.
+    final aJson = a.toJson()..remove('updatedAtMs');
+    final bJson = b.toJson()..remove('updatedAtMs');
+    if (jsonEncode(aJson) != jsonEncode(bJson)) return false;
+    // Still refresh if minute bucket rolled over (so displayed HH:mm stays accurate on fresh updates).
+    return (a.updatedAtMs ~/ 60000) == (b.updatedAtMs ~/ 60000);
+  }
+
+  String? get lastEncoded => _lastEncoded;
+}

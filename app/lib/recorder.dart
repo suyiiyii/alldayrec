@@ -140,6 +140,24 @@ class Recorder {
     }
   }
 
+  /// Persists the canonical home/lock-screen widget snapshot JSON and triggers a native widget refresh.
+  static Future<void> updateWidgetSnapshot(String json) async {
+    try {
+      await _ch.invokeMethod<void>('widgetSnapshot', {'json': json});
+    } on MissingPluginException {
+      // Older native host or unit test environment without widget channel.
+    }
+  }
+
+  /// Immediately clears all cached home/lock-screen widget snapshots and refreshes widgets.
+  static Future<void> clearWidgetSnapshot() async {
+    try {
+      await _ch.invokeMethod<void>('clearWidgetSnapshot');
+    } on MissingPluginException {
+      // Older native host or unit test environment without widget channel.
+    }
+  }
+
   /// Fetch any native silent-push tokens generated before Flutter attached.
   static Future<List<Map<Object?, Object?>>> pushTokens() async {
     try {
