@@ -126,7 +126,7 @@ def test_late_merge_marks_only_the_non_fragment_conversations_day(store):
 
 
 def test_missing_says_only_what_is_proven(store):
-    """A phone's silence no other device covers, audio not transcribed yet and audio still coming; not a mere hole."""
+    """A phone's silence no other device covers, audio not transcribed yet; not a mere hole."""
     ms = lambda s: db.ms(iso(s))
     def piece(device, a, b):
         with db.tx() as t:
@@ -143,9 +143,12 @@ def test_missing_says_only_what_is_proven(store):
     assert missing() is None
     lost("app:a", 0, 900)  # the recorder heard its first 10 min
     assert missing() == {"mic_s": 300}
+    with db.tx() as t:  # a device whose audio is deleted since heard 2 of the 5 min
+        db.record_processed(t, "gone", [[ms(600), ms(720)]], "final")
+    assert missing() == {"mic_s": 180}
     piece("other", 2100, 2700)  # both devices from 2100 to 2400 not final: counted once
     db.put_kv(f"finalized_to:{D}", iso(2100))
-    assert missing() == {"mic_s": 300, "pending_s": 600}
+    assert missing() == {"mic_s": 180, "pending_s": 600}
     db.put_kv("finalized_to:other", iso(2700))
     db.put_kv(f"finalized_to:{D}", iso(2370))  # half a minute left: soon done
-    assert missing() == {"mic_s": 300}
+    assert missing() == {"mic_s": 180}

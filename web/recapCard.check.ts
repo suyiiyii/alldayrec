@@ -62,10 +62,10 @@ try {
     assert.ok(!bare.includes('class="missing"'), bare);
     for (const headline of ["", "Plan agreed"]) {
       const lacking = await render(RecapCard, {
-        recap: { ...base, headline, missing: { mic_s: 1080, pending_s: 720, sending: true } },
+        recap: { ...base, headline, missing: { mic_s: 1080, pending_s: 720 } },
       });
       assert.equal(lacking.split('class="missing"').length - 1, 1, lacking);
-      assert.ok(lacking.includes("18") && lacking.includes("12") && lacking.includes(t("recapCard.missingSending")), lacking);
+      assert.ok(lacking.includes("18") && lacking.includes("12"), lacking);
     }
     // with an LLM recap: the header keeps the count and the directory toggle is count-free
     const full = (

@@ -568,12 +568,10 @@ export interface RecapIndexEntry extends LocalTimes {
   participants: string[];
   topics: RecapTopic[];
 }
-// seconds no device recorded while a phone's microphone heard nothing; seconds here not transcribed yet; a phone still
-// sends older audio of that day
+// seconds no device recorded while a phone's microphone heard nothing; seconds here not transcribed yet
 export interface RecapMissing {
   mic_s?: number;
   pending_s?: number;
-  sending?: boolean;
 }
 export interface Recap {
   date: string;

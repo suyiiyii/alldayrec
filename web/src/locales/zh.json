@@ -1139,7 +1139,6 @@
     "missing": "这天没算进来的：{what}",
     "missingMic": "手机没录到声音 {time}",
     "missingPending": "{time}录音还没转写完",
-    "missingSending": "还有录音没传上来",
     "missingSep": "，"
   },
   "record": {

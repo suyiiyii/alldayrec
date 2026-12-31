@@ -1009,10 +1009,10 @@ def arrival(device: str) -> dict | None:
     return p and p["received_ms"] and {"at": p["received_ms"], "lag_s": round((p["received_ms"] - p["start_ms"]) / 1000 - p["seconds"], 1)}
 
 
-def devices() -> list[str]:
-    """Every device with pieces: an index lookup each (SELECT DISTINCT read the whole index, 89 ms at 1.3 M pieces)."""
+def devices(table: str = "pieces") -> list[str]:
+    """Every device with pieces (or with rows in another table indexed by device): an index lookup each (SELECT DISTINCT read the whole index, 89 ms at 1.3 M pieces)."""
     return [r[0] for r in db.conn().execute(
-        "WITH RECURSIVE d(x) AS (SELECT min(device) FROM pieces UNION ALL SELECT (SELECT min(device) FROM pieces WHERE device > x) FROM d "
+        f"WITH RECURSIVE d(x) AS (SELECT min(device) FROM {table} UNION ALL SELECT (SELECT min(device) FROM {table} WHERE device > x) FROM d "
         "WHERE x IS NOT NULL) SELECT x FROM d WHERE x IS NOT NULL")]
 
 

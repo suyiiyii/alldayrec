@@ -35,7 +35,6 @@ const missing = computed(() => {
   return [
     m?.mic_s && t("recapCard.missingMic", { time: min(m.mic_s) }),
     m?.pending_s && t("recapCard.missingPending", { time: min(m.pending_s) }),
-    m?.sending && t("recapCard.missingSending"),
   ]
     .filter(Boolean)
     .join(t("recapCard.missingSep"));

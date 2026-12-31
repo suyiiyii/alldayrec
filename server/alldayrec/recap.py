@@ -105,27 +105,27 @@ def day_index(day: str) -> list[dict]:
 
 def missing(lo: str, hi: str) -> dict | None:
     """What of a day [lo, hi) its recap cannot have, proven only: mic_s, a phone's microphone heard nothing and no device
-    has audio then; pending_s, audio here not transcribed yet; sending: a phone still sends older audio from that day.
+    has audio then; pending_s, audio here not transcribed yet.
     Time counted once over devices, under a minute left out. A hole in the audio alone says nothing (pauses and trimmed
     silence leave them too). None: nothing known to be missing."""
     a, b = db.ms(lo), db.ms(hi)
     seconds = lambda ranges: round(sum(y - x for x, y in late_store.union(ranges)) / 1000)
     clip = lambda ranges: [[max(x, a), min(y, b)] for x, y in ranges if x < b and y > a]
-    stored, pending, sending = [], [], False
+    pending = []
+    # heard, though its audio may be gone since (trimmed silence, retention)
+    stored = [r for d in audio.devices("processed_audio") for r in clip(db.processed(d, a, b))]
     for d in audio.devices():
         have = audio.coverage(d, a, b)
-        stored += have + clip(db.processed(d, a, b))  # processed: a trimmed stretch was heard too
+        stored += have
         done = db.kv(f"finalized_to:{d}")
         pending += late_store.subtract(have, [[a, db.ms(done)]] if done else [])
-        hold = audio.held(d)
-        sending = sending or hold is not None and a <= hold < b
     for r in db.conn().execute("SELECT ranges FROM late_spans WHERE status IN ('waiting', 'deferred', 'processing') "
                                "AND start_ms < ? AND end_ms > ?", (b, a)):
         pending += clip(json.loads(r["ranges"]))
     now = round(time.time() * 1000)
     lost = clip([[db.ms(s["from"]), db.ms(s["to"]) if s["to"] else now] for s in db.phone_spans(lo, hi) if s["kind"] == "mic"])
-    out = {"mic_s": seconds(late_store.subtract(lost, stored)), "pending_s": seconds(pending), "sending": sending}
-    out = {k: v for k, v in out.items() if v is True or v >= 60}
+    out = {"mic_s": seconds(late_store.subtract(lost, stored)), "pending_s": seconds(pending)}
+    out = {k: v for k, v in out.items() if v >= 60}
     return out or None
 
 
