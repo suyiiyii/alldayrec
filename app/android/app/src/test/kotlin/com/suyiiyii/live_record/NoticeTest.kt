@@ -1,6 +1,7 @@
 package com.suyiiyii.live_record
 
 import org.json.JSONObject
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Test
@@ -118,6 +119,12 @@ class NoticeTest {
             ble(*live, "hw" to mapOf("battery" to 90, "store" to 0, "charge" to "full", "mv" to 3949)))
         assertEquals("已连接 · 实时上传" to "电量 90% · 已充满",
             ble(*live, "hw" to mapOf("battery" to 90, "store" to 0, "charge" to "full", "mv" to 3950)))
+    }
+
+    @Test fun storageFull() {
+        val s = mapOf("running" to true, "source" to "mic", "error" to "storageFull", "pending" to 0)
+        assertTrue(RecorderService.notice(s, now, zh).second.contains("存储空间已满"))
+        assertTrue(RecorderService.notice(s, now, en).second.contains("Storage full"))
     }
 
     @Test fun micAndUpload() {

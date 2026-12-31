@@ -45,6 +45,7 @@
     <string name="notice_bean_eta">补完约 %1$s</string>
     <string name="notice_minutes">%1$d 分钟</string>
     <string name="notice_hours_minutes">%1$d 小时 %2$d 分</string>
+    <string name="storage_full">存储空间已满，请释放空间后重新开始录音。</string>
     <string name="notice_recording_error">录音错误 %1$s</string>
     <string name="notice_paused">已暂停，还剩 %1$s 分钟</string>
     <string name="notice_battery">电量 %1$s%%</string>

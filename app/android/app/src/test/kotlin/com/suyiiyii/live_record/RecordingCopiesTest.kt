@@ -19,6 +19,66 @@ class RecordingCopiesTest {
         assertEquals(30, RecordingCopies.initial(30, true))
     }
 
+    @Test fun startBeforeSettingsAndAccountSwitch() {
+        for (global in listOf(true, false)) {
+            val old = RecordingCopies.migration(true, global, null, false)
+            assertEquals(global, old)
+            val fresh = RecordingCopies.migration(false, global, null, false)
+            val beforeUpload = RecordingCopies.initial(null, fresh)
+            assertEquals(3, beforeUpload)
+            val afterUpload = RecordingCopies.migration(false, global, null, true)
+            assertEquals(3, RecordingCopies.initial(beforeUpload, afterUpload))
+            assertEquals(0, RecordingCopies.initial(null, RecordingCopies.migration(false, global, false, true)))
+        }
+    }
+
+    @Test fun retryUsesCurrentPolicyAndPreservesAckTime() {
+        val root = tmp.newFolder("recordings")
+        val queue = tmp.newFolder("chunks")
+        for ((n, days) in listOf(3, 30, -1, -2, 0).withIndex()) {
+            val file = File(queue, "${1000+n}.ogg").apply { writeText("audio") }
+            assertThrows(IOException::class.java) {
+                RecordingCopies.acknowledged(file, root, -2, ack) { throw IOException("ENOSPC") }
+            }
+            val staged = File(RecordingCopies.pending(queue), file.name)
+            assertThrows(IOException::class.java) {
+                RecordingCopies.retry(staged, root, -2) { throw IOException("offline") }
+            }
+            assertEquals("audio", staged.readText())
+            var exported = false
+            RecordingCopies.retry(staged, root, days) { exported = true }
+            assertFalse(staged.exists())
+            assertEquals(days == -2, exported)
+            val copy = root.walk().find { it.name == file.name }
+            if (days == 0 || days == -2) assertNull(copy) else assertEquals(ack, copy!!.lastModified())
+        }
+    }
+
+    @Test fun duplicateAfterCrashDoesNotBlockTheQueue() {
+        val root = tmp.newFolder("recordings")
+        val queue = tmp.newFolder("chunks")
+        val file = File(queue, "1000.ogg")
+        val rejected = File(queue, "rejected")
+        for (value in listOf("before", "after")) {
+            file.writeText(value)
+            RecordingCopies.acknowledged(file, root, 3, ack) { fail() }
+            file.writeText(value)
+            assertThrows(IOException::class.java) {
+                RecordingCopies.acknowledged(file, root, -2, ack) { throw IOException() }
+            }
+            assertFalse(file.exists())
+            file.writeText(value)
+            RecordingCopies.isolate(file, rejected)
+            assertTrue(Uploader.queue(queue).isEmpty())
+        }
+        assertEquals("after", root.walk().single { it.isFile }.readText())
+        for (dir in listOf(RecordingCopies.pending(queue), rejected)) {
+            assertEquals(setOf("before", "after"), dir.listFiles()!!.map { it.readText() }.toSet())
+        }
+        RecordingCopies.pending(queue).listFiles()!!.forEach { RecordingCopies.retry(it, root, 30) { fail() } }
+        assertEquals(2, root.walk().count { it.isFile })
+    }
+
     @Test fun startsAtAckAndNeverVisitsQueue() {
         val root = tmp.newFolder("recordings")
         val queue = tmp.newFolder("chunks")

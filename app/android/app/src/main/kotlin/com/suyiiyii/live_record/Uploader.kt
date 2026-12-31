@@ -3,7 +3,6 @@ package com.suyiiyii.live_record
 import android.content.SharedPreferences
 import android.util.Log
 import java.io.File
-import java.nio.file.Files
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -183,7 +182,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                         val k = "refused:${deviceOf(b[0])}"
                         prefs.edit().putStringSet(k, prefs.getStringSet(k, null).orEmpty() + b.map { "${startMs(it)}" }).commit()
                         val rejected = File(dir, "rejected").apply { mkdirs() }
-                        b.forEach { Files.move(it.toPath(), File(rejected, it.name).toPath()) }
+                        b.forEach { RecordingCopies.isolate(it, rejected) }
                         note = say("rejected")
                     }
                     Answer.AUTH, Answer.REFUSED -> {  // not the server's "not audio": a proxy's, a token's; the pieces stay
@@ -305,7 +304,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
 
     private fun keep(f: File, ack: Long) {
         if (archive == null) { f.delete(); return }
-        val days = prefs.getInt(RecordingCopies.DAYS, if (prefs.getBoolean("archive", true)) -1 else 0)
+        val days = prefs.getInt(RecordingCopies.DAYS, RecordingCopies.FOREVER)
         try {
             RecordingCopies.acknowledged(f, archive, days, ack) {
                 RecordingCopies.export(checkNotNull(resolver), checkNotNull(prefs.getString(RecordingCopies.TREE, null)), it)

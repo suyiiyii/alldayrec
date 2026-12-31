@@ -134,12 +134,8 @@ class MainActivity : FlutterActivity() {
                 "recordingCopies" -> {
                     val p = RecordingAccount.prefs(this)
                     val root = File(RecordingAccount.external(this), "recordings")
-                    val old = call.argument<Boolean>("legacy") ?: if (p.contains("archive")) p.getBoolean("archive", true)
-                        else if (root.exists()) true else null
-                    val saved = if (p.contains(RecordingCopies.DAYS)) p.getInt(RecordingCopies.DAYS, 3) else null
-                    val days = RecordingCopies.initial(saved, old)
-                    val prompt = saved == null && old == true
-                    if (saved == null && !prompt) RecordingCopies.save(p, days)
+                    val days = RecordingCopies.initialize(this, p, root)
+                    val prompt = !p.contains(RecordingCopies.DAYS)
                     RecordingCopies.maintain(root, p)
                     result.success(mapOf("days" to days, "prompt" to prompt, "free" to filesDir.usableSpace,
                         "failed" to (RecordingCopies.pending(File(RecordingAccount.root(this), "chunks")).list()?.isNotEmpty() == true)))
@@ -151,7 +147,7 @@ class MainActivity : FlutterActivity() {
                         folder = RecordingAccount.scope(this) to result
                         try {
                             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
-                                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION), PICK_FOLDER)
+                                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION), PICK_FOLDER)
                         } catch (e: Exception) { folder = null; result.error("folder", null, null) }
                     } else {
                         RecordingCopies.save(RecordingAccount.prefs(this), days)
@@ -160,15 +156,19 @@ class MainActivity : FlutterActivity() {
                 }
                 "retryCopies" -> {
                     val p = RecordingAccount.prefs(this)
+                    val root = File(RecordingAccount.external(this), "recordings")
+                    val days = RecordingCopies.initialize(this, p, root)
+                    if (days != call.argument<Int>("days")) return@setMethodCallHandler result.success(false)
                     val tree = p.getString(RecordingCopies.TREE, null)
                     val pending = RecordingCopies.pending(File(RecordingAccount.root(this), "chunks"))
                     Thread {
                         val ok = runCatching {
-                            checkNotNull(tree)
                             for (file in checkNotNull(pending.listFiles())) {
                                 check(p.getString(RecordingCopies.TREE, null) == tree)
-                                RecordingCopies.export(contentResolver, tree, file)
-                                check(file.delete())
+                                check(p.getInt(RecordingCopies.DAYS, RecordingCopies.FOREVER) == days)
+                                RecordingCopies.retry(file, root, days) {
+                                    RecordingCopies.export(contentResolver, checkNotNull(tree), it)
+                                }
                             }
                         }.isSuccess
                         runOnUiThread { result.success(ok) }
@@ -200,7 +200,6 @@ class MainActivity : FlutterActivity() {
                     val i = RecordingAccount.intent(this)
                     for (k in listOf("device", "source")) i.putExtra(k, call.argument<String>(k))
                     for (k in listOf("foreground", "background", "screenOff")) i.putExtra(k, call.argument<Int>(k)!!)
-                    i.putExtra("archive", call.argument<Boolean>("archive") ?: true)
                     i.putExtra("nonce", System.currentTimeMillis())
                     startForegroundService(i)
                     result.success(null)
@@ -531,7 +530,7 @@ class MainActivity : FlutterActivity() {
             if (resultCode != RESULT_OK || tree == null) return result.success(false)
             try {
                 check(scope == RecordingAccount.scope(this))
-                contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
                 RecordingCopies.save(RecordingAccount.prefs(this), RecordingCopies.FOLDER, tree.toString())
                 result.success(true)
             } catch (e: Exception) { result.error("folder", null, null) }

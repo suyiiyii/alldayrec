@@ -47,6 +47,7 @@
     <string name="notice_bean_eta">about %1$s to fetch</string>
     <string name="notice_minutes">%1$d min</string>
     <string name="notice_hours_minutes">%1$d h %2$d min</string>
+    <string name="storage_full">Storage full. Free up space and restart recording.</string>
     <string name="notice_recording_error">Recording error: %1$s</string>
     <string name="notice_paused">Paused, %1$s min left</string>
     <string name="notice_battery">Battery %1$s%%</string>
