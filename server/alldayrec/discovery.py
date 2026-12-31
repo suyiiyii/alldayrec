@@ -46,26 +46,29 @@ def name(server_id: str) -> str:
 
 def interfaces(host):
     rows = addresses.pick(addresses.interfaces(), host)
-    return [r["ip"] for r in rows if private(r["ip"])]
+    return [r["ip"] for r in rows if r["kind"] == "lan"]
 
 
 async def advertise(server_id: str, host: str, port: int):
     try:
         from zeroconf import ServiceInfo, Zeroconf
+    except ImportError:
+        log.warning("mDNS unavailable; use the QR code or enter the address manually")
+        return
 
-        # Create and close the responder off the ASGI event loop. Each operation
-        # finishes before the next one starts, including during server shutdown.
-        limiter = anyio.CapacityLimiter(1)
+    # Create and close the responder off the ASGI event loop. Each operation
+    # finishes before the next one starts, including during server shutdown.
+    limiter = anyio.CapacityLimiter(1)
 
-        async def call(fn, *args):
-            return await anyio.to_thread.run_sync(fn, *args, limiter=limiter)
+    async def call(fn, *args):
+        return await anyio.to_thread.run_sync(fn, *args, limiter=limiter)
 
-        label = name(server_id)
-        ips = await call(interfaces, host)
-        while True:
+    label = name(server_id)
+    while True:
+        try:
+            ips = await call(interfaces, host)
             if not ips:
                 await anyio.sleep(30)
-                ips = await call(interfaces, host)
                 continue
             info = ServiceInfo(SERVICE, f"{label}.{SERVICE}", port=port, server=f"{label}.local.",
                                properties={"v": "1", "server_id": server_id, "name": label}, parsed_addresses=ips)
@@ -74,12 +77,15 @@ async def advertise(server_id: str, host: str, port: int):
                 await call(dns.register_service, info)
                 while True:
                     await anyio.sleep(30)
-                    current = await call(interfaces, host)
-                    if current != ips:
-                        ips = current
+                    if await call(interfaces, host) != ips:
                         break
             finally:
                 with anyio.CancelScope(shield=True):
                     await call(dns.close)
-    except Exception:
-        log.warning("mDNS unavailable; use the QR code or enter the address manually")
+        except OSError:
+            log.warning("mDNS network unavailable; retrying in 30 seconds")
+        except Exception:
+            log.exception("mDNS registration failed; retrying in 30 seconds")
+        else:
+            continue  # Interfaces changed, re-register immediately.
+        await anyio.sleep(30)

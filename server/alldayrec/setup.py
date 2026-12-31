@@ -10,7 +10,6 @@ import secrets
 import shutil
 import socket
 import sys
-import tempfile
 
 import anyio
 import httpx2
@@ -26,9 +25,24 @@ ANY = socket.inet_ntoa(bytes(4))
 
 def private_write(path: Path, value: str):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as f:
-        f.write(value)
-    os.replace(f.name, path)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(16)}.tmp")
+    try:
+        if sys.platform == "win32":
+            tenant._create_windows_file(tmp, value)
+        else:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(value)
+    except FileExistsError:
+        raise  # An exclusive create failed. Leave the other file alone.
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def valid(value: str) -> bool:
@@ -39,9 +53,12 @@ def saved() -> str:
     path = tenant.DATA_DIR / "dashscope.key"
     if not path.exists():
         return ""
-    if os.name != "nt" and path.stat().st_mode & 0o077:
+    if sys.platform == "win32":
+        if not tenant._private_windows_file(path):
+            raise SystemExit("dashscope.key: restrict access to the current Windows user")
+    elif path.stat().st_mode & 0o077:
         raise SystemExit("dashscope.key: chmod 600 required")
-    value = path.read_text().strip()
+    value = path.read_text(encoding="utf-8").strip()
     if not valid(value):
         raise SystemExit("Invalid dashscope.key. Run alldayrec set-key.")
     return value
@@ -74,17 +91,23 @@ def wizard(port: int, session: str) -> FastAPI:
     app.get("/assets/{name}")(routes_pages.asset)
     app.state.complete = False
     checked = ""
+    hosts = {f"{LOCAL}:{port}"}
+    if port == 80:
+        hosts.add(LOCAL)
+    origins = {f"http://{host}" for host in hosts}
 
     @app.middleware("http")
     async def local(request, call_next):
-        if (request.headers.get("host") != f"{LOCAL}:{port}" or not request.client
-                or request.client.host != LOCAL):
+        if request.headers.get("host") not in hosts or not request.client or request.client.host != LOCAL:
             return JSONResponse({}, 403)
-        if request.url.path.startswith("/api/setup/") and (
-            app.state.complete or not hmac.compare_digest(
-                request.headers.get("authorization", "").encode(), f"Bearer {session}".encode())
-        ):
-            return JSONResponse({}, 401)
+        if request.url.path.startswith("/api/setup/"):
+            origin = request.headers.get("origin")
+            if origin is not None and origin not in origins:
+                return JSONResponse({}, 403)
+            if app.state.complete or not hmac.compare_digest(
+                request.headers.get("authorization", "").encode(), f"Bearer {session}".encode()
+            ):
+                return JSONResponse({}, 401)
         response = await call_next(request)
         response.headers.update({"Cache-Control": "no-store", "X-Frame-Options": "DENY",
                                  "Referrer-Policy": "no-referrer"})
@@ -163,7 +186,7 @@ def configure(port: int, engines: set[str]) -> bool:
                         ("LLM_BASE_URL", BASE), ("LLM_MODEL", "qwen-plus")):
         if not os.getenv(name):
             os.environ[name] = value
-    os.environ["HOST"] = ANY
+    os.environ.setdefault("HOST", ANY)
     return True
 
 
@@ -171,7 +194,7 @@ async def report(port: int, diagnose: bool) -> dict:
     env = os.getenv("DASHSCOPE_API_KEY") or os.getenv("LLM_API_KEY")
     key = env or saved()
     host = os.getenv("HOST", LOCAL)
-    if not env:
+    if not env and "HOST" not in os.environ:
         host = ANY if key and (tenant.DATA_DIR / "lan.enabled").is_file() else LOCAL
     target = LOCAL if host in (ANY, "", "localhost") else host
     if ":" in target:

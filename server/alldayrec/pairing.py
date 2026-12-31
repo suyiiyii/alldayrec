@@ -171,13 +171,16 @@ async def pending(request: Request):
 def decide(request, request_id, allow, body=None):
     state, _ = direct(request)
     origin = request.headers.get("origin")
-    if origin and origin != f"{request.url.scheme}://{request.headers['host']}":
+    host = request.headers.get("host", "")
+    if not host or (origin is not None and origin != f"{request.url.scheme}://{host}"):
         raise HTTPException(403, "origin_mismatch")
     entry = state.get(request_id)
     if entry.status != "pending":
         raise HTTPException(409, "already_decided")
     if allow:
-        if body is not None and "code" in body and body["code"] != entry.code:
+        code = body.get("code") if isinstance(body, dict) else None
+        if code is not None and (not isinstance(code, str) or not code.isascii()
+                                 or not hmac.compare_digest(code, entry.code)):
             entry.status = "rejected"
             raise HTTPException(409, "mismatch")
         entry.status, entry.owner = "approved", tenant.T()
@@ -203,14 +206,18 @@ async def verify(request: Request, body: dict):
     """Prove identity for a fresh nonce without receiving a bearer token."""
     state, peer = direct(request)
     state.limit("verify", peer, 20)
-    if body.get("server_id", state.server_id) != state.server_id:
+    server_id = body.get("server_id")
+    if server_id is not None and (not isinstance(server_id, str) or server_id != state.server_id):
         raise HTTPException(404, "unknown_server")
     nonce = body.get("nonce")
     if not isinstance(nonce, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", nonce):
         raise HTTPException(400, "invalid_nonce")
     keys = [t.token.encode() for t in tenant.snapshot(core.TENANTS) if t.token]
-    if "key_id" in body:
-        tag = str(body["key_id"]).encode()
+    key_id = body.get("key_id")
+    if key_id is not None:
+        if not isinstance(key_id, str):
+            raise HTTPException(403, "unknown_key")
+        tag = key_id.encode()
         label = f"alldayrec-key-v1\n{state.server_id}".encode()
         keys = [k for k in keys if hmac.compare_digest(tag, hmac.digest(k, label, "sha256").hex()[:16].encode())]
     elif len(keys) > 1:

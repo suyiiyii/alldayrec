@@ -120,7 +120,14 @@ def test_proof(state):
     assert result.json()["nonce"] == nonce and result.json()["v"] == 1
     assert phone.post(API + "verify", json={**body, "server_id": "other"}).status_code == 404
     assert phone.post(API + "verify", json={"nonce": nonce}).status_code == 400
+    nullable = {"nonce": nonce, "server_id": None, "key_id": None}
+    assert phone.post(API + "verify", json=nullable).status_code == 400
+    assert phone.post(API + "verify", json={**body, "server_id": None}).json() == result.json()
+    for field, status in (("server_id", 404), ("key_id", 403)):
+        for invalid in (False, 42, [], {}):
+            assert phone.post(API + "verify", json={**body, field: invalid}).status_code == status
     core.TENANTS.remove(a)
+    assert phone.post(API + "verify", json=nullable).json() == result.json()
     proof = result.json()["proof"]
     assert phone.post(API + "verify", json={"nonce": nonce}).json()["proof"] == proof
     assert proof == hmac.new(b.token.encode(), message, hashlib.sha256).hexdigest()
@@ -136,24 +143,60 @@ def test_advertisement(state, monkeypatch):
     assert discovery.identity() == state.server_id
     seen = []
 
+    class Done(BaseException):
+        pass
+
+    async def sleep(seconds):
+        assert seconds == 30
+        if len(seen) == 3:
+            raise Done
+        assert len(seen) == 2
+
     class DNS:
         def __init__(self, interfaces):
             assert interfaces == [LAN]
 
         def register_service(self, info):
             seen.append(info)
-            raise OSError
+            if len(seen) == 1:
+                raise OSError
 
         def close(self):
             seen.append("closed")
 
-    monkeypatch.setattr(addresses, "interfaces", lambda: [("en0", LAN), ("en1", PUBLIC)])
+    monkeypatch.setattr(addresses, "interfaces", lambda: [("utun0", TAIL), ("en0", LAN), ("en1", PUBLIC)])
     monkeypatch.setattr(zeroconf, "Zeroconf", DNS)
-    anyio.run(discovery.advertise, state.server_id, state.host, state.port)
-    info, closed = seen
+    monkeypatch.setattr(anyio, "sleep", sleep)
+    with pytest.raises(Done):
+        anyio.run(discovery.advertise, state.server_id, state.host, state.port)
+    first, closed, info, last = seen
+    assert first.parsed_addresses() == info.parsed_addresses() == [LAN]
+    assert last == "closed"
     assert closed == "closed" and info.type == "_alldayrec._tcp.local."
     assert set(info.properties) == {b"v", b"server_id", b"name"}
     assert info.properties[b"server_id"] == state.server_id.encode()
     assert info.properties[b"v"] == b"1" and info.port == state.port
     monkeypatch.setitem(sys.modules, "zeroconf", None)
     anyio.run(discovery.advertise, state.server_id, state.host, state.port)
+
+
+@pytest.mark.parametrize("code", [None, 123456, False, "１２３４５６"])
+def test_optional_code(state, code):
+    phone = client()
+    web = client(setup.LOCAL, core.TENANTS[0])
+    data = start(phone)
+    path = API + "requests/" + data["request_id"] + "/approve"
+    response = web.post(path, json={"code": code})
+    assert response.status_code == (200 if code is None else 409)
+    assert poll(phone, data).json()["status"] == ("approved" if code is None else "rejected")
+
+
+def test_missing_host_on_default_port(state):
+    from fastapi import HTTPException, Request
+
+    state.port = 80
+    request = Request({"type": "http", "app": server.app, "client": (LAN, 1234),
+                       "headers": [(b"origin", b"http://example.org")]})
+    with pytest.raises(HTTPException) as e:
+        pairing.decide(request, "unused", True)
+    assert e.value.status_code == 403

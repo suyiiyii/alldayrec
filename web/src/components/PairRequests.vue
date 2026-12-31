@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
-import { get, post } from "../lib/api";
+import { ApiError, get, post } from "../lib/api";
 import { t } from "../i18n";
 
 type PairRequest = { request_id: string; device_name: string; code: string; expires_in: number };
@@ -16,9 +16,10 @@ async function refresh() {
     const inbox = await get<Inbox>("/api/pair/requests");
     requests.value = inbox.requests;
     if (!inbox.enabled) return;
-  } catch {
+  } catch (error) {
     if (requests.value.length) note.value = t("pair.unavailable");
     requests.value = [];
+    if (error instanceof ApiError && error.status === 403) return;
   }
   if (!stopped) timer = window.setTimeout(refresh, 3000);
 }

@@ -8,10 +8,10 @@ type: reference
 
 ## 本机安装与诊断
 
-- 向导只监听 `127.0.0.1`。密钥写入数据目录的 `dashscope.key`（权限 `0600`），同时用于千问和默认的 `qwen-plus`。通过验证并确认后写入 `lan.enabled`。停止服务并移走此标记可重新进入向导。
+- 向导只监听 `127.0.0.1`。密钥写入数据目录的 `dashscope.key`（Unix 权限为 `0600`，Windows 仅允许当前用户访问），同时用于千问和默认的 `qwen-plus`。通过验证并确认后写入 `lan.enabled`。若显式设置了 `HOST`，正式服务仍按该地址监听，设为回环地址时手机无法连接。停止服务并移走此标记可重新进入向导。
 - `alldayrec status` 和 `alldayrec diagnose` 输出 JSON，可用 `--port` 选择端口。诊断检查健康端点、监听配置、接口类型、磁盘、ffmpeg 与模型列表访问权限，不发送录音。模型列表可访问不保证所有模型都有额度。
 - `alldayrec set-key` 从标准输入读取一行或交互式隐藏输入。更新后重启，首次仍需在网页中确认。Docker 请先在宿主机配置环境变量，再在连接页填写手机能访问的宿主机地址和映射端口。
-- 连接页提供二维码和待批准请求。向导开启局域网时默认启用发现与直连配对。已有部署须显式设 `PAIRING_ENABLED=1`，仅适用于可信直连网络。设为 `0` 关闭。HTTP 不加密，请勿在公网或反代后开启。多播不可用时仍可扫码。
+- 连接页提供二维码和待批准请求。向导开启局域网时默认启用发现与直连配对。已有部署须显式设 `PAIRING_ENABLED=1`，仅适用于可信直连网络。设为 `0` 关闭。HTTP 不加密，请勿在公网或反代后开启。mDNS 只在局域网接口上广播。通过 Tailscale 直连或多播不可用时，可在连接页选择手机能访问的地址后扫码。
 - `alldayrec pair list` 列出请求。核对手机与电脑上的六位数字后，运行 `alldayrec pair approve <request_id>`，不一致则运行 `alldayrec pair reject <request_id>`。多账号用 `--tenant <id>` 选择授权账号。
 
 ## tenants.json

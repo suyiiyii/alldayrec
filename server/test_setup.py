@@ -6,6 +6,7 @@ import os
 import secrets
 import stat
 import sys
+from types import SimpleNamespace
 
 import anyio
 import httpx2
@@ -24,6 +25,13 @@ def empty(tmp_path, monkeypatch):
     for name in ("LLM_MODEL", "LLM_BASE_URL", "LLM_API_KEY", "DASHSCOPE_API_KEY", "HOST"):
         monkeypatch.delenv(name, raising=False)
     return tmp_path
+
+
+def assert_private(path):
+    if sys.platform == "win32":
+        assert tenant._private_windows_file(path)
+    else:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 def test_first_start(empty, monkeypatch, capsys, caplog):
@@ -61,7 +69,7 @@ def test_first_start(empty, monkeypatch, capsys, caplog):
     assert setup.configure(8770, {"qwen"})
     assert os.getenv("HOST") == setup.ANY
     assert os.getenv("LLM_API_KEY") == os.getenv("DASHSCOPE_API_KEY") == setup.saved() == value
-    assert stat.S_IMODE((empty / "dashscope.key").stat().st_mode) == 0o600
+    assert_private(empty / "dashscope.key")
     assert value not in caplog.text + str(capsys.readouterr())
     for name in ("LLM_API_KEY", "DASHSCOPE_API_KEY", "HOST"):
         monkeypatch.delenv(name)
@@ -108,7 +116,7 @@ def test_commands(empty, monkeypatch, capsys):
 
     assert run("set-key")["saved"] and setup.saved() == value
     path = empty / "dashscope.key"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert_private(path)
     assert not (empty / "lan.enabled").exists()
 
     def handle(request):
@@ -122,9 +130,10 @@ def test_commands(empty, monkeypatch, capsys):
     data = run("diagnose")
     assert data["key_check"] == "unavailable" and data["disk_free_bytes"] > 0
     assert data["bind"] == setup.LOCAL and data["key_configured"]
-    path.chmod(0o644)
-    with pytest.raises(SystemExit, match="chmod"):
-        setup.saved()
+    if sys.platform != "win32":
+        path.chmod(0o644)
+        with pytest.raises(SystemExit, match="chmod"):
+            setup.saved()
 
 
 def test_operator_pair_commands(empty, monkeypatch, capsys):
@@ -151,3 +160,64 @@ def test_operator_pair_commands(empty, monkeypatch, capsys):
     assert seen == [("GET", "/api/pair/requests"), ("POST", "/api/pair/requests/id/approve"),
                     ("POST", "/api/pair/requests/id/reject")]
     assert value not in str(capsys.readouterr())
+
+
+def test_windows_owner_only_and_cleanup(empty, monkeypatch):
+    path = empty / "dashscope.key"
+    monkeypatch.setattr(setup, "sys", SimpleNamespace(platform="win32"))
+    value = secrets.token_hex(24)
+    created = []
+
+    def create(tmp, data):
+        assert tmp.parent == empty and tmp != path and not tmp.exists()
+        created.append(tmp)
+        tmp.write_text(data, encoding="utf-8")
+        if len(created) > 1:
+            raise PermissionError
+
+    monkeypatch.setattr(tenant, "_create_windows_file", create)
+    monkeypatch.setattr(tenant, "_private_windows_file", lambda p: p == path)
+    setup.private_write(path, value)
+    assert setup.saved() == value and created and not created[0].exists()
+    with pytest.raises(PermissionError):
+        setup.private_write(path, "other")
+    assert list(empty.iterdir()) == [path] and setup.saved() == value
+    monkeypatch.setattr(tenant, "_private_windows_file", lambda p: False)
+    with pytest.raises(SystemExit, match="Windows user"):
+        setup.saved()
+
+
+def test_failed_replace_preserves_file(empty, monkeypatch):
+    path = empty / "dashscope.key"
+    setup.private_write(path, "old")
+
+    def fail(*args):
+        raise PermissionError
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(PermissionError):
+        setup.private_write(path, "new")
+    assert list(empty.iterdir()) == [path] and setup.saved() == "old"
+
+
+def test_explicit_host(empty, monkeypatch):
+    setup.private_write(empty / "dashscope.key", "saved")
+    setup.private_write(empty / "lan.enabled", "yes")
+    monkeypatch.setenv("HOST", setup.LOCAL)
+    assert anyio.run(setup.report, 9, False)["bind"] == setup.LOCAL
+    assert setup.configure(8770, {"qwen"})
+    assert os.environ["HOST"] == setup.LOCAL
+
+
+@pytest.mark.parametrize("port", [80, 8770])
+def test_wizard_origin(empty, port):
+    origin = f"http://{setup.LOCAL}:{port}"
+    web = TestClient(setup.wizard(port, "test"), base_url=origin, client=(setup.LOCAL, 5000),
+                     headers={"Authorization": "Bearer test"})
+    status = "/api/setup/status"
+    assert web.get(status, headers={"Origin": origin}).status_code == 200
+    response = web.get(status, headers={"Host": setup.LOCAL, "Origin": "http://" + setup.LOCAL})
+    assert response.status_code == (200 if port == 80 else 403)
+    for other in ("null", "https://example.org", "http://127.0.0.1:81"):
+        assert web.post("/api/setup/key", headers={"Origin": other}).status_code == 403
+        assert web.post("/api/setup/lan", headers={"Origin": other}).status_code == 403
