@@ -6,7 +6,7 @@ import json
 import pytest
 from starlette.testclient import TestClient
 
-from alldayrec import core, db, pipeline_state, server, tenant
+from alldayrec import core, db, pairing, pipeline_state, server, setup, tenant
 from test_isolation import OGG, make
 
 BOARD = "LR-N6-2022-ABCD"
@@ -96,6 +96,20 @@ def test_device_command_log(phone):
     assert len(events) == 1 and events[0]["data"] == data
     assert events[0]["src"] == batch[0]["src"] and events[0]["seq"] == 1
     assert not client.get("/api/device-log", params=query, headers={"Authorization": "Bearer tb"}).json()["events"]
+
+
+def test_pairing_identity_and_extensions_coexist(phone, monkeypatch):
+    client, account = phone
+    pair = pairing.Pairing("example-server", setup.LOCAL, 8770)
+    monkeypatch.setattr(server.app.state, "pairing", pair, raising=False)
+    entry = {"title": "History", "icon": "history", "path": "/me?view=records"}
+    (account.data / "client-config.json").write_text(json.dumps({
+        "server_id": "ignored", "server_name": "ignored", "web_views": [], "me_entries": [entry],
+    }))
+    cfg = client.get("/api/client-config").json()
+    check_slice(cfg)
+    assert (cfg["server_id"], cfg["server_name"]) == (pair.server_id, pair.name)
+    assert "records" in cfg["web_views"] and cfg["me_entries"] == [entry]
 
 
 def test_optional_entries_are_same_origin_and_tenant_local(phone):
