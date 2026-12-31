@@ -1349,7 +1349,7 @@ abstract class AppLocalizations {
   /// No description provided for @connectIntro.
   ///
   /// In zh, this message translates to:
-  /// **'AllDayRec 把日常对话录下来，整理成文字、摘要和待办。它是开源软件，需要先有一台自己的服务器，录音传到那里保存。'**
+  /// **'AllDayRec 把日常对话录下来，整理成文字、摘要和待办。录音存在你自己的服务器上。'**
   String get connectIntro;
 
   /// No description provided for @scanHint.
@@ -2552,10 +2552,40 @@ abstract class AppLocalizations {
   /// **'欢迎使用 AllDayRec'**
   String get consentTitle;
 
+  /// No description provided for @consentOpenSource.
+  ///
+  /// In zh, this message translates to:
+  /// **'免费开源的非商业项目，没有广告，代码公开可查。'**
+  String get consentOpenSource;
+
+  /// No description provided for @consentNoCollection.
+  ///
+  /// In zh, this message translates to:
+  /// **'开发者不收集你的录音、文字和使用数据。'**
+  String get consentNoCollection;
+
+  /// No description provided for @setupMachine.
+  ///
+  /// In zh, this message translates to:
+  /// **'准备一台能运行 Docker 的机器，家里的电脑、NAS 或云服务器都可以。'**
+  String get setupMachine;
+
+  /// No description provided for @setupKey.
+  ///
+  /// In zh, this message translates to:
+  /// **'照着教程搭建，大约 15 分钟。教程用阿里云百炼做转写和总结，需要你自己的 API key，费用由阿里云收取。'**
+  String get setupKey;
+
+  /// No description provided for @viewSource.
+  ///
+  /// In zh, this message translates to:
+  /// **'免费开源 · 查看源码'**
+  String get viewSource;
+
   /// No description provided for @consentServer.
   ///
   /// In zh, this message translates to:
-  /// **'录音和运行日志仅发送至你连接的服务器。'**
+  /// **'使用前需要一台自己的服务器，录音和运行日志只发到你连接的服务器。'**
   String get consentServer;
 
   /// No description provided for @consentEngines.

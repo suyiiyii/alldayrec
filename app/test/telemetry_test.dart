@@ -541,6 +541,7 @@ void main() {
       await tester.ensureVisible(boxFinder);
       await tester.pumpAndSettle();
       expect(boxFinder, findsOneWidget);
+      expect(find.byIcon(Icons.shield_outlined), findsNothing);  // the build asks for usage data: never says it collects none
       expect(tester.widget<CheckboxListTile>(boxFinder).value, isTrue);
       // Strictly zero init while sitting on onboarding page with checkbox checked.
       expect(telemetryCalls.where((c) => c.method == 'nativeInit'), isEmpty);

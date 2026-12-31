@@ -145,9 +145,11 @@ class _ConsentState extends State<Consent> {
           Text(l.consentTitle, textAlign: TextAlign.center,
             style: t.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w600, letterSpacing: -0.5)),
           const SizedBox(height: 28),
+          point(Icons.code_rounded, l.consentOpenSource),
+          if (!showTelemetry) point(Icons.shield_outlined, l.consentNoCollection),  // a build with a telemetry address asks below
+          point(Icons.dns_outlined, l.consentServer),
           point(Icons.mic_none_rounded, l.consentBackground),
           point(Icons.people_outline, l.consentPeople),
-          point(Icons.dns_outlined, l.consentServer),
           point(Icons.notes_rounded, l.consentEngines),
           if (showTelemetry) ...[
             const Divider(height: 36),
