@@ -105,7 +105,8 @@ class Encoded(StreamingResponse):
     async def stream_response(self, send):
         with tempfile.TemporaryDirectory(prefix="alldayrec-export-") as d:
             out = Path(d) / "audio.m4a"
-            p = await anyio.open_process([*M4A, str(out)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            p = await anyio.open_process([*M4A, str(out)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             try:
                 # Overlap decoding the next window with ffmpeg encoding the current one (bounded to 1 buffered window).
                 send_ch, recv_ch = anyio.create_memory_object_stream[bytes](1)

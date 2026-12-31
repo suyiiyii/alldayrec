@@ -8,12 +8,12 @@ read by range. Each tenant's objects are under S3_PREFIX<tenant id>/.
 import contextlib
 import datetime as dt
 import errno
-import fcntl
 import hashlib
 import importlib.util
 import logging
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
@@ -21,6 +21,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx2
 
+from alldayrec import filelock
 from alldayrec import db
 from alldayrec import sigv4
 from alldayrec.tenant import T
@@ -55,27 +56,57 @@ def media_lock(*, offline=False):
     """One lock beside the tenant DB. Live workers and writers share it; an offline cleanup needs exclusivity."""
     path = T().db.resolve()
     with open(path.with_name(path.name + ".media.lock"), "a") as f:
-        mode = fcntl.LOCK_EX if offline else fcntl.LOCK_SH
-        fcntl.flock(f, mode | fcntl.LOCK_NB)
+        filelock.acquire(f, shared=not offline)
         yield
 
 
-def appending(f: Path) -> BinaryIO:
-    """f opened to append, under its lock (flock, held till it is closed). trim.py's purge deletes an old hour file
-    under it: an append that waited for it finds the name gone or a new file there, and opens again (a new hour file,
-    not the deleted one's bytes)."""
+@contextlib.contextmanager
+def appending(f: Path):
+    """Lock before opening on Windows, where an open file prevents purge from deleting it."""
+    if sys.platform == "win32":
+        with (f.parent / ".append.lock").open("a") as guard:
+            filelock.acquire(guard, blocking=True)
+            with f.open("ab") as h:
+                yield h
+        return
     while True:
-        h = open(f, "ab")
-        fcntl.flock(h, fcntl.LOCK_EX)
+        with open(f, "ab") as h:
+            filelock.acquire(h, blocking=True)
+            try:
+                if not os.path.samestat(os.stat(f), os.fstat(h.fileno())):
+                    continue  # a purge replaced the file while we waited
+            except FileNotFoundError:
+                continue
+            yield h
+            return
+
+
+@contextlib.contextmanager
+def deletion_lock(f: Path):
+    """Exclude appends across the final check and unlink. Never remove the Windows guard."""
+    windows = sys.platform == "win32"
+    while True:
         try:
-            if os.stat(f).st_ino == os.fstat(h.fileno()).st_ino:
-                return h
+            guard = (f.parent / ".append.lock").open("a") if windows else f.open("rb")
         except FileNotFoundError:
-            pass
-        h.close()
+            yield False
+            return
+        with guard:
+            filelock.acquire(guard, blocking=True)
+            try:
+                current = f.stat()
+            except FileNotFoundError:
+                yield False
+                return
+            if not windows and not os.path.samestat(current, os.fstat(guard.fileno())):
+                continue
+            yield True
+            return
 
 
 def sync_dirs(dirs: set[Path]):
+    if sys.platform == "win32":  # the CRT cannot open directories; append still fsyncs the file
+        return
     for parent in dirs:
         d = os.open(parent, os.O_RDONLY)
         try:

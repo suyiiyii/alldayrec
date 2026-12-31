@@ -1,10 +1,10 @@
 """Tenant-local readers of accepted summaries. No task payloads, replay log or extra model requests."""
-import fcntl
 import logging
 from contextlib import contextmanager
 
 import anyio
 
+from alldayrec import filelock
 from alldayrec import model_client
 from alldayrec import db, episodes, people_analysis, tenant, todo_analysis
 from alldayrec.tenant import T
@@ -91,7 +91,7 @@ async def follow(name, handle, key, signals):
             if owner.draining:
                 await anyio.sleep_forever()
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                filelock.acquire(lock)
                 break
             except BlockingIOError:
                 with anyio.move_on_after(1):

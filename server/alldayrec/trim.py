@@ -45,7 +45,6 @@ whole has the VAD's pad on one side only (a sentence's still counts).
 import argparse
 import contextlib
 import datetime as dt
-import fcntl
 import json
 import logging
 import os
@@ -56,6 +55,7 @@ import time
 import zlib
 from pathlib import Path, PurePosixPath
 
+from alldayrec import filelock
 from alldayrec import audio
 from alldayrec import db
 from alldayrec import seal
@@ -87,7 +87,7 @@ def lock():
     of a trim under way), or SystemExit."""
     with open(T().db.with_name("trim.lock"), "a") as f:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            filelock.acquire(f)
         except BlockingIOError:
             raise SystemExit("another trim apply or purge, or seal adopt, of this tenant is running") from None
         yield
@@ -368,15 +368,13 @@ def purge(now_ms: int, backup_ms: int | None, yes: bool = False) -> dict:
             if got is not None and got[:2] == (r["size"], r["sha256"]):  # not a new hour file sealed there since
                 store.s3().delete(path)
         else:
-            try:
-                h = open(T().recordings / path, "rb")
-            except FileNotFoundError:
-                h = None
-            if h is not None:
-                with h:
-                    fcntl.flock(h, fcntl.LOCK_EX)  # every append's (store.appending): none between the check and the delete
-                    size = h.seek(0, os.SEEK_END)
-                    if (size, store.file_sha(h, size) if size == r["size"] else None) != (r["size"], r["sha256"]):
+            f = T().recordings / path
+            with store.deletion_lock(f) as exists:
+                if exists:
+                    with f.open("rb") as h:
+                        size = h.seek(0, os.SEEK_END)
+                        matches = size == r["size"] and store.file_sha(h, size) == r["sha256"]
+                    if not matches:
                         log.warning("trim: %s kept: written again since it was trimmed", path)
                         n["kept"] += 1
                         continue

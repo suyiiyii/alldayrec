@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import subprocess
-import tempfile
 import time
 
 import anyio.to_thread
@@ -130,7 +129,8 @@ async def chunk(request: Request, device: str, start: int, n: int | None = None,
     saved = {}
     kind = request.headers.get("content-type", "")
     try:
-        async with anyio.wrap_file(tempfile.NamedTemporaryFile()) as body:
+        with audio.decoder_input() as source:
+            body = anyio.wrap_file(source)
             async for block in request.stream():
                 await body.write(block)
             await body.flush()
@@ -144,7 +144,7 @@ async def chunk(request: Request, device: str, start: int, n: int | None = None,
     except OSError as exc:
         log.exception("%s: import could not be stored", device)
         detail = ("Import could not be stored; check free disk space and retry"
-                  if exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EIO)
+                  if exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC), errno.EIO)
                   else "Import I/O failed; check server logs and retry")
         raise HTTPException(503, detail)
     if seconds is None:

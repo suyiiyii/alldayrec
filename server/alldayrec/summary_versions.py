@@ -1,11 +1,11 @@
 """Durable summary requests and accepted bodies. Metadata writes never publish an acceptance."""
 import logging
-import fcntl
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import anyio
 from dataclasses import dataclass
 
+from alldayrec import filelock
 from alldayrec import db, db_connection, tenant
 
 log = logging.getLogger("live")
@@ -58,24 +58,26 @@ async def claim(c):
     owner = tenant.T()
     path = owner.db.resolve()
     lock = path.with_name(f"{path.name}.summary-{version}.lock")
-    with lock.open("a") as handle:
-        while current(c):
-            if owner.draining:
-                yield False
-                return
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                with anyio.move_on_after(0.25):
-                    await owner.drain_requested.wait()
-                continue
-            try:
+    try:
+        with lock.open("a") as handle:
+            while current(c):
+                if owner.draining:
+                    yield False
+                    return
+                try:
+                    filelock.acquire(handle)
+                except BlockingIOError:
+                    with anyio.move_on_after(0.25):
+                        await owner.drain_requested.wait()
+                    continue
                 yield current(c) and not owner.draining
-            finally:
-                if not current(c):
-                    lock.unlink(missing_ok=True)
-            return
-        yield False
+                return
+            yield False
+    finally:
+        # A superseded request never becomes current again. On Windows the last waiter can unlink it.
+        if not current(c):
+            with suppress(PermissionError):
+                lock.unlink(missing_ok=True)
 
 
 def _publish(team, event):
