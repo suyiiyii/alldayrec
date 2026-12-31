@@ -375,6 +375,7 @@ class RecorderService : Service() {
                     recording::sliceS, piece, tag, report).also { it.start() }
             }
             refresh()  // recording now, not the upload foreground() saw a moment ago
+            AllDayRecWidgetUpdater.syncNativeState(this, null)
         }
         return START_STICKY
     }
@@ -393,6 +394,7 @@ class RecorderService : Service() {
         link?.stop(); link = null
         bean?.stop(); bean = null
         slicer?.stop(); slicer = null
+        AllDayRecWidgetUpdater.syncNativeState(this, null)
         uploadOnly(prefs, dir)
     }
 

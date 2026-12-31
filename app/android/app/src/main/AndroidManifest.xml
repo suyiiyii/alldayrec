@@ -74,6 +74,40 @@
             android:value="2" />
         <service android:name=".RecorderService" android:foregroundServiceType="microphone|dataSync|connectedDevice" android:exported="false" />
         <receiver android:name=".BeanScanReceiver" android:exported="false" />
+        <receiver
+            android:name=".AllDayRecSmallWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_small_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_small_info" />
+        </receiver>
+        <receiver
+            android:name=".AllDayRecMediumWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_medium_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_medium_info" />
+        </receiver>
+        <receiver
+            android:name=".AllDayRecLargeWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_large_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_large_info" />
+        </receiver>
+        <receiver android:name=".AllDayRecWidgetActionReceiver" android:exported="false" />
         <service android:name=".DfuService" android:foregroundServiceType="connectedDevice" android:exported="false" />
         <!-- 导出音频: a downloaded conversation's audio (cache/share) handed to the share sheet's apps (MainActivity "share") -->
         <provider android:name=".ShareProvider" android:authorities="${applicationId}.share" android:exported="false"

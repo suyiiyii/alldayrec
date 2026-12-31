@@ -557,6 +557,16 @@ class MainActivity : FlutterActivity() {
                     LiveSummaryPushReceiver.clear(this)
                     result.success(null)
                 }
+                "widgetSnapshot" -> {
+                    WidgetSnapshotStore.save(this, call.argument<String>("json"))
+                    AllDayRecWidgetUpdater.refreshAll(this)
+                    result.success(null)
+                }
+                "clearWidgetSnapshot" -> {
+                    WidgetSnapshotStore.clear(this)
+                    AllDayRecWidgetUpdater.refreshAll(this)
+                    result.success(null)
+                }
                 "pushTokens" -> result.success(LiveSummaryPushReceiver.cachedTokens(this))
                 "takeLink" -> {
                     val link = pendingDeepLink
