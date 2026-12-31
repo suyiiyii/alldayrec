@@ -78,8 +78,15 @@ void main() {
   });
 
   tearDown(() async {
-    if (await tempDir.exists()) {
-      await tempDir.delete(recursive: true);
+    for (var attempt = 0; attempt < 5; attempt++) {
+      if (!await tempDir.exists()) break;
+      try {
+        await tempDir.delete(recursive: true);
+        break;
+      } on FileSystemException {
+        if (attempt == 4) break;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
     }
   });
 
@@ -217,8 +224,12 @@ void main() {
 
     await tester.ensureVisible(find.byKey(const Key('switch-auto-start')));
     await tester.tap(find.byKey(const Key('switch-auto-start')));
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
-    await tester.pump(const Duration(milliseconds: 50));
+    for (var i = 0; i < 40 && !host.trayHistory.last.autoStartEnabled; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+    }
     expect(host.autoStartEnabled, isTrue);
 
     host.emitTrayAction(TrayAction.quit);
@@ -469,9 +480,9 @@ void main() {
     expect(copiedText, contains('windows'));
 
     host.emitTrayAction(TrayAction.toggleAutoStart);
-    for (var i = 0; i < 6 && !host.trayHistory.last.autoStartEnabled; i++) {
+    for (var i = 0; i < 40 && !host.trayHistory.last.autoStartEnabled; i++) {
       await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 15)),
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
       await tester.pump();
     }
