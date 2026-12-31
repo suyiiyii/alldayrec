@@ -1,6 +1,6 @@
 # AllDayRec Desktop Launcher
 
-Cross-platform Flutter desktop launcher for AllDayRec (macOS complete; platform interfaces ready for Windows).
+Cross-platform Flutter desktop launcher for AllDayRec (macOS and Windows native hosts).
 
 It manages the local AllDayRec server lifecycle, menu bar / system tray presence, phone pairing approvals, and safe updates — without embedding a browser (all web pages open in the user's own default browser).
 
@@ -9,12 +9,12 @@ It manages the local AllDayRec server lifecycle, menu bar / system tray presence
 ```text
 launcher/
 ├── lib/
-│   ├── main.dart                         # App bootstrap & DI wiring (incl. MacOsBundleSwapper)
+│   ├── main.dart                         # App bootstrap & DI wiring
 │   ├── models/launcher_models.dart       # State, settings, pairing, release models
 │   ├── platform/                         # Cross-platform OS abstractions
-│   │   ├── desktop_host.dart             # Tray, Window, AutoStart, Sleep, Notification, Shell
+│   │   ├── desktop_host.dart             # Tray, Window, AutoStart, Sleep, Notification, Shell, Process hooks
 │   │   ├── macos_desktop_host.dart       # macOS MethodChannel implementation
-│   │   ├── windows_desktop_host.dart     # Windows MethodChannel stub/adapter (Wave 2)
+│   │   ├── windows_desktop_host.dart     # Windows MethodChannel implementation + WindowsHostUtils
 │   │   └── desktop_host_factory.dart     # Runtime platform selector + test host
 │   ├── services/
 │   │   ├── port_probe.dart               # Port 8770 conflict detection (TCP + /api/health)
@@ -33,9 +33,18 @@ launcher/
 │   │                                     # SMAppService/LaunchAgent, UNUserNotificationCenter
 │   ├── AppDelegate.swift                 # Close-to-tray + graceful termination
 │   └── MainFlutterWindow.swift           # Window sizing & bridge registration
+├── windows/runner/
+│   ├── desktop_bridge.{h,cpp}            # Native Win32 tray (Shell_NotifyIconW), close-to-tray, Job Object
+│   │                                     # (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE), HKCU\...\Run, SetThreadExecutionState,
+│   │                                     # allowlisted ShellExecuteW, non-blocking pairing alerts
+│   ├── flutter_window.{h,cpp}            # Bridge wiring & top-level WndProc dispatch
+│   └── main.cpp                          # Single-instance guard + 480x700 window bootstrap
 ├── scripts/
-│   ├── fetch_ffmpeg_macos.sh             # Fetch/stage static ffmpeg (SHA-256 + lipo + otool -L gate)
-│   └── package_macos.sh                  # Build AllDayRec.app + bundle standalone server + static ffmpeg + licenses + sign
+│   ├── fetch_ffmpeg_macos.sh             # Fetch/stage static macOS ffmpeg (SHA-256 + lipo + otool -L gate)
+│   ├── package_macos.sh                  # Build AllDayRec.app + bundle standalone server + static ffmpeg + sign
+│   ├── fetch_ffmpeg_windows.ps1          # Fetch/stage verified Windows ffmpeg.exe (SHA-256 check)
+│   ├── package_windows.ps1               # Build Windows portable ZIP + optional Inno Setup installer + self-check
+│   └── installer_windows.iss             # Inno Setup 6 per-user installer definition
 ├── licenses/FFMPEG_LICENSE.txt           # Bundled FFmpeg license notice
 └── THIRD_PARTY_NOTICES.md                # Third-party notice manifest
 ```
@@ -94,9 +103,31 @@ For fast local UI-only dev builds where `server/` and `ffmpeg` are already avail
 ./scripts/package_macos.sh --debug --skip-ffmpeg --skip-server
 ```
 
-## Extending to Windows (Wave 2)
+## Packaging for Windows (Portable ZIP & Inno Setup)
 
-All Flutter UI, supervision, allowlist diagnostics, pairing, and WAL-safe backup/rollback logic are OS-agnostic. Adding Windows support requires:
-1. Running `flutter create --platforms=windows .` inside `launcher/`.
-2. Implementing the `com.alldayrec.launcher/desktop` MethodChannel in `launcher/windows/runner/` matching `WindowsDesktopHost` (`Shell_NotifyIconW`, `SetThreadExecutionState`, `HKCU\...\Run`, Windows Toast notifications).
-3. Adding `scripts/fetch_ffmpeg_windows.ps1` and `scripts/package_windows.ps1`.
+Prerequisites on Windows 10/11 (x64): Visual Studio Build Tools (Desktop development with C++), Flutter 3.47.5, `uv`, `pnpm`, and optionally Inno Setup 6 (`ISCC.exe`) for `-BuildInstaller`.
+
+```powershell
+cd launcher
+# 1. Stage a pinned Windows ffmpeg.exe archive with its SHA-256 checksum
+.\scripts\fetch_ffmpeg_windows.ps1 `
+  -Url "<pinned-windows-ffmpeg-zip-url>" `
+  -Sha256 "<64-hex-sha256>"
+
+# 2. Build web/ + Flutter Windows Release + standalone uv venv (Scripts\python.exe)
+#    + ffmpeg.exe + self-check + portable ZIP + SHA256SUMS.txt
+#    (Add -BuildInstaller to also build AllDayRec-<ver>-windows-x64-setup.exe via Inno Setup)
+.\scripts\package_windows.ps1 -Mode release
+```
+
+For fast local UI-only dev builds where `server/` and `ffmpeg.exe` are already on your `PATH`:
+
+```powershell
+.\scripts\package_windows.ps1 -Mode debug -SkipFfmpeg -SkipServer
+```
+
+### Windows Runtime & SmartScreen Notes
+
+- **Data & Backups**: `%LOCALAPPDATA%\AllDayRec` (database backups live under `%LOCALAPPDATA%\AllDayRec\backups\`, sanitized logs under `%LOCALAPPDATA%\AllDayRec\logs\launcher-server.log`).
+- **Process Tree Safety**: Managed server processes (`server\venv\Scripts\python.exe -m alldayrec`) are attached to a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, preventing orphan `python.exe` processes on quit or crash.
+- **SmartScreen**: Unsigned open-source builds trigger Windows Defender SmartScreen on first run. Verify `SHA256SUMS.txt` with `Get-FileHash <file> -Algorithm SHA256`, then choose **More info -> Run anyway**.

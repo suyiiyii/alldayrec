@@ -41,3 +41,61 @@ jobs:
         run: |
           bash -n scripts/fetch_ffmpeg_macos.sh
           bash -n scripts/package_macos.sh
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: launcher
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Restore pinned Flutter
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/launcher-flutter
+          key: flutter-3.47.5-6a19cca56475dbfba1478ee68d7bd0c2ef891da1-launcher-${{ runner.os }}-${{ runner.arch }}
+      - name: Set up pinned Flutter 3.47.5
+        run: |
+          $flutterVersion = "3.47.5"
+          $flutterCommit = "6a19cca56475dbfba1478ee68d7bd0c2ef891da1"
+          $flutterRoot = Join-Path $env:RUNNER_TEMP "launcher-flutter"
+          if (-not (Test-Path (Join-Path $flutterRoot ".git"))) {
+            git clone --quiet --depth 1 --branch $flutterVersion https://github.com/flutter/flutter.git $flutterRoot
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $actualCommit = (git -C $flutterRoot rev-parse HEAD).Trim()
+          if ($actualCommit -ne $flutterCommit) {
+            Write-Error "Flutter must be the official $flutterVersion commit $flutterCommit (got $actualCommit)"
+            exit 1
+          }
+          $flutterBin = Join-Path $flutterRoot "bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $flutterBin
+          & (Join-Path $flutterBin "flutter.bat") config --no-analytics --enable-windows-desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: PowerShell packaging scripts syntax check
+        run: |
+          foreach ($script in @("scripts/fetch_ffmpeg_windows.ps1", "scripts/package_windows.ps1")) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$script`: $_" }
+              exit 1
+            }
+            Write-Host "Syntax OK: $script"
+          }
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze
+      - run: flutter test -r compact
+      - name: Build Windows Release
+        run: |
+          flutter build windows --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = "build/windows/x64/runner/Release/alldayrec_launcher.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "Expected release executable missing: $exe"
+            exit 1
+          }
+          Get-Item $exe | Select-Object FullName, Length
