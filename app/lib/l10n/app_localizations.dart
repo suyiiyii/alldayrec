@@ -1280,6 +1280,96 @@ abstract class AppLocalizations {
   /// **'服务器地址'**
   String get serverAddress;
 
+  /// No description provided for @startServer.
+  ///
+  /// In zh, this message translates to:
+  /// **'我还没有服务器'**
+  String get startServer;
+
+  /// No description provided for @nearbyServers.
+  ///
+  /// In zh, this message translates to:
+  /// **'附近的服务器'**
+  String get nearbyServers;
+
+  /// No description provided for @searchingServers.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在查找附近的服务器…'**
+  String get searchingServers;
+
+  /// No description provided for @noServersFound.
+  ///
+  /// In zh, this message translates to:
+  /// **'未发现服务器。请检查本地网络权限，或扫码、手动连接。'**
+  String get noServersFound;
+
+  /// No description provided for @manualConnect.
+  ///
+  /// In zh, this message translates to:
+  /// **'手动连接'**
+  String get manualConnect;
+
+  /// No description provided for @pairCheck.
+  ///
+  /// In zh, this message translates to:
+  /// **'核对数字'**
+  String get pairCheck;
+
+  /// No description provided for @pairPrompt.
+  ///
+  /// In zh, this message translates to:
+  /// **'请在电脑或网页上核对数字。相同才点「允许」，不同请拒绝。请求两分钟内有效。'**
+  String get pairPrompt;
+
+  /// No description provided for @pairRejected.
+  ///
+  /// In zh, this message translates to:
+  /// **'电脑已拒绝连接。'**
+  String get pairRejected;
+
+  /// No description provided for @pairExpired.
+  ///
+  /// In zh, this message translates to:
+  /// **'请求已过期或已使用，请重新连接。'**
+  String get pairExpired;
+
+  /// No description provided for @pairForbidden.
+  ///
+  /// In zh, this message translates to:
+  /// **'配对未开启或网络受限。请用局域网或 Tailscale 直连，避开公网和代理。'**
+  String get pairForbidden;
+
+  /// No description provided for @pairLimited.
+  ///
+  /// In zh, this message translates to:
+  /// **'请求过于频繁，请稍后重试。'**
+  String get pairLimited;
+
+  /// No description provided for @pairInvalid.
+  ///
+  /// In zh, this message translates to:
+  /// **'核对失败，请重新连接。'**
+  String get pairInvalid;
+
+  /// No description provided for @pairUnavailable.
+  ///
+  /// In zh, this message translates to:
+  /// **'无法配对，请检查网络或改用扫码连接。'**
+  String get pairUnavailable;
+
+  /// No description provided for @serverFound.
+  ///
+  /// In zh, this message translates to:
+  /// **'已验证服务器新地址，继续上传。'**
+  String get serverFound;
+
+  /// No description provided for @startOpenFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'无法打开浏览器。'**
+  String get startOpenFailed;
+
   /// No description provided for @connectServer.
   ///
   /// In zh, this message translates to:

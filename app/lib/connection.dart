@@ -1,8 +1,13 @@
 import 'package:flutter/material.dart';
 
 import 'l10n/app_localizations.dart';
+import 'pairing.dart';
 import 'qr_scan_page.dart';
 import 'recorder.dart';
+
+// Both localized guides live under tutorial/ on the corresponding docs site.
+String startUrl(AppLocalizations l) =>
+    Uri.parse(l.setupGuideUrl).resolve('../start').toString();
 
 class ConnectionPage extends StatelessWidget {
   const ConnectionPage({super.key, required this.form, this.onSwitch});
@@ -40,40 +45,39 @@ class ConnectionPage extends StatelessWidget {
               const SizedBox(height: 12),
               Text(l.connectIntro, textAlign: TextAlign.center, style: muted),
               const SizedBox(height: 20),
-              Card.outlined(
-                margin: EdgeInsets.zero,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(l.noServerYet, style: theme.textTheme.titleSmall),
-                      const SizedBox(height: 8),
-                      Text(l.setupMachine, style: muted),
-                      const SizedBox(height: 6),
-                      Text(l.setupKey, style: muted),
-                      Wrap(
-                        children: [
-                          TextButton(
-                            onPressed: () => Recorder.open(l.setupGuideUrl).ignore(),
-                            child: Text(l.setupGuide),
-                          ),
-                          TextButton(
-                            onPressed: () => Recorder.open(l.demoUrl).ignore(),
-                            child: Text(l.viewDemo),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
+              FilledButton.tonalIcon(
+                icon: const Icon(Icons.open_in_new_rounded, size: 18),
+                onPressed: () async {
+                  final opened = await Recorder.open(startUrl(l))
+                      .catchError((_) => false);
+                  if (!opened && context.mounted) {
+                    ScaffoldMessenger.of(
+                      context,
+                    ).showSnackBar(SnackBar(content: Text(l.startOpenFailed)));
+                  }
+                },
+                label: Text(l.startServer),
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 12),
               form,
-              Text(l.scanHint, textAlign: TextAlign.center, style: muted),
-              const SizedBox(height: 20),
+              const SizedBox(height: 12),
+              Wrap(
+                alignment: WrapAlignment.center,
+                children: [
+                  TextButton(
+                    onPressed: () => Recorder.open(l.demoUrl).ignore(),
+                    child: Text(l.viewDemo),
+                  ),
+                  TextButton(
+                    onPressed: () => Recorder.open(l.setupGuideUrl).ignore(),
+                    child: Text(l.setupGuide),
+                  ),
+                ],
+              ),
               TextButton.icon(
-                onPressed: () => Recorder.open('https://github.com/suyiiyii/alldayrec').ignore(),
+                onPressed: () =>
+                    Recorder.open('https://github.com/suyiiyii/alldayrec')
+                        .ignore(),
                 icon: const Icon(Icons.code_rounded, size: 18),
                 label: Text(l.viewSource),
               ),
@@ -100,7 +104,7 @@ class ConnectionForm extends StatefulWidget {
   });
   final String initialServer;
   final String initialToken;
-  final Future<void> Function(String, String) onConnect;
+  final Future<void> Function(String, String, {String? serverId}) onConnect;
 
   @override
   State<ConnectionForm> createState() => _ConnectionFormState();
@@ -111,6 +115,45 @@ class _ConnectionFormState extends State<ConnectionForm> {
   late final tokenController = TextEditingController(text: widget.initialToken);
   final form = GlobalKey<FormState>();
   bool busy = false, reveal = false;
+
+  List<NearbyServer>? nearby;
+
+  @override
+  void initState() {
+    super.initState();
+    refresh();
+  }
+
+  Future<void> refresh() async {
+    if (nearby != null) setState(() => nearby = null);
+    List<NearbyServer> rows;
+    try {
+      rows = await discoverServers(prompt: true);
+    } catch (_) {
+      rows = [];
+    }
+    if (mounted) setState(() => nearby = rows);
+  }
+
+  Future<void> pair(NearbyServer item) async {
+    if (busy) return;
+    FocusScope.of(context).unfocus();
+    setState(() => busy = true);
+    try {
+      final value = await showDialog<String>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => _PairDialog(item),
+      );
+      if (value != null &&
+          mounted &&
+          ModalRoute.of(context)?.isCurrent == true) {
+        await widget.onConnect(item.url, value, serverId: item.id);
+      }
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
 
   @override
   void dispose() {
@@ -160,6 +203,61 @@ class _ConnectionFormState extends State<ConnectionForm> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          FilledButton.icon(
+            onPressed: busy ? null : scan,
+            style: FilledButton.styleFrom(
+              minimumSize: const Size.fromHeight(52),
+            ),
+            icon: const Icon(Icons.qr_code_scanner_rounded),
+            label: Text(l.scanToSignIn),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            l.scanHint,
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  l.nearbyServers,
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ),
+              IconButton(
+                tooltip: l.refresh,
+                onPressed: busy || nearby == null ? null : refresh,
+                icon: const Icon(Icons.refresh_rounded),
+              ),
+            ],
+          ),
+          if (nearby == null || nearby!.isEmpty)
+            Text(
+              nearby == null ? l.searchingServers : l.noServersFound,
+              style: Theme.of(context).textTheme.bodyMedium
+                  ?.copyWith(color: cs.onSurfaceVariant),
+            )
+          else
+            for (final item in nearby!)
+              Card.outlined(
+                margin: const EdgeInsets.only(bottom: 6),
+                child: ListTile(
+                  leading: const Icon(Icons.computer_rounded),
+                  title: Text(
+                    item.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(Uri.parse(item.url).authority),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: busy ? null : () => pair(item),
+                ),
+              ),
+          const SizedBox(height: 20),
+          Text(l.manualConnect, style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 16),
           TextFormField(
             controller: server,
             autocorrect: false,
@@ -193,6 +291,8 @@ class _ConnectionFormState extends State<ConnectionForm> {
           FilledButton(
             onPressed: busy ? null : submit,
             style: FilledButton.styleFrom(
+              foregroundColor: cs.onSecondaryContainer,
+              backgroundColor: cs.secondaryContainer,
               minimumSize: const Size.fromHeight(52),
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(14),
@@ -200,14 +300,103 @@ class _ConnectionFormState extends State<ConnectionForm> {
             ),
             child: Text(l.connectAction),
           ),
-          const SizedBox(height: 8),
-          TextButton.icon(
-            onPressed: busy ? null : scan,
-            icon: const Icon(Icons.qr_code_scanner_rounded, size: 20),
-            label: Text(l.scanToSignIn),
-          ),
         ],
       ),
+    );
+  }
+}
+
+class _PairDialog extends StatefulWidget {
+  const _PairDialog(this.server);
+  final NearbyServer server;
+
+  @override
+  State<_PairDialog> createState() => _PairDialogState();
+}
+
+class _PairDialogState extends State<_PairDialog> {
+  String? code;
+  PairFailure? failure;
+
+  @override
+  void initState() {
+    super.initState();
+    request();
+  }
+
+  Future<void> request() async {
+    bool active() => mounted && ModalRoute.of(context)?.isCurrent == true;
+    try {
+      final version = await Recorder.version();
+      if (!active()) return;
+      final value = await pairWith(
+        widget.server,
+        version: version,
+        active: active,
+        onCode: (digits) => setState(() => code = digits),
+      );
+      if (mounted && active()) Navigator.pop(context, value);
+    } catch (error) {
+      if (active()) {
+        setState(
+          () =>
+              failure = error is PairFailure ? error : PairFailure.unavailable,
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context);
+    final theme = Theme.of(context);
+    final message = switch (failure) {
+      PairFailure.forbidden => l.pairForbidden,
+      PairFailure.limited => l.pairLimited,
+      PairFailure.rejected => l.pairRejected,
+      PairFailure.expired => l.pairExpired,
+      PairFailure.invalid => l.pairInvalid,
+      PairFailure.unavailable => l.pairUnavailable,
+      null => null,
+    };
+    return AlertDialog(
+      scrollable: true,
+      title: Text(message == null ? l.pairCheck : l.connectServer),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            widget.server.name,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 16),
+          if (message != null)
+            Text(message, style: TextStyle(color: theme.colorScheme.error))
+          else if (code == null)
+            const CircularProgressIndicator()
+          else ...[
+            FittedBox(
+              child: Text(
+                code!,
+                style: theme.textTheme.displaySmall?.copyWith(
+                  color: theme.colorScheme.primary,
+                  fontWeight: FontWeight.bold,
+                  letterSpacing: 5,
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(l.pairPrompt),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(l.cancel),
+        ),
+      ],
     );
   }
 }

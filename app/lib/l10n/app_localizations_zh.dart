@@ -694,6 +694,51 @@ class AppLocalizationsZh extends AppLocalizations {
   String get serverAddress => '服务器地址';
 
   @override
+  String get startServer => '我还没有服务器';
+
+  @override
+  String get nearbyServers => '附近的服务器';
+
+  @override
+  String get searchingServers => '正在查找附近的服务器…';
+
+  @override
+  String get noServersFound => '未发现服务器。请检查本地网络权限，或扫码、手动连接。';
+
+  @override
+  String get manualConnect => '手动连接';
+
+  @override
+  String get pairCheck => '核对数字';
+
+  @override
+  String get pairPrompt => '请在电脑或网页上核对数字。相同才点「允许」，不同请拒绝。请求两分钟内有效。';
+
+  @override
+  String get pairRejected => '电脑已拒绝连接。';
+
+  @override
+  String get pairExpired => '请求已过期或已使用，请重新连接。';
+
+  @override
+  String get pairForbidden => '配对未开启或网络受限。请用局域网或 Tailscale 直连，避开公网和代理。';
+
+  @override
+  String get pairLimited => '请求过于频繁，请稍后重试。';
+
+  @override
+  String get pairInvalid => '核对失败，请重新连接。';
+
+  @override
+  String get pairUnavailable => '无法配对，请检查网络或改用扫码连接。';
+
+  @override
+  String get serverFound => '已验证服务器新地址，继续上传。';
+
+  @override
+  String get startOpenFailed => '无法打开浏览器。';
+
+  @override
   String get connectServer => '连接服务器';
 
   @override

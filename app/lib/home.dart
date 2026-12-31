@@ -514,7 +514,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     ticker = Timer.periodic(const Duration(seconds: 2), (_) async {  // the service may be running from before this UI opened
       if (fakeStatus.isNotEmpty) return setState(() => status = cannedStatus(fakeStatus));
       final generation = _sessionGen;
-      if (++ticks % 150 == 0) _slices();  // every 5 min: the server may have changed the lengths
+      // Keep checking a paired LAN server while the engine is alive, including background capture.
+      if (++ticks % (settings?.serverId == null ? 150 : 15) == 0) _slices();
       final s = await Recorder.status();
       if (!mounted || generation != _sessionGen) return;
       // uploading does not wait for recording: pieces left over (a stop, a kill, a lost network) go now. Not in a store
@@ -627,6 +628,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   (int, Set<String>) _webViews = (-1, const {});
   bool _knowsView(String view) => _webViews.$1 == _sessionGen && _webViews.$2.contains(view);
 
+  int? _fetchingConfig;
+
   /// Ask the server for piece lengths; a running recorder switches to them at its next piece.
   Future<void> _slices() async {
     final s = settings;
@@ -634,9 +637,21 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final generation = _sessionGen;
     bool current() => mounted && generation == _sessionGen && identical(settings, s) && _signedIn;
     webPerf.configure(server: s.server, auth: s.token, appVer: version);
-    final got = await Slices.fetch(s, stillCurrent: current, onClientPerf: (on) => webPerf.setEnabled(on),
-        onWebViews: (views) => setState(() => _webViews = (generation, views)));
-    if (got != null && current() && running) await Recorder.slices(got);
+    if (_fetchingConfig == generation) return;
+    _fetchingConfig = generation;
+    try {
+      var offline = false;
+      final got = await Slices.fetch(s, stillCurrent: current, onUnreachable: () => offline = true,
+          onClientPerf: (on) => webPerf.setEnabled(on),
+          onWebViews: (views) => setState(() => _webViews = (generation, views)));
+      if (!current()) return;
+      if (got != null && running) await Recorder.slices(got);
+      if (!current()) return;
+      await _sessions.checkAddress(s, offline: offline, current: current,
+          rebind: () => _saved(recovered: true));
+    } finally {
+      if (_fetchingConfig == generation) _fetchingConfig = null;
+    }
   }
 
   bool get running => status['running'] == true;
@@ -1355,7 +1370,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     setState(() => page = 0);
   }
 
-  Future<void> _saved() => _sessions.serialize(() async {
+  Future<void> _saved({bool recovered = false}) async {
     if (!mounted) return;
     final s = settings!;
     final reason = webCleanupReason(
@@ -1407,13 +1422,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     Navigator.popUntil(context, (r) => r.isFirst);
     final l = AppLocalizations.of(context);
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(running && !changed ? l.savedNextRecording : l.saved), behavior: SnackBarBehavior.floating));
+        content: Text(recovered ? l.serverFound : running && !changed ? l.savedNextRecording : l.saved),
+        behavior: SnackBarBehavior.floating));
     setState(() => page = 0);
     if (sessionChanged && _signedIn) unawaited(_checkStorage());
     if (_signedIn && (sessionChanged || !_tabRequested[0])) {
       unawaited(_ensureTabLoaded(0));
     }
-  });
+    _slices();
+  }
 
   /// A switch on 设置: kept and in effect at once; when that fails, back as it was, and it throws.
   Future<void> _switch(String key, bool on, void Function(bool on) apply) {
@@ -1629,19 +1646,20 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   }
 
-  Future<void> _connect(String server, String token) async {
+  Future<void> _connect(String server, String token, {String? serverId}) => _sessions.serialize(() async {
     if (localServer(server) && !await Recorder.localNetwork()) {
       if (mounted) _showSnack(AppLocalizations.of(context).localNetworkDenied);
       return;
     }
     if (!mounted) return;
     final s = settings!;
+    s.serverId = serverId;
     _activeMode = AuthMode.selfHosted;
     s.server = server;
     s.token = token;
     s.uploadToken = '';
     await _saved();
-  }
+  });
 
   @override
   Widget build(BuildContext context) {
