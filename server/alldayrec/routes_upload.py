@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from alldayrec import account_time
+from alldayrec import account_time, client_extensions
 from alldayrec import audio
 from alldayrec import auth
 from alldayrec import db, time_protocol as tp
@@ -441,7 +441,7 @@ async def client_config(request: Request):
     (web_views). The lengths now (slices()), shortened while the live page is open, the same as /api/chunks answers:
     the app's poll never undoes them."""
     from alldayrec import pairing
-    result = {"slice": slices(), "client_perf": T().client_perf, "web_views": WEB_VIEWS}
+    result = {"slice": slices(), "client_perf": T().client_perf, "web_views": WEB_VIEWS, **client_extensions.config()}
     if pair := pairing.enabled(request):
         result.update(server_id=pair.server_id, server_name=pair.name)
     return result

@@ -111,6 +111,8 @@ jobs:
           for i in $(seq 60); do curl -sf http://127.0.0.1:9000/minio/health/live && exit 0; sleep 1; done
           cat "$RUNNER_TEMP/minio.log"; echo "::error::MinIO did not start"; exit 1
       - run: uv sync --locked  # uv.lock as it is (deploy.sh: uv sync --frozen); without [local] or [storage] extra, as pip installs it
+      - name: Frozen App HTTP contract
+        run: uv run --locked --with pytest pytest -q test_frozen_app.py
       - run: |
           EXTRA_ARGS=""
           if [ -d /dev/shm ] && [ "$(df -Pm /dev/shm | awk 'NR==2 {print $4}')" -ge 2048 ]; then

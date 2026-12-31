@@ -1,0 +1,122 @@
+"""Wire requests from installed phones. Keep the literals independent of server defaults."""
+import base64
+import datetime as dt
+import json
+
+import pytest
+from starlette.testclient import TestClient
+
+from alldayrec import core, db, pipeline_state, server, tenant
+from test_isolation import OGG, make
+
+BOARD = "LR-N6-2022-ABCD"
+
+
+@pytest.fixture
+def phone(tmp_path, monkeypatch):
+    account = make(tmp_path, "a", "ta")
+    monkeypatch.setattr(core, "TENANTS", [account, make(tmp_path, "b", "tb")])
+    return TestClient(server.app, headers={"Authorization": "Bearer ta"}), account
+
+
+def check_slice(body):
+    for name in ("foreground", "background", "screenOff"):
+        assert type(body["slice"][name]) is int and body["slice"][name] > 0
+    assert type(body["slice"]["watched"]) is bool
+
+
+def test_connect_qr_and_defaults(phone):
+    client, _ = phone
+    assert client.get("/api/app-setup", headers={"Authorization": "Bearer bad"}).status_code == 401
+    assert client.get("/api/app-setup").json() == {"token": "ta"}
+    browser = TestClient(server.app)
+    assert browser.get("/api/client-config").status_code == 401
+    login = browser.get("/?token=ta", follow_redirects=False)
+    assert login.status_code == 303 and login.headers["location"] == "/"
+    assert browser.get("/api/app-setup").json() == {"token": "ta"}
+    assert "devices" in client.get("/api/status?time=utc").json()
+    cfg = client.get("/api/client-config").json()
+    check_slice(cfg)
+    assert {"devices", "saved", "records", "language"} <= set(cfg["web_views"])
+    assert isinstance(cfg["client_perf"], bool)
+    assert not any(cfg.get(k) for k in ("me_entries", "settings_entries", "app_update_notice"))
+
+
+def test_upload_backfill_resend_and_lock_screen(phone):
+    client, account = phone
+    now = dt.datetime.now()
+    ms = int(now.timestamp() * 1000)
+    st = account.devices[BOARD] = pipeline_state.PipelineState()
+    st.edge_end = now
+    st.conversation = {"device": BOARD, "start": (now - dt.timedelta(minutes=1)).isoformat(),
+                       "end": now.isoformat(), "speech_s": 30, "sentences": 3, "people": 2}
+
+    def upload(start, **extra):
+        r = client.post("/api/chunks", params={"device": BOARD, "start": start, **extra},
+                        content=OGG, headers={"Content-Type": "audio/ogg"})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        check_slice(body)
+        assert body["seconds"] == pytest.approx(2, abs=.05)
+        return body
+
+    older = ms - 60_000
+    talk = upload(ms, hold=older, glance="true")["talk"]
+    assert talk["state"] == "going" and talk["start"] == st.conversation["start"]
+    assert talk["speech_s"] == 30 and talk["people"] == 2 and "topic" in talk
+    assert tenant.call(account, db.kv, f"hold:{BOARD}") is not None
+    assert "talk" not in upload(older)
+    upload(older)
+    assert tenant.call(account, db.kv, f"hold:{BOARD}") is None
+    assert tenant.call(account, lambda: [r[0] for r in db.conn().execute(
+        "SELECT start_ms FROM pieces WHERE device=? ORDER BY start_ms", (BOARD,))]) == [older, ms]
+
+
+def test_opaque_status(phone):
+    client, account = phone
+    hw = {"battery": 70, "raw_extra": {"unknown": [0, 255]}, "raw_time_b64": "AP8=", "time_extra_b64": "/w==",
+          "raw_adv_b64": "AQIDBA==", "adv_extra_b64": "BA=="}
+    assert client.post("/api/device-status", params={"device": BOARD}, json=hw).json() == {"ok": True}
+    saved = tenant.call(account, db.device_status, BOARD)
+    assert hw.items() <= saved.items()
+    assert tenant.call(core.TENANTS[1], db.device_status, BOARD) is None
+
+
+def test_optional_entries_are_same_origin_and_tenant_local(phone):
+    client, account = phone
+    entry = {"title": "History", "icon": "star", "path": "/me?view=records"}
+    bad = [None, "//outside.invalid", "/\\outside.invalid", "/%2foutside.invalid", "/a/../b",
+           "/https://outside.invalid", "https://outside.invalid", "data:text/html,hello", "javascript:void(0)"]
+    update = {"title": "Update", "body": "New features", "url": "https://example.invalid/update", "min_version": "1.10.0"}
+    path = account.data / "client-config.json"
+    path.write_text(json.dumps({"me_entries": [entry, *[dict(entry, path=p) for p in bad]],
+                                "settings_entries": [entry], "app_update_notice": update,
+                                "future": 1, "slice": {}}))
+    cfg = client.get("/api/client-config").json()
+    check_slice(cfg)
+    assert cfg["me_entries"] == cfg["settings_entries"] == [entry]
+    assert cfg["app_update_notice"] == update
+    assert "me_entries" not in client.get("/api/client-config", headers={"Authorization": "Bearer tb"}).json()
+    for data in ('{', '[]', '{"settings_entries":true}', json.dumps({"app_update_notice": dict(update, min_version="unknown")})):
+        path.write_text(data)
+        cfg = client.get("/api/client-config").json()
+        check_slice(cfg)
+        assert "me_entries" not in cfg and "app_update_notice" not in cfg
+
+
+def test_reserved_command_offers(phone):
+    client, account = phone
+    payload = base64.b64encode(bytes(240)).decode()
+    base = {"command_id": "example-1", "device": BOARD, "op": 64, "payload_b64": payload}
+    offers = [dict(base, command_id=f"test-{op:04d}", op=op) for op in range(256)]
+    offers += [dict(base, op=v) for v in [64.0, "64", None, True, 320, -1]]
+    offers += [dict(base, device="D3200-ABCD"), dict(base, payload_b64=payload + "AA=="),
+               dict(base, payload_b64="bad!"), dict(base, command_id=""), dict(base, kind="unknown"),
+               dict(base, kind="silent", timeout_ms=50), dict(base, kind=None, timeout_ms=100000)]
+    (account.data / "client-config.json").write_text(json.dumps({"device_commands": offers}))
+    got = client.get("/api/client-config").json()["device_commands"]
+    assert [c["op"] for c in got] == [*range(64, 96), 64, 64, 64]
+    assert all(c["kind"] == "confirm" and c["timeout_ms"] == 10000 for c in got[:-3])
+    assert [c["kind"] for c in got[-3:]] == ["confirm", "silent", "confirm"]
+    assert [c["timeout_ms"] for c in got[-3:]] == [10000, 1000, 30000]
+    assert "device_commands" not in client.get("/api/client-config", headers={"Authorization": "Bearer tb"}).json()
