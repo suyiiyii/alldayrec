@@ -1135,7 +1135,11 @@
     "autoClosed": "自动整理了 {n} 条待办",
     "dueToday": "今天到期 {n} 条",
     "index": "当天目录（{n} 段）",
-    "dayIndex": "当天目录"
+    "dayIndex": "当天目录",
+    "missing": "这天没算进来的：{what}",
+    "missingMic": "手机没录到声音 {time}",
+    "missingPending": "{time}录音还没转写完",
+    "missingSep": "，"
   },
   "record": {
     "recording": "录音中",

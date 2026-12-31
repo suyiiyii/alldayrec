@@ -123,3 +123,32 @@ def test_late_merge_marks_only_the_non_fragment_conversations_day(store):
                           row(14 * 3600 + 5 * 60, 14 * 3600 + 5 * 60 + 70)], {"S1": E1}, {})
     assert not db.kv(f"recap:{DAY}").get("stale"), "only a fragment that day: no recap re-run"
     assert db.kv(f"recap:{next_day}")["stale"], "the non-fragment conversation's day is redone"
+
+
+def test_missing_says_only_what_is_proven(store):
+    """A phone's silence no other device covers, audio not transcribed yet; not a mere hole."""
+    ms = lambda s: db.ms(iso(s))
+    def piece(device, a, b):
+        with db.tx() as t:
+            t.execute("INSERT INTO pieces(device, start_ms, seconds, path, pos, size, received_ms) VALUES (?,?,?,?,0,1,?)",
+                      (device, ms(a), b - a, f"{device}-{a}.ogg", ms(b)))
+    def lost(src, a, b):
+        db.put_device_log("phone", [{"src": src, "seq": ms(s), "at": iso(s), "data": {"kind": k}} for s, k in ((a, "mic_lost"), (b, "mic_back"))])
+    missing = lambda day=DAY: anyio.run(recap_get, day)["missing"]
+    with db.tx() as t:
+        db.insert_conversation(t, dict(id=A, start=iso(0), end=iso(300), participants=["我"], sentences=1, speech_s=200, device=D))
+    piece(D, 0, 600)
+    piece(D, 1800, 2400)  # a hole of 20 min before it: a pause, not said
+    db.put_kv(f"finalized_to:{D}", iso(2400))
+    assert missing() is None
+    lost("app:a", 0, 900)  # the recorder heard its first 10 min
+    assert missing() == {"mic_s": 300}
+    with db.tx() as t:  # a device whose audio is deleted since heard 2 of the 5 min
+        db.record_processed(t, "gone", [[ms(600), ms(720)]], "final")
+    assert missing() == {"mic_s": 180}
+    piece("other", 2100, 2700)  # both devices from 2100 to 2400 not final: counted once
+    db.put_kv(f"finalized_to:{D}", iso(2100))
+    assert missing() == {"mic_s": 180, "pending_s": 600}
+    db.put_kv("finalized_to:other", iso(2700))
+    db.put_kv(f"finalized_to:{D}", iso(2370))  # half a minute left: soon done
+    assert missing() == {"mic_s": 180}

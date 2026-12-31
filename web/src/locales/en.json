@@ -1135,7 +1135,11 @@
     "autoClosed": "Closed {n} to-do automatically | Closed {n} to-dos automatically",
     "dueToday": "{n} due today",
     "index": "Day index ({n})",
-    "dayIndex": "Day index"
+    "dayIndex": "Day index",
+    "missing": "Missing from this day: {what}",
+    "missingMic": "the phone heard nothing for {time}",
+    "missingPending": "{time} of audio still to transcribe",
+    "missingSep": ", "
   },
   "record": {
     "recording": "Recording",
