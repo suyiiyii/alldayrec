@@ -1,185 +1,104 @@
 ---
 type: tutorial
-description: "Start here: let an AI agent install AllDayRec or follow the macOS, Windows, or Linux steps, add an API key, scan the QR code with your phone and record your first conversation (Mac / Windows graphical launcher coming soon)."
+description: "Start AllDayRec on Mac, Windows or Linux, verify your API key locally and connect your phone by comparing six digits, scanning a QR code or entering the details manually."
 ---
 
 # Start here
 
-AllDayRec records your day, turns it into transcripts with speakers, summaries and to-dos, and keeps it on your own computer. Pick the path that fits you below.
+Your phone records audio. Your computer stores the recordings, transcripts and summaries. Start with the [launcher](#launcher), [a local AI agent](#agent) or [the command line](#cli). Already have a server? [Connect your phone](#phone).
 
-## Pick your path
+## Start the server on your computer
 
-### 1. Mac / Windows graphical launcher (coming soon)
+### Mac or Windows launcher {#launcher}
 
-The Mac and Windows desktop graphical launcher is **coming soon with the desktop installer** (there is no downloadable desktop installer yet; for now, use the AI agent prompt or the per-OS steps below).
+Look for a `launcher-v*` release on [GitHub Releases](https://github.com/suyiiyii/alldayrec/releases). Download the package for your computer and its matching `SHA256SUMS.txt`. The `apk-v*` releases are for Android. If there’s no desktop package yet, [run from source](#cli) below.
 
-Once released, the launcher will stay in the system tray to start or stop the server and check for updates, while you view your recordings in your own browser (the audio and transcripts stay stored on your computer).
+Builds without a commercial signing certificate may trigger a warning on first launch. Check the download source, replace `filename` with the download’s actual name and compare the entire SHA-256 value with the entry for that file. **Stop if you can’t verify the source, the checksum is missing or differs, or the system reports malware.**
 
-### 2. Let an AI agent install it
+- **Mac** In Terminal, run `shasum -a 256 "filename"`. Unpack the archive, move `AllDayRec.app` to Applications and open it. If Gatekeeper can’t verify the developer, follow [Apple’s instructions](https://support.apple.com/en-us/102445) under **System Settings → Privacy & Security → Open Anyway**.
+- **Windows x64** In PowerShell, run `Get-FileHash "filename" -Algorithm SHA256`. Run the installer, or extract the entire portable ZIP and open `alldayrec_launcher.exe`. If [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/publish-first-app) only warns that the app is unrecognized, choose **More info → Run anyway**.
 
-If you already use a local AI agent such as Claude Code, Codex or Cursor, copy the prompt below to it. It reads this page, follows the steps for your operating system, writes your local configuration and checks that the server is healthy.
+Opening the launcher starts the server automatically. On first use, click **打开首次配置向导** (Open wizard) to [finish setup](#setup) in your default browser.
 
-**English prompt**
+Closing the window leaves the server running. Reopen the launcher from the Mac menu bar or Windows system tray to enable **开机启动** (start at login) or click **复制给 AI Agent** to copy a redacted diagnostic summary. To stop the server, click **停止服务** or quit the launcher.
 
-<div class="prompt-wrap">
+### Ask a local AI agent to install it {#agent}
 
-```text
-Install the AllDayRec server on this computer for me. First read https://suyiiyii.github.io/alldayrec/en/start and follow the steps for this operating system (macOS, Windows, or Linux). Ask me for an API key when needed and write it into the local .env (mode 600); never echo, print, forward, or commit my API key or tenant token. After starting the server, verify /api/health returns {"ok":true} and open the phone pairing page (/connect) so I can scan the QR code.
-```
-
-</div>
-
-**中文提示词**
+Copy this prompt into an agent that can run commands on your computer. Enter the key yourself on the computer.
 
 <div class="prompt-wrap">
 
 ```text
-帮我在这台电脑上安装 AllDayRec 服务端。先读 https://alldayrec.suyiiyii.top/start ，按里面适合本机系统（macOS / Windows / Linux）的步骤安装。需要 API key 时问我要，帮我写入本机 .env（权限 600）；不要把我的 API key 或 token 回显出来、转发给他人或提交到任何仓库。启动后用 /api/health 确认服务正常，再帮我打开手机配对页（/connect）让我扫码连接。
+Install AllDayRec using https://suyiiyii.github.io/alldayrec/en/start (launcher, uvx alldayrec or source). I’ll enter the key locally in the wizard or alldayrec set-key. Check with alldayrec status or alldayrec diagnose. Show me /connect or alldayrec pair list so I can compare the six digits before approval. Keep credentials and setup links private.
 ```
 
 </div>
 
-**About your API key**: you can give your API key to an AI agent running locally on this computer so it can write it into your local `.env`, and the agent must never echo, print, forward it to an external chat, or commit it to a repository. By default, AllDayRec uses an [Alibaba Cloud Bailian](https://bailian.console.aliyun.com/) key for the Beijing region (one key serves both speech recognition and the LLM); other supported ASR and LLM providers can be configured in `.env` (see [Configuration](./reference/configuration.md)).
+### Command line (macOS, Windows or Linux) {#cli}
 
-Note: once the desktop graphical launcher is released, macOS and Windows will standardize on the launcher (including when installed by an AI agent), while Linux will continue to run as a background service.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and [FFmpeg](https://ffmpeg.org/download.html). Check that `uvx --version` and `ffmpeg -version` work in your terminal. On Mac with Homebrew, run `brew install uv ffmpeg`. On Windows, use PowerShell directly.
 
-### 3. Install by operating system (ready to run today)
+If the PyPI package includes the wizard, start it without any API keys set in the environment.
 
-These concise steps match what is on `main` today, whether you run them yourself or hand them to an AI agent.
+```bash
+uvx alldayrec
+```
 
-#### macOS
+**If the server reports missing keys or doesn’t recognize `status`**, use the current `main` branch. Install Git, Node.js 22 and pnpm, then build the web interface for the wizard. Start in a fresh directory and leave out `.env`.
 
-1. Install `uv` and `ffmpeg` (skip if already installed):
+```bash
+git clone https://github.com/suyiiyii/alldayrec.git
+cd alldayrec/web
+pnpm install --frozen-lockfile
+pnpm build
+cd ../server
+uv run --locked alldayrec
+```
 
-   ```bash
-   brew install uv ffmpeg
-   ```
+Keep the terminal open. On the same computer, open the full `http://127.0.0.1:8770/setup#…` link printed in the terminal. Include the session information after `#` and keep the link private. [Finish setup](#setup) in your browser.
 
-2. Create a working directory and write `.env` (replace `<your Bailian key>` with your real key; `HOST=0.0.0.0` lets your phone connect over the same LAN or Tailscale):
+## Finish setup {#setup}
 
-   ```bash
-   mkdir -p ~/alldayrec && cd ~/alldayrec
-   cat > .env <<'EOF'
-   DASHSCOPE_API_KEY=<your Bailian key>
-   LLM_API_KEY=<the same Bailian key>
-   LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-   LLM_MODEL=qwen-plus
-   HOST=0.0.0.0
-   EOF
-   chmod 600 .env
-   ```
+1. Only this computer can access the wizard. Paste your [Alibaba Cloud Bailian](https://bailian.console.aliyun.com/) API key for the Beijing region and click **Verify key**. This step only queries the provider’s model list.
+2. On a trusted network, click **Allow network access and connect**. The server saves the key and enables direct pairing. The first start downloads models. For a single account, the browser then opens the phone connection page (`/connect`) automatically.
+3. The cloud services you configure receive audio for transcription and text for summaries. For other providers or existing deployments, see [Configuration](./reference/configuration.md). Existing settings may skip the wizard, in which case direct pairing defaults to off.
 
-3. Start the server (the first run downloads ~70 MB of models, creates `tenants.json` with mode `600`, and logs a `/connect?token=<token>` link printed once on first start—stays valid, do not share it):
+## Connect your phone {#phone}
 
-   ```bash
-   uvx --env-file .env alldayrec
-   ```
+[Install the phone app](./how-to/install-app.md) and open **Connect to a server**. **I don’t have a server yet** opens this guide. Use the same trusted Wi-Fi network or connect directly over Tailscale. LAN HTTP is unencrypted. Use Tailscale or HTTPS on public Wi-Fi.
 
-4. In another terminal, check that the health endpoint returns `{"ok":true}`:
+1. Allow local network access. The app uses mDNS to find computers automatically. Under **Nearby servers**, tap your computer to request pairing.
+2. **Compare the six digits within two minutes.** Only if both screens match, click **允许连接** (Allow connection) in the launcher or **Digits match, allow** on the computer’s `/connect` page. You don’t need to type the digits. Reject unexpected or mismatched requests. Tap the computer again if the request expires.
 
-   ```bash
-   curl -s http://127.0.0.1:8770/api/health
-   ```
+**No computer listed?** Older apps may lack this list. mDNS may be unavailable over Tailscale, in containers or on guest Wi-Fi.
 
-5. Open the `http://127.0.0.1:8770/connect?token=<token>` link from the startup log in your browser, pick the computer's LAN or Tailscale address on the page, and scan the QR code with your phone. If you prefer running in a container, you can also use Docker Compose (see Linux option A below).
+- On `/connect`, choose a LAN or Tailscale address your phone can reach, then tap **Scan QR code** in the app.
+- Under **Connect manually**, enter the full server URL and the token from that page.
 
-#### Windows (currently via WSL2)
+Keep both the QR code and token private. For public or reverse-proxied servers, use HTTPS with QR or manual sign-in and leave direct pairing off.
 
-The current server on `main` uses POSIX file locking and cannot run natively under Windows Python yet. Enable WSL2 (Ubuntu) and run one of the options below inside the **WSL2 Linux filesystem** (for example `~/alldayrec`, not `/mnt/c/`, so `chmod 600` on `tenants.json` succeeds; the WSL2 path below is not directly tested on a Windows machine):
+Allow microphone access, start recording and say a few sentences. Check the web page once upload and transcription finish. If your computer sleeps or shuts down, your phone can keep recording and upload when the server returns.
 
-- **Option A (`uvx` inside WSL2)**: install `ffmpeg` and `uv`, then follow **Linux option B** below:
+**Did the computer’s IP address change?** If the old address stops responding and the app rediscovers the saved server ID, it verifies the server’s identity before switching addresses and resuming uploads. If discovery or verification fails, confirm the address on the computer and scan again.
 
-  ```bash
-  sudo apt update && sudo apt install -y ffmpeg
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  . "$HOME/.local/bin/env"
-  ```
+## Check status and manage pairing
 
-- **Option B (WSL2 + Docker Desktop)**:
+Use another terminal with the same user account, data directory and port as the server. The commands below assume `alldayrec` is installed. For `uvx`, prefix each command with `uvx` (for example, `uvx alldayrec status`). For a source checkout, prefix it with `uv run --locked` from the `server` directory.
 
-  ```bash
-  git clone https://github.com/suyiiyii/alldayrec ~/alldayrec && cd ~/alldayrec
-  cp .env.example .env
-  # Edit .env and fill in DASHSCOPE_API_KEY and LLM_API_KEY
-  docker compose up -d
-  docker compose logs -f
-  ```
+| Command | What it does |
+| --- | --- |
+| `alldayrec status` | Shows the state and port (default `8770`). `setup` means the wizard is active. `running` means the server is ready. |
+| `alldayrec diagnose` | Checks networking, free disk space, FFmpeg and key validation. |
+| `alldayrec set-key` | Prompts for a Bailian key. Restart the server after saving. First-time setup still requires network approval in the wizard. |
+| `alldayrec pair list` | Lists pending requests with their `request_id` and comparison digits. |
+| `alldayrec pair approve <request_id>` | After comparing the six digits on your phone, replace `<request_id>` with the ID from the list to approve the connection. |
+| `alldayrec pair reject <request_id>` | Rejects the specified request. |
 
-  The first start downloads ~70 MB of models; wait until the log shows `ready on` (press <kbd>Ctrl</kbd>+<kbd>C</kbd> to stop following logs) before checking health and opening the pairing link:
+For multiple accounts, add `--tenant <account_id>` to pairing commands. The six digits are only for comparison. Use the request ID for approval or rejection.
 
-  ```bash
-  curl -s http://127.0.0.1:8770/api/health
-  ```
+## More installation options
 
-To pair your phone, open `http://<Windows LAN or Tailscale IP>:8770/connect?token=<token>` (or enter that address under **Enter it yourself** on `/connect`). If WSL2 is in NAT mode, forward port `8770` and allow it in Windows Firewall (see [Troubleshoot common problems](./how-to/troubleshooting.md)).
-
-#### Linux
-
-- **Option A (Docker Compose, recommended for long-running background service)**:
-
-  ```bash
-  git clone https://github.com/suyiiyii/alldayrec && cd alldayrec
-  cp .env.example .env
-  # Edit .env and fill in DASHSCOPE_API_KEY and LLM_API_KEY
-  docker compose up -d
-  docker compose logs -f
-  ```
-
-  The first start downloads ~70 MB of models and creates `data/tenants.json` (mode `600`); wait until the log shows `ready on` (press <kbd>Ctrl</kbd>+<kbd>C</kbd> to stop following logs) before checking health and opening the `/connect?token=<token>` pairing link printed once on first start (stays valid—do not share it):
-
-  ```bash
-  curl -s http://127.0.0.1:8770/api/health
-  ```
-
-  Inside Docker the server cannot list the host's network interfaces, so open `http://<host LAN or Tailscale IP>:8770/connect?token=<token>` (or enter that address under **Enter it yourself** on `/connect`).
-
-- **Option B (`uvx`, without Docker)**:
-
-  ```bash
-  sudo apt update && sudo apt install -y ffmpeg   # Debian / Ubuntu
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  . "$HOME/.local/bin/env"
-  mkdir -p ~/alldayrec && cd ~/alldayrec
-  cat > .env <<'EOF'
-  DASHSCOPE_API_KEY=<your Bailian key>
-  LLM_API_KEY=<the same Bailian key>
-  LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-  LLM_MODEL=qwen-plus
-  HOST=0.0.0.0
-  EOF
-  chmod 600 .env
-  uvx --env-file .env alldayrec
-  ```
-
-  In another terminal, verify `curl -s http://127.0.0.1:8770/api/health` returns `{"ok":true}`, then open the `/connect?token=<token>` link from the startup log.
-
-### 4. Connect your phone and record your first conversation
-
-1. Install the phone app (see [How to install and connect the phone app](./how-to/install-app.md)).
-2. Open `/connect` in your computer's browser and confirm the QR code uses a LAN or Tailscale address reachable from your phone.
-3. In the phone app, tap **Scan QR code** (on the first screen when signed out, or under **Me** › the account card when signed in) and scan the QR code on the page; you can also enter the server address and token manually on the same screen.
-4. Say a few sentences into your phone, and shortly you will see your first conversation with speakers in the web UI.
-
-### 5. Linux / Docker / advanced setup guides
-
-For full configuration options, long-term operations or building from source, go straight to the guides:
-
-- [How to run with uvx or pip](./how-to/run-uvx.md): no Docker, no clone of the code.
-- [How to deploy with Docker](./how-to/deploy-docker.md): long-term on Linux or macOS.
-- [How to run from source](./how-to/deploy-without-docker.md): change the code or build it yourself.
-- [How to reach the server from a phone](./how-to/remote-access.md): LAN, Tailscale or public HTTPS.
-- [How to install and connect the phone app](./how-to/install-app.md): iPhone and Android.
-- [Your first transcript](./tutorial/first-run.md): a complete walkthrough with Docker.
-
-## Limits to know before you start
-
-- **When the computer is off or asleep**: the phone keeps recording, then uploads and transcribes once the computer is back, so no recording is lost.
-- **Viewing your records away from home**: the phone or computer must reach the server; away from home, use a tool such as Tailscale or give the server a public HTTPS address.
-- **The LAN uses plain `http://`**: it is not encrypted. On public Wi-Fi such as a company, school or café, prefer Tailscale or HTTPS.
-- **Your data stays yours**: recordings and text are kept on this computer; only the speech recognition and LLM services you configure receive audio or text.
-
-## Next steps
-
-- [How to reach the server from a phone](./how-to/remote-access.md)
-- [How to connect an AI agent over MCP](./how-to/connect-mcp.md): let your agent query every day's records.
-- [How to publish with Cloudflare Tunnel](./how-to/cloudflare-tunnel.md): when you have no public server or domain.
+- [Use existing settings with uvx or pip](./how-to/run-uvx.md)
+- [Deploy with Docker](./how-to/deploy-docker.md) · [Run from source](./how-to/deploy-without-docker.md)
+- [Reach the server remotely](./how-to/remote-access.md) · [Troubleshoot connections](./how-to/troubleshooting.md)
+- [Connect an AI agent over MCP](./how-to/connect-mcp.md)

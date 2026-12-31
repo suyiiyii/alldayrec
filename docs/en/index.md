@@ -82,7 +82,7 @@ features:
 
 ## Docs
 
-- [Start here](./start.md): let an AI agent install it or follow the steps for your OS, add an API key, scan the QR code with your phone and record your first conversation (Mac / Windows graphical launcher coming soon).
+- [Start here](./start.md) to run the server with the desktop launcher, an AI agent or the command line. Set up your key in the local wizard, then compare six digits or scan a QR code to connect your phone.
 - [Tutorials](./tutorial/first-run.md): start from scratch, run the server, and see your first transcribed sentence in the web UI.
 - [How-to guides](./how-to/run-uvx.md): deploy with uvx, Docker, or source; install and pair the phone app; bind a recorder; import audio; switch ASR engines; connect MCP; add tenants; back up and upgrade.
 - [Reference](./reference/configuration.md): configuration, HTTP API, MCP tools, the `lr.py` CLI, web pages and app settings, data layout, model files, hardware, and app privacy policy.
