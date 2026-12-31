@@ -61,6 +61,44 @@ void main() {
         r'C:\Users\demo\AppData\Local\AllDayRec',
       );
     });
+
+    test('matches HKCU Run value against current executable path and rejects moved portable paths (P2-2)', () {
+      const currentExe =
+          r'C:\Program Files\AllDayRec\alldayrec_launcher.exe';
+      expect(
+        WindowsHostUtils.isRegistryRunValueForExecutable(
+          '"$currentExe"',
+          currentExe,
+        ),
+        isTrue,
+      );
+      expect(
+        WindowsHostUtils.isRegistryRunValueForExecutable(
+          r'"c:\program files\alldayrec\alldayrec_launcher.exe"',
+          currentExe,
+        ),
+        isTrue,
+      );
+      expect(
+        WindowsHostUtils.isRegistryRunValueForExecutable(
+          currentExe,
+          currentExe,
+        ),
+        isTrue,
+      );
+      // Portable folder moved: stale Run entry pointing elsewhere must NOT report enabled.
+      expect(
+        WindowsHostUtils.isRegistryRunValueForExecutable(
+          r'"D:\OldPortable\AllDayRec\alldayrec_launcher.exe"',
+          currentExe,
+        ),
+        isFalse,
+      );
+      expect(
+        WindowsHostUtils.isRegistryRunValueForExecutable('', currentExe),
+        isFalse,
+      );
+    });
   });
 
   group('WindowsHostUtils - URL allowlist (ShellExecuteW protection)', () {
@@ -190,7 +228,7 @@ void main() {
               'bundlePath': r'C:\Program Files\AllDayRec',
               'bundledFfmpegPath': r'C:\Program Files\AllDayRec\bin\ffmpeg.exe',
               'bundledServerPath':
-                  r'C:\Program Files\AllDayRec\server\venv\Scripts\python.exe',
+                  r'C:\Program Files\AllDayRec\server\python\python.exe',
               'defaultDataDir': r'C:\Users\demo\AppData\Local\AllDayRec',
             };
           default:
@@ -261,7 +299,7 @@ void main() {
       final info = await host.getRuntimeInfo();
       expect(info.platform, 'windows');
       expect(info.defaultDataDir, r'C:\Users\demo\AppData\Local\AllDayRec');
-      expect(info.bundledServerPath, endsWith(r'Scripts\python.exe'));
+      expect(info.bundledServerPath, endsWith(r'python\python.exe'));
       expect(info.bundledFfmpegPath, endsWith(r'bin\ffmpeg.exe'));
 
       expect(

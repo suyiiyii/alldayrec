@@ -181,8 +181,7 @@ class ServerCommandResolver {
           'Programs',
           'AllDayRec',
           'server',
-          'venv',
-          'Scripts',
+          'python',
         ),
     ];
     final binaryName = _isWindows && !name.toLowerCase().endsWith('.exe')
@@ -264,13 +263,27 @@ class ServerCommandResolver {
     env['PYTHONDONTWRITEBYTECODE'] = '1';
     env['PYTHONUTF8'] = '1';
     env['PYTHONIOENCODING'] = 'utf-8';
+    env['PYTHONNOUSERSITE'] = '1';
 
-    final scriptsDir = _path.dirname(pythonExe);
-    final scriptsName = _path.basename(scriptsDir).toLowerCase();
-    if (scriptsName == 'scripts' || scriptsName == 'bin') {
-      final venvDir = _path.dirname(scriptsDir);
+    final parentDir = _path.dirname(pythonExe);
+    final parentName = _path.basename(parentDir).toLowerCase();
+    if (parentName == 'python') {
+      // Relocatable standalone Windows bundle: server\python\python.exe + server\site-packages
+      // (zero dependency on build-machine pyvenv.cfg paths).
+      env['PYTHONHOME'] = parentDir;
+      _prependPath(env, parentDir);
+
+      final sitePackages = _path.join(_path.dirname(parentDir), 'site-packages');
+      if (_directoryExists(sitePackages)) {
+        final sep = _isWindows ? ';' : ':';
+        final existing = env['PYTHONPATH'] ?? '';
+        env['PYTHONPATH'] =
+            existing.isEmpty ? sitePackages : '$sitePackages$sep$existing';
+      }
+    } else if (parentName == 'scripts' || parentName == 'bin') {
+      final venvDir = _path.dirname(parentDir);
       env['VIRTUAL_ENV'] = venvDir;
-      _prependPath(env, scriptsDir);
+      _prependPath(env, parentDir);
 
       final siblingPythonHome = _path.join(_path.dirname(venvDir), 'python');
       if (_directoryExists(siblingPythonHome)) {
@@ -385,9 +398,11 @@ class ServerSupervisor extends ChangeNotifier {
     this.stableRunThreshold = const Duration(seconds: 60),
     this.healthPollInterval = const Duration(milliseconds: 300),
     this.gracefulStopTimeout = const Duration(seconds: 12),
+    this.forceStopTimeout = const Duration(seconds: 2),
     this.maxLogLines = 500,
     this.maxLogFileBytes = 2 * 1024 * 1024,
     this.onProcessStarted,
+    this.requireProcessAttachment = false,
     this.terminateProcessTree,
     NowFn? now,
     File? logFile,
@@ -418,9 +433,11 @@ class ServerSupervisor extends ChangeNotifier {
   final Duration stableRunThreshold;
   final Duration healthPollInterval;
   final Duration gracefulStopTimeout;
+  final Duration forceStopTimeout;
   final int maxLogLines;
   final int maxLogFileBytes;
   final ProcessStartedHook? onProcessStarted;
+  final bool requireProcessAttachment;
   final ProcessTreeTerminateHook? terminateProcessTree;
 
   String _dataDir;
@@ -458,6 +475,7 @@ class ServerSupervisor extends ChangeNotifier {
   String? get conflictMessage => _conflictMessage;
   String get logFilePath => _logFile.path;
   int? get pid => _process?.pid;
+  bool get hasStuckProcess => _process != null && _state == ServerRunState.failed;
   FfmpegResolution get ffmpegResolution => commandResolver.resolveFfmpeg();
 
   /// One-time setup or login URL parsed from server stdout (kept in memory only, never logged).
@@ -499,6 +517,16 @@ class ServerSupervisor extends ChangeNotifier {
     if (_state == ServerRunState.starting ||
         _state == ServerRunState.running ||
         _state == ServerRunState.setupRequired) {
+      return;
+    }
+    if (_process != null) {
+      _state = ServerRunState.failed;
+      _failureReason =
+          '上一个服务端进程（PID ${_process!.pid}）尚未退出，已阻止重复启动，请先在任务管理器中确认并结束该进程。';
+      _appendLog(
+        '[launcher] refusing to start duplicate server while previous process (pid=${_process!.pid}) is still held',
+      );
+      notifyListeners();
       return;
     }
     _restartTimer?.cancel();
@@ -568,7 +596,7 @@ class ServerSupervisor extends ChangeNotifier {
     }
 
     if (_disposed || gen != _generation || _manualStopRequested) {
-      proc.kill(ProcessSignal.sigterm);
+      proc.kill(ProcessSignal.sigkill);
       return;
     }
 
@@ -576,24 +604,86 @@ class ServerSupervisor extends ChangeNotifier {
     _startedAt = _now();
     _attachProcessStreams(proc);
 
-    if (onProcessStarted != null) {
-      try {
-        await onProcessStarted!(proc.pid);
-      } catch (_) {
-        // Non-fatal: continue supervising even if OS job attachment failed.
-      }
-    }
+    // Observe early exit during async OS Job Object attachment so a crash-on-boot
+    // is diagnosed normally instead of misreported as an OS binding error.
+    var exitedDuringAttach = false;
+    int? earlyExitCode;
+    unawaited(
+      proc.exitCode.then((code) {
+        exitedDuringAttach = true;
+        earlyExitCode = code;
+      }),
+    );
 
-    if (_disposed || gen != _generation || _manualStopRequested) {
-      if (terminateProcessTree != null) {
-        await terminateProcessTree!(proc.pid, force: true);
-      } else {
-        proc.kill(ProcessSignal.sigterm);
+    if (onProcessStarted != null) {
+      var attached = false;
+      try {
+        attached = await onProcessStarted!(proc.pid);
+      } catch (_) {
+        attached = false;
       }
-      return;
+
+      if (_disposed || gen != _generation || _manualStopRequested) {
+        if (!exitedDuringAttach) {
+          if (attached && terminateProcessTree != null) {
+            try {
+              await terminateProcessTree!(proc.pid, force: true);
+            } catch (_) {}
+          }
+          proc.kill(ProcessSignal.sigkill);
+        }
+        return;
+      }
+
+      if (exitedDuringAttach) {
+        _handleUnexpectedExit(gen, exitCode: earlyExitCode ?? -1);
+        return;
+      }
+
+      if (!attached && requireProcessAttachment) {
+        // Fail closed: never leave an unmanaged server process running outside
+        // the Windows Job Object (would risk orphan python.exe on crash/quit).
+        _generation += 1;
+        _appendLog(
+          '[launcher] failed to attach server process (pid=${proc.pid}) to OS job object; terminating process and aborting start',
+        );
+        proc.kill(ProcessSignal.sigkill);
+        var abortedCleanly = false;
+        try {
+          await proc.exitCode.timeout(forceStopTimeout);
+          abortedCleanly = true;
+        } on TimeoutException {
+          abortedCleanly = false;
+        }
+        _clearLogSubs();
+        _startedAt = null;
+        _state = ServerRunState.failed;
+        _nextRetryAt = null;
+        if (abortedCleanly) {
+          _process = null;
+          _failureReason = '无法将服务端进程绑定到 Windows Job Object，已立即终止进程以防止孤儿进程。';
+        } else {
+          _failureReason =
+              '无法将服务端进程绑定到 Windows Job Object，且终止进程（PID ${proc.pid}）超时，请在任务管理器中检查并结束该进程。';
+          unawaited(
+            proc.exitCode.then((_) {
+              if (!_disposed && identical(_process, proc)) {
+                _process = null;
+                notifyListeners();
+              }
+            }),
+          );
+        }
+        notifyListeners();
+        return;
+      }
     }
 
     // Watch unexpected exit asynchronously.
+    if (exitedDuringAttach) {
+      _handleUnexpectedExit(gen, exitCode: earlyExitCode ?? -1);
+      return;
+    }
     unawaited(
       proc.exitCode.then((code) {
         _handleUnexpectedExit(gen, exitCode: code);
@@ -843,12 +933,12 @@ class ServerSupervisor extends ChangeNotifier {
     }
 
     _appendLog('[launcher] stopping server process (pid=${proc.pid})');
+    var exited = false;
     if (terminateProcessTree != null) {
       var softSent = false;
       try {
         softSent = await terminateProcessTree!(proc.pid, force: false);
       } catch (_) {}
-      var exited = false;
       if (softSent) {
         try {
           await proc.exitCode.timeout(gracefulStopTimeout);
@@ -859,25 +949,67 @@ class ServerSupervisor extends ChangeNotifier {
       }
       if (!exited) {
         _appendLog('[launcher] terminating managed server process tree (pid=${proc.pid})');
+        var forceOk = false;
         try {
-          await terminateProcessTree!(proc.pid, force: true);
-        } catch (_) {}
-        proc.kill(ProcessSignal.sigkill);
+          forceOk = await terminateProcessTree!(proc.pid, force: true);
+        } catch (_) {
+          forceOk = false;
+        }
+        if (!forceOk) {
+          _appendLog(
+            '[launcher] native process-tree termination failed (pid=${proc.pid}); trying direct kill',
+          );
+          proc.kill(ProcessSignal.sigkill);
+        }
         try {
-          await proc.exitCode.timeout(const Duration(seconds: 2));
-        } catch (_) {}
+          await proc.exitCode.timeout(forceStopTimeout);
+          exited = true;
+        } on TimeoutException {
+          exited = false;
+        }
       }
     } else {
       proc.kill(ProcessSignal.sigterm);
       try {
         await proc.exitCode.timeout(gracefulStopTimeout);
+        exited = true;
       } on TimeoutException {
         _appendLog('[launcher] server did not exit in time; sending SIGKILL');
         proc.kill(ProcessSignal.sigkill);
         try {
-          await proc.exitCode.timeout(const Duration(seconds: 2));
-        } catch (_) {}
+          await proc.exitCode.timeout(forceStopTimeout);
+          exited = true;
+        } on TimeoutException {
+          exited = false;
+        }
       }
+    }
+
+    if (!exited) {
+      // Fail closed: never clear `_process` or falsely report `stopped` when
+      // termination failed or timed out, preventing duplicate spawns.
+      _state = ServerRunState.failed;
+      _failureReason =
+          '停止服务端进程失败或超时（PID ${proc.pid} 仍未退出），已阻止重复启动，请在任务管理器中确认并结束该进程。';
+      _appendLog(
+        '[launcher] failed to stop server process (pid=${proc.pid}); refusing to report stopped',
+      );
+      unawaited(
+        proc.exitCode.then((_) {
+          if (!_disposed && identical(_process, proc)) {
+            _clearLogSubs();
+            _process = null;
+            _startedAt = null;
+            if (_manualStopRequested && _state == ServerRunState.failed) {
+              _state = ServerRunState.stopped;
+              _failureReason = null;
+            }
+            notifyListeners();
+          }
+        }),
+      );
+      notifyListeners();
+      return;
     }
 
     _clearLogSubs();

@@ -2,13 +2,11 @@
 
 #include <shellapi.h>
 #include <shlobj.h>
-#include <tlhelp32.h>
 
 #include <flutter/standard_method_codec.h>
 
 #include <algorithm>
 #include <cwctype>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -124,6 +122,36 @@ bool FileExists(const std::wstring& path) {
          (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
+bool QueryProcessIdentity(HANDLE proc,
+                          FILETIME* creation_time,
+                          std::wstring* image_path) {
+  FILETIME exit_time{};
+  FILETIME kernel_time{};
+  FILETIME user_time{};
+  if (!::GetProcessTimes(proc, creation_time, &exit_time, &kernel_time,
+                         &user_time)) {
+    return false;
+  }
+  std::wstring buf(MAX_PATH, L'\0');
+  while (true) {
+    DWORD size = static_cast<DWORD>(buf.size());
+    if (::QueryFullProcessImageNameW(proc, 0, buf.data(), &size)) {
+      buf.resize(size);
+      *image_path = std::move(buf);
+      return true;
+    }
+    if (::GetLastError() != ERROR_INSUFFICIENT_BUFFER || buf.size() >= 32768) {
+      return false;
+    }
+    buf.resize(buf.size() * 2);
+  }
+}
+
+bool SameFileTime(const FILETIME& a, const FILETIME& b) {
+  return a.dwLowDateTime == b.dwLowDateTime &&
+         a.dwHighDateTime == b.dwHighDateTime;
+}
+
 struct CloseWindowEnumContext {
   DWORD target_pid = 0;
   int signaled_count = 0;
@@ -142,50 +170,6 @@ BOOL CALLBACK CloseWindowsForPidProc(HWND hwnd, LPARAM lparam) {
     }
   }
   return TRUE;
-}
-
-void TerminatePidAndDescendants(DWORD root_pid) {
-  if (root_pid == 0) {
-    return;
-  }
-  HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  std::vector<DWORD> ordered_pids;
-  if (snapshot != INVALID_HANDLE_VALUE) {
-    std::vector<std::pair<DWORD, DWORD>> edges;
-    PROCESSENTRY32W entry{};
-    entry.dwSize = sizeof(entry);
-    if (::Process32FirstW(snapshot, &entry)) {
-      do {
-        edges.emplace_back(entry.th32ParentProcessID, entry.th32ProcessID);
-      } while (::Process32NextW(snapshot, &entry));
-    }
-    ::CloseHandle(snapshot);
-
-    std::unordered_set<DWORD> visited;
-    std::vector<DWORD> queue;
-    visited.insert(root_pid);
-    queue.push_back(root_pid);
-    for (size_t idx = 0; idx < queue.size(); ++idx) {
-      DWORD cur = queue[idx];
-      for (const auto& edge : edges) {
-        if (edge.first == cur && visited.insert(edge.second).second) {
-          queue.push_back(edge.second);
-        }
-      }
-    }
-    // Terminate children before parent so no grandchild escapes.
-    ordered_pids.assign(queue.rbegin(), queue.rend());
-  } else {
-    ordered_pids.push_back(root_pid);
-  }
-
-  for (DWORD pid : ordered_pids) {
-    HANDLE proc = ::OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-    if (proc != nullptr) {
-      ::TerminateProcess(proc, 0);
-      ::CloseHandle(proc);
-    }
-  }
 }
 
 }  // namespace
@@ -213,6 +197,7 @@ DesktopBridge::~DesktopBridge() {
   SetPreventSleep(false);
   RemoveTrayIcon();
   CloseServerJobObject();
+  ClearManagedProcessTracking();
   if (tray_icon_ != nullptr) {
     ::DestroyIcon(tray_icon_);
     tray_icon_ = nullptr;
@@ -246,6 +231,7 @@ std::optional<LRESULT> DesktopBridge::HandleMessage(HWND hwnd,
         SetPreventSleep(false);
         RemoveTrayIcon();
         CloseServerJobObject();
+        ClearManagedProcessTracking();
       }
       return 0;
 
@@ -643,6 +629,7 @@ void DesktopBridge::CompleteTermination() {
   SetPreventSleep(false);
   RemoveTrayIcon();
   CloseServerJobObject();
+  ClearManagedProcessTracking();
   if (hwnd_ != nullptr) {
     // Post asynchronously so the current MethodChannel call frame unwinds
     // before WM_CLOSE destroys the window and deletes DesktopBridge.
@@ -678,7 +665,39 @@ std::optional<std::wstring> DesktopBridge::FormatQuotedRunValue(
   return L"\"" + executable_path + L"\"";
 }
 
+// static
+bool DesktopBridge::MatchesExecutableRunValue(
+    const std::wstring& reg_value,
+    const std::wstring& executable_path) {
+  if (reg_value.empty() || executable_path.empty()) {
+    return false;
+  }
+  auto trim_spaces = [](const std::wstring& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == L' ' || s[start] == L'\t')) {
+      ++start;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == L' ' || s[end - 1] == L'\t')) {
+      --end;
+    }
+    return s.substr(start, end - start);
+  };
+
+  std::wstring trimmed = trim_spaces(reg_value);
+  std::wstring extracted = trimmed;
+  if (trimmed.size() >= 2 && trimmed.front() == L'"' &&
+      trimmed.back() == L'"') {
+    extracted = trimmed.substr(1, trimmed.size() - 2);
+  }
+  return ToLowerAscii(extracted) == ToLowerAscii(executable_path);
+}
+
 bool DesktopBridge::IsAutoStartEnabled() const {
+  std::wstring exe_path = GetExecutablePath();
+  if (exe_path.empty()) {
+    return false;
+  }
   DWORD type = 0;
   DWORD byte_size = 0;
   LSTATUS status = ::RegGetValueW(
@@ -697,7 +716,7 @@ bool DesktopBridge::IsAutoStartEnabled() const {
   while (!value.empty() && value.back() == L'\0') {
     value.pop_back();
   }
-  return !value.empty();
+  return MatchesExecutableRunValue(value, exe_path);
 }
 
 bool DesktopBridge::SetAutoStart(bool enabled,
@@ -969,23 +988,98 @@ void DesktopBridge::CloseServerJobObject() {
   }
 }
 
-bool DesktopBridge::AssignProcessToJob(DWORD pid) {
-  if (pid == 0 || !EnsureServerJobObject()) {
+void DesktopBridge::ClearManagedProcessTracking() {
+  if (managed_server_handle_ != nullptr) {
+    ::CloseHandle(managed_server_handle_);
+    managed_server_handle_ = nullptr;
+  }
+  managed_server_pid_ = 0;
+  managed_server_creation_time_ = FILETIME{};
+  managed_server_image_path_.clear();
+}
+
+bool DesktopBridge::IsTrackedProcessAlive() const {
+  if (managed_server_handle_ == nullptr) {
     return false;
   }
-  HANDLE proc =
-      ::OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, pid);
+  DWORD exit_code = 0;
+  return ::GetExitCodeProcess(managed_server_handle_, &exit_code) != FALSE &&
+         exit_code == STILL_ACTIVE;
+}
+
+bool DesktopBridge::IsSameManagedProcess(DWORD pid) const {
+  if (pid == 0 || pid != managed_server_pid_ ||
+      managed_server_handle_ == nullptr) {
+    return false;
+  }
+  if (!IsTrackedProcessAlive()) {
+    return false;
+  }
+  HANDLE probe =
+      ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (probe == nullptr) {
+    return false;
+  }
+  FILETIME ct{};
+  std::wstring img;
+  bool ok = QueryProcessIdentity(probe, &ct, &img) &&
+            SameFileTime(ct, managed_server_creation_time_) &&
+            ToLowerAscii(img) == ToLowerAscii(managed_server_image_path_);
+  ::CloseHandle(probe);
+  return ok;
+}
+
+bool DesktopBridge::AssignProcessToJob(DWORD pid) {
+  if (pid == 0) {
+    return false;
+  }
+  // Ensure a fresh Job Object if the previous tracked process already exited.
+  if (managed_server_handle_ != nullptr && !IsTrackedProcessAlive()) {
+    CloseServerJobObject();
+    ClearManagedProcessTracking();
+  }
+  if (!EnsureServerJobObject()) {
+    return false;
+  }
+  HANDLE proc = ::OpenProcess(
+      PROCESS_SET_QUOTA | PROCESS_TERMINATE |
+          PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+      FALSE, pid);
   if (proc == nullptr) {
     return false;
   }
-  bool ok = ::AssignProcessToJobObject(server_job_, proc) != FALSE;
-  ::CloseHandle(proc);
-  return ok;
+
+  DWORD exit_code = 0;
+  FILETIME creation_time{};
+  std::wstring image_path;
+  bool still_running =
+      ::GetExitCodeProcess(proc, &exit_code) != FALSE &&
+      exit_code == STILL_ACTIVE;
+  if (!still_running ||
+      !QueryProcessIdentity(proc, &creation_time, &image_path)) {
+    ::CloseHandle(proc);
+    return false;
+  }
+
+  if (::AssignProcessToJobObject(server_job_, proc) == FALSE) {
+    ::CloseHandle(proc);
+    return false;
+  }
+
+  ClearManagedProcessTracking();
+  managed_server_pid_ = pid;
+  managed_server_handle_ = proc;  // Retain verified OS handle to defeat PID reuse.
+  managed_server_creation_time_ = creation_time;
+  managed_server_image_path_ = std::move(image_path);
+  return true;
 }
 
 bool DesktopBridge::IsProcessAlive(DWORD pid) const {
   if (pid == 0) {
     return false;
+  }
+  if (pid == managed_server_pid_ && managed_server_handle_ != nullptr) {
+    return IsTrackedProcessAlive();
   }
   HANDLE proc =
       ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -1001,23 +1095,47 @@ bool DesktopBridge::IsProcessAlive(DWORD pid) const {
 }
 
 bool DesktopBridge::TerminateProcessTree(DWORD pid, bool force) {
-  if (pid == 0) {
+  if (pid == 0 || pid != managed_server_pid_) {
     return false;
   }
   if (!force) {
+    if (!IsSameManagedProcess(pid)) {
+      return false;
+    }
     CloseWindowEnumContext ctx{};
     ctx.target_pid = pid;
     ::EnumWindows(CloseWindowsForPidProc, reinterpret_cast<LPARAM>(&ctx));
     return ctx.signaled_count > 0;
   }
 
-  if (server_job_ != nullptr) {
-    ::TerminateJobObject(server_job_, 0);
+  // Already exited: clean up Job Object and tracking without touching any reused PID.
+  if (managed_server_handle_ != nullptr && !IsTrackedProcessAlive()) {
     CloseServerJobObject();
+    ClearManagedProcessTracking();
+    EnsureServerJobObject();
+    return true;
+  }
+
+  // Strictly terminate ONLY our held Job Object; never scan/kill arbitrary PIDs.
+  if (server_job_ == nullptr) {
+    return false;
+  }
+  if (::TerminateJobObject(server_job_, 0) == FALSE) {
+    return false;
+  }
+
+  bool exited = true;
+  if (managed_server_handle_ != nullptr) {
+    DWORD wait_res = ::WaitForSingleObject(managed_server_handle_, 2000);
+    exited = (wait_res == WAIT_OBJECT_0) || !IsTrackedProcessAlive();
+  }
+
+  if (exited) {
+    CloseServerJobObject();
+    ClearManagedProcessTracking();
     EnsureServerJobObject();
   }
-  TerminatePidAndDescendants(pid);
-  return true;
+  return exited;
 }
 
 flutter::EncodableMap DesktopBridge::BuildRuntimeInfo() const {
@@ -1025,7 +1143,7 @@ flutter::EncodableMap DesktopBridge::BuildRuntimeInfo() const {
   std::wstring ffmpeg_path = exe_dir.empty() ? L"" : exe_dir + L"\\bin\\ffmpeg.exe";
 
   std::wstring bundled_python =
-      exe_dir.empty() ? L"" : exe_dir + L"\\server\\venv\\Scripts\\python.exe";
+      exe_dir.empty() ? L"" : exe_dir + L"\\server\\python\\python.exe";
   std::wstring bundled_exe =
       exe_dir.empty() ? L"" : exe_dir + L"\\server\\alldayrec.exe";
   std::wstring server_path =

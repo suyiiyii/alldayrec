@@ -114,8 +114,9 @@ cd launcher
   -Url "<pinned-windows-ffmpeg-zip-url>" `
   -Sha256 "<64-hex-sha256>"
 
-# 2. Build web/ + Flutter Windows Release + standalone uv venv (Scripts\python.exe)
-#    + ffmpeg.exe + self-check + portable ZIP + SHA256SUMS.txt
+# 2. Build web/ + Flutter Windows Release + relocatable standalone Python
+#    (server\python\python.exe + server\site-packages, no pyvenv.cfg)
+#    + ffmpeg.exe + strict relocation self-check + portable ZIP + SHA256SUMS.txt
 #    (Add -BuildInstaller to also build AllDayRec-<ver>-windows-x64-setup.exe via Inno Setup)
 .\scripts\package_windows.ps1 -Mode release
 ```
@@ -128,6 +129,6 @@ For fast local UI-only dev builds where `server/` and `ffmpeg.exe` are already o
 
 ### Windows Runtime & SmartScreen Notes
 
-- **Data & Backups**: `%LOCALAPPDATA%\AllDayRec` (database backups live under `%LOCALAPPDATA%\AllDayRec\backups\`, sanitized logs under `%LOCALAPPDATA%\AllDayRec\logs\launcher-server.log`).
-- **Process Tree Safety**: Managed server processes (`server\venv\Scripts\python.exe -m alldayrec`) are attached to a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, preventing orphan `python.exe` processes on quit or crash.
+- **Data & Logs**: `%LOCALAPPDATA%\AllDayRec` (sanitized logs under `%LOCALAPPDATA%\AllDayRec\logs\launcher-server.log`). Windows updates are performed manually via GitHub Releases (back up `live.db` before upgrading; the launcher never stops a running server when auto-install is unsupported).
+- **Process Tree Safety**: Managed server processes (`server\python\python.exe -m alldayrec`) are bound fail-closed to a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, preventing orphan `python.exe` processes on quit or crash and refusing raw PID kills on reused PIDs.
 - **SmartScreen**: Unsigned open-source builds trigger Windows Defender SmartScreen on first run. Verify `SHA256SUMS.txt` with `Get-FileHash <file> -Algorithm SHA256`, then choose **More info -> Run anyway**.

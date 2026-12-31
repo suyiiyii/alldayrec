@@ -7,10 +7,11 @@
     Bundles:
       1. Flutter Windows Release/Debug runner (`build\windows\x64\runner\<Mode>\`)
       2. Web frontend build (`server\alldayrec\static\dist\index.html`)
-      3. Standalone relocatable Python + uv venv (`server\python` + `server\venv\Scripts\python.exe`)
-         installed from locked `server\uv.lock`
+      3. Relocatable standalone Python base interpreter (`server\python\python.exe`)
+         + bundled `server\site-packages` installed from locked `server\uv.lock`
+         (no build-machine `pyvenv.cfg` absolute paths)
       4. Verified `bin\ffmpeg.exe` (staged via `fetch_ffmpeg_windows.ps1`)
-      5. Third-party license notices + Windows SmartScreen guidance (`SMARTSCREEN_README.txt`)
+      5. Third-party license notices + Windows SmartScreen & manual upgrade guidance (`SMARTSCREEN_README.txt`)
       6. Post-package self-check + SHA256SUMS.txt
 
 .EXAMPLE
@@ -92,7 +93,7 @@ function Invoke-ServerBundle {
 
     Invoke-WebBuild
 
-    Write-Host "==> Building standalone Windows AllDayRec server runtime (Python $PythonVersion, locked uv.lock)..."
+    Write-Host "==> Building relocatable standalone Windows server runtime (Python $PythonVersion, locked uv.lock)..."
     if (Test-Path -LiteralPath $serverDst) {
         Remove-Item -LiteralPath $serverDst -Recurse -Force
     }
@@ -106,12 +107,18 @@ function Invoke-ServerBundle {
         throw "Failed to locate standalone Windows Python $PythonVersion under $pyCache"
     }
 
+    # Copy the standalone base interpreter directly (no venvlauncher.exe / pyvenv.cfg).
     $bundledPy = Join-Path $serverDst "python"
-    $bundledVenv = Join-Path $serverDst "venv"
+    $bundledPyExe = Join-Path $bundledPy "python.exe"
+    $sitePackages = Join-Path $serverDst "site-packages"
     Copy-Item -LiteralPath $pyHome.FullName -Destination $bundledPy -Recurse -Force
+    New-Item -ItemType Directory -Force -Path $sitePackages | Out-Null
 
-    & uv venv --relocatable --python (Join-Path $bundledPy "python.exe") $bundledVenv
-    if ($LASTEXITCODE -ne 0) { throw "uv venv failed ($LASTEXITCODE)" }
+    # Add a relative .pth pointer so direct invocation of server\python\python.exe
+    # also resolves server\site-packages on any machine without absolute paths.
+    $stdlibSite = Join-Path $bundledPy "Lib\site-packages"
+    New-Item -ItemType Directory -Force -Path $stdlibSite | Out-Null
+    "..\..\..\site-packages" | Set-Content -Path (Join-Path $stdlibSite "alldayrec_bundle.pth") -Encoding ASCII
 
     $tempWork = Join-Path ([System.IO.Path]::GetTempPath()) ("alldayrec-win-srv-" + [System.Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $tempWork | Out-Null
@@ -120,40 +127,77 @@ function Invoke-ServerBundle {
         & uv export --project $serverSrc --frozen --no-dev --no-emit-project --no-hashes -o $reqFile
         if ($LASTEXITCODE -ne 0) { throw "uv export failed ($LASTEXITCODE)" }
 
-        $venvPython = Join-Path $bundledVenv "Scripts\python.exe"
-        & uv pip install --python $venvPython --no-cache -r $reqFile
+        & uv pip install --python $bundledPyExe --target $sitePackages --no-cache -r $reqFile
         if ($LASTEXITCODE -ne 0) { throw "uv pip install requirements failed ($LASTEXITCODE)" }
 
-        & uv pip install --python $venvPython --no-cache --no-deps $serverSrc
+        & uv pip install --python $bundledPyExe --target $sitePackages --no-cache --no-deps $serverSrc
         if ($LASTEXITCODE -ne 0) { throw "uv pip install server package failed ($LASTEXITCODE)" }
 
-        # Remove any stray __pycache__ created during installation to keep bundle clean.
+        # Remove any stray __pycache__ and confirm no pyvenv.cfg exists anywhere in the bundle.
         Get-ChildItem -Path $serverDst -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        $staleVenvCfg = Get-ChildItem -Path $serverDst -Recurse -Filter "pyvenv.cfg" -File -ErrorAction SilentlyContinue
+        if ($null -ne $staleVenvCfg) {
+            throw "Unexpected pyvenv.cfg found in portable Windows bundle: $($staleVenvCfg.FullName)"
+        }
 
-        # Relocation self-check: copy to an isolated temp folder and verify `--help` + bundled web UI.
-        Write-Host "==> Verifying relocated standalone server runtime and bundled web assets..."
+        # Strict relocation test: copy server to an isolated directory and temporarily hide
+        # BOTH original build paths ($serverDst and $pyCache) so any hidden dependency on
+        # build-machine paths fails immediately.
+        Write-Host "==> Verifying strict cross-machine relocation (hiding original build paths)..."
         $relocated = Join-Path $tempWork "relocated-server"
         Copy-Item -LiteralPath $serverDst -Destination $relocated -Recurse -Force
-        $relocPython = Join-Path $relocated "venv\Scripts\python.exe"
+        $relocPython = Join-Path $relocated "python\python.exe"
+        $relocSite = Join-Path $relocated "site-packages"
+
+        $hiddenServer = "$serverDst.reloc-check-hidden"
+        $hiddenCache = "$pyCache.reloc-check-hidden"
+        Move-Item -LiteralPath $serverDst -Destination $hiddenServer
+        Move-Item -LiteralPath $pyCache -Destination $hiddenCache
 
         $prevPyHome = $env:PYTHONHOME
+        $prevPyPath = $env:PYTHONPATH
+        $prevNoUserSite = $env:PYTHONNOUSERSITE
         $prevNoBytecode = $env:PYTHONDONTWRITEBYTECODE
         $prevUtf8 = $env:PYTHONUTF8
         try {
             $env:PYTHONHOME = Join-Path $relocated "python"
+            $env:PYTHONPATH = $relocSite
+            $env:PYTHONNOUSERSITE = "1"
             $env:PYTHONDONTWRITEBYTECODE = "1"
             $env:PYTHONUTF8 = "1"
+
             & $relocPython -m alldayrec --help | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "Relocated server --help failed ($LASTEXITCODE)" }
 
-            & $relocPython -c "import pathlib, alldayrec; p = pathlib.Path(alldayrec.__file__).parent / 'static/dist/index.html'; assert p.is_file(), f'missing bundled web index: {p}'"
-            if ($LASTEXITCODE -ne 0) { throw "Relocated bundled web index check failed ($LASTEXITCODE)" }
+            $verifyScript = @'
+import pathlib, sys, alldayrec, uvicorn
+root = pathlib.Path(sys.argv[1]).resolve()
+exe = pathlib.Path(sys.executable).resolve()
+pkg = pathlib.Path(alldayrec.__file__).resolve()
+uv_pkg = pathlib.Path(uvicorn.__file__).resolve()
+web_index = pkg.parent / "static" / "dist" / "index.html"
+assert exe.is_relative_to(root), f"sys.executable escaped relocated root: {exe}"
+assert pkg.is_relative_to(root), f"alldayrec escaped relocated root: {pkg}"
+assert uv_pkg.is_relative_to(root), f"uvicorn escaped relocated root: {uv_pkg}"
+assert web_index.is_file(), f"missing bundled web index: {web_index}"
+print("RELOC_OK", exe, pkg)
+'@
+            & $relocPython -c $verifyScript $relocated
+            if ($LASTEXITCODE -ne 0) { throw "Relocated module/asset isolation check failed ($LASTEXITCODE)" }
         }
         finally {
             $env:PYTHONHOME = $prevPyHome
+            $env:PYTHONPATH = $prevPyPath
+            $env:PYTHONNOUSERSITE = $prevNoUserSite
             $env:PYTHONDONTWRITEBYTECODE = $prevNoBytecode
             $env:PYTHONUTF8 = $prevUtf8
+            if (Test-Path -LiteralPath $hiddenServer) {
+                Move-Item -LiteralPath $hiddenServer -Destination $serverDst
+            }
+            if (Test-Path -LiteralPath $hiddenCache) {
+                Move-Item -LiteralPath $hiddenCache -Destination $pyCache
+            }
         }
     }
     finally {
@@ -167,9 +211,9 @@ function Invoke-ServerBundle {
 function Write-SmartScreenGuide {
     param([Parameter(Mandatory = $true)][string]$StageRoot)
 
-    $guide = @"
-AllDayRec Windows 桌面启动器说明（SmartScreen 与自检）
-====================================================
+    $guide = @'
+AllDayRec Windows 桌面启动器说明（SmartScreen、数据目录与手动升级）
+================================================================
 
 1. Windows SmartScreen 提示说明
    当前开源免费分发版本未使用商业 EV 代码签名证书。
@@ -179,15 +223,17 @@ AllDayRec Windows 桌面启动器说明（SmartScreen 与自检）
      `Get-FileHash <压缩包或安装包> -Algorithm SHA256` 比对一致）；
    - 核对一致后点击「更多信息（More info）」->「仍要运行（Run anyway）」。
 
-2. 数据与备份目录
+2. 数据目录与手动升级说明
    - 默认数据目录：%LOCALAPPDATA%\AllDayRec
-   - 更新前自动数据库备份：%LOCALAPPDATA%\AllDayRec\backups\
    - 脱敏日志：%LOCALAPPDATA%\AllDayRec\logs\launcher-server.log
+   - Windows 当前通过 GitHub Releases 手动升级：升级前请先从系统托盘菜单选择「退出 AllDayRec」，
+     建议手工复制备份 `%LOCALAPPDATA%\AllDayRec\live.db` 与 `tenants.json`，再解压新版便携包
+     或运行新版安装程序覆盖。
 
 3. FFmpeg 定位
    - 启动器优先使用同目录下的 `bin\ffmpeg.exe`；
    - 若为开发裁剪包未内置 `bin\ffmpeg.exe`，会自动回退到系统 PATH 中的 `ffmpeg.exe`。
-"@
+'@
     $guide | Set-Content -Path (Join-Path $StageRoot "SMARTSCREEN_README.txt") -Encoding UTF8
 }
 
@@ -226,14 +272,26 @@ function Invoke-PackageSelfCheck {
     }
 
     if ($ExpectServer) {
-        $py = Join-Path $StageRoot "server\venv\Scripts\python.exe"
+        $py = Join-Path $StageRoot "server\python\python.exe"
+        $site = Join-Path $StageRoot "server\site-packages"
         if (-not (Test-Path -LiteralPath $py -PathType Leaf)) {
-            throw "Self-check failed: missing bundled server\venv\Scripts\python.exe"
+            throw "Self-check failed: missing bundled server\python\python.exe"
+        }
+        if (-not (Test-Path -LiteralPath $site -PathType Container)) {
+            throw "Self-check failed: missing bundled server\site-packages"
+        }
+        $venvCfg = Get-ChildItem -Path (Join-Path $StageRoot "server") -Recurse -Filter "pyvenv.cfg" -File -ErrorAction SilentlyContinue
+        if ($null -ne $venvCfg) {
+            throw "Self-check failed: portable bundle must not contain pyvenv.cfg"
         }
         $prevPyHome = $env:PYTHONHOME
+        $prevPyPath = $env:PYTHONPATH
+        $prevNoUserSite = $env:PYTHONNOUSERSITE
         $prevNoBytecode = $env:PYTHONDONTWRITEBYTECODE
         try {
             $env:PYTHONHOME = Join-Path $StageRoot "server\python"
+            $env:PYTHONPATH = $site
+            $env:PYTHONNOUSERSITE = "1"
             $env:PYTHONDONTWRITEBYTECODE = "1"
             & $py -m alldayrec --help | Out-Null
             if ($LASTEXITCODE -ne 0) {
@@ -242,6 +300,8 @@ function Invoke-PackageSelfCheck {
         }
         finally {
             $env:PYTHONHOME = $prevPyHome
+            $env:PYTHONPATH = $prevPyPath
+            $env:PYTHONNOUSERSITE = $prevNoUserSite
             $env:PYTHONDONTWRITEBYTECODE = $prevNoBytecode
         }
     }
@@ -327,19 +387,23 @@ $ZipHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant
 $ChecksumEntries += "$ZipHash  $ZipName"
 
 if ($BuildInstaller) {
-    $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-    if ($null -eq $iscc) {
+    [string]$isccPath = ""
+    $isccCmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($null -ne $isccCmd) {
+        $isccPath = $isccCmd.Source
+    }
+    else {
         $defaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-        if (Test-Path -LiteralPath $defaultIscc) {
-            $iscc = Get-Item -LiteralPath $defaultIscc
+        if (Test-Path -LiteralPath $defaultIscc -PathType Leaf) {
+            $isccPath = $defaultIscc
         }
     }
-    if ($null -eq $iscc) {
+    if ([string]::IsNullOrWhiteSpace($isccPath)) {
         throw "Inno Setup (ISCC.exe) not found. Install Inno Setup 6 or omit -BuildInstaller to produce the portable ZIP only."
     }
     $issPath = Join-Path $ScriptDir "installer_windows.iss"
-    Write-Host "==> Building Inno Setup installer via $($iscc.FullName)..."
-    & $iscc.FullName "/DMyAppVersion=$Version" "/DMyStageDir=$StageDir" "/DMyOutputDir=$DistDir" $issPath
+    Write-Host "==> Building Inno Setup installer via $isccPath..."
+    & $isccPath "/DMyAppVersion=$Version" "/DMyStageDir=$StageDir" "/DMyOutputDir=$DistDir" $issPath
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC.exe failed ($LASTEXITCODE)"
     }

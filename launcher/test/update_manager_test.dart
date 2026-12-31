@@ -487,13 +487,23 @@ elif mode == "check":
         dataDir: tempDir.path,
       );
       final pairing = PairingController(apiClient: api, host: host);
-      // Wire UpdateManager with NO installer to simulate failure before rollback.
+      // Wire UpdateManager with a failing installer to verify rollback/recovery.
+      final failingInstaller = _FakeUpdateInstaller(
+        onInstall: (_, _) async => throw StateError('simulated install failure'),
+        onRollback: () async {},
+      );
       final ctl = LauncherController(
         host: host,
         supervisor: sup,
         apiClient: api,
         pairingController: pairing,
-        updateManager: UpdateManager(httpClient: mockHttp, platformHint: 'macos'),
+        updateManager: UpdateManager(
+          httpClient: mockHttp,
+          installer: failingInstaller,
+          platformHint: 'macos',
+          healthCheckTimeout: const Duration(milliseconds: 120),
+          healthCheckInterval: const Duration(milliseconds: 20),
+        ),
         settingsStore: LauncherSettingsStore.inDataDir(tempDir.path),
         statusPollInterval: const Duration(hours: 1),
         autoStartServerOnInit: true,
@@ -516,7 +526,7 @@ elif mode == "check":
           htmlUrl: '',
         ),
       );
-      expect(res.outcome, UpdateOutcome.failed);
+      expect(res.outcome, UpdateOutcome.rolledBack);
       // Must NOT remain stuck in `updating`; previous managed server is restored!
       expect(sup.state, isNot(ServerRunState.updating));
       expect(sup.state, ServerRunState.running);
@@ -538,6 +548,75 @@ elif mode == "check":
       expect(blocked.outcome, UpdateOutcome.failed);
       expect(blocked.message, contains('外部'));
       expect(sup.state, ServerRunState.externalRunning);
+    });
+
+    test('Windows without auto-installer never stops running server when applyConfirmedUpdate is invoked (P1-4)', () async {
+      final mockHttp = MockClient((req) async {
+        if (req.url.path == '/api/health') return http.Response('{"ok": true}', 200);
+        if (req.url.path == '/api/status') return http.Response('{}', 200);
+        return http.Response('', 404);
+      });
+      final api = ServerApiClient(httpClient: mockHttp, tokenReader: _NoTok());
+      final host = HeadlessDesktopHost(
+        runtimeInfo: DesktopRuntimeInfo(
+          platform: 'windows',
+          osVersion: 'Windows 11',
+          bundlePath: r'C:\Program Files\AllDayRec',
+          bundledFfmpegPath: '',
+          bundledServerPath: '',
+          defaultDataDir: tempDir.path,
+        ),
+      );
+      final launcher = _DummyLauncher();
+      final sup = ServerSupervisor(
+        portProbe: _StaticProbe(PortProbeResult.free),
+        processLauncher: launcher,
+        commandResolver: ServerCommandResolver(),
+        healthCheck: (_) async => true,
+        dataDir: tempDir.path,
+      );
+      final pairing = PairingController(apiClient: api, host: host);
+      final ctl = LauncherController(
+        host: host,
+        supervisor: sup,
+        apiClient: api,
+        pairingController: pairing,
+        updateManager: UpdateManager(
+          httpClient: mockHttp,
+          installer: null,
+          platformHint: 'windows',
+        ),
+        settingsStore: LauncherSettingsStore.inDataDir(tempDir.path),
+        statusPollInterval: const Duration(hours: 1),
+        autoStartServerOnInit: true,
+      );
+      addTearDown(() async {
+        ctl.dispose();
+        pairing.dispose();
+        sup.dispose();
+        await host.dispose();
+      });
+
+      await ctl.initialize();
+      expect(ctl.supportsAutoUpdate, isFalse);
+      expect(sup.state, ServerRunState.running);
+      expect(launcher.starts, 1);
+
+      final res = await ctl.applyConfirmedUpdate(
+        const ReleaseInfo(
+          tagName: 'launcher-v0.2.0',
+          version: '0.2.0',
+          notes: '',
+          htmlUrl: 'https://github.com/suyiiyii/alldayrec/releases/tag/launcher-v0.2.0',
+        ),
+      );
+
+      expect(res.outcome, UpdateOutcome.failed);
+      expect(res.message, contains('未中断'));
+      // Server was NEVER stopped or restarted!
+      expect(sup.state, ServerRunState.running);
+      expect(launcher.starts, 1);
+      expect(sup.pid, 3001);
     });
   });
 }

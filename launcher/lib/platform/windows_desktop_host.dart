@@ -49,6 +49,24 @@ class WindowsHostUtils {
     return '"$executablePath"';
   }
 
+  /// Returns true iff [regValue] from `HKCU\...\Run` matches [executablePath]
+  /// (quoted or unquoted, case-insensitive). Moved portable folders return false
+  /// so the UI reflects reality and allows re-registering the new location.
+  static bool isRegistryRunValueForExecutable(
+    String regValue,
+    String executablePath,
+  ) {
+    final trimmed = regValue.trim();
+    if (trimmed.isEmpty || executablePath.isEmpty) return false;
+    var extracted = trimmed;
+    if (trimmed.length >= 2 &&
+        trimmed.startsWith('"') &&
+        trimmed.endsWith('"')) {
+      extracted = trimmed.substring(1, trimmed.length - 1);
+    }
+    return extracted.toLowerCase() == executablePath.toLowerCase();
+  }
+
   static final RegExp _forbiddenEncodedChars = RegExp(
     r'%(?:00|0a|0d|22|27|3c|3e|5c|60|7c)',
     caseSensitive: false,
@@ -478,8 +496,7 @@ class WindowsDesktopHost extends DesktopHost {
       // Fall through to default Windows paths.
     }
     final exeDir = p.dirname(Platform.resolvedExecutable);
-    final bundledPython =
-        p.join(exeDir, 'server', 'venv', 'Scripts', 'python.exe');
+    final bundledPython = p.join(exeDir, 'server', 'python', 'python.exe');
     final bundledExe = p.join(exeDir, 'server', 'alldayrec.exe');
     final bundledServer =
         File(bundledPython).existsSync() ? bundledPython : bundledExe;

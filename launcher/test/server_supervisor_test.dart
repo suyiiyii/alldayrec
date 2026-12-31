@@ -24,10 +24,11 @@ class FakePortProbe implements PortProbe {
 }
 
 class FakeManagedProcess implements ManagedProcess {
-  FakeManagedProcess({this.pid = 4242});
+  FakeManagedProcess({this.pid = 4242, this.ignoreKill = false});
 
   @override
   final int pid;
+  final bool ignoreKill;
 
   final StreamController<String> _stdout = StreamController<String>.broadcast();
   final StreamController<String> _stderr = StreamController<String>.broadcast();
@@ -57,8 +58,10 @@ class FakeManagedProcess implements ManagedProcess {
   @override
   bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
     signals.add(signal);
-    completeExit(0);
-    return true;
+    if (!ignoreKill) {
+      completeExit(0);
+    }
+    return !ignoreKill;
   }
 }
 
@@ -436,17 +439,17 @@ void main() {
   });
 
   group('Windows command resolution, process tree hooks & auth error precision', () {
-    test('resolves bundled Windows Scripts/python.exe, ffmpeg.exe, PYTHONHOME and case-preserved Path', () {
+    test('resolves relocatable standalone server/python/python.exe + site-packages without pyvenv.cfg (P1-1)', () {
       final resolver = ServerCommandResolver(
         isWindows: true,
         bundledPythonPath:
-            r'C:\Program Files\AllDayRec\server\venv\Scripts\python.exe',
+            r'C:\Program Files\AllDayRec\server\python\python.exe',
         bundledFfmpegPath: r'C:\Program Files\AllDayRec\bin\ffmpeg.exe',
         fileExists: (path) =>
-            path ==
-                r'C:\Program Files\AllDayRec\server\venv\Scripts\python.exe' ||
+            path == r'C:\Program Files\AllDayRec\server\python\python.exe' ||
             path == r'C:\Program Files\AllDayRec\bin\ffmpeg.exe',
-        dirExists: (path) => path == r'C:\Program Files\AllDayRec\server\python',
+        dirExists: (path) =>
+            path == r'C:\Program Files\AllDayRec\server\site-packages',
         environment: const <String, String>{
           'Path': r'C:\Windows\System32',
           'LOCALAPPDATA': r'C:\Users\demo\AppData\Local',
@@ -460,24 +463,136 @@ void main() {
 
       expect(
         spec.executable,
-        r'C:\Program Files\AllDayRec\server\venv\Scripts\python.exe',
+        r'C:\Program Files\AllDayRec\server\python\python.exe',
       );
       expect(spec.arguments, ['-m', 'alldayrec', '--port', '8770']);
       expect(spec.environment['DATA_DIR'], r'C:\Users\demo\AppData\Local\AllDayRec');
       expect(spec.environment['PYTHONDONTWRITEBYTECODE'], '1');
       expect(spec.environment['PYTHONUTF8'], '1');
-      expect(spec.environment['VIRTUAL_ENV'], r'C:\Program Files\AllDayRec\server\venv');
+      expect(spec.environment['PYTHONNOUSERSITE'], '1');
       expect(spec.environment['PYTHONHOME'], r'C:\Program Files\AllDayRec\server\python');
+      expect(
+        spec.environment['PYTHONPATH'],
+        r'C:\Program Files\AllDayRec\server\site-packages',
+      );
+      expect(spec.environment.containsKey('VIRTUAL_ENV'), isFalse);
       // Must update existing `Path` key on Windows without creating a duplicate `PATH`.
       expect(spec.environment.containsKey('PATH'), isFalse);
       expect(
         spec.environment['Path'],
         allOf(
           contains(r'C:\Program Files\AllDayRec\bin;'),
-          contains(r'C:\Program Files\AllDayRec\server\venv\Scripts;'),
+          contains(r'C:\Program Files\AllDayRec\server\python;'),
           endsWith(r'C:\Windows\System32'),
         ),
       );
+    });
+
+    test('fails closed and terminates child immediately when Job Object attachment fails (P1-2)', () async {
+      for (final throwError in [false, true]) {
+        late FakeManagedProcess proc;
+        final sup = ServerSupervisor(
+          portProbe: FakePortProbe(PortProbeResult.free),
+          processLauncher: FakeProcessLauncher((_, _) {
+            proc = FakeManagedProcess(pid: 6150);
+            return proc;
+          }),
+          commandResolver: ServerCommandResolver(),
+          healthCheck: (_) async => true,
+          dataDir: tempDir.path,
+          requireProcessAttachment: true,
+          onProcessStarted: (_) async {
+            if (throwError) throw StateError('job bind error');
+            return false;
+          },
+        );
+        addTearDown(sup.dispose);
+
+        await sup.start();
+
+        expect(sup.state, ServerRunState.failed);
+        expect(sup.pid, isNull);
+        expect(sup.failureReason, contains('Job Object'));
+        expect(proc.signals, contains(ProcessSignal.sigkill));
+      }
+    });
+
+    test('cleans up child when stop() arrives during async Job Object attachment (P1-2)', () async {
+      final attachGate = Completer<bool>();
+      final terminated = <({int pid, bool force})>[];
+      late FakeManagedProcess proc;
+      final sup = ServerSupervisor(
+        portProbe: FakePortProbe(PortProbeResult.free),
+        processLauncher: FakeProcessLauncher((_, _) {
+          proc = FakeManagedProcess(pid: 6151);
+          return proc;
+        }),
+        commandResolver: ServerCommandResolver(),
+        healthCheck: (_) async => true,
+        dataDir: tempDir.path,
+        requireProcessAttachment: true,
+        onProcessStarted: (_) => attachGate.future,
+        terminateProcessTree: (pid, {bool force = false}) async {
+          terminated.add((pid: pid, force: force));
+          if (force) {
+            proc.completeExit(0);
+            return true;
+          }
+          return false;
+        },
+      );
+      addTearDown(sup.dispose);
+
+      final startFuture = sup.start();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      final stopFuture = sup.stop();
+      attachGate.complete(true);
+      await Future.wait([startFuture, stopFuture]);
+
+      expect(sup.state, ServerRunState.stopped);
+      expect(sup.pid, isNull);
+      expect(terminated.any((t) => t.pid == 6151 && t.force), isTrue);
+    });
+
+    test('refuses to report stopped or respawn duplicate when force-stop fails/times out (P1-3)', () async {
+      late FakeManagedProcess stuckProc;
+      final launcher = FakeProcessLauncher((_, _) {
+        stuckProc = FakeManagedProcess(pid: 6200, ignoreKill: true);
+        return stuckProc;
+      });
+      final sup = ServerSupervisor(
+        portProbe: FakePortProbe(PortProbeResult.free),
+        processLauncher: launcher,
+        commandResolver: ServerCommandResolver(),
+        healthCheck: (_) async => true,
+        dataDir: tempDir.path,
+        gracefulStopTimeout: const Duration(milliseconds: 30),
+        forceStopTimeout: const Duration(milliseconds: 40),
+        terminateProcessTree: (pid, {bool force = false}) async => false,
+      );
+      addTearDown(sup.dispose);
+
+      await sup.start();
+      expect(sup.state, ServerRunState.running);
+
+      await sup.stop();
+      expect(sup.state, ServerRunState.failed);
+      expect(sup.hasStuckProcess, isTrue);
+      expect(sup.pid, 6200);
+      expect(sup.failureReason, contains('停止服务端进程失败或超时'));
+
+      // Refuses duplicate spawn while stuck process is still held.
+      await sup.start();
+      expect(launcher.specs.length, 1);
+      expect(sup.state, ServerRunState.failed);
+      expect(sup.pid, 6200);
+
+      // Once the stuck process eventually exits, state recovers cleanly.
+      stuckProc.completeExit(0);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(sup.hasStuckProcess, isFalse);
+      expect(sup.pid, isNull);
+      expect(sup.state, ServerRunState.stopped);
     });
 
     test('parses quoted Windows custom command with spaces without shell splitting', () {

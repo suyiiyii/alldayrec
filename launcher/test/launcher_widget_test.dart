@@ -12,6 +12,7 @@ import 'package:alldayrec_launcher/services/port_probe.dart';
 import 'package:alldayrec_launcher/services/server_api_client.dart';
 import 'package:alldayrec_launcher/services/server_supervisor.dart';
 import 'package:alldayrec_launcher/services/update_manager.dart';
+import 'package:alldayrec_launcher/ui/update_dialog.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -488,6 +489,99 @@ void main() {
     }
     expect(host.autoStartEnabled, isTrue);
     expect(host.trayHistory.last.autoStartEnabled, isTrue);
+  });
+
+  testWidgets('Windows UpdateDialog hides auto-apply button and links GitHub Release without stopping server (P1-4)',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(640, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final mockHttp = MockClient((req) async {
+      if (req.url.path == '/api/health') return http.Response('{"ok": true}', 200);
+      if (req.url.path == '/api/status') return http.Response('{}', 200);
+      return http.Response('', 404);
+    });
+    final host = HeadlessDesktopHost(
+      runtimeInfo: DesktopRuntimeInfo(
+        platform: 'windows',
+        osVersion: 'Windows 11',
+        bundlePath: r'C:\Program Files\AllDayRec',
+        bundledFfmpegPath: '',
+        bundledServerPath: '',
+        defaultDataDir: tempDir.path,
+      ),
+    );
+    final apiClient = ServerApiClient(
+      httpClient: mockHttp,
+      tokenReader: _NoTokenReader(),
+    );
+    final supervisor = ServerSupervisor(
+      portProbe: _StubPortProbe(PortProbeResult.free),
+      processLauncher: _StubLauncher(),
+      commandResolver: ServerCommandResolver(),
+      healthProbe: apiClient.probeHealth,
+      dataDir: tempDir.path,
+    );
+    final pairing = PairingController(apiClient: apiClient, host: host);
+    final controller = LauncherController(
+      host: host,
+      supervisor: supervisor,
+      apiClient: apiClient,
+      pairingController: pairing,
+      updateManager: UpdateManager(
+        httpClient: mockHttp,
+        installer: null,
+        platformHint: 'windows',
+      ),
+      settingsStore: LauncherSettingsStore.inDataDir(tempDir.path),
+      statusPollInterval: const Duration(hours: 1),
+      autoStartServerOnInit: true,
+    );
+    addTearDown(() async {
+      controller.dispose();
+      pairing.dispose();
+      supervisor.dispose();
+      await host.dispose();
+    });
+
+    await tester.runAsync(() => controller.initialize());
+    const releaseUrl =
+        'https://github.com/suyiiyii/alldayrec/releases/tag/launcher-v0.2.0';
+    final initial = UpdateResult(
+      outcome: UpdateOutcome.updateAvailable,
+      currentVersion: '0.1.0',
+      targetVersion: '0.2.0',
+      release: const ReleaseInfo(
+        tagName: 'launcher-v0.2.0',
+        version: '0.2.0',
+        notes: 'Windows support',
+        htmlUrl: releaseUrl,
+      ),
+      message: '发现启动器新版本 0.2.0（当前 0.1.0）',
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: UpdateDialog(
+            controller: controller,
+            initialResult: initial,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byKey(const Key('btn-apply-update')), findsNothing);
+    expect(find.text('备份并更新'), findsNothing);
+    expect(find.byKey(const Key('btn-open-release')), findsOneWidget);
+    expect(find.textContaining('手动升级说明'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('btn-open-release')));
+    await tester.pump();
+    expect(host.openedUrls.map((u) => u.toString()), [releaseUrl]);
+    expect(supervisor.state, ServerRunState.running);
   });
 }
 

@@ -25,7 +25,7 @@ Future<void> main() async {
   final apiClient = ServerApiClient();
   final portProbe = LocalPortProbe();
   final bundledPythonPath = Platform.isWindows && runtime.bundlePath.isNotEmpty
-      ? p.join(runtime.bundlePath, 'server', 'venv', 'Scripts', 'python.exe')
+      ? p.join(runtime.bundlePath, 'server', 'python', 'python.exe')
       : '';
   final resolver = ServerCommandResolver(
     bundledServerPath: runtime.bundledServerPath,
@@ -39,6 +39,7 @@ Future<void> main() async {
     healthProbe: apiClient.probeHealth,
     dataDir: runtime.defaultDataDir,
     onProcessStarted: Platform.isWindows ? host.attachManagedProcess : null,
+    requireProcessAttachment: Platform.isWindows,
     terminateProcessTree:
         Platform.isWindows ? host.terminateManagedProcessTree : null,
   );

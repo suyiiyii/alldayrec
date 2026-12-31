@@ -42,9 +42,11 @@ class _UpdateDialogState extends State<UpdateDialog> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final release = _result.release;
-    final canApply = !_running &&
+    final supportsAuto = widget.controller.supportsAutoUpdate;
+    final isUpdateAvailable = !_running &&
         _result.outcome == UpdateOutcome.updateAvailable &&
         release != null;
+    final canApply = supportsAuto && isUpdateAvailable;
 
     return AlertDialog(
       title: const Row(
@@ -75,9 +77,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
                 style: theme.textTheme.bodySmall,
               ),
             ],
-            if (!_running &&
-                _result.outcome == UpdateOutcome.updateAvailable &&
-                release != null) ...[
+            if (isUpdateAvailable) ...[
               const SizedBox(height: 12),
               Container(
                 width: double.infinity,
@@ -88,7 +88,9 @@ class _UpdateDialogState extends State<UpdateDialog> {
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(
-                  '安全保障：更新前会自动备份 live.db 数据库与配置文件。如果安装或启动后健康检查失败，将自动回滚到原版本并恢复数据库。',
+                  supportsAuto
+                      ? '安全保障：更新前会自动备份 live.db 数据库与配置文件。如果安装或启动后健康检查失败，将自动回滚到原版本并恢复数据库。'
+                      : '手动升级说明：当前平台暂不支持应用内自动替换。请点击下方「打开 GitHub Release」下载新版本压缩包或安装程序，先从系统托盘退出启动器后再升级（数据保存在本地数据目录，升级前建议先手动备份 live.db）。',
                   style: theme.textTheme.bodySmall,
                 ),
               ),
@@ -126,19 +128,30 @@ class _UpdateDialogState extends State<UpdateDialog> {
       ),
       actions: [
         if (release != null && release.htmlUrl.isNotEmpty)
-          TextButton(
-            onPressed: _running
-                ? null
-                : () => widget.controller.host
-                    .openUrl(Uri.parse(release.htmlUrl)),
-            child: const Text('打开 GitHub Release'),
-          ),
+          supportsAuto
+              ? TextButton(
+                  key: const Key('btn-open-release'),
+                  onPressed: _running
+                      ? null
+                      : () => widget.controller.host
+                          .openUrl(Uri.parse(release.htmlUrl)),
+                  child: const Text('打开 GitHub Release'),
+                )
+              : FilledButton(
+                  key: const Key('btn-open-release'),
+                  onPressed: _running
+                      ? null
+                      : () => widget.controller.host
+                          .openUrl(Uri.parse(release.htmlUrl)),
+                  child: const Text('打开 GitHub Release'),
+                ),
         TextButton(
           onPressed: _running ? null : () => Navigator.of(context).pop(),
           child: const Text('关闭'),
         ),
         if (canApply)
           FilledButton(
+            key: const Key('btn-apply-update'),
             onPressed: () => _confirmAndApply(release),
             child: const Text('备份并更新'),
           ),

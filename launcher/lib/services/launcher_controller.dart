@@ -69,6 +69,7 @@ class LauncherController extends ChangeNotifier {
   bool get initialized => _initialized;
   bool get checkingUpdate => _checkingUpdate;
   bool get applyingUpdate => _applyingUpdate;
+  bool get supportsAutoUpdate => updateManager.supportsAutoInstall;
   UpdateResult? get lastUpdateResult => _lastUpdateResult;
   String? get bannerNotice => _bannerNotice;
 
@@ -167,6 +168,12 @@ class LauncherController extends ChangeNotifier {
     }
     if (supervisor.state.isManagedActive) {
       await supervisor.stop();
+      if (supervisor.hasStuckProcess) {
+        _bannerNotice = supervisor.failureReason;
+        await _syncPlatformState();
+        notifyListeners();
+        return;
+      }
       await pairingController.clearAll();
       _status = const ServerStatusSnapshot();
     }
@@ -308,9 +315,24 @@ class LauncherController extends ChangeNotifier {
   }
 
   /// Executes update ONLY after user explicitly confirms in the dialog.
+  /// - Refuses before stopping the server when the platform has no auto-installer (P1-4).
   /// - Refuses hot-copying DB when an external 8770 server is running (P1-3).
   /// - Guarantees supervisor NEVER remains trapped in `updating` on failure (P1-1).
   Future<UpdateResult> applyConfirmedUpdate(ReleaseInfo release) async {
+    if (!updateManager.supportsAutoInstall) {
+      final unsupported = UpdateResult(
+        outcome: UpdateOutcome.failed,
+        currentVersion: launcherVersion,
+        targetVersion: release.version,
+        release: release,
+        message: '当前平台暂不支持应用内自动更新，请点击「打开 GitHub Release」手动下载安装（当前服务未中断）。',
+      );
+      _lastUpdateResult = unsupported;
+      _bannerNotice = unsupported.message;
+      notifyListeners();
+      return unsupported;
+    }
+
     if (supervisor.state == ServerRunState.externalRunning) {
       final blocked = UpdateResult(
         outcome: UpdateOutcome.failed,

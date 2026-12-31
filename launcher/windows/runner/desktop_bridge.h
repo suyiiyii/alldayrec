@@ -49,6 +49,12 @@ class DesktopBridge {
   static std::optional<std::wstring> FormatQuotedRunValue(
       const std::wstring& executable_path);
 
+  // Returns true iff a HKCU\...\Run registry value matches |executable_path|
+  // (quoted or unquoted, case-insensitive). Stale paths from moved portable
+  // folders return false.
+  static bool MatchesExecutableRunValue(const std::wstring& reg_value,
+                                        const std::wstring& executable_path);
+
  private:
   void HandleMethodCall(
       const flutter::MethodCall<flutter::EncodableValue>& call,
@@ -88,6 +94,9 @@ class DesktopBridge {
   // Job Object & Windows process tree helpers
   bool EnsureServerJobObject();
   void CloseServerJobObject();
+  void ClearManagedProcessTracking();
+  bool IsTrackedProcessAlive() const;
+  bool IsSameManagedProcess(DWORD pid) const;
   bool AssignProcessToJob(DWORD pid);
   bool IsProcessAlive(DWORD pid) const;
   bool TerminateProcessTree(DWORD pid, bool force);
@@ -111,6 +120,10 @@ class DesktopBridge {
   bool prevent_sleep_active_ = false;
 
   HANDLE server_job_ = nullptr;
+  DWORD managed_server_pid_ = 0;
+  HANDLE managed_server_handle_ = nullptr;
+  FILETIME managed_server_creation_time_{};
+  std::wstring managed_server_image_path_;
 
   // Cached tray state from Dart TraySnapshot
   std::wstring tray_status_label_ = L"已停止";
