@@ -11,11 +11,9 @@ const folderCopies = -2;
 bool lowStorage(int? bytes) =>
     bytes != null && bytes >= 0 && bytes < 1000000000;
 
-Future<Map?> recordingCopies(bool? legacy) async {
+Future<Map?> recordingCopies() async {
   try {
-    return await _channel.invokeMapMethod('recordingCopies', {
-      'legacy': legacy,
-    });
+    return await _channel.invokeMapMethod('recordingCopies');
   } on MissingPluginException {
     return null;
   }
@@ -83,14 +81,13 @@ Future<int?> chooseCopies(
 }
 
 class RecordingCopiesTile extends StatefulWidget {
-  const RecordingCopiesTile({super.key, required this.legacy});
-  final bool? legacy;
+  const RecordingCopiesTile({super.key});
   @override
   State<RecordingCopiesTile> createState() => _RecordingCopiesTileState();
 }
 
 class _RecordingCopiesTileState extends State<RecordingCopiesTile> {
-  late int days = widget.legacy == false ? 0 : 3;
+  int days = 3;
   bool failed = false, busy = false;
 
   @override
@@ -101,7 +98,7 @@ class _RecordingCopiesTileState extends State<RecordingCopiesTile> {
 
   Future<void> _read() async {
     try {
-      final state = await recordingCopies(widget.legacy);
+      final state = await recordingCopies();
       if (mounted && state != null) {
         setState(() {
           days = state['days'] as int;
@@ -118,7 +115,28 @@ class _RecordingCopiesTileState extends State<RecordingCopiesTile> {
     final l = AppLocalizations.of(context);
     try {
       if (retry) {
-        if (await _channel.invokeMethod<bool>('retryCopies') != true) {
+        if (days == 0) {
+          final confirmed = await showDialog<bool>(
+            context: context,
+            builder: (dialog) => AlertDialog(
+              title: Text(l.copiesRemoveTitle),
+              content: Text(l.copiesConfirmRemoval),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialog),
+                  child: Text(l.cancel),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(dialog, true),
+                  child: Text(l.copiesRemove),
+                ),
+              ],
+            ),
+          );
+          if (!mounted || confirmed != true) return;
+        }
+        if (await _channel.invokeMethod<bool>('retryCopies', {'days': days}) !=
+            true) {
           throw PlatformException(code: 'folder');
         }
         await _read();
@@ -129,12 +147,18 @@ class _RecordingCopiesTileState extends State<RecordingCopiesTile> {
     } on PlatformException {
       if (mounted) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(l.copiesFailed)));
+            .showSnackBar(SnackBar(content: Text(_recovery(l))));
       }
     } finally {
       if (mounted) setState(() => busy = false);
     }
   }
+
+  String _recovery(AppLocalizations l) => switch (days) {
+    folderCopies => l.copiesRetryFolder,
+    0 => l.copiesRetryOff,
+    _ => l.copiesRetryLocal,
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -150,13 +174,12 @@ class _RecordingCopiesTileState extends State<RecordingCopiesTile> {
         ),
         if (failed)
           ListTile(
-            title: Text(l.copiesFailed),
-            trailing: days == folderCopies
-                ? TextButton(
-                    onPressed: busy ? null : () => _change(retry: true),
-                    child: Text(l.retry),
-                  )
-                : null,
+            title: Text(l.copiesTemporary),
+            subtitle: Text(_recovery(l)),
+            trailing: TextButton(
+              onPressed: busy ? null : () => _change(retry: true),
+              child: Text(l.retry),
+            ),
           ),
       ],
     );

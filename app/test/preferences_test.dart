@@ -105,7 +105,7 @@ void main() {
     int? saved;
     native = (call) {
       if (call.method == 'recordingCopies') {
-        expect(call.arguments['legacy'], true);
+        expect(call.arguments, isNull);
         return {'days': saved ?? -1, 'prompt': saved == null, 'free': 999999999};
       }
       if (call.method == 'setRecordingCopies') {

@@ -33,7 +33,6 @@ class Recorder {
     String? uploadToken,
     String? accountId,
     required String device,
-    required bool archive,
     required String source,
     required Map<String, int> slices,
   }) {
@@ -48,7 +47,6 @@ class Recorder {
       if (separated.isNotEmpty) 'uploadToken': separated,
       if (accountId != null && accountId.isNotEmpty) 'accountId': accountId,
       'device': device,
-      'archive': archive,
       'source': source,
       ...slices,
     });

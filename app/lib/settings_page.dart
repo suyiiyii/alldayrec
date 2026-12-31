@@ -175,7 +175,7 @@ class _SettingsPageState extends State<SettingsPage> {
         ListTile(title: Text(title), subtitle: sub == null ? null : Text(sub), trailing: next, onTap: () => widget.onWeb(title, path));
     return ListView(padding: const EdgeInsets.fromLTRB(16, 0, 16, 32), children: [
       groupCard(context, l.recordingSection, [
-        RecordingCopiesTile(legacy: widget.settings.legacyArchive),
+        const RecordingCopiesTile(),
       ]),
       groupCard(context, l.summariesAndAi, [
       Padding(

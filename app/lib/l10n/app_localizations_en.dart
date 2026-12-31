@@ -823,7 +823,32 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get copiesFailed =>
-      'Some copies remain in the app. Choose a writable folder in Settings, then retry.';
+      'Some uploaded recordings are stored temporarily. Retry in Settings.';
+
+  @override
+  String get copiesTemporary => 'Temporary copies';
+
+  @override
+  String get copiesConfirmRemoval =>
+      'Only these temporary copies will be removed. Your server already has them. Pending uploads will stay on this phone.';
+
+  @override
+  String get copiesRetryLocal =>
+      'Free up space, then retry saving these copies on this phone.';
+
+  @override
+  String get copiesRetryFolder =>
+      'Check folder access or choose another folder, then retry.';
+
+  @override
+  String get copiesRetryOff =>
+      'Keeping copies is off. Retry to remove only the temporary copies already received by your server.';
+
+  @override
+  String get copiesRemoveTitle => 'Remove temporary copies?';
+
+  @override
+  String get copiesRemove => 'Remove copies';
 
   @override
   String get copiesLow =>

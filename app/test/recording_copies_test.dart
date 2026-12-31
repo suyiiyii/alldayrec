@@ -25,7 +25,7 @@ void main() {
     expect(localServer('http://127.0.0.1'), isFalse);
   });
 
-  Future<BuildContext> open(WidgetTester tester, {bool? legacy}) async {
+  Future<BuildContext> open(WidgetTester tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -34,7 +34,7 @@ void main() {
         locale: const Locale('en'),
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
-        home: Scaffold(body: RecordingCopiesTile(legacy: legacy)),
+        home: Scaffold(body: const RecordingCopiesTile()),
       ),
     );
     await tester.pumpAndSettle();
@@ -82,16 +82,55 @@ void main() {
       await tester.tap(find.text(l.retry));
       await tester.pumpAndSettle();
       expect(failed, isFalse);
-      expect(find.text(l.copiesFailed), findsNothing);
+      expect(find.text(l.copiesTemporary), findsNothing);
     },
   );
+
+  for (final days in [3, 30, -1, 0]) {
+    testWidgets('temporary copies can be resolved with policy $days', (
+      tester,
+    ) async {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var retries = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'recordingCopies') {
+          return {'days': days, 'failed': retries == 0};
+        }
+        expect(call.method, 'retryCopies');
+        expect(call.arguments['days'], days);
+        retries++;
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final context = await open(tester);
+      final l = AppLocalizations.of(context);
+      expect(
+        find.text(days == 0 ? l.copiesRetryOff : l.copiesRetryLocal),
+        findsOneWidget,
+      );
+      await tester.tap(find.text(l.retry));
+      await tester.pumpAndSettle();
+      if (days == 0) {
+        expect(find.text(l.copiesConfirmRemoval), findsOneWidget);
+        await tester.tap(find.text(l.cancel));
+        await tester.pumpAndSettle();
+        expect(retries, 0);
+        await tester.tap(find.text(l.retry));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(l.copiesRemove));
+        await tester.pumpAndSettle();
+      }
+      expect(retries, 1);
+      expect(find.text(l.copiesTemporary), findsNothing);
+    });
+  }
 
   testWidgets('legacy choice, ENOSPC and the unknown bootloader warning', (
     tester,
   ) async {
-    final context = await open(tester, legacy: false);
+    final context = await open(tester);
     final l = AppLocalizations.of(context);
-    expect(find.text(l.copiesOff), findsOneWidget);
+    expect(find.text(l.copiesThree), findsOneWidget);
     expect(nativeText(context, 'ENOSPC'), l.copiesFull);
     final choice = chooseCopies(context, -1, upgrade: true);
     await tester.pumpAndSettle();

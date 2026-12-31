@@ -188,11 +188,11 @@ void main() {
       uploadToken: 'up-1',
       accountId: 'user-1',
       device: 'TestPhone',
-      archive: true,
       source: 'mic',
       slices: defaultSlices,
     );
     expect(calls.last.method, 'start');
+    expect((calls.last.arguments as Map).containsKey('archive'), isFalse);
     expect((calls.last.arguments as Map)['token'], 'up-1');
     expect((calls.last.arguments as Map)['uploadToken'], 'up-1');
     expect((calls.last.arguments as Map)['accountId'], 'user-1');
@@ -797,7 +797,7 @@ void main() {
     await host.syncRecorder(settings);
     expect(calls, hasLength(1));
     expect(() => Recorder.start(server: a.server, token: a.accessToken, accountId: 'a',
-        device: 'phone', archive: false, source: 'mic', slices: {}), throwsA(isA<PlatformException>()));
+        device: 'phone', source: 'mic', slices: {}), throwsA(isA<PlatformException>()));
     expect(calls, hasLength(1));
   });
 

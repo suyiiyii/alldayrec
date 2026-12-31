@@ -796,7 +796,28 @@ class AppLocalizationsZh extends AppLocalizations {
   String get copiesProvider => '只在所选位置保留，不自动清理。';
 
   @override
-  String get copiesFailed => '部分录音暂存在 App 内。请在设置中选择可写的文件夹，再重试保存。';
+  String get copiesFailed => '部分已上传录音暂存在 App 内，请到设置中重试。';
+
+  @override
+  String get copiesTemporary => '暂存的录音副本';
+
+  @override
+  String get copiesConfirmRemoval => '仅移除服务器已确认收到的暂存副本。待上传的录音会保留在手机上。';
+
+  @override
+  String get copiesRetryLocal => '请释放空间后重试，将暂存副本保存到本机。';
+
+  @override
+  String get copiesRetryFolder => '请检查文件夹权限或重新选择文件夹，再重试保存。';
+
+  @override
+  String get copiesRetryOff => '已关闭保留。点重试可移除暂存副本，只处理服务器已确认收到的录音。';
+
+  @override
+  String get copiesRemoveTitle => '移除暂存副本？';
+
+  @override
+  String get copiesRemove => '移除副本';
 
   @override
   String get copiesLow => '手机剩余空间不足 1 GB。请尽快腾出空间，以免录音中断。';

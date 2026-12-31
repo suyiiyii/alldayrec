@@ -1524,7 +1524,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       final s = settings!;
       final slices = await Slices.fetch(s, stillCurrent: current) ?? await Slices.cached();
       if (!current()) return l.connectionRequired;
-      await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, accountId: _sessions.accountId, device: s.device, archive: s.archive, source: s.source,
+      await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, accountId: _sessions.accountId, device: s.device, source: s.source,
           slices: slices);
       return null;
     } on PlatformException catch (e) {
@@ -1610,12 +1610,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     _checkingStorage = true;
     final generation = _sessionGen;
     try {
-      final state = await recordingCopies(settings?.legacyArchive);
+      final state = await recordingCopies();
       if (!mounted || generation != _sessionGen || state == null) return;
       final l = AppLocalizations.of(context);
       final low = lowStorage(state['free'] as int?), failed = state['failed'] == true;
-      if (low && !_low) _showSnack(l.copiesLow);
-      if (failed && !_failedCopy) _showSnack(l.copiesFailed);
+      final warnings = [if (low && !_low) l.copiesLow, if (failed && !_failedCopy) l.copiesFailed];
+      if (warnings.isNotEmpty) _showSnack(warnings.join(' '));
       _low = low;
       _failedCopy = failed;
       if (state['prompt'] == true && _prompted != generation && ModalRoute.of(context)?.isCurrent == true) {

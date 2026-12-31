@@ -43,7 +43,7 @@ The app's own logs go only to the server you connect to, so that you can look in
 
 In Settings, “Keep recordings on the phone” defaults to 3 days from server confirmation. Choose Off, 3 days, 30 days or Forever. The app periodically removes expired copies while running. Off stays off on upgrade and affects future confirmations only. Existing users who kept copies choose before cleanup. Older copies get at least the selected period from that choice.
 
-The app does not use iCloud Drive by default. If you choose iCloud Drive or another location in iOS Files or select a folder on Android, new confirmed copies stay only there. Your provider may sync them under its own privacy and storage rules. The app never cleans that folder. If saving fails, the app keeps the copies internally. Choose a writable folder in Settings and retry. Audio the server cannot decode stays separately in the app.
+The app does not use iCloud Drive by default. If you choose iCloud Drive or another location in iOS Files or select a folder on Android, new confirmed copies stay only there. Your provider may sync them under its own privacy and storage rules. The app never cleans that folder. If saving fails, the app keeps the copies internally. Retry in Settings to save them to the selected folder or switch to local storage before retrying. With Off selected, removing temporary copies requires tapping Retry and confirming. Audio the server cannot decode stays separately in the app.
 
 When paired with an optional recorder hardware device (recorder bean), the app attempts to delete each file from the device after the server confirms complete receipt. If confirmation or deletion fails, the file may remain on the recorder.
 

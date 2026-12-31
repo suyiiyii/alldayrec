@@ -1481,8 +1481,50 @@ abstract class AppLocalizations {
   /// No description provided for @copiesFailed.
   ///
   /// In zh, this message translates to:
-  /// **'部分录音暂存在 App 内。请在设置中选择可写的文件夹，再重试保存。'**
+  /// **'部分已上传录音暂存在 App 内，请到设置中重试。'**
   String get copiesFailed;
+
+  /// No description provided for @copiesTemporary.
+  ///
+  /// In zh, this message translates to:
+  /// **'暂存的录音副本'**
+  String get copiesTemporary;
+
+  /// No description provided for @copiesConfirmRemoval.
+  ///
+  /// In zh, this message translates to:
+  /// **'仅移除服务器已确认收到的暂存副本。待上传的录音会保留在手机上。'**
+  String get copiesConfirmRemoval;
+
+  /// No description provided for @copiesRetryLocal.
+  ///
+  /// In zh, this message translates to:
+  /// **'请释放空间后重试，将暂存副本保存到本机。'**
+  String get copiesRetryLocal;
+
+  /// No description provided for @copiesRetryFolder.
+  ///
+  /// In zh, this message translates to:
+  /// **'请检查文件夹权限或重新选择文件夹，再重试保存。'**
+  String get copiesRetryFolder;
+
+  /// No description provided for @copiesRetryOff.
+  ///
+  /// In zh, this message translates to:
+  /// **'已关闭保留。点重试可移除暂存副本，只处理服务器已确认收到的录音。'**
+  String get copiesRetryOff;
+
+  /// No description provided for @copiesRemoveTitle.
+  ///
+  /// In zh, this message translates to:
+  /// **'移除暂存副本？'**
+  String get copiesRemoveTitle;
+
+  /// No description provided for @copiesRemove.
+  ///
+  /// In zh, this message translates to:
+  /// **'移除副本'**
+  String get copiesRemove;
 
   /// No description provided for @copiesLow.
   ///
