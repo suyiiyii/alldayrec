@@ -765,6 +765,56 @@ class AppLocalizationsZh extends AppLocalizations {
       '打开后在对话定稿生成有效总结时，锁屏、灵动岛和通知将静默展示最新对话标题、说话人与摘要；无说话或无有效分析时完全不显示。关闭后立即收起并隐藏';
 
   @override
+  String get copiesOff => '不保留';
+
+  @override
+  String get copiesThree => '3 天';
+
+  @override
+  String get copiesThirty => '30 天';
+
+  @override
+  String get copiesForever => '一直保留';
+
+  @override
+  String get copiesExternal => '已选文件夹 · 长期保留';
+
+  @override
+  String get copiesAfterAck => '从服务器确认收到时起算。待上传的录音不会清理。';
+
+  @override
+  String get copiesUpgrade =>
+      '以前的副本一直保留。请选择保留时间。选 3 天或 30 天后，旧副本也会从今天起倒计时清理。待上传的录音不受影响。';
+
+  @override
+  String get copiesPick => '选择长期保存文件夹';
+
+  @override
+  String get copiesFiles => '可选 iCloud 云盘。只在所选位置保留，不自动清理。';
+
+  @override
+  String get copiesProvider => '只在所选位置保留，不自动清理。';
+
+  @override
+  String get copiesFailed => '部分录音暂存在 App 内。请在设置中选择可写的文件夹，再重试保存。';
+
+  @override
+  String get copiesLow => '手机剩余空间不足 1 GB。请尽快腾出空间，以免录音中断。';
+
+  @override
+  String get copiesFull => '录音写入失败。请腾出空间后重新开始录音。待上传录音已保留。';
+
+  @override
+  String get dfuUsbRequired => '当前引导程序版本需通过 USB 更新';
+
+  @override
+  String get dfuBootUnknown =>
+      '无法读取引导程序版本。0.6.0 的蓝牙更新可能卡在 0%，只能用 USB 恢复。建议取消并通过 USB 更新。';
+
+  @override
+  String get localNetworkDenied => '请在系统设置中允许附近设备权限，以连接局域网服务器。';
+
+  @override
   String get keepRecordings => '本地保留录音';
 
   @override
@@ -1293,7 +1343,7 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get noteRejected => '服务端无法解码一块，已丢弃';
+  String get noteRejected => '服务端无法解码，已在手机上单独保留';
 
   @override
   String noteUploadFailed(Object detail) {

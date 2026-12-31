@@ -788,6 +788,63 @@ class AppLocalizationsEn extends AppLocalizations {
       'On: silently shows the latest finalized conversation title, speakers, and summary on the lock screen, Dynamic Island, and notification when analysis is available; stays hidden when there is no speech or summary. Off: immediately hides and dismisses it';
 
   @override
+  String get copiesOff => 'Off';
+
+  @override
+  String get copiesThree => '3 days';
+
+  @override
+  String get copiesThirty => '30 days';
+
+  @override
+  String get copiesForever => 'Forever';
+
+  @override
+  String get copiesExternal => 'Selected folder · Forever';
+
+  @override
+  String get copiesAfterAck =>
+      'Time starts when your server confirms receipt. Pending recordings stay on this phone.';
+
+  @override
+  String get copiesUpgrade =>
+      'Choose how long to keep recordings. With 3 or 30 days, existing copies also expire from today. Pending uploads are safe.';
+
+  @override
+  String get copiesPick => 'Choose a folder';
+
+  @override
+  String get copiesFiles =>
+      'Includes iCloud Drive. Keep copies only there, without automatic cleanup.';
+
+  @override
+  String get copiesProvider =>
+      'Keep copies only there, without automatic cleanup.';
+
+  @override
+  String get copiesFailed =>
+      'Some copies remain in the app. Choose a writable folder in Settings, then retry.';
+
+  @override
+  String get copiesLow =>
+      'Less than 1 GB free. Free up space soon to keep recording.';
+
+  @override
+  String get copiesFull =>
+      'Could not save audio. Free up space and restart recording. Pending uploads are safe.';
+
+  @override
+  String get dfuUsbRequired => 'This bootloader requires a USB update.';
+
+  @override
+  String get dfuBootUnknown =>
+      'Unknown bootloader. Bluetooth updates on 0.6.0 may stall at 0% and require USB recovery. Cancel and use USB if unsure.';
+
+  @override
+  String get localNetworkDenied =>
+      'Allow Nearby devices in system settings to connect to a local server.';
+
+  @override
   String get keepRecordings => 'Keep recordings on the phone';
 
   @override
@@ -1352,7 +1409,7 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get noteRejected => 'The server could not decode a piece: dropped';
+  String get noteRejected => 'Undecodable audio kept separately on this phone';
 
   @override
   String noteUploadFailed(Object detail) {

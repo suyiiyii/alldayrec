@@ -394,6 +394,9 @@ int pauseLeftMin(Map status) {
 /// RecorderService.kt and Recorder.swift, Dfu.kt and DfuRun.swift), in words in the app's language. Anything else is a
 /// system's or a library's own message, shown as it is. managed: signed in with a managed account, no code to scan.
 String nativeText(BuildContext context, Object? v, {bool managed = false}) {
+  if (v is String && (v.contains('ENOSPC') || v.contains('No space left on device') || v == 'storageFull')) {
+    return AppLocalizations.of(context).copiesFull;
+  }
   if (v is! Map) return '${v ?? ''}';
   final l = AppLocalizations.of(context), detail = '${v['detail'] ?? ''}';
   String time(String key) => TimeOfDay.fromDateTime(DateTime.fromMillisecondsSinceEpoch(v[key] as int)).format(context);
@@ -459,6 +462,8 @@ String nativeText(BuildContext context, Object? v, {bool managed = false}) {
     'dfuStarting' => l.dfuStarting,
     'dfuProgress' => l.dfuProgress(v['pct'], (v['kbps'] as num).toStringAsFixed(1)),
     'dfuDone' => l.dfuDone,
+    'dfuUsbRequired' => l.dfuUsbRequired,
+    'dfuBootUnknown' => l.dfuBootUnknown,
     'dfuAborted' => l.dfuAborted,
     'dfuFailed' => l.dfuFailed(v['why'] == null ? detail : nativeText(context, {'code': v['why'], 'detail': v['detail']})),
     'dfuNoBluetooth' => l.dfuNoBluetooth,

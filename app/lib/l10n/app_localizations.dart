@@ -1418,6 +1418,102 @@ abstract class AppLocalizations {
   /// **'打开后在对话定稿生成有效总结时，锁屏、灵动岛和通知将静默展示最新对话标题、说话人与摘要；无说话或无有效分析时完全不显示。关闭后立即收起并隐藏'**
   String get lockScreenTalkHelp;
 
+  /// No description provided for @copiesOff.
+  ///
+  /// In zh, this message translates to:
+  /// **'不保留'**
+  String get copiesOff;
+
+  /// No description provided for @copiesThree.
+  ///
+  /// In zh, this message translates to:
+  /// **'3 天'**
+  String get copiesThree;
+
+  /// No description provided for @copiesThirty.
+  ///
+  /// In zh, this message translates to:
+  /// **'30 天'**
+  String get copiesThirty;
+
+  /// No description provided for @copiesForever.
+  ///
+  /// In zh, this message translates to:
+  /// **'一直保留'**
+  String get copiesForever;
+
+  /// No description provided for @copiesExternal.
+  ///
+  /// In zh, this message translates to:
+  /// **'已选文件夹 · 长期保留'**
+  String get copiesExternal;
+
+  /// No description provided for @copiesAfterAck.
+  ///
+  /// In zh, this message translates to:
+  /// **'从服务器确认收到时起算。待上传的录音不会清理。'**
+  String get copiesAfterAck;
+
+  /// No description provided for @copiesUpgrade.
+  ///
+  /// In zh, this message translates to:
+  /// **'以前的副本一直保留。请选择保留时间。选 3 天或 30 天后，旧副本也会从今天起倒计时清理。待上传的录音不受影响。'**
+  String get copiesUpgrade;
+
+  /// No description provided for @copiesPick.
+  ///
+  /// In zh, this message translates to:
+  /// **'选择长期保存文件夹'**
+  String get copiesPick;
+
+  /// No description provided for @copiesFiles.
+  ///
+  /// In zh, this message translates to:
+  /// **'可选 iCloud 云盘。只在所选位置保留，不自动清理。'**
+  String get copiesFiles;
+
+  /// No description provided for @copiesProvider.
+  ///
+  /// In zh, this message translates to:
+  /// **'只在所选位置保留，不自动清理。'**
+  String get copiesProvider;
+
+  /// No description provided for @copiesFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'部分录音暂存在 App 内。请在设置中选择可写的文件夹，再重试保存。'**
+  String get copiesFailed;
+
+  /// No description provided for @copiesLow.
+  ///
+  /// In zh, this message translates to:
+  /// **'手机剩余空间不足 1 GB。请尽快腾出空间，以免录音中断。'**
+  String get copiesLow;
+
+  /// No description provided for @copiesFull.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音写入失败。请腾出空间后重新开始录音。待上传录音已保留。'**
+  String get copiesFull;
+
+  /// No description provided for @dfuUsbRequired.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前引导程序版本需通过 USB 更新'**
+  String get dfuUsbRequired;
+
+  /// No description provided for @dfuBootUnknown.
+  ///
+  /// In zh, this message translates to:
+  /// **'无法读取引导程序版本。0.6.0 的蓝牙更新可能卡在 0%，只能用 USB 恢复。建议取消并通过 USB 更新。'**
+  String get dfuBootUnknown;
+
+  /// No description provided for @localNetworkDenied.
+  ///
+  /// In zh, this message translates to:
+  /// **'请在系统设置中允许附近设备权限，以连接局域网服务器。'**
+  String get localNetworkDenied;
+
   /// No description provided for @keepRecordings.
   ///
   /// In zh, this message translates to:
@@ -2309,7 +2405,7 @@ abstract class AppLocalizations {
   /// No description provided for @noteRejected.
   ///
   /// In zh, this message translates to:
-  /// **'服务端无法解码一块，已丢弃'**
+  /// **'服务端无法解码，已在手机上单独保留'**
   String get noteRejected;
 
   /// No description provided for @noteUploadFailed.

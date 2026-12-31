@@ -3,6 +3,7 @@
 // recorder's last updates (/api/upgrades).
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -27,6 +28,7 @@ enum DfuConfirmAction { cancel, start, forceLowBattery }
 /// an explicit second confirmation ([DfuConfirmAction.forceLowBattery]) when the firmware model matches.
 Future<DfuConfirmAction> showDfuConfirmDialog(
   BuildContext context, {
+  bool unknownBoot = false,
   required String model,
   required String? currentFw,
   required Map firmware,
@@ -65,6 +67,7 @@ Future<DfuConfirmAction> showDfuConfirmDialog(
           line(same ? Icons.check_circle_rounded : Icons.block_rounded,
               same ? l.modelMatches(model) : l.modelMismatch(model, '${firmware['model']}'),
               same ? Colors.green.shade600 : cs.error),
+          if (unknownBoot) line(Icons.warning_amber_rounded, l.dfuBootUnknown, cs.error),
           if (!chargeAnomaly) line(Icons.usb_off_rounded, l.unplugUsbFirst),
           line(tooLow || chargeAnomaly ? Icons.battery_alert_rounded : Icons.battery_charging_full_rounded, batteryLine,
               tooLow || chargeAnomaly || lowWarn ? cs.error : null),
@@ -222,7 +225,10 @@ class _FirmwarePageState extends State<FirmwarePage> {
     final mv = linked ? (hw['mv'] as num?)?.toInt() : null;
     final charge = linked ? hw['charge'] as String? : null;
     final l = AppLocalizations.of(context);
-    final action = await _confirm(m, battery, mv: mv, charge: charge);
+    final unknownBoot = Platform.isAndroid && r['bootloader'] == null;
+    if (Platform.isAndroid && r['bootloader'] == '0.6.0') return;
+    final action = await showDfuConfirmDialog(context, model: widget.model, currentFw: fw,
+        firmware: m, battery: battery, mv: mv, charge: charge, unknownBoot: unknownBoot);
     if (action == DfuConfirmAction.cancel) return;
     final allowLowBattery = action == DfuConfirmAction.forceLowBattery;
     setState(() { busy = true; note = l.downloadingFirmware; });
@@ -235,6 +241,7 @@ class _FirmwarePageState extends State<FirmwarePage> {
       await Recorder.withoutLink(() => _ch.invokeMethod('dfu', {
         'model': m['model'], 'zip': res.bodyBytes, 'sha256': m['sha256'], 'version': m['version'],
         'battery': battery, 'mv': mv, 'charge': charge, 'allowLowBattery': allowLowBattery,
+        'unknownBootConfirmed': unknownBoot,
       }));
     } on PlatformException catch (e) {
       if (mounted) note = platformText(context, e);
@@ -243,9 +250,6 @@ class _FirmwarePageState extends State<FirmwarePage> {
     }
     if (mounted) setState(() => busy = false);
   }
-
-  Future<DfuConfirmAction> _confirm(Map m, int? battery, {int? mv, String? charge}) =>
-      showDfuConfirmDialog(context, model: widget.model, currentFw: fw, firmware: m, battery: battery, mv: mv, charge: charge);
 
   static String _when(String? iso) => iso == null ? '—' : iso.replaceFirst('T', ' ').padRight(16).substring(0, 16).trim();
 
@@ -270,7 +274,8 @@ class _FirmwarePageState extends State<FirmwarePage> {
     // LR-P1's bootloader (nice!nano 0.6.0) erases the firmware when the transfer starts, and a reset midway leaves it
     // in USB-only update mode: a failed Bluetooth update always ends on USB (10-05), so it is updated over USB only
     // (LR-P2, the same board kept for tests with bootloader 0.10.0, keeps the button: its updates are the test)
-    final usbOnly = widget.model == 'LR-P1';
+    final blockedBoot = Platform.isAndroid && r['bootloader'] == '0.6.0';
+    final usbOnly = blockedBoot || widget.model == 'LR-P1';
     final (String chip, Color chipColor, IconData chipIcon) = versions == null && versionsError == null
         ? (l.checking, cs.outline, Icons.hourglass_empty_rounded)
         : canUpdate
@@ -316,7 +321,7 @@ class _FirmwarePageState extends State<FirmwarePage> {
             for (final s in [?note, ?dfu]) Padding(padding: const EdgeInsets.only(top: 8), child: Text(s)),
             const SizedBox(height: 8),
             if (usbOnly)
-              Text(l.lrP1UsbOnly, style: small)
+              Text(blockedBoot ? l.dfuUsbRequired : l.lrP1UsbOnly, style: small)
             else if (canUpdate)
               FilledButton.icon(
                 onPressed: wait ? null : _update,

@@ -346,7 +346,6 @@ void main() {
         body: SettingsPage(
           settings: settings,
           version: '1',
-          onKeepRecordings: (_) async {},
           onCheckUpdate: () {},
           onWeb: (title, path) => pages.add((title, path)),
           privacyExtra: const Text('region', key: Key('extra')),
@@ -443,7 +442,7 @@ void main() {
       locale: const Locale('en'),
       home: Scaffold(
         body: SettingsPage(key: const ValueKey('old_server'), settings: settings, adapter: SelfHostedAuthAdapter(),
-            version: '1', onKeepRecordings: (_) async {}, onCheckUpdate: () {}, onWeb: (_, _) {},
+            version: '1', onCheckUpdate: () {}, onWeb: (_, _) {},
             onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: oldApi),
       ),
     ));
