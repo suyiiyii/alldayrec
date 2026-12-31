@@ -36,7 +36,7 @@ AllDayRec is MIT-licensed ([LICENSE](LICENSE)). The parts below come from others
 - **nRF Connect SDK** v2.7.0 (`sdk-nrf`: LicenseRef-Nordic-5-Clause, for use with Nordic Semiconductor devices only; the firmware runs on the nRF52840) and **Zephyr** (Apache-2.0), for `firmware/devkit` and `firmware/selftest`.
 - **ESP-IDF** (Apache-2.0), for `firmware/blerelay`.
 - **ListenAI ARCS SDK** `arcs_mini` mini-v3.1.0 and its toolchain, for `firmware/arcs-mini3`: `arcs-sdk/` is Apache-2.0, the other modules carry their own LICENSE files.
-- The Python, npm, Flutter, Gradle and Swift packages in the lockfiles, each under its own license (MIT, BSD or Apache-2.0 for the server and web dependencies), among them Nordic's Android and iOS DFU libraries (BSD-3-Clause). On Android, `mobile_scanner` pulls in Google ML Kit, under Google's terms.
+- The Python, npm, Flutter, Gradle and Swift packages in the lockfiles, each under its own license (MIT, BSD or Apache-2.0 for the server and web dependencies), among them Nordic's Android and iOS DFU libraries (BSD-3-Clause). Android sign-in QR scanning uses [CameraX](https://developer.android.com/media/camera/camerax) and [ZXing Core](https://github.com/zxing/zxing/tree/zxing-3.5.4/core) ([Apache-2.0](app/licenses/AndroidQR.txt)). CameraX camera-core 1.6.1 also includes [libyuv](https://chromium.googlesource.com/libyuv/libyuv/) ([BSD-3-Clause](app/licenses/AndroidQR.txt)).
 
 Firmware binaries (UF2 or DFU zip) contain Opus and the nRF Connect SDK: distribute them with the Opus notice above and the Nordic license.
 

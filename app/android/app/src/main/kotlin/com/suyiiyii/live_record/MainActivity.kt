@@ -119,8 +119,28 @@ class MainActivity : FlutterActivity() {
         super.onDestroy()
     }
 
+    private var cameraPermission: MethodChannel.Result? = null
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 4) {
+            cameraPermission?.success(granted(Manifest.permission.CAMERA))
+            cameraPermission = null
+        }
+    }
+
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
+        registerQrScanner(this, engine) { result ->
+            when {
+                granted(Manifest.permission.CAMERA) -> result.success(true)
+                cameraPermission != null -> result.success(false)
+                else -> {
+                    cameraPermission = result
+                    requestPermissions(arrayOf(Manifest.permission.CAMERA), 4)
+                }
+            }
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)  // the page is meant to be watched
         DeviceLog.start(this, "打开界面")
         val ch = MethodChannel(engine.dartExecutor.binaryMessenger, "live_record/recorder")

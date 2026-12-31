@@ -45,6 +45,7 @@ import UserNotifications
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    QrScanner.register(with: engineBridge.pluginRegistry.registrar(forPlugin: "QrScanner")!)
     Recorder.register(engineBridge.pluginRegistry.registrar(forPlugin: "Recorder")!.messenger())
   }
 }

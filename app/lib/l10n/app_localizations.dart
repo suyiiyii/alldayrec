@@ -1610,6 +1610,12 @@ abstract class AppLocalizations {
   /// **'从相册选择'**
   String get pickFromAlbum;
 
+  /// No description provided for @qrCameraUnavailable.
+  ///
+  /// In zh, this message translates to:
+  /// **'相机不可用。请在系统设置中检查相机权限，或从相册选图。'**
+  String get qrCameraUnavailable;
+
   /// No description provided for @noQrInPhoto.
   ///
   /// In zh, this message translates to:

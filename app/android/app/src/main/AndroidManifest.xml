@@ -1,4 +1,4 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
         <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- the WebView's getUserMedia (问 AI's hold-to-talk) opens no microphone without it: "Requires MODIFY_AUDIO_SETTINGS and RECORD_AUDIO" -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
@@ -30,6 +30,8 @@
         android:usesCleartextTraffic="true"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
+        <!-- Skip image_picker's Play Services backport request. AndroidX falls back to the system file picker. -->
+        <service android:name="com.google.android.gms.metadata.ModuleDependencies" tools:node="remove" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

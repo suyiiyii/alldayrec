@@ -870,6 +870,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get pickFromAlbum => '从相册选择';
 
   @override
+  String get qrCameraUnavailable => '相机不可用。请在系统设置中检查相机权限，或从相册选图。';
+
+  @override
   String get noQrInPhoto => '图片里没找到二维码';
 
   @override
