@@ -639,11 +639,13 @@ void main() {
   testWidgets('An upgrade from a managed account to a build without one drops it and connects to a self-hosted server', (tester) async {
     SharedPreferences.setMockInitialValues({'auth_mode': 'managed', 'server': 'https://managed.invalid', 'glance': true});
     final accountCalls = <Map>[];
+    final opened = <String>[];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
         (call) async {
       if (call.method == 'deviceName') return 'TestPhone';
       if (call.method == 'version') return '1.9.0+190';
       if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
+      if (call.method == 'open') opened.add((call.arguments as Map)['url'] as String);
       if (call.method == 'account') accountCalls.add(Map.of(call.arguments as Map));
       return null;
     });
@@ -661,9 +663,21 @@ void main() {
     // the native side leaves the old account's queue instead of uploading to it
     expect(accountCalls.single, {'server': '', 'token': ''});
 
+    // someone without a server gets a way on
+    for (final link in ['View demo', 'Setup guide']) {
+      await tester.ensureVisible(find.text(link));
+      await tester.tap(find.text(link));
+    }
+    expect(opened, [
+      'https://suyiiyii.github.io/alldayrec/demo/',
+      'https://suyiiyii.github.io/alldayrec/en/tutorial/first-run.html',
+    ]);
+
     final fields = find.byType(TextField);
+    await tester.ensureVisible(fields.at(0));
     await tester.enterText(fields.at(0), 'https://self.invalid');
     await tester.enterText(fields.at(1), 'own-token');
+    await tester.ensureVisible(find.widgetWithText(FilledButton, 'Connect'));
     await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
@@ -712,6 +726,7 @@ void main() {
     expect(find.byKey(const Key('empty_switch_to_managed_button')), findsOneWidget);
 
     // Switch back to managed sign-in.
+    await tester.ensureVisible(find.byKey(const Key('empty_switch_to_managed_button')));
     await tester.tap(find.byKey(const Key('empty_switch_to_managed_button')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('fake_managed_sign_in')), findsOneWidget);

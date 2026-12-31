@@ -727,6 +727,29 @@ class AppLocalizationsZh extends AppLocalizations {
   String get scanToSignIn => '扫码连接';
 
   @override
+  String get connectIntro =>
+      'AllDayRec 把日常对话录下来，整理成文字、摘要和待办。它是开源软件，需要先有一台自己的服务器，录音传到那里保存。';
+
+  @override
+  String get scanHint => '在服务器网页打开「连接手机」，即可显示二维码。';
+
+  @override
+  String get noServerYet => '还没有服务器？';
+
+  @override
+  String get viewDemo => '先看演示';
+
+  @override
+  String get setupGuide => '搭建教程';
+
+  @override
+  String get demoUrl => 'https://suyiiyii.github.io/alldayrec/demo/';
+
+  @override
+  String get setupGuideUrl =>
+      'https://suyiiyii.github.io/alldayrec/tutorial/first-run.html';
+
+  @override
   String get deviceName => '设备名';
 
   @override

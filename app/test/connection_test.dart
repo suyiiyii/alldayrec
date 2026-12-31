@@ -109,6 +109,7 @@ void main() {
       expect(find.textContaining('Uploads paused'), findsOneWidget);
       expect(calls, isNot(contains('upload')));
       expect(calls, isNot(contains('start')));
+      await tester.ensureVisible(find.text('Connect'));
       await tester.tap(find.text('Connect'));
       await tester.pumpAndSettle();
       expect(find.textContaining('Enter a valid HTTP'), findsOneWidget);
@@ -118,6 +119,7 @@ void main() {
         'http://localhost:8770/',
       );
       await tester.enterText(find.byType(TextField).last, 'test');
+      await tester.ensureVisible(find.text('Connect'));
       await tester.tap(find.text('Connect'));
       await tester.pumpAndSettle();
       expect(find.byType(NavigationBar), findsOneWidget);
