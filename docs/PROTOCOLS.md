@@ -448,7 +448,7 @@
 
 当前代码假设型号段不含连字符（`LR-[A-Z0-9]+`），只能匹配 `LR-P3-XXXX`、`LR-N6-XXXX`，会过滤掉型号内部含连字符的名称（如 `LR-N6-2022-XXXX`）。固件端命名逻辑位于 `firmware/devkit/src/transport.c`（`lr_set_name`）：将 `CONFIG_LR_NAME_PREFIX` 与芯片身份地址末两字节大写十六进制拼接为 `<model>-<4位HEX>`；广播包携带型号短名，扫描响应携带完整名。
 
-- **固件 31 B 传统广播包前提（重要）**：实盘核对 `firmware/devkit/src/transport.c:235–239`，`bt_ad[]` 中 Flags（3 B）与 128-bit 服务 UUID（18 B）已占 21 B，传统 BLE 广播包（上限 31 B）扣除 2 B AD 头后，**仅余最多 8 字节**给 `BT_DATA_NAME_SHORTENED`。因此 10 字节型号名（如 `LR-N6-2022`）无法直接塞入当前 `bt_ad`——固件上板使用长型号名时，须约定**广播包放 ≤ 8 字节缩写（如 `LR-N6`），扫描响应放完整名（如 `LR-N6-2022-XXXX`）**。**单改 App 端正则不自动保证固件把长型号名直接写入 `CONFIG_LR_NAME_PREFIX` 即可正常广播。**
+- **固件 31 B 传统广播包前提（重要）**：实盘核对 `firmware/devkit/src/transport.c:235–239`，`bt_ad[]` 中 Flags（3 B）与 128-bit 服务 UUID（18 B）已占 21 B，传统 BLE 广播包（上限 31 B）扣除 2 B AD 头后，**仅余最多 8 字节**给 `BT_DATA_NAME_SHORTENED`。因此 10 字节型号名（如 `LR-N6-2022`）无法直接塞入当前 `bt_ad`——固件上板使用长型号名时，须约定**广播包放 ≤ 8 字节缩写（如 `LR-N6`），且广播缩写的末段不得是 4 位 hex**（保证 iOS 收到符合完整名正则的名字即可认定来自扫描响应），**扫描响应放完整名（如 `LR-N6-2022-XXXX`）**。**单改 App 端正则不自动保证固件把长型号名直接写入 `CONFIG_LR_NAME_PREFIX` 即可正常广播。**
 
 ### 4.2 放宽后的统一正则与 4 处实现位置
 
@@ -457,19 +457,18 @@
 - **关键歧义消解与防误合并/防误绑定原则（`LR-N6-2022` 陷阱）**：
   型号内部末尾段本身可能是 4 位十六进制字符（例如 `LR-N6-2022` 中的 `2022` 正好满足 `[0-9A-F]{4}`），甚至极端情况下某台设备的蓝牙地址后缀也恰巧为 `2022`（完整名 `LR-N6-2022-2022`）。**统一原则：已确认完整名优先；歧义未消除时按外设唯一标识分行，暂不按名合并、暂不按名绑定。**
   - **Android（`Ble.kt`）**：拥有真实 BLE 地址末两字节后缀 `addrSuffix = address.takeLast(5).replace(":", "").uppercase()`。在 `fullName(names, address)` 中：
-    1. 若扫描响应已到达（完整名字段明确存在），优先采用扫描响应中的完整名；
-    2. 否则，优先选出匹配完整名正则**且以 `-$addrSuffix` 结尾**的候选；注意若同时存在更长的匹配项（例如 `LR-N6-2022-2022` 与 `LR-N6-2022`），取**最长**项以避免地址后缀恰为 `2022` 时截断；
-    3. 若仅收到无扫描响应的广播短名且不以 `-$addrSuffix` 结尾，按短名拼接 `-$addrSuffix`（如 `LR-N6-2022` → `LR-N6-2022-A1B2`）；
-    4. 若该短名末段恰与 `addrSuffix` 相同而尚无扫描响应证实，标记为「完整名未确认（`fullNameConfirmed = false`）」。
-  - **iOS（`Ble.swift`）**：无 MAC 地址；在 `name(names)` 中从所有匹配完整名正则的候选中取**最长**者（当广播名 `LR-N6-2022` 与完整名 `LR-N6-2022-A1B2` 同在 `names` 中时，完整名必胜），否则回退取匹配短名正则的最长项。当仅收到可能与型号段撞车的 4 位 hex 结尾广播名且尚未收到扫描响应完整名时，同样保留 `fullNameConfirmed = false`。
-  - **扫描列表合并与绑定（`add_recorder_page.dart` 等）**：`mergeNearby` 仅在设备已确认完整名（`fullNameConfirmed` 为真，或单段型号已带 4 位 hex 尾号）时才允许按 `name` 跨扫描合并行；**歧义未消除（未拿到扫描响应确认完整名）时，必须按外设唯一标识（Android MAC / iOS `peripheral.identifier`）独立成行，且暂不按名发起绑定**，防止不同硬件误合并或绑定错名。
+    1. 若扫描响应已到达（完整名字段明确存在），优先采用扫描响应中的完整名，置 `fullNameConfirmed = true`；
+    2. 否则，优先选出匹配完整名正则**且以 `-$addrSuffix` 结尾**的候选（若同时存在多个匹配项取最长者），若来自扫描响应或已验证完整名则置 `fullNameConfirmed = true`；
+    3. 若仅收到无扫描响应的广播短名，按短名拼接 `-$addrSuffix`（如 `LR-N6-2022` → `LR-N6-2022-A1B2`）；**凡是用短名拼出来的名字，一律 `fullNameConfirmed = false`，只用于显示和匹配已绑定的旧设备，不用于按名合并或新绑定**。
+  - **iOS（`Ble.swift`）**：无 MAC 地址；在 `name(names)` 中从所有匹配完整名正则的候选中取**最长**者（因 §4.1 约定广播缩写末段不得为 4 位 hex，凡命中完整名正则即可认定来自扫描响应，置 `fullNameConfirmed = true`），否则回退取匹配短名正则的最长项并置 `fullNameConfirmed = false`。
+  - **扫描列表合并与绑定（`add_recorder_page.dart` 等）**：`mergeNearby` **仅在 `fullNameConfirmed == true`** 时才允许按 `name` 跨扫描合并行；**未确认完整名（`fullNameConfirmed == false`）时，必须按外设唯一标识（Android MAC / iOS `peripheral.identifier`）独立成行，且暂不按名发起绑定**，防止不同硬件误合并或绑定错名。
 
 | # | 文件路径（`main` 基线位置） | 现状正则 | 目标规则 |
 |---|---|---|---|
-| 1 | `app/android/app/src/main/kotlin/com/suyiiyii/live_record/Ble.kt`（`fullName`，约 68/74 行） | `LR-[A-Z0-9]+-[0-9A-F]{4}` 与 `LR-[A-Z0-9]+` | 放宽为多段连字符正则，按扫描响应优先 + `-$addrSuffix` 最长匹配消解歧义 |
-| 2 | `app/ios/Runner/Ble.swift`（`isFull` / `name`，约 23/27 行） | `^LR-[A-Z0-9]+-[0-9A-F]{4}$` 与 `^LR-[A-Z0-9]+$` | 放宽为多段连字符正则，候选集合取最长匹配项并在未收到扫描响应前标记歧义 |
+| 1 | `app/android/app/src/main/kotlin/com/suyiiyii/live_record/Ble.kt`（`fullName`，约 68/74 行） | `LR-[A-Z0-9]+-[0-9A-F]{4}` 与 `LR-[A-Z0-9]+` | 放宽为多段连字符正则，扫描响应完整名置 `fullNameConfirmed = true`；凡由短名拼出的名字一律 `fullNameConfirmed = false`（仅用于显示与匹配已绑定旧设备） |
+| 2 | `app/ios/Runner/Ble.swift`（`isFull` / `name`，约 23/27 行） | `^LR-[A-Z0-9]+-[0-9A-F]{4}$` 与 `^LR-[A-Z0-9]+$` | 放宽为多段连字符正则，命中完整名正则取最长项并置 `fullNameConfirmed = true`（依赖 §4.1 广播缩写末段非 4 位 hex 约束），仅短名时置 `fullNameConfirmed = false` |
 | 3 | `app/lib/find_recorders_page.dart`（`isOwnRecorderName`，约 16 行） | `^LR-[A-Z0-9]+(-[0-9A-F]{4})?$` | 改为 `^LR-[A-Z0-9]+(?:-[A-Z0-9]+)*$`（继续排除 `D3200-*`） |
-| 4 | `app/lib/add_recorder_page.dart`（`mergeNearby`，约 23 行） | `^(LR-[A-Z0-9]+|D3200)-[0-9A-F]{4}$` | 改为 `^(LR-[A-Z0-9]+(?:-[A-Z0-9]+)*|D3200)-[0-9A-F]{4}$`，且仅在完整名已确认时按名合并，未确认时按外设标识分行 |
+| 4 | `app/lib/add_recorder_page.dart`（`mergeNearby`，约 23 行） | `^(LR-[A-Z0-9]+|D3200)-[0-9A-F]{4}$` | 改为 `^(LR-[A-Z0-9]+(?:-[A-Z0-9]+)*|D3200)-[0-9A-F]{4}$`，且仅认 `fullNameConfirmed == true` 才按名合并，否则按外设标识分行且暂不按名绑定 |
 
 所有既有单段型号（如 `LR-X1-XXXX`、`LR-P3-XXXX`、`LR-N4-XXXX`、`LR-N5S-XXXX`、`LR-R2C-XXXX`、`D3200-XXXX`）均保持 100% 兼容。
 
@@ -539,7 +538,7 @@
    - 单设备同时仅允许一条通用命令在途，并发第二条返回 `busy`。
 7. **幂等防重（`command_id`）与超时登记时机**：
    - 每条命令必填 `command_id`（`^[A-Za-z0-9._:-]{8,64}$`）。
-   - **登记时机（硬规则）**：客户端必须在 **BLE ATT 写入确认（收到 ATT Write Response，或帧已实际交给蓝牙栈发出）的瞬间**即将该 `command_id` 持久化记入防重表（初始态 `sent_unknown`，收到合法回复后更新为 `ok` 并可缓存回复元数据）；前置校验失败（如 `opcode_forbidden`、`device_not_connected`）或用户点击「取消」时未发生 BLE 写入，不记为已下发。
+   - **登记时机（硬规则）**：客户端必须在 **BLE ATT 写入确认（收到 ATT Write Response，或帧已实际交给蓝牙栈发出）的瞬间**即将该 `command_id` 持久化记入防重表：`expect_reply=false` 的命令收到 ATT Write Response 即直接记为 `ok`（不停留在 `sent_unknown`）；`expect_reply=true` 的命令先记为 `sent_unknown`，收到合法回复后更新为 `ok` 并可缓存回复元数据。前置校验失败（如 `opcode_forbidden`、`device_not_connected`）或用户点击「取消」时未发生 BLE 写入，不记为已下发。
    - 客户端按账号/服务器隔离维护近期已执行 `command_id` 去重表（至少保留最近 200 条或 24 小时）：
      - 已收到回复（`ok`）的同 `command_id` 再次到达时，**绝不二次写入 BLE**，返回 `duplicate_command`（或带 `"deduplicated": true` 的缓存结果）；
      - 若上次写入已确认但等待回复超时（`sent_unknown`），随后同 `command_id` 重试到达时，**同样绝不二次写入 BLE**，返回 `duplicate_command` 且明确标明「命令已发出、执行结果未知」（如 `message` 说明及可选状态 `sent_unknown`），由上层先核查设备状态，确需再操作则生成新的 `command_id`；
@@ -547,7 +546,7 @@
      - 用户点击「取消」时未真正写入设备，服务端重试须生成新的 `command_id`。
 8. **全量审计写入设备日志（`POST /api/device-log`）**：
    - 沿用现有 `DeviceLog.kt` / `DeviceLog.swift` 规范：**`src` 必须使用安装级唯一标识 `"app:<install_id>"`**（严禁写死 `"app"`，以免多台手机上报时因 `(device, src, seq)` 主键冲突互相覆盖），`seq` 使用本安装单调递增毫秒时间戳（跨重启单调增）。
-   - 每次调用（成功、取消、拦截、未连接、超时、去重或错误）均向 `POST /api/device-log?device=<url-encoded-device>` 上报 JSON 数组中的一条事件，`data.kind` 固定为 `"device_command"`，**命令类别字段命名为 `data.command_kind`**（`"confirm" | "silent"`，绝不与 `data.kind` 重名冲突），附带 `command_id`、`op`（如 `"0x40"`）、`payload_len`、`outcome`（`"ok" | "cancelled" | "rejected_opcode" | "not_connected" | "not_supported" | "timeout" | "sent_unknown" | "duplicate" | "busy" | "error"`）、`reply_len`（可选）、`duration_ms`、`error`（可选短码）。不记录原始 payload 内容。
+   - 每次调用（成功、取消、拦截、未连接、超时、去重或错误）均向 `POST /api/device-log?device=<url-encoded-device>` 上报 JSON 数组中的一条事件，`data.kind` 固定为 `"device_command"`，**命令类别字段命名为 `data.command_kind`**（`"confirm" | "silent"`，绝不与 `data.kind` 重名冲突），附带 `command_id`、`op`（如 `"0x40"`）、`payload_len`、`outcome`（`"ok" | "cancelled" | "rejected_opcode" | "not_connected" | "not_supported" | "timeout" | "duplicate" | "busy" | "error"`；其中等回复超时时日志 `outcome` 统一记 `"timeout"`，防重表内部保留 `"sent_unknown"` 供后续同 `command_id` 重试返回 `duplicate_command`）、`reply_len`（可选）、`duration_ms`、`error`（可选短码）。不记录原始 payload 内容。
 
    `POST /api/device-log?device=LR-N6-2022-A1B2` 请求体示例：
    ```json
