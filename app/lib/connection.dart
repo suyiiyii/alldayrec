@@ -39,23 +39,43 @@ class ConnectionPage extends StatelessWidget {
               ),
               const SizedBox(height: 12),
               Text(l.connectIntro, textAlign: TextAlign.center, style: muted),
-              const SizedBox(height: 28),
+              const SizedBox(height: 20),
+              Card.outlined(
+                margin: EdgeInsets.zero,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(l.noServerYet, style: theme.textTheme.titleSmall),
+                      const SizedBox(height: 8),
+                      Text(l.setupMachine, style: muted),
+                      const SizedBox(height: 6),
+                      Text(l.setupKey, style: muted),
+                      Wrap(
+                        children: [
+                          TextButton(
+                            onPressed: () => Recorder.open(l.setupGuideUrl).ignore(),
+                            child: Text(l.setupGuide),
+                          ),
+                          TextButton(
+                            onPressed: () => Recorder.open(l.demoUrl).ignore(),
+                            child: Text(l.viewDemo),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 24),
               form,
               Text(l.scanHint, textAlign: TextAlign.center, style: muted),
-              const SizedBox(height: 24),
-              Text(l.noServerYet, textAlign: TextAlign.center, style: muted),
-              Wrap(
-                alignment: WrapAlignment.center,
-                children: [
-                  TextButton(
-                    onPressed: () => Recorder.open(l.demoUrl).ignore(),
-                    child: Text(l.viewDemo),
-                  ),
-                  TextButton(
-                    onPressed: () => Recorder.open(l.setupGuideUrl).ignore(),
-                    child: Text(l.setupGuide),
-                  ),
-                ],
+              const SizedBox(height: 20),
+              TextButton.icon(
+                onPressed: () => Recorder.open('https://github.com/suyiiyii/alldayrec').ignore(),
+                icon: const Icon(Icons.code_rounded, size: 18),
+                label: Text(l.viewSource),
               ),
               if (onSwitch != null)
                 TextButton(

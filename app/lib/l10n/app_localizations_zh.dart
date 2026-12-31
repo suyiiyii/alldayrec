@@ -727,8 +727,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get scanToSignIn => '扫码连接';
 
   @override
-  String get connectIntro =>
-      'AllDayRec 把日常对话录下来，整理成文字、摘要和待办。它是开源软件，需要先有一台自己的服务器，录音传到那里保存。';
+  String get connectIntro => 'AllDayRec 把日常对话录下来，整理成文字、摘要和待办。录音存在你自己的服务器上。';
 
   @override
   String get scanHint => '在服务器网页打开「连接手机」，即可显示二维码。';
@@ -1458,7 +1457,23 @@ class AppLocalizationsZh extends AppLocalizations {
   String get consentTitle => '欢迎使用 AllDayRec';
 
   @override
-  String get consentServer => '录音和运行日志仅发送至你连接的服务器。';
+  String get consentOpenSource => '免费开源的非商业项目，没有广告，代码公开可查。';
+
+  @override
+  String get consentNoCollection => '开发者不收集你的录音、文字和使用数据。';
+
+  @override
+  String get setupMachine => '准备一台能运行 Docker 的机器，家里的电脑、NAS 或云服务器都可以。';
+
+  @override
+  String get setupKey =>
+      '照着教程搭建，大约 15 分钟。教程用阿里云百炼做转写和总结，需要你自己的 API key，费用由阿里云收取。';
+
+  @override
+  String get viewSource => '免费开源 · 查看源码';
+
+  @override
+  String get consentServer => '使用前需要一台自己的服务器，录音和运行日志只发到你连接的服务器。';
 
   @override
   String get consentEngines => '服务器可能使用第三方服务转写音频、分析文本。';

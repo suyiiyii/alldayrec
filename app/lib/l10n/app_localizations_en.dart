@@ -748,7 +748,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get connectIntro =>
-      'AllDayRec records your day and turns conversations into transcripts, summaries and to-dos. It is open source and needs a server of your own, where your recordings are stored.';
+      'AllDayRec records your day and turns conversations into transcripts, summaries and to-dos. Your recordings are stored on your own server.';
 
   @override
   String get scanHint =>
@@ -1513,8 +1513,27 @@ class AppLocalizationsEn extends AppLocalizations {
   String get consentTitle => 'Welcome to AllDayRec';
 
   @override
+  String get consentOpenSource =>
+      'A free, non-commercial open source project with no ads. Anyone can read the code.';
+
+  @override
+  String get consentNoCollection =>
+      'The developer does not collect your recordings, transcripts or usage data.';
+
+  @override
+  String get setupMachine =>
+      'Get a machine that runs Docker: a home computer, a NAS or a cloud server.';
+
+  @override
+  String get setupKey =>
+      'Follow the guide, about 15 minutes. It uses Alibaba Cloud Bailian for transcripts and summaries, with your own API key; Alibaba Cloud charges you for it.';
+
+  @override
+  String get viewSource => 'Free and open source · View the code';
+
+  @override
   String get consentServer =>
-      'Recordings and app logs go only to the server you connect to.';
+      'You need a server of your own. Recordings and app logs go only to the server you connect to.';
 
   @override
   String get consentEngines =>
