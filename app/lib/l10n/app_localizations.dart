@@ -3356,6 +3356,42 @@ abstract class AppLocalizations {
   /// **'暂时无法控制录音，请检查所选录音来源后重试。'**
   String get shortcutUnavailable;
 
+  /// No description provided for @incomingPartial.
+  ///
+  /// In zh, this message translates to:
+  /// **'部分音频未能保存，请从原应用重新分享。其余音频已保存在本机，连接服务器后可导入。'**
+  String get incomingPartial;
+
+  /// No description provided for @previousAudio.
+  ///
+  /// In zh, this message translates to:
+  /// **'有 {count} 条待导入音频属于之前的连接'**
+  String previousAudio(int count);
+
+  /// No description provided for @transferAudio.
+  ///
+  /// In zh, this message translates to:
+  /// **'转入当前连接'**
+  String get transferAudio;
+
+  /// No description provided for @transferConfirm.
+  ///
+  /// In zh, this message translates to:
+  /// **'将这 {count} 条音频转入当前账号？转入后将显示文件名，不会自动上传。导入前请检查是否已上传过。'**
+  String transferConfirm(int count);
+
+  /// No description provided for @transferFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'部分音频未能转入，请重新打开待导入列表后重试。'**
+  String get transferFailed;
+
+  /// No description provided for @shortcutForeground.
+  ///
+  /// In zh, this message translates to:
+  /// **'请回到应用前台，再试一次开始录音。'**
+  String get shortcutForeground;
+
   /// No description provided for @incomingFailed.
   ///
   /// In zh, this message translates to:

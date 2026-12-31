@@ -1886,6 +1886,28 @@ class AppLocalizationsZh extends AppLocalizations {
   String get shortcutUnavailable => '暂时无法控制录音，请检查所选录音来源后重试。';
 
   @override
+  String get incomingPartial => '部分音频未能保存，请从原应用重新分享。其余音频已保存在本机，连接服务器后可导入。';
+
+  @override
+  String previousAudio(int count) {
+    return '有 $count 条待导入音频属于之前的连接';
+  }
+
+  @override
+  String get transferAudio => '转入当前连接';
+
+  @override
+  String transferConfirm(int count) {
+    return '将这 $count 条音频转入当前账号？转入后将显示文件名，不会自动上传。导入前请检查是否已上传过。';
+  }
+
+  @override
+  String get transferFailed => '部分音频未能转入，请重新打开待导入列表后重试。';
+
+  @override
+  String get shortcutForeground => '请回到应用前台，再试一次开始录音。';
+
+  @override
   String get incomingFailed => '有音频未能保存，请从原应用重新分享。';
 
   @override

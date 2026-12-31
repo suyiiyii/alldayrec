@@ -1987,6 +1987,31 @@ class AppLocalizationsEn extends AppLocalizations {
       'Recording control unavailable. Check the selected source and try again.';
 
   @override
+  String get incomingPartial =>
+      'Some audio could not be saved. Share those files again. Connect to import the files saved on this phone.';
+
+  @override
+  String previousAudio(int count) {
+    return '$count pending from previous connections';
+  }
+
+  @override
+  String get transferAudio => 'Move to this connection';
+
+  @override
+  String transferConfirm(int count) {
+    return 'Move $count files to this account? Their names will become visible. Check for earlier uploads before importing. Moving files does not upload them.';
+  }
+
+  @override
+  String get transferFailed =>
+      'Some files could not be moved. Reopen the pending list and retry.';
+
+  @override
+  String get shortcutForeground =>
+      'Return to the app and try starting the recording again.';
+
+  @override
   String get incomingFailed =>
       'Some audio could not be saved. Share it again from the original app.';
 

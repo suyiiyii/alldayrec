@@ -1,3 +1,24 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+
+/// The permission result can arrive just before the system dismisses its
+/// prompt. Never queue an unattended start for a later background return.
+Future<void> waitForMicForeground() async {
+  if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.inactive) return;
+  final ready = Completer<void>();
+  final listener = AppLifecycleListener(
+    onStateChange: (state) {
+      if (state != AppLifecycleState.inactive && !ready.isCompleted) ready.complete();
+    },
+  );
+  try {
+    await ready.future.timeout(const Duration(seconds: 2), onTimeout: () {});
+  } finally {
+    listener.dispose();
+  }
+}
+
 /// Mirror the manual controls. A BLE service can be running solely to sync
 /// files, and a disconnected recorder's last hardware sample can be stale.
 enum RecordingAction {

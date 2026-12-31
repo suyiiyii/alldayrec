@@ -2,10 +2,30 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:live_record/home.dart';
+import 'package:live_record/recording_shortcut.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  testWidgets('permission completion waits for foreground and never replays after timeout', (tester) async {
+    final binding = tester.binding;
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    var completed = 0;
+    final ready = waitForMicForeground().then((_) => completed++);
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(completed, 0);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await ready;
+    expect(completed, 1);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    final expired = waitForMicForeground().then((_) => completed++);
+    await tester.pump(const Duration(seconds: 3));
+    await expired;
+    expect(binding.lifecycleState, AppLifecycleState.inactive);
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    expect(completed, 2);
+  });
+
   testWidgets('cold start waits for source restore, rejects an offline bean and never replays on reconnect', (
     tester,
   ) async {

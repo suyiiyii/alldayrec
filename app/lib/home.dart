@@ -1521,6 +1521,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   static const _entries = MethodChannel('live_record/entries');
   final _incoming = ValueNotifier<List<SharedAudio>>([]);
+  int _unclaimedCount = 0;
   bool _readingEntries = false, _readAgain = false, _showingAudio = false;
 
   // A ready notification is only a wakeup. Pull once after account restore
@@ -1541,16 +1542,29 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (command != null) await _shortcut(command);
       if (!mounted || !current()) return;
       final l = AppLocalizations.of(context);
-      if (packet['failed'] == true) _showSnack(l.incomingFailed);
+      final failed = packet['failed'] == true;
       final directory = packet['directory'] as String?;
-      if (directory == null) return;
+      if (directory == null) {
+        if (failed) _showSnack(l.incomingFailed);
+        return;
+      }
       final owner = _signedIn ? _ownerKeyFor(settings!, _activeMode, _currentSession()) : null;
       final items = await pendingAudio(Directory(directory), owner == null ? null : Settings.importScope(owner));
       if (!current()) return;
       if (owner == null) {
-        if (items.isNotEmpty) _showSnack(l.incomingSaved);
+        // Native providers may deliver multiple ready notifications for one share.
+        // A later successful copy must not dismiss a failure still on screen.
+        final message = incomingMessage(l, failed: failed, saved: items.isNotEmpty);
+        if (failed) {
+          _showSnack(message);
+        } else if (mounted && items.length > _unclaimedCount) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message), behavior: SnackBarBehavior.floating));
+        }
+        _unclaimedCount = items.length;
         return;
       }
+      _unclaimedCount = 0;
+      if (failed) _showSnack(l.incomingFailed);
       final added = items.any((item) => !_incoming.value.any((x) => x.file.path == item.file.path));
       _incoming.value = items;
       if (added) _openIncoming();
@@ -1571,7 +1585,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (!_signedIn || _showingAudio || _incoming.value.isEmpty) return;
     _showingAudio = true;
     final generation = _sessionGen;
-    final page = SharedAudioPage(items: _incoming, server: _activeServer, credential: _activeToken,
+    final page = SharedAudioPage(items: _incoming, server: _activeServer, credential: () => _activeToken,
         current: () => mounted && generation == _sessionGen && _signedIn);
     try {
       await Navigator.push<void>(context, MaterialPageRoute(builder: (_) => page));
@@ -1626,18 +1640,24 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
     final generation = _sessionGen;
     bool current() => mounted && generation == _sessionGen && _signedIn && settings!.hasUploadCredentials &&
-        (!shortcut || (settings!.source == 'mic' && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed)) &&
         _sessions.owns(_currentSession()) && (_activeMode != AuthMode.managed || _sessions.owns(_adapter.currentSession));
+    String? blocked() {
+      if (!current()) return l.connectionRequired;
+      if (shortcut && settings!.source != 'mic') return l.shortcutUnavailable;
+      if (shortcut && WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return l.shortcutForeground;
+      return null;
+    }
     if (checkPermission && settings!.source == 'mic' && !await micPermission(context)) {
       if (mounted) setState(() => note = l.noMicPermission);
       return l.noMicPermission;
     }
-    if (!current()) return l.connectionRequired;
+    if (shortcut && current()) await waitForMicForeground();
+    if (blocked() case final String reason) return reason;
     note = '';
     try {
       final s = settings!;
       final slices = shortcut ? await Slices.cached() : await Slices.fetch(s, stillCurrent: current) ?? await Slices.cached();
-      if (!current()) return l.connectionRequired;
+      if (blocked() case final String reason) return reason;
       await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, accountId: _sessions.accountId, device: s.device, source: s.source,
           slices: slices);
       return null;
