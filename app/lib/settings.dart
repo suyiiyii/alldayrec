@@ -1,67 +1,15 @@
 // Persisted client configuration and server-managed recording slice lengths.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'pairing.dart';
 import 'recorder.dart';
 
-/// Standard FIPS 180-4 SHA-256 returning the first 16 lowercase hex chars (64-bit irreversible tag).
-/// Used only to bind self-hosted `glance` consent to a `(server, credential)` pair without ever
-/// persisting plaintext tokens in `glance_owner`.
-String _shortSha256Hex(String input) {
-  const k = <int>[
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-  ];
-  final src = utf8.encode(input);
-  final bitLen = src.length * 8;
-  final padLen = ((src.length + 9 + 63) ~/ 64) * 64;
-  final buf = Uint8List(padLen)..setRange(0, src.length, src);
-  buf[src.length] = 0x80;
-  final bd = ByteData.sublistView(buf);
-  bd.setUint32(padLen - 8, (bitLen ~/ 0x100000000) & 0xffffffff, Endian.big);
-  bd.setUint32(padLen - 4, bitLen & 0xffffffff, Endian.big);
-
-  var h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
-  var h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-  int rrot(int x, int n) => ((x >>> n) | (x << (32 - n))) & 0xffffffff;
-  final w = Uint32List(64);
-  for (var offset = 0; offset < padLen; offset += 64) {
-    for (var i = 0; i < 16; i++) {
-      w[i] = bd.getUint32(offset + i * 4, Endian.big);
-    }
-    for (var i = 16; i < 64; i++) {
-      final s0 = rrot(w[i - 15], 7) ^ rrot(w[i - 15], 18) ^ (w[i - 15] >>> 3);
-      final s1 = rrot(w[i - 2], 17) ^ rrot(w[i - 2], 19) ^ (w[i - 2] >>> 10);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xffffffff;
-    }
-    var a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-    for (var i = 0; i < 64; i++) {
-      final s1 = rrot(e, 6) ^ rrot(e, 11) ^ rrot(e, 25);
-      final ch = (e & f) ^ ((~e & 0xffffffff) & g);
-      final t1 = (h + s1 + ch + k[i] + w[i]) & 0xffffffff;
-      final s0 = rrot(a, 2) ^ rrot(a, 13) ^ rrot(a, 22);
-      final maj = (a & b) ^ (a & c) ^ (b & c);
-      final t2 = (s0 + maj) & 0xffffffff;
-      h = g; g = f; f = e; e = (d + t1) & 0xffffffff;
-      d = c; c = b; b = a; a = (t1 + t2) & 0xffffffff;
-    }
-    h0 = (h0 + a) & 0xffffffff; h1 = (h1 + b) & 0xffffffff;
-    h2 = (h2 + c) & 0xffffffff; h3 = (h3 + d) & 0xffffffff;
-    h4 = (h4 + e) & 0xffffffff; h5 = (h5 + f) & 0xffffffff;
-    h6 = (h6 + g) & 0xffffffff; h7 = (h7 + h) & 0xffffffff;
-  }
-  final hex = h0.toRadixString(16).padLeft(8, '0') + h1.toRadixString(16).padLeft(8, '0');
-  return hex;
-}
+String _shortSha256Hex(String input) => sha256.convert(utf8.encode(input)).toString().substring(0, 16);
 
 /// An app-store build (`--dart-define=LR_STORE=true`, read by build.gradle.kts too): its store updates it (no
 /// /app.apk offer), and pieces left over go up from 上传's button, not by themselves.
@@ -85,6 +33,7 @@ const defaultSlices = {'foreground': 1, 'background': 20, 'screenOff': 60};
 
 class Settings {
   String server = '', token = '';  // your server: typed in 设置 or scanned from the web page's 连接手机 QR
+  String? serverId;
   /// Dedicated background upload credential when supplied by a managed auth adapter.
   /// Stored only in secure storage (never in plain SharedPreferences); empty in self-hosted mode.
   String uploadToken = '';
@@ -128,6 +77,8 @@ class Settings {
     s.server = p.getString('server') ?? s.server;
     s.authMode = p.getString('auth_mode');
     s.token = s.authMode == 'managed' ? '' : p.getString('token') ?? '';
+    final id = p.getString('server_id');
+    if (s.authMode != 'managed' && s.token.isNotEmpty && validServerId(id)) s.serverId = id;
     s.device = (await Recorder.deviceName()).replaceAll(RegExp(r'[^\p{L}\p{N}._-]+', unicode: true), '_');
     s.glanceOwner = p.getString('glance_owner');
     final inferredOwner = glanceOwnerKey(server: s.server, token: s.token, authMode: s.authMode);
@@ -157,6 +108,11 @@ class Settings {
         throw StateError('Could not clear previous lock-screen summary owner');
       }
     }
+    if (!persistToken || authMode == 'managed' || token.isEmpty) serverId = null;
+    if ((prevServer != server || prevToken != token || serverId == null) &&
+        p.containsKey('server_id') && !await p.remove('server_id')) {
+      throw StateError('Could not clear previous server identity');
+    }
     // Never pair the former server's secret with another host after a partial save.
     if (prevServer != server && p.containsKey('token')) {
       if (!await p.remove('token')) throw StateError('Could not clear previous credentials');
@@ -166,6 +122,9 @@ class Settings {
       if (!await p.setString('token', token)) throw StateError('Could not save credentials');
     } else if (!await p.remove('token')) {
       throw StateError('Could not clear credentials');
+    }
+    if (validServerId(serverId) && !await p.setString('server_id', serverId!)) {
+      throw StateError('Could not save server identity');
     }
     if (authMode != null) {
       if (!await p.setString('auth_mode', authMode!)) throw StateError('Could not save the mode');
@@ -217,6 +176,7 @@ class Slices {
   static Future<Map<String, int>?> fetch(Settings s, {
     void Function(bool enabled)? onClientPerf,
     void Function(Set<String> views)? onWebViews,
+    void Function()? onUnreachable,
     bool Function()? stillCurrent,
   }) async {
     final server = s.server, bearer = s.effectiveUploadToken;
@@ -233,6 +193,12 @@ class Slices {
       if (!current()) return null;
       final p = await SharedPreferences.getInstance();
       if (!current()) return null;
+      final id = body['server_id'];
+      if (s.authMode != 'managed' && s.serverId == null && validServerId(id)) {
+        s.serverId = id as String;
+        await p.setString('server_id', id);
+        if (!current()) return null;
+      }
       final views = body['web_views'];
       onWebViews?.call({if (views is List) ...views.whereType<String>()});
       if (body['client_perf'] is bool) {
@@ -249,7 +215,8 @@ class Slices {
         await p.setInt('slice_${e.key}', e.value);
       }
       return current() ? out : null;
-    } catch (_) {
+    } catch (error) {
+      if (current() && (error is SocketException || error is TimeoutException)) onUnreachable?.call();
       return null;
     } finally {
       c.close(force: true);

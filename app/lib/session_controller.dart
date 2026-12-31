@@ -1,4 +1,5 @@
 import 'account_auth.dart';
+import 'pairing.dart';
 import 'recorder.dart';
 import 'settings.dart';
 
@@ -63,6 +64,29 @@ class SessionController {
       return;
     }
     await Recorder.account(server, token, uploadToken: config.uploadToken, accountId: accountId);
+  }
+
+  int? _offlineGeneration;
+
+  /// Two consecutive transport failures in the same session. Authorization
+  /// failures and old servers without client-config never trigger discovery.
+  Future<void> checkAddress(Settings config, {required bool offline,
+      required bool Function() current, required Future<void> Function() rebind}) async {
+    final previous = _offlineGeneration;
+    _offlineGeneration = offline ? generation : null;
+    final id = config.serverId, old = server, credential = token;
+    if (!offline || previous != generation || id == null || config.authMode == 'managed') return;
+    final started = generation;
+    bool same() => current() && signedIn && started == generation && config.server == old &&
+        config.effectiveUploadToken == credential && config.serverId == id;
+    if (!same()) return;
+    final address = await verifiedMove(old, credential, id, current: same);
+    if (address == null || !same()) return;
+    await serialize(() async {
+      if (!same() || !await Recorder.rememberMove(old, address) || !same()) return;
+      config.server = address;
+      await rebind();
+    });
   }
 
   /// Serialize changes to process-wide cookie, preferences and native account
