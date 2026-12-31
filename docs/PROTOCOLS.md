@@ -282,7 +282,7 @@
   3. 允许同源查询串与锚点（如 `/me?view=saved`、`/connect#ai`）；
   4. **区分「导航拼接」与「同源校验」**：
      - **导航拼接（保留服务器子路径）**：将已规范化（去掉末尾 `/`）的 `settings.server` 与 `path` 直接拼接为 `target = "$normalizedServer$path"`（例如 `https://example.com/alldayrec` + `/digest` → `https://example.com/alldayrec/digest`），**不得**使用 `Uri.parse(server).resolve(path)` 覆盖掉原有的子路径前缀；
-     - **同源校验**：对规范化解析后的 `target` 调用 `sameOrigin(target, settings.server)`（沿用 `app/lib/home.dart:79–83` 语义：同 `host` + 同 `scheme`/`port`，含单向 `http://H` → `https://H` 在 443 或原端口的升级例外），且确认解析后的 `target.path` 仍以 `serverUri.path` 前缀开头；
+     - **同源校验**：对规范化解析后的 `target` 调用 `sameOrigin(target, settings.server)`（沿用 `app/lib/client_extensions.dart` 语义：同 `host` + 同 `scheme`/`port`，含单向 `http://H` → `https://H` 在 443 或原端口的升级例外），且确认解析后的 `target.path` 仍以 `serverUri.path` 前缀开头；
   5. 任何不合法条目**单条静默丢弃**；每组渲染上限建议为 20 条。
 
 ### 2.3 应用更新提示：`app_update_notice`
@@ -302,6 +302,12 @@
   - 必须提供**可关闭**操作（客户端可按 `min_version` + `title` 记录已关闭态，服务端抬高 `min_version` 后再次展示）。
   - **绝不强制退出、绝不阻断录音/同步/查看对话等主功能**。
 
+### 2.4 可选设备命令列表 `device_commands`
+
+租户可在数据目录的 `client-config.json` 中配置 `device_commands` 数组。每项沿用 §5.2 的 `device_command` 参数，使用唯一的 `command_id`，例如 `{"command_id":"example-1","op":64,"kind":"confirm"}`。服务端逐项校验，省略空列表，缺失或未知类别按 `confirm` 处理。旧 App 忽略该字段。读取配置本身不会写入设备。
+
+同源网页在需要时调用 `await nativeBridge?.command("example-1")`。该方法先查询能力，再通过 `api.ts` 读取 `GET /api/client-config`，沿用会话续期，禁止重定向，按 ID 取出命令并调用桥接。命令结果只回到请求页面。App 自己读取配置时仅允许一次同主机、同路径前缀的 HTTP 到 HTTPS 升级，端口规则见 §3.3。
+
 ---
 
 ## 3. WebView JS Bridge 扩展协议
@@ -319,10 +325,14 @@
 
 为支持异步返回值、能力探测与结构化错误，新增统一通道 `AllDayRecBridge`（沿用 Flutter `webview_flutter` 的 `addJavaScriptChannel` + `runJavaScript` 回调模式，不引入重型桥接依赖）：
 
-- **前端发起调用**：
+- **前端发起调用**。页面从 `web/src/lib/nativeBridge.ts` 导入 `nativeBridge`，先查询能力。每次载入新文档后都要重新查询。在查询成功前调用其他方法会返回 `unsupported_method`。
   ```ts
-  window.AllDayRecBridge?.postMessage(JSON.stringify({ id, method, params }));
+  const methods = await nativeBridge?.capabilities();
+  if (methods?.includes("recorder_status")) {
+    const reply = await nativeBridge?.call("recorder_status");
+  }
   ```
+- **顶层文档认领**。上述模块自动处理请求和回调。自行实现时，顶层文档必须先保存 `raw = JSON.stringify({ id, method, params })`，再将原文传给 `window.AllDayRecBridge.postMessage(raw)`。App 在顶层调用 `window.__alldayrecBridgeClaim(id, raw)`。只有 ID 和完整原文与待处理请求逐字一致且首次认领时才能返回布尔值 `true`，随后立即清除认领资格并保留回复回调。包括能力查询在内，未认领的请求都静默丢弃，防止子框架冒用。仅改变查询参数不影响同一文档的回复。
   - `id`：前端生成的唯一 ASCII 标识，严格匹配 `^[A-Za-z0-9_-]{1,64}$`（不符合直接静默丢弃，杜绝注入）。
   - `method`：字符串方法名。
   - `params`：可选 JSON 对象（缺省视为 `{}`）。
@@ -340,7 +350,7 @@
 
 ### 3.3 严格同源校验与非目标
 
-- **同源红线**：App 每次收到 `AllDayRecBridge` 消息时，**必须**同步验证主文档 `sameOrigin(await controller.currentUrl(), settings.server)` 且该 WebView 处于活动状态。同源判定**明确沿用** `app/lib/home.dart:79–83` 的 `sameOrigin` 语义（要求 `host` 完全一致，且同 `scheme`/`port` 或满足配置为 `http://H` 而页面跳转至 `https://H`（443 或同端口）的单向 HTTPS 升级例外；禁止反向降级、跨主机或跨端口）。若用户配置了服务器子路径前缀（如 `/alldayrec`），须额外确认当前文档路径位于该前缀下。第三方网站、外跳页面、`about:blank` 或非当前已连接服务器的页面一律静默拒绝（`untrusted_origin`，不执行任何原生动作，不回传设备状态）。
+- **同源红线**：App 每次收到 `AllDayRecBridge` 消息时，**必须**同步验证主文档 `sameOrigin(await controller.currentUrl(), settings.server)` 且该 WebView 处于活动状态。同源判定**明确沿用** `app/lib/client_extensions.dart` 的 `sameOrigin` 语义（要求 `host` 完全一致，且同 `scheme`/`port` 或满足配置为 `http://H` 而页面跳转至 `https://H`（443 或同端口）的单向 HTTPS 升级例外；禁止反向降级、跨主机或跨端口）。若用户配置了服务器子路径前缀（如 `/alldayrec`），须额外确认当前文档路径位于该前缀下。第三方网站、外跳页面、`about:blank` 或非当前已连接服务器的页面一律静默拒绝（`untrusted_origin`，不执行任何原生动作，不回传设备状态）。
 - **明确不做**：**不做整屏 Web 兜底/接管模式**。App 保留原生底部标签栏、「我的」、录音控制与设置框架。
 
 ### 3.4 支持的方法定义
@@ -457,16 +467,16 @@
 - **关键歧义消解与防误合并/防误绑定原则（`LR-N6-2022` 陷阱）**：
   型号内部末尾段本身可能是 4 位十六进制字符（例如 `LR-N6-2022` 中的 `2022` 正好满足 `[0-9A-F]{4}`），甚至极端情况下某台设备的蓝牙地址后缀也恰巧为 `2022`（完整名 `LR-N6-2022-2022`）。**统一原则：已确认完整名优先；歧义未消除时按外设唯一标识分行，暂不按名合并、暂不按名绑定。**
   - **Android（`Ble.kt`）**：拥有真实 BLE 地址末两字节后缀 `addrSuffix = address.takeLast(5).replace(":", "").uppercase()`。在 `fullName(names, address)` 中：
-    1. 若扫描响应已到达（完整名字段明确存在），优先采用扫描响应中的完整名，置 `fullNameConfirmed = true`；
+    1. 若扫描响应已到达（AD 类型 `0x09` 的完整名字段明确存在），优先采用扫描响应中的完整名，置 `fullNameConfirmed = true`；
     2. 否则，优先选出匹配完整名正则**且以 `-$addrSuffix` 结尾**的候选（若同时存在多个匹配项取最长者），若来自扫描响应或已验证完整名则置 `fullNameConfirmed = true`；
     3. 若仅收到无扫描响应的广播短名，按短名拼接 `-$addrSuffix`（如 `LR-N6-2022` → `LR-N6-2022-A1B2`）；**凡是用短名拼出来的名字，一律 `fullNameConfirmed = false`，只用于显示和匹配已绑定的旧设备，不用于按名合并或新绑定**。
-  - **iOS（`Ble.swift`）**：无 MAC 地址；在 `name(names)` 中从所有匹配完整名正则的候选中取**最长**者（因 §4.1 约定广播缩写末段不得为 4 位 hex，凡命中完整名正则即可认定来自扫描响应，置 `fullNameConfirmed = true`），否则回退取匹配短名正则的最长项并置 `fullNameConfirmed = false`。
+  - **iOS（`Ble.swift`）** 无 MAC 地址，CoreBluetooth 也不区分广播名字段类型。扫描列表以同次收到的 LR 厂商状态和符合完整名正则的本地名为确认依据，并按外设标识保留已确认完整名。仅有缓存或短名时优先显示最长的完整名候选，仍置 `fullNameConfirmed = false`，等待扫描响应。
   - **扫描列表合并与绑定（`add_recorder_page.dart` 等）**：`mergeNearby` **仅在 `fullNameConfirmed == true`** 时才允许按 `name` 跨扫描合并行；**未确认完整名（`fullNameConfirmed == false`）时，必须按外设唯一标识（Android MAC / iOS `peripheral.identifier`）独立成行，且暂不按名发起绑定**，防止不同硬件误合并或绑定错名。
 
 | # | 文件路径（`main` 基线位置） | 现状正则 | 目标规则 |
 |---|---|---|---|
 | 1 | `app/android/app/src/main/kotlin/com/suyiiyii/live_record/Ble.kt`（`fullName`，约 68/74 行） | `LR-[A-Z0-9]+-[0-9A-F]{4}` 与 `LR-[A-Z0-9]+` | 放宽为多段连字符正则，扫描响应完整名置 `fullNameConfirmed = true`；凡由短名拼出的名字一律 `fullNameConfirmed = false`（仅用于显示与匹配已绑定旧设备） |
-| 2 | `app/ios/Runner/Ble.swift`（`isFull` / `name`，约 23/27 行） | `^LR-[A-Z0-9]+-[0-9A-F]{4}$` 与 `^LR-[A-Z0-9]+$` | 放宽为多段连字符正则，命中完整名正则取最长项并置 `fullNameConfirmed = true`（依赖 §4.1 广播缩写末段非 4 位 hex 约束），仅短名时置 `fullNameConfirmed = false` |
+| 2 | `app/ios/Runner/Ble.swift`（`isFull` / `name`，约 23/27 行） | `^LR-[A-Z0-9]+-[0-9A-F]{4}$` 与 `^LR-[A-Z0-9]+$` | 放宽为多段连字符正则，按外设标识保留扫描响应确认的完整名，仅短名时置 `fullNameConfirmed = false` |
 | 3 | `app/lib/find_recorders_page.dart`（`isOwnRecorderName`，约 16 行） | `^LR-[A-Z0-9]+(-[0-9A-F]{4})?$` | 改为 `^LR-[A-Z0-9]+(?:-[A-Z0-9]+)*$`（继续排除 `D3200-*`） |
 | 4 | `app/lib/add_recorder_page.dart`（`mergeNearby`，约 23 行） | `^(LR-[A-Z0-9]+|D3200)-[0-9A-F]{4}$` | 改为 `^(LR-[A-Z0-9]+(?:-[A-Z0-9]+)*|D3200)-[0-9A-F]{4}$`，且仅认 `fullNameConfirmed == true` 才按名合并，否则按外设标识分行且暂不按名绑定 |
 

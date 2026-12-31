@@ -82,6 +82,22 @@ def test_opaque_status(phone):
     assert tenant.call(core.TENANTS[1], db.device_status, BOARD) is None
 
 
+def test_device_command_log(phone):
+    client, _ = phone
+    now = dt.datetime.now()
+    data = {"kind": "device_command", "command_kind": "confirm", "command_id": "example-1",
+            "op": "0x40", "payload_len": 4, "reply_len": 0, "duration_ms": 10000, "outcome": "timeout"}
+    batch = [{"src": "app:example", "seq": 1, "at": int(now.timestamp() * 1000), "data": data}]
+    for _ in range(2):  # replay after a lost upload acknowledgement
+        result = client.post("/api/device-log", params={"device": BOARD}, json=batch)
+        assert result.status_code == 200 and result.json() == {"ok": True}
+    query = {"device": BOARD, "since": (now - dt.timedelta(minutes=1)).isoformat(timespec="seconds")}
+    events = client.get("/api/device-log", params=query).json()["events"]
+    assert len(events) == 1 and events[0]["data"] == data
+    assert events[0]["src"] == batch[0]["src"] and events[0]["seq"] == 1
+    assert not client.get("/api/device-log", params=query, headers={"Authorization": "Bearer tb"}).json()["events"]
+
+
 def test_optional_entries_are_same_origin_and_tenant_local(phone):
     client, account = phone
     entry = {"title": "History", "icon": "star", "path": "/me?view=records"}
