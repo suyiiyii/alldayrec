@@ -1,6 +1,6 @@
 ---
 type: reference
-description: "Privacy notice for self-hosted AllDayRec apps (iOS and Android, including app store versions from 1.9.0), covering recordings, transcripts, voiceprints, logs, zero default telemetry, and permissions."
+description: "Privacy notice for self-hosted AllDayRec apps (iOS and Android, including app store versions from 1.9.0), covering recordings, transcripts, voiceprints, logs, no usage reporting, and permissions."
 ---
 
 # AllDayRec privacy notice (self-hosted)
@@ -33,18 +33,11 @@ The phone stores your self-hosted server address, sign-in token, and any recordi
 
 When you change the server address, change the token, or scan a new sign-in QR code, pending recordings, pending logs, and an ongoing recording may be routed to the new server or account. Logs can include device names, an installation identifier, and operational status. Stop recording and wait for uploads to finish before switching; if uploads remain pending, continue only if the new recipient is authorized to receive them.
 
-## Build-time telemetry slots and zero default telemetry
+## No usage statistics or crash reports
 
-The public source tree includes optional build-time diagnostic slots (`LR_TELEMETRY_DSN`, `LR_TELEMETRY_HEARTBEAT_URL`, and related defines). **In the public repository, all telemetry endpoint environment variables are empty by default.**
+The app has no code that reports usage or crashes. It sends no usage data to the project's authors, the publisher or any third-party diagnostic service. For the Android QR scanner, see “Other data transfers” below.
 
-In app store versions from 1.9.0, and in builds compiled without telemetry endpoints:
-
-- No crash or diagnostic SDK is initialized;
-- No diagnostic toggle or onboarding telemetry checkbox is shown;
-- No local ephemeral identifier is generated;
-- No telemetry is sent to the open-source authors, the publisher, or any third-party diagnostic service. For the Android QR scanner, see “Other data transfers” below.
-
-If another distributor adds diagnostic endpoints and its own privacy policy URL, that distributor’s privacy policy governs its build.
+The app's own logs go only to the server you connect to, so that you can look into problems yourself.
 
 ## Local copies, retention, and deletion
 

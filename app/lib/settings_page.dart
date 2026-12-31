@@ -11,8 +11,6 @@ import 'l10n/app_localizations.dart';
 import 'page_widgets.dart';
 import 'recorder.dart';
 import 'settings.dart';
-import 'telemetry.dart';
-import 'telemetry_preview_page.dart';
 
 class SettingsPage extends StatefulWidget {
   final Settings settings;
@@ -45,9 +43,6 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   late bool archive = widget.settings.archive;
   bool _archiveBusy = false;
-  bool telemetryEnabled = false;
-  bool telemetryLoading = Telemetry.instance.config.isConfigured;
-  bool telemetryBusy = false;
   late bool glance = widget.settings.glance;
   bool _glanceBusy = false;
   String? _language;
@@ -62,18 +57,6 @@ class _SettingsPageState extends State<SettingsPage> {
     super.initState();
     _load();
     _changeLanguage();
-    if (Telemetry.instance.config.isConfigured) {
-      Telemetry.instance.readStoredEnabled().then((v) {
-        if (mounted) {
-          setState(() {
-            telemetryEnabled = v;
-            telemetryLoading = false;
-          });
-        }
-      }).catchError((_) {
-        if (mounted) setState(() => telemetryLoading = false);
-      });
-    }
   }
 
   Future<void> _setArchive(bool on) async {
@@ -90,25 +73,6 @@ class _SettingsPageState extends State<SettingsPage> {
       messenger.showSnackBar(SnackBar(content: Text(failed), behavior: SnackBarBehavior.floating));
     } finally {
       if (mounted) setState(() => _archiveBusy = false);
-    }
-  }
-
-  Future<void> _toggleTelemetry(bool value) async {
-    if (telemetryLoading || telemetryBusy) return;
-    final prev = telemetryEnabled;
-    setState(() {
-      telemetryEnabled = value;
-      telemetryBusy = true;
-    });
-    try {
-      final effective = await Telemetry.instance.setEnabled(value);
-      if (mounted && value && !effective) {
-        setState(() => telemetryEnabled = prev);
-      }
-    } catch (_) {
-      if (mounted) setState(() => telemetryEnabled = prev);
-    } finally {
-      if (mounted) setState(() => telemetryBusy = false);
     }
   }
 
@@ -322,31 +286,11 @@ class _SettingsPageState extends State<SettingsPage> {
                 setState(() => _loading = true);
                 _load();
               },
-              child: Text(l.telemetryRetry),
+              child: Text(l.retry),
             ),
           ),
       ]),
       if (extra != null) ...[const SizedBox(height: 12), extra],
-      if (Telemetry.instance.config.isConfigured)
-        groupCard(context, l.telemetrySection, [
-          SwitchListTile(
-            key: const Key('settings_telemetry_switch'),
-            title: Text(l.telemetryToggleTitle),
-            subtitle: Text(l.telemetryToggleSub),
-            value: telemetryEnabled,
-            onChanged: (telemetryLoading || telemetryBusy) ? null : _toggleTelemetry,
-          ),
-          ListTile(
-            key: const Key('settings_telemetry_preview_tile'),
-            title: Text(l.telemetryPreviewTitle),
-            subtitle: Text(l.telemetryPreviewSub),
-            trailing: next,
-            onTap: () => Navigator.push<void>(
-              context,
-              MaterialPageRoute(builder: (_) => const TelemetryPreviewPage()),
-            ),
-          ),
-        ]),
       groupCard(context, l.about, [
         ListTile(key: const Key('settings_check_update'), title: Text(l.checkUpdate), trailing: next, onTap: widget.onCheckUpdate),
         ListTile(title: Text(l.privacyPolicy), trailing: outside, onTap: () => openPrivacyPolicy(context)),

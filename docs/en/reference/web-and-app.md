@@ -85,7 +85,6 @@ If you record offline on account A and switch to B, B can upload only its own re
 | 锁屏显示对话内容 (Show conversations on the lock screen) | Whether the lock screen shows what is being said |
 | 热词和术语, 接入 AI (Terms, Connect AI) | The web pages `/terms` and `/connect` |
 | 原音留存, 清除声纹库 (Original audio retention, Clear voiceprints) | Where the server supports them. Separate from Keep recordings on the phone, which is only about the phone's own copies |
-| 诊断与崩溃报告 (Crash & diagnostic reports) | In builds with telemetry configured: the switch, and what would be sent |
 | 检查更新 (Check for updates) | A build installed from an app store gets a button to its store page; an Android build installed from an APK asks the server for a newer one |
 | 隐私政策, 版本与开源许可 (Privacy policy, Version and licenses) | The privacy policy opens in the browser |
 | 高级 › 处理进度 (Advanced › Progress) | The web page `/progress` |
