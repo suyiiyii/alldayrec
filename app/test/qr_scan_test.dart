@@ -150,5 +150,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('home'), findsOneWidget);
     expect(await result, {'server': 'https://example.com', 'token': 't1'});
+
+    // A bridge scan uses the same native channel, including for a sign-in URL.
+    final raw = navigator.push(MaterialPageRoute<String>(builder: (_) =>
+        const QrScanPage(returnText: true, hint: 'Scan a code')));
+    await tester.pumpAndSettle();
+    expect(find.text('Scan a code'), findsOneWidget);
+    await frame('https://example.invalid/?token=t3');
+    await frame('another frame');
+    await tester.pumpAndSettle();
+    expect(await raw, 'https://example.invalid/?token=t3');
+    expect(find.text('home'), findsOneWidget);
   });
 }
