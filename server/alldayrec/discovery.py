@@ -44,36 +44,42 @@ def name(server_id: str) -> str:
     return "AllDayRec-" + server_id[:8]
 
 
-async def interfaces(host):
-    rows = addresses.pick(await anyio.to_thread.run_sync(addresses.interfaces), host)
+def interfaces(host):
+    rows = addresses.pick(addresses.interfaces(), host)
     return [r["ip"] for r in rows if private(r["ip"])]
 
 
 async def advertise(server_id: str, host: str, port: int):
     try:
-        from zeroconf import ServiceInfo
-        from zeroconf.asyncio import AsyncZeroconf
+        from zeroconf import ServiceInfo, Zeroconf
+
+        # Create and close the responder off the ASGI event loop. Each operation
+        # finishes before the next one starts, including during server shutdown.
+        limiter = anyio.CapacityLimiter(1)
+
+        async def call(fn, *args):
+            return await anyio.to_thread.run_sync(fn, *args, limiter=limiter)
 
         label = name(server_id)
-        ips = await interfaces(host)
+        ips = await call(interfaces, host)
         while True:
             if not ips:
                 await anyio.sleep(30)
-                ips = await interfaces(host)
+                ips = await call(interfaces, host)
                 continue
             info = ServiceInfo(SERVICE, f"{label}.{SERVICE}", port=port, server=f"{label}.local.",
                                properties={"v": "1", "server_id": server_id, "name": label}, parsed_addresses=ips)
-            dns = AsyncZeroconf(interfaces=ips)
+            dns = await call(Zeroconf, ips)
             try:
-                await dns.async_register_service(info)
+                await call(dns.register_service, info)
                 while True:
                     await anyio.sleep(30)
-                    current = await interfaces(host)
+                    current = await call(interfaces, host)
                     if current != ips:
                         ips = current
                         break
             finally:
-                with anyio.move_on_after(3, shield=True):
-                    await dns.async_close()
+                with anyio.CancelScope(shield=True):
+                    await call(dns.close)
     except Exception:
         log.warning("mDNS unavailable; use the QR code or enter the address manually")

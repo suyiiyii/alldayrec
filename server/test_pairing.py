@@ -131,7 +131,7 @@ def test_proof(state):
 
 
 def test_advertisement(state, monkeypatch):
-    import zeroconf.asyncio
+    import zeroconf
 
     assert discovery.identity() == state.server_id
     seen = []
@@ -140,15 +140,15 @@ def test_advertisement(state, monkeypatch):
         def __init__(self, interfaces):
             assert interfaces == [LAN]
 
-        async def async_register_service(self, info):
+        def register_service(self, info):
             seen.append(info)
             raise OSError
 
-        async def async_close(self):
+        def close(self):
             seen.append("closed")
 
     monkeypatch.setattr(addresses, "interfaces", lambda: [("en0", LAN), ("en1", PUBLIC)])
-    monkeypatch.setattr(zeroconf.asyncio, "AsyncZeroconf", DNS)
+    monkeypatch.setattr(zeroconf, "Zeroconf", DNS)
     anyio.run(discovery.advertise, state.server_id, state.host, state.port)
     info, closed = seen
     assert closed == "closed" and info.type == "_alldayrec._tcp.local."
