@@ -823,6 +823,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get pickFromAlbum => 'From album';
 
   @override
+  String get qrCameraUnavailable =>
+      'Camera unavailable. Check camera access in Settings or choose a photo.';
+
+  @override
   String get noQrInPhoto => 'No QR code found in this image';
 
   @override
