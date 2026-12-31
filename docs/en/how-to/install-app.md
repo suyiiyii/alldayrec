@@ -37,6 +37,16 @@ Pick one way:
 
 The APK the server offers is the file `live-record.apk` in the first tenant's data directory (`server/alldayrec/routes_pages.py`). In a Docker setup that follows the quickstart, that is `data/main/live-record.apk`. The app compares this file's version number with its own and offers the update.
 
+### GitHub APK 1.9.1 (192) package change
+
+Server operators should **upgrade the server before placing the new APK on it**. Older servers only compare build numbers and can offer a different package as an update. The new server only offers updates to matching packages.
+
+Android treats this as a separate app even though the signing key stays the same. Google Play builds are unaffected. To migrate from GitHub builds through 1.9.0:
+
+1. Finish all uploads and check your recordings on the web. Save local copies you want to keep elsewhere before uninstalling, which removes the app directory.
+2. Uninstall `com.suyiiyii.live_record`. Download and install `com.suyiiyii.alldayrec` from [GitHub Releases](https://github.com/suyiiyii/alldayrec/releases). Keep one version per phone so only one app connects to your recorder.
+3. Scan again to connect to the same server and bind the recorder again. New copies are in your account's `recordings` folder under `Android/data/com.suyiiyii.alldayrec/files/accounts/`.
+
 ### iOS
 
 Install [AllDayRec from the App Store](https://apps.apple.com/app/id6838781769).

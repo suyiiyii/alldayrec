@@ -77,7 +77,7 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 
 | Method | Description | Parameters |
 |---|---|---|
-| `GET` | What /app.apk is: the Android app compares versionCode with its own build number and offers the update. | — |
+| `GET` | Offer /app.apk only to its Android package. | `package?` (query, string) |
 
 ### `/api/late-backfill`
 

@@ -4,13 +4,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:live_record/l10n/app_localizations.dart';
+import 'package:live_record/settings.dart';
 import 'package:live_record/update.dart';
 
-Map apk(int code) => {'versionName': '1.4.$code', 'versionCode': code, 'size': 71311007};
+Map apk(int code) => {'package': applicationId, 'versionName': '1.4.$code', 'versionCode': code, 'size': 71311007};
 
 void main() {
   test('newer than this build: offered', () {
     expect(apkOffer(apk(18), 17, 0), apk(18));
+  });
+  test('a different or unknown package is never offered', () {
+    expect(apkOffer({...apk(18), 'package': 'other.app'}, 17, 0), isNull);
+    expect(apkOffer({'versionCode': 18}, 17, 0), isNull);
   });
   test('the same or an older build: nothing', () {
     expect(apkOffer(apk(17), 17, 0), isNull);

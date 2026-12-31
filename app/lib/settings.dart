@@ -74,7 +74,7 @@ const iosStoreUrl = String.fromEnvironment('LR_IOS_STORE_URL');
 /// The Android package name (`--dart-define=LR_APPLICATION_ID=com.example.app`, build.gradle.kts): the recordings'
 /// folder under Android/data is named after it.
 const _applicationId = String.fromEnvironment('LR_APPLICATION_ID');
-const applicationId = _applicationId == '' ? 'com.suyiiyii.live_record' : _applicationId;
+const applicationId = _applicationId == '' ? 'com.suyiiyii.alldayrec' : _applicationId;
 
 /// Where the web pages' 问 AI answers can be reported (`--dart-define=LR_REPORT_EMAIL=abuse@example.com`): the pages
 /// show 举报 only when it is set (they read it from the user agent, home.dart).

@@ -37,6 +37,16 @@ App 录手机麦克风或蓝牙录音设备，把音频上传到你的服务器�
 
 服务器提供的 APK 是第一个租户数据目录里的 `live-record.apk` 文件（`server/alldayrec/routes_pages.py`）。按快速开始部署的 Docker 里，就是 `data/main/live-record.apk`。App 会对比这个文件的版本号，提示更新。
 
+### GitHub APK 1.9.1（192）换包说明
+
+服务器管理员请**先升级服务端，再放新版 APK**。旧服务端只比较构建号，可能把另一个包当作原地更新。新版服务端只向同包名的 App 提供更新。
+
+从 1.9.0 或更早的 GitHub 版迁移时，签名密钥不变，安卓仍会把新包当作独立应用。Google Play 版不受影响。
+
+1. 在旧版确认待上传为零，并在网页核对录音。另存需要的本地副本，卸载会清除应用目录。
+2. 卸载旧版 `com.suyiiyii.live_record`，从 [GitHub Releases](https://github.com/suyiiyii/alldayrec/releases) 下载安装新版 `com.suyiiyii.alldayrec`。同一台手机只留一个版本，避免争抢设备。
+3. 重新扫码连接原服务器，重新绑定录音设备。新副本在 `Android/data/com.suyiiyii.alldayrec/files/accounts/` 下对应账号的 `recordings` 目录。
+
 ### iOS
 
 从 [App Store](https://apps.apple.com/app/id6838781769) 安装 AllDayRec。

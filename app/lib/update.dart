@@ -23,8 +23,9 @@ const _ch = MethodChannel('live_record/recorder');
 /// The server's APK (/api/app/latest) when its versionCode is above this build's and above the one whose offer was
 /// closed; null otherwise, also for anything that is not such an answer.
 Map? apkOffer(Object? latest, int mine, int dismissed) {
-  final code = latest is Map ? latest['versionCode'] : null;
-  return code is int && code > mine && code > dismissed ? latest as Map : null;
+  if (latest is! Map || latest['package'] != applicationId) return null;
+  final code = latest['versionCode'];
+  return code is int && code > mine && code > dismissed ? latest : null;
 }
 
 /// The build whose offer was closed [on] (a yyyy-mm-dd day), kept only that day: the next day it is offered again.
@@ -37,7 +38,7 @@ enum UpdateCheck { newer, latest, signedOut, offline, unauthorized, noApk, faile
 /// What 设置 › 检查更新 tells from /api/app/latest's status and (decoded) body.
 UpdateCheck checkResult(int status, Object? latest, int mine) => switch (status) {
       200 when apkOffer(latest, mine, 0) != null => UpdateCheck.newer,
-      200 when latest is Map && latest['versionCode'] is int => UpdateCheck.latest,
+      200 when latest is Map && latest['package'] == applicationId && latest['versionCode'] is int => UpdateCheck.latest,
       401 => UpdateCheck.unauthorized,
       404 => UpdateCheck.noApk,  // also a server without the route
       _ => UpdateCheck.failed,
@@ -123,7 +124,7 @@ class UpdateBannerState extends State<UpdateBanner> with WidgetsBindingObserver 
       if (s.token.isEmpty) return (UpdateCheck.signedOut, null);
       final http.Response res;
       try {
-        res = await http.get(Uri.parse('${s.server}/api/app/latest'), headers: {'Authorization': 'Bearer ${s.token}'})
+        res = await http.get(Uri.parse('${s.server}/api/app/latest').replace(queryParameters: {'package': applicationId}), headers: {'Authorization': 'Bearer ${s.token}'})
             .timeout(const Duration(seconds: 30));
       } catch (e) {
         return (UpdateCheck.offline, e);

@@ -4,6 +4,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch 
 import AppHeader from "../components/AppHeader.vue";
 import Listen from "../components/Listen.vue";
 import Skeleton from "../components/Skeleton.vue";
+import { hostedApk, releases } from "../lib/apk";
 import { inApp } from "../lib/app";
 import { t } from "../i18n";
 import {
@@ -163,15 +164,14 @@ watch(
 );
 // an app older than the newest build any phone runs or /app.apk has (both platforms share the build number): the
 // iPhone that stayed on 1.3.0 for days. Not an app-store build: its store decides when it gets the next one
-const apk = ref(0);
+const apk = ref({ version: 0, changedPackage: false });
 onMounted(async () => {
-  apk.value = await get<{ versionCode: number }>("/api/app/latest").then(
-    (a) => a.versionCode,
-    () => 0, // no APK on this server
-  );
+  apk.value = await hostedApk();
 });
-const newest = computed(() => Math.max(apk.value, ...devices.value.map((d) => build(d.hw?.app))));
+const newest = computed(() => Math.max(apk.value.version, ...devices.value.map((d) => build(d.hw?.app))));
 const outdated = (d: DeviceStatus) => !!d.hw?.app && !d.hw.store_build && build(d.hw.app) < newest.value;
+const reinstall = (d: DeviceStatus) =>
+  apk.value.changedPackage && !inApp && !d.hw?.store_build && d.hw?.os?.startsWith("Android") && build(d.hw.app) < 192;
 const at = (iso: string | null) => (iso ? `${localYmd(iso).slice(5)} ${hhmm(iso)}` : "—");
 function span(s: number) {
   const m = Math.round(s / 60);
@@ -420,7 +420,11 @@ const retryLate = (device: string) =>
             <span>{{ t("progress.phone") }}</span
             ><span :class="{ bad: outdated(d) }"
               >{{ phoneLine(d.hw)
-              }}{{ outdated(d) ? t("progress.outdated", { n: newest }) : "" }}</span
+              }}{{ outdated(d) ? t("progress.outdated", { n: newest }) : "" }}
+              <template v-if="reinstall(d)">
+                {{ t("connect.reinstall") }}
+                <a :href="releases" target="_blank" rel="noopener">{{ t("connect.apkGithub") }}</a>
+              </template></span
             >
             <span>{{ t("progress.phoneState") }}</span
             ><span :class="{ bad: hot(d.hw) }">{{ phoneState(d.hw) || "—" }}</span>

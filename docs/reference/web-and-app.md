@@ -80,7 +80,7 @@ App 的四个底部标签 **时间线**、**实时**、**人物** 显示服务�
 
 | 设置 | 说明 |
 |---|---|
-| 本地保留录音 | 上传后按日期保留副本。iOS 在「文件」App › 我的 iPhone › AllDayRec › recordings 下按账号分目录。安卓在 `Android/data/com.suyiiyii.live_record/files/accounts/` 下对应账号的 `recordings` 目录。旧版副本仍在原来的 recordings 目录 |
+| 本地保留录音 | 上传后按日期保留副本。iOS 在「文件」App › 我的 iPhone › AllDayRec › recordings 下按账号分目录。安卓在 `Android/data/com.suyiiyii.alldayrec/files/accounts/` 下对应账号的 `recordings` 目录。旧版副本仍在原来的 recordings 目录 |
 | 网页与 AI 摘要语言 | 网页和大模型写内容用的语言，与网页「我的」里的 **语言** 是同一项 |
 | 锁屏显示对话内容 | 锁屏上是否显示正在说的话 |
 | 热词和术语、接入 AI | 网页 `/terms` 和 `/connect` |
