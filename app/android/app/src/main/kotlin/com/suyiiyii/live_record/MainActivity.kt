@@ -26,6 +26,7 @@ class MainActivity : FlutterActivity() {
     private var picked: MethodChannel.Result? = null  // a web page's file picker, open: its answer (onActivityResult)
     private var folder: Pair<String, MethodChannel.Result>? = null
     private var network: MethodChannel.Result? = null
+    private var cameraPermission: MethodChannel.Result? = null
     private var recorderChannel: MethodChannel? = null
     private var pendingDeepLink: String? = null
 
@@ -119,16 +120,6 @@ class MainActivity : FlutterActivity() {
         super.onDestroy()
     }
 
-    private var cameraPermission: MethodChannel.Result? = null
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 4) {
-            cameraPermission?.success(granted(Manifest.permission.CAMERA))
-            cameraPermission = null
-        }
-    }
-
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
         registerQrScanner(this, engine) { result ->
@@ -137,7 +128,7 @@ class MainActivity : FlutterActivity() {
                 cameraPermission != null -> result.success(false)
                 else -> {
                     cameraPermission = result
-                    requestPermissions(arrayOf(Manifest.permission.CAMERA), 4)
+                    requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_PERMISSION)
                 }
             }
         }
@@ -563,16 +554,23 @@ class MainActivity : FlutterActivity() {
         picked = null
     }
 
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
-        super.onRequestPermissionsResult(code, permissions, results)
-        if (code == LOCAL_NETWORK) {
-            network?.success(results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
-            network = null
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        when (requestCode) {
+            CAMERA_PERMISSION -> {
+                cameraPermission?.success(granted(Manifest.permission.CAMERA))
+                cameraPermission = null
+            }
+            LOCAL_NETWORK -> {
+                network?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+                network = null
+            }
         }
     }
 
     private companion object {
         const val PICK_FILES = 3
+        const val CAMERA_PERMISSION = 4
         const val PICK_FOLDER = 41
         const val LOCAL_NETWORK = 42
     }
