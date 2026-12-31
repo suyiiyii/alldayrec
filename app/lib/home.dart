@@ -15,9 +15,13 @@ import 'account_auth.dart';
 import 'account_page.dart';
 import 'app_link.dart';
 import 'audio_progress.dart';
+import 'client_extensions.dart';
 import 'consent.dart';
 import 'connection.dart';
 import 'debug_server.dart';
+import 'device_command.dart';
+import 'native_bridge.dart';
+import 'qr_scan_page.dart';
 import 'l10n/app_localizations.dart';
 import 'live_summary_push.dart';
 import 'page_widgets.dart';
@@ -638,6 +642,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// The views of /me the server says its pages know, for the session that asked. Not known: `records`, which every
   /// server shows (the whole page where even that is unknown).
   (int, Set<String>) _webViews = (-1, const {});
+  final _commands = DeviceCommands();
+  String get _owner => settings == null ? '' : _ownerKeyFor(settings!, _activeMode, _currentSession()) ?? '';
+  int _extensionsGeneration = -1;
+  ClientExtensions _config = const ClientExtensions();
+  ClientExtensions get _extensions => _extensionsGeneration == _sessionGen && _signedIn ? _config : const ClientExtensions();
+  (int, String)? _dismissed;
   bool _knowsView(String view) => _webViews.$1 == _sessionGen && _webViews.$2.contains(view);
 
   int? _fetchingConfig;
@@ -655,6 +665,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       var offline = false;
       final got = await Slices.fetch(s, stillCurrent: current, onUnreachable: () => offline = true,
           onClientPerf: (on) => webPerf.setEnabled(on),
+          onExtensions: (body) {
+            setState(() {
+              _extensionsGeneration = generation;
+              _config = ClientExtensions.parse(body);
+            });
+          },
           onWebViews: (views) => setState(() => _webViews = (generation, views)));
       if (!current()) return;
       if (got != null && running) await Recorder.slices(got);
@@ -705,6 +721,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     int? tab,
     WebLoad? modalLoad,
     Uri? modalUrl,
+    bool serverOnly = false,
     VoidCallback? onModalChanged,
     ValueChanged<String>? onModalTitle,
     VoidCallback? onModalReload,
@@ -738,6 +755,21 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (p is WebKitWebViewController) p.setInspectable(true);  // Safari's Develop menu on a Mac the phone trusts
     if (p is WebKitWebViewController) p.setAllowsBackForwardNavigationGestures(true);  // iOS: swipe from the left edge = back
     if (ua != null) c.setUserAgent(ua);
+    final native = NativeBridge(
+      server: _activeServer, owner: _owner, active: active, currentUrl: c.currentUrl,
+      evaluate: c.runJavaScriptReturningResult, reply: c.runJavaScript, commands: _commands,
+      confirm: (device, op, args) => confirmCommand(context, device, op, args),
+      offline: () => _showSnack(AppLocalizations.of(context).commandOffline),
+      scan: (hint) async {
+        String? cameraError;
+        final result = await Navigator.push<String>(context, MaterialPageRoute(builder: (_) => QrScanPage(
+          returnText: true, hint: hint, onCameraError: (error) => cameraError = error,
+        )));
+        // Album decoding is still available if camera access was denied.
+        if (result == null && cameraError != null) throw PlatformException(code: cameraError!);
+        return result;
+      },
+    );
     WebSessionBridge? bridge;
     if (adapter.mode == AuthMode.managed && _signedIn && (tab != null || modalLoad != null)) {
       if (modalLoad != null) _managedModals.add(c);
@@ -760,6 +792,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       // Keep the WebView HTTP cache intact across launches: index.html uses no-cache + ETag (304) and
       // hashed /assets/* are immutable. Cache, cookies and snapshots are cleared only on server/account switch or logout.
       // the app's own pages from a page's button (web lib/app.ts openNative)
+      ..addJavaScriptChannel('AllDayRecBridge', onMessageReceived: (m) => native.receive(m.message).ignore())
       ..addJavaScriptChannel('AllDayRec', onMessageReceived: (m) async {
         if (!sameOrigin(await c.currentUrl(), settings?.server ?? '') || !active()) return;
         if (m.message.startsWith('title:')) {
@@ -841,6 +874,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           },
           onNavigationRequest: (r) {
             final wLoad = currentLoad();
+            if (serverOnly && !strictOrigin(r.url, _activeServer)) {
+              if (r.isMainFrame && wLoad != null && !wLoad.loaded) {
+                wLoad.blocked();
+                onModalChanged?.call();
+              }
+              return NavigationDecision.prevent;
+            }
             return navigation(r, settings?.server ?? '', (u) => Recorder.open(u).ignore(),
                 loaded: wLoad == null || wLoad.loaded,
                 failed: wLoad == null ? null : () {
@@ -856,6 +896,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
               ? null
               : (u) {
                   if (!active()) return;
+                  native.started();
                   bridge?.started(u);
                   currentLoad()?.started(u);
                   if (tab != null) {
@@ -1212,11 +1253,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   /// A web page (待办, 收藏与记忆, 处理进度...) in a WebView of its own, there while open;
   /// back (the key or the app bar's arrow) closes a dialog on the page, then goes through its history, as in the tabs' WebViews.
-  Future<void> _openWeb(String title, String path) async {
+  Future<void> _openWeb(String title, String path, {bool serverOnly = false}) async {
     final generation = _sessionGen;
     await _applyWebViewCookies(_currentSession()).catchError((Object _) {});
     if (!mounted || !_signedIn || generation != _sessionGen) return;
     final modalUri = _url(path);
+    if (serverOnly && (!localPath(path) || !strictOrigin(modalUri.toString(), _activeServer))) return;
     var open = true;
     final label = ValueNotifier(title);
     await Navigator.push<void>(context, MaterialPageRoute(builder: (_) => Scaffold(
@@ -1229,6 +1271,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           onModalTitle: (value) => label.value = value.isEmpty ? title : value,
           modalLoad: load,
           modalUrl: modalUri,
+          serverOnly: serverOnly,
           modalActive: () => open,
           onModalChanged: onChanged,
           onModalReload: onReload,
@@ -1840,6 +1883,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       ),
       body: Column(children: [
               UpdateBanner(key: updates),
+              if (_extensions.notice case final notice? when notice.applies(version) && _dismissed != (_sessionGen, notice.minimum))
+                NoticeTile(notice, () => setState(() => _dismissed = (_sessionGen, notice.minimum))),
               if (showMicWarning(status)) const MicWarning(),
               if (ble) BeanSlowBanner(status: status, onWifi: _askBeanWifi, onReconnect: status['dfuBusy'] != true ? _askBeanReconnect : null),
               if (!ble) MicRecoveryBanner(status: status, stopping: stopping, onResume: _resumeMic, onStop: _stop),
@@ -1893,6 +1938,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     _open(
       AppLocalizations.of(context).settings,
       SettingsPage(
+        entries: _extensions.settings,
+        onEntry: (title, path) {
+          if (generation == _sessionGen) _openWeb(title, path, serverOnly: true);
+        },
         settings: settings!,
         adapter: _adapter,
         version: version,
@@ -1959,6 +2008,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// A Live Activity tap (alldayrec://live|device|upload): open the most relevant page. The card's deep link picks
   /// the upload page while a transfer is in trouble, the recorder page for a recorder, else the live page.
   void _onDeepLink(String raw) {
+    if (raw.startsWith('local:') && mounted) {
+      if (settings == null) {
+        _pendingLink = raw;
+      } else if (_signedIn && _owner.isNotEmpty) {
+        final prefix = 'local:${Settings.ownerTag(_owner)}:';
+        if (raw.startsWith(prefix) && localPath(raw.substring(prefix.length))) {
+          _openWeb('AllDayRec', raw.substring(prefix.length), serverOnly: true);
+        }
+      }
+      return;
+    }
     final target = appLinkTarget(raw);
     if (target == null || !mounted) return;
     if (settings == null) {
@@ -2026,6 +2086,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         ValueListenableBuilder(valueListenable: _incoming, builder: (_, items, _) => items.isEmpty
             ? const SizedBox.shrink() : entry(Icons.inbox_outlined, '${l.pendingAudio} · ${items.length}', _openIncoming)),
         entry(Icons.file_upload_outlined, l.importRecordings, () => _openWeb(l.importRecordings, '/import')),
+        for (final e in _extensions.me) e.tile(context, (title, path) => _openWeb(title, path, serverOnly: true)),
       ]),
       groupCard(context, l.groupGeneral, [entry(Icons.settings_outlined, l.settings, _openSettings, l.settingsSub)]),
     ]);

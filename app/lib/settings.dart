@@ -65,6 +65,7 @@ class Settings {
   }
 
   static String importScope(String owner) => _shortSha256Hex(owner);
+  static String ownerTag(String owner) => _shortSha256Hex(owner);
 
   /// Resolves persisted `glance` strictly for [ownerKey]; unknown or mismatched owners default to `false`.
   static Future<bool> resolveGlanceForOwner(String? ownerKey) async {
@@ -179,6 +180,7 @@ class Slices {
     void Function(bool enabled)? onClientPerf,
     void Function(Set<String> views)? onWebViews,
     void Function()? onUnreachable,
+    void Function(Map body)? onExtensions,
     bool Function()? stillCurrent,
   }) async {
     final server = s.server, bearer = s.effectiveUploadToken;
@@ -201,6 +203,8 @@ class Slices {
         await p.setString('server_id', id);
         if (!current()) return null;
       }
+      // A proxy may redirect old slice requests. Never let a redirect supply native actions.
+      onExtensions?.call(res.redirects.isEmpty ? body : const {});
       final views = body['web_views'];
       onWebViews?.call({if (views is List) ...views.whereType<String>()});
       if (body['client_perf'] is bool) {

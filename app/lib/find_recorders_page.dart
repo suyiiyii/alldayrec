@@ -13,7 +13,7 @@ import 'settings.dart';
 
 /// True for our own LR-* hardware recorders (excludes third-party Feishu D3200-* beans).
 bool isOwnRecorderName(String? name) =>
-    name != null && RegExp(r'^LR-[A-Z0-9]+(-[0-9A-F]{4})?$').hasMatch(name);
+    name != null && RegExp(r'^LR-[A-Z0-9]+(?:-[A-Z0-9]+)*$').hasMatch(name);
 
 /// Dialog to edit or clear a local alias for hardware recorder [name].
 /// Returns the saved trimmed alias (empty string if cleared), or null if cancelled.

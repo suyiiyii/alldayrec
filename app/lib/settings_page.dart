@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'account_auth.dart';
 import 'consent.dart';
 import 'debug_server.dart';
+import 'client_extensions.dart';
 import 'l10n/app_localizations.dart';
 import 'page_widgets.dart';
 import 'recorder.dart';
@@ -14,6 +15,8 @@ import 'recording_copies.dart';
 import 'settings.dart';
 
 class SettingsPage extends StatefulWidget {
+  final List<ServerEntry> entries;
+  final void Function(String, String)? onEntry;
   final Settings settings;
   final AccountAuthAdapter adapter;
   final AccountPrivacyApi privacyApi;
@@ -32,6 +35,8 @@ class SettingsPage extends StatefulWidget {
     required this.onLanguage,
     required this.onCheckUpdate,
     required this.onWeb,
+    this.entries = const [],
+    this.onEntry,
     this.privacyApi = const AccountPrivacyApi(),
     this.privacyExtra,
   });
@@ -265,6 +270,9 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
       ]),
       if (extra != null) ...[const SizedBox(height: 12), extra],
+      if (widget.entries.isNotEmpty) groupCard(context, l.groupGeneral, [
+        for (final e in widget.entries) e.tile(context, widget.onEntry ?? widget.onWeb),
+      ]),
       groupCard(context, l.about, [
         ListTile(key: const Key('settings_check_update'), title: Text(l.checkUpdate), trailing: next, onTap: widget.onCheckUpdate),
         ListTile(title: Text(l.privacyPolicy), trailing: outside, onTap: () => openPrivacyPolicy(context)),

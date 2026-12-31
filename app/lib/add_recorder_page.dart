@@ -20,7 +20,7 @@ List<Map> mergeNearby(List<Map> rows, List scan) {
   for (final Map d in scan) {
     var i = out.indexWhere((r) => r['address'] == d['address']);
     // a name is the recorder's own (a bean's from its MAC): its address may change between scans
-    if (i < 0 && RegExp(r'^(LR-[A-Z0-9]+|D3200)-[0-9A-F]{4}$').hasMatch(d['name'])) i = out.indexWhere((r) => r['name'] == d['name']);
+    if (i < 0 && RegExp(r'^(LR-[A-Z0-9]+(?:-[A-Z0-9]+)*|D3200)-[0-9A-F]{4}$').hasMatch(d['name'])) i = out.indexWhere((r) => r['name'] == d['name']);
     if (i < 0) {
       out.add({...d, 'missed': 0});
     } else if (out[i]['missed'] != 0) {  // else this scan has it twice (one name, two addresses): the first, stronger, stays

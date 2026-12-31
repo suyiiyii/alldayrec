@@ -769,6 +769,18 @@ class AppLocalizationsZh extends AppLocalizations {
   String get serverHint => 'https://example.com';
 
   @override
+  String get commandOffline => '录音设备未连接，请确认设备已开机并在手机附近。';
+
+  @override
+  String get scanCode => '扫描二维码';
+
+  @override
+  String get recorderCommand => '允许服务器向这台录音设备发送设置命令吗？';
+
+  @override
+  String get allowCommand => '允许';
+
+  @override
   String get scanToSignIn => '扫码连接';
 
   @override
