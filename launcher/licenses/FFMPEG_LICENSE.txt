@@ -1,0 +1,35 @@
+FFmpeg
+
+AllDayRec Launcher bundles a standalone FFmpeg binary inside the desktop
+application bundle (`Contents/Resources/bin/ffmpeg` on macOS, `bin\ffmpeg.exe`
+on Windows) at packaging time so users do not need to install FFmpeg manually.
+FFmpeg is invoked exclusively as a separate child process by the local
+AllDayRec server; neither the launcher nor the server links against FFmpeg
+libraries in-process.
+
+FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project.
+Copyright (c) 2000-2026 the FFmpeg developers.
+Project website & source code: https://ffmpeg.org/
+
+License terms:
+- Depending on the build configuration used when packaging a release artifact,
+  the bundled FFmpeg binary is licensed under either:
+  - GNU Lesser General Public License (LGPL) version 2.1 or later
+    (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html), or
+  - GNU General Public License (GPL) version 2 or later
+    (https://www.gnu.org/licenses/old-licenses/gpl-2.0.html) if GPL-enabled
+    encoders/filters are included in the packaged build.
+- Exact build configuration and copyright banners can be inspected on any
+  packaged binary by running `ffmpeg -version` and `ffmpeg -L`.
+- Corresponding FFmpeg source code and build configuration for every official
+  AllDayRec Launcher release are archived alongside the release notes or linked
+  from https://github.com/suyiiyii/alldayrec/releases.
+
+GNU LESSER GENERAL PUBLIC LICENSE Version 2.1 (summary reference):
+This library is free software; you can redistribute it and/or modify it under
+the terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 2.1 of the License, or (at your option) any
+later version. This software is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General
+Public License for more details.
