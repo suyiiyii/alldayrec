@@ -301,7 +301,14 @@ def load(path: Path = FILE) -> list[Tenant]:
     """The tenants file's tenants: one id and one token each (a token may be empty only for the only tenant)."""
     if not path.is_file():
         raise SystemExit(f"{path}: no tenants file (DATA_DIR; see tenant.py)")
-    if path.stat().st_mode & 0o077:
+    if sys.platform == "win32":
+        if not _private_windows_file(path):
+            raise SystemExit(
+                f'{path}: restrict the tenants file to the current Windows user. In cmd.exe run '
+                f'icacls "{path}" /inheritance:r /grant:r "%USERDOMAIN%\\%USERNAME%:F" '
+                'and check the owner and any remaining explicit entries with Windows Security properties.'
+            )
+    elif path.stat().st_mode & 0o077:
         raise SystemExit(f"{path}: others can read it, and it holds every token: chmod 600")
     expected = 'expected a JSON array of objects with string fields id, token, data, recordings, optional lang (zh or en), memory_capture, sound, seg_emb, persona_v2, place, place_async, place_sensitive, voice_tools, media_view, client_perf, curator, episodes (true or false) and todo_gate (off, shadow or on)'
 
@@ -310,7 +317,7 @@ def load(path: Path = FILE) -> list[Tenant]:
         raise SystemExit(f"{path}: {reason}; {expected}") from None
 
     try:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError:
         invalid("invalid text encoding")
     try:
@@ -349,13 +356,69 @@ def load(path: Path = FILE) -> list[Tenant]:
     return ts
 
 
+def _windows_user():
+    import win32api
+    import win32con
+    import win32security as security
+
+    process = security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    try:
+        return security.GetTokenInformation(process, security.TokenUser)[0]
+    finally:
+        process.Close()
+
+
+def _private_windows_file(path, handle=None):
+    import win32security as security
+
+    user = _windows_user()
+    flags = security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION
+    info = (security.GetFileSecurity(str(path), flags) if handle is None else
+            security.GetSecurityInfo(handle, security.SE_FILE_OBJECT, flags))
+    acl = info.GetSecurityDescriptorDacl()
+    if info.GetSecurityDescriptorOwner() != user or acl is None or not acl.GetAceCount():
+        return False
+    # Fail closed for unknown ACE types, including grants to groups.
+    for i in range(acl.GetAceCount()):
+        ace = acl.GetAce(i)
+        if ace[0][0] != security.ACCESS_ALLOWED_ACE_TYPE or ace[-1] != user:
+            return False
+    return True
+
+
+def _create_windows_file(path, data):
+    import pywintypes
+    import win32con
+    import win32file
+    import win32security as security
+
+    # Set an owner-only, protected DACL at creation, before writing any credentials.
+    sid = security.ConvertSidToStringSid(_windows_user())
+    attrs = pywintypes.SECURITY_ATTRIBUTES()
+    attrs.bInheritHandle = False
+    attrs.SECURITY_DESCRIPTOR = security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        f"O:{sid}D:P(A;;FA;;;{sid})", security.SDDL_REVISION_1)
+    handle = win32file.CreateFile(str(path), win32con.GENERIC_WRITE, 0, attrs, win32con.CREATE_NEW,
+                                  win32con.FILE_ATTRIBUTE_NORMAL, None)
+    try:
+        if not _private_windows_file(path, handle):
+            raise PermissionError("Cannot protect tenants file on this volume")
+        win32file.WriteFile(handle, data.encode("utf-8"))
+    finally:
+        handle.Close()
+
+
 def create(path: Path = FILE) -> str:
     """A first start's tenants file: one tenant, main, with a random token and its store beside the file (as
     tenants.sh add makes one). Returns the token."""
     t = {"id": "main", "token": secrets.token_urlsafe(24), "data": str(path.parent / "main"), "recordings": str(path.parent / "main/recordings")}
     path.parent.mkdir(parents=True, exist_ok=True)
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
-        f.write(json.dumps([t], indent=1) + "\n")
+    data = json.dumps([t], indent=1) + "\n"
+    if sys.platform == "win32":
+        _create_windows_file(path, data)
+    else:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            f.write(data)
     return t["token"]
 
 

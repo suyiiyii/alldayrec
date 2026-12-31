@@ -35,7 +35,7 @@ def candidates(days: int, today: dt.date | None = None) -> tuple[dict, dict]:
     for path in sorted(T().data.glob("*.passes.jsonl")):
         if not (str(first - dt.timedelta(days=1)) <= path.name[:10] <= str(today)):
             continue
-        with path.open() as f:
+        with path.open(encoding="utf-8") as f:
             for line in f:
                 try:
                     p = json.loads(line)

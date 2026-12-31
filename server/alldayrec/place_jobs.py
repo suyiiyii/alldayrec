@@ -1,11 +1,11 @@
 """Opt-in place consumer. One loop per mounted tenant; SQLite, not the wake-up, owns progress."""
-import fcntl
 import logging
 import time
 from contextlib import contextmanager
 
 import anyio
 
+from alldayrec import filelock
 from alldayrec import model_client
 from alldayrec import db, place, tenant, ws
 from alldayrec.core import conversation_rows
@@ -55,7 +55,7 @@ def subscribe():
                 if team.draining:
                     await anyio.sleep_forever()
                 try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    filelock.acquire(lock)
                 except BlockingIOError:
                     with anyio.move_on_after(1):
                         await team.drain_requested.wait()

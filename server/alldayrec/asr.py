@@ -9,6 +9,7 @@ import math
 import os
 import re
 import secrets
+import subprocess
 import time
 import urllib.error
 
@@ -288,7 +289,8 @@ async def diarize(x: np.ndarray, model: str = FILE_MODELS[0]) -> list[dict]:
     t_enc = time.perf_counter()
     async with threads.MEDIA:
         ogg = (await anyio.run_process(["ffmpeg", "-v", "error", "-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", "pipe:0",
-                                        "-c:a", "libopus", "-b:a", "16k", "-f", "ogg", "pipe:1"], input=gain.to16(x).tobytes())).stdout
+                                        "-c:a", "libopus", "-b:a", "16k", "-f", "ogg", "pipe:1"], input=gain.to16(x).tobytes(),
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))).stdout
     t_up = time.perf_counter()
     url = await upload(ogg, "audio/ogg")
     auth = {"Authorization": "Basic " + base64.b64encode(os.environ["ASR_SERVICE_BASIC_AUTH"].encode()).decode()}

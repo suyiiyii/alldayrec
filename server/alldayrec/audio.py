@@ -13,7 +13,6 @@ import contextlib
 import ctypes
 import ctypes.util
 import datetime as dt
-import fcntl
 import io
 import logging
 import math
@@ -28,7 +27,7 @@ import time
 import wave
 import zlib
 from contextlib import nullcontext
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import anyio
 import anyio.to_thread
@@ -444,6 +443,21 @@ def _wav_decode(body: bytes) -> np.ndarray | None:
     return np.frombuffer(raw, np.int16).copy()
 
 
+@contextlib.contextmanager
+def decoder_input(suffix=""):
+    """A seekable input ffmpeg can reopen by name, including on Windows before Python 3.12."""
+    if os.name != "nt":
+        with tempfile.NamedTemporaryFile(suffix=suffix) as f:
+            yield f
+        return
+    f = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+    try:
+        with f:
+            yield f
+    finally:
+        Path(f.name).unlink(missing_ok=True)
+
+
 def decode(body: bytes, aac: bool = False, n: int | None = None, prev: bytes | None = None) -> np.ndarray | None:
     """One piece's bytes as 16 kHz mono int16; None when it cannot be decoded. aac: an ADTS piece, cut to the n
     samples its client wrote (exact), or unpadded when it did not say (older apps, a piece cut short by a kill).
@@ -457,10 +471,10 @@ def decode(body: bytes, aac: bool = False, n: int | None = None, prev: bytes | N
     if prev is not None:
         body = primed(prev, body)
     run = lambda args, data: subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", *args, "-f", "s16le", "-ac", "1", "-ar", str(SR),
-                                             "pipe:1"], input=data, capture_output=True)
+                                             "pipe:1"], input=data, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
     def from_file(*args):  # an .m4a keeps its index (moov) after the audio: ffmpeg cannot seek back to it in a pipe
-        with tempfile.NamedTemporaryFile() as f:  # (10-26: an imported 60 s one decoded to nothing)
+        with decoder_input() as f:  # (10-26: an imported 60 s one decoded to nothing)
             f.write(body)
             f.flush()
             return run([*args, "-i", f.name], None)
@@ -519,10 +533,10 @@ def envelope(x: np.ndarray) -> bytes:
     return bytes(np.where(e > 0, np.clip(np.round(-20 * np.log10(np.maximum(e, 1e-12) / 32768 ** 2)), 0, 254), 255).astype(np.uint8))
 
 
-def hour_file(device: str, start_ms: int, ext: str) -> Path:
+def hour_file(device: str, start_ms: int, ext: str) -> PurePosixPath:
     """Where a piece starting at start_ms goes, relative to the recordings dir: its device's file for that (local) hour."""
     t = dt.datetime.fromtimestamp(start_ms / 1000)
-    return Path("chunks") / _name(device) / f"{t:%Y-%m-%d}" / f"{t:%H}.{ext}"
+    return PurePosixPath("chunks") / _name(device) / f"{t:%Y-%m-%d}" / f"{t:%H}.{ext}"
 
 
 def _name(device: str) -> str:
@@ -570,7 +584,8 @@ def decode_process(args, output):
     Supervise progress instead of imposing a total runtime on long recordings.
     """
     async def run():
-        async with await anyio.open_process(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        async with await anyio.open_process(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
             try:
                 while True:
                     try:
@@ -593,7 +608,7 @@ def decode_process(args, output):
         # it with partial PCM and exit 255 (fftools/ffmpeg.c), which a file it cannot read never gives (it exits with an
         # error code below 255, or 0). Any other signal (SIGSEGV, SIGABRT) is ffmpeg crashing on the file: a bad file,
         # which would crash it again on every resend
-        if -code in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL) or code == 255:
+        if code == 255 or (code < 0 and -code in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGKILL", None))):
             raise DecoderTerminated(f"audio decoder terminated by signal {-code}" if code < 0 else
                                     "audio decoder stopped by a signal (exit 255)")
         return code
@@ -607,7 +622,7 @@ def decoded_file(source, aac=False, n=None, prev=None):
     """Seekable upload -> disk PCM, with the same priming and AAC trimming as decode().
     stdout/stderr never accumulate in RAM, even for a small compressed file lasting hours.
     """
-    with tempfile.NamedTemporaryFile() as pcm, tempfile.NamedTemporaryFile() as priming:
+    with tempfile.TemporaryFile() as pcm, decoder_input() as priming:
         source.seek(0)
         if prev is not None:
             body = source.read(COPY_BYTES + 1)
@@ -761,7 +776,7 @@ def piece_file(p):
             out.write(data)
             done += len(data)
 
-    with tempfile.NamedTemporaryFile() as source:
+    with decoder_input() as source:
         try:
             copy(p, source)
         except FileNotFoundError:
@@ -1333,7 +1348,7 @@ def _conv_audio_window(ca, offset: int, count: int, apply_gain: bool = True) -> 
             return None
         return gain.apply(w, dev, at) if (apply_gain and dev) else w
     seek = max(0, offset // SR - 2)
-    with tempfile.NamedTemporaryFile(suffix=".opus") as src, tempfile.TemporaryFile() as pcm:
+    with decoder_input(suffix=".opus") as src, tempfile.TemporaryFile() as pcm:
         done = 0
         while done < ca["size"]:
             chunk = store.of(path).read(path, done, min(ca["size"] - done, COPY_BYTES))
@@ -1366,7 +1381,7 @@ def _audio_path_still_used(path: str) -> bool:
 def delete_unreferenced_audio(path: str, *, forget_store_row: bool = True) -> bool:
     """Safely delete an audio file/object ONLY if no DB rows in `pieces` or `conversation_audio` still point to it.
 
-    For local files, acquires `_append` and cross-process `flock(LOCK_EX)` and re-checks DB after taking the flock
+    For local files, acquires `_append` and the cross-process append lock and re-checks the DB
     so neither in-process `/api/chunks` uploads nor standalone `trim retention` processes can suffer a TOCTOU unlink race.
     """
     if not path.startswith("s3:"):
@@ -1374,20 +1389,11 @@ def delete_unreferenced_audio(path: str, *, forget_store_row: bool = True) -> bo
             if _audio_path_still_used(path):
                 return False
             f = T().recordings / path
-            try:
-                h = open(f, "rb")
-            except FileNotFoundError:
-                h = None
-            if h is not None:
-                with h:
-                    fcntl.flock(h, fcntl.LOCK_EX)
-                    if _audio_path_still_used(path):
-                        return False
-                    store.local().delete(path)
-            else:
+            with store.deletion_lock(f) as exists:
                 if _audio_path_still_used(path):
                     return False
-                store.local().delete(path)
+                if exists:
+                    store.local().delete(path)
             if forget_store_row:
                 with db.tx(durable=True) as t:
                     t.execute("DELETE FROM store_objects WHERE path = ?", (path,))

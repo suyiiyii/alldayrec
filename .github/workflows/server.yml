@@ -8,6 +8,25 @@ concurrency:  # a new push to a PR cancels its run still going
   cancel-in-progress: true
 
 jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: python -m pip install uv
+      - run: choco install ffmpeg --yes --no-progress
+      - run: uv run --locked --python 3.12 alldayrec --help
+      - name: Native Windows locks, permissions, address picker and audio I/O
+        run: >-
+          uv run --locked --python 3.12 --with pytest pytest -q
+          test_platform_io.py test_addresses.py test_routes_snapshot.py test_import_m4a.py
+          test_late_audio.py::test_unicode_pass_roundtrip test_firmware.py
+          test_store.py::test_local test_store.py::test_local_seals_nothing
+          test_trim.py::test_one_apply_at_a_time test_trim.py::test_purge_holds_off_a_late_piece
+
   mcp-browser:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
