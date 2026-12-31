@@ -1125,6 +1125,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get beanWifiRecording => '豆子正在录音：先在豆子上停录，再点 Wi‑Fi 快传';
 
   @override
+  String get beanWifiPhoneOff => '手机 Wi‑Fi 没开：打开后再点一次 Wi‑Fi 快传';
+
+  @override
   String get beanWifiAsked => '已请求 Wi‑Fi 快传，当前传输停下后开始';
 
   @override

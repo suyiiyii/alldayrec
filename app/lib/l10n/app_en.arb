@@ -324,6 +324,7 @@
   "beanWifi": "Wi‑Fi fast transfer",
   "beanWifiSub": "Available once the bean stops recording; stay on this page meanwhile",
   "beanWifiRecording": "The bean is recording: stop it on the bean first, then tap Wi‑Fi fast transfer",
+  "beanWifiPhoneOff": "The phone's Wi‑Fi is off: turn it on, then tap Wi‑Fi fast transfer again",
   "beanWifiAsked": "Wi‑Fi fast transfer asked for: it starts once the current transfer stops",
   "beanWifiAskedVpn": "Wi‑Fi fast transfer asked for. A VPN is on: it may fail, turn the VPN off for it",
   "beanWifiPermission": "Wi‑Fi fast transfer needs the Nearby devices permission: allow it, then tap again (if you refused it before, turn it on in the system settings)",

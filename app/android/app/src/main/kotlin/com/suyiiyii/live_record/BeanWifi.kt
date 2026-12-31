@@ -7,6 +7,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import java.io.IOException
 import java.io.InputStream
@@ -490,6 +491,9 @@ class AndroidNet(private val ctx: Context, private val log: (String, String, Str
     }
 
     companion object {
+        /** The phone's Wi-Fi switch (still turning on: not yet). */
+        fun wifiOn(ctx: Context): Boolean = ctx.applicationContext.getSystemService(WifiManager::class.java).isWifiEnabled
+
         /** A VPN up: the bean's sockets may be kept off the hotspot (bindSocket refused). */
         fun vpn(ctx: Context): Boolean = ctx.getSystemService(ConnectivityManager::class.java).let { cm ->
             cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true

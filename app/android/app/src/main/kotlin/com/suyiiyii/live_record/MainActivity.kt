@@ -5,6 +5,7 @@ import android.app.DownloadManager
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -337,6 +338,12 @@ class MainActivity : FlutterActivity() {
                         requestPermissions(arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES), 3)
                         DeviceLog.app(b.name, "bean_wifi_ask", "要 Wi-Fi 快传（手动）：没有「附近的设备」权限，先申请", "warn", mapOf("permission" to false))
                         return@setMethodCallHandler result.success("permission")
+                    }
+                    if (b.hw["recording"] != true && !AndroidNet.wifiOn(this)) {  // the person turns it on, then taps again (#416)
+                        DeviceLog.app(b.name, "bean_wifi_ask", "要 Wi-Fi 快传（手动）：手机 Wi-Fi 没开，先打开", "warn", mapOf("wifi_off" to true))
+                        try { startActivity(Intent(if (Build.VERSION.SDK_INT >= 29) Settings.Panel.ACTION_WIFI else Settings.ACTION_WIFI_SETTINGS)) }
+                        catch (_: ActivityNotFoundException) {}  // the page's note says what to do
+                        return@setMethodCallHandler result.success("wifiOff")
                     }
                     b.wifiWanted = true  // while the bean records BeanSync logs bean_wifi_skip and goes on over BLE
                     b.wifiStep = mapOf("step" to "asked")  // until BeanSync's loop takes it: a BLE transfer under way stops first

@@ -2411,6 +2411,25 @@ class BeanTest {
         assertNull("gone once the bean is not recording", sync.wifiNote)
     }
 
+    /** The phone's Wi-Fi off at the tap, or turned off between the tap and the transfer (#416): no hotspot asked for, BLE
+     *  kept, the page says why. */
+    @Test fun wifiPhoneOffKeepsBle() {
+        for (atTap in listOf(true, false)) {
+            val dir = tmp.newFolder()
+            val bean = wifiBean(); var asked = 0
+            bean.wifiAsk = true
+            bean.phoneWifi = { if (atTap) false else asked++ == 0 }
+            val sync = wifiSync(bean, dir)
+            bean.script += {}
+            assertThrows(IOException::class.java) { sync.session(wt0 - 3_600_000, "") }
+            assertFalse("no hotspot, atTap=$atTap", 0x1A05 in bean.sentCmds())
+            assertTrue(bean.joins.isEmpty())
+            assertTrue(bean.logs.any { it.first == "bean_wifi_skip" })
+            assertEquals("beanWifiPhoneOff", sync.wifiNote?.get("code"))
+            assertEquals(mapOf("step" to "done", "end" to "fail"), sync.wifiStep?.filterKeys { it in setOf("step", "end") })
+        }
+    }
+
     /** BLE gone as the fast transfer lists a file just closed, before the hotspot (#405 review): the device page's step
      *  ends with why, not stuck at asked (its button off, read every 0.05 s); no hotspot asked for. */
     @Test fun wifiGoneWhileListing() {
@@ -3508,7 +3527,9 @@ class FakeBean(var now: Long) : BeanSync.Io {
     val wifiIgnore = mutableMapOf<Long, Int>()  // 1A/07s over Wi-Fi left unanswered: so many
     var joinFails: Exception? = null  // what wifiJoin throws: the person cancelling the system's dialog, no answer
     val joins = mutableListOf<Triple<String, String, ByteArray>>()
+    var phoneWifi: () -> Boolean = { true }
     override fun wifiAsked() = wifiAsk.also { wifiAsk = false }
+    override fun wifiOn() = phoneWifi()
     override fun pauseAsked() = pauseAsk.also { pauseAsk = null }
     override fun pauseKeep(until: Long) { pauseKept = until }
     override fun pauseKept() = pauseKept

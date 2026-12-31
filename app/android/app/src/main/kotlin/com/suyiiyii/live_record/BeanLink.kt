@@ -324,6 +324,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
                 "foreground" to (me.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND))
         }
         override fun wifiAsked() = wifiWanted.also { wifiWanted = false }
+        override fun wifiOn() = AndroidNet.wifiOn(ctx)
         override fun pauseAsked() = pauseWanted.also { pauseWanted = null }
         override fun pauseKeep(until: Long) = prefs.edit().apply { if (until > 0) putLong("pause:$name", until) else remove("pause:$name") }.apply()
         override fun pauseKept() = prefs.getLong("pause:$name", 0)
