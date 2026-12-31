@@ -36,21 +36,23 @@ class FileLocalTokenReader implements LocalTokenReader {
 class PairingFetchResult {
   const PairingFetchResult({
     required this.supported,
+    required this.enabled,
     required this.requests,
   });
 
   final bool supported;
+  final bool enabled;
   final List<PairingRequest> requests;
 }
 
 /// HTTP client talking exclusively to the local loopback AllDayRec server (`127.0.0.1:<port>`).
 ///
-/// Server contract alignment:
-/// - `GET /api/health` -> `{"ok": true}` (unauthenticated, existing)
-/// - `GET /api/status` -> existing monitor status payload + optional `version` / `setup_required` / `lan_enabled`
-/// - `GET /api/pair/pending` -> pending LAN/Tailscale pairing requests (SU-1713)
-/// - `POST /api/pair/requests/{id}/approve` (fallback `POST /api/pair/{id}/approve`)
-/// - `POST /api/pair/requests/{id}/reject` (fallback `POST /api/pair/{id}/reject`)
+/// Protocol-aligned endpoints (`docs/PROTOCOLS.md` & PR #636):
+/// - `GET /api/health` -> `{"ok": true}` or `{"ok": true, "setup": true}` (unauthenticated)
+/// - `GET /api/status` -> monitor status payload
+/// - `GET /api/pair/requests` -> `{"enabled": bool, "requests": [...]}`
+/// - `POST /api/pair/requests/{request_id}/approve`
+/// - `POST /api/pair/requests/{request_id}/reject`
 class ServerApiClient {
   ServerApiClient({
     http.Client? httpClient,
@@ -76,16 +78,28 @@ class ServerApiClient {
     };
   }
 
-  Future<bool> checkHealth(int port) async {
+  Future<ServerHealthStatus> probeHealth(int port) async {
     try {
       final resp =
           await _http.get(_uri(port, '/api/health')).timeout(requestTimeout);
-      if (resp.statusCode != 200) return false;
+      if (resp.statusCode != 200) return ServerHealthStatus.down;
       final decoded = jsonDecode(resp.body);
-      return decoded is Map && decoded['ok'] == true;
+      if (decoded is Map && decoded['ok'] == true) {
+        if (decoded['setup'] == true) {
+          return ServerHealthStatus.setup;
+        }
+        return ServerHealthStatus.running;
+      }
+      return ServerHealthStatus.down;
     } catch (_) {
-      return false;
+      return ServerHealthStatus.down;
     }
+  }
+
+  Future<bool> checkHealth(int port) async {
+    final status = await probeHealth(port);
+    return status == ServerHealthStatus.running ||
+        status == ServerHealthStatus.setup;
   }
 
   Future<ServerStatusSnapshot?> fetchStatus({
@@ -111,7 +125,7 @@ class ServerApiClient {
   }
 
   static ServerStatusSnapshot parseStatusSnapshot(Map<String, dynamic> json) {
-    final queued = (json['queued'] as num?)?.toInt() ?? 0;
+    final queued = (json['queued'] as num?)?.toInt();
     final explicitPending = (json['pending_recordings'] as num?)?.toInt();
     final summariesPending = (json['summaries_pending'] as num?)?.toInt() ?? 0;
 
@@ -167,15 +181,19 @@ class ServerApiClient {
       }
     }
 
+    final int? pendingTotal = explicitPending ??
+        (queued != null ? queued + latePending : null);
+
     return ServerStatusSnapshot(
+      available: true,
       serverVersion: json['version']?.toString(),
       commit: json['commit']?.toString(),
       phoneLastConnectedAt: latestConnection,
-      pendingRecordings: explicitPending ?? (queued + latePending),
+      pendingRecordings: pendingTotal,
       summariesPending: summariesPending,
       isRecording: json['recording'] == true,
       setupRequired: json['setup_required'] == true || json['needs_setup'] == true,
-      lanEnabled: json['lan_enabled'] == true,
+      lanEnabled: json['lan_enabled'] is bool ? json['lan_enabled'] as bool : null,
     );
   }
 
@@ -186,22 +204,32 @@ class ServerApiClient {
     try {
       final headers = await _authHeaders(dataDir);
       final resp = await _http
-          .get(_uri(port, '/api/pair/pending'), headers: headers)
+          .get(_uri(port, '/api/pair/requests'), headers: headers)
           .timeout(requestTimeout);
       if (resp.statusCode == 404 || resp.statusCode == 405) {
-        return const PairingFetchResult(supported: false, requests: []);
+        return const PairingFetchResult(
+          supported: false,
+          enabled: false,
+          requests: [],
+        );
       }
       if (resp.statusCode != 200) {
-        return const PairingFetchResult(supported: true, requests: []);
+        return const PairingFetchResult(
+          supported: true,
+          enabled: false,
+          requests: [],
+        );
       }
       final decoded = jsonDecode(resp.body);
+      final bool enabled =
+          decoded is Map && decoded['enabled'] is bool
+              ? decoded['enabled'] as bool
+              : true;
       final rawList = decoded is List
           ? decoded
           : (decoded is Map && decoded['requests'] is List)
               ? decoded['requests'] as List
-              : (decoded is Map && decoded['pending'] is List)
-                  ? decoded['pending'] as List
-                  : const [];
+              : const [];
       final parsed = <PairingRequest>[];
       for (final item in rawList) {
         if (item is Map<String, dynamic>) {
@@ -211,9 +239,17 @@ class ServerApiClient {
           }
         }
       }
-      return PairingFetchResult(supported: true, requests: parsed);
+      return PairingFetchResult(
+        supported: true,
+        enabled: enabled,
+        requests: parsed,
+      );
     } catch (_) {
-      return const PairingFetchResult(supported: true, requests: []);
+      return const PairingFetchResult(
+        supported: true,
+        enabled: false,
+        requests: [],
+      );
     }
   }
 
@@ -221,13 +257,24 @@ class ServerApiClient {
     required int port,
     required String dataDir,
     required String requestId,
+    String? verificationCode,
   }) async {
-    return _postPairingDecision(
-      port: port,
-      dataDir: dataDir,
-      requestId: requestId,
-      action: 'approve',
-    );
+    final headers = <String, String>{
+      ...await _authHeaders(dataDir),
+      'Content-Type': 'application/json',
+    };
+    final encodedId = Uri.encodeComponent(requestId);
+    final body = verificationCode != null && verificationCode.isNotEmpty
+        ? jsonEncode({'code': verificationCode.replaceAll(RegExp(r'\s+'), '')})
+        : '{}';
+    final resp = await _http
+        .post(
+          _uri(port, '/api/pair/requests/$encodedId/approve'),
+          headers: headers,
+          body: body,
+        )
+        .timeout(requestTimeout);
+    return resp.statusCode >= 200 && resp.statusCode < 300;
   }
 
   Future<bool> rejectPairing({
@@ -235,34 +282,15 @@ class ServerApiClient {
     required String dataDir,
     required String requestId,
   }) async {
-    return _postPairingDecision(
-      port: port,
-      dataDir: dataDir,
-      requestId: requestId,
-      action: 'reject',
-    );
-  }
-
-  Future<bool> _postPairingDecision({
-    required int port,
-    required String dataDir,
-    required String requestId,
-    required String action,
-  }) async {
     final headers = await _authHeaders(dataDir);
     final encodedId = Uri.encodeComponent(requestId);
-    final primary = _uri(port, '/api/pair/requests/$encodedId/$action');
-    final resp = await _http.post(primary, headers: headers).timeout(requestTimeout);
-    if (resp.statusCode >= 200 && resp.statusCode < 300) {
-      return true;
-    }
-    if (resp.statusCode == 404) {
-      final fallback = _uri(port, '/api/pair/$encodedId/$action');
-      final resp2 =
-          await _http.post(fallback, headers: headers).timeout(requestTimeout);
-      return resp2.statusCode >= 200 && resp2.statusCode < 300;
-    }
-    return false;
+    final resp = await _http
+        .post(
+          _uri(port, '/api/pair/requests/$encodedId/reject'),
+          headers: headers,
+        )
+        .timeout(requestTimeout);
+    return resp.statusCode >= 200 && resp.statusCode < 300;
   }
 
   static DateTime? _parseTimestamp(Object? raw) {

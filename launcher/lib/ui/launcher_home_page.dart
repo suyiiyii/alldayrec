@@ -44,7 +44,7 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
-        content: Text('已复制脱敏诊断信息（不含 API Key、token 与录音内容），可粘贴给 AI Agent'),
+        content: Text('已复制白名单脱敏诊断摘要（不含 API Key、token 与录音内容），可粘贴给 AI Agent'),
       ),
     );
   }
@@ -112,8 +112,9 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
                   const SizedBox(height: 12),
                 ],
 
-                // Port 8770 conflict / external running / crash / restart banner.
-                if (state == ServerRunState.externalRunning ||
+                // Setup required / Port 8770 conflict / external running / crash / restart banner.
+                if (state == ServerRunState.setupRequired ||
+                    state == ServerRunState.externalRunning ||
                     state == ServerRunState.portConflict ||
                     state == ServerRunState.failed ||
                     state == ServerRunState.restarting) ...[
@@ -363,14 +364,21 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
         state == ServerRunState.failed || state == ServerRunState.portConflict;
     final Color bg = isError
         ? theme.colorScheme.errorContainer
-        : theme.colorScheme.secondaryContainer;
+        : state == ServerRunState.setupRequired
+            ? theme.colorScheme.primaryContainer
+            : theme.colorScheme.secondaryContainer;
     final Color fg = isError
         ? theme.colorScheme.onErrorContainer
-        : theme.colorScheme.onSecondaryContainer;
+        : state == ServerRunState.setupRequired
+            ? theme.colorScheme.onPrimaryContainer
+            : theme.colorScheme.onSecondaryContainer;
 
     String title;
     String body;
-    if (state == ServerRunState.externalRunning) {
+    if (state == ServerRunState.setupRequired) {
+      title = '等待首次配置';
+      body = '本地服务已进入安全向导模式（仅监听本机回环）。请点击下方按钮在浏览器中填写 API Key 并开启局域网访问。';
+    } else if (state == ServerRunState.externalRunning) {
       title = '端口 ${sup.port} 已有服务在运行';
       body = sup.conflictMessage ?? '检测到本地已有 AllDayRec 服务，未重复启动。';
     } else if (state == ServerRunState.portConflict) {
@@ -403,7 +411,9 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
               Icon(
                 isError
                     ? Icons.error_outline_rounded
-                    : Icons.info_outline_rounded,
+                    : state == ServerRunState.setupRequired
+                        ? Icons.tune_rounded
+                        : Icons.info_outline_rounded,
                 size: 18,
                 color: fg,
               ),
@@ -429,6 +439,13 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
             spacing: 8,
             runSpacing: 8,
             children: [
+              if (state == ServerRunState.setupRequired)
+                FilledButton.icon(
+                  key: const Key('open-setup-wizard-button'),
+                  onPressed: ctrl.openWebConsole,
+                  icon: const Icon(Icons.open_in_browser_rounded, size: 16),
+                  label: const Text('打开首次配置向导'),
+                ),
               if (state == ServerRunState.externalRunning)
                 FilledButton.tonalIcon(
                   onPressed: ctrl.openWebConsole,
@@ -503,11 +520,51 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
             ? '00:00:01'
             : LauncherController.formatDuration(ctrl.supervisor.uptime))
         : '—';
+    final uptimeSubtitle = state == ServerRunState.externalRunning
+        ? '已发现时长（外部服务）'
+        : state.labelZh;
 
-    final lastPhoneText = _formatLastConnected(status.phoneLastConnectedAt);
-    final pendingText = status.isRecording
-        ? '${status.pendingRecordings} 条 · 录音中'
-        : '${status.pendingRecordings} 条';
+    final String versionValue;
+    final String versionSubtitle;
+    if (status.serverVersion != null && status.serverVersion!.isNotEmpty) {
+      versionValue = status.serverVersion!;
+      versionSubtitle = status.commit != null && status.commit!.isNotEmpty
+          ? '提交 ${status.commit} · 启动器 ${ctrl.launcherVersion}'
+          : '启动器 ${ctrl.launcherVersion}';
+    } else if (status.commit != null && status.commit!.isNotEmpty) {
+      versionValue = '提交 ${status.commit}';
+      versionSubtitle = '启动器 ${ctrl.launcherVersion}';
+    } else {
+      versionValue = '启动器 ${ctrl.launcherVersion}';
+      versionSubtitle = status.available ? '服务端版本未上报' : '服务端状态未连接';
+    }
+
+    final String lastPhoneText = status.available
+        ? _formatLastConnected(status.phoneLastConnectedAt)
+        : '—';
+    final String networkSubtitle = status.lanEnabled == true
+        ? '局域网已开启'
+        : status.lanEnabled == false
+            ? '本机回环监听'
+            : (state == ServerRunState.setupRequired
+                ? '仅本机回环（等待配置）'
+                : '网络状态见网页');
+
+    final String pendingText;
+    final String pendingSubtitle;
+    if (!status.available || status.pendingRecordings == null) {
+      pendingText = '—';
+      pendingSubtitle = state == ServerRunState.running
+          ? '状态读取中或需认证'
+          : state.labelZh;
+    } else {
+      pendingText = status.isRecording
+          ? '${status.pendingRecordings} 条 · 录音中'
+          : '${status.pendingRecordings} 条';
+      pendingSubtitle = status.summariesPending > 0
+          ? '待摘要 ${status.summariesPending} 段'
+          : '队列正常';
+    }
 
     return GridView.count(
       crossAxisCount: 2,
@@ -521,29 +578,25 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
           icon: Icons.schedule_rounded,
           label: '已运行时长',
           value: uptimeText,
-          subtitle: state.labelZh,
+          subtitle: uptimeSubtitle,
         ),
         _MetricTile(
           icon: Icons.tag_rounded,
           label: '当前版本',
-          value: status.serverVersion ?? ctrl.launcherVersion,
-          subtitle: status.commit != null && status.commit!.isNotEmpty
-              ? '提交 ${status.commit}'
-              : '启动器 ${ctrl.launcherVersion}',
+          value: versionValue,
+          subtitle: versionSubtitle,
         ),
         _MetricTile(
           icon: Icons.smartphone_rounded,
           label: '手机最近连接',
           value: lastPhoneText,
-          subtitle: status.lanEnabled ? '局域网已开启' : '本机回环监听',
+          subtitle: networkSubtitle,
         ),
         _MetricTile(
           icon: Icons.audio_file_outlined,
           label: '待处理录音',
           value: pendingText,
-          subtitle: status.summariesPending > 0
-              ? '待摘要 ${status.summariesPending} 段'
-              : '队列正常',
+          subtitle: pendingSubtitle,
         ),
       ],
     );
@@ -554,9 +607,10 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
     LauncherController ctrl,
     ServerRunState state,
   ) {
-    final bool canOpen = state.isServiceReachable;
-    final bool isBusy =
-        state == ServerRunState.starting || state == ServerRunState.updating;
+    final bool canOpenWeb = state.isServiceReachable;
+    final bool canConnectPhone =
+        state == ServerRunState.running || state == ServerRunState.externalRunning;
+    final bool isUpdating = state == ServerRunState.updating;
 
     return Card(
       elevation: 0,
@@ -574,16 +628,18 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
                 Expanded(
                   child: FilledButton.icon(
                     key: const Key('btn-open-web'),
-                    onPressed: canOpen ? ctrl.openWebConsole : null,
+                    onPressed: canOpenWeb ? ctrl.openWebConsole : null,
                     icon: const Icon(Icons.open_in_browser_rounded, size: 18),
-                    label: const Text('打开网页'),
+                    label: Text(
+                      state == ServerRunState.setupRequired ? '打开向导' : '打开网页',
+                    ),
                   ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: FilledButton.tonalIcon(
                     key: const Key('btn-connect-phone'),
-                    onPressed: canOpen ? ctrl.openConnectPhone : null,
+                    onPressed: canConnectPhone ? ctrl.openConnectPhone : null,
                     icon: const Icon(Icons.qr_code_2_rounded, size: 18),
                     label: const Text('连接手机'),
                   ),
@@ -596,7 +652,7 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
                 Expanded(
                   child: OutlinedButton.icon(
                     key: const Key('btn-toggle-service'),
-                    onPressed: isBusy ? null : ctrl.toggleServer,
+                    onPressed: isUpdating ? null : ctrl.toggleServer,
                     icon: Icon(
                       state.canStart
                           ? Icons.play_arrow_rounded
@@ -729,6 +785,12 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
           const Color(0xFFDCFCE7),
           const Color(0xFF166534),
           const Color(0xFF16A34A),
+        );
+      case ServerRunState.setupRequired:
+        return (
+          const Color(0xFFDBEAFE),
+          const Color(0xFF1E40AF),
+          const Color(0xFF2563EB),
         );
       case ServerRunState.starting:
       case ServerRunState.restarting:

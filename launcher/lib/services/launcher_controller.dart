@@ -116,7 +116,6 @@ class LauncherController extends ChangeNotifier {
     if (autoStartServerOnInit) {
       await startServer();
     } else {
-      // Passive probe on boot so an already-running 8770 server is detected cleanly.
       await refreshServerTelemetry();
     }
   }
@@ -131,9 +130,14 @@ class LauncherController extends ChangeNotifier {
   Future<void> stopServer() async {
     _bannerNotice = null;
     if (supervisor.state == ServerRunState.externalRunning) {
-      _bannerNotice = '当前 8770 端口上的服务不是由本启动器启动，为避免误伤，请从其原启动方式停止。';
-      notifyListeners();
-      return;
+      // Re-probe first in case the external server already exited.
+      await supervisor.recheckExternalServer();
+      if (supervisor.state == ServerRunState.externalRunning) {
+        _bannerNotice =
+            '当前 ${_settings.port} 端口上的服务不是由本启动器启动，为避免误伤，请从其原启动方式停止。';
+        notifyListeners();
+        return;
+      }
     }
     await supervisor.stop();
     await pairingController.clearAll();
@@ -143,16 +147,32 @@ class LauncherController extends ChangeNotifier {
   }
 
   Future<void> toggleServer() async {
+    if (supervisor.state == ServerRunState.updating) {
+      return;
+    }
+    if (supervisor.state == ServerRunState.externalRunning) {
+      await supervisor.recheckExternalServer();
+      if (supervisor.state.canStart) {
+        await startServer();
+        return;
+      }
+      await stopServer();
+      return;
+    }
     if (supervisor.state.canStart) {
       await startServer();
-    } else if (supervisor.state == ServerRunState.externalRunning) {
-      await stopServer();
     } else if (supervisor.state.isManagedActive) {
       await stopServer();
     }
   }
 
   Future<void> openWebConsole() async {
+    if (supervisor.state == ServerRunState.setupRequired) {
+      final setupUrl = supervisor.bootstrapLoginUrl ??
+          Uri.parse('http://127.0.0.1:${_settings.port}/setup');
+      await host.openUrl(setupUrl);
+      return;
+    }
     final target = supervisor.bootstrapLoginUrl ??
         Uri.parse('http://127.0.0.1:${_settings.port}/');
     await host.openUrl(target);
@@ -195,16 +215,34 @@ class LauncherController extends ChangeNotifier {
 
   Future<void> refreshServerTelemetry() async {
     if (_disposed) return;
-    if (!supervisor.state.isServiceReachable) {
+
+    // P1-8: Periodically verify whether an externally-run 8770 server is still alive.
+    if (supervisor.state == ServerRunState.externalRunning) {
+      await supervisor.recheckExternalServer();
+      if (supervisor.state != ServerRunState.externalRunning) {
+        _status = const ServerStatusSnapshot();
+        await pairingController.clearAll();
+        await _syncPlatformState();
+        notifyListeners();
+        return;
+      }
+    }
+
+    if (!supervisor.state.isServiceReachable ||
+        supervisor.state == ServerRunState.setupRequired) {
       return;
     }
+
     final snap = await apiClient.fetchStatus(
       port: _settings.port,
       dataDir: effectiveDataDir,
     );
     if (snap != null) {
       _status = snap;
+    } else {
+      _status = const ServerStatusSnapshot(available: false);
     }
+
     await pairingController.poll(
       port: _settings.port,
       dataDir: effectiveDataDir,
@@ -214,14 +252,14 @@ class LauncherController extends ChangeNotifier {
   }
 
   /// Manual update check only triggered when user clicks "检查更新".
+  /// Always compares `launcherVersion` against `launcher-v*` releases.
   Future<UpdateResult> checkForUpdates() async {
     _checkingUpdate = true;
     _bannerNotice = null;
     notifyListeners();
     try {
-      final current = _status.serverVersion ?? launcherVersion;
       final res = await updateManager.checkForUpdate(
-        currentVersion: current,
+        currentVersion: launcherVersion,
         githubRepo: _settings.githubRepo,
       );
       _lastUpdateResult = res;
@@ -233,17 +271,34 @@ class LauncherController extends ChangeNotifier {
   }
 
   /// Executes update ONLY after user explicitly confirms in the dialog.
+  /// - Refuses hot-copying DB when an external 8770 server is running (P1-3).
+  /// - Guarantees supervisor NEVER remains trapped in `updating` on failure (P1-1).
   Future<UpdateResult> applyConfirmedUpdate(ReleaseInfo release) async {
+    if (supervisor.state == ServerRunState.externalRunning) {
+      final blocked = UpdateResult(
+        outcome: UpdateOutcome.failed,
+        currentVersion: launcherVersion,
+        targetVersion: release.version,
+        release: release,
+        message: '检测到 ${_settings.port} 端口运行着外部启动的服务，为防止数据库热拷贝损坏，请先停止外部服务后再更新。',
+      );
+      _lastUpdateResult = blocked;
+      _bannerNotice = blocked.message;
+      notifyListeners();
+      return blocked;
+    }
+
+    final wasManagedActive = supervisor.state.isManagedActive;
     _applyingUpdate = true;
     _bannerNotice = null;
     notifyListeners();
-    final current = _status.serverVersion ?? launcherVersion;
+
     try {
       await supervisor.enterUpdateMode();
       await _syncPlatformState();
       final res = await updateManager.performConfirmedUpdate(
         release: release,
-        currentVersion: current,
+        currentVersion: launcherVersion,
         dataDir: effectiveDataDir,
         stopServer: supervisor.stop,
         startServer: () => supervisor.start(resetFailures: true),
@@ -251,9 +306,33 @@ class LauncherController extends ChangeNotifier {
       );
       _lastUpdateResult = res;
       _bannerNotice = res.message;
+
+      // Never leave the launcher stuck in `updating`.
+      if (supervisor.state == ServerRunState.updating) {
+        supervisor.exitUpdateMode();
+        if (wasManagedActive) {
+          await supervisor.start(resetFailures: true);
+        }
+      }
       await refreshServerTelemetry();
       await _syncPlatformState();
       return res;
+    } catch (e) {
+      supervisor.exitUpdateMode();
+      if (wasManagedActive) {
+        await supervisor.start(resetFailures: true);
+      }
+      final failed = UpdateResult(
+        outcome: UpdateOutcome.failed,
+        currentVersion: launcherVersion,
+        targetVersion: release.version,
+        release: release,
+        message: '更新过程发生异常：$e',
+      );
+      _lastUpdateResult = failed;
+      _bannerNotice = failed.message;
+      await _syncPlatformState();
+      return failed;
     } finally {
       _applyingUpdate = false;
       notifyListeners();
@@ -344,7 +423,7 @@ class LauncherController extends ChangeNotifier {
         uptime: supervisor.state.isServiceReachable
             ? formatDuration(supervisor.uptime)
             : '',
-        pendingRecordings: _status.pendingRecordings,
+        pendingRecordings: _status.pendingRecordings ?? 0,
         pendingPairings: pairingController.requests.length,
         canStart: supervisor.state.canStart,
       ),

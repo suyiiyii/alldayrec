@@ -18,19 +18,21 @@ class _StaticTokenReader implements LocalTokenReader {
 }
 
 void main() {
-  group('PairingController', () {
-    test('notifies once per request, handles allow/reject and clears notification', () async {
+  group('PairingController (protocol-locked GET /api/pair/requests)', () {
+    test('polls GET /api/pair/requests, notifies once, and sends code on approve', () async {
       final calls = <String>[];
+      String? approveBody;
       var now = DateTime.utc(2027, 1, 1, 3, 0, 0);
 
       final client = MockClient((req) async {
         calls.add('${req.method} ${req.url.path}');
-        if (req.method == 'GET' && req.url.path == '/api/pair/pending') {
+        if (req.method == 'GET' && req.url.path == '/api/pair/requests') {
           return http.Response(
             jsonEncode({
+              'enabled': true,
               'requests': [
                 {
-                  'id': 'pair-1',
+                  'request_id': 'pair-1',
                   'device_name': 'Demo Phone',
                   'code': '482915',
                   'remote_ip': 'fd00::42',
@@ -44,7 +46,8 @@ void main() {
         }
         if (req.method == 'POST' &&
             req.url.path == '/api/pair/requests/pair-1/approve') {
-          return http.Response('{"ok": true}', 200);
+          approveBody = req.body;
+          return http.Response('{"ok": true, "status": "approved"}', 200);
         }
         return http.Response('not found', 404);
       });
@@ -64,7 +67,6 @@ void main() {
         await host.dispose();
       });
 
-      // Poll twice -> OS notification fires only once.
       await controller.poll(port: 8770, dataDir: '/tmp/data');
       await controller.poll(port: 8770, dataDir: '/tmp/data');
 
@@ -73,23 +75,25 @@ void main() {
       expect(host.shownNotifications.length, 1);
       expect(host.shownNotifications.single['verificationCode'], '482 915');
 
-      // Approve from window card.
       final ok = await controller.approve('pair-1');
       expect(ok, isTrue);
       expect(controller.requests, isEmpty);
       expect(host.clearedNotifications, contains('pair-1'));
       expect(controller.lastFeedback, contains('已允许'));
+      expect(calls, contains('GET /api/pair/requests'));
       expect(calls, contains('POST /api/pair/requests/pair-1/approve'));
+      expect(jsonDecode(approveBody!), {'code': '482915'});
     });
 
-    test('still displays and rejects request when OS notifications are disabled', () async {
+    test('still displays and rejects request via protocol path when OS notifications are disabled', () async {
       final calls = <String>[];
       final now = DateTime.utc(2027, 1, 1, 3, 0, 0);
 
       final client = MockClient((req) async {
         calls.add('${req.method} ${req.url.path}');
-        if (req.method == 'POST' && req.url.path == '/api/pair/pair-2/reject') {
-          return http.Response('{"ok": true}', 200);
+        if (req.method == 'POST' &&
+            req.url.path == '/api/pair/requests/pair-2/reject') {
+          return http.Response('{"ok": true, "status": "rejected"}', 200);
         }
         return http.Response('not found', 404);
       });
@@ -123,11 +127,30 @@ void main() {
       expect(controller.notificationsGranted, isFalse);
       expect(controller.requests.length, 1);
 
-      // Reject falls back to `/api/pair/{id}/reject` when primary path returns 404.
       final ok = await controller.reject('pair-2');
       expect(ok, isTrue);
       expect(controller.requests, isEmpty);
-      expect(calls, contains('POST /api/pair/pair-2/reject'));
+      expect(calls, ['POST /api/pair/requests/pair-2/reject']);
+    });
+
+    test('does not fall back to non-protocol /api/pair/{id}/reject on 404', () async {
+      final calls = <String>[];
+      final client = MockClient((req) async {
+        calls.add('${req.method} ${req.url.path}');
+        return http.Response('not found', 404);
+      });
+
+      final api = ServerApiClient(
+        httpClient: client,
+        tokenReader: _StaticTokenReader(null),
+      );
+      final ok = await api.rejectPairing(
+        port: 8770,
+        dataDir: '/tmp/data',
+        requestId: 'missing-id',
+      );
+      expect(ok, isFalse);
+      expect(calls, ['POST /api/pair/requests/missing-id/reject']);
     });
 
     test('prunes expired pairing requests after 2-minute TTL and responds to OS notification actions', () async {
@@ -177,7 +200,6 @@ void main() {
         ),
       ]);
 
-      // Reject via OS notification action stream.
       host.emitNotificationEvent(
         const PairingNotificationEvent(
           requestId: 'pair-notif',
@@ -188,7 +210,6 @@ void main() {
       expect(rejected, isTrue);
       expect(controller.requests.map((r) => r.id), ['pair-exp']);
 
-      // Advance clock past 2-minute TTL -> automatically pruned.
       now = now.add(const Duration(minutes: 2, seconds: 1));
       await controller.pruneExpired();
       expect(controller.requests, isEmpty);

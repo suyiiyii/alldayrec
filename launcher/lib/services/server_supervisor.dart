@@ -94,7 +94,7 @@ class FfmpegResolution {
       case 'system':
         return '已使用系统 PATH 中的 ffmpeg';
       default:
-        return '未检测到 ffmpeg（请使用打包脚本捆绑或安装 ffmpeg）';
+        return '未检测到 ffmpeg（请使用打包脚本捆绑或安装静态 ffmpeg）';
     }
   }
 }
@@ -209,19 +209,23 @@ class ServerCommandResolver {
   }
 }
 
-typedef HealthCheckFn = Future<bool> Function(int port);
+typedef HealthProbeFn = Future<ServerHealthStatus> Function(int port);
+typedef BoolHealthCheckFn = Future<bool> Function(int port);
 typedef NowFn = DateTime Function();
 
 /// Manages the local AllDayRec backend process:
 /// - Port 8770 conflict detection (never launches a duplicate process)
+/// - Continuous health monitoring (handles slow cold starts > 20s and setup->running transitions)
+/// - External 8770 server disappearance detection (recovers back to `stopped`)
 /// - Unexpected exit auto-restart with exponential backoff & circuit breaker
-/// - Sanitized rolling log buffer + file log writer
+/// - Sanitized rolling log buffer + owner-only (0600) size-rotated disk log
 class ServerSupervisor extends ChangeNotifier {
   ServerSupervisor({
     required this.portProbe,
     required this.processLauncher,
     required this.commandResolver,
-    required this.healthCheck,
+    HealthProbeFn? healthProbe,
+    BoolHealthCheckFn? healthCheck,
     required String dataDir,
     int port = 8770,
     String? customServerCommand,
@@ -230,12 +234,20 @@ class ServerSupervisor extends ChangeNotifier {
     this.maxBackoff = const Duration(seconds: 30),
     this.stableRunThreshold = const Duration(seconds: 60),
     this.healthPollInterval = const Duration(milliseconds: 300),
-    this.healthTimeout = const Duration(seconds: 20),
-    this.gracefulStopTimeout = const Duration(seconds: 5),
+    this.gracefulStopTimeout = const Duration(seconds: 12),
     this.maxLogLines = 500,
+    this.maxLogFileBytes = 2 * 1024 * 1024,
     NowFn? now,
     File? logFile,
-  })  : _dataDir = dataDir,
+  })  : assert(
+          healthProbe != null || healthCheck != null,
+          'Provide either healthProbe or healthCheck',
+        ),
+        healthProbe = healthProbe ??
+            ((int p) async => (await healthCheck!(p))
+                ? ServerHealthStatus.running
+                : ServerHealthStatus.down),
+        _dataDir = dataDir,
         _port = port,
         _customServerCommand = customServerCommand,
         _now = now ?? DateTime.now,
@@ -244,7 +256,7 @@ class ServerSupervisor extends ChangeNotifier {
   final PortProbe portProbe;
   final ProcessLauncher processLauncher;
   final ServerCommandResolver commandResolver;
-  final HealthCheckFn healthCheck;
+  final HealthProbeFn healthProbe;
   final NowFn _now;
   final File _logFile;
 
@@ -253,9 +265,9 @@ class ServerSupervisor extends ChangeNotifier {
   final Duration maxBackoff;
   final Duration stableRunThreshold;
   final Duration healthPollInterval;
-  final Duration healthTimeout;
   final Duration gracefulStopTimeout;
   final int maxLogLines;
+  final int maxLogFileBytes;
 
   String _dataDir;
   int _port;
@@ -272,7 +284,9 @@ class ServerSupervisor extends ChangeNotifier {
   Uri? _internalBootstrapUrl;
   bool _manualStopRequested = false;
   bool _disposed = false;
+  bool _logModeApplied = false;
   Timer? _restartTimer;
+  Timer? _healthMonitorTimer;
   int _generation = 0;
 
   final List<String> _logBuffer = <String>[];
@@ -292,7 +306,7 @@ class ServerSupervisor extends ChangeNotifier {
   int? get pid => _process?.pid;
   FfmpegResolution get ffmpegResolution => commandResolver.resolveFfmpeg();
 
-  /// One-time bootstrap URL parsed from server stdout (only used to open browser, never logged).
+  /// One-time setup or login URL parsed from server stdout (kept in memory only, never logged).
   Uri? get bootstrapLoginUrl => _internalBootstrapUrl;
 
   /// Always returns sanitized logs with secrets and recording text stripped.
@@ -328,23 +342,36 @@ class ServerSupervisor extends ChangeNotifier {
 
   Future<void> start({bool resetFailures = true}) async {
     if (_disposed) return;
-    if (_state == ServerRunState.starting || _state == ServerRunState.running) {
+    if (_state == ServerRunState.starting ||
+        _state == ServerRunState.running ||
+        _state == ServerRunState.setupRequired) {
       return;
     }
     _restartTimer?.cancel();
     _restartTimer = null;
+    _healthMonitorTimer?.cancel();
+    _healthMonitorTimer = null;
     _manualStopRequested = false;
     _nextRetryAt = null;
     _conflictMessage = null;
+    _internalBootstrapUrl = null;
     if (resetFailures) {
       _consecutiveFailures = 0;
       _failureReason = null;
       _lastExitCode = null;
     }
 
+    // Reserve generation BEFORE awaiting port probe so a concurrent stop() cancels cleanly.
+    _generation += 1;
+    final gen = _generation;
+    _state = ServerRunState.starting;
+    notifyListeners();
+
     // Step 1: Check port 8770 before spawning anything.
     final probe = await portProbe.check(_port);
-    if (_disposed) return;
+    if (_disposed || _manualStopRequested || gen != _generation) {
+      return;
+    }
 
     if (probe == PortProbeResult.alldayrecRunning) {
       _state = ServerRunState.externalRunning;
@@ -367,11 +394,6 @@ class ServerSupervisor extends ChangeNotifier {
     }
 
     // Step 2: Launch the managed server process.
-    _state = ServerRunState.starting;
-    _generation += 1;
-    final gen = _generation;
-    notifyListeners();
-
     final spec = commandResolver.resolveServerSpec(
       port: _port,
       dataDir: _dataDir,
@@ -397,9 +419,7 @@ class ServerSupervisor extends ChangeNotifier {
     }
 
     _process = proc;
-    final launchTime = _now();
-    _startedAt = launchTime;
-
+    _startedAt = _now();
     _attachProcessStreams(proc);
 
     // Watch unexpected exit asynchronously.
@@ -409,36 +429,86 @@ class ServerSupervisor extends ChangeNotifier {
       }),
     );
 
-    // Wait for HTTP health check so UI transitions cleanly to `running`.
-    final healthy = await _waitForHealth(gen);
+    // Probe health once immediately, then keep monitoring until ready or stopped
+    // (never gets stuck in `starting` even if cold model download takes > 20s).
+    await _probeManagedHealth(gen);
+    _startHealthMonitor(gen);
+  }
+
+  void _startHealthMonitor(int gen) {
+    _healthMonitorTimer?.cancel();
+    _healthMonitorTimer = Timer.periodic(healthPollInterval, (_) {
+      if (_disposed || gen != _generation || _manualStopRequested) {
+        _healthMonitorTimer?.cancel();
+        _healthMonitorTimer = null;
+        return;
+      }
+      if (_state == ServerRunState.starting ||
+          _state == ServerRunState.setupRequired) {
+        unawaited(_probeManagedHealth(gen));
+      } else {
+        _healthMonitorTimer?.cancel();
+        _healthMonitorTimer = null;
+      }
+    });
+  }
+
+  Future<void> _probeManagedHealth(int gen) async {
     if (_disposed || gen != _generation || _manualStopRequested) return;
-    if (healthy && _state == ServerRunState.starting) {
-      _state = ServerRunState.running;
-      _failureReason = null;
-      _appendLog('[launcher] server healthy on http://127.0.0.1:$_port');
-      notifyListeners();
+    ServerHealthStatus health;
+    try {
+      health = await healthProbe(_port);
+    } catch (_) {
+      return;
+    }
+    if (_disposed || gen != _generation || _manualStopRequested) return;
+
+    if (health == ServerHealthStatus.setup) {
+      if (_state != ServerRunState.setupRequired) {
+        _state = ServerRunState.setupRequired;
+        _failureReason = null;
+        _appendLog('[launcher] server ready for first-run setup on http://127.0.0.1:$_port/setup');
+        notifyListeners();
+      }
+      return;
+    }
+
+    if (health == ServerHealthStatus.running) {
+      final wasSetup = _state == ServerRunState.setupRequired;
+      if (_state != ServerRunState.running) {
+        _state = ServerRunState.running;
+        _failureReason = null;
+        if (wasSetup) {
+          // Setup session completed; clear expired setup fragment URL.
+          _internalBootstrapUrl = null;
+        }
+        _appendLog('[launcher] server healthy on http://127.0.0.1:$_port');
+        notifyListeners();
+      }
     }
   }
 
-  Future<bool> _waitForHealth(int gen) async {
-    final deadline = _now().add(healthTimeout);
-    while (_now().isBefore(deadline)) {
-      if (_disposed || gen != _generation || _manualStopRequested) {
-        return false;
-      }
-      if (_state != ServerRunState.starting) {
-        return _state == ServerRunState.running;
-      }
-      try {
-        if (await healthCheck(_port)) {
-          return true;
-        }
-      } catch (_) {
-        // Still booting.
-      }
-      await Future<void>.delayed(healthPollInterval);
+  /// Rechecks port 8770 while in `externalRunning` so stopping the external server
+  /// cleanly transitions the launcher back to `stopped` (allowing local start).
+  Future<void> recheckExternalServer() async {
+    if (_disposed || _state != ServerRunState.externalRunning) return;
+    final probe = await portProbe.check(_port);
+    if (_disposed || _state != ServerRunState.externalRunning) return;
+
+    if (probe == PortProbeResult.free) {
+      _state = ServerRunState.stopped;
+      _startedAt = null;
+      _conflictMessage = null;
+      _appendLog('[launcher] external server on port $_port stopped; launcher ready to start');
+      notifyListeners();
+    } else if (probe == PortProbeResult.occupiedByOther) {
+      _state = ServerRunState.portConflict;
+      _startedAt = null;
+      _conflictMessage =
+          '$_port 端口已被其他程序占用，未启动冲突进程。请先关闭占用 $_port 端口的程序后重试。';
+      _failureReason = _conflictMessage;
+      notifyListeners();
     }
-    return false;
   }
 
   void _attachProcessStreams(ManagedProcess proc) {
@@ -457,12 +527,12 @@ class ServerSupervisor extends ChangeNotifier {
     );
   }
 
+  // Matches both PR #636 setup link (`/setup#<session>`) and legacy `?token=` links.
   static final RegExp _bootstrapUrlPattern = RegExp(
-    r'http://127\.0\.0\.1:\d+/(?:connect|setup)\?token=[A-Za-z0-9._~+/=-]+',
+    r'http://127\.0\.0\.1:\d+(?:/setup#[A-Za-z0-9._~+/=-]+|/(?:connect|setup)\?token=[A-Za-z0-9._~+/=-]+)',
   );
 
   void _handleProcessLine(String rawLine, {required bool isError}) {
-    // Capture first-start login link in memory only; scrub before storing in logs.
     final match = _bootstrapUrlPattern.firstMatch(rawLine);
     if (match != null) {
       _internalBootstrapUrl = Uri.tryParse(match.group(0)!);
@@ -478,6 +548,8 @@ class ServerSupervisor extends ChangeNotifier {
   }) {
     if (_disposed || gen != _generation) return;
 
+    _healthMonitorTimer?.cancel();
+    _healthMonitorTimer = null;
     _clearLogSubs();
     _process = null;
     _lastExitCode = exitCode;
@@ -531,7 +603,7 @@ class ServerSupervisor extends ChangeNotifier {
     final recent = _logBuffer.reversed.take(15).join('\n');
     final lower = recent.toLowerCase();
     if (lower.contains('ffmpeg is not on path')) {
-      return '未找到 ffmpeg，请确认已捆绑或安装 ffmpeg。';
+      return '未找到 ffmpeg，请确认已捆绑或安装静态 ffmpeg。';
     }
     if (lower.contains('not set:')) {
       final line = _logBuffer.reversed.firstWhere(
@@ -555,6 +627,8 @@ class ServerSupervisor extends ChangeNotifier {
     _manualStopRequested = true;
     _restartTimer?.cancel();
     _restartTimer = null;
+    _healthMonitorTimer?.cancel();
+    _healthMonitorTimer = null;
     _nextRetryAt = null;
     _generation += 1;
 
@@ -594,6 +668,14 @@ class ServerSupervisor extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Ensures the supervisor never remains trapped in `updating` after a failed or aborted update.
+  void exitUpdateMode() {
+    if (_state == ServerRunState.updating) {
+      _state = ServerRunState.stopped;
+      notifyListeners();
+    }
+  }
+
   void _appendLog(String raw) {
     final sanitized = DiagnosticRedactor.redactText(raw);
     _logBuffer.add(sanitized);
@@ -607,15 +689,38 @@ class ServerSupervisor extends ChangeNotifier {
     try {
       if (!_logFile.parent.existsSync()) {
         _logFile.parent.createSync(recursive: true);
+        _chmodPosix(_logFile.parent.path, '700');
       }
+      if (_logFile.existsSync() && _logFile.lengthSync() >= maxLogFileBytes) {
+        final rotated = File('${_logFile.path}.1');
+        if (rotated.existsSync()) {
+          rotated.deleteSync();
+        }
+        _logFile.renameSync(rotated.path);
+        _logModeApplied = false;
+      }
+      final existed = _logFile.existsSync();
       final ts = _now().toIso8601String();
       _logFile.writeAsStringSync(
         '$ts $line\n',
         mode: FileMode.append,
         flush: false,
       );
+      if (!existed || !_logModeApplied) {
+        _chmodPosix(_logFile.path, '600');
+        _logModeApplied = true;
+      }
     } catch (_) {
       // Never block server supervision on disk logging failure.
+    }
+  }
+
+  void _chmodPosix(String path, String mode) {
+    if (Platform.isWindows) return;
+    try {
+      Process.runSync('/bin/chmod', [mode, path]);
+    } catch (_) {
+      // Ignore on systems without /bin/chmod.
     }
   }
 
@@ -630,6 +735,7 @@ class ServerSupervisor extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _restartTimer?.cancel();
+    _healthMonitorTimer?.cancel();
     _clearLogSubs();
     super.dispose();
   }

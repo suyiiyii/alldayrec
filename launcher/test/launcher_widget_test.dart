@@ -31,6 +31,8 @@ class _StubProcess implements ManagedProcess {
   final StreamController<String> _err = StreamController<String>.broadcast();
   final Completer<int> _exit = Completer<int>();
 
+  void emitStdout(String line) => _out.add(line);
+
   @override
   int get pid => 9001;
 
@@ -106,14 +108,15 @@ void main() {
           200,
         );
       }
-      if (req.url.path == '/api/pair/pending') {
+      if (req.url.path == '/api/pair/requests') {
         return http.Response(
           jsonEncode({
+            'enabled': true,
             'requests': approved
                 ? []
                 : [
                     {
-                      'id': 'req-1',
+                      'request_id': 'req-1',
                       'device_name': 'Demo Phone',
                       'code': '482915',
                       'remote_ip': 'fd00::55',
@@ -130,7 +133,7 @@ void main() {
       if (req.method == 'POST' &&
           req.url.path == '/api/pair/requests/req-1/approve') {
         approved = true;
-        return http.Response('{"ok": true}', 200);
+        return http.Response('{"ok": true, "status": "approved"}', 200);
       }
       return http.Response('not found', 404);
     });
@@ -154,7 +157,7 @@ void main() {
       portProbe: _StubPortProbe(PortProbeResult.free),
       processLauncher: _StubLauncher(),
       commandResolver: ServerCommandResolver(),
-      healthCheck: apiClient.checkHealth,
+      healthProbe: apiClient.probeHealth,
       dataDir: tempDir.path,
     );
     final pairing = PairingController(apiClient: apiClient, host: host);
@@ -180,7 +183,6 @@ void main() {
     await tester.pumpWidget(AllDayRecLauncherApp(controller: controller));
     await tester.pump(const Duration(milliseconds: 50));
 
-    // Verify core UI indicators and all 5 buttons.
     expect(find.text('AllDayRec'), findsOneWidget);
     expect(find.text('运行中'), findsWidgets);
     expect(find.text('0.4.0'), findsOneWidget);
@@ -193,10 +195,8 @@ void main() {
     expect(find.text('开机启动'), findsOneWidget);
     expect(find.text('运行时防止电脑休眠'), findsOneWidget);
 
-    // Prevent sleep active while running.
     expect(host.preventSleepEnabled, isTrue);
 
-    // Pairing card visible even with OS notifications disabled, and approvable in-window.
     expect(find.byKey(const Key('pairing-card-req-1')), findsOneWidget);
     expect(find.text('482 915'), findsOneWidget);
     expect(find.textContaining('系统通知当前未开启'), findsOneWidget);
@@ -207,7 +207,6 @@ void main() {
     expect(approved, isTrue);
     expect(find.byKey(const Key('pairing-card-req-1')), findsNothing);
 
-    // Open web & connect phone launch system browser URLs (no embedded browser).
     await tester.tap(find.byKey(const Key('btn-open-web')));
     await tester.tap(find.byKey(const Key('btn-connect-phone')));
     await tester.pump(const Duration(milliseconds: 50));
@@ -216,14 +215,12 @@ void main() {
       containsAll(['http://127.0.0.1:8770/', 'http://127.0.0.1:8770/connect']),
     );
 
-    // Toggle settings switches.
     await tester.ensureVisible(find.byKey(const Key('switch-auto-start')));
     await tester.tap(find.byKey(const Key('switch-auto-start')));
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
     await tester.pump(const Duration(milliseconds: 50));
     expect(host.autoStartEnabled, isTrue);
 
-    // Tray Quit stops server, releases sleep lock, and calls quitApp.
     host.emitTrayAction(TrayAction.quit);
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pump(const Duration(milliseconds: 50));
@@ -232,7 +229,82 @@ void main() {
     expect(host.didQuit, isTrue);
   });
 
-  testWidgets('shows port 8770 conflict banner and copies redacted diagnostics to clipboard',
+  testWidgets('surfaces setup wizard mode (setup: true) and opens /setup#<session>',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(500, 960);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final mockHttp = MockClient((req) async {
+      if (req.url.path == '/api/health') {
+        return http.Response('{"ok": true, "setup": true}', 200);
+      }
+      return http.Response('', 404);
+    });
+    final host = HeadlessDesktopHost(
+      runtimeInfo: DesktopRuntimeInfo(
+        platform: 'macos',
+        osVersion: 'macOS 15',
+        bundlePath: '',
+        bundledFfmpegPath: '',
+        bundledServerPath: '',
+        defaultDataDir: tempDir.path,
+      ),
+    );
+    final apiClient = ServerApiClient(
+      httpClient: mockHttp,
+      tokenReader: _NoTokenReader(),
+    );
+    final launcher = _StubLauncher();
+    final supervisor = ServerSupervisor(
+      portProbe: _StubPortProbe(PortProbeResult.free),
+      processLauncher: launcher,
+      commandResolver: ServerCommandResolver(),
+      healthProbe: apiClient.probeHealth,
+      dataDir: tempDir.path,
+    );
+    final pairing = PairingController(apiClient: apiClient, host: host);
+    final controller = LauncherController(
+      host: host,
+      supervisor: supervisor,
+      apiClient: apiClient,
+      pairingController: pairing,
+      updateManager: UpdateManager(httpClient: mockHttp, platformHint: 'macos'),
+      settingsStore: LauncherSettingsStore.inDataDir(tempDir.path),
+      statusPollInterval: const Duration(hours: 1),
+      autoStartServerOnInit: true,
+    );
+    addTearDown(() async {
+      controller.dispose();
+      pairing.dispose();
+      supervisor.dispose();
+      await host.dispose();
+    });
+
+    final fakeSession = ['WIZARD', 'DEMO', 'SESS01'].join();
+    await tester.runAsync(() async {
+      await controller.initialize();
+      launcher.last!.emitStdout('AllDayRec  http://127.0.0.1:8770/setup#$fakeSession');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    });
+
+    await tester.pumpWidget(AllDayRecLauncherApp(controller: controller));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.text('等待首次配置'), findsWidgets);
+    expect(find.byKey(const Key('open-setup-wizard-button')), findsOneWidget);
+    // When status is unavailable in setup mode, never show fake "0 条".
+    expect(find.text('0 条'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('open-setup-wizard-button')));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(
+      host.openedUrls.map((u) => u.toString()),
+      contains('http://127.0.0.1:8770/setup#$fakeSession'),
+    );
+  });
+
+  testWidgets('shows port 8770 conflict banner and copies allowlisted diagnostics to clipboard',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(500, 960);
     tester.view.devicePixelRatio = 1.0;

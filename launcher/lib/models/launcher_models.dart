@@ -3,10 +3,23 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+/// Result of probing `GET /api/health` on the local AllDayRec server.
+enum ServerHealthStatus {
+  /// Server did not respond or returned non-AllDayRec payload.
+  down,
+
+  /// Server is healthy and running in normal mode (`{"ok": true}`).
+  running,
+
+  /// Server is healthy and waiting for first-run setup (`{"ok": true, "setup": true}`).
+  setup,
+}
+
 /// Lifecycle state of the supervised local AllDayRec server.
 enum ServerRunState {
   stopped,
   starting,
+  setupRequired,
   running,
   externalRunning,
   restarting,
@@ -24,6 +37,8 @@ extension ServerRunStateX on ServerRunState {
         return '已停止';
       case ServerRunState.starting:
         return '正在启动';
+      case ServerRunState.setupRequired:
+        return '等待首次配置';
       case ServerRunState.running:
         return '运行中';
       case ServerRunState.externalRunning:
@@ -40,10 +55,13 @@ extension ServerRunStateX on ServerRunState {
   }
 
   bool get isServiceReachable =>
-      this == ServerRunState.running || this == ServerRunState.externalRunning;
+      this == ServerRunState.running ||
+      this == ServerRunState.setupRequired ||
+      this == ServerRunState.externalRunning;
 
   bool get isManagedActive =>
       this == ServerRunState.starting ||
+      this == ServerRunState.setupRequired ||
       this == ServerRunState.running ||
       this == ServerRunState.restarting;
 
@@ -149,24 +167,29 @@ class LauncherSettingsStore {
 
 class ServerStatusSnapshot {
   const ServerStatusSnapshot({
+    this.available = false,
     this.serverVersion,
     this.commit,
     this.phoneLastConnectedAt,
-    this.pendingRecordings = 0,
+    this.pendingRecordings,
     this.summariesPending = 0,
     this.isRecording = false,
     this.setupRequired = false,
-    this.lanEnabled = false,
+    this.lanEnabled,
   });
 
+  /// True only when `/api/status` succeeded recently; false renders "未知" instead of fake zeros.
+  final bool available;
   final String? serverVersion;
   final String? commit;
   final DateTime? phoneLastConnectedAt;
-  final int pendingRecordings;
+  final int? pendingRecordings;
   final int summariesPending;
   final bool isRecording;
   final bool setupRequired;
-  final bool lanEnabled;
+
+  /// Nullable because existing `/api/status` may omit `lan_enabled`.
+  final bool? lanEnabled;
 
   String get displayVersion {
     if (serverVersion != null && serverVersion!.isNotEmpty) {
@@ -226,7 +249,7 @@ class PairingRequest {
             '')
         .toString();
     return PairingRequest(
-      id: (json['id'] ?? json['request_id'] ?? '').toString(),
+      id: (json['request_id'] ?? json['id'] ?? '').toString(),
       deviceName: (json['device_name'] ??
               json['device'] ??
               json['client_name'] ??

@@ -153,11 +153,19 @@ class PairingController extends ChangeNotifier {
     notifyListeners();
 
     try {
+      PairingRequest? matching;
+      for (final req in _requests) {
+        if (req.id == requestId) {
+          matching = req;
+          break;
+        }
+      }
       final ok = allow
           ? await apiClient.approvePairing(
               port: port,
               dataDir: dataDir,
               requestId: requestId,
+              verificationCode: matching?.verificationCode,
             )
           : await apiClient.rejectPairing(
               port: port,

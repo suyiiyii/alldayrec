@@ -83,7 +83,8 @@ final class DesktopBridge: NSObject, NSWindowDelegate, UNUserNotificationCenterD
     pendingQuitReply = true
     emitTrayAction("quit")
     // Safety fallback so macOS logout/quit never hangs indefinitely if Dart is unresponsive.
-    DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+    // Must exceed ServerSupervisor.gracefulStopTimeout (12s) so SIGTERM completes cleanly.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 15.0) { [weak self] in
       guard let self = self, self.pendingQuitReply else { return }
       self.completeTermination()
     }
@@ -241,7 +242,9 @@ final class DesktopBridge: NSObject, NSWindowDelegate, UNUserNotificationCenterD
           symbolName = self.trayPairingCount > 0
             ? "waveform.badge.exclamationmark"
             : "waveform.circle.fill"
-        case "error", "portConflict":
+        case "setupRequired":
+          symbolName = "gearshape.circle.fill"
+        case "failed", "error", "portConflict":
           symbolName = "exclamationmark.triangle.fill"
         case "starting", "restarting", "updating":
           symbolName = "arrow.triangle.2.circlepath.circle"
@@ -438,7 +441,7 @@ final class DesktopBridge: NSObject, NSWindowDelegate, UNUserNotificationCenterD
   }
 
   private func setAutoStart(enabled: Bool) throws {
-    if #available(macOS 13.0, *) {
+    if #available(macOS 13.0, *), Bundle.main.bundleURL.pathExtension == "app" {
       do {
         if enabled {
           try SMAppService.mainApp.register()
@@ -451,8 +454,21 @@ final class DesktopBridge: NSObject, NSWindowDelegate, UNUserNotificationCenterD
           try? FileManager.default.removeItem(at: launchAgentURL)
           return
         }
-      } catch {
-        // Unsigned or ad-hoc local builds may fail SMAppService; fall back to per-user LaunchAgent.
+      } catch let nsError as NSError {
+        // Respect user refusal / approval requirement in System Settings; never bypass
+        // SMAppService policy by silently writing a LaunchAgent plist.
+        let status = SMAppService.mainApp.status
+        if status == .requiresApproval || nsError.code == Int(EPERM) || nsError.code == Int(EACCES) {
+          throw NSError(
+            domain: "com.alldayrec.launcher",
+            code: nsError.code,
+            userInfo: [
+              NSLocalizedDescriptionKey: "请在「系统设置 → 通用 → 登录项」中允许 AllDayRec 开机启动。",
+            ]
+          )
+        }
+        // Only fall back to per-user LaunchAgent when SMAppService is unavailable for
+        // an unsigned/dev bundle outside standard macOS registration.
       }
     }
 

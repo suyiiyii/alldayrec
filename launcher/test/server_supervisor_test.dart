@@ -7,14 +7,18 @@ import 'package:alldayrec_launcher/services/server_supervisor.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class FakePortProbe implements PortProbe {
-  FakePortProbe(this.result);
+  FakePortProbe(this.result, [this.delay = Duration.zero]);
 
   PortProbeResult result;
+  Duration delay;
   int checkCount = 0;
 
   @override
   Future<PortProbeResult> check(int port) async {
     checkCount += 1;
+    if (delay > Duration.zero) {
+      await Future<void>.delayed(delay);
+    }
     return result;
   }
 }
@@ -84,8 +88,8 @@ void main() {
     }
   });
 
-  group('Port 8770 conflict detection', () {
-    test('detects existing AllDayRec server and never spawns duplicate process', () async {
+  group('Port 8770 conflict detection & external recovery (P1-8, P2-3)', () {
+    test('detects existing AllDayRec server, never duplicates, and recovers to stopped when external exits', () async {
       final probe = FakePortProbe(PortProbeResult.alldayrecRunning);
       final launcher = FakeProcessLauncher((_, _) => FakeManagedProcess());
       final sup = ServerSupervisor(
@@ -98,11 +102,17 @@ void main() {
       addTearDown(sup.dispose);
 
       await sup.start();
-
       expect(probe.checkCount, 1);
       expect(launcher.specs, isEmpty);
       expect(sup.state, ServerRunState.externalRunning);
       expect(sup.conflictMessage, contains('8770'));
+
+      // External server stops -> recheck transitions cleanly back to stopped.
+      probe.result = PortProbeResult.free;
+      await sup.recheckExternalServer();
+      expect(sup.state, ServerRunState.stopped);
+      expect(sup.state.canStart, isTrue);
+      expect(sup.conflictMessage, isNull);
     });
 
     test('detects unrelated port 8770 occupant and refuses to launch', () async {
@@ -124,10 +134,33 @@ void main() {
       expect(sup.conflictMessage, contains('已被其他程序占用'));
     });
 
+    test('stop() during port probe cancels start cleanly without sticking in starting', () async {
+      final probe = FakePortProbe(
+        PortProbeResult.free,
+        const Duration(milliseconds: 80),
+      );
+      final launcher = FakeProcessLauncher((_, _) => FakeManagedProcess());
+      final sup = ServerSupervisor(
+        portProbe: probe,
+        processLauncher: launcher,
+        commandResolver: ServerCommandResolver(),
+        healthCheck: (_) async => true,
+        dataDir: tempDir.path,
+      );
+      addTearDown(sup.dispose);
+
+      final startFuture = sup.start();
+      await sup.stop();
+      await startFuture;
+
+      expect(sup.state, ServerRunState.stopped);
+      expect(sup.pid, isNull);
+      expect(launcher.specs, isEmpty);
+    });
+
     test('LocalPortProbe distinguishes free, AllDayRec health, and other HTTP server', () async {
       final probe = LocalPortProbe();
 
-      // 1. AllDayRec health server
       final okServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       okServer.listen((req) {
         req.response
@@ -140,7 +173,6 @@ void main() {
       expect(await probe.check(okPort), PortProbeResult.alldayrecRunning);
       await okServer.close(force: true);
 
-      // 2. Non-AllDayRec server
       final otherServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       otherServer.listen((req) {
         req.response
@@ -152,12 +184,121 @@ void main() {
       final freedPort = otherServer.port;
       await otherServer.close(force: true);
 
-      // 3. Free port after closing
       expect(await probe.check(freedPort), PortProbeResult.free);
     });
   });
 
-  group('Process supervision, backoff & circuit breaker', () {
+  group('Setup wizard, slow cold start, backoff & 0600 log rotation (P1-6, P1-7, P2-6)', () {
+    test('captures PR #636 /setup#<session>, redacts disk/memory logs, and transitions setupRequired -> running', () async {
+      final probe = FakePortProbe(PortProbeResult.free);
+      var healthStatus = ServerHealthStatus.down;
+      late FakeManagedProcess proc;
+      final launcher = FakeProcessLauncher((_, _) {
+        proc = FakeManagedProcess(pid: 8080);
+        return proc;
+      });
+
+      final sup = ServerSupervisor(
+        portProbe: probe,
+        processLauncher: launcher,
+        commandResolver: ServerCommandResolver(),
+        healthProbe: (_) async => healthStatus,
+        dataDir: tempDir.path,
+        healthPollInterval: const Duration(milliseconds: 25),
+      );
+      addTearDown(sup.dispose);
+
+      Future<void> waitForState(ServerRunState want) async {
+        final deadline = DateTime.now().add(const Duration(seconds: 2));
+        while (sup.state != want && DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 15));
+        }
+      }
+
+      // Slow cold start: server stays down initially, then enters setup mode.
+      await sup.start();
+      expect(sup.state, ServerRunState.starting);
+
+      final fakeSession = ['SESSION', 'DEMO', 'XYZ789'].join();
+      proc.emitStdout('AllDayRec  http://127.0.0.1:8770/setup#$fakeSession');
+      healthStatus = ServerHealthStatus.setup;
+      await waitForState(ServerRunState.setupRequired);
+
+      expect(sup.state, ServerRunState.setupRequired);
+      expect(sup.bootstrapLoginUrl?.toString(), 'http://127.0.0.1:8770/setup#$fakeSession');
+      expect(sup.sanitizedLogs.join('\n'), isNot(contains(fakeSession)));
+      expect(File(sup.logFilePath).readAsStringSync(), isNot(contains(fakeSession)));
+
+      if (!Platform.isWindows) {
+        final mode = File(sup.logFilePath).statSync().mode & 0x1FF;
+        expect(mode, 0x180, reason: 'log file must be 0600');
+      }
+
+      // User finishes setup in browser -> server transitions to regular running mode.
+      healthStatus = ServerHealthStatus.running;
+      await waitForState(ServerRunState.running);
+
+      expect(sup.state, ServerRunState.running);
+      expect(sup.bootstrapLoginUrl, isNull);
+
+      await sup.stop();
+      expect(sup.state, ServerRunState.stopped);
+    });
+
+    test('slow cold start becoming healthy after delay still reaches running (never stuck in starting)', () async {
+      final probe = FakePortProbe(PortProbeResult.free);
+      var healthy = false;
+      final launcher = FakeProcessLauncher((_, _) => FakeManagedProcess(pid: 9002));
+
+      final sup = ServerSupervisor(
+        portProbe: probe,
+        processLauncher: launcher,
+        commandResolver: ServerCommandResolver(),
+        healthCheck: (_) async => healthy,
+        dataDir: tempDir.path,
+        healthPollInterval: const Duration(milliseconds: 20),
+      );
+      addTearDown(sup.dispose);
+
+      await sup.start();
+      expect(sup.state, ServerRunState.starting);
+
+      // Simulate slow model download completing later.
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      healthy = true;
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+
+      expect(sup.state, ServerRunState.running);
+      await sup.stop();
+    });
+
+    test('rotates disk log when exceeding maxLogFileBytes', () async {
+      final probe = FakePortProbe(PortProbeResult.free);
+      late FakeManagedProcess proc;
+      final launcher = FakeProcessLauncher((_, _) {
+        proc = FakeManagedProcess(pid: 9003);
+        return proc;
+      });
+      final sup = ServerSupervisor(
+        portProbe: probe,
+        processLauncher: launcher,
+        commandResolver: ServerCommandResolver(),
+        healthCheck: (_) async => true,
+        dataDir: tempDir.path,
+        maxLogFileBytes: 256,
+      );
+      addTearDown(sup.dispose);
+
+      await sup.start();
+      for (var i = 0; i < 12; i++) {
+        proc.emitStdout('log-line-$i-${'x' * 40}');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+
+      expect(File('${sup.logFilePath}.1').existsSync(), isTrue);
+      await sup.stop();
+    });
+
     test('restarts with exponential backoff and trips circuit breaker after max failures', () async {
       final probe = FakePortProbe(PortProbeResult.free);
       final fakeCrashKey = ['sk', 'crashdemo1234567890'].join('-');
@@ -165,7 +306,6 @@ void main() {
       final launcher = FakeProcessLauncher((_, attempt) {
         final proc = FakeManagedProcess(pid: 1000 + attempt);
         processes.add(proc);
-        // Simulate immediate crash after launch.
         Future<void>.delayed(const Duration(milliseconds: 5), () {
           proc.emitStderr('DASHSCOPE_API_KEY=$fakeCrashKey missing');
           proc.completeExit(1);
@@ -182,7 +322,6 @@ void main() {
         maxConsecutiveFailures: 2,
         initialBackoff: const Duration(milliseconds: 25),
         maxBackoff: const Duration(milliseconds: 100),
-        healthTimeout: const Duration(milliseconds: 50),
         healthPollInterval: const Duration(milliseconds: 10),
       );
       addTearDown(sup.dispose);
@@ -193,8 +332,6 @@ void main() {
       expect(sup.computeBackoff(4), const Duration(milliseconds: 100));
 
       await sup.start();
-
-      // Wait for initial launch + 2 auto-restarts -> 3rd crash opens circuit breaker.
       await Future<void>.delayed(const Duration(milliseconds: 350));
 
       expect(launcher.specs.length, 3);
@@ -205,7 +342,7 @@ void main() {
       expect(sup.sanitizedLogs.join('\n'), isNot(contains(fakeCrashKey)));
     });
 
-    test('captures bootstrap URL in memory while redacting token from logs and stops cleanly', () async {
+    test('prepends bundled ffmpeg dir to PATH and redacts legacy bootstrap token from logs', () async {
       final probe = FakePortProbe(PortProbeResult.free);
       late FakeManagedProcess proc;
       final launcher = FakeProcessLauncher((_, _) {

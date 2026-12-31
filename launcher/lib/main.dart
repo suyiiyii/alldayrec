@@ -30,14 +30,22 @@ Future<void> main() async {
     portProbe: portProbe,
     processLauncher: IoProcessLauncher(),
     commandResolver: resolver,
-    healthCheck: apiClient.checkHealth,
+    healthProbe: apiClient.probeHealth,
     dataDir: runtime.defaultDataDir,
   );
   final pairingController = PairingController(
     apiClient: apiClient,
     host: host,
   );
-  final updateManager = UpdateManager(platformHint: runtime.platform);
+  final bundleSwapper = MacOsBundleSwapper(currentBundlePath: runtime.bundlePath);
+  final installer = GitHubAssetUpdateInstaller(
+    applyStagedArtifact: bundleSwapper.apply,
+    rollbackArtifact: bundleSwapper.rollback,
+  );
+  final updateManager = UpdateManager(
+    installer: installer,
+    platformHint: runtime.platform,
+  );
   final controller = LauncherController(
     host: host,
     supervisor: supervisor,
