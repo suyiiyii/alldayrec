@@ -1,3 +1,4 @@
+import AppIntents
 import Flutter
 import UIKit
 import UserNotifications
@@ -46,6 +47,38 @@ import UserNotifications
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     QrScanner.register(with: engineBridge.pluginRegistry.registrar(forPlugin: "QrScanner")!)
-    Recorder.register(engineBridge.pluginRegistry.registrar(forPlugin: "Recorder")!.messenger())
+    let messenger = engineBridge.pluginRegistry.registrar(forPlugin: "Recorder")!.messenger()
+    Recorder.register(messenger)
+    SystemEntries.register(messenger)
+  }
+}
+
+@available(iOS 16.0, *)
+struct StartRecordingIntent: AppIntent {
+  static var title: LocalizedStringResource = "开始录音"
+  static var openAppWhenRun = true
+  @MainActor func perform() async throws -> some IntentResult {
+    RecordingShortcut.request("start")
+    return .result()
+  }
+}
+
+@available(iOS 16.0, *)
+struct StopRecordingIntent: AppIntent {
+  static var title: LocalizedStringResource = "停止录音"
+  static var openAppWhenRun = true
+  @MainActor func perform() async throws -> some IntentResult {
+    RecordingShortcut.request("stop")
+    return .result()
+  }
+}
+
+@available(iOS 16.0, *)
+struct RecordingShortcuts: AppShortcutsProvider {
+  static var appShortcuts: [AppShortcut] {
+    AppShortcut(intent: StartRecordingIntent(), phrases: ["用\(.applicationName)开始录音"],
+                shortTitle: "开始录音", systemImageName: "record.circle")
+    AppShortcut(intent: StopRecordingIntent(), phrases: ["用\(.applicationName)停止录音"],
+                shortTitle: "停止录音", systemImageName: "stop.circle")
   }
 }

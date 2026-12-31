@@ -68,3 +68,33 @@ struct MarkMomentIntent: LiveActivityIntent {
     return .result()
   }
 }
+
+/// Commands stay in the app process. A cold launch drains them after Flutter
+/// restores the session. No public URL can issue a recording command.
+@MainActor
+enum RecordingShortcut {
+  static var ready: (() -> Void)?
+  private static var pending: (String, TimeInterval)?
+
+  static func request(_ action: String) {
+    pending = (action, ProcessInfo.processInfo.systemUptime)
+    ready?()
+  }
+
+  static func take() -> String? {
+    defer { pending = nil }
+    guard let (action, at) = pending else { return nil }
+    return ProcessInfo.processInfo.systemUptime - at < 30 ? action : "expired"
+  }
+}
+
+@available(iOS 18.0, *)
+struct ToggleRecordingIntent: LiveActivityIntent {
+  static var title: LocalizedStringResource = "开始或停止录音"
+  static var isDiscoverable = false
+  static var openAppWhenRun = true
+  @MainActor func perform() async throws -> some IntentResult {
+    RecordingShortcut.request("toggle")
+    return .result()
+  }
+}
