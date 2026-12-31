@@ -1,11 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Runner's own Swift/Dart code; embedded plugins and Swift packages (including sentry-cocoa) bring their own
-     manifests. Open-source builds leave LR_TELEMETRY_DSN and LR_TELEMETRY_HEARTBEAT_URL empty and transmit no
-     telemetry. Store builds with telemetry configured collect only the optional, post-consent, non-linked,
-     non-tracking diagnostic and product-interaction fields declared below (aligned with sentry-cocoa's manifest and
-     App Store privacy nutrition labels). Recordings, transcripts, voiceprints, server URLs, and API keys are never
-     collected. -->
+     manifests. Recordings and everything derived from them go only to the server the person connects to. Builds
+     leave LR_TELEMETRY_DSN and LR_TELEMETRY_HEARTBEAT_URL empty and send no telemetry; a distribution that sets
+     them must declare what it collects here. -->
 <plist version="1.0">
 <dict>
 	<key>NSPrivacyTracking</key>
@@ -13,61 +11,7 @@
 	<key>NSPrivacyTrackingDomains</key>
 	<array/>
 	<key>NSPrivacyCollectedDataTypes</key>
-	<array>
-		<!-- Sanitized crash stacks, exception types, and basename-only debug metadata (post-consent, store builds only) -->
-		<dict>
-			<key>NSPrivacyCollectedDataType</key>
-			<string>NSPrivacyCollectedDataTypeCrashData</string>
-			<key>NSPrivacyCollectedDataTypeLinked</key>
-			<false/>
-			<key>NSPrivacyCollectedDataTypeTracking</key>
-			<false/>
-			<key>NSPrivacyCollectedDataTypePurposes</key>
-			<array>
-				<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>
-			</array>
-		</dict>
-		<!-- Coarse thermal peak and Schema v1 reserved health/performance buckets (post-consent, store builds only) -->
-		<dict>
-			<key>NSPrivacyCollectedDataType</key>
-			<string>NSPrivacyCollectedDataTypePerformanceData</string>
-			<key>NSPrivacyCollectedDataTypeLinked</key>
-			<false/>
-			<key>NSPrivacyCollectedDataTypeTracking</key>
-			<false/>
-			<key>NSPrivacyCollectedDataTypePurposes</key>
-			<array>
-				<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>
-			</array>
-		</dict>
-		<!-- App/build/OS major/RAM tier/CPU cores/channel/report_id/daily_ephemeral_id (post-consent, store builds only) -->
-		<dict>
-			<key>NSPrivacyCollectedDataType</key>
-			<string>NSPrivacyCollectedDataTypeOtherDiagnosticData</string>
-			<key>NSPrivacyCollectedDataTypeLinked</key>
-			<false/>
-			<key>NSPrivacyCollectedDataTypeTracking</key>
-			<false/>
-			<key>NSPrivacyCollectedDataTypePurposes</key>
-			<array>
-				<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>
-				<string>NSPrivacyCollectedDataTypePurposeAnalytics</string>
-			</array>
-		</dict>
-		<!-- Coarse run_mode, has_hardware_bean boolean, and Schema v1 reserved mode enums (post-consent, store builds only) -->
-		<dict>
-			<key>NSPrivacyCollectedDataType</key>
-			<string>NSPrivacyCollectedDataTypeProductInteraction</string>
-			<key>NSPrivacyCollectedDataTypeLinked</key>
-			<false/>
-			<key>NSPrivacyCollectedDataTypeTracking</key>
-			<false/>
-			<key>NSPrivacyCollectedDataTypePurposes</key>
-			<array>
-				<string>NSPrivacyCollectedDataTypePurposeAnalytics</string>
-			</array>
-		</dict>
-	</array>
+	<array/>
 	<key>NSPrivacyAccessedAPITypes</key>
 	<array>
 		<!-- DeviceLog.swift, Recorder.swift: the app's own settings and state -->

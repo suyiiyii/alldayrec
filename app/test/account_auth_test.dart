@@ -636,6 +636,48 @@ void main() {
     });
   }
 
+  testWidgets('An upgrade from a managed account to a build without one drops it and connects to a self-hosted server', (tester) async {
+    SharedPreferences.setMockInitialValues({'auth_mode': 'managed', 'server': 'https://managed.invalid', 'glance': true});
+    final accountCalls = <Map>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
+        (call) async {
+      if (call.method == 'deviceName') return 'TestPhone';
+      if (call.method == 'version') return '1.9.0+190';
+      if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
+      if (call.method == 'account') accountCalls.add(Map.of(call.arguments as Map));
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('live_record/recorder'), null));
+    await tester.pumpWidget(MaterialApp(
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      locale: const Locale('en'),
+      home: Home(authAdapter: SelfHostedAuthAdapter()),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('Connect to a server'), findsOneWidget);
+    expect(find.byKey(const Key('empty_switch_to_managed_button')), findsNothing);
+    // the native side leaves the old account's queue instead of uploading to it
+    expect(accountCalls.single, {'server': '', 'token': ''});
+
+    final fields = find.byType(TextField);
+    await tester.enterText(fields.at(0), 'https://self.invalid');
+    await tester.enterText(fields.at(1), 'own-token');
+    await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(accountCalls.last['server'], 'https://self.invalid');
+    expect(accountCalls.last['token'], 'own-token');
+    expect(accountCalls.last['accountId'], isNull);
+    final p = await SharedPreferences.getInstance();
+    expect(p.getString('auth_mode'), 'selfHosted');
+    expect(p.getString('token'), 'own-token');
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('Dual-mode sign-in switches smoothly between managed and self-hosted, and returns on session expiry',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
