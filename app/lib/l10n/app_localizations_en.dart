@@ -1975,6 +1975,49 @@ class AppLocalizationsEn extends AppLocalizations {
   String get savedAndMemory => 'Starred and memory';
 
   @override
+  String get shortcutConnect =>
+      'Connect the selected recorder first. The phone microphone stayed off.';
+
+  @override
+  String get shortcutBoard =>
+      'Use the recorder’s controls. This device does not support stopping from the app.';
+
+  @override
+  String get shortcutUnavailable =>
+      'Recording control unavailable. Check the selected source and try again.';
+
+  @override
+  String get incomingFailed =>
+      'Some audio could not be saved. Share it again from the original app.';
+
+  @override
+  String get incomingSaved =>
+      'Shared audio saved on this phone. Connect to a server to import it.';
+
+  @override
+  String get pendingAudio => 'Pending audio';
+
+  @override
+  String get audioStart => 'Recording start time';
+
+  @override
+  String get importFailed =>
+      'Import failed. The audio is still on this phone. Check the network or file format and retry.';
+
+  @override
+  String get audioImported => 'Imported';
+
+  @override
+  String get importToAccount => 'Import into this account';
+
+  @override
+  String get removeCopy => 'Remove local copy';
+
+  @override
+  String get removeCopyConfirm =>
+      'Remove the pending copy from this phone? The original file stays in the source app.';
+
+  @override
   String get importRecordings => 'Import recordings';
 
   @override

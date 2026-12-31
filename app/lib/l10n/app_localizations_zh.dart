@@ -1877,6 +1877,42 @@ class AppLocalizationsZh extends AppLocalizations {
   String get savedAndMemory => '收藏与记忆';
 
   @override
+  String get shortcutConnect => '请先连接所选录音设备。未启用手机麦克风。';
+
+  @override
+  String get shortcutBoard => '这台设备不支持从应用停止录音，请在设备上操作。';
+
+  @override
+  String get shortcutUnavailable => '暂时无法控制录音，请检查所选录音来源后重试。';
+
+  @override
+  String get incomingFailed => '有音频未能保存，请从原应用重新分享。';
+
+  @override
+  String get incomingSaved => '分享的音频已保存在本机，连接服务器后可导入。';
+
+  @override
+  String get pendingAudio => '待导入音频';
+
+  @override
+  String get audioStart => '录音开始时间';
+
+  @override
+  String get importFailed => '导入失败，音频仍保存在本机。请检查网络或文件格式后重试。';
+
+  @override
+  String get audioImported => '已导入';
+
+  @override
+  String get importToAccount => '导入当前账号';
+
+  @override
+  String get removeCopy => '移除本机副本';
+
+  @override
+  String get removeCopyConfirm => '移除本机的待导入副本？原应用中的文件会保留。';
+
+  @override
   String get importRecordings => '导入录音';
 
   @override

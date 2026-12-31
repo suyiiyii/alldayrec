@@ -115,6 +115,8 @@ class Settings {
     return 'self|$normServer|${_shortSha256Hex('$normServer\u0000$cred')}';
   }
 
+  static String importScope(String owner) => _shortSha256Hex(owner);
+
   /// Resolves persisted `glance` strictly for [ownerKey]; unknown or mismatched owners default to `false`.
   static Future<bool> resolveGlanceForOwner(String? ownerKey) async {
     if (ownerKey == null || ownerKey.isEmpty) return false;

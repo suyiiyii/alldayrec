@@ -25,6 +25,8 @@ import 'add_recorder_page.dart';
 import 'pause_button.dart';
 import 'recorder.dart';
 import 'recording_copies.dart';
+import 'recording_shortcut.dart';
+import 'shared_audio.dart';
 import 'recorder_page.dart';
 import 'recorder_status.dart';
 import 'session_controller.dart';
@@ -458,6 +460,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     debugServer.onUnbound = () => _setSource('mic');  // as the recorder page's unbinding
     WidgetsBinding.instance.addObserver(this);
     BeanSlowDismissed.load();
+    _entries.setMethodCallHandler((call) async {
+      if (call.method == 'ready') await _readEntries();
+    });
     Recorder.listenLinks(_onDeepLink);
     _consumePendingLink();
     final installed = _installedAdapter;
@@ -499,6 +504,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (!mounted || !identical(installed, _installedAdapter)) return;
       setState(() => settings = s);
       if (_signedIn) unawaited(_checkStorage());
+      unawaited(_readEntries());
       // Apply any cold-start deep link (e.g. alldayrec://live) before deciding which tab to load first.
       await _consumePendingLink();
       if (!mounted) return;
@@ -554,6 +560,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     _installedAdapter.removeSessionExpiredListener(_onAdapterSessionExpired);
     _installedAdapter.removeSessionRefreshedListener(_onAdapterSessionRefreshed);
     _sessions.bind(null);
+    _entries.setMethodCallHandler(null);
+    _incoming.dispose();
     ticker?.cancel();
     _prewarmTimer?.cancel();
     _cancelShare();
@@ -574,6 +582,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     Recorder.foreground(state == AppLifecycleState.resumed);
     webPerf.onLifecycle(state);
     if (state == AppLifecycleState.resumed) {
+      unawaited(_readEntries());
       _consumePendingLink();
       _slices();
       debugServer.resume();
@@ -1287,6 +1296,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         s.glanceOwner != ownerKey) {
       s.glance = false;
     }
+    _incoming.value = [];
     _sessions.bind(null);
     resetRecorderView();
     _activeMode = AuthMode.managed;
@@ -1313,6 +1323,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     Navigator.popUntil(context, (r) => r.isFirst);
     setState(() => page = 0);
     if (sessionChanged && _signedIn) unawaited(_checkStorage());
+    unawaited(_readEntries());
     if (_signedIn && (sessionChanged || !_tabRequested[0])) {
       unawaited(_ensureTabLoaded(0));
     }
@@ -1324,6 +1335,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   Future<void> _clearAccount() async {
     final s = settings;
     if (s == null) return;
+    _incoming.value = [];
     _sessions.bind(null);
     // Detach even if the host cannot report progress or has a stuck microphone.
     try {
@@ -1383,6 +1395,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       s.glance = false;
     }
     if (sessionChanged) {
+      _incoming.value = [];
       _sessions.bind(null);
       resetRecorderView();
     }
@@ -1410,6 +1423,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         content: Text(running && !changed ? l.savedNextRecording : l.saved), behavior: SnackBarBehavior.floating));
     setState(() => page = 0);
     if (sessionChanged && _signedIn) unawaited(_checkStorage());
+    unawaited(_readEntries());
     if (_signedIn && (sessionChanged || !_tabRequested[0])) {
       unawaited(_ensureTabLoaded(0));
     }
@@ -1505,7 +1519,106 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     SystemNavigator.pop();
   }
 
-  Future<String?> _start({bool checkPermission = true}) async {
+  static const _entries = MethodChannel('live_record/entries');
+  final _incoming = ValueNotifier<List<SharedAudio>>([]);
+  bool _readingEntries = false, _readAgain = false, _showingAudio = false;
+
+  // A ready notification is only a wakeup. Pull once after account restore
+  // and on resume too, including when the engine missed the cold-start event.
+  Future<void> _readEntries() async {
+    if (!mounted || settings == null || WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
+    if (_readingEntries) {
+      _readAgain = true;
+      return;
+    }
+    _readingEntries = true;
+    final generation = _sessionGen;
+    bool current() => mounted && generation == _sessionGen;
+    try {
+      final packet = await _entries.invokeMapMethod<String, dynamic>('take');
+      if (!current() || packet == null) return;
+      final command = packet['command'] as String?;
+      if (command != null) await _shortcut(command);
+      if (!mounted || !current()) return;
+      final l = AppLocalizations.of(context);
+      if (packet['failed'] == true) _showSnack(l.incomingFailed);
+      final directory = packet['directory'] as String?;
+      if (directory == null) return;
+      final owner = _signedIn ? _ownerKeyFor(settings!, _activeMode, _currentSession()) : null;
+      final items = await pendingAudio(Directory(directory), owner == null ? null : Settings.importScope(owner));
+      if (!current()) return;
+      if (owner == null) {
+        if (items.isNotEmpty) _showSnack(l.incomingSaved);
+        return;
+      }
+      final added = items.any((item) => !_incoming.value.any((x) => x.file.path == item.file.path));
+      _incoming.value = items;
+      if (added) _openIncoming();
+    } on MissingPluginException {
+      // A host without system entries.
+    } on Exception {
+      if (mounted && current()) _showSnack(AppLocalizations.of(context).incomingFailed);
+    } finally {
+      _readingEntries = false;
+      if (_readAgain) {
+        _readAgain = false;
+        unawaited(_readEntries());
+      }
+    }
+  }
+
+  Future<void> _openIncoming() async {
+    if (!_signedIn || _showingAudio || _incoming.value.isEmpty) return;
+    _showingAudio = true;
+    final generation = _sessionGen;
+    final page = SharedAudioPage(items: _incoming, server: _activeServer, credential: _activeToken,
+        current: () => mounted && generation == _sessionGen && _signedIn);
+    try {
+      await Navigator.push<void>(context, MaterialPageRoute(builder: (_) => page));
+    } finally {
+      _showingAudio = false;
+    }
+  }
+
+  Future<void> _shortcut(String command) async {
+    final l = AppLocalizations.of(context);
+    if (!_signedIn) return _showSnack(l.connectionRequired);
+    final generation = _sessionGen, source = settings!.source;
+    bool current() => mounted && generation == _sessionGen && source == settings?.source &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    try {
+      final snapshot = await Recorder.status();
+      if (!current() || stopping || Recorder.hold) return _showSnack(l.shortcutUnavailable);
+      switch (recordingAction(command, source, snapshot)) {
+        case RecordingAction.startMic:
+          final error = await _start(shortcut: true);
+          if (error != null) _showSnack(error);
+        case RecordingAction.stopMic:
+          await _stop();
+          if (current() && running) _showSnack(l.shortcutUnavailable);
+        case RecordingAction.startBean:
+          await Recorder.beanControl('start', 0);
+        case RecordingAction.stopBean:
+          await Recorder.beanControl('stop', 0);
+        case RecordingAction.resumeBean:
+          await Recorder.beanControl('resume', 0);
+        case RecordingAction.resumeBoard:
+          await Recorder.pause(0);
+        case RecordingAction.disconnected:
+          _showSnack(l.shortcutConnect);
+        case RecordingAction.unsupported:
+          _showSnack(l.shortcutBoard);
+        case RecordingAction.unavailable:
+          _showSnack(l.shortcutUnavailable);
+        case RecordingAction.unchanged:
+          _showSnack(command == 'start' ? l.recordingNow : l.notRecording);
+      }
+    } on PlatformException catch (e) {
+      if (mounted && current()) _showSnack(e.code == 'notConnected' ? l.shortcutConnect : platformText(context, e));
+    }
+  }
+
+  Future<String?> _start({bool checkPermission = true, bool shortcut = false}) async {
     final l = AppLocalizations.of(context);
     if (!_signedIn || !settings!.hasUploadCredentials) {
       _showSnack(l.connectionRequired);
@@ -1513,6 +1626,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
     final generation = _sessionGen;
     bool current() => mounted && generation == _sessionGen && _signedIn && settings!.hasUploadCredentials &&
+        (!shortcut || (settings!.source == 'mic' && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed)) &&
         _sessions.owns(_currentSession()) && (_activeMode != AuthMode.managed || _sessions.owns(_adapter.currentSession));
     if (checkPermission && settings!.source == 'mic' && !await micPermission(context)) {
       if (mounted) setState(() => note = l.noMicPermission);
@@ -1522,7 +1636,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     note = '';
     try {
       final s = settings!;
-      final slices = await Slices.fetch(s, stillCurrent: current) ?? await Slices.cached();
+      final slices = shortcut ? await Slices.cached() : await Slices.fetch(s, stillCurrent: current) ?? await Slices.cached();
       if (!current()) return l.connectionRequired;
       await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, accountId: _sessions.accountId, device: s.device, source: s.source,
           slices: slices);
@@ -1868,6 +1982,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         entry(Icons.check_circle_outline_rounded, l.todos, () => _openWeb(l.todos, '/todos')),
         entry(Icons.star_outline_rounded, l.savedAndMemory,
             () => _openWeb(l.savedAndMemory, _knowsView('saved') ? '/me?view=saved' : '/me?view=records')),
+        ValueListenableBuilder(valueListenable: _incoming, builder: (_, items, _) => items.isEmpty
+            ? const SizedBox.shrink() : entry(Icons.inbox_outlined, '${l.pendingAudio} · ${items.length}', _openIncoming)),
         entry(Icons.file_upload_outlined, l.importRecordings, () => _openWeb(l.importRecordings, '/import')),
       ]),
       groupCard(context, l.groupGeneral, [entry(Icons.settings_outlined, l.settings, _openSettings, l.settingsSub)]),
