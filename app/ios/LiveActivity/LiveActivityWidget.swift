@@ -8,7 +8,23 @@ import WidgetKit
 
 @main
 struct LiveActivityBundle: WidgetBundle {
-  var body: some Widget { RecordingLiveActivity() }
+  var body: some Widget {
+    RecordingLiveActivity()
+    if #available(iOS 18.0, *) { RecordingControl() }
+  }
+}
+
+@available(iOS 18.0, *)
+struct RecordingControl: ControlWidget {
+  var body: some ControlWidgetConfiguration {
+    StaticControlConfiguration(kind: "AllDayRec.RecordingControl") {
+      ControlWidgetButton(action: ToggleRecordingIntent()) {
+        Label("Start or stop recording", systemImage: "record.circle")
+      }
+    }
+    .displayName("AllDayRec")
+    .description("Start or stop recording with the selected audio source.")
+  }
 }
 
 struct RecordingLiveActivity: Widget {

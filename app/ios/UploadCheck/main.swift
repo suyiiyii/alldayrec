@@ -20,6 +20,24 @@ defer {
   try? fm.removeItem(at: root)
 }
 
+do {
+  let docs = root.appendingPathComponent("Documents")
+  let inbox = docs.appendingPathComponent("Inbox")
+  let other = docs.appendingPathComponent("Inbox-other")
+  for dir in [inbox, other] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+  let copy = inbox.appendingPathComponent("clip.wav"), source = other.appendingPathComponent("clip.wav")
+  for file in [copy, source] { try Data([1]).write(to: file) }
+  let alias = inbox.appendingPathComponent("alias.wav")
+  try fm.createSymbolicLink(at: alias, withDestinationURL: source)
+  for file in [copy, source, alias] { AudioInbox.removeHandoff(file, documents: docs) }
+  precondition(!fm.fileExists(atPath: copy.path))
+  precondition(fm.fileExists(atPath: source.path) && fm.fileExists(atPath: alias.path))
+  try fm.removeItem(at: inbox)
+  try fm.createSymbolicLink(at: inbox, withDestinationURL: other)
+  AudioInbox.removeHandoff(copy, documents: docs)
+  precondition(fm.fileExists(atPath: source.path))
+}
+
 let oldDir = root.appendingPathComponent("chunks", isDirectory: true)
 try fm.createDirectory(at: oldDir, withIntermediateDirectories: true)
 let unknown = oldDir.appendingPathComponent("1700000000000.part.ogg")

@@ -3428,6 +3428,114 @@ abstract class AppLocalizations {
   /// **'收藏与记忆'**
   String get savedAndMemory;
 
+  /// No description provided for @shortcutConnect.
+  ///
+  /// In zh, this message translates to:
+  /// **'请先连接所选录音设备。未启用手机麦克风。'**
+  String get shortcutConnect;
+
+  /// No description provided for @shortcutBoard.
+  ///
+  /// In zh, this message translates to:
+  /// **'这台设备不支持从应用停止录音，请在设备上操作。'**
+  String get shortcutBoard;
+
+  /// No description provided for @shortcutUnavailable.
+  ///
+  /// In zh, this message translates to:
+  /// **'暂时无法控制录音，请检查所选录音来源后重试。'**
+  String get shortcutUnavailable;
+
+  /// No description provided for @incomingPartial.
+  ///
+  /// In zh, this message translates to:
+  /// **'部分音频未能保存，请从原应用重新分享。其余音频已保存在本机，连接服务器后可导入。'**
+  String get incomingPartial;
+
+  /// No description provided for @previousAudio.
+  ///
+  /// In zh, this message translates to:
+  /// **'有 {count} 条待导入音频属于之前的连接'**
+  String previousAudio(int count);
+
+  /// No description provided for @transferAudio.
+  ///
+  /// In zh, this message translates to:
+  /// **'转入当前连接'**
+  String get transferAudio;
+
+  /// No description provided for @transferConfirm.
+  ///
+  /// In zh, this message translates to:
+  /// **'将这 {count} 条音频转入当前账号？转入后将显示文件名，不会自动上传。导入前请检查是否已上传过。'**
+  String transferConfirm(int count);
+
+  /// No description provided for @transferFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'部分音频未能转入，请重新打开待导入列表后重试。'**
+  String get transferFailed;
+
+  /// No description provided for @shortcutForeground.
+  ///
+  /// In zh, this message translates to:
+  /// **'请回到应用前台，再试一次开始录音。'**
+  String get shortcutForeground;
+
+  /// No description provided for @incomingFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'有音频未能保存，请从原应用重新分享。'**
+  String get incomingFailed;
+
+  /// No description provided for @incomingSaved.
+  ///
+  /// In zh, this message translates to:
+  /// **'分享的音频已保存在本机，连接服务器后可导入。'**
+  String get incomingSaved;
+
+  /// No description provided for @pendingAudio.
+  ///
+  /// In zh, this message translates to:
+  /// **'待导入音频'**
+  String get pendingAudio;
+
+  /// No description provided for @audioStart.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音开始时间'**
+  String get audioStart;
+
+  /// No description provided for @importFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'导入失败，音频仍保存在本机。请检查网络或文件格式后重试。'**
+  String get importFailed;
+
+  /// No description provided for @audioImported.
+  ///
+  /// In zh, this message translates to:
+  /// **'已导入'**
+  String get audioImported;
+
+  /// No description provided for @importToAccount.
+  ///
+  /// In zh, this message translates to:
+  /// **'导入当前账号'**
+  String get importToAccount;
+
+  /// No description provided for @removeCopy.
+  ///
+  /// In zh, this message translates to:
+  /// **'移除本机副本'**
+  String get removeCopy;
+
+  /// No description provided for @removeCopyConfirm.
+  ///
+  /// In zh, this message translates to:
+  /// **'移除本机的待导入副本？原应用中的文件会保留。'**
+  String get removeCopyConfirm;
+
   /// No description provided for @importRecordings.
   ///
   /// In zh, this message translates to:

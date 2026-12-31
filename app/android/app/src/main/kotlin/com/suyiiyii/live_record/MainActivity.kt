@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
@@ -27,6 +28,7 @@ class MainActivity : FlutterActivity() {
     private var folder: Pair<String, MethodChannel.Result>? = null
     private var network: MethodChannel.Result? = null
     private var recorderChannel: MethodChannel? = null
+    private var entries: MethodChannel? = null
     private var pendingDeepLink: String? = null
 
     private fun captureDeepLink(intent: Intent?) {
@@ -37,9 +39,20 @@ class MainActivity : FlutterActivity() {
         recorderChannel?.let { ch -> runOnUiThread { ch.invokeMethod("deepLink", raw) } }
     }
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // configureFlutterEngine can run again for an old task. Only a fresh
+        // launch or an actual onNewIntent represents a new user action.
+        if (isFreshLaunch(savedInstanceState != null, intent.flags)) {
+            SystemEntries.receive(applicationContext, intent)
+            captureDeepLink(intent)
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        SystemEntries.receive(applicationContext, intent)
         captureDeepLink(intent)
     }
 
@@ -132,6 +145,7 @@ class MainActivity : FlutterActivity() {
         network?.success(false)
         network = null
         LiveSummaryPushReceiver.attachFlutterEmitter(null)
+        SystemEntries.detach(entries)
         recorderChannel = null
         if (!isChangingConfigurations) debug(mapOf("action" to "on", "on" to false))
         super.onDestroy()
@@ -148,6 +162,9 @@ class MainActivity : FlutterActivity() {
         if (requestCode == 4) {
             cameraPermission?.success(granted(Manifest.permission.CAMERA))
             cameraPermission = null
+        } else if (requestCode == LOCAL_NETWORK) {
+            network?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+            network = null
         }
     }
 
@@ -167,7 +184,9 @@ class MainActivity : FlutterActivity() {
         DeviceLog.start(this, "打开界面")
         val ch = MethodChannel(engine.dartExecutor.binaryMessenger, "live_record/recorder")
         recorderChannel = ch
-        captureDeepLink(intent)
+        entries = MethodChannel(engine.dartExecutor.binaryMessenger, "live_record/entries").also {
+            SystemEntries.attach(applicationContext, it)
+        }
         LiveSummaryPushReceiver.attachFlutterEmitter { event ->
             runOnUiThread { recorderChannel?.invokeMethod("pushToken", event) }
         }
