@@ -19,11 +19,11 @@ struct RecordingControl: ControlWidget {
   var body: some ControlWidgetConfiguration {
     StaticControlConfiguration(kind: "AllDayRec.RecordingControl") {
       ControlWidgetButton(action: ToggleRecordingIntent()) {
-        Label("开始或停止录音", systemImage: "record.circle")
+        Label("Start or stop recording", systemImage: "record.circle")
       }
     }
     .displayName("AllDayRec")
-    .description("使用当前录音来源开始或停止录音")
+    .description("Start or stop recording with the selected audio source.")
   }
 }
 

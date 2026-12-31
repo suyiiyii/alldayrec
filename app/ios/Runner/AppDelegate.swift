@@ -55,7 +55,8 @@ import UserNotifications
 
 @available(iOS 16.0, *)
 struct StartRecordingIntent: AppIntent {
-  static var title: LocalizedStringResource = "开始录音"
+  static var title: LocalizedStringResource = "Start recording"
+  static var description = IntentDescription("Start recording with the selected audio source.")
   static var openAppWhenRun = true
   @MainActor func perform() async throws -> some IntentResult {
     RecordingShortcut.request("start")
@@ -65,7 +66,8 @@ struct StartRecordingIntent: AppIntent {
 
 @available(iOS 16.0, *)
 struct StopRecordingIntent: AppIntent {
-  static var title: LocalizedStringResource = "停止录音"
+  static var title: LocalizedStringResource = "Stop recording"
+  static var description = IntentDescription("Stop recording with the selected audio source.")
   static var openAppWhenRun = true
   @MainActor func perform() async throws -> some IntentResult {
     RecordingShortcut.request("stop")
@@ -76,9 +78,9 @@ struct StopRecordingIntent: AppIntent {
 @available(iOS 16.0, *)
 struct RecordingShortcuts: AppShortcutsProvider {
   static var appShortcuts: [AppShortcut] {
-    AppShortcut(intent: StartRecordingIntent(), phrases: ["用\(.applicationName)开始录音"],
-                shortTitle: "开始录音", systemImageName: "record.circle")
-    AppShortcut(intent: StopRecordingIntent(), phrases: ["用\(.applicationName)停止录音"],
-                shortTitle: "停止录音", systemImageName: "stop.circle")
+    AppShortcut(intent: StartRecordingIntent(), phrases: ["Start recording with \(.applicationName)"],
+                shortTitle: "Start recording", systemImageName: "record.circle")
+    AppShortcut(intent: StopRecordingIntent(), phrases: ["Stop recording with \(.applicationName)"],
+                shortTitle: "Stop recording", systemImageName: "stop.circle")
   }
 }

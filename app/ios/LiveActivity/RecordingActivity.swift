@@ -90,7 +90,7 @@ enum RecordingShortcut {
 
 @available(iOS 18.0, *)
 struct ToggleRecordingIntent: LiveActivityIntent {
-  static var title: LocalizedStringResource = "开始或停止录音"
+  static var title: LocalizedStringResource = "Start or stop recording"
   static var isDiscoverable = false
   static var openAppWhenRun = true
   @MainActor func perform() async throws -> some IntentResult {

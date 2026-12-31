@@ -6,12 +6,12 @@ class SceneDelegate: FlutterSceneDelegate {
   /// A Live Activity tap opens alldayrec://live|device|upload. Handle it whether the app was cold or already running.
   override func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
     super.scene(scene, willConnectTo: session, options: connectionOptions)
-    for ctx in connectionOptions.urlContexts { SystemEntries.receive(ctx.url) }
+    for ctx in connectionOptions.urlContexts { SystemEntries.receive(ctx.url, inPlace: ctx.options.openInPlace) }
   }
 
   override func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
     super.scene(scene, openURLContexts: URLContexts)
-    for ctx in URLContexts { SystemEntries.receive(ctx.url) }
+    for ctx in URLContexts { SystemEntries.receive(ctx.url, inPlace: ctx.options.openInPlace) }
   }
 }
 
@@ -49,7 +49,7 @@ enum SystemEntries {
     }
   }
 
-  static func receive(_ url: URL) {
+  static func receive(_ url: URL, inPlace: Bool) {
     guard url.isFileURL else { return DeepLink.receive(url) }
     _ = failed  // restore any interrupted delivery before starting a new one
     copying += 1
@@ -65,6 +65,10 @@ enum SystemEntries {
           try copy(source, to: directory)
           copied = true
         } catch { /* Flutter reports the failure, without exposing a provider URL. */ }
+      }
+      if copied && !inPlace {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        AudioInbox.removeHandoff(url, documents: docs)
       }
       let success = copied
       DispatchQueue.main.async {

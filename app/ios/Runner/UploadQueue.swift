@@ -3,6 +3,19 @@
 import CryptoKit
 import Foundation
 
+/// After a successful copy, remove only the system handoff in our own
+/// Documents/Inbox. Neither a sibling with the same prefix nor a link qualifies.
+enum AudioInbox {
+  static func removeHandoff(_ url: URL, documents: URL) {
+    let inbox = documents.resolvingSymlinksInPath().appendingPathComponent("Inbox", isDirectory: true)
+    guard url.isFileURL,
+          url.deletingLastPathComponent().resolvingSymlinksInPath().path == inbox.path,
+          url.resolvingSymlinksInPath().path == inbox.appendingPathComponent(url.lastPathComponent).path,
+          (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return }
+    try? FileManager.default.removeItem(at: url)
+  }
+}
+
 final class UploadQueue {
   let key: String
   let support: URL
