@@ -83,6 +83,9 @@ async def run(op: str, request: Request, f, most: int = MAX_S, limiter=threads.I
         raise
     SECONDS[op] += time.perf_counter() - t
     AUDIO_S[op] += len(x) / SR
+    if isinstance(out, JSONResponse) and out.status_code >= 500:
+        CALLS[op, "500"] += 1
+        return out
     CALLS[op, "ok"] += 1
     return out
 
@@ -102,7 +105,13 @@ async def music_(request: Request):
 
 @app.post("/segment")
 async def segment(request: Request):
-    return await run("segment", request, lambda x: {"frames": state["compute"].segment(x).tolist()}, SEG_S)
+    def segment_frames(x):
+        frames = state["compute"].segment(x)
+        # Avoid an unhandled serialization error that tears down the HTTP connection.
+        if not np.isfinite(frames).all():
+            return JSONResponse({"error": "non-finite segmentation frames"}, 500)
+        return {"frames": frames.tolist()}
+    return await run("segment", request, segment_frames, SEG_S)
 
 
 @app.post("/scene/{name}")

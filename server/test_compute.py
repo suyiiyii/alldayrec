@@ -207,7 +207,9 @@ def test_wrong_answer_is_tried_again(service, monkeypatch):
     assert compute.CALLS["embed", "error"] == 2 and compute.CALLS["embed", "retried"] == 1
     frames, bad = stub.segment, [np.zeros((588, 7), np.float32), np.full((589, 7), np.nan, np.float32)]
     stub.segment = lambda x: bad.pop() if bad else frames(x)
+    before = infer_server.CALLS["segment", "500"]
     assert np.allclose(r.segment(x), Stub().segment(x), atol=1e-6) and compute.CALLS["segment", "error"] == 2
+    assert infer_server.CALLS["segment", "500"] == before + 1
 
 
 def test_non_finite_answer_is_tried_again(monkeypatch):

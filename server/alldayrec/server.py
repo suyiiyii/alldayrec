@@ -49,6 +49,7 @@ from alldayrec import nemotron
 from alldayrec import monitor
 from alldayrec import music
 from alldayrec import perf
+from alldayrec import place_jobs
 from alldayrec import quality
 from alldayrec import retention
 from alldayrec import routes_api
@@ -75,7 +76,9 @@ from alldayrec.core import state
 from alldayrec.device_pipeline import pipeline
 from alldayrec.monitor import balance_loop, loop_stalls, metrics_loop, status_loop
 from alldayrec.routes_voices import voices_loop
-from alldayrec.summaries import RECAP_AT, age_out_loop, recap_loop, summary_worker
+from alldayrec.recap_schedule import RECAP_AT, recap_loop
+from alldayrec.summaries import summary_worker
+from alldayrec.todo_analysis import age_out_loop
 from alldayrec.late import processor as late_processor
 from alldayrec.tenant import T
 
@@ -339,7 +342,7 @@ async def run_tenant(t: tenant.Tenant):
                 if t.closed:
                     return
             t.recordings.mkdir(parents=True, exist_ok=True)
-            with store.media_lock(), anyio.CancelScope() as t.scope:
+            with store.media_lock(), anyio.CancelScope() as t.scope, place_jobs.subscribe() as run_place:
                 with tenant.LOCK:
                     if t.closed:
                         return
@@ -350,6 +353,8 @@ async def run_tenant(t: tenant.Tenant):
                                      *((("recap", recap_loop),) if RECAP_AT else ()), *((("store", seal.loop),) if seal.on() else ()),
                                      *((("sound", sounds.loop),) if sounds.on() else ()), *((("quality", quality.loop),) if quality.ON else ())):
                         t.tg.start_soon(supervised, name, fn, name=f"{name}:{t.id}")
+                    if run_place is not None:
+                        t.tg.start_soon(supervised, "place", run_place, name=f"place:{t.id}")
                     t.tg.start_soon(search_index.backfill_loop, name=f"fts:{t.id}")
                     started_ok = True
                     if t.started is not None:

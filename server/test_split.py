@@ -9,6 +9,8 @@ import sqlite3
 import anyio
 import pytest
 
+from alldayrec import model_client
+from alldayrec import people_analysis
 from alldayrec import core, db, late_merge, split, summaries, summary
 from alldayrec.tenant import T
 from test_late_audio import A, B, D, E1, E2, E3, conv, iso, row, span, store  # noqa: F401
@@ -93,7 +95,7 @@ def long_conv(store, monkeypatch):
             raise reply
         return reply, {}
     monkeypatch.reply = {"parts": [{"start": "10:00:00", "kind": "交谈", "scene": "one"}, {"start": "10:10:00", "kind": "交谈", "scene": "two"}]}
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     monkeypatch.setattr(split.ws, "broadcast", lambda msg: anyio.sleep(0))
     monkeypatch.setitem(core.state, "embed", None)
     return {"tids": tids, "calls": calls, "mp": monkeypatch}
@@ -143,7 +145,7 @@ def test_change_during_the_call_applies_nothing(long_conv):
     async def complete(messages, timeout=300, kind="summary", **extra):
         db.put_kv(f"conversation_revision:{A}", 1)  # late audio merged into it meanwhile
         return reply, {}
-    long_conv["mp"].setattr(summary, "complete", complete)
+    long_conv["mp"].setattr(model_client, "complete", complete)
     before = db.summary(A)
     assert anyio.run(split.check, db.conversation(A), None) == []
     assert len(db.conversations()) == 1 and db.kv(f"split_checked:{A}") is None and db.summary(A) == before
@@ -172,7 +174,7 @@ def test_summary_worker_splits_then_summarizes_each_part(long_conv):
         return {"title": f"part {len(texts)}", "summary": "s", "todos": []}, {"model": "fake"}
     long_conv["mp"].setattr(summary, "chat", chat)
     long_conv["mp"].setattr(summaries.ws, "broadcast", lambda msg: anyio.sleep(0))
-    long_conv["mp"].setattr(summaries, "name_hints", lambda c, media: anyio.sleep(0))
+    long_conv["mp"].setattr(people_analysis, "name_hints", lambda c, media: anyio.sleep(0))
 
     async def run():
         with anyio.fail_after(5):
@@ -254,7 +256,7 @@ def test_a_cut_stands_only_when_every_call_names_it(long_conv):
 
     async def complete(messages, timeout=300, kind="summary", **extra):
         return next(replies), {}
-    long_conv["mp"].setattr(summary, "complete", complete)
+    long_conv["mp"].setattr(model_client, "complete", complete)
     c = db.conversation(A)
     assert anyio.run(split.check, c, None) == [] and split.checked(c, None) and len(db.conversations()) == 1
 
@@ -271,7 +273,7 @@ def replies(long_conv, *rs):
         if isinstance(r, Exception):
             raise r
         return r, {}
-    long_conv["mp"].setattr(summary, "complete", complete)
+    long_conv["mp"].setattr(model_client, "complete", complete)
 
 
 def dump():

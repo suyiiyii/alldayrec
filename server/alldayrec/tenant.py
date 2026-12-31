@@ -19,6 +19,7 @@ near the recorder, so off unless the tenant asks for it.
 from summary points; off, profiles are made as before.
 "place" (optional, false): true adds where the recorder probably was to each summary a model call writes, with its
 evidence (place.py: one more model call a conversation); off, summaries are as before.
+"place_async" (optional, false): run new place analyses after commit in a separate worker. Requires "place".
 "place_sensitive" (optional, false): with "place" on, true lets the place be a medical, religious, political, police or
 court, rehab or LGBTQ one too (place.py SENSITIVE); off, such a place is never written.
 "voice_tools" (optional, false): true lets an agent (MCP, the HTTP API) read any sentence's voiceprint and compare it
@@ -56,6 +57,7 @@ import threading
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -73,7 +75,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR") or (Path.home() / "Library/Applicatio
 FILE = DATA_DIR / "tenants.json"
 LANGS = ("zh", "en")
 TODO_GATES = ("off", "shadow", "on")
-BOOL_FLAGS = ("person_evidence", "memory_capture", "sound", "seg_emb", "persona_v2", "place", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator", "episodes")
+BOOL_FLAGS = ("person_evidence", "memory_capture", "sound", "seg_emb", "persona_v2", "place", "place_async", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator", "episodes")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 LOCK = threading.RLock()
 
@@ -144,7 +146,7 @@ class Tenant:
     mcp_gate: threading.Condition = field(default_factory=threading.Condition)  # atomic liveness check + execution leases, in workers
     mcp_active: dict = field(default_factory=dict)  # active calls by link id; concurrent readers share the gate
     summaries: tuple = None                         # (send, receive): its conversations waiting for a summary
-    todo_gate_sem: anyio.Semaphore | None = None    # summaries._gate_background: caps concurrent background todo_gate calls
+    todo_gate_sem: anyio.Semaphore | None = None    # todo_analysis._gate_background: caps concurrent background todo_gate calls
     recap_lock: anyio.Lock | None = None  # serializes scheduled and manual writes within this account
     episode_lock: anyio.Lock | None = None          # episodes.py: serializes L2 Episode evaluation per tenant
     invalidated_episodes: list = field(default_factory=list)  # db.invalidate_episodes_for_convs: pending WS episode_unmerged broadcasts
@@ -175,6 +177,17 @@ class Tenant:
     draining: bool = False
     drain_requested: anyio.Event = field(default_factory=anyio.Event, repr=False)
     active_batches: int = 0
+    place_async: bool = False
+    place_epoch: int | None = field(default=None, init=False)
+    profiles_through: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    summary_readers: bool = field(default=False, init=False)
+    summary_sends: dict = field(default_factory=dict, init=False, repr=False)
+
+    @cached_property
+    def summary_committed(self):
+        # deploy.sh executes tenant.py with the previous virtualenv before installing dependencies.
+        from blinker import Signal
+        return Signal()
 
     def __post_init__(self):
         self.data, self.recordings = Path(self.data), Path(self.recordings)
@@ -290,7 +303,7 @@ def load(path: Path = FILE) -> list[Tenant]:
         raise SystemExit(f"{path}: no tenants file (DATA_DIR; see tenant.py)")
     if path.stat().st_mode & 0o077:
         raise SystemExit(f"{path}: others can read it, and it holds every token: chmod 600")
-    expected = 'expected a JSON array of objects with string fields id, token, data, recordings, optional lang (zh or en), memory_capture, sound, seg_emb, persona_v2, place, place_sensitive, voice_tools, media_view, client_perf, curator, episodes (true or false) and todo_gate (off, shadow or on)'
+    expected = 'expected a JSON array of objects with string fields id, token, data, recordings, optional lang (zh or en), memory_capture, sound, seg_emb, persona_v2, place, place_async, place_sensitive, voice_tools, media_view, client_perf, curator, episodes (true or false) and todo_gate (off, shadow or on)'
 
     def invalid(reason):
         # Never include configuration values or decoder excerpts: they may contain tokens.

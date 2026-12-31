@@ -6,7 +6,10 @@ import anyio
 import pytest
 from fastapi import HTTPException, Response
 
-from alldayrec import account_time, ask, db, late_merge, mcp_server, recap, routes_api, routes_upload, summaries, tenant, ws
+from alldayrec import recap_schedule
+from alldayrec import model_client
+from alldayrec import todo_analysis
+from alldayrec import account_time, ask, db, late_merge, mcp_server, recap, routes_api, routes_upload, tenant, ws
 from test_late_audio import A, D, E1, conv, iso, row, span, store  # noqa: F401
 
 DAY = "2026-10-20"
@@ -17,7 +20,7 @@ AFTER = "2026-10-22"
 @pytest.fixture(autouse=True)
 def instance_utc(monkeypatch):
     monkeypatch.setattr(account_time, "INSTANCE", ZoneInfo("UTC"))
-    monkeypatch.setattr(summaries, "RECAP_AT", "07:00")
+    monkeypatch.setattr(recap_schedule, "RECAP_AT", "07:00")
 
 
 def seed(at=0, duration=120, text="展厅灯光"):
@@ -106,7 +109,7 @@ def test_day_range_shared_by_recap_calendar_ask_mcp_and_web(store, monkeypatch):
         seen.append(messages[-1]["content"])
         return {"headline": "", "highlights": []}, {}
 
-    monkeypatch.setattr(recap.summary, "complete", fake)
+    monkeypatch.setattr(model_client, "complete", fake)
     assert anyio.run(recap.make, DAY) is None
     assert anyio.run(recap.make, TOMORROW)["conversations"] == 1
     assert TOMORROW + " 00:20" in seen[0]
@@ -152,19 +155,19 @@ def test_recap_runs_once_after_local_seven_retries_only_changed_inputs(store, mo
     monkeypatch.setattr(recap, "make", generate)
     before = dt.datetime.fromisoformat(DAY + "T21:59:59+00:00")
     after = before + dt.timedelta(seconds=1)
-    anyio.run(summaries.recap_tick, before)
+    anyio.run(recap_schedule.recap_tick, before)
     assert not calls
 
     async def concurrent():
         async with anyio.create_task_group() as tg:
-            tg.start_soon(summaries.recap_tick, after)
-            tg.start_soon(summaries.write_recap, DAY)
+            tg.start_soon(recap_schedule.recap_tick, after)
+            tg.start_soon(recap_schedule.write_recap, DAY)
 
     anyio.run(concurrent)
-    anyio.run(summaries.recap_tick, after)
+    anyio.run(recap_schedule.recap_tick, after)
     assert calls == [DAY]
     db.stale_recaps([iso(0)])
-    anyio.run(summaries.recap_tick, after)
+    anyio.run(recap_schedule.recap_tick, after)
     assert calls == [DAY, DAY]
     assert not db.kv("recap:" + DAY).get("stale")
     put("Pacific/Kiritimati")
@@ -175,14 +178,14 @@ def test_recap_runs_once_after_local_seven_retries_only_changed_inputs(store, mo
 def test_disable_automatic_recap_does_not_disable_reminder_expiry(store, monkeypatch):
     put("Asia/Tokyo")
     seed()
-    monkeypatch.setattr(summaries, "RECAP_AT", "")
+    monkeypatch.setattr(recap_schedule, "RECAP_AT", "")
     expired = []
-    monkeypatch.setattr(summaries.todo_auto, "age_out", expired.append)
+    monkeypatch.setattr(todo_analysis.todo_auto, "age_out", expired.append)
     monkeypatch.setattr(recap, "make", lambda day: pytest.fail("disabled"))
     now = dt.datetime.fromisoformat(DAY + "T22:00:00+00:00")
     for _ in range(2):
-        anyio.run(summaries.recap_tick, now)
-        summaries.age_out_tick(now)
+        anyio.run(recap_schedule.recap_tick, now)
+        todo_analysis.age_out_tick(now)
     assert expired == [TOMORROW]
 
 
@@ -199,15 +202,15 @@ def test_inflight_changes_and_failed_first_write_cannot_overwrite_new_day(store,
         raise ValueError("bad response")
 
     monkeypatch.setattr(recap, "make", change)
-    assert not anyio.run(summaries.write_recap, DAY)
+    assert not anyio.run(recap_schedule.write_recap, DAY)
     assert not db.kv("recap:" + DAY)
     monkeypatch.setattr(recap, "make", fail)
     now = dt.datetime.fromisoformat(TOMORROW + "T07:00:00+00:00")
     for hour in range(5):
-        anyio.run(summaries.recap_tick, now + dt.timedelta(hours=hour))
+        anyio.run(recap_schedule.recap_tick, now + dt.timedelta(hours=hour))
     assert calls == [DAY] * 3
     db.bump_kv("conversation_revision:" + A)
-    anyio.run(summaries.recap_tick, now + dt.timedelta(hours=6))
+    anyio.run(recap_schedule.recap_tick, now + dt.timedelta(hours=6))
     assert calls == [DAY] * 4
 
 
@@ -219,13 +222,13 @@ def test_initially_empty_day_accepts_late_input_after_schedule_moved_on(store, m
         calls.append(messages)
         return {"headline": "灯光"}, {}
 
-    monkeypatch.setattr(recap.summary, "complete", fake)
+    monkeypatch.setattr(model_client, "complete", fake)
     now = dt.datetime.fromisoformat(DAY + "T22:00:00+00:00")
-    anyio.run(summaries.recap_tick, now)
+    anyio.run(recap_schedule.recap_tick, now)
     assert not calls and not anyio.run(routes_api.recap_get)
     seed()
     db.stale_recaps([iso(0)])
-    anyio.run(summaries.recap_tick, now + dt.timedelta(days=2))
+    anyio.run(recap_schedule.recap_tick, now + dt.timedelta(days=2))
     assert len(calls) == 1 and anyio.run(routes_api.recap_get, DAY)["headline"] == "灯光"
     assert not db.kv("recap_empty:" + DAY)
 
@@ -239,7 +242,7 @@ def test_timezone_change_during_provider_call_drops_response(store, monkeypatch)
         return {"date": day, "headline": "wrong day"}
 
     monkeypatch.setattr(recap, "make", changed)
-    assert not anyio.run(summaries.write_recap, DAY)
+    assert not anyio.run(recap_schedule.write_recap, DAY)
     assert not db.kv("recap:" + DAY)
 
 
@@ -265,13 +268,13 @@ def test_pending_only_survives_restart_without_enumerating_history(store, monkey
 
     monkeypatch.setattr(recap, "make", generate)
     now = dt.datetime.fromisoformat(TOMORROW + "T07:00:00+00:00")
-    anyio.run(summaries.recap_tick, now)
+    anyio.run(recap_schedule.recap_tick, now)
     assert db.kv("recap_pending:" + DAY) and not calls
     db.open_db(store / "live.db")
     db.put_summary({"conversation": A, "status": "done", "title": "灯光"})
     later = now + dt.timedelta(hours=22)
-    anyio.run(summaries.recap_tick, later)
-    anyio.run(summaries.recap_tick, later)
+    anyio.run(recap_schedule.recap_tick, later)
+    anyio.run(recap_schedule.recap_tick, later)
     assert calls == [DAY]
     assert not db.kv("recap_pending:" + DAY)
 
@@ -287,16 +290,16 @@ def test_partial_recap_uses_clean_inputs_until_last_failure_recovers(store, monk
         calls.append(msgs[-1]["content"])
         return {"headline": "灯光"}, {}
 
-    monkeypatch.setattr(recap.summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     now = dt.datetime.fromisoformat(TOMORROW + "T07:00:00+00:00")
-    anyio.run(summaries.recap_tick, now)
+    anyio.run(recap_schedule.recap_tick, now)
     assert len(calls) == 1 and "展厅灯光" in calls[0] and "坏摘要" not in calls[0]
     assert db.kv("recap:" + DAY)["partial"]
     db.put_summary({"conversation": "c-later", "status": "pending"})
-    anyio.run(summaries.recap_tick, now + dt.timedelta(hours=20))
+    anyio.run(recap_schedule.recap_tick, now + dt.timedelta(hours=20))
     assert len(calls) == 1
     db.put_summary({"conversation": "c-later", "status": "done", "title": "有效新摘要"})
-    anyio.run(summaries.recap_tick, now + dt.timedelta(hours=21))
+    anyio.run(recap_schedule.recap_tick, now + dt.timedelta(hours=21))
     assert len(calls) == 2 and "有效新摘要" in calls[1]
     assert not db.kv("recap:" + DAY).get("partial") and not db.kv("recap_pending:" + DAY)
 
@@ -305,11 +308,11 @@ def test_pending_days_expire_without_retrospective_calls(store, monkeypatch):
     seed()
     db.put_summary({"conversation": A, "status": "failed"})
     now = dt.datetime.fromisoformat(TOMORROW + "T07:00:00+00:00")
-    anyio.run(summaries.recap_tick, now)
+    anyio.run(recap_schedule.recap_tick, now)
     assert db.kv("recap_pending:" + DAY)
     db.put_summary({"conversation": A, "status": "done", "title": "very old"})
     monkeypatch.setattr(recap, "make", lambda day: pytest.fail("outside bounded recovery"))
-    anyio.run(summaries.refresh_stale_recaps, now + dt.timedelta(days=summaries.RECAP_PENDING_DAYS))
+    anyio.run(recap_schedule.refresh_stale_recaps, now + dt.timedelta(days=recap_schedule.RECAP_PENDING_DAYS))
     assert not db.kv("recap_pending:" + DAY)
 
 
@@ -343,7 +346,7 @@ def test_local_day_relative_date_keeps_original_citation_in_live_and_summary(sto
         return {"title": "交稿", "todos": [{"owner": "我", "text": "交稿", "at": "10:00:00", "quote": "明天我交稿",
                                              "due": "明天", "due_date": TOMORROW}]}, {}
 
-    monkeypatch.setattr(summary, "complete", fake)
+    monkeypatch.setattr(model_client, "complete", fake)
     monkeypatch.setattr(live, "complete", fake)
     assert "2026-10-21 周三 本周（今天）" in summary.instructions([], iso(0))
     normal = anyio.run(summary.summarize, c, rows)

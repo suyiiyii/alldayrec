@@ -11,6 +11,7 @@ import datetime as dt
 import hashlib
 import json
 
+from alldayrec import model_client
 from alldayrec import account_time
 from alldayrec import ask
 from alldayrec import db
@@ -145,7 +146,7 @@ async def make(day: str) -> dict | None:
     convs, todos, msgs = inputs(day)
     if not convs:
         return None
-    res, raw = await summary.faithful(msgs, *await summary.complete(msgs, timeout=120, kind="recap"), msgs[1]["content"], "recap")
+    res, raw = await summary.faithful(msgs, *await model_client.complete(msgs, timeout=120, kind="recap"), msgs[1]["content"], "recap")
     ids = {c["id"] for c in convs}
     participants = {who for c in convs for who in c.get("participants", [])}
     picked = {}
@@ -197,7 +198,7 @@ if __name__ == "__main__":
         return {"headline": "改存储", "highlights": [{"text": "定了存储", "conv": "c20261004100000"}, {"text": "编的", "conv": "c1"}, "x", {"conv": "c1"}],
                 "todos": [{"n": 1, "text": "改存储方案"}, {"n": 1}, {"n": 9}, {"n": "1"}, {"n": 0}],
                 "people": [{"who": "老王", "note": "聊存储"}, {"who": "S3"}, {"who": "我"}, "x"]}, {"model": "m"}
-    summary.complete = fake
+    model_client.complete = fake
     r = anyio.run(make, "2026-10-04")
     assert "## [c20261004100000]" in seen[0][1]["content"] and "c20261004120000" not in seen[0][1]["content"], "pending summaries left out"
     listing = seen[0][1]["content"].split("待办清单")[1]

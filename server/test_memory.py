@@ -6,7 +6,7 @@ import sqlite3
 import pytest
 from fastapi.testclient import TestClient
 
-from alldayrec import auth, core, db, mcp_links, mcp_server, memory, profiles, server, split, tenant
+from alldayrec import auth, core, db, mcp_links, mcp_server, memory, memory_writes, profiles, server, split, tenant
 
 A, B, EP = "c20260101100000", "c20260101100200", "ep_one"
 
@@ -460,3 +460,52 @@ def test_split_decision_follows_primary_utterance_not_reason(store, main_idx):
     surviving, = memory.lookup(id=old["id"])
     assert surviving["text"] == "still undecided"
     assert {s["conversation"] for s in surviving["sources"]} == {main}
+
+
+def test_metadata_patches_do_not_reextract_or_replace_evidence(store, monkeypatch):
+    before = memory.lookup(conversation=A)
+    old = db.summary(A)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("metadata writes must not materialize or synchronize evidence")
+
+    monkeypatch.setattr(memory, "sync_summary", unexpected)
+    monkeypatch.setattr(memory, "materialize", unexpected)
+    with db.tx() as t:
+        db.patch_summary(t, A, place={"label": "car"})
+        db.patch_summary(t, A, error="previous attempt")
+        db.patch_summary(t, A, error=None)
+        with pytest.raises(ValueError):
+            db.patch_summary(t, A, todos=[])
+    assert db.summary(A) == {**old, "place": {"label": "car"}, "error": None}
+    assert memory.lookup(conversation=A) == before
+    assert db.kv("summary_commit_seq") is None
+
+
+@pytest.mark.parametrize("source", ["summary", "profile", "episode"])
+def test_source_and_memory_fail_as_one_write(store, monkeypatch, source):
+    before = memory.lookup(conversation=A)
+    original = memory.sync_profile if source == "profile" else memory.sync_summary
+
+    def fail_after_sync(tx, *args, **kwargs):
+        assert tx is db.conn() and tx.in_transaction
+        original(tx, *args, **kwargs)
+        if source == "episode":
+            assert [r[0] for r in tx.execute(
+                "SELECT conv_id FROM episode_members WHERE episode_id=? ORDER BY ord", (EP,)
+            )] == [A, B]
+        raise RuntimeError("synthetic write failure")
+
+    monkeypatch.setattr(memory, original.__name__, fail_after_sync)
+    with pytest.raises(RuntimeError, match="synthetic write failure"):
+        if source == "summary":
+            memory_writes.put_summary(dict(summary(), title="Updated", decisions=[]))
+        elif source == "profile":
+            memory_writes.put_profile(dict(name="Lee", facts=[dict(text="release", src=[dict(conv=A)])]))
+        else:
+            ep = dict(id=EP, device="mic", start=at(0), end=at(160), summary=summary())
+            memory_writes.put_episode(ep, [A, B])
+    assert not db.profile("Lee") and not db.contact("Lee")
+    assert not db.episode(EP) and not db.conn().execute("SELECT * FROM episode_members").fetchall()
+    assert db.summary(A) == summary()
+    assert memory.lookup(conversation=A) == before

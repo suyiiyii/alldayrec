@@ -24,7 +24,7 @@ ONE = {"id": "sample", "token": SECRET, "data": "data", "recordings": "recording
     *[json.dumps([{**ONE, field: value}]) for field in ONE for value in (None, True, 12, [], {})],
     *[json.dumps([{**ONE, "lang": value}]) for value in (True, 12, [], {}, "fr", SECRET)],
     json.dumps([{**ONE, "id": SECRET, "lang": "fr"}]),
-    *[json.dumps([{**ONE, key: value}]) for key in ("memory_capture", "seg_emb", "persona_v2", "place", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator", "episodes") for value in (None, 1, "true", [], SECRET)],
+    *[json.dumps([{**ONE, key: value}]) for key in ("memory_capture", "seg_emb", "persona_v2", "place", "place_async", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator", "episodes") for value in (None, 1, "true", [], SECRET)],
     *[json.dumps([{**ONE, "todo_gate": value}]) for value in (None, True, 1, "auto", [], SECRET)],
 ])
 def test_invalid_config_exits_cleanly(tmp_path, content):
@@ -50,7 +50,7 @@ def check_invalid_config(tmp_path, content, setup=""):
     assert "Traceback" not in output and SECRET not in output
     if setup:
         assert result.stderr == (f"{path}: JSON exceeds parser limits; expected a JSON array of objects "
-                                 "with string fields id, token, data, recordings, optional lang (zh or en), memory_capture, sound, seg_emb, persona_v2, place, place_sensitive, voice_tools, media_view, client_perf, curator, episodes (true or false) and todo_gate (off, shadow or on)\n")
+                                 "with string fields id, token, data, recordings, optional lang (zh or en), memory_capture, sound, seg_emb, persona_v2, place, place_async, place_sensitive, voice_tools, media_view, client_perf, curator, episodes (true or false) and todo_gate (off, shadow or on)\n")
     assert result.stdout == ""
     assert path.read_bytes() == original and path.stat().st_mode & 0o777 == 0o600
 
@@ -101,7 +101,7 @@ def test_valid_config_keeps_language_fallback(tmp_path, monkeypatch, lang):
         ONE["id"], SECRET, Path("data"), Path("recordings"), lang or "en")
 
 
-@pytest.mark.parametrize("key", ["memory_capture", "seg_emb", "persona_v2", "place", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator", "episodes"])
+@pytest.mark.parametrize("key", ["memory_capture", "seg_emb", "persona_v2", "place", "place_async", "place_sensitive", "voice_tools", "media_view", "client_perf", "curator", "episodes"])
 @pytest.mark.parametrize("given, want", [(None, False), (False, False), (True, True)])
 def test_flags_are_off_unless_asked(tmp_path, key, given, want):
     path = tmp_path / "tenants.json"
@@ -118,3 +118,15 @@ def test_todo_gate_defaults_off_and_accepts_modes(tmp_path, given, want):
     path.chmod(0o600)
     loaded, = tenant.load(path)
     assert loaded.todo_gate == want
+
+
+def test_deploy_checks_standalone_tenant_before_dependency_sync(tmp_path):
+    """The existing virtualenv can load the new configuration without the new signal package."""
+    config = tmp_path / "tenants.json"
+    config.write_text(json.dumps([dict(ONE, place=True, place_async=True)]))
+    config.chmod(0o600)
+    program = ('import sys\nsys.modules["blinker"] = None\n' + Path(tenant.__file__).read_text()
+               + '\nassert load()[0].place_async\n')
+    result = subprocess.run([sys.executable, "-"], cwd=tmp_path, input=program, capture_output=True,
+                            env={**os.environ, "DATA_DIR": str(tmp_path)}, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr

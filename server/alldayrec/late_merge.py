@@ -3,13 +3,13 @@
 Only a later conversation's anonymous labels may change. Earlier rows and user edits stay intact.
 """
 import datetime as dt
-import hashlib
 import json
 import re
 
 import numpy as np
 
-from alldayrec import core, db
+from alldayrec import memory_writes
+from alldayrec import core, db, summary_versions, todo_store
 from alldayrec.conversations import counts_as_speech, GAP_S, IGNORE, MAX_S, split
 from alldayrec.diarist import TH
 from alldayrec.summary import MIN_SPEECH_S
@@ -127,22 +127,8 @@ def merge(t, early: dict, later: dict, mapping: dict) -> dict:
         memory.materialize(t, "summary:" + cid)
     db.invalidate_episodes_for_convs([old, new], t)
     ids, voices = {old: new}, {f"{old}|{k}": f"{new}|{v}" for k, v in mapping.items()}
-    # Todo identity includes its conversation. Pin a unique identity first, then rewrite cached recap IDs.
-    src = db.summary(old) or {}
-    dst = db.summary(new) or {"conversation": new, "status": "pending"}
-    moved = []
-    for tid, todo in zip(db.todo_ids(old, src.get("todos") or []), src.get("todos") or []):
-        nid = f"{new}:merged-{hashlib.sha1(tid.encode()).hexdigest()[:24]}"
-        ids[tid] = nid
-        moved.append({**rewrite(todo, ids, voices, mapping), "id": nid})
-    # Also keep a mark whose summary is missing/corrupt. It must not silently become another action's mark.
-    for r in t.execute("SELECT * FROM todo_marks WHERE conv = ?", (old,)).fetchall():
-        nid = ids.setdefault(r["id"], f"{new}:merged-{hashlib.sha1(r['id'].encode()).hexdigest()[:24]}")
-        t.execute("UPDATE todo_marks SET id = ?, conv = ? WHERE id = ?", (nid, new, r["id"]))
-    db.move_todos(t, {k: v for k, v in ids.items() if ":" in k})
-    t.execute("UPDATE todo_auto SET src = ? WHERE src = ?", (new, old))
-    dst["todos"] = (dst.get("todos") or []) + moved
-    db.put_summary(dst, t)
+    dst = todo_store.merge_todos(t, old, new, ids, voices, mapping, rewrite)
+    memory_writes.put_summary(dst, t)
     from alldayrec import voiceprints
     if voiceprints.policy_allows_others():
         for v in t.execute("SELECT * FROM voices WHERE conv = ?", (old,)).fetchall():
@@ -187,7 +173,7 @@ def merge(t, early: dict, later: dict, mapping: dict) -> dict:
             timeline = target_tl
         db.put_timeline(new, timeline, t)
     memory.relink(t, old, lambda _: new)
-    db.delete_summary(old, t)
+    memory_writes.delete_summary(old, t)
     for table, col in (("timelines", "conversation"), ("name_hints", "conv")):
         t.execute(f"DELETE FROM {table} WHERE {col} = ?", (old,))
     for name, body in t.execute("SELECT name, body FROM profiles").fetchall():
@@ -427,8 +413,9 @@ def attach(span: dict, rows: list[dict], vectors: dict, existing_vectors: dict, 
         for c in changed:
             s = db.summary(c["id"]) or {"conversation": c["id"]}
             # its place was made from fewer rows: not shown again if the new summary fails and the old one stays
-            db.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None}, t)
+            memory_writes.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None}, t)
             db.bump_kv(f"conversation_revision:{c['id']}", t)
+            summary_versions.request(t, c["id"], "late")
             db.put_kv(f"late_summary:{c['id']}", True, t)
             # Regenerate only affected days. A short fragment can carry a commitment when capture is enabled.
             if T().memory_capture or (c.get("speech_s") or 0) >= MIN_SPEECH_S:

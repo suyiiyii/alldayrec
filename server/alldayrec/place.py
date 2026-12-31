@@ -19,6 +19,7 @@ import json
 import logging
 import sys
 
+from alldayrec import model_client
 from alldayrec import db
 from alldayrec import sound_events
 from alldayrec import summary
@@ -154,7 +155,7 @@ def events_of(conv: dict) -> dict | None:
 async def infer(conv: dict, rows: list[dict], s: dict) -> dict:
     """One place call: the place to store (checked), with its prompt version, model and when."""
     events, open_ = events_of(conv), T().place_sensitive
-    res, raw = await summary.complete(prompt(conv, rows, s, events, open_), kind="place")
+    res, raw = await model_client.complete(prompt(conv, rows, s, events, open_), kind="place")
     return {**checked(res, rows, s, events, open_), "prompt_version": OPEN_VERSION if open_ else PROMPT_VERSION, "model": raw.get("model"),
             "at": dt.datetime.now().isoformat(timespec="seconds")}
 
@@ -173,15 +174,29 @@ def blanked(conv: dict, s: dict | None) -> bool:
         and any(sensitive(r["text"]) for r, k in lines(conversation_rows(conv), s) if not k)
 
 
-def keep(conv_id: str, made_from: dict, place: dict) -> bool:
+def policy_current():
+    team = T()
+    return (on() and not team.closed and not team.stop_event.is_set()
+            and (team.place_epoch is None or team.place_epoch == (db.kv("place_epoch") or 0)))
+
+
+def keep(conv_id: str, made_from: dict, place: dict, *, sequence=None, guard=None) -> bool:
     """The place into the summary it was made from, nothing else of it changed; not when that summary was replaced
     meanwhile (a redo, a merge) or is pending again (a split, late audio: other rows): the new one gets its own."""
     with db.tx() as t:
-        now = db.summary(conv_id)
-        if not now or now.get("status") != "done" or now.get("created_at") != made_from.get("created_at") \
-                or db.resolve_conversation(conv_id) != conv_id:
+        if guard is not None and not guard():
             return False
-        db.put_summary({**now, "place": place}, t)
+        if sequence is not None and not t.execute(
+            "SELECT 1 FROM summary_versions WHERE conversation=? AND sequence=? AND status IN ('done','failed') AND accepted IS NOT NULL",
+            (conv_id, sequence),
+        ).fetchone():
+            return False
+        now = db.summary(conv_id)
+        if (not now or now.get("status") != "done" or db.resolve_conversation(conv_id) != conv_id
+                or now.get("live_spans") != made_from.get("live_spans")
+                or now.get("created_at") != made_from.get("created_at")):
+            return False
+        db.patch_summary(t, conv_id, place=place)
     return True
 
 
@@ -189,11 +204,24 @@ async def place(conv: dict, redo: bool = False) -> dict | None:
     """The conversation's place made and kept (tenant "place" on, its summary due, or blanked when redo): the place,
     None when none was made. A failure is logged."""
     s = db.summary(conv["id"])
-    if not on() or not (due(s) or redo and blanked(conv, s)):
+    if not policy_current() or not (due(s) or redo and blanked(conv, s)):
         return None
     try:
-        p = await infer(conv, conversation_rows(conv), s)
-        return p if keep(conv["id"], s, p) else None
+        version = db.conn().execute("SELECT sequence,status,accepted FROM summary_versions WHERE conversation=?", (conv["id"],)).fetchone()
+        if version and (version["status"] == "pending" or (version["sequence"] and not version["accepted"])):
+            return None
+        sensitive = T().place_sensitive
+        def valid():
+            return (policy_current() and T().place_sensitive == sensitive
+                    and db.conn().execute("SELECT sequence,status,accepted FROM summary_versions WHERE conversation=?",
+                                          (conv["id"],)).fetchone() == version)
+        with model_client.while_current(valid):
+            p = await infer(conv, conversation_rows(conv), s)
+        if not await tenant.processing_allowed():
+            return None
+        return p if keep(conv["id"], s, p, guard=valid) else None
+    except tenant.TenantDraining:
+        raise
     except Exception as e:  # HTTP errors, timeouts, a reply that is not JSON, the store busy
         log.warning("place %s failed: %r", conv["id"], e)
         return None

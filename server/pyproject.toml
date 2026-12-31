@@ -14,6 +14,7 @@ dependencies = [
     "websockets>=17.1",
     "httpx2>=2.13.1",
     "anyio>=4.15.1",
+    "blinker>=1.9",
 ]
 
 [project.optional-dependencies]

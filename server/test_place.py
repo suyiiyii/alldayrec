@@ -3,6 +3,7 @@ goes into the summary with nothing else of it changed, and with the flag off not
 import anyio
 import pytest
 
+from alldayrec import model_client
 from alldayrec import core, db, place, profiles, sound_events, summaries, summary, tenant
 
 CID = "c20261020100000"
@@ -126,7 +127,7 @@ def model(tmp_path, monkeypatch):
     monkeypatch.setitem(core.state, "embed", None)
     m = Model()
     monkeypatch.setattr(summary, "chat", m.chat)
-    monkeypatch.setattr(summary, "complete", m.complete)
+    monkeypatch.setattr(model_client, "complete", m.complete)
 
     async def quiet(msg):
         pass
@@ -269,3 +270,413 @@ def test_redo_only_the_blanked(model):
     p = anyio.run(place.place, conv, True)
     assert p["detail"] == "社区卫生服务中心" and p["prompt_version"] == 3 and db.summary(CID)["place"] == p and db.summary(CID)["title"] == "a"
     assert anyio.run(place.place, conv, True) is None and len(model.system) == 1, "v3 now: never again"
+
+
+def pilot():
+    team = tenant.T()
+    team.place = team.place_async = True
+    return team
+
+
+def progress():
+    return dict(db.conn().execute("SELECT * FROM place_progress WHERE conversation=?", (CID,)).fetchone())
+
+
+def test_pilot_isolates_subscribers_and_never_republishes_patch(model, monkeypatch):
+    from alldayrec import place_jobs
+    team = pilot()
+    events, pushes, updates = [], [], []
+
+    def broken(event):
+        raise ValueError("unrelated subscriber")
+
+    def count(event):
+        assert not db.conn().in_transaction
+        events.append(event)
+
+    async def push(*args):
+        pushes.append(CID)
+
+    async def broadcast(message):
+        if message["type"] == "summary":
+            updates.append(message)
+
+    monkeypatch.setattr(summaries.push_dispatch, "emit_for_summary", push)
+    monkeypatch.setattr(summaries.ws, "broadcast", broadcast)
+    team.summary_committed.connect(broken)
+    team.summary_committed.connect(count)
+
+    async def scenario():
+        with place_jobs.subscribe() as run:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(run)
+                tg.start_soon(summaries.summarize_loop)
+                core.queue_summary(db.conversation(CID))
+                await anyio.wait_all_tasks_blocked()
+                assert len(events) == 1 and events[0].sequence == 1
+                for receiver in team.summary_committed.receivers_for(events[0]):
+                    if receiver not in (broken, count):
+                        receiver(events[0])
+                        receiver(events[0])
+                await anyio.wait_all_tasks_blocked()
+                tg.cancel_scope.cancel()
+        assert len(team.summary_committed.receivers) == 2
+    anyio.run(scenario)
+    assert model.kinds.count("place") == len(events) == len(pushes) == 1
+    assert progress()["status"] == "done"
+    assert len(updates) == 2 and "place" not in updates[0] and updates[1]["place"]["label"] == "car"
+    assert db.summary(CID)["place"]["label"] == "car"
+
+
+def test_lost_wakeup_restart_and_empty_result(model):
+    from alldayrec import place_jobs
+    pilot()
+    with place_jobs.subscribe():
+        pass  # launch no worker; deliberately lose the notification
+    summarize_once()
+    assert "place" not in model.kinds
+    db.open_db(tenant.T().db)
+    pilot()
+    model.place = {"label": None}
+    with place_jobs.subscribe():
+        place_jobs.collect()
+        assert progress()["status"] == "pending"
+    db.open_db(tenant.T().db)
+    pilot()
+    with place_jobs.subscribe():
+        assert anyio.run(place_jobs.process_one)
+        assert not anyio.run(place_jobs.process_one)
+    assert model.kinds.count("place") == 1
+    assert db.summary(CID)["place"]["label"] is None
+    assert progress()["status"] == "done"
+
+
+@pytest.mark.parametrize("change", ["newer", "disabled", "revoked", "unmounted", "revised"])
+def test_place_rechecks_input_and_permission_after_inference(model, monkeypatch, change):
+    from alldayrec import place_jobs
+    team = pilot()
+    with place_jobs.subscribe():
+        summarize_once()
+        place_jobs.collect()
+        async def change_during_call(*args):
+            if change == "newer":
+                core.queue_summary(db.conversation(CID), keep=True)
+            elif change == "disabled":
+                team.place = False
+            elif change == "revoked":
+                team.processing_policy = lambda _: False
+            elif change == "unmounted":
+                team.closed = True
+            else:
+                db.put_kv(f"conversation_revision:{CID}", 1)
+            return {"label": "late"}
+        monkeypatch.setattr(place, "infer", change_during_call)
+        assert anyio.run(place_jobs.process_one)
+        assert "place" not in db.summary(CID)
+
+
+def test_no_historical_backfill_and_tenant_isolation(model, tmp_path):
+    from alldayrec import place_jobs
+    summarize_once()
+    team = pilot()
+    with place_jobs.subscribe():
+        place_jobs.collect()
+        assert not anyio.run(place_jobs.process_one)
+        summarize_once()
+        place_jobs.collect()
+        other = db.open_db(tmp_path / "other.db")
+        try:
+            pilot()
+            with place_jobs.subscribe():
+                assert not anyio.run(place_jobs.process_one)
+                assert not db.conn().execute("SELECT * FROM place_progress").fetchall()
+        finally:
+            tenant.enter(team)
+        assert anyio.run(place_jobs.process_one)
+        assert model.kinds.count("place") == 1
+    assert not other.summary_committed.receivers and not team.summary_committed.receivers
+
+
+def test_pilot_retries_are_bounded_and_do_not_repeat_summary(model, monkeypatch):
+    from alldayrec import place_jobs
+    pilot()
+    with place_jobs.subscribe():
+        summarize_once()
+        place_jobs.collect()
+        async def fail(*args):
+            raise TimeoutError("not stored")
+        monkeypatch.setattr(place, "infer", fail)
+        for attempt in range(1, len(place_jobs.RETRIES) + 2):
+            db.conn().execute("UPDATE place_progress SET next_at=0")
+            assert anyio.run(place_jobs.process_one)
+            assert not anyio.run(place_jobs.process_one)
+            assert progress()["tries"] == attempt
+        assert progress()["status"] == "failed" and progress()["error"] == "TimeoutError"
+        assert db.summary(CID)["status"] == "done" and db.kv("summary_commit_seq") == 1
+
+
+def test_two_consumers_share_one_place_call(model, monkeypatch):
+    from alldayrec import place_jobs
+    pilot()
+    with place_jobs.subscribe() as first, place_jobs.subscribe() as second:
+        summarize_once()
+        calls = []
+        async def stall(*args):
+            calls.append(CID)
+            await anyio.sleep_forever()
+        monkeypatch.setattr(place, "infer", stall)
+
+        async def run():
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(first)
+                tg.start_soon(second)
+                await anyio.wait_all_tasks_blocked()
+                assert calls == [CID]
+                tg.cancel_scope.cancel()
+        anyio.run(run)
+    assert progress()["status"] == "pending"
+
+
+def test_place_bad_request_terminal(model, monkeypatch):
+    from urllib.error import HTTPError
+    from alldayrec import place_jobs
+    pilot()
+    with place_jobs.subscribe():
+        summarize_once()
+        place_jobs.collect()
+        async def bad_request(*args):
+            raise HTTPError("local", 400, "invalid", {}, None)
+        monkeypatch.setattr(place, "infer", bad_request)
+        assert anyio.run(place_jobs.process_one)
+        assert progress()["status"] == "failed" and progress()["tries"] == 1
+
+
+@pytest.mark.parametrize("setting", ["off", "standard"])
+def test_remount_with_new_policy_retires_inflight_work(model, monkeypatch, setting):
+    from alldayrec import place_jobs
+    team = pilot()
+    team.place_sensitive = True
+    with place_jobs.subscribe():
+        summarize_once()
+        place_jobs.collect()
+        async def remount(*args):
+            replacement = tenant.Tenant("local", "", team.data, team.recordings, db=team.db,
+                                        place=setting == "standard", place_async=True)
+            def mount():
+                with place_jobs.subscribe():
+                    pass
+            tenant.call(replacement, mount)
+            return {"label": "obsolete"}
+        monkeypatch.setattr(place, "infer", remount)
+        assert anyio.run(place_jobs.process_one)
+        assert progress()["status"] == "disabled"
+        assert not place_jobs.enabled()
+        assert "place" not in db.summary(CID)
+
+
+def test_place_does_not_hold_a_summary_worker(model, monkeypatch):
+    from alldayrec import place_jobs
+    pilot()
+    entered = anyio.Event()
+    release = anyio.Event()
+    started = []
+
+    async def block(*args):
+        started.append(len(started))
+        entered.set()
+        await release.wait()
+        return {"label": str(started[-1])}
+
+    monkeypatch.setattr(place, "infer", block)
+
+    async def scenario():
+        with anyio.fail_after(5), place_jobs.subscribe() as run:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(run)
+                tg.start_soon(summaries.summarize_loop)
+                core.queue_summary(db.conversation(CID))
+                await entered.wait()
+                core.queue_summary(db.conversation(CID), keep=True)
+                await anyio.wait_all_tasks_blocked()
+                assert db.kv("summary_commit_seq") == 2 and started == [0]
+                release.set()
+                await anyio.wait_all_tasks_blocked()
+                assert started == [0, 1] and progress()["sequence"] == 2
+                assert db.summary(CID)["place"] == {"label": "1"}
+                tg.cancel_scope.cancel()
+    anyio.run(scenario)
+
+
+def test_pilot_real_tenant_lifecycle_and_http(model, monkeypatch):
+    """Real ASGI routes and tenant workers, with only synthetic data and model replies."""
+    import httpx2
+    from alldayrec import server
+    team = pilot()
+    monkeypatch.setattr(core, "TENANTS", [])
+    monkeypatch.setattr(server, "RECAP_AT", None)
+    monkeypatch.setattr(summaries, "SUMMARY_WORKERS", 1)
+    entered, release = anyio.Event(), anyio.Event()
+    original = place.infer
+
+    async def slow(*args):
+        entered.set()
+        await release.wait()
+        return await original(*args)
+
+    monkeypatch.setattr(place, "infer", slow)
+    endpoint = f"/api/conversation/{CID}"
+
+    async def run():
+        with anyio.fail_after(8):
+            async with server.lifespan(server.app):
+                await server.register_tenant(team)
+                async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=server.app),
+                                              base_url="http://127.0.0.1") as client:
+                    await entered.wait()
+                    early = (await client.get(endpoint)).json()["summary"]
+                    assert early["status"] == "done" and "place" not in early
+                    release.set()
+                    while "place" not in (late := (await client.get(endpoint)).json()["summary"]):
+                        await anyio.sleep(0.01)
+                    assert late.pop("place")["label"] == "car" and late == early
+                await server.unregister_tenant(team.id)
+                assert not team.summary_committed.receivers
+    anyio.run(run)
+    assert model.kinds.count("place") == 1
+
+
+def test_manual_redo_failure_preserves_unprocessed_place(model, monkeypatch):
+    from alldayrec import place_jobs
+    team = pilot()
+    with place_jobs.subscribe():
+        summarize_once()
+        place_jobs.collect()
+        core.queue_summary(db.conversation(CID), keep=True)
+        assert anyio.run(place_jobs.process_one)
+        assert progress()["status"] == "pending" and not progress()["tries"]
+
+        async def fail(*args):
+            raise ValueError("bad response")
+        async def no_wait(delay):
+            pass
+        async def run():
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(summaries.summarize_loop)
+                await anyio.wait_all_tasks_blocked()
+                tg.cancel_scope.cancel()
+        with monkeypatch.context() as patch:
+            patch.setattr(summaries, "summarize", fail)
+            patch.setattr(anyio, "sleep", no_wait)
+            anyio.run(run)
+        assert db.summary(CID)["error"].startswith("[resummarize_failed]")
+        assert db.kv("summary_commit_seq") == 1 and team.place
+        db.conn().execute("UPDATE place_progress SET next_at=0")
+        assert anyio.run(place_jobs.process_one)
+        assert progress()["status"] == "done" and model.kinds.count("place") == 1
+
+
+def test_legacy_inline_result_rejected_on_same_second_redo(model, monkeypatch):
+    from alldayrec import summary_versions
+    summarize_once()
+    team = tenant.T()
+    team.place = True
+    body = db.summary(CID)
+
+    async def replace(*args):
+        with db.tx() as t:
+            summary_versions.request(t, CID, "manual")
+            db.put_summary({**body, "title": "Replacement"}, t)
+            summary_versions.finish(t, db.conversation(CID), None, success=True)
+        return {"label": "car"}
+    monkeypatch.setattr(place, "infer", replace)
+    assert anyio.run(place.place, db.conversation(CID)) is None
+    assert db.summary(CID)["title"] == "Replacement" and "place" not in db.summary(CID)
+
+
+@pytest.mark.parametrize("downgrade", ["off", "standard", "async"])
+def test_old_inline_worker_cannot_save_after_remount(model, monkeypatch, downgrade):
+    from alldayrec import place_jobs
+    summarize_once()
+    team = tenant.T()
+    team.place = team.place_sensitive = True
+
+    async def replace(*args):
+        other = tenant.Tenant("local", "", team.data, team.recordings, db=team.db,
+                              place=downgrade != "off", place_async=downgrade == "async")
+        def mount():
+            with place_jobs.subscribe():
+                pass
+        tenant.call(other, mount)
+        return {"label": "old"}
+    monkeypatch.setattr(place, "infer", replace)
+    with place_jobs.subscribe():
+        assert anyio.run(place.place, db.conversation(CID)) is None
+    assert "place" not in db.summary(CID)
+
+
+def test_summary_order_at_slow_socket(tmp_path):
+    from alldayrec import ws
+    team = db.open_db(tmp_path / "slow.db")
+    entered, release = anyio.Event(), anyio.Event()
+    class Client:
+        def __init__(self):
+            self.seen = []
+        async def send_json(self, msg):
+            if "place" not in msg:
+                entered.set()
+                await release.wait()
+            self.seen.append("place" in msg)
+    clients = [Client(), Client()]
+    team.clients.update(clients)
+    async def run():
+        body = {"type": "summary", "conversation": CID}
+        with anyio.fail_after(4):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(ws.broadcast, body)
+                await entered.wait()
+                tg.start_soon(ws.broadcast, {**body, "place": {"label": "car"}})
+                await anyio.wait_all_tasks_blocked()
+                assert not any(c.seen for c in clients)
+                release.set()
+    anyio.run(run)
+    assert all(c.seen == [False, True] for c in clients) and not team.summary_sends
+
+
+def test_transport_admission_rechecked_at_retry(model, monkeypatch):
+    import urllib.error
+    team = pilot()
+    team.chat_options = tenant.ChatOptions(endpoints=("http://127.0.0.1",), attempts=2)
+    for key in ("LLM_MODEL", "LLM_API_KEY", "LLM_BASE_URL"):
+        monkeypatch.setenv(key, "http://127.0.0.1" if key.endswith("URL") else "test")
+    hits = []
+    async def submit(*a, **kw):
+        hits.append(1)
+        team.place = False
+        raise urllib.error.URLError("retry")
+    monkeypatch.setattr(model_client.net, "request", submit)
+    with model_client.while_current(place.policy_current), pytest.raises(model_client.Superseded):
+        anyio.run(model_client.call, [])
+    assert len(hits) == 1
+
+
+def test_paused_consumer_releases_on_remount_without_resume(model):
+    from alldayrec import place_jobs
+    team = pilot()
+    team.processing_policy = lambda _: False
+    replacement = tenant.Tenant("local", "", team.data, team.recordings, db=team.db)
+
+    async def run():
+        def disable():
+            with place_jobs.subscribe():
+                pass
+        with place_jobs.subscribe() as consume:
+            with anyio.fail_after(5):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(consume)
+                    await anyio.wait_all_tasks_blocked()
+                    tenant.call(replacement, disable)
+                    assert not place_jobs.enabled()
+        assert not team.summary_committed.receivers
+        with model_client.while_current(place_jobs.enabled), pytest.raises(model_client.Superseded):
+            await model_client.call([])
+    anyio.run(run)

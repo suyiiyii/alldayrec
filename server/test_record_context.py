@@ -4,6 +4,7 @@ import datetime as dt
 import anyio
 import pytest
 
+from alldayrec import model_client
 from alldayrec import ask, db, live, mcp_server, memory, recap, summary
 from test_memory import A, B, at, one, store  # noqa: F401 (real tenant DB fixture)
 
@@ -82,7 +83,7 @@ def test_recap_cannot_reintroduce_dismissed_or_invent_an_item(store, monkeypatch
                 "people": [{"who": "Alex", "note": "not present"}]}, {}
     async def passthrough(messages, result, raw, *args):
         return result, raw
-    monkeypatch.setattr(summary, "complete", empty)
+    monkeypatch.setattr(model_client, "complete", empty)
     monkeypatch.setattr(summary, "faithful", passthrough)
     result = anyio.run(recap.make, DAY)
     assert not any(result[key] for key in ("headline", "todos", "highlights", "people"))

@@ -28,6 +28,7 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import sqlite3
 import os
 import re
 from pathlib import Path
@@ -36,6 +37,8 @@ from typing import Any
 import anyio
 import anyio.to_thread
 
+from alldayrec import memory_writes
+from alldayrec import model_client
 from alldayrec import account_time
 from alldayrec import curator
 from alldayrec import db
@@ -131,6 +134,29 @@ def tenant_lock() -> anyio.Lock:
     if t.episode_lock is None:
         t.episode_lock = anyio.Lock()
     return t.episode_lock
+
+
+def _summary_version(cid):
+    try:
+        row = db.conn().execute("SELECT requested, accepted, status FROM summary_versions WHERE conversation=?",
+                                (cid,)).fetchone()
+    except sqlite3.OperationalError as exc:
+        # Read-only CLI previews can inspect a pre-migration store.
+        if str(exc) == "no such table: summary_versions":
+            return None
+        raise
+    return tuple(row) if row else None
+
+
+def _summary_stamp(cid):
+    return db.kv(f"conversation_revision:{cid}"), _summary_version(cid)
+
+
+def _summaries_current(expected):
+    return model_client.input_current() and all(
+        (stamp[1] is None or stamp[1][2] != "pending") and _summary_stamp(cid) == stamp
+        for cid, stamp in expected.items()
+    )
 
 
 def _checked_rev(conv_id: str):
@@ -262,6 +288,8 @@ def conv_is_settled(conv: dict | None, *, check_curator_due: bool = True) -> boo
         return False
     if db.kv(f"late_summary:{cid}"):
         return False
+    if (version := _summary_version(cid)) and version[2] == "pending":
+        return False
     summ = conv.get("summary") if "summary" in conv else db.summary(cid)
     if not summ or summ.get("status") != "done":
         return False
@@ -312,6 +340,8 @@ def l1_settled(conv: dict, *, check_curator_due: bool = True) -> bool:
             continue
         # Ignore tiny fragments that never get an LLM summary unless they are still explicitly pending
         osumm = other.get("summary")
+        if (version := _summary_version(oid)) and version[2] == "pending":
+            return False
         if osumm and osumm.get("status") == "pending":
             return False
         if db.kv(f"late_summary:{oid}"):
@@ -649,7 +679,7 @@ async def judge_continuation(
         {"role": "system", "content": JUDGE_SYSTEM},
         {"role": "user", "content": user_msg},
     ]
-    res, raw = await summary.complete(msgs, timeout=120, kind="episode_judge")
+    res, raw = await model_client.complete(msgs, timeout=120, kind="episode_judge")
     if not isinstance(res, dict):
         res = {}
     targets = {u["unit_id"]: u["members"][-1] for u in candidates}
@@ -841,7 +871,7 @@ async def resummarize_episode(
         {"role": "user", "content": user_msg},
     ]
 
-    parsed, raw = await summary.complete(msgs, timeout=180, kind="episode_summary")
+    parsed, raw = await model_client.complete(msgs, timeout=180, kind="episode_summary")
     parsed, raw = await summary.faithful(msgs, parsed, raw, stitched, "episode_summary")
 
     # Normalize via summary.result() semantics over the stitched Episode pseudo-conversation
@@ -909,6 +939,7 @@ def commit_episode(
     *,
     existing_episode: dict | None = None,
     evaluated_conv_id: str | None = None,
+    expected_summaries: dict | None = None,
 ) -> dict | None:
     """Atomically create or update an L2 Episode after re-verifying all member L1 invariants inside `db.tx()`."""
     ordered = sorted(members, key=lambda c: c["start"])
@@ -919,6 +950,8 @@ def commit_episode(
         return None
 
     with db.tx() as t:
+        if not _summaries_current(expected_summaries or {}):
+            return None
         # Re-verify every member L1 is still live, settled, unchanged, unlocked, and not in a conflicting episode
         active_map = db.active_episode_member_map(t)
         for m in ordered:
@@ -970,7 +1003,7 @@ def commit_episode(
             "updated_at": now,
             "unmerged_at": None,
         }
-        db.put_episode(ep_row, member_ids, t)
+        memory_writes.put_episode(ep_row, member_ids, t)
         _sync_inherited_marks(ep_id, unified["todos"], t)
         if evaluated_conv_id:
             _set_checked(evaluated_conv_id, expected_revs.get(evaluated_conv_id), t)
@@ -1004,7 +1037,7 @@ def unmerge_episode(ep_id: str) -> dict | None:
             }
 
         db.restore_episode_marks(t, ep)
-        unmerged_at = db.mark_episode_unmerged(ep_id, t)
+        unmerged_at = memory_writes.mark_episode_unmerged(ep_id, t)
 
         # Lock every member pair against re-merging on future summary rounds
         for cid in member_ids:
@@ -1076,7 +1109,17 @@ async def evaluate_conversation(
     if not dry and not force_enabled and not enabled():
         return {"action": "disabled", "conv_id": cid}
 
+    stamps = {}
+
+    def mark_checked(rev):
+        with db.tx() as t:
+            if not _summaries_current(stamps):
+                return False
+            _set_checked(cid, rev, t)
+            return True
+
     def _preflight():
+        stamps[cid] = _summary_stamp(cid)
         if not l1_settled(conv, check_curator_due=check_curator_due):
             return ("not_settled", None, None, None, None)
         rev_val = db.kv(f"conversation_revision:{cid}")
@@ -1087,25 +1130,28 @@ async def evaluate_conversation(
         cands = find_candidates(conv, day_convs=dc, active_episodes=ae)
         for unit in cands:
             unit["revisions"] = {m["id"]: db.kv(f"conversation_revision:{m['id']}") for m in unit["members"]}
-        if not cands and not dry:
-            _set_checked(cid, rev_val)
+            stamps.update({m["id"]: _summary_stamp(m["id"]) for m in unit["members"]})
+        if not cands and not dry and not mark_checked(rev_val):
+            return ("stale", None, None, None, None)
         return ("ok", rev_val, dc, ae, cands)
 
     state, rev, dc, _ae, candidates = await anyio.to_thread.run_sync(_preflight, limiter=threads.DB)
-    if state in ("not_settled", "already_checked"):
+    if state in ("not_settled", "already_checked", "stale"):
         return {"action": state, "conv_id": cid}
     if not candidates:
         return {"action": "standalone", "conv_id": cid, "candidates": 0}
 
     try:
         judgement, j_model = await judge_continuation(conv, candidates, dc)
+    except tenant.TenantDraining:
+        raise
     except Exception as e:
         log.warning("episode judge %s failed: %r", cid, e)
         return {"action": "error", "conv_id": cid, "error": repr(e)[:200]}
 
     if not judgement.get("same_session"):
-        if not dry:
-            await anyio.to_thread.run_sync(_set_checked, cid, rev, limiter=threads.DB)
+        if not dry and not await anyio.to_thread.run_sync(mark_checked, rev, limiter=threads.DB):
+            return {"action": "stale", "conv_id": cid}
         return {
             "action": "standalone",
             "conv_id": cid,
@@ -1116,8 +1162,8 @@ async def evaluate_conversation(
 
     chosen = next((u for u in candidates if u["unit_id"] == judgement["target_id"]), None)
     if not chosen:
-        if not dry:
-            await anyio.to_thread.run_sync(_set_checked, cid, rev, limiter=threads.DB)
+        if not dry and not await anyio.to_thread.run_sync(mark_checked, rev, limiter=threads.DB):
+            return {"action": "stale", "conv_id": cid}
         return {"action": "standalone", "conv_id": cid}
 
     members = sorted([*chosen["members"], conv], key=lambda c: c["start"])
@@ -1125,7 +1171,7 @@ async def evaluate_conversation(
     def _prepare_merge():
         eid = chosen["episode"]["id"] if chosen["is_episode"] else _episode_id_for(members[0])
         revisions = {**chosen["revisions"], cid: rev}
-        if any(db.kv(f"conversation_revision:{mid}") != expected for mid, expected in revisions.items()):
+        if not _summaries_current(stamps) or any(db.kv(f"conversation_revision:{mid}") != expected for mid, expected in revisions.items()):
             return eid, None, revisions
         return eid, build_cut_markers(members, day_convs=dc), revisions
 
@@ -1140,6 +1186,8 @@ async def evaluate_conversation(
             links.append(judgement["continuation"])
         if links:
             unified_summary["continuations"] = links
+    except tenant.TenantDraining:
+        raise
     except Exception as e:
         log.warning("episode resummarize %s failed: %r", ep_id, e)
         return {"action": "error", "conv_id": cid, "episode_id": ep_id, "error": repr(e)[:200]}
@@ -1164,6 +1212,7 @@ async def evaluate_conversation(
             "members": members,
         }
 
+    await tenant.wait_processing()
     ep = await anyio.to_thread.run_sync(
         lambda: commit_episode(
             ep_id,
@@ -1175,6 +1224,7 @@ async def evaluate_conversation(
             s_raw.get("model") or j_model,
             existing_episode=chosen["episode"],
             evaluated_conv_id=cid,
+            expected_summaries=stamps,
         ),
         limiter=threads.DB,
     )
@@ -1196,8 +1246,30 @@ async def evaluate_conversation(
     }
 
 
+def _redo_barriers(conv):
+    """A failed manual redo leaves the old body visible without emitting another accepted summary."""
+    siblings = set(curation_sibling_ids(conv["id"]))
+    start = P(conv["start"])
+    since = start - dt.timedelta(minutes=LOOKBACK_MAX_MIN)
+    return [(cid, seq) for cid, seq, end in db.conn().execute(
+        """SELECT v.conversation,v.sequence,c.end FROM summary_versions v
+           JOIN conversations c ON c.id=v.conversation
+           JOIN summaries s ON s.conversation=v.conversation
+           WHERE v.status='pending' AND v.reason='manual' AND s.status='done'""")
+        if cid in siblings or since <= P(end) <= start]
+
+
+async def on_summary(conv, body, revision):
+    if enabled():
+        blocked = _redo_barriers(conv)
+        if blocked:
+            return blocked
+        await evaluate_settled_after_summary(conv)
+        return _redo_barriers(conv)
+
+
 async def evaluate_settled_after_summary(conv: dict) -> list[dict]:
-    """Post-summary hook invoked from summaries.py AFTER L1 summary & Curator have finished writing `status='done'`.
+    """Post-summary subscriber invoked AFTER L1 summary & Curator have finished writing `status='done'`.
 
     Uses a per-tenant async lock and evaluates `conv` plus any later segments within LOOKBACK_MAX_MIN
     (e.g. a Curator split sibling P3 that finished earlier while P1/P2 were still pending) once all barriers clear.

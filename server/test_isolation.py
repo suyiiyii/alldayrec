@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 from starlette.testclient import TestClient
 
+from alldayrec import model_client
 from alldayrec import asr
 from alldayrec import audio
 from alldayrec import auth
@@ -316,7 +317,7 @@ def test_routes(two, monkeypatch):
             return {"choices": [{"message": {"tool_calls": [{"id": "t1", "type": "function",
                                                               "function": {"name": "grep", "arguments": '{"q": "说的话"}'}}]}}]}
         return {"choices": [{"message": {"content": json.dumps({"headline": "h", "answer": "a"}) if kind != "ask" else f"好 [{CID}]"}}]}
-    monkeypatch.setattr(summary, "call", llm)
+    monkeypatch.setattr(model_client, "call", llm)
     monkeypatch.setattr(perf, "SLOW_MS", 0)  # every request a row of its own, in its tenant's store
 
     async def heard(x, partial=None):  # a spoken question

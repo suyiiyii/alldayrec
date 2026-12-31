@@ -13,10 +13,10 @@ import httpx2
 import numpy as np
 import pytest
 
+from alldayrec import model_client
 from alldayrec import asr
 from alldayrec import db
 from alldayrec import net
-from alldayrec import summary
 
 
 def test_calls(monkeypatch):
@@ -44,8 +44,8 @@ def test_calls(monkeypatch):
     monkeypatch.setenv("LLM_BASE_URL", "http://relay")
     monkeypatch.setenv("LLM_API_KEY", "k")
     with pytest.raises(urllib.error.HTTPError, match="HTTP Error 502: Bad Gateway"):
-        anyio.run(functools.partial(summary.complete, [{"role": "user", "content": "秘密"}], kind="recap"))
-    anyio.run(functools.partial(summary.complete, [{"role": "user", "content": "秘密"}], kind="recap"))
+        anyio.run(functools.partial(model_client.complete, [{"role": "user", "content": "秘密"}], kind="recap"))
+    anyio.run(functools.partial(model_client.complete, [{"role": "user", "content": "秘密"}], kind="recap"))
     assert "秘密" not in json.dumps([dict(r) for r in db.conn().execute("SELECT * FROM calls")]), "never what was said"
     assert "echoes" not in json.dumps([dict(r) for r in db.conn().execute("SELECT * FROM calls")]), "nor a response body"
 
@@ -87,7 +87,7 @@ def test_llm_fallback(monkeypatch):
     for k, v in {"LLM_MODEL": "m", "LLM_BASE_URL": "http://relay", "LLM_API_KEY": "k"}.items():
         monkeypatch.setenv(k, v)
     ok = lambda: httpx2.Response(200, json={"choices": [{"message": {"content": "{}"}}], "usage": {"prompt_tokens": 9, "completion_tokens": 1}})
-    run = lambda **k: anyio.run(functools.partial(summary.complete, [{"role": "user", "content": "x"}], kind="recap", **k))
+    run = lambda **k: anyio.run(functools.partial(model_client.complete, [{"role": "user", "content": "x"}], kind="recap", **k))
 
     answers[:] = [httpx2.Response(503)]
     with pytest.raises(urllib.error.HTTPError):
@@ -121,5 +121,5 @@ def test_llm_fallback(monkeypatch):
     answers[:] = [httpx2.Response(200, stream=Cut()), ok()]
     hosts.clear()
     with pytest.raises(TimeoutError):
-        anyio.run(functools.partial(summary.call, [{"role": "user", "content": "x"}], kind="ask", on_delta=on))
+        anyio.run(functools.partial(model_client.call, [{"role": "user", "content": "x"}], kind="ask", on_delta=on))
     assert pieces == ["半"] and hosts == ["relay"], "begun: no second reply after the first one's pieces"

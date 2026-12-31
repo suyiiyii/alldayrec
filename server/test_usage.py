@@ -7,7 +7,8 @@ import anyio
 import numpy as np
 import pytest
 
-from alldayrec import asr, db, net, routes_upload, summary, tenant
+from alldayrec import model_client
+from alldayrec import asr, db, net, routes_upload, tenant
 
 
 @pytest.fixture
@@ -30,7 +31,7 @@ def test_retry_and_fallback_are_one_operation(configured, monkeypatch):
             raise urllib.error.URLError("temporary")
         return SimpleNamespace(content=json.dumps({"usage": {"prompt_tokens": 11, "completion_tokens": 3}}).encode())
     monkeypatch.setattr(net, "request", request)
-    anyio.run(summary.call, [{"role": "user", "content": "private words"}])
+    anyio.run(model_client.call, [{"role": "user", "content": "private words"}])
     assert len(seen) == 3 and "X-Demo" not in seen[-1][1]["headers"]
     stats = db.usage_totals(0)
     assert (stats["operations"], stats["calls"], stats["attempts"], stats["failures"]) == (1, 2, 3, 1)
@@ -52,7 +53,7 @@ def test_stream_with_visible_content_is_never_replayed(configured, monkeypatch):
         pieces.append(value)
     monkeypatch.setattr(net, "lines", lines)
     with pytest.raises(urllib.error.URLError):
-        anyio.run(lambda: summary.call([], on_delta=delta))
+        anyio.run(lambda: model_client.call([], on_delta=delta))
     assert len(requests) == 1 and pieces == ["hello"]
     assert db.usage_totals(0)["attempts"] == 1
 

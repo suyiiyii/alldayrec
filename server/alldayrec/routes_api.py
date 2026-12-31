@@ -39,7 +39,7 @@ from alldayrec import threads
 from alldayrec import ws
 from alldayrec.core import conversation_rows, conversation_source, find_conversation, queue_summary, tag_counts
 from alldayrec.monitor import status
-from alldayrec.summaries import write_recap
+from alldayrec.recap_schedule import write_recap
 from alldayrec.tenant import T
 from alldayrec.transcript import merge_drafts
 
@@ -913,7 +913,7 @@ async def live_mark(conv_id: str, body: dict, on: bool) -> dict:
     else:
         raise HTTPException(404, "no such mark")
     with db.tx() as t:
-        db.put_summary(s, t)
+        db.patch_summary(t, c["id"], **{k: s[k] for k in ("live_spans", "media_spans", "broadcast_spans", "media_share")})
     T().speakers["at"] = 0.0  # media labels may have changed: the voice cards again
     return db.summary(c["id"])
 

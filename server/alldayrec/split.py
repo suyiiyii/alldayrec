@@ -33,7 +33,6 @@ in the part before gets a new number.
 import argparse
 import contextlib
 import datetime as dt
-import hashlib
 import json
 import logging
 import os
@@ -45,8 +44,11 @@ import urllib.request
 
 import anyio
 
+from alldayrec import memory_writes
+from alldayrec import model_client
 from alldayrec import db, late_merge, late_store, summary, threads, voiceprints, ws
 from alldayrec.conversations import counts_as_speech, IGNORE
+from alldayrec import summary_versions, tenant, todo_store
 from alldayrec.core import conversation_rows, enqueue_summary
 from alldayrec.tenant import T
 
@@ -175,7 +177,7 @@ async def ask(rows: list[dict]) -> list[dict]:
     plans = []
 
     async def one():
-        reply, _ = await summary.complete([{"role": "system", "content": SYSTEM}, {"role": "user", "content": summary.transcript(rows)}],
+        reply, _ = await model_client.complete([{"role": "system", "content": SYSTEM}, {"role": "user", "content": summary.transcript(rows)}],
                                           kind="split", reasoning_effort="high")
         plans.append(plan(reply, rows))
     async with anyio.create_task_group() as tg:
@@ -228,6 +230,7 @@ def current(c: dict, revision) -> bool:
     live = db.conversation(c["id"])
     generation = c.get("_summary_generation")
     return (bool(live and c.get("device"))
+            and summary_versions.current(c)
             and (generation is None or generation == T().summary_generations.get(c["id"]))
             and all(c.get(k) == live.get(k) for k in ("id", "device", "start", "end"))
             and db.kv(f"conversation_revision:{c['id']}") == revision)
@@ -264,19 +267,7 @@ def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[di
 
         # todos go to the part they were said in, with marks; the first part's keep their ids (pinned)
         s = db.summary(cid) or {"conversation": cid}
-        todos, owner = [[] for _ in ids], {}
-        for tid, todo in zip(db.todo_ids(cid, s.get("todos") or []), s.get("todos") or []):
-            pid = where(todo.get("at"))
-            if pid == cid:
-                todos[0].append({**todo, "id": tid})
-            else:
-                owner[tid] = (f"{pid}:split-{hashlib.sha1(tid.encode()).hexdigest()[:24]}", pid)
-                todos[ids.index(pid)].append({**todo, "id": owner[tid][0]})
-        for tid, (nid, pid) in owner.items():
-            t.execute("UPDATE todo_marks SET id = ?, conv = ? WHERE id = ?", (nid, pid, tid))
-        db.move_todos(t, {tid: nid for tid, (nid, _) in owner.items()})
-        for rowid, at in t.execute("SELECT rowid, at_said FROM todo_auto WHERE src = ?", (cid,)).fetchall():
-            t.execute("UPDATE todo_auto SET src = ? WHERE rowid = ?", (where(at), rowid))  # the quote's part
+        todos, owner = todo_store.split_todos(t, cid, ids, s, where)
         starts = {r["id"]: r["start"] for r in rows}  # a star (its id: the sentence's) goes to its sentence's part
         for sid, in t.execute("SELECT id FROM stars WHERE conv = ?", (cid,)).fetchall():
             t.execute("UPDATE stars SET conv = ? WHERE id = ?", (where(starts.get(sid)), sid))
@@ -287,10 +278,10 @@ def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[di
             if (device is None or device == source) and c["start"] <= at <= c["end"]:
                 t.execute("UPDATE enrolled SET conv=? WHERE rowid=?", (where(at), sample_id))
         # its place was the whole conversation's: not shown again if the part's summary fails and the old one stays
-        db.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None, "todos": todos[0]}, t)
+        memory_writes.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None, "todos": todos[0]}, t)
         for pid, ts in zip(ids[1:], todos[1:]):
             # its version too: a part whose summary keeps failing is kept "done" with these todos (due_todos reads them)
-            db.put_summary({"conversation": pid, "status": "pending", "prompt_version": s.get("prompt_version"), "todos": ts}, t)
+            memory_writes.put_summary({"conversation": pid, "status": "pending", "prompt_version": s.get("prompt_version"), "todos": ts}, t)
         if h := db.name_hints(cid).get(cid):
             for pid in ids:
                 db.put_name_hints({**h, "conv": pid, "names": [x for x in h.get("names") or [] if where(x.get("at")) == pid]}, t)
@@ -328,6 +319,7 @@ def apply(c: dict, cuts: list[str], revision, *, force: bool = False) -> list[di
         for cut in cuts:
             t.execute("INSERT OR IGNORE INTO walls VALUES (?, ?)", (device, cut))
         for pid in ids:
+            summary_versions.request(t, pid, "split")
             db.put_kv(f"split_checked:{pid}", db.bump_kv(f"conversation_revision:{pid}", t), t)
         late_store.summary_done(cid, t)  # the parts are queued here, not as late work
     for key, bs in list(T().undo.items()):  # an undo from before would restore the whole conversation's voices
@@ -345,18 +337,21 @@ async def check(c: dict, revision, dry: bool = False) -> list[dict]:
     rows = conversation_rows(c)
     try:
         cuts = [{"at": rows[x["i"]]["start"], "scene": x["scene"]} for x in await ask(rows)]
+    except tenant.TenantDraining:
+        raise
     except Exception as e:  # HTTP errors, timeouts, a reply that is not JSON: summarized whole, checked again next time
         log.warning("split %s failed: %r", c["id"], e)
         return []
     if dry:
         return cuts
+    await tenant.wait_processing()
     try:
         parts = apply(c, [x["at"] for x in cuts], revision)
     except Exception:  # rolled back: never stop the summary worker over it
         log.exception("split %s not applied", c["id"])
         return []
     for p in parts or []:
-        enqueue_summary(p)
+        enqueue_summary(p, prepared_by="split")
         await ws.broadcast({"type": "conversation", **p})
     from alldayrec import episodes
     await episodes.broadcast_invalidated()
@@ -404,7 +399,8 @@ def unsplit(parts: list[dict], walls: list[str], undone: list[str], revisions: l
             db.insert_conversation(t, {**c, "sentences": len(c["sentences"])})
             # its place was the early part's (late_merge.merge kept it): not shown again if the new summary fails
             s = db.summary(c["id"]) or {"conversation": c["id"]}
-            db.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None}, t)
+            memory_writes.put_summary({**{k: v for k, v in s.items() if k != "place"}, "status": "pending", "error": None}, t)
+            summary_versions.request(t, c["id"], "unsplit")
             db.bump_kv(f"conversation_revision:{c['id']}", t)
             db.put_kv(f"curated_depth:{c['id']}", None, t)
             db.put_kv(f"curated_checked:{c['id']}", None, t)
@@ -471,7 +467,7 @@ async def recheck(since: str, apply: bool = False) -> dict:
         from alldayrec import episodes
         await episodes.broadcast_invalidated()
         for c in merged:
-            enqueue_summary(c)
+            enqueue_summary(c, prepared_by="unsplit")
             await ws.broadcast({"type": "conversation", **c})
         for old in gone:
             await ws.broadcast({"type": "conversation_removed", "id": old, "new": db.resolve_conversation(old)})

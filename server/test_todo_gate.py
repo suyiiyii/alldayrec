@@ -8,6 +8,8 @@ import anyio
 import pytest
 from fastapi import HTTPException
 
+from alldayrec import model_client
+from alldayrec import todo_analysis
 from alldayrec import ask
 from alldayrec import core
 from alldayrec import db
@@ -15,7 +17,6 @@ from alldayrec import late_merge
 from alldayrec import mcp_server
 from alldayrec import recap
 from alldayrec import summaries
-from alldayrec import summary
 from alldayrec import tenant
 from alldayrec import todo_auto
 from alldayrec import todo_gate
@@ -154,7 +155,7 @@ def test_evaluate_fail_open_on_llm_error_and_preserves_raw(tmp_path, monkeypatch
     async def boom(*args, **kwargs):
         raise TimeoutError("simulated timeout")
 
-    monkeypatch.setattr(summary, "complete", boom)
+    monkeypatch.setattr(model_client, "complete", boom)
     out = anyio.run(todo_gate.evaluate, db.conversation(C1))
     assert len(out) == 2
     gates = db.todo_gates(C1)
@@ -198,7 +199,7 @@ def test_three_modes_off_shadow_on_and_restore_persistence(tmp_path, monkeypatch
             ]
         }, {"model": "gpt-6-luna"}
 
-    monkeypatch.setattr(summary, "complete", fake_complete)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
 
     # 1. Mode OFF: evaluate does nothing, no LLM call, restore API returns 404
     assert anyio.run(todo_gate.evaluate, db.conversation(C1)) == []
@@ -240,7 +241,7 @@ def test_three_modes_off_shadow_on_and_restore_persistence(tmp_path, monkeypatch
         recap_seen.append(msgs[1]["content"])
         return {"headline": "同步", "highlights": [], "todos": [{"n": 1, "text": "发正式方案"}], "people": []}, {"model": "m"}
 
-    monkeypatch.setattr(summary, "complete", fake_recap)
+    monkeypatch.setattr(model_client, "complete", fake_recap)
     r = anyio.run(recap.make, "2026-11-01")
     assert "递一下桌角文件" not in recap_seen[0] and [x["id"] for x in r["todos"]] == [tids[0]]
     db.put_kv("recap:2026-11-01", {"date": "2026-11-01", "todos": [
@@ -294,7 +295,7 @@ def test_no_history_backfill_on_init_or_startup(tmp_path, monkeypatch):
         called.append(True)
         return {}, {}
 
-    monkeypatch.setattr(summary, "complete", should_not_run)
+    monkeypatch.setattr(model_client, "complete", should_not_run)
     # Re-run db.init() (simulating upgrade/restart)
     db.init()
     assert db.todo_gates() == {}
@@ -488,8 +489,8 @@ def test_resummarize_gates_only_ungated_ids_and_preserves_existing_and_restored(
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
     monkeypatch.setattr(todo_gate, "evaluate", spy_eval)
     monkeypatch.setattr(todo_gate, "run_l0_final", spy_l0)
-    monkeypatch.setattr(summary, "complete", fake_complete)
-    monkeypatch.setattr(summaries, "resolve_todos", spy_resolve)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
+    monkeypatch.setattr(todo_analysis, "resolve_todos", spy_resolve)
 
     async def run():
         await resummarize(C1)
@@ -567,7 +568,7 @@ def test_off_mode_never_gates_first_summary_or_resummarize(tmp_path, monkeypatch
     monkeypatch.setattr(summaries.split, "due", lambda c: False)
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
     monkeypatch.setattr(todo_gate, "evaluate", spy_gate)
-    monkeypatch.setattr(summaries, "resolve_todos", noop_resolve)
+    monkeypatch.setattr(todo_analysis, "resolve_todos", noop_resolve)
 
     async def run():
         core.queue_summary(db.conversation(C1))
@@ -609,7 +610,7 @@ def test_non_first_keep_resummarize_and_evaluate_tx_guard(tmp_path, monkeypatch)
         llm_calls.append(True)
         return {}, {}
 
-    monkeypatch.setattr(summary, "complete", fail_if_called)
+    monkeypatch.setattr(model_client, "complete", fail_if_called)
     assert anyio.run(todo_gate.evaluate, db.conversation(C1)) == []
     assert llm_calls == []
 
@@ -639,8 +640,8 @@ def test_non_first_keep_resummarize_and_evaluate_tx_guard(tmp_path, monkeypatch)
 
     monkeypatch.setattr(summaries.split, "due", lambda c: False)
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
-    monkeypatch.setattr(summary, "complete", fake_complete)
-    monkeypatch.setattr(summaries, "resolve_todos", noop_resolve)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
+    monkeypatch.setattr(todo_analysis, "resolve_todos", noop_resolve)
 
     async def run():
         core.queue_summary(db.conversation(C1), keep=True)
@@ -677,7 +678,7 @@ def test_non_first_keep_resummarize_and_evaluate_tx_guard(tmp_path, monkeypatch)
             ]
         }, {"model": "m-late"}
 
-    monkeypatch.setattr(summary, "complete", race_complete)
+    monkeypatch.setattr(model_client, "complete", race_complete)
     assert anyio.run(todo_gate.evaluate, db.conversation(C1)) == []
     assert db.todo_gate_row(f"{C1}:concurrent3")["reason"] == "先到先得"
 
@@ -699,7 +700,7 @@ def test_non_first_keep_resummarize_and_evaluate_tx_guard(tmp_path, monkeypatch)
             ]
         }, {"model": "m-drop"}
 
-    monkeypatch.setattr(summary, "complete", drop_mid_llm)
+    monkeypatch.setattr(model_client, "complete", drop_mid_llm)
     assert anyio.run(todo_gate.evaluate, db.conversation(C1)) == []
     assert db.todo_gate_row(f"{C1}:dropped4") is None
 
@@ -721,7 +722,7 @@ def test_non_first_keep_resummarize_and_evaluate_tx_guard(tmp_path, monkeypatch)
             ]
         }, {"model": "m-pending"}
 
-    monkeypatch.setattr(summary, "complete", pending_mid_llm)
+    monkeypatch.setattr(model_client, "complete", pending_mid_llm)
     assert anyio.run(todo_gate.evaluate, db.conversation(C1)) == []
     assert db.todo_gate_row(f"{C1}:pending5") is None
 
@@ -818,8 +819,8 @@ def test_resummarize_l0_r2_dedups_new_id_against_existing_and_restored_gate(tmp_
 
     monkeypatch.setattr(summaries.split, "due", lambda c: False)
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
-    monkeypatch.setattr(summary, "complete", should_not_call_llm)
-    monkeypatch.setattr(summaries, "resolve_todos", noop_resolve)
+    monkeypatch.setattr(model_client, "complete", should_not_call_llm)
+    monkeypatch.setattr(todo_analysis, "resolve_todos", noop_resolve)
 
     async def run():
         await resummarize(C1)
@@ -868,7 +869,7 @@ def test_evaluate_skips_write_when_revision_or_alias_changes_mid_llm(tmp_path, m
             ]
         }, {"model": "m1"}
 
-    monkeypatch.setattr(summary, "complete", bump_rev)
+    monkeypatch.setattr(model_client, "complete", bump_rev)
     assert anyio.run(todo_gate.evaluate, db.conversation(C1)) == []
     assert db.todo_gates(C1) == {}, "stale revision must write zero gate rows"
 
@@ -882,7 +883,7 @@ def test_evaluate_skips_write_when_revision_or_alias_changes_mid_llm(tmp_path, m
             ]
         }, {"model": "m1"}
 
-    monkeypatch.setattr(summary, "complete", alias_conv)
+    monkeypatch.setattr(model_client, "complete", alias_conv)
     assert anyio.run(todo_gate.evaluate, db.conversation(C1)) == []
     assert db.conn().execute("SELECT count(*) FROM todo_gate").fetchone()[0] == 0
 
@@ -918,7 +919,7 @@ def test_explicit_reminder_force_kept_regardless_of_other_dims(tmp_path, monkeyp
         llm_called.append(True)
         return {}, {}
 
-    monkeypatch.setattr(summary, "complete", should_not_call)
+    monkeypatch.setattr(model_client, "complete", should_not_call)
     out = anyio.run(todo_gate.evaluate, db.conversation(C1))
     assert llm_called == [], "explicit reminders must be whitelisted without LLM call"
     assert len(out) == 2 and all(r["decision"] == "keep" and r["audience"] == "explicit_reminder" for r in out)
@@ -975,8 +976,8 @@ def test_gate_runs_in_independent_background_task_and_orders_resolve(tmp_path, m
 
     monkeypatch.setattr(summaries.split, "due", lambda c: False)
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
-    monkeypatch.setattr(summary, "complete", slow_gate_complete)
-    monkeypatch.setattr(summaries, "resolve_todos", spy_resolve)
+    monkeypatch.setattr(model_client, "complete", slow_gate_complete)
+    monkeypatch.setattr(todo_analysis, "resolve_todos", spy_resolve)
 
     async def run():
         core.queue_summary(db.conversation(C1))
@@ -1056,7 +1057,7 @@ def test_explicit_reminder_skips_r3_and_gate_but_keeps_r2_dedup(tmp_path, monkey
         llm_called.append(True)
         return {}, {}
 
-    monkeypatch.setattr(summary, "complete", should_not_call)
+    monkeypatch.setattr(model_client, "complete", should_not_call)
     out = anyio.run(todo_gate.evaluate, db.conversation(C2))
     assert llm_called == [], "whitelisted explicit reminders + L0 folds must not invoke LLM Gate"
     assert len(out) == 4
@@ -1144,9 +1145,9 @@ def test_failed_summary_manual_redo_and_auto_retry_both_trigger_gate(tmp_path, m
 
     monkeypatch.setattr(summaries.split, "due", lambda c: False)
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
-    monkeypatch.setattr(summary, "complete", fake_complete)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
     monkeypatch.setattr(todo_gate, "evaluate", spy_evaluate)
-    monkeypatch.setattr(summaries, "resolve_todos", noop_resolve)
+    monkeypatch.setattr(todo_analysis, "resolve_todos", noop_resolve)
     monkeypatch.setattr(anyio, "sleep", fast_sleep)
 
     async def run():
@@ -1173,7 +1174,7 @@ def test_failed_summary_manual_redo_and_auto_retry_both_trigger_gate(tmp_path, m
 def test_background_gate_respects_concurrency_semaphore(tmp_path, monkeypatch):
     """Background Gate tasks per tenant are bounded by TODO_GATE_CONCURRENCY semaphore."""
     t = _setup(tmp_path, mode="shadow")
-    monkeypatch.setattr(summaries, "TODO_GATE_CONCURRENCY", 2)
+    monkeypatch.setattr(todo_analysis, "TODO_GATE_CONCURRENCY", 2)
     t.todo_gate_sem = None
 
     active = 0
@@ -1198,7 +1199,7 @@ def test_background_gate_respects_concurrency_semaphore(tmp_path, monkeypatch):
     async def run():
         async with anyio.create_task_group() as tg:
             for i in range(4):
-                tg.start_soon(summaries._gate_background, {"id": f"c{i}"}, None, False)
+                tg.start_soon(todo_analysis._gate_background, {"id": f"c{i}"}, None, False)
             with anyio.fail_after(2):
                 await two_running.wait()
             # Give any uncapped tasks a chance to enter if the semaphore were missing

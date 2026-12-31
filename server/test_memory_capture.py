@@ -5,6 +5,7 @@ import anyio
 import pytest
 from fastapi.testclient import TestClient
 
+from alldayrec import model_client
 from alldayrec import conversations, core, db, late_merge, memory, memory_search, server, summary, tenant
 from test_late_audio import row as late_row, span
 from test_memory import at, A, B
@@ -68,7 +69,7 @@ def test_all_six_from_short_speech_lifecycle_and_query(store, monkeypatch):
     async def complete(*a, **kw):
         return output(rows), {"model": "fixture"}
 
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     item = anyio.run(summary.summarize, conv, rows)
     db.put_summary(item)
     assert not ({"memories", "memories_partial"} & db.summary(A).keys())

@@ -5,6 +5,7 @@ import runpy
 import pytest
 from pathlib import Path
 
+from alldayrec import model_client
 from alldayrec import core
 from alldayrec import db
 from alldayrec import summary
@@ -198,7 +199,7 @@ def test_ai_speaker_prompt_and_result(tmp_path, monkeypatch, lang, path):
     async def complete(messages, **kwargs):
         captured.extend(messages)
         return reply, {'model': 'test'}
-    monkeypatch.setattr(live if path == 'live_final' else summary, 'complete', complete)
+    monkeypatch.setattr(live if path == 'live_final' else model_client, 'complete', complete)
     conv = {'id': 'c1', 'start': rows[0]['start'], 'speech_s': 120}
     if path == 'live_final':
         res, raw = anyio.run(live.final, live.new(conv['start'], 'mic', []), rows, [], conv['start'])
@@ -237,7 +238,7 @@ def test_ai_requests_per_sentence_in_one_span(tmp_path, monkeypatch, lang, path)
         captured.extend(messages)
         return {'ai_spans': [{'from': '10:00:00', 'to': '10:00:01'}],
                 'ai_requests': [{'text': text, 'at': f'10:00:{i:02d}'} for i, text in enumerate(texts)]}, {'model': 'test'}
-    monkeypatch.setattr(live if path == 'live_final' else summary, 'complete', complete)
+    monkeypatch.setattr(live if path == 'live_final' else model_client, 'complete', complete)
     conv = {'id': 'c1', 'start': rows[0]['start'], 'speech_s': 120}
     if path == 'live_final':
         res, raw = anyio.run(live.final, live.new(conv['start'], 'mic', []), rows, [], conv['start'])
@@ -318,7 +319,7 @@ def test_todo_feedback(tmp_path, monkeypatch):
     async def complete(messages, **kwargs):
         seen.append(messages[0]["content"])
         return {"title": "t", "summary": "s", "done_hints": [{"n": 1, "quote": "发了。", "at": "10:00:01"}]}, {"model": "m"}
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     s = anyio.run(summary.summarize, b, rows)
     assert summary.WRONG + "- 让 AI 跑测试（原句：帮我跑一下测试）\n这段对话开始于" in seen[0], seen[0][-300:]
     assert "发报告" not in seen[0] and "done_hints" not in seen[0] and "done_hints" not in s
@@ -343,7 +344,7 @@ def test_source_lines_kept_apart(tmp_path, monkeypatch):
     async def complete(messages, **kwargs):
         calls.append(messages)
         return {"title": "t", "summary": "预算 1200"}, {"model": "m"}
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     monkeypatch.setattr(live, "complete", complete)
     anyio.run(summary.chat, "[10:00:00] 预算 1200", [], "2026-10-04T10:00:00.000")
     rows = [dict(start="2026-10-04T10:00:00.000", end="2026-10-04T10:00:01.000", text="预算 1200", speaker="我")]
@@ -363,7 +364,7 @@ def test_faithful(monkeypatch):
     async def complete(messages, **kwargs):
         asked.append(messages)
         return {**reply, "summary": "定了预算"}, {"model": "again"}
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     res, raw = anyio.run(summary.faithful, [{"role": "user", "content": "x"}], reply, {"model": "first"}, "沙发五千九，十二点开会，退 40 元")
     assert summary.RECHECK.format("1200、30、77、99")[:20] in asked[0][-1]["content"] and "1200、30、99" in asked[0][-1]["content"], asked
     assert raw == {"model": "again"} and res["title"] == "报价 5900" and res["summary"] == "定了预算"

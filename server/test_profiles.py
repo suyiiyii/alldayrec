@@ -9,9 +9,9 @@ import anyio
 import pytest
 from fastapi import HTTPException
 
+from alldayrec import model_client
 from alldayrec import db
 from alldayrec import profiles
-from alldayrec import summary
 from alldayrec.person_profiles import make_profile, mentions, profile_inputs
 from alldayrec.routes_speakers import alias_set, person, person_profile, rename
 from alldayrec import tenant
@@ -51,7 +51,7 @@ def test_profile(monkeypatch):
         asked.append(messages[1]["content"])
         return {"who": "同事", "facts": [{"text": "要去上海出差", "src": ["E1", "E99"]}, {"text": "编的", "src": ["E99"]}],
                 "recent": [], "mentions": [{"text": "S1 说他要换工作", "src": ["E7"]}], "open": [{"text": "我要订票", "src": ["E2"]}]}, {"model": "m"}
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     pf = anyio.run(make_profile, "张三")
     text = asked[0]
     assert "[E1] 对话" in text and "下周去上海出差" in text and "[E2] 待办 2026-10-05：我答应他：订票" in text
@@ -167,7 +167,7 @@ def test_v2_profile_void_after_a_relabel(monkeypatch):
         asked.append(messages)
         e = next((l.split("]")[0][1:] for l in messages[1]["content"].splitlines() if "TA 原句" in l and "上海出差" in l), "E1")
         return {"who": "同事", "who_src": [e], "facts": [{"text": "要去上海出差", "kind": "fact", "src": [e]}]}, {"model": "m"}
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     pf = anyio.run(make_profile, "张三")
     assert asked[0][0]["content"].startswith(profiles.SYSTEM_V2) and pf["prompt_version"] == profiles.PROMPT_VERSION_V2
     assert pf["facts"][0]["by"] == "self" and pf["inputs"]["conversations"] == 2 and pf["who"] == "同事"
@@ -186,7 +186,7 @@ def test_v2_profile_void_after_a_relabel(monkeypatch):
 
 def test_v2_no_call_without_evidence(monkeypatch):
     v2_store()
-    monkeypatch.setattr(summary, "complete", lambda *a, **k: pytest.fail("no evidence: no call"))
+    monkeypatch.setattr(model_client, "complete", lambda *a, **k: pytest.fail("no evidence: no call"))
     with db.tx() as t:
         t.execute("UPDATE summaries SET body = json_set(body, '$.status', 'pending') WHERE conversation IN ('c1', 'c4')")
     with pytest.raises(HTTPException) as e:
@@ -256,7 +256,7 @@ def test_v2_refresh_asks_nothing_twice(monkeypatch):
     async def complete(messages, kind=None):
         asked.append(messages)
         return {"facts": [{"text": "要去上海出差", "src": ["E1"]}]}, {"model": "m"}
-    monkeypatch.setattr(summary, "complete", complete)
+    monkeypatch.setattr(model_client, "complete", complete)
     anyio.run(make_profile, "张三")
     anyio.run(rename, "c4", {"from": "我", "to": "S9"})  # a row none of the evidence is
     assert anyio.run(person, "张三")["profile"] is None

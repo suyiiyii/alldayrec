@@ -193,6 +193,14 @@ def read_only(path) -> sqlite3.Connection:
     return c
 
 
+def after_commit(c, callback):
+    """Defer a wake-up until the outermost transaction succeeds, including nested edits."""
+    if not c.in_transaction:
+        callback()
+    else:
+        _local.commits[c].append(callback)
+
+
 @contextmanager
 def transaction(c: sqlite3.Connection, durable=False):
     """durable: the commit is on disk when this returns, for writes a client is told are kept (synchronous=FULL; under
@@ -203,7 +211,11 @@ def transaction(c: sqlite3.Connection, durable=False):
     if durable:
         c.execute("PRAGMA synchronous=FULL")
     try:
+        callbacks = []
+        if not hasattr(_local, "commits"):
+            _local.commits = {}
         c.execute("BEGIN IMMEDIATE")
+        _local.commits[c] = callbacks
         try:
             yield c
             c.execute("COMMIT")
@@ -211,6 +223,14 @@ def transaction(c: sqlite3.Connection, durable=False):
             if c.in_transaction:  # a failed COMMIT may leave it open: the PRAGMA below would fail and hide why
                 c.execute("ROLLBACK")
             raise
+        finally:
+            del _local.commits[c]
     finally:
         if durable:
             c.execute("PRAGMA synchronous=NORMAL")
+    for callback in callbacks:
+        try:
+            callback()
+        except Exception:
+            # The write already committed. Recovery reads the durable intent on restart.
+            log.exception("post-commit notification failed")

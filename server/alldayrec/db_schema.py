@@ -57,6 +57,15 @@ CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY, start TEXT NOT NULL, end TEXT NOT NULL, participants TEXT NOT NULL, speech_s REAL,
     sentences INTEGER NOT NULL, source TEXT, device TEXT);  -- device: its sentences' source
 CREATE INDEX IF NOT EXISTS conversations_start ON conversations(start);
+CREATE TABLE IF NOT EXISTS summary_versions (
+    conversation TEXT PRIMARY KEY, requested INTEGER NOT NULL, reason TEXT NOT NULL,
+    status TEXT NOT NULL, accepted INTEGER, sequence INTEGER, revision INTEGER);
+CREATE UNIQUE INDEX IF NOT EXISTS summaries_sequence ON summary_versions(sequence);
+CREATE INDEX IF NOT EXISTS summary_pending ON summary_versions(conversation) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS place_progress (
+    conversation TEXT PRIMARY KEY, sequence INTEGER NOT NULL, status TEXT NOT NULL,
+    tries INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0, error TEXT);
+CREATE INDEX IF NOT EXISTS place_ready ON place_progress(next_at,sequence) WHERE status='pending';
 CREATE TABLE IF NOT EXISTS summaries (        -- body: the summary as the API returns it
     conversation TEXT PRIMARY KEY, status TEXT NOT NULL, prompt_version INTEGER, body TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS summaries_done_hints ON summaries(conversation)  -- init reads these few (prompt v15-v17), not every body

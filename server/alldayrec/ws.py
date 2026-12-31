@@ -3,6 +3,8 @@ import datetime as dt
 import json
 import time
 
+import anyio
+
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from alldayrec import account_time
@@ -14,6 +16,21 @@ router = APIRouter()
 
 
 async def broadcast(msg: dict):
+    if msg.get("type") == "summary" and (cid := msg.get("conversation")) and T().clients:
+        # Don't let a fast subscriber overtake the initial body while a slow socket is sending.
+        locks = T().summary_sends
+        lock = locks.setdefault(cid, anyio.Lock())
+        try:
+            async with lock:
+                await _send(msg)
+        finally:
+            if not lock.locked() and not lock.statistics().tasks_waiting:
+                locks.pop(cid, None)
+        return
+    await _send(msg)
+
+
+async def _send(msg: dict):
     clients = list(T().clients)
     if not clients:
         return

@@ -9,7 +9,8 @@ from fastapi import HTTPException
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from alldayrec import asr, audio, core, db, late, routes_api, server, summaries, summary, tenant
+from alldayrec import model_client
+from alldayrec import asr, audio, core, db, late, routes_api, server, summaries, tenant
 from test_ask_voice_ws import CHUNK, Fake
 from test_backlog import hear, rig, save, tone, wav, DEVICE
 from test_late_audio import A, conv, span
@@ -137,7 +138,7 @@ def test_before_provider_submission_and_retry(paused, monkeypatch):
     async def run():
         async with anyio.create_task_group() as tg:
             tg.start_soon(asr.engine_segs, np.zeros(16000, dtype=np.int16), [], None, "fake")
-            tg.start_soon(summary.call, [])
+            tg.start_soon(model_client.call, [])
             await anyio.sleep(0.1)
             assert not called and not db.conn().execute("SELECT 1 FROM call_usage").fetchone()
             tg.cancel_scope.cancel()
@@ -149,7 +150,7 @@ def test_before_provider_submission_and_retry(paused, monkeypatch):
         try:
             gate.clear()
             with pytest.raises(HTTPException) as denied:
-                await summary.call([])
+                await model_client.call([])
             assert denied.value.status_code == 402
         finally:
             await guard.aclose()

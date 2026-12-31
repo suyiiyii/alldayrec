@@ -11,6 +11,9 @@ import anyio
 import numpy as np
 import pytest
 
+from alldayrec import model_client
+from alldayrec import people_analysis
+from alldayrec import todo_analysis
 from alldayrec import __main__ as cli_main
 from alldayrec import core, curator, db, late_merge, recap, resummarize, routes_api, split, summaries, summary, tenant
 from alldayrec.tenant import T
@@ -464,7 +467,7 @@ def test_p2_tool_error_returns_json_for_self_correction(store, monkeypatch):
             }],
         }
 
-    monkeypatch.setattr(summary, "call", fake_call)
+    monkeypatch.setattr(model_client, "call", fake_call)
     dec, trace, _ = anyio.run(
         lambda: curator.analyze(c, rows, [{"from": rows[1]["start"], "to": rows[2]["start"], "kind": "personal_ivr", "reason": "客服"}])
     )
@@ -477,7 +480,7 @@ def test_p2_tool_error_returns_json_for_self_correction(store, monkeypatch):
 
 def test_short_curated_part_under_60s_uses_real_summarize_and_no_resummarize_race(store, monkeypatch):
     """P0-1 + P1-6 + P2-3 end-to-end regression:
-      1. Drives REAL `summaries.summarize()` -> `summary.summarize()` (mocking only `summary.call`).
+      1. Drives REAL `summaries.summarize()` -> `summary.summarize()` (mocking only `model_client.call`).
       2. Embedded 28 s call (< MIN_SPEECH_S=60) extracted into its own part gets a REAL LLM summary (not empty) and
          preserves unmarked todos; `resummarize.due()` does NOT mark it "short".
       3. Mixed extract + keep_and_highlight routes the short highlight into the owning part and keeps it across redo.
@@ -504,14 +507,15 @@ def test_short_curated_part_under_60s_uses_real_summarize_and_no_resummarize_rac
 
     # Track every status written to summaries table for parent `cid` before split completes
     parent_statuses_before_split: list[str] = []
-    orig_put_summary = db.put_summary
+    from alldayrec import memory_writes
+    orig_put_summary = memory_writes.put_summary
 
     def spy_put_summary(s, conn_arg=None):
         if s.get("conversation") == cid and len(db.conversations()) == 1:
             parent_statuses_before_split.append(s.get("status"))
         return orig_put_summary(s, conn_arg)
 
-    monkeypatch.setattr(db, "put_summary", spy_put_summary)
+    monkeypatch.setattr(memory_writes, "put_summary", spy_put_summary)
 
     llm_calls: list[str] = []
     curate_step = 0
@@ -592,11 +596,11 @@ def test_short_curated_part_under_60s_uses_real_summarize_and_no_resummarize_rac
             }],
         }
 
-    monkeypatch.setattr(summary, "call", fake_llm_call)
+    monkeypatch.setattr(model_client, "call", fake_llm_call)
     monkeypatch.setattr(summaries.ws, "broadcast", lambda msg: anyio.sleep(0))
     monkeypatch.setattr(curator.ws, "broadcast", lambda msg: anyio.sleep(0))
-    monkeypatch.setattr(summaries, "name_hints", lambda c, media: anyio.sleep(0))
-    monkeypatch.setattr(summaries, "resolve_todos", lambda c: anyio.sleep(0))
+    monkeypatch.setattr(people_analysis, "name_hints", lambda c, media: anyio.sleep(0))
+    monkeypatch.setattr(todo_analysis, "resolve_todos", lambda c: anyio.sleep(0))
     monkeypatch.setattr(split, "SPLIT_MIN_S", 0)
 
     async def run():
@@ -801,8 +805,8 @@ def test_curated_highlights_preserved_across_resummarize(store, monkeypatch):
 
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
     monkeypatch.setattr(summaries.ws, "broadcast", lambda msg: anyio.sleep(0))
-    monkeypatch.setattr(summaries, "name_hints", lambda c, media: anyio.sleep(0))
-    monkeypatch.setattr(summaries, "resolve_todos", lambda c: anyio.sleep(0))
+    monkeypatch.setattr(people_analysis, "name_hints", lambda c, media: anyio.sleep(0))
+    monkeypatch.setattr(todo_analysis, "resolve_todos", lambda c: anyio.sleep(0))
     monkeypatch.setattr(split, "SPLIT_MIN_S", 0)
 
     async def run():
@@ -857,8 +861,8 @@ def test_direct_python_backfill_dry_run_is_zero_write(store, monkeypatch):
             }]
         }, ensure_ascii=False)}}]}
 
-    monkeypatch.setattr(summary, "complete", fake_complete)
-    monkeypatch.setattr(summary, "call", fake_call)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
+    monkeypatch.setattr(model_client, "call", fake_call)
 
     res = anyio.run(lambda: curator.backfill(conv_ids=[cid], apply=False))
     assert res[0]["status"] == "dry_run" and res[0]["cuts"] == [rows[2]["start"], rows[5]["start"]]
@@ -898,7 +902,7 @@ def test_cli_fail_fast_missing_llm_env_dry_run_and_apply_inline_summarize(tmp_pa
                 "main_topic": "看需求文档",
                 "detached_spans": [{"from": "10:01:10", "to": "10:02:00", "kind": "personal_ivr", "reason": "账单提醒语音"}],
             }, {"model": "fake-sentinel"}
-        # Real inline summary.summarize() calls summary.complete(..., kind="summary")!
+        # Real inline summary.summarize() calls model_client.complete(..., kind="summary")!
         return {"title": "离线补拆摘要", "summary": "离线补拆完成。", "detached_spans": []}, {"model": "fake-sum"}
 
     curate_step = 0
@@ -927,8 +931,8 @@ def test_cli_fail_fast_missing_llm_env_dry_run_and_apply_inline_summarize(tmp_pa
             }],
         }
 
-    monkeypatch.setattr(summary, "complete", fake_complete)
-    monkeypatch.setattr(summary, "call", fake_call)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
+    monkeypatch.setattr(model_client, "call", fake_call)
     monkeypatch.setattr(curator.ws, "broadcast", lambda msg: anyio.sleep(0))
 
     # 1) Default dry-run through `alldayrec curate` entrypoint: zero DB writes
@@ -980,7 +984,7 @@ def test_curator_fail_closed_on_llm_error_and_stale_revision(store, monkeypatch)
     async def boom(*args, **kwargs):
         raise RuntimeError("synthetic network error")
 
-    monkeypatch.setattr(summary, "call", boom)
+    monkeypatch.setattr(model_client, "call", boom)
     res = anyio.run(lambda: curator.curate(c, db.summary(cid), None))
     assert res["applied"] is False and res["action"] == "error"
     assert len(db.conversations()) == 1 and db.conn().execute("SELECT count(*) FROM walls").fetchone()[0] == 0
@@ -1065,8 +1069,8 @@ def test_cli_dry_run_non_wal_file_byte_identical_and_worker_thread_readonly(tmp_
         }, ensure_ascii=False)}}]}
 
     monkeypatch.setattr(curator, "_dispatch_tool", spy_dispatch)
-    monkeypatch.setattr(summary, "complete", fake_complete)
-    monkeypatch.setattr(summary, "call", fake_call)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
+    monkeypatch.setattr(model_client, "call", fake_call)
 
     res = curator.main(["--conv", cid, "--db", str(db_path), "--json"])
     capsys.readouterr()
@@ -1117,8 +1121,8 @@ def test_live_spans_marked_during_curator_not_overwritten(store, monkeypatch):
     monkeypatch.setattr(summaries, "summarize", fake_summarize)
     monkeypatch.setattr(curator, "curate", fake_curate)
     monkeypatch.setattr(summaries.ws, "broadcast", lambda msg: anyio.sleep(0))
-    monkeypatch.setattr(summaries, "name_hints", lambda c, media: anyio.sleep(0))
-    monkeypatch.setattr(summaries, "resolve_todos", lambda c: anyio.sleep(0))
+    monkeypatch.setattr(people_analysis, "name_hints", lambda c, media: anyio.sleep(0))
+    monkeypatch.setattr(todo_analysis, "resolve_todos", lambda c: anyio.sleep(0))
     monkeypatch.setattr(split, "SPLIT_MIN_S", 0)
 
     async def run():
@@ -1260,8 +1264,8 @@ def test_cli_tenant_preserves_media_view_and_db_flag_ignores_env_server_url(tmp_
             }]
         }, ensure_ascii=False)}}]}
 
-    monkeypatch.setattr(summary, "complete", fake_complete)
-    monkeypatch.setattr(summary, "call", fake_call)
+    monkeypatch.setattr(model_client, "complete", fake_complete)
+    monkeypatch.setattr(model_client, "call", fake_call)
     monkeypatch.setattr(curator.ws, "broadcast", lambda msg: anyio.sleep(0))
 
     # 1) --tenant owner --apply --summarize-inline must keep media_view=True and write MEDIA_VERSION (23)
@@ -1345,3 +1349,14 @@ def test_p2_same_matter_no_chain_merge_and_part0_drops_stale_highlights(store):
     applied = curator.apply_decision(c, dec, None, OK_TRACE)
     assert applied["applied"] is True
     assert "curated_highlights" not in (db.summary(cid) or {}), "stale highlights must not linger on parts[0]"
+
+
+def test_keep_highlights_before_first_summary_does_not_publish(store):
+    rows = make_rows([(0, 35, "S1", "Test question"), (40, 75, "S2", "Test reply")])
+    c = seed_conv("c20260115100000", rows)
+    highlight = dict(kind="short_delivery_call", summary="Delivery", confidence=0.9, to=rows[1]["start"])
+    highlight["from"] = rows[0]["start"]
+    result = curator.apply_decision(c, {"action": "keep_and_highlight", "highlights": [highlight]}, None, [])
+    assert result["applied"]
+    assert db.summary(c["id"])["curated_highlights"] == [{**highlight, "source": "curator"}]
+    assert db.kv("summary_commit_seq") is None

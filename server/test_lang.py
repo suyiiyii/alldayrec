@@ -9,6 +9,7 @@ import anyio
 import pytest
 from fastapi import HTTPException
 
+from alldayrec import model_client
 from alldayrec import ask
 from alldayrec import db
 from alldayrec import live
@@ -43,8 +44,8 @@ def prompts(monkeypatch) -> dict[str, str]:
     async def fake(msgs, timeout=300, kind=None, **extra):
         seen.append(msgs[0]["content"])
         return {"choices": [{"message": {"content": "[c20261004100000]"}}]} if kind == "ask" else ({}, {})
-    monkeypatch.setattr(summary, "complete", fake)
-    monkeypatch.setattr(summary, "call", fake)
+    monkeypatch.setattr(model_client, "complete", fake)
+    monkeypatch.setattr(model_client, "call", fake)
     anyio.run(recap.make, "2026-10-04")
     anyio.run(profiles.profile, "老王", [], [], [])
     anyio.run(ask.ask, "x", dt.datetime(2026, 10, 4, 12))

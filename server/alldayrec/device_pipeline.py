@@ -399,11 +399,11 @@ async def pipeline(device: str):
                         )
                 st.voiced = [v for v in st.voiced if v["start"] > rec["end"] or (following and v["start"] >= following)]
                 db.insert_conversation(t, rec)
-                db.put_summary({"conversation": rec["id"], "status": "pending", "error": None}, t)
                 if lv and overlaps(lv, rec):
                     db.put_timeline(rec["id"], lv, t)
                     rec["via_live"] = True  # its agent writes the final summary
                     attached = True
+                queue_summary(rec, reason="closed")
             # The first upload after days offline may take this ordinary path, without a late span.
             # A midnight-spanning peer can move the day's single observation to the preceding day.
             affected = {stamp for r in recs if T().memory_capture or r["speech_s"] >= summary.MIN_SPEECH_S
@@ -422,9 +422,6 @@ async def pipeline(device: str):
             live_ends = bool(lv) and (attached or open_view() is None)
             if live_ends:
                 db.put_kv(f"live:{device}", None, t)
-        # Reserve each request before yielding: a rename during a broadcast must supersede this final/live run.
-        for rec in recs:
-            queue_summary(rec)
         if enqueued:
             voiceprint_backfill.notify()
         if hi:
