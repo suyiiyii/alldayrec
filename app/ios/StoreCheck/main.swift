@@ -859,6 +859,28 @@ do {
         Array(repeating: nil, count: 7), "not a piece")
 }
 
+// the pieces that go up as one request (Store.batch)
+do {
+  let b = { (names: [String]) in Store.batch(names.map { URL(fileURLWithPath: "/q/\($0)") }).count }
+  let mic = (0..<40).map { "\(1000 + $0 * 1000)_g6_16000.ogg" }
+  check(b([]), 0, "nothing waiting")
+  check(b(Array(mic.prefix(1))), 1, "one piece")
+  check(b(Array(mic.prefix(7))), 7, "a short backlog")
+  check(b(mic), 30, "at most 30")
+  check(b(["1000_g6_16000.ogg", "1999_g6_16000.ogg", "3000_g6_16000.ogg"]), 3, "starts rounded to a ms")
+  check(b(["1000_g6_16000.ogg", "2300_g6_16000.ogg"]), 1, "a gap: the microphone restarted")
+  check(b(["1000_g6_16000.ogg", "2000_g3_16000.ogg"]), 1, "another gain")
+  check(b(["1000_g6_16000.ogg", "2000_16000.ogg"]), 1, "no gain said")
+  check(b(["1000_g6_16000.ogg", "2000_g6.ogg"]), 1, "cut short by a kill: alone")
+  check(b(["1000_g6.ogg", "2000_g6_16000.ogg"]), 1, "nothing joins one cut short")
+  check(b(["1000_16000.aac", "2000_16000.aac"]), 1, "old AAC")
+  check(b(["1000_16000.ogg", "2000_16000.aac"]), 1, "Ogg, then AAC")
+  check(b(["1000_g6_320000.ogg", "21000_g6_320000.ogg"]), 1, "20 s pieces go alone")
+  check(b(["1000_g6_16000.ogg", "2000@LR-P1-0A0B.ogg"]), 1, "another device")
+  check(b(["1000@LR-P1-0A0B.ogg", "2000@LR-P1-0A0B.ogg", "3400@LR-P1-0A0B.ogg"]), 3, "a BLE recorder's: as before")
+  check(b(["2000@LR-P1-0A0B.ogg", "1000@LR-P1-0A0B.ogg"]), 1, "older after newer")
+}
+
 // an upload's answer (UploadAnswer, live-record#328): only the server's own "not audio" drops the pieces
 do {
   let a = { (code: Int, body: String?) in UploadAnswer.of(code, body.map { Data($0.utf8) }) }

@@ -4,8 +4,8 @@ import UIKit
 /// Uploads the .ogg files (.aac from the app before) in start order; a file is archived or deleted once the server has it,
 /// so the directory is the offline queue. What an answer means is UploadAnswer (Store.swift): a 5xx or no answer is tried
 /// again, forever; a piece the server says it cannot decode leaves the queue; any other 4xx stops the uploads with the
-/// queue kept (haltedAt). The BLE recorder's back-to-back pieces waiting together go
-/// as one request, as on Android (each is a whole Ogg stream, so their bytes in a row decode as one): with 1 s pieces
+/// queue kept (haltedAt). Back-to-back pieces waiting together go as one request
+/// (Store.batch), as on Android (each is a whole Ogg stream, so their bytes in a row decode as one): with 1 s pieces
 /// one request per piece cannot keep up when a request takes over a second.
 final class Uploader: Thread {
   private let owner: UploadQueue
@@ -18,6 +18,7 @@ final class Uploader: Thread {
   @Shared private var fails = 0      // in a row, and since when (unix ms)
   var uploadFails: Int { fails }     // the status' uploadFails: for the lock screen's upload warning
   private var failedAt: Int64 = 0
+  private var alone = 0  // pieces still to go one at a time: a batch had one the server cannot decode (this thread only)
   @Shared private var okAt: Int64 = 0  // the last upload the server took (unix ms; 0: none since the launch)
   /// When an answer no retry fixes came (UploadAnswer .auth, .refused; unix ms, 0: none): nothing goes up, the queue
   /// stays, until settings saved in the app or a start clear it (Recorder "account", Recorder.upload, with the server and
@@ -38,19 +39,6 @@ final class Uploader: Thread {
   /// (BeanLink.watched()); monotonic ms that go on while the phone sleeps (systemUptime does not).
   @Shared var watchedUntil: Int64 = 0
   static func monoMs() -> Int64 { Int64(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1_000_000) }
-
-  /// The first pieces of the queue of one BLE recorder that follow each other (a stop or a kill leaves a gap), at most
-  /// 30: one request, one stretch from its first piece's start. Following means later: with what is said now first,
-  /// the backlog after it is older and goes on its own. The microphone's go one at a time, each with its n.
-  private func batch(_ q: [URL]) -> [URL] {
-    guard let d = Store.piece(q[0])?.device else { return [q[0]] }
-    var out = [q[0]]
-    for f in q.dropFirst() {
-      guard out.count < 30, let p = Store.piece(f), p.device == d, (1...1500).contains(p.start - Store.piece(out.last!)!.start) else { break }
-      out.append(f)
-    }
-    return out
-  }
 
   static func files(_ dir: URL) -> [URL] {
     ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
@@ -86,14 +74,14 @@ final class Uploader: Thread {
     let q = all.filter(ahead) + all.filter { !ahead($0) }
     ends(q)
     guard let f = q.first, let p = Store.piece(f) else { Thread.sleep(forTimeInterval: 1); return }
-    let b = batch(q)
+    let b = alone > 0 ? [f] : Store.batch(q)
     // the hold with every upload while there is one: the server lets go when an upload comes without it
     let hold = p.device.flatMap(owner.hold).map { "&hold=\($0)" } ?? ""
     do {
       var got: Data?
       let body = try b.reduce(Data()) { $0 + (try Data(contentsOf: $1)) }
       guard target == account else { return }  // signed out or switched during queue or file I/O
-      let code = try post(account, "/api/chunks?device=\(enc(p.device ?? device))&start=\(p.start)" + (p.n.map { "&n=\($0)" } ?? "") + hold
+      let code = try post(account, "/api/chunks?device=\(enc(p.device ?? device))&start=\(p.start)" + (p.n == nil ? "" : "&n=\(b.reduce(0) { $0 + (Store.piece($1)?.n ?? 0) })") + hold
                           + (p.gainDb.map { String(format: "&capture_gain_db=%g", $0) } ?? "")
                           + owner.glanceQuery,
                           body, f.pathExtension == "ogg" ? "audio/ogg" : "audio/aac",
@@ -120,7 +108,9 @@ final class Uploader: Thread {
         }
         fails = 0
         b.forEach(keep); sent += b.count
+        alone = max(0, alone - 1)
         if #available(iOS 17.0, *) { Glance.requestTick() }
+      case .badAudio where b.count > 1: alone = b.count  // one bad piece must not take the others along
       case .badAudio:  // the server keeps the bytes (recordings/rejected/); this phone says it lost them
         let bytes = b.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
         DeviceLog.app(p.device ?? device, "upload_rejected", "服务端无法解码 \(b.count) 块（起于 \(Recorder.clock(p.start))，\(bytes / 1024) KB），已丢弃",
@@ -131,6 +121,7 @@ final class Uploader: Thread {
           u.set(Array(Set((u.stringArray(forKey: k) ?? []) + b.compactMap { Store.piece($0).map { "\($0.start)" } })), forKey: k)
         }
         b.forEach { try? FileManager.default.removeItem(at: $0) }; note = ["code": "rejected"]
+        alone = max(0, alone - 1)
         if #available(iOS 17.0, *) { Glance.requestTick() }
       case .auth, .refused:  // not the server's "not audio": a proxy's, a token's; the pieces stay
         haltedAt = Recorder.now()
