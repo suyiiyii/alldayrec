@@ -222,6 +222,21 @@ class DiagnosticSummaryInput {
 class DiagnosticBuilder {
   DiagnosticBuilder._();
 
+  /// Precise HTTP 401/403 and API key auth failure matcher.
+  /// Avoids false positives from ports (`:4010`), PIDs (`pid=403`), timestamps (`04:01`),
+  /// or byte counts (`403 bytes`).
+  static final RegExp upstreamAuthErrorPattern = RegExp(
+    r'\b(?:http(?:/\d(?:\.\d)?)?|status(?:[_\s]+code)?|http[_\s]+status)\s*[:=]?\s*(?:401|403)\b'
+    r'|\bclient\s+error\s+[\x27"]?(?:401|403)\b'
+    r'|\b401\s+unauthorized\b'
+    r'|\b403\s+forbidden\b'
+    r'|\b(?:incorrect|invalid)\s+api\s+key\b',
+    caseSensitive: false,
+  );
+
+  static bool isUpstreamAuthError(String text) =>
+      upstreamAuthErrorPattern.hasMatch(text);
+
   /// Allowlist patterns for diagnostic events included in "复制给 AI Agent".
   /// Raw arbitrary server stdout/stderr lines are NEVER emitted verbatim; only
   /// launcher lifecycle events and recognized safe diagnostic classes are emitted.
@@ -237,7 +252,10 @@ class DiagnosticBuilder {
     if (lower.contains('ffmpeg is not on path')) {
       return '[diag] missing_ffmpeg: ffmpeg executable not found on PATH';
     }
-    if (lower.contains('address already in use') || lower.contains('errno 48')) {
+    if (lower.contains('address already in use') ||
+        lower.contains('errno 48') ||
+        lower.contains('winerror 10048') ||
+        lower.contains('only one usage of each socket address')) {
       return '[diag] port_in_use: local server port is already bound';
     }
     if (lower.contains('not set:')) {
@@ -245,10 +263,7 @@ class DiagnosticBuilder {
       final vars = match?.group(1)?.trim() ?? 'required env vars';
       return '[diag] missing_config: not set: $vars';
     }
-    if (lower.contains('incorrect api key') ||
-        lower.contains('invalid api key') ||
-        lower.contains('401') ||
-        lower.contains('403')) {
+    if (isUpstreamAuthError(safe)) {
       return '[diag] auth_error: upstream API rejected credentials (401/403)';
     }
     if (lower.contains('connection refused') ||

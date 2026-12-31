@@ -54,24 +54,12 @@ class MacOsDesktopHost extends DesktopHost {
   }
 
   TrayAction? _parseTrayAction(String? value) {
-    switch (value) {
-      case 'openWindow':
-        return TrayAction.openWindow;
-      case 'openWeb':
-        return TrayAction.openWeb;
-      case 'connectPhone':
-        return TrayAction.connectPhone;
-      case 'toggleService':
-        return TrayAction.toggleService;
-      case 'openLogs':
-        return TrayAction.openLogs;
-      case 'checkUpdates':
-        return TrayAction.checkUpdates;
-      case 'quit':
-        return TrayAction.quit;
-      default:
-        return null;
+    for (final candidate in TrayAction.values) {
+      if (candidate.name == value) {
+        return candidate;
+      }
     }
+    return null;
   }
 
   PairingNotificationAction? _parseNotificationAction(String? value) {

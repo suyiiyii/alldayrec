@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import '../models/launcher_models.dart';
@@ -25,6 +26,7 @@ class LauncherController extends ChangeNotifier {
     this.launcherVersion = '0.1.0',
     this.statusPollInterval = const Duration(seconds: 2),
     this.autoStartServerOnInit = false,
+    this.copyToClipboard,
   }) {
     supervisor.addListener(_onChildChanged);
     pairingController.addListener(_onChildChanged);
@@ -40,6 +42,7 @@ class LauncherController extends ChangeNotifier {
   final String launcherVersion;
   final Duration statusPollInterval;
   final bool autoStartServerOnInit;
+  final Future<void> Function(String text)? copyToClipboard;
 
   LauncherSettings _settings = const LauncherSettings();
   DesktopRuntimeInfo? _runtimeInfo;
@@ -66,6 +69,7 @@ class LauncherController extends ChangeNotifier {
   bool get initialized => _initialized;
   bool get checkingUpdate => _checkingUpdate;
   bool get applyingUpdate => _applyingUpdate;
+  bool get supportsAutoUpdate => updateManager.supportsAutoInstall;
   UpdateResult? get lastUpdateResult => _lastUpdateResult;
   String? get bannerNotice => _bannerNotice;
 
@@ -148,6 +152,43 @@ class LauncherController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> restartServer() async {
+    if (_applyingUpdate || supervisor.state == ServerRunState.updating) {
+      return;
+    }
+    _bannerNotice = null;
+    if (supervisor.state == ServerRunState.externalRunning) {
+      await supervisor.recheckExternalServer();
+      if (supervisor.state == ServerRunState.externalRunning) {
+        _bannerNotice =
+            '当前 ${_settings.port} 端口上的服务不是由本启动器启动，无法由启动器重启，请从其原启动方式重启。';
+        notifyListeners();
+        return;
+      }
+    }
+    if (supervisor.state.isManagedActive) {
+      await supervisor.stop();
+      if (supervisor.hasStuckProcess) {
+        _bannerNotice = supervisor.failureReason;
+        await _syncPlatformState();
+        notifyListeners();
+        return;
+      }
+      await pairingController.clearAll();
+      _status = const ServerStatusSnapshot();
+    }
+    await startServer();
+  }
+
+  Future<void> copyDiagnosticsToClipboard() async {
+    final prompt = buildDiagnosticPrompt();
+    final writer = copyToClipboard ??
+        ((String text) => Clipboard.setData(ClipboardData(text: text)));
+    await writer(prompt);
+    _bannerNotice = '已复制脱敏诊断摘要，可直接粘贴给 AI Agent。';
+    notifyListeners();
+  }
+
   Future<void> toggleServer() async {
     if (_applyingUpdate || supervisor.state == ServerRunState.updating) {
       return;
@@ -202,6 +243,7 @@ class LauncherController extends ChangeNotifier {
       _settings = _settings.copyWith(autoStart: enabled);
       await settingsStore.save(_settings);
       _bannerNotice = null;
+      await _syncTrayOnly();
     } catch (e) {
       _bannerNotice = '更新开机启动设置失败：$e';
     }
@@ -273,9 +315,24 @@ class LauncherController extends ChangeNotifier {
   }
 
   /// Executes update ONLY after user explicitly confirms in the dialog.
+  /// - Refuses before stopping the server when the platform has no auto-installer (P1-4).
   /// - Refuses hot-copying DB when an external 8770 server is running (P1-3).
   /// - Guarantees supervisor NEVER remains trapped in `updating` on failure (P1-1).
   Future<UpdateResult> applyConfirmedUpdate(ReleaseInfo release) async {
+    if (!updateManager.supportsAutoInstall) {
+      final unsupported = UpdateResult(
+        outcome: UpdateOutcome.failed,
+        currentVersion: launcherVersion,
+        targetVersion: release.version,
+        release: release,
+        message: '当前平台暂不支持应用内自动更新，请点击「打开 GitHub Release」手动下载安装（当前服务未中断）。',
+      );
+      _lastUpdateResult = unsupported;
+      _bannerNotice = unsupported.message;
+      notifyListeners();
+      return unsupported;
+    }
+
     if (supervisor.state == ServerRunState.externalRunning) {
       final blocked = UpdateResult(
         outcome: UpdateOutcome.failed,
@@ -393,11 +450,20 @@ class LauncherController extends ChangeNotifier {
       case TrayAction.toggleService:
         unawaited(toggleServer());
         break;
+      case TrayAction.restartService:
+        unawaited(restartServer());
+        break;
       case TrayAction.openLogs:
         onRequestOpenLogs?.call();
         break;
+      case TrayAction.copyDiagnostics:
+        unawaited(copyDiagnosticsToClipboard());
+        break;
       case TrayAction.checkUpdates:
         onRequestCheckUpdates?.call();
+        break;
+      case TrayAction.toggleAutoStart:
+        unawaited(setAutoStart(!_settings.autoStart));
         break;
       case TrayAction.quit:
         unawaited(quitLauncher());
@@ -432,6 +498,7 @@ class LauncherController extends ChangeNotifier {
         pendingRecordings: _status.pendingRecordings ?? 0,
         pendingPairings: pairingController.requests.length,
         canStart: supervisor.state.canStart,
+        autoStartEnabled: _settings.autoStart,
       ),
     );
   }

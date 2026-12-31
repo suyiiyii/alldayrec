@@ -49,12 +49,14 @@ class ProcessLaunchSpec {
     required this.arguments,
     required this.environment,
     this.workingDirectory,
+    this.includeParentEnvironment = true,
   });
 
   final String executable;
   final List<String> arguments;
   final Map<String, String> environment;
   final String? workingDirectory;
+  final bool includeParentEnvironment;
 }
 
 abstract interface class ProcessLauncher {
@@ -69,6 +71,7 @@ class IoProcessLauncher implements ProcessLauncher {
       spec.arguments,
       workingDirectory: spec.workingDirectory,
       environment: spec.environment,
+      includeParentEnvironment: spec.includeParentEnvironment,
     );
     return IoManagedProcess(proc);
   }
@@ -102,39 +105,135 @@ class FfmpegResolution {
 class ServerCommandResolver {
   ServerCommandResolver({
     this.bundledServerPath = '',
+    this.bundledPythonPath = '',
     this.bundledFfmpegPath = '',
     this.fileExists,
+    this.dirExists,
     this.whichLookup,
-  });
+    bool? isWindows,
+    Map<String, String>? environment,
+  })  : _isWindows = isWindows ?? Platform.isWindows,
+        _environment = environment;
 
   final String bundledServerPath;
+  final String bundledPythonPath;
   final String bundledFfmpegPath;
   final bool Function(String path)? fileExists;
+  final bool Function(String path)? dirExists;
   final String? Function(String executable)? whichLookup;
+  final bool _isWindows;
+  final Map<String, String>? _environment;
+
+  p.Context get _path => _isWindows ? p.windows : p.posix;
+
+  Map<String, String> get _baseEnv => _environment ?? Platform.environment;
 
   bool _exists(String path) {
     if (path.isEmpty) return false;
     return (fileExists ?? (String f) => File(f).existsSync())(path);
   }
 
+  bool _directoryExists(String path) {
+    if (path.isEmpty) return false;
+    return (dirExists ?? (String d) => Directory(d).existsSync())(path);
+  }
+
+  String? _envValue(Map<String, String> env, String name) {
+    if (!_isWindows) return env[name];
+    final direct = env[name];
+    if (direct != null) return direct;
+    final lower = name.toLowerCase();
+    for (final entry in env.entries) {
+      if (entry.key.toLowerCase() == lower) return entry.value;
+    }
+    return null;
+  }
+
+  void _removeEnvIgnoreCase(Map<String, String> env, String name) {
+    final lower = name.toLowerCase();
+    env.removeWhere((key, _) => key.toLowerCase() == lower);
+  }
+
+  void _prependPath(Map<String, String> env, String dir) {
+    if (dir.isEmpty) return;
+    final sep = _isWindows ? ';' : ':';
+    String pathKey = 'PATH';
+    if (_isWindows) {
+      for (final key in env.keys) {
+        if (key.toLowerCase() == 'path') {
+          pathKey = key;
+          break;
+        }
+      }
+    }
+    final current = env[pathKey] ?? '';
+    env[pathKey] = current.isEmpty ? dir : '$dir$sep$current';
+  }
+
   String? _which(String name) {
     if (whichLookup != null) return whichLookup!(name);
-    final envPath = Platform.environment['PATH'] ?? '';
-    final sep = Platform.isWindows ? ';' : ':';
+    final env = _baseEnv;
+    final envPath = _envValue(env, 'PATH') ?? '';
+    final sep = _isWindows ? ';' : ':';
     final candidates = <String>[
       ...envPath.split(sep).where((e) => e.isNotEmpty),
-      if (Platform.isMacOS) p.join('/', 'opt', 'homebrew', 'bin'),
-      if (Platform.isMacOS) '/usr/local/bin',
-      if (Platform.isMacOS)
-        p.join(Platform.environment['HOME'] ?? '', '.local', 'bin'),
+      if (!_isWindows && Platform.isMacOS) p.posix.join('/', 'opt', 'homebrew', 'bin'),
+      if (!_isWindows && Platform.isMacOS) '/usr/local/bin',
+      if (!_isWindows && Platform.isMacOS)
+        p.posix.join(_envValue(env, 'HOME') ?? '', '.local', 'bin'),
+      if (_isWindows && (_envValue(env, 'USERPROFILE') ?? '').isNotEmpty)
+        p.windows.join(_envValue(env, 'USERPROFILE')!, '.local', 'bin'),
+      if (_isWindows && (_envValue(env, 'LOCALAPPDATA') ?? '').isNotEmpty)
+        p.windows.join(
+          _envValue(env, 'LOCALAPPDATA')!,
+          'Programs',
+          'AllDayRec',
+          'server',
+          'python',
+        ),
     ];
+    final binaryName = _isWindows && !name.toLowerCase().endsWith('.exe')
+        ? '$name.exe'
+        : name;
     for (final dir in candidates) {
-      final candidate = p.join(dir, Platform.isWindows ? '$name.exe' : name);
-      if (File(candidate).existsSync()) {
+      final candidate = _path.join(dir, binaryName);
+      if (_exists(candidate)) {
         return candidate;
       }
     }
     return null;
+  }
+
+  /// Splits a custom command line into an argv list without invoking a shell.
+  /// Supports double-quoted paths containing spaces (e.g. `"C:\Program Files\...\python.exe" -m alldayrec`).
+  static List<String> splitCommandLine(String command) {
+    final result = <String>[];
+    final current = StringBuffer();
+    var inQuotes = false;
+    var hasToken = false;
+
+    for (var i = 0; i < command.length; i++) {
+      final ch = command[i];
+      if (ch == '"') {
+        inQuotes = !inQuotes;
+        hasToken = true;
+        continue;
+      }
+      if (!inQuotes && (ch == ' ' || ch == '\t')) {
+        if (hasToken) {
+          result.add(current.toString());
+          current.clear();
+          hasToken = false;
+        }
+        continue;
+      }
+      current.write(ch);
+      hasToken = true;
+    }
+    if (hasToken) {
+      result.add(current.toString());
+    }
+    return result;
   }
 
   FfmpegResolution resolveFfmpeg() {
@@ -156,37 +255,112 @@ class ServerCommandResolver {
     return const FfmpegResolution(available: false, source: 'missing');
   }
 
+  bool _isPythonExecutable(String path) {
+    final base = _path.basename(path).toLowerCase();
+    return base == 'python.exe' ||
+        base == 'pythonw.exe' ||
+        base == 'python' ||
+        base == 'python3';
+  }
+
+  ProcessLaunchSpec _buildPythonLaunchSpec({
+    required String pythonExe,
+    required int port,
+    required Map<String, String> env,
+  }) {
+    env['PYTHONDONTWRITEBYTECODE'] = '1';
+    env['PYTHONUTF8'] = '1';
+    env['PYTHONIOENCODING'] = 'utf-8';
+    env['PYTHONNOUSERSITE'] = '1';
+
+    final parentDir = _path.dirname(pythonExe);
+    final parentName = _path.basename(parentDir).toLowerCase();
+    var isolateParentEnv = false;
+    if (parentName == 'python') {
+      // Relocatable standalone Windows bundle: server\python\python.exe + server\site-packages
+      // Strictly strip any parent-inherited VIRTUAL_ENV/PYTHONPATH/PYTHONHOME
+      // and disable parent env merging so host venvs cannot pollute the bundle.
+      isolateParentEnv = true;
+      _removeEnvIgnoreCase(env, 'VIRTUAL_ENV');
+      _removeEnvIgnoreCase(env, 'PYTHONPATH');
+      _removeEnvIgnoreCase(env, 'PYTHONHOME');
+
+      env['PYTHONHOME'] = parentDir;
+      _prependPath(env, parentDir);
+
+      final sitePackages = _path.join(_path.dirname(parentDir), 'site-packages');
+      if (_directoryExists(sitePackages)) {
+        env['PYTHONPATH'] = sitePackages;
+      }
+    } else if (parentName == 'scripts' || parentName == 'bin') {
+      final venvDir = _path.dirname(parentDir);
+      env['VIRTUAL_ENV'] = venvDir;
+      _prependPath(env, parentDir);
+
+      final siblingPythonHome = _path.join(_path.dirname(venvDir), 'python');
+      if (_directoryExists(siblingPythonHome)) {
+        env['PYTHONHOME'] = siblingPythonHome;
+        _prependPath(env, siblingPythonHome);
+      }
+    }
+
+    return ProcessLaunchSpec(
+      executable: pythonExe,
+      arguments: <String>['-m', 'alldayrec', '--port', '$port'],
+      environment: env,
+      includeParentEnvironment: !isolateParentEnv,
+    );
+  }
+
   ProcessLaunchSpec resolveServerSpec({
     required int port,
     required String dataDir,
     String? customCommand,
   }) {
-    final env = Map<String, String>.from(Platform.environment);
+    final env = Map<String, String>.from(_baseEnv);
     env['DATA_DIR'] = dataDir;
     env['PORT'] = '$port';
+    env['PYTHONDONTWRITEBYTECODE'] = '1';
+    if (_isWindows) {
+      env['PYTHONUTF8'] = '1';
+      env['PYTHONIOENCODING'] = 'utf-8';
+    }
 
     final ffmpeg = resolveFfmpeg();
     if (ffmpeg.binaryPath != null) {
-      final ffmpegDir = p.dirname(ffmpeg.binaryPath!);
-      final sep = Platform.isWindows ? ';' : ':';
-      final currentPath = env['PATH'] ?? '';
-      env['PATH'] =
-          currentPath.isEmpty ? ffmpegDir : '$ffmpegDir$sep$currentPath';
+      _prependPath(env, _path.dirname(ffmpeg.binaryPath!));
     }
 
     if (customCommand != null && customCommand.trim().isNotEmpty) {
-      final parts = customCommand.trim().split(RegExp(r'\s+'));
-      return ProcessLaunchSpec(
-        executable: parts.first,
-        arguments: [...parts.skip(1), '--port', '$port'],
-        environment: env,
+      final parts = splitCommandLine(customCommand.trim());
+      if (parts.isNotEmpty) {
+        return ProcessLaunchSpec(
+          executable: parts.first,
+          arguments: <String>[...parts.skip(1), '--port', '$port'],
+          environment: env,
+        );
+      }
+    }
+
+    if (_exists(bundledPythonPath)) {
+      return _buildPythonLaunchSpec(
+        pythonExe: bundledPythonPath,
+        port: port,
+        env: env,
       );
     }
 
     if (_exists(bundledServerPath)) {
+      if (_isPythonExecutable(bundledServerPath)) {
+        return _buildPythonLaunchSpec(
+          pythonExe: bundledServerPath,
+          port: port,
+          env: env,
+        );
+      }
       return ProcessLaunchSpec(
         executable: bundledServerPath,
-        arguments: ['--port', '$port'],
+        arguments: <String>['--port', '$port'],
         environment: env,
       );
     }
@@ -195,15 +369,15 @@ class ServerCommandResolver {
     if (installed != null) {
       return ProcessLaunchSpec(
         executable: installed,
-        arguments: ['--port', '$port'],
+        arguments: <String>['--port', '$port'],
         environment: env,
       );
     }
 
-    final uvx = _which('uvx') ?? 'uvx';
+    final uvx = _which('uvx') ?? (_isWindows ? 'uvx.exe' : 'uvx');
     return ProcessLaunchSpec(
       executable: uvx,
-      arguments: ['alldayrec', '--port', '$port'],
+      arguments: <String>['alldayrec', '--port', '$port'],
       environment: env,
     );
   }
@@ -212,6 +386,8 @@ class ServerCommandResolver {
 typedef HealthProbeFn = Future<ServerHealthStatus> Function(int port);
 typedef BoolHealthCheckFn = Future<bool> Function(int port);
 typedef NowFn = DateTime Function();
+typedef ProcessStartedHook = Future<bool> Function(int pid);
+typedef ProcessTreeTerminateHook = Future<bool> Function(int pid, {bool force});
 
 /// Manages the local AllDayRec backend process:
 /// - Port 8770 conflict detection (never launches a duplicate process)
@@ -235,8 +411,12 @@ class ServerSupervisor extends ChangeNotifier {
     this.stableRunThreshold = const Duration(seconds: 60),
     this.healthPollInterval = const Duration(milliseconds: 300),
     this.gracefulStopTimeout = const Duration(seconds: 12),
+    this.forceStopTimeout = const Duration(seconds: 2),
     this.maxLogLines = 500,
     this.maxLogFileBytes = 2 * 1024 * 1024,
+    this.onProcessStarted,
+    this.requireProcessAttachment = false,
+    this.terminateProcessTree,
     NowFn? now,
     File? logFile,
   })  : assert(
@@ -266,8 +446,12 @@ class ServerSupervisor extends ChangeNotifier {
   final Duration stableRunThreshold;
   final Duration healthPollInterval;
   final Duration gracefulStopTimeout;
+  final Duration forceStopTimeout;
   final int maxLogLines;
   final int maxLogFileBytes;
+  final ProcessStartedHook? onProcessStarted;
+  final bool requireProcessAttachment;
+  final ProcessTreeTerminateHook? terminateProcessTree;
 
   String _dataDir;
   int _port;
@@ -275,6 +459,8 @@ class ServerSupervisor extends ChangeNotifier {
 
   ServerRunState _state = ServerRunState.stopped;
   ManagedProcess? _process;
+  Future<ManagedProcess>? _pendingLaunch;
+  bool _treeStopUnverified = false;
   DateTime? _startedAt;
   DateTime? _nextRetryAt;
   int _consecutiveFailures = 0;
@@ -304,6 +490,9 @@ class ServerSupervisor extends ChangeNotifier {
   String? get conflictMessage => _conflictMessage;
   String get logFilePath => _logFile.path;
   int? get pid => _process?.pid;
+  bool get hasStuckProcess =>
+      (_process != null || _treeStopUnverified) &&
+      _state == ServerRunState.failed;
   FfmpegResolution get ffmpegResolution => commandResolver.resolveFfmpeg();
 
   /// One-time setup or login URL parsed from server stdout (kept in memory only, never logged).
@@ -345,6 +534,17 @@ class ServerSupervisor extends ChangeNotifier {
     if (_state == ServerRunState.starting ||
         _state == ServerRunState.running ||
         _state == ServerRunState.setupRequired) {
+      return;
+    }
+    if (_process != null || _treeStopUnverified) {
+      _state = ServerRunState.failed;
+      _failureReason = _process != null
+          ? '上一个服务端进程（PID ${_process!.pid}）尚未退出，已阻止重复启动，请先在任务管理器中确认并结束该进程。'
+          : '上一次托管进程树终止未确认成功，已阻止重复启动，请先在任务管理器中确认并清理残余进程。';
+      _appendLog(
+        '[launcher] refusing to start duplicate server while previous process/tree stop is unverified',
+      );
+      notifyListeners();
       return;
     }
     _restartTimer?.cancel();
@@ -402,9 +602,14 @@ class ServerSupervisor extends ChangeNotifier {
     _appendLog('[launcher] starting server on port $_port via ${spec.executable}');
 
     ManagedProcess proc;
+    final launchFuture = processLauncher.start(spec);
+    _pendingLaunch = launchFuture;
     try {
-      proc = await processLauncher.start(spec);
+      proc = await launchFuture;
     } catch (_) {
+      if (identical(_pendingLaunch, launchFuture)) {
+        _pendingLaunch = null;
+      }
       _handleUnexpectedExit(
         gen,
         exitCode: -1,
@@ -412,9 +617,16 @@ class ServerSupervisor extends ChangeNotifier {
       );
       return;
     }
+    if (identical(_pendingLaunch, launchFuture)) {
+      _pendingLaunch = null;
+    }
 
     if (_disposed || gen != _generation || _manualStopRequested) {
-      proc.kill(ProcessSignal.sigterm);
+      // When stop() was requested concurrently, stop() awaits `launchFuture`
+      // and owns verified termination; only dispose() without stop() kills here.
+      if (_disposed && !_manualStopRequested) {
+        proc.kill(ProcessSignal.sigkill);
+      }
       return;
     }
 
@@ -422,7 +634,86 @@ class ServerSupervisor extends ChangeNotifier {
     _startedAt = _now();
     _attachProcessStreams(proc);
 
+    // Observe early exit during async OS Job Object attachment so a crash-on-boot
+    // is diagnosed normally instead of misreported as an OS binding error.
+    var exitedDuringAttach = false;
+    int? earlyExitCode;
+    unawaited(
+      proc.exitCode.then((code) {
+        exitedDuringAttach = true;
+        earlyExitCode = code;
+      }),
+    );
+
+    if (onProcessStarted != null) {
+      var attached = false;
+      try {
+        attached = await onProcessStarted!(proc.pid);
+      } catch (_) {
+        attached = false;
+      }
+
+      if (_disposed || gen != _generation || _manualStopRequested) {
+        if (!exitedDuringAttach) {
+          if (attached && terminateProcessTree != null) {
+            try {
+              await terminateProcessTree!(proc.pid, force: true);
+            } catch (_) {}
+          }
+          proc.kill(ProcessSignal.sigkill);
+        }
+        return;
+      }
+
+      if (exitedDuringAttach) {
+        _handleUnexpectedExit(gen, exitCode: earlyExitCode ?? -1);
+        return;
+      }
+
+      if (!attached && requireProcessAttachment) {
+        // Fail closed: never leave an unmanaged server process running outside
+        // the Windows Job Object (would risk orphan python.exe on crash/quit).
+        _generation += 1;
+        _appendLog(
+          '[launcher] failed to attach server process (pid=${proc.pid}) to OS job object; terminating process and aborting start',
+        );
+        proc.kill(ProcessSignal.sigkill);
+        var abortedCleanly = false;
+        try {
+          await proc.exitCode.timeout(forceStopTimeout);
+          abortedCleanly = true;
+        } on TimeoutException {
+          abortedCleanly = false;
+        }
+        _clearLogSubs();
+        _startedAt = null;
+        _state = ServerRunState.failed;
+        _nextRetryAt = null;
+        if (abortedCleanly) {
+          _process = null;
+          _failureReason = '无法将服务端进程绑定到 Windows Job Object，已立即终止进程以防止孤儿进程。';
+        } else {
+          _failureReason =
+              '无法将服务端进程绑定到 Windows Job Object，且终止进程（PID ${proc.pid}）超时，请在任务管理器中检查并结束该进程。';
+          unawaited(
+            proc.exitCode.then((_) {
+              if (!_disposed && identical(_process, proc)) {
+                _process = null;
+                notifyListeners();
+              }
+            }),
+          );
+        }
+        notifyListeners();
+        return;
+      }
+    }
+
     // Watch unexpected exit asynchronously.
+    if (exitedDuringAttach) {
+      _handleUnexpectedExit(gen, exitCode: earlyExitCode ?? -1);
+      return;
+    }
     unawaited(
       proc.exitCode.then((code) {
         _handleUnexpectedExit(gen, exitCode: code);
@@ -437,6 +728,14 @@ class ServerSupervisor extends ChangeNotifier {
 
   void _startHealthMonitor(int gen) {
     _healthMonitorTimer?.cancel();
+    _healthMonitorTimer = null;
+    if (_disposed ||
+        gen != _generation ||
+        _manualStopRequested ||
+        (_state != ServerRunState.starting &&
+            _state != ServerRunState.setupRequired)) {
+      return;
+    }
     _healthMonitorTimer = Timer.periodic(healthPollInterval, (_) {
       if (_disposed || gen != _generation || _manualStopRequested) {
         _healthMonitorTimer?.cancel();
@@ -621,13 +920,13 @@ class ServerSupervisor extends ChangeNotifier {
           ? '缺少必要配置变量：$vars。'
           : '缺少必要的 API Key 或模型配置。';
     }
-    if (lower.contains('address already in use') || lower.contains('errno 48')) {
+    if (lower.contains('address already in use') ||
+        lower.contains('errno 48') ||
+        lower.contains('winerror 10048') ||
+        lower.contains('only one usage of each socket address')) {
       return '端口 $_port 已被占用。';
     }
-    if (lower.contains('incorrect api key') ||
-        lower.contains('invalid api key') ||
-        lower.contains('401') ||
-        lower.contains('403')) {
+    if (DiagnosticBuilder.isUpstreamAuthError(recent)) {
       return '上游 API 鉴权失败（401/403），请检查 API Key 配置。';
     }
     if (lower.contains('chmod 600 required')) {
@@ -653,9 +952,20 @@ class ServerSupervisor extends ChangeNotifier {
     _nextRetryAt = null;
     _generation += 1;
 
-    final proc = _process;
+    var proc = _process;
+    if (proc == null && _pendingLaunch != null) {
+      final inflight = _pendingLaunch!;
+      try {
+        proc = await inflight;
+        _process = proc;
+      } catch (_) {
+        proc = null;
+      }
+    }
     if (proc == null) {
-      if (_state != ServerRunState.externalRunning) {
+      if (_treeStopUnverified) {
+        _state = ServerRunState.failed;
+      } else if (_state != ServerRunState.externalRunning) {
         _state = ServerRunState.stopped;
         _startedAt = null;
       }
@@ -664,19 +974,102 @@ class ServerSupervisor extends ChangeNotifier {
     }
 
     _appendLog('[launcher] stopping server process (pid=${proc.pid})');
-    proc.kill(ProcessSignal.sigterm);
-    try {
-      await proc.exitCode.timeout(gracefulStopTimeout);
-    } on TimeoutException {
-      _appendLog('[launcher] server did not exit in time; sending SIGKILL');
-      proc.kill(ProcessSignal.sigkill);
+    var exited = false;
+    var treeConfirmed = true;
+    if (terminateProcessTree != null) {
+      var softSent = false;
       try {
-        await proc.exitCode.timeout(const Duration(seconds: 2));
+        softSent = await terminateProcessTree!(proc.pid, force: false);
       } catch (_) {}
+      if (softSent) {
+        try {
+          await proc.exitCode.timeout(gracefulStopTimeout);
+          exited = true;
+        } on TimeoutException {
+          exited = false;
+        }
+      }
+      if (!exited) {
+        _appendLog('[launcher] terminating managed server process tree (pid=${proc.pid})');
+        var forceOk = false;
+        try {
+          forceOk = await terminateProcessTree!(proc.pid, force: true);
+        } catch (_) {
+          forceOk = false;
+        }
+        treeConfirmed = forceOk;
+        if (!forceOk) {
+          _appendLog(
+            '[launcher] native process-tree termination failed (pid=${proc.pid}); trying direct root kill without marking tree clean',
+          );
+          proc.kill(ProcessSignal.sigkill);
+        }
+        try {
+          await proc.exitCode.timeout(forceStopTimeout);
+          exited = true;
+        } on TimeoutException {
+          exited = false;
+        }
+      }
+    } else {
+      proc.kill(ProcessSignal.sigterm);
+      try {
+        await proc.exitCode.timeout(gracefulStopTimeout);
+        exited = true;
+      } on TimeoutException {
+        _appendLog('[launcher] server did not exit in time; sending SIGKILL');
+        proc.kill(ProcessSignal.sigkill);
+        try {
+          await proc.exitCode.timeout(forceStopTimeout);
+          exited = true;
+        } on TimeoutException {
+          exited = false;
+        }
+      }
+    }
+
+    if (!exited || !treeConfirmed) {
+      // Fail closed: never falsely report `stopped` when either root exit timed
+      // out or Job Object process-tree termination was not confirmed.
+      _state = ServerRunState.failed;
+      if (!treeConfirmed) {
+        _treeStopUnverified = true;
+      }
+      _failureReason = !exited
+          ? '停止服务端进程失败或超时（PID ${proc.pid} 仍未退出），已阻止重复启动，请在任务管理器中确认并结束该进程。'
+          : '托管进程树终止未确认成功（PID ${proc.pid}），为防止孤儿进程残留已阻止重启，请在任务管理器中确认并清理残余进程。';
+      _appendLog(
+        '[launcher] failed to verify server stop (pid=${proc.pid}, exited=$exited, treeConfirmed=$treeConfirmed); refusing to report stopped',
+      );
+      if (exited) {
+        _clearLogSubs();
+        _process = null;
+        _startedAt = null;
+      } else {
+        unawaited(
+          proc.exitCode.then((_) {
+            if (!_disposed && identical(_process, proc)) {
+              _clearLogSubs();
+              _process = null;
+              _startedAt = null;
+              if (_manualStopRequested &&
+                  !_treeStopUnverified &&
+                  _state == ServerRunState.failed) {
+                _state = ServerRunState.stopped;
+                _failureReason = null;
+              }
+              notifyListeners();
+            }
+          }),
+        );
+      }
+      notifyListeners();
+      return;
     }
 
     _clearLogSubs();
     _process = null;
+    _treeStopUnverified = false;
     _startedAt = null;
     _state = ServerRunState.stopped;
     notifyListeners();

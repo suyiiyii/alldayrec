@@ -428,6 +428,8 @@ class UpdateManager {
   final Duration healthCheckTimeout;
   final Duration healthCheckInterval;
 
+  bool get supportsAutoInstall => installer != null;
+
   static String _detectHostArch() {
     final ver = Platform.version.toLowerCase();
     if (ver.contains('arm64') || ver.contains('aarch64')) return 'arm64';

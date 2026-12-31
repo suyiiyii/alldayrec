@@ -6,8 +6,11 @@ enum TrayAction {
   openWeb,
   connectPhone,
   toggleService,
+  restartService,
   openLogs,
+  copyDiagnostics,
   checkUpdates,
+  toggleAutoStart,
   quit,
 }
 
@@ -36,6 +39,7 @@ class TraySnapshot {
     required this.pendingRecordings,
     required this.pendingPairings,
     required this.canStart,
+    this.autoStartEnabled = false,
   });
 
   /// Machine-readable status key: stopped | starting | running | externalRunning
@@ -46,6 +50,7 @@ class TraySnapshot {
   final int pendingRecordings;
   final int pendingPairings;
   final bool canStart;
+  final bool autoStartEnabled;
 
   Map<String, Object> toMap() => {
         'status': statusKey,
@@ -54,6 +59,7 @@ class TraySnapshot {
         'pendingRecordings': pendingRecordings,
         'pendingPairings': pendingPairings,
         'canStart': canStart,
+        'autoStartEnabled': autoStartEnabled,
       };
 }
 
@@ -127,6 +133,17 @@ abstract class DesktopHost
         SleepInhibitorHost,
         NotificationHost,
         SystemShellHost {
+  /// Optional OS-level process supervision hook (e.g. Windows Job Object
+  /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to prevent orphan server processes.
+  Future<bool> attachManagedProcess(int pid) async => false;
+
+  /// Optional OS-level alive check (e.g. Win32 `OpenProcess` / `tasklist`).
+  Future<bool> isProcessAlive(int pid) async => false;
+
+  /// Optional OS-level process tree termination (e.g. Win32 Job Object / `taskkill /T`).
+  Future<bool> terminateManagedProcessTree(int pid, {bool force = false}) async =>
+      false;
+
   Future<DesktopRuntimeInfo> getRuntimeInfo();
   Future<void> dispose();
 }

@@ -160,6 +160,7 @@ class LauncherSettingsStore {
     final tmp = File('${settingsFile.path}.tmp');
     await tmp.writeAsString(
       const JsonEncoder.withIndent('  ').convert(settings.toJson()),
+      flush: true,
     );
     await tmp.rename(settingsFile.path);
   }

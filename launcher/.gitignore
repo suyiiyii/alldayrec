@@ -43,5 +43,9 @@ dist/
 *.dmg
 *.zip
 *.tar.gz
+*.exe
+*.msi
+*.dll
+*.pdb
 **/Resources/bin/ffmpeg
 **/Resources/bin/ffmpeg.exe

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -305,6 +307,7 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
                   key: Key('pairing-code-${req.id}'),
                   style: theme.textTheme.headlineSmall?.copyWith(
                     fontFamily: 'Menlo',
+                    fontFamilyFallback: const ['Consolas', 'Courier New', 'monospace'],
                     fontWeight: FontWeight.w700,
                     letterSpacing: 3,
                   ),
@@ -729,11 +732,15 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
   }
 
   Widget _buildFooter(ThemeData theme, LauncherController ctrl) {
+    final isWindows =
+        ctrl.runtimeInfo?.platform == 'windows' || Platform.isWindows;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text(
-          '关闭窗口后启动器会留在顶部菜单栏，后台服务继续运行；仅在菜单栏或此处选择「退出」时才停止服务。',
+          isWindows
+              ? '关闭窗口后启动器会缩到系统托盘，后台服务继续运行；仅在托盘菜单或此处选择「退出」时才停止服务。'
+              : '关闭窗口后启动器会留在顶部菜单栏，后台服务继续运行；仅在菜单栏或此处选择「退出」时才停止服务。',
           style: theme.textTheme.bodySmall?.copyWith(
             color: theme.colorScheme.onSurfaceVariant,
           ),
