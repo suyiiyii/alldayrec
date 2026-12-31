@@ -5,7 +5,7 @@ description: "Privacy notice for self-hosted AllDayRec apps (iOS and Android, in
 
 # AllDayRec privacy notice (self-hosted)
 
-This notice covers AllDayRec for iOS and Android connected to a self-hosted server: **builds compiled from the public repository**, and **version 1.9.0 and later from the Apple App Store and Google Play**. First effective December 5, 2026. Revised December 31, 2026. Features vary by version; the sections below apply only to the features you use.
+This notice covers AllDayRec for iOS and Android connected to a self-hosted server: **builds compiled from the public repository**, and **version 1.9.0 and later from the Apple App Store and Google Play**. First effective December 5, 2026. Revised January 1, 2027. Features vary by version; the sections below apply only to the features you use.
 
 From 1.9.0, the app store versions connect only to self-hosted servers. They have no official cloud account and send no crash or diagnostic reports. They are published by the developer listed on the app store page, which also gives contact details. Earlier app store versions are covered by the privacy policy their publisher provided.
 
@@ -35,7 +35,7 @@ When you change the server address, change the token, or scan a new sign-in QR c
 
 ## No usage statistics or crash reports
 
-The app has no code that reports usage or crashes. It sends no usage data to the project's authors, the publisher or any third-party diagnostic service. For the Android QR scanner, see “Other data transfers” below.
+The app has no code that reports usage or crashes. It sends no usage data to the project's authors, the publisher or any third-party diagnostic service. Sign-in QR codes are decoded on your phone.
 
 The app's own logs go only to the server you connect to, so that you can look into problems yourself.
 
@@ -51,7 +51,6 @@ Deleting the app does not erase copies already received by your self-hosted serv
 
 ## Other data transfers
 
-- **Android QR scanner**: On Android, Google ML Kit scans sign-in QR codes on the device. According to Google’s disclosure, this component sends device and app information, an installation ID, scanner configuration, feature versions and events, input/output sizes, performance metrics, and error codes to Google over an encrypted connection for diagnostics and usage analytics. See Google’s [ML Kit data disclosure](https://developers.google.com/ml-kit/android-data-disclosure). The iOS app does not use this component.
 - **External links**: Opening the privacy notice or documentation takes you to the corresponding documentation site or GitHub in your system browser.
 - **Report-an-answer email**: The web UI shows “Report this answer” only in builds that set `LR_REPORT_EMAIL`. App store versions set it; public source builds leave it empty by default. The action opens your mail client pre-filled with the question and the first 500 characters of the answer for you to edit, send or cancel.
 
