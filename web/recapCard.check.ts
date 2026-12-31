@@ -58,6 +58,15 @@ try {
     assert.equal((bare.match(/<details/g) ?? []).length, 1, "no nested empty recap shell");
     assert.ok(bare.includes("21:15") && !bare.includes("10:00"), bare);
     assert.match(bare, /<details[^>]*\bopen\b/, bare);
+    // what the day lacks: said under the card with either title, nothing when the server knows of none
+    assert.ok(!bare.includes('class="missing"'), bare);
+    for (const headline of ["", "Plan agreed"]) {
+      const lacking = await render(RecapCard, {
+        recap: { ...base, headline, missing: { mic_s: 1080, pending_s: 720, sending: true } },
+      });
+      assert.equal(lacking.split('class="missing"').length - 1, 1, lacking);
+      assert.ok(lacking.includes("18") && lacking.includes("12") && lacking.includes(t("recapCard.missingSending")), lacking);
+    }
     // with an LLM recap: the header keeps the count and the directory toggle is count-free
     const full = (
       await render(RecapCard, {

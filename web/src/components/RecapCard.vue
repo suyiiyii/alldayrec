@@ -28,6 +28,18 @@ const autoLine = computed(() => {
   ];
   return parts.filter(Boolean).join(" · ");
 });
+// what of that day is not in here, outside the card's folding: a recap that looks whole may not be
+const missing = computed(() => {
+  const m = props.recap.missing;
+  const min = (s: number) => t("common.min", { n: Math.round(s / 60) });
+  return [
+    m?.mic_s && t("recapCard.missingMic", { time: min(m.mic_s) }),
+    m?.pending_s && t("recapCard.missingPending", { time: min(m.pending_s) }),
+    m?.sending && t("recapCard.missingSending"),
+  ]
+    .filter(Boolean)
+    .join(t("recapCard.missingSep"));
+});
 const when = computed(() =>
   props.recap.date === shiftDay(deviceToday(), -1)
     ? t("recapCard.yesterday")
@@ -115,9 +127,23 @@ const when = computed(() =>
       </li>
     </ul>
   </details>
+  <RouterLink v-if="missing" class="missing" to="/progress">
+    <Icon name="alert-circle" :size="16" /><span>{{ t("recapCard.missing", { what: missing }) }}</span>
+  </RouterLink>
 </template>
 
 <style scoped>
+.missing {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-1);
+  min-height: 44px;
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  color: var(--muted);
+  text-decoration: none;
+}
 /* the browser's ▼ is bigger and blacker than the line it opens: a small chevron that turns instead */
 summary {
   cursor: pointer;

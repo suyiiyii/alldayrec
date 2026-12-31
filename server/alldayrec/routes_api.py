@@ -593,7 +593,7 @@ async def recap_get(date: str = "", start: From = None, to: str | None = None):
     (closed) and, on yesterday's, how many of mine are due today (due). Always carries the day's light L1 index
     (conversations and their topics, from conversations + summaries), even on a day without an LLM recap yet, when the
     answer is the directory alone. Each highlight gets the sentence time it rests on (derived from its conversation's
-    topics/decisions, else its start)."""
+    topics/decisions, else its start). missing, for a day over: what of it the server knows is not in (recap.missing)."""
     clock = account_time.clock()
     if date or start is not None or to is not None:
         date, lo, hi = tp.bounds(date, start, to)
@@ -666,6 +666,8 @@ async def recap_get(date: str = "", start: From = None, to: str | None = None):
                     h["participants"] = c["participants"]
                     h["at"] = recap.highlight_at(h.get("text") or "", s, c)
     r["index"] = index
+    if date and db.ms(hi) <= time.time() * 1000:  # a day over: what its recap lacks
+        r["missing"] = await anyio.to_thread.run_sync(recap.missing, lo, hi, limiter=threads.DB)
     return r
 
 

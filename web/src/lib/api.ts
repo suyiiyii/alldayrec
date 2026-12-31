@@ -568,6 +568,13 @@ export interface RecapIndexEntry extends LocalTimes {
   participants: string[];
   topics: RecapTopic[];
 }
+// seconds no device recorded while a phone's microphone heard nothing; seconds here not transcribed yet; a phone still
+// sends older audio of that day
+export interface RecapMissing {
+  mic_s?: number;
+  pending_s?: number;
+  sending?: boolean;
+}
 export interface Recap {
   date: string;
   conversations: number;
@@ -576,6 +583,7 @@ export interface Recap {
   todos: TodoView[];
   people: { who: string; note: string }[];
   auto?: { closed: number; due: number }; // todos closed automatically that day, mine due the day after
+  missing?: RecapMissing | null; // what of the day it cannot have, as far as the server knows
   index?: RecapIndexEntry[]; // the day's directory; also there on a day without an LLM recap yet (headline empty)
 }
 // One of my todos with where it came from (server db.todo_view): GET /api/todos/due, a recap's todos
