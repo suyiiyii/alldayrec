@@ -102,7 +102,7 @@ APPROTECT：`n4` 显式打开 `CONFIG_NRF_APPROTECT_USE_UICR`（NCS 2.7 的默�
 
 ### CTRL 命令号分配与保留范围
 
-`CTRL` 特征（`7c3e0002-…`，定义见 `src/lr_store.h` 与 `src/lr_store.c`）的首字节为命令号 `op`，带回复的命令在 `CTRL` Notify 上按 `op | 0x80` 返回首字节。为与长期冻结的手机 App 通用扩展命令通道严格对齐（完整协议见 [`docs/PROTOCOLS.md`](../../docs/PROTOCOLS.md)），命令号空间作如下硬划分：
+`CTRL` 特征（`7c3e0002-…`，定义见 `src/lr_store.h` 与 `src/lr_store.c`）的首字节为命令号 `op`。既有命令的 `CTRL` Notify 回复多按 `op | 0x80` 返回首字节，其中 `0x01` LIST 例外（逐条回 `0x81`，结束帧回 `0x80`，见 `src/lr_store.c:985–989`）；**通用扩展保留区 `0x40–0x5F` 统一约定按 `op | 0x80`（即 `0xC0–0xDF`）返回回复首字节**。为与长期冻结的手机 App 通用扩展命令通道严格对齐（完整协议见 [`docs/PROTOCOLS.md`](../../docs/PROTOCOLS.md)），命令号空间作如下硬划分：
 
 | 范围 | 用途 | 通用命令通道策略 |
 |---|---|---|

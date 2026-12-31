@@ -4,7 +4,7 @@
 > 1. **本地发现、身份验真与局域网/Tailscale 直连配对**（对应电脑版服务端与手机自动发现连接）；
 > 2. **长期冻结 App 预留扩展机制**（`/api/client-config` 动态入口与更新提示、WebView JS Bridge、BLE 命名放宽、未知设备状态透传与自制 LR 板通用命令通道）。
 >
-> 通用安全红线见 [SECURITY.md](SECURITY.md)，工程品味见 [DESIGN.md](DESIGN.md)，模块边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。本文以仓库 `main` 现行代码为基线编写，不改动既有已发布接口的语义。
+> 通用安全红线见 [SECURITY.md](SECURITY.md)，工程品味见 [DESIGN.md](DESIGN.md)，模块边界见 [ARCHITECTURE.md](ARCHITECTURE.md)。本文以仓库 `main` 现行代码为基线编写，不改动既有已发布接口的语义；其中 §1.2 与 §1.3 的 3 条未认证局域网直连配对端点属于拟新增的 `docs/SECURITY.md` §2.1 受限公开端点例外，服务端实施时须同步更新 `docs/SECURITY.md`、`server/test_routes_snapshot.py` 与 `server/test_isolation.py`。
 
 ## 0. 演进与兼容性总则
 
@@ -51,7 +51,7 @@
 
 #### 端点：`POST /api/pair/verify`
 
-- **认证**：公开端点（不要求 Bearer / Cookie），按来源 IP 限流（建议每分钟 ≤ 20 次），仅允许直连私网 / Tailscale / 回环来源且无代理转发头（同 §1.3 访问限制）。
+- **认证**：拟新增的 `docs/SECURITY.md` §2.1 受限公开端点例外（不要求 Bearer / Cookie），按来源 IP 限流（建议每分钟 ≤ 20 次），仅允许直连私网 / Tailscale / 回环来源且无代理转发头（同 §1.3 访问限制；服务端落地时须同步覆盖 `server/test_routes_snapshot.py` 与 `server/test_isolation.py`）。
 - **请求体（`application/json`）**：
 
 ```json
@@ -101,11 +101,11 @@
 
 #### 安全接入前提（默认保守）
 
-1. **公网默认关闭**：直连配对功能仅在明确开启（例如桌面启动器/向导开启局域网访问或配置开关启用）时生效；公网托管/反代部署默认关闭，所有公开配对端点返回 `403`。
-2. **仅接受直连私网 / Tailscale / 回环来源**：按真实 TCP 对端地址（`request.client.host`，IPv4-mapped IPv6 先解包为 IPv4）判定，允许范围复用 `server/alldayrec/addresses.py` 的局域网与 Tailscale 定义：
-   - RFC 1918 私网 IPv4（`addresses.LAN`）；
-   - RFC 6598 Tailscale CGNAT IPv4（`addresses.TAILSCALE`，`100.64/10`）与 Tailscale IPv6 ULA（`fd7a:115c:a1e0::/48`）；
-   - RFC 3927 IPv4 链路本地与 IPv6 链路本地（`fe80::/10`）及 IPv6 ULA（`fc00::/7`）；
+1. **公网默认关闭（受限公开端点例外）**：`POST /api/pair/request`、`GET /api/pair/status/{request_id}` 与 §1.2 的 `POST /api/pair/verify` 属于拟新增的 `docs/SECURITY.md` §2.1 公开端点例外（须在服务端实现时同步更新 `docs/SECURITY.md`、路由快照与隔离测试）。直连配对功能仅在明确开启（例如桌面启动器/向导开启局域网访问或配置开关启用）时生效；公网托管/反代部署默认关闭，所有公开配对端点返回 `403`。
+2. **仅接受直连私网 / Tailscale / 回环来源**：按真实 TCP 对端地址（`request.client.host`，IPv4-mapped IPv6 先解包为 IPv4）判定。其中 IPv4 私网与 Tailscale 段沿用 `server/alldayrec/addresses.py` 现有常量，其余链路本地、IPv6 与 IPv4-mapped IPv6 判定为本次**新增规则**（当前 `addresses.py` 仅处理 IPv4 `LAN`/`TAILSCALE` 且过滤链路本地，服务端实现时须在 `addresses.py` 或配对网络校验模块中同步扩展）：
+   - RFC 1918 私网 IPv4（沿用 `addresses.LAN`）；
+   - RFC 6598 Tailscale CGNAT IPv4（沿用 `addresses.TAILSCALE`，`100.64/10`）与新增 Tailscale IPv6 ULA（`fd7a:115c:a1e0::/48`）；
+   - 新增 RFC 3927 IPv4 链路本地、IPv6 链路本地（`fe80::/10`）及 IPv6 ULA（`fc00::/7`）；
    - 本机回环（`127.0.0.1`、`::1`）。
    - 其他公网地址一律返回 `403`。
 3. **默认拒绝代理请求**：只要请求携带任意代理转发头（`X-Forwarded-For`、`Forwarded`、`X-Real-IP`、`CF-Connecting-IP`、`True-Client-IP`、`Via`），或 `addresses.proxied(...)` 判定经过反代，一律返回 `403`。
@@ -124,12 +124,12 @@
 
 | 方法与路径 | 鉴权与网络限制 | 说明 |
 |---|---|---|
-| `POST /api/pair/request` | 公开；仅私网/Tailscale/回环、拒代理头、限流 | 手机发起连接请求，获得 `request_id`、`poll_secret` 与 6 位核对码 `code` |
-| `GET /api/pair/status/{request_id}` | 公开；须带请求头 `X-Pair-Secret: <poll_secret>`；仅私网/Tailscale/回环、拒代理头 | 手机轮询审批结果；首次获批返回 `token` 后立即转为 `consumed` |
+| `POST /api/pair/request` | 公开（拟增 `SECURITY.md` 例外）；仅私网/Tailscale/回环、拒代理头、限流 | 手机发起连接请求，获得 `request_id`、`poll_secret` 与 6 位核对码 `code` |
+| `GET /api/pair/status/{request_id}` | 公开（拟增 `SECURITY.md` 例外）；须带请求头 `X-Pair-Secret: <poll_secret>`；仅私网/Tailscale/回环、拒代理头 | 手机轮询审批结果；首次获批返回 `token` 后立即转为 `consumed` |
 | `GET /api/pair/requests` | **必须已认证**（Web Cookie / Bearer Token / 本机启动器授权） | 桌面启动器、已登录 Web 页、CLI 拉取当前 `pending` 列表 |
 | `POST /api/pair/requests/{request_id}/approve` | **必须已认证** | 批准配对并绑定批准者租户 token；可选传 `{"code": "482913"}` 二次核对 |
 | `POST /api/pair/requests/{request_id}/reject` | **必须已认证** | 拒绝配对 |
-| `POST /api/pair/verify` | 公开；仅私网/Tailscale/回环、拒代理头、限流 | 换 IP 自动找回时的 HMAC 身份证明（见 §1.2） |
+| `POST /api/pair/verify` | 公开（拟增 `SECURITY.md` 例外）；仅私网/Tailscale/回环、拒代理头、限流 | 换 IP 自动找回时的 HMAC 身份证明（见 §1.2） |
 
 **`POST /api/pair/request` 请求 / 响应**：
 
@@ -204,7 +204,7 @@
   - 其他未单列语言默认回退英文地址。
 - **二维码格式向后兼容**：
   - 保持现有格式不变：`<server>/?token=<url-encoded-token>`（见 `web/src/pages/Connect.vue` 与 `app/lib/qr_scan_page.dart` 的 `parseSignInQr`）。
-  - 协议限定 `http` 或 `https`，保留可选路径前缀，去掉末尾 `/`，`token` 参数允许为空字符串（仅限回环无认证模式）。
+  - 协议限定 `http` 或 `https`，保留可选路径前缀（如 `https://example.com/alldayrec`），去掉末尾 `/`，`token` 参数允许为空字符串（仅限回环无认证模式）。后续 §2.2 与 §3.4 的页面导航拼接必须保留该服务器子路径前缀。
   - 未来如在二维码 URL 追加可选查询参数（如 `server_id`），不得改动 `token` 参数名和路径结构，确保旧版 App `parseSignInQr` 照常解析，实现「新 App ↔ 旧服务端」与「旧 App ↔ 新服务端」双通。
 
 ---
@@ -220,7 +220,7 @@
   "slice": {
     "foreground": 1,
     "background": 20,
-    "screen_off": 60,
+    "screenOff": 60,
     "watched": false
   },
   "client_perf": false,
@@ -232,7 +232,7 @@
 
 ```json
 {
-  "slice": { "foreground": 1, "background": 20, "screen_off": 60, "watched": false },
+  "slice": { "foreground": 1, "background": 20, "screenOff": 60, "watched": false },
   "client_perf": false,
   "web_views": ["records", "language", "saved", "devices"],
   "server_id": "<server-id>",
@@ -276,11 +276,13 @@
 
 - **推荐内置图标名集**（App 映射到内置矢量图标，其余一律回退默认图标）：
   `link`、`tune`、`settings`、`sparkles`、`calendar`、`mic`、`devices`、`folder`、`info`、`shield`、`download`、`bell`、`search`、`star`、`help`、`history`、`bolt`、`terminal`。
-- **`path` 安全校验（硬红线）**：
+- **`path` 安全校验与子路径拼接（硬红线）**：
   1. 必须以单个 `/` 开头，且**不能**以 `//` 开头；
-  2. 禁止包含协议方案（如 `http:`、`https:`、`javascript:`、`data:`、`file:`）、反斜杠 `\`、空白控制字符或换行符；
+  2. 禁止包含协议方案（如 `http:`、`https:`、`javascript:`、`data:`、`file:`）、反斜杠 `\`、路径穿越段（如 `/../`）、空白控制字符或换行符；
   3. 允许同源查询串与锚点（如 `/me?view=saved`、`/connect#ai`）；
-  4. 解析为 `Uri.parse(currentServerOrigin).resolve(path)` 后，必须二次校验其 `scheme`、`host`、`port` 与当前已连接服务器完全一致（`sameOrigin`）；
+  4. **区分「导航拼接」与「同源校验」**：
+     - **导航拼接（保留服务器子路径）**：将已规范化（去掉末尾 `/`）的 `settings.server` 与 `path` 直接拼接为 `target = "$normalizedServer$path"`（例如 `https://example.com/alldayrec` + `/digest` → `https://example.com/alldayrec/digest`），**不得**使用 `Uri.parse(server).resolve(path)` 覆盖掉原有的子路径前缀；
+     - **同源校验**：对规范化解析后的 `target` 调用 `sameOrigin(target, settings.server)`（沿用 `app/lib/home.dart:79–83` 语义：同 `host` + 同 `scheme`/`port`，含单向 `http://H` → `https://H` 在 443 或原端口的升级例外），且确认解析后的 `target.path` 仍以 `serverUri.path` 前缀开头；
   5. 任何不合法条目**单条静默丢弃**；每组渲染上限建议为 20 条。
 
 ### 2.3 应用更新提示：`app_update_notice`
@@ -338,7 +340,7 @@
 
 ### 3.3 严格同源校验与非目标
 
-- **同源红线**：App 每次收到 `AllDayRecBridge` 消息时，**必须**同步验证主文档 `sameOrigin(await controller.currentUrl(), settings.server)` 且该 WebView 处于活动状态；第三方网站、外跳页面、`about:blank` 或非当前已连接服务器的页面一律静默拒绝（`untrusted_origin`，不执行任何原生动作，不回传设备状态）。
+- **同源红线**：App 每次收到 `AllDayRecBridge` 消息时，**必须**同步验证主文档 `sameOrigin(await controller.currentUrl(), settings.server)` 且该 WebView 处于活动状态。同源判定**明确沿用** `app/lib/home.dart:79–83` 的 `sameOrigin` 语义（要求 `host` 完全一致，且同 `scheme`/`port` 或满足配置为 `http://H` 而页面跳转至 `https://H`（443 或同端口）的单向 HTTPS 升级例外；禁止反向降级、跨主机或跨端口）。若用户配置了服务器子路径前缀（如 `/alldayrec`），须额外确认当前文档路径位于该前缀下。第三方网站、外跳页面、`about:blank` 或非当前已连接服务器的页面一律静默拒绝（`untrusted_origin`，不执行任何原生动作，不回传设备状态）。
 - **明确不做**：**不做整屏 Web 兜底/接管模式**。App 保留原生底部标签栏、「我的」、录音控制与设置框架。
 
 ### 3.4 支持的方法定义
@@ -442,28 +444,32 @@
 
 ## 4. BLE 硬件命名规则放宽
 
-### 4.1 现状与问题
+### 4.1 现状、问题与固件 31 字节广播前提
 
 当前代码假设型号段不含连字符（`LR-[A-Z0-9]+`），只能匹配 `LR-P3-XXXX`、`LR-N6-XXXX`，会过滤掉型号内部含连字符的名称（如 `LR-N6-2022-XXXX`）。固件端命名逻辑位于 `firmware/devkit/src/transport.c`（`lr_set_name`）：将 `CONFIG_LR_NAME_PREFIX` 与芯片身份地址末两字节大写十六进制拼接为 `<model>-<4位HEX>`；广播包携带型号短名，扫描响应携带完整名。
+
+- **固件 31 B 传统广播包前提（重要）**：实盘核对 `firmware/devkit/src/transport.c:235–239`，`bt_ad[]` 中 Flags（3 B）与 128-bit 服务 UUID（18 B）已占 21 B，传统 BLE 广播包（上限 31 B）扣除 2 B AD 头后，**仅余最多 8 字节**给 `BT_DATA_NAME_SHORTENED`。因此 10 字节型号名（如 `LR-N6-2022`）无法直接塞入当前 `bt_ad`——固件上板使用长型号名时，须约定**广播包放 ≤ 8 字节缩写（如 `LR-N6`），扫描响应放完整名（如 `LR-N6-2022-XXXX`）**。**单改 App 端正则不自动保证固件把长型号名直接写入 `CONFIG_LR_NAME_PREFIX` 即可正常广播。**
 
 ### 4.2 放宽后的统一正则与 4 处实现位置
 
 - **放宽后的自制 LR 完整名正则**：`^LR-[A-Z0-9]+(?:-[A-Z0-9]+)*-[0-9A-F]{4}$`
 - **放宽后的自制 LR 型号短名正则**：`^LR-[A-Z0-9]+(?:-[A-Z0-9]+)*$`
-- **关键歧义消解（`LR-N6-2022` 陷阱）**：
-  型号内部末尾段本身可能是 4 位十六进制字符（例如 `LR-N6-2022` 中的 `2022` 正好满足 `[0-9A-F]{4}`）。若仅按 `isFull` 优先取第一个命中项，会把广播短名 `LR-N6-2022` 误判为完整名，从而漏拼 `-XXXX` 或忽略扫描响应中的 `LR-N6-2022-A1B2`。实现必须按以下规则消解：
+- **关键歧义消解与防误合并/防误绑定原则（`LR-N6-2022` 陷阱）**：
+  型号内部末尾段本身可能是 4 位十六进制字符（例如 `LR-N6-2022` 中的 `2022` 正好满足 `[0-9A-F]{4}`），甚至极端情况下某台设备的蓝牙地址后缀也恰巧为 `2022`（完整名 `LR-N6-2022-2022`）。**统一原则：已确认完整名优先；歧义未消除时按外设唯一标识分行，暂不按名合并、暂不按名绑定。**
   - **Android（`Ble.kt`）**：拥有真实 BLE 地址末两字节后缀 `addrSuffix = address.takeLast(5).replace(":", "").uppercase()`。在 `fullName(names, address)` 中：
-    1. 优先选出匹配完整名正则**且以 `-$addrSuffix` 结尾**的名称（直接命中 `LR-N6-2022-A1B2`）；
-    2. 否则，从匹配短名正则的候选里取最长项并拼接 `-$addrSuffix`（当仅收到广播 `LR-N6-2022` 时正确拼出 `LR-N6-2022-A1B2`）；
-    3. 仅在无合法地址后缀时回退取匹配完整名正则的最长项。
-  - **iOS（`Ble.swift`）**：无 MAC 地址；在 `name(names)` 中不再用 `first(where: isFull)`，而是从所有匹配完整名正则的候选中取**最长**者（当广播名 `LR-N6-2022` 与完整名 `LR-N6-2022-A1B2` 同在 `names` 中时，完整名必胜），否则回退取匹配短名正则的最长项。
+    1. 若扫描响应已到达（完整名字段明确存在），优先采用扫描响应中的完整名；
+    2. 否则，优先选出匹配完整名正则**且以 `-$addrSuffix` 结尾**的候选；注意若同时存在更长的匹配项（例如 `LR-N6-2022-2022` 与 `LR-N6-2022`），取**最长**项以避免地址后缀恰为 `2022` 时截断；
+    3. 若仅收到无扫描响应的广播短名且不以 `-$addrSuffix` 结尾，按短名拼接 `-$addrSuffix`（如 `LR-N6-2022` → `LR-N6-2022-A1B2`）；
+    4. 若该短名末段恰与 `addrSuffix` 相同而尚无扫描响应证实，标记为「完整名未确认（`fullNameConfirmed = false`）」。
+  - **iOS（`Ble.swift`）**：无 MAC 地址；在 `name(names)` 中从所有匹配完整名正则的候选中取**最长**者（当广播名 `LR-N6-2022` 与完整名 `LR-N6-2022-A1B2` 同在 `names` 中时，完整名必胜），否则回退取匹配短名正则的最长项。当仅收到可能与型号段撞车的 4 位 hex 结尾广播名且尚未收到扫描响应完整名时，同样保留 `fullNameConfirmed = false`。
+  - **扫描列表合并与绑定（`add_recorder_page.dart` 等）**：`mergeNearby` 仅在设备已确认完整名（`fullNameConfirmed` 为真，或单段型号已带 4 位 hex 尾号）时才允许按 `name` 跨扫描合并行；**歧义未消除（未拿到扫描响应确认完整名）时，必须按外设唯一标识（Android MAC / iOS `peripheral.identifier`）独立成行，且暂不按名发起绑定**，防止不同硬件误合并或绑定错名。
 
 | # | 文件路径（`main` 基线位置） | 现状正则 | 目标规则 |
 |---|---|---|---|
-| 1 | `app/android/app/src/main/kotlin/com/suyiiyii/live_record/Ble.kt`（`fullName`，约 68/74 行） | `LR-[A-Z0-9]+-[0-9A-F]{4}` 与 `LR-[A-Z0-9]+` | 放宽为多段连字符正则，并在 `fullName(names, address)` 中按 `-$addrSuffix` 消解歧义 |
-| 2 | `app/ios/Runner/Ble.swift`（`isFull` / `name`，约 23/27 行） | `^LR-[A-Z0-9]+-[0-9A-F]{4}$` 与 `^LR-[A-Z0-9]+$` | 放宽为多段连字符正则，候选集合取最长匹配项 |
+| 1 | `app/android/app/src/main/kotlin/com/suyiiyii/live_record/Ble.kt`（`fullName`，约 68/74 行） | `LR-[A-Z0-9]+-[0-9A-F]{4}` 与 `LR-[A-Z0-9]+` | 放宽为多段连字符正则，按扫描响应优先 + `-$addrSuffix` 最长匹配消解歧义 |
+| 2 | `app/ios/Runner/Ble.swift`（`isFull` / `name`，约 23/27 行） | `^LR-[A-Z0-9]+-[0-9A-F]{4}$` 与 `^LR-[A-Z0-9]+$` | 放宽为多段连字符正则，候选集合取最长匹配项并在未收到扫描响应前标记歧义 |
 | 3 | `app/lib/find_recorders_page.dart`（`isOwnRecorderName`，约 16 行） | `^LR-[A-Z0-9]+(-[0-9A-F]{4})?$` | 改为 `^LR-[A-Z0-9]+(?:-[A-Z0-9]+)*$`（继续排除 `D3200-*`） |
-| 4 | `app/lib/add_recorder_page.dart`（`mergeNearby`，约 23 行） | `^(LR-[A-Z0-9]+|D3200)-[0-9A-F]{4}$` | 改为 `^(LR-[A-Z0-9]+(?:-[A-Z0-9]+)*|D3200)-[0-9A-F]{4}$` |
+| 4 | `app/lib/add_recorder_page.dart`（`mergeNearby`，约 23 行） | `^(LR-[A-Z0-9]+|D3200)-[0-9A-F]{4}$` | 改为 `^(LR-[A-Z0-9]+(?:-[A-Z0-9]+)*|D3200)-[0-9A-F]{4}$`，且仅在完整名已确认时按名合并，未确认时按外设标识分行 |
 
 所有既有单段型号（如 `LR-X1-XXXX`、`LR-P3-XXXX`、`LR-N4-XXXX`、`LR-N5S-XXXX`、`LR-R2C-XXXX`、`D3200-XXXX`）均保持 100% 兼容。
 
@@ -531,15 +537,38 @@
      - `true`：写入后等待 `CTRL` Notify 首字节等于 `op | 0x80`（`0xC0–0xDF`）的单帧回复；回复最大长度 **244 字节**（含首字节回复码），以标准 Base64 返回 `reply_b64`。
    - `timeout_ms`：默认 **10000 ms（10 秒）**，客户端硬夹紧至 **`[1000, 30000]` ms**；超时返回 `timeout`，及时清理挂起状态不卡死后续同步。
    - 单设备同时仅允许一条通用命令在途，并发第二条返回 `busy`。
-7. **幂等防重（`command_id`）**：
+7. **幂等防重（`command_id`）与超时登记时机**：
    - 每条命令必填 `command_id`（`^[A-Za-z0-9._:-]{8,64}$`）。
+   - **登记时机（硬规则）**：客户端必须在 **BLE ATT 写入确认（收到 ATT Write Response，或帧已实际交给蓝牙栈发出）的瞬间**即将该 `command_id` 持久化记入防重表（初始态 `sent_unknown`，收到合法回复后更新为 `ok` 并可缓存回复元数据）；前置校验失败（如 `opcode_forbidden`、`device_not_connected`）或用户点击「取消」时未发生 BLE 写入，不记为已下发。
    - 客户端按账号/服务器隔离维护近期已执行 `command_id` 去重表（至少保留最近 200 条或 24 小时）：
-     - 已成功下发执行过的 `command_id` 再次到达时，**绝不二次写入 BLE**，返回 `duplicate_command` 或带 `"deduplicated": true` 的缓存结果；
+     - 已收到回复（`ok`）的同 `command_id` 再次到达时，**绝不二次写入 BLE**，返回 `duplicate_command`（或带 `"deduplicated": true` 的缓存结果）；
+     - 若上次写入已确认但等待回复超时（`sent_unknown`），随后同 `command_id` 重试到达时，**同样绝不二次写入 BLE**，返回 `duplicate_command` 且明确标明「命令已发出、执行结果未知」（如 `message` 说明及可选状态 `sent_unknown`），由上层先核查设备状态，确需再操作则生成新的 `command_id`；
      - 仍在执行中的同 `command_id` 返回 `busy`；
      - 用户点击「取消」时未真正写入设备，服务端重试须生成新的 `command_id`。
 8. **全量审计写入设备日志（`POST /api/device-log`）**：
-   - 每次调用（成功、取消、拦截、未连接、超时、去重或错误）均向该设备写一条 App 侧事件日志（`src: "app"`，`data.kind: "device_command"`），包含：
-     `command_id`、`op`（如 `"0x40"`）、`kind`（生效后的 `"confirm" | "silent"`）、`payload_len`、`outcome`（`"ok" | "cancelled" | "rejected_opcode" | "not_connected" | "not_supported" | "timeout" | "duplicate" | "busy" | "error"`）、`reply_len`（可选）、`duration_ms`、`error`（可选短码）。不记录原始 payload 内容。
+   - 沿用现有 `DeviceLog.kt` / `DeviceLog.swift` 规范：**`src` 必须使用安装级唯一标识 `"app:<install_id>"`**（严禁写死 `"app"`，以免多台手机上报时因 `(device, src, seq)` 主键冲突互相覆盖），`seq` 使用本安装单调递增毫秒时间戳（跨重启单调增）。
+   - 每次调用（成功、取消、拦截、未连接、超时、去重或错误）均向 `POST /api/device-log?device=<url-encoded-device>` 上报 JSON 数组中的一条事件，`data.kind` 固定为 `"device_command"`，**命令类别字段命名为 `data.command_kind`**（`"confirm" | "silent"`，绝不与 `data.kind` 重名冲突），附带 `command_id`、`op`（如 `"0x40"`）、`payload_len`、`outcome`（`"ok" | "cancelled" | "rejected_opcode" | "not_connected" | "not_supported" | "timeout" | "sent_unknown" | "duplicate" | "busy" | "error"`）、`reply_len`（可选）、`duration_ms`、`error`（可选短码）。不记录原始 payload 内容。
+
+   `POST /api/device-log?device=LR-N6-2022-A1B2` 请求体示例：
+   ```json
+   [
+     {
+       "src": "app:a1b2c3d4",
+       "seq": 1798740000123,
+       "at": 1798740000123,
+       "data": {
+         "kind": "device_command",
+         "command_id": "cmd-20270101-0001",
+         "op": "0x40",
+         "command_kind": "confirm",
+         "payload_len": 3,
+         "outcome": "ok",
+         "reply_len": 2,
+         "duration_ms": 142
+       }
+     }
+   ]
+   ```
 
 #### 通用命令请求 / 响应模型
 
@@ -597,6 +626,6 @@
 | 固定跳转页 | 中文 `https://alldayrec.suyiiyii.top/start`；英文 `https://suyiiyii.github.io/alldayrec/en/start` | 二维码保持 `<server>/?token=<token>` 向后兼容 |
 | 动态配置 | `GET /api/client-config` 新增 `server_id`, `server_name`, `me_entries`, `settings_entries`, `app_update_notice` | `path` 严守同源相对路径；缺字段/未知值静默兼容；更新提示可关闭绝不强制退出 |
 | WebView 桥 | `AllDayRecBridge` + `__alldayrecBridgeReply`：`capabilities`, `scan_qr`, `share`, `notify`, `recorder_status`, `device_command` | 先查 `capabilities`；严格同源校验；不做全屏 Web 兜底模式 |
-| BLE 命名 | `Ble.kt`, `Ble.swift`, `find_recorders_page.dart`, `add_recorder_page.dart` | 正则支持多连字符型号（如 `LR-N6-2022-XXXX`）并消解 `2022` 四位十六进制尾段歧义 |
+| BLE 命名 | `Ble.kt`, `Ble.swift`, `find_recorders_page.dart`, `add_recorder_page.dart` | 正则支持多连字符型号（如 `LR-N6-2022-XXXX`）；已确认完整名优先，歧义未消除按外设标识分行且暂不按名绑定；固件长型号名须用广播缩写（≤ 8 B）+ 扫描响应全名 |
 | 未知状态透传 | `POST /api/device-status`：`raw_time_b64`, `time_extra_b64`, `raw_adv_b64`, `adv_extra_b64`, `raw_extra` | 基于 59 B `TIME` 与 3 B `0xFFFF` 基线无损透传 |
-| 通用命令通道 | `device_command` → BLE `CTRL`（`7c3e0002-…`） | 仅放行 `0x40–0x5F`（回复 `0xC0–0xDF`）；硬拦截 `0x01–0x30`；仅限 LR 板禁用于录音豆；`kind` 缺省按 `confirm`；payload ≤ 240 B / reply ≤ 244 B；默认超时 10 s；按 `command_id` 防重；全量写 `device-log` |
+| 通用命令通道 | `device_command` → BLE `CTRL`（`7c3e0002-…`） | 仅放行 `0x40–0x5F`（回复 `0xC0–0xDF`）；硬拦截 `0x01–0x30`；仅限 LR 板禁用于录音豆；`kind` 缺省按 `confirm`；payload ≤ 240 B / reply ≤ 244 B；默认超时 10 s；ATT 写入确认即登记 `command_id` 防重（超时重试返已发送结果未知绝不重发）；全量写 `POST /api/device-log`（`src="app:<id>"` + 单调 `seq` + `data.command_kind`） |
