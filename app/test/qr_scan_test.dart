@@ -3,10 +3,19 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:live_record/l10n/app_localizations_zh.dart';
 import 'package:live_record/qr_scan_page.dart';
+
+class _InterruptedPicker extends ImagePicker {
+  _InterruptedPicker(this.photo);
+  final XFile photo;
+
+  @override
+  Future<LostDataResponse> retrieveLostData() async => LostDataResponse(file: photo, files: [photo]);
+}
 
 void main() {
   test('web URL with the token', () {
@@ -59,6 +68,14 @@ void main() {
     });
   }
 
+  test('discard an interrupted Android selection without decoding it', () async {
+    final dir = await Directory.systemTemp.createTemp('qr_lost');
+    addTearDown(() => dir.delete(recursive: true));
+    final copy = await File('${dir.path}/lost.png').writeAsString('image');
+    await discardLostQrPhotos(_InterruptedPicker(XFile(copy.path)));
+    expect(await copy.exists(), isFalse);
+  });
+
   const app = MaterialApp(
     localizationsDelegates: AppLocalizations.localizationsDelegates,
     supportedLocales: AppLocalizations.supportedLocales,
@@ -72,6 +89,28 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(AppLocalizationsZh().qrCameraUnavailable), findsOneWidget);
     expect(find.text(AppLocalizationsZh().pickFromAlbum), findsOneWidget);
+  });
+
+  testWidgets('resume after enabling camera in Settings checks without asking twice', (tester) async {
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(qr, (call) async {
+      calls.add(call.method);
+      return call.method == 'cameraGranted';
+    });
+    messenger.setMockMethodCallHandler(SystemChannels.platform_views, (call) async {
+      if (call.method != 'create') return null;
+      final camera = MethodChannel('${qr.name}/${call.arguments["id"]}');
+      messenger.setMockMethodCallHandler(camera, (_) async => true);
+      return 1;
+    });
+    await tester.pumpWidget(app);
+    await tester.pumpAndSettle();
+    expect(find.text(AppLocalizationsZh().qrCameraUnavailable), findsOneWidget);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(calls, ['cameraAccess', 'cameraGranted']);
+    expect(find.byType(AndroidView), findsOneWidget);
   });
 
   testWidgets('repeat frames show one hint and a later sign-in pops only once', (tester) async {

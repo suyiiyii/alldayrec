@@ -35,6 +35,9 @@ internal fun registerQrScanner(activity: MainActivity, engine: FlutterEngine, re
     val messenger = engine.dartExecutor.binaryMessenger
     MethodChannel(messenger, QR).setMethodCallHandler { call, result ->
         when (call.method) {
+            "cameraGranted" -> result.success(
+                activity.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            )
             "cameraAccess" -> requestCamera(result)
             "decodePhoto" -> thread {
                 val texts = try {
@@ -138,6 +141,8 @@ private class QrCamera(context: Context, activity: MainActivity, private val cha
                                     if (!disposed) channel.invokeMethod("codes", texts)
                                 }
                             }
+                        } catch (_: Exception) {
+                            // Drop a bad frame without taking the recording service down with the analyzer.
                         } finally {
                             frame.close()
                         }

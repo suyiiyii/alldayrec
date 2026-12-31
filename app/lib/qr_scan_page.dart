@@ -43,12 +43,30 @@ Future<List<String>> decodePickedQr(File copy) async {
   try {
     return await _qr.invokeListMethod<String>('decodePhoto', copy.path) ?? const [];
   } finally {
-    try {
-      await copy.delete();
-    } on FileSystemException {
-      // If unlinking failed, at least clear the sensitive contents.
-      if (await copy.exists()) await copy.writeAsBytes(const []);
-    }
+    await _removeCopy(copy);
+  }
+}
+
+Future<void> _removeCopy(File copy) async {
+  try {
+    await copy.delete();
+  } on FileSystemException {
+    // If unlinking failed, at least clear the sensitive contents.
+    if (await copy.exists()) await copy.writeAsBytes(const []);
+  }
+}
+
+// Android may have destroyed the activity while the picker was open. Never
+// sign in with an abandoned selection or leave its token in the picker cache.
+Future<void> discardLostQrPhotos(ImagePicker picker) async {
+  try {
+    final lost = await picker.retrieveLostData();
+    final paths = {if (lost.file != null) lost.file!.path, ...?lost.files?.map((file) => file.path)};
+    await Future.wait(paths.map((path) => _removeCopy(File(path))));
+  } on PlatformException {
+    // An interrupted picker may have no recoverable result.
+  } on FileSystemException {
+    // Cleanup is best effort if the cache is no longer writable.
   }
 }
 
@@ -59,7 +77,7 @@ class QrScanPage extends StatefulWidget {
   State<QrScanPage> createState() => _QrScanPageState();
 }
 
-class _QrScanPageState extends State<QrScanPage> {
+class _QrScanPageState extends State<QrScanPage> with WidgetsBindingObserver {
   MethodChannel? _camera;
   bool? _available;
   String? _lastRaw;
@@ -69,17 +87,31 @@ class _QrScanPageState extends State<QrScanPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    if (Platform.isAndroid) discardLostQrPhotos(ImagePicker());
     _requestCamera();
   }
 
-  Future<void> _requestCamera() async {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _available != null && !_done) {
+      _requestCamera(checkOnly: true);
+    }
+  }
+
+  Future<void> _requestCamera({bool checkOnly = false}) async {
     var allowed = false;
     try {
-      allowed = await _qr.invokeMethod<bool>('cameraAccess') ?? false;
+      allowed = await _qr.invokeMethod<bool>(checkOnly ? 'cameraGranted' : 'cameraAccess') ?? false;
     } on PlatformException {
       // The album still works without a camera.
     }
-    if (mounted) setState(() => _available = allowed);
+    if (!mounted || allowed == _available) return;
+    if (!allowed) {
+      _camera?.setMethodCallHandler(null);
+      _camera = null;
+    }
+    setState(() => _available = allowed);
   }
 
   Future<void> _start(int id) async {
@@ -97,7 +129,11 @@ class _QrScanPageState extends State<QrScanPage> {
     } on PlatformException {
       // e.g. another app is using the camera.
     }
-    if (!started && mounted) setState(() => _available = false);
+    if (!started && mounted && _camera == channel) {
+      channel.setMethodCallHandler(null);
+      _camera = null;
+      setState(() => _available = false);
+    }
   }
 
   void _accept(List<String> texts, {required bool live}) {
@@ -138,6 +174,7 @@ class _QrScanPageState extends State<QrScanPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _camera?.setMethodCallHandler(null);
     super.dispose();
   }

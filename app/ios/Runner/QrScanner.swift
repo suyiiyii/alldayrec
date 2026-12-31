@@ -13,6 +13,8 @@ final class QrScanner: NSObject, FlutterPlatformViewFactory {
     registrar.register(QrScanner(messenger), withId: qrChannel)
     FlutterMethodChannel(name: qrChannel, binaryMessenger: messenger).setMethodCallHandler { call, reply in
       switch call.method {
+      case "cameraGranted":
+        reply(AVCaptureDevice.authorizationStatus(for: .video) == .authorized)
       case "cameraAccess":
         AVCaptureDevice.requestAccess(for: .video) { allowed in
           DispatchQueue.main.async { reply(allowed) }
@@ -85,28 +87,31 @@ private final class QrCamera: NSObject, FlutterPlatformView, AVCaptureMetadataOu
     channel.setMethodCallHandler { [weak self] call, reply in
       guard call.method == "start" else { reply(FlutterMethodNotImplemented); return }
       guard let self else { reply(false); return }
-      self.queue.async { [weak self] in
-        let running = self?.start() ?? false
-        DispatchQueue.main.async {
-          self?.surface.setNeedsLayout()
-          reply(running)
-        }
+      // Never let the session queue own the platform view, even during startRunning().
+      // The last release must unregister the Flutter handler on the main thread.
+      let output = AVCaptureMetadataOutput()
+      output.setMetadataObjectsDelegate(self, queue: .main)
+      let finished = { [weak self] (running: Bool) in
+        self?.surface.setNeedsLayout()
+        reply(running)
+      }
+      self.queue.async { [session = self.session] in
+        let running = QrCamera.start(session, output)
+        DispatchQueue.main.async { finished(running) }
       }
     }
   }
 
   func view() -> UIView { surface }
 
-  private func start() -> Bool {
+  private static func start(_ session: AVCaptureSession, _ output: AVCaptureMetadataOutput) -> Bool {
     guard let camera = AVCaptureDevice.default(for: .video),
           let input = try? AVCaptureDeviceInput(device: camera), session.canAddInput(input) else { return false }
     session.addInput(input)
-    let output = AVCaptureMetadataOutput()
     guard session.canAddOutput(output) else { return false }
     session.addOutput(output)
     guard output.availableMetadataObjectTypes.contains(.qr) else { return false }
     output.metadataObjectTypes = [.qr]
-    output.setMetadataObjectsDelegate(self, queue: .main)
     session.startRunning()
     return session.isRunning
   }
