@@ -435,6 +435,7 @@ class AllDayRecWidgetActionReceiver : BroadcastReceiver() {
                     putExtra("widgetStart", true)
                     putExtra("expectedSource", "mic")
                     putExtra("expectedSourceGen", expectedSourceGen)
+                    putExtra("expectedClearGen", guard.second)
                     putExtra("device", prefs.getString("device", "phone") ?: "phone")
                     putExtra("source", "mic")
                     putExtra("foreground", prefs.getInt("foreground", 5))

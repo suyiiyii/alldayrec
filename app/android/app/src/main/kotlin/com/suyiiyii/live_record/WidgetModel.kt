@@ -302,18 +302,31 @@ object WidgetSourceGuard {
         prefs.getString(KEY_SOURCE, null) to prefs.getLong(KEY_SOURCE_GEN, 0L)
     }
 
-    /** Atomically validates a start intent against the persisted source/generation and runs [apply]
-     *  while holding the guard lock. Returns `false` if a stale widget start was rejected. */
+    /** Atomically validates a start intent against the persisted source/generation plus the widget
+     *  store's freeze flag and clear generation, and runs [apply] while holding the guard lock.
+     *  Returns `false` if a stale widget start was rejected. */
     fun validateAndApplyStart(
         prefs: SharedPreferences,
         widgetStart: Boolean,
         expectedSource: String?,
         expectedSourceGen: Long,
+        expectedClearGen: Long = -1L,
+        currentClearGen: Long = -1L,
+        frozen: Boolean = false,
         apply: (persistedSource: String?, persistedSourceGen: Long) -> Unit,
     ): Boolean = synchronized(lock) {
         val currentSource = prefs.getString(KEY_SOURCE, null)
         val currentGen = prefs.getLong(KEY_SOURCE_GEN, 0L)
-        if (widgetStart && !allowWidgetStart(expectedSource, expectedSourceGen, currentSource, currentGen)) {
+        if (widgetStart && !allowWidgetStart(
+                intentSource = expectedSource,
+                intentSourceGen = expectedSourceGen,
+                persistedSource = currentSource,
+                persistedSourceGen = currentGen,
+                expectedClearGen = expectedClearGen,
+                currentClearGen = currentClearGen,
+                frozen = frozen,
+            )
+        ) {
             return false
         }
         apply(currentSource, currentGen)
@@ -321,14 +334,19 @@ object WidgetSourceGuard {
     }
 
     /** Validates whether a delayed widget-initiated start intent is still allowed to start
-     *  recording. Rejects any intent whose requested source or source generation disagrees with
-     *  the persisted recording source so a stale `mic` start can never overwrite a `ble` switch. */
+     *  recording. Rejects any intent if the widget store is frozen, if a clear/unfreeze occurred
+     *  (`clearGen` changed), or if source/sourceGen disagrees with the persisted recording source. */
     fun allowWidgetStart(
         intentSource: String?,
         intentSourceGen: Long,
         persistedSource: String?,
         persistedSourceGen: Long,
+        expectedClearGen: Long = -1L,
+        currentClearGen: Long = -1L,
+        frozen: Boolean = false,
     ): Boolean {
+        if (frozen) return false
+        if (expectedClearGen >= 0L && expectedClearGen != currentClearGen) return false
         if (intentSource != "mic" && intentSource != "ble") return false
         if (intentSourceGen >= 0L && intentSourceGen != persistedSourceGen) return false
         if (persistedSource != null && persistedSource != intentSource) return false
@@ -645,6 +663,13 @@ object WidgetSnapshotStore {
 
     @JvmStatic
     fun isFrozen(): Boolean = synchronized(storeLock) { frozen }
+
+    /** Executes [block] under [storeLock] with the current `(frozen, clearGen)` snapshot, preserving
+     *  a consistent `storeLock -> WidgetSourceGuard.lock` acquisition order. */
+    @JvmStatic
+    fun <T> withFreezeState(block: (frozen: Boolean, currentClearGen: Long) -> T): T = synchronized(storeLock) {
+        block(frozen, clearGen)
+    }
 
     @JvmStatic
     fun unfreeze() = synchronized(storeLock) {

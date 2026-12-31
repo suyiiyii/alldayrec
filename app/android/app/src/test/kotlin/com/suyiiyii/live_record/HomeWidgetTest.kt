@@ -214,6 +214,41 @@ class HomeWidgetTest {
         assertFalse(WidgetSourceGuard.allowWidgetStart("mic", 1L, "mic", 2L))
         assertFalse(WidgetSourceGuard.allowWidgetStart("mic", 2L, "ble", 2L))
         assertTrue(WidgetSourceGuard.allowWidgetStart("mic", 2L, "mic", 2L))
+
+        // P1-1: queued widget start rejected if frozen OR if frozen-then-unfrozen (clearGen bumped)
+        assertFalse(
+            WidgetSourceGuard.allowWidgetStart(
+                intentSource = "mic",
+                intentSourceGen = 2L,
+                persistedSource = "mic",
+                persistedSourceGen = 2L,
+                expectedClearGen = 5L,
+                currentClearGen = 6L,
+                frozen = true,
+            ),
+        )
+        assertFalse(
+            WidgetSourceGuard.allowWidgetStart(
+                intentSource = "mic",
+                intentSourceGen = 2L,
+                persistedSource = "mic",
+                persistedSourceGen = 2L,
+                expectedClearGen = 5L,
+                currentClearGen = 7L,
+                frozen = false,
+            ),
+        )
+        assertTrue(
+            WidgetSourceGuard.allowWidgetStart(
+                intentSource = "mic",
+                intentSourceGen = 2L,
+                persistedSource = "mic",
+                persistedSourceGen = 2L,
+                expectedClearGen = 7L,
+                currentClearGen = 7L,
+                frozen = false,
+            ),
+        )
         // P0: unknown/missing source fails closed -> NEVER starts phone mic
         assertEquals(
             WidgetTogglePlan.Reject("sourceUnknown"),

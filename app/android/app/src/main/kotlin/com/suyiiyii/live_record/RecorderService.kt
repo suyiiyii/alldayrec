@@ -342,26 +342,32 @@ class RecorderService : Service() {
         val widgetStart = intent?.getBooleanExtra("widgetStart", false) == true
         val expectedSource = intent?.getStringExtra("expectedSource")
         val expectedGen = intent?.getLongExtra("expectedSourceGen", -1L) ?: -1L
-        val allowed = WidgetSourceGuard.validateAndApplyStart(
-            prefs = prefs,
-            widgetStart = widgetStart,
-            expectedSource = expectedSource,
-            expectedSourceGen = expectedGen,
-        ) { prevSource, prevGen ->
-            if (intent?.extras != null) {
-                val nextSource = intent.getStringExtra("source")
-                val bumpGen = nextSource != null && nextSource != prevSource
-                prefs.edit().apply {
-                    for (k in listOf("device", "source")) putString(k, intent.getStringExtra(k))
-                    if (bumpGen) putLong(WidgetSourceGuard.KEY_SOURCE_GEN, prevGen + 1L)
-                    for (k in listOf("foreground", "background", "screenOff")) putInt(k, intent.getIntExtra(k, 20))
-                }.commit()
-                uploader?.refresh(account)  // a start tries a refused queue again
-                prefs.edit().remove("haltedAt").apply()
+        val expectedClearGen = intent?.getLongExtra("expectedClearGen", -1L) ?: -1L
+        val allowed = WidgetSnapshotStore.withFreezeState { frozen, currentClearGen ->
+            WidgetSourceGuard.validateAndApplyStart(
+                prefs = prefs,
+                widgetStart = widgetStart,
+                expectedSource = expectedSource,
+                expectedSourceGen = expectedGen,
+                expectedClearGen = expectedClearGen,
+                currentClearGen = currentClearGen,
+                frozen = frozen,
+            ) { prevSource, prevGen ->
+                if (intent?.extras != null) {
+                    val nextSource = intent.getStringExtra("source")
+                    val bumpGen = nextSource != null && nextSource != prevSource
+                    prefs.edit().apply {
+                        for (k in listOf("device", "source")) putString(k, intent.getStringExtra(k))
+                        if (bumpGen) putLong(WidgetSourceGuard.KEY_SOURCE_GEN, prevGen + 1L)
+                        for (k in listOf("foreground", "background", "screenOff")) putInt(k, intent.getIntExtra(k, 20))
+                    }.commit()
+                    uploader?.refresh(account)  // a start tries a refused queue again
+                    prefs.edit().remove("haltedAt").apply()
+                }
             }
         }
         if (!allowed) {
-            Log.w("live-record", "rejected stale widget start: expected=$expectedSource@$expectedGen")
+            Log.w("live-record", "rejected stale widget start: expected=$expectedSource@$expectedGen clearGen=$expectedClearGen")
             AllDayRecWidgetUpdater.syncNativeState(this, feedback = getString(R.string.widget_feedback_source_unknown))
             finishUnusedStart(startId)
             return if (slicer != null || uploader != null) START_STICKY else START_NOT_STICKY
