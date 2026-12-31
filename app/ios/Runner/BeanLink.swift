@@ -55,8 +55,6 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   @Shared var wifiWanted = false { didSet { if wifiWanted { slowWake.signal() } } }
   /// Manual slow-BLE teardown reconnect asked for (Recorder's beanSlowReconnect): BeanSync's next pass takes it
   @Shared private var slowReconnectWanted = false
-  /// 暂停 asked for (pause()): BeanSync's next pass takes it
-  @Shared private var pauseWanted: Int? = nil
   @Shared private var wifi: BeanWifi?  // while there is one, BeanSync's bytes go over it
   private var wifiHeard = false  // on q: an advertisement of the bean logged in this fast transfer (bean_wifi_ble)
   @Shared private var back = false  // the app in the background (away())
@@ -84,8 +82,9 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   /// When the person's pause ends (wall ms), as the status's pausedUntil; 0: none
   var pausedUntil: Int64 { sync.pausedUntil }
 
-  /// 暂停 for `s` seconds (0: go on now): the session takes it within a second (BeanSync.pause()); none: the next one
-  func pause(_ s: Int) { pauseWanted = s }
+  func control(_ action: BeanSync.Action, done: @escaping (Bool) -> Void = { _ in }) -> Bool {
+    connected && sync.request(action, done: done)
+  }
 
   /// Manual slow-BLE teardown reconnect requested from the UI (Recorder's beanSlowReconnect).
   func askSlowReconnect() -> String {
@@ -432,7 +431,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   /// To the bean's command characteristic only (never the OTA service), and only what BeanSync lets through.
   func send(_ frame: [UInt8]) throws {
     if let w = wifi { guard Bean.allowed(frame, sync.deletable, wifi: true) else { throw Bean.Fail("not sent: \(Bean.hex(frame))") }; return try w.send(frame) }
-    guard Bean.allowed(frame, sync.deletable, stop: sync.stopping), frame.count <= mtu - 3 else { throw Bean.Fail("not sent: \(frame.count) B") }
+    guard Bean.allowed(frame, sync.deletable, stop: sync.stopping, pause: sync.pausing), frame.count <= mtu - 3 else { throw Bean.Fail("not sent: \(frame.count) B") }
     guard let p = peripheral, let ch = cmd else { throw BeanSync.Gone() }
     _ = try op("write") { p.writeValue(Data(frame), for: ch, type: .withResponse) }
   }
@@ -475,7 +474,6 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   func wifiAsked() -> Bool { defer { wifiWanted = false }; return wifiWanted }
   func dfuBusy() -> Bool { Dfu.busy }
   func slowReconnectAsked() -> Bool { defer { slowReconnectWanted = false }; return slowReconnectWanted }
-  func pauseAsked() -> Int? { defer { pauseWanted = nil }; return pauseWanted }
   func pauseKeep(_ until: Int64) { if until > 0 { prefs.set(until, forKey: "pause:\(name)") } else { prefs.removeObject(forKey: "pause:\(name)") } }
   func pauseKept() -> Int64 { (prefs.object(forKey: "pause:\(name)") as? NSNumber)?.int64Value ?? 0 }
   func away() -> Bool { back }

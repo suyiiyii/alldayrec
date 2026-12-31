@@ -250,8 +250,6 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
     val name = prefs.getString("bleName", null) ?: ""
     /** Wi-Fi fast transfer asked for (MainActivity's beanWifi, the device page): BeanSync's next pass takes it */
     @Volatile var wifiWanted = false
-    /** 暂停 asked for (pause()): BeanSync's next pass takes it. */
-    @Volatile private var pauseWanted: Int? = null
     @Volatile private var wifi: BeanWifi? = null  // while there is one, BeanSync's bytes go over it
     private val adapter = ctx.getSystemService(BluetoothManager::class.java).adapter
     @Volatile private var on = true
@@ -269,7 +267,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
     private var linkEstablished = false
     private var connectionPhase: String? = null
 
-    private class Gone : BeanScanWait.Unavailable()  // an IOException: BeanSync starts the bean again on the next connection
+    private class Gone : BeanScanWait.Unavailable()
     private val GONE = ByteArray(0)
     private val notes = LinkedBlockingQueue<ByteArray>()
 
@@ -325,7 +323,6 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         }
         override fun wifiAsked() = wifiWanted.also { wifiWanted = false }
         override fun wifiOn() = AndroidNet.wifiOn(ctx)
-        override fun pauseAsked() = pauseWanted.also { pauseWanted = null }
         override fun pauseKeep(until: Long) = prefs.edit().apply { if (until > 0) putLong("pause:$name", until) else remove("pause:$name") }.apply()
         override fun pauseKept() = prefs.getLong("pause:$name", 0)
         override fun wifiJoin(ssid: String, password: String, endpoint: ByteArray) {
@@ -364,8 +361,8 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
     /** When the person's pause ends (wall ms), as the status's pausedUntil; 0: none. */
     val pausedUntil get() = sync.pausedUntil
 
-    /** 暂停 for `s` seconds (0: go on now): the session takes it within a second (BeanSync.pause()); none: the next one. */
-    fun pause(s: Int) { pauseWanted = s }
+    fun control(action: BeanSync.Action, seconds: Int = 0, done: (Boolean) -> Unit = {}) =
+        connected && sync.request(action, seconds, done)
 
     fun start() = thread.start()
 
@@ -596,7 +593,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
     /** To the bean's command characteristic only (never the OTA service), and only what BeanSync lets through. */
     @Suppress("DEPRECATION")
     private fun write(g: BluetoothGatt, v: ByteArray) {
-        check(Bean.allowed(v, sync.deletable, sync.hotspot, stop = sync.stopping) && v.size <= mtu - 3) { "not sent: ${v.size} B" }
+        check(Bean.allowed(v, sync.deletable, sync.hotspot, stop = sync.stopping, pause = sync.pausing) && v.size <= mtu - 3) { "not sent: ${v.size} B" }
         val ch = cmd ?: throw Gone()
         op("write") {
             if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(ch, v, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS

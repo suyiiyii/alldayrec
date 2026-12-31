@@ -274,7 +274,7 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     final syncing = recording && y.reading && y.phase != 'wifi';  // as the top bar's chip
     final dfuState = st['dfu'] ?? r['dfu'], dfu = dfuState == null ? null : nativeText(context, dfuState);
     final listen = st['listen'] as List?;  // listening on this phone: its lines
-    final bean = name?.startsWith('D3200-') == true;  // a Feishu recorder bean: no pause, listening or firmware of ours
+    final bean = name?.startsWith('D3200-') == true;
     final wifiStep = st['wifiStep'] as Map?, wifi = bean && y.phase == 'wifi' ? wifiStepSpec(l, wifiStep, y.doneKb, y.totalKb) : null;
     final wifiNote = st['wifiNote'] == null ? null : nativeText(context, st['wifiNote']);
     // how it ended: what the hotspots got first (the last of them may have got nothing, its note), else why it failed
@@ -352,7 +352,10 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
           add,
         ],
         // pause
-        if (!bean) section(l.pauseRecording, Row(children: [
+        if (bean)
+          section(l.beanControls, BeanControls(connected: live && hw['name'] == name, recording: hw['recording'] == true,
+              pausedMin: pausedMin, onDone: _pauseDone), [l.beanRecorderHelp])
+        else section(l.pauseRecording, Row(children: [
           Expanded(child: Text(!linked ? l.pauseNeedsLink : pausedMin > 0 ? l.pausedResumesIn(pausedMin) : l.recordingNow)),
           if (linked) PauseButton(paused: pausedMin > 0, onDone: _pauseDone, labels: true),
         ]), [l.pauseHelp]),

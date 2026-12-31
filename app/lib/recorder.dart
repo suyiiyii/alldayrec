@@ -92,6 +92,8 @@ class Recorder {
       _ch.invokeMethod('find', {'address': address, 'name': name, 'seconds': seconds});
   static Future<void> bind(String name, String address, bool force) =>
       _ch.invokeMethod('bind', {'name': name, 'address': address, 'force': force});
+  static Future<void> beanControl(String action, int seconds) =>
+      _ch.invokeMethod('beanControl', {'action': action, 'seconds': seconds});
   static Future<void> pause(int s) => _ch.invokeMethod('pause', {'s': s});  // 0: record again
   /// 设置 › 锁屏显示对话内容: the conversation on the lock screen and the notification's public version too.
   static Future<void> glance(bool on, {required bool pollTalk}) =>

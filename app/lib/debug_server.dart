@@ -30,8 +30,7 @@
 //                             server has not looked at; upload false: counted only, nothing kept
 //   POST /bean/wifi           {on}: the fast transfer as the device page's button, or the one under way stopped
 //                             (off: {stopping: whether one was under way, step})
-//   POST /bean/record         {on}: the bean records, or stops; stopped, the app does not start it again on the next
-//                             connect either (auto_start false) until the interface closes
+//   POST /bean/record         {on}: start or stop the bean explicitly
 //   POST /bean/delete         {file}: that file off the bean, whatever the server has of it (keep_files or not)
 //   POST /bean/unbind         as the recorder page's 解除绑定
 //   GET  /bean/frames         {frames, dropped}: the WebSocket frames frame_log kept (the latest 5000: ms monotonic,
@@ -42,7 +41,7 @@
 //                             ms, win_ms, rx_app, rx_stack, rx_tcp, rx_dup, rx_ooo, retx, srtt_ms, rcv_avail, rcvbuf,
 //                             udp_ok, udp_fail}; null: what that platform does not give. Emptied when wire_log turns
 //                             on and when a /bean/read begins
-//   POST /flags               {stall_s 1–3600, reopens 0–20, auto_start, keepalive (Android), max_kbps 0–100000
+//   POST /flags               {stall_s 1–3600, reopens 0–20, keepalive (Android), max_kbps 0–100000
 //                             (Wi-Fi reads paced to that many KB/s, 0: as fast as they come), reasks 0–20 (a debug
 //                             read stalled over Wi-Fi asked again on the same socket from the next unit), ecn and
 //                             ack_stretch (iOS only, else 400: the bean's TCP without ECN, without stretched ACKs),
@@ -264,7 +263,7 @@ class DebugServer {
             'reconnect_s' => value is int && value >= 0 && value <= 60,
             'read_gap_ms' => value is int && value >= 0 && value <= 10000,
             'max_kbps' => value is int && value >= 0 && value <= 100000,
-            'auto_start' || 'keepalive' || 'frame_log' || 'keep_files' || 'wire_log' => value is bool,
+            'keepalive' || 'frame_log' || 'keep_files' || 'wire_log' => value is bool,
             // NWProtocolTCP's, NWProtocolTLS's and NWProtocolWebSocket's options, and what Android does already
             // (UDP keep-alive) or not at all (pings): none of them a knob on Android
             'ecn' || 'ack_stretch' || 'nodelay' => ios ? value is bool : throw _Bad('$key: iOS only'),

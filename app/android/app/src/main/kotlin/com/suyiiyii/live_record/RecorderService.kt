@@ -85,7 +85,7 @@ class RecorderService : Service() {
          *  none to pause (the microphone, nothing connected: a bean's ask would wait for its next session). */
         fun pause(s: Int): Boolean {
             link?.let { return runCatching { it.pause(s) }.isSuccess }  // throws when the board is out of reach
-            bean?.takeIf { it.connected }?.let { it.pause(s); return true }
+            bean?.let { return it.control(if (s == 0) BeanSync.Action.RESUME else BeanSync.Action.PAUSE, s) }
             return false
         }
 
@@ -497,7 +497,8 @@ class RecorderService : Service() {
         return Shown(
             spec = spec,
             paused = (s["pausedUntil"] as Long? ?: 0L) > now,
-            pausable = slicer != null && s["connected"] == true,
+            pausable = slicer != null && s["connected"] == true &&
+                (bean == null || bean?.hw?.get("recording") == true || (s["pausedUntil"] as Long? ?: 0L) > now),
             marked = marked,
             uploadingOnly = slicer == null,
         )

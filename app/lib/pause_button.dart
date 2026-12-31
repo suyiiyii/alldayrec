@@ -41,3 +41,69 @@ class PauseButton extends StatelessWidget {
     );
   }
 }
+
+/// Both the status sheet and recorder page use the bean's last reported state.
+class BeanControls extends StatefulWidget {
+  final bool connected, recording;
+  final int pausedMin;
+  final void Function(PlatformException? error) onDone;
+
+  const BeanControls({super.key, required this.connected, required this.recording, required this.pausedMin, required this.onDone});
+
+  @override
+  State<BeanControls> createState() => _BeanControlsState();
+}
+
+class _BeanControlsState extends State<BeanControls> {
+  bool busy = false;
+
+  Future<void> _send(String action, [int seconds = 0]) async {
+    if (busy) return;
+    setState(() => busy = true);
+    PlatformException? error;
+    try {
+      await Recorder.beanControl(action, seconds);
+    } on PlatformException catch (e) {
+      error = e;
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+    if (mounted) widget.onDone(error);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = AppLocalizations.of(context);
+    final enabled = widget.connected && !busy, paused = widget.pausedMin > 0;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      if (!widget.connected)
+        Text(l.beanNeedsLink)
+      else if (paused)
+        Text(l.pausedResumesIn(widget.pausedMin))
+      else if (widget.recording)
+        Text(l.recordingNow),
+      Wrap(spacing: 8, runSpacing: 4, children: [
+        if (widget.recording || paused) ...[
+          OutlinedButton.icon(
+            onPressed: enabled ? () => _send('stop') : null,
+            icon: const Icon(Icons.stop_rounded),
+            label: Text(l.beanStop),
+          ),
+          if (paused)
+            FilledButton.tonal(onPressed: enabled ? () => _send('resume') : null, child: Text(l.resume))
+          else ...[
+            OutlinedButton(onPressed: enabled ? () => _send('pause', 900) : null, child: Text(l.pause15Min)),
+            OutlinedButton(onPressed: enabled ? () => _send('pause', 3600) : null, child: Text(l.pause1Hour)),
+          ],
+        ] else
+          FilledButton.icon(
+            onPressed: enabled ? () => _send('start') : null,
+            icon: const Icon(Icons.fiber_manual_record_rounded),
+            label: Text(l.startRecording),
+          ),
+      ]),
+      if (widget.connected && widget.recording && !paused)
+        Text(l.beanPauseHint, style: Theme.of(context).textTheme.bodySmall),
+    ]);
+  }
+}

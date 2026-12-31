@@ -18,9 +18,7 @@ A scenario is a JSON list of steps, run in order, each one's outcome a line:
                                                           too: "bean_wifi_"), each event a line; "match": {"why": ...}
                                                           its data must have those values too
   {"sleep": 5}
-What it does is not put back after: a stop of the recording (POST /bean/record {"on": false}) also keeps the app from
-starting it again on the next connect (auto_start false) until the interface closes; /flags {"auto_start": true} or
-POST /bean/record {"on": true} to have it record again.
+A stop persists across connections. Use POST /bean/record {"on": true} to record again.
 A fast transfer (POST /bean/wifi {"on": true}) that stalls opens a new hotspot again and again (up to `reopens`, 8):
 to stop that loop, POST /flags {"reopens": 0} first. A debug read (/bean/read) opens none again.
 POST /flags {"max_kbps": 300} paces Wi-Fi reads to about 300 KB/s (0: as fast as they come); {"reasks": 2} has a

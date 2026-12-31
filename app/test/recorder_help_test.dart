@@ -180,7 +180,7 @@ void main() {
           {'running': true, 'connected': true, 'hw': {'store': store, 'free_kb': 0, 'total_kb': kb, 'card': card, 'card_kb': 31166976}}, [help]),
     'bean, Wi-Fi transfer': ({'name': 'D3200-TEST', 'model': 'D3200'}, {'running': true, 'connected': false, 'hw': {'battery': 60, 'store': 0,
         'free_kb': 100000, 'total_kb': 200000}, 'wifiStep': {'step': 'transfer'}, 'sync': {'phase': 'wifi', 'done_kb': 100, 'total_kb': 900}},
-        ['按一下按键停止', '让它开热点']),
+        ['停止只结束录音', '让它开热点']),
   };
   for (final MapEntry(key: name, value: (rec, st, helps)) in states.entries) {
     testWidgets('$name: the long text is behind a "?"', (tester) async {

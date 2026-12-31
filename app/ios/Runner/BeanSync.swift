@@ -38,8 +38,6 @@ protocol BeanIo: AnyObject {
   func notifications() -> [String: Any]
   /// The fast transfer was asked for (once: reading it clears it).
   func wifiAsked() -> Bool
-  /// The person's 暂停 (seconds; 0: go on now), once: reading it clears it (BeanSync.pause()).
-  func pauseAsked() -> Int?
   /// defaults pause:<tag>: when the person's pause ends (0: none), across a kill.
   func pauseKeep(_ until: Int64)
   func pauseKept() -> Int64
@@ -77,7 +75,6 @@ protocol BeanIo: AnyObject {
 
 extension BeanIo {  // a link without Wi-Fi (the checks' fakes unless they say otherwise)
   func wifiAsked() -> Bool { false }
-  func pauseAsked() -> Int? { nil }
   func pauseKeep(_ until: Int64) {}
   func pauseKept() -> Int64 { 0 }
   func fastHold(_ on: Bool, early: Bool) {}
@@ -396,7 +393,7 @@ struct BeanSlowReconnect {
 }
 
 /// One bean, session after session (BeanLink connects, then calls session()), as BeanSync in Bean.kt: the key exchange,
-/// its info and clock, its files, its start when idle (start(), once a connection), then one transfer at a time, as
+/// its info and clock, its files, then one transfer at a time, as
 /// the bean allows no more and cannot be stopped mid-file: the file being recorded, from where the phone lacks it on to
 /// live (plan()), else the oldest file this phone lacks units of (the backlog, files begun since its first bind: `since`, the server's by cover()). Units
 /// go into dated Ogg pieces in `chunks` (the Uploader's queue). Per file (`state`, JSON, kept after every piece): when
@@ -404,7 +401,7 @@ struct BeanSlowReconnect {
 /// units are in pieces already. A file the server has whole
 /// is then deleted on the bean (prune()); nothing else is. See Bean.kt for the whole story; the logic is the same.
 final class BeanSync {
-  /// The link went (an IOException on Android): the next connection starts the bean again.
+  /// The link went (an IOException on Android).
   struct Gone: Error, CustomStringConvertible { let description: String; init(_ s: String = "link gone") { description = s } }
   /// The session ends on purpose: the link goes, which is how a transfer stops early; BeanLink connects again.
   struct Again: Error, CustomStringConvertible {
@@ -437,7 +434,6 @@ final class BeanSync {
   /// FastTask's: iOS runs it, stopped it, or there is none
   enum Kept { case none, running, stopped }
   static let fillMs: Int64 = 600_000  // a file read live only after `tries` misses is tried at realtime=0 again after (fallback())
-  static let fastMs: Int64 = 1_800_000  // a fast transfer the app was killed in holds the start this long at most (init)
 
   final class F {
     var anchor: Int64, have: [(Int64, Int64)], total: Int64, tries: Int
@@ -619,7 +615,6 @@ final class BeanSync {
   /// units sent again too (they are had by then); it stays as it is, for reopen and tries.
   private var wifiAgain = 0, wifiNew = 0, wifiLost: Int64 = 0, wifiShort: Int64 = 0
   private var wifiReopens = 0  // hotspots opened anew after a read stopped mid-file or a late join, since the last tap
-  private var wifiAway = false  // the tap's fast transfer ended for the app in the background: BLE back starts the bean (wifiOff())
   private var wifiGot = 0, wifiTook: Int64 = 0  // since the last tap, all its hotspots: units over Wi-Fi, ms they took (wifiEnd())
   private var wifiEnded: Int64 = 0, wifiBattery: Any = NSNull()  // for the log of the way back (wifiOff())
   private(set) var timeline = Bean.Timeline()  // since recording (the bean link) started (SU-722): /state, bean_wifi_socket
@@ -628,16 +623,12 @@ final class BeanSync {
     if BeanDebug.on { timeline.infoRaw = Bean.hex(p); timeline.infoAt = io.bootNow() }
   }
   private var waiting: (step: String, since: Int64)?  // wifiWait(): the step BLE is waited for at, since when
-  private var startDone = false  // this connection's start is settled (sent, the bean was recording, or its button was
-                                 // pressed): a stop by hand holds until the link goes (Gone), not across the app's own
-                                 // reconnects (a cut re-pull, a stalled transfer)
-  private var killedAt: Int64 = 0  // the fast transfer the app was killed in began then (init), 0: none; the next start only
   /// The debug interface's read over Wi-Fi (debug()): wifi() reads it alone, then ends; begun once its 1A/07 went
   private var debugRead: (file: Int64, from: Int64, to: Int64, keep: Bool)?, debugEnd: String?, debugReasked = 0
   private var wifiReconnected = 0  // this hotspot's new sockets after units stopped (BeanDebug.reconnectMs)
-  @Shared private(set) var stopping = false  // the debug interface's stop on its way: 18/82 00 may go (Bean.allowed)
+  @Shared private(set) var stopping = false  // the person's stop on its way: 18/82 00 may go (Bean.allowed)
   @Shared private(set) var pausing = false  // the person's pause on its way: 18/82 02 may go (Bean.allowed)
-  /// When the person's pause ends (wall ms; 0: none): the session sends the start then (pause()). Kept by the io
+  /// When the person's pause ends (wall ms; 0: none): the session sends the start then (control()). Kept by the io
   /// (pauseKeep) across a kill: the bean keeps no time and would stay paused.
   @Shared private(set) var pausedUntil: Int64 = 0
   private var pauseTryAt: Int64 = 0  // a start at the pause's end that failed: not tried again before
@@ -653,12 +644,10 @@ final class BeanSync {
         for e in g where e.count == 2 { gone[e[0].int64Value] = e[1].int64Value }
       } catch { log("bean_state", "手机上删过的录音豆文件记录读不了（\(error)），从头记", "warn") }
     }
-    // the report's 6 (11-19 23:53): killed with a hotspot on, the app never closed it; killed in a fast transfer, the bean
-    // was started on the next connection. Now 1A/02 first, and that start held as on the app's own reconnect (Q4)
+    // After a kill, close any leftover hotspot before reading files.
     let k = io.wifiKept()
     wifiOpen = k.open
-    killedAt = k.fastAt
-    if k.fastAt > 0 { io.wifiKeep(wifiOpen, 0) }  // once: a relaunch after this one starts the bean as ever
+    if k.fastAt > 0 { io.wifiKeep(wifiOpen, 0) }
     try? FileManager.default.createDirectory(at: chunks, withIntermediateDirectories: true)
     guard FileManager.default.fileExists(atPath: stateFile.path) else { return }
     do {
@@ -706,7 +695,7 @@ final class BeanSync {
     timeline.connected(io.bootNow())
     reader = Bean.Reader(); inbox = []; xfer = nil; needList = true; askedAt = io.now(); liveFile = 0
     pendingAutoReconnect = nil; _ = io.slowReconnectAsked()
-    // the person's pause still on (pause()): paused as the bean's own would be, its guards with it (after a kill from now)
+    // the person's pause still on (control()): paused as the bean's own would be, its guards with it (after a kill from now)
     if pausedUntil > io.now() { if !paused { pausedAt = io.now() }; paused = true } else { paused = false }
     waiting = nil
     var t = steps
@@ -721,6 +710,7 @@ final class BeanSync {
       return try block()
     }
     defer {
+      finishControl(disconnected: true)
       flush(); xfer = nil; pendingAutoReconnect = nil; syncDoneKb = 0; syncTotalKb = 0; owed = [:]
       // a fast transfer not over (back to BLE, a new hotspot): what it lacked stays till the next owe(), never 已同步 meanwhile
       if wifiStep.map({ $0["step"] as? String == "done" }) ?? true { counted = (0, 0, 0, 0, false, false, nil) }
@@ -741,19 +731,9 @@ final class BeanSync {
       slowReconnect.noteConnected(now: io.now())
       expireBleSlow(io.now())
       publishSlowState()
+      controlLock.withLock { accepting = true }
       io.report(hw.merging(owed) { $1 })
-      // killed in a fast transfer under 30 min before this connection (not the relaunch: the bean may come hours later):
-      // this one start skipped, the next connection's as ever (more recorded rather than less)
-      let ago = io.now() - killedAt, skip = killedAt > 0 && (0..<BeanSync.fastMs).contains(ago)
-      if skip { log("bean_start", "App 在 Wi-Fi 快传途中被关掉后重新拉起：这次连上不自动开始录音", fields: ["since_ms": ago]) }
-      killedAt = 0
-      // a tap's reconnect (SU-866, a BLE read stopped for it): no start, the fast transfer would skip a recording bean;
-      // its end decides, as after a stop by hand (wifiOff(), wifi())
-      if !startDone && !skip { startDone = true; if !recording && !wifiNext && pausedUntil <= io.now() { try start() } }  // a pause of the person's: loop() ends it
       try loop()
-    } catch let e as Gone {
-      startDone = false  // the link went: the next connection starts the bean again
-      throw e
     }
   }
 
@@ -766,10 +746,13 @@ final class BeanSync {
         snap()
         if let a = BeanDebug.peek() { try debug(a) }
         if xfer?.live == true { applyCoverage() }
-        if let s = io.pauseAsked() { try pause(s) }
-        if pausedUntil > 0 && pausedUntil <= io.now() && io.now() >= pauseTryAt { try pause(0) }  // its time is up
+        if let request = controlLock.withLock({ pendingControl }) {
+          finishControl(try control(request.action))
+        } else if pausedUntil > 0 && pausedUntil <= io.now() && io.now() >= pauseTryAt {
+          _ = try control(.resume)
+        }
         if io.wifiAsked() {  // a transfer cannot be stopped but by the link going: Wi-Fi first in the next session
-          wifiReopens = 0; wifiGot = 0; wifiTook = 0; wifiAway = false
+          wifiReopens = 0; wifiGot = 0; wifiTook = 0
           if recording { wifiRecording() } else {
             wifiNext = true
             if xfer != nil { flush(); xfer = nil; throw Again(description: "Wi-Fi asked for: the transfer stops") }
@@ -890,49 +873,74 @@ final class BeanSync {
     }
   }
 
-  /// The owner, 10-26: a bean connected records. Its answer only echoes the command (01 9c, 10-25); it has started once
-  /// its new file comes (1A/06, 850 ms on, 10-25) or its button's state says so (take()). Not asked again in the
-  /// connection; never stopped by the app, paused only when the person asks (pause()).
-  /// auto false: an agent's ask (debug()), whatever BeanDebug.autoStart says.
-  private func start(auto: Bool = true) throws {
-    if auto && !BeanDebug.autoStart { return log("bean_start", "调试接口关了自动开始录音：这次不开始", fields: ["auto_start": false]) }
-    let why: String
-    do {
-      _ = try ask(Bean.startFrame(), Bean.startCmd, 3000)
-      let until = io.now() + 3000
-      while !recording, let f = try next(until - io.now()) { try take(f) }
-      if recording { log("bean_start", "自动开始录音"); return }
-      why = "答了，3 s 内没开始录新文件"
-    } catch let e as Gone { throw e } catch let e as Again { throw e } catch { why = "\(error)" }
-    log("bean_start", "自动开始录音没成功（\(why)），这次连接不再试", "warn")
+  enum Action: Equatable { case start, stop, pause(Int), resume }
+  private let controlLock = NSLock()
+  private var pendingControl: (action: Action, done: (Bool) -> Void)?
+  private var accepting = false
+
+  // Only the link thread writes frames. A tap belongs to this session and gets one result, even on a drop.
+  @discardableResult func request(_ action: Action, done: @escaping (Bool) -> Void = { _ in }) -> Bool {
+    controlLock.withLock {
+      guard accepting, pendingControl == nil else { return false }
+      if action == .stop { keepPause(0) }  // cancel even if the stop itself times out or the link goes
+      pendingControl = (action, done)
+      return true
+    }
   }
 
-  /// 暂停 from the lock screen or the notification (SU-776), as on Android (Bean.kt): the bean's own pause (18/82 02)
-  /// for `s` seconds, then its start (18/82 01) from the session that sees the time pass (loop()); `s` 0: the start now.
-  /// Only a recording bean pauses. The bean keeps no time: a connection after a kill starts it as ever (startDone); a
-  /// failed start at the end is tried again every 10 s (more recorded rather than less). Its 18/82 state answer clears
-  /// the time (take()).
-  private func pause(_ s: Int) throws {
+  private func finishControl(_ ok: Bool = false, disconnected: Bool = false) {
+    let request = controlLock.withLock {
+      if disconnected { accepting = false }
+      defer { pendingControl = nil }
+      return pendingControl
+    }
+    request?.done(ok)
+  }
+
+  private func control(_ action: Action) throws -> Bool {
     do {
-      if s > 0 {
-        guard recording else { return log("pause", "豆子没在录音，不暂停", "warn") }
-        keepPause(io.now() + Int64(s) * 1000)  // first: an answer lost after the bean paused still has it resumed
+      switch action {
+      case .start, .stop:
+        let on = action == .start
+        if !on { keepPause(0) }
+        if recording == on && !paused { return true }
+        stopping = !on
+        defer { stopping = false }
+        let reply = try ask(on ? Bean.startFrame() : Bean.stopFrame(), Bean.startCmd, 3000)
+        // A two-byte echo is not a state change. Wait for the button state or a new file.
+        if reply.payload.count == 1 { try take(reply) }
+        let until = io.now() + 3000
+        while recording != on || paused {
+          guard let f = try next(until - io.now()) else { throw Bean.Fail("未收到录音状态") }
+          try take(f)
+        }
+      case .pause(let s):
+        guard recording && !paused && s > 0 else { throw Bean.Fail("豆子没在录音，不暂停") }
         pausing = true
         defer { pausing = false }
-        _ = try ask(Bean.pauseFrame(), Bean.startCmd, 3000)
-        pausedNow(true)  // ask() took the answer: no button state comes for it
+        let reply = try ask(Bean.pauseFrame(), Bean.startCmd, 3000)
+        guard reply.payload.first == 2 else { throw Bean.Fail("未确认暂停") }
+        pausedNow(true)
+        keepPause(io.now() + Int64(s) * 1000)
         log("pause", "暂停录音 \(s % 60 == 0 ? "\(s / 60) 分钟" : "\(s) 秒")", fields: ["s": s])
-      } else if pausedUntil > 0 || paused {
+      case .resume:
+        guard paused || pausedUntil > 0 else { return false }  // a stale notification never starts an idle bean
         let due = pausedUntil > 0 && pausedUntil <= io.now()
-        _ = try ask(Bean.startFrame(), Bean.startCmd, 3000)
+        let reply = try ask(Bean.startFrame(), Bean.startCmd, 3000)
+        guard reply.payload.first == 1 else { throw Bean.Fail("未确认继续") }
         pausedNow(false)
         keepPause(0)
         log("resume", due ? "暂停到时，恢复录音" : "恢复录音")
       }
-    } catch let e as Gone { throw e } catch let e as Again { throw e } catch {
-      if s > 0 { keepPause(io.now()) }  // it may have paused all the same: START in 10 s, harmless if it records
-      pauseTryAt = io.now() + 10_000
-      log("pause", "\(s > 0 ? "暂停" : "恢复录音")没成（\(error)）", "warn")
+      return true
+    } catch let e as Again {
+      // A confirmed change can itself end a read (start during catch-up, stop while far behind).
+      if action == .start && recording || action == .stop && !recording { finishControl(true) }
+      throw e
+    } catch let e as Gone { throw e } catch {
+      if action == .resume { pauseTryAt = io.now() + 10_000 }
+      log("pause", "\(action) 没成（\(error)）", "warn")
+      return false
     }
   }
 
@@ -971,17 +979,12 @@ final class BeanSync {
           said("蓝牙读\(range)")
         } else {
           debugRead = (file, from, to, keep); wifiNext = true
-          wifiReopens = 0; wifiGot = 0; wifiTook = 0; wifiAway = false
+          wifiReopens = 0; wifiGot = 0; wifiTook = 0
           said("Wi-Fi 读\(range)" + (recording ? "；豆子在录音，Wi-Fi 快传要停录后才行" : ""), recording ? "warn" : nil)
         }
       case "record":
-        if a["on"] as? Bool == true { try start(auto: false); return said("开始录音：\(recording ? "在录" : "没开始")") }
-        stopping = true
-        defer { stopping = false }
-        let f = try ask(Bean.stopFrame(), Bean.startCmd, 3000)
-        startDone = true  // stopped by hand: the app's own start waits for the link to go
-        BeanDebug.autoStart = false  // and after it, until the interface closes (the owner: nothing put back after)
-        said("停止录音：豆子答了（\(Bean.hex(f.payload))）")
+        let action: Action = a["on"] as? Bool == true ? .start : .stop
+        if try control(action) { said("录音状态已确认：\(recording)") } else { said("未确认录音状态", "warn") }
       case "delete":
         guard let file = n("file") else { return said("删文件没给文件号", "warn") }
         deletable = [file]
@@ -1039,7 +1042,6 @@ final class BeanSync {
       log("bean_wifi_skip", "App 在后台，不开新热点，结束快传，接着用蓝牙", fields: ["away": true, "reopens": wifiReopens])
       wifiNote = ["code": "beanWifiLeft"]
       wifiEnd("done", "fail")
-      if !recording && pausedUntil <= io.now() { try start() }  // nobody on the page: the bean records again, as after a transfer that got all
       return
     }
     let battery = hw["battery"] as? Int
@@ -1061,7 +1063,6 @@ final class BeanSync {
     if owed.isEmpty && debugRead == nil {  // nothing lacking (a minute or less behind live is none: owe()): 11-08 a second tap did one for nothing
       log("bean_wifi_skip", "没有积压，不开热点", fields: ["battery": battery ?? NSNull(), "recording": recording])
       wifiEnd("done", "none")
-      if !recording && pausedUntil <= io.now() { try start() }  // the owner, 11-27: nothing to fetch ends the stop the tap needed, as one that got all
       return
     }
     if let battery, battery < 30 {  // the bean opens no hotspot below 30% (Feishu's manual), and it costs power
@@ -1084,7 +1085,7 @@ final class BeanSync {
       timeline.ended("fail", "问热点时蓝牙先断了")
       log("bean_wifi_fail", "问热点时蓝牙先断了（\(e)），没拿到地址，回蓝牙", "warn", ["step": "hotspot", "away": io.away()])
       wifiNote = ["code": "beanWifiNoHotspot"]
-      if io.away() { wifiAway = true; wifiNote = ["code": "beanWifiLeft"] }  // nobody to tap again: BLE back starts the bean
+      if io.away() { wifiNote = ["code": "beanWifiLeft"] }
       wifiEnd("back", "fail")  // the next session's wifiOff() says done
       throw Again(description: "BLE went while asking for the hotspot")
     } catch let e as Again { throw e }
@@ -1107,7 +1108,7 @@ final class BeanSync {
         fields: ["ms": opened, "reply": Bean.hex(a.payload), "endpoint": at, "ssid": ssid].merging(tl) { $1 })
     if io.away() {  // the app went while the bean opened it: no join (iOS would refuse it), BLE's next session turns it off
       log("bean_wifi_fail", "热点开了，App 已在后台：不加入，回蓝牙", "warn", ["step": "hotspot", "away": true])
-      wifiNote = ["code": "beanWifiLeft"]; wifiAway = true
+      wifiNote = ["code": "beanWifiLeft"]
       timeline.ended("fail", "热点开了，App 已在后台")
       wifiEnd("back", "fail")
       throw Again(description: "the app in the background: back to BLE")
@@ -1129,9 +1130,8 @@ final class BeanSync {
     // wifiReopens with the reopens after a stop: one late past `tries` hotspots ends the transfer, BLE reads the rest
     if note == "beanWifiJoinLate" && wifiReopens < BeanSync.tries && debugRead == nil { wifiReopens += 1; wifiNext = true }
     else if wifiUnits == 0, let code = note ?? Bean.wifiEnds[why] { wifiNote = ["code": code, "detail": why] }
-    // ended for the app in the background: the page says so even with units, and the bean records again once BLE is back
+    // ended for the app in the background: the page says so even with units
     if why == "App 进了后台" || ["beanWifiLeft", "beanWifiBackground"].contains(note ?? "") {
-      wifiAway = true
       if wifiNote == nil { wifiNote = ["code": "beanWifiLeft"] }
     }
     if let x = xfer { complete(x, -1, "；Wi-Fi 快传结束") }
@@ -1308,7 +1308,6 @@ final class BeanSync {
     switch s {
     case "back":  // how it ended kept; one that got all ends the stop it needed, BLE just came back late (wifiOff())
       step["step"] = "done"; wifiStep = step
-      if step["end"] as? String == "all" || wifiAway { startDone = false }
     case "asked": wifiStep = ["step": "done", "end": "fail"]  // nothing got this tap (wifiGot is the last one's)
     default: wifiEnd("done", "fail")
     }
@@ -1331,8 +1330,6 @@ final class BeanSync {
         fields: ["ms": back, "battery_before": wifiBattery, "battery": hw["battery"] ?? NSNull(), "recording": recording])
     if var w = wifiStep, w["step"] as? String == "back" {
       w["step"] = "done"; wifiStep = w
-      // the owner, 11-27: one that got all ends the stop it needed, the bean records again; failed or part: held (tap again)
-      if w["end"] as? String == "all" || wifiAway { startDone = false }  // left for the background: nobody to tap again
     }
     do {
       let f = try ask(Bean.wifiOff(), 0x1A02, 5000)
@@ -1345,7 +1342,7 @@ final class BeanSync {
         log("bean_wifi_off", "关热点 \(wifiOffs) 次都没等到回复（蓝牙先断了），不再发 1A/02", "warn", ["tries": wifiOffs])
         wifiOpen = false; wifiOffs = 0
       }
-      // not a link lost (Gone would start the bean on the next connection): a stop by hand holds, as at 1A/05
+      // not a link lost: a stop by hand holds, as at 1A/05
       throw Again(description: "BLE went before 1A/02's answer")
     } catch { log("bean_wifi_off", "关热点没有回音（\(error)）", "warn", ["error": "\(error)"]) }
     wifiOpen = false; wifiOffs = 0  // only now: BLE gone before the answer, the next session sends 1A/02 again
@@ -1908,7 +1905,7 @@ final class BeanSync {
       guard p.count >= 4 else { break }
       let open = Bean.u32(p, 0)
       let naturalRollover = x != nil && liveFile == x!.file && recording && !paused
-      paused = false
+      paused = false; recording = true; keepPause(0)
       if let x, x.live, x.file != open {
         // The bean may skip 1A/0A at rollover: flush as usual, fetch the old tail after stop.
         complete(x, 0, "；豆子开始录新文件 \(open)，缺的停录后补传")
@@ -1925,15 +1922,15 @@ final class BeanSync {
         save()
         throw Again(description: "file \(x.file): the bean began recording \(open)")
       }
-      recording = true
       listing.open = open
       let pre = p.count > 8 ? Int(p[8]) : p.count > 4 ? Int(p[4]) : -1
       log("bean_file", "豆子开始录新文件 \(open)", fields: ["file": open, "pre": pre])
     case 0x1882:  // the bean's button: 0 stopped, 1 recording, 2 paused
+      guard f.ok, p.count == 1 else { break }
       switch p.first {
       case 0:
         if paused, let x { x.seen += io.now() - max(pausedAt, x.seen) }  // stopped from a pause: the pause is no silence of the read's 30 s
-        liveFile = 0; paused = false; recording = false; startDone = true; log("bean_stop", "豆子停止录音")
+        liveFile = 0; paused = false; recording = false; log("bean_stop", "豆子停止录音")
         keepPause(0)  // stopped from the button: nothing to start at the pause's end
         needList = true  // the file just closed: a catch-up now, though no read is on (a refused live read's wait)
         // 11-23: a live read still behind (realtime=0 from unit 0, 3.6 h) went on after the stop unseen: no syncTotal, no
@@ -1950,7 +1947,7 @@ final class BeanSync {
         if !recording { needList = true }
         pausedNow(false); recording = true; log("bean_record", "豆子开始录音")
         keepPause(0)  // going on (the pause's end, or the button)
-      case 2: pausedNow(true); startDone = true; log("bean_pause", "豆子暂停录音")
+      case 2: pausedNow(true); log("bean_pause", "豆子暂停录音")
       default: break
       }
     case 0x0103: if p.count >= 2 { var h = hw; h["battery"] = Bean.pct(p[0]); h["case_battery"] = Bean.pct(p[1]); hw = h }
