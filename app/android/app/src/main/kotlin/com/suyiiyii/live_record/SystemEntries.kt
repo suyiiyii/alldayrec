@@ -12,6 +12,9 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
 
+internal fun isFreshLaunch(restored: Boolean, flags: Int) =
+    !restored && flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
+
 /** The OS URI grant can expire before login or Flutter startup. Publish only complete files. */
 object SystemEntries {
     private val worker = Executors.newSingleThreadExecutor()

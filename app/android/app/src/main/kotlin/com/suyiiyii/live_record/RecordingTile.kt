@@ -19,6 +19,12 @@ internal fun tileRecording(ble: Boolean, mic: Boolean, connected: Boolean, bean:
     else -> true
 }
 
+internal fun tileSubtitle(active: Boolean?, board: Boolean) = when (active) {
+    null -> R.string.tile_disconnected
+    true -> if (board) R.string.chip_recording else R.string.tile_stop
+    false -> R.string.tile_start
+}
+
 class RecordingTile : TileService() {
     private val handler = Handler(Looper.getMainLooper())
     private val refresh = object : Runnable {
@@ -33,11 +39,7 @@ class RecordingTile : TileService() {
                 b?.hw?.get("recording") as? Boolean,
                 (b?.pausedUntil ?: board?.pausedUntil ?: 0L) > System.currentTimeMillis())
             tile.state = if (active == true) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-            tile.subtitle = getString(when (active) {
-                null -> R.string.tile_disconnected
-                true -> R.string.tile_stop
-                false -> R.string.tile_start
-            })
+            tile.subtitle = getString(tileSubtitle(active, ble && board != null))
             tile.updateTile()
             handler.postDelayed(this, 1000)
         }

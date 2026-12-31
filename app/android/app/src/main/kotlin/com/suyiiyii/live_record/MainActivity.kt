@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
@@ -36,6 +37,16 @@ class MainActivity : FlutterActivity() {
             ?: return
         pendingDeepLink = raw
         recorderChannel?.let { ch -> runOnUiThread { ch.invokeMethod("deepLink", raw) } }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // configureFlutterEngine can run again for an old task. Only a fresh
+        // launch or an actual onNewIntent represents a new user action.
+        if (isFreshLaunch(savedInstanceState != null, intent.flags)) {
+            SystemEntries.receive(applicationContext, intent)
+            captureDeepLink(intent)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -129,6 +140,9 @@ class MainActivity : FlutterActivity() {
         if (requestCode == 4) {
             cameraPermission?.success(granted(Manifest.permission.CAMERA))
             cameraPermission = null
+        } else if (requestCode == LOCAL_NETWORK) {
+            network?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+            network = null
         }
     }
 
@@ -151,8 +165,6 @@ class MainActivity : FlutterActivity() {
         entries = MethodChannel(engine.dartExecutor.binaryMessenger, "live_record/entries").also {
             SystemEntries.attach(applicationContext, it)
         }
-        SystemEntries.receive(applicationContext, intent)
-        captureDeepLink(intent)
         LiveSummaryPushReceiver.attachFlutterEmitter { event ->
             runOnUiThread { recorderChannel?.invokeMethod("pushToken", event) }
         }
@@ -568,14 +580,6 @@ class MainActivity : FlutterActivity() {
         val uris = if (clip != null) (0 until clip.itemCount).map { clip.getItemAt(it).uri } else listOfNotNull(data?.data)
         picked?.success(if (resultCode == RESULT_OK) uris.map { it.toString() } else emptyList())
         picked = null
-    }
-
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
-        super.onRequestPermissionsResult(code, permissions, results)
-        if (code == LOCAL_NETWORK) {
-            network?.success(results.firstOrNull() == PackageManager.PERMISSION_GRANTED)
-            network = null
-        }
     }
 
     private companion object {
