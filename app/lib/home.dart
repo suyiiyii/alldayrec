@@ -1744,7 +1744,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (!mounted) return;
       m.clearSnackBars();
       m.showSnackBar(SnackBar(content: Text(beanWifiAskedText(l, r)), behavior: SnackBarBehavior.floating));
-      if (r != 'recording') _openRecorder();
+      if (r != 'recording' && r != 'wifiOff') _openRecorder();
     } on PlatformException catch (e) {
       if (!mounted) return;
       m.clearSnackBars();

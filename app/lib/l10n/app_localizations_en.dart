@@ -1162,6 +1162,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'The bean is recording: stop it on the bean first, then tap Wi‑Fi fast transfer';
 
   @override
+  String get beanWifiPhoneOff =>
+      'The phone\'s Wi‑Fi is off: turn it on, then tap Wi‑Fi fast transfer again';
+
+  @override
   String get beanWifiAsked =>
       'Wi‑Fi fast transfer asked for: it starts once the current transfer stops';
 

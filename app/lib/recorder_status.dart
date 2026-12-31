@@ -426,6 +426,7 @@ String nativeText(BuildContext context, Object? v, {bool managed = false}) {
     'linkError' => l.linkError(detail),
     'synced' => l.lastSynced(time('at'), v['kb']),
     'beanWifiRecording' => l.beanWifiRecording,
+    'beanWifiPhoneOff' => l.beanWifiPhoneOff,
     'beanWifiLowBattery' => l.beanWifiLowBattery(v['battery']),
     'beanWifiNoHotspot' => l.beanWifiNoHotspot,
     'beanWifiNoBle' => [if (v['before'] != null) nativeText(context, v['before']), l.beanWifiNoBle].join(' · '),  // its failure first
@@ -505,6 +506,7 @@ String beanWifiAskedText(AppLocalizations l, String? result) => switch (result) 
       'recording' => l.beanWifiRecording,
       'vpn' => l.beanWifiAskedVpn,
       'permission' => l.beanWifiPermission,
+      'wifiOff' => l.beanWifiPhoneOff,
       _ => l.beanWifiAsked,
     };
 

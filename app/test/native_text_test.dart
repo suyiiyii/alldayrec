@@ -34,7 +34,7 @@ final codes = <Map<String, Object?>>[
   {'code': 'sha256'}, {'code': 'zip', 'detail': 'bad zip'},
   {'code': 'beanWifiRecording'}, {'code': 'beanWifiLowBattery', 'battery': 25}, {'code': 'beanWifiNoHotspot'}, {'code': 'beanWifiGone'},
   {'code': 'beanWifiDenied'}, {'code': 'beanWifiUnavailable'}, {'code': 'beanWifiBackground'}, {'code': 'beanWifiLeft'}, {'code': 'beanWifiNoJoin'}, {'code': 'beanWifiJoinLate'}, {'code': 'beanWifiNoAsk'}, {'code': 'beanWifiJoinTimeout'},
-  {'code': 'beanWifiNoSocket'}, {'code': 'beanWifiNoAnswer'}, {'code': 'beanWifiBusy'}, {'code': 'beanWifiNoUnits'},
+  {'code': 'beanWifiPhoneOff'}, {'code': 'beanWifiNoSocket'}, {'code': 'beanWifiNoAnswer'}, {'code': 'beanWifiBusy'}, {'code': 'beanWifiNoUnits'},
   {'code': 'beanWifiFailed', 'detail': 'Wi-Fi socket closed'},
 ];
 

@@ -44,6 +44,8 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         fun heat(): Map<String, Any?> = emptyMap()
         /** The fast transfer was asked for (once: reading it clears it). */
         fun wifiAsked(): Boolean = false
+        /** The phone's Wi-Fi is on: off, no hotspot can be joined (#416). */
+        fun wifiOn(): Boolean = true
         /** The person's 暂停 (seconds; 0: go on now), once: reading it clears it (BeanSync.pause()). */
         fun pauseAsked(): Int? = null
         /** prefs pause:<tag>: when the person's pause ends (0: none), across a kill. */
@@ -378,7 +380,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             if (pausedUntil in 1..io.now() && io.now() >= pauseTryAt) pause(0)  // its time is up
             if (io.wifiAsked()) {  // a transfer cannot be stopped but by the link going: Wi-Fi first in the next session
                 wifiReopens = 0; wifiGot = 0; wifiTook = 0
-                if (recording) wifiRecording() else {
+                if (recording) wifiRecording() else if (!io.wifiOn()) wifiPhoneOff() else {
                     wifiNext = true
                     if (xfer != null) { flush(); xfer = null; throw Again("Wi-Fi asked for: the transfer stops") }
                 }
@@ -612,6 +614,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         debugBegun = false; debugReasked = 0; wifiReconnected = 0; BeanDebug.stopWifi = false
         if (debugRead != null && !BeanDebug.on) return io.log("bean_debug", "调试接口关了：这次 Wi-Fi 读不做了")
         if (recording) return wifiRecording()
+        if (!io.wifiOn()) return wifiPhoneOff()  // turned off since the tap
         val battery = hw["battery"] as Int?
         io.log("bean_wifi_start", "开始 Wi-Fi 快传（${if (wifiReopens > 0) "断流后重开热点，第 $wifiReopens 次" else "手动"}）：" +
             "电量 ${battery?.let { "$it%" } ?: "?"}，没在录音，积压 ${owed["backlog_s"] ?: 0} s",
@@ -819,6 +822,14 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     private fun wifiRecording() {
         io.log("bean_wifi_skip", "豆子在录音，Wi-Fi 快传要停录后用；接着用蓝牙", fields = mapOf("recording" to true, "backlog_s" to (owed["backlog_s"] ?: 0)))
         wifiNote = say("beanWifiRecording")
+        wifiEnd("done", "fail")
+    }
+
+    /** No hotspot asked for while the phone's Wi-Fi is off: Android would refuse the join at once, after BLE was given up
+     *  for it (#416). BLE goes on. */
+    private fun wifiPhoneOff() {
+        io.log("bean_wifi_skip", "手机 Wi-Fi 没开，没开热点；接着用蓝牙", fields = mapOf("wifi_off" to true, "backlog_s" to (owed["backlog_s"] ?: 0)))
+        wifiNote = say("beanWifiPhoneOff")
         wifiEnd("done", "fail")
     }
 

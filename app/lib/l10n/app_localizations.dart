@@ -2030,6 +2030,12 @@ abstract class AppLocalizations {
   /// **'豆子正在录音：先在豆子上停录，再点 Wi‑Fi 快传'**
   String get beanWifiRecording;
 
+  /// No description provided for @beanWifiPhoneOff.
+  ///
+  /// In zh, this message translates to:
+  /// **'手机 Wi‑Fi 没开：打开后再点一次 Wi‑Fi 快传'**
+  String get beanWifiPhoneOff;
+
   /// No description provided for @beanWifiAsked.
   ///
   /// In zh, this message translates to:
