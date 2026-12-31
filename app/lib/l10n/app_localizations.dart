@@ -1346,6 +1346,48 @@ abstract class AppLocalizations {
   /// **'扫码连接'**
   String get scanToSignIn;
 
+  /// No description provided for @connectIntro.
+  ///
+  /// In zh, this message translates to:
+  /// **'AllDayRec 把日常对话录下来，整理成文字、摘要和待办。它是开源软件，需要先有一台自己的服务器，录音传到那里保存。'**
+  String get connectIntro;
+
+  /// No description provided for @scanHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'在服务器网页打开「连接手机」，即可显示二维码。'**
+  String get scanHint;
+
+  /// No description provided for @noServerYet.
+  ///
+  /// In zh, this message translates to:
+  /// **'还没有服务器？'**
+  String get noServerYet;
+
+  /// No description provided for @viewDemo.
+  ///
+  /// In zh, this message translates to:
+  /// **'先看演示'**
+  String get viewDemo;
+
+  /// No description provided for @setupGuide.
+  ///
+  /// In zh, this message translates to:
+  /// **'搭建教程'**
+  String get setupGuide;
+
+  /// No description provided for @demoUrl.
+  ///
+  /// In zh, this message translates to:
+  /// **'https://suyiiyii.github.io/alldayrec/demo/'**
+  String get demoUrl;
+
+  /// No description provided for @setupGuideUrl.
+  ///
+  /// In zh, this message translates to:
+  /// **'https://suyiiyii.github.io/alldayrec/tutorial/first-run.html'**
+  String get setupGuideUrl;
+
   /// No description provided for @deviceName.
   ///
   /// In zh, this message translates to:

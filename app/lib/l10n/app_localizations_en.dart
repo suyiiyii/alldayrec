@@ -747,6 +747,30 @@ class AppLocalizationsEn extends AppLocalizations {
   String get scanToSignIn => 'Scan QR code';
 
   @override
+  String get connectIntro =>
+      'AllDayRec records your day and turns conversations into transcripts, summaries and to-dos. It is open source and needs a server of your own, where your recordings are stored.';
+
+  @override
+  String get scanHint =>
+      'To show the QR code, open “Connect a phone” on your server\'s web page.';
+
+  @override
+  String get noServerYet => 'No server yet?';
+
+  @override
+  String get viewDemo => 'View demo';
+
+  @override
+  String get setupGuide => 'Setup guide';
+
+  @override
+  String get demoUrl => 'https://suyiiyii.github.io/alldayrec/demo/';
+
+  @override
+  String get setupGuideUrl =>
+      'https://suyiiyii.github.io/alldayrec/en/tutorial/first-run.html';
+
+  @override
   String get deviceName => 'Device name';
 
   @override

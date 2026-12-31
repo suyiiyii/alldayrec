@@ -13,6 +13,9 @@ class ConnectionPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final l = AppLocalizations.of(context);
+    final muted = theme.textTheme.bodyMedium?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(28),
@@ -34,8 +37,26 @@ class ConnectionPage extends StatelessWidget {
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(height: 32),
+              const SizedBox(height: 12),
+              Text(l.connectIntro, textAlign: TextAlign.center, style: muted),
+              const SizedBox(height: 28),
               form,
+              Text(l.scanHint, textAlign: TextAlign.center, style: muted),
+              const SizedBox(height: 24),
+              Text(l.noServerYet, textAlign: TextAlign.center, style: muted),
+              Wrap(
+                alignment: WrapAlignment.center,
+                children: [
+                  TextButton(
+                    onPressed: () => Recorder.open(l.demoUrl).ignore(),
+                    child: Text(l.viewDemo),
+                  ),
+                  TextButton(
+                    onPressed: () => Recorder.open(l.setupGuideUrl).ignore(),
+                    child: Text(l.setupGuide),
+                  ),
+                ],
+              ),
               if (onSwitch != null)
                 TextButton(
                   key: const Key('empty_switch_to_managed_button'),
