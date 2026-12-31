@@ -1,6 +1,7 @@
 // OpusPieces (Runner/OggOpus.swift) on a Mac, read back with ffmpeg as the server does: every piece decodes to
 // exactly its n samples, the pieces of two runs put end to end are the input sample for sample in time (no gap,
-// no overlap), and a piece cut short by a kill still decodes.
+// no overlap), pieces of a run joined into one upload (Store.batch) decode to the same samples, and a piece cut short
+// by a kill still decodes.
 //   swiftc -o /tmp/oggopus app/ios/Runner/Store.swift app/ios/Runner/OggOpus.swift app/ios/OggOpusCheck/main.swift && /tmp/oggopus
 import AVFoundation
 
@@ -36,7 +37,7 @@ let cut = 31 * sr + 77  // an interruption: a second run takes over, its first p
 try record(0, cut, slices: [sr, sr, 5 * sr, sr / 2, 3 * sr + 5])
 try record(cut, total, slices: [20 * sr, sr])
 
-func decode(_ url: URL) -> [Float] {
+func decode(_ url: URL, chained: Bool = false) -> [Float] {  // chained: ffmpeg 9 says so of a second stream, and goes on
   let p = Process(), out = Pipe(), err = Pipe()
   p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
   p.arguments = ["ffmpeg", "-v", "error", "-i", url.path, "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"]
@@ -45,7 +46,7 @@ func decode(_ url: URL) -> [Float] {
   let d = out.fileHandleForReading.readDataToEndOfFile()
   p.waitUntilExit()
   let e = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-  precondition(p.terminationStatus == 0 && e.isEmpty, "ffmpeg: \(e)")
+  precondition(p.terminationStatus == 0 && (chained || e.isEmpty), "ffmpeg: \(e)")
   return d.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
 }
 
@@ -73,6 +74,16 @@ precondition(Set(lags).count == 1 && abs(lags[0]) <= 3, "decoded audio is \(lags
 let whole = corr(all[0...], src[0...])
 let seams = pieces.dropFirst().map { corr(all[$0.first ..< $0.first + 320], src[$0.first ..< $0.first + 320]) }  // first 20 ms of each piece
 precondition(whole > 0.85, "correlation \(whole)")
+
+// a run's pieces in one request: their bytes in a row (Uploader) are as long and as aligned as one by one
+for start in [0, cut] {
+  let run = pieces.filter { start == 0 ? $0.first < cut : $0.first >= cut }, joined = dir.appendingPathComponent("joined.ogg")
+  try run.reduce(Data()) { $0 + (try Data(contentsOf: $1.url)) }.write(to: joined)
+  let x = decode(joined, chained: true), n = run.reduce(0) { $0 + $1.n }
+  precondition(x.count == n, "joined: decoded \(x.count), n \(n)")
+  let c = corr(x[0...], all[start ..< start + n])
+  precondition(c > 0.98, "joined: correlation \(c) with the pieces one by one")
+}
 
 // killed while writing: the file ends mid-page; what is whole still decodes
 let killed = dir.appendingPathComponent("killed.ogg")

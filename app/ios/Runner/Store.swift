@@ -714,6 +714,25 @@ extension Store {
     return (start, n, at.count == 2 ? String(at[1]) : nil, gain)
   }
 
+  /// The first pieces of the queue `q` that go up as one request, at most 30: one device's 1 s pieces that follow each
+  /// other (a stop or a kill leaves a gap). Following means later: with what is said now first, the backlog after it is
+  /// older and goes on its own. The microphone's also join sample to sample, all Ogg at one gain: their one start, n
+  /// and gain then hold for every one of them (a piece a kill cut short has no n and goes alone, as do old .aac ones).
+  static func batch(_ q: [URL]) -> [URL] {
+    guard let f = q.first, var last = piece(f) else { return Array(q.prefix(1)) }
+    var out = [f]
+    for f in q.dropFirst() {
+      guard out.count < 30, let p = piece(f), p.device == last.device, (1...1500).contains(p.start - last.start) else { break }
+      if p.device == nil {
+        guard let n = last.n, p.n != nil, p.gainDb == last.gainDb, f.pathExtension == "ogg", out[0].pathExtension == "ogg",
+              abs(last.start + n / 16 - p.start) <= 1 else { break }  // 16 samples a ms; starts are rounded down
+      }
+      out.append(f)
+      last = p
+    }
+    return out
+  }
+
   static let maxPieceSeconds: Double = 3600
 
   /// The audio length of one queued/archived piece: the microphone's sample count when its name has one, else the
