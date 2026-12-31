@@ -2234,17 +2234,17 @@ abstract class AppLocalizations {
   /// **'Wi-Fi 快传中'**
   String get linkBeanWifi;
 
-  /// No description provided for @beanFeishuBound.
+  /// No description provided for @beanVendorBound.
   ///
   /// In zh, this message translates to:
   /// **'已绑定厂商 App'**
-  String get beanFeishuBound;
+  String get beanVendorBound;
 
-  /// No description provided for @beanFeishuNotBound.
+  /// No description provided for @beanVendorNotBound.
   ///
   /// In zh, this message translates to:
   /// **'未绑定厂商 App'**
-  String get beanFeishuNotBound;
+  String get beanVendorNotBound;
 
   /// No description provided for @beanControls.
   ///

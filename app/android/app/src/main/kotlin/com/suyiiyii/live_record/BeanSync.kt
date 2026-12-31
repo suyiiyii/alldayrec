@@ -638,7 +638,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             wifiEnd("done", "none")
             return
         }
-        if (battery != null && battery < 30) {  // the bean opens no hotspot below 30% (Feishu's manual), and it costs power
+        if (battery != null && battery < 30) {  // the bean opens no hotspot below 30% (the maker's manual), and it costs power
             io.log("bean_wifi_fail", "电量 $battery% 低于 30%，不开热点，接着用蓝牙", "warn", mapOf("step" to "battery", "battery" to battery))
             wifiNote = say("beanWifiLowBattery", "battery" to battery)
             wifiEnd("done", "fail")
@@ -1199,7 +1199,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     }
 
     /** The files the server has whole go off the bean, one at a time, each once (the owner, 10-25: what stays on it can
-     *  be read by anyone near while no phone is connected; Feishu deletes too). An unclear answer leaves the file. */
+     *  be read by anyone near while no phone is connected; the vendor app deletes too). An unclear answer leaves the file. */
     private fun prune() {
         for (id in confirmed() + ghosts.toList() - kept) {
             if (BeanDebug.keepFiles) {  // SU-722: nothing noted, so with it off the next prune() deletes as ever
@@ -1254,7 +1254,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             0x1A0A -> if (x != null && (p.size < 9 || Bean.u32(p, 5).let { it == 0L || it == x.file })) {
                 val result = p.getOrNull(0)?.toInt()?.and(255) ?: 0
                 complete(x, result)
-                // over Wi-Fi, a file read whole: answered, and the next asked for 600 ms on (Feishu's SDK)
+                // over Wi-Fi, a file read whole: answered, and the next asked for 600 ms on (the vendor SDK)
                 if (overWifi && result == 0) { send(Bean.wifiDone()); quietUntil = maxOf(quietUntil, io.now() + WIFI_DONE_MS) }
             }
             0x1A06 -> if (p.size >= 4) {  // a new file: recording began, or the bean went on in the next file
@@ -1668,7 +1668,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         val WIFI_ENDS = mapOf("豆子没回音" to "beanWifiNoAnswer", "豆子开始录音，回蓝牙" to "beanWifiRecording",
             "豆子一直忙（code 4）" to "beanWifiBusy", "30 s 没收到单元" to "beanWifiNoUnits")
         const val PACE_MS = 200L  // between transfers (ws/soundcore: the SDK's 200 ms)
-        const val WIFI_DONE_MS = 600L  // over Wi-Fi after a file's 1A/0A answered, before the next 1A/07 (Feishu's SDK)
+        const val WIFI_DONE_MS = 600L  // over Wi-Fi after a file's 1A/0A answered, before the next 1A/07 (the vendor SDK)
         const val REST_UNITS = 1500L  // 30 s of audio, 5 s to send (about 300 units/s): about what a new connection costs
         /** The sync summary from the three facts (what the bean has, the phone has, the server has: units lacking,
          *  owe()), the fast transfer's step and the bytes of closed files read now; the one answer of the top bar's chip,

@@ -51,7 +51,7 @@ def test_join(tmp_path, monkeypatch):
 
 
 def test_bean_join(tmp_path):
-    """A Feishu bean's audio as the Android app uploads it (Bean.kt, Store.oggOpus): its units' 160-byte packets, 20 ms
+    """A D3200 bean's audio as the Android app uploads it (Bean.kt, Store.oggOpus): its units' 160-byte packets, 20 ms
     CELT, stereo, 16 kHz, one running encoder cut into pieces. ffmpeg takes them as they are (mono out); a piece that
     goes on from the one before starts as the one stream does."""
     db.open_db(tmp_path / "t.db")

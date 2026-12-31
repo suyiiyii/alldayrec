@@ -41,7 +41,7 @@ const reply = (status: number) => async () => Response.json({ detail: "no such c
 assert.equal(await failure(reply(404)), 404);
 assert.equal(await failure(reply(502)), 502);
 assert.equal(await failure(async () => Promise.reject(new TypeError("Failed to fetch"))), 0);
-// a Feishu bean's charging case, only when its status has one
+// a D3200 bean's charging case, only when its status has one
 i18n.global.locale.value = "zh";
 assert.equal(caseText({ at: "", battery: 50, case_battery: 80 }), "充电仓 80%");
 assert.equal(caseText({ at: "", battery: 50 }), "");

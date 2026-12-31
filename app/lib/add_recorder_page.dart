@@ -177,7 +177,7 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
             ? (l.busyOtherPhone, null)
             : bound
                 ? (l.boundOtherPhone, TextButton(onPressed: () => _bind(d, true), child: Text(l.forceBind)))
-                : (beanText(l, d).isNotEmpty ? '' : state < 0 ? l.oldFirmware : l.notBound,  // a bean: what Feishu has of it
+                : (beanText(l, d).isNotEmpty ? '' : state < 0 ? l.oldFirmware : l.notBound,  // a bean: its vendor binding state
                     FilledButton(onPressed: () => _bind(d, false), child: Text(l.bind)));
     return Card.outlined(
       child: ListTile(
@@ -194,10 +194,10 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
   }
 }
 
-/// A Feishu recorder bean's advertised flags: whether a Feishu account has it (bit 7), and the byte itself, which the
+/// A D3200 recorder bean's advertised flags: whether the vendor app has it (bit 7), and the byte itself, which the
 /// first tests with one want to see before and after this phone connects to it; '' for a recorder of ours.
 String beanText(AppLocalizations l, Map d) {
   final flags = d['flags'] as int? ?? -1;
   if (flags < 0) return '';
-  return '${flags & 0x80 != 0 ? l.beanFeishuBound : l.beanFeishuNotBound} (0x${flags.toRadixString(16).padLeft(2, '0').toUpperCase()})';
+  return '${flags & 0x80 != 0 ? l.beanVendorBound : l.beanVendorNotBound} (0x${flags.toRadixString(16).padLeft(2, '0').toUpperCase()})';
 }

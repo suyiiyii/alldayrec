@@ -120,7 +120,7 @@ final class Inbox<T> {
   var isEmpty: Bool { c.lock(); defer { c.unlock() }; return items.isEmpty }
 }
 
-/// The add-recorder page's list: the recorders around and the state each advertises; Feishu recorder beans too
+/// The add-recorder page's list: the recorders around and the state each advertises; D3200 recorder beans too
 /// (BeanLink.swift), with the flags byte they advertise (a bean has no binding of ours to say: state 0).
 final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private struct Seen { let name: String, fullNameConfirmed: Bool, rssi: Int, state: Int, mv: Int, card: Int, busy: Bool, at: Date; var flags = -1 }

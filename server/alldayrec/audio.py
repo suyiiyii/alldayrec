@@ -159,7 +159,7 @@ DEHUM_MIN = 50  # quiet frames (0.5 s) a piece needs for its hum to be taken out
 
 def celt(packet: bytes) -> int:
     """The ms of an Opus packet whose TOC says CELT, one frame of 10 ms (a recorder's encoder, firmware codec.c) or
-    20 ms (the Feishu bean's, stereo); 0 for anything else."""
+    20 ms (the D3200 bean's, stereo); 0 for anything else."""
     return {2: 10, 3: 20}.get(packet[0] >> 3 & 3, 0) if len(packet) > 0 and packet[0] >> 3 >= 16 and packet[0] & 3 == 0 else 0
 
 
@@ -181,7 +181,7 @@ def dehum(x: np.ndarray) -> np.ndarray:
 def primed(prev: bytes, body: bytes) -> bytes:
     """body, an Ogg Opus piece of a recorder, with the last PREROLL packets of the piece it goes on from (`prev`) put
     ahead of its own and skipped (pre-skip): the decoder then has the state the board's encoder had. A recorder's pieces
-    are slices of one running encoder (CELT, 10 ms frames, pre-skip 0: the app's Store.oggOpus, lr_sync; a Feishu
+    are slices of one running encoder (CELT, 10 ms frames, pre-skip 0: the app's Store.oggOpus, lr_sync; a D3200
     bean's: 20 ms, stereo); a fresh decoder starting inside it put out the piece's first 10-40 ms up to 26 dB too loud,
     a click at every join, each second while the app is in front (10-08). Anything else (an iPhone's own microphone:
     SILK, 20 ms; a phone that starts each piece anew) is body unchanged."""

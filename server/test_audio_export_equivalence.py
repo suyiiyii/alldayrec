@@ -511,7 +511,7 @@ def test_randomized_equivalence(tmp_path, monkeypatch, seed):
 
 
 def test_bean_stereo_and_crc_equivalence(tmp_path):
-    """Feishu bean stereo 20ms CELT (primed) and fast Ogg CRC-32 match legacy reference."""
+    """D3200 bean stereo 20ms CELT (primed) and fast Ogg CRC-32 match legacy reference."""
     db.open_db(tmp_path / "bean.db")
     bean_ogg = subprocess.run(
         ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=4:c=pink:r=16000:a=0.05:seed=5",

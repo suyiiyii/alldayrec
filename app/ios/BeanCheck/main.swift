@@ -1,4 +1,4 @@
-// The Feishu recorder bean on the iPhone (Runner/Bean.swift), the cases of the Android app's BeanTest.kt: the protocol
+// The D3200 recorder bean on the iPhone (Runner/Bean.swift), the cases of the Android app's BeanTest.kt: the protocol
 // against ws/soundcore's byte vectors (fixtures/bean-crypto.json, 0BSD), and BeanSync against a fake bean (FakeBean
 // below: synthetic keys, files and audio, a made-up serial and MAC; nothing of a real bean). CryptoKit and CommonCrypto,
 // so macOS only (CI: the app workflow's bean-check job):
@@ -52,9 +52,9 @@ check(Bean.sends, [0x0101, 0x01A6, 0x2E01, 0x1A0E, 0x1A07, 0x1A05, 0x1A02])
 check(Bean.hex(Bean.wifiOn("LR-1a2b3c4d", "0123456789abcdef")), "08ee0000001a052700" + "0b" + Bean.hex(Array("LR-1a2b3c4d".utf8)) + "10" +
       Bean.hex(Array("0123456789abcdef".utf8)) + "d8")
 check(Bean.hex(Bean.wifiOff()), "08ee0000001a020a001c")
-// Eliqi797's WebSocket request, its last byte 0x1B as Feishu's SDK and ws/soundcore send it, not the sum (cb)
+// Eliqi797's WebSocket request, its last byte 0x1B as the vendor SDK and ws/soundcore send it, not the sum (cb)
 check(Bean.hex(Bean.wifiTransfer(1_794_126_868, 0)), "08ee0000001a07120000000000" + "1434f06a" + "1b")
-check(Bean.hex(Bean.wifiDone()), "08ee0000001a0a0b0001" + "26")  // a file's 1A/0A answered (Feishu's SDK)
+check(Bean.hex(Bean.wifiDone()), "08ee0000001a0a0b0001" + "26")  // a file's 1A/0A answered (the vendor SDK)
 for f in [Bean.wifiOn("x", "password1"), Bean.wifiOff()] { check(Bean.allowed(f), true) }
 // over Wi-Fi only (the hotspot's WebSocket): the request ending 0x1B and the 1A/0A answer; never over BLE
 for f in [Bean.wifiTransfer(1, 166), Bean.wifiDone()] { check([Bean.allowed(f), Bean.allowed(f, wifi: true)], [false, true]) }
@@ -954,7 +954,7 @@ do {
   let again = error(BeanSync.Again.self) { try sync.session(since: t0 - 3_600_000, steps: "") }
   check(again.description.contains("都取到了"), true, again.description)
   check(bean.transfers, [[b, 500, 0], [a, 0, 0]])
-  // each file read whole answered (1A/0A 01), the next asked for 600 ms after it (Feishu's SDK)
+  // each file read whole answered (1A/0A 01), the next asked for 600 ms after it (the vendor SDK)
   let cmds = bean.sent.map { Int($0[5]) << 8 | Int($0[6]) }.filter { $0 == 0x1A07 || $0 == 0x1A0A }
   check(cmds, [0x1A07, 0x1A0A, 0x1A07, 0x1A0A])
   let ack = bean.sent.firstIndex { $0[5] == 0x1A && $0[6] == 0x0A }!, next = bean.sent.lastIndex { $0[5] == 0x1A && $0[6] == 0x07 }!
@@ -963,7 +963,7 @@ do {
   check(bean.sent[next].last, 0x1B)
 }
 
-/// A file's 1A/0A with a failure code over Wi-Fi: not answered (Feishu answers only a file read whole).
+/// A file's 1A/0A with a failure code over Wi-Fi: not answered (the vendor SDK answers only a file read whole).
 do {
   let dir = tmp()
   let bean = FakeBean(t0)
