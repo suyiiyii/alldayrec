@@ -1,0 +1,28 @@
+FFmpeg
+
+AllDayRec Launcher bundles a standalone, statically linked FFmpeg binary inside
+the desktop application bundle (`Contents/Resources/bin/ffmpeg` on macOS,
+`bin\ffmpeg.exe` on Windows) at release packaging time so users do not need to
+install FFmpeg manually. FFmpeg is invoked exclusively as a separate child
+process by the local AllDayRec server; neither the launcher nor the server links
+against FFmpeg libraries in-process.
+
+FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project.
+Copyright (c) 2000-2026 the FFmpeg developers.
+Project website & source code: https://ffmpeg.org/
+
+License terms & release packaging requirements:
+- Official AllDayRec Launcher releases should bundle an LGPL-only static build
+  of FFmpeg (`--disable-gpl --disable-nonfree`), licensed under GNU Lesser
+  General Public License (LGPL) version 2.1 or later
+  (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html).
+- If a custom/local package bundles a GPL-enabled FFmpeg build, that packaged
+  artifact is subject to GNU General Public License (GPL) version 2 or later
+  (https://www.gnu.org/licenses/old-licenses/gpl-2.0.html), and the full
+  applicable license text plus matching source archive must be distributed
+  alongside the release artifact.
+- Exact build configuration and license banner of any packaged binary can be
+  inspected via `ffmpeg -version` and `ffmpeg -L`.
+- Before publishing the first official GitHub Release (`launcher-v*`), attach
+  the full LGPL/GPL license text and corresponding FFmpeg source tarball/link
+  to that release.
