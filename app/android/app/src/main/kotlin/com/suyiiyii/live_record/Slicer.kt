@@ -17,7 +17,8 @@ import java.nio.ByteBuffer
  *  BleLink makes the pieces, as long as sliceS() says, and counts them in `files`. */
 class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: Int, @Volatile var offS: Int,
              private val ble: Boolean = false, private val am: AudioManager? = null, private val device: String = "phone",
-             private val onPiecePublished: ((File) -> Unit)? = null) {
+             private val onPieceStart: ((Long) -> Unit)? = null,
+             private val onPieceHandoff: ((() -> File) -> Unit)? = null) {
     private val events = DeviceLog.channel()
     @Volatile var foreground = true
     @Volatile var screenOff = false
@@ -69,6 +70,7 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
                 it.start()
             }
             activePieceStartMs = pieceStart
+            onPieceStart?.invoke(pieceStart)
             fileStartUs = ptsUs
             fileSlice = state
         }
@@ -78,13 +80,24 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
     private fun closeFile() {
         muxer?.let { it.stop(); it.release() }
         muxer = null
-        activePieceStartMs = 0L
-        part?.let {
-            val published = publishPiece(it)
-            files++
-            onPiecePublished?.invoke(published)
-        }
+        val closing = part
         part = null
+        if (closing != null) {
+            val handoff = onPieceHandoff
+            if (handoff != null) {
+                handoff {
+                    activePieceStartMs = 0L
+                    publishPiece(closing)
+                }
+            } else {
+                activePieceStartMs = 0L
+                publishPiece(closing)
+            }
+            files++
+        } else {
+            activePieceStartMs = 0L
+            onPieceStart?.invoke(0L)
+        }
     }
 
     // What the server's timeline says of this recording, as device-log events of the phone's audio

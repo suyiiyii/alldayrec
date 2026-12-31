@@ -1117,15 +1117,21 @@ do {
         "stale epoch write after clear is rejected")
   check(WidgetSharedStore.load(defaults: testDefaults).signedIn, false, "store stays cleared after stale write")
 
-  // P1-1: logout clear with freeze=true blocks stop() callbacks before credentials revoke until unfreeze()
+  // P1-1: logout clear with freeze=true blocks stop() callbacks before credentials revoke until explicit unfreeze/save
   WidgetSharedStore.save(snapshot: snap, defaults: testDefaults)
   WidgetSharedStore.clear(defaults: testDefaults, freeze: true)
   check(WidgetSharedStore.isFrozen(), true, "store frozen on logout clear")
   check(WidgetSharedStore.save(snapshot: snap, defaults: testDefaults), false,
         "frozen store rejects rebuild from stop() callback during logout")
+  check(WidgetSharedStore.save(json: encoded!, defaults: testDefaults), false,
+        "frozen store rejects plain save(json) without explicit unfreezeIfSignedIn")
   check(WidgetSharedStore.load(defaults: testDefaults).signedIn, false, "frozen store stays signedOut")
+  check(WidgetSharedStore.save(json: encoded!, defaults: testDefaults, unfreezeIfSignedIn: true), true,
+        "explicit signed-in widgetSnapshot unfreezes for new session")
+  check(WidgetSharedStore.isFrozen(), false, "unfreezeIfSignedIn clears freeze flag")
+  WidgetSharedStore.clear(defaults: testDefaults, freeze: true)
   WidgetSharedStore.unfreeze()
-  check(WidgetSharedStore.isFrozen(), false, "unfreeze restores writes for new session")
+  check(WidgetSharedStore.isFrozen(), false, "explicit unfreeze restores writes for new session")
   check(WidgetSharedStore.save(snapshot: snap, defaults: testDefaults), true, "new session can save after unfreeze")
 
   // Toggle rules: explicit conflict rejects (even when connected) + unknown source fail-closed + paused bean Resume

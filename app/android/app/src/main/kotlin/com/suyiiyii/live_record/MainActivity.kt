@@ -438,15 +438,17 @@ class MainActivity : FlutterActivity() {
                     // an old bond the recorder may have forgotten; a bean is never paired (one Feishu paired stays as it is)
                     if (d.bondState == BluetoothDevice.BOND_BONDED && !Bean.isBean(call.argument<String>("name"))) Ble.removeBond(d)
                     val p = RecordingAccount.prefs(this)
-                    val nextSourceGen = p.getLong(WidgetSourceGuard.KEY_SOURCE_GEN, 0L) + 1L
-                    val e = p.edit().putString("bleName", call.argument<String>("name"))
-                        .putString("bleAddress", addr).putString("source", "ble")
-                        .putLong(WidgetSourceGuard.KEY_SOURCE_GEN, nextSourceGen)
-                        .putBoolean("bindPending", true).putBoolean("bindForce", call.argument<Boolean>("force")!!)
-                        .remove("bleKicked").remove("bleBoot").remove("bleModel").remove("bleFw")
-                    // the one bound before: its backlog no longer comes from here (Dart: releaseHold)
-                    p.getString("bleName", null)?.takeIf { it != call.argument<String>("name") }?.let { e.remove("hold:${Ble.tag(it)}") }
-                    e.commit()
+                    val newName = call.argument<String>("name")
+                    val prevName = p.getString("bleName", null)
+                    WidgetSourceGuard.setSource(p, "ble") {
+                        putString("bleName", newName)
+                        putString("bleAddress", addr)
+                        putBoolean("bindPending", true)
+                        putBoolean("bindForce", call.argument<Boolean>("force")!!)
+                        remove("bleKicked").remove("bleBoot").remove("bleModel").remove("bleFw")
+                        // the one bound before: its backlog no longer comes from here (Dart: releaseHold)
+                        prevName?.takeIf { it != newName }?.let { remove("hold:${Ble.tag(it)}") }
+                    }
                     AllDayRecWidgetUpdater.syncNativeState(this, null)
                     result.success(null)
                 }
@@ -488,12 +490,11 @@ class MainActivity : FlutterActivity() {
                     Thread {
                         val addr = p.getString("bleAddress", null); val name = p.getString("bleName", null)
                         // first: the link must not reconnect when the recorder drops it
-                        val nextSourceGen = p.getLong(WidgetSourceGuard.KEY_SOURCE_GEN, 0L) + 1L
-                        val e = p.edit().remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleModel").remove("bleFw").remove("bindPending")
-                            .remove("bindForce").remove("bleKicked").putString("source", "mic")
-                            .putLong(WidgetSourceGuard.KEY_SOURCE_GEN, nextSourceGen)
-                        name?.let { e.remove("hold:${Ble.tag(it)}").remove("wifiAt:${Ble.tag(it)}") }  // its backlog no longer comes from here, nor a fast transfer it was in
-                        e.commit()
+                        WidgetSourceGuard.setSource(p, "mic") {
+                            remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleModel").remove("bleFw").remove("bindPending")
+                                .remove("bindForce").remove("bleKicked")
+                            name?.let { remove("hold:${Ble.tag(it)}").remove("wifiAt:${Ble.tag(it)}") }  // its backlog no longer comes from here, nor a fast transfer it was in
+                        }
                         val forgot = link?.forgetAll() ?: false
                         name?.let { events.app(Ble.tag(it), "unbind", if (forgot) "解除绑定：录音设备忘掉了所有手机"
                             else if (Bean.isBean(it)) "解除绑定：这台手机不再连这颗录音豆（豆子那边什么也不改）" else "解除绑定：录音设备没连上，只有这台手机忘掉了它") }
@@ -568,7 +569,12 @@ class MainActivity : FlutterActivity() {
                 "widgetSnapshot" -> {
                     val epoch = RecordingAccount.epoch(this)
                     if (RecordingAccount.scope(this) != QueueIdentity.OFF) {
-                        AllDayRecWidgetUpdater.saveAndRefresh(this, call.argument<String>("json"), expectedAccountEpoch = epoch)
+                        AllDayRecWidgetUpdater.saveAndRefresh(
+                            this,
+                            call.argument<String>("json"),
+                            expectedAccountEpoch = epoch,
+                            unfreezeIfSignedIn = true,
+                        )
                     }
                     result.success(null)
                 }
@@ -576,14 +582,18 @@ class MainActivity : FlutterActivity() {
                     AllDayRecWidgetUpdater.clearAndRefresh(this, freeze = true)
                     result.success(null)
                 }
+                "unfreezeWidget" -> {
+                    if (RecordingAccount.scope(this) != QueueIdentity.OFF &&
+                        RecordingAccount.prefs(this).uploadTarget() != null
+                    ) {
+                        WidgetSnapshotStore.unfreeze()
+                    }
+                    result.success(null)
+                }
                 "source" -> {
                     val src = call.argument<String>("source")
                     if (src == "mic" || src == "ble") {
-                        val p = RecordingAccount.prefs(this)
-                        val nextSourceGen = p.getLong(WidgetSourceGuard.KEY_SOURCE_GEN, 0L) + 1L
-                        p.edit().putString("source", src)
-                            .putLong(WidgetSourceGuard.KEY_SOURCE_GEN, nextSourceGen)
-                            .commit()
+                        WidgetSourceGuard.setSource(RecordingAccount.prefs(this), src)
                         AllDayRecWidgetUpdater.syncNativeState(this, null)
                     }
                     result.success(null)

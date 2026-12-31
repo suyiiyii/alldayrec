@@ -195,12 +195,40 @@ object RecordingToday {
     private val ledger = TodayLedger()
     private var activeDirPath: String? = null
     private var lastSyncedDirMs: Long = 0L
+    private var activePieceStartMs: Long = 0L
 
     fun reset() {
         synchronized(lock) {
             ledger.reset()
             activeDirPath = null
             lastSyncedDirMs = 0L
+            activePieceStartMs = 0L
+        }
+    }
+
+    fun onActivePieceStart(startMs: Long) {
+        synchronized(lock) {
+            activePieceStartMs = if (startMs > 0L) startMs else 0L
+        }
+    }
+
+    /** Atomically clears the active `.part` piece timer, renames `.part` -> `.ogg`, and records the
+     *  finalized piece in [ledger] under the same [lock] used by [seconds], eliminating any single-tick
+     *  duplicate-read or zero-drop window during piece rotation. */
+    fun handoffPublishedPiece(dir: File, prefs: SharedPreferences?, publish: () -> File): File {
+        synchronized(lock) {
+            activePieceStartMs = 0L
+            val file = publish()
+            val startMs = Uploader.startMs(file)
+            if (startMs > 0L) {
+                val sec = TodayLedger.pieceSeconds(file)
+                if (sec > 0.0) {
+                    if (prefs != null) ensureLoadedLocked(prefs, dir)
+                    else if (activeDirPath != dir.absolutePath) activeDirPath = dir.absolutePath
+                    ledger.addLiveSpan(file.name, startMs, sec)
+                }
+            }
+            return file
         }
     }
 
@@ -232,6 +260,7 @@ object RecordingToday {
         dir: File,
         prefs: SharedPreferences? = null,
         activeStartMs: Long = 0L,
+        useTrackedActive: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
     ): Int {
         synchronized(lock) {
@@ -241,7 +270,8 @@ object RecordingToday {
                 lastSyncedDirMs = nowMs
                 scanQueueLocked(dir)
             }
-            return ledger.secondsNow(nowMs = nowMs, activeStartMs = activeStartMs)
+            val effectiveActive = if (useTrackedActive) activePieceStartMs else activeStartMs
+            return ledger.secondsNow(nowMs = nowMs, activeStartMs = effectiveActive)
         }
     }
 

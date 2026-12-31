@@ -1,6 +1,7 @@
 package com.suyiiyii.live_record
 
 import android.content.Context
+import android.content.SharedPreferences
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -278,6 +279,46 @@ sealed class WidgetTogglePlan {
 object WidgetSourceGuard {
     const val KEY_SOURCE = "source"
     const val KEY_SOURCE_GEN = "sourceGen"
+    private val lock = Any()
+
+    /** Serializes all source reads, read-increment-write updates, and start validations under one
+     *  lock so main-thread source switches, background unbind, and RecorderService starts can never
+     *  lose a `sourceGen` increment or race a delayed mic start against a newly selected BLE source. */
+    fun setSource(
+        prefs: SharedPreferences,
+        source: String,
+        mutate: SharedPreferences.Editor.() -> Unit = {},
+    ): Long = synchronized(lock) {
+        val next = prefs.getLong(KEY_SOURCE_GEN, 0L) + 1L
+        prefs.edit().apply {
+            mutate()
+            putString(KEY_SOURCE, source)
+            putLong(KEY_SOURCE_GEN, next)
+        }.commit()
+        next
+    }
+
+    fun current(prefs: SharedPreferences): Pair<String?, Long> = synchronized(lock) {
+        prefs.getString(KEY_SOURCE, null) to prefs.getLong(KEY_SOURCE_GEN, 0L)
+    }
+
+    /** Atomically validates a start intent against the persisted source/generation and runs [apply]
+     *  while holding the guard lock. Returns `false` if a stale widget start was rejected. */
+    fun validateAndApplyStart(
+        prefs: SharedPreferences,
+        widgetStart: Boolean,
+        expectedSource: String?,
+        expectedSourceGen: Long,
+        apply: (persistedSource: String?, persistedSourceGen: Long) -> Unit,
+    ): Boolean = synchronized(lock) {
+        val currentSource = prefs.getString(KEY_SOURCE, null)
+        val currentGen = prefs.getLong(KEY_SOURCE_GEN, 0L)
+        if (widgetStart && !allowWidgetStart(expectedSource, expectedSourceGen, currentSource, currentGen)) {
+            return false
+        }
+        apply(currentSource, currentGen)
+        true
+    }
 
     /** Validates whether a delayed widget-initiated start intent is still allowed to start
      *  recording. Rejects any intent whose requested source or source generation disagrees with
@@ -626,9 +667,10 @@ object WidgetSnapshotStore {
         context: Context,
         json: String?,
         expectedAccountEpoch: Long? = null,
+        unfreezeIfSignedIn: Boolean = false,
         publish: (WidgetSnapshot) -> Unit,
     ): Boolean = synchronized(storeLock) {
-        if (!saveLocked(context, json, expectedAccountEpoch)) return false
+        if (!saveLocked(context, json, expectedAccountEpoch, unfreezeIfSignedIn)) return false
         publish(loadLocked(context))
         true
     }
@@ -706,14 +748,23 @@ object WidgetSnapshotStore {
     private fun currentGuardLocked(context: Context): Pair<Long, Long> =
         runCatching { RecordingAccount.epoch(context) }.getOrDefault(0L) to clearGen
 
-    private fun saveLocked(context: Context, json: String?, expectedAccountEpoch: Long?): Boolean {
-        if (frozen) return false
+    private fun saveLocked(
+        context: Context,
+        json: String?,
+        expectedAccountEpoch: Long?,
+        unfreezeIfSignedIn: Boolean = false,
+    ): Boolean {
         val currentEpoch = runCatching { RecordingAccount.epoch(context) }.getOrDefault(0L)
         if (expectedAccountEpoch != null && expectedAccountEpoch != currentEpoch) return false
         val parsed = WidgetSnapshot.decode(json)
         if (parsed == null || !parsed.signedIn) {
             clearLocked(context, freeze = false)
             return false
+        }
+        if (frozen) {
+            if (!unfreezeIfSignedIn) return false
+            frozen = false
+            clearGen += 1L
         }
         prefs(context).edit().putString(KEY_SNAPSHOT, json).commit()
         return true

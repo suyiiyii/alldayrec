@@ -138,11 +138,9 @@ internal object RecordingAccount {
             prefs(ctx, next).edit().putBoolean("glance", false).apply()
             LiveSummaryPushReceiver.clear(ctx)
             RecordingToday.reset()
-            AllDayRecWidgetUpdater.clearAndRefresh(ctx, freeze = (target == null))
-            if (target != null) WidgetSnapshotStore.unfreeze()
+            AllDayRecWidgetUpdater.clearAndRefresh(ctx, freeze = true)
             DeviceLog.selectAccount(ctx)
         } else {
-            if (target != null) WidgetSnapshotStore.unfreeze()
             RecorderService.uploader?.refresh(target)
         }
         return next

@@ -49,10 +49,20 @@ object AllDayRecWidgetUpdater {
     }
 
     @JvmStatic
-    fun saveAndRefresh(context: Context, json: String?, expectedAccountEpoch: Long? = null) {
+    fun saveAndRefresh(
+        context: Context,
+        json: String?,
+        expectedAccountEpoch: Long? = null,
+        unfreezeIfSignedIn: Boolean = false,
+    ) {
         runCatching {
             val appCtx = context.applicationContext ?: context
-            WidgetSnapshotStore.saveAndPublish(appCtx, json, expectedAccountEpoch) { snapshot ->
+            WidgetSnapshotStore.saveAndPublish(
+                appCtx,
+                json,
+                expectedAccountEpoch,
+                unfreezeIfSignedIn = unfreezeIfSignedIn,
+            ) { snapshot ->
                 publishAllLocked(appCtx, snapshot)
             }
         }.onFailure {
@@ -88,7 +98,7 @@ object AllDayRecWidgetUpdater {
                 context = appCtx,
                 expectedGuard = guard,
                 transform = { existing ->
-                    val prefsSource = prefs.getString(WidgetSourceGuard.KEY_SOURCE, null)
+                    val prefsSource = WidgetSourceGuard.current(prefs).first
                     val resolvedSource = when {
                         prefsSource == "ble" || prefsSource == "mic" -> prefsSource
                         (status["source"] as? String) in setOf("ble", "mic") -> status["source"] as String
@@ -357,12 +367,13 @@ class AllDayRecWidgetActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_TOGGLE) return
         val appCtx = context.applicationContext ?: context
+        if (WidgetSnapshotStore.isFrozen()) return
         val guard = WidgetSnapshotStore.currentToken(appCtx)
         val prefs = RecordingAccount.prefs(appCtx)
         val signedIn = RecordingAccount.scope(appCtx) != QueueIdentity.OFF && prefs.uploadTarget() != null
         val existingSnap = WidgetSnapshotStore.load(appCtx)
         val status = RecorderService.status(RecordingAccount.chunks(appCtx), prefs)
-        val prefsSource = prefs.getString("source", null)
+        val (prefsSource, expectedSourceGen) = WidgetSourceGuard.current(prefs)
         val boundName = (status["tag"] as? String) ?: prefs.getString("bleName", null)
         val connected = status["connected"] == true
         val running = status["running"] == true
@@ -420,7 +431,6 @@ class AllDayRecWidgetActionReceiver : BroadcastReceiver() {
                     openApp(appCtx, "alldayrec://widget/toggle")
                     return
                 }
-                val expectedSourceGen = prefs.getLong(WidgetSourceGuard.KEY_SOURCE_GEN, 0L)
                 val startIntent = RecordingAccount.intent(appCtx).apply {
                     putExtra("widgetStart", true)
                     putExtra("expectedSource", "mic")

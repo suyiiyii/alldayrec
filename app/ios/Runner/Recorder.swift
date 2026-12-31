@@ -50,7 +50,6 @@ enum Recorder {
     let next = accounts.select(UploadTarget(a["server"] as? String, a["token"] as? String),
                                accountId: a["accountId"] as? String)
     if queue.refresh(from: next) {
-      if hasCredentials { WidgetSharedStore.unfreeze() }
       uploader?.retry()
     } else {
       WidgetSharedStore.clear(freeze: true)
@@ -70,8 +69,7 @@ enum Recorder {
       markedAt = 0
       applyNotice(.clear)
       queue = next
-      WidgetSharedStore.clear(freeze: !hasCredentials)
-      if hasCredentials { WidgetSharedStore.unfreeze() }
+      WidgetSharedStore.clear(freeze: true)
       WidgetCenter.shared.reloadAllTimelines()
       if #available(iOS 17.0, *) { Glance.clearLiveSummary() }
       DeviceLog.start(dir: next.support, prefs: next.prefs, target: { next.target })
@@ -369,7 +367,7 @@ enum Recorder {
         }
       case "widgetSnapshot":
         if hasCredentials, let json = a["json"] as? String {
-          if WidgetSharedStore.save(json: json) {
+          if WidgetSharedStore.save(json: json, unfreezeIfSignedIn: true) {
             WidgetCenter.shared.reloadAllTimelines()
           }
         }
@@ -377,6 +375,11 @@ enum Recorder {
       case "clearWidgetSnapshot":
         WidgetSharedStore.clear(freeze: true)
         WidgetCenter.shared.reloadAllTimelines()
+        result(nil)
+      case "unfreezeWidget":
+        if hasCredentials {
+          WidgetSharedStore.unfreeze()
+        }
         result(nil)
       case "source":
         if let src = a["source"] as? String, (src == "mic" || src == "ble") {
@@ -555,6 +558,7 @@ enum Recorder {
   /// Fail-closed toggle: a disconnected bean, LR recorder, or unknown source NEVER falls back to phone mic.
   static func handleWidgetToggle() async {
     await MainActor.run {
+      guard !WidgetSharedStore.isFrozen() else { return }
       let epoch = WidgetSharedStore.currentEpoch()
       let nowMs = now()
       let st = status()

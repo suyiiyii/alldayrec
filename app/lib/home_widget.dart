@@ -761,6 +761,7 @@ typedef WidgetSnapshotClear = Future<void> Function();
 class HomeWidgetController {
   final WidgetSnapshotPush _push;
   final WidgetSnapshotClear _clearNative;
+  final WidgetSnapshotClear _unfreezeNative;
   final http.Client Function() _clientFactory;
   final int Function() _nowMs;
   final WidgetLocalCache _cache;
@@ -780,14 +781,18 @@ class HomeWidgetController {
   HomeWidgetController({
     WidgetSnapshotPush? push,
     WidgetSnapshotClear? clearNative,
+    WidgetSnapshotClear? unfreezeNative,
     http.Client Function()? clientFactory,
     int Function()? nowMs,
     WidgetLocalCache? cache,
   })  : _push = push ?? Recorder.updateWidgetSnapshot,
         _clearNative = clearNative ?? Recorder.clearWidgetSnapshot,
+        _unfreezeNative = unfreezeNative ?? (clearNative != null ? _noopClear : Recorder.unfreezeWidgetSnapshot),
         _clientFactory = clientFactory ?? http.Client.new,
         _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch),
         _cache = cache ?? PrefsWidgetLocalCache();
+
+  static Future<void> _noopClear() async {}
 
   WidgetSnapshot? get lastSnapshot => _lastSnapshot;
   bool get isFrozen => _frozen;
@@ -803,6 +808,8 @@ class HomeWidgetController {
       await clear();
       return;
     }
+    await _unfreezeNative();
+    if (epoch != _epoch || _frozen) return;
     if (_activeOwnerKey != normalized) {
       _activeOwnerKey = normalized;
       _cachedConversations = null;

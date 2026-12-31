@@ -376,10 +376,14 @@ enum WidgetSharedStore {
   }
 
   @discardableResult
-  static func save(json: String, defaults: UserDefaults? = nil, expectedEpoch: UInt64? = nil) -> Bool {
+  static func save(
+    json: String,
+    defaults: UserDefaults? = nil,
+    expectedEpoch: UInt64? = nil,
+    unfreezeIfSignedIn: Bool = false
+  ) -> Bool {
     lock.lock()
     defer { lock.unlock() }
-    if _frozen { return false }
     if let expected = expectedEpoch, expected != _epoch { return false }
     let store = defaults ?? userDefaults()
     guard let parsed = WidgetSnapshot.decode(json), parsed.signedIn else {
@@ -387,6 +391,11 @@ enum WidgetSharedStore {
       store.removeObject(forKey: snapshotKey)
       store.synchronize()
       return false
+    }
+    if _frozen {
+      guard unfreezeIfSignedIn else { return false }
+      _frozen = false
+      _epoch &+= 1
     }
     store.set(json, forKey: snapshotKey)
     store.synchronize()

@@ -158,6 +158,15 @@ class Recorder {
     }
   }
 
+  /// Explicitly unfreezes native widget writes when Flutter activates a new signed-in session.
+  static Future<void> unfreezeWidgetSnapshot() async {
+    try {
+      await _ch.invokeMethod<void>('unfreezeWidget');
+    } on MissingPluginException {
+      // Older native host or unit test environment without widget channel.
+    }
+  }
+
   /// Immediately syncs the user's selected recording source (`'mic'` or `'ble'`) to native storage
   /// so widget start/stop buttons never act on a stale native source before BLE/mic starts.
   static Future<void> setSource(String source) async {
