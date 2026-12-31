@@ -11,7 +11,7 @@ the server's OpenAPI. Each description is the first sentence of the endpoint fun
 
 ## Authentication
 
-- Every request except `GET /api/health` (and any public paths declared by a plugged `AuthProvider` / `VoiceprintPolicyProvider`) needs a tenant's token: the header `Authorization: Bearer <token>`, or the cookie `token`. External deployments can also register a custom `AuthProvider` via `auth.install_provider()` with least-privilege scope enforcement (403 / WebSocket 4403 on unauthorized routes).
+- Every request except `GET /api/health` and the opt-in direct pairing endpoints (`POST /api/pair/request`, `GET /api/pair/status/{request_id}`, `POST /api/pair/verify`) (and any public paths declared by a plugged `AuthProvider` / `VoiceprintPolicyProvider`) needs a tenant's token: the header `Authorization: Bearer <token>`, or the cookie `token`. External deployments can also register a custom `AuthProvider` via `auth.install_provider()` with least-privilege scope enforcement (403 / WebSocket 4403 on unauthorized routes).
 - Open any GET page once with `?token=<token>`: the server sets a cookie valid for a year and redirects (303) to the address without the token.
 - Without a valid token, HTTP answers 401 and a WebSocket is closed with 4401.
 - When `tenants.json` has a single tenant whose token is empty, there is no authentication.
@@ -717,3 +717,39 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 | Method | Description | Parameters |
 |---|---|---|
 | `POST` | This sentence was said by `to`. | `sid` (path, string)<br>body: JSON object |
+
+### `/api/pair/request`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Start a two-minute request from a directly connected phone. | body: JSON Phone {`device_name`, `platform`, `app_version`} |
+
+### `/api/pair/status/{request_id}`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | Use X-Pair-Secret from the originating phone. | `request_id` (path, string) |
+
+### `/api/pair/requests`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `GET` | List codes for authenticated comparison. | — |
+
+### `/api/pair/requests/{request_id}/approve`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Approve as this account after comparing the phone's code. | `request_id` (path, string)<br>body: JSON object |
+
+### `/api/pair/requests/{request_id}/reject`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Reject a request. | `request_id` (path, string) |
+
+### `/api/pair/verify`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Prove identity for a fresh nonce without receiving a bearer token. | body: JSON object |

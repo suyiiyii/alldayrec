@@ -81,7 +81,7 @@ type: reference
 
 ## 认证
 
-- 除了 `GET /api/health`（以及自定义 `AuthProvider` / `VoiceprintPolicyProvider` 显式声明的公开路径），每个请求都要带一个租户的 token：请求头 `Authorization: Bearer <token>`，或者 cookie `token`；集成方也可通过 `auth.install_provider()` 注入自定义鉴权与最小权限 scope 检查（未授权返回 403 / WebSocket 4403）。
+- 除了 `GET /api/health`、显式启用的直连配对入口（`POST /api/pair/request`、`GET /api/pair/status/{{request_id}}`、`POST /api/pair/verify`）（以及自定义 `AuthProvider` / `VoiceprintPolicyProvider` 显式声明的公开路径），每个请求都要带一个租户的 token：请求头 `Authorization: Bearer <token>`，或者 cookie `token`；集成方也可通过 `auth.install_provider()` 注入自定义鉴权与最小权限 scope 检查（未授权返回 403 / WebSocket 4403）。
 - 任何一个 GET 页面带上 `?token=<token>` 打开一次，服务器会设置一年有效的 cookie，再 303 跳转到去掉 token 的地址。
 - 没有有效 token：HTTP 返回 401，WebSocket 以 4401 关闭。
 - `tenants.json` 里只有一个租户、且它的 token 为空时，不做认证。
@@ -122,7 +122,7 @@ the server's OpenAPI. Each description is the first sentence of the endpoint fun
 
 ## Authentication
 
-- Every request except `GET /api/health` (and any public paths declared by a plugged `AuthProvider` / `VoiceprintPolicyProvider`) needs a tenant's token: the header `Authorization: Bearer <token>`, or the cookie `token`. External deployments can also register a custom `AuthProvider` via `auth.install_provider()` with least-privilege scope enforcement (403 / WebSocket 4403 on unauthorized routes).
+- Every request except `GET /api/health` and the opt-in direct pairing endpoints (`POST /api/pair/request`, `GET /api/pair/status/{{request_id}}`, `POST /api/pair/verify`) (and any public paths declared by a plugged `AuthProvider` / `VoiceprintPolicyProvider`) needs a tenant's token: the header `Authorization: Bearer <token>`, or the cookie `token`. External deployments can also register a custom `AuthProvider` via `auth.install_provider()` with least-privilege scope enforcement (403 / WebSocket 4403 on unauthorized routes).
 - Open any GET page once with `?token=<token>`: the server sets a cookie valid for a year and redirects (303) to the address without the token.
 - Without a valid token, HTTP answers 401 and a WebSocket is closed with 4401.
 - When `tenants.json` has a single tenant whose token is empty, there is no authentication.

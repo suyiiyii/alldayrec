@@ -4,7 +4,15 @@ type: reference
 
 # Configuration
 
-The server's settings live in two places: `tenants.json` lists the people it serves, and environment variables (usually in `.env`) set everything else. When a required setting is missing, the server refuses to start and writes the missing ones to its log.
+Start `alldayrec` without keys to use the default Qwen engine. Open the session link printed in the terminal, verify a Bailian Beijing key and allow network access. The server then downloads models and opens the connection page. Complete environment configurations still start as before. Configure other engines with the variables below.
+
+## Local setup and diagnostics
+
+- Setup listens on `127.0.0.1` only. The wizard saves the key for Qwen and the default `qwen-plus` in `dashscope.key` (mode `0600`) under the data directory. Verification and consent create `lan.enabled`. Stop the service and move this marker aside to repeat setup.
+- `alldayrec status` and `alldayrec diagnose` output JSON. Choose a port with `--port`. Diagnostics check health, configured binding, interface types, free disk, ffmpeg and model catalog access without sending recordings. Catalog access does not guarantee quota for every model.
+- `alldayrec set-key` reads one line from standard input or prompts without echoing. Restart after updating the key. Initial consent still happens in the browser. For Docker, supply environment settings first, then enter a reachable host address and published port on the connection page.
+- The connection page offers a QR code and pending requests. The wizard enables discovery and direct pairing with network access. Existing installations must opt in with `PAIRING_ENABLED=1` on a trusted direct network. Set it to `0` to disable. HTTP is unencrypted. Keep pairing off on public or proxied deployments. QR codes work without multicast.
+- Run `alldayrec pair list`. Compare the six digits on both screens before running `alldayrec pair approve <request_id>`. If they differ, use `alldayrec pair reject <request_id>`. Select the approving account with `--tenant <id>` on multi-account servers.
 
 ## tenants.json
 
