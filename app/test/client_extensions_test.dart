@@ -20,11 +20,13 @@ void main() {
   final calls = <String>[];
   var device = board;
   var connected = true;
+  String? nativeFailure;
   var replySize = 2;
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     device = board;
     connected = true;
+    nativeFailure = null;
     replySize = 2;
     calls.clear();
     logs.clear();
@@ -36,6 +38,7 @@ void main() {
           return {'connected': connected, 'source': 'ble', 'hw': {'name': device, 'battery': 88, 'private': 'hidden'}};
         case 'deviceCommand':
           final args = call.arguments as Map;
+          if (nativeFailure != null) throw PlatformException(code: nativeFailure!);
           writes.add(args);
           if (replySize == -1) throw PlatformException(code: 'timeout');
           return args['expect'] ? (Uint8List(replySize)..first = args['op'] | 128) : null;
@@ -63,7 +66,11 @@ void main() {
     expect(cfg.me.single.path, paths.last);
     expect(cfg.settings.single.icon, Icons.help_outline);
     expect(strictOrigin('$server/me', server), isTrue);
-    expect(strictOrigin('$server/me', 'http://example.invalid'), isFalse);
+    expect(strictOrigin('$server/me', 'http://example.invalid'), isTrue);
+    expect(strictOrigin('$server:8080/me', 'http://example.invalid:8080'), isTrue);
+    expect(strictOrigin('$server:8081/me', 'http://example.invalid:8080'), isFalse);
+    expect(strictOrigin('http://example.invalid', server), isFalse);
+    expect(strictOrigin('$server/me', 'http://another.invalid'), isFalse);
     expect(strictOrigin('$server:8080/', server), isFalse);
     expect(strictOrigin('$server/rec/me', '$server/rec/'), isTrue);
     expect(strictOrigin('$server/recorder', '$server/rec'), isFalse);
@@ -167,10 +174,26 @@ void main() {
     expect(writes, isEmpty);
   });
 
+  test('only definite pre-write failures release a command id', () async {
+    for (final code in ['busy', 'device_not_connected', 'invalid_params', 'expired_before_write']) {
+      nativeFailure = code;
+      await expectLater(run(base, approve: true), fails(code == 'expired_before_write' ? 'timeout' : code));
+    }
+    nativeFailure = null;
+    await run(base, approve: true);
+    expect(writes.length, 1);
+    for (final code in ['reply_disconnected', 'reply_oversize']) {
+      nativeFailure = code;
+      final args = {...base, 'command_id': code};
+      await expectLater(run(args, approve: true), fails(code == 'reply_oversize' ? 'invalid_params' : 'device_not_connected'));
+      await expectLater(run(args, approve: true), fails('duplicate_command'));
+    }
+  });
+
   test('lost reply leaves a durable unknown outcome and never repeats the write', () async {
     replySize = -1;
     await expectLater(run(base, approve: true), fails('timeout'));
-    expect(logs.last['outcome'], 'sent_unknown');
+    expect(logs.last['outcome'], 'timeout');
     await expectLater(DeviceCommands().execute(base, 'account', () async => true, (_, _, _) async => true),
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'duplicate_command')
             .having((e) => e.message, 'message', contains('Check the device'))));
@@ -192,6 +215,21 @@ void main() {
     final no = await run({...base, 'command_id':'command-3','kind':'silent','timeout_ms':40000,'expect_reply':false});
     expect(no['reply_b64'], isNull);
     expect(writes.last['timeout'], 30000);
+  });
+
+  test('upgraded page can change its query while awaiting a reply but cannot leave its prefix', () async {
+    var url = '$server/rec/me?tab=1';
+    final replies = <String>[];
+    final bridge = NativeBridge(server: 'http://example.invalid/rec', owner: 'account', active: () => true,
+        currentUrl: () async => url, evaluate: (js) async => js.contains('location.origin === "$server"'),
+        reply: (r) async => replies.add(r), commands: runner, confirm: (_, _, _) async => false, offline: () {},
+        scan: (hint) async { url = hint!; return 'scanned'; });
+    await bridge.receive(jsonEncode({'id':'one','method':'capabilities'}));
+    Future<void> scan(String next) => bridge.receive(jsonEncode({'id':'two','method':'scan_qr','params':{'hint':next}}));
+    await scan('$server/rec/me?tab=2');
+    expect(replies.last, contains('scanned'));
+    await scan('$server/outside');
+    expect(replies.length, 2);
   });
 
   test('bridge requires top-document claim and capabilities, drops stale replies', () async {

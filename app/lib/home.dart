@@ -11,6 +11,8 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
+export 'client_extensions.dart' show sameOrigin;
+
 import 'account_auth.dart';
 import 'account_page.dart';
 import 'app_link.dart';
@@ -78,17 +80,6 @@ Map cannedStatus(String name) {
     'warning' => {...ble, 'note': {'code': 'uploadFailed', 'detail': 'HTTP 502'}, 'pending': 14, 'pendingBytes': 2400000},
     _ => {},
   };
-}
-
-/// Whether [url] is a page of [server] itself: scheme, host and port the same. Only such a page gets the AllDayRec bridge
-/// and the microphone, and the WebViews go nowhere else (App Store age rating: no unrestricted web access).
-/// One more: a server given as http://H whose pages are at https://H (it redirects there), on 443 or the server's port.
-/// Who trusts http://H already trusts what answers for H; other hosts and ports stay out.
-bool sameOrigin(String? url, String server) {
-  final u = Uri.tryParse(url ?? ''), s = Uri.tryParse(server);
-  if (u == null || s == null || u.host.isEmpty || u.host != s.host) return false;
-  if (u.scheme == s.scheme) return u.port == s.port;
-  return s.scheme == 'http' && u.scheme == 'https' && (u.port == 443 || u.port == s.port);
 }
 
 /// The WebViews' navigations: the server's pages, and what is no other site (about:blank, data:, blob:), load in the app;
@@ -875,7 +866,21 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           onNavigationRequest: (r) {
             final wLoad = currentLoad();
             if (serverOnly && !strictOrigin(r.url, _activeServer)) {
-              if (r.isMainFrame && wLoad != null && !wLoad.loaded) {
+              if (active() && wLoad?.loaded == true) {
+                navigation(r, _activeServer, (u) async {
+                  // NavigationRequest has no gesture flag. Match a trusted link tap
+                  // in the top document, never a redirect or a frame navigation.
+                  try {
+                    final tapped = await c.runJavaScriptReturningResult(
+                        'window.__alldayrecLinkTap?.(${jsonEncode(u)}) === true');
+                    if (tapped == true && active() && strictOrigin(await c.currentUrl(), _activeServer) && active()) {
+                      await Recorder.open(u);
+                    }
+                  } catch (_) {
+                    // The document may already have gone away.
+                  }
+                });
+              } else if (r.isMainFrame && wLoad != null) {
                 wLoad.blocked();
                 onModalChanged?.call();
               }
@@ -907,6 +912,24 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           onPageFinished: (u) {
             if (!active()) return;
             c.runJavaScript("document.documentElement.classList.add('in-app')").ignore();
+            if (serverOnly && strictOrigin(u, _activeServer)) {
+              c.runJavaScript('''
+                (() => {
+                  if (window.__alldayrecLinkTap) return;
+                  let href, until;
+                  document.addEventListener('click', e => {
+                    if (!e.isTrusted) return;
+                    href = e.target.closest?.('a[href]')?.href;
+                    until = performance.now() + 2000;
+                  }, true);
+                  window.__alldayrecLinkTap = url => {
+                    if (href !== url || performance.now() > until) return false;
+                    href = null;
+                    return true;
+                  };
+                })();
+              ''').ignore();
+            }
             if (tab != null) {
               webPerf.onPageFinished(tab, u.isEmpty ? _tabPaths[tab] : u,
                   failed: loads[tab].failed, evalJs: (js) => c.runJavaScript(js).ignore());

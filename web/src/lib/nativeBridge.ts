@@ -1,3 +1,5 @@
+import { call as apiCall } from "./api.ts";
+
 // Request/response channel for installed apps. Keep old AllDayRec messages independent.
 type Method = "scan_qr" | "share" | "notify" | "recorder_status" | "device_command";
 type Reply = { ok: true; result: Record<string, unknown> } | { ok: false; error: { code: string; message: string } };
@@ -63,9 +65,10 @@ export function installBridge(host: BridgeHost) {
       return { ok: false, error: { code: "unsupported_method", message: "Recorder commands unavailable" } };
     }
     try {
-      const response = await fetch("/api/client-config", { mode: "same-origin", redirect: "error", cache: "no-store" });
-      if (!response.ok) throw new Error();
-      const offers: unknown = (await response.json()).device_commands;
+      const config = await apiCall<{device_commands?: unknown}>("/api/client-config", {
+        mode: "same-origin", redirect: "error", cache: "no-store",
+      });
+      const offers = config.device_commands;
       const offer = Array.isArray(offers) && offers.find((item) => item?.command_id === id);
       if (offer) return call("device_command", offer);
       return { ok: false, error: { code: "invalid_params", message: "Unknown command" } };

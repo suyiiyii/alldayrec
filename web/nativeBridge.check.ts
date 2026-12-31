@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { configureAuthHooks } from "./src/lib/api.ts";
 import { installBridge, nativeBridge } from "./src/lib/nativeBridge.ts";
 
 assert.equal(nativeBridge, undefined);
@@ -26,17 +27,22 @@ assert.deepEqual(calls, ["capabilities", "share", "device_command"]);
 const original = globalThis.fetch;
 try {
   const command = { command_id: "example-1", op: 64 };
+  let refreshed = 0;
+  configureAuthHooks({ refreshSession: async () => { refreshed++; return true; } });
   globalThis.fetch = async (path, options) => {
     assert.equal(path, "/api/client-config");
     assert.equal(options?.mode, "same-origin");
     assert.equal(options?.redirect, "error");
+    if (!refreshed) return Response.json({}, { status: 401 });
     return Response.json({ device_commands: [command] });
   };
   assert.equal((await bridge.command("unknown")).ok, false);
   assert.deepEqual(await bridge.command("example-1"), { ok: true, result: command });
   assert.equal(calls.length, 4);
+  assert.equal(refreshed, 1);
   globalThis.fetch = async () => Response.json({});
   assert.equal((await bridge.command("example-1")).ok, false);
 } finally {
+  configureAuthHooks(null);
   globalThis.fetch = original;
 }

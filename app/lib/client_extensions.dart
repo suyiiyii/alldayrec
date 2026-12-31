@@ -2,11 +2,21 @@ import 'package:flutter/material.dart';
 
 import 'recorder.dart';
 
+/// Whether [url] is a page of [server] itself: scheme, host and port the same. Only such a page gets the AllDayRec bridge
+/// and the microphone, and the WebViews go nowhere else (App Store age rating: no unrestricted web access).
+/// One more: a server given as http://H whose pages are at https://H (it redirects there), on 443 or the server's port.
+/// Who trusts http://H already trusts what answers for H; other hosts and ports stay out.
+bool sameOrigin(String? url, String server) {
+  final u = Uri.tryParse(url ?? ''), s = Uri.tryParse(server);
+  if (u == null || s == null || u.host.isEmpty || u.host != s.host) return false;
+  if (u.scheme == s.scheme) return u.port == s.port;
+  return s.scheme == 'http' && u.scheme == 'https' && (u.port == 443 || u.port == s.port);
+}
+
 bool strictOrigin(String? url, String server) {
   final u = Uri.tryParse(url ?? ''), s = Uri.tryParse(server);
   if (u == null || s == null || u.userInfo.isNotEmpty || u.host.isEmpty ||
-      (u.scheme != 'https' && u.scheme != 'http') || u.scheme != s.scheme ||
-      u.host != s.host || u.port != s.port) {
+      (u.scheme != 'https' && u.scheme != 'http') || !sameOrigin(url, server)) {
     return false;
   }
   final base = s.path.replaceFirst(RegExp(r'/+$'), '');

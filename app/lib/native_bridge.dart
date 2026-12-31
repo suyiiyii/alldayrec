@@ -46,8 +46,13 @@ class NativeBridge {
     if (msg is! Map || msg['id'] is! String || !RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(msg['id'])) return;
     final url = await currentUrl();
     if (!current() || !strictOrigin(url, server)) return;
-    Future<bool> trusted() async => current() && await currentUrl() == url && current();
-    final origin = jsonEncode(Uri.parse(server).origin);
+    final pageOrigin = Uri.parse(url!).origin;
+    Future<bool> trusted() async {
+      if (!current()) return false;
+      final page = await currentUrl();
+      return current() && strictOrigin(page, server) && Uri.parse(page!).origin == pageOrigin;
+    }
+    final origin = jsonEncode(pageOrigin);
     final guard = 'window === window.top && location.origin === $origin';
     final id = jsonEncode(msg['id']);
     if (await evaluate('$guard && window.__alldayrecBridgeClaim?.($id, ${jsonEncode(raw)}) === true') != true ||
