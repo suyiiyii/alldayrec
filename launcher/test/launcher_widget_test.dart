@@ -383,4 +383,110 @@ void main() {
     expect(clipboardText, contains('8770'));
     expect(clipboardText, contains('alldayrec diagnose'));
   });
+
+  testWidgets('handles Windows tray actions: restartService, copyDiagnostics, toggleAutoStart',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(500, 960);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    String? copiedText;
+    final mockHttp = MockClient((req) async {
+      if (req.url.path == '/api/health') {
+        return http.Response('{"ok": true}', 200);
+      }
+      if (req.url.path == '/api/status') {
+        return http.Response('{"version": "0.4.0"}', 200);
+      }
+      if (req.url.path == '/api/pair/requests') {
+        return http.Response('{"enabled": true, "requests": []}', 200);
+      }
+      return http.Response('', 404);
+    });
+
+    final host = HeadlessDesktopHost(
+      runtimeInfo: DesktopRuntimeInfo(
+        platform: 'windows',
+        osVersion: 'Windows 11',
+        bundlePath: r'C:\Program Files\AllDayRec',
+        bundledFfmpegPath: '',
+        bundledServerPath: '',
+        defaultDataDir: tempDir.path,
+      ),
+    );
+    final apiClient = ServerApiClient(
+      httpClient: mockHttp,
+      tokenReader: _NoTokenReader(),
+    );
+    var launchCount = 0;
+    final supervisor = ServerSupervisor(
+      portProbe: _StubPortProbe(PortProbeResult.free),
+      processLauncher: _CountingLauncher(() => launchCount += 1),
+      commandResolver: ServerCommandResolver(),
+      healthProbe: apiClient.probeHealth,
+      dataDir: tempDir.path,
+    );
+    final pairing = PairingController(apiClient: apiClient, host: host);
+    final controller = LauncherController(
+      host: host,
+      supervisor: supervisor,
+      apiClient: apiClient,
+      pairingController: pairing,
+      updateManager: UpdateManager(httpClient: mockHttp, platformHint: 'windows'),
+      settingsStore: LauncherSettingsStore.inDataDir(tempDir.path),
+      statusPollInterval: const Duration(hours: 1),
+      autoStartServerOnInit: true,
+      copyToClipboard: (text) async => copiedText = text,
+    );
+    addTearDown(() async {
+      controller.dispose();
+      pairing.dispose();
+      supervisor.dispose();
+      await host.dispose();
+    });
+
+    await tester.runAsync(() => controller.initialize());
+    await tester.pumpWidget(AllDayRecLauncherApp(controller: controller));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.textContaining('缩到系统托盘'), findsOneWidget);
+    expect(launchCount, 1);
+
+    await tester.runAsync(() async {
+      host.emitTrayAction(TrayAction.restartService);
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+    });
+    await tester.pump();
+    expect(launchCount, 2);
+    expect(supervisor.state, ServerRunState.running);
+
+    await tester.runAsync(() async {
+      host.emitTrayAction(TrayAction.copyDiagnostics);
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+    });
+    await tester.pump();
+    expect(copiedText, isNotNull);
+    expect(copiedText, contains('windows'));
+
+    host.emitTrayAction(TrayAction.toggleAutoStart);
+    for (var i = 0; i < 6 && !host.trayHistory.last.autoStartEnabled; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 15)),
+      );
+      await tester.pump();
+    }
+    expect(host.autoStartEnabled, isTrue);
+    expect(host.trayHistory.last.autoStartEnabled, isTrue);
+  });
+}
+
+class _CountingLauncher implements ProcessLauncher {
+  _CountingLauncher(this.onStart);
+  final VoidCallback onStart;
+
+  @override
+  Future<ManagedProcess> start(ProcessLaunchSpec spec) async {
+    onStart();
+    return _StubProcess();
+  }
 }

@@ -102,39 +102,131 @@ class FfmpegResolution {
 class ServerCommandResolver {
   ServerCommandResolver({
     this.bundledServerPath = '',
+    this.bundledPythonPath = '',
     this.bundledFfmpegPath = '',
     this.fileExists,
+    this.dirExists,
     this.whichLookup,
-  });
+    bool? isWindows,
+    Map<String, String>? environment,
+  })  : _isWindows = isWindows ?? Platform.isWindows,
+        _environment = environment;
 
   final String bundledServerPath;
+  final String bundledPythonPath;
   final String bundledFfmpegPath;
   final bool Function(String path)? fileExists;
+  final bool Function(String path)? dirExists;
   final String? Function(String executable)? whichLookup;
+  final bool _isWindows;
+  final Map<String, String>? _environment;
+
+  p.Context get _path => _isWindows ? p.windows : p.posix;
+
+  Map<String, String> get _baseEnv => _environment ?? Platform.environment;
 
   bool _exists(String path) {
     if (path.isEmpty) return false;
     return (fileExists ?? (String f) => File(f).existsSync())(path);
   }
 
+  bool _directoryExists(String path) {
+    if (path.isEmpty) return false;
+    return (dirExists ?? (String d) => Directory(d).existsSync())(path);
+  }
+
+  String? _envValue(Map<String, String> env, String name) {
+    if (!_isWindows) return env[name];
+    final direct = env[name];
+    if (direct != null) return direct;
+    final lower = name.toLowerCase();
+    for (final entry in env.entries) {
+      if (entry.key.toLowerCase() == lower) return entry.value;
+    }
+    return null;
+  }
+
+  void _prependPath(Map<String, String> env, String dir) {
+    if (dir.isEmpty) return;
+    final sep = _isWindows ? ';' : ':';
+    String pathKey = 'PATH';
+    if (_isWindows) {
+      for (final key in env.keys) {
+        if (key.toLowerCase() == 'path') {
+          pathKey = key;
+          break;
+        }
+      }
+    }
+    final current = env[pathKey] ?? '';
+    env[pathKey] = current.isEmpty ? dir : '$dir$sep$current';
+  }
+
   String? _which(String name) {
     if (whichLookup != null) return whichLookup!(name);
-    final envPath = Platform.environment['PATH'] ?? '';
-    final sep = Platform.isWindows ? ';' : ':';
+    final env = _baseEnv;
+    final envPath = _envValue(env, 'PATH') ?? '';
+    final sep = _isWindows ? ';' : ':';
     final candidates = <String>[
       ...envPath.split(sep).where((e) => e.isNotEmpty),
-      if (Platform.isMacOS) p.join('/', 'opt', 'homebrew', 'bin'),
-      if (Platform.isMacOS) '/usr/local/bin',
-      if (Platform.isMacOS)
-        p.join(Platform.environment['HOME'] ?? '', '.local', 'bin'),
+      if (!_isWindows && Platform.isMacOS) p.posix.join('/', 'opt', 'homebrew', 'bin'),
+      if (!_isWindows && Platform.isMacOS) '/usr/local/bin',
+      if (!_isWindows && Platform.isMacOS)
+        p.posix.join(_envValue(env, 'HOME') ?? '', '.local', 'bin'),
+      if (_isWindows && (_envValue(env, 'USERPROFILE') ?? '').isNotEmpty)
+        p.windows.join(_envValue(env, 'USERPROFILE')!, '.local', 'bin'),
+      if (_isWindows && (_envValue(env, 'LOCALAPPDATA') ?? '').isNotEmpty)
+        p.windows.join(
+          _envValue(env, 'LOCALAPPDATA')!,
+          'Programs',
+          'AllDayRec',
+          'server',
+          'venv',
+          'Scripts',
+        ),
     ];
+    final binaryName = _isWindows && !name.toLowerCase().endsWith('.exe')
+        ? '$name.exe'
+        : name;
     for (final dir in candidates) {
-      final candidate = p.join(dir, Platform.isWindows ? '$name.exe' : name);
-      if (File(candidate).existsSync()) {
+      final candidate = _path.join(dir, binaryName);
+      if (_exists(candidate)) {
         return candidate;
       }
     }
     return null;
+  }
+
+  /// Splits a custom command line into an argv list without invoking a shell.
+  /// Supports double-quoted paths containing spaces (e.g. `"C:\Program Files\...\python.exe" -m alldayrec`).
+  static List<String> splitCommandLine(String command) {
+    final result = <String>[];
+    final current = StringBuffer();
+    var inQuotes = false;
+    var hasToken = false;
+
+    for (var i = 0; i < command.length; i++) {
+      final ch = command[i];
+      if (ch == '"') {
+        inQuotes = !inQuotes;
+        hasToken = true;
+        continue;
+      }
+      if (!inQuotes && (ch == ' ' || ch == '\t')) {
+        if (hasToken) {
+          result.add(current.toString());
+          current.clear();
+          hasToken = false;
+        }
+        continue;
+      }
+      current.write(ch);
+      hasToken = true;
+    }
+    if (hasToken) {
+      result.add(current.toString());
+    }
+    return result;
   }
 
   FfmpegResolution resolveFfmpeg() {
@@ -156,37 +248,93 @@ class ServerCommandResolver {
     return const FfmpegResolution(available: false, source: 'missing');
   }
 
+  bool _isPythonExecutable(String path) {
+    final base = _path.basename(path).toLowerCase();
+    return base == 'python.exe' ||
+        base == 'pythonw.exe' ||
+        base == 'python' ||
+        base == 'python3';
+  }
+
+  ProcessLaunchSpec _buildPythonLaunchSpec({
+    required String pythonExe,
+    required int port,
+    required Map<String, String> env,
+  }) {
+    env['PYTHONDONTWRITEBYTECODE'] = '1';
+    env['PYTHONUTF8'] = '1';
+    env['PYTHONIOENCODING'] = 'utf-8';
+
+    final scriptsDir = _path.dirname(pythonExe);
+    final scriptsName = _path.basename(scriptsDir).toLowerCase();
+    if (scriptsName == 'scripts' || scriptsName == 'bin') {
+      final venvDir = _path.dirname(scriptsDir);
+      env['VIRTUAL_ENV'] = venvDir;
+      _prependPath(env, scriptsDir);
+
+      final siblingPythonHome = _path.join(_path.dirname(venvDir), 'python');
+      if (_directoryExists(siblingPythonHome)) {
+        env['PYTHONHOME'] = siblingPythonHome;
+        _prependPath(env, siblingPythonHome);
+      }
+    }
+
+    return ProcessLaunchSpec(
+      executable: pythonExe,
+      arguments: <String>['-m', 'alldayrec', '--port', '$port'],
+      environment: env,
+    );
+  }
+
   ProcessLaunchSpec resolveServerSpec({
     required int port,
     required String dataDir,
     String? customCommand,
   }) {
-    final env = Map<String, String>.from(Platform.environment);
+    final env = Map<String, String>.from(_baseEnv);
     env['DATA_DIR'] = dataDir;
     env['PORT'] = '$port';
+    env['PYTHONDONTWRITEBYTECODE'] = '1';
+    if (_isWindows) {
+      env['PYTHONUTF8'] = '1';
+      env['PYTHONIOENCODING'] = 'utf-8';
+    }
 
     final ffmpeg = resolveFfmpeg();
     if (ffmpeg.binaryPath != null) {
-      final ffmpegDir = p.dirname(ffmpeg.binaryPath!);
-      final sep = Platform.isWindows ? ';' : ':';
-      final currentPath = env['PATH'] ?? '';
-      env['PATH'] =
-          currentPath.isEmpty ? ffmpegDir : '$ffmpegDir$sep$currentPath';
+      _prependPath(env, _path.dirname(ffmpeg.binaryPath!));
     }
 
     if (customCommand != null && customCommand.trim().isNotEmpty) {
-      final parts = customCommand.trim().split(RegExp(r'\s+'));
-      return ProcessLaunchSpec(
-        executable: parts.first,
-        arguments: [...parts.skip(1), '--port', '$port'],
-        environment: env,
+      final parts = splitCommandLine(customCommand.trim());
+      if (parts.isNotEmpty) {
+        return ProcessLaunchSpec(
+          executable: parts.first,
+          arguments: <String>[...parts.skip(1), '--port', '$port'],
+          environment: env,
+        );
+      }
+    }
+
+    if (_exists(bundledPythonPath)) {
+      return _buildPythonLaunchSpec(
+        pythonExe: bundledPythonPath,
+        port: port,
+        env: env,
       );
     }
 
     if (_exists(bundledServerPath)) {
+      if (_isPythonExecutable(bundledServerPath)) {
+        return _buildPythonLaunchSpec(
+          pythonExe: bundledServerPath,
+          port: port,
+          env: env,
+        );
+      }
       return ProcessLaunchSpec(
         executable: bundledServerPath,
-        arguments: ['--port', '$port'],
+        arguments: <String>['--port', '$port'],
         environment: env,
       );
     }
@@ -195,15 +343,15 @@ class ServerCommandResolver {
     if (installed != null) {
       return ProcessLaunchSpec(
         executable: installed,
-        arguments: ['--port', '$port'],
+        arguments: <String>['--port', '$port'],
         environment: env,
       );
     }
 
-    final uvx = _which('uvx') ?? 'uvx';
+    final uvx = _which('uvx') ?? (_isWindows ? 'uvx.exe' : 'uvx');
     return ProcessLaunchSpec(
       executable: uvx,
-      arguments: ['alldayrec', '--port', '$port'],
+      arguments: <String>['alldayrec', '--port', '$port'],
       environment: env,
     );
   }
@@ -212,6 +360,8 @@ class ServerCommandResolver {
 typedef HealthProbeFn = Future<ServerHealthStatus> Function(int port);
 typedef BoolHealthCheckFn = Future<bool> Function(int port);
 typedef NowFn = DateTime Function();
+typedef ProcessStartedHook = Future<bool> Function(int pid);
+typedef ProcessTreeTerminateHook = Future<bool> Function(int pid, {bool force});
 
 /// Manages the local AllDayRec backend process:
 /// - Port 8770 conflict detection (never launches a duplicate process)
@@ -237,6 +387,8 @@ class ServerSupervisor extends ChangeNotifier {
     this.gracefulStopTimeout = const Duration(seconds: 12),
     this.maxLogLines = 500,
     this.maxLogFileBytes = 2 * 1024 * 1024,
+    this.onProcessStarted,
+    this.terminateProcessTree,
     NowFn? now,
     File? logFile,
   })  : assert(
@@ -268,6 +420,8 @@ class ServerSupervisor extends ChangeNotifier {
   final Duration gracefulStopTimeout;
   final int maxLogLines;
   final int maxLogFileBytes;
+  final ProcessStartedHook? onProcessStarted;
+  final ProcessTreeTerminateHook? terminateProcessTree;
 
   String _dataDir;
   int _port;
@@ -422,6 +576,23 @@ class ServerSupervisor extends ChangeNotifier {
     _startedAt = _now();
     _attachProcessStreams(proc);
 
+    if (onProcessStarted != null) {
+      try {
+        await onProcessStarted!(proc.pid);
+      } catch (_) {
+        // Non-fatal: continue supervising even if OS job attachment failed.
+      }
+    }
+
+    if (_disposed || gen != _generation || _manualStopRequested) {
+      if (terminateProcessTree != null) {
+        await terminateProcessTree!(proc.pid, force: true);
+      } else {
+        proc.kill(ProcessSignal.sigterm);
+      }
+      return;
+    }
+
     // Watch unexpected exit asynchronously.
     unawaited(
       proc.exitCode.then((code) {
@@ -437,6 +608,14 @@ class ServerSupervisor extends ChangeNotifier {
 
   void _startHealthMonitor(int gen) {
     _healthMonitorTimer?.cancel();
+    _healthMonitorTimer = null;
+    if (_disposed ||
+        gen != _generation ||
+        _manualStopRequested ||
+        (_state != ServerRunState.starting &&
+            _state != ServerRunState.setupRequired)) {
+      return;
+    }
     _healthMonitorTimer = Timer.periodic(healthPollInterval, (_) {
       if (_disposed || gen != _generation || _manualStopRequested) {
         _healthMonitorTimer?.cancel();
@@ -621,13 +800,13 @@ class ServerSupervisor extends ChangeNotifier {
           ? '缺少必要配置变量：$vars。'
           : '缺少必要的 API Key 或模型配置。';
     }
-    if (lower.contains('address already in use') || lower.contains('errno 48')) {
+    if (lower.contains('address already in use') ||
+        lower.contains('errno 48') ||
+        lower.contains('winerror 10048') ||
+        lower.contains('only one usage of each socket address')) {
       return '端口 $_port 已被占用。';
     }
-    if (lower.contains('incorrect api key') ||
-        lower.contains('invalid api key') ||
-        lower.contains('401') ||
-        lower.contains('403')) {
+    if (DiagnosticBuilder.isUpstreamAuthError(recent)) {
       return '上游 API 鉴权失败（401/403），请检查 API Key 配置。';
     }
     if (lower.contains('chmod 600 required')) {
@@ -664,15 +843,41 @@ class ServerSupervisor extends ChangeNotifier {
     }
 
     _appendLog('[launcher] stopping server process (pid=${proc.pid})');
-    proc.kill(ProcessSignal.sigterm);
-    try {
-      await proc.exitCode.timeout(gracefulStopTimeout);
-    } on TimeoutException {
-      _appendLog('[launcher] server did not exit in time; sending SIGKILL');
-      proc.kill(ProcessSignal.sigkill);
+    if (terminateProcessTree != null) {
+      var softSent = false;
       try {
-        await proc.exitCode.timeout(const Duration(seconds: 2));
+        softSent = await terminateProcessTree!(proc.pid, force: false);
       } catch (_) {}
+      var exited = false;
+      if (softSent) {
+        try {
+          await proc.exitCode.timeout(gracefulStopTimeout);
+          exited = true;
+        } on TimeoutException {
+          exited = false;
+        }
+      }
+      if (!exited) {
+        _appendLog('[launcher] terminating managed server process tree (pid=${proc.pid})');
+        try {
+          await terminateProcessTree!(proc.pid, force: true);
+        } catch (_) {}
+        proc.kill(ProcessSignal.sigkill);
+        try {
+          await proc.exitCode.timeout(const Duration(seconds: 2));
+        } catch (_) {}
+      }
+    } else {
+      proc.kill(ProcessSignal.sigterm);
+      try {
+        await proc.exitCode.timeout(gracefulStopTimeout);
+      } on TimeoutException {
+        _appendLog('[launcher] server did not exit in time; sending SIGKILL');
+        proc.kill(ProcessSignal.sigkill);
+        try {
+          await proc.exitCode.timeout(const Duration(seconds: 2));
+        } catch (_) {}
+      }
     }
 
     _clearLogSubs();

@@ -427,4 +427,186 @@ void main() {
       expect(proc.signals, contains(ProcessSignal.sigterm));
     });
   });
+
+  group('Windows command resolution, process tree hooks & auth error precision', () {
+    test('resolves bundled Windows Scripts/python.exe, ffmpeg.exe, PYTHONHOME and case-preserved Path', () {
+      final resolver = ServerCommandResolver(
+        isWindows: true,
+        bundledPythonPath:
+            r'C:\Program Files\AllDayRec\server\venv\Scripts\python.exe',
+        bundledFfmpegPath: r'C:\Program Files\AllDayRec\bin\ffmpeg.exe',
+        fileExists: (path) =>
+            path ==
+                r'C:\Program Files\AllDayRec\server\venv\Scripts\python.exe' ||
+            path == r'C:\Program Files\AllDayRec\bin\ffmpeg.exe',
+        dirExists: (path) => path == r'C:\Program Files\AllDayRec\server\python',
+        environment: const <String, String>{
+          'Path': r'C:\Windows\System32',
+          'LOCALAPPDATA': r'C:\Users\demo\AppData\Local',
+        },
+      );
+
+      final spec = resolver.resolveServerSpec(
+        port: 8770,
+        dataDir: r'C:\Users\demo\AppData\Local\AllDayRec',
+      );
+
+      expect(
+        spec.executable,
+        r'C:\Program Files\AllDayRec\server\venv\Scripts\python.exe',
+      );
+      expect(spec.arguments, ['-m', 'alldayrec', '--port', '8770']);
+      expect(spec.environment['DATA_DIR'], r'C:\Users\demo\AppData\Local\AllDayRec');
+      expect(spec.environment['PYTHONDONTWRITEBYTECODE'], '1');
+      expect(spec.environment['PYTHONUTF8'], '1');
+      expect(spec.environment['VIRTUAL_ENV'], r'C:\Program Files\AllDayRec\server\venv');
+      expect(spec.environment['PYTHONHOME'], r'C:\Program Files\AllDayRec\server\python');
+      // Must update existing `Path` key on Windows without creating a duplicate `PATH`.
+      expect(spec.environment.containsKey('PATH'), isFalse);
+      expect(
+        spec.environment['Path'],
+        allOf(
+          contains(r'C:\Program Files\AllDayRec\bin;'),
+          contains(r'C:\Program Files\AllDayRec\server\venv\Scripts;'),
+          endsWith(r'C:\Windows\System32'),
+        ),
+      );
+    });
+
+    test('parses quoted Windows custom command with spaces without shell splitting', () {
+      final resolver = ServerCommandResolver(
+        isWindows: true,
+        fileExists: (_) => false,
+        environment: const <String, String>{},
+      );
+      final spec = resolver.resolveServerSpec(
+        port: 8770,
+        dataDir: r'C:\Users\demo\AppData\Local\AllDayRec',
+        customCommand: r'"C:\Program Files\Python312\python.exe" -m alldayrec',
+      );
+      expect(spec.executable, r'C:\Program Files\Python312\python.exe');
+      expect(spec.arguments, ['-m', 'alldayrec', '--port', '8770']);
+    });
+
+    test('invokes Windows Job Object attach hook on start and process-tree terminate hook on stop', () async {
+      final probe = FakePortProbe(PortProbeResult.free);
+      final attached = <int>[];
+      final terminated = <({int pid, bool force})>[];
+      late FakeManagedProcess proc;
+      final launcher = FakeProcessLauncher((_, _) {
+        proc = FakeManagedProcess(pid: 6123);
+        return proc;
+      });
+
+      final sup = ServerSupervisor(
+        portProbe: probe,
+        processLauncher: launcher,
+        commandResolver: ServerCommandResolver(),
+        healthCheck: (_) async => true,
+        dataDir: tempDir.path,
+        onProcessStarted: (pid) async {
+          attached.add(pid);
+          return true;
+        },
+        terminateProcessTree: (pid, {bool force = false}) async {
+          terminated.add((pid: pid, force: force));
+          if (force) {
+            proc.completeExit(0);
+            return true;
+          }
+          return false; // simulate consoleless Python process without HWND
+        },
+      );
+      addTearDown(sup.dispose);
+
+      await sup.start();
+      expect(attached, [6123]);
+
+      await sup.stop();
+      expect(terminated, [
+        (pid: 6123, force: false),
+        (pid: 6123, force: true),
+      ]);
+      expect(sup.state, ServerRunState.stopped);
+    });
+
+    test('_inferFailureReason matches exact HTTP 401/403 and never misclassifies ports, PIDs, or timestamps', () async {
+      final truePositives = <String>[
+        'httpx.HTTPStatusError: Client error \'401 Unauthorized\' for url',
+        'Upstream returned HTTP 403 Forbidden',
+        'API failed with status_code=401',
+        'HTTP/1.1 403 denied',
+        'status: 401',
+      ];
+      for (final line in truePositives) {
+        final sup = ServerSupervisor(
+          portProbe: FakePortProbe(PortProbeResult.free),
+          processLauncher: FakeProcessLauncher((_, _) {
+            final proc = FakeManagedProcess(pid: 7001);
+            Future<void>.delayed(const Duration(milliseconds: 5), () {
+              proc.emitStderr(line);
+              proc.completeExit(1);
+            });
+            return proc;
+          }),
+          commandResolver: ServerCommandResolver(),
+          healthCheck: (_) async => false,
+          dataDir: tempDir.path,
+          maxConsecutiveFailures: 0,
+        );
+        addTearDown(sup.dispose);
+
+        await sup.start();
+        final deadline = DateTime.now().add(const Duration(seconds: 2));
+        while (sup.state != ServerRunState.failed &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(
+          sup.failureReason,
+          contains('401/403'),
+          reason: 'Expected auth error classification for: $line',
+        );
+      }
+
+      final falsePositives = <String>[
+        '2027-01-01T04:01:23Z worker exited cleanly',
+        '2027-01-01T14:03:05Z starting pipeline',
+        'listening on http://127.0.0.1:4010 failed',
+        'bound helper pid=40321 terminated',
+        'ERROR 403 bytes remaining in buffer',
+        'processed 401 audio frames before crash',
+      ];
+      for (final line in falsePositives) {
+        final sup = ServerSupervisor(
+          portProbe: FakePortProbe(PortProbeResult.free),
+          processLauncher: FakeProcessLauncher((_, _) {
+            final proc = FakeManagedProcess(pid: 7002);
+            Future<void>.delayed(const Duration(milliseconds: 5), () {
+              proc.emitStderr(line);
+              proc.completeExit(1);
+            });
+            return proc;
+          }),
+          commandResolver: ServerCommandResolver(),
+          healthCheck: (_) async => false,
+          dataDir: tempDir.path,
+          maxConsecutiveFailures: 0,
+        );
+        addTearDown(sup.dispose);
+
+        await sup.start();
+        final deadline = DateTime.now().add(const Duration(seconds: 2));
+        while (sup.state != ServerRunState.failed &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(
+          sup.failureReason,
+          '未识别错误（退出码 1）',
+          reason: 'Must NOT misclassify as 401/403 auth failure: $line',
+        );
+      }
+    });
+  });
 }

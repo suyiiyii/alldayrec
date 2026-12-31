@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:path/path.dart' as p;
 
 import 'models/launcher_models.dart';
 import 'platform/desktop_host.dart';
@@ -22,8 +24,12 @@ Future<void> main() async {
   final settingsStore = LauncherSettingsStore.inDataDir(runtime.defaultDataDir);
   final apiClient = ServerApiClient();
   final portProbe = LocalPortProbe();
+  final bundledPythonPath = Platform.isWindows && runtime.bundlePath.isNotEmpty
+      ? p.join(runtime.bundlePath, 'server', 'venv', 'Scripts', 'python.exe')
+      : '';
   final resolver = ServerCommandResolver(
     bundledServerPath: runtime.bundledServerPath,
+    bundledPythonPath: bundledPythonPath,
     bundledFfmpegPath: runtime.bundledFfmpegPath,
   );
   final supervisor = ServerSupervisor(
@@ -32,16 +38,23 @@ Future<void> main() async {
     commandResolver: resolver,
     healthProbe: apiClient.probeHealth,
     dataDir: runtime.defaultDataDir,
+    onProcessStarted: Platform.isWindows ? host.attachManagedProcess : null,
+    terminateProcessTree:
+        Platform.isWindows ? host.terminateManagedProcessTree : null,
   );
   final pairingController = PairingController(
     apiClient: apiClient,
     host: host,
   );
-  final bundleSwapper = MacOsBundleSwapper(currentBundlePath: runtime.bundlePath);
-  final installer = GitHubAssetUpdateInstaller(
-    applyStagedArtifact: bundleSwapper.apply,
-    rollbackArtifact: bundleSwapper.rollback,
-  );
+  UpdateInstaller? installer;
+  if (Platform.isMacOS) {
+    final bundleSwapper =
+        MacOsBundleSwapper(currentBundlePath: runtime.bundlePath);
+    installer = GitHubAssetUpdateInstaller(
+      applyStagedArtifact: bundleSwapper.apply,
+      rollbackArtifact: bundleSwapper.rollback,
+    );
+  }
   final updateManager = UpdateManager(
     installer: installer,
     platformHint: runtime.platform,

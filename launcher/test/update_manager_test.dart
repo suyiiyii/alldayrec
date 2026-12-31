@@ -348,8 +348,9 @@ elif mode == "check":
 
       final dataDir = Directory(p.join(tempDir.path, 'data'))..createSync();
       final dbPath = p.join(dataDir.path, 'live.db');
+      final pythonBin = Platform.isWindows ? 'python' : 'python3';
       ProcessResult runPy(String mode) =>
-          Process.runSync('python3', ['-I', pyScript.path, mode, dbPath]);
+          Process.runSync(pythonBin, ['-I', pyScript.path, mode, dbPath]);
 
       expect(runPy('old').exitCode, 0);
       // Remove any 0-byte Apple SQLite persistent WAL/SHM after clean checkpoint

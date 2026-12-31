@@ -160,6 +160,7 @@ set -eu
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export PYTHONHOME="${SCRIPT_DIR}/python"
 export VIRTUAL_ENV="${SCRIPT_DIR}/venv"
+export PYTHONDONTWRITEBYTECODE=1
 export PATH="${SCRIPT_DIR}/../bin:${VIRTUAL_ENV}/bin:${PYTHONHOME}/bin:${PATH}"
 exec "${VIRTUAL_ENV}/bin/python" -m alldayrec "$@"
 WRAPPER
@@ -171,7 +172,7 @@ WRAPPER
   local relocated_dir="${tmp_work}/relocated-server"
   cp -R "${server_dst}" "${relocated_dir}"
   "${relocated_dir}/alldayrec" --help >/dev/null
-  "${relocated_dir}/venv/bin/python" -c "import pathlib, alldayrec; p = pathlib.Path(alldayrec.__file__).parent / 'static/dist/index.html'; assert p.is_file(), f'missing bundled web index: {p}'"
+  PYTHONDONTWRITEBYTECODE=1 "${relocated_dir}/venv/bin/python" -c "import pathlib, alldayrec; p = pathlib.Path(alldayrec.__file__).parent / 'static/dist/index.html'; assert p.is_file(), f'missing bundled web index: {p}'"
   echo "==> Bundled & relocation-verified standalone server into ${server_dst}/alldayrec"
 }
 

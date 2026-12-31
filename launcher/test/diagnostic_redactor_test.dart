@@ -162,5 +162,17 @@ void main() {
       expect(prompt, isNot(contains('私人谈话内容不能泄露')));
       expect(prompt, isNot(contains(fakeMacHome)));
     });
+
+    test('isUpstreamAuthError requires HTTP 401/403 context and ignores ports/timestamps', () {
+      expect(DiagnosticBuilder.isUpstreamAuthError('HTTP 401 Unauthorized'), isTrue);
+      expect(DiagnosticBuilder.isUpstreamAuthError('status_code=403'), isTrue);
+      expect(
+        DiagnosticBuilder.isUpstreamAuthError("Client error '401 Unauthorized'"),
+        isTrue,
+      );
+      expect(DiagnosticBuilder.isUpstreamAuthError('port 4010 busy'), isFalse);
+      expect(DiagnosticBuilder.isUpstreamAuthError('2027-01-01T04:03:00Z'), isFalse);
+      expect(DiagnosticBuilder.isUpstreamAuthError('ERROR 403 bytes'), isFalse);
+    });
   });
 }

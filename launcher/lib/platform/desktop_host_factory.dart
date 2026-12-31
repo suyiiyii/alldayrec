@@ -38,6 +38,9 @@ class HeadlessDesktopHost extends DesktopHost {
   final List<String> revealedPaths = <String>[];
   final List<Map<String, String>> shownNotifications = <Map<String, String>>[];
   final List<String> clearedNotifications = <String>[];
+  final List<int> attachedPids = <int>[];
+  final List<({int pid, bool force})> terminatedProcessTrees =
+      <({int pid, bool force})>[];
 
   bool autoStartEnabled = false;
   bool preventSleepEnabled = false;
@@ -140,6 +143,18 @@ class HeadlessDesktopHost extends DesktopHost {
   Future<bool> revealPath(String path) async {
     revealedPaths.add(path);
     return true;
+  }
+
+  @override
+  Future<bool> attachManagedProcess(int pid) async {
+    attachedPids.add(pid);
+    return true;
+  }
+
+  @override
+  Future<bool> terminateManagedProcessTree(int pid, {bool force = false}) async {
+    terminatedProcessTrees.add((pid: pid, force: force));
+    return force;
   }
 
   @override

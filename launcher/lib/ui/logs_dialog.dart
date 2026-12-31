@@ -69,6 +69,11 @@ class LogsDialog extends StatelessWidget {
                                     line,
                                     style: const TextStyle(
                                       fontFamily: 'Menlo',
+                                      fontFamilyFallback: [
+                                        'Consolas',
+                                        'Courier New',
+                                        'monospace',
+                                      ],
                                       fontSize: 11.5,
                                       height: 1.35,
                                     ),
