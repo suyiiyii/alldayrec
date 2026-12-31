@@ -173,7 +173,7 @@ For all-day wear, connect one of these recorders:
 
 Full English & Chinese documentation: [suyiiyii.github.io/alldayrec/en/](https://suyiiyii.github.io/alldayrec/en/)
 
-- [Start here](https://suyiiyii.github.io/alldayrec/en/start.html): install with the graphical launcher or an AI agent, connect your phone and record your first conversation.
+- [Start here](https://suyiiyii.github.io/alldayrec/en/start.html): let an AI agent install it or follow the steps for your OS, scan the QR code with your phone and record your first conversation (Mac / Windows graphical launcher coming soon).
 - [Tutorials](https://suyiiyii.github.io/alldayrec/en/tutorial/first-run.html): run your first instance and see your first transcript.
 - [How-to guides](https://suyiiyii.github.io/alldayrec/en/how-to/run-uvx.html): self-hosting, phone pairing, binding recorders, importing audio, connecting MCP, multi-tenant setups, backup, and upgrades.
 - [Reference](https://suyiiyii.github.io/alldayrec/en/reference/configuration.html): environment variables, HTTP API, MCP tools, CLI, data layout, model files, and hardware.

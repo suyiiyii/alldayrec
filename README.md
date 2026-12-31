@@ -171,7 +171,7 @@ cd server && uv sync && set -a && . ../.env && set +a && uv run alldayrec
 
 完整中英文文档站：[alldayrec.suyiiyii.top](https://alldayrec.suyiiyii.top/)
 
-- [新手入门](https://alldayrec.suyiiyii.top/start.html)：用图形启动器或 AI Agent 装好，连接手机，录下第一段对话。
+- [新手入门](https://alldayrec.suyiiyii.top/start.html)：交给 AI Agent 代装或按系统步骤装好，扫码连接手机，录下第一段对话（Mac / Windows 图形启动器即将推出）。
 - [教程](https://alldayrec.suyiiyii.top/tutorial/first-run.html)：从零跑通第一句转写与第一张摘要卡片。
 - [操作指南](https://alldayrec.suyiiyii.top/how-to/run-uvx.html)：自部署、手机配对、绑定录音设备、导入音频、接入 MCP、多租户、备份与升级。
 - [参考手册](https://alldayrec.suyiiyii.top/reference/configuration.html)：环境变量、HTTP API、MCP 工具、CLI、数据目录、模型文件与硬件资料。

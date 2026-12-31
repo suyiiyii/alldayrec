@@ -103,3 +103,19 @@ html.dark .only-light {
   font-size: 13px;
   color: var(--vp-c-text-2);
 }
+/* Prompt blocks on /start: wrap cleanly on narrow mobile viewports while keeping VitePress's copy button */
+.vp-doc .prompt-wrap div[class*="language-"] pre {
+  overflow-x: hidden;
+  padding-right: 56px;
+}
+.vp-doc .prompt-wrap div[class*="language-"] pre code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.vp-doc .prompt-wrap div[class*="language-"] > button.copy {
+  opacity: 1;
+}
+.vp-doc .prompt-wrap div[class*="language-"] > span.lang {
+  display: none;
+}
