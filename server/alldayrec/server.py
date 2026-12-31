@@ -501,7 +501,7 @@ def main():
     if seal.on():
         store.check()
     if not shutil.which("ffmpeg"):  # every upload is decoded with it (audio.py)
-        raise SystemExit("ffmpeg is not on PATH: brew install ffmpeg (macOS), sudo apt install ffmpeg (Debian, Ubuntu)")
+        raise SystemExit("ffmpeg is not on PATH: brew install ffmpeg (macOS), sudo apt install ffmpeg (Debian, Ubuntu), or add ffmpeg.exe to PATH (Windows)")
     h = logging.StreamHandler()
     h.addFilter(TenantTag())
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(tenant)s%(message)s", handlers=[h])
@@ -527,8 +527,10 @@ def main():
         tenant.call(t, db.init)
     firmware.DIR = core.TENANTS[0].data / "firmware"  # every tenant's: the first one's
     commit = HERE / "COMMIT"  # written by deploy.sh, the Docker build and the PyPI release: no git checkout there
-    state["commit"] = commit.read_text().strip() if commit.exists() else \
-        subprocess.run(["git", "-C", str(HERE), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    state["commit"] = commit.read_text().strip() if commit.exists() else ""
+    if not state["commit"] and (git := shutil.which("git")):
+        state["commit"] = subprocess.run([git, "-C", str(HERE), "rev-parse", "--short", "HEAD"], capture_output=True,
+                                         text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
     log.info("tenants: %s", ", ".join(t.id for t in core.TENANTS))
     log.info("ready on %s:%d", os.environ.get("HOST", "127.0.0.1"), args.port)
 

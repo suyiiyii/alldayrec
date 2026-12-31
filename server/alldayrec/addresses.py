@@ -6,9 +6,9 @@ in_container tells the page to ask for the address by hand."""
 import ipaddress
 import os
 import re
-import shutil
-import subprocess
+import socket
 
+import psutil
 from fastapi import APIRouter, Request
 
 router = APIRouter()
@@ -17,21 +17,9 @@ LAN = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "19
 # ponytail: virtual bridges by name (Docker, libvirt, macOS's bridge0); a host with other virtual nets lists them too
 VIRTUAL = ("docker", "br-", "veth", "virbr", "bridge")
 
-
-def parse_ip_addr(text: str) -> list[tuple[str, str]]:
-    """`ip -o -4 addr` (Linux): (interface, address) per line."""
-    return re.findall(r"^\d+:\s+(\S+)\s+inet\s+([\d.]+)/", text, re.M)
-
-
-def parse_ifconfig(text: str) -> list[tuple[str, str]]:
-    """`ifconfig` (macOS, BSD, Linux net-tools): (interface, address) for each inet line under its header."""
-    out, name = [], ""
-    for line in text.splitlines():
-        if m := re.match(r"(\S+?):? flags=", line):
-            name = m[1]
-        elif m := re.match(r"\s+inet (?:addr:)?([\d.]+)", line):
-            out.append((name, m[1]))
-    return out
+# Keep external Hyper-V switches, which can carry the host's actual LAN address.
+WINDOWS_VIRTUAL = ("vethernet (default switch", "vethernet (wsl", "vethernet (docker",
+                   "vmware network adapter", "virtualbox host-only")
 
 
 def tag(ip: str) -> str | None:
@@ -49,6 +37,8 @@ def pick(ifaces: list[tuple[str, str]], bind: str) -> list[dict]:
     when the server listens on one address (127.0.0.1: none)."""
     seen = []
     for name, ip in ifaces:
+        if name.lower().startswith(WINDOWS_VIRTUAL):
+            continue
         if name in ("lo", "lo0") or name.startswith(VIRTUAL) or (bind not in ("0.0.0.0", "::", "") and ip != bind):
             continue
         if (k := tag(ip)) and ip not in [x["ip"] for x in seen]:
@@ -65,11 +55,18 @@ def proxied(host: str, forwarded: bool, port: int) -> bool:
 
 
 def interfaces() -> list[tuple[str, str]]:
-    cmd, parse = (["ip", "-o", "-4", "addr"], parse_ip_addr) if shutil.which("ip") else (["ifconfig"], parse_ifconfig)
+    """Use native adapter enumeration, including hosts without networking command-line tools."""
     try:
-        return parse(subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout)
-    except (OSError, subprocess.SubprocessError):
+        adapters = psutil.net_if_addrs()
+    except (OSError, psutil.Error):
         return []
+    try:
+        stats = psutil.net_if_stats()
+    except (OSError, psutil.Error):
+        stats = {}
+    return [(name, addr.address) for name, addrs in adapters.items()
+            if name not in stats or stats[name].isup
+            for addr in addrs if addr.family == socket.AF_INET]
 
 
 def in_container() -> bool:
@@ -77,7 +74,7 @@ def in_container() -> bool:
 
 
 @router.get("/api/addresses")
-def addresses(request: Request):  # sync: the subprocess runs in FastAPI's thread pool
+def addresses(request: Request):
     port = request.scope["server"][1]
     box = in_container()
     h = request.headers
