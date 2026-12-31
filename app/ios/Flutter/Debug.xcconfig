@@ -1,4 +1,6 @@
-// The Runner target's entitlements (the Hotspot capability, for the bean's Wi-Fi fast transfer); Signing.local.xcconfig may drop them
+// The Runner target's entitlements (Hotspot + App Group) and LiveActivity widget entitlements; Signing.local.xcconfig may override or clear them.
 LR_ENTITLEMENTS = Runner/Runner.entitlements
+LR_WIDGET_ENTITLEMENTS = LiveActivity/LiveActivity.entitlements
+LR_APP_GROUP = group.$(LR_BUNDLE_ID)$(LR_TEST_ID)
 #include? "Signing.local.xcconfig"
 #include "Generated.xcconfig"

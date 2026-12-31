@@ -10,6 +10,10 @@ DEVELOPMENT_TEAM = XXXXXXXXXX
 // Or replace the whole bundle id (the e2e scripts follow it)
 // LR_BUNDLE_ID = com.example.yourapp
 
-// A team that cannot sign the Hotspot capability (a free Personal Team may not): build without it. Only the
-// Feishu bean's Wi-Fi fast transfer needs it (its button then fails); BLE works as before
+// App Group shared between Runner and the WidgetKit extension (defaults to group.$(LR_BUNDLE_ID)$(LR_TEST_ID)).
+// Update this when transferring the app to a personal Apple Developer account.
+// LR_APP_GROUP = group.com.example.yourapp
+
+// A team that cannot sign Hotspot or App Group capabilities (e.g. a free Personal Team): clear entitlements here.
 // LR_ENTITLEMENTS =
+// LR_WIDGET_ENTITLEMENTS =

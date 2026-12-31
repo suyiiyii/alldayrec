@@ -1032,4 +1032,193 @@ do {
   check(GlanceModel.hexToken(Data([0x0a, 0xbc, 0x00, 0xff])), "0abc00ff", "hex token lowercase encoding")
 }
 
+// MARK: Home & Lock Screen widget model
+
+do {
+  check(GlanceLink.host(URL(string: "alldayrec://widget/toggle")!), "widget", "widget toggle deep link host")
+  check(GlanceLink.host(URL(string: "alldayrec://widget/other")!), nil, "invalid widget link rejected")
+  check(WidgetLink.isWidgetToggle(URL(string: "alldayrec://widget/toggle")!), true, "widget toggle helper")
+  check(WidgetLink.conversationURL(id: "conv_01")?.absoluteString, "alldayrec://conversation/conv_01", "widget conv link")
+  check(WidgetLink.conversationURL(id: "../bad"), nil, "widget conv link rejects traversal")
+
+  // Round-trip serialization & normal state hides anomalies
+  let item = WidgetConversationItem(
+    id: "conv_20270101_1",
+    title: "需求对齐",
+    summary: "确认小组件支持小中大三种尺寸与 iOS 锁屏。",
+    speakers: ["Alice", "Bob", "S?"],
+    speakerCount: 2,
+    updatedAtMs: 1_798_739_700_000,
+    ongoing: false
+  )
+  let snap = WidgetSnapshot(
+    signedIn: true,
+    updatedAtMs: 1_798_740_000_000,
+    recordingState: .recording,
+    source: "ble",
+    deviceKind: "bean",
+    deviceName: "D3200-A1B2",
+    connected: true,
+    todaySeconds: 3600,
+    lowBattery: false,
+    batteryPercent: nil,
+    chargeAnomaly: false,
+    backlogSevere: false,
+    current: item,
+    recent: [item]
+  )
+  let encoded = snap.encode()
+  check(encoded != nil, true, "widget snapshot encodes")
+  let decoded = WidgetSnapshot.decode(encoded)
+  check(decoded?.signedIn, true, "widget snapshot decodes signedIn")
+  check(decoded?.todaySeconds, 3600, "widget snapshot decodes todaySeconds")
+  check(decoded?.current?.effectiveTitle, "需求对齐", "widget snapshot decodes title")
+  check(decoded?.current?.effectiveSpeakers, ["Alice", "Bob"], "widget snapshot strips S?")
+  check(decoded?.anomaly, nil, "normal widget snapshot has no anomaly")
+
+  // Anomaly-only visibility
+  var lowBatt = snap
+  lowBatt.lowBattery = true
+  lowBatt.batteryPercent = 14
+  check(lowBatt.anomaly, .lowBattery(14), "low battery surfaces anomaly")
+
+  var severeBacklog = snap
+  severeBacklog.backlogSevere = true
+  severeBacklog.backlogCode = "recorderBacklog"
+  severeBacklog.backlogMinutes = 45
+  check(severeBacklog.anomaly, .recorderBacklog(minutes: 45), "severe recorder backlog surfaces anomaly")
+
+  // Signed-out JSON drops residual conversations
+  let staleSignedOut = #"{"v":1,"signedIn":false,"current":{"id":"c1","title":"Leaked","summary":"Leaked"}}"#
+  let parsedSignedOut = WidgetSnapshot.decode(staleSignedOut)
+  check(parsedSignedOut?.signedIn, false, "signed out flag")
+  check(parsedSignedOut?.current, nil, "signed out clears current")
+  check(parsedSignedOut?.recent.isEmpty, true, "signed out clears recent")
+
+  // Shared store save / load / clear (instant clear on logout/server switch)
+  let suiteName = "alldayrec.widget.test.\(UUID().uuidString)"
+  let testDefaults = UserDefaults(suiteName: suiteName)!
+  defer { testDefaults.removePersistentDomain(forName: suiteName) }
+  WidgetSharedStore.save(snapshot: snap, defaults: testDefaults)
+  check(WidgetSharedStore.load(defaults: testDefaults).current?.id, "conv_20270101_1", "store saves and loads snapshot")
+  WidgetSharedStore.clear(defaults: testDefaults)
+  let afterClear = WidgetSharedStore.load(defaults: testDefaults)
+  check(afterClear.signedIn, false, "clear resets to signedOut")
+  check(afterClear.current, nil, "clear removes current conversation")
+  check(afterClear.recent.isEmpty, true, "clear removes recent list")
+
+  // Saving signed-out JSON also clears existing cached snapshot and bumps epoch
+  WidgetSharedStore.save(snapshot: snap, defaults: testDefaults)
+  let epochBeforeClear = WidgetSharedStore.currentEpoch()
+  WidgetSharedStore.save(json: staleSignedOut, defaults: testDefaults)
+  check(WidgetSharedStore.load(defaults: testDefaults).signedIn, false, "saving signedOut json clears store")
+  // P1-1: stale async callback carrying pre-clear epoch must NOT overwrite cleared store
+  check(WidgetSharedStore.save(snapshot: snap, defaults: testDefaults, expectedEpoch: epochBeforeClear), false,
+        "stale epoch write after clear is rejected")
+  check(WidgetSharedStore.load(defaults: testDefaults).signedIn, false, "store stays cleared after stale write")
+
+  // P1-1: logout clear with freeze=true blocks stop() callbacks before credentials revoke until explicit unfreeze/save
+  WidgetSharedStore.save(snapshot: snap, defaults: testDefaults)
+  WidgetSharedStore.clear(defaults: testDefaults, freeze: true)
+  check(WidgetSharedStore.isFrozen(), true, "store frozen on logout clear")
+  check(WidgetSharedStore.save(snapshot: snap, defaults: testDefaults), false,
+        "frozen store rejects rebuild from stop() callback during logout")
+  check(WidgetSharedStore.save(json: encoded!, defaults: testDefaults), false,
+        "frozen store rejects plain save(json) without explicit unfreezeIfSignedIn")
+  check(WidgetSharedStore.load(defaults: testDefaults).signedIn, false, "frozen store stays signedOut")
+  check(WidgetSharedStore.save(json: encoded!, defaults: testDefaults, unfreezeIfSignedIn: true), true,
+        "explicit signed-in widgetSnapshot unfreezes for new session")
+  check(WidgetSharedStore.isFrozen(), false, "unfreezeIfSignedIn clears freeze flag")
+  WidgetSharedStore.clear(defaults: testDefaults, freeze: true)
+  WidgetSharedStore.unfreeze()
+  check(WidgetSharedStore.isFrozen(), false, "explicit unfreeze restores writes for new session")
+  check(WidgetSharedStore.save(snapshot: snap, defaults: testDefaults), true, "new session can save after unfreeze")
+
+  // Toggle rules: explicit conflict rejects (even when connected) + unknown source fail-closed + paused bean Resume
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: "mic", boundName: "D3200-A1B2",
+      connected: false, running: false, hwRecording: false, paused: false,
+      snapshotSource: "ble", activeSource: nil
+    ),
+    .reject("sourceUnknown"),
+    "P0: disconnected conflict between mic prefs and ble snapshot rejects without starting mic"
+  )
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: "mic", boundName: "D3200-A1B2",
+      connected: true, running: true, hwRecording: false, paused: false,
+      snapshotSource: "ble", activeSource: nil
+    ),
+    .reject("sourceUnknown"),
+    "P0: connected conflict (prefs=mic, snapshot=ble) rejects without beanStart"
+  )
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: "ble", boundName: "D3200-A1B2",
+      connected: true, running: true, hwRecording: false, paused: false,
+      snapshotSource: "mic", activeSource: nil
+    ),
+    .reject("sourceUnknown"),
+    "P0: connected conflict (prefs=ble, snapshot=mic) rejects without beanStart"
+  )
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: nil, boundName: nil,
+      connected: false, running: false, hwRecording: false, paused: false,
+      snapshotSource: nil, activeSource: nil
+    ),
+    .reject("sourceUnknown"),
+    "P0: unknown/missing source fails closed without starting phone mic"
+  )
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: "ble", boundName: "D3200-A1B2",
+      connected: false, running: true, hwRecording: false, paused: false
+    ),
+    .reject("beanNotConnected"),
+    "disconnected bean rejected without phone mic fallback"
+  )
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: "ble", boundName: "D3200-A1B2",
+      connected: true, running: true, hwRecording: false, paused: true
+    ),
+    .beanResume,
+    "P1-2: connected paused bean sends Resume (not Stop)"
+  )
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: "ble", boundName: "D3200-A1B2",
+      connected: true, running: true, hwRecording: false, paused: false
+    ),
+    .beanStart,
+    "connected idle bean starts"
+  )
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: "ble", boundName: "D3200-A1B2",
+      connected: true, running: true, hwRecording: true, paused: false
+    ),
+    .beanStop,
+    "connected recording bean stops"
+  )
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: "ble", boundName: "LR-N6-2022-A1B2",
+      connected: false, running: true, hwRecording: false, paused: false
+    ),
+    .reject("recorderNotConnected"),
+    "disconnected LR recorder rejected without phone mic fallback"
+  )
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: "mic", boundName: nil,
+      connected: false, running: false, hwRecording: false, paused: false
+    ),
+    .startMic,
+    "phone mic starts when selected"
+  )
+}
+
 print("livecheck ok")

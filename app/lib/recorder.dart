@@ -140,6 +140,43 @@ class Recorder {
     }
   }
 
+  /// Persists the canonical home/lock-screen widget snapshot JSON and triggers a native widget refresh.
+  static Future<void> updateWidgetSnapshot(String json) async {
+    try {
+      await _ch.invokeMethod<void>('widgetSnapshot', {'json': json});
+    } on MissingPluginException {
+      // Older native host or unit test environment without widget channel.
+    }
+  }
+
+  /// Immediately clears all cached home/lock-screen widget snapshots and refreshes widgets.
+  static Future<void> clearWidgetSnapshot() async {
+    try {
+      await _ch.invokeMethod<void>('clearWidgetSnapshot');
+    } on MissingPluginException {
+      // Older native host or unit test environment without widget channel.
+    }
+  }
+
+  /// Explicitly unfreezes native widget writes when Flutter activates a new signed-in session.
+  static Future<void> unfreezeWidgetSnapshot() async {
+    try {
+      await _ch.invokeMethod<void>('unfreezeWidget');
+    } on MissingPluginException {
+      // Older native host or unit test environment without widget channel.
+    }
+  }
+
+  /// Immediately syncs the user's selected recording source (`'mic'` or `'ble'`) to native storage
+  /// so widget start/stop buttons never act on a stale native source before BLE/mic starts.
+  static Future<void> setSource(String source) async {
+    try {
+      await _ch.invokeMethod<void>('source', {'source': source});
+    } on MissingPluginException {
+      // Older native host or unit test environment without explicit source sync.
+    }
+  }
+
   /// Fetch any native silent-push tokens generated before Flutter attached.
   static Future<List<Map<Object?, Object?>>> pushTokens() async {
     try {

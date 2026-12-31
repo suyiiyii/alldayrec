@@ -452,6 +452,10 @@ enum GlanceLink {
     if host == "conversation" {
       return conversationId(url) != nil ? "conversation" : nil
     }
+    if host == "widget" {
+      let parts = url.path.split(separator: "/", omittingEmptySubsequences: true).map { $0.lowercased() }
+      return parts == ["toggle"] ? "widget" : nil
+    }
     return ["live", "device", "upload"].contains(host) ? host : nil
   }
 }

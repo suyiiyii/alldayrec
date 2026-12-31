@@ -50,6 +50,10 @@
 		5B776A000000000000000006 /* RecordingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B776A000000000000000004 /* RecordingViews.swift */; };
 		5B776A000000000000000008 /* live-activity-silent.aiff in Resources */ = {isa = PBXBuildFile; fileRef = 5B776A000000000000000007 /* live-activity-silent.aiff */; };
 		5B776A00000000000000000C /* RecordingToday.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B776A00000000000000000B /* RecordingToday.swift */; };
+		5C776A000000000000000002 /* WidgetModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C776A000000000000000001 /* WidgetModel.swift */; };
+		5C776A000000000000000003 /* WidgetModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C776A000000000000000001 /* WidgetModel.swift */; };
+		5C776A000000000000000005 /* HomeWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C776A000000000000000004 /* HomeWidgets.swift */; };
+		5C776A000000000000000006 /* HomeWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C776A000000000000000004 /* HomeWidgets.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -149,6 +153,9 @@
 		5B776A000000000000000004 /* RecordingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingViews.swift; sourceTree = "<group>"; };
 		5B776A000000000000000007 /* live-activity-silent.aiff */ = {isa = PBXFileReference; lastKnownFileType = audio.aiff; path = "live-activity-silent.aiff"; sourceTree = "<group>"; };
 		5B776A00000000000000000B /* RecordingToday.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordingToday.swift; sourceTree = "<group>"; };
+		5C776A000000000000000001 /* WidgetModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetModel.swift; sourceTree = "<group>"; };
+		5C776A000000000000000004 /* HomeWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeWidgets.swift; sourceTree = "<group>"; };
+		5C776A000000000000000007 /* LiveActivity.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LiveActivity.entitlements; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -218,6 +225,9 @@
 				5A776A000000000000000003 /* LiveActivityWidget.swift */,
 				5B776A000000000000000001 /* GlanceModel.swift */,
 				5B776A000000000000000004 /* RecordingViews.swift */,
+				5C776A000000000000000001 /* WidgetModel.swift */,
+				5C776A000000000000000004 /* HomeWidgets.swift */,
+				5C776A000000000000000007 /* LiveActivity.entitlements */,
 				5A776A000000000000000004 /* Info.plist */,
 			);
 			path = LiveActivity;
@@ -518,6 +528,8 @@
 				5B776A000000000000000002 /* GlanceModel.swift in Sources */,
 				5B776A000000000000000005 /* RecordingViews.swift in Sources */,
 				5B776A00000000000000000C /* RecordingToday.swift in Sources */,
+				5C776A000000000000000002 /* WidgetModel.swift in Sources */,
+				5C776A000000000000000005 /* HomeWidgets.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -529,6 +541,8 @@
 				5A776A000000000000000007 /* LiveActivityWidget.swift in Sources */,
 				5B776A000000000000000003 /* GlanceModel.swift in Sources */,
 				5B776A000000000000000006 /* RecordingViews.swift in Sources */,
+				5C776A000000000000000003 /* WidgetModel.swift in Sources */,
+				5C776A000000000000000006 /* HomeWidgets.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -925,10 +939,11 @@
 			baseConfigurationReference = 9740EEB21CF90195004384FC /* Debug.xcconfig */;
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = "$(LR_WIDGET_ENTITLEMENTS)";
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = LiveActivity/Info.plist;
-				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -950,10 +965,11 @@
 			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = "$(LR_WIDGET_ENTITLEMENTS)";
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = LiveActivity/Info.plist;
-				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -973,10 +989,11 @@
 			baseConfigurationReference = 7AFA3C8E1D35360C0083082E /* Release.xcconfig */;
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = "$(LR_WIDGET_ENTITLEMENTS)";
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = LiveActivity/Info.plist;
-				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",

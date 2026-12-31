@@ -1,8 +1,9 @@
-/// Where a Live Activity or silent live-summary notification tap should take the app:
+/// Where a Live Activity, home widget, or silent live-summary notification tap should take the app:
 /// `alldayrec://live` (the live page), `alldayrec://device` (the recorder page),
-/// `alldayrec://upload` (the upload page), or `alldayrec://conversation/<id>` (conversation detail).
+/// `alldayrec://upload` (the upload page), `alldayrec://conversation/<id>` (conversation detail),
+/// or `alldayrec://widget/toggle` (toggle recording for the active source).
 /// Anything else is ignored.
-enum AppLink { live, device, upload, conversation }
+enum AppLink { live, device, upload, conversation, widgetToggle }
 
 final _safeConversationId = RegExp(r'^[A-Za-z0-9._-]+$');
 
@@ -26,6 +27,10 @@ AppLink? appLinkTarget(String? raw) {
     'device' => AppLink.device,
     'upload' => AppLink.upload,
     'conversation' => appLinkConversationId(raw) != null ? AppLink.conversation : null,
+    'widget' => uri.pathSegments.where((s) => s.isNotEmpty).length == 1 &&
+            uri.pathSegments.where((s) => s.isNotEmpty).first.toLowerCase() == 'toggle'
+        ? AppLink.widgetToggle
+        : null,
     _ => null,
   };
 }

@@ -2262,4 +2262,16 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get listenColumns =>
       'A line a second. Level, hum (50 Hz and harmonics): dBFS; zeros: ms in runs of 10 ms or more of exact zeros (no data from the mic); clip: clipped samples; lost: ms lost over Bluetooth; delay: ms from the recorder\'s mic to the phone\'s output';
+
+  @override
+  String get widgetBeanNotConnected =>
+      'Recorder bean is not connected; stayed on bean without switching to phone mic';
+
+  @override
+  String get widgetRecorderNotConnected =>
+      'Recorder is not connected; bring it nearby and try again';
+
+  @override
+  String get widgetNoRecorderBound =>
+      'No recorder is bound; add one on the Recorder page first';
 }

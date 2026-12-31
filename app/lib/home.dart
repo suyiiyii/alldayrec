@@ -22,6 +22,7 @@ import 'consent.dart';
 import 'connection.dart';
 import 'debug_server.dart';
 import 'device_command.dart';
+import 'home_widget.dart';
 import 'native_bridge.dart';
 import 'qr_scan_page.dart';
 import 'l10n/app_localizations.dart';
@@ -325,6 +326,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   final _modalReloads = <WebViewController, VoidCallback>{};  // non-tab modal WebViews (/me) awaiting foreground recovery
   final loads = [WebLoad(), WebLoad(), WebLoad()];  // the tabs' page loads
   final webPerf = WebPerfTracker();  // opt-in WebView profiling bridge (web_perf.dart, off by default)
+  final _homeWidget = HomeWidgetController();  // home & lock-screen widget snapshots
+  String? _boundRecorderName;
   Timer? ticker;
   Timer? _prewarmTimer;
   int ticks = 0;
@@ -442,6 +445,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
 
   /// 账号's 退出登录 and its switch to the other mode: signed out, then [next]'s sign-in page.
   Future<void> _leave(AuthMode next) async {
+    await _homeWidget.freezeAndClear();
     if (running) await _stop();  // while the account's credentials still work
     await _adapter.signOut();
     await _handleAdapterSignedOut();
@@ -477,6 +481,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (!validServer(s.server) || s.token.trim().isEmpty) {
         s.glance = false;
         s.glanceOwner = null;
+        await _homeWidget.freezeAndClear();
         final previous = await Recorder.status();
         if (mounted && (previous['running'] == true || previous['micRecovery'] != null)) await _stop();
         await Recorder.account('', '', uploadToken: '');
@@ -495,6 +500,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         final generation = _sessionGen;
         // A cold start can follow a kill between saving credentials and selecting the native queue.
         await _sessions.syncRecorder(s);
+        await Recorder.setSource(s.source);
+        await _homeWidget.activateSession(ownerKey);
         await _syncLiveSummaryAndTokens(s, generation, forceClear: true);
       }
       if (!mounted || !identical(installed, _installedAdapter)) return;
@@ -506,6 +513,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (!mounted) return;
       _loadActiveTab();
       _slices();
+      if (_signedIn) {
+        unawaited(_refreshBoundRecorderName().then((_) => _refreshWidgetData(force: true)));
+      }
     });
     Recorder.version().then((v) {
       if (!mounted) return;
@@ -531,6 +541,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       setState(() => status = s);
       if (_signedIn && ticks % 15 == 0) unawaited(_checkStorage());
       fastFor(s);  // a fast transfer: the chip and the panel every [fastEvery], as the device page
+      if (_signedIn) {
+        unawaited(_syncWidgetStatus());
+        if (ticks % 30 == 0) unawaited(_refreshWidgetData());
+      }
       // the BLE recorder records by itself: with it as the source the link just runs, no start/stop (a failed start,
       // e.g. a permission still to grant, is tried again every 30 s)
       if (ble && !Recorder.hold && s['dfuBusy'] != true && s['running'] != true && _signedIn && settings?.hasUploadCredentials == true &&
@@ -585,6 +599,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       _consumePendingLink();
       _slices();
       debugServer.resume();
+      if (_signedIn) {
+        unawaited(_refreshBoundRecorderName().then((_) => _refreshWidgetData(force: true)));
+      }
       // Reload only the currently visible tab right away if iOS dropped it or its load was unsettled;
       // background tabs reload lazily when the user switches to them.
       if (page < webs.length && _signedIn) {
@@ -1381,6 +1398,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       s.glance = false;
     }
     _incoming.value = [];
+    if (sessionChanged || reason != WebCleanupReason.none) {
+      await _homeWidget.freezeAndClear();
+    }
     _sessions.bind(null);
     resetRecorderView();
     _activeMode = AuthMode.managed;
@@ -1395,6 +1415,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final generation = _sessionGen;
     if (!_sessions.owns(_adapter.currentSession)) return _clearAccount();
     await _sessions.syncRecorder(s);
+    await Recorder.setSource(s.source);
+    await _homeWidget.activateSession(ownerKey);
     await _syncLiveSummaryAndTokens(s, generation, forceClear: !s.glance || sessionChanged || reason != WebCleanupReason.none);
     if (!mounted || generation != _sessionGen) return;
     if (reason != WebCleanupReason.none) {
@@ -1412,6 +1434,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       unawaited(_ensureTabLoaded(0));
     }
     _slices();
+    if (_signedIn) {
+      unawaited(_refreshBoundRecorderName().then((_) => _refreshWidgetData(force: true)));
+    }
   });
 
   Future<void> _handleAdapterSignedOut() => _sessions.serialize(_clearAccount);
@@ -1421,6 +1446,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (s == null) return;
     _incoming.value = [];
     _sessions.bind(null);
+    _boundRecorderName = null;
+    await _homeWidget.freezeAndClear();
     // Detach even if the host cannot report progress or has a stuck microphone.
     try {
       final previous = await Recorder.status().timeout(const Duration(seconds: 2));
@@ -1480,6 +1507,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
     if (sessionChanged) {
       _incoming.value = [];
+      _boundRecorderName = null;
+      await _homeWidget.freezeAndClear();
       _sessions.bind(null);
       resetRecorderView();
     }
@@ -1490,6 +1519,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (sessionChanged) _sessions.bind(_currentSession());
     final generation = _sessionGen;
     await _sessions.syncRecorder(s);
+    await Recorder.setSource(s.source);
+    await _homeWidget.activateSession(ownerKey);
     await _syncLiveSummaryAndTokens(s, generation, forceClear: !s.glance || sessionChanged);
     if (!mounted || generation != _sessionGen) return;
     if (reason != WebCleanupReason.none) {
@@ -1513,6 +1544,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       unawaited(_ensureTabLoaded(0));
     }
     _slices();
+    if (_signedIn) {
+      unawaited(_refreshBoundRecorderName().then((_) => _refreshWidgetData(force: true)));
+    }
   }
 
   /// A switch on 设置: kept and in effect at once; when that fails, back as it was, and it throws.
@@ -1552,10 +1586,154 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// with the BLE recorder the ticker starts the link.
   Future<void> _setSource(String source) async {
     settings!.source = source;
+    await Recorder.setSource(source);
     await settings!.save();
     if ((running && status['source'] != source) || (source == 'ble' && status['micRecovery'] != null)) await _stop();
     autoStarted = DateTime(2000);
+    await _refreshBoundRecorderName();
     if (mounted) setState(() {});
+    unawaited(_syncWidgetStatus(forcePush: true));
+  }
+
+  Future<void> _refreshBoundRecorderName() async {
+    try {
+      final info = await Recorder.recorder();
+      _boundRecorderName = (info['name'] as String?)?.trim();
+    } catch (_) {
+      // Recorder info unavailable in unit test hosts without full native bridge.
+    }
+  }
+
+  Future<void> _syncWidgetStatus({String? actionFeedback, bool forcePush = false}) {
+    final s = settings;
+    final generation = _sessionGen;
+    bool current() => mounted && generation == _sessionGen && identical(settings, s);
+    if (s == null) return Future.value();
+    return _homeWidget.syncStatus(
+      signedIn: _signedIn,
+      source: s.source,
+      boundName: _boundRecorderName,
+      status: status,
+      stillCurrent: current,
+      actionFeedback: actionFeedback,
+      forcePush: forcePush,
+    );
+  }
+
+  Future<void> _refreshWidgetData({bool force = false}) {
+    final s = settings;
+    final generation = _sessionGen;
+    bool current() => mounted && generation == _sessionGen && identical(settings, s) && _signedIn;
+    if (s == null || !_signedIn) return Future.value();
+    return _homeWidget.refreshFromServer(
+      settings: s,
+      status: status,
+      boundName: _boundRecorderName,
+      stillCurrent: current,
+      force: force,
+    );
+  }
+
+  Future<void> _handleWidgetToggle() async {
+    final s = settings;
+    if (s == null || !mounted) return;
+    final l = AppLocalizations.of(context);
+    await _refreshBoundRecorderName();
+    if (!mounted) return;
+    try {
+      final latest = await Recorder.status();
+      if (mounted) setState(() => status = latest);
+    } catch (_) {}
+    if (!mounted) return;
+    final hw = status['hw'] is Map ? status['hw'] as Map : const {};
+    final effectiveBound = (status['tag'] as String?) ?? (hw['name'] as String?) ?? _boundRecorderName;
+    final decision = decideWidgetToggle(
+      signedIn: _signedIn,
+      source: s.source,
+      boundName: effectiveBound,
+      connected: status['connected'] == true,
+      running: status['running'] == true,
+      hwRecording: hw['recording'] == true,
+      paused: pauseLeftMin(status) > 0,
+      snapshotSource: _homeWidget.lastSnapshot?.source,
+      activeSource: status['source'] as String?,
+    );
+    switch (decision.kind) {
+      case WidgetToggleKind.needSignIn:
+        _showSnack(l.connectionRequired);
+      case WidgetToggleKind.startMic:
+        final err = await _start();
+        if (err != null) unawaited(_syncWidgetStatus(actionFeedback: err, forcePush: true));
+      case WidgetToggleKind.stopMic:
+        await _stop();
+        unawaited(_syncWidgetStatus(forcePush: true));
+      case WidgetToggleKind.beanStart:
+        try {
+          await Recorder.beanControl('start', 0);
+        } on PlatformException catch (e) {
+          if (!mounted) return;
+          final msg = platformText(context, e);
+          _showSnack(msg);
+          unawaited(_syncWidgetStatus(actionFeedback: msg, forcePush: true));
+          return;
+        }
+        if (mounted) unawaited(_syncWidgetStatus(forcePush: true));
+      case WidgetToggleKind.beanStop:
+        try {
+          await Recorder.beanControl('stop', 0);
+        } on PlatformException catch (e) {
+          if (!mounted) return;
+          final msg = platformText(context, e);
+          _showSnack(msg);
+          unawaited(_syncWidgetStatus(actionFeedback: msg, forcePush: true));
+          return;
+        }
+        if (mounted) unawaited(_syncWidgetStatus(forcePush: true));
+      case WidgetToggleKind.beanResume:
+        try {
+          await Recorder.beanControl('resume', 0);
+        } on PlatformException catch (e) {
+          if (!mounted) return;
+          final msg = platformText(context, e);
+          _showSnack(msg);
+          unawaited(_syncWidgetStatus(actionFeedback: msg, forcePush: true));
+          return;
+        }
+        if (mounted) unawaited(_syncWidgetStatus(forcePush: true));
+      case WidgetToggleKind.bleStartLink:
+        final err = await _start(checkPermission: false);
+        if (err != null && mounted) unawaited(_syncWidgetStatus(actionFeedback: err, forcePush: true));
+      case WidgetToggleKind.blePause:
+        try {
+          await Recorder.pause(300);
+        } on PlatformException catch (e) {
+          if (!mounted) return;
+          final msg = platformText(context, e);
+          _showSnack(msg);
+          unawaited(_syncWidgetStatus(actionFeedback: msg, forcePush: true));
+          return;
+        }
+        if (mounted) unawaited(_syncWidgetStatus(forcePush: true));
+      case WidgetToggleKind.bleResume:
+        try {
+          await Recorder.pause(0);
+        } on PlatformException catch (e) {
+          if (!mounted) return;
+          final msg = platformText(context, e);
+          _showSnack(msg);
+          unawaited(_syncWidgetStatus(actionFeedback: msg, forcePush: true));
+          return;
+        }
+        if (mounted) unawaited(_syncWidgetStatus(forcePush: true));
+      case WidgetToggleKind.reject:
+        final msg = switch (decision.reasonCode) {
+          'beanNotConnected' => l.widgetBeanNotConnected,
+          'noRecorderBound' => l.widgetNoRecorderBound,
+          _ => l.widgetRecorderNotConnected,
+        };
+        _showSnack(msg);
+        unawaited(_syncWidgetStatus(actionFeedback: msg, forcePush: true));
+    }
   }
 
   /// Shows a tab. The page leaving stays alive and, to the browser, visible: it is told so its sound stops.
@@ -2067,6 +2245,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         Navigator.popUntil(context, (r) => r.isFirst);
         unawaited(_ensureTabLoaded(0, path: '/c/${Uri.encodeComponent(convId)}', trigger: 'deep_link'));
         _show(0);
+      case AppLink.widgetToggle:
+        unawaited(_handleWidgetToggle());
     }
   }
 

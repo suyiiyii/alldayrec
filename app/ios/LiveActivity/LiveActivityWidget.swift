@@ -1,6 +1,5 @@
-// The Live Activity's look and links: the recording's state on the lock screen and in the Dynamic Island, the
-// conversation only when the app put it in (设置 › 锁屏显示对话内容), and 暂停 5 分钟 / 标记这一刻. Neutral words: others
-// may see the screen. The app updates it (Recorder.swift Glance); the buttons' intents run in the app.
+// The WidgetKit Extension bundle: Home Screen widgets (Small/Medium/Large), iOS 16+ Lock Screen
+// status widgets (Circular/Rectangular/Inline), and the iOS 17+ Live Activity.
 import ActivityKit
 import AppIntents
 import SwiftUI
@@ -8,9 +7,18 @@ import WidgetKit
 
 @main
 struct LiveActivityBundle: WidgetBundle {
+  @WidgetBundleBuilder
   var body: some Widget {
-    RecordingLiveActivity()
-    if #available(iOS 18.0, *) { RecordingControl() }
+    AllDayRecHomeWidget()
+    if #available(iOS 16.1, *) {
+      AllDayRecLockWidget()
+    }
+    if #available(iOS 17.0, *) {
+      RecordingLiveActivity()
+    }
+    if #available(iOS 18.0, *) {
+      RecordingControl()
+    }
   }
 }
 
@@ -27,6 +35,7 @@ struct RecordingControl: ControlWidget {
   }
 }
 
+@available(iOS 17.0, *)
 struct RecordingLiveActivity: Widget {
   var body: some WidgetConfiguration {
     ActivityConfiguration(for: RecordingAttributes.self) { ctx in

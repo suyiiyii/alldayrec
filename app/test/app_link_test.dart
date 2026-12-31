@@ -9,6 +9,8 @@ void main() {
     expect(appLinkTarget('ALLDAYREC://Device'), AppLink.device);
     expect(appLinkTarget('alldayrec://conversation/c20261230010000'), AppLink.conversation);
     expect(appLinkConversationId('alldayrec://conversation/c20261230010000'), 'c20261230010000');
+    expect(appLinkTarget('alldayrec://widget/toggle'), AppLink.widgetToggle);
+    expect(appLinkTarget('ALLDAYREC://WIDGET/TOGGLE'), AppLink.widgetToggle);
   });
 
   test('other or malformed links are ignored', () {
@@ -18,6 +20,9 @@ void main() {
       'https://live',
       'alldayrec://',
       'alldayrec://unknown',
+      'alldayrec://widget',
+      'alldayrec://widget/other',
+      'alldayrec://widget/toggle/extra',
       'live',
       'alldayrec:device',
       'alldayrec:///live',

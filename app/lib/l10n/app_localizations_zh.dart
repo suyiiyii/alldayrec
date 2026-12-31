@@ -2135,4 +2135,13 @@ class AppLocalizationsZh extends AppLocalizations {
   @override
   String get listenColumns =>
       '每秒一行。电平、哼声（50 Hz 及谐波）：dBFS；全0：连续 10 ms 以上全是 0 的毫秒数（麦克风没数据）；满幅：削顶的样本数；丢失：蓝牙丢掉的毫秒数；延迟：从录音设备的麦克风到手机输出的毫秒数';
+
+  @override
+  String get widgetBeanNotConnected => '录音豆未连接，无法开始或停止录音（未切回手机麦克风）';
+
+  @override
+  String get widgetRecorderNotConnected => '录音设备未连接，请靠近设备后重试';
+
+  @override
+  String get widgetNoRecorderBound => '尚未绑定录音设备，请先在「录音设备」页添加';
 }

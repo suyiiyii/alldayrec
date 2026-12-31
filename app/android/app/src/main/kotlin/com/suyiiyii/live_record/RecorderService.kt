@@ -121,9 +121,10 @@ class RecorderService : Service() {
                 return str(R.string.notice_battery_low, arrayOf(battery))
             return null
         }
-        fun status(dir: File): Map<String, Any?> {
+        fun status(dir: File, prefs: SharedPreferences? = null): Map<String, Any?> {
             val q = Uploader.queue(dir)
             val l = link; val b = bean
+            val micActive = slicer != null && l == null && b == null
             return mapOf(
                 "running" to (slicer != null), "uploading" to (uploader != null), "files" to slicer?.files, "slice" to slicer?.sliceS(),
                 "micQuietMs" to slicer?.input?.quietMs, "error" to slicer?.error, "sent" to uploader?.sent, "note" to uploader?.note,
@@ -132,7 +133,8 @@ class RecorderService : Service() {
                 "connected" to (l?.state?.get("code") == "connected" || b?.connected == true), "tag" to slicer?.tag, "hw" to (l?.hw ?: b?.hw),
                 "dfu" to Dfu.state, "dfuBusy" to Dfu.busy, "source" to (if (slicer == null) null else if (l != null || b != null) "ble" else "mic"), "wifiNote" to b?.wifiNote, "wifiStep" to b?.wifiStep, "lastSync" to l?.syncNote,
                 "syncDone" to (l?.syncDoneKb ?: b?.syncDoneKb), "syncTotal" to (l?.syncTotalKb ?: b?.syncTotalKb), "syncLive" to l?.syncLiveKb, "sync" to (l?.ledger ?: b?.ledger), "pausedUntil" to (l?.pausedUntil ?: b?.pausedUntil),
-                "listen" to link?.listening?.lines)
+                "listen" to link?.listening?.lines,
+                "todayS" to RecordingToday.seconds(dir, prefs = prefs, useTrackedActive = micActive))
         }
 
         /** A firmware update ended (Dfu.kt): the BLE link back at once, set up as the last start left it, as the home
@@ -337,26 +339,65 @@ class RecorderService : Service() {
             Log.w("live-record", "restarted after being killed")
             DeviceLog.app(DeviceLog.mine(), "restart", "被系统结束后自动恢复录音", "warn")
         }
-        if (intent?.extras != null) {
-            prefs.edit().apply {
-                for (k in listOf("device", "source")) putString(k, intent.getStringExtra(k))
-                for (k in listOf("foreground", "background", "screenOff")) putInt(k, intent.getIntExtra(k, 20))
-            }.apply()
-            uploader?.refresh(account)  // a start tries a refused queue again
-            prefs.edit().remove("haltedAt").apply()
-        } else if (!prefs.getBoolean("active", false)) {  // restarted after a kill while only uploading, or nothing to do
+        val widgetStart = intent?.getBooleanExtra("widgetStart", false) == true
+        val expectedSource = intent?.getStringExtra("expectedSource")
+        val expectedGen = intent?.getLongExtra("expectedSourceGen", -1L) ?: -1L
+        val expectedClearGen = intent?.getLongExtra("expectedClearGen", -1L) ?: -1L
+        val allowed = WidgetSnapshotStore.withFreezeState { frozen, currentClearGen ->
+            WidgetSourceGuard.validateAndApplyStart(
+                prefs = prefs,
+                widgetStart = widgetStart,
+                expectedSource = expectedSource,
+                expectedSourceGen = expectedGen,
+                expectedClearGen = expectedClearGen,
+                currentClearGen = currentClearGen,
+                frozen = frozen,
+            ) { prevSource, prevGen ->
+                if (intent?.extras != null) {
+                    val nextSource = intent.getStringExtra("source")
+                    val bumpGen = nextSource != null && nextSource != prevSource
+                    prefs.edit().apply {
+                        for (k in listOf("device", "source")) putString(k, intent.getStringExtra(k))
+                        if (bumpGen) putLong(WidgetSourceGuard.KEY_SOURCE_GEN, prevGen + 1L)
+                        for (k in listOf("foreground", "background", "screenOff")) putInt(k, intent.getIntExtra(k, 20))
+                    }.commit()
+                    uploader?.refresh(account)  // a start tries a refused queue again
+                    prefs.edit().remove("haltedAt").apply()
+                }
+            }
+        }
+        if (!allowed) {
+            Log.w("live-record", "rejected stale widget start: expected=$expectedSource@$expectedGen clearGen=$expectedClearGen")
+            AllDayRecWidgetUpdater.syncNativeState(this, feedback = getString(R.string.widget_feedback_source_unknown))
+            finishUnusedStart(startId)
+            return if (slicer != null || uploader != null) START_STICKY else START_NOT_STICKY
+        }
+        if (intent?.extras == null && !prefs.getBoolean("active", false)) {  // restarted after a kill while only uploading, or nothing to do
             // a store build uploads only when the person starts it (上传's 立即上传, a stop): the pieces wait for that
             if (BuildConfig.STORE) { background(); stopSelf() } else uploadOnly(prefs, dir)
             return START_STICKY
         }
         prefs.edit().putBoolean("active", true).putInt("pid", Process.myPid()).apply()
-        val ble = prefs.getString("source", "mic") == "ble"
-        foreground(if (ble) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        val ble = WidgetSourceGuard.current(prefs).first == "ble"
+        // Stage 2: Android 14+ can reject foreground microphone promotion inside onStartCommand.
+        val fgError = runCatching {
+            foreground(if (ble) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            null
+        }.getOrElse { it }
+        if (fgError != null) {
+            Log.w("live-record", "Stage 2 startForeground refused (ble=$ble): ${fgError.message}")
+            prefs.edit().putBoolean("active", false).apply()
+            AllDayRecWidgetUpdater.syncNativeState(this, feedback = getString(R.string.widget_feedback_open_app_to_start))
+            stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
         if (slicer == null) {
             Log.i("live-record", "starting slicer")
             startedAt = System.currentTimeMillis()
             slicer = Slicer(dir, prefs.getInt("foreground", 5), prefs.getInt("background", 20), prefs.getInt("screenOff", 60), ble,
-                getSystemService(AudioManager::class.java), prefs.getString("device", "phone")!!).also {
+                getSystemService(AudioManager::class.java), prefs.getString("device", "phone")!!,
+                onPieceStart = { startMs -> RecordingToday.onActivePieceStart(startMs) },
+                onPieceHandoff = { publish -> RecordingToday.handoffPublishedPiece(dir, prefs, publish) }).also {
                 it.foreground = foregroundApp
                 it.screenOff = !(getSystemService(POWER_SERVICE) as PowerManager).isInteractive
                 it.start()
@@ -375,6 +416,7 @@ class RecorderService : Service() {
                     recording::sliceS, piece, tag, report).also { it.start() }
             }
             refresh()  // recording now, not the upload foreground() saw a moment ago
+            AllDayRecWidgetUpdater.syncNativeState(this, null)
         }
         return START_STICKY
     }
@@ -393,6 +435,8 @@ class RecorderService : Service() {
         link?.stop(); link = null
         bean?.stop(); bean = null
         slicer?.stop(); slicer = null
+        RecordingToday.onActivePieceStart(0L)
+        AllDayRecWidgetUpdater.syncNativeState(this, null)
         uploadOnly(prefs, dir)
     }
 
