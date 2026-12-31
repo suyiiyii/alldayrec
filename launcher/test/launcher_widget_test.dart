@@ -1,0 +1,314 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:alldayrec_launcher/main.dart';
+import 'package:alldayrec_launcher/models/launcher_models.dart';
+import 'package:alldayrec_launcher/platform/desktop_host.dart';
+import 'package:alldayrec_launcher/platform/desktop_host_factory.dart';
+import 'package:alldayrec_launcher/services/launcher_controller.dart';
+import 'package:alldayrec_launcher/services/pairing_controller.dart';
+import 'package:alldayrec_launcher/services/port_probe.dart';
+import 'package:alldayrec_launcher/services/server_api_client.dart';
+import 'package:alldayrec_launcher/services/server_supervisor.dart';
+import 'package:alldayrec_launcher/services/update_manager.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+
+class _StubPortProbe implements PortProbe {
+  _StubPortProbe(this.result);
+  PortProbeResult result;
+
+  @override
+  Future<PortProbeResult> check(int port) async => result;
+}
+
+class _StubProcess implements ManagedProcess {
+  final StreamController<String> _out = StreamController<String>.broadcast();
+  final StreamController<String> _err = StreamController<String>.broadcast();
+  final Completer<int> _exit = Completer<int>();
+
+  @override
+  int get pid => 9001;
+
+  @override
+  Stream<String> get stdoutLines => _out.stream;
+
+  @override
+  Stream<String> get stderrLines => _err.stream;
+
+  @override
+  Future<int> get exitCode => _exit.future;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    if (!_exit.isCompleted) _exit.complete(0);
+    unawaited(_out.close());
+    unawaited(_err.close());
+    return true;
+  }
+}
+
+class _StubLauncher implements ProcessLauncher {
+  _StubProcess? last;
+
+  @override
+  Future<ManagedProcess> start(ProcessLaunchSpec spec) async {
+    final p = _StubProcess();
+    last = p;
+    return p;
+  }
+}
+
+class _NoTokenReader implements LocalTokenReader {
+  @override
+  Future<String?> readToken(String dataDir) async => null;
+}
+
+void main() {
+  late Directory tempDir;
+
+  setUp(() async {
+    tempDir = await Directory.systemTemp.createTemp('alldayrec_widget_test_');
+  });
+
+  tearDown(() async {
+    if (await tempDir.exists()) {
+      await tempDir.delete(recursive: true);
+    }
+  });
+
+  testWidgets('displays telemetry, actions, settings, pairing card and handles tray quit',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(500, 960);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    var approved = false;
+    final mockHttp = MockClient((req) async {
+      if (req.url.path == '/api/health') {
+        return http.Response('{"ok": true}', 200);
+      }
+      if (req.url.path == '/api/status') {
+        return http.Response(
+          jsonEncode({
+            'version': '0.4.0',
+            'commit': 'a07d3d6',
+            'queued': 3,
+            'summaries_pending': 1,
+            'recording': true,
+            'lan_enabled': true,
+            'last_audio': DateTime.now().toIso8601String(),
+          }),
+          200,
+        );
+      }
+      if (req.url.path == '/api/pair/pending') {
+        return http.Response(
+          jsonEncode({
+            'requests': approved
+                ? []
+                : [
+                    {
+                      'id': 'req-1',
+                      'device_name': 'Demo Phone',
+                      'code': '482915',
+                      'remote_ip': 'fd00::55',
+                      'created_at': DateTime.now().toIso8601String(),
+                      'expires_at': DateTime.now()
+                          .add(const Duration(minutes: 2))
+                          .toIso8601String(),
+                    },
+                  ],
+          }),
+          200,
+        );
+      }
+      if (req.method == 'POST' &&
+          req.url.path == '/api/pair/requests/req-1/approve') {
+        approved = true;
+        return http.Response('{"ok": true}', 200);
+      }
+      return http.Response('not found', 404);
+    });
+
+    final host = HeadlessDesktopHost(
+      runtimeInfo: DesktopRuntimeInfo(
+        platform: 'macos',
+        osVersion: 'macOS 15',
+        bundlePath: '',
+        bundledFfmpegPath: '',
+        bundledServerPath: '',
+        defaultDataDir: tempDir.path,
+      ),
+      notificationsEnabled: false,
+    );
+    final apiClient = ServerApiClient(
+      httpClient: mockHttp,
+      tokenReader: _NoTokenReader(),
+    );
+    final supervisor = ServerSupervisor(
+      portProbe: _StubPortProbe(PortProbeResult.free),
+      processLauncher: _StubLauncher(),
+      commandResolver: ServerCommandResolver(),
+      healthCheck: apiClient.checkHealth,
+      dataDir: tempDir.path,
+    );
+    final pairing = PairingController(apiClient: apiClient, host: host);
+    final updater = UpdateManager(httpClient: mockHttp, platformHint: 'macos');
+    final controller = LauncherController(
+      host: host,
+      supervisor: supervisor,
+      apiClient: apiClient,
+      pairingController: pairing,
+      updateManager: updater,
+      settingsStore: LauncherSettingsStore.inDataDir(tempDir.path),
+      statusPollInterval: const Duration(hours: 1),
+      autoStartServerOnInit: true,
+    );
+    addTearDown(() async {
+      controller.dispose();
+      pairing.dispose();
+      supervisor.dispose();
+      await host.dispose();
+    });
+
+    await tester.runAsync(() => controller.initialize());
+    await tester.pumpWidget(AllDayRecLauncherApp(controller: controller));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // Verify core UI indicators and all 5 buttons.
+    expect(find.text('AllDayRec'), findsOneWidget);
+    expect(find.text('运行中'), findsWidgets);
+    expect(find.text('0.4.0'), findsOneWidget);
+    expect(find.text('3 条 · 录音中'), findsOneWidget);
+    expect(find.text('打开网页'), findsOneWidget);
+    expect(find.text('连接手机'), findsOneWidget);
+    expect(find.text('停止服务'), findsOneWidget);
+    expect(find.text('查看日志'), findsOneWidget);
+    expect(find.text('检查更新'), findsOneWidget);
+    expect(find.text('开机启动'), findsOneWidget);
+    expect(find.text('运行时防止电脑休眠'), findsOneWidget);
+
+    // Prevent sleep active while running.
+    expect(host.preventSleepEnabled, isTrue);
+
+    // Pairing card visible even with OS notifications disabled, and approvable in-window.
+    expect(find.byKey(const Key('pairing-card-req-1')), findsOneWidget);
+    expect(find.text('482 915'), findsOneWidget);
+    expect(find.textContaining('系统通知当前未开启'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('pairing-allow-req-1')));
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(approved, isTrue);
+    expect(find.byKey(const Key('pairing-card-req-1')), findsNothing);
+
+    // Open web & connect phone launch system browser URLs (no embedded browser).
+    await tester.tap(find.byKey(const Key('btn-open-web')));
+    await tester.tap(find.byKey(const Key('btn-connect-phone')));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(
+      host.openedUrls.map((u) => u.toString()),
+      containsAll(['http://127.0.0.1:8770/', 'http://127.0.0.1:8770/connect']),
+    );
+
+    // Toggle settings switches.
+    await tester.ensureVisible(find.byKey(const Key('switch-auto-start')));
+    await tester.tap(find.byKey(const Key('switch-auto-start')));
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(host.autoStartEnabled, isTrue);
+
+    // Tray Quit stops server, releases sleep lock, and calls quitApp.
+    host.emitTrayAction(TrayAction.quit);
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(supervisor.state, ServerRunState.stopped);
+    expect(host.preventSleepEnabled, isFalse);
+    expect(host.didQuit, isTrue);
+  });
+
+  testWidgets('shows port 8770 conflict banner and copies redacted diagnostics to clipboard',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(500, 960);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    String? clipboardText;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (MethodCall call) async {
+        if (call.method == 'Clipboard.setData') {
+          clipboardText = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      },
+    );
+    addTearDown(() {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      );
+    });
+
+    final mockHttp = MockClient((_) async => http.Response('err', 500));
+    final host = HeadlessDesktopHost(
+      runtimeInfo: DesktopRuntimeInfo(
+        platform: 'macos',
+        osVersion: 'macOS 15',
+        bundlePath: '',
+        bundledFfmpegPath: '',
+        bundledServerPath: '',
+        defaultDataDir: tempDir.path,
+      ),
+    );
+    final apiClient = ServerApiClient(
+      httpClient: mockHttp,
+      tokenReader: _NoTokenReader(),
+    );
+    final supervisor = ServerSupervisor(
+      portProbe: _StubPortProbe(PortProbeResult.occupiedByOther),
+      processLauncher: _StubLauncher(),
+      commandResolver: ServerCommandResolver(),
+      healthCheck: (_) async => false,
+      dataDir: tempDir.path,
+    );
+    final pairing = PairingController(apiClient: apiClient, host: host);
+    final updater = UpdateManager(httpClient: mockHttp, platformHint: 'macos');
+    final controller = LauncherController(
+      host: host,
+      supervisor: supervisor,
+      apiClient: apiClient,
+      pairingController: pairing,
+      updateManager: updater,
+      settingsStore: LauncherSettingsStore.inDataDir(tempDir.path),
+      statusPollInterval: const Duration(hours: 1),
+      autoStartServerOnInit: true,
+    );
+    addTearDown(() async {
+      controller.dispose();
+      pairing.dispose();
+      supervisor.dispose();
+      await host.dispose();
+    });
+
+    await tester.runAsync(() => controller.initialize());
+    await tester.pumpWidget(AllDayRecLauncherApp(controller: controller));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.byKey(const Key('alert-banner')), findsOneWidget);
+    expect(find.textContaining('端口 8770 被其他程序占用'), findsOneWidget);
+    expect(find.byKey(const Key('copy-to-ai-button')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('copy-to-ai-button')));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(clipboardText, isNotNull);
+    expect(clipboardText, contains('8770'));
+    expect(clipboardText, contains('alldayrec diagnose'));
+  });
+}
