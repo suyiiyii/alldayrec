@@ -46,14 +46,29 @@ internal object QueueIdentity {
     }
     const val EPOCH = "recordingEpoch"
 
+    // Only after Dart verifies the new address. Persist a digest alias before
+    // switching, so a kill or a subsequent start reopens the same offline queue.
+    fun rememberMove(state: SharedPreferences, scope: String, current: UploadTarget?, from: String?, to: String?): Boolean {
+        if (current == null || from != current.server || scope == OFF) return false
+        val next = UploadTarget.from(to, current.token) ?: return false
+        val owner = if (scope == LEGACY) state.getString("original", null) else scope
+        val key = key(current, null)
+        if (owner != state.getString("move:$key", key)) return false
+        return state.edit().putString("move:${key(next, null)}", owner).commit()
+    }
+
     fun bind(state: SharedPreferences, previous: String, prefs: (String) -> SharedPreferences,
              target: UploadTarget?, accountId: String?, hasDirectory: (String) -> Boolean = { false },
              detach: () -> Unit): String {
         val old = prefs(previous)
-        val binding = QueueIdentity.select(state.getString("original", null),
+        val selection = QueueIdentity.select(state.getString("original", null),
             if (previous == QueueIdentity.LEGACY) old.uploadTarget() else null, target, accountId) { key ->
             hasDirectory(key) || prefs(key).all.isNotEmpty()
         }
+        val alias = if (target != null && accountId.isNullOrBlank())
+            state.getString("move:${key(target, null)}", null) else null
+        val binding = if (alias == null) selection else
+            Binding(if (alias == selection.original) LEGACY else alias, selection.original)
         val changed = previous != binding.scope
         if (changed) detach()
         // Persist the only proof of ownership of a flat queue before forgetting its original credential.
@@ -100,6 +115,9 @@ internal object RecordingAccount {
     fun epoch(ctx: Context) = index(ctx).getLong(QueueIdentity.EPOCH, 0)
     fun intent(ctx: Context) = Intent(ctx, RecorderService::class.java).putExtra(QueueIdentity.EPOCH, epoch(ctx))
     fun current(ctx: Context, intent: Intent) = intent.getLongExtra(QueueIdentity.EPOCH, -1L) == epoch(ctx)
+
+    fun rememberMove(ctx: Context, from: String?, to: String?) =
+        QueueIdentity.rememberMove(index(ctx), scope(ctx), prefs(ctx).uploadTarget(), from, to)
 
     fun verify(ctx: Context, server: String?, accountId: String?) {
         val selected = scope(ctx)

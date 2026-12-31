@@ -51,6 +51,12 @@ class Recorder {
       ...slices,
     });
   }
+  static Future<List> discover(bool prompt) async {
+    if (prompt && !await localNetwork()) return [];
+    return await _ch.invokeListMethod('discoverServers') ?? [];
+  }
+  static Future<bool> rememberMove(String from, String to) async =>
+      await _ch.invokeMethod<bool>("rememberMove", {"from": from, "to": to}) == true;
   static Future<void> slices(Map<String, int> slices) => _ch.invokeMethod('slices', slices);  // a running recorder takes them at once
   static Future<void> stop() => _ch.invokeMethod('stop');
   /// Explicitly retries resuming an interrupted or post-kill iOS phone-microphone recording.

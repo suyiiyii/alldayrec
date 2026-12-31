@@ -131,6 +131,18 @@ struct UploadQueues {
     return open(first)
   }
 
+  // After proof, associate the destination digest with the existing directory.
+  // Keep the old selection live until Flutter commits its address and rebinds.
+  func rememberMove(from: String?, to: String?) -> Bool {
+    guard var state = settings.dictionary(forKey: Self.selection) as? [String: String],
+          state["accountId"] == nil, state["server"] == from,
+          let old = UploadTarget(from, state["token"]), let next = UploadTarget(to, state["token"]) else { return false }
+    let owner = Self.identity(old, accountId: nil)
+    state["move:" + Self.identity(next, accountId: nil)] = state["move:" + owner] ?? owner
+    settings.set(state, forKey: Self.selection)
+    return true
+  }
+
   func select(_ target: UploadTarget?, accountId: String?) -> UploadQueue {
     var state = settings.dictionary(forKey: Self.selection) as? [String: String] ?? [:]
     state["server"] = target?.server
@@ -155,7 +167,8 @@ struct UploadQueues {
 
   private func open(_ saved: [String: String]) -> UploadQueue {
     let target = UploadTarget(saved["server"], saved["token"]), id = saved["accountId"]
-    let owner = target.map { Self.identity($0, accountId: id) } ?? "signed-out"
+    let digest = target.map { Self.identity($0, accountId: id) } ?? "signed-out"
+    let owner = id == nil ? (saved["move:" + digest] ?? digest) : digest
     let legacy = target != nil && owner == saved["legacyOwner"]
     let key = legacy ? "legacy" : owner
     return UploadQueue(key: key, owner: owner, accountId: id, target: target, root: legacy ? support : folder(key),

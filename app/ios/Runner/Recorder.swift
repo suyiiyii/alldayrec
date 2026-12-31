@@ -77,6 +77,8 @@ enum Recorder {
     }
   }
 
+  private static let discovery = ServerDiscovery()
+
   static func register(_ messenger: FlutterBinaryMessenger) {
     Recorder.messenger = messenger
     if #available(iOS 17.0, *) { Glance.flushPushTokens() }
@@ -148,6 +150,8 @@ enum Recorder {
         result(nil)
       case "deviceName": result(UIDevice.current.name)  // "iPhone" since iOS 16 without the user-assigned-device-name entitlement
       case "upload": if Uploader.pending(dir) > 0 { upload() }; result(nil)
+      case "discoverServers": discovery.start { rows in result(rows) }
+      case "rememberMove": result(accounts.rememberMove(from: a["from"] as? String, to: a["to"] as? String))
       case "account":
         if a["verifyOnly"] as? Bool == true {
           if !queue.verifiesManaged(server: a["server"] as? String, accountId: a["accountId"] as? String) {
