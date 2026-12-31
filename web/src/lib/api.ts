@@ -340,7 +340,7 @@ export type Recorder = Pick<DeviceStatus, "device" | "audio_end" | "hw"> & { aud
 
 export type Charge = "battery" | "charging" | "full" | "usb_idle";
 export const chargeText = (c: Charge) => t(`api.charge.${c}`);
-// a Feishu bean's charging case, as the bean last read it: out of the case it keeps the level the case had then
+// a D3200 bean's charging case, as the bean last read it: out of the case it keeps the level the case had then
 export const caseText = (h?: RecorderStatus | null) =>
   h?.case_battery != null ? t("api.caseBattery", { n: h.case_battery }) : "";
 
@@ -356,10 +356,10 @@ export interface RecorderStatus {
   card?: "ok" | "none" | "failing" | "blank" | "formatting" | "foreign" | null; // the card as the board says it (App's Ble.card)
   backlog_kb?: number; // left on the card for the phone to read in the background
   backlog_eta_s?: number; // at the phone's own reading rate
-  backlog_s?: number; // a Feishu bean: seconds of its recording not on the phone yet (beanBehind)
+  backlog_s?: number; // a D3200 bean: seconds of its recording not on the phone yet (beanBehind)
   backlog_held?: "live" | "recording" | null; // why they wait: a live page is open, until the bean stops; none: being read
   rssi?: number | null; // the link's signal, dBm
-  case_battery?: number; // a Feishu bean's charging case (caseText)
+  case_battery?: number; // a D3200 bean's charging case (caseText)
   case_charging?: boolean; // that case on USB power
   // its phone (App 1.4.6 on): the build (1.4.6+21), system, model identifier; its battery, power saving and heat
   // (the system slows or ends apps then), the app's memory; this recorder's pieces waiting to go up and how uploads go
@@ -951,7 +951,7 @@ export const holdLeft = (d: DeviceStatus) =>
     : d.hold && d.hold_seen && Date.now() - +new Date(d.hold_seen) > 5 * 60_000
       ? t("api.holdLeft", { seen: hhmm(d.hold_seen), until: hhmm(d.hold_until ?? "") })
       : "";
-// a Feishu bean's recording not on its phone yet, as the phone last said (the app's BeanSync.owe()): held back by a
+// a D3200 bean's recording not on its phone yet, as the phone last said (the app's BeanSync.owe()): held back by a
 // live page being open (this one, likely), until the bean stops, or being read; none once that is over 3 min old (the
 // phone says it each minute)
 export const beanBehind = (d: Pick<DeviceStatus, "device" | "hw">, now = Date.now()) => {

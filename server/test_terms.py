@@ -72,17 +72,17 @@ def test_hotwords_cleaned_and_kept(store, monkeypatch):
     first = db.hotwords()
     c.execute("DELETE FROM terms")
     assert db.hotwords() == first, "kept a while: not every ASR window reads every conversation"
-    anyio.run(routes_api.term_set, {"term": "飞书"})
-    assert db.hotwords()[0] == "飞书" and "灵犀" not in db.hotwords(), "a term set: read again at once"
+    anyio.run(routes_api.term_set, {"term": "晨光"})
+    assert db.hotwords()[0] == "晨光" and "灵犀" not in db.hotwords(), "a term set: read again at once"
 
 
 def test_terms_api(store):
     run = lambda body: anyio.run(routes_api.term_set, body)
     assert anyio.run(routes_api.terms) == {"terms": ["灵犀", "星河"], "names": ["Alice", "Bob", "Carol"]}
-    assert run({"term": " 飞书 "})["terms"][0] == "飞书", "added, newest first, trimmed"
-    assert run({"old": "飞书", "term": "飞书妙记"})["terms"] == ["飞书妙记", "灵犀", "星河"], "changed"
-    assert run({"old": "星河"})["terms"] == ["飞书妙记", "灵犀"], "dropped"
-    assert run({"term": "Alice"}) == {"terms": ["Alice", "飞书妙记", "灵犀"], "names": ["Bob", "Carol"]}, "a name typed in shows once"
+    assert run({"term": " 晨光 "})["terms"][0] == "晨光", "added, newest first, trimmed"
+    assert run({"old": "晨光", "term": "晨光纪要"})["terms"] == ["晨光纪要", "灵犀", "星河"], "changed"
+    assert run({"old": "星河"})["terms"] == ["晨光纪要", "灵犀"], "dropped"
+    assert run({"term": "Alice"}) == {"terms": ["Alice", "晨光纪要", "灵犀"], "names": ["Bob", "Carol"]}, "a name typed in shows once"
     for bad in ({}, {"term": "x" * 31}, {"term": "a\nb"}):
         with pytest.raises(routes_api.HTTPException):
             run(bad)
