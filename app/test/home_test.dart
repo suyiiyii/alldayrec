@@ -21,7 +21,7 @@ void main() {
   test('the privacy policy in the app\'s language and build-time URL overrides', () {
     final zh = lookupAppLocalizations(const Locale('zh'));
     final en = lookupAppLocalizations(const Locale('en'));
-    expect(zh.privacyPolicyUrl, 'https://alldayrec.99.suyiiyii.top/reference/app-privacy.html');
+    expect(zh.privacyPolicyUrl, 'https://alldayrec.suyiiyii.top/reference/app-privacy.html');
     expect(en.privacyPolicyUrl, 'https://suyiiyii.github.io/alldayrec/en/reference/app-privacy.html');
     for (final locale in [zh, en]) {
       const policy = 'https://example.invalid/privacy';

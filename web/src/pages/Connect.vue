@@ -15,12 +15,15 @@ import { toast } from "../lib/toast";
 // Three steps for a new user: the app, the QR, the first caption. A step is ticked when the server can tell: a
 // device appears once an app uploads (so it is installed and logged in), /api/days once a sentence is in
 const REPO = "https://github.com/suyiiyii/alldayrec";
-const DOCS = "https://suyiiyii.github.io/alldayrec";
+const DOCS = { zh: "https://alldayrec.suyiiyii.top", en: "https://suyiiyii.github.io/alldayrec" };
 // in the AllDayRec app (/me › AI 助手 opens /connect#ai) it is installed: no install step, no other platform's app
 // (App Store 2.3.10). Its own mark only: lib/app.ts's inApp also takes any Android WebView (WeChat's browser)
 const ourApp = /AllDayRecApp\//.test(navigator.userAgent);
 // building the iOS app, on the docs site
-const IOS_DOCS = { zh: `${DOCS}/how-to/install-app.html#ios`, en: `${DOCS}/en/how-to/install-app.html#ios` };
+const IOS_DOCS = {
+  zh: `${DOCS.zh}/how-to/install-app.html#ios`,
+  en: `${DOCS.en}/en/how-to/install-app.html#ios`,
+};
 const apk = ref(false),
   phone = ref(false),
   heard = ref(false);
@@ -126,8 +129,10 @@ const effectiveAddress = computed(
 );
 const isPublicHttps = computed(() => isPublicHttpsUrl(effectiveAddress.value));
 const mcp = computed(() => `${effectiveAddress.value || here}/mcp`);
-const tunnelDocs = computed(
-  () => `${DOCS}/${lang() === "en" ? "en/" : ""}how-to/cloudflare-tunnel.html`,
+const tunnelDocs = computed(() =>
+  lang() === "en"
+    ? `${DOCS.en}/en/how-to/cloudflare-tunnel.html`
+    : `${DOCS.zh}/how-to/cloudflare-tunnel.html`,
 );
 
 const aiTab = ref<"cloud" | "local">("cloud"); // fixed default: Web / Cloud AI
