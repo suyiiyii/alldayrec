@@ -72,7 +72,11 @@ Future<void> discardLostQrPhotos(ImagePicker picker) async {
 
 /// Both platforms return only decoded text. Only this page decides whether to sign in.
 class QrScanPage extends StatefulWidget {
-  const QrScanPage({super.key});
+  // The WebView can request raw text without ever initiating a sign-in.
+  final bool returnText;
+  final String? hint;
+  final ValueChanged<String?>? onCameraError;
+  const QrScanPage({super.key, this.returnText = false, this.hint, this.onCameraError});
   @override
   State<QrScanPage> createState() => _QrScanPageState();
 }
@@ -107,6 +111,7 @@ class _QrScanPageState extends State<QrScanPage> with WidgetsBindingObserver {
       // The album still works without a camera.
     }
     if (!mounted || allowed == _available) return;
+    widget.onCameraError?.call(allowed ? null : 'permission_denied');
     if (!allowed) {
       _camera?.setMethodCallHandler(null);
       _camera = null;
@@ -132,12 +137,18 @@ class _QrScanPageState extends State<QrScanPage> with WidgetsBindingObserver {
     if (!started && mounted && _camera == channel) {
       channel.setMethodCallHandler(null);
       _camera = null;
+      widget.onCameraError?.call('io_error');
       setState(() => _available = false);
     }
   }
 
   void _accept(List<String> texts, {required bool live}) {
     if (!mounted || _done || ModalRoute.of(context)?.isCurrent != true) return;
+    if (widget.returnText && texts.isNotEmpty) {
+      _done = true;
+      Navigator.pop(context, texts.first);
+      return;
+    }
     final result = photoQrResult(texts, AppLocalizations.of(context));
     if (result.signIn != null) {
       _done = true;
@@ -183,7 +194,7 @@ class _QrScanPageState extends State<QrScanPage> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     return Scaffold(
-        appBar: AppBar(title: Text(l10n.scanToSignIn), actions: [
+        appBar: AppBar(title: Text(widget.returnText ? widget.hint ?? l10n.scanCode : l10n.scanToSignIn), actions: [
           TextButton.icon(onPressed: _pickPhoto, icon: const Icon(Icons.photo_library_outlined), label: Text(l10n.pickFromAlbum)),
         ]),
         body: switch (_available) {

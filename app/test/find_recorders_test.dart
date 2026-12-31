@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:live_record/add_recorder_page.dart';
 import 'package:live_record/find_recorders_page.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/settings.dart';
@@ -21,6 +22,15 @@ void main() {
     expect(isOwnRecorderName('D3200-0A0B'), isFalse);
     expect(isOwnRecorderName('OtherDevice'), isFalse);
     expect(isOwnRecorderName(null), isFalse);
+  });
+
+  test('hyphenated LR models keep one binding across address changes', () {
+    const name = 'LR-N6-2022-ABCD';
+    expect(isOwnRecorderName(name), isTrue);
+    expect(isOwnRecorderName('LR-N6--ABCD'), isFalse);
+    expect(isOwnRecorderName('LR-N6-'), isFalse);
+    final rows = mergeNearby([], [{'address': 'one', 'fullNameConfirmed': true, 'name': name, 'rssi': -60}]);
+    expect(mergeNearby(rows, [{'address': 'two', 'fullNameConfirmed': true, 'name': name, 'rssi': -55}]).single['address'], 'two');
   });
 
   test('RecorderAliases loads, saves, trims, clears, and handles bad JSON', () async {

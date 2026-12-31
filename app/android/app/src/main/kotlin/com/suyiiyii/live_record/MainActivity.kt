@@ -2,6 +2,10 @@ package com.suyiiyii.live_record
 
 import android.Manifest
 import android.app.DownloadManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
@@ -33,6 +37,7 @@ class MainActivity : FlutterActivity() {
 
     private fun captureDeepLink(intent: Intent?) {
         val raw = intent?.getStringExtra(LiveSummaryPushReceiver.EXTRA_DEEP_LINK)?.takeIf { it.startsWith("alldayrec://") }
+            ?: intent?.getStringExtra("localLink")?.takeIf { it.startsWith("local:") }
             ?: intent?.dataString?.takeIf { it.startsWith("alldayrec://") }
             ?: return
         pendingDeepLink = raw
@@ -162,9 +167,6 @@ class MainActivity : FlutterActivity() {
         if (requestCode == 4) {
             cameraPermission?.success(granted(Manifest.permission.CAMERA))
             cameraPermission = null
-        } else if (requestCode == LOCAL_NETWORK) {
-            network?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
-            network = null
         }
     }
 
@@ -317,6 +319,33 @@ class MainActivity : FlutterActivity() {
                 "packageName" -> result.success(packageName)  // its page in the app store (update.dart)
                 "version" -> result.success(DeviceLog.version)  // 设置 › 版本与开源许可
                 "cacheDir" -> result.success(cacheDir.path)
+                "shareText" -> {
+                    val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                        .putExtra(Intent.EXTRA_TEXT, call.argument<String>("text"))
+                    try {
+                        startActivity(Intent.createChooser(send, null))
+                        result.success(null)
+                    } catch (_: ActivityNotFoundException) { result.error("unavailable", null, null) }
+                }
+                "notifyLocal" -> {
+                    val manager = getSystemService(NotificationManager::class.java)
+                    val channel = "local"
+                    manager.createNotificationChannel(NotificationChannel(channel, "AllDayRec", NotificationManager.IMPORTANCE_DEFAULT))
+                    if ((Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) ||
+                        !manager.areNotificationsEnabled() || manager.getNotificationChannel(channel).importance == NotificationManager.IMPORTANCE_NONE) {
+                        result.error("permission_denied", null, null)
+                    } else {
+                        val tag = call.argument<String>("tag") ?: java.util.UUID.randomUUID().toString()
+                        val tap = call.argument<String>("link")?.let { link ->
+                            val target = Intent(this, MainActivity::class.java).setAction("local:$tag").putExtra("localLink", link)
+                            PendingIntent.getActivity(this, 0, target, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                        }
+                        manager.notify("local:$tag", 0, Notification.Builder(this, channel).setContentIntent(tap)
+                            .setSmallIcon(android.R.drawable.ic_dialog_info).setAutoCancel(true)
+                            .setContentTitle(call.argument<String>("title")).setContentText(call.argument<String>("body")).build())
+                        result.success(null)
+                    }
+                }
                 "share" -> {  // 导出音频: a file under cacheDir/share (res/xml/share_paths.xml) to the system share sheet
                     val uri = FileProvider.getUriForFile(this, "$packageName.share", File(call.argument<String>("path")!!))
                     val send = Intent(Intent.ACTION_SEND).setType(call.argument<String>("type")).putExtra(Intent.EXTRA_STREAM, uri)
@@ -414,6 +443,29 @@ class MainActivity : FlutterActivity() {
                     p.getString("bleName", null)?.takeIf { it != call.argument<String>("name") }?.let { e.remove("hold:${Ble.tag(it)}") }
                     e.apply()
                     result.success(null)
+                }
+                "commandLog" -> {
+                    val fields = call.argument<Map<String, Any?>>("fields").orEmpty()
+                    DeviceLog.app(DeviceLog.mine(), "device_command", "设备命令 ${fields["op"]} · ${fields["outcome"]}", fields = fields)
+                    result.success(null)
+                }
+                "deviceCommand" -> {
+                    val link = RecorderService.link
+                    val device = call.argument<String>("device").orEmpty()
+                    val op = call.argument<Any>("op") as? Int
+                    val payload = call.argument<ByteArray>("payload")
+                    val expect = call.argument<Boolean>("expect") ?: true
+                    val timeout = call.argument<Int>("timeout") ?: 10000
+                    when {
+                        op == null || op !in 0x40..0x5f -> result.error("opcode_forbidden", null, null)
+                        payload == null || payload.size > 240 -> result.error("invalid_params", null, null)
+                        RecorderService.bean != null || !Ble.fullName(device) -> result.error("device_not_supported", null, null)
+                        link == null -> result.error("device_not_connected", null, null)
+                        else -> Thread {
+                            val (error, reply) = link.command(device, op, payload, expect, timeout)
+                            runOnUiThread { if (error != null) result.error(error, null, null) else result.success(reply) }
+                        }.start()
+                    }
                 }
                 "formatCard" -> {  // the connected board's card with no file system formatted: its answer (Ble.formatCard)
                     val link = RecorderService.link

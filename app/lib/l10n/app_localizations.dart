@@ -1430,6 +1430,30 @@ abstract class AppLocalizations {
   /// **'https://example.com'**
   String get serverHint;
 
+  /// No description provided for @commandOffline.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音设备未连接，请确认设备已开机并在手机附近。'**
+  String get commandOffline;
+
+  /// No description provided for @scanCode.
+  ///
+  /// In zh, this message translates to:
+  /// **'扫描二维码'**
+  String get scanCode;
+
+  /// No description provided for @recorderCommand.
+  ///
+  /// In zh, this message translates to:
+  /// **'允许服务器向这台录音设备发送设置命令吗？'**
+  String get recorderCommand;
+
+  /// No description provided for @allowCommand.
+  ///
+  /// In zh, this message translates to:
+  /// **'允许'**
+  String get allowCommand;
+
   /// No description provided for @scanToSignIn.
   ///
   /// In zh, this message translates to:

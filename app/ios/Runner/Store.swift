@@ -14,6 +14,36 @@ func autoreleasepool<Result>(invoking body: () throws -> Result) rethrows -> Res
 #endif
 
 enum Store {
+  static func fullName(_ n: String?) -> Bool {
+    n?.range(of: "^LR-[A-Z0-9]+(?:-[A-Z0-9]+)*-[0-9A-F]{4}$", options: .regularExpression) != nil
+  }
+  static func boardName(_ names: [String?]) -> String? {
+    let candidates = names.compactMap { $0 }.sorted { $0.count > $1.count }
+    return candidates.first(where: { fullName($0) }) ?? candidates.first {
+      $0.range(of: "^LR-[A-Z0-9]+(?:-[A-Z0-9]+)*$", options: .regularExpression) != nil
+    }
+  }
+
+  // CoreBluetooth does not expose the AD name type. LR manufacturer data
+  // accompanies the full name in the scan response, unlike a bare shortened name.
+  static func fullNameConfirmed(_ name: String?, state: Int) -> Bool {
+    fullName(name) && state >= 0
+  }
+
+  static func rawStatus(_ time: [UInt8], _ adv: Data?) -> [String: String] {
+    var out = [String: String]()
+    func add(_ key: String, _ bytes: Data, _ known: Int, _ limit: Int) {
+      guard (1...limit).contains(bytes.count) else { return }
+      out["raw_\(key)_b64"] = bytes.base64EncodedString()
+      if bytes.count > known { out["\(key)_extra_b64"] = bytes.dropFirst(known).base64EncodedString() }
+    }
+    add("time", Data(time), 59, 512)
+    if let adv, adv.prefix(2) == Data([255, 255]) { add("adv", adv.dropFirst(2), 3, 64) }
+    return out
+  }
+
+  static func allowedCommand(_ op: Int, _ size: Int) -> Bool { (0x40...0x5F).contains(op) && (0...240).contains(size) }
+
   static let frameMs: Int64 = 10
   /// Called on the thread that wrote a finished piece into the queue (set by Recorder at launch for 今日已录).
   static var pieceCreated: ((URL) -> Void)?

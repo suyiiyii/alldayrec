@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'client_extensions.dart' show strictOrigin;
 import 'pairing.dart';
 import 'recorder.dart';
 
@@ -65,6 +66,7 @@ class Settings {
   }
 
   static String importScope(String owner) => _shortSha256Hex(owner);
+  static String ownerTag(String owner) => _shortSha256Hex(owner);
 
   /// Resolves persisted `glance` strictly for [ownerKey]; unknown or mismatched owners default to `false`.
   static Future<bool> resolveGlanceForOwner(String? ownerKey) async {
@@ -179,6 +181,7 @@ class Slices {
     void Function(bool enabled)? onClientPerf,
     void Function(Set<String> views)? onWebViews,
     void Function()? onUnreachable,
+    void Function(Map body)? onExtensions,
     bool Function()? stillCurrent,
   }) async {
     final server = s.server, bearer = s.effectiveUploadToken;
@@ -188,8 +191,21 @@ class Slices {
     try {
       final req = await c.getUrl(Uri.parse('$server/api/client-config'));
       if (!current()) return null;
+      req.followRedirects = false;
       req.headers.set('Authorization', 'Bearer $bearer');
-      final res = await req.close().timeout(const Duration(seconds: 15));
+      var res = await req.close().timeout(const Duration(seconds: 15));
+      if (res.isRedirect) {
+        final location = res.headers.value(HttpHeaders.locationHeader);
+        if (location == null || !current()) return null;
+        final target = req.uri.resolve(location);
+        if (req.uri.scheme != 'http' || target.scheme != 'https' || !strictOrigin(target.toString(), server)) return null;
+        await res.drain<void>().timeout(const Duration(seconds: 15));
+        final secure = await c.getUrl(target);
+        if (!current()) return null;
+        secure.followRedirects = false;
+        secure.headers.set('Authorization', 'Bearer $bearer');
+        res = await secure.close().timeout(const Duration(seconds: 15));
+      }
       if (!current() || res.statusCode != HttpStatus.ok) return null;
       final body = jsonDecode(await res.transform(utf8.decoder).join().timeout(const Duration(seconds: 15))) as Map;
       if (!current()) return null;
@@ -201,6 +217,7 @@ class Slices {
         await p.setString('server_id', id);
         if (!current()) return null;
       }
+      onExtensions?.call(body);
       final views = body['web_views'];
       onWebViews?.call({if (views is List) ...views.whereType<String>()});
       if (body['client_perf'] is bool) {

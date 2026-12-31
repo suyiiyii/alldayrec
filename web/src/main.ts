@@ -5,6 +5,7 @@ import { get } from "./lib/api";
 import { installAccountTime } from "./lib/accountTime";
 import { inApp } from "./lib/app";
 import { installNativeSession } from "./lib/nativeSession";
+import { nativeBridge } from "./lib/nativeBridge";
 import { installSelectionGuard } from "./lib/selection";
 import { installWebPerf } from "./lib/webPerf";
 import { router } from "./router";
@@ -13,6 +14,7 @@ import "./style.css";
 // in the app (lib/app.ts): it has its own navigation
 if (inApp) document.documentElement.classList.add("in-app");
 installNativeSession();
+if (nativeBridge) void nativeBridge.capabilities();
 // iOS WebKit applies :active (style.css's press feedback) on a touch only where some touch listener is
 document.addEventListener("touchstart", () => {}, { passive: true });
 installSelectionGuard();

@@ -91,6 +91,14 @@ class Recorder {
     });
   }
   static Future<void> foreground(bool on) => _ch.invokeMethod('foreground', {'on': on});
+  static Future<Uint8List?> deviceCommand(String device, int op, Uint8List payload, bool expect, int timeout) =>
+      _ch.invokeMethod<Uint8List>('deviceCommand', {
+        'op': op, 'device': device, 'payload': payload, 'expect': expect, 'timeout': timeout,
+      });
+  static Future<void> commandLog(Map fields) => _ch.invokeMethod('commandLog', {'fields': fields});
+  static Future<void> shareText(String text) => _ch.invokeMethod('shareText', {'text': text});
+  static Future<void> notifyLocal(String title, String body, String? link, String? tag) =>
+      _ch.invokeMethod('notifyLocal', {'title': title, 'body': body, 'link': link, 'tag': tag});
   static Future<Map> status() async => (await _ch.invokeMethod('status')) as Map;
   static Future<String> deviceName() async => (await _ch.invokeMethod('deviceName')) as String;
   /// In the system browser (Safari), or the app a market:// link names. False when nothing on this phone opens it.

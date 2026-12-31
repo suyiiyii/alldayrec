@@ -534,7 +534,10 @@ void main() {
         await answer.future;
       }
       r.response.write(r.uri.path == '/api/client-config'
-          ? '{"slice":{"foreground":1,"background":20,"screenOff":60},"web_views":["records","language","saved","devices"]}' : '{}');
+          ? '{"slice":{"foreground":1,"background":20,"screenOff":60},"web_views":["records","language","saved","devices"],'
+            '"me_entries":[{"title":"Weekly digest","icon":"calendar","path":"/me?view=weekly"},{"title":"Outside","path":"//outside.invalid"}],'
+            '"settings_entries":[{"title":"Profiles","icon":"tune","path":"/profiles"}],'
+            '"app_update_notice":{"title":"New version","body":"Tap to learn more","url":"https://example.invalid","min_version":"1.10.0"}}' : '{}');
       await r.response.close();
     });
     SharedPreferences.setMockInitialValues({'server': 'http://127.0.0.1:${server.port}', 'token': 'tok-a'});
@@ -574,6 +577,23 @@ void main() {
       await tester.tap(find.byType(BackButton).last);
       await tester.pump();
       await tester.pump(const Duration(seconds: 1));
+    }
+    expect(find.text('Outside'), findsNothing);
+    expect(find.text('New version'), findsOneWidget);
+    await tester.tap(find.byType(CloseButton));
+    await tester.pump();
+    expect(find.text('New version'), findsNothing);
+    await tap('Weekly digest');
+    expect(views.loadedUris.last.origin, 'http://127.0.0.1:${server.port}');
+    expect(views.loadedUris.last.queryParameters['view'], 'weekly');
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tap('Settings');
+    await tap('Profiles');
+    expect(views.loadedUris.last.path, '/profiles');
+    for (var i = 0; i < 2; i++) {
+      await tester.pageBack();
+      await tester.pumpAndSettle();
     }
     await tap('Starred and memory');
     expect(views.loadedUris.last.queryParameters['view'], 'saved');

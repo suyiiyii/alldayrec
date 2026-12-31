@@ -793,6 +793,20 @@ class AppLocalizationsEn extends AppLocalizations {
   String get serverHint => 'https://example.com';
 
   @override
+  String get commandOffline =>
+      'Recorder not connected. Check that it is on and nearby.';
+
+  @override
+  String get scanCode => 'Scan QR code';
+
+  @override
+  String get recorderCommand =>
+      'Allow the server to change settings on this recorder?';
+
+  @override
+  String get allowCommand => 'Allow';
+
+  @override
   String get scanToSignIn => 'Scan QR code';
 
   @override

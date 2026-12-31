@@ -19,6 +19,10 @@ import UserNotifications
     willPresent notification: UNNotification,
     withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
   ) {
+    if notification.request.identifier.hasPrefix("local-") {
+      completionHandler([.banner, .list])
+      return
+    }
     if !MicInterruptNotice.shouldPresentInForeground(identifier: notification.request.identifier) {
       completionHandler([])
       return
@@ -31,6 +35,12 @@ import UserNotifications
     didReceive response: UNNotificationResponse,
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
+    if response.notification.request.identifier.hasPrefix("local-"),
+       let link = response.notification.request.content.userInfo["localLink"] as? String, link.hasPrefix("local:") {
+      DeepLink.deliver(link)
+      completionHandler()
+      return
+    }
     if response.notification.request.identifier == MicInterruptNotice.identifier {
       Recorder.handleMicInterruptNotificationTap()
       completionHandler()

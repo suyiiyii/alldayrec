@@ -20,11 +20,11 @@ enum Ble {
   static let timeEveryMs: Int64 = 10 * 60_000  // the phone's clock into the stream again: the board's drifts
 
   /// A unit's full name (LR-P1-XXXX: board and address).
-  static func isFull(_ n: String?) -> Bool { n?.range(of: "^LR-[A-Z0-9]+-[0-9A-F]{4}$", options: .regularExpression) != nil }
+  static func isFull(_ n: String?) -> Bool { Store.fullName(n) }
 
   /// The best name of `names` (advertisement or scan response, iOS's name cache): a full one, else the board name.
   static func name(_ names: [String?]) -> String? {
-    names.first(where: isFull) ?? names.first { $0?.range(of: "^LR-[A-Z0-9]+$", options: .regularExpression) != nil } ?? nil
+    Store.boardName(names)
   }
 
   /// The name pieces carry and the server sees: safe in a file name (the web gateway cleans it the same way).
@@ -123,7 +123,7 @@ final class Inbox<T> {
 /// The add-recorder page's list: the recorders around and the state each advertises; Feishu recorder beans too
 /// (BeanLink.swift), with the flags byte they advertise (a bean has no binding of ours to say: state 0).
 final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
-  private struct Seen { let name: String, rssi: Int, state: Int, mv: Int, card: Int, busy: Bool, at: Date; var flags = -1 }
+  private struct Seen { let name: String, fullNameConfirmed: Bool, rssi: Int, state: Int, mv: Int, card: Int, busy: Bool, at: Date; var flags = -1 }
   private final class Identify {
     let id: UUID, p: CBPeripheral, sec: UInt8, target: String?, t0: Date, done: (String?) -> Void
     var timer: DispatchWorkItem?, finished = false
@@ -150,18 +150,21 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     let old = seen[p.identifier]
     if (a[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID])?.contains(BeanLink.service) == true {
       guard let m = (a[CBAdvertisementDataManufacturerDataKey] as? Data).map({ [UInt8]($0) }), let name = Bean.name(m) else { return }
-      seen[p.identifier] = Seen(name: name, rssi: rssi.intValue == 127 ? old?.rssi ?? -100 : rssi.intValue, state: 0, mv: -1, card: -1,
+      seen[p.identifier] = Seen(name: name, fullNameConfirmed: true, rssi: rssi.intValue == 127 ? old?.rssi ?? -100 : rssi.intValue, state: 0, mv: -1, card: -1,
                                 busy: a[CBAdvertisementDataIsConnectable] as? Bool == false, at: Date(), flags: Bean.flags(m))
       return
     }
     // the full name once seen is kept: a recorder busy with another phone seldom gets its scan response across
-    guard let name = Ble.name([a[CBAdvertisementDataLocalNameKey] as? String, p.name, old?.name]) else { return }
+    let advertised = a[CBAdvertisementDataLocalNameKey] as? String
     let st = Ble.state(a)
+    let confirmed = (Store.fullNameConfirmed(advertised, state: st) ? advertised : nil)
+      ?? old.flatMap { $0.fullNameConfirmed ? $0.name : nil }
+    guard let name = confirmed ?? Ble.name([advertised, p.name, old?.name]) else { return }
     // a non-connectable advertisement is a recorder connected to another phone, scan response or not
     let busy = (a[CBAdvertisementDataIsConnectable] as? Bool).map { !$0 } ?? old?.busy ?? false
     let mv = Ble.extra(a, 1), card = Ble.extra(a, 2)
     peripherals[p.identifier] = p
-    seen[p.identifier] = Seen(name: name, rssi: rssi.intValue == 127 ? old?.rssi ?? -100 : rssi.intValue, state: st >= 0 ? st : old?.state ?? -1,
+    seen[p.identifier] = Seen(name: name, fullNameConfirmed: confirmed != nil, rssi: rssi.intValue == 127 ? old?.rssi ?? -100 : rssi.intValue, state: st >= 0 ? st : old?.state ?? -1,
                               mv: mv >= 0 ? mv * 20 : old?.mv ?? -1, card: card >= 0 ? card : old?.card ?? -1, busy: busy, at: Date())
   }
 
@@ -249,9 +252,9 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   /// full name is known (its scan response; pieces go up under it): within a second for one not busy with a phone.
   func list() -> [[String: Any]] {
     q.sync {
-      seen.filter { -$0.value.at.timeIntervalSinceNow < 5 && (Ble.isFull($0.value.name) || Bean.isBean($0.value.name) || $0.value.busy) }
+      seen.filter { -$0.value.at.timeIntervalSinceNow < 5 }
         .sorted { $0.value.rssi > $1.value.rssi }
-        .map { ["name": $0.value.name, "address": $0.key.uuidString, "rssi": $0.value.rssi, "state": $0.value.state, "mv": $0.value.mv,
+        .map { ["name": $0.value.name, "fullNameConfirmed": $0.value.fullNameConfirmed, "address": $0.key.uuidString, "rssi": $0.value.rssi, "state": $0.value.state, "mv": $0.value.mv,
                 "card": $0.value.card, "busy": $0.value.busy, "flags": $0.value.flags] }
     }
   }
@@ -297,6 +300,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private var central: CBCentralManager?
   @Shared private var on = true
   @Shared private var peripheral: CBPeripheral?
+  @Shared private var advertisement: Data? = nil
   @Shared private var conn: Conn?  // the connection a session belongs to (nil: none up)
   private let one = NSLock()       // one session at a time: an old one may still be finishing
   @Shared private var pairingFailed = false
@@ -410,6 +414,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       return Ble.log("scan: \(name ?? "-") (advertised \(a[CBAdvertisementDataLocalNameKey] as? String ?? "no name")) \(p.identifier)")
     }
     if a[CBAdvertisementDataIsConnectable] as? Bool == false { state = ["code": "elsewhere", "name": bound]; return }
+    advertisement = a[CBAdvertisementDataManufacturerDataKey] as? Data
     c.stopScan()
     Ble.log("found \(p.identifier) \(bound) rssi=\(rssi)")
     prefs.set(p.identifier.uuidString, forKey: "bleId")
@@ -522,9 +527,12 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     return [UInt8](try op(c, "read \(u)", timeout: timeout) { c.p.readValue(for: ch) })
   }
 
-  private func write(_ c: Conn, _ u: CBUUID, _ v: [UInt8]) throws {
+  private func write(_ c: Conn, _ u: CBUUID, _ v: [UInt8], until: DispatchTime? = nil) throws {
     let ch = try chr(c, Ble.store, u)
-    _ = try op(c, "write \(u)") { c.p.writeValue(Data(v), for: ch, type: .withResponse) }
+    _ = try op(c, "write \(u)") { [self] in
+      if let until, DispatchTime.now() >= until || !alive(c) { done(Gone()); return }
+      c.p.writeValue(Data(v), for: ch, type: .withResponse)
+    }
   }
 
   /// Already on: a connection iOS kept for the app while it was not running (state restoration).
@@ -552,7 +560,10 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       let b = [UInt8](v)
       live.put(b)
       listening?.feed(b)
-    case Ble.ctrl: ctrl.put([UInt8](v))
+    case Ble.ctrl:
+      if let code = v.first, (0xC0...0xDF).contains(code) {
+        if commandBusy && conn?.p === p { extensions.put([UInt8](v)) }
+      } else if !v.isEmpty { ctrl.put([UInt8](v)) }
     case Ble.data: data.put([UInt8](v))
     default: done(error, v)
     }
@@ -745,6 +756,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     for (k, c) in [("model", Ble.model), ("fw", Ble.fwRev)] {
       h[k] = (fresh ? nil : hw[k] as? String) ?? (try? read(p, Ble.dis, c)).map { String(decoding: $0, as: UTF8.self) } ?? NSNull()
     }
+    for (key, value) in Store.rawStatus(t, advertisement) { h[key] = value }
     hw = h
     prefs.set(h["model"] as? String, forKey: "bleModel")  // for the page while not connected
     prefs.set(h["fw"] as? String, forKey: "bleFw")
@@ -824,6 +836,52 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       ok = (try? write(p, Ble.ctrl, [5, 1])) != nil
     }
     return done.wait(timeout: .now() + 20) == .success && ok
+  }
+
+  private let commandLock = NSLock()
+  @Shared private var commandBusy = false
+  private let extensions = Inbox<[UInt8]>()
+
+  // Called off the main thread. Serialize the write with card operations, but let
+  // the session continue sending ACKs while this caller waits for the notification.
+  func command(_ device: String, _ op: Int, _ payload: Data, _ expect: Bool, _ timeout: Int) -> (String?, Data?) {
+    guard (0x40...0x5F).contains(op) else { return ("opcode_forbidden", nil) }
+    guard Store.allowedCommand(op, payload.count) else { return ("invalid_params", nil) }
+    guard Ble.isFull(device) else { return ("device_not_supported", nil) }
+    guard let bound = conn else { return ("device_not_connected", nil) }
+    func ready() -> Bool {
+      alive(bound) && state["code"] as? String == "connected" && tag == device && prefs.string(forKey: "bleName") == device
+    }
+    guard ready() else { return ("device_not_connected", nil) }
+    guard commandLock.try() else { return ("busy", nil) }
+    commandBusy = true
+    defer { commandBusy = false; commandLock.unlock() }
+    let deadline = DispatchTime.now() + .milliseconds(min(30000, max(1000, timeout)))
+    let sent = Inbox<String>()
+    jobs.put { [self] p in
+      guard p === bound, ready() else { sent.put("device_not_connected"); return }
+      guard DispatchTime.now() < deadline else { sent.put("expired_before_write"); return }
+      guard payload.count + 1 <= q.sync(execute: { p.p.maximumWriteValueLength(for: .withoutResponse) }) else {
+        sent.put("invalid_params"); return
+      }
+      do {
+        extensions.clear()
+        try write(p, Ble.ctrl, [UInt8(op)] + [UInt8](payload), until: deadline)
+        sent.put("")
+      } catch { sent.put("io_error") }
+    }
+    func remaining() -> TimeInterval {
+      max(0, Double(Int64(deadline.uptimeNanoseconds) - Int64(DispatchTime.now().uptimeNanoseconds)) / 1e9)
+    }
+    guard let error = sent.poll(remaining()) else { return ("timeout", nil) }
+    if !error.isEmpty { return (error, nil) }
+    if !expect { return (nil, nil) }
+    while remaining() > 0 && ready() {
+      guard let frame = extensions.poll(min(remaining(), 0.2)), frame.first == UInt8(op | 0x80) else { continue }
+      guard frame.count <= 244 else { return ("reply_oversize", nil) }
+      return (nil, Data(frame))
+    }
+    return (ready() ? "timeout" : "reply_disconnected", nil)
   }
 
   /// A card with no file system (hw card "blank") formatted by the board (CTRL 0x09, its card_kb as the code): its

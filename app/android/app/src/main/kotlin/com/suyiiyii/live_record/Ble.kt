@@ -65,13 +65,48 @@ object Ble {
     }
 
     /** A unit's full name (LR-P1-XXXX: board and address); the advertisement alone carries only LR-P1. */
-    fun fullName(n: String?) = n != null && Regex("LR-[A-Z0-9]+-[0-9A-F]{4}").matches(n)
+    fun fullName(n: String?) = n != null && Regex("LR-[A-Z0-9]+(?:-[A-Z0-9]+)*-[0-9A-F]{4}").matches(n)
 
     /** A unit's full name without its scan response: the board name in the advertisement (LR-P1) and the last two
      *  bytes of its address, as the firmware makes it (transport.c lr_set_name). A phone gets few scan responses from
      *  a recorder busy with another phone (slow non-connectable advertising, 10-04), so the list must not need them. */
-    fun fullName(names: List<String?>, address: String): String? = names.firstOrNull(::fullName)
-        ?: names.firstOrNull { it != null && Regex("LR-[A-Z0-9]+").matches(it) }?.let { "$it-" + address.takeLast(5).replace(":", "") }
+    fun fullName(names: List<String?>, address: String): String? {
+        val suffix = address.takeLast(5).replace(":", "").uppercase()
+        val candidates = names.filterNotNull().sortedByDescending { it.length }
+        if (!Regex("[0-9A-F]{4}").matches(suffix)) return candidates.firstOrNull(::fullName)
+        // The model itself may end in four hex digits (e.g. LR-N6-2022).
+        return candidates.firstOrNull { fullName(it) && it.endsWith("-$suffix") }
+            ?: candidates.firstOrNull { Regex("LR-[A-Z0-9]+(?:-[A-Z0-9]+)*").matches(it) }?.let { "$it-$suffix" }
+    }
+
+    fun rawStatus(time: ByteArray, adv: ByteArray?) = buildMap<String, String> {
+        fun add(key: String, bytes: ByteArray, known: Int, limit: Int) {
+            if (bytes.size !in 1..limit) return
+            val encoder = java.util.Base64.getEncoder()
+            put("raw_" + key + "_b64", encoder.encodeToString(bytes))
+            if (bytes.size > known) put(key + "_extra_b64", encoder.encodeToString(bytes.copyOfRange(known, bytes.size)))
+        }
+        add("time", time, 59, 512)
+        if (adv != null) add("adv", adv, 3, 64)
+    }
+
+    fun allowedCommand(op: Int, size: Int) = op in 0x40..0x5f && size in 0..240
+
+    // Android's deviceName combines AD 0x08 (shortened) and 0x09 (complete).
+    // Neither a cached name nor a matching address suffix proves the model is complete.
+    fun completeName(bytes: ByteArray?): String? {
+        if (bytes == null) return null
+        var pos = 0
+        while (pos < bytes.size) {
+            val len = bytes[pos].toInt() and 255
+            if (len == 0 || pos + len >= bytes.size) break
+            if (bytes[pos + 1].toInt() == 9) {
+                return String(bytes, pos + 2, len - 1, Charsets.US_ASCII).takeIf { fullName(it) }
+            }
+            pos += len + 1
+        }
+        return null
+    }
 
     fun fullName(r: ScanResult) = fullName(listOf(r.scanRecord?.deviceName, r.device.name), r.device.address)
 
@@ -176,22 +211,24 @@ object Ble {
 @SuppressLint("MissingPermission")
 class Nearby(private val ctx: Context) {
     private val events = DeviceLog.channel()
-    private class Seen(val address: String, val rssi: Int, val state: Int, val mv: Int, val card: Int, val busy: Boolean, val at: Long, val flags: Int = -1)
+    private class Seen(val name: String, val fullNameConfirmed: Boolean, val rssi: Int, val state: Int, val mv: Int, val card: Int, val busy: Boolean, val at: Long, val flags: Int = -1)
     private val seen = java.util.concurrent.ConcurrentHashMap<String, Seen>()
     private val devices = java.util.concurrent.ConcurrentHashMap<String, BluetoothDevice>()
     private val adapter = ctx.getSystemService(BluetoothManager::class.java).adapter
     private val scanner = adapter.bluetoothLeScanner
     private val cb = object : ScanCallback() {
         override fun onScanResult(type: Int, r: ScanResult) {
-            beanAdv(r)?.let { (n, flags) -> seen[n] = Seen(r.device.address, r.rssi, 0, -1, -1, !r.isConnectable, System.currentTimeMillis(), flags); return }
-            val name = Ble.fullName(r) ?: return
+            beanAdv(r)?.let { (n, flags) -> seen[r.device.address] = Seen(n, true, r.rssi, 0, -1, -1, !r.isConnectable, System.currentTimeMillis(), flags); return }
+            val old = seen[r.device.address]
+            val confirmed = Ble.completeName(r.scanRecord?.bytes) ?: old?.takeIf { it.fullNameConfirmed }?.name
+            val name = confirmed ?: Ble.fullName(r) ?: return
             // the state byte is in the scan response: a result without one keeps the last known; a non-connectable
             // advertisement is a recorder connected to another phone, scan response or not
-            val st = Ble.state(r).takeIf { it >= 0 } ?: seen[name]?.state ?: -1
-            val mv = Ble.extra(r, 1).takeIf { it >= 0 }?.times(20) ?: seen[name]?.mv ?: -1
-            val card = Ble.extra(r, 2).takeIf { it >= 0 } ?: seen[name]?.card ?: -1
+            val st = Ble.state(r).takeIf { it >= 0 } ?: old?.state ?: -1
+            val mv = Ble.extra(r, 1).takeIf { it >= 0 }?.times(20) ?: old?.mv ?: -1
+            val card = Ble.extra(r, 2).takeIf { it >= 0 } ?: old?.card ?: -1
             devices[r.device.address] = r.device
-            seen[name] = Seen(r.device.address, r.rssi, st, mv, card, !r.isConnectable, System.currentTimeMillis())
+            seen[r.device.address] = Seen(name, confirmed != null, r.rssi, st, mv, card, !r.isConnectable, System.currentTimeMillis())
         }
     }
 
@@ -206,7 +243,7 @@ class Nearby(private val ctx: Context) {
     fun identify(address: String, seconds: Int, name: String? = null): String? {
         val t0 = android.os.SystemClock.elapsedRealtime()
         val secInt = seconds.coerceIn(0, 60)
-        val target = name?.takeIf { it.isNotBlank() } ?: seen.entries.firstOrNull { it.value.address == address }?.key
+        val target = name?.takeIf { it.isNotBlank() } ?: seen[address]?.name
         var outErr: String? = null
         if (!adapter.isEnabled) {
             outErr = "bluetoothOff"
@@ -262,7 +299,7 @@ class Nearby(private val ctx: Context) {
 
     /** Seen in the last 5 s, nearest first. */
     fun list() = seen.entries.filter { System.currentTimeMillis() - it.value.at < 5000 }.sortedByDescending { it.value.rssi }
-        .map { (n, s) -> mapOf("name" to n, "address" to s.address, "rssi" to s.rssi, "state" to s.state, "mv" to s.mv, "card" to s.card, "busy" to s.busy, "flags" to s.flags) }
+        .map { (address, s) -> mapOf("name" to s.name, "fullNameConfirmed" to s.fullNameConfirmed, "address" to address, "rssi" to s.rssi, "state" to s.state, "mv" to s.mv, "card" to s.card, "busy" to s.busy, "flags" to s.flags) }
 }
 
 /** Finds the recorder by scanning for its service (always: the board's address is random static, and a device made
@@ -293,6 +330,8 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     @Volatile private var on = true
     private val adapter = ctx.getSystemService(BluetoothManager::class.java).adapter
     private val main = Handler(Looper.getMainLooper())
+    @Volatile private var advertisement: ByteArray? = null
+    @Volatile private var mtuBytes = 23
     @Volatile private var gatt: BluetoothGatt? = null
 
     /** Turning Bluetooth off tears the link down without a callback (10-03: the link stayed "connected" with no data). */
@@ -346,6 +385,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             val name = Ble.fullName(r) ?: return
             if (name != prefs.getString("bleName", null)) return
             val st = Ble.state(r)
+            advertisement = r.scanRecord?.getManufacturerSpecificData(0xFFFF)
             if (!r.isConnectable) { state = say("elsewhere", "name" to name); return }
             adapter.bluetoothLeScanner?.stopScan(this)
             Log.i("live-record", "ble found ${r.device.address} $name rssi=${r.rssi} state=$st")
@@ -377,6 +417,52 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     private class Gone : Exception("link gone")
     @Volatile private var pending: CompletableFuture<ByteArray>? = null
     private val ctrl = LinkedBlockingQueue<ByteArray>()
+    // Only the BLE session writes. Wait for the reply off that thread so ACK and LIVE keep moving.
+    private val extensions = LinkedBlockingQueue<ByteArray>(8)
+    private val commandBusy = java.util.concurrent.atomic.AtomicBoolean()
+
+    fun command(device: String, op: Int, payload: ByteArray, expect: Boolean, timeout: Int): Pair<String?, ByteArray?> {
+        if (op !in 0x40..0x5f) return "opcode_forbidden" to null
+        if (!Ble.allowedCommand(op, payload.size)) return "invalid_params" to null
+        if (!Ble.fullName(device)) return "device_not_supported" to null
+        val bound = gatt ?: return "device_not_connected" to null
+        fun ready() = on && gatt === bound && state["code"] == "connected" && hw["name"] == device &&
+            prefs.getString("bleName", null) == device
+        if (!ready()) return "device_not_connected" to null
+        if (!commandBusy.compareAndSet(false, true)) return "busy" to null
+        val end = android.os.SystemClock.elapsedRealtime() + timeout.coerceIn(1000, 30000)
+        fun left() = end - android.os.SystemClock.elapsedRealtime()
+        val sent = CompletableFuture<String?>()
+        try {
+            jobs.put { g ->
+                try {
+                    when {
+                        g !== bound || !ready() -> sent.complete("device_not_connected")
+                        left() <= 0 -> sent.complete("expired_before_write")
+                        payload.size + 1 > mtuBytes - 3 -> sent.complete("invalid_params")
+                        else -> {
+                            extensions.clear()
+                            write(g, Ble.STORE, Ble.CTRL, byteArrayOf(op.toByte()) + payload, end)
+                            sent.complete(null)
+                        }
+                    }
+                } catch (_: Exception) { sent.complete("io_error") }
+            }
+            sent.get(left(), TimeUnit.MILLISECONDS)?.let { return it to null }
+            if (!expect) return null to null
+            while (left() > 0 && ready()) {
+                val frame = extensions.poll(minOf(left(), 200L), TimeUnit.MILLISECONDS) ?: continue
+                if (frame.firstOrNull() != (op or 0x80).toByte()) continue
+                if (frame.size > 244) return "reply_oversize" to null
+                return null to frame
+            }
+            return (if (ready()) "timeout" else "reply_disconnected") to null
+        } catch (_: java.util.concurrent.TimeoutException) {
+            return "timeout" to null
+        } finally {
+            commandBusy.set(false)
+        }
+    }
     private val data = LinkedBlockingQueue<ByteArray>()
     private val live = LinkedBlockingQueue<ByteArray>()
 
@@ -403,9 +489,10 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     private fun read(g: BluetoothGatt, s: UUID, c: UUID) = chr(g, s, c).let { ch -> op("read $c") { g.readCharacteristic(ch) } }
 
     @Suppress("DEPRECATION")
-    private fun write(g: BluetoothGatt, s: UUID, c: UUID, v: ByteArray) {
+    private fun write(g: BluetoothGatt, s: UUID, c: UUID, v: ByteArray, deadline: Long? = null) {
         val ch = chr(g, s, c)
         op("write $c") {
+            if (deadline != null && (gatt !== g || !on || android.os.SystemClock.elapsedRealtime() >= deadline)) throw Gone()
             if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(ch, v, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
             else { ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT; ch.value = v; g.writeCharacteristic(ch) }
         }
@@ -719,6 +806,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             val boot = Dfu.bootVersion(revision) ?: Dfu.bootVersion(h["fw"] as? String)
             prefs.edit().putString("bleBoot", boot).putString("bleBootAddress", g.device.address).apply()
         }
+        h.putAll(Ble.rawStatus(raw, advertisement))
         hw = h
         prefs.edit().putString("bleModel", h["model"] as String?).putString("bleFw", h["fw"] as String?).apply()  // for an update later
         Dfu.back(h["fw"] as String?)  // the first status after an update, for its log
@@ -1059,6 +1147,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (g === gatt) mtuBytes = if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23
             Log.i("live-record", "ble mtu=$mtu status=$status")
             done(BluetoothGatt.GATT_SUCCESS)
         }
@@ -1081,7 +1170,11 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
             when (c.uuid) {
                 Ble.LIVE -> { live.put(value); listening?.feed(value) }
-                Ble.CTRL -> ctrl.put(value)
+                Ble.CTRL -> if (value.isNotEmpty()) {
+                    if ((value[0].toInt() and 255) in 0xc0..0xdf) {
+                        if (commandBusy.get() && g === gatt) extensions.offer(value)
+                    } else ctrl.put(value)
+                }
                 Ble.DATA -> data.put(value)
             }
         }
