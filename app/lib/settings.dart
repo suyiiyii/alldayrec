@@ -189,7 +189,7 @@ class Slices {
       req.headers.set('Authorization', 'Bearer $bearer');
       final res = await req.close().timeout(const Duration(seconds: 15));
       if (!current() || res.statusCode != HttpStatus.ok) return null;
-      final body = jsonDecode(await res.transform(utf8.decoder).join()) as Map;
+      final body = jsonDecode(await res.transform(utf8.decoder).join().timeout(const Duration(seconds: 15))) as Map;
       if (!current()) return null;
       final p = await SharedPreferences.getInstance();
       if (!current()) return null;

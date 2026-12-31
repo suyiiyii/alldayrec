@@ -40,6 +40,17 @@ void main() {
     HttpOverrides.global = previous;
   });
 
+  test('rediscovery only applies to local and tailnet origins', () {
+    expect(canRediscover('http://desk.local:8770'), isTrue);
+    expect(canRediscover('http://desk.example.ts.net'), isTrue);
+    final host = InternetAddress.fromRawAddress(
+      Uint8List.fromList([100, 64, 1, 1]),
+    );
+    expect(canRediscover('http://${host.address}'), isTrue);
+    expect(canRediscover('https://example.org'), isFalse);
+    expect(canRediscover('http://desk.local/prefix'), isFalse);
+  });
+
   test('ignore invalid TXT, public addresses and hostnames, preserve old and extended QR links', () {
     for (final bad in [
       {'host': 'example.org'},

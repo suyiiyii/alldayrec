@@ -11,22 +11,16 @@ import 'recorder.dart';
 bool validServerId(Object? value) =>
     value is String && RegExp(r'^[A-Za-z0-9_-]{16,64}$').hasMatch(value);
 
-// Only numeric endpoints returned by DNS-SD. Never resolve a TXT name as a
-// hostname or carry a credential across an HTTP redirect.
-bool localAddress(String host) {
-  final ip = InternetAddress.tryParse(host);
-  if (ip == null || host.contains('%')) return false;
-  final bytes = ip.rawAddress;
-  if (ip.type == InternetAddressType.IPv6) {
-    return ip.isLoopback || ip.isLinkLocal || bytes.first & 0xfe == 0xfc;
+bool canRediscover(String server) {
+  final uri = Uri.tryParse(server);
+  if (uri == null ||
+      !validServer(server) ||
+      uri.path.isNotEmpty && uri.path != '/') {
+    return false;
   }
-  final a = bytes[0], b = bytes[1];
-  return a == 10 ||
-      a == 127 ||
-      a == 172 && b >= 16 && b <= 31 ||
-      a == 192 && b == 168 ||
-      a == 100 && b >= 64 && b <= 127 ||
-      a == 169 && b == 254;
+  return localServer(server) ||
+      uri.host.endsWith('.ts.net') ||
+      InternetAddress.tryParse(uri.host)?.isLoopback == true;
 }
 
 class NearbyServer {
@@ -37,8 +31,11 @@ class NearbyServer {
     if (record is! Map || record['v'] != '1') return null;
     final host = record['host'], port = record['port'];
     final id = record['server_id'], name = record['name'];
-    if (host is! String ||
-        !localAddress(host) ||
+    // Never resolve an untrusted name to a second address after verification.
+    if (host is! String || host.contains('%')) return null;
+    final address = InternetAddress.tryParse(host);
+    if (address == null ||
+        !localAddress(address) ||
         port is! int ||
         port < 1 ||
         port > 65535 ||
@@ -48,7 +45,7 @@ class NearbyServer {
       return null;
     }
     return NearbyServer._(
-      Uri(scheme: 'http', host: host, port: port).toString(),
+      Uri(scheme: 'http', host: address.address, port: port).toString(),
       id,
       name.trim(),
     );
@@ -213,26 +210,19 @@ Future<String?> verifiedMove(
   String credential,
   String id, {
   required bool Function() current,
-  Future<List<NearbyServer>> Function() discover = discoverServers,
 }) async {
-  final uri = Uri.tryParse(old);
-  if (uri == null ||
-      !validServer(old) ||
-      !validServerId(id) ||
-      credential.isEmpty ||
-      !localAddress(uri.host) ||
-      uri.path.isNotEmpty && uri.path != '/') {
+  if (!canRediscover(old) || !validServerId(id) || credential.isEmpty) {
     return null;
   }
+  final uri = Uri.parse(old);
   try {
-    for (final candidate in await discover()) {
+    for (final candidate in await discoverServers()) {
       if (!current()) return null;
       if (candidate.id != id) continue;
       // Keep an explicitly selected secure transport.
+      final url = Uri.parse(candidate.url);
       final endpoint = NearbyServer._(
-        Uri.parse(candidate.url)
-            .replace(scheme: uri.scheme, port: Uri.parse(candidate.url).port)
-            .toString(),
+        url.replace(scheme: uri.scheme, port: url.port).toString(),
         id,
         candidate.name,
       );

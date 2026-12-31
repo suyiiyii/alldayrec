@@ -21,6 +21,7 @@ import 'debug_server.dart';
 import 'l10n/app_localizations.dart';
 import 'live_summary_push.dart';
 import 'page_widgets.dart';
+import 'pairing.dart';
 import 'add_recorder_page.dart';
 import 'pause_button.dart';
 import 'recorder.dart';
@@ -515,7 +516,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (fakeStatus.isNotEmpty) return setState(() => status = cannedStatus(fakeStatus));
       final generation = _sessionGen;
       // Keep checking a paired LAN server while the engine is alive, including background capture.
-      if (++ticks % (settings?.serverId == null ? 150 : 15) == 0) _slices();
+      if (++ticks % 150 == 0 || (ticks % 15 == 0 && settings?.serverId != null && canRediscover(_activeServer))) {
+        _slices();
+      }
       final s = await Recorder.status();
       if (!mounted || generation != _sessionGen) return;
       // uploading does not wait for recording: pieces left over (a stop, a kill, a lost network) go now. Not in a store

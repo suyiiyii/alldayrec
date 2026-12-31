@@ -125,6 +125,8 @@ class MainActivity : FlutterActivity() {
         discovery?.start()
     }
 
+    /** The page gone for good (back, or the system took it), not turned: the debug interface (Dart's) went with its
+     *  engine, so the native side's goes too; the recorder service may live on (debugReset() covers a new engine). */
     override fun onDestroy() {
         discovery?.finish()
         network?.success(false)

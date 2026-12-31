@@ -28,6 +28,7 @@ class SessionController {
         deviceName: config.device,
       );
       if (session != null && session.isSignedIn && validServer(session.server)) {
+        config.serverId = null;
         config.authMode = AuthMode.managed.name;
         config.server = session.server;
         config.token = session.accessToken;
