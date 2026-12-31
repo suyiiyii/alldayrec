@@ -9,7 +9,6 @@
 //  - no MTU request: iOS negotiates it; the connect line says what it got
 //  - no debug capture of sessions (Android's bean-capture over adb)
 import AVFoundation
-import CallKit
 import CoreBluetooth
 import Foundation
 import Network
@@ -525,12 +524,12 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   func phoneState() -> [String: Any] {
     let p = BeanLink.path.currentPath, net = [NWInterface.InterfaceType.wifi, .cellular, .wiredEthernet, .other].filter(p.usesInterfaceType)
     let s = AVAudioSession.sharedInstance(), r = s.currentRoute
-    let (call, front, locked) = DispatchQueue.main.sync {  // locked: with a passcode, ~10 s after the screen locks
-      (CXCallObserver().calls.contains { !$0.hasEnded }, Recorder.foregroundApp, !UIApplication.shared.isProtectedDataAvailable)
+    let (front, locked) = DispatchQueue.main.sync {  // locked: with a passcode, ~10 s after the screen locks
+      (Recorder.foregroundApp, !UIApplication.shared.isProtectedDataAvailable)
     }
     let power = Recorder.phone().filter { ["phone_battery", "phone_charging", "low_power", "thermal"].contains($0.key) }
     return power.merging(["audio_out": r.outputs.map(\.portType.rawValue), "audio_in": r.inputs.map(\.portType.rawValue),
-                          "audio_category": s.category.rawValue, "other_audio": s.isOtherAudioPlaying, "call": call,
+                          "audio_category": s.category.rawValue, "other_audio": s.isOtherAudioPlaying,
                           "foreground": front, "locked": locked, "net": net.map { "\($0)" }, "net_status": "\(p.status)"]) { $1 }
   }
 

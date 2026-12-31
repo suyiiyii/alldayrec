@@ -1379,13 +1379,13 @@ abstract class AppLocalizations {
   /// No description provided for @demoUrl.
   ///
   /// In zh, this message translates to:
-  /// **'https://suyiiyii.github.io/alldayrec/demo/'**
+  /// **'https://alldayrec.99.suyiiyii.top/demo/'**
   String get demoUrl;
 
   /// No description provided for @setupGuideUrl.
   ///
   /// In zh, this message translates to:
-  /// **'https://suyiiyii.github.io/alldayrec/tutorial/first-run.html'**
+  /// **'https://alldayrec.99.suyiiyii.top/tutorial/first-run.html'**
   String get setupGuideUrl;
 
   /// No description provided for @deviceName.
@@ -2621,7 +2621,7 @@ abstract class AppLocalizations {
   /// No description provided for @privacyPolicyUrl.
   ///
   /// In zh, this message translates to:
-  /// **'https://suyiiyii.github.io/alldayrec/reference/app-privacy.html'**
+  /// **'https://alldayrec.99.suyiiyii.top/reference/app-privacy.html'**
   String get privacyPolicyUrl;
 
   /// No description provided for @micDisclosureTitle.
