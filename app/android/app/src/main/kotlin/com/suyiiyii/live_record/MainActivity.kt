@@ -167,9 +167,6 @@ class MainActivity : FlutterActivity() {
         if (requestCode == 4) {
             cameraPermission?.success(granted(Manifest.permission.CAMERA))
             cameraPermission = null
-        } else if (requestCode == LOCAL_NETWORK) {
-            network?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
-            network = null
         }
     }
 
