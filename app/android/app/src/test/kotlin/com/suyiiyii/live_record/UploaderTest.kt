@@ -268,7 +268,7 @@ class UploaderTest {
     }
 
     /** A proxy's 400 leaves the piece in the queue and stops the uploads (it was deleted, and the LR-P3's card file
-     *  with it); half an hour on the refusal is over (settings saved or a start end it at once) and it tries once more, a lost network then is only that. The server's "not audio" drops it and the next goes. */
+     *  with it); half an hour on the refusal is over (settings saved or a start end it at once) and it tries once more, a lost network then is only that. The server's "not audio" isolates it and the next goes. */
     @Test fun refusedKeeps() {
         val dir = tmp.newFolder()
         val kept = File(dir, "1000.ogg").apply { writeBytes(ByteArray(64)) }
@@ -320,6 +320,7 @@ class UploaderTest {
             assertEquals("200 /api/chunks?device=phone&start=5000&capture_gain_db=0", got.poll(5, TimeUnit.SECONDS))
             Thread.sleep(200)
             assertEquals(emptyList<File>(), Uploader.queue(dir))
+            assertEquals(64L, File(dir, "rejected/1000.ogg").length())
             assertEquals(0L, up.haltedAt)
         } finally { up.running = false; up.join(3000); http.close(); dir.deleteRecursively() }
     }

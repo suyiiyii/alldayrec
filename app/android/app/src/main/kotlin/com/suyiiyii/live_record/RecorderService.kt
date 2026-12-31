@@ -382,8 +382,8 @@ class RecorderService : Service() {
 
     private fun ensureUploader(prefs: android.content.SharedPreferences, dir: File): Uploader {
         uploader?.let { return it }
-        val archive = if (prefs.getBoolean("archive", true)) File(RecordingAccount.external(this), "recordings") else null
-        return Uploader(prefs, dir, prefs.getString("server", "")!!, prefs.getString("token", "")!!, prefs.getString("device", "phone")!!, archive)
+        val archive = File(RecordingAccount.external(this), "recordings")
+        return Uploader(prefs, dir, prefs.getString("server", "")!!, prefs.getString("token", "")!!, prefs.getString("device", "phone")!!, archive, contentResolver)
             .also { uploader = it; it.start() }
     }
 

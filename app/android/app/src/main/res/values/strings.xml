@@ -28,7 +28,7 @@
     <string name="link_bean_idle">Bean connected · not recording</string>
     <string name="link_bean_wifi">Fetching over the bean\'s Wi-Fi</string>
     <string name="link_error">Recorder error: %1$s</string>
-    <string name="note_rejected">The server could not decode a piece: dropped</string>
+    <string name="note_rejected">Undecodable audio kept separately on this phone</string>
     <string name="note_upload_failed">Upload failed: %1$s</string>
     <string name="note_end_failed">End signal failed: %1$s</string>
     <string name="note_archive_failed">Archiving failed: %1$s</string>

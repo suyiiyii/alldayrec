@@ -26,7 +26,7 @@
     <string name="link_bean_idle">录音豆已连上 · 没在录音</string>
     <string name="link_bean_wifi">Wi-Fi 快传中</string>
     <string name="link_error">录音设备出错：%1$s</string>
-    <string name="note_rejected">服务端无法解码一块，已丢弃</string>
+    <string name="note_rejected">服务端无法解码，已在手机上单独保留</string>
     <string name="note_upload_failed">上传失败 %1$s</string>
     <string name="note_end_failed">结束信号失败 %1$s</string>
     <string name="note_archive_failed">归档失败 %1$s</string>
