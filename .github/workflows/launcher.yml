@@ -1,0 +1,43 @@
+name: launcher
+on:
+  pull_request:
+    paths: ['launcher/**', '.github/workflows/launcher.yml']
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  launcher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: launcher
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Restore pinned Flutter
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/launcher-flutter
+          key: flutter-3.47.5-6a19cca56475dbfba1478ee68d7bd0c2ef891da1-launcher-${{ runner.os }}-${{ runner.arch }}
+      - name: Set up pinned Flutter 3.47.5
+        run: |
+          flutter_version=3.47.5
+          flutter_commit=6a19cca56475dbfba1478ee68d7bd0c2ef891da1
+          flutter_root="$RUNNER_TEMP/launcher-flutter"
+          [[ -d "$flutter_root/.git" ]] ||
+            git clone --quiet --depth 1 --branch "$flutter_version" https://github.com/flutter/flutter.git "$flutter_root"
+          [[ $(git -C "$flutter_root" rev-parse HEAD) == "$flutter_commit" ]] || {
+            echo "Flutter must be the official $flutter_version commit $flutter_commit" >&2
+            exit 1
+          }
+          echo "$flutter_root/bin" >> "$GITHUB_PATH"
+          "$flutter_root/bin/flutter" config --no-analytics
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze
+      - run: flutter test -r compact
+      - name: Shell script syntax check
+        run: |
+          bash -n scripts/fetch_ffmpeg_macos.sh
+          bash -n scripts/package_macos.sh
