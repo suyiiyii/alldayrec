@@ -1,12 +1,13 @@
-// Home & lock-screen widget snapshot model, server conversation fetcher, and SU-1709 toggle rules.
+// Home & lock-screen widget snapshot model, server conversation fetcher, and toggle rules.
 // Widgets always display conversation content by default (no privacy toggle); lock-screen widgets on
-// iOS render only recording status and today's duration. Logout or server switch clears the snapshot
-// immediately and drops any in-flight responses from the previous session.
+// iOS render only recording status and today's duration. Logout or server switch freezes writes and
+// clears the snapshot immediately, dropping any in-flight responses from the previous session.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'recorder.dart';
 import 'recorder_status.dart';
@@ -31,12 +32,13 @@ enum WidgetRecordingState {
       };
 }
 
-/// Action decided when the user taps the widget's Start/Stop button.
+/// Action decided when the user taps the widget's Start/Stop/Resume button.
 enum WidgetToggleKind {
   startMic,
   stopMic,
   beanStart,
   beanStop,
+  beanResume,
   bleStartLink,
   blePause,
   bleResume,
@@ -44,9 +46,9 @@ enum WidgetToggleKind {
   reject,
 }
 
-/// Pure result of evaluating a widget Start/Stop tap against the current source and link state.
-/// Strictly obeys SU-1709: when the selected source is a recorder bean (or LR board) and it is not
-/// connected, this NEVER falls back to the phone microphone.
+/// Pure result of evaluating a widget Start/Stop/Resume tap against the current source and link state.
+/// Fail-closed toggle rules: when the selected source is a recorder bean (or LR board) and it is not
+/// connected — or when the source is unknown/conflicting — this NEVER falls back to the phone mic.
 class WidgetToggleDecision {
   final WidgetToggleKind kind;
   final String? reasonCode;
@@ -66,21 +68,54 @@ class WidgetToggleDecision {
   String toString() => 'WidgetToggleDecision($kind, reasonCode: $reasonCode)';
 }
 
-/// Evaluates what tapping the widget's Start/Stop control must do.
-/// Never switches a BLE/bean source back to `'mic'`.
+/// Resolves the effective recording source fail-closed across native prefs, widget snapshot, and
+/// active producer state. Never defaults an unknown or conflicting source to `'mic'`:
+/// - If any side indicates `'ble'`, returns `'ble'` so switching to a bean never starts phone mic.
+/// - Returns `'mic'` only when the configured source is explicitly `'mic'` and nothing says `'ble'`.
+/// - Returns `null` when source is missing/unknown so callers reject safely.
+String? resolveWidgetSource({
+  required String? configuredSource,
+  String? snapshotSource,
+  String? activeSource,
+}) {
+  String? norm(String? raw) {
+    final s = raw?.trim();
+    return (s == 'mic' || s == 'ble') ? s : null;
+  }
+
+  final cfg = norm(configuredSource);
+  final snap = norm(snapshotSource);
+  final act = norm(activeSource);
+  if (cfg == 'ble' || snap == 'ble' || act == 'ble') return 'ble';
+  if (cfg == 'mic') return 'mic';
+  return null;
+}
+
+/// Evaluates what tapping the widget's Start/Stop/Resume control must do.
+/// Never switches a BLE/bean or unknown source back to `'mic'`.
 WidgetToggleDecision decideWidgetToggle({
   required bool signedIn,
-  required String source,
+  required String? source,
   required String? boundName,
   required bool connected,
   required bool running,
   required bool hwRecording,
   required bool paused,
+  String? snapshotSource,
+  String? activeSource,
 }) {
   if (!signedIn) {
     return const WidgetToggleDecision(WidgetToggleKind.needSignIn, reasonCode: 'notSignedIn');
   }
-  if (source != 'ble') {
+  final effectiveSource = resolveWidgetSource(
+    configuredSource: source,
+    snapshotSource: snapshotSource,
+    activeSource: activeSource,
+  );
+  if (effectiveSource == null) {
+    return const WidgetToggleDecision(WidgetToggleKind.reject, reasonCode: 'sourceUnknown');
+  }
+  if (effectiveSource != 'ble') {
     return WidgetToggleDecision(running ? WidgetToggleKind.stopMic : WidgetToggleKind.startMic);
   }
   final name = boundName?.trim() ?? '';
@@ -92,8 +127,11 @@ WidgetToggleDecision decideWidgetToggle({
     if (!connected) {
       return const WidgetToggleDecision(WidgetToggleKind.reject, reasonCode: 'beanNotConnected');
     }
+    if (paused) {
+      return const WidgetToggleDecision(WidgetToggleKind.beanResume);
+    }
     return WidgetToggleDecision(
-      (hwRecording || paused) ? WidgetToggleKind.beanStop : WidgetToggleKind.beanStart,
+      hwRecording ? WidgetToggleKind.beanStop : WidgetToggleKind.beanStart,
     );
   }
   if (!running) {
@@ -161,6 +199,15 @@ List<String> _cleanSpeakers(Iterable<Object?> raw) {
   return out;
 }
 
+/// Local calendar date key (`YYYY-MM-DD`) for day-rollover detection.
+String widgetLocalDayKey(int epochMs) {
+  final dt = DateTime.fromMillisecondsSinceEpoch(epochMs);
+  final y = dt.year.toString().padLeft(4, '0');
+  final m = dt.month.toString().padLeft(2, '0');
+  final d = dt.day.toString().padLeft(2, '0');
+  return '$y-$m-$d';
+}
+
 /// One conversation item stored in the widget snapshot (used by Small, Medium, and Large widgets).
 class WidgetConversation {
   final String id;
@@ -197,7 +244,8 @@ class WidgetConversation {
     if (raw is! Map) return null;
     final title = cleanWidgetText(raw['title']) ?? '';
     final summary = cleanWidgetText(raw['summary']) ?? '';
-    if (title.isEmpty && summary.isEmpty) return null;
+    final ongoing = raw['ongoing'] == true;
+    if (title.isEmpty && summary.isEmpty && !ongoing) return null;
     final id = _validConvId(raw['id']) ?? '';
     final speakers = raw['speakers'] is List ? _cleanSpeakers(raw['speakers'] as List) : const <String>[];
     final count = (raw['speakerCount'] as num?)?.toInt() ?? speakers.length;
@@ -208,7 +256,7 @@ class WidgetConversation {
       speakers: speakers,
       speakerCount: count > speakers.length ? count : speakers.length,
       updatedAtMs: (raw['updatedAtMs'] as num?)?.toInt() ?? 0,
-      ongoing: raw['ongoing'] == true,
+      ongoing: ongoing,
     );
   }
 
@@ -340,8 +388,8 @@ class WidgetSnapshot {
 
   /// Builds a snapshot from native [status], configured [source]/[boundName], and today's [conversations].
   /// Always includes conversation content by default (no privacy toggle).
-  /// When [conversations] is null (offline), preserves [previous] same-account conversations with
-  /// their original timestamp so offline widgets still display the last known content and time.
+  /// When [conversations] is null (offline), preserves [previous] same-account conversations AND
+  /// keeps [contentUpdatedAtMs] / [previous.updatedAtMs] frozen (never advancing `HH:mm` while offline).
   factory WidgetSnapshot.fromStatusAndConversations({
     required bool signedIn,
     required String source,
@@ -349,6 +397,7 @@ class WidgetSnapshot {
     required Map status,
     required int nowMs,
     List<WidgetConversation>? conversations,
+    int? contentUpdatedAtMs,
     int? serverTodaySeconds,
     WidgetSnapshot? previous,
     String? actionFeedback,
@@ -438,28 +487,39 @@ class WidgetSnapshot {
       backlogPieces = pending;
     }
 
-    // Today's recorded seconds: combine local native ledger and server today's speech seconds.
-    final localTodayS = (status['todayS'] as num?)?.toInt() ?? 0;
-    final srvTodayS = serverTodaySeconds ?? (previous?.signedIn == true ? previous!.todaySeconds : 0);
-    final todaySeconds = localTodayS > srvTodayS ? localTodayS : srvTodayS;
+    // Today's recorded seconds: native `todayS` counts true recorded audio (including offline/silent);
+    // only merge same-day server speech_s when it exceeds local (e.g. recorded on another device).
+    final hasLocalToday = status['todayS'] is num;
+    final localTodayS = hasLocalToday ? (status['todayS'] as num).toInt() : 0;
+    final prevSameDay = previous != null &&
+        previous.signedIn &&
+        previous.updatedAtMs > 0 &&
+        widgetLocalDayKey(previous.updatedAtMs) == widgetLocalDayKey(nowMs);
+    final srvTodayS = serverTodaySeconds ?? (prevSameDay ? previous.todaySeconds : 0);
+    final todaySeconds = hasLocalToday
+        ? (localTodayS >= srvTodayS ? localTodayS : srvTodayS)
+        : srvTodayS;
 
-    // Conversations: fresh server list wins; offline preserves previous same-account cache.
+    // Conversations and content update timestamp:
+    // ONLY advance `updatedAtMs` when fresh data was actually fetched (`contentUpdatedAtMs`);
+    // while offline (`conversations == null`), preserve previous same-account content and timestamp.
     final List<WidgetConversation> recent;
     final WidgetConversation? current;
     final int effectiveUpdatedAtMs;
     if (conversations != null) {
       recent = conversations.take(maxRecentConversations).toList(growable: false);
       current = recent.isNotEmpty ? recent.first : null;
-      effectiveUpdatedAtMs = nowMs;
+      effectiveUpdatedAtMs = (contentUpdatedAtMs != null && contentUpdatedAtMs > 0) ? contentUpdatedAtMs : nowMs;
     } else if (previous != null && previous.signedIn) {
       recent = previous.recent;
       current = previous.current;
-      // Preserve last successful content time if offline with cached items, else nowMs.
-      effectiveUpdatedAtMs = previous.updatedAtMs > 0 ? previous.updatedAtMs : nowMs;
+      effectiveUpdatedAtMs = (contentUpdatedAtMs != null && contentUpdatedAtMs > 0)
+          ? contentUpdatedAtMs
+          : previous.updatedAtMs;
     } else {
       recent = const [];
       current = null;
-      effectiveUpdatedAtMs = nowMs;
+      effectiveUpdatedAtMs = (contentUpdatedAtMs != null && contentUpdatedAtMs > 0) ? contentUpdatedAtMs : 0;
     }
 
     // Keep feedback briefly (30 s) so user sees why a toggle was rejected (e.g. bean disconnected).
@@ -589,19 +649,20 @@ class WidgetServerData {
   });
 
   /// Parses raw JSON bodies of `GET /api/conversations` and optional `GET /api/live`.
+  /// In multi-device setups, an ongoing conversation ONLY matches a `/api/live` topic from the
+  /// exact same `device` — never borrowing another device's topic.
   static WidgetServerData parse(Object? conversationsJson, {Object? liveJson}) {
     final liveTopicByDevice = <String, String>{};
-    String? anyLiveTopic;
     if (liveJson is List) {
       for (final item in liveJson) {
         if (item is! Map) continue;
+        final dev = (item['device'] as String?)?.trim() ?? '';
+        if (dev.isEmpty) continue;
         final topics = item['topics'];
         if (topics is List && topics.isNotEmpty && topics.last is Map) {
           final topic = cleanWidgetText((topics.last as Map)['title']);
           if (topic != null) {
-            anyLiveTopic ??= topic;
-            final dev = item['device'] as String?;
-            if (dev != null && dev.isNotEmpty) liveTopicByDevice[dev] = topic;
+            liveTopicByDevice[dev] = topic;
           }
         }
       }
@@ -614,8 +675,8 @@ class WidgetServerData {
         if (raw is! Map) continue;
         final speech = (raw['speech_s'] as num?)?.toDouble() ?? 0.0;
         if (speech > 0) totalSpeechS += speech;
-        final dev = raw['device'] as String?;
-        final fallbackTopic = (dev != null ? liveTopicByDevice[dev] : null) ?? anyLiveTopic;
+        final dev = (raw['device'] as String?)?.trim() ?? '';
+        final fallbackTopic = dev.isNotEmpty ? liveTopicByDevice[dev] : null;
         final item = WidgetConversation.fromServerConversation(raw, fallbackTopic: fallbackTopic);
         if (item != null) parsed.add(item);
       }
@@ -634,51 +695,163 @@ class WidgetServerData {
   }
 }
 
+/// Account-scoped persistent cache for the last successfully fetched widget snapshot so offline
+/// cold starts never overwrite a same-account native snapshot with an empty list.
+abstract class WidgetLocalCache {
+  Future<WidgetSnapshot?> loadForOwner(String ownerKey);
+  Future<void> saveForOwner(String ownerKey, WidgetSnapshot snapshot);
+  Future<void> clear();
+}
+
+class PrefsWidgetLocalCache implements WidgetLocalCache {
+  static const _ownerKeyPref = 'widget_cache_owner_v1';
+  static const _snapshotPref = 'widget_cache_snapshot_v1';
+
+  @override
+  Future<WidgetSnapshot?> loadForOwner(String ownerKey) async {
+    if (ownerKey.trim().isEmpty) return null;
+    try {
+      final p = await SharedPreferences.getInstance();
+      final savedOwner = p.getString(_ownerKeyPref);
+      if (savedOwner != ownerKey) {
+        if (savedOwner != null) await clear();
+        return null;
+      }
+      final parsed = WidgetSnapshot.decode(p.getString(_snapshotPref));
+      return parsed?.signedIn == true ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> saveForOwner(String ownerKey, WidgetSnapshot snapshot) async {
+    if (ownerKey.trim().isEmpty || !snapshot.signedIn) return;
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setString(_ownerKeyPref, ownerKey);
+      await p.setString(_snapshotPref, snapshot.encode());
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> clear() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.remove(_ownerKeyPref);
+      await p.remove(_snapshotPref);
+    } catch (_) {}
+  }
+}
+
 typedef WidgetSnapshotPush = Future<void> Function(String json);
 typedef WidgetSnapshotClear = Future<void> Function();
 
 /// Coordinates fetching today's conversations, merging with native recording status, pushing snapshots
-/// to iOS WidgetKit / Android AppWidget, and clearing immediately on logout or server switch.
+/// to iOS WidgetKit / Android AppWidget, preserving offline cache per-account, and immediately
+/// freezing & clearing on logout or server switch.
 class HomeWidgetController {
   final WidgetSnapshotPush _push;
   final WidgetSnapshotClear _clearNative;
   final http.Client Function() _clientFactory;
   final int Function() _nowMs;
+  final WidgetLocalCache _cache;
 
   WidgetSnapshot? _lastSnapshot;
   String? _lastEncoded;
   List<WidgetConversation>? _cachedConversations;
   int? _cachedServerTodaySeconds;
+  String? _cachedServerDayKey;
+  int _lastContentUpdatedAtMs = 0;
   int _lastFetchMs = 0;
   int _epoch = 0;
+  bool _frozen = false;
+  String? _activeOwnerKey;
+  bool _hasServerHydrated = false;
 
   HomeWidgetController({
     WidgetSnapshotPush? push,
     WidgetSnapshotClear? clearNative,
     http.Client Function()? clientFactory,
     int Function()? nowMs,
+    WidgetLocalCache? cache,
   })  : _push = push ?? Recorder.updateWidgetSnapshot,
         _clearNative = clearNative ?? Recorder.clearWidgetSnapshot,
         _clientFactory = clientFactory ?? http.Client.new,
-        _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch);
+        _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch),
+        _cache = cache ?? PrefsWidgetLocalCache();
 
   WidgetSnapshot? get lastSnapshot => _lastSnapshot;
+  bool get isFrozen => _frozen;
 
-  /// Immediately clears in-memory caches and native shared widget storage (App Group / SharedPreferences)
+  /// Binds this controller to [ownerKey], unfreezes writes, and restores any persisted same-account
+  /// snapshot so offline cold starts retain prior conversations and their original timestamp.
+  Future<void> activateSession(String? ownerKey) async {
+    final normalized = ownerKey?.trim() ?? '';
+    _epoch++;
+    final epoch = _epoch;
+    _frozen = false;
+    if (normalized.isEmpty) {
+      await clear();
+      return;
+    }
+    if (_activeOwnerKey != normalized) {
+      _activeOwnerKey = normalized;
+      _cachedConversations = null;
+      _cachedServerTodaySeconds = null;
+      _cachedServerDayKey = null;
+      _lastContentUpdatedAtMs = 0;
+      _lastFetchMs = 0;
+      _lastSnapshot = null;
+      _lastEncoded = null;
+      _hasServerHydrated = false;
+    }
+    final restored = await _cache.loadForOwner(normalized);
+    if (epoch != _epoch || _frozen || _activeOwnerKey != normalized) return;
+    if (restored != null && restored.signedIn) {
+      _lastSnapshot = restored;
+      _cachedConversations = restored.recent;
+      _lastContentUpdatedAtMs = restored.updatedAtMs;
+      _hasServerHydrated = true;
+      if (restored.updatedAtMs > 0 &&
+          widgetLocalDayKey(restored.updatedAtMs) == widgetLocalDayKey(_nowMs())) {
+        _cachedServerTodaySeconds = restored.todaySeconds;
+        _cachedServerDayKey = widgetLocalDayKey(restored.updatedAtMs);
+      }
+    }
+  }
+
+  /// Immediately freezes all further widget writes, bumps epoch to drop in-flight fetches, deletes
+  /// persisted account cache, and clears native shared storage before awaiting slow stop/signOut.
+  Future<void> freezeAndClear() async {
+    _frozen = true;
+    await _clearInternal();
+  }
+
+  /// Immediately clears in-memory caches, persisted cache, and native shared widget storage
   /// and invalidates any in-flight fetches so old account data can never reappear.
   Future<void> clear() async {
+    await _clearInternal();
+  }
+
+  Future<void> _clearInternal() async {
     _epoch++;
+    _activeOwnerKey = null;
     _cachedConversations = null;
     _cachedServerTodaySeconds = null;
+    _cachedServerDayKey = null;
+    _lastContentUpdatedAtMs = 0;
     _lastFetchMs = 0;
+    _hasServerHydrated = false;
     final empty = WidgetSnapshot.signedOut(updatedAtMs: _nowMs());
     _lastSnapshot = empty;
     _lastEncoded = empty.encode();
+    await _cache.clear();
     await _clearNative();
   }
 
   /// Fetches today's conversations from `GET /api/conversations` (+ optional `GET /api/live`),
-  /// then pushes the updated snapshot. Drops the result if [stillCurrent] turns false or [clear] ran.
+  /// then pushes the updated snapshot. Drops the result if [stillCurrent] turns false, frozen, or cleared.
   Future<void> refreshFromServer({
     required Settings settings,
     required Map status,
@@ -687,10 +860,11 @@ class HomeWidgetController {
     bool force = false,
     Duration minInterval = const Duration(seconds: 45),
   }) async {
-    if (!stillCurrent() || !validServer(settings.server) || settings.token.trim().isEmpty) return;
+    if (_frozen || !stillCurrent() || !validServer(settings.server) || settings.token.trim().isEmpty) return;
     final now = _nowMs();
     if (!force && _lastFetchMs > 0 && now - _lastFetchMs < minInterval.inMilliseconds) return;
     final epoch = _epoch;
+    final owner = _activeOwnerKey;
     final server = settings.server.trim().replaceFirst(RegExp(r'/+$'), '');
     final bearer = settings.token.trim();
     _lastFetchMs = now;
@@ -701,16 +875,19 @@ class HomeWidgetController {
       final convRes = await client
           .get(Uri.parse('$server/api/conversations'), headers: headers)
           .timeout(const Duration(seconds: 10));
-      if (!stillCurrent() || epoch != _epoch) return;
+      if (_frozen || !stillCurrent() || epoch != _epoch) return;
       if (convRes.statusCode != HttpStatus.ok) {
-        // Offline / server error: still push status with preserved same-account cache.
-        await syncStatus(
-          signedIn: true,
-          source: settings.source,
-          boundName: boundName,
-          status: status,
-          stillCurrent: stillCurrent,
-        );
+        // Offline / server error: never overwrite an unhydrated native snapshot with an empty list,
+        // and never advance updatedAtMs when no fresh content arrived.
+        if (_hasServerHydrated) {
+          await syncStatus(
+            signedIn: true,
+            source: settings.source,
+            boundName: boundName,
+            status: status,
+            stillCurrent: stillCurrent,
+          );
+        }
         return;
       }
       final convJson = jsonDecode(utf8.decode(convRes.bodyBytes));
@@ -723,12 +900,16 @@ class HomeWidgetController {
           liveJson = jsonDecode(utf8.decode(liveRes.bodyBytes));
         }
       } catch (_) {
-        // /api/live is best-effort for active topic enrichment.
+        // /api/live is best-effort for same-device ongoing topic enrichment.
       }
-      if (!stillCurrent() || epoch != _epoch) return;
+      if (_frozen || !stillCurrent() || epoch != _epoch) return;
       final parsed = WidgetServerData.parse(convJson, liveJson: liveJson);
+      final fetchedAt = _nowMs();
       _cachedConversations = parsed.conversations;
       _cachedServerTodaySeconds = parsed.serverTodaySeconds;
+      _cachedServerDayKey = widgetLocalDayKey(fetchedAt);
+      _lastContentUpdatedAtMs = fetchedAt;
+      _hasServerHydrated = true;
       await syncStatus(
         signedIn: true,
         source: settings.source,
@@ -737,15 +918,21 @@ class HomeWidgetController {
         stillCurrent: stillCurrent,
         forcePush: true,
       );
+      if (!_frozen && epoch == _epoch && owner != null && owner.isNotEmpty && _lastSnapshot != null) {
+        await _cache.saveForOwner(owner, _lastSnapshot!);
+      }
     } catch (_) {
-      if (!stillCurrent() || epoch != _epoch) return;
-      await syncStatus(
-        signedIn: true,
-        source: settings.source,
-        boundName: boundName,
-        status: status,
-        stillCurrent: stillCurrent,
-      );
+      if (_frozen || !stillCurrent() || epoch != _epoch) return;
+      // Offline cold start with no cached data yet: keep existing same-account native snapshot intact.
+      if (_hasServerHydrated) {
+        await syncStatus(
+          signedIn: true,
+          source: settings.source,
+          boundName: boundName,
+          status: status,
+          stillCurrent: stillCurrent,
+        );
+      }
     } finally {
       client.close();
     }
@@ -761,28 +948,35 @@ class HomeWidgetController {
     String? actionFeedback,
     bool forcePush = false,
   }) async {
-    if (!stillCurrent()) return;
+    if (_frozen || !stillCurrent()) return;
     if (!signedIn) {
       await clear();
       return;
     }
+    // On an offline cold start before any cache or server fetch succeeded, avoid clobbering native's
+    // existing same-account conversation cache with an empty list unless explicit feedback/force is set.
+    if (!_hasServerHydrated && actionFeedback == null && !forcePush) return;
+
     final epoch = _epoch;
     final now = _nowMs();
+    final todayKey = widgetLocalDayKey(now);
+    final effectiveServerToday = (_cachedServerDayKey == todayKey) ? _cachedServerTodaySeconds : 0;
+
     final snapshot = WidgetSnapshot.fromStatusAndConversations(
       signedIn: true,
       source: source,
       boundName: boundName,
       status: status,
       nowMs: now,
-      conversations: _cachedConversations,
-      serverTodaySeconds: _cachedServerTodaySeconds,
+      conversations: _hasServerHydrated ? _cachedConversations : null,
+      contentUpdatedAtMs: _lastContentUpdatedAtMs,
+      serverTodaySeconds: effectiveServerToday,
       previous: _lastSnapshot,
       actionFeedback: actionFeedback,
       actionFeedbackAtMs: actionFeedback != null ? now : 0,
     );
-    if (!stillCurrent() || epoch != _epoch) return;
+    if (_frozen || !stillCurrent() || epoch != _epoch) return;
     final encoded = snapshot.encode();
-    // Avoid redundant native writes/WidgetKit timeline reloads when nothing visible changed.
     if (!forcePush && _sameVisiblePayload(_lastSnapshot, snapshot)) return;
     _lastSnapshot = snapshot;
     _lastEncoded = encoded;
@@ -791,12 +985,7 @@ class HomeWidgetController {
 
   static bool _sameVisiblePayload(WidgetSnapshot? a, WidgetSnapshot b) {
     if (a == null) return false;
-    // Compare everything except sub-minute updatedAtMs jitter when conversations didn't change.
-    final aJson = a.toJson()..remove('updatedAtMs');
-    final bJson = b.toJson()..remove('updatedAtMs');
-    if (jsonEncode(aJson) != jsonEncode(bJson)) return false;
-    // Still refresh if minute bucket rolled over (so displayed HH:mm stays accurate on fresh updates).
-    return (a.updatedAtMs ~/ 60000) == (b.updatedAtMs ~/ 60000);
+    return jsonEncode(a.toJson()) == jsonEncode(b.toJson());
   }
 
   String? get lastEncoded => _lastEncoded;

@@ -261,12 +261,13 @@ data class WidgetSnapshot(
     }
 }
 
-/** Pure SU-1709 decision planner for tapping Start/Stop on Android widgets. */
+/** Pure decision planner for tapping Start/Stop/Resume on Android widgets (manual bean rules). */
 sealed class WidgetTogglePlan {
     data object StartMic : WidgetTogglePlan()
     data object StopMic : WidgetTogglePlan()
     data object BeanStart : WidgetTogglePlan()
     data object BeanStop : WidgetTogglePlan()
+    data object BeanResume : WidgetTogglePlan()
     data object BleStartLink : WidgetTogglePlan()
     data object BlePause : WidgetTogglePlan()
     data object BleResume : WidgetTogglePlan()
@@ -275,24 +276,51 @@ sealed class WidgetTogglePlan {
 }
 
 object WidgetTogglePlanner {
+    /** Fail-closed source resolver: never defaults null/unknown to `"mic"`.
+     *  If any signal indicates `"ble"`, resolves to `"ble"` so a recently switched bean never starts phone mic. */
+    fun resolveSource(
+        prefsSource: String?,
+        snapshotSource: String?,
+        activeSource: String?,
+    ): String? {
+        fun norm(raw: String?): String? {
+            val s = raw?.trim().orEmpty()
+            return if (s == "mic" || s == "ble") s else null
+        }
+        val p = norm(prefsSource)
+        val snap = norm(snapshotSource)
+        val act = norm(activeSource)
+        if (p == "ble" || snap == "ble" || act == "ble") return "ble"
+        if (p == "mic") return "mic"
+        return null
+    }
+
     fun plan(
         signedIn: Boolean,
-        source: String,
+        source: String?,
         boundName: String?,
         connected: Boolean,
         running: Boolean,
         hwRecording: Boolean,
         paused: Boolean,
+        snapshotSource: String? = null,
+        activeSource: String? = null,
     ): WidgetTogglePlan {
         if (!signedIn) return WidgetTogglePlan.NeedSignIn
-        if (source != "ble") {
+        val effectiveSource = resolveSource(
+            prefsSource = source,
+            snapshotSource = snapshotSource,
+            activeSource = activeSource,
+        ) ?: return WidgetTogglePlan.Reject("sourceUnknown")
+        if (effectiveSource != "ble") {
             return if (running) WidgetTogglePlan.StopMic else WidgetTogglePlan.StartMic
         }
         val name = boundName?.trim().orEmpty()
         if (name.isEmpty()) return WidgetTogglePlan.Reject("noRecorderBound")
         if (Bean.isBean(name)) {
             if (!connected) return WidgetTogglePlan.Reject("beanNotConnected")
-            return if (hwRecording || paused) WidgetTogglePlan.BeanStop else WidgetTogglePlan.BeanStart
+            if (paused) return WidgetTogglePlan.BeanResume
+            return if (hwRecording) WidgetTogglePlan.BeanStop else WidgetTogglePlan.BeanStart
         }
         if (!running) return WidgetTogglePlan.BleStartLink
         if (!connected) return WidgetTogglePlan.Reject("recorderNotConnected")
@@ -481,42 +509,121 @@ object WidgetPresentation {
     }
 }
 
-/** SharedPreferences-backed store for Android AppWidgets. Synchronous `commit()` on clear prevents
- *  any old account's titles or summaries from lingering across logout or server switches. */
+/** Thread-safe epoch-guarded state container (pure JVM-testable) ensuring late callbacks from an
+ *  earlier account or before a clear can never overwrite a cleared snapshot. */
+class WidgetEpochGate(private var epoch: Long = 0L) {
+    private var snapshot: WidgetSnapshot = WidgetSnapshot.signedOut()
+
+    @Synchronized
+    fun currentEpoch(): Long = epoch
+
+    @Synchronized
+    fun current(): WidgetSnapshot = snapshot
+
+    @Synchronized
+    fun clear(newEpoch: Long? = null) {
+        epoch = if (newEpoch != null && newEpoch > epoch) newEpoch else epoch + 1L
+        snapshot = WidgetSnapshot.signedOut()
+    }
+
+    @Synchronized
+    fun writeIfCurrent(expectedEpoch: Long, next: WidgetSnapshot): Boolean {
+        if (expectedEpoch != epoch) return false
+        if (!next.signedIn) {
+            epoch += 1L
+            snapshot = WidgetSnapshot.signedOut()
+            return false
+        }
+        snapshot = next
+        return true
+    }
+}
+
+/** SharedPreferences-backed store for Android AppWidgets. All reads, writes, and clears are strictly
+ *  serialized under one lock and gated by `RecordingAccount.epoch` + local clear generation so late
+ *  BLE/control callbacks after logout or account switch can never overwrite a cleared store. */
 object WidgetSnapshotStore {
     private const val PREF_NAME = "alldayrec_widget"
     private const val KEY_SNAPSHOT = "snapshot_v1"
+    private val storeLock = Any()
+    private var clearGen: Long = 0L
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
     @JvmStatic
-    fun save(context: Context, json: String?) {
+    fun currentToken(context: Context): Pair<Long, Long> = synchronized(storeLock) {
+        RecordingAccount.epoch(context) to clearGen
+    }
+
+    @JvmStatic
+    fun save(context: Context, json: String?, expectedAccountEpoch: Long? = null): Boolean = synchronized(storeLock) {
+        val currentEpoch = runCatching { RecordingAccount.epoch(context) }.getOrDefault(0L)
+        if (expectedAccountEpoch != null && expectedAccountEpoch != currentEpoch) return false
         val parsed = WidgetSnapshot.decode(json)
         if (parsed == null || !parsed.signedIn) {
-            clear(context)
-            return
+            clearLocked(context)
+            return false
         }
-        prefs(context).edit().putString(KEY_SNAPSHOT, json).apply()
+        prefs(context).edit().putString(KEY_SNAPSHOT, json).commit()
+        true
     }
 
     @JvmStatic
-    fun save(context: Context, snapshot: WidgetSnapshot) {
+    fun save(
+        context: Context,
+        snapshot: WidgetSnapshot,
+        expectedToken: Pair<Long, Long>? = null,
+    ): Boolean = synchronized(storeLock) {
+        if (expectedToken != null) {
+            val currentEpoch = runCatching { RecordingAccount.epoch(context) }.getOrDefault(0L)
+            if (expectedToken.first != currentEpoch || expectedToken.second != clearGen) return false
+        }
         if (!snapshot.signedIn) {
-            clear(context)
-            return
+            clearLocked(context)
+            return false
         }
-        prefs(context).edit().putString(KEY_SNAPSHOT, snapshot.encode()).apply()
+        prefs(context).edit().putString(KEY_SNAPSHOT, snapshot.encode()).commit()
+        true
+    }
+
+    /** Atomically reads, transforms, and persists the snapshot only if the account epoch and clear
+     *  generation still match [expectedToken] and the account is still signed in. */
+    @JvmStatic
+    fun updateIfCurrent(
+        context: Context,
+        expectedToken: Pair<Long, Long>,
+        transform: (WidgetSnapshot) -> WidgetSnapshot?,
+    ): Boolean = synchronized(storeLock) {
+        val currentEpoch = runCatching { RecordingAccount.epoch(context) }.getOrDefault(0L)
+        if (expectedToken.first != currentEpoch || expectedToken.second != clearGen) return false
+        val existing = loadLocked(context)
+        val next = transform(existing) ?: return false
+        if (!next.signedIn) {
+            clearLocked(context)
+            return false
+        }
+        prefs(context).edit().putString(KEY_SNAPSHOT, next.encode()).commit()
+        true
     }
 
     @JvmStatic
-    fun load(context: Context): WidgetSnapshot {
+    fun load(context: Context): WidgetSnapshot = synchronized(storeLock) {
+        loadLocked(context)
+    }
+
+    @JvmStatic
+    fun clear(context: Context) = synchronized(storeLock) {
+        clearLocked(context)
+    }
+
+    private fun loadLocked(context: Context): WidgetSnapshot {
         val raw = runCatching { prefs(context).getString(KEY_SNAPSHOT, null) }.getOrNull()
         return WidgetSnapshot.decode(raw)?.takeIf { it.signedIn } ?: WidgetSnapshot.signedOut()
     }
 
-    @JvmStatic
-    fun clear(context: Context) {
+    private fun clearLocked(context: Context) {
+        clearGen += 1L
         runCatching {
             prefs(context).edit().remove(KEY_SNAPSHOT).commit()
         }

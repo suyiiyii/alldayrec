@@ -1,4 +1,4 @@
-// Shared home & lock-screen widget snapshot model, App Group store, deep links, and SU-1709 toggle evaluator.
+// Shared home & lock-screen widget snapshot model, App Group store, deep links, and toggle evaluator.
 // Foundation-only so Runner, LiveActivity extension, and host LiveCheck all compile the exact same logic.
 import Foundation
 
@@ -333,9 +333,19 @@ enum WidgetLink {
 /// Configurable App Group store shared between Runner and the LiveActivity WidgetKit extension.
 /// Reads `LRAppGroupID` from `Info.plist` (wired to `LR_APP_GROUP` in xcconfig) so transferring the
 /// Apple Developer account only requires updating one build setting.
+/// All reads/writes/clears are serialized with an internal lock and monotonic epoch so stale async
+/// callbacks after logout or account switch cannot overwrite a cleared snapshot.
 enum WidgetSharedStore {
   static let snapshotKey = "alldayrec.widget.snapshot.v1"
   static let infoPlistKey = "LRAppGroupID"
+  private static let lock = NSLock()
+  private static var _epoch: UInt64 = 0
+
+  static func currentEpoch() -> UInt64 {
+    lock.lock()
+    defer { lock.unlock() }
+    return _epoch
+  }
 
   static func configuredAppGroupId(bundle: Bundle = .main) -> String? {
     guard let raw = bundle.object(forInfoDictionaryKey: infoPlistKey) as? String else { return nil }
@@ -351,31 +361,43 @@ enum WidgetSharedStore {
     return .standard
   }
 
-  static func save(json: String, defaults: UserDefaults? = nil) {
+  @discardableResult
+  static func save(json: String, defaults: UserDefaults? = nil, expectedEpoch: UInt64? = nil) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if let expected = expectedEpoch, expected != _epoch { return false }
     let store = defaults ?? userDefaults()
-    guard let parsed = WidgetSnapshot.decode(json) else {
-      clear(defaults: store)
-      return
-    }
-    if !parsed.signedIn {
-      clear(defaults: store)
-      return
+    guard let parsed = WidgetSnapshot.decode(json), parsed.signedIn else {
+      _epoch &+= 1
+      store.removeObject(forKey: snapshotKey)
+      store.synchronize()
+      return false
     }
     store.set(json, forKey: snapshotKey)
     store.synchronize()
+    return true
   }
 
-  static func save(snapshot: WidgetSnapshot, defaults: UserDefaults? = nil) {
+  @discardableResult
+  static func save(snapshot: WidgetSnapshot, defaults: UserDefaults? = nil, expectedEpoch: UInt64? = nil) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if let expected = expectedEpoch, expected != _epoch { return false }
     let store = defaults ?? userDefaults()
     guard snapshot.signedIn, let encoded = snapshot.encode() else {
-      clear(defaults: store)
-      return
+      _epoch &+= 1
+      store.removeObject(forKey: snapshotKey)
+      store.synchronize()
+      return false
     }
     store.set(encoded, forKey: snapshotKey)
     store.synchronize()
+    return true
   }
 
   static func load(defaults: UserDefaults? = nil) -> WidgetSnapshot {
+    lock.lock()
+    defer { lock.unlock() }
     let store = defaults ?? userDefaults()
     guard let raw = store.string(forKey: snapshotKey),
           let parsed = WidgetSnapshot.decode(raw),
@@ -386,19 +408,23 @@ enum WidgetSharedStore {
   }
 
   static func clear(defaults: UserDefaults? = nil) {
+    lock.lock()
+    defer { lock.unlock() }
+    _epoch &+= 1
     let store = defaults ?? userDefaults()
     store.removeObject(forKey: snapshotKey)
     store.synchronize()
   }
 }
 
-/// Pure SU-1709 toggle evaluation shared with Recorder and host tests: a disconnected bean or LR
-/// recorder NEVER falls back to the phone microphone.
+/// Pure toggle evaluation shared with Recorder and host tests: a disconnected bean, LR
+/// recorder, or unknown/conflicting source NEVER falls back to the phone microphone.
 enum WidgetTogglePlan: Equatable {
   case startMic
   case stopMic
   case beanStart
   case beanStop
+  case beanResume
   case bleStartLink
   case blePause
   case bleResume
@@ -407,24 +433,53 @@ enum WidgetTogglePlan: Equatable {
 }
 
 enum WidgetToggleEvaluator {
+  /// Fail-closed source resolver: never defaults nil/unknown to `"mic"`.
+  /// If any source signal says `"ble"`, resolves to `"ble"` so a recently switched bean never starts phone mic.
+  static func resolveSource(
+    prefsSource: String?,
+    snapshotSource: String?,
+    activeSource: String?
+  ) -> String? {
+    func norm(_ raw: String?) -> String? {
+      let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return (s == "mic" || s == "ble") ? s : nil
+    }
+    let p = norm(prefsSource)
+    let snap = norm(snapshotSource)
+    let act = norm(activeSource)
+    if p == "ble" || snap == "ble" || act == "ble" { return "ble" }
+    if p == "mic" { return "mic" }
+    return nil
+  }
+
   static func evaluate(
     signedIn: Bool,
-    source: String,
+    source: String?,
     boundName: String?,
     connected: Bool,
     running: Bool,
     hwRecording: Bool,
-    paused: Bool
+    paused: Bool,
+    snapshotSource: String? = nil,
+    activeSource: String? = nil
   ) -> WidgetTogglePlan {
     guard signedIn else { return .needSignIn }
-    if source != "ble" {
+    guard let effectiveSource = resolveSource(
+      prefsSource: source,
+      snapshotSource: snapshotSource,
+      activeSource: activeSource
+    ) else {
+      return .reject("sourceUnknown")
+    }
+    if effectiveSource != "ble" {
       return running ? .stopMic : .startMic
     }
     let name = boundName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     guard !name.isEmpty else { return .reject("noRecorderBound") }
     if name.hasPrefix("D3200-") {
       guard connected else { return .reject("beanNotConnected") }
-      return (hwRecording || paused) ? .beanStop : .beanStart
+      if paused { return .beanResume }
+      return hwRecording ? .beanStop : .beanStart
     }
     if !running { return .bleStartLink }
     guard connected else { return .reject("recorderNotConnected") }

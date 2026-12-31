@@ -158,6 +158,16 @@ class Recorder {
     }
   }
 
+  /// Immediately syncs the user's selected recording source (`'mic'` or `'ble'`) to native storage
+  /// so widget start/stop buttons never act on a stale native source before BLE/mic starts.
+  static Future<void> setSource(String source) async {
+    try {
+      await _ch.invokeMethod<void>('source', {'source': source});
+    } on MissingPluginException {
+      // Older native host or unit test environment without explicit source sync.
+    }
+  }
+
   /// Fetch any native silent-push tokens generated before Flutter attached.
   static Future<List<Map<Object?, Object?>>> pushTokens() async {
     try {

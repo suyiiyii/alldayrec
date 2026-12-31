@@ -1,0 +1,222 @@
+package com.suyiiyii.live_record
+
+import android.content.SharedPreferences
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import org.json.JSONObject
+
+/** Pure JVM-testable per-day recorded-duration ledger for Android (counterpart of iOS RecordingToday).
+ *  Counts actual audio duration (including offline and silent recordings), persists uploaded/deleted
+ *  pieces per local calendar day, and automatically resets to 0 on midnight day rollover. */
+class TodayLedger(
+    private val dayFormatter: (Long) -> String = ::localDayKey,
+    private val dayStartResolver: (Long) -> Long = ::localDayStartMs,
+) {
+    private val liveSeconds = HashMap<String, Double>()
+    private val seenLive = HashSet<String>()
+    private val deletedSeconds = HashMap<String, Double>()
+    private val seenDeleted = HashSet<String>()
+    private val durations = HashMap<String, Double>()
+
+    @Synchronized
+    fun restoreDeleted(saved: Map<String, Double>) {
+        deletedSeconds.clear()
+        for ((k, v) in saved) {
+            if (k.length == 10 && v > 0.0) deletedSeconds[k] = v
+        }
+    }
+
+    @Synchronized
+    fun snapshotDeleted(): Map<String, Double> = HashMap(deletedSeconds)
+
+    @Synchronized
+    fun addLive(name: String, day: String, seconds: Double) {
+        if (seconds <= 0.0 || name in seenLive || name in seenDeleted) return
+        seenLive += name
+        durations[name] = seconds
+        liveSeconds[day] = (liveSeconds[day] ?: 0.0) + seconds
+    }
+
+    @Synchronized
+    fun recordDeleted(name: String, day: String, seconds: Double) {
+        if (name in seenDeleted) return
+        val sec = durations[name] ?: seconds
+        if (seenLive.remove(name) && sec > 0.0) {
+            liveSeconds[day] = maxOf(0.0, (liveSeconds[day] ?: 0.0) - sec)
+        }
+        seenDeleted += name
+        if (sec > 0.0) {
+            deletedSeconds[day] = (deletedSeconds[day] ?: 0.0) + sec
+        }
+        pruneOldDays(keepDay = day)
+    }
+
+    @Synchronized
+    fun secondsForDay(day: String, activeStartMs: Long = 0L, nowMs: Long = 0L): Int {
+        var total = (liveSeconds[day] ?: 0.0) + (deletedSeconds[day] ?: 0.0)
+        if (activeStartMs > 0L && nowMs > activeStartMs) {
+            val todayKey = dayFormatter(nowMs)
+            if (todayKey == day) {
+                val clippedStart = maxOf(activeStartMs, dayStartResolver(nowMs))
+                if (nowMs > clippedStart) {
+                    total += (nowMs - clippedStart) / 1000.0
+                }
+            }
+        }
+        return maxOf(0, Math.round(total).toInt())
+    }
+
+    @Synchronized
+    fun secondsNow(nowMs: Long, activeStartMs: Long = 0L): Int =
+        secondsForDay(dayFormatter(nowMs), activeStartMs = activeStartMs, nowMs = nowMs)
+
+    @Synchronized
+    fun reset() {
+        liveSeconds.clear()
+        seenLive.clear()
+        deletedSeconds.clear()
+        seenDeleted.clear()
+        durations.clear()
+    }
+
+    private fun pruneOldDays(keepDay: String) {
+        if (deletedSeconds.size <= 3) return
+        val sorted = deletedSeconds.keys.sortedDescending()
+        for (old in sorted.drop(3)) {
+            if (old != keepDay) deletedSeconds.remove(old)
+        }
+    }
+
+    companion object {
+        fun localDayKey(epochMs: Long): String =
+            SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(epochMs))
+
+        fun localDayStartMs(epochMs: Long): Long = Calendar.getInstance().apply {
+            timeInMillis = epochMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+
+        /** Parses Ogg Opus duration in seconds from the final `OggS` page granule position (48 kHz clock). */
+        fun oggOpusSeconds(bytes: ByteArray): Double {
+            if (bytes.size < 27) return 0.0
+            val start = maxOf(0, bytes.size - 65_536)
+            for (i in bytes.size - 14 downTo start) {
+                if (bytes[i] == 'O'.code.toByte() &&
+                    bytes[i + 1] == 'g'.code.toByte() &&
+                    bytes[i + 2] == 'g'.code.toByte() &&
+                    bytes[i + 3] == 'S'.code.toByte()
+                ) {
+                    val granule = ByteBuffer.wrap(bytes, i + 6, 8)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .long
+                    if (granule > 0L) return granule / 48_000.0
+                }
+            }
+            return 0.0
+        }
+
+        fun pieceSeconds(file: File): Double = runCatching {
+            if (!file.isFile || file.length() < 27L) return 0.0
+            val bytes = file.readBytes()
+            oggOpusSeconds(bytes)
+        }.getOrDefault(0.0)
+    }
+}
+
+/** Process-wide Android today's recorded-duration tracker scoped to the active account queue. */
+object RecordingToday {
+    private const val PREF_DELETED = "todayDeletedJson"
+    private val lock = Any()
+    private val ledger = TodayLedger()
+    private var activeDirPath: String? = null
+    private var lastSyncedDirMs: Long = 0L
+
+    fun reset() {
+        synchronized(lock) {
+            ledger.reset()
+            activeDirPath = null
+            lastSyncedDirMs = 0L
+        }
+    }
+
+    fun recordUploaded(prefs: SharedPreferences, file: File) {
+        val startMs = Uploader.startMs(file)
+        if (startMs <= 0L) return
+        val sec = TodayLedger.pieceSeconds(file)
+        if (sec <= 0.0) return
+        val day = TodayLedger.localDayKey(startMs)
+        synchronized(lock) {
+            ensureLoadedLocked(prefs, file.parentFile)
+            ledger.recordDeleted(file.name, day, sec)
+            persistDeletedLocked(prefs)
+        }
+    }
+
+    fun seconds(
+        dir: File,
+        prefs: SharedPreferences? = null,
+        activeStartMs: Long = 0L,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int {
+        synchronized(lock) {
+            if (prefs != null) ensureLoadedLocked(prefs, dir)
+            if (nowMs - lastSyncedDirMs >= 5_000L || activeDirPath != dir.absolutePath) {
+                activeDirPath = dir.absolutePath
+                lastSyncedDirMs = nowMs
+                scanQueueLocked(dir)
+            }
+            return ledger.secondsNow(nowMs = nowMs, activeStartMs = activeStartMs)
+        }
+    }
+
+    private fun ensureLoadedLocked(prefs: SharedPreferences, dir: File?) {
+        val path = dir?.absolutePath
+        if (path != null && activeDirPath == path) return
+        ledger.reset()
+        activeDirPath = path
+        lastSyncedDirMs = 0L
+        val raw = runCatching { prefs.getString(PREF_DELETED, null) }.getOrNull()
+        if (!raw.isNullOrBlank()) {
+            runCatching {
+                val obj = JSONObject(raw)
+                val map = HashMap<String, Double>()
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optDouble(k, 0.0)
+                    if (v > 0.0) map[k] = v
+                }
+                ledger.restoreDeleted(map)
+            }
+        }
+    }
+
+    private fun scanQueueLocked(dir: File) {
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".ogg") } ?: return
+        for (f in files) {
+            val startMs = Uploader.startMs(f)
+            if (startMs <= 0L) continue
+            val day = TodayLedger.localDayKey(startMs)
+            val sec = TodayLedger.pieceSeconds(f)
+            if (sec > 0.0) ledger.addLive(f.name, day, sec)
+        }
+    }
+
+    private fun persistDeletedLocked(prefs: SharedPreferences) {
+        val obj = JSONObject()
+        for ((k, v) in ledger.snapshotDeleted()) {
+            obj.put(k, v)
+        }
+        runCatching {
+            prefs.edit()?.putString(PREF_DELETED, obj.toString())?.apply()
+        }
+    }
+}

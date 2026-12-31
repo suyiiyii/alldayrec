@@ -121,9 +121,10 @@ class RecorderService : Service() {
                 return str(R.string.notice_battery_low, arrayOf(battery))
             return null
         }
-        fun status(dir: File): Map<String, Any?> {
+        fun status(dir: File, prefs: SharedPreferences? = null): Map<String, Any?> {
             val q = Uploader.queue(dir)
             val l = link; val b = bean
+            val activeMicStart = if (slicer != null && l == null && b == null) startedAt else 0L
             return mapOf(
                 "running" to (slicer != null), "uploading" to (uploader != null), "files" to slicer?.files, "slice" to slicer?.sliceS(),
                 "micQuietMs" to slicer?.input?.quietMs, "error" to slicer?.error, "sent" to uploader?.sent, "note" to uploader?.note,
@@ -132,7 +133,8 @@ class RecorderService : Service() {
                 "connected" to (l?.state?.get("code") == "connected" || b?.connected == true), "tag" to slicer?.tag, "hw" to (l?.hw ?: b?.hw),
                 "dfu" to Dfu.state, "dfuBusy" to Dfu.busy, "source" to (if (slicer == null) null else if (l != null || b != null) "ble" else "mic"), "wifiNote" to b?.wifiNote, "wifiStep" to b?.wifiStep, "lastSync" to l?.syncNote,
                 "syncDone" to (l?.syncDoneKb ?: b?.syncDoneKb), "syncTotal" to (l?.syncTotalKb ?: b?.syncTotalKb), "syncLive" to l?.syncLiveKb, "sync" to (l?.ledger ?: b?.ledger), "pausedUntil" to (l?.pausedUntil ?: b?.pausedUntil),
-                "listen" to link?.listening?.lines)
+                "listen" to link?.listening?.lines,
+                "todayS" to RecordingToday.seconds(dir, prefs = prefs, activeStartMs = activeMicStart))
         }
 
         /** A firmware update ended (Dfu.kt): the BLE link back at once, set up as the last start left it, as the home
@@ -350,8 +352,19 @@ class RecorderService : Service() {
             return START_STICKY
         }
         prefs.edit().putBoolean("active", true).putInt("pid", Process.myPid()).apply()
-        val ble = prefs.getString("source", "mic") == "ble"
-        foreground(if (ble) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        val ble = prefs.getString("source", null) == "ble"
+        // Stage 2: Android 14+ can reject foreground microphone promotion inside onStartCommand.
+        val fgError = runCatching {
+            foreground(if (ble) ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE else ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            null
+        }.getOrElse { it }
+        if (fgError != null) {
+            Log.w("live-record", "Stage 2 startForeground refused (ble=$ble): ${fgError.message}")
+            prefs.edit().putBoolean("active", false).apply()
+            AllDayRecWidgetUpdater.syncNativeState(this, feedback = getString(R.string.widget_feedback_open_app_to_start))
+            stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
         if (slicer == null) {
             Log.i("live-record", "starting slicer")
             startedAt = System.currentTimeMillis()

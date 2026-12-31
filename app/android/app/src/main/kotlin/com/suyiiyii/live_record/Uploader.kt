@@ -164,7 +164,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                     Answer.OK -> {
                         note = null
                         okAt = System.currentTimeMillis()
-                        b.forEach { keep(it, okAt) }
+                        b.forEach { RecordingToday.recordUploaded(prefs, it); keep(it, okAt) }
                         sent += b.size
                         if (fails > 0) {
                             val s = (okAt - failedAt) / 1000

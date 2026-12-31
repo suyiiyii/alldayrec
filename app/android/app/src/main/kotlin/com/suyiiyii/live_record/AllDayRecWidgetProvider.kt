@@ -30,73 +30,88 @@ object AllDayRecWidgetUpdater {
     }
 
     /** Merges current native recording status into the cached widget snapshot (preserving same-account
-     *  conversations) and refreshes all widgets. Immediately clears when signed out. */
+     *  conversations) and refreshes all widgets. Immediately clears when signed out.
+     *  When [expectedGuard] is supplied (e.g. from an async BLE callback), stale callbacks from an
+     *  earlier account or before a logout clear are dropped atomically without touching storage. */
     @JvmStatic
-    fun syncNativeState(context: Context, feedback: String? = null) {
+    fun syncNativeState(
+        context: Context,
+        feedback: String? = null,
+        expectedGuard: Pair<Long, Long>? = null,
+    ) {
         runCatching {
             val appCtx = context.applicationContext ?: context
+            val guard = expectedGuard ?: WidgetSnapshotStore.currentToken(appCtx)
             val signedIn = RecordingAccount.scope(appCtx) != QueueIdentity.OFF &&
                 RecordingAccount.prefs(appCtx).uploadTarget() != null
             if (!signedIn) {
-                WidgetSnapshotStore.clear(appCtx)
-                refreshAll(appCtx)
+                if (expectedGuard == null) {
+                    WidgetSnapshotStore.clear(appCtx)
+                    refreshAll(appCtx)
+                }
                 return
             }
             val prefs = RecordingAccount.prefs(appCtx)
             val nowMs = System.currentTimeMillis()
-            val status = RecorderService.status(RecordingAccount.chunks(appCtx))
-            val savedSource = prefs.getString("source", "mic") ?: "mic"
-            val ble = savedSource == "ble"
-            val running = status["running"] == true
-            val connected = ble && status["connected"] == true
-            val hw = status["hw"] as? Map<*, *> ?: emptyMap<Any?, Any?>()
-            val boundName = (status["tag"] as? String) ?: prefs.getString("bleName", null)
-            val isBean = ble && Bean.isBean(boundName)
-            val pausedUntil = (status["pausedUntil"] as? Number)?.toLong() ?: 0L
-            val paused = connected && pausedUntil > nowMs
-            val hwRecording = hw["recording"] as? Boolean
+            val status = RecorderService.status(RecordingAccount.chunks(appCtx), prefs)
+            val written = WidgetSnapshotStore.updateIfCurrent(appCtx, guard) { existing ->
+                val resolvedSource = WidgetTogglePlanner.resolveSource(
+                    prefsSource = prefs.getString("source", null),
+                    snapshotSource = existing.takeIf { it.signedIn }?.source,
+                    activeSource = status["source"] as? String,
+                ) ?: "mic"
+                val ble = resolvedSource == "ble"
+                val running = status["running"] == true
+                val connected = ble && status["connected"] == true
+                val hw = status["hw"] as? Map<*, *> ?: emptyMap<Any?, Any?>()
+                val boundName = (status["tag"] as? String) ?: prefs.getString("bleName", null)
+                val isBean = ble && Bean.isBean(boundName)
+                val pausedUntil = (status["pausedUntil"] as? Number)?.toLong() ?: 0L
+                val paused = connected && pausedUntil > nowMs
+                val hwRecording = hw["recording"] as? Boolean
 
-            val recState = when {
-                !ble -> if (running) WidgetRecordingState.RECORDING else WidgetRecordingState.STOPPED
-                !connected -> WidgetRecordingState.DISCONNECTED
-                paused -> WidgetRecordingState.PAUSED
-                hwRecording == false -> WidgetRecordingState.IDLE
-                running -> WidgetRecordingState.RECORDING
-                else -> WidgetRecordingState.DISCONNECTED
-            }
+                val recState = when {
+                    !ble -> if (running) WidgetRecordingState.RECORDING else WidgetRecordingState.STOPPED
+                    !connected -> WidgetRecordingState.DISCONNECTED
+                    paused -> WidgetRecordingState.PAUSED
+                    hwRecording == false -> WidgetRecordingState.IDLE
+                    running -> WidgetRecordingState.RECORDING
+                    else -> WidgetRecordingState.DISCONNECTED
+                }
 
-            val todayS = (status["todayS"] as? Number)?.toInt() ?: 0
-            val existing = WidgetSnapshotStore.load(appCtx)
-            val updated = if (!existing.signedIn) {
-                WidgetSnapshot(
-                    signedIn = true,
-                    updatedAtMs = nowMs,
-                    recordingState = recState,
-                    source = if (ble) "ble" else "mic",
-                    deviceKind = if (!ble) "mic" else if (isBean) "bean" else "lr",
-                    deviceName = boundName,
-                    connected = connected,
-                    todaySeconds = maxOf(0, todayS),
-                    actionFeedback = feedback,
-                    actionFeedbackAtMs = if (feedback != null) nowMs else 0L,
-                )
-            } else {
-                val keepFeedback = feedback != null ||
-                    (existing.actionFeedback != null && nowMs - existing.actionFeedbackAtMs < WidgetSnapshot.FEEDBACK_TTL_MS)
-                existing.copy(
-                    recordingState = recState,
-                    source = if (ble) "ble" else "mic",
-                    deviceKind = if (!ble) "mic" else if (isBean) "bean" else "lr",
-                    deviceName = boundName,
-                    connected = connected,
-                    todaySeconds = maxOf(existing.todaySeconds, todayS),
-                    updatedAtMs = if (existing.updatedAtMs > 0L) existing.updatedAtMs else nowMs,
-                    actionFeedback = feedback ?: if (keepFeedback) existing.actionFeedback else null,
-                    actionFeedbackAtMs = if (feedback != null) nowMs else if (keepFeedback) existing.actionFeedbackAtMs else 0L,
-                )
+                val todayS = (status["todayS"] as? Number)?.toInt() ?: 0
+                if (!existing.signedIn) {
+                    WidgetSnapshot(
+                        signedIn = true,
+                        updatedAtMs = 0L,
+                        recordingState = recState,
+                        source = if (ble) "ble" else "mic",
+                        deviceKind = if (!ble) "mic" else if (isBean) "bean" else "lr",
+                        deviceName = boundName,
+                        connected = connected,
+                        todaySeconds = maxOf(0, todayS),
+                        actionFeedback = feedback,
+                        actionFeedbackAtMs = if (feedback != null) nowMs else 0L,
+                    )
+                } else {
+                    val keepFeedback = feedback != null ||
+                        (existing.actionFeedback != null && nowMs - existing.actionFeedbackAtMs < WidgetSnapshot.FEEDBACK_TTL_MS)
+                    val sameDay = existing.updatedAtMs > 0L &&
+                        TodayLedger.localDayKey(existing.updatedAtMs) == TodayLedger.localDayKey(nowMs)
+                    val mergedToday = if (sameDay) maxOf(existing.todaySeconds, todayS) else maxOf(0, todayS)
+                    existing.copy(
+                        recordingState = recState,
+                        source = if (ble) "ble" else "mic",
+                        deviceKind = if (!ble) "mic" else if (isBean) "bean" else "lr",
+                        deviceName = boundName,
+                        connected = connected,
+                        todaySeconds = mergedToday,
+                        actionFeedback = feedback ?: if (keepFeedback) existing.actionFeedback else null,
+                        actionFeedbackAtMs = if (feedback != null) nowMs else if (keepFeedback) existing.actionFeedbackAtMs else 0L,
+                    )
+                }
             }
-            WidgetSnapshotStore.save(appCtx, updated)
-            refreshAll(appCtx)
+            if (written) refreshAll(appCtx)
         }.onFailure {
             Log.w("live-record", "widget syncNativeState failed: ${it.message}")
         }
@@ -299,7 +314,7 @@ class AllDayRecSmallWidgetProvider : BaseAllDayRecWidgetProvider(WidgetSize.SMAL
 class AllDayRecMediumWidgetProvider : BaseAllDayRecWidgetProvider(WidgetSize.MEDIUM)
 class AllDayRecLargeWidgetProvider : BaseAllDayRecWidgetProvider(WidgetSize.LARGE)
 
-/** Non-exported receiver handling widget Start/Stop taps strictly following SU-1709. */
+/** Non-exported receiver handling widget Start/Stop/Resume taps without ever falling back to phone mic. */
 class AllDayRecWidgetActionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_TOGGLE = "com.suyiiyii.live_record.ACTION_WIDGET_TOGGLE"
@@ -308,10 +323,12 @@ class AllDayRecWidgetActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_TOGGLE) return
         val appCtx = context.applicationContext ?: context
+        val guard = WidgetSnapshotStore.currentToken(appCtx)
         val prefs = RecordingAccount.prefs(appCtx)
         val signedIn = RecordingAccount.scope(appCtx) != QueueIdentity.OFF && prefs.uploadTarget() != null
-        val status = RecorderService.status(RecordingAccount.chunks(appCtx))
-        val source = prefs.getString("source", "mic") ?: "mic"
+        val existingSnap = WidgetSnapshotStore.load(appCtx)
+        val status = RecorderService.status(RecordingAccount.chunks(appCtx), prefs)
+        val prefsSource = prefs.getString("source", null)
         val boundName = (status["tag"] as? String) ?: prefs.getString("bleName", null)
         val connected = status["connected"] == true
         val running = status["running"] == true
@@ -320,7 +337,17 @@ class AllDayRecWidgetActionReceiver : BroadcastReceiver() {
         val nowMs = System.currentTimeMillis()
         val paused = connected && ((status["pausedUntil"] as? Number)?.toLong() ?: 0L) > nowMs
 
-        when (val plan = WidgetTogglePlanner.plan(signedIn, source, boundName, connected, running, hwRecording, paused)) {
+        when (val plan = WidgetTogglePlanner.plan(
+            signedIn = signedIn,
+            source = prefsSource,
+            boundName = boundName,
+            connected = connected,
+            running = running,
+            hwRecording = hwRecording,
+            paused = paused,
+            snapshotSource = existingSnap.takeIf { it.signedIn }?.source,
+            activeSource = status["source"] as? String,
+        )) {
             WidgetTogglePlan.NeedSignIn -> {
                 openApp(appCtx, "alldayrec://live")
             }
@@ -328,17 +355,34 @@ class AllDayRecWidgetActionReceiver : BroadcastReceiver() {
                 val msg = when (plan.reasonCode) {
                     "beanNotConnected" -> appCtx.getString(R.string.widget_feedback_bean_disconnected)
                     "noRecorderBound" -> appCtx.getString(R.string.widget_feedback_no_recorder)
+                    "sourceUnknown" -> appCtx.getString(R.string.widget_feedback_source_unknown)
                     else -> appCtx.getString(R.string.widget_feedback_recorder_disconnected)
                 }
-                AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = msg)
+                AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = msg, expectedGuard = guard)
             }
             WidgetTogglePlan.StopMic -> {
-                runCatching { appCtx.startService(RecordingAccount.intent(appCtx).setAction("stop")) }
-                AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null)
+                val stopped = runCatching { appCtx.startService(RecordingAccount.intent(appCtx).setAction("stop")); true }
+                    .onFailure { Log.w("live-record", "widget stop mic failed: ${it.message}") }
+                    .getOrDefault(false)
+                if (!stopped) {
+                    AllDayRecWidgetUpdater.syncNativeState(
+                        appCtx,
+                        feedback = appCtx.getString(R.string.widget_feedback_open_app_to_start),
+                        expectedGuard = guard,
+                    )
+                    openApp(appCtx, "alldayrec://widget/toggle")
+                } else {
+                    AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null, expectedGuard = guard)
+                }
             }
             WidgetTogglePlan.StartMic -> {
                 val hasMic = appCtx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
                 if (!hasMic) {
+                    AllDayRecWidgetUpdater.syncNativeState(
+                        appCtx,
+                        feedback = appCtx.getString(R.string.widget_feedback_no_mic_permission),
+                        expectedGuard = guard,
+                    )
                     openApp(appCtx, "alldayrec://widget/toggle")
                     return
                 }
@@ -348,44 +392,65 @@ class AllDayRecWidgetActionReceiver : BroadcastReceiver() {
                     putExtra("foreground", prefs.getInt("foreground", 5))
                     putExtra("background", prefs.getInt("background", 20))
                     putExtra("screenOff", prefs.getInt("screenOff", 60))
-                    putExtra("archive", prefs.getBoolean("archive", true))
                     putExtra("nonce", System.currentTimeMillis())
                 }
-                // Android 14+ restricts background microphone FGS starts; fall back gracefully to opening the app.
-                val started = runCatching { appCtx.startForegroundService(startIntent); true }.getOrDefault(false)
+                // Stage 1: Android 14+ restricts background microphone FGS starts; surface visible feedback
+                // and fall back to opening the app so the user can start in the foreground.
+                val started = runCatching { appCtx.startForegroundService(startIntent); true }
+                    .onFailure { Log.w("live-record", "widget startForegroundService refused: ${it.message}") }
+                    .getOrDefault(false)
                 if (!started) {
+                    AllDayRecWidgetUpdater.syncNativeState(
+                        appCtx,
+                        feedback = appCtx.getString(R.string.widget_feedback_open_app_to_start),
+                        expectedGuard = guard,
+                    )
                     openApp(appCtx, "alldayrec://widget/toggle")
                 } else {
-                    AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null)
+                    AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null, expectedGuard = guard)
                 }
             }
             WidgetTogglePlan.BeanStart -> {
                 val b = RecorderService.bean
                 if (b == null || !b.connected) {
-                    AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = appCtx.getString(R.string.widget_feedback_bean_disconnected))
+                    AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = appCtx.getString(R.string.widget_feedback_bean_disconnected), expectedGuard = guard)
                 } else {
-                    b.control(BeanSync.Action.START, 0) { AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null) }
+                    b.control(BeanSync.Action.START, 0) {
+                        AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null, expectedGuard = guard)
+                    }
                 }
             }
             WidgetTogglePlan.BeanStop -> {
                 val b = RecorderService.bean
                 if (b == null || !b.connected) {
-                    AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = appCtx.getString(R.string.widget_feedback_bean_disconnected))
+                    AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = appCtx.getString(R.string.widget_feedback_bean_disconnected), expectedGuard = guard)
                 } else {
-                    b.control(BeanSync.Action.STOP, 0) { AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null) }
+                    b.control(BeanSync.Action.STOP, 0) {
+                        AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null, expectedGuard = guard)
+                    }
+                }
+            }
+            WidgetTogglePlan.BeanResume -> {
+                val b = RecorderService.bean
+                if (b == null || !b.connected) {
+                    AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = appCtx.getString(R.string.widget_feedback_bean_disconnected), expectedGuard = guard)
+                } else {
+                    b.control(BeanSync.Action.RESUME, 0) {
+                        AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null, expectedGuard = guard)
+                    }
                 }
             }
             WidgetTogglePlan.BleStartLink -> {
                 RecorderService.relink(appCtx)
-                AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null)
+                AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null, expectedGuard = guard)
             }
             WidgetTogglePlan.BlePause -> {
                 RecorderService.pause(RecorderService.PAUSE_S)
-                AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null)
+                AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null, expectedGuard = guard)
             }
             WidgetTogglePlan.BleResume -> {
                 RecorderService.pause(0)
-                AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null)
+                AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null, expectedGuard = guard)
             }
         }
     }
@@ -397,6 +462,8 @@ class AllDayRecWidgetActionReceiver : BroadcastReceiver() {
                 putExtra(LiveSummaryPushReceiver.EXTRA_DEEP_LINK, deepLink)
             }
             context.startActivity(i)
+        }.onFailure {
+            Log.w("live-record", "widget openApp failed ($deepLink): ${it.message}")
         }
     }
 }

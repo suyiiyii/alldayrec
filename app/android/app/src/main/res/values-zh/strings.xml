@@ -120,4 +120,7 @@
     <string name="widget_feedback_bean_disconnected">录音豆未连接，未切回手机麦</string>
     <string name="widget_feedback_recorder_disconnected">录音设备未连接</string>
     <string name="widget_feedback_no_recorder">未绑定录音设备</string>
+    <string name="widget_feedback_source_unknown">请打开 App 确认录音来源</string>
+    <string name="widget_feedback_no_mic_permission">需要麦克风权限，正在打开 App</string>
+    <string name="widget_feedback_open_app_to_start">请打开 App 开始录音</string>
 </resources>

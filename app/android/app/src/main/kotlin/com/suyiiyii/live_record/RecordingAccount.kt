@@ -137,6 +137,7 @@ internal object RecordingAccount {
             RecorderService.glanceKnown = true
             prefs(ctx, next).edit().putBoolean("glance", false).apply()
             LiveSummaryPushReceiver.clear(ctx)
+            RecordingToday.reset()
             WidgetSnapshotStore.clear(ctx)
             AllDayRecWidgetUpdater.refreshAll(ctx)
             DeviceLog.selectAccount(ctx)

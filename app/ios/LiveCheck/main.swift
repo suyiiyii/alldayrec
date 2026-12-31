@@ -1032,7 +1032,7 @@ do {
   check(GlanceModel.hexToken(Data([0x0a, 0xbc, 0x00, 0xff])), "0abc00ff", "hex token lowercase encoding")
 }
 
-// MARK: Home & Lock Screen widget model (SU-1708 2.3)
+// MARK: Home & Lock Screen widget model
 
 do {
   check(GlanceLink.host(URL(string: "alldayrec://widget/toggle")!), "widget", "widget toggle deep link host")
@@ -1107,12 +1107,35 @@ do {
   check(afterClear.current, nil, "clear removes current conversation")
   check(afterClear.recent.isEmpty, true, "clear removes recent list")
 
-  // Saving signed-out JSON also clears existing cached snapshot
+  // Saving signed-out JSON also clears existing cached snapshot and bumps epoch
   WidgetSharedStore.save(snapshot: snap, defaults: testDefaults)
+  let epochBeforeClear = WidgetSharedStore.currentEpoch()
   WidgetSharedStore.save(json: staleSignedOut, defaults: testDefaults)
   check(WidgetSharedStore.load(defaults: testDefaults).signedIn, false, "saving signedOut json clears store")
+  // P1-1: stale async callback carrying pre-clear epoch must NOT overwrite cleared store
+  check(WidgetSharedStore.save(snapshot: snap, defaults: testDefaults, expectedEpoch: epochBeforeClear), false,
+        "stale epoch write after clear is rejected")
+  check(WidgetSharedStore.load(defaults: testDefaults).signedIn, false, "store stays cleared after stale write")
 
-  // SU-1709 toggle rules: disconnected bean NEVER falls back to phone mic
+  // Toggle rules: switched-to-bean before BLE starts + unknown source fail-closed + paused bean Resume
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: "mic", boundName: "D3200-A1B2",
+      connected: false, running: false, hwRecording: false, paused: false,
+      snapshotSource: "ble", activeSource: nil
+    ),
+    .reject("beanNotConnected"),
+    "P0: switched from mic to disconnected bean before BLE starts never starts phone mic"
+  )
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: nil, boundName: nil,
+      connected: false, running: false, hwRecording: false, paused: false,
+      snapshotSource: nil, activeSource: nil
+    ),
+    .reject("sourceUnknown"),
+    "P0: unknown/missing source fails closed without starting phone mic"
+  )
   check(
     WidgetToggleEvaluator.evaluate(
       signedIn: true, source: "ble", boundName: "D3200-A1B2",
@@ -1120,6 +1143,14 @@ do {
     ),
     .reject("beanNotConnected"),
     "disconnected bean rejected without phone mic fallback"
+  )
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: "ble", boundName: "D3200-A1B2",
+      connected: true, running: true, hwRecording: false, paused: true
+    ),
+    .beanResume,
+    "P1-2: connected paused bean sends Resume (not Stop)"
   )
   check(
     WidgetToggleEvaluator.evaluate(

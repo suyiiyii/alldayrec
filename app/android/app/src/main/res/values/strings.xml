@@ -122,4 +122,7 @@
     <string name="widget_feedback_bean_disconnected">Bean disconnected; stayed on bean</string>
     <string name="widget_feedback_recorder_disconnected">Recorder not connected</string>
     <string name="widget_feedback_no_recorder">No recorder bound</string>
+    <string name="widget_feedback_source_unknown">Open app to confirm recording source</string>
+    <string name="widget_feedback_no_mic_permission">Microphone permission needed; opening app</string>
+    <string name="widget_feedback_open_app_to_start">Open app to start recording</string>
 </resources>

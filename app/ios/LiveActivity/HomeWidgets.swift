@@ -13,7 +13,7 @@ enum WidgetActions {
 
 /// Interactive Start/Stop intent for iOS 17+ Home Screen widgets.
 /// Uses `AudioPlaybackIntent` so iOS executes `perform()` in the host app process without forcing
-/// the UI to the foreground when possible; obeys SU-1709 (never switches a disconnected bean to phone mic).
+/// the UI to the foreground when possible; never switches a disconnected bean to phone mic.
 @available(iOS 17.0, *)
 struct ToggleRecordingWidgetIntent: AudioPlaybackIntent {
   static var title: LocalizedStringResource = "Toggle Recording"
@@ -147,6 +147,7 @@ enum WidgetWords {
     case "beanNotConnected": return t("录音豆未连接，未切回手机麦", "Bean disconnected; stayed on bean")
     case "recorderNotConnected": return t("录音设备未连接", "Recorder not connected")
     case "noRecorderBound": return t("未绑定录音设备", "No recorder bound")
+    case "sourceUnknown": return t("请打开 App 确认录音来源", "Open app to confirm recording source")
     case "notSignedIn": return t("请先打开 App 登录", "Open app to sign in")
     case "noMicPermission": return t("没有麦克风权限", "No microphone permission")
     case "openAppToStart": return t("请打开 App 开始录音", "Open app to start recording")
@@ -249,6 +250,8 @@ private struct AdaptiveWidgetBackground: ViewModifier {
 }
 
 /// Start/Stop button: interactive `Button(intent:)` on iOS 17+, graceful tap-to-open-app on iOS < 17.
+/// On iOS < 17 Small widgets (where nested `Link` is unsupported), clearly displays an "Open App" hint
+/// instead of a misleading non-interactive toggle label.
 private struct WidgetToggleControl: View {
   let snapshot: WidgetSnapshot
   let theme: WidgetTheme
@@ -280,7 +283,17 @@ private struct WidgetToggleControl: View {
     } else if allowLinkOnLegacy {
       Link(destination: snapshot.signedIn ? WidgetLink.toggleURL : WidgetLink.liveURL) { label }
     } else {
-      label
+      HStack(spacing: 3) {
+        Image(systemName: "arrow.up.right")
+          .font(.system(size: 9, weight: .bold))
+        Text(WidgetWords.t("打开 App", "Open"))
+          .font(.system(size: 10, weight: .semibold, design: .rounded))
+          .lineLimit(1)
+      }
+      .foregroundColor(theme.accent)
+      .padding(.horizontal, 7)
+      .padding(.vertical, 3)
+      .background(Capsule().fill(theme.pillFill))
     }
   }
 }
@@ -673,7 +686,7 @@ struct AllDayRecLockWidgetView: View {
         } icon: {
           Image(systemName: WidgetWords.statusSymbol(s))
         }
-      default: // .accessoryRectangular
+      default: // .accessoryRectangular — strictly recording status and today's duration only
         VStack(alignment: .leading, spacing: 2) {
           HStack(spacing: 4) {
             Image(systemName: WidgetWords.statusSymbol(s))
@@ -687,12 +700,6 @@ struct AllDayRecLockWidgetView: View {
               .font(.system(size: 12, design: .rounded))
               .monospacedDigit()
               .lineLimit(1)
-            if let anomaly = s.anomaly {
-              let info = WidgetWords.anomalyText(anomaly)
-              Text(info.text)
-                .font(.system(size: 10, weight: .semibold, design: .rounded))
-                .lineLimit(1)
-            }
           } else {
             Text(WidgetWords.t("打开 App 登录", "Open app to sign in"))
               .font(.system(size: 11, design: .rounded))

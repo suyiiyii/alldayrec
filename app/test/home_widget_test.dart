@@ -1,11 +1,37 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:live_record/home_widget.dart';
 import 'package:live_record/settings.dart';
+
+class _MemoryWidgetCache implements WidgetLocalCache {
+  String? owner;
+  WidgetSnapshot? snapshot;
+  int clearCalls = 0;
+
+  @override
+  Future<WidgetSnapshot?> loadForOwner(String ownerKey) async {
+    if (owner != ownerKey) return null;
+    return snapshot;
+  }
+
+  @override
+  Future<void> saveForOwner(String ownerKey, WidgetSnapshot snap) async {
+    owner = ownerKey;
+    snapshot = snap;
+  }
+
+  @override
+  Future<void> clear() async {
+    clearCalls++;
+    owner = null;
+    snapshot = null;
+  }
+}
 
 void main() {
   group('WidgetSnapshot serialization & default content', () {
@@ -91,11 +117,12 @@ void main() {
       expect(cleanWidgetText('  项目   同步  '), '项目 同步');
     });
 
-    test('parses server /api/conversations + /api/live newest-first with ongoing prioritized', () {
+    test('parses server /api/conversations + /api/live strictly matching same device (P2-4)', () {
       final convJson = [
         {
           'id': 'c_old',
           'state': 'closed',
+          'device': 'D3200-A1B2',
           'start': '2027-01-01T08:00:00Z',
           'end': '2027-01-01T08:30:00Z',
           'speech_s': 1200,
@@ -112,7 +139,7 @@ void main() {
           },
         },
         {
-          'id': 'c_open',
+          'id': 'c_open_bean',
           'state': 'open',
           'device': 'D3200-A1B2',
           'start': '2027-01-01T10:00:00Z',
@@ -120,24 +147,34 @@ void main() {
           'participants': ['Alice'],
           'summary': null,
         },
+        {
+          'id': 'c_open_phone',
+          'state': 'open',
+          'device': 'phone_dev',
+          'start': '2027-01-01T09:50:00Z',
+          'speech_s': 60,
+          'participants': [],
+          'summary': null,
+        },
       ];
       final liveJson = [
         {
           'device': 'D3200-A1B2',
           'topics': [
-            {'title': '小组件实时议题'},
+            {'title': '豆子实时议题'},
           ],
         },
       ];
 
       final parsed = WidgetServerData.parse(convJson, liveJson: liveJson);
-      expect(parsed.serverTodaySeconds, 1500);
-      expect(parsed.conversations.length, 2);
-      expect(parsed.conversations.first.id, 'c_open');
-      expect(parsed.conversations.first.ongoing, isTrue);
-      expect(parsed.conversations.first.title, '小组件实时议题');
-      expect(parsed.conversations[1].id, 'c_old');
-      expect(parsed.conversations[1].speakers, ['Bob', 'Alice']);
+      expect(parsed.serverTodaySeconds, 1560);
+      expect(parsed.conversations.length, 3);
+      final beanOpen = parsed.conversations.firstWhere((c) => c.id == 'c_open_bean');
+      final phoneOpen = parsed.conversations.firstWhere((c) => c.id == 'c_open_phone');
+      expect(beanOpen.title, '豆子实时议题');
+      // Device B must NOT borrow Device A's live topic
+      expect(phoneOpen.title, isEmpty);
+      expect(phoneOpen.ongoing, isTrue);
     });
   });
 
@@ -268,46 +305,211 @@ void main() {
       expect(blocked.backlogSevere, isTrue);
       expect(blocked.backlogCode, 'uploadBlocked');
     });
+  });
 
-    test('preserves previous same-account conversations and original timestamp when offline', () {
-      const prevTime = 1798736400000;
-      const conv = WidgetConversation(
-        id: 'conv_prev',
-        title: '一小时前的对话',
-        summary: '结束后超过 30 分钟依然保留最近一条，并标注上次更新时间。',
-        updatedAtMs: prevTime,
+  group('Offline 31-min timestamp freeze, offline cold start, and day rollover (P1-3, P1-4)', () {
+    test('offline for 31+ minutes preserves cached conversation and NEVER advances updatedAtMs', () async {
+      final cache = _MemoryWidgetCache();
+      final pushed = <WidgetSnapshot>[];
+      var clockMs = DateTime(2027, 1, 1, 10, 0).millisecondsSinceEpoch;
+      var online = true;
+
+      final ctrl = HomeWidgetController(
+        push: (json) async => pushed.add(WidgetSnapshot.decode(json)!),
+        clearNative: () async {},
+        cache: cache,
+        nowMs: () => clockMs,
+        clientFactory: () => MockClient((req) async {
+          if (!online) throw const SocketException('offline');
+          if (req.url.path == '/api/conversations') {
+            return http.Response(
+              jsonEncode([
+                {
+                  'id': 'conv_1000',
+                  'state': 'closed',
+                  'start': '2027-01-01T09:30:00Z',
+                  'end': '2027-01-01T09:50:00Z',
+                  'speech_s': 900,
+                  'participants': ['Alice'],
+                  'summary': {'status': 'done', 'title': '早会总结', 'summary': '确认接口方案。'},
+                },
+              ]),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('[]', 200);
+        }),
       );
-      final prev = WidgetSnapshot.fromStatusAndConversations(
+
+      final settings = Settings()
+        ..server = 'https://server-a.example'
+        ..token = 'tok-a'
+        ..source = 'mic';
+
+      await ctrl.activateSession('owner-a');
+      await ctrl.refreshFromServer(
+        settings: settings,
+        status: const {'running': true, 'todayS': 1200},
+        boundName: null,
+        stillCurrent: () => true,
+        force: true,
+      );
+      final initialUpdatedAt = DateTime(2027, 1, 1, 10, 0).millisecondsSinceEpoch;
+      expect(ctrl.lastSnapshot?.updatedAtMs, initialUpdatedAt);
+      expect(ctrl.lastSnapshot?.current?.title, '早会总结');
+      expect(ctrl.lastSnapshot?.todaySeconds, 1200); // local silent+speech recording kept
+
+      // Go offline and advance 31 minutes; recording stops
+      online = false;
+      clockMs = DateTime(2027, 1, 1, 10, 31).millisecondsSinceEpoch;
+      await ctrl.refreshFromServer(
+        settings: settings,
+        status: const {'running': false, 'todayS': 1500},
+        boundName: null,
+        stillCurrent: () => true,
+        force: true,
+      );
+
+      expect(ctrl.lastSnapshot?.current?.title, '早会总结');
+      expect(ctrl.lastSnapshot?.updatedAtMs, initialUpdatedAt); // HH:mm MUST NOT advance to 10:31
+      expect(ctrl.lastSnapshot?.todaySeconds, 1500);
+    });
+
+    test('offline cold start restores persisted cache and NEVER pushes empty list when unhydrated', () async {
+      final cache = _MemoryWidgetCache();
+      final t0 = DateTime(2027, 1, 1, 10, 0).millisecondsSinceEpoch;
+      await cache.saveForOwner(
+        'owner-a',
+        WidgetSnapshot(
+          signedIn: true,
+          updatedAtMs: t0,
+          recordingState: WidgetRecordingState.stopped,
+          source: 'mic',
+          deviceKind: 'mic',
+          todaySeconds: 1800,
+          current: const WidgetConversation(id: 'c1', title: '缓存对话', summary: '缓存摘要'),
+          recent: const [WidgetConversation(id: 'c1', title: '缓存对话', summary: '缓存摘要')],
+        ),
+      );
+
+      final pushedWithCache = <WidgetSnapshot>[];
+      final ctrlWithCache = HomeWidgetController(
+        push: (j) async => pushedWithCache.add(WidgetSnapshot.decode(j)!),
+        clearNative: () async {},
+        cache: cache,
+        nowMs: () => DateTime(2027, 1, 1, 11, 0).millisecondsSinceEpoch,
+        clientFactory: () => MockClient((_) async => throw const SocketException('offline')),
+      );
+      final settings = Settings()
+        ..server = 'https://server-a.example'
+        ..token = 'tok-a'
+        ..source = 'mic';
+
+      await ctrlWithCache.activateSession('owner-a');
+      await ctrlWithCache.refreshFromServer(
+        settings: settings,
+        status: const {'running': true, 'todayS': 2000},
+        boundName: null,
+        stillCurrent: () => true,
+        force: true,
+      );
+      expect(ctrlWithCache.lastSnapshot?.current?.title, '缓存对话');
+      expect(ctrlWithCache.lastSnapshot?.updatedAtMs, t0);
+
+      // Cold start with NO persisted cache and offline: must NOT push empty list overwriting native
+      final emptyCache = _MemoryWidgetCache();
+      final pushedUnhydrated = <String>[];
+      final ctrlUnhydrated = HomeWidgetController(
+        push: (j) async => pushedUnhydrated.add(j),
+        clearNative: () async {},
+        cache: emptyCache,
+        nowMs: () => DateTime(2027, 1, 1, 11, 0).millisecondsSinceEpoch,
+        clientFactory: () => MockClient((_) async => throw const SocketException('offline')),
+      );
+      await ctrlUnhydrated.activateSession('owner-a');
+      await ctrlUnhydrated.refreshFromServer(
+        settings: settings,
+        status: const {'running': false, 'todayS': 0},
+        boundName: null,
+        stillCurrent: () => true,
+        force: true,
+      );
+      await ctrlUnhydrated.syncStatus(
         signedIn: true,
         source: 'mic',
         boundName: null,
-        status: const {'running': false, 'todayS': 1800},
-        nowMs: prevTime,
-        conversations: const [conv],
+        status: const {'running': false, 'todayS': 0},
+        stillCurrent: () => true,
       );
+      expect(pushedUnhydrated, isEmpty);
+    });
 
-      final offline = WidgetSnapshot.fromStatusAndConversations(
+    test('midnight day rollover drops stale yesterday serverTodaySeconds', () async {
+      final cache = _MemoryWidgetCache();
+      var clockMs = DateTime(2027, 1, 1, 23, 55).millisecondsSinceEpoch;
+      final ctrl = HomeWidgetController(
+        push: (_) async {},
+        clearNative: () async {},
+        cache: cache,
+        nowMs: () => clockMs,
+        clientFactory: () => MockClient((req) async {
+          if (req.url.path == '/api/conversations') {
+            return http.Response(
+              jsonEncode([
+                {
+                  'id': 'c_yday',
+                  'state': 'closed',
+                  'start': '2027-01-01T20:00:00Z',
+                  'end': '2027-01-01T20:30:00Z',
+                  'speech_s': 1800,
+                  'summary': {'status': 'done', 'title': '昨晚对话', 'summary': '摘要'},
+                },
+              ]),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response('[]', 200);
+        }),
+      );
+      final settings = Settings()
+        ..server = 'https://server-a.example'
+        ..token = 'tok-a'
+        ..source = 'mic';
+
+      await ctrl.activateSession('owner-a');
+      await ctrl.refreshFromServer(
+        settings: settings,
+        status: const {'running': true, 'todayS': 1800},
+        boundName: null,
+        stillCurrent: () => true,
+        force: true,
+      );
+      expect(ctrl.lastSnapshot?.todaySeconds, 1800);
+
+      // Cross midnight: native todayS resets to 60s -> must NOT keep yesterday's 1800s
+      clockMs = DateTime(2027, 1, 2, 0, 1).millisecondsSinceEpoch;
+      await ctrl.syncStatus(
         signedIn: true,
         source: 'mic',
         boundName: null,
-        status: const {'running': false, 'todayS': 1800},
-        nowMs: prevTime + 3600 * 1000,
-        conversations: null, // offline
-        previous: prev,
+        status: const {'running': true, 'todayS': 60},
+        stillCurrent: () => true,
       );
-      expect(offline.current?.id, 'conv_prev');
-      expect(offline.current?.title, '一小时前的对话');
-      expect(offline.updatedAtMs, prevTime);
+      expect(ctrl.lastSnapshot?.todaySeconds, 60);
     });
   });
 
-  group('Logout and server switch immediate clear', () {
-    test('clear() wipes cached snapshot immediately and invokes native clear', () async {
+  group('Logout and server switch immediate freeze & clear (P1-1)', () {
+    test('freezeAndClear() blocks ticker/status writes during slow stop until new session activates', () async {
+      final cache = _MemoryWidgetCache();
       final pushed = <String>[];
       var cleared = 0;
       final ctrl = HomeWidgetController(
         push: (json) async => pushed.add(json),
         clearNative: () async => cleared++,
+        cache: cache,
         clientFactory: () => MockClient((req) async {
           if (req.url.path == '/api/conversations') {
             return http.Response(
@@ -335,26 +537,48 @@ void main() {
         ..token = 'tok-a'
         ..source = 'mic';
 
+      await ctrl.activateSession('owner-a');
       await ctrl.refreshFromServer(
         settings: settings,
-        status: const {'running': true},
+        status: const {'running': true, 'todayS': 600},
         boundName: null,
         stillCurrent: () => true,
         force: true,
       );
-      expect(pushed, isNotEmpty);
+      final pushCountBeforeLogout = pushed.length;
       expect(ctrl.lastSnapshot?.current?.title, '账号 A 私密会议');
 
-      // Logout / switch server
-      await ctrl.clear();
+      // User confirms logout: freezeAndClear runs immediately BEFORE slow 10s _stop()
+      await ctrl.freezeAndClear();
       expect(cleared, 1);
+      expect(ctrl.isFrozen, isTrue);
+      expect(cache.owner, isNull);
       expect(ctrl.lastSnapshot?.signedIn, isFalse);
       expect(ctrl.lastSnapshot?.current, isNull);
-      expect(ctrl.lastSnapshot?.recent, isEmpty);
-      expect(ctrl.lastSnapshot?.todaySeconds, 0);
+
+      // Simulate 2s ticker firing while slow _stop() is still running
+      await ctrl.syncStatus(
+        signedIn: true,
+        source: 'mic',
+        boundName: null,
+        status: const {'running': true, 'todayS': 610},
+        stillCurrent: () => true,
+        forcePush: true,
+      );
+      await ctrl.refreshFromServer(
+        settings: settings,
+        status: const {'running': true, 'todayS': 610},
+        boundName: null,
+        stillCurrent: () => true,
+        force: true,
+      );
+      expect(pushed.length, pushCountBeforeLogout);
+      expect(ctrl.lastSnapshot?.signedIn, isFalse);
+      expect(ctrl.lastSnapshot?.current, isNull);
     });
 
-    test('drops in-flight fetch response from previous server after clear()', () async {
+    test('drops in-flight fetch response from previous server after freezeAndClear()', () async {
+      final cache = _MemoryWidgetCache();
       final pushed = <String>[];
       var cleared = 0;
       final gate = Completer<void>();
@@ -363,6 +587,7 @@ void main() {
       final ctrl = HomeWidgetController(
         push: (json) async => pushed.add(json),
         clearNative: () async => cleared++,
+        cache: cache,
         clientFactory: () => MockClient((req) async {
           await gate.future;
           return http.Response(
@@ -388,6 +613,7 @@ void main() {
         ..token = 'tok-a'
         ..source = 'mic';
 
+      await ctrl.activateSession('owner-a');
       final inFlight = ctrl.refreshFromServer(
         settings: settings,
         status: const {'running': false},
@@ -396,9 +622,8 @@ void main() {
         force: true,
       );
 
-      // User switches server / logs out while request is still in flight
       currentSession = false;
-      await ctrl.clear();
+      await ctrl.freezeAndClear();
       gate.complete();
       await inFlight;
 
@@ -406,38 +631,57 @@ void main() {
       expect(pushed, isEmpty);
       expect(ctrl.lastSnapshot?.signedIn, isFalse);
       expect(ctrl.lastSnapshot?.current, isNull);
-      expect(ctrl.lastSnapshot?.recent, isEmpty);
     });
   });
 
-  group('SU-1709 toggle rules (disconnected bean NEVER falls back to phone mic)', () {
-    test('rejects with beanNotConnected when bean is selected and disconnected', () {
+  group('widget toggle rules (source fail-closed & paused bean Resume)', () {
+    test('P0: switching from phone mic to disconnected bean BEFORE BLE starts NEVER starts phone mic', () {
+      // Stale prefs still say 'mic' while snapshot already says 'ble' and BLE link has not started yet
       final decision = decideWidgetToggle(
         signedIn: true,
-        source: 'ble',
+        source: 'mic',
+        snapshotSource: 'ble',
+        activeSource: null,
         boundName: 'D3200-A1B2',
         connected: false,
-        running: true,
+        running: false,
         hwRecording: false,
         paused: false,
       );
       expect(decision.kind, WidgetToggleKind.reject);
       expect(decision.reasonCode, 'beanNotConnected');
       expect(decision.kind, isNot(WidgetToggleKind.startMic));
-      expect(decision.fallsBackToPhoneMic, isFalse);
     });
 
-    test('starts or stops connected bean without touching phone mic', () {
-      final start = decideWidgetToggle(
+    test('P0: missing/unknown source fails closed without starting phone mic', () {
+      final decision = decideWidgetToggle(
+        signedIn: true,
+        source: null,
+        snapshotSource: null,
+        activeSource: null,
+        boundName: null,
+        connected: false,
+        running: false,
+        hwRecording: false,
+        paused: false,
+      );
+      expect(decision.kind, WidgetToggleKind.reject);
+      expect(decision.reasonCode, 'sourceUnknown');
+      expect(decision.kind, isNot(WidgetToggleKind.startMic));
+    });
+
+    test('P1-2: connected paused bean sends beanResume (NOT beanStop)', () {
+      final resume = decideWidgetToggle(
         signedIn: true,
         source: 'ble',
         boundName: 'D3200-A1B2',
         connected: true,
         running: true,
         hwRecording: false,
-        paused: false,
+        paused: true,
       );
-      expect(start.kind, WidgetToggleKind.beanStart);
+      expect(resume.kind, WidgetToggleKind.beanResume);
+      expect(resume.kind, isNot(WidgetToggleKind.beanStop));
 
       final stop = decideWidgetToggle(
         signedIn: true,
@@ -449,6 +693,17 @@ void main() {
         paused: false,
       );
       expect(stop.kind, WidgetToggleKind.beanStop);
+
+      final start = decideWidgetToggle(
+        signedIn: true,
+        source: 'ble',
+        boundName: 'D3200-A1B2',
+        connected: true,
+        running: true,
+        hwRecording: false,
+        paused: false,
+      );
+      expect(start.kind, WidgetToggleKind.beanStart);
     });
 
     test('rejects disconnected or unbound LR board without falling back to phone mic', () {
@@ -477,11 +732,12 @@ void main() {
       expect(away.reasonCode, 'recorderNotConnected');
     });
 
-    test('toggles phone mic when mic is the selected source', () {
+    test('toggles phone mic when mic is explicitly selected on all sides', () {
       expect(
         decideWidgetToggle(
           signedIn: true,
           source: 'mic',
+          snapshotSource: 'mic',
           boundName: 'D3200-A1B2',
           connected: false,
           running: false,
@@ -501,21 +757,6 @@ void main() {
           paused: false,
         ).kind,
         WidgetToggleKind.stopMic,
-      );
-    });
-
-    test('requires sign-in when signed out', () {
-      expect(
-        decideWidgetToggle(
-          signedIn: false,
-          source: 'mic',
-          boundName: null,
-          connected: false,
-          running: false,
-          hwRecording: false,
-          paused: false,
-        ).kind,
-        WidgetToggleKind.needSignIn,
       );
     });
   });

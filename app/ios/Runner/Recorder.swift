@@ -247,9 +247,11 @@ enum Recorder {
         }
         defaults.set(a["name"] as? String, forKey: "bleName")
         defaults.set(a["address"] as? String, forKey: "bleId")
+        defaults.set("ble", forKey: "source")
         defaults.set(true, forKey: "bindPending")
         defaults.set(a["force"] as? Bool ?? false, forKey: "bindForce")  // the recorder then forgets its other phones
         for k in ["bleKicked", "bleModel", "bleFw"] { defaults.removeObject(forKey: k) }
+        syncWidgetRecordingState(feedback: nil)
         result(nil)
       case "commandLog":
         let fields = a["fields"] as? [String: Any] ?? [:]
@@ -287,6 +289,7 @@ enum Recorder {
           let name = defaults.string(forKey: "bleName")
           // first: the link must not reconnect when the recorder drops it
           for k in ["bleName", "bleId", "bleModel", "bleFw", "bindPending", "bindForce", "bleKicked"] { defaults.removeObject(forKey: k) }
+          defaults.set("mic", forKey: "source")
           if let name {  // its backlog no longer comes from here, nor a fast transfer it was in
             for k in ["hold", "wifiAt"] { defaults.removeObject(forKey: "\(k):\(Ble.tag(name))") }
           }
@@ -369,6 +372,12 @@ enum Recorder {
       case "clearWidgetSnapshot":
         WidgetSharedStore.clear()
         WidgetCenter.shared.reloadAllTimelines()
+        result(nil)
+      case "source":
+        if let src = a["source"] as? String, (src == "mic" || src == "ble") {
+          defaults.set(src, forKey: "source")
+          syncWidgetRecordingState(feedback: nil)
+        }
         result(nil)
       case "pushTokens":
         if #available(iOS 17.0, *) { result(Glance.cachedPushTokens()) } else { result([]) }
@@ -468,7 +477,12 @@ enum Recorder {
 
   /// Syncs the native recording state into the shared WidgetKit snapshot (preserving cached conversations
   /// for the active account) and reloads timelines. Signed-out state immediately clears the store.
-  static func syncWidgetRecordingState(feedback: String?) {
+  /// If `expectedEpoch` is provided and no longer matches `WidgetSharedStore.currentEpoch()`, the stale
+  /// async callback is dropped without overwriting a post-logout cleared store.
+  static func syncWidgetRecordingState(feedback: String?, expectedEpoch: UInt64? = nil) {
+    if let expected = expectedEpoch, expected != WidgetSharedStore.currentEpoch() {
+      return
+    }
     guard hasCredentials else {
       WidgetSharedStore.clear()
       WidgetCenter.shared.reloadAllTimelines()
@@ -477,8 +491,12 @@ enum Recorder {
     var snap = WidgetSharedStore.load()
     let nowMs = now()
     let st = status()
-    let savedSource = defaults.string(forKey: "source") ?? (st["source"] as? String) ?? "mic"
-    let ble = savedSource == "ble"
+    let resolvedSource = WidgetToggleEvaluator.resolveSource(
+      prefsSource: defaults.string(forKey: "source"),
+      snapshotSource: snap.signedIn ? snap.source : nil,
+      activeSource: st["source"] as? String
+    ) ?? "mic"
+    let ble = resolvedSource == "ble"
     let connected = ble && (st["connected"] as? Bool == true)
     let running = st["running"] as? Bool == true
     let hw = st["hw"] as? [String: Any] ?? [:]
@@ -505,7 +523,7 @@ enum Recorder {
 
     let todayS = RecordingToday.seconds(now: nowMs, queue: dir, archive: archiveURL(), prefs: defaults)
     if !snap.signedIn {
-      snap = WidgetSnapshot(signedIn: true, updatedAtMs: nowMs, recordingState: recState,
+      snap = WidgetSnapshot(signedIn: true, updatedAtMs: 0, recordingState: recState,
                             source: ble ? "ble" : "mic", deviceKind: !ble ? "mic" : (isBean ? "bean" : "lr"),
                             deviceName: boundName, connected: connected, todaySeconds: todayS)
     } else {
@@ -515,7 +533,6 @@ enum Recorder {
       snap.deviceName = boundName
       snap.connected = connected
       snap.todaySeconds = max(snap.todaySeconds, todayS)
-      if snap.updatedAtMs <= 0 { snap.updatedAtMs = nowMs }
     }
     if let feedback {
       snap.actionFeedback = feedback
@@ -524,17 +541,20 @@ enum Recorder {
       snap.actionFeedback = nil
       snap.actionFeedbackAtMs = 0
     }
-    WidgetSharedStore.save(snapshot: snap)
-    WidgetCenter.shared.reloadAllTimelines()
+    if WidgetSharedStore.save(snapshot: snap, expectedEpoch: expectedEpoch) {
+      WidgetCenter.shared.reloadAllTimelines()
+    }
   }
 
-  /// Handles interactive Start/Stop from iOS 17+ Home Screen widgets inside the host app process.
-  /// Strictly obeys SU-1709: a disconnected bean or LR recorder NEVER falls back to phone mic.
+  /// Handles interactive Start/Stop/Resume from iOS 17+ Home Screen widgets inside the host app process.
+  /// Fail-closed toggle: a disconnected bean, LR recorder, or unknown source NEVER falls back to phone mic.
   static func handleWidgetToggle() async {
     await MainActor.run {
+      let epoch = WidgetSharedStore.currentEpoch()
       let nowMs = now()
       let st = status()
-      let savedSource = defaults.string(forKey: "source") ?? (st["source"] as? String) ?? "mic"
+      let existingSnap = WidgetSharedStore.load()
+      let prefsSource = defaults.string(forKey: "source")
       let boundName = (st["tag"] as? String) ?? defaults.string(forKey: "bleName")
       let connected = st["connected"] as? Bool == true
       let running = st["running"] as? Bool == true
@@ -544,27 +564,29 @@ enum Recorder {
       let paused = connected && pausedUntil > nowMs
       let plan = WidgetToggleEvaluator.evaluate(
         signedIn: hasCredentials,
-        source: savedSource,
+        source: prefsSource,
         boundName: boundName,
         connected: connected,
         running: running,
         hwRecording: hwRecording,
-        paused: paused
+        paused: paused,
+        snapshotSource: existingSnap.signedIn ? existingSnap.source : nil,
+        activeSource: st["source"] as? String
       )
       switch plan {
       case .needSignIn:
-        syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "notSignedIn"))
+        syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "notSignedIn"), expectedEpoch: epoch)
       case .reject(let code):
-        syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: code))
+        syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: code), expectedEpoch: epoch)
       case .stopMic:
         stop()
       case .startMic:
         guard AVAudioSession.sharedInstance().recordPermission == .granted else {
-          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "noMicPermission"))
+          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "noMicPermission"), expectedEpoch: epoch)
           return
         }
         guard let target = queue.target else {
-          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "notSignedIn"))
+          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "notSignedIn"), expectedEpoch: epoch)
           return
         }
         let values: [String: Any] = [
@@ -578,33 +600,41 @@ enum Recorder {
           "background": max(1, defaults.integer(forKey: "background")),
         ]
         if start(values) != nil {
-          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "openAppToStart"))
+          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "openAppToStart"), expectedEpoch: epoch)
         }
       case .beanStart:
         guard let b = bean, b.connected else {
-          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "beanNotConnected"))
+          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "beanNotConnected"), expectedEpoch: epoch)
           return
         }
         _ = b.control(.start) { _ in
-          DispatchQueue.main.async { syncWidgetRecordingState(feedback: nil) }
+          DispatchQueue.main.async { syncWidgetRecordingState(feedback: nil, expectedEpoch: epoch) }
         }
       case .beanStop:
         guard let b = bean, b.connected else {
-          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "beanNotConnected"))
+          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "beanNotConnected"), expectedEpoch: epoch)
           return
         }
         _ = b.control(.stop) { _ in
-          DispatchQueue.main.async { syncWidgetRecordingState(feedback: nil) }
+          DispatchQueue.main.async { syncWidgetRecordingState(feedback: nil, expectedEpoch: epoch) }
+        }
+      case .beanResume:
+        guard let b = bean, b.connected else {
+          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "beanNotConnected"), expectedEpoch: epoch)
+          return
+        }
+        _ = b.control(.resume) { _ in
+          DispatchQueue.main.async { syncWidgetRecordingState(feedback: nil, expectedEpoch: epoch) }
         }
       case .bleStartLink:
         relink()
-        syncWidgetRecordingState(feedback: nil)
+        syncWidgetRecordingState(feedback: nil, expectedEpoch: epoch)
       case .blePause:
         _ = pause(300)
-        syncWidgetRecordingState(feedback: nil)
+        syncWidgetRecordingState(feedback: nil, expectedEpoch: epoch)
       case .bleResume:
         _ = pause(0)
-        syncWidgetRecordingState(feedback: nil)
+        syncWidgetRecordingState(feedback: nil, expectedEpoch: epoch)
       }
     }
   }

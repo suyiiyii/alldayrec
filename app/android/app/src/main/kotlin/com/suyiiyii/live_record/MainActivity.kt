@@ -302,7 +302,9 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(null)
                 }
-                "status" -> RecordingAccount.chunks(this).let { result.success(RecorderService.status(it) + ("oldestQueued" to Uploader.oldestQueued(it))) }
+                "status" -> RecordingAccount.chunks(this).let {
+                    result.success(RecorderService.status(it, RecordingAccount.prefs(this)) + ("oldestQueued" to Uploader.oldestQueued(it)))
+                }
                 "progress" -> {  // the device page's 0.05 s poll from the tap to the fast transfer's end: status() lists the upload queue
                     val b = RecorderService.bean; val step = b?.wifiStep
                     result.success(mapOf("wifi" to (step != null && step["step"] != "done"), "wifiStep" to step, "wifiNote" to b?.wifiNote,
@@ -437,11 +439,13 @@ class MainActivity : FlutterActivity() {
                     if (d.bondState == BluetoothDevice.BOND_BONDED && !Bean.isBean(call.argument<String>("name"))) Ble.removeBond(d)
                     val p = RecordingAccount.prefs(this)
                     val e = p.edit().putString("bleName", call.argument<String>("name"))
-                        .putString("bleAddress", addr).putBoolean("bindPending", true).putBoolean("bindForce", call.argument<Boolean>("force")!!)
+                        .putString("bleAddress", addr).putString("source", "ble")
+                        .putBoolean("bindPending", true).putBoolean("bindForce", call.argument<Boolean>("force")!!)
                         .remove("bleKicked").remove("bleBoot").remove("bleModel").remove("bleFw")
                     // the one bound before: its backlog no longer comes from here (Dart: releaseHold)
                     p.getString("bleName", null)?.takeIf { it != call.argument<String>("name") }?.let { e.remove("hold:${Ble.tag(it)}") }
-                    e.apply()
+                    e.commit()
+                    AllDayRecWidgetUpdater.syncNativeState(this, null)
                     result.success(null)
                 }
                 "commandLog" -> {
@@ -483,7 +487,7 @@ class MainActivity : FlutterActivity() {
                         val addr = p.getString("bleAddress", null); val name = p.getString("bleName", null)
                         // first: the link must not reconnect when the recorder drops it
                         val e = p.edit().remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleModel").remove("bleFw").remove("bindPending")
-                            .remove("bindForce").remove("bleKicked")
+                            .remove("bindForce").remove("bleKicked").putString("source", "mic")
                         name?.let { e.remove("hold:${Ble.tag(it)}").remove("wifiAt:${Ble.tag(it)}") }  // its backlog no longer comes from here, nor a fast transfer it was in
                         e.commit()
                         val forgot = link?.forgetAll() ?: false
@@ -558,13 +562,25 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "widgetSnapshot" -> {
-                    WidgetSnapshotStore.save(this, call.argument<String>("json"))
-                    AllDayRecWidgetUpdater.refreshAll(this)
+                    val epoch = RecordingAccount.epoch(this)
+                    if (RecordingAccount.scope(this) != QueueIdentity.OFF &&
+                        WidgetSnapshotStore.save(this, call.argument<String>("json"), expectedAccountEpoch = epoch)
+                    ) {
+                        AllDayRecWidgetUpdater.refreshAll(this)
+                    }
                     result.success(null)
                 }
                 "clearWidgetSnapshot" -> {
                     WidgetSnapshotStore.clear(this)
                     AllDayRecWidgetUpdater.refreshAll(this)
+                    result.success(null)
+                }
+                "source" -> {
+                    val src = call.argument<String>("source")
+                    if (src == "mic" || src == "ble") {
+                        RecordingAccount.prefs(this).edit().putString("source", src).commit()
+                        AllDayRecWidgetUpdater.syncNativeState(this, null)
+                    }
                     result.success(null)
                 }
                 "pushTokens" -> result.success(LiveSummaryPushReceiver.cachedTokens(this))
