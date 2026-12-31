@@ -28,7 +28,7 @@ alldayrec = "alldayrec.__main__:main"  # as python -m alldayrec; --infer: the he
 
 [project.urls]
 Homepage = "https://github.com/suyiiyii/alldayrec"
-Documentation = "https://suyiiyii.github.io/alldayrec/"
+Documentation = "https://alldayrec.suyiiyii.top/"
 
 [build-system]
 requires = ["hatchling"]

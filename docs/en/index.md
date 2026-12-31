@@ -17,6 +17,9 @@ hero:
       link: /demo/
       target: _self
     - theme: alt
+      text: Start here
+      link: /en/start
+    - theme: alt
       text: Quickstart
       link: /en/tutorial/first-run
     - theme: alt
@@ -79,6 +82,7 @@ features:
 
 ## Docs
 
+- [Start here](./start.md): install with the graphical launcher or an AI agent, add an API key, connect your phone and record your first conversation.
 - [Tutorials](./tutorial/first-run.md): start from scratch, run the server, and see your first transcribed sentence in the web UI.
 - [How-to guides](./how-to/run-uvx.md): deploy with uvx, Docker, or source; install and pair the phone app; bind a recorder; import audio; switch ASR engines; connect MCP; add tenants; back up and upgrade.
 - [Reference](./reference/configuration.md): configuration, HTTP API, MCP tools, the `lr.py` CLI, web pages and app settings, data layout, model files, hardware, and app privacy policy.

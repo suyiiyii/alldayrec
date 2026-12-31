@@ -742,11 +742,11 @@ class AppLocalizationsZh extends AppLocalizations {
   String get setupGuide => '搭建教程';
 
   @override
-  String get demoUrl => 'https://alldayrec.99.suyiiyii.top/demo/';
+  String get demoUrl => 'https://alldayrec.suyiiyii.top/demo/';
 
   @override
   String get setupGuideUrl =>
-      'https://alldayrec.99.suyiiyii.top/tutorial/first-run.html';
+      'https://alldayrec.suyiiyii.top/tutorial/first-run.html';
 
   @override
   String get deviceName => '设备名';
@@ -1495,7 +1495,7 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get privacyPolicyUrl =>
-      'https://alldayrec.99.suyiiyii.top/reference/app-privacy.html';
+      'https://alldayrec.suyiiyii.top/reference/app-privacy.html';
 
   @override
   String get micDisclosureTitle => '麦克风权限';

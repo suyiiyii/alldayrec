@@ -17,6 +17,9 @@ hero:
       link: /demo/
       target: _self
     - theme: alt
+      text: 新手入门
+      link: /start
+    - theme: alt
       text: 快速开始
       link: /tutorial/first-run
     - theme: alt
@@ -79,6 +82,7 @@ features:
 
 ## 文档导航
 
+- [新手入门](./start.md)：用图形启动器或 AI Agent 装好，填入 API Key，连接手机，录下第一段对话。
 - [教程](./tutorial/first-run.md)：从零开始跑起服务器，在网页上看到第一句转写。
 - [操作指南](./how-to/run-uvx.md)：uvx / Docker / 源码部署、安装并连接 App、绑定录音设备、导入录音、更换 ASR、接入 MCP、多租户、备份与升级。
 - [参考](./reference/configuration.md)：配置项、HTTP API、MCP 工具、命令行 `lr.py`、网页与 App、数据目录、模型文件、硬件与隐私政策。

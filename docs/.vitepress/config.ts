@@ -26,7 +26,14 @@ const group = (text: string, items: Item[]): DefaultTheme.SidebarItem => ({
 
 // one page tree for both languages: [zh title, en title, path]
 const SECTIONS: [zh: string, en: string, pages: [string, string, string][]][] = [
-  ["教程", "Tutorials", [["第一次跑起来", "Your first transcript", "tutorial/first-run"]]],
+  [
+    "入门",
+    "Getting started",
+    [
+      ["新手入门", "Start here", "start"],
+      ["第一次跑起来", "Your first transcript", "tutorial/first-run"],
+    ],
+  ],
   [
     "操作指南",
     "How-to guides",

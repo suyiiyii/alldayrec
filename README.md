@@ -24,12 +24,13 @@
 </p>
 
 <p>
-  <a href="https://suyiiyii.github.io/alldayrec/demo/">在线体验</a> ·
-  <a href="https://suyiiyii.github.io/alldayrec/">文档站</a> ·
+  <a href="https://alldayrec.suyiiyii.top/demo/">在线体验</a> ·
+  <a href="https://alldayrec.suyiiyii.top/">文档站</a> ·
+  <a href="https://alldayrec.suyiiyii.top/start.html">新手入门</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#系统架构与演进">系统架构</a> ·
   <a href="#硬件">开源硬件</a> ·
-  <a href="https://suyiiyii.github.io/alldayrec/SKILL.md">让 AI Agent 帮你部署（SKILL.md）</a>
+  <a href="https://alldayrec.suyiiyii.top/SKILL.md">让 AI Agent 帮你部署（SKILL.md）</a>
 </p>
 
 <br>
@@ -59,7 +60,7 @@ AllDayRec（全天录）是一套运行在你自己服务器上的全天录音�
 
 | 模块 | 核心能力 |
 |---|---|
-| **多端采集与客户端** | iPhone（[App Store](https://apps.apple.com/app/id6838781769)）、Android（[Google Play](https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec) / [GitHub Releases APK](https://github.com/suyiiyii/alldayrec/releases)）、浏览器 `/record` 页与[已有录音批量导入](https://suyiiyii.github.io/alldayrec/how-to/import-recordings.html)。支持 iOS 锁屏实时活动与灵动岛（含 OTA 进度）、查找附近录音设备（闪灯 / 蜂鸣器响铃 / 自定义别名）、20% 低电量 OTA 保护与 USB 调试接口。 |
+| **多端采集与客户端** | iPhone（[App Store](https://apps.apple.com/app/id6838781769)）、Android（[Google Play](https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec) / [GitHub Releases APK](https://github.com/suyiiyii/alldayrec/releases)）、浏览器 `/record` 页与[已有录音批量导入](https://alldayrec.suyiiyii.top/how-to/import-recordings.html)。支持 iOS 锁屏实时活动与灵动岛（含 OTA 进度）、查找附近录音设备（闪灯 / 蜂鸣器响铃 / 自定义别名）、20% 低电量 OTA 保护与 USB 调试接口。 |
 | **两层转写与本地声纹** | 本机进程内运行 FireRed 流式 VAD 与 ReDimNet2 声纹模型（纯 NumPy 聚类，支持拆分至独立 `alldayrec --infer` 计算节点）。云端定稿支持 **阿里云百炼千问**、**火山引擎豆包 Seed-ASR 2.0**、**阶跃星辰**、**AssemblyAI Universal-2**，也可设置 `ENGINE=local` 纯本地 sherpa-onnx 转写；页面打开时几秒内输出流式初稿字幕。 |
 | **L1 + S1 + L2 分层记忆** | 底层 L1 严格线性硬切保留原始时间结构；可选 **S1 语义哨兵与 Curator Agent** 自动抽离嵌入会议的独立插播电话；可选 **L2 `Episode` 同场聚合** 将被打断或短暂离席后续接的多段会话折叠为单张逻辑卡片，生成统一摘要、跨段去重待办与可点击插播分隔条，支持一键无损拆回。 |
 | **说话人认人与 `persona_v2`** | 自动识别「我」与已命名人物，支持语音证据回听确认、别名合并与外放/广播媒体折叠；可选 **`persona_v2`** 仅以人物本人经声纹验证的原句作为证据生成人物侧写（事实、特征、近期动态、他人提及与未结事项），每条附原句时间锚点，源对话改动后自动失效重算。 |
@@ -96,11 +97,11 @@ AllDayRec（全天录）是一套运行在你自己服务器上的全天录音�
 3. **推理与鉴权解耦**：声纹聚类移除重依赖改用纯 NumPy，重模型可独立部署为 `alldayrec --infer` 节点；服务端新增动态租户热挂载/卸载与可插拔 `AuthProvider` 接口，方便二次集成与多用户隔离运行。
 4. **检索与 Agent 接入升级**：内置 SQLite FTS5 二元组检索与 `transcript_at` / `grep` 上下文窗口原语；可撤销 `/mcp/k/<secret>` 链接严格限定仅访问 `/mcp`、默认只读且全链路剥离凭证日志。
 
-完整数据流说明见[架构与数据流](https://suyiiyii.github.io/alldayrec/explanation/architecture.html)与[领域模型](https://suyiiyii.github.io/alldayrec/explanation/domain-model.html)。
+完整数据流说明见[架构与数据流](https://alldayrec.suyiiyii.top/explanation/architecture.html)与[领域模型](https://alldayrec.suyiiyii.top/explanation/domain-model.html)。
 
 ## 快速开始
 
-默认配置使用一把[阿里云百炼（DashScope）](https://bailian.console.aliyun.com/)北京区 API key（语音识别和大模型可共用），也可更换为 AssemblyAI Universal-2、豆包、阶跃星辰、任意 OpenAI 兼容模型或纯本地 `ENGINE=local`（见[更换语音识别引擎](https://suyiiyii.github.io/alldayrec/how-to/change-asr-engine.html)）。以下三种部署方式任选其一：
+默认配置使用一把[阿里云百炼（DashScope）](https://bailian.console.aliyun.com/)北京区 API key（语音识别和大模型可共用），也可更换为 AssemblyAI Universal-2、豆包、阶跃星辰、任意 OpenAI 兼容模型或纯本地 `ENGINE=local`（见[更换语音识别引擎](https://alldayrec.suyiiyii.top/how-to/change-asr-engine.html)）。以下三种部署方式任选其一：
 
 ### 1. 用 `uvx` 运行（最快）
 
@@ -119,7 +120,7 @@ LLM_MODEL=qwen-plus
 uvx --env-file .env alldayrec
 ```
 
-pip 安装、数据目录与公网连接见[用 uvx 或 pip 运行](https://suyiiyii.github.io/alldayrec/how-to/run-uvx.html)。
+pip 安装、数据目录与公网连接见[用 uvx 或 pip 运行](https://alldayrec.suyiiyii.top/how-to/run-uvx.html)。
 
 ### 2. 用 Docker Compose 部署
 
@@ -130,7 +131,7 @@ mkdir -p data && echo '[{"id": "main", "token": "'$(openssl rand -hex 16)'", "da
 docker compose up -d && docker compose logs -f
 ```
 
-打开 `http://<服务器 IP>:8770/?token=<你的 token>`（token 在 `data/tenants.json` 中）。端口、对象存储、独立推理节点与 HTTPS 反向代理见[用 Docker 部署](https://suyiiyii.github.io/alldayrec/how-to/deploy-docker.html)。
+打开 `http://<服务器 IP>:8770/?token=<你的 token>`（token 在 `data/tenants.json` 中）。端口、对象存储、独立推理节点与 HTTPS 反向代理见[用 Docker 部署](https://alldayrec.suyiiyii.top/how-to/deploy-docker.html)。
 
 ### 3. 从源码运行
 
@@ -142,7 +143,7 @@ git clone https://github.com/suyiiyii/alldayrec && cd alldayrec && cp .env.examp
 cd server && uv sync && set -a && . ../.env && set +a && uv run alldayrec
 ```
 
-详见[从源码运行](https://suyiiyii.github.io/alldayrec/how-to/deploy-without-docker.html)。
+详见[从源码运行](https://alldayrec.suyiiyii.top/how-to/deploy-without-docker.html)。
 
 ### 连接客户端开始录音
 
@@ -150,7 +151,7 @@ cd server && uv sync && set -a && . ../.env && set +a && uv run alldayrec
 - **Android**：从 [Google Play](https://play.google.com/store/apps/details?id=com.segmentharbor.alldayrec) 安装，或下载 [GitHub Releases](https://github.com/suyiiyii/alldayrec/releases) 最新 `apk-v*` 安装包。
 - **浏览器**：直接打开服务端 `/record` 页录音，或在 `/import` 页批量导入已有音频文件。
 
-打开网页「连接手机」页扫描二维码即可完成服务端配对；详细步骤见[安装并连接手机 App](https://suyiiyii.github.io/alldayrec/how-to/install-app.html)与[让手机连上服务器](https://suyiiyii.github.io/alldayrec/how-to/remote-access.html)。
+打开网页「连接手机」页扫描二维码即可完成服务端配对；详细步骤见[安装并连接手机 App](https://alldayrec.suyiiyii.top/how-to/install-app.html)与[让手机连上服务器](https://alldayrec.suyiiyii.top/how-to/remote-access.html)。
 
 多台设备同时录音时，服务器分别转写每台设备的音频。离线补传也按各自的录音时间处理，使用付费转写服务时每路都可能产生费用。
 
@@ -158,9 +159,9 @@ cd server && uv sync && set -a && . ../.env && set +a && uv run alldayrec
 
 想全天佩戴，可以接这几种录音设备：
 
-- **开源录音设备**：自己做的 `LR-X1`（Seeed XIAO nRF52840 Sense，板载麦克风）或 `LR-P3`（Pro Micro nRF52840，nice!nano V2 兼容版，飞线手焊并装进 3D 打印外壳）。一直往存储卡里录，连上手机就同步；在 App 里可以查找附近的设备、让它闪灯或响铃（带蜂鸣器的机型），并设置别名。零件、接线和外壳：[录音设备硬件](https://suyiiyii.github.io/alldayrec/reference/hardware.html)、[`hardware/lr-p3/`](hardware/lr-p3/README.md)、[`firmware/devkit/`](firmware/devkit/README.md)。
+- **开源录音设备**：自己做的 `LR-X1`（Seeed XIAO nRF52840 Sense，板载麦克风）或 `LR-P3`（Pro Micro nRF52840，nice!nano V2 兼容版，飞线手焊并装进 3D 打印外壳）。一直往存储卡里录，连上手机就同步；在 App 里可以查找附近的设备、让它闪灯或响铃（带蜂鸣器的机型），并设置别名。零件、接线和外壳：[录音设备硬件](https://alldayrec.suyiiyii.top/reference/hardware.html)、[`hardware/lr-p3/`](hardware/lr-p3/README.md)、[`firmware/devkit/`](firmware/devkit/README.md)。
 - **更小的卡片式录音设备（开发中）**：自研板卡，板载存储、蜂鸣器和按键；固件已支持同系列自研录音板卡。完成首板实测后会在 Releases 和文档里公布型号、零件与复刻说明。
-- **[安克录音豆（D3200）](https://suyiiyii.github.io/alldayrec/how-to/bind-recorder.html#安克录音豆)**：在 iPhone 或安卓 App 的「添加录音设备」里直接连接。
+- **[安克录音豆（D3200）](https://alldayrec.suyiiyii.top/how-to/bind-recorder.html#安克录音豆)**：在 iPhone 或安卓 App 的「添加录音设备」里直接连接。
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/suyiiyii/alldayrec/assets/hardware/lr-p3/renders/p3-assembled-4view.png" width="380" alt="LR-P3 开源手焊录音设备四视图">
@@ -168,21 +169,22 @@ cd server && uv sync && set -a && . ../.env && set +a && uv run alldayrec
 
 ## 文档导航
 
-完整中英文文档站：[suyiiyii.github.io/alldayrec](https://suyiiyii.github.io/alldayrec/)
+完整中英文文档站：[alldayrec.suyiiyii.top](https://alldayrec.suyiiyii.top/)
 
-- [教程](https://suyiiyii.github.io/alldayrec/tutorial/first-run.html)：从零跑通第一句转写与第一张摘要卡片。
-- [操作指南](https://suyiiyii.github.io/alldayrec/how-to/run-uvx.html)：自部署、手机配对、绑定录音设备、导入音频、接入 MCP、多租户、备份与升级。
-- [参考手册](https://suyiiyii.github.io/alldayrec/reference/configuration.html)：环境变量、HTTP API、MCP 工具、CLI、数据目录、模型文件与硬件资料。
-- [原理与说明](https://suyiiyii.github.io/alldayrec/explanation/intro.html)：产品定位、架构与数据流、隐私与数据去向、语音识别评测与[局限和路线图](https://suyiiyii.github.io/alldayrec/explanation/roadmap.html)。
+- [新手入门](https://alldayrec.suyiiyii.top/start.html)：用图形启动器或 AI Agent 装好，连接手机，录下第一段对话。
+- [教程](https://alldayrec.suyiiyii.top/tutorial/first-run.html)：从零跑通第一句转写与第一张摘要卡片。
+- [操作指南](https://alldayrec.suyiiyii.top/how-to/run-uvx.html)：自部署、手机配对、绑定录音设备、导入音频、接入 MCP、多租户、备份与升级。
+- [参考手册](https://alldayrec.suyiiyii.top/reference/configuration.html)：环境变量、HTTP API、MCP 工具、CLI、数据目录、模型文件与硬件资料。
+- [原理与说明](https://alldayrec.suyiiyii.top/explanation/intro.html)：产品定位、架构与数据流、隐私与数据去向、语音识别评测与[局限和路线图](https://alldayrec.suyiiyii.top/explanation/roadmap.html)。
 - 仓库设计原则：[产品原则](docs/PRODUCT.md) · [设计与工程品味](docs/DESIGN.md) · [安全边界与威胁模型](docs/SECURITY.md)。
 
 ## 参与贡献
 
-欢迎提交 [Issue](https://github.com/suyiiyii/alldayrec/issues) 与 PR。开发流程、测试分级与提交规范见[如何参与开发](https://suyiiyii.github.io/alldayrec/how-to/contribute.html)与 [CONTRIBUTING.md](CONTRIBUTING.md)。
+欢迎提交 [Issue](https://github.com/suyiiyii/alldayrec/issues) 与 PR。开发流程、测试分级与提交规范见[如何参与开发](https://alldayrec.suyiiyii.top/how-to/contribute.html)与 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 隐私与法律
 
-录音会记录周围他人的声音。请在使用前告知对话参与者，按当地法律要求取得必要同意（部分司法辖区要求所有参与方明示同意）。数据留在你自己的服务器上，音频与文本只会发送给你显式配置的语音识别与大模型服务商；完整数据去向见[隐私与数据去向](https://suyiiyii.github.io/alldayrec/explanation/privacy.html)。
+录音会记录周围他人的声音。请在使用前告知对话参与者，按当地法律要求取得必要同意（部分司法辖区要求所有参与方明示同意）。数据留在你自己的服务器上，音频与文本只会发送给你显式配置的语音识别与大模型服务商；完整数据去向见[隐私与数据去向](https://alldayrec.suyiiyii.top/explanation/privacy.html)。
 
 Anker、Soundcore 等第三方产品名称归各自权利人所有，本项目与它们没有隶属或合作关系。
 
