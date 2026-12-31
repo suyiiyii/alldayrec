@@ -9,7 +9,7 @@ This notice covers AllDayRec for iOS and Android connected to a self-hosted serv
 
 From 1.9.0, the app store versions connect only to self-hosted servers. They have no official cloud account and send no crash or diagnostic reports. They are published by the developer listed on the app store page, which also gives contact details. Earlier app store versions are covered by the privacy policy their publisher provided.
 
-These versions contain no ads, require no account with the open-source authors or the publisher, and perform no cross-app or cross-site tracking. Your recordings, voiceprints, transcripts, summaries, to-dos, people profiles, self-hosted server addresses, sign-in tokens, and server-side external API keys are never sent to the open-source authors or the publisher; all operational data goes only to the self-hosted server you configure or trust.
+These versions contain no ads, require no account with the open-source authors or the publisher, and perform no cross-app or cross-site tracking. Your recordings, voiceprints, transcripts, summaries, to-dos, people profiles, self-hosted server addresses, sign-in tokens, and server-side external API keys are never sent to the open-source authors or the publisher; apart from copies you explicitly save elsewhere, operational data goes to the self-hosted server you configure or trust.
 
 ## Self-hosted mode data flow
 
@@ -29,7 +29,7 @@ If you share an access link with an external AI assistant, that assistant can qu
 
 ### Local cache on the phone and switching servers
 
-The phone stores your self-hosted server address, sign-in token, and any recordings and logs waiting to upload; successful uploads leave the queue. “Keep recordings on the phone” in Settings is on by default and retains an extra audio copy on the device. Uninstalling or deleting the app clears local cache and pending uploads inside the app, but does not delete data already stored on your self-hosted server.
+The phone stores your self-hosted server address, sign-in token, and any recordings and logs waiting to upload; successful uploads leave the queue. Automatic cleanup never removes recordings awaiting server confirmation. Uninstalling or deleting the app clears local cache and pending uploads inside the app, but does not delete data already stored on your self-hosted server.
 
 When you change the server address, change the token, or scan a new sign-in QR code, pending recordings, pending logs, and an ongoing recording may be routed to the new server or account. Logs can include device names, an installation identifier, and operational status. Stop recording and wait for uploads to finish before switching; if uploads remain pending, continue only if the new recipient is authorized to receive them.
 
@@ -41,7 +41,9 @@ The app's own logs go only to the server you connect to, so that you can look in
 
 ## Local copies, retention, and deletion
 
-“Keep recordings on the phone” is enabled by default. On iOS, extra local copies are stored in Files › On My iPhone › AllDayRec › recordings. On Android, they are stored in the `recordings` folder within app-specific storage. Turning this setting off does not delete existing local copies or records already on your server.
+In Settings, “Keep recordings on the phone” defaults to 3 days from server confirmation. Choose Off, 3 days, 30 days or Forever. The app periodically removes expired copies while running. Off stays off on upgrade and affects future confirmations only. Existing users who kept copies choose before cleanup. Older copies get at least the selected period from that choice.
+
+The app does not use iCloud Drive by default. If you choose iCloud Drive or another location in iOS Files or select a folder on Android, new confirmed copies stay only there. Your provider may sync them under its own privacy and storage rules. The app never cleans that folder. If saving fails, the app keeps the copies internally. Choose a writable folder in Settings and retry. Audio the server cannot decode stays separately in the app.
 
 When paired with an optional recorder hardware device (recorder bean), the app attempts to delete each file from the device after the server confirms complete receipt. If confirmation or deletion fails, the file may remain on the recorder.
 

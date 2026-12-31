@@ -80,7 +80,7 @@ If you record offline on account A and switch to B, B can upload only its own re
 
 | Setting | Description |
 |---|---|
-| Keep recordings on the phone | Keeps dated copies after upload. On iOS, look under Files › On My iPhone › AllDayRec › recordings in the account folder. On Android, look in the account’s `recordings` folder under `Android/data/com.suyiiyii.alldayrec/files/accounts/`. Existing copies stay in their original recordings folder. |
+| Keep recordings on the phone | Keep copies for 3 days after server confirmation by default, or choose Off, 30 days or Forever. Choose a folder (including iCloud Drive) to keep copies only there indefinitely. Failed exports stay in the app for retry. Default locations follow. On iOS, look under Files › On My iPhone › AllDayRec › recordings in the account folder. On Android, look in the account’s `recordings` folder under `Android/data/com.suyiiyii.alldayrec/files/accounts/`. Existing copies stay in their original recordings folder. |
 | 网页与 AI 摘要语言 (Web and AI summary language) | The language of the web pages and of what the LLM writes, the same setting as **Language** on the web Me page |
 | 锁屏显示对话内容 (Show conversations on the lock screen) | Whether the lock screen shows what is being said |
 | 热词和术语, 接入 AI (Terms, Connect AI) | The web pages `/terms` and `/connect` |
@@ -91,7 +91,7 @@ If you record offline on account A and switch to B, B can upload only its own re
 | 高级 › 手机录音参数 › 设备名 (Advanced › Phone recording details › Device name) | Read-only, taken from the phone name in the system settings; a Bluetooth recorder's audio is uploaded under the recorder's own name |
 | 高级 › 手机录音参数 › 切片长度（服务端下发） (Advanced › Phone recording details › Piece length, set by the server) | Read-only: seconds of audio per piece in the foreground and in the background (and with the screen off on Android), set by the server's `SLICE_*` variables |
 
-A switch takes effect at once (Keep recordings on the phone, changed while recording, from the next recording on); one that cannot be saved goes back and says so. When you build your own iOS store version, name its App Store page with `--dart-define=LR_IOS_STORE_URL=https://apps.apple.com/app/id<your app ID>`; without it there is no button.
+A switch takes effect at once; one that cannot be saved goes back and says so. When you build your own iOS store version, name its App Store page with `--dart-define=LR_IOS_STORE_URL=https://apps.apple.com/app/id<your app ID>`; without it there is no button.
 
 ### Capture gain and what is reported
 
