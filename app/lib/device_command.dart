@@ -39,7 +39,6 @@ class DeviceCommands {
     final silent = args['kind'] == 'silent';
     var length = 0, replyLength = 0;
     String? error, message;
-    var uncertain = false;
     final acquired = !_busy;
     if (acquired) _busy = true;
     try {
@@ -87,16 +86,28 @@ class DeviceCommands {
         await prefs.setStringList(key, ids);
         throw PlatformException(code: 'untrusted_origin');
       }
-      uncertain = true;
       final ms = timeout.clamp(1000, 30000);
-      final reply = await Recorder.deviceCommand(device, op, bytes, expect, ms)
-          .timeout(Duration(milliseconds: ms + 500));
+      final List<int>? reply;
+      try {
+        reply = await Recorder.deviceCommand(device, op, bytes, expect, ms)
+            .timeout(Duration(milliseconds: ms + 500));
+      } on PlatformException catch (e) {
+        // Only release ids for guaranteed pre-write failures. A disconnect
+        // while awaiting a notification can still mean the board acted.
+        if (const {'busy', 'device_not_connected', 'device_not_supported', 'invalid_params',
+            'expired_before_write', 'opcode_forbidden'}.contains(e.code)) {
+          await prefs.setStringList(key, ids);
+        }
+        throw PlatformException(code: switch (e.code) {
+          'reply_disconnected' => 'device_not_connected', 'reply_oversize' => 'invalid_params',
+          'expired_before_write' => 'timeout', _ => e.code,
+        });
+      }
       replyLength = reply?.length ?? 0;
       if (expect && (reply == null || reply.isEmpty || reply.first != (op | 0x80) || replyLength > 244)) {
         throw PlatformException(code: 'io_error');
       }
       await remember(id);
-      uncertain = false;
       return {'command_id': id, 'device': device, 'op': op, 'reply_b64': expect ? base64Encode(reply!) : null,
         'deduplicated': false, 'duration_ms': watch.elapsedMilliseconds};
     } catch (e) {
@@ -113,7 +124,6 @@ class DeviceCommands {
       final outcome = switch (error) {
         null => 'ok', 'opcode_forbidden' => 'rejected_opcode', 'device_not_connected' => 'not_connected',
         'device_not_supported' => 'not_supported', 'duplicate_command' => 'duplicate',
-        'timeout' when uncertain => 'sent_unknown',
         'timeout' || 'busy' || 'cancelled' => error, _ => 'error',
       };
       Recorder.commandLog({

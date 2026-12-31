@@ -13,6 +13,8 @@ func check<T: Equatable>(_ got: T, _ want: T, _ what: String, line: Int = #line)
   if got != want { print("FAIL line \(line) \(what): got \(got), want \(want)"); exit(1) }
 }
 
+check(Store.fullNameConfirmed("LR-N6-2022", state: -1), false, "ambiguous short name")
+check(Store.fullNameConfirmed("LR-N6-2022-ABCD", state: 0), true, "scan response")
 check(Store.fullName("LR-N6-2022-ABCD"), true, "hyphenated board")
 check(Store.fullName("LR-N6--ABCD"), false, "empty model segment")
 check(Store.fullName("D3200-ABCD"), false, "bean")

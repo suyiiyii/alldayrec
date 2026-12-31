@@ -9,6 +9,9 @@ import 'recorder.dart';
 import 'recorder_status.dart';
 import 'settings.dart';
 
+bool canBindNearby(Map device) => device['fullNameConfirmed'] == true &&
+    RegExp(r'^(LR-[A-Z0-9]+(?:-[A-Z0-9]+)*|D3200)-[0-9A-F]{4}$').hasMatch(device['name']);
+
 /// The add-recorder page's rows after a scan (Recorder.nearby: the ones seen in the last 5 s, strongest first). A row
 /// keeps its place while the page is open, so the one under a finger is the one it pressed: one already listed is
 /// updated where it is (found by address, or by its full name: one name, one row), a new one goes to the end (the first
@@ -20,10 +23,14 @@ List<Map> mergeNearby(List<Map> rows, List scan) {
   for (final Map d in scan) {
     var i = out.indexWhere((r) => r['address'] == d['address']);
     // a name is the recorder's own (a bean's from its MAC): its address may change between scans
-    if (i < 0 && RegExp(r'^(LR-[A-Z0-9]+(?:-[A-Z0-9]+)*|D3200)-[0-9A-F]{4}$').hasMatch(d['name'])) i = out.indexWhere((r) => r['name'] == d['name']);
+    if (i < 0 && canBindNearby(d)) {
+      i = out.indexWhere((r) => canBindNearby(r) && r['name'] == d['name']);
+    }
     if (i < 0) {
       out.add({...d, 'missed': 0});
-    } else if (out[i]['missed'] != 0) {  // else this scan has it twice (one name, two addresses): the first, stronger, stays
+    } else if (canBindNearby(out[i]) && !canBindNearby(d)) {
+      out[i] = {...d, 'name': out[i]['name'], 'fullNameConfirmed': true, 'missed': 0, 'nearest': out[i]['nearest']};
+    } else if (out[i]['missed'] != 0 || !canBindNearby(out[i]) && canBindNearby(d)) {  // else this scan has it twice (one name, two addresses): the first, stronger, stays
       out[i] = {...d, 'missed': 0, 'nearest': out[i]['nearest']};
     }
   }
@@ -90,6 +97,7 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
   }
 
   Future<void> _bind(Map d, bool force) async {
+    if (!canBindNearby(d)) return;
     if (force) {
       final l = AppLocalizations.of(context);
       final ok = await showDialog<bool>(context: context, builder: (c) => AlertDialog(
@@ -180,7 +188,7 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
           if (d['nearest']) Padding(padding: const EdgeInsets.only(left: 8), child: Badge(label: Text(l.nearest), backgroundColor: cs.primary)),
         ]),
         subtitle: Text(d['gone'] ? what : [if (alias != null) name, what, near, advText(l, d), beanText(l, d)].where((s) => s.isNotEmpty).join(' · ')),
-        trailing: action,
+        trailing: canBindNearby(d) ? action : null,
       ),
     );
   }

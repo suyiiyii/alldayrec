@@ -92,6 +92,22 @@ object Ble {
 
     fun allowedCommand(op: Int, size: Int) = op in 0x40..0x5f && size in 0..240
 
+    // Android's deviceName combines AD 0x08 (shortened) and 0x09 (complete).
+    // Neither a cached name nor a matching address suffix proves the model is complete.
+    fun completeName(bytes: ByteArray?): String? {
+        if (bytes == null) return null
+        var pos = 0
+        while (pos < bytes.size) {
+            val len = bytes[pos].toInt() and 255
+            if (len == 0 || pos + len >= bytes.size) break
+            if (bytes[pos + 1].toInt() == 9) {
+                return String(bytes, pos + 2, len - 1, Charsets.US_ASCII).takeIf { fullName(it) }
+            }
+            pos += len + 1
+        }
+        return null
+    }
+
     fun fullName(r: ScanResult) = fullName(listOf(r.scanRecord?.deviceName, r.device.name), r.device.address)
 
     /** The name pieces carry and the server sees: safe in a file name (the web gateway cleans it the same way). */
@@ -195,22 +211,24 @@ object Ble {
 @SuppressLint("MissingPermission")
 class Nearby(private val ctx: Context) {
     private val events = DeviceLog.channel()
-    private class Seen(val address: String, val rssi: Int, val state: Int, val mv: Int, val card: Int, val busy: Boolean, val at: Long, val flags: Int = -1)
+    private class Seen(val name: String, val fullNameConfirmed: Boolean, val rssi: Int, val state: Int, val mv: Int, val card: Int, val busy: Boolean, val at: Long, val flags: Int = -1)
     private val seen = java.util.concurrent.ConcurrentHashMap<String, Seen>()
     private val devices = java.util.concurrent.ConcurrentHashMap<String, BluetoothDevice>()
     private val adapter = ctx.getSystemService(BluetoothManager::class.java).adapter
     private val scanner = adapter.bluetoothLeScanner
     private val cb = object : ScanCallback() {
         override fun onScanResult(type: Int, r: ScanResult) {
-            beanAdv(r)?.let { (n, flags) -> seen[n] = Seen(r.device.address, r.rssi, 0, -1, -1, !r.isConnectable, System.currentTimeMillis(), flags); return }
-            val name = Ble.fullName(r) ?: return
+            beanAdv(r)?.let { (n, flags) -> seen[r.device.address] = Seen(n, true, r.rssi, 0, -1, -1, !r.isConnectable, System.currentTimeMillis(), flags); return }
+            val old = seen[r.device.address]
+            val confirmed = Ble.completeName(r.scanRecord?.bytes) ?: old?.takeIf { it.fullNameConfirmed }?.name
+            val name = confirmed ?: Ble.fullName(r) ?: return
             // the state byte is in the scan response: a result without one keeps the last known; a non-connectable
             // advertisement is a recorder connected to another phone, scan response or not
-            val st = Ble.state(r).takeIf { it >= 0 } ?: seen[name]?.state ?: -1
-            val mv = Ble.extra(r, 1).takeIf { it >= 0 }?.times(20) ?: seen[name]?.mv ?: -1
-            val card = Ble.extra(r, 2).takeIf { it >= 0 } ?: seen[name]?.card ?: -1
+            val st = Ble.state(r).takeIf { it >= 0 } ?: old?.state ?: -1
+            val mv = Ble.extra(r, 1).takeIf { it >= 0 }?.times(20) ?: old?.mv ?: -1
+            val card = Ble.extra(r, 2).takeIf { it >= 0 } ?: old?.card ?: -1
             devices[r.device.address] = r.device
-            seen[name] = Seen(r.device.address, r.rssi, st, mv, card, !r.isConnectable, System.currentTimeMillis())
+            seen[r.device.address] = Seen(name, confirmed != null, r.rssi, st, mv, card, !r.isConnectable, System.currentTimeMillis())
         }
     }
 
@@ -225,7 +243,7 @@ class Nearby(private val ctx: Context) {
     fun identify(address: String, seconds: Int, name: String? = null): String? {
         val t0 = android.os.SystemClock.elapsedRealtime()
         val secInt = seconds.coerceIn(0, 60)
-        val target = name?.takeIf { it.isNotBlank() } ?: seen.entries.firstOrNull { it.value.address == address }?.key
+        val target = name?.takeIf { it.isNotBlank() } ?: seen[address]?.name
         var outErr: String? = null
         if (!adapter.isEnabled) {
             outErr = "bluetoothOff"
@@ -281,7 +299,7 @@ class Nearby(private val ctx: Context) {
 
     /** Seen in the last 5 s, nearest first. */
     fun list() = seen.entries.filter { System.currentTimeMillis() - it.value.at < 5000 }.sortedByDescending { it.value.rssi }
-        .map { (n, s) -> mapOf("name" to n, "address" to s.address, "rssi" to s.rssi, "state" to s.state, "mv" to s.mv, "card" to s.card, "busy" to s.busy, "flags" to s.flags) }
+        .map { (address, s) -> mapOf("name" to s.name, "fullNameConfirmed" to s.fullNameConfirmed, "address" to address, "rssi" to s.rssi, "state" to s.state, "mv" to s.mv, "card" to s.card, "busy" to s.busy, "flags" to s.flags) }
 }
 
 /** Finds the recorder by scanning for its service (always: the board's address is random static, and a device made
@@ -420,7 +438,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                 try {
                     when {
                         g !== bound || !ready() -> sent.complete("device_not_connected")
-                        left() <= 0 -> sent.complete("timeout")
+                        left() <= 0 -> sent.complete("expired_before_write")
                         payload.size + 1 > mtuBytes - 3 -> sent.complete("invalid_params")
                         else -> {
                             extensions.clear()
@@ -435,10 +453,10 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             while (left() > 0 && ready()) {
                 val frame = extensions.poll(minOf(left(), 200L), TimeUnit.MILLISECONDS) ?: continue
                 if (frame.firstOrNull() != (op or 0x80).toByte()) continue
-                if (frame.size > 244) return "invalid_params" to null
+                if (frame.size > 244) return "reply_oversize" to null
                 return null to frame
             }
-            return (if (ready()) "timeout" else "device_not_connected") to null
+            return (if (ready()) "timeout" else "reply_disconnected") to null
         } catch (_: java.util.concurrent.TimeoutException) {
             return "timeout" to null
         } finally {

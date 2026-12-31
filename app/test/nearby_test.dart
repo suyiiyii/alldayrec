@@ -4,7 +4,7 @@ import 'package:live_record/add_recorder_page.dart';
 
 // a scan entry as Recorder.nearby gives it; the native lists come strongest first
 Map rec(String name, int rssi, {String? address}) =>
-    {'name': name, 'address': address ?? name, 'rssi': rssi, 'state': 0, 'busy': false};
+    {'fullNameConfirmed': true, 'name': name, 'address': address ?? name, 'rssi': rssi, 'state': 0, 'busy': false};
 
 List<Map> scan(List<Map> rows, List<Map> found) => mergeNearby(rows, [...found]..sort((a, b) => b['rssi'] - a['rssi']));
 
@@ -14,6 +14,22 @@ String? nearest(List<Map> rows) => rows.where((r) => r['nearest']).firstOrNull?[
 
 void main() {
   const a = 'LR-P3-0A01', b = 'LR-P3-0B02', c = 'LR-X1-0C03', d = 'LR-P3-0D04';
+
+  test('an address-derived name cannot bind or merge, even if it looks complete', () {
+    Map short(String address, String name) => {...rec(name, -52, address: address), 'fullNameConfirmed': false};
+    final rows = scan([], [short('u1', 'LR-N6-2022'), short('u2', 'LR-N6-2022')]);
+    expect(rows.length, 2);
+    expect(rows.any(canBindNearby), isFalse);
+    expect(canBindNearby({'name': a}), isFalse);
+    expect(scan(rows, [rec('LR-N6-2022', -42, address: 'u3')]).length, 3);
+    final guess = short('u4', 'LR-N6-ABCD');
+    expect(canBindNearby(guess), isFalse);
+    final full = rec('LR-N6-2022-ABCD', -60, address: 'u4');
+    final upgraded = scan([], [guess, full]);
+    expect(names(upgraded), [full['name']]);
+    expect(canBindNearby(upgraded.single), isTrue);
+    expect(names(scan(upgraded, [guess])), [full['name']]);
+  });
 
   test('the first scan is strongest first, later scans move nothing', () {
     var rows = scan([], [rec(a, -70), rec(b, -50), rec(c, -60)]);

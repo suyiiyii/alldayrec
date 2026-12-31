@@ -24,6 +24,12 @@ enum Store {
     }
   }
 
+  // CoreBluetooth does not expose the AD name type. LR manufacturer data
+  // accompanies the full name in the scan response, unlike a bare shortened name.
+  static func fullNameConfirmed(_ name: String?, state: Int) -> Bool {
+    fullName(name) && state >= 0
+  }
+
   static func rawStatus(_ time: [UInt8], _ adv: Data?) -> [String: String] {
     var out = [String: String]()
     func add(_ key: String, _ bytes: Data, _ known: Int, _ limit: Int) {

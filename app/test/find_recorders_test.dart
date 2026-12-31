@@ -29,8 +29,8 @@ void main() {
     expect(isOwnRecorderName(name), isTrue);
     expect(isOwnRecorderName('LR-N6--ABCD'), isFalse);
     expect(isOwnRecorderName('LR-N6-'), isFalse);
-    final rows = mergeNearby([], [{'address': 'one', 'name': name, 'rssi': -60}]);
-    expect(mergeNearby(rows, [{'address': 'two', 'name': name, 'rssi': -55}]).single['address'], 'two');
+    final rows = mergeNearby([], [{'address': 'one', 'fullNameConfirmed': true, 'name': name, 'rssi': -60}]);
+    expect(mergeNearby(rows, [{'address': 'two', 'fullNameConfirmed': true, 'name': name, 'rssi': -55}]).single['address'], 'two');
   });
 
   test('RecorderAliases loads, saves, trims, clears, and handles bad JSON', () async {
