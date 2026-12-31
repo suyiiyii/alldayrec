@@ -206,7 +206,7 @@ object Ble {
     }
 }
 
-/** The add-recorder page's list: the recorders around and the state each advertises; Feishu recorder beans too
+/** The add-recorder page's list: the recorders around and the state each advertises; D3200 recorder beans too
  *  (BeanLink.kt), with the flags byte they advertise (a bean has no binding of ours to say: state 0). */
 @SuppressLint("MissingPermission")
 class Nearby(private val ctx: Context) {

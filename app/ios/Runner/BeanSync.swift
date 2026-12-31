@@ -416,7 +416,7 @@ final class BeanSync {
   static let reopens = 8
   static let dayTries = 10  // reads of a closed file that left it short before it waits a day (tried())
   static let paceMs: Int64 = 200  // between transfers (ws/soundcore: the SDK's 200 ms)
-  static let wifiDoneMs: Int64 = 600  // over Wi-Fi after a file's 1A/0A answered, before the next 1A/07 (Feishu's SDK)
+  static let wifiDoneMs: Int64 = 600  // over Wi-Fi after a file's 1A/0A answered, before the next 1A/07 (the vendor SDK)
   static let restUnits: Int64 = 1500  // 30 s of audio, 5 s to send (about 300 units/s): about what a new connection costs
   static let holdMarginMs: Int64 = 60_000  // the hold a minute before what is said now: the clocks' drift
   static let watchedGapUnits: Int64 = 3000  // the owner, 10-27: a hole of up to a minute is read first even while /live watches
@@ -1065,7 +1065,7 @@ final class BeanSync {
       wifiEnd("done", "none")
       return
     }
-    if let battery, battery < 30 {  // the bean opens no hotspot below 30% (Feishu's manual), and it costs power
+    if let battery, battery < 30 {  // the bean opens no hotspot below 30% (the maker's manual), and it costs power
       log("bean_wifi_fail", "电量 \(battery)% 低于 30%，不开热点，接着用蓝牙", "warn", ["step": "battery", "battery": battery])
       wifiNote = ["code": "beanWifiLowBattery", "battery": battery]
       wifiEnd("done", "fail")
@@ -1837,7 +1837,7 @@ final class BeanSync {
   }
 
   /// The files the server has whole go off the bean, one at a time, each once (the owner, 10-25: what stays on it can
-  /// be read by anyone near while no phone is connected; Feishu deletes too). An unclear answer leaves the file.
+  /// be read by anyone near while no phone is connected; the vendor app deletes too). An unclear answer leaves the file.
   private func prune() throws {
     for id in confirmed() + ghosts.sorted() where !kept.contains(id) {
       if BeanDebug.keepFiles {  // SU-722: nothing noted, so with it off the next prune() deletes as ever
@@ -1899,7 +1899,7 @@ final class BeanSync {
       guard let x, p.count < 9 || Bean.u32(p, 5) == 0 || Bean.u32(p, 5) == x.file else { break }
       let result = p.first.map(Int.init) ?? 0
       complete(x, result)
-      // over Wi-Fi, a file read whole: answered, and the next asked for 600 ms on (Feishu's SDK)
+      // over Wi-Fi, a file read whole: answered, and the next asked for 600 ms on (the vendor SDK)
       if overWifi && result == 0 { try send(Bean.wifiDone()); quietUntil = max(quietUntil, io.now() + BeanSync.wifiDoneMs) }
     case 0x1A06:  // a new file: recording began, or the bean went on in the next file
       guard p.count >= 4 else { break }

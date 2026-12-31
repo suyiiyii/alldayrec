@@ -229,7 +229,7 @@ class BeanScanReceiver : BroadcastReceiver() {
 }
 
 /** A scan result's bean: its name (from the MAC in its manufacturer data) and the flags byte it advertises (bit 7:
- *  bound to a Feishu account); null when it is no bean. */
+ *  bound to the vendor app); null when it is no bean. */
 fun beanAdv(r: ScanResult): Pair<String, Int>? {
     val rec = r.scanRecord ?: return null
     if (rec.serviceUuids?.contains(ParcelUuid(Bean.SERVICE)) != true) return null
@@ -238,10 +238,10 @@ fun beanAdv(r: ScanResult): Pair<String, Int>? {
     return (Bean.name(m.keyAt(0), m.valueAt(0)) ?: return null) to Bean.flags(m.keyAt(0), m.valueAt(0))
 }
 
-/** The Feishu recorder bean the person added (prefs bleName, D3200-XXXX), over BLE: found by scanning for its service
+/** The D3200 recorder bean the person added (prefs bleName, D3200-XXXX), over BLE: found by scanning for its service
  *  and its MAC (its address changes), connected without pairing (the bean asks for none), its notifications into
  *  BeanSync, which does the rest. One thread: scan, connect, session, then scan again as soon as the link goes.
- *  What it advertises is logged when its flags or connectability change (the Feishu bound bit). A debug capture of
+ *  What it advertises is logged when its flags or connectability change (the vendor-bound bit). A debug capture of
  *  each session's frames, keys and audio goes to <external files>/bean-capture/ while a file `on` is there (adb), for replays. */
 @SuppressLint("MissingPermission")
 class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, chunks: File,

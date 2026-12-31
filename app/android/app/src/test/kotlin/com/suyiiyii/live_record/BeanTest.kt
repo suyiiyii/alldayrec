@@ -1642,9 +1642,9 @@ class BeanTest {
         assertEquals("08ee0000001a052700" + "0b" + Bean.hex("LR-1a2b3c4d".toByteArray()) + "10" + Bean.hex("0123456789abcdef".toByteArray()) + "d8",
             Bean.hex(Bean.wifiOn("LR-1a2b3c4d", "0123456789abcdef")))
         assertEquals("08ee0000001a020a001c", Bean.hex(Bean.wifiOff()))
-        // Eliqi797's request, its last byte 0x1B as Feishu's SDK and ws/soundcore send it, not the sum (cb)
+        // Eliqi797's request, its last byte 0x1B as the vendor SDK and ws/soundcore send it, not the sum (cb)
         assertEquals("08ee0000001a07120000000000" + "1434f06a" + "1b", Bean.hex(Bean.wifiTransfer(1_794_126_868, 0)))
-        assertEquals("08ee0000001a0a0b0001" + "26", Bean.hex(Bean.wifiDone()))  // a file's 1A/0A answered (Feishu's SDK)
+        assertEquals("08ee0000001a0a0b0001" + "26", Bean.hex(Bean.wifiDone()))  // a file's 1A/0A answered (the vendor SDK)
         // over Wi-Fi only (the hotspot's WebSocket): the request ending 0x1B and the 1A/0A answer; never over BLE
         for (f in listOf(Bean.wifiTransfer(1, 166), Bean.wifiDone())) {
             assertFalse(Bean.allowed(f)); assertFalse(Bean.allowed(f, hotspot = true)); assertTrue(Bean.allowed(f, wifi = true))
@@ -2254,7 +2254,7 @@ class BeanTest {
         val again = assertThrows(BeanSync.Again::class.java) { sync.session(wt0 - 3_600_000, "") }
         assertTrue(again.message, "都取到了" in again.message!!)
         assertEquals(listOf(Triple(b, 500L, false), Triple(a, 0L, false)), bean.transfers)
-        // each file read whole answered (1A/0A 01), the next asked for 600 ms after it (Feishu's SDK)
+        // each file read whole answered (1A/0A 01), the next asked for 600 ms after it (the vendor SDK)
         val cmd = { f: ByteArray -> (f[5].toInt() and 255) shl 8 or (f[6].toInt() and 255) }
         assertEquals(listOf(0x1A07, 0x1A0A, 0x1A07, 0x1A0A), bean.sent.map(cmd).filter { it == 0x1A07 || it == 0x1A0A })
         val ack = bean.sent.indexOfFirst { cmd(it) == 0x1A0A }; val next = bean.sent.indexOfLast { cmd(it) == 0x1A07 }
@@ -2263,7 +2263,7 @@ class BeanTest {
         assertEquals(0x1B.toByte(), bean.sent[next].last())
     }
 
-    /** A file's 1A/0A with a failure code over Wi-Fi: not answered (Feishu answers only a file read whole). */
+    /** A file's 1A/0A with a failure code over Wi-Fi: not answered (the vendor SDK answers only a file read whole). */
     @Test fun wifiFailedFileNotAnswered() {
         val dir = tmp.newFolder()
         val bean = wifiBean(); bean.wifiAsk = true

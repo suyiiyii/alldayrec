@@ -31,7 +31,7 @@ import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
 
 /*
- * The Feishu recorder bean's Wi-Fi fast transfer (#431) on Android, as BeanWifi.swift on iOS: its hotspot joined (a
+ * The D3200 recorder bean's Wi-Fi fast transfer (#431) on Android, as BeanWifi.swift on iOS: its hotspot joined (a
  * WifiNetworkSpecifier request: Android asks the person each time, the name being new each time), then a WebSocket over
  * TLS to the bean, the one certificate the bean has pinned (expired and not for its address: only for this endpoint,
  * nothing else trusts it). Requests go as hex text, answers come as binary 09 FF frames (ws/soundcore wifi.py, 0BSD;

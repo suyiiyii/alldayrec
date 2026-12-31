@@ -63,7 +63,7 @@ jobs:
             '-Dorg.gradle.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m -XX:ReservedCodeCacheSize=128m' \
             -Dorg.gradle.vfs.watch=false -Pkotlin.compiler.execution.strategy=in-process
 
-  # the iPhone's Feishu recorder bean (Bean.swift: frames, crypto vectors, BeanSync against a fake bean): CryptoKit and
+  # the iPhone's D3200 recorder bean (Bean.swift: frames, crypto vectors, BeanSync against a fake bean): CryptoKit and
   # CommonCrypto exist on macOS only
   bean-check:
     runs-on: macos-15

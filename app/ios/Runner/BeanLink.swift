@@ -1,4 +1,4 @@
-// The Feishu recorder bean the person added (prefs bleName, D3200-XXXX) over CoreBluetooth: port of the Android app's
+// The D3200 recorder bean the person added (prefs bleName, D3200-XXXX) over CoreBluetooth: port of the Android app's
 // BeanLink.kt. Found by scanning for its service and its name from the MAC in its manufacturer data (its address
 // changes; when iOS gives no manufacturer data, by the peripheral identifier it last had), connected without pairing
 // (the bean asks for none), its notifications into BeanSync (Bean.swift), which does the rest. One thread: find,

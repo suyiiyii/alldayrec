@@ -1,7 +1,7 @@
-// The Feishu recorder bean (Anker soundcore D3200, firmware 4.92) on iOS: port of the Android app's Bean.kt, its BLE
+// The D3200 recorder bean (Anker soundcore D3200, firmware 4.92) on iOS: port of the Android app's Bean.kt, its BLE
 // protocol as bytes in and bytes out (no CoreBluetooth here: BeanLink.swift carries the bytes, app/ios/BeanCheck runs
 // BeanSync against a fake bean). Ported from ws/soundcore (0BSD, Will Smidlein) and Eliqi797/open-feishu-recording-bean
-// (MIT, Copyright (c) 2026 Eliqi797); see THIRD_PARTY_NOTICES.md. Not affiliated with Anker or Feishu.
+// (MIT, Copyright (c) 2026 Eliqi797); see THIRD_PARTY_NOTICES.md. Not affiliated with Anker or the original vendor.
 // Foundation, CryptoKit (P-256, HMAC) and CommonCrypto (AES-CTR): system frameworks, no dependency.
 import CommonCrypto
 import CryptoKit
@@ -42,7 +42,7 @@ enum Bean {
   /// SDK reads them; the bean's MAC first): the address it advertises from changes, its MAC does not.
   static func name(_ mfr: [UInt8]) -> String? { mfr.count < 6 ? nil : String(format: "D3200-%02X%02X", mfr[4], mfr[5]) }
 
-  /// The advertisement's flags byte (bit 7: bound to a Feishu account), -1 without one.
+  /// The advertisement's flags byte (bit 7: bound to the vendor app), -1 without one.
   static func flags(_ mfr: [UInt8]) -> Int { mfr.count > 6 ? Int(mfr[6]) : -1 }
 
   //
@@ -72,7 +72,7 @@ enum Bean {
 
   /// A frame on its way to the radio is one of `sends`, the delete of a file in `confirmed`, or the start: checked again
   /// right before the write (BeanSync.send, BeanLink.write).
-  /// `wifi`: over the hotspot's WebSocket, where Feishu's SDK also sends a file's 1A/0A answered (01) and ends a 1A/07
+  /// `wifi`: over the hotspot's WebSocket, where the vendor SDK also sends a file's 1A/0A answered (01) and ends a 1A/07
   /// with 0x1B, no sum (wifiTransfer, wifiDone): those two there only, never over BLE.
   /// `stop`: an explicit stop may go now, 18/82 00 then too.
   static func allowed(_ f: [UInt8], _ confirmed: Set<Int64> = [], wifi: Bool = false, stop: Bool = false, pause: Bool = false) -> Bool {
@@ -97,7 +97,7 @@ enum Bean {
     build(0x1A, 0x07, le32(offset) + le32(file) + [realtime ? 1 : 0])
   }
   /// Over the hotspot's WebSocket (ws/soundcore wifi.rs): a file's audio from `offset` bytes on, no realtime flag, its
-  /// last byte 0x1B where the sum would be (Feishu's SDK, ws/soundcore's wifi_file_header, Eliqi797).
+  /// last byte 0x1B where the sum would be (the vendor SDK, ws/soundcore's wifi_file_header, Eliqi797).
   static func wifiTransfer(_ file: Int64, _ offset: Int64) -> [UInt8] {
     var b = build(0x1A, 0x07, le32(offset) + le32(file))
     b[b.count - 1] = 0x1B
@@ -144,7 +144,7 @@ enum Bean {
     return false
   }
 
-  /// A file's 1A/0A answered, over the hotspot's WebSocket only (Feishu's SDK: on a file read whole, 600 ms before the next).
+  /// A file's 1A/0A answered, over the hotspot's WebSocket only (the vendor SDK: on a file read whole, 600 ms before the next).
   static func wifiDone() -> [UInt8] { build(0x1A, 0x0A, [1]) }
   /// The hotspot on, by a name it has not had (a repeated one gets an empty answer and no hotspot): its answer is its
   /// address, IPv4 reversed and the port LE; off.

@@ -63,7 +63,7 @@ class RecorderService : Service() {
         @Volatile var slicer: Slicer? = null
         @Volatile var uploader: Uploader? = null
         @Volatile var link: BleLink? = null  // the BLE recorder, when it is the source instead of the microphone
-        @Volatile var bean: BeanLink? = null  // or a Feishu recorder bean (Bean.kt)
+        @Volatile var bean: BeanLink? = null  // or a D3200 recorder bean (Bean.kt)
         @Volatile var interruptedAt: Long = 0
         @Volatile var foregroundApp = true
         /** The device's conversation from the latest upload's answer (`talk`, SU-776), and when it came (wall ms). */

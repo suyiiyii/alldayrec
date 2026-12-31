@@ -435,7 +435,7 @@ class MainActivity : FlutterActivity() {
                 "bind" -> {  // the recorder the person chose: the link pairs with it next (force: it then forgets its other phones)
                     val addr = call.argument<String>("address")!!
                     val d = getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(addr)
-                    // an old bond the recorder may have forgotten; a bean is never paired (one Feishu paired stays as it is)
+                    // an old bond the recorder may have forgotten; a bean is never paired (one paired with the vendor app stays as it is)
                     if (d.bondState == BluetoothDevice.BOND_BONDED && !Bean.isBean(call.argument<String>("name"))) Ble.removeBond(d)
                     val p = RecordingAccount.prefs(this)
                     val newName = call.argument<String>("name")

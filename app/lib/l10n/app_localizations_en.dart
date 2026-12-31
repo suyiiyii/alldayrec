@@ -1280,10 +1280,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get linkBeanWifi => 'Fetching over the bean\'s Wi-Fi';
 
   @override
-  String get beanFeishuBound => 'Bound to its maker\'s app';
+  String get beanVendorBound => 'Bound to its maker\'s app';
 
   @override
-  String get beanFeishuNotBound => 'Not bound to its maker\'s app';
+  String get beanVendorNotBound => 'Not bound to its maker\'s app';
 
   @override
   String get beanControls => 'Bean controls';

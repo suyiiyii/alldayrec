@@ -11,7 +11,7 @@ import 'recorder.dart';
 import 'recorder_status.dart';
 import 'settings.dart';
 
-/// True for our own LR-* hardware recorders (excludes third-party Feishu D3200-* beans).
+/// True for our own LR-* hardware recorders (excludes third-party D3200-* beans).
 bool isOwnRecorderName(String? name) =>
     name != null && RegExp(r'^LR-[A-Z0-9]+(?:-[A-Z0-9]+)*$').hasMatch(name);
 

@@ -17,7 +17,7 @@ import WidgetKit
 enum Recorder {
   static var slicer: Slicer?
   static var link: BleLink?  // the BLE recorder, when it is the source instead of the microphone
-  static var bean: BeanLink?  // or a Feishu recorder bean (Bean.swift)
+  static var bean: BeanLink?  // or a D3200 recorder bean (Bean.swift)
   static var nearby: Nearby?  // the add-recorder page's scan, while it is open
   static var probe: CBCentralManager?  // whether Bluetooth is on, for that page
   @Shared static var uploader: Uploader? = nil

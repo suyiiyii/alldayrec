@@ -24,10 +24,10 @@ import kotlin.concurrent.thread
 internal fun beanTiming(block: () -> Unit) { try { block() } catch (_: Exception) {} }
 
 /*
- * The Feishu recorder bean (Anker soundcore D3200, firmware 4.92): its BLE protocol, as bytes in and bytes out (no
+ * The D3200 recorder bean (Anker soundcore D3200, firmware 4.92): its BLE protocol, as bytes in and bytes out (no
  * Android Bluetooth here: BeanLink.kt carries the bytes, the unit tests run BeanSync against a fake bean).
  * Ported from ws/soundcore (0BSD, Will Smidlein) and Eliqi797/open-feishu-recording-bean (MIT, Copyright (c) 2026
- * Eliqi797); see THIRD_PARTY_NOTICES.md. Not affiliated with Anker or Feishu.
+ * Eliqi797); see THIRD_PARTY_NOTICES.md. Not affiliated with Anker or the original vendor.
  */
 object Bean {
     val SERVICE: UUID = UUID.fromString("020cf5da-0000-1000-8000-00805f9b34fb")
@@ -61,7 +61,7 @@ object Bean {
         return if (b.size < 6) null else "D3200-%02X%02X".format(b[4], b[5])
     }
 
-    /** The advertisement's flags byte (bit 7: bound to a Feishu account), -1 without one. */
+    /** The advertisement's flags byte (bit 7: bound to the vendor app), -1 without one. */
     fun flags(company: Int, payload: ByteArray): Int = payload.getOrNull(4)?.toInt()?.and(255) ?: -1
 
     //
@@ -87,7 +87,7 @@ object Bean {
     }
 
     /** A frame on its way to the radio is one of SENDS, the delete of a file in `confirmed`, or the start: checked again
-     *  right before the write (BeanSync.send, BeanLink.write). `wifi`: over the hotspot's WebSocket, where Feishu's SDK
+     *  right before the write (BeanSync.send, BeanLink.write). `wifi`: over the hotspot's WebSocket, where the vendor SDK
      *  also sends a file's 1A/0A answered (01) and ends a 1A/07 with 0x1B, no sum (wifiTransfer, wifiDone): those two
      *  there only, never over BLE. */
     fun allowed(f: ByteArray, confirmed: Set<Long> = emptySet(), hotspot: Boolean = false, wifi: Boolean = false, stop: Boolean = false,
@@ -116,9 +116,9 @@ object Bean {
     /** A file's audio from `offset` bytes on (whole units); realtime: the file being recorded, as it is. */
     fun transfer(file: Long, offset: Long, realtime: Boolean) = frame(0x1A, 0x07, le32(offset) + le32(file) + (if (realtime) 1 else 0).toByte())
     /** Over the hotspot's WebSocket (ws/soundcore wifi.rs): a file's audio from `offset` bytes on, no realtime flag, its
-     *  last byte 0x1B where the sum would be (Feishu's SDK, ws/soundcore's wifi_file_header, Eliqi797). */
+     *  last byte 0x1B where the sum would be (the vendor SDK, ws/soundcore's wifi_file_header, Eliqi797). */
     fun wifiTransfer(file: Long, offset: Long) = frame(0x1A, 0x07, le32(offset) + le32(file)).also { it[it.size - 1] = 0x1B }
-    /** A file's 1A/0A answered, over the hotspot's WebSocket only (Feishu's SDK: on a file read whole, 600 ms before the next). */
+    /** A file's 1A/0A answered, over the hotspot's WebSocket only (the vendor SDK: on a file read whole, 600 ms before the next). */
     fun wifiDone() = build(0x1A, 0x0A, byteArrayOf(1))
     /** The hotspot on, by a name it has not had (a repeated one gets an empty answer and no hotspot): its answer is its
      *  address, IPv4 reversed and the port LE; off. Sent only while BeanSync.hotspot (allowed()). */

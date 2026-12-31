@@ -1227,10 +1227,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get linkBeanWifi => 'Wi-Fi 快传中';
 
   @override
-  String get beanFeishuBound => '已绑定厂商 App';
+  String get beanVendorBound => '已绑定厂商 App';
 
   @override
-  String get beanFeishuNotBound => '未绑定厂商 App';
+  String get beanVendorNotBound => '未绑定厂商 App';
 
   @override
   String get beanControls => '录音豆控制';
