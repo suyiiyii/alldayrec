@@ -21,7 +21,7 @@ class TodayLedger(
     private val seenLive = HashSet<String>()
     private val deletedSeconds = HashMap<String, Double>()
     private val seenDeleted = HashSet<String>()
-    private val durations = HashMap<String, Double>()
+    private val spansByName = HashMap<String, List<Pair<String, Double>>>()
 
     @Synchronized
     fun restoreDeleted(saved: Map<String, Double>) {
@@ -34,28 +34,85 @@ class TodayLedger(
     @Synchronized
     fun snapshotDeleted(): Map<String, Double> = HashMap(deletedSeconds)
 
+    /** Splits a recorded piece `[startMs, startMs + seconds*1000)` across local midnight boundaries
+     *  so pieces straddling 00:00 contribute the exact portion belonging to each calendar day. */
+    private fun splitByDay(startMs: Long, seconds: Double): List<Pair<String, Double>> {
+        if (seconds <= 0.0 || startMs <= 0L) return emptyList()
+        val endMs = startMs + (seconds * 1000.0).toLong()
+        val out = ArrayList<Pair<String, Double>>(2)
+        var cursor = startMs
+        while (cursor < endMs) {
+            val dayKey = dayFormatter(cursor)
+            val nextMidnight = nextDayStartMs(cursor)
+            val segEnd = minOf(endMs, nextMidnight)
+            if (segEnd > cursor) {
+                out += dayKey to ((segEnd - cursor) / 1000.0)
+            }
+            if (nextMidnight <= cursor) break
+            cursor = segEnd
+        }
+        return out
+    }
+
+    private fun nextDayStartMs(epochMs: Long): Long {
+        val start = dayStartResolver(epochMs)
+        val probe = start + 25L * 3600_000L
+        val nextStart = dayStartResolver(probe)
+        return if (nextStart > start) nextStart else start + 24L * 3600_000L
+    }
+
     @Synchronized
     fun addLive(name: String, day: String, seconds: Double) {
         if (seconds <= 0.0 || name in seenLive || name in seenDeleted) return
         seenLive += name
-        durations[name] = seconds
+        val spans = listOf(day to seconds)
+        spansByName[name] = spans
         liveSeconds[day] = (liveSeconds[day] ?: 0.0) + seconds
+    }
+
+    @Synchronized
+    fun addLiveSpan(name: String, startMs: Long, seconds: Double) {
+        if (seconds <= 0.0 || name in seenLive || name in seenDeleted) return
+        val spans = splitByDay(startMs, seconds)
+        if (spans.isEmpty()) return
+        seenLive += name
+        spansByName[name] = spans
+        for ((d, sec) in spans) {
+            liveSeconds[d] = (liveSeconds[d] ?: 0.0) + sec
+        }
     }
 
     @Synchronized
     fun recordDeleted(name: String, day: String, seconds: Double) {
         if (name in seenDeleted) return
-        val sec = durations[name] ?: seconds
-        if (seenLive.remove(name) && sec > 0.0) {
-            liveSeconds[day] = maxOf(0.0, (liveSeconds[day] ?: 0.0) - sec)
-        }
-        seenDeleted += name
-        if (sec > 0.0) {
-            deletedSeconds[day] = (deletedSeconds[day] ?: 0.0) + sec
-        }
-        pruneOldDays(keepDay = day)
+        val spans = spansByName[name] ?: if (seconds > 0.0) listOf(day to seconds) else emptyList()
+        applyDeletedLocked(name, spans, keepDay = day)
     }
 
+    @Synchronized
+    fun recordDeletedSpan(name: String, startMs: Long, seconds: Double) {
+        if (name in seenDeleted) return
+        val spans = spansByName[name] ?: splitByDay(startMs, seconds)
+        val keepDay = spans.lastOrNull()?.first ?: dayFormatter(startMs)
+        applyDeletedLocked(name, spans, keepDay = keepDay)
+    }
+
+    private fun applyDeletedLocked(name: String, spans: List<Pair<String, Double>>, keepDay: String) {
+        if (seenLive.remove(name)) {
+            for ((d, sec) in spans) {
+                liveSeconds[d] = maxOf(0.0, (liveSeconds[d] ?: 0.0) - sec)
+            }
+        }
+        seenDeleted += name
+        for ((d, sec) in spans) {
+            if (sec > 0.0) deletedSeconds[d] = (deletedSeconds[d] ?: 0.0) + sec
+        }
+        pruneOldDays(keepDay = keepDay)
+    }
+
+    /** Returns recorded seconds for [day] = finalized pieces (live + uploaded/deleted) plus only
+     *  the currently open unflushed `.part` piece starting at [activePieceStartMs] (0 when idle or
+     *  immediately after rotation), clipped to midnight so overnight recordings roll over cleanly. */
     @Synchronized
     fun secondsForDay(day: String, activeStartMs: Long = 0L, nowMs: Long = 0L): Int {
         var total = (liveSeconds[day] ?: 0.0) + (deletedSeconds[day] ?: 0.0)
@@ -81,7 +138,7 @@ class TodayLedger(
         seenLive.clear()
         deletedSeconds.clear()
         seenDeleted.clear()
-        durations.clear()
+        spansByName.clear()
     }
 
     private fun pruneOldDays(keepDay: String) {
@@ -147,15 +204,26 @@ object RecordingToday {
         }
     }
 
+    fun recordLive(dir: File, prefs: SharedPreferences?, file: File) {
+        val startMs = Uploader.startMs(file)
+        if (startMs <= 0L) return
+        val sec = TodayLedger.pieceSeconds(file)
+        if (sec <= 0.0) return
+        synchronized(lock) {
+            if (prefs != null) ensureLoadedLocked(prefs, dir)
+            else if (activeDirPath != dir.absolutePath) activeDirPath = dir.absolutePath
+            ledger.addLiveSpan(file.name, startMs, sec)
+        }
+    }
+
     fun recordUploaded(prefs: SharedPreferences, file: File) {
         val startMs = Uploader.startMs(file)
         if (startMs <= 0L) return
         val sec = TodayLedger.pieceSeconds(file)
         if (sec <= 0.0) return
-        val day = TodayLedger.localDayKey(startMs)
         synchronized(lock) {
             ensureLoadedLocked(prefs, file.parentFile)
-            ledger.recordDeleted(file.name, day, sec)
+            ledger.recordDeletedSpan(file.name, startMs, sec)
             persistDeletedLocked(prefs)
         }
     }
@@ -204,9 +272,8 @@ object RecordingToday {
         for (f in files) {
             val startMs = Uploader.startMs(f)
             if (startMs <= 0L) continue
-            val day = TodayLedger.localDayKey(startMs)
             val sec = TodayLedger.pieceSeconds(f)
-            if (sec > 0.0) ledger.addLive(f.name, day, sec)
+            if (sec > 0.0) ledger.addLiveSpan(f.name, startMs, sec)
         }
     }
 

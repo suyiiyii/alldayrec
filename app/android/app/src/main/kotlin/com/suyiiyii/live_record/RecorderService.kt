@@ -124,7 +124,7 @@ class RecorderService : Service() {
         fun status(dir: File, prefs: SharedPreferences? = null): Map<String, Any?> {
             val q = Uploader.queue(dir)
             val l = link; val b = bean
-            val activeMicStart = if (slicer != null && l == null && b == null) startedAt else 0L
+            val activeMicStart = if (slicer != null && l == null && b == null) (slicer?.activePieceStartMs ?: 0L) else 0L
             return mapOf(
                 "running" to (slicer != null), "uploading" to (uploader != null), "files" to slicer?.files, "slice" to slicer?.sliceS(),
                 "micQuietMs" to slicer?.input?.quietMs, "error" to slicer?.error, "sent" to uploader?.sent, "note" to uploader?.note,
@@ -339,9 +339,25 @@ class RecorderService : Service() {
             Log.w("live-record", "restarted after being killed")
             DeviceLog.app(DeviceLog.mine(), "restart", "被系统结束后自动恢复录音", "warn")
         }
+        if (intent?.getBooleanExtra("widgetStart", false) == true) {
+            val expectedSource = intent.getStringExtra("expectedSource")
+            val expectedGen = intent.getLongExtra("expectedSourceGen", -1L)
+            val currentSource = prefs.getString(WidgetSourceGuard.KEY_SOURCE, null)
+            val currentGen = prefs.getLong(WidgetSourceGuard.KEY_SOURCE_GEN, 0L)
+            if (!WidgetSourceGuard.allowWidgetStart(expectedSource, expectedGen, currentSource, currentGen)) {
+                Log.w("live-record", "rejected stale widget start: expected=$expectedSource@$expectedGen current=$currentSource@$currentGen")
+                AllDayRecWidgetUpdater.syncNativeState(this, feedback = getString(R.string.widget_feedback_source_unknown))
+                finishUnusedStart(startId)
+                return if (slicer != null || uploader != null) START_STICKY else START_NOT_STICKY
+            }
+        }
         if (intent?.extras != null) {
+            val prevSource = prefs.getString(WidgetSourceGuard.KEY_SOURCE, null)
+            val nextSource = intent.getStringExtra("source")
+            val bumpGen = nextSource != null && nextSource != prevSource
             prefs.edit().apply {
                 for (k in listOf("device", "source")) putString(k, intent.getStringExtra(k))
+                if (bumpGen) putLong(WidgetSourceGuard.KEY_SOURCE_GEN, prefs.getLong(WidgetSourceGuard.KEY_SOURCE_GEN, 0L) + 1L)
                 for (k in listOf("foreground", "background", "screenOff")) putInt(k, intent.getIntExtra(k, 20))
             }.apply()
             uploader?.refresh(account)  // a start tries a refused queue again
@@ -369,7 +385,8 @@ class RecorderService : Service() {
             Log.i("live-record", "starting slicer")
             startedAt = System.currentTimeMillis()
             slicer = Slicer(dir, prefs.getInt("foreground", 5), prefs.getInt("background", 20), prefs.getInt("screenOff", 60), ble,
-                getSystemService(AudioManager::class.java), prefs.getString("device", "phone")!!).also {
+                getSystemService(AudioManager::class.java), prefs.getString("device", "phone")!!,
+                onPiecePublished = { published -> RecordingToday.recordLive(dir, prefs, published) }).also {
                 it.foreground = foregroundApp
                 it.screenOff = !(getSystemService(POWER_SERVICE) as PowerManager).isInteractive
                 it.start()

@@ -1117,15 +1117,44 @@ do {
         "stale epoch write after clear is rejected")
   check(WidgetSharedStore.load(defaults: testDefaults).signedIn, false, "store stays cleared after stale write")
 
-  // Toggle rules: switched-to-bean before BLE starts + unknown source fail-closed + paused bean Resume
+  // P1-1: logout clear with freeze=true blocks stop() callbacks before credentials revoke until unfreeze()
+  WidgetSharedStore.save(snapshot: snap, defaults: testDefaults)
+  WidgetSharedStore.clear(defaults: testDefaults, freeze: true)
+  check(WidgetSharedStore.isFrozen(), true, "store frozen on logout clear")
+  check(WidgetSharedStore.save(snapshot: snap, defaults: testDefaults), false,
+        "frozen store rejects rebuild from stop() callback during logout")
+  check(WidgetSharedStore.load(defaults: testDefaults).signedIn, false, "frozen store stays signedOut")
+  WidgetSharedStore.unfreeze()
+  check(WidgetSharedStore.isFrozen(), false, "unfreeze restores writes for new session")
+  check(WidgetSharedStore.save(snapshot: snap, defaults: testDefaults), true, "new session can save after unfreeze")
+
+  // Toggle rules: explicit conflict rejects (even when connected) + unknown source fail-closed + paused bean Resume
   check(
     WidgetToggleEvaluator.evaluate(
       signedIn: true, source: "mic", boundName: "D3200-A1B2",
       connected: false, running: false, hwRecording: false, paused: false,
       snapshotSource: "ble", activeSource: nil
     ),
-    .reject("beanNotConnected"),
-    "P0: switched from mic to disconnected bean before BLE starts never starts phone mic"
+    .reject("sourceUnknown"),
+    "P0: disconnected conflict between mic prefs and ble snapshot rejects without starting mic"
+  )
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: "mic", boundName: "D3200-A1B2",
+      connected: true, running: true, hwRecording: false, paused: false,
+      snapshotSource: "ble", activeSource: nil
+    ),
+    .reject("sourceUnknown"),
+    "P0: connected conflict (prefs=mic, snapshot=ble) rejects without beanStart"
+  )
+  check(
+    WidgetToggleEvaluator.evaluate(
+      signedIn: true, source: "ble", boundName: "D3200-A1B2",
+      connected: true, running: true, hwRecording: false, paused: false,
+      snapshotSource: "mic", activeSource: nil
+    ),
+    .reject("sourceUnknown"),
+    "P0: connected conflict (prefs=ble, snapshot=mic) rejects without beanStart"
   )
   check(
     WidgetToggleEvaluator.evaluate(

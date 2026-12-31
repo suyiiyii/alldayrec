@@ -69,10 +69,11 @@ class WidgetToggleDecision {
 }
 
 /// Resolves the effective recording source fail-closed across native prefs, widget snapshot, and
-/// active producer state. Never defaults an unknown or conflicting source to `'mic'`:
-/// - If any side indicates `'ble'`, returns `'ble'` so switching to a bean never starts phone mic.
-/// - Returns `'mic'` only when the configured source is explicitly `'mic'` and nothing says `'ble'`.
-/// - Returns `null` when source is missing/unknown so callers reject safely.
+/// active producer state. Never defaults an unknown or conflicting source to `'mic'` or `'ble'`:
+/// - Any explicit conflict among configured, snapshot, and active sources returns `null` so callers
+///   reject safely (never starting phone mic or sending `beanStart` on stale/conflicting state).
+/// - Returns `'mic'` only when configured source is explicitly `'mic'` and nothing disagrees.
+/// - Returns `'ble'` only when at least one side says `'ble'` and no side says `'mic'`.
 String? resolveWidgetSource({
   required String? configuredSource,
   String? snapshotSource,
@@ -86,9 +87,14 @@ String? resolveWidgetSource({
   final cfg = norm(configuredSource);
   final snap = norm(snapshotSource);
   final act = norm(activeSource);
-  if (cfg == 'ble' || snap == 'ble' || act == 'ble') return 'ble';
-  if (cfg == 'mic') return 'mic';
-  return null;
+  final present = <String>{};
+  if (cfg != null) present.add(cfg);
+  if (snap != null) present.add(snap);
+  if (act != null) present.add(act);
+  if (present.length != 1) return null;
+  final only = present.first;
+  if (only == 'mic' && cfg != 'mic') return null;
+  return only;
 }
 
 /// Evaluates what tapping the widget's Start/Stop/Resume control must do.
@@ -487,18 +493,20 @@ class WidgetSnapshot {
       backlogPieces = pending;
     }
 
-    // Today's recorded seconds: native `todayS` counts true recorded audio (including offline/silent);
-    // only merge same-day server speech_s when it exceeds local (e.g. recorded on another device).
+    // Today's recorded seconds: whenever native supplies `todayS` (even 0, e.g. right after
+    // midnight rollover or before recording), use native's true recorded duration directly rather
+    // than taking max with server `speech_s`.
     final hasLocalToday = status['todayS'] is num;
-    final localTodayS = hasLocalToday ? (status['todayS'] as num).toInt() : 0;
-    final prevSameDay = previous != null &&
-        previous.signedIn &&
-        previous.updatedAtMs > 0 &&
-        widgetLocalDayKey(previous.updatedAtMs) == widgetLocalDayKey(nowMs);
-    final srvTodayS = serverTodaySeconds ?? (prevSameDay ? previous.todaySeconds : 0);
-    final todaySeconds = hasLocalToday
-        ? (localTodayS >= srvTodayS ? localTodayS : srvTodayS)
-        : srvTodayS;
+    final int todaySeconds;
+    if (hasLocalToday) {
+      todaySeconds = (status['todayS'] as num).toInt();
+    } else {
+      final prevSameDay = previous != null &&
+          previous.signedIn &&
+          previous.updatedAtMs > 0 &&
+          widgetLocalDayKey(previous.updatedAtMs) == widgetLocalDayKey(nowMs);
+      todaySeconds = serverTodaySeconds ?? (prevSameDay ? previous.todaySeconds : 0);
+    }
 
     // Conversations and content update timestamp:
     // ONLY advance `updatedAtMs` when fresh data was actually fetched (`contentUpdatedAtMs`);

@@ -13,26 +13,56 @@ import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
 
-/** Coordinates updating all Small, Medium, and Large AllDayRec Android home-screen widgets. */
+/** Coordinates updating all Small, Medium, and Large AllDayRec Android home-screen widgets.
+ *  All reads, writes, clears, and AppWidgetManager publications are serialized inside
+ *  [WidgetSnapshotStore] so a stale worker thread can never push pre-logout text over a cleared desktop. */
 object AllDayRecWidgetUpdater {
+    private fun publishAllLocked(appCtx: Context, snapshot: WidgetSnapshot) {
+        val mgr = AppWidgetManager.getInstance(appCtx) ?: return
+        updateProvider(appCtx, mgr, AllDayRecSmallWidgetProvider::class.java, WidgetSize.SMALL, snapshot)
+        updateProvider(appCtx, mgr, AllDayRecMediumWidgetProvider::class.java, WidgetSize.MEDIUM, snapshot)
+        updateProvider(appCtx, mgr, AllDayRecLargeWidgetProvider::class.java, WidgetSize.LARGE, snapshot)
+    }
+
     @JvmStatic
-    fun refreshAll(context: Context) {
+    fun refreshAll(context: Context, expectedGuard: Pair<Long, Long>? = null) {
         runCatching {
             val appCtx = context.applicationContext ?: context
-            val mgr = AppWidgetManager.getInstance(appCtx) ?: return
-            val snapshot = WidgetSnapshotStore.load(appCtx)
-            updateProvider(appCtx, mgr, AllDayRecSmallWidgetProvider::class.java, WidgetSize.SMALL, snapshot)
-            updateProvider(appCtx, mgr, AllDayRecMediumWidgetProvider::class.java, WidgetSize.MEDIUM, snapshot)
-            updateProvider(appCtx, mgr, AllDayRecLargeWidgetProvider::class.java, WidgetSize.LARGE, snapshot)
+            WidgetSnapshotStore.loadAndPublish(appCtx, expectedGuard) { snapshot ->
+                publishAllLocked(appCtx, snapshot)
+            }
         }.onFailure {
             Log.w("live-record", "widget refreshAll failed: ${it.message}")
         }
     }
 
+    @JvmStatic
+    fun clearAndRefresh(context: Context, freeze: Boolean = false) {
+        runCatching {
+            val appCtx = context.applicationContext ?: context
+            WidgetSnapshotStore.clearAndPublish(appCtx, freeze = freeze) { snapshot ->
+                publishAllLocked(appCtx, snapshot)
+            }
+        }.onFailure {
+            Log.w("live-record", "widget clearAndRefresh failed: ${it.message}")
+        }
+    }
+
+    @JvmStatic
+    fun saveAndRefresh(context: Context, json: String?, expectedAccountEpoch: Long? = null) {
+        runCatching {
+            val appCtx = context.applicationContext ?: context
+            WidgetSnapshotStore.saveAndPublish(appCtx, json, expectedAccountEpoch) { snapshot ->
+                publishAllLocked(appCtx, snapshot)
+            }
+        }.onFailure {
+            Log.w("live-record", "widget saveAndRefresh failed: ${it.message}")
+        }
+    }
+
     /** Merges current native recording status into the cached widget snapshot (preserving same-account
-     *  conversations) and refreshes all widgets. Immediately clears when signed out.
-     *  When [expectedGuard] is supplied (e.g. from an async BLE callback), stale callbacks from an
-     *  earlier account or before a logout clear are dropped atomically without touching storage. */
+     *  conversations) and publishes all widgets atomically under the store lock. Immediately clears
+     *  when signed out, and drops writes while frozen or when [expectedGuard] is stale. */
     @JvmStatic
     fun syncNativeState(
         context: Context,
@@ -41,77 +71,80 @@ object AllDayRecWidgetUpdater {
     ) {
         runCatching {
             val appCtx = context.applicationContext ?: context
+            if (WidgetSnapshotStore.isFrozen()) return
             val guard = expectedGuard ?: WidgetSnapshotStore.currentToken(appCtx)
             val signedIn = RecordingAccount.scope(appCtx) != QueueIdentity.OFF &&
                 RecordingAccount.prefs(appCtx).uploadTarget() != null
             if (!signedIn) {
                 if (expectedGuard == null) {
-                    WidgetSnapshotStore.clear(appCtx)
-                    refreshAll(appCtx)
+                    clearAndRefresh(appCtx, freeze = true)
                 }
                 return
             }
             val prefs = RecordingAccount.prefs(appCtx)
             val nowMs = System.currentTimeMillis()
             val status = RecorderService.status(RecordingAccount.chunks(appCtx), prefs)
-            val written = WidgetSnapshotStore.updateIfCurrent(appCtx, guard) { existing ->
-                val resolvedSource = WidgetTogglePlanner.resolveSource(
-                    prefsSource = prefs.getString("source", null),
-                    snapshotSource = existing.takeIf { it.signedIn }?.source,
-                    activeSource = status["source"] as? String,
-                ) ?: "mic"
-                val ble = resolvedSource == "ble"
-                val running = status["running"] == true
-                val connected = ble && status["connected"] == true
-                val hw = status["hw"] as? Map<*, *> ?: emptyMap<Any?, Any?>()
-                val boundName = (status["tag"] as? String) ?: prefs.getString("bleName", null)
-                val isBean = ble && Bean.isBean(boundName)
-                val pausedUntil = (status["pausedUntil"] as? Number)?.toLong() ?: 0L
-                val paused = connected && pausedUntil > nowMs
-                val hwRecording = hw["recording"] as? Boolean
+            WidgetSnapshotStore.updateAndPublish(
+                context = appCtx,
+                expectedGuard = guard,
+                transform = { existing ->
+                    val prefsSource = prefs.getString(WidgetSourceGuard.KEY_SOURCE, null)
+                    val resolvedSource = when {
+                        prefsSource == "ble" || prefsSource == "mic" -> prefsSource
+                        (status["source"] as? String) in setOf("ble", "mic") -> status["source"] as String
+                        existing.signedIn -> existing.source
+                        else -> "mic"
+                    }
+                    val ble = resolvedSource == "ble"
+                    val running = status["running"] == true
+                    val connected = ble && status["connected"] == true
+                    val hw = status["hw"] as? Map<*, *> ?: emptyMap<Any?, Any?>()
+                    val boundName = (status["tag"] as? String) ?: prefs.getString("bleName", null)
+                    val isBean = ble && Bean.isBean(boundName)
+                    val pausedUntil = (status["pausedUntil"] as? Number)?.toLong() ?: 0L
+                    val paused = connected && pausedUntil > nowMs
+                    val hwRecording = hw["recording"] as? Boolean
 
-                val recState = when {
-                    !ble -> if (running) WidgetRecordingState.RECORDING else WidgetRecordingState.STOPPED
-                    !connected -> WidgetRecordingState.DISCONNECTED
-                    paused -> WidgetRecordingState.PAUSED
-                    hwRecording == false -> WidgetRecordingState.IDLE
-                    running -> WidgetRecordingState.RECORDING
-                    else -> WidgetRecordingState.DISCONNECTED
-                }
+                    val recState = when {
+                        !ble -> if (running) WidgetRecordingState.RECORDING else WidgetRecordingState.STOPPED
+                        !connected -> WidgetRecordingState.DISCONNECTED
+                        paused -> WidgetRecordingState.PAUSED
+                        hwRecording == false -> WidgetRecordingState.IDLE
+                        running -> WidgetRecordingState.RECORDING
+                        else -> WidgetRecordingState.DISCONNECTED
+                    }
 
-                val todayS = (status["todayS"] as? Number)?.toInt() ?: 0
-                if (!existing.signedIn) {
-                    WidgetSnapshot(
-                        signedIn = true,
-                        updatedAtMs = 0L,
-                        recordingState = recState,
-                        source = if (ble) "ble" else "mic",
-                        deviceKind = if (!ble) "mic" else if (isBean) "bean" else "lr",
-                        deviceName = boundName,
-                        connected = connected,
-                        todaySeconds = maxOf(0, todayS),
-                        actionFeedback = feedback,
-                        actionFeedbackAtMs = if (feedback != null) nowMs else 0L,
-                    )
-                } else {
-                    val keepFeedback = feedback != null ||
-                        (existing.actionFeedback != null && nowMs - existing.actionFeedbackAtMs < WidgetSnapshot.FEEDBACK_TTL_MS)
-                    val sameDay = existing.updatedAtMs > 0L &&
-                        TodayLedger.localDayKey(existing.updatedAtMs) == TodayLedger.localDayKey(nowMs)
-                    val mergedToday = if (sameDay) maxOf(existing.todaySeconds, todayS) else maxOf(0, todayS)
-                    existing.copy(
-                        recordingState = recState,
-                        source = if (ble) "ble" else "mic",
-                        deviceKind = if (!ble) "mic" else if (isBean) "bean" else "lr",
-                        deviceName = boundName,
-                        connected = connected,
-                        todaySeconds = mergedToday,
-                        actionFeedback = feedback ?: if (keepFeedback) existing.actionFeedback else null,
-                        actionFeedbackAtMs = if (feedback != null) nowMs else if (keepFeedback) existing.actionFeedbackAtMs else 0L,
-                    )
-                }
-            }
-            if (written) refreshAll(appCtx)
+                    val todayS = maxOf(0, (status["todayS"] as? Number)?.toInt() ?: 0)
+                    if (!existing.signedIn) {
+                        WidgetSnapshot(
+                            signedIn = true,
+                            updatedAtMs = 0L,
+                            recordingState = recState,
+                            source = if (ble) "ble" else "mic",
+                            deviceKind = if (!ble) "mic" else if (isBean) "bean" else "lr",
+                            deviceName = boundName,
+                            connected = connected,
+                            todaySeconds = todayS,
+                            actionFeedback = feedback,
+                            actionFeedbackAtMs = if (feedback != null) nowMs else 0L,
+                        )
+                    } else {
+                        val keepFeedback = feedback != null ||
+                            (existing.actionFeedback != null && nowMs - existing.actionFeedbackAtMs < WidgetSnapshot.FEEDBACK_TTL_MS)
+                        existing.copy(
+                            recordingState = recState,
+                            source = if (ble) "ble" else "mic",
+                            deviceKind = if (!ble) "mic" else if (isBean) "bean" else "lr",
+                            deviceName = boundName,
+                            connected = connected,
+                            todaySeconds = todayS,
+                            actionFeedback = feedback ?: if (keepFeedback) existing.actionFeedback else null,
+                            actionFeedbackAtMs = if (feedback != null) nowMs else if (keepFeedback) existing.actionFeedbackAtMs else 0L,
+                        )
+                    }
+                },
+                publish = { snapshot -> publishAllLocked(appCtx, snapshot) },
+            )
         }.onFailure {
             Log.w("live-record", "widget syncNativeState failed: ${it.message}")
         }
@@ -305,8 +338,9 @@ object AllDayRecWidgetUpdater {
 
 abstract class BaseAllDayRecWidgetProvider(private val size: WidgetSize) : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        val snapshot = WidgetSnapshotStore.load(context)
-        AllDayRecWidgetUpdater.updateProvider(context, appWidgetManager, this::class.java, size, snapshot)
+        WidgetSnapshotStore.loadAndPublish(context) { snapshot ->
+            AllDayRecWidgetUpdater.updateProvider(context, appWidgetManager, this::class.java, size, snapshot)
+        }
     }
 }
 
@@ -386,7 +420,11 @@ class AllDayRecWidgetActionReceiver : BroadcastReceiver() {
                     openApp(appCtx, "alldayrec://widget/toggle")
                     return
                 }
+                val expectedSourceGen = prefs.getLong(WidgetSourceGuard.KEY_SOURCE_GEN, 0L)
                 val startIntent = RecordingAccount.intent(appCtx).apply {
+                    putExtra("widgetStart", true)
+                    putExtra("expectedSource", "mic")
+                    putExtra("expectedSourceGen", expectedSourceGen)
                     putExtra("device", prefs.getString("device", "phone") ?: "phone")
                     putExtra("source", "mic")
                     putExtra("foreground", prefs.getInt("foreground", 5))

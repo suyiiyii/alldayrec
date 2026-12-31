@@ -340,11 +340,25 @@ enum WidgetSharedStore {
   static let infoPlistKey = "LRAppGroupID"
   private static let lock = NSLock()
   private static var _epoch: UInt64 = 0
+  private static var _frozen: Bool = false
 
   static func currentEpoch() -> UInt64 {
     lock.lock()
     defer { lock.unlock() }
     return _epoch
+  }
+
+  static func isFrozen() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return _frozen
+  }
+
+  static func unfreeze() {
+    lock.lock()
+    defer { lock.unlock() }
+    _frozen = false
+    _epoch &+= 1
   }
 
   static func configuredAppGroupId(bundle: Bundle = .main) -> String? {
@@ -365,6 +379,7 @@ enum WidgetSharedStore {
   static func save(json: String, defaults: UserDefaults? = nil, expectedEpoch: UInt64? = nil) -> Bool {
     lock.lock()
     defer { lock.unlock() }
+    if _frozen { return false }
     if let expected = expectedEpoch, expected != _epoch { return false }
     let store = defaults ?? userDefaults()
     guard let parsed = WidgetSnapshot.decode(json), parsed.signedIn else {
@@ -382,6 +397,7 @@ enum WidgetSharedStore {
   static func save(snapshot: WidgetSnapshot, defaults: UserDefaults? = nil, expectedEpoch: UInt64? = nil) -> Bool {
     lock.lock()
     defer { lock.unlock() }
+    if _frozen { return false }
     if let expected = expectedEpoch, expected != _epoch { return false }
     let store = defaults ?? userDefaults()
     guard snapshot.signedIn, let encoded = snapshot.encode() else {
@@ -407,10 +423,11 @@ enum WidgetSharedStore {
     return parsed
   }
 
-  static func clear(defaults: UserDefaults? = nil) {
+  static func clear(defaults: UserDefaults? = nil, freeze: Bool = false) {
     lock.lock()
     defer { lock.unlock() }
     _epoch &+= 1
+    if freeze { _frozen = true }
     let store = defaults ?? userDefaults()
     store.removeObject(forKey: snapshotKey)
     store.synchronize()
@@ -433,8 +450,9 @@ enum WidgetTogglePlan: Equatable {
 }
 
 enum WidgetToggleEvaluator {
-  /// Fail-closed source resolver: never defaults nil/unknown to `"mic"`.
-  /// If any source signal says `"ble"`, resolves to `"ble"` so a recently switched bean never starts phone mic.
+  /// Fail-closed source resolver: never defaults nil/unknown to `"mic"`, and rejects any explicit
+  /// conflict among persisted, snapshot, and active sources (never sending `beanStart` or `startMic`
+  /// when sources disagree).
   static func resolveSource(
     prefsSource: String?,
     snapshotSource: String?,
@@ -447,9 +465,13 @@ enum WidgetToggleEvaluator {
     let p = norm(prefsSource)
     let snap = norm(snapshotSource)
     let act = norm(activeSource)
-    if p == "ble" || snap == "ble" || act == "ble" { return "ble" }
-    if p == "mic" { return "mic" }
-    return nil
+    var present = Set<String>()
+    if let p { present.insert(p) }
+    if let snap { present.insert(snap) }
+    if let act { present.insert(act) }
+    guard present.count == 1, let only = present.first else { return nil }
+    if only == "mic" && p != "mic" { return nil }
+    return only
   }
 
   static func evaluate(

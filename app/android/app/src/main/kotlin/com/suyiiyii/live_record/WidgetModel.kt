@@ -275,9 +275,30 @@ sealed class WidgetTogglePlan {
     data class Reject(val reasonCode: String) : WidgetTogglePlan()
 }
 
+object WidgetSourceGuard {
+    const val KEY_SOURCE = "source"
+    const val KEY_SOURCE_GEN = "sourceGen"
+
+    /** Validates whether a delayed widget-initiated start intent is still allowed to start
+     *  recording. Rejects any intent whose requested source or source generation disagrees with
+     *  the persisted recording source so a stale `mic` start can never overwrite a `ble` switch. */
+    fun allowWidgetStart(
+        intentSource: String?,
+        intentSourceGen: Long,
+        persistedSource: String?,
+        persistedSourceGen: Long,
+    ): Boolean {
+        if (intentSource != "mic" && intentSource != "ble") return false
+        if (intentSourceGen >= 0L && intentSourceGen != persistedSourceGen) return false
+        if (persistedSource != null && persistedSource != intentSource) return false
+        return true
+    }
+}
+
 object WidgetTogglePlanner {
-    /** Fail-closed source resolver: never defaults null/unknown to `"mic"`.
-     *  If any signal indicates `"ble"`, resolves to `"ble"` so a recently switched bean never starts phone mic. */
+    /** Fail-closed source resolver: never defaults null/unknown to `"mic"`, and rejects any explicit
+     *  conflict among persisted, snapshot, and active sources (never sending `BeanStart` or `StartMic`
+     *  when sources disagree). */
     fun resolveSource(
         prefsSource: String?,
         snapshotSource: String?,
@@ -290,9 +311,15 @@ object WidgetTogglePlanner {
         val p = norm(prefsSource)
         val snap = norm(snapshotSource)
         val act = norm(activeSource)
-        if (p == "ble" || snap == "ble" || act == "ble") return "ble"
-        if (p == "mic") return "mic"
-        return null
+        val present = buildSet {
+            if (p != null) add(p)
+            if (snap != null) add(snap)
+            if (act != null) add(act)
+        }
+        if (present.size != 1) return null
+        val only = present.first()
+        if (only == "mic" && p != "mic") return null
+        return only
     }
 
     fun plan(
@@ -509,26 +536,38 @@ object WidgetPresentation {
     }
 }
 
-/** Thread-safe epoch-guarded state container (pure JVM-testable) ensuring late callbacks from an
- *  earlier account or before a clear can never overwrite a cleared snapshot. */
+/** Thread-safe epoch-guarded state container (pure JVM-testable) ensuring late callbacks or stale
+ *  desktop-publish threads from an earlier account or before a clear can never overwrite a cleared
+ *  snapshot or push stale text onto the home screen. */
 class WidgetEpochGate(private var epoch: Long = 0L) {
     private var snapshot: WidgetSnapshot = WidgetSnapshot.signedOut()
+    private var frozen: Boolean = false
 
     @Synchronized
     fun currentEpoch(): Long = epoch
 
     @Synchronized
+    fun isFrozen(): Boolean = frozen
+
+    @Synchronized
     fun current(): WidgetSnapshot = snapshot
 
     @Synchronized
-    fun clear(newEpoch: Long? = null) {
+    fun unfreeze() {
+        frozen = false
+        epoch += 1L
+    }
+
+    @Synchronized
+    fun clear(newEpoch: Long? = null, freeze: Boolean = false) {
         epoch = if (newEpoch != null && newEpoch > epoch) newEpoch else epoch + 1L
+        if (freeze) frozen = true
         snapshot = WidgetSnapshot.signedOut()
     }
 
     @Synchronized
     fun writeIfCurrent(expectedEpoch: Long, next: WidgetSnapshot): Boolean {
-        if (expectedEpoch != epoch) return false
+        if (frozen || expectedEpoch != epoch) return false
         if (!next.signedIn) {
             epoch += 1L
             snapshot = WidgetSnapshot.signedOut()
@@ -537,35 +576,60 @@ class WidgetEpochGate(private var epoch: Long = 0L) {
         snapshot = next
         return true
     }
+
+    /** Atomically checks [expectedEpoch] and invokes [publish] with the current snapshot under the
+     *  same lock as [clear]/[writeIfCurrent], preventing a stale reader from publishing old text
+     *  after logout cleared the desktop. */
+    @Synchronized
+    fun publishIfCurrent(expectedEpoch: Long, publish: (WidgetSnapshot) -> Unit): Boolean {
+        if (expectedEpoch != epoch) return false
+        publish(snapshot)
+        return true
+    }
 }
 
-/** SharedPreferences-backed store for Android AppWidgets. All reads, writes, and clears are strictly
- *  serialized under one lock and gated by `RecordingAccount.epoch` + local clear generation so late
- *  BLE/control callbacks after logout or account switch can never overwrite a cleared store. */
+/** SharedPreferences-backed store for Android AppWidgets. All reads, writes, clears, AND desktop
+ *  AppWidget publications are strictly serialized under [storeLock] and gated by
+ *  `(RecordingAccount.epoch, clearGen)` + a logout freeze flag so stale threads or late BLE/stop
+ *  callbacks after logout or account switch can never republish old account data onto the desktop. */
 object WidgetSnapshotStore {
     private const val PREF_NAME = "alldayrec_widget"
     private const val KEY_SNAPSHOT = "snapshot_v1"
     private val storeLock = Any()
     private var clearGen: Long = 0L
+    private var frozen: Boolean = false
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
     @JvmStatic
+    fun isFrozen(): Boolean = synchronized(storeLock) { frozen }
+
+    @JvmStatic
+    fun unfreeze() = synchronized(storeLock) {
+        frozen = false
+        clearGen += 1L
+    }
+
+    @JvmStatic
     fun currentToken(context: Context): Pair<Long, Long> = synchronized(storeLock) {
-        RecordingAccount.epoch(context) to clearGen
+        currentGuardLocked(context)
     }
 
     @JvmStatic
     fun save(context: Context, json: String?, expectedAccountEpoch: Long? = null): Boolean = synchronized(storeLock) {
-        val currentEpoch = runCatching { RecordingAccount.epoch(context) }.getOrDefault(0L)
-        if (expectedAccountEpoch != null && expectedAccountEpoch != currentEpoch) return false
-        val parsed = WidgetSnapshot.decode(json)
-        if (parsed == null || !parsed.signedIn) {
-            clearLocked(context)
-            return false
-        }
-        prefs(context).edit().putString(KEY_SNAPSHOT, json).commit()
+        saveLocked(context, json, expectedAccountEpoch)
+    }
+
+    @JvmStatic
+    fun saveAndPublish(
+        context: Context,
+        json: String?,
+        expectedAccountEpoch: Long? = null,
+        publish: (WidgetSnapshot) -> Unit,
+    ): Boolean = synchronized(storeLock) {
+        if (!saveLocked(context, json, expectedAccountEpoch)) return false
+        publish(loadLocked(context))
         true
     }
 
@@ -573,37 +637,49 @@ object WidgetSnapshotStore {
     fun save(
         context: Context,
         snapshot: WidgetSnapshot,
-        expectedToken: Pair<Long, Long>? = null,
+        expectedGuard: Pair<Long, Long>? = null,
     ): Boolean = synchronized(storeLock) {
-        if (expectedToken != null) {
-            val currentEpoch = runCatching { RecordingAccount.epoch(context) }.getOrDefault(0L)
-            if (expectedToken.first != currentEpoch || expectedToken.second != clearGen) return false
-        }
+        if (frozen) return false
+        if (expectedGuard != null && currentGuardLocked(context) != expectedGuard) return false
         if (!snapshot.signedIn) {
-            clearLocked(context)
+            clearLocked(context, freeze = false)
             return false
         }
         prefs(context).edit().putString(KEY_SNAPSHOT, snapshot.encode()).commit()
         true
     }
 
-    /** Atomically reads, transforms, and persists the snapshot only if the account epoch and clear
-     *  generation still match [expectedToken] and the account is still signed in. */
+    /** Atomically reads, transforms, persists, and publishes the snapshot only if not frozen and
+     *  the account epoch + clear generation still match [expectedGuard]. */
     @JvmStatic
     fun updateIfCurrent(
         context: Context,
-        expectedToken: Pair<Long, Long>,
+        expectedGuard: Pair<Long, Long>,
         transform: (WidgetSnapshot) -> WidgetSnapshot?,
     ): Boolean = synchronized(storeLock) {
-        val currentEpoch = runCatching { RecordingAccount.epoch(context) }.getOrDefault(0L)
-        if (expectedToken.first != currentEpoch || expectedToken.second != clearGen) return false
-        val existing = loadLocked(context)
-        val next = transform(existing) ?: return false
-        if (!next.signedIn) {
-            clearLocked(context)
-            return false
-        }
-        prefs(context).edit().putString(KEY_SNAPSHOT, next.encode()).commit()
+        updateLocked(context, expectedGuard, transform) != null
+    }
+
+    @JvmStatic
+    fun updateAndPublish(
+        context: Context,
+        expectedGuard: Pair<Long, Long>,
+        transform: (WidgetSnapshot) -> WidgetSnapshot?,
+        publish: (WidgetSnapshot) -> Unit,
+    ): Boolean = synchronized(storeLock) {
+        val written = updateLocked(context, expectedGuard, transform) ?: return false
+        publish(written)
+        true
+    }
+
+    @JvmStatic
+    fun loadAndPublish(
+        context: Context,
+        expectedGuard: Pair<Long, Long>? = null,
+        publish: (WidgetSnapshot) -> Unit,
+    ): Boolean = synchronized(storeLock) {
+        if (expectedGuard != null && currentGuardLocked(context) != expectedGuard) return false
+        publish(loadLocked(context))
         true
     }
 
@@ -613,8 +689,51 @@ object WidgetSnapshotStore {
     }
 
     @JvmStatic
-    fun clear(context: Context) = synchronized(storeLock) {
-        clearLocked(context)
+    fun clear(context: Context, freeze: Boolean = false) = synchronized(storeLock) {
+        clearLocked(context, freeze = freeze)
+    }
+
+    @JvmStatic
+    fun clearAndPublish(
+        context: Context,
+        freeze: Boolean = false,
+        publish: (WidgetSnapshot) -> Unit,
+    ) = synchronized(storeLock) {
+        clearLocked(context, freeze = freeze)
+        publish(WidgetSnapshot.signedOut())
+    }
+
+    private fun currentGuardLocked(context: Context): Pair<Long, Long> =
+        runCatching { RecordingAccount.epoch(context) }.getOrDefault(0L) to clearGen
+
+    private fun saveLocked(context: Context, json: String?, expectedAccountEpoch: Long?): Boolean {
+        if (frozen) return false
+        val currentEpoch = runCatching { RecordingAccount.epoch(context) }.getOrDefault(0L)
+        if (expectedAccountEpoch != null && expectedAccountEpoch != currentEpoch) return false
+        val parsed = WidgetSnapshot.decode(json)
+        if (parsed == null || !parsed.signedIn) {
+            clearLocked(context, freeze = false)
+            return false
+        }
+        prefs(context).edit().putString(KEY_SNAPSHOT, json).commit()
+        return true
+    }
+
+    private fun updateLocked(
+        context: Context,
+        expectedGuard: Pair<Long, Long>,
+        transform: (WidgetSnapshot) -> WidgetSnapshot?,
+    ): WidgetSnapshot? {
+        if (frozen) return null
+        if (currentGuardLocked(context) != expectedGuard) return null
+        val existing = loadLocked(context)
+        val next = transform(existing) ?: return null
+        if (!next.signedIn) {
+            clearLocked(context, freeze = false)
+            return null
+        }
+        prefs(context).edit().putString(KEY_SNAPSHOT, next.encode()).commit()
+        return next
     }
 
     private fun loadLocked(context: Context): WidgetSnapshot {
@@ -622,8 +741,9 @@ object WidgetSnapshotStore {
         return WidgetSnapshot.decode(raw)?.takeIf { it.signedIn } ?: WidgetSnapshot.signedOut()
     }
 
-    private fun clearLocked(context: Context) {
+    private fun clearLocked(context: Context, freeze: Boolean) {
         clearGen += 1L
+        if (freeze) frozen = true
         runCatching {
             prefs(context).edit().remove(KEY_SNAPSHOT).commit()
         }

@@ -1586,8 +1586,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   /// with the BLE recorder the ticker starts the link.
   Future<void> _setSource(String source) async {
     settings!.source = source;
-    await settings!.save();
     await Recorder.setSource(source);
+    await settings!.save();
     if ((running && status['source'] != source) || (source == 'ble' && status['micRecovery'] != null)) await _stop();
     autoStarted = DateTime(2000);
     await _refreshBoundRecorderName();

@@ -635,9 +635,9 @@ void main() {
   });
 
   group('widget toggle rules (source fail-closed & paused bean Resume)', () {
-    test('P0: switching from phone mic to disconnected bean BEFORE BLE starts NEVER starts phone mic', () {
-      // Stale prefs still say 'mic' while snapshot already says 'ble' and BLE link has not started yet
-      final decision = decideWidgetToggle(
+    test('P0: explicit source conflict (disconnected OR connected bean) rejects with sourceUnknown (never startMic or beanStart)', () {
+      // Disconnected: stale prefs say 'mic' while snapshot says 'ble'
+      final disconnectedConflict = decideWidgetToggle(
         signedIn: true,
         source: 'mic',
         snapshotSource: 'ble',
@@ -648,12 +648,44 @@ void main() {
         hwRecording: false,
         paused: false,
       );
-      expect(decision.kind, WidgetToggleKind.reject);
-      expect(decision.reasonCode, 'beanNotConnected');
-      expect(decision.kind, isNot(WidgetToggleKind.startMic));
+      expect(disconnectedConflict.kind, WidgetToggleKind.reject);
+      expect(disconnectedConflict.reasonCode, 'sourceUnknown');
+      expect(disconnectedConflict.kind, isNot(WidgetToggleKind.startMic));
+
+      // Connected: stale prefs say 'mic' while snapshot says 'ble' -> NEVER beanStart
+      final connectedConflictA = decideWidgetToggle(
+        signedIn: true,
+        source: 'mic',
+        snapshotSource: 'ble',
+        activeSource: null,
+        boundName: 'D3200-A1B2',
+        connected: true,
+        running: true,
+        hwRecording: false,
+        paused: false,
+      );
+      expect(connectedConflictA.kind, WidgetToggleKind.reject);
+      expect(connectedConflictA.reasonCode, 'sourceUnknown');
+      expect(connectedConflictA.kind, isNot(WidgetToggleKind.beanStart));
+
+      // Connected: prefs switched to 'ble' while snapshot still says 'mic' -> NEVER beanStart or startMic
+      final connectedConflictB = decideWidgetToggle(
+        signedIn: true,
+        source: 'ble',
+        snapshotSource: 'mic',
+        activeSource: null,
+        boundName: 'D3200-A1B2',
+        connected: true,
+        running: true,
+        hwRecording: false,
+        paused: false,
+      );
+      expect(connectedConflictB.kind, WidgetToggleKind.reject);
+      expect(connectedConflictB.reasonCode, 'sourceUnknown');
+      expect(connectedConflictB.kind, isNot(WidgetToggleKind.beanStart));
     });
 
-    test('P0: missing/unknown source fails closed without starting phone mic', () {
+    test('P0: missing/unknown source or snapshot-only mic fails closed without starting phone mic', () {
       final decision = decideWidgetToggle(
         signedIn: true,
         source: null,
@@ -668,6 +700,59 @@ void main() {
       expect(decision.kind, WidgetToggleKind.reject);
       expect(decision.reasonCode, 'sourceUnknown');
       expect(decision.kind, isNot(WidgetToggleKind.startMic));
+
+      final staleSnapMicOnly = decideWidgetToggle(
+        signedIn: true,
+        source: null,
+        snapshotSource: 'mic',
+        activeSource: null,
+        boundName: null,
+        connected: false,
+        running: false,
+        hwRecording: false,
+        paused: false,
+      );
+      expect(staleSnapMicOnly.kind, WidgetToggleKind.reject);
+      expect(staleSnapMicOnly.reasonCode, 'sourceUnknown');
+    });
+
+    test('P1-4: native todayS (even 0) is used directly instead of taking max with server speech_s', () {
+      const nowMs = 1798740000000;
+      final zeroNative = WidgetSnapshot.fromStatusAndConversations(
+        signedIn: true,
+        source: 'mic',
+        boundName: null,
+        status: const {'running': false, 'todayS': 0},
+        nowMs: nowMs,
+        conversations: const [],
+        contentUpdatedAtMs: nowMs,
+        serverTodaySeconds: 420,
+      );
+      expect(zeroNative.todaySeconds, 0);
+
+      final nonZeroNative = WidgetSnapshot.fromStatusAndConversations(
+        signedIn: true,
+        source: 'mic',
+        boundName: null,
+        status: const {'running': true, 'todayS': 60},
+        nowMs: nowMs,
+        conversations: const [],
+        contentUpdatedAtMs: nowMs,
+        serverTodaySeconds: 420,
+      );
+      expect(nonZeroNative.todaySeconds, 60);
+
+      final noNativeFallback = WidgetSnapshot.fromStatusAndConversations(
+        signedIn: true,
+        source: 'mic',
+        boundName: null,
+        status: const {'running': false},
+        nowMs: nowMs,
+        conversations: const [],
+        contentUpdatedAtMs: nowMs,
+        serverTodaySeconds: 420,
+      );
+      expect(noNativeFallback.todaySeconds, 420);
     });
 
     test('P1-2: connected paused bean sends beanResume (NOT beanStop)', () {

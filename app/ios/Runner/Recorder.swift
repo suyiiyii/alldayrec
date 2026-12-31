@@ -50,8 +50,11 @@ enum Recorder {
     let next = accounts.select(UploadTarget(a["server"] as? String, a["token"] as? String),
                                accountId: a["accountId"] as? String)
     if queue.refresh(from: next) {
+      if hasCredentials { WidgetSharedStore.unfreeze() }
       uploader?.retry()
     } else {
+      WidgetSharedStore.clear(freeze: true)
+      WidgetCenter.shared.reloadAllTimelines()
       queue.revoke()
       uploader?.cancel()
       if slicer != nil || link != nil || bean != nil { stop() }
@@ -67,7 +70,8 @@ enum Recorder {
       markedAt = 0
       applyNotice(.clear)
       queue = next
-      WidgetSharedStore.clear()
+      WidgetSharedStore.clear(freeze: !hasCredentials)
+      if hasCredentials { WidgetSharedStore.unfreeze() }
       WidgetCenter.shared.reloadAllTimelines()
       if #available(iOS 17.0, *) { Glance.clearLiveSummary() }
       DeviceLog.start(dir: next.support, prefs: next.prefs, target: { next.target })
@@ -364,13 +368,14 @@ enum Recorder {
           result(nil)
         }
       case "widgetSnapshot":
-        if let json = a["json"] as? String {
-          WidgetSharedStore.save(json: json)
-          WidgetCenter.shared.reloadAllTimelines()
+        if hasCredentials, let json = a["json"] as? String {
+          if WidgetSharedStore.save(json: json) {
+            WidgetCenter.shared.reloadAllTimelines()
+          }
         }
         result(nil)
       case "clearWidgetSnapshot":
-        WidgetSharedStore.clear()
+        WidgetSharedStore.clear(freeze: true)
         WidgetCenter.shared.reloadAllTimelines()
         result(nil)
       case "source":
@@ -480,22 +485,22 @@ enum Recorder {
   /// If `expectedEpoch` is provided and no longer matches `WidgetSharedStore.currentEpoch()`, the stale
   /// async callback is dropped without overwriting a post-logout cleared store.
   static func syncWidgetRecordingState(feedback: String?, expectedEpoch: UInt64? = nil) {
+    if WidgetSharedStore.isFrozen() { return }
     if let expected = expectedEpoch, expected != WidgetSharedStore.currentEpoch() {
       return
     }
     guard hasCredentials else {
-      WidgetSharedStore.clear()
+      WidgetSharedStore.clear(freeze: true)
       WidgetCenter.shared.reloadAllTimelines()
       return
     }
     var snap = WidgetSharedStore.load()
     let nowMs = now()
     let st = status()
-    let resolvedSource = WidgetToggleEvaluator.resolveSource(
-      prefsSource: defaults.string(forKey: "source"),
-      snapshotSource: snap.signedIn ? snap.source : nil,
-      activeSource: st["source"] as? String
-    ) ?? "mic"
+    let prefsSource = defaults.string(forKey: "source")
+    let resolvedSource = (prefsSource == "ble" || prefsSource == "mic")
+      ? prefsSource!
+      : ((st["source"] as? String) ?? (snap.signedIn ? snap.source : "mic"))
     let ble = resolvedSource == "ble"
     let connected = ble && (st["connected"] as? Bool == true)
     let running = st["running"] as? Bool == true
@@ -521,7 +526,7 @@ enum Recorder {
       recState = .disconnected
     }
 
-    let todayS = RecordingToday.seconds(now: nowMs, queue: dir, archive: archiveURL(), prefs: defaults)
+    let todayS = max(0, RecordingToday.seconds(now: nowMs, queue: dir, archive: archiveURL(), prefs: defaults))
     if !snap.signedIn {
       snap = WidgetSnapshot(signedIn: true, updatedAtMs: 0, recordingState: recState,
                             source: ble ? "ble" : "mic", deviceKind: !ble ? "mic" : (isBean ? "bean" : "lr"),
@@ -532,7 +537,7 @@ enum Recorder {
       snap.deviceKind = !ble ? "mic" : (isBean ? "bean" : "lr")
       snap.deviceName = boundName
       snap.connected = connected
-      snap.todaySeconds = max(snap.todaySeconds, todayS)
+      snap.todaySeconds = todayS
     }
     if let feedback {
       snap.actionFeedback = feedback

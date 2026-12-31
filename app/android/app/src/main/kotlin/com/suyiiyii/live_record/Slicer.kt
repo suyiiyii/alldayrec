@@ -16,13 +16,16 @@ import java.nio.ByteBuffer
  *  named by the wall time of their first frame. With the BLE recorder as the source (`ble`) the microphone stays off:
  *  BleLink makes the pieces, as long as sliceS() says, and counts them in `files`. */
 class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: Int, @Volatile var offS: Int,
-             private val ble: Boolean = false, private val am: AudioManager? = null, private val device: String = "phone") {
+             private val ble: Boolean = false, private val am: AudioManager? = null, private val device: String = "phone",
+             private val onPiecePublished: ((File) -> Unit)? = null) {
     private val events = DeviceLog.channel()
     @Volatile var foreground = true
     @Volatile var screenOff = false
     @Volatile private var running = false
     @Volatile var files = 0
     @Volatile var error: String? = null
+    /** Wall-clock start (ms) of the currently open, unflushed `.part` piece (0 when no piece is open). */
+    @Volatile var activePieceStartMs: Long = 0L
     /** The BLE recorder's name: pieces carry it in their file name (start, '@', device name, then .ogg) and go up as that device. */
     @Volatile var tag: String? = null
     private var thread: Thread? = null
@@ -59,11 +62,13 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
         if (muxer != null && (ptsUs - fileStartUs >= fileSlice * 1_000_000L ||
                 (state < fileSlice && ptsUs - fileStartUs >= state * 1_000_000L))) closeFile()
         if (muxer == null) {
-            part = File(dir, "${wallMs + ptsUs / 1000}${tag?.let { "@$it" } ?: ""}.part")
+            val pieceStart = wallMs + ptsUs / 1000
+            part = File(dir, "$pieceStart${tag?.let { "@$it" } ?: ""}.part")
             muxer = MediaMuxer(part!!.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG).also {
                 track = it.addTrack(format!!)
                 it.start()
             }
+            activePieceStartMs = pieceStart
             fileStartUs = ptsUs
             fileSlice = state
         }
@@ -73,7 +78,12 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
     private fun closeFile() {
         muxer?.let { it.stop(); it.release() }
         muxer = null
-        part?.let { publishPiece(it); files++ }
+        activePieceStartMs = 0L
+        part?.let {
+            val published = publishPiece(it)
+            files++
+            onPiecePublished?.invoke(published)
+        }
         part = null
     }
 
@@ -110,9 +120,11 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
     companion object {
         internal fun publishPiece(part: File, move: (File, File) -> Unit = { from, to ->
             java.nio.file.Files.move(from.toPath(), to.toPath())
-        }) {
+        }): File {
             if (part.length() == 0L) throw java.io.IOException("Empty recording. Check free space and restart recording.")
-            move(part, File(part.parentFile, part.nameWithoutExtension + ".ogg"))
+            val target = File(part.parentFile, part.nameWithoutExtension + ".ogg")
+            move(part, target)
+            return target
         }
 
         /** The app adds no gain of its own (the phone is louder than the standard already), and each microphone piece
