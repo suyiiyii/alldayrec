@@ -17,8 +17,9 @@ installNativeSession();
 document.addEventListener("touchstart", () => {}, { passive: true });
 installSelectionGuard();
 // the online demo (vp build --mode demo): its snapshot, clock and socket in place before anything asks (demo.ts)
+const setup = location.pathname === "/setup";
 if (import.meta.env.MODE === "demo") await import("./demo");
-else installAccountTime();
+else if (!setup) installAccountTime();
 // the language picked on 我的 in this browser; none: the browser's, then the tenant's (what the models write in)
 const picked = localStorage.lang;
 setLang(
@@ -35,7 +36,7 @@ if (inApp) {
     if (value === "zh" || value === "en") setLang(value);
   });
 }
-if (inApp || (picked !== "en" && picked !== "zh"))
+if (!setup && (inApp || (picked !== "en" && picked !== "zh")))
   get<{ lang: "zh" | "en" }>("/api/lang").then(
     (r) => {
       if (changed) return;
@@ -47,6 +48,8 @@ if (inApp || (picked !== "en" && picked !== "zh"))
     },
     () => {},
   );
-const app = createApp(App).use(router).use(i18n);
-installWebPerf(app, router);
+const app = setup
+  ? createApp((await import("./pages/Setup.vue")).default).use(i18n)
+  : createApp(App).use(router).use(i18n);
+if (!setup) installWebPerf(app, router);
 app.mount("#app");
