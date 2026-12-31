@@ -153,26 +153,14 @@ void main() {
     });
   });
 
-  group('WindowsHostUtils - tasklist / taskkill argv helpers', () {
-    test('builds safe argument vectors without shell strings and parses tasklist CSV', () {
+  group('WindowsHostUtils - tasklist argv helper', () {
+    test('builds safe argument vector without shell strings and parses tasklist CSV', () {
       expect(
         WindowsHostUtils.buildTasklistArgs(4242),
         ['/FI', 'PID eq 4242', '/FO', 'CSV', '/NH'],
       );
       expect(
-        WindowsHostUtils.buildTaskkillArgs(4242),
-        ['/PID', '4242', '/T'],
-      );
-      expect(
-        WindowsHostUtils.buildTaskkillArgs(4242, force: true),
-        ['/PID', '4242', '/T', '/F'],
-      );
-      expect(
         () => WindowsHostUtils.buildTasklistArgs(0),
-        throwsArgumentError,
-      );
-      expect(
-        () => WindowsHostUtils.buildTaskkillArgs(-1),
         throwsArgumentError,
       );
 
@@ -195,6 +183,17 @@ void main() {
           '"python.exe","42420","Console","1","45,120 K"\r\n',
           4242,
         ),
+        isFalse,
+      );
+    });
+
+    test('terminateManagedProcessTree fails closed when native bridge is missing (no raw-PID taskkill)', () async {
+      const unbound = MethodChannel('com.alldayrec.launcher/desktop-missing-test');
+      final unboundHost = WindowsDesktopHost(channel: unbound);
+      addTearDown(unboundHost.dispose);
+
+      expect(
+        await unboundHost.terminateManagedProcessTree(4242, force: true),
         isFalse,
       );
     });

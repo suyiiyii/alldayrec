@@ -178,19 +178,6 @@ class WindowsHostUtils {
     return false;
   }
 
-  /// Builds safe argument vector for `taskkill.exe` (no shell string concatenation).
-  static List<String> buildTaskkillArgs(int pid, {bool force = false}) {
-    if (pid <= 0) {
-      throw ArgumentError.value(pid, 'pid', 'PID must be positive');
-    }
-    return <String>[
-      '/PID',
-      '$pid',
-      '/T',
-      if (force) '/F',
-    ];
-  }
-
   static String? _envIgnoreCase(Map<String, String> env, String key) {
     final direct = env[key];
     if (direct != null) return direct;
@@ -464,12 +451,9 @@ class WindowsDesktopHost extends DesktopHost {
           }) ??
           false;
     } on MissingPluginException {
-      if (!Platform.isWindows) return false;
-      final result = await Process.run(
-        'taskkill.exe',
-        WindowsHostUtils.buildTaskkillArgs(pid, force: force),
-      );
-      return result.exitCode == 0;
+      // Fail closed without the native Win32 Job Object bridge: never invoke
+      // raw-PID `taskkill /T`, which could signal an unrelated reused PID.
+      return false;
     } on PlatformException {
       return false;
     }

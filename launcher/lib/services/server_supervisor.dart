@@ -49,12 +49,14 @@ class ProcessLaunchSpec {
     required this.arguments,
     required this.environment,
     this.workingDirectory,
+    this.includeParentEnvironment = true,
   });
 
   final String executable;
   final List<String> arguments;
   final Map<String, String> environment;
   final String? workingDirectory;
+  final bool includeParentEnvironment;
 }
 
 abstract interface class ProcessLauncher {
@@ -69,6 +71,7 @@ class IoProcessLauncher implements ProcessLauncher {
       spec.arguments,
       workingDirectory: spec.workingDirectory,
       environment: spec.environment,
+      includeParentEnvironment: spec.includeParentEnvironment,
     );
     return IoManagedProcess(proc);
   }
@@ -144,6 +147,11 @@ class ServerCommandResolver {
       if (entry.key.toLowerCase() == lower) return entry.value;
     }
     return null;
+  }
+
+  void _removeEnvIgnoreCase(Map<String, String> env, String name) {
+    final lower = name.toLowerCase();
+    env.removeWhere((key, _) => key.toLowerCase() == lower);
   }
 
   void _prependPath(Map<String, String> env, String dir) {
@@ -267,18 +275,22 @@ class ServerCommandResolver {
 
     final parentDir = _path.dirname(pythonExe);
     final parentName = _path.basename(parentDir).toLowerCase();
+    var isolateParentEnv = false;
     if (parentName == 'python') {
       // Relocatable standalone Windows bundle: server\python\python.exe + server\site-packages
-      // (zero dependency on build-machine pyvenv.cfg paths).
+      // Strictly strip any parent-inherited VIRTUAL_ENV/PYTHONPATH/PYTHONHOME
+      // and disable parent env merging so host venvs cannot pollute the bundle.
+      isolateParentEnv = true;
+      _removeEnvIgnoreCase(env, 'VIRTUAL_ENV');
+      _removeEnvIgnoreCase(env, 'PYTHONPATH');
+      _removeEnvIgnoreCase(env, 'PYTHONHOME');
+
       env['PYTHONHOME'] = parentDir;
       _prependPath(env, parentDir);
 
       final sitePackages = _path.join(_path.dirname(parentDir), 'site-packages');
       if (_directoryExists(sitePackages)) {
-        final sep = _isWindows ? ';' : ':';
-        final existing = env['PYTHONPATH'] ?? '';
-        env['PYTHONPATH'] =
-            existing.isEmpty ? sitePackages : '$sitePackages$sep$existing';
+        env['PYTHONPATH'] = sitePackages;
       }
     } else if (parentName == 'scripts' || parentName == 'bin') {
       final venvDir = _path.dirname(parentDir);
@@ -296,6 +308,7 @@ class ServerCommandResolver {
       executable: pythonExe,
       arguments: <String>['-m', 'alldayrec', '--port', '$port'],
       environment: env,
+      includeParentEnvironment: !isolateParentEnv,
     );
   }
 
@@ -446,6 +459,8 @@ class ServerSupervisor extends ChangeNotifier {
 
   ServerRunState _state = ServerRunState.stopped;
   ManagedProcess? _process;
+  Future<ManagedProcess>? _pendingLaunch;
+  bool _treeStopUnverified = false;
   DateTime? _startedAt;
   DateTime? _nextRetryAt;
   int _consecutiveFailures = 0;
@@ -475,7 +490,9 @@ class ServerSupervisor extends ChangeNotifier {
   String? get conflictMessage => _conflictMessage;
   String get logFilePath => _logFile.path;
   int? get pid => _process?.pid;
-  bool get hasStuckProcess => _process != null && _state == ServerRunState.failed;
+  bool get hasStuckProcess =>
+      (_process != null || _treeStopUnverified) &&
+      _state == ServerRunState.failed;
   FfmpegResolution get ffmpegResolution => commandResolver.resolveFfmpeg();
 
   /// One-time setup or login URL parsed from server stdout (kept in memory only, never logged).
@@ -519,12 +536,13 @@ class ServerSupervisor extends ChangeNotifier {
         _state == ServerRunState.setupRequired) {
       return;
     }
-    if (_process != null) {
+    if (_process != null || _treeStopUnverified) {
       _state = ServerRunState.failed;
-      _failureReason =
-          '上一个服务端进程（PID ${_process!.pid}）尚未退出，已阻止重复启动，请先在任务管理器中确认并结束该进程。';
+      _failureReason = _process != null
+          ? '上一个服务端进程（PID ${_process!.pid}）尚未退出，已阻止重复启动，请先在任务管理器中确认并结束该进程。'
+          : '上一次托管进程树终止未确认成功，已阻止重复启动，请先在任务管理器中确认并清理残余进程。';
       _appendLog(
-        '[launcher] refusing to start duplicate server while previous process (pid=${_process!.pid}) is still held',
+        '[launcher] refusing to start duplicate server while previous process/tree stop is unverified',
       );
       notifyListeners();
       return;
@@ -584,9 +602,14 @@ class ServerSupervisor extends ChangeNotifier {
     _appendLog('[launcher] starting server on port $_port via ${spec.executable}');
 
     ManagedProcess proc;
+    final launchFuture = processLauncher.start(spec);
+    _pendingLaunch = launchFuture;
     try {
-      proc = await processLauncher.start(spec);
+      proc = await launchFuture;
     } catch (_) {
+      if (identical(_pendingLaunch, launchFuture)) {
+        _pendingLaunch = null;
+      }
       _handleUnexpectedExit(
         gen,
         exitCode: -1,
@@ -594,9 +617,16 @@ class ServerSupervisor extends ChangeNotifier {
       );
       return;
     }
+    if (identical(_pendingLaunch, launchFuture)) {
+      _pendingLaunch = null;
+    }
 
     if (_disposed || gen != _generation || _manualStopRequested) {
-      proc.kill(ProcessSignal.sigkill);
+      // When stop() was requested concurrently, stop() awaits `launchFuture`
+      // and owns verified termination; only dispose() without stop() kills here.
+      if (_disposed && !_manualStopRequested) {
+        proc.kill(ProcessSignal.sigkill);
+      }
       return;
     }
 
@@ -922,9 +952,20 @@ class ServerSupervisor extends ChangeNotifier {
     _nextRetryAt = null;
     _generation += 1;
 
-    final proc = _process;
+    var proc = _process;
+    if (proc == null && _pendingLaunch != null) {
+      final inflight = _pendingLaunch!;
+      try {
+        proc = await inflight;
+        _process = proc;
+      } catch (_) {
+        proc = null;
+      }
+    }
     if (proc == null) {
-      if (_state != ServerRunState.externalRunning) {
+      if (_treeStopUnverified) {
+        _state = ServerRunState.failed;
+      } else if (_state != ServerRunState.externalRunning) {
         _state = ServerRunState.stopped;
         _startedAt = null;
       }
@@ -934,6 +975,7 @@ class ServerSupervisor extends ChangeNotifier {
 
     _appendLog('[launcher] stopping server process (pid=${proc.pid})');
     var exited = false;
+    var treeConfirmed = true;
     if (terminateProcessTree != null) {
       var softSent = false;
       try {
@@ -955,9 +997,10 @@ class ServerSupervisor extends ChangeNotifier {
         } catch (_) {
           forceOk = false;
         }
+        treeConfirmed = forceOk;
         if (!forceOk) {
           _appendLog(
-            '[launcher] native process-tree termination failed (pid=${proc.pid}); trying direct kill',
+            '[launcher] native process-tree termination failed (pid=${proc.pid}); trying direct root kill without marking tree clean',
           );
           proc.kill(ProcessSignal.sigkill);
         }
@@ -985,35 +1028,48 @@ class ServerSupervisor extends ChangeNotifier {
       }
     }
 
-    if (!exited) {
-      // Fail closed: never clear `_process` or falsely report `stopped` when
-      // termination failed or timed out, preventing duplicate spawns.
+    if (!exited || !treeConfirmed) {
+      // Fail closed: never falsely report `stopped` when either root exit timed
+      // out or Job Object process-tree termination was not confirmed.
       _state = ServerRunState.failed;
-      _failureReason =
-          '停止服务端进程失败或超时（PID ${proc.pid} 仍未退出），已阻止重复启动，请在任务管理器中确认并结束该进程。';
+      if (!treeConfirmed) {
+        _treeStopUnverified = true;
+      }
+      _failureReason = !exited
+          ? '停止服务端进程失败或超时（PID ${proc.pid} 仍未退出），已阻止重复启动，请在任务管理器中确认并结束该进程。'
+          : '托管进程树终止未确认成功（PID ${proc.pid}），为防止孤儿进程残留已阻止重启，请在任务管理器中确认并清理残余进程。';
       _appendLog(
-        '[launcher] failed to stop server process (pid=${proc.pid}); refusing to report stopped',
+        '[launcher] failed to verify server stop (pid=${proc.pid}, exited=$exited, treeConfirmed=$treeConfirmed); refusing to report stopped',
       );
-      unawaited(
-        proc.exitCode.then((_) {
-          if (!_disposed && identical(_process, proc)) {
-            _clearLogSubs();
-            _process = null;
-            _startedAt = null;
-            if (_manualStopRequested && _state == ServerRunState.failed) {
-              _state = ServerRunState.stopped;
-              _failureReason = null;
+      if (exited) {
+        _clearLogSubs();
+        _process = null;
+        _startedAt = null;
+      } else {
+        unawaited(
+          proc.exitCode.then((_) {
+            if (!_disposed && identical(_process, proc)) {
+              _clearLogSubs();
+              _process = null;
+              _startedAt = null;
+              if (_manualStopRequested &&
+                  !_treeStopUnverified &&
+                  _state == ServerRunState.failed) {
+                _state = ServerRunState.stopped;
+                _failureReason = null;
+              }
+              notifyListeners();
             }
-            notifyListeners();
-          }
-        }),
-      );
+          }),
+        );
+      }
       notifyListeners();
       return;
     }
 
     _clearLogSubs();
     _process = null;
+    _treeStopUnverified = false;
     _startedAt = null;
     _state = ServerRunState.stopped;
     notifyListeners();

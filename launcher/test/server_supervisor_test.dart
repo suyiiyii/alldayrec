@@ -78,6 +78,18 @@ class FakeProcessLauncher implements ProcessLauncher {
   }
 }
 
+class _DelayedProcessLauncher implements ProcessLauncher {
+  _DelayedProcessLauncher(this.future);
+  final Future<ManagedProcess> future;
+  int startCalls = 0;
+
+  @override
+  Future<ManagedProcess> start(ProcessLaunchSpec spec) {
+    startCalls += 1;
+    return future;
+  }
+}
+
 void main() {
   late Directory tempDir;
 
@@ -439,7 +451,7 @@ void main() {
   });
 
   group('Windows command resolution, process tree hooks & auth error precision', () {
-    test('resolves relocatable standalone server/python/python.exe + site-packages without pyvenv.cfg (P1-1)', () {
+    test('resolves relocatable standalone server/python/python.exe + site-packages and strips parent VIRTUAL_ENV/PYTHONPATH/PYTHONHOME (P1-1)', () {
       final resolver = ServerCommandResolver(
         isWindows: true,
         bundledPythonPath:
@@ -453,6 +465,9 @@ void main() {
         environment: const <String, String>{
           'Path': r'C:\Windows\System32',
           'LOCALAPPDATA': r'C:\Users\demo\AppData\Local',
+          'VIRTUAL_ENV': r'C:\Users\demo\other-venv',
+          'PythonPath': r'C:\Users\demo\host-libs',
+          'pythonhome': r'C:\Users\demo\host-python',
         },
       );
 
@@ -466,6 +481,7 @@ void main() {
         r'C:\Program Files\AllDayRec\server\python\python.exe',
       );
       expect(spec.arguments, ['-m', 'alldayrec', '--port', '8770']);
+      expect(spec.includeParentEnvironment, isFalse);
       expect(spec.environment['DATA_DIR'], r'C:\Users\demo\AppData\Local\AllDayRec');
       expect(spec.environment['PYTHONDONTWRITEBYTECODE'], '1');
       expect(spec.environment['PYTHONUTF8'], '1');
@@ -475,7 +491,13 @@ void main() {
         spec.environment['PYTHONPATH'],
         r'C:\Program Files\AllDayRec\server\site-packages',
       );
-      expect(spec.environment.containsKey('VIRTUAL_ENV'), isFalse);
+      expect(
+        spec.environment.keys.map((k) => k.toLowerCase()),
+        isNot(contains('virtual_env')),
+      );
+      expect(spec.environment['PYTHONPATH'], isNot(contains('host-libs')));
+      expect(spec.environment.containsKey('PythonPath'), isFalse);
+      expect(spec.environment.containsKey('pythonhome'), isFalse);
       // Must update existing `Path` key on Windows without creating a duplicate `PATH`.
       expect(spec.environment.containsKey('PATH'), isFalse);
       expect(
@@ -554,7 +576,47 @@ void main() {
       expect(terminated.any((t) => t.pid == 6151 && t.force), isTrue);
     });
 
-    test('refuses to report stopped or respawn duplicate when force-stop fails/times out (P1-3)', () async {
+    test('stop() awaits in-flight processLauncher.start() and verifies exit even when child ignores kill', () async {
+      final launchCompleter = Completer<ManagedProcess>();
+      final delayedLauncher = _DelayedProcessLauncher(launchCompleter.future);
+      final sup = ServerSupervisor(
+        portProbe: FakePortProbe(PortProbeResult.free),
+        processLauncher: delayedLauncher,
+        commandResolver: ServerCommandResolver(),
+        healthCheck: (_) async => true,
+        dataDir: tempDir.path,
+        gracefulStopTimeout: const Duration(milliseconds: 25),
+        forceStopTimeout: const Duration(milliseconds: 35),
+      );
+      addTearDown(sup.dispose);
+
+      final startFuture = sup.start();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(delayedLauncher.startCalls, 1);
+
+      var stopFinished = false;
+      final stopFuture = sup.stop().then((_) => stopFinished = true);
+      await Future<void>.delayed(const Duration(milliseconds: 15));
+      // Must NOT report stopped prematurely while start() is still in flight.
+      expect(stopFinished, isFalse);
+
+      final stuckProc = FakeManagedProcess(pid: 6188, ignoreKill: true);
+      launchCompleter.complete(stuckProc);
+      await Future.wait([startFuture, stopFuture]);
+
+      expect(stopFinished, isTrue);
+      expect(stuckProc.signals, contains(ProcessSignal.sigkill));
+      expect(sup.state, ServerRunState.failed);
+      expect(sup.hasStuckProcess, isTrue);
+      expect(sup.pid, 6188);
+
+      stuckProc.completeExit(0);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(sup.hasStuckProcess, isFalse);
+      expect(sup.state, ServerRunState.stopped);
+    });
+
+    test('refuses to report stopped or respawn duplicate when force-stop times out and recovers on exit (P1-3)', () async {
       late FakeManagedProcess stuckProc;
       final launcher = FakeProcessLauncher((_, _) {
         stuckProc = FakeManagedProcess(pid: 6200, ignoreKill: true);
@@ -568,7 +630,7 @@ void main() {
         dataDir: tempDir.path,
         gracefulStopTimeout: const Duration(milliseconds: 30),
         forceStopTimeout: const Duration(milliseconds: 40),
-        terminateProcessTree: (pid, {bool force = false}) async => false,
+        terminateProcessTree: (pid, {bool force = false}) async => force,
       );
       addTearDown(sup.dispose);
 
@@ -593,6 +655,41 @@ void main() {
       expect(sup.hasStuckProcess, isFalse);
       expect(sup.pid, isNull);
       expect(sup.state, ServerRunState.stopped);
+    });
+
+    test('keeps failed/hasStuckProcess and blocks restart when terminateProcessTree returns false even if root kill exits (P1-3)', () async {
+      late FakeManagedProcess rootProc;
+      final launcher = FakeProcessLauncher((_, _) {
+        rootProc = FakeManagedProcess(pid: 6201); // root kill succeeds immediately
+        return rootProc;
+      });
+      final sup = ServerSupervisor(
+        portProbe: FakePortProbe(PortProbeResult.free),
+        processLauncher: launcher,
+        commandResolver: ServerCommandResolver(),
+        healthCheck: (_) async => true,
+        dataDir: tempDir.path,
+        gracefulStopTimeout: const Duration(milliseconds: 30),
+        forceStopTimeout: const Duration(milliseconds: 40),
+        terminateProcessTree: (pid, {bool force = false}) async => false,
+      );
+      addTearDown(sup.dispose);
+
+      await sup.start();
+      expect(sup.state, ServerRunState.running);
+
+      await sup.stop();
+      expect(rootProc.signals, contains(ProcessSignal.sigkill));
+      // Even though root exited, process tree stop was NOT confirmed -> must NOT report stopped.
+      expect(sup.state, ServerRunState.failed);
+      expect(sup.hasStuckProcess, isTrue);
+      expect(sup.failureReason, contains('托管进程树终止未确认成功'));
+
+      // Restart must remain blocked until operator cleans up.
+      await sup.start();
+      expect(launcher.specs.length, 1);
+      expect(sup.state, ServerRunState.failed);
+      expect(sup.hasStuckProcess, isTrue);
     });
 
     test('parses quoted Windows custom command with spaces without shell splitting', () {
