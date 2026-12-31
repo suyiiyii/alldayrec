@@ -20,11 +20,11 @@ enum Ble {
   static let timeEveryMs: Int64 = 10 * 60_000  // the phone's clock into the stream again: the board's drifts
 
   /// A unit's full name (LR-P1-XXXX: board and address).
-  static func isFull(_ n: String?) -> Bool { n?.range(of: "^LR-[A-Z0-9]+-[0-9A-F]{4}$", options: .regularExpression) != nil }
+  static func isFull(_ n: String?) -> Bool { Store.fullName(n) }
 
   /// The best name of `names` (advertisement or scan response, iOS's name cache): a full one, else the board name.
   static func name(_ names: [String?]) -> String? {
-    names.first(where: isFull) ?? names.first { $0?.range(of: "^LR-[A-Z0-9]+$", options: .regularExpression) != nil } ?? nil
+    Store.boardName(names)
   }
 
   /// The name pieces carry and the server sees: safe in a file name (the web gateway cleans it the same way).
@@ -297,6 +297,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private var central: CBCentralManager?
   @Shared private var on = true
   @Shared private var peripheral: CBPeripheral?
+  @Shared private var advertisement: Data? = nil
   @Shared private var conn: Conn?  // the connection a session belongs to (nil: none up)
   private let one = NSLock()       // one session at a time: an old one may still be finishing
   @Shared private var pairingFailed = false
@@ -410,6 +411,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       return Ble.log("scan: \(name ?? "-") (advertised \(a[CBAdvertisementDataLocalNameKey] as? String ?? "no name")) \(p.identifier)")
     }
     if a[CBAdvertisementDataIsConnectable] as? Bool == false { state = ["code": "elsewhere", "name": bound]; return }
+    advertisement = a[CBAdvertisementDataManufacturerDataKey] as? Data
     c.stopScan()
     Ble.log("found \(p.identifier) \(bound) rssi=\(rssi)")
     prefs.set(p.identifier.uuidString, forKey: "bleId")
@@ -522,9 +524,12 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     return [UInt8](try op(c, "read \(u)", timeout: timeout) { c.p.readValue(for: ch) })
   }
 
-  private func write(_ c: Conn, _ u: CBUUID, _ v: [UInt8]) throws {
+  private func write(_ c: Conn, _ u: CBUUID, _ v: [UInt8], until: DispatchTime? = nil) throws {
     let ch = try chr(c, Ble.store, u)
-    _ = try op(c, "write \(u)") { c.p.writeValue(Data(v), for: ch, type: .withResponse) }
+    _ = try op(c, "write \(u)") { [self] in
+      if let until, DispatchTime.now() >= until || !alive(c) { done(Gone()); return }
+      c.p.writeValue(Data(v), for: ch, type: .withResponse)
+    }
   }
 
   /// Already on: a connection iOS kept for the app while it was not running (state restoration).
@@ -552,7 +557,10 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       let b = [UInt8](v)
       live.put(b)
       listening?.feed(b)
-    case Ble.ctrl: ctrl.put([UInt8](v))
+    case Ble.ctrl:
+      if let code = v.first, (0xC0...0xDF).contains(code) {
+        if commandBusy && conn?.p === p { extensions.put([UInt8](v)) }
+      } else if !v.isEmpty { ctrl.put([UInt8](v)) }
     case Ble.data: data.put([UInt8](v))
     default: done(error, v)
     }
@@ -745,6 +753,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     for (k, c) in [("model", Ble.model), ("fw", Ble.fwRev)] {
       h[k] = (fresh ? nil : hw[k] as? String) ?? (try? read(p, Ble.dis, c)).map { String(decoding: $0, as: UTF8.self) } ?? NSNull()
     }
+    for (key, value) in Store.rawStatus(t, advertisement) { h[key] = value }
     hw = h
     prefs.set(h["model"] as? String, forKey: "bleModel")  // for the page while not connected
     prefs.set(h["fw"] as? String, forKey: "bleFw")
@@ -824,6 +833,52 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       ok = (try? write(p, Ble.ctrl, [5, 1])) != nil
     }
     return done.wait(timeout: .now() + 20) == .success && ok
+  }
+
+  private let commandLock = NSLock()
+  @Shared private var commandBusy = false
+  private let extensions = Inbox<[UInt8]>()
+
+  // Called off the main thread. Serialize the write with card operations, but let
+  // the session continue sending ACKs while this caller waits for the notification.
+  func command(_ device: String, _ op: Int, _ payload: Data, _ expect: Bool, _ timeout: Int) -> (String?, Data?) {
+    guard (0x40...0x5F).contains(op) else { return ("opcode_forbidden", nil) }
+    guard Store.allowedCommand(op, payload.count) else { return ("invalid_params", nil) }
+    guard Ble.isFull(device) else { return ("device_not_supported", nil) }
+    guard let bound = conn else { return ("device_not_connected", nil) }
+    func ready() -> Bool {
+      alive(bound) && state["code"] as? String == "connected" && tag == device && prefs.string(forKey: "bleName") == device
+    }
+    guard ready() else { return ("device_not_connected", nil) }
+    guard commandLock.try() else { return ("busy", nil) }
+    commandBusy = true
+    defer { commandBusy = false; commandLock.unlock() }
+    let deadline = DispatchTime.now() + .milliseconds(min(30000, max(1000, timeout)))
+    let sent = Inbox<String>()
+    jobs.put { [self] p in
+      guard p === bound, ready() else { sent.put("device_not_connected"); return }
+      guard DispatchTime.now() < deadline else { sent.put("timeout"); return }
+      guard payload.count + 1 <= q.sync(execute: { p.p.maximumWriteValueLength(for: .withoutResponse) }) else {
+        sent.put("invalid_params"); return
+      }
+      do {
+        extensions.clear()
+        try write(p, Ble.ctrl, [UInt8(op)] + [UInt8](payload), until: deadline)
+        sent.put("")
+      } catch { sent.put("io_error") }
+    }
+    func remaining() -> TimeInterval {
+      max(0, Double(Int64(deadline.uptimeNanoseconds) - Int64(DispatchTime.now().uptimeNanoseconds)) / 1e9)
+    }
+    guard let error = sent.poll(remaining()) else { return ("timeout", nil) }
+    if !error.isEmpty { return (error, nil) }
+    if !expect { return (nil, nil) }
+    while remaining() > 0 && ready() {
+      guard let frame = extensions.poll(min(remaining(), 0.2)), frame.first == UInt8(op | 0x80) else { continue }
+      guard frame.count <= 244 else { return ("invalid_params", nil) }
+      return (nil, Data(frame))
+    }
+    return (ready() ? "timeout" : "device_not_connected", nil)
   }
 
   /// A card with no file system (hw card "blank") formatted by the board (CTRL 0x09, its card_kb as the code): its

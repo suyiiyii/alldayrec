@@ -13,6 +13,17 @@ func check<T: Equatable>(_ got: T, _ want: T, _ what: String, line: Int = #line)
   if got != want { print("FAIL line \(line) \(what): got \(got), want \(want)"); exit(1) }
 }
 
+check(Store.fullName("LR-N6-2022-ABCD"), true, "hyphenated board")
+check(Store.fullName("LR-N6--ABCD"), false, "empty model segment")
+check(Store.fullName("D3200-ABCD"), false, "bean")
+
+check(Store.boardName(["LR-N6-2022", "LR-N6-2022-ABCD"]), "LR-N6-2022-ABCD", "prefer full name")
+let futureStatus = Store.rawStatus([UInt8](repeating: 0, count: 59) + [1], Data([255,255,1,2,3,4]))
+check(futureStatus["time_extra_b64"], "AQ==", "opaque TIME")
+check(futureStatus["adv_extra_b64"], "BA==", "opaque manufacturer data")
+for op in 0...255 { check(Store.allowedCommand(op, 240), (64...95).contains(op), "reserved range") }
+check(Store.allowedCommand(64, 241), false, "oversize")
+
 // Resolve relative to this source, not the process working directory. CI compiles using an absolute source path.
 let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
   .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("fixtures/record-stream.json")

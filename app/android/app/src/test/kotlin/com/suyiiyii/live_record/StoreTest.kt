@@ -418,6 +418,16 @@ class StoreTest {
 /** The list names a recorder without its scan response (10-04: a recorder busy with another phone gave none). */
 class NameTest {
     @Test fun name() {
+        assertEquals("LR-N6-2022-ABCD", Ble.fullName(listOf("LR-N6-2022"), "AB:CD"))
+        assertEquals("LR-N6-2022-ABCD", Ble.fullName(listOf("LR-N6-2022", "LR-N6-2022-ABCD"), "AB:CD"))
+        val raw = Ble.rawStatus(ByteArray(59) + 1.toByte(), byteArrayOf(1, 2, 3, 4))
+        assertEquals("AQ==", raw["time_extra_b64"])
+        assertEquals("BA==", raw["adv_extra_b64"])
+        for (op in 0..255) assertEquals(op in 64..95, Ble.allowedCommand(op, 240))
+        assertFalse(Ble.allowedCommand(64, 241))
+        assertTrue(Ble.fullName("LR-N6-2022-ABCD"))
+        assertFalse(Ble.fullName("LR-N6--ABCD"))
+        assertFalse(Ble.fullName("LR-N6-2022-ZZZZ"))
         assertEquals("LR-X1-3F2A", Ble.fullName(listOf("LR-X1-3F2A", null), "C0:FF:EE:00:3F:2A"))  // scan response
         assertEquals("LR-X1-3F2A", Ble.fullName(listOf("LR-X1", null), "C0:FF:EE:00:3F:2A"))       // advertisement only
         assertEquals("LR-P1-1A2B", Ble.fullName(listOf(null, "LR-P1-1A2B"), "C0:FF:EE:00:1A:2B"))  // the name cache

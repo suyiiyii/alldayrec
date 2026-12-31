@@ -132,12 +132,35 @@ enum Recorder {
         UIApplication.shared.open(u, options: [:]) { ok in result(ok) }
       case "version": result(DeviceLog.version)  // 我的 › 关于
       case "cacheDir": result(NSTemporaryDirectory())
-      case "share":  // 导出音频: a file to the system share sheet, answered as it opens (as Android's): no way out of the sheet
+      case "notifyLocal":
+        let center = UNUserNotificationCenter.current()
+        let content = UNMutableNotificationContent()
+        content.title = a["title"] as? String ?? ""
+        content.body = a["body"] as? String ?? ""
+        if let link = a["link"] as? String { content.userInfo = ["localLink": link] }
+        let tag = a["tag"] as? String ?? UUID().uuidString
+        center.requestAuthorization(options: [.alert]) { allowed, _ in
+          guard allowed else {
+            DispatchQueue.main.async { result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
+            return
+          }
+          center.add(UNNotificationRequest(identifier: "local-" + tag, content: content, trigger: nil)) { error in
+            DispatchQueue.main.async {
+              if error != nil { result(FlutterError(code: "unavailable", message: nil, details: nil)) }
+              else { result(nil) }
+            }
+          }
+        }
+      case "share", "shareText":
         // can leave the page waiting; the file stays until the next export clears it (home.dart _shareAudio)
         let scene = UIApplication.shared.connectedScenes.first { $0.activationState == .foregroundActive } as? UIWindowScene
-        guard let path = a["path"] as? String, var top = scene?.keyWindow?.rootViewController else { return result(nil) }
+        let item: Any
+        if let text = a["text"] as? String { item = text }
+        else if let path = a["path"] as? String { item = URL(fileURLWithPath: path) }
+        else { return result(FlutterError(code: "invalid", message: nil, details: nil)) }
+        guard var top = scene?.keyWindow?.rootViewController else { return result(FlutterError(code: "unavailable", message: nil, details: nil)) }
         while let p = top.presentedViewController { top = p }
-        let sheet = UIActivityViewController(activityItems: [URL(fileURLWithPath: path)], applicationActivities: nil)
+        let sheet = UIActivityViewController(activityItems: [item], applicationActivities: nil)
         if let pop = sheet.popoverPresentationController {  // an iPad's sheet is a popover: in the middle, no arrow
           pop.sourceView = top.view
           pop.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 0, height: 0)
@@ -225,6 +248,29 @@ enum Recorder {
         defaults.set(a["force"] as? Bool ?? false, forKey: "bindForce")  // the recorder then forgets its other phones
         for k in ["bleKicked", "bleModel", "bleFw"] { defaults.removeObject(forKey: k) }
         result(nil)
+      case "commandLog":
+        let fields = a["fields"] as? [String: Any] ?? [:]
+        DeviceLog.app(DeviceLog.mine(), "device_command", "设备命令 \(fields["op"] ?? "-") · \(fields["outcome"] ?? "-")", fields: fields)
+        result(nil)
+      case "deviceCommand":
+        guard let op = a["op"] as? Int, (0x40...0x5F).contains(op) else {
+          return result(FlutterError(code: "opcode_forbidden", message: nil, details: nil))
+        }
+        guard let payload = (a["payload"] as? FlutterStandardTypedData)?.data, payload.count <= 240 else {
+          return result(FlutterError(code: "invalid_params", message: nil, details: nil))
+        }
+        guard let device = a["device"] as? String, Ble.isFull(device), bean == nil else {
+          return result(FlutterError(code: "device_not_supported", message: nil, details: nil))
+        }
+        guard let board = link else { return result(FlutterError(code: "device_not_connected", message: nil, details: nil)) }
+        let expect = a["expect"] as? Bool ?? true, timeout = a["timeout"] as? Int ?? 10000
+        Thread.detachNewThread {
+          let (error, reply) = board.command(device, op, payload, expect, timeout)
+          DispatchQueue.main.async {
+            if let error { result(FlutterError(code: error, message: nil, details: nil)) }
+            else { result(reply.map { FlutterStandardTypedData(bytes: $0) }) }
+          }
+        }
       case "formatCard":  // the connected board's card with no file system formatted: its answer (Ble.formatCard)
         guard let l = link else { return result(FlutterError(code: "notConnected", message: nil, details: nil)) }
         let code = (a["code"] as? NSNumber)?.int64Value ?? -1
@@ -1473,7 +1519,10 @@ enum DeepLink {
 
   static func receive(_ url: URL) {
     guard GlanceLink.host(url) != nil else { return }
-    let link = url.absoluteString
+    deliver(url.absoluteString)
+  }
+
+  static func deliver(_ link: String) {
     Recorder.defaults.set(link, forKey: key)
     let deliver = {
       if let m = Recorder.messenger {
