@@ -332,7 +332,11 @@ void main() {
       expect(sup.computeBackoff(4), const Duration(milliseconds: 100));
 
       await sup.start();
-      await Future<void>.delayed(const Duration(milliseconds: 350));
+      final deadline = DateTime.now().add(const Duration(seconds: 3));
+      while (sup.state != ServerRunState.failed &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
 
       expect(launcher.specs.length, 3);
       expect(sup.state, ServerRunState.failed);
@@ -340,6 +344,51 @@ void main() {
       expect(sup.failureReason, isNotNull);
       expect(sup.failureReason, isNot(contains(fakeCrashKey)));
       expect(sup.sanitizedLogs.join('\n'), isNot(contains(fakeCrashKey)));
+    });
+
+    test('never copies raw crash lines (transcript, unprefixed secret, KeyError name) into failureReason or launcher logs', () async {
+      final rawUnprefixed = ['Z9xK2mQp', '7LwR4vN8tB'].join();
+      final samples = <({String line, String forbidden})>[
+        (line: '今天下午三点去医院复查核磁共振', forbidden: '医院复查'),
+        (line: 'upstream rejected $rawUnprefixed unexpectedly', forbidden: rawUnprefixed),
+        (line: "KeyError: '张伟'", forbidden: '张伟'),
+      ];
+
+      for (final sample in samples) {
+        final probe = FakePortProbe(PortProbeResult.free);
+        final launcher = FakeProcessLauncher((_, _) {
+          final proc = FakeManagedProcess(pid: 5555);
+          Future<void>.delayed(const Duration(milliseconds: 5), () {
+            proc.emitStderr(sample.line);
+            proc.completeExit(2);
+          });
+          return proc;
+        });
+        final sup = ServerSupervisor(
+          portProbe: probe,
+          processLauncher: launcher,
+          commandResolver: ServerCommandResolver(),
+          healthCheck: (_) async => false,
+          dataDir: tempDir.path,
+          maxConsecutiveFailures: 0,
+        );
+        addTearDown(sup.dispose);
+
+        await sup.start();
+        final deadline = DateTime.now().add(const Duration(seconds: 2));
+        while (sup.state != ServerRunState.failed &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+
+        expect(sup.state, ServerRunState.failed);
+        expect(sup.failureReason, '未识别错误（退出码 2）');
+        expect(sup.failureReason, isNot(contains(sample.forbidden)));
+        final launcherLogs = sup.sanitizedLogs
+            .where((l) => l.startsWith('[launcher]'))
+            .join('\n');
+        expect(launcherLogs, isNot(contains(sample.forbidden)));
+      }
     });
 
     test('prepends bundled ffmpeg dir to PATH and redacts legacy bootstrap token from logs', () async {

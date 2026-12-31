@@ -90,10 +90,17 @@ class DiagnosticRedactor {
       ),
       replace: (m) => '${m.group(1)}\\"[REDACTED]\\"',
     ),
-    // 10. Double-quoted JSON & single-quoted Python dict secret fields
+    // 10. Double-quoted JSON & single-quoted Python dict secret fields (incl. bytes b'...' and mixed quotes)
     (
       pattern: RegExp(
-        r'(["\x27](?:[a-z0-9_-]*(?:token|api_key|apikey|secret|password|auth|authorization|key))["\x27]\s*:\s*)["\x27](?:\\.|[^"\x27\\])*["\x27]',
+        r'(["\x27](?:[a-z0-9_-]*(?:token|api_key|apikey|secret|password|auth|authorization|key))["\x27]\s*:\s*)b?"(?:\\.|[^"\\])*"',
+        caseSensitive: false,
+      ),
+      replace: (m) => '${m.group(1)}"[REDACTED]"',
+    ),
+    (
+      pattern: RegExp(
+        r'(["\x27](?:[a-z0-9_-]*(?:token|api_key|apikey|secret|password|auth|authorization|key))["\x27]\s*:\s*)b?\x27(?:\\.|[^\x27\\])*\x27',
         caseSensitive: false,
       ),
       replace: (m) => '${m.group(1)}"[REDACTED]"',
@@ -116,10 +123,18 @@ class DiagnosticRedactor {
       ),
       replace: (m) => '${m.group(1)}\\"[REDACTED_RECORDING_CONTENT]\\"',
     ),
-    // 13. Double-quoted JSON & single-quoted Python dict recording / transcript fields
+    // 13. Double-quoted JSON & single-quoted Python dict recording / transcript / PII fields
+    // Handles mixed quotes such as {'text': "it's ..."} and byte literals b'...'.
     (
       pattern: RegExp(
-        r'(["\x27](?:transcript|text|sentence|utterance|summary|draft|audio_b64|pcm|speech|content)["\x27]\s*:\s*)["\x27](?:\\.|[^"\x27\\])*["\x27]',
+        r'(["\x27](?:transcript|text|sentence|utterance|summary|draft|audio_b64|pcm|speech|content|title|name)["\x27]\s*:\s*)b?"(?:\\.|[^"\\])*"',
+        caseSensitive: false,
+      ),
+      replace: (m) => '${m.group(1)}"[REDACTED_RECORDING_CONTENT]"',
+    ),
+    (
+      pattern: RegExp(
+        r'(["\x27](?:transcript|text|sentence|utterance|summary|draft|audio_b64|pcm|speech|content|title|name)["\x27]\s*:\s*)b?\x27(?:\\.|[^\x27\\])*\x27',
         caseSensitive: false,
       ),
       replace: (m) => '${m.group(1)}"[REDACTED_RECORDING_CONTENT]"',
@@ -256,16 +271,40 @@ class DiagnosticBuilder {
     return null;
   }
 
+  static const List<String> _knownSafeReasonPrefixes = [
+    '未找到 ffmpeg',
+    '缺少必要',
+    '端口 ',
+    '检测到 ',
+    '上游 API 鉴权失败',
+    '密钥文件权限必须为 0600',
+    '磁盘空间不足',
+    '服务端运行环境或依赖缺失',
+    '无法拉起服务端进程',
+    '未识别错误',
+  ];
+
+  static String _sanitizeAllowlistedReason(String? reason, int? exitCode) {
+    if (reason == null || reason.trim().isEmpty) return '无';
+    final classified = classifySafeEvent(reason);
+    if (classified != null) return classified;
+    final trimmed = reason.trim();
+    for (final prefix in _knownSafeReasonPrefixes) {
+      if (trimmed.startsWith(prefix)) {
+        return DiagnosticRedactor.redactText(trimmed);
+      }
+    }
+    return '未识别错误（退出码 ${exitCode?.toString() ?? "未知"}）';
+  }
+
   /// Generates a strictly allowlisted, redacted, AI-Agent-ready diagnostic prompt.
-  /// Never dumps raw arbitrary server logs so unknown secret formats or speech text
-  /// cannot leak.
+  /// Never dumps raw arbitrary server logs or unclassified failure text so unknown
+  /// secret formats, names, or speech text cannot leak.
   static String buildAgentPrompt(DiagnosticSummaryInput input) {
     final safeOs = DiagnosticRedactor.redactText(input.osVersion);
     final safeFfmpeg = DiagnosticRedactor.redactText(input.ffmpegStatus);
-    final safeReason = input.failureReason == null || input.failureReason!.isEmpty
-        ? '无'
-        : (classifySafeEvent(input.failureReason!) ??
-            DiagnosticRedactor.redactText(input.failureReason!));
+    final safeReason =
+        _sanitizeAllowlistedReason(input.failureReason, input.lastExitCode);
 
     final events = <String>[];
     for (final line in input.recentLogs) {

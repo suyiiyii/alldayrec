@@ -404,11 +404,11 @@ class ServerSupervisor extends ChangeNotifier {
     ManagedProcess proc;
     try {
       proc = await processLauncher.start(spec);
-    } catch (e) {
+    } catch (_) {
       _handleUnexpectedExit(
         gen,
         exitCode: -1,
-        explicitReason: '无法拉起服务端进程（${spec.executable}）：$e',
+        explicitReason: '无法拉起服务端进程（${p.basename(spec.executable)}），请检查运行环境。',
       );
       return;
     }
@@ -599,8 +599,10 @@ class ServerSupervisor extends ChangeNotifier {
     });
   }
 
+  /// Classifies unexpected process exit strictly from allowlisted categories.
+  /// Never copies raw stdout/stderr lines into `failureReason` or `[launcher]` logs.
   String _inferFailureReason(int exitCode) {
-    final recent = _logBuffer.reversed.take(15).join('\n');
+    final recent = _logBuffer.reversed.take(20).join('\n');
     final lower = recent.toLowerCase();
     if (lower.contains('ffmpeg is not on path')) {
       return '未找到 ffmpeg，请确认已捆绑或安装静态 ffmpeg。';
@@ -608,19 +610,38 @@ class ServerSupervisor extends ChangeNotifier {
     if (lower.contains('not set:')) {
       final line = _logBuffer.reversed.firstWhere(
         (l) => l.toLowerCase().contains('not set:'),
-        orElse: () => '缺少必要的 API Key 或模型配置。',
+        orElse: () => '',
       );
-      return line;
+      final vars = RegExp(r'\b[A-Z][A-Z0-9_]{2,}\b')
+          .allMatches(line)
+          .map((m) => m.group(0)!)
+          .toSet()
+          .join(', ');
+      return vars.isNotEmpty
+          ? '缺少必要配置变量：$vars。'
+          : '缺少必要的 API Key 或模型配置。';
     }
     if (lower.contains('address already in use') || lower.contains('errno 48')) {
       return '端口 $_port 已被占用。';
     }
-    for (final line in _logBuffer.reversed.take(10)) {
-      if (!line.startsWith('[launcher]') && line.trim().isNotEmpty) {
-        return '服务端异常退出（退出码 $exitCode）：$line';
-      }
+    if (lower.contains('incorrect api key') ||
+        lower.contains('invalid api key') ||
+        lower.contains('401') ||
+        lower.contains('403')) {
+      return '上游 API 鉴权失败（401/403），请检查 API Key 配置。';
     }
-    return '服务端异常退出（退出码 $exitCode）。';
+    if (lower.contains('chmod 600 required')) {
+      return '密钥文件权限必须为 0600。';
+    }
+    if (lower.contains('no space left on device') || lower.contains('disk full')) {
+      return '磁盘空间不足。';
+    }
+    if (lower.contains('modulenotfounderror') ||
+        lower.contains('command not found') ||
+        lower.contains('no such file or directory')) {
+      return '服务端运行环境或依赖缺失（退出码 $exitCode）。';
+    }
+    return '未识别错误（退出码 $exitCode）';
   }
 
   Future<void> stop() async {

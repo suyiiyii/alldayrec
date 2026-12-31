@@ -73,6 +73,10 @@ void main() {
         'escaped json': r'{\"text\": \"录音原文' '$fakeSecretVal' r'\"}',
         'audio path': 'late audio of dev: piece 1 ($volAudio) would not decode',
         'home audio path': 'failed reading $homeAudio',
+        'mixed quote text': "{'text': \"it's 录音原文$fakeSecretVal\"}",
+        'python bytes token': "{'token': b'$fakeSecretVal'}",
+        'python dict title': "{'title': '机密会议标题$fakeSecretVal'}",
+        'python dict name': "{'name': '张三$fakeSecretVal'}",
       };
 
       for (final entry in cases.entries) {
@@ -83,6 +87,38 @@ void main() {
         expect(out, isNot(contains(fakeSession)), reason: '${entry.key} leaked setup session: $out');
         expect(out, isNot(contains('.opus')), reason: '${entry.key} leaked opus path: $out');
         expect(out, isNot(contains('录音原文')), reason: '${entry.key} leaked transcript: $out');
+        expect(out, isNot(contains('机密会议标题')), reason: '${entry.key} leaked title: $out');
+        expect(out, isNot(contains('张三')), reason: '${entry.key} leaked name: $out');
+      }
+    });
+
+    test('DiagnosticBuilder never leaks unclassified failureReason containing transcript, raw secret, or person name', () {
+      final rawUnprefixedSecret = ['Z9xK2mQp', '7LwR4vN8tB'].join();
+      for (final rawCrash in [
+        '今天下午三点去医院复查核磁共振',
+        'provider rejected credential $rawUnprefixedSecret',
+        "KeyError: '张伟'",
+      ]) {
+        final prompt = DiagnosticBuilder.buildAgentPrompt(
+          DiagnosticSummaryInput(
+            platform: 'macos',
+            osVersion: 'macOS 15',
+            launcherVersion: '0.1.0',
+            serverVersion: '0.4.0',
+            stateLabel: '启动失败',
+            port: 8770,
+            ffmpegStatus: '已使用随应用捆绑版本',
+            consecutiveFailures: 6,
+            lastExitCode: 1,
+            failureReason: rawCrash,
+            uptime: '',
+            recentLogs: [rawCrash],
+          ),
+        );
+        expect(prompt, contains('未识别错误（退出码 1）'));
+        expect(prompt, isNot(contains('医院复查')));
+        expect(prompt, isNot(contains(rawUnprefixedSecret)));
+        expect(prompt, isNot(contains('张伟')));
       }
     });
 

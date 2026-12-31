@@ -376,7 +376,12 @@ elif mode == "check":
         },
       );
 
-      final manager = UpdateManager(installer: installer, platformHint: 'macos');
+      final manager = UpdateManager(
+        installer: installer,
+        platformHint: 'macos',
+        healthCheckTimeout: const Duration(milliseconds: 120),
+        healthCheckInterval: const Duration(milliseconds: 20),
+      );
       addTearDown(manager.dispose);
 
       final res = await manager.performConfirmedUpdate(
@@ -402,6 +407,49 @@ elif mode == "check":
       expect(check.exitCode, 0);
       // Exact old schema (only table `t`, NO `t2`), 0 new rows, 500 old rows, integrity ok!
       expect(check.stdout.toString().trim(), 't|0|500|ok');
+    });
+
+    test('polls post-update health check and succeeds when new server becomes healthy after 1.5s', () async {
+      final dbFile = File(p.join(tempDir.path, 'live.db'));
+      await dbFile.writeAsString('SQLITE_HEADER_STUB');
+
+      DateTime? startedAt;
+      var healthAttempts = 0;
+      final installer = _FakeUpdateInstaller(
+        onInstall: (_, _) async {},
+        onRollback: () async {},
+      );
+      final manager = UpdateManager(
+        installer: installer,
+        platformHint: 'macos',
+        healthCheckTimeout: const Duration(seconds: 4),
+        healthCheckInterval: const Duration(milliseconds: 100),
+      );
+      addTearDown(manager.dispose);
+
+      final res = await manager.performConfirmedUpdate(
+        release: const ReleaseInfo(
+          tagName: 'launcher-v0.2.0',
+          version: '0.2.0',
+          notes: '',
+          htmlUrl: '',
+        ),
+        currentVersion: '0.1.0',
+        dataDir: tempDir.path,
+        stopServer: () async {},
+        startServer: () async => startedAt = DateTime.now(),
+        verifyHealth: () async {
+          healthAttempts += 1;
+          return startedAt != null &&
+              DateTime.now().difference(startedAt!) >=
+                  const Duration(milliseconds: 1500);
+        },
+      );
+
+      expect(res.outcome, UpdateOutcome.succeeded);
+      expect(res.rolledBack, isFalse);
+      expect(installer.rollbackCalls, 0);
+      expect(healthAttempts, greaterThan(5));
     });
 
     test('LauncherController never gets stuck in updating on installer failure and blocks hot copy on external server', () async {

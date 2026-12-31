@@ -412,6 +412,8 @@ class UpdateManager {
     String? platformHint,
     String? archHint,
     this.launcherTagPrefix = 'launcher-v',
+    this.healthCheckTimeout = const Duration(seconds: 25),
+    this.healthCheckInterval = const Duration(milliseconds: 250),
   })  : _http = httpClient ?? http.Client(),
         _backupService = backupService ?? const DatabaseBackupService(),
         _platformHint = (platformHint ?? Platform.operatingSystem).toLowerCase(),
@@ -423,6 +425,8 @@ class UpdateManager {
   final String _platformHint;
   final String _archHint;
   final String launcherTagPrefix;
+  final Duration healthCheckTimeout;
+  final Duration healthCheckInterval;
 
   static String _detectHostArch() {
     final ver = Platform.version.toLowerCase();
@@ -439,7 +443,7 @@ class UpdateManager {
     Uri? overrideEndpoint,
   }) async {
     final endpoint = overrideEndpoint ??
-        Uri.parse('https://api.github.com/repos/$githubRepo/releases?per_page=20');
+        Uri.parse('https://api.github.com/repos/$githubRepo/releases?per_page=100');
     http.Response resp;
     try {
       resp = await _http.get(
@@ -557,6 +561,7 @@ class UpdateManager {
     required Future<void> Function() stopServer,
     required Future<void> Function() startServer,
     required Future<bool> Function() verifyHealth,
+    bool Function()? isProcessExited,
     UpdateInstaller? installerOverride,
   }) async {
     final activeInstaller = installerOverride ?? installer;
@@ -592,13 +597,16 @@ class UpdateManager {
       );
     }
 
-    // Step 3 & 4: Install + restart + health check.
+    // Step 3 & 4: Install + restart + poll health until ready, exited, or timed out.
     String? failureStage;
     try {
       final stagingDir = p.join(dataDir, 'update-staging', release.version);
       await activeInstaller.install(release, stagingDir: stagingDir);
       await startServer();
-      final healthy = await verifyHealth();
+      final healthy = await _waitForHealthy(
+        verifyHealth,
+        isProcessExited: isProcessExited,
+      );
       if (!healthy) {
         failureStage = '新版本启动后健康检查未通过';
       }
@@ -637,7 +645,10 @@ class UpdateManager {
     var restoredHealthy = false;
     try {
       await startServer();
-      restoredHealthy = await verifyHealth();
+      restoredHealthy = await _waitForHealthy(
+        verifyHealth,
+        isProcessExited: isProcessExited,
+      );
     } catch (e) {
       rollbackErrors.add('重启旧版本失败：$e');
     }
@@ -657,6 +668,29 @@ class UpdateManager {
       rolledBack: true,
       message: '$failureStage。$detail',
     );
+  }
+
+  Future<bool> _waitForHealthy(
+    Future<bool> Function() verifyHealth, {
+    bool Function()? isProcessExited,
+  }) async {
+    final deadline = DateTime.now().add(healthCheckTimeout);
+    while (true) {
+      try {
+        if (await verifyHealth()) {
+          return true;
+        }
+      } catch (_) {
+        // Still booting.
+      }
+      if (isProcessExited != null && isProcessExited()) {
+        return false;
+      }
+      if (!DateTime.now().isBefore(deadline)) {
+        return false;
+      }
+      await Future<void>.delayed(healthCheckInterval);
+    }
   }
 
   ReleaseInfo _parseRelease(Map<String, dynamic> json, String parsedVersion) {

@@ -71,7 +71,9 @@ flutter test
 
 ### Packaging a Standalone macOS `AllDayRec.app` (Clean Mac Ready)
 
-Both a **statically linked** macOS `ffmpeg` (linking only `/System/Library/*` and `/usr/lib/*` — **do not** use Homebrew's dynamically linked `ffmpeg`, which is rejected by `otool -L`) and the standalone Python server runtime (`Contents/Resources/server/alldayrec`) are bundled at packaging time without committing large binaries to Git:
+Both a **statically linked** macOS `ffmpeg` (linking only `/System/Library/*` and `/usr/lib/*` — **do not** use Homebrew's dynamically linked `ffmpeg`, which is rejected by `otool -L`) and the standalone Python server runtime (`Contents/Resources/server/alldayrec`, with built `web/` assets `static/dist/index.html`, locked `server/uv.lock` dependencies, and bundle-relative `venv/bin/python` symlinks verified after relocation) are bundled at packaging time without committing large binaries to Git:
+
+Prerequisites: `flutter`, `uv`, `pnpm`, and `codesign`.
 
 ```bash
 cd launcher
@@ -81,7 +83,7 @@ cd launcher
   --sha256 "<64-hex-sha256>" \
   --arch arm64
 
-# 2. Build AllDayRec.app + bundle standalone server + static ffmpeg + notices + sign
+# 2. Build web/ + AllDayRec.app + bundle standalone server + static ffmpeg + notices + sign
 #    (Add APPLE_SIGN_IDENTITY="Developer ID Application: ..." for hardened runtime + timestamp)
 ./scripts/package_macos.sh --release
 ```

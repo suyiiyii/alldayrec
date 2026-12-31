@@ -610,7 +610,8 @@ class _LauncherHomePageState extends State<LauncherHomePage> {
     final bool canOpenWeb = state.isServiceReachable;
     final bool canConnectPhone =
         state == ServerRunState.running || state == ServerRunState.externalRunning;
-    final bool isUpdating = state == ServerRunState.updating;
+    final bool isUpdating =
+        state == ServerRunState.updating || ctrl.applyingUpdate;
 
     return Card(
       elevation: 0,

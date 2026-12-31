@@ -1,8 +1,10 @@
 #!/bin/bash
 # Build AllDayRec.app for macOS and bundle:
-#   1. Standalone AllDayRec Python server runtime (`Contents/Resources/server/alldayrec`)
-#   2. Verified statically linked ffmpeg binary (`Contents/Resources/bin/ffmpeg`)
-#   3. Third-party license notices (`Contents/Resources/licenses/`)
+#   1. Web frontend build (`server/alldayrec/static/dist/index.html`)
+#   2. Standalone AllDayRec Python server runtime (`Contents/Resources/server/alldayrec`)
+#      using locked `server/uv.lock` dependencies and bundle-relative symlinks
+#   3. Verified statically linked ffmpeg binary (`Contents/Resources/bin/ffmpeg`)
+#   4. Third-party license notices (`Contents/Resources/licenses/`)
 #
 # Usage:
 #   ./scripts/package_macos.sh [--debug|--release] [--skip-ffmpeg] [--skip-server]
@@ -41,7 +43,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,14p' "$0"
+      sed -n '2,16p' "$0"
       exit 0
       ;;
     *)
@@ -62,11 +64,54 @@ verify_static_dylibs() {
   fi
 }
 
+verify_relative_symlinks() {
+  local root_dir="$1"
+  local bad_links=""
+  while IFS= read -r link_path; do
+    [ -z "${link_path}" ] && continue
+    local target
+    target="$(readlink "${link_path}")"
+    case "${target}" in
+      /*)
+        bad_links="${bad_links}${link_path} -> ${target}"$'\n'
+        ;;
+    esac
+  done < <(find "${root_dir}" -type l)
+  if [ -n "${bad_links}" ]; then
+    echo "ERROR: absolute symlinks inside bundle break codesign and relocation:" >&2
+    printf '%s' "${bad_links}" >&2
+    exit 1
+  fi
+}
+
+build_web_assets() {
+  local web_dir="${REPO_ROOT}/web"
+  local dist_index="${REPO_ROOT}/server/alldayrec/static/dist/index.html"
+  if [ ! -f "${web_dir}/package.json" ]; then
+    echo "ERROR: web/package.json not found at ${web_dir}" >&2
+    exit 1
+  fi
+  if ! command -v pnpm >/dev/null 2>&1; then
+    echo "ERROR: pnpm is required to build web/ into server/alldayrec/static/dist before packaging" >&2
+    exit 1
+  fi
+  echo "==> Building web frontend into server/alldayrec/static/dist..."
+  (cd "${web_dir}" && pnpm install --frozen-lockfile && pnpm build)
+  if [ ! -f "${dist_index}" ]; then
+    echo "ERROR: expected web build output missing: ${dist_index}" >&2
+    exit 1
+  fi
+  echo "==> Verified web build output: ${dist_index}"
+}
+
 bundle_server() {
   local resources_dir="$1"
   local server_src="${REPO_ROOT}/server"
   local server_dst="${resources_dir}/server"
   local py_cache="${LAUNCHER_DIR}/.build_assets/python-standalone"
+  local tmp_work
+  tmp_work="$(mktemp -d)"
+  trap 'rm -rf "${tmp_work}"' RETURN
 
   if [ ! -f "${server_src}/pyproject.toml" ]; then
     echo "ERROR: server/pyproject.toml not found at ${server_src}" >&2
@@ -77,7 +122,10 @@ bundle_server() {
     exit 1
   fi
 
-  echo "==> Building standalone AllDayRec server runtime (Python ${PYTHON_VERSION})..."
+  # Ensure the setup wizard and web console assets exist before packaging the server wheel.
+  build_web_assets
+
+  echo "==> Building standalone AllDayRec server runtime (Python ${PYTHON_VERSION}, locked uv.lock)..."
   rm -rf "${server_dst}"
   mkdir -p "${server_dst}" "${py_cache}"
 
@@ -92,7 +140,18 @@ bundle_server() {
 
   cp -R "${py_home}" "${server_dst}/python"
   uv venv --relocatable --python "${server_dst}/python/bin/python3" "${server_dst}/venv"
-  uv pip install --python "${server_dst}/venv/bin/python" --no-cache "${server_src}"
+
+  # Install exact locked dependency set from server/uv.lock, then install the local server package.
+  local req_file="${tmp_work}/requirements.locked.txt"
+  uv export --project "${server_src}" --frozen --no-dev --no-emit-project --no-hashes -o "${req_file}"
+  uv pip install --python "${server_dst}/venv/bin/python" --no-cache -r "${req_file}"
+  uv pip install --python "${server_dst}/venv/bin/python" --no-cache --no-deps "${server_src}"
+
+  # Replace absolute python symlinks inside venv/bin with bundle-relative symlinks so both
+  # `codesign --verify --deep --strict` and moving AllDayRec.app to /Applications succeed.
+  ln -sfn ../../python/bin/python3 "${server_dst}/venv/bin/python"
+  ln -sfn ../../python/bin/python3 "${server_dst}/venv/bin/python3"
+  verify_relative_symlinks "${server_dst}"
 
   # Relocatable launcher wrapper inside Contents/Resources/server/alldayrec
   cat > "${server_dst}/alldayrec" <<'WRAPPER'
@@ -106,9 +165,14 @@ exec "${VIRTUAL_ENV}/bin/python" -m alldayrec "$@"
 WRAPPER
   chmod 755 "${server_dst}/alldayrec"
 
-  echo "==> Verifying bundled server CLI..."
-  "${server_dst}/alldayrec" --help >/dev/null
-  echo "==> Bundled standalone server into ${server_dst}/alldayrec"
+  # Copy to an independent temp directory (simulating relocating AllDayRec.app on a clean Mac)
+  # and verify both `--help` and bundled `static/dist/index.html`.
+  echo "==> Verifying relocated standalone server runtime and bundled web assets..."
+  local relocated_dir="${tmp_work}/relocated-server"
+  cp -R "${server_dst}" "${relocated_dir}"
+  "${relocated_dir}/alldayrec" --help >/dev/null
+  "${relocated_dir}/venv/bin/python" -c "import pathlib, alldayrec; p = pathlib.Path(alldayrec.__file__).parent / 'static/dist/index.html'; assert p.is_file(), f'missing bundled web index: {p}'"
+  echo "==> Bundled & relocation-verified standalone server into ${server_dst}/alldayrec"
 }
 
 cd "${LAUNCHER_DIR}"

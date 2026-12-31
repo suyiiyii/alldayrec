@@ -121,6 +121,7 @@ class LauncherController extends ChangeNotifier {
   }
 
   Future<void> startServer() async {
+    if (_applyingUpdate) return;
     _bannerNotice = null;
     await supervisor.start();
     await _syncPlatformState();
@@ -128,6 +129,7 @@ class LauncherController extends ChangeNotifier {
   }
 
   Future<void> stopServer() async {
+    if (_applyingUpdate) return;
     _bannerNotice = null;
     if (supervisor.state == ServerRunState.externalRunning) {
       // Re-probe first in case the external server already exited.
@@ -147,7 +149,7 @@ class LauncherController extends ChangeNotifier {
   }
 
   Future<void> toggleServer() async {
-    if (supervisor.state == ServerRunState.updating) {
+    if (_applyingUpdate || supervisor.state == ServerRunState.updating) {
       return;
     }
     if (supervisor.state == ServerRunState.externalRunning) {
@@ -303,6 +305,10 @@ class LauncherController extends ChangeNotifier {
         stopServer: supervisor.stop,
         startServer: () => supervisor.start(resetFailures: true),
         verifyHealth: () => apiClient.checkHealth(_settings.port),
+        isProcessExited: () =>
+            supervisor.state == ServerRunState.failed ||
+            supervisor.state == ServerRunState.restarting ||
+            supervisor.state == ServerRunState.portConflict,
       );
       _lastUpdateResult = res;
       _bannerNotice = res.message;
