@@ -132,7 +132,7 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
                         g["end_ms"] = max(g["start_ms"], min(n * 1000 / SR, g["end_ms"]))
                     windows.append((base, n, segs, marks, bool(trace.pyannote_reviewed)))
                     lo, hi = base, base + dt.timedelta(seconds=n / SR)
-                    with open(T().data / f"{lo.date()}.passes.jsonl", "a") as f:
+                    with open(T().data / f"{lo.date()}.passes.jsonl", "a", encoding="utf-8") as f:
                         f.write(json.dumps({"at": iso(dt.datetime.now()), "layer": "late", "device": span["device"],
                                             "span": span["id"], "from": iso(lo), "to": iso(hi), "segs": raw,
                                             **trace.fields()}, ensure_ascii=False) + "\n")

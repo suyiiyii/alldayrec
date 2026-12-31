@@ -303,7 +303,11 @@ def load(path: Path = FILE) -> list[Tenant]:
         raise SystemExit(f"{path}: no tenants file (DATA_DIR; see tenant.py)")
     if sys.platform == "win32":
         if not _private_windows_file(path):
-            raise SystemExit(f"{path}: restrict the tenants file to the current Windows user")
+            raise SystemExit(
+                f'{path}: restrict the tenants file to the current Windows user. In cmd.exe run '
+                f'icacls "{path}" /inheritance:r /grant:r "%USERDOMAIN%\\%USERNAME%:F" '
+                'and check the owner and any remaining explicit entries with Windows Security properties.'
+            )
     elif path.stat().st_mode & 0o077:
         raise SystemExit(f"{path}: others can read it, and it holds every token: chmod 600")
     expected = 'expected a JSON array of objects with string fields id, token, data, recordings, optional lang (zh or en), memory_capture, sound, seg_emb, persona_v2, place, place_async, place_sensitive, voice_tools, media_view, client_perf, curator, episodes (true or false) and todo_gate (off, shadow or on)'

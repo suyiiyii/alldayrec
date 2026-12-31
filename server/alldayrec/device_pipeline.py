@@ -656,7 +656,7 @@ async def pipeline(device: str):
             db.identify_finals(device, rows)
             row_eng = _row_engine_speakers(segs, len(rows))
             row_segs = _row_segments(segs, len(rows), at)
-            with open(T().data / f"{lo.date()}.passes.jsonl", "a") as f:
+            with open(T().data / f"{lo.date()}.passes.jsonl", "a", encoding="utf-8") as f:
                 ranges = [[iso(dt.datetime.fromtimestamp(x / 1000)) for x in r] for r in heard]
                 f.write(json.dumps({"at": dt.datetime.now().isoformat(timespec="seconds"), "layer": "final", "device": device, "t0": iso(base), "since": 0.0,
                                     "from": iso(lo), "to": iso(hi), "audio_ranges": ranges, "segs": segs,
@@ -777,7 +777,7 @@ async def pipeline(device: str):
                           "pyannote_reviewed": bool(g.get("pyannote_reviewed") or reviewed),
                           "row": rows[g["row"]]["id"] if g["row"] is not None else None}
                          for g, m in zip(segs, marks)]
-        with open(T().data / f"{lo.date()}.passes.jsonl", "a") as f:  # every piece's raw engine output, for tracing lost rows
+        with open(T().data / f"{lo.date()}.passes.jsonl", "a", encoding="utf-8") as f:  # every piece's raw engine output, for tracing lost rows
             ranges = [[iso(dt.datetime.fromtimestamp(x / 1000)) for x in r] for r in heard]
             f.write(json.dumps({"at": dt.datetime.now().isoformat(timespec="seconds"), "layer": "final", "device": device, "t0": iso(base), "since": 0.0,
                                 "from": iso(lo), "to": iso(hi), "audio_ranges": ranges, "segs": segs,
@@ -987,7 +987,7 @@ async def pipeline(device: str):
             return False
         lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, t0, len(x) / SR, None, sent, at, edge)
         hi = max(hi, at(sent))  # rows that went out early near the window's end: never draft them twice
-        with open(T().data / f"{lo.date()}.passes.jsonl", "a") as f:
+        with open(T().data / f"{lo.date()}.passes.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"at": dt.datetime.now().isoformat(timespec="seconds"), "layer": "draft", "t0": iso(t0), "since": since,
                                 "early_to": sent, "from": iso(at(since)), "to": iso(hi), "segs": raw}, ensure_ascii=False) + "\n")
         engine = raw[0]["engine"] if raw else engine

@@ -493,6 +493,27 @@ def test_processor_uses_exact_audio_and_logs_late_pass(store, monkeypatch, persi
     assert len(db.conversations()) == 1
 
 
+def test_unicode_pass_roundtrip(store, monkeypatch):
+    """Run the actual late pipeline and backfill reader under the platform's default locale."""
+    from alldayrec import infer
+    monkeypatch.setattr(infer, "StreamVad", EnergyVad)
+    monkeypatch.setitem(core.state, "embed", lambda x: E1)
+    text = "补传完成 🎙️"
+
+    async def engine(x, speech, **kw):
+        return [{**g, "engine": "test", "text": text} for g in heard(x)]
+
+    monkeypatch.setattr(late.asr, "engine_segs", engine)
+    audio.save(D, ms(0), wav(tone(1, 5)), "audio/wav")
+    anyio.run(late.process, span(0, 5))
+    path = store / f"{BASE.date()}.passes.jsonl"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and text in lines[0]
+    assert json.loads(lines[0])["segs"][0]["text"] == text
+    assert db.conn().execute("SELECT status FROM late_spans").fetchone()[0] == "done"
+    assert late_backfill.candidates(1, BASE.date())[0] == {}
+
+
 def test_backfill_hand_built_history_dry_run_and_idempotence(store, monkeypatch):
     from alldayrec import infer
     monkeypatch.setattr(infer, "StreamVad", EnergyVad)

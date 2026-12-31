@@ -59,7 +59,7 @@ async def upload(request: Request, model: str, version: str, commit: str, built:
             "sha256": hashlib.sha256(body).hexdigest(), "uploaded": dt.datetime.now().astimezone().isoformat(timespec="seconds")}
     d.mkdir(parents=True, exist_ok=True)
     (d / f"{version}.zip").write_bytes(body)
-    (d / f"{version}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    (d / f"{version}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     return meta
 
 
@@ -67,7 +67,7 @@ async def upload(request: Request, model: str, version: str, commit: str, built:
 async def versions(model: str):
     """A model's packages, newest first: the app's firmware page lists them with their notes."""
     check(model)
-    return [json.loads(p.read_text()) for p in sorted((DIR / model).glob("*.json"), reverse=True)]
+    return [json.loads(p.read_text(encoding="utf-8")) for p in sorted((DIR / model).glob("*.json"), reverse=True)]
 
 
 @router.patch("/api/firmware/{model}/{version}")
@@ -78,8 +78,8 @@ async def edit(request: Request, model: str, version: str, notes: str):
     p = DIR / model / f"{version}.json"
     if not p.exists():
         raise HTTPException(404, "no such firmware")
-    meta = json.loads(p.read_text()) | {"notes": notes}
-    p.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    meta = json.loads(p.read_text(encoding="utf-8")) | {"notes": notes}
+    p.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     return meta
 
 
@@ -90,7 +90,7 @@ async def latest(model: str):
     js = sorted((DIR / model).glob("*.json"))
     if not js:
         raise HTTPException(404, f"no firmware for {model}")
-    return json.loads(js[-1].read_text())
+    return json.loads(js[-1].read_text(encoding="utf-8"))
 
 
 @router.get("/api/firmware/{model}/{version}.zip")

@@ -122,5 +122,5 @@ def test_private_tenant_file(tmp_path):
         security.SetFileSecurity(str(path), security.DACL_SECURITY_INFORMATION, info)
     else:
         path.chmod(0o644)
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit, match="icacls" if os.name == "nt" else "chmod 600"):
         tenant.load(path)

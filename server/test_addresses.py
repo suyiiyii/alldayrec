@@ -25,6 +25,7 @@ def test_interfaces(monkeypatch):
 
     adapters = {
         "lo": [ipv4("127.0.0.1"), ipv4(str(addresses.LAN[0][2]))],
+        "lo:1": [ipv4(str(addresses.LAN[0][5]))],
         "lo0": [ipv4(str(addresses.LAN[0][3]))],
         "Ethernet": [ipv4(str(addresses.LAN[0][4]))],
         "Wi-Fi": [SimpleNamespace(family=socket.AF_INET6, address="::1"), ipv4(lan)],
