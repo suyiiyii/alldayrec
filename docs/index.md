@@ -82,7 +82,7 @@ features:
 
 ## 文档导航
 
-- [新手入门](./start.md)：交给 AI Agent 代装或按系统步骤装好，填入 API Key，扫码连接手机，录下第一段对话（Mac / Windows 图形启动器即将推出）。
+- 跟着[新手入门](./start.md)，用桌面启动器、AI Agent 或命令行启动服务，通过本机向导配置密钥，再核对 6 位码或扫码连接手机。
 - [教程](./tutorial/first-run.md)：从零开始跑起服务器，在网页上看到第一句转写。
 - [操作指南](./how-to/run-uvx.md)：uvx / Docker / 源码部署、安装并连接 App、绑定录音设备、导入录音、更换 ASR、接入 MCP、多租户、备份与升级。
 - [参考](./reference/configuration.md)：配置项、HTTP API、MCP 工具、命令行 `lr.py`、网页与 App、数据目录、模型文件、硬件与隐私政策。

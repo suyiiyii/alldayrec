@@ -1,185 +1,104 @@
 ---
 type: tutorial
-description: "新手入门：交给 AI Agent 代装，或按 macOS / Windows / Linux 步骤跑起 AllDayRec，填入 API Key，扫码连接手机，录下第一段对话（Mac / Windows 图形启动器即将推出）。"
+description: "在 Mac、Windows 或 Linux 上启动 AllDayRec，用本机向导验证密钥，再用 6 位码、扫码或手填地址连接手机。"
 ---
 
 # 新手入门
 
-AllDayRec（全天录）把你每天说的话录下来，转成带说话人的文字、摘要和待办，存在你自己的电脑里。按下面的方式选一条适合你的路即可。
+手机负责录音，电脑负责保存录音、整理转写和摘要。可以用[启动器](#launcher)、[本机 AI Agent](#agent) 或[命令行](#cli)安装服务端。已有服务器？直接[连接手机](#phone)。
 
-## 选一条适合你的路
+## 在电脑上启动服务
 
-### 1. Mac / Windows 图形启动器（即将推出）
+### Mac 或 Windows 启动器 {#launcher}
 
-Mac / Windows 桌面图形启动器**即将随桌面安装包提供**（当前阶段请先使用下方「交给 AI Agent 代装」或「按系统安装」的步骤）。
+在 [GitHub Releases](https://github.com/suyiiyii/alldayrec/releases) 找 `launcher-v*` 下适合本机的安装包和同版 `SHA256SUMS.txt`。`apk-v*` 是安卓手机包。如果还没有桌面包，请用下方的[命令行步骤](#cli)运行源码。
 
-图形启动器发布后，将常驻系统托盘负责开关服务与检查更新，你可以在自己的浏览器里查看记录（录音和文字仍保存在这台电脑上）。
+没有商业签名的版本首次打开时，系统可能会提示无法验证开发者。先确认下载来源，把下面命令中的文件名换成实际下载的文件名，核对完整的 SHA-256。**来源不明、缺少校验值、结果不符或系统报告恶意软件时，请停止安装。**
 
-### 2. 交给 AI Agent 代装
+- **Mac** 在终端执行 `shasum -a 256 "文件名"`。核对通过后，解压后把 `AllDayRec.app` 移到「应用程序」并打开。若 Gatekeeper 提示开发者无法验证，按 [Apple 说明](https://support.apple.com/zh-cn/102445)在「系统设置 → 隐私与安全性」点「仍要打开」。
+- **Windows x64** 在 PowerShell 执行 `Get-FileHash "文件名" -Algorithm SHA256`。核对通过后，运行安装程序，或完整解压便携 ZIP 后打开 `alldayrec_launcher.exe`。若 [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/publish-first-app) 仅提示应用未被识别，可点「更多信息 → 仍要运行」。
 
-如果你已经在用 Claude Code、Codex、Cursor 这类本机 AI Agent，把下面这段话直接复制给它。它会读取本页，按你当前系统的步骤安装、写入本机配置并检查服务状态。
+打开启动器后，服务会自动启动。首次使用时点 **打开首次配置向导**，在默认浏览器中[完成配置](#setup)。
 
-**中文提示词**
+关掉窗口后，服务继续运行。可从 Mac 菜单栏或 Windows 系统托盘再打开窗口，开启 **开机启动**，或点 **复制给 AI Agent** 获取脱敏诊断摘要。要停止服务，点 **停止服务** 或退出启动器。
 
-<div class="prompt-wrap">
+### 交给本机 AI Agent 安装 {#agent}
 
-```text
-帮我在这台电脑上安装 AllDayRec 服务端。先读 https://alldayrec.suyiiyii.top/start ，按里面适合本机系统（macOS / Windows / Linux）的步骤安装。需要 API key 时问我要，帮我写入本机 .env（权限 600）；不要把我的 API key 或 token 回显出来、转发给他人或提交到任何仓库。启动后用 /api/health 确认服务正常，再帮我打开手机配对页（/connect）让我扫码连接。
-```
-
-</div>
-
-**English prompt**
+把下面这段话复制给能在本机执行命令的 Agent。密钥由你在电脑上输入。
 
 <div class="prompt-wrap">
 
 ```text
-Install the AllDayRec server on this computer for me. First read https://suyiiyii.github.io/alldayrec/en/start and follow the steps for this operating system (macOS, Windows, or Linux). Ask me for an API key when needed and write it into the local .env (mode 600); never echo, print, forward, or commit my API key or tenant token. After starting the server, verify /api/health returns {"ok":true} and open the phone pairing page (/connect) so I can scan the QR code.
+按 https://alldayrec.suyiiyii.top/start 在本机装 AllDayRec（启动器、uvx alldayrec 或源码）。我在向导或 alldayrec set-key 输入密钥。用 alldayrec status 检查，异常时用 alldayrec diagnose。通过 /connect 或 alldayrec pair list 让我核对 6 位码再批准。不要泄露密钥、Token 或向导链接。
 ```
 
 </div>
 
-**关于 API Key**：可以把 API Key 交给本机运行的 AI Agent 代为配置，但 Agent 不得将其回显、转发到外部聊天或提交到仓库。默认使用[阿里云百炼](https://bailian.console.aliyun.com/)北京区的 key（语音识别和大模型共用这一把），也支持其他兼容的语音识别与大模型服务（见[配置项](./reference/configuration.md)）。
+### 命令行（macOS、Windows、Linux） {#cli}
 
-备注：桌面图形启动器发布后，macOS / Windows 将统一安装图形启动器（AI Agent 也会直接安装启动器），Linux 继续运行后台服务。
+安装 [uv](https://docs.astral.sh/uv/getting-started/installation/) 和 [FFmpeg](https://ffmpeg.org/download.html)，确认终端能运行 `uvx --version` 和 `ffmpeg -version`。Mac 用 Homebrew 可执行 `brew install uv ffmpeg`。Windows 可直接用 PowerShell。
 
-### 3. 按系统安装（今天可直接执行）
+如果 PyPI 版本已包含向导，在没有预设密钥的环境中运行以下命令。
 
-下面按操作系统给出当前版本可直接运行的极简步骤，手动操作或交给 AI Agent 都可以照做。
+```bash
+uvx alldayrec
+```
 
-#### macOS
+**如果提示缺少密钥或不认识 `status`**，请用当前 `main`。先装 Git、Node.js 22 和 pnpm，再构建向导所需的网页。从新目录开始，无需创建 `.env`。
 
-1. 安装 `uv` 和 `ffmpeg`（已安装可跳过）：
+```bash
+git clone https://github.com/suyiiyii/alldayrec.git
+cd alldayrec/web
+pnpm install --frozen-lockfile
+pnpm build
+cd ../server
+uv run --locked alldayrec
+```
 
-   ```bash
-   brew install uv ffmpeg
-   ```
+保持终端开启。在这台电脑的浏览器中打开终端打印的完整 `http://127.0.0.1:8770/setup#…` 链接。保留 `#` 后面的会话信息，不要分享链接。接下来在浏览器中[完成配置](#setup)。
 
-2. 创建工作目录并写入 `.env`（把 `<你的百炼 key>` 换成真实 key；`HOST=0.0.0.0` 允许同一局域网或 Tailscale 下的手机连上）：
+## 完成首次配置 {#setup}
 
-   ```bash
-   mkdir -p ~/alldayrec && cd ~/alldayrec
-   cat > .env <<'EOF'
-   DASHSCOPE_API_KEY=<你的百炼 key>
-   LLM_API_KEY=<同一把百炼 key>
-   LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-   LLM_MODEL=qwen-plus
-   HOST=0.0.0.0
-   EOF
-   chmod 600 .env
-   ```
+1. 向导最初只允许本机访问。粘贴[阿里云百炼](https://bailian.console.aliyun.com/)北京区 API Key，点 **验证密钥**。这一步只向百炼查询可用模型。
+2. 在可信网络上点 **允许局域网访问并连接手机**。服务会保存密钥并开启直连配对。首次启动需要下载模型，单账号配置完成后，浏览器会自动进入 **连接手机**（`/connect`）。
+3. 密钥用于转写和摘要，配置的云服务会收到相应音频或文字。使用其他服务商或已有环境配置时，见[配置项](./reference/configuration.md)。已有配置可能跳过向导，直连配对默认关闭。
 
-3. 启动服务端（首次会自动下载约 70 MB 模型、生成权限为 `600` 的 `tenants.json`，并在日志里打印 `/connect?token=<token>` 链接，只在首次启动时打印一次，链接本身可重复打开，请勿发给他人）：
+## 连接手机 {#phone}
 
-   ```bash
-   uvx --env-file .env alldayrec
-   ```
+[安装手机 App](./how-to/install-app.md)，打开 **连接服务器**。**我还没有服务器** 会打开本指南。让电脑和手机连上同一个可信 Wi-Fi，或用 Tailscale 直连。局域网 HTTP 不加密，公共 Wi-Fi 下请用 Tailscale 或 HTTPS。
 
-4. 在另一个终端确认健康检查返回 `{"ok":true}`：
+1. 允许本地网络访问，App 会通过 mDNS 自动查找电脑。在 **附近的服务器** 中点自己的电脑，发起配对。
+2. **两分钟内核对 6 位码**。手机和电脑显示的数字完全一致时，在启动器点 **允许连接**，或在电脑的 `/connect` 页点 **数字一致，允许**。无需输入数字。陌生请求或数字不符就拒绝，超时后重新点电脑。
 
-   ```bash
-   curl -s http://127.0.0.1:8770/api/health
-   ```
+**没找到电脑？** 旧版 App 可能没有附近列表。使用 Tailscale 跨网段连接，或使用容器、访客网络时，也可能收不到 mDNS 广播。
 
-5. 在浏览器打开启动日志里的 `http://127.0.0.1:8770/connect?token=<token>`，在页面上选择电脑的局域网或 Tailscale 地址，再用手机扫码连接。想用容器长期运行也可以改用 Docker Compose（见下方 Linux 方式 A）。
+- 在电脑的 **连接手机** 页选手机可达的局域网或 Tailscale 地址，再用 App 的 **扫码连接** 扫二维码。
+- 也可以在 App 的 **手动连接** 下填服务器完整地址和电脑连接页上的 Token。
 
-#### Windows（当前需通过 WSL2）
+二维码和 Token 都能登录账号，请勿分享。公网或反向代理请用 HTTPS 扫码或手填，保持直连配对关闭。
 
-当前服务端依赖 POSIX 文件锁，暂不能直接在原生 Windows Python 中运行；请先启用 WSL2（Ubuntu），在 **WSL2 的 Linux 文件系统**（例如 `~/alldayrec`，不要放在 `/mnt/c/` 下，以免 `tenants.json` 的 `chmod 600` 校验失败）中任选一种方式（以下 WSL2 路径未在 Windows 实机逐条实测）：
+连接后允许麦克风访问，开始录音并说几句话，等上传和转写完成后在网页查看。电脑睡眠或关机时，手机可继续录音，等电脑恢复后再补传。
 
-- **方式 A（WSL2 内用 `uvx`）**：先装 `ffmpeg` 和 `uv`，其余步骤与下方 **Linux 方式 B** 相同：
+**电脑换了 IP？** 如果 App 保存了服务器标识，且能重新发现它，旧地址失联时 App 会先验证新地址确实属于原服务器，再切换地址并继续上传。找不到或验证失败时，请在电脑上确认地址后重新扫码。
 
-  ```bash
-  sudo apt update && sudo apt install -y ffmpeg
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  . "$HOME/.local/bin/env"
-  ```
+## 查看状态和处理配对
 
-- **方式 B（WSL2 + Docker Desktop）**：
+在另一个终端里使用与服务相同的系统账号、数据目录和端口。下表假设你已安装 `alldayrec` 命令。用 `uvx` 时在命令前加 `uvx`（如 `uvx alldayrec status`），从源码运行时在 `server` 目录加 `uv run --locked`。
 
-  ```bash
-  git clone https://github.com/suyiiyii/alldayrec ~/alldayrec && cd ~/alldayrec
-  cp .env.example .env
-  # 编辑 .env，填入 DASHSCOPE_API_KEY 与 LLM_API_KEY
-  docker compose up -d
-  docker compose logs -f
-  ```
+| 命令 | 用途 |
+| --- | --- |
+| `alldayrec status` | 查看状态和端口。默认端口为 `8770`，`setup` 表示仍在向导，`running` 表示服务已就绪。 |
+| `alldayrec diagnose` | 检查网络、剩余磁盘、FFmpeg 和密钥验证结果。 |
+| `alldayrec set-key` | 按提示输入百炼密钥，保存后重启服务。首次仍需在向导中确认网络访问。 |
+| `alldayrec pair list` | 查看待批准请求的 `request_id` 和核对码。 |
+| `alldayrec pair approve <request_id>` | 核对手机上的 6 位码后，用列表里的请求 ID 替换 `<request_id>` 批准连接。 |
+| `alldayrec pair reject <request_id>` | 用请求 ID 拒绝连接。 |
 
-  首次启动会自动下载约 70 MB 模型，等日志出现 `ready on`（按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 退出日志跟踪）后再检查健康状态与配对链接：
+多账号配对时加 `--tenant <账号ID>`。不要把 6 位码当作请求 ID。
 
-  ```bash
-  curl -s http://127.0.0.1:8770/api/health
-  ```
+## 更多安装方式
 
-手机连接时，用 Windows 电脑的局域网或 Tailscale 地址打开 `http://<电脑地址>:8770/connect?token=<token>`（或在 `/connect` 页的「自己填」里输入该地址）；若 WSL2 处于 NAT 模式，需配置端口转发并放行 Windows 防火墙的 `8770` 端口（见[常见问题排查](./how-to/troubleshooting.md)）。
-
-#### Linux
-
-- **方式 A（Docker Compose，推荐长期后台运行）**：
-
-  ```bash
-  git clone https://github.com/suyiiyii/alldayrec && cd alldayrec
-  cp .env.example .env
-  # 编辑 .env，填入 DASHSCOPE_API_KEY 与 LLM_API_KEY
-  docker compose up -d
-  docker compose logs -f
-  ```
-
-  首次启动会自动下载约 70 MB 模型并生成 `data/tenants.json`（权限 `600`），等日志出现 `ready on`（按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 退出日志跟踪）后再检查健康状态与日志中打印的 `/connect?token=<token>` 配对链接（只在首次启动时打印一次，链接本身可重复打开，请勿发给他人）：
-
-  ```bash
-  curl -s http://127.0.0.1:8770/api/health
-  ```
-
-  Docker 容器内无法列出宿主机网卡地址，请用宿主机局域网或 Tailscale 地址打开 `http://<宿主机地址>:8770/connect?token=<token>`（或在 `/connect` 页的「自己填」里手动输入）。
-
-- **方式 B（`uvx`，不用 Docker）**：
-
-  ```bash
-  sudo apt update && sudo apt install -y ffmpeg   # Debian / Ubuntu
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  . "$HOME/.local/bin/env"
-  mkdir -p ~/alldayrec && cd ~/alldayrec
-  cat > .env <<'EOF'
-  DASHSCOPE_API_KEY=<你的百炼 key>
-  LLM_API_KEY=<同一把百炼 key>
-  LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-  LLM_MODEL=qwen-plus
-  HOST=0.0.0.0
-  EOF
-  chmod 600 .env
-  uvx --env-file .env alldayrec
-  ```
-
-  在另一个终端执行 `curl -s http://127.0.0.1:8770/api/health` 确认返回 `{"ok":true}`，再打开日志中的 `/connect?token=<token>`。
-
-### 4. 连接手机并录下第一段对话
-
-1. 安装手机 App（见[如何安装并连接手机 App](./how-to/install-app.md)）。
-2. 在电脑浏览器打开 `/connect` 页面，确认二维码里是手机能访问到的局域网或 Tailscale 地址。
-3. 在手机 App 里点 **扫码连接**（未登录时在首页；已登录时在 **我的** › 顶部账号卡），扫描网页上的二维码；也可在同一页手动填写服务器地址和 Token。
-4. 对着手机说几句话，稍等片刻就能在网页里看到第一段带说话人的对话。
-
-### 5. Linux / Docker / 进阶部署文档
-
-想看完整参数、长期运维或从源码构建，直接看这些详细文档：
-
-- [用 uvx 或 pip 运行](./how-to/run-uvx.md)：不用 Docker，不克隆代码。
-- [用 Docker 部署](./how-to/deploy-docker.md)：长期在 Linux 或 macOS 上运行。
-- [从源码运行](./how-to/deploy-without-docker.md)：改代码或自行构建。
-- [如何让手机连上服务器](./how-to/remote-access.md)：局域网、Tailscale 或公网 HTTPS。
-- [如何安装并连接手机 App](./how-to/install-app.md)：iPhone 和安卓。
-- [第一次跑起来](./tutorial/first-run.md)：用 Docker 走一遍完整流程。
-
-## 开始之前要知道的限制
-
-- **电脑关机或睡眠时**：手机照常录音，等电脑恢复后再补传和转写，录音不会丢。
-- **出门在外看记录**：手机或电脑要在同一个能访问服务器的网络里；在外面看记录需要装 Tailscale 这类工具，或者给服务器配 HTTPS 公网地址。
-- **局域网默认走 `http://`**：不加密。在公司、学校、咖啡馆等公共 Wi-Fi 下，建议用 Tailscale 或 HTTPS。
-- **数据在你自己手里**：录音和文字保存在这台电脑上；只有你配置的语音识别和大模型服务会收到音频或文字。
-
-## 下一步
-
-- [如何让手机连上服务器](./how-to/remote-access.md)
-- [如何把 AI 助手接入 MCP](./how-to/connect-mcp.md)：让你的 AI Agent 查询每天的记录。
-- [如何用 Cloudflare Tunnel 提供公网地址](./how-to/cloudflare-tunnel.md)：没有公网服务器或域名时。
+- [用 uvx 或 pip 读取已有配置](./how-to/run-uvx.md)
+- [用 Docker 长期运行](./how-to/deploy-docker.md) · [从源码运行](./how-to/deploy-without-docker.md)
+- [让手机远程访问服务器](./how-to/remote-access.md) · [排查连接问题](./how-to/troubleshooting.md)
+- [把 AI 助手接入 MCP](./how-to/connect-mcp.md)
