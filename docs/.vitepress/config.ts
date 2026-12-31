@@ -117,6 +117,7 @@ export default withMermaid(defineConfig({
     "ARCHITECTURE.md",
     "AI.md",
     "DOMAIN.md",
+    "PROTOCOLS.md",
   ], // Exclude includes, static assets and repository-only engineering guides.
   sitemap: { hostname: host + base },
   head: [
@@ -147,7 +148,7 @@ export default withMermaid(defineConfig({
     plugins: [
       llmstxt({
         domain: host,
-        ignoreFiles: ["index.md", "en/index.md", "parts/**", "PRODUCT.md", "DESIGN.md", "SECURITY.md", "ARCHITECTURE.md", "AI.md", "DOMAIN.md"],
+        ignoreFiles: ["index.md", "en/index.md", "parts/**", "PRODUCT.md", "DESIGN.md", "SECURITY.md", "ARCHITECTURE.md", "AI.md", "DOMAIN.md", "PROTOCOLS.md"],
         customTemplateVariables: {
           title: "AllDayRec docs / AllDayRec 文档",
           description:
