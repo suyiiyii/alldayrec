@@ -3343,6 +3343,28 @@ class BeanTest {
         assertEquals(listOf(a, b), bean.deleted)
     }
 
+    @Test fun rebindShowsClosedFilesDuringLiveRead() {
+        val bean = FakeBean(wt0)
+        val old = wt0 / 1000 - 3600; val live = wt0 / 1000
+        bean.listed[old] = 120_000; bean.listed[live] = 0; bean.recording = true; bean.open = live
+        bean.holdCover = true
+        bean.cover = { _, _ -> old * 1000 to emptyList() }
+        val sync = wifiSync(bean, tmp.newFolder())
+        bean.onTransfer = { file, _, _ ->
+            bean.header(file, 0xFFFF_FFFFL)
+            bean.units(file, (0L until 350).toList())
+            bean.coverWork.forEach { it() }; bean.coverWork.clear()
+            bean.script += {
+                assertEquals(120L, sync.owed["backlog_s"])
+                assertEquals("recording", sync.owed["backlog_held"])
+                throw IOException("link dropped")
+            }
+        }
+        assertThrows(IOException::class.java) { sync.session(wt0, "") }
+        assertEquals(listOf(live), bean.transfers.map { it.first })
+        assertEquals(1, bean.coverAsks.size)
+    }
+
     /** The coverage asked off the link's thread (11-24: a request held it up to 10 s, twice, iOS then suspended the app):
      *  the file being recorded is read live while it is asked; the backlog waits for its first answer (what the server
      *  has is not read), then the file the server has whole is read for its length only and goes off the bean. */

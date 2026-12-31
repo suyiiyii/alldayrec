@@ -376,6 +376,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         while (true) {
             snap()
             BeanDebug.peek()?.let { debug(it) }
+            if (xfer?.live == true) applyCoverage()
             io.pauseAsked()?.let(::pause)
             if (pausedUntil in 1..io.now() && io.now() >= pauseTryAt) pause(0)  // its time is up
             if (io.wifiAsked()) {  // a transfer cannot be stopped but by the link going: Wi-Fi first in the next session
@@ -390,7 +391,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
             if (xfer == null && io.now() >= quietUntil) {
                 if (needList || recording && listing.open == 0L && io.now() - listedAt > 10_000) listing = list()
                 if (!asking && io.now() - coverAt >= COVER_MS) askCover()
-                answer?.let { answer = null; asking = false; heard = true; cover(it.c) }
+                applyCoverage()
                 val open = listing.open
                 // the backlog waits for the first coverage (what the server has is not read), live does not (11-24: the
                 // link's thread held up to 10 s by it twice, iOS then suspended the app)
@@ -942,6 +943,14 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         }
         save()
         return Bean.Listing(all.toList().filter { it.first !in ghosts }, open)
+    }
+
+    // A live read may last hours. Apply a late first-bind reply on the link thread without interrupting it.
+    private fun applyCoverage() {
+        val reply = answer ?: return
+        answer = null; asking = false; heard = true
+        cover(reply.c)
+        owe()
     }
 
     /** What the server has of the bean's closed files (GET /api/coverage; the owner, 11-23: only the first bind starts the

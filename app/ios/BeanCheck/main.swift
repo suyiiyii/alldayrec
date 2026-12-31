@@ -3026,6 +3026,29 @@ do {
   check(bean.deleted, [a, b])
 }
 
+/// Rebinding starts at "now". A delayed first-bind reply must update the ledger during the same live read.
+do {
+  let dir = tmp(), bean = FakeBean(t0)
+  let old = t0 / 1000 - 3600, live = t0 / 1000
+  bean.list(old, 120_000); bean.list(live, 0); bean.recording = true; bean.open = live
+  bean.holdCover = true
+  bean.cover = { _, _ in (old * 1000, []) }
+  let sync = BeanSync(tag: "D3200-0A0B", stateFile: dir.appendingPathComponent("state.json"), chunks: dir.appendingPathComponent("chunks"), io: bean)
+  bean.onTransfer = { file, _, _ in
+    bean.header(file, 0xFFFF_FFFF)
+    bean.units(file, Array(0..<350))
+    bean.coverWork.forEach { $0() }; bean.coverWork = []
+    bean.script.append {
+      check(sync.owed["backlog_s"] as? Int64, 120, "first bind during live")
+      check(sync.owed["backlog_held"] as? String, "recording")
+      throw BeanSync.Gone("link dropped")
+    }
+  }
+  _ = error(BeanSync.Gone.self) { try sync.session(since: t0, steps: "") }
+  check(bean.transfers.map { $0[0] }, [live])
+  check(bean.coverAsks.count, 1)
+}
+
 /// The coverage asked off the link's thread (11-24: a request held it up to 10 s, twice, iOS then suspended the app):
 /// the file being recorded is read live while it is asked; the backlog waits for its first answer (what the server has
 /// is not read), then the file the server has whole is read for its length only and goes off the bean.

@@ -765,6 +765,7 @@ final class BeanSync {
       try autoreleasepool {
         snap()
         if let a = BeanDebug.peek() { try debug(a) }
+        if xfer?.live == true { applyCoverage() }
         if let s = io.pauseAsked() { try pause(s) }
         if pausedUntil > 0 && pausedUntil <= io.now() && io.now() >= pauseTryAt { try pause(0) }  // its time is up
         if io.wifiAsked() {  // a transfer cannot be stopped but by the link going: Wi-Fi first in the next session
@@ -797,7 +798,7 @@ final class BeanSync {
         if xfer == nil && io.now() >= quietUntil {
           if needList || recording && listing.open == 0 && io.now() - listedAt > 10_000 { listing = try list() }
           if !asking && io.now() - coverAt >= BeanSync.coverMs { askCover() }
-          if let a = answer { answer = nil; asking = false; heard = true; cover(a.c) }
+          applyCoverage()
           let open = listing.open
           // the backlog waits for the first coverage (what the server has is not read), live does not (11-24: the link's
           // thread held up to 10 s by it twice, iOS then suspended the app)
@@ -1405,6 +1406,14 @@ final class BeanSync {
     }
     save()
     return Bean.Listing(files: order.filter { !ghosts.contains($0) }.map { (id: $0, ms: all[$0]!) }, open: open)
+  }
+
+  // A live read may last hours. Apply a late first-bind reply on the link thread without interrupting it.
+  private func applyCoverage() {
+    guard let reply = answer else { return }
+    answer = nil; asking = false; heard = true
+    cover(reply.c)
+    owe()
   }
 
   /// What the server has of the bean's closed files (GET /api/coverage; the owner, 11-23: only the first bind starts the
