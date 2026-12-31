@@ -12,6 +12,7 @@ import MetricKit
 import UIKit
 import UserNotifications
 import UniformTypeIdentifiers
+import WidgetKit
 
 enum Recorder {
   static var slicer: Slicer?
@@ -66,6 +67,8 @@ enum Recorder {
       markedAt = 0
       applyNotice(.clear)
       queue = next
+      WidgetSharedStore.clear()
+      WidgetCenter.shared.reloadAllTimelines()
       if #available(iOS 17.0, *) { Glance.clearLiveSummary() }
       DeviceLog.start(dir: next.support, prefs: next.prefs, target: { next.target })
       next.recoverPieces()
@@ -357,6 +360,16 @@ enum Recorder {
         } else {
           result(nil)
         }
+      case "widgetSnapshot":
+        if let json = a["json"] as? String {
+          WidgetSharedStore.save(json: json)
+          WidgetCenter.shared.reloadAllTimelines()
+        }
+        result(nil)
+      case "clearWidgetSnapshot":
+        WidgetSharedStore.clear()
+        WidgetCenter.shared.reloadAllTimelines()
+        result(nil)
       case "pushTokens":
         if #available(iOS 17.0, *) { result(Glance.cachedPushTokens()) } else { result([]) }
       case "dfu":  // a package from the server for `model`: only onto a recorder that said it is that model (DfuRun.swift)
@@ -433,7 +446,8 @@ enum Recorder {
             "connected": l?.state["code"] as? String == "connected" || b?.connected == true, "tag": l?.tag ?? b?.name ?? NSNull(),
             "hw": l?.hw ?? b?.hw ?? NSNull(), "bleSlow": b?.bleSlow ?? NSNull(), "wifiNote": b?.wifiNote ?? NSNull(), "wifiStep": b?.wifiStep ?? NSNull(), "lastSync": l?.syncNote ?? NSNull(),
             "syncDone": l?.syncDoneKb ?? b?.syncDoneKb ?? NSNull(), "syncTotal": l?.syncTotalKb ?? b?.syncTotalKb ?? NSNull(), "syncLive": l?.syncLiveKb ?? NSNull(), "sync": l?.ledger ?? b?.ledger ?? NSNull(), "pausedUntil": l?.pausedUntil ?? b?.pausedUntil ?? NSNull(),
-            "dfu": Dfu.state ?? NSNull(), "dfuBusy": Dfu.busy, "listen": l?.listening?.lines ?? NSNull()]
+            "dfu": Dfu.state ?? NSNull(), "dfuBusy": Dfu.busy, "listen": l?.listening?.lines ?? NSNull(),
+            "todayS": RecordingToday.seconds(now: now(), queue: dir, archive: archiveURL(), prefs: defaults)]
   }
 
   /// 暂停 the connected recorder for `s` seconds (0: go on now): an LR board, or a bean (BeanLink.pause); false: none
@@ -450,6 +464,149 @@ enum Recorder {
   static func mark() {
     markedAt = now()
     DeviceLog.app(DeviceLog.mine(), "mark", "手机上标记", fields: ["from": "live_activity"], at: markedAt)
+  }
+
+  /// Syncs the native recording state into the shared WidgetKit snapshot (preserving cached conversations
+  /// for the active account) and reloads timelines. Signed-out state immediately clears the store.
+  static func syncWidgetRecordingState(feedback: String?) {
+    guard hasCredentials else {
+      WidgetSharedStore.clear()
+      WidgetCenter.shared.reloadAllTimelines()
+      return
+    }
+    var snap = WidgetSharedStore.load()
+    let nowMs = now()
+    let st = status()
+    let savedSource = defaults.string(forKey: "source") ?? (st["source"] as? String) ?? "mic"
+    let ble = savedSource == "ble"
+    let connected = ble && (st["connected"] as? Bool == true)
+    let running = st["running"] as? Bool == true
+    let hw = st["hw"] as? [String: Any] ?? [:]
+    let boundName = (st["tag"] as? String) ?? defaults.string(forKey: "bleName")
+    let isBean = ble && (boundName?.hasPrefix("D3200-") == true)
+    let pausedUntil = (st["pausedUntil"] as? NSNumber)?.int64Value ?? 0
+    let paused = connected && pausedUntil > nowMs
+    let hwRecording = hw["recording"] as? Bool
+
+    let recState: WidgetRecordingState
+    if !ble {
+      recState = running ? .recording : .stopped
+    } else if !connected {
+      recState = .disconnected
+    } else if paused {
+      recState = .paused
+    } else if hwRecording == false {
+      recState = .idle
+    } else if running {
+      recState = .recording
+    } else {
+      recState = .disconnected
+    }
+
+    let todayS = RecordingToday.seconds(now: nowMs, queue: dir, archive: archiveURL(), prefs: defaults)
+    if !snap.signedIn {
+      snap = WidgetSnapshot(signedIn: true, updatedAtMs: nowMs, recordingState: recState,
+                            source: ble ? "ble" : "mic", deviceKind: !ble ? "mic" : (isBean ? "bean" : "lr"),
+                            deviceName: boundName, connected: connected, todaySeconds: todayS)
+    } else {
+      snap.recordingState = recState
+      snap.source = ble ? "ble" : "mic"
+      snap.deviceKind = !ble ? "mic" : (isBean ? "bean" : "lr")
+      snap.deviceName = boundName
+      snap.connected = connected
+      snap.todaySeconds = max(snap.todaySeconds, todayS)
+      if snap.updatedAtMs <= 0 { snap.updatedAtMs = nowMs }
+    }
+    if let feedback {
+      snap.actionFeedback = feedback
+      snap.actionFeedbackAtMs = nowMs
+    } else if snap.actionFeedbackAtMs > 0 && nowMs - snap.actionFeedbackAtMs > WidgetSnapshot.feedbackTtlMs {
+      snap.actionFeedback = nil
+      snap.actionFeedbackAtMs = 0
+    }
+    WidgetSharedStore.save(snapshot: snap)
+    WidgetCenter.shared.reloadAllTimelines()
+  }
+
+  /// Handles interactive Start/Stop from iOS 17+ Home Screen widgets inside the host app process.
+  /// Strictly obeys SU-1709: a disconnected bean or LR recorder NEVER falls back to phone mic.
+  static func handleWidgetToggle() async {
+    await MainActor.run {
+      let nowMs = now()
+      let st = status()
+      let savedSource = defaults.string(forKey: "source") ?? (st["source"] as? String) ?? "mic"
+      let boundName = (st["tag"] as? String) ?? defaults.string(forKey: "bleName")
+      let connected = st["connected"] as? Bool == true
+      let running = st["running"] as? Bool == true
+      let hw = st["hw"] as? [String: Any] ?? [:]
+      let hwRecording = hw["recording"] as? Bool == true
+      let pausedUntil = (st["pausedUntil"] as? NSNumber)?.int64Value ?? 0
+      let paused = connected && pausedUntil > nowMs
+      let plan = WidgetToggleEvaluator.evaluate(
+        signedIn: hasCredentials,
+        source: savedSource,
+        boundName: boundName,
+        connected: connected,
+        running: running,
+        hwRecording: hwRecording,
+        paused: paused
+      )
+      switch plan {
+      case .needSignIn:
+        syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "notSignedIn"))
+      case .reject(let code):
+        syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: code))
+      case .stopMic:
+        stop()
+      case .startMic:
+        guard AVAudioSession.sharedInstance().recordPermission == .granted else {
+          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "noMicPermission"))
+          return
+        }
+        guard let target = queue.target else {
+          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "notSignedIn"))
+          return
+        }
+        let values: [String: Any] = [
+          "server": target.server,
+          "token": target.token,
+          "accountId": queue.accountId ?? "",
+          "device": defaults.string(forKey: "device") ?? UIDevice.current.name,
+          "source": "mic",
+          "archive": defaults.object(forKey: "archive") as? Bool ?? true,
+          "foreground": max(1, defaults.integer(forKey: "foreground")),
+          "background": max(1, defaults.integer(forKey: "background")),
+        ]
+        if start(values) != nil {
+          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "openAppToStart"))
+        }
+      case .beanStart:
+        guard let b = bean, b.connected else {
+          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "beanNotConnected"))
+          return
+        }
+        _ = b.control(.start) { _ in
+          DispatchQueue.main.async { syncWidgetRecordingState(feedback: nil) }
+        }
+      case .beanStop:
+        guard let b = bean, b.connected else {
+          syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "beanNotConnected"))
+          return
+        }
+        _ = b.control(.stop) { _ in
+          DispatchQueue.main.async { syncWidgetRecordingState(feedback: nil) }
+        }
+      case .bleStartLink:
+        relink()
+        syncWidgetRecordingState(feedback: nil)
+      case .blePause:
+        _ = pause(300)
+        syncWidgetRecordingState(feedback: nil)
+      case .bleResume:
+        _ = pause(0)
+        syncWidgetRecordingState(feedback: nil)
+      }
+    }
   }
 
   /// A firmware update ended (DfuRun.swift): the BLE link back at once, set up as the last start left it. The home
@@ -511,6 +668,7 @@ enum Recorder {
     defaults.removeObject(forKey: "endAt")  // a new recording carries on: no end for the last stop
     defaults.removeObject(forKey: "endDevice")
     upload()
+    syncWidgetRecordingState(feedback: nil)
     return nil
   }
 
@@ -552,6 +710,7 @@ enum Recorder {
     slicer?.stop(); slicer = nil
     if let l = link { defaults.set(l.tag, forKey: "endDevice"); l.stop(); link = nil }  // the end goes under the recorder's name
     if let b = bean { defaults.set(b.name, forKey: "endDevice"); b.stop(); bean = nil }
+    syncWidgetRecordingState(feedback: nil)
     // iOS gives about 30 s after the app leaves the screen; what is not sent by then goes on the next launch
     var task = UIBackgroundTaskIdentifier.invalid
     let release = {
@@ -814,6 +973,7 @@ enum Recorder {
     MXMetricManager.shared.add(Metrics.shared)
     permissions(UIApplication.shared.backgroundRefreshStatus)
     let last = queue.recoverPieces()
+    WidgetActions.toggleRecording = { await handleWidgetToggle() }
     if #available(iOS 17.0, *) { Glance.run() }
     let wasActive = defaults.bool(forKey: "active")
     let source = defaults.string(forKey: "source")
