@@ -38,7 +38,8 @@ log = logging.getLogger("live")
 TARGET_DBOV = -26.0  # the wearer's own speech, ITU-T P.56 active speech level, on every device
 KNEE = 0.9  # to16(): where the soft limiter starts, of full scale; under it every sample is only rounded
 MAX_DB = 60.0  # a gain (reported, set or written down) further from 0 than this is not a gain
-MAX_MS = int(dt.datetime(9999, 1, 1).timestamp() * 1000)  # a since_ms the list can still print
+# The gain list prints local time. Windows CRT localtime ends in year 3000.
+MAX_MS = int(dt.datetime(3000 if sys.platform == "win32" else 9999, 1, 1).timestamp() * 1000)
 SR = 16000  # audio.SR (audio imports this module)
 
 

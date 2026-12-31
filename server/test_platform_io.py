@@ -1,4 +1,5 @@
 """Native locks, private config and the seekable upload path, also exercised on Windows."""
+import datetime as dt
 import os
 from pathlib import Path
 import subprocess
@@ -8,7 +9,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from alldayrec import audio, db, filelock, store, tenant
+from alldayrec import audio, db, filelock, gain, store, tenant
+
+
+def test_gain_limit_is_printable():
+    last = dt.datetime.fromtimestamp(gain.MAX_MS / 1000)
+    assert last.year == (3000 if sys.platform == "win32" else 9999)
 
 
 def test_media_lock_shared_offline_and_exception(tmp_path):
