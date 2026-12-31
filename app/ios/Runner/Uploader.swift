@@ -121,8 +121,7 @@ final class Uploader: Thread {
           u.set(Array(Set((u.stringArray(forKey: k) ?? []) + b.compactMap { Store.piece($0).map { "\($0.start)" } })), forKey: k)
         }
         let rejected = dir.appendingPathComponent("rejected")
-        try FileManager.default.createDirectory(at: rejected, withIntermediateDirectories: true)
-        for f in b { try FileManager.default.moveItem(at: f, to: rejected.appendingPathComponent(f.lastPathComponent)) }
+        for f in b { try UploadQueue.isolate(f, in: rejected) }
         note = ["code": "rejected"]
         alone = max(0, alone - 1)
         if #available(iOS 17.0, *) { Glance.requestTick() }
@@ -231,6 +230,7 @@ final class Uploader: Thread {
   private func keep(_ f: URL) throws {
     let fm = FileManager.default
     let days = owner.copyDays
+    let ack = Date(timeIntervalSince1970: Double(okAt) / 1000)
     do {
       if days == -2 {
         guard let data = owner.prefs.dictionary(forKey: "copies")?["bookmark"] as? Data else {
@@ -238,21 +238,15 @@ final class Uploader: Thread {
         }
         try owner.exportCopy(f, bookmark: data)
       } else if days != 0 {
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "en_US_POSIX"); fmt.dateFormat = "yyyy-MM-dd"
-        let day = owner.copies.appendingPathComponent(fmt.string(from: Date(timeIntervalSince1970: Double(Store.piece(f)!.start) / 1000)))
-        try fm.createDirectory(at: day, withIntermediateDirectories: true)
-        let dest = day.appendingPathComponent(f.lastPathComponent)
-        // Set the ACK date before publishing the file to the sweep.
-        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(okAt) / 1000)], ofItemAtPath: f.path)
-        try fm.moveItem(at: f, to: dest)
+        let dest = try UploadQueue.archive(f, in: owner.copies, ack: ack)
         RecordingToday.pieceFinished(dest, queue: dir)
         return
       }
     } catch {
       note = ["code": "archiveFailed", "detail": error.localizedDescription]
-      try fm.createDirectory(at: owner.unsaved, withIntermediateDirectories: true)
-      try fm.moveItem(at: f, to: owner.unsaved.appendingPathComponent(f.lastPathComponent))
+      try? fm.setAttributes([.modificationDate: ack], ofItemAtPath: f.path)
+      RecordingToday.addDeleted(f, queue: dir)
+      try UploadQueue.isolate(f, in: owner.unsaved)
       return
     }
     RecordingToday.addDeleted(f, queue: dir)

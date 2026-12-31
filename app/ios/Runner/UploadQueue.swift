@@ -23,7 +23,11 @@ final class UploadQueue {
     self.chunks = root.appendingPathComponent("chunks", isDirectory: true)
     self.target = target
     self.accountId = accountId
-    if target != nil { try? FileManager.default.createDirectory(at: chunks, withIntermediateDirectories: true) }
+    if target != nil {
+      try? FileManager.default.createDirectory(at: chunks, withIntermediateDirectories: true)
+      // Resolve the policy before a background resume or an upload can create the first archive.
+      initializeCopies(global: legacy ? UserDefaults.standard.object(forKey: "flutter.archive") as? Bool : nil)
+    }
   }
 
   /// The same managed principal can renew credentials without interrupting capture.
@@ -165,10 +169,66 @@ extension UploadQueue {
   }
   var unsaved: URL { support.appendingPathComponent("unsaved-recordings", isDirectory: true) }
 
-  // One preference per queue. Missing on upgrade means no expiry until the user chooses.
-  var copyDays: Int {
-    if let saved = prefs.dictionary(forKey: "copies")?["days"] as? Int { return saved }
-    return prefs.object(forKey: "archive") as? Bool == false ? 0 : -1
+  // Only the original flat queue may inherit the old global preference.
+  func initializeCopies(global: Bool?) {
+    guard prefs.dictionary(forKey: "copies") == nil else { return }
+    let old = (legacy ? global : nil) ?? (prefs.object(forKey: "archive") as? Bool)
+    if old ?? FileManager.default.fileExists(atPath: copies.path) { return }
+    chooseCopies(old == false ? 0 : 3)
+  }
+
+  // Missing means an existing owner has not chosen yet. Never expire these files.
+  var copyDays: Int { prefs.dictionary(forKey: "copies")?["days"] as? Int ?? -1 }
+
+  static func isolate(_ file: URL, in folder: URL) throws {
+    let fm = FileManager.default
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    var dest = folder.appendingPathComponent(file.lastPathComponent)
+    if fm.fileExists(atPath: dest.path) {
+      let name = file.deletingPathExtension().lastPathComponent + "@" + UUID().uuidString
+      dest = folder.appendingPathComponent(name).appendingPathExtension(file.pathExtension)
+    }
+    try fm.moveItem(at: file, to: dest)
+  }
+
+  @discardableResult static func archive(_ file: URL, in root: URL, ack: Date?) throws -> URL {
+    guard let piece = Store.piece(file) else { throw CocoaError(.fileReadCorruptFile) }
+    let fmt = DateFormatter()
+    fmt.locale = Locale(identifier: "en_US_POSIX"); fmt.dateFormat = "yyyy-MM-dd"
+    let day = root.appendingPathComponent(fmt.string(from: Date(timeIntervalSince1970: Double(piece.start) / 1000)))
+    let fm = FileManager.default
+    try fm.createDirectory(at: day, withIntermediateDirectories: true)
+    var dest = day.appendingPathComponent(file.lastPathComponent)
+    if let ack {
+      try fm.setAttributes([.modificationDate: ack], ofItemAtPath: file.path)
+    } else {
+      // Retried copies already count toward the persisted daily total. Preserve their ACK mtime.
+      dest = day.appendingPathComponent(file.deletingPathExtension().lastPathComponent + "@recovered")
+        .appendingPathExtension(file.pathExtension)
+    }
+    // Both paths are in this app's container. Replace atomically, without unlinking the prior copy first.
+    if rename(file.path, dest.path) != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    return dest
+  }
+
+  func retryCopies(days: Int, root: URL, export: (URL, Data) throws -> Void) throws {
+    let fm = FileManager.default
+    let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+    for f in try fm.contentsOfDirectory(at: unsaved, includingPropertiesForKeys: Array(keys)) {
+      let values = try f.resourceValues(forKeys: keys)
+      guard days == copyDays, values.isRegularFile == true, values.isSymbolicLink == false,
+            f.lastPathComponent.first?.isNumber == true, Store.piece(f) != nil else { throw CocoaError(.fileWriteNoPermission) }
+      switch days {
+      case -2:
+        guard let data = prefs.dictionary(forKey: "copies")?["bookmark"] as? Data else {
+          throw CocoaError(.fileWriteNoPermission)
+        }
+        try export(f, data)
+        try fm.removeItem(at: f)
+      case 0: try fm.removeItem(at: f) // explicit confirmation in Settings
+      default: try Self.archive(f, in: root, ack: nil)
+      }
+    }
   }
 
   func chooseCopies(_ days: Int, bookmark: Data? = nil) {

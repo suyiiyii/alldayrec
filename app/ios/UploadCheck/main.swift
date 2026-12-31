@@ -39,6 +39,14 @@ a.prefs.set(true, forKey: "glancePollTalk") // stale preference must not grant r
 precondition(sessions.restore().glanceQuery.isEmpty)
 precondition(!a.legacy && a.chunks != oldDir)
 precondition(a.key.count == 64 && !a.key.contains("first") && !a.key.contains("person-a"))
+// New users may record before Flutter asks for settings. Another account cannot inherit the switch.
+precondition(a.copyDays == 3 && a.prefs.object(forKey: "archive") == nil)
+for old in [true, false] {
+  a.prefs.removeObject(forKey: "copies")
+  a.initializeCopies(global: old)
+  precondition(a.copyDays == 3)
+}
+a.chooseCopies(0)
 let pieceA = a.chunks.appendingPathComponent("1700000000000@mic").appendingPathExtension("ogg")
 try Data([2]).write(to: pieceA)
 a.prefs.set(10, forKey: "hold:mic")
@@ -61,6 +69,7 @@ precondition(!restarted.verifiesManaged(server: server, accountId: nil))
 precondition(!restarted.verifiesManaged(server: server, accountId: "  "))
 precondition(restarted.matches(refreshed))
 let b = sessions.select(targetB, accountId: "person-b")
+precondition(a.copyDays == 0 && b.copyDays == 3)
 precondition(!a.refresh(from: b))
 a.revoke()
 precondition(!a.verifiesManaged(server: server, accountId: "person-a"))
@@ -131,6 +140,61 @@ precondition(FileManager.default.fileExists(atPath: acknowledged.path))
 UploadQueue.sweep(copies, days: 3, now: ack.addingTimeInterval(259200)) { true }
 precondition(!FileManager.default.fileExists(atPath: acknowledged.path))
 precondition(FileManager.default.fileExists(atPath: pieceA.path))
+settings.removeObject(forKey: "copies")
+first.initializeCopies(global: true)
+precondition(first.copyDays == -1 && settings.dictionary(forKey: "copies") == nil)
+first.initializeCopies(global: false)
+precondition(first.copyDays == 0)
 first.chooseCopies(30)
 precondition(first.copyDays == 30 && b.copyDays != 30)
+// A crash after publishing or staging the same name cannot trap the head of the upload queue.
+let source = first.chunks.appendingPathComponent("1000_g0_320.ogg")
+let rejected = first.chunks.appendingPathComponent("rejected")
+for byte in [UInt8(1), 2] {
+  try Data([byte]).write(to: source)
+  let dest = try UploadQueue.archive(source, in: copies, ack: ack)
+  let content = try Data(contentsOf: dest)
+  precondition(content == Data([byte]) && !fm.fileExists(atPath: source.path))
+  for folder in [first.unsaved, rejected] {
+    try Data([byte]).write(to: source)
+    try fm.setAttributes([.modificationDate: ack], ofItemAtPath: source.path)
+    try UploadQueue.isolate(source, in: folder)
+    precondition(!fm.fileExists(atPath: source.path))
+  }
+}
+for folder in [first.unsaved, rejected] {
+  let files = try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+  let contents = try files.map { try Data(contentsOf: $0) }
+  precondition(Set(contents) == [Data([1]), Data([2])])
+}
+first.chooseCopies(-2, bookmark: Data([9]))
+do {
+  try first.retryCopies(days: -2, root: copies) { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+  preconditionFailure("a failed export should stay staged")
+} catch CocoaError.fileWriteOutOfSpace {}
+let staged = try fm.contentsOfDirectory(at: first.unsaved, includingPropertiesForKeys: nil)
+precondition(staged.count == 2)
+for days in [3, 30, -1, -2, 0] {
+  first.chooseCopies(days, bookmark: days == -2 ? Data([9]) : nil)
+  let destination = root.appendingPathComponent("retry-\(days)")
+  if days != 3 { try Data([8]).write(to: first.unsaved.appendingPathComponent(source.lastPathComponent)) }
+  var exported = false
+  try first.retryCopies(days: days, root: destination) { _, bookmark in
+    precondition(bookmark == Data([9]))
+    exported = true
+  }
+  let remaining = try fm.contentsOfDirectory(atPath: first.unsaved.path)
+  precondition(remaining.isEmpty && exported == (days == -2))
+  if days == 0 || days == -2 { precondition(!fm.fileExists(atPath: destination.path)); continue }
+  let dates = try fm.contentsOfDirectory(at: destination, includingPropertiesForKeys: nil)
+  let files = try fm.contentsOfDirectory(at: dates[0], includingPropertiesForKeys: nil)
+  precondition(files.count == (days == 3 ? 2 : 1))
+  if days == 3 {
+    for file in files {
+      let stamp = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+      precondition(stamp == ack)
+    }
+  }
+}
+precondition(fm.fileExists(atPath: pieceA.path) && fm.fileExists(atPath: pieceB.path))
 print("uploadcheck ok")

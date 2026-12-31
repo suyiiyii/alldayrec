@@ -84,12 +84,11 @@ enum Recorder {
       let a = call.arguments as? [String: Any] ?? [:]
       switch call.method {
       case "recordingCopies":
-        let old = a["legacy"] as? Bool ?? (defaults.object(forKey: "archive") as? Bool)
-        let prompt = defaults.dictionary(forKey: "copies") == nil &&
-          (old ?? FileManager.default.fileExists(atPath: queue.copies.path))
-        if !prompt && defaults.dictionary(forKey: "copies") == nil { queue.chooseCopies(old == false ? 0 : 3) }
+        let prompt = defaults.dictionary(forKey: "copies") == nil
         queue.maintainCopies()
-        let free = try? queue.support.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+        let free = (try? queue.support.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+          .volumeAvailableCapacityForImportantUsage) ??
+          (try? queue.support.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity).map(Int64.init)
         let failed = (try? FileManager.default.contentsOfDirectory(atPath: queue.unsaved.path).isEmpty) == false
         result(["days": queue.copyDays, "prompt": prompt, "free": free ?? -1, "failed": failed])
       case "setRecordingCopies":
@@ -100,16 +99,10 @@ enum Recorder {
         else { queue.chooseCopies(days); result(true) }
       case "retryCopies":
         let owner = queue
+        guard let days = a["days"] as? Int, days == owner.copyDays else { result(false); return }
         DispatchQueue.global(qos: .utility).async {
           do {
-            let fm = FileManager.default
-            for file in try fm.contentsOfDirectory(at: owner.unsaved, includingPropertiesForKeys: nil) {
-              guard let data = owner.prefs.dictionary(forKey: "copies")?["bookmark"] as? Data else {
-                throw CocoaError(.fileWriteNoPermission)
-              }
-              try owner.exportCopy(file, bookmark: data)
-              try fm.removeItem(at: file)
-            }
+            try owner.retryCopies(days: days, root: owner.copies, export: owner.exportCopy)
             DispatchQueue.main.async { result(true) }
           } catch { DispatchQueue.main.async { result(false) } }
         }
@@ -416,7 +409,7 @@ enum Recorder {
   static func relink() {
     guard slicer == nil, link == nil, bean == nil, defaults.string(forKey: "source") == "ble" else { return }
     guard let target = queue.target else { return }
-    var values = Dictionary(uniqueKeysWithValues: ["device", "source", "archive", "foreground", "background"]
+    var values = Dictionary(uniqueKeysWithValues: ["device", "source", "foreground", "background"]
       .compactMap { k in defaults.object(forKey: k).map { (k, $0) } })
     values["server"] = target.server
     values["token"] = target.token
@@ -439,7 +432,6 @@ enum Recorder {
     selectAccount(a, resumeQueue: false)
     if slicer != nil || link != nil || bean != nil { return nil }
     for k in ["device", "source"] { defaults.set(a[k] as? String ?? "", forKey: k) }
-    defaults.set(a["archive"] as? Bool ?? true, forKey: "archive")
     defaults.set(a["foreground"] as? Int ?? 1, forKey: "foreground")
     defaults.set(a["background"] as? Int ?? 20, forKey: "background")
     if defaults.string(forKey: "source") == "ble" {
