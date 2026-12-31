@@ -69,7 +69,7 @@ Install the AllDayRec server on this computer for me. First read https://suyiiyi
    chmod 600 .env
    ```
 
-3. 启动服务端（首次会自动下载约 70 MB 模型、生成权限为 `600` 的 `tenants.json`，并在日志里打印一次性的 `/connect?token=<token>` 链接）：
+3. 启动服务端（首次会自动下载约 70 MB 模型、生成权限为 `600` 的 `tenants.json`，并在日志里打印 `/connect?token=<token>` 链接，只在首次启动时打印一次，链接本身可重复打开，请勿发给他人）：
 
    ```bash
    uvx --env-file .env alldayrec
@@ -92,6 +92,7 @@ Install the AllDayRec server on this computer for me. First read https://suyiiyi
   ```bash
   sudo apt update && sudo apt install -y ffmpeg
   curl -LsSf https://astral.sh/uv/install.sh | sh
+  . "$HOME/.local/bin/env"
   ```
 
 - **方式 B（WSL2 + Docker Desktop）**：
@@ -101,7 +102,12 @@ Install the AllDayRec server on this computer for me. First read https://suyiiyi
   cp .env.example .env
   # 编辑 .env，填入 DASHSCOPE_API_KEY 与 LLM_API_KEY
   docker compose up -d
-  docker compose logs --tail 30
+  docker compose logs -f
+  ```
+
+  首次启动会自动下载约 70 MB 模型，等日志出现 `ready on`（按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 退出日志跟踪）后再检查健康状态与配对链接：
+
+  ```bash
   curl -s http://127.0.0.1:8770/api/health
   ```
 
@@ -116,17 +122,23 @@ Install the AllDayRec server on this computer for me. First read https://suyiiyi
   cp .env.example .env
   # 编辑 .env，填入 DASHSCOPE_API_KEY 与 LLM_API_KEY
   docker compose up -d
-  docker compose logs --tail 30
+  docker compose logs -f
+  ```
+
+  首次启动会自动下载约 70 MB 模型并生成 `data/tenants.json`（权限 `600`），等日志出现 `ready on`（按 <kbd>Ctrl</kbd>+<kbd>C</kbd> 退出日志跟踪）后再检查健康状态与日志中打印的 `/connect?token=<token>` 配对链接（只在首次启动时打印一次，链接本身可重复打开，请勿发给他人）：
+
+  ```bash
   curl -s http://127.0.0.1:8770/api/health
   ```
 
-  首次启动会自动下载模型并生成 `data/tenants.json`（权限 `600`），日志里会打印 `/connect?token=<token>`。Docker 容器内无法列出宿主机网卡地址，请用宿主机局域网或 Tailscale 地址打开 `http://<宿主机地址>:8770/connect?token=<token>`（或在 `/connect` 页的「自己填」里手动输入）。
+  Docker 容器内无法列出宿主机网卡地址，请用宿主机局域网或 Tailscale 地址打开 `http://<宿主机地址>:8770/connect?token=<token>`（或在 `/connect` 页的「自己填」里手动输入）。
 
 - **方式 B（`uvx`，不用 Docker）**：
 
   ```bash
   sudo apt update && sudo apt install -y ffmpeg   # Debian / Ubuntu
   curl -LsSf https://astral.sh/uv/install.sh | sh
+  . "$HOME/.local/bin/env"
   mkdir -p ~/alldayrec && cd ~/alldayrec
   cat > .env <<'EOF'
   DASHSCOPE_API_KEY=<你的百炼 key>

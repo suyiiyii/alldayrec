@@ -69,7 +69,7 @@ These concise steps match what is on `main` today, whether you run them yourself
    chmod 600 .env
    ```
 
-3. Start the server (the first run downloads ~70 MB of models, creates `tenants.json` with mode `600`, and logs a one-time `/connect?token=<token>` link):
+3. Start the server (the first run downloads ~70 MB of models, creates `tenants.json` with mode `600`, and logs a `/connect?token=<token>` link printed once on first start—stays valid, do not share it):
 
    ```bash
    uvx --env-file .env alldayrec
@@ -92,6 +92,7 @@ The current server on `main` uses POSIX file locking and cannot run natively und
   ```bash
   sudo apt update && sudo apt install -y ffmpeg
   curl -LsSf https://astral.sh/uv/install.sh | sh
+  . "$HOME/.local/bin/env"
   ```
 
 - **Option B (WSL2 + Docker Desktop)**:
@@ -101,7 +102,12 @@ The current server on `main` uses POSIX file locking and cannot run natively und
   cp .env.example .env
   # Edit .env and fill in DASHSCOPE_API_KEY and LLM_API_KEY
   docker compose up -d
-  docker compose logs --tail 30
+  docker compose logs -f
+  ```
+
+  The first start downloads ~70 MB of models; wait until the log shows `ready on` (press <kbd>Ctrl</kbd>+<kbd>C</kbd> to stop following logs) before checking health and opening the pairing link:
+
+  ```bash
   curl -s http://127.0.0.1:8770/api/health
   ```
 
@@ -116,17 +122,23 @@ To pair your phone, open `http://<Windows LAN or Tailscale IP>:8770/connect?toke
   cp .env.example .env
   # Edit .env and fill in DASHSCOPE_API_KEY and LLM_API_KEY
   docker compose up -d
-  docker compose logs --tail 30
+  docker compose logs -f
+  ```
+
+  The first start downloads ~70 MB of models and creates `data/tenants.json` (mode `600`); wait until the log shows `ready on` (press <kbd>Ctrl</kbd>+<kbd>C</kbd> to stop following logs) before checking health and opening the `/connect?token=<token>` pairing link printed once on first start (stays valid—do not share it):
+
+  ```bash
   curl -s http://127.0.0.1:8770/api/health
   ```
 
-  The first run downloads the models, creates `data/tenants.json` (mode `600`), and prints `/connect?token=<token>` in the log. Inside Docker the server cannot list the host's network interfaces, so open `http://<host LAN or Tailscale IP>:8770/connect?token=<token>` (or enter that address under **Enter it yourself** on `/connect`).
+  Inside Docker the server cannot list the host's network interfaces, so open `http://<host LAN or Tailscale IP>:8770/connect?token=<token>` (or enter that address under **Enter it yourself** on `/connect`).
 
 - **Option B (`uvx`, without Docker)**:
 
   ```bash
   sudo apt update && sudo apt install -y ffmpeg   # Debian / Ubuntu
   curl -LsSf https://astral.sh/uv/install.sh | sh
+  . "$HOME/.local/bin/env"
   mkdir -p ~/alldayrec && cd ~/alldayrec
   cat > .env <<'EOF'
   DASHSCOPE_API_KEY=<your Bailian key>
