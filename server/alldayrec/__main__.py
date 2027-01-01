@@ -10,6 +10,9 @@ def main():
         from alldayrec.setup import pair_cli
         pair_cli(sys.argv[2:])
         return
+    if sys.argv[1:2] == ["ownership"]:
+        from alldayrec.recorder_ownership import cli as ownership_cli
+        raise SystemExit(ownership_cli(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] in ("status", "diagnose", "set-key"):
         from alldayrec.setup import cli
         cli(sys.argv[1:])

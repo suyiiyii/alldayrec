@@ -53,6 +53,7 @@ from alldayrec import pairing
 from alldayrec import perf
 from alldayrec import place_jobs
 from alldayrec import quality
+from alldayrec import recorder_ownership
 from alldayrec import retention
 from alldayrec import routes_api
 from alldayrec import routes_audio
@@ -465,6 +466,7 @@ app.include_router(routes_audio.router, **time_protocol.options())
 app.include_router(routes_sentences.router, **time_protocol.options())
 app.include_router(ws.router)
 app.include_router(pairing.router)
+app.include_router(recorder_ownership.router)
 
 
 class TenantTag(logging.Filter):
@@ -540,6 +542,11 @@ def main():
     log.info("tenants: %s", ", ".join(t.id for t in core.TENANTS))
     host = os.getenv("HOST", setup.LOCAL)
     pair = os.getenv("PAIRING_ENABLED", "1" if desktop else "0") == "1"
+    app.state.recorder_ownership_db = (
+        Path(os.environ["RECORDER_OWNERSHIP_DB"])
+        if os.environ.get("RECORDER_OWNERSHIP_DB")
+        else tenant.DATA_DIR / "recorder_ownership.db"
+    )
     app.state.pairing = None
     if pair and host not in tenant.LOOPBACK_HOSTS and auth.get_provider() is None:
         try:

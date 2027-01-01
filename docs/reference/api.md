@@ -753,3 +753,63 @@ type: reference
 | 方法 | 说明 | 参数 |
 |---|---|---|
 | `POST` | Prove identity for a fresh nonce without receiving a bearer token. | body: JSON object |
+
+### `/api/recorder-ownership/query`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Query recorder ownership state on this instance without mutating state or issuing a lease. | — |
+
+### `/api/recorder-ownership/claim`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Reserve a claim lease for an unowned recorder with matching trusted claim authorization. | — |
+
+### `/api/recorder-ownership/share`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Atomically replace a recorder's same-tenant sharing scope when owned and idle. | — |
+
+### `/api/recorder-ownership/lease`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Reserve a 300-second exclusive connect, repair, or board_clear lease. | — |
+
+### `/api/recorder-ownership/renew`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Issue a replacement 300-second renew lease for an active committed usage session. | — |
+
+### `/api/recorder-ownership/release`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Reserve a release lease after trusted media cleanup verification and idle checks. | — |
+
+### `/api/recorder-ownership/grant`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Verify managed LR HELLO + CHALLENGE and sign a single-use §9 GRANT with board_key. | — |
+
+### `/api/recorder-ownership/commit`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Commit, cancel, or freeze as uncertain a previously permitted ownership lease. | — |
+
+### `/api/recorder-ownership/result`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Inspect the current status and view of a prior lease request without transferring the lease. | — |
+
+### `/api/recorder-ownership/close`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Release an active usage lease cleanly while preserving pairing and ownership. | — |

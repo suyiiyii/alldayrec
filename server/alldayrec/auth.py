@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl
 
 import anyio
 from fastapi import APIRouter, FastAPI
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from starlette.requests import HTTPConnection
 
 from alldayrec import core
@@ -195,6 +195,18 @@ def _scope_cookie_header(value: str) -> bytes:
     return f"{SCOPE_COOKIE}={value}; Max-Age={_COOKIE_MAX_AGE}; Path=/; SameSite=lax".encode("ascii")
 
 
+def _is_ownership_path(scope: Mapping[str, Any]) -> bool:
+    return scope.get("type") == "http" and scope.get("path", "").startswith("/api/recorder-ownership/")
+
+
+def _ownership_deny(status_code: int, reason: str) -> JSONResponse:
+    return JSONResponse(
+        {"decision": "deny", "reason": reason, "request_id": None},
+        status_code=status_code,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 class Tenants:
     """Every request and WebSocket runs as the tenant its token is (tenant.current), Bearer or the cookie; none: 401
     (a WebSocket closed with 4401). Open any page once with ?token=<its token>: a year-long cookie replaces the browser's
@@ -275,6 +287,8 @@ class Tenants:
                 if not allowed:
                     if scope["type"] == "websocket":
                         return await send({"type": "websocket.close", "code": 4403})
+                    if _is_ownership_path(scope):
+                        return await _ownership_deny(403, "forbidden")(scope, receive, send)
                     return await Response("forbidden", 403, headers={"Cache-Control": "no-store"})(scope, receive, send)
                 tenant.enter(outcome.tenant)
                 scope = {**scope, "auth": outcome, "auth_public": False}
@@ -297,10 +311,13 @@ class Tenants:
             if not getattr(provider, "fallback_to_static", False):
                 if scope["type"] == "websocket":
                     return await send({"type": "websocket.close", "code": 4401})
+                if _is_ownership_path(scope):
+                    return await _ownership_deny(401, "unauthenticated")(scope, receive, send)
                 return await Response("authentication required", 401, headers={"Cache-Control": "no-store"})(scope, receive, send)
 
+        ownership_req = _is_ownership_path(scope)
         q = c.query_params.get("token")
-        if scope["type"] == "http" and q and (t := tenant.by_token(core.TENANTS, q)) and t.token:
+        if scope["type"] == "http" and not ownership_req and q and (t := tenant.by_token(core.TENANTS, q)) and t.token:
             u = c.url.remove_query_params("token")
             resp = RedirectResponse(
                 u.path + (f"?{u.query}" if u.query else ""),
@@ -310,17 +327,33 @@ class Tenants:
             resp.set_cookie("token", t.token, max_age=_COOKIE_MAX_AGE, httponly=True, samesite="lax")
             resp.set_cookie(SCOPE_COOKIE, scope_id(t), max_age=_COOKIE_MAX_AGE, httponly=False, samesite="lax")
             return await resp(scope, receive, send)
-        t = tenant.by_token(core.TENANTS, c.headers.get("authorization", "")[7:]) or tenant.by_token(core.TENANTS, c.cookies.get("token"))
+        auth_hdr = c.headers.get("authorization", "")
+        bearer_tok = auth_hdr[7:] if len(auth_hdr) > 7 and auth_hdr[:7].lower() == "bearer " else ""
+        snap = tenant.snapshot(core.TENANTS)
+        if len(snap) == 1 and not snap[0].token:
+            t, auth_via = snap[0], ("bearer" if bearer_tok else "loopback")
+        elif t_bearer := tenant.by_token(core.TENANTS, bearer_tok):
+            t, auth_via = t_bearer, "bearer"
+        elif t_cookie := tenant.by_token(core.TENANTS, c.cookies.get("token")):
+            t, auth_via = t_cookie, "cookie"
+        else:
+            t, auth_via = None, None
         if t is None:
             if scope["type"] == "websocket":
                 return await send({"type": "websocket.close", "code": 4401})
+            if ownership_req:
+                return await _ownership_deny(401, "unauthenticated")(scope, receive, send)
             return await Response("token required: open /?token=<your token> once", 401)(scope, receive, send)
+        if ownership_req and auth_via == "cookie":
+            return await _ownership_deny(401, "unauthenticated")(scope, receive, send)
         tenant.enter(t)  # this request's task and what it starts
+        scope = {**scope, "auth_via": auth_via}
         # Keep the non-HttpOnly scope cookie aligned for browser/WebView page and API sessions (including existing
         # sessions upgrading to this server and single-tenant loopback no-auth sessions). Never attach per-tenant
         # Set-Cookie headers to public immutable /assets/* responses; Bearer-only API callers are also untouched.
         if (
             scope["type"] == "http"
+            and not ownership_req
             and not scope["path"].startswith("/assets/")
             and (c.cookies.get("token") is not None or not t.token)
         ):
