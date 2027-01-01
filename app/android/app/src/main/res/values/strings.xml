@@ -73,6 +73,13 @@
     <string name="talk_done">Notes ready</string>
     <string name="talk_todos">%1$d to-dos</string>
     <string name="talk_summarizing">Conversation over · notes on the way</string>
+    <string name="talk_generating">Generating summary</string>
+    <string name="talk_updated_at">Updated %1$s</string>
+    <string name="recording_today_hm">Recording · %1$d h %2$d min today</string>
+    <string name="recording_today_m">Recording · %1$d min today</string>
+    <string name="notice_public_recording">AllDayRec is recording</string>
+    <string name="notice_public_uploading">AllDayRec is uploading</string>
+    <string name="notice_public_summary">Conversation update</string>
     <string name="notice_paused_title">Recording paused · %1$d min left</string>
     <string name="notice_battery_low">Recorder battery low %1$s%%</string>
     <string name="notice_marked">Marked %1$s</string>

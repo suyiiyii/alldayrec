@@ -287,7 +287,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         Log.i("live-record", "slices from the server: fg=$fg bg=$bg off=$off")
     }
 
-    /** The device's conversation in the answer (`talk`, SU-776), plus upload-response live-summary fallback. */
+    /** The device's conversation in the answer (`talk`, SU-776 / SU-1772), plus upload-response live-summary fallback. */
     private fun talk(reply: ByteArray) {
         val parsed = try { org.json.JSONObject(String(reply)).optJSONObject("talk") } catch (_: Exception) { null }
         RecorderService.talk = parsed
@@ -295,10 +295,11 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         RecorderService.talkAt = nowMs
         if (RecorderService.glance) {
             val nowSec = nowMs / 1000L
-            val payload = LiveSummaryPayload.fromTalkJson(parsed, nowSec)
-            if (payload != null && LiveSummaryStore.applyActive(payload, nowSec)) {
-                RecorderService.refreshLiveSummary()
+            val payload = LiveSummaryPayload.fromTalkJson(parsed, nowSec, nowMs)
+            if (payload != null && !payload.going && !payload.pendingSummary) {
+                LiveSummaryStore.applyActive(payload, nowSec)
             }
+            RecorderService.refreshLiveSummary()
         }
     }
 

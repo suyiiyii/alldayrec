@@ -80,8 +80,8 @@ internal object QueueIdentity {
         if (changed) old.edit().remove("token").remove("server").putBoolean("active", false).apply()
         val selected = prefs(binding.scope)
         selected.edit().putString("server", target?.server).putString("token", target?.token)
-            // An existing token-only queue can acquire a managed owner before Flutter syncs.
-            .apply { if (!accountId.isNullOrBlank()) putBoolean("glancePollTalk", false) }
+            // Only self-hosted sessions (no managed accountId) poll /api/chunks?glance=1.
+            .putBoolean("glancePollTalk", target != null && accountId.isNullOrBlank())
             .remove("haltedAt").apply()
         return binding.scope
     }
@@ -132,15 +132,21 @@ internal object RecordingAccount {
         val next = QueueIdentity.bind(index(ctx), previous, { prefs(ctx, it) }, target, accountId,
             { key -> QueueIdentity.root(ctx.filesDir, key).exists() }) { RecorderService.detach() }
         if (previous != next) {
-            // Fail closed on account switch / sign-out until Flutter syncs the account-owned glance preference.
-            RecorderService.glance = false
-            RecorderService.glanceKnown = true
-            prefs(ctx, next).edit().putBoolean("glance", false).apply()
+            // Immediately clear the previous account's conversation content on switch/logout;
+            // default notifications/live summaries ON for the newly signed-in account (OFF when signed out).
+            val signedIn = target != null
             LiveSummaryPushReceiver.clear(ctx)
+            RecorderService.glance = signedIn
+            RecorderService.glanceKnown = true
+            prefs(ctx, next).edit().putBoolean("glance", signedIn).apply()
             RecordingToday.reset()
             AllDayRecWidgetUpdater.clearAndRefresh(ctx, freeze = true)
             DeviceLog.selectAccount(ctx)
         } else {
+            if (target != null) {
+                RecorderService.glance = true
+                RecorderService.glanceKnown = true
+            }
             RecorderService.uploader?.refresh(target)
         }
         return next

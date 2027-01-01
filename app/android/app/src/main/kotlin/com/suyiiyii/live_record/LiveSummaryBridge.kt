@@ -26,11 +26,18 @@ data class LiveSummaryPayload(
     val updatedAt: Long = 0L,
     val staleAfter: Long = 0L,
     val deepLink: String = defaultDeepLink(conversationId),
+    val displayTitle: String = "",
+    val displayBody: String = "",
+    val going: Boolean = false,
+    val pendingSummary: Boolean = false,
+    val topic: String = "",
+    val speechMinutes: Int = 0,
 ) {
     fun isActive(nowSec: Long): Boolean {
         if (event != EVENT_ACTIVE) return false
-        if (cleanText(summary).isEmpty()) return false
         if (staleAfter > 0L && nowSec >= staleAfter) return false
+        if (going || pendingSummary) return true
+        if (cleanText(summary).isEmpty()) return false
         return true
     }
 
@@ -39,18 +46,36 @@ data class LiveSummaryPayload(
         const val EVENT_ACTIVE = "active"
         const val EVENT_DISMISS = "dismiss"
         const val MESSAGE_TYPE = "live_summary"
+        const val MAX_DISPLAY_TITLE_CHARS = 60
+        const val MAX_DISPLAY_BODY_CHARS = 280
 
         private val safeConvId = Regex("^[A-Za-z0-9._-]+$")
         private val whitespace = Regex("\\s+")
+        private val inlineSpace = Regex("[ \\t\\r]+")
         private val shellTexts = setOf("无", "暂无", "无内容", "无摘要", "none", "n/a", "null", "empty")
 
         /** Strips whitespace and rejects placeholder/punctuation-only shells (aligned with Server & iOS). */
-        fun cleanText(raw: String?): String {
+        fun cleanText(raw: String?, maxChars: Int = Int.MAX_VALUE): String {
             val cleaned = raw?.replace(whitespace, " ")?.trim().orEmpty()
             if (cleaned.isEmpty()) return ""
             if (cleaned.lowercase(Locale.ROOT) in shellTexts) return ""
             if (cleaned.none { Character.isLetterOrDigit(it) }) return ""
-            return cleaned
+            if (cleaned.length <= maxChars) return cleaned
+            return cleaned.take(maxOf(1, maxChars - 1)).trimEnd() + "…"
+        }
+
+        /** Preserves explicit newlines in server-rendered display bodies while enforcing strict length caps. */
+        fun cleanMultiline(raw: String?, maxChars: Int = MAX_DISPLAY_BODY_CHARS): String {
+            if (raw.isNullOrBlank()) return ""
+            val lines = raw.split('\n')
+                .map { it.replace(inlineSpace, " ").trim() }
+                .filter { it.isNotEmpty() }
+            if (lines.isEmpty()) return ""
+            val joined = lines.joinToString("\n")
+            if (joined.lowercase(Locale.ROOT) in shellTexts) return ""
+            if (joined.none { Character.isLetterOrDigit(it) }) return ""
+            if (joined.length <= maxChars) return joined
+            return joined.take(maxOf(1, maxChars - 1)).trimEnd() + "…"
         }
 
         fun defaultDeepLink(conversationId: String): String {
@@ -99,8 +124,10 @@ data class LiveSummaryPayload(
             val event = dataMap["event"]?.trim()?.lowercase().orEmpty()
             if (event != EVENT_ACTIVE && event != EVENT_DISMISS) return null
             val conversationId = dataMap["conversation_id"]?.trim().orEmpty()
-            val title = cleanText(dataMap["title"])
-            val summary = cleanText(dataMap["summary"])
+            val title = cleanText(dataMap["title"], MAX_DISPLAY_TITLE_CHARS)
+            val summary = cleanMultiline(dataMap["summary"], MAX_DISPLAY_BODY_CHARS)
+            val displayTitle = cleanText(dataMap["display_title"], MAX_DISPLAY_TITLE_CHARS)
+            val displayBody = cleanMultiline(dataMap["display_body"], MAX_DISPLAY_BODY_CHARS)
             val speakers = parseSpeakers(dataMap["speakers"])
             val parsedCount = dataMap["speaker_count"]?.trim()?.toIntOrNull()
             val speakerCount = maxOf(parsedCount ?: 0, speakers.size)
@@ -120,16 +147,26 @@ data class LiveSummaryPayload(
                 updatedAt = updatedAt,
                 staleAfter = staleAfter,
                 deepLink = deepLink,
+                displayTitle = displayTitle,
+                displayBody = displayBody,
             )
         }
 
-        /** Upload-response fallback: converts `/api/chunks?glance=1` `talk` JSON when finalized analysis is present. */
-        fun fromTalkJson(talk: JSONObject?, nowSec: Long): LiveSummaryPayload? {
+        /** Upload-response parser: converts `/api/chunks?glance=1` `talk` JSON for ongoing conversations
+         *  (`state == "going"`), pending closing summaries (`state == "done", summarized == false`), and
+         *  finalized summaries (`state == "done", summarized == true`). Compatible with old servers lacking
+         *  `display_title` / `display_body` / `stale_after`. */
+        fun fromTalkJson(talk: JSONObject?, nowSec: Long, talkAtMs: Long = nowSec * 1000L): LiveSummaryPayload? {
             if (talk == null) return null
-            if (talk.optString("state") != "done" || !talk.optBoolean("summarized", false)) return null
-            val title = cleanText(talk.optString("title", ""))
-            val summary = cleanText(talk.optString("summary", ""))
-            if (summary.isEmpty()) return null
+            val state = talk.optString("state", "")
+            val displayTitle = cleanText(
+                talk.optString("display_title", "").takeUnless { talk.isNull("display_title") },
+                MAX_DISPLAY_TITLE_CHARS,
+            )
+            val displayBody = cleanMultiline(
+                talk.optString("display_body", "").takeUnless { talk.isNull("display_body") },
+                MAX_DISPLAY_BODY_CHARS,
+            )
             val conversationId = talk.optString("conversation_id", "").trim()
                 .ifEmpty { talk.optString("conversationId", "").trim() }
             val speakers = parseSpeakersJson(talk.optJSONArray("speakers"))
@@ -137,23 +174,83 @@ data class LiveSummaryPayload(
                 talk.optInt("speaker_count", talk.optInt("people", 0)),
                 speakers.size,
             )
-            val updatedAt = talk.optLong("updated_at", talk.optLong("updatedAt", nowSec))
-            val staleAfter = talk.optLong("stale_after", talk.optLong("staleAfter", 0L))
+            val rawUpdatedAt = talk.optLong("updated_at", talk.optLong("updatedAt", 0L))
+            val updatedAt = if (rawUpdatedAt > 0L) rawUpdatedAt else (talkAtMs / 1000L)
+            val rawStaleAfter = talk.optLong("stale_after", talk.optLong("staleAfter", 0L))
             val deepLink = talk.optString("deep_link", "").trim().takeIf { it.startsWith("alldayrec://") }
                 ?: defaultDeepLink(conversationId)
-            val payload = LiveSummaryPayload(
-                schemaVersion = SCHEMA_VERSION,
-                event = EVENT_ACTIVE,
-                conversationId = conversationId,
-                title = title,
-                summary = summary,
-                speakers = speakers,
-                speakerCount = count,
-                updatedAt = updatedAt,
-                staleAfter = staleAfter,
-                deepLink = deepLink,
-            )
-            return payload.takeIf { it.isActive(nowSec) }
+
+            return when (state) {
+                "going" -> {
+                    val nowMs = nowSec * 1000L
+                    if (talkAtMs > 0L && nowMs - talkAtMs > RecorderService.TALK_MS) return null
+                    if (rawStaleAfter > 0L && nowSec >= rawStaleAfter) return null
+                    val effectiveStale = if (rawStaleAfter > 0L) rawStaleAfter else (talkAtMs / 1000L) + (RecorderService.TALK_MS / 1000L)
+                    val topic = cleanText(talk.optString("topic", "").takeUnless { talk.isNull("topic") }, MAX_DISPLAY_TITLE_CHARS)
+                    val title = cleanText(talk.optString("title", "").takeUnless { talk.isNull("title") }, MAX_DISPLAY_TITLE_CHARS).ifBlank { topic }
+                    val summary = cleanMultiline(talk.optString("summary", "").takeUnless { talk.isNull("summary") }, MAX_DISPLAY_BODY_CHARS)
+                    val minutes = maxOf(1, talk.optInt("speech_s", 0) / 60)
+                    LiveSummaryPayload(
+                        schemaVersion = SCHEMA_VERSION,
+                        event = EVENT_ACTIVE,
+                        conversationId = conversationId.ifEmpty { "going:${talk.optString("start", "")}" },
+                        title = title,
+                        summary = summary,
+                        speakers = speakers,
+                        speakerCount = count,
+                        updatedAt = updatedAt,
+                        staleAfter = effectiveStale,
+                        deepLink = deepLink,
+                        displayTitle = displayTitle,
+                        displayBody = displayBody,
+                        going = true,
+                        topic = topic,
+                        speechMinutes = minutes,
+                    ).takeIf { it.isActive(nowSec) }
+                }
+                "done" -> {
+                    val summarized = talk.optBoolean("summarized", false)
+                    val nowMs = nowSec * 1000L
+                    if (rawStaleAfter > 0L) {
+                        if (nowSec >= rawStaleAfter) return null
+                    } else if (talkAtMs > 0L && nowMs - talkAtMs > RecorderService.TALK_MS) {
+                        return null
+                    }
+                    if (!summarized) {
+                        return LiveSummaryPayload(
+                            schemaVersion = SCHEMA_VERSION,
+                            event = EVENT_ACTIVE,
+                            conversationId = conversationId,
+                            speakers = speakers,
+                            speakerCount = count,
+                            updatedAt = updatedAt,
+                            staleAfter = rawStaleAfter,
+                            deepLink = deepLink,
+                            displayTitle = displayTitle,
+                            displayBody = displayBody,
+                            pendingSummary = true,
+                        ).takeIf { it.isActive(nowSec) }
+                    }
+                    val title = cleanText(talk.optString("title", "").takeUnless { talk.isNull("title") }, MAX_DISPLAY_TITLE_CHARS)
+                    val summary = cleanMultiline(talk.optString("summary", "").takeUnless { talk.isNull("summary") }, MAX_DISPLAY_BODY_CHARS)
+                    if (summary.isEmpty()) return null
+                    LiveSummaryPayload(
+                        schemaVersion = SCHEMA_VERSION,
+                        event = EVENT_ACTIVE,
+                        conversationId = conversationId,
+                        title = title,
+                        summary = summary,
+                        speakers = speakers,
+                        speakerCount = count,
+                        updatedAt = updatedAt,
+                        staleAfter = rawStaleAfter,
+                        deepLink = deepLink,
+                        displayTitle = displayTitle,
+                        displayBody = displayBody,
+                    ).takeIf { it.isActive(nowSec) }
+                }
+                else -> null
+            }
         }
     }
 }
@@ -276,6 +373,9 @@ data class LiveSummaryNotificationSpec(
     val promoteLiveUpdate: Boolean,
     val deepLink: String?,
     val silent: Boolean = true,
+    val visibility: Int = Notification.VISIBILITY_PUBLIC,
+    val publicTitle: String = title,
+    val publicBody: String = "",
 )
 
 /** Channel policy constants + pure planner testable under JVM unit tests without an Android emulator. */
@@ -319,6 +419,16 @@ object LiveSummaryNotificationPlanner {
         keepAliveBody: String,
         fallbackSummaryTitle: String,
         speakerCountText: (Int) -> String,
+        issueLine: String? = null,
+        uploadStalled: Boolean = false,
+        publicTitle: String = keepAliveTitle,
+        publicBody: String = "",
+        goingFallbackTitle: (Int, Int) -> String = { people, minutes ->
+            if (people > 0) "对话中 · $people 人 · 已说 ${maxOf(1, minutes)} 分钟"
+            else "对话中 · 已说 ${maxOf(1, minutes)} 分钟"
+        },
+        generatingFallbackTitle: String = "纪要生成中",
+        updatedAtText: (Long) -> String? = { null },
     ): LiveSummaryNotificationSpec {
         if (!glanceEnabled || payload == null || !payload.isActive(nowSec)) {
             return LiveSummaryNotificationSpec(
@@ -329,19 +439,58 @@ object LiveSummaryNotificationPlanner {
                 promoteLiveUpdate = false,
                 deepLink = null,
                 silent = true,
+                visibility = Notification.VISIBILITY_PUBLIC,
+                publicTitle = keepAliveTitle,
+                publicBody = keepAliveBody,
             )
         }
-        val title = LiveSummaryPayload.cleanText(payload.title).ifBlank { fallbackSummaryTitle }
-        val speakerLine = when {
-            payload.speakers.isNotEmpty() -> {
-                val head = payload.speakers.take(MAX_DISPLAY_SPEAKERS).joinToString(" · ")
-                val extra = maxOf(payload.speakerCount, payload.speakers.size) - minOf(MAX_DISPLAY_SPEAKERS, payload.speakers.size)
-                if (extra > 0) "$head +$extra" else head
-            }
-            payload.speakerCount > 0 -> speakerCountText(payload.speakerCount)
-            else -> null
+        val title = when {
+            payload.displayTitle.isNotBlank() -> payload.displayTitle
+            payload.going -> payload.title.ifBlank { payload.topic }
+                .ifBlank { goingFallbackTitle(payload.speakerCount, payload.speechMinutes) }
+            payload.pendingSummary -> generatingFallbackTitle
+            else -> LiveSummaryPayload.cleanText(payload.title, LiveSummaryPayload.MAX_DISPLAY_TITLE_CHARS)
+                .ifBlank { fallbackSummaryTitle }
         }
-        val body = listOfNotNull(speakerLine, LiveSummaryPayload.cleanText(payload.summary).ifBlank { null }).joinToString("\n")
+        val baseBody = when {
+            payload.displayBody.isNotBlank() -> payload.displayBody
+            payload.going -> {
+                val hasTopicTitle = payload.title.isNotBlank() || payload.topic.isNotBlank()
+                when {
+                    payload.summary.isNotBlank() -> payload.summary
+                    hasTopicTitle -> goingFallbackTitle(payload.speakerCount, payload.speechMinutes)
+                    else -> ""
+                }
+            }
+            payload.pendingSummary -> ""
+            else -> {
+                val speakerLine = when {
+                    payload.speakers.isNotEmpty() -> {
+                        val head = payload.speakers.take(MAX_DISPLAY_SPEAKERS).joinToString(" · ")
+                        val extra = maxOf(payload.speakerCount, payload.speakers.size) - minOf(MAX_DISPLAY_SPEAKERS, payload.speakers.size)
+                        if (extra > 0) "$head +$extra" else head
+                    }
+                    payload.speakerCount > 0 -> speakerCountText(payload.speakerCount)
+                    else -> null
+                }
+                listOfNotNull(
+                    speakerLine,
+                    LiveSummaryPayload.cleanMultiline(payload.summary).ifBlank { null },
+                ).joinToString("\n")
+            }
+        }
+        val hasClock = baseBody.contains("更新 ") || baseBody.contains("Updated ")
+        val staleClock = if (payload.going && uploadStalled && payload.updatedAt > 0L && !hasClock) {
+            updatedAtText(payload.updatedAt)
+        } else {
+            null
+        }
+        // Issues and upload backlogs always sit on a subsequent line and never replace conversation content.
+        val body = listOfNotNull(
+            baseBody.ifBlank { null },
+            staleClock?.takeIf { it.isNotBlank() },
+            issueLine?.takeIf { it.isNotBlank() },
+        ).joinToString("\n")
         val promote = sdkInt >= MIN_LIVE_UPDATES_SDK
         val chip = if (promote) truncateChip(title) else null
         return LiveSummaryNotificationSpec(
@@ -352,6 +501,9 @@ object LiveSummaryNotificationPlanner {
             promoteLiveUpdate = promote,
             deepLink = payload.deepLink.takeIf { it.startsWith("alldayrec://") },
             silent = true,
+            visibility = Notification.VISIBILITY_PRIVATE,
+            publicTitle = publicTitle,
+            publicBody = publicBody,
         )
     }
 
@@ -461,11 +613,7 @@ object LiveSummaryPushReceiver {
         val payload = LiveSummaryPayload.fromDataMap(dataMap) ?: return
         val appCtx = context.applicationContext ?: context
         val signedIn = runCatching { RecordingAccount.scope(appCtx) != QueueIdentity.OFF }.getOrDefault(false)
-        val glanceEnabled = signedIn && if (RecorderService.glanceKnown) {
-            RecorderService.glance
-        } else {
-            runCatching { RecordingAccount.prefs(appCtx).getBoolean("glance", false) }.getOrDefault(false)
-        }
+        val glanceEnabled = signedIn && (!RecorderService.glanceKnown || RecorderService.glance)
         val nowSec = System.currentTimeMillis() / 1000L
 
         if (!glanceEnabled) {
@@ -566,10 +714,12 @@ object LiveSummaryPushReceiver {
                 glanceEnabled = true,
                 nowSec = nowSec,
                 sdkInt = Build.VERSION.SDK_INT,
-                keepAliveTitle = context.getString(R.string.keepalive_running),
+                keepAliveTitle = context.getString(R.string.notice_public_summary),
                 keepAliveBody = "",
                 fallbackSummaryTitle = context.getString(R.string.live_summary_title),
                 speakerCountText = { n -> context.getString(R.string.live_summary_speakers, n) },
+                publicTitle = context.getString(R.string.notice_public_summary),
+                publicBody = "",
             )
             if (!spec.active) {
                 nm.cancel(LIVE_SUMMARY_NOTIFICATION_ID)
@@ -586,6 +736,12 @@ object LiveSummaryPushReceiver {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             val ongoing = LiveSummaryNotificationPlanner.standaloneOngoing(spec)
+            val publicVersion = Notification.Builder(context, RecorderService.CHANNEL)
+                .setContentTitle(spec.publicTitle)
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setOngoing(ongoing)
+                .setOnlyAlertOnce(true)
+                .build()
             val builder = Notification.Builder(context, RecorderService.CHANNEL)
                 .setContentTitle(spec.title)
                 .setContentText(spec.body)
@@ -595,6 +751,8 @@ object LiveSummaryPushReceiver {
                 .setOngoing(ongoing)
                 .setAutoCancel(!ongoing)
                 .setOnlyAlertOnce(true)
+                .setVisibility(spec.visibility)
+                .setPublicVersion(publicVersion)
                 .setTimeoutAfter(remainingMs)
             LiveSummaryNotificationPlanner.applyApi36LiveUpdate(
                 builder,

@@ -209,9 +209,152 @@ class LiveSummaryNotificationTest {
         assertEquals("c2026123002", fallback!!.conversationId)
         assertEquals(listOf("我", "Bob"), fallback.speakers)
 
-        // Unfinalized or non-summary `talk` does not activate.
-        val unfinalized = JSONObject(mapOf("state" to "going", "people" to 2, "speech_s" to 120, "topic" to "闲聊"))
-        assertNull(LiveSummaryPayload.fromTalkJson(unfinalized, nowSec))
+        // Ongoing conversation from old server (topic only, no display_title/display_body) falls back to topic title.
+        val oldServerGoing = JSONObject(mapOf("state" to "going", "people" to 2, "speech_s" to 120, "topic" to "闲聊"))
+        val oldGoingPayload = LiveSummaryPayload.fromTalkJson(oldServerGoing, nowSec, nowSec * 1000L)
+        assertNotNull(oldGoingPayload)
+        assertTrue(oldGoingPayload!!.going)
+        val oldGoingSpec = LiveSummaryNotificationPlanner.build(
+            payload = oldGoingPayload,
+            glanceEnabled = true,
+            nowSec = nowSec,
+            sdkInt = 35,
+            keepAliveTitle = "录音中 · 今天已录 5 分钟",
+            keepAliveBody = "",
+            fallbackSummaryTitle = "最新对话总结",
+            speakerCountText = { "$it 位说话人" },
+            publicTitle = "AllDayRec 正在录音",
+        )
+        assertTrue(oldGoingSpec.active)
+        assertEquals("闲聊", oldGoingSpec.title)
+        assertEquals("对话中 · 2 人 · 已说 2 分钟", oldGoingSpec.body)
+        assertEquals(android.app.Notification.VISIBILITY_PRIVATE, oldGoingSpec.visibility)
+        assertEquals("AllDayRec 正在录音", oldGoingSpec.publicTitle)
+        assertFalse(oldGoingSpec.publicTitle.contains("闲聊"))
+    }
+
+    @Test
+    fun ongoingServerDisplayTextIssueSecondLineStaleExpiryAndPrivacy() {
+        // 1. Server-rendered ongoing summary (display_title + display_body) renders verbatim and respects length caps.
+        val ongoingJson = JSONObject(
+            mapOf(
+                "state" to "going",
+                "start" to "2027-01-01T10:00:00.000",
+                "people" to 3,
+                "speech_s" to 660,
+                "topic" to "发版节奏",
+                "display_title" to "发版节奏",
+                "display_body" to "确认今晚合入并部署\n决定：明天先内测\n待办：老王：核对清单\n3 人 · 已说 11 分钟 · 更新 10:11",
+                "updated_at" to nowSec,
+                "stale_after" to nowSec + 180,
+                "deep_link" to "alldayrec://live",
+            ),
+        )
+        val goingPayload = LiveSummaryPayload.fromTalkJson(ongoingJson, nowSec + 10, nowSec * 1000L)
+        assertNotNull(goingPayload)
+        val withIssue = LiveSummaryNotificationPlanner.build(
+            payload = goingPayload,
+            glanceEnabled = true,
+            nowSec = nowSec + 10,
+            sdkInt = 35,
+            keepAliveTitle = "录音中 · 今天已录 11 分钟",
+            keepAliveBody = "",
+            fallbackSummaryTitle = "最新对话总结",
+            speakerCountText = { "$it 位说话人" },
+            issueLine = "上传失败 HTTP 502 · 待传 12 块",
+            uploadStalled = true,
+            publicTitle = "AllDayRec 正在录音",
+        )
+        assertTrue(withIssue.active)
+        assertEquals("发版节奏", withIssue.title)
+        assertTrue(withIssue.body.contains("确认今晚合入并部署"))
+        assertTrue(withIssue.body.contains("决定：明天先内测"))
+        assertTrue(withIssue.body.endsWith("\n上传失败 HTTP 502 · 待传 12 块"))
+        assertEquals(android.app.Notification.VISIBILITY_PRIVATE, withIssue.visibility)
+        assertEquals("AllDayRec 正在录音", withIssue.publicTitle)
+        assertEquals("", withIssue.publicBody)
+        assertEquals("alldayrec://live", withIssue.deepLink)
+
+        // 2. Ongoing without summary yet, while upload stalls: appends update time and keeps issue on next line.
+        val goingNoSummary = JSONObject(
+            mapOf(
+                "state" to "going",
+                "people" to 2,
+                "speech_s" to 90,
+                "display_title" to "对话中 · 2 人 · 已说 1 分钟",
+                "display_body" to "",
+                "updated_at" to nowSec,
+                "stale_after" to nowSec + 180,
+            ),
+        )
+        val noSummaryPayload = LiveSummaryPayload.fromTalkJson(goingNoSummary, nowSec + 70, nowSec * 1000L)
+        assertNotNull(noSummaryPayload)
+        val stalledSpec = LiveSummaryNotificationPlanner.build(
+            payload = noSummaryPayload,
+            glanceEnabled = true,
+            nowSec = nowSec + 70,
+            sdkInt = 35,
+            keepAliveTitle = "录音中 · 今天已录 5 分钟",
+            keepAliveBody = "",
+            fallbackSummaryTitle = "最新对话总结",
+            speakerCountText = { "$it 位说话人" },
+            issueLine = "上传失败 timeout",
+            uploadStalled = true,
+            publicTitle = "AllDayRec 正在录音",
+            updatedAtText = { "更新 10:11" },
+        )
+        assertEquals("对话中 · 2 人 · 已说 1 分钟", stalledSpec.title)
+        assertEquals("更新 10:11\n上传失败 timeout", stalledSpec.body)
+
+        // 3. Once stale_after or TALK_MS passes without uploads, ongoing talk expires and collapses.
+        assertNull(LiveSummaryPayload.fromTalkJson(ongoingJson, nowSec + 180, nowSec * 1000L))
+        assertNull(LiveSummaryPayload.fromTalkJson(ongoingJson, nowSec + 181, nowSec * 1000L))
+
+        // 4. Just ended (summarized=false) shows 纪要生成中, and deep-links to conversation.
+        val pendingDone = JSONObject(
+            mapOf(
+                "state" to "done",
+                "summarized" to false,
+                "conversation_id" to "c_pending",
+                "display_title" to "纪要生成中",
+                "display_body" to "",
+                "updated_at" to nowSec,
+                "stale_after" to nowSec + 1800,
+                "deep_link" to "alldayrec://conversation/c_pending",
+            ),
+        )
+        val pendingPayload = LiveSummaryPayload.fromTalkJson(pendingDone, nowSec + 5, nowSec * 1000L)
+        assertNotNull(pendingPayload)
+        assertTrue(pendingPayload!!.pendingSummary)
+        val pendingSpec = LiveSummaryNotificationPlanner.build(
+            payload = pendingPayload,
+            glanceEnabled = true,
+            nowSec = nowSec + 5,
+            sdkInt = 35,
+            keepAliveTitle = "录音中 · 今天已录 15 分钟",
+            keepAliveBody = "",
+            fallbackSummaryTitle = "最新对话总结",
+            speakerCountText = { "$it 位说话人" },
+            publicTitle = "AllDayRec 正在录音",
+        )
+        assertTrue(pendingSpec.active)
+        assertEquals("纪要生成中", pendingSpec.title)
+        assertEquals("alldayrec://conversation/c_pending", pendingSpec.deepLink)
+        assertEquals(android.app.Notification.VISIBILITY_PRIVATE, pendingSpec.visibility)
+
+        // 5. Length caps are enforced defensively on oversized server strings.
+        val hugeJson = JSONObject(
+            mapOf(
+                "state" to "going",
+                "display_title" to "标".repeat(120),
+                "display_body" to "正".repeat(500),
+                "updated_at" to nowSec,
+                "stale_after" to nowSec + 180,
+            ),
+        )
+        val hugePayload = LiveSummaryPayload.fromTalkJson(hugeJson, nowSec, nowSec * 1000L)!!
+        assertTrue(hugePayload.displayTitle.length <= LiveSummaryPayload.MAX_DISPLAY_TITLE_CHARS)
+        assertTrue(hugePayload.displayBody.length <= LiveSummaryPayload.MAX_DISPLAY_BODY_CHARS)
     }
 
     @Test
