@@ -84,12 +84,17 @@ def action_prompts(raw):
     ):
         item = result.get(action)
         default = {"title": label + " · {device_name}", "confirm_label": label, "cancel_label": "取消"}
-        result[action] = {
-            "without_pending": dict(default, body="设备{connected}。" + consequence),
-            "with_pending": dict(default, body="还有 {pending_count} 段（{pending_bytes}）未上传。" + consequence),
-            **(item if isinstance(item, dict) else {}),
-            "confirm": True,
-        }
+        prompt = dict(item) if isinstance(item, dict) else {}
+        prompt["confirm"] = True
+        for branch, body in (
+            ("without_pending", "设备{connected}。"),
+            ("with_pending", "还有 {pending_count} 段（{pending_bytes}）未上传。"),
+        ):
+            overrides = prompt.get(branch, {})
+            # Leave malformed branches visible so the app uses its local fallback.
+            if isinstance(overrides, dict):
+                prompt[branch] = {**default, "body": body + consequence, **overrides}
+        result[action] = prompt
     return result
 
 

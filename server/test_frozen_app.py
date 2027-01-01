@@ -157,11 +157,17 @@ def test_action_prompts_are_live_and_tenant_local(phone):
     path = account.data / "client-config.json"
     for title in ("First", "Second"):
         path.write_text(json.dumps({"action_prompts": {
-            "delete": {"confirm": False, "with_pending": {"title": title}},
+            "delete": {"confirm": False, "with_pending": {"title": title},
+                       "without_pending": {"cancel_label": "Back"}},
             "gain": {"confirm": False}, "unbind": False}}))
         prompts = client.get("/api/client-config").json()["action_prompts"]
         assert all(prompts[k]["confirm"] is True for k in ("delete", "unbind", "format"))
-        assert prompts["delete"]["with_pending"]["title"] == title
+        pending = prompts["delete"]["with_pending"]
+        assert pending["title"] == title and pending["cancel_label"] == "取消"
+        assert "{pending_count}" in pending["body"] and "{pending_bytes}" in pending["body"]
+        clean = prompts["delete"]["without_pending"]
+        assert clean["cancel_label"] == "Back" and "{device_name}" in clean["title"]
+        assert all(p["confirm_label"] == "删除录音" and "永久丢失" in p["body"] for p in (pending, clean))
         assert prompts["gain"]["confirm"] is False
     other = client.get("/api/client-config", headers={"Authorization": "Bearer tb"}).json()["action_prompts"]
     assert "gain" not in other and other["delete"]["with_pending"]["title"] != title
