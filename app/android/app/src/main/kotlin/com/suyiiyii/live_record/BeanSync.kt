@@ -13,11 +13,17 @@ import kotlin.concurrent.thread
 
 /** Snapshot at the user's tap. Android scans inside its dialog, so age only matters after a failed join. */
 class BeanHotspotConfig(joinTimeoutMs: Long = 120_000, restartAfterMs: Long = 30_000,
-                        maxRestarts: Int = BeanSync.WIFI_REOPENS, maxJoinRestarts: Int = 3) {
+                        maxRestarts: Int = BeanSync.WIFI_REOPENS, maxJoinRestarts: Int = 3,
+                        fileRetries: Int = BeanSync.TRIES, dayTries: Int = BeanSync.DAY_TRIES,
+                        packetGapMs: Int = 0, fileGapMs: Long = BeanSync.PACE_MS) {
     val joinTimeoutMs = joinTimeoutMs.coerceIn(15_000L, 240_000L)
     val restartAfterMs = restartAfterMs.coerceIn(5_000L, minOf(120_000L, this.joinTimeoutMs))
     val maxRestarts = maxRestarts.coerceIn(0, 16)
     val maxJoinRestarts = maxJoinRestarts.coerceIn(0, 8)
+    val fileRetries = fileRetries.coerceIn(0, 10)
+    val dayTries = dayTries.coerceIn(1, 30)
+    val packetGapMs = packetGapMs.coerceIn(0, 200)
+    val fileGapMs = fileGapMs.coerceIn(0L, 2000L)
 }
 
 class BeanSync(private val tag: String, private val stateFile: File, private val chunks: File, private val io: Io) {
@@ -1377,7 +1383,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
                 io.log("bean_xfer", "补传文件 ${x.file} 从单元 ${x.from} 要被拒（code 2），长度不明：从单元 0 再要一次取长度", fields = mapOf("file" to x.file, "from" to x.from))
                 files[x.file]!!.fromStart = true; xfer = null
             } else failed(x, "code 2")
-            1 -> { file(x.file, x.file * 1000).tries = DAY_TRIES - 1; failed(x, "no such file") }  // its last try today
+            1 -> { file(x.file, x.file * 1000).tries = io.hotspotConfig().dayTries - 1; failed(x, "no such file") }  // its last try today
             4 -> {  // still at the transfer before (10-25: asked 2 ms after its end): again in a moment, not a try
                 if (busy++ == 0) io.log("bean_xfer", "${if (x.live) "实时" else "补传"}文件 ${x.file} 豆子还忙（code 4），稍后再要", fields = mapOf("file" to x.file))
                 quietUntil = io.now() + minOf(5000L, PACE_MS * busy)
@@ -1432,10 +1438,10 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         if (overWifi) f.wifiTries++ else {
             f.tries++
             // 11-19: refused four times in 0.27 s, then never asked again: each ask waits longer, up to 5 s, as for code 4
-            quietUntil = maxOf(quietUntil, io.now() + minOf(5000L, PACE_MS * f.tries))
+            quietUntil = maxOf(quietUntil, io.now() + minOf(5000L, io.hotspotConfig().fileGapMs * f.tries))
         }
         val n = if (overWifi) f.wifiTries else f.tries
-        if (n != if (overWifi) TRIES + 1 else DAY_TRIES) return
+        if (n != if (overWifi) wifiConfig.fileRetries + 1 else io.hotspotConfig().dayTries) return
         if (!overWifi) { f.tries = 0; f.wait = io.now() + 86_400_000 }  // the next day, its tries anew
         io.log("bean_xfer", "文件 $id 从单元 ${gap(f) ?: -1} 起${if (overWifi) "在 Wi-Fi 上" else ""}取了 $n 次仍不全，" +
             (if (overWifi) "这次快传不再取它，留给蓝牙" else "取不到，明天再试"), if (overWifi) "warn" else "error", mapOf("file" to id, "gap" to (gap(f) ?: -1), "wifi" to overWifi))
@@ -1586,7 +1592,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     private fun complete(x: Xfer, result: Int, why: String = "") {
         flush()
         xfer = null
-        quietUntil = io.now() + PACE_MS
+        quietUntil = io.now() + if (overWifi) wifiConfig.fileGapMs else io.hotspotConfig().fileGapMs
         val f = files[x.file]
         // what of it never came, to where it was to end (the debug read's `to`, rest()'s cut, else the file's end): null unknown
         val end = if (x.until >= 1) x.until else f?.total ?: -1
@@ -1660,7 +1666,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         return if (f.total in 0..at) null else f.have.lastOrNull { it[1] <= at }?.get(1) ?: 0L
     }
 
-    private fun done(f: F) = gap(f) == null || io.now() < f.wait || overWifi && f.wifiTries > TRIES
+    private fun done(f: F) = gap(f) == null || io.now() < f.wait || overWifi && f.wifiTries > wifiConfig.fileRetries
 
     /** Where the first range the phone has after `from` that is long enough to skip begins: a new connection costs less
      *  than taking it again (the bean sends from the offset to the end and cannot be stopped mid-file, 10-25: 1831

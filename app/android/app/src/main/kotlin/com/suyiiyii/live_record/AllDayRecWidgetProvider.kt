@@ -494,7 +494,7 @@ class AllDayRecWidgetActionReceiver : BroadcastReceiver() {
                 AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null, expectedGuard = guard)
             }
             WidgetTogglePlan.BlePause -> {
-                RecorderService.pause(RecorderService.PAUSE_S)
+                RecorderService.pause(CaptureUploadStore.effective(prefs).pauseS)
                 AllDayRecWidgetUpdater.syncNativeState(appCtx, feedback = null, expectedGuard = guard)
             }
             WidgetTogglePlan.BleResume -> {

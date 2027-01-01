@@ -289,6 +289,15 @@ class MainActivity : FlutterActivity() {
                     RecorderService.slicer?.apply { fgS = fg; bgS = bg; offS = off }
                     result.success(null)
                 }
+                "captureUpload" -> {
+                    val prefs = RecordingAccount.prefs(this)
+                    val raw = call.argument<Map<*, *>>("config")
+                    val reqAt = (call.argument<Number>("requestedAt"))?.toLong() ?: 0L
+                    CaptureUploadStore.applySnapshotMap(prefs, raw, reqAt)
+                    val active = if (RecorderService.slicer != null && RecorderService.link == null && RecorderService.bean == null)
+                        RecorderService.slicer?.activeCapture else null
+                    result.success(CaptureUploadStore.statusReport(prefs, active))
+                }
                 "upload", "retryUpload" -> {  // pieces left from a stop, a kill or a lost network: send them without recording; not while refused
                     // and only in the foreground: that resets the day's 6 h of dataSync, from the background (with a battery
                     // exemption) every tick would start a service the system then refuses or times out again
@@ -298,8 +307,9 @@ class MainActivity : FlutterActivity() {
                         RecorderService.uploader?.retryNow()
                     }
                     val haltedAt = prefs.getLong("haltedAt", 0L)
+                    val cooldownMs = CaptureUploadStore.effective(prefs).refusedCooldownMs
                     if (RecorderService.foregroundApp && RecorderService.slicer == null && RecorderService.uploader == null &&
-                        System.currentTimeMillis() - haltedAt >= Uploader.HALT_MS && prefs.uploadTarget() != null)
+                        System.currentTimeMillis() - haltedAt >= cooldownMs && prefs.uploadTarget() != null)
                         try { startForegroundService(RecordingAccount.intent(this).setAction("upload")) } catch (e: Exception) { Log.w("live-record", "upload: $e") }
                     result.success(null)
                 }

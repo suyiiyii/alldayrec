@@ -167,6 +167,9 @@ internal object RecordingAccount {
             RecorderService.glance = signedIn
             RecorderService.glanceKnown = true
             prefs(ctx, next).edit().putBoolean("glance", signedIn).apply()
+            CaptureUploadStore.clear(prefs(ctx, previous))
+            if (target == null) CaptureUploadStore.clear(prefs(ctx, next))
+            else CaptureUploadStore.resetSession()
             RecordingToday.reset()
             AllDayRecWidgetUpdater.clearAndRefresh(ctx, freeze = true)
             DeviceLog.selectAccount(ctx)
@@ -193,7 +196,7 @@ internal object QueueRecovery {
         if (!dir.isDirectory && !dir.mkdirs()) return
         val parts = dir.listFiles { f -> f.name.endsWith(".part") } ?: return
         for (part in parts) {
-            if (!part.isFile || part.nameWithoutExtension.substringBefore('@').toLongOrNull() == null) continue
+            if (!part.isFile || part.nameWithoutExtension.substringBefore('@').substringBefore('_').toLongOrNull() == null) continue
             val finished = File(dir, part.nameWithoutExtension + ".ogg")
             if (!finished.exists()) part.renameTo(finished)
         }

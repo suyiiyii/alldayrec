@@ -322,12 +322,14 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
                 "foreground" to (me.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND))
         }
         override fun wifiAsked() = wifiWanted.also { wifiWanted = false }
+        override fun hotspotConfig(): BeanHotspotConfig = CaptureUploadStore.effective(prefs).beanHotspot
         override fun wifiOn() = AndroidNet.wifiOn(ctx)
         override fun pauseKeep(until: Long) = prefs.edit().apply { if (until > 0) putLong("pause:$name", until) else remove("pause:$name") }.apply()
         override fun pauseKept() = prefs.getLong("pause:$name", 0)
         override fun wifiJoin(ssid: String, password: String, endpoint: ByteArray, timeoutMs: Long) {
             // the BLE link goes meanwhile (the bean drops it): its GONE waits in `notes` for the way back, which ends the session
-            val w = BeanWifi(ssid, password, AndroidNet(ctx) { k, t, l, f -> log(k, t, l, f, null) }) { k, t, l, f -> log(k, t, l, f, null) }
+            val w = BeanWifi(ssid, password, AndroidNet(ctx) { k, t, l, f -> log(k, t, l, f, null) },
+                packetGapMs = hotspotConfig().packetGapMs) { k, t, l, f -> log(k, t, l, f, null) }
             w.onStep = { step, n -> sync.wifiAt(mapOf("step" to step, "try" to n)) }
             wifi = w
             try { w.open(endpoint, timeoutMs) } catch (e: Exception) { wifiLeave(); throw e }
