@@ -408,7 +408,10 @@ EVENTS = {
     18: ("FORGET", lambda x, a, b: f"{a} bond(s): {'stale bond' if x else 'a phone asked'}"),
     19: ("DROPPED", lambda x, a, b: f"{a} frames" + (f" in {x} gaps" if x > 1 else "") + f", {b} this boot"),
     20: ("SEGMENT", lambda x, a, b: f"{a:08X}.BIN"),
-    21: ("DFU", lambda x, a, b: {0x57: "into the UF2 bootloader", 0xA8: "into the OTA bootloader"}.get(x, f"0x{x:02x}")),
+    21: ("DFU", lambda x, a, b: {0x57: "into the UF2 bootloader", 0xA8: "into the OTA bootloader", 1: "upload began",
+                                 2: "upload ended early" + (f" ({err(b)})" if b else ""), 3: "image received", 4: "restart (SMP)" + (", the recording not closed in time" if b else ""),
+                                 5: "this image is on trial", 6: f"image confirmed: {err(b)}",
+                                 7: "test build: not confirmed, the next reset goes back"}.get(x, f"0x{x:02x}")),
     22: ("HEARTBEAT", lambda x, a, b: f"battery {x * 20} mV, {a // 1024} MB free, {b} frames dropped"),
     23: ("STACKS", lambda x, a, b: f"unused: card writer {stack(a >> 16)}, system workqueue {stack(a & 0xFFFF)} B"
          if x == 1 else f"unused: codec {stack(a >> 16)}, pusher {stack(a & 0xFFFF)}, "

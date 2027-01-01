@@ -1,0 +1,12 @@
+# LR-R2C with MCUboot (lr.sh build r2c-mcuboot): the nRF52840's 1 MB as two equal slots, swapped by move (no scratch).
+# Fixed for good once a board is flashed: MCUboot and its map are only ever written over SWD.
+mcuboot:            {address: 0x0,     end_address: 0xc000,   size: 0xc000,  region: flash_primary}
+mcuboot_pad:        {address: 0xc000,  end_address: 0xc200,   size: 0x200,   region: flash_primary}
+app:                {address: 0xc200,  end_address: 0x82000,  size: 0x75e00, region: flash_primary}
+mcuboot_primary:
+  {address: 0xc000, end_address: 0x82000, size: 0x76000, region: flash_primary, span: [mcuboot_pad, app]}
+mcuboot_primary_app:
+  {address: 0xc200, end_address: 0x82000, size: 0x75e00, region: flash_primary, span: [app]}
+mcuboot_secondary:  {address: 0x82000, end_address: 0xf8000,  size: 0x76000, region: flash_primary}
+settings_storage:   {address: 0xf8000, end_address: 0xfc000,  size: 0x4000,  region: flash_primary}  # the bonds (NVS)
+lr_log:             {address: 0xfc000, end_address: 0x100000, size: 0x4000,  region: flash_primary}  # src/lr_log.c (FCB)

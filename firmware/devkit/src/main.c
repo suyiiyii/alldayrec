@@ -12,6 +12,7 @@
 #include "sdcard.h"
 #include "speaker.h"
 #include "lr_log.h"
+#include "lr_mcuboot.h"
 #include "lr_power.h"
 #ifdef CONFIG_LR_CHARGE_LED_CUE
 #define CHARGE_CUE_IMPL
@@ -385,6 +386,9 @@ int main(void)
 
     while (1) {
         watchdog_feed();
+#ifdef CONFIG_BOOTLOADER_MCUBOOT
+        lr_mcuboot_poll();
+#endif
 
 #ifdef CONFIG_LR_CHARGE_LED_CUE
         charge_cue_poll(

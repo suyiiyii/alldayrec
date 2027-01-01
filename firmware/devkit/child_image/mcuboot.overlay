@@ -1,0 +1,14 @@
+/* MCUboot for LR-R2C: nothing of the XIAO board definition that this board does not have (child_image/mcuboot.conf) */
+/ {
+	msm261d3526hicpm-c-en { status = "disabled"; };
+	lsm6ds3tr-c-en { status = "disabled"; };
+};
+&uart0 { status = "disabled"; };
+&i2c0 { status = "disabled"; };
+&i2c1 { status = "disabled"; };
+&spi2 { status = "disabled"; };
+&qspi { status = "disabled"; };
+&pwm0 { status = "disabled"; };
+&pdm0 { status = "disabled"; };
+&adc { status = "disabled"; };
+&zephyr_udc0 { status = "disabled"; };

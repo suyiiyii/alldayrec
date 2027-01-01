@@ -295,6 +295,17 @@ config LR_CHARGE_LED_CUE
     depends on LR_ONE_LED && LR_BUZZER
     default n
 
+config LR_MCUBOOT_CONFIRM_MS
+    int "A new image on trial confirms itself after running well this long, ms: flash store up, advertising, watchdog on, the main loop turning (lr_mcuboot.c)"
+    depends on BOOTLOADER_MCUBOOT
+    range 1000 300000
+    default 10000
+
+config LR_MCUBOOT_TEST_NO_CONFIRM
+    bool "Tests only, never in a release: an image that never confirms itself, so the next reset goes back to the old one (LR_MCUBOOT_NO_CONFIRM=1 ./lr.sh build r2c-mcuboot)"
+    depends on BOOTLOADER_MCUBOOT
+    default n
+
 config OMI_ENABLE_USB
     bool "Enable the usb"
     help

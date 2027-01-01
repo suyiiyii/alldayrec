@@ -37,6 +37,25 @@ nrfutil install sdk-manager && nrfutil sdk-manager install --ncs-version v2.7.0 
 
 固件第一次刷进（或卡死）时才需要双击 reset 进 bootloader。
 
+### LR-R2C 双分区（`r2c-mcuboot`）
+
+同一块 R2C 1.2 板子的另一种固件：用 MCUboot 代替 Adafruit bootloader，片内 flash 分成两个 472 KB 的槽（`pm_static_r2c_mcuboot.yml`）。
+旧固件边运行边把新固件收进第二个槽，重启时由 MCUboot 交换。新固件连续正常运行 10 秒（存储、广播、看门狗、主循环都好）才确认自己；
+在那之前死机、卡住或重启，MCUboot 就换回旧固件。`r2c` 不变，两种固件不能互相在线升级：这边走 SMP（MCUmgr），没有 Legacy DFU 服务和 UF2。
+
+```bash
+./lr.sh build r2c-mcuboot        # build/lr-r2c-mcuboot/zephyr/：merged.hex（第一次，SWD）、app_update.bin（之后，蓝牙）
+./lr.sh pkg r2c-mcuboot          # build/lr-r2c-mcuboot/lr-r2c-mcuboot.zip
+./flash_r2c_mcuboot_swd.sh --check                                  # 只读：芯片、设备号、SWD 是否会锁
+./flash_r2c_mcuboot_swd.sh --flash merged.hex --id <上面的设备号>      # 擦掉整片片内 flash（旧固件、配对、设置），录音不动
+uv run --no-project --with bleak python lr_smp.py ota lr-r2c-mcuboot.zip --name LR-R2C-XXXX
+```
+
+- 签名密钥：`LR_MCUBOOT_KEY=<私钥 PEM 路径>`（ECDSA P-256，放在仓库外）。没设就用 MCUboot 公开的开发密钥，谁都能签，只给测试板用。
+  公钥在 SWD 刷进去的 MCUboot 里，换密钥要重新走一次 SWD。
+- 验证回滚：`LR_MCUBOOT_NO_CONFIRM=1 ./lr.sh build r2c-mcuboot`（`pkg` 同样带上）编出永不确认的固件，`ota` 之后 `lr_smp.py reset`，应回到旧固件。
+- 事件日志（`lr_sync.py log`）里有每次升级的开始、收完、试运行和确认。
+
 ## 发布到 App 在线升级
 
 ```bash

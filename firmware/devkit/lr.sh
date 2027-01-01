@@ -11,6 +11,9 @@
 #                                     its side key (long press record / stop); flashed over SWD only, not by flash or pkg below
 #   ./lr.sh build r2c                 LR-R2C (R2C 1.2): Normal-voltage 3.0 V board, LFRC (no X1), 8 MB SPI NOR (CONFIG_LR_NOR),
 #                                     U5 comparator PDM mic on P0.13/P0.17, D1 LEDs P1.13/P1.15, SW1 P0.31, BZ1 P0.15
+#   ./lr.sh build r2c-mcuboot         the same board with MCUboot's two slots in place of the Adafruit bootloader: first flash
+#                                     over SWD (flash_r2c_mcuboot_swd.sh), then updates over SMP (lr_smp.py), undone by
+#                                     themselves when the new image does not run; see README.md, LR-R2C 双分区
 #   ./lr.sh build promicro-nand       LR-PN: a ProMicro with a W25N NAND on the SD module's pins, for tests
 #   ./lr.sh flash [sdmod|expansion|promicro|promicro-p2|promicro-p3|n4|n5|promicro-nand]   a running firmware is sent to the UF2 bootloader by a 1200 bps touch
 #   ./lr.sh pkg [sdmod|promicro|promicro-p2|promicro-p3|n4|n5|promicro-nand]    the build as a DFU package (build/lr-V/lr-V.zip) for lr_dfu.py; lr_release.py
@@ -75,7 +78,7 @@ case $V in
               EXTRA+=(-DCONFIG_LR_NAND=y -DCONFIG_DISK_ACCESS=n -DCONFIG_FAT_FILESYSTEM_ELM=n
                       -DCONFIG_FS_FATFS_MOUNT_MKFS=n -DCONFIG_FS_FATFS_EXFAT=n -DCONFIG_NRF52_ANOMALY_198_WORKAROUND=y)
             fi ;;
-  r2c)
+  r2c|r2c-mcuboot)
             M=LR-R2C HW="LR-R2C nRF52840"
             OVL="$OVL;$D/overlay/lr_promicro.overlay;$D/overlay/lr_nand.overlay;$D/overlay/lr_r2c.overlay"
             # R2C 1.2: Normal Voltage mode (VDDH=VDD=3.0V -> REG1 DCDC on, REG0 HV DCDC off), LFRC (no X1 crystal),
@@ -102,9 +105,36 @@ case $V in
                     -DCONFIG_LSM6DSL=n -DCONFIG_SENSOR=n -DCONFIG_I2C=n -DCONFIG_I2S=n
                     -DCONFIG_DISK_ACCESS=n -DCONFIG_FAT_FILESYSTEM_ELM=n
                     -DCONFIG_FS_FATFS_MOUNT_MKFS=n -DCONFIG_FS_FATFS_EXFAT=n
-                    -DCONFIG_NRF52_ANOMALY_198_WORKAROUND=y) ;;
+                    -DCONFIG_NRF52_ANOMALY_198_WORKAROUND=y)
+            if [ "$V" = r2c-mcuboot ]; then
+              # the key MCUboot is built with and the image signed with: ECDSA P-256, PEM. None given: MCUboot's own
+              # root-ec-p256.pem, whose private half anyone can download: test boards only
+              KEY=${LR_MCUBOOT_KEY:-}
+              if [ -n "$KEY" ]; then
+                [ -f "$KEY" ] || { echo "LR_MCUBOOT_KEY: no file there" >&2; exit 2; }
+                KEY="$(cd "$(dirname "$KEY")" && pwd -P)/$(basename "$KEY")"
+                case "$KEY" in "$(git -C "$D" rev-parse --show-toplevel)"/*) echo "LR_MCUBOOT_KEY: keep the key out of this public repository" >&2; exit 2 ;; esac
+              else
+                echo "r2c-mcuboot: DEVELOPMENT KEY (MCUboot's public root-ec-p256.pem): for test boards, not for release" >&2
+              fi
+              # the image's own version (lr_smp.py state shows it per slot): the commit's yy.m.d+hhmmss
+              IMGV=$(git -C "$D" log -1 --format=%cd --date=format:'%y %m %d %H%M%S' | { read -r y m d t; echo "$((10#$y)).$((10#$m)).$((10#$d))+$((10#$t))"; })
+              EXTRA+=("-DEXTRA_CONF_FILE=$D/r2c_mcuboot.conf" "-DPM_STATIC_YML_FILE=$D/pm_static_r2c_mcuboot.yml"
+                      # named here: by itself NCS looks for child_image/mcuboot_<CONF_FILE's suffix>.conf, and builds without
+                      "-Dmcuboot_OVERLAY_CONFIG=$D/child_image/mcuboot.conf"
+                      "-DCONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION=\"$IMGV\"")
+              [ -z "$KEY" ] || EXTRA+=("-Dmcuboot_CONFIG_BOOT_SIGNATURE_KEY_FILE=\"$KEY\"")
+            fi ;;
   *) echo "unknown variant $V" >&2; exit 2 ;;
 esac
+# LR_MCUBOOT_NO_CONFIRM=1 ./lr.sh build r2c-mcuboot: an image that never confirms itself, in build/lr-V-noconfirm: sent as
+# an update it runs once, and the next reset brings the old one back (the rollback test); never released
+if [ "${LR_MCUBOOT_NO_CONFIRM:-}" = 1 ]; then
+  [ "$V" = r2c-mcuboot ] || { echo "LR_MCUBOOT_NO_CONFIRM: r2c-mcuboot only" >&2; exit 2; }
+  EXTRA+=(-DCONFIG_LR_MCUBOOT_TEST_NO_CONFIRM=y)
+  V="$V-noconfirm"
+  FWS=${FWS:-}-noconfirm
+fi
 # LR_ONLINE_VAD=0 / LR_BLE_LONG_INT=0: A/B rollback toggles for R2C power benchmarks (disable online/pre-codec VAD and/or long BLE interval)
 if [ "${LR_ONLINE_VAD:-}" = 0 ]; then
   EXTRA+=(-DCONFIG_LR_ONLINE_VAD=n -DCONFIG_LR_PRECODEC_VAD=n)
@@ -168,6 +198,7 @@ EXTRA+=("-DCONFIG_BT_DIS_FW_REV_STR=\"$FWV\"")
 # the nice!nano bootloader PWMs P0.15, R1's buzzer, up to ~31 % (R1 r3.1 review p.10): no UF2 flash or DFU package
 # for n5s till R1's own bootloader (FW-1), SWD only. ${2:-}, not $V: LR_LOG and the others above have renamed V
 [ "${2:-}" != n5s ] || [ "${1:-}" = build ] || { echo "n5s: not through the nice!nano UF2 bootloader (it drives R1's buzzer); SWD only" >&2; exit 1; }
+[ "${1:-} ${2:-}" != "flash r2c-mcuboot" ] || { echo "r2c-mcuboot: no UF2 bootloader; flash_r2c_mcuboot_swd.sh the first time, lr_smp.py ota after" >&2; exit 1; }
 case ${1:-} in
 build)
   cd "${NCS:-/opt/nordic/ncs/v2.7.0}"  # CI: NCS is a west workspace of v2.7.0
@@ -178,8 +209,15 @@ build)
   "${TC[@]}" west build -b xiao_ble/nrf52840/sense -d "$D/build/lr-$V" "$D" ${LR_BUILD_JOBS:+-o=-j$LR_BUILD_JOBS} -- \
     -DNCS_TOOLCHAIN_VERSION=NONE -DCONF_FILE="$D/prj_$C.conf" -DCACHED_CONF_FILE="$D/prj_$C.conf" \
     -DDTC_OVERLAY_FILE="$OVL" -DPLATFORM=nrf52840 "${EXTRA[@]}"
+  [ "${2:-}" != r2c-mcuboot ] || python3 "$D/lr_mcuboot_check.py" "$D/build/lr-$V"
   ;;
 pkg)
+  if [ "${2:-}" = r2c-mcuboot ]; then
+    B="$D/build/lr-$V/zephyr"
+    [ -f "$B/app_update.bin" ] || { echo "build first: $B/app_update.bin missing" >&2; exit 1; }
+    python3 "$D/lr_smp.py" pack "$B/app_update.bin" --config "$B/.config" -o "$D/build/lr-$V/lr-$V.zip"
+    exit
+  fi
   [ -f "$UF2" ] || { echo "build first: $UF2 missing" >&2; exit 1; }
   # sd-req 0xFFFE: any SoftDevice (the XIAO's S140 7.3.0, the ProMicro's 6.1.1); the app does not use it
   uvx adafruit-nrfutil dfu genpkg --dev-type 0x0052 --sd-req 0xFFFE --application "${UF2%.uf2}.hex" "$D/build/lr-$V/lr-$V.zip"

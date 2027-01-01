@@ -33,6 +33,7 @@ else()
 endif()
 target_sources_ifdef(CONFIG_LR_SWITCH app PRIVATE src/lr_switch.c)
 target_sources_ifdef(CONFIG_LR_BUZZER app PRIVATE src/buzzer.c)
+target_sources_ifdef(CONFIG_BOOTLOADER_MCUBOOT app PRIVATE src/lr_mcuboot.c)
 target_sources_ifdef(CONFIG_LR_RAW_PCM app PRIVATE src/raw_pcm.c)
 
 target_sources_ifdef(CONFIG_OMI_CODEC_OPUS app PRIVATE
