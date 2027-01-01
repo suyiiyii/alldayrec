@@ -336,6 +336,7 @@ enum Recorder {
           if let name {  // its backlog no longer comes from here, nor a fast transfer it was in
             for k in ["hold", "wifiAt"] { defaults.removeObject(forKey: "\(k):\(Ble.tag(name))") }
           }
+          link?.cancelRepairProbe()
           let forgot = link?.forgetAll(expected) ?? false  // a bean is told nothing: only this phone forgets it
           if let name {
             DeviceLog.app(Ble.tag(name), "unbind", forgot ? "解除绑定：录音设备忘掉了所有手机"

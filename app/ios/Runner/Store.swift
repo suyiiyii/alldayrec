@@ -914,6 +914,12 @@ struct BleRepairProbe {
     case stopScan
   }
 
+  enum Discovery: Equatable {
+    case ignore
+    case reconnectOriginal(id: String)
+    case candidate(BleRepairCandidate)
+  }
+
   let awayDelay: TimeInterval
   let scanDuration: TimeInterval
   let cooldown: TimeInterval
@@ -921,6 +927,7 @@ struct BleRepairProbe {
 
   private(set) var foreground = false
   private(set) var away = false
+  private(set) var missingPeripheral = false
   private(set) var eligibleSince: TimeInterval?
   private(set) var scanning = false
   private(set) var scanStartedAt: TimeInterval?
@@ -950,9 +957,10 @@ struct BleRepairProbe {
     return true
   }
 
-  /// Validates an explicit user tap to switch `bleId` to `targetId` for `expectedName`.
+  /// Validates an explicit user tap to switch `bleId` to `targetId` for `expectedName` (requires foreground + away).
   static func validSwitch(boundName: String?, expectedName: String, currentId: String?, targetId: String,
-                          candidate: BleRepairCandidate?) -> String? {
+                          candidate: BleRepairCandidate?, foreground: Bool, away: Bool) -> String? {
+    guard foreground, away else { return nil }
     guard let bound = boundName, Store.fullName(bound), bound == expectedName else { return nil }
     guard let cur = currentId?.trimmingCharacters(in: .whitespacesAndNewlines), !cur.isEmpty else { return nil }
     let next = targetId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -960,6 +968,46 @@ struct BleRepairProbe {
     guard let cand = candidate, cand.name == bound,
           cand.id.caseInsensitiveCompare(next) == .orderedSame else { return nil }
     return next
+  }
+
+  /// Starts bounded recovery when a stored `bleId` is absent from iOS's CoreBluetooth peripheral cache.
+  /// Runs a bounded short-scan immediately in foreground (respecting cooldown), or stays in `away` without scanning
+  /// in background. Discovered peripherals matching the original `bleId` reconnect directly; same-name unbound new
+  /// identifiers emit a one-tap candidate without silently overwriting `bleId`.
+  mutating func beginMissingPeripheralLookup(foreground: Bool, hasBoundDevice: Bool, now: TimeInterval) -> Action {
+    self.foreground = foreground
+    if !hasBoundDevice {
+      let wasScanning = scanning
+      scanning = false
+      scanStartedAt = nil
+      eligibleSince = nil
+      candidate = nil
+      missingPeripheral = false
+      away = false
+      return wasScanning ? .stopScan : .none
+    }
+    away = true
+    missingPeripheral = true
+    candidate = nil
+    if !foreground {
+      let wasScanning = scanning
+      if wasScanning {
+        scanning = false
+        scanStartedAt = nil
+        lastScanEndedAt = now
+      }
+      eligibleSince = nil
+      return wasScanning ? .stopScan : .none
+    }
+    if scanning { return .none }
+    eligibleSince = now
+    let readyByCooldown = lastScanEndedAt.map { $0 + cooldown } ?? -.infinity
+    if now >= readyByCooldown {
+      scanning = true
+      scanStartedAt = now
+      return .startScan(duration: scanDuration)
+    }
+    return .scheduleStart(after: readyByCooldown - now)
   }
 
   mutating func update(foreground: Bool, away: Bool, hasBoundDevice: Bool, now: TimeInterval) -> Action {
@@ -971,6 +1019,7 @@ struct BleRepairProbe {
       scanStartedAt = nil
       eligibleSince = nil
       candidate = nil
+      missingPeripheral = false
       if !away { lastScanEndedAt = nil }
       return wasScanning ? .stopScan : .none
     }
@@ -986,6 +1035,7 @@ struct BleRepairProbe {
         lastScanEndedAt = now
       }
       eligibleSince = nil
+      candidate = nil
       return wasScanning ? .stopScan : .none
     }
     if candidate != nil {
@@ -1026,21 +1076,47 @@ struct BleRepairProbe {
     return .stopScan
   }
 
-  mutating func onDiscover(boundName: String?, currentId: String?, discoveredId: String, advertisedName: String?,
-                           state: Int, connectable: Bool?, rssi: Int, now: TimeInterval) -> BleRepairCandidate? {
-    guard scanning, foreground, away else { return nil }
+  mutating func handleDiscover(boundName: String?, currentId: String?, discoveredId: String, advertisedName: String?,
+                               state: Int, connectable: Bool?, rssi: Int, allowOriginalReconnect: Bool,
+                               now: TimeInterval) -> Discovery {
+    guard scanning, foreground, away else { return .ignore }
+    if allowOriginalReconnect,
+       let cur = currentId?.trimmingCharacters(in: .whitespacesAndNewlines), !cur.isEmpty {
+      let disc = discoveredId.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !disc.isEmpty, disc.caseInsensitiveCompare(cur) == .orderedSame,
+         connectable != false, (state < 0 || (state & 2) == 0) {
+        scanning = false
+        scanStartedAt = nil
+        eligibleSince = nil
+        missingPeripheral = false
+        candidate = nil
+        return .reconnectOriginal(id: disc)
+      }
+    }
     guard Self.match(boundName: boundName, currentId: currentId, discoveredId: discoveredId,
-                     advertisedName: advertisedName, state: state, connectable: connectable) else { return nil }
+                     advertisedName: advertisedName, state: state, connectable: connectable) else { return .ignore }
     let cand = BleRepairCandidate(name: boundName!, id: discoveredId, rssi: rssi, discoveredAt: now)
     candidate = cand
     scanning = false
     scanStartedAt = nil
     lastScanEndedAt = now
-    return cand
+    return .candidate(cand)
+  }
+
+  mutating func onDiscover(boundName: String?, currentId: String?, discoveredId: String, advertisedName: String?,
+                           state: Int, connectable: Bool?, rssi: Int, now: TimeInterval) -> BleRepairCandidate? {
+    if case .candidate(let cand) = handleDiscover(boundName: boundName, currentId: currentId,
+                                                  discoveredId: discoveredId, advertisedName: advertisedName,
+                                                  state: state, connectable: connectable, rssi: rssi,
+                                                  allowOriginalReconnect: false, now: now) {
+      return cand
+    }
+    return nil
   }
 
   mutating func onConnected() {
     away = false
+    missingPeripheral = false
     eligibleSince = nil
     scanning = false
     scanStartedAt = nil
@@ -1051,6 +1127,7 @@ struct BleRepairProbe {
   mutating func consumeCandidate() -> BleRepairCandidate? {
     let cand = candidate
     candidate = nil
+    missingPeripheral = false
     scanning = false
     scanStartedAt = nil
     eligibleSince = nil

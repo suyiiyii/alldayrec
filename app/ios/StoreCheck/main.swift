@@ -1245,20 +1245,33 @@ do {
   check(probe.scanning, false, "scan stops immediately upon candidate hit")
   check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 200), .none, "does not rescan while candidate is active")
 
-  // Explicit user switch validation (bleId switch).
-  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: newId, candidate: hit),
+  // Explicit user switch validation (bleId switch requires foreground + away + matching active candidate).
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: newId, candidate: hit, foreground: true, away: true),
         newId, "valid switch accepted")
-  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: "LR-R2C-9999", currentId: oldId, targetId: newId, candidate: hit),
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: newId, candidate: hit, foreground: false, away: true),
+        nil, "background late tap rejected")
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: newId, candidate: hit, foreground: true, away: false),
+        nil, "non-away late tap rejected")
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: "LR-R2C-9999", currentId: oldId, targetId: newId, candidate: hit, foreground: true, away: true),
         nil, "mismatched device name rejected")
-  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: oldId, candidate: hit),
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: oldId, candidate: hit, foreground: true, away: true),
         nil, "switching to same old bleId rejected")
-  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: otherId, candidate: hit),
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: otherId, candidate: hit, foreground: true, away: true),
         nil, "switching to non-candidate id rejected")
-  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: newId, candidate: nil),
+  check(BleRepairProbe.validSwitch(boundName: bound, expectedName: bound, currentId: oldId, targetId: newId, candidate: nil, foreground: true, away: true),
         nil, "switching without active candidate rejected")
 
+  // Going background after candidate hit clears candidate immediately while preserving cooldown.
+  check(probe.update(foreground: false, away: true, hasBoundDevice: true, now: 170), .none, "background after candidate hit")
+  check(probe.candidate, nil, "candidate cleared on background")
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 180), .scheduleStart(after: 17), "cooldown preserved after background clear")
+
   // Consuming candidate clears it cleanly.
-  check(probe.consumeCandidate(), hit, "consume returns active candidate")
+  probe.onConnected()
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 210), .scheduleStart(after: 6), "schedule fresh scan")
+  check(probe.update(foreground: true, away: true, hasBoundDevice: true, now: 216), .startScan(duration: 5), "start fresh scan")
+  let hit2 = probe.onDiscover(boundName: bound, currentId: oldId, discoveredId: newId, advertisedName: bound, state: 0, connectable: true, rssi: -61, now: 217)
+  check(probe.consumeCandidate(), hit2, "consume returns active candidate")
   check(probe.candidate, nil, "candidate cleared after consume")
 
   // Candidate TTL expiration allows re-probing.
@@ -1271,6 +1284,59 @@ do {
   // Unbound / disconnected-without-device clears candidate and stops active scan.
   check(probe.update(foreground: true, away: true, hasBoundDevice: false, now: 398), .stopScan, "losing bound device stops scan")
   check(probe.candidate, nil, "losing bound device clears candidate")
+
+  // P1 recovery case 1: stored bleId cache miss -> original bleId reappears and reconnects directly.
+  var missOriginal = BleRepairProbe(awayDelay: 6, scanDuration: 5, cooldown: 30, candidateTtl: 90)
+  check(missOriginal.beginMissingPeripheralLookup(foreground: true, hasBoundDevice: true, now: 500),
+        .startScan(duration: 5), "cache miss starts bounded foreground recovery scan")
+  check(missOriginal.missingPeripheral, true, "missingPeripheral flag set")
+  check(missOriginal.handleDiscover(boundName: bound, currentId: oldId, discoveredId: oldId.lowercased(),
+                                    advertisedName: nil, state: -1, connectable: true, rssi: -55,
+                                    allowOriginalReconnect: true, now: 501),
+        .reconnectOriginal(id: oldId.lowercased()), "original bleId reappearing reconnects directly")
+  check(missOriginal.scanning, false, "recovery scan stops after original bleId hit")
+  check(missOriginal.missingPeripheral, false, "missingPeripheral cleared on original reconnect")
+  check(missOriginal.candidate, nil, "no repair candidate emitted for original bleId")
+
+  // P1 recovery case 2: stored bleId cache miss -> same-name unbound new bleId surfaces candidate (never silent swap);
+  // timeout falls back to away with cooldown.
+  var missNew = BleRepairProbe(awayDelay: 6, scanDuration: 5, cooldown: 30, candidateTtl: 90)
+  check(missNew.beginMissingPeripheralLookup(foreground: true, hasBoundDevice: true, now: 600),
+        .startScan(duration: 5), "cache miss starts scan for new id")
+  check(missNew.handleDiscover(boundName: bound, currentId: oldId, discoveredId: otherId,
+                               advertisedName: bound, state: 1, connectable: true, rssi: -58,
+                               allowOriginalReconnect: true, now: 601),
+        .ignore, "cache miss still rejects LR_BOUND=1")
+  let missHit = BleRepairCandidate(name: bound, id: newId, rssi: -57, discoveredAt: 602)
+  check(missNew.handleDiscover(boundName: bound, currentId: oldId, discoveredId: newId,
+                               advertisedName: bound, state: 0, connectable: true, rssi: -57,
+                               allowOriginalReconnect: true, now: 602),
+        .candidate(missHit), "cache miss surfaces same-name unbound new id as candidate")
+  check(missNew.scanning, false, "scan stops on candidate hit during cache miss")
+  check(missNew.candidate, missHit, "candidate stored for explicit user tap")
+
+  // Timeout path: cache miss scan times out -> transitions to away + 30 s cooldown.
+  var missTimeout = BleRepairProbe(awayDelay: 6, scanDuration: 5, cooldown: 30, candidateTtl: 90)
+  check(missTimeout.beginMissingPeripheralLookup(foreground: true, hasBoundDevice: true, now: 700),
+        .startScan(duration: 5), "cache miss starts bounded scan")
+  check(missTimeout.finishScan(now: 705), .stopScan, "bounded recovery scan ends at 5 s timeout")
+  check(missTimeout.update(foreground: true, away: true, hasBoundDevice: true, now: 705),
+        .scheduleStart(after: 30), "after timeout enters away with cooldown")
+
+  // P1 recovery case 3: backgrounding during cache-miss recovery stops scan immediately (and background cache-miss never starts).
+  var missBg = BleRepairProbe(awayDelay: 6, scanDuration: 5, cooldown: 30, candidateTtl: 90)
+  check(missBg.beginMissingPeripheralLookup(foreground: false, hasBoundDevice: true, now: 800),
+        .none, "background cache miss does not scan")
+  check(missBg.scanning, false, "not scanning on background cache miss")
+  check(missBg.beginMissingPeripheralLookup(foreground: true, hasBoundDevice: true, now: 810),
+        .startScan(duration: 5), "foreground cache miss starts scan")
+  check(missBg.update(foreground: false, away: true, hasBoundDevice: true, now: 812),
+        .stopScan, "backgrounding mid-recovery stops scan immediately")
+  check(missBg.scanning, false, "scan stopped on background")
+  check(missBg.handleDiscover(boundName: bound, currentId: oldId, discoveredId: oldId,
+                              advertisedName: bound, state: 0, connectable: true, rssi: -55,
+                              allowOriginalReconnect: true, now: 812.1),
+        .ignore, "late discover after background stop is ignored")
 }
 
 print("storecheck ok")
