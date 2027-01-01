@@ -615,7 +615,10 @@ struct cmd {
     uint8_t op;
     bool force;
     uint32_t file, offset;
-    uint64_t epoch;
+    union {
+        uint64_t epoch;
+        struct bt_conn *requester;  // FORGET can outlive the link that queued it
+    };
     uint32_t frame;
 };
 K_MSGQ_DEFINE(cmds, sizeof(struct cmd), 8, 4);
@@ -707,6 +710,21 @@ static ssize_t ctrl_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
 {
     const uint8_t *b = buf;
     struct cmd c = {.op = len ? b[0] : 0};
+    if (c.op == FORGET) {
+        if (offset) {
+            return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+        }
+        if (len > 2 || (len == 2 && b[1] > 1)) {
+            return BT_GATT_ERR(BT_ATT_ERR_VALUE_NOT_ALLOWED);
+        }
+        c.file = len == 2 && b[1] == 1;
+        c.requester = bt_conn_ref(conn);
+        if (k_msgq_put(&cmds, &c, K_NO_WAIT)) {
+            bt_conn_unref(c.requester);
+            return BT_GATT_ERR(BT_ATT_ERR_INSUFFICIENT_RESOURCES);
+        }
+        return len;
+    }
     if (c.op == FORMAT) {
         if (offset) {
             return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
@@ -722,8 +740,8 @@ static ssize_t ctrl_write(struct bt_conn *conn, const struct bt_gatt_attr *attr,
     if (len >= 9) {
         c.offset = sys_get_le32(b + 5);
     }
-    if ((c.op == USB_DISK || c.op == FORGET) && len >= 2) {
-        c.file = b[1];  // USB disk on (1) / off (0); forget every phone, this one too (1)
+    if (c.op == USB_DISK && len >= 2) {
+        c.file = b[1];  // USB disk on (1) / off (0)
     }
     if (c.op == DEBUG && len >= 2) {  // sub:u8 a:u16 b:u16 c:u16 d:u16 (debug below)
         uint8_t a[8] = {0};
@@ -1246,9 +1264,49 @@ static void forget_bond(const struct bt_bond_info *info, void *arg)
 {
     struct forget *f = arg;
     if (!bt_addr_le_eq(&info->addr, bt_conn_get_dst(f->keep))) {
-        bt_unpair(BT_ID_DEFAULT, &info->addr);
+        bt_unpair(lr_bt_id(), &info->addr);
         (*f->n)++;
     }
+}
+
+#if CONFIG_BT_ID_MAX > 1
+static K_SEM_DEFINE(unbind_sent, 0, 1);
+
+static void unbind_complete(struct bt_conn *conn, void *data)
+{
+    k_sem_give(&unbind_sent);
+}
+#endif
+
+static void forget_phones(struct bt_conn *conn, bool all)
+{
+    if (!all) {
+        int n = 0;
+        bt_foreach_bond(lr_bt_id(), forget_bond, &(struct forget){conn, &n});
+        lr_log(LR_FORGET, 0, n, 0);
+        reply(conn, 0x85, n, 0, 0);
+        return;
+    }
+#if CONFIG_BT_ID_MAX > 1
+    /* notify() only queues the reply. Wait on the store thread for TX, never
+     * on RX or the system queue. A phone may leave before TX completes. */
+    uint8_t v[5] = {0x85};
+    sys_put_le32(lr_bond_count(), v + 1);
+    struct bt_gatt_notify_params params = {
+        .attr = CTRL_ATTR, .data = v, .len = sizeof(v), .func = unbind_complete,
+    };
+    k_sem_reset(&unbind_sent);
+    int err;
+    while ((err = bt_gatt_notify_cb(conn, &params)) == -ENOMEM) {
+        k_sleep(K_MSEC(1));
+    }
+    if (!err) {
+        k_sem_take(&unbind_sent, K_SECONDS(1));
+    }
+#else
+    reply(conn, 0x85, lr_bond_count(), 0, 0);
+#endif
+    lr_forget_all();
 }
 
 static int mount_card(int (*mount)(void));
@@ -1589,6 +1647,11 @@ static void store_thread(void)
         if (got) {
             continue;
         }
+        if (c.op == FORGET) {
+            forget_phones(c.requester, c.file);
+            bt_conn_unref(c.requester);
+            continue;
+        }
         struct bt_conn *conn = get_current_connection();
         if (c.op == FOLLOW) {
             k_mutex_lock(&stream_mtx, K_FOREVER);
@@ -1622,14 +1685,6 @@ static void store_thread(void)
             send_file(conn, c.file, c.offset);
         } else if (c.op == USB_DISK) {  // retired: answer explicitly so older apps never hang waiting for 0x86
             reply(conn, 0x86, c.file, (uint8_t) (-ENOTSUP), 1);
-        } else if (c.op == FORGET && c.file) {  // unbinding: the reply first, the link goes with this phone's bond
-            reply(conn, 0x85, lr_bond_count(), 0, 0);
-            bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
-        } else if (c.op == FORGET) {
-            int n = 0;
-            bt_foreach_bond(BT_ID_DEFAULT, forget_bond, &(struct forget){conn, &n});
-            lr_log(LR_FORGET, 0, n, 0);
-            reply(conn, 0x85, n, 0, 0);
         } else if (c.op == LOG) {
             uint16_t max = MIN(bt_gatt_get_mtu(conn) - 3 - 4, sizeof(pkt) - 4) / 16;
             reply(conn, 0x87, lr_log_read(c.file, pkt + 4, max, send_log, conn), 0, 0);

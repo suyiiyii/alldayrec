@@ -31,6 +31,8 @@ int bt_on();
 int bt_off();
 
 /* Bound and paused: nothing is recorded while no phone is bonded or while a phone has paused it. */
+uint8_t lr_bt_id(void);
+void lr_forget_all(void);
 int lr_bond_count(void);
 bool lr_paused(void);
 bool lr_capturing(void);
