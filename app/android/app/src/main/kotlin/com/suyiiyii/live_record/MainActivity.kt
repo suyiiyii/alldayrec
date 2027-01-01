@@ -65,6 +65,12 @@ class MainActivity : FlutterActivity() {
     private fun boot(p: android.content.SharedPreferences): String? =
         p.getString("bleBoot", null)?.takeIf { p.getString("bleAddress", null) == p.getString("bleBootAddress", null) }
 
+    private fun otaTransport(p: android.content.SharedPreferences): String =
+        p.getString("bleOtaTransport", null)
+            ?.takeIf { p.getString("bleAddress", null) == p.getString("bleOtaTransportAddress", null) }
+            ?.takeIf { it == SmpDfu.TRANSPORT_MCUMGR || it == SmpDfu.TRANSPORT_LEGACY }
+            ?: SmpDfu.TRANSPORT_LEGACY
+
     private fun granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
     /** The debug interface's native side, as on iOS (Recorder.debug): on (or off: what it asked dropped, its knobs back),
@@ -394,8 +400,8 @@ class MainActivity : FlutterActivity() {
                 "recorder" -> {  // the bound BLE recorder, what it last said, and how a firmware update goes
                     val p = RecordingAccount.prefs(this)
                     result.success(mapOf("name" to p.getString("bleName", null), "model" to p.getString("bleModel", null),
-                        "fw" to p.getString("bleFw", null), "bootloader" to boot(p), "dfu" to Dfu.state,
-                        "kicked" to p.getBoolean("bleKicked", false)))
+                        "fw" to p.getString("bleFw", null), "bootloader" to boot(p), "otaTransport" to otaTransport(p),
+                        "dfu" to Dfu.state, "kicked" to p.getBoolean("bleKicked", false)))
                 }
                 "permissions" -> result.success(mapOf(  // what adding a recorder asks for, and what is granted
                     "bluetooth" to Ble.permissions.all(::granted),
@@ -543,7 +549,9 @@ class MainActivity : FlutterActivity() {
                                 Ownership.clearSelection()
                                 RecorderService.removeRecorder(this)
                                 WidgetSourceGuard.setSource(p, "mic") {
-                                    remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleModel").remove("bleFw")
+                                    remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleBootAddress")
+                                        .remove("bleOtaTransport").remove("bleOtaTransportAddress")
+                                        .remove("bleModel").remove("bleFw")
                                 }
                                 if (clear) result.success(if (verified) "verified" else "legacy") else result.success(true)
                             }
@@ -666,17 +674,54 @@ class MainActivity : FlutterActivity() {
                 "dfu" -> {  // a package from the server for `model`: only onto a recorder that said it is that model
                     val p = RecordingAccount.prefs(this)
                     val addr = p.getString("bleAddress", null); val model = p.getString("bleModel", null)
-                    val block = Dfu.bootRefusal(boot(p), call.argument<Boolean>("unknownBootConfirmed") == true)
-                    if (block != null) return@setMethodCallHandler result.error(block, null, null)
+                    val devTransport = otaTransport(p)
+                    val pkgTransport = call.argument<String>("transport") ?: SmpDfu.TRANSPORT_LEGACY
+                    Dfu.transportRefusal(pkgTransport, devTransport)?.let { mismatch ->
+                        return@setMethodCallHandler result.error(mismatch["code"] as String, null, mismatch)
+                    }
+                    if (devTransport != SmpDfu.TRANSPORT_MCUMGR) {
+                        val block = Dfu.bootRefusal(boot(p), call.argument<Boolean>("unknownBootConfirmed") == true)
+                        if (block != null) return@setMethodCallHandler result.error(block, null, null)
+                    }
                     val want = call.argument<String>("model"); val zip = call.argument<ByteArray>("zip")!!
                     val sha = java.security.MessageDigest.getInstance("SHA-256").digest(zip).joinToString("") { "%02x".format(it) }
                     val allowLowBattery = call.argument<Boolean>("allowLowBattery") == true
                     val no = Dfu.refusal(want, model, addr, RecorderService.slicer != null, sha, call.argument<String>("sha256"),
                                          call.argument<String>("version"), p.getString("bleFw", null),
                                          call.argument<Int>("battery"), call.argument<Int>("mv"), call.argument<String>("charge"),
-                                         allowLowBattery)
-                    if (no != null) result.error(no["code"] as String, null, no)
-                    else if (!Ownership.takeDfu()) result.error("permission_denied", null, null)
+                                         allowLowBattery, pkgTransport, devTransport)
+                    if (no != null) {
+                        result.error(no["code"] as String, null, no)
+                    } else if (devTransport == SmpDfu.TRANSPORT_MCUMGR) {
+                        val parsed = try {
+                            SmpDfu.extractPackage(
+                                payload = zip,
+                                expectedModel = model,
+                                expectedVersion = call.argument<String>("version"),
+                                expectedMcubootHashHex = call.argument<String>("mcubootHash"),
+                            )
+                        } catch (e: SmpException) {
+                            if (e.code == "transportMismatch") {
+                                val mismatch = say("transportMismatch", "want" to pkgTransport, "device" to devTransport)
+                                result.error("transportMismatch", e.message, mismatch)
+                            } else {
+                                result.error("zip", e.message, say("zip", "detail" to e.message))
+                            }
+                            return@setMethodCallHandler
+                        }
+                        if (!Ownership.takeDfu()) result.error("permission_denied", null, null)
+                        else {
+                            val events = DeviceLog.channel()
+                            Dfu.log = DfuLog(Ble.tag(p.getString("bleName", null) ?: model!!), p.getString("bleFw", null),
+                                             call.argument<String>("version") ?: "?", parsed.bytes.size, sha, call.argument<Int>("battery"),
+                                             out = { d, t, l, f -> events.app(d, "dfu", t, l, f) },
+                                             allowLowBattery = allowLowBattery)
+                            SmpDfu.start(this, addr!!, p.getString("bleName", null) ?: model!!, parsed); result.success(null)
+                        }
+                    } else if (SmpDfu.looksLikeMcubootPackage(zip)) {
+                        val mismatch = say("transportMismatch", "want" to SmpDfu.TRANSPORT_MCUMGR, "device" to devTransport)
+                        result.error("transportMismatch", null, mismatch)
+                    } else if (!Ownership.takeDfu()) result.error("permission_denied", null, null)
                     else {  // refusal() checked both
                         val f = File(cacheDir, "$model.zip").apply { writeBytes(zip) }
                         val events = DeviceLog.channel()
