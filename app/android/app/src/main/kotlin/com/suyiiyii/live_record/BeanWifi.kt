@@ -77,30 +77,29 @@ class BeanWifi(private val ssid: String, private val password: String, private v
 
     /** The hotspot (checked: the phone's address on it), then the socket on it: up to 90 s while it comes up. `endpoint`:
      *  the 1A/05 answer, only ever the bean's fixed one. */
-    fun open(endpoint: ByteArray) {
+    fun open(endpoint: ByteArray, timeoutMs: Long = BeanHotspotConfig().joinTimeoutMs) {
         val at = Bean.endpoint(endpoint) ?: "?"
         if (at != "$HOST:$PORT") {
             log("bean_wifi_fail", "热点地址 $at 不是豆子固定的那个，不连", "warn", mapOf("step" to "endpoint", "endpoint" to at))
             throw Bean.Fail("hotspot at $at, not the bean's", "beanWifiNoHotspot")
         }
-        val t0 = mono()
         var joined = false
         for ((n, wait) in listOf(0L, 2000, 4000, 8000).withIndex()) {
             Thread.sleep(wait)
             onStep("join", n + 1)
             val t1 = mono()
-            when (net.join(ssid, password, JOIN_MS)) {
+            when (net.join(ssid, password, timeoutMs)) {
                 null -> {
-                    log("bean_wifi_fail", "加入热点 120 s 没有结果", "warn", mapOf("step" to "join", "ms" to mono() - t1, "try" to n + 1) + net.context())
-                    throw Bean.Fail("joining the hotspot: no answer in 120 s", "beanWifiJoinTimeout")
+                    log("bean_wifi_fail", "加入热点 ${timeoutMs} ms 没有结果", "warn", mapOf("step" to "join", "ms" to mono() - t1, "try" to n + 1) + net.context())
+                    throw Bean.Fail("joining the hotspot: no answer in ${timeoutMs} ms", "beanWifiJoinTimeout")
                 }
                 false -> {  // the system's own dialog scans again by itself: again here would ask the person again
                     val ms = mono() - t1
-                    val late = ms >= JOIN_MS - 1000  // requestNetwork's own timeout: onUnavailable then too
+                    val late = ms >= timeoutMs - 1000  // requestNetwork's own timeout: onUnavailable then too
                     log("bean_wifi_fail", "没加入豆子的热点（第 ${n + 1} 次，$ms ms）：" +
-                        if (late) "系统弹窗 120 s 没人答复" else "系统弹窗里取消了，或没找到它的网络", "warn",
+                        if (late) "系统弹窗 ${timeoutMs} ms 没人答复" else "系统弹窗里取消了，或没找到它的网络", "warn",
                         mapOf("step" to "join", "name" to if (late) "timeout" else "unavailable", "ms" to ms, "try" to n + 1) + net.context())
-                    throw if (late) Bean.Fail("joining the hotspot: no answer in 120 s", "beanWifiJoinTimeout")
+                    throw if (late) Bean.Fail("joining the hotspot: no answer in ${timeoutMs} ms", "beanWifiJoinTimeout")
                         else Bean.Fail("join: unavailable", "beanWifiUnavailable")
                 }
                 true -> {}
@@ -336,7 +335,6 @@ class BeanWifi(private val ssid: String, private val password: String, private v
         /** SHA-256 of the bean's certificate (DER), as Eliqi797 found it */
         const val PIN = "3f2667135cafff135614944392d6b3bc0e991b2ca55dbe9e469caca44d5a0125"
         private val GONE = ByteArray(0)
-        const val JOIN_MS = 120_000L
         /** No byte from the bean this long: it or the hotspot is gone (BeanSync's own waits are 30 s at most). */
         const val READ_MS = 60_000
         const val MAX = 4 shl 20  // a frame or message

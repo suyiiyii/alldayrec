@@ -81,6 +81,15 @@ void main() {
     expect(wifiEndText(zh, null), isNull);
   });
 
+  test('Android prompts use Connect and the limit for this tap', () {
+    final en = AppLocalizationsEn();
+    expect(wifiStepSpec(en, {'step': 'join'}, 0, 0, android: true)!.text, 'Connecting to the bean’s Wi‑Fi. Stay in the app and tap Connect as soon as the system prompt appears.');
+    expect(wifiStepSpec(en, {'step': 'reopen', 'reopen': 1, 'maxRestarts': 2}, 0, 0, android: true)!.text,
+        'Reopening the hotspot (1 of 2). Tap Connect as soon as the system prompt appears.');
+    expect(wifiEndText(en, {'end': 'part', 'reopen': 2, 'maxRestarts': 2}), startsWith('Hotspot reopened 2 times'));
+    expect(wifiEndText(en, {'end': 'part', 'reopen': 0, 'maxRestarts': 0}), startsWith('Stopped half way'));
+  });
+
   // A fake bean on the method channel: a fast transfer at [step] (null: none), [left] KB still to send once it ends,
   // [note] why the last one failed.
   late List<String> calls;
@@ -267,9 +276,13 @@ void main() {
 
   testWidgets('from the tap to Bluetooth back: each step in order, its bar, 0.05 s while the bean is reached', (tester) async {
     await open(tester, at: null, locale: const Locale('zh'));
+    await tester.ensureVisible(find.text('Wi‑Fi 快传'));
+    await tester.pump();
     await tester.tap(find.text('Wi‑Fi 快传'));
     await tester.pump();
     await tester.pump();
+    expect(count('beanWifi'), 1);
+    expect(find.descendant(of: find.byType(SnackBar), matching: find.textContaining('一出现就点「连接」')), findsOneWidget);
     final seen = <String>[];
     ({String text, double? bar}) now() => (
       text: tester.widgetList<Text>(find.byType(Text)).map((t) => t.data ?? '').firstWhere((s) => s.startsWith('正在')),
@@ -292,7 +305,7 @@ void main() {
       expect(n.bar, w['step'] == 'transfer' ? closeTo(done / 16794, 1e-9) : isNull, reason: '$w');
     }
     expect(seen, [
-      '正在准备 Wi‑Fi 快传，加入热点前请先别离开 App…', '正在让录音豆开热点，加入前请先别离开 App…', '正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入，先别离开 App）…', '正在加入录音豆的 Wi‑Fi，请先别离开 App…（第 2 次）',
+      ...List.filled(4, '正在连接录音豆的 Wi‑Fi，请留在 App 里，系统弹窗一出现就点「连接」。'),
       '正在连接录音豆…', '正在连接录音豆…（第 2 次）', '正在传输', '正在连回蓝牙…',
     ]);
     expect(find.text('第 5/5 步 · 传完了：35 分钟录音，用时 16 秒'), findsOneWidget);
@@ -327,9 +340,9 @@ void main() {
     }
     expect(seen, [
       '正在传输 | 第 4/5 步',
-      '正在让录音豆换个新热点（第 1/8 次），系统问要不要加入时请马上点「加入」… | ',
-      '正在让录音豆开热点，加入前请先别离开 App… | 第 1/5 步 · 第 1 次重开',
-      '正在加入录音豆的 Wi‑Fi（请在系统弹窗点加入，先别离开 App）… | 第 2/5 步 · 第 1 次重开',
+      '正在重开热点（第 1/8 次），系统弹窗一出现就点「连接」。 | ',
+      '正在连接录音豆的 Wi‑Fi，请留在 App 里，系统弹窗一出现就点「连接」。 | 第 1/5 步 · 第 1 次重开',
+      '正在连接录音豆的 Wi‑Fi，请留在 App 里，系统弹窗一出现就点「连接」。 | 第 2/5 步 · 第 1 次重开',
       '正在连接录音豆… | 第 3/5 步 · 第 1 次重开',
       '正在传输 | 第 4/5 步 · 第 1 次重开',
       '正在连回蓝牙… | 第 5/5 步 · 第 1 次重开 · 传完了：35 分钟录音，用时 30 秒',

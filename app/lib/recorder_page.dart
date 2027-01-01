@@ -275,7 +275,8 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     final dfuState = st['dfu'] ?? r['dfu'], dfu = dfuState == null ? null : nativeText(context, dfuState);
     final listen = st['listen'] as List?;  // listening on this phone: its lines
     final bean = name?.startsWith('D3200-') == true;
-    final wifiStep = st['wifiStep'] as Map?, wifi = bean && y.phase == 'wifi' ? wifiStepSpec(l, wifiStep, y.doneKb, y.totalKb) : null;
+    final wifiStep = st['wifiStep'] as Map?, wifi = bean && y.phase == 'wifi' ?
+        wifiStepSpec(l, wifiStep, y.doneKb, y.totalKb, android: t.platform == TargetPlatform.android) : null;
     final wifiNote = st['wifiNote'] == null ? null : nativeText(context, st['wifiNote']);
     // how it ended: what the hotspots got first (the last of them may have got nothing, its note), else why it failed
     // Bluetooth not back after it (beanWifiNoBle): what it got, then that

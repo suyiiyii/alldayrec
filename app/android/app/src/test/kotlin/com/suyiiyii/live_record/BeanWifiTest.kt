@@ -38,7 +38,8 @@ class BeanWifiTest {
                       val sendBuffer: Int? = null) : BeanWifi.Net {
         var joins = 0; var connects = 0; var leaves = 0
         val calls = mutableListOf<String>()  // join, udp, connect, in order
-        override fun join(ssid: String, password: String, ms: Long): Boolean? { joins++; calls += "join"; return joined }
+        var timeoutMs = 0L
+        override fun join(ssid: String, password: String, ms: Long): Boolean? { timeoutMs = ms; joins++; calls += "join"; return joined }
         override fun address() = "192.168.43.7"
         override fun connect(host: String, port: Int, ms: Int): Socket {
             connects++; calls += "connect"
@@ -57,6 +58,24 @@ class BeanWifiTest {
     private val logFields = mutableListOf<Map<String, Any?>>()  // each log's fields, as `logs`
     private fun wifi(net: Net, readMs: Int = BeanWifi.READ_MS) =
         BeanWifi("LR-00000000", "0123456789abcdef", net, readMs) { k, t, _, f -> synchronized(logs) { logs += k to t; logFields += f } }
+
+    @Test fun joinConfigBoundsAndSingleAndroidRequest() {
+        val low = BeanHotspotConfig(-1, -1, -1, -1)
+        assertEquals(15_000L, low.joinTimeoutMs)
+        assertEquals(5_000L, low.restartAfterMs)
+        assertEquals(0, low.maxJoinRestarts)
+        assertEquals(0, low.maxRestarts)
+        val high = BeanHotspotConfig(Long.MAX_VALUE, Long.MAX_VALUE, Int.MAX_VALUE, Int.MAX_VALUE)
+        assertEquals(240_000L, high.joinTimeoutMs)
+        assertEquals(120_000L, high.restartAfterMs)
+        assertEquals(16, high.maxRestarts)
+        assertEquals(8, high.maxJoinRestarts)
+        assertEquals(15_000L, BeanHotspotConfig(15_000).restartAfterMs)
+        val net = Net(null)
+        assertEquals("beanWifiJoinTimeout", assertThrows(Bean.Fail::class.java) { wifi(net).open(endpoint, 45_000) }.note)
+        assertEquals(45_000L, net.timeoutMs)
+        assertEquals(1, net.joins)
+    }
 
     @Test fun onlyTheBeansEndpoint() {
         val net = Net(true)
