@@ -60,6 +60,170 @@ func wait(_ s: Double, _ until: () -> Bool) -> Bool {
 let scenario = CommandLine.arguments[1], prefs = Recorder.defaults, server = Recorder.queue.target!.server
 Ownership.transport = { _, _, path, _ in preconditionFailure("unexpected server call: \(path)") }
 
+// P1-1 R3: stop() followed immediately by bind, teardownTimeout overrun + retry (late disconnect must not kill round B),
+// and late didConnect during .disconnecting (single shared cancelRequested flag).
+if scenario == "find_stop_then_bind" {
+  let name = "LR-P1-570B"
+  let findChr = CBCharacteristic(Ble.find, .write)
+  let timeChr = CBCharacteristic(Ble.time, [.read, .write])
+  let ctrlChr = CBCharacteristic(Ble.ctrl, [.write, .notify])
+  let dataChr = CBCharacteristic(Ble.data, .notify)
+  let liveChr = CBCharacteristic(Ble.live, .notify)
+  let adv: [String: Any] = [CBAdvertisementDataLocalNameKey: name,
+                            CBAdvertisementDataManufacturerDataKey: Data([0xFF, 0xFF, 0x00]),
+                            CBAdvertisementDataIsConnectable: true]
+  let recorder = CBPeripheral(name, adv, [CBService(Ble.store, [timeChr, ctrlChr, dataChr, liveChr, findChr])])
+  recorder.disconnectDelay = 0.15
+  CBPeripheral.only = recorder
+
+  let nearbyFind = Nearby()
+  let nearbyBind = Nearby()
+  defer { nearbyBind.stop() }
+  precondition(wait(2) { !nearbyFind.list().isEmpty && !nearbyBind.list().isEmpty })
+
+  var timeReads = 0
+  recorder.onRead = { p, c in
+    if c === timeChr {
+      timeReads += 1
+      c.value = Data(count: 16)
+      p.delegate?.peripheral(p, didUpdateValueFor: c, error: nil)
+    }
+  }
+  var findCalls = 0, findErr: String? = "unset"
+  var bindOk = false, bindDone = false
+  var stoppedTriggered = false
+  recorder.onDiscoverCharacteristics = { _, _ in
+    // While FIND is active in .writing, call stop() and immediately launch bind on the same UUID.
+    if !stoppedTriggered {
+      stoppedTriggered = true
+      DispatchQueue.global().async {
+        nearbyFind.stop()
+        bindOk = (try? Ownership.perform(prefs, name, recorder.identifier.uuidString, scan: nearbyBind, select: true)) != nil
+        bindDone = true
+      }
+    }
+  }
+  recorder.onWrite = { p, c, _ in
+    p.delegate?.peripheral(p, didWriteValueFor: c, error: nil)
+  }
+  nearbyFind.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in
+    findErr = e; findCalls += 1
+  }
+  precondition(wait(5) { findCalls == 1 && bindDone }, "stop+bind did not complete: findCalls=\(findCalls) bindDone=\(bindDone)")
+  precondition(findErr == "cancelled" || findErr == nil, "unexpected findErr: \(String(describing: findErr))")
+  precondition(bindOk && timeReads == 1 && recorder.maxConcurrentConnects == 1, "bind overlapped or failed: ok=\(bindOk) max=\(recorder.maxConcurrentConnects)")
+  precondition(prefs.string(forKey: "bleName") == name && prefs.string(forKey: "bleId") == recorder.identifier.uuidString)
+  exit(0)
+}
+
+if scenario == "find_teardown_timeout_retry" {
+  let name = "LR-P1-710E"
+  let findChr = CBCharacteristic(Ble.find, .write)
+  let adv: [String: Any] = [CBAdvertisementDataLocalNameKey: name,
+                            CBAdvertisementDataManufacturerDataKey: Data([0xFF, 0xFF, 0x20]),
+                            CBAdvertisementDataIsConnectable: true]
+  let recorder = CBPeripheral(name, adv, [CBService(Ble.store, [findChr])])
+  CBPeripheral.only = recorder
+
+  Nearby.teardownTimeout = 0.08
+  recorder.disconnectDelay = 0.30  // Round A's disconnect arrives well AFTER teardownTimeout
+
+  var written = [Data]()
+  recorder.onWrite = { p, c, d in
+    written.append(d)
+    p.delegate?.peripheral(p, didWriteValueFor: c, error: nil)
+  }
+
+  let nearby = Nearby()
+  defer { nearby.stop() }
+  precondition(wait(2) { !nearby.list().isEmpty })
+
+  // Round A: write succeeds, teardown times out at 0.08s while delayed didDisconnectPeripheral is still pending (0.30s).
+  var calls1 = 0, err1: String? = "unset"
+  nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in err1 = e; calls1 += 1 }
+  precondition(wait(2) { calls1 == 1 } && err1 == nil, "Round A failed: \(String(describing: err1))")
+
+  // Immediately start Round B with connectDelay so Round A's stale didDisconnectPeripheral fires mid-connect of Round B!
+  Nearby.teardownTimeout = 1.0
+  recorder.connectDelay = 0.35
+  recorder.disconnectDelay = 0.02
+  var calls2 = 0, err2: String? = "unset"
+  nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in err2 = e; calls2 += 1 }
+  precondition(wait(4) { calls2 == 1 } && err2 == nil, "Round B was killed by stale Round A disconnect: \(String(describing: err2))")
+  precondition(written == [Data([5]), Data([5])], "expected 2 FIND writes, got \(written.count)")
+
+  // Also verify stale disconnect arriving while Round C is already in .writing does not kill Round C!
+  Nearby.teardownTimeout = 0.08
+  recorder.connectDelay = 0
+  recorder.disconnectDelay = 0.30
+  var calls3 = 0, err3: String? = "unset"
+  nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in err3 = e; calls3 += 1 }
+  precondition(wait(2) { calls3 == 1 } && err3 == nil)
+
+  Nearby.teardownTimeout = 1.0
+  recorder.disconnectDelay = 0.02
+  var delayedWrite = false
+  recorder.onWrite = { p, c, d in
+    written.append(d)
+    if !delayedWrite {
+      delayedWrite = true
+      // Hold didWriteValueFor past Round 3's 0.30s stale disconnect so it arrives while Round 4 is in .writing!
+      DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) {
+        p.delegate?.peripheral(p, didWriteValueFor: c, error: nil)
+      }
+    } else {
+      p.delegate?.peripheral(p, didWriteValueFor: c, error: nil)
+    }
+  }
+  var calls4 = 0, err4: String? = "unset"
+  nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in err4 = e; calls4 += 1 }
+  precondition(wait(4) { calls4 == 1 } && err4 == nil, "Round 4 was killed mid-writing by stale disconnect: \(String(describing: err4))")
+  precondition(written == [Data([5]), Data([5]), Data([5]), Data([5])])
+  exit(0)
+}
+
+if scenario == "find_late_connect_during_disconnecting" {
+  let name = "LR-P1-1A7E"
+  let findChr = CBCharacteristic(Ble.find, .write)
+  let adv: [String: Any] = [CBAdvertisementDataLocalNameKey: name,
+                            CBAdvertisementDataManufacturerDataKey: Data([0xFF, 0xFF, 0x20]),
+                            CBAdvertisementDataIsConnectable: true]
+  let recorder = CBPeripheral(name, adv, [CBService(Ble.store, [findChr])])
+  CBPeripheral.only = recorder
+
+  Nearby.opTimeout = 0.08
+  Nearby.teardownTimeout = 0.50
+  recorder.connectDelay = 0.16     // arrives AFTER opTimeout put session into .disconnecting
+  recorder.disconnectDelay = 0.25  // stays in .disconnecting until AFTER late didConnect arrives
+  recorder.allowLateConnect = true
+
+  var written = [Data]()
+  recorder.onWrite = { p, c, d in
+    written.append(d)
+    p.delegate?.peripheral(p, didWriteValueFor: c, error: nil)
+  }
+
+  let nearby = Nearby()
+  defer { nearby.stop() }
+  precondition(wait(2) { !nearby.list().isEmpty })
+
+  var calls1 = 0, err1: String? = "unset"
+  nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in err1 = e; calls1 += 1 }
+  precondition(wait(3) { calls1 == 1 } && err1 == "findTimeout", "expected findTimeout, got \(String(describing: err1))")
+  precondition(written.isEmpty, "late didConnect during .disconnecting must never write FIND")
+  precondition(recorder.cancels == 1, "shared cancelRequested must cancel strictly once, got \(recorder.cancels)")
+
+  // Follow-up FIND succeeds cleanly after gate release.
+  Nearby.opTimeout = 5
+  recorder.connectDelay = 0
+  recorder.disconnectDelay = 0
+  recorder.allowLateConnect = false
+  var calls2 = 0, err2: String? = "unset"
+  nearby.identify(recorder.identifier.uuidString, seconds: 5, name: name) { e in err2 = e; calls2 += 1 }
+  precondition(wait(3) { calls2 == 1 } && err2 == nil && written == [Data([5])])
+  exit(0)
+}
+
 // P2-1: clear confirmation strictly requires a known non-negative state with BOUND == 0 within 30 s.
 if scenario == "clear_confirm" {
   precondition(!Ble.isClearConfirmed(state: -1, elapsed: 1))

@@ -60,6 +60,7 @@ SCENARIOS = (
     "refused", "stale", "lost", "accepted",
     "legacy_offline", "find_unbound", "find_unbound_legacy", "find_bound_denied",
     "find_retry_and_bind", "find_stale_state", "clear_confirm",
+    "find_stop_then_bind", "find_teardown_timeout_retry", "find_late_connect_during_disconnecting",
 )
 
 with tempfile.TemporaryDirectory() as tmp, Local(("127.0.0.1", 0), RejectAllPeer) as server:

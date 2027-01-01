@@ -181,7 +181,6 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var opTimer: DispatchWorkItem?
     var disconnectTimer: DispatchWorkItem?
     var cancelRequested = false
-    var cancelAfterConnect = false
     init(id: UUID, p: CBPeripheral, sec: UInt8, explicitName: String?, target: String?, t0: Date,
          lease: BleDeviceGate.Lease, done: @escaping (String?) -> Void) {
       self.id = id; self.p = p; self.sec = sec; self.explicitName = explicitName; self.target = target
@@ -192,7 +191,9 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private var seen: [UUID: Seen] = [:]  // on q
   private var peripherals: [UUID: CBPeripheral] = [:]  // on q
   private var sessions: [UUID: Identify] = [:]  // on q: at most one FIND session per peripheral UUID
+  private var unconfirmedDisconnects: [UUID: Int] = [:]  // on q: disconnects still expected after teardownTimeout
   private var lateCancels: Set<UUID> = []  // on q: deduplicate cancels for stale didConnect after teardown
+  private var stopped = false  // on q: stop() requested; central stays alive until active teardowns complete
   private let q = DispatchQueue(label: "nearby", autoreleaseFrequency: .workItem)
   private var central: CBCentralManager?
 
@@ -205,13 +206,17 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   func centralManagerDidUpdateState(_ c: CBCentralManager) {
     switch c.state {
     case .poweredOn:
-      c.scanForPeripherals(withServices: [Ble.store, BeanLink.service], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+      if !stopped {
+        c.scanForPeripherals(withServices: [Ble.store, BeanLink.service], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+      }
     case .poweredOff, .resetting, .unauthorized:
+      unconfirmedDisconnects.removeAll()
       for req in Array(sessions.values) {
         let err = req.phase == .disconnecting ? req.pendingError : "bluetoothOff"
-        complete(req, error: err)
+        complete(req, error: err, confirmedDisconnected: true)
       }
       lateCancels.removeAll()
+      finalizeStopIfIdle()
     default:
       break
     }
@@ -275,20 +280,36 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     return nil
   }
 
+  /// Releases central resources once stop() has been requested and all teardowns have finished. Must run on `q`.
+  private func finalizeStopIfIdle() {
+    guard stopped, sessions.isEmpty, unconfirmedDisconnects.isEmpty else { return }
+    lateCancels.removeAll()
+    central?.delegate = nil
+    central = nil
+    peripherals.removeAll()
+  }
+
   /// Single-completion terminal step on `q`: cleans timers, detaches delegate, releases the per-UUID gate,
-  /// logs the outcome, and delivers `done` exactly once.
-  private func complete(_ req: Identify, error: String?) {
+  /// logs the outcome, and delivers `done` exactly once. If teardown timed out before `didDisconnectPeripheral`,
+  /// records an unconfirmed disconnect so a late disconnect callback cannot kill a subsequent session.
+  private func complete(_ req: Identify, error: String?, confirmedDisconnected: Bool = true) {
     guard req.phase != .done else { return }
     req.phase = .done
     req.opTimer?.cancel(); req.opTimer = nil
     req.disconnectTimer?.cancel(); req.disconnectTimer = nil
     if sessions[req.id] === req { sessions[req.id] = nil }
+    if !confirmedDisconnected {
+      unconfirmedDisconnects[req.id, default: 0] += 1
+    } else {
+      unconfirmedDisconnects.removeValue(forKey: req.id)
+    }
     req.p.delegate = nil
     lateCancels.remove(req.id)
     req.lease.release()
     let ms = max(0, Int(-req.t0.timeIntervalSinceNow * 1000))
     DispatchQueue.main.async { req.done(error) }
     Ble.logFind(path: "nearby", target: req.target, seconds: Int(req.sec), ms: ms, error: error)
+    finalizeStopIfIdle()
   }
 
   /// Enters explicit `.disconnecting` state, requests peripheral cancellation at most once, and waits for
@@ -296,14 +317,14 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private func beginTeardown(_ req: Identify, error: String?, alreadyDisconnected: Bool = false) {
     guard req.phase != .done else { return }
     if req.phase == .disconnecting {
-      if alreadyDisconnected { complete(req, error: req.pendingError) }
+      if alreadyDisconnected { complete(req, error: req.pendingError, confirmedDisconnected: true) }
       return
     }
     req.phase = .disconnecting
     req.pendingError = error
     req.opTimer?.cancel(); req.opTimer = nil
     guard !alreadyDisconnected, req.p.state != .disconnected, let c = central, c.state == .poweredOn else {
-      complete(req, error: error)
+      complete(req, error: error, confirmedDisconnected: true)
       return
     }
     if !req.cancelRequested {
@@ -312,7 +333,7 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
     let t = DispatchWorkItem { [weak self, weak req] in
       guard let self, let req else { return }
-      self.complete(req, error: req.pendingError)
+      self.complete(req, error: req.pendingError, confirmedDisconnected: false)
     }
     req.disconnectTimer = t
     q.asyncAfter(deadline: .now() + Self.teardownTimeout, execute: t)
@@ -343,6 +364,7 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     let preflight: (uuid: UUID?, target: String?, error: String?) = q.sync {
       let uuid = UUID(uuidString: address)
       let target = (hasExplicit ? explicitName : nil) ?? uuid.flatMap { seen[$0]?.name }
+      guard !stopped else { return (nil, target, "cancelled") }
       guard let c = central, c.state == .poweredOn else { return (nil, target, "bluetoothOff") }
       if let explicitName, hasExplicit, Bean.isBean(explicitName) { return (nil, target, "permission_denied") }
       guard let uuid else { return (nil, target, "findNotFound") }
@@ -365,6 +387,7 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       owner.q.async { [weak owner] in
         guard let owner else { lease.release(); return fail("cancelled", preflight.target) }
         let target = (hasExplicit ? explicitName : nil) ?? owner.seen[uuid]?.name
+        guard !owner.stopped else { lease.release(); return fail("cancelled", target) }
         guard let c = owner.central, c.state == .poweredOn else { lease.release(); return fail("bluetoothOff", target) }
         if let err = owner.validateUnpairedFind(uuid, explicitName: explicitName) {
           lease.release()
@@ -406,8 +429,9 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       req.phase = .writing
       p.discoverServices([Ble.store])
     case .disconnecting:
-      if !req.cancelAfterConnect {
-        req.cancelAfterConnect = true
+      // Share cancelRequested with beginTeardown so a late didConnect never triggers a second cancel.
+      if !req.cancelRequested {
+        req.cancelRequested = true
         c.cancelPeripheralConnection(p)
       }
     case .writing, .done:
@@ -415,13 +439,36 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
   }
 
+  private func consumeUnconfirmedDisconnect(_ id: UUID) -> Bool {
+    guard let count = unconfirmedDisconnects[id], count > 0 else { return false }
+    if count <= 1 { unconfirmedDisconnects.removeValue(forKey: id) }
+    else { unconfirmedDisconnects[id] = count - 1 }
+    return true
+  }
+
   func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-    guard let req = sessions[p.identifier] else { lateCancels.remove(p.identifier); return }
+    guard let req = sessions[p.identifier] else {
+      _ = consumeUnconfirmedDisconnect(p.identifier)
+      lateCancels.remove(p.identifier)
+      finalizeStopIfIdle()
+      return
+    }
+    if req.phase == .writing, consumeUnconfirmedDisconnect(p.identifier) { return }
     beginTeardown(req, error: req.phase == .disconnecting ? req.pendingError : "findConnectFailed", alreadyDisconnected: true)
   }
 
   func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
-    guard let req = sessions[p.identifier] else { lateCancels.remove(p.identifier); return }
+    guard let req = sessions[p.identifier] else {
+      _ = consumeUnconfirmedDisconnect(p.identifier)
+      lateCancels.remove(p.identifier)
+      finalizeStopIfIdle()
+      return
+    }
+    // Intercept a late disconnect from a prior round whose teardown timed out: never kill a new round!
+    if (req.phase == .connecting || (req.phase == .writing && p.state == .connected)),
+       consumeUnconfirmedDisconnect(p.identifier) {
+      return
+    }
     beginTeardown(req, error: req.phase == .disconnecting ? req.pendingError : "findConnectFailed", alreadyDisconnected: true)
   }
 
@@ -455,17 +502,13 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
   func stop() {
     q.sync {
-      for req in Array(sessions.values) {
-        if !req.cancelRequested && req.p.state != .disconnected {
-          req.cancelRequested = true
-          central?.cancelPeripheralConnection(req.p)
-        }
-        complete(req, error: req.phase == .disconnecting ? req.pendingError : "cancelled")
-      }
-      lateCancels.removeAll()
+      stopped = true
       if central?.state == .poweredOn { central?.stopScan() }
-      central = nil
-      peripherals.removeAll()
+      // Use the same .disconnecting teardown path so per-UUID gates stay held until didDisconnectPeripheral (or teardownTimeout).
+      for req in Array(sessions.values) {
+        beginTeardown(req, error: req.phase == .disconnecting ? req.pendingError : "cancelled")
+      }
+      finalizeStopIfIdle()
     }
   }
 
