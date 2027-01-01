@@ -120,35 +120,38 @@ type: reference
 
 当天没有可用摘要时，回顾可以留空。部分摘要失败或排队时，先用已完成的部分生成。系统只复查最近七个自然日里实际排过队的日期，输入补齐后更新，每版输入最多自动尝试三次。较早录音补传只更新已有回顾或空回顾标记的相关日期。旅行切换时区不会批量重写历史，旧时区的回顾不会套用到新时区的目录。需要重新生成某一天时，调用 `POST /api/recap/{YYYY-MM-DD}`。
 
-### 可选：录音存进对象存储
+### 可选：混合存储（对象存储或冷目录）
 
-不设时录音都在 `recordings` 目录里（`STORAGE=local`），和以前一样。设成 `STORAGE=s3` 后，正在录的这一小时仍写在本地磁盘上；这一小时过去、又 `SEAL_IDLE_S` 秒没有新块时，整个文件上传成兼容 S3 的对象存储里的一个对象，核对无误后删掉本地文件，所以本地一般只有当前这一两个小时。之后才到的块先写进本地的暂存文件，再成批合并进那个对象。整个过程见[架构与数据流](../explanation/architecture.md#录音存在哪里)。
+不设冷存储时录音全在 `recordings` 目录里（`STORAGE=local`），和以前一样。配置机械盘/NAS 冷目录（`STORAGE=dir` + `COLD_DIR`）或对象存储（`STORAGE=s3`）后，自动进入冷热分层：正在录的这一小时仍写在本地固态盘上；这一小时过去、且最后一块到达满 `LOCAL_KEEP_MIN` 分钟（默认 `10`）后，整个文件搬到冷存储，核对无误后删掉本地文件，所以本地通常只有最近一两个小时。之后才到的块先写进本地的暂存文件，再成批合并进冷存储。整个过程见[架构与数据流](../explanation/architecture.md#录音存在哪里)。
 
 | 变量 | 示例值 | 不设时 | 说明 |
 |---|---|---|---|
-| `STORAGE` | `s3` | `local` | `local`：录音都在本地磁盘；`s3`：封存进兼容 S3、支持条件写入的对象存储（见 `S3_ENDPOINT`） |
-| `STORE_IMPL` | `legacy` | `legacy` | 仅 `STORAGE=s3` 生效。对象存储驱动实现：`legacy`（内置 `sigv4.py` + `httpx2`，单次 PUT）或 `opendal`（Apache OpenDAL，需安装可选依赖 `[storage]`：`pip install 'alldayrec[storage]'` 或仓库内 `uv sync --extra storage`）。选了 `opendal` 但未安装 `[storage]` 时，启动会直接报错退出，不会静默回退。两种实现的对象键与元数据完全兼容，改回 `legacy` 重启即可回滚 |
+| `STORAGE` | `s3` 或 `dir` | 未设且配了 `COLD_DIR` 时为 `dir`，否则 `local` | `local`：录音全在本地磁盘；`dir`：封存到机械盘或 NAS 挂载目录（见 `COLD_DIR`）；`s3`：封存进兼容 S3、支持条件写入的对象存储（见 `S3_ENDPOINT`）。`dir` 与 `s3` 二选一，不能同时配置 |
+| `STORE_IMPL` | `opendal` | `opendal` | 仅 `STORAGE=s3` 生效。对象存储驱动实现：`opendal`（Apache OpenDAL，现为正式依赖与默认实现）或 `legacy`（内置 `sigv4.py` + `httpx2`，单次 PUT，用于过渡期随时回切）。两种实现的对象键与元数据完全兼容，改回 `legacy` 重启即可回滚。`STORAGE=dir` 固定使用 OpenDAL |
+| `COLD_DIR` | `/mnt/hdd/alldayrec` | `STORAGE=dir` 时必填 | 机械盘或 NAS 挂载目录（与 `STORAGE=s3` 互斥；**仅支持 Linux/macOS 等具备 POSIX `dir_fd` 的系统**，Windows 建议使用 `STORAGE=s3`（OpenDAL）或 `STORAGE=local`）。每个租户的文件放在 `<COLD_DIR>/<租户 id>/` 下。**必须先在已挂载的硬盘目录里手动创建一个空标记文件 `.alldayrec-cold`**（例如 `touch /mnt/hdd/alldayrec/.alldayrec-cold`）；服务器启动和每次搬运前后都会通过已打开的挂载目录句柄核验该标记文件，硬盘未挂载时拒绝写入，防止误写进固态盘上的空挂载目录 |
 | `S3_ENDPOINT` | `https://s3.example.com` | `STORAGE=s3` 时必填 | 接口地址，可以带端口和路径。按路径访问（`<地址>/<桶>/<键>`），不用桶名开头的域名。存储要支持条件写入（`If-None-Match`、`If-Match`），HEAD 要返回 ETag：MinIO（2024-11 及以后的版本实测过）、AWS S3、Cloudflare R2 支持；阿里云 OSS、火山引擎 TOS 未验证 |
 | `S3_BUCKET` | `alldayrec` | `STORAGE=s3` 时必填 | 桶名，要先建好 |
 | `S3_ACCESS_KEY`、`S3_SECRET_KEY` | 空 | `STORAGE=s3` 时必填 | 访问密钥，要有这个桶的读、写、删和 HEAD 权限 |
 | `S3_REGION` | `us-east-1` | `us-east-1` | 签名用的区域；MinIO 一般就是 `us-east-1` |
 | `S3_PREFIX` | `alldayrec/` | 空 | 键的前缀。每个租户的对象在 `<S3_PREFIX><租户 id>/` 下面。一个服务器实例用一个前缀，几个实例共用一个桶时各用各的。租户第一次用对象存储时把这个前缀记进自己的数据库，之后一直用它，所以租户被合并进另一个实例（`tenants.sh merge`）以后照样读得到自己的对象；合并进去的实例要用同一个 `S3_ENDPOINT` 和 `S3_BUCKET`（库里只记了前缀） |
-| `SEAL_IDLE_S` | `600` | `600` | 一小时过去后，等最后一块到达这么多秒才封存 |
-| `MERGE_IDLE_S` | `90` | `90` | 一个已封存的小时这么多秒没有再来迟到的块，就把暂存的块合并进对象 |
+| `LOCAL_KEEP_MIN` | `10` | `10` | 一小时过去后，等最后一块到达这么多分钟再搬到冷存储并删本地（例如留 7 天设为 `10080`）。**注意：调大后，录音在这段时间里只有本地一份，也会占用更多本地磁盘空间** |
+| `SEAL_IDLE_S` | `600` | 由 `LOCAL_KEEP_MIN` 决定 | 旧版按秒配置的兼容变量，已设的继续有效；与 `LOCAL_KEEP_MIN` 同时设置时以 `LOCAL_KEEP_MIN` 为准 |
+| `MERGE_IDLE_S` | `90` | `90` | 一个已封存的小时这么多秒没有再来迟到的块，就把暂存的块合并进冷存储 |
 | `MERGE_MAX_BYTES` | `33554432` | 32 MiB | 暂存的块加起来到这么多字节就马上合并 |
 | `MERGE_MAX_S` | `1800` | `1800` | 最早暂存的一块等了这么多秒就马上合并 |
 
-- 一个对象最大 5 GB：这是一次 PUT 的上限，服务器不做分片上传（`STORE_IMPL=opendal` 对大于 5 MiB 的文件流式写入时会走 S3 Multipart Upload，仍保持 5 GB 上限以兼容回滚；需对象存储支持在 `CompleteMultipartUpload` 上执行条件头，且建议给桶配置生命周期规则清理异常中断留下的未完成分片）。超过 5 GB 的文件（只可能是很大的导入文件）留在本地磁盘，日志里报错，照常能读。
-- 对象存储连不上时，上传照常写进本地；封存和合并按 30 秒、60 秒……最长 10 分钟的间隔重试，本地文件会变多。已封存的录音这时读不到：播放返回 503，转写停在那一块，等恢复后继续。
-- 改成 `s3` 之前已经在本地的录音留在本地，照常读，不会自动搬走。要搬进对象存储，用实例的环境和时区跑 `seal adopt`：它只给这些小时文件记一行「到时间该封存了」，上传、核对、改索引、删本地文件都由正在运行的实例照常封存（停着的实例启动后再做）。当前这一小时、`SEAL_IDLE_S` 内还来过块的文件和超过 5 GB 的文件留在本地。和 `trim.py` 的 `apply`、`purge` 用同一把锁，不会同时跑。先 `--dry-run` 看要收哪些、一共多少字节，再用 `--limit` 分批，每批看 `lr_store_pending_seal` 回到 0 再跑下一批：
+- 一个冷文件/对象最大 5 GB：S3 `STORE_IMPL=opendal` 对大于 5 MiB 的文件流式写入时会走 S3 Multipart Upload（仍保持 5 GB 上限以兼容回滚；需对象存储支持在 `CompleteMultipartUpload` 上执行条件头，且建议给桶配置生命周期规则清理异常中断留下的未完成分片）；`STORE_IMPL=legacy` 使用单次 PUT。超过 5 GB 的文件（只可能是很大的导入文件）留在本地磁盘，日志里报错，照常能读。
+- 冷目录（`STORAGE=dir`，仅限 Linux/macOS POSIX `dir_fd` 环境）不依赖文件扩展属性（xattr）或 ETag：全部校验与 I/O 绑定到已打开的挂载目录句柄；写入时先在 `<COLD_DIR>/.alldayrec-tmp` 落盘并 `fsync`，再以原子不覆盖方式发布到目标路径（`os.link` / `renameat2(RENAME_NOREPLACE)` / `O_CREAT|O_EXCL`，绝不覆写并发写者）并 `fsync` 整条父目录链；校验值存在 SQLite 数据库里；合并迟到录音时写成带代号的新文件（`<HH>.g<代>.<扩展名>`），逐字节核对大小和 SHA-256、数据库原子切过去后再删旧文件。硬盘掉挂载时搬运与回听立即报错（播放返回 503，新录音照常写本地），绝不会写进未挂载的空目录；重新挂载后自动恢复。Windows 节点请改用 `STORAGE=s3`（OpenDAL）或 `STORAGE=local`。
+- 冷存储连不上时，上传照常写进本地；封存和合并按 30 秒、60 秒……最长 10 分钟的间隔重试，本地文件会变多。已封存的录音这时读不到：播放返回 503，转写停在那一块，等恢复后继续。
+- 改成 `s3` 或 `dir` 之前已经在本地的录音留在本地，照常读，不会自动搬走。要搬进冷存储，用实例的环境和时区跑 `seal adopt`：它只给这些小时文件记一行「到时间该封存了」，搬运、核对、改索引、删本地文件都由正在运行的实例照常封存（停着的实例启动后再做）。当前这一小时、`LOCAL_KEEP_MIN` 内还来过块的文件和超过 5 GB 的文件留在本地。和 `trim.py` 的 `apply`、`purge` 用同一把锁，不会同时跑。先 `--dry-run` 看要收哪些、一共多少字节，再用 `--limit` 分批，每批看 `lr_store_pending_seal` 回到 0 再跑下一批：
 
   ```sh
   cd server
   uv run python -m alldayrec.seal adopt --tenant main --dry-run    # 只列出会收哪些文件和总字节数
   uv run python -m alldayrec.seal adopt --tenant main --limit 200
   ```
-- 服务器不会覆盖别人的对象：新对象只在这个键还不存在时才写（`If-None-Match: *`），合并只覆盖封存时的那个版本（`If-Match`）。两个实例配错成同一个前缀时，后封存的那个会被拒绝，日志里报错，那一小时留在本地。
-- 从 `s3` 改回 `local` 一段时间再改回 `s3`：这期间已封存的小时又来的块写在新的本地小时文件里；改回 `s3` 后，这些文件和它们的块留在本地照常读，日志里报一条错误，不会被删。
+- 服务器不会覆盖别人的对象：新文件/对象只在目标路径还不存在时才写（`If-None-Match: *` / `if_not_exists`），S3 合并只覆盖封存时的版本（`If-Match`），冷目录合并总是写带新代号的文件。两个实例配错成同一个前缀时，后封存的那个会被拒绝，日志里报错，那一小时留在本地。
+- 从 `s3` 或 `dir` 改回 `local` 一段时间再改回去：这期间已封存的小时又来的块写在新的本地小时文件里；改回后，这些文件和它们的块留在本地照常读，日志里报一条错误，不会被删。
 
 ### 可选：环境声音
 

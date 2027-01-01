@@ -1,9 +1,19 @@
-"""OpenDAL-backed remote object store (STORE_IMPL=opendal, optional [storage] extra).
+"""OpenDAL-backed cold storage (STORE_IMPL=opendal for S3, and STORAGE=dir for mounted HDD/NAS directories).
 
-Drop-in replacement for store.S3 with identical key layout (S3_PREFIX<tenant id>/<path>), metadata
-(x-amz-meta-sha256), conditional writes (If-None-Match: * / If-Match: <etag>), metrics (store.timed),
-and error types (store.Conflict / store.Unreachable). Runs synchronously on the caller's thread
-(threads.MEDIA, seal.loop, trim).
+S3 (OpenDALStore): drop-in replacement for store.S3 with identical key layout (S3_PREFIX<tenant id>/<path>), metadata
+(x-amz-meta-sha256), conditional writes (If-None-Match: * / If-Match: <etag>), metrics (store.timed), and error types
+(store.Conflict / store.Unreachable).
+
+Cold directory (OpenDALDirStore, STORAGE=dir + COLD_DIR): POSIX dir_fd-bound cold directory store over a mounted HDD
+or NAS directory (Linux/macOS only; platforms without dir_fd such as Windows are rejected cleanly in favor of
+STORAGE=s3 or STORAGE=local). Enforces a mount marker file (``.alldayrec-cold``) checked at startup and before/after
+every operation on an opened mount directory fd (``O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC``) so an unmounted drive is
+never written through onto the root SSD. Writes without xattrs (checksums live in SQLite), stages in
+``<COLD_DIR>/.alldayrec-tmp`` with ``fsync``, publishes atomically without overwriting (``os.link`` ->
+``renameat2(RENAME_NOREPLACE)`` / ``renameatx_np(RENAME_EXCL)`` -> ``O_CREAT | O_EXCL`` copy+fsync; never plain
+``os.rename``), and explicitly fsyncs the full parent directory chain before returning or claiming landed files. Late
+merges write new generation-tagged files instead of relying on ETag/``if_match``. Runs synchronously on the caller's
+thread (threads.MEDIA, seal.loop, trim).
 
 Known differences vs legacy store.S3:
 - Payload signing: OpenDAL's S3 backend sends ``x-amz-content-sha256: UNSIGNED-PAYLOAD`` instead of
@@ -34,12 +44,19 @@ Known differences vs legacy store.S3:
   response), so ``write()`` raises ``store.Unreachable`` rather than a false ``store.Conflict``.
   Callers (``seal.py``) then recover cleanly on the next step via ``landed()`` -> ``seal.matches()``.
 """
+import ctypes
 import datetime as dt
 import errno
 import hashlib
 import ipaddress
+import logging
 import os
+import secrets
+import stat
+import sys
+import threading
 import time
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 from urllib.parse import urlsplit
 
@@ -47,6 +64,9 @@ import opendal
 from opendal import exceptions as oex
 
 from alldayrec import store
+
+log = logging.getLogger("live")
+_dir_sync_warned = False
 
 # opendal 0.48 exception classes all inherit directly from Exception (not Error, not OSError).
 # Map every one explicitly so none escape uncaught as HTTP 500.
@@ -129,6 +149,11 @@ def _is_transient_write_error(exc: Exception) -> bool:
 
 class OpenDALStore:
     """S3-compatible object store backed by Apache OpenDAL (opendal==0.48.0)."""
+
+    supports_etag = True
+
+    def check_ready(self):
+        return None
 
     def __init__(self, endpoint: str, bucket: str, access_key: str, secret_key: str,
                  region: str = "us-east-1", prefix: str = ""):
@@ -341,3 +366,639 @@ class OpenDALStore:
                 return
             except OPENDAL_ERRORS as e:
                 _raise_mapped("DELETE", k, e)
+
+
+_UNSUPPORTED_DIR_FSYNC = frozenset(
+    e for e in (errno.EINVAL, getattr(errno, "EOPNOTSUPP", None), getattr(errno, "ENOTSUP", None))
+    if e is not None
+)
+_UNSUPPORTED_HARDLINK = frozenset(
+    e for e in (
+        errno.EPERM,
+        errno.EXDEV,
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EACCES", None),
+    )
+    if e is not None
+)
+_RENAME_NOREPLACE_LINUX = 1
+_RENAME_EXCL_DARWIN = 0x00000004
+_UNSUPPORTED_RENAME_NOREPLACE = frozenset(
+    e for e in (
+        errno.EINVAL,
+        errno.ENOSYS,
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOTSUP", None),
+    )
+    if e is not None
+)
+
+
+def _load_renameat_noreplace():
+    if sys.platform.startswith("linux"):
+        name, flag = "renameat2", _RENAME_NOREPLACE_LINUX
+    elif sys.platform == "darwin":
+        name, flag = "renameatx_np", _RENAME_EXCL_DARWIN
+    else:
+        return None, 0
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = getattr(libc, name, None)
+    except OSError:
+        return None, 0
+    if fn is None:
+        return None, 0
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    return fn, flag
+
+
+_RENAMEAT_NOREPLACE_FN, _RENAMEAT_NOREPLACE_FLAG = _load_renameat_noreplace()
+
+
+def _renameat_noreplace(src_dir_fd: int, src_name: str, dst_dir_fd: int, dst_name: str) -> bool:
+    """Atomically rename src -> dst only when dst does not exist (never overwrites).
+    Returns True on success, False if the OS/filesystem does not support non-overwriting atomic rename,
+    raises FileExistsError if dst already exists, or OSError on other I/O failures."""
+    if _RENAMEAT_NOREPLACE_FN is None:
+        return False
+    ctypes.set_errno(0)
+    rc = _RENAMEAT_NOREPLACE_FN(
+        src_dir_fd, os.fsencode(src_name), dst_dir_fd, os.fsencode(dst_name), _RENAMEAT_NOREPLACE_FLAG
+    )
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        raise FileExistsError(err, os.strerror(err), dst_name)
+    if err in _UNSUPPORTED_RENAME_NOREPLACE:
+        return False
+    raise OSError(err, os.strerror(err), dst_name)
+
+
+def _publish_excl_copy(src_dir_fd: int, src_name: str, dst_dir_fd: int, dst_name: str) -> None:
+    """Atomically create dst with O_CREAT|O_EXCL (never overwrites an existing file), copy bytes from src, and fsync.
+    Raises FileExistsError if dst already exists."""
+    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    wflags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    src_fd = os.open(src_name, rflags, dir_fd=src_dir_fd)
+    dst_fd: int | None = None
+    try:
+        dst_fd = os.open(dst_name, wflags, 0o666, dir_fd=dst_dir_fd)
+        while True:
+            chunk = os.read(src_fd, store.COPY_BYTES)
+            if not chunk:
+                break
+            mv = memoryview(chunk)
+            written = 0
+            while written < len(chunk):
+                written += os.write(dst_fd, mv[written:])
+        os.fsync(dst_fd)
+    except BaseException:
+        if dst_fd is not None:
+            try:
+                os.close(dst_fd)
+            except OSError:
+                pass
+            dst_fd = None
+            try:
+                os.unlink(dst_name, dir_fd=dst_dir_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        if dst_fd is not None:
+            os.close(dst_fd)
+        os.close(src_fd)
+
+
+def _fsync_dir_fd(parent: Path, fd: int):
+    """fsync one opened directory fd. Tolerates only EINVAL/EOPNOTSUPP/ENOTSUP (NAS mounts without dir fsync);
+    all other errors (EIO, EROFS, ESTALE, etc.) raise store.Unreachable."""
+    global _dir_sync_warned
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        if e.errno in _UNSUPPORTED_DIR_FSYNC:
+            if not _dir_sync_warned:
+                _dir_sync_warned = True
+                log.warning("store: cold directory filesystem does not support directory fsync (%s): %s", parent, e)
+            return
+        raise store.Unreachable(f"cold storage directory fsync failed: {parent}: {e}") from None
+
+
+def _sync_dir_fds(dir_fds: list[tuple[Path, int]]):
+    """fsync an entire opened directory chain from deepest parent up to root."""
+    if sys.platform == "win32":
+        return
+    for parent, fd in dir_fds:
+        _fsync_dir_fd(parent, fd)
+
+
+def _sync_cold_dirs(dirs: list[Path] | set[Path]):
+    """fsync required parent directories by path (never silently skips missing directories)."""
+    global _dir_sync_warned
+    if sys.platform == "win32":
+        return
+    for parent in dirs:
+        try:
+            store.sync_dirs({parent})
+        except OSError as e:
+            if e.errno in _UNSUPPORTED_DIR_FSYNC:
+                if not _dir_sync_warned:
+                    _dir_sync_warned = True
+                    log.warning("store: cold directory filesystem does not support directory fsync (%s): %s", parent, e)
+                continue
+            raise store.Unreachable(f"cold storage directory fsync failed: {parent}: {e}") from None
+
+
+def _rel_parts(key: str) -> tuple[str, ...]:
+    parts = PurePosixPath(key).parts
+    if not parts or any(p in ("", ".", "..", "/") for p in parts):
+        raise store.Unreachable(f"cold storage invalid key: {key!r}")
+    return parts
+
+
+class OpenDALDirStore:
+    """Mounted HDD / NAS cold directory store (POSIX dir_fd only: Linux/macOS).
+
+    Verifies the mount marker (.alldayrec-cold) at construction and on every operation (never auto-creates it).
+    Binds verification and all directory/file I/O to an opened mount directory fd (dir_fd with O_NOFOLLOW) so an
+    unmount/remount race cannot write through onto the underlying SSD mountpoint. Stores no xattrs (checksums live
+    in SQLite), refuses overwrites via atomic no-replace publish (os.link -> renameat2/renameatx_np -> O_CREAT|O_EXCL,
+    never plain os.rename), and fsyncs both file and full parent directory chain before returning or claiming landed
+    files. Platforms without POSIX dir_fd (such as Windows) are rejected explicitly.
+    """
+
+    supports_etag = False
+
+    def __init__(self, root: str | Path, prefix: str = ""):
+        if not store.supports_cold_dir():
+            raise RuntimeError(store.COLD_DIR_UNSUPPORTED)
+        self.root = Path(root)
+        self.marker = self.root / store.COLD_MARKER
+        self.prefix = prefix.strip("/") + "/" if prefix.strip("/") else ""
+        self._tmp_name = ".alldayrec-tmp"
+        self._lock = threading.RLock()
+        self._root_fd: int | None = None
+        self._mount_id: tuple[int, int] | None = None
+        self.check_ready()
+
+    def _reset_mount_locked(self):
+        if self._root_fd is not None:
+            try:
+                os.close(self._root_fd)
+            except OSError:
+                pass
+            self._root_fd = None
+        self._mount_id = None
+
+    def close(self):
+        with self._lock:
+            self._reset_mount_locked()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _acquire_mount(self) -> tuple[int, tuple[int, int]]:
+        """Verify mount & marker and return a private dup'd root dir_fd + (st_dev, st_ino). Never creates files/dirs."""
+        with self._lock:
+            try:
+                root_st = os.stat(self.root)
+                marker_st = os.stat(self.marker)
+            except FileNotFoundError:
+                self._reset_mount_locked()
+                raise store.Unreachable(f"cold storage marker missing (drive not mounted?): {self.marker}") from None
+            except OSError as e:
+                self._reset_mount_locked()
+                raise store.Unreachable(f"cold storage unreachable: {self.marker}: {type(e).__name__}: {e}") from None
+            if not (stat.S_ISDIR(root_st.st_mode) and stat.S_ISREG(marker_st.st_mode) and marker_st.st_dev == root_st.st_dev):
+                self._reset_mount_locked()
+                raise store.Unreachable(f"cold storage marker missing (drive not mounted?): {self.marker}")
+            want_id = (root_st.st_dev, root_st.st_ino)
+            if self._root_fd is not None:
+                try:
+                    fd_st = os.fstat(self._root_fd)
+                    m_st = os.stat(store.COLD_MARKER, dir_fd=self._root_fd)
+                    if (fd_st.st_dev, fd_st.st_ino) != want_id or not stat.S_ISREG(m_st.st_mode) or m_st.st_dev != fd_st.st_dev:
+                        self._reset_mount_locked()
+                except OSError:
+                    self._reset_mount_locked()
+            if self._root_fd is None:
+                flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+                try:
+                    fd = os.open(self.root, flags)
+                except OSError as e:
+                    raise store.Unreachable(f"cold storage unreachable: {self.root}: {type(e).__name__}: {e}") from None
+                try:
+                    fd_st = os.fstat(fd)
+                    m_st = os.stat(store.COLD_MARKER, dir_fd=fd)
+                    if not (stat.S_ISDIR(fd_st.st_mode) and stat.S_ISREG(m_st.st_mode) and m_st.st_dev == fd_st.st_dev):
+                        raise store.Unreachable(f"cold storage marker missing (drive not mounted?): {self.marker}")
+                    cur_st = os.stat(self.root)
+                    if (fd_st.st_dev, fd_st.st_ino) != (cur_st.st_dev, cur_st.st_ino):
+                        raise store.Unreachable(f"cold storage mount changed during open: {self.root}")
+                except store.Unreachable:
+                    os.close(fd)
+                    raise
+                except FileNotFoundError:
+                    os.close(fd)
+                    raise store.Unreachable(f"cold storage marker missing (drive not mounted?): {self.marker}") from None
+                except OSError as e:
+                    os.close(fd)
+                    raise store.Unreachable(f"cold storage unreachable: {self.marker}: {type(e).__name__}: {e}") from None
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self._root_fd = fd
+                self._mount_id = (fd_st.st_dev, fd_st.st_ino)
+            try:
+                return os.dup(self._root_fd), self._mount_id
+            except OSError as e:
+                self._reset_mount_locked()
+                raise store.Unreachable(f"cold storage unreachable: {self.root}: {type(e).__name__}: {e}") from None
+
+    def _verify_mount_after(self, op_fd: int, mount_id: tuple[int, int]):
+        """Verify mount identity and marker remained intact through the operation; invalidate handle on failure."""
+        try:
+            path_st = os.stat(self.root)
+            fd_st = os.fstat(op_fd)
+            m_st = os.stat(store.COLD_MARKER, dir_fd=op_fd)
+            ok = (
+                (fd_st.st_dev, fd_st.st_ino) == mount_id
+                and (path_st.st_dev, path_st.st_ino) == mount_id
+                and stat.S_ISREG(m_st.st_mode)
+                and m_st.st_dev == fd_st.st_dev
+            )
+        except OSError as e:
+            with self._lock:
+                if self._mount_id == mount_id:
+                    self._reset_mount_locked()
+            raise store.Unreachable(f"cold storage unmounted during operation: {self.marker}: {type(e).__name__}: {e}") from None
+        if not ok:
+            with self._lock:
+                if self._mount_id == mount_id:
+                    self._reset_mount_locked()
+            raise store.Unreachable(f"cold storage mount changed or marker missing: {self.marker}")
+
+    def check_ready(self):
+        op_fd, mount_id = self._acquire_mount()
+        try:
+            self._verify_mount_after(op_fd, mount_id)
+        finally:
+            os.close(op_fd)
+
+    def _open_dir_chain(self, op_fd: int, dir_parts: tuple[str, ...], *, create: bool) -> list[tuple[Path, int]]:
+        """Open each directory component anchored to op_fd (O_NOFOLLOW). Returns [(path, fd), ...] deepest-first,
+        ending with (self.root, op_fd) (caller closes only entries whose fd != op_fd)."""
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        chain: list[tuple[Path, int]] = [(self.root, op_fd)]
+        cur_path, cur_fd = self.root, op_fd
+        try:
+            for part in dir_parts:
+                next_path = cur_path / part
+                if create:
+                    try:
+                        os.mkdir(part, dir_fd=cur_fd)
+                    except FileExistsError:
+                        pass
+                next_fd = os.open(part, flags, dir_fd=cur_fd)
+                chain.append((next_path, next_fd))
+                cur_path, cur_fd = next_path, next_fd
+        except BaseException:
+            for _, fd in reversed(chain[1:]):
+                os.close(fd)
+            raise
+        chain.reverse()
+        return chain
+
+    def _close_chain(self, chain: list[tuple[Path, int]], op_fd: int):
+        for _, fd in chain:
+            if fd != op_fd:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def key(self, path: str) -> str:
+        return store._object_key(self.prefix, path, kv_key="cold_prefix")
+
+    def append(self, path, data):
+        raise NotImplementedError("cold files are written whole: an hour is appended to on local disk, then sealed")
+
+    def read(self, path: str, pos: int, size: int) -> bytes:
+        k = self.key(path)
+        parts = _rel_parts(k)
+        with store.timed("read"):
+            op_fd, mount_id = self._acquire_mount()
+            chain: list[tuple[Path, int]] = []
+            fd: int | None = None
+            try:
+                if size <= 0:
+                    self._verify_mount_after(op_fd, mount_id)
+                    return b""
+                try:
+                    chain = self._open_dir_chain(op_fd, parts[:-1], create=False)
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                    fd = os.open(parts[-1], flags, dir_fd=chain[0][1])
+                except FileNotFoundError:
+                    self._verify_mount_after(op_fd, mount_id)
+                    raise store.MissingObject(f"object store unreachable: GET {k}: HTTP 404 NotFound") from None
+                except OSError as e:
+                    self._verify_mount_after(op_fd, mount_id)
+                    raise store.Unreachable(f"object store unreachable: GET {k}: {_brief(e)}") from None
+                try:
+                    chunks = []
+                    remaining = size
+                    offset = pos
+                    while remaining > 0:
+                        if hasattr(os, "pread"):
+                            part = os.pread(fd, min(remaining, store.COPY_BYTES), offset)
+                        else:
+                            os.lseek(fd, offset, os.SEEK_SET)
+                            part = os.read(fd, min(remaining, store.COPY_BYTES))
+                        if not part:
+                            break
+                        chunks.append(part)
+                        offset += len(part)
+                        remaining -= len(part)
+                    data = b"".join(chunks)
+                except OSError as e:
+                    raise store.Unreachable(f"object store unreachable: GET {k}: {_brief(e)}") from None
+                self._verify_mount_after(op_fd, mount_id)
+                return data
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                self._close_chain(chain, op_fd)
+                os.close(op_fd)
+
+    def download(self, path: str, out: BinaryIO):
+        """The whole cold file into out, in bounded reads."""
+        k = self.key(path)
+        parts = _rel_parts(k)
+        with store.timed("read"):
+            op_fd, mount_id = self._acquire_mount()
+            chain: list[tuple[Path, int]] = []
+            fd: int | None = None
+            try:
+                try:
+                    chain = self._open_dir_chain(op_fd, parts[:-1], create=False)
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                    fd = os.open(parts[-1], flags, dir_fd=chain[0][1])
+                except FileNotFoundError:
+                    self._verify_mount_after(op_fd, mount_id)
+                    raise store.MissingObject(f"object store unreachable: GET {k}: HTTP 404 NotFound") from None
+                except OSError as e:
+                    self._verify_mount_after(op_fd, mount_id)
+                    raise store.Unreachable(f"object store unreachable: GET {k}: {_brief(e)}") from None
+                try:
+                    while True:
+                        data = os.read(fd, store.COPY_BYTES)
+                        if not data:
+                            break
+                        out.write(data)
+                except OSError as e:
+                    raise store.Unreachable(f"object store unreachable: GET {k}: {_brief(e)}") from None
+                out.flush()
+                self._verify_mount_after(op_fd, mount_id)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                self._close_chain(chain, op_fd)
+                os.close(op_fd)
+
+    def write(self, path: str, data: bytes | BinaryIO, sha: str | None = None, replaces: str | None = None) -> None:
+        """Write path whole to the mounted cold directory without xattrs. Refuses overwrites atomically
+        (os.link -> renameat2/renameatx_np -> O_CREAT|O_EXCL copy+fsync; never plain os.rename), fsyncs the file
+        and full parent directory chain, and binds all I/O to the opened mount directory fd."""
+        if replaces is not None:
+            raise store.Unreachable("cold directory storage does not support if_match/ETag overwrites")
+        if isinstance(data, bytes):
+            size = len(data)
+        else:
+            size = data.seek(0, os.SEEK_END)
+        if size > store.PUT_MAX:
+            raise OSError(errno.EFBIG, f"{path}: {size} bytes is over one PUT's {store.PUT_MAX} limit")
+        k = self.key(path)
+        parts = _rel_parts(k)
+        with store.timed("write"):
+            op_fd, mount_id = self._acquire_mount()
+            chain: list[tuple[Path, int]] = []
+            tmp_fd: int | None = None
+            tmp_name: str | None = None
+            wf_fd: int | None = None
+            try:
+                try:
+                    try:
+                        os.mkdir(self._tmp_name, dir_fd=op_fd)
+                    except FileExistsError:
+                        pass
+                    dflags = (
+                        os.O_RDONLY
+                        | getattr(os, "O_DIRECTORY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_CLOEXEC", 0)
+                    )
+                    tmp_fd = os.open(self._tmp_name, dflags, dir_fd=op_fd)
+                    chain = self._open_dir_chain(op_fd, parts[:-1], create=True)
+                except OSError as e:
+                    self._verify_mount_after(op_fd, mount_id)
+                    raise store.Unreachable(f"object store unreachable: PUT {k}: {_brief(e)}") from None
+                parent_fd = chain[0][1]
+                # Reject existing target early before streaming bytes
+                try:
+                    os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    self._verify_mount_after(op_fd, mount_id)
+                    raise store.Unreachable(f"object store unreachable: PUT {k}: {_brief(e)}") from None
+                else:
+                    self._verify_mount_after(op_fd, mount_id)
+                    raise store.Conflict(f"object store: PUT {k}: HTTP 412 AlreadyExists")
+                # Write to a temp file anchored to tmp_fd (inside the mounted drive), fsync it, then atomically publish
+                wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                tmp_name = f"{parts[-1]}.{secrets.token_hex(8)}.tmp"
+                try:
+                    wf_fd = os.open(tmp_name, wflags, 0o666, dir_fd=tmp_fd)
+                    if isinstance(data, bytes):
+                        mv = memoryview(data)
+                        written = 0
+                        while written < size:
+                            written += os.write(wf_fd, mv[written:])
+                    else:
+                        for chunk in store.chunks(data, size):
+                            mv = memoryview(chunk)
+                            written = 0
+                            while written < len(chunk):
+                                written += os.write(wf_fd, mv[written:])
+                    os.fsync(wf_fd)
+                    os.close(wf_fd)
+                    wf_fd = None
+                    try:
+                        os.link(tmp_name, parts[-1], src_dir_fd=tmp_fd, dst_dir_fd=parent_fd)
+                        os.unlink(tmp_name, dir_fd=tmp_fd)
+                        tmp_name = None
+                    except FileExistsError:
+                        self._verify_mount_after(op_fd, mount_id)
+                        raise store.Conflict(f"object store: PUT {k}: HTTP 412 AlreadyExists") from None
+                    except OSError as e:
+                        if e.errno not in _UNSUPPORTED_HARDLINK:
+                            raise
+                        # Never fall back to plain os.rename (which overwrites concurrent writers on POSIX).
+                        # Only atomic, no-overwrite publish mechanisms are permitted:
+                        try:
+                            if _renameat_noreplace(tmp_fd, tmp_name, parent_fd, parts[-1]):
+                                tmp_name = None
+                            else:
+                                _publish_excl_copy(tmp_fd, tmp_name, parent_fd, parts[-1])
+                                os.unlink(tmp_name, dir_fd=tmp_fd)
+                                tmp_name = None
+                        except FileExistsError:
+                            self._verify_mount_after(op_fd, mount_id)
+                            raise store.Conflict(f"object store: PUT {k}: HTTP 412 AlreadyExists") from None
+                except (store.Conflict, store.Unreachable):
+                    raise
+                except OSError as e:
+                    if str(e) == "file ended early":
+                        raise
+                    self._verify_mount_after(op_fd, mount_id)
+                    raise store.Unreachable(f"object store unreachable: PUT {k}: {_brief(e)}") from None
+                _sync_dir_fds(chain)
+                self._verify_mount_after(op_fd, mount_id)
+            finally:
+                if wf_fd is not None:
+                    try:
+                        os.close(wf_fd)
+                    except OSError:
+                        pass
+                if tmp_name is not None and tmp_fd is not None:
+                    try:
+                        os.unlink(tmp_name, dir_fd=tmp_fd)
+                    except OSError:
+                        pass
+                if tmp_fd is not None:
+                    try:
+                        os.close(tmp_fd)
+                    except OSError:
+                        pass
+                self._close_chain(chain, op_fd)
+                os.close(op_fd)
+        return None
+
+    def head(self, path: str) -> tuple[int, None, None] | None:
+        """(size, None, None) of the cold file, or None when absent (no xattrs, no ETag)."""
+        k = self.key(path)
+        parts = _rel_parts(k)
+        with store.timed("head"):
+            op_fd, mount_id = self._acquire_mount()
+            chain: list[tuple[Path, int]] = []
+            try:
+                try:
+                    chain = self._open_dir_chain(op_fd, parts[:-1], create=False)
+                    st = os.stat(parts[-1], dir_fd=chain[0][1], follow_symlinks=False)
+                except FileNotFoundError:
+                    self._verify_mount_after(op_fd, mount_id)
+                    return None
+                except OSError as e:
+                    self._verify_mount_after(op_fd, mount_id)
+                    raise store.Unreachable(f"object store unreachable: HEAD {k}: {_brief(e)}") from None
+                self._verify_mount_after(op_fd, mount_id)
+                return (st.st_size, None, None)
+            finally:
+                self._close_chain(chain, op_fd)
+                os.close(op_fd)
+
+    def verify(self, path: str, size: int, sha256: str, *, ensure_durable: bool = False) -> bool:
+        """Verify that path exists in the mounted cold directory with exact byte length and SHA-256 content.
+        When ensure_durable=True (used before committing SQLite / deleting hot copies), also fsyncs the opened
+        file handle and re-syncs the entire parent directory chain so a prior fsync failure or crash cannot leave
+        unsynced file data or directory entries."""
+        k = self.key(path)
+        parts = _rel_parts(k)
+        with store.timed("head"):
+            op_fd, mount_id = self._acquire_mount()
+            chain: list[tuple[Path, int]] = []
+            fd: int | None = None
+            try:
+                try:
+                    chain = self._open_dir_chain(op_fd, parts[:-1], create=False)
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                    fd = os.open(parts[-1], flags, dir_fd=chain[0][1])
+                    st = os.fstat(fd)
+                except FileNotFoundError:
+                    self._verify_mount_after(op_fd, mount_id)
+                    return False
+                except OSError as e:
+                    self._verify_mount_after(op_fd, mount_id)
+                    raise store.Unreachable(f"object store unreachable: HEAD {k}: {_brief(e)}") from None
+                if st.st_size != size:
+                    self._verify_mount_after(op_fd, mount_id)
+                    return False
+                h, total = hashlib.sha256(), 0
+                try:
+                    while True:
+                        chunk = os.read(fd, store.COPY_BYTES)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                        total += len(chunk)
+                except OSError as e:
+                    raise store.Unreachable(f"object store unreachable: GET {k}: {_brief(e)}") from None
+                matched = total == size and h.hexdigest() == sha256
+                if matched and ensure_durable:
+                    try:
+                        os.fsync(fd)
+                    except OSError as e:
+                        if e.errno not in _UNSUPPORTED_DIR_FSYNC:
+                            self._verify_mount_after(op_fd, mount_id)
+                            raise store.Unreachable(f"cold storage file fsync failed: {k}: {_brief(e)}") from None
+                    _sync_dir_fds(chain)
+                self._verify_mount_after(op_fd, mount_id)
+                return matched
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                self._close_chain(chain, op_fd)
+                os.close(op_fd)
+
+    def exists(self, path: str) -> bool:
+        return self.head(path) is not None
+
+    def delete(self, path: str):
+        k = self.key(path)
+        parts = _rel_parts(k)
+        with store.timed("delete"):
+            op_fd, mount_id = self._acquire_mount()
+            chain: list[tuple[Path, int]] = []
+            try:
+                try:
+                    chain = self._open_dir_chain(op_fd, parts[:-1], create=False)
+                    os.unlink(parts[-1], dir_fd=chain[0][1])
+                except FileNotFoundError:
+                    self._verify_mount_after(op_fd, mount_id)
+                    return
+                except OSError as e:
+                    self._verify_mount_after(op_fd, mount_id)
+                    raise store.Unreachable(f"object store unreachable: DELETE {k}: {_brief(e)}") from None
+                _sync_dir_fds([chain[0]])
+                self._verify_mount_after(op_fd, mount_id)
+            finally:
+                self._close_chain(chain, op_fd)
+                os.close(op_fd)

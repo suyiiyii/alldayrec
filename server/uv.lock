@@ -25,6 +25,7 @@ dependencies = [
     { name = "numpy", version = "1.26.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "onnxruntime" },
+    { name = "opendal" },
     { name = "psutil" },
     { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
@@ -37,9 +38,6 @@ dependencies = [
 local = [
     { name = "sherpa-onnx" },
     { name = "sherpa-onnx-core" },
-]
-storage = [
-    { name = "opendal" },
 ]
 
 [package.dev-dependencies]
@@ -60,7 +58,7 @@ requires-dist = [
     { name = "kaldi-native-fbank", specifier = "==1.22.3" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "onnxruntime", specifier = "==1.30.0" },
-    { name = "opendal", marker = "extra == 'storage'", specifier = "==0.48.0" },
+    { name = "opendal", specifier = "==0.48.0" },
     { name = "psutil", specifier = ">=7.2.2" },
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=312" },
     { name = "sherpa-onnx", marker = "extra == 'local'", specifier = ">=2.0.0" },
@@ -70,7 +68,7 @@ requires-dist = [
     { name = "websockets", specifier = ">=17.1" },
     { name = "zeroconf", specifier = ">=0.132" },
 ]
-provides-extras = ["local", "storage"]
+provides-extras = ["local"]
 
 [package.metadata.requires-dev]
 export = [

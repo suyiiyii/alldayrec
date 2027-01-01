@@ -70,7 +70,7 @@ cd server
 with_lock server-heavy "server OpenDAL suite" -- \
   env LR_S3_TEST=1 LR_OPENDAL_TEST=1 TEST_S3_ENDPOINT=http://127.0.0.1:9000 \
   TEST_S3_ACCESS_KEY=minioadmin TEST_S3_SECRET_KEY=minioadmin INFER_GRAPH_OPT=extended \
-  uv run --locked --extra storage --with pytest pytest -q test_store.py test_store_s3.py test_trim_s3.py test_seal_adopt.py
+  uv run --locked --with pytest pytest -q test_store.py test_store_s3.py test_trim_s3.py test_seal_adopt.py
 ```
 
 If you changed HTTP routes or MCP tools, regenerate the docs reference from the repo root:
