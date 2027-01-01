@@ -317,9 +317,6 @@ int main(void)
 
         return transportErr;
     }
-#ifdef CONFIG_LR_SWITCH_KEY
-    lr_switch_finish_unpair();
-#endif
 
 #ifdef CONFIG_OMI_ENABLE_SPEAKER
     play_boot_sound();

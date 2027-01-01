@@ -70,7 +70,9 @@ static void irq_unlock(unsigned int k) {}
 #define ARG_UNUSED(x) ((void)(x))
 #define BT_GATT_CCC_NOTIFY 1
 #define BT_ID_DEFAULT 0
-#define BT_ADDR_LE_ANY ((const bt_addr_le_t *) 0)
+#define CONFIG_BT_ID_MAX (1 + CONFIG_LR_NOR)
+#define BT_ATT_ERR_INSUFFICIENT_RESOURCES 0x11
+#define BT_ADDR_LE_ANY (&(const bt_addr_le_t){0})
 #define BT_LE_CONN_PARAM(...) 0
 #define BT_CONN_LE_PHY_PARAM_2M 0
 #define FS_O_CREATE 1
@@ -85,10 +87,10 @@ struct k_mutex { int x; };
 struct sensor_value { int v; };
 struct k_thread { int x; };
 struct bt_conn { int x; };
-struct bt_conn_info { struct { uint16_t interval, latency; } le; };
+struct bt_conn_info { int state; struct { uint16_t interval, latency; } le; };
 struct k_work { int x; };
 struct bt_gatt_attr { int x; };
-typedef struct { uint8_t a; } bt_addr_le_t;
+typedef struct { uint8_t type; struct { uint8_t val[6]; } a; } bt_addr_le_t;
 struct bt_bond_info { bt_addr_le_t addr; };
 typedef struct { struct { uint32_t pc; } basic; } z_arch_esf_t;
 struct fs_file_t { int f; uint32_t pos; };
@@ -150,11 +152,7 @@ static void bt_conn_unref(struct bt_conn *c) {}
 static int bt_conn_get_security(struct bt_conn *c) { return BT_SECURITY_L2; }
 static int bt_conn_le_param_update(struct bt_conn *c, int p) { return 0; }
 static int bt_conn_le_phy_update(struct bt_conn *c, int p) { return 0; }
-static int bt_conn_get_info(struct bt_conn *c, struct bt_conn_info *i) { i->le.interval = 12; return 0; }
-static const bt_addr_le_t *bt_conn_get_dst(struct bt_conn *c) { return 0; }
-static bool bt_addr_le_eq(const bt_addr_le_t *a, const bt_addr_le_t *b) { return true; }
-static int bt_unpair(int id, const bt_addr_le_t *a) { return 0; }
-static void bt_foreach_bond(int id, void (*f)(const struct bt_bond_info *, void *), void *arg) {}
+static int bt_conn_get_info(struct bt_conn *c, struct bt_conn_info *i) { i->state = 2; i->le.interval = 12; return 0; }
 static uint16_t mock_mtu = 185;
 static int live_notifies;
 static uint16_t bt_gatt_get_mtu(struct bt_conn *c) { return mock_mtu; }
@@ -204,7 +202,7 @@ static bool bt_gatt_is_subscribed(struct bt_conn *c, const struct bt_gatt_attr *
 static uint8_t status[64];  // TIME's read
 static ssize_t bt_gatt_attr_read(struct bt_conn *c, const struct bt_gatt_attr *a, void *b, uint16_t l, uint16_t o, const void *v, uint16_t n) { memcpy(status, v, n); return n; }
 int16_t usb_diag[4];
-int lr_bond_count(void) { return 1; }
+
 uint32_t lr_pause_left(void) { return 0; }
 static uint8_t mock_charge;
 static uint16_t mock_avg_mv, mock_raw_mv;
@@ -379,6 +377,17 @@ static uint16_t chip_boot;  // lr_log's own count
 uint16_t lr_log_boot(void) { return chip_boot; }
 uint32_t transport_frame_no;
 uint32_t lr_sd_err[5];  // sdcard.h: the SD driver's failed tries
+#if CONFIG_LR_NOR
+#include "identity_check.h"
+#else
+uint8_t lr_bt_id(void) { return 0; }
+void lr_forget_all(void) {}
+int lr_bond_count(void) { return 1; }
+static const bt_addr_le_t *bt_conn_get_dst(struct bt_conn *c) { return 0; }
+static bool bt_addr_le_eq(const bt_addr_le_t *a, const bt_addr_le_t *b) { return true; }
+static int bt_unpair(int id, const bt_addr_le_t *a) { return 0; }
+static void bt_foreach_bond(int id, void (*f)(const struct bt_bond_info *, void *), void *arg) {}
+#endif
 #include "../src/lr_store.c"
 
 static int64_t wrote_at;  // the card writer's last write (card_thread's)
@@ -529,6 +538,87 @@ static void drain(void)
 /* SPI NOR (R2C): files of 256 KB on the flash. In phone mode the same file goes on past that: a new one would leave the
  * old one's end not acked, and send the phone back to the flash once that and the next are 3/4 of the queue (12-29:
  * a second new file ~10 s after each 256 KB) */
+#if CONFIG_LR_NOR
+static void send_forget(bool all)
+{
+    uint8_t cmd[] = {FORGET, 1};
+    int len = all ? 2 : 1;
+    assert(ctrl_write(&the_conn, CTRL_ATTR, cmd, len, 0, 0) == len);
+    struct cmd queued_cmd;
+    memcpy(&queued_cmd, last_cmd_raw, sizeof(queued_cmd));
+    assert(queued_cmd.requester == &the_conn && queued_cmd.file == all);
+    forget_phones(queued_cmd.requester, queued_cmd.file);
+    assert(last_ctrl_len == 5 && last_ctrl[0] == 0x85 && sys_get_le32(last_ctrl + 1) == 1);
+}
+
+static void identity_check(void)
+{
+    ctrl_attr = CTRL_ATTR;
+    ids[0] = (bt_addr_le_t){.type = 1, .a.val = {0xef, 0xbe, 1, 2, 3, 0xc4}};
+    id_count = 1;
+    lr_identity_restore(&identity);  // blank
+    check_adv(0);
+    peers[0] = 2;
+    lr_identity_restore(&identity);  // OTA
+    assert(lr_bond_count() == 2 && !identity.pending);
+    assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){5, 1, 0}, 3, 0, 0) < 0);
+    assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){5, 2}, 2, 0, 0) < 0);
+    assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){5, 1}, 2, 1, 0) < 0);
+    send_forget(false);
+    assert(!identity.pending && peers[0] == 1 && !disconnects);
+    send_forget(true);
+    assert(identity.pending && !disconnects);
+    fail_stop = true;
+    assert(lr_identity_rotate(&identity) == -EIO && advertising && !disconnects);
+    fail_stop = false;
+    assert(lr_identity_rotate(&identity) == -EAGAIN && disconnects == 1 && !creates);
+    linked = false;  // disconnected
+    uint32_t rejected[] = {0, 0xffffffff, 0x04030201};
+    for (int i = 0; i < ARRAY_SIZE(rejected); i++) {
+        random_high = rejected[i];
+        assert(lr_identity_rotate(&identity) == -EAGAIN && !creates);
+    }
+    random_high = 0x11223344;
+    fail_save = true;
+    assert(lr_identity_rotate(&identity) == -EIO && identity.pending && !advertising);
+    fail_save = false;
+    assert(!lr_identity_rotate(&identity) && creates == 1 && !id_resets && !peers[0]);
+    assert(sys_get_le16(saved[1].a.val) == 0xbeef && sys_get_le32(saved[1].a.val + 2) == 0xd1223344);
+    assert(saved[1].type == BT_ADDR_LE_RANDOM && !identity.pending);
+    check_adv(1);
+    peers[1] = 2;
+    identity = (struct lr_identity){0};
+    memcpy(ids, saved, sizeof(ids));
+    lr_identity_restore(&identity);
+    assert(lr_bond_count() == 2 && !identity.pending);
+    linked = true;
+    send_forget(false);  // only the other phone, now on slot 1
+    assert(!identity.pending && peers[1] == 1 && !id_resets);
+    linked = false;
+    check_adv(1);
+    lr_forget_all();  // physical clear, already disconnected
+    assert(lr_identity_rotate(&identity) == -EAGAIN && !id_resets);  // same address
+    random_high++;
+    assert(!lr_identity_rotate(&identity) && id_resets == 1 && !lr_bond_count());
+    assert(sys_get_le16(saved[1].a.val) == 0xbeef && sys_get_le32(saved[1].a.val + 2) == 0xd1223345);
+    lr_identity_restore(&identity);
+    check_adv(1);
+    assert(!identity.pending && creates == 1 && id_resets == 1);
+    // A phone may leave after writing but before the store thread can reply.
+    linked = true;
+    assert(ctrl_write(&the_conn, CTRL_ATTR, (uint8_t[]){5, 1}, 2, 0, 0) == 2);
+    struct cmd late;
+    memcpy(&late, last_cmd_raw, sizeof(late));
+    linked = false;
+    forget_phones(late.requester, late.file);
+    assert(identity.pending);
+    random_high++;
+    assert(!lr_identity_rotate(&identity) && id_resets == 2);
+    check_adv(1);
+    puts("identity_check ok: OTA, FORGET, disconnect, create/reset, NVS retry, reboot, advertising");
+}
+#endif
+
 static int nor_files_check(void)
 {
     subscribed = linked = true;
@@ -559,7 +649,11 @@ int main(void)
 {
     assert(lr_store_init() == 0 && boot == BOOT_FLOOR && store_err == 0);  // a new card, the chip's first boot
     if (CONFIG_LR_NOR) {
-        return nor_files_check();
+        int result = nor_files_check();
+#if CONFIG_LR_NOR
+        identity_check();
+#endif
+        return result;
     }
 
     frames(0, 950);       // 9.5 s: several batches

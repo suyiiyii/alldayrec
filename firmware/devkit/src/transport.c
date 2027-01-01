@@ -31,6 +31,14 @@
 #include "lr_power.h"
 #include "lr_store.h"
 #include "link_param.h"
+#ifdef CONFIG_LR_SWITCH_KEY
+#include "lr_switch.h"
+#endif
+#if CONFIG_BT_ID_MAX > 1
+#include <zephyr/bluetooth/crypto.h>
+#include "lr_identity.h"
+static struct lr_identity identity;
+#endif
 // #include "friend.h"
 LOG_MODULE_REGISTER(transport, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -258,13 +266,27 @@ static struct bt_data bt_sd[] = {
     BT_DATA(BT_DATA_MANUFACTURER_DATA, lr_status, sizeof(lr_status)),
 };
 
-/* The unit's name: the board name and the last two bytes of its identity address, which stays with the chip */
+uint8_t lr_bt_id(void)
+{
+#if CONFIG_BT_ID_MAX > 1
+    return atomic_get(&identity.active);
+#else
+    return BT_ID_DEFAULT;
+#endif
+}
+
+/* The board name and factory suffix stay with the chip across full clears. */
 static void lr_set_name(void)
 {
+#if CONFIG_BT_ID_MAX > 1
+    uint16_t suffix = lr_suffix();
+#else
     bt_addr_le_t addr;
     size_t n = 1;
     bt_id_get(&addr, &n);
-    snprintk(lr_name, sizeof(lr_name), "%s-%02X%02X", CONFIG_LR_NAME_PREFIX, addr.a.val[1], addr.a.val[0]);
+    uint16_t suffix = sys_get_le16(addr.a.val);
+#endif
+    snprintk(lr_name, sizeof(lr_name), "%s-%04X", CONFIG_LR_NAME_PREFIX, (unsigned int)suffix);
     bt_set_name(lr_name);
     bt_sd[0].data_len = strlen(lr_name);
     LOG_INF("BLE name %s", lr_name);
@@ -341,6 +363,15 @@ static bool status_now(void)
     return memcmp(was, lr_status + 2, 3);
 }
 
+static int start_adv(const struct bt_le_adv_param *params)
+{
+    struct bt_le_adv_param adv = *params;
+#if CONFIG_BT_ID_MAX > 1
+    lr_identity_adv(&identity, &adv);
+#endif
+    return bt_le_adv_start(&adv, bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
+}
+
 #ifdef CONFIG_LR_POWER_DEBUG
 uint16_t lr_debug_adv_ms;  // advertising while connected or held every this many ms (0: as released; 0xFFFF: none)
 bool lr_debug_holding;     // lr_debug_hold: no link, scannable only
@@ -357,8 +388,7 @@ static int debug_adv(void)
     if (lr_debug_adv_ms) {
         lo = hi = lr_debug_adv_ms * 8 / 5;  // 0.625 ms units
     }
-    return bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_SCANNABLE | BT_LE_ADV_OPT_USE_IDENTITY, lo, hi, NULL), bt_ad,
-                           ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
+    return start_adv(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_SCANNABLE | BT_LE_ADV_OPT_USE_IDENTITY, lo, hi, NULL));
 }
 #endif
 
@@ -382,9 +412,24 @@ static bool adv_fast_boost_active(void)
 
 static void adv_restart(struct k_work *work)
 {
-    status_now();
-    bt_le_adv_stop();
     int err;
+#if CONFIG_BT_ID_MAX > 1
+    if (atomic_get(&identity.pending)) {
+        err = lr_identity_rotate(&identity);
+        if (err) {
+            if (err != -EAGAIN) {
+                LOG_WRN("identity rotation: %d", err);
+            }
+            k_work_reschedule(k_work_delayable_from_work(work), K_MSEC(500));
+            return;
+        }
+        atomic_clear(&bonds);
+    } else
+#endif
+    {
+        bt_le_adv_stop();
+    }
+    status_now();
 #ifdef CONFIG_LR_POWER_DEBUG
     if (current_connection || lr_debug_holding) {
         err = debug_adv();
@@ -392,24 +437,21 @@ static void adv_restart(struct k_work *work)
 #endif
 #ifdef LR_BONDED_ADV_SLOW
     if (current_connection) {
-        err = bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_SCANNABLE | BT_LE_ADV_OPT_USE_IDENTITY,
-                                              BT_GAP_ADV_SLOW_INT_MIN, BT_GAP_ADV_SLOW_INT_MAX, NULL),
-                              bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
+        err = start_adv(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_SCANNABLE | BT_LE_ADV_OPT_USE_IDENTITY,
+                                        BT_GAP_ADV_SLOW_INT_MIN, BT_GAP_ADV_SLOW_INT_MAX, NULL));
     } else {
         uint16_t adv_min, adv_max;
         lr_adv_conn_interval(lr_bond_count(), adv_fast_boost_active(),
                              CONFIG_LR_BLE_BONDED_ADV_MIN, CONFIG_LR_BLE_BONDED_ADV_MAX,
                              &adv_min, &adv_max);
-        err = bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONNECTABLE | BT_LE_ADV_OPT_ONE_TIME,
-                                              adv_min, adv_max, NULL),
-                              bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
+        err = start_adv(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_CONNECTABLE | BT_LE_ADV_OPT_ONE_TIME,
+                                        adv_min, adv_max, NULL));
     }
 #else
     err = current_connection
-                  ? bt_le_adv_start(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_SCANNABLE | BT_LE_ADV_OPT_USE_IDENTITY,
-                                                    BT_GAP_ADV_SLOW_INT_MIN, BT_GAP_ADV_SLOW_INT_MAX, NULL),
-                                    bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd))
-                  : bt_le_adv_start(BT_LE_ADV_CONN_ONE_TIME, bt_ad, ARRAY_SIZE(bt_ad), bt_sd, ARRAY_SIZE(bt_sd));
+                  ? start_adv(BT_LE_ADV_PARAM(BT_LE_ADV_OPT_SCANNABLE | BT_LE_ADV_OPT_USE_IDENTITY,
+                                              BT_GAP_ADV_SLOW_INT_MIN, BT_GAP_ADV_SLOW_INT_MAX, NULL))
+                  : start_adv(BT_LE_ADV_CONN_ONE_TIME);
 #endif
     // A connection just gone whose object is not free yet: try again shortly. Not from the recycled() callback: stopping
     // a connectable advertiser frees its own connection object, which calls recycled() too, and the restart looped
@@ -424,6 +466,17 @@ static K_WORK_DELAYABLE_DEFINE(adv_work, adv_restart);
 static void adv_refresh(void)
 {
     k_work_reschedule(&adv_work, K_NO_WAIT);
+}
+
+void lr_forget_all(void)
+{
+#if CONFIG_BT_ID_MAX > 1
+    atomic_set(&identity.pending, 1);
+    atomic_clear(&bonds);  // stop keeping audio even if the disconnect or NVS write takes time
+    adv_refresh();
+#else
+    bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
+#endif
 }
 
 #ifdef LR_BONDED_ADV_SLOW
@@ -511,10 +564,14 @@ void lr_debug_hold(uint16_t s)
 static void count_bonds(void)
 {
     int n = 0;
-    bt_foreach_bond(BT_ID_DEFAULT, count_bond, &n);
+    bt_foreach_bond(lr_bt_id(), count_bond, &n);
+#if CONFIG_BT_ID_MAX > 1
+    if (atomic_get(&identity.pending)) {
+        n = 0;
+    }
+#endif
     atomic_set(&bonds, n);
     LOG_INF("%d bonded phone(s)", n);
-    adv_refresh();
 }
 
 static void pause_end(struct k_work *work)
@@ -753,6 +810,7 @@ static void pairing_complete(struct bt_conn *conn, bool bonded)
     lr_log(LR_PAIRED, bonded, 0, 0);
     lr_led_paired = 4;  // main.c: green twice
     count_bonds();
+    adv_refresh();
 }
 
 static void pairing_failed(struct bt_conn *conn, enum bt_security_err reason)
@@ -764,6 +822,7 @@ static void pairing_failed(struct bt_conn *conn, enum bt_security_err reason)
 static void bond_deleted(uint8_t id, const bt_addr_le_t *peer)
 {
     count_bonds();
+    adv_refresh();
 }
 
 struct bond_find {
@@ -790,10 +849,10 @@ static void security_changed(struct bt_conn *conn, bt_security_t level, enum bt_
         lr_link_security(conn, true);
     }
     struct bond_find f = {.addr = bt_conn_get_dst(conn)};
-    if (err == BT_SECURITY_ERR_PIN_OR_KEY_MISSING && (bt_foreach_bond(BT_ID_DEFAULT, bond_find, &f), f.found)) {
+    if (err == BT_SECURITY_ERR_PIN_OR_KEY_MISSING && (bt_foreach_bond(lr_bt_id(), bond_find, &f), f.found)) {
         LOG_WRN("stale bond dropped");
         lr_log(LR_FORGET, 1, 1, 0);
-        bt_unpair(BT_ID_DEFAULT, f.addr);
+        bt_unpair(lr_bt_id(), f.addr);
     }
 }
 
@@ -1021,7 +1080,13 @@ int transport_start()
         return err;
     }
     LOG_INF("Transport bluetooth initialized");
-    settings_load();  // the bonds and the identity
+    err = settings_load();  // the bonds and the identity
+#if CONFIG_BT_ID_MAX > 1
+    if (err) {
+        return err;
+    }
+    lr_identity_restore(&identity);
+#endif
     bt_conn_auth_info_cb_register(&auth_info_cb);
     lr_set_name();
 
@@ -1036,8 +1101,12 @@ int transport_start()
 
     // Start advertising (keep 100-150 ms fast boost for 30 s after boot/wake before settling to bonded interval)
     bt_gatt_service_register(&dfu_service);
+    count_bonds();
+#ifdef CONFIG_LR_SWITCH_KEY
+    lr_switch_finish_unpair();  // a stopped key clear must precede the first advertisement
+#endif
     lr_adv_boost(LR_ADV_WAKE_BOOST_MS);
-    count_bonds();  // and advertising starts with what they say
+    adv_refresh();
 
     int battErr = battery_init();
     if (battErr) {

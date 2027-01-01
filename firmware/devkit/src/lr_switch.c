@@ -44,7 +44,6 @@
 #include "buzzer.h"
 #include "lib/battery/battery.h"
 #ifdef CONFIG_LR_CHARGE_LED_CUE
-#include <zephyr/bluetooth/bluetooth.h>
 #include "charge_cue.h"
 #include "lr_store.h"
 #endif
@@ -193,7 +192,7 @@ void lr_switch_finish_unpair(void)
 {
     if (key_unpair == KEY_UNPAIR) {
         key_unpair = 0;
-        bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
+        lr_forget_all();
         lr_log(LR_FORGET, 1, 0, 0);
     }
 }
@@ -292,7 +291,7 @@ static void poll(struct k_work *w)
                     lr_find_stop();
                     key_ultra_fired = true;
                     key_long_armed = false;
-                    bt_unpair(BT_ID_DEFAULT, BT_ADDR_LE_ANY);
+                    lr_forget_all();
                     lr_log(LR_FORGET, 1, 0, 0);
                     cue_unpair(); /* 3 rapid beeps -> immediately enters Green Breathing pairing mode! */
                 }
