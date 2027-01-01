@@ -963,11 +963,83 @@
 
 新户从本次交接后建立新的来源映射、时间下界、镜像、游标与 coverage。A → B → A 也不按旧 first_bind 捞取中间一任的文件。跨界分段、时间不可信或归属不明的数据隔离，不上传、不确认、不清理。旧队列只向核实过的原户补传。凭据作废不清配对，无法复核原户时保留并暂停队列。这里不更换登录凭据体系，不迁移历史队列。
 
-## 9. 受管 LR 原生验权 v1
+## 9. 受管 LR 原生验权 v2 与 v1 兼容
 
-### 9.1 能力与信任起点
+**1.10.0 主线为 `protocol_version = 2`。** 这节定义手机和板的目标契约。服务端只在手机取证时参与。v2 板的接入和现场重绑以下列规则为准，覆盖 §7–8 的在线许可、个人共享与转让流程。每次 BLE 连接都能离线完成，无需 query、lease、grant、commit 或 300 秒续期。§7 的服务端数据隔离、原户补传边界不变，离线认主不能改写服务端旧归属、历史或手机待传文件。§9.1–9.4 仅供已按 v1 初始化的设备兼容。
 
-- 服务端启用时，§7.1 的 `protocol_versions` 包含整数 1，能力块另含 `issuer_key`（32 B 公钥，无填充 Base64url）。仅在可信配置中固定该键，签发全程走已验证的 HTTPS。未启用时数组为空，省略 issuer_key。板与服务端各持独立签名密钥，手机每轮生成临时密钥，仅在内存保存私钥。使用标准库的 [Ed25519](https://www.rfc-editor.org/rfc/rfc8032.html#section-5.1)（纯模式，原始公钥 32 B、签名 64 B），`H` 表示 SHA-256。
+### 9.A 发现和取证
+
+- §7.1 的 `ownership_version` 仍为 1。`GET /api/client-config` 的 `recorder_ownership` 块默认含 `protocol_versions: [2]` 和 `certificate_endpoint: "/api/recorder-ownership/certificate"`。有 v1 签发键时为 `[1, 2]` 并保留 `issuer_key`。v2 不需要有线预置该键。版本按整数成员判断，与证书版本及 API 版本独立。
+- 沿用 §9.1 的广播 bit5、bit6、两条完整 UUID 和特征权限。先发现，再在 AUTH 开指示。已知 v2 或新受管板从 v2 HELLO 开始，只有明确初始化为 v1 的板走 v1。已见 v2 要持久记住最低版本。缺证、超时、版本错误、特征不全、发现失败或历史记录冲突均停止，不能降级。仅完整发现且两特征都不存在、无受管要求的旧 LR，以及 D3200，继续走原路径。
+- 每台手机按可信实例、租户隔离持久 Ed25519 密钥对 `(phone_priv, phone_pub)`，私钥留在本机安全存储。首次登录或缺证时通过已验真的 HTTPS 向同一服务基路径 POST 上述端点。要求有 `use` 的租户 Bearer 凭据，不接受匿名、仅 cookie、上传或 MCP 凭据。JSON 仅含 `phone_pub`（32 B 原始公钥），不接受客户端指定租户。所有二进制 JSON 值均为规范无填充 Base64url。
+- 成功返回 HTTP 200、`Cache-Control: no-store` 和 JSON 字段 `ok=true, protocol_version=2, cert_version=1, tenant_id, tenant_id_hash, tenant_root_pub, phone_pub, issued_at, expires_at, cert`。`tenant_id` 是认证所得持久 `tenant_uid`，不是显示名。时间为 Unix 整秒。手机核对版本、当前租户、自己的公钥、全部证书字段及签名后安全缓存证书。断网时只使用当前登录身份对应的有效缓存，退出或切户停止原会话。非法请求 400，缺凭据 401，权限不足 403，存储不可用 503。
+- 每租户独立生成一次 Ed25519 根。归属库旁的 `<库名>.roots/<tenant_id_hash 小写十六进制>.key` 仅服务账号可读写，归属库固定公钥。两者一起备份、恢复。已固定的私钥丢失或不匹配时停止签发，不能自动换根。离线板不会即时收到服务端撤销，已发证书在有效期内仍可能可用。根轮换按异主处理，须先回传需保留的录音。
+
+### 9.B 证书和帧
+
+所有整数为无符号小端，`bN` 为 N 个原始字节，无填充、无 ASN.1。签名用纯 [Ed25519](https://www.rfc-editor.org/rfc/rfc8032.html#section-5.1)，ASCII 前缀与原始字节直接拼接，不含引号、终止符、帧头或 JSON。切片右端不含。
+
+| 证书偏移 | 字段 | 值 |
+|---|---|---|
+| 0 | `cert_version:u8` | 1 |
+| 1 | `tenant_id_hash:b32` | SHA-256(tenant_uid UTF-8) |
+| 33 | `tenant_root_pub:b32` | 租户根公钥 |
+| 65 | `phone_pub:b32` | 手机公钥 |
+| 97 | `issued_at:u64` | 签发秒 |
+| 105 | `expires_at:u64` | issued_at + 100 × 365 × 86400，不能截成 32 位 |
+| 113 | `cert_sig:b64` | 根签名，至此共 177 B |
+
+每个 ATT 值为 `[protocol_version:u8=2, type:u8, offset:u16, total:u16, data...]`。total 必须等于下表消息体长度。offset 从零开始，每片取剩余与 14 的较小值，含头最多 20 B，大 MTU 也不变。逐片等 Write Response 或 Indication 确认，每链路一轮、每方向单消息在途。仅按下表顺序，ERROR 可提前终止。错序、重复、空片、跨版本、类型或长度变化、尾随数据均清缓冲并拒绝。HELLO 整帧为 `02 01 00 00 01 00 00`，CERT_PROOF 共 18 片。
+
+| type 与方向 | 消息体 | 字节数 |
+|---|---|---|
+| `01 HELLO` 手机 → AUTH | `flags:u8`，必须为 0 | 1 |
+| `02 CHALLENGE` 板 → AUTH | `capabilities:u8, bean_state:u8, board_nonce:b32` | 34 |
+| `03 CERT_PROOF` 手机 → AUTH | `cert:b177, proof_sig:b64` | 241 |
+| `04 READY` 板 → AUTH | `ready_flags:u8, link_nonce:b32` | 33 |
+| `05 PROVE_SECURE` 手机 → AUTH_SECURE | `secure_sig:b64`，仅加密写 | 64 |
+| `06 RESULT` 板 → AUTH | `status:u8=0, outcome:u8`，加密指示 | 2 |
+| `07 ERROR` 板 → AUTH | `status:u8, failed_type:u8` | 2 |
+
+```text
+cert_sig   = Sign(tenant_root_priv, "LR2/CERT"  || cert[0:113])
+proof_sig  = Sign(phone_priv,       "LR2/PROOF" || CHALLENGE)
+secure_sig = Sign(phone_priv,       "LR2/SEC"   || CHALLENGE || READY)
+```
+
+### 9.C 每次连接的顺序与拒绝条件
+
+1. **开始。** capabilities 的 bit0 必须为 1（支持 v2），ready_flags 的 bit0 为 erase_required，两者其余位为零。bean_state 取下表的 0、1、2。板为每轮每条连接独立生成两个 32 B 加密随机数，禁止复用。广播和明文 CHALLENGE 不得披露租户哈希、锚点或公钥。手机的 03 含公开证书，在首次未加密连接上可能被观察和关联。所有握手材料禁止进入日志、网页、状态透传和通用命令通道。
+2. **验书、验持钥、比锚点。** 板核对证书尺寸、版本、固定期限、根签名和本轮 proof_sig。签发、验签均拒绝非规范、非曲线点和小阶公钥。可信时钟要求 `issued_at ≤ now < expires_at`，无可信 RTC 的板只能校验签名和期限差，不采信未授权的 TIME，手机仍须检查绝对时间。锚点是 `(tenant_id_hash, tenant_root_pub)`，两项相等才是同主。前者区分同服不同户，后者区分跨实例同名租户或换根。不同手机公钥和续签时间不影响归属。嵌入的根只证明证书自洽，BOUND 必须再匹配已存锚点。坏证、坏签名或重放返回 `ERROR(5,3)`，有效异主连 BOUND 返回 `ERROR(8,3)`。均拒配、不占槽、不清盘。
+3. **仅放行配对。** 通过 03 后才按表发 READY，仅对本连接开放 BLE LE Secure Connections（LESC）加密配对。已有 bond 或系统提前加密也不跳步。手机遇到 erase_required=1 必须提示旧录音将永久删除，确认现场目标与转让意图后才继续，取消即断开。板只接受同一加密连接的 05，按 03 的 phone_pub 和本轮原始 CHALLENGE、READY 验签并消费挑战。明文拒绝 `ERROR(7,5)`，签名或 link_nonce 不符拒绝 `ERROR(5,5)`。失败不保留新配对。
+4. **开放业务。** 仅在 05 成功、下表持久操作全部完成并在加密连接返回成功 RESULT 后开放业务。手机核对 outcome 与状态、erase_required 一致才允许时间设置、音频读取、订阅、控制和同步。只授权本连接，断线、加密丢失、重启均收回。每片 5 秒，从 HELLO 到完成 05 最多 60 秒。超时或错误停止并断开，清临时授权。擦除一旦提交不受握手超时或断链取消，结果丢失时重新验权，禁止自动重复重置。
+5. **安全边界。** 05 绑定两次随机数和本次握手内容，结合板端同连接检查拒绝重放和内容篡改。签名输入不含 BLE 链路密钥或板端身份证明，不能单独证明物理对端或阻止透明中继。需要主动中间人防护时须使用具备身份认证的 LESC 配对方式，[Just Works 属未认证配对](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host/security-manager-specification.html)。首次认主和重绑必须在现场控制目标设备。
+
+### 9.D 延迟异主清盘
+
+| bean_state | 有效证书与原锚点 | erase_required | 05 验证后的操作与 outcome |
+|---|---|---|---|
+| 0 UNBOUND | 无锚点，仅限已知空白介质 | 0 | 写锚点，1 claimed |
+| 1 BOUND | 相同 | 0 | 不改锚点，0 authorized |
+| 1 BOUND | 任一不同 | 无 READY | 在 03 拒绝，维持原状 |
+| 2 REBIND_PENDING | 相同 | 0 | 原样保留全部录音与索引，恢复回传，2 rebound_same_tenant_preserved |
+| 2 REBIND_PENDING | 任一不同 | 1 | 先完成整盘擦除再写新锚点，3 rebound_new_tenant_wiped |
+
+成功后状态均为 BOUND。长按 10 秒立即收回业务与在途挑战，持久转入 REBIND_PENDING，清 BLE 配对槽、轮换地址高 4 B，保留原锚点和外部 Flash 全部录音。重复长按不清盘，未完成重绑前禁止读取。并发认领或重绑只允许一轮提交，状态变化作废旧挑战。锚点丢失或状态不明不得推断为空白设备。
+
+异主重绑仅在加密 05 成功后，先在外部录音盘之外持久写入 `WIPE_IN_PROGRESS` 和目标锚点，暂停写入、隔离所有业务，再整盘擦除外部 Flash（含旧录音、索引和残留区）并验证完成，最后原子提交新锚点、BOUND 并清标记。任一中断都不能先放行或回退给旧主。启动时优先恢复标记，必要时从头重擦，完成前拒绝业务和新认领。失败保留标记，不能报告成功。重启后仍须重新握手。
+
+ERROR 的 failed_type 是失败对应的消息编号。沿用 §9.3 的 1–11，另加 `12=wipe_failed`（擦除或校验失败，failed_type=5），持久状态写入失败用 11。ERROR 不能充当转让凭据。
+
+### 9.E 跨端互通
+
+[共享向量](test-vectors/tenant_cert_auth_v2.json) 的二进制均为小写十六进制。按 `cases` 七组逐条回放，每条从独立的 state、anchor 开始。messages 给出完整消息体和 ATT 帧，expected 规定配对、擦除、业务和最终状态。负例中的 signed_challenge 或 signed_ready 仅用于重造错误签名，验签必须用原消息。A_prime 与 A 复用租户 ID 和手机 A1，仅换根。
+
+从仓库根执行 `uv run --locked --project server python docs/test-vectors/generate_tenant_cert_auth_v2.py`。测试专用 Ed25519 种子为 UTF-8 字符串 `LR2/test/root/<租户标签>` 或 `LR2/test/phone/<device>` 的 SHA-256，绝不能作真实密钥。Python、Kotlin、Swift、C 均须对齐字节、错误分支及旧板分流。仿真和实板另验拒配不占槽、断电恢复、全盘擦除和同户保留录音，向量通过不能替代这些测试。
+
+### 9.1 v1 兼容协议的能力与信任起点
+
+- 服务端启用时，§7.1 的 `protocol_versions` 包含整数 1，能力块另含 `issuer_key`（32 B 公钥，无填充 Base64url）。仅在可信配置中固定该键，签发全程走已验证的 HTTPS。未启用 v1 时数组不含 1，省略 issuer_key。板与服务端各持独立签名密钥，手机每轮生成临时密钥，仅在内存保存私钥。使用标准库的 [Ed25519](https://www.rfc-editor.org/rfc/rfc8032.html#section-5.1)（纯模式，原始公钥 32 B、签名 64 B），`H` 表示 SHA-256。
 - 首次启用须在现场经可信管理通道双向登记板公钥和签发公钥，例如本机有线初始化。管理端核对设备、原归属与介质，板固定签发公钥，服务端固定板公钥，双方对齐 owner_epoch 和是否已有原主。未认领时约定空归属，迁入现有设备不得清空原归属。设备键 `device_key_id = H(板公钥)`，与蓝牙密钥分区持久化。禁止从首次 BLE 写入或未经核实的广播采信公钥。释放后再次认领前（含换实例）须现场重新登记签发键，继承板端代次。遗失密钥时停止，不能以换址或回滚固件恢复权限。
 - §5.1 的厂商数据 state **bit5** 为支持验权，bit6 为已认领提示，低 5 位不变。广播不含账号、公钥、指纹或挑战。App 在连接前结合扫描、持久最低版本、服务端记录判断。任一方要求验权而签发不可用时停止。持许可连接后必须完整发现 §5.2 LR 服务的特征，先于 TIME 读写、配对和业务订阅。
 - 新增 `AUTH`（`7c3e0006-…`，Write With Response + Indicate，含 CCC）和 `AUTH_SECURE`（`7c3e0007-…`，仅加密 Write With Response），UUID 后 12 字节与 STORE 相同。前者允许明文启用指示、交换公开证明，后者用于加密链路上的最终持钥确认。两者共用的 UUID 后缀四段依次为 `1a2b`、`4c5d`、`8e9f`、`6c6976657265`。仅当完整发现成功、两者均不存在且无任何受管要求时，旧 LR 原样继续。特征不全、发现失败、受管标志与记录冲突或已见新特征却仍为旧记录时停止并提示核对升级，不能试写旧固件。
@@ -1020,7 +1092,7 @@ result_sig = Sign(board,  "LR1/R" || RESULT[0:53])
 
 ### 9.4 冻结前互通门槛
 
-这份规格不代表功能已经验证。1.10.0 两端须用模拟外设与测试服务跑通以下场景，冻结后的固件和签发端只使用上述 v1 字段、特征和流程。不能把解析能力位或网页命令成功当作握手通过。
+v1 兼容测试须用模拟外设与测试服务跑通以下场景。不能把解析能力位或网页命令成功当作握手通过。
 
 - 同一套字节样例验证 20 B 帧、签名与回执、初认领、已有配对、续期、清配对、释放与重新认领。注入错片、换设备、错误密钥、旧代次、过期、断电及回执丢失，验证不放行、不降级、不重复执行。
 - 两部手机正反向接力、并发申请、撤销共享、换号和后台恢复。检查首个配对请求和首个音频订阅的顺序，前置拒绝时两者均为零，配对后失败也不得订阅音频。覆盖旧强绑挂起、同名两板、换址重配、DFU 回连、D3200 两种厂商位和旧服原机。
