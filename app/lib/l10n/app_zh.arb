@@ -998,6 +998,7 @@
     }
   },
   "errSha256": "固件下载不完整，再试一次",
+  "errTransportMismatch": "固件通道与录音设备不匹配，无法刷入，请刷新固件列表后重试",
   "errZip": "固件包打不开：{detail}",
   "@errZip": {
     "placeholders": {

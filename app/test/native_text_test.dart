@@ -31,7 +31,7 @@ final codes = <Map<String, Object?>>[
   {'code': 'lowBattery', 'battery': 20, 'mv': 3640, 'min': 20, 'minMv': 3650},
   {'code': 'lowBattery', 'mv': 3580, 'minMv': 3650},
   {'code': 'lowBattery', 'min': 20},
-  {'code': 'sha256'}, {'code': 'zip', 'detail': 'bad zip'},
+  {'code': 'sha256'}, {'code': 'transportMismatch'}, {'code': 'zip', 'detail': 'bad zip'},
   {'code': 'beanWifiRecording'}, {'code': 'beanWifiLowBattery', 'battery': 25}, {'code': 'beanWifiNoHotspot'}, {'code': 'beanWifiGone'},
   {'code': 'beanWifiDenied'}, {'code': 'beanWifiUnavailable'}, {'code': 'beanWifiBackground'}, {'code': 'beanWifiLeft'}, {'code': 'beanWifiNoJoin'}, {'code': 'beanWifiJoinLate'}, {'code': 'beanWifiNoAsk'}, {'code': 'beanWifiJoinTimeout'},
   {'code': 'beanWifiPhoneOff'}, {'code': 'beanWifiNoSocket'}, {'code': 'beanWifiNoAnswer'}, {'code': 'beanWifiBusy'}, {'code': 'beanWifiNoUnits'},

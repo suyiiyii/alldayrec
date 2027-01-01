@@ -54,6 +54,18 @@ object Ble {
     val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     const val TIME_EVERY_MS = 10 * 60_000L  // the phone's clock into the stream again: the board's drifts
 
+    /** Determines OTA transport from discovered GATT services (docs/PROTOCOLS.md §10.5). */
+    fun detectOtaTransport(hasSmpServiceAndChar: Boolean, hasLegacyDfuService: Boolean): String =
+        if (hasSmpServiceAndChar) SmpDfu.TRANSPORT_MCUMGR
+        else if (hasLegacyDfuService) SmpDfu.TRANSPORT_LEGACY
+        else SmpDfu.TRANSPORT_LEGACY
+
+    fun detectOtaTransport(g: BluetoothGatt): String {
+        val hasSmp = g.getService(SmpDfu.SMP_SERVICE_UUID)?.getCharacteristic(SmpDfu.SMP_CHAR_UUID) != null
+        val hasLegacy = g.getService(SmpDfu.LEGACY_DFU_SERVICE_UUID) != null
+        return detectOtaTransport(hasSmp, hasLegacy)
+    }
+
     /** Runtime permissions the BLE recorder needs: scanning and connecting (location before Android 12). */
     val permissions = if (Build.VERSION.SDK_INT >= 31) listOf(android.Manifest.permission.BLUETOOTH_SCAN, android.Manifest.permission.BLUETOOTH_CONNECT)
                       else listOf(android.Manifest.permission.ACCESS_FINE_LOCATION)
@@ -305,6 +317,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     @Volatile var clearing = false
         private set
     private val auth = LinkedBlockingQueue<ByteArray>()
+    @Volatile private var tenantReply = 0
     private var disconnected = CompletableFuture<Boolean>()
     private var timeout = 0L
     fun prepareDfu() = authorized() && permit?.prepareDfu() == true
@@ -319,6 +332,8 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         try {
             connect(d, false)
             check(ready.get(100, TimeUnit.SECONDS))
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw e.cause ?: e
         } finally {
             on = false
             gatt?.let { it.disconnect(); it.close() }
@@ -334,6 +349,43 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                 write(g, Ble.STORE, when (type) { 0 -> Ble.CTRL; 5 -> Ble.SECURE; else -> Ble.AUTH }, bytes)
             }, { ms -> auth.poll(ms, TimeUnit.MILLISECONDS) ?: throw Gone() })
         } finally { timeout = 0 }
+    }
+
+    // On earlier Android releases the peripheral enforces LESC through the encrypted
+    // write permission on AUTH_SECURE. Inspect the live LE link where the OS exposes it.
+    private fun encrypted(d: BluetoothDevice): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT >= 37 &&
+            d.getBondStatus(BluetoothDevice.TRANSPORT_LE)?.pairingAlgorithm != BluetoothDevice.PAIRING_ALGORITHM_SC)
+            return false
+        if (Build.VERSION.SDK_INT >= 36 && Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1) {
+            val link = d.getEncryptionStatus(BluetoothDevice.TRANSPORT_LE) ?: return false
+            return link.algorithm == BluetoothDevice.ENCRYPTION_ALGORITHM_AES && link.keySize == 16
+        }
+        d.bondState == BluetoothDevice.BOND_BONDED
+    }.getOrDefault(false)
+
+    private fun proveTenant(g: BluetoothGatt, access: Ownership) {
+        try {
+            val outcome = access.proveV2({ type, frame, ms ->
+                check(gatt === g && auth.isEmpty())
+                timeout = ms
+                // The indication can race the final write response but cannot precede that write.
+                if (TenantCertAuth.lastPiece(frame)) tenantReply = type + 1
+                // Only the 05 write can ask Android for encryption. Always wait for its response.
+                write(g, Ble.STORE, if (type == 5) Ble.SECURE else Ble.AUTH, frame, SystemClock.elapsedRealtime() + ms)
+            }, { ms ->
+                val frame = auth.poll(ms, TimeUnit.MILLISECONDS) ?: throw Gone()
+                check(gatt === g && on)
+                if (frame.getOrNull(1)?.toInt() == 6) check(auth.isEmpty() && encrypted(g.device))
+                frame
+            })
+            if (outcome == 3) events.app(Ble.tag(access.name), "recorder_transferred",
+                "设备已转到当前账号，设备上的旧录音已擦除，重新同步", "warn")
+        } finally {
+            tenantReply = 0
+            timeout = 0
+            auth.clear()
+        }
     }
 
     fun start() {
@@ -384,7 +436,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                         val flags = Ownership.scan(ctx, name, r.device.address).flags
                         check(flags < 0 || flags and 1 != 0)
                         val access = Ownership(ctx, prefs, name, r.device.address, flags)
-                        access.open(oldBond = true)
+                        access.prepareLink(oldBond = true)
                         main.post {
                             if (on && gatt == null && access.valid() && prefs.getString("bleName", null) == name &&
                                 prefs.getString("bleAddress", null) == access.address) {
@@ -420,7 +472,8 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         fun watch() {
             if (gatt !== bound || !on) return
             val a = permit
-            if (a == null || !a.valid() || a.committed && trial == null && !a.active()) bound?.disconnect()
+            if (a == null || !a.valid() || a.committed && trial == null &&
+                (!a.active() || a.v2 && !encrypted(d))) bound?.disconnect()
             else main.postDelayed({ watch() }, 1000)
         }
         watch()
@@ -526,7 +579,8 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     @Suppress("DEPRECATION")
     private fun subscribe(g: BluetoothGatt, s: UUID, c: UUID, on: Boolean = true) {
         val ch = chr(g, s, c)
-        g.setCharacteristicNotification(ch, on)
+        val enabled = g.setCharacteristicNotification(ch, on)
+        if (c == Ble.AUTH) check(enabled)
         val d = ch.getDescriptor(Ble.CCCD)
         val v = if (c == Ble.AUTH) BluetoothGattDescriptor.ENABLE_INDICATION_VALUE else if (on) BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE else BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
         op("${if (on) "subscribe" else "unsubscribe"} $c") {
@@ -568,10 +622,16 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             access.discover(a != null, b != null)
             if (access.managed) {
                 check(a.properties and 0x28 == 0x28 && b.properties and 8 != 0)
+                auth.clear()
                 subscribe(g, Ble.STORE, Ble.AUTH)
-                access.commit(prove(g, access))
+                if (access.v2) proveTenant(g, access) else access.commit(prove(g, access))
                 if (!access.committed) { trial?.complete(true); return }
             } else {
+                if (adding && access.action == "claim") {
+                    access.commit()
+                    trial?.complete(true)
+                    return
+                }
                 if (adding && access.action == "repair" && g.device.bondState == BluetoothDevice.BOND_BONDED) {
                     check(Ble.removeBond(g.device))
                     // removeBond only queues the request. Do not reuse the stale keys.
@@ -699,6 +759,10 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                 if (!took && reading != null) Thread.sleep(10)  // a READ's DATA on its way
             }
         } catch (e: Gone) {
+            g.disconnect()
+        } catch (e: TenantCertStore.Unavailable) {
+            state = say("linkError", "detail" to ctx.getString(R.string.recorder_certificate_missing))
+            trial?.completeExceptionally(e)
             g.disconnect()
         } catch (e: Exception) {
             if (!access.committed) { state = say("linkError", "detail" to "permission_denied"); g.disconnect(); return }
@@ -984,7 +1048,13 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             val revision = if (g.getService(Ble.DIS)?.getCharacteristic(software) == null) null
                 else try { String(read(g, Ble.DIS, software)) } catch (e: Exception) { null }
             val boot = Dfu.bootVersion(revision) ?: Dfu.bootVersion(h["fw"] as? String)
-            prefs.edit().putString("bleBoot", boot).putString("bleBootAddress", g.device.address).apply()
+            val otaTransport = Ble.detectOtaTransport(g)
+            prefs.edit()
+                .putString("bleBoot", boot)
+                .putString("bleBootAddress", g.device.address)
+                .putString("bleOtaTransport", otaTransport)
+                .putString("bleOtaTransportAddress", g.device.address)
+                .apply()
         }
         h.putAll(Ble.rawStatus(raw, advertisement))
         hw = h
@@ -1363,7 +1433,21 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
             if (g !== gatt || permit?.valid() != true) return
-            if (c.uuid == Ble.AUTH) { auth.offer(value); return }
+            if (c.uuid == Ble.AUTH) {
+                val expected = tenantReply
+                if (permit?.v2 == true && (expected == 0 || value.size !in 7..20 ||
+                        value[0].toInt() != 2 || value[1].toInt() != expected || auth.size >= 3)) {
+                    // ERROR or malformed indication, including during an outstanding write.
+                    permit?.close()
+                    abort(g)
+                    auth.offer(byteArrayOf())
+                    g.disconnect()
+                } else {
+                    if (expected != 0 && TenantCertAuth.lastPiece(value)) tenantReply = 0
+                    auth.offer(value.copyOf())
+                }
+                return
+            }
             if (!authorized() && !(clearing && c.uuid == Ble.CTRL)) return
             when (c.uuid) {
                 Ble.LIVE -> { live.put(value); listening?.feed(value) }

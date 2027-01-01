@@ -26,6 +26,17 @@ object Dfu {
         else -> null
     }
 
+    /** Prevents cross-channel flashing between `mcumgr_smp` and `legacy_dfu` (docs/PROTOCOLS.md §10.5). */
+    fun transportRefusal(packageTransport: String?, deviceTransport: String?): Map<String, Any?>? {
+        val pkg = packageTransport ?: SmpDfu.TRANSPORT_LEGACY
+        val dev = deviceTransport ?: SmpDfu.TRANSPORT_LEGACY
+        val valid = setOf(SmpDfu.TRANSPORT_LEGACY, SmpDfu.TRANSPORT_MCUMGR)
+        if (pkg !in valid || dev !in valid || pkg != dev) {
+            return say("transportMismatch", "want" to pkg, "device" to dev)
+        }
+        return null
+    }
+
     @Volatile var state: Map<String, Any?>? = null  // a code (say()) the recorder page words
     @Volatile var busy = false  // from start until done, aborted or failed: the app keeps the recorder link down
     @Volatile var log: DfuLog? = null  // the update under way, or the last one until its recorder is back
@@ -60,11 +71,14 @@ object Dfu {
     fun refusal(want: String?, model: String?, address: String?, linked: Boolean, sha256: String, expected: String?,
                 version: String?, running: String?,
                 battery: Int? = null, mv: Int? = null, charge: String? = null,
-                allowLowBattery: Boolean = false): Map<String, Any?>? {
+                allowLowBattery: Boolean = false,
+                packageTransport: String? = SmpDfu.TRANSPORT_LEGACY,
+                deviceTransport: String? = SmpDfu.TRANSPORT_LEGACY): Map<String, Any?>? {
         if (busy) return say("updating")
         if (linked) return say("linked")
         if (address == null || model == null) return say("noModel")
         if (want != model) return say("model", "want" to (want ?: "?"), "model" to model)
+        transportRefusal(packageTransport, deviceTransport)?.let { return it }
         if (version != null && version == running) return say("same", "version" to version)
         if (!allowLowBattery) lowBatteryRefusal(battery, mv, charge)?.let { return it }
         if (sha256 != expected) return say("sha256")

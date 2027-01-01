@@ -12,16 +12,16 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 
-private fun ByteArray.encoded() = Base64.getUrlEncoder().withoutPadding().encodeToString(this)
-private fun String.binary(size: Int) = Base64.getUrlDecoder().decode(this).also {
+internal fun ByteArray.encoded() = Base64.getUrlEncoder().withoutPadding().encodeToString(this)
+internal fun String.binary(size: Int) = Base64.getUrlDecoder().decode(this).also {
     check(it.size == size && it.encoded() == this)
 }
-private fun JSONObject.number(key: String): Long {
+internal fun JSONObject.number(key: String): Long {
     val n = get(key)
     check(n is Int || n is Long)
     return (n as Number).toLong()
 }
-private fun JSONObject.id(key: String) = (get(key) as String).also { check(it.matches(Regex("[A-Za-z0-9_-]{1,64}"))) }
+internal fun JSONObject.id(key: String) = (get(key) as String).also { check(it.matches(Regex("[A-Za-z0-9_-]{1,64}"))) }
 private fun randomId() = ByteArray(16).also { SecureRandom().nextBytes(it) }.encoded()
 
 /** Addresses locate a radio. Only a unique confirmed name can resolve a rotating locator. */
@@ -45,12 +45,12 @@ internal data class RecorderScan(val address: String, val flags: Int) {
 internal class Ownership(private val prefs: SharedPreferences, private val store: SharedPreferences,
                          val name: String, address: String, private val flags: Int, val explicit: Boolean,
                          private val now: () -> Long, private val sameAccount: () -> Boolean,
-                         private val client: OkHttpClient = http) {
+                         private val client: OkHttpClient = http, private val certDir: java.io.File? = null) {
     var address = address
         private set
     constructor(ctx: Context, prefs: SharedPreferences, name: String, address: String, flags: Int, explicit: Boolean = false) :
         this(prefs, ctx.getSharedPreferences("recorder-ownership", Context.MODE_PRIVATE), name, address, flags,
-            explicit, SystemClock::elapsedRealtime, accountGuard(ctx, prefs))
+            explicit, SystemClock::elapsedRealtime, accountGuard(ctx, prefs), certDir = ctx.noBackupFilesDir)
 
     companion object {
         private fun accountGuard(ctx: Context, p: SharedPreferences): () -> Boolean {
@@ -85,9 +85,21 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         fun clearSelection() { selection = null }
         @Volatile private var login: Login? = null
         private class Login(val prefs: SharedPreferences, val bearer: String)
-        fun login(p: SharedPreferences, value: String?) {
+        fun login(ctx: Context, value: String?) {
+            val p = RecordingAccount.prefs(ctx)
             migrate(p)
             if (login?.prefs !== p || login?.bearer != value) login = value?.takeIf { it.isNotBlank() }?.let { Login(p, it) }
+            val account = p.uploadTarget() ?: return
+            val session = login
+            val bearer = if (p.getBoolean("managedAuth", false)) session?.bearer ?: return else account.token
+            val guard = accountGuard(ctx, p)
+            val cache = TenantCertStore(ctx.noBackupFilesDir, ctx.getSharedPreferences("recorder-ownership", Context.MODE_PRIVATE),
+                http, account, p.getString("accountId", null), bearer) {
+                login === session && guard() && p.getString("server", null) == account.server &&
+                    p.getString("token", null) == account.token
+            }
+            // Old servers and offline starts must not block login. A v2 link retries on a cache miss.
+            Thread { runCatching { cache.obtain() } }.start()
         }
         private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .retryOnConnectionFailure(false).callTimeout(10, TimeUnit.SECONDS).build()
@@ -104,7 +116,7 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         // Use a short-lived, isolated link for a candidate. It never starts the recorder or changes source.
         @android.annotation.SuppressLint("MissingPermission")
         fun perform(ctx: Context, name: String, address: String, find: Int? = null, scan: Nearby? = null,
-                    media: String? = null, select: Boolean = false) {
+                    media: String? = null, select: Boolean = false, confirmErase: (Long) -> Boolean = { false }) {
             val p = RecordingAccount.prefs(ctx)
             val dir = java.io.File(RecordingAccount.root(ctx), "chunks")
             val bean = Bean.isBean(name)
@@ -116,7 +128,8 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
                 try {
                     val repair = !bean && select && p.getString("bleName", null) == name && p.contains("owner:$name") &&
                         (p.getString("bleAddress", null) != address || p.getBoolean("bleKicked", false))
-                    a.open(repair, media)
+                    if (!bean && media == null) a.prepareLink(repair, confirmErase = confirmErase)
+                    else a.open(repair, media)
                     if (media != null) a.locateRelease { Ownership.scan(ctx, name, address, clear = true) }
                     if (!a.managed && a.action in listOf("claim", "release")) a.commit()
                     else {
@@ -131,7 +144,11 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
                     }
                     if (a.action != "claim") {
                         if (select || bean && media == null && a.active()) {
-                            if (p.getString("bleName", null) != name) p.edit().remove("bleBoot").remove("bleModel").remove("bleFw").apply()
+                            if (p.getString("bleName", null) != name) {
+                                p.edit().remove("bleBoot").remove("bleBootAddress")
+                                    .remove("bleOtaTransport").remove("bleOtaTransportAddress")
+                                    .remove("bleModel").remove("bleFw").apply()
+                            }
                             a.select()
                         }
                         if (find == null && media == null && a.active())
@@ -148,7 +165,9 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
             p.edit().apply {
                 remove("bindPending").remove("bindForce")
                 if (pending) {
-                    remove("bleName").remove("bleAddress").remove("bleModel").remove("bleFw")
+                    remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleBootAddress")
+                        .remove("bleOtaTransport").remove("bleOtaTransportAddress")
+                        .remove("bleModel").remove("bleFw")
                     if (p.getString("source", null) == "ble") remove("source").putBoolean("active", false)
                 }
             }.apply()
@@ -157,7 +176,7 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
     private val account = checkNotNull(prefs.uploadTarget())
     private val session = login
     private val bearer = if (prefs.getBoolean("managedAuth", false))
-        checkNotNull(session?.takeIf { it.prefs === prefs }?.bearer) else account.token
+        session?.takeIf { it.prefs === prefs }?.bearer else account.token
     private val base = account.server.trimEnd('/')
     private val bean = Bean.isBean(name)
     private val common = JSONObject().put("ownership_version", 1).put("session_id", randomId())
@@ -177,11 +196,17 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
     @Volatile private var ended = false
     @Volatile var committed = false
         private set
-    val managed get() = issuer.isNotEmpty()
-    val action get() = if (legacy) "connect" else pending.op
-    val due get() = !legacy && left() <= 120000
+    private var discoveryOnly = false
+    private var repairLink = false
+    private var existingBond = false
+    private var confirmErase: (Long) -> Boolean = { false }
+    @Volatile var v2 = false
+        private set
+    val managed get() = v2 || issuer.isNotEmpty()
+    val action get() = if (legacy || v2 || discoveryOnly) "connect" else pending.op
+    val due get() = !v2 && !legacy && left() <= 120000
     val generation get() = if (legacy) "" else pin
-    val floor get() = if (legacy) 0L else prefs.getLong("floor:$pin", Long.MAX_VALUE)
+    val floor get() = if (legacy || v2) 0L else prefs.getLong("floor:$pin", Long.MAX_VALUE)
     fun left() = deadline - now()
     private fun current() = login === session && !ended && sameAccount() &&
         prefs.getString("server", null) == account.server && prefs.getString("token", null) == account.token
@@ -191,7 +216,7 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         val cleanup = path == "close" || path == "commit" && body?.optString("outcome") in listOf("cancelled", "uncertain")
         if (!cleanup) check(current())
         val req = Request.Builder().url("$base/api/" + if (body == null) "client-config" else "recorder-ownership/$path")
-            .header("Authorization", "Bearer $bearer").header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer ${checkNotNull(bearer)}").header("Cache-Control", "no-store")
         if (body != null) req.post(body.toString().toRequestBody("application/json".toMediaType()))
         return client.newCall(req.build()).execute().use {
             check(it.code == 200)
@@ -241,8 +266,20 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         if (!valid()) { close(); error("permission_denied") }
     }
 
+    // Discovery grants no business access. Do not contact the lease service until the
+    // characteristics distinguish an old LR or a previously enrolled v1 board.
+    fun prepareLink(repair: Boolean = false, oldBond: Boolean = false, confirmErase: (Long) -> Boolean = { false }) {
+        check(current() && !bean && Ble.fullName(name) && deadline == 0L)
+        if (flags >= 0 && flags and 32 != 0) store.edit().putBoolean("managed:$name", true).apply()
+        discoveryOnly = true
+        repairLink = repair
+        existingBond = oldBond
+        if (explicit) this.confirmErase = confirmErase
+        deadline = now() + 100_000
+    }
+
     fun open(repair: Boolean = false, media: String? = null, oldBond: Boolean = false) {
-        check(current() && (bean || Ble.fullName(name)))
+        check(current() && (bean || Ble.fullName(name) && !store.contains("v2:$name")))
         val config = call("config")
         val adv = !bean && flags >= 0 && flags and 32 != 0
         if (adv) store.edit().putBoolean("managed:$name", true).apply()
@@ -269,8 +306,7 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         val rights = cap.getJSONArray("permissions")
         permissions = (0 until rights.length()).map { rights.get(it) as String }.toSet()
         check(permissions.all { it == "use" || it == "manage" })
-        val versions = cap.getJSONArray("protocol_versions")
-        check(versions.length() == 0 || versions.length() == 1 && versions.get(0) == 1)
+        val versions = cap.protocols()
         refKey = "$instance:$name"
         val known = store.getString("ref:$refKey", null)
         if (repair) check(known != null)
@@ -291,7 +327,7 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         if (record.number("min_protocol") == 1L) {
             store.edit().putBoolean("managed:$name", true).apply()
             check(!bean && (flags < 0 || adv) && record.get("identity_level") == "verified" &&
-                versions.length() == 1 && base.startsWith("https://"))
+                1 in versions && base.startsWith("https://"))
             val hw = record.id("hardware_id")
             hw.binary(32)
             val key = cap.id("issuer_key")
@@ -325,11 +361,46 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
     }
 
     fun discover(auth: Boolean, secure: Boolean) {
+        check(valid())
         if (auth || secure) store.edit().putBoolean("managed:$name", true).apply()
-        check(valid() && auth == managed && secure == managed)
+        check(auth == secure)
+        if (discoveryOnly) {
+            val instance = store.getString("instance:$base", null)
+            val enrolled = instance != null && store.contains("hw:$instance:$name")
+            if (auth && !enrolled) {
+                check(instance == null || !store.contains("ref:$instance:$name"))
+                check(store.edit().putBoolean("v2:$name", true).commit())
+                v2 = true
+            } else {
+                check(auth || !store.contains("managed:$name"))
+                open(repairLink, oldBond = existingBond)
+            }
+            discoveryOnly = false
+        }
+        check(valid() && auth == managed)
     }
+
+    fun proveV2(send: (Int, ByteArray, Long) -> Unit, receive: (Long) -> ByteArray): Int {
+        check(valid() && v2 && !committed)
+        val cache = TenantCertStore(checkNotNull(certDir), store, client, account, prefs.getString("accountId", null), bearer, ::valid)
+        val auth = try { cache.obtain() } catch (_: Exception) {
+            throw TenantCertStore.Unavailable()
+        }
+        val outcome = auth.exchange({ check(valid()); now() }, send, receive, confirmErase)
+        check(valid())
+        // The mirror belongs to the anchor, not the phone certificate. Never erase pending uploads.
+        val key = "mirror:$name:${auth.anchor}"
+        val previous = prefs.getString(key, null)
+        pin = if (previous != null && outcome != 1 && outcome != 3) previous else "v2-" + randomId()
+        check(prefs.edit().putString(key, pin).commit())
+        check(valid())
+        deadline = Long.MAX_VALUE
+        committed = true
+        return outcome
+    }
+
     fun next(clear: Boolean) {
-        check(active() && !legacy && (!clear || !bean && owner && "manage" in permissions))
+        check(active() && !v2 && !legacy && (!clear || !bean && owner && "manage" in permissions))
         committed = false
         reserve(if (clear) "board_clear" else "renew")
     }
@@ -352,7 +423,7 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
             })
     }
     @Synchronized fun commit(result: ByteArray? = null) {
-        check(valid())
+        check(valid() && !v2 && !discoveryOnly)
         if (legacy) { committed = true; return }
         val p = pending
         check(managed == (result != null))
@@ -394,7 +465,7 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         waiting = true
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         handler.postDelayed({ if (dfu === this && waiting) finishDfu() }, 15000)
-        handler.postDelayed({ if (dfu === this) finishDfu() }, left())
+        handler.postDelayed({ if (dfu === this) finishDfu() }, if (v2) 300000L else left())
         true
     }
     fun close(wait: Boolean = false) {
