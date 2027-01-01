@@ -104,7 +104,14 @@ class ConnectionForm extends StatefulWidget {
   });
   final String initialServer;
   final String initialToken;
-  final Future<void> Function(String, String, {String? serverId}) onConnect;
+  final Future<void> Function(
+    String server,
+    String token, {
+    String? serverId,
+    String? instanceId,
+    String? serverVerifyPub,
+    String? queueOwner,
+  }) onConnect;
 
   @override
   State<ConnectionForm> createState() => _ConnectionFormState();
@@ -140,7 +147,7 @@ class _ConnectionFormState extends State<ConnectionForm> {
     FocusScope.of(context).unfocus();
     setState(() => busy = true);
     try {
-      final value = await showDialog<String>(
+      final value = await showDialog<PairResult>(
         context: context,
         barrierDismissible: false,
         builder: (_) => _PairDialog(item),
@@ -148,7 +155,14 @@ class _ConnectionFormState extends State<ConnectionForm> {
       if (value != null &&
           mounted &&
           ModalRoute.of(context)?.isCurrent == true) {
-        await widget.onConnect(item.url, value, serverId: item.id);
+        await widget.onConnect(
+          item.url,
+          value.token,
+          serverId: value.serverId ?? item.id,
+          instanceId: value.instanceId,
+          serverVerifyPub: value.serverVerifyPub,
+          queueOwner: value.queueOwner,
+        );
       }
     } finally {
       if (mounted) setState(() => busy = false);
@@ -329,7 +343,7 @@ class _PairDialogState extends State<_PairDialog> {
     try {
       final version = await Recorder.version();
       if (!active()) return;
-      final value = await pairWith(
+      final value = await pairWithDetails(
         widget.server,
         version: version,
         active: active,

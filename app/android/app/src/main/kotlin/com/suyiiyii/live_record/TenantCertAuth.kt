@@ -9,6 +9,24 @@ import java.security.MessageDigest
 
 internal fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
 
+/** Verify an unpadded base64url Ed25519 signature over [message] using [pubB64] (RFC 8032). */
+internal fun verifyServerEd25519(pubB64: String?, sigB64: String?, message: String?): Boolean {
+    if (pubB64.isNullOrBlank() || sigB64.isNullOrBlank() || message == null) return false
+    return try {
+        val dec = java.util.Base64.getUrlDecoder()
+        val enc = java.util.Base64.getUrlEncoder().withoutPadding()
+        val pub = dec.decode(pubB64)
+        val sig = dec.decode(sigB64)
+        if (pub.size != 32 || sig.size != 64) return false
+        if (enc.encodeToString(pub) != pubB64 || enc.encodeToString(sig) != sigB64) return false
+        TenantCertAuth.validatePublicKey(pub)
+        Ed25519Verify(pub).verify(sig, message.toByteArray(Charsets.UTF_8))
+        true
+    } catch (_: Exception) {
+        false
+    }
+}
+
 /** A verified phone credential. Per-link challenges and proofs never leave exchange(). */
 internal class TenantCertAuth private constructor(
     private val signer: Ed25519Sign, private val cert: ByteArray, val anchor: String,
@@ -23,6 +41,8 @@ internal class TenantCertAuth private constructor(
         // signature. Only public data enters BigInteger, never the phone seed.
         private val p = BigInteger.ONE.shiftLeft(255) - 19.toBigInteger()
         private val d = (-121665).toBigInteger() * 121666.toBigInteger().modInverse(p)
+        internal fun validatePublicKey(root: ByteArray) = checkRoot(root)
+
         private fun checkRoot(root: ByteArray) {
             val y = BigInteger(1, root.reversedArray()).clearBit(255)
             require(y > BigInteger.ONE && y < p - BigInteger.ONE)

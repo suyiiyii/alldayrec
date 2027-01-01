@@ -35,9 +35,13 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
     @Volatile var error: String? = null
     /** Wall-clock start (ms) of the currently open, unflushed `.part` piece (0 when no piece is open). */
     @Volatile var activePieceStartMs: Long = 0L
+    @Volatile private var sealRequested = false
     private var thread: Thread? = null
     private val sr = 16000
     val input = MicInput(sr)
+
+    /** Seals the currently open `.part` file on the next frame boundary without stopping recording. */
+    fun requestSeal() { sealRequested = true }
 
     // the piece being written; only the slicer thread touches these
     private var format: MediaFormat? = null
@@ -66,8 +70,11 @@ class Slicer(private val dir: File, @Volatile var fgS: Int, @Volatile var bgS: I
      *  as on iOS. */
     private fun write(buf: ByteBuffer, offset: Int, size: Int, flags: Int, wallMs: Long, ptsUs: Long) {
         val state = sliceS()
-        if (muxer != null && (ptsUs - fileStartUs >= fileSlice * 1_000_000L ||
-                (state < fileSlice && ptsUs - fileStartUs >= state * 1_000_000L))) closeFile()
+        if (muxer != null && (sealRequested || ptsUs - fileStartUs >= fileSlice * 1_000_000L ||
+                (state < fileSlice && ptsUs - fileStartUs >= state * 1_000_000L))) {
+            sealRequested = false
+            closeFile()
+        }
         if (muxer == null) {
             val pieceStart = wallMs + ptsUs / 1000
             part = File(dir, piecePartName(pieceStart, captureGainDb))

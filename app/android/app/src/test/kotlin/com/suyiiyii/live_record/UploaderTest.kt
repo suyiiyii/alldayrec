@@ -263,7 +263,7 @@ class UploaderTest {
         assertEquals(A.REFUSED, a(404, null))
         assertEquals(A.REFUSED, a(413, null))
         assertEquals(A.AUTH, a(401, """{"detail":"could not decode"}"""))
-        assertEquals(A.AUTH, a(403, null))
+        assertEquals(A.FORBIDDEN, a(403, null))
         for (c in listOf(0, 204, 302, 408, 429, 500, 502, 503)) assertEquals("$c", A.RETRY, a(c, null))
     }
 
@@ -323,5 +323,290 @@ class UploaderTest {
             assertEquals(64L, File(dir, "rejected/1000.ogg").length())
             assertEquals(0L, up.haltedAt)
         } finally { up.running = false; up.join(3000); http.close(); dir.deleteRecursively() }
+    }
+
+    @Test fun unauthorized401KeepsThreePiecesAndEndThenResumesChronologicallyAfterNewToken() {
+        val dir = tmp.newFolder()
+        val extraDir = tmp.newFolder()
+        // 3 offline pieces in primary + 1 historical piece in secondary queue + end:phone
+        for (start in listOf(10_000L, 20_000L, 30_000L)) {
+            File(dir, "$start.ogg").writeBytes(ByteArray(48))
+        }
+        File(extraDir, "5000.ogg").writeBytes(ByteArray(48))
+        val kv = java.util.concurrent.ConcurrentHashMap<String, Any>(mapOf("end:" to 35_000L))
+        lateinit var edit: SharedPreferences.Editor
+        edit = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences.Editor::class.java)) { _, m, a ->
+            when (m.name) {
+                "putLong", "putString", "putBoolean", "putInt" -> { kv[a[0] as String] = a[1]; edit }
+                "remove" -> { kv.remove(a[0] as String); edit }
+                "commit" -> true
+                else -> edit
+            }
+        } as SharedPreferences.Editor
+        val prefs = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
+            when (m.name) {
+                "getAll" -> kv.toMap()
+                "getLong", "getString", "getBoolean", "getInt" -> kv[a[0] as String] ?: a[1]
+                "contains" -> kv.containsKey(a[0] as String)
+                "edit" -> edit
+                else -> null
+            }
+        } as SharedPreferences
+        val emptyExtraPrefs = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
+            when (m.name) { "getAll" -> emptyMap<String, Any>(); "edit" -> edit; else -> null }
+        } as SharedPreferences
+
+        val drainedScopes = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val got = LinkedBlockingQueue<String>()
+        val http = ServerSocket(0)
+        Thread {
+            while (!http.isClosed) try { http.accept().use { c ->
+                val r = c.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                val path = r.readLine().split(" ")[1]
+                var auth = ""
+                var len = 0
+                generateSequence { r.readLine() }.takeWhile { it.isNotEmpty() }.forEach { line ->
+                    if (line.startsWith("Authorization:", true)) auth = line.substringAfter(":").trim()
+                    if (line.startsWith("Content-Length:", true)) len = line.substringAfter(":").trim().toInt()
+                }
+                repeat(len) { r.read() }
+                val code = if (auth == "Bearer new-token") 200 else 401
+                got += "$code $auth $path"
+                val body = if (code == 200) """{"seconds":1.0}""" else """{"detail":"unauthorized"}"""
+                c.getOutputStream().write("HTTP/1.1 $code X\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray())
+            } } catch (_: Exception) {}
+        }.start()
+
+        val up = Uploader(
+            prefs, dir, "http://127.0.0.1:${http.localPort}", "revoked-token", "phone", null,
+            extraQueues = { if ("extra-1" in drainedScopes) emptyList() else listOf(Triple("extra-1", extraDir, emptyExtraPrefs)) },
+            onExtraDrained = { drainedScopes += it },
+        ).apply { start() }
+        try {
+            // 1. Revoked token hits 401 -> paused with all 3 primary + 1 extra pieces and end: preserved
+            val first = got.poll(5, TimeUnit.SECONDS)
+            assertTrue("expected 401 with revoked token, got $first", first?.startsWith("401 Bearer revoked-token ") == true)
+            assertEquals(null, got.poll(1, TimeUnit.SECONDS))
+            assertTrue(up.haltedAt > 0)
+            assertEquals("uploadUnauthorized", up.note?.get("code"))
+            assertEquals(4, up.note?.get("pending"))
+            assertEquals("auth", kv["haltedReason"])
+            assertEquals(3, Uploader.queue(dir).size)
+            assertEquals(1, Uploader.queue(extraDir).size)
+            assertEquals(35_000L, kv["end:"])
+
+            // 2. Same account re-logs in with new token -> immediately resumes and drains all pieces + end:
+            up.refresh(UploadTarget.from("http://127.0.0.1:${http.localPort}", "new-token"))
+            val received = List(5) { got.poll(5, TimeUnit.SECONDS) }
+            assertEquals(
+                listOf(
+                    "200 Bearer new-token /api/chunks?device=phone&start=10000&capture_gain_db=0",
+                    "200 Bearer new-token /api/chunks?device=phone&start=20000&capture_gain_db=0",
+                    "200 Bearer new-token /api/chunks?device=phone&start=30000&capture_gain_db=0",
+                    "200 Bearer new-token /api/chunks/end?device=phone&t=35000",
+                    "200 Bearer new-token /api/chunks?device=phone&start=5000&capture_gain_db=0",
+                ),
+                received,
+            )
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while ((Uploader.queue(dir).isNotEmpty() || Uploader.queue(extraDir).isNotEmpty() || "extra-1" !in drainedScopes) && System.nanoTime() < deadline) {
+                Thread.sleep(50)
+            }
+            assertTrue(Uploader.queue(dir).isEmpty())
+            assertTrue(Uploader.queue(extraDir).isEmpty())
+            assertEquals(listOf("extra-1"), drainedScopes.toList())
+            assertEquals(null, kv["end:"])
+            assertEquals(0L, up.haltedAt)
+        } finally { up.retire(); up.join(3000); http.close(); dir.deleteRecursively(); extraDir.deleteRecursively() }
+    }
+
+    @Test fun staleGenerationReplyCannotDeleteNewSessionFileOrOverwriteState() {
+        val dir = tmp.newFolder()
+        val piece = File(dir, "1000.ogg").apply { writeBytes(ByteArray(32)) }
+        val kv = java.util.concurrent.ConcurrentHashMap<String, Any>()
+        lateinit var edit: SharedPreferences.Editor
+        edit = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences.Editor::class.java)) { _, m, a ->
+            when (m.name) {
+                "putLong", "putString", "putBoolean", "putInt" -> { kv[a[0] as String] = a[1]; edit }
+                "remove" -> { kv.remove(a[0] as String); edit }
+                "commit" -> true
+                else -> edit
+            }
+        } as SharedPreferences.Editor
+        val prefs = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
+            when (m.name) {
+                "getAll" -> kv.toMap()
+                "getLong", "getString", "getBoolean", "getInt" -> kv[a[0] as String] ?: a[1]
+                "contains" -> kv.containsKey(a[0] as String)
+                "edit" -> edit
+                else -> null
+            }
+        } as SharedPreferences
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val http = ServerSocket(0)
+        Thread {
+            try { http.accept().use { c ->
+                val r = c.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                r.readLine()
+                var len = 0
+                generateSequence { r.readLine() }.takeWhile { it.isNotEmpty() }.forEach { line ->
+                    if (line.startsWith("Content-Length:", true)) len = line.substringAfter(":").trim().toInt()
+                }
+                repeat(len) { r.read() }
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                c.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"seconds\":1.0}".toByteArray())
+            } } catch (_: Exception) {}
+        }.start()
+
+        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "same-token", "phone", null).apply { start() }
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            // Advance generation with the EXACT same server/token (simulating A -> B -> A or credential refresh),
+            // then pause for switch so the new generation doesn't start a second upload yet.
+            up.pauseForSwitch()
+            up.refresh(UploadTarget.from("http://127.0.0.1:${http.localPort}", "same-token"))
+            up.pauseForSwitch()
+            release.countDown()
+            Thread.sleep(300)
+            // Stale 200 OK from old generation MUST NOT delete the piece or increment sent!
+            assertTrue("stale reply must not delete piece", piece.exists())
+            assertEquals(0, up.sent)
+        } finally { up.retire(); release.countDown(); up.join(3000); http.close(); dir.deleteRecursively() }
+    }
+
+    @Test fun identityMismatchPauseAndEndEvent401HaltWithoutRetryLoop() {
+        val dir = tmp.newFolder()
+        val piece = File(dir, "1000.ogg").apply { writeBytes(ByteArray(32)) }
+        val kv = java.util.concurrent.ConcurrentHashMap<String, Any>()
+        lateinit var edit: SharedPreferences.Editor
+        edit = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences.Editor::class.java)) { _, m, a ->
+            when (m.name) {
+                "putLong", "putString", "putBoolean", "putInt" -> { kv[a[0] as String] = a[1]; edit }
+                "remove" -> { kv.remove(a[0] as String); edit }
+                "commit" -> true
+                else -> edit
+            }
+        } as SharedPreferences.Editor
+        val prefs = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
+            when (m.name) {
+                "getAll" -> kv.toMap()
+                "getLong", "getString", "getBoolean", "getInt" -> kv[a[0] as String] ?: a[1]
+                "contains" -> kv.containsKey(a[0] as String)
+                "edit" -> edit
+                else -> null
+            }
+        } as SharedPreferences
+        val hits = LinkedBlockingQueue<String>()
+        val http = ServerSocket(0)
+        Thread {
+            while (!http.isClosed) try { http.accept().use { c ->
+                val r = c.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                val line = r.readLine() ?: return@use
+                var len = 0
+                generateSequence { r.readLine() }.takeWhile { it.isNotEmpty() }.forEach {
+                    if (it.startsWith("Content-Length:", true)) len = it.substringAfter(":").trim().toInt()
+                }
+                repeat(len) { r.read() }
+                hits += line
+                c.getOutputStream().write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".toByteArray())
+            } } catch (_: Exception) {}
+        }.start()
+
+        // 1. Persisted identityChanged halt pauses uploader immediately: 0 requests sent, piece kept, refresh(clearHalt=false) keeps pause.
+        kv["haltedAt"] = System.currentTimeMillis()
+        kv["haltedReason"] = "identityChanged"
+        val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "tok", "phone", null).apply { start() }
+        try {
+            assertEquals("identityChanged must send 0 uploads", null, hits.poll(800, TimeUnit.MILLISECONDS))
+            assertTrue(piece.exists())
+            assertEquals("uploadIdentityChanged", up.note?.get("code"))
+            // Hardware sync refresh(clearHalt = false) must NOT wipe the halt.
+            up.refresh(UploadTarget.from("http://127.0.0.1:${http.localPort}", "tok"), clearHalt = false)
+            assertEquals("clearHalt=false must stay paused", null, hits.poll(600, TimeUnit.MILLISECONDS))
+            assertTrue(up.haltedAt > 0L)
+
+            // 2. end: event receiving HTTP 401 halts as uploadUnauthorized (NOT endFailed) with no retry loop.
+            piece.delete()
+            kv["end:"] = 2000L
+            up.retryNow()
+            val endReq = hits.poll(5, TimeUnit.SECONDS)
+            assertTrue("expected /api/chunks/end, got $endReq", endReq?.contains("/api/chunks/end") == true)
+            assertEquals("401 on end: must halt instead of retrying", null, hits.poll(800, TimeUnit.MILLISECONDS))
+            assertEquals("uploadUnauthorized", up.note?.get("code"))
+            assertEquals("auth", kv["haltedReason"])
+            assertEquals(2000L, kv["end:"])
+
+            // 3. queueOrNull returns null on non-directory I/O path so unreadable queues are never marked drained.
+            val regularFile = File(tmp.root, "not-a-dir").apply { writeText("x") }
+            assertEquals(null, Uploader.queueOrNull(regularFile))
+            assertEquals(emptyList<File>(), Uploader.queueOrNull(File(tmp.root, "absent-dir")))
+        } finally { up.retire(); up.join(3000); http.close(); dir.deleteRecursively() }
+    }
+
+    @Test fun inFlight200AndRefusedRepliesCannotClearOrDowngradeIdentityChangedPause() {
+        for (lateStatus in listOf("200 OK", "400 Bad Request")) {
+            val dir = tmp.newFolder()
+            val p1 = File(dir, "1000.ogg").apply { writeBytes(ByteArray(32)) }
+            val p2 = File(dir, "5000.ogg").apply { writeBytes(ByteArray(32)) }
+            val kv = java.util.concurrent.ConcurrentHashMap<String, Any>()
+            lateinit var edit: SharedPreferences.Editor
+            edit = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences.Editor::class.java)) { _, m, a ->
+                when (m.name) {
+                    "putLong", "putString", "putBoolean", "putInt" -> { kv[a[0] as String] = a[1]; edit }
+                    "remove" -> { kv.remove(a[0] as String); edit }
+                    "commit" -> true
+                    else -> edit
+                }
+            } as SharedPreferences.Editor
+            val prefs = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
+                when (m.name) {
+                    "getAll" -> kv.toMap()
+                    "getLong", "getString", "getBoolean", "getInt" -> kv[a[0] as String] ?: a[1]
+                    "contains" -> kv.containsKey(a[0] as String)
+                    "edit" -> edit
+                    else -> null
+                }
+            } as SharedPreferences
+            val entered = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val reqCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val http = ServerSocket(0)
+            Thread {
+                while (!http.isClosed) try { http.accept().use { c ->
+                    val r = c.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                    r.readLine() ?: return@use
+                    var len = 0
+                    generateSequence { r.readLine() }.takeWhile { it.isNotEmpty() }.forEach {
+                        if (it.startsWith("Content-Length:", true)) len = it.substringAfter(":").trim().toInt()
+                    }
+                    repeat(len) { r.read() }
+                    reqCount.incrementAndGet()
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    val body = if (lateStatus.startsWith("200")) "{\"seconds\":1.0}" else "{\"detail\":\"bad\"}"
+                    c.getOutputStream().write("HTTP/1.1 $lateStatus\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray())
+                } } catch (_: Exception) {}
+            }.start()
+
+            val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "tok", "phone", null).apply { start() }
+            try {
+                assertTrue("request should enter server ($lateStatus)", entered.await(5, TimeUnit.SECONDS))
+                // Identity mismatch pauses uploads while request #1 is still in flight.
+                up.pauseForReason("identityChanged")
+                release.countDown()
+                Thread.sleep(600)
+                // Late 200 or 400 refused MUST NOT clear or downgrade identityChanged, delete files, or send batch #2.
+                assertTrue("must stay halted ($lateStatus)", up.haltedAt > 0L)
+                assertEquals("identityChanged", up.haltedReason)
+                assertEquals("identityChanged", kv["haltedReason"])
+                assertEquals("uploadIdentityChanged", up.note?.get("code"))
+                assertTrue("p1 must stay queued ($lateStatus)", p1.exists())
+                assertTrue("p2 must stay queued ($lateStatus)", p2.exists())
+                assertEquals("sent must stay 0 ($lateStatus)", 0, up.sent)
+                assertEquals("must not send second batch before re-login ($lateStatus)", 1, reqCount.get())
+            } finally { up.retire(); release.countDown(); up.join(3000); http.close(); dir.deleteRecursively() }
+        }
     }
 }

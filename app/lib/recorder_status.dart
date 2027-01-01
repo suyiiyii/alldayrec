@@ -602,9 +602,15 @@ String nativeText(BuildContext context, Object? v, {bool managed = false}) {
     'beanWifiFailed' => l.beanWifiFailed(detail),
     'rejected' => l.noteRejected,
     'uploadFailed' => l.noteUploadFailed(detail),
-    'uploadRefused' => l.noteUploadRefused(detail),
-    'uploadUnauthorized' => managed ? l.noteUploadUnauthorizedManaged(detail) : l.noteUploadUnauthorized(detail),
-    'endFailed' => l.noteEndFailed(detail),
+    'uploadRefused' => l.noteUploadRefused,
+    'uploadForbidden' => l.noteUploadForbidden,
+    'uploadIdentityChanged' => l.identityChangedBanner,
+    'uploadUnauthorized' => managed ? l.noteUploadUnauthorizedManaged : l.noteUploadUnauthorized,
+    'endFailed' => detail.contains('401')
+        ? (managed ? l.noteUploadUnauthorizedManaged : l.noteUploadUnauthorized)
+        : detail.contains('403')
+            ? l.noteUploadForbidden
+            : l.noteEndFailed(detail),
     'archiveFailed' => l.noteArchiveFailed(detail),
     'killed' => l.noteKilled(v['count']),
     'interrupted' => l.micInterrupted(time('at')),
@@ -657,6 +663,88 @@ String nativeText(BuildContext context, Object? v, {bool managed = false}) {
     'deviceLimitReached' => l.deviceLimitReached(v['max'] ?? 3),
     final code => detail.isNotEmpty ? detail : '$code',  // iOS's start: the system's message
   };
+}
+
+/// Calm plain-language banner shown when uploads are paused due to expired sign-in or server identity change.
+/// Exposes a single primary action ("重新登录" / "Sign in again") and an optional secondary link to view pending recordings.
+class UploadAuthPausedBanner extends StatelessWidget {
+  final Map status;
+  final bool identityMismatch;
+  final VoidCallback onReSignIn;
+  final VoidCallback? onViewPending;
+
+  const UploadAuthPausedBanner({
+    super.key,
+    required this.status,
+    required this.onReSignIn,
+    this.identityMismatch = false,
+    this.onViewPending,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final note = status['note'];
+    final noteCode = note is Map ? note['code'] as String? : null;
+    final authPaused = noteCode == 'uploadUnauthorized';
+    final mismatch = identityMismatch || noteCode == 'uploadIdentityChanged';
+    if (!authPaused && !mismatch) return const SizedBox.shrink();
+    final l = AppLocalizations.of(context);
+    final cs = Theme.of(context).colorScheme;
+    final notePending = note is Map ? (note['pending'] as num?)?.toInt() ?? 0 : 0;
+    final statusPending = (status['pending'] as num?)?.toInt() ?? 0;
+    final pending = statusPending > 0 ? statusPending : notePending;
+    final text = mismatch ? l.identityChangedBanner : l.noteUploadUnauthorized;
+    return Material(
+      key: const Key('upload_auth_paused_banner'),
+      color: cs.errorContainer,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Icon(Icons.cloud_off_rounded, color: cs.onErrorContainer, size: 20),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    text,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(color: cs.onErrorContainer),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              alignment: WrapAlignment.end,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                if (pending > 0 && onViewPending != null)
+                  TextButton(
+                    key: const Key('upload_auth_view_pending'),
+                    onPressed: onViewPending,
+                    style: TextButton.styleFrom(foregroundColor: cs.onErrorContainer),
+                    child: Text(l.viewPendingAction),
+                  ),
+                FilledButton.tonal(
+                  key: const Key('upload_auth_resign_in'),
+                  onPressed: onReSignIn,
+                  child: Text(l.reSignInAction),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 /// A native call's error in words: its code and values (details), or the system's message.

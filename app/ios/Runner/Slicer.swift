@@ -29,6 +29,7 @@ final class Slicer {
   private var inputLevel = MicInput() // owned by q
   @Shared private(set) var micQuietMs = 0
   private var anchorMs: Int64 = 0, fileSlice = 0
+  private var sealRequested = false  // q: seal open piece cleanly on next write boundary
   private var gapFrom: Int64?  // main: the system stopped the recording at this time and it has not resumed yet
   private var observers: [NSObjectProtocol] = []
   private var resumeRetry = MicResumeRetry()  // main: bounded foreground backoff retries after transient route errors
@@ -50,6 +51,9 @@ final class Slicer {
   func sliceS() -> Int { foreground ? fgS : bgS }
 
   func setSlices(fg: Int, bg: Int) { q.async { self.fgS = fg; self.bgS = bg } }
+
+  /// Seals the currently open `.part.ogg` piece on the next audio callback without stopping recording.
+  func requestSeal() { q.async { self.sealRequested = true } }
 
   func setForeground(_ on: Bool) {
     foreground = on
@@ -250,6 +254,7 @@ final class Slicer {
         fileSlice = sliceS()
         return dir.appendingPathComponent(String(format: "%lld_g%g.part.ogg", anchorMs + first * 1000 / Int64(OpusPieces.rate), Double(captureGainDb)))
       }, full: { [unowned self] n in  // the slice length is up, or the state changed to a shorter slice that is already over
+        if sealRequested { sealRequested = false; return true }
         let sr = Int64(OpusPieces.rate), state = sliceS()
         return n >= Int64(fileSlice) * sr || (state < fileSlice && n >= Int64(state) * sr)
       }, closed: { [unowned self] url, _, n in  // <start>_g<dB>.part.ogg becomes <start>_g<dB>_<n>.ogg (Store.piece)

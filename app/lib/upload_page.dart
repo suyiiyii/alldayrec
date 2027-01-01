@@ -13,7 +13,8 @@ import 'settings.dart';
 /// The phone's upload queue (from the native side's status) and how far the server has got with this device's audio.
 class UploadPage extends StatefulWidget {
   final Settings settings;
-  const UploadPage({super.key, required this.settings});
+  final VoidCallback? onReSignIn;
+  const UploadPage({super.key, required this.settings, this.onReSignIn});
   @override
   State<UploadPage> createState() => _UploadPageState();
 }
@@ -76,14 +77,24 @@ class _UploadPageState extends State<UploadPage> {
     final t = Theme.of(context), cs = t.colorScheme, srv = server, l = AppLocalizations.of(context);
     final pending = (st['pending'] ?? 0) as int, bytes = (st['pendingBytes'] ?? 0) as num;
     final backlog = shouldShowPendingBacklog(st);  // else the one or two on their way: the tile stays calm
-    final running = st['running'] == true, uploading = st['uploading'] == true;
-    final (String chip, Color chipColor, IconData chipIcon) = running
-        ? (l.recordingUploading, Colors.red.shade600, Icons.fiber_manual_record_rounded)
-        : uploading
-            ? (l.uploading, cs.tertiary, Icons.cloud_upload_rounded)
-            : pending > 0
-                ? (l.waitingToUpload, Colors.orange.shade700, Icons.schedule_rounded)
-                : (l.allUploaded, Colors.green.shade600, Icons.cloud_done_rounded);
+    final noteCode = st['note'] is Map ? (st['note'] as Map)['code'] as String? : null;
+    final uploadPaused = st['uploadPaused'] == true ||
+        ((st['uploadHaltedAt'] as num?)?.toInt() ?? 0) > 0 ||
+        const {'uploadUnauthorized', 'uploadForbidden', 'uploadRefused', 'uploadIdentityChanged'}.contains(noteCode);
+    final running = st['running'] == true;
+    final uploading = st['uploading'] == true && !uploadPaused;
+    final needsReSignIn = noteCode == 'uploadUnauthorized' || noteCode == 'uploadIdentityChanged';
+    final (String chip, Color chipColor, IconData chipIcon) = running && uploadPaused
+        ? (l.recordingUploadsPaused, Colors.orange.shade700, Icons.pause_circle_rounded)
+        : running
+            ? (l.recordingUploading, Colors.red.shade600, Icons.fiber_manual_record_rounded)
+            : uploadPaused
+                ? (l.uploadsPausedChip, Colors.orange.shade700, Icons.pause_circle_rounded)
+                : uploading
+                    ? (l.uploading, cs.tertiary, Icons.cloud_upload_rounded)
+                    : pending > 0
+                        ? (l.waitingToUpload, Colors.orange.shade700, Icons.schedule_rounded)
+                        : (l.allUploaded, Colors.green.shade600, Icons.cloud_done_rounded);
     final left = (srv?['left_s'] ?? 0) as num, eta = srv?['eta_s'] as num?, hold = srv?['hold'];
     final backlogKb = (srv?['hw'] as Map?)?['backlog_kb'] as num?, backlogEta = (srv?['hw'] as Map?)?['backlog_eta_s'] as num?;
     final caughtUp = left < 30;
@@ -113,11 +124,30 @@ class _UploadPageState extends State<UploadPage> {
           Card.filled(
             margin: const EdgeInsets.only(top: 12),
             color: cs.errorContainer,
-            child: ListTile(
-                leading: Icon(Icons.error_outline_rounded, color: cs.onErrorContainer),
-                title: Text(nativeText(context, st['note'], managed: widget.settings.authMode == 'managed'), style: TextStyle(color: cs.onErrorContainer))),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ListTile(
+                      leading: Icon(Icons.error_outline_rounded, color: cs.onErrorContainer),
+                      title: Text(nativeText(context, st['note'], managed: widget.settings.authMode == 'managed'),
+                          style: TextStyle(color: cs.onErrorContainer))),
+                  if (needsReSignIn && widget.onReSignIn != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                      child: FilledButton.icon(
+                        key: const Key('upload_page_resign_in'),
+                        onPressed: widget.onReSignIn,
+                        icon: const Icon(Icons.login_rounded),
+                        label: Text(l.reSignInAction),
+                      ),
+                    ),
+                ],
+              ),
+            ),
           ),
-        if (pending > 0 && !running && !uploading)
+        if (pending > 0 && !running && !uploading && !uploadPaused)
           Padding(
               padding: const EdgeInsets.only(top: 12),
               child: !widget.settings.hasUploadCredentials ? Text(l.uploadsPaused) : FilledButton.icon(onPressed: Recorder.upload, icon: const Icon(Icons.cloud_upload_rounded), label: Text(l.uploadNow))),

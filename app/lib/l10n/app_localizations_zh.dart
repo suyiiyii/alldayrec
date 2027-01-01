@@ -544,6 +544,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get recordingUploading => '录音中，边录边传';
 
   @override
+  String get recordingUploadsPaused => '录音中，上传已暂停';
+
+  @override
+  String get uploadsPausedChip => '上传已暂停';
+
+  @override
   String get uploading => '正在上传';
 
   @override
@@ -1498,19 +1504,37 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String noteUploadRefused(Object detail) {
-    return '上传被拒绝（$detail），已暂停；没传的录音留在手机上。检查服务器地址，保存设置后马上重试，否则 30 分钟后自动再试';
-  }
+  String get noteUploadRefused =>
+      '服务器暂时拒绝了上传，已暂停；未上传的录音仍保存在手机上。检查服务器地址并保存后立即重试';
 
   @override
-  String noteUploadUnauthorized(Object detail) {
-    return '上传被拒绝（$detail）：登录已失效。在「我的 › 账号」重新扫码连接后马上重试；没传的录音留在手机上';
-  }
+  String get noteUploadForbidden => '当前账号没有上传权限，上传已暂停；未上传的录音仍保存在手机上';
 
   @override
-  String noteUploadUnauthorizedManaged(Object detail) {
-    return '上传被拒绝（$detail）：登录已失效。在「我的 › 账号」退出，重新登录后马上重试；没传的录音留在手机上';
-  }
+  String get noteUploadUnauthorized => '上传已暂停，未上传的录音仍保存在手机上。请重新登录原账号后继续上传。';
+
+  @override
+  String get noteUploadUnauthorizedManaged =>
+      '上传已暂停，未上传的录音仍保存在手机上。请重新登录原账号后继续上传。';
+
+  @override
+  String get reSignInAction => '重新登录';
+
+  @override
+  String get viewPendingAction => '查看待传';
+
+  @override
+  String get identityChangedBanner =>
+      '当前连接的服务器账号发生变化，上传已暂停，未上传的录音仍保存在手机上。请重新登录确认';
+
+  @override
+  String get reSignInInvalidCredential => '登录验证未通过，请重新扫码或核对连接信息；未上传的录音仍保存在手机上';
+
+  @override
+  String get reSignInForbidden => '这个账号没有上传权限，当前连接未更改；未上传的录音仍保存在手机上';
+
+  @override
+  String get reSignInRetryLater => '暂时无法验证登录，请稍后重试；未上传的录音仍保存在手机上';
 
   @override
   String noteEndFailed(Object detail) {

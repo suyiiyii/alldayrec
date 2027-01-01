@@ -500,16 +500,30 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       webPerf.configure(server: s.server, auth: s.token);
       await webPerf.loadCached();
       if (!mounted || !identical(installed, _installedAdapter)) return;
+      final pendingSwitch = await PendingCredentialSwitch.read();
+      PendingSwitchOutcome? switchOutcome;
+      if (pendingSwitch != null && mode == AuthMode.selfHosted) {
+        final prefsForRecovery = await SharedPreferences.getInstance();
+        switchOutcome = await pendingSwitch.reconcile(s, prefsForRecovery);
+        if (!mounted || !identical(installed, _installedAdapter)) return;
+      }
       if (!validServer(s.server) || s.token.trim().isEmpty) {
         s.glance = false;
         s.glanceOwner = null;
         await _homeWidget.freezeAndClear();
-        final previous = await Recorder.status();
-        if (mounted && (previous['running'] == true || previous['micRecovery'] != null)) await _stop();
-        await Recorder.account('', '', uploadToken: '', pollTalk: false);
-        await Recorder.glance(false, pollTalk: false);
-        await Recorder.clearLiveSummary();
-        unawaited(LiveSummaryPushBridge.instance.notifyAccountCleared());
+        if (switchOutcome == PendingSwitchOutcome.missingToken) {
+          // Interrupted mid-server-change after removing old token: keep native queue paused safely AND
+          // retain PendingCredentialSwitch across consecutive cold starts until explicit sign-in or sign-out.
+          await Recorder.pauseUpload(reason: 'auth');
+          await Recorder.resumeSwitch();
+        } else {
+          final previous = await Recorder.status();
+          if (mounted && (previous['running'] == true || previous['micRecovery'] != null)) await _stop();
+          await Recorder.account('', '', uploadToken: '', pollTalk: false);
+          await Recorder.glance(false, pollTalk: false);
+          await Recorder.clearLiveSummary();
+          unawaited(LiveSummaryPushBridge.instance.notifyAccountCleared());
+        }
       } else {
         final restoredSession = mode == AuthMode.managed
             ? installed.currentSession
@@ -520,8 +534,21 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         if (!mounted || !identical(installed, _installedAdapter)) return;
         _sessions.bind(restoredSession);
         final generation = _sessionGen;
-        // A cold start can follow a kill between saving credentials and selecting the native queue.
-        await _sessions.syncRecorder(s);
+        if (switchOutcome == PendingSwitchOutcome.mismatched) {
+          // Token digest matches neither previous nor target switch entry: keep uploads safely paused
+          // and preserve the recovery marker until the user explicitly signs in again to confirm.
+          _identityMismatch = true;
+          await Recorder.pauseUpload(reason: 'identityChanged');
+          await _sessions.syncRecorder(s, clearHalt: false);
+        } else {
+          // A cold start can follow a kill between saving credentials and selecting the native queue.
+          // Rebind native with the fully reconciled state BEFORE clearing PendingCredentialSwitch or resuming uploads.
+          await _sessions.syncRecorder(s, clearHalt: switchOutcome == PendingSwitchOutcome.restoredTarget);
+          if (pendingSwitch != null) {
+            await PendingCredentialSwitch.clear();
+            await Recorder.resumeSwitch();
+          }
+        }
         await Recorder.setSource(s.source, restore: true);
         await _homeWidget.activateSession(ownerKey);
         await _syncLiveSummaryAndTokens(s, generation, forceClear: true);
@@ -565,7 +592,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (!mounted || generation != _sessionGen) return;
       // uploading does not wait for recording: pieces left over (a stop, a kill, a lost network) go now. Not in a store
       // build: its data-sync service must be one the person starts (Play's foreground-service rules), 上传's 立即上传
-      if (!store && s['running'] != true && s['uploading'] != true && (s['pending'] ?? 0) > 0 && _signedIn && settings?.hasUploadCredentials == true) {
+      final statusNoteCode = s['note'] is Map ? (s['note'] as Map)['code'] as String? : null;
+      final uploadPaused = s['uploadPaused'] == true ||
+          ((s['uploadHaltedAt'] as num?)?.toInt() ?? 0) > 0 ||
+          const {'uploadUnauthorized', 'uploadForbidden', 'uploadRefused', 'uploadIdentityChanged'}.contains(statusNoteCode);
+      if (!store && !uploadPaused && s['running'] != true && s['uploading'] != true && (s['pending'] ?? 0) > 0 && _signedIn && settings?.hasUploadCredentials == true) {
         await Recorder.upload();
         if (!mounted || generation != _sessionGen) return;
       }
@@ -736,6 +767,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   bool _knowsView(String view) => _webViews.$1 == _sessionGen && _webViews.$2.contains(view);
 
   int? _fetchingConfig;
+  bool _identityMismatch = false;
 
   /// Ask the server for piece lengths; a running recorder switches to them at its next piece.
   Future<void> _slices() async {
@@ -750,6 +782,25 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       var offline = false;
       (Map<String, dynamic>?, int)? pendingCaptureUpload;
       final got = await Slices.fetch(s, stillCurrent: current, onUnreachable: () => offline = true,
+          onIdentity: (_) {
+            if (current()) unawaited(_sessions.syncRecorder(s));
+          },
+          onIdentityMismatch: () {
+            if (current()) {
+              unawaited(Recorder.pauseUpload(reason: 'identityChanged'));
+              if (mounted) {
+                setState(() {
+                  _identityMismatch = true;
+                  status = {
+                    ...status,
+                    'uploading': false,
+                    'uploadPaused': true,
+                    'note': {'code': 'uploadIdentityChanged', 'pending': status['pending'] ?? 0},
+                  };
+                });
+              }
+            }
+          },
           onClientPerf: (on) => webPerf.setEnabled(on),
           onExtensions: (body) {
             final capture = body['capture_upload'];
@@ -1800,6 +1851,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       // Changing the native account below also stops any producer for the old owner.
     }
     resetRecorderView();
+    await PendingCredentialSwitch.clear();
     await Recorder.account('', '', uploadToken: '');
     await Recorder.glance(false, pollTalk: false);
     await Recorder.clearLiveSummary();
@@ -1807,8 +1859,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     s.server = '';
     s.token = '';
     s.uploadToken = '';
+    s.serverId = null;
+    s.queueOwner = null;
+    s.instanceId = null;
+    s.serverVerifyPub = null;
     s.glance = false;
     s.glanceOwner = null;
+    _identityMismatch = false;
     _activeMode = _installedAdapter.mode;
     s.authMode = _activeMode.name;
     await s.save(persistToken: _adapter.mode == AuthMode.selfHosted);
@@ -1820,7 +1877,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     setState(() => page = 0);
   }
 
-  Future<void> _saved({bool recovered = false}) async {
+  Future<void> _saved({bool recovered = false, bool clearHalt = false}) async {
     if (!mounted) return;
     final s = settings!;
     final reason = webCleanupReason(
@@ -1834,6 +1891,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         _activeToken.trim() != s.token.trim();
     if (_activeMode == AuthMode.selfHosted) {
       s.authMode = 'selfHosted';
+    }
+    if (clearHalt || recovered || sessionChanged) {
+      _identityMismatch = false;
     }
     if (!validServer(s.server) || s.token.trim().isEmpty) {
       await _clearAccount();
@@ -1860,7 +1920,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     webPerf.configure(server: s.server, auth: s.token, appVer: version);
     if (sessionChanged) _sessions.bind(_currentSession());
     final generation = _sessionGen;
-    await _sessions.syncRecorder(s);
+    await _sessions.syncRecorder(s, clearHalt: clearHalt || recovered);
     await Recorder.setSource(s.source, restore: true);
     await _homeWidget.activateSession(ownerKey);
     await _syncLiveSummaryAndTokens(s, generation, forceClear: !s.glance || ownerChanged);
@@ -1925,12 +1985,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         if (!current()) return l.connectionRequired;
       }
       if (trusted != null && !await trusted()) return l.shortcutUnavailable;
+      final selfHosted = _activeMode == AuthMode.selfHosted && s.uploadToken.trim().isEmpty;
       await Recorder.startMic(
         server: s.server,
         token: s.token,
         uploadToken: s.uploadToken,
         accountId: _sessions.accountId,
-        pollTalk: _activeMode == AuthMode.selfHosted && s.uploadToken.trim().isEmpty,
+        queueOwner: selfHosted ? s.queueOwner : null,
+        instanceId: selfHosted ? s.instanceId : null,
+        serverId: selfHosted ? s.serverId : null,
+        pollTalk: selfHosted,
         device: s.device,
         slices: slices,
       );
@@ -1968,12 +2032,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       final s = settings!;
       final slices = await Slices.cached();
       if (!current()) return;
+      final selfHosted = _activeMode == AuthMode.selfHosted && s.uploadToken.trim().isEmpty;
       await Recorder.syncDevices(
         server: s.server,
         token: s.token,
         uploadToken: s.uploadToken,
         accountId: _sessions.accountId,
-        pollTalk: _activeMode == AuthMode.selfHosted && s.uploadToken.trim().isEmpty,
+        queueOwner: selfHosted ? s.queueOwner : null,
+        instanceId: selfHosted ? s.instanceId : null,
+        serverId: selfHosted ? s.serverId : null,
+        pollTalk: selfHosted,
         device: s.device,
         slices: slices,
       );
@@ -2393,8 +2461,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         if (blocked() case final String reason) return reason;
       }
       if (trusted != null && !await trusted()) return l.shortcutUnavailable;
+      final selfHosted = _activeMode == AuthMode.selfHosted && s.uploadToken.trim().isEmpty;
       await Recorder.start(server: s.server, token: s.token, uploadToken: s.uploadToken, accountId: _sessions.accountId,
-          pollTalk: _activeMode == AuthMode.selfHosted && s.uploadToken.trim().isEmpty,
+          queueOwner: selfHosted ? s.queueOwner : null,
+          instanceId: selfHosted ? s.instanceId : null,
+          serverId: selfHosted ? s.serverId : null,
+          pollTalk: selfHosted,
           device: s.device, source: s.source, slices: slices);
       return null;
     } on PlatformException catch (e) {
@@ -2500,20 +2572,121 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     }
   }
 
-  Future<void> _connect(String server, String token, {String? serverId}) => _sessions.serialize(() async {
-    if (localServer(server) && !await Recorder.localNetwork()) {
-      if (mounted) _showSnack(AppLocalizations.of(context).localNetworkDenied);
-      return;
-    }
-    if (!mounted) return;
-    final s = settings!;
-    s.serverId = serverId;
-    _activeMode = AuthMode.selfHosted;
-    s.server = server;
-    s.token = token;
-    s.uploadToken = '';
-    await _saved();
-  });
+  Future<void> _connect(
+    String server,
+    String token, {
+    String? serverId,
+    String? instanceId,
+    String? serverVerifyPub,
+    String? queueOwner,
+  }) =>
+      _sessions.serialize(() async {
+        if (localServer(server) && !await Recorder.localNetwork()) {
+          if (mounted) _showSnack(AppLocalizations.of(context).localNetworkDenied);
+          return;
+        }
+        if (!mounted) return;
+        final s = settings!;
+        var resolvedServerId = serverId;
+        var resolvedInstanceId = instanceId;
+        var resolvedVerifyPub = serverVerifyPub;
+        var resolvedQueueOwner = queueOwner;
+
+        final switchingExisting = _signedIn && _activeMode == AuthMode.selfHosted;
+
+        // Pre-commit isolated credential verification: confirms the new credential and reads
+        // (instance_id, queue_owner, server_verify_pub) before mutating local settings or queues.
+        // When re-signing in over an existing self-hosted session, only HTTP 200 (or explicit 404
+        // on a legacy server without prior pinned identity) may overwrite credentials.
+        if (validServer(server) && token.trim().isNotEmpty) {
+          final probe = await probeServerIdentity(server, token);
+          if (!mounted) return;
+          final l = AppLocalizations.of(context);
+          switch (probe.status) {
+            case ServerProbeStatus.unauthorized:
+              _showSnack(l.reSignInInvalidCredential);
+              return;
+            case ServerProbeStatus.forbidden:
+              _showSnack(l.reSignInForbidden);
+              return;
+            case ServerProbeStatus.serverError:
+            case ServerProbeStatus.unreachable:
+              if (switchingExisting) {
+                _showSnack(l.reSignInRetryLater);
+                return;
+              }
+            case ServerProbeStatus.legacyNotFound:
+              final samePinnedServer = switchingExisting &&
+                  _normalizeServer(s.server) == _normalizeServer(server) &&
+                  (s.instanceId != null || s.queueOwner != null);
+              if (samePinnedServer) {
+                _showSnack(l.reSignInRetryLater);
+                return;
+              }
+            case ServerProbeStatus.ok:
+              if (probe.identity != null) {
+                final info = probe.identity!;
+                resolvedServerId = info.serverId ?? resolvedServerId;
+                resolvedInstanceId = info.instanceId ?? resolvedInstanceId;
+                resolvedVerifyPub = info.serverVerifyPub ?? resolvedVerifyPub;
+                resolvedQueueOwner = info.queueOwner ?? resolvedQueueOwner;
+              }
+              // When the active session already pinned queueOwner/instanceId on this server, a 200 lacking
+              // those identity fields must never clear the pinned owner or switch queue directories.
+              final sameServer = switchingExisting &&
+                  _normalizeServer(s.server) == _normalizeServer(server);
+              final missingPinnedIdentity = (s.queueOwner != null && resolvedQueueOwner == null) ||
+                  (s.instanceId != null && resolvedInstanceId == null);
+              if (sameServer && missingPinnedIdentity) {
+                _showSnack(l.reSignInRetryLater);
+                return;
+              }
+          }
+        }
+
+        final prevServer = s.server;
+        final prevToken = s.token;
+        final prevServerId = s.serverId;
+        final prevInstanceId = s.instanceId;
+        final prevVerifyPub = s.serverVerifyPub;
+        final prevQueueOwner = s.queueOwner;
+        if (switchingExisting) {
+          await PendingCredentialSwitch.write(PendingCredentialSwitch(
+            prevServer: prevServer,
+            prevTokenHash: PendingCredentialSwitch.tokenDigest(prevToken),
+            prevServerId: prevServerId,
+            prevInstanceId: prevInstanceId,
+            prevQueueOwner: prevQueueOwner,
+            prevServerVerifyPub: prevVerifyPub,
+            targetServer: server,
+            targetTokenHash: PendingCredentialSwitch.tokenDigest(token),
+            queueOwner: resolvedQueueOwner,
+            instanceId: resolvedInstanceId,
+            serverId: resolvedServerId,
+            serverVerifyPub: resolvedVerifyPub,
+            startedAtMs: DateTime.now().millisecondsSinceEpoch,
+          ));
+          await Recorder.prepareSwitch();
+        }
+        var committed = false;
+        try {
+          s.serverId = resolvedServerId;
+          s.instanceId = resolvedInstanceId;
+          s.serverVerifyPub = resolvedVerifyPub;
+          s.queueOwner = resolvedQueueOwner;
+          _activeMode = AuthMode.selfHosted;
+          s.server = server;
+          s.token = token;
+          s.uploadToken = '';
+          await _saved(clearHalt: true);
+          committed = true;
+        } finally {
+          if (committed) {
+            await PendingCredentialSwitch.clear();
+            if (switchingExisting) await Recorder.resumeSwitch();
+          }
+        }
+      });
 
   @override
   Widget build(BuildContext context) {
@@ -2560,6 +2733,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       ),
       body: Column(children: [
               UpdateBanner(key: updates),
+              UploadAuthPausedBanner(
+                status: status,
+                identityMismatch: _identityMismatch,
+                onReSignIn: _openAccount,
+                onViewPending: () => _open(l.upload, UploadPage(settings: settings!, onReSignIn: _openAccount)),
+              ),
               if (_extensions.notice case final notice? when notice.applies(version) && _dismissed != (_sessionGen, notice.minimum))
                 NoticeTile(notice, () => setState(() => _dismissed = (_sessionGen, notice.minimum))),
               if (showMicWarning(status)) const MicWarning(),
@@ -2746,7 +2925,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         _openRecorder();
       case AppLink.upload:
         Navigator.popUntil(context, (r) => r.isFirst);
-        _open(l.upload, UploadPage(settings: s));
+        _open(l.upload, UploadPage(settings: s, onReSignIn: _openAccount));
       case AppLink.conversation:
         final convId = appLinkConversationId(raw);
         if (convId == null) return;
@@ -2794,7 +2973,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       for (final extra in _adapter.buildMeEntries(context, _uiHost())) if (!reservedTitle(extra.title)) entry(extra.icon, extra.title, extra.onTap, extra.subtitle),
       groupCard(context, l.recordingSection, [
         entry(Icons.bluetooth_outlined, l.recorder, _openRecorder),
-        if (shown('upload')) item('upload', Icons.cloud_upload_outlined, l.upload, () => _open(l.upload, UploadPage(settings: settings!))),
+        if (shown('upload')) item('upload', Icons.cloud_upload_outlined, l.upload, () => _open(l.upload, UploadPage(settings: settings!, onReSignIn: _openAccount))),
       ]),
       if (['todos','saved','incoming','import'].any(shown) || _extensions.me.isNotEmpty)
         groupCard(context, l.myContent, [

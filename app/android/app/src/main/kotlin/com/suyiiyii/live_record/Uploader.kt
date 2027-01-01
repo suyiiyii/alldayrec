@@ -17,38 +17,134 @@ import java.util.Locale
  *  decode as one): with 1 s pieces one request per piece cannot keep up when a request takes over a second (10-03:
  *  the queue grew to 16 s). */
 class Uploader(private val prefs: android.content.SharedPreferences, private val dir: File, server: String, token: String, private val device: String,
-               private val archive: File?, private val resolver: android.content.ContentResolver? = null) : Thread() {
+               private val archive: File?, private val resolver: android.content.ContentResolver? = null,
+               private val extraQueues: () -> List<Triple<String, File, SharedPreferences>> = { emptyList() },
+               private val onExtraDrained: (String) -> Unit = {}) : Thread() {
     private val events = DeviceLog.channel()
     @Volatile var target = UploadTarget.from(server, token)
         private set
     @Volatile var running = true
+    @Volatile private var sessionGen = 0L
+    @Volatile private var pausedForSwitch = false
+    val isPausedForSwitch: Boolean get() = pausedForSwitch
     private val changes = Any()
 
+    internal fun pauseForSwitch() = synchronized(changes) {
+        pausedForSwitch = true
+    }
+
+    internal fun resumeAfterSwitch() = synchronized(changes) {
+        pausedForSwitch = false
+        if (retry.availablePermits() == 0) retry.release()
+    }
+
+    private fun haltRank(reason: String?): Int = when (reason) {
+        "identityChanged" -> 3
+        "auth", "forbidden" -> 2
+        "refused" -> 1
+        else -> 0
+    }
+
+    internal fun pauseForReason(reason: String, nowMs: Long = System.currentTimeMillis()) {
+        // Compute pending count OUTSIDE `changes` to avoid AB-BA lock inversion with QueueIdentity.stateLock.
+        val pendingTotal = totalPendingCount()
+        synchronized(changes) {
+            // Advance sessionGen atomically so any in-flight upload/end reply started before this pause
+            // fails `current(account, gen)` and cannot delete files, clear haltedAt, or overwrite note.
+            sessionGen++
+            if (haltedAt > 0L && haltRank(reason) < haltRank(haltedReason)) {
+                if (retry.availablePermits() == 0) retry.release()
+                return
+            }
+            haltedAt = nowMs
+            haltedReason = reason
+            prefs.edit().putLong("haltedAt", nowMs).putString("haltedReason", reason).apply()
+            note = noteForHaltedReason(reason, pendingTotal)
+            if (retry.availablePermits() == 0) retry.release()
+        }
+    }
+
     /** Only RecordingAccount can decide that the next credential owns this same queue. */
-    internal fun refresh(account: UploadTarget?) = synchronized(changes) {
+    internal fun refresh(account: UploadTarget?, clearHalt: Boolean = true) = synchronized(changes) {
         if (running) {
-            if (account?.server != target?.server || account?.token != target?.token) target = account
-            haltedAt = 0
+            target = account
+            sessionGen++
+            pausedForSwitch = false
+            if (clearHalt) {
+                haltedAt = 0
+                haltedReason = null
+                prefs.edit().remove("haltedAt").remove("haltedReason").apply()
+                if (note?.get("code") in HALT_NOTE_CODES) note = null
+            }
+            if (retry.availablePermits() == 0) retry.release()
         }
     }
 
     internal fun retire() = synchronized(changes) {
         running = false
         target = null
+        sessionGen++
+        pausedForSwitch = false
+        if (retry.availablePermits() == 0) retry.release()
     }
 
-    private fun current(account: UploadTarget) = running && target === account
+    private fun current(account: UploadTarget, gen: Long) = running && target === account && sessionGen == gen
 
-    /** When an answer no retry fixes (answer(): AUTH, REFUSED) came (wall ms; 0: none): nothing goes up, the queue
-     *  stays, until settings saved in the app or a start clear it (MainActivity "account", RecorderService.onStartCommand,
-     *  with the server and token they bring), or HALT_MS on, when it tries once more (a proxy fixed meanwhile: a recorder
-     *  as the source has no start to tap). */
+    /** When an answer no retry fixes (answer(): AUTH, FORBIDDEN, REFUSED, or identityChanged) came (wall ms; 0: none):
+     *  nothing goes up, the queue stays, until a credential update/explicit retry clears it (or HALT_MS on for REFUSED). */
     @Volatile var haltedAt = 0L
+    @Volatile var haltedReason: String? = null
     @Volatile var sent = 0
     @Volatile var note: Map<String, Any?>? = null
     @Volatile private var fails = 0      // in a row, and since when (wall ms)
     private var failedAt = 0L
     @Volatile private var okAt = 0L      // the last upload the server took (wall ms; 0: none since the start)
+
+    init {
+        val persistedAt = (prefs.all?.get("haltedAt") as? Number)?.toLong() ?: 0L
+        val persistedReason = prefs.all?.get("haltedReason") as? String
+        if (persistedAt > 0L) {
+            haltedAt = persistedAt
+            haltedReason = persistedReason
+            note = noteForHaltedReason(persistedReason, totalPendingCount())
+        }
+    }
+
+    private fun noteForHaltedReason(reason: String?, pending: Int, detail: String? = null): Map<String, Any?>? = when (reason) {
+        "auth" -> say("uploadUnauthorized", "pending" to pending)
+        "forbidden" -> say("uploadForbidden", "pending" to pending)
+        "identityChanged" -> say("uploadIdentityChanged", "pending" to pending)
+        "refused" -> say("uploadRefused", "detail" to (detail ?: "HTTP 400"))
+        else -> null
+    }
+
+    private fun totalPendingCount(): Int =
+        queue(dir).size + extraQueues().sumOf { (_, d, _) -> queue(d).size }
+
+    private fun applyHalt(account: UploadTarget, gen: Long, a: Answer, code: Int, reportDev: String): Boolean {
+        val reason = when (a) {
+            Answer.AUTH -> "auth"
+            Answer.FORBIDDEN -> "forbidden"
+            else -> "refused"
+        }
+        // Compute pending count OUTSIDE `changes` to eliminate AB-BA lock inversion with QueueIdentity.stateLock.
+        val pendingTotal = totalPendingCount()
+        val applied = synchronized(changes) {
+            if (!current(account, gen)) return@synchronized false
+            if (haltedAt > 0L && haltRank(reason) < haltRank(haltedReason)) return@synchronized false
+            sessionGen++
+            val nowMs = System.currentTimeMillis()
+            haltedAt = nowMs
+            haltedReason = reason
+            prefs.edit().putLong("haltedAt", nowMs).putString("haltedReason", reason).apply()
+            note = noteForHaltedReason(reason, pendingTotal, "HTTP $code")
+            true
+        }
+        if (!applied) return false
+        events.app(reportDev, "upload_refused", "上传被拒绝（HTTP $code），暂停上传，" +
+            "$pendingTotal 块留在手机上；重新登录或保存设置后马上再试", "error", mapOf("code" to code, "pieces" to pendingTotal))
+        return true
+    }
 
     companion object {
         // Use this queue's permission even when a background service starts before Flutter.
@@ -57,6 +153,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         internal fun glanceQuery(glance: Boolean, prefs: SharedPreferences): String =
             if (glance && prefs.contains("managedAuth") && !prefs.getBoolean("managedAuth", true) && prefs.getBoolean("glancePollTalk", false)) "&glance=1" else ""
 
+        private val HALT_NOTE_CODES = setOf("uploadUnauthorized", "uploadForbidden", "uploadRefused", "uploadIdentityChanged")
         const val MAX_BATCH = 30        // pieces in one request
         const val BATCH_GAP_MS = 1500L  // starts further apart than this are not one stretch (only 1 s pieces get batched)
         const val HALT_MS = 30 * 60_000L  // a refused queue tries again after this on its own (haltedAt)
@@ -65,6 +162,12 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         @Volatile var watchedUntil = 0L
         /** The pieces waiting, oldest first: the directory is the queue. */
         fun queue(dir: File) = dir.listFiles { f -> f.name.endsWith(".ogg") }?.sortedWith(compareBy(::startMs, File::getName)) ?: emptyList()
+        /** Distinguishes an empty/missing queue directory from an I/O listing error (returns null on I/O failure). */
+        fun queueOrNull(dir: File): List<File>? {
+            if (!dir.exists()) return emptyList()
+            val listed = dir.listFiles { f -> f.name.endsWith(".ogg") } ?: return null
+            return listed.sortedWith(compareBy(::startMs, File::getName))
+        }
         /** A piece's file name is its start (ms), optional `_g<dB>` for microphone gain, and for BLE '@' and the device name before .ogg */
         fun startMs(f: File) = f.nameWithoutExtension.substringBefore('@').substringBefore('_').toLong()
         /** Since when (ms) the longest-waiting piece is in the queue: closed as it is queued (0: gone up meanwhile). */
@@ -78,15 +181,17 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
             return suffix.toIntOrNull() ?: Slicer.CAPTURE_GAIN_DB
         }
 
-        enum class Answer { OK, BAD_AUDIO, AUTH, REFUSED, RETRY }
+        enum class Answer { OK, BAD_AUDIO, AUTH, FORBIDDEN, REFUSED, RETRY }
         /** What an upload's answer means for its pieces (live-record#328), as web/src/lib/upload.ts reads it. BAD_AUDIO
          *  only for the server's own "not audio" (400 with exactly that detail; it keeps the bytes in recordings/rejected/):
-         *  the pieces go. AUTH (401, 403) and REFUSED (any other 4xx: a proxy's, a wrong address): kept, no more tries.
+         *  the pieces go. AUTH (401: credential revoked/expired), FORBIDDEN (403: permission denied), and REFUSED (any
+         *  other 4xx: a proxy's, a wrong address): kept, paused without touching retention or device recording state.
          *  RETRY: 5xx, 408, 429, anything else. */
         fun answer(code: Int, body: ByteArray?): Answer = when {
             code == 200 -> Answer.OK
             code == 400 && body != null && (try { org.json.JSONObject(String(body)).opt("detail") } catch (_: Exception) { null }) == "could not decode" -> Answer.BAD_AUDIO
-            code == 401 || code == 403 -> Answer.AUTH
+            code == 401 -> Answer.AUTH
+            code == 403 -> Answer.FORBIDDEN
             code in 400..499 && code != 408 && code != 429 -> Answer.REFUSED
             else -> Answer.RETRY
         }
@@ -176,86 +281,142 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
 
     /** A hold let go with none of that recorder's pieces left to say so (a recorder that stopped, its backlog all up):
      *  told on its own (10-25: the bean's hold stayed on the server until unbind), after the upload that carried it. */
-    private fun letGo(q: List<File>) {
+    private fun letGo(q: List<File>, account: UploadTarget, gen: Long) {
         for (d in holding.filter { d -> hold(d) == null && q.none { deviceOf(it) == d } }) try {
-            val account = target ?: return
-            val code = post(account, "/api/hold/release?device=${enc(d)}", ByteArray(0), null)
+            if (!current(account, gen)) return
+            val code = post(account, gen, "/api/hold/release?device=${enc(d)}", ByteArray(0), null)
             Log.i("live-record", "hold of $d let go: HTTP $code")
-            if (code == 200 && current(account)) holding -= d
+            if (code == 200 && current(account, gen)) holding -= d
         } catch (e: Exception) { Log.w("live-record", "hold of $d not let go: ${e.message}"); sleep(5000) }
     }
 
     private val retry = java.util.concurrent.Semaphore(0)
 
-    fun retryNow() {
+    fun retryNow() = synchronized(changes) {
         haltedAt = 0
+        haltedReason = null
+        prefs.edit().remove("haltedAt").remove("haltedReason").apply()
+        if (note?.get("code") in HALT_NOTE_CODES) note = null
         if (retry.availablePermits() == 0) retry.release()
     }
 
     override fun run() {
         while (running) {
-            val account = target
+            if (pausedForSwitch) {
+                retry.tryAcquire(200, java.util.concurrent.TimeUnit.MILLISECONDS)
+                continue
+            }
+            val (account, gen) = synchronized(changes) { Pair(target, sessionGen) }
             if (account == null) {
-                note = say("connectionRequired")
+                synchronized(changes) {
+                    if (target == null && sessionGen == gen) note = say("connectionRequired")
+                }
                 sleep(1000)
                 continue
             }
-            if (note?.get("code") == "connectionRequired") note = null
+            synchronized(changes) {
+                if (current(account, gen) && note?.get("code") == "connectionRequired") note = null
+            }
             val snap = CaptureUploadStore.snapshot(prefs)
             val cfg = snap.config
-            if (haltedAt > 0) {  // over the cooldown the refusal is over, whatever the retry gets: uploadOnly's drain reads it
-                if (System.currentTimeMillis() - haltedAt < cfg.refusedCooldownMs) { retry.tryAcquire(2, java.util.concurrent.TimeUnit.SECONDS); continue }
-                haltedAt = 0
+            if (haltedAt > 0) {
+                val permanentPause = haltedReason in setOf("auth", "forbidden", "identityChanged")
+                if (permanentPause || System.currentTimeMillis() - haltedAt < cfg.refusedCooldownMs) {
+                    retry.tryAcquire(2, java.util.concurrent.TimeUnit.SECONDS)
+                    continue
+                }
+                synchronized(changes) {
+                    if (current(account, gen) && haltedReason !in setOf("auth", "forbidden", "identityChanged")) {
+                        haltedAt = 0
+                        haltedReason = null
+                    }
+                }
             }
             if (archive != null) RecordingCopies.maintain(archive, prefs)
-            val q = files()
-            letGo(q)
-            ends(q)
+            val primaryQ = files()
+            letGo(primaryQ, account, gen)
+            ends(primaryQ, prefs, account, gen)
+            if (haltedAt > 0) continue
+
+            // Pick primary queue first (live-first), otherwise drain registered historical queues for the same queueOwner sequentially.
+            var activeDir = dir
+            var activePrefs = prefs
+            var q = primaryQ
+            if (q.isEmpty()) {
+                for ((scopeKey, extraDir, extraPrefs) in extraQueues()) {
+                    if (!current(account, gen) || haltedAt > 0) break
+                    // Distinguish I/O directory listing error (null) from genuinely empty so we never drop an unreadable queue.
+                    val eq = queueOrNull(extraDir) ?: continue
+                    ends(eq, extraPrefs, account, gen)
+                    if (haltedAt > 0) break
+                    val stillEnds = extraPrefs.all?.keys.orEmpty().any { it.startsWith("end:") }
+                    if (eq.isEmpty() && !stillEnds) {
+                        if (current(account, gen)) onExtraDrained(scopeKey)
+                        continue
+                    }
+                    if (eq.isNotEmpty()) {
+                        activeDir = extraDir
+                        activePrefs = extraPrefs
+                        q = eq
+                        break
+                    }
+                }
+            }
+            if (haltedAt > 0) continue
             if (q.isEmpty()) { sleep(200); continue }
             val b = batch(q, cfg.batchMax, cfg.batchGapMs.toLong())
             // Read local queue bytes separately so local file I/O errors never trigger capture_upload auto-fallback.
             val body = try {
                 b.fold(ByteArray(0)) { acc, f -> acc + f.readBytes() }
             } catch (e: Exception) {
-                if (!current(account)) continue
+                val stillCurrent = synchronized(changes) {
+                    if (!current(account, gen)) return@synchronized false
+                    note = say("uploadFailed", "detail" to e.message)
+                    true
+                }
+                if (!stillCurrent) continue
                 Log.w("live-record", "local queue read failed (${fails + 1}): ${e.message}")
                 if (++fails == 1) {
                     failedAt = System.currentTimeMillis()
                     events.app(deviceOf(b[0]).ifEmpty { device }, "upload_fail", "上传失败：${e.message}", "error")
                 }
-                note = say("uploadFailed", "detail" to e.message)
                 retry.tryAcquire(cfg.retryDelayMs(fails), java.util.concurrent.TimeUnit.MILLISECONDS)
                 continue
             }
-            if (!current(account)) continue  // account changed during queue or file I/O
+            if (!current(account, gen)) continue  // account changed during queue or file I/O
             var uploadDoneOk = false
             try {
                 // the hold with every upload while there is one: the server lets go when an upload comes without it
-                val held = hold(deviceOf(b[0]))
+                val held = if (activePrefs === prefs) hold(deviceOf(b[0])) else null
                 var got: ByteArray? = null
                 val gQuery = glanceQuery(RecorderService.glance, prefs)
                 val reqToken = CaptureUploadStore.beginRequest()
-                val code = post(account, "/api/chunks?device=${enc(deviceOf(b[0]).ifEmpty { device })}&start=${startMs(b[0])}" +
+                val code = post(account, gen, "/api/chunks?device=${enc(deviceOf(b[0]).ifEmpty { device })}&start=${startMs(b[0])}" +
                                 (held?.let { "&hold=$it" } ?: "") + (if (deviceOf(b[0]).isEmpty()) "&capture_gain_db=${gainDbOf(b[0])}" else "") +
                                 gQuery,
                                 body, "audio/ogg",
                                 connectTimeoutMs = cfg.connectTimeoutMs, readTimeoutMs = cfg.readTimeoutMs) { got = it }
-                // A stale success cannot remove a frozen file or publish its conversation in a new account.
-                if (!current(account)) continue
+                // A stale success cannot remove a frozen file or publish its conversation in a new account or generation.
+                if (!current(account, gen)) continue
                 val a = answer(code, got)
                 if (a == Answer.OK) synchronized(changes) {
-                    if (current(account)) {
+                    if (current(account, gen)) {
                         CaptureUploadStore.onUploadNonRetryableOutcome(prefs, snap.sessionGen, snap.signature)
                         got?.let { slices(it); captureUpload(it, reqToken); talk(it, polledGlance = gQuery.isNotEmpty()) }
                     }
                 }
-                if (!current(account)) continue
+                if (!current(account, gen)) continue
                 Log.i("live-record", "upload ${b.size} pieces of ${deviceOf(b[0]).ifEmpty { device }} from ${startMs(b[0])}: HTTP $code $a")
-                if (a == Answer.OK || a == Answer.BAD_AUDIO) { if (held != null) holding += deviceOf(b[0]) else holding -= deviceOf(b[0]) }  // the server took the hold either way
+                if ((a == Answer.OK || a == Answer.BAD_AUDIO) && activePrefs === prefs) { if (held != null) holding += deviceOf(b[0]) else holding -= deviceOf(b[0]) }  // the server took the hold either way
                 when (a) {
                     Answer.OK -> {
+                        val okStillCurrent = synchronized(changes) {
+                            if (!current(account, gen)) return@synchronized false
+                            note = null
+                            true
+                        }
+                        if (!okStillCurrent) continue
                         uploadDoneOk = true
-                        note = null
                         okAt = System.currentTimeMillis()
                         if (fails > 0) {
                             val s = (okAt - failedAt) / 1000
@@ -269,14 +430,16 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                         val bytes = b.sumOf { it.length() }
                         // a bean's file with these in it stays on the bean (BeanSync.confirmed): said before they leave the queue
                         val k = "refused:${deviceOf(b[0])}"
-                        prefs.edit().putStringSet(k, prefs.getStringSet(k, null).orEmpty() + b.map { "${startMs(it)}" }).commit()
+                        activePrefs.edit().putStringSet(k, activePrefs.getStringSet(k, null).orEmpty() + b.map { "${startMs(it)}" }).commit()
                         try {
-                            val rejected = File(dir, "rejected")
+                            val rejected = File(activeDir, "rejected")
                             b.forEach { RecordingCopies.isolate(it, rejected) }
                             events.app(deviceOf(b[0]).ifEmpty { device }, "upload_rejected", "服务端无法解码 ${b.size} 块" +
                                 "（起于 ${SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(startMs(b[0])))}，${bytes / 1024} KB），留在手机上",
                                 "error", mapOf("start" to startMs(b[0]), "pieces" to b.size, "bytes" to bytes))
-                            note = say("rejected")
+                            synchronized(changes) {
+                                if (current(account, gen)) note = say("rejected")
+                            }
                         } catch (e: Exception) {
                             // Local quarantine I/O error: keep pieces queued, back off, never mark removed, never trigger capture_upload fallback.
                             Log.w("live-record", "quarantine rejected audio failed (${fails + 1}): ${e.message}")
@@ -284,27 +447,25 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                                 failedAt = System.currentTimeMillis()
                                 events.app(deviceOf(b[0]).ifEmpty { device }, "upload_fail", "隔离无法解码分片失败：${e.message}", "error")
                             }
-                            note = say("archiveFailed", "detail" to (e.message ?: e.javaClass.simpleName))
+                            synchronized(changes) {
+                                if (current(account, gen)) note = say("archiveFailed", "detail" to (e.message ?: e.javaClass.simpleName))
+                            }
                             retry.tryAcquire(CaptureUploadStore.effective(prefs).retryDelayMs(fails), java.util.concurrent.TimeUnit.MILLISECONDS)
                         }
                     }
-                    Answer.AUTH, Answer.REFUSED -> {  // not the server's "not audio": a proxy's, a token's; the pieces stay
+                    Answer.AUTH, Answer.FORBIDDEN, Answer.REFUSED -> {  // 401 credential expired, 403 forbidden, other 4xx refused: pieces stay
                         CaptureUploadStore.onUploadNonRetryableOutcome(prefs, snap.sessionGen, snap.signature)
-                        synchronized(changes) {
-                            if (current(account)) {
-                                haltedAt = System.currentTimeMillis()
-                                prefs.edit().putLong("haltedAt", haltedAt).apply()
-                            }
-                        }
-                        if (!current(account)) continue
-                        events.app(deviceOf(b[0]).ifEmpty { device }, "upload_refused", "上传被拒绝（HTTP $code），暂停上传，" +
-                            "${queue(dir).size} 块留在手机上；保存设置后马上再试，否则 30 分钟后再试", "error", mapOf("code" to code, "pieces" to queue(dir).size))
-                        note = say(if (a == Answer.AUTH) "uploadUnauthorized" else "uploadRefused", "detail" to "HTTP $code")
+                        applyHalt(account, gen, a, code, deviceOf(b[0]).ifEmpty { device })
                     }
                     Answer.RETRY -> throw RetryableHttpException(code)
                 }
             } catch (e: Exception) {
-                if (!current(account)) continue
+                val stillCurrent = synchronized(changes) {
+                    if (!current(account, gen)) return@synchronized false
+                    note = say("uploadFailed", "detail" to e.message)
+                    true
+                }
+                if (!stillCurrent) continue
                 Log.w("live-record", "upload failed (${fails + 1}): ${e.message}")
                 val reason = e.message ?: e.javaClass.simpleName
                 val reportDev = deviceOf(b[0]).ifEmpty { device }
@@ -320,17 +481,17 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                     failedAt = System.currentTimeMillis()
                     events.app(reportDev, "upload_fail", "上传失败：${e.message}", "error")
                 }
-                note = say("uploadFailed", "detail" to e.message)
                 val retryCfg = CaptureUploadStore.effective(prefs)
                 retry.tryAcquire(retryCfg.retryDelayMs(fails), java.util.concurrent.TimeUnit.MILLISECONDS)
             }
             if (uploadDoneOk) {
                 // Local archive/cleanup runs outside network retryable-failure accounting.
+                if (!current(account, gen)) continue
                 try {
                     b.forEach { RecordingToday.recordUploaded(prefs, it); keep(it, okAt) }
                     sent += b.size
                 } catch (e: Exception) {
-                    if (!current(account)) continue
+                    if (!current(account, gen)) continue
                     Log.w("live-record", "local archive failed (${fails + 1}): ${e.message}")
                     if (++fails == 1) failedAt = System.currentTimeMillis()
                     retry.tryAcquire(CaptureUploadStore.effective(prefs).retryDelayMs(fails), java.util.concurrent.TimeUnit.MILLISECONDS)
@@ -344,8 +505,9 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
     /** What the phone last read from its BLE recorder, for the server's progress page, with the phone's own state and
      *  this recorder's upload queue; best effort, off this thread. */
     fun report(device: String, hw: Map<String, Any?>) = Thread {
-        val account = target ?: return@Thread
-        try { post(account, "/api/device-status?device=${enc(device)}", statusPayload(device, hw).toString().toByteArray(), "application/json") } catch (_: Exception) {}
+        val (account, gen) = synchronized(changes) { Pair(target, sessionGen) }
+        if (account == null) return@Thread
+        try { post(account, gen, "/api/device-status?device=${enc(device)}", statusPayload(device, hw).toString().toByteArray(), "application/json") } catch (_: Exception) {}
     }.start()
 
     internal fun statusPayload(device: String, hw: Map<String, Any?>, phone: Map<String, Any?> = phoneInfoProvider()): org.json.JSONObject {
@@ -364,7 +526,8 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
     /** GET /api/coverage (BeanSync.cover()): the device's first bind and the spans [from, to) of it the server has; null
      *  unless the server answered it (offline, an older server's 404). */
     fun coverage(d: String, since: Long, until: Long): Pair<Long, List<LongArray>>? {
-        val account = target ?: return null
+        val (account, gen) = synchronized(changes) { Pair(target, sessionGen) }
+        if (account == null) return null
         return try {
             val c = URL("${account.server}/api/coverage?device=${enc(d)}&since=$since&until=$until").openConnection() as HttpURLConnection
             c.connectTimeout = 10_000; c.readTimeout = 10_000
@@ -372,35 +535,56 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
             if (c.responseCode != 200) { c.errorStream?.use { it.readBytes() }; null } else {
                 val o = org.json.JSONObject(c.inputStream.use { String(it.readBytes()) })
                 val s = o.getJSONArray("spans")
-                if (!current(account)) return null
+                if (!current(account, gen)) return null
                 o.getLong("first_bind") to (0 until s.length()).map { s.getJSONArray(it).let { a -> longArrayOf(a.getLong(0), a.getLong(1)) } }
             }
         } catch (e: Exception) { null }
     }
 
-    /** Tells the server device `d` stopped at `atMs`; true: it took it. */
-    private fun end(atMs: Long, d: String): Boolean {
-        val account = target ?: return false
-        val code = try { post(account, "/api/chunks/end?device=${enc(d)}&t=$atMs", ByteArray(0), null) }
-                   catch (e: Exception) { Log.w("live-record", "end of $d not sent: ${e.message}"); note = say("endFailed", "detail" to e.message); return false }
+    /** Tells the server device `d` stopped at `atMs`; true: it took it.
+     *  Shares 401/403/4xx halt classification with chunk uploads so auth/forbidden/refused never spin in a 5s retry loop. */
+    private fun end(atMs: Long, d: String, account: UploadTarget, gen: Long): Boolean {
+        if (!current(account, gen)) return false
+        var got: ByteArray? = null
+        val code = try { post(account, gen, "/api/chunks/end?device=${enc(d)}&t=$atMs", ByteArray(0), null) { got = it } }
+                   catch (e: Exception) {
+                       Log.w("live-record", "end of $d not sent: ${e.message}")
+                       synchronized(changes) { if (current(account, gen)) note = say("endFailed", "detail" to e.message) }
+                       return false
+                   }
         Log.i("live-record", "end of $d at $atMs: HTTP $code")
-        if (code != 200) note = say("endFailed", "detail" to "HTTP $code")
-        return code == 200 && current(account)
+        val a = answer(code, got)
+        return when (a) {
+            Answer.OK -> synchronized(changes) {
+                if (!current(account, gen)) return@synchronized false
+                if (note?.get("code") == "endFailed") note = null
+                true
+            }
+            Answer.AUTH, Answer.FORBIDDEN, Answer.REFUSED -> {
+                applyHalt(account, gen, a, code, d)
+                false
+            }
+            else -> {
+                synchronized(changes) { if (current(account, gen)) note = say("endFailed", "detail" to "HTTP $code") }
+                false
+            }
+        }
     }
 
     /** A recording's end (`end:<device of its pieces>`: a stop on the phone, or BeanLink's bean that stopped): told once
      *  none of its pieces is left, again until the server takes it (10-25: a bean's end never reached the server; it had
      *  one request, no retry, no log). */
-    private fun ends(q: List<File>) {
-        for (k in prefs.all?.keys.orEmpty().filter { it.startsWith("end:") }) {
-            if (!running || target == null) return
+    private fun ends(q: List<File>, scopePrefs: SharedPreferences, account: UploadTarget, gen: Long) {
+        for (k in scopePrefs.all?.keys.orEmpty().filter { it.startsWith("end:") }) {
+            if (!current(account, gen) || haltedAt > 0L) return
             val d = k.removePrefix("end:")
-            val at = prefs.getLong(k, 0)
+            val at = scopePrefs.getLong(k, 0)
             val left = q.filter { deviceOf(it) == d }.map(::startMs)
             when {
-                left.any { it >= at } -> { endDue -= k; prefs.edit().remove(k).apply() }  // recording again: it carries on the conversation, no end
+                left.any { it >= at } -> { endDue -= k; scopePrefs.edit().remove(k).apply() }  // recording again: it carries on the conversation, no end
                 left.isNotEmpty() || System.currentTimeMillis() < (endDue[k] ?: 0) -> {}
-                end(at, d.ifEmpty { device }) -> { endDue -= k; if (prefs.getLong(k, 0) == at) prefs.edit().remove(k).apply() }
+                end(at, d.ifEmpty { device }, account, gen) -> { endDue -= k; if (scopePrefs.getLong(k, 0) == at) scopePrefs.edit().remove(k).apply() }
+                haltedAt > 0L -> return  // 401/403/4xx halted uploads; stop retrying immediately
                 else -> endDue[k] = System.currentTimeMillis() + 5000  // the pieces meanwhile go on
             }
         }
@@ -487,6 +671,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
     /** `reply` gets the body of the answer, whatever its code. */
     private fun post(
         account: UploadTarget,
+        gen: Long,
         url: String,
         body: ByteArray,
         type: String?,
@@ -494,7 +679,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         readTimeoutMs: Int? = null,
         reply: (ByteArray) -> Unit = {},
     ): Int {
-        if (!current(account)) throw java.io.InterruptedIOException("Upload session changed")
+        if (!current(account, gen)) throw java.io.InterruptedIOException("Upload session changed")
         val cfg = if (connectTimeoutMs == null || readTimeoutMs == null) CaptureUploadStore.effective(prefs) else null
         val c = URL(account.server + url).openConnection() as HttpURLConnection
         c.requestMethod = "POST"

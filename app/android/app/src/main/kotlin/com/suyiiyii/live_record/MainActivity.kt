@@ -278,6 +278,29 @@ class MainActivity : FlutterActivity() {
                 }
                 "discoverServers" -> discover(result)
                 "rememberMove" -> result.success(RecordingAccount.rememberMove(this, call.argument("from"), call.argument("to")))
+                "verifyEd25519" -> {
+                    val pub = call.argument<String>("pub")
+                    val sig = call.argument<String>("sig")
+                    val msg = call.argument<String>("message")
+                    result.success(verifyServerEd25519(pub, sig, msg))
+                }
+                "prepareSwitch" -> {
+                    RecorderService.slicer?.requestSeal()
+                    RecorderService.uploader?.pauseForSwitch()
+                    result.success(true)
+                }
+                "resumeSwitch" -> {
+                    RecorderService.uploader?.resumeAfterSwitch()
+                    result.success(true)
+                }
+                "pauseUpload" -> {
+                    val reason = call.argument<String>("reason") ?: "identityChanged"
+                    val nowMs = System.currentTimeMillis()
+                    val p = RecordingAccount.prefs(this)
+                    p.edit().putLong("haltedAt", nowMs).putString("haltedReason", reason).apply()
+                    RecorderService.uploader?.pauseForReason(reason, nowMs)
+                    result.success(true)
+                }
                 "startMic" -> {
                     val account = UploadTarget.from(call.argument("server"), call.argument("token"))
                     if (account == null)
@@ -292,6 +315,10 @@ class MainActivity : FlutterActivity() {
                         call.argument("accountId"),
                         allowGlancePoll = call.argument<Boolean>("pollTalk"),
                         hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
+                        queueOwner = call.argument("queueOwner"),
+                        instanceId = call.argument("instanceId"),
+                        serverId = call.argument("serverId"),
+                        clearHalt = false,
                     )
                     Ownership.login(this, call.argument("ownershipBearer"))
                     val i = RecordingAccount.intent(this).setAction("startMic")
@@ -339,6 +366,10 @@ class MainActivity : FlutterActivity() {
                                 call.argument("accountId"),
                                 allowGlancePoll = call.argument<Boolean>("pollTalk"),
                                 hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
+                                queueOwner = call.argument("queueOwner"),
+                                instanceId = call.argument("instanceId"),
+                                serverId = call.argument("serverId"),
+                                clearHalt = false,
                             )
                             Ownership.login(this, call.argument("ownershipBearer"))
                         }
@@ -366,6 +397,10 @@ class MainActivity : FlutterActivity() {
                         call.argument("accountId"),
                         allowGlancePoll = call.argument<Boolean>("pollTalk"),
                         hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
+                        queueOwner = call.argument("queueOwner"),
+                        instanceId = call.argument("instanceId"),
+                        serverId = call.argument("serverId"),
+                        clearHalt = false,
                     )
                     Ownership.login(this, call.argument("ownershipBearer"))
                     val p = RecordingAccount.prefs(this)
@@ -409,6 +444,10 @@ class MainActivity : FlutterActivity() {
                         call.argument("accountId"),
                         allowGlancePoll = call.argument<Boolean>("pollTalk"),
                         hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
+                        queueOwner = call.argument("queueOwner"),
+                        instanceId = call.argument("instanceId"),
+                        serverId = call.argument("serverId"),
+                        clearHalt = false,
                     )
                     Ownership.login(this, call.argument("ownershipBearer"))
                     if (call.argument<String>("source") == "ble" && !Ownership.maySwitch(this))
@@ -448,13 +487,18 @@ class MainActivity : FlutterActivity() {
                     // exemption) every tick would start a service the system then refuses or times out again
                     val prefs = RecordingAccount.prefs(this)
                     if (call.method == "retryUpload") {
-                        prefs.edit().remove("haltedAt").apply()
+                        prefs.edit().remove("haltedAt").remove("haltedReason").apply()
                         RecorderService.uploader?.retryNow()
                     }
                     val haltedAt = prefs.getLong("haltedAt", 0L)
+                    val haltedReason = prefs.getString("haltedReason", null)
                     val cooldownMs = CaptureUploadStore.effective(prefs).refusedCooldownMs
+                    val blockedByHalt = haltedAt > 0L && (
+                        haltedReason in setOf("auth", "forbidden", "identityChanged") ||
+                        System.currentTimeMillis() - haltedAt < cooldownMs
+                    )
                     if (RecorderService.foregroundApp && !RecorderService.anyActive() && RecorderService.uploader == null &&
-                        System.currentTimeMillis() - haltedAt >= cooldownMs && prefs.uploadTarget() != null)
+                        !blockedByHalt && prefs.uploadTarget() != null)
                         try { startForegroundService(RecordingAccount.intent(this).setAction("upload")) } catch (e: Exception) { Log.w("live-record", "upload: $e") }
                     result.success(null)
                 }
@@ -469,13 +513,18 @@ class MainActivity : FlutterActivity() {
                             call.argument("accountId"),
                             allowGlancePoll = call.argument<Boolean>("pollTalk"),
                             hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
+                            queueOwner = call.argument("queueOwner"),
+                            instanceId = call.argument("instanceId"),
+                            serverId = call.argument("serverId"),
+                            clearHalt = call.argument<Boolean>("clearHalt") == true,
                         )
                     }
                     Ownership.login(this, call.argument("ownershipBearer"))
                     result.success(null)
                 }
                 "status" -> RecordingAccount.chunks(this).let {
-                    result.success(RecorderService.status(it, RecordingAccount.prefs(this)) + ("oldestQueued" to Uploader.oldestQueued(it)))
+                    val extras = RecordingAccount.drainQueues(this).map { (_, d, _) -> d }
+                    result.success(RecorderService.status(it, RecordingAccount.prefs(this), extraDirs = extras) + ("oldestQueued" to Uploader.oldestQueued(it)))
                 }
                 "progress" -> {  // the device page's 0.05 s poll from the tap to the fast transfer's end: status() lists the upload queue
                     val target = call.argument<String>("device")

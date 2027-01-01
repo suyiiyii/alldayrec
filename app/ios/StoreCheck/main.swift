@@ -950,7 +950,7 @@ do {
   check(a(404, nil), .refused, "404")
   check(a(413, nil), .refused, "413")
   check(a(401, #"{"detail":"could not decode"}"#), .auth, "401")
-  check(a(403, nil), .auth, "403")
+  check(a(403, nil), .forbidden, "403")
   for c in [0, 204, 302, 408, 429, 500, 502, 503] { check(a(c, nil), .retry, "\(c)") }
   // stopped by one: waits, then tries once more half an hour on; 0 (settings saved, a start): goes now
   let t: Int64 = 1_800_000_000_000
