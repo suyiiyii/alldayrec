@@ -408,9 +408,9 @@ def test_late_clock_and_retry_budget(service, tmp_path, monkeypatch):
 
 
 def test_late_interleaved_claims_keep_completed_blocks(service, monkeypatch):
-    from alldayrec import compute, late, late_store
+    from alldayrec import compute, late, late_store, store
 
-    jobs = iter([1, 2, 1, 2])
+    jobs = iter([1, 2, 3, 1, 2])
     seen = []
 
     class Finished(Exception):
@@ -420,9 +420,13 @@ def test_late_interleaved_claims_keep_completed_blocks(service, monkeypatch):
         job = next(jobs, None)
         if job is None:
             raise Finished
+        if job == 3:
+            return {"id": job}  # storage outage before any audio is available
         return {"id": job, "ranges": "[[0,10000]]"}
 
     async def process(span):
+        if span["id"] == 3:
+            raise store.Unreachable("offline")
         cache = span.setdefault("_blocks", {})
         seen.append(cache.get("window"))
         cache["window"] = {(0, SR): span["id"]}

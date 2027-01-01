@@ -321,9 +321,9 @@ async def processor():
             late_store.queue_summaries()
             await anyio.sleep(2)
             continue
-        key = (span["id"], span["ranges"])
-        if key in pending:
-            span["_blocks"] = pending.pop(key)
+        cached = pending.pop(span["id"], None)
+        if cached and cached[0] == span.get("ranges"):
+            span["_blocks"] = cached[1]
         T().late_claim = (span["id"], time.time())
         owner.active_batches += 1
         try:
@@ -346,7 +346,7 @@ async def processor():
                 continue
             if isinstance(e, asr.ASRError):
                 if any(span.get("_blocks", {}).values()):
-                    pending[key] = span["_blocks"]
+                    pending[span["id"]] = (span["ranges"], span["_blocks"])
                     if len(pending) > 16:  # bound stale entries if the ledger merges or splits waiting spans
                         del pending[next(iter(pending))]
                 late_store.unreachable(span, delay=e.retry_after_s)
