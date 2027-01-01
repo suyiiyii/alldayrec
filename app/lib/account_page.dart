@@ -37,7 +37,14 @@ class AccountPage extends StatefulWidget {
   final AccountUiHost host;
 
   /// Another self-hosted server or token.
-  final Future<void> Function(String server, String token, {String? serverId}) onConnect;
+  final Future<void> Function(
+    String server,
+    String token, {
+    String? serverId,
+    String? instanceId,
+    String? serverVerifyPub,
+    String? queueOwner,
+  }) onConnect;
 
   /// Signs out; the sign-in page of [next] follows.
   final Future<void> Function(AuthMode next) onSignOut;

@@ -304,4 +304,148 @@ void main() {
       );
     });
   }
+
+  for (final outcome in [
+    'valid',
+    'bad signature',
+    'wrong instance',
+    'expired ts',
+    'downgrade attempt',
+    'wrong id',
+  ]) {
+    test('pinned Ed25519 verify enforces signature without downgrading • $outcome', () async {
+      const old = 'http://127.0.0.1:1';
+      const key = 'example';
+      const inst = 'inst_home_001';
+      const pub = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+      const validSig = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+      final fixedNow = DateTime.utc(2027, 1, 2, 12, 0, 0);
+      final fixedTs = fixedNow.millisecondsSinceEpoch ~/ 1000;
+
+      final s = Settings()
+        ..server = old
+        ..token = key
+        ..serverId = identity
+        ..instanceId = inst
+        ..serverVerifyPub = pub
+        ..queueOwner = 'qo_alice';
+      final sessions = SessionController()
+        ..bind(AccountSession(server: old, accessToken: key));
+      final calls = <String>[], paths = <String>[];
+      await s.save();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        if (call.method == 'discoverServers') return [record(server.port)];
+        if (call.method == 'rememberMove') return true;
+        if (call.method == 'account') {
+          expect(call.arguments['queueOwner'], 'qo_alice');
+          expect(call.arguments['instanceId'], inst);
+          expect(call.arguments['accountId'], isNull);
+          return null;
+        }
+        return null;
+      });
+      String? capturedMsg;
+      server.listen((req) async {
+        paths.add(req.uri.path);
+        final res = req.response;
+        expect(req.uri.path, '/api/pair/verify');
+        expect(req.headers.value('Authorization'), isNull);
+        expect(req.cookies, isEmpty);
+        final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map;
+        expect(body['mode'], 'ed25519');
+        expect(body['server_id'], identity);
+        expect(body['instance_id'], inst);
+        final nonce = body['nonce'] as String;
+        if (outcome == 'downgrade attempt') {
+          // Attacker tries to answer with legacy v1 HMAC format when Ed25519 pubkey is pinned.
+          res.write(jsonEncode({'v': 1, 'server_id': identity, 'nonce': nonce, 'proof': '0' * 64}));
+        } else {
+          final respInst = outcome == 'wrong instance' ? 'inst_other' : inst;
+          final respId = outcome == 'wrong id' ? 'other-server' : identity;
+          final respTs = outcome == 'expired ts' ? fixedTs - 600 : fixedTs;
+          capturedMsg = 'alldayrec-verify-ed25519-v1\n$respId\n$respInst\n$nonce\n$respTs';
+          res.write(jsonEncode({
+            'v': 2,
+            'alg': 'ed25519',
+            'server_id': respId,
+            'instance_id': respInst,
+            'nonce': nonce,
+            'ts': respTs,
+            'signature': validSig,
+          }));
+        }
+        await res.close();
+      });
+
+      Future<void> check(bool offline) => sessions.checkAddress(
+        s,
+        offline: offline,
+        now: () => fixedNow,
+        verifyEd25519: (p, sig, msg) async {
+          expect(p, pub);
+          expect(sig, validSig);
+          expect(msg, capturedMsg);
+          return outcome == 'valid';
+        },
+        current: () => true,
+        rebind: () async {
+          await s.save();
+          sessions.bind(AccountSession(server: s.server, accessToken: s.token));
+          await sessions.syncRecorder(s);
+        },
+      );
+
+      await check(true);
+      await check(true);
+      final verified = outcome == 'valid';
+      expect(paths, ['/api/pair/verify']);
+      expect(calls, ['discoverServers', if (verified) ...['rememberMove', 'account']]);
+      expect(
+        (await SharedPreferences.getInstance()).getString('server'),
+        verified ? item.url : old,
+      );
+    });
+  }
+
+  test('pairWithDetails returns instance_id, server_verify_pub, and queue_owner', () async {
+    const pub = 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC';
+    server.listen((req) async {
+      final res = req.response;
+      if (req.method == 'POST') {
+        res.statusCode = 201;
+        res.write(jsonEncode({
+          'server_id': identity,
+          'request_id': 'req1',
+          'poll_secret': 'poll1',
+          'code': '123456',
+          'expires_in': 120,
+          'instance_id': 'inst_lan',
+          'server_verify_pub': pub,
+        }));
+      } else {
+        res.write(jsonEncode({
+          'status': 'approved',
+          'token': 'dev-tok',
+          'server_id': identity,
+          'instance_id': 'inst_lan',
+          'server_verify_pub': pub,
+          'queue_owner': 'qo_lan_alice',
+        }));
+      }
+      await res.close();
+    });
+    final got = await pairWithDetails(
+      item,
+      version: '1.10.0',
+      interval: Duration.zero,
+      onCode: (_) {},
+      active: () => true,
+    );
+    expect(got.token, 'dev-tok');
+    expect(got.serverId, identity);
+    expect(got.instanceId, 'inst_lan');
+    expect(got.serverVerifyPub, pub);
+    expect(got.queueOwner, 'qo_lan_alice');
+  });
 }

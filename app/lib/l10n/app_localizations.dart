@@ -2693,20 +2693,56 @@ abstract class AppLocalizations {
   /// No description provided for @noteUploadRefused.
   ///
   /// In zh, this message translates to:
-  /// **'上传被拒绝（{detail}），已暂停；没传的录音留在手机上。检查服务器地址，保存设置后马上重试，否则 30 分钟后自动再试'**
-  String noteUploadRefused(Object detail);
+  /// **'服务器暂时拒绝了上传，已暂停；未上传的录音仍保存在手机上。检查服务器地址并保存后立即重试'**
+  String get noteUploadRefused;
+
+  /// No description provided for @noteUploadForbidden.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前账号没有上传权限，上传已暂停；未上传的录音仍保存在手机上'**
+  String get noteUploadForbidden;
 
   /// No description provided for @noteUploadUnauthorized.
   ///
   /// In zh, this message translates to:
-  /// **'上传被拒绝（{detail}）：登录已失效。在「我的 › 账号」重新扫码连接后马上重试；没传的录音留在手机上'**
-  String noteUploadUnauthorized(Object detail);
+  /// **'登录已失效，上传已暂停。重新登录原账号后继续上传，未上传的录音仍保存在手机上'**
+  String get noteUploadUnauthorized;
 
   /// No description provided for @noteUploadUnauthorizedManaged.
   ///
   /// In zh, this message translates to:
-  /// **'上传被拒绝（{detail}）：登录已失效。在「我的 › 账号」退出，重新登录后马上重试；没传的录音留在手机上'**
-  String noteUploadUnauthorizedManaged(Object detail);
+  /// **'登录已失效，上传已暂停。重新登录原账号后继续上传，未上传的录音仍保存在手机上'**
+  String get noteUploadUnauthorizedManaged;
+
+  /// No description provided for @noteUploadUnauthorizedPending.
+  ///
+  /// In zh, this message translates to:
+  /// **'上传已暂停，仍有 {count} 段录音在这台手机上。重新登录原账号后继续上传'**
+  String noteUploadUnauthorizedPending(Object count);
+
+  /// No description provided for @reSignInAction.
+  ///
+  /// In zh, this message translates to:
+  /// **'重新登录'**
+  String get reSignInAction;
+
+  /// No description provided for @viewPendingAction.
+  ///
+  /// In zh, this message translates to:
+  /// **'查看待传'**
+  String get viewPendingAction;
+
+  /// No description provided for @identityChangedBanner.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前连接的服务器账号发生变化，上传已暂停，未上传的录音仍保存在手机上。请重新登录确认'**
+  String get identityChangedBanner;
+
+  /// No description provided for @reSignInInvalidCredential.
+  ///
+  /// In zh, this message translates to:
+  /// **'登录验证未通过，请重新扫码或核对连接信息；未上传的录音仍保存在手机上'**
+  String get reSignInInvalidCredential;
 
   /// No description provided for @noteEndFailed.
   ///

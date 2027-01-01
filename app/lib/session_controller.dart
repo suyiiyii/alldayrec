@@ -29,6 +29,9 @@ class SessionController {
       );
       if (session != null && session.isSignedIn && validServer(session.server)) {
         config.serverId = null;
+        config.queueOwner = null;
+        config.instanceId = null;
+        config.serverVerifyPub = null;
         config.authMode = AuthMode.managed.name;
         config.server = session.server;
         config.token = session.accessToken;
@@ -65,7 +68,16 @@ class SessionController {
       return;
     }
     final selfHosted = config.authMode != AuthMode.managed.name && config.uploadToken.trim().isEmpty;
-    await Recorder.account(server, token, uploadToken: config.uploadToken, accountId: accountId, pollTalk: selfHosted);
+    await Recorder.account(
+      server,
+      token,
+      uploadToken: config.uploadToken,
+      accountId: accountId,
+      queueOwner: selfHosted ? config.queueOwner : null,
+      instanceId: selfHosted ? config.instanceId : null,
+      serverId: selfHosted ? config.serverId : null,
+      pollTalk: selfHosted,
+    );
   }
 
   int? _offlineGeneration;
@@ -73,16 +85,29 @@ class SessionController {
   /// Two consecutive transport failures in the same session. Authorization
   /// failures and old servers without client-config never trigger discovery.
   Future<void> checkAddress(Settings config, {required bool offline,
+      Ed25519Verifier? verifyEd25519,
+      DateTime Function()? now,
       required bool Function() current, required Future<void> Function() rebind}) async {
     final previous = _offlineGeneration;
     _offlineGeneration = offline ? generation : null;
     final id = config.serverId, old = server, credential = token;
+    final inst = config.instanceId, pub = config.serverVerifyPub;
     if (!offline || previous != generation || id == null || config.authMode == 'managed') return;
     final started = generation;
     bool same() => current() && signedIn && started == generation && config.server == old &&
-        config.effectiveUploadToken == credential && config.serverId == id;
+        config.effectiveUploadToken == credential && config.serverId == id &&
+        config.instanceId == inst && config.serverVerifyPub == pub;
     if (!same()) return;
-    final address = await verifiedMove(old, credential, id, current: same);
+    final address = await verifiedMove(
+      old,
+      credential,
+      id,
+      instanceId: inst,
+      serverVerifyPub: pub,
+      verifyEd25519: verifyEd25519,
+      now: now,
+      current: same,
+    );
     if (address == null || !same()) return;
     await serialize(() async {
       if (!same() || !await Recorder.rememberMove(old, address) || !same()) return;

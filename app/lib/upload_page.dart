@@ -13,7 +13,8 @@ import 'settings.dart';
 /// The phone's upload queue (from the native side's status) and how far the server has got with this device's audio.
 class UploadPage extends StatefulWidget {
   final Settings settings;
-  const UploadPage({super.key, required this.settings});
+  final VoidCallback? onReSignIn;
+  const UploadPage({super.key, required this.settings, this.onReSignIn});
   @override
   State<UploadPage> createState() => _UploadPageState();
 }
@@ -113,11 +114,30 @@ class _UploadPageState extends State<UploadPage> {
           Card.filled(
             margin: const EdgeInsets.only(top: 12),
             color: cs.errorContainer,
-            child: ListTile(
-                leading: Icon(Icons.error_outline_rounded, color: cs.onErrorContainer),
-                title: Text(nativeText(context, st['note'], managed: widget.settings.authMode == 'managed'), style: TextStyle(color: cs.onErrorContainer))),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ListTile(
+                      leading: Icon(Icons.error_outline_rounded, color: cs.onErrorContainer),
+                      title: Text(nativeText(context, st['note'], managed: widget.settings.authMode == 'managed'),
+                          style: TextStyle(color: cs.onErrorContainer))),
+                  if (st['note'] is Map && (st['note'] as Map)['code'] == 'uploadUnauthorized' && widget.onReSignIn != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                      child: FilledButton.icon(
+                        key: const Key('upload_page_resign_in'),
+                        onPressed: widget.onReSignIn,
+                        icon: const Icon(Icons.login_rounded),
+                        label: Text(l.reSignInAction),
+                      ),
+                    ),
+                ],
+              ),
+            ),
           ),
-        if (pending > 0 && !running && !uploading)
+        if (pending > 0 && !running && !uploading && !(st['note'] is Map && (st['note'] as Map)['code'] == 'uploadUnauthorized'))
           Padding(
               padding: const EdgeInsets.only(top: 12),
               child: !widget.settings.hasUploadCredentials ? Text(l.uploadsPaused) : FilledButton.icon(onPressed: Recorder.upload, icon: const Icon(Icons.cloud_upload_rounded), label: Text(l.uploadNow))),

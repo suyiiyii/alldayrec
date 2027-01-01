@@ -40,6 +40,9 @@ class Recorder {
     required String auth,
     String? upload,
     String? accountId,
+    String? queueOwner,
+    String? instanceId,
+    String? serverId,
     bool? pollTalk,
   }) {
     final separated = upload?.trim() ?? '';
@@ -47,13 +50,17 @@ class Recorder {
     if (!validServer(server) || effective.trim().isEmpty) {
       throw PlatformException(code: 'connectionRequired');
     }
+    final selfHosted = separated.isEmpty && (accountId == null || accountId.isEmpty);
     return {
       'server': server,
       'token': effective,
       if (separated.isNotEmpty) 'uploadToken': separated,
       if (separated.isNotEmpty && auth.isNotEmpty) 'ownershipBearer': auth,
       if (accountId != null && accountId.isNotEmpty) 'accountId': accountId,
-      if (pollTalk != null) 'pollTalk': pollTalk && separated.isEmpty && (accountId == null || accountId.isEmpty),
+      if (selfHosted && queueOwner != null && queueOwner.isNotEmpty) 'queueOwner': queueOwner,
+      if (selfHosted && instanceId != null && instanceId.isNotEmpty) 'instanceId': instanceId,
+      if (selfHosted && serverId != null && serverId.isNotEmpty) 'serverId': serverId,
+      if (pollTalk != null) 'pollTalk': pollTalk && selfHosted,
     };
   }
 
@@ -62,12 +69,18 @@ class Recorder {
     required String token,
     String? uploadToken,
     String? accountId,
+    String? queueOwner,
+    String? instanceId,
+    String? serverId,
     bool? pollTalk,
     required String device,
     required Map<String, int> slices,
   }) =>
       _ch.invokeMethod('startMic', {
-        ..._credentialArgs(server: server, auth: token, upload: uploadToken, accountId: accountId, pollTalk: pollTalk),
+        ..._credentialArgs(
+          server: server, auth: token, upload: uploadToken, accountId: accountId,
+          queueOwner: queueOwner, instanceId: instanceId, serverId: serverId, pollTalk: pollTalk,
+        ),
         'device': device,
         ...slices,
       });
@@ -83,6 +96,9 @@ class Recorder {
     String? token,
     String? uploadToken,
     String? accountId,
+    String? queueOwner,
+    String? instanceId,
+    String? serverId,
     bool? pollTalk,
     String? deviceName,
     Map<String, int>? slices,
@@ -91,7 +107,10 @@ class Recorder {
         'device': device,
         'enabled': enabled,
         if (enabled && server != null && token != null)
-          ..._credentialArgs(server: server, auth: token, upload: uploadToken, accountId: accountId, pollTalk: pollTalk),
+          ..._credentialArgs(
+            server: server, auth: token, upload: uploadToken, accountId: accountId,
+            queueOwner: queueOwner, instanceId: instanceId, serverId: serverId, pollTalk: pollTalk,
+          ),
         'deviceName': ?deviceName,
         ...?slices,
       });
@@ -101,12 +120,18 @@ class Recorder {
     required String token,
     String? uploadToken,
     String? accountId,
+    String? queueOwner,
+    String? instanceId,
+    String? serverId,
     bool? pollTalk,
     required String device,
     required Map<String, int> slices,
   }) =>
       _ch.invokeMethod('syncDevices', {
-        ..._credentialArgs(server: server, auth: token, upload: uploadToken, accountId: accountId, pollTalk: pollTalk),
+        ..._credentialArgs(
+          server: server, auth: token, upload: uploadToken, accountId: accountId,
+          queueOwner: queueOwner, instanceId: instanceId, serverId: serverId, pollTalk: pollTalk,
+        ),
         'device': device,
         ...slices,
       });
@@ -116,13 +141,19 @@ class Recorder {
     required String token,
     String? uploadToken,
     String? accountId,
+    String? queueOwner,
+    String? instanceId,
+    String? serverId,
     bool? pollTalk,
     required String device,
     required String source,
     required Map<String, int> slices,
   }) =>
       _ch.invokeMethod('start', {
-        ..._credentialArgs(server: server, auth: token, upload: uploadToken, accountId: accountId, pollTalk: pollTalk),
+        ..._credentialArgs(
+          server: server, auth: token, upload: uploadToken, accountId: accountId,
+          queueOwner: queueOwner, instanceId: instanceId, serverId: serverId, pollTalk: pollTalk,
+        ),
         'device': device,
         'source': source,
         ...slices,
@@ -133,6 +164,29 @@ class Recorder {
   }
   static Future<bool> rememberMove(String from, String to) async =>
       await _ch.invokeMethod<bool>('rememberMove', {'from': from, 'to': to}) == true;
+  static Future<bool> verifyEd25519(String pub, String sig, String message) async {
+    try {
+      return await _ch.invokeMethod<bool>('verifyEd25519', {'pub': pub, 'sig': sig, 'message': message}) == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+  static Future<void> prepareSwitch() async {
+    try {
+      await _ch.invokeMethod<void>('prepareSwitch');
+    } on MissingPluginException {
+      // Test hosts without native switch hook.
+    }
+  }
+  static Future<void> resumeSwitch() async {
+    try {
+      await _ch.invokeMethod<void>('resumeSwitch');
+    } on MissingPluginException {
+      // Test hosts without native switch hook.
+    }
+  }
   static Future<void> slices(Map<String, int> slices) => _ch.invokeMethod('slices', slices);  // a running recorder takes them at once
   /// Persists server-delivered `capture_upload` parameters in native storage (null/empty restores defaults).
   static Future<Map?> captureUpload(Map<String, dynamic>? config, {required int requestedAtMs}) async {
@@ -160,17 +214,31 @@ class Recorder {
   static Future<void> verifyAccount(String server, String? accountId) =>
       _ch.invokeMethod('account', {'server': server, 'accountId': accountId, 'verifyOnly': true});
 
-  // Stable managed identity lets the native queue reject uploads belonging to another account.
-  static Future<void> account(String server, String token, {String? uploadToken, String? accountId, bool? pollTalk}) {
+  // Stable managed identity (accountId) or self-hosted queueOwner lets the native queue isolate accounts
+  // and resume the same account's queue across credential rotations without mixing managed & self-hosted semantics.
+  static Future<void> account(
+    String server,
+    String token, {
+    String? uploadToken,
+    String? accountId,
+    String? queueOwner,
+    String? instanceId,
+    String? serverId,
+    bool? pollTalk,
+  }) {
     final separated = uploadToken?.trim() ?? '';
     final effective = separated.isNotEmpty || accountId != null ? separated : token;
+    final selfHosted = separated.isEmpty && (accountId == null || accountId.isEmpty);
     return _ch.invokeMethod('account', {
       'server': server,
       'token': effective,
       if (separated.isNotEmpty) 'uploadToken': separated,
       if (separated.isNotEmpty && token.isNotEmpty) 'ownershipBearer': token,
       if (accountId != null && accountId.isNotEmpty) 'accountId': accountId,
-      if (pollTalk != null) 'pollTalk': pollTalk && separated.isEmpty && (accountId == null || accountId.isEmpty),
+      if (selfHosted && queueOwner != null && queueOwner.isNotEmpty) 'queueOwner': queueOwner,
+      if (selfHosted && instanceId != null && instanceId.isNotEmpty) 'instanceId': instanceId,
+      if (selfHosted && serverId != null && serverId.isNotEmpty) 'serverId': serverId,
+      if (pollTalk != null) 'pollTalk': pollTalk && selfHosted,
     });
   }
   static Future<void> foreground(bool on) => _ch.invokeMethod('foreground', {'on': on});

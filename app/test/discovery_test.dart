@@ -55,7 +55,15 @@ void main() {
               body: ConnectionPage(
                 form: ConnectionForm(
                   initialServer: '',
-                  onConnect: (url, key, {serverId}) async => logins.add(url),
+                  onConnect: (
+                    url,
+                    key, {
+                    serverId,
+                    instanceId,
+                    serverVerifyPub,
+                    queueOwner,
+                  }) async =>
+                      logins.add(url),
                 ),
               ),
             ),

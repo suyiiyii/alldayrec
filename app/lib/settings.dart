@@ -42,6 +42,12 @@ const defaultSlices = {'foreground': 1, 'background': 20, 'screenOff': 60};
 class Settings {
   String server = '', token = '';  // your server: typed in 设置 or scanned from the web page's 连接手机 QR
   String? serverId;
+  /// Stable self-hosted upload queue owner returned by `/api/client-config` (NEVER reused as managed `accountId`).
+  String? queueOwner;
+  /// Stable self-hosted server installation ID returned by `/api/client-config` / LAN pairing.
+  String? instanceId;
+  /// Pinned Ed25519 verification public key for trusted LAN address changes.
+  String? serverVerifyPub;
   /// Dedicated background upload credential when supplied by a managed auth adapter.
   /// Stored only in secure storage (never in plain SharedPreferences); empty in self-hosted mode.
   String uploadToken = '';
@@ -87,6 +93,14 @@ class Settings {
     s.token = s.authMode == 'managed' ? '' : p.getString('token') ?? '';
     final id = p.getString('server_id');
     if (s.authMode != 'managed' && s.token.isNotEmpty && validServerId(id)) s.serverId = id;
+    if (s.authMode != 'managed' && s.token.isNotEmpty) {
+      final qo = p.getString('queue_owner');
+      if (validIdentityId(qo)) s.queueOwner = qo;
+      final inst = p.getString('instance_id');
+      if (validIdentityId(inst)) s.instanceId = inst;
+      final pub = p.getString('server_verify_pub');
+      if (validVerifyPub(pub)) s.serverVerifyPub = pub;
+    }
     s.device = (await Recorder.deviceName()).replaceAll(RegExp(r'[^\p{L}\p{N}._-]+', unicode: true), '_');
     final inferredOwner = glanceOwnerKey(server: s.server, token: s.token, authMode: s.authMode);
     s.glanceOwner = inferredOwner ?? p.getString('glance_owner');
@@ -116,10 +130,25 @@ class Settings {
         throw StateError('Could not clear previous lock-screen summary owner');
       }
     }
-    if (!persistToken || authMode == 'managed' || token.isEmpty) serverId = null;
+    if (!persistToken || authMode == 'managed' || token.isEmpty) {
+      serverId = null;
+      queueOwner = null;
+      instanceId = null;
+      serverVerifyPub = null;
+    }
     if ((prevServer != server || prevToken != token || serverId == null) &&
         p.containsKey('server_id') && !await p.remove('server_id')) {
       throw StateError('Could not clear previous server identity');
+    }
+    for (final (key, value) in [
+      ('queue_owner', queueOwner),
+      ('instance_id', instanceId),
+      ('server_verify_pub', serverVerifyPub),
+    ]) {
+      if ((prevServer != server || prevToken != token || value == null) &&
+          p.containsKey(key) && !await p.remove(key)) {
+        throw StateError('Could not clear previous $key');
+      }
     }
     // Never pair the former server's secret with another host after a partial save.
     if (prevServer != server && p.containsKey('token')) {
@@ -133,6 +162,15 @@ class Settings {
     }
     if (validServerId(serverId) && !await p.setString('server_id', serverId!)) {
       throw StateError('Could not save server identity');
+    }
+    if (validIdentityId(queueOwner) && !await p.setString('queue_owner', queueOwner!)) {
+      throw StateError('Could not save queue owner');
+    }
+    if (validIdentityId(instanceId) && !await p.setString('instance_id', instanceId!)) {
+      throw StateError('Could not save instance identity');
+    }
+    if (validVerifyPub(serverVerifyPub) && !await p.setString('server_verify_pub', serverVerifyPub!)) {
+      throw StateError('Could not save server verification key');
     }
     if (authMode != null) {
       if (!await p.setString('auth_mode', authMode!)) throw StateError('Could not save the mode');
@@ -155,6 +193,137 @@ class Settings {
   }
 }
 
+/// Non-secret server identity metadata returned by `/api/client-config`.
+class ServerIdentityInfo {
+  final String? serverId;
+  final String? instanceId;
+  final String? queueOwner;
+  final String? serverVerifyPub;
+
+  const ServerIdentityInfo({
+    this.serverId,
+    this.instanceId,
+    this.queueOwner,
+    this.serverVerifyPub,
+  });
+
+  static ServerIdentityInfo parse(Map body) {
+    final srv = validServerId(body['server_id']) ? body['server_id'] as String : null;
+    final inst = validIdentityId(body['instance_id']) ? body['instance_id'] as String : null;
+    final rawOwner = body['queue_owner'] ?? body['account_uid'];
+    final qo = validIdentityId(rawOwner) ? rawOwner as String : null;
+    final pub = validVerifyPub(body['server_verify_pub']) ? body['server_verify_pub'] as String : null;
+    return ServerIdentityInfo(serverId: srv, instanceId: inst, queueOwner: qo, serverVerifyPub: pub);
+  }
+}
+
+enum ServerProbeStatus { ok, unauthorized, unreachable }
+
+class ServerProbeResult {
+  final ServerProbeStatus status;
+  final ServerIdentityInfo? identity;
+  const ServerProbeResult(this.status, [this.identity]);
+}
+
+/// Durable journal for an in-flight self-hosted credential switch (no plaintext token stored).
+/// Allows safe recovery after a process kill without losing local audio or misbinding queues.
+class PendingCredentialSwitch {
+  static const _key = 'pending_credential_switch';
+  final String targetServer;
+  final String? queueOwner;
+  final String? instanceId;
+  final String? serverId;
+  final int startedAtMs;
+
+  const PendingCredentialSwitch({
+    required this.targetServer,
+    this.queueOwner,
+    this.instanceId,
+    this.serverId,
+    required this.startedAtMs,
+  });
+
+  static Future<void> write(PendingCredentialSwitch record) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_key, jsonEncode({
+      'server': record.targetServer,
+      if (record.queueOwner != null) 'queueOwner': record.queueOwner,
+      if (record.instanceId != null) 'instanceId': record.instanceId,
+      if (record.serverId != null) 'serverId': record.serverId,
+      'startedAtMs': record.startedAtMs,
+    }));
+  }
+
+  static Future<PendingCredentialSwitch?> read() async {
+    final p = await SharedPreferences.getInstance();
+    final raw = p.getString(_key);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final map = jsonDecode(raw);
+      if (map is! Map || map['server'] is! String) return null;
+      return PendingCredentialSwitch(
+        targetServer: map['server'] as String,
+        queueOwner: map['queueOwner'] as String?,
+        instanceId: map['instanceId'] as String?,
+        serverId: map['serverId'] as String?,
+        startedAtMs: (map['startedAtMs'] as num?)?.toInt() ?? 0,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> clear() async {
+    final p = await SharedPreferences.getInstance();
+    if (p.containsKey(_key)) await p.remove(_key);
+  }
+}
+
+/// Isolated pre-commit credential probe against `GET /api/client-config`.
+/// Never mutates Settings, native queues, cookies, or ambient state.
+Future<ServerProbeResult> probeServerIdentity(String server, String token) async {
+  final normServer = server.trim().replaceFirst(RegExp(r'/+$'), '');
+  final bearer = token.trim();
+  if (!validServer(normServer) || bearer.isEmpty) {
+    return const ServerProbeResult(ServerProbeStatus.unreachable);
+  }
+  final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+  try {
+    final req = await c.getUrl(Uri.parse('$normServer/api/client-config'));
+    req.followRedirects = false;
+    req.headers.set('Authorization', 'Bearer $bearer');
+    var res = await req.close().timeout(const Duration(seconds: 10));
+    if (res.isRedirect) {
+      final location = res.headers.value(HttpHeaders.locationHeader);
+      if (location == null) return const ServerProbeResult(ServerProbeStatus.unreachable);
+      final target = req.uri.resolve(location);
+      if (req.uri.scheme != 'http' || target.scheme != 'https' || !strictOrigin(target.toString(), normServer)) {
+        return const ServerProbeResult(ServerProbeStatus.unreachable);
+      }
+      await res.drain<void>().timeout(const Duration(seconds: 10));
+      final secure = await c.getUrl(target);
+      secure.followRedirects = false;
+      secure.headers.set('Authorization', 'Bearer $bearer');
+      res = await secure.close().timeout(const Duration(seconds: 10));
+    }
+    if (res.statusCode == HttpStatus.unauthorized) {
+      await res.drain<void>().timeout(const Duration(seconds: 5));
+      return const ServerProbeResult(ServerProbeStatus.unauthorized);
+    }
+    if (res.statusCode != HttpStatus.ok) {
+      await res.drain<void>().timeout(const Duration(seconds: 5));
+      return const ServerProbeResult(ServerProbeStatus.unreachable);
+    }
+    final decoded = jsonDecode(await res.transform(utf8.decoder).join().timeout(const Duration(seconds: 10)));
+    if (decoded is! Map) return const ServerProbeResult(ServerProbeStatus.unreachable);
+    return ServerProbeResult(ServerProbeStatus.ok, ServerIdentityInfo.parse(decoded));
+  } catch (_) {
+    return const ServerProbeResult(ServerProbeStatus.unreachable);
+  } finally {
+    c.close(force: true);
+  }
+}
+
 /// Piece lengths from the server, so they change without a new build; the last answer is kept for offline starts.
 class Slices {
   static Future<Map<String, int>> cached() async {
@@ -163,12 +332,16 @@ class Slices {
   }
 
   /// The server's lengths, stored; null when it cannot be asked (offline, an older server).
-  /// Also caches the tenant's optional `client_perf` flag when present, and tells the views of /me the server's pages
-  /// know (none from an older server).
+  /// Also caches the tenant's optional `client_perf` flag when present, tells the views of /me the server's pages
+  /// know (none from an older server), and learns stable self-hosted identity (`queue_owner`, `instance_id`,
+  /// `server_verify_pub`) with mismatch protection.
   static Future<Map<String, int>?> fetch(Settings s, {
     void Function(bool enabled)? onClientPerf,
     void Function(Set<String> views)? onWebViews,
     void Function()? onUnreachable,
+    void Function()? onUnauthorized,
+    void Function(ServerIdentityInfo info)? onIdentity,
+    void Function()? onIdentityMismatch,
     void Function(Map body)? onExtensions,
     void Function(Map<String, dynamic>? raw, int requestedAtMs)? onCaptureUpload,
     bool Function()? stillCurrent,
@@ -197,16 +370,52 @@ class Slices {
         secure.headers.set('Authorization', 'Bearer $bearer');
         res = await secure.close().timeout(const Duration(seconds: 15));
       }
-      if (!current() || res.statusCode != HttpStatus.ok) return null;
+      if (!current()) return null;
+      if (res.statusCode == HttpStatus.unauthorized) {
+        await res.drain<void>().timeout(const Duration(seconds: 5));
+        if (current()) onUnauthorized?.call();
+        return null;
+      }
+      if (res.statusCode != HttpStatus.ok) return null;
       final body = jsonDecode(await res.transform(utf8.decoder).join().timeout(const Duration(seconds: 15))) as Map;
       if (!current()) return null;
       final p = await SharedPreferences.getInstance();
       if (!current()) return null;
-      final id = body['server_id'];
-      if (s.authMode != 'managed' && s.serverId == null && validServerId(id)) {
-        s.serverId = id as String;
-        await p.setString('server_id', id);
-        if (!current()) return null;
+      final info = ServerIdentityInfo.parse(body);
+      if (s.authMode != 'managed') {
+        final instMismatch = s.instanceId != null && info.instanceId != null && s.instanceId != info.instanceId;
+        final ownerMismatch = s.queueOwner != null && info.queueOwner != null && s.queueOwner != info.queueOwner;
+        final pubMismatch = s.serverVerifyPub != null && info.serverVerifyPub != null && s.serverVerifyPub != info.serverVerifyPub;
+        if (instMismatch || ownerMismatch || pubMismatch) {
+          onIdentityMismatch?.call();
+          return null;
+        }
+        var learned = false;
+        if (s.serverId == null && info.serverId != null) {
+          s.serverId = info.serverId;
+          await p.setString('server_id', info.serverId!);
+          if (!current()) return null;
+          learned = true;
+        }
+        if (s.instanceId == null && info.instanceId != null) {
+          s.instanceId = info.instanceId;
+          await p.setString('instance_id', info.instanceId!);
+          if (!current()) return null;
+          learned = true;
+        }
+        if (s.queueOwner == null && info.queueOwner != null) {
+          s.queueOwner = info.queueOwner;
+          await p.setString('queue_owner', info.queueOwner!);
+          if (!current()) return null;
+          learned = true;
+        }
+        if (s.serverVerifyPub == null && info.serverVerifyPub != null) {
+          s.serverVerifyPub = info.serverVerifyPub;
+          await p.setString('server_verify_pub', info.serverVerifyPub!);
+          if (!current()) return null;
+          learned = true;
+        }
+        if (learned) onIdentity?.call(info);
       }
       onExtensions?.call(body);
       final rawCaptureUpload = body['capture_upload'];

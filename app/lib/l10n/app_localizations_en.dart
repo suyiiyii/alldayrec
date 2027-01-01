@@ -1573,19 +1573,39 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String noteUploadRefused(Object detail) {
-    return 'Upload refused ($detail); paused. The pieces not sent stay on the phone. Check the server address: saving the settings retries at once, else it tries again in 30 min';
+  String get noteUploadRefused =>
+      'The server refused the upload, so uploads are paused. Unsent recordings stay on this phone. Check the server address and save to retry now.';
+
+  @override
+  String get noteUploadForbidden =>
+      'This account does not have permission to upload. Uploads are paused, and unsent recordings stay on this phone.';
+
+  @override
+  String get noteUploadUnauthorized =>
+      'Sign-in expired and uploads are paused. Sign in to the same account to continue uploading; unsent recordings stay on this phone.';
+
+  @override
+  String get noteUploadUnauthorizedManaged =>
+      'Sign-in expired and uploads are paused. Sign in to the same account to continue uploading; unsent recordings stay on this phone.';
+
+  @override
+  String noteUploadUnauthorizedPending(Object count) {
+    return 'Uploads paused. $count recordings are still on this phone. Sign in to the same account to continue uploading.';
   }
 
   @override
-  String noteUploadUnauthorized(Object detail) {
-    return 'Upload refused ($detail): signed out. Scan the code again in Me › Account: it retries at once; the pieces not sent stay on the phone';
-  }
+  String get reSignInAction => 'Sign in again';
 
   @override
-  String noteUploadUnauthorizedManaged(Object detail) {
-    return 'Upload refused ($detail): signed out. Sign out in Me › Account and sign in again: it retries at once; the pieces not sent stay on the phone';
-  }
+  String get viewPendingAction => 'View pending';
+
+  @override
+  String get identityChangedBanner =>
+      'The connected server account changed. Uploads are paused and unsent recordings stay on this phone. Please sign in again to confirm.';
+
+  @override
+  String get reSignInInvalidCredential =>
+      'Sign-in could not be verified. Please scan the code again or check your connection details; unsent recordings remain on this phone.';
 
   @override
   String noteEndFailed(Object detail) {

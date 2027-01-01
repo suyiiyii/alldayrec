@@ -17,7 +17,9 @@ final codes = <Map<String, Object?>>[
   {'code': 'connected'}, {'code': 'beanIdle'}, {'code': 'linkError', 'detail': 'GATT 133'}, {'code': 'synced', 'at': 1800000000000, 'kb': 1234},
   {'code': 'notConnected'}, {'code': 'rejected'},
   {'code': 'uploadFailed', 'detail': 'HTTP 502'}, {'code': 'uploadRefused', 'detail': 'HTTP 404'},
-  {'code': 'uploadUnauthorized', 'detail': 'HTTP 401'}, {'code': 'endFailed', 'detail': 'HTTP 502'}, {'code': 'archiveFailed', 'detail': 'EIO'},
+  {'code': 'uploadForbidden', 'pending': 2},
+  {'code': 'uploadUnauthorized', 'pending': 3}, {'code': 'uploadUnauthorized'},
+  {'code': 'endFailed', 'detail': 'HTTP 502'}, {'code': 'archiveFailed', 'detail': 'EIO'},
   {'code': 'killed', 'count': 7}, {'code': 'interrupted', 'at': 1800000000000},
   {'code': 'routeFailed', 'at': 1800000000000, 'detail': 'busy'}, {'code': 'resumeFailed', 'at': 1800000000000, 'detail': 'busy'},
   {'code': 'dfuPreparing'}, {'code': 'dfuRebooting'}, {'code': 'dfuStarting'}, {'code': 'dfuProgress', 'pct': 42, 'kbps': 1.94},
@@ -72,14 +74,16 @@ void main() {
     expect(nativeText(zh, {'code': 'scanning', 'name': 'LR-P3-2420'}), '正在找 LR-P3-2420');
     expect(nativeText(zh, {'code': 'dfuProgress', 'pct': 42, 'kbps': 1.94}), '升级中 42% · 1.9 KB/s');
     expect(nativeText(zh, {'code': 'dfuFailed', 'why': 'dfuNoConnect'}), '升级失败：连不上录音设备（录音设备还在就再试一次，不见了就插 USB 用 lr.sh flash 刷）');
-    const refused = {'code': 'uploadUnauthorized', 'detail': 'HTTP 401'};  // only a self-hosted connection has a code to scan
-    expect(nativeText(zh, refused), contains('扫码'));
-    expect(nativeText(zh, refused, managed: true), allOf(contains('重新登录'), isNot(contains('扫码'))));
+    const refused = {'code': 'uploadUnauthorized', 'pending': 3};
+    expect(nativeText(zh, refused), allOf(contains('上传已暂停'), contains('3 段录音'), contains('重新登录'), isNot(contains('401')), isNot(contains('HTTP'))));
+    expect(nativeText(zh, const {'code': 'uploadForbidden', 'pending': 2}), allOf(contains('没有上传权限'), isNot(contains('403')), isNot(contains('HTTP'))));
+    expect(nativeText(zh, const {'code': 'uploadUnauthorized'}, managed: true), allOf(contains('重新登录'), isNot(contains('401'))));
     final en = await contextIn(tester, const Locale('en'));
     expect(nativeText(en, {'code': 'kicked'}), contains('Pairing lost (device may have been reset or bound to another phone)'));
     expect(nativeText(en, {'code': 'repairNotFound'}), contains('re-pair'));
-    expect(nativeText(en, refused), contains('Scan the code'));
-    expect(nativeText(en, refused, managed: true), allOf(contains('sign in again'), isNot(contains('Scan'))));
+    expect(nativeText(en, refused), allOf(contains('Uploads paused'), contains('3 recordings'), contains('Sign in'), isNot(contains('401')), isNot(contains('HTTP'))));
+    expect(nativeText(en, const {'code': 'uploadForbidden', 'pending': 2}), allOf(contains('permission'), isNot(contains('403')), isNot(contains('HTTP'))));
+    expect(nativeText(en, const {'code': 'uploadUnauthorized'}, managed: true), allOf(contains('Sign in'), isNot(contains('401'))));
     expect(nativeText(en, {'code': 'dfuFailed', 'why': 'dfuRefused', 'detail': 'Write not permitted'}),
         'Update failed: The recorder refused update mode (Write not permitted) (recorder still there: try again; gone: plug it into USB and flash it with lr.sh flash)');
     expect(nativeText(en, {'code': 'dfuFailed', 'detail': 'Device disconnected'}), startsWith('Update failed: Device disconnected ('));

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -11,6 +12,7 @@ import 'package:live_record/account_page.dart';
 import 'package:live_record/home.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/recorder.dart';
+import 'package:live_record/recorder_status.dart';
 import 'package:live_record/session_controller.dart';
 import 'package:live_record/settings.dart';
 import 'package:live_record/settings_page.dart';
@@ -962,5 +964,127 @@ void main() {
     expect((await SharedPreferences.getInstance()).getBool('glance'), isFalse);
     expect(find.byKey(const Key('fake_managed_sign_in')), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  test('Slices.fetch learns queueOwner without touching accountId, detects mismatch, and supports old servers', () async {
+    final prevHttp = HttpOverrides.current;
+    HttpOverrides.global = null;
+    final srv = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    var mode = 'old';
+    srv.listen((req) async {
+      final res = req.response;
+      if (mode == '401') {
+        res.statusCode = 401;
+        res.write('{"detail":"unauthorized"}');
+      } else if (mode == 'old') {
+        res.write(jsonEncode({'slice': defaultSlices, 'web_views': ['records']}));
+      } else if (mode == 'v1') {
+        res.write(jsonEncode({
+          'slice': defaultSlices,
+          'identity_version': 1,
+          'instance_id': 'inst_srv1',
+          'queue_owner': 'qo_alice_1',
+          'server_verify_pub': 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD',
+        }));
+      } else if (mode == 'mismatch') {
+        res.write(jsonEncode({
+          'slice': defaultSlices,
+          'identity_version': 1,
+          'instance_id': 'inst_srv1',
+          'queue_owner': 'qo_recreated_2',
+          'server_verify_pub': 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD',
+        }));
+      }
+      await res.close();
+    });
+    final channel = const MethodChannel('live_record/recorder');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async => 'TestPhone');
+    addTearDown(() async {
+      await srv.close(force: true);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+      HttpOverrides.global = prevHttp;
+    });
+
+    SharedPreferences.setMockInitialValues({});
+    final url = 'http://127.0.0.1:${srv.port}';
+    final s = Settings()
+      ..server = url
+      ..token = 'tok-1'
+      ..authMode = 'selfHosted';
+    await s.save();
+
+    // 1. Old server without queue_owner works 100% compatibly.
+    expect(await Slices.fetch(s), defaultSlices);
+    expect(s.queueOwner, isNull);
+    expect(s.instanceId, isNull);
+
+    // 2. Upgraded server returns queue_owner + instance_id + server_verify_pub.
+    mode = 'v1';
+    ServerIdentityInfo? learned;
+    expect(await Slices.fetch(s, onIdentity: (i) => learned = i), defaultSlices);
+    expect(learned?.queueOwner, 'qo_alice_1');
+    final reloaded = await Settings.load();
+    expect(reloaded.queueOwner, 'qo_alice_1');
+    expect(reloaded.instanceId, 'inst_srv1');
+    expect(reloaded.serverVerifyPub, 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD');
+
+    // 3. Mid-session identity mismatch triggers onIdentityMismatch and refuses to overwrite pinned owner.
+    mode = 'mismatch';
+    var mismatched = false;
+    expect(await Slices.fetch(s, onIdentityMismatch: () => mismatched = true), isNull);
+    expect(mismatched, isTrue);
+    expect(s.queueOwner, 'qo_alice_1');
+
+    // 4. Isolated credential probe distinguishes 401 vs 200.
+    mode = '401';
+    final denied = await probeServerIdentity(url, 'revoked');
+    expect(denied.status, ServerProbeStatus.unauthorized);
+    mode = 'v1';
+    final ok = await probeServerIdentity(url, 'tok-2');
+    expect(ok.status, ServerProbeStatus.ok);
+    expect(ok.identity?.queueOwner, 'qo_alice_1');
+
+    // 5. PendingCredentialSwitch crash-recovery journal persists and clears cleanly.
+    await PendingCredentialSwitch.write(const PendingCredentialSwitch(
+      targetServer: 'http://127.0.0.1:8770',
+      queueOwner: 'qo_alice_1',
+      instanceId: 'inst_srv1',
+      startedAtMs: 1700000000000,
+    ));
+    final journal = await PendingCredentialSwitch.read();
+    expect(journal?.queueOwner, 'qo_alice_1');
+    expect(journal?.instanceId, 'inst_srv1');
+    await PendingCredentialSwitch.clear();
+    expect(await PendingCredentialSwitch.read(), isNull);
+  });
+
+  testWidgets('UploadAuthPausedBanner shows plain-language 401 copy with single re-login action', (tester) async {
+    var reSignInTapped = 0;
+    var viewPendingTapped = 0;
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('zh'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Scaffold(
+        body: UploadAuthPausedBanner(
+          status: const {
+            'pending': 3,
+            'note': {'code': 'uploadUnauthorized', 'pending': 3},
+          },
+          onReSignIn: () => reSignInTapped++,
+          onViewPending: () => viewPendingTapped++,
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('上传已暂停，仍有 3 段录音在这台手机上'), findsOneWidget);
+    expect(find.textContaining('401'), findsNothing);
+    expect(find.textContaining('HTTP'), findsNothing);
+    await tester.tap(find.byKey(const Key('upload_auth_resign_in')));
+    await tester.tap(find.byKey(const Key('upload_auth_view_pending')));
+    expect(reSignInTapped, 1);
+    expect(viewPendingTapped, 1);
   });
 }
