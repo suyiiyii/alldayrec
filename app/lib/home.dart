@@ -325,6 +325,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   Map status = fakeStatus.isEmpty ? {} : cannedStatus(fakeStatus);
   String note = '';
   bool stopping = false;
+  bool _repairing = false;
   int page = 0;
   List<String> paths = defaultPaths;
   var webs = List<WebViewController?>.filled(defaultPaths.length, null);
@@ -850,7 +851,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   }
 
   bool get _recordingWarning =>
-      status['error'] != null || status['note'] != null || status['micRecovery'] != null || note.isNotEmpty;
+      status['error'] != null || status['note'] != null || status['micRecovery'] != null || note.isNotEmpty ||
+      (ble && bleRepairCandidate(status, boundName: _boundRecorderName) != null);
 
   Widget _webInterface(BuildContext context, WebViewController web) {
     final l = AppLocalizations.of(context);
@@ -2327,6 +2329,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
                 NoticeTile(notice, () => setState(() => _dismissed = (_sessionGen, notice.minimum))),
               if (showMicWarning(status)) const MicWarning(),
               if (ble) BeanSlowBanner(status: status, onWifi: _askBeanWifi, onReconnect: status['dfuBusy'] != true ? _askBeanReconnect : null),
+              if (ble) BleRepairBanner(status: status, boundName: _boundRecorderName, busy: _repairing, onRepair: _repairBle),
               if (!ble) MicRecoveryBanner(status: status, stopping: stopping, onResume: _resumeMic, onStop: _stop),
               Expanded(child: IndexedStack(index: page, children: [  // keeps the WebView alive across pages
               for (final (i, w) in webs.indexed)
@@ -2452,6 +2455,23 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       if (!mounted) return;
       m.clearSnackBars();
       m.showSnackBar(SnackBar(content: Text(platformText(context, e)), behavior: SnackBarBehavior.floating));
+    }
+  }
+
+  Future<void> _repairBle(String name, String id) async {
+    if (_repairing) return;
+    final m = ScaffoldMessenger.of(context);
+    setState(() => _repairing = true);
+    try {
+      await Recorder.repair(name, id);
+      final latest = await Recorder.status();
+      if (mounted) setState(() => status = latest);
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      m.clearSnackBars();
+      m.showSnackBar(SnackBar(content: Text(platformText(context, e)), behavior: SnackBarBehavior.floating));
+    } finally {
+      if (mounted) setState(() => _repairing = false);
     }
   }
 
@@ -2667,6 +2687,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     ];
     return [
       ..._tileRow(tiles),
+      if (!bean)
+        BleRepairBanner(
+          status: s,
+          boundName: _boundRecorderName,
+          busy: _repairing,
+          margin: const EdgeInsets.only(top: 12),
+          onRepair: _repairBle,
+        ),
       if (bean) ...[
         const SizedBox(height: 12),
         BeanControls(connected: connected, recording: hw['recording'] == true, noStorage: beanNoStorage(hw), pausedMin: pausedMin, onDone: _pauseNote),

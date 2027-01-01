@@ -128,6 +128,8 @@ class Recorder {
       _ch.invokeMethod('find', {'address': address, 'name': name, 'seconds': seconds});
   static Future<void> bind(String name, String address, bool force) =>
       _ch.invokeMethod('bind', {'name': name, 'address': address, 'force': force});
+  static Future<void> repair(String name, String address) =>
+      _ch.invokeMethod('repair', {'name': name, 'address': address});
   static Future<void> beanControl(String action, int seconds) =>
       _ch.invokeMethod('beanControl', {'action': action, 'seconds': seconds});
   static Future<void> pause(int s) => _ch.invokeMethod('pause', {'s': s});  // 0: record again

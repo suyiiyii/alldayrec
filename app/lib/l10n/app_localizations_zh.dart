@@ -244,10 +244,11 @@ class AppLocalizationsZh extends AppLocalizations {
       '录音设备绑定到这台手机后开始录音：手机在附近时实时上传，不在时存进它的卡里，回来后在后台自动补传，实时上传照常。没绑定时它不录音，现在用的是手机麦克风。';
 
   @override
-  String get kickedChip => '已被其他手机绑定';
+  String get kickedChip => '配对已失效';
 
   @override
-  String get kickedHelp => '另一台手机绑定了这台录音设备，这台手机不再连它。要拿回来，就重新添加（原来那台手机会被顶掉）。';
+  String get kickedHelp =>
+      '配对已失效（设备可能被重置或被其他手机绑定），这台手机不再自动重连。要恢复连接，请重新添加（若被其他手机绑定，原来那台手机会被顶掉）。';
 
   @override
   String kickedIosForget(Object name) {
@@ -1173,7 +1174,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get linkUnbound => '未绑定录音设备';
 
   @override
-  String get linkKicked => '已被其他手机绑定：在「录音设备」页重新添加';
+  String get linkKicked => '配对已失效（设备可能被重置或被其他手机绑定）：在「录音设备」页重新添加';
 
   @override
   String linkElsewhere(Object name) {
@@ -2091,7 +2092,8 @@ class AppLocalizationsZh extends AppLocalizations {
   String get recorderUnboundShort => '绑定后开始录音，现在用的是手机麦克风';
 
   @override
-  String get kickedShort => '已被另一台手机绑定。重新添加可以拿回来，那台手机会断开。';
+  String get kickedShort =>
+      '配对已失效（设备可能被重置或被其他手机绑定）。重新添加即可恢复连接；若被其他手机绑定，原手机会断开。';
 
   @override
   String get pauseHelp => '暂停期间不录音，之后也补不回来。到时自动继续，也可以提前继续。暂停和继续都要录音设备连着手机。';
@@ -2181,4 +2183,22 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get widgetNoRecorderBound => '尚未绑定录音设备，请先在「录音设备」页添加';
+
+  @override
+  String repairAvailableTitle(Object name) {
+    return '发现可重新配对的 $name';
+  }
+
+  @override
+  String get repairAvailableBody =>
+      '检测到这台录音设备已重置配对。点一下直接重新配对，无需进系统蓝牙设置，已有录音记录不受影响。';
+
+  @override
+  String get repairAction => '一键重新配对';
+
+  @override
+  String get repairInProgress => '正在发起配对…';
+
+  @override
+  String get errRepairNotFound => '附近已找不到待重新配对的录音设备，请靠近后重试';
 }

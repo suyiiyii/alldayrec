@@ -138,8 +138,8 @@
   "addAgain": "重新添加",
   "notBound": "未绑定",
   "recorderUnboundHelp": "录音设备绑定到这台手机后开始录音：手机在附近时实时上传，不在时存进它的卡里，回来后在后台自动补传，实时上传照常。没绑定时它不录音，现在用的是手机麦克风。",
-  "kickedChip": "已被其他手机绑定",
-  "kickedHelp": "另一台手机绑定了这台录音设备，这台手机不再连它。要拿回来，就重新添加（原来那台手机会被顶掉）。",
+  "kickedChip": "配对已失效",
+  "kickedHelp": "配对已失效（设备可能被重置或被其他手机绑定），这台手机不再自动重连。要恢复连接，请重新添加（若被其他手机绑定，原来那台手机会被顶掉）。",
   "kickedIosForget": "重新添加前，先到 iPhone 设置 › 蓝牙 › {name} › 忽略此设备。",
   "@kickedIosForget": {
     "placeholders": {
@@ -660,7 +660,7 @@
   "linkBluetoothOff": "蓝牙已关闭",
   "linkNoPermission": "没有蓝牙权限：在 设置 › AllDayRec 里允许蓝牙",
   "linkUnbound": "未绑定录音设备",
-  "linkKicked": "已被其他手机绑定：在「录音设备」页重新添加",
+  "linkKicked": "配对已失效（设备可能被重置或被其他手机绑定）：在「录音设备」页重新添加",
   "linkElsewhere": "{name} 正连着其他手机",
   "@linkElsewhere": {
     "placeholders": {
@@ -1158,7 +1158,7 @@
   "@helpFor": {"placeholders": {"title": {}}},
   "howItRecords": "录音方式",
   "recorderUnboundShort": "绑定后开始录音，现在用的是手机麦克风",
-  "kickedShort": "已被另一台手机绑定。重新添加可以拿回来，那台手机会断开。",
+  "kickedShort": "配对已失效（设备可能被重置或被其他手机绑定）。重新添加即可恢复连接；若被其他手机绑定，原手机会断开。",
   "pauseHelp": "暂停期间不录音，之后也补不回来。到时自动继续，也可以提前继续。暂停和继续都要录音设备连着手机。",
   "batteryHelp": "录音设备连着手机时才显示电量；有电压读数时一并显示。「充电异常」表示插着电源，但电池没在充电。",
   "cardHelp": "手机不在旁边时，录音先存在录音设备里，连回后自动补传。卡片上的进度条是剩余空间。",
@@ -1187,5 +1187,15 @@
   "listenColumns": "每秒一行。电平、哼声（50 Hz 及谐波）：dBFS；全0：连续 10 ms 以上全是 0 的毫秒数（麦克风没数据）；满幅：削顶的样本数；丢失：蓝牙丢掉的毫秒数；延迟：从录音设备的麦克风到手机输出的毫秒数",
   "widgetBeanNotConnected": "录音豆未连接，无法开始或停止录音（未切回手机麦克风）",
   "widgetRecorderNotConnected": "录音设备未连接，请靠近设备后重试",
-  "widgetNoRecorderBound": "尚未绑定录音设备，请先在「录音设备」页添加"
+  "widgetNoRecorderBound": "尚未绑定录音设备，请先在「录音设备」页添加",
+  "repairAvailableTitle": "发现可重新配对的 {name}",
+  "@repairAvailableTitle": {
+    "placeholders": {
+      "name": {}
+    }
+  },
+  "repairAvailableBody": "检测到这台录音设备已重置配对。点一下直接重新配对，无需进系统蓝牙设置，已有录音记录不受影响。",
+  "repairAction": "一键重新配对",
+  "repairInProgress": "正在发起配对…",
+  "errRepairNotFound": "附近已找不到待重新配对的录音设备，请靠近后重试"
 }
