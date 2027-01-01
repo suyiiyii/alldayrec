@@ -620,8 +620,8 @@ type: reference
 
 | 方法 | 说明 | 参数 |
 |---|---|---|
-| `GET` | The card while it is up: the voice (conversation, label, when), the name it is asked about, the clip to hear. | — |
-| `POST` | yes: as a rename by hand (a, b: the label becomes 我 or the name; c: the name's sentences teach its samples); no: the voice kept apart from the name (c: back to a fresh S&lt;n> first), nothing learnt; later: the card away. | body: JSON object |
+| `GET` | Fetch the current question. | — |
+| `POST` | Send a question id with shown, yes, no, not_a_person or later, the returned undo id with undo, or an ignored id with restore. | body: JSON object |
 
 ### `/api/voiceprint`
 
@@ -651,19 +651,7 @@ type: reference
 
 | 方法 | 说明 | 参数 |
 |---|---|---|
-| `GET` | Current voiceprint learning state (`disabled \| geo_blocked \| collecting \| ready_to_confirm \| active`) and clip selector rate-limit metadata. | — |
-
-### `/api/voiceprints/clips`
-
-| 方法 | 说明 | 参数 |
-|---|---|---|
-| `GET` | Clean single-speaker clips from closed conversations within the last 48 hours for confirmation cards. | `limit?` (query, integer) |
-
-### `/api/voiceprints/clips/skip`
-
-| 方法 | 说明 | 参数 |
-|---|---|---|
-| `POST` | Record a voiceprint card skip so cooldown and daily cap automatically back off. | — |
+| `GET` | Current voiceprint learning state (`disabled \| geo_blocked \| collecting \| ready_to_confirm \| active`) and daily check preferences. | — |
 
 ### `/api/voiceprints/ignore`
 

@@ -74,7 +74,7 @@ AllDayRec 是一个 Python 服务器加多个客户端。音频从开源录音�
 声纹与人物目录在数据库里物理分离（`server/alldayrec/voiceprints.py`）：
 
 - **纯文本目录与声纹分表**：纯文本联系人元数据保存在 `contacts`（零生物特征）；生物特征向量保存在 `voiceprint_vault`（绑定模型版本 `redimnet2-b6`，对 `(name, role, model_version, source_conv_id)` 强制单对话最多一票，防止单场长会扭曲某人的均值声纹）。
-- **单人清晰片段确认与降噪**：服务端提供 `/api/voiceprints/state`（学习状态 `disabled | geo_blocked | collecting | ready_to_confirm | active`）、`/api/voiceprints/clips`（近 48 小时已结束对话的清晰单人片段，供确认卡片试听）、`/api/voiceprints/clips/skip`（跳过自动退避）与 `/api/voiceprints/ignore`（将电视/播客等高频非人声标为 `ignored`，不再反复弹窗）。
+- **每日声音确认**：`/api/voice-check` 从近 48 小时已结束的对话中挑选 5–10 秒的单人原音，每天最多一张卡、三道题。显示后未答或整张跳过，连续三次改为每周，再三次暂停。可撤销刚才的回答，也可将电视、播客等标为「不是真人」。在「我的」恢复每日询问或已忽略的声音。`/api/voiceprints/state` 返回学习状态和当前频率。
 - **清除声纹**。`DELETE /api/voiceprints` 可一键原子清除全部生物特征表（`voiceprint_vault`、`voices`、`apart`、`seg_emb`、`enrolled`、`people`、`people_samples`）、`owner-redimnet2.npz` 及本地 `voices/clips/` 音频片段，同时完整保留 `contacts`、对话、摘要、待办与纯文本档案。
 - **可插拔声纹策略钩子**：`VoiceprintPolicyProvider`（默认 `AllowAllVoiceprintPolicy`，对自托管全部放行）允许二次集成方按租户或请求头注入跨日声纹读写、远程 `/embed` 与策略开关控制，无需在公开核心硬编码外部规则。
 
