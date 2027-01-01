@@ -772,6 +772,7 @@ static void let_in(int who, bool pairs, int outcome)
 static void key_and_link_end(void)  // in the middle of the erase
 {
     assert(lr_owner_forget() == -EAGAIN && owner.state == LR_WIPING && !(lr_owner_flags() & (LR_OWNER_READY | LR_OWNER_BOUND)));
+    assert(!lr_auth_open() && (lr_owner_flags() & (LR_OWNER_BOUND | LR_OWNER_CLAIMED)) && find_unauth_blocked());
     pass(300000);  // no timeout cuts it
     assert(!drops);
     link_down();
@@ -1057,9 +1058,11 @@ static void links(void)
     fail_wipe = 1;
     secure(0);
     assert(refused(LR_AUTH_WIPE_FAILED, 5) && drops == 1 && owner.state == LR_WIPING);
+    assert(!lr_auth_open() && (lr_owner_flags() & (LR_OWNER_BOUND | LR_OWNER_CLAIMED)) && find_unauth_blocked());
     link_down();
     boot();
     assert(lr_owner_flags() == LR_OWNER_CLAIMED && lr_owner_forget() == -EAGAIN);
+    assert(!lr_auth_open() && (lr_owner_flags() & (LR_OWNER_BOUND | LR_OWNER_CLAIMED)) && find_unauth_blocked());
     fail_wipe = 1;
     assert(lr_owner_settle() && lr_owner_flags() == LR_OWNER_CLAIMED);
     int was = changed;
