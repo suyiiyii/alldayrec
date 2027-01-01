@@ -416,6 +416,18 @@ def test_ongoing_push_to_start_dispatch_gates_drafts_empty_and_emits_finalized()
     assert "确认补齐进行中推送通道" in data["display_body"]
     assert data["conversation_id"] == f"going:phone:{conv['start']}"
     assert data["stale_after"] == int(now_ts) + push_dispatch.TALK_GOING_STALE_S
+    # P1-1b: Inner payload also carries tenant_id when built via event helper, while preserving dismiss compatibility.
+    assert data["tenant_id"] == "main"
+    assert emitted.payload.tenant_id == "main"
+    final_ev = push_dispatch.build_live_summary_event(
+        {**conv, "id": "c_tenant_inner"},
+        {"status": "done", "title": "归属检查", "summary": "内层载荷附带 tenant_id。", "created_at": now_dt.isoformat(timespec="seconds")},
+        tenant_id="tenant-alpha",
+        now=now_ts,
+    )
+    assert final_ev is not None
+    assert final_ev.payload.tenant_id == "tenant-alpha"
+    assert final_ev.payload.to_dict()["tenant_id"] == "tenant-alpha"
 
 
 def test_placeholder_summary_strings_are_skipped_consistently():

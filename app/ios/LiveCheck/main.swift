@@ -1258,6 +1258,21 @@ do {
   let nowSec: Int64 = 1_767_034_800
   let decoder = JSONDecoder()
 
+  // P1-5: empty `{}` and bare `{"state":"done"}` or `{"summarized":false}` without anchor must NEVER enter pending.
+  for rawShell in ["{}", #"{"state":"done"}"#, #"{"summarized":false}"#] {
+    let shellTalk = try! decoder.decode(GlanceTalk.self, from: Data(rawShell.utf8))
+    check(shellTalk.isPendingSummary, false, "P1-5: shell \(rawShell) must not be pending")
+    check(shellTalk.hasLiveSummary, false, "P1-5: shell \(rawShell) must not activate")
+  }
+
+  // P1-5: legacy summarized=false WITH a real conversation anchor still enters pending.
+  let anchoredPending = try! decoder.decode(
+    GlanceTalk.self,
+    from: Data(#"{"summarized":false,"conversation_id":"c-legacy-pend","stale_after":1767036600}"#.utf8)
+  )
+  check(anchoredPending.isPendingSummary, true, "P1-5: anchored summarized=false enters pending")
+  check(anchoredPending.hasLiveSummary, true, "P1-5: anchored summarized=false activates")
+
   // P1-5: failed summary is NEVER treated as pending ("纪要生成中") and never activates.
   let failedJson = #"{"going":false,"summarized":false,"summary_status":"failed","updated_at":1767034800,"stale_after":1767036600}"#
   let failedTalk = try! decoder.decode(GlanceTalk.self, from: Data(failedJson.utf8))
@@ -1418,6 +1433,41 @@ do {
     ),
     nil,
     "P1-1: local state with stale generation rejected after clear"
+  )
+
+  // P1-1b: View-level display helpers (activeDisplayTalk / isHiddenStaleSummary / islandSpec / GlanceLink.url)
+  // and GlanceSessionStore hide wrong-owner or pre-logout cards even while Runner is suspended.
+  let storeSuite = "glance-session-check-\(UUID().uuidString)"
+  let storeDefaults = UserDefaults(suiteName: storeSuite)!
+  defer { storeDefaults.removePersistentDomain(forName: storeSuite) }
+  GlanceSessionStore.save(sessionB, defaults: storeDefaults)
+  let loadedScope = GlanceSessionStore.load(defaults: storeDefaults)
+  check(loadedScope, sessionB, "P1-1b: GlanceSessionStore round-trips SessionScope")
+
+  check(
+    GlanceModel.activeDisplayTalk(remoteFromA, stale: false, nowSec: nowSec + 10, session: loadedScope),
+    nil,
+    "P1-1b: LockScreenView/activeDisplayTalk hides account A card when account B is active"
+  )
+  check(
+    GlanceModel.isHiddenStaleSummary(remoteFromA, stale: false, nowSec: nowSec + 10, session: loadedScope),
+    true,
+    "P1-1b: wrong-owner card is hidden as stale summary at display entry"
+  )
+  check(
+    GlanceModel.islandSpec(remoteFromA, stale: false, nowSec: nowSec + 10, session: loadedScope).trailing,
+    .hiddenSummary,
+    "P1-1b: Dynamic Island compact view hides wrong-owner summary"
+  )
+  check(
+    GlanceLink.url(for: remoteFromA, stale: false, nowSec: nowSec + 10, session: loadedScope),
+    nil,
+    "P1-1b: wrong-owner card exposes no deep link"
+  )
+  check(
+    GlanceModel.activeDisplayTalk(postLoginB, stale: false, nowSec: nowSec + 10, session: loadedScope)?.conversationId,
+    "c-b-new",
+    "P1-1b: current-owner post-login card renders normally in views"
   )
 }
 

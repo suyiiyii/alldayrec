@@ -81,7 +81,8 @@ internal object QueueIdentity {
         if (changed) old.edit().remove("token").remove("server").putBoolean("active", false).apply()
         val selected = prefs(binding.scope)
         val cleanedAccountId = accountId?.trim()?.takeIf { it.isNotEmpty() }
-        val priorManaged = !changed && selected.getBoolean("managedAuth", false)
+        val priorHasManagedFlag = !changed && selected.contains("managedAuth")
+        val priorManaged = priorHasManagedFlag && selected.getBoolean("managedAuth", true)
         // Explicit auth mode separation (P1-2): never guess self-hosted from an empty accountId.
         // Separate uploadToken, non-blank accountId, explicit pollTalk=false, or a prior managed binding
         // all keep glancePollTalk=false so upload-only credentials never send &glance=1 (HTTP 403).
@@ -94,7 +95,7 @@ internal object QueueIdentity {
         val pollTalk = when {
             target == null || managedAuth -> false
             allowGlancePoll != null -> allowGlancePoll
-            else -> !changed && selected.getBoolean("glancePollTalk", false)
+            else -> priorHasManagedFlag && selected.getBoolean("glancePollTalk", false)
         }
         selected.edit()
             .putString("server", target?.server)

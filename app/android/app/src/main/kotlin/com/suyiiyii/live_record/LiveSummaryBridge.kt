@@ -273,7 +273,6 @@ data class LiveSummaryPayload(
                         .trim()
                         .lowercase(Locale.ROOT)
                     if (summaryStatus == "failed") return null
-                    val summarized = talk.optBoolean("summarized", false)
                     val nowMs = nowSec * 1000L
                     if (rawStaleAfter > 0L) {
                         if (nowSec >= rawStaleAfter) return null
@@ -301,10 +300,17 @@ data class LiveSummaryPayload(
                             summaryStatus = summaryStatus.ifEmpty { "done" },
                         ).takeIf { it.isActive(nowSec) }
                     }
+                    // P1-5: Enter pending ONLY with explicit pending evidence (`summary_status == "pending"`, or
+                    // explicit `summarized == false` paired with a real conversation anchor like id/end/stale_after).
+                    // Bare `{"state":"done"}` or empty `{}` shells stay silent.
+                    val hasExplicitSummarizedFalse =
+                        talk.has("summarized") && !talk.isNull("summarized") && !talk.optBoolean("summarized", true)
+                    val hasEnd = talk.optString("end", "").takeUnless { talk.isNull("end") }.orEmpty().trim().isNotEmpty()
+                    val hasConvAnchor = conversationId.isNotEmpty() || hasEnd || rawStaleAfter > 0L || displayTitle.isNotEmpty()
                     val isPending = when (summaryStatus) {
                         "pending" -> true
                         "done" -> false
-                        else -> !summarized
+                        else -> hasExplicitSummarizedFalse && hasConvAnchor
                     }
                     if (!isPending) return null
                     LiveSummaryPayload(
@@ -329,9 +335,13 @@ data class LiveSummaryPayload(
 }
 
 /** Monotonic version store unifying FCM push and Uploader.talk fallback by `(conversationId, updatedAt)`,
- *  a global high-water mark, and explicit session ownership `(scope, server, accountId, generation, floorSec)`
- *  so delayed pushes from a prior account/server or pre-logout session can never resurrect (P1-1), and an
- *  expired self-hosted `talk` response clears talk-sourced cache cleanly (P2-1). */
+ *  a per-session monotonic high-water mark (`dismissHighWaterAt`), and explicit session ownership
+ *  `(scope, server, accountId, accountEpoch, floorSec)` so:
+ *  - `accountEpoch` is owned solely by `RecordingAccount.epoch(ctx)` (single source of truth; never
+ *    double-incremented by in-memory `clearAll` during A→B switch, P1-1a),
+ *  - `mutationSeq` tracks in-process clear/rebind races independently,
+ *  - both `Source.PUSH` and `Source.TALK` obey same-session cross-conversation dismiss high-water marks (P2-1), and
+ *  - an expired self-hosted `talk` response clears talk-sourced cache cleanly (P2-1). */
 object LiveSummaryStore {
     enum class Source { NONE, TALK, PUSH }
 
@@ -339,80 +349,82 @@ object LiveSummaryStore {
         val scope: String = "",
         val server: String = "",
         val accountId: String = "",
-        val generation: Long = 0L,
+        val accountEpoch: Long = 0L,
         val floorSec: Long = 0L,
+        val mutationSeq: Long = 0L,
     )
 
     private const val MAX_DISMISSED_KEYS = 64
     private var activePayload: LiveSummaryPayload? = null
     private var activeSource: Source = Source.NONE
-    private var globalMinUpdatedAt: Long = 0L
+    /** Same-session monotonic high-water mark from active/dismissed summaries (applies to BOTH PUSH & TALK). */
+    private var dismissHighWaterAt: Long = 0L
     private val dismissedVersions = LinkedHashMap<String, Long>()
     private var session = SessionBinding()
 
     @Synchronized
     fun currentSession(): SessionBinding = session
 
-    /** Binds a new account/server session, clearing any prior account's display and advancing
-     *  both `generation` and `floorSec` monotonically so delayed pushes from before the switch
-     *  or from the prior account are permanently rejected. */
+    /** Binds a new account/server session, clearing any prior account's display, adopting the single
+     *  authoritative persisted `accountEpoch`, advancing `floorSec` monotonically, and resetting the
+     *  per-session `dismissHighWaterAt` for the new account. */
     @Synchronized
     fun bindSession(
         scope: String,
         server: String?,
         accountId: String?,
-        generation: Long,
+        accountEpoch: Long,
         nowSec: Long = System.currentTimeMillis() / 1000L,
     ) {
         val nextFloor = maxOf(session.floorSec, nowSec)
-        val nextGen = maxOf(generation, session.generation + 1L)
         session = SessionBinding(
             scope = scope,
             server = LiveSummaryPayload.normalizeServer(server),
             accountId = accountId?.trim().orEmpty(),
-            generation = nextGen,
+            accountEpoch = accountEpoch,
             floorSec = nextFloor,
+            mutationSeq = session.mutationSeq + 1L,
         )
         activePayload = null
         activeSource = Source.NONE
-        globalMinUpdatedAt = maxOf(globalMinUpdatedAt, nextFloor)
+        dismissHighWaterAt = 0L
         dismissedVersions.clear()
         RecorderService.liveSummary = null
         RecorderService.talk = null
         RecorderService.talkAt = 0L
     }
 
-    /** Ensures session ownership metadata is populated for the active account without clearing an
-     *  already-valid summary for the same session. If the scope/server/account/generation actually
-     *  changed, delegates to [bindSession]. */
+    /** Ensures session ownership metadata matches the persisted `RecordingAccount` state without clearing
+     *  an already-valid summary for the same session. If the scope/server/account/epoch actually changed,
+     *  delegates to [bindSession]. */
     @Synchronized
     fun ensureSession(
         scope: String,
         server: String?,
         accountId: String?,
-        generation: Long,
+        accountEpoch: Long,
         persistedFloorSec: Long = 0L,
         nowSec: Long = System.currentTimeMillis() / 1000L,
     ) {
         val normServer = LiveSummaryPayload.normalizeServer(server)
         val normAccount = accountId?.trim().orEmpty()
-        if (session.scope.isEmpty() && session.generation == 0L) {
+        if (session.scope.isEmpty() && session.accountEpoch == 0L) {
             val floor = maxOf(session.floorSec, persistedFloorSec)
             session = SessionBinding(
                 scope = scope,
                 server = normServer,
                 accountId = normAccount,
-                generation = generation,
+                accountEpoch = accountEpoch,
                 floorSec = floor,
+                mutationSeq = session.mutationSeq,
             )
-            if (floor > globalMinUpdatedAt) globalMinUpdatedAt = floor
             return
         }
         val sameOwner = session.scope == scope &&
             (normServer.isEmpty() || session.server.isEmpty() || session.server == normServer) &&
             (normAccount.isEmpty() || session.accountId.isEmpty() || session.accountId == normAccount)
-        if (!sameOwner || (generation > 0L && generation != session.generation)) {
-            bindSession(scope, server, accountId, generation, nowSec = maxOf(nowSec, persistedFloorSec))
+        if (!sameOwner || (accountEpoch > 0L && accountEpoch != session.accountEpoch)) {
+            bindSession(scope, server, accountId, accountEpoch, nowSec = maxOf(nowSec, persistedFloorSec))
             return
         }
         val mergedFloor = maxOf(session.floorSec, persistedFloorSec)
@@ -421,16 +433,15 @@ object LiveSummaryStore {
             accountId = if (normAccount.isNotEmpty()) normAccount else session.accountId,
             floorSec = mergedFloor,
         )
-        if (mergedFloor > globalMinUpdatedAt) globalMinUpdatedAt = mergedFloor
     }
 
     @Synchronized
     fun matchesSession(
         payload: LiveSummaryPayload,
         source: Source = Source.PUSH,
-        expectedGeneration: Long? = null,
+        expectedMutationSeq: Long? = null,
     ): Boolean {
-        if (expectedGeneration != null && expectedGeneration != session.generation) return false
+        if (expectedMutationSeq != null && expectedMutationSeq != session.mutationSeq) return false
         if (session.scope == QueueIdentity.OFF) return false
         if (payload.ownerScope.isNotEmpty() && session.scope.isNotEmpty() && payload.ownerScope != session.scope) {
             return false
@@ -465,11 +476,13 @@ object LiveSummaryStore {
         payload: LiveSummaryPayload,
         nowSec: Long,
         source: Source = Source.PUSH,
-        expectedGeneration: Long? = null,
+        expectedMutationSeq: Long? = null,
     ): Boolean {
         if (!payload.isActive(nowSec)) return false
-        if (!matchesSession(payload, source = source, expectedGeneration = expectedGeneration)) return false
-        if (source == Source.PUSH && payload.updatedAt < globalMinUpdatedAt) return false
+        if (!matchesSession(payload, source = source, expectedMutationSeq = expectedMutationSeq)) return false
+        // P2-1: Enforce same-session monotonic high-water mark for BOTH PUSH and TALK so a stale
+        // Uploader.talk snapshot from conversation A cannot resurrect after conversation B was dismissed.
+        if (payload.updatedAt < dismissHighWaterAt) return false
         val cid = payload.conversationId.trim()
         val dismissedAt = if (cid.isNotEmpty()) dismissedVersions[cid] else null
         if (dismissedAt != null && payload.updatedAt <= dismissedAt) return false
@@ -477,8 +490,8 @@ object LiveSummaryStore {
         if (cur != null && payload.updatedAt < cur.updatedAt) return false
         activePayload = payload
         activeSource = source
-        if (source == Source.PUSH && payload.updatedAt > globalMinUpdatedAt) {
-            globalMinUpdatedAt = payload.updatedAt
+        if (payload.updatedAt > dismissHighWaterAt) {
+            dismissHighWaterAt = payload.updatedAt
         }
         RecorderService.liveSummary = payload
         return true
@@ -491,11 +504,11 @@ object LiveSummaryStore {
         updatedAt: Long,
         nowSec: Long,
         payload: LiveSummaryPayload? = null,
-        expectedGeneration: Long? = null,
+        expectedMutationSeq: Long? = null,
     ): Boolean {
-        if (payload != null && !matchesSession(payload, source = Source.PUSH, expectedGeneration = expectedGeneration)) {
+        if (payload != null && !matchesSession(payload, source = Source.PUSH, expectedMutationSeq = expectedMutationSeq)) {
             return false
-        } else if (expectedGeneration != null && expectedGeneration != session.generation) {
+        } else if (expectedMutationSeq != null && expectedMutationSeq != session.mutationSeq) {
             return false
         }
         val cid = conversationId.trim()
@@ -506,7 +519,7 @@ object LiveSummaryStore {
             if (cur != null && cur.conversationId.isNotBlank()) {
                 recordDismiss(cur.conversationId, floor)
             }
-            if (floor > globalMinUpdatedAt) globalMinUpdatedAt = floor
+            if (floor > dismissHighWaterAt) dismissHighWaterAt = floor
             activePayload = null
             activeSource = Source.NONE
             RecorderService.liveSummary = null
@@ -522,12 +535,12 @@ object LiveSummaryStore {
         recordDismiss(cid, dismissVersion)
         clearTalkIfStaleOrMatches(cid, dismissVersion)
         if (cur == null) {
-            if (dismissVersion > globalMinUpdatedAt) globalMinUpdatedAt = dismissVersion
+            if (dismissVersion > dismissHighWaterAt) dismissHighWaterAt = dismissVersion
             return true
         }
         if (cur.conversationId != cid) return false
         if (cur.updatedAt > dismissVersion) return false
-        if (dismissVersion > globalMinUpdatedAt) globalMinUpdatedAt = dismissVersion
+        if (dismissVersion > dismissHighWaterAt) dismissHighWaterAt = dismissVersion
         activePayload = null
         activeSource = Source.NONE
         RecorderService.liveSummary = null
@@ -545,18 +558,18 @@ object LiveSummaryStore {
         }
     }
 
-    /** Unconditional clear (glance turned off, logout, or account switch). Advances floor & generation
-     *  rather than zeroing them so delayed pushes from before the clear cannot resurrect (P1-1). */
+    /** Unconditional clear (glance turned off, logout, or account detach). Advances `floorSec` and in-process
+     *  `mutationSeq` without mutating `accountEpoch` (owned solely by persisted `RecordingAccount.epoch`, P1-1a). */
     @Synchronized
     fun clearAll(nowSec: Long = System.currentTimeMillis() / 1000L) {
         val nextFloor = maxOf(session.floorSec, nowSec)
         session = session.copy(
-            generation = session.generation + 1L,
             floorSec = nextFloor,
+            mutationSeq = session.mutationSeq + 1L,
         )
         activePayload = null
         activeSource = Source.NONE
-        globalMinUpdatedAt = maxOf(globalMinUpdatedAt, nextFloor)
+        dismissHighWaterAt = 0L
         dismissedVersions.clear()
         RecorderService.liveSummary = null
         RecorderService.talk = null
@@ -568,7 +581,7 @@ object LiveSummaryStore {
     internal fun resetForTest() {
         activePayload = null
         activeSource = Source.NONE
-        globalMinUpdatedAt = 0L
+        dismissHighWaterAt = 0L
         dismissedVersions.clear()
         session = SessionBinding()
         RecorderService.liveSummary = null
@@ -815,8 +828,12 @@ object LiveSummaryPushReceiver {
     private const val KEY_FCM_REG = "fcm_reg"
     private const val KEY_SESSION_FLOOR = "session_floor_sec"
 
+    /** Serializes remote notification publication against session switches and clears (P1-1b). */
+    private val publishLock = Any()
     @Volatile private var cachedFcmEvent: Map<String, Any?>? = null
     @Volatile private var flutterEmitter: ((Map<String, Any?>) -> Unit)? = null
+    /** Optional test hook invoked under [publishLock] right when standalone posting occurs. */
+    @Volatile internal var standalonePosterOverride: ((Context, LiveSummaryPayload, Long) -> Unit)? = null
 
     private fun readPersistedFloor(context: Context): Long =
         runCatching {
@@ -840,11 +857,17 @@ object LiveSummaryPushReceiver {
         accountId: String?,
         generation: Long,
         nowSec: Long = System.currentTimeMillis() / 1000L,
-    ) {
+    ) = synchronized(publishLock) {
         val appCtx = context.applicationContext ?: context
         val floor = maxOf(readPersistedFloor(appCtx), nowSec)
         persistFloor(appCtx, floor)
-        LiveSummaryStore.bindSession(scope = scope, server = server, accountId = accountId, generation = generation, nowSec = floor)
+        LiveSummaryStore.bindSession(
+            scope = scope,
+            server = server,
+            accountId = accountId,
+            accountEpoch = generation,
+            nowSec = floor,
+        )
         cancelStandalone(appCtx)
         RecorderService.refreshLiveSummary()
     }
@@ -858,13 +881,13 @@ object LiveSummaryPushReceiver {
         accountId: String?,
         generation: Long,
         nowSec: Long = System.currentTimeMillis() / 1000L,
-    ) {
+    ) = synchronized(publishLock) {
         val appCtx = context.applicationContext ?: context
         LiveSummaryStore.ensureSession(
             scope = scope,
             server = server,
             accountId = accountId,
-            generation = generation,
+            accountEpoch = generation,
             persistedFloorSec = readPersistedFloor(appCtx),
             nowSec = nowSec,
         )
@@ -904,64 +927,70 @@ object LiveSummaryPushReceiver {
     internal fun onRemotePayload(context: Context, dataMap: Map<String, String?>, nowSec: Long) {
         val payload = LiveSummaryPayload.fromDataMap(dataMap) ?: return
         val appCtx = context.applicationContext ?: context
-        val scope = runCatching { RecordingAccount.scope(appCtx) }.getOrDefault(QueueIdentity.OFF)
-        val signedIn = scope != QueueIdentity.OFF
-        val glanceEnabled = signedIn && (!RecorderService.glanceKnown || RecorderService.glance)
+        synchronized(publishLock) {
+            val scope = runCatching { RecordingAccount.scope(appCtx) }.getOrDefault(QueueIdentity.OFF)
+            val signedIn = scope != QueueIdentity.OFF
+            val glanceEnabled = signedIn && (!RecorderService.glanceKnown || RecorderService.glance)
 
-        if (!glanceEnabled) {
-            clear(appCtx, nowSec)
-            return
-        }
+            if (!glanceEnabled) {
+                clearLocked(appCtx, nowSec)
+                return
+            }
 
-        val server = runCatching { RecordingAccount.server(appCtx) }.getOrNull()
-        val accountId = runCatching { RecordingAccount.accountId(appCtx) }.getOrNull()
-        val epochBefore = runCatching { RecordingAccount.epoch(appCtx) }.getOrDefault(0L)
-        LiveSummaryStore.ensureSession(
-            scope = scope,
-            server = server,
-            accountId = accountId,
-            generation = epochBefore,
-            persistedFloorSec = readPersistedFloor(appCtx),
-            nowSec = nowSec,
-        )
-        val capturedGen = LiveSummaryStore.currentSession().generation
-
-        if (payload.event == LiveSummaryPayload.EVENT_DISMISS) {
-            val cleared = LiveSummaryStore.applyDismiss(
-                payload.conversationId,
-                payload.updatedAt,
-                nowSec,
-                payload = payload,
-                expectedGeneration = capturedGen,
+            val server = runCatching { RecordingAccount.server(appCtx) }.getOrNull()
+            val accountId = runCatching { RecordingAccount.accountId(appCtx) }.getOrNull()
+            val epochBefore = runCatching { RecordingAccount.epoch(appCtx) }.getOrDefault(0L)
+            LiveSummaryStore.ensureSession(
+                scope = scope,
+                server = server,
+                accountId = accountId,
+                accountEpoch = epochBefore,
+                persistedFloorSec = readPersistedFloor(appCtx),
+                nowSec = nowSec,
             )
-            if (cleared) {
-                cancelStandalone(appCtx)
-                RecorderService.refreshLiveSummary()
-            }
-            return
-        }
+            val capturedSeq = LiveSummaryStore.currentSession().mutationSeq
 
-        if (!payload.isActive(nowSec)) {
-            if (LiveSummaryStore.current(nowSec) == null) {
-                cancelStandalone(appCtx)
-                RecorderService.refreshLiveSummary()
+            if (payload.event == LiveSummaryPayload.EVENT_DISMISS) {
+                val cleared = LiveSummaryStore.applyDismiss(
+                    payload.conversationId,
+                    payload.updatedAt,
+                    nowSec,
+                    payload = payload,
+                    expectedMutationSeq = capturedSeq,
+                )
+                if (cleared) {
+                    cancelStandalone(appCtx)
+                    RecorderService.refreshLiveSummary()
+                }
+                return
             }
-            return
-        }
 
-        if (!LiveSummaryStore.applyActive(payload, nowSec, source = LiveSummaryStore.Source.PUSH, expectedGeneration = capturedGen)) {
-            return
+            if (!payload.isActive(nowSec)) {
+                if (LiveSummaryStore.current(nowSec) == null) {
+                    cancelStandalone(appCtx)
+                    RecorderService.refreshLiveSummary()
+                }
+                return
+            }
+
+            if (!LiveSummaryStore.applyActive(payload, nowSec, source = LiveSummaryStore.Source.PUSH, expectedMutationSeq = capturedSeq)) {
+                return
+            }
+            if (LiveSummaryStore.currentSession().mutationSeq != capturedSeq) {
+                cancelStandalone(appCtx)
+                return
+            }
+            if (RecorderService.refreshLiveSummary()) {
+                cancelStandalone(appCtx)
+                return
+            }
+            val override = standalonePosterOverride
+            if (override != null) {
+                override(appCtx, payload, nowSec)
+            } else {
+                postStandaloneSilentSummary(appCtx, payload, nowSec)
+            }
         }
-        // Re-verify generation before posting standalone notification in case a concurrent switch/clear won.
-        if (LiveSummaryStore.currentSession().generation != capturedGen) {
-            cancelStandalone(appCtx)
-            return
-        }
-        if (RecorderService.refreshLiveSummary()) {
-            cancelStandalone(appCtx)
-            return
-        }
-        postStandaloneSilentSummary(appCtx, payload, nowSec)
     }
 
     /** Clears active live summary state, cancels any standalone summary notification, and restores minimal FGS copy. */
@@ -970,8 +999,11 @@ object LiveSummaryPushReceiver {
         clear(context, System.currentTimeMillis() / 1000L)
     }
 
-    internal fun clear(context: Context, nowSec: Long) {
-        val appCtx = context.applicationContext ?: context
+    internal fun clear(context: Context, nowSec: Long) = synchronized(publishLock) {
+        clearLocked(context.applicationContext ?: context, nowSec)
+    }
+
+    private fun clearLocked(appCtx: Context, nowSec: Long) {
         val floor = maxOf(readPersistedFloor(appCtx), nowSec)
         persistFloor(appCtx, floor)
         LiveSummaryStore.clearAll(floor)
@@ -995,9 +1027,10 @@ object LiveSummaryPushReceiver {
     }
 
     /** Resets in-memory state for JVM unit tests. */
-    internal fun resetForTest() {
+    internal fun resetForTest() = synchronized(publishLock) {
         cachedFcmEvent = null
         flutterEmitter = null
+        standalonePosterOverride = null
         RecorderService.glanceKnown = false
         LiveSummaryStore.resetForTest()
     }

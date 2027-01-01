@@ -52,8 +52,10 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
 
     companion object {
         // Use this queue's permission even when a background service starts before Flutter.
+        // Legacy upgrade boundary: if `glancePollTalk` existed before `managedAuth` was introduced,
+        // fail closed (`""`) until Flutter explicitly rebinds and writes `managedAuth`.
         internal fun glanceQuery(glance: Boolean, prefs: SharedPreferences): String =
-            if (glance && !prefs.getBoolean("managedAuth", false) && prefs.getBoolean("glancePollTalk", false)) "&glance=1" else ""
+            if (glance && prefs.contains("managedAuth") && !prefs.getBoolean("managedAuth", true) && prefs.getBoolean("glancePollTalk", false)) "&glance=1" else ""
 
         const val MAX_BATCH = 30        // pieces in one request
         const val BATCH_GAP_MS = 1500L  // starts further apart than this are not one stretch (only 1 s pieces get batched)

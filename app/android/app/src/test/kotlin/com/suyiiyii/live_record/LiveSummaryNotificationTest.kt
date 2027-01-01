@@ -527,7 +527,7 @@ class LiveSummaryNotificationTest {
         RecorderService.talk = talkA
         RecorderService.talkAt = (base + 100) * 1000L
         val payloadA = LiveSummaryPayload.fromTalkJson(talkA, base + 105)!!
-        assertTrue(LiveSummaryStore.applyActive(payloadA, base + 105))
+        assertTrue(LiveSummaryStore.applyActive(payloadA, base + 105, source = LiveSummaryStore.Source.TALK))
 
         // 2. Push delivers newer conversation B(updatedAt = base + 110).
         val payloadB = payloadA.copy(
@@ -537,7 +537,7 @@ class LiveSummaryNotificationTest {
             updatedAt = base + 110,
             staleAfter = base + 1910,
         )
-        assertTrue(LiveSummaryStore.applyActive(payloadB, base + 110))
+        assertTrue(LiveSummaryStore.applyActive(payloadB, base + 110, source = LiveSummaryStore.Source.PUSH))
         assertEquals("conv_B", LiveSummaryStore.current(base + 110)?.conversationId)
 
         // 3. Push dismisses B at base + 120.
@@ -545,11 +545,11 @@ class LiveSummaryNotificationTest {
         assertNull(LiveSummaryStore.current(base + 120))
         assertNull(RecorderService.talk)
 
-        // 4. Stale fallback A(100) arriving later MUST NOT resurrect across conversations!
-        assertFalse(LiveSummaryStore.applyActive(payloadA, base + 125))
+        // 4. Stale Source.TALK A(100) arriving later MUST NOT resurrect across conversations! (P2-1)
+        assertFalse(LiveSummaryStore.applyActive(payloadA, base + 125, source = LiveSummaryStore.Source.TALK))
         assertNull(LiveSummaryStore.current(base + 125))
 
-        // 5. Genuinely newer conversation C(125) IS accepted.
+        // 5. Genuinely newer Source.TALK C(125) IS accepted.
         val payloadC = payloadA.copy(
             conversationId = "conv_C",
             title = "最新对话 C",
@@ -557,7 +557,7 @@ class LiveSummaryNotificationTest {
             updatedAt = base + 125,
             staleAfter = base + 1925,
         )
-        assertTrue(LiveSummaryStore.applyActive(payloadC, base + 125))
+        assertTrue(LiveSummaryStore.applyActive(payloadC, base + 125, source = LiveSummaryStore.Source.TALK))
         assertEquals("conv_C", LiveSummaryStore.current(base + 125)?.conversationId)
     }
 
@@ -731,8 +731,8 @@ class LiveSummaryNotificationTest {
         )
         assertNull("pre-logout push must be rejected after re-login to same account", RecorderService.liveSummary)
 
-        // 4. Mid-clear race: a payload captured at an older generation is rejected after clearAll().
-        val genBeforeClear = LiveSummaryStore.currentSession().generation
+        // 4. Mid-clear race: a payload captured at an older mutationSeq is rejected after clearAll().
+        val seqBeforeClear = LiveSummaryStore.currentSession().mutationSeq
         LiveSummaryStore.clearAll(tRelogin + 5)
         val latePayload = LiveSummaryPayload.fromDataMap(
             activeDataMap + mapOf(
@@ -747,10 +747,149 @@ class LiveSummaryNotificationTest {
                 latePayload,
                 tRelogin + 10,
                 source = LiveSummaryStore.Source.PUSH,
-                expectedGeneration = genBeforeClear,
+                expectedMutationSeq = seqBeforeClear,
             ),
         )
         assertNull(LiveSummaryStore.current(tRelogin + 10))
+    }
+
+    @Test
+    fun realBindDetachSwitchAllowsConsecutiveNewAccountPushes() {
+        // P1-1a regression: REAL QueueIdentity.bind(A) -> QueueIdentity.bind(B) WITH real RecorderService.detach()
+        // must NOT double-increment generation/epoch, so consecutive B pushes with updatedAt == receiveTime succeed.
+        val indexPrefs = fakePrefs()
+        val perScopePrefs = mutableMapOf<String, SharedPreferences>()
+        val pushPrefs = fakePrefs()
+        fun scopePrefs(scope: String) = perScopePrefs.getOrPut(scope) { fakePrefs() }
+        val ctx = object : android.content.ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = when {
+                name == "recorder-accounts" -> indexPrefs
+                name == "live_summary_push" -> pushPrefs
+                name == "recorder" -> scopePrefs(QueueIdentity.LEGACY)
+                name != null && name.startsWith("recorder-") -> scopePrefs(name.removePrefix("recorder-"))
+                else -> fakePrefs()
+            }
+            override fun getSystemService(name: String): Any? = null
+            override fun getContentResolver(): android.content.ContentResolver? = null
+        }
+
+        // Use current wall clock so RecorderService.detach()'s real clearAll(System.currentTimeMillis()/1000)
+        // shares the same timeline as the subsequent account switch and incoming FCM pushes.
+        val t0 = System.currentTimeMillis() / 1000L
+        val targetA = UploadTarget.from("https://cloud-a.example.invalid", "tok-a")!!
+        val targetB = UploadTarget.from("https://cloud-b.example.invalid", "tok-b")!!
+
+        // 1. Bind Account A (with real RecorderService.detach()).
+        val scopeA = QueueIdentity.bind(indexPrefs, QueueIdentity.OFF, ::scopePrefs, targetA, "user-a",
+            allowGlancePoll = false, hasUploadToken = true) { RecorderService.detach() }
+        val epochA = indexPrefs.getLong(QueueIdentity.EPOCH, 0L)
+        LiveSummaryPushReceiver.onSessionChanged(ctx, scopeA, targetA.server, "user-a", epochA, nowSec = t0)
+        RecorderService.glance = true
+        RecorderService.glanceKnown = true
+
+        // 2. Switch A -> B (with real RecorderService.detach() firing LiveSummaryStore.clearAll() BEFORE epoch++).
+        val tSwitch = t0 + 10
+        val scopeB = QueueIdentity.bind(indexPrefs, scopeA, ::scopePrefs, targetB, "user-b",
+            allowGlancePoll = false, hasUploadToken = true) { RecorderService.detach() }
+        val epochB = indexPrefs.getLong(QueueIdentity.EPOCH, 0L)
+        assertEquals(epochA + 1L, epochB)
+        LiveSummaryPushReceiver.onSessionChanged(ctx, scopeB, targetB.server, "user-b", epochB, nowSec = tSwitch)
+        assertEquals("accountEpoch must stay aligned with persisted EPOCH", epochB, LiveSummaryStore.currentSession().accountEpoch)
+
+        // 3. Receive TWO consecutive Account B pushes (with updatedAt == nowSec, matching real FCM delivery).
+        val posted = mutableListOf<String>()
+        LiveSummaryPushReceiver.standalonePosterOverride = { _, payload, _ -> posted += payload.conversationId }
+
+        val tPush1 = tSwitch + 5
+        LiveSummaryPushReceiver.onRemotePayload(
+            ctx,
+            activeDataMap + mapOf(
+                "conversation_id" to "c-b-1",
+                "account_id" to "user-b",
+                "server" to targetB.server,
+                "updated_at" to "$tPush1",
+                "stale_after" to "${tPush1 + 1800}",
+            ),
+            nowSec = tPush1,
+        )
+        assertEquals("c-b-1", RecorderService.liveSummary?.conversationId)
+
+        val tPush2 = tSwitch + 15
+        LiveSummaryPushReceiver.onRemotePayload(
+            ctx,
+            activeDataMap + mapOf(
+                "conversation_id" to "c-b-2",
+                "account_id" to "user-b",
+                "server" to targetB.server,
+                "updated_at" to "$tPush2",
+                "stale_after" to "${tPush2 + 1800}",
+            ),
+            nowSec = tPush2,
+        )
+        assertEquals("c-b-2", RecorderService.liveSummary?.conversationId)
+        assertEquals(listOf("c-b-1", "c-b-2"), posted)
+        assertEquals("floorSec must not spuriously jump on same-epoch pushes", tSwitch, LiveSummaryStore.currentSession().floorSec)
+    }
+
+    @Test
+    fun remotePublishAndClearAreSerializedAgainstStaleStandalonePost() {
+        // P1-1b: Publishing standalone notification and clear() share publishLock so clear() waits for
+        // an in-flight publish to finish and then cancels it, and no delayed post can overtake clear().
+        val prefs = fakePrefs()
+        val ctx = fakeContext(prefs)
+        val t0 = nowSec
+        prefs.edit()
+            .putString("scope", "scope-b")
+            .putString("server", "https://cloud-b.example.invalid")
+            .putString("accountId", "user-b")
+            .putLong(QueueIdentity.EPOCH, 1L)
+            .apply()
+        LiveSummaryPushReceiver.onSessionChanged(ctx, "scope-b", "https://cloud-b.example.invalid", "user-b", 1L, nowSec = t0)
+        RecorderService.glance = true
+        RecorderService.glanceKnown = true
+
+        val events = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val inPoster = java.util.concurrent.CountDownLatch(1)
+        val releasePoster = java.util.concurrent.CountDownLatch(1)
+        LiveSummaryPushReceiver.standalonePosterOverride = { _, payload, _ ->
+            events += "post:${payload.conversationId}"
+            inPoster.countDown()
+            releasePoster.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            events += "post-done:${payload.conversationId}"
+        }
+
+        val tPush = Thread {
+            LiveSummaryPushReceiver.onRemotePayload(
+                ctx,
+                activeDataMap + mapOf(
+                    "conversation_id" to "c-race",
+                    "account_id" to "user-b",
+                    "updated_at" to "${t0 + 5}",
+                    "stale_after" to "${t0 + 1805}",
+                ),
+                nowSec = t0 + 5,
+            )
+        }
+        tPush.start()
+        assertTrue(inPoster.await(2, java.util.concurrent.TimeUnit.SECONDS))
+
+        val clearStarted = java.util.concurrent.CountDownLatch(1)
+        val tClear = Thread {
+            clearStarted.countDown()
+            LiveSummaryPushReceiver.clear(ctx, nowSec = t0 + 10)
+            events += "cleared"
+        }
+        tClear.start()
+        assertTrue(clearStarted.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        Thread.sleep(30)
+        assertFalse("clear must wait for publishLock while post is running", events.contains("cleared"))
+
+        releasePoster.countDown()
+        tPush.join(2000)
+        tClear.join(2000)
+        assertEquals(listOf("post:c-race", "post-done:c-race", "cleared"), events)
+        assertNull(RecorderService.liveSummary)
     }
 
     @Test
@@ -795,6 +934,24 @@ class LiveSummaryNotificationTest {
         val pending = LiveSummaryPayload.fromTalkJson(pendingTalk, nowSec)
         assertNotNull(pending)
         assertTrue(pending!!.pendingSummary)
+
+        // 3b. P1-5: Empty `{}` and bare `{"state":"done"}` or `{"state":"done","summarized":false}` (no anchor)
+        //     must NEVER be misclassified as pending ("纪要生成中").
+        assertNull(LiveSummaryPayload.fromTalkJson(JSONObject("{}"), nowSec))
+        assertNull(LiveSummaryPayload.fromTalkJson(JSONObject("""{"state":"done"}"""), nowSec))
+        assertNull(LiveSummaryPayload.fromTalkJson(JSONObject("""{"state":"done","summarized":false}"""), nowSec))
+
+        // Legacy pending payload WITH explicit summarized=false AND end/conversation anchor still enters pending.
+        val legacyPendingTalk = JSONObject(
+            mapOf(
+                "state" to "done",
+                "summarized" to false,
+                "end" to "2027-01-01T10:00:00.000",
+            ),
+        )
+        val legacyPending = LiveSummaryPayload.fromTalkJson(legacyPendingTalk, nowSec, nowSec * 1000L)
+        assertNotNull(legacyPending)
+        assertTrue(legacyPending!!.pendingSummary)
 
         // 4. Legacy server payload without `summarized` or `summary_status` but WITH summary text renders summary.
         val legacyTalk = JSONObject(
@@ -885,6 +1042,7 @@ class LiveSummaryNotificationTest {
                 "getString" -> store[args[0] as String] as? String ?: args[1]
                 "getBoolean" -> store[args[0] as String] as? Boolean ?: args[1]
                 "getLong" -> store[args[0] as String] as? Long ?: args[1]
+                "contains" -> store.containsKey(args[0] as String)
                 "edit" -> editor
                 "getAll" -> store.toMap()
                 else -> null

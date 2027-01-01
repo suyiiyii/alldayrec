@@ -571,6 +571,7 @@ class MainActivity : FlutterActivity() {
                     val isManaged = p.getBoolean("managedAuth", false) || !p.getString("accountId", null).isNullOrBlank()
                     val allowPoll = !isManaged && call.argument<Boolean>("pollTalk") == true
                     p.edit().putBoolean("glance", on)
+                        .putBoolean("managedAuth", isManaged)
                         .putBoolean("glancePollTalk", allowPoll).apply()
                     RecorderService.glance = on
                     RecorderService.glanceKnown = true

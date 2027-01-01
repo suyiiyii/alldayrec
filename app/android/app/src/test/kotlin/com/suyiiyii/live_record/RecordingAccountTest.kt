@@ -54,13 +54,48 @@ class RecordingAccountTest {
         val target = endpoint("first")
         prefs.edit().putString("server", target.server).putString("token", target.token).apply()
         assertEquals("", Uploader.glanceQuery(true, prefs)) // no permission on upgrade
+        // Legacy prefs containing glancePollTalk=true WITHOUT managedAuth key must stay disabled until Flutter rebinds.
         prefs.edit().putBoolean("glancePollTalk", true).apply()
+        assertEquals("", Uploader.glanceQuery(true, prefs))
+        // Explicit self-hosted flag enables polling.
+        prefs.edit().putBoolean("managedAuth", false).apply()
         assertEquals("&glance=1", Uploader.glanceQuery(true, prefs))
         assertEquals("", Uploader.glanceQuery(false, prefs))
         val selected = QueueIdentity.bind(preferences(), QueueIdentity.LEGACY,
             { if (it == QueueIdentity.LEGACY) prefs else preferences() }, target, "one") {}
         assertEquals(QueueIdentity.LEGACY, selected)
         assertEquals("", Uploader.glanceQuery(true, prefs))
+    }
+
+    @Test fun legacyPreferenceWithoutManagedAuthKeyDisablesGlancePollUntilRebound() {
+        val state = preferences()
+        val legacyPrefs = preferences()
+        val target = endpoint("legacy-tok", "https://legacy.invalid")
+        // Simulate upgrade from older build that wrote glancePollTalk=true before managedAuth existed.
+        legacyPrefs.edit()
+            .putString("server", target.server)
+            .putString("token", target.token)
+            .putBoolean("glancePollTalk", true)
+            .apply()
+        assertFalse(legacyPrefs.contains("managedAuth"))
+        assertEquals("", Uploader.glanceQuery(true, legacyPrefs))
+
+        // Rebind without explicit pollTalk still fails closed instead of trusting legacy glancePollTalk=true.
+        val scope = QueueIdentity.bind(
+            state, QueueIdentity.LEGACY,
+            { if (it == QueueIdentity.LEGACY) legacyPrefs else preferences() },
+            target, null, allowGlancePoll = null, hasUploadToken = false,
+        ) {}
+        assertEquals(QueueIdentity.LEGACY, scope)
+        assertEquals("", Uploader.glanceQuery(true, legacyPrefs))
+
+        // Once Flutter explicitly rebinds as self-hosted (allowGlancePoll=true), polling resumes.
+        QueueIdentity.bind(
+            state, QueueIdentity.LEGACY,
+            { if (it == QueueIdentity.LEGACY) legacyPrefs else preferences() },
+            target, null, allowGlancePoll = true, hasUploadToken = false,
+        ) {}
+        assertEquals("&glance=1", Uploader.glanceQuery(true, legacyPrefs))
     }
 
     @Test fun managedAccountWithoutAccountIdNeverEnablesGlancePollOnStartOrColdStart() {

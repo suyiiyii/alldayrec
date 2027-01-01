@@ -33,13 +33,16 @@ struct GlanceTalk: Codable, Hashable {
   var accountId: String?
   var server: String?
   var ownerKey: String?
+  /// True when `summarized` was explicitly provided (not synthesized from an empty `{}` shell, P1-5).
+  var summarizedPresent: Bool
 
   init(going: Bool = false, people: Int = 0, minutes: Int = 0, topic: String? = nil,
        summarized: Bool = false, todos: Int = 0, conversationId: String? = nil,
        title: String? = nil, summary: String? = nil, speakers: [String]? = nil,
        updatedAt: Int64? = nil, staleAfter: Int64? = nil,
        displayTitle: String? = nil, displayBody: String? = nil, deepLink: String? = nil,
-       summaryStatus: String? = nil, accountId: String? = nil, server: String? = nil, ownerKey: String? = nil) {
+       summaryStatus: String? = nil, accountId: String? = nil, server: String? = nil, ownerKey: String? = nil,
+       summarizedPresent: Bool = true) {
     self.going = going
     self.people = people
     self.minutes = minutes
@@ -59,6 +62,7 @@ struct GlanceTalk: Codable, Hashable {
     self.accountId = accountId
     self.server = server
     self.ownerKey = ownerKey
+    self.summarizedPresent = summarizedPresent
   }
 
   enum CodingKeys: String, CodingKey {
@@ -80,7 +84,9 @@ struct GlanceTalk: Codable, Hashable {
     people = decodedPeople ?? decodedCount ?? 0
     minutes = try c.decodeIfPresent(Int.self, forKey: .minutes) ?? 0
     topic = try c.decodeIfPresent(String.self, forKey: .topic)
-    summarized = try c.decodeIfPresent(Bool.self, forKey: .summarized) ?? false
+    let rawSummarized = try c.decodeIfPresent(Bool.self, forKey: .summarized)
+    summarized = rawSummarized ?? false
+    summarizedPresent = rawSummarized != nil
     todos = try c.decodeIfPresent(Int.self, forKey: .todos) ?? 0
     conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId)
       ?? c.decodeIfPresent(String.self, forKey: .conversation_id)
@@ -149,15 +155,22 @@ struct GlanceTalk: Codable, Hashable {
     normalizedSummaryStatus == "failed"
   }
 
+  var hasConversationAnchor: Bool {
+    let hasCid = !(conversationId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    return hasCid || (staleAfter ?? 0) > 0 || (updatedAt ?? 0) > 0 || effectiveDisplayTitle != nil
+  }
+
   /// P1-5: Explicitly distinguishes failed, ready/legacy summaries (non-empty summary text even when
-  /// old servers omit `summarized`), empty done shells, and genuinely pending summaries.
+  /// old servers omit `summarized`), empty `{}` / bare `{"state":"done"}` shells, and genuinely pending
+  /// summaries (explicit `summary_status == "pending"`, or explicit `summarized == false` paired with a
+  /// real conversation anchor).
   var isPendingSummary: Bool {
     guard !going, !isFailedSummary else { return false }
     if effectiveSummary != nil { return false }
     if let status = normalizedSummaryStatus {
       return status == "pending"
     }
-    return !summarized
+    return summarizedPresent && !summarized && hasConversationAnchor
   }
 
   var effectiveTitle: String? {
@@ -516,11 +529,13 @@ enum GlanceLink {
   }
 
   /// Best destination for a Live Activity tap: OTA opens device, active non-stale live summary opens that
-  /// conversation (or live page for ongoing), stale/expired live summary exposes no deep link (`nil`), else legacy route.
+  /// conversation (or live page for ongoing), stale/expired/wrong-owner live summary exposes no deep link (`nil`),
+  /// else legacy route.
   static func url(for state: GlanceState, stale: Bool = false,
-                  nowSec: Int64 = Int64(Date().timeIntervalSince1970)) -> URL? {
+                  nowSec: Int64 = Int64(Date().timeIntervalSince1970),
+                  session: GlanceModel.SessionScope? = nil) -> URL? {
     if state.mode == .updating { return URL(string: "\(scheme)://device") }
-    if let talk = GlanceModel.activeDisplayTalk(state, stale: stale, nowSec: nowSec) {
+    if let talk = GlanceModel.activeDisplayTalk(state, stale: stale, nowSec: nowSec, session: session) {
       if let raw = talk.deepLink, let u = URL(string: raw), host(u) != nil { return u }
       if let cid = talk.conversationId, let u = conversationURL(id: cid) { return u }
       return URL(string: "\(scheme)://live")
@@ -649,16 +664,23 @@ enum GlanceModel {
     return (existingMode == .updating) != (targetMode == .updating)
   }
 
-  /// Returns the live summary to render only when the activity is not `.updating`, not stale, and not expired.
-  static func activeDisplayTalk(_ state: GlanceState, stale: Bool, nowSec: Int64) -> GlanceTalk? {
+  /// Returns the live summary to render only when the activity is not `.updating`, not stale, not expired,
+  /// and (when `session` is provided) matches the active account/server/generation/floor (P1-1b).
+  static func activeDisplayTalk(_ state: GlanceState, stale: Bool, nowSec: Int64,
+                                session: SessionScope? = nil) -> GlanceTalk? {
     guard state.mode != .updating, let talk = state.talk,
           talk.isDisplayableLiveSummary(stale: stale, nowSec: nowSec) else { return nil }
+    if let session {
+      let isRemote = state.ownerKey == nil && state.sessionGen == nil
+      guard matchesSession(state, scope: session, isRemote: isRemote) else { return nil }
+    }
     return talk
   }
 
-  /// True when a suspended Live Activity carries a stale/expired/invalid summary whose content must be hidden.
-  static func isHiddenStaleSummary(_ state: GlanceState, stale: Bool, nowSec: Int64) -> Bool {
-    state.mode != .updating && state.talk != nil && activeDisplayTalk(state, stale: stale, nowSec: nowSec) == nil
+  /// True when a suspended Live Activity carries a stale/expired/wrong-owner/invalid summary whose content must be hidden.
+  static func isHiddenStaleSummary(_ state: GlanceState, stale: Bool, nowSec: Int64,
+                                   session: SessionScope? = nil) -> Bool {
+    state.mode != .updating && state.talk != nil && activeDisplayTalk(state, stale: stale, nowSec: nowSec, session: session) == nil
   }
 
   /// Strict on-demand Live Activity gate:
@@ -673,7 +695,7 @@ enum GlanceModel {
   }
 
   /// Account, server, generation and monotonic clear floor binding for Live Activity ownership checks (P1-1).
-  struct SessionScope: Equatable {
+  struct SessionScope: Codable, Equatable {
     var ownerKey: String
     var server: String?
     var accountId: String?
@@ -895,7 +917,8 @@ enum GlanceModel {
 
   /// Unified compact and minimal Dynamic Island presentation for `s`.
   static func islandSpec(_ s: GlanceState, stale: Bool = false,
-                         nowSec: Int64 = Int64(Date().timeIntervalSince1970)) -> GlanceIslandSpec {
+                         nowSec: Int64 = Int64(Date().timeIntervalSince1970),
+                         session: SessionScope? = nil) -> GlanceIslandSpec {
     let sev = severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
                        behindDeferred: s.behindDeferred, dfuStage: s.dfuStage)
     if s.mode == .updating {
@@ -909,14 +932,14 @@ enum GlanceModel {
       }
       return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: trailing)
     }
-    if let talk = activeDisplayTalk(s, stale: stale, nowSec: nowSec) {
+    if let talk = activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session) {
       return GlanceIslandSpec(
         severity: .normal,
         leadingSymbol: "text.bubble.fill",
         minimalSymbol: "text.bubble.fill",
         trailing: .liveSummary(title: talk.effectiveTitle, people: talk.effectiveSpeakerCount))
     }
-    if isHiddenStaleSummary(s, stale: stale, nowSec: nowSec) {
+    if isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session) {
       return GlanceIslandSpec(
         severity: .normal,
         leadingSymbol: "circle.fill",
@@ -1128,5 +1151,40 @@ struct TodayLedger: Equatable {
 
   func seconds(day: String) -> Double {
     (live[day] ?? 0) + (deleted[day] ?? 0)
+  }
+}
+
+/// App Group bridge persisting the active `GlanceModel.SessionScope` so the LiveActivity widget extension
+/// verifies ownership directly in Lock Screen / Dynamic Island views even while Runner is suspended (P1-1b).
+enum GlanceSessionStore {
+  static let key = "alldayrec.glance.session.v1"
+  static let infoPlistKey = "LRAppGroupID"
+
+  static func configuredAppGroupId(bundle: Bundle = .main) -> String? {
+    guard let raw = bundle.object(forInfoDictionaryKey: infoPlistKey) as? String else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !trimmed.contains("$(") else { return nil }
+    return trimmed
+  }
+
+  static func sharedDefaults(appGroupId: String? = configuredAppGroupId()) -> UserDefaults {
+    if let group = appGroupId, !group.isEmpty, let shared = UserDefaults(suiteName: group) {
+      return shared
+    }
+    return .standard
+  }
+
+  static func save(_ scope: GlanceModel.SessionScope, defaults: UserDefaults = sharedDefaults()) {
+    guard let data = try? JSONEncoder().encode(scope) else { return }
+    defaults.set(data, forKey: key)
+  }
+
+  static func load(defaults: UserDefaults = sharedDefaults()) -> GlanceModel.SessionScope? {
+    guard let data = defaults.data(forKey: key) else { return nil }
+    return try? JSONDecoder().decode(GlanceModel.SessionScope.self, from: data)
+  }
+
+  static func clear(defaults: UserDefaults = sharedDefaults()) {
+    defaults.removeObject(forKey: key)
   }
 }

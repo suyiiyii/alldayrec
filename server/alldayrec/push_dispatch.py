@@ -106,6 +106,7 @@ class LiveSummaryPayload:
     going: bool = False
     display_title: str = ""
     display_body: str = ""
+    tenant_id: str = ""
 
     def __post_init__(self) -> None:
         if not self.deep_link:
@@ -132,6 +133,8 @@ class LiveSummaryPayload:
             out["display_title"] = self.display_title
         if self.display_body:
             out["display_body"] = self.display_body
+        if self.tenant_id:
+            out["tenant_id"] = self.tenant_id
         return out
 
 
@@ -211,7 +214,12 @@ async def emit_live_summary(
         )
 
 
-def build_dismiss_payload(conversation_id: str, *, now: float | None = None) -> LiveSummaryPayload:
+def build_dismiss_payload(
+    conversation_id: str,
+    *,
+    tenant_id: str = "",
+    now: float | None = None,
+) -> LiveSummaryPayload:
     """Construct a canonical `event="dismiss"` payload to clear an expired or removed live summary."""
     now_ts = int(time.time() if now is None else now)
     return LiveSummaryPayload(
@@ -225,6 +233,7 @@ def build_dismiss_payload(conversation_id: str, *, now: float | None = None) -> 
         updated_at=now_ts,
         stale_after=now_ts,
         deep_link=conversation_deep_link(conversation_id),
+        tenant_id=(tenant_id or "").strip(),
     )
 
 
@@ -232,6 +241,7 @@ def build_live_summary_payload(
     conv: dict[str, Any],
     summary_row: dict[str, Any] | None,
     *,
+    tenant_id: str = "",
     now: float | None = None,
     stale_after_s: int | None = None,
 ) -> LiveSummaryPayload | None:
@@ -294,6 +304,7 @@ def build_live_summary_payload(
         updated_at=updated_at,
         stale_after=stale_after,
         deep_link=conversation_deep_link(conversation_id),
+        tenant_id=(tenant_id or "").strip(),
     )
 
 
@@ -306,13 +317,19 @@ def build_live_summary_event(
     stale_after_s: int | None = None,
 ) -> LiveSummaryEvent | None:
     """Wrap a valid `LiveSummaryPayload` with tenant and device metadata, or return `None`."""
-    payload = build_live_summary_payload(conv, summary_row, now=now, stale_after_s=stale_after_s)
-    if payload is None:
-        return None
     resolved_tenant = tenant_id
     if resolved_tenant is None:
         cur = tenant.current.get(None)
         resolved_tenant = cur.id if cur is not None else ""
+    payload = build_live_summary_payload(
+        conv,
+        summary_row,
+        tenant_id=resolved_tenant,
+        now=now,
+        stale_after_s=stale_after_s,
+    )
+    if payload is None:
+        return None
     device = conv.get("device")
     return LiveSummaryEvent(
         tenant_id=resolved_tenant,
@@ -598,6 +615,7 @@ def build_going_live_summary_payload(
     *,
     device: str = "",
     lang: str = "zh",
+    tenant_id: str = "",
     now: float | None = None,
     stale_after_s: int | None = None,
 ) -> LiveSummaryPayload | None:
@@ -651,6 +669,7 @@ def build_going_live_summary_payload(
         going=True,
         display_title=display_title,
         display_body=display_body,
+        tenant_id=(tenant_id or "").strip(),
     )
 
 
@@ -665,20 +684,21 @@ def build_going_live_summary_event(
     stale_after_s: int | None = None,
 ) -> LiveSummaryEvent | None:
     """Wrap a finalized ongoing live summary with tenant and device metadata, or return `None`."""
+    resolved_tenant = tenant_id
+    if resolved_tenant is None:
+        cur = tenant.current.get(None)
+        resolved_tenant = cur.id if cur is not None else ""
     payload = build_going_live_summary_payload(
         conv,
         live_state,
         device=device,
         lang=lang,
+        tenant_id=resolved_tenant,
         now=now,
         stale_after_s=stale_after_s,
     )
     if payload is None:
         return None
-    resolved_tenant = tenant_id
-    if resolved_tenant is None:
-        cur = tenant.current.get(None)
-        resolved_tenant = cur.id if cur is not None else ""
     dev = device or (conv.get("device") if isinstance(conv.get("device"), str) else None)
     return LiveSummaryEvent(
         tenant_id=resolved_tenant,

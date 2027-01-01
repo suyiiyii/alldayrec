@@ -48,6 +48,9 @@ let personal = sessions.select(original, accountId: nil)
 personal.prefs.set(true, forKey: "glance")
 precondition(sessions.restore().glanceQuery.isEmpty)
 personal.prefs.set(true, forKey: "glancePollTalk")
+// Upgrade fail-closed: legacy prefs with glancePollTalk=true but missing managedAuth key stay disabled until rebound.
+precondition(sessions.restore().glanceQuery.isEmpty)
+personal.prefs.set(false, forKey: "managedAuth")
 precondition(sessions.restore().glanceQuery == "&glance=1")
 // P1-2: managedAuth=true prevents &glance=1 even when accountId is nil and glancePollTalk is stale true.
 personal.prefs.set(true, forKey: "managedAuth")
