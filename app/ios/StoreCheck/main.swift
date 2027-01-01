@@ -1577,6 +1577,7 @@ do {
     check(UploadAnswer.countsForConfigFallback(err), true, "transport URLError \(err.code.rawValue) counts toward fallback")
   }
   for err: Error in [URLError(.badURL), URLError(.unsupportedURL), URLError(.cancelled),
+                     URLError(.httpTooManyRedirects), URLError(.redirectToNonExistentLocation),
                      CocoaError(.fileReadNoSuchFile), NSError(domain: "local.error", code: 42)] {
     check(UploadAnswer.countsForConfigFallback(err), false, "local error \((err as NSError).domain)/\((err as NSError).code) excluded from fallback")
   }
@@ -1594,6 +1595,16 @@ do {
   }
   check(CaptureUploadStore.isFallback(p204), false, "3 consecutive URLError.badURL do not trigger fallback")
   check(CaptureUploadStore.effective(p204).batchMax, 11, "non-default config stays active after 3x badURL")
+  for _ in 0..<3 {
+    let err = URLError(.httpTooManyRedirects)
+    if UploadAnswer.countsForConfigFallback(err) {
+      _ = CaptureUploadStore.onUploadRetryableFailure(p204, reason: "redirects",
+                                                      expectedSessionGen: snapLocal.sessionGen,
+                                                      expectedSignature: snapLocal.signature)
+    }
+  }
+  check(CaptureUploadStore.isFallback(p204), false, "3 consecutive URLError.httpTooManyRedirects do not trigger fallback")
+  check(CaptureUploadStore.effective(p204).batchMax, 11, "non-default config stays active after 3x redirects")
   for _ in 0..<3 {
     let err = URLError(.timedOut)
     if UploadAnswer.countsForConfigFallback(err) {

@@ -101,6 +101,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         fun countsForConfigFallback(e: Throwable): Boolean = when (e) {
             is RetryableHttpException -> countsForConfigFallback(e.code)
             is java.net.MalformedURLException,
+            is java.net.ProtocolException,
             is java.io.FileNotFoundException,
             is java.nio.file.FileSystemException -> false
             is java.io.IOException -> true

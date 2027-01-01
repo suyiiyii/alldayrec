@@ -636,8 +636,23 @@ class CaptureUploadTest {
         assertTrue(Uploader.countsForConfigFallback(javax.net.ssl.SSLException("tls")))
         assertFalse(Uploader.countsForConfigFallback(ClassCastException("bad pref type")))
         assertFalse(Uploader.countsForConfigFallback(java.net.MalformedURLException("bad url")))
+        assertFalse(Uploader.countsForConfigFallback(java.net.ProtocolException("too many follow-up requests")))
         assertFalse(Uploader.countsForConfigFallback(IllegalArgumentException("bad arg")))
         assertFalse(Uploader.countsForConfigFallback(java.io.FileNotFoundException("missing")))
+
+        // 3 consecutive ProtocolException errors (e.g. redirect loop) must NOT trigger capture_upload fallback.
+        val protoPrefs = fakePrefs()
+        CaptureUploadStore.resetSession()
+        CaptureUploadStore.applySnapshotMap(protoPrefs, mapOf("batch_max" to 10), requestStartedAtMs = 1000L)
+        val protoSnap = CaptureUploadStore.snapshot(protoPrefs)
+        repeat(3) {
+            val err = java.net.ProtocolException("Too many redirects")
+            if (Uploader.countsForConfigFallback(err)) {
+                CaptureUploadStore.onUploadRetryableFailure(protoPrefs, err.message ?: "proto", protoSnap.sessionGen, protoSnap.signature)
+            }
+        }
+        assertFalse("3 consecutive ProtocolException must NOT trigger capture_upload fallback", CaptureUploadStore.isFallback(protoPrefs))
+        assertEquals(10, CaptureUploadStore.effective(protoPrefs).batchMax)
 
         // End-to-end Uploader: 3+ consecutive ClassCastException failures inside the upload try block must NOT trigger fallback.
         val dir = tmp.newFolder()
