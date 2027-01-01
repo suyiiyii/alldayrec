@@ -14,7 +14,6 @@ import argparse
 import contextlib
 import functools
 import logging
-import importlib.util
 import os
 import shutil
 import subprocess
@@ -45,7 +44,6 @@ from alldayrec import db
 from alldayrec import discovery
 from alldayrec import firmware
 from alldayrec import infer
-from alldayrec import local_asr
 from alldayrec import nemotron
 from alldayrec import monitor
 from alldayrec import music
@@ -485,28 +483,12 @@ def main():
     ap.add_argument("--infer", action="store_true", help="start the inference service instead (for INFER_URL: "
                     "INFER_TOKEN, INFER_HOST, INFER_PORT; --port is then its own)")  # never set here: __main__ takes it
     args = ap.parse_args()
-    missing = []
-    engines = {e for e in (asr.ENGINE, asr.DRAFT_ENGINE, asr.ENGINE_FALLBACK) if e}
-    if engines - asr.PROVIDERS.keys() - {"qwen-stream"} or "qwen-stream" in (asr.ENGINE, asr.ENGINE_FALLBACK):
-        raise SystemExit(f"ENGINE, DRAFT_ENGINE, ENGINE_FALLBACK must be one of {', '.join(asr.PROVIDERS)} (DRAFT_ENGINE also qwen-stream), "
-                         f"not {', '.join(engines - asr.PROVIDERS.keys())}")
+    engines = asr.engines()
     desktop = setup.configure(args.port, engines)
-    if "volc" in engines and not os.environ.get("VOLC_ASR_KEY"):
-        missing.append("VOLC_ASR_KEY")
-    if engines & {"stepfun", "stepfun-sse"} and not os.environ.get("STEPFUN_API_KEY"):
-        missing.append("STEPFUN_API_KEY")
-    if engines & {"qwen", "qwen-stream"} and not os.environ.get("DASHSCOPE_API_KEY"):
-        missing.append("DASHSCOPE_API_KEY")
-    if "assemblyai" in engines and not os.environ.get("ASSEMBLYAI_API_KEY", "").strip():
-        missing.append("ASSEMBLYAI_API_KEY")
-    if file := engines & {"stepfun", "stepfun-file"}:  # diarize(): your own upload bridge and file-mode ASR service
-        missing += [f"{k} (for {', '.join(sorted(file))})" for k in
-                    ("ASR_UPLOAD_BRIDGE_URL", "ASR_UPLOAD_BRIDGE_TOKEN", "ASR_SERVICE_URL", "ASR_SERVICE_BASIC_AUTH") if not os.environ.get(k)]
+    missing = asr.validate()
     missing += [k for k in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL") if not os.environ.get(k)]
     if missing:
         raise SystemExit(f"not set: {', '.join(missing)} (see .env.example)")
-    if "local" in engines and not importlib.util.find_spec("sherpa_onnx"):
-        raise SystemExit(local_asr.NEEDS)
     store.check()
     if not shutil.which("ffmpeg"):  # every upload is decoded with it (audio.py)
         raise SystemExit("ffmpeg is not on PATH: brew install ffmpeg (macOS), sudo apt install ffmpeg (Debian, Ubuntu), or add ffmpeg.exe to PATH (Windows)")

@@ -86,12 +86,12 @@ def recognizer():
         return _rec
 
 
-def pieces(x: np.ndarray) -> list[tuple[int, int]]:
+def pieces(x: np.ndarray, maximum=PIECE_S, minimum=PIECE_S / 2) -> list[tuple[int, int]]:
     """[start, end) sample spans of x at most PIECE_S long: a longer stretch is cut in the quietest 100 ms past half
     of PIECE_S (bench.py's rule; the audio comes squeezed, its silences at most SQUEEZE_KEEP_S)."""
-    out, s, hop, n = [], 0, SR // 10, int(PIECE_S * SR)
+    out, s, hop, n = [], 0, SR // 10, int(maximum * SR)
     while len(x) - s > n:
-        lo = s + n // 2
+        lo = s + int(minimum * SR)
         en = (x[lo:s + n].astype(np.float32) ** 2).reshape(-1, hop).sum(1)
         c = lo + int(np.argmin(en)) * hop + hop // 2
         out.append((s, c))
