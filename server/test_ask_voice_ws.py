@@ -62,8 +62,8 @@ def c(tmp_path, monkeypatch):
     monkeypatch.setattr(qwen_stream, "Session", Fake)
     monkeypatch.setattr(Fake, "mode", "ok")
     monkeypatch.setattr(Fake, "opened", [])
-    monkeypatch.setattr(asr, "ENGINE", "qwen")
-    monkeypatch.setattr(asr, "DRAFT_ENGINE", "fake")
+    monkeypatch.setattr(asr, "ENGINE", "fake")
+    monkeypatch.setattr(asr, "DRAFT_ENGINE", "qwen-stream")
     monkeypatch.setattr(asr, "ENGINE_FALLBACK", "")
     heard = []
 
@@ -169,8 +169,22 @@ def test_a_minute_at_most(c, monkeypatch):
 
 def test_no_bailian_engine(c, monkeypatch):
     """A server whose engines send no audio to Bailian: no stream, the whole audio heard by its engine once let go."""
-    monkeypatch.setattr(asr, "ENGINE", "local")
+    monkeypatch.setattr(asr, "DRAFT_ENGINE", "fake")
+    monkeypatch.setattr(asr, "ENGINE_FALLBACK", "qwen")
     got = say(c, 20)
     assert got == [{"type": "final", "text": "整段听的"}] and not Fake.opened and c.heard == [2.0]
     assert calls(c) == [("voice", "fake", None, 2.0)]
     assert say(c, 0) == [{"type": "final", "text": ""}] and len(c.heard) == 1, "nothing said: nothing sent"
+
+
+def test_voice_override_never_retries_on_recording_fallback(c, monkeypatch):
+    monkeypatch.setattr(asr, "ASR_VOICE_ENGINE", "fake")
+    monkeypatch.setattr(asr, "ENGINE_FALLBACK", "qwen")
+    async def fail(x, partial):
+        raise RuntimeError("offline")
+    async def forbidden(x, partial):
+        pytest.fail("question sent to recording fallback")
+    monkeypatch.setitem(asr.PROVIDERS, "fake", fail)
+    monkeypatch.setitem(asr.PROVIDERS, "qwen", forbidden)
+    assert say(c, 10)[-1]["type"] == "error"
+    assert not Fake.opened and [row[1] for row in calls(c)] == ["fake"]

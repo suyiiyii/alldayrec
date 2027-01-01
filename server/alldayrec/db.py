@@ -2355,7 +2355,7 @@ def usage_totals(start_ms: int, end_ms: int | None = None, *, connection: sqlite
     """All operations in this tenant's measured interval. Do not extrapolate counts from legacy records."""
     row = (connection if connection is not None else conn()).execute(
         "SELECT COUNT(DISTINCT operation), COUNT(*), COALESCE(SUM(attempts),0), COALESCE(SUM(1-ok),0),"
-        " COALESCE(SUM(sent_ms * CASE WHEN engine IN ('qwen-stream','volc') THEN min(1,attempts) ELSE attempts END),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),"
+        " COALESCE(SUM(sent_ms * CASE WHEN engine IN ('qwen-stream','volc','openai-compatible') THEN min(1,attempts) ELSE attempts END),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),"
         " MIN(at_ms), MAX(at_ms) FROM call_usage WHERE at_ms>=? AND at_ms<?",
         (start_ms, end_ms if end_ms is not None else 2**63 - 1)).fetchone()
     return dict(zip(("operations","calls","attempts","failures","submitted_ms","input_tokens","output_tokens",

@@ -142,6 +142,7 @@ REQUESTS = {
     ("GET", "/api/upgrades"): ("GET", "/api/upgrades", dict(params={"device": DEV, "since": TODAY})),
     ("GET", "/api/client-config"): ("GET", "/api/client-config", {}),
     ("GET", "/api/app-setup"): ("GET", "/api/app-setup", {}),
+    ("POST", "/api/asr/test"): ("POST", "/api/asr/test", {}),
     ("GET", "/api/events"): ("GET", "/api/events", {}),
     ("GET", "/api/live"): ("GET", "/api/live", {}),
     ("POST", "/api/live/{device}"): ("POST", f"/api/live/{DEV}", {}),

@@ -118,7 +118,12 @@ async def transcribe(span: dict) -> tuple[list[dict], dict, list]:
                     base = at0 + dt.timedelta(seconds=done / SR)
                     # speech_in has all the buffer's speech, not just this window's: the earlier speech sent every quiet window after it
                     speech = [(max(0.0, lo), min(n / SR, hi)) for lo, hi in speech_in(seg, done, n) if hi > 0 and lo < n / SR]
-                    segs = await asr.engine_segs(x, speech, kind="late", device=span["device"]) if speech and n >= SR // 40 else []
+                    segs = []
+                    if speech and n >= SR // 40:
+                        options = {}
+                        if asr.OPENAI in (asr.ENGINE, asr.ENGINE_FALLBACK):
+                            options["cache"] = span.setdefault("_blocks", {}).setdefault((base, n), {})
+                        segs = await asr.engine_segs(x, speech, kind="late", device=span["device"], **options)
                     # Preserve the provider's sentences, sharing word dicts for the raw track scores.
                     raw = [dict(s) for s in segs]
                     trace = TrackTrace()
@@ -299,6 +304,7 @@ async def hold(limit: anyio.CancelScope):
 
 async def processor():
     late_store.recover()
+    pending = {}
     while True:
         await tenant.wait_processing(park_on_drain=True)  # before claiming a span or consuming a retry
         r = compute.REMOTE
@@ -315,6 +321,9 @@ async def processor():
             late_store.queue_summaries()
             await anyio.sleep(2)
             continue
+        cached = pending.pop(span["id"], None)
+        if cached and cached[0] == span.get("ranges"):
+            span["_blocks"] = cached[1]
         T().late_claim = (span["id"], time.time())
         owner.active_batches += 1
         try:
@@ -335,7 +344,13 @@ async def processor():
             if isinstance(e, tenant.TenantDraining):
                 late_store.stopped(span, handoff=True)
                 continue
-            if isinstance(e, store.Unreachable):  # STORAGE=s3, the store down: not a try; again once it may be back
+            if isinstance(e, asr.ASRError):
+                if any(span.get("_blocks", {}).values()):
+                    pending[span["id"]] = (span["ranges"], span["_blocks"])
+                    if len(pending) > 16:  # bound stale entries if the ledger merges or splits waiting spans
+                        del pending[next(iter(pending))]
+                late_store.unreachable(span, delay=e.retry_after_s)
+            elif isinstance(e, store.Unreachable):  # STORAGE=s3, the store down: not a try; again once it may be back
                 late_store.unreachable(span)
             else:
                 late_store.failed(span, e)

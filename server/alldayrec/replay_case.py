@@ -477,13 +477,21 @@ def engine_window(case: Case, loose: list[tuple[float, float]], a: float, e: flo
     """[a, e) as the server sends a final piece: asr.sent_audio to PROVIDERS[ENGINE], cached by what was sent."""
     import hashlib
     from alldayrec import squeeze
-    from alldayrec.asr import ENGINE, PROVIDERS, sent_audio
+    from alldayrec.asr import ENGINE, OPENAI, PROVIDERS, compatible, sent_audio
     x = case.x[int(a * SR):int(e * SR)]
-    xs, spans = sent_audio(x, [(max(0.0, s - a), min(e, t) - a) for s, t in loose if t > a and s < e])
-    p = case.work / f"engine-{ENGINE}" / f"{hashlib.sha1(xs.tobytes()).hexdigest()[:16]}.json"
+    speech = [(max(0.0, s - a), min(e, t) - a) for s, t in loose if t > a and s < e]
+    params = b""
+    if ENGINE == OPENAI:
+        from alldayrec import gain
+        config = compatible().config
+        params = repr((config.model, config.timestamps, config.language, config.extra, speech)).encode()
+        xs, spans = gain.to16(squeeze.lift(x)), [(0, len(x) / squeeze.MS)]
+    else:
+        xs, spans = sent_audio(x, speech)
+    p = case.work / f"engine-{ENGINE}" / f"{hashlib.sha1(xs.tobytes() + params).hexdigest()[:16]}.json"
     if not p.exists():
         p.parent.mkdir(exist_ok=True)
-        segs = anyio.run(PROVIDERS[ENGINE], xs)
+        segs = anyio.run(lambda: compatible().transcribe(xs, speech=speech)) if ENGINE == OPENAI else anyio.run(PROVIDERS[ENGINE], xs)
         print(f"  {ENGINE} {a:.0f}-{e:.0f}: {len(xs) / SR:.0f} of {e - a:.0f} s sent, {len(segs)} sentences", flush=True)
         json.dump(segs, open(p, "w"), ensure_ascii=False)
     return squeeze.unsqueeze([{**g, "engine": ENGINE} for g in json.load(open(p))], spans, len(x) / squeeze.MS)

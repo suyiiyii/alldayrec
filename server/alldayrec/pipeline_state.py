@@ -39,6 +39,8 @@ class PipelineState:
     wake: anyio.Event = field(default_factory=anyio.Event)
     drafts: list[dict] = field(default_factory=list)
     partial: dict | None = None  # qwen-stream's sentence still being said, as the pages were sent it
+    slow_until: float = 0.0
+    draft_paused: bool = False
     drafting: bool = False
     draft: dict | None = None
     latency: list[float] = field(default_factory=list)

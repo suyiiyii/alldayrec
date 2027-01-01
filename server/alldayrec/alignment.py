@@ -147,6 +147,8 @@ def attach(rows: list[dict], segs: list[dict], at, *, layer: str, commit: str | 
             continue
         first = parts[0]
         words, timing = _timings(parts, row["text"], stamp)
+        if not words and first.get("_timing") in ("vad", "segment"):
+            timing = first["_timing"]
         meta = dict(version=VERSION, layer=layer, start_ms=stamp(first["start_ms"]),
                     end_ms=stamp(parts[-1]["end_ms"], True), timing=timing,
                     diarization="nemotron" if any("track" in g for g in parts) else "untracked")

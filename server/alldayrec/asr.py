@@ -3,6 +3,7 @@ sentences with times and speakers back, ENGINE_FALLBACK on a failure, every try 
 import base64
 import contextvars
 import hashlib
+import importlib.util
 import json
 import logging
 import math
@@ -12,6 +13,9 @@ import secrets
 import subprocess
 import time
 import urllib.error
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Callable
 
 import anyio
 import numpy as np
@@ -31,10 +35,12 @@ from alldayrec.segmenter import SR
 log = logging.getLogger("live")
 
 
-ENGINE = os.environ.get("ENGINE") or "qwen"  # final layer's ASR provider (PROVIDERS): volc | qwen | stepfun | stepfun-sse | stepfun-file | local | assemblyai
+OPENAI = "openai-compatible"
+ENGINE = os.environ.get("ENGINE") or "qwen"  # final layer (PROVIDERS)
 DRAFT_ENGINE = os.environ.get("DRAFT_ENGINE") or ENGINE  # draft layer's (stepfun-sse: fast, no speakers, drafts are replaced anyway;
                                                          # qwen-stream: one streaming session while a page watches, stream_loop)
 ENGINE_FALLBACK = os.environ.get("ENGINE_FALLBACK", "")  # a window the provider fails on (402, 451, 5xx, timeout) goes here; empty: none
+ASR_VOICE_ENGINE = os.getenv("ASR_VOICE_ENGINE", "")
 SQUEEZE_KEEP_S = float(os.environ.get("SQUEEZE_KEEP_S", "3"))  # VAD silences longer than this go to the engine cut to this; 0: whole
 HOTWORDS = os.environ.get("HOTWORDS", "1") != "0"  # 0: no engine gets the hotwords (the prompts still do)
 
@@ -76,7 +82,7 @@ class _Attempts(list[str]):
     pcm_bytes = 0
 
     def sent_seconds(self, engine, samples):
-        return self.pcm_bytes / (2 * SR) if engine == "volc" else samples / SR
+        return self.pcm_bytes / (2 * SR) if engine in ("volc", OPENAI) else samples / SR
 
 
 # Child tasks for a combined job inherit this operation's list, never another request's.
@@ -122,47 +128,78 @@ def sent_audio(x: np.ndarray, speech: list[tuple[float, float]], device: str | N
     return gain.to16(squeeze.lift(xs), device), spans
 
 
-def _model(engine: str, seg: dict) -> str | None:
-    """Record the selected recognizer, not its endpoint, request, credentials or any provider error."""
-    if engine == "local":
-        return local_asr.NAME
-    if engine == "volc":
-        return "doubao-seed-asr-2.0"
-    if engine in ("stepfun", "stepfun-sse"):
-        return "stepaudio-2.5-asr"
-    if engine == "stepfun-file":
-        name = seg.get("_file_model")
-        if not name or name not in FILE_MODELS:
-            return None
-    elif engine == "qwen":
-        name = qwen_asr.MODEL
-    elif engine == "assemblyai":
-        models = assemblyai_asr.speech_models()
-        if len(models) != 1:
-            return None  # the provider chose from multiple requested models
-        name = models[0]
-    else:
+class ASRError(RuntimeError):
+    """Only safe values cross the provider boundary (logs, calls, websocket and status)."""
+    def __init__(self, kind, status_code=None, retryable=False, user_hint="", retry_after_s=None):
+        super().__init__(user_hint or kind)
+        self.kind, self.status_code, self.retryable = kind, status_code, retryable
+        self.user_hint, self.retry_after_s = user_hint or kind, retry_after_s
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    name: str
+    recognize: Callable
+    model: Callable
+    required: tuple[str, ...] = ()
+    vad_blocks: bool = False
+
+    def __call__(self, x, partial=None, **window):
+        return self.recognize(x, partial, **window)
+
+    @property
+    def concurrency(self):
+        return compatible().config.concurrency if self.vad_blocks else None
+
+    def validate(self):
+        if self.vad_blocks:
+            compatible()
+        if self.name == "local" and not importlib.util.find_spec("sherpa_onnx"):
+            raise SystemExit(local_asr.NEEDS)
+        return [k for k in self.required if not os.getenv(k, "").strip()]
+
+
+def safe_model(name):
+    if not name:
         return None
     if re.fullmatch(r"(?:qwen-audio-|stepaudio-|doubao-seedasr-|universal-)[0-9][a-z0-9.-]*", name):
         return name
     return "custom@" + hashlib.sha256(name.encode()).hexdigest()[:12]
 
 
-async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=None, engine: str = ENGINE, kind: str = "final",
-                      device: str | None = None, *, operation: str | None = None) -> list[dict]:
+def _model(engine, seg):
+    spec = SPECS.get(engine)
+    return spec.model(seg) if spec else None
+
+
+async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=None, engine: str | None = None, kind: str = "final",
+                      device: str | None = None, *, operation: str | None = None, anchors=(), cache=None,
+                      draft_range=None, on_speed=None) -> list[dict]:
     """Sentences with times and speaker ids for a window of audio, from `engine` (PROVIDERS), or ENGINE_FALLBACK when
     it fails; each carries `engine`, and `fallback` (why) when it came from ENGINE_FALLBACK. speech: the VAD speech in
-    x, (start, end) seconds; the provider gets sent_audio (silences squeezed, quiet audio lifted), the times come back in x.
+    x, (start, end) seconds. Block providers get the unsqueezed audio with sample boundaries and a job-local
+    cache. Other engines get sent_audio (silences squeezed, quiet audio lifted). Times come back in x.
     partial(segs): the sentences so far, whenever an answer adds some during the call (volc, stepfun*). Each try goes
     in the calls table as `kind` (final, draft) of `device`, one cut off (the task cancelled) too, as CancelledError."""
-    xs, spans = sent_audio(x, speech, device)
-    why = None
+    engine = engine or ENGINE
+    why = last = None
     operation = operation or secrets.token_hex(16)
-    for name in dict.fromkeys(filter(None, (engine, ENGINE_FALLBACK))):
+    squeezed = None
+    for name in dict.fromkeys(filter(None, (engine, None if kind == "voice" else ENGINE_FALLBACK))):
         if kind == "voice":
             await tenant.require_processing()
         else:
             await tenant.wait_processing()
+        provider = PROVIDERS[name]
+        blocks = getattr(provider, "vad_blocks", False)
+        if blocks:
+            # Original sample offsets matter here. Squeezing would erase gaps between VAD islands.
+            xs, spans = gain.to16(squeeze.lift(x), device), [(0, len(x) / squeeze.MS)]
+        else:
+            if squeezed is None:
+                squeezed = sent_audio(x, speech, device)
+            xs, spans = squeezed
+
         def mark(gs, name=name):
             sent_ms = len(xs) / squeeze.MS
             marked = []
@@ -181,7 +218,11 @@ async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=
         attempts = _Attempts()
         context_handle = _submissions.set(attempts)
         try:
-            segs = await PROVIDERS[name](xs, partial and (lambda gs: partial(mark(gs))))
+            if blocks:
+                segs = await provider(xs, speech=speech, anchors=anchors, kind=kind, cache=cache,
+                                      draft_range=draft_range, on_speed=on_speed)
+            else:
+                segs = await provider(xs, partial and (lambda gs: partial(mark(gs))))
         except BaseException as e:
             e = threads.first(e)  # stepfun and volc run parts of a call side by side: their error as before
             db.add_call(kind, name, device, round((time.perf_counter() - t) * 1000), failure(e), len(x) / SR, attempts.sent_seconds(name, len(xs)),
@@ -190,16 +231,19 @@ async def engine_segs(x: np.ndarray, speech: list[tuple[float, float]], partial=
                 raise e  # preserve the handoff signal even inside a provider task group
             if not isinstance(e, Exception):  # cancelled: no fallback
                 raise
-            log.warning("asr %s: %.0f of %.0f s sent, failed after %.1f s: %r", name, len(xs) / SR, len(x) / SR, time.perf_counter() - t, e)
+            log.warning("asr %s: %.0f of %.0f s sent, failed after %.1f s: %r", name, attempts.sent_seconds(name, len(xs)), len(x) / SR, time.perf_counter() - t, e)
+            last = e
             why = (f"{why}; " if why else "") + f"{name}: {e!r}"[:200]
             continue
         finally:
             _submissions.reset(context_handle)
         db.add_call(kind, name, device, round((time.perf_counter() - t) * 1000), None, len(x) / SR, attempts.sent_seconds(name, len(xs)),
                     operation=operation, attempts=attempts)
-        log.info("asr %s: %.0f of %.0f s sent, %.1f s, %d sentences%s", name, len(xs) / SR, len(x) / SR, time.perf_counter() - t,
+        log.info("asr %s: %.0f of %.0f s sent, %.1f s, %d sentences%s", name, attempts.sent_seconds(name, len(xs)), len(x) / SR, time.perf_counter() - t,
                  len(segs), f" (fallback; {why})" if why else "")
         return mark(segs)
+    if isinstance(last, ASRError):
+        raise last
     raise RuntimeError(why)
 
 
@@ -261,12 +305,67 @@ async def assemblyai(x: np.ndarray, partial=None) -> list[dict]:
 
 
 # provider(x: 16 kHz int16 PCM, partial=None) -> [{start_ms, end_ms, text, speaker?, words?}], times in x; async
-PROVIDERS = {"volc": volc, "qwen": qwen, "stepfun": stepfun, "stepfun-sse": stepfun_sse, "stepfun-file": stepfun_file,
-             "local": local, "assemblyai": assemblyai}
+_adapter = None
+
+
+def compatible():
+    global _adapter
+    if _adapter is None:
+        from alldayrec.openai_asr import Adapter, Config
+        _adapter = Adapter(Config.read())
+    return _adapter
+
+
+async def openai_compatible(x, partial=None, **window):
+    return await compatible().transcribe(x, **window)
+
+
+def _assembly_model(seg):
+    models = assemblyai_asr.speech_models()
+    return safe_model(models[0]) if len(models) == 1 else None
+
+
+_FILE = ("ASR_UPLOAD_BRIDGE_URL", "ASR_UPLOAD_BRIDGE_TOKEN", "ASR_SERVICE_URL", "ASR_SERVICE_BASIC_AUTH")
+_STEP = ("STEPFUN_API_KEY",)
+_STEP_MODEL = "stepaudio-2.5-asr"
+SPECS = MappingProxyType({p.name: p for p in (
+    ProviderSpec("volc", volc, lambda g: "doubao-seed-asr-2.0", ("VOLC_ASR_KEY",)),
+    ProviderSpec("qwen", qwen, lambda g: safe_model(qwen_asr.MODEL), ("DASHSCOPE_API_KEY",)),
+    ProviderSpec("stepfun", stepfun, lambda g: _STEP_MODEL, _STEP + _FILE),
+    ProviderSpec("stepfun-sse", stepfun_sse, lambda g: _STEP_MODEL, _STEP),
+    ProviderSpec("stepfun-file", stepfun_file, lambda g: safe_model(g["_file_model"]) if g.get("_file_model") in FILE_MODELS else None, _FILE),
+    ProviderSpec("local", local, lambda g: local_asr.NAME),
+    ProviderSpec("assemblyai", assemblyai, _assembly_model, ("ASSEMBLYAI_API_KEY",)),
+    ProviderSpec(OPENAI, openai_compatible, lambda g: safe_model(compatible().config.model), vad_blocks=True),
+)})
+PROVIDERS = SPECS.copy()
+
+
+def engines():
+    return set(filter(None, (ENGINE, DRAFT_ENGINE, ENGINE_FALLBACK, ASR_VOICE_ENGINE)))
+
+
+def validate():
+    selected = engines()
+    if selected - SPECS.keys() - {"qwen-stream"} or "qwen-stream" in (ENGINE, ENGINE_FALLBACK):
+        raise SystemExit(f"Choose an ASR engine from {', '.join(SPECS)} (draft/voice also accept qwen-stream)")
+    try:
+        missing = dict.fromkeys(key for e in sorted(selected) for key in SPECS["qwen" if e == "qwen-stream" else e].validate())
+        file = ", ".join(sorted(selected & {"stepfun", "stepfun-file"}))
+        return [f"{key} (for {file})" if key in _FILE else key for key in missing]
+    except ASRError as error:
+        raise SystemExit(error.user_hint) from None
+
+
+def diagnostics():
+    result = dict(engine=ENGINE, draft_engine=DRAFT_ENGINE, fallback_engine=ENGINE_FALLBACK or None)
+    if OPENAI in engines():
+        result["asr"] = compatible().status()
+    return result
 
 
 def window_engine() -> str:
-    """Who hears a whole window for the draft layer (draft passes, a spoken question): DRAFT_ENGINE when it takes one,
+    """Who hears a whole window for the draft layer: DRAFT_ENGINE when it takes one,
     else (qwen-stream is a session) the final layer's; ENGINE_FALLBACK after it as ever (engine_segs)."""
     return DRAFT_ENGINE if DRAFT_ENGINE in PROVIDERS else ENGINE
 

@@ -30,7 +30,7 @@ from alldayrec import ws
 from alldayrec.conversations import counts_as_speech, IGNORE, Grouper
 from alldayrec.core import diarizer, iso, queue_summary, state
 from alldayrec.pipeline_state import PipelineState
-from alldayrec.segmenter import BUFFER_S, MERGE_GAP_S, SR, Segmenter, next_cut, sample_edge, speech_in
+from alldayrec.segmenter import BUFFER_S, CHUNK_S, MERGE_GAP_S, SR, Segmenter, next_cut, sample_edge, speech_in
 from alldayrec.tenant import T
 from alldayrec.transcript import EDGE_S, TrackTrace, clip_turns, final_rows, group_key, label, label_sentences, overlaps, track_key, voices
 
@@ -202,6 +202,15 @@ def seg_embs(device: str, segs: list[dict], vs: list, at) -> list[tuple]:
             # gain_db: the offset x (as voices() embeds it; lift: the engine's) has at the segment's start; one over a
             # since_ms of the offset (gain.py) is recorded at its start's, the later part's not said
             for i, v in enumerate(vs) if v for k, (p, e) in enumerate(v, 1) if e is not None and (r := row(p)) is not None]
+
+
+def record_speed(st, elapsed, seconds):
+    if seconds >= 8:
+        st.slow_until = time.monotonic() + 60 if elapsed > .9 * seconds else 0
+
+
+def pause_draft(st, backlog_s):
+    return backlog_s > CHUNK_S + 180 or time.monotonic() < st.slow_until
 
 
 async def pipeline(device: str):
@@ -684,6 +693,9 @@ async def pipeline(device: str):
         j = {"kind": "speech" if speech else "quiet", "base": base, "hi": hi, "x": x, "a0": a0, "at": at,
              "heard": heard, "took": 0.0, "cost": {}, "error": None}
         if j["kind"] == "speech":  # the loose VAD's speech as it is now (the buffer moves on); done: prepared
+            if asr.OPENAI in (asr.ENGINE, asr.ENGINE_FALLBACK):
+                j["window"] = dict(anchors=[i - a0 for i in points[1:-1]], cache={},
+                                   on_speed=lambda elapsed, seconds: record_speed(st, elapsed, seconds))
             j["speech"], j["done"] = speech_in(seg, a0, len(x)), anyio.Event()
         return j
 
@@ -696,7 +708,7 @@ async def pipeline(device: str):
         try:
             if "asr_segs" not in j:
                 with perf.timed(j["cost"], "asr_ms"):
-                    j["asr_segs"] = await asr.engine_segs(j["x"], j["speech"], device=device)
+                    j["asr_segs"] = await asr.engine_segs(j["x"], j["speech"], device=device, **j.get("window", {}))
             segs = _clone_segs(j["asr_segs"])
             if diarize is None:
                 j["trace"] = TrackTrace()
@@ -742,7 +754,7 @@ async def pipeline(device: str):
                 log.warning("%s final piece failed: %r", device, j["error"])
                 ws.note(f"{device}：定稿引擎调用失败：{str(j['error'])[:120]}，稍后重试这一块", "error")
                 st.refine = {"error": str(j["error"])[:200]}
-                j["retry_wait"] = FINAL_RETRY_S
+                j["retry_wait"] = getattr(j["error"], "retry_after_s", None) or FINAL_RETRY_S
                 return False
             segs = _clone_segs(j["segs"])
             _assign_anon_speakers(segs, anon_map, len(x) * 1000.0 / SR)
@@ -836,7 +848,7 @@ async def pipeline(device: str):
                 log.warning("%s final piece failed: %r", device, e)
                 ws.note(f"{device}：定稿引擎调用失败：{str(e)[:120]}，稍后重试这一块", "error")
                 st.refine = {"error": str(e)[:200]}
-                j["retry_wait"] = FINAL_RETRY_S
+                j["retry_wait"] = getattr(j["error"], "retry_after_s", None) or FINAL_RETRY_S
                 return False
             tries = j["sample_tries"] = j.get("sample_tries", 0) + 1
             limit = max(1, FINAL_SAMPLE_ERROR_TRIES)
@@ -992,7 +1004,7 @@ async def pipeline(device: str):
         ok = (time.time() < T().watch_until and bool(dseg.anchors) and st.edge_end is not None
               and (dt.datetime.now() - st.edge_end).total_seconds() < LIVE_AUDIO_S)
         if not ok:
-            st.drafting = False
+            st.drafting = st.draft_paused = False
         return ok
 
     async def publish_drafts(rows: list[dict], upto: dt.datetime, engine: str):
@@ -1015,11 +1027,19 @@ async def pipeline(device: str):
         show_open()
         maybe_live()
 
+    draft_cache = {}
+    draft_base = None
+
     async def draft_pass(end: dt.datetime | None = None, engine: str | None = None) -> bool:
         """One draft pass; True when more remains. Timer (end None): [draft_to - margin, + window], rows near its end
         left open; VAD: from 1 s before the first undrafted utterance to `end`, a point in the pause after one. By
         `engine`, else window_engine(), then ENGINE_FALLBACK (engine_segs)."""
+        nonlocal draft_base
         engine = engine or asr.window_engine()
+        use_blocks = asr.OPENAI in (engine, asr.ENGINE_FALLBACK)
+        if engine == asr.OPENAI and time.monotonic() < st.slow_until:
+            st.draft_paused, st.drafting = True, False
+            return False
         dto = st.draft_to
         t_run = time.perf_counter()
         if end is None:
@@ -1060,12 +1080,20 @@ async def pipeline(device: str):
             sent = segs[-1]["end_ms"] / 1000
             await publish(rows, at(sent), segs[0]["engine"])
 
+        options = {}
+        if use_blocks:
+            if draft_base != (a0, since):
+                draft_cache.clear()
+                draft_base = (a0, since)
+            options = dict(anchors=[i - a0 for i, _ in dseg.anchors if a0 < i < a0 + len(x)],
+                           draft_range=(round(since * SR), len(x) - round(edge * SR)), cache=draft_cache,
+                           on_speed=lambda elapsed, seconds: record_speed(st, elapsed, seconds))
         send, answers = anyio.create_memory_object_stream(math.inf)
         got = []
 
         async def call():
             with send, perf.timed(dcost, "asr_ms"):  # closed when the call ends, and with it the answers
-                got.append(await asr.engine_segs(x, speech_in(dseg, a0, len(x)), send.send_nowait, engine, "draft", device))
+                got.append(await asr.engine_segs(x, speech_in(dseg, a0, len(x)), send.send_nowait, engine, "draft", device, **options))
         try:
             with answers:
                 async with anyio.create_task_group() as tg:  # a pass failing or cancelled takes its engine call with it
@@ -1082,7 +1110,18 @@ async def pipeline(device: str):
             log.warning("%s draft pass failed: %r", device, e)
             st.draft = {"error": str(e)[:200]}
             return False
-        lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, t0, len(x) / SR, None, sent, at, edge)
+        # Only complete blocks went out. Do not drop the last one a second time at EDGE_S,
+        # or advance past an unfinished tail. Even a completed empty response counts.
+        window_s = len(x) / SR
+        if use_blocks and (raw[0]["engine"] if raw else engine) == asr.OPENAI:
+            if not draft_cache:
+                return False
+            window_s = max(b for a, b in draft_cache) / SR
+            draft_cache.clear()
+            if window_s <= sent:
+                return False
+            edge = 0
+        lo, hi, rows = final_rows(segs, {g["speaker"]: g["speaker"] for g in segs}, t0, window_s, None, sent, at, edge)
         hi = max(hi, at(sent))  # rows that went out early near the window's end: never draft them twice
         with open(T().data / f"{lo.date()}.passes.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"at": dt.datetime.now().isoformat(timespec="seconds"), "layer": "draft", "t0": iso(t0), "since": since,
@@ -1117,6 +1156,12 @@ async def pipeline(device: str):
         by_vad = st.take_draft_wake()
         if not drafting():
             return
+        if (engine or asr.window_engine()) == asr.OPENAI:
+            backlog, _ = await anyio.to_thread.run_sync(audio.backlog, device, st.done_to, limiter=threads.DB)
+            st.draft_paused = pause_draft(st, backlog)
+            if st.draft_paused:
+                st.drafting = False
+                return
         if catch_up(""):
             while await draft_pass(engine=engine):  # what came before the page opened, in windows
                 pass

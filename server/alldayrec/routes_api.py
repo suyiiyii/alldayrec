@@ -49,6 +49,15 @@ VOICE_MAX_S = 61  # a spoken question (the page stops at 60 s)
 VOICE_END_S = 10  # after the page let go, how long the stream has for its last words before the fallback hears it whole
 
 
+@router.post("/api/asr/test")
+async def test_asr():
+    """Check the configured transcription service with a synthetic tone."""
+    if auth.hide_operator_diagnostics() or asr.OPENAI not in asr.engines():
+        raise HTTPException(404)
+    await tenant.require_processing()
+    return await asr.compatible().probe()
+
+
 @router.get("/api/events")
 async def events():
     return [] if auth.hide_operator_diagnostics() else T().events
@@ -366,7 +375,7 @@ async def ask_voice(request: Request):
     A question said aloud (what the browser's MediaRecorder wrote, webm, ogg or mp4; iPhone's mp4 came out as its first
     second alone) as text, {text}, for the page to show and ask with /api/ask; "" when nothing was heard. Decoded as an uploaded piece
     (audio.decode), heard by the draft layer's engine when it takes a whole window (fast, text alone; qwen-stream is a
-    session), else the final layer's, ENGINE_FALLBACK as ever, each try in the calls table as `voice`. Nothing kept."""
+    session), else the final layer's, no recording fallback, each try in the calls table as `voice`. Nothing kept."""
     body = await request.body()
     if not body or len(body) > 4 << 20:
         raise HTTPException(400, "empty or too long")
@@ -384,9 +393,11 @@ async def ask_voice(request: Request):
 
 
 def voice_engine() -> str:
-    """Who hears a spoken question whole: the draft layer's engine when it takes a whole window (fast, text alone;
-    qwen-stream is a session), else the final layer's; ENGINE_FALLBACK after it as ever (engine_segs)."""
-    return asr.window_engine()
+    """Whole questions never use the recording fallback."""
+    chosen = asr.ASR_VOICE_ENGINE or asr.DRAFT_ENGINE
+    if chosen == "qwen-stream":
+        return "qwen" if asr.ASR_VOICE_ENGINE else asr.ENGINE
+    return chosen or asr.ENGINE
 
 
 @router.websocket("/api/ask/voice/ws")
@@ -398,7 +409,7 @@ async def ask_voice_ws(ws: WebSocket):
     The end may carry `diag`, how the page's microphone went (held_ms, rate, frames, levels, ...: AskVoice.vue), and
     a page that drops the question may say why in the close reason: both go to the log with the length of the text
     heard (never the text), the reason to the calls table as the error ("cancelled: short 230").
-    Heard by Bailian's streaming ASR (qwen_stream) when an engine of this server already sends audio there (qwen,
+    Heard by Bailian's streaming ASR (qwen_stream) when selected for questions (qwen,
     qwen-stream), else, and whenever the stream fails or has not ended VOICE_END_S after the end, whole by
     voice_engine. At most VOICE_MAX_S of audio (the rest is dropped, and the question ends there) and VOICE_MAX_S + 5 s
     of socket; a page gone closes the stream at once. Each try in the calls table as `voice`, audio_s the seconds
@@ -409,7 +420,7 @@ async def ask_voice_ws(ws: WebSocket):
     await ws.accept()
     cap = VOICE_MAX_S * audio.SR * 2
     pcm, said, out = bytearray(), [""], {}  # the sentences ended, then the one being said
-    streams = bool({asr.ENGINE, asr.DRAFT_ENGINE, asr.ENGINE_FALLBACK} & {"qwen", "qwen-stream"})
+    streams = (asr.ASR_VOICE_ENGINE or asr.DRAFT_ENGINE or asr.ENGINE) in ("qwen", "qwen-stream")
     session = qwen_stream.Session() if streams else None
     operation = uuid.uuid4().hex
     tx, rx = anyio.create_memory_object_stream(float("inf"))  # bounded by cap: what the page sends, to the stream

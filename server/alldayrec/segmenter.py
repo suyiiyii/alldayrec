@@ -28,7 +28,9 @@ def sample_edge(at, seconds, *, end=False):
     if end and seconds >= 1 / SR:
         before = at(seconds - 1 / SR)
         if abs((point - before).total_seconds()) > 0.001:
-            return before + dt.timedelta(seconds=1 / SR)
+            # 62.5 µs per sample. Rounding both halves down loses a millisecond
+            # when the exact end falls on a millisecond and is floored for storage.
+            return before + dt.timedelta(microseconds=(1_000_000 + SR - 1) // SR)
     return point
 
 

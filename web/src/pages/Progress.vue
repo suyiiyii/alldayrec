@@ -15,6 +15,7 @@ import {
   caughtUp,
   engines,
   get,
+  post,
   delayed,
   requeueLate,
   hhmm,
@@ -41,8 +42,42 @@ import { toast } from "../lib/toast";
 
 // What the server is doing per device: how far its audio has arrived, how far it is finalized, what is left and
 // when it should be done; refreshed by the status the socket sends every 2 s.
-const status = ref<Status | null>(null);
-onMounted(async () => (status.value = await get<Status>("/api/status")));
+type Timing = "word" | "segment" | "vad";
+type Probe = { ok: boolean; error?: string; models?: string[]; timing?: Timing };
+type ProgressStatus = Omit<Status, "devices"> & {
+  devices?: (DeviceStatus & { draft_paused?: boolean })[];
+  asr?: { timing?: Timing; error?: string; paused: boolean; retry_s: number };
+};
+const status = ref<ProgressStatus | null>(null);
+const engineName = (name?: string | null) => name === "openai-compatible" ? t("progress.asr.name") : name;
+const engineLine = computed(() => {
+  const s = status.value;
+  if (!s?.asr) return s && engines(s);
+  return engines({
+    engine: engineName(s.engine) ?? undefined,
+    draft_engine: s.draft_engine === s.engine ? undefined : engineName(s.draft_engine) ?? undefined,
+    fallback_engine: engineName(s.fallback_engine),
+  });
+});
+const testing = ref(false);
+const probe = ref<Probe>();
+const timing = computed(() => status.value?.asr?.timing ?? probe.value?.timing);
+watch(() => status.value?.asr?.error, (error) => {
+  if (error || !status.value?.asr) probe.value = undefined;
+});
+async function testAsr() {
+  if (testing.value) return;
+  testing.value = true;
+  probe.value = undefined;
+  try {
+    probe.value = await post<Probe>("/api/asr/test");
+  } catch {
+    probe.value = { ok: false, error: "request" };
+  } finally {
+    testing.value = false;
+  }
+}
+onMounted(async () => (status.value = await get<ProgressStatus>("/api/status")));
 // the server's log lines (pipelines, engines, errors), the last 300, the newest at the bottom of its box
 const events = ref<LogEvent[]>([]),
   logBox = useTemplateRef<HTMLElement>("logBox");
@@ -57,7 +92,7 @@ useSocket(
     if (m.type === "status") status.value = m;
     else if (m.type === "event") addEvents([m]);
   },
-  async () => (status.value = await get<Status>("/api/status")),
+  async () => (status.value = await get<ProgressStatus>("/api/status")),
 );
 
 // The whole server, what the live page's status line showed before it was cut to 录音中 / 未在录音: the recording
@@ -302,8 +337,28 @@ const retryLate = (device: string) =>
             : t("progress.noConversation")
         }}</span>
         <span>{{ t("progress.engine") }}</span
-        ><span>{{ engines(status) || "—" }}</span> <span>{{ t("progress.version") }}</span
+        ><span>{{ engineLine || "—" }}</span> <span>{{ t("progress.version") }}</span
         ><span>{{ status.commit || "—" }}</span>
+      </div>
+    </section>
+    <section v-if="status?.asr" class="card asr">
+      <div class="top">
+        <b>{{ t("progress.asr.title") }}</b>
+        <button class="btn" :disabled="testing" @click="testAsr">
+          {{ t(testing ? "progress.asr.testing" : "progress.asr.test") }}
+        </button>
+      </div>
+      <p class="sb">{{ t(timing ? `progress.asr.${timing}` : "progress.asr.tone") }}</p>
+      <div aria-live="polite">
+        <p v-if="status.asr.paused && !probe?.ok" class="bad">{{ t("progress.asr.paused") }}</p>
+        <p v-else-if="status.asr.retry_s && !probe?.ok" class="busy">
+          {{ t("progress.asr.retry", { n: status.asr.retry_s }) }}
+        </p>
+        <p v-if="probe?.ok" class="ok">{{ t("progress.asr.ready") }}</p>
+        <p v-else-if="probe?.error || status.asr.error" class="bad">
+          {{ t(`progress.asr.${probe?.error || status.asr.error}`) }}
+          <span v-if="probe?.models?.length">{{ t("progress.asr.models", { names: probe.models.join(", ") }) }}</span>
+        </p>
       </div>
     </section>
     <section v-for="d in devices" :key="d.device" class="card">
@@ -324,6 +379,7 @@ const retryLate = (device: string) =>
           )
         }}</span>
       </div>
+      <p v-if="d.draft_paused" class="busy">{{ t("progress.asr.draft") }}</p>
       <p v-if="d.standby" class="sb">{{ t("deviceCard.standbyOf", { d: d.standby }) }}</p>
       <div class="grid">
         <span>{{ t("progress.received") }}</span
@@ -464,7 +520,7 @@ const retryLate = (device: string) =>
         >{{ " " }}<span :class="{ bad: balance.low }">{{ balance.text }}</span>
       </div>
       <div v-for="c in calls.calls" :key="c.kind + c.engine" class="call">
-        <b>{{ kind(c.kind) }}</b> <span class="muted">{{ c.engine }}</span>
+        <b>{{ kind(c.kind) }}</b> <span class="muted">{{ engineName(c.engine) }}</span>
         <span :class="{ bad: Object.keys(c.failed).length }">{{ callLine(c) }}</span>
       </div>
       <div v-if="!calls.calls.length" class="muted">{{ t("progress.noCalls") }}</div>
@@ -493,6 +549,14 @@ const retryLate = (device: string) =>
 </template>
 
 <style scoped>
+.asr .top {
+  align-items: center;
+}
+.asr p {
+  margin: 4px 0 0;
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
 .sb {
   margin: 0 0 6px;
   font-size: var(--fs-sm);

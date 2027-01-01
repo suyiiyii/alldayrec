@@ -204,6 +204,12 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 |---|---|---|
 | `GET` | For the web page's QR: the token to hand the app (its tenant's, the one the page sent), so it doesn't need typing in by hand. | — |
 
+### `/api/asr/test`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Check the configured transcription service with a synthetic tone. | — |
+
 ### `/api/events`
 
 | Method | Description | Parameters |
