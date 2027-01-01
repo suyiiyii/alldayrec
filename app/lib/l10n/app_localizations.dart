@@ -2762,6 +2762,12 @@ abstract class AppLocalizations {
   /// **'登录验证未通过，请重新扫码或核对连接信息；未上传的录音仍保存在手机上'**
   String get reSignInInvalidCredential;
 
+  /// No description provided for @reSignInForbidden.
+  ///
+  /// In zh, this message translates to:
+  /// **'这个账号没有上传权限，当前连接未更改；未上传的录音仍保存在手机上'**
+  String get reSignInForbidden;
+
   /// No description provided for @reSignInRetryLater.
   ///
   /// In zh, this message translates to:

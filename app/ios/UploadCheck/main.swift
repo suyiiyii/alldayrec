@@ -437,6 +437,31 @@ do {
     qoQueues.markDrainScopeFinished("stale-hist", ownerKey: aliceKey)  // recreatedDb is active, not aliceKey
     precondition(qoQueues.drainScopes(ownerKey: aliceKey, activeScope: "legacy") == ["stale-hist"])
   }
+
+  // 10. R3: pauseForReason advances generation under sessionLock so in-flight 200/400 cannot clear or downgrade halt.
+  precondition(UploadQueue.haltRank("identityChanged") > UploadQueue.haltRank("auth"))
+  precondition(UploadQueue.haltRank("auth") == UploadQueue.haltRank("forbidden"))
+  precondition(UploadQueue.haltRank("auth") > UploadQueue.haltRank("refused"))
+  let inFlightSnap = recreatedDb.snapshot()!
+  var haltedReason: String? = nil
+  var haltedAt: Int64 = 0
+  recreatedDb.bumpGeneration {
+    haltedReason = "identityChanged"
+    haltedAt = 99999
+  }
+  // Late 200 OK from earlier generation fails runIfCurrent and leaves identityChanged intact.
+  let late200Applied = recreatedDb.runIfCurrent(inFlightSnap.target, generation: inFlightSnap.generation) {
+    haltedReason = nil
+    haltedAt = 0
+  }
+  precondition(!late200Applied && haltedReason == "identityChanged" && haltedAt == 99999)
+  // Late 400 refused from earlier generation fails advanceIfCurrent and cannot downgrade identityChanged.
+  let lateRefusedApplied = recreatedDb.advanceIfCurrent(inFlightSnap.target, generation: inFlightSnap.generation) {
+    haltedReason = "refused"
+    return true
+  }
+  precondition(!lateRefusedApplied && haltedReason == "identityChanged" && haltedAt == 99999)
+
   qoSettings.removePersistentDomain(forName: qoSuite + "." + otherSrvQueue.key)
   qoSettings.removePersistentDomain(forName: qoSuite + "." + recreatedDb.key)
 }

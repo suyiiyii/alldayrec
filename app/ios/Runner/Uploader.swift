@@ -67,39 +67,50 @@ final class Uploader: Thread {
   func resumeAfterSwitch() { pausedForSwitch = false; wake.signal() }
 
   func pauseForReason(_ reason: String, at nowMs: Int64 = Recorder.now()) {
-    haltedAt = nowMs
-    haltedReason = reason
-    owner.prefs.set(nowMs, forKey: "haltedAt")
-    owner.prefs.set(reason, forKey: "haltedReason")
-    note = Self.noteForHaltedReason(reason, pending: totalPendingCount())
+    // Compute pending count outside sessionLock to avoid lock-order inversion with UploadQueues.selectionLock.
+    let pendingCount = totalPendingCount()
+    owner.bumpGeneration {
+      if haltedAt > 0 && UploadQueue.haltRank(reason) < UploadQueue.haltRank(haltedReason) { return }
+      haltedAt = nowMs
+      haltedReason = reason
+      owner.prefs.set(nowMs, forKey: "haltedAt")
+      owner.prefs.set(reason, forKey: "haltedReason")
+      note = Self.noteForHaltedReason(reason, pending: pendingCount)
+    }
     wake.signal()
+    if #available(iOS 17.0, *) { Glance.requestTick() }
   }
 
   func retry() {
-    haltedAt = 0
-    haltedReason = nil
-    pausedForSwitch = false
-    owner.prefs.removeObject(forKey: "haltedAt")
-    owner.prefs.removeObject(forKey: "haltedReason")
-    if let c = note?["code"] as? String, Self.haltNoteCodes.contains(c) { note = nil }
+    owner.bumpGeneration {
+      haltedAt = 0
+      haltedReason = nil
+      pausedForSwitch = false
+      owner.prefs.removeObject(forKey: "haltedAt")
+      owner.prefs.removeObject(forKey: "haltedReason")
+      if let c = note?["code"] as? String, Self.haltNoteCodes.contains(c) { note = nil }
+    }
     wake.signal()
   }
 
   @discardableResult
   private func applyHalt(account: UploadTarget, generation gen: UInt64?, answer: UploadAnswer, code: Int, reportDevice: String) -> Bool {
     let reason = answer == .auth ? "auth" : (answer == .forbidden ? "forbidden" : "refused")
-    guard let n = owner.withSessionLock(account, generation: gen, { () -> Int in
+    // Compute pending count outside sessionLock to avoid lock-order inversion with UploadQueues.selectionLock.
+    let pendingCount = totalPendingCount()
+    let applied = owner.advanceIfCurrent(account, generation: gen) {
+      if haltedAt > 0 && UploadQueue.haltRank(reason) < UploadQueue.haltRank(haltedReason) { return false }
       let nowMs = Recorder.now()
       haltedAt = nowMs
       haltedReason = reason
       owner.prefs.set(nowMs, forKey: "haltedAt")
       owner.prefs.set(reason, forKey: "haltedReason")
-      let pendingCount = totalPendingCount()
       note = Self.noteForHaltedReason(reason, pending: pendingCount, detail: "HTTP \(code)")
-      return pendingCount
-    }) else { return false }
-    DeviceLog.app(reportDevice, "upload_refused", "上传被拒绝（HTTP \(code)），暂停上传，\(n) 块留在手机上；重新登录或保存设置后马上再试",
-                  level: "error", fields: ["code": code, "pieces": n], owner: owner.prefs)
+      return true
+    }
+    guard applied else { return false }
+    DeviceLog.app(reportDevice, "upload_refused", "上传被拒绝（HTTP \(code)），暂停上传，\(pendingCount) 块留在手机上；重新登录或保存设置后马上再试",
+                  level: "error", fields: ["code": code, "pieces": pendingCount], owner: owner.prefs)
     if #available(iOS 17.0, *) { Glance.requestTick() }
     return true
   }

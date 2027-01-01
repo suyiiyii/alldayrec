@@ -1264,7 +1264,7 @@ enum Recorder {
   }
 
   private static func scheduleDrainAfterStop() {
-    guard hasCredentials, queue.hasBacklog else { return }
+    guard hasCredentials, hasAnyBacklog(queue), !isBlockedByPersistedHalt(defaults) else { return }
     upload()
     var task = UIBackgroundTaskIdentifier.invalid
     let release = {
@@ -1544,7 +1544,7 @@ enum Recorder {
     // 2. Phone-mic recovery runs independently in foreground or defers until foreground.
     switch plan.micAction {
     case .none:
-      if plan.restoreBleDevices.isEmpty && queue.hasBacklog {
+      if plan.restoreBleDevices.isEmpty && hasAnyBacklog(queue) && !isBlockedByPersistedHalt(defaults) {
         upload()
         endAfterQueue()
       }

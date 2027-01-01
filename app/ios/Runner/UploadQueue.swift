@@ -82,6 +82,37 @@ final class UploadQueue {
     }
   }
 
+  /// Priority ranking for upload halt reasons so a weaker late refusal never downgrades a stronger pause.
+  static func haltRank(_ reason: String?) -> Int {
+    switch reason {
+    case "identityChanged": return 3
+    case "auth", "forbidden": return 2
+    case "refused": return 1
+    default: return 0
+    }
+  }
+
+  /// Atomically advances `_generation` under `sessionLock` and executes `body` so any in-flight request
+  /// started earlier immediately fails `matches` / `runIfCurrent` and cannot overwrite halt state.
+  func bumpGeneration(_ body: () -> Void = {}) {
+    sessionLock.withLock {
+      _generation &+= 1
+      body()
+    }
+  }
+
+  /// Runs `body` only while `(expected, expectedGen)` is still live, and advances `_generation` if `body` commits.
+  @discardableResult
+  func advanceIfCurrent(_ expected: UploadTarget, generation expectedGen: UInt64?, _ body: () -> Bool) -> Bool {
+    sessionLock.withLock {
+      guard _target == expected else { return false }
+      if let expectedGen, _generation != expectedGen { return false }
+      guard body() else { return false }
+      _generation &+= 1
+      return true
+    }
+  }
+
   /// The same principal (managed accountId or self-hosted queueOwner) can renew credentials without interrupting capture.
   /// An existing legacy/token queue may acquire its first stable owner only on an exact server+token match.
   func refresh(from next: UploadQueue) -> Bool {

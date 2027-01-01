@@ -1103,6 +1103,11 @@ void main() {
     expect(rEmpty, PendingSwitchOutcome.missingToken);
     expect(partialEmpty.server, 'http://srv-old.example.invalid:8770');
     expect(partialEmpty.queueOwner, 'qo_old');
+    // Crash point D (R3): unknown 3rd token on prevServer must NOT silently restore old owner -> returns mismatched.
+    final unknownThird = Settings()..server = 'http://srv-old.example.invalid:8770'..token = 'tok-unknown-3rd';
+    final rMismatch = await (await PendingCredentialSwitch.read())!.reconcile(unknownThird, p);
+    expect(rMismatch, PendingSwitchOutcome.mismatched);
+    expect(unknownThird.queueOwner, isNull);
     await PendingCredentialSwitch.clear();
     expect(await PendingCredentialSwitch.read(), isNull);
   });
@@ -1208,6 +1213,9 @@ void main() {
         } else if (mode == '403') {
           res.statusCode = 403;
           res.write('{"detail":"forbidden"}');
+        } else if (mode == '200_no_id') {
+          res.statusCode = 200;
+          res.write(jsonEncode({'slice': defaultSlices}));
         }
       } else {
         res.statusCode = 404;
@@ -1259,10 +1267,10 @@ void main() {
     );
     expect(find.byKey(const Key('upload_auth_paused_banner')), findsOneWidget);
 
-    // P1-3: Re-signing in when server returns 500 or 403 preserves old credentials and never calls prepareSwitch.
+    // P1-3 & R3: Re-signing in when server returns 500, 403, or 200-without-pinned-identity preserves old credentials.
     await tester.tap(find.byKey(const Key('upload_auth_resign_in')));
     await tester.pumpAndSettle();
-    for (final failMode in ['500', '403']) {
+    for (final failMode in ['500', '403', '200_no_id']) {
       mode = failMode;
       final fields = find.byType(TextField);
       await tester.ensureVisible(fields.at(1));
@@ -1275,13 +1283,66 @@ void main() {
         await tester.pump(const Duration(milliseconds: 20));
       }
       await tester.pumpAndSettle();
+      if (failMode == '403') {
+        expect(find.textContaining('Your current connection was not changed'), findsOneWidget);
+      }
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getString('token'), 'orig-token');
       expect(prefs.getString('queue_owner'), 'qo_orig_owner');
+      expect(prefs.getString('instance_id'), 'inst_srv1');
       expect(calls.where((c) => c.method == 'prepareSwitch'), isEmpty);
     }
 
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
+  });
+
+  testWidgets('R3: consecutive cold starts after missingToken interruption never clear native account', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'auth_mode': 'selfHosted',
+      'server': 'http://srv-new.example.invalid:8770',
+      'token': '',
+    });
+    await PendingCredentialSwitch.write(PendingCredentialSwitch(
+      prevServer: 'http://srv-old.example.invalid:8770',
+      prevTokenHash: PendingCredentialSwitch.tokenDigest('tok-old'),
+      prevQueueOwner: 'qo_old',
+      prevInstanceId: 'inst_old',
+      targetServer: 'http://srv-new.example.invalid:8770',
+      targetTokenHash: PendingCredentialSwitch.tokenDigest('tok-new'),
+      queueOwner: 'qo_new',
+      instanceId: 'inst_new',
+      startedAtMs: 1700000000000,
+    ));
+    final calls = <MethodCall>[];
+    final channel = const MethodChannel('live_record/recorder');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'deviceName') return 'TestPhone';
+      if (call.method == 'version') return '1.0.0+1';
+      if (call.method == 'status') return <String, Object>{'running': true, 'pending': 2};
+      if (call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, null));
+
+    for (var startNum = 1; startNum <= 2; startNum++) {
+      await tester.pumpWidget(MaterialApp(
+        locale: const Locale('en'),
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: Home(authAdapter: SelfHostedAuthAdapter()),
+      ));
+      await tester.pumpAndSettle();
+      expect(calls.where((c) => c.method == 'stop'), isEmpty, reason: 'cold start #$startNum must not stop recording');
+      expect(calls.where((c) => c.method == 'account'), isEmpty, reason: 'cold start #$startNum must not clear native account');
+      expect(
+        calls.where((c) => c.method == 'pauseUpload' && (c.arguments as Map)['reason'] == 'auth').length,
+        startNum,
+      );
+      expect(await PendingCredentialSwitch.read(), isNotNull, reason: 'journal must survive cold start #$startNum');
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+    }
   });
 }

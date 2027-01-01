@@ -1619,6 +1619,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Sign-in could not be verified. Please scan the code again or check your connection details; unsent recordings remain on this phone.';
 
   @override
+  String get reSignInForbidden =>
+      'This account does not have permission to upload. Your current connection was not changed, and unsent recordings stay on this phone.';
+
+  @override
   String get reSignInRetryLater =>
       'Could not verify sign-in right now. Please try again later; unsent recordings stay on this phone.';
 

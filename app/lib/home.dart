@@ -512,10 +512,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         s.glanceOwner = null;
         await _homeWidget.freezeAndClear();
         if (switchOutcome == PendingSwitchOutcome.missingToken) {
-          // Interrupted mid-server-change after removing old token: keep native queue paused safely
-          // rather than detaching/wiping an active recording or misbinding a partial target server.
+          // Interrupted mid-server-change after removing old token: keep native queue paused safely AND
+          // retain PendingCredentialSwitch across consecutive cold starts until explicit sign-in or sign-out.
           await Recorder.pauseUpload(reason: 'auth');
-          await PendingCredentialSwitch.clear();
           await Recorder.resumeSwitch();
         } else {
           final previous = await Recorder.status();
@@ -535,12 +534,20 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         if (!mounted || !identical(installed, _installedAdapter)) return;
         _sessions.bind(restoredSession);
         final generation = _sessionGen;
-        // A cold start can follow a kill between saving credentials and selecting the native queue.
-        // Rebind native with the fully reconciled state BEFORE clearing PendingCredentialSwitch or resuming uploads.
-        await _sessions.syncRecorder(s, clearHalt: switchOutcome == PendingSwitchOutcome.restoredTarget);
-        if (pendingSwitch != null) {
-          await PendingCredentialSwitch.clear();
-          await Recorder.resumeSwitch();
+        if (switchOutcome == PendingSwitchOutcome.mismatched) {
+          // Token digest matches neither previous nor target switch entry: keep uploads safely paused
+          // and preserve the recovery marker until the user explicitly signs in again to confirm.
+          _identityMismatch = true;
+          await Recorder.pauseUpload(reason: 'identityChanged');
+          await _sessions.syncRecorder(s, clearHalt: false);
+        } else {
+          // A cold start can follow a kill between saving credentials and selecting the native queue.
+          // Rebind native with the fully reconciled state BEFORE clearing PendingCredentialSwitch or resuming uploads.
+          await _sessions.syncRecorder(s, clearHalt: switchOutcome == PendingSwitchOutcome.restoredTarget);
+          if (pendingSwitch != null) {
+            await PendingCredentialSwitch.clear();
+            await Recorder.resumeSwitch();
+          }
         }
         await Recorder.setSource(s.source, restore: true);
         await _homeWidget.activateSession(ownerKey);
@@ -1844,6 +1851,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       // Changing the native account below also stops any producer for the old owner.
     }
     resetRecorderView();
+    await PendingCredentialSwitch.clear();
     await Recorder.account('', '', uploadToken: '');
     await Recorder.glance(false, pollTalk: false);
     await Recorder.clearLiveSummary();
@@ -2599,7 +2607,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
               _showSnack(l.reSignInInvalidCredential);
               return;
             case ServerProbeStatus.forbidden:
-              _showSnack(l.noteUploadForbidden);
+              _showSnack(l.reSignInForbidden);
               return;
             case ServerProbeStatus.serverError:
             case ServerProbeStatus.unreachable:
@@ -2622,6 +2630,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
                 resolvedInstanceId = info.instanceId ?? resolvedInstanceId;
                 resolvedVerifyPub = info.serverVerifyPub ?? resolvedVerifyPub;
                 resolvedQueueOwner = info.queueOwner ?? resolvedQueueOwner;
+              }
+              // When the active session already pinned queueOwner/instanceId on this server, a 200 lacking
+              // those identity fields must never clear the pinned owner or switch queue directories.
+              final sameServer = switchingExisting &&
+                  _normalizeServer(s.server) == _normalizeServer(server);
+              final missingPinnedIdentity = (s.queueOwner != null && resolvedQueueOwner == null) ||
+                  (s.instanceId != null && resolvedInstanceId == null);
+              if (sameServer && missingPinnedIdentity) {
+                _showSnack(l.reSignInRetryLater);
+                return;
               }
           }
         }
@@ -2663,9 +2681,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           await _saved(clearHalt: true);
           committed = true;
         } finally {
-          if (switchingExisting && committed) {
+          if (committed) {
             await PendingCredentialSwitch.clear();
-            await Recorder.resumeSwitch();
+            if (switchingExisting) await Recorder.resumeSwitch();
           }
         }
       });

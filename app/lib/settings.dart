@@ -226,7 +226,7 @@ class ServerProbeResult {
   const ServerProbeResult(this.status, [this.identity]);
 }
 
-enum PendingSwitchOutcome { restoredPrevious, restoredTarget, missingToken, unchanged }
+enum PendingSwitchOutcome { restoredPrevious, restoredTarget, missingToken, mismatched, unchanged }
 
 /// Durable journal for an in-flight self-hosted credential switch (stores only SHA-256 digests, never plaintext tokens).
 /// Allows deterministic cold-start recovery to either the complete previous state or the complete target state.
@@ -374,8 +374,10 @@ class PendingCredentialSwitch {
       }
       return PendingSwitchOutcome.missingToken;
     }
-    final matchesTarget = (targetTokenHash.isNotEmpty && curHash == targetTokenHash) ||
-        (targetTokenHash.isEmpty && prevTokenHash.isEmpty && s.server == targetServer);
+    final hasHashes = targetTokenHash.isNotEmpty || prevTokenHash.isNotEmpty;
+    final matchesTarget = hasHashes
+        ? (targetTokenHash.isNotEmpty && curHash == targetTokenHash)
+        : s.server == targetServer;
     if (matchesTarget) {
       s.server = targetServer;
       s.serverId = serverId;
@@ -393,8 +395,9 @@ class PendingCredentialSwitch {
       );
       return PendingSwitchOutcome.restoredTarget;
     }
-    final matchesPrevious = (prevTokenHash.isNotEmpty && curHash == prevTokenHash) ||
-        (prevServer.isNotEmpty && s.server == prevServer);
+    final matchesPrevious = hasHashes
+        ? (prevTokenHash.isNotEmpty && curHash == prevTokenHash)
+        : (prevServer.isNotEmpty && s.server == prevServer);
     if (matchesPrevious && prevServer.isNotEmpty) {
       s.server = prevServer;
       s.serverId = prevServerId;
@@ -412,7 +415,7 @@ class PendingCredentialSwitch {
       );
       return PendingSwitchOutcome.restoredPrevious;
     }
-    return PendingSwitchOutcome.unchanged;
+    return PendingSwitchOutcome.mismatched;
   }
 }
 

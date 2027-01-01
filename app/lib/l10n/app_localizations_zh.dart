@@ -1531,6 +1531,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get reSignInInvalidCredential => '登录验证未通过，请重新扫码或核对连接信息；未上传的录音仍保存在手机上';
 
   @override
+  String get reSignInForbidden => '这个账号没有上传权限，当前连接未更改；未上传的录音仍保存在手机上';
+
+  @override
   String get reSignInRetryLater => '暂时无法验证登录，请稍后重试；未上传的录音仍保存在手机上';
 
   @override

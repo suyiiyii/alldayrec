@@ -876,6 +876,7 @@
   "viewPendingAction": "查看待传",
   "identityChangedBanner": "当前连接的服务器账号发生变化，上传已暂停，未上传的录音仍保存在手机上。请重新登录确认",
   "reSignInInvalidCredential": "登录验证未通过，请重新扫码或核对连接信息；未上传的录音仍保存在手机上",
+  "reSignInForbidden": "这个账号没有上传权限，当前连接未更改；未上传的录音仍保存在手机上",
   "reSignInRetryLater": "暂时无法验证登录，请稍后重试；未上传的录音仍保存在手机上",
   "noteEndFailed": "结束信号失败 {detail}",
   "@noteEndFailed": {

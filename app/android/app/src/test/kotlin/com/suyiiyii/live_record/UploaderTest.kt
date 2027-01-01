@@ -544,4 +544,69 @@ class UploaderTest {
             assertEquals(emptyList<File>(), Uploader.queueOrNull(File(tmp.root, "absent-dir")))
         } finally { up.retire(); up.join(3000); http.close(); dir.deleteRecursively() }
     }
+
+    @Test fun inFlight200AndRefusedRepliesCannotClearOrDowngradeIdentityChangedPause() {
+        for (lateStatus in listOf("200 OK", "400 Bad Request")) {
+            val dir = tmp.newFolder()
+            val p1 = File(dir, "1000.ogg").apply { writeBytes(ByteArray(32)) }
+            val p2 = File(dir, "5000.ogg").apply { writeBytes(ByteArray(32)) }
+            val kv = java.util.concurrent.ConcurrentHashMap<String, Any>()
+            lateinit var edit: SharedPreferences.Editor
+            edit = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences.Editor::class.java)) { _, m, a ->
+                when (m.name) {
+                    "putLong", "putString", "putBoolean", "putInt" -> { kv[a[0] as String] = a[1]; edit }
+                    "remove" -> { kv.remove(a[0] as String); edit }
+                    "commit" -> true
+                    else -> edit
+                }
+            } as SharedPreferences.Editor
+            val prefs = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
+                when (m.name) {
+                    "getAll" -> kv.toMap()
+                    "getLong", "getString", "getBoolean", "getInt" -> kv[a[0] as String] ?: a[1]
+                    "contains" -> kv.containsKey(a[0] as String)
+                    "edit" -> edit
+                    else -> null
+                }
+            } as SharedPreferences
+            val entered = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val reqCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val http = ServerSocket(0)
+            Thread {
+                while (!http.isClosed) try { http.accept().use { c ->
+                    val r = c.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                    r.readLine() ?: return@use
+                    var len = 0
+                    generateSequence { r.readLine() }.takeWhile { it.isNotEmpty() }.forEach {
+                        if (it.startsWith("Content-Length:", true)) len = it.substringAfter(":").trim().toInt()
+                    }
+                    repeat(len) { r.read() }
+                    reqCount.incrementAndGet()
+                    entered.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    val body = if (lateStatus.startsWith("200")) "{\"seconds\":1.0}" else "{\"detail\":\"bad\"}"
+                    c.getOutputStream().write("HTTP/1.1 $lateStatus\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray())
+                } } catch (_: Exception) {}
+            }.start()
+
+            val up = Uploader(prefs, dir, "http://127.0.0.1:${http.localPort}", "tok", "phone", null).apply { start() }
+            try {
+                assertTrue("request should enter server ($lateStatus)", entered.await(5, TimeUnit.SECONDS))
+                // Identity mismatch pauses uploads while request #1 is still in flight.
+                up.pauseForReason("identityChanged")
+                release.countDown()
+                Thread.sleep(600)
+                // Late 200 or 400 refused MUST NOT clear or downgrade identityChanged, delete files, or send batch #2.
+                assertTrue("must stay halted ($lateStatus)", up.haltedAt > 0L)
+                assertEquals("identityChanged", up.haltedReason)
+                assertEquals("identityChanged", kv["haltedReason"])
+                assertEquals("uploadIdentityChanged", up.note?.get("code"))
+                assertTrue("p1 must stay queued ($lateStatus)", p1.exists())
+                assertTrue("p2 must stay queued ($lateStatus)", p2.exists())
+                assertEquals("sent must stay 0 ($lateStatus)", 0, up.sent)
+                assertEquals("must not send second batch before re-login ($lateStatus)", 1, reqCount.get())
+            } finally { up.retire(); release.countDown(); up.join(3000); http.close(); dir.deleteRecursively() }
+        }
+    }
 }

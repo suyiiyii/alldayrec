@@ -38,12 +38,30 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         if (retry.availablePermits() == 0) retry.release()
     }
 
-    internal fun pauseForReason(reason: String, nowMs: Long = System.currentTimeMillis()) = synchronized(changes) {
-        haltedAt = nowMs
-        haltedReason = reason
-        prefs.edit().putLong("haltedAt", nowMs).putString("haltedReason", reason).apply()
-        note = noteForHaltedReason(reason, totalPendingCount())
-        if (retry.availablePermits() == 0) retry.release()
+    private fun haltRank(reason: String?): Int = when (reason) {
+        "identityChanged" -> 3
+        "auth", "forbidden" -> 2
+        "refused" -> 1
+        else -> 0
+    }
+
+    internal fun pauseForReason(reason: String, nowMs: Long = System.currentTimeMillis()) {
+        // Compute pending count OUTSIDE `changes` to avoid AB-BA lock inversion with QueueIdentity.stateLock.
+        val pendingTotal = totalPendingCount()
+        synchronized(changes) {
+            // Advance sessionGen atomically so any in-flight upload/end reply started before this pause
+            // fails `current(account, gen)` and cannot delete files, clear haltedAt, or overwrite note.
+            sessionGen++
+            if (haltedAt > 0L && haltRank(reason) < haltRank(haltedReason)) {
+                if (retry.availablePermits() == 0) retry.release()
+                return
+            }
+            haltedAt = nowMs
+            haltedReason = reason
+            prefs.edit().putLong("haltedAt", nowMs).putString("haltedReason", reason).apply()
+            note = noteForHaltedReason(reason, pendingTotal)
+            if (retry.availablePermits() == 0) retry.release()
+        }
     }
 
     /** Only RecordingAccount can decide that the next credential owns this same queue. */
@@ -109,16 +127,20 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
             Answer.FORBIDDEN -> "forbidden"
             else -> "refused"
         }
-        val pendingTotal = synchronized(changes) {
-            if (!current(account, gen)) return false
+        // Compute pending count OUTSIDE `changes` to eliminate AB-BA lock inversion with QueueIdentity.stateLock.
+        val pendingTotal = totalPendingCount()
+        val applied = synchronized(changes) {
+            if (!current(account, gen)) return@synchronized false
+            if (haltedAt > 0L && haltRank(reason) < haltRank(haltedReason)) return@synchronized false
+            sessionGen++
             val nowMs = System.currentTimeMillis()
             haltedAt = nowMs
             haltedReason = reason
             prefs.edit().putLong("haltedAt", nowMs).putString("haltedReason", reason).apply()
-            val n = totalPendingCount()
-            note = noteForHaltedReason(reason, n, "HTTP $code")
-            n
+            note = noteForHaltedReason(reason, pendingTotal, "HTTP $code")
+            true
         }
+        if (!applied) return false
         events.app(reportDev, "upload_refused", "上传被拒绝（HTTP $code），暂停上传，" +
             "$pendingTotal 块留在手机上；重新登录或保存设置后马上再试", "error", mapOf("code" to code, "pieces" to pendingTotal))
         return true
