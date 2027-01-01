@@ -17,6 +17,8 @@ the server's OpenAPI. Each description is the first sentence of the endpoint fun
 - When `tenants.json` has a single tenant whose token is empty, there is no authentication.
 - The firmware writes (`POST /api/firmware`, `PATCH /api/firmware/{model}/{version}`) also need `X-Firmware-Token: <FIRMWARE_TOKEN>`.
 
+- `POST /api/recorder-ownership/certificate` requires a Bearer credential with `use` permission. Cookies alone are insufficient. Send only `phone_pub` (32 raw Ed25519 bytes) in JSON. Both the public key and the returned 177-byte offline `cert` use unpadded Base64url.
+
 ## Instants and calendar days
 
 - Send `X-Time-Format: utc` or `time=utc` on REST requests and connect to `/ws?time=utc` for RFC 3339 UTC timestamps ending in `Z`. Older clients keep server wall times. Epoch numbers, durations, dates and IDs stay unchanged.
@@ -759,6 +761,12 @@ Parameters: `name?` is optional; the parentheses give where it goes (query, path
 | Method | Description | Parameters |
 |---|---|---|
 | `POST` | Prove identity for a fresh nonce without receiving a bearer token. | body: JSON object |
+
+### `/api/recorder-ownership/certificate`
+
+| Method | Description | Parameters |
+|---|---|---|
+| `POST` | Issue a 100-year offline LR certificate for the authenticated tenant's phone. | — |
 
 ### `/api/recorder-ownership/query`
 

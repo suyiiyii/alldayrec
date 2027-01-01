@@ -4,7 +4,7 @@ Implements docs/PROTOCOLS.md §7 and §9 (server side) and docs/SECURITY.md:
 - Auth-derived ``recorder_ownership`` block for GET /api/client-config (never overridable by tenant config)
 - Persistent SQLite instance adjudication index + crash-safe two-phase projection intent log to per-tenant live.db
 - Independent durable commit of expiry/uncertain/index_mismatch freeze markers before denying mutating requests
-- All 10 POST /api/recorder-ownership/<op> endpoints with strict validation, idempotency, and Cache-Control: no-store
+- Offline v2 certificate issuance and 10 v1 ownership endpoints with strict validation, idempotency, and Cache-Control: no-store
 - Trusted local admin CLI (``alldayrec ownership ...``) for legacy/managed init, claim auth, transfer review, and resolve
 """
 from __future__ import annotations
@@ -35,6 +35,7 @@ from alldayrec import recorder_ownership_crypto as crypto
 log = logging.getLogger("live")
 
 OWNERSHIP_VERSION = 1
+CERTIFICATE_ENDPOINT = "/api/recorder-ownership/certificate"
 LEASE_TTL_S = 300
 MAX_EPOCH = 0xFFFFFFFF
 
@@ -573,12 +574,13 @@ def client_config_block(request: Request) -> dict[str, Any] | None:
         "subject_id": principal.subject_id,
         "credential_id": principal.credential_id,
         "permissions": list(principal.permissions),
-        "protocol_versions": [],
+        "protocol_versions": [crypto.V2],
+        "certificate_endpoint": CERTIFICATE_ENDPOINT,
     }
     issuer_priv = load_issuer_private_key(app_state, db_path)
     if issuer_priv is not None:
         issuer_pub = crypto.public_from_private(issuer_priv)
-        block["protocol_versions"] = [1]
+        block["protocol_versions"] = [1, crypto.V2]
         block["issuer_key"] = crypto.b64url_encode(issuer_pub)
     return block
 
@@ -931,6 +933,51 @@ class OwnershipStore:
                 "INSERT OR IGNORE INTO tenant_registry(tenant_uid, tenant_id, created_at) VALUES (?, ?, ?)",
                 (tenant_uid, tenant_id, now),
             )
+
+    def issue_phone_certificate(self, principal: Principal, phone_pub: bytes) -> dict[str, Any]:
+        """Create at most one tenant root under the same OS lock as the ownership index."""
+        uid = principal.tenant_uid
+        digest = crypto.sha256(uid.encode("utf-8"))
+        path = self.db_path.with_name(self.db_path.name + ".roots") / (digest.hex() + ".key")
+        pin = "tenant_root:" + uid
+        with self._connect(write=True) as c:
+            registered = c.execute(
+                "SELECT tenant_id FROM tenant_registry WHERE tenant_uid = ?", (uid,)
+            ).fetchone()
+            if registered is None or registered["tenant_id"] != principal.tenant_obj.id:
+                raise OwnershipDeny(403, "forbidden")
+            if sys.platform != "win32":
+                path.parent.mkdir(mode=0o700, exist_ok=True)
+                # Tighten existing directories too, without following a symlink.
+                fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fchmod(fd, 0o700)
+                finally:
+                    os.close(fd)
+            # Only the public key goes in the index. Never silently rotate a lost or replaced root.
+            row = c.execute("SELECT value FROM instance_meta WHERE key = ?", (pin,)).fetchone()
+            if row is None and not path.exists():
+                crypto.save_private_key_file(path, crypto.generate_ed25519_keypair()[0])
+            private = crypto.load_private_key_file(path)
+            public = crypto.b64url_encode(crypto.public_from_private(private))
+            if row is None:
+                c.execute("INSERT INTO instance_meta(key, value) VALUES (?, ?)", (pin, public))
+            elif row["value"] != public:
+                raise OwnershipDeny(503, "unavailable")
+            issued_at = self.now()
+            cert = crypto.issue_certificate(private, uid, phone_pub, issued_at)
+        return {
+            "ok": True,
+            "protocol_version": crypto.V2,
+            "cert_version": crypto.CERT_VERSION,
+            "tenant_id": uid,
+            "tenant_id_hash": crypto.b64url_encode(digest),
+            "tenant_root_pub": public,
+            "phone_pub": crypto.b64url_encode(phone_pub),
+            "issued_at": issued_at,
+            "expires_at": issued_at + crypto.CERT_LIFETIME,
+            "cert": crypto.b64url_encode(cert),
+        }
 
     def resolve_external_subject(self, tenant_uid: str, provider: str, external_subject: str) -> str:
         with self._connect(write=True) as c:
@@ -2932,6 +2979,38 @@ async def _dispatch_op(request: Request, handler: Callable[[OwnershipStore, Prin
     except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError):
         log.warning("recorder_ownership storage unavailable during %s", request.url.path)
         return _deny_response(503, "unavailable", req_id)
+
+
+@router.post(CERTIFICATE_ENDPOINT)
+async def ownership_certificate(request: Request):
+    """Issue a 100-year offline LR certificate for the authenticated tenant's phone."""
+    state = request.app.state
+    store = OwnershipStore(resolve_db_path(state), app_state=state)
+    try:
+        principal = await anyio.to_thread.run_sync(
+            lambda: resolve_principal(request, store, require_bearer=True), limiter=threads.DB
+        )
+        if principal is None or (request.scope.get("auth") is None and not principal.tenant_obj.token):
+            raise OwnershipDeny(401, "unauthenticated")
+        if "use" not in principal.permissions:
+            raise OwnershipDeny(403, "forbidden")
+        body, _ = await _parse_json_object(request)
+        if body.keys() != {"phone_pub"} or not isinstance(body["phone_pub"], str) or len(body["phone_pub"]) != 43:
+            raise OwnershipDeny(400, "invalid_request")
+        try:
+            phone_pub = crypto.b64url_decode(body["phone_pub"], expected_len=32)
+            crypto.validate_v2_public(phone_pub)
+        except crypto.WireError:
+            raise OwnershipDeny(400, "invalid_request") from None
+        payload = await anyio.to_thread.run_sync(
+            store.issue_phone_certificate, principal, phone_pub, limiter=threads.DB
+        )
+        return _ok_response(payload)
+    except OwnershipDeny as exc:
+        return _deny_response(exc.status_code, exc.reason)
+    except (sqlite3.DatabaseError, OSError, ValueError):
+        log.warning("recorder_ownership certificate storage unavailable")
+        return _deny_response(503, "unavailable")
 
 
 # --- 10 HTTP Endpoints (§7.2) ---

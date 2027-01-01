@@ -243,6 +243,7 @@ REQUESTS = {
     ("POST", "/api/voiceprints/clips/skip"): ("POST", "/api/voiceprints/clips/skip", {}),
     ("POST", "/api/voiceprints/ignore"): ("POST", "/api/voiceprints/ignore", dict(json={"embedding": [1.0] + [0.0] * 191, "label": "tv"})),
     ("DELETE", "/api/voiceprints"): ("DELETE", "/api/voiceprints", {}),
+    ("POST", "/api/recorder-ownership/certificate"): ("POST", "/api/recorder-ownership/certificate", dict(json={})),
     ("POST", "/api/recorder-ownership/query"): ("POST", "/api/recorder-ownership/query", dict(json={})),
     ("POST", "/api/recorder-ownership/claim"): ("POST", "/api/recorder-ownership/claim", dict(json={})),
     ("POST", "/api/recorder-ownership/share"): ("POST", "/api/recorder-ownership/share", dict(json={})),

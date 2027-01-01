@@ -1,0 +1,854 @@
+{
+  "protocol_version": 2,
+  "cert_version": 1,
+  "issued_at": 1800000000,
+  "expires_at": 4953600000,
+  "tenants": {
+    "A": {
+      "tenant_id": "tenant_a",
+      "tenant_id_hash": "ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e240",
+      "tenant_root_pub": "6b8a761de00e9652f8305c798c13a37dae9d88c6d2ddb453bed9de12523fa5d5"
+    },
+    "B": {
+      "tenant_id": "tenant_b",
+      "tenant_id_hash": "9fe33b5f00f56d4b985d061f541714b8658aadd61843c5a0733be59f13c9d44e",
+      "tenant_root_pub": "687b54feb25accc91123abd036a1f9ad04048cb798a198d5b6e690d733d8dd9f"
+    },
+    "A_prime": {
+      "tenant_id": "tenant_a",
+      "tenant_id_hash": "ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e240",
+      "tenant_root_pub": "f8dd972947324b77bd18170111ff42f4e8a1d3e08dc50246dab4c7c0104bfeed"
+    }
+  },
+  "phones": {
+    "A1": {
+      "tenant": "A",
+      "device": "A1",
+      "phone_pub": "9264b4056c93df31e90e1cd66b2c3782871c9b6210faf0bc9fe634f7d6bc0c37",
+      "cert": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e2406b8a761de00e9652f8305c798c13a37dae9d88c6d2ddb453bed9de12523fa5d59264b4056c93df31e90e1cd66b2c3782871c9b6210faf0bc9fe634f7d6bc0c3700d2496b0000000000f0412701000000800ae02e8c736e01308be2982da18b712081117f66f23ae10d76403fdaea05e3204a6b9ebd30a5ca01aa32dd6b529efbaf404a6c6430e8695bd074d3f75cbc05"
+    },
+    "A2": {
+      "tenant": "A",
+      "device": "A2",
+      "phone_pub": "0886400945a6d2ccb1afbfdad524b3cb78fec6b4b12e6bda9116f886fb571701",
+      "cert": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e2406b8a761de00e9652f8305c798c13a37dae9d88c6d2ddb453bed9de12523fa5d50886400945a6d2ccb1afbfdad524b3cb78fec6b4b12e6bda9116f886fb57170100d2496b0000000000f0412701000000c5751f11692a7150eb7d33c8506c9730497f29d1323904909172a6470960c67e5910280c0cfdcb2d86847953b361c154d5ba68a276d3e5d895d54d025740c50f"
+    },
+    "B1": {
+      "tenant": "B",
+      "device": "B1",
+      "phone_pub": "fcf7fd482c30ecf891d63b9131ce1cbf4b341d3408fed9184f0f2cf5f6f5e567",
+      "cert": "019fe33b5f00f56d4b985d061f541714b8658aadd61843c5a0733be59f13c9d44e687b54feb25accc91123abd036a1f9ad04048cb798a198d5b6e690d733d8dd9ffcf7fd482c30ecf891d63b9131ce1cbf4b341d3408fed9184f0f2cf5f6f5e56700d2496b0000000000f04127010000003ae38088c42ab956f99b8d1fe3c7502e8b8fc6c7dcd32d80166a047d8ce46b0ea635abc74b5ba85f78a414f7962ae90285a201173910248cc9bc6c0a7178b500"
+    },
+    "A1_prime": {
+      "tenant": "A_prime",
+      "device": "A1",
+      "phone_pub": "9264b4056c93df31e90e1cd66b2c3782871c9b6210faf0bc9fe634f7d6bc0c37",
+      "cert": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e240f8dd972947324b77bd18170111ff42f4e8a1d3e08dc50246dab4c7c0104bfeed9264b4056c93df31e90e1cd66b2c3782871c9b6210faf0bc9fe634f7d6bc0c3700d2496b0000000000f0412701000000159a964561be2d856e8fe0db58e95d92d591ae8f46de34dd0494ce191d0b4198aa6a7cb246add198a6176f7adfa836cfae73cdd7aad6875335832ef640531706"
+    }
+  },
+  "invalid_certificates": {
+    "tenant_id_hash": "01eb7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e2406b8a761de00e9652f8305c798c13a37dae9d88c6d2ddb453bed9de12523fa5d59264b4056c93df31e90e1cd66b2c3782871c9b6210faf0bc9fe634f7d6bc0c3700d2496b0000000000f0412701000000800ae02e8c736e01308be2982da18b712081117f66f23ae10d76403fdaea05e3204a6b9ebd30a5ca01aa32dd6b529efbaf404a6c6430e8695bd074d3f75cbc05",
+    "phone_pub": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e2406b8a761de00e9652f8305c798c13a37dae9d88c6d2ddb453bed9de12523fa5d59364b4056c93df31e90e1cd66b2c3782871c9b6210faf0bc9fe634f7d6bc0c3700d2496b0000000000f0412701000000800ae02e8c736e01308be2982da18b712081117f66f23ae10d76403fdaea05e3204a6b9ebd30a5ca01aa32dd6b529efbaf404a6c6430e8695bd074d3f75cbc05",
+    "expires_at": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e2406b8a761de00e9652f8305c798c13a37dae9d88c6d2ddb453bed9de12523fa5d59264b4056c93df31e90e1cd66b2c3782871c9b6210faf0bc9fe634f7d6bc0c3700d2496b0000000001f0412701000000800ae02e8c736e01308be2982da18b712081117f66f23ae10d76403fdaea05e3204a6b9ebd30a5ca01aa32dd6b529efbaf404a6c6430e8695bd074d3f75cbc05",
+    "wrong_root": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e240687b54feb25accc91123abd036a1f9ad04048cb798a198d5b6e690d733d8dd9f9264b4056c93df31e90e1cd66b2c3782871c9b6210faf0bc9fe634f7d6bc0c3700d2496b0000000000f0412701000000800ae02e8c736e01308be2982da18b712081117f66f23ae10d76403fdaea05e3204a6b9ebd30a5ca01aa32dd6b529efbaf404a6c6430e8695bd074d3f75cbc05"
+  },
+  "cases": {
+    "claim": [
+      {
+        "name": "first_phone",
+        "state": 0,
+        "anchor": null,
+        "phone": "A1",
+        "messages": [
+          {
+            "type": 1,
+            "body": "00",
+            "frames": [
+              "02010000010000"
+            ]
+          },
+          {
+            "type": 2,
+            "body": "0100aa859d3a7e47038e14c6b32976780de8daeca7e41f09f94119f531e53a8274f5",
+            "frames": [
+              "0202000022000100aa859d3a7e47038e14c6b329",
+              "02020e00220076780de8daeca7e41f09f94119f5",
+              "02021c00220031e53a8274f5"
+            ]
+          },
+          {
+            "type": 3,
+            "body": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e2406b8a761de00e9652f8305c798c13a37dae9d88c6d2ddb453bed9de12523fa5d59264b4056c93df31e90e1cd66b2c3782871c9b6210faf0bc9fe634f7d6bc0c3700d2496b0000000000f0412701000000800ae02e8c736e01308be2982da18b712081117f66f23ae10d76403fdaea05e3204a6b9ebd30a5ca01aa32dd6b529efbaf404a6c6430e8695bd074d3f75cbc0572da5bd45aa817ce6165830bafc0373892dbb4bdba10e494e8d4cc073d06c06c013df7b59dfff0e791b35fd87984a5c449f78f24e5a7e5addf7d8d696862a302",
+            "frames": [
+              "02030000f10001ea7c68e607dbd8ae6cf6b58db6",
+              "02030e00f100206acc79b57a6a226ea0a79db2f3",
+              "02031c00f100465452e2406b8a761de00e9652f8",
+              "02032a00f100305c798c13a37dae9d88c6d2ddb4",
+              "02033800f10053bed9de12523fa5d59264b4056c",
+              "02034600f10093df31e90e1cd66b2c3782871c9b",
+              "02035400f1006210faf0bc9fe634f7d6bc0c3700",
+              "02036200f100d2496b0000000000f04127010000",
+              "02037000f10000800ae02e8c736e01308be2982d",
+              "02037e00f100a18b712081117f66f23ae10d7640",
+              "02038c00f1003fdaea05e3204a6b9ebd30a5ca01",
+              "02039a00f100aa32dd6b529efbaf404a6c6430e8",
+              "0203a800f100695bd074d3f75cbc0572da5bd45a",
+              "0203b600f100a817ce6165830bafc0373892dbb4",
+              "0203c400f100bdba10e494e8d4cc073d06c06c01",
+              "0203d200f1003df7b59dfff0e791b35fd87984a5",
+              "0203e000f100c449f78f24e5a7e5addf7d8d6968",
+              "0203ee00f10062a302"
+            ]
+          },
+          {
+            "type": 4,
+            "body": "00c5de16b1d1cfae9f884fc4e6f14b28ed11facc423aa267b9ae09b0dc10436efe",
+            "frames": [
+              "02040000210000c5de16b1d1cfae9f884fc4e6f1",
+              "02040e0021004b28ed11facc423aa267b9ae09b0",
+              "02041c002100dc10436efe"
+            ]
+          },
+          {
+            "type": 5,
+            "body": "969710f2d9e991830da99ed8c98c787db280970733f84eb8471248109c1124dc025729c05e0c17714ac59c555b876d41808c1d0c96986e23b2812e3ce9663701",
+            "frames": [
+              "020500004000969710f2d9e991830da99ed8c98c",
+              "02050e004000787db280970733f84eb847124810",
+              "02051c0040009c1124dc025729c05e0c17714ac5",
+              "02052a0040009c555b876d41808c1d0c96986e23",
+              "020538004000b2812e3ce9663701"
+            ]
+          },
+          {
+            "type": 6,
+            "body": "0001",
+            "frames": [
+              "0206000002000001"
+            ]
+          }
+        ],
+        "expected": {
+          "status": 0,
+          "failed_type": null,
+          "outcome": 1,
+          "state": 1,
+          "anchor": "A",
+          "pairing_allowed": true,
+          "business_allowed": true,
+          "erase_required": 0,
+          "wipe_completed": false
+        }
+      }
+    ],
+    "authorize": [
+      {
+        "name": "second_phone",
+        "state": 1,
+        "anchor": "A",
+        "phone": "A2",
+        "messages": [
+          {
+            "type": 1,
+            "body": "00",
+            "frames": [
+              "02010000010000"
+            ]
+          },
+          {
+            "type": 2,
+            "body": "0101ecb5c71aef16988dba48dfd756521114b6e8a6730b795868e206c0f84bcf8f70",
+            "frames": [
+              "0202000022000101ecb5c71aef16988dba48dfd7",
+              "02020e00220056521114b6e8a6730b795868e206",
+              "02021c002200c0f84bcf8f70"
+            ]
+          },
+          {
+            "type": 3,
+            "body": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e2406b8a761de00e9652f8305c798c13a37dae9d88c6d2ddb453bed9de12523fa5d50886400945a6d2ccb1afbfdad524b3cb78fec6b4b12e6bda9116f886fb57170100d2496b0000000000f0412701000000c5751f11692a7150eb7d33c8506c9730497f29d1323904909172a6470960c67e5910280c0cfdcb2d86847953b361c154d5ba68a276d3e5d895d54d025740c50f4d84ec935aefaeb17f2feb261de78d5dd1cecd28d1b7c86bb82875e7f339c6b7905e820f83d377b40fa9023874e392dab1eb5a765040588392b7888bc4124c0a",
+            "frames": [
+              "02030000f10001ea7c68e607dbd8ae6cf6b58db6",
+              "02030e00f100206acc79b57a6a226ea0a79db2f3",
+              "02031c00f100465452e2406b8a761de00e9652f8",
+              "02032a00f100305c798c13a37dae9d88c6d2ddb4",
+              "02033800f10053bed9de12523fa5d50886400945",
+              "02034600f100a6d2ccb1afbfdad524b3cb78fec6",
+              "02035400f100b4b12e6bda9116f886fb57170100",
+              "02036200f100d2496b0000000000f04127010000",
+              "02037000f10000c5751f11692a7150eb7d33c850",
+              "02037e00f1006c9730497f29d1323904909172a6",
+              "02038c00f100470960c67e5910280c0cfdcb2d86",
+              "02039a00f100847953b361c154d5ba68a276d3e5",
+              "0203a800f100d895d54d025740c50f4d84ec935a",
+              "0203b600f100efaeb17f2feb261de78d5dd1cecd",
+              "0203c400f10028d1b7c86bb82875e7f339c6b790",
+              "0203d200f1005e820f83d377b40fa9023874e392",
+              "0203e000f100dab1eb5a765040588392b7888bc4",
+              "0203ee00f100124c0a"
+            ]
+          },
+          {
+            "type": 4,
+            "body": "00c95f76ee13a4058b5af99a7cffa6e61d2ffc7521b4ce8e3ca85612a8299b0b8c",
+            "frames": [
+              "02040000210000c95f76ee13a4058b5af99a7cff",
+              "02040e002100a6e61d2ffc7521b4ce8e3ca85612",
+              "02041c002100a8299b0b8c"
+            ]
+          },
+          {
+            "type": 5,
+            "body": "efaee2fdcfc9d984d81ed79820a6558c24942f94a71ac23ae7ee5174b12a9216fbdb3364e2bb9bf712c28833bd2f011f91d6d99acb8535a5f0ec91cbc9eb5b08",
+            "frames": [
+              "020500004000efaee2fdcfc9d984d81ed79820a6",
+              "02050e004000558c24942f94a71ac23ae7ee5174",
+              "02051c004000b12a9216fbdb3364e2bb9bf712c2",
+              "02052a0040008833bd2f011f91d6d99acb8535a5",
+              "020538004000f0ec91cbc9eb5b08"
+            ]
+          },
+          {
+            "type": 6,
+            "body": "0000",
+            "frames": [
+              "0206000002000000"
+            ]
+          }
+        ],
+        "expected": {
+          "status": 0,
+          "failed_type": null,
+          "outcome": 0,
+          "state": 1,
+          "anchor": "A",
+          "pairing_allowed": true,
+          "business_allowed": true,
+          "erase_required": 0,
+          "wipe_completed": false
+        }
+      }
+    ],
+    "deny_tenant": [
+      {
+        "name": "other_tenant",
+        "state": 1,
+        "anchor": "A",
+        "phone": "B1",
+        "messages": [
+          {
+            "type": 1,
+            "body": "00",
+            "frames": [
+              "02010000010000"
+            ]
+          },
+          {
+            "type": 2,
+            "body": "01017eddc02ef748efd6af8d83e3190d736a776917845d902bca4b7079a4c79c159e",
+            "frames": [
+              "02020000220001017eddc02ef748efd6af8d83e3",
+              "02020e002200190d736a776917845d902bca4b70",
+              "02021c00220079a4c79c159e"
+            ]
+          },
+          {
+            "type": 3,
+            "body": "019fe33b5f00f56d4b985d061f541714b8658aadd61843c5a0733be59f13c9d44e687b54feb25accc91123abd036a1f9ad04048cb798a198d5b6e690d733d8dd9ffcf7fd482c30ecf891d63b9131ce1cbf4b341d3408fed9184f0f2cf5f6f5e56700d2496b0000000000f04127010000003ae38088c42ab956f99b8d1fe3c7502e8b8fc6c7dcd32d80166a047d8ce46b0ea635abc74b5ba85f78a414f7962ae90285a201173910248cc9bc6c0a7178b5001ea676c39ced6cebbc24d2cf0083acae40f1c26f7c51d6b6eabe30640d28e3388eb5691951e46b0e8315ad7d5361f203da2e71a4632502f12b79b38427f3a802",
+            "frames": [
+              "02030000f100019fe33b5f00f56d4b985d061f54",
+              "02030e00f1001714b8658aadd61843c5a0733be5",
+              "02031c00f1009f13c9d44e687b54feb25accc911",
+              "02032a00f10023abd036a1f9ad04048cb798a198",
+              "02033800f100d5b6e690d733d8dd9ffcf7fd482c",
+              "02034600f10030ecf891d63b9131ce1cbf4b341d",
+              "02035400f1003408fed9184f0f2cf5f6f5e56700",
+              "02036200f100d2496b0000000000f04127010000",
+              "02037000f100003ae38088c42ab956f99b8d1fe3",
+              "02037e00f100c7502e8b8fc6c7dcd32d80166a04",
+              "02038c00f1007d8ce46b0ea635abc74b5ba85f78",
+              "02039a00f100a414f7962ae90285a20117391024",
+              "0203a800f1008cc9bc6c0a7178b5001ea676c39c",
+              "0203b600f100ed6cebbc24d2cf0083acae40f1c2",
+              "0203c400f1006f7c51d6b6eabe30640d28e3388e",
+              "0203d200f100b5691951e46b0e8315ad7d5361f2",
+              "0203e000f10003da2e71a4632502f12b79b38427",
+              "0203ee00f100f3a802"
+            ]
+          },
+          {
+            "type": 7,
+            "body": "0803",
+            "frames": [
+              "0207000002000803"
+            ]
+          }
+        ],
+        "expected": {
+          "status": 8,
+          "failed_type": 3,
+          "outcome": null,
+          "state": 1,
+          "anchor": "A",
+          "pairing_allowed": false,
+          "business_allowed": false,
+          "erase_required": null,
+          "wipe_completed": false
+        }
+      }
+    ],
+    "deny_instance": [
+      {
+        "name": "other_root",
+        "state": 1,
+        "anchor": "A",
+        "phone": "A1_prime",
+        "messages": [
+          {
+            "type": 1,
+            "body": "00",
+            "frames": [
+              "02010000010000"
+            ]
+          },
+          {
+            "type": 2,
+            "body": "01019059dce453424fad446983bc1f51de4f535c7376a6d4d84114a91a5f4b8a30c8",
+            "frames": [
+              "02020000220001019059dce453424fad446983bc",
+              "02020e0022001f51de4f535c7376a6d4d84114a9",
+              "02021c0022001a5f4b8a30c8"
+            ]
+          },
+          {
+            "type": 3,
+            "body": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e240f8dd972947324b77bd18170111ff42f4e8a1d3e08dc50246dab4c7c0104bfeed9264b4056c93df31e90e1cd66b2c3782871c9b6210faf0bc9fe634f7d6bc0c3700d2496b0000000000f0412701000000159a964561be2d856e8fe0db58e95d92d591ae8f46de34dd0494ce191d0b4198aa6a7cb246add198a6176f7adfa836cfae73cdd7aad6875335832ef640531706a1d29500181220e5a8282218a09761e8601a4e7bf37aa7f0fd666e7e6c717668cbd0c10213f1ddb14fd5efd718169ac3fa910c180b365ad6b4f92b4e68091e0b",
+            "frames": [
+              "02030000f10001ea7c68e607dbd8ae6cf6b58db6",
+              "02030e00f100206acc79b57a6a226ea0a79db2f3",
+              "02031c00f100465452e240f8dd972947324b77bd",
+              "02032a00f10018170111ff42f4e8a1d3e08dc502",
+              "02033800f10046dab4c7c0104bfeed9264b4056c",
+              "02034600f10093df31e90e1cd66b2c3782871c9b",
+              "02035400f1006210faf0bc9fe634f7d6bc0c3700",
+              "02036200f100d2496b0000000000f04127010000",
+              "02037000f10000159a964561be2d856e8fe0db58",
+              "02037e00f100e95d92d591ae8f46de34dd0494ce",
+              "02038c00f100191d0b4198aa6a7cb246add198a6",
+              "02039a00f100176f7adfa836cfae73cdd7aad687",
+              "0203a800f1005335832ef640531706a1d2950018",
+              "0203b600f1001220e5a8282218a09761e8601a4e",
+              "0203c400f1007bf37aa7f0fd666e7e6c717668cb",
+              "0203d200f100d0c10213f1ddb14fd5efd718169a",
+              "0203e000f100c3fa910c180b365ad6b4f92b4e68",
+              "0203ee00f100091e0b"
+            ]
+          },
+          {
+            "type": 7,
+            "body": "0803",
+            "frames": [
+              "0207000002000803"
+            ]
+          }
+        ],
+        "expected": {
+          "status": 8,
+          "failed_type": 3,
+          "outcome": null,
+          "state": 1,
+          "anchor": "A",
+          "pairing_allowed": false,
+          "business_allowed": false,
+          "erase_required": null,
+          "wipe_completed": false
+        }
+      }
+    ],
+    "preserve": [
+      {
+        "name": "same_owner",
+        "state": 2,
+        "anchor": "A",
+        "phone": "A2",
+        "messages": [
+          {
+            "type": 1,
+            "body": "00",
+            "frames": [
+              "02010000010000"
+            ]
+          },
+          {
+            "type": 2,
+            "body": "01027408a5ae5b3f988664ade991797ae81cefeb3ae9dcf9319bc70da622091cf6d1",
+            "frames": [
+              "02020000220001027408a5ae5b3f988664ade991",
+              "02020e002200797ae81cefeb3ae9dcf9319bc70d",
+              "02021c002200a622091cf6d1"
+            ]
+          },
+          {
+            "type": 3,
+            "body": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e2406b8a761de00e9652f8305c798c13a37dae9d88c6d2ddb453bed9de12523fa5d50886400945a6d2ccb1afbfdad524b3cb78fec6b4b12e6bda9116f886fb57170100d2496b0000000000f0412701000000c5751f11692a7150eb7d33c8506c9730497f29d1323904909172a6470960c67e5910280c0cfdcb2d86847953b361c154d5ba68a276d3e5d895d54d025740c50f487b38ab638fb956090c111de86a90fb024a0af9bdb3a86333e4d315a05889a9925af395c01c016cdae643e4f9d70b5ad36df0b81d71b7394bfcfd49a14df103",
+            "frames": [
+              "02030000f10001ea7c68e607dbd8ae6cf6b58db6",
+              "02030e00f100206acc79b57a6a226ea0a79db2f3",
+              "02031c00f100465452e2406b8a761de00e9652f8",
+              "02032a00f100305c798c13a37dae9d88c6d2ddb4",
+              "02033800f10053bed9de12523fa5d50886400945",
+              "02034600f100a6d2ccb1afbfdad524b3cb78fec6",
+              "02035400f100b4b12e6bda9116f886fb57170100",
+              "02036200f100d2496b0000000000f04127010000",
+              "02037000f10000c5751f11692a7150eb7d33c850",
+              "02037e00f1006c9730497f29d1323904909172a6",
+              "02038c00f100470960c67e5910280c0cfdcb2d86",
+              "02039a00f100847953b361c154d5ba68a276d3e5",
+              "0203a800f100d895d54d025740c50f487b38ab63",
+              "0203b600f1008fb956090c111de86a90fb024a0a",
+              "0203c400f100f9bdb3a86333e4d315a05889a992",
+              "0203d200f1005af395c01c016cdae643e4f9d70b",
+              "0203e000f1005ad36df0b81d71b7394bfcfd49a1",
+              "0203ee00f1004df103"
+            ]
+          },
+          {
+            "type": 4,
+            "body": "00b8b9ccd29e40795819eedaccd45c1ddbc6294f7d1e7b45a647c65a2033bfc73b",
+            "frames": [
+              "02040000210000b8b9ccd29e40795819eedaccd4",
+              "02040e0021005c1ddbc6294f7d1e7b45a647c65a",
+              "02041c0021002033bfc73b"
+            ]
+          },
+          {
+            "type": 5,
+            "body": "4ba2c3e902af2600ae25609204b8c345d5a7b2dcfff325136db4f3fdc7253986c5efdb13e106f0ae29508cd604740c92870ed2805a151c8d03533948b544f104",
+            "frames": [
+              "0205000040004ba2c3e902af2600ae25609204b8",
+              "02050e004000c345d5a7b2dcfff325136db4f3fd",
+              "02051c004000c7253986c5efdb13e106f0ae2950",
+              "02052a0040008cd604740c92870ed2805a151c8d",
+              "02053800400003533948b544f104"
+            ]
+          },
+          {
+            "type": 6,
+            "body": "0002",
+            "frames": [
+              "0206000002000002"
+            ]
+          }
+        ],
+        "expected": {
+          "status": 0,
+          "failed_type": null,
+          "outcome": 2,
+          "state": 1,
+          "anchor": "A",
+          "pairing_allowed": true,
+          "business_allowed": true,
+          "erase_required": 0,
+          "wipe_completed": false
+        }
+      }
+    ],
+    "wipe": [
+      {
+        "name": "new_tenant",
+        "state": 2,
+        "anchor": "A",
+        "phone": "B1",
+        "messages": [
+          {
+            "type": 1,
+            "body": "00",
+            "frames": [
+              "02010000010000"
+            ]
+          },
+          {
+            "type": 2,
+            "body": "010271e27fcbc190a38fd5062b7d2526cd05504e6ca08cc8bb32c2941b4da0fdde8c",
+            "frames": [
+              "020200002200010271e27fcbc190a38fd5062b7d",
+              "02020e0022002526cd05504e6ca08cc8bb32c294",
+              "02021c0022001b4da0fdde8c"
+            ]
+          },
+          {
+            "type": 3,
+            "body": "019fe33b5f00f56d4b985d061f541714b8658aadd61843c5a0733be59f13c9d44e687b54feb25accc91123abd036a1f9ad04048cb798a198d5b6e690d733d8dd9ffcf7fd482c30ecf891d63b9131ce1cbf4b341d3408fed9184f0f2cf5f6f5e56700d2496b0000000000f04127010000003ae38088c42ab956f99b8d1fe3c7502e8b8fc6c7dcd32d80166a047d8ce46b0ea635abc74b5ba85f78a414f7962ae90285a201173910248cc9bc6c0a7178b5003c91d0b5b048b988c2414350ae1f2f5fd740e4125759369c04ee6f0d77a22ec34f524425b4a1a8d58a8b9899331427652f8f9348fb41e4aa0055d187a3001101",
+            "frames": [
+              "02030000f100019fe33b5f00f56d4b985d061f54",
+              "02030e00f1001714b8658aadd61843c5a0733be5",
+              "02031c00f1009f13c9d44e687b54feb25accc911",
+              "02032a00f10023abd036a1f9ad04048cb798a198",
+              "02033800f100d5b6e690d733d8dd9ffcf7fd482c",
+              "02034600f10030ecf891d63b9131ce1cbf4b341d",
+              "02035400f1003408fed9184f0f2cf5f6f5e56700",
+              "02036200f100d2496b0000000000f04127010000",
+              "02037000f100003ae38088c42ab956f99b8d1fe3",
+              "02037e00f100c7502e8b8fc6c7dcd32d80166a04",
+              "02038c00f1007d8ce46b0ea635abc74b5ba85f78",
+              "02039a00f100a414f7962ae90285a20117391024",
+              "0203a800f1008cc9bc6c0a7178b5003c91d0b5b0",
+              "0203b600f10048b988c2414350ae1f2f5fd740e4",
+              "0203c400f100125759369c04ee6f0d77a22ec34f",
+              "0203d200f100524425b4a1a8d58a8b9899331427",
+              "0203e000f100652f8f9348fb41e4aa0055d187a3",
+              "0203ee00f100001101"
+            ]
+          },
+          {
+            "type": 4,
+            "body": "0115646bfd607afb1595fd84a1356b0c6fb43f66cd1cff0186fada3d7bf6c54068",
+            "frames": [
+              "0204000021000115646bfd607afb1595fd84a135",
+              "02040e0021006b0c6fb43f66cd1cff0186fada3d",
+              "02041c0021007bf6c54068"
+            ]
+          },
+          {
+            "type": 5,
+            "body": "eb710bb22d31bb45621c0b9e6a02f6c6a2f2135c53fc519062184171b02198f4cfbdbb0eb260496229c2beb7822acd8e98058e5e6f3c41b9aac2b08cde33250c",
+            "frames": [
+              "020500004000eb710bb22d31bb45621c0b9e6a02",
+              "02050e004000f6c6a2f2135c53fc519062184171",
+              "02051c004000b02198f4cfbdbb0eb260496229c2",
+              "02052a004000beb7822acd8e98058e5e6f3c41b9",
+              "020538004000aac2b08cde33250c"
+            ]
+          },
+          {
+            "type": 6,
+            "body": "0003",
+            "frames": [
+              "0206000002000003"
+            ]
+          }
+        ],
+        "expected": {
+          "status": 0,
+          "failed_type": null,
+          "outcome": 3,
+          "state": 1,
+          "anchor": "B",
+          "pairing_allowed": true,
+          "business_allowed": true,
+          "erase_required": 1,
+          "wipe_completed": true
+        }
+      },
+      {
+        "name": "new_root",
+        "state": 2,
+        "anchor": "A",
+        "phone": "A1_prime",
+        "messages": [
+          {
+            "type": 1,
+            "body": "00",
+            "frames": [
+              "02010000010000"
+            ]
+          },
+          {
+            "type": 2,
+            "body": "01024671cc48ef14f072cbeda0da7709b11c3bb7b8f34cf811350113cc652702dcea",
+            "frames": [
+              "02020000220001024671cc48ef14f072cbeda0da",
+              "02020e0022007709b11c3bb7b8f34cf811350113",
+              "02021c002200cc652702dcea"
+            ]
+          },
+          {
+            "type": 3,
+            "body": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e240f8dd972947324b77bd18170111ff42f4e8a1d3e08dc50246dab4c7c0104bfeed9264b4056c93df31e90e1cd66b2c3782871c9b6210faf0bc9fe634f7d6bc0c3700d2496b0000000000f0412701000000159a964561be2d856e8fe0db58e95d92d591ae8f46de34dd0494ce191d0b4198aa6a7cb246add198a6176f7adfa836cfae73cdd7aad6875335832ef6405317065b9f129ceff2a24e34dc3862f846144db643df3a8fdb41d151d2abdcfd34ea6e5807724f3194559d2a436ab35c6090e2c8cb2a089a7bfe8cae831be80940710a",
+            "frames": [
+              "02030000f10001ea7c68e607dbd8ae6cf6b58db6",
+              "02030e00f100206acc79b57a6a226ea0a79db2f3",
+              "02031c00f100465452e240f8dd972947324b77bd",
+              "02032a00f10018170111ff42f4e8a1d3e08dc502",
+              "02033800f10046dab4c7c0104bfeed9264b4056c",
+              "02034600f10093df31e90e1cd66b2c3782871c9b",
+              "02035400f1006210faf0bc9fe634f7d6bc0c3700",
+              "02036200f100d2496b0000000000f04127010000",
+              "02037000f10000159a964561be2d856e8fe0db58",
+              "02037e00f100e95d92d591ae8f46de34dd0494ce",
+              "02038c00f100191d0b4198aa6a7cb246add198a6",
+              "02039a00f100176f7adfa836cfae73cdd7aad687",
+              "0203a800f1005335832ef6405317065b9f129cef",
+              "0203b600f100f2a24e34dc3862f846144db643df",
+              "0203c400f1003a8fdb41d151d2abdcfd34ea6e58",
+              "0203d200f10007724f3194559d2a436ab35c6090",
+              "0203e000f100e2c8cb2a089a7bfe8cae831be809",
+              "0203ee00f10040710a"
+            ]
+          },
+          {
+            "type": 4,
+            "body": "011600806dbe49288cea062d32e2c18b596a36649f4f392bf56249b06b25487171",
+            "frames": [
+              "020400002100011600806dbe49288cea062d32e2",
+              "02040e002100c18b596a36649f4f392bf56249b0",
+              "02041c0021006b25487171"
+            ]
+          },
+          {
+            "type": 5,
+            "body": "5ac69be35c2bad0880bb2578d5b02e003cf24a5253a1a4704e406c60c806417ebb4f53f922357bf26129e2d00b7f07a717adf1dc38cb63db3cc02439df4d9e0f",
+            "frames": [
+              "0205000040005ac69be35c2bad0880bb2578d5b0",
+              "02050e0040002e003cf24a5253a1a4704e406c60",
+              "02051c004000c806417ebb4f53f922357bf26129",
+              "02052a004000e2d00b7f07a717adf1dc38cb63db",
+              "0205380040003cc02439df4d9e0f"
+            ]
+          },
+          {
+            "type": 6,
+            "body": "0003",
+            "frames": [
+              "0206000002000003"
+            ]
+          }
+        ],
+        "expected": {
+          "status": 0,
+          "failed_type": null,
+          "outcome": 3,
+          "state": 1,
+          "anchor": "A_prime",
+          "pairing_allowed": true,
+          "business_allowed": true,
+          "erase_required": 1,
+          "wipe_completed": true
+        }
+      }
+    ],
+    "invalid_proof": [
+      {
+        "name": "replay",
+        "state": 1,
+        "anchor": "A",
+        "phone": "A2",
+        "messages": [
+          {
+            "type": 1,
+            "body": "00",
+            "frames": [
+              "02010000010000"
+            ]
+          },
+          {
+            "type": 2,
+            "body": "010132d5cfb2ed176aceab49ae4a9f1d322cca234a7682aac2ce66fb0775f59a0972",
+            "frames": [
+              "020200002200010132d5cfb2ed176aceab49ae4a",
+              "02020e0022009f1d322cca234a7682aac2ce66fb",
+              "02021c0022000775f59a0972"
+            ]
+          },
+          {
+            "type": 3,
+            "body": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e2406b8a761de00e9652f8305c798c13a37dae9d88c6d2ddb453bed9de12523fa5d50886400945a6d2ccb1afbfdad524b3cb78fec6b4b12e6bda9116f886fb57170100d2496b0000000000f0412701000000c5751f11692a7150eb7d33c8506c9730497f29d1323904909172a6470960c67e5910280c0cfdcb2d86847953b361c154d5ba68a276d3e5d895d54d025740c50f4d84ec935aefaeb17f2feb261de78d5dd1cecd28d1b7c86bb82875e7f339c6b7905e820f83d377b40fa9023874e392dab1eb5a765040588392b7888bc4124c0a",
+            "frames": [
+              "02030000f10001ea7c68e607dbd8ae6cf6b58db6",
+              "02030e00f100206acc79b57a6a226ea0a79db2f3",
+              "02031c00f100465452e2406b8a761de00e9652f8",
+              "02032a00f100305c798c13a37dae9d88c6d2ddb4",
+              "02033800f10053bed9de12523fa5d50886400945",
+              "02034600f100a6d2ccb1afbfdad524b3cb78fec6",
+              "02035400f100b4b12e6bda9116f886fb57170100",
+              "02036200f100d2496b0000000000f04127010000",
+              "02037000f10000c5751f11692a7150eb7d33c850",
+              "02037e00f1006c9730497f29d1323904909172a6",
+              "02038c00f100470960c67e5910280c0cfdcb2d86",
+              "02039a00f100847953b361c154d5ba68a276d3e5",
+              "0203a800f100d895d54d025740c50f4d84ec935a",
+              "0203b600f100efaeb17f2feb261de78d5dd1cecd",
+              "0203c400f10028d1b7c86bb82875e7f339c6b790",
+              "0203d200f1005e820f83d377b40fa9023874e392",
+              "0203e000f100dab1eb5a765040588392b7888bc4",
+              "0203ee00f100124c0a"
+            ]
+          },
+          {
+            "type": 7,
+            "body": "0503",
+            "frames": [
+              "0207000002000503"
+            ]
+          }
+        ],
+        "expected": {
+          "status": 5,
+          "failed_type": 3,
+          "outcome": null,
+          "state": 1,
+          "anchor": "A",
+          "pairing_allowed": false,
+          "business_allowed": false,
+          "erase_required": null,
+          "wipe_completed": false
+        },
+        "signed_challenge": "0101ecb5c71aef16988dba48dfd756521114b6e8a6730b795868e206c0f84bcf8f70"
+      },
+      {
+        "name": "tamper_link",
+        "state": 1,
+        "anchor": "A",
+        "phone": "A2",
+        "messages": [
+          {
+            "type": 1,
+            "body": "00",
+            "frames": [
+              "02010000010000"
+            ]
+          },
+          {
+            "type": 2,
+            "body": "0101d3dbb207119892bbb9a5c2ed140eadb26251abacdf061828ddb0f1884a50d434",
+            "frames": [
+              "0202000022000101d3dbb207119892bbb9a5c2ed",
+              "02020e002200140eadb26251abacdf061828ddb0",
+              "02021c002200f1884a50d434"
+            ]
+          },
+          {
+            "type": 3,
+            "body": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e2406b8a761de00e9652f8305c798c13a37dae9d88c6d2ddb453bed9de12523fa5d50886400945a6d2ccb1afbfdad524b3cb78fec6b4b12e6bda9116f886fb57170100d2496b0000000000f0412701000000c5751f11692a7150eb7d33c8506c9730497f29d1323904909172a6470960c67e5910280c0cfdcb2d86847953b361c154d5ba68a276d3e5d895d54d025740c50f7f1eb300102e803dca719eef410ae80d89d74def947b9d5f17e83d5aae708e3173e882a83c417b496c1ee725024aece9e234b954ab46cb3bb1bd1d9e583e8002",
+            "frames": [
+              "02030000f10001ea7c68e607dbd8ae6cf6b58db6",
+              "02030e00f100206acc79b57a6a226ea0a79db2f3",
+              "02031c00f100465452e2406b8a761de00e9652f8",
+              "02032a00f100305c798c13a37dae9d88c6d2ddb4",
+              "02033800f10053bed9de12523fa5d50886400945",
+              "02034600f100a6d2ccb1afbfdad524b3cb78fec6",
+              "02035400f100b4b12e6bda9116f886fb57170100",
+              "02036200f100d2496b0000000000f04127010000",
+              "02037000f10000c5751f11692a7150eb7d33c850",
+              "02037e00f1006c9730497f29d1323904909172a6",
+              "02038c00f100470960c67e5910280c0cfdcb2d86",
+              "02039a00f100847953b361c154d5ba68a276d3e5",
+              "0203a800f100d895d54d025740c50f7f1eb30010",
+              "0203b600f1002e803dca719eef410ae80d89d74d",
+              "0203c400f100ef947b9d5f17e83d5aae708e3173",
+              "0203d200f100e882a83c417b496c1ee725024aec",
+              "0203e000f100e9e234b954ab46cb3bb1bd1d9e58",
+              "0203ee00f1003e8002"
+            ]
+          },
+          {
+            "type": 4,
+            "body": "00cdc1e662ce9a98411cf76ac872452ab5757cec83299be2f7281a7ed740729c67",
+            "frames": [
+              "02040000210000cdc1e662ce9a98411cf76ac872",
+              "02040e002100452ab5757cec83299be2f7281a7e",
+              "02041c002100d740729c67"
+            ]
+          },
+          {
+            "type": 5,
+            "body": "19d73f9e34382dc2f952e8fb7ab0192ccce3e7416c575313f2e12aed2ead25bbd2fc7f2309db0338bf83daeb9d645747809f48ce7d65969d16e8e996560e9c03",
+            "frames": [
+              "02050000400019d73f9e34382dc2f952e8fb7ab0",
+              "02050e004000192ccce3e7416c575313f2e12aed",
+              "02051c0040002ead25bbd2fc7f2309db0338bf83",
+              "02052a004000daeb9d645747809f48ce7d65969d",
+              "02053800400016e8e996560e9c03"
+            ]
+          },
+          {
+            "type": 7,
+            "body": "0505",
+            "frames": [
+              "0207000002000505"
+            ]
+          }
+        ],
+        "expected": {
+          "status": 5,
+          "failed_type": 5,
+          "outcome": null,
+          "state": 1,
+          "anchor": "A",
+          "pairing_allowed": true,
+          "business_allowed": false,
+          "erase_required": 0,
+          "wipe_completed": false
+        },
+        "signed_ready": "00cdc1e662ce9a98411cf76ac872452ab5757cec83299be2f7281a7ed740729c66"
+      },
+      {
+        "name": "replace_cert",
+        "state": 2,
+        "anchor": "A",
+        "phone": "A1",
+        "messages": [
+          {
+            "type": 1,
+            "body": "00",
+            "frames": [
+              "02010000010000"
+            ]
+          },
+          {
+            "type": 2,
+            "body": "0102a203176938b06fac61881c42a0c392b771ca01e2f7dd50a7380ba8def5b3365a",
+            "frames": [
+              "0202000022000102a203176938b06fac61881c42",
+              "02020e002200a0c392b771ca01e2f7dd50a7380b",
+              "02021c002200a8def5b3365a"
+            ]
+          },
+          {
+            "type": 3,
+            "body": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e2406b8a761de00e9652f8305c798c13a37dae9d88c6d2ddb453bed9de12523fa5d59264b4056c93df31e90e1cd66b2c3782871c9b6210faf0bc9fe634f7d6bc0c3700d2496b0000000000f0412701000000800ae02e8c736e01308be2982da18b712081117f66f23ae10d76403fdaea05e3204a6b9ebd30a5ca01aa32dd6b529efbaf404a6c6430e8695bd074d3f75cbc055e4ef82dcad23f5a274d0fd71646587cb7a0a8676b96aabc0b69ec57dc205633ba3e6ded688938dd77d844a5fac1902b7ffb95d4075ee7e1dbbc88145c5aa906",
+            "frames": [
+              "02030000f10001ea7c68e607dbd8ae6cf6b58db6",
+              "02030e00f100206acc79b57a6a226ea0a79db2f3",
+              "02031c00f100465452e2406b8a761de00e9652f8",
+              "02032a00f100305c798c13a37dae9d88c6d2ddb4",
+              "02033800f10053bed9de12523fa5d59264b4056c",
+              "02034600f10093df31e90e1cd66b2c3782871c9b",
+              "02035400f1006210faf0bc9fe634f7d6bc0c3700",
+              "02036200f100d2496b0000000000f04127010000",
+              "02037000f10000800ae02e8c736e01308be2982d",
+              "02037e00f100a18b712081117f66f23ae10d7640",
+              "02038c00f1003fdaea05e3204a6b9ebd30a5ca01",
+              "02039a00f100aa32dd6b529efbaf404a6c6430e8",
+              "0203a800f100695bd074d3f75cbc055e4ef82dca",
+              "0203b600f100d23f5a274d0fd71646587cb7a0a8",
+              "0203c400f100676b96aabc0b69ec57dc205633ba",
+              "0203d200f1003e6ded688938dd77d844a5fac190",
+              "0203e000f1002b7ffb95d4075ee7e1dbbc88145c",
+              "0203ee00f1005aa906"
+            ]
+          },
+          {
+            "type": 7,
+            "body": "0503",
+            "frames": [
+              "0207000002000503"
+            ]
+          }
+        ],
+        "expected": {
+          "status": 5,
+          "failed_type": 3,
+          "outcome": null,
+          "state": 2,
+          "anchor": "A",
+          "pairing_allowed": false,
+          "business_allowed": false,
+          "erase_required": null,
+          "wipe_completed": false
+        },
+        "signed_cert": "01ea7c68e607dbd8ae6cf6b58db6206acc79b57a6a226ea0a79db2f3465452e240f8dd972947324b77bd18170111ff42f4e8a1d3e08dc50246dab4c7c0104bfeed9264b4056c93df31e90e1cd66b2c3782871c9b6210faf0bc9fe634f7d6bc0c3700d2496b0000000000f0412701000000159a964561be2d856e8fe0db58e95d92d591ae8f46de34dd0494ce191d0b4198aa6a7cb246add198a6176f7adfa836cfae73cdd7aad6875335832ef640531706"
+      }
+    ]
+  }
+}

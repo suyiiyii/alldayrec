@@ -165,6 +165,7 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("POST", "/api/pair/requests/{request_id}/approve", "approve"),
     ("POST", "/api/pair/requests/{request_id}/reject", "reject"),
     ("POST", "/api/pair/verify", "verify"),
+    ("POST", "/api/recorder-ownership/certificate", "ownership_certificate"),
     ("POST", "/api/recorder-ownership/query", "ownership_query"),
     ("POST", "/api/recorder-ownership/claim", "ownership_claim"),
     ("POST", "/api/recorder-ownership/share", "ownership_share"),

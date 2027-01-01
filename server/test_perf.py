@@ -346,3 +346,8 @@ def test_client_perf_quoted_kv_scrub_and_malformed_numbers(tmp_path, monkeypatch
     got = c.get("/api/perf/client", params={"day": today}).json()
     assert len(got["events"]) == 6
     assert "lr_client_" in monitor.metrics()
+
+
+def test_certificate_route():
+    path = "/api/recorder-ownership/certificate"
+    assert perf.normalize_route(path + "?ignored") == path
