@@ -38,6 +38,7 @@ class Recorder {
     required String token,
     String? uploadToken,
     String? accountId,
+    bool? pollTalk,
     required String device,
     required String source,
     required Map<String, int> slices,
@@ -52,6 +53,7 @@ class Recorder {
       'token': effective,
       if (separated.isNotEmpty) 'uploadToken': separated,
       if (accountId != null && accountId.isNotEmpty) 'accountId': accountId,
+      if (pollTalk != null) 'pollTalk': pollTalk && separated.isEmpty && (accountId == null || accountId.isEmpty),
       'device': device,
       'source': source,
       ...slices,
@@ -80,7 +82,7 @@ class Recorder {
       _ch.invokeMethod('account', {'server': server, 'accountId': accountId, 'verifyOnly': true});
 
   // Stable managed identity lets the native queue reject uploads belonging to another account.
-  static Future<void> account(String server, String token, {String? uploadToken, String? accountId}) {
+  static Future<void> account(String server, String token, {String? uploadToken, String? accountId, bool? pollTalk}) {
     final separated = uploadToken?.trim() ?? '';
     final effective = separated.isNotEmpty || accountId != null ? separated : token;
     return _ch.invokeMethod('account', {
@@ -88,6 +90,7 @@ class Recorder {
       'token': effective,
       if (separated.isNotEmpty) 'uploadToken': separated,
       if (accountId != null && accountId.isNotEmpty) 'accountId': accountId,
+      if (pollTalk != null) 'pollTalk': pollTalk && separated.isEmpty && (accountId == null || accountId.isEmpty),
     });
   }
   static Future<void> foreground(bool on) => _ch.invokeMethod('foreground', {'on': on});

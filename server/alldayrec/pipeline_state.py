@@ -45,6 +45,7 @@ class PipelineState:
 
     conversation: dict | None = None
     live: dict | None = None
+    final_live: dict | None = None
     analyzing: bool = False
     ask: Callable[[], str | None] | None = None
 

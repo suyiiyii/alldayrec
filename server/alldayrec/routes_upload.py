@@ -77,34 +77,57 @@ GLANCE_S = 60  # a phone that shows conversations on its lock screen keeps the l
 
 
 def talk(device: str) -> dict | None:
-    """What the phone's lock screen and notification say about the device's conversation (SU-776), for a phone that
-    shows it there: the one going on (its speech, its people, the live analysis' newest topic), else for TALK_DONE_S
-    the one that closed (summarized, its to-dos). The live analysis runs for its topic without a page in front
-    (glance_until), at its sparser pace."""
+    """What the phone's lock screen and notification say about the device's conversation (SU-776 / SU-1772):
+    the one going on (its speech, people, live analysis summary, and server-rendered display text), else for
+    TALK_DONE_S the one that closed (generating summary, or finalized title/summary and to-dos). The live analysis
+    runs for ongoing conversations without a page in front (glance_until, gated by GLANCE_EVERY_S > 0), using
+    finalized sentences only."""
     T().glance_until = time.time() + GLANCE_S
+    lang = T().lang
     st = T().devices.get(device)
     if st and (c := st.conversation) and device_pipeline.present(st, c, GAP_S):  # not the old one a backlog's final layer is on
-        lv = st.live if st.live and overlaps(st.live, c) else None
-        return {"state": "going", "start": c["start"], "speech_s": c["speech_s"], "people": c.get("people", 0),
-                "topic": (lv["topics"][-1].get("title") or None) if lv and lv.get("topics") else None}
+        flv = getattr(st, "final_live", None)
+        if flv and not flv.get("drafted") and overlaps(flv, c):
+            lv = flv
+        elif st.live and not st.live.get("drafted") and overlaps(st.live, c):
+            lv = st.live
+        else:
+            lv = None
+        out = {
+            "state": "going",
+            "start": c["start"],
+            "speech_s": c["speech_s"],
+            "people": c.get("people", 0),
+            "topic": (lv["topics"][-1].get("title") or None) if lv and lv.get("topics") else None,
+        }
+        out.update(push_dispatch.build_going_talk_fields(c, lv, lang=lang))
+        return out
     c = db.last_conversation(device, (dt.datetime.now() - dt.timedelta(days=1)).isoformat())
     if not c or (dt.datetime.now() - dt.datetime.fromisoformat(c["end"])).total_seconds() > TALK_DONE_S:
         return None
     s = c["summary"] or {}
-    out = {"state": "done", "end": c["end"], "summarized": s.get("status") == "done", "todos": len(s.get("todos") or [])}
-    if s.get("status") == "done":
-        live_payload = push_dispatch.build_live_summary_payload(c, s)
-        if live_payload is not None:
-            out.update({
-                "conversation_id": live_payload.conversation_id,
-                "title": live_payload.title,
-                "summary": live_payload.summary,
-                "speakers": live_payload.speakers,
-                "speaker_count": live_payload.speaker_count,
-                "updated_at": live_payload.updated_at,
-                "stale_after": live_payload.stale_after,
-                "deep_link": live_payload.deep_link,
-            })
+    raw_status = s.get("status")
+    summary_status = "done" if raw_status == "done" else ("failed" if raw_status == "failed" else "pending")
+    out = {
+        "state": "done",
+        "end": c["end"],
+        "summarized": summary_status == "done",
+        "summary_status": summary_status,
+        "todos": len(s.get("todos") or []),
+    }
+    live_payload = push_dispatch.build_live_summary_payload(c, s) if summary_status == "done" else None
+    if live_payload is not None:
+        out.update({
+            "conversation_id": live_payload.conversation_id,
+            "title": live_payload.title,
+            "summary": live_payload.summary,
+            "speakers": live_payload.speakers,
+            "speaker_count": live_payload.speaker_count,
+            "updated_at": live_payload.updated_at,
+            "stale_after": live_payload.stale_after,
+            "deep_link": live_payload.deep_link,
+        })
+    out.update(push_dispatch.build_done_display_fields(c, s, live_payload, lang=lang))
     return out
 
 

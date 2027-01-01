@@ -948,12 +948,43 @@ do {
   check(GlanceLink.host(URL(string: "alldayrec://conversation/..")!), nil, "traversal conversation link rejected")
   check(GlanceLink.host(URL(string: "alldayrec://conversation/")!), nil, "empty conversation link rejected")
 
-  // 2. Legacy GlanceTalk JSON still decodes without crashing; title-only without summary is NOT active (P1-7)
-  let legacyTalkJson = #"{"going":true,"people":2,"minutes":5,"topic":"周会","summarized":false,"todos":0}"#
+  // 2. Ongoing conversations (including old servers with topic only) and generating-summary states are displayable,
+  //    while finalized title-only or placeholder shells remain strictly silent (P1-7).
+  let legacyTalkJson = #"{"going":true,"people":2,"minutes":5,"topic":"周会","summarized":false,"todos":0,"stale_after":1767035000}"#
   let legacyTalk = try! JSONDecoder().decode(GlanceTalk.self, from: Data(legacyTalkJson.utf8))
   check(legacyTalk.going, true, "legacy talk going")
   check(legacyTalk.topic, "周会", "legacy talk topic")
-  check(legacyTalk.hasLiveSummary, false, "unfinalized legacy going talk is not a live summary")
+  check(legacyTalk.hasLiveSummary, true, "ongoing conversation displays on lock screen and Dynamic Island")
+  check(legacyTalk.effectiveTitle, "周会", "old server falls back to topic title")
+  let legacyGoingState = GlanceState(mode: .recording, source: "mic", talk: legacyTalk)
+  check(GlanceModel.shouldShowLiveActivity(state: legacyGoingState, glanceEnabled: true, nowSec: nowSec), true,
+        "ongoing conversation shows Live Activity")
+  check(GlanceLink.url(for: legacyGoingState, stale: false, nowSec: nowSec)?.absoluteString, "alldayrec://live",
+        "ongoing conversation opens live page")
+  check(GlanceModel.shouldShowLiveActivity(state: legacyGoingState, glanceEnabled: true, nowSec: 1_767_035_000), false,
+        "expired ongoing conversation past staleAfter is dismissed")
+
+  // Server-rendered display_title + display_body on ongoing conversation (with length cap).
+  let serverOngoingJson = #"{"going":true,"people":3,"minutes":11,"display_title":"发版节奏","display_body":"确认今晚合入\n决定：明天内测\n3 人 · 已说 11 分钟 · 更新 10:11","updated_at":1767034800,"stale_after":1767034980,"deep_link":"alldayrec://live"}"#
+  let serverOngoing = try! JSONDecoder().decode(GlanceTalk.self, from: Data(serverOngoingJson.utf8))
+  check(serverOngoing.effectiveDisplayTitle, "发版节奏", "server display_title decoded")
+  check(serverOngoing.effectiveDisplayBody, "确认今晚合入\n决定：明天内测\n3 人 · 已说 11 分钟 · 更新 10:11", "server display_body keeps newlines")
+  check(serverOngoing.effectiveTitle, "发版节奏", "effectiveTitle prefers display_title")
+
+  let hugeDisplay = GlanceTalk(going: true, displayTitle: String(repeating: "标", count: 100), displayBody: String(repeating: "正", count: 400))
+  check((hugeDisplay.effectiveDisplayTitle?.count ?? 0) <= GlanceModel.maxDisplayTitleChars, true, "displayTitle capped")
+  check((hugeDisplay.effectiveDisplayBody?.count ?? 0) <= GlanceModel.maxDisplayBodyChars, true, "displayBody capped")
+
+  // Just ended (summarized=false) shows generating summary and opens conversation detail.
+  let pendingDone = GlanceTalk(going: false, summarized: false, conversationId: "c_pending",
+                               updatedAt: nowSec, staleAfter: nowSec + 1800, displayTitle: "纪要生成中")
+  check(pendingDone.isPendingSummary, true, "pending summary detected")
+  check(pendingDone.hasLiveSummary, true, "pending summary displays")
+  let pendingState = GlanceState(mode: .recording, source: "mic", talk: pendingDone)
+  check(GlanceModel.shouldShowLiveActivity(state: pendingState, glanceEnabled: true, nowSec: nowSec), true,
+        "pending summary shows Live Activity")
+  check(GlanceLink.url(for: pendingState, stale: false, nowSec: nowSec)?.absoluteString, "alldayrec://conversation/c_pending",
+        "pending summary tap opens conversation detail")
 
   let titleOnlyTalk = GlanceTalk(going: false, people: 2, minutes: 0, topic: nil, summarized: true, todos: 0,
                                  conversationId: "c_title_only", title: "仅有标题没有正文", summary: "   ",
@@ -1218,6 +1249,264 @@ do {
     ),
     .startMic,
     "phone mic starts when selected"
+  )
+}
+
+// MARK: P1-1 session ownership / floor rejection & P1-5 failed/empty/legacy decoding
+
+do {
+  let nowSec: Int64 = 1_767_034_800
+  let decoder = JSONDecoder()
+
+  // P1-5: empty `{}` and bare `{"state":"done"}` or `{"summarized":false}` without anchor must NEVER enter pending.
+  for rawShell in ["{}", #"{"state":"done"}"#, #"{"summarized":false}"#] {
+    let shellTalk = try! decoder.decode(GlanceTalk.self, from: Data(rawShell.utf8))
+    check(shellTalk.isPendingSummary, false, "P1-5: shell \(rawShell) must not be pending")
+    check(shellTalk.hasLiveSummary, false, "P1-5: shell \(rawShell) must not activate")
+  }
+
+  // P1-5: legacy summarized=false WITH a real conversation anchor still enters pending.
+  let anchoredPending = try! decoder.decode(
+    GlanceTalk.self,
+    from: Data(#"{"summarized":false,"conversation_id":"c-legacy-pend","stale_after":1767036600}"#.utf8)
+  )
+  check(anchoredPending.isPendingSummary, true, "P1-5: anchored summarized=false enters pending")
+  check(anchoredPending.hasLiveSummary, true, "P1-5: anchored summarized=false activates")
+
+  // P1-5: failed summary is NEVER treated as pending ("纪要生成中") and never activates.
+  let failedJson = #"{"going":false,"summarized":false,"summary_status":"failed","updated_at":1767034800,"stale_after":1767036600}"#
+  let failedTalk = try! decoder.decode(GlanceTalk.self, from: Data(failedJson.utf8))
+  check(failedTalk.isFailedSummary, true, "P1-5: failed status detected")
+  check(failedTalk.isPendingSummary, false, "P1-5: failed is not pending")
+  check(failedTalk.hasLiveSummary, false, "P1-5: failed has no live summary")
+
+  // P1-5: empty done shell stays silent.
+  let emptyDoneJson = #"{"going":false,"summarized":true,"summary_status":"done","summary":"","updated_at":1767034800,"stale_after":1767036600}"#
+  let emptyDoneTalk = try! decoder.decode(GlanceTalk.self, from: Data(emptyDoneJson.utf8))
+  check(emptyDoneTalk.isPendingSummary, false, "P1-5: empty done is not pending")
+  check(emptyDoneTalk.hasLiveSummary, false, "P1-5: empty done has no live summary")
+
+  // P1-5: explicit pending summary shows pending.
+  let pendingJson = #"{"going":false,"summarized":false,"summary_status":"pending","conversation_id":"c-pend","updated_at":1767034800,"stale_after":1767036600}"#
+  let pendingTalk = try! decoder.decode(GlanceTalk.self, from: Data(pendingJson.utf8))
+  check(pendingTalk.isPendingSummary, true, "P1-5: pending status is pending")
+  check(pendingTalk.hasLiveSummary, true, "P1-5: pending has live summary")
+
+  // P1-5: legacy payload omitting `summarized` & `summary_status` but carrying `summary` renders summary (NOT pending).
+  let legacyJson = #"{"going":false,"conversation_id":"c-old","title":"旧服纪要","summary":"旧服没有 summarized 字段，但摘要正文完整。","updated_at":1767034800,"stale_after":1767036600}"#
+  let legacyTalk = try! decoder.decode(GlanceTalk.self, from: Data(legacyJson.utf8))
+  check(legacyTalk.isPendingSummary, false, "P1-5: legacy summary with text is not pending")
+  check(legacyTalk.hasLiveSummary, true, "P1-5: legacy summary with text activates")
+  check(legacyTalk.effectiveSummary, "旧服没有 summarized 字段，但摘要正文完整。", "P1-5: legacy summary text preserved")
+
+  // P1-1: Account A -> B switch rejects delayed remote card from Account A (both by accountId/server and by floorSec).
+  let sessionB = GlanceModel.SessionScope(
+    ownerKey: "owner-b",
+    server: "https://cloud-b.example.invalid",
+    accountId: "user-b",
+    generation: 2,
+    floorSec: nowSec
+  )
+  let remoteFromA = GlanceState(
+    mode: .recording,
+    talk: GlanceTalk(
+      going: false,
+      summarized: true,
+      conversationId: "c-a-late",
+      title: "账号 A 的迟到推送",
+      summary: "绝不能出现在账号 B 锁屏上。",
+      updatedAt: nowSec + 10,
+      staleAfter: nowSec + 1810,
+      accountId: "user-a",
+      server: "https://cloud-a.example.invalid"
+    )
+  )
+  check(
+    GlanceModel.resolveLiveSummaryState(
+      localState: nil,
+      existingRemoteState: remoteFromA,
+      glanceEnabled: true,
+      nowSec: nowSec + 10,
+      session: sessionB
+    ),
+    nil,
+    "P1-1: mismatched accountId/server remote card rejected on account B"
+  )
+
+  let unscopedPreSwitch = GlanceState(
+    mode: .recording,
+    talk: GlanceTalk(
+      going: false,
+      summarized: true,
+      conversationId: "c-pre-switch",
+      title: "换号前旧卡",
+      summary: "换号前的旧远端卡不得重新显示。",
+      updatedAt: nowSec - 1,
+      staleAfter: nowSec + 1799
+    )
+  )
+  check(
+    GlanceModel.resolveLiveSummaryState(
+      localState: nil,
+      existingRemoteState: unscopedPreSwitch,
+      glanceEnabled: true,
+      nowSec: nowSec + 10,
+      session: sessionB
+    ),
+    nil,
+    "P1-1: pre-switch/pre-logout remote card with updatedAt <= floorSec rejected"
+  )
+
+  // P1-1: Logout -> re-login same account B rejects pre-logout card (updatedAt <= floorSec), accepts post-login card.
+  let preLogoutB = GlanceState(
+    mode: .recording,
+    talk: GlanceTalk(
+      going: false,
+      summarized: true,
+      conversationId: "c-b-old",
+      title: "退登前卡片",
+      summary: "退登再登录后旧卡不得复活。",
+      updatedAt: nowSec,
+      staleAfter: nowSec + 1800,
+      accountId: "user-b",
+      server: "https://cloud-b.example.invalid"
+    )
+  )
+  check(
+    GlanceModel.resolveLiveSummaryState(
+      localState: nil,
+      existingRemoteState: preLogoutB,
+      glanceEnabled: true,
+      nowSec: nowSec + 10,
+      session: sessionB
+    ),
+    nil,
+    "P1-1: pre-logout card for same account rejected when updatedAt <= floorSec"
+  )
+
+  let postLoginB = GlanceState(
+    mode: .recording,
+    talk: GlanceTalk(
+      going: false,
+      summarized: true,
+      conversationId: "c-b-new",
+      title: "重新登录后新卡",
+      summary: "属于当前会话的新摘要正常显示。",
+      updatedAt: nowSec + 5,
+      staleAfter: nowSec + 1805,
+      accountId: "user-b",
+      server: "https://cloud-b.example.invalid"
+    )
+  )
+  check(
+    GlanceModel.resolveLiveSummaryState(
+      localState: nil,
+      existingRemoteState: postLoginB,
+      glanceEnabled: true,
+      nowSec: nowSec + 10,
+      session: sessionB
+    )?.talk?.conversationId,
+    "c-b-new",
+    "P1-1: post-login card for current account accepted"
+  )
+
+  // P1-1: Stale local snapshot carrying old generation during clear is rejected.
+  let staleLocalGen = GlanceState(
+    mode: .recording,
+    talk: GlanceTalk(
+      going: true,
+      conversationId: "going-1",
+      title: "清理前本地卡",
+      updatedAt: nowSec + 5,
+      staleAfter: nowSec + 185
+    ),
+    ownerKey: "owner-b",
+    sessionGen: 1
+  )
+  check(
+    GlanceModel.resolveLiveSummaryState(
+      localState: staleLocalGen,
+      existingRemoteState: nil,
+      glanceEnabled: true,
+      nowSec: nowSec + 10,
+      session: sessionB
+    ),
+    nil,
+    "P1-1: local state with stale generation rejected after clear"
+  )
+
+  // P1-1b: View-level display helpers (activeDisplayTalk / isHiddenStaleSummary / islandSpec / GlanceLink.url)
+  // and GlanceSessionStore hide wrong-owner or pre-logout cards even while Runner is suspended.
+  let storeSuite = "glance-session-check-\(UUID().uuidString)"
+  let storeDefaults = UserDefaults(suiteName: storeSuite)!
+  defer { storeDefaults.removePersistentDomain(forName: storeSuite) }
+  GlanceSessionStore.save(sessionB, defaults: storeDefaults)
+  let loadedScope = GlanceSessionStore.load(defaults: storeDefaults)
+  check(loadedScope, sessionB, "P1-1b: GlanceSessionStore round-trips SessionScope")
+
+  check(
+    GlanceModel.activeDisplayTalk(remoteFromA, stale: false, nowSec: nowSec + 10, session: loadedScope),
+    nil,
+    "P1-1b: LockScreenView/activeDisplayTalk hides account A card when account B is active"
+  )
+  check(
+    GlanceModel.isHiddenStaleSummary(remoteFromA, stale: false, nowSec: nowSec + 10, session: loadedScope),
+    true,
+    "P1-1b: wrong-owner card is hidden as stale summary at display entry"
+  )
+  check(
+    GlanceModel.islandSpec(remoteFromA, stale: false, nowSec: nowSec + 10, session: loadedScope).trailing,
+    .hiddenSummary,
+    "P1-1b: Dynamic Island compact view hides wrong-owner summary"
+  )
+  check(
+    GlanceLink.url(for: remoteFromA, stale: false, nowSec: nowSec + 10, session: loadedScope),
+    nil,
+    "P1-1b: wrong-owner card exposes no deep link"
+  )
+  check(
+    GlanceModel.activeDisplayTalk(postLoginB, stale: false, nowSec: nowSec + 10, session: loadedScope, requireSession: true)?.conversationId,
+    "c-b-new",
+    "P1-1b: current-owner post-login card renders normally in views"
+  )
+
+  // P1-1b fail-closed: missing or corrupt shared session MUST hide summary and disable deep link.
+  GlanceSessionStore.clear(defaults: storeDefaults)
+  let missingScope = GlanceSessionStore.load(defaults: storeDefaults)
+  check(missingScope, nil, "P1-1b: cleared GlanceSessionStore returns nil")
+  check(
+    GlanceModel.activeDisplayTalk(postLoginB, stale: false, nowSec: nowSec + 10, session: missingScope, requireSession: true),
+    nil,
+    "P1-1b: missing shared session hides activeDisplayTalk fail-closed"
+  )
+  check(
+    GlanceModel.isHiddenStaleSummary(postLoginB, stale: false, nowSec: nowSec + 10, session: missingScope, requireSession: true),
+    true,
+    "P1-1b: missing shared session marks card hidden"
+  )
+  check(
+    GlanceModel.islandSpec(postLoginB, stale: false, nowSec: nowSec + 10, session: missingScope, requireSession: true).trailing,
+    .hiddenSummary,
+    "P1-1b: missing shared session hides Dynamic Island summary"
+  )
+  check(
+    GlanceLink.url(for: postLoginB, stale: false, nowSec: nowSec + 10, session: missingScope, requireSession: true),
+    nil,
+    "P1-1b: missing shared session disables deep link"
+  )
+
+  storeDefaults.set(Data("{corrupt-json".utf8), forKey: GlanceSessionStore.key)
+  let corruptScope = GlanceSessionStore.load(defaults: storeDefaults)
+  check(corruptScope, nil, "P1-1b: corrupt GlanceSessionStore data decodes as nil")
+  check(
+    GlanceModel.activeDisplayTalk(postLoginB, stale: false, nowSec: nowSec + 10, session: corruptScope, requireSession: true),
+    nil,
+    "P1-1b: corrupt shared session hides activeDisplayTalk fail-closed"
+  )
+  check(
+    GlanceLink.url(for: postLoginB, stale: false, nowSec: nowSec + 10, session: corruptScope, requireSession: true),
+    nil,
+    "P1-1b: corrupt shared session disables deep link"
   )
 }
 

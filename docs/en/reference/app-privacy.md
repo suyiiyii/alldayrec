@@ -64,7 +64,7 @@ Deleting the app does not erase copies already received by your self-hosted serv
 - **Camera and photo library**: The camera scans sign-in QR codes. If you choose a QR image from your photo library, the app reads only the image you select.
 - **Android foreground service and nearby devices**: Foreground service notifications show recording and sync status. Connecting to recorders and their hotspots may require Nearby devices permission; older versions of Android may also request location permission for Bluetooth scanning.
 
-Recordings may capture conversations of people around you. Tell people around you before recording, and obtain all consents required by applicable law before recording or sending content to external speech or language-model services. If you enable “Show conversations on the lock screen,” people nearby may see conversation topics and note snippets on your lock screen or in notifications.
+Recordings may capture conversations of people around you. Tell people around you before recording, and obtain all consents required by applicable law before recording or sending content to external speech or language-model services. Ongoing conversation topics and live AI summaries appear silently in notifications and on the lock screen by default, where people nearby may see them; use your phone's system notification privacy settings to hide sensitive content on the lock screen.
 
 ## Contact
 

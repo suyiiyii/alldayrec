@@ -94,7 +94,7 @@ def test_payload_contract_truncation_and_strict_silent_gates():
     assert data["speakers"] == ["Alice", "Charlie", "Bob"]
     assert data["speaker_count"] == 3
     assert data["updated_at"] == int(dt.datetime.fromisoformat(res["created_at"]).timestamp())
-    assert data["stale_after"] == data["updated_at"] + 1800
+    assert data["stale_after"] == int(dt.datetime.fromisoformat(end_iso).timestamp()) + 1800
     assert data["deep_link"] == "alldayrec://conversation/c20261230020000"
 
     # Strict gates: skip on title-only without summary (P1-7), short-circuit, no speech, empty shell, failed, or stale.
@@ -126,10 +126,12 @@ def test_payload_contract_truncation_and_strict_silent_gates():
 def test_repeated_reads_do_not_renew_stale_after_and_expire_cleanly():
     created_dt = dt.datetime(2026, 12, 30, 10, 0, 0)
     created_ts = created_dt.timestamp()
+    end_dt = created_dt - dt.timedelta(minutes=5)
+    end_ts = end_dt.timestamp()
     conv = {
         "id": "c_no_renew",
-        "start": (created_dt - dt.timedelta(minutes=5)).isoformat(timespec="milliseconds"),
-        "end": (created_dt - dt.timedelta(seconds=5)).isoformat(timespec="milliseconds"),
+        "start": (created_dt - dt.timedelta(minutes=10)).isoformat(timespec="milliseconds"),
+        "end": end_dt.isoformat(timespec="milliseconds"),
         "participants": ["Alice"],
         "speech_s": 120.0,
         "sentences": 8,
@@ -145,13 +147,15 @@ def test_repeated_reads_do_not_renew_stale_after_and_expire_cleanly():
     }
 
     first = push_dispatch.build_live_summary_payload(conv, res, now=created_ts + 1, stale_after_s=1800)
-    late = push_dispatch.build_live_summary_payload(conv, res, now=created_ts + 1794, stale_after_s=1800)
+    late = push_dispatch.build_live_summary_payload(conv, res, now=end_ts + 1799, stale_after_s=1800)
     assert first is not None and late is not None
     assert first.updated_at == late.updated_at == int(created_ts)
-    assert first.stale_after == late.stale_after == int(created_ts) + 1800
+    # P2-1: stale_after is anchored to conv["end"] + 1800 (matching routes_upload and pending display),
+    # NOT created_at + 1800 even when the summary finished 5 minutes after conversation end.
+    assert first.stale_after == late.stale_after == int(end_ts) + 1800
 
-    # Once 1800s passes from persisted created_at/end, repeated reads return None instead of renewing.
-    assert push_dispatch.build_live_summary_payload(conv, res, now=created_ts + 1800, stale_after_s=1800) is None
+    # Once 1800s passes from conv["end"], repeated reads return None instead of drifting to created_at + 1800.
+    assert push_dispatch.build_live_summary_payload(conv, res, now=end_ts + 1800, stale_after_s=1800) is None
 
 
 def test_emit_for_summary_isolates_malformed_input_and_times_out_hanging_dispatcher():
@@ -347,6 +351,7 @@ def test_upload_talk_includes_live_summary_fields_when_analysis_is_valid(tmp_pat
     talk = resp["talk"]
     assert talk["state"] == "done"
     assert talk["summarized"] is True
+    assert talk["summary_status"] == "done"
     assert talk["conversation_id"] == "c_summary"
     assert talk["title"] == "项目同步"
     assert talk["summary"] == "确认了双端推送字段对齐。"
@@ -354,6 +359,75 @@ def test_upload_talk_includes_live_summary_fields_when_analysis_is_valid(tmp_pat
     assert talk["speaker_count"] == 2
     assert talk["deep_link"] == "alldayrec://conversation/c_summary"
     assert talk["stale_after"] > talk["updated_at"]
+
+
+def test_ongoing_push_to_start_dispatch_gates_drafts_empty_and_emits_finalized():
+    """P1-4: Ongoing finalized live analysis dispatches a going=True push-to-start event;
+    draft-based analysis, empty topics, and zero-speech conversations stay strictly silent."""
+    now_dt = dt.datetime.now()
+    now_ts = now_dt.timestamp()
+    conv = {
+        "start": (now_dt - dt.timedelta(minutes=6)).isoformat(timespec="milliseconds"),
+        "end": now_dt.isoformat(timespec="milliseconds"),
+        "speech_s": 180.0,
+        "people": 2,
+        "device": "phone",
+    }
+    final_live = {
+        "start": conv["start"],
+        "upto": conv["end"],
+        "wall": int(now_ts),
+        "drafted": False,
+        "participants": ["我", "Alice"],
+        "topics": [
+            {
+                "id": 1,
+                "title": "锁屏起卡方案",
+                "points": ["确认补齐进行中推送通道"],
+                "decisions": ["复用 PushDispatcher"],
+                "todos": [],
+            }
+        ],
+    }
+
+    # Draft live state must NEVER emit ongoing push.
+    assert push_dispatch.build_going_live_summary_payload(conv, {**final_live, "drafted": True}, device="phone", now=now_ts) is None
+    # Empty topics or zero speech must NEVER emit ongoing push.
+    assert push_dispatch.build_going_live_summary_payload(conv, {**final_live, "topics": []}, device="phone", now=now_ts) is None
+    assert push_dispatch.build_going_live_summary_payload({**conv, "speech_s": 0.0}, final_live, device="phone", now=now_ts) is None
+
+    events: list[push_dispatch.LiveSummaryEvent] = []
+
+    class CaptureDispatcher:
+        async def dispatch_live_summary(self, event: push_dispatch.LiveSummaryEvent) -> None:
+            events.append(event)
+
+    push_dispatch.register_push_dispatcher(CaptureDispatcher())
+    emitted = anyio.run(
+        lambda: push_dispatch.emit_for_ongoing(conv, final_live, device="phone", lang="zh", tenant_id="main", now=now_ts)
+    )
+    assert emitted is not None
+    assert len(events) == 1
+    data = emitted.payload.to_dict()
+    assert data["event"] == "active"
+    assert data["going"] is True
+    assert data["deep_link"] == "alldayrec://live"
+    assert data["display_title"] == "锁屏起卡方案"
+    assert "确认补齐进行中推送通道" in data["display_body"]
+    assert data["conversation_id"] == f"going:phone:{conv['start']}"
+    assert data["stale_after"] == int(now_ts) + push_dispatch.TALK_GOING_STALE_S
+    # P1-1b: Inner payload also carries tenant_id when built via event helper, while preserving dismiss compatibility.
+    assert data["tenant_id"] == "main"
+    assert emitted.payload.tenant_id == "main"
+    final_ev = push_dispatch.build_live_summary_event(
+        {**conv, "id": "c_tenant_inner"},
+        {"status": "done", "title": "归属检查", "summary": "内层载荷附带 tenant_id。", "created_at": now_dt.isoformat(timespec="seconds")},
+        tenant_id="tenant-alpha",
+        now=now_ts,
+    )
+    assert final_ev is not None
+    assert final_ev.payload.tenant_id == "tenant-alpha"
+    assert final_ev.payload.to_dict()["tenant_id"] == "tenant-alpha"
 
 
 def test_placeholder_summary_strings_are_skipped_consistently():

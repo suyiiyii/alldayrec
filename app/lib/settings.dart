@@ -42,7 +42,7 @@ class Settings {
   String? authMode;
   String device = 'phone';  // the phone's own name from the system settings, not set here (BLE audio goes up as the board's name)
   String source = 'mic';  // 'mic' or 'ble' (the BLE recorder)
-  bool glance = false;  // 锁屏显示对话内容: on-demand silent finalized summary; always scoped to glanceOwner
+  bool glance = false;  // Notifications and lock-screen live summaries: enabled by default while signed in
   String? glanceOwner;
 
   /// Only self-hosted servers use their interactive token for background uploads.
@@ -50,9 +50,9 @@ class Settings {
 
   bool get hasUploadCredentials => validServer(server) && effectiveUploadToken.isNotEmpty;
 
-  /// Stable owner key scoping persisted `glance` consent to a single server/account.
+  /// Stable owner key scoping active notification/lock-screen summary ownership to a single server/account.
   /// Self-hosted accounts bind `(server, irreversible hash of token)` so switching accounts on the
-  /// same host never inherits prior consent and never stores plaintext tokens.
+  /// same host immediately clears the prior account's content and never stores plaintext tokens.
   /// Returns null when the account owner is unknown (fail-closed to `glance = false`).
   static String? glanceOwnerKey({required String server, String? accountId, String? token, String? authMode}) {
     final normServer = server.trim().replaceFirst(RegExp(r'/+$'), '');
@@ -68,13 +68,10 @@ class Settings {
   static String importScope(String owner) => _shortSha256Hex(owner);
   static String ownerTag(String owner) => _shortSha256Hex(owner);
 
-  /// Resolves persisted `glance` strictly for [ownerKey]; unknown or mismatched owners default to `false`.
-  static Future<bool> resolveGlanceForOwner(String? ownerKey) async {
-    if (ownerKey == null || ownerKey.isEmpty) return false;
-    final p = await SharedPreferences.getInstance();
-    if (p.getString('glance_owner') != ownerKey) return false;
-    return p.getBool('glance') ?? false;
-  }
+  /// Live conversation summaries are enabled by default for every identified signed-in account,
+  /// including upgrades from earlier versions where the old toggle was off; unknown owners fail closed.
+  static Future<bool> resolveGlanceForOwner(String? ownerKey) async =>
+      ownerKey != null && ownerKey.trim().isNotEmpty;
 
   static Future<Settings> load() async {
     final p = await SharedPreferences.getInstance(), s = Settings();
@@ -84,9 +81,9 @@ class Settings {
     final id = p.getString('server_id');
     if (s.authMode != 'managed' && s.token.isNotEmpty && validServerId(id)) s.serverId = id;
     s.device = (await Recorder.deviceName()).replaceAll(RegExp(r'[^\p{L}\p{N}._-]+', unicode: true), '_');
-    s.glanceOwner = p.getString('glance_owner');
     final inferredOwner = glanceOwnerKey(server: s.server, token: s.token, authMode: s.authMode);
-    s.glance = inferredOwner != null && s.glanceOwner == inferredOwner ? (p.getBool('glance') ?? false) : false;
+    s.glanceOwner = inferredOwner ?? p.getString('glance_owner');
+    s.glance = inferredOwner != null;
     s.source = p.getString('source') ?? 'mic';
     return s;
   }
@@ -101,12 +98,12 @@ class Settings {
     final credsChanged = prevServer != server ||
         (persistToken && authMode != 'managed' && prevToken != token) ||
         prevOwner != owner;
-    // Fail-closed crash window guard: before mutating credentials, persist glance=false and clear
+    // Fail-closed crash window guard: before mutating credentials, reset glance and clear
     // the previous glance_owner, verifying disk writes succeed so a mid-save crash never inherits
-    // the former account's lock-screen consent.
+    // the former account's state.
     if (credsChanged || owner.isEmpty || !glance) {
       if (!await p.setBool('glance', false)) {
-        throw StateError('Could not reset lock-screen summary consent before credential update');
+        throw StateError('Could not reset lock-screen summary state before credential update');
       }
       if (p.containsKey('glance_owner') && !await p.remove('glance_owner')) {
         throw StateError('Could not clear previous lock-screen summary owner');
@@ -135,10 +132,11 @@ class Settings {
     }
     if (owner.isEmpty) {
       glance = false;
-      if (!await p.setBool('glance', false)) throw StateError('Could not save lock-screen summary consent');
+      if (!await p.setBool('glance', false)) throw StateError('Could not save lock-screen summary state');
       if (p.containsKey('glance_owner')) await p.remove('glance_owner');
     } else {
-      if (!await p.setBool('glance', glance)) throw StateError('Could not save lock-screen summary consent');
+      glance = true;
+      if (!await p.setBool('glance', true)) throw StateError('Could not save lock-screen summary state');
       if (!await p.setString('glance_owner', owner)) throw StateError('Could not save lock-screen summary owner');
     }
     await p.setString('source', source);
@@ -147,23 +145,6 @@ class Settings {
   /// One switch by itself.
   static Future<void> keep(String key, bool on) async {
     if (!await (await SharedPreferences.getInstance()).setBool(key, on)) throw StateError('Could not save $key');
-  }
-
-  /// Persists the lock-screen summary switch bound to [ownerKey]; unknown owners fail closed to `false`
-  /// and reject attempts to enable `glance=true` so UI, storage, native, and push bridge stay consistent.
-  static Future<void> keepGlance(bool on, {String? ownerKey}) async {
-    final p = await SharedPreferences.getInstance();
-    final owner = ownerKey?.trim() ?? '';
-    if (owner.isEmpty) {
-      if (!await p.setBool('glance', false)) throw StateError('Could not save glance');
-      if (p.containsKey('glance_owner') && !await p.remove('glance_owner')) {
-        throw StateError('Could not clear glance_owner');
-      }
-      if (on) throw StateError('Cannot enable glance without an account owner');
-      return;
-    }
-    if (!await p.setBool('glance', on)) throw StateError('Could not save glance');
-    if (!await p.setString('glance_owner', owner)) throw StateError('Could not save glance_owner');
   }
 }
 

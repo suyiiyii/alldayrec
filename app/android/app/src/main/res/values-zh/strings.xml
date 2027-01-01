@@ -71,6 +71,13 @@
     <string name="talk_done">已生成纪要</string>
     <string name="talk_todos">%1$d 条待办</string>
     <string name="talk_summarizing">对话已结束 · 纪要生成中</string>
+    <string name="talk_generating">纪要生成中</string>
+    <string name="talk_updated_at">更新 %1$s</string>
+    <string name="recording_today_hm">录音中 · 今天已录 %1$d 小时 %2$d 分</string>
+    <string name="recording_today_m">录音中 · 今天已录 %1$d 分钟</string>
+    <string name="notice_public_recording">AllDayRec 正在录音</string>
+    <string name="notice_public_uploading">AllDayRec 正在上传</string>
+    <string name="notice_public_summary">有新对话内容</string>
     <string name="notice_paused_title">已暂停录音 · 还剩 %1$d 分钟</string>
     <string name="notice_battery_low">录音设备电量低 %1$s%%</string>
     <string name="notice_marked">已标记 %1$s</string>

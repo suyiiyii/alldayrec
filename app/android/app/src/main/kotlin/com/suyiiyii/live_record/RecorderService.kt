@@ -214,6 +214,103 @@ class RecorderService : Service() {
             return charge
         }
 
+        /** Idle recording title when nobody is speaking: shows today's recorded duration instead of "running silently". */
+        fun todayRecordingTitle(todayS: Int, str: (Int, Array<out Any?>) -> String): String {
+            val mins = maxOf(0, todayS) / 60
+            val h = mins / 60
+            val m = mins % 60
+            return if (h > 0) str(R.string.recording_today_hm, arrayOf(h, m))
+            else str(R.string.recording_today_m, arrayOf(m))
+        }
+
+        /** Pure status-line planner for idle recording, issues/backlog second line, and lock-screen public fallback. */
+        data class StatusDisplay(
+            val idleTitle: String,
+            val idleBody: String,
+            val issueLine: String?,
+            val uploadStalled: Boolean,
+            val publicTitle: String,
+            val publicBody: String,
+        )
+
+        fun buildStatusDisplay(
+            s: Map<String, Any?>,
+            now: Long = System.currentTimeMillis(),
+            str: (Int, Array<out Any?>) -> String,
+        ): StatusDisplay {
+            fun t(id: Int, vararg a: Any?) = str(id, a)
+            val running = s["running"] == true
+            val (noticeTitle, noticeBody) = notice(s, now, str)
+            val head = headline(s, now, str)
+            val noteMap = s["note"] as Map<*, *>?
+            val noteCode = noteMap?.get("code") as String?
+            val noteText = said(noteMap, str)
+            val errorText = (s["error"] as String?)?.let {
+                t(R.string.notice_recording_error, if (it == "storageFull") t(R.string.storage_full) else it)
+            }
+            val oldest = s["oldest"] as Long?
+            val phoneBacklog = oldest != null && now - oldest > BACKLOG_MS
+            val backlogText = if (phoneBacklog) t(R.string.notice_pending, s["pending"]) else null
+
+            val ble = s["source"] == "ble"
+            val connected = s["connected"] == true
+            val linkCode = (s["link"] as Map<*, *>?)?.get("code") as String?
+            val sync = s["sync"] as Map<*, *>? ?: emptyMap<String, Any?>()
+            val owedS = (sync["owed_s"] as Number?)?.toLong() ?: 0L
+            val totalKb = (sync["total_kb"] as Number?)?.toLong() ?: 0L
+            val phase = sync["phase"] as String?
+            val hasRecorderSync = owedS > 0L || totalKb > 0L || phase == "stuck" || phase == "wifi"
+            val disconnectedBle = running && ble && !connected
+            val beanIdle = running && ble && linkCode == "beanIdle"
+
+            val hw = (s["hw"] as Map<*, *>?).takeIf { connected || phase in setOf("catching", "wifi", "stuck") }
+            val cardIssue = cardLine(
+                (hw?.get("store") as Number?)?.toInt(),
+                (hw?.get("total_kb") as Number?)?.toLong(),
+                hw?.get("card") as String?,
+            )?.let { t(it) }
+            val batt = (hw?.get("battery") as Number?)?.toInt()
+            val mv = (hw?.get("mv") as Number?)?.toInt()
+            val chargeAnomaly = if (effectiveCharge(hw?.get("charge") as String?, batt, mv) == "usb_idle") {
+                t(R.string.charge_anomaly)
+            } else {
+                null
+            }
+
+            val uploadStalled = noteCode in setOf(
+                "uploadFailed", "uploadUnauthorized", "uploadRefused", "rejected", "endFailed", "archiveFailed",
+            ) || phoneBacklog
+
+            // Build concise issue line for the second line when a conversation summary is active.
+            val issues = LinkedHashSet<String>()
+            if (errorText != null) issues += errorText
+            if (head != null) issues += head
+            if (disconnectedBle || beanIdle || hasRecorderSync) issues += noticeTitle
+            if (noteText != null) issues += noteText
+            if (cardIssue != null) issues += cardIssue
+            if (chargeAnomaly != null) issues += chargeAnomaly
+            if (backlogText != null) issues += backlogText
+            val issueLine = issues.joinToString(" · ").ifBlank { null }
+
+            val todayS = (s["todayS"] as Number?)?.toInt() ?: 0
+            val (idleTitle, idleBody) = when {
+                !running -> noticeTitle to noticeBody
+                head != null -> head to noticeBody
+                disconnectedBle || beanIdle || hasRecorderSync -> noticeTitle to noticeBody
+                else -> todayRecordingTitle(todayS, str) to noticeBody
+            }
+
+            val publicTitle = if (running) t(R.string.notice_public_recording) else t(R.string.notice_public_uploading)
+            return StatusDisplay(
+                idleTitle = idleTitle,
+                idleBody = idleBody,
+                issueLine = issueLine,
+                uploadStalled = uploadStalled,
+                publicTitle = publicTitle,
+                publicBody = "",
+            )
+        }
+
         /** The notification for a status(): title and text, as the app's status sheet puts it (home.dart _bleBody). The BLE
          *  recorder's battery only while connected: the last read stays in hw after the link is gone. [str]: getString. */
         fun notice(s: Map<String, Any?>, now: Long = System.currentTimeMillis(), str: (Int, Array<out Any?>) -> String): Pair<String, String> {
@@ -284,7 +381,8 @@ class RecorderService : Service() {
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
             .createNotificationChannel(LiveSummaryNotificationPlanner.createSilentChannel(getString(R.string.recording_channel)))
         registerReceiver(screen, IntentFilter().apply { addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON) })
-        glance = RecordingAccount.prefs(this).getBoolean("glance", false)
+        val prefs = RecordingAccount.prefs(this)
+        glance = RecordingAccount.scope(this) != QueueIdentity.OFF && prefs.uploadTarget() != null
         glanceKnown = true
         DeviceLog.start(this, "录音服务启动")
         Thread {
@@ -510,29 +608,44 @@ class RecorderService : Service() {
 
     private fun activeLiveSummary(nowSec: Long): LiveSummaryPayload? {
         if (!glance) return null
-        LiveSummaryPayload.fromTalkJson(talk, nowSec)?.let { LiveSummaryStore.applyActive(it, nowSec) }
-        return LiveSummaryStore.current(nowSec)
+        return LiveSummaryStore.resolveTalkForDisplay(talk, nowSec, talkAt)
     }
 
     private fun shownNow(): Shown {
-        val s = status(RecordingAccount.chunks(this))
+        val prefs = RecordingAccount.prefs(this)
+        val s = status(RecordingAccount.chunks(this), prefs)
         val now = System.currentTimeMillis()
         val nowSec = now / 1000L
         val str = { id: Int, a: Array<out Any?> -> getString(id, *a) }
-        val (keepAliveTitle, keepAliveBody) = if (s["running"] == true) {
-            getString(R.string.keepalive_running) to ""
-        } else {
-            notice(s, now, str)
-        }
+        val display = buildStatusDisplay(s, now, str)
         val spec = LiveSummaryNotificationPlanner.build(
             payload = activeLiveSummary(nowSec),
             glanceEnabled = glance,
             nowSec = nowSec,
             sdkInt = android.os.Build.VERSION.SDK_INT,
-            keepAliveTitle = keepAliveTitle,
-            keepAliveBody = keepAliveBody,
+            keepAliveTitle = display.idleTitle,
+            keepAliveBody = display.idleBody,
             fallbackSummaryTitle = getString(R.string.live_summary_title),
             speakerCountText = { n -> getString(R.string.live_summary_speakers, n) },
+            issueLine = display.issueLine,
+            uploadStalled = display.uploadStalled,
+            publicTitle = display.publicTitle,
+            publicBody = display.publicBody,
+            goingFallbackTitle = { people, minutes ->
+                listOfNotNull(
+                    getString(R.string.talk_going),
+                    if (people > 0) getString(R.string.talk_people, people) else null,
+                    getString(R.string.talk_said, maxOf(1, minutes)),
+                ).joinToString(" · ")
+            },
+            generatingFallbackTitle = getString(R.string.talk_generating),
+            updatedAtText = { sec ->
+                if (sec > 0L) {
+                    getString(R.string.talk_updated_at, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(sec * 1000L)))
+                } else {
+                    null
+                }
+            },
         )
         val marked = markedAt.takeIf { now - it < 60_000 }?.let {
             getString(R.string.notice_marked, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(it)))
@@ -576,8 +689,9 @@ class RecorderService : Service() {
 
     private fun background() = synchronized(this) { shown = null; stopForeground(STOP_FOREGROUND_REMOVE) }
 
-    /** Silent foreground notification: minimal quiet keep-alive when no finalized summary is active;
-     *  renders title + speakers + 1-2 line summary (and Android 16+ Live Updates) strictly on demand. */
+    /** Silent foreground notification: shows ongoing conversation / AI summary when active, or recording duration
+     *  and device/upload status when idle. Conversation content uses VISIBILITY_PRIVATE with a conversation-free
+     *  publicVersion so the OS lock-screen privacy setting hides sensitive content automatically. */
     private fun notification(n: Shown): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -589,23 +703,37 @@ class RecorderService : Service() {
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val smallIcon = if (n.uploadingOnly) android.R.drawable.stat_sys_upload else android.R.drawable.ic_btn_speak_now
         val text = listOfNotNull(n.spec.body.ifBlank { null }, n.marked).joinToString("\n")
         return Notification.Builder(this, CHANNEL)
             .setContentTitle(n.spec.title)
             .setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
-            .setSmallIcon(if (n.uploadingOnly) android.R.drawable.stat_sys_upload else android.R.drawable.ic_btn_speak_now)
+            .setSmallIcon(smallIcon)
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setVisibility(n.spec.visibility)
             .apply {
+                if (n.spec.visibility == Notification.VISIBILITY_PRIVATE) {
+                    val publicNotif = Notification.Builder(this@RecorderService, CHANNEL)
+                        .setContentTitle(n.spec.publicTitle)
+                        .apply { if (n.spec.publicBody.isNotBlank()) setContentText(n.spec.publicBody) }
+                        .setSmallIcon(smallIcon)
+                        .setOngoing(true)
+                        .setOnlyAlertOnce(true)
+                        .build()
+                    setPublicVersion(publicNotif)
+                }
                 LiveSummaryNotificationPlanner.applyApi36LiveUpdate(
                     this,
                     promote = n.spec.promoteLiveUpdate,
                     shortCriticalText = n.spec.shortCriticalText,
                 )
-                if (!n.spec.active && n.pausable) {
+                if (n.pausable) {
                     addAction(action(if (n.paused) R.string.action_resume else R.string.action_pause, "pause", if (n.paused) 0 else PAUSE_S))
+                }
+                if (!n.uploadingOnly) {
                     addAction(action(R.string.action_mark, "mark", 0))
                 }
             }.build()

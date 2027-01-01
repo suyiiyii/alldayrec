@@ -155,4 +155,45 @@ class NoticeTest {
         assertEquals("not connected: the last read is stale", null,
             RecorderService.headline(s + ("hw" to mapOf("battery" to 15)) + ("connected" to false), now, zh))
     }
+
+    @Test fun statusDisplayIdleAndProblems() {
+        // Nobody speaking (mic, healthy): shows today's duration, never "静默运行中".
+        val idleZh = RecorderService.buildStatusDisplay(
+            mapOf("running" to true, "source" to "mic", "pending" to 0, "todayS" to (2 * 3600 + 15 * 60)),
+            now,
+            zh,
+        )
+        assertEquals("录音中 · 今天已录 2 小时 15 分", idleZh.idleTitle)
+        assertEquals("", idleZh.idleBody)
+        assertEquals(null, idleZh.issueLine)
+        assertEquals("AllDayRec 正在录音", idleZh.publicTitle)
+
+        val idleShortEn = RecorderService.buildStatusDisplay(
+            mapOf("running" to true, "source" to "mic", "pending" to 0, "todayS" to 480),
+            now,
+            en,
+        )
+        assertEquals("Recording · 8 min today", idleShortEn.idleTitle)
+        assertEquals("AllDayRec is recording", idleShortEn.publicTitle)
+
+        // Device disconnected: clearly states disconnection both when idle and as issueLine.
+        val away = RecorderService.buildStatusDisplay(
+            mapOf("running" to true, "source" to "ble", "connected" to false, "link" to say("away", "lastSeen" to null), "pending" to 0, "todayS" to 600),
+            now,
+            zh,
+        )
+        assertTrue(away.idleTitle.contains("不在附近"))
+        assertTrue(away.issueLine!!.contains("不在附近"))
+
+        // Upload failure + backlog: issueLine carries both and uploadStalled is true.
+        val failing = RecorderService.buildStatusDisplay(
+            mapOf("running" to true, "source" to "mic", "pending" to 15, "oldest" to now - 300_000,
+                "note" to say("uploadFailed", "detail" to "HTTP 502"), "todayS" to 900),
+            now,
+            zh,
+        )
+        assertTrue(failing.uploadStalled)
+        assertTrue(failing.issueLine!!.contains("上传失败 HTTP 502"))
+        assertTrue(failing.issueLine.contains("待传 15 块"))
+    }
 }

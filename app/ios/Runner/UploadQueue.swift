@@ -65,9 +65,14 @@ final class UploadQueue {
     return server == active.server
   }
 
-  /// An upload-only managed session cannot read a topic, even before Flutter syncs.
+  /// An upload-only managed session cannot read a topic, even before Flutter syncs or when accountId is absent.
+  /// Upgrade fail-closed: legacy prefs with `glancePollTalk=true` but no `managedAuth` key stay disabled until rebound.
   var glanceQuery: String {
-    accountId == nil && prefs.bool(forKey: "glance") && prefs.bool(forKey: "glancePollTalk") ? "&glance=1" : ""
+    accountId == nil
+      && prefs.object(forKey: "managedAuth") != nil
+      && !prefs.bool(forKey: "managedAuth")
+      && prefs.bool(forKey: "glance")
+      && prefs.bool(forKey: "glancePollTalk") ? "&glance=1" : ""
   }
 
   var hasBacklog: Bool {

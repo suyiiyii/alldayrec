@@ -15,18 +15,8 @@ import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/settings.dart';
 import 'package:live_record/settings_page.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-// ignore: depend_on_referenced_packages
-import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 const channel = MethodChannel('live_record/recorder');
-
-/// A disk that does not take the switches' writes.
-class _FullDisk extends InMemorySharedPreferencesStore {
-  _FullDisk(super.data) : super.withData();
-  @override
-  Future<bool> setValue(String valueType, String key, Object value) async =>
-      !key.endsWith('glance') && !key.endsWith('archive') && await super.setValue(valueType, key, value);
-}
 
 void main() {
   late List<MethodCall> calls;
@@ -65,38 +55,16 @@ void main() {
 
   Object? idle(MethodCall call) => call.method == 'status' ? <String, Object>{} : null;
   List<Object?> glances() => [for (final c in calls) if (c.method == 'glance') (c.arguments as Map)['on']];
-  bool shown(WidgetTester tester, String key) => tester.widget<SwitchListTile>(find.byKey(Key(key))).value;
   const signedIn = {'server': 'http://127.0.0.1:1', 'token': 'test'};
 
-  testWidgets('the lock screen switch is kept and told to the native side, on, off and on', (tester) async {
-    SharedPreferences.setMockInitialValues(signedIn);
+  testWidgets('lock screen display has no toggle switch and defaults on even after upgrading from off', (tester) async {
+    SharedPreferences.setMockInitialValues({...signedIn, 'glance': false});
     native = idle;
     await open(tester, ['Me', 'Settings']);
-    calls.clear();
-    final kept = <bool?>[];
-    for (var i = 0; i < 3; i++) {
-      await tester.tap(find.byKey(const Key('lock_screen_talk_switch')));
-      await tester.pumpAndSettle();
-      kept.add((await SharedPreferences.getInstance()).getBool('glance'));
-    }
-    expect(glances(), [true, false, true]);
-    expect(kept, [true, false, true]);
-    expect(shown(tester, 'lock_screen_talk_switch'), isTrue);
-    expect(find.byType(SnackBar), findsNothing);
-    await close(tester);
-  });
-
-  testWidgets('a native side that refuses the lock screen switch: it goes back everywhere and says so', (tester) async {
-    SharedPreferences.setMockInitialValues(signedIn);
-    native = (call) => call.method == 'glance' && (call.arguments as Map)['on'] == true ? throw PlatformException(code: 'x') : idle(call);
-    await open(tester, ['Me', 'Settings']);
-    calls.clear();
-    await tester.tap(find.byKey(const Key('lock_screen_talk_switch')));
-    await tester.pumpAndSettle();
-    expect(glances(), [true, false]);
-    expect((await SharedPreferences.getInstance()).getBool('glance'), isFalse);
-    expect(shown(tester, 'lock_screen_talk_switch'), isFalse);
-    expect(find.textContaining("Couldn't save"), findsOneWidget);
+    expect(find.byKey(const Key('lock_screen_talk_switch')), findsNothing);
+    expect(find.byKey(const Key('lock_screen_talk_info')), findsOneWidget);
+    expect(find.textContaining('by default'), findsOneWidget);
+    expect(glances(), [true]);
     await close(tester);
   });
 
@@ -127,21 +95,6 @@ void main() {
     await close(tester);
   });
 
-  testWidgets('lock screen: a switch that cannot be written goes back and says so', (tester) async {
-    const key = 'lock_screen_talk_switch';
-    SharedPreferences.setMockInitialValues({});
-    SharedPreferencesStorePlatform.instance = _FullDisk({for (final e in signedIn.entries) 'flutter.${e.key}': e.value});
-    native = idle;
-    await open(tester, ['Me', 'Settings']);
-    calls.clear();
-    await tester.tap(find.byKey(Key(key)));
-    await tester.pumpAndSettle();
-    expect(shown(tester, key), false);
-    expect(glances(), isNot(contains(true)));
-    expect(find.textContaining("Couldn't save"), findsOneWidget);
-    await close(tester);
-  });
-
   testWidgets('one of the two server settings missing: only that one is asked for again', (tester) async {
     tester.view.physicalSize = const Size(390, 2400);
     tester.view.devicePixelRatio = 1;
@@ -160,7 +113,7 @@ void main() {
         home: Scaffold(body: SettingsPage(
             version: '1', onCheckUpdate: () {}, onWeb: (_, _) {},
             settings: Settings()..server = 'https://example.invalid'..token = 'test',
-            adapter: SelfHostedAuthAdapter(), onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: api))));
+            adapter: SelfHostedAuthAdapter(), onLanguage: (_) {}, privacyApi: api))));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('clear_voiceprints_tile')), findsOneWidget);
     expect(find.byKey(const Key('data_unavailable')), findsOneWidget);
@@ -190,7 +143,7 @@ void main() {
         home: Scaffold(body: SettingsPage(
             version: '1', onCheckUpdate: () {}, onWeb: (_, _) {},
             settings: Settings()..server = 'https://example.invalid'..token = 'test',
-            adapter: SelfHostedAuthAdapter(), onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: api))));
+            adapter: SelfHostedAuthAdapter(), onLanguage: (_) {}, privacyApi: api))));
     await tester.pumpAndSettle();
     bool on(String chip) => tester.widget<ChoiceChip>(find.byKey(Key('retention_chip_$chip'))).selected;
     // The server dropped 180 days from its allowed set, but the saved value still applies.

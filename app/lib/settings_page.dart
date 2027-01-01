@@ -24,7 +24,6 @@ class SettingsPage extends StatefulWidget {
   final AccountAuthAdapter adapter;
   final AccountPrivacyApi privacyApi;
   final String version;
-  final Future<void> Function(bool on) onLockScreenTalk;  // the same
   final ValueChanged<String> onLanguage;
   final VoidCallback onCheckUpdate;
   final void Function(String title, String path) onWeb;  // opens a page of the server
@@ -34,7 +33,6 @@ class SettingsPage extends StatefulWidget {
     required this.settings,
     required this.adapter,
     required this.version,
-    required this.onLockScreenTalk,
     required this.onLanguage,
     required this.onCheckUpdate,
     required this.onWeb,
@@ -52,8 +50,6 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  late bool glance = widget.settings.glance;
-  bool _glanceBusy = false;
   String? _language;
   bool _languageBusy = false;
   bool _loading = true;  // the two the server keeps
@@ -98,23 +94,6 @@ class _SettingsPageState extends State<SettingsPage> {
       _retention ??= results[0] as AudioRetentionState?;
       _voiceprintsSupported |= results[1] == true;
     });
-  }
-
-  Future<void> _setGlance(bool on) async {
-    final failed = AppLocalizations.of(context).settingNotSaved, messenger = ScaffoldMessenger.of(context);
-    setState(() {
-      glance = on;
-      _glanceBusy = true;
-    });
-    try {
-      await widget.onLockScreenTalk(on);
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => glance = !on);
-      messenger.showSnackBar(SnackBar(content: Text(failed), behavior: SnackBarBehavior.floating));
-    } finally {
-      if (mounted) setState(() => _glanceBusy = false);
-    }
   }
 
   Future<void> _selectRetention(int? days) async {
@@ -225,7 +204,7 @@ class _SettingsPageState extends State<SettingsPage> {
         if (native('copies')) RecordingCopiesTile(title: name('copies', l.keepRecordings))
         else replacement('copies', l.keepRecordings),
       ]),
-      if (['language', 'lock_screen_talk', 'terms', 'connect_ai'].any(shown)) groupCard(context, l.summariesAndAi, [
+      if (['language', 'terms', 'connect_ai'].any(shown)) groupCard(context, l.summariesAndAi, [
         if (shown('language') && !native('language')) replacement('language', l.pageLanguage),
         if (native('language')) Padding(
           key: const Key('page_language_tile'),
@@ -250,13 +229,10 @@ class _SettingsPageState extends State<SettingsPage> {
               TextButton.icon(onPressed: _changeLanguage, icon: const Icon(Icons.refresh), label: Text(l.retryLanguage)),
           ]),
         ),
-        if (shown('lock_screen_talk') && !native('lock_screen_talk')) replacement('lock_screen_talk', l.lockScreenTalk),
-        if (native('lock_screen_talk')) SwitchListTile(
-          key: const Key('lock_screen_talk_switch'),
-          title: Text(name('lock_screen_talk', l.lockScreenTalk)),
+        ListTile(
+          key: const Key('lock_screen_talk_info'),
+          title: Text(l.lockScreenTalk),
           subtitle: Text(l.lockScreenTalkHelp),
-          value: glance,
-          onChanged: _glanceBusy ? null : _setGlance,
         ),
         if (shown('terms') && !native('terms')) replacement('terms', l.terms),
         if (native('terms')) web(name('terms', l.terms), '/terms', l.termsSub),

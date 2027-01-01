@@ -450,7 +450,6 @@ void main() {
               ..server = server
               ..token = 'a',
             adapter: SelfHostedAuthAdapter(),
-            onLockScreenTalk: (_) async {},
             onLanguage: (_) {},
             privacyApi: api,
             layout: layout,

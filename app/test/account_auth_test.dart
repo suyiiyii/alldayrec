@@ -197,6 +197,33 @@ void main() {
     expect((calls.last.arguments as Map)['uploadToken'], 'up-1');
     expect((calls.last.arguments as Map)['accountId'], 'user-1');
 
+    // P1-2: Managed account missing accountId must still pass pollTalk=false even if caller asks for pollTalk=true.
+    await Recorder.start(
+      server: 'https://cloud.example.invalid',
+      token: 'jwt-1',
+      uploadToken: 'up-1',
+      accountId: null,
+      pollTalk: true,
+      device: 'TestPhone',
+      source: 'mic',
+      slices: defaultSlices,
+    );
+    expect((calls.last.arguments as Map)['pollTalk'], isFalse);
+    expect((calls.last.arguments as Map)['uploadToken'], 'up-1');
+    expect((calls.last.arguments as Map).containsKey('accountId'), isFalse);
+
+    // Explicit self-hosted start passes pollTalk=true.
+    await Recorder.start(
+      server: 'https://self.example.invalid',
+      token: 'static-tok',
+      pollTalk: true,
+      device: 'TestPhone',
+      source: 'mic',
+      slices: defaultSlices,
+    );
+    expect((calls.last.arguments as Map)['pollTalk'], isTrue);
+    expect((calls.last.arguments as Map).containsKey('uploadToken'), isFalse);
+
     // Settings.save(persistToken: false) removes plain SharedPreferences token.
     SharedPreferences.setMockInitialValues({'server': 'https://old.example.invalid', 'token': 'plain-1'});
     final s = Settings()
@@ -287,7 +314,6 @@ void main() {
     final clears = <(bool, int)>[];  // what the provider's section hears, and the requests made by then
     final adapter = SelfHostedAuthAdapter(), busy = adapter.consentBusy;
     busy.addListener(() => clears.add((busy.value, deleteCalled)));
-    final lockScreen = <bool>[];
     final languages = <String>[];
     final pages = <(String, String)>[];
     var reject = true;
@@ -350,7 +376,6 @@ void main() {
           onWeb: (title, path) => pages.add((title, path)),
           privacyExtra: const Text('region', key: Key('extra')),
           adapter: adapter,
-          onLockScreenTalk: (on) async => lockScreen.add(on),
           onLanguage: languages.add,
           privacyApi: api,
         ),
@@ -412,9 +437,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(deleteCalled, 3);
     expect(tester.widget<ListTile>(clear).onTap, isNotNull);
-    await tester.tap(find.byKey(const Key('lock_screen_talk_switch')));
-    await tester.pumpAndSettle();
-    expect(lockScreen, [true]);
+    expect(find.byKey(const Key('lock_screen_talk_switch')), findsNothing);
+    expect(find.byKey(const Key('lock_screen_talk_info')), findsOneWidget);
     bool selected(String label) => tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, label)).selected;
     expect(selected('English'), isTrue);
     await tester.tap(find.text('中文'));
@@ -443,13 +467,14 @@ void main() {
       home: Scaffold(
         body: SettingsPage(key: const ValueKey('old_server'), settings: settings, adapter: SelfHostedAuthAdapter(),
             version: '1', onCheckUpdate: () {}, onWeb: (_, _) {},
-            onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: oldApi),
+            onLanguage: (_) {}, privacyApi: oldApi),
       ),
     ));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('data_unavailable')), findsOneWidget);
     expect(find.byKey(const Key('clear_voiceprints_tile')), findsNothing);
-    expect(find.byKey(const Key('lock_screen_talk_switch')), findsOneWidget);
+    expect(find.byKey(const Key('lock_screen_talk_switch')), findsNothing);
+    expect(find.byKey(const Key('lock_screen_talk_info')), findsOneWidget);
   });
 
   testWidgets('Me shows the managed account; its page has the adapter slots, sign-out and account deletion one tap away', (tester) async {
@@ -560,7 +585,7 @@ void main() {
     expect(prefs.getString('server'), 'https://old-selfhosted.example.invalid');
     expect(prefs.getString('token'), 'old-key');
     // The native process could still point at a previous account after a killed settings save.
-    expect(accountCalls.single, {'server': 'https://old-selfhosted.example.invalid', 'token': 'old-key'});
+    expect(accountCalls.single, {'server': 'https://old-selfhosted.example.invalid', 'token': 'old-key', 'pollTalk': true});
 
     // Me tab shows the existing self-hosted server's host; its page offers the managed account.
     await tester.tap(find.widgetWithText(NavigationDestination, 'Me'));
@@ -660,7 +685,7 @@ void main() {
     expect(find.text('Connect to a server'), findsOneWidget);
     expect(find.byKey(const Key('empty_switch_to_managed_button')), findsNothing);
     // the native side leaves the old account's queue instead of uploading to it
-    expect(accountCalls.single, {'server': '', 'token': ''});
+    expect(accountCalls.single, {'server': '', 'token': '', 'pollTalk': false});
 
     // someone without a server gets a way on
     for (final link in ['View demo', 'Setup guide']) {

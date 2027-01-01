@@ -20,6 +20,7 @@ from alldayrec import gain
 from alldayrec import infer
 from alldayrec import live
 from alldayrec import perf
+from alldayrec import push_dispatch
 from alldayrec import qwen_stream
 from alldayrec import summary
 from alldayrec import tenant
@@ -125,6 +126,65 @@ def present(st, o: dict, gap: float) -> bool:
     edge = st.edge_end
     return bool(edge) and (dt.datetime.now() - edge).total_seconds() <= LIVE_AUDIO_S and \
         (edge - dt.datetime.fromisoformat(o["end"])).total_seconds() <= gap
+
+
+def select_live_base(st, o: dict, *, watched: bool) -> dict | None:
+    """Choose the reusable live-analysis context for `o`.
+
+    - Watched `/live` pages reuse `st.live` when it overlaps `o`.
+    - Notification / glance-only analysis strictly uses finalized-only context (`st.final_live`, or
+      `st.live` only when `not st.live.get("drafted")`) so `/live` draft history and draft `fed_to`
+      cursors never leak into notifications or skip same-timestamp finalized corrections.
+    """
+    if watched:
+        base = st.live
+    else:
+        flv = getattr(st, "final_live", None)
+        base = flv if (flv and not flv.get("drafted")) else (st.live if st.live and not st.live.get("drafted") else None)
+    return base if (base and overlaps(base, o)) else None
+
+
+def live_analysis_due(
+    *,
+    now: float,
+    watch_until: float,
+    glance_until: float,
+    live_failed: float,
+    wake_at: float,
+    st,
+    open_view_fn,
+    final_open_view_fn,
+    gap: float,
+    min_speech_s: float | None = None,
+    live_every_s: int | None = None,
+    glance_every_s: int | None = None,
+    push_enabled: bool | None = None,
+) -> bool:
+    """Pure cadence check for live analysis: watched pages use open_view() at LIVE_EVERY_S;
+    glance-only updates require GLANCE_EVERY_S > 0, use finalized sentences only (final_open_view_fn)
+    and an isolated finalized live state (st.final_live), and run at GLANCE_EVERY_S (default 300 s)."""
+    watched = now <= watch_until
+    g_every = GLANCE_EVERY_S if glance_every_s is None else glance_every_s
+    l_every = LIVE_EVERY_S if live_every_s is None else live_every_s
+    min_s = summary.MIN_SPEECH_S if min_speech_s is None else min_speech_s
+    has_push = (
+        not isinstance(push_dispatch.get_push_dispatcher(), push_dispatch.NoopPushDispatcher)
+        if push_enabled is None
+        else push_enabled
+    )
+    glance_on = g_every > 0 and (now <= glance_until or has_push)
+    if not (watched or glance_on) or now - live_failed < 120:
+        return False
+    o = open_view_fn() if watched else final_open_view_fn()
+    if not o or o["speech_s"] < min_s or not present(st, o, gap):
+        return False
+    lv = select_live_base(st, o, watched=watched)
+    if not lv:
+        return True
+    grown = o["speech_s"] - lv["speech_s"]
+    if watched:
+        return grown >= l_every or (grown > 0 and wake_at > lv["wall"])
+    return grown >= g_every
 
 
 def seg_embs(device: str, segs: list[dict], vs: list, at) -> list[tuple]:
@@ -276,6 +336,18 @@ async def pipeline(device: str):
             if cur["music"]:
                 s["music"] = cur["music"]
 
+    def final_open_view() -> dict | None:
+        """The open conversation from finalized sentences only: used when live analysis runs for notifications
+        without a live page watching, so draft ASR is neither started nor consumed."""
+        sync_open_sentences()
+        o = grouper.open
+        if not o or not o["sentences"]:
+            return None
+        rows = list(o["sentences"])
+        said = {r["speaker"] for r in rows if r.get("speaker") and r["speaker"] not in IGNORE}
+        return {"start": o["start"], "end": max(r["end"] for r in rows),
+                "sentences": rows, "speech_s": o["speech_s"], "people": len(said)}
+
     def open_view() -> dict | None:
         """The conversation going on now as the pages and the live analysis see it: the open conversation's final rows
         and the drafts after the finalized time; drafts alone start one before any final row has come."""
@@ -300,6 +372,11 @@ async def pipeline(device: str):
 
     if (lv := db.kv(f"live:{device}")) and "messages" in lv and (v := open_view()) and overlaps(lv, v):
         st.live = lv
+        if not lv.get("drafted"):
+            st.final_live = lv
+    if st.final_live is None and (flv := db.kv(f"final_live:{device}")) and "messages" in flv and not flv.get("drafted"):
+        if (fv := final_open_view()) and overlaps(flv, fv):
+            st.final_live = flv
     show_open()
     if grouper.open:
         log.info("%s continuing the open conversation from %s", device, grouper.open["start"])
@@ -355,6 +432,7 @@ async def pipeline(device: str):
         rest) replace [lo, hi), closed conversations (with the live analysis that overlaps one), the finalized time,
         the open conversation. Coverage belongs only to this device."""
         lv = st.live
+        flv = st.final_live
         enqueued = 0
         with db.tx() as t:
             if voice_stamp is not None and voice_stamp != voiceprints.matching_stamp():
@@ -403,6 +481,10 @@ async def pipeline(device: str):
                     db.put_timeline(rec["id"], lv, t)
                     rec["via_live"] = True  # its agent writes the final summary
                     attached = True
+                elif flv and overlaps(flv, rec):
+                    db.put_timeline(rec["id"], flv, t)
+                    rec["via_live"] = True
+                    attached = True
                 queue_summary(rec, reason="closed")
             # The first upload after days offline may take this ordinary path, without a late span.
             # A midnight-spanning peer can move the day's single observation to the preceding day.
@@ -422,6 +504,11 @@ async def pipeline(device: str):
             live_ends = bool(lv) and (attached or open_view() is None)
             if live_ends:
                 db.put_kv(f"live:{device}", None, t)
+            final_live_ends = bool(flv) and (
+                any(overlaps(flv, rec) for rec in recs) or final_open_view() is None
+            )
+            if final_live_ends:
+                db.put_kv(f"final_live:{device}", None, t)
         if enqueued:
             voiceprint_backfill.notify()
         if hi:
@@ -454,31 +541,33 @@ async def pipeline(device: str):
             for ended_sid in ended_sessions:
                 voiceprint_backfill.on_session_closed(device, ended_sid)
         show_open()
+        if final_live_ends:
+            st.final_live = None
         if live_ends:
             st.live = None
             await ws.broadcast({"type": "live", "device": device, "live": None})
 
     def live_due() -> bool:
-        """A page is in front (or a phone's lock screen shows the conversation: glance_until), the conversation going on
-        has a minute of speech and is the present, and LIVE_EVERY_S of new speech came (GLANCE_EVERY_S for the lock
-        screen alone; or any, when a page just came to the front)."""
-        o, lv, now = open_view(), st.live, time.time()
-        watched = now <= T().watch_until
-        if not o or o["speech_s"] < summary.MIN_SPEECH_S or not (watched or now <= T().glance_until) \
-                or now - live_failed < 120 or not present(st, o, grouper.gap):
-            return False
-        if not lv or not overlaps(lv, o):
-            return True
-        grown = o["speech_s"] - lv["speech_s"]
-        return grown >= (LIVE_EVERY_S if watched else GLANCE_EVERY_S) or (grown > 0 and T().wake_at > lv["wall"])
+        return live_analysis_due(
+            now=time.time(),
+            watch_until=T().watch_until,
+            glance_until=T().glance_until,
+            live_failed=live_failed,
+            wake_at=T().wake_at,
+            st=st,
+            open_view_fn=open_view,
+            final_open_view_fn=final_open_view,
+            gap=grouper.gap,
+        )
 
     async def live_update(asked: bool = False):
         nonlocal live_failed
-        o = open_view()
+        watched = asked or time.time() <= T().watch_until
+        o = open_view() if watched else final_open_view()
         if o is None:  # it closed between the start and now
             return
-        if st.live and overlaps(st.live, o):
-            lv = st.live
+        if base := select_live_base(st, o, watched=watched):
+            lv = base
         else:
             clock = account_time.clock()
             lo = clock.boundary(clock.day(o["start"]))
@@ -493,10 +582,18 @@ async def pipeline(device: str):
             return
         res.update(speech_s=speech, wall=time.time(), at=dt.datetime.now().isoformat(timespec="seconds"),
                    upto=rows[-1]["start"], sentences=len(rows), asked=lv.get("asked") or asked)
+        is_finalized_only = not res.get("drafted")
+        if is_finalized_only and (fv := final_open_view()) and overlaps(res, fv):
+            st.final_live = res
+            db.put_kv(f"final_live:{device}", res)
+            has_push = not isinstance(push_dispatch.get_push_dispatcher(), push_dispatch.NoopPushDispatcher)
+            if GLANCE_EVERY_S > 0 and (time.time() <= T().glance_until or has_push):
+                await push_dispatch.emit_for_ongoing(fv, res, device=device, lang=T().lang)
         if (v := open_view()) and overlaps(res, v):
-            st.live = res
-            db.put_kv(f"live:{device}", res)
-            await ws.broadcast({"type": "live", "device": device, "live": live.public(res)})
+            if watched or st.live is None or not st.live.get("drafted"):
+                st.live = res
+                db.put_kv(f"live:{device}", res)
+                await ws.broadcast({"type": "live", "device": device, "live": live.public(res)})
         elif r := db.conn().execute("SELECT id FROM conversations WHERE device = ? AND start <= ? AND end >= ? ORDER BY start DESC",
                                     (device, res["upto"], res["start"])).fetchone():
             db.put_timeline(r[0], res)  # it closed while the call ran

@@ -122,7 +122,7 @@ void main() {
       await tester.tap(find.text('Connect'));
       await tester.pumpAndSettle();
       expect(find.byType(NavigationBar), findsOneWidget);
-      expect((await SharedPreferences.getInstance()).getBool('glance'), isFalse);
+      expect((await SharedPreferences.getInstance()).getBool('glance'), isTrue);
       expect(
         (await SharedPreferences.getInstance()).getString('server'),
         'http://localhost:8770',

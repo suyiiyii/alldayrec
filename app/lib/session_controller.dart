@@ -64,7 +64,8 @@ class SessionController {
       }
       return;
     }
-    await Recorder.account(server, token, uploadToken: config.uploadToken, accountId: accountId);
+    final selfHosted = config.authMode != AuthMode.managed.name && config.uploadToken.trim().isEmpty;
+    await Recorder.account(server, token, uploadToken: config.uploadToken, accountId: accountId, pollTalk: selfHosted);
   }
 
   int? _offlineGeneration;
