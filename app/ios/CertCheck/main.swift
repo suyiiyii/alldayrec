@@ -1,4 +1,4 @@
-// From app/, on macOS: swiftc ios/Runner/RecorderAuth.swift ios/Runner/TenantCertAuth.swift ios/CertCheck/FakeBoard.swift
+// From app/, on macOS: swiftc ios/Runner/TenantCertAuth.swift ios/CertCheck/FakeBoard.swift
 // "$PWD/ios/CertCheck/main.swift" -o <binary>. The shared vectors of docs/PROTOCOLS.md section 9, then whole rounds
 // against a fake recorder with the server out of reach. CryptoKit's Ed25519 signatures differ from run to run: the
 // phone's are verified, every other byte is compared.

@@ -76,5 +76,5 @@ jobs:
       - run: swiftc -o "$RUNNER_TEMP/uploadcheck" ios/Runner/UploadQueue.swift ios/Runner/Store.swift "$PWD/ios/UploadCheck/main.swift" && "$RUNNER_TEMP/uploadcheck"
       - run: swiftc -o "$RUNNER_TEMP/beancheck" ios/Runner/Bean.swift ios/Runner/BeanSync.swift ios/Runner/Store.swift "$PWD/ios/BeanCheck/main.swift" && "$RUNNER_TEMP/beancheck"
       # tenant certificates (TenantCertAuth.swift) against the shared vectors and a fake recorder, then the ownership client
-      - run: swiftc -o "$RUNNER_TEMP/certcheck" ios/Runner/RecorderAuth.swift ios/Runner/TenantCertAuth.swift ios/CertCheck/FakeBoard.swift "$PWD/ios/CertCheck/main.swift" && "$RUNNER_TEMP/certcheck"
+      - run: swiftc -o "$RUNNER_TEMP/certcheck" ios/Runner/TenantCertAuth.swift ios/CertCheck/FakeBoard.swift "$PWD/ios/CertCheck/main.swift" && "$RUNNER_TEMP/certcheck"
       - run: python3 ios/OwnershipClientCheck/check.py

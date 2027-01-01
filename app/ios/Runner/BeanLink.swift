@@ -66,7 +66,6 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
   private func checkAccess() throws {
     guard on, let a = access, a.valid, !a.committed || a.active else { throw BeanSync.Gone() }
-    if a.committed && a.due { try a.next(clear: false); try a.commit() }
   }
   /// Wi-Fi fast transfer asked for (Recorder's beanWifi, the device page): BeanSync's next pass takes it
   @Shared var wifiWanted = false { didSet { if wifiWanted { slowWake.signal() } } }
@@ -361,8 +360,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     let a: Ownership
     if let trialAccess { a = trialAccess }
     else {
-      let seen = try Ownership.scan(name, found.identifier.uuidString)
-      a = try Ownership(prefs, name, seen.address, seen.flags)
+      a = try Ownership(prefs, name, found.identifier.uuidString, advFlags)
       try a.open()
     }
     defer { if trialAccess == nil { a.close() }; access = nil }
@@ -422,8 +420,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     }
     if mtu < 78 { throw Bean.Fail("MTU \(mtu): too small for the key exchange") }
     try step("services", "订阅通知") { if !q.sync(execute: { n.isNotifying }) { _ = try op("subscribe") { p.setNotifyValue(true, for: n) } } }
-    let k = a.generation.isEmpty ? "beanSince:" + name : "floor:" + a.generation
-    let since = (prefs.object(forKey: k) as? NSNumber)?.int64Value ?? Recorder.now()
+    let since = (prefs.object(forKey: "beanSince:" + name) as? NSNumber)?.int64Value ?? Recorder.now()
     try sync.session(since: since, steps: "\(steps)（MTU \(mtu)）") {
       try a.commit()
       if self.trialAccess != nil { return false }
@@ -449,7 +446,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
       guard on, access?.valid == true, pending === o else { abort(); return }
       start()
     }
-    guard o.sem.wait(timeout: .now() + min(access?.left ?? 0, timeout)) == .success else {
+    guard o.sem.wait(timeout: .now() + timeout) == .success else {
       q.sync { if pending === o { pending = nil } }  // a late callback must not complete the next operation
       throw Bean.Fail("\(what): no answer in \(Int(timeout)) s")
     }
@@ -565,7 +562,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     log("bean_wifi_ble", text, "warn", fields, nil)
   }
   func refused() -> Set<Int64> { Set((prefs.stringArray(forKey: "refused:\(name)") ?? []).compactMap { Int64($0) }) }
-  func coverage(_ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])? { sender?.coverage(name, since, until).map { (max(access?.floor ?? 0, $0.0), $0.1) } }
+  func coverage(_ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])? { sender?.coverage(name, since, until) }
   /// A Bluetooth headset shares the phone's radio (BluetoothHFP: AirPods in call mode), as may a call or a recording
   /// (category PlayAndRecord: this app's voice question too), and Wi-Fi; power, and whether the app is in front.
   func phoneState() -> [String: Any] {
