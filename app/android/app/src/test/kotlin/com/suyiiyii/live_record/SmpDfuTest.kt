@@ -1142,6 +1142,15 @@ class SmpDfuTest {
         val badJsonZip = makeZip(mapOf("manifest.json" to "{not-json".toByteArray()))
         assertEquals("zip" to false, tryLegacyFlow(badJsonZip))
 
+        val nullTransportZip = makeZip(
+            mapOf(
+                "manifest.json" to """{"transport":null,"manifest":{"application":{"bin_file":"zephyr.bin","dat_file":"zephyr.dat"}}}""".toByteArray(),
+                "zephyr.bin" to byteArrayOf(0x00, 0x20, 0x00, 0x20),
+                "zephyr.dat" to byteArrayOf(0x10, 0x20),
+            ),
+        )
+        assertEquals("zip" to false, tryLegacyFlow(nullTransportZip))
+
         val missingAppZip = makeZip(mapOf("manifest.json" to """{"manifest":{}}""".toByteArray()))
         assertEquals("zip" to false, tryLegacyFlow(missingAppZip))
 

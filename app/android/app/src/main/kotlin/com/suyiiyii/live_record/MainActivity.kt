@@ -709,9 +709,9 @@ class MainActivity : FlutterActivity() {
                             }
                             return@setMethodCallHandler
                         }
+                        val session = RecordingAccount.epoch(this)
                         if (!Ownership.takeDfu()) result.error("permission_denied", null, null)
                         else {
-                            val session = RecordingAccount.epoch(this)
                             try {
                                 SmpDfu.launchWithOwnershipHandoff(
                                     setState = { Dfu.state = it },
@@ -744,9 +744,9 @@ class MainActivity : FlutterActivity() {
                             }
                             return@setMethodCallHandler
                         }
+                        val session = RecordingAccount.epoch(this)
                         if (!Ownership.takeDfu()) result.error("permission_denied", null, null)
                         else {  // refusal() and positive legacy ZIP validation passed
-                            val session = RecordingAccount.epoch(this)
                             try {
                                 SmpDfu.launchWithOwnershipHandoff(
                                     setState = { Dfu.state = it },

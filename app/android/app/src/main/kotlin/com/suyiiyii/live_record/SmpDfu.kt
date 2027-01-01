@@ -931,9 +931,11 @@ object SmpDfu {
             throw SmpException("zip", "Invalid legacy DFU manifest.json: ${e.message}")
         }
 
-        if (manifest.has("transport") && !manifest.isNull("transport")) {
-            val mTransport = manifest.opt("transport") as? String
-                ?: throw SmpException("zip", "Legacy DFU manifest transport must be a string")
+        if (manifest.has("transport")) {
+            val mTransport = if (manifest.isNull("transport")) null else manifest.opt("transport") as? String
+            if (mTransport == null) {
+                throw SmpException("zip", "Legacy DFU manifest transport must be a string")
+            }
             if (mTransport != TRANSPORT_LEGACY) {
                 throw SmpException(
                     "transportMismatch",
