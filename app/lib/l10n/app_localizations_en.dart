@@ -936,11 +936,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get copiesAfterAck =>
-      'Time starts when your server confirms receipt. Pending recordings stay on this phone.';
+      'This only controls extra copies of uploaded recordings on this phone. Recordings saved on your server are not affected. Time starts when your server confirms receipt. Pending recordings stay on this phone.';
 
   @override
   String get copiesUpgrade =>
-      'Choose how long to keep recordings. With 3 or 30 days, existing copies also expire from today. Pending uploads are safe.';
+      'This only controls extra copies of uploaded recordings on this phone. Recordings saved on your server are not affected. Choose how long to keep the copies. With 3 or 30 days, existing copies also expire from today. Pending uploads are safe.';
 
   @override
   String get copiesPick => 'Choose a folder';
@@ -962,7 +962,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get copiesConfirmRemoval =>
-      'Only these temporary copies will be removed. Your server already has them. Pending uploads will stay on this phone.';
+      'Only temporary copies on this phone will be removed. Your server already has these recordings and is not affected. Pending uploads will stay on this phone.';
 
   @override
   String get copiesRetryLocal =>
@@ -974,7 +974,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get copiesRetryOff =>
-      'Keeping copies is off. Retry to remove only the temporary copies already received by your server.';
+      'Keeping copies is off. Retry to remove temporary copies from this phone. Your server already has these recordings.';
 
   @override
   String get copiesRemoveTitle => 'Remove temporary copies?';
@@ -1002,7 +1002,7 @@ class AppLocalizationsEn extends AppLocalizations {
       'Allow Nearby devices in system settings to connect to a local server.';
 
   @override
-  String get keepRecordings => 'Keep recordings on the phone';
+  String get keepRecordings => 'Keep copies on this phone';
 
   @override
   String get keepRecordingsIos =>
@@ -2181,7 +2181,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get importToAccount => 'Import into this account';
 
   @override
-  String get removeCopy => 'Remove local copy';
+  String get removeCopy => 'Remove copy from phone';
 
   @override
   String get removeCopyConfirm =>

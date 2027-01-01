@@ -903,11 +903,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get copiesExternal => '已选文件夹 · 长期保留';
 
   @override
-  String get copiesAfterAck => '从服务器确认收到时起算。待上传的录音不会清理。';
+  String get copiesAfterAck =>
+      '只管这台手机上已上传录音的额外副本，不影响你的服务器上已保存的录音。保留时间从服务器确认收到时起算。待上传的录音不会清理。';
 
   @override
   String get copiesUpgrade =>
-      '以前的副本一直保留。请选择保留时间。选 3 天或 30 天后，旧副本也会从今天起倒计时清理。待上传的录音不受影响。';
+      '只管这台手机上已上传录音的额外副本，不影响你的服务器上已保存的录音。以前的副本一直保留，请选择保留时间。选 3 天或 30 天后，旧副本也会从今天起倒计时清理。待上传的录音不受影响。';
 
   @override
   String get copiesPick => '选择长期保存文件夹';
@@ -925,16 +926,17 @@ class AppLocalizationsZh extends AppLocalizations {
   String get copiesTemporary => '暂存的录音副本';
 
   @override
-  String get copiesConfirmRemoval => '仅移除服务器已确认收到的暂存副本。待上传的录音会保留在手机上。';
+  String get copiesConfirmRemoval =>
+      '仅移除这台手机上的暂存副本。服务器已收到这些录音，不受影响。待上传的录音会保留在手机上。';
 
   @override
-  String get copiesRetryLocal => '请释放空间后重试，将暂存副本保存到本机。';
+  String get copiesRetryLocal => '请释放空间后重试，将暂存副本保存到这台手机。';
 
   @override
   String get copiesRetryFolder => '请检查文件夹权限或重新选择文件夹，再重试保存。';
 
   @override
-  String get copiesRetryOff => '已关闭保留。点重试可移除暂存副本，只处理服务器已确认收到的录音。';
+  String get copiesRetryOff => '已关闭保留。点重试可移除这台手机上的暂存副本，只处理服务器已确认收到的录音。';
 
   @override
   String get copiesRemoveTitle => '移除暂存副本？';
@@ -959,7 +961,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get localNetworkDenied => '请在系统设置中允许附近设备权限，以连接局域网服务器。';
 
   @override
-  String get keepRecordings => '本地保留录音';
+  String get keepRecordings => '在手机上保留录音副本';
 
   @override
   String get keepRecordingsIos =>

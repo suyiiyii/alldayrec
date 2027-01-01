@@ -1,7 +1,7 @@
 # App Review notes for the interface picker
 
 AllDayRec records audio on the phone, connects to supported recorders and
-manages local copies and uploads. These features run in the app. Connect to
+manages copies on the phone and uploads. These features run in the app. Connect to
 the review server and open **Me → Settings → Interface** (我的 → 设置 → 界面).
 
 **App interface** is the built-in default. A self-hosted server can customize

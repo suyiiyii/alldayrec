@@ -97,7 +97,7 @@ With the tenant's `"media_view": true`, the model call that writes a summary als
 
 ## Why keep the original audio by default
 
-Retained audio can be replayed. Changes to `/api/audio-retention` affect existing and new recordings for the tenant. Removed audio can no longer be played. Manage backups and local copies on the phone separately.
+Retained audio can be replayed. Changes to `/api/audio-retention` affect existing and new recordings for the tenant. Removed audio can no longer be played. Manage backups and recording copies on the phone separately.
 
 ## Recording other people
 
