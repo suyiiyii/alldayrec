@@ -1,31 +1,34 @@
 package com.suyiiyii.live_record
 
 import android.content.SharedPreferences
-import com.sun.net.httpserver.HttpServer
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import java.lang.reflect.Proxy
-import java.net.InetSocketAddress
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketException
+import kotlin.concurrent.thread
 
 /** Local HTTP peer for the real native permit client. No Android services or wall-clock sleeps. */
 class OwnershipTest {
-    private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+    private val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+    private lateinit var peer: Thread
     private val lr = "LR-R2C-A1B2"
     private val fields = mutableMapOf<String, Any>("bleName" to lr, "bleAddress" to "old",
-        "server" to "http://127.0.0.1:" + server.address.port + "/base", "token" to "example")
+        "server" to "http://127.0.0.1:" + server.localPort + "/base", "token" to "example")
     private val prefs = preferences(fields)
     private val store = preferences(mutableMapOf())
     private var now = 0L
     private var same = true
-    private var version = true
-    private var state = "owned_by_me"
-    private var epoch = 1
-    private var ref = "board"
-    private var lifetime = 300
-    private val actions = mutableListOf<String>()
+    @Volatile private var version = true
+    @Volatile private var state = "owned_by_me"
+    @Volatile private var epoch = 1
+    @Volatile private var ref = "board"
+    @Volatile private var lifetime = 300
+    private val actions = java.util.concurrent.CopyOnWriteArrayList<String>()
     private fun preferences(v: MutableMap<String, Any>): SharedPreferences {
         val loader = javaClass.classLoader
         val edit = Proxy.newProxyInstance(loader, arrayOf(SharedPreferences.Editor::class.java)) { proxy, m, a ->
@@ -45,47 +48,67 @@ class OwnershipTest {
     }
 
     @Before fun start() {
-        server.createContext("/base/api/") { e ->
-            e.use {
-                check(e.requestHeaders.getFirst("Authorization") == "Bearer example")
-                val path = e.requestURI.path.substringAfterLast("/")
-                val data = if (path == "client-config") {
-                    if (version) """{"recorder_ownership":{"ownership_version":1,"instance_id":"i","tenant_uid":"t",
-                      "subject_id":"s","credential_id":null,"permissions":["use","manage"],"protocol_versions":[]}}""" else "{}"
-                } else {
-                    val q = JSONObject(e.requestBody.reader().readText())
-                    val op = q.optString("action", path)
-                    actions.add("$path/$op")
-                    val view = path == "query" || path == "commit"
-                    if (path == "commit" && op in listOf("claim", "release")) {
-                        epoch++
-                        state = if (op == "claim") "owned_by_me" else "unowned"
-                    }
-                    val decision = if (path == "commit") "committed" else if (view || path == "close") "ok" else "permitted"
-                    val r = JSONObject().put("ownership_version", 1).put("request_id", q.getString("request_id"))
-                        .put("action", op).put("reason", JSONObject.NULL).put("decision", decision)
-                    val record = JSONObject().put("device_ref", ref).put("hardware_id", JSONObject.NULL)
-                        .put("owner_epoch", epoch).put("min_protocol", 0).put("identity_level", "legacy")
-                        .put("device_name", q.getString("device_name")).put("family", q.getString("family"))
-                        .put("shared_scope", if (state == "shared_with_me") "tenant" else "private")
-                    if (state == "unowned") record.put("owner_subject", JSONObject.NULL)
-                    if (state == "owned_by_me") record.put("owner_subject",
-                        JSONObject("""{"instance_id":"i","tenant_uid":"t","subject_id":"s"}"""))
-                    if (view) r.put("state", state).put("record", if (state in listOf("unknown", "owned_by_other")) JSONObject.NULL else record)
-                    else {
-                        for (k in record.keys()) r.put(k, record.get(k))
-                        r.put("lease_id", "AAAAAAAAAAAAAAAAAAAAAA").put("server_time", 1234).put("expires_at", 1234 + lifetime)
-                    }
-                    r.toString()
+        peer = thread(name = "ownership-test") {
+            while (!server.isClosed) {
+                val socket = try { server.accept() } catch (e: SocketException) {
+                    if (server.isClosed) break else throw e
                 }
-                val bytes = data.toByteArray()
-                e.sendResponseHeaders(200, bytes.size.toLong())
-                e.responseBody.write(bytes)
+                socket.use {
+                    it.soTimeout = 5000
+                    val input = it.getInputStream().bufferedReader(Charsets.US_ASCII)
+                    val url = input.readLine().split(' ')[1]
+                    check(url.startsWith("/base/api/"))
+                    val headers = generateSequence { input.readLine() }.takeWhile { line -> line.isNotEmpty() }
+                        .associate { line -> line.substringBefore(':').lowercase() to line.substringAfter(':').trim() }
+                    check(headers["authorization"] == "Bearer example")
+                    val body = CharArray(headers["content-length"]?.toInt() ?: 0) { input.read().toChar() }
+                    val data = response(url.substringAfterLast('/'), String(body)).toByteArray()
+                    val head = listOf("HTTP/1.1 200 OK", "Content-Type: application/json", "Cache-Control: no-store",
+                        "Content-Length: ${data.size}", "Connection: close", "", "").joinToString("\r\n")
+                    it.getOutputStream().write(head.toByteArray() + data)
+                }
             }
         }
-        server.start()
     }
-    @After fun stop() = server.stop(0)
+
+    @After fun stop() {
+        server.close()
+        peer.join(6000)
+        assertFalse(peer.isAlive)
+    }
+
+    private fun response(path: String, body: String): String {
+        return if (path == "client-config") {
+            if (version) """{"recorder_ownership":{"ownership_version":1,"instance_id":"i","tenant_uid":"t",
+              "subject_id":"s","credential_id":null,"permissions":["use","manage"],"protocol_versions":[]}}""" else "{}"
+        } else {
+            val q = JSONObject(body)
+            val op = q.optString("action", path)
+            actions.add("$path/$op")
+            val view = path == "query" || path == "commit"
+            if (path == "commit" && op in listOf("claim", "release")) {
+                epoch++
+                state = if (op == "claim") "owned_by_me" else "unowned"
+            }
+            val decision = if (path == "commit") "committed" else if (view || path == "close") "ok" else "permitted"
+            val r = JSONObject().put("ownership_version", 1).put("request_id", q.getString("request_id"))
+                .put("action", op).put("reason", JSONObject.NULL).put("decision", decision)
+            val record = JSONObject().put("device_ref", ref).put("hardware_id", JSONObject.NULL)
+                .put("owner_epoch", epoch).put("min_protocol", 0).put("identity_level", "legacy")
+                .put("device_name", q.getString("device_name")).put("family", q.getString("family"))
+                .put("shared_scope", if (state == "shared_with_me") "tenant" else "private")
+            if (state == "unowned") record.put("owner_subject", JSONObject.NULL)
+            if (state == "owned_by_me") record.put("owner_subject",
+                JSONObject("""{"instance_id":"i","tenant_uid":"t","subject_id":"s"}"""))
+            if (view) r.put("state", state).put("record", if (state in listOf("unknown", "owned_by_other")) JSONObject.NULL else record)
+            else {
+                for (k in record.keys()) r.put(k, record.get(k))
+                r.put("lease_id", "AAAAAAAAAAAAAAAAAAAAAA").put("server_time", 1234).put("expires_at", 1234 + lifetime)
+            }
+            r.toString()
+        }
+    }
+
     private fun link(name: String = lr, address: String = "old", flags: Int = 1, explicit: Boolean = false) =
         Ownership(prefs, store, name, address, flags, explicit, { now }, { same })
     private fun denied(block: () -> Unit) = assertThrows(Exception::class.java, block)
