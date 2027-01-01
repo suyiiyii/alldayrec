@@ -111,6 +111,16 @@ def test_client_config_only_advertises_v2(env, monkeypatch):
         assert tables == {"instance_meta", "tenant_registry"}
 
 
+def test_pairing_before_database_init_keeps_the_same_identity(env, monkeypatch):
+    t = tenant.Tenant("new", "ta", env["tmp"] / "new", env["tmp"] / "new")
+    monkeypatch.setattr(core, "TENANTS", [t])
+    assert not t.db.exists()
+    config = _cfg(env["client_a"])
+    tenant.call(t, db.init)
+    assert _cfg(env["client_a"]) == config
+    assert tenant.call(t, db.kv, "recorder_ownership:tenant_uid") == config["tenant_uid"]
+
+
 def test_existing_tables_and_obsolete_key_are_untouched_on_startup(env):
     # Seed a pre-upgrade directory, including a device table without newer columns.
     old_key = env["tmp"] / "recorder_ownership_issuer.key"

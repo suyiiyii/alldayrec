@@ -39,6 +39,12 @@ def open_db(path: Path, recordings: Path | None = None) -> tenant.Tenant:
     return t
 
 
+def ensure_recorder_uid(c: sqlite3.Connection) -> None:
+    """Initialize a tenant's signing identity once, including during early pairing."""
+    c.execute("INSERT OR IGNORE INTO kv(key,value) VALUES ('recorder_ownership:tenant_uid',?)",
+              (json.dumps(f"ten_{secrets.token_hex(12)}"),))
+
+
 def init():
     """Prepare the current tenant store before starting any of its workers."""
     tenant.T().db.parent.mkdir(parents=True, exist_ok=True)
@@ -50,8 +56,7 @@ def init():
             # A stored JSON null is an explicit choice and must survive remounts.
             c.execute("INSERT OR IGNORE INTO kv(key,value) VALUES ('audio_retention_days',?)",
                       (json.dumps(normalize_audio_retention(initial)),))
-        c.execute("INSERT OR IGNORE INTO kv(key,value) VALUES ('recorder_ownership:tenant_uid',?)",
-                  (json.dumps(f"ten_{secrets.token_hex(12)}"),))
+        ensure_recorder_uid(c)
 
     # Derived state can be rebuilt on every start. Don't hold the migration's write
     # lock during clustering, or during the FTS downgrade path (requires autocommit).

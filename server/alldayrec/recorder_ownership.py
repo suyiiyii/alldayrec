@@ -114,7 +114,12 @@ def _certificate_uid(request: Request, *, issuing: bool) -> str:
             or any(p not in tenant.OWNERSHIP_PERMS for p in permissions)):
         raise OwnershipDeny(403, "forbidden")
     if uid is None:
-        uid = db.kv("recorder_ownership:tenant_uid")
+        # Direct pairing may request client-config before the tenant's first full db.init().
+        t.db.parent.mkdir(parents=True, exist_ok=True)
+        with db.tx() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)")
+            db.ensure_recorder_uid(c)
+            uid = db.kv("recorder_ownership:tenant_uid", c)
         if not crypto.is_valid_id(uid):
             raise ValueError("invalid persisted tenant UID")
     if not crypto.is_valid_id(uid):
