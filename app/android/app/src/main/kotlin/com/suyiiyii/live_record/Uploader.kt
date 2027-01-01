@@ -291,25 +291,42 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
     }
 
     /** The device's conversation in the answer (`talk`, SU-776 / SU-1772), plus upload-response live-summary fallback. */
+    internal fun applyTalkResponse(parsed: org.json.JSONObject?, polledGlance: Boolean, nowMs: Long = System.currentTimeMillis()) {
+        val nowSec = nowMs / 1000L
+        if (!RecorderService.glance) {
+            RecorderService.talk = parsed
+            RecorderService.talkAt = nowMs
+            return
+        }
+        if (parsed == null) {
+            RecorderService.talk = null
+            RecorderService.talkAt = 0L
+            if (polledGlance) LiveSummaryStore.clearTalkSynced()
+            RecorderService.refreshLiveSummary()
+            return
+        }
+        val payload = LiveSummaryPayload.fromTalkJson(parsed, nowSec, nowMs)
+        if (payload == null) {
+            RecorderService.talk = null
+            RecorderService.talkAt = 0L
+            if (polledGlance) LiveSummaryStore.clearTalkSynced()
+        } else if (!LiveSummaryStore.allowsTalkPayload(payload, nowSec)) {
+            // P2-1: Reject stale going/pending/done Source.TALK responses predating this session's
+            // cross-conversation dismiss high-water mark before writing into RecorderService.talk.
+            if (polledGlance) LiveSummaryStore.clearTalkSynced()
+        } else {
+            RecorderService.talk = parsed
+            RecorderService.talkAt = nowMs
+            if (!payload.going && !payload.pendingSummary) {
+                LiveSummaryStore.applyActive(payload, nowSec, source = LiveSummaryStore.Source.TALK)
+            }
+        }
+        RecorderService.refreshLiveSummary()
+    }
+
     private fun talk(reply: ByteArray, polledGlance: Boolean = false) {
         val parsed = try { org.json.JSONObject(String(reply)).optJSONObject("talk") } catch (_: Exception) { null }
-        RecorderService.talk = parsed
-        val nowMs = System.currentTimeMillis()
-        RecorderService.talkAt = nowMs
-        if (RecorderService.glance) {
-            val nowSec = nowMs / 1000L
-            if (parsed == null) {
-                if (polledGlance) LiveSummaryStore.clearTalkSynced()
-            } else {
-                val payload = LiveSummaryPayload.fromTalkJson(parsed, nowSec, nowMs)
-                if (payload == null) {
-                    if (polledGlance) LiveSummaryStore.clearTalkSynced()
-                } else if (!payload.going && !payload.pendingSummary) {
-                    LiveSummaryStore.applyActive(payload, nowSec, source = LiveSummaryStore.Source.TALK)
-                }
-            }
-            RecorderService.refreshLiveSummary()
-        }
+        applyTalkResponse(parsed, polledGlance)
     }
 
     private fun keep(f: File, ack: Long) {

@@ -523,8 +523,8 @@ struct LockScreenView: View {
     let p = GlancePalette(scheme: scheme)
     let nowSec = Int64(Date().timeIntervalSince1970)
     let session = GlanceSessionStore.load()
-    let activeTalk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session)
-    let hiddenStale = GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session)
+    let activeTalk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session, requireSession: true)
+    let hiddenStale = GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session, requireSession: true)
     let tone = activeTalk != nil ? p.normal : p.severityColor(severity(s))
     Group {
       if let talk = activeTalk {
@@ -621,7 +621,7 @@ private struct CompactLeading: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)  // the Dynamic Island is always black
-    let spec = GlanceModel.islandSpec(s, stale: stale, session: GlanceSessionStore.load())
+    let spec = GlanceModel.islandSpec(s, stale: stale, session: GlanceSessionStore.load(), requireSession: true)
     if spec.trailing == .hiddenSummary {
       EmptyView()
     } else {
@@ -669,7 +669,7 @@ private struct CompactTrailingContent: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)  // the Dynamic Island is always black
-    let spec = GlanceModel.islandSpec(s, stale: stale, session: GlanceSessionStore.load())
+    let spec = GlanceModel.islandSpec(s, stale: stale, session: GlanceSessionStore.load(), requireSession: true)
     if spec.trailing == .hiddenSummary {
       EmptyView()
     } else {
@@ -702,7 +702,7 @@ struct MinimalView: View {
 
   var body: some View {
     let p = GlancePalette(scheme: .dark)  // the Dynamic Island is always black
-    let spec = GlanceModel.islandSpec(s, stale: stale, session: GlanceSessionStore.load())
+    let spec = GlanceModel.islandSpec(s, stale: stale, session: GlanceSessionStore.load(), requireSession: true)
     if spec.trailing == .hiddenSummary {
       EmptyView()
     } else {
@@ -728,7 +728,7 @@ struct ExpandedLeading: View {
     let p = GlancePalette(scheme: .dark)
     let nowSec = Int64(Date().timeIntervalSince1970)
     let session = GlanceSessionStore.load()
-    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session) {
+    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session, requireSession: true) {
       HStack(spacing: 6) {
         Image(systemName: "text.bubble.fill")
           .font(.system(.subheadline, design: .rounded, weight: .semibold))
@@ -738,7 +738,7 @@ struct ExpandedLeading: View {
           .foregroundStyle(.white)
           .lineLimit(1)
       }
-    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session) {
+    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session, requireSession: true) {
       EmptyView()
     } else {
       let tone = p.severityColor(severity(s))
@@ -763,7 +763,7 @@ struct ExpandedTrailing: View {
     let p = GlancePalette(scheme: .dark)
     let nowSec = Int64(Date().timeIntervalSince1970)
     let session = GlanceSessionStore.load()
-    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session) {
+    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session, requireSession: true) {
       Group {
         if let clock = Words.summaryClock(talk.updatedAt) {
           Text(clock).monospacedDigit()
@@ -774,7 +774,7 @@ struct ExpandedTrailing: View {
       .font(.system(.caption, design: .rounded, weight: .semibold))
       .foregroundStyle(.white.opacity(0.72))
       .lineLimit(1)
-    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session) {
+    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session, requireSession: true) {
       EmptyView()
     } else {
       let tone = p.severityColor(severity(s))
@@ -808,7 +808,7 @@ struct ExpandedBottom: View {
     let p = GlancePalette(scheme: .dark)
     let nowSec = Int64(Date().timeIntervalSince1970)
     let session = GlanceSessionStore.load()
-    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session) {
+    if let talk = GlanceModel.activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session, requireSession: true) {
       let speakers = talk.effectiveSpeakers
       let count = talk.effectiveSpeakerCount
       let summaryBody = Words.resolvedBody(talk)
@@ -825,7 +825,7 @@ struct ExpandedBottom: View {
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session) {
+    } else if GlanceModel.isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session, requireSession: true) {
       EmptyView()
     } else {
       let tone = p.severityColor(severity(s))

@@ -1465,9 +1465,48 @@ do {
     "P1-1b: wrong-owner card exposes no deep link"
   )
   check(
-    GlanceModel.activeDisplayTalk(postLoginB, stale: false, nowSec: nowSec + 10, session: loadedScope)?.conversationId,
+    GlanceModel.activeDisplayTalk(postLoginB, stale: false, nowSec: nowSec + 10, session: loadedScope, requireSession: true)?.conversationId,
     "c-b-new",
     "P1-1b: current-owner post-login card renders normally in views"
+  )
+
+  // P1-1b fail-closed: missing or corrupt shared session MUST hide summary and disable deep link.
+  GlanceSessionStore.clear(defaults: storeDefaults)
+  let missingScope = GlanceSessionStore.load(defaults: storeDefaults)
+  check(missingScope, nil, "P1-1b: cleared GlanceSessionStore returns nil")
+  check(
+    GlanceModel.activeDisplayTalk(postLoginB, stale: false, nowSec: nowSec + 10, session: missingScope, requireSession: true),
+    nil,
+    "P1-1b: missing shared session hides activeDisplayTalk fail-closed"
+  )
+  check(
+    GlanceModel.isHiddenStaleSummary(postLoginB, stale: false, nowSec: nowSec + 10, session: missingScope, requireSession: true),
+    true,
+    "P1-1b: missing shared session marks card hidden"
+  )
+  check(
+    GlanceModel.islandSpec(postLoginB, stale: false, nowSec: nowSec + 10, session: missingScope, requireSession: true).trailing,
+    .hiddenSummary,
+    "P1-1b: missing shared session hides Dynamic Island summary"
+  )
+  check(
+    GlanceLink.url(for: postLoginB, stale: false, nowSec: nowSec + 10, session: missingScope, requireSession: true),
+    nil,
+    "P1-1b: missing shared session disables deep link"
+  )
+
+  storeDefaults.set(Data("{corrupt-json".utf8), forKey: GlanceSessionStore.key)
+  let corruptScope = GlanceSessionStore.load(defaults: storeDefaults)
+  check(corruptScope, nil, "P1-1b: corrupt GlanceSessionStore data decodes as nil")
+  check(
+    GlanceModel.activeDisplayTalk(postLoginB, stale: false, nowSec: nowSec + 10, session: corruptScope, requireSession: true),
+    nil,
+    "P1-1b: corrupt shared session hides activeDisplayTalk fail-closed"
+  )
+  check(
+    GlanceLink.url(for: postLoginB, stale: false, nowSec: nowSec + 10, session: corruptScope, requireSession: true),
+    nil,
+    "P1-1b: corrupt shared session disables deep link"
   )
 }
 

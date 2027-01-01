@@ -41,7 +41,7 @@ struct RecordingLiveActivity: Widget {
     ActivityConfiguration(for: RecordingAttributes.self) { ctx in
       let session = GlanceSessionStore.load()
       LockScreenView(s: ctx.state, stale: ctx.isStale)
-        .widgetURL(GlanceLink.url(for: ctx.state, stale: ctx.isStale, session: session))
+        .widgetURL(GlanceLink.url(for: ctx.state, stale: ctx.isStale, session: session, requireSession: true))
     } dynamicIsland: { ctx in
       let s = ctx.state
       let isStale = ctx.isStale
@@ -57,7 +57,7 @@ struct RecordingLiveActivity: Widget {
       } minimal: {
         MinimalView(s: s, stale: isStale)
       }
-      .widgetURL(GlanceLink.url(for: s, stale: isStale, session: session))
+      .widgetURL(GlanceLink.url(for: s, stale: isStale, session: session, requireSession: true))
     }
   }
 }

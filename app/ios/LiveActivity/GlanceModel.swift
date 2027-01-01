@@ -529,13 +529,15 @@ enum GlanceLink {
   }
 
   /// Best destination for a Live Activity tap: OTA opens device, active non-stale live summary opens that
-  /// conversation (or live page for ongoing), stale/expired/wrong-owner live summary exposes no deep link (`nil`),
-  /// else legacy route.
+  /// conversation (or live page for ongoing), stale/expired/wrong-owner/missing-session live summary exposes
+  /// no deep link (`nil`), else legacy route.
   static func url(for state: GlanceState, stale: Bool = false,
                   nowSec: Int64 = Int64(Date().timeIntervalSince1970),
-                  session: GlanceModel.SessionScope? = nil) -> URL? {
+                  session: GlanceModel.SessionScope? = nil,
+                  requireSession: Bool = false) -> URL? {
     if state.mode == .updating { return URL(string: "\(scheme)://device") }
-    if let talk = GlanceModel.activeDisplayTalk(state, stale: stale, nowSec: nowSec, session: session) {
+    if let talk = GlanceModel.activeDisplayTalk(state, stale: stale, nowSec: nowSec,
+                                                session: session, requireSession: requireSession) {
       if let raw = talk.deepLink, let u = URL(string: raw), host(u) != nil { return u }
       if let cid = talk.conversationId, let u = conversationURL(id: cid) { return u }
       return URL(string: "\(scheme)://live")
@@ -665,11 +667,14 @@ enum GlanceModel {
   }
 
   /// Returns the live summary to render only when the activity is not `.updating`, not stale, not expired,
-  /// and (when `session` is provided) matches the active account/server/generation/floor (P1-1b).
+  /// and matches the active account/server/generation/floor. When `requireSession` is true (all real widget
+  /// display and deep-link entries), a missing or corrupt shared session (`session == nil`) fails closed (P1-1b).
   static func activeDisplayTalk(_ state: GlanceState, stale: Bool, nowSec: Int64,
-                                session: SessionScope? = nil) -> GlanceTalk? {
+                                session: SessionScope? = nil,
+                                requireSession: Bool = false) -> GlanceTalk? {
     guard state.mode != .updating, let talk = state.talk,
           talk.isDisplayableLiveSummary(stale: stale, nowSec: nowSec) else { return nil }
+    if requireSession && session == nil { return nil }
     if let session {
       let isRemote = state.ownerKey == nil && state.sessionGen == nil
       guard matchesSession(state, scope: session, isRemote: isRemote) else { return nil }
@@ -677,10 +682,13 @@ enum GlanceModel {
     return talk
   }
 
-  /// True when a suspended Live Activity carries a stale/expired/wrong-owner/invalid summary whose content must be hidden.
+  /// True when a suspended Live Activity carries a stale/expired/wrong-owner/missing-session/invalid summary
+  /// whose content must be hidden.
   static func isHiddenStaleSummary(_ state: GlanceState, stale: Bool, nowSec: Int64,
-                                   session: SessionScope? = nil) -> Bool {
-    state.mode != .updating && state.talk != nil && activeDisplayTalk(state, stale: stale, nowSec: nowSec, session: session) == nil
+                                   session: SessionScope? = nil,
+                                   requireSession: Bool = false) -> Bool {
+    state.mode != .updating && state.talk != nil &&
+      activeDisplayTalk(state, stale: stale, nowSec: nowSec, session: session, requireSession: requireSession) == nil
   }
 
   /// Strict on-demand Live Activity gate:
@@ -918,7 +926,8 @@ enum GlanceModel {
   /// Unified compact and minimal Dynamic Island presentation for `s`.
   static func islandSpec(_ s: GlanceState, stale: Bool = false,
                          nowSec: Int64 = Int64(Date().timeIntervalSince1970),
-                         session: SessionScope? = nil) -> GlanceIslandSpec {
+                         session: SessionScope? = nil,
+                         requireSession: Bool = false) -> GlanceIslandSpec {
     let sev = severity(mode: s.mode, battery: s.battery, uploadIssue: s.uploadIssue, behindS: s.behindS,
                        behindDeferred: s.behindDeferred, dfuStage: s.dfuStage)
     if s.mode == .updating {
@@ -932,14 +941,14 @@ enum GlanceModel {
       }
       return GlanceIslandSpec(severity: sev, leadingSymbol: sym, minimalSymbol: sym, trailing: trailing)
     }
-    if let talk = activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session) {
+    if let talk = activeDisplayTalk(s, stale: stale, nowSec: nowSec, session: session, requireSession: requireSession) {
       return GlanceIslandSpec(
         severity: .normal,
         leadingSymbol: "text.bubble.fill",
         minimalSymbol: "text.bubble.fill",
         trailing: .liveSummary(title: talk.effectiveTitle, people: talk.effectiveSpeakerCount))
     }
-    if isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session) {
+    if isHiddenStaleSummary(s, stale: stale, nowSec: nowSec, session: session, requireSession: requireSession) {
       return GlanceIslandSpec(
         severity: .normal,
         leadingSymbol: "circle.fill",

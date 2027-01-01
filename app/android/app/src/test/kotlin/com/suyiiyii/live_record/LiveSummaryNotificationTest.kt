@@ -545,11 +545,67 @@ class LiveSummaryNotificationTest {
         assertNull(LiveSummaryStore.current(base + 120))
         assertNull(RecorderService.talk)
 
-        // 4. Stale Source.TALK A(100) arriving later MUST NOT resurrect across conversations! (P2-1)
+        // 4. Stale Source.TALK A(100) — whether done, going, or pending — MUST NOT resurrect after B(120) dismiss! (P2-1)
         assertFalse(LiveSummaryStore.applyActive(payloadA, base + 125, source = LiveSummaryStore.Source.TALK))
         assertNull(LiveSummaryStore.current(base + 125))
 
-        // 5. Genuinely newer Source.TALK C(125) IS accepted.
+        val staleGoingTalk = JSONObject(
+            mapOf(
+                "state" to "going",
+                "start" to "2027-01-01T10:00:00.000",
+                "people" to 2,
+                "speech_s" to 120,
+                "topic" to "迟到的进行中话题 A",
+                "updated_at" to (base + 100),
+                "stale_after" to (base + 300),
+            ),
+        )
+        assertNull(
+            "stale going Source.TALK predating dismissHighWaterAt must be rejected",
+            LiveSummaryStore.resolveTalkForDisplay(staleGoingTalk, base + 125, (base + 125) * 1000L),
+        )
+
+        val stalePendingTalk = JSONObject(
+            mapOf(
+                "state" to "done",
+                "summarized" to false,
+                "summary_status" to "pending",
+                "conversation_id" to "conv_A",
+                "updated_at" to (base + 100),
+                "stale_after" to (base + 1900),
+            ),
+        )
+        assertNull(
+            "stale pending Source.TALK predating dismissHighWaterAt must be rejected",
+            LiveSummaryStore.resolveTalkForDisplay(stalePendingTalk, base + 125, (base + 125) * 1000L),
+        )
+
+        // Uploader.applyTalkResponse also blocks writing stale going/pending talk into RecorderService.talk.
+        val uploader = Uploader(fakePrefs(), java.io.File("/tmp"), "https://self.invalid", "tok", "phone", null)
+        RecorderService.glance = true
+        RecorderService.talk = null
+        uploader.applyTalkResponse(staleGoingTalk, polledGlance = true, nowMs = (base + 125) * 1000L)
+        assertNull("stale going response must not write into RecorderService.talk", RecorderService.talk)
+        uploader.applyTalkResponse(stalePendingTalk, polledGlance = true, nowMs = (base + 125) * 1000L)
+        assertNull("stale pending response must not write into RecorderService.talk", RecorderService.talk)
+
+        // 5. Genuinely newer Source.TALK C(125) (going, pending, and done) IS accepted.
+        val freshGoingTalk = JSONObject(
+            mapOf(
+                "state" to "going",
+                "start" to "2027-01-01T10:05:00.000",
+                "people" to 2,
+                "speech_s" to 120,
+                "topic" to "新对话 C",
+                "updated_at" to (base + 125),
+                "stale_after" to (base + 305),
+            ),
+        )
+        assertEquals(
+            "新对话 C",
+            LiveSummaryStore.resolveTalkForDisplay(freshGoingTalk, base + 125, (base + 125) * 1000L)?.topic,
+        )
+
         val payloadC = payloadA.copy(
             conversationId = "conv_C",
             title = "最新对话 C",
@@ -559,6 +615,16 @@ class LiveSummaryNotificationTest {
         )
         assertTrue(LiveSummaryStore.applyActive(payloadC, base + 125, source = LiveSummaryStore.Source.TALK))
         assertEquals("conv_C", LiveSummaryStore.current(base + 125)?.conversationId)
+
+        // 6. Account switch resets dismissHighWaterAt so a new account's own going/pending talk is never blocked.
+        LiveSummaryStore.bindSession("scope-new", "https://new-self.invalid", null, 2L, nowSec = base + 130)
+        assertEquals(
+            "迟到的进行中话题 A",
+            LiveSummaryStore.resolveTalkForDisplay(staleGoingTalk, base + 135, (base + 135) * 1000L)?.topic,
+        )
+        assertTrue(
+            LiveSummaryStore.resolveTalkForDisplay(stalePendingTalk, base + 135, (base + 135) * 1000L)?.pendingSummary == true,
+        )
     }
 
     @Test

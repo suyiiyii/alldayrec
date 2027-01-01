@@ -471,6 +471,33 @@ object LiveSummaryStore {
         return cur
     }
 
+    /** Checks whether a `Source.TALK` payload (including `going` and `pendingSummary`) is permitted under
+     *  the current session's ownership and monotonic dismiss high-water mark (P2-1). */
+    @Synchronized
+    fun allowsTalkPayload(payload: LiveSummaryPayload, nowSec: Long): Boolean {
+        if (!payload.isActive(nowSec)) return false
+        if (!matchesSession(payload, source = Source.TALK)) return false
+        if (payload.updatedAt < dismissHighWaterAt) return false
+        val cid = payload.conversationId.trim()
+        val dismissedAt = if (cid.isNotEmpty()) dismissedVersions[cid] else null
+        if (dismissedAt != null && payload.updatedAt <= dismissedAt) return false
+        return true
+    }
+
+    /** Resolves `RecorderService.talk` vs cached store for foreground display while enforcing the current
+     *  session's `dismissHighWaterAt` on `going` and `pendingSummary` talk snapshots too (P2-1). */
+    @Synchronized
+    fun resolveTalkForDisplay(talk: JSONObject?, nowSec: Long, talkAtMs: Long): LiveSummaryPayload? {
+        val fromTalk = LiveSummaryPayload.fromTalkJson(talk, nowSec, talkAtMs)
+        if (fromTalk != null) {
+            if (fromTalk.going || fromTalk.pendingSummary) {
+                return if (allowsTalkPayload(fromTalk, nowSec)) fromTalk else current(nowSec)
+            }
+            applyActive(fromTalk, nowSec, source = Source.TALK)
+        }
+        return current(nowSec)
+    }
+
     @Synchronized
     fun applyActive(
         payload: LiveSummaryPayload,
