@@ -87,6 +87,8 @@ type: reference
 - `tenants.json` 里只有一个租户、且它的 token 为空时，不做认证。
 - 写固件的接口（`POST /api/firmware`、`PATCH /api/firmware/{{model}}/{{version}}`）另外要 `X-Firmware-Token: <FIRMWARE_TOKEN>`。
 
+- `POST /api/recorder-ownership/certificate` 要求有 `use` 权限的 Bearer 凭据，不能只用 cookie。JSON 仅含 `phone_pub`（32 字节原始 Ed25519 公钥，无填充 Base64url），响应的 `cert` 为同编码的 177 字节离线证书。
+
 ## 时刻和本地日期
 
 - REST 请求带 `X-Time-Format: utc` 或查询参数 `time=utc`，网页推送连接用 `/ws?time=utc`。时刻返回 RFC 3339 UTC 字符串（后缀 `Z`）。未协商时沿用服务器当地时间。Unix 数值、时长、纯日期和 ID 保持原样。
@@ -127,6 +129,8 @@ the server's OpenAPI. Each description is the first sentence of the endpoint fun
 - Without a valid token, HTTP answers 401 and a WebSocket is closed with 4401.
 - When `tenants.json` has a single tenant whose token is empty, there is no authentication.
 - The firmware writes (`POST /api/firmware`, `PATCH /api/firmware/{{model}}/{{version}}`) also need `X-Firmware-Token: <FIRMWARE_TOKEN>`.
+
+- `POST /api/recorder-ownership/certificate` requires a Bearer credential with `use` permission. Cookies alone are insufficient. Send only `phone_pub` (32 raw Ed25519 bytes) in JSON. Both the public key and the returned 177-byte offline `cert` use unpadded Base64url.
 
 ## Instants and calendar days
 

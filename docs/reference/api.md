@@ -17,6 +17,8 @@ type: reference
 - `tenants.json` 里只有一个租户、且它的 token 为空时，不做认证。
 - 写固件的接口（`POST /api/firmware`、`PATCH /api/firmware/{model}/{version}`）另外要 `X-Firmware-Token: <FIRMWARE_TOKEN>`。
 
+- `POST /api/recorder-ownership/certificate` 要求有 `use` 权限的 Bearer 凭据，不能只用 cookie。JSON 仅含 `phone_pub`（32 字节原始 Ed25519 公钥，无填充 Base64url），响应的 `cert` 为同编码的 177 字节离线证书。
+
 ## 时刻和本地日期
 
 - REST 请求带 `X-Time-Format: utc` 或查询参数 `time=utc`，网页推送连接用 `/ws?time=utc`。时刻返回 RFC 3339 UTC 字符串（后缀 `Z`）。未协商时沿用服务器当地时间。Unix 数值、时长、纯日期和 ID 保持原样。
@@ -759,6 +761,12 @@ type: reference
 | 方法 | 说明 | 参数 |
 |---|---|---|
 | `POST` | Prove identity for a fresh nonce without receiving a bearer token. | body: JSON object |
+
+### `/api/recorder-ownership/certificate`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Issue a 100-year offline LR certificate for the authenticated tenant's phone. | — |
 
 ### `/api/recorder-ownership/query`
 

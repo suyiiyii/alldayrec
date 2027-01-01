@@ -83,6 +83,7 @@ CLIENT_API_ROUTES = frozenset((
     "/api/people", "/api/people/:id", "/api/people/:id/merge", "/api/people/:id/split",
     "/api/person/:name", "/api/person/:name/profile", "/api/person/:name/speech",
     "/api/phone-spans", "/api/quality", "/api/recap", "/api/recap/:date", "/api/reports",
+    "/api/recorder-ownership/certificate",
     "/api/search", "/api/self", "/api/sentences",
     "/api/sentences/:sid/report", "/api/sentences/:sid/speaker", "/api/sentences/:sid/star",
     "/api/sounds/day", "/api/sounds/wrong", "/api/sounds/wrong/:id",
