@@ -144,8 +144,6 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("GET", "/api/voiceprint/nearest", "voiceprint_nearest"),
     ("DELETE", "/api/voiceprints", "voiceprints_clear"),
     ("GET", "/api/voiceprints/state", "voiceprints_state"),
-    ("GET", "/api/voiceprints/clips", "voiceprints_clips"),
-    ("POST", "/api/voiceprints/clips/skip", "voiceprints_clips_skip"),
     ("POST", "/api/voiceprints/ignore", "voiceprints_ignore"),
     ("GET", "/api/audio", "audio_wav"),
     ("GET", "/api/conversation/{conv_id}/audio", "conversation_audio"),

@@ -175,7 +175,9 @@ def test_pick_reaches_next_conversation(tmp_path, monkeypatch):
     rig(tmp_path, monkeypatch, hear)  # every sentence's voiceprint is [0, 1, 0, 0]
     (tmp_path / "owner-redimnet2.npz").unlink()
     monkeypatch.setattr(ws, "broadcast", lambda m: anyio.sleep(0))
-    db.put_kv("selfvoice", {"first_at": T(0), "card": {"why": "rule", "convs": 3, "candidates": [{"p": 0.99, "bank": [0, 1, 0, 0]}]}})
+    with db.tx() as t:
+        db.insert_voices(t, [{"conv": "origin", "label": "S1", "n": 4, "speech_s": 20, "e": np.eye(4)[1]}])
+    db.put_kv("selfvoice", {"first_at": T(0), "card": {"why": "rule", "convs": 3, "candidates": [{"p": 0.99, "bank": [0, 1, 0, 0], "members": [["origin", "S1"]]}]}})
     silence = np.zeros(PIECE_S * SR, np.int16)
     speech = lambda i: wav(np.concatenate([silence[:5 * SR], tone(i, 4), silence[9 * SR:15 * SR], tone(i + 1, 4), silence[19 * SR:]]))
     # A: pieces 0-1, 4 sentences (16 s: its first, alone, is S? and no speech); 6 quiet minutes close it; B: pieces 8-9

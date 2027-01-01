@@ -176,15 +176,19 @@ def test_late_conversation_vectors(audio_store, gate, monkeypatch):
 
 
 def test_voice_check_yes_all_under_music(audio_store, gate, monkeypatch):
-    """「是」 on a c card whose sentences all have music under them: ok, but learned 0 and why; nothing learnt."""
+    """Music scored after the card invalidates the pending sample before a yes can teach it."""
     c, rows = sample([6.0, 6.0])
     with db.tx() as t:
         t.execute("UPDATE sentences SET speaker = 'P' WHERE speaker = 'S1'")
+    voices_round(monkeypatch)
+    assert routes_voices.clean_rows({"conv": c["id"], "label": "P"})
     music(rows[0]["start"], 20, 0.5, 0.5)
+    assert not routes_voices.clean_rows({"conv": c["id"], "label": "P"})
     db.put_kv("voicecheck", {"card": {"kind": "c", "conv": c["id"], "label": "P", "name": "P", "score": 0.2,
+                                      "id": "old", "clip": {"start": rows[0]["start"]}, "rest": [],
                                       "at": dt.datetime.now().isoformat(timespec="seconds")}})
-    assert anyio.run(routes_voices.check_answer, {"answer": "yes"}) == {"ok": True, "learned": 0, "reason": "background_music"}
-    assert "P" not in db.people() and db.kv("voicecheck")["log"][-1]["answer"] == "yes"
+    assert anyio.run(routes_voices.check_answer, {"answer": "yes", "id": "old"}) == {"ok": False}
+    assert "P" not in db.people() and db.kv("voicecheck")["log"][-1]["answer"] == "stale"
 
 
 def test_off_is_as_before(audio_store, monkeypatch):

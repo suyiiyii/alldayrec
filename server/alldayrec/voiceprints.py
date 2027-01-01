@@ -1,4 +1,4 @@
-"""Physical voiceprint vault, pluggable policy gate, one-click biometric wipe, and Omi-style clip selector.
+"""Physical voiceprint vault, pluggable policy gate, one-click biometric wipe, and voice learning state.
 
 Design invariants:
 - Pure-text contact metadata lives in `contacts` (zero biometrics); biometric vectors live exclusively in
@@ -30,8 +30,8 @@ from typing import Any, Protocol, runtime_checkable
 from fastapi import APIRouter, FastAPI
 import numpy as np
 
-from alldayrec import db, tenant
-from alldayrec.core import all_conversations, conversation_rows, owner_npz, state
+from alldayrec import account_time, db, tenant
+from alldayrec.core import owner_npz
 from alldayrec.tenant import T
 
 log = logging.getLogger("live")
@@ -404,6 +404,7 @@ def upsert_vote(
     expires_at: str | None = None,
     now: dt.datetime | None = None,
     bypass_policy: bool = False,
+    replace: bool = False,
 ) -> int | None:
     """Insert or update a single voiceprint vote in `voiceprint_vault`.
 
@@ -441,6 +442,11 @@ def upsert_vote(
             "WHERE COALESCE(name, '') = ? AND role = ? AND model_version = ? AND source_conv_id = ? LIMIT 1",
             (clean_name or "", role, model_version, conv_id),
         ).fetchone()
+        if existing is not None and replace:
+            # A retraction is not a new observation. Keep the original retention deadline.
+            t.execute("UPDATE voiceprint_vault SET embedding_f16=?, quality_score=? WHERE id=?",
+                      (emb_blob, round(float(quality_score), 4), existing[0]))
+            return int(existing[0])
         if existing is not None and _is_expired(existing[3], now_dt):
             # A new observation is a new vote. Never renew an expired embedding by mixing it back in.
             t.execute("DELETE FROM voiceprint_vault WHERE id=?", (existing[0],))
@@ -629,6 +635,11 @@ def is_ignored_voice(
 ) -> bool:
     """Return True if `(conv_id, label)` or `embedding` matches an entry in the `not_a_person` ignore list."""
     ignored_rows = list_vault("ignored", model_version=model_version, now=now)
+    return matches_ignored(ignored_rows, conv_id, label, embedding, threshold)
+
+
+def matches_ignored(ignored_rows, conv_id, label, embedding, threshold=IGNORE_MATCH_TH):
+    """Use a single policy-filtered snapshot when scanning many voices."""
     if not ignored_rows:
         return False
     key = f"{conv_id}|{label}" if (conv_id and label) else None
@@ -714,21 +725,77 @@ def _reconcile_affected_speakers(
     return sync_names, owner_recomputed
 
 
+def migrated_owner_keys():
+    """The legacy import stored one normalized f16 row per file key without a source.
+    Pair these one to one by the exact migration bytes, never by speaker similarity.
+    """
+    from alldayrec.bank import saved_owner
+
+    ids = {}
+    for vid, blob in db.conn().execute(
+        "SELECT id, embedding_f16 FROM voiceprint_vault WHERE role='owner' "
+        "AND model_version=? AND source_conv_id IS NULL ORDER BY id DESC", (MODEL_VERSION,)
+    ):
+        ids.setdefault(blob, []).append(vid)
+    matches = {}
+    if ids:
+        for key, vector in saved_owner().items():
+            try:
+                same = ids.get(pack_f16(vector))
+            except ValueError:
+                continue
+            if same:
+                matches[same.pop()] = (key, vector)
+    return matches
+
+
+def drop_migrated_owner(t, keys):
+    if not keys:
+        return 0
+    ids = [(vid,) for vid, (key, _) in migrated_owner_keys().items() if key in keys]
+    return t.executemany("DELETE FROM voiceprint_vault WHERE id=?", ids).rowcount if ids else 0
+
+
+def owner_centroids(rows):
+    """Project live source votes back onto the keys used by learn_me and undo."""
+    sources = {r["source_conv_id"]: r["embedding"] for r in rows if r["embedding"] is not None}
+    bank, mapping, covered = {}, {}, set()
+    original = db.kv("me_centroids") or {}
+    migrated = migrated_owner_keys() if any(r["source_conv_id"] is None for r in rows) else {}
+    for key, refs in original.items():
+        live = [ref for ref in refs if ref.split("|", 1)[0] in sources]
+        if live:
+            ids = [ref.split("|", 1)[0] for ref in live]
+            mapping[key] = live
+            covered.update(ids)
+            bank[key] = _unit_f32(sum(sources[c] for c in ids))
+    for row in rows:  # imports without an original key
+        cid = row["source_conv_id"]
+        if row["id"] in migrated:
+            key, vector = migrated[row["id"]]
+            bank[key] = vector
+            if key in original:
+                mapping[key] = original[key]
+        elif cid not in covered and row["embedding"] is not None:
+            key = f"vault-{row['id']}"
+            bank[key] = row["embedding"]
+            if cid:
+                mapping[key] = [f"{cid}|我"]
+    return bank, mapping
+
+
 def _sync_owner_from_vault_or_clear(now: dt.datetime | None = None) -> None:
     """Rebuild `owner-redimnet2.npz` and in-memory `T().owner`/`T().dias` banks from remaining `owner` vault rows."""
     from alldayrec.bank import save_owner
 
     with db.tx():
         remaining = list_vault("owner", now=now, bypass_policy=True)
-        if remaining:
-            bank_dict = {
-                "vault-" + str(r["id"]): r["embedding"].astype(np.float32)
-                for r in remaining
-                if r["embedding"] is not None
-            }
-            save_owner(bank_dict)
-        else:
-            save_owner({})
+        bank_dict, mapping = owner_centroids(remaining)
+        db.put_kv("me_centroids", mapping)
+        save_owner(bank_dict)
+        if not bank_dict and (st := db.kv("selfvoice")) and "confirmed" in st:
+            st.pop("confirmed")
+            db.put_kv("selfvoice", st)
         for sidecar in (owner_npz().with_name(owner_npz().name + ".prev"), T().data / "owner-redimnet2.tmp.npz"):
             _remove_file(sidecar)
         db.put_kv("voiceprints_owner_rebuild", None)
@@ -767,7 +834,12 @@ def retract_conversation(conv_id: str) -> dict:
                 affected_owner = True
             elif role == "other" and name:
                 affected_other.add(name)
-        retracted_vault = t.execute(
+        # A migrated aggregate has no separable per-conversation vectors.
+        keys = {k for k, refs in (db.kv("me_centroids", t) or {}).items()
+                if any(ref.split("|", 1)[0] in ids for ref in refs)}
+        retracted_vault = drop_migrated_owner(t, keys)
+        affected_owner |= bool(retracted_vault)
+        retracted_vault += t.execute(
             f"DELETE FROM voiceprint_vault WHERE source_conv_id IN ({ph})",
             ids,
         ).rowcount
@@ -778,6 +850,17 @@ def retract_conversation(conv_id: str) -> dict:
                 affected_other.add(name)
         retracted_enrolled = t.execute(f"DELETE FROM enrolled WHERE conv IN ({ph})", ids).rowcount
 
+        checks = db.kv("voicecheck", t) or {}
+        card = checks.get("card") or {}
+        if any(q.get("conv") in ids for q in [card, *card.get("rest", [])]):
+            checks["card"] = None
+        if (checks.get("undo") or {}).get("question", {}).get("conv") in ids:
+            checks["undo"] = None
+        if checks:
+            db.put_kv("voicecheck", checks, t)
+        st = db.kv("selfvoice", t) or {}
+        if any(cid in ids for item in (st.get("card") or {}).get("candidates", []) for cid, _ in item.get("members", [])):
+            db.put_kv("selfvoice", {**st, "card": None}, t)
         sync_names, owner_recomputed = _reconcile_affected_speakers(t, affected_other, affected_owner)
         if owner_recomputed:
             db.put_kv("voiceprints_owner_rebuild", True, t)
@@ -871,8 +954,8 @@ def purge_expired(
             generation = db.bump_kv("voiceprints_clear_generation", t)
             for key in ("selfvoice", "voicecheck"):
                 st = db.kv(key, t)
-                if st and st.get("card"):
-                    db.put_kv(key, {**st, "card": None}, t)
+                if st and (st.get("card") or st.get("undo")):
+                    db.put_kv(key, {**st, "card": None, "undo": None}, t)
         if expired_ids:
             ph = ",".join("?" * len(expired_ids))
             t.execute(f"DELETE FROM voiceprint_vault WHERE id IN ({ph})", expired_ids)
@@ -941,8 +1024,8 @@ def invalidate_matching():
         generation = db.bump_kv("voiceprints_clear_generation", t)
         for key in ("selfvoice", "voicecheck"):
             st = db.kv(key, t)
-            if st and st.get("card"):
-                db.put_kv(key, {**st, "card": None}, t)
+            if st and (st.get("card") or st.get("undo")):
+                db.put_kv(key, {**st, "card": None, "undo": None}, t)
     _drop_matching_cache(generation)
 
 
@@ -1047,270 +1130,27 @@ def clear_voiceprints(*, retry_only=False) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Omi Slot 1: VoiceprintClipSelector (48h clean clips, daily cap <=4, 20h cooldown, skip backoff)
-# ---------------------------------------------------------------------------
 
-@dataclass(frozen=True)
-class ClipSelectorPolicy:
-    window_hours: float = 48.0
-    min_duration_s: float = 2.0
-    max_duration_s: float = 15.0
-    daily_cap: int = 4
-    cooldown_hours: float = 20.0
-    max_backoff_hours: float = 168.0  # 7 days ceiling on repeated skips
-
-
-class VoiceprintClipSelector:
-    """Selects clean, non-overlapping, non-music, non-media single-speaker clips from closed conversations
-    within the last 48 hours for Omi-style daily voiceprint confirmation cards.
-
-    Enforces:
-    - Closed conversations within `window_hours` (default 48h)
-    - Single-speaker sentences >= 2.0s (`min_duration_s`), no cross-talk overlap with other speakers
-    - Excludes `music=1` and `media_spans` (`summary.not_live`)
-    - Excludes voices in the `not_a_person` ignore list (`voiceprint_vault.role=ignored`)
-    - Daily cap <= 4 cards, 20h cooldown, automatic exponential backoff on consecutive skips
+def ignored_voices(rows, checks):
+    """Prefer the heard sentence. Older entries can show another line from that speaker.
+    Read current text only, never persist a separate transcript in the vault.
     """
+    heard = {e["ignored"]: e["start"] for e in checks.get("log", []) if "ignored" in e}
+    for row in rows:
+        item = {"id": row["id"], "at": row["created_at"]}
+        cid = row["source_conv_id"]
+        if cid and (conv := db.conversation(cid)):
+            label = (row["name"] or "").partition("|")[2]
+            start = heard.get(row["id"])
+            line = db.conn().execute(
+                "SELECT substr(text,1,64) FROM sentences WHERE source IS ? AND speaker=? "
+                "AND start BETWEEN ? AND ? AND text!='' ORDER BY start LIMIT 1",
+                (conv.get("device"), label, start or conv["start"], start or conv["end"]),
+            ).fetchone()
+            if line:
+                item["excerpt"] = line[0]
+        yield item
 
-    KV_KEY = "voiceprint_selector"
-
-    def __init__(self, policy: ClipSelectorPolicy | None = None):
-        self.policy = policy or ClipSelectorPolicy()
-
-    def _load_state(self) -> dict:
-        st = db.kv(self.KV_KEY)
-        return dict(st) if isinstance(st, dict) else {}
-
-    def _save_state(self, st: dict) -> None:
-        db.put_kv(self.KV_KEY, st)
-
-    def effective_cooldown_hours(self, consecutive_skips: int) -> float:
-        skips = max(0, int(consecutive_skips))
-        hours = self.policy.cooldown_hours * (2 ** min(skips, 4))
-        return min(hours, self.policy.max_backoff_hours)
-
-    def effective_daily_cap(self, consecutive_skips: int) -> int:
-        skips = max(0, int(consecutive_skips))
-        if skips <= 0:
-            return self.policy.daily_cap
-        return max(1, self.policy.daily_cap // (2 ** min(skips, 2)))
-
-    def _normalized_state(self, now: dt.datetime) -> dict:
-        st = self._load_state()
-        today = _utc_now(now).date().isoformat()
-        if st.get("day") != today:
-            st["day"] = today
-            st["daily_shown"] = 0
-        st.setdefault("consecutive_skips", 0)
-        st.setdefault("cooldown_until", None)
-        return st
-
-    def status(self, now: dt.datetime | None = None) -> dict:
-        now_dt = _utc_now(now)
-        st = self._normalized_state(now_dt)
-        skips = int(st.get("consecutive_skips") or 0)
-        eff_cap = self.effective_daily_cap(skips)
-        eff_cd = self.effective_cooldown_hours(skips)
-        cd_until = _parse_iso(st.get("cooldown_until"))
-        in_cooldown = cd_until is not None and now_dt < cd_until
-        daily_shown = int(st.get("daily_shown") or 0)
-        remaining_today = max(0, eff_cap - daily_shown)
-        return {
-            "day": st["day"],
-            "daily_shown": daily_shown,
-            "daily_cap": self.policy.daily_cap,
-            "effective_daily_cap": eff_cap,
-            "remaining_today": 0 if in_cooldown else remaining_today,
-            "cooldown_hours": self.policy.cooldown_hours,
-            "effective_cooldown_hours": eff_cd,
-            "cooldown_until": _iso_utc(cd_until) if cd_until else None,
-            "in_cooldown": in_cooldown,
-            "consecutive_skips": skips,
-        }
-
-    def record_shown(self, count: int = 1, *, now: dt.datetime | None = None, start_cooldown: bool = False) -> dict:
-        now_dt = _utc_now(now)
-        st = self._normalized_state(now_dt)
-        skips = int(st.get("consecutive_skips") or 0)
-        st["daily_shown"] = int(st.get("daily_shown") or 0) + max(0, int(count))
-        st["last_shown_at"] = _iso_utc(now_dt)
-        if start_cooldown or st["daily_shown"] >= self.effective_daily_cap(skips):
-            cd_h = self.effective_cooldown_hours(skips)
-            st["cooldown_until"] = _iso_utc(now_dt + dt.timedelta(hours=cd_h))
-        self._save_state(st)
-        return self.status(now_dt)
-
-    def record_skip(self, *, now: dt.datetime | None = None) -> dict:
-        """Record a user skip/dismissal: increases consecutive_skips and backs off cooldown + daily cap."""
-        now_dt = _utc_now(now)
-        st = self._normalized_state(now_dt)
-        skips = int(st.get("consecutive_skips") or 0) + 1
-        st["consecutive_skips"] = skips
-        cd_h = self.effective_cooldown_hours(skips)
-        st["cooldown_until"] = _iso_utc(now_dt + dt.timedelta(hours=cd_h))
-        st["last_skip_at"] = _iso_utc(now_dt)
-        self._save_state(st)
-        return self.status(now_dt)
-
-    def record_answer(self, *, now: dt.datetime | None = None, start_cooldown: bool = True) -> dict:
-        """Record a user confirmation/answer: resets skip backoff and sets standard 20h cooldown if batch done."""
-        now_dt = _utc_now(now)
-        st = self._normalized_state(now_dt)
-        st["consecutive_skips"] = 0
-        st["last_answer_at"] = _iso_utc(now_dt)
-        if start_cooldown:
-            st["cooldown_until"] = _iso_utc(now_dt + dt.timedelta(hours=self.policy.cooldown_hours))
-        self._save_state(st)
-        return self.status(now_dt)
-
-    @staticmethod
-    def _has_crosstalk(idx: int, rows: list[dict], starts: list[float], ends: list[float]) -> bool:
-        """True if any other speaker's row overlaps `[starts[idx], ends[idx]]`."""
-        spk = rows[idx].get("speaker")
-        a, b = starts[idx], ends[idx]
-        for j, other in enumerate(rows):
-            if j == idx or other.get("speaker") == spk:
-                continue
-            oa, ob = starts[j], ends[j]
-            if oa < b and ob > a:
-                return True
-        return False
-
-    def eligible_clips(
-        self,
-        *,
-        now: dt.datetime | None = None,
-        allow_other: bool = True,
-        headers: Mapping[str, str] | None = None,
-    ) -> list[dict]:
-        """Collect all clean candidate clips from closed conversations within `window_hours` (ignoring rate cap)."""
-        from alldayrec import sounds, summary
-        decision = evaluate_policy(headers)
-        if not (decision.allowed and decision.enabled and not decision.geo_blocked):
-            return []
-        allow_other = bool(allow_other and decision.allow_other)
-
-        now_dt = _utc_now(now)
-        cutoff = now_dt - dt.timedelta(hours=self.policy.window_hours)
-
-        # Load voice embeddings indexed by (conv, label) for ignored-voice similarity check
-        voice_embs: dict[tuple[str, str], np.ndarray] = {}
-        candidates = db.conn().execute("SELECT conv, label, e, coalesce(first_sample_ms,clip_start), used FROM voices WHERE label IS NOT NULL AND e IS NOT NULL") if allow_other else ()
-        cutoff_ms = extraction_cutoff_ms()
-        for r in candidates:
-            if cutoff_ms is not None and ((at := sample_ms(r[3], r[4])) is None or at <= cutoff_ms):
-                continue
-            v = db.vec(r[2])
-            if v is not None:
-                voice_embs[(r[0], r[1])] = v
-
-        has_owner = owner_npz().exists() or bool(list_vault("owner", now=now_dt))
-        enrolled_others = {
-            r["name"] for r in list_vault("other", now=now_dt) if r.get("name")
-        } | {
-            r[0] for r in db.conn().execute("SELECT name FROM people WHERE name != '我'").fetchall()
-        } if allow_other else set()
-        clips: list[dict] = []
-        cleared_at = db.kv("voiceprints_cleared_at") or ""
-        for conv in all_conversations():
-            if (conv.get("end") or "") <= cleared_at:
-                continue
-            end_dt = _parse_iso(conv.get("end"))
-            if end_dt is None or end_dt < cutoff or end_dt > now_dt + dt.timedelta(minutes=5):
-                continue
-            cid = conv["id"]
-            media_spans = summary.not_live(conv.get("summary"))
-            rows = conversation_rows(conv)
-            if not rows:
-                continue
-            media_labels = summary.media_labels(rows, media_spans) if media_spans else set()
-
-            parsed_starts = []
-            parsed_ends = []
-            for r in rows:
-                sa = _parse_iso(r.get("start"))
-                sb = _parse_iso(r.get("end"))
-                parsed_starts.append(sa.timestamp() if sa else 0.0)
-                parsed_ends.append(sb.timestamp() if sb else 0.0)
-
-            # Pick the best clean segment per (conv, speaker) so one conversation yields distinct speakers cleanly
-            best_per_label: dict[str, dict] = {}
-            for idx, r in enumerate(rows):
-                spk = r.get("speaker")
-                if not spk or spk == "S?":
-                    continue
-                if r.get("music"):
-                    continue
-                if spk in media_labels or summary.in_media(r, media_spans):
-                    continue
-                if sounds.under_music(r, "voices"):
-                    continue
-                dur = parsed_ends[idx] - parsed_starts[idx]
-                if dur < self.policy.min_duration_s:
-                    continue
-                if self._has_crosstalk(idx, rows, parsed_starts, parsed_ends):
-                    continue
-
-                if spk == "我" and has_owner:
-                    continue
-                if spk in enrolled_others:
-                    continue
-                is_anon = bool(_ANON_RE.fullmatch(spk))
-                if not allow_other and has_owner and spk != "我":
-                    continue
-                if not is_anon and spk != "我" and not allow_other:
-                    continue
-
-                emb = voice_embs.get((cid, spk))
-                if is_ignored_voice(cid, spk, emb, now=now_dt):
-                    continue
-
-                capped_dur = min(dur, self.policy.max_duration_s)
-                score = round(capped_dur, 3)
-                cand = {
-                    "conv_id": cid,
-                    "label": spk,
-                    "start": r["start"],
-                    "end": r["end"],
-                    "duration_s": round(dur, 2),
-                    "text": r.get("text") or "",
-                    "device": r.get("source") or conv.get("device"),
-                    "conv_end": conv["end"],
-                    "tier": "owner" if (spk == "我" or not has_owner) else "other",
-                    "score": score,
-                }
-                prev = best_per_label.get(spk)
-                if prev is None or cand["score"] > prev["score"]:
-                    best_per_label[spk] = cand
-
-            clips.extend(best_per_label.values())
-
-        # Newest conversations first, then highest duration score
-        clips.sort(key=lambda c: (c["conv_end"], c["score"]), reverse=True)
-        return clips
-
-    def select(
-        self,
-        *,
-        now: dt.datetime | None = None,
-        limit: int | None = None,
-        allow_other: bool = True,
-        headers: Mapping[str, str] | None = None,
-    ) -> list[dict]:
-        """Return up to `effective_daily_cap` (<=4) clean clips if not in cooldown."""
-        now_dt = _utc_now(now)
-        st = self.status(now_dt)
-        if st["in_cooldown"] or st["remaining_today"] <= 0:
-            return []
-        cap = st["remaining_today"] if limit is None else min(int(limit), st["remaining_today"])
-        if cap <= 0:
-            return []
-        return self.eligible_clips(now=now_dt, allow_other=allow_other, headers=headers)[:cap]
-
-
-# ---------------------------------------------------------------------------
-# Omi Slot 4: voice_learning_state
-# ---------------------------------------------------------------------------
 
 def voice_learning_state(
     headers: Mapping[str, str] | None = None,
@@ -1323,9 +1163,6 @@ def voice_learning_state(
     """
     now_dt = _utc_now(now)
     decision = evaluate_policy(headers)
-    selector = VoiceprintClipSelector()
-    sel_status = selector.status(now_dt)
-
     allowed = _allowed(decision)
     others = allowed and decision.allow_other
     owner_rows = list_vault("owner", now=now_dt) if allowed else []
@@ -1337,19 +1174,20 @@ def voice_learning_state(
     people_count = len(people)
     other_enrolled_names = {r["name"] for r in other_rows if r["name"]} | set(people)
     pending_self = others and bool((db.kv("selfvoice") or {}).get("card")) and not owner_npz().exists()
-    pending_check = others and bool((db.kv("voicecheck") or {}).get("card"))
+    checks = (db.kv("voicecheck") or {}) if others else {}
+    card = checks.get("card")
+    today = account_time.clock(db.conn()).now(now_dt).date().isoformat()
+    pending = 1 + len(card.get("rest", [])) if card and card.get("at", "")[:10] == today else 0
+    skips = checks.get("skips", 0)
 
     if decision.geo_blocked:
         st_name = "geo_blocked"
-        pending_clips = []
     elif not decision.enabled or not decision.allowed:
         st_name = "disabled"
-        pending_clips = []
     else:
-        pending_clips = selector.select(now=now_dt, allow_other=decision.allow_other, headers=headers)
         if owner_enrolled or len(other_rows) > 0 or people_count > 0:
             st_name = "active"
-        elif pending_self or pending_check or len(pending_clips) > 0:
+        elif pending_self or pending:
             st_name = "ready_to_confirm"
         else:
             st_name = "collecting"
@@ -1368,9 +1206,10 @@ def voice_learning_state(
         "vault_count": len(owner_rows) + len(other_rows),
         "ignored_count": len(ignored_rows),
         "contacts_count": contacts_count,
-        "pending_clips_count": len(pending_clips),
+        "pending_clips_count": pending,
+        "check_frequency": "paused" if skips >= 6 else "weekly" if skips >= 3 else "daily",
+        "ignored": list(ignored_voices(ignored_rows, checks)),
         "policy_url": decision.policy_url,
-        "selector": sel_status,
     }
 
 

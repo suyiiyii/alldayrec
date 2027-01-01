@@ -188,12 +188,40 @@ def pick(pool: list[dict], own: np.ndarray, others: list[np.ndarray], n: int = 3
 # Replayed on one instance's 41 days (11-09, K=5 bank, at most 4 a day and 1 a): 3.1 cards a day (4 on 28 of them),
 # 93 c, 19 a, 15 b; a yes was the truth for 52 % of the c cards, 53 % of the a, 13 % of the b (all: 47 %; b before a:
 # 43 %, b 1 a day too: 46 %; with a first and 0.6-0.7 it was 11 %: 9 a cards in 10 were a no that changed nothing).
-CHECK_DAY, CHECK_ME_DAY = 4, 1  # cards a day: all kinds, kind a
+CHECK_LIMIT = 3  # questions on one daily card
 CHECK_H = 48     # from conversations that ended this recently
 NEAR = 0.1     # under PEOPLE_MIN: "others <= 0.63" (diarist): the band between
 NEAR_ME = 0.03   # under OWNER_MIN: 0.6-0.7 was a yes 10 % of the time, 0.65-0.7 19 %, 0.67-0.7 28 %
 ME_S = 10.0      # voice_learning.ME_MIN_S: what 「这是我」 needs to learn 我's voice
 AUTO_MARGIN = 0.08  # c: the replay's auto samples at 0.05 named more strangers, at 0.12 learnt no fewer wrong ones
+
+
+def check_rows(rows: list[dict], label: str, media: list[dict]) -> list[dict]:
+    """Daily checks never fall back to shorter or overlapping clips."""
+    from alldayrec import summary
+    starts = np.array([_s(r["start"]) for r in rows])
+    ends = np.array([_s(r["end"]) for r in rows])
+    pad = np.array([int(r.get("speaker") != label) for r in rows])
+    out = []
+    for i, r in enumerate(rows):
+        a, b = starts[i], ends[i]
+        if (pad[i] or not 5 <= b - a <= 10 or r.get("music") or r.get("dictation")
+                or summary.in_media(r, media) or not r.get("source")):
+            continue
+        # Only the sentence itself can overlap. Other speakers need a full second on both sides.
+        if np.count_nonzero((starts < b + pad) & (ends > a - pad)) != 1 or sounds.under_music(r, "check"):
+            continue
+        out.append(r)
+    return sorted(out, key=lambda r: abs(_s(r["end"]) - _s(r["start"]) - 7))
+
+
+def check_due(st: dict, today: dt.date) -> bool:
+    """At most one batch per local date. Three skipped batches go weekly, six pause."""
+    day = st.get("day")
+    if isinstance(day, list):  # pre-batch counter
+        day = day[0]
+    skips = st.get("skips", 0)
+    return skips < 6 and (not day or (today - dt.date.fromisoformat(day)).days >= (7 if skips >= 3 else 1))
 
 
 def unsure(vs: list[dict], owner: list[np.ndarray], people: dict[str, np.ndarray], named: set[tuple[str, str]],
@@ -204,7 +232,7 @@ def unsure(vs: list[dict], owner: list[np.ndarray], people: dict[str, np.ndarray
     from alldayrec import diarist
     out = []
     for v in vs:
-        if v["n"] < diarist.MIN_ME or v["label"] == "我":
+        if v["n"] < diarist.MIN_ME or v["label"] in ("我", "S?"):
             continue
         e, lab, key = unit(v["e"]), v["label"], f"{v['conv']}|{v['label']}"
         me = max((float(e @ unit(o)) for o in owner), default=0.0)
