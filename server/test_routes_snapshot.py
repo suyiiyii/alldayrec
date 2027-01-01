@@ -13,6 +13,7 @@ ROUTES = [  # (methods, path, handler); app.include_router's routes in its place
     ("PATCH", "/api/firmware/{model}/{version}", "edit"),
     ("GET", "/api/firmware/latest", "latest"),
     ("GET", "/api/firmware/{model}/{version}.zip", "download"),
+    ("GET", "/api/firmware/{model}/mcumgr_smp/{version}.{ext}", "download_mcumgr"),
     ("GET", "/api/addresses", "addresses"),
     ("GET", "/device/{name}", "page"),
     ("GET", "/p/{name}", "page"),

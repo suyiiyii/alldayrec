@@ -817,6 +817,7 @@
 | 未知状态透传 | `POST /api/device-status`：`raw_time_b64`, `time_extra_b64`, `raw_adv_b64`, `adv_extra_b64`, `raw_extra` | 基于 59 B `TIME` 与 3 B `0xFFFF` 基线无损透传 |
 | LR 板控制 | `device_action` 与 `device_command` 分流，`action_prompts` 统一确认 | 原始只放行 `0x30–0x7F`，回复 `0xB0–0xFF`。原生动作独占同步通道，强制格式化见 §5.3。防重、超时、审计、不补发 |
 | 录音设备归属 | §7 同服裁决、§8 原生接入、§9 受管 LR | 先取操作许可，再配对。换址、重配、清配对均不释放归属 |
+| MCUboot/SMP OTA | §10 线协议、共享向量 `docs/test-vectors/mcumgr_smp_v1.json`、`/api/firmware*` 双通道 | 仓内纯代码实现零新增第三方依赖；按 GATT 自动路由且禁跨通道刷机（`transportMismatch`）；默认 `confirm:false` Test 模式由新固件自确认 |
 
 ---
 
@@ -1024,3 +1025,193 @@ result_sig = Sign(board,  "LR1/R" || RESULT[0:53])
 - 同一套字节样例验证 20 B 帧、签名与回执、初认领、已有配对、续期、清配对、释放与重新认领。注入错片、换设备、错误密钥、旧代次、过期、断电及回执丢失，验证不放行、不降级、不重复执行。
 - 两部手机正反向接力、并发申请、撤销共享、换号和后台恢复。检查首个配对请求和首个音频订阅的顺序，前置拒绝时两者均为零，配对后失败也不得订阅音频。覆盖旧强绑挂起、同名两板、换址重配、DFU 回连、D3200 两种厂商位和旧服原机。
 - 两租户与另一实例分别验证未知拒绝、转让中断和 A → B → A 的补传边界。后续实板另测配对表容量、掉电持久化、清除后录音恢复及固件回退。引导程序、物理重刷和独立实例间的信任不由 App 保证。
+
+---
+
+## 10. MCUboot / SMP (MCUmgr) BLE OTA 协议 v1
+
+为在商店版 App 冻结前预埋标准 AB 双分区空中升级能力，本节锁定双端 App（Android / iOS）、服务端与 Zephyr MCUboot 固件共用的 **SMP (Simple Management Protocol / MCUmgr) over BLE** 协议规格、MCUboot 签名镜像校验规则、GATT 自动路由与服务端 `/api/firmware*` 双通道兼容契约。字节级确定性测试向量见 `docs/test-vectors/mcumgr_smp_v1.json`。
+
+本协议与现役 Adafruit Legacy DFU（`00001530-1212-EFDE-1523-785FEABCD123`）严格共存、零破坏向后兼容。
+
+### 10.1 客户端架构选型与合规对比
+
+双端 App 统一采用 **仓内自研轻量纯代码 SMP v1/v2 BLE 客户端（零新增第三方依赖）**，Android（Kotlin）与 iOS（Swift）各维护独立纯代码实现，并共用 `docs/test-vectors/mcumgr_smp_v1.json` 作为字节级黄金测试集。
+
+| 评估维度 | 仓内自研轻量纯代码 SMP v1/v2 客户端（已选定） | Nordic 官方库（`mcumgr-android` + `iOSMcuManagerLibrary`） |
+|---|---|---|
+| **开源协议（License）** | **MIT**（与本仓一致，无传递依赖许可证义务） | BSD-3-Clause / Apache-2.0，且附带传递依赖（Android 侧引入 Jackson CBOR / SLF4J；iOS 侧引入 `SwiftCBOR`、`iOS-BLE-Library` 等） |
+| **F-Droid 合规性** | **0 新增第三方/闭源依赖**，纯源码可复现构建 | 无闭源二进制，但引入多条 Maven 传递依赖，增加 F-Droid 供应链审计与构建复现面 |
+| **iOS Privacy Manifest** | **0 新增 Required Reason API 声明**（仅复用已有的 CoreBluetooth / Foundation / CryptoKit） | 需逐一核查并合并上游 SwiftPM 依赖的 `PrivacyInfo.xcprivacy` 声明 |
+| **最低系统版本与 SDK 兼容** | 完全沿用现行基线（**iOS 15+ / Android `minSdk 29` / `targetSdk 37`**），无额外工具链风险 | 需随上游适配 Xcode 27.2 / Swift 6 并发检查与 Android `targetSdk 37` 及 Jackson R8 混淆规则 |
+| **包体增量** | **~15 KB**（仅实现 OTA 必需的确定性 CBOR 子集、8 B SMP 帧、Image/OS 3 条命令与 MCUboot TLV 校验） | **~1.5–3 MB**（打包完整 FS / Shell / Stats / Config / Log 等未用管理组与完整序列化框架） |
+| **CI 确定性可测性** | **Linux CI（`StoreCheck` + JUnit + pytest）100% 离线确定性测试**：直接对共享测试向量与模拟外设状态机跑字节级回归 | 深度耦合平台 BLE 栈与上游回调对象，无真机环境下难以做完整字节级状态机回归 |
+| **工程维护边界** | 仅需 1 个 GATT 特征 + 8 B 帧头 + 3 条命令，每端约 500–800 行纯代码，冻结版 App 行为完全可控 | 冻结后若上游库在 R8/新系统版本踩坑无法热修 |
+
+### 10.2 BLE GATT 传输层与 SMP 线协议（对齐 NCS v2.7.0）
+
+#### 1) GATT UUID 与链路安全（锁定 NCS v2.7.0 `smp_bt.c`）
+
+| 角色 | UUID | 属性与安全要求 |
+|---|---|---|
+| **SMP Service** | `8D53DC1D-1DB7-4CD3-868B-8A527460AA84` | 主服务；发现此服务即判定设备走 `mcumgr_smp` 通道 |
+| **SMP Characteristic** | `DA2E7828-FBCE-4E01-AE9E-261174997C48` | **Write Without Response** + **Notify**（CCCD `00002902-0000-1000-8000-00805F9B34FB`）；固件侧要求**已加密 / 已配对（bonded/encrypted）BLE 链路**，明文链路拒绝写入与通知 |
+| **Legacy DFU Service（对照）** | `00001530-1212-EFDE-1523-785FEABCD123` | 现役 Adafruit Bootloader 通道（`legacy_dfu`），严禁与 SMP 混用 |
+
+#### 2) 8 字节大端 SMP Header
+
+所有多字节整数字段采用**大端序（Big-Endian）**，紧随 8 字节头之后为 `len` 字节 CBOR 载荷：
+
+| 偏移 | 长度 | 字段 | 定义 |
+|---|---|---|---|
+| `0` | 1 B | `ver \| op` | `byte0 = ((ver & 0x03) << 3) \| (op & 0x07)`；高 3 位保留恒为 `0`。`ver`: `0` = SMP v1、`1` = SMP v2；`op`: `0` = Read Req、`1` = Read Rsp、`2` = Write Req、`3` = Write Rsp |
+| `1` | 1 B | `flags` | 保留标志，固定 `0x00` |
+| `2..3` | 2 B | `len` | `uint16 BE`，仅计 CBOR 载荷字节数（不含本 8 字节头） |
+| `4..5` | 2 B | `group` | `uint16 BE`，管理组 ID：`0` = OS Management、`1` = Image Management |
+| `6` | 1 B | `seq` | `uint8`，请求序号（`0..255` 递增），响应原样回显用于匹配在途请求 |
+| `7` | 1 B | `id` | `uint8`，组内命令 ID（见下表） |
+
+- **客户端版本协商**：客户端默认发送 **SMP v2（`ver = 1`）** 请求（亦兼容发送 `ver = 0`）；接收端**必须同时支持解析 `ver = 0` 与 `ver = 1` 响应**。
+- **本协议使用的 SMP 命令集合**：
+
+| 命令 | `op` (Req / Rsp) | `group` | `id` | 请求 CBOR 载荷 |
+|---|---|---|---|---|
+| `Image State Read` | `0` / `1` | `1` | `0` | `{}` |
+| `Image Upload` | `2` / `3` | `1` | `1` | 首包（`off == 0`）：`{"image": 0, "len": <u32>, "off": 0, "sha": <32B file_sha256>, "data": <bstr>}`；续传包（`off > 0`）：`{"off": <u32>, "data": <bstr>}` |
+| `Image State Write` | `2` / `3` | `1` | `0` | `{"hash": <32B tlv_sha256>, "confirm": false}`（可选 `confirm: true`） |
+| `OS Reset` | `2` / `3` | `0` | `5` | `{}` |
+
+#### 3) BLE 通知分片重组与 MTU 自适应分片写入
+
+- **通知分片重组（设备 → 手机）**：
+  1. 维护单帧重组缓冲 `buf`，每次收到 SMP 特征 Notify 将负载追加到 `buf`。
+  2. 当 `buf.len < 8` 时继续等待后续 Notify 包（不提前解析）。
+  3. 当 `buf.len >= 8` 时，计算期望总帧长 `expected = 8 + uint16_be(buf[2..4])`。
+  4. 防御上限：若 `expected > 4096`，立即清空缓冲并判为 `bad_frame`。
+  5. 继续追加直到 `buf.len == expected`；若 `buf.len > expected`（越界溢出），清空缓冲并判为 `bad_frame`。
+  6. 帧收齐后解析 8 字节头与 `buf[8..expected]` CBOR 载荷，清空缓冲，并核对 `op` 为对应响应（`1` 或 `3`）、`group`、`id`、`seq` 与当前在途请求一致；序号失配的迟到帧丢弃并记日志。
+- **MTU 自适应 8 字节对齐分片（手机 → 设备）**：
+  - 单次 ATT 写负载上限 `att_payload = max(20, negotiated_mtu - 3)`。
+  - `Image Upload` 优先使整帧 `8 + cbor_len <= att_payload`（单包直达，避免固件侧多包写重组竞态）：从 `att_payload` 扣除 8 B SMP 头及当前包的 CBOR 键/头开销后，**将 `data` 长度向下对齐到 8 字节整数倍**（`(budget // 8) * 8`，最小 8 字节；最后一片按剩余精确长度 `len(bin) - off` 发送），兼顾 MCUboot 4 B / 8 B Flash 写块对齐。
+  - 若某帧序列化总长大于 `att_payload`（例如 MTU = 23 下的首包 `Image Upload` 含 32 B `sha`），客户端必须按 `att_payload` 连续分片经 Write Without Response 发送，直到整帧发完再等待响应（iOS 遵循 `canSendWriteWithoutResponse` 流控，Android 按写回调/短间隔节流）。
+  - **超时**：普通命令等待响应 10 秒；`Image Upload` 首包（`off == 0`，可能触发 Slot 1 Flash 整区擦除）等待响应上限放宽至 **20 秒**。
+
+#### 4) CBOR 确定性子集（RFC 8949）与错误码兼容
+
+- **编码（手机 → 设备）**严格采用 RFC 8949 §4.2.1 确定性定长子集：
+  - **Major 0**（无符号整数 `0..2^64-1`）：最短宽度编码（`0..23` 单字节、`0x18` + u8、`0x19` + u16 BE、`0x1a` + u32 BE、`0x1b` + u64 BE）；
+  - **Major 1**（负整数 `-1 - n`）：同最短宽度规则；
+  - **Major 2**（字节串 `bstr`）与 **Major 3**（UTF-8 文本串 `tstr`）：定长头 + 原始字节；
+  - **Major 4**（定长数组）与 **Major 5**（定长映射）：Map 键按**编码后 CBOR 字节序列的字典序**排序（对短文本键即先按字节长度升序、同长按字节序升序，例如 `Image Upload` 首包键序为 `"len" < "off" < "sha" < "data" < "image"`；`Image State Write` 键序为 `"hash" < "confirm"`）；
+  - **Major 7**：仅使用 `false`（`0xF4`）、`true`（`0xF5`）、`null`（`0xF6`）。
+- **解码（设备 → 手机）**：
+  - 支持全部上述 Major 0/1/2/3/4/5/7 类型（含 `0xF7` `undefined` 映射为 `null`）；
+  - **必须同时兼容不定长数组（`0x9F ... 0xFF`）与不定长映射（`0xBF ... 0xFF`）**：Zephyr NCS v2.7.0 的 `zcbor` 在未开启 canonical 模式时默认输出不定长容器，以 `0xFF` break 终止；
+  - 忽略响应映射中不认识的扩展键，保证未来固件新增字段向后兼容。
+- **SMP v1 / v2 错误响应统一判定**：
+  - 若顶层存在整数 `rc` 且 `rc != 0` → 视为 SMP 通用错误（`MGMT_ERR_*`，如 `3 = EINVAL`、`8 = ENOTSUP`、`9 = ECORRUPT`、`10 = EBUSY`）；
+  - 若顶层存在映射 `err` 且整数 `err.rc != 0` → 视为 SMP v2 组错误（记录 `err.group` 与 `err.rc`，如 `group=1, rc=4` 为 `IMG_MGMT_ERR_INVALID_OFFSET`，`rc=8` 为 `IMG_MGMT_ERR_INVALID_HASH`）；
+  - `rc == 0` 或两者均缺省视为成功。
+
+### 10.3 AB 双槽安全升级状态机
+
+1. **前置闸门与镜像校验**：校验型号一致、通道一致（`mcumgr_smp`，跨通道立即返回 `transportMismatch`）、电量门槛（`<20%` 或 `<3650mV`）、下载包整体 SHA-256 及 §10.4 MCUboot 头与 TLV `0x10` SHA-256；通过 `SU-1806` 归属许可 `prepareDfu` → `Ownership.takeDfu()` 取得升级独占（`finally` 中无条件 `Ownership.finishDfu()`）。
+2. **步骤 1 · `Image State Read`**：读取当前槽位状态列表 `images[]`（字段 `slot`、`version`、`hash`、`bootable`、`pending`、`confirmed`、`active`、`permanent`）。
+   - 核验 `slot == 0` 处于 `active == true` 且 `confirmed == true`（若当前仍在未确认测试态，中止升级避免破坏回滚状态）。
+   - 若 `slot == 1` 已存在且 `bootable == true` 且 `hash == tlv_sha256`，可跳过上传直接进入步骤 4。
+3. **步骤 2 · `Image Upload`（支持断点续传）**：
+   - 首包 `off = 0` 携带 `image: 0`、`len: len(bin)`、`off: 0`、`sha: SHA256(bin)`（整文件 32 B 会话标识）、`data: chunk0`；
+   - 固件响应返回已落盘偏移 `off`（若固件已保留同一 `sha` 的部分上传，可能直接返回大于首包长度的 `off` 实现断点续传）；
+   - 后续包仅携带 `off` 与 `data`，始终以固件回传的 `off` 为下一片起点，直到 `off == len(bin)`；持续回调 `(sentBytes, totalBytes)` 进度；若固件返回非法 `off`（大于 `len` 或倒退死循环）或非零错误码，立即中止。
+4. **步骤 3 · 上传后复查 `Image State Read`**：重新查询槽位，必须核验 `slot == 1` 存在、`bootable == true` 且 `hash == tlv_sha256`（与待刷 `.bin` 的 `IMAGE_TLV_SHA256` 逐字节相等）；不符则立即中止，绝不标记 pending 或复位。
+5. **步骤 4 · `Image State Write`（强制默认 Test 模式）**：
+   - 默认发送 `{"hash": slot1_hash, "confirm": false}`（**Test 模式**），响应核验 `slot == 1` 的 `pending == true` 且 `permanent != true`。
+   - **回滚安全红线**：正常 OTA **绝不直接发送 `confirm: true`（permanent）**。重启后 MCUboot 将 Slot 1 临时切入 Slot 0 运行，由新固件完成 NOR 存储初始化、BLE 广播启动、WDT 运行与健康稳定窗口自检后自行调用 `boot_write_img_confirmed()` 永久确认；若新固件崩溃、死循环或触发看门狗复位，MCUboot 自动回滚到旧 Slot 0 固件。
+   - 客户端同时实现可选 `confirm: true` 能力，仅用于显式诊断或人工确认接口，不得作为默认升级路径。
+6. **步骤 5 · `OS Reset`**：发送 `{}`（`op=2, group=0, id=5`）触发重启。发送后固件可能立即断开 BLE（甚至在回包到达前复位），客户端对紧随 `OS Reset` 发生的断连按预期处理。
+7. **步骤 6 · 释放闸门与重启回连**：调用 `Ownership.finishDfu()` 交还 DFU 独占；等待设备完成 MCUboot Swap 启动（nRF52840 内部 Flash 约 5–25 秒），按 §8 正常归属流程重连，核对新版本号并上报升级结果（`/api/upgrades` / `device-log`）。
+
+### 10.4 MCUboot 签名 `.bin` 校验与 `.zip` 封装格式
+
+#### 1) MCUboot `image_header`（32 字节固定头，小端序）
+
+| 偏移 | 长度 | 类型 | 字段与校验规则 |
+|---|---|---|---|
+| `0x00` | 4 B | `uint32 LE` | `ih_magic`：必须等于 **`0x96f3b83d`**（字节序 `3d b8 f3 96`） |
+| `0x04` | 4 B | `uint32 LE` | `ih_load_addr` |
+| `0x08` | 2 B | `uint16 LE` | `ih_hdr_size`：必须 `>= 32`（典型值 `0x0200` = 512 B） |
+| `0x0A` | 2 B | `uint16 LE` | `ih_protect_tlv_size`：`0` 表示无受保护 TLV；非 `0` 时必须 `>= 4` |
+| `0x0C` | 4 B | `uint32 LE` | `ih_img_size`：必须 `> 0`，且 `ih_hdr_size + ih_img_size + ih_protect_tlv_size <= len(bin)` |
+| `0x10` | 4 B | `uint32 LE` | `ih_flags` |
+| `0x14` | 8 B | `u8,u8,u16,u32` | `iv_major`、`iv_minor`、`iv_revision`、`iv_build_num` |
+| `0x1C` | 4 B | `uint32 LE` | `_pad1` |
+
+#### 2) TLV 区解析与 `IMAGE_TLV_SHA256` 校验
+
+1. **可选 Protected TLV 区**（仅当 `ih_protect_tlv_size > 0`）：
+   - 起始偏移 `prot_off = ih_hdr_size + ih_img_size`；
+   - 前 4 字节为 `image_tlv_info`（小端）：`it_magic == 0x6908`（字节 `08 69`）、`it_tlv_tot == ih_protect_tlv_size`；
+   - 其后 `[prot_off + 4, prot_off + ih_protect_tlv_size)` 内每条 TLV 为 `(it_type: u16 LE, it_len: u16 LE, value[it_len])`，不得越界。
+2. **必填 Unprotected TLV 区**：
+   - 起始偏移 `tlv_off = ih_hdr_size + ih_img_size + ih_protect_tlv_size`；
+   - 前 4 字节为 `image_tlv_info`（小端）：`it_magic == 0x6907`（字节 `07 69`）、`it_tlv_tot >= 4` 且 `tlv_off + it_tlv_tot <= len(bin)`；
+   - 扫描 `[tlv_off + 4, tlv_off + it_tlv_tot)` 内全部 TLV 条目（校验无截断、无越界），必须恰好找到一条 **`IMAGE_TLV_SHA256`**（`it_type == 0x0010`，`it_len == 32`），记其 32 字节值为 `tlv_sha256`。
+3. **摘要核对（区分两个 SHA-256）**：
+   - **`mcuboot_hash`（即 `tlv_sha256`）**：必须满足 `SHA256(bin[0 : ih_hdr_size + ih_img_size + ih_protect_tlv_size]) == tlv_sha256`。该值与固件 `Image State Read` 返回的 `images[i].hash` 及 `Image State Write` 传入的 `hash` 完全一致，写入服务端元数据字段 `mcuboot_hash`。
+   - **`file_sha256`**：`SHA256(bin)`（含 unprotected TLV 的完整 `.bin` 摘要），用作 `Image Upload` 首包 `sha` 会话标识与 `manifest.json` 中 `files[0].sha256`。
+
+#### 3) MCUboot SMP `.zip` 封装格式（`manifest.json`）
+
+构建产物可为原始签名 `.bin`（`format: "mcuboot_bin"`）或标准 `.zip` 封装（`format: "mcuboot_zip"`）。`.zip` 根目录包含 `manifest.json` 与镜像文件（如 `app_update.bin`）：
+
+```json
+{
+  "transport": "mcumgr_smp",
+  "format": "mcuboot_zip",
+  "model": "LR-R2C",
+  "version": "20270101.120000-abcdef0",
+  "files": [
+    {
+      "file": "app_update.bin",
+      "image_index": 0,
+      "size": 327680,
+      "sha256": "<64-hex-sha256-of-app_update.bin>",
+      "mcuboot_hash": "<64-hex-tlv-0x10-sha256>"
+    }
+  ]
+}
+```
+
+服务端入库与 App 刷机前均须校验：`file` 为安全相对路径且存在于 zip 中、`size` 与解压后字节数一致、`sha256` 与 `SHA256(bin)` 一致、`mcuboot_hash` 与解析所得 TLV `0x10` 摘要一致；若提供 `model` / `version` 则须与目标型号和版本一致。
+
+### 10.5 App GATT 自动路由、防错闸门与服务端双通道 API
+
+#### 1) App GATT 自动路由与防错闸门
+
+- **按连接设备实测 GATT 服务判定 `otaTransport`**（不按型号名硬编码，允许同一型号如 `LR-R2C` 同时存在 Adafruit 旧板与 MCUboot 新板）：
+  - 连接设备发现 SMP 服务 `8D53DC1D-1DB7-4CD3-868B-8A527460AA84`（含特征 `DA2E7828-FBCE-4E01-AE9E-261174997C48`）→ `otaTransport = "mcumgr_smp"`；
+  - 否则（存在 Legacy DFU `00001530-1212-EFDE-1523-785FEABCD123` 或传统 LR 固件）→ `otaTransport = "legacy_dfu"`。
+- **严禁跨通道刷机**：Flutter 与原生层独立核对「目标包通道 == 设备 `otaTransport`」且核对包内魔数/manifest 形态；`mcumgr_smp` 包绝不发给 `legacy_dfu` 设备，反之亦然，任何不匹配立即拒绝并返回明确错误码 **`transportMismatch`**。
+- **沿用与豁免闸门**：
+  - `mcumgr_smp` 设备**跳过** Adafruit 专属的 `bootloader == "0.6.0"` 与 `dfuBootUnknown` 拦阻；
+  - `mcumgr_smp` 设备 **100% 沿用** `SU-1806` 归属许可（`prepareDfu` / `takeDfu` / `finishDfu`）、型号一致、版本防重复、低电门槛（`<20%` / `<3650mV`，UI 可显式二次确认突破、网页桥禁止突破）与下载包整文件 SHA-256 校验。
+- **下载路径选择**：新 App 按设备 `otaTransport` 请求 `GET /api/firmware?model=<model>&transport=<otaTransport>`，并优先使用服务端元数据返回的 `download_path` 下载（仅当连接旧服务端缺少 `download_path` 且设备为 `legacy_dfu` 时回退 `/api/firmware/{model}/{version}.zip`）。
+
+#### 2) 服务端 `/api/firmware*` 双通道最小兼容契约
+
+- **双通道独立落盘（同型号同 commit 零冲突共存）**：
+  - Legacy DFU `.zip`（`manifest.json` 无 `transport` 或为 `"legacy_dfu"`）：继续落盘 `DATA/firmware/<model>/{version}.zip` 与 `{version}.json`；
+  - MCUboot SMP `.zip` 或签名 `.bin`：校验魔数 `0x96f3b83d` 与 TLV `0x10` SHA-256 后，落盘至独立子目录 `DATA/firmware/<model>/mcumgr_smp/{version}.{zip|bin}` 与 `{version}.json`。旧版服务端与旧版扫描逻辑绝不会误读子目录。
+- **元数据字段（100% 保留原有字段，向后兼容读取旧 `.json` 时自动补齐缺省字段）**：
+  - 原有字段不变：`model`、`version`、`commit`、`built`、`notes`、`size`、`sha256`、`uploaded`；
+  - `legacy_dfu` 新增：`"transport": "legacy_dfu"`、`"format": "legacy_dfu_zip"`、`"download_path": "/api/firmware/{model}/{version}.zip"`；
+  - `mcumgr_smp` 新增：`"transport": "mcumgr_smp"`、`"format": "mcuboot_zip" | "mcuboot_bin"`、`"download_path": "/api/firmware/{model}/mcumgr_smp/{version}.{zip|bin}"`、`"mcuboot_hash": "<64 lowercase hex>"`。
+- **接口与兼容路由规则**：
+  - `POST /api/firmware?model=...&version=...&commit=...&built=...&notes=...[&transport=legacy_dfu|mcumgr_smp]`：自动识别 Legacy `.zip`、MCUboot `.zip` 与 MCUboot 原始 `.bin`；若显式传 `transport` 且与包体不符返回 `400`；损坏/魔数错误/截断/SHA-256 不符的 MCUboot 包返回 `400`。
+  - `GET /api/firmware?model=X[&transport=legacy_dfu|mcumgr_smp]` 与 `GET /api/firmware/latest?model=X[&transport=legacy_dfu|mcumgr_smp]`：
+    - 非法 `transport` 返回 `400`；
+    - 显式传入 `transport` 时，严格只返回对应通道的版本列表或最新版本（无包时列表返回 `[]`、`latest` 返回 `404`）；
+    - **省略 `transport`（兼容旧 1.9.x App）**：若该 `model` 存在 `legacy_dfu` 包，**仅返回 `legacy_dfu` 视图**（确保现役 `LR-R2C` / `LR-P1` / `LR-N4` 绝不误拿 MCUboot 包）；仅当该 `model` 没有任何 `legacy_dfu` 包、只有 `mcumgr_smp` 包时（如未来 `LR-N6`），才返回 `mcumgr_smp` 视图。
+  - `GET /api/firmware/{model}/{version}.zip`：现役 Legacy DFU 下载路由保持不变。
+  - `GET /api/firmware/{model}/mcumgr_smp/{version}.{ext}`：新增 MCUboot SMP 下载路由，`ext` 仅允许 `zip` / `bin`（其他返回 `400`，包不存在返回 `404`）。
+  - `PATCH /api/firmware/{model}/{version}?notes=...[&transport=legacy_dfu|mcumgr_smp]`：支持可选 `transport` 修改对应通道的 release notes（省略时优先 `legacy_dfu`，不存在时回退 `mcumgr_smp`）。
