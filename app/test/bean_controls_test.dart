@@ -17,6 +17,7 @@ void main() {
     addTearDown(tester.view.reset);
     final commands = <Map>[];
     var connected = true, recording = true, paused = false;
+    int total = 7551136;
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'recorder') return {'name': 'D3200-TEST', 'model': 'D3200'};
@@ -25,7 +26,7 @@ void main() {
           'running': true,
           'connected': connected,
           'source': 'ble',
-          'hw': {'name': 'D3200-TEST', 'model': 'D3200', 'recording': recording, 'battery': 80},
+          'hw': {'name': 'D3200-TEST', 'model': 'D3200', 'recording': recording, 'battery': 80, 'total_kb': total},
           'pausedUntil': paused ? DateTime.now().millisecondsSinceEpoch + 900000 : 0,
           'sync': {'phase': 'catching', 'held': 'recording', 'owed_s': 7200},
         };
@@ -77,6 +78,12 @@ void main() {
       {'action': 'stop', 'seconds': 0},
       {'action': 'start', 'seconds': 0},
     ]);
+    expect(find.textContaining('读不到自己的存储'), findsNothing);
+    total = 0;
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('读不到自己的存储'), findsOneWidget);
+    expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, '开始录音')).onPressed, isNotNull);
     connected = false;
     await tester.pump(const Duration(seconds: 2));
     await tester.pumpAndSettle();

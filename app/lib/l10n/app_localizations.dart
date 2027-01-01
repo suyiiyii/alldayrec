@@ -2270,6 +2270,18 @@ abstract class AppLocalizations {
   /// **'连上录音豆后才能控制录音。'**
   String get beanNeedsLink;
 
+  /// No description provided for @beanStorageTile.
+  ///
+  /// In zh, this message translates to:
+  /// **'读不到'**
+  String get beanStorageTile;
+
+  /// No description provided for @beanNoStorage.
+  ///
+  /// In zh, this message translates to:
+  /// **'录音豆读不到自己的存储，现在录不了音。断开后重连，或放进充电仓充一会儿再试。'**
+  String get beanNoStorage;
+
   /// No description provided for @beanControlFailed.
   ///
   /// In zh, this message translates to:
@@ -2999,7 +3011,7 @@ abstract class AppLocalizations {
   /// No description provided for @findRecorders.
   ///
   /// In zh, this message translates to:
-  /// **'查找周边录音豆'**
+  /// **'查找周边LR录音豆'**
   String get findRecorders;
 
   /// No description provided for @findRecordersSub.
@@ -3011,7 +3023,7 @@ abstract class AppLocalizations {
   /// No description provided for @findRecordersHelp.
   ///
   /// In zh, this message translates to:
-  /// **'列出附近扫描到的 AllDayRec 录音硬件，点一下即可让它蜂鸣并红绿爆闪；支持为每台设备设置别名方便区分。'**
+  /// **'列出附近扫描到的LR录音豆，点一下即可让它蜂鸣并红绿爆闪；支持为每台设备设置别名方便区分。'**
   String get findRecordersHelp;
 
   /// No description provided for @findRing.
@@ -3053,7 +3065,7 @@ abstract class AppLocalizations {
   /// No description provided for @findRecorderAction.
   ///
   /// In zh, this message translates to:
-  /// **'寻找录音豆'**
+  /// **'寻找LR录音豆'**
   String get findRecorderAction;
 
   /// No description provided for @findRecorderSub.
@@ -3785,7 +3797,7 @@ abstract class AppLocalizations {
   /// No description provided for @manageHelp.
   ///
   /// In zh, this message translates to:
-  /// **'「寻找录音豆」让它蜂鸣并红绿闪灯，按一下它的按键就静音。别名只存在这台手机上。'**
+  /// **'「寻找LR录音豆」让它蜂鸣并红绿闪灯，按一下它的按键就静音。别名只存在这台手机上。'**
   String get manageHelp;
 
   /// No description provided for @beanWifiHelp.
