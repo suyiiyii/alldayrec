@@ -27,6 +27,10 @@ void transport_queue_vad_flush(void);
 void transport_mark_audio_skipped(void);
 bool transport_take_audio_skipped(void);
 struct bt_conn *get_current_connection();
+#ifdef CONFIG_BOOTLOADER_MCUBOOT
+// the same with a reference, the caller's to drop, and the count of connections so far
+struct bt_conn *lr_conn_ref(atomic_val_t *generation);
+#endif
 int bt_on();
 int bt_off();
 

@@ -417,6 +417,7 @@ static bool adv_fast_boost_active(void)
 
 #ifdef CONFIG_BOOTLOADER_MCUBOOT
 static volatile bool adv_up;  // the last start took
+static bool adv_barred;       // lr_mcuboot_start() left SMP open to anyone
 
 bool lr_adv_up(void)
 {
@@ -482,6 +483,11 @@ static K_WORK_DELAYABLE_DEFINE(adv_work, adv_restart);
 
 static void adv_refresh(void)
 {
+#ifdef CONFIG_BOOTLOADER_MCUBOOT
+    if (adv_barred) {
+        return;
+    }
+#endif
     k_work_reschedule(&adv_work, K_NO_WAIT);
 }
 
@@ -1120,7 +1126,11 @@ int transport_start()
 
     // Start advertising (keep 100-150 ms fast boost for 30 s after boot/wake before settling to bonded interval)
 #ifdef CONFIG_BOOTLOADER_MCUBOOT
-    lr_mcuboot_start();
+    err = lr_mcuboot_start();
+    if (err) {
+        adv_barred = true;
+        return err;
+    }
 #else
     bt_gatt_service_register(&dfu_service);
 #endif
@@ -1160,6 +1170,17 @@ struct bt_conn *get_current_connection()
 {
     return current_connection;
 }
+
+#ifdef CONFIG_BOOTLOADER_MCUBOOT
+struct bt_conn *lr_conn_ref(atomic_val_t *generation)
+{
+    k_sched_lock();  // connected() and disconnected() swap it on cooperative threads: not halfway here, not meanwhile
+    struct bt_conn *conn = current_connection ? bt_conn_ref(current_connection) : NULL;
+    *generation = atomic_get(&connection_generation);
+    k_sched_unlock();
+    return conn;
+}
+#endif
 
 int transport_queue_audio_frame(uint32_t frame_no, const uint8_t *buffer, size_t size, bool after_gap)
 {
