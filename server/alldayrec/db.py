@@ -52,8 +52,6 @@ def init():
                       (json.dumps(normalize_audio_retention(initial)),))
         c.execute("INSERT OR IGNORE INTO kv(key,value) VALUES ('recorder_ownership:tenant_uid',?)",
                   (json.dumps(f"ten_{secrets.token_hex(12)}"),))
-        c.execute("INSERT OR IGNORE INTO kv(key,value) VALUES ('recorder_ownership:subject_id',?)",
-                  (json.dumps(f"sub_{secrets.token_hex(12)}"),))
 
     # Derived state can be rebuilt on every start. Don't hold the migration's write
     # lock during clustering, or during the FTS downgrade path (requires autocommit).

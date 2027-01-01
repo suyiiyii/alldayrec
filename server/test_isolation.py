@@ -244,16 +244,6 @@ REQUESTS = {
     ("POST", "/api/voiceprints/ignore"): ("POST", "/api/voiceprints/ignore", dict(json={"embedding": [1.0] + [0.0] * 191, "label": "tv"})),
     ("DELETE", "/api/voiceprints"): ("DELETE", "/api/voiceprints", {}),
     ("POST", "/api/recorder-ownership/certificate"): ("POST", "/api/recorder-ownership/certificate", dict(json={})),
-    ("POST", "/api/recorder-ownership/query"): ("POST", "/api/recorder-ownership/query", dict(json={})),
-    ("POST", "/api/recorder-ownership/claim"): ("POST", "/api/recorder-ownership/claim", dict(json={})),
-    ("POST", "/api/recorder-ownership/share"): ("POST", "/api/recorder-ownership/share", dict(json={})),
-    ("POST", "/api/recorder-ownership/lease"): ("POST", "/api/recorder-ownership/lease", dict(json={})),
-    ("POST", "/api/recorder-ownership/renew"): ("POST", "/api/recorder-ownership/renew", dict(json={})),
-    ("POST", "/api/recorder-ownership/release"): ("POST", "/api/recorder-ownership/release", dict(json={})),
-    ("POST", "/api/recorder-ownership/grant"): ("POST", "/api/recorder-ownership/grant", dict(json={})),
-    ("POST", "/api/recorder-ownership/commit"): ("POST", "/api/recorder-ownership/commit", dict(json={})),
-    ("POST", "/api/recorder-ownership/result"): ("POST", "/api/recorder-ownership/result", dict(json={})),
-    ("POST", "/api/recorder-ownership/close"): ("POST", "/api/recorder-ownership/close", dict(json={})),
 }
 SHARED = {  # routes with no tenant data: the same for every tenant, by design
     "/": "the web app's page", "/conversations": "page", "/c/{conv_id}": "page", "/episode/{ep_id}": "page", "/record": "page", "/import": "page", "/speakers": "page",
