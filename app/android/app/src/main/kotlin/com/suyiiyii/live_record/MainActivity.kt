@@ -35,6 +35,30 @@ class MainActivity : FlutterActivity() {
     private var entries: MethodChannel? = null
     private var pendingDeepLink: String? = null
 
+    // Called only by the explicit add flow, from its BLE worker. No confirmation survives a link.
+    private fun confirmTransfer(name: String, timeoutMs: Long): Boolean {
+        val answer = java.util.concurrent.CompletableFuture<Boolean>()
+        var dialog: android.app.AlertDialog? = null
+        runOnUiThread {
+            if (answer.isDone || isFinishing || isDestroyed || !hasWindowFocus()) {
+                answer.complete(false)
+                return@runOnUiThread
+            }
+            dialog = android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.recorder_transfer_title)
+                .setMessage(getString(R.string.recorder_transfer_message, name))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.recorder_transfer_accept) { _, _ -> answer.complete(true) }
+                .setOnDismissListener { answer.complete(false) }
+                .show()
+        }
+        return try { answer.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        finally {
+            answer.complete(false)
+            runOnUiThread { dialog?.dismiss() }
+        }
+    }
+
     private fun captureDeepLink(intent: Intent?) {
         val raw = intent?.getStringExtra(LiveSummaryPushReceiver.EXTRA_DEEP_LINK)?.takeIf { it.startsWith("alldayrec://") }
             ?: intent?.getStringExtra("localLink")?.takeIf { it.startsWith("local:") }
@@ -269,7 +293,7 @@ class MainActivity : FlutterActivity() {
                         allowGlancePoll = call.argument<Boolean>("pollTalk"),
                         hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
                     )
-                    Ownership.login(RecordingAccount.prefs(this), call.argument("ownershipBearer"))
+                    Ownership.login(this, call.argument("ownershipBearer"))
                     if (call.argument<String>("source") == "ble" && !Ownership.maySwitch(this))
                         return@setMethodCallHandler result.error("permission_denied", null, null)
                     val i = RecordingAccount.intent(this)
@@ -330,7 +354,7 @@ class MainActivity : FlutterActivity() {
                             hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
                         )
                     }
-                    Ownership.login(RecordingAccount.prefs(this), call.argument("ownershipBearer"))
+                    Ownership.login(this, call.argument("ownershipBearer"))
                     result.success(null)
                 }
                 "status" -> RecordingAccount.chunks(this).let {
@@ -479,13 +503,16 @@ class MainActivity : FlutterActivity() {
                     if (call.method == "verifySource" && (RecorderService.link?.authorized() == true || RecorderService.bean?.connected == true))
                         return@setMethodCallHandler result.success(null)
                     Thread {
-                        val ok = runCatching {
+                        val attempt = runCatching {
                             check(p === RecordingAccount.prefs(this))
                             Ownership.perform(this, name, address, scan = if (add) scan else null,
-                                media = if (call.method == "release") media else null, select = add)
-                        }.isSuccess
+                                media = if (call.method == "release") media else null, select = add,
+                                confirmErase = { ms -> confirmTransfer(name, ms) })
+                        }
                         runOnUiThread {
-                            if (ok && p === RecordingAccount.prefs(this)) result.success(null)
+                            if (attempt.isSuccess && p === RecordingAccount.prefs(this)) result.success(null)
+                            else if (add && attempt.exceptionOrNull() is TenantCertStore.Unavailable)
+                                result.error("linkError", getString(R.string.recorder_certificate_missing), null)
                             else result.error("permission_denied", null, null)
                         }
                     }.start()
