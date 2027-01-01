@@ -158,13 +158,8 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
                               mv: mv >= 0 ? mv * 20 : old?.mv ?? -1, card: card >= 0 ? card : old?.card ?? -1, busy: busy, at: Date())
   }
 
-  func unique(_ name: String, _ addr: String, clear: Bool = false) throws -> Int {
-    let rows = list().filter { $0["name"] as? String == name }
-    guard rows.count == 1, let r = rows.first, r["fullNameConfirmed"] as? Bool == true,
-          r["busy"] as? Bool == false, let flags = r["state"] as? Int,
-          r["address"] as? String == addr || (clear && name.hasPrefix("LR-R2C-"))
-    else { throw OwnershipError.denied }
-    return Bean.isBean(name) ? (r["flags"] as? Int ?? -1) : flags
+  func unique(_ name: String, _ addr: String, clear: Bool = false) throws -> RecorderScan {
+    try RecorderScan.unique(list(), name, addr, rotation: clear)
   }
 
   func identify(_ address: String, seconds: Int, name: String?, done: @escaping (String?) -> Void) {
@@ -578,7 +573,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         c.stopScan()
         advertisement = a[CBAdvertisementDataManufacturerDataKey] as? Data
         Ble.log("recovery scan found original \(id) rssi=\(rssiVal)")
-        connect(p, auto: false)
+        authorize(p)
       case .candidate(let cand):
         stopRepairTimers()
         c.stopScan()
@@ -612,7 +607,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     Thread.detachNewThread { [self] in
       var matched = false
       do {
-        let flags = try Ownership.scan(name, p.identifier.uuidString)
+        let flags = try Ownership.scan(name, p.identifier.uuidString).flags
         try requireOwnership(repair ? flags >= 0 && flags & 1 == 0 : flags < 0 || flags & 1 != 0)
         matched = true
         let a = try Ownership(prefs, name, p.identifier.uuidString, flags, explicit: repair)
@@ -686,7 +681,11 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     Ble.log("disconnected: \(error.map { "\($0)" } ?? "-")")
     guard p === peripheral else { return }  // an old link, already given up
     disconnected.put(true)
-    if clearing { return }
+    if clearing {
+      // Wake waiters behind any already delivered receipt. Keep the permit until commit.
+      auth.put(Data()); ctrl.put([]); abort()
+      return
+    }
     if let trial {
       if permit?.action != "claim" && permit?.action != "release" { trial.put(false) }
       auth.put(Data()); abort(); return
@@ -900,7 +899,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       }
       try access.select()
       tag = Ble.tag(name)
-      live.clear(); ctrl.clear(); data.clear()
+      jobs.clear(); live.clear(); ctrl.clear(); data.clear()
       syncDoneKb = 0; syncTotalKb = 0; syncLiveKb = 0
       try subscribe(p, Ble.ctrl)  // replies to LIST/READ/DELETE/FORMAT
       try subscribe(p, Ble.data)
@@ -937,6 +936,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       while alive(p) && !clearing {
         try requireOwnership(access.active)
         if access.due {
+          try ack(); try endRead(p, m); data.clear()
           try access.next(clear: false)
           try access.commit(access.managed ? prove(p, access) : nil)
         }
@@ -1068,6 +1068,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
   /// Pause the recording for `s` seconds (0: go on now); the recorder keeps the time itself.
   func pause(_ s: Int) throws {
+    guard authorized else { throw OwnershipError.denied }
     guard peripheral?.state == .connected else { throw Fail(description: "not connected") }
     jobs.put { [self] p, _ in try writePause(p, s) }
   }
@@ -1146,7 +1147,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
           let start = Self.mono()
           let ack = try reply(p, [5, 1], 0x85)
           try requireOwnership(ack?.count == 5 && disconnected.poll(6) == true)
-          let state = try Ownership.scan(access.name, access.address, clear: true)
+          let state = try Ownership.scan(access.name, access.address, clear: true).flags
           try requireOwnership(state >= 0 && state & 1 == 0 && Self.mono() - start <= 30)
           try access.commit()
         }
@@ -1320,7 +1321,10 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     try write(p, Ble.ctrl, cmd)
     let until = Date(timeIntervalSinceNow: wait)
     while Date() < until && alive(p) {
-      if let r = ctrl.poll(1), r.first == op { return r }
+      if let r = ctrl.poll(1) {
+        if r.isEmpty { throw Gone() }
+        if r.first == op { return r }
+      }
     }
     return nil
   }

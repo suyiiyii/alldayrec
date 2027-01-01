@@ -469,6 +469,7 @@ class MainActivity : FlutterActivity() {
                     val add = call.method == "bind"
                     val name = if (add) call.argument<String>("name") else p.getString("bleName", null)
                     val address = if (add) call.argument<String>("address") else p.getString("bleAddress", null)
+                        ?: "".takeIf { call.method == "release" || Bean.isBean(name) }
                     val media = call.argument<String>("media")
                     val scan = nearby
                     if (name == null || address == null || call.argument<Boolean>("force") == true ||

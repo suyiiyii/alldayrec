@@ -219,11 +219,29 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     }
   }
 
+  String _transferStatus(AppLocalizations l) {
+    final count = st['pending'] as int?, bytes = st['pendingBytes'] as num?;
+    final sync = syncSpec(st);
+    final left = sync.totalKb - sync.doneKb;
+    final queue = [
+      if (count != null && count >= 0) l.piecesPending(count),
+      if (bytes != null && bytes > 0) sizeText((bytes / 1024).ceil()),
+    ];
+    final lines = [
+      if (queue.isNotEmpty) [l.transferQueue, ...queue].join(' · '),
+      if (left > 0) [l.transferBacklog, sizeText(left)].join(' · ')
+      else if (sync.owedS > 0 || sync.stuckS > 0) beanOwed(l, sync)
+      else if (sync.phase == 'synced') l.allSynced,
+    ];
+    return lines.isEmpty ? l.transferUnknown : lines.join('\n');
+  }
+
   Future<void> _remove(String name, {bool transfer = false}) async {
     final l = AppLocalizations.of(context);
     final choice = await showDialog<String>(context: context, builder: (c) => AlertDialog(
       title: Text(transfer ? l.transferDevice : l.localRemove),
-      content: Text('$name\n\n${transfer ? l.transferBody : l.localBody}'),
+      scrollable: true,
+      content: Text([name, if (transfer) _transferStatus(l), transfer ? l.transferBody : l.localBody].join('\n\n')),
       actions: [
         TextButton(onPressed: () => Navigator.pop(c), child: Text(l.cancel)),
         if (transfer) ...[

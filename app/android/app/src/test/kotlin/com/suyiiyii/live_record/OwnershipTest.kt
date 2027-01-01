@@ -1,6 +1,9 @@
 package com.suyiiyii.live_record
 
 import android.content.SharedPreferences
+import okhttp3.OkHttpClient
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
@@ -28,6 +31,9 @@ class OwnershipTest {
     @Volatile private var epoch = 1
     @Volatile private var ref = "board"
     @Volatile private var lifetime = 300
+    @Volatile private var managed = false
+    @Volatile private var beforeLeaseReply: (() -> Unit)? = null
+    private val key = "A".repeat(43)
     private val actions = java.util.concurrent.CopyOnWriteArrayList<String>()
     private fun preferences(v: MutableMap<String, Any>): SharedPreferences {
         val loader = javaClass.classLoader
@@ -79,12 +85,22 @@ class OwnershipTest {
 
     private fun response(path: String, body: String): String {
         return if (path == "client-config") {
-            if (version) """{"recorder_ownership":{"ownership_version":1,"instance_id":"i","tenant_uid":"t",
+            if (managed) """{"recorder_ownership":{"ownership_version":1,"instance_id":"i","tenant_uid":"t",
+                "subject_id":"s","credential_id":null,"permissions":["use","manage"],"issuer_key":"$key","protocol_versions":[1]}}"""
+            else if (version) """{"recorder_ownership":{"ownership_version":1,"instance_id":"i","tenant_uid":"t",
               "subject_id":"s","credential_id":null,"permissions":["use","manage"],"protocol_versions":[]}}""" else "{}"
         } else {
             val q = JSONObject(body)
             val op = q.optString("action", path)
+            val outcome = q.optString("outcome")
             actions.add("$path/$op")
+            if (path == "lease") beforeLeaseReply?.invoke()
+            if (outcome == "cancelled" || outcome == "uncertain") {
+                actions.add("$outcome/$op")
+                return JSONObject().put("ownership_version", 1).put("request_id", q.getString("request_id"))
+                    .put("action", op).put("decision", outcome)
+                    .put("reason", if (outcome == "uncertain") "verify_required" else JSONObject.NULL).toString()
+            }
             val view = path == "query" || path == "commit"
             if (path == "commit" && op in listOf("claim", "release")) {
                 epoch++
@@ -97,6 +113,7 @@ class OwnershipTest {
                 .put("owner_epoch", epoch).put("min_protocol", 0).put("identity_level", "legacy")
                 .put("device_name", q.getString("device_name")).put("family", q.getString("family"))
                 .put("shared_scope", if (state == "shared_with_me") "tenant" else "private")
+            if (managed) record.put("min_protocol", 1).put("identity_level", "verified").put("hardware_id", key)
             if (state == "unowned") record.put("owner_subject", JSONObject.NULL)
             if (state == "owned_by_me") record.put("owner_subject",
                 JSONObject("""{"instance_id":"i","tenant_uid":"t","subject_id":"s"}"""))
@@ -186,6 +203,87 @@ class OwnershipTest {
             assertTrue(a.active())
             denied { a.next(true) }
         }
+    }
+
+    @Test fun beanUsesUniqueCurrentRadioAndPublishesOnlyAfterCommit() {
+        val bean = "D3200-CAFE"
+        fields["bleName"] = bean
+        val row = mapOf("name" to bean, "address" to "fresh", "fullNameConfirmed" to true, "busy" to false, "flags" to 128)
+        val seen = RecorderScan.unique(listOf(row), bean, "old", false)
+        denied { RecorderScan.unique(listOf(row, row + ("address" to "other")), bean, "old", false) }
+        denied { RecorderScan.unique(listOf(row + ("busy" to true)), bean, "old", false) }
+        denied { RecorderScan.unique(listOf(row + ("fullNameConfirmed" to false)), bean, "old", false) }
+        val a = link(bean, seen.address, seen.flags)
+        a.open()
+        assertEquals("connect", a.action)
+        assertEquals("old", fields["bleAddress"])
+        a.commit(); assertTrue(a.active()); a.select()
+        assertEquals("fresh", fields["bleAddress"])
+        a.close(wait = true)
+        val b = link(bean, "next")
+        b.open(); b.commit(); assertTrue(b.active()); b.select()
+        assertEquals("next", fields["bleAddress"])
+        assertEquals(a.generation, b.generation)
+    }
+
+    @Test fun closeRacingLeaseReplyReturnsReservationExactlyOnce() {
+        val requested = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        beforeLeaseReply = { requested.countDown(); resume.await(3, TimeUnit.SECONDS) }
+        val a = link()
+        val worker = thread { runCatching { a.open() } }
+        assertTrue(requested.await(3, TimeUnit.SECONDS))
+        a.close()
+        resume.countDown()
+        worker.join(5000)
+        a.close(wait = true)
+        assertFalse(a.valid())
+        assertEquals(1, actions.count { it == "cancelled/connect" })
+        assertFalse(actions.contains("close/connect"))
+    }
+
+    @Test fun pendingRenewalAndIrreversibleClearHaveDifferentTeardown() {
+        val a = link()
+        a.open(); a.commit(); a.next(false)
+        a.close(wait = true)
+        assertEquals(listOf("commit/renew", "cancelled/renew", "close/connect"), actions.takeLast(3))
+        val b = link()
+        b.open(); b.commit(); b.next(true)
+        assertTrue(b.uncertain())
+        b.close(wait = true)
+        assertTrue(actions.contains("uncertain/board_clear"))
+        assertFalse(actions.contains("cancelled/board_clear"))
+    }
+
+    @Test fun legacyReleaseDoesNotScan() {
+        val a = link()
+        a.open(media = "cleared")
+        a.locateRelease { error("radio unavailable") }
+        a.commit(); a.close(wait = true)
+        assertEquals(listOf("query/query", "release/release", "commit/release"), actions)
+    }
+
+    @Test fun managedReleaseResolvesRotatedR2cAndCannotCancelAfterGrantRequest() {
+        managed = true
+        // Keep the real ownership client and route only this test's HTTP requests to the local peer.
+        fields["server"] = "https://example.invalid/base"
+        val local = OkHttpClient.Builder().addInterceptor { chain ->
+            val r = chain.request()
+            chain.proceed(r.newBuilder().url(r.url.newBuilder().scheme("http").host("127.0.0.1")
+                .port(server.localPort).build()).build())
+        }.build()
+        val a = Ownership(prefs, store, lr, "old", -1, false, { now }, { same }, local)
+        a.open(media = "replaced")
+        val row = mapOf("name" to lr, "address" to "new-A1:B2", "fullNameConfirmed" to true, "busy" to false, "state" to 32)
+        denied { RecorderScan.unique(listOf(row), lr, "old", false) }
+        a.locateRelease { RecorderScan.unique(listOf(row), lr, "old", true) }
+        assertEquals("new-A1:B2", a.address)
+        val challenge = ByteArray(133).also { it[0] = 3; it[33] = 1 }
+        val frames = RecorderAuth.frames(2, challenge).iterator()
+        denied { a.prove({ _, _, _ -> }, { frames.next() }) } // peer omits the signed ticket
+        a.close(wait = true)
+        assertTrue(actions.contains("grant/release"))
+        assertFalse(actions.contains("cancelled/release"))
     }
 
     @Test fun oldServerAndMalformedOrMissingCapabilities() {

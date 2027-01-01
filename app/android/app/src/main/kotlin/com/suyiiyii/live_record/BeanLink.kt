@@ -538,13 +538,12 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         } finally { ctx.unregisterReceiver(bluetooth) }
     }
 
-    private fun connect(d: BluetoothDevice, candidate: Ownership? = null) {
+    private fun connect(found: BluetoothDevice, candidate: Ownership? = null) {
         val a = candidate ?: try {
-            check(d.address == prefs.getString("bleAddress", null))
-            val flags = Ownership.scan(ctx, name, d.address)
-            Ownership(ctx, prefs, name, d.address, flags).also { it.open(oldBond = prefs.contains("beanSince:$name")) }
+            val seen = Ownership.scan(ctx, name, found.address)
+            Ownership(ctx, prefs, name, seen.address, seen.flags).also { it.open(oldBond = prefs.contains("beanSince:$name")) }
         } catch (_: Exception) { error("permission_denied") }
-        check(on && a.valid())
+        if (!on || !a.valid()) { a.close(); throw Gone() }
         access = a
         if (generation != a.generation) {
             sync = BeanSync(name, File(pieces.parentFile, "bean/$name/${a.generation}.json"), pieces, io)
@@ -567,6 +566,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         notes.clear(); downStatus = 0
         var up = false
         try {
+            val d = if (found.address == a.address) found else checkNotNull(adapter).getRemoteDevice(a.address)
             step("connecting", "连接") { op("connect", 30) { d.connectGatt(ctx, false, cb, BluetoothDevice.TRANSPORT_LE).also { gatt = it } != null } }
             val g = gatt ?: throw Gone()
             up = true

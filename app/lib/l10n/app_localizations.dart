@@ -1190,10 +1190,28 @@ abstract class AppLocalizations {
   /// **'转让设备'**
   String get transferDevice;
 
+  /// No description provided for @transferQueue.
+  ///
+  /// In zh, this message translates to:
+  /// **'本机上传队列'**
+  String get transferQueue;
+
+  /// No description provided for @transferBacklog.
+  ///
+  /// In zh, this message translates to:
+  /// **'设备尚未同步'**
+  String get transferBacklog;
+
+  /// No description provided for @transferUnknown.
+  ///
+  /// In zh, this message translates to:
+  /// **'未传数量未知，请先核对录音。'**
+  String get transferUnknown;
+
   /// No description provided for @transferBody.
   ///
   /// In zh, this message translates to:
-  /// **'解除配对不会清除录音。未传数量可能未知。请先同步，继续表示放弃尚未同步的部分。停止采集后，须在可信管理端核实媒介无残留、无新写入、旧配对已处理。请选择已核实的处理方式。'**
+  /// **'解除配对不会清除录音。请先同步，继续表示放弃尚未同步的部分。停止采集后，须在可信管理端核实媒介无残留、无新写入、旧配对已处理。请选择已核实的处理方式。'**
   String get transferBody;
 
   /// No description provided for @mediaCleared.

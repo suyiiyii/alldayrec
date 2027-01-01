@@ -56,7 +56,7 @@ internal object RecorderAuth {
         val verifier = Ed25519Verify(board)
         verifier.verify(challenge.copyOfRange(69, 133), "LR1/C".toByteArray() + hello + challenge.copyOf(69))
         check(ticket.copyOf(85).contentEquals(prefix + target + hash(hello + challenge)))
-        check(((ticket[85].toInt() and 255) + 256 * ticket[86]) in 1..299)
+        check(((ticket[85].toInt() and 255) + 256 * (ticket[86].toInt() and 255)) in 1..299)
         Ed25519Verify(issuer).verify(ticket.copyOfRange(87, 151), "LR1/G".toByteArray() + ticket.copyOf(87))
         write(3, ticket)
         val ready = read(4)

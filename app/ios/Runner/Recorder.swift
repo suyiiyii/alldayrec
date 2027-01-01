@@ -287,7 +287,8 @@ enum Recorder {
         let transfer = call.method == "release"
         let media = a["media"] as? String
         guard let name = add ? a["name"] as? String : p.string(forKey: "bleName"),
-              let addr = add ? a["address"] as? String : p.string(forKey: "bleId"),
+              let addr = add ? a["address"] as? String :
+                (p.string(forKey: "bleId") ?? (transfer || Bean.isBean(name) ? "" : nil)),
               a["force"] as? Bool != true, !add || (scan != nil && a["confirmed"] as? Bool == true),
               !transfer || (media != nil && a["device"] as? String == name)
         else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }

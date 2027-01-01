@@ -644,8 +644,17 @@ class AppLocalizationsZh extends AppLocalizations {
   String get transferDevice => '转让设备';
 
   @override
+  String get transferQueue => '本机上传队列';
+
+  @override
+  String get transferBacklog => '设备尚未同步';
+
+  @override
+  String get transferUnknown => '未传数量未知，请先核对录音。';
+
+  @override
   String get transferBody =>
-      '解除配对不会清除录音。未传数量可能未知。请先同步，继续表示放弃尚未同步的部分。停止采集后，须在可信管理端核实媒介无残留、无新写入、旧配对已处理。请选择已核实的处理方式。';
+      '解除配对不会清除录音。请先同步，继续表示放弃尚未同步的部分。停止采集后，须在可信管理端核实媒介无残留、无新写入、旧配对已处理。请选择已核实的处理方式。';
 
   @override
   String get mediaCleared => '已核实清空';

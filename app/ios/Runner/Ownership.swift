@@ -37,6 +37,19 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
                   newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
+struct RecorderScan {
+  let address: String, flags: Int
+  static func unique(_ rows: [[String: Any]], _ name: String, _ address: String, rotation: Bool) throws -> RecorderScan {
+    let matches = rows.filter { $0["name"] as? String == name }
+    guard matches.count == 1, let row = matches.first, row["fullNameConfirmed"] as? Bool == true,
+          row["busy"] as? Bool == false, let found = row["address"] as? String, !found.isEmpty,
+          Bean.isBean(name) || found == address || (rotation && name.hasPrefix("LR-R2C-")),
+          let flags = row[Bean.isBean(name) ? "flags" : "state"] as? Int
+    else { throw OwnershipError.denied }
+    return RecorderScan(address: found, flags: flags)
+  }
+}
+
 // One physical link. Only its serial worker requests or commits permits.
 final class Ownership {
   private final class Login {
@@ -69,7 +82,7 @@ final class Ownership {
     c.timeoutIntervalForResource = 10
     return URLSession(configuration: c, delegate: NoRedirect(), delegateQueue: nil)
   }()
-  static func scan(_ name: String, _ addr: String, clear: Bool = false) throws -> Int {
+  static func scan(_ name: String, _ addr: String, clear: Bool = false) throws -> RecorderScan {
     let n = Nearby()
     defer { n.stop() }
     Thread.sleep(forTimeInterval: clear ? 5 : 2.5)
@@ -80,12 +93,15 @@ final class Ownership {
   static func perform(_ p: UserDefaults, _ name: String, _ address: String, scan: Nearby? = nil,
                       find: Int? = nil, media: String? = nil, select: Bool = false) throws {
     for round in 0...1 {
-      let flags = try (round == 0 ? scan : nil)?.unique(name, address) ?? Self.scan(name, address)
-      let a = try Ownership(p, name, address, flags, explicit: select)
+      let seen = try media == nil
+        ? (round == 0 ? scan : nil)?.unique(name, address) ?? Self.scan(name, address)
+        : RecorderScan(address: address, flags: -1)
+      let a = try Ownership(p, name, seen.address, seen.flags, explicit: select)
       defer { a.close(wait: true) }
-      let repair = select && p.string(forKey: "bleName") == name && p.string(forKey: "owner:" + name) != nil
+      let repair = !Bean.isBean(name) && select && p.string(forKey: "bleName") == name && p.string(forKey: "owner:" + name) != nil
         && (p.string(forKey: "bleId") != address || p.bool(forKey: "bleKicked"))
       try a.open(repair: repair, media: media)
+      if media != nil { try a.locateRelease { try Self.scan(name, address, clear: true) } }
       if !a.managed && ["claim", "release"].contains(a.action) { try a.commit() }
       else if Bean.isBean(name) {
         try requireOwnership(find == nil)
@@ -98,12 +114,12 @@ final class Ownership {
         try link.trial(a, find: find)
       }
       if a.action == "claim" { continue }
-      if select {
+      if select || (Bean.isBean(name) && media == nil && a.active) {
         if p.string(forKey: "bleName") != name { p.removeObject(forKey: "bleModel"); p.removeObject(forKey: "bleFw") }
         try a.select()
       }
       if find == nil && media == nil && a.active {
-        selection = Selection(queue: a.queue, name: name, address: address, until: a.now + 30)
+        selection = Selection(queue: a.queue, name: name, address: a.address, until: a.now + 30)
       }
       return
     }
@@ -121,11 +137,15 @@ final class Ownership {
   private struct Permit { let op: String, request: String, lease: String, until: Double, expires: Int }
   private static let lock = NSLock()
   private let store = UserDefaults.standard
-  let prefs: UserDefaults, name: String, address: String, explicit: Bool
+  let prefs: UserDefaults, name: String, explicit: Bool
+  private(set) var address: String
   private let account: UploadTarget, flags: Int, base: String, queue: UploadQueue
   private var common: Object, target: Object, issuer = Data(), owner = false, manage = false, legacy = false
   private(set) var generation = ""
-  private var pending: Permit?
+  // Never wait for the HTTP worker on the CoreBluetooth callback queue.
+  private let transaction = NSLock()
+  private var cancellable: Permit?
+  @Shared private var pending: Permit? = nil
   @Shared private var use: Permit? = nil
   @Shared private var deadline = 0.0
   @Shared private var ended = false
@@ -138,7 +158,7 @@ final class Ownership {
   var left: Double { deadline - now }
   private var current: Bool { session === Self.login && !ended && Recorder.queue === queue && queue.target == account }
   var valid: Bool { current && left > 0 }
-  var active: Bool { valid && committed && prefs.string(forKey: "bleName") == name && prefs.string(forKey: "bleId") == address }
+  var active: Bool { valid && committed && prefs.string(forKey: "bleName") == name && (Bean.isBean(name) || prefs.string(forKey: "bleId") == address) }
 
   init(_ p: UserDefaults, _ n: String, _ addr: String, _ state: Int, explicit: Bool = false) throws {
     queue = Recorder.queue
@@ -155,7 +175,8 @@ final class Ownership {
     target = ["family": Bean.isBean(n) ? "bean" : "lr", "device_name": n]
   }
   private func call(_ path: String, _ body: Object? = nil) throws -> Object {
-    try requireOwnership(path == "close" || current)
+    let cleanup = path == "close" || (path == "commit" && ["cancelled", "uncertain"].contains(body?["outcome"] as? String ?? ""))
+    try requireOwnership(cleanup || current)
     guard let url = URL(string: base + "/api/" + (body == nil ? "client-config" : "recorder-ownership/" + path))
     else { throw OwnershipError.denied }
     var req = URLRequest(url: url, timeoutInterval: 10)
@@ -175,7 +196,9 @@ final class Ownership {
     }
     task.resume()
     guard sem.wait(timeout: .now() + 10) == .success else { task.cancel(); throw URLError(.timedOut) }
-    guard path == "close" || current, let r = try JSONSerialization.jsonObject(with: box.wrappedValue.get()) as? Object
+    // Keep a late permit response so cleanup can still return it to the original session.
+    guard cleanup || current || !["config", "query", "grant", "result"].contains(path),
+          let r = try JSONSerialization.jsonObject(with: box.wrappedValue.get()) as? Object
     else { throw OwnershipError.denied }
     return r
   }
@@ -184,7 +207,8 @@ final class Ownership {
     body["request_id"] = id
     let r = try call(path, body)
     guard try r.number("ownership_version") == 1, r["request_id"] as? String == id,
-          r["action"] as? String == op, r["decision"] as? String == decision, r["reason"] is NSNull
+          r["action"] as? String == op, r["decision"] as? String == decision,
+          decision == "uncertain" ? r["reason"] as? String == "verify_required" : r["reason"] is NSNull
     else { throw OwnershipError.denied }
     return r
   }
@@ -196,6 +220,7 @@ final class Ownership {
           try (grant ? 1...300 : 300...300).contains(r.number("expires_at") - r.number("server_time")) else { throw OwnershipError.denied }
   }
   private func reserve(_ op: String, _ media: String? = nil) throws {
+    transaction.lock(); defer { transaction.unlock() }
     var args = target, path = op
     switch op {
     case "renew": args["lease_id"] = use?.lease
@@ -208,8 +233,9 @@ final class Ownership {
     let r = try post(path, id, op, "permitted", args)
     try echoes(r)
     pending = Permit(op: op, request: id, lease: try r.binary("lease_id", 16).encoded, until: start + 300, expires: try r.number("expires_at"))
+    cancellable = op == "board_clear" ? nil : pending
     deadline = min(use?.until ?? .infinity, start + 300)
-    try requireOwnership(valid)
+    guard valid else { close(); throw OwnershipError.denied }
   }
 
   func open(repair: Bool = false, media: String? = nil) throws {
@@ -218,7 +244,7 @@ final class Ownership {
     if config["recorder_ownership"] == nil {
       // CoreBluetooth has no API to attest an existing LR bond before an encrypted read.
       try requireOwnership(bean && !explicit && !repair && media == nil && !store.bool(forKey: "v1:" + base)
-        && prefs.string(forKey: "bleName") == name && prefs.string(forKey: "bleId") == address
+        && prefs.string(forKey: "bleName") == name
         && prefs.object(forKey: "beanSince:" + name) != nil && !prefs.bool(forKey: "bleKicked"))
       legacy = true; deadline = .infinity
       return
@@ -285,6 +311,14 @@ final class Ownership {
     }
   }
 
+  func locateRelease(_ scan: () throws -> RecorderScan) throws {
+    try requireOwnership(action == "release" && valid)
+    guard managed else { return }
+    let seen = try scan()
+    try requireOwnership(seen.flags >= 0 && seen.flags & 32 != 0 && valid)
+    address = seen.address // The challenge must still prove the pinned hardware key.
+  }
+
   func discover(_ auth: Bool, _ secure: Bool) throws {
     if auth || secure { store.set(true, forKey: "managed:" + name) }
     try requireOwnership(valid && auth == managed && secure == managed)
@@ -302,6 +336,10 @@ final class Ownership {
       left: { valid ? left : 0 }, send: send, receive: receive, grant: { hello, challenge in
         var args = reference(p)
         args["hello"] = hello.encoded; args["challenge"] = challenge.encoded
+        try transaction.withLock {
+          try requireOwnership(valid)
+          if p.op == "claim" || p.op == "release" { cancellable = nil }
+        }
         let r = try post("grant", p.request, p.op, "permitted", args)
         try echoes(r, grant: true)
         let ticket = try r.binary("grant", 151)
@@ -312,6 +350,7 @@ final class Ownership {
       })
   }
   func commit(_ result: Data? = nil) throws {
+    transaction.lock(); defer { transaction.unlock() }
     try requireOwnership(valid)
     if legacy { committed = true; return }
     guard let p = pending, managed == (result != nil) else { throw OwnershipError.denied }
@@ -327,13 +366,15 @@ final class Ownership {
     }
     let changed = ["claim", "release"].contains(p.op)
     let expected = p.op == "release" ? "unowned" : owner || p.op == "claim" ? "owned_by_me" : "shared_with_me"
-    guard valid, try view.number("ownership_version") == 1, view["decision"] as? String == "committed",
-          view["state"] as? String == expected, let r = view["record"] as? Object,
+    try requireOwnership(try view.number("ownership_version") == 1 && view["decision"] as? String == "committed")
+    cancellable = nil
+    use = changed || p.op == "board_clear" ? nil : p
+    guard valid, view["state"] as? String == expected, let r = view["record"] as? Object,
           view["reason"] is NSNull, try r.id("family") == target.id("family"), try r.id("device_name") == name,
           try r.number("min_protocol") == (managed ? 1 : 0), try r.id("device_ref") == target.id("device_ref"), (r["hardware_id"] as? NSObject)?.isEqual(target["hardware_id"]) == true,
           try r.number("owner_epoch") == target.number("owner_epoch") + (changed ? 1 : 0) else { throw OwnershipError.denied }
-    if changed || p.op == "board_clear" { use = nil; return }
-    use = p; deadline = p.until
+    guard use != nil else { return }
+    deadline = p.until
     if prefs.object(forKey: "floor:" + generation) == nil { prefs.set(Recorder.now(), forKey: "floor:" + generation) }
     committed = true
   }
@@ -342,10 +383,10 @@ final class Ownership {
     prefs.set(name, forKey: "bleName"); prefs.set(address, forKey: "bleId")
     prefs.set(generation, forKey: "owner:" + name); prefs.removeObject(forKey: "bleKicked")
   }
-  func uncertain() {
-    guard let p = pending else { return }
+  @discardableResult func uncertain() -> Bool {
+    guard let p = pending else { return false }
     var args = reference(p); args["outcome"] = "uncertain"
-    _ = try? post("commit", p.request, p.op, "uncertain", args)
+    return (try? post("commit", p.request, p.op, "uncertain", args)) != nil
   }
   // Main-thread, one-shot handoff. Retain the lease across the deliberate disconnect only.
   @Shared private static var dfu: Ownership? = nil
@@ -375,9 +416,19 @@ final class Ownership {
   func close(wait: Bool = false) {
     if Self.dfu === self { return }
     ended = true; committed = false
-    guard let p = use else { return }
-    use = nil
-    if wait { _ = try? post("close", p.request, p.op, "ok", reference(p)) }
-    else { Thread.detachNewThread { [self] in _ = try? post("close", p.request, p.op, "ok", reference(p)) } }
+    if wait { releaseLeases() }
+    else { Thread.detachNewThread { [self] in releaseLeases() } }
+  }
+
+  private func releaseLeases() {
+    transaction.lock(); defer { transaction.unlock() }
+    let reservation = cancellable, active = use
+    cancellable = nil; use = nil; committed = false
+    if let p = reservation {
+      var args = reference(p)
+      args["outcome"] = "cancelled"
+      _ = try? post("commit", p.request, p.op, "cancelled", args)
+    }
+    if let p = active { _ = try? post("close", p.request, p.op, "ok", reference(p)) }
   }
 }

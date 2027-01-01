@@ -163,6 +163,25 @@ void main() {
     await close(tester);
   });
 
+  for (final (fields, summary) in <(Map, String)>[
+    ({'pending': 7, 'pendingBytes': 2097152}, '待传 7 块 · 2.0 MB'),
+    ({'pending': 0, 'sync': {'phase': 'synced'}}, '已同步'),
+    ({'sync': {'phase': 'catching', 'held': 'paused', 'total_kb': 140, 'done_kb': 40}}, '设备尚未同步 · 100 KB'),
+    ({}, '未传数量未知'),
+  ]) {
+    testWidgets('transfer warning shows $summary', (tester) async {
+      status = {...status, ...fields};
+      await open(tester);
+      await tester.tap(find.text('转让设备'));
+      await settle(tester);
+      final dialog = find.byType(AlertDialog);
+      expect(find.descendant(of: dialog, matching: find.textContaining(summary)), findsOneWidget);
+      expect(find.textContaining('解除配对不会清除录音'), findsOneWidget);
+      if (fields.isNotEmpty) expect(find.textContaining('未传数量未知'), findsNothing);
+      await close(tester);
+    });
+  }
+
   testWidgets('unbinding says what it does in its dialog', (tester) async {
     await open(tester);
     await tester.tap(find.text('解除绑定'));

@@ -662,8 +662,18 @@ class AppLocalizationsEn extends AppLocalizations {
   String get transferDevice => 'Transfer recorder';
 
   @override
+  String get transferQueue => 'Upload queue on this phone';
+
+  @override
+  String get transferBacklog => 'Still on the recorder';
+
+  @override
+  String get transferUnknown =>
+      'The pending count is unknown. Check your recordings first.';
+
+  @override
   String get transferBody =>
-      'Unpairing does not erase audio. The pending count may be unknown. Sync first or give up unsynced audio by continuing. Stop recording and verify no remaining audio, new writes or old pairings in the trusted admin tool. Select the verified media action.';
+      'Unpairing does not erase audio. Sync first or give up unsynced audio by continuing. Stop recording and verify no remaining audio, new writes or old pairings in the trusted admin tool. Select the verified media action.';
 
   @override
   String get mediaCleared => 'Verified empty';

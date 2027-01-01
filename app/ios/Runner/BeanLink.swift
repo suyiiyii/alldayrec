@@ -357,18 +357,20 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     if aborted == "stopped" || aborted == "dfu" || aborted == "bluetooth_off" { endSlowWaitTask() }
   }
 
-  private func connect(_ p: CBPeripheral, _ path: String) throws {
+  private func connect(_ found: CBPeripheral, _ path: String) throws {
     let a: Ownership
     if let trialAccess { a = trialAccess }
     else {
-      let addr = p.identifier.uuidString
-      try requireOwnership(prefs.string(forKey: "bleId") == addr)
-      a = try Ownership(prefs, name, addr, Ownership.scan(name, addr))
+      let seen = try Ownership.scan(name, found.identifier.uuidString)
+      a = try Ownership(prefs, name, seen.address, seen.flags)
       try a.open()
     }
-    try requireOwnership(on && a.valid)
-    access = a
     defer { if trialAccess == nil { a.close() }; access = nil }
+    try requireOwnership(on && a.valid)
+    guard let id = UUID(uuidString: a.address),
+          let p = id == found.identifier ? found : q.sync(execute: { central?.retrievePeripherals(withIdentifiers: [id]).first })
+    else { throw OwnershipError.denied }
+    access = a
     if generation != a.generation {
       let path = owner.support.appendingPathComponent("bean").appendingPathComponent(name + "-" + a.generation + ".json")
       sync = BeanSync(tag: name, stateFile: path, chunks: owner.chunks, io: self)

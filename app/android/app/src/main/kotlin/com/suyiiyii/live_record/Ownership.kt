@@ -24,10 +24,30 @@ private fun JSONObject.number(key: String): Long {
 private fun JSONObject.id(key: String) = (get(key) as String).also { check(it.matches(Regex("[A-Za-z0-9_-]{1,64}"))) }
 private fun randomId() = ByteArray(16).also { SecureRandom().nextBytes(it) }.encoded()
 
+/** Addresses locate a radio. Only a unique confirmed name can resolve a rotating locator. */
+internal data class RecorderScan(val address: String, val flags: Int) {
+    companion object {
+        fun unique(rows: List<Map<String, *>>, name: String, address: String, rotation: Boolean): RecorderScan {
+            val row = rows.single { it["name"] == name }
+            val found = row["address"] as String
+            val bean = Bean.isBean(name)
+            check(found.isNotBlank() && row["fullNameConfirmed"] == true && row["busy"] == false)
+            if (!bean) {
+                check(found == address || rotation && name.startsWith("LR-R2C-"))
+                check(name.endsWith("-" + found.takeLast(5).replace(":", "").uppercase()))
+            }
+            return RecorderScan(found, row[if (bean) "flags" else "state"] as Int)
+        }
+    }
+}
+
 /** Created per physical link. All HTTP is performed on its worker, never on a Bluetooth callback. */
 internal class Ownership(private val prefs: SharedPreferences, private val store: SharedPreferences,
-                         val name: String, val address: String, private val flags: Int, val explicit: Boolean,
-                         private val now: () -> Long, private val sameAccount: () -> Boolean) {
+                         val name: String, address: String, private val flags: Int, val explicit: Boolean,
+                         private val now: () -> Long, private val sameAccount: () -> Boolean,
+                         private val client: OkHttpClient = http) {
+    var address = address
+        private set
     constructor(ctx: Context, prefs: SharedPreferences, name: String, address: String, flags: Int, explicit: Boolean = false) :
         this(prefs, ctx.getSharedPreferences("recorder-ownership", Context.MODE_PRIVATE), name, address, flags,
             explicit, SystemClock::elapsedRealtime, accountGuard(ctx, prefs))
@@ -72,7 +92,7 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .retryOnConnectionFailure(false).callTimeout(10, TimeUnit.SECONDS).build()
 
-        fun scan(ctx: Context, name: String, address: String, clear: Boolean = false): Int {
+        fun scan(ctx: Context, name: String, address: String, clear: Boolean = false): RecorderScan {
             val nearby = Nearby(ctx)
             nearby.start()
             try {
@@ -86,32 +106,36 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         fun perform(ctx: Context, name: String, address: String, find: Int? = null, scan: Nearby? = null,
                     media: String? = null, select: Boolean = false) {
             val p = RecordingAccount.prefs(ctx)
-            val device = ctx.getSystemService(android.bluetooth.BluetoothManager::class.java).adapter.getRemoteDevice(address)
             val dir = java.io.File(RecordingAccount.root(ctx), "chunks")
             val bean = Bean.isBean(name)
             repeat(2) {
-                val flags = if (it == 0 && scan != null) scan.unique(name, address) else Ownership.scan(ctx, name, address)
+                val seen = if (media != null) RecorderScan(address, -1)
+                    else if (it == 0 && scan != null) scan.unique(name, address) else Ownership.scan(ctx, name, address)
                 check(RecordingAccount.prefs(ctx) === p)
-                val a = Ownership(ctx, p, name, address, flags, select)
+                val a = Ownership(ctx, p, name, seen.address, seen.flags, select)
                 try {
-                    val repair = select && p.getString("bleName", null) == name && p.contains("owner:$name") &&
+                    val repair = !bean && select && p.getString("bleName", null) == name && p.contains("owner:$name") &&
                         (p.getString("bleAddress", null) != address || p.getBoolean("bleKicked", false))
                     a.open(repair, media)
+                    if (media != null) a.locateRelease { Ownership.scan(ctx, name, address, clear = true) }
                     if (!a.managed && a.action in listOf("claim", "release")) a.commit()
-                    else if (bean) {
-                        check(find == null)
-                        BeanLink(ctx, p, dir, { 5 }, {}, {}, { _, _ -> }, name).trial(device, a)
-                    } else {
-                        if (!select && media == null) check(device.bondState == android.bluetooth.BluetoothDevice.BOND_BONDED)
-                        BleLink(ctx, p, dir, dir, { 5 }, {}, {}, { _, _ -> }).trial(device, a, find)
+                    else {
+                        val device = ctx.getSystemService(android.bluetooth.BluetoothManager::class.java).adapter.getRemoteDevice(a.address)
+                        if (bean) {
+                            check(find == null)
+                            BeanLink(ctx, p, dir, { 5 }, {}, {}, { _, _ -> }, name).trial(device, a)
+                        } else {
+                            if (!select && media == null) check(device.bondState == android.bluetooth.BluetoothDevice.BOND_BONDED)
+                            BleLink(ctx, p, dir, dir, { 5 }, {}, {}, { _, _ -> }).trial(device, a, find)
+                        }
                     }
                     if (a.action != "claim") {
-                        if (select) {
+                        if (select || bean && media == null && a.active()) {
                             if (p.getString("bleName", null) != name) p.edit().remove("bleBoot").remove("bleModel").remove("bleFw").apply()
                             a.select()
                         }
                         if (find == null && media == null && a.active())
-                            selection = Selection(p, name, address, RecordingAccount.epoch(ctx), SystemClock.elapsedRealtime() + 30000)
+                            selection = Selection(p, name, a.address, RecordingAccount.epoch(ctx), SystemClock.elapsedRealtime() + 30000)
                         return
                     }
                 } finally { a.close(wait = true) }
@@ -145,7 +169,9 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
     private var refKey = ""
     private var pin = ""
     private var use: Permit? = null
+    // The worker serializes HTTP transitions with teardown. A callback only marks the link ended.
     private lateinit var pending: Permit
+    private var cancellable: Permit? = null
     private class Permit(val op: String, val request: String, val lease: String, val until: Long, val expires: Long)
     @Volatile private var deadline = 0L
     @Volatile private var ended = false
@@ -160,16 +186,18 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
     private fun current() = login === session && !ended && sameAccount() &&
         prefs.getString("server", null) == account.server && prefs.getString("token", null) == account.token
     fun valid() = current() && left() > 0
-    fun active() = committed && valid() && prefs.getString("bleName", null) == name && prefs.getString("bleAddress", null) == address
+    fun active() = committed && valid() && prefs.getString("bleName", null) == name && (bean || prefs.getString("bleAddress", null) == address)
     private fun call(path: String, body: JSONObject? = null): JSONObject {
-        if (path != "close") check(current())
+        val cleanup = path == "close" || path == "commit" && body?.optString("outcome") in listOf("cancelled", "uncertain")
+        if (!cleanup) check(current())
         val req = Request.Builder().url("$base/api/" + if (body == null) "client-config" else "recorder-ownership/$path")
             .header("Authorization", "Bearer $bearer").header("Cache-Control", "no-store")
         if (body != null) req.post(body.toString().toRequestBody("application/json".toMediaType()))
-        return http.newCall(req.build()).execute().use {
+        return client.newCall(req.build()).execute().use {
             check(it.code == 200)
             val data = JSONObject(checkNotNull(it.body).string())
-            if (path != "close") check(current())
+            // Retain the lease id even if disconnect raced the HTTP response.
+            if (!cleanup && path in listOf("config", "query", "grant", "result")) check(current())
             data
         }
     }
@@ -179,7 +207,8 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         args.put("request_id", request)
         val r = call(path, args)
         check(r.number("ownership_version") == 1L && r.get("request_id") == request &&
-            r.get("action") == op && r.get("decision") == decision && r.get("reason") === JSONObject.NULL)
+            r.get("action") == op && r.get("decision") == decision)
+        check(if (decision == "uncertain") r.get("reason") == "verify_required" else r.get("reason") === JSONObject.NULL)
         return r
     }
     private fun reference(p: Permit) = JSONObject(target.toString()).put("lease_id", p.lease).put("action", p.op)
@@ -189,7 +218,7 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         check(r.number("server_time") > 0 && r.number("expires_at") > 0)
         check(r.number("expires_at") - r.number("server_time") in (if (grant) 1L..300L else 300L..300L))
     }
-    private fun reserve(op: String, media: String? = null) {
+    @Synchronized private fun reserve(op: String, media: String? = null) {
         val args = JSONObject(target.toString())
         val path = when (op) {
             "renew" -> { args.put("lease_id", checkNotNull(use).lease); op }
@@ -207,8 +236,9 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         val key = r.get("lease_id") as String
         key.binary(16)
         pending = Permit(op, id, key, start + 300000, r.number("expires_at"))
+        cancellable = pending.takeUnless { op == "board_clear" }
         deadline = minOf(use?.until ?: Long.MAX_VALUE, pending.until)
-        check(valid())
+        if (!valid()) { close(); error("permission_denied") }
     }
 
     fun open(repair: Boolean = false, media: String? = null, oldBond: Boolean = false) {
@@ -219,7 +249,7 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         if (!config.has("recorder_ownership")) {
             check(!explicit && !repair && media == null && oldBond && !store.contains("v1:$base") &&
                 !store.contains("managed:$name") && prefs.getString("bleName", null) == name &&
-                prefs.getString("bleAddress", null) == address && !prefs.getBoolean("bleKicked", false))
+                (bean || prefs.getString("bleAddress", null) == address) && !prefs.getBoolean("bleKicked", false))
             legacy = true
             deadline = Long.MAX_VALUE
             return
@@ -286,6 +316,14 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         }
     }
 
+    fun locateRelease(scan: () -> RecorderScan) {
+        check(action == "release" && valid())
+        if (!managed) return
+        val seen = scan()
+        check(seen.flags >= 0 && seen.flags and 32 != 0 && valid())
+        address = seen.address // The challenge must still prove the pinned hardware key.
+    }
+
     fun discover(auth: Boolean, secure: Boolean) {
         if (auth || secure) store.edit().putBoolean("managed:$name", true).apply()
         check(valid() && auth == managed && secure == managed)
@@ -300,15 +338,20 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         return RecorderAuth.exchange(p.op, p.request.binary(16), target.id("hardware_id").binary(32),
             target.number("owner_epoch"), issuer, { if (valid()) left() else 0 }, send, receive, { hello, challenge ->
                 val args = reference(p).put("hello", hello.encoded()).put("challenge", challenge.encoded())
+                synchronized(this) {
+                    check(valid())
+                    // A lost response does not prove the issuer never signed.
+                    if (p.op == "claim" || p.op == "release") cancellable = null
+                }
                 val r = post("grant", p.request, p.op, "permitted", args)
                 echoes(r, true)
                 check(r.get("lease_id") == p.lease && r.number("expires_at") == p.expires)
                 val ticket = (r.get("grant") as String).binary(151)
-                check((ticket[85].toInt() and 255) + 256L * ticket[86] == p.expires - r.number("server_time") - 1)
+                check((ticket[85].toInt() and 255) + 256L * (ticket[86].toInt() and 255) == p.expires - r.number("server_time") - 1)
                 ticket to r.id("board_key").binary(32)
             })
     }
-    fun commit(result: ByteArray? = null) {
+    @Synchronized fun commit(result: ByteArray? = null) {
         check(valid())
         if (legacy) { committed = true; return }
         val p = pending
@@ -320,7 +363,10 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
             check(status.get("action") == p.op && status.get("request_id") == p.request && valid())
             if (status.get("decision") == "permitted") submit() else status
         }
-        check(valid() && view.get("decision") == "committed" && view.number("ownership_version") == 1L)
+        check(view.get("decision") == "committed" && view.number("ownership_version") == 1L)
+        cancellable = null
+        use = p.takeIf { it.op in listOf("connect", "renew", "repair") }
+        check(valid())
         val r = view.getJSONObject("record")
         val changed = p.op == "claim" || p.op == "release"
         check(view.get("reason") === JSONObject.NULL && r.get("family") == target.get("family") && r.get("device_name") == name &&
@@ -328,8 +374,7 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
             r.get("device_ref") == target.get("device_ref") && r.get("hardware_id") == target.get("hardware_id") &&
             r.number("owner_epoch") == target.number("owner_epoch") + (if (changed) 1 else 0))
         check(view.get("state") == when { p.op == "release" -> "unowned"; owner || p.op == "claim" -> "owned_by_me"; else -> "shared_with_me" })
-        if (changed || p.op == "board_clear") { use = null; return }
-        use = p
+        if (use == null) return
         deadline = p.until
         if (!prefs.contains("floor:$pin")) prefs.edit().putLong("floor:$pin", System.currentTimeMillis()).apply()
         committed = true
@@ -339,10 +384,10 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         prefs.edit().putString("bleName", name).putString("bleAddress", address).putString("owner:$name", pin)
             .remove("bleKicked").apply()
     }
-    fun uncertain() {
+    fun uncertain(): Boolean = runCatching {
         val p = pending
-        runCatching { post("commit", p.request, p.op, "uncertain", reference(p).put("outcome", "uncertain")) }
-    }
+        post("commit", p.request, p.op, "uncertain", reference(p).put("outcome", "uncertain"))
+    }.isSuccess
     fun prepareDfu(): Boolean = synchronized(Companion) {
         if (bean || legacy || !active() || left() <= 120000 || dfu != null) return false
         dfu = this
@@ -352,13 +397,23 @@ internal class Ownership(private val prefs: SharedPreferences, private val store
         handler.postDelayed({ if (dfu === this) finishDfu() }, left())
         true
     }
-    @Synchronized fun close(wait: Boolean = false) {
+    fun close(wait: Boolean = false) {
         if (dfu === this) return
         ended = true
         committed = false
-        val p = use ?: return
+        if (wait) releaseLeases() else Thread { releaseLeases() }.start()
+    }
+
+    @Synchronized private fun releaseLeases() {
+        val reservation = cancellable
+        val active = use
+        cancellable = null
         use = null
-        val release = Runnable { runCatching { post("close", p.request, p.op, "ok", reference(p)) } }
-        if (wait) release.run() else Thread(release).start()
+        committed = false
+        // A failed renewal has two leases. Cancel its reservation before closing the previous one.
+        reservation?.let { p ->
+            runCatching { post("commit", p.request, p.op, "cancelled", reference(p).put("outcome", "cancelled")) }
+        }
+        active?.let { p -> runCatching { post("close", p.request, p.op, "ok", reference(p)) } }
     }
 }
