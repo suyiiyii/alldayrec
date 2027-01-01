@@ -42,7 +42,11 @@ enum Store {
     return out
   }
 
-  static func allowedCommand(_ op: Int, _ size: Int) -> Bool { (0x40...0x5F).contains(op) && (0...240).contains(size) }
+  static func formatFrame(_ kb: UInt32, force: Bool) -> [UInt8] {
+    [9] + le(kb) + (force ? [1] : [])
+  }
+
+  static func allowedCommand(_ op: Int, _ size: Int) -> Bool { (0x30...0x7F).contains(op) && (0...240).contains(size) }
 
   static let frameMs: Int64 = 10
   /// Called on the thread that wrote a finished piece into the queue (set by Recorder at launch for 今日已录).
@@ -502,6 +506,26 @@ final class Mirror {
 
   /// Closed files the mirror has whole (as the last LIST says: none cut by noMore() since), all turned into pieces, the
   /// pieces uploaded (gone from `out`): the card may delete them.
+  // Count each queued piece once and only the uncut suffix on the board.
+  func pending(_ entries: [Int64: Int64], _ file: Int64?, _ out: URL, _ tag: String) -> (Int, Int64)? {
+    let names = file.map { Set(files[$0]?.pieces ?? []) }
+    guard let queued = try? fm.contentsOfDirectory(at: out, includingPropertiesForKeys: [.fileSizeKey]) else { return nil }
+    var count = 0, bytes: Int64 = 0
+    for url in queued where url.lastPathComponent.hasSuffix("@\(tag).ogg") {
+      if let names, !names.contains(url.deletingPathExtension().lastPathComponent) { continue }
+      guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return nil }
+      count += 1; bytes += Int64(size)
+    }
+    for (id, size) in entries where file == nil || file == id {
+      let s = files[id]
+      if s?.unsure == true || s?.foreign == true { return nil }
+      let left = size - (s?.cut ?? 0)
+      if left < 0 { return nil }
+      if left > 0 { count += 1; bytes += left }
+    }
+    return (count, bytes)
+  }
+
   func done(_ out: URL) -> [Int64] {
     files.keys.sorted().filter { f in
       let s = files[f]!

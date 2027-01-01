@@ -23,7 +23,9 @@ check(Store.boardName(["LR-N6-2022", "LR-N6-2022-ABCD"]), "LR-N6-2022-ABCD", "pr
 let futureStatus = Store.rawStatus([UInt8](repeating: 0, count: 59) + [1], Data([255,255,1,2,3,4]))
 check(futureStatus["time_extra_b64"], "AQ==", "opaque TIME")
 check(futureStatus["adv_extra_b64"], "BA==", "opaque manufacturer data")
-for op in 0...255 { check(Store.allowedCommand(op, 240), (64...95).contains(op), "reserved range") }
+check(Store.formatFrame(0x12345678, force: false), [9,120,86,52,18], "blank format")
+check(Store.formatFrame(0x12345678, force: true), [9,120,86,52,18,1], "confirmed format")
+for op in 0...255 { check(Store.allowedCommand(op, 240), (48...127).contains(op), "reserved range") }
 check(Store.allowedCommand(64, 241), false, "oversize")
 
 // Resolve relative to this source, not the process working directory. CI compiles using an absolute source path.
@@ -89,6 +91,9 @@ do {
   check(try m.pieces(out, undated, tag: "LR-P1-BDAE", liveFrames: 15, boot: 2), 1, "closed file's last piece")
   check(names(out).last, sharedNames(3).last, "last piece")
   check(m.done(out), [], "pieces not uploaded yet")
+  let entries = [f: Int64(stream.count), g: 21]
+  check(m.pending(entries, f, out, "LR-P1-BDAE")?.0, 3, "only the selected file")
+  check(m.pending(entries, nil, out, "LR-P1-BDAE")?.0, 4, "uncut suffix and queued pieces")
   clear(out)  // the uploader took them
   check(m.done(out), [f], "deletable")
 

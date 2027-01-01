@@ -122,6 +122,13 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
         } catch (e: Exception) { Log.w("live-record", "hold of $d not let go: ${e.message}"); sleep(5000) }
     }
 
+    private val retry = java.util.concurrent.Semaphore(0)
+
+    fun retryNow() {
+        haltedAt = 0
+        if (retry.availablePermits() == 0) retry.release()
+    }
+
     override fun run() {
         while (running) {
             val account = target
@@ -132,7 +139,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
             }
             if (note?.get("code") == "connectionRequired") note = null
             if (haltedAt > 0) {  // over the half hour the refusal is over, whatever the retry gets: uploadOnly's drain reads it
-                if (System.currentTimeMillis() - haltedAt < HALT_MS) { sleep(2000); continue }
+                if (System.currentTimeMillis() - haltedAt < HALT_MS) { retry.tryAcquire(2, java.util.concurrent.TimeUnit.SECONDS); continue }
                 haltedAt = 0
             }
             if (archive != null) RecordingCopies.maintain(archive, prefs)
@@ -207,7 +214,7 @@ class Uploader(private val prefs: android.content.SharedPreferences, private val
                     events.app(deviceOf(b[0]).ifEmpty { device }, "upload_fail", "上传失败：${e.message}", "error")
                 }
                 note = say("uploadFailed", "detail" to e.message)
-                sleep(5000L * minOf(fails, 6))
+                retry.tryAcquire(5000L * minOf(fails, 6), java.util.concurrent.TimeUnit.MILLISECONDS)
             }
         }
     }
