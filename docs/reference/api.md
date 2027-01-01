@@ -204,6 +204,12 @@ type: reference
 |---|---|---|
 | `GET` | For the web page's QR: the token to hand the app (its tenant's, the one the page sent), so it doesn't need typing in by hand. | — |
 
+### `/api/asr/test`
+
+| 方法 | 说明 | 参数 |
+|---|---|---|
+| `POST` | Check the configured transcription service with a synthetic tone. | — |
+
 ### `/api/events`
 
 | 方法 | 说明 | 参数 |

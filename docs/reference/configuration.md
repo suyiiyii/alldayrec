@@ -59,7 +59,7 @@ type: reference
 
 | 变量 | 示例值 | 不设时 | 说明 |
 |---|---|---|---|
-| `ENGINE` | `qwen` | `qwen` | 定稿层的语音识别引擎：`qwen`、`volc`、`stepfun-sse`、`stepfun`、`stepfun-file`、`assemblyai`、`local`。见[如何更换语音识别引擎](../how-to/change-asr-engine.md) |
+| `ENGINE` | `qwen` | `qwen` | 定稿层的语音识别引擎：`qwen`、`volc`、`stepfun-sse`、`stepfun`、`stepfun-file`、`assemblyai`、`openai-compatible`、`local`。见[如何更换语音识别引擎](../how-to/change-asr-engine.md) |
 | `DASHSCOPE_API_KEY` | 空 | — | 阿里云百炼（DashScope）的 key，北京区。`qwen` 和 `qwen-stream` 用 |
 
 ### 必填：大模型
@@ -83,6 +83,7 @@ type: reference
 | `HOST` | `127.0.0.1` | `127.0.0.1` | 监听地址；反向代理在另一台机器上时设 `0.0.0.0`。Docker Compose 里固定为 `0.0.0.0` |
 | `HOLD_STALE_S` | `1200` | `1200` | 手机持续上报补传 hold，但 hold 之前这么多秒没有新音频到达，就继续定稿；静默手机仍等最多 12 小时，静默超过 5 分钟后回来重新获得宽限期。之后到的更早录音按迟到音频补转写（见 `LATE_SETTLE_S`）。设得很大（如 `315360000`）可实际关闭无进展超时；`0` 会立即过期，不是关闭 |
 | `DRAFT_ENGINE` | 空 | 同 `ENGINE` | 初稿层（页面开着时）的引擎；另可设 `qwen-stream`：页面开着时把音频流式推给千问（百炼 qwen-audio-3.1-asr-flash-streaming，用 `DASHSCOPE_API_KEY`），边说边出字 |
+| `ASR_VOICE_ENGINE` | 空 | 同初稿 | 语音提问专用，不使用录音的备用引擎。 |
 | `ENGINE_FALLBACK` | 空 | 无 | `ENGINE` 或 `DRAFT_ENGINE` 在某个窗口上失败（402、451、5xx、超时）时改用的引擎；空着就稍后重试 |
 | `LOCAL_TERMS_TENANTS` | | | 逗号分隔的租户 ID。仅为选中租户开启[本地搜索词](../how-to/add-terms.md)，留空关闭 |
 | `LOCAL_TERMS_SEEDS` | `{}` | `{}` | 按租户给出的 JSON 对象，每个值为最多 50 个种子词的数组 |
