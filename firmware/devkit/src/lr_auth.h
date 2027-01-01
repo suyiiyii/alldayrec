@@ -7,7 +7,7 @@
 
 /*
  * CONFIG_LR_TENANT_AUTH (R2C): the recorder belongs to a tenant, and every connection proves it is that tenant's phone
- * before it gets anything but the battery, the device info and FIND (docs/PROTOCOLS.md 9.A-9.E, version 2).
+ * before it gets anything but the battery, the device info and UNBOUND FIND (docs/PROTOCOLS.md 9.A-9.E, version 2).
  *
  *   AUTH 7c3e0006 write, indicate    HELLO ->, <- CHALLENGE, CERT_PROOF ->, <- READY, <- RESULT or ERROR
  *   AUTH_SECURE 7c3e0007 write       PROVE_SECURE ->, over an encrypted (LESC, 16 B key) link only: what makes a phone pair
