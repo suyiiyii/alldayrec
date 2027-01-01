@@ -145,13 +145,13 @@ final class Uploader: Thread {
           batch: b, device: p.device, queueDir: dir, prefs: owner.prefs, snapshot: snap, nowMs: Recorder.now(),
           fails: &curFails, failedAt: &curFailedAt, alone: &curAlone, note: &curNote,
           onQuarantined: { bytes in
-            DeviceLog.app(p.device ?? device, "upload_rejected", "服务端无法解码 \(b.count) 块（起于 \(Recorder.clock(p.start))，\(bytes / 1024) KB），留在手机上",
-                          level: "error", fields: ["start": p.start, "pieces": b.count, "bytes": bytes], owner: owner.prefs)
+            DeviceLog.app(p.device ?? self.device, "upload_rejected", "服务端无法解码 \(b.count) 块（起于 \(Recorder.clock(p.start))，\(bytes / 1024) KB），留在手机上",
+                          level: "error", fields: ["start": p.start, "pieces": b.count, "bytes": bytes], owner: self.owner.prefs)
           },
           onQuarantineError: { error, first in
             if first {
-              DeviceLog.app(p.device ?? device, "upload_fail", "隔离无法解码分片失败：\(error.localizedDescription)",
-                            level: "error", owner: owner.prefs)
+              DeviceLog.app(p.device ?? self.device, "upload_fail", "隔离无法解码分片失败：\(error.localizedDescription)",
+                            level: "error", owner: self.owner.prefs)
             }
           },
           onBackoff: { backoffS = $0 }
