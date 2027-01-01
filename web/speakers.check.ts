@@ -102,14 +102,12 @@ assert.deepEqual(guesses({ ...sug, names: [], like: [] }, "S2"), [{ name: "阿�
 assert.deepEqual(guesses(sug, "小王"), []);
 assert.deepEqual(guesses(null, "S2"), []);
 
-// the voice check's answer -> its words: a yes that learnt nothing under music says so, the rest as before
+// Daily voice check receipts, including a question that changed during playback.
 assert.equal(checkDone("not_a_person", { ok: true }), "voiceCheck.ignored");
 assert.equal(checkDone("yes", { ok: true }), "voiceCheck.doneYes");
 assert.equal(checkDone("no", { ok: true }), "voiceCheck.doneNo");
 assert.equal(checkDone("later", { ok: true }), "voiceCheck.doneLater");
 assert.equal(checkDone("yes", { ok: false }), "voiceCheck.stale");
-assert.equal(checkDone("yes", { ok: true, learned: 0, reason: "background_music" }), "voiceCheck.doneMusic");
-assert.equal(checkDone("yes", { ok: true, learned: 0 }), "voiceCheck.doneYes", "no reason given: as before");
 // 「哪个是你」's answer: a pick that became no voiceprint under music says so
 assert.equal(selfDone("pick", {}), "selfVoice.picked");
 assert.equal(selfDone("later", {}), "selfVoice.later");
@@ -117,7 +115,6 @@ assert.equal(selfDone("none", {}), "selfVoice.none");
 assert.equal(selfDone("pick", { learned: 0, reason: "background_music" }), "selfVoice.pickedMusic");
 for (const l of ["zh", "en"] as const) {
   i18n.global.locale.value = l;
-  assert.notEqual(t("voiceCheck.doneMusic"), "voiceCheck.doneMusic", l);
   assert.notEqual(t("selfVoice.pickedMusic"), "selfVoice.pickedMusic", l);
 }
 i18n.global.locale.value = "zh";

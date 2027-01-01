@@ -78,7 +78,7 @@ const audioRetention = ref<AudioRetentionPolicy | null>(null);
 const retentionSaving = ref(false);
 type VoiceSettings = VoiceprintLearningState & {
   check_frequency?: "daily" | "weekly" | "paused";
-  ignored?: { id: number; at: string }[];
+  ignored?: { id: number; at: string; excerpt?: string }[];
 };
 const voiceprintState = ref<VoiceSettings | null>(null);
 const savingCheck = ref(false);
@@ -439,7 +439,10 @@ function pick(l: Lang) {
               </MeRow>
             </summary>
             <div v-for="voice in voiceprintState.ignored" :key="voice.id" class="quote">
-              <span class="text">{{ new Date(voice.at).toLocaleString() }}</span>
+              <span class="text">
+                <span v-if="voice.excerpt" class="said">{{ voice.excerpt }}</span>
+                <span class="muted sub">{{ new Date(voice.at).toLocaleString() }}</span>
+              </span>
               <button
                 class="chip"
                 :disabled="savingCheck"

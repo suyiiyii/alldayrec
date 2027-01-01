@@ -30,9 +30,12 @@ async function load() {
   const seq = ++revision;
   try {
     const r = await get<{ card: Card | null }>("/api/voice-check");
-    if (seq === revision) card.value = r.card;
+    if (seq === revision) {
+      card.value = r.card;
+      err.value = "";
+    }
   } catch {
-    if (seq === revision) err.value = "voiceCheck.failed";
+    // A background refresh should leave the timeline alone while offline.
   }
 }
 defineExpose({ load });
@@ -87,17 +90,17 @@ async function answer(a: "yes" | "no" | "later" | "not_a_person" | "undo") {
     done.value = a === "undo" ? "common.undone" : checkDone(a, r);
     undo.value = r.undo ?? "";
     card.value = null;
+    await load();
   } catch {
     err.value = a === "undo" ? "voiceCheck.undoFailed" : "voiceCheck.failed";
   } finally {
-    await load();
     busy.value = false;
   }
 }
 </script>
 
 <template>
-  <div v-if="card || done || err" ref="panel" class="card ask">
+  <div v-if="card || done" ref="panel" class="card ask">
     <div v-if="done" class="receipt" role="status">
       {{ t(done) }}
       <button v-if="undo" :disabled="busy" @click="answer('undo')">{{ t("common.undo") }}</button>
