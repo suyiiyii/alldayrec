@@ -6,8 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import sys
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -973,12 +976,13 @@ def test_deterministic_vectors_framing_and_http_e2e(env, monkeypatch):
     cfg_a = _cfg(client_a)
     assert cfg_a["protocol_versions"] == [1] and cfg_a["issuer_key"] == vec["keys"]["issuer"]["issuer_key"]
 
-    # Replay ALL 6 deterministic positive handshakes through real HTTP endpoints!
+    # Replay ALL 7 deterministic positive handshakes (including release 1->2 + re-claim 2->3) through real HTTP!
+    assert len(vec["positive_handshakes"]) == 7
     active_usage_lease_id: str | None = None
     active_usage_req_id: str | None = None
     active_usage_action: str | None = None
 
-    for hs in vec["positive_handshakes"]:
+    for idx, hs in enumerate(vec["positive_handshakes"]):
         # Verify 20 B ATT framing for every message in the handshake
         for msg_type, body_key, frames_key in (
             (crypto.MSG_HELLO, "hello_hex", "hello_frames_hex"),
@@ -1015,6 +1019,12 @@ def test_deterministic_vectors_framing_and_http_e2e(env, monkeypatch):
         clock.t = hs["server_time"]
 
         if action == "claim":
+            if epoch > 0:
+                # Re-claim after release requires fresh on-site admin claim authorization for the new epoch (§9.1).
+                store.admin_authorize_claim(
+                    device_ref=ref, owner_epoch=epoch,
+                    target_tenant_uid=cfg_a["tenant_uid"], target_subject_id=cfg_a["subject_id"],
+                )
             r_res = client_a.post("/api/recorder-ownership/claim", json={
                 **_common(cfg_a, inst, sess, req_id),
                 "family": "lr", "device_name": BOARD_LR2, "device_ref": ref,
@@ -1110,12 +1120,12 @@ def test_deterministic_vectors_framing_and_http_e2e(env, monkeypatch):
         elif action == "board_clear":
             active_usage_lease_id = None
 
-    # After release, device is unowned at epoch 2
+    # After release (1->2) and re-claim (2->3), device is owned_by_me at epoch 3 with min_protocol=1
     q_final = client_a.post("/api/recorder-ownership/query", json={
         **_common(cfg_a, inst, sess),
         "family": "lr", "device_name": BOARD_LR2, "device_ref": ref, "hardware_id": hardware_id,
     }).json()
-    assert q_final["state"] == "unowned" and q_final["record"]["owner_epoch"] == 2 and q_final["record"]["min_protocol"] == 1
+    assert q_final["state"] == "owned_by_me" and q_final["record"]["owner_epoch"] == 3 and q_final["record"]["min_protocol"] == 1
 
 
 def test_negative_managed_handshake_vectors_and_one_grant_per_lease(env, monkeypatch):
@@ -1320,3 +1330,310 @@ def test_local_admin_cli_end_to_end(tmp_path, capsys, monkeypatch):
     assert ro.cli(["--db", str(db_path), "inspect", "--device-ref", "dev_cli_1"]) == 0
     inspected = json.loads(capsys.readouterr().out)
     assert inspected["claim_authorization"]["target_tenant_uid"] == "ten_cli_1"
+
+
+# --- 10. Rework regression tests (P1-1, P1-2, P1-3, P2-1) ---
+
+def test_two_phase_projection_crash_recovery_and_block(env, monkeypatch):
+    """P1-1: Crash between authoritative index commit and tenant live.db projection leaves a durable intent
+    that blocks cross-tenant leakage, blocks half-completed reads if sync still fails, and auto-reconciles on recovery."""
+    client_a, client_b, store, a = env["client_a"], env["client_b"], env["store"], env["a"]
+    cfg_a, cfg_b = _cfg(client_a), _cfg(client_b)
+    inst_a, sess_a = crypto.random_id16(), crypto.random_id16()
+    info = store.admin_init_legacy(
+        family="lr", device_name=BOARD_LR,
+        authorize_tenant_uid=cfg_a["tenant_uid"], authorize_subject_id=cfg_a["subject_id"],
+    )
+    ref = info["device_ref"]
+
+    req_claim = crypto.random_id16()
+    lease_id = client_a.post("/api/recorder-ownership/claim", json={
+        **_common(cfg_a, inst_a, sess_a, req_claim),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 0, "confirmed": True,
+    }).json()["lease_id"]
+
+    # Simulate crash right after Phase 1 commits to recorder_ownership.db, before Phase 2 writes tenant live.db.
+    real_write = ro.OwnershipStore._write_tenant_record_db
+
+    def fail_projection(self, tenant_db_path, rec):
+        raise sqlite3.OperationalError("simulated crash during tenant projection")
+
+    monkeypatch.setattr(ro.OwnershipStore, "_write_tenant_record_db", fail_projection)
+    r_crash = client_a.post("/api/recorder-ownership/commit", json={
+        **_common(cfg_a, inst_a, sess_a, req_claim),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 0, "lease_id": lease_id, "action": "claim", "outcome": "ok",
+    })
+    assert r_crash.status_code == 503 and r_crash.json()["reason"] == "unavailable"
+    assert r_crash.headers.get("cache-control") == "no-store"
+
+    # Pending projection intent is durably stored in recorder_ownership.db, and tenant A's live.db is not updated yet.
+    inspected = store.admin_inspect_device(ref)
+    assert inspected["pending_projection"] is not None
+    assert store._read_tenant_record_db(a.db, ref) is None
+
+    # While projection cannot be synced, tenant A's query is blocked (503) rather than exposing half-completed state.
+    r_blocked_a = client_a.post("/api/recorder-ownership/query", json={
+        **_common(cfg_a, inst_a, sess_a),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref, "hardware_id": None,
+    })
+    assert r_blocked_a.status_code == 503 and r_blocked_a.json()["reason"] == "unavailable"
+
+    # Tenant B NEVER opens tenant A's DB and sees state="unknown", record=None (zero half-completed leak).
+    r_b = client_b.post("/api/recorder-ownership/query", json={
+        **_common(cfg_b, crypto.random_id16(), crypto.random_id16()),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref, "hardware_id": None,
+    })
+    assert r_b.status_code == 200 and r_b.json()["state"] == "unknown" and r_b.json()["record"] is None
+
+    # Restore storage (simulating restart) -> pre-read reconciliation gate automatically finishes Phase 2!
+    monkeypatch.setattr(ro.OwnershipStore, "_write_tenant_record_db", real_write)
+    r_recovered = client_a.post("/api/recorder-ownership/query", json={
+        **_common(cfg_a, inst_a, sess_a),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref, "hardware_id": None,
+    })
+    assert r_recovered.status_code == 200
+    assert r_recovered.json()["state"] == "owned_by_me" and r_recovered.json()["record"]["owner_epoch"] == 1
+    assert store.admin_inspect_device(ref)["pending_projection"] is None
+    tenant_row = store._read_tenant_record_db(a.db, ref)
+    assert tenant_row is not None and tenant_row["owner_epoch"] == 1 and tenant_row["owner_tenant_uid"] == cfg_a["tenant_uid"]
+
+
+def test_freeze_persists_on_write_denial_without_prior_query(env, capsys):
+    """P1-2: First detection of expiry->uncertain or index_mismatch on a write request MUST durably persist the
+    freeze marker before returning 409 verify_required, so admin CLI can immediately inspect and resolve it."""
+    client_a, store, clock, a, db_path = env["client_a"], env["store"], env["clock"], env["a"], env["db_path"]
+    cfg_a = _cfg(client_a)
+    inst, sess = crypto.random_id16(), crypto.random_id16()
+    rec = _claim_legacy(client_a, store, cfg_a, family="lr", name=BOARD_LR, install_id=inst, session_id=sess)
+    ref = rec["device_ref"]
+
+    # Case A: expiry->uncertain first hit by a write request (NO prior query!)
+    req_c = crypto.random_id16()
+    l_c = client_a.post("/api/recorder-ownership/lease", json={
+        **_common(cfg_a, inst, sess, req_c),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 1, "action": "connect",
+    }).json()["lease_id"]
+    client_a.post("/api/recorder-ownership/commit", json={
+        **_common(cfg_a, inst, sess, req_c),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 1, "lease_id": l_c, "action": "connect", "outcome": "ok",
+    })
+    req_bc = crypto.random_id16()
+    client_a.post("/api/recorder-ownership/lease", json={
+        **_common(cfg_a, inst, sess, req_bc),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 1, "action": "board_clear",
+        "confirmed": True, "previous_lease_id": l_c,
+    })
+    clock.advance(500)
+
+    # Directly send a write request without calling query first -> MUST deny AND persist uncertain freeze!
+    r_write_deny = client_a.post("/api/recorder-ownership/lease", json={
+        **_common(cfg_a, inst, sess),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 1, "action": "connect",
+    })
+    assert r_write_deny.status_code == 409 and r_write_deny.json()["reason"] == "verify_required"
+
+    # Immediately run admin CLI inspect + resolve-uncertain without calling query!
+    assert ro.cli(["--db", str(db_path), "inspect", "--device-ref", ref]) == 0
+    inspected = json.loads(capsys.readouterr().out)
+    assert inspected["device"]["frozen_reason"] == "uncertain"
+    assert ro.cli(["--db", str(db_path), "resolve-uncertain", "--device-ref", ref, "--resolution", "complete"]) == 0
+    resolved = json.loads(capsys.readouterr().out)
+    assert resolved["frozen_reason"] is None and resolved["lease_status"] == "committed"
+
+    # Case B: index_mismatch first hit by a write request (NO prior query!)
+    def tamper():
+        with db.tx() as c:
+            c.execute("UPDATE recorder_ownership_records SET owner_epoch = 777 WHERE device_ref = ?", (ref,))
+    tenant.call(a, tamper)
+
+    r_share_deny = client_a.post("/api/recorder-ownership/share", json={
+        **_common(cfg_a, inst, sess),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": ref,
+        "hardware_id": None, "owner_epoch": 1, "shared_scope": "tenant",
+    })
+    assert r_share_deny.status_code == 409 and r_share_deny.json()["reason"] == "verify_required"
+
+    # Immediately run admin CLI inspect + reconcile-index without calling query!
+    assert ro.cli(["--db", str(db_path), "inspect", "--device-ref", ref]) == 0
+    inspected2 = json.loads(capsys.readouterr().out)
+    assert inspected2["device"]["frozen_reason"] == "index_mismatch"
+    assert ro.cli(["--db", str(db_path), "reconcile-index", "--device-ref", ref, "--owner-tenant-db", str(a.db)]) == 0
+    reconciled = json.loads(capsys.readouterr().out)
+    assert reconciled["reconciled"] is True
+
+
+def test_clock_read_after_lock_acquisition_on_grant_and_commit(env):
+    """P1-3: Clock must be sampled AFTER acquiring lock & BEGIN IMMEDIATE so lock wait crossing a second
+    computes accurate GRANT ttl_s and rejects expired grant/commit requests."""
+    vec = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
+    issuer_priv = bytes.fromhex(vec["keys"]["issuer"]["seed_hex"])
+    board_priv = bytes.fromhex(vec["keys"]["board"]["seed_hex"])
+    phone_pub = bytes.fromhex(vec["keys"]["phone"]["public_key_hex"])
+    hardware_id = vec["keys"]["board"]["hardware_id"]
+    board_key_b64 = vec["keys"]["board"]["board_key"]
+
+    server.app.state.recorder_ownership_issuer_key = issuer_priv
+    client_a, store, clock = env["client_a"], env["store"], env["clock"]
+    cfg_a = _cfg(client_a)
+    inst, sess = crypto.random_id16(), crypto.random_id16()
+    rec = _claim_legacy(client_a, store, cfg_a, family="lr", name=BOARD_LR2, install_id=inst, session_id=sess)
+    ref = rec["device_ref"]
+    store.admin_init_managed(device_name=BOARD_LR2, board_key_b64=board_key_b64, upgrade_device_ref=ref, owner_tenant_db=env["a"].db)
+
+    # Case 1: Lock wait crosses second boundary during grant -> post-lock clock sets exact ttl_s
+    clock.t = 1800000100
+    req1 = crypto.random_id16()
+    l1_resp = client_a.post("/api/recorder-ownership/lease", json={
+        **_common(cfg_a, inst, sess, req1),
+        "family": "lr", "device_name": BOARD_LR2, "device_ref": ref,
+        "hardware_id": hardware_id, "owner_epoch": 1, "action": "connect",
+    }).json()
+    l1, exp1 = l1_resp["lease_id"], l1_resp["expires_at"]
+    hello1 = crypto.HelloMessage(1, crypto.b64url_decode(req1, expected_len=16), phone_pub).encode()
+    chal1 = crypto.make_challenge(board_priv, hello1, owned=True, owner_epoch=1, nonce=bytes.fromhex("51" * 32))
+
+    clock.t = exp1 - 20
+    grant_out: list[Any] = []
+    started = threading.Event()
+
+    def do_grant():
+        c = TestClient(server.app, headers={"Authorization": "Bearer ta"})
+        started.set()
+        grant_out.append(c.post("/api/recorder-ownership/grant", json={
+            **_common(cfg_a, inst, sess, req1),
+            "family": "lr", "device_name": BOARD_LR2, "device_ref": ref,
+            "hardware_id": hardware_id, "owner_epoch": 1, "lease_id": l1, "action": "connect",
+            "hello": crypto.b64url_encode(hello1), "challenge": crypto.b64url_encode(chal1),
+        }))
+
+    with ro._STORE_LOCK:
+        th = threading.Thread(target=do_grant)
+        th.start()
+        started.wait(timeout=5)
+        time.sleep(0.05)
+        # Advance clock while Thread 2 is waiting on _STORE_LOCK
+        clock.t = exp1 - 15
+    th.join(timeout=10)
+    assert grant_out[0].status_code == 200
+    gbody = grant_out[0].json()
+    assert gbody["server_time"] == exp1 - 15
+    decoded_grant = crypto.GrantMessage.decode(crypto.b64url_decode(gbody["grant"]))
+    assert decoded_grant.ttl_s == (exp1 - (exp1 - 15) - 1) == 14
+
+    # Case 2: Lock wait crosses expires_at during commit -> rejected with 410 lease_expired!
+    res1 = crypto.make_result(
+        board_priv, status=0, request_id=crypto.b64url_decode(req1, expected_len=16),
+        epoch_after=1, grant_hash=crypto.sha256(crypto.b64url_decode(gbody["grant"])),
+    )
+    clock.t = exp1 - 1
+    commit_out: list[Any] = []
+    started2 = threading.Event()
+
+    def do_commit():
+        c = TestClient(server.app, headers={"Authorization": "Bearer ta"})
+        started2.set()
+        commit_out.append(c.post("/api/recorder-ownership/commit", json={
+            **_common(cfg_a, inst, sess, req1),
+            "family": "lr", "device_name": BOARD_LR2, "device_ref": ref,
+            "hardware_id": hardware_id, "owner_epoch": 1, "lease_id": l1, "action": "connect",
+            "outcome": "ok", "result": crypto.b64url_encode(res1),
+        }))
+
+    with ro._STORE_LOCK:
+        th2 = threading.Thread(target=do_commit)
+        th2.start()
+        started2.wait(timeout=5)
+        time.sleep(0.05)
+        # Clock crosses expires_at while commit waits on lock
+        clock.t = exp1
+    th2.join(timeout=10)
+    assert commit_out[0].status_code == 410 and commit_out[0].json()["reason"] == "lease_expired"
+
+    # Case 3: Lock wait crosses exp - 1 during grant (making ttl_s == 0) -> rejected with 410 lease_expired!
+    clock.t = exp1 + 10
+    req2 = crypto.random_id16()
+    l2_resp = client_a.post("/api/recorder-ownership/lease", json={
+        **_common(cfg_a, inst, sess, req2),
+        "family": "lr", "device_name": BOARD_LR2, "device_ref": ref,
+        "hardware_id": hardware_id, "owner_epoch": 1, "action": "connect",
+    }).json()
+    l2, exp2 = l2_resp["lease_id"], l2_resp["expires_at"]
+    hello2 = crypto.HelloMessage(1, crypto.b64url_decode(req2, expected_len=16), phone_pub).encode()
+    chal2 = crypto.make_challenge(board_priv, hello2, owned=True, owner_epoch=1, nonce=bytes.fromhex("52" * 32))
+
+    clock.t = exp2 - 2
+    grant_out2: list[Any] = []
+    started3 = threading.Event()
+
+    def do_grant2():
+        c = TestClient(server.app, headers={"Authorization": "Bearer ta"})
+        started3.set()
+        grant_out2.append(c.post("/api/recorder-ownership/grant", json={
+            **_common(cfg_a, inst, sess, req2),
+            "family": "lr", "device_name": BOARD_LR2, "device_ref": ref,
+            "hardware_id": hardware_id, "owner_epoch": 1, "lease_id": l2, "action": "connect",
+            "hello": crypto.b64url_encode(hello2), "challenge": crypto.b64url_encode(chal2),
+        }))
+
+    with ro._STORE_LOCK:
+        th3 = threading.Thread(target=do_grant2)
+        th3.start()
+        started3.wait(timeout=5)
+        time.sleep(0.05)
+        clock.t = exp2 - 1  # ttl_s becomes 0
+    th3.join(timeout=10)
+    assert grant_out2[0].status_code == 410 and grant_out2[0].json()["reason"] == "lease_expired"
+
+
+def test_storage_unavailable_returns_json_503_and_offloads_principal(env, monkeypatch):
+    """P2-1: SQLite OperationalError/DatabaseError maps to standard JSON 503 unavailable with Cache-Control: no-store,
+    and resolve_principal executes off the ASGI event loop thread."""
+    client_a, tmp = env["client_a"], env["tmp"]
+    cfg_a = _cfg(client_a)
+    req_id = crypto.random_id16()
+    query_body = {
+        **_common(cfg_a, crypto.random_id16(), crypto.random_id16(), req_id),
+        "family": "lr", "device_name": BOARD_LR, "device_ref": None, "hardware_id": None,
+    }
+
+    # Verify resolve_principal executes in a worker thread rather than the ASGI event loop thread.
+    observed_threads: list[int] = []
+    orig_resolve = ro.resolve_principal
+
+    def spy_resolve(request, store, *, require_bearer):
+        observed_threads.append(threading.get_ident())
+        return orig_resolve(request, store, require_bearer=require_bearer)
+
+    monkeypatch.setattr(ro, "resolve_principal", spy_resolve)
+    r_ok = client_a.post("/api/recorder-ownership/query", json=query_body)
+    assert r_ok.status_code == 200 and len(observed_threads) == 1
+    monkeypatch.setattr(ro, "resolve_principal", orig_resolve)
+
+    # Storage failure during handler -> 503 JSON deny echoing valid request_id + Cache-Control: no-store
+    def boom_query(self, *args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ro.OwnershipStore, "op_query", boom_query)
+    r_503_op = client_a.post("/api/recorder-ownership/query", json=query_body)
+    assert r_503_op.status_code == 503
+    assert r_503_op.headers.get("cache-control") == "no-store"
+    assert r_503_op.json() == {"decision": "deny", "reason": "unavailable", "request_id": req_id}
+
+    # Storage unopenable during principal resolution (pointing DB path to a directory) -> JSON 503, not text 500
+    bad_dir = tmp / "not_a_db_file"
+    bad_dir.mkdir()
+    server.app.state.recorder_ownership_db = bad_dir
+    r_503_auth = client_a.post("/api/recorder-ownership/query", json=query_body)
+    assert r_503_auth.status_code == 503
+    assert r_503_auth.headers.get("cache-control") == "no-store"
+    assert r_503_auth.json() == {"decision": "deny", "reason": "unavailable", "request_id": None}
+
+    # GET /api/client-config remains available for legacy slice while omitting recorder_ownership
+    r_cfg = client_a.get("/api/client-config")
+    assert r_cfg.status_code == 200 and "slice" in r_cfg.json() and "recorder_ownership" not in r_cfg.json()

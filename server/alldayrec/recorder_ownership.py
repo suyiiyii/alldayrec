@@ -2,18 +2,20 @@
 
 Implements docs/PROTOCOLS.md §7 and §9 (server side) and docs/SECURITY.md:
 - Auth-derived ``recorder_ownership`` block for GET /api/client-config (never overridable by tenant config)
-- Persistent SQLite instance adjudication index + atomic per-tenant record sync with mismatch freeze
+- Persistent SQLite instance adjudication index + crash-safe two-phase projection intent log to per-tenant live.db
+- Independent durable commit of expiry/uncertain/index_mismatch freeze markers before denying mutating requests
 - All 10 POST /api/recorder-ownership/<op> endpoints with strict validation, idempotency, and Cache-Control: no-store
 - Trusted local admin CLI (``alldayrec ownership ...``) for legacy/managed init, claim auth, transfer review, and resolve
 """
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -30,6 +32,8 @@ from fastapi.responses import JSONResponse
 from alldayrec import auth, core, db, tenant, threads
 from alldayrec import recorder_ownership_crypto as crypto
 
+log = logging.getLogger("live")
+
 OWNERSHIP_VERSION = 1
 LEASE_TTL_S = 300
 MAX_EPOCH = 0xFFFFFFFF
@@ -41,7 +45,7 @@ VALID_SHARED_SCOPES = frozenset(("private", "tenant"))
 VALID_MEDIA = frozenset(("cleared", "replaced"))
 VALID_OUTCOMES = frozenset(("ok", "cancelled", "uncertain"))
 
-# Process-level mutex serializing SQLite BEGIN IMMEDIATE write sequences on the instance index.
+# Process-level mutex serializing SQLite BEGIN IMMEDIATE write sequences and two-phase tenant projections.
 # Holds no per-tenant state; cross-process exclusion is enforced by SQLite file locking.
 _STORE_LOCK = threading.RLock()
 
@@ -80,12 +84,22 @@ CREATE TABLE IF NOT EXISTS devices (
     min_protocol INTEGER NOT NULL DEFAULT 0 CHECK (min_protocol IN (0, 1)),
     frozen_reason TEXT,
     uncertain_request_id TEXT,
+    projection_rev INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS devices_legacy_unique
     ON devices(family, device_name)
     WHERE identity_level = 'legacy';
 CREATE INDEX IF NOT EXISTS devices_family_name ON devices(family, device_name);
+
+CREATE TABLE IF NOT EXISTS projection_intents (
+    device_ref TEXT PRIMARY KEY REFERENCES devices(device_ref) ON DELETE CASCADE,
+    target_tenant_uid TEXT NOT NULL,
+    target_tenant_db TEXT NOT NULL,
+    projection_rev INTEGER NOT NULL,
+    record_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS claim_authorizations (
     device_ref TEXT PRIMARY KEY REFERENCES devices(device_ref) ON DELETE CASCADE,
@@ -363,9 +377,7 @@ def resolve_principal(
 ) -> Principal | None:
     """Resolve authenticated principal + permissions on every request. Never trusts request body or tenant config.
 
-    When ``require_bearer=True`` (POST /api/recorder-ownership/*), rejects unauthenticated, cookie-only, MCP,
-    upload-only, or unresolvable subjects with OwnershipDeny. When ``require_bearer=False`` (GET /api/client-config),
-    returns None when ownership capability does not apply (e.g. upload-only credential or unresolvable subject).
+    Always executed off the ASGI event loop (via ``anyio.to_thread.run_sync``) because it touches SQLite.
     """
     scope = request.scope
     if scope.get("mcp_link_id"):
@@ -383,7 +395,6 @@ def resolve_principal(
     auth_res: auth.AuthResult | None = scope.get("auth")
 
     if auth_res is not None:
-        # Pluggable AuthProvider path.
         if auth_res.scopes is not None and auth.SCOPE_FULL not in auth_res.scopes:
             if require_bearer:
                 raise OwnershipDeny(403, "forbidden")
@@ -512,7 +523,11 @@ def client_config_block(request: Request) -> dict[str, Any] | None:
     app_state = getattr(request.app, "state", None)
     db_path = resolve_db_path(app_state)
     store = OwnershipStore(db_path, app_state=app_state)
-    principal = resolve_principal(request, store, require_bearer=False)
+    try:
+        principal = resolve_principal(request, store, require_bearer=False)
+    except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError):
+        log.warning("recorder_ownership storage unavailable during client-config; omitting block")
+        return None
     if principal is None:
         return None
     block: dict[str, Any] = {
@@ -533,7 +548,7 @@ def client_config_block(request: Request) -> dict[str, Any] | None:
 
 
 class OwnershipStore:
-    """Persistent instance-level ownership adjudication store with atomic tenant-record sync."""
+    """Persistent instance-level ownership adjudication store with crash-safe two-phase tenant projection."""
 
     def __init__(
         self,
@@ -549,24 +564,30 @@ class OwnershipStore:
     def now(self) -> int:
         return _now_unix(self.app_state, self._clock)
 
-    @contextmanager
-    def _connect(self, *, write: bool = False, attach_tenant_db: Path | None = None):
+    def _open_index_conn(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        c = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
+        c.row_factory = sqlite3.Row
+        try:
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA synchronous=NORMAL")
+            c.execute("PRAGMA busy_timeout=30000")
+            c.execute("PRAGMA foreign_keys=ON")
+            c.executescript(INDEX_SCHEMA)
+            cols = {row["name"] for row in c.execute("PRAGMA table_info(devices)").fetchall()}
+            if "projection_rev" not in cols:
+                c.execute("ALTER TABLE devices ADD COLUMN projection_rev INTEGER NOT NULL DEFAULT 0")
+            return c
+        except BaseException:
+            c.close()
+            raise
+
+    @contextmanager
+    def _connect(self, *, write: bool = False):
+        """Open a single-DB SQLite connection to recorder_ownership.db (caller holds or acquires _STORE_LOCK)."""
         with _STORE_LOCK:
-            c = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
-            c.row_factory = sqlite3.Row
-            attached = False
+            c = self._open_index_conn()
             try:
-                c.execute("PRAGMA journal_mode=WAL")
-                c.execute("PRAGMA synchronous=NORMAL")
-                c.execute("PRAGMA busy_timeout=30000")
-                c.execute("PRAGMA foreign_keys=ON")
-                c.executescript(INDEX_SCHEMA)
-                if attach_tenant_db is not None:
-                    attach_tenant_db.parent.mkdir(parents=True, exist_ok=True)
-                    c.execute("ATTACH DATABASE ? AS tenant_db", (str(attach_tenant_db),))
-                    attached = True
-                    c.execute(TENANT_TABLE_SQL.replace("CREATE TABLE IF NOT EXISTS ", "CREATE TABLE IF NOT EXISTS tenant_db."))
                 if write:
                     c.execute("BEGIN IMMEDIATE")
                 try:
@@ -578,110 +599,173 @@ class OwnershipStore:
                         c.execute("ROLLBACK")
                     raise
             finally:
-                if attached:
-                    try:
-                        c.execute("DETACH DATABASE tenant_db")
-                    except sqlite3.Error:
-                        pass
                 c.close()
 
-    def instance_id(self) -> str:
-        env_id = os.environ.get("RECORDER_OWNERSHIP_INSTANCE_ID")
-        if env_id is not None and not crypto.is_valid_id(env_id):
-            raise ValueError("invalid RECORDER_OWNERSHIP_INSTANCE_ID")
-        with self._connect(write=True) as c:
-            row = c.execute("SELECT value FROM instance_meta WHERE key = 'instance_id'").fetchone()
-            if row is not None:
-                persisted = row["value"]
-                if not crypto.is_valid_id(persisted):
-                    raise ValueError("corrupted persisted instance_id")
-                if env_id is not None and env_id != persisted:
-                    raise ValueError("RECORDER_OWNERSHIP_INSTANCE_ID conflicts with persisted instance_id")
-                return persisted
-            value = env_id or f"inst_{secrets.token_hex(12)}"
-            c.execute("INSERT INTO instance_meta(key, value) VALUES ('instance_id', ?)", (value,))
-            return value
+    # --- Crash-Safe Two-Phase Tenant Projection Helpers (P1-1) ---
 
-    def record_tenant_uid(self, tenant_uid: str, tenant_id: str) -> None:
-        with self._connect(write=True) as c:
-            c.execute(
-                "INSERT OR IGNORE INTO tenant_registry(tenant_uid, tenant_id, created_at) VALUES (?, ?, ?)",
-                (tenant_uid, tenant_id, self.now()),
-            )
-
-    def resolve_external_subject(self, tenant_uid: str, provider: str, external_subject: str) -> str:
-        with self._connect(write=True) as c:
-            row = c.execute(
-                "SELECT subject_id FROM subject_mappings WHERE tenant_uid = ? AND provider = ? AND external_subject = ?",
-                (tenant_uid, provider, external_subject),
-            ).fetchone()
-            if row is not None:
-                return row["subject_id"]
-            sub_id = f"sub_{secrets.token_hex(12)}"
-            c.execute(
-                "INSERT INTO subject_mappings(tenant_uid, provider, external_subject, subject_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (tenant_uid, provider, external_subject, sub_id, self.now()),
-            )
-            return sub_id
-
-    # --- Internal Helpers (called inside an open transaction) ---
-
-    def _instance_id_in_tx(self, c: sqlite3.Connection) -> str:
-        row = c.execute("SELECT value FROM instance_meta WHERE key = 'instance_id'").fetchone()
-        if row is not None:
-            return row["value"]
-        env_id = os.environ.get("RECORDER_OWNERSHIP_INSTANCE_ID")
-        value = env_id if (env_id and crypto.is_valid_id(env_id)) else f"inst_{secrets.token_hex(12)}"
-        c.execute("INSERT INTO instance_meta(key, value) VALUES ('instance_id', ?)", (value,))
-        return value
-
-    def _write_tenant_record_in_tx(self, c: sqlite3.Connection, instance_id: str, dev: sqlite3.Row) -> None:
+    @staticmethod
+    def _tenant_record_dict(instance_id: str, dev: sqlite3.Row) -> dict[str, Any]:
         owner_inst = instance_id if dev["owner_tenant_uid"] is not None else None
+        return {
+            "device_ref": dev["device_ref"],
+            "family": dev["family"],
+            "device_name": dev["device_name"],
+            "hardware_id": dev["hardware_id"],
+            "identity_level": dev["identity_level"],
+            "owner_instance_id": owner_inst,
+            "owner_tenant_uid": dev["owner_tenant_uid"],
+            "owner_subject_id": dev["owner_subject_id"],
+            "shared_scope": dev["shared_scope"],
+            "owner_epoch": dev["owner_epoch"],
+            "min_protocol": dev["min_protocol"],
+            "updated_at": dev["updated_at"],
+        }
+
+    def _write_tenant_record_db(self, tenant_db_path: Path, rec: dict[str, Any]) -> None:
+        """Phase 2: atomically write one tenant's recorder_ownership_records projection in its own single-DB tx."""
+        tenant_db_path.parent.mkdir(parents=True, exist_ok=True)
+        tc = sqlite3.connect(tenant_db_path, timeout=30.0, isolation_level=None)
+        try:
+            tc.execute("PRAGMA busy_timeout=30000")
+            tc.execute(TENANT_TABLE_SQL)
+            tc.execute("BEGIN IMMEDIATE")
+            try:
+                tc.execute(
+                    "INSERT OR REPLACE INTO recorder_ownership_records "
+                    "(device_ref, family, device_name, hardware_id, identity_level, "
+                    " owner_instance_id, owner_tenant_uid, owner_subject_id, shared_scope, owner_epoch, min_protocol, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        rec["device_ref"],
+                        rec["family"],
+                        rec["device_name"],
+                        rec["hardware_id"],
+                        rec["identity_level"],
+                        rec["owner_instance_id"],
+                        rec["owner_tenant_uid"],
+                        rec["owner_subject_id"],
+                        rec["shared_scope"],
+                        rec["owner_epoch"],
+                        rec["min_protocol"],
+                        rec["updated_at"],
+                    ),
+                )
+                tc.execute("COMMIT")
+            except BaseException:
+                if tc.in_transaction:
+                    tc.execute("ROLLBACK")
+                raise
+        finally:
+            tc.close()
+
+    def _read_tenant_record_db(self, tenant_db_path: Path, device_ref: str) -> dict[str, Any] | None:
+        """Read the caller's own tenant recorder_ownership_records row without touching any other tenant DB."""
+        if not tenant_db_path.is_file():
+            return None
+        tc = sqlite3.connect(tenant_db_path, timeout=30.0, isolation_level=None)
+        tc.row_factory = sqlite3.Row
+        try:
+            tc.execute("PRAGMA busy_timeout=30000")
+            has_table = tc.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recorder_ownership_records'"
+            ).fetchone()
+            if has_table is None:
+                return None
+            row = tc.execute(
+                "SELECT * FROM recorder_ownership_records WHERE device_ref = ?",
+                (device_ref,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            tc.close()
+
+    def _stage_projection_intent_in_tx(
+        self,
+        c: sqlite3.Connection,
+        instance_id: str,
+        device_ref: str,
+        target_tenant_uid: str,
+        target_tenant_db: Path,
+        now: int,
+    ) -> tuple[int, dict[str, Any]]:
+        """Phase 1 (inside authoritative index BEGIN IMMEDIATE): bump projection_rev and persist pending intent."""
         c.execute(
-            "INSERT OR REPLACE INTO tenant_db.recorder_ownership_records "
-            "(device_ref, family, device_name, hardware_id, identity_level, "
-            " owner_instance_id, owner_tenant_uid, owner_subject_id, shared_scope, owner_epoch, min_protocol, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "UPDATE devices SET projection_rev = projection_rev + 1, updated_at = ? WHERE device_ref = ?",
+            (now, device_ref),
+        )
+        dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
+        rev = int(dev["projection_rev"])
+        rec = self._tenant_record_dict(instance_id, dev)
+        c.execute(
+            "INSERT OR REPLACE INTO projection_intents "
+            "(device_ref, target_tenant_uid, target_tenant_db, projection_rev, record_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             (
-                dev["device_ref"],
-                dev["family"],
-                dev["device_name"],
-                dev["hardware_id"],
-                dev["identity_level"],
-                owner_inst,
-                dev["owner_tenant_uid"],
-                dev["owner_subject_id"],
-                dev["shared_scope"],
-                dev["owner_epoch"],
-                dev["min_protocol"],
-                dev["updated_at"],
+                device_ref,
+                target_tenant_uid,
+                str(target_tenant_db),
+                rev,
+                json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+                now,
             ),
         )
+        return rev, rec
 
-    def _verify_tenant_record_in_tx(self, c: sqlite3.Connection, instance_id: str, dev: sqlite3.Row) -> bool:
-        """Compare instance index row against the owner tenant's recorder_ownership_records row."""
-        trow = c.execute(
-            "SELECT * FROM tenant_db.recorder_ownership_records WHERE device_ref = ?",
-            (dev["device_ref"],),
-        ).fetchone()
+    def _complete_projection_intent(self, device_ref: str, projection_rev: int) -> None:
+        with self._connect(write=True) as c:
+            c.execute(
+                "DELETE FROM projection_intents WHERE device_ref = ? AND projection_rev = ?",
+                (device_ref, projection_rev),
+            )
+
+    def _finish_projection(self, device_ref: str, target_tenant_db: Path, projection_rev: int, rec: dict[str, Any]) -> None:
+        """Execute Phase 2 sync to tenant DB and clear the pending intent in the index."""
+        self._write_tenant_record_db(target_tenant_db, rec)
+        self._complete_projection_intent(device_ref, projection_rev)
+
+    def _reconcile_pending_projection_in_lock(
+        self,
+        device_ref: str,
+        *,
+        caller_tenant_uid: str | None,
+        caller_tenant_db: Path | None,
+        is_admin: bool = False,
+    ) -> bool:
+        """Pre-read/write reconciliation gate (must be called under _STORE_LOCK).
+
+        Returns True if no intent is pending or the intent was successfully reconciled.
+        Returns False if a pending intent belongs to another tenant (never opens another tenant's DB).
+        Raises sqlite3.Error / OSError if replaying the projection to the target tenant DB fails.
+        """
+        with self._connect(write=False) as c:
+            intent = c.execute(
+                "SELECT * FROM projection_intents WHERE device_ref = ?",
+                (device_ref,),
+            ).fetchone()
+        if intent is None:
+            return True
+        if not is_admin and caller_tenant_uid != intent["target_tenant_uid"]:
+            return False
+        target_db = caller_tenant_db if (not is_admin and caller_tenant_db is not None) else Path(intent["target_tenant_db"])
+        rec = json.loads(intent["record_json"])
+        self._write_tenant_record_db(target_db, rec)
+        self._complete_projection_intent(device_ref, int(intent["projection_rev"]))
+        return True
+
+    def _verify_tenant_record(self, instance_id: str, dev: sqlite3.Row, tenant_db_path: Path) -> bool:
+        trow = self._read_tenant_record_db(tenant_db_path, dev["device_ref"])
         if trow is None:
             return False
-        expected_inst = instance_id if dev["owner_tenant_uid"] is not None else None
-        return (
-            trow["family"] == dev["family"]
-            and trow["device_name"] == dev["device_name"]
-            and trow["hardware_id"] == dev["hardware_id"]
-            and trow["identity_level"] == dev["identity_level"]
-            and trow["owner_instance_id"] == expected_inst
-            and trow["owner_tenant_uid"] == dev["owner_tenant_uid"]
-            and trow["owner_subject_id"] == dev["owner_subject_id"]
-            and trow["shared_scope"] == dev["shared_scope"]
-            and trow["owner_epoch"] == dev["owner_epoch"]
-            and trow["min_protocol"] == dev["min_protocol"]
-        )
+        expected = self._tenant_record_dict(instance_id, dev)
+        return all(trow.get(k) == expected[k] for k in (
+            "family", "device_name", "hardware_id", "identity_level",
+            "owner_instance_id", "owner_tenant_uid", "owner_subject_id",
+            "shared_scope", "owner_epoch", "min_protocol",
+        ))
 
-    def _sweep_device_leases_in_tx(self, c: sqlite3.Connection, device_ref: str, now: int) -> sqlite3.Row:
+    # --- Durable Maintenance Step (P1-2 & P1-3) ---
+
+    def _sweep_device_leases_in_tx(self, c: sqlite3.Connection, device_ref: str, now: int) -> tuple[sqlite3.Row, bool]:
         dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
         if dev is None:
             raise OwnershipDeny(409, "unknown_device")
@@ -691,7 +775,9 @@ class OwnershipStore:
             ") AND expires_at <= ?",
             (device_ref, now),
         ).fetchall()
+        changed = False
         for lease in rows:
+            changed = True
             if lease["status"] == "committed":
                 c.execute(
                     "UPDATE leases SET status = 'expired', updated_at = ? WHERE lease_id = ?",
@@ -718,7 +804,128 @@ class OwnershipStore:
                         "UPDATE leases SET status = 'expired', updated_at = ? WHERE lease_id = ?",
                         (now, lease["lease_id"]),
                     )
-        return c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
+        return c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone(), changed
+
+    def _prepare_device_in_lock(
+        self,
+        device_ref: str,
+        *,
+        principal: Principal | None,
+        is_admin: bool = False,
+        read_only_hint: bool = False,
+    ) -> tuple[sqlite3.Row | None, bool]:
+        """Reconcile pending projections and durably commit any expiry/uncertain/index_mismatch markers.
+
+        Because this commits in its own transaction BEFORE the business transaction begins, subsequent
+        ``OwnershipDeny`` exceptions in business checks NEVER roll back ``uncertain`` or ``index_mismatch`` freezes.
+        """
+        reconciled = self._reconcile_pending_projection_in_lock(
+            device_ref,
+            caller_tenant_uid=principal.tenant_uid if principal is not None else None,
+            caller_tenant_db=principal.tenant_obj.db if principal is not None else None,
+            is_admin=is_admin,
+        )
+        if not reconciled:
+            with self._connect(write=False) as c:
+                return c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone(), False
+
+        # Fast read-only check when requested (used by op_query so clean queries do zero writes).
+        if read_only_hint:
+            with self._connect(write=False) as c:
+                dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
+                if dev is None:
+                    return None, True
+                now = self.now()
+                has_expired = c.execute(
+                    "SELECT 1 FROM leases WHERE device_ref = ? AND ("
+                    "  status = 'permitted' OR (status = 'committed' AND action IN ('connect', 'repair', 'renew'))"
+                    ") AND expires_at <= ? LIMIT 1",
+                    (device_ref, now),
+                ).fetchone() is not None
+                inst_row = c.execute("SELECT value FROM instance_meta WHERE key = 'instance_id'").fetchone()
+                inst_id = inst_row["value"] if inst_row is not None else (principal.instance_id if principal else "")
+                mismatch = (
+                    principal is not None
+                    and dev["owner_tenant_uid"] == principal.tenant_uid
+                    and dev["frozen_reason"] is None
+                    and not self._verify_tenant_record(inst_id, dev, principal.tenant_obj.db)
+                )
+                if not has_expired and not mismatch:
+                    return dev, True
+
+        # Durable maintenance transaction: read clock AFTER BEGIN IMMEDIATE (P1-3) and commit freezes before business checks (P1-2).
+        with self._connect(write=True) as c:
+            dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
+            if dev is None:
+                return None, True
+            now = self.now()
+            inst_id = self._instance_id_in_tx(c)
+            dev, _ = self._sweep_device_leases_in_tx(c, device_ref, now)
+            if (
+                principal is not None
+                and dev["owner_tenant_uid"] == principal.tenant_uid
+                and dev["frozen_reason"] is None
+                and not self._verify_tenant_record(inst_id, dev, principal.tenant_obj.db)
+            ):
+                c.execute(
+                    "UPDATE devices SET frozen_reason = 'index_mismatch', updated_at = ? WHERE device_ref = ?",
+                    (now, device_ref),
+                )
+                dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
+            return dev, True
+
+    def instance_id(self) -> str:
+        env_id = os.environ.get("RECORDER_OWNERSHIP_INSTANCE_ID")
+        if env_id is not None and not crypto.is_valid_id(env_id):
+            raise ValueError("invalid RECORDER_OWNERSHIP_INSTANCE_ID")
+        with self._connect(write=True) as c:
+            row = c.execute("SELECT value FROM instance_meta WHERE key = 'instance_id'").fetchone()
+            if row is not None:
+                persisted = row["value"]
+                if not crypto.is_valid_id(persisted):
+                    raise ValueError("corrupted persisted instance_id")
+                if env_id is not None and env_id != persisted:
+                    raise ValueError("RECORDER_OWNERSHIP_INSTANCE_ID conflicts with persisted instance_id")
+                return persisted
+            value = env_id or f"inst_{secrets.token_hex(12)}"
+            c.execute("INSERT INTO instance_meta(key, value) VALUES ('instance_id', ?)", (value,))
+            return value
+
+    def record_tenant_uid(self, tenant_uid: str, tenant_id: str) -> None:
+        with self._connect(write=True) as c:
+            now = self.now()
+            c.execute(
+                "INSERT OR IGNORE INTO tenant_registry(tenant_uid, tenant_id, created_at) VALUES (?, ?, ?)",
+                (tenant_uid, tenant_id, now),
+            )
+
+    def resolve_external_subject(self, tenant_uid: str, provider: str, external_subject: str) -> str:
+        with self._connect(write=True) as c:
+            row = c.execute(
+                "SELECT subject_id FROM subject_mappings WHERE tenant_uid = ? AND provider = ? AND external_subject = ?",
+                (tenant_uid, provider, external_subject),
+            ).fetchone()
+            if row is not None:
+                return row["subject_id"]
+            now = self.now()
+            sub_id = f"sub_{secrets.token_hex(12)}"
+            c.execute(
+                "INSERT INTO subject_mappings(tenant_uid, provider, external_subject, subject_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (tenant_uid, provider, external_subject, sub_id, now),
+            )
+            return sub_id
+
+    # --- Internal Helpers (called inside an open transaction) ---
+
+    def _instance_id_in_tx(self, c: sqlite3.Connection) -> str:
+        row = c.execute("SELECT value FROM instance_meta WHERE key = 'instance_id'").fetchone()
+        if row is not None:
+            return row["value"]
+        env_id = os.environ.get("RECORDER_OWNERSHIP_INSTANCE_ID")
+        value = env_id if (env_id and crypto.is_valid_id(env_id)) else f"inst_{secrets.token_hex(12)}"
+        c.execute("INSERT INTO instance_meta(key, value) VALUES ('instance_id', ?)", (value,))
+        return value
 
     def _active_leases_in_tx(self, c: sqlite3.Connection, device_ref: str) -> list[sqlite3.Row]:
         return c.execute(
@@ -767,23 +974,6 @@ class OwnershipStore:
             return "shared_with_me", base
         # §7.2: owned_by_other returns record: null and zero other-tenant information.
         return "owned_by_other", None
-
-    def _check_consistency_for_caller(
-        self,
-        c: sqlite3.Connection,
-        instance_id: str,
-        dev: sqlite3.Row,
-        principal: Principal,
-        now: int,
-    ) -> sqlite3.Row:
-        if dev["owner_tenant_uid"] == principal.tenant_uid and dev["frozen_reason"] is None:
-            if not self._verify_tenant_record_in_tx(c, instance_id, dev):
-                c.execute(
-                    "UPDATE devices SET frozen_reason = 'index_mismatch', updated_at = ? WHERE device_ref = ?",
-                    (now, dev["device_ref"]),
-                )
-                return c.execute("SELECT * FROM devices WHERE device_ref = ?", (dev["device_ref"],)).fetchone()
-        return dev
 
     def _lookup_target_for_write(
         self,
@@ -889,78 +1079,6 @@ class OwnershipStore:
         # §8.3: Any new usage lease invalidates a pending transfer review.
         c.execute("UPDATE transfer_reviews SET valid = 0 WHERE device_ref = ?", (device_ref,))
 
-    # --- Public Operations (10 HTTP endpoints) ---
-
-    def op_query(
-        self,
-        principal: Principal,
-        *,
-        request_id: str,
-        family: str,
-        device_name: str,
-        device_ref: str | None,
-        hardware_id: str | None,
-    ) -> dict[str, Any]:
-        now = self.now()
-        needs_write = False
-        with self._connect(write=False, attach_tenant_db=principal.tenant_obj.db) as c:
-            row_inst = c.execute("SELECT value FROM instance_meta WHERE key = 'instance_id'").fetchone()
-            inst_id = row_inst["value"] if row_inst is not None else principal.instance_id
-            dev = self._find_device_for_query(c, family=family, device_name=device_name, device_ref=device_ref, hardware_id=hardware_id)
-            if dev is not None:
-                has_expired = c.execute(
-                    "SELECT 1 FROM leases WHERE device_ref = ? AND ("
-                    "  status = 'permitted' OR (status = 'committed' AND action IN ('connect', 'repair', 'renew'))"
-                    ") AND expires_at <= ? LIMIT 1",
-                    (dev["device_ref"], now),
-                ).fetchone() is not None
-                mismatch = (
-                    dev["owner_tenant_uid"] == principal.tenant_uid
-                    and dev["frozen_reason"] is None
-                    and not self._verify_tenant_record_in_tx(c, inst_id, dev)
-                )
-                if has_expired or mismatch:
-                    needs_write = True
-                else:
-                    state, record = self._render_view(dev, principal)
-                    return {
-                        "ownership_version": OWNERSHIP_VERSION,
-                        "request_id": request_id,
-                        "action": "query",
-                        "decision": "ok",
-                        "reason": None,
-                        "state": state,
-                        "record": record,
-                    }
-            else:
-                return {
-                    "ownership_version": OWNERSHIP_VERSION,
-                    "request_id": request_id,
-                    "action": "query",
-                    "decision": "ok",
-                    "reason": None,
-                    "state": "unknown",
-                    "record": None,
-                }
-
-        assert needs_write
-        with self._connect(write=True, attach_tenant_db=principal.tenant_obj.db) as c:
-            inst_id = self._instance_id_in_tx(c)
-            dev = self._find_device_for_query(c, family=family, device_name=device_name, device_ref=device_ref, hardware_id=hardware_id)
-            if dev is not None:
-                dev = self._sweep_device_leases_in_tx(c, dev["device_ref"], now)
-                dev = self._check_consistency_for_caller(c, inst_id, dev, principal, now)
-            state, record = self._render_view(dev, principal)
-            return {
-                "ownership_version": OWNERSHIP_VERSION,
-                "request_id": request_id,
-                "action": "query",
-                "decision": "ok",
-                "reason": None,
-                "state": state,
-                "record": record,
-            }
-
     def _find_device_for_query(
         self,
         c: sqlite3.Connection,
@@ -991,6 +1109,47 @@ class OwnershipStore:
         ).fetchall()
         return cands[0] if len(cands) == 1 else None
 
+    # --- Public Operations (10 HTTP endpoints) ---
+
+    def op_query(
+        self,
+        principal: Principal,
+        *,
+        request_id: str,
+        family: str,
+        device_name: str,
+        device_ref: str | None,
+        hardware_id: str | None,
+    ) -> dict[str, Any]:
+        with _STORE_LOCK:
+            with self._connect(write=False) as c:
+                cand = self._find_device_for_query(
+                    c, family=family, device_name=device_name, device_ref=device_ref, hardware_id=hardware_id,
+                )
+            if cand is None:
+                return {
+                    "ownership_version": OWNERSHIP_VERSION,
+                    "request_id": request_id,
+                    "action": "query",
+                    "decision": "ok",
+                    "reason": None,
+                    "state": "unknown",
+                    "record": None,
+                }
+            dev, reconciled = self._prepare_device_in_lock(
+                cand["device_ref"], principal=principal, read_only_hint=True,
+            )
+            state, record = self._render_view(dev, principal, force_unknown=not reconciled)
+            return {
+                "ownership_version": OWNERSHIP_VERSION,
+                "request_id": request_id,
+                "action": "query",
+                "decision": "ok",
+                "reason": None,
+                "state": state,
+                "record": record,
+            }
+
     def op_claim(
         self,
         principal: Principal,
@@ -1006,95 +1165,98 @@ class OwnershipStore:
         confirmed: bool,
         req_hash: str,
     ) -> dict[str, Any]:
-        now = self.now()
-        with self._connect(write=True, attach_tenant_db=principal.tenant_obj.db) as c:
-            cached = self._check_idempotency_root(c, principal, install_id, request_id, "claim", req_hash)
-            if cached is not None:
-                return cached
-            if "manage" not in principal.permissions:
-                raise OwnershipDeny(403, "forbidden", request_id)
-            dev = self._lookup_target_for_write(
-                c,
-                family=family,
-                device_name=device_name,
-                device_ref=device_ref,
-                hardware_id=hardware_id,
-                request_id=request_id,
-            )
-            dev = self._sweep_device_leases_in_tx(c, dev["device_ref"], now)
-            if dev["frozen_reason"] is not None:
-                raise OwnershipDeny(409, "verify_required", request_id)
-            if dev["owner_tenant_uid"] is not None:
-                raise OwnershipDeny(409, "owner_conflict", request_id)
-            if dev["owner_epoch"] != owner_epoch:
-                raise OwnershipDeny(409, "stale_epoch", request_id)
-            if dev["owner_epoch"] >= MAX_EPOCH:
-                raise OwnershipDeny(409, "verify_required", request_id)
-            if self._active_leases_in_tx(c, dev["device_ref"]):
-                raise OwnershipDeny(409, "busy", request_id)
-            authz = c.execute(
-                "SELECT * FROM claim_authorizations WHERE device_ref = ?",
-                (dev["device_ref"],),
-            ).fetchone()
-            if (
-                authz is None
-                or authz["owner_epoch"] != dev["owner_epoch"]
-                or authz["target_tenant_uid"] != principal.tenant_uid
-                or authz["target_subject_id"] != principal.subject_id
-            ):
-                raise OwnershipDeny(403, "forbidden", request_id)
-            self._require_issuer_if_managed(dev, request_id)
+        with _STORE_LOCK:
+            _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
+            if not reconciled:
+                raise OwnershipDeny(503, "unavailable", request_id)
+            with self._connect(write=True) as c:
+                now = self.now()
+                cached = self._check_idempotency_root(c, principal, install_id, request_id, "claim", req_hash)
+                if cached is not None:
+                    return cached
+                if "manage" not in principal.permissions:
+                    raise OwnershipDeny(403, "forbidden", request_id)
+                dev = self._lookup_target_for_write(
+                    c,
+                    family=family,
+                    device_name=device_name,
+                    device_ref=device_ref,
+                    hardware_id=hardware_id,
+                    request_id=request_id,
+                )
+                if dev["frozen_reason"] is not None:
+                    raise OwnershipDeny(409, "verify_required", request_id)
+                if dev["owner_tenant_uid"] is not None:
+                    raise OwnershipDeny(409, "owner_conflict", request_id)
+                if dev["owner_epoch"] != owner_epoch:
+                    raise OwnershipDeny(409, "stale_epoch", request_id)
+                if dev["owner_epoch"] >= MAX_EPOCH:
+                    raise OwnershipDeny(409, "verify_required", request_id)
+                if self._active_leases_in_tx(c, dev["device_ref"]):
+                    raise OwnershipDeny(409, "busy", request_id)
+                authz = c.execute(
+                    "SELECT * FROM claim_authorizations WHERE device_ref = ?",
+                    (dev["device_ref"],),
+                ).fetchone()
+                if (
+                    authz is None
+                    or authz["owner_epoch"] != dev["owner_epoch"]
+                    or authz["target_tenant_uid"] != principal.tenant_uid
+                    or authz["target_subject_id"] != principal.subject_id
+                ):
+                    raise OwnershipDeny(403, "forbidden", request_id)
+                self._require_issuer_if_managed(dev, request_id)
 
-            lease_id = crypto.random_id16()
-            expires_at = now + LEASE_TTL_S
-            c.execute(
-                "INSERT INTO leases (lease_id, device_ref, family, device_name, hardware_id, action, request_id, "
-                " tenant_uid, subject_id, credential_id, install_id, session_id, owner_epoch, min_protocol, "
-                " previous_lease_id, media, server_time, expires_at, status, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'claim', ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 'permitted', ?, ?)",
-                (
-                    lease_id,
-                    dev["device_ref"],
-                    dev["family"],
-                    dev["device_name"],
-                    dev["hardware_id"],
-                    request_id,
-                    principal.tenant_uid,
-                    principal.subject_id,
-                    principal.credential_id,
-                    install_id,
-                    session_id,
-                    dev["owner_epoch"],
-                    dev["min_protocol"],
-                    now,
-                    expires_at,
-                    now,
-                    now,
-                ),
-            )
-            c.execute(
-                "INSERT INTO request_bindings (tenant_uid, subject_id, install_id, request_id, root_op, action, "
-                " device_ref, lease_id, session_id, created_at) VALUES (?, ?, ?, ?, 'claim', 'claim', ?, ?, ?, ?)",
-                (principal.tenant_uid, principal.subject_id, install_id, request_id, dev["device_ref"], lease_id, session_id, now),
-            )
-            resp = {
-                "ownership_version": OWNERSHIP_VERSION,
-                "request_id": request_id,
-                "action": "claim",
-                "decision": "permitted",
-                "reason": None,
-                "family": dev["family"],
-                "device_name": dev["device_name"],
-                "device_ref": dev["device_ref"],
-                "hardware_id": dev["hardware_id"],
-                "owner_epoch": dev["owner_epoch"],
-                "min_protocol": dev["min_protocol"],
-                "lease_id": lease_id,
-                "server_time": now,
-                "expires_at": expires_at,
-            }
-            self._save_idempotency(c, principal, install_id, request_id, "claim", req_hash, resp, now)
-            return resp
+                lease_id = crypto.random_id16()
+                expires_at = now + LEASE_TTL_S
+                c.execute(
+                    "INSERT INTO leases (lease_id, device_ref, family, device_name, hardware_id, action, request_id, "
+                    " tenant_uid, subject_id, credential_id, install_id, session_id, owner_epoch, min_protocol, "
+                    " previous_lease_id, media, server_time, expires_at, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'claim', ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 'permitted', ?, ?)",
+                    (
+                        lease_id,
+                        dev["device_ref"],
+                        dev["family"],
+                        dev["device_name"],
+                        dev["hardware_id"],
+                        request_id,
+                        principal.tenant_uid,
+                        principal.subject_id,
+                        principal.credential_id,
+                        install_id,
+                        session_id,
+                        dev["owner_epoch"],
+                        dev["min_protocol"],
+                        now,
+                        expires_at,
+                        now,
+                        now,
+                    ),
+                )
+                c.execute(
+                    "INSERT INTO request_bindings (tenant_uid, subject_id, install_id, request_id, root_op, action, "
+                    " device_ref, lease_id, session_id, created_at) VALUES (?, ?, ?, ?, 'claim', 'claim', ?, ?, ?, ?)",
+                    (principal.tenant_uid, principal.subject_id, install_id, request_id, dev["device_ref"], lease_id, session_id, now),
+                )
+                resp = {
+                    "ownership_version": OWNERSHIP_VERSION,
+                    "request_id": request_id,
+                    "action": "claim",
+                    "decision": "permitted",
+                    "reason": None,
+                    "family": dev["family"],
+                    "device_name": dev["device_name"],
+                    "device_ref": dev["device_ref"],
+                    "hardware_id": dev["hardware_id"],
+                    "owner_epoch": dev["owner_epoch"],
+                    "min_protocol": dev["min_protocol"],
+                    "lease_id": lease_id,
+                    "server_time": now,
+                    "expires_at": expires_at,
+                }
+                self._save_idempotency(c, principal, install_id, request_id, "claim", req_hash, resp, now)
+                return resp
 
     def op_share(
         self,
@@ -1111,60 +1273,68 @@ class OwnershipStore:
         shared_scope: str,
         req_hash: str,
     ) -> dict[str, Any]:
-        now = self.now()
-        with self._connect(write=True, attach_tenant_db=principal.tenant_obj.db) as c:
-            inst_id = self._instance_id_in_tx(c)
-            cached = self._check_idempotency_root(c, principal, install_id, request_id, "share", req_hash)
-            if cached is not None:
-                return cached
-            dev = self._lookup_target_for_write(
-                c,
-                family=family,
-                device_name=device_name,
-                device_ref=device_ref,
-                hardware_id=hardware_id,
-                request_id=request_id,
-            )
-            dev = self._sweep_device_leases_in_tx(c, dev["device_ref"], now)
-            dev = self._check_consistency_for_caller(c, inst_id, dev, principal, now)
-            if dev["frozen_reason"] is not None:
-                raise OwnershipDeny(409, "verify_required", request_id)
-            if dev["owner_tenant_uid"] is None:
-                raise OwnershipDeny(409, "owner_conflict", request_id)
-            is_owner = dev["owner_tenant_uid"] == principal.tenant_uid and dev["owner_subject_id"] == principal.subject_id
-            if not is_owner:
-                if dev["owner_tenant_uid"] == principal.tenant_uid and dev["shared_scope"] == "tenant":
+        with _STORE_LOCK:
+            _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
+            if not reconciled:
+                raise OwnershipDeny(503, "unavailable", request_id)
+            projection_to_sync: tuple[int, dict[str, Any]] | None = None
+            with self._connect(write=True) as c:
+                now = self.now()
+                inst_id = self._instance_id_in_tx(c)
+                cached = self._check_idempotency_root(c, principal, install_id, request_id, "share", req_hash)
+                if cached is not None:
+                    return cached
+                dev = self._lookup_target_for_write(
+                    c,
+                    family=family,
+                    device_name=device_name,
+                    device_ref=device_ref,
+                    hardware_id=hardware_id,
+                    request_id=request_id,
+                )
+                if dev["frozen_reason"] is not None:
+                    raise OwnershipDeny(409, "verify_required", request_id)
+                if dev["owner_tenant_uid"] is None:
+                    raise OwnershipDeny(409, "owner_conflict", request_id)
+                is_owner = dev["owner_tenant_uid"] == principal.tenant_uid and dev["owner_subject_id"] == principal.subject_id
+                if not is_owner:
+                    if dev["owner_tenant_uid"] == principal.tenant_uid and dev["shared_scope"] == "tenant":
+                        raise OwnershipDeny(403, "forbidden", request_id)
+                    raise OwnershipDeny(409, "owner_conflict", request_id)
+                if "manage" not in principal.permissions:
                     raise OwnershipDeny(403, "forbidden", request_id)
-                raise OwnershipDeny(409, "owner_conflict", request_id)
-            if "manage" not in principal.permissions:
-                raise OwnershipDeny(403, "forbidden", request_id)
-            if dev["owner_epoch"] != owner_epoch:
-                raise OwnershipDeny(409, "stale_epoch", request_id)
-            if self._active_leases_in_tx(c, dev["device_ref"]):
-                raise OwnershipDeny(409, "busy", request_id)
+                if dev["owner_epoch"] != owner_epoch:
+                    raise OwnershipDeny(409, "stale_epoch", request_id)
+                if self._active_leases_in_tx(c, dev["device_ref"]):
+                    raise OwnershipDeny(409, "busy", request_id)
 
-            c.execute(
-                "UPDATE devices SET shared_scope = ?, updated_at = ? WHERE device_ref = ?",
-                (shared_scope, now, dev["device_ref"]),
-            )
-            updated = c.execute("SELECT * FROM devices WHERE device_ref = ?", (dev["device_ref"],)).fetchone()
-            self._write_tenant_record_in_tx(c, inst_id, updated)
-            c.execute(
-                "INSERT INTO request_bindings (tenant_uid, subject_id, install_id, request_id, root_op, action, "
-                " device_ref, lease_id, session_id, created_at) VALUES (?, ?, ?, ?, 'share', 'share', ?, NULL, ?, ?)",
-                (principal.tenant_uid, principal.subject_id, install_id, request_id, dev["device_ref"], session_id, now),
-            )
-            state, record = self._render_view(updated, principal)
-            resp = {
-                "ownership_version": OWNERSHIP_VERSION,
-                "request_id": request_id,
-                "action": "share",
-                "decision": "ok",
-                "reason": None,
-                "state": state,
-                "record": record,
-            }
-            self._save_idempotency(c, principal, install_id, request_id, "share", req_hash, resp, now)
+                c.execute(
+                    "UPDATE devices SET shared_scope = ?, updated_at = ? WHERE device_ref = ?",
+                    (shared_scope, now, dev["device_ref"]),
+                )
+                projection_to_sync = self._stage_projection_intent_in_tx(
+                    c, inst_id, dev["device_ref"], principal.tenant_uid, principal.tenant_obj.db, now,
+                )
+                updated = c.execute("SELECT * FROM devices WHERE device_ref = ?", (dev["device_ref"],)).fetchone()
+                c.execute(
+                    "INSERT INTO request_bindings (tenant_uid, subject_id, install_id, request_id, root_op, action, "
+                    " device_ref, lease_id, session_id, created_at) VALUES (?, ?, ?, ?, 'share', 'share', ?, NULL, ?, ?)",
+                    (principal.tenant_uid, principal.subject_id, install_id, request_id, dev["device_ref"], session_id, now),
+                )
+                state, record = self._render_view(updated, principal)
+                resp = {
+                    "ownership_version": OWNERSHIP_VERSION,
+                    "request_id": request_id,
+                    "action": "share",
+                    "decision": "ok",
+                    "reason": None,
+                    "state": state,
+                    "record": record,
+                }
+                self._save_idempotency(c, principal, install_id, request_id, "share", req_hash, resp, now)
+
+            assert projection_to_sync is not None
+            self._finish_projection(device_ref, principal.tenant_obj.db, projection_to_sync[0], projection_to_sync[1])
             return resp
 
     def op_lease(
@@ -1184,56 +1354,183 @@ class OwnershipStore:
         previous_lease_id: str | None,
         req_hash: str,
     ) -> dict[str, Any]:
-        now = self.now()
-        with self._connect(write=True, attach_tenant_db=principal.tenant_obj.db) as c:
-            inst_id = self._instance_id_in_tx(c)
-            cached = self._check_idempotency_root(c, principal, install_id, request_id, "lease", req_hash)
-            if cached is not None:
-                return cached
-            dev = self._lookup_target_for_write(
-                c,
-                family=family,
-                device_name=device_name,
-                device_ref=device_ref,
-                hardware_id=hardware_id,
-                request_id=request_id,
-            )
-            dev = self._sweep_device_leases_in_tx(c, dev["device_ref"], now)
-            dev = self._check_consistency_for_caller(c, inst_id, dev, principal, now)
-            if dev["frozen_reason"] is not None:
-                raise OwnershipDeny(409, "verify_required", request_id)
-            if dev["owner_tenant_uid"] is None:
-                raise OwnershipDeny(409, "owner_conflict", request_id)
+        with _STORE_LOCK:
+            _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
+            if not reconciled:
+                raise OwnershipDeny(503, "unavailable", request_id)
+            with self._connect(write=True) as c:
+                now = self.now()
+                cached = self._check_idempotency_root(c, principal, install_id, request_id, "lease", req_hash)
+                if cached is not None:
+                    return cached
+                dev = self._lookup_target_for_write(
+                    c,
+                    family=family,
+                    device_name=device_name,
+                    device_ref=device_ref,
+                    hardware_id=hardware_id,
+                    request_id=request_id,
+                )
+                if dev["frozen_reason"] is not None:
+                    raise OwnershipDeny(409, "verify_required", request_id)
+                if dev["owner_tenant_uid"] is None:
+                    raise OwnershipDeny(409, "owner_conflict", request_id)
 
-            is_owner = dev["owner_tenant_uid"] == principal.tenant_uid and dev["owner_subject_id"] == principal.subject_id
-            is_shared = (
-                not is_owner
-                and dev["owner_tenant_uid"] == principal.tenant_uid
-                and dev["shared_scope"] == "tenant"
-            )
+                is_owner = dev["owner_tenant_uid"] == principal.tenant_uid and dev["owner_subject_id"] == principal.subject_id
+                is_shared = (
+                    not is_owner
+                    and dev["owner_tenant_uid"] == principal.tenant_uid
+                    and dev["shared_scope"] == "tenant"
+                )
 
-            if action in ("connect", "repair"):
+                if action in ("connect", "repair"):
+                    if not is_owner and not is_shared:
+                        raise OwnershipDeny(409, "owner_conflict", request_id)
+                    if "use" not in principal.permissions:
+                        raise OwnershipDeny(403, "forbidden", request_id)
+                    if dev["owner_epoch"] != owner_epoch:
+                        raise OwnershipDeny(409, "stale_epoch", request_id)
+                    if self._active_leases_in_tx(c, dev["device_ref"]):
+                        raise OwnershipDeny(409, "busy", request_id)
+                    self._require_issuer_if_managed(dev, request_id)
+                    self._invalidate_transfer_review_in_tx(c, dev["device_ref"])
+                elif action == "board_clear":
+                    if family != "lr":
+                        raise OwnershipDeny(400, "invalid_request", request_id)
+                    if not is_owner:
+                        if is_shared:
+                            raise OwnershipDeny(403, "forbidden", request_id)
+                        raise OwnershipDeny(409, "owner_conflict", request_id)
+                    if "manage" not in principal.permissions:
+                        raise OwnershipDeny(403, "forbidden", request_id)
+                    if dev["owner_epoch"] != owner_epoch:
+                        raise OwnershipDeny(409, "stale_epoch", request_id)
+                    prev = c.execute("SELECT * FROM leases WHERE lease_id = ?", (previous_lease_id,)).fetchone()
+                    if prev is None or prev["device_ref"] != dev["device_ref"]:
+                        raise OwnershipDeny(409, "busy", request_id)
+                    if (
+                        prev["tenant_uid"] != principal.tenant_uid
+                        or prev["subject_id"] != principal.subject_id
+                        or prev["credential_id"] != principal.credential_id
+                        or prev["install_id"] != install_id
+                        or prev["session_id"] != session_id
+                    ):
+                        raise OwnershipDeny(403, "forbidden", request_id)
+                    if prev["action"] not in crypto.USAGE_ACTIONS:
+                        raise OwnershipDeny(400, "invalid_request", request_id)
+                    if prev["status"] == "expired" or now >= prev["expires_at"]:
+                        raise OwnershipDeny(410, "lease_expired", request_id)
+                    if prev["status"] != "committed" or prev["owner_epoch"] != dev["owner_epoch"]:
+                        raise OwnershipDeny(409, "busy", request_id)
+                    active = self._active_leases_in_tx(c, dev["device_ref"])
+                    if any(a["lease_id"] != prev["lease_id"] for a in active):
+                        raise OwnershipDeny(409, "busy", request_id)
+                    self._require_issuer_if_managed(dev, request_id)
+                else:
+                    raise OwnershipDeny(400, "invalid_request", request_id)
+
+                lease_id = crypto.random_id16()
+                expires_at = now + LEASE_TTL_S
+                c.execute(
+                    "INSERT INTO leases (lease_id, device_ref, family, device_name, hardware_id, action, request_id, "
+                    " tenant_uid, subject_id, credential_id, install_id, session_id, owner_epoch, min_protocol, "
+                    " previous_lease_id, media, server_time, expires_at, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'permitted', ?, ?)",
+                    (
+                        lease_id,
+                        dev["device_ref"],
+                        dev["family"],
+                        dev["device_name"],
+                        dev["hardware_id"],
+                        action,
+                        request_id,
+                        principal.tenant_uid,
+                        principal.subject_id,
+                        principal.credential_id,
+                        install_id,
+                        session_id,
+                        dev["owner_epoch"],
+                        dev["min_protocol"],
+                        previous_lease_id if action == "board_clear" else None,
+                        now,
+                        expires_at,
+                        now,
+                        now,
+                    ),
+                )
+                c.execute(
+                    "INSERT INTO request_bindings (tenant_uid, subject_id, install_id, request_id, root_op, action, "
+                    " device_ref, lease_id, session_id, created_at) VALUES (?, ?, ?, ?, 'lease', ?, ?, ?, ?, ?)",
+                    (principal.tenant_uid, principal.subject_id, install_id, request_id, action, dev["device_ref"], lease_id, session_id, now),
+                )
+                resp = {
+                    "ownership_version": OWNERSHIP_VERSION,
+                    "request_id": request_id,
+                    "action": action,
+                    "decision": "permitted",
+                    "reason": None,
+                    "family": dev["family"],
+                    "device_name": dev["device_name"],
+                    "device_ref": dev["device_ref"],
+                    "hardware_id": dev["hardware_id"],
+                    "owner_epoch": dev["owner_epoch"],
+                    "min_protocol": dev["min_protocol"],
+                    "lease_id": lease_id,
+                    "server_time": now,
+                    "expires_at": expires_at,
+                }
+                self._save_idempotency(c, principal, install_id, request_id, "lease", req_hash, resp, now)
+                return resp
+
+    def op_renew(
+        self,
+        principal: Principal,
+        *,
+        install_id: str,
+        session_id: str,
+        request_id: str,
+        family: str,
+        device_name: str,
+        device_ref: str,
+        hardware_id: str | None,
+        owner_epoch: int,
+        previous_lease_id: str,
+        req_hash: str,
+    ) -> dict[str, Any]:
+        with _STORE_LOCK:
+            _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
+            if not reconciled:
+                raise OwnershipDeny(503, "unavailable", request_id)
+            with self._connect(write=True) as c:
+                now = self.now()
+                cached = self._check_idempotency_root(c, principal, install_id, request_id, "renew", req_hash)
+                if cached is not None:
+                    return cached
+                dev = self._lookup_target_for_write(
+                    c,
+                    family=family,
+                    device_name=device_name,
+                    device_ref=device_ref,
+                    hardware_id=hardware_id,
+                    request_id=request_id,
+                )
+                if dev["frozen_reason"] is not None:
+                    raise OwnershipDeny(409, "verify_required", request_id)
+                if dev["owner_tenant_uid"] is None:
+                    raise OwnershipDeny(409, "owner_conflict", request_id)
+                is_owner = dev["owner_tenant_uid"] == principal.tenant_uid and dev["owner_subject_id"] == principal.subject_id
+                is_shared = (
+                    not is_owner
+                    and dev["owner_tenant_uid"] == principal.tenant_uid
+                    and dev["shared_scope"] == "tenant"
+                )
                 if not is_owner and not is_shared:
                     raise OwnershipDeny(409, "owner_conflict", request_id)
                 if "use" not in principal.permissions:
                     raise OwnershipDeny(403, "forbidden", request_id)
                 if dev["owner_epoch"] != owner_epoch:
                     raise OwnershipDeny(409, "stale_epoch", request_id)
-                if self._active_leases_in_tx(c, dev["device_ref"]):
-                    raise OwnershipDeny(409, "busy", request_id)
-                self._require_issuer_if_managed(dev, request_id)
-                self._invalidate_transfer_review_in_tx(c, dev["device_ref"])
-            elif action == "board_clear":
-                if family != "lr":
-                    raise OwnershipDeny(400, "invalid_request", request_id)
-                if not is_owner:
-                    if is_shared:
-                        raise OwnershipDeny(403, "forbidden", request_id)
-                    raise OwnershipDeny(409, "owner_conflict", request_id)
-                if "manage" not in principal.permissions:
-                    raise OwnershipDeny(403, "forbidden", request_id)
-                if dev["owner_epoch"] != owner_epoch:
-                    raise OwnershipDeny(409, "stale_epoch", request_id)
+
                 prev = c.execute("SELECT * FROM leases WHERE lease_id = ?", (previous_lease_id,)).fetchone()
                 if prev is None or prev["device_ref"] != dev["device_ref"]:
                     raise OwnershipDeny(409, "busy", request_id)
@@ -1254,186 +1551,61 @@ class OwnershipStore:
                 active = self._active_leases_in_tx(c, dev["device_ref"])
                 if any(a["lease_id"] != prev["lease_id"] for a in active):
                     raise OwnershipDeny(409, "busy", request_id)
+
                 self._require_issuer_if_managed(dev, request_id)
-            else:
-                raise OwnershipDeny(400, "invalid_request", request_id)
+                self._invalidate_transfer_review_in_tx(c, dev["device_ref"])
 
-            lease_id = crypto.random_id16()
-            expires_at = now + LEASE_TTL_S
-            c.execute(
-                "INSERT INTO leases (lease_id, device_ref, family, device_name, hardware_id, action, request_id, "
-                " tenant_uid, subject_id, credential_id, install_id, session_id, owner_epoch, min_protocol, "
-                " previous_lease_id, media, server_time, expires_at, status, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'permitted', ?, ?)",
-                (
-                    lease_id,
-                    dev["device_ref"],
-                    dev["family"],
-                    dev["device_name"],
-                    dev["hardware_id"],
-                    action,
-                    request_id,
-                    principal.tenant_uid,
-                    principal.subject_id,
-                    principal.credential_id,
-                    install_id,
-                    session_id,
-                    dev["owner_epoch"],
-                    dev["min_protocol"],
-                    previous_lease_id if action == "board_clear" else None,
-                    now,
-                    expires_at,
-                    now,
-                    now,
-                ),
-            )
-            c.execute(
-                "INSERT INTO request_bindings (tenant_uid, subject_id, install_id, request_id, root_op, action, "
-                " device_ref, lease_id, session_id, created_at) VALUES (?, ?, ?, ?, 'lease', ?, ?, ?, ?, ?)",
-                (principal.tenant_uid, principal.subject_id, install_id, request_id, action, dev["device_ref"], lease_id, session_id, now),
-            )
-            resp = {
-                "ownership_version": OWNERSHIP_VERSION,
-                "request_id": request_id,
-                "action": action,
-                "decision": "permitted",
-                "reason": None,
-                "family": dev["family"],
-                "device_name": dev["device_name"],
-                "device_ref": dev["device_ref"],
-                "hardware_id": dev["hardware_id"],
-                "owner_epoch": dev["owner_epoch"],
-                "min_protocol": dev["min_protocol"],
-                "lease_id": lease_id,
-                "server_time": now,
-                "expires_at": expires_at,
-            }
-            self._save_idempotency(c, principal, install_id, request_id, "lease", req_hash, resp, now)
-            return resp
-
-    def op_renew(
-        self,
-        principal: Principal,
-        *,
-        install_id: str,
-        session_id: str,
-        request_id: str,
-        family: str,
-        device_name: str,
-        device_ref: str,
-        hardware_id: str | None,
-        owner_epoch: int,
-        previous_lease_id: str,
-        req_hash: str,
-    ) -> dict[str, Any]:
-        now = self.now()
-        with self._connect(write=True, attach_tenant_db=principal.tenant_obj.db) as c:
-            inst_id = self._instance_id_in_tx(c)
-            cached = self._check_idempotency_root(c, principal, install_id, request_id, "renew", req_hash)
-            if cached is not None:
-                return cached
-            dev = self._lookup_target_for_write(
-                c,
-                family=family,
-                device_name=device_name,
-                device_ref=device_ref,
-                hardware_id=hardware_id,
-                request_id=request_id,
-            )
-            dev = self._sweep_device_leases_in_tx(c, dev["device_ref"], now)
-            dev = self._check_consistency_for_caller(c, inst_id, dev, principal, now)
-            if dev["frozen_reason"] is not None:
-                raise OwnershipDeny(409, "verify_required", request_id)
-            if dev["owner_tenant_uid"] is None:
-                raise OwnershipDeny(409, "owner_conflict", request_id)
-            is_owner = dev["owner_tenant_uid"] == principal.tenant_uid and dev["owner_subject_id"] == principal.subject_id
-            is_shared = (
-                not is_owner
-                and dev["owner_tenant_uid"] == principal.tenant_uid
-                and dev["shared_scope"] == "tenant"
-            )
-            if not is_owner and not is_shared:
-                raise OwnershipDeny(409, "owner_conflict", request_id)
-            if "use" not in principal.permissions:
-                raise OwnershipDeny(403, "forbidden", request_id)
-            if dev["owner_epoch"] != owner_epoch:
-                raise OwnershipDeny(409, "stale_epoch", request_id)
-
-            prev = c.execute("SELECT * FROM leases WHERE lease_id = ?", (previous_lease_id,)).fetchone()
-            if prev is None or prev["device_ref"] != dev["device_ref"]:
-                raise OwnershipDeny(409, "busy", request_id)
-            if (
-                prev["tenant_uid"] != principal.tenant_uid
-                or prev["subject_id"] != principal.subject_id
-                or prev["credential_id"] != principal.credential_id
-                or prev["install_id"] != install_id
-                or prev["session_id"] != session_id
-            ):
-                raise OwnershipDeny(403, "forbidden", request_id)
-            if prev["action"] not in crypto.USAGE_ACTIONS:
-                raise OwnershipDeny(400, "invalid_request", request_id)
-            if prev["status"] == "expired" or now >= prev["expires_at"]:
-                raise OwnershipDeny(410, "lease_expired", request_id)
-            if prev["status"] != "committed" or prev["owner_epoch"] != dev["owner_epoch"]:
-                raise OwnershipDeny(409, "busy", request_id)
-            active = self._active_leases_in_tx(c, dev["device_ref"])
-            if any(a["lease_id"] != prev["lease_id"] for a in active):
-                raise OwnershipDeny(409, "busy", request_id)
-
-            self._require_issuer_if_managed(dev, request_id)
-            self._invalidate_transfer_review_in_tx(c, dev["device_ref"])
-
-            lease_id = crypto.random_id16()
-            expires_at = now + LEASE_TTL_S
-            c.execute(
-                "INSERT INTO leases (lease_id, device_ref, family, device_name, hardware_id, action, request_id, "
-                " tenant_uid, subject_id, credential_id, install_id, session_id, owner_epoch, min_protocol, "
-                " previous_lease_id, media, server_time, expires_at, status, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'renew', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'permitted', ?, ?)",
-                (
-                    lease_id,
-                    dev["device_ref"],
-                    dev["family"],
-                    dev["device_name"],
-                    dev["hardware_id"],
-                    request_id,
-                    principal.tenant_uid,
-                    principal.subject_id,
-                    principal.credential_id,
-                    install_id,
-                    session_id,
-                    dev["owner_epoch"],
-                    dev["min_protocol"],
-                    previous_lease_id,
-                    now,
-                    expires_at,
-                    now,
-                    now,
-                ),
-            )
-            c.execute(
-                "INSERT INTO request_bindings (tenant_uid, subject_id, install_id, request_id, root_op, action, "
-                " device_ref, lease_id, session_id, created_at) VALUES (?, ?, ?, ?, 'renew', 'renew', ?, ?, ?, ?)",
-                (principal.tenant_uid, principal.subject_id, install_id, request_id, dev["device_ref"], lease_id, session_id, now),
-            )
-            resp = {
-                "ownership_version": OWNERSHIP_VERSION,
-                "request_id": request_id,
-                "action": "renew",
-                "decision": "permitted",
-                "reason": None,
-                "family": dev["family"],
-                "device_name": dev["device_name"],
-                "device_ref": dev["device_ref"],
-                "hardware_id": dev["hardware_id"],
-                "owner_epoch": dev["owner_epoch"],
-                "min_protocol": dev["min_protocol"],
-                "lease_id": lease_id,
-                "server_time": now,
-                "expires_at": expires_at,
-            }
-            self._save_idempotency(c, principal, install_id, request_id, "renew", req_hash, resp, now)
-            return resp
+                lease_id = crypto.random_id16()
+                expires_at = now + LEASE_TTL_S
+                c.execute(
+                    "INSERT INTO leases (lease_id, device_ref, family, device_name, hardware_id, action, request_id, "
+                    " tenant_uid, subject_id, credential_id, install_id, session_id, owner_epoch, min_protocol, "
+                    " previous_lease_id, media, server_time, expires_at, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'renew', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'permitted', ?, ?)",
+                    (
+                        lease_id,
+                        dev["device_ref"],
+                        dev["family"],
+                        dev["device_name"],
+                        dev["hardware_id"],
+                        request_id,
+                        principal.tenant_uid,
+                        principal.subject_id,
+                        principal.credential_id,
+                        install_id,
+                        session_id,
+                        dev["owner_epoch"],
+                        dev["min_protocol"],
+                        previous_lease_id,
+                        now,
+                        expires_at,
+                        now,
+                        now,
+                    ),
+                )
+                c.execute(
+                    "INSERT INTO request_bindings (tenant_uid, subject_id, install_id, request_id, root_op, action, "
+                    " device_ref, lease_id, session_id, created_at) VALUES (?, ?, ?, ?, 'renew', 'renew', ?, ?, ?, ?)",
+                    (principal.tenant_uid, principal.subject_id, install_id, request_id, dev["device_ref"], lease_id, session_id, now),
+                )
+                resp = {
+                    "ownership_version": OWNERSHIP_VERSION,
+                    "request_id": request_id,
+                    "action": "renew",
+                    "decision": "permitted",
+                    "reason": None,
+                    "family": dev["family"],
+                    "device_name": dev["device_name"],
+                    "device_ref": dev["device_ref"],
+                    "hardware_id": dev["hardware_id"],
+                    "owner_epoch": dev["owner_epoch"],
+                    "min_protocol": dev["min_protocol"],
+                    "lease_id": lease_id,
+                    "server_time": now,
+                    "expires_at": expires_at,
+                }
+                self._save_idempotency(c, principal, install_id, request_id, "renew", req_hash, resp, now)
+                return resp
 
     def op_release(
         self,
@@ -1451,107 +1623,108 @@ class OwnershipStore:
         media: str,
         req_hash: str,
     ) -> dict[str, Any]:
-        now = self.now()
-        with self._connect(write=True, attach_tenant_db=principal.tenant_obj.db) as c:
-            inst_id = self._instance_id_in_tx(c)
-            cached = self._check_idempotency_root(c, principal, install_id, request_id, "release", req_hash)
-            if cached is not None:
-                return cached
-            dev = self._lookup_target_for_write(
-                c,
-                family=family,
-                device_name=device_name,
-                device_ref=device_ref,
-                hardware_id=hardware_id,
-                request_id=request_id,
-            )
-            dev = self._sweep_device_leases_in_tx(c, dev["device_ref"], now)
-            dev = self._check_consistency_for_caller(c, inst_id, dev, principal, now)
-            if dev["frozen_reason"] is not None:
-                raise OwnershipDeny(409, "verify_required", request_id)
-            if dev["owner_tenant_uid"] is None:
-                raise OwnershipDeny(409, "owner_conflict", request_id)
-            is_owner = dev["owner_tenant_uid"] == principal.tenant_uid and dev["owner_subject_id"] == principal.subject_id
-            if not is_owner:
-                if dev["owner_tenant_uid"] == principal.tenant_uid and dev["shared_scope"] == "tenant":
+        with _STORE_LOCK:
+            _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
+            if not reconciled:
+                raise OwnershipDeny(503, "unavailable", request_id)
+            with self._connect(write=True) as c:
+                now = self.now()
+                cached = self._check_idempotency_root(c, principal, install_id, request_id, "release", req_hash)
+                if cached is not None:
+                    return cached
+                dev = self._lookup_target_for_write(
+                    c,
+                    family=family,
+                    device_name=device_name,
+                    device_ref=device_ref,
+                    hardware_id=hardware_id,
+                    request_id=request_id,
+                )
+                if dev["frozen_reason"] is not None:
+                    raise OwnershipDeny(409, "verify_required", request_id)
+                if dev["owner_tenant_uid"] is None:
+                    raise OwnershipDeny(409, "owner_conflict", request_id)
+                is_owner = dev["owner_tenant_uid"] == principal.tenant_uid and dev["owner_subject_id"] == principal.subject_id
+                if not is_owner:
+                    if dev["owner_tenant_uid"] == principal.tenant_uid and dev["shared_scope"] == "tenant":
+                        raise OwnershipDeny(403, "forbidden", request_id)
+                    raise OwnershipDeny(409, "owner_conflict", request_id)
+                if "manage" not in principal.permissions:
                     raise OwnershipDeny(403, "forbidden", request_id)
-                raise OwnershipDeny(409, "owner_conflict", request_id)
-            if "manage" not in principal.permissions:
-                raise OwnershipDeny(403, "forbidden", request_id)
-            if dev["owner_epoch"] != owner_epoch:
-                raise OwnershipDeny(409, "stale_epoch", request_id)
-            if dev["owner_epoch"] >= MAX_EPOCH:
-                raise OwnershipDeny(409, "verify_required", request_id)
-            if self._active_leases_in_tx(c, dev["device_ref"]):
-                raise OwnershipDeny(409, "busy", request_id)
+                if dev["owner_epoch"] != owner_epoch:
+                    raise OwnershipDeny(409, "stale_epoch", request_id)
+                if dev["owner_epoch"] >= MAX_EPOCH:
+                    raise OwnershipDeny(409, "verify_required", request_id)
+                if self._active_leases_in_tx(c, dev["device_ref"]):
+                    raise OwnershipDeny(409, "busy", request_id)
 
-            review = c.execute(
-                "SELECT * FROM transfer_reviews WHERE device_ref = ?",
-                (dev["device_ref"],),
-            ).fetchone()
-            if (
-                review is None
-                or review["valid"] != 1
-                or review["owner_epoch"] != dev["owner_epoch"]
-                or review["owner_tenant_uid"] != principal.tenant_uid
-                or review["owner_subject_id"] != principal.subject_id
-                or review["media"] != media
-            ):
-                raise OwnershipDeny(409, "verify_required", request_id)
+                review = c.execute(
+                    "SELECT * FROM transfer_reviews WHERE device_ref = ?",
+                    (dev["device_ref"],),
+                ).fetchone()
+                if (
+                    review is None
+                    or review["valid"] != 1
+                    or review["owner_epoch"] != dev["owner_epoch"]
+                    or review["owner_tenant_uid"] != principal.tenant_uid
+                    or review["owner_subject_id"] != principal.subject_id
+                    or review["media"] != media
+                ):
+                    raise OwnershipDeny(409, "verify_required", request_id)
 
-            self._require_issuer_if_managed(dev, request_id)
+                self._require_issuer_if_managed(dev, request_id)
 
-            lease_id = crypto.random_id16()
-            expires_at = now + LEASE_TTL_S
-            c.execute(
-                "INSERT INTO leases (lease_id, device_ref, family, device_name, hardware_id, action, request_id, "
-                " tenant_uid, subject_id, credential_id, install_id, session_id, owner_epoch, min_protocol, "
-                " previous_lease_id, media, server_time, expires_at, status, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'release', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'permitted', ?, ?)",
-                (
-                    lease_id,
-                    dev["device_ref"],
-                    dev["family"],
-                    dev["device_name"],
-                    dev["hardware_id"],
-                    request_id,
-                    principal.tenant_uid,
-                    principal.subject_id,
-                    principal.credential_id,
-                    install_id,
-                    session_id,
-                    dev["owner_epoch"],
-                    dev["min_protocol"],
-                    media,
-                    now,
-                    expires_at,
-                    now,
-                    now,
-                ),
-            )
-            c.execute(
-                "INSERT INTO request_bindings (tenant_uid, subject_id, install_id, request_id, root_op, action, "
-                " device_ref, lease_id, session_id, created_at) VALUES (?, ?, ?, ?, 'release', 'release', ?, ?, ?, ?)",
-                (principal.tenant_uid, principal.subject_id, install_id, request_id, dev["device_ref"], lease_id, session_id, now),
-            )
-            resp = {
-                "ownership_version": OWNERSHIP_VERSION,
-                "request_id": request_id,
-                "action": "release",
-                "decision": "permitted",
-                "reason": None,
-                "family": dev["family"],
-                "device_name": dev["device_name"],
-                "device_ref": dev["device_ref"],
-                "hardware_id": dev["hardware_id"],
-                "owner_epoch": dev["owner_epoch"],
-                "min_protocol": dev["min_protocol"],
-                "lease_id": lease_id,
-                "server_time": now,
-                "expires_at": expires_at,
-            }
-            self._save_idempotency(c, principal, install_id, request_id, "release", req_hash, resp, now)
-            return resp
+                lease_id = crypto.random_id16()
+                expires_at = now + LEASE_TTL_S
+                c.execute(
+                    "INSERT INTO leases (lease_id, device_ref, family, device_name, hardware_id, action, request_id, "
+                    " tenant_uid, subject_id, credential_id, install_id, session_id, owner_epoch, min_protocol, "
+                    " previous_lease_id, media, server_time, expires_at, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'release', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'permitted', ?, ?)",
+                    (
+                        lease_id,
+                        dev["device_ref"],
+                        dev["family"],
+                        dev["device_name"],
+                        dev["hardware_id"],
+                        request_id,
+                        principal.tenant_uid,
+                        principal.subject_id,
+                        principal.credential_id,
+                        install_id,
+                        session_id,
+                        dev["owner_epoch"],
+                        dev["min_protocol"],
+                        media,
+                        now,
+                        expires_at,
+                        now,
+                        now,
+                    ),
+                )
+                c.execute(
+                    "INSERT INTO request_bindings (tenant_uid, subject_id, install_id, request_id, root_op, action, "
+                    " device_ref, lease_id, session_id, created_at) VALUES (?, ?, ?, ?, 'release', 'release', ?, ?, ?, ?)",
+                    (principal.tenant_uid, principal.subject_id, install_id, request_id, dev["device_ref"], lease_id, session_id, now),
+                )
+                resp = {
+                    "ownership_version": OWNERSHIP_VERSION,
+                    "request_id": request_id,
+                    "action": "release",
+                    "decision": "permitted",
+                    "reason": None,
+                    "family": dev["family"],
+                    "device_name": dev["device_name"],
+                    "device_ref": dev["device_ref"],
+                    "hardware_id": dev["hardware_id"],
+                    "owner_epoch": dev["owner_epoch"],
+                    "min_protocol": dev["min_protocol"],
+                    "lease_id": lease_id,
+                    "server_time": now,
+                    "expires_at": expires_at,
+                }
+                self._save_idempotency(c, principal, install_id, request_id, "release", req_hash, resp, now)
+                return resp
 
     def _recheck_lease_authority_in_tx(
         self,
@@ -1628,137 +1801,142 @@ class OwnershipStore:
         challenge_bytes: bytes,
         req_hash: str,
     ) -> dict[str, Any]:
-        now = self.now()
         issuer_priv = load_issuer_private_key(self.app_state, self.db_path)
         if issuer_priv is None:
             raise OwnershipDeny(503, "unavailable", request_id)
 
-        with self._connect(write=True, attach_tenant_db=principal.tenant_obj.db) as c:
-            inst_id = self._instance_id_in_tx(c)
-            binding, cached = self._check_idempotency_followup(c, principal, install_id, request_id, "grant", req_hash)
-            if cached is not None:
-                return cached
-            if binding["lease_id"] != lease_id or binding["session_id"] != session_id:
-                raise OwnershipDeny(409, "request_conflict", request_id)
+        with _STORE_LOCK:
+            _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
+            if not reconciled:
+                raise OwnershipDeny(503, "unavailable", request_id)
+            with self._connect(write=True) as c:
+                # Read clock strictly AFTER acquiring _STORE_LOCK and entering BEGIN IMMEDIATE (P1-3).
+                now = self.now()
+                binding, cached = self._check_idempotency_followup(c, principal, install_id, request_id, "grant", req_hash)
+                if cached is not None:
+                    return cached
+                if binding["lease_id"] != lease_id or binding["session_id"] != session_id:
+                    raise OwnershipDeny(409, "request_conflict", request_id)
 
-            dev = self._lookup_target_for_write(
-                c,
-                family=family,
-                device_name=device_name,
-                device_ref=device_ref,
-                hardware_id=hardware_id,
-                request_id=request_id,
-            )
-            if dev["family"] != "lr" or dev["identity_level"] != "verified" or not dev["board_key_b64"] or not dev["hardware_id"]:
-                raise OwnershipDeny(400, "invalid_request", request_id)
+                dev = self._lookup_target_for_write(
+                    c,
+                    family=family,
+                    device_name=device_name,
+                    device_ref=device_ref,
+                    hardware_id=hardware_id,
+                    request_id=request_id,
+                )
+                if dev["family"] != "lr" or dev["identity_level"] != "verified" or not dev["board_key_b64"] or not dev["hardware_id"]:
+                    raise OwnershipDeny(400, "invalid_request", request_id)
+                if dev["frozen_reason"] is not None:
+                    raise OwnershipDeny(409, "verify_required", request_id)
 
-            dev = self._sweep_device_leases_in_tx(c, dev["device_ref"], now)
-            dev = self._check_consistency_for_caller(c, inst_id, dev, principal, now)
-            if dev["frozen_reason"] is not None:
-                raise OwnershipDeny(409, "verify_required", request_id)
+                lease = c.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+                if lease is None:
+                    raise OwnershipDeny(404, "request_not_found", request_id)
+                if (
+                    lease["device_ref"] != dev["device_ref"]
+                    or lease["action"] != action
+                    or lease["request_id"] != request_id
+                    or lease["owner_epoch"] != owner_epoch
+                ):
+                    raise OwnershipDeny(409, "request_conflict", request_id)
+                if (
+                    lease["tenant_uid"] != principal.tenant_uid
+                    or lease["subject_id"] != principal.subject_id
+                    or lease["credential_id"] != principal.credential_id
+                    or lease["install_id"] != install_id
+                    or lease["session_id"] != session_id
+                ):
+                    raise OwnershipDeny(403, "forbidden", request_id)
+                if lease["status"] == "expired" or now >= lease["expires_at"]:
+                    raise OwnershipDeny(410, "lease_expired", request_id)
+                if lease["status"] != "permitted":
+                    raise OwnershipDeny(409, "request_conflict", request_id)
+                if lease["grant_issued"] != 0:
+                    raise OwnershipDeny(409, "request_conflict", request_id)
 
-            lease = c.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
-            if lease is None:
-                raise OwnershipDeny(404, "request_not_found", request_id)
-            if (
-                lease["device_ref"] != dev["device_ref"]
-                or lease["action"] != action
-                or lease["request_id"] != request_id
-                or lease["owner_epoch"] != owner_epoch
-            ):
-                raise OwnershipDeny(409, "request_conflict", request_id)
-            if (
-                lease["tenant_uid"] != principal.tenant_uid
-                or lease["subject_id"] != principal.subject_id
-                or lease["credential_id"] != principal.credential_id
-                or lease["install_id"] != install_id
-                or lease["session_id"] != session_id
-            ):
-                raise OwnershipDeny(403, "forbidden", request_id)
-            if lease["status"] == "expired" or now >= lease["expires_at"]:
-                raise OwnershipDeny(410, "lease_expired", request_id)
-            if lease["status"] != "permitted":
-                raise OwnershipDeny(409, "request_conflict", request_id)
-            if lease["grant_issued"] != 0:
-                raise OwnershipDeny(409, "request_conflict", request_id)
+                self._recheck_lease_authority_in_tx(c, dev, lease, principal, request_id)
 
-            self._recheck_lease_authority_in_tx(c, dev, lease, principal, request_id)
+                board_pub = crypto.b64url_decode(dev["board_key_b64"], expected_len=32)
+                req_id_bytes = crypto.b64url_decode(request_id, expected_len=16)
+                try:
+                    _hello, chal = crypto.verify_challenge(
+                        hello_bytes,
+                        challenge_bytes,
+                        board_pub,
+                        expected_action=lease["action"],
+                        expected_request_id=req_id_bytes,
+                        expected_epoch=lease["owner_epoch"],
+                    )
+                except crypto.WireError:
+                    raise OwnershipDeny(422, "invalid_proof", request_id) from None
 
-            board_pub = crypto.b64url_decode(dev["board_key_b64"], expected_len=32)
-            req_id_bytes = crypto.b64url_decode(request_id, expected_len=16)
-            try:
-                _hello, chal = crypto.verify_challenge(
+                dev_key_id_b64 = crypto.b64url_encode(chal.device_key_id)
+                if dev_key_id_b64 != dev["hardware_id"]:
+                    raise OwnershipDeny(422, "invalid_proof", request_id)
+                nonce_b64 = crypto.b64url_encode(chal.nonce)
+                existing_chal = c.execute(
+                    "SELECT lease_id FROM used_challenges WHERE device_key_id_b64 = ? AND nonce_b64 = ?",
+                    (dev_key_id_b64, nonce_b64),
+                ).fetchone()
+                if existing_chal is not None:
+                    raise OwnershipDeny(422, "invalid_proof", request_id)
+
+                # Re-check integer second right before signing GRANT (§9.3 #2, P1-3).
+                sign_now = self.now()
+                if sign_now >= lease["expires_at"]:
+                    raise OwnershipDeny(410, "lease_expired", request_id)
+                ttl_s = lease["expires_at"] - sign_now - 1
+                if ttl_s < 1:
+                    raise OwnershipDeny(410, "lease_expired", request_id)
+                if ttl_s > LEASE_TTL_S - 1:
+                    ttl_s = LEASE_TTL_S - 1
+
+                grant_bytes, _transcript, grant_hash = crypto.make_grant(
+                    issuer_priv,
                     hello_bytes,
                     challenge_bytes,
-                    board_pub,
-                    expected_action=lease["action"],
-                    expected_request_id=req_id_bytes,
-                    expected_epoch=lease["owner_epoch"],
+                    action=lease["action"],
+                    request_id=req_id_bytes,
+                    device_key_id_bytes=chal.device_key_id,
+                    owner_epoch=lease["owner_epoch"],
+                    ttl_s=ttl_s,
                 )
-            except crypto.WireError:
-                raise OwnershipDeny(422, "invalid_proof", request_id) from None
+                grant_b64 = crypto.b64url_encode(grant_bytes)
+                grant_hash_b64 = crypto.b64url_encode(grant_hash)
+                hc_hash = hashlib.sha256(hello_bytes + challenge_bytes).hexdigest()
 
-            dev_key_id_b64 = crypto.b64url_encode(chal.device_key_id)
-            if dev_key_id_b64 != dev["hardware_id"]:
-                raise OwnershipDeny(422, "invalid_proof", request_id)
-            nonce_b64 = crypto.b64url_encode(chal.nonce)
-            existing_chal = c.execute(
-                "SELECT lease_id FROM used_challenges WHERE device_key_id_b64 = ? AND nonce_b64 = ?",
-                (dev_key_id_b64, nonce_b64),
-            ).fetchone()
-            if existing_chal is not None:
-                raise OwnershipDeny(422, "invalid_proof", request_id)
-
-            ttl_s = lease["expires_at"] - now - 1
-            if ttl_s < 1:
-                raise OwnershipDeny(410, "lease_expired", request_id)
-            if ttl_s > LEASE_TTL_S - 1:
-                ttl_s = LEASE_TTL_S - 1
-
-            grant_bytes, _transcript, grant_hash = crypto.make_grant(
-                issuer_priv,
-                hello_bytes,
-                challenge_bytes,
-                action=lease["action"],
-                request_id=req_id_bytes,
-                device_key_id_bytes=chal.device_key_id,
-                owner_epoch=lease["owner_epoch"],
-                ttl_s=ttl_s,
-            )
-            grant_b64 = crypto.b64url_encode(grant_bytes)
-            grant_hash_b64 = crypto.b64url_encode(grant_hash)
-            hc_hash = hashlib.sha256(hello_bytes + challenge_bytes).hexdigest()
-
-            c.execute(
-                "INSERT INTO used_challenges (device_key_id_b64, nonce_b64, lease_id, request_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (dev_key_id_b64, nonce_b64, lease_id, request_id, now),
-            )
-            c.execute(
-                "UPDATE leases SET grant_issued = 1, grant_b64 = ?, grant_hash_b64 = ?, "
-                " hello_challenge_hash = ?, updated_at = ? WHERE lease_id = ?",
-                (grant_b64, grant_hash_b64, hc_hash, now, lease_id),
-            )
-            resp = {
-                "ownership_version": OWNERSHIP_VERSION,
-                "request_id": request_id,
-                "action": lease["action"],
-                "decision": "permitted",
-                "reason": None,
-                "family": dev["family"],
-                "device_name": dev["device_name"],
-                "device_ref": dev["device_ref"],
-                "hardware_id": dev["hardware_id"],
-                "owner_epoch": dev["owner_epoch"],
-                "min_protocol": dev["min_protocol"],
-                "lease_id": lease_id,
-                "server_time": now,
-                "expires_at": lease["expires_at"],
-                "grant": grant_b64,
-                "board_key": dev["board_key_b64"],
-            }
-            self._save_idempotency(c, principal, install_id, request_id, "grant", req_hash, resp, now)
-            return resp
+                c.execute(
+                    "INSERT INTO used_challenges (device_key_id_b64, nonce_b64, lease_id, request_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (dev_key_id_b64, nonce_b64, lease_id, request_id, sign_now),
+                )
+                c.execute(
+                    "UPDATE leases SET grant_issued = 1, grant_b64 = ?, grant_hash_b64 = ?, "
+                    " hello_challenge_hash = ?, updated_at = ? WHERE lease_id = ?",
+                    (grant_b64, grant_hash_b64, hc_hash, sign_now, lease_id),
+                )
+                resp = {
+                    "ownership_version": OWNERSHIP_VERSION,
+                    "request_id": request_id,
+                    "action": lease["action"],
+                    "decision": "permitted",
+                    "reason": None,
+                    "family": dev["family"],
+                    "device_name": dev["device_name"],
+                    "device_ref": dev["device_ref"],
+                    "hardware_id": dev["hardware_id"],
+                    "owner_epoch": dev["owner_epoch"],
+                    "min_protocol": dev["min_protocol"],
+                    "lease_id": lease_id,
+                    "server_time": sign_now,
+                    "expires_at": lease["expires_at"],
+                    "grant": grant_b64,
+                    "board_key": dev["board_key_b64"],
+                }
+                self._save_idempotency(c, principal, install_id, request_id, "grant", req_hash, resp, sign_now)
+                return resp
 
     def op_commit(
         self,
@@ -1778,173 +1956,185 @@ class OwnershipStore:
         result_bytes: bytes | None,
         req_hash: str,
     ) -> dict[str, Any]:
-        now = self.now()
-        with self._connect(write=True, attach_tenant_db=principal.tenant_obj.db) as c:
-            inst_id = self._instance_id_in_tx(c)
-            binding, cached = self._check_idempotency_followup(c, principal, install_id, request_id, "commit", req_hash)
-            if cached is not None:
-                return cached
-            if binding["lease_id"] != lease_id or binding["session_id"] != session_id:
-                raise OwnershipDeny(409, "request_conflict", request_id)
+        with _STORE_LOCK:
+            _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
+            if not reconciled:
+                raise OwnershipDeny(503, "unavailable", request_id)
+            projection_to_sync: tuple[int, dict[str, Any]] | None = None
+            with self._connect(write=True) as c:
+                # Read clock strictly AFTER acquiring _STORE_LOCK and entering BEGIN IMMEDIATE (P1-3).
+                now = self.now()
+                inst_id = self._instance_id_in_tx(c)
+                binding, cached = self._check_idempotency_followup(c, principal, install_id, request_id, "commit", req_hash)
+                if cached is not None:
+                    return cached
+                if binding["lease_id"] != lease_id or binding["session_id"] != session_id:
+                    raise OwnershipDeny(409, "request_conflict", request_id)
 
-            dev = self._lookup_target_for_write(
-                c,
-                family=family,
-                device_name=device_name,
-                device_ref=device_ref,
-                hardware_id=hardware_id,
-                request_id=request_id,
-            )
-            dev = self._sweep_device_leases_in_tx(c, dev["device_ref"], now)
-            dev = self._check_consistency_for_caller(c, inst_id, dev, principal, now)
-
-            lease = c.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
-            if lease is None:
-                raise OwnershipDeny(404, "request_not_found", request_id)
-            if (
-                lease["device_ref"] != dev["device_ref"]
-                or lease["action"] != action
-                or lease["request_id"] != request_id
-                or lease["owner_epoch"] != owner_epoch
-            ):
-                raise OwnershipDeny(409, "request_conflict", request_id)
-            if (
-                lease["tenant_uid"] != principal.tenant_uid
-                or lease["subject_id"] != principal.subject_id
-                or lease["credential_id"] != principal.credential_id
-                or lease["install_id"] != install_id
-                or lease["session_id"] != session_id
-            ):
-                raise OwnershipDeny(403, "forbidden", request_id)
-
-            if lease["status"] == "expired":
-                raise OwnershipDeny(410, "lease_expired", request_id)
-            if lease["status"] == "uncertain" or dev["frozen_reason"] is not None:
-                raise OwnershipDeny(409, "verify_required", request_id)
-            if lease["status"] != "permitted":
-                raise OwnershipDeny(409, "request_conflict", request_id)
-            if now >= lease["expires_at"]:
-                raise OwnershipDeny(410, "lease_expired", request_id)
-
-            if outcome == "cancelled":
-                # §7.3 #3: refuse unilateral client cancel for granted managed claim/release or potentially-executed board_clear.
-                cannot_cancel = (
-                    (lease["action"] in ("claim", "release") and dev["identity_level"] == "verified" and lease["grant_issued"] == 1)
-                    or (lease["action"] == "board_clear" and (dev["identity_level"] == "legacy" or lease["grant_issued"] == 1))
+                dev = self._lookup_target_for_write(
+                    c,
+                    family=family,
+                    device_name=device_name,
+                    device_ref=device_ref,
+                    hardware_id=hardware_id,
+                    request_id=request_id,
                 )
-                if cannot_cancel:
+                lease = c.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+                if lease is None:
+                    raise OwnershipDeny(404, "request_not_found", request_id)
+                if (
+                    lease["device_ref"] != dev["device_ref"]
+                    or lease["action"] != action
+                    or lease["request_id"] != request_id
+                    or lease["owner_epoch"] != owner_epoch
+                ):
+                    raise OwnershipDeny(409, "request_conflict", request_id)
+                if (
+                    lease["tenant_uid"] != principal.tenant_uid
+                    or lease["subject_id"] != principal.subject_id
+                    or lease["credential_id"] != principal.credential_id
+                    or lease["install_id"] != install_id
+                    or lease["session_id"] != session_id
+                ):
+                    raise OwnershipDeny(403, "forbidden", request_id)
+
+                if lease["status"] == "expired":
+                    raise OwnershipDeny(410, "lease_expired", request_id)
+                if lease["status"] == "uncertain" or dev["frozen_reason"] is not None:
                     raise OwnershipDeny(409, "verify_required", request_id)
-                c.execute("UPDATE leases SET status = 'cancelled', updated_at = ? WHERE lease_id = ?", (now, lease_id))
-                state, record = self._render_view(dev, principal)
+                if lease["status"] != "permitted":
+                    raise OwnershipDeny(409, "request_conflict", request_id)
+                if now >= lease["expires_at"]:
+                    raise OwnershipDeny(410, "lease_expired", request_id)
+
+                if outcome == "cancelled":
+                    cannot_cancel = (
+                        (lease["action"] in ("claim", "release") and dev["identity_level"] == "verified" and lease["grant_issued"] == 1)
+                        or (lease["action"] == "board_clear" and (dev["identity_level"] == "legacy" or lease["grant_issued"] == 1))
+                    )
+                    if cannot_cancel:
+                        raise OwnershipDeny(409, "verify_required", request_id)
+                    c.execute("UPDATE leases SET status = 'cancelled', updated_at = ? WHERE lease_id = ?", (now, lease_id))
+                    state, record = self._render_view(dev, principal)
+                    resp = {
+                        "ownership_version": OWNERSHIP_VERSION,
+                        "request_id": request_id,
+                        "action": lease["action"],
+                        "decision": "cancelled",
+                        "reason": None,
+                        "state": state,
+                        "record": record,
+                    }
+                    self._save_idempotency(c, principal, install_id, request_id, "commit", req_hash, resp, now)
+                    return resp
+
+                if outcome == "uncertain":
+                    c.execute("UPDATE leases SET status = 'uncertain', updated_at = ? WHERE lease_id = ?", (now, lease_id))
+                    c.execute(
+                        "UPDATE devices SET frozen_reason = 'uncertain', uncertain_request_id = ?, updated_at = ? "
+                        "WHERE device_ref = ?",
+                        (request_id, now, dev["device_ref"]),
+                    )
+                    resp = {
+                        "ownership_version": OWNERSHIP_VERSION,
+                        "request_id": request_id,
+                        "action": lease["action"],
+                        "decision": "uncertain",
+                        "reason": "verify_required",
+                        "state": "unknown",
+                        "record": None,
+                    }
+                    self._save_idempotency(c, principal, install_id, request_id, "commit", req_hash, resp, now)
+                    return resp
+
+                # outcome == "ok"
+                self._recheck_lease_authority_in_tx(c, dev, lease, principal, request_id)
+
+                expected_epoch_after = (
+                    lease["owner_epoch"] + 1 if lease["action"] in ("claim", "release") else lease["owner_epoch"]
+                )
+                if expected_epoch_after > MAX_EPOCH:
+                    raise OwnershipDeny(409, "verify_required", request_id)
+
+                if dev["identity_level"] == "verified":
+                    if lease["grant_issued"] != 1 or not lease["grant_hash_b64"] or result_bytes is None:
+                        raise OwnershipDeny(422, "invalid_proof", request_id)
+                    board_pub = crypto.b64url_decode(dev["board_key_b64"], expected_len=32)
+                    req_id_bytes = crypto.b64url_decode(request_id, expected_len=16)
+                    grant_hash = crypto.b64url_decode(lease["grant_hash_b64"], expected_len=32)
+                    try:
+                        crypto.verify_result(
+                            result_bytes,
+                            board_pub,
+                            expected_request_id=req_id_bytes,
+                            expected_epoch_after=expected_epoch_after,
+                            expected_grant_hash=grant_hash,
+                            require_ok=True,
+                        )
+                    except crypto.WireError:
+                        raise OwnershipDeny(422, "invalid_proof", request_id) from None
+
+                # Re-check deadline right before persisting commit (P1-3).
+                commit_now = self.now()
+                if commit_now >= lease["expires_at"]:
+                    raise OwnershipDeny(410, "lease_expired", request_id)
+
+                if lease["action"] == "claim":
+                    c.execute(
+                        "UPDATE devices SET owner_tenant_uid = ?, owner_subject_id = ?, shared_scope = 'private', "
+                        " owner_epoch = ?, updated_at = ? WHERE device_ref = ?",
+                        (principal.tenant_uid, principal.subject_id, expected_epoch_after, commit_now, dev["device_ref"]),
+                    )
+                    c.execute("DELETE FROM claim_authorizations WHERE device_ref = ?", (dev["device_ref"],))
+                    projection_to_sync = self._stage_projection_intent_in_tx(
+                        c, inst_id, dev["device_ref"], principal.tenant_uid, principal.tenant_obj.db, commit_now,
+                    )
+                    updated_dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (dev["device_ref"],)).fetchone()
+                elif lease["action"] == "release":
+                    c.execute(
+                        "UPDATE devices SET owner_tenant_uid = NULL, owner_subject_id = NULL, shared_scope = 'private', "
+                        " owner_epoch = ?, updated_at = ? WHERE device_ref = ?",
+                        (expected_epoch_after, commit_now, dev["device_ref"]),
+                    )
+                    c.execute("DELETE FROM transfer_reviews WHERE device_ref = ?", (dev["device_ref"],))
+                    projection_to_sync = self._stage_projection_intent_in_tx(
+                        c, inst_id, dev["device_ref"], principal.tenant_uid, principal.tenant_obj.db, commit_now,
+                    )
+                    updated_dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (dev["device_ref"],)).fetchone()
+                elif lease["action"] == "renew":
+                    prev = c.execute("SELECT * FROM leases WHERE lease_id = ?", (lease["previous_lease_id"],)).fetchone()
+                    if prev is None or prev["status"] != "committed" or commit_now >= prev["expires_at"]:
+                        raise OwnershipDeny(410, "lease_expired", request_id)
+                    c.execute(
+                        "UPDATE leases SET status = 'replaced', updated_at = ? WHERE lease_id = ?",
+                        (commit_now, prev["lease_id"]),
+                    )
+                    updated_dev = dev
+                elif lease["action"] == "board_clear":
+                    if lease["previous_lease_id"]:
+                        c.execute(
+                            "UPDATE leases SET status = 'closed', updated_at = ? WHERE lease_id = ? AND status = 'committed'",
+                            (commit_now, lease["previous_lease_id"]),
+                        )
+                    updated_dev = dev
+                else:
+                    updated_dev = dev
+
+                c.execute("UPDATE leases SET status = 'committed', updated_at = ? WHERE lease_id = ?", (commit_now, lease_id))
+                state, record = self._render_view(updated_dev, principal)
                 resp = {
                     "ownership_version": OWNERSHIP_VERSION,
                     "request_id": request_id,
                     "action": lease["action"],
-                    "decision": "cancelled",
+                    "decision": "committed",
                     "reason": None,
                     "state": state,
                     "record": record,
                 }
-                self._save_idempotency(c, principal, install_id, request_id, "commit", req_hash, resp, now)
-                return resp
+                self._save_idempotency(c, principal, install_id, request_id, "commit", req_hash, resp, commit_now)
 
-            if outcome == "uncertain":
-                c.execute("UPDATE leases SET status = 'uncertain', updated_at = ? WHERE lease_id = ?", (now, lease_id))
-                c.execute(
-                    "UPDATE devices SET frozen_reason = 'uncertain', uncertain_request_id = ?, updated_at = ? "
-                    "WHERE device_ref = ?",
-                    (request_id, now, dev["device_ref"]),
-                )
-                resp = {
-                    "ownership_version": OWNERSHIP_VERSION,
-                    "request_id": request_id,
-                    "action": lease["action"],
-                    "decision": "uncertain",
-                    "reason": "verify_required",
-                    "state": "unknown",
-                    "record": None,
-                }
-                self._save_idempotency(c, principal, install_id, request_id, "commit", req_hash, resp, now)
-                return resp
-
-            # outcome == "ok"
-            self._recheck_lease_authority_in_tx(c, dev, lease, principal, request_id)
-
-            expected_epoch_after = (
-                lease["owner_epoch"] + 1 if lease["action"] in ("claim", "release") else lease["owner_epoch"]
-            )
-            if expected_epoch_after > MAX_EPOCH:
-                raise OwnershipDeny(409, "verify_required", request_id)
-
-            if dev["identity_level"] == "verified":
-                if lease["grant_issued"] != 1 or not lease["grant_hash_b64"] or result_bytes is None:
-                    raise OwnershipDeny(422, "invalid_proof", request_id)
-                board_pub = crypto.b64url_decode(dev["board_key_b64"], expected_len=32)
-                req_id_bytes = crypto.b64url_decode(request_id, expected_len=16)
-                grant_hash = crypto.b64url_decode(lease["grant_hash_b64"], expected_len=32)
-                try:
-                    crypto.verify_result(
-                        result_bytes,
-                        board_pub,
-                        expected_request_id=req_id_bytes,
-                        expected_epoch_after=expected_epoch_after,
-                        expected_grant_hash=grant_hash,
-                        require_ok=True,
-                    )
-                except crypto.WireError:
-                    raise OwnershipDeny(422, "invalid_proof", request_id) from None
-
-            # Apply atomic state transition for the committed action.
-            if lease["action"] == "claim":
-                c.execute(
-                    "UPDATE devices SET owner_tenant_uid = ?, owner_subject_id = ?, shared_scope = 'private', "
-                    " owner_epoch = ?, updated_at = ? WHERE device_ref = ?",
-                    (principal.tenant_uid, principal.subject_id, expected_epoch_after, now, dev["device_ref"]),
-                )
-                c.execute("DELETE FROM claim_authorizations WHERE device_ref = ?", (dev["device_ref"],))
-                updated_dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (dev["device_ref"],)).fetchone()
-                self._write_tenant_record_in_tx(c, inst_id, updated_dev)
-            elif lease["action"] == "release":
-                c.execute(
-                    "UPDATE devices SET owner_tenant_uid = NULL, owner_subject_id = NULL, shared_scope = 'private', "
-                    " owner_epoch = ?, updated_at = ? WHERE device_ref = ?",
-                    (expected_epoch_after, now, dev["device_ref"]),
-                )
-                c.execute("DELETE FROM transfer_reviews WHERE device_ref = ?", (dev["device_ref"],))
-                updated_dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (dev["device_ref"],)).fetchone()
-                self._write_tenant_record_in_tx(c, inst_id, updated_dev)
-            elif lease["action"] == "renew":
-                prev = c.execute("SELECT * FROM leases WHERE lease_id = ?", (lease["previous_lease_id"],)).fetchone()
-                if prev is None or prev["status"] != "committed" or now >= prev["expires_at"]:
-                    raise OwnershipDeny(410, "lease_expired", request_id)
-                c.execute(
-                    "UPDATE leases SET status = 'replaced', updated_at = ? WHERE lease_id = ?",
-                    (now, prev["lease_id"]),
-                )
-                updated_dev = dev
-            elif lease["action"] == "board_clear":
-                if lease["previous_lease_id"]:
-                    c.execute(
-                        "UPDATE leases SET status = 'closed', updated_at = ? WHERE lease_id = ? AND status = 'committed'",
-                        (now, lease["previous_lease_id"]),
-                    )
-                updated_dev = dev
-            else:
-                # connect / repair: stays active in 'committed' state until expires_at, close, or renew replacement.
-                updated_dev = dev
-
-            c.execute("UPDATE leases SET status = 'committed', updated_at = ? WHERE lease_id = ?", (now, lease_id))
-            state, record = self._render_view(updated_dev, principal)
-            resp = {
-                "ownership_version": OWNERSHIP_VERSION,
-                "request_id": request_id,
-                "action": lease["action"],
-                "decision": "committed",
-                "reason": None,
-                "state": state,
-                "record": record,
-            }
-            self._save_idempotency(c, principal, install_id, request_id, "commit", req_hash, resp, now)
+            if projection_to_sync is not None:
+                self._finish_projection(device_ref, principal.tenant_obj.db, projection_to_sync[0], projection_to_sync[1])
             return resp
 
     def op_result(
@@ -1954,22 +2144,22 @@ class OwnershipStore:
         install_id: str,
         request_id: str,
     ) -> dict[str, Any]:
-        now = self.now()
-        with self._connect(write=True, attach_tenant_db=principal.tenant_obj.db) as c:
-            inst_id = self._instance_id_in_tx(c)
-            binding = c.execute(
-                "SELECT * FROM request_bindings WHERE tenant_uid = ? AND subject_id = ? AND install_id = ? AND request_id = ?",
-                (principal.tenant_uid, principal.subject_id, install_id, request_id),
-            ).fetchone()
-            if binding is None or binding["lease_id"] is None:
-                raise OwnershipDeny(404, "request_not_found", request_id)
-            lease = c.execute("SELECT * FROM leases WHERE lease_id = ?", (binding["lease_id"],)).fetchone()
-            if lease is None:
-                raise OwnershipDeny(404, "request_not_found", request_id)
-            dev = self._sweep_device_leases_in_tx(c, lease["device_ref"], now)
-            dev = self._check_consistency_for_caller(c, inst_id, dev, principal, now)
-            lease = c.execute("SELECT * FROM leases WHERE lease_id = ?", (binding["lease_id"],)).fetchone()
+        with _STORE_LOCK:
+            with self._connect(write=False) as c:
+                binding = c.execute(
+                    "SELECT * FROM request_bindings WHERE tenant_uid = ? AND subject_id = ? AND install_id = ? AND request_id = ?",
+                    (principal.tenant_uid, principal.subject_id, install_id, request_id),
+                ).fetchone()
+                if binding is None or binding["lease_id"] is None:
+                    raise OwnershipDeny(404, "request_not_found", request_id)
+                lease = c.execute("SELECT * FROM leases WHERE lease_id = ?", (binding["lease_id"],)).fetchone()
+                if lease is None:
+                    raise OwnershipDeny(404, "request_not_found", request_id)
+                dev_ref = lease["device_ref"]
 
+            dev, reconciled = self._prepare_device_in_lock(dev_ref, principal=principal)
+            with self._connect(write=False) as c:
+                lease = c.execute("SELECT * FROM leases WHERE lease_id = ?", (binding["lease_id"],)).fetchone()
             status = lease["status"]
             if status in ("closed", "replaced"):
                 decision, reason = "ok", None
@@ -1980,7 +2170,7 @@ class OwnershipStore:
             else:
                 decision, reason = status, None
 
-            state, record = self._render_view(dev, principal)
+            state, record = self._render_view(dev, principal, force_unknown=not reconciled)
             return {
                 "ownership_version": OWNERSHIP_VERSION,
                 "request_id": request_id,
@@ -2009,59 +2199,60 @@ class OwnershipStore:
     ) -> dict[str, Any]:
         if action not in crypto.USAGE_ACTIONS:
             raise OwnershipDeny(400, "invalid_request", request_id)
-        now = self.now()
-        with self._connect(write=True, attach_tenant_db=principal.tenant_obj.db) as c:
-            inst_id = self._instance_id_in_tx(c)
-            binding, cached = self._check_idempotency_followup(c, principal, install_id, request_id, "close", req_hash)
-            if cached is not None:
-                return cached
-            if binding["lease_id"] != lease_id or binding["session_id"] != session_id:
-                raise OwnershipDeny(409, "request_conflict", request_id)
-            dev = self._lookup_target_for_write(
-                c,
-                family=family,
-                device_name=device_name,
-                device_ref=device_ref,
-                hardware_id=hardware_id,
-                request_id=request_id,
-            )
-            dev = self._sweep_device_leases_in_tx(c, dev["device_ref"], now)
-            dev = self._check_consistency_for_caller(c, inst_id, dev, principal, now)
-            lease = c.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
-            if lease is None:
-                raise OwnershipDeny(404, "request_not_found", request_id)
-            if (
-                lease["device_ref"] != dev["device_ref"]
-                or lease["action"] != action
-                or lease["request_id"] != request_id
-                or lease["owner_epoch"] != owner_epoch
-            ):
-                raise OwnershipDeny(409, "request_conflict", request_id)
-            if (
-                lease["tenant_uid"] != principal.tenant_uid
-                or lease["subject_id"] != principal.subject_id
-                or lease["install_id"] != install_id
-                or lease["session_id"] != session_id
-            ):
-                raise OwnershipDeny(403, "forbidden", request_id)
-            if lease["status"] == "expired" or now >= lease["expires_at"]:
-                raise OwnershipDeny(410, "lease_expired", request_id)
-            if lease["status"] not in ("committed", "permitted", "closed"):
-                raise OwnershipDeny(409, "request_conflict", request_id)
-            if lease["status"] != "closed":
-                c.execute("UPDATE leases SET status = 'closed', updated_at = ? WHERE lease_id = ?", (now, lease_id))
-            state, record = self._render_view(dev, principal)
-            resp = {
-                "ownership_version": OWNERSHIP_VERSION,
-                "request_id": request_id,
-                "action": lease["action"],
-                "decision": "ok",
-                "reason": None,
-                "state": state,
-                "record": record,
-            }
-            self._save_idempotency(c, principal, install_id, request_id, "close", req_hash, resp, now)
-            return resp
+        with _STORE_LOCK:
+            _dev, reconciled = self._prepare_device_in_lock(device_ref, principal=principal)
+            if not reconciled:
+                raise OwnershipDeny(503, "unavailable", request_id)
+            with self._connect(write=True) as c:
+                now = self.now()
+                binding, cached = self._check_idempotency_followup(c, principal, install_id, request_id, "close", req_hash)
+                if cached is not None:
+                    return cached
+                if binding["lease_id"] != lease_id or binding["session_id"] != session_id:
+                    raise OwnershipDeny(409, "request_conflict", request_id)
+                dev = self._lookup_target_for_write(
+                    c,
+                    family=family,
+                    device_name=device_name,
+                    device_ref=device_ref,
+                    hardware_id=hardware_id,
+                    request_id=request_id,
+                )
+                lease = c.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+                if lease is None:
+                    raise OwnershipDeny(404, "request_not_found", request_id)
+                if (
+                    lease["device_ref"] != dev["device_ref"]
+                    or lease["action"] != action
+                    or lease["request_id"] != request_id
+                    or lease["owner_epoch"] != owner_epoch
+                ):
+                    raise OwnershipDeny(409, "request_conflict", request_id)
+                if (
+                    lease["tenant_uid"] != principal.tenant_uid
+                    or lease["subject_id"] != principal.subject_id
+                    or lease["install_id"] != install_id
+                    or lease["session_id"] != session_id
+                ):
+                    raise OwnershipDeny(403, "forbidden", request_id)
+                if lease["status"] == "expired" or now >= lease["expires_at"]:
+                    raise OwnershipDeny(410, "lease_expired", request_id)
+                if lease["status"] not in ("committed", "permitted", "closed"):
+                    raise OwnershipDeny(409, "request_conflict", request_id)
+                if lease["status"] != "closed":
+                    c.execute("UPDATE leases SET status = 'closed', updated_at = ? WHERE lease_id = ?", (now, lease_id))
+                state, record = self._render_view(dev, principal)
+                resp = {
+                    "ownership_version": OWNERSHIP_VERSION,
+                    "request_id": request_id,
+                    "action": lease["action"],
+                    "decision": "ok",
+                    "reason": None,
+                    "state": state,
+                    "record": record,
+                }
+                self._save_idempotency(c, principal, install_id, request_id, "close", req_hash, resp, now)
+                return resp
 
     # --- Trusted Local Admin Operations (NEVER exposed as HTTP endpoints) ---
 
@@ -2104,8 +2295,8 @@ class OwnershipStore:
             if not crypto.is_valid_id(authorize_tenant_uid) or not crypto.is_valid_id(authorize_subject_id):
                 raise ValueError("invalid authorize_tenant_uid or authorize_subject_id")
 
-        now = self.now()
         with self._connect(write=True) as c:
+            now = self.now()
             inst_id = self._instance_id_in_tx(c)
             if c.execute("SELECT 1 FROM devices WHERE device_ref = ?", (ref,)).fetchone():
                 raise ValueError(f"device_ref already exists: {ref}")
@@ -2114,8 +2305,8 @@ class OwnershipStore:
             c.execute(
                 "INSERT INTO devices (device_ref, family, device_name, hardware_id, board_key_b64, identity_level, "
                 " owner_tenant_uid, owner_subject_id, shared_scope, owner_epoch, min_protocol, frozen_reason, "
-                " uncertain_request_id, updated_at) "
-                "VALUES (?, ?, ?, NULL, NULL, 'legacy', NULL, NULL, 'private', 0, 0, NULL, NULL, ?)",
+                " uncertain_request_id, projection_rev, updated_at) "
+                "VALUES (?, ?, ?, NULL, NULL, 'legacy', NULL, NULL, 'private', 0, 0, NULL, NULL, 0, ?)",
                 (ref, family, device_name, now),
             )
             if authorize_tenant_uid is not None:
@@ -2167,57 +2358,70 @@ class OwnershipStore:
             if not crypto.is_valid_id(authorize_tenant_uid) or not crypto.is_valid_id(authorize_subject_id):
                 raise ValueError("invalid authorize_tenant_uid or authorize_subject_id")
 
-        now = self.now()
         if upgrade_device_ref is not None:
-            # In-place upgrade of an existing legacy LR board preserves existing owner and epoch.
-            with self._connect(write=True, attach_tenant_db=owner_tenant_db) as c:
-                inst_id = self._instance_id_in_tx(c)
-                existing = c.execute("SELECT * FROM devices WHERE device_ref = ?", (upgrade_device_ref,)).fetchone()
-                if existing is None:
-                    raise ValueError(f"device_ref not found: {upgrade_device_ref}")
-                if existing["family"] != "lr" or existing["device_name"] != device_name:
-                    raise ValueError("upgrade target family/device_name mismatch")
-                if existing["identity_level"] != "legacy" or existing["hardware_id"] is not None:
-                    raise ValueError("device is already managed")
-                if existing["frozen_reason"] is not None:
-                    raise ValueError(f"device is frozen ({existing['frozen_reason']}); resolve first")
-                if self._active_leases_in_tx(c, upgrade_device_ref):
-                    raise ValueError("cannot upgrade device while leases are active")
-                if existing["owner_tenant_uid"] is not None and owner_tenant_db is None:
-                    raise ValueError("owner_tenant_db is required when upgrading an owned device")
-                if c.execute("SELECT 1 FROM devices WHERE hardware_id = ?", (hardware_id,)).fetchone():
-                    raise ValueError("hardware_id already registered")
-                c.execute(
-                    "UPDATE devices SET identity_level = 'verified', hardware_id = ?, board_key_b64 = ?, "
-                    " min_protocol = 1, updated_at = ? WHERE device_ref = ?",
-                    (hardware_id, canonical_board_key, now, upgrade_device_ref),
-                )
-                updated = c.execute("SELECT * FROM devices WHERE device_ref = ?", (upgrade_device_ref,)).fetchone()
-                if existing["owner_tenant_uid"] is not None:
-                    self._write_tenant_record_in_tx(c, inst_id, updated)
-                elif authorize_tenant_uid is not None:
+            with _STORE_LOCK:
+                self._prepare_device_in_lock(upgrade_device_ref, principal=None, is_admin=True)
+                projection_to_sync: tuple[int, dict[str, Any]] | None = None
+                with self._connect(write=True) as c:
+                    now = self.now()
+                    inst_id = self._instance_id_in_tx(c)
+                    existing = c.execute("SELECT * FROM devices WHERE device_ref = ?", (upgrade_device_ref,)).fetchone()
+                    if existing is None:
+                        raise ValueError(f"device_ref not found: {upgrade_device_ref}")
+                    if existing["family"] != "lr" or existing["device_name"] != device_name:
+                        raise ValueError("upgrade target family/device_name mismatch")
+                    if existing["identity_level"] != "legacy" or existing["hardware_id"] is not None:
+                        raise ValueError("device is already managed")
+                    if existing["frozen_reason"] is not None:
+                        raise ValueError(f"device is frozen ({existing['frozen_reason']}); resolve first")
+                    if self._active_leases_in_tx(c, upgrade_device_ref):
+                        raise ValueError("cannot upgrade device while leases are active")
+                    if existing["owner_tenant_uid"] is not None and owner_tenant_db is None:
+                        raise ValueError("owner_tenant_db is required when upgrading an owned device")
+                    if c.execute("SELECT 1 FROM devices WHERE hardware_id = ?", (hardware_id,)).fetchone():
+                        raise ValueError("hardware_id already registered")
                     c.execute(
-                        "INSERT OR REPLACE INTO claim_authorizations "
-                        "(device_ref, owner_epoch, target_tenant_uid, target_subject_id, created_at, note) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        (upgrade_device_ref, updated["owner_epoch"], authorize_tenant_uid, authorize_subject_id, now, note),
+                        "UPDATE devices SET identity_level = 'verified', hardware_id = ?, board_key_b64 = ?, "
+                        " min_protocol = 1, updated_at = ? WHERE device_ref = ?",
+                        (hardware_id, canonical_board_key, now, upgrade_device_ref),
                     )
-                return {
-                    "instance_id": inst_id,
-                    "device_ref": updated["device_ref"],
-                    "family": "lr",
-                    "device_name": updated["device_name"],
-                    "hardware_id": updated["hardware_id"],
-                    "board_key": updated["board_key_b64"],
-                    "identity_level": "verified",
-                    "owner_epoch": updated["owner_epoch"],
-                    "min_protocol": 1,
-                }
+                    if existing["owner_tenant_uid"] is not None:
+                        assert owner_tenant_db is not None
+                        projection_to_sync = self._stage_projection_intent_in_tx(
+                            c, inst_id, upgrade_device_ref, existing["owner_tenant_uid"], owner_tenant_db, now,
+                        )
+                    elif authorize_tenant_uid is not None:
+                        updated_epoch = c.execute(
+                            "SELECT owner_epoch FROM devices WHERE device_ref = ?", (upgrade_device_ref,)
+                        ).fetchone()["owner_epoch"]
+                        c.execute(
+                            "INSERT OR REPLACE INTO claim_authorizations "
+                            "(device_ref, owner_epoch, target_tenant_uid, target_subject_id, created_at, note) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (upgrade_device_ref, updated_epoch, authorize_tenant_uid, authorize_subject_id, now, note),
+                        )
+                    updated = c.execute("SELECT * FROM devices WHERE device_ref = ?", (upgrade_device_ref,)).fetchone()
+                    out = {
+                        "instance_id": inst_id,
+                        "device_ref": updated["device_ref"],
+                        "family": "lr",
+                        "device_name": updated["device_name"],
+                        "hardware_id": updated["hardware_id"],
+                        "board_key": updated["board_key_b64"],
+                        "identity_level": "verified",
+                        "owner_epoch": updated["owner_epoch"],
+                        "min_protocol": 1,
+                    }
+                if projection_to_sync is not None:
+                    assert owner_tenant_db is not None
+                    self._finish_projection(upgrade_device_ref, owner_tenant_db, projection_to_sync[0], projection_to_sync[1])
+                return out
 
         ref = device_ref or f"dev_{secrets.token_hex(10)}"
         if not crypto.is_valid_id(ref):
             raise ValueError(f"invalid device_ref: {ref!r}")
         with self._connect(write=True) as c:
+            now = self.now()
             inst_id = self._instance_id_in_tx(c)
             if c.execute("SELECT 1 FROM devices WHERE device_ref = ?", (ref,)).fetchone():
                 raise ValueError(f"device_ref already exists: {ref}")
@@ -2226,8 +2430,8 @@ class OwnershipStore:
             c.execute(
                 "INSERT INTO devices (device_ref, family, device_name, hardware_id, board_key_b64, identity_level, "
                 " owner_tenant_uid, owner_subject_id, shared_scope, owner_epoch, min_protocol, frozen_reason, "
-                " uncertain_request_id, updated_at) "
-                "VALUES (?, 'lr', ?, ?, ?, 'verified', NULL, NULL, 'private', ?, 1, NULL, NULL, ?)",
+                " uncertain_request_id, projection_rev, updated_at) "
+                "VALUES (?, 'lr', ?, ?, ?, 'verified', NULL, NULL, 'private', ?, 1, NULL, NULL, 0, ?)",
                 (ref, device_name, hardware_id, canonical_board_key, owner_epoch, now),
             )
             if authorize_tenant_uid is not None:
@@ -2260,23 +2464,25 @@ class OwnershipStore:
     ) -> dict[str, Any]:
         if not crypto.is_valid_id(target_tenant_uid) or not crypto.is_valid_id(target_subject_id):
             raise ValueError("invalid target_tenant_uid or target_subject_id")
-        now = self.now()
-        with self._connect(write=True) as c:
-            dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
-            if dev is None:
-                raise ValueError(f"device_ref not found: {device_ref}")
-            if dev["frozen_reason"] is not None:
-                raise ValueError(f"device is frozen ({dev['frozen_reason']})")
-            if dev["owner_tenant_uid"] is not None:
-                raise ValueError("device is already owned")
-            if dev["owner_epoch"] != owner_epoch:
-                raise ValueError(f"owner_epoch mismatch: expected {dev['owner_epoch']}, got {owner_epoch}")
-            c.execute(
-                "INSERT OR REPLACE INTO claim_authorizations "
-                "(device_ref, owner_epoch, target_tenant_uid, target_subject_id, created_at, note) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (device_ref, owner_epoch, target_tenant_uid, target_subject_id, now, note),
-            )
+        with _STORE_LOCK:
+            self._prepare_device_in_lock(device_ref, principal=None, is_admin=True)
+            with self._connect(write=True) as c:
+                now = self.now()
+                dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
+                if dev is None:
+                    raise ValueError(f"device_ref not found: {device_ref}")
+                if dev["frozen_reason"] is not None:
+                    raise ValueError(f"device is frozen ({dev['frozen_reason']})")
+                if dev["owner_tenant_uid"] is not None:
+                    raise ValueError("device is already owned")
+                if dev["owner_epoch"] != owner_epoch:
+                    raise ValueError(f"owner_epoch mismatch: expected {dev['owner_epoch']}, got {owner_epoch}")
+                c.execute(
+                    "INSERT OR REPLACE INTO claim_authorizations "
+                    "(device_ref, owner_epoch, target_tenant_uid, target_subject_id, created_at, note) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (device_ref, owner_epoch, target_tenant_uid, target_subject_id, now, note),
+                )
         return {
             "device_ref": device_ref,
             "owner_epoch": owner_epoch,
@@ -2294,28 +2500,33 @@ class OwnershipStore:
     ) -> dict[str, Any]:
         if media not in VALID_MEDIA:
             raise ValueError(f"media must be one of {sorted(VALID_MEDIA)}")
-        now = self.now()
-        with self._connect(write=True) as c:
-            dev = self._sweep_device_leases_in_tx(c, device_ref, now)
-            if dev["frozen_reason"] is not None:
-                raise ValueError(f"device is frozen ({dev['frozen_reason']})")
-            if dev["owner_tenant_uid"] is None:
-                raise ValueError("device is unowned")
-            if dev["owner_epoch"] != owner_epoch:
-                raise ValueError(f"owner_epoch mismatch: expected {dev['owner_epoch']}, got {owner_epoch}")
-            if self._active_leases_in_tx(c, device_ref):
-                raise ValueError("cannot record transfer review while usage leases are active")
-            c.execute(
-                "INSERT OR REPLACE INTO transfer_reviews "
-                "(device_ref, owner_epoch, owner_tenant_uid, owner_subject_id, media, verified_at, valid, note) "
-                "VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
-                (device_ref, owner_epoch, dev["owner_tenant_uid"], dev["owner_subject_id"], media, now, note),
-            )
+        with _STORE_LOCK:
+            self._prepare_device_in_lock(device_ref, principal=None, is_admin=True)
+            with self._connect(write=True) as c:
+                now = self.now()
+                dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
+                if dev is None:
+                    raise ValueError(f"device_ref not found: {device_ref}")
+                if dev["frozen_reason"] is not None:
+                    raise ValueError(f"device is frozen ({dev['frozen_reason']})")
+                if dev["owner_tenant_uid"] is None:
+                    raise ValueError("device is unowned")
+                if dev["owner_epoch"] != owner_epoch:
+                    raise ValueError(f"owner_epoch mismatch: expected {dev['owner_epoch']}, got {owner_epoch}")
+                if self._active_leases_in_tx(c, device_ref):
+                    raise ValueError("cannot record transfer review while usage leases are active")
+                c.execute(
+                    "INSERT OR REPLACE INTO transfer_reviews "
+                    "(device_ref, owner_epoch, owner_tenant_uid, owner_subject_id, media, verified_at, valid, note) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+                    (device_ref, owner_epoch, dev["owner_tenant_uid"], dev["owner_subject_id"], media, now, note),
+                )
+                verified_at = now
         return {
             "device_ref": device_ref,
             "owner_epoch": owner_epoch,
             "media": media,
-            "verified_at": now,
+            "verified_at": verified_at,
             "valid": True,
         }
 
@@ -2329,110 +2540,127 @@ class OwnershipStore:
         """Resolve a frozen uncertain transaction after physical verification: 'complete' or 'revert'."""
         if resolution not in ("complete", "revert"):
             raise ValueError("resolution must be 'complete' or 'revert'")
-        now = self.now()
-        with self._connect(write=True, attach_tenant_db=tenant_db) as c:
-            inst_id = self._instance_id_in_tx(c)
-            dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
-            if dev is None:
-                raise ValueError(f"device_ref not found: {device_ref}")
-            if dev["frozen_reason"] != "uncertain":
-                raise ValueError(f"device is not frozen in uncertain state (frozen_reason={dev['frozen_reason']!r})")
-            lease = c.execute(
-                "SELECT * FROM leases WHERE device_ref = ? AND status = 'uncertain' ORDER BY updated_at DESC LIMIT 1",
-                (device_ref,),
-            ).fetchone()
-            if lease is None:
-                raise ValueError("no uncertain lease found for device")
+        with _STORE_LOCK:
+            self._prepare_device_in_lock(device_ref, principal=None, is_admin=True)
+            projection_to_sync: tuple[int, dict[str, Any]] | None = None
+            with self._connect(write=True) as c:
+                now = self.now()
+                inst_id = self._instance_id_in_tx(c)
+                dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
+                if dev is None:
+                    raise ValueError(f"device_ref not found: {device_ref}")
+                if dev["frozen_reason"] != "uncertain":
+                    raise ValueError(f"device is not frozen in uncertain state (frozen_reason={dev['frozen_reason']!r})")
+                lease = c.execute(
+                    "SELECT * FROM leases WHERE device_ref = ? AND status = 'uncertain' ORDER BY updated_at DESC LIMIT 1",
+                    (device_ref,),
+                ).fetchone()
+                if lease is None:
+                    raise ValueError("no uncertain lease found for device")
 
-            if resolution == "revert":
-                c.execute("UPDATE leases SET status = 'cancelled', updated_at = ? WHERE lease_id = ?", (now, lease["lease_id"]))
-                c.execute(
-                    "UPDATE devices SET frozen_reason = NULL, uncertain_request_id = NULL, updated_at = ? "
-                    "WHERE device_ref = ?",
-                    (now, device_ref),
-                )
-                final_status = "cancelled"
-            else:
-                action = lease["action"]
-                if action in ("claim", "release"):
-                    if tenant_db is None:
-                        raise ValueError(f"tenant_db is required to complete uncertain {action}")
-                    next_epoch = dev["owner_epoch"] + 1
-                    if next_epoch > MAX_EPOCH:
-                        raise ValueError("owner_epoch overflow")
-                    if action == "claim":
-                        c.execute(
-                            "UPDATE devices SET owner_tenant_uid = ?, owner_subject_id = ?, shared_scope = 'private', "
-                            " owner_epoch = ?, frozen_reason = NULL, uncertain_request_id = NULL, updated_at = ? "
-                            "WHERE device_ref = ?",
-                            (lease["tenant_uid"], lease["subject_id"], next_epoch, now, device_ref),
-                        )
-                        c.execute("DELETE FROM claim_authorizations WHERE device_ref = ?", (device_ref,))
-                    else:
-                        c.execute(
-                            "UPDATE devices SET owner_tenant_uid = NULL, owner_subject_id = NULL, shared_scope = 'private', "
-                            " owner_epoch = ?, frozen_reason = NULL, uncertain_request_id = NULL, updated_at = ? "
-                            "WHERE device_ref = ?",
-                            (next_epoch, now, device_ref),
-                        )
-                        c.execute("DELETE FROM transfer_reviews WHERE device_ref = ?", (device_ref,))
-                    updated = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
-                    self._write_tenant_record_in_tx(c, inst_id, updated)
-                    c.execute("UPDATE leases SET status = 'committed', updated_at = ? WHERE lease_id = ?", (now, lease["lease_id"]))
-                    final_status = "committed"
-                elif action == "board_clear":
-                    if lease["previous_lease_id"]:
-                        c.execute(
-                            "UPDATE leases SET status = 'closed', updated_at = ? WHERE lease_id = ? AND status = 'committed'",
-                            (now, lease["previous_lease_id"]),
-                        )
-                    c.execute("UPDATE leases SET status = 'committed', updated_at = ? WHERE lease_id = ?", (now, lease["lease_id"]))
+                if resolution == "revert":
+                    c.execute("UPDATE leases SET status = 'cancelled', updated_at = ? WHERE lease_id = ?", (now, lease["lease_id"]))
                     c.execute(
                         "UPDATE devices SET frozen_reason = NULL, uncertain_request_id = NULL, updated_at = ? "
                         "WHERE device_ref = ?",
                         (now, device_ref),
                     )
-                    final_status = "committed"
+                    final_status = "cancelled"
                 else:
-                    c.execute("UPDATE leases SET status = 'closed', updated_at = ? WHERE lease_id = ?", (now, lease["lease_id"]))
-                    c.execute(
-                        "UPDATE devices SET frozen_reason = NULL, uncertain_request_id = NULL, updated_at = ? "
-                        "WHERE device_ref = ?",
-                        (now, device_ref),
-                    )
-                    final_status = "closed"
+                    action = lease["action"]
+                    if action in ("claim", "release"):
+                        if tenant_db is None:
+                            raise ValueError(f"tenant_db is required to complete uncertain {action}")
+                        next_epoch = dev["owner_epoch"] + 1
+                        if next_epoch > MAX_EPOCH:
+                            raise ValueError("owner_epoch overflow")
+                        if action == "claim":
+                            c.execute(
+                                "UPDATE devices SET owner_tenant_uid = ?, owner_subject_id = ?, shared_scope = 'private', "
+                                " owner_epoch = ?, frozen_reason = NULL, uncertain_request_id = NULL, updated_at = ? "
+                                "WHERE device_ref = ?",
+                                (lease["tenant_uid"], lease["subject_id"], next_epoch, now, device_ref),
+                            )
+                            c.execute("DELETE FROM claim_authorizations WHERE device_ref = ?", (device_ref,))
+                        else:
+                            c.execute(
+                                "UPDATE devices SET owner_tenant_uid = NULL, owner_subject_id = NULL, shared_scope = 'private', "
+                                " owner_epoch = ?, frozen_reason = NULL, uncertain_request_id = NULL, updated_at = ? "
+                                "WHERE device_ref = ?",
+                                (next_epoch, now, device_ref),
+                            )
+                            c.execute("DELETE FROM transfer_reviews WHERE device_ref = ?", (device_ref,))
+                        projection_to_sync = self._stage_projection_intent_in_tx(
+                            c, inst_id, device_ref, lease["tenant_uid"], tenant_db, now,
+                        )
+                        c.execute("UPDATE leases SET status = 'committed', updated_at = ? WHERE lease_id = ?", (now, lease["lease_id"]))
+                        final_status = "committed"
+                    elif action == "board_clear":
+                        if lease["previous_lease_id"]:
+                            c.execute(
+                                "UPDATE leases SET status = 'closed', updated_at = ? WHERE lease_id = ? AND status = 'committed'",
+                                (now, lease["previous_lease_id"]),
+                            )
+                        c.execute("UPDATE leases SET status = 'committed', updated_at = ? WHERE lease_id = ?", (now, lease["lease_id"]))
+                        c.execute(
+                            "UPDATE devices SET frozen_reason = NULL, uncertain_request_id = NULL, updated_at = ? "
+                            "WHERE device_ref = ?",
+                            (now, device_ref),
+                        )
+                        final_status = "committed"
+                    else:
+                        c.execute("UPDATE leases SET status = 'closed', updated_at = ? WHERE lease_id = ?", (now, lease["lease_id"]))
+                        c.execute(
+                            "UPDATE devices SET frozen_reason = NULL, uncertain_request_id = NULL, updated_at = ? "
+                            "WHERE device_ref = ?",
+                            (now, device_ref),
+                        )
+                        final_status = "closed"
 
-            updated_dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
-            return {
-                "device_ref": device_ref,
-                "lease_id": lease["lease_id"],
-                "action": lease["action"],
-                "resolution": resolution,
-                "lease_status": final_status,
-                "owner_epoch": updated_dev["owner_epoch"],
-                "owner_tenant_uid": updated_dev["owner_tenant_uid"],
-                "owner_subject_id": updated_dev["owner_subject_id"],
-                "frozen_reason": updated_dev["frozen_reason"],
-            }
+                updated_dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
+                out = {
+                    "device_ref": device_ref,
+                    "lease_id": lease["lease_id"],
+                    "action": lease["action"],
+                    "resolution": resolution,
+                    "lease_status": final_status,
+                    "owner_epoch": updated_dev["owner_epoch"],
+                    "owner_tenant_uid": updated_dev["owner_tenant_uid"],
+                    "owner_subject_id": updated_dev["owner_subject_id"],
+                    "frozen_reason": updated_dev["frozen_reason"],
+                }
+
+            if projection_to_sync is not None:
+                assert tenant_db is not None
+                self._finish_projection(device_ref, tenant_db, projection_to_sync[0], projection_to_sync[1])
+            return out
 
     def admin_reconcile_index(self, *, device_ref: str, owner_tenant_db: Path) -> dict[str, Any]:
         """Re-sync the owner tenant's recorder_ownership_records row from the verified instance index and unfreeze."""
-        now = self.now()
-        with self._connect(write=True, attach_tenant_db=owner_tenant_db) as c:
-            inst_id = self._instance_id_in_tx(c)
-            dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
-            if dev is None:
-                raise ValueError(f"device_ref not found: {device_ref}")
-            if dev["frozen_reason"] != "index_mismatch":
-                raise ValueError(f"device is not frozen due to index_mismatch (frozen_reason={dev['frozen_reason']!r})")
-            c.execute("UPDATE devices SET frozen_reason = NULL, updated_at = ? WHERE device_ref = ?", (now, device_ref))
-            updated = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
-            self._write_tenant_record_in_tx(c, inst_id, updated)
-            return {"device_ref": device_ref, "reconciled": True, "owner_epoch": updated["owner_epoch"]}
+        with _STORE_LOCK:
+            self._reconcile_pending_projection_in_lock(
+                device_ref, caller_tenant_uid=None, caller_tenant_db=owner_tenant_db, is_admin=True,
+            )
+            with self._connect(write=True) as c:
+                now = self.now()
+                inst_id = self._instance_id_in_tx(c)
+                dev = c.execute("SELECT * FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()
+                if dev is None:
+                    raise ValueError(f"device_ref not found: {device_ref}")
+                if dev["frozen_reason"] != "index_mismatch":
+                    raise ValueError(f"device is not frozen due to index_mismatch (frozen_reason={dev['frozen_reason']!r})")
+                c.execute("UPDATE devices SET frozen_reason = NULL, updated_at = ? WHERE device_ref = ?", (now, device_ref))
+                target_uid = dev["owner_tenant_uid"] or ""
+                rev, rec = self._stage_projection_intent_in_tx(c, inst_id, device_ref, target_uid, owner_tenant_db, now)
+                updated_epoch = c.execute("SELECT owner_epoch FROM devices WHERE device_ref = ?", (device_ref,)).fetchone()["owner_epoch"]
+
+            self._finish_projection(device_ref, owner_tenant_db, rev, rec)
+            return {"device_ref": device_ref, "reconciled": True, "owner_epoch": updated_epoch}
 
     def admin_list_devices(self) -> list[dict[str, Any]]:
         with self._connect(write=False) as c:
             rows = c.execute("SELECT * FROM devices ORDER BY device_ref").fetchall()
+            intents = {r["device_ref"] for r in c.execute("SELECT device_ref FROM projection_intents").fetchall()}
             return [
                 {
                     "device_ref": r["device_ref"],
@@ -2447,6 +2675,7 @@ class OwnershipStore:
                     "min_protocol": r["min_protocol"],
                     "frozen_reason": r["frozen_reason"],
                     "uncertain_request_id": r["uncertain_request_id"],
+                    "pending_projection": r["device_ref"] in intents,
                 }
                 for r in rows
             ]
@@ -2458,6 +2687,10 @@ class OwnershipStore:
                 return None
             authz = c.execute("SELECT * FROM claim_authorizations WHERE device_ref = ?", (device_ref,)).fetchone()
             review = c.execute("SELECT * FROM transfer_reviews WHERE device_ref = ?", (device_ref,)).fetchone()
+            intent = c.execute(
+                "SELECT device_ref, target_tenant_uid, projection_rev, created_at FROM projection_intents WHERE device_ref = ?",
+                (device_ref,),
+            ).fetchone()
             leases = c.execute(
                 "SELECT lease_id, action, request_id, tenant_uid, subject_id, owner_epoch, status, "
                 " grant_issued, server_time, expires_at FROM leases WHERE device_ref = ? ORDER BY created_at DESC LIMIT 20",
@@ -2478,7 +2711,9 @@ class OwnershipStore:
                     "min_protocol": r["min_protocol"],
                     "frozen_reason": r["frozen_reason"],
                     "uncertain_request_id": r["uncertain_request_id"],
+                    "projection_rev": r["projection_rev"],
                 },
+                "pending_projection": dict(intent) if intent is not None else None,
                 "claim_authorization": dict(authz) if authz is not None else None,
                 "transfer_review": dict(review) if review is not None else None,
                 "recent_leases": [dict(x) for x in leases],
@@ -2598,7 +2833,11 @@ async def _dispatch_op(request: Request, handler: Callable[[OwnershipStore, Prin
     store = OwnershipStore(db_path, app_state=app_state)
     req_id: str | None = None
     try:
-        principal = resolve_principal(request, store, require_bearer=True)
+        # Run synchronous DB-backed principal resolution off the ASGI event loop (P2-1).
+        principal = await anyio.to_thread.run_sync(
+            lambda: resolve_principal(request, store, require_bearer=True),
+            limiter=threads.DB,
+        )
         assert principal is not None
         body, req_id = await _parse_json_object(request)
         install_id, session_id, valid_req_id = _parse_common(body, principal, req_id)
@@ -2610,6 +2849,9 @@ async def _dispatch_op(request: Request, handler: Callable[[OwnershipStore, Prin
         return _ok_response(payload)
     except OwnershipDeny as exc:
         return _deny_response(exc.status_code, exc.reason, exc.request_id if exc.request_id is not None else req_id)
+    except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError):
+        log.warning("recorder_ownership storage unavailable during %s", request.url.path)
+        return _deny_response(503, "unavailable", req_id)
 
 
 # --- 10 HTTP Endpoints (§7.2) ---
@@ -3026,7 +3268,7 @@ def cli(argv: list[str] | None = None) -> int:
                 return 1
         else:
             return 2
-    except (ValueError, PermissionError, FileNotFoundError, crypto.WireError) as exc:
+    except (ValueError, PermissionError, FileNotFoundError, crypto.WireError, sqlite3.Error, OSError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
 
