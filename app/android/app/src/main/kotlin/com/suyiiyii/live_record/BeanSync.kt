@@ -318,7 +318,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
     }
 
     /** One connection, from the key exchange until the link goes (io.receive throws). `steps`: the link's own, for the log. */
-    fun session(since: Long, steps: String) {
+    fun session(since: Long, steps: String, authorize: () -> Boolean = { true }) {
         this.since = bind ?: since
         timeline.connected(io.monotonicNow())
         reader = Bean.Reader(); inbox.clear(); xfer = null; needList = true; askedAt = io.now(); liveFile = 0
@@ -339,7 +339,7 @@ class BeanSync(private val tag: String, private val stateFile: File, private val
         try {
             val mine = Bean.keys()
             key = step("encrypting", "密钥交换") { Bean.session(mine, ask(Bean.hello(Bean.pub(mine.public as ECPublicKey)), 0x2E01).payload) }
-            io.trace("session", mapOf("key" to Bean.hex(key)))
+            if (!authorize()) return
             val p = step("status", "读设备信息") { ask(Bean.info(), 0x0101).payload }
             rawInfo(p)
             hw = Bean.info(p)

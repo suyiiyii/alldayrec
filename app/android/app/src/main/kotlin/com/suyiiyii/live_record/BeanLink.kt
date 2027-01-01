@@ -246,8 +246,15 @@ fun beanAdv(r: ScanResult): Pair<String, Int>? {
 @SuppressLint("MissingPermission")
 class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, chunks: File,
                private val sliceS: () -> Int, private val onPiece: (Int) -> Unit, private val onName: (String) -> Unit,
-               private val onReport: (String, Map<String, Any?>) -> Unit) {
-    val name = prefs.getString("bleName", null) ?: ""
+               private val onReport: (String, Map<String, Any?>) -> Unit,
+               val name: String = prefs.getString("bleName", null) ?: "") {
+    @Volatile private var access: Ownership? = null
+    private fun checkAccess() {
+        val a = access ?: throw Gone()
+        if (!on || !a.valid() || a.committed && !a.active()) throw Gone()
+        if (a.committed && a.due) try { a.next(false); a.commit() } catch (_: Exception) { error("permission_denied") }
+    }
+    internal fun trial(d: BluetoothDevice, a: Ownership) = connect(d, a)
     /** Wi-Fi fast transfer asked for (MainActivity's beanWifi, the device page): BeanSync's next pass takes it */
     @Volatile var wifiWanted = false
     @Volatile private var wifi: BeanWifi? = null  // while there is one, BeanSync's bytes go over it
@@ -275,10 +282,12 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
     private val uploads = RecorderService.uploader
     private val io = object : BeanSync.Io {
         override fun send(frame: ByteArray) {
+            checkAccess()
             wifi?.let { check(Bean.allowed(frame, sync.deletable, wifi = true)) { "not sent: ${Bean.hex(frame)}" }; return it.send(frame) }
             write(gatt ?: throw Gone(), frame)
         }
         override fun receive(ms: Long): ByteArray? {
+            checkAccess()
             wifi?.let { return it.receive(ms) }
             if (adapter?.isEnabled != true) throw Gone()  // Bluetooth off: no disconnect callback comes
             val b = notes.poll(ms, TimeUnit.MILLISECONDS) ?: return null
@@ -305,7 +314,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         }.apply()
         override fun wifiKept() = prefs.getBoolean("wifiOpen:$name", false) to prefs.getLong("wifiAt:$name", 0)
         override fun refused() = prefs.getStringSet("refused:$name", null).orEmpty().map(String::toLong).toSet()
-        override fun coverage(since: Long, until: Long) = uploads?.coverage(name, since, until)
+        override fun coverage(since: Long, until: Long) = uploads?.coverage(name, since, until)?.let { maxOf(access?.floor ?: 0L, it.first) to it.second }
         override fun end(at: Long) { prefs.edit().putLong("end:$name", at).commit() }  // Uploader.ends() sends it
         override fun piece() = onPiece(1)
         /** A Bluetooth headset shares the phone's radio (SCO: a headset in call mode), as may a call or a recording
@@ -328,12 +337,13 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         override fun wifiJoin(ssid: String, password: String, endpoint: ByteArray, timeoutMs: Long) {
             // the BLE link goes meanwhile (the bean drops it): its GONE waits in `notes` for the way back, which ends the session
             val w = BeanWifi(ssid, password, AndroidNet(ctx) { k, t, l, f -> log(k, t, l, f, null) }) { k, t, l, f -> log(k, t, l, f, null) }
+            checkAccess()
             w.onStep = { step, n -> sync.wifiAt(mapOf("step" to step, "try" to n)) }
             wifi = w
             try { w.open(endpoint, timeoutMs) } catch (e: Exception) { wifiLeave(); throw e }
         }
         override fun wifiLeave() { wifi?.close(); wifi = null }
-        override fun wifiReconnect() { (wifi ?: throw IOException("no Wi-Fi socket")).reconnect() }
+        override fun wifiReconnect() { checkAccess(); (wifi ?: throw IOException("no Wi-Fi socket")).reconnect() }
         override fun trace(what: String, v: Map<String, Any?>) {
             val w = capture ?: return
             val line = JSONObject(v + mapOf("t" to System.currentTimeMillis(), "what" to what)).toString()
@@ -343,12 +353,14 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         }
     }
 
-    private val sync: BeanSync = BeanSync(name, File(chunks.parentFile, "bean/$name.json"), chunks, io)
+    private val pieces = chunks
+    private var generation = ""
+    @Volatile private var sync: BeanSync = BeanSync(name, File(chunks.parentFile, "bean/$name.json"), chunks, io)
     private val thread = Thread { loop() }
 
     val state get() = if (inSession) sync.state else linkState
     /** The session is up (its key exchange and first reads done): recording or not. */
-    val connected get() = inSession && sync.state["code"] in setOf("beanIdle", "joining", "connected")
+    val connected get() = access?.active() == true && inSession && sync.state["code"] in setOf("beanIdle", "joining", "connected")
     val hw get() = sync.hw + sync.owed + mapOf("name" to name)
     val wifiNote get() = sync.wifiNote
     var wifiStep
@@ -364,7 +376,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
     fun control(action: BeanSync.Action, seconds: Int = 0, done: (Boolean) -> Unit = {}) =
         connected && sync.request(action, seconds, done)
 
-    fun start() = thread.start()
+    fun start() { Ownership.migrate(prefs); thread.start() }
 
     /** A fast transfer waiting for BLE that has not come back (BeanSync.wifiWait()): checked while no session runs. */
     fun wifiWait() { if (!inSession) sync.wifiWait() }
@@ -373,6 +385,8 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         on = false
         thread.interrupt()
         gatt?.disconnect()
+        wifi?.close()
+        access?.close()
     }
 
     private fun loop() = scan.loop({ on }, {
@@ -384,7 +398,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
             if (adapter?.isEnabled != true) {
                 discovery.find(false) { false }  // Consume a rollover allowance even while Bluetooth is unavailable.
                 linkState = say("bluetoothOff"); Thread.sleep(5000)
-            } else find()?.let { if (available()) { onName(name); connect(it) } }
+            } else find()?.let { if (available()) { connect(it) } }
             true
         }
     }, { e ->
@@ -520,7 +534,18 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         } finally { ctx.unregisterReceiver(bluetooth) }
     }
 
-    private fun connect(d: BluetoothDevice) {
+    private fun connect(d: BluetoothDevice, candidate: Ownership? = null) {
+        val a = candidate ?: try {
+            check(d.address == prefs.getString("bleAddress", null))
+            val flags = Ownership.scan(ctx, name, d.address)
+            Ownership(ctx, prefs, name, d.address, flags).also { it.open(oldBond = prefs.contains("beanSince:$name")) }
+        } catch (_: Exception) { error("permission_denied") }
+        check(on && a.valid())
+        access = a
+        if (generation != a.generation) {
+            sync = BeanSync(name, File(pieces.parentFile, "bean/$name/${a.generation}.json"), pieces, io)
+            generation = a.generation
+        }
         val steps = StringBuilder()
         fun <T> step(code: String, what: String, block: () -> T): T {
             linkState = say(code)
@@ -550,18 +575,28 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
             cmd = s.getCharacteristic(Bean.WRITE) ?: throw Exception("no write characteristic")
             val n = s.getCharacteristic(Bean.NOTIFY) ?: throw Exception("no notify characteristic")
             step("services", "订阅通知") { subscribe(g, n) }
-            if (prefs.getBoolean("bindPending", false) || !prefs.contains("beanSince:$name"))  // added now: its files from here on are this phone's
-                prefs.edit().remove("bindPending").remove("bindForce").putLong("beanSince:$name", System.currentTimeMillis()).apply()
             capture = File(ctx.getExternalFilesDir("bean-capture") ?: ctx.filesDir, "on").takeIf { it.exists() }
                 ?.let { File(it.parentFile, "${System.currentTimeMillis()}-$name.jsonl").bufferedWriter() }
             captured = 0
-            inSession = true
-            sync.session(prefs.getLong("beanSince:$name", 0), "$steps（MTU $mtu）")
+            val since = if (a.generation.isEmpty()) prefs.getLong("beanSince:$name", 0)
+                else prefs.getLong("floor:" + a.generation, System.currentTimeMillis())
+            sync.session(since, "$steps（MTU $mtu）") {
+                try { a.commit() } catch (_: Exception) { error("permission_denied") }
+                if (candidate != null) false else {
+                    a.select()
+                    onName(name)
+                    prefs.edit().putLong("beanSince:$name", since).apply()
+                    inSession = true
+                    true
+                }
+            }
         } finally {
             inSession = false
             capture?.close(); capture = null
             gatt?.let { it.disconnect(); it.close() }
             gatt = null
+            if (candidate == null) a.close()
+            access = null
             if (up) { lastSeen = System.currentTimeMillis(); events.disconnected(name, downStatus) }
         }
     }
@@ -576,7 +611,9 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         val f = CompletableFuture<ByteArray>()
         pending = f
         var tries = 0
-        while (!start()) {  // the stack is busy with something else
+        while (true) {
+            if (!on || access?.valid() != true) throw Gone()
+            if (start()) break
             if (++tries > 20) throw Exception("$what could not start")
             Thread.sleep(50)
         }
@@ -613,6 +650,7 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
 
     private val cb = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (g !== gatt) return
             Log.i("live-record", "bean state=$newState status=$status")
             if (newState == BluetoothProfile.STATE_CONNECTED) done(BluetoothGatt.GATT_SUCCESS)
             else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
@@ -622,15 +660,16 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
             }
         }
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (g !== gatt) return
             Log.i("live-record", "bean mtu=$mtu status=$status")
             if (status == BluetoothGatt.GATT_SUCCESS) this@BeanLink.mtu = mtu
             done(BluetoothGatt.GATT_SUCCESS)
         }
-        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = done(status)
-        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) = done(status)
-        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) = done(status)
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) { if (g === gatt) done(status) }
+        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) { if (g === gatt) done(status) }
+        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) { if (g === gatt) done(status) }
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
-            if (c.uuid == Bean.NOTIFY) notes.put(value)
+            if (g === gatt && access?.valid() == true && c.uuid == Bean.NOTIFY) notes.put(value)
         }
         @Deprecated("before Android 13")
         @Suppress("DEPRECATION")

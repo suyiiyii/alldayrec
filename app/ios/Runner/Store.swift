@@ -249,6 +249,7 @@ struct Coverage {
 }
 
 final class Mirror {
+  var floor: Int64 = 0
   static let listMax = 64
 
   final class F {
@@ -458,7 +459,9 @@ final class Mirror {
         var piece: String?
         if !run.isEmpty {
           let at = ts.isEmpty ? 0 : Store.at(ts, first), to = ts.isEmpty ? 0 : Store.at(ts, first + Int64(run.count))
-          if ts.isEmpty {
+          if floor > 0 && (at < floor || to <= at || to > Int64(Date().timeIntervalSince1970 * 1000) + 60000) {
+            if !s.foreign { s.foreign = true; save() }
+          } else if ts.isEmpty {
             lost += run
           } else if s.closed, let cover, to <= cover.bind {
             before += to - at

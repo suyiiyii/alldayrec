@@ -14,7 +14,7 @@ import Foundation
 
 enum Ble {
   static func uuid(_ n: Int) -> CBUUID { CBUUID(string: String(format: "7c3e%04x-1a2b-4c5d-8e9f-6c6976657265", n)) }
-  static let store = uuid(0), time = uuid(1), ctrl = uuid(2), data = uuid(3), live = uuid(4), find = uuid(5)
+  static let store = uuid(0), time = uuid(1), ctrl = uuid(2), data = uuid(3), live = uuid(4), find = uuid(5), auth = uuid(6), secure = uuid(7)
   static let bas = CBUUID(string: "180F"), battery = CBUUID(string: "2A19")
   static let dis = CBUUID(string: "180A"), model = CBUUID(string: "2A24"), fwRev = CBUUID(string: "2A26")
   static let timeEveryMs: Int64 = 10 * 60_000  // the phone's clock into the stream again: the board's drifts
@@ -124,16 +124,7 @@ final class Inbox<T> {
 /// (BeanLink.swift), with the flags byte they advertise (a bean has no binding of ours to say: state 0).
 final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private struct Seen { let name: String, fullNameConfirmed: Bool, rssi: Int, state: Int, mv: Int, card: Int, busy: Bool, at: Date; var flags = -1 }
-  private final class Identify {
-    let id: UUID, p: CBPeripheral, sec: UInt8, target: String?, t0: Date, done: (String?) -> Void
-    var timer: DispatchWorkItem?, finished = false
-    init(id: UUID, p: CBPeripheral, sec: UInt8, target: String?, t0: Date, done: @escaping (String?) -> Void) {
-      self.id = id; self.p = p; self.sec = sec; self.target = target; self.t0 = t0; self.done = done
-    }
-  }
   private var seen: [UUID: Seen] = [:]  // on q
-  private var peripherals: [UUID: CBPeripheral] = [:]  // on q
-  private var active: Identify?  // on q
   private let q = DispatchQueue(label: "nearby", autoreleaseFrequency: .workItem)
   private var central: CBCentralManager?
 
@@ -163,88 +154,33 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     // a non-connectable advertisement is a recorder connected to another phone, scan response or not
     let busy = (a[CBAdvertisementDataIsConnectable] as? Bool).map { !$0 } ?? old?.busy ?? false
     let mv = Ble.extra(a, 1), card = Ble.extra(a, 2)
-    peripherals[p.identifier] = p
     seen[p.identifier] = Seen(name: name, fullNameConfirmed: confirmed != nil, rssi: rssi.intValue == 127 ? old?.rssi ?? -100 : rssi.intValue, state: st >= 0 ? st : old?.state ?? -1,
                               mv: mv >= 0 ? mv * 20 : old?.mv ?? -1, card: card >= 0 ? card : old?.card ?? -1, busy: busy, at: Date())
   }
 
-  private func finish(_ err: String?) {
-    guard let req = active, !req.finished else { return }
-    req.finished = true
-    req.timer?.cancel()
-    req.timer = nil
-    active = nil
-    req.p.delegate = nil
-    central?.cancelPeripheralConnection(req.p)
-    let ms = max(0, Int(-req.t0.timeIntervalSinceNow * 1000))
-    DispatchQueue.main.async { req.done(err) }
-    Ble.logFind(path: "nearby", target: req.target, seconds: Int(req.sec), ms: ms, error: err)
+  func unique(_ name: String, _ addr: String, clear: Bool = false) throws -> Int {
+    let rows = list().filter { $0["name"] as? String == name }
+    guard rows.count == 1, let r = rows.first, r["fullNameConfirmed"] as? Bool == true,
+          r["busy"] as? Bool == false, let flags = r["state"] as? Int,
+          r["address"] as? String == addr || (clear && name.hasPrefix("LR-R2C-"))
+    else { throw OwnershipError.denied }
+    return Bean.isBean(name) ? (r["flags"] as? Int ?? -1) : flags
   }
 
-  /// Brief unencrypted GATT write to LR_FIND (7c3e0005) on any idle nearby recorder, then disconnect immediately.
-  func identify(_ address: String, seconds: Int, name: String? = nil, done: @escaping (String?) -> Void) {
-    q.async { [self] in
-      let t0 = Date()
-      let sec = UInt8(max(0, min(60, seconds)))
-      let uuid = UUID(uuidString: address)
-      let target = (name?.isEmpty == false ? name : nil) ?? uuid.flatMap { seen[$0]?.name }
-      guard let c = central, c.state == .poweredOn else {
-        DispatchQueue.main.async { done("bluetoothOff") }
-        Ble.logFind(path: "nearby", target: target, seconds: Int(sec), ms: 0, error: "bluetoothOff")
-        return
-      }
-      guard let uuid, let p = peripherals[uuid] ?? c.retrievePeripherals(withIdentifiers: [uuid]).first else {
-        DispatchQueue.main.async { done("findNotFound") }
-        Ble.logFind(path: "nearby", target: target, seconds: Int(sec), ms: max(0, Int(-t0.timeIntervalSinceNow * 1000)), error: "findNotFound")
-        return
-      }
-      finish("cancelled")
-      let req = Identify(id: uuid, p: p, sec: sec, target: target ?? p.name, t0: t0, done: done)
-      let t = DispatchWorkItem { [weak self] in self?.finish("findTimeout") }
-      req.timer = t
-      active = req
-      p.delegate = self
-      q.asyncAfter(deadline: .now() + 8, execute: t)
-      c.connect(p, options: nil)
+  func identify(_ address: String, seconds: Int, name: String?, done: @escaping (String?) -> Void) {
+    let p = Recorder.defaults
+    Thread.detachNewThread {
+      do {
+        try Ownership.perform(p, name ?? "", address, scan: self, find: seconds)
+        DispatchQueue.main.async { done(nil) }
+      } catch { DispatchQueue.main.async { done("permission_denied") } }
     }
-  }
-
-  func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
-    guard active?.id == p.identifier else { c.cancelPeripheralConnection(p); return }
-    p.discoverServices([Ble.store])
-  }
-
-  func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-    if active?.id == p.identifier { finish("findConnectFailed") }
-  }
-
-  func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
-    if active?.id == p.identifier { finish("findConnectFailed") }
-  }
-
-  func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
-    guard active?.id == p.identifier else { return }
-    guard error == nil, let s = p.services?.first(where: { $0.uuid == Ble.store }) else { finish("findUnsupported"); return }
-    p.discoverCharacteristics([Ble.find], for: s)
-  }
-
-  func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-    guard let req = active, req.id == p.identifier else { return }
-    guard error == nil, let ch = service.characteristics?.first(where: { $0.uuid == Ble.find }) else { finish("findUnsupported"); return }
-    p.writeValue(Data([req.sec]), for: ch, type: .withResponse)
-  }
-
-  func peripheral(_ p: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-    guard active?.id == p.identifier else { return }
-    finish(error == nil ? nil : "findWriteFailed")
   }
 
   func stop() {
     q.sync {
-      finish("cancelled")
       if central?.state == .poweredOn { central?.stopScan() }
       central = nil
-      peripherals.removeAll()
     }
   }
 
@@ -260,16 +196,7 @@ final class Nearby: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   }
 }
 
-/// The link to the bound recorder (prefs bleName, bleId: the one the person chose on the add-recorder page), as
-/// BleLink in Ble.kt: each connection runs a session on its own thread, one GATT operation at a time: pairing (iOS's,
-/// only right after that choice: prefs bindPending; with bindForce the recorder then forgets its other phones), follow
-/// the record stream into a mirror of the board's files (Application Support/recorder/<name>, see Mirror), READ what
-/// the mirror lacks (what was recorded while away, a lost notify), put the phone's clock into the stream on connect and
-/// every 10 minutes, turn the mirror into dated Ogg pieces in `chunks` (the upload queue) and delete from the card what
-/// is mirrored and uploaded. Battery and card are read every minute. A dropped link is connected again with a request
-/// iOS keeps until the recorder is back in range.
-/// Binding is the app's soft limit: a recorder that forgot this phone (another phone took it) is not
-/// paired again behind the person's back; the link stops and says so (prefs bleKicked) until they add it again.
+/// Each connection is authorized independently, including after CoreBluetooth restoration.
 final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   static let restoreId = "live-record.recorder"
 
@@ -316,6 +243,39 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private var repairStopWork: DispatchWorkItem?    // on q
   private var repairExpireWork: DispatchWorkItem?  // on q
 
+  @Shared private var permit: Ownership? = nil
+  @Shared private var clearing = false
+  private var restored: [CBPeripheral] = []
+  private var checking = false
+  private var trial: Inbox<Bool>?
+  private var identify: Int?
+  private let auth = Inbox<Data>()
+  private var disconnected = Inbox<Bool>()
+  private var authTimeout: Double?
+  func prepareDfu() -> Bool { authorized && permit?.prepareDfu() == true }
+  var managedClear: Bool { permit?.managed == true }
+  var authorized: Bool { permit?.active == true && !clearing && conn != nil }
+
+  func trial(_ access: Ownership, find: Int?) throws {
+    let result = Inbox<Bool>()
+    trial = result; identify = find; permit = access
+    defer { stop() }
+    q.sync { central = CBCentralManager(delegate: self, queue: q) }
+    try requireOwnership(result.poll(100) == true)
+  }
+
+  private func prove(_ c: Conn, _ access: Ownership) throws -> Data {
+    auth.clear()
+    defer { authTimeout = nil }
+    return try access.prove(send: { type, data, timeout in
+      authTimeout = timeout
+      try write(c, type == 0 ? Ble.ctrl : type == 5 ? Ble.secure : Ble.auth, [UInt8](data))
+    }, receive: { timeout in
+      guard let bytes = auth.poll(timeout) else { throw OwnershipError.denied }
+      return bytes
+    })
+  }
+
   private static func mono() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
   init(chunks: URL, undated: URL, mirrors: URL, sliceS: @escaping () -> Int, foreground: Bool = true, report: @escaping (String, [String: Any]) -> Void) {
@@ -345,6 +305,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   /// With a restore identifier: iOS keeps the connection (or the request for one) when it ends the app and relaunches
   /// it in the background for the recorder (AppDelegate starts the link again, centralManager(_:willRestoreState:)).
   func start() {
+    Ownership.migrate(prefs)
     q.sync { central = CBCentralManager(delegate: self, queue: q, options: [CBCentralManagerOptionRestoreIdentifierKey: BleLink.restoreId]) }
   }
 
@@ -363,6 +324,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       central?.delegate = nil
       central = nil
     }
+    if trial == nil { permit?.close() }
   }
 
   /// App entered or left foreground: stops any active away probe immediately when backgrounded.
@@ -397,29 +359,9 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         clearRepairProbe(connected: false)
         return "repairNotFound"
       }
-      if repairProbe.scanning { c.stopScan() }
-      stopRepairTimers()
-      _ = repairProbe.consumeCandidate()
-      repairCandidate = nil
-      repairPeripheral = nil
-      if let old = peripheral, old !== target {
-        old.delegate = nil
-        c.cancelPeripheralConnection(old)
-      }
-      peripheral = nil
-      conn = nil
-      staleNote = nil
-      pairingFailed = false
-      waiting = false
-      prefs.set(uuid.uuidString, forKey: "bleId")
-      prefs.set(true, forKey: "bindPending")
-      prefs.set(false, forKey: "bindForce")
-      prefs.removeObject(forKey: "bleKicked")
-      tag = Ble.tag(name)
-      Ble.log("repair \(name): \(oldId ?? "-") -> \(uuid.uuidString)")
-      DeviceLog.app(Ble.tag(name), "repair", "一键重新配对：切换到新蓝牙标识并开始配对",
-                    fields: ["from": oldId ?? NSNull(), "to": uuid.uuidString])
-      connect(target, auto: false)
+      guard target.identifier == uuid else { return "repairNotFound" }
+      clearRepairProbe(connected: false)
+      authorize(target, repair: true)
       return nil
     }
   }
@@ -552,15 +494,20 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     switch c.state {
     case .poweredOn:
       if bluetoothOff { bluetoothOff = false; DeviceLog.app(DeviceLog.mine(), "bluetooth", "手机蓝牙开了", fields: ["on": true]) }
-      if let p = peripheral, p.state == .connected { begin(p) }  // restored, connected
-      else if let p = peripheral { connect(p, auto: true) }  // restored while waiting for it: the request again
-      else { find() }
+      for p in restored { p.delegate = nil; c.cancelPeripheralConnection(p) }
+      restored = []
+      if let trial {
+        guard let a = permit, let id = UUID(uuidString: a.address),
+              let p = c.retrievePeripherals(withIdentifiers: [id]).first else { trial.put(false); return }
+        connect(p, auto: false)
+      } else { find() }
     case .poweredOff, .resetting:  // the link goes without a callback: said here
       if !bluetoothOff {
         bluetoothOff = true
         DeviceLog.app(DeviceLog.mine(), "bluetooth", "手机蓝牙关了" + (conn != nil ? "，连接随之断开" : ""), level: "warn", fields: ["on": false])
       }
       clearRepairProbe(connected: false)
+      permit?.close()
       conn = nil
       abort()
       peripheral = nil
@@ -575,18 +522,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   /// The app relaunched in the background for the recorder: what iOS kept for it. The launch's options never said so
   /// (no .bluetoothCentrals in 13 background launches).
   func centralManager(_ c: CBCentralManager, willRestoreState dict: [String: Any]) {
-    let p = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?.first
-    Ble.log("restored \(p.map { "\($0.identifier) state \($0.state.rawValue)" } ?? "nothing")")
-    let kept = switch p?.state {
-    case .connected?: "已连上录音设备"
-    case .connecting?: "连接请求还在等录音设备"
-    case nil: "没有录音设备的连接或请求"
-    default: "录音设备没有连着"
-    }
-    DeviceLog.app(tag ?? DeviceLog.mine(), "restore", "iOS 恢复蓝牙：\(kept)", fields: ["state": p.map { $0.state.rawValue } ?? NSNull()])
-    guard let p else { return }
-    p.delegate = self
-    peripheral = p
+    restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
+    for p in restored { p.delegate = nil }
   }
 
   /// The bound recorder by its identifier; scanning for it only when iOS does not know that one (anymore).
@@ -596,7 +533,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     if prefs.bool(forKey: "bleKicked") { state = ["code": "kicked"]; return }
     if let storedId = prefs.string(forKey: "bleId"), !storedId.isEmpty {
       if let id = UUID(uuidString: storedId), let p = c.retrievePeripherals(withIdentifiers: [id]).first {
-        return connect(p, auto: false)
+        return authorize(p)
       }
       // Stored bleId missed iOS's peripheral cache: run bounded recovery (reconnect original UUID if seen, or surface
       // a same-name unbound candidate for one-tap re-pair without silently overwriting bleId; fall back to away).
@@ -666,17 +603,55 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     advertisement = a[CBAdvertisementDataManufacturerDataKey] as? Data
     c.stopScan()
     Ble.log("found \(p.identifier) \(bound) rssi=\(rssi)")
-    prefs.set(p.identifier.uuidString, forKey: "bleId")
-    connect(p, auto: false)
+    authorize(p)
+  }
+
+  private func authorize(_ p: CBPeripheral, repair: Bool = false) {
+    guard on, !checking, conn == nil, !clearing, let name = prefs.string(forKey: "bleName") else { return }
+    checking = true
+    Thread.detachNewThread { [self] in
+      do {
+        let flags = try Ownership.scan(name, p.identifier.uuidString)
+        try requireOwnership(repair ? flags >= 0 && flags & 1 == 0 : flags < 0 || flags & 1 != 0)
+        let a = try Ownership(prefs, name, p.identifier.uuidString, flags, explicit: repair)
+        try a.open(repair: repair)
+        q.async { [self] in
+          checking = false
+          guard on, a.valid, prefs.string(forKey: "bleName") == name,
+                repair ? repairForeground : prefs.string(forKey: "bleId") == a.address else { a.close(); return }
+          permit = a
+          connect(p, auto: false)
+        }
+      } catch {
+        q.async { [self] in
+          checking = false
+          guard on, conn == nil else { return }
+          peripheral = nil; state = awayState
+          syncRepairProbe()
+          if !repair { q.asyncAfter(deadline: .now() + 20) { [self] in
+            if on && peripheral == nil && conn == nil && !repairProbe.scanning && repairCandidate == nil { find() }
+          } }
+        }
+      }
+    }
+  }
+
+  private func watch(_ p: CBPeripheral, _ a: Ownership) {
+    guard on, peripheral === p, permit === a else { return }
+    if !a.valid || (a.committed && trial == nil && !a.active) { central?.cancelPeripheralConnection(p); return }
+    q.asyncAfter(deadline: .now() + 1) { [weak self] in self?.watch(p, a) }
   }
 
   private func connect(_ p: CBPeripheral, auto: Bool) {
     guard on, let c = central, c.state == .poweredOn else { return }
+    guard let access = permit, access.valid && access.address == p.identifier.uuidString else { return }
+    disconnected = Inbox<Bool>()
     let away: [String: Any] = ["code": "away", "lastSeen": lastSeen ?? NSNull()]
     state = staleNote ?? (auto ? away : ["code": "connecting"])
     p.delegate = self
     peripheral = p
     c.connect(p)
+    watch(p, access)
     syncRepairProbe()
     // the request waits for the recorder as long as it takes: after a while, say where it is
     if !auto {
@@ -691,10 +666,13 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
   func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
     Ble.log("connected")
-    if p === peripheral {
-      clearRepairProbe(connected: true)
-      begin(p)
+    guard p === peripheral, permit?.valid == true else {
+      p.delegate = nil
+      c.cancelPeripheralConnection(p)
+      return
     }
+    clearRepairProbe(connected: true)
+    begin(p)
   }
 
   func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) { gone(p, error) }
@@ -704,6 +682,14 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   private func gone(_ p: CBPeripheral, _ error: Error?) {
     Ble.log("disconnected: \(error.map { "\($0)" } ?? "-")")
     guard p === peripheral else { return }  // an old link, already given up
+    disconnected.put(true)
+    if clearing { return }
+    if let trial {
+      if permit?.action != "claim" && permit?.action != "release" { trial.put(false) }
+      auth.put(Data()); abort(); return
+    }
+    permit?.close()
+    auth.put(Data())
     conn = nil  // its session ends at its next step
     abort()
     DeviceLog.disconnected(tag ?? p.identifier.uuidString, error?.localizedDescription, owner: prefs)
@@ -718,7 +704,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
           self.waiting = true
           DeviceLog.app(self.tag ?? p.identifier.uuidString, "waiting", "在等录音设备：连接请求已交给 iOS，录音设备一回到附近就连上")
         }
-        self.connect(p, auto: true)
+        self.peripheral = nil
+        self.authorize(p)
       }
     }
   }
@@ -730,7 +717,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   /// (no API for that) before it pairs again; asked of the person, tried again every 30 s (gone()).
   private func forgotten(_ p: CBPeripheral) {
     clearRepairProbe(connected: false)
-    if !prefs.bool(forKey: "bindPending") { return kicked(p, "peer removed pairing information") }
+    if permit?.explicit != true { return kicked(p, "peer removed pairing information") }
     staleNote = ["code": "stalePairing", "name": prefs.string(forKey: "bleName") ?? NSNull()]
     state = staleNote!
     pairingFailed = true
@@ -767,11 +754,14 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   }
 
   private func op(_ c: Conn, _ what: String, timeout: TimeInterval = 15, _ start: @escaping () -> Void) throws -> Data {
-    guard alive(c) else { throw Gone() }
+    guard alive(c), let access = permit, access.valid else { throw Gone() }
     let o = Op()
     pending = o
-    q.async(execute: start)
-    guard o.sem.wait(timeout: .now() + timeout) == .success else {
+    q.async { [self] in
+      guard alive(c), access.valid, pending === o else { abort(); return }
+      start()
+    }
+    guard o.sem.wait(timeout: .now() + min(authTimeout ?? timeout, access.left)) == .success else {
       q.sync { if pending === o { pending = nil } }  // a late callback must not complete the next operation
       throw Fail(description: "\(what) timed out")
     }
@@ -805,19 +795,23 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     _ = try op(c, "subscribe \(u)") { c.p.setNotifyValue(true, for: ch) }
   }
 
-  func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) { done(error) }
+  func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) { if conn?.p === p { done(error) } }
 
-  func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) { done(error) }
+  func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) { if conn?.p === p { done(error) } }
 
-  func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) { done(error) }
+  func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) { if conn?.p === p { done(error) } }
 
-  func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) { done(error) }
+  func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) { if conn?.p === p { done(error) } }
 
   func peripheral(_ p: CBPeripheral, didReadRSSI rssi: NSNumber, error: Error?) { done(error, Data([UInt8(bitPattern: rssi.int8Value)])) }
 
   /// Notifications (LIVE, CTRL, DATA) and read responses (the rest) come here alike, in the order they arrived.
   func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
+    guard conn?.p === p, permit?.valid == true else { return }
     let v = c.value ?? Data()
+    if c.uuid == Ble.auth { auth.put(error == nil ? v : Data()); return }
+    if c.uuid == Ble.secure { return }
+    if [Ble.live, Ble.data, Ble.ctrl].contains(c.uuid) && !authorized && !(clearing && c.uuid == Ble.ctrl) { return }
     switch c.uuid {
     case Ble.live:
       let b = [UInt8](v)
@@ -847,41 +841,61 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     defer { syncDoneKb = 0; syncTotalKb = 0; syncLiveKb = 0; one.unlock() }  // no link, no catch-up under way
     guard alive(p) else { return }
     DeviceLog.connecting()
-    let name = prefs.string(forKey: "bleName") ?? p.p.identifier.uuidString
-    let adding = prefs.bool(forKey: "bindPending")
+    guard let access = permit, access.valid else { return }
+    defer { trial?.put(false) }
+    let name = access.name, adding = access.explicit
     do {
       try step("services", "读取设备服务") {
         _ = try op(p, "services") { p.p.discoverServices([Ble.store, Ble.bas, Ble.dis]) }
         for s in q.sync(execute: { p.p.services ?? [] }) { _ = try op(p, "characteristics") { p.p.discoverCharacteristics(nil, for: s) } }
       }
-      tag = Ble.tag(name)
-      // the first encrypted read: iOS pairs here if it has no keys for the recorder (its dialog: up to the recorder's
-      // 30 s for an unencrypted link); a recorder that no longer knows this phone fails it
-      pairingFailed = adding  // set first: a pairing left alone ends with the recorder dropping the link (gone())
-      do {
-        _ = try step(adding ? "pairingDialog" : "encrypting", adding ? "正在配对：在弹出的对话框里点「配对」" : "正在建立加密连接") { try read(p, Ble.store, Ble.time, timeout: 40) }
-        staleNote = nil
-        pairingFailed = false
-      } catch {
-        Ble.log("first read: \(error)")
-        if BleLink.stale(error) {
-          return q.async {
-            guard self.alive(p) else { return }
-            self.forgotten(p.p)
-            self.central?.cancelPeripheralConnection(p.p)
+      guard let chars = q.sync(execute: { p.p.services?.first { $0.uuid == Ble.store }?.characteristics })
+      else { throw OwnershipError.denied }
+      let a = chars.first { $0.uuid == Ble.auth }, b = chars.first { $0.uuid == Ble.secure }
+      try access.discover(a != nil, b != nil)
+      if access.managed {
+        try requireOwnership(a?.properties.contains([.indicate, .write]) == true && b?.properties.contains(.write) == true)
+        try subscribe(p, Ble.auth)
+        try access.commit(prove(p, access))
+        if !access.committed { trial?.put(true); return }
+      } else {
+        // the first encrypted read: iOS pairs here if it has no keys for the recorder (its dialog: up to the recorder's
+        // 30 s for an unencrypted link); a recorder that no longer knows this phone fails it
+        pairingFailed = adding  // set first: a pairing left alone ends with the recorder dropping the link (gone())
+        do {
+          _ = try step(adding ? "pairingDialog" : "encrypting", adding ? "正在配对：在弹出的对话框里点「配对」" : "正在建立加密连接") { try read(p, Ble.store, Ble.time, timeout: 40) }
+          staleNote = nil
+          pairingFailed = false
+        } catch {
+          Ble.log("first read: \(error)")
+          if BleLink.stale(error) {
+            return q.async {
+              guard self.alive(p) else { return }
+              self.forgotten(p.p)
+              self.central?.cancelPeripheralConnection(p.p)
+            }
           }
-        }
-        if !adding, let e = error as? CBATTError, [.insufficientAuthentication, .insufficientEncryption].contains(e.code) {
-          return q.async {
-            guard self.alive(p) else { return }
-            self.kicked(p.p, "\(error)")  // no keys any more, and the person did not pair again in iOS's dialog
+          if !adding, let e = error as? CBATTError, [.insufficientAuthentication, .insufficientEncryption].contains(e.code) {
+            return q.async {
+              guard self.alive(p) else { return }
+              self.kicked(p.p, "\(error)")  // no keys any more, and the person did not pair again in iOS's dialog
+            }
           }
+          if adding {
+            q.sync { if self.alive(p) { self.state = ["code": "pairingFailed"] } }
+          }
+          throw error
         }
-        if adding {
-          q.sync { if self.alive(p) { self.state = ["code": "pairingFailed"] } }
-        }
-        throw error
+        try access.commit()
       }
+      try requireOwnership(alive(p) && access.valid)
+      if let trial {
+        if let identify { try requireOwnership(writeFind(p, UInt8(identify)) == nil) }
+        trial.put(true)
+        return
+      }
+      try access.select()
+      tag = Ble.tag(name)
       live.clear(); ctrl.clear(); data.clear()
       syncDoneKb = 0; syncTotalKb = 0; syncLiveKb = 0
       try subscribe(p, Ble.ctrl)  // replies to LIST/READ/DELETE/FORMAT
@@ -890,18 +904,8 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       var synced = try step("clock", "给设备对时") { try sync(p) }
       let st = try step("status", "读取设备状态") { try status(p, name, fresh: true) }
       Ble.log("status: boot \(st.boot) frame \(st.frame) mtu \(q.sync { p.p.maximumWriteValueLength(for: .withoutResponse) } + 3) \(hw)")
-      if adding {
-        if prefs.bool(forKey: "bindForce") {
-          try step("forgetOthers", "让录音设备忘掉其他手机") {
-            let r = try reply(p, [5], 0x85)  // FORGET: every phone but this one
-            Ble.log("forgot other phones: \(r.map { Ble.u32($0, 1) } ?? -1)")
-          }
-        }
-        prefs.removeObject(forKey: "bindPending")
-        prefs.removeObject(forKey: "bindForce")
-        Ble.log("bound \(name)")
-      }
-      let m = Mirror(mirrors.appendingPathComponent(Ble.tag(name)))
+      let m = Mirror(mirrors.appendingPathComponent(Ble.tag(name)).appendingPathComponent(access.generation))
+      m.floor = access.floor
       if try m.reused(boot: Int64(st.boot), frame: st.frame, at: st.at, out: chunks, undated: undated, tag: Ble.tag(name)) {
         Ble.log("boot \(st.boot) was counted before: the mirror's files and 'T' records of it dropped")
         DeviceLog.app(Ble.tag(name), "boot_reused", "开机号 \(st.boot) 以前用过：手机上这个开机号的旧 TIME 记录和文件状态作废，卡上的文件从头再取",
@@ -926,7 +930,12 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       // One loop for the link: LIVE as it comes, and one READ at a time alongside it for what the mirror lacks
       // (nextRead). LIVE waits only while the file it goes on in is READ (at connect, after a hole, at a new file):
       // a backlog of days no longer holds back what is said now
-      while alive(p) {
+      while alive(p) && !clearing {
+        try requireOwnership(access.active)
+        if access.due {
+          try access.next(clear: false)
+          try access.commit(access.managed ? prove(p, access) : nil)
+        }
         // a pool per pass: this thread lives as long as the link, and what Foundation autoreleases here (each pieces()'s
         // read of the live file) would stay until it ends: 3.4 GB and killed by iOS within hours on 10-06
         try autoreleasepool {
@@ -984,6 +993,14 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
       }
     } catch is Gone {
     } catch {
+      if !access.committed {
+        q.async { [self] in
+          guard alive(p) else { return }
+          state = ["code": "linkError", "detail": "permission_denied"]
+          central?.cancelPeripheralConnection(p.p)
+        }
+        return
+      }
       Ble.log("session: \(error)")
       q.async {
         guard self.alive(p) else { return }
@@ -1064,7 +1081,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     let t0 = Date()
     let sec = UInt8(max(0, min(60, seconds)))
     let target = prefs.string(forKey: "bleName") ?? tag
-    guard peripheral?.state == .connected else {
+    guard authorized && peripheral?.state == .connected else {
       if logNotConnected { Ble.logFind(path: "bound", target: target, seconds: Int(sec), ms: 0, error: "notConnected") }
       return "notConnected"
     }
@@ -1111,16 +1128,31 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   func matchesSession(_ id: String) -> Bool { conn?.sessionId == id && peripheral?.state == .connected }
 
   func forgetAll(_ expected: String?) -> Bool {
-    guard peripheral?.state == .connected, let bound = conn, expected == nil || expected == bound.sessionId else { return false }
-    let until = DispatchTime.now() + 20
-    let done = DispatchSemaphore(value: 0)
-    var ok = false
+    guard authorized, let access = permit, let bound = conn, expected == bound.sessionId else { return false }
+    let until = DispatchTime.now() + 5, done = Inbox<Bool>()
     jobs.put { [self] p, _ in
-      defer { done.signal() }
-      guard p === bound, DispatchTime.now() < until else { return }
-      ok = (try? write(p, Ble.ctrl, [5, 1])) != nil
+      guard p === bound, DispatchTime.now() < until else { done.put(false); return }
+      defer { q.async { [self] in central?.cancelPeripheralConnection(p.p) } }
+      do {
+        try access.next(clear: true)
+        clearing = true
+        if access.managed {
+          try access.commit(prove(p, access))
+        } else {
+          let start = Self.mono()
+          let ack = try reply(p, [5, 1], 0x85)
+          try requireOwnership(ack?.count == 5 && disconnected.poll(6) == true)
+          let state = try Ownership.scan(access.name, access.address, clear: true)
+          try requireOwnership(state >= 0 && state & 1 == 0 && Self.mono() - start <= 30)
+          try access.commit()
+        }
+        done.put(true)
+      } catch {
+        if clearing { access.uncertain() }
+        done.put(false)
+      }
     }
-    return done.wait(timeout: .now() + 20) == .success && ok
+    return done.poll(100) == true
   }
 
   private let commandLock = NSLock()
@@ -1130,6 +1162,7 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   // Called off the main thread. Serialize the write with card operations, but let
   // the session continue sending ACKs while this caller waits for the notification.
   func command(_ device: String, _ op: Int, _ payload: Data, _ expect: Bool, _ timeout: Int) -> (String?, Data?) {
+    guard authorized else { return ("permission_denied", nil) }
     guard (0x30...0x7F).contains(op) else { return ("opcode_forbidden", nil) }
     guard Store.allowedCommand(op, payload.count) else { return ("invalid_params", nil) }
     guard Ble.isFull(device) else { return ("device_not_supported", nil) }
@@ -1172,12 +1205,13 @@ final class BleLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
   // Run on the link loop, after ACK and endRead. Inspect and execute
   // independently so the user never holds up sync while reading a prompt.
   func boardAction(_ device: String, _ action: String, _ args: [String: Any]) -> [String: Any] {
+    guard authorized else { return ["error": "permission_denied"] }
     guard let bound = conn else { return ["error": "device_not_connected"] }
     let deadline = DispatchTime.now() + 15
     let done = Inbox<[String: Any]>()
     jobs.put { [self] p, m in
       func ready() -> Bool {
-        p === bound && self.alive(p) && self.state["code"] as? String == "connected" &&
+        self.authorized && p === bound && self.alive(p) && self.state["code"] as? String == "connected" &&
           Ble.isFull(device) && self.tag == device && self.prefs.string(forKey: "bleName") == device &&
           DispatchTime.now() < deadline
       }

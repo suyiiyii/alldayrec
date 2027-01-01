@@ -50,7 +50,24 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   @Shared private var phase: String?   // the scan that found the bean, for the connect steps' log
   private let notes = Inbox<[UInt8]?>()  // nil: the link is gone
   private let found = Inbox<(CBPeripheral, String)>()  // and how: scan, request
-  private var sync: BeanSync!
+  private var generation = ""
+  @Shared private var sync: BeanSync! = nil
+  @Shared private var access: Ownership? = nil
+  private var trialAccess: Ownership?
+  private let ready = DispatchSemaphore(value: 0)
+  func trial(_ a: Ownership) throws {
+    trialAccess = a
+    defer { stop() }
+    q.sync { central = CBCentralManager(delegate: self, queue: q) }
+    guard ready.wait(timeout: .now() + 5) == .success, let uuid = UUID(uuidString: a.address),
+          let p = q.sync(execute: { central?.retrievePeripherals(withIdentifiers: [uuid]).first })
+    else { throw OwnershipError.denied }
+    try connect(p, "scan")
+  }
+  private func checkAccess() throws {
+    guard on, let a = access, a.valid, !a.committed || a.active else { throw BeanSync.Gone() }
+    if a.committed && a.due { try a.next(clear: false); try a.commit() }
+  }
   /// Wi-Fi fast transfer asked for (Recorder's beanWifi, the device page): BeanSync's next pass takes it
   @Shared var wifiWanted = false { didSet { if wifiWanted { slowWake.signal() } } }
   /// Manual slow-BLE teardown reconnect asked for (Recorder's beanSlowReconnect): BeanSync's next pass takes it
@@ -67,7 +84,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   /// What the link does, as a code the app words (recorder_status.dart): the session's while one runs.
   var state: [String: Any] { inSession ? sync.state : linkState }
   /// The session is up (its key exchange and first reads done): recording or not.
-  var connected: Bool { inSession && ["beanIdle", "joining", "connected"].contains(sync.state["code"] as? String ?? "") }  // beanWifi: BLE is down
+  var connected: Bool { access?.active == true && inSession && ["beanIdle", "joining", "connected"].contains(sync.state["code"] as? String ?? "") }  // beanWifi: BLE is down
   var hw: [String: Any] { sync.hw.merging(sync.owed) { $1 }.merging(["name": name]) { $1 } }
   var bleSlow: [String: Any]? { sync.bleSlow }
   var wifiNote: [String: Any]? { sync.wifiNote }
@@ -97,8 +114,8 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     return "ok"
   }
 
-  init(chunks: URL, state: URL, sliceS: @escaping () -> Int, report: @escaping (String, [String: Any]) -> Void) {
-    name = Recorder.defaults.string(forKey: "bleName") ?? ""
+  init(chunks: URL, state: URL, sliceS: @escaping () -> Int, report: @escaping (String, [String: Any]) -> Void, candidate: String? = nil) {
+    name = candidate ?? Recorder.defaults.string(forKey: "bleName") ?? ""
     linkState = ["code": "scanning", "name": name]
     self.sliceS = sliceS; onReport = report
     super.init()
@@ -106,6 +123,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
 
   func start() {
+    Ownership.migrate(prefs)
     _ = BeanLink.path  // start the monitor now: one started on the first read still reports [] unsatisfied
     q.sync { central = CBCentralManager(delegate: self, queue: q, options: [CBCentralManagerOptionRestoreIdentifierKey: BeanLink.restoreId]) }
     Thread.detachNewThread { self.loop() }
@@ -168,6 +186,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
 
   func stop() {
     on = false
+    access?.close()
     slowWake.signal()
     DispatchQueue.main.async { [self] in observers.forEach { NotificationCenter.default.removeObserver($0) }; observers = [] }
     wifiDone()
@@ -218,6 +237,8 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
       scanTiming(["event": "session_again",
                   "reason": e.slowReconnect != nil ? "ble_slow_reconnect" : natural ? "natural_rollover" : "other_again"])
       if let plan = e.slowReconnect { waitForSlowReconnect(plan) }
+    } catch is OwnershipError {
+      if on { linkState = ["code": "linkError", "detail": "permission_denied"]; Thread.sleep(forTimeInterval: 5) }
     } catch is BeanSync.Gone {
       if !established && on { Thread.sleep(forTimeInterval: 5) }  // it never came up: results wait out 5 s
     } catch {
@@ -249,10 +270,6 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     let held = q.sync { () -> Bool in
       guard let c = central else { return false }
       let held = known.map { id in c.retrieveConnectedPeripherals(withServices: [BeanLink.service]).contains { $0.identifier == id } } ?? false
-      if let known, let p = c.retrievePeripherals(withIdentifiers: [known]).first {
-        waitFor = p
-        if p.state == .connected { found.put((p, "request")) } else { c.connect(p) }  // completed since the last round
-      }
       c.scanForPeripherals(withServices: [BeanLink.service], options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
       return held
     }
@@ -341,6 +358,22 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
 
   private func connect(_ p: CBPeripheral, _ path: String) throws {
+    let a: Ownership
+    if let trialAccess { a = trialAccess }
+    else {
+      let addr = p.identifier.uuidString
+      try requireOwnership(prefs.string(forKey: "bleId") == addr)
+      a = try Ownership(prefs, name, addr, Ownership.scan(name, addr))
+      try a.open()
+    }
+    try requireOwnership(on && a.valid)
+    access = a
+    defer { if trialAccess == nil { a.close() }; access = nil }
+    if generation != a.generation {
+      let path = owner.support.appendingPathComponent("bean").appendingPathComponent(name + "-" + a.generation + ".json")
+      sync = BeanSync(tag: name, stateFile: path, chunks: owner.chunks, io: self)
+      generation = a.generation
+    }
     var steps = ""
     func step<T>(_ code: String, _ what: String, _ block: () throws -> T) rethrows -> T {
       linkState = ["code": code]
@@ -368,7 +401,6 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
       }
     }
     established = true
-    prefs.set(p.identifier.uuidString, forKey: "bleId")  // when a scan has no manufacturer data, this finds it
     let s = try step("services", "读取设备服务") { () throws -> CBService in
       _ = try op("services") { p.discoverServices([BeanLink.service]) }
       guard let s = q.sync(execute: { p.services?.first { $0.uuid == BeanLink.service } }) else { throw Bean.Fail("no bean service") }
@@ -388,12 +420,16 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     }
     if mtu < 78 { throw Bean.Fail("MTU \(mtu): too small for the key exchange") }
     try step("services", "订阅通知") { if !q.sync(execute: { n.isNotifying }) { _ = try op("subscribe") { p.setNotifyValue(true, for: n) } } }
-    if prefs.bool(forKey: "bindPending") || prefs.object(forKey: "beanSince:\(name)") == nil {  // added now: its files from here on are this phone's
-      prefs.removeObject(forKey: "bindPending"); prefs.removeObject(forKey: "bindForce")
-      prefs.set(Recorder.now(), forKey: "beanSince:\(name)")
+    let k = a.generation.isEmpty ? "beanSince:" + name : "floor:" + a.generation
+    let since = (prefs.object(forKey: k) as? NSNumber)?.int64Value ?? Recorder.now()
+    try sync.session(since: since, steps: "\(steps)（MTU \(mtu)）") {
+      try a.commit()
+      if self.trialAccess != nil { return false }
+      try a.select()
+      self.prefs.set(since, forKey: "beanSince:" + self.name)
+      self.inSession = true
+      return true
     }
-    inSession = true
-    try sync.session(since: (prefs.object(forKey: "beanSince:\(name)") as? NSNumber)?.int64Value ?? 0, steps: "\(steps)（MTU \(mtu)）")
   }
 
   //
@@ -407,8 +443,11 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     guard on else { throw BeanSync.Gone() }
     let o = Op()
     pending = o
-    q.async(execute: start)
-    guard o.sem.wait(timeout: .now() + timeout) == .success else {
+    q.async { [self] in
+      guard on, access?.valid == true, pending === o else { abort(); return }
+      start()
+    }
+    guard o.sem.wait(timeout: .now() + min(access?.left ?? 0, timeout)) == .success else {
       q.sync { if pending === o { pending = nil } }  // a late callback must not complete the next operation
       throw Bean.Fail("\(what): no answer in \(Int(timeout)) s")
     }
@@ -430,6 +469,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
 
   /// To the bean's command characteristic only (never the OTA service), and only what BeanSync lets through.
   func send(_ frame: [UInt8]) throws {
+    try checkAccess()
     if let w = wifi { guard Bean.allowed(frame, sync.deletable, wifi: true) else { throw Bean.Fail("not sent: \(Bean.hex(frame))") }; return try w.send(frame) }
     guard Bean.allowed(frame, sync.deletable, stop: sync.stopping, pause: sync.pausing), frame.count <= mtu - 3 else { throw Bean.Fail("not sent: \(frame.count) B") }
     guard let p = peripheral, let ch = cmd else { throw BeanSync.Gone() }
@@ -437,8 +477,9 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
 
   func receive(_ ms: Int64) throws -> [UInt8]? {
+    try checkAccess()
     // Bluetooth off: no disconnect callback comes; unbound: this phone no longer connects to it
-    guard on, prefs.string(forKey: "bleName") == name else { throw BeanSync.Gone() }
+    guard on, trialAccess != nil || prefs.string(forKey: "bleName") == name else { throw BeanSync.Gone() }
     if let w = wifi { return try w.receive(ms) }
     guard poweredOn else { throw BeanSync.Gone() }
     guard let note = notes.poll(Double(ms) / 1000) else { return nil }
@@ -488,6 +529,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   func fastKept() -> BeanSync.Kept { FastTask.kept }
   func fastProgress(_ doneKb: Int64, _ totalKb: Int64) { FastTask.progress(doneKb, totalKb) }
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws {
+    try checkAccess()
     q.sync { wifiHeard = false }
     let w = BeanWifi(device: name, ssid: ssid, password: password)
     w.onStep = { [weak self] step, n in self?.sync.wifiAt(["step": step, "try": n]) }
@@ -496,6 +538,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   }
   func wifiLeave() { wifi?.close(); wifi = nil }
   func wifiReconnect() throws {
+    try checkAccess()
     guard let w = wifi else { throw BeanSync.Gone("no Wi-Fi socket") }
     try w.reconnect()
   }
@@ -516,7 +559,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     log("bean_wifi_ble", text, "warn", fields, nil)
   }
   func refused() -> Set<Int64> { Set((prefs.stringArray(forKey: "refused:\(name)") ?? []).compactMap { Int64($0) }) }
-  func coverage(_ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])? { sender?.coverage(name, since, until) }
+  func coverage(_ since: Int64, _ until: Int64) -> (bind: Int64, spans: [(Int64, Int64)])? { sender?.coverage(name, since, until).map { (max(access?.floor ?? 0, $0.0), $0.1) } }
   /// A Bluetooth headset shares the phone's radio (BluetoothHFP: AirPods in call mode), as may a call or a recording
   /// (category PlayAndRecord: this app's voice question too), and Wi-Fi; power, and whether the app is in front.
   func phoneState() -> [String: Any] {
@@ -542,6 +585,7 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     case .poweredOn:
       for p in restored where p.state != .disconnected { c.cancelPeripheralConnection(p) }  // a session starts afresh
       restored = []
+      ready.signal()
     case .poweredOff, .resetting:  // the link goes without a callback: the session ends at its next receive
       slowWake.signal()
       abort()
@@ -599,12 +643,12 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
     notes.put(nil)
   }
 
-  func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) { done(error) }
-  func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) { done(error) }
-  func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) { done(error) }
-  func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) { done(error) }
+  func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) { if p === peripheral { done(error) } }
+  func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) { if p === peripheral { done(error) } }
+  func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) { if p === peripheral { done(error) } }
+  func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) { if p === peripheral { done(error) } }
   func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
-    guard c.uuid == BeanLink.notify, let v = c.value else { return }
+    guard p === peripheral, access?.valid == true, c.uuid == BeanLink.notify, let v = c.value else { return }
     let t = ProcessInfo.processInfo.systemUptime
     if noted.last > 0 { noted.gap = max(noted.gap, t - noted.last) }
     noted.n += 1; noted.bytes += v.count; noted.last = t

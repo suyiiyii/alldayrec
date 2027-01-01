@@ -44,6 +44,10 @@ class RecorderService : Service() {
         private var activeService: RecorderService? = null
 
         /** Method-channel calls and service lifecycle transitions are serialized on the main thread. */
+        internal fun removeRecorder(ctx: android.content.Context) {
+            if (link != null || bean != null) activeService?.stopRecording(RecordingAccount.prefs(ctx), RecordingAccount.chunks(ctx))
+        }
+
         internal fun detach() {
             activeService?.retireAccount()
             talk = null
@@ -130,7 +134,7 @@ class RecorderService : Service() {
                 "micQuietMs" to slicer?.input?.quietMs, "error" to slicer?.error, "sent" to uploader?.sent, "note" to uploader?.note,
                 "pending" to q.size, "pendingBytes" to q.sumOf { it.length() }, "oldest" to q.firstOrNull()?.let(Uploader::startMs),
                 "interruptedAt" to if (interruptedAt > 0) interruptedAt else null, "link" to (l?.state ?: b?.state),
-                "connected" to (l?.state?.get("code") == "connected" || b?.connected == true), "tag" to slicer?.tag, "hw" to (l?.hw ?: b?.hw),
+                "connected" to (l?.authorized() == true && l.state["code"] == "connected" || b?.connected == true), "tag" to slicer?.tag, "hw" to (l?.hw ?: b?.hw),
                 "dfu" to Dfu.state, "dfuBusy" to Dfu.busy, "source" to (if (slicer == null) null else if (l != null || b != null) "ble" else "mic"), "wifiNote" to b?.wifiNote, "wifiStep" to b?.wifiStep, "lastSync" to l?.syncNote,
                 "syncDone" to (l?.syncDoneKb ?: b?.syncDoneKb), "syncTotal" to (l?.syncTotalKb ?: b?.syncTotalKb), "syncLive" to l?.syncLiveKb, "sync" to (l?.ledger ?: b?.ledger), "pausedUntil" to (l?.pausedUntil ?: b?.pausedUntil),
                 "listen" to link?.listening?.lines,
@@ -185,7 +189,6 @@ class RecorderService : Service() {
                 "services" -> s(R.string.link_services)
                 "clock" -> s(R.string.link_clock)
                 "status" -> s(R.string.link_status)
-                "forgetOthers" -> s(R.string.link_forget_others)
                 "joining" -> s(R.string.link_joining)
                 "connected" -> s(R.string.link_connected)
                 "encrypting" -> s(R.string.link_encrypting)
@@ -377,6 +380,7 @@ class RecorderService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        Ownership.migrate(RecordingAccount.prefs(this))
         activeService = this
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
             .createNotificationChannel(LiveSummaryNotificationPlanner.createSilentChannel(getString(R.string.recording_channel)))

@@ -143,6 +143,7 @@ class Coverage(val device: String, val bind: Long, val spans: List<LongArray>) {
 }
 
 class Mirror(private val dir: File) {
+    var floor = 0L
     companion object {
         const val LIST_MAX = 64
         /** How far one boot's 'T' records may disagree on when it began (epochMs - frames at the boot's rate,
@@ -317,7 +318,9 @@ class Mirror(private val dir: File) {
                 if (run.isNotEmpty()) {
                     val at = if (ts.isNullOrEmpty()) 0 else Store.at(ts, first)
                     val to = if (ts.isNullOrEmpty()) 0 else Store.at(ts, first + run.size)
-                    if (ts.isNullOrEmpty()) {
+                    if (floor > 0 && (at < floor || to <= at || to > System.currentTimeMillis() + 60000)) {
+                        if (!s.foreign) { s.foreign = true; save() }
+                    } else if (ts.isNullOrEmpty()) {
                         lost += run
                     } else if (s.closed && cover != null && to <= cover.bind) {
                         before += to - at

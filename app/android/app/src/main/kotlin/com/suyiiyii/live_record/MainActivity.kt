@@ -46,6 +46,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Ownership.migrate(RecordingAccount.prefs(this))
         // configureFlutterEngine can run again for an old task. Only a fresh
         // launch or an actual onNewIntent represents a new user action.
         if (isFreshLaunch(savedInstanceState != null, intent.flags)) {
@@ -86,7 +87,7 @@ class MainActivity : FlutterActivity() {
         "events" -> DeviceLog.tapped((a["after"] as? Number)?.toInt() ?: 0).let { (n, e) -> mapOf("next" to n, "events" to e) }
         "state" -> mapOf("bean" to BeanDebug.snapshot, "flags" to BeanDebug.flags(), "queued" to BeanDebug.queued(),
             "phone" to mapOf("vpn" to AndroidNet.vpn(this), "front" to RecorderService.foregroundApp))
-        "ask" -> if (RecorderService.bean == null) mapOf("error" to "notStarted") else {
+        "ask" -> if (RecorderService.bean?.connected != true) mapOf("error" to "permission_denied") else {
             @Suppress("UNCHECKED_CAST") BeanDebug.ask(a["ask"] as? Map<String, Any?> ?: emptyMap())
             mapOf("queued" to BeanDebug.queued())
         }
@@ -268,6 +269,9 @@ class MainActivity : FlutterActivity() {
                         allowGlancePoll = call.argument<Boolean>("pollTalk"),
                         hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
                     )
+                    Ownership.login(RecordingAccount.prefs(this), call.argument("ownershipBearer"))
+                    if (call.argument<String>("source") == "ble" && !Ownership.maySwitch(this))
+                        return@setMethodCallHandler result.error("permission_denied", null, null)
                     val i = RecordingAccount.intent(this)
                     for (k in listOf("device", "source")) i.putExtra(k, call.argument<String>(k))
                     for (k in listOf("foreground", "background", "screenOff")) i.putExtra(k, call.argument<Int>(k)!!)
@@ -316,6 +320,7 @@ class MainActivity : FlutterActivity() {
                             hasUploadToken = !call.argument<String>("uploadToken").isNullOrBlank(),
                         )
                     }
+                    Ownership.login(RecordingAccount.prefs(this), call.argument("ownershipBearer"))
                     result.success(null)
                 }
                 "status" -> RecordingAccount.chunks(this).let {
@@ -449,25 +454,30 @@ class MainActivity : FlutterActivity() {
                         }
                     }.start()
                 }
-                "bind" -> {  // the recorder the person chose: the link pairs with it next (force: it then forgets its other phones)
-                    val addr = call.argument<String>("address")!!
-                    val d = getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(addr)
-                    // an old bond the recorder may have forgotten; a bean is never paired (one paired with the vendor app stays as it is)
-                    if (d.bondState == BluetoothDevice.BOND_BONDED && !Bean.isBean(call.argument<String>("name"))) Ble.removeBond(d)
+                "bind", "verifySource", "release" -> {
                     val p = RecordingAccount.prefs(this)
-                    val newName = call.argument<String>("name")
-                    val prevName = p.getString("bleName", null)
-                    WidgetSourceGuard.setSource(p, "ble") {
-                        putString("bleName", newName)
-                        putString("bleAddress", addr)
-                        putBoolean("bindPending", true)
-                        putBoolean("bindForce", call.argument<Boolean>("force")!!)
-                        remove("bleKicked").remove("bleBoot").remove("bleModel").remove("bleFw")
-                        // the one bound before: its backlog no longer comes from here (Dart: releaseHold)
-                        prevName?.takeIf { it != newName }?.let { remove("hold:${Ble.tag(it)}") }
-                    }
-                    AllDayRecWidgetUpdater.syncNativeState(this, null)
-                    result.success(null)
+                    val add = call.method == "bind"
+                    val name = if (add) call.argument<String>("name") else p.getString("bleName", null)
+                    val address = if (add) call.argument<String>("address") else p.getString("bleAddress", null)
+                    val media = call.argument<String>("media")
+                    val scan = nearby
+                    if (name == null || address == null || call.argument<Boolean>("force") == true ||
+                        (add && (scan == null || call.argument<Boolean>("confirmed") != true)) ||
+                        (call.method == "release" && (name != call.argument<String>("device") || media == null)))
+                        return@setMethodCallHandler result.error("permission_denied", null, null)
+                    if (call.method == "verifySource" && (RecorderService.link?.authorized() == true || RecorderService.bean?.connected == true))
+                        return@setMethodCallHandler result.success(null)
+                    Thread {
+                        val ok = runCatching {
+                            check(p === RecordingAccount.prefs(this))
+                            Ownership.perform(this, name, address, scan = if (add) scan else null,
+                                media = if (call.method == "release") media else null, select = add)
+                        }.isSuccess
+                        runOnUiThread {
+                            if (ok && p === RecordingAccount.prefs(this)) result.success(null)
+                            else result.error("permission_denied", null, null)
+                        }
+                    }.start()
                 }
                 "commandLog" -> {
                     val fields = call.argument<Map<String, Any?>>("fields").orEmpty()
@@ -502,33 +512,31 @@ class MainActivity : FlutterActivity() {
                         runOnUiThread { result.success(response) }
                     }.start()
                 }
-                "unbind" -> {
-                    // Capture ownership before crossing threads, even if a different account binds the same board.
+                "unbind", "local_remove" -> {
                     val p = RecordingAccount.prefs(this)
                     val link = RecorderService.link
                     val session = RecordingAccount.epoch(this)
-                    val events = DeviceLog.channel()
+                    val name = p.getString("bleName", null)
+                    val clear = call.method == "unbind"
+                    val verified = link?.managedClear == true
+                    val expected = call.argument<String>("session")
+                    if (name == null || name != call.argument<String>("device") ||
+                        clear && (expected == null || link?.matchesSession(expected) != true || !link.authorized()))
+                        return@setMethodCallHandler result.error("permission_denied", null, null)
                     Thread {
-                        val addr = p.getString("bleAddress", null); val name = p.getString("bleName", null)
-                        val device = call.argument<String>("device")
-                        val expected = call.argument<String>("session")
-                        if ((device != null && name != device) || session != RecordingAccount.epoch(this) ||
-                            (expected != null && link?.matchesSession(expected) != true)) {
-                            runOnUiThread { result.error("cancelled", null, null) }
-                            return@Thread
+                        val ok = !clear || link?.forgetAll(expected) == true
+                        runOnUiThread {
+                            if (!ok || session != RecordingAccount.epoch(this) || name != p.getString("bleName", null))
+                                result.error(if (!ok) "uncertain" else "cancelled", null, null)
+                            else {
+                                Ownership.clearSelection()
+                                RecorderService.removeRecorder(this)
+                                WidgetSourceGuard.setSource(p, "mic") {
+                                    remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleModel").remove("bleFw")
+                                }
+                                if (clear) result.success(if (verified) "verified" else "legacy") else result.success(true)
+                            }
                         }
-                        // first: the link must not reconnect when the recorder drops it
-                        WidgetSourceGuard.setSource(p, "mic") {
-                            remove("bleName").remove("bleAddress").remove("bleBoot").remove("bleModel").remove("bleFw").remove("bindPending")
-                                .remove("bindForce").remove("bleKicked")
-                            name?.let { remove("hold:${Ble.tag(it)}").remove("wifiAt:${Ble.tag(it)}") }  // its backlog no longer comes from here, nor a fast transfer it was in
-                        }
-                        val forgot = link?.forgetAll(expected) ?: false
-                        name?.let { events.app(Ble.tag(it), "unbind", if (forgot) "解除绑定：录音设备忘掉了所有手机"
-                            else if (Bean.isBean(it)) "解除绑定：这台手机不再连这颗录音豆（豆子那边什么也不改）" else "解除绑定：录音设备没连上，只有这台手机忘掉了它") }
-                        if (session == RecordingAccount.epoch(this) && addr != null && BluetoothAdapter.checkBluetoothAddress(addr) && !Bean.isBean(name))
-                            Ble.removeBond(getSystemService(BluetoothManager::class.java).adapter.getRemoteDevice(addr))
-                        runOnUiThread { result.success(forgot) }
                     }.start()
                 }
                 "listen" -> {  // the recorder's sound played on this phone as it comes (Listen.kt), or not; off when the app leaves the front
@@ -625,6 +633,11 @@ class MainActivity : FlutterActivity() {
                 "source" -> {
                     val src = call.argument<String>("source")
                     if (src == "mic" || src == "ble") {
+                        if (src == "ble" && !Ownership.maySwitch(this)) {
+                            if (call.argument<Boolean>("restore") == true) return@setMethodCallHandler result.success(null)
+                            return@setMethodCallHandler result.error("permission_denied", null, null)
+                        }
+                        Ownership.clearSelection()
                         WidgetSourceGuard.setSource(RecordingAccount.prefs(this), src)
                         AllDayRecWidgetUpdater.syncNativeState(this, null)
                     }
@@ -636,6 +649,8 @@ class MainActivity : FlutterActivity() {
                     pendingDeepLink = null
                     result.success(link)
                 }
+                "prepareDfu" -> if (RecorderService.link?.prepareDfu() == true) result.success(null)
+                    else result.error("permission_denied", null, null)
                 "dfu" -> {  // a package from the server for `model`: only onto a recorder that said it is that model
                     val p = RecordingAccount.prefs(this)
                     val addr = p.getString("bleAddress", null); val model = p.getString("bleModel", null)
@@ -649,6 +664,7 @@ class MainActivity : FlutterActivity() {
                                          call.argument<Int>("battery"), call.argument<Int>("mv"), call.argument<String>("charge"),
                                          allowLowBattery)
                     if (no != null) result.error(no["code"] as String, null, no)
+                    else if (!Ownership.takeDfu()) result.error("permission_denied", null, null)
                     else {  // refusal() checked both
                         val f = File(cacheDir, "$model.zip").apply { writeBytes(zip) }
                         val events = DeviceLog.channel()

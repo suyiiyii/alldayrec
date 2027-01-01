@@ -32,6 +32,7 @@ extension Dfu {
     busy = false
     endedAt = Recorder.now()
     run = nil
+    Ownership.finishDfu()
     Recorder.relink()
     if #available(iOS 17.0, *) { Glance.requestTick(urgent: true) }
   }

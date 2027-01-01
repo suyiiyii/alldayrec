@@ -22,7 +22,6 @@
     <string name="link_services">读取设备服务</string>
     <string name="link_clock">给设备对时</string>
     <string name="link_status">读取设备状态</string>
-    <string name="link_forget_others">让录音设备忘掉其他手机</string>
     <string name="link_joining">正在接上实时</string>
     <string name="link_connected">已连接 · 实时上传</string>
     <string name="link_encrypting">正在建立加密连接</string>
