@@ -240,6 +240,18 @@ static void off(void)
     lr_power_off(park);
 }
 
+void lr_switch_idle_off(void)
+{
+    if (is_off) {
+        return;
+    }
+    lr_find_stop();
+    is_off = true;
+    lr_power_stop();
+    key_off = KEY_OFF;
+    restart(false, LR_SWITCH_RESTART);
+}
+
 /* Recording poll (every 50 ms) */
 static void poll(struct k_work *w)
 {
@@ -268,10 +280,12 @@ static void poll(struct k_work *w)
                 key_off = KEY_OFF;
                 restart(false, LR_SWITCH_RESTART);
             } else if (was_short) {
+                lr_power_reset_pairing_idle();
                 lr_adv_boost(LR_ADV_WAKE_BOOST_MS);
                 cue_status();
             }
         } else {
+            lr_power_reset_pairing_idle();
             if (!key.down && lr_find_active()) {
                 lr_find_stop();
                 key_find_muted = true;
@@ -303,6 +317,7 @@ static void poll(struct k_work *w)
 #else
     int e = lr_key_step(&key, on());
     if (e == LR_KEY_SHORT) {
+        lr_power_reset_pairing_idle();
         if (lr_find_active()) {
             lr_find_stop();
         } else {

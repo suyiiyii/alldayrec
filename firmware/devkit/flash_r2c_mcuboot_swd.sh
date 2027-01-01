@@ -23,7 +23,7 @@ if [ -z "$TOOL" ]; then
 fi
 P=${SWD_PROBE:-}
 case "$TOOL" in
-pyocd)    run() { pyocd commander -W ${P:+-u "$P"} -t nrf52840 --no-config -O resume_on_disconnect=false -O chip_erase=sector \
+pyocd)    run() { pyocd commander -W ${P:+-u "$P"} -t nrf52840 --no-config -O chip_erase=sector \
                     -O auto_unlock=false "$@" </dev/null; } ;;
 nrfjprog) run() { nrfjprog -f NRF52 ${P:+-s "$P"} "$@" </dev/null; } ;;
 probe-rs) run() { local c=$1; shift; probe-rs "$c" --non-interactive --chip nRF52840_xxAA ${P:+--probe "$P"} "$@" </dev/null; } ;;
@@ -34,7 +34,7 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 
 word() {  # one 32-bit word, 8 hex digits; none: what the tool said
   case $TOOL in
-  pyocd)    run --connect attach -c "read32 $1" ;;
+  pyocd)    run --connect attach -O resume_on_disconnect=true -c "read32 $1" ;;
   nrfjprog) run --memrd "$1" --n 4 ;;
   probe-rs) run read b32 "$1" 1 ;;
   esac >"$T/out" 2>&1 || true
@@ -130,11 +130,11 @@ rc=0; check || rc=$?
 echo "erasing and writing 1 MB, ~1 min: leave the wires alone"
 # a reset and halt first: a running MCUboot has write-protected itself until the next reset
 case $TOOL in
-pyocd)    run --connect halt -c "reset halt" -c "load $T/full.hex" -c "savemem 0 0x100000 $T/back.bin"
+pyocd)    run --connect halt -O resume_on_disconnect=false -c "reset halt" -c "load $T/full.hex" -c "savemem 0 0x100000 $T/back.bin"
           cmp "$T/full.bin" "$T/back.bin" || { echo "VERIFY FAILED: flash again before the board is used" >&2; exit 1; }
-          run --connect attach -c reset ;;
+          run --connect attach -O resume_on_disconnect=true -c reset ;;
 nrfjprog) run --halt; run --program "$T/full.hex" --sectorerase --verify; run --reset ;;
 probe-rs) run download --binary-format hex --verify --disable-progressbars "$T/full.hex"; run reset ;;
 esac
-echo "done, read back and the same. Take the probe off and the power away once (debug mode draws more current), then:
+echo "done, read back and the same. Take the probe off (pyocd releases debug mode on disconnect; with nrfjprog/probe-rs, power-cycle once if debug mode stays on), then:
   uv run --no-project --with bleak python lr_smp.py state --name LR-R2C-XXXX"

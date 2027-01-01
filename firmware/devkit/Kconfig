@@ -259,6 +259,14 @@ config LR_SWITCH_KEY_OFF_MV
     help
         "LR_PARK's reason: one LR-N4 sent to System OFF at 3.28 V never came back. 3.6 V is the park's battery-back mark (LR_PARK_UP_MV): a cell rested after the 3.3 V cut reads 3.35-3.45 V."
 
+config LR_PAIRING_IDLE_OFF_MIN
+    int "On battery in pairing mode (ready, unbound, no BLE connection), power off after this many idle minutes (lr_power.c); 0: never"
+    depends on LR_TENANT_AUTH && LR_SWITCH_KEY
+    range 0 1440
+    default 30
+    help
+        "Auto-off after idle in pairing mode (UNBOUND or REBIND_PENDING, not WIPING) so an unclaimed board does not drain its cell; wake with SW1 long press or USB."
+
 config LR_SWITCH_OPEN_ON
     bool "The switch open = on, closed to GND = off (LR-N4 as built, its lever away from USB = on): lr_switch.c"
     depends on LR_SWITCH

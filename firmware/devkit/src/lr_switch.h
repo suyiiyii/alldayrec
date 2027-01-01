@@ -96,5 +96,7 @@ void lr_switch_arm(void);
 bool lr_switch_read(void);
 /* Execute deferred 10 s bond clear if requested while stopped on USB (no-op otherwise) */
 void lr_switch_finish_unpair(void);
+/* Auto power off from idle pairing mode: reuses the key-off shutdown sequence (System OFF / park, wake on SW1 or USB). */
+void lr_switch_idle_off(void);
 
 #endif
