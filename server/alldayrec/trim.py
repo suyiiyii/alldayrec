@@ -72,7 +72,7 @@ TRIM_PAD_S = float(os.environ.get("TRIM_PAD_S", "10"))
 TRIM_VAD = float(os.environ.get("TRIM_VAD", "0.1"))
 TRIM_PURGE_AFTER_H = float(os.environ.get("TRIM_PURGE_AFTER_H", "24"))  # purge: no original deleted sooner after its trim
 PURGE_AFTER_MIN_H = 24  # TRIM_PURGE_AFTER_H is never less: purge refuses to run
-HOUR = re.compile(r"(s3:)?chunks/[^/]+/\d{4}-\d\d-\d\d/\d\d\.\w+")  # an hour file: not an import (<HH>.<start>.<size>.<ext>), not a trim's copy
+HOUR = re.compile(r"(?:(?:s3|cold):)?chunks/[^/]+/\d{4}-\d\d-\d\d/\d\d(?:\.g\d+)?\.\w+")  # an hour file: not an import (<HH>.<start>.<size>.<ext>), not a trim's copy
 
 
 def copy_of(path: str) -> str:
@@ -126,12 +126,12 @@ def reason(c, h: dict, now_ms: int, done: set, finalized: dict) -> str | None:
     if c.execute("SELECT 1 FROM late_spans WHERE device = ? AND status NOT IN ('done', 'failed') AND start_ms < ? AND end_ms > ?",
                  (h["device"], h["hi"], h["lo"])).fetchone():
         return "late span open"
-    r = seal.row(path.removeprefix("s3:"))
-    if path.startswith("s3:"):
-        if r is None or r["state"] != "sealed" or r["intent"] or r["late_bytes"]:
+    r = seal.row(seal.logical_path(path))
+    if store.is_remote(path):
+        if r is None or r["state"] != "sealed" or r["intent"] or r["late_bytes"] or (r["obj_path"] or r["path"]) != store.strip_remote(path):
             return "being merged"
     elif r is not None:
-        return "being sealed"  # STORAGE=s3, a late piece into a local hour: it is on its way into an object
+        return "being sealed"  # STORAGE=s3|dir, a late piece into a local hour: it is on its way into cold storage
     return None
 
 
@@ -181,11 +181,11 @@ def plan(vads: dict, now_ms: int, allow_unscened=False) -> list[dict]:
 
 
 def source(path: str):
-    """The original's bytes as a file (an object downloaded and checked against what was sealed), its size and SHA-256."""
+    """The original's bytes as a file (a remote copy downloaded and checked against what was sealed), its size and SHA-256."""
     f = tempfile.TemporaryFile()
-    if path.startswith("s3:"):
-        r = seal.row(path.removeprefix("s3:"))
-        store.s3().download(path, f)
+    if store.is_remote(path):
+        r = seal.row(seal.logical_path(path))
+        store.of(path).download(path, f)
         size = f.tell()
         if (size, store.file_sha(f, size)) != (r["size"], r["sha256"]):
             raise store.Unreachable(f"{path}: the object is not the one sealed")
@@ -198,14 +198,21 @@ def source(path: str):
 
 
 def write_copy(to: str, f, size: int, sha: str):
-    """The copy at `to`, checked: a file on disk (written beside it, fsync'd and renamed over it), or an object with
+    """The copy at `to`, checked: a file on disk (written beside it, fsync'd and renamed over it), or a cold copy with
     that SHA-256. One a crash left (no row points at it: its trim never committed) is replaced."""
-    if to.startswith("s3:"):
+    if store.is_remote(to):
         it = {"size": size, "sha256": sha}
+        remote = store.of(to)
         try:
-            store.s3().write(to, f, sha)
+            remote.write(to, f, sha)
         except store.Conflict:
-            store.s3().write(to, f, sha, replaces=store.s3().head(to)[2])
+            if getattr(remote, "supports_etag", True):
+                remote.write(to, f, sha, replaces=remote.head(to)[2])
+            else:
+                if db.conn().execute("SELECT 1 FROM pieces WHERE path = ? LIMIT 1", (to,)).fetchone():
+                    raise
+                remote.delete(to)
+                remote.write(to, f, sha)
         if not seal.matches(to, it):
             raise store.Unreachable(f"{to}: the object does not match what was uploaded")
         return
@@ -224,9 +231,12 @@ def copy_ok(r) -> bool:
     c, want = r["copy"], (r["kept_size"], r["kept_sha256"])
     if not r["kept_size"]:
         return True
-    if c.startswith("s3:"):
-        got = store.s3().head(c)
-        return got is not None and got[:2] == want
+    if store.is_remote(c):
+        remote = store.of(c)
+        if getattr(remote, "supports_etag", True):
+            got = remote.head(c)
+            return got is not None and got[:2] == want
+        return remote.verify(c, want[0], want[1])
     try:
         with open(T().recordings / c, "rb") as h:
             size = h.seek(0, os.SEEK_END)
@@ -283,12 +293,13 @@ def apply_one(h: dict) -> bool:
         # nothing changed since the plan (BEGIN IMMEDIATE: no seal, merge or upload of another process meanwhile):
         # the same rows in it, and no seal or merge of it begun (an object's still the version read)
         rows = t.execute("SELECT * FROM pieces WHERE path = ? ORDER BY pos", (path,)).fetchall()
-        o = seal.row(path.removeprefix("s3:"))
+        o = seal.row(seal.logical_path(path))
         mine = t.execute("SELECT state FROM trims WHERE path = ?", (path,)).fetchone()
         if ([(r["device"], r["start_ms"], r["pos"], r["size"]) for r in rows] != [(r["device"], r["start_ms"], r["pos"], r["size"]) for r in h["rows"]]
                 or mine is None or mine[0] != "writing"
-                or (o is None or o["state"] != "sealed" or o["intent"] or o["late_bytes"] or (o["size"], o["sha256"]) != (size, sha)
-                    if path.startswith("s3:") else o is not None)):
+                or (o is None or o["state"] != "sealed" or o["intent"] or o["late_bytes"]
+                    or (o["obj_path"] or o["path"]) != store.strip_remote(path) or (o["size"], o["sha256"]) != (size, sha)
+                    if store.is_remote(path) else o is not None)):
             log.warning("trim: %s changed since it was planned: left for the next run", path)
             return False
         for pos, r in moves:
@@ -323,7 +334,7 @@ def leftovers():
         if db.conn().execute("SELECT 1 FROM pieces WHERE path = ? LIMIT 1", (r["copy"],)).fetchone():  # never: one transaction
             log.error("trim: %s: rows point at the copy of an abandoned trim: left", r["copy"])
             continue
-        for c in (r["copy"], *([] if r["copy"].startswith("s3:") else [r["copy"] + ".part"])):
+        for c in (r["copy"], *([] if store.is_remote(r["copy"]) else [r["copy"] + ".part"])):
             store.of(c).delete(c)
         with db.tx(durable=True) as t:
             t.execute("DELETE FROM trims WHERE path = ? AND state = 'abandoned'", (r["path"],))
@@ -353,20 +364,27 @@ def purge(now_ms: int, backup_ms: int | None, yes: bool = False) -> dict:
             log.info("trim: %s: would be deleted", path)
             n["to purge"] += 1
             continue
-        if path.startswith("s3:"):
-            key = path.removeprefix("s3:")
+        if store.is_remote(path):
+            key = seal.logical_path(path)
+            remote = store.of(path)
             if r["state"] == "trimmed":
                 with db.tx(durable=True) as t:  # no more merges into it: a late piece now starts a new hour file
                     o = seal.row(key)
-                    if o is not None and (o["state"] != "sealed" or o["intent"] or o["late_bytes"] or (o["size"], o["sha256"]) != (r["size"], r["sha256"])):
+                    if o is not None and (o["state"] != "sealed" or o["intent"] or o["late_bytes"]
+                                          or (o["obj_path"] or o["path"]) != store.strip_remote(path)
+                                          or (o["size"], o["sha256"]) != (r["size"], r["sha256"])):
                         log.warning("trim: %s kept: its object changed or is being merged", path)
                         n["kept"] += 1
                         continue
                     t.execute("DELETE FROM store_objects WHERE path = ?", (key,))
                     t.execute("UPDATE trims SET state = 'purging', backup = ? WHERE path = ?", (backup_ms, path))
-            got = store.s3().head(path)
-            if got is not None and got[:2] == (r["size"], r["sha256"]):  # not a new hour file sealed there since
-                store.s3().delete(path)
+            if getattr(remote, "supports_etag", True):
+                got = remote.head(path)
+                same_obj = got is not None and got[:2] == (r["size"], r["sha256"])
+            else:
+                same_obj = remote.verify(path, r["size"], r["sha256"])
+            if same_obj:  # not a new hour file sealed there since
+                remote.delete(path)
         else:
             f = T().recordings / path
             with store.deletion_lock(f) as exists:

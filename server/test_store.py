@@ -47,15 +47,26 @@ def test_s3_signs_the_host_it_sends(tmp_path):
 
 
 def test_store_impl_switch_and_missing_extra(tmp_path, monkeypatch):
-    """STORE_IMPL defaults to legacy, rejects unknown values, and fails clearly when opendal is selected without [storage]
-    (never silently falling back to legacy)."""
+    """STORE_IMPL defaults to opendal, supports legacy rollback, rejects unknown values, validates STORAGE=dir +
+    COLD_DIR mutual exclusion and mount marker, and fails clearly when opendal is missing."""
     import importlib.util
     import sys
     import pytest
 
-    assert store.STORE_IMPL == "legacy"
+    assert store.STORE_IMPL == "opendal"
     store.check()
 
+    # Legacy rollback remains selectable for STORAGE=s3
+    monkeypatch.setattr(store, "STORE_IMPL", "legacy")
+    monkeypatch.setattr(store, "STORAGE", "s3")
+    monkeypatch.delenv("COLD_DIR", raising=False)
+    monkeypatch.setattr(store, "_s3", None)
+    store.check()
+    for k, v in {"S3_ENDPOINT": "http://127.0.0.1:9000", "S3_BUCKET": "b", "S3_ACCESS_KEY": "ak", "S3_SECRET_KEY": "sk"}.items():
+        monkeypatch.setenv(k, v)
+    assert isinstance(store.s3(), store.S3)
+
+    # Unknown STORE_IMPL / STORAGE rejected
     monkeypatch.setattr(store, "STORE_IMPL", "bogus")
     monkeypatch.setattr(store, "_s3", None)
     with pytest.raises(SystemExit, match="STORE_IMPL"):
@@ -63,27 +74,86 @@ def test_store_impl_switch_and_missing_extra(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="STORE_IMPL"):
         store.s3()
 
-    # STORAGE=local does not require opendal even if STORE_IMPL=opendal is left in .env (server.py gates on seal.on())
+    monkeypatch.setattr(store, "STORE_IMPL", "opendal")
+    monkeypatch.setattr(store, "STORAGE", "bogus")
+    with pytest.raises(SystemExit, match="STORAGE"):
+        store.check()
+
+    # STORAGE=local does not enable sealing; STORAGE=s3 and STORAGE=dir do
     monkeypatch.setattr(store, "STORAGE", "local")
     assert not seal.on()
     monkeypatch.setattr(store, "STORAGE", "s3")
     assert seal.on()
+    monkeypatch.setattr(store, "STORAGE", "dir")
+    assert seal.on()
 
-    # Simulate missing opendal package regardless of whether [storage] is installed in this venv
+    # _default_storage: local when unset, dir when STORAGE omitted and COLD_DIR set, explicit local stays local
+    assert store._default_storage({}) == "local"
+    assert store._default_storage({"COLD_DIR": str(tmp_path)}) == "dir"
+    assert store._default_storage({"STORAGE": "local", "COLD_DIR": str(tmp_path)}) == "local"
+    assert store._default_storage({"STORAGE": "s3"}) == "s3"
+
+    # STORAGE=s3 and COLD_DIR are mutually exclusive
+    monkeypatch.setattr(store, "STORAGE", "s3")
+    monkeypatch.setenv("COLD_DIR", str(tmp_path))
+    with pytest.raises(SystemExit, match="mutually exclusive"):
+        store.check()
+
+    # STORAGE=dir validation: rejects legacy, empty COLD_DIR, missing dir, missing mount marker; passes with marker
+    monkeypatch.setattr(store, "STORAGE", "dir")
+    monkeypatch.setattr(store, "STORE_IMPL", "legacy")
+    with pytest.raises(SystemExit, match="STORE_IMPL=opendal"):
+        store.check()
+    monkeypatch.setattr(store, "STORE_IMPL", "opendal")
+    monkeypatch.delenv("COLD_DIR", raising=False)
+    with pytest.raises(SystemExit, match="requires COLD_DIR"):
+        store.check()
+    missing_dir = tmp_path / "does-not-exist"
+    monkeypatch.setenv("COLD_DIR", str(missing_dir))
+    with pytest.raises(SystemExit, match="does not exist"):
+        store.check()
+    cold_dir = tmp_path / "cold"
+    cold_dir.mkdir()
+    monkeypatch.setenv("COLD_DIR", str(cold_dir))
+    with pytest.raises(SystemExit, match=r"\.alldayrec-cold"):
+        store.check()
+    assert not (cold_dir / store.COLD_MARKER).exists(), "check() must never auto-create the mount marker"
+    (cold_dir / store.COLD_MARKER).write_text("")
+    store.check()
+
+    # Simulate missing opendal package
+    monkeypatch.setattr(store, "STORAGE", "s3")
+    monkeypatch.delenv("COLD_DIR", raising=False)
     monkeypatch.setattr(store, "STORE_IMPL", "opendal")
     monkeypatch.setattr(store, "_s3", None)
     real_find_spec = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: None if name == "opendal" else real_find_spec(name, *a, **k))
-    with pytest.raises(SystemExit, match=r"\[storage\]"):
+    with pytest.raises(SystemExit, match="opendal"):
         store.check()
 
-    for k, v in {"S3_ENDPOINT": "http://127.0.0.1:9000", "S3_BUCKET": "b", "S3_ACCESS_KEY": "ak", "S3_SECRET_KEY": "sk"}.items():
-        monkeypatch.setenv(k, v)
     monkeypatch.setitem(sys.modules, "opendal", None)
     monkeypatch.delitem(sys.modules, "alldayrec.store_opendal", raising=False)
-    with pytest.raises(RuntimeError, match=r"\[storage\]"):
+    with pytest.raises(RuntimeError, match="opendal"):
         store.s3()
     assert store._s3 is None, "must not silently fall back to legacy S3"
+
+
+def test_local_keep_min_and_seal_idle_s_precedence():
+    """LOCAL_KEEP_MIN defaults to 10 min (600 s), honors legacy SEAL_IDLE_S when unset, wins when both are set,
+    and rejects invalid/negative values."""
+    import pytest
+
+    assert seal._resolve_seal_idle_s({}) == 600
+    assert seal._resolve_seal_idle_s({"LOCAL_KEEP_MIN": "", "SEAL_IDLE_S": ""}) == 600
+    assert seal._resolve_seal_idle_s({"LOCAL_KEEP_MIN": "10"}) == 600
+    assert seal._resolve_seal_idle_s({"LOCAL_KEEP_MIN": "0"}) == 0
+    assert seal._resolve_seal_idle_s({"LOCAL_KEEP_MIN": "10080"}) == 7 * 86400
+    assert seal._resolve_seal_idle_s({"SEAL_IDLE_S": "1200"}) == 1200
+    assert seal._resolve_seal_idle_s({"LOCAL_KEEP_MIN": "", "SEAL_IDLE_S": "1200"}) == 1200
+    assert seal._resolve_seal_idle_s({"LOCAL_KEEP_MIN": "15", "SEAL_IDLE_S": "1200"}) == 900
+    for bad in ({"LOCAL_KEEP_MIN": "-1"}, {"LOCAL_KEEP_MIN": "nan"}, {"LOCAL_KEEP_MIN": "inf"}, {"SEAL_IDLE_S": "-5"}):
+        with pytest.raises(ValueError):
+            seal._resolve_seal_idle_s(bad)
 
 
 def test_opendal_exception_mapping_complete(tmp_path, monkeypatch):

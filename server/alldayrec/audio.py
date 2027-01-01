@@ -779,7 +779,7 @@ def piece_file(p):
     with decoder_input() as source:
         try:
             copy(p, source)
-        except FileNotFoundError:
+        except (FileNotFoundError, store.MissingObject):
             if not (q := moved(p)):
                 raise
             source.seek(0)  # sealed or merged before or while it was copied: again from where its bytes are now
@@ -861,7 +861,7 @@ def gone(p) -> bool:
     audio reads as none, as where nothing was recorded, and the file is warned of once instead of failing every reader
     (the speaker loops retry every 5 minutes). Only for readers that can do without it (playback, voiceprints, listening):
     stream() holds on a missing file instead, since what it hands the pipeline is finalized for good."""
-    if p["path"].startswith("s3:") or store.of(p["path"]).exists(p["path"]) or moved(p):
+    if store.is_remote(p["path"]) or store.of(p["path"]).exists(p["path"]) or moved(p):
         return False  # an object is not looked for each read: one missing fails its read (store.Unreachable)
     f = T().recordings / p["path"]
     if f not in T().gone:
@@ -881,7 +881,7 @@ def read(p) -> bytes:
     """A pieces row's bytes, as uploaded."""
     try:
         return store.of(p["path"]).read(p["path"], p["pos"], p["size"])
-    except FileNotFoundError:
+    except (FileNotFoundError, store.MissingObject):
         if q := moved(p):
             return read(q)
         raise
@@ -1329,7 +1329,7 @@ def has_recording(conversation: dict, device: str | None) -> bool:
 def _conv_audio_window(ca, offset: int, count: int, apply_gain: bool = True) -> np.ndarray | None:
     """Decode [offset, offset+count) samples from a per-conversation sealed Opus object (local or s3:)."""
     path = ca["path"]
-    if not path.startswith("s3:") and not store.local().exists(path):
+    if not store.is_remote(path) and not store.local().exists(path):
         f = T().recordings / path
         if f not in T().gone:
             T().gone.add(f)
@@ -1384,7 +1384,7 @@ def delete_unreferenced_audio(path: str, *, forget_store_row: bool = True) -> bo
     For local files, acquires `_append` and the cross-process append lock and re-checks the DB
     so neither in-process `/api/chunks` uploads nor standalone `trim retention` processes can suffer a TOCTOU unlink race.
     """
-    if not path.startswith("s3:"):
+    if not store.is_remote(path):
         with _append:
             if _audio_path_still_used(path):
                 return False
@@ -1400,10 +1400,10 @@ def delete_unreferenced_audio(path: str, *, forget_store_row: bool = True) -> bo
             return True
     if _audio_path_still_used(path):
         return False
-    store.s3().delete(path)
+    store.of(path).delete(path)
     if forget_store_row:
         with db.tx(durable=True) as t:
-            t.execute("DELETE FROM store_objects WHERE path = ?", (path.removeprefix("s3:"),))
+            t.execute("DELETE FROM store_objects WHERE path = ?", (seal.logical_path(path),))
     return True
 
 

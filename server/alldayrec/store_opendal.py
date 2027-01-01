@@ -1,9 +1,15 @@
-"""OpenDAL-backed remote object store (STORE_IMPL=opendal, optional [storage] extra).
+"""OpenDAL-backed cold storage (STORE_IMPL=opendal for S3, and STORAGE=dir for mounted HDD/NAS directories).
 
-Drop-in replacement for store.S3 with identical key layout (S3_PREFIX<tenant id>/<path>), metadata
-(x-amz-meta-sha256), conditional writes (If-None-Match: * / If-Match: <etag>), metrics (store.timed),
-and error types (store.Conflict / store.Unreachable). Runs synchronously on the caller's thread
-(threads.MEDIA, seal.loop, trim).
+S3 (OpenDALStore): drop-in replacement for store.S3 with identical key layout (S3_PREFIX<tenant id>/<path>), metadata
+(x-amz-meta-sha256), conditional writes (If-None-Match: * / If-Match: <etag>), metrics (store.timed), and error types
+(store.Conflict / store.Unreachable).
+
+Cold directory (OpenDALDirStore, STORAGE=dir + COLD_DIR): Apache OpenDAL ``fs`` backend over a mounted HDD or NAS
+directory. Enforces a mount marker file (``.alldayrec-cold``) checked at startup and before every operation so an
+unmounted drive is never written through onto the root SSD. Writes without xattrs (checksums live in SQLite), uses
+``atomic_write_dir`` inside ``COLD_DIR`` (OpenDAL 0.48 fsyncs the temp file before atomic ``RENAME_NOREPLACE``), and
+explicitly fsyncs parent directories before returning. Late merges write new generation-tagged files instead of
+relying on ETag/``if_match``. Runs synchronously on the caller's thread (threads.MEDIA, seal.loop, trim).
 
 Known differences vs legacy store.S3:
 - Payload signing: OpenDAL's S3 backend sends ``x-amz-content-sha256: UNSIGNED-PAYLOAD`` instead of
@@ -38,8 +44,11 @@ import datetime as dt
 import errno
 import hashlib
 import ipaddress
+import logging
 import os
+import sys
 import time
+from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import urlsplit
 
@@ -47,6 +56,9 @@ import opendal
 from opendal import exceptions as oex
 
 from alldayrec import store
+
+log = logging.getLogger("live")
+_dir_sync_warned = False
 
 # opendal 0.48 exception classes all inherit directly from Exception (not Error, not OSError).
 # Map every one explicitly so none escape uncaught as HTTP 500.
@@ -129,6 +141,11 @@ def _is_transient_write_error(exc: Exception) -> bool:
 
 class OpenDALStore:
     """S3-compatible object store backed by Apache OpenDAL (opendal==0.48.0)."""
+
+    supports_etag = True
+
+    def check_ready(self):
+        return None
 
     def __init__(self, endpoint: str, bucket: str, access_key: str, secret_key: str,
                  region: str = "us-east-1", prefix: str = ""):
@@ -341,3 +358,256 @@ class OpenDALStore:
                 return
             except OPENDAL_ERRORS as e:
                 _raise_mapped("DELETE", k, e)
+
+
+_UNSUPPORTED_DIR_FSYNC = frozenset(
+    e for e in (errno.EINVAL, getattr(errno, "EOPNOTSUPP", None), getattr(errno, "ENOTSUP", None))
+    if e is not None
+)
+
+
+def _sync_cold_dirs(dirs: set[Path]):
+    """fsync parent directories after OpenDAL fs writes (OpenDAL 0.48 fsyncs the file fd, not parent dirs).
+    Tolerates filesystems (e.g. SMB/CIFS) that reject fsync on directory fds while surfacing real I/O errors."""
+    global _dir_sync_warned
+    if sys.platform == "win32":
+        return
+    for parent in dirs:
+        if not parent.is_dir():
+            continue
+        try:
+            store.sync_dirs({parent})
+        except OSError as e:
+            if e.errno in _UNSUPPORTED_DIR_FSYNC:
+                if not _dir_sync_warned:
+                    _dir_sync_warned = True
+                    log.warning("store: cold directory filesystem does not support directory fsync (%s): %s", parent, e)
+                continue
+            raise store.Unreachable(f"cold storage directory fsync failed: {parent}: {e}") from None
+
+
+class OpenDALDirStore:
+    """Mounted HDD / NAS cold directory store backed by Apache OpenDAL fs (opendal==0.48.0).
+
+    Never auto-creates the mount marker (.alldayrec-cold) and checks it before every operation so an
+    unmounted drive never falls through to an empty directory on the root SSD. Stores no xattrs
+    (checksums are persisted in SQLite) and refuses overwrites (if_not_exists=True); late merges write
+    new generation-tagged files and delete the old file only after SQLite switches over.
+    """
+
+    supports_etag = False
+
+    def __init__(self, root: str | Path, prefix: str = ""):
+        self.root = Path(root)
+        self.marker = self.root / store.COLD_MARKER
+        self.prefix = prefix.strip("/") + "/" if prefix.strip("/") else ""
+        self._tmp_dir = self.root / ".alldayrec-tmp"
+        self._op: opendal.Operator | None = None
+
+    def check_ready(self):
+        try:
+            ok = self.root.is_dir() and self.marker.is_file()
+        except OSError as e:
+            raise store.Unreachable(f"cold storage unreachable: {self.marker}: {type(e).__name__}: {e}") from None
+        if not ok:
+            raise store.Unreachable(f"cold storage marker missing (drive not mounted?): {self.marker}")
+
+    def _operator(self) -> opendal.Operator:
+        self.check_ready()
+        try:
+            self._tmp_dir.mkdir(exist_ok=True)
+        except OSError as e:
+            raise store.Unreachable(f"cold storage temp dir unreachable: {self._tmp_dir}: {e}") from None
+        if self._op is None:
+            try:
+                self._op = opendal.Operator.from_config({
+                    "scheme": "fs",
+                    "root": str(self.root),
+                    "atomic_write_dir": str(self._tmp_dir),
+                })
+            except OPENDAL_ERRORS as e:
+                _raise_mapped("INIT", str(self.root), e)
+        return self._op
+
+    def key(self, path: str) -> str:
+        return store._object_key(self.prefix, path, kv_key="cold_prefix")
+
+    def append(self, path, data):
+        raise NotImplementedError("cold files are written whole: an hour is appended to on local disk, then sealed")
+
+    def read(self, path: str, pos: int, size: int) -> bytes:
+        if size <= 0:
+            return b""
+        k = self.key(path)
+        with store.timed("read"):
+            op = self._operator()
+            try:
+                return op.read(k, offset=pos, limit=size)
+            except oex.RangeNotSatisfied:
+                return b""
+            except OPENDAL_ERRORS as e:
+                _raise_mapped("GET", k, e)
+            except OSError as e:
+                _raise_file_oserror("GET", k, e)
+
+    def download(self, path: str, out: BinaryIO):
+        """The whole cold file into out, in bounded reads."""
+        k = self.key(path)
+        with store.timed("read"):
+            op = self._operator()
+            try:
+                rf = op.open(k, "rb")
+            except OPENDAL_ERRORS as e:
+                _raise_mapped("GET", k, e)
+            except OSError as e:
+                _raise_file_oserror("GET", k, e)
+            failed = False
+            try:
+                while True:
+                    try:
+                        data = rf.read(store.COPY_BYTES)
+                    except OPENDAL_ERRORS as e:
+                        _raise_mapped("GET", k, e)
+                    except OSError as e:
+                        _raise_file_oserror("GET", k, e)
+                    if not data:
+                        break
+                    out.write(data)
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                try:
+                    rf.close()
+                except OPENDAL_ERRORS as e:
+                    if not failed:
+                        _raise_mapped("GET", k, e)
+                except OSError as e:
+                    if not failed:
+                        _raise_file_oserror("GET", k, e)
+        out.flush()
+
+    def write(self, path: str, data: bytes | BinaryIO, sha: str | None = None, replaces: str | None = None) -> None:
+        """Write path whole to the mounted cold directory without xattrs. Refuses overwrites (if_not_exists=True),
+        fsyncs file (via OpenDAL 0.48 atomic temp-file write) and parent directories, and verifies the mount marker
+        before and after writing."""
+        if replaces is not None:
+            raise store.Unreachable("cold directory storage does not support if_match/ETag overwrites")
+        if isinstance(data, bytes):
+            size = len(data)
+        else:
+            size = data.seek(0, os.SEEK_END)
+        if size > store.PUT_MAX:
+            raise OSError(errno.EFBIG, f"{path}: {size} bytes is over one PUT's {store.PUT_MAX} limit")
+        k = self.key(path)
+        with store.timed("write"):
+            op = self._operator()
+            target_fs = self.root / k
+            new_dirs = [d for d in (target_fs, *target_fs.parents) if self.root in d.parents and not d.exists()]
+            try:
+                if isinstance(data, bytes):
+                    op.write(k, data, if_not_exists=True)
+                else:
+                    wf = op.open(k, "wb", if_not_exists=True)
+                    failed = False
+                    try:
+                        for chunk in store.chunks(data, size):
+                            wf.write(chunk)
+                    except BaseException:
+                        failed = True
+                        raise
+                    finally:
+                        if not failed:
+                            wf.close()
+            except OPENDAL_ERRORS as e:
+                _raise_mapped("PUT", k, e)
+            except OSError as e:
+                if str(e) == "file ended early":
+                    raise
+                _raise_file_oserror("PUT", k, e)
+            _sync_cold_dirs({d.parent for d in new_dirs} | {target_fs.parent})
+            self.check_ready()
+        return None
+
+    def head(self, path: str) -> tuple[int, None, None] | None:
+        """(size, None, None) of the cold file, or None when absent (no xattrs, no ETag)."""
+        k = self.key(path)
+        with store.timed("head"):
+            op = self._operator()
+            try:
+                m = op.stat(k)
+            except oex.NotFound:
+                return None
+            except OPENDAL_ERRORS as e:
+                _raise_mapped("HEAD", k, e)
+            except OSError as e:
+                _raise_file_oserror("HEAD", k, e)
+        return (m.content_length, None, None)
+
+    def verify(self, path: str, size: int, sha256: str) -> bool:
+        """Verify that path exists in the mounted cold directory with exact byte length and SHA-256 content."""
+        k = self.key(path)
+        with store.timed("head"):
+            op = self._operator()
+            try:
+                m = op.stat(k)
+            except oex.NotFound:
+                return False
+            except OPENDAL_ERRORS as e:
+                _raise_mapped("HEAD", k, e)
+            except OSError as e:
+                _raise_file_oserror("HEAD", k, e)
+            if m.content_length != size:
+                return False
+            try:
+                rf = op.open(k, "rb")
+            except oex.NotFound:
+                return False
+            except OPENDAL_ERRORS as e:
+                _raise_mapped("GET", k, e)
+            except OSError as e:
+                _raise_file_oserror("GET", k, e)
+            h, total, failed = hashlib.sha256(), 0, False
+            try:
+                while True:
+                    try:
+                        chunk = rf.read(store.COPY_BYTES)
+                    except OPENDAL_ERRORS as e:
+                        _raise_mapped("GET", k, e)
+                    except OSError as e:
+                        _raise_file_oserror("GET", k, e)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    total += len(chunk)
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                try:
+                    rf.close()
+                except OPENDAL_ERRORS as e:
+                    if not failed:
+                        _raise_mapped("GET", k, e)
+                except OSError as e:
+                    if not failed:
+                        _raise_file_oserror("GET", k, e)
+            self.check_ready()
+        return total == size and h.hexdigest() == sha256
+
+    def exists(self, path: str) -> bool:
+        return self.head(path) is not None
+
+    def delete(self, path: str):
+        k = self.key(path)
+        with store.timed("delete"):
+            op = self._operator()
+            try:
+                op.delete(k)
+            except oex.NotFound:
+                return
+            except OPENDAL_ERRORS as e:
+                _raise_mapped("DELETE", k, e)
+            except OSError as e:
+                _raise_file_oserror("DELETE", k, e)
+            _sync_cold_dirs({(self.root / k).parent})

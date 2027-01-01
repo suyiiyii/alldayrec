@@ -41,7 +41,7 @@ def snapshot(store: str, recordings: str, device: str, a: str, b: str):
     paths = list(dict.fromkeys(p["path"] for p in pieces))
     for p in pieces:
         p["env"] = None  # the envelope is for the timeline page
-        p["path"] = p["path"].removeprefix("s3:")  # STORAGE=s3: a sealed hour, in the snapshot as the file it was
+        p["path"] = p["path"].removeprefix("s3:").removeprefix("cold:")  # STORAGE=s3|dir: sealed hour in snapshot as file
     people = [{"name": r["name"], "n": r["n"], "e": r["e"].hex()} for r in c.execute("SELECT * FROM people")]
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as t:
         def add(name: str, data: bytes):
@@ -53,20 +53,28 @@ def snapshot(store: str, recordings: str, device: str, a: str, b: str):
         if (vp := Path(store).parent / "owner-redimnet2.npz").exists():
             t.add(vp, "owner-redimnet2.npz")
         for path in paths:
-            if path.startswith("s3:"):
-                add(f"recordings/{path[3:]}", sealed(c, store, recordings, path))
+            if path.startswith(("s3:", "cold:")):
+                raw = path.removeprefix("s3:").removeprefix("cold:")
+                add(f"recordings/{raw}", sealed(c, store, recordings, path))
             else:
                 t.add(Path(recordings) / path, f"recordings/{path}")
 
 
 def sealed(c, store: str, recordings: str, path: str) -> bytes:
-    """An s3: row's object, whole (STORAGE=s3), from the store's own key prefix (kv s3_prefix) with S3_* as the
-    server has them."""
+    """An s3: or cold: row's object, whole (STORAGE=s3|dir), from the store's own key prefix."""
     from alldayrec import store as objects, tenant
 
-    tenant.enter(tenant.Tenant("snapshot", "", Path(store).parent, recordings, db=Path(store)))
-    prefix = json.loads(c.execute("SELECT value FROM kv WHERE key = 's3_prefix'").fetchone()[0])
+    t = tenant.Tenant("snapshot", "", Path(store).parent, recordings, db=Path(store))
+    tenant.enter(t)
     e = os.environ
+    if path.startswith("cold:"):
+        prefix = json.loads(c.execute("SELECT value FROM kv WHERE key = 'cold_prefix'").fetchone()[0])
+        t.cold_prefix = prefix
+        from alldayrec.store_opendal import OpenDALDirStore
+        buf = io.BytesIO()
+        OpenDALDirStore(e["COLD_DIR"]).download(path, buf)
+        return buf.getvalue()
+    prefix = json.loads(c.execute("SELECT value FROM kv WHERE key = 's3_prefix'").fetchone()[0])
     s3 = objects.S3(e["S3_ENDPOINT"], e["S3_BUCKET"], e["S3_ACCESS_KEY"], e["S3_SECRET_KEY"], e.get("S3_REGION", ""))
     return s3.request("GET", prefix + path.removeprefix("s3:"), (200,)).content
 
