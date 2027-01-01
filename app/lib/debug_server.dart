@@ -251,10 +251,11 @@ class DebugServer {
         return ask({'do': 'delete', 'file': number('file', need: true)});
       case 'POST /bean/unbind':
         final name = (await Recorder.recorder())['name'] as String?;
-        final forgot = await Recorder.unbind();
+        if (name == null || !name.startsWith('D3200-')) throw _Bad('permission_denied');
+        await Recorder.localRemove(name);
         await onUnbound?.call();
-        if (name != null) await releaseHold(name);
-        return {'unbound': name, 'recorderForgot': forgot};
+        await releaseHold(name);
+        return {'unbound': name, 'recorderForgot': false};
       case 'POST /flags':
         for (final MapEntry(:key, :value) in p.entries) {
           final ok = switch (key) {

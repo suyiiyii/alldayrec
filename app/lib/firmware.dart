@@ -417,6 +417,7 @@ Future<void> installFirmware(Map m, int? battery, int? mv, String? charge,
     battery = hw?['battery']; mv = hw?['mv']; charge = hw?['charge'];
   }
   // Both platform implementations independently check SHA-256, model and battery.
+  await _ch.invokeMethod('prepareDfu');
   await Recorder.withoutLink(() async {
     if (current != null && !await current()) throw PlatformException(code: 'cancelled');
     await _ch.invokeMethod('dfu', {

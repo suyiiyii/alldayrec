@@ -115,8 +115,8 @@
       "name": {}
     }
   },
-  "unbindLinkedBody": "录音设备会忘掉所有手机、停止录音（卡上的录音已取回）。这台手机改用手机麦克风。",
-  "unbindAwayBody": "录音设备不在附近：只在这台手机上解除，它自己还记着绑定、会继续录音。以后可以在添加时强制绑定。",
+  "unbindLinkedBody": "清除录音设备上所有手机的配对，录音仍留在设备上。",
+  "unbindAwayBody": "离线时可仅从本机移除。",
   "unbindIosForget": "iPhone 自己的配对记录 App 删不掉：之后到 设置 › 蓝牙 › {name} › 忽略此设备；以后要在这台 iPhone 上再绑定它，必须先忽略。",
   "@unbindIosForget": {
     "placeholders": {
@@ -139,7 +139,7 @@
   "notBound": "未绑定",
   "recorderUnboundHelp": "录音设备绑定到这台手机后开始录音：手机在附近时实时上传，不在时存进它的卡里，回来后在后台自动补传，实时上传照常。没绑定时它不录音，现在用的是手机麦克风。",
   "kickedChip": "配对已失效",
-  "kickedHelp": "配对已失效（设备可能被重置或被其他手机绑定），这台手机不再自动重连。要恢复连接，请重新添加（若被其他手机绑定，原来那台手机会被顶掉）。",
+  "kickedHelp": "配对已失效。这台手机不再自动重连。请核对归属后重新添加。",
   "kickedIosForget": "重新添加前，先到 iPhone 设置 › 蓝牙 › {name} › 忽略此设备。",
   "@kickedIosForget": {
     "placeholders": {
@@ -174,7 +174,7 @@
   "syncIdleHelp": "连上后自动取回离线录音",
   "deviceManagement": "设备管理",
   "unbindAfterSync": "正在取回卡上的录音，取完再解除",
-  "unbindSub": "录音设备停止录音，这台手机改用手机麦克风",
+  "unbindSub": "清除板端所有手机配对，保留录音和归属",
   "listenWaiting": "等录音设备的声音和对时……",
   "listenTime": "时间",
   "listenLevel": "电平",
@@ -390,8 +390,19 @@
       "name": {}
     }
   },
-  "bindForceBody": "它已经绑定了别的手机。绑定到这台手机后，原来的手机将无法再连接它。",
-  "forceBind": "强制绑定",
+  "pairConfirm": "请核对设备名。若已获认领授权，将认领这台设备。普通配对会保留其他手机，但名额已满时可能挤掉旧配对。",
+  "beanConfirm": "请核对录音豆名称。若已获授权，将认领这颗录音豆。不会更改厂商绑定。",
+  "sameName": "发现同名设备，请分开后重扫",
+  "ownershipDenied": "无法确认使用权限。请核对账号、设备归属和服务器版本。",
+  "localRemove": "仅从本机移除",
+  "localBody": "停止重连，保留配对、归属、录音和待传队列。",
+  "clearPending": "板端待确认",
+  "clearConfirmed": "板端已确认清除（兼容模式）",
+  "managedClear": "板端已确认清除",
+  "transferDevice": "转让设备",
+  "transferBody": "解除配对不会清除录音。未传数量可能未知。请先同步，继续表示放弃尚未同步的部分。停止采集后，须在可信管理端核实媒介无残留、无新写入、旧配对已处理。请选择已核实的处理方式。",
+  "mediaCleared": "已核实清空",
+  "mediaReplaced": "已核实更换",
   "allow": "允许",
   "bluetoothOff": "蓝牙没有打开：打开后这里会开始找录音设备",
   "permissions": "权限",
@@ -421,8 +432,8 @@
   "signalMid": "附近",
   "signalFar": "较远",
   "signalLost": "信号弱，暂时找不到",
-  "busyOtherPhone": "正连着其他手机：先在那台手机上解除绑定，或关掉它的蓝牙",
-  "boundOtherPhone": "已绑定其他手机",
+  "busyOtherPhone": "请先在原手机暂停重连",
+  "boundOtherPhone": "已有配对",
   "oldFirmware": "旧固件，状态未知",
   "bind": "绑定",
   "nearest": "最近",
@@ -708,7 +719,6 @@
   "linkServices": "读取设备服务",
   "linkClock": "给设备对时",
   "linkStatus": "读取设备状态",
-  "linkForgetOthers": "让录音设备忘掉其他手机",
   "linkJoining": "正在接上实时",
   "linkConnected": "已连接 · 实时上传",
   "linkBeanIdle": "录音豆已连上 · 没在录音",

@@ -52,6 +52,7 @@ class Recorder {
       'server': server,
       'token': effective,
       if (separated.isNotEmpty) 'uploadToken': separated,
+      if (separated.isNotEmpty && token.isNotEmpty) 'ownershipBearer': token,
       if (accountId != null && accountId.isNotEmpty) 'accountId': accountId,
       if (pollTalk != null) 'pollTalk': pollTalk && separated.isEmpty && (accountId == null || accountId.isEmpty),
       'device': device,
@@ -89,6 +90,7 @@ class Recorder {
       'server': server,
       'token': effective,
       if (separated.isNotEmpty) 'uploadToken': separated,
+      if (separated.isNotEmpty && token.isNotEmpty) 'ownershipBearer': token,
       if (accountId != null && accountId.isNotEmpty) 'accountId': accountId,
       if (pollTalk != null) 'pollTalk': pollTalk && separated.isEmpty && (accountId == null || accountId.isEmpty),
     });
@@ -114,9 +116,19 @@ class Recorder {
   static Future<String> version() async => (await _ch.invokeMethod('version')) as String;  // this build: 1.4.9+24
   // the BLE recorder: which one is bound, what it last said, how a firmware update goes (firmware.dart)
   static Future<Map> recorder() async => (await _ch.invokeMethod('recorder')) as Map;
-  /// Unbinding: true when the recorder was connected and forgot every phone, false when only this phone forgot it.
-  static Future<bool> unbind({String? device, String? session}) async =>
-      (await _ch.invokeMethod('unbind', {'device': ?device, 'session': ?session})) as bool;
+  static Future<void> verifySource() => _ch.invokeMethod('verifySource');
+  static Future<void> localRemove(String device) async {
+    await _ch.invokeMethod('local_remove', {'device': device});
+  }
+  static Future<void> release(String device, String media) async {
+    await _ch.invokeMethod('release', {'device': device, 'media': media});
+  }
+  /// Only a confirmed board clear removes the local selection too.
+  static Future<String> unbind({String? device, String? session}) async {
+    final mode = await _ch.invokeMethod('unbind', {'device': ?device, 'session': ?session});
+    if (mode != 'verified' && mode != 'legacy') throw PlatformException(code: 'uncertain');
+    return mode as String;
+  }
   static Future<Map> permissions() async => (await _ch.invokeMethod('permissions')) as Map;
   static Future<void> askPermission(String which) => _ch.invokeMethod('askPermission', {'which': which});
   /// Android: when Xiaomi's cleanup last force-stopped the app, told once; null when it has not since.
@@ -126,8 +138,8 @@ class Recorder {
   /// Trigger or stop the buzzer + dual-LED Find/Identify alert on a bound or nearby recorder (0: stop, 1..60 s).
   static Future<void> find({String? address, String? name, int seconds = 5}) =>
       _ch.invokeMethod('find', {'address': address, 'name': name, 'seconds': seconds});
-  static Future<void> bind(String name, String address, bool force) =>
-      _ch.invokeMethod('bind', {'name': name, 'address': address, 'force': force});
+  static Future<void> bind(String name, String address) =>
+      _ch.invokeMethod('bind', {'name': name, 'address': address, 'confirmed': true});
   static Future<void> repair(String name, String address) =>
       _ch.invokeMethod('repair', {'name': name, 'address': address});
   static Future<void> beanControl(String action, int seconds) =>
@@ -175,9 +187,9 @@ class Recorder {
 
   /// Immediately syncs the user's selected recording source (`'mic'` or `'ble'`) to native storage
   /// so widget start/stop buttons never act on a stale native source before BLE/mic starts.
-  static Future<void> setSource(String source) async {
+  static Future<void> setSource(String source, {bool restore = false}) async {
     try {
-      await _ch.invokeMethod<void>('source', {'source': source});
+      await _ch.invokeMethod<void>('source', {'source': source, if (restore) 'restore': true});
     } on MissingPluginException {
       // Older native host or unit test environment without explicit source sync.
     }

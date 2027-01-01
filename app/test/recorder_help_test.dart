@@ -174,7 +174,7 @@ void main() {
   // every state of the page, in both languages: no long text left on it, each "?" opens its sheet
   final states = <String, (Map, Map, List<String>)>{
     'unbound': ({}, {}, ['没绑定时它不录音']),
-    'taken by another phone': ({'name': 'LR-P3-TEST', 'model': 'LR-P3', 'kicked': true}, {}, ['原来那台手机会被顶掉']),
+    'taken by another phone': ({'name': 'LR-P3-TEST', 'model': 'LR-P3', 'kicked': true}, {}, ['请核对归属后重新添加']),
     'away': ({'name': 'LR-P3-TEST', 'model': 'LR-P3'}, {'running': true, 'connected': false, 'hw': {}}, ['录音设备开着就一直在录']),
     'fetching the card': ({'name': 'LR-P3-TEST', 'model': 'LR-P3'}, {'running': true, 'connected': true, 'hw': sd,
       'sync': {'phase': 'catching', 'done_kb': 1000, 'total_kb': 5000}}, ['服务端定稿先停在积压处']),

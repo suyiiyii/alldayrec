@@ -155,6 +155,7 @@ class NativeBridge {
         result = await commands.action(owner, args['command_id'], action, allowed, (commit) async {
           if (beanRequest) {
             final status = await snapshot();
+            if (status['link']?['detail'] == 'permission_denied') throw PlatformException(code: 'permission_denied');
             if (status['connected'] != true || status['hw']?['name'] == null) {
               throw PlatformException(code: 'device_not_connected');
             }

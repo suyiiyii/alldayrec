@@ -431,13 +431,13 @@ abstract class AppLocalizations {
   /// No description provided for @unbindLinkedBody.
   ///
   /// In zh, this message translates to:
-  /// **'录音设备会忘掉所有手机、停止录音（卡上的录音已取回）。这台手机改用手机麦克风。'**
+  /// **'清除录音设备上所有手机的配对，录音仍留在设备上。'**
   String get unbindLinkedBody;
 
   /// No description provided for @unbindAwayBody.
   ///
   /// In zh, this message translates to:
-  /// **'录音设备不在附近：只在这台手机上解除，它自己还记着绑定、会继续录音。以后可以在添加时强制绑定。'**
+  /// **'离线时可仅从本机移除。'**
   String get unbindAwayBody;
 
   /// No description provided for @unbindIosForget.
@@ -515,7 +515,7 @@ abstract class AppLocalizations {
   /// No description provided for @kickedHelp.
   ///
   /// In zh, this message translates to:
-  /// **'配对已失效（设备可能被重置或被其他手机绑定），这台手机不再自动重连。要恢复连接，请重新添加（若被其他手机绑定，原来那台手机会被顶掉）。'**
+  /// **'配对已失效。这台手机不再自动重连。请核对归属后重新添加。'**
   String get kickedHelp;
 
   /// No description provided for @kickedIosForget.
@@ -635,7 +635,7 @@ abstract class AppLocalizations {
   /// No description provided for @unbindSub.
   ///
   /// In zh, this message translates to:
-  /// **'录音设备停止录音，这台手机改用手机麦克风'**
+  /// **'清除板端所有手机配对，保留录音和归属'**
   String get unbindSub;
 
   /// No description provided for @listenWaiting.
@@ -1130,17 +1130,83 @@ abstract class AppLocalizations {
   /// **'绑定 {name}？'**
   String bindTitle(Object name);
 
-  /// No description provided for @bindForceBody.
+  /// No description provided for @pairConfirm.
   ///
   /// In zh, this message translates to:
-  /// **'它已经绑定了别的手机。绑定到这台手机后，原来的手机将无法再连接它。'**
-  String get bindForceBody;
+  /// **'请核对设备名。若已获认领授权，将认领这台设备。普通配对会保留其他手机，但名额已满时可能挤掉旧配对。'**
+  String get pairConfirm;
 
-  /// No description provided for @forceBind.
+  /// No description provided for @beanConfirm.
   ///
   /// In zh, this message translates to:
-  /// **'强制绑定'**
-  String get forceBind;
+  /// **'请核对录音豆名称。若已获授权，将认领这颗录音豆。不会更改厂商绑定。'**
+  String get beanConfirm;
+
+  /// No description provided for @sameName.
+  ///
+  /// In zh, this message translates to:
+  /// **'发现同名设备，请分开后重扫'**
+  String get sameName;
+
+  /// No description provided for @ownershipDenied.
+  ///
+  /// In zh, this message translates to:
+  /// **'无法确认使用权限。请核对账号、设备归属和服务器版本。'**
+  String get ownershipDenied;
+
+  /// No description provided for @localRemove.
+  ///
+  /// In zh, this message translates to:
+  /// **'仅从本机移除'**
+  String get localRemove;
+
+  /// No description provided for @localBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'停止重连，保留配对、归属、录音和待传队列。'**
+  String get localBody;
+
+  /// No description provided for @clearPending.
+  ///
+  /// In zh, this message translates to:
+  /// **'板端待确认'**
+  String get clearPending;
+
+  /// No description provided for @clearConfirmed.
+  ///
+  /// In zh, this message translates to:
+  /// **'板端已确认清除（兼容模式）'**
+  String get clearConfirmed;
+
+  /// No description provided for @managedClear.
+  ///
+  /// In zh, this message translates to:
+  /// **'板端已确认清除'**
+  String get managedClear;
+
+  /// No description provided for @transferDevice.
+  ///
+  /// In zh, this message translates to:
+  /// **'转让设备'**
+  String get transferDevice;
+
+  /// No description provided for @transferBody.
+  ///
+  /// In zh, this message translates to:
+  /// **'解除配对不会清除录音。未传数量可能未知。请先同步，继续表示放弃尚未同步的部分。停止采集后，须在可信管理端核实媒介无残留、无新写入、旧配对已处理。请选择已核实的处理方式。'**
+  String get transferBody;
+
+  /// No description provided for @mediaCleared.
+  ///
+  /// In zh, this message translates to:
+  /// **'已核实清空'**
+  String get mediaCleared;
+
+  /// No description provided for @mediaReplaced.
+  ///
+  /// In zh, this message translates to:
+  /// **'已核实更换'**
+  String get mediaReplaced;
 
   /// No description provided for @allow.
   ///
@@ -1289,13 +1355,13 @@ abstract class AppLocalizations {
   /// No description provided for @busyOtherPhone.
   ///
   /// In zh, this message translates to:
-  /// **'正连着其他手机：先在那台手机上解除绑定，或关掉它的蓝牙'**
+  /// **'请先在原手机暂停重连'**
   String get busyOtherPhone;
 
   /// No description provided for @boundOtherPhone.
   ///
   /// In zh, this message translates to:
-  /// **'已绑定其他手机'**
+  /// **'已有配对'**
   String get boundOtherPhone;
 
   /// No description provided for @oldFirmware.
@@ -2251,12 +2317,6 @@ abstract class AppLocalizations {
   /// In zh, this message translates to:
   /// **'读取设备状态'**
   String get linkStatus;
-
-  /// No description provided for @linkForgetOthers.
-  ///
-  /// In zh, this message translates to:
-  /// **'让录音设备忘掉其他手机'**
-  String get linkForgetOthers;
 
   /// No description provided for @linkJoining.
   ///

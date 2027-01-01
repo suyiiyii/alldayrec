@@ -180,6 +180,7 @@ void main() {
       'server': 'https://cloud.example.invalid',
       'token': 'up-1',
       'uploadToken': 'up-1',
+      'ownershipBearer': 'jwt-1',
     });
 
     await Recorder.start(

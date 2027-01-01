@@ -203,11 +203,10 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get unbindLinkedBody =>
-      'The recorder forgets every phone and stops recording (the audio on its card has been fetched). This phone switches to its own microphone.';
+      'Clear all phone pairings on the recorder. Audio remains on the device.';
 
   @override
-  String get unbindAwayBody =>
-      'The recorder is not nearby: only this phone lets go of it; the recorder still remembers the binding and keeps recording. You can force-bind it later when adding.';
+  String get unbindAwayBody => 'Offline, remove from this phone only.';
 
   @override
   String unbindIosForget(Object name) {
@@ -252,7 +251,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get kickedHelp =>
-      'Pairing lost (device may have been reset or bound to another phone), so this phone no longer reconnects automatically. Add it again to reconnect (if another phone bound it, that phone is pushed out).';
+      'Pairing is no longer valid. Automatic reconnection has stopped. Check ownership and add the device again.';
 
   @override
   String kickedIosForget(Object name) {
@@ -324,7 +323,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get unbindSub =>
-      'The recorder stops recording; this phone switches to its own microphone';
+      'Clear all phone pairings on the board. Keep recordings and ownership.';
 
   @override
   String get listenWaiting => 'Waiting for the recorder\'s sound and clock…';
@@ -629,11 +628,48 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get bindForceBody =>
-      'It is bound to another phone. Once bound to this phone, the other phone can no longer connect to it.';
+  String get pairConfirm =>
+      'Check the recorder name. If authorized, this will claim it. Pairing keeps other phones unless the pairing table is full.';
 
   @override
-  String get forceBind => 'Force bind';
+  String get beanConfirm =>
+      'Check the bean name. This claims it if authorized and leaves vendor pairing unchanged.';
+
+  @override
+  String get sameName => 'Duplicate name. Separate the devices and scan again.';
+
+  @override
+  String get ownershipDenied =>
+      'Cannot verify permission. Check the account, recorder ownership and server version.';
+
+  @override
+  String get localRemove => 'Remove from this phone';
+
+  @override
+  String get localBody =>
+      'Stop reconnecting. Keep pairing, ownership, recordings and pending uploads.';
+
+  @override
+  String get clearPending => 'Board clear pending verification';
+
+  @override
+  String get clearConfirmed => 'Pairings cleared on board (compatibility mode)';
+
+  @override
+  String get managedClear => 'Board confirmed pairing removal';
+
+  @override
+  String get transferDevice => 'Transfer recorder';
+
+  @override
+  String get transferBody =>
+      'Unpairing does not erase audio. The pending count may be unknown. Sync first or give up unsynced audio by continuing. Stop recording and verify no remaining audio, new writes or old pairings in the trusted admin tool. Select the verified media action.';
+
+  @override
+  String get mediaCleared => 'Verified empty';
+
+  @override
+  String get mediaReplaced => 'Verified replacement';
 
   @override
   String get allow => 'Allow';
@@ -715,11 +751,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get signalLost => 'Weak signal, not found for now';
 
   @override
-  String get busyOtherPhone =>
-      'Connected to another phone: unbind it there first, or turn that phone\'s Bluetooth off';
+  String get busyOtherPhone => 'Pause reconnection on the other phone first.';
 
   @override
-  String get boundOtherPhone => 'Bound to another phone';
+  String get boundOtherPhone => 'Previously paired';
 
   @override
   String get oldFirmware => 'Old firmware, state unknown';
@@ -1287,9 +1322,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get linkStatus => 'Reading the recorder\'s status';
-
-  @override
-  String get linkForgetOthers => 'Making the recorder forget other phones';
 
   @override
   String get linkJoining => 'Going live';
