@@ -3,6 +3,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:live_record/l10n/app_localizations.dart';
 import 'package:live_record/l10n/app_localizations_en.dart';
 import 'package:live_record/l10n/app_localizations_zh.dart';
@@ -18,6 +19,7 @@ void main() {
   late Map recorder, status;
 
   setUp(() {
+    SharedPreferences.setMockInitialValues({});
     listens = [];
     recorder = {'name': 'LR-R2C-TEST', 'model': 'LR-R2C'};
     status = {'running': true, 'connected': true, 'hw': r2c};
@@ -29,6 +31,8 @@ void main() {
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'), (call) async {
+      if (call.method == 'boardAction') return {};
+      if (call.method == 'deviceName') return 'phone';
       if (call.method == 'recorder') return recorder;
       if (call.method == 'status') return {...status, if (listens.lastOrNull == true) 'listen': []};
       if (call.method == 'listen') listens.add(call.arguments['on'] as bool);
@@ -163,7 +167,7 @@ void main() {
     await open(tester);
     await tester.tap(find.text('解除绑定'));
     await settle(tester);
-    expect(find.descendant(of: find.byType(AlertDialog), matching: find.textContaining('录音设备会忘掉所有手机、停止录音')), findsOneWidget);
+    expect(find.descendant(of: find.byType(AlertDialog), matching: find.textContaining('录音仍留在设备上')), findsOneWidget);
     await close(tester);
   });
 

@@ -120,8 +120,8 @@ bool isDfuBatteryTooLow({int? battery, int? mv, String? charge}) {
   return false;
 }
 
-Future<http.Response> _get(String path) async {
-  final s = await Settings.load();
+Future<http.Response> _get(String path, [Settings? account]) async {
+  final s = account ?? await Settings.load();
   return http.get(Uri.parse('${s.server}$path'), headers: {'Authorization': 'Bearer ${s.token}'}).timeout(const Duration(seconds: 60));
 }
 
@@ -233,16 +233,8 @@ class _FirmwarePageState extends State<FirmwarePage> {
     final allowLowBattery = action == DfuConfirmAction.forceLowBattery;
     setState(() { busy = true; note = l.downloadingFirmware; });
     try {
-      final res = await _get('/api/firmware/${m['model']}/${m['version']}.zip');
-      if (res.statusCode != 200) throw 'HTTP ${res.statusCode}';
+      await installFirmware(m, battery, mv, charge, allowLowBattery: allowLowBattery, unknownBoot: unknownBoot);
       note = null;
-      // the native side checks again: the model the recorder said it is, battery safety floor (unless explicitly overridden),
-      // and the package's sha256; version and battery go into the device log (DfuLog)
-      await Recorder.withoutLink(() => _ch.invokeMethod('dfu', {
-        'model': m['model'], 'zip': res.bodyBytes, 'sha256': m['sha256'], 'version': m['version'],
-        'battery': battery, 'mv': mv, 'charge': charge, 'allowLowBattery': allowLowBattery,
-        'unknownBootConfirmed': unknownBoot,
-      }));
     } on PlatformException catch (e) {
       if (mounted) note = platformText(context, e);
     } catch (e) {
@@ -388,4 +380,36 @@ class _FirmwarePageState extends State<FirmwarePage> {
       ),
     );
   }
+}
+
+Future<Map> boardFirmware(String model, String version, Settings account) async {
+  final res = await _get('/api/firmware?model=${Uri.encodeQueryComponent(model)}', account);
+  if (res.statusCode != 200) throw PlatformException(code: 'io_error');
+  final files = jsonDecode(utf8.decode(res.bodyBytes)) as List;
+  final match = files.whereType<Map>().where((v) => v['model'] == model && v['version'] == version).firstOrNull;
+  if (match == null || match['sha256'] is! String || !RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(match['sha256'])) {
+    throw PlatformException(code: 'invalid_params');
+  }
+  return match;
+}
+
+Future<void> installFirmware(Map m, int? battery, int? mv, String? charge,
+    {bool allowLowBattery = false, bool unknownBoot = false, Settings? account, Future<bool> Function()? current}) async {
+  final model = Uri.encodeComponent(m['model']), version = Uri.encodeComponent(m['version']);
+  final res = await _get('/api/firmware/$model/$version.zip', account);
+  if (res.statusCode != 200) throw PlatformException(code: 'io_error');
+  if (current != null) {
+    final hw = (await Recorder.status())['hw'] as Map?;
+    if (hw?['model'] != m['model'] || !await current()) throw PlatformException(code: 'cancelled');
+    battery = hw?['battery']; mv = hw?['mv']; charge = hw?['charge'];
+  }
+  // Both platform implementations independently check SHA-256, model and battery.
+  await Recorder.withoutLink(() async {
+    if (current != null && !await current()) throw PlatformException(code: 'cancelled');
+    await _ch.invokeMethod('dfu', {
+      'model': m['model'], 'zip': res.bodyBytes, 'sha256': m['sha256'], 'version': m['version'],
+      'battery': battery, 'mv': mv, 'charge': charge, 'allowLowBattery': allowLowBattery,
+      'unknownBootConfirmed': unknownBoot,
+    });
+  });
 }

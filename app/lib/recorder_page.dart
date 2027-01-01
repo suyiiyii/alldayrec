@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'action_prompt.dart';
 import 'add_recorder_page.dart';
 import 'find_recorders_page.dart';
 import 'firmware.dart';
@@ -18,8 +19,9 @@ import 'settings.dart';
 /// the firmware page (firmware.dart: versions, notes, the update), unbinding.
 class RecorderPage extends StatefulWidget {
   final Future<void> Function(String source) onSource;  // bound: 'ble'; unbound: back to 'mic'
+  final Settings? account;
   final VoidCallback? onDevices;  // the devices the server has audio of; null: its pages cannot show them alone
-  const RecorderPage({super.key, required this.onSource, this.onDevices});
+  const RecorderPage({super.key, required this.onSource, this.onDevices, this.account});
   @override
   State<RecorderPage> createState() => _RecorderPageState();
 }
@@ -171,28 +173,24 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     _load();
   }
 
-  /// A card with no file system formatted on the recorder: asked first (all on it is lost, its size), waited for
-  /// (tens of seconds, the dialog stays), then the new size or why not.
-  Future<void> _format(int kb) async {
+  Future<void> _format(String name, int kb, bool force) async {
     final l = AppLocalizations.of(context);
-    final ok = await showDialog<bool>(context: context, builder: (c) => AlertDialog(
-      title: Text(l.formatCardTitle),
-      content: Text(l.formatCardBody(sizeText(kb), kb >= 0x2000000 ? 'exFAT' : 'FAT32')),  // the board's choice: FAT32 up to 32 GB
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(c, false), child: Text(l.cancel)),
-        TextButton(onPressed: () => Navigator.pop(c, true), style: TextButton.styleFrom(foregroundColor: Theme.of(c).colorScheme.error),
-            child: Text(l.formatCardGo)),
-      ],
-    ));
-    if (ok != true || !mounted) return;
+    final Map facts;
+    try {
+      facts = await prepareBoardAction(context, name, 'format', () async => mounted && r['name'] == name, force: force, account: widget.account);
+    } on PlatformException catch (e) {
+      if (e.code != 'cancelled') _pauseDone(e);
+      return;
+    }
+    if (!mounted || facts['kb'] != kb || force != (facts['card'] == 'ok')) return;
     unawaited(showDialog(context: context, barrierDismissible: false, builder: (c) => PopScope(canPop: false, child: AlertDialog(
       content: Row(children: [const CircularProgressIndicator(), const SizedBox(width: 20), Expanded(child: Text(l.formatCardWait))]),
     ))));
     String text;
     try {
-      final err = await Recorder.formatCard(kb);
+      final err = (await Recorder.boardAction(name, 'format', facts))['status'] as int;
       await _load();
-      text = err == 0 ? l.formatCardDone(sizeText((st['hw'] as Map?)?['total_kb'] as num? ?? kb)) : formatFailText(l, err);
+      text = err == 0 ? l.formatCardDone(sizeText((st['hw'] as Map?)?['total_kb'] as num? ?? kb)) : err == -17 && force ? upgradeRequired(l) : formatFailText(l, err);
     } on PlatformException {
       text = l.formatFailNoAnswer;
     }
@@ -212,21 +210,22 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
 
   Future<void> _unbind(String name, bool linked, bool bean) async {
     final l = AppLocalizations.of(context);
-    final ok = await showDialog<bool>(context: context, builder: (c) => AlertDialog(
-      title: Text(l.unbindTitle(name)),
-      content: Text(bean ? l.beanUnbindBody : (linked ? l.unbindLinkedBody : l.unbindAwayBody) + (Platform.isIOS ? '\n\n${l.unbindIosForget(name)}' : '')),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(c, false), child: Text(l.cancel)),
-        TextButton(onPressed: () => Navigator.pop(c, true), child: Text(l.unbind)),
-      ],
-    ));
-    if (ok != true) return;
+    final Map facts;
+    try {
+      facts = await prepareBoardAction(context, name, 'unbind', () async => mounted && r['name'] == name,
+          account: widget.account, connected: linked, bean: bean, detail: bean ? l.beanUnbindBody :
+              [if (!linked) l.unbindAwayBody, if (Platform.isIOS) l.unbindIosForget(name)].join('\n'));
+    } on PlatformException catch (e) {
+      if (e.code != 'cancelled') _pauseDone(e);
+      return;
+    }
+    if (!mounted) return;
     // until it is all done, no adding: the page shows 添加录音设备 as soon as the binding is off the prefs, and a bind
     // started then lost its new bond to this unbind's late removeBond (10-05)
     setState(() => unbinding = true);
     try {
       await _call(() async {
-        await Recorder.unbind();
+        await Recorder.unbind(device: name, session: facts['session']);
         await widget.onSource('mic');
         await releaseHold(name);
       });
@@ -374,11 +373,11 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
                   if (linked) l.cardSize(sizeText(free), sizeText(total))]),
           ]),
         ),
-        if (linked && hw['card'] == 'blank' && (hw['card_kb'] as num? ?? 0) > 0)
+        if (live && !bean && const {'blank','ok'}.contains(hw['card']) && (hw['card_kb'] as num? ?? 0) > 0)
           Padding(
             padding: const EdgeInsets.only(top: 12),
             child: OutlinedButton.icon(
-                onPressed: () => _format((hw['card_kb'] as num).toInt()),
+                onPressed: () => _format(name, (hw['card_kb'] as num).toInt(), hw['card'] == 'ok'),
                 icon: const Icon(Icons.sd_card_alert_rounded), label: Text(l.formatCard),
                 style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48))),
           ),
@@ -530,10 +529,10 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
           ],
           ListTile(
             contentPadding: EdgeInsets.zero,
-            leading: Icon(Icons.link_off_rounded, color: fetching ? cs.outline : cs.error),
-            title: Text(l.unbind, style: TextStyle(color: fetching ? cs.outline : cs.error)),
-            subtitle: Text(bean ? (fetching ? l.beanUnbindAfterSync : l.beanUnbindSub) : fetching ? l.unbindAfterSync : l.unbindSub),
-            onTap: fetching ? null : () => _unbind(name, linked, bean),
+            leading: Icon(Icons.link_off_rounded, color: bean && fetching ? cs.outline : cs.error),
+            title: Text(l.unbind, style: TextStyle(color: bean && fetching ? cs.outline : cs.error)),
+            subtitle: Text(bean ? (fetching ? l.beanUnbindAfterSync : l.beanUnbindSub) : l.unbindSub),
+            onTap: (bean && fetching) || unbinding ? null : () => _unbind(name, live, bean),
           ),
         ]), [bean ? l.beanWifiHelp : l.manageHelp]),
       ]),
