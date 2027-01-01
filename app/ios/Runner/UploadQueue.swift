@@ -222,6 +222,51 @@ extension UploadQueue {
     try fm.moveItem(at: file, to: dest)
   }
 
+  /// Runs the HTTP 400 `could not decode` quarantine transition shared by `Uploader` and host checks.
+  /// On local I/O failure, pieces stay queued, `alone` is untouched, `note` becomes `archiveFailed`,
+  /// `fails` increments with backoff, and `capture_upload` automatic fallback is never incremented.
+  @discardableResult
+  static func handleBadAudioQuarantine(
+    batch: [URL],
+    device: String?,
+    queueDir: URL,
+    prefs: UserDefaults,
+    snapshot: CaptureUploadStore.Snapshot,
+    nowMs: Int64,
+    fails: inout Int,
+    failedAt: inout Int64,
+    alone: inout Int,
+    note: inout [String: Any]?,
+    onQuarantined: ((Int) -> Void)? = nil,
+    onQuarantineError: ((Error, Bool) -> Void)? = nil,
+    onBackoff: ((TimeInterval) -> Void)? = nil
+  ) -> Bool {
+    CaptureUploadStore.onUploadNonRetryableOutcome(prefs, expectedSessionGen: snapshot.sessionGen, expectedSignature: snapshot.signature)
+    let bytes = batch.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+    // a bean's file with these in it stays on the bean (BeanSync.confirmed): said before they leave the queue
+    if let d = device {
+      let k = "refused:\(d)"
+      prefs.set(Array(Set((prefs.stringArray(forKey: k) ?? []) + batch.compactMap { Store.piece($0).map { "\($0.start)" } })), forKey: k)
+    }
+    let rejected = queueDir.appendingPathComponent("rejected")
+    do {
+      for f in batch { try UploadQueue.isolate(f, in: rejected) }
+      onQuarantined?(bytes)
+      note = ["code": "rejected"]
+      alone = max(0, alone - 1)
+      return true
+    } catch {
+      // Local quarantine I/O error: keep piece queued, back off, never mark removed, never trigger capture_upload fallback.
+      fails += 1
+      let firstFailure = fails == 1
+      if firstFailure { failedAt = nowMs }
+      onQuarantineError?(error, firstFailure)
+      note = ["code": "archiveFailed", "detail": error.localizedDescription]
+      onBackoff?(CaptureUploadStore.effective(prefs).retryDelayS(fails: fails))
+      return false
+    }
+  }
+
   @discardableResult static func archive(_ file: URL, in root: URL, ack: Date?) throws -> URL {
     guard let piece = Store.piece(file) else { throw CocoaError(.fileReadCorruptFile) }
     let fmt = DateFormatter()

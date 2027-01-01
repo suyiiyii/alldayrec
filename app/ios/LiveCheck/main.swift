@@ -1510,4 +1510,44 @@ do {
   )
 }
 
+// MARK: capture_upload dynamic thresholds & pause_s in GlanceModel / GlanceState
+do {
+  check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 2, pendingAgeS: 180,
+                                behindS: 0, backlogBehindS: 1800, pendingBacklogAgeS: 180), .backlog,
+        "custom pendingBacklogAgeS triggers at 180 s")
+  check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 2, pendingAgeS: 179,
+                                behindS: 0, backlogBehindS: 1800, pendingBacklogAgeS: 180), nil,
+        "custom pendingBacklogAgeS calm at 179 s")
+  check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0,
+                                behindS: 600, backlogBehindS: 600, pendingBacklogAgeS: 600), .backlog,
+        "custom backlogBehindS triggers at 600 s")
+  check(GlanceModel.severity(mode: .recording, battery: 28, uploadIssue: nil, behindS: 0, lowBatteryPct: 30), .attention,
+        "custom lowBatteryPct=30 flags 28%")
+  let custom = GlanceState(mode: .recording, source: "ble", battery: 28, behindS: 600, pendingPieces: 3, pendingAgeS: 200,
+                           uploadIssue: .backlog, lowBatteryPct: 30, backlogBehindS: 600, pendingBacklogAgeS: 180, pauseS: 600)
+  let rt = try! JSONDecoder().decode(GlanceState.self, from: try! JSONEncoder().encode(custom))
+  check(rt, custom, "custom GlanceState thresholds and pauseS round-trip")
+  let chips = GlanceModel.chipKinds(custom, stale: false)
+  check(chips.contains(.battery(28, low: true)), true, "chip uses custom lowBatteryPct")
+  check(chips.contains(.recorderSync(behindS: 600, warn: true)), true, "chip uses custom backlogBehindS")
+  let legacy = try! JSONDecoder().decode(GlanceState.self, from: Data(#"{"mode":"recording","source":"ble"}"#.utf8))
+  check(legacy.lowBatteryPct, 20, "legacy decodes default lowBatteryPct")
+  check(legacy.backlogBehindS, 1800, "legacy decodes default backlogBehindS")
+  check(legacy.pendingBacklogAgeS, 600, "legacy decodes default pendingBacklogAgeS")
+  check(legacy.pauseS, 300, "legacy decodes default pauseS")
+  check(legacy.behindWarn, nil, "legacy decodes nil behindWarn")
+  check(legacy.pendingWarn, nil, "legacy decodes nil pendingWarn")
+
+  // Sub-minute threshold preservation: 95 s behind (> 90 s threshold) rounds display to 60 s but keeps warn=true
+  let subMin = GlanceState(mode: .recording, source: "ble", battery: 90, behindS: 60, pendingPieces: 0, pendingAgeS: 0,
+                           uploadIssue: .backlog, backlogBehindS: 90, pendingBacklogAgeS: 90, behindWarn: true, pendingWarn: false)
+  check(GlanceModel.chipKinds(subMin, stale: false).contains(.recorderSync(behindS: 60, warn: true)), true,
+        "95s rounded to 60s preserves warn=true for 90s threshold")
+  check(GlanceModel.islandSpec(subMin).trailing, .alert(.backlog), "sub-minute backlog alert preserved on island")
+  let subMinRt = try! JSONDecoder().decode(GlanceState.self, from: try! JSONEncoder().encode(subMin))
+  check(subMinRt.behindWarn, true, "behindWarn round-trips")
+  check(subMinRt.pendingWarn, false, "pendingWarn round-trips")
+  check(subMin.neutralForPending.behindWarn, nil, "neutralForPending clears behindWarn")
+}
+
 print("livecheck ok")

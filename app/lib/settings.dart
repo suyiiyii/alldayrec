@@ -163,12 +163,15 @@ class Slices {
     void Function(Set<String> views)? onWebViews,
     void Function()? onUnreachable,
     void Function(Map body)? onExtensions,
+    void Function(Map<String, dynamic>? raw, int requestedAtMs)? onCaptureUpload,
     bool Function()? stillCurrent,
   }) async {
     final server = s.server, bearer = s.effectiveUploadToken;
     bool current() => (stillCurrent?.call() ?? true) && s.server == server && s.effectiveUploadToken == bearer;
     if (!s.hasUploadCredentials || !current()) return null;
+    // Built-in independent timeouts (never reads server-delivered upload timeout/retry params).
     final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    final requestedAtMs = DateTime.now().millisecondsSinceEpoch;
     try {
       final req = await c.getUrl(Uri.parse('$server/api/client-config'));
       if (!current()) return null;
@@ -199,6 +202,11 @@ class Slices {
         if (!current()) return null;
       }
       onExtensions?.call(body);
+      final rawCaptureUpload = body['capture_upload'];
+      onCaptureUpload?.call(
+        rawCaptureUpload is Map ? rawCaptureUpload.cast<String, dynamic>() : null,
+        requestedAtMs,
+      );
       final views = body['web_views'];
       onWebViews?.call({if (views is List) ...views.whereType<String>()});
       if (body['client_perf'] is bool) {
