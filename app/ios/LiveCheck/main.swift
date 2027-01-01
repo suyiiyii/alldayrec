@@ -50,6 +50,7 @@ check(GlanceModel.uploadIssue(noteCode: "uploadFailed", fails: 2, haltedAt: 0, p
 check(GlanceModel.uploadIssue(noteCode: "uploadFailed", fails: 2, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 0), .failing,
       "failing without a queue")
 check(GlanceModel.uploadIssue(noteCode: "uploadUnauthorized", fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 0), .blocked, "auth")
+check(GlanceModel.uploadIssue(noteCode: "uploadForbidden", fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 0), .blocked, "forbidden")
 check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 1, pending: 0, pendingAgeS: 0, behindS: 0), .blocked, "halted")
 check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 240), nil, "4 min routine sync is calm")
 check(GlanceModel.uploadIssue(noteCode: nil, fails: 0, haltedAt: 0, pending: 0, pendingAgeS: 0, behindS: 1799), nil, "recorder backlog under 30 min is calm")

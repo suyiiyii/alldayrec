@@ -207,8 +207,10 @@ class RecorderService : Service() {
             return if (isZh) "暂停 $pauseS 秒" else "Pause $pauseS s"
         }
 
-        fun status(dir: File, prefs: SharedPreferences? = null): Map<String, Any?> {
-            val q = Uploader.queue(dir)
+        fun status(dir: File, prefs: SharedPreferences? = null, extraDirs: List<File> = emptyList()): Map<String, Any?> {
+            val primaryQ = Uploader.queue(dir)
+            val extraQ = extraDirs.flatMap { Uploader.queue(it) }
+            val q = if (extraQ.isEmpty()) primaryQ else (primaryQ + extraQ).sortedWith(compareBy(Uploader::startMs, File::getName))
             val boundDevices = prefs?.let { BoundDeviceStore.list(it) } ?: emptyList()
             val wifiHolder = BeanWifiMutex.holder()
             val micPieces = q.filter { Uploader.deviceOf(it).isEmpty() }
@@ -282,6 +284,14 @@ class RecorderService : Service() {
                 else -> "both"
             }
 
+            val persistedNote = if (uploader == null && prefs != null && prefs.getLong("haltedAt", 0L) > 0L) {
+                when (prefs.getString("haltedReason", null)) {
+                    "auth" -> say("uploadUnauthorized", "pending" to q.size)
+                    "forbidden" -> say("uploadForbidden", "pending" to q.size)
+                    else -> null
+                }
+            } else null
+
             return mapOf(
                 "running" to running,
                 "uploading" to (uploader != null),
@@ -290,7 +300,7 @@ class RecorderService : Service() {
                 "micQuietMs" to slicer?.input?.quietMs,
                 "error" to slicer?.error,
                 "sent" to uploader?.sent,
-                "note" to uploader?.note,
+                "note" to (uploader?.note ?: persistedNote),
                 "pending" to q.size,
                 "pendingBytes" to q.sumOf { it.length() },
                 "oldest" to q.firstOrNull()?.let(Uploader::startMs),
@@ -469,7 +479,7 @@ class RecorderService : Service() {
             }
 
             val uploadStalled = noteCode in setOf(
-                "uploadFailed", "uploadUnauthorized", "uploadRefused", "rejected", "endFailed", "archiveFailed",
+                "uploadFailed", "uploadUnauthorized", "uploadForbidden", "uploadRefused", "rejected", "endFailed", "archiveFailed",
             ) || phoneBacklog
 
             // Build concise issue line for the second line when a conversation summary is active.
@@ -920,8 +930,13 @@ class RecorderService : Service() {
     private fun ensureUploader(prefs: android.content.SharedPreferences, dir: File): Uploader {
         uploader?.let { return it }
         val archive = File(RecordingAccount.external(this), "recordings")
-        return Uploader(prefs, dir, prefs.getString("server", "")!!, prefs.getString("token", "")!!, prefs.getString("device", "phone")!!, archive, contentResolver)
-            .also { uploader = it; it.start() }
+        val ctx = applicationContext
+        return Uploader(
+            prefs, dir, prefs.getString("server", "")!!, prefs.getString("token", "")!!,
+            prefs.getString("device", "phone")!!, archive, contentResolver,
+            extraQueues = { RecordingAccount.drainQueues(ctx) },
+            onExtraDrained = { scopeKey -> RecordingAccount.markDrainScopeFinished(ctx, scopeKey) },
+        ).also { uploader = it; it.start() }
     }
 
     internal fun stopSingleDevice(prefs: SharedPreferences, dir: File, deviceName: String) {
@@ -998,7 +1013,13 @@ class RecorderService : Service() {
      *  (Uploader.haltedAt) stops it too: Android 15+ gives a dataSync service 6 h a day, a refused queue would hold it
      *  for good; the app's "upload" brings it back once the halt is over or settings are saved. */
     private fun uploadOnly(prefs: SharedPreferences, dir: File, startId: Int? = null) {
-        val left = { Uploader.queue(dir).isNotEmpty() || prefs.all.keys.any { it.startsWith("end:") } }
+        val left = {
+            Uploader.queue(dir).isNotEmpty() ||
+                prefs.all.keys.any { it.startsWith("end:") } ||
+                RecordingAccount.drainQueues(this).any { (_, ed, ep) ->
+                    Uploader.queue(ed).isNotEmpty() || ep.all.keys.any { it.startsWith("end:") }
+                }
+        }
         if (prefs.uploadTarget() == null || !left()) { finishUnusedStart(startId); return }
         try { foreground(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) } catch (e: Exception) {  // Android 15+: the day's 6 h used up
             DeviceLog.app(DeviceLog.mine(), "upload_fgs_refused", "系统不让再开后台上传（${e.message}），" +

@@ -331,4 +331,131 @@ class RecordingAccountTest {
         assertEquals("partial", conflicting.readText())
         assertTrue(invalid.exists())
     }
+
+    @Test fun selfHostedQueueOwnerAdoptsInPlaceAcrossFlatPerTokenAndMovedQueuesWithoutTouchingAccountId() {
+        val state = preferences()
+        val stores = mutableMapOf<String, SharedPreferences>()
+        fun prefs(scope: String) = stores.getOrPut(scope) { preferences() }
+
+        // 1. Flat legacy queue adopted in-place when queueOwner arrives with matching valid token.
+        val legacyDir = File(tmp.root, "chunks").apply { mkdirs() }
+        val flatPiece = File(legacyDir, "1000.ogg").apply { writeText("flat-audio") }
+        val tok1 = endpoint("tok-1", "http://lan-a.example.invalid:8770")
+        prefs(QueueIdentity.LEGACY).edit().putString("server", tok1.server).putString("token", tok1.token).apply()
+
+        val adopted = QueueIdentity.bind(
+            state, QueueIdentity.LEGACY, ::prefs, tok1, accountId = null,
+            hasDirectory = { QueueIdentity.root(tmp.root, it).exists() },
+            allowGlancePoll = true, hasUploadToken = false,
+            queueOwner = "qo_alice", instanceId = "inst_home", serverId = "srv_home",
+        ) { fail("in-place adoption must not detach") }
+        assertEquals(QueueIdentity.LEGACY, adopted)
+        assertNull(prefs(adopted).getString("accountId", null))
+        assertFalse(prefs(adopted).getBoolean("managedAuth", true))
+        assertEquals("&glance=1", Uploader.glanceQuery(true, prefs(adopted)))
+        assertEquals("flat-audio", flatPiece.readText())
+
+        // 2. Re-login with NEW token for the SAME (instanceId, path, queueOwner) keeps the exact same directory.
+        val epochBefore = state.getLong(QueueIdentity.EPOCH, 0)
+        val tok2 = endpoint("tok-2", "http://lan-a.example.invalid:8770")
+        val rebound = QueueIdentity.bind(
+            state, adopted, ::prefs, tok2, accountId = null,
+            hasDirectory = { QueueIdentity.root(tmp.root, it).exists() },
+            allowGlancePoll = true, hasUploadToken = false,
+            queueOwner = "qo_alice", instanceId = "inst_home", serverId = "srv_home",
+        ) { fail("same queueOwner re-login must stay in place") }
+        assertEquals(QueueIdentity.LEGACY, rebound)
+        assertEquals(tok2.token, prefs(rebound).uploadTarget()?.token)
+        assertEquals(epochBefore, state.getLong(QueueIdentity.EPOCH, 0))
+
+        // 3. Trusted address change (new LAN IP, same instanceId & queueOwner) preserves the same queue.
+        val moved = endpoint("tok-2", "http://lan-b.example.invalid:8770")
+        assertTrue(QueueIdentity.rememberMove(state, rebound, tok2, tok2.server, moved.server))
+        val afterMove = QueueIdentity.bind(
+            state, rebound, ::prefs, moved, accountId = null,
+            hasDirectory = { QueueIdentity.root(tmp.root, it).exists() },
+            allowGlancePoll = true, hasUploadToken = false,
+            queueOwner = "qo_alice", instanceId = "inst_home", serverId = "srv_home",
+        ) { fail("trusted move must preserve queue") }
+        assertEquals(QueueIdentity.LEGACY, afterMove)
+        assertEquals(moved.server, prefs(afterMove).uploadTarget()?.server)
+
+        // 4. Different queueOwner (Bob) on the SAME server strictly isolates into a separate queue.
+        var detached = 0
+        val bobTok = endpoint("tok-bob", moved.server)
+        val bobScope = QueueIdentity.bind(
+            state, afterMove, ::prefs, bobTok, accountId = null,
+            hasDirectory = { QueueIdentity.root(tmp.root, it).exists() },
+            allowGlancePoll = true, hasUploadToken = false,
+            queueOwner = "qo_bob", instanceId = "inst_home", serverId = "srv_home",
+        ) { detached++ }
+        assertEquals(1, detached)
+        assertNotEquals(QueueIdentity.LEGACY, bobScope)
+        assertTrue(flatPiece.exists())
+        assertTrue(Uploader.queue(File(QueueIdentity.root(tmp.root, bobScope), "chunks")).isEmpty())
+
+        // 5. Logging back into Alice (with a 3rd token!) returns right back to Alice's original queue.
+        val tok3 = endpoint("tok-3", moved.server)
+        val aliceBack = QueueIdentity.bind(
+            state, bobScope, ::prefs, tok3, accountId = null,
+            hasDirectory = { QueueIdentity.root(tmp.root, it).exists() },
+            allowGlancePoll = true, hasUploadToken = false,
+            queueOwner = "qo_alice", instanceId = "inst_home", serverId = "srv_home",
+        ) { detached++ }
+        assertEquals(2, detached)
+        assertEquals(QueueIdentity.LEGACY, aliceBack)
+        assertEquals(tok3.token, prefs(aliceBack).uploadTarget()?.token)
+        assertTrue(flatPiece.exists())
+    }
+
+    @Test fun sameQueueOwnerWithSecondHistoricalQueueRegistersBothWithoutOverwriting() {
+        val state = preferences()
+        val stores = mutableMapOf<String, SharedPreferences>()
+        fun prefs(scope: String) = stores.getOrPut(scope) { preferences() }
+
+        // First queue adopted under qo_alice
+        val tok1 = endpoint("tok-1", "https://srv.invalid/app")
+        val s1 = QueueIdentity.bind(state, QueueIdentity.OFF, ::prefs, tok1, null) {}
+        File(QueueIdentity.root(tmp.root, s1), "chunks/1000.ogg").apply { parentFile!!.mkdirs(); writeText("q1") }
+        val primary = QueueIdentity.bind(
+            state, s1, ::prefs, tok1, null,
+            hasDirectory = { QueueIdentity.root(tmp.root, it).exists() },
+            queueOwner = "qo_alice", instanceId = "inst_1",
+        ) {}
+        assertEquals(s1, primary)
+
+        // Second historical queue created before learning queueOwner (e.g. token-only session on same server)
+        val tok2 = endpoint("tok-2", "https://srv.invalid/app")
+        val s2 = QueueIdentity.bind(state, primary, ::prefs, tok2, null) {}
+        assertNotEquals(primary, s2)
+        File(QueueIdentity.root(tmp.root, s2), "chunks/2000.ogg").apply { parentFile!!.mkdirs(); writeText("q2") }
+
+        // Now s2 learns it ALSO belongs to qo_alice: primary stays primary, s2 is registered for sequential drain.
+        val rebound = QueueIdentity.bind(
+            state, s2, ::prefs, tok2, null,
+            hasDirectory = { QueueIdentity.root(tmp.root, it).exists() },
+            queueOwner = "qo_alice", instanceId = "inst_1",
+        ) {}
+        assertEquals(primary, rebound)
+        val qoKey = QueueIdentity.selfOwnerKey(tok2.server, "qo_alice", "inst_1", null)
+        assertEquals(listOf(s2), QueueIdentity.drainScopes(state, qoKey, primary))
+        assertTrue(File(QueueIdentity.root(tmp.root, s1), "chunks/1000.ogg").exists())
+        assertTrue(File(QueueIdentity.root(tmp.root, s2), "chunks/2000.ogg").exists())
+    }
+
+    @Test fun verifyServerEd25519AcceptsValidSignatureAndRejectsTampering() {
+        val kp = com.google.crypto.tink.subtle.Ed25519Sign.KeyPair.newKeyPair()
+        val enc = java.util.Base64.getUrlEncoder().withoutPadding()
+        val pubB64 = enc.encodeToString(kp.publicKey)
+        val msg = "alldayrec-verify-ed25519-v1\nsrv-1\ninst-1\nnonce-12345678901234567890123456789012\n1798848000"
+        val sig = com.google.crypto.tink.subtle.Ed25519Sign(kp.privateKey).sign(msg.toByteArray(Charsets.UTF_8))
+        val sigB64 = enc.encodeToString(sig)
+
+        assertTrue(verifyServerEd25519(pubB64, sigB64, msg))
+        assertFalse(verifyServerEd25519(pubB64, sigB64, msg + "x"))
+        val otherKp = com.google.crypto.tink.subtle.Ed25519Sign.KeyPair.newKeyPair()
+        assertFalse(verifyServerEd25519(enc.encodeToString(otherKp.publicKey), sigB64, msg))
+        assertFalse(verifyServerEd25519("not-valid", sigB64, msg))
+        assertFalse(verifyServerEd25519(pubB64, sigB64 + "=", msg))
+    }
 }

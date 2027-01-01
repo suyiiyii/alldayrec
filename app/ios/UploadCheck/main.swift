@@ -1,4 +1,5 @@
 // Run against a temporary support directory and disposable defaults domains. No network or device.
+import CryptoKit
 import Foundation
 
 let fm = FileManager.default
@@ -305,6 +306,108 @@ do {
   precondition(backoffs.count == 3, "no extra backoff on quarantine success")
   precondition(!fm.fileExists(atPath: badPiece.path), "piece leaves queue after quarantine")
   precondition(fm.fileExists(atPath: blockedRejected.appendingPathComponent("1700000000000.ogg").path), "piece moved into rejected/")
+}
+
+// SU-1783: 401 vs 403 separation, self-hosted queueOwner in-place adoption, re-login with new token,
+// cross-account isolation, secondary historical queue drain registration, stale generation rejection,
+// and CryptoKit Ed25519 challenge signature verification.
+do {
+  precondition(UploadAnswer.of(401, nil) == .auth)
+  precondition(UploadAnswer.of(403, nil) == .forbidden)
+  precondition(UploadAnswer.of(404, nil) == .refused)
+  precondition(UploadAnswer.of(400, Data("{\"detail\":\"could not decode\"}".utf8)) == .badAudio)
+
+  let qoSuite = "upload-check-qo-" + UUID().uuidString
+  let qoRoot = fm.temporaryDirectory.appendingPathComponent(qoSuite, isDirectory: true)
+  let qoSettings = UserDefaults(suiteName: qoSuite)!
+  let qoQueues = UploadQueues(support: qoRoot, settings: qoSettings, suite: qoSuite)
+  defer {
+    qoSettings.removePersistentDomain(forName: qoSuite)
+    try? fm.removeItem(at: qoRoot)
+  }
+
+  // 1. Flat legacy queue adopted in-place with queueOwner (without touching accountId or managedAuth).
+  let flatChunks = qoRoot.appendingPathComponent("chunks", isDirectory: true)
+  try fm.createDirectory(at: flatChunks, withIntermediateDirectories: true)
+  let flatFile = flatChunks.appendingPathComponent("1700000010000.ogg")
+  try Data([9, 8, 7]).write(to: flatFile)
+  let lan1 = UploadTarget("http://lan-a.example.invalid:8770", "tok-1")!
+  qoSettings.set(lan1.server, forKey: "server")
+  qoSettings.set(lan1.token, forKey: "token")
+  let restoredFlat = qoQueues.restore()
+  precondition(restoredFlat.legacy && restoredFlat.chunks == flatChunks)
+
+  let adopted = qoQueues.select(lan1, accountId: nil, queueOwner: "qo_alice", instanceId: "inst_home", serverId: "srv_home")
+  let genBefore = restoredFlat.generation
+  precondition(restoredFlat.refresh(from: adopted))
+  precondition(restoredFlat.generation == genBefore + 1)
+  precondition(restoredFlat.legacy && restoredFlat.accountId == nil && restoredFlat.queueOwnerKey != nil)
+  precondition(fm.fileExists(atPath: flatFile.path))
+
+  // Stale generation check: previous generation MUST fail matches(_:generation:).
+  precondition(!restoredFlat.matches(lan1, generation: genBefore))
+  precondition(restoredFlat.matches(lan1, generation: restoredFlat.generation))
+
+  // 2. Re-login with NEW token for SAME (instanceId, path, queueOwner) keeps flat queue in-place & bumps generation.
+  let lan1NewTok = UploadTarget("http://lan-a.example.invalid:8770", "tok-2")!
+  let genBeforeRot = restoredFlat.generation
+  let rotated = qoQueues.select(lan1NewTok, accountId: nil, queueOwner: "qo_alice", instanceId: "inst_home", serverId: "srv_home")
+  precondition(restoredFlat.refresh(from: rotated))
+  precondition(restoredFlat.generation == genBeforeRot + 1)
+  precondition(restoredFlat.legacy && restoredFlat.matches(lan1NewTok, generation: restoredFlat.generation))
+  precondition(!restoredFlat.matches(lan1, generation: genBeforeRot))
+
+  // 3. Trusted address change (new LAN IP, same instanceId & queueOwner) keeps exact same queue.
+  let lan2 = UploadTarget("http://lan-b.example.invalid:8770", "tok-2")!
+  precondition(qoQueues.rememberMove(from: lan1NewTok.server, to: lan2.server))
+  let movedQueue = qoQueues.select(lan2, accountId: nil, queueOwner: "qo_alice", instanceId: "inst_home", serverId: "srv_home")
+  precondition(restoredFlat.refresh(from: movedQueue) && restoredFlat.legacy && restoredFlat.target == lan2)
+
+  // 4. Different queueOwner (Bob) strictly isolates into separate queue; Alice's file stays untouched.
+  let bobTok = UploadTarget(lan2.server, "tok-bob")!
+  let bob = qoQueues.select(bobTok, accountId: nil, queueOwner: "qo_bob", instanceId: "inst_home", serverId: "srv_home")
+  precondition(!bob.legacy && bob.chunks != flatChunks && !bob.hasBacklog)
+  precondition(!restoredFlat.refresh(from: bob))
+  precondition(fm.fileExists(atPath: flatFile.path))
+
+  // 5. Re-login back to Alice (3rd token) reopens Alice's original flat queue with file intact.
+  let aliceBack = qoQueues.select(UploadTarget(lan2.server, "tok-3")!, accountId: nil, queueOwner: "qo_alice", instanceId: "inst_home", serverId: "srv_home")
+  precondition(aliceBack.legacy && aliceBack.chunks == flatChunks && aliceBack.hasBacklog)
+  defer {
+    qoSettings.removePersistentDomain(forName: qoSuite + "." + bob.key)
+  }
+
+  // 6. Second historical queue for same queueOwner is registered in drainQueues without overwriting primary.
+  let histTok = UploadTarget(lan2.server, "tok-hist")!
+  let histQueue = qoQueues.select(histTok, accountId: nil)
+  precondition(!histQueue.legacy)
+  let histFile = histQueue.chunks.appendingPathComponent("1700000020000.ogg")
+  try Data([5, 6]).write(to: histFile)
+  let merged = qoQueues.select(histTok, accountId: nil, queueOwner: "qo_alice", instanceId: "inst_home", serverId: "srv_home")
+  precondition(merged.legacy)
+  let drains = qoQueues.drainQueues(for: merged)
+  precondition(drains.map(\.scope) == [histQueue.key])
+  precondition(fm.fileExists(atPath: flatFile.path) && fm.fileExists(atPath: histFile.path))
+  qoQueues.markDrainScopeFinished(histQueue.key, ownerKey: merged.queueOwnerKey)
+  precondition(qoQueues.drainQueues(for: merged).isEmpty)
+  defer {
+    qoSettings.removePersistentDomain(forName: qoSuite + "." + histQueue.key)
+  }
+
+  // 7. Ed25519 challenge signature verification via CryptoKit.
+  let priv = Curve25519.Signing.PrivateKey()
+  let pubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+    .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+  let msg = "alldayrec-verify-ed25519-v1\nsrv-1\ninst-1\nnonce-12345678901234567890123456789012\n1798848000"
+  let sig = try priv.signature(for: Data(msg.utf8))
+  let sigB64 = sig.base64EncodedString()
+    .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+  precondition(UploadQueue.verifyServerEd25519(pubB64: pubB64, sigB64: sigB64, message: msg))
+  precondition(!UploadQueue.verifyServerEd25519(pubB64: pubB64, sigB64: sigB64, message: msg + "x"))
+  let otherPubB64 = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
+    .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+  precondition(!UploadQueue.verifyServerEd25519(pubB64: otherPubB64, sigB64: sigB64, message: msg))
+  precondition(!UploadQueue.verifyServerEd25519(pubB64: pubB64, sigB64: sigB64 + "=", message: msg))
 }
 
 print("uploadcheck ok")

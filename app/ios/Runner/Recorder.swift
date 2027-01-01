@@ -98,13 +98,18 @@ enum Recorder {
   private static func selectAccount(_ a: [String: Any], resumeQueue: Bool) {
     defer { Ownership.updateLogin(queue, a["ownershipBearer"] as? String) }
     let next = accounts.select(UploadTarget(a["server"] as? String, a["token"] as? String),
-                               accountId: a["accountId"] as? String)
+                               accountId: a["accountId"] as? String,
+                               queueOwner: a["queueOwner"] as? String,
+                               instanceId: a["instanceId"] as? String,
+                               serverId: a["serverId"] as? String)
     let hasUploadToken = !(a["uploadToken"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     let explicitPollTalk = a["pollTalk"] as? Bool
     if queue.refresh(from: next) {
       let priorManaged = defaults.bool(forKey: "managedAuth")
       let isManaged = next.accountId != nil || hasUploadToken || explicitPollTalk == false || (explicitPollTalk == nil && priorManaged)
       defaults.set(isManaged, forKey: "managedAuth")
+      defaults.removeObject(forKey: "haltedAt")
+      defaults.removeObject(forKey: "haltedReason")
       if isManaged {
         defaults.set(false, forKey: "glancePollTalk")
       } else if let explicitPollTalk {
@@ -138,6 +143,8 @@ enum Recorder {
       next.prefs.set(signedIn, forKey: "glance")
       next.prefs.set(isManaged, forKey: "managedAuth")
       next.prefs.set(allowPoll, forKey: "glancePollTalk")
+      next.prefs.removeObject(forKey: "haltedAt")
+      next.prefs.removeObject(forKey: "haltedReason")
       if next.target == nil { CaptureUploadStore.clear(next.prefs) }
       else { CaptureUploadStore.resetSession() }
       WidgetSharedStore.clear(freeze: true)
@@ -147,7 +154,8 @@ enum Recorder {
       next.recoverPieces()
       RecordingToday.bootstrap(queue: dir, archive: archiveURL(), prefs: defaults, now: now())
     }
-    if resumeQueue && hasCredentials && uploader == nil && queue.hasBacklog {
+    let hasExtraBacklog = !accounts.drainQueues(for: queue).filter { !Uploader.files($0.chunks).isEmpty }.isEmpty
+    if resumeQueue && hasCredentials && uploader == nil && (queue.hasBacklog || hasExtraBacklog) {
       upload()
       endAfterQueue()
     }
@@ -308,11 +316,30 @@ enum Recorder {
         result(nil)
       case "deviceName": result(UIDevice.current.name)  // "iPhone" since iOS 16 without the user-assigned-device-name entitlement
       case "retryUpload":
-        if Uploader.pending(dir) > 0 { upload(); uploader?.wakeRetry() }
+        defaults.removeObject(forKey: "haltedAt")
+        defaults.removeObject(forKey: "haltedReason")
+        let hasExtra = accounts.drainQueues(for: queue).contains { !Uploader.files($0.chunks).isEmpty }
+        if Uploader.pending(dir) > 0 || hasExtra { upload(); uploader?.wakeRetry() }
         result(nil)
-      case "upload": if Uploader.pending(dir) > 0 { upload() }; result(nil)
+      case "upload":
+        let hasExtra = accounts.drainQueues(for: queue).contains { !Uploader.files($0.chunks).isEmpty }
+        if Uploader.pending(dir) > 0 || hasExtra { upload() }
+        result(nil)
       case "discoverServers": discovery.start { rows in result(rows) }
       case "rememberMove": result(accounts.rememberMove(from: a["from"] as? String, to: a["to"] as? String))
+      case "verifyEd25519":
+        result(UploadQueue.verifyServerEd25519(
+          pubB64: a["pub"] as? String,
+          sigB64: a["sig"] as? String,
+          message: a["message"] as? String
+        ))
+      case "prepareSwitch":
+        slicer?.requestSeal()
+        uploader?.pauseForSwitch()
+        result(true)
+      case "resumeSwitch":
+        uploader?.resumeAfterSwitch()
+        result(true)
       case "account":
         if a["verifyOnly"] as? Bool == true {
           Ownership.updateLogin(queue, nil)
@@ -691,7 +718,9 @@ enum Recorder {
   }
 
   static func status() -> [String: Any] {
-    let q = Uploader.files(dir)
+    let primaryQ = Uploader.files(dir)
+    let extraQ = accounts.drainQueues(for: queue).flatMap { Uploader.files($0.chunks) }
+    let q = extraQ.isEmpty ? primaryQ : (primaryQ + extraQ).sorted { (Store.piece($0)?.start ?? 0) < (Store.piece($1)?.start ?? 0) }
     let fileSize: (URL) -> Int = { (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 }
     let bytes = q.reduce(0) { $0 + fileSize($1) }
     let boundDevices = BoundDeviceStore.list(defaults)
@@ -763,15 +792,25 @@ enum Recorder {
     let source: String? = !running ? nil : (micRunning && !hwRunning ? "mic" : (!micRunning && hwRunning ? "ble" : "both"))
     let l = link, b = bean
 
+    let persistedHalted = (defaults.object(forKey: "haltedAt") as? NSNumber)?.int64Value ?? 0
+    let persistedNote: [String: Any]? = {
+      guard uploader?.note == nil, persistedHalted > 0 else { return nil }
+      switch defaults.string(forKey: "haltedReason") {
+      case "auth": return ["code": "uploadUnauthorized", "pending": q.count]
+      case "forbidden": return ["code": "uploadForbidden", "pending": q.count]
+      default: return nil
+      }
+    }()
+
     return ["micQuietMs": slicer?.micQuietMs ?? 0, "running": running, "uploading": uploader != nil && !q.isEmpty,
             "files": slicer?.files ?? l?.files ?? b?.files ?? NSNull(),
             "slice": slicer?.sliceS() ?? (hwRunning ? sliceS() : nil) ?? NSNull(), "error": slicer?.error ?? NSNull(),
             "sent": uploader?.sent ?? NSNull(),
             "pending": q.count, "pendingBytes": bytes, "oldest": q.first.flatMap { Store.piece($0)?.start } ?? NSNull(),
-            "note": uploader?.note ?? NSNull(), "interruptedAt": interruptedAt ?? NSNull(),
+            "note": uploader?.note ?? persistedNote ?? NSNull(), "interruptedAt": interruptedAt ?? NSNull(),
             "micRetrying": (slicer?.isRetrying ?? false) || micRecoveryRetry.active,
             "micRecovery": micRecovery ?? NSNull(),
-            "uploadFails": uploader?.uploadFails ?? 0, "uploadHaltedAt": uploader?.haltedAt ?? 0,
+            "uploadFails": uploader?.uploadFails ?? 0, "uploadHaltedAt": uploader?.haltedAt ?? persistedHalted,
             "source": source ?? NSNull(), "link": primaryDev?["link"] ?? NSNull(),
             "repairCandidate": primaryDev?["repairCandidate"] ?? NSNull(),
             "connected": primaryDev?["connected"] as? Bool ?? false,
@@ -1497,7 +1536,12 @@ enum Recorder {
   /// One uploader for the queue directory; a new start only refreshes its settings, so no piece goes twice.
   private static func upload() {
     guard hasCredentials else { return }
-    let u = uploader ?? Uploader(owner: queue)
+    let activeQueue = queue
+    let u = uploader ?? Uploader(
+      owner: activeQueue,
+      extraQueues: { accounts.drainQueues(for: activeQueue) },
+      onExtraDrained: { scope in accounts.markDrainScopeFinished(scope, ownerKey: activeQueue.queueOwnerKey) }
+    )
     u.device = defaults.string(forKey: "device") ?? "phone"
     u.retry()
     if uploader == nil { uploader = u; u.start() }
