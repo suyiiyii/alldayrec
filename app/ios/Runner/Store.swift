@@ -744,7 +744,8 @@ struct CaptureUploadConfig: Equatable {
   /// Strict JSON integer parser: rejects booleans, floats, strings, null, and clamps before Int conversion.
   static func clampStrictInt(_ raw: Any?, min lo: Int, max hi: Int) -> Int? {
     guard let raw else { return nil }
-    #if canImport(CoreFoundation)
+    // Exact type check for native Swift Bool (avoid `is Bool`, which bridges NSNumber(0)/NSNumber(1) on Linux).
+    if type(of: raw) == Bool.self { return nil }
     if let dec = raw as? NSDecimalNumber {
       if dec == NSDecimalNumber.notANumber { return nil }
       var copy = dec.decimalValue
@@ -755,36 +756,40 @@ struct CaptureUploadConfig: Equatable {
       if dec.decimalValue > Decimal(hi) { return hi }
       return dec.intValue
     }
-    guard let num = raw as? NSNumber else { return nil }
-    if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
-    let t = String(cString: num.objCType)
-    guard ["q", "i", "s", "l", "Q", "I", "S", "L"].contains(t) else { return nil }
-    if ["Q", "I", "S", "L"].contains(t) {
-      let u = num.uint64Value
-      if u > UInt64(hi) { return hi }
-      return max(lo, Int(u))
+    if let num = raw as? NSNumber {
+      #if canImport(Darwin)
+      if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+      #else
+      if num === NSNumber(value: true) || num === NSNumber(value: false) { return nil }
+      #endif
+      let t = String(cString: num.objCType)
+      if ["C", "S", "I", "L", "Q"].contains(t) {
+        let u = num.uint64Value
+        if u > UInt64(hi) { return hi }
+        return max(lo, Int(u))
+      }
+      if ["c", "s", "i", "l", "q"].contains(t) {
+        let v = num.int64Value
+        if v < Int64(lo) { return lo }
+        if v > Int64(hi) { return hi }
+        return Int(v)
+      }
+      return nil
     }
-    let v = num.int64Value
-    if v < Int64(lo) { return lo }
-    if v > Int64(hi) { return hi }
-    return Int(v)
-    #else
-    if raw is Bool { return nil }
     if let v = raw as? Int { return max(lo, min(v, hi)) }
     if let v = raw as? Int64 { return v < Int64(lo) ? lo : (v > Int64(hi) ? hi : Int(v)) }
     if let v = raw as? UInt64 { return v > UInt64(hi) ? hi : max(lo, Int(v)) }
-    if let dec = raw as? NSDecimalNumber {
-      if dec == NSDecimalNumber.notANumber { return nil }
-      var copy = dec.decimalValue
+    if let d = raw as? Decimal {
+      if d.isNaN { return nil }
+      var copy = d
       var rounded = Decimal()
       NSDecimalRound(&rounded, &copy, 0, .plain)
-      guard rounded == dec.decimalValue else { return nil }
-      if dec.decimalValue < Decimal(lo) { return lo }
-      if dec.decimalValue > Decimal(hi) { return hi }
-      return dec.intValue
+      guard rounded == d else { return nil }
+      if d < Decimal(lo) { return lo }
+      if d > Decimal(hi) { return hi }
+      return NSDecimalNumber(decimal: d).intValue
     }
     return nil
-    #endif
   }
 
   static func parse(_ raw: [String: Any]?) -> CaptureUploadConfig {

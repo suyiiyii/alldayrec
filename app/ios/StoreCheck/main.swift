@@ -1374,7 +1374,7 @@ do {
   let rawJson = """
   {
     "batch_max": 0,
-    "batch_gap_ms": 99999999999999999999,
+    "batch_gap_ms": 9223372036854775807,
     "connect_timeout_s": 10,
     "read_timeout_s": true,
     "retry_min_s": 25,
@@ -1387,7 +1387,7 @@ do {
     "bean_join_late_s": 80,
     "bean_join_reopens": 99,
     "bean_reopens": -5,
-    "bean_file_retries": null,
+    "bean_file_retries": false,
     "bean_day_tries": 12.0,
     "bean_packet_gap_ms": 50,
     "bean_file_gap_ms": 5000,
@@ -1403,7 +1403,7 @@ do {
   let cfg = CaptureUploadConfig.parse(parsedObj)
   check(cfg.batchMax, 1, "clamped batch_max min")
   check(cfg.batchGapMs, 3000, "clamped huge integer to max")
-  check(cfg.readTimeoutS, 60, "bool rejected -> default")
+  check(cfg.readTimeoutS, 60, "bool true rejected -> default")
   check(cfg.retryMinS, 25, "retry_min_s accepted")
   check(cfg.retryMaxS, 25, "retry_max_s raised to retry_min_s")
   check(cfg.refusedCooldownS, 1800, "float rejected -> default")
@@ -1413,7 +1413,7 @@ do {
   check(cfg.beanHotspot.joinLateS, 20, "bean_join_late_s clamped to joinTimeoutS")
   check(cfg.beanHotspot.joinReopens, 8, "bean_join_reopens clamped to 8")
   check(cfg.beanHotspot.reopens, 0, "bean_reopens clamped to 0")
-  check(cfg.beanHotspot.fileRetries, 3, "null rejected -> default")
+  check(cfg.beanHotspot.fileRetries, 3, "bool false rejected -> default")
   check(cfg.beanHotspot.dayTries, 10, "float 12.0 rejected -> default")
   check(cfg.beanHotspot.packetGapMs, 50, "packetGapMs accepted")
   check(cfg.beanHotspot.fileGapMs, 2000, "fileGapMs clamped to 2000")
@@ -1421,6 +1421,17 @@ do {
   check(cfg.pendingAgeS, 30, "pendingAgeS clamped to 30")
   check(cfg.recorderBacklogS, 300, "recorderBacklogS accepted")
   check(cfg.pauseS, 86400, "pauseS clamped to 86400")
+
+  // Explicit 0 and 1 integer acceptance (never confused with false/true)
+  let zeroOneObj = try! JSONSerialization.jsonObject(
+    with: Data(#"{"batch_max":1,"bean_file_retries":0,"bean_reopens":1,"phone_gain_db":0,"bean_day_tries":null}"#.utf8)
+  ) as! [String: Any]
+  let zeroOneCfg = CaptureUploadConfig.parse(zeroOneObj)
+  check(zeroOneCfg.batchMax, 1, "int 1 accepted")
+  check(zeroOneCfg.beanHotspot.fileRetries, 0, "int 0 accepted")
+  check(zeroOneCfg.beanHotspot.reopens, 1, "int 1 accepted for reopens")
+  check(zeroOneCfg.phoneGainDb, 0, "int 0 accepted for gain")
+  check(zeroOneCfg.beanHotspot.dayTries, 10, "null rejected -> default")
 
   // iOS effective omits connect_timeout_s and android_audio_source, includes widget_pending_age_s inside effective
   let eff = cfg.toEffectiveMap(activeCapture: nil)
