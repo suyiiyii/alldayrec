@@ -24,7 +24,6 @@
     <string name="link_services">Reading the recorder\'s services</string>
     <string name="link_clock">Setting the recorder\'s clock</string>
     <string name="link_status">Reading the recorder\'s status</string>
-    <string name="link_forget_others">Making the recorder forget other phones</string>
     <string name="link_joining">Going live</string>
     <string name="link_connected">Connected · live upload</string>
     <string name="link_encrypting">Setting up an encrypted connection</string>

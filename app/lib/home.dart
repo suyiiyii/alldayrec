@@ -517,7 +517,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         final generation = _sessionGen;
         // A cold start can follow a kill between saving credentials and selecting the native queue.
         await _sessions.syncRecorder(s);
-        await Recorder.setSource(s.source);
+        await Recorder.setSource(s.source, restore: true);
         await _homeWidget.activateSession(ownerKey);
         await _syncLiveSummaryAndTokens(s, generation, forceClear: true);
       }
@@ -1682,7 +1682,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final generation = _sessionGen;
     if (!_sessions.owns(_adapter.currentSession)) return _clearAccount();
     await _sessions.syncRecorder(s);
-    await Recorder.setSource(s.source);
+    await Recorder.setSource(s.source, restore: true);
     await _homeWidget.activateSession(ownerKey);
     await _syncLiveSummaryAndTokens(s, generation, forceClear: !s.glance || ownerChanged || sessionChanged || reason != WebCleanupReason.none);
     if (!mounted || generation != _sessionGen) return;
@@ -1787,7 +1787,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     if (sessionChanged) _sessions.bind(_currentSession());
     final generation = _sessionGen;
     await _sessions.syncRecorder(s);
-    await Recorder.setSource(s.source);
+    await Recorder.setSource(s.source, restore: true);
     await _homeWidget.activateSession(ownerKey);
     await _syncLiveSummaryAndTokens(s, generation, forceClear: !s.glance || ownerChanged);
     if (!mounted || generation != _sessionGen) return;
@@ -1822,9 +1822,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
   Future<void> _setSource(String source) async {
     _cancelPause();
     final account = settings!, generation = _sessionGen;
-    account.source = source;
     await Recorder.setSource(source);
     if (!mounted || generation != _sessionGen) return;
+    account.source = source;
     await account.save();
     final actual = await Recorder.status();
     if (!mounted || generation != _sessionGen) return;

@@ -13,7 +13,7 @@ final codes = <Map<String, Object?>>[
   {'code': 'scanFailed', 'err': 2, 's': 5}, {'code': 'connectFailed', 's': 5}, {'code': 'away', 'lastSeen': null},
   {'code': 'away', 'lastSeen': 1800000000000}, {'code': 'connecting'}, {'code': 'stalePairing', 'name': 'LR-P3-2420'},
   {'code': 'stalePairing', 'name': null}, {'code': 'mtu'}, {'code': 'pairing'}, {'code': 'pairingDialog'}, {'code': 'encrypting'},
-  {'code': 'pairingFailed'}, {'code': 'services'}, {'code': 'clock'}, {'code': 'status'}, {'code': 'forgetOthers'}, {'code': 'joining'},
+  {'code': 'pairingFailed'}, {'code': 'services'}, {'code': 'clock'}, {'code': 'status'}, {'code': 'permission_denied'}, {'code': 'uncertain'}, {'code': 'joining'},
   {'code': 'connected'}, {'code': 'beanIdle'}, {'code': 'linkError', 'detail': 'GATT 133'}, {'code': 'synced', 'at': 1800000000000, 'kb': 1234},
   {'code': 'notConnected'}, {'code': 'rejected'},
   {'code': 'uploadFailed', 'detail': 'HTTP 502'}, {'code': 'uploadRefused', 'detail': 'HTTP 404'},

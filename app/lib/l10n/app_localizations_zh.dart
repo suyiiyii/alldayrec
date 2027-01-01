@@ -199,11 +199,10 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get unbindLinkedBody => '录音设备会忘掉所有手机、停止录音（卡上的录音已取回）。这台手机改用手机麦克风。';
+  String get unbindLinkedBody => '清除录音设备上所有手机的配对，录音仍留在设备上。';
 
   @override
-  String get unbindAwayBody =>
-      '录音设备不在附近：只在这台手机上解除，它自己还记着绑定、会继续录音。以后可以在添加时强制绑定。';
+  String get unbindAwayBody => '离线时可仅从本机移除。';
 
   @override
   String unbindIosForget(Object name) {
@@ -247,8 +246,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get kickedChip => '配对已失效';
 
   @override
-  String get kickedHelp =>
-      '配对已失效（设备可能被重置或被其他手机绑定），这台手机不再自动重连。要恢复连接，请重新添加（若被其他手机绑定，原来那台手机会被顶掉）。';
+  String get kickedHelp => '配对已失效。这台手机不再自动重连。请核对归属后重新添加。';
 
   @override
   String kickedIosForget(Object name) {
@@ -315,7 +313,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get unbindAfterSync => '正在取回卡上的录音，取完再解除';
 
   @override
-  String get unbindSub => '录音设备停止录音，这台手机改用手机麦克风';
+  String get unbindSub => '清除板端所有手机配对，保留录音和归属';
 
   @override
   String get listenWaiting => '等录音设备的声音和对时……';
@@ -616,10 +614,53 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get bindForceBody => '它已经绑定了别的手机。绑定到这台手机后，原来的手机将无法再连接它。';
+  String get pairConfirm => '请核对设备名。若已获认领授权，将认领这台设备。普通配对会保留其他手机，但名额已满时可能挤掉旧配对。';
 
   @override
-  String get forceBind => '强制绑定';
+  String get beanConfirm => '请核对录音豆名称。若已获授权，将认领这颗录音豆。不会更改厂商绑定。';
+
+  @override
+  String get sameName => '发现同名设备，请分开后重扫';
+
+  @override
+  String get ownershipDenied => '无法确认使用权限。请核对账号、设备归属和服务器版本。';
+
+  @override
+  String get localRemove => '仅从本机移除';
+
+  @override
+  String get localBody => '停止重连，保留配对、归属、录音和待传队列。';
+
+  @override
+  String get clearPending => '板端待确认';
+
+  @override
+  String get clearConfirmed => '板端已确认清除（兼容模式）';
+
+  @override
+  String get managedClear => '板端已确认清除';
+
+  @override
+  String get transferDevice => '转让设备';
+
+  @override
+  String get transferQueue => '本机上传队列';
+
+  @override
+  String get transferBacklog => '设备尚未同步';
+
+  @override
+  String get transferUnknown => '未传数量未知，请先核对录音。';
+
+  @override
+  String get transferBody =>
+      '解除配对不会清除录音。请先同步，继续表示放弃尚未同步的部分。停止采集后，须在可信管理端核实媒介无残留、无新写入、旧配对已处理。请选择已核实的处理方式。';
+
+  @override
+  String get mediaCleared => '已核实清空';
+
+  @override
+  String get mediaReplaced => '已核实更换';
 
   @override
   String get allow => '允许';
@@ -698,10 +739,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get signalLost => '信号弱，暂时找不到';
 
   @override
-  String get busyOtherPhone => '正连着其他手机：先在那台手机上解除绑定，或关掉它的蓝牙';
+  String get busyOtherPhone => '请先在原手机暂停重连';
 
   @override
-  String get boundOtherPhone => '已绑定其他手机';
+  String get boundOtherPhone => '已有配对';
 
   @override
   String get oldFirmware => '旧固件，状态未知';
@@ -1235,9 +1276,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get linkStatus => '读取设备状态';
-
-  @override
-  String get linkForgetOthers => '让录音设备忘掉其他手机';
 
   @override
   String get linkJoining => '正在接上实时';

@@ -77,13 +77,13 @@ void main() {
     expect(names(rows), [a, b, d, c]);
   });
 
-  test('one name, one row: a second address, or a second name for one address', () {
+  test('same name on two radios is ambiguous irrespective of signal strength', () {
     var rows = scan([], [rec(a, -50, address: 'u1'), rec(b, -60)]);
     rows = scan(rows, [rec(a, -45, address: 'u1'), rec(a, -50, address: 'u2'), rec(b, -60)]);
-    expect(names(rows), [a, b]);
+    expect(names(rows), [a, b, a]);
+    expect(rows.where(canBindNearby).map((r) => r['name']), [b]);
     expect(rows.first['address'], 'u1');
-    rows = scan(rows, [rec(a, -45, address: 'u2'), rec(b, -60)]);  // u1 not heard: the row follows u2
-    expect(names(rows), [a, b]);
+    rows = scan([], [rec(a, -45, address: 'u2'), rec(b, -60)]);
     expect(rows.first['address'], 'u2');
     // a busy recorder on iOS shows its board name until a scan response brings the full one, under the same identifier
     rows = scan(rows, [rec('LR-P3', -70, address: 'u3')]);

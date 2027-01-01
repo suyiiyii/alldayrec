@@ -219,8 +219,55 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
     }
   }
 
+  String _transferStatus(AppLocalizations l) {
+    final count = st['pending'] as int?, bytes = st['pendingBytes'] as num?;
+    final sync = syncSpec(st);
+    final left = sync.totalKb - sync.doneKb;
+    final queue = [
+      if (count != null && count >= 0) l.piecesPending(count),
+      if (bytes != null && bytes > 0) sizeText((bytes / 1024).ceil()),
+    ];
+    final lines = [
+      if (queue.isNotEmpty) [l.transferQueue, ...queue].join(' · '),
+      if (left > 0) [l.transferBacklog, sizeText(left)].join(' · ')
+      else if (sync.owedS > 0 || sync.stuckS > 0) beanOwed(l, sync)
+      else if (sync.phase == 'synced') l.allSynced,
+    ];
+    return lines.isEmpty ? l.transferUnknown : lines.join('\n');
+  }
+
+  Future<void> _remove(String name, {bool transfer = false}) async {
+    final l = AppLocalizations.of(context);
+    final choice = await showDialog<String>(context: context, builder: (c) => AlertDialog(
+      title: Text(transfer ? l.transferDevice : l.localRemove),
+      scrollable: true,
+      content: Text([name, if (transfer) _transferStatus(l), transfer ? l.transferBody : l.localBody].join('\n\n')),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(c), child: Text(l.cancel)),
+        if (transfer) ...[
+          TextButton(onPressed: () => Navigator.pop(c, 'cleared'), child: Text(l.mediaCleared)),
+          TextButton(onPressed: () => Navigator.pop(c, 'replaced'), child: Text(l.mediaReplaced)),
+        ] else FilledButton(onPressed: () => Navigator.pop(c, 'local'), child: Text(l.localRemove)),
+      ],
+    ));
+    if (!mounted || choice == null || r['name'] != name) return;
+    setState(() => unbinding = true);
+    try {
+      await _call(() async {
+        if (transfer) {
+          await Recorder.withoutLink(() => Recorder.release(name, choice));
+        }
+        await Recorder.localRemove(name);
+        await widget.onSource('mic');
+      });
+    } finally {
+      if (mounted) setState(() => unbinding = false);
+    }
+  }
+
   Future<void> _unbind(String name, bool linked, bool bean) async {
     final l = AppLocalizations.of(context);
+    if (bean || !linked) return _remove(name);
     final Map facts;
     try {
       facts = await prepareBoardAction(context, name, 'unbind', () async => mounted && r['name'] == name,
@@ -231,12 +278,11 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
       return;
     }
     if (!mounted) return;
-    // until it is all done, no adding: the page shows 添加录音设备 as soon as the binding is off the prefs, and a bind
-    // started then lost its new bond to this unbind's late removeBond (10-05)
     setState(() => unbinding = true);
     try {
       await _call(() async {
-        await Recorder.unbind(device: name, session: facts['session']);
+        final mode = await Recorder.unbind(device: name, session: facts['session']);
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(mode == 'verified' ? l.managedClear : l.clearConfirmed)));
         await widget.onSource('mic');
         await releaseHold(name);
       });
@@ -546,12 +592,25 @@ class _RecorderPageState extends State<RecorderPage> with FastProgress {
             ),
             const Divider(height: 20),
           ],
-          ListTile(
+          if (!bean) ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.phonelink_erase),
+            title: Text(l.localRemove),
+            subtitle: Text(l.localBody),
+            onTap: unbinding ? null : () => _remove(name),
+          ),
+          if (bean || live) ListTile(
             contentPadding: EdgeInsets.zero,
             leading: Icon(Icons.link_off_rounded, color: bean && fetching ? cs.outline : cs.error),
             title: Text(l.unbind, style: TextStyle(color: bean && fetching ? cs.outline : cs.error)),
             subtitle: Text(bean ? (fetching ? l.beanUnbindAfterSync : l.beanUnbindSub) : l.unbindSub),
             onTap: (bean && fetching) || unbinding ? null : () => _unbind(name, live, bean),
+          ),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.swap_horiz),
+            title: Text(l.transferDevice),
+            onTap: unbinding || fetching ? null : () => _remove(name, transfer: true),
           ),
         ]), [bean ? l.beanWifiHelp : l.manageHelp]),
       ]),

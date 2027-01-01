@@ -51,6 +51,7 @@ enum Recorder {
 
   /// Main thread only. An already running producer never learns another owner's paths.
   private static func selectAccount(_ a: [String: Any], resumeQueue: Bool) {
+    defer { Ownership.updateLogin(queue, a["ownershipBearer"] as? String) }
     let next = accounts.select(UploadTarget(a["server"] as? String, a["token"] as? String),
                                accountId: a["accountId"] as? String)
     let hasUploadToken = !(a["uploadToken"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -85,6 +86,7 @@ enum Recorder {
       markedAt = 0
       applyNotice(.clear)
       queue = next
+      Ownership.migrate(defaults)
       let signedIn = next.target != nil
       let isManaged = signedIn && (next.accountId != nil || hasUploadToken || explicitPollTalk == false)
       let allowPoll = signedIn && !isManaged && (explicitPollTalk ?? false)
@@ -215,6 +217,7 @@ enum Recorder {
       case "rememberMove": result(accounts.rememberMove(from: a["from"] as? String, to: a["to"] as? String))
       case "account":
         if a["verifyOnly"] as? Bool == true {
+          Ownership.updateLogin(queue, nil)
           if !queue.verifiesManaged(server: a["server"] as? String, accountId: a["accountId"] as? String) {
             selectAccount([:], resumeQueue: false)
           }
@@ -279,18 +282,26 @@ enum Recorder {
         n.identify(addr, seconds: sec, name: name) { err in
           result(err == nil ? nil : FlutterError(code: err!, message: nil, details: nil))
         }
-      case "bind":  // the recorder the person chose (address: its identifier): the link pairs with it next
-        if let old = defaults.string(forKey: "bleName"), old != a["name"] as? String {
-          defaults.removeObject(forKey: "hold:\(Ble.tag(old))")  // its backlog no longer comes from here (Dart: releaseHold)
+      case "bind", "verifySource", "release":
+        let p = defaults, add = call.method == "bind", scan = nearby
+        let transfer = call.method == "release"
+        let media = a["media"] as? String
+        guard let name = add ? a["name"] as? String : p.string(forKey: "bleName"),
+              let addr = add ? a["address"] as? String :
+                (p.string(forKey: "bleId") ?? (transfer || Bean.isBean(name) ? "" : nil)),
+              a["force"] as? Bool != true, !add || (scan != nil && a["confirmed"] as? Bool == true),
+              !transfer || (media != nil && a["device"] as? String == name)
+        else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
+        if call.method == "verifySource", link?.authorized == true || bean?.connected == true { return result(nil) }
+        Thread.detachNewThread {
+          do {
+            try Ownership.perform(p, name, addr, scan: add ? scan : nil, media: transfer ? media : nil, select: add)
+            DispatchQueue.main.async {
+              guard p === defaults else { return result(FlutterError(code: "cancelled", message: nil, details: nil)) }
+              result(nil)
+            }
+          } catch { DispatchQueue.main.async { result(FlutterError(code: "permission_denied", message: nil, details: nil)) } }
         }
-        defaults.set(a["name"] as? String, forKey: "bleName")
-        defaults.set(a["address"] as? String, forKey: "bleId")
-        defaults.set("ble", forKey: "source")
-        defaults.set(true, forKey: "bindPending")
-        defaults.set(a["force"] as? Bool ?? false, forKey: "bindForce")  // the recorder then forgets its other phones
-        for k in ["bleKicked", "bleModel", "bleFw"] { defaults.removeObject(forKey: k) }
-        syncWidgetRecordingState(feedback: nil)
-        result(nil)
       case "repair":
         guard let name = a["name"] as? String, let address = a["address"] as? String else {
           return result(FlutterError(code: "repairNotFound", message: nil, details: nil))
@@ -334,28 +345,26 @@ enum Recorder {
           let response = board.boardAction(device, action, a)
           DispatchQueue.main.async { result(response) }
         }
-      case "unbind":  // the recorder forgets every phone (when connected); this iPhone's keys stay (no API: Settings)
-        let defaults = Recorder.defaults, link = Recorder.link
+      case "unbind", "local_remove":
+        let p = defaults, board = link, clear = call.method == "unbind"
+        let verified = board?.managedClear == true
+        let expected = a["session"] as? String
+        guard let name = p.string(forKey: "bleName"), name == a["device"] as? String,
+              !clear || (board?.authorized == true && expected.map { board?.matchesSession($0) == true } == true)
+        else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
         Thread.detachNewThread {
-          let name = defaults.string(forKey: "bleName")
-          let expected = a["session"] as? String, device = a["device"] as? String
-          guard device == nil || name == device, expected.map({ link?.matchesSession($0) == true }) ?? true else {
-            DispatchQueue.main.async { result(FlutterError(code: "cancelled", message: nil, details: nil)) }
-            return
+          let ok = !clear || board?.forgetAll(expected) == true
+          DispatchQueue.main.async {
+            guard ok, defaults === p, name == p.string(forKey: "bleName") else {
+              let failure = board?.clearing == true ? "uncertain" : "permission_denied"
+              return result(FlutterError(code: ok ? "cancelled" : failure, message: nil, details: nil))
+            }
+            if link != nil || bean != nil { stop() }
+            for k in ["bleName", "bleId", "bleModel", "bleFw"] { p.removeObject(forKey: k) }
+            Ownership.clearSelection()
+            p.set("mic", forKey: "source")
+            if clear { result(verified ? "verified" : "legacy") } else { result(true) }
           }
-          // first: the link must not reconnect when the recorder drops it
-          for k in ["bleName", "bleId", "bleModel", "bleFw", "bindPending", "bindForce", "bleKicked"] { defaults.removeObject(forKey: k) }
-          defaults.set("mic", forKey: "source")
-          if let name {  // its backlog no longer comes from here, nor a fast transfer it was in
-            for k in ["hold", "wifiAt"] { defaults.removeObject(forKey: "\(k):\(Ble.tag(name))") }
-          }
-          link?.cancelRepairProbe()
-          let forgot = link?.forgetAll(expected) ?? false  // a bean is told nothing: only this phone forgets it
-          if let name {
-            DeviceLog.app(Ble.tag(name), "unbind", forgot ? "解除绑定：录音设备忘掉了所有手机"
-              : Bean.isBean(name) ? "解除绑定：这台手机不再连这颗录音豆（豆子那边什么也不改）" : "解除绑定：录音设备没连上，只有这台手机忘掉了它")
-          }
-          DispatchQueue.main.async { result(forgot) }
         }
       case "listen":  // the recorder's sound played on this phone as it comes (Listen.swift), or not; off when the app leaves the front
         let on = a["on"] as? Bool ?? false
@@ -363,6 +372,7 @@ enum Recorder {
         do { try l.listen(on); result(nil) } catch { result(FlutterError(code: "listen", message: error.localizedDescription, details: nil)) }
       case "beanWifi":  // the bean's Wi-Fi fast transfer, by hand (#431): its session takes it before the next transfer
         guard let b = bean else { return result(FlutterError(code: "notStarted", message: nil, details: nil)) }
+        guard b.connected else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
         b.wifiWanted = true  // while the bean records BeanSync logs bean_wifi_skip and goes on over BLE
         b.wifiStep = ["step": "asked"]  // until BeanSync's loop takes it: a BLE transfer under way stops first
         let vpn = BeanWifi.vpn()  // Shadowrocket's tunnel can take the socket (11-08): say so at the tap
@@ -440,12 +450,20 @@ enum Recorder {
         result(nil)
       case "source":
         if let src = a["source"] as? String, (src == "mic" || src == "ble") {
+          if src == "ble" && !Ownership.maySwitch(defaults) {
+            if a["restore"] as? Bool == true { return result(nil) }
+            return result(FlutterError(code: "permission_denied", message: nil, details: nil))
+          }
+          Ownership.clearSelection()
           defaults.set(src, forKey: "source")
           syncWidgetRecordingState(feedback: nil)
         }
         result(nil)
       case "pushTokens":
         if #available(iOS 17.0, *) { result(Glance.cachedPushTokens()) } else { result([]) }
+      case "prepareDfu":
+        guard link?.prepareDfu() == true else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
+        result(nil)
       case "dfu":  // a package from the server for `model`: only onto a recorder that said it is that model (DfuRun.swift)
         let zip = (a["zip"] as? FlutterStandardTypedData)?.data ?? Data(), id = defaults.string(forKey: "bleId")
         let allowLowBattery = a["allowLowBattery"] as? Bool == true
@@ -456,11 +474,13 @@ enum Recorder {
                                 allowLowBattery: allowLowBattery) {
           return result(FlutterError(code: no["code"] as! String, message: nil, details: no))
         }
+        guard Ownership.takeDfu() else { return result(FlutterError(code: "permission_denied", message: nil, details: nil)) }
         Dfu.log = DfuLog(device: Ble.tag(defaults.string(forKey: "bleName") ?? id!), from: defaults.string(forKey: "bleFw"),
                          to: a["version"] as? String ?? "?", bytes: zip.count, sha256: a["sha256"] as? String ?? "",
                          battery: a["battery"] as? Int, allowLowBattery: allowLowBattery)
         do { try Dfu.start(UUID(uuidString: id!)!, zip); result(nil) }  // refusal() checked the identifier
         catch {
+          Ownership.finishDfu()
           Dfu.log?.fail(nil, "固件包打不开：\(error)")
           result(FlutterError(code: "zip", message: "\(error)", details: nil))
         }
@@ -492,7 +512,7 @@ enum Recorder {
     case "state":
       return ["bean": BeanDebug.snapshot, "flags": BeanDebug.flags, "queued": BeanDebug.queued, "phone": BeanWifi.context()]
     case "ask":
-      guard bean != nil else { return ["error": "notStarted"] }
+      guard bean?.connected == true else { return ["error": "permission_denied"] }
       BeanDebug.ask(a["ask"] as? [String: Any] ?? [:])
       return ["queued": BeanDebug.queued]
     case "stopWifi":
@@ -518,7 +538,7 @@ enum Recorder {
             "uploadFails": uploader?.uploadFails ?? 0, "uploadHaltedAt": uploader?.haltedAt ?? 0,
             "source": (slicer != nil ? "mic" : l != nil || b != nil ? "ble" : nil) ?? NSNull(), "link": l?.state ?? b?.state ?? NSNull(),
             "repairCandidate": l?.repairCandidate ?? NSNull(),
-            "connected": l?.state["code"] as? String == "connected" || b?.connected == true, "tag": l?.tag ?? b?.name ?? NSNull(),
+            "connected": l?.authorized == true && l?.state["code"] as? String == "connected" || b?.connected == true, "tag": l?.tag ?? b?.name ?? NSNull(),
             "hw": l?.hw ?? b?.hw ?? NSNull(), "bleSlow": b?.bleSlow ?? NSNull(), "wifiNote": b?.wifiNote ?? NSNull(), "wifiStep": b?.wifiStep ?? NSNull(), "lastSync": l?.syncNote ?? NSNull(),
             "syncDone": l?.syncDoneKb ?? b?.syncDoneKb ?? NSNull(), "syncTotal": l?.syncTotalKb ?? b?.syncTotalKb ?? NSNull(), "syncLive": l?.syncLiveKb ?? NSNull(), "sync": l?.ledger ?? b?.ledger ?? NSNull(), "pausedUntil": l?.pausedUntil ?? b?.pausedUntil ?? NSNull(),
             "dfu": Dfu.state ?? NSNull(), "dfuBusy": Dfu.busy, "listen": l?.listening?.lines ?? NSNull(),
@@ -668,7 +688,7 @@ enum Recorder {
           "foreground": max(1, defaults.integer(forKey: "foreground")),
           "background": max(1, defaults.integer(forKey: "background")),
         ]
-        if start(values) != nil {
+        if start(values, restoring: true) != nil {
           syncWidgetRecordingState(feedback: WidgetWords.feedbackText(for: "openAppToStart"), expectedEpoch: epoch)
         }
       case .beanStart:
@@ -721,7 +741,7 @@ enum Recorder {
     values["token"] = target.token
     values["accountId"] = queue.accountId
     values["pollTalk"] = defaults.bool(forKey: "glancePollTalk") && !defaults.bool(forKey: "managedAuth")
-    _ = start(values)
+    _ = start(values, restoring: true)
   }
 
   /// New lengths from the server (the "slices" call, or Uploader from an upload's answer): the running slicer cuts its
@@ -734,9 +754,10 @@ enum Recorder {
   /// The piece length the BLE link cuts the live file into (the microphone's Slicer has its own).
   static func sliceS() -> Int { max(1, defaults.integer(forKey: foregroundApp ? "foreground" : "background")) }
 
-  private static func start(_ a: [String: Any]) -> String? {
+  private static func start(_ a: [String: Any], restoring: Bool = false) -> String? {
     guard UploadTarget(a["server"] as? String, a["token"] as? String) != nil else { return "connectionRequired" }
-    selectAccount(a, resumeQueue: false)
+    if !restoring { selectAccount(a, resumeQueue: false) }
+    if a["source"] as? String == "ble" && !Ownership.maySwitch(defaults) { return "permission_denied" }
     if slicer != nil || link != nil || bean != nil { return nil }
     for k in ["device", "source"] { defaults.set(a[k] as? String ?? "", forKey: k) }
     defaults.set(a["foreground"] as? Int ?? 1, forKey: "foreground")
@@ -1078,6 +1099,7 @@ enum Recorder {
       DispatchQueue.main.asyncAfter(deadline: .now() + s) { kill(getpid(), SIGKILL) }
     }
     let restored = queue
+    Ownership.migrate(defaults)
     DeviceLog.start(dir: restored.support, prefs: restored.prefs, target: { restored.target })
     foregroundApp = UIApplication.shared.applicationState != .background
     installLifecycleObservers()

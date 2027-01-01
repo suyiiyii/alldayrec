@@ -81,11 +81,17 @@ extension _BridgeControls on _HomeState {
           fail('device_not_connected');
         }
       }
+      if (source != 'phone') await Recorder.verifySource();
       await commit();
       await _setSource(source == 'phone' ? 'mic' : 'ble');
       return recorderSummary(await _bridgeState());
     }
 
+    final link = s['link'];
+    if (source != 'phone' && link is Map &&
+        (link['code'] == 'permission_denied' || link['detail'] == 'permission_denied')) {
+      fail('permission_denied');
+    }
     final recording = method == 'recording_control';
     final action = args['action'];
     final seconds = args['seconds'];
@@ -200,10 +206,9 @@ extension _BridgeControls on _HomeState {
     final l = AppLocalizations.of(context);
     Future<void> perform() async {
       if (op == 'unbind') {
-        final forgot = await Recorder.unbind(device: device, session: facts['session']);
+        await Recorder.unbind(device: device, session: facts['session']);
         if (current()) await _setSource('mic');
         if (current()) await releaseHold(device);
-        if (!forgot) fail('device_not_connected');
       } else if (firmware != null) {
         await installFirmware(
           firmware,

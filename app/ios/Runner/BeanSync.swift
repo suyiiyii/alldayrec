@@ -698,7 +698,7 @@ final class BeanSync {
   }
 
   /// One connection, from the key exchange until the link goes (io.receive throws). `steps`: the link's own, for the log.
-  func session(since: Int64, steps: String) throws {
+  func session(since: Int64, steps: String, authorize: () throws -> Bool = { true }) throws {
     self.since = bind ?? since
     timeline.connected(io.bootNow())
     reader = Bean.Reader(); inbox = []; xfer = nil; needList = true; askedAt = io.now(); liveFile = 0
@@ -726,6 +726,7 @@ final class BeanSync {
     do {
       let mine = Bean.keys()
       key = try step("encrypting", "密钥交换") { try Bean.session(mine, try ask(Bean.hello(Bean.pub(mine)), 0x2E01).payload) }
+      guard try authorize() else { return }
       let p = try step("status", "读设备信息") { try ask(Bean.info(), 0x0101).payload }
       rawInfo(p)
       hw = try Bean.info(p)

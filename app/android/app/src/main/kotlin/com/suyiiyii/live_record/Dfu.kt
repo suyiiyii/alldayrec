@@ -98,7 +98,7 @@ object Dfu {
                 android.util.Log.w("live-record", "dfu error $error type $errorType: $message")
                 ended()
             }
-            fun ended() { DfuServiceListenerHelper.unregisterProgressListener(ctx, this); if (RecordingAccount.epoch(ctx) == session) RecorderService.relink(ctx) }
+            fun ended() { Ownership.finishDfu(); DfuServiceListenerHelper.unregisterProgressListener(ctx, this); if (RecordingAccount.epoch(ctx) == session) RecorderService.relink(ctx) }
         })
         state = say("dfuPreparing"); busy = true
         android.util.Log.i("live-record", "dfu ${zip.name} to $address")

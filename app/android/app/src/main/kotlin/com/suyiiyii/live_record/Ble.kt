@@ -1,5 +1,6 @@
 package com.suyiiyii.live_record
 
+import android.os.SystemClock
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
@@ -38,6 +39,8 @@ import java.util.concurrent.TimeUnit
  *  its card and sends to a phone that follows it, the same bytes at the same file and offset. */
 object Ble {
     val STORE: UUID = UUID.fromString("7c3e0000-1a2b-4c5d-8e9f-6c6976657265")
+    val AUTH: UUID = UUID.fromString("7c3e0006" + STORE.toString().substring(8))
+    val SECURE: UUID = UUID.fromString("7c3e0007" + STORE.toString().substring(8))
     val TIME: UUID = UUID.fromString("7c3e0001-1a2b-4c5d-8e9f-6c6976657265")
     val CTRL: UUID = UUID.fromString("7c3e0002-1a2b-4c5d-8e9f-6c6976657265")
     val DATA: UUID = UUID.fromString("7c3e0003-1a2b-4c5d-8e9f-6c6976657265")
@@ -217,7 +220,6 @@ class Nearby(private val ctx: Context) {
     private val events = DeviceLog.channel()
     private class Seen(val name: String, val fullNameConfirmed: Boolean, val rssi: Int, val state: Int, val mv: Int, val card: Int, val busy: Boolean, val at: Long, val flags: Int = -1)
     private val seen = java.util.concurrent.ConcurrentHashMap<String, Seen>()
-    private val devices = java.util.concurrent.ConcurrentHashMap<String, BluetoothDevice>()
     private val adapter = ctx.getSystemService(BluetoothManager::class.java).adapter
     private val scanner = adapter.bluetoothLeScanner
     private val cb = object : ScanCallback() {
@@ -231,7 +233,6 @@ class Nearby(private val ctx: Context) {
             val st = Ble.state(r).takeIf { it >= 0 } ?: old?.state ?: -1
             val mv = Ble.extra(r, 1).takeIf { it >= 0 }?.times(20) ?: old?.mv ?: -1
             val card = Ble.extra(r, 2).takeIf { it >= 0 } ?: old?.card ?: -1
-            devices[r.device.address] = r.device
             seen[r.device.address] = Seen(name, confirmed != null, r.rssi, st, mv, card, !r.isConnectable, System.currentTimeMillis())
         }
     }
@@ -242,82 +243,19 @@ class Nearby(private val ctx: Context) {
 
     fun stop() = scanner?.stopScan(cb)
 
-    /** Brief unencrypted GATT write to LR_FIND (7c3e0005) on any idle nearby recorder, then close immediately. */
-    @Suppress("DEPRECATION")
-    fun identify(address: String, seconds: Int, name: String? = null): String? {
-        val t0 = android.os.SystemClock.elapsedRealtime()
-        val secInt = seconds.coerceIn(0, 60)
-        val target = name?.takeIf { it.isNotBlank() } ?: seen[address]?.name
-        var outErr: String? = null
-        if (!adapter.isEnabled) {
-            outErr = "bluetoothOff"
-            Ble.logFind("nearby", target, secInt, 0L, outErr, events)
-            return outErr
-        }
-        val dev = devices[address] ?: try { adapter.getRemoteDevice(address) } catch (_: Exception) { null }
-        if (dev == null) {
-            outErr = "findNotFound"
-            Ble.logFind("nearby", target, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr, events)
-            return outErr
-        }
-        val sec = secInt.toByte()
-        val done = CompletableFuture<String?>()
-        var gatt: BluetoothGatt? = null
-        outErr = "findConnectFailed"
-        try {
-            gatt = dev.connectGatt(ctx, false, object : BluetoothGattCallback() {
-                override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-                    if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                        if (!g.discoverServices()) done.complete("findConnectFailed")
-                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
-                        done.complete("findConnectFailed")
-                    }
-                }
-                override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-                    if (status != BluetoothGatt.GATT_SUCCESS) { done.complete("findConnectFailed"); return }
-                    val ch = g.getService(Ble.STORE)?.getCharacteristic(Ble.FIND)
-                    if (ch == null) { done.complete("findUnsupported"); return }
-                    val payload = byteArrayOf(sec)
-                    val ok = if (Build.VERSION.SDK_INT >= 33) {
-                        g.writeCharacteristic(ch, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
-                    } else {
-                        ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                        ch.value = payload
-                        g.writeCharacteristic(ch)
-                    }
-                    if (!ok) done.complete("findWriteFailed")
-                }
-                override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
-                    done.complete(if (status == BluetoothGatt.GATT_SUCCESS) null else "findWriteFailed")
-                }
-            }, BluetoothDevice.TRANSPORT_LE)
-            outErr = if (gatt == null) "findConnectFailed"
-                     else try { done.get(8, TimeUnit.SECONDS) } catch (_: Exception) { "findTimeout" }
-            return outErr
-        } finally {
-            try { gatt?.disconnect() } catch (_: Exception) {}
-            try { gatt?.close() } catch (_: Exception) {}
-            Ble.logFind("nearby", target ?: dev.name, secInt, android.os.SystemClock.elapsedRealtime() - t0, outErr, events)
-        }
-    }
+    internal fun unique(name: String, addr: String, clear: Boolean = false) =
+        RecorderScan.unique(list(), name, addr, clear)
 
-    /** Seen in the last 5 s, nearest first. */
+    fun identify(address: String, seconds: Int, name: String?): String? = try {
+        Ownership.perform(ctx, checkNotNull(name), address, find = seconds, scan = this)
+        null
+    } catch (_: Exception) { "permission_denied" }
+
     fun list() = seen.entries.filter { System.currentTimeMillis() - it.value.at < 5000 }.sortedByDescending { it.value.rssi }
         .map { (address, s) -> mapOf("name" to s.name, "fullNameConfirmed" to s.fullNameConfirmed, "address" to address, "rssi" to s.rssi, "state" to s.state, "mv" to s.mv, "card" to s.card, "busy" to s.busy, "flags" to s.flags) }
 }
 
-/** Finds the recorder by scanning for its service (always: the board's address is random static, and a device made
- *  from a bare address after a Bluetooth restart is tried as public and times out, status 147, 10-03): the one the
- *  person chose on the add-recorder page (prefs bleName). Each connection runs a session on its own thread, one GATT
- *  operation at a time: pair, only right after that choice (prefs bindPending; with bindForce the recorder then
- *  forgets its other phones), follow the record stream into a mirror of the board's files (`recorder`/<name>, see
- *  Mirror), READ what the mirror lacks (what was recorded while away, a lost notify), put the phone's clock into the
- *  stream on connect and every 10 minutes, turn the mirror into dated Ogg pieces in `chunks` (the upload queue) and
- *  delete from the card what is mirrored and uploaded. Battery and card are read every minute. A dropped link is
- *  reconnected with autoConnect, which waits for the device to come back in range. Permissions are checked before the
- *  service starts.
- *  Binding is the app's soft limit: a recorder that forgot this phone (another phone took it) is not
- *  paired again behind the person's back; the link stops and says so (prefs bleKicked) until they add it again. */
+/** One physical link. Every reconnect repeats scan and authorization. */
 @SuppressLint("MissingPermission")
 class BleLink(private val ctx: Context, private val prefs: SharedPreferences, private val chunks: File, private val undated: File,
               private val sliceS: () -> Int, private val onPiece: (Int) -> Unit,
@@ -350,6 +288,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                     main.removeCallbacksAndMessages(null)
                     gatt?.let { abort(it) }
                     gatt?.close(); gatt = null
+                    permit?.close()
                     state = say("bluetoothOff")
                 }
                 BluetoothAdapter.STATE_ON -> {
@@ -360,7 +299,45 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         }
     }
 
+    @Volatile private var permit: Ownership? = null
+    @Volatile private var trial: CompletableFuture<Boolean>? = null
+    @Volatile private var identify: Int? = null
+    @Volatile var clearing = false
+        private set
+    private val auth = LinkedBlockingQueue<ByteArray>()
+    private var disconnected = CompletableFuture<Boolean>()
+    private var timeout = 0L
+    fun prepareDfu() = authorized() && permit?.prepareDfu() == true
+    val managedClear get() = permit?.managed == true
+    fun authorized() = permit?.active() == true && gatt != null && !clearing
+
+    internal fun trial(d: BluetoothDevice, access: Ownership, find: Int?) {
+        val ready = CompletableFuture<Boolean>()
+        trial = ready
+        permit = access
+        identify = find
+        try {
+            connect(d, false)
+            check(ready.get(100, TimeUnit.SECONDS))
+        } finally {
+            on = false
+            gatt?.let { it.disconnect(); it.close() }
+            gatt = null
+        }
+    }
+
+    private fun prove(g: BluetoothGatt, a: Ownership): ByteArray {
+        auth.clear()
+        return try {
+            a.prove({ type, bytes, ms ->
+                timeout = ms
+                write(g, Ble.STORE, when (type) { 0 -> Ble.CTRL; 5 -> Ble.SECURE; else -> Ble.AUTH }, bytes)
+            }, { ms -> auth.poll(ms, TimeUnit.MILLISECONDS) ?: throw Gone() })
+        } finally { timeout = 0 }
+    }
+
     fun start() {
+        Ownership.migrate(prefs)
         ctx.registerReceiver(adapterState, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
         scan()
     }
@@ -373,30 +350,51 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         try { adapter.bluetoothLeScanner?.stopScan(scanCb) } catch (_: Exception) {}
         gatt?.let { abort(it); it.disconnect(); it.close() }
         gatt = null
+        permit?.close()
     }
 
     private fun scan() {
         val scanner = adapter.bluetoothLeScanner ?: return retry(say("bluetoothNotOn")) { scan() }
         val bound = prefs.getString("bleName", null) ?: run { state = say("unbound"); return }
         if (prefs.getBoolean("bleKicked", false)) { state = say("kicked"); return }
+        matches.clear()
         state = say("scanning", "name" to bound)
         // filtered by service: unfiltered scans are paused while the screen is off
         scanner.startScan(listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(Ble.STORE)).build()),
             ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scanCb)
     }
 
+    private val matches = mutableSetOf<String>()
     private val scanCb = object : ScanCallback() {
         override fun onScanResult(type: Int, r: ScanResult) {
             val name = Ble.fullName(r) ?: return
             if (name != prefs.getString("bleName", null)) return
             val st = Ble.state(r)
             advertisement = r.scanRecord?.getManufacturerSpecificData(0xFFFF)
-            if (!r.isConnectable) { state = say("elsewhere", "name" to name); return }
-            adapter.bluetoothLeScanner?.stopScan(this)
-            Log.i("live-record", "ble found ${r.device.address} $name rssi=${r.rssi} state=$st")
-            prefs.edit().putString("bleAddress", r.device.address).apply()  // for a firmware update
-            onName(Ble.tag(name))
-            if (on) connect(r.device, false)
+            if (!matches.add(r.device.address) || matches.size != 1) return
+            main.postDelayed({
+                adapter.bluetoothLeScanner?.stopScan(this)
+                if (!on || gatt != null) return@postDelayed
+                if (matches.size != 1 || !r.isConnectable || prefs.getString("bleAddress", null) != r.device.address)
+                    return@postDelayed retry(say("away")) { scan() }
+                Thread {
+                    try {
+                        val bonded = r.device.bondState == BluetoothDevice.BOND_BONDED
+                        check(bonded && (st < 0 || st and 1 != 0))
+                        val flags = Ownership.scan(ctx, name, r.device.address).flags
+                        check(flags < 0 || flags and 1 != 0)
+                        val access = Ownership(ctx, prefs, name, r.device.address, flags)
+                        access.open(oldBond = true)
+                        main.post {
+                            if (on && gatt == null && access.valid() && prefs.getString("bleName", null) == name &&
+                                prefs.getString("bleAddress", null) == access.address) {
+                                permit = access
+                                connect(r.device, false)
+                            } else access.close()
+                        }
+                    } catch (_: Exception) { retry(say("linkError", "detail" to "permission_denied"), 30000) { scan() } }
+                }.start()
+            }, 2000)
         }
         override fun onScanFailed(code: Int) = retry(say("scanFailed", "err" to code)) { scan() }
     }
@@ -410,7 +408,22 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     private fun connect(d: BluetoothDevice, auto: Boolean) {
         state = if (auto) say("away", "lastSeen" to lastSeen) else say("connecting")
         sessionId = UUID.randomUUID().toString()
-        gatt = d.connectGatt(ctx, auto, cb, BluetoothDevice.TRANSPORT_LE) ?: return retry(say("connectFailed")) { connect(d, true) }
+        disconnected = CompletableFuture()
+        check(on && permit?.valid() == true)
+        gatt = d.connectGatt(ctx, false, cb, BluetoothDevice.TRANSPORT_LE)
+        if (gatt == null) {
+            permit?.close()
+            if (trial != null) { trial?.complete(false); return }
+            return retry(say("connectFailed")) { scan() }
+        }
+        val bound = gatt
+        fun watch() {
+            if (gatt !== bound || !on) return
+            val a = permit
+            if (a == null || !a.valid() || a.committed && trial == null && !a.active()) bound?.disconnect()
+            else main.postDelayed({ watch() }, 1000)
+        }
+        watch()
     }
 
     @Volatile private var pairingFailed = false
@@ -428,11 +441,12 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     private val commandBusy = java.util.concurrent.atomic.AtomicBoolean()
 
     fun command(device: String, op: Int, payload: ByteArray, expect: Boolean, timeout: Int): Pair<String?, ByteArray?> {
+        if (!authorized()) return "permission_denied" to null
         if (op !in 0x30..0x7f) return "opcode_forbidden" to null
         if (!Ble.allowedCommand(op, payload.size)) return "invalid_params" to null
         if (!Ble.fullName(device)) return "device_not_supported" to null
         val bound = gatt ?: return "device_not_connected" to null
-        fun ready() = on && gatt === bound && state["code"] == "connected" && hw["name"] == device &&
+        fun ready() = authorized() && on && gatt === bound && state["code"] == "connected" && hw["name"] == device &&
             prefs.getString("bleName", null) == device
         if (!ready()) return "device_not_connected" to null
         if (!commandBusy.compareAndSet(false, true)) return "busy" to null
@@ -478,11 +492,16 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         val f = CompletableFuture<ByteArray>()
         pending = f
         var tries = 0
-        while (!start()) {  // the stack is busy with something else (a notify subscription by Android itself)
+        val access = permit ?: throw Gone()
+        val bound = gatt ?: throw Gone()
+        while (true) {
+            if (!on || !access.valid() || bound !== gatt || permit !== access ||
+                access.committed && trial == null && !access.active()) throw Gone()
+            if (start()) break
             if (++tries > 20 || gatt == null) throw Exception("$what could not start")
             Thread.sleep(50)
         }
-        try { return f.get(timeoutS, TimeUnit.SECONDS) } catch (e: java.util.concurrent.ExecutionException) { throw e.cause!! }
+        try { return f.get(minOf(timeout.takeIf { it > 0 } ?: (timeoutS * 1000), permit?.left() ?: 0), TimeUnit.MILLISECONDS) } catch (e: java.util.concurrent.ExecutionException) { throw e.cause!! }
     }
 
     private fun done(status: Int, value: ByteArray = ByteArray(0)) {
@@ -509,7 +528,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         val ch = chr(g, s, c)
         g.setCharacteristicNotification(ch, on)
         val d = ch.getDescriptor(Ble.CCCD)
-        val v = if (on) BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE else BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+        val v = if (c == Ble.AUTH) BluetoothGattDescriptor.ENABLE_INDICATION_VALUE else if (on) BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE else BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
         op("${if (on) "subscribe" else "unsubscribe"} $c") {
             if (Build.VERSION.SDK_INT >= 33) g.writeDescriptor(d, v) == BluetoothGatt.GATT_SUCCESS
             else { d.value = v; g.writeDescriptor(d) }
@@ -537,26 +556,57 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     }
 
     private fun session(g: BluetoothGatt) {
-        val name = prefs.getString("bleName", null) ?: g.device.name ?: g.device.address
+        val access = permit ?: return g.disconnect()
+        val name = access.name
         try {
             step("mtu", "已连接，协商包长") { op("mtu") { g.requestMtu(512) } }  // a record per notify
-            val adding = prefs.getBoolean("bindPending", false)
-            if (g.device.bondState != BluetoothDevice.BOND_BONDED) {
-                if (!adding) return kicked(g, "this phone's bond is gone")
-                if (!step("pairing", "正在配对") { bond(g.device) }) {
-                    Log.w("live-record", "ble pairing with $name failed")
-                    pairingFailed = true
-                    state = say("pairingFailed")
-                    g.disconnect()
-                    return
-                }
-            }
+            val adding = access.explicit
             step("services", "读取设备服务") { op("services") { g.discoverServices() } }
-            // the first encrypted read: a recorder that no longer knows this phone fails it
-            try { read(g, Ble.STORE, Ble.TIME) } catch (e: Exception) {
-                if (!adding && e.message in AUTH_FAILED) return kicked(g, "${e.message}") else throw e
+            val service = checkNotNull(g.getService(Ble.STORE))
+            val a = service.getCharacteristic(Ble.AUTH)
+            val b = service.getCharacteristic(Ble.SECURE)
+            access.discover(a != null, b != null)
+            if (access.managed) {
+                check(a.properties and 0x28 == 0x28 && b.properties and 8 != 0)
+                subscribe(g, Ble.STORE, Ble.AUTH)
+                access.commit(prove(g, access))
+                if (!access.committed) { trial?.complete(true); return }
+            } else {
+                if (adding && access.action == "repair" && g.device.bondState == BluetoothDevice.BOND_BONDED) {
+                    check(Ble.removeBond(g.device))
+                    // removeBond only queues the request. Do not reuse the stale keys.
+                    val until = SystemClock.elapsedRealtime() + 5000
+                    while (g.device.bondState != BluetoothDevice.BOND_NONE) {
+                        check(on && gatt === g && access.valid() && SystemClock.elapsedRealtime() < until)
+                        Thread.sleep(50)
+                    }
+                    check(on && gatt === g && access.valid())
+                }
+                if (g.device.bondState != BluetoothDevice.BOND_BONDED) {
+                    if (!adding) return kicked(g, "this phone's bond is gone")
+                    if (!step("pairing", "正在配对") { bond(g.device) }) {
+                        Log.w("live-record", "ble pairing with $name failed")
+                        pairingFailed = true
+                        state = say("pairingFailed")
+                        g.disconnect()
+                        return
+                    }
+                }
+                // the first encrypted read: a recorder that no longer knows this phone fails it
+                try { read(g, Ble.STORE, Ble.TIME) } catch (e: Exception) {
+                    if (!adding && e.message in AUTH_FAILED) return kicked(g, "${e.message}") else throw e
+                }
+                access.commit()
             }
-            live.clear(); ctrl.clear(); data.clear()
+            check(access.valid() && gatt === g && on)
+            if (trial != null) {
+                identify?.let { check(writeFind(g, it) == null) }
+                trial?.complete(true)
+                return
+            }
+            access.select()
+            onName(Ble.tag(name))
+            jobs.clear(); live.clear(); ctrl.clear(); data.clear()
             syncDoneKb = 0; syncTotalKb = 0; syncLiveKb = 0
             subscribe(g, Ble.STORE, Ble.CTRL)  // replies to LIST/READ/DELETE/FORMAT
             subscribe(g, Ble.STORE, Ble.DATA)
@@ -564,15 +614,8 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             var synced = step("clock", "给设备对时") { sync(g) }
             val st = step("status", "读取设备状态") { status(g, name, fresh = true) }
             Log.i("live-record", "ble status: boot ${st.boot} frame ${st.frame} " + hw.entries.joinToString(" ") { "${it.key}=${it.value}" })
-            if (adding) {
-                if (prefs.getBoolean("bindForce", false)) step("forgetOthers", "让录音设备忘掉其他手机") {
-                    val r = reply(g, byteArrayOf(5), 0x85)  // FORGET: every phone but this one
-                    Log.i("live-record", "ble forgot other phones: ${r?.let { le(it).getInt(1) }}")
-                }
-                prefs.edit().remove("bindPending").remove("bindForce").apply()
-                Log.i("live-record", "ble bound $name")
-            }
-            val m = Mirror(File(chunks.parentFile, "recorder/${Ble.tag(name)}"))
+            val m = Mirror(File(chunks.parentFile, "recorder/" + Ble.tag(name) + "/" + access.generation))
+            m.floor = access.floor
             mirrorName = Ble.tag(name); boot = st.boot
             if (m.reused(st.boot.toLong(), st.frame, st.at, chunks, undated, mirrorName)) {
                 Log.w("live-record", "ble boot ${st.boot} was counted before: the mirror's files and 'T' records of it dropped")
@@ -600,7 +643,13 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             // One loop for the link: LIVE as it comes, and one READ at a time alongside it for what the mirror
             // lacks (nextRead). LIVE waits only while the file it goes on in is READ (at connect, after a hole, at a new
             // file): a backlog of days no longer holds back what is said now
-            while (gatt === g && on) {
+            while (gatt === g && on && !clearing) {
+                check(access.active())
+                if (access.due) {
+                    ack(); endRead(g, m); data.clear()
+                    access.next(false)
+                    access.commit(if (access.managed) prove(g, access) else null)
+                }
                 if (refollow) {  // a hole in the live file no card can fill: LIVE goes on in a new file, dated at once
                     refollow = false
                     follow(g)
@@ -650,10 +699,13 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                 if (!took && reading != null) Thread.sleep(10)  // a READ's DATA on its way
             }
         } catch (e: Gone) {
+            g.disconnect()
         } catch (e: Exception) {
+            if (!access.committed) { state = say("linkError", "detail" to "permission_denied"); g.disconnect(); return }
             Log.w("live-record", "ble session: $e")
             if (gatt === g) { state = say("linkError", "detail" to (e.message ?: "$e")); g.disconnect() }
         } finally {
+            trial?.complete(false)
             syncDoneKb = 0; syncTotalKb = 0; syncLiveKb = 0  // no link, no catch-up under way
         }
     }
@@ -678,7 +730,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
 
     /** Pause the recording for `s` seconds (0: go on now); the recorder keeps the time itself. */
     fun pause(s: Int) {
-        if (gatt == null) throw Exception("not connected")
+        if (!authorized()) throw Exception("permission_denied")
         jobs.put { g, _ -> writePause(g, s) }
     }
 
@@ -695,7 +747,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         val t0 = android.os.SystemClock.elapsedRealtime()
         val secInt = seconds.coerceIn(0, 60)
         val target = prefs.getString("bleName", null) ?: mirrorName.takeIf { it.isNotEmpty() }
-        if (gatt == null) {
+        if (!authorized()) {
             if (logNotConnected) Ble.logFind("bound", target, secInt, 0L, "notConnected", events)
             return "notConnected"
         }
@@ -732,14 +784,33 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
 
     fun forgetAll(expected: String?): Boolean {
         val bound = gatt ?: return false
-        if (expected != null && expected != sessionId) return false
-        val until = android.os.SystemClock.elapsedRealtime() + 5000
+        val access = permit ?: return false
+        if (!authorized() || expected == null || expected != sessionId) return false
         val done = CompletableFuture<Boolean>()
-        jobs.put { g, _ -> done.complete(try { if (g !== bound || android.os.SystemClock.elapsedRealtime() >= until) false else { write(g, Ble.STORE, Ble.CTRL, byteArrayOf(5, 1)); true } } catch (e: Exception) { false }) }
-        // 5 s: a session that runs no jobs (still taking the card) would hold the unbinding up for nothing
-        return try { done.get(5, TimeUnit.SECONDS) } catch (e: Exception) { false }
+        val start = android.os.SystemClock.elapsedRealtime()
+        jobs.put { g, _ ->
+            if (g !== bound || android.os.SystemClock.elapsedRealtime() - start > 5000) done.complete(false)
+            else try {
+                access.next(true)
+                clearing = true
+                val receipt = if (access.managed) prove(g, access) else {
+                    ctrl.clear()
+                    val sent = android.os.SystemClock.elapsedRealtime()
+                    val reply = reply(g, byteArrayOf(5, 1), 0x85)
+                    check(reply?.size == 5 && disconnected.get(6, TimeUnit.SECONDS))
+                    val state = Ownership.scan(ctx, access.name, access.address, clear = true).flags
+                    check(state >= 0 && state and 1 == 0 && android.os.SystemClock.elapsedRealtime() - sent <= 30000)
+                    null
+                }
+                access.commit(receipt)
+                done.complete(true)
+            } catch (_: Exception) {
+                if (clearing) access.uncertain()
+                done.complete(false)
+            } finally { g.disconnect() }
+        }
+        return runCatching { done.get(100, TimeUnit.SECONDS) }.getOrDefault(false)
     }
-
 
     /** What the app asks of the connected board, run on the session thread between status reads. */
     private val jobs = LinkedBlockingQueue<(BluetoothGatt, Mirror) -> Unit>()
@@ -755,11 +826,12 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     // can neither follow a reconnect nor start after its caller has timed out.
     fun boardAction(device: String, action: String, args: Map<*, *>): Map<String, Any> {
         fun error(code: String) = mapOf("error" to code)
+        if (!authorized()) return error("permission_denied")
         val bound = gatt ?: return error("device_not_connected")
         val deadline = android.os.SystemClock.elapsedRealtime() + 15000
         val done = CompletableFuture<Map<String, Any>>()
         jobs.put { g, m ->
-            fun ready() = on && g === bound && gatt === g && state["code"] == "connected" &&
+            fun ready() = authorized() && on && g === bound && gatt === g && state["code"] == "connected" &&
                 Ble.fullName(device) && hw["name"] == device && prefs.getString("bleName", null) == device
             fun valid() = ready() && android.os.SystemClock.elapsedRealtime() < deadline
             try {
@@ -875,6 +947,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         val until = System.currentTimeMillis() + waitMs
         while (System.currentTimeMillis() < until) {
             val r = ctrl.poll(1, TimeUnit.SECONDS) ?: continue
+            if (r.isEmpty()) throw Gone()
             if (r[0] == op.toByte()) return r
         }
         return null
@@ -1237,20 +1310,33 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     private val cb = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             Log.i("live-record", "ble state=$newState status=$status")
+            if (g !== gatt) return
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 Thread { session(g) }.start()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                disconnected.complete(true)
                 abort(g)
+                if (clearing) ctrl.offer(byteArrayOf()) // after any already queued clear reply
+                if (!clearing && trial == null) {
+                    auth.offer(byteArrayOf())
+                    permit?.close()
+                }
                 g.close()
                 if (gatt !== g) return  // an old link, already given up (Bluetooth turned off)
                 gatt = null
+                if (trial != null || clearing) {
+                    // A board may disconnect immediately after its signed management receipt.
+                    if (!clearing && permit?.action !in listOf("claim", "release")) trial?.complete(false)
+                    auth.offer(byteArrayOf())
+                    return
+                }
                 events.disconnected(mirrorName.ifEmpty { Ble.tag(g.device.name ?: g.device.address) }, status)
                 lastSeen = System.currentTimeMillis()
                 // a pairing that did not finish (a dialog left alone) waits a little; unbound or kicked: no reconnecting
                 val wait = if (pairingFailed) 30_000L else 0L
                 pairingFailed = false
                 if (on && prefs.getString("bleName", null) != null && !prefs.getBoolean("bleKicked", false))
-                    main.postDelayed({ if (on) connect(g.device, true) }, wait)
+                    main.postDelayed({ if (on) scan() }, wait)
             }
         }
 
@@ -1260,22 +1346,25 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             done(BluetoothGatt.GATT_SUCCESS)
         }
 
-        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = done(status)
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) { if (g === gatt) done(status) }
 
-        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, status: Int) = done(status, value)
+        override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, status: Int) { if (g === gatt) done(status, value) }
 
         @Deprecated("before Android 13")
         @Suppress("DEPRECATION")
         override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) =
             onCharacteristicRead(g, c, c.value ?: ByteArray(0), status)
 
-        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) = done(status)
+        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) { if (g === gatt) done(status) }
 
-        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) = done(status)
+        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) { if (g === gatt) done(status) }
 
-        override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) = done(status, byteArrayOf(rssi.toByte()))
+        override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) { if (g === gatt) done(status, byteArrayOf(rssi.toByte())) }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
+            if (g !== gatt || permit?.valid() != true) return
+            if (c.uuid == Ble.AUTH) { auth.offer(value); return }
+            if (!authorized() && !(clearing && c.uuid == Ble.CTRL)) return
             when (c.uuid) {
                 Ble.LIVE -> { live.put(value); listening?.feed(value) }
                 Ble.CTRL -> if (value.isNotEmpty()) {

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'l10n/app_localizations.dart';
 import 'page_widgets.dart';
@@ -9,12 +10,12 @@ import 'recorder.dart';
 import 'recorder_status.dart';
 import 'settings.dart';
 
-bool canBindNearby(Map device) => device['fullNameConfirmed'] == true &&
+bool canBindNearby(Map device) => device['ambiguous'] != true && device['fullNameConfirmed'] == true &&
     RegExp(r'^(LR-[A-Z0-9]+(?:-[A-Z0-9]+)*|D3200)-[0-9A-F]{4}$').hasMatch(device['name']);
 
 /// The add-recorder page's rows after a scan (Recorder.nearby: the ones seen in the last 5 s, strongest first). A row
 /// keeps its place while the page is open, so the one under a finger is the one it pressed: one already listed is
-/// updated where it is (found by address, or by its full name: one name, one row), a new one goes to the end (the first
+/// updated where it is (found by address, keeping distinct radios separate), a new one goes to the end (the first
 /// scan's come strongest first) and one missing from 3 scans in a row stays where it was, 'gone' (Android restarts its
 /// scan every 30 s, which empties one). 'nearest' marks the strongest of several not gone, and moves to another only
 /// 6 dB stronger: RSSI swings a few dB from scan to scan.
@@ -22,9 +23,9 @@ List<Map> mergeNearby(List<Map> rows, List scan) {
   final out = [for (final r in rows) {...r, 'missed': (r['missed'] as int) + 1}];
   for (final Map d in scan) {
     var i = out.indexWhere((r) => r['address'] == d['address']);
-    // a name is the recorder's own (a bean's from its MAC): its address may change between scans
-    if (i < 0 && canBindNearby(d)) {
-      i = out.indexWhere((r) => canBindNearby(r) && r['name'] == d['name']);
+    if (i < 0 && canBindNearby(d) && scan.where((x) => x['name'] == d['name']).length == 1) {
+      final same = out.where((r) => r['name'] == d['name']);
+      if (same.length == 1) i = out.indexOf(same.single);
     }
     if (i < 0) {
       out.add({...d, 'missed': 0});
@@ -35,6 +36,7 @@ List<Map> mergeNearby(List<Map> rows, List scan) {
     }
   }
   for (final r in out) {
+    r['ambiguous'] = scan.where((x) => x['name'] == r['name']).map((x) => x['address']).toSet().length > 1;
     r['gone'] = r['missed'] >= 3;
   }
   final live = out.where((r) => !r['gone']).toList();
@@ -50,10 +52,7 @@ List<Map> mergeNearby(List<Map> rows, List scan) {
   return out;
 }
 
-/// Adding a recorder: the permissions the link needs, then the recorders around in the order found (mergeNearby: they
-/// do not move while the page is open, the nearest is marked) with the state each advertises. An unbound one binds with
-/// one tap; one bound to another phone only after a confirmation (it then forgets that phone); one connected to another
-/// phone cannot be reached until that phone lets go; one no longer seen is greyed out. Pops true once one is chosen.
+/// The current source stays active until native authorization succeeds.
 class AddRecorderPage extends StatefulWidget {
   const AddRecorderPage({super.key});
   @override
@@ -96,24 +95,32 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
     if (mounted) setState(() { perms = p; found = mergeNearby(found, f); });
   }
 
-  Future<void> _bind(Map d, bool force) async {
-    if (!canBindNearby(d)) return;
-    if (force) {
-      final l = AppLocalizations.of(context);
-      final ok = await showDialog<bool>(context: context, builder: (c) => AlertDialog(
-        title: Text(l.bindTitle(d['name'])),
-        content: Text(l.bindForceBody),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(c, false), child: Text(l.cancel)),
-          TextButton(onPressed: () => Navigator.pop(c, true), child: Text(l.forceBind)),
-        ],
-      ));
-      if (ok != true) return;
+  bool binding = false;
+
+  Future<void> _bind(Map d) async {
+    if (binding || !canBindNearby(d)) return;
+    final l = AppLocalizations.of(context);
+    final ok = await showDialog<bool>(context: context, builder: (c) => AlertDialog(
+      title: Text(l.bindTitle(d['name'])),
+      content: Text((d['name'] as String).startsWith('D3200-') ? l.beanConfirm : l.pairConfirm),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(c, false), child: Text(l.cancel)),
+        FilledButton(onPressed: () => Navigator.pop(c, true), child: Text(l.bind)),
+      ],
+    ));
+    if (ok != true || !mounted) return;
+    setState(() => binding = true);
+    try {
+      final old = (await Recorder.recorder())['name'] as String?;
+      await Recorder.bind(d['name'], d['address']);
+      await Recorder.withoutLink(() async {});
+      if (old != null && old != d['name']) await releaseHold(old);
+      if (mounted) Navigator.pop(context, true);
+    } on PlatformException catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(platformText(context, e))));
+    } finally {
+      if (mounted) setState(() => binding = false);
     }
-    final old = (await Recorder.recorder())['name'] as String?;
-    await Recorder.withoutLink(() => Recorder.bind(d['name'], d['address'], force));
-    if (old != null && old != d['name']) await releaseHold(old);  // the one bound before: no longer this phone's
-    if (mounted) Navigator.pop(context, true);
   }
 
   @override
@@ -171,14 +178,16 @@ class _AddRecorderPageState extends State<AddRecorderPage> {
     // the scan response, which a busy recorder seldom gets across
     final busy = d['busy'] == true || (state >= 0 && state & 2 != 0), bound = state >= 0 && state & 1 != 0;
     final near = [l.signalFar, l.signalMid, l.signalNear][signalLevel(rssi)];
-    final (String what, Widget? action) = d['gone']
+    final (String what, Widget? action) = d['ambiguous'] == true
+        ? (l.sameName, null)
+        : d['gone']
         ? (l.signalLost, null)
         : busy
             ? (l.busyOtherPhone, null)
             : bound
-                ? (l.boundOtherPhone, TextButton(onPressed: () => _bind(d, true), child: Text(l.forceBind)))
+                ? (l.boundOtherPhone, TextButton(onPressed: binding ? null : () => _bind(d), child: Text(l.bind)))
                 : (beanText(l, d).isNotEmpty ? '' : state < 0 ? l.oldFirmware : l.notBound,  // a bean: its vendor binding state
-                    FilledButton(onPressed: () => _bind(d, false), child: Text(l.bind)));
+                    FilledButton(onPressed: binding ? null : () => _bind(d), child: Text(l.bind)));
     return Card.outlined(
       child: ListTile(
         enabled: !d['gone'],
