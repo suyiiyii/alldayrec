@@ -21,7 +21,6 @@ class SettingsPage extends StatefulWidget {
   final AccountAuthAdapter adapter;
   final AccountPrivacyApi privacyApi;
   final String version;
-  final Future<void> Function(bool on) onLockScreenTalk;  // the same
   final ValueChanged<String> onLanguage;
   final VoidCallback onCheckUpdate;
   final void Function(String title, String path) onWeb;  // opens a page of the server
@@ -31,7 +30,6 @@ class SettingsPage extends StatefulWidget {
     required this.settings,
     required this.adapter,
     required this.version,
-    required this.onLockScreenTalk,
     required this.onLanguage,
     required this.onCheckUpdate,
     required this.onWeb,
@@ -45,8 +43,6 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  late bool glance = widget.settings.glance;
-  bool _glanceBusy = false;
   String? _language;
   bool _languageBusy = false;
   bool _loading = true;  // the two the server keeps
@@ -91,23 +87,6 @@ class _SettingsPageState extends State<SettingsPage> {
       _retention ??= results[0] as AudioRetentionState?;
       _voiceprintsSupported |= results[1] == true;
     });
-  }
-
-  Future<void> _setGlance(bool on) async {
-    final failed = AppLocalizations.of(context).settingNotSaved, messenger = ScaffoldMessenger.of(context);
-    setState(() {
-      glance = on;
-      _glanceBusy = true;
-    });
-    try {
-      await widget.onLockScreenTalk(on);
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => glance = !on);
-      messenger.showSnackBar(SnackBar(content: Text(failed), behavior: SnackBarBehavior.floating));
-    } finally {
-      if (mounted) setState(() => _glanceBusy = false);
-    }
   }
 
   Future<void> _selectRetention(int? days) async {
@@ -206,12 +185,10 @@ class _SettingsPageState extends State<SettingsPage> {
               TextButton.icon(onPressed: _changeLanguage, icon: const Icon(Icons.refresh), label: Text(l.retryLanguage)),
           ]),
         ),
-        SwitchListTile(
-          key: const Key('lock_screen_talk_switch'),
+        ListTile(
+          key: const Key('lock_screen_talk_info'),
           title: Text(l.lockScreenTalk),
           subtitle: Text(l.lockScreenTalkHelp),
-          value: glance,
-          onChanged: _glanceBusy ? null : _setGlance,
         ),
         web(l.terms, '/terms', l.termsSub),
         web(l.connectAi, '/connect#ai', l.connectAiSub),

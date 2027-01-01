@@ -70,7 +70,7 @@ Of the app's four bottom tabs, **时间线** (Timeline), **实时** (Live) and *
 
 ### Switching accounts with pending audio
 
-If you record offline on account A and switch to B, B can upload only its own recordings. The phone keeps A’s queue for when you reconnect as A. A temporary network outage preserves the queue. Signing out stops recording for that account. Conversation text on the lock screen is off by default after an account change.
+If you record offline on account A and switch to B, B can upload only its own recordings. The phone keeps A’s queue for when you reconnect as A. A temporary network outage preserves the queue. Signing out stops recording for that account, and signing out, switching accounts, or changing servers immediately clears the previous account’s conversation content from notifications and the lock screen.
 
 - Self-hosted queues use the server address and static credential. Changing either selects a separate queue. Finish pending uploads before rotating a credential.
 - With account sign-in, the app handles web renewal and uses a separate credential for background uploads. If this credential cannot be obtained, the phone can reuse one it already holds only for the same server and account.
@@ -82,7 +82,7 @@ If you record offline on account A and switch to B, B can upload only its own re
 |---|---|
 | Keep recordings on the phone | Keep copies for 3 days after server confirmation by default, or choose Off, 30 days or Forever. Choose a folder (including iCloud Drive) to keep copies only there indefinitely. Failed exports stay in the app for retry. Default locations follow. On iOS, look under Files › On My iPhone › AllDayRec › recordings in the account folder. On Android, look in the account’s `recordings` folder under `Android/data/com.suyiiyii.alldayrec/files/accounts/`. Existing copies stay in their original recordings folder. |
 | 网页与 AI 摘要语言 (Web and AI summary language) | The language of the web pages and of what the LLM writes, the same setting as **Language** on the web Me page |
-| 锁屏显示对话内容 (Show conversations on the lock screen) | Whether the lock screen shows what is being said |
+| 通知与锁屏显示 (Notifications and lock screen) | Read-only note: ongoing conversations and live AI summaries appear silently in notifications and on the lock screen by default; hiding sensitive content on the lock screen follows the system notification privacy setting |
 | 热词和术语, 接入 AI (Terms, Connect AI) | The web pages `/terms` and `/connect` |
 | 原音留存, 清除声纹库 (Original audio retention, Clear voiceprints) | Where the server supports them. Separate from Keep recordings on the phone, which is only about the phone's own copies |
 | 检查更新 (Check for updates) | A build installed from an app store gets a button to its store page; an Android build installed from an APK asks the server for a newer one |

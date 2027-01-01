@@ -815,11 +815,11 @@ class AppLocalizationsZh extends AppLocalizations {
   String get recordingSection => '录音';
 
   @override
-  String get lockScreenTalk => '锁屏显示对话内容';
+  String get lockScreenTalk => '通知与锁屏显示';
 
   @override
   String get lockScreenTalkHelp =>
-      '打开后在对话定稿生成有效总结时，锁屏、灵动岛和通知将静默展示最新对话标题、说话人与摘要；无说话或无有效分析时完全不显示。关闭后立即收起并隐藏';
+      '正在进行的对话和实时 AI 总结默认静默显示在通知和锁屏上。如需在锁屏隐藏内容，请在系统通知隐私设置中开启隐藏敏感内容';
 
   @override
   String get copiesOff => '不保留';

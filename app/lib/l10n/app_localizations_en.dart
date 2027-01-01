@@ -844,11 +844,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get recordingSection => 'Recording';
 
   @override
-  String get lockScreenTalk => 'Show conversations on the lock screen';
+  String get lockScreenTalk => 'Notifications and lock screen';
 
   @override
   String get lockScreenTalkHelp =>
-      'On: silently shows the latest finalized conversation title, speakers, and summary on the lock screen, Dynamic Island, and notification when analysis is available; stays hidden when there is no speech or summary. Off: immediately hides and dismisses it';
+      'Ongoing conversations and live AI summaries appear silently in notifications and on the lock screen by default. Use your phone\'s notification privacy settings to hide sensitive content on the lock screen';
 
   @override
   String get copiesOff => 'Off';

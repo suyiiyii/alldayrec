@@ -240,6 +240,7 @@ uv run python -m alldayrec.sounds backfill --db <副本>/live.db --recordings <�
 | `SLICE_WATCHED_S` | `2` | 实时页 `/live` 开着时，后台和熄屏的每块音频最多这么多秒，手机在口袋里字幕也几秒内出来；「时间线」页上进行中对话的小窗不算。页面关掉后一分钟内恢复 | `routes_upload.py` |
 | `REFINE_WINDOW_S` | `240` | 初稿层一次最多处理的音频秒数 | `device_pipeline.py` |
 | `LIVE_EVERY_S` | `120` | 进行中的对话新增这么多秒语音后，重做实时分析 | `device_pipeline.py` |
+| `GLANCE_EVERY_S` | `300` | 实时页未打开、仅手机通知和锁屏显示实时总结时，定稿语音满 1 分钟后开始，之后每新增这么多秒定稿语音更新一次（不启动实时初稿转写）；调大可降低频率，设为 `0` 关闭 | `device_pipeline.py` |
 | `SQUEEZE_KEEP_S` | `3` | 送给引擎前，长于这个秒数的静音剪到这么长；0 表示整段送 | `asr.py` |
 | `SQUEEZE_VAD` | `0.3` | 判断上面那些静音用的 VAD 阈值 | `segmenter.py` |
 | `SUMMARY_WORKERS` | `4` | 同时写摘要的数量 | `summaries.py` |

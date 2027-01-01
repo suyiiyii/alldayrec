@@ -240,6 +240,7 @@ The server also reads the variables below, which `.env.example` doesn't list. Th
 | `SLICE_WATCHED_S` | `2` | While the 实时 (Live) page `/live` is open, pieces in the background and with the screen off are at most this many seconds, so captions appear within seconds even with the phone in a pocket; the card of the conversation going on, on the 时间线 (Timeline) page, does not count. Back to normal within a minute after the page closes | `routes_upload.py` |
 | `REFINE_WINDOW_S` | `240` | The most seconds of audio the draft layer handles at once | `device_pipeline.py` |
 | `LIVE_EVERY_S` | `120` | The live analysis is redone each time an ongoing conversation gains this many seconds of speech | `device_pipeline.py` |
+| `GLANCE_EVERY_S` | `300` | When no live page is open and only the phone notification or lock screen shows live summaries, analysis starts after 1 minute of finalized speech and repeats after each additional N seconds of finalized speech (never triggers draft ASR); raise to slow down or set `0` to disable | `device_pipeline.py` |
 | `SQUEEZE_KEEP_S` | `3` | Before audio goes to the engine, silences longer than this many seconds are cut to this length; 0 sends the audio whole | `asr.py` |
 | `SQUEEZE_VAD` | `0.3` | The VAD threshold that finds those silences | `segmenter.py` |
 | `SUMMARY_WORKERS` | `4` | How many summaries are written at once | `summaries.py` |

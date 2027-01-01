@@ -287,7 +287,6 @@ void main() {
     final clears = <(bool, int)>[];  // what the provider's section hears, and the requests made by then
     final adapter = SelfHostedAuthAdapter(), busy = adapter.consentBusy;
     busy.addListener(() => clears.add((busy.value, deleteCalled)));
-    final lockScreen = <bool>[];
     final languages = <String>[];
     final pages = <(String, String)>[];
     var reject = true;
@@ -350,7 +349,6 @@ void main() {
           onWeb: (title, path) => pages.add((title, path)),
           privacyExtra: const Text('region', key: Key('extra')),
           adapter: adapter,
-          onLockScreenTalk: (on) async => lockScreen.add(on),
           onLanguage: languages.add,
           privacyApi: api,
         ),
@@ -412,9 +410,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(deleteCalled, 3);
     expect(tester.widget<ListTile>(clear).onTap, isNotNull);
-    await tester.tap(find.byKey(const Key('lock_screen_talk_switch')));
-    await tester.pumpAndSettle();
-    expect(lockScreen, [true]);
+    expect(find.byKey(const Key('lock_screen_talk_switch')), findsNothing);
+    expect(find.byKey(const Key('lock_screen_talk_info')), findsOneWidget);
     bool selected(String label) => tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, label)).selected;
     expect(selected('English'), isTrue);
     await tester.tap(find.text('中文'));
@@ -443,13 +440,14 @@ void main() {
       home: Scaffold(
         body: SettingsPage(key: const ValueKey('old_server'), settings: settings, adapter: SelfHostedAuthAdapter(),
             version: '1', onCheckUpdate: () {}, onWeb: (_, _) {},
-            onLockScreenTalk: (_) async {}, onLanguage: (_) {}, privacyApi: oldApi),
+            onLanguage: (_) {}, privacyApi: oldApi),
       ),
     ));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('data_unavailable')), findsOneWidget);
     expect(find.byKey(const Key('clear_voiceprints_tile')), findsNothing);
-    expect(find.byKey(const Key('lock_screen_talk_switch')), findsOneWidget);
+    expect(find.byKey(const Key('lock_screen_talk_switch')), findsNothing);
+    expect(find.byKey(const Key('lock_screen_talk_info')), findsOneWidget);
   });
 
   testWidgets('Me shows the managed account; its page has the adapter slots, sign-out and account deletion one tap away', (tester) async {

@@ -178,20 +178,21 @@ void main() {
     expect(bridge.cachedTokens, isEmpty);
   });
 
-  testWidgets('Cold start syncs glance(false) and clearLiveSummary strictly before pushTokens', (tester) async {
-    // Even if a legacy/mismatched glance=true lingers without a matching glance_owner, cold start fails closed.
+  testWidgets('Cold start enables glance(true) by default even when upgraded from off, and clears old summaries before pushTokens', (tester) async {
+    // Even if an older version persisted glance=false, upgrading enables it by default while still clearing
+    // any stale live summary strictly before syncing push tokens.
     SharedPreferences.setMockInitialValues({
       'server': 'https://self.example.invalid',
       'token': 'tok-1',
       'auth_mode': 'selfHosted',
-      'glance': true,
+      'glance': false,
     });
     final sequence = <String>[];
     bool? glanceArg;
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
         (call) async {
       if (call.method == 'deviceName') return 'TestPhone';
-      if (call.method == 'version') return '1.8.0+1';
+      if (call.method == 'version') return '1.10.0+1';
       if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
       if (call.method == 'glance') {
         glanceArg = (call.arguments as Map)['on'] as bool?;
@@ -213,15 +214,15 @@ void main() {
     ));
     await tester.pumpAndSettle();
 
-    expect(glanceArg, isFalse);
-    final idxGlance = sequence.indexOf('glance:false');
+    expect(glanceArg, isTrue);
+    final idxGlance = sequence.indexOf('glance:true');
     final idxClear = sequence.indexOf('clearLiveSummary');
     final idxTokens = sequence.indexOf('pushTokens');
     expect(idxGlance, greaterThanOrEqualTo(0), reason: 'sequence=$sequence');
     expect(idxClear, greaterThan(idxGlance), reason: 'sequence=$sequence');
     expect(idxTokens, greaterThan(idxClear), reason: 'sequence=$sequence');
 
-    // Verify account-scoped glance owner resolution (including same-server different tokens).
+    // Verify account-scoped owner keys remain distinct (including same-server different tokens).
     final ownerA = Settings.glanceOwnerKey(
       server: 'https://self.example.invalid',
       token: 'tok-1',
@@ -236,22 +237,15 @@ void main() {
     expect(ownerB, isNotNull);
     expect(ownerA, isNot(equals(ownerB)));
     expect(ownerA, isNot(contains('tok-1')));
-    final s = Settings()
-      ..server = 'https://self.example.invalid'
-      ..token = 'tok-1'
-      ..authMode = 'selfHosted'
-      ..glance = true;
-    await s.save(glanceOwner: ownerA);
     expect(await Settings.resolveGlanceForOwner(ownerA), isTrue);
-    expect(await Settings.resolveGlanceForOwner(ownerB), isFalse);
+    expect(await Settings.resolveGlanceForOwner(ownerB), isTrue);
     expect(await Settings.resolveGlanceForOwner(null), isFalse);
 
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
   });
 
-  testWidgets('Same-server self-hosted account switch crash window keeps glance(false) on rebuild', (tester) async {
-    // 1. Account A enables glance=true and persists cleanly.
+  testWidgets('Same-server self-hosted account switch clears previous live summary before enabling new owner', (tester) async {
     SharedPreferences.setMockInitialValues({});
     const host = 'https://same.example.invalid';
     final ownerA = Settings.glanceOwnerKey(server: host, token: 'tokA', authMode: 'selfHosted')!;
@@ -261,23 +255,23 @@ void main() {
       ..authMode = 'selfHosted'
       ..glance = true;
     await sA.save(glanceOwner: ownerA);
-    expect(await Settings.resolveGlanceForOwner(ownerA), isTrue);
 
-    // 2. Simulate crash mid-switch to Account B on the same host: new token written while A's old
-    //    glance=true & glance_owner were left behind (or cleared before glance_owner write).
+    // Switch persisted token to Account B on the same host: rebuild MUST clear old live summary first.
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('token', 'tokB');
 
-    // Rebuilding Home MUST fail closed to glance(false) for Account B.
-    final glanceCalls = <bool>[];
+    final sequence = <String>[];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
         (call) async {
       if (call.method == 'deviceName') return 'TestPhone';
-      if (call.method == 'version') return '1.8.0+1';
+      if (call.method == 'version') return '1.10.0+1';
       if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
       if (call.method == 'glance') {
-        glanceCalls.add((call.arguments as Map)['on'] == true);
+        sequence.add('glance:${(call.arguments as Map)['on']}');
+      } else if (call.method == 'clearLiveSummary') {
+        sequence.add('clearLiveSummary');
       } else if (call.method == 'pushTokens') {
+        sequence.add('pushTokens');
         return const <Object>[];
       }
       return null;
@@ -291,8 +285,7 @@ void main() {
     ));
     await tester.pumpAndSettle();
 
-    expect(glanceCalls, isNotEmpty);
-    expect(glanceCalls.every((v) => v == false), isTrue, reason: 'glanceCalls=$glanceCalls');
+    expect(sequence, containsAllInOrder(['glance:true', 'clearLiveSummary', 'pushTokens']));
 
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
@@ -315,7 +308,7 @@ void main() {
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
         (call) async {
       if (call.method == 'deviceName') return 'TestPhone';
-      if (call.method == 'version') return '1.8.0+1';
+      if (call.method == 'version') return '1.10.0+1';
       if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
       if (call.method == 'glance') {
         sequence.add('glance:${(call.arguments as Map)['on']}');
@@ -342,7 +335,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
 
     expect(find.byType(AppBar), findsOneWidget);
-    expect(sequence, containsAllInOrder(['glance:false', 'clearLiveSummary']));
+    expect(sequence, containsAllInOrder(['glance:true', 'clearLiveSummary']));
     expect(hangGlance.isCompleted, isFalse);
 
     // Release hanging listeners cleanly before disposing widget tree.
@@ -471,7 +464,6 @@ void main() {
   testWidgets('Disposed Home A slow glance listener never delivers stale true after Home B mounts', (tester) async {
     const host = 'https://switch.example.invalid';
     final ownerA = Settings.glanceOwnerKey(server: host, token: 'accA', authMode: 'selfHosted')!;
-    final ownerB = Settings.glanceOwnerKey(server: host, token: 'accB', authMode: 'selfHosted')!;
     SharedPreferences.setMockInitialValues({});
     await (Settings()
           ..server = host
@@ -513,41 +505,31 @@ void main() {
     await tester.pump(const Duration(milliseconds: 50));
     expect(blocked, isTrue);
 
-    // Dispose Home A, switch persisted account to B(glance=false), mount Home B.
+    // Dispose Home A, sign out (clear credentials), mount Home B.
     await tester.pumpWidget(const SizedBox());
-    await (Settings()
-          ..server = host
-          ..token = 'accB'
-          ..authMode = 'selfHosted'
-          ..glance = false
-          ..glanceOwner = ownerB)
-        .save();
+    SharedPreferences.setMockInitialValues({});
     await tester.pumpWidget(app());
     await tester.pump(const Duration(milliseconds: 50));
     await tester.pump(const Duration(milliseconds: 50));
-    expect(secondSeen, [false]);
 
-    // Release Home A's blocked listener: listener #2 must never receive stale `true`.
+    // Release Home A's blocked listener: listener #2 must never receive stale `true` after sign-out.
     gate.complete();
     await tester.pump();
-    expect(secondSeen, [false]);
+    expect(secondSeen, isEmpty);
     expect(LiveSummaryPushBridge.instance.glanceEnabled, isFalse);
 
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
   });
 
-  testWidgets('Settings lock-screen switch on -> off -> on notifies push bridge and clears on off', (tester) async {
+  testWidgets('Settings shows read-only lock-screen info (no toggle) and defaults on for self-hosted', (tester) async {
     const host = 'https://data.example.invalid';
-    final owner = Settings.glanceOwnerKey(server: host, token: 'tokD', authMode: 'selfHosted')!;
-    SharedPreferences.setMockInitialValues({});
-    await (Settings()
-          ..server = host
-          ..token = 'tokD'
-          ..authMode = 'selfHosted'
-          ..glance = false
-          ..glanceOwner = owner)
-        .save();
+    SharedPreferences.setMockInitialValues({
+      'server': host,
+      'token': 'tokD',
+      'auth_mode': 'selfHosted',
+      'glance': false,
+    });
 
     final nativeCalls = <String>[];
     final bridgeGlance = <bool>[];
@@ -556,7 +538,7 @@ void main() {
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('live_record/recorder'),
         (call) async {
       if (call.method == 'deviceName') return 'UnitPhone';
-      if (call.method == 'version') return '1.8.0+1';
+      if (call.method == 'version') return '1.10.0+1';
       if (call.method == 'status' || call.method == 'recorder' || call.method == 'permissions') return <String, Object>{};
       if (call.method == 'glance') {
         expect((call.arguments as Map)['pollTalk'], isTrue);
@@ -582,48 +564,24 @@ void main() {
     ));
     await tester.pumpAndSettle();
 
-    // Navigate to Me tab -> Settings -> toggle lock-screen talk ON -> OFF -> ON.
+    expect(nativeCalls, containsAllInOrder(['glance:true', 'clear', 'push']));
+    expect(bridgeGlance, [true]);
+
+    // Navigate to Me tab -> Settings: toggle is gone, info row explains default behavior.
     await tester.tap(find.text('Me').last);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Settings').last);
     await tester.pumpAndSettle();
 
-    nativeCalls.clear();
-    bridgeGlance.clear();
-
-    final sw = find.byKey(const Key('lock_screen_talk_switch'));
-    expect(sw, findsOneWidget);
-
-    // 1. OFF -> ON
-    await tester.tap(sw);
-    await tester.pumpAndSettle();
-    expect(nativeCalls, containsAllInOrder(['glance:true', 'push']));
-    expect(nativeCalls, isNot(contains('clear')));
-    expect(bridgeGlance, [true]);
-    expect(await Settings.resolveGlanceForOwner(owner), isTrue);
-
-    // 2. ON -> OFF (must clear live summary & notify bridge)
-    nativeCalls.clear();
-    await tester.tap(sw);
-    await tester.pumpAndSettle();
-    expect(nativeCalls, containsAllInOrder(['glance:false', 'clear', 'push']));
-    expect(bridgeGlance, [true, false]);
-    expect(await Settings.resolveGlanceForOwner(owner), isFalse);
-
-    // 3. OFF -> ON
-    nativeCalls.clear();
-    await tester.tap(sw);
-    await tester.pumpAndSettle();
-    expect(nativeCalls, containsAllInOrder(['glance:true', 'push']));
-    expect(bridgeGlance, [true, false, true]);
-    expect(await Settings.resolveGlanceForOwner(owner), isTrue);
+    expect(find.byKey(const Key('lock_screen_talk_switch')), findsNothing);
+    expect(find.byKey(const Key('lock_screen_talk_info')), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox());
     await tester.pumpAndSettle();
   });
 
   for (final id in ['sample-id', null]) {
-    testWidgets('Managed Settings lock-screen switch enforces owner consistency, accountId=$id', (tester) async {
+    testWidgets('Managed session enables glance iff accountId is known and never polls talk, accountId=$id', (tester) async {
       SharedPreferences.setMockInitialValues({});
       final adapter = _ManagedTestAdapter(id);
       final bridge = LiveSummaryPushBridge.instance;
@@ -634,7 +592,7 @@ void main() {
       final messenger = tester.binding.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(ch, (call) async {
         if (call.method == 'deviceName') return 'UnitPhone';
-        if (call.method == 'version') return '1.0.0+1';
+        if (call.method == 'version') return '1.10.0+1';
         if (['status', 'recorder', 'permissions'].contains(call.method)) return <String, Object>{};
         if (call.method == 'glance') {
           expect((call.arguments as Map)['pollTalk'], isFalse);
@@ -654,40 +612,13 @@ void main() {
         home: Home(authAdapter: adapter),
       ));
       await tester.pumpAndSettle();
-      for (final label in ['Me', 'Settings']) {
-        await tester.tap(find.text(label).last);
-        await tester.pumpAndSettle();
-      }
-
-      final sw = find.byKey(const Key('lock_screen_talk_switch'));
-      expect(tester.widget<SwitchListTile>(sw).value, isFalse);
-      expect(bridge.glanceEnabled, isFalse);
-      expect(native.last, isFalse);
-
-      seen.clear();
-      native.clear();
-      await tester.tap(sw);
-      await tester.pumpAndSettle();
-
-      final prefs = await SharedPreferences.getInstance();
-      final owner = Settings.glanceOwnerKey(
-        server: adapter.currentSession.server,
-        accountId: id,
-        authMode: 'managed',
-      );
-      final saved = prefs.getBool('glance');
-      final ui = tester.widget<SwitchListTile>(sw).value;
-      final storedOwner = prefs.getString('glance_owner');
 
       await tester.pumpWidget(const SizedBox());
       await tester.pumpAndSettle();
 
-      expect(storedOwner, owner);
-      expect(saved, id != null);
       expect([
-        ui,
-        native.contains(true),
-        seen.contains(true),
+        native.last,
+        seen.last,
         bridge.glanceEnabled,
       ], everyElement(id != null));
     });

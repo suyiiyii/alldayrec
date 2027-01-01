@@ -1393,10 +1393,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       authMode: AuthMode.managed.name,
     );
     // Invalidate in-flight starts before mutating shared settings or yielding to storage.
-    if (!_signedIn || _sessions.accountId != session.accountId || _activeServer != session.server ||
-        s.glanceOwner != ownerKey) {
-      s.glance = false;
-    }
+    final ownerChanged = !_signedIn || _sessions.accountId != session.accountId || _activeServer != session.server ||
+        s.glanceOwner != ownerKey;
+    s.glance = ownerKey != null;
     _incoming.value = [];
     if (sessionChanged || reason != WebCleanupReason.none) {
       await _homeWidget.freezeAndClear();
@@ -1417,7 +1416,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     await _sessions.syncRecorder(s);
     await Recorder.setSource(s.source);
     await _homeWidget.activateSession(ownerKey);
-    await _syncLiveSummaryAndTokens(s, generation, forceClear: !s.glance || sessionChanged || reason != WebCleanupReason.none);
+    await _syncLiveSummaryAndTokens(s, generation, forceClear: !s.glance || ownerChanged || sessionChanged || reason != WebCleanupReason.none);
     if (!mounted || generation != _sessionGen) return;
     if (reason != WebCleanupReason.none) {
       webPerf.setEnabled(false, persist: true);
@@ -1502,9 +1501,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       _activeMode,
       _activeMode == AuthMode.managed ? _adapter.currentSession : null,
     );
-    if (sessionChanged || s.glanceOwner != ownerKey) {
-      s.glance = false;
-    }
+    final ownerChanged = sessionChanged || s.glanceOwner != ownerKey;
+    s.glance = ownerKey != null;
     if (sessionChanged) {
       _incoming.value = [];
       _boundRecorderName = null;
@@ -1521,7 +1519,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     await _sessions.syncRecorder(s);
     await Recorder.setSource(s.source);
     await _homeWidget.activateSession(ownerKey);
-    await _syncLiveSummaryAndTokens(s, generation, forceClear: !s.glance || sessionChanged);
+    await _syncLiveSummaryAndTokens(s, generation, forceClear: !s.glance || ownerChanged);
     if (!mounted || generation != _sessionGen) return;
     if (reason != WebCleanupReason.none) {
       webPerf.setEnabled(false, persist: true);
@@ -1548,39 +1546,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
       unawaited(_refreshBoundRecorderName().then((_) => _refreshWidgetData(force: true)));
     }
   }
-
-  /// A switch on 设置: kept and in effect at once; when that fails, back as it was, and it throws.
-  Future<void> _switch(String key, bool on, void Function(bool on) apply) {
-    final generation = _sessionGen;
-    return _sessions.serialize(() async {
-      if (!mounted || generation != _sessionGen) throw StateError('Session changed');
-      Future<void> set(bool v) async {
-        apply(v);
-        if (key == 'glance') {
-          final owner = settings!.glanceOwner ??
-              _ownerKeyFor(
-                settings!,
-                _activeMode,
-                _activeMode == AuthMode.managed ? _adapter.currentSession : null,
-              );
-          settings!.glanceOwner = owner;
-          await Settings.keepGlance(v, ownerKey: owner);
-          await _syncGlance();
-        } else {
-          await Settings.keep(key, v);
-        }
-      }
-      try {
-        await set(on);
-      } catch (_) {
-        await set(!on).catchError((Object _) {});
-        rethrow;
-      }
-    });
-  }
-
-  /// 锁屏显示对话内容 to the native side, on and off alike: the one place for what else follows that switch.
-  Future<void> _syncGlance() => _syncLiveSummaryAndTokens(settings!, _sessionGen, forceClear: !settings!.glance);
 
   /// The recorder page binds (ble) or unbinds (mic): the source follows, a running recorder of the other source stops;
   /// with the BLE recorder the ticker starts the link.
@@ -2146,7 +2111,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
         settings: settings!,
         adapter: _adapter,
         version: version,
-        onLockScreenTalk: (on) => _switch('glance', on, (v) => settings!.glance = v),
         onLanguage: (lang) {
           if (!mounted || generation != _sessionGen || !_signedIn) return;
           // All tabs share storage, but each has its own running Vue app. Older web
