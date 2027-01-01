@@ -26,7 +26,7 @@ For a new phone, sign in to the same account first. If a new LR recorder needs t
 
 ## Find nearby recorders, aliases, and OTA updates
 
-- **Find other nearby recorders**: from the **录音设备** (Recorder) page, open **查找附近其他设备** (Find other nearby recorders) to locate nearby open-source recorders by signal strength, ring an unbound recorder or one connected to this phone, and set custom aliases.
+- **Find other nearby recorders**: from the **录音设备** (Recorder) page, open **查找附近其他设备** (Find other nearby recorders; **查找附近设备**, Find nearby recorders, before one is bound) to locate nearby open-source recorders by signal strength, ring an unbound recorder or one connected to this phone, and set custom aliases.
 - **BLE firmware updates (OTA) and low-battery guard**: firmware updates run over BLE from **录音设备 › 固件更新** (Recorder › Firmware update), with live progress on the iPhone lock screen and Dynamic Island. Below 20% battery, the app blocks OTA by default to prevent mid-update power loss (with an explicit override if needed). Open-source recorders sync audio and receive firmware updates over BLE; USB is used for charging and CDC serial logs.
 
 ## Remove a recorder

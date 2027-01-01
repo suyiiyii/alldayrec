@@ -648,9 +648,7 @@ class MainActivity : FlutterActivity() {
                             if (attempt.isSuccess && p === RecordingAccount.prefs(this)) result.success(null)
                             else if (err is BoundDeviceStore.DeviceLimitException)
                                 result.error("deviceLimitReached", null, mapOf("max" to err.max))
-                            else if (err is TenantCertStore.Unavailable)
-                                result.error("linkError", getString(R.string.recorder_certificate_missing), null)
-                            else result.error("permission_denied", null, null)
+                            else result.error(Ownership.deniedCode(err), null, null)
                         }
                     }.start()
                 }

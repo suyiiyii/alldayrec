@@ -13,7 +13,7 @@ final codes = <Map<String, Object?>>[
   {'code': 'scanFailed', 'err': 2, 's': 5}, {'code': 'connectFailed', 's': 5}, {'code': 'away', 'lastSeen': null},
   {'code': 'away', 'lastSeen': 1800000000000}, {'code': 'connecting'}, {'code': 'stalePairing', 'name': 'LR-P3-2420'},
   {'code': 'stalePairing', 'name': null}, {'code': 'mtu'}, {'code': 'pairing'}, {'code': 'pairingDialog'}, {'code': 'encrypting'},
-  {'code': 'pairingFailed'}, {'code': 'services'}, {'code': 'clock'}, {'code': 'status'}, {'code': 'permission_denied'}, {'code': 'uncertain'}, {'code': 'joining'},
+  {'code': 'pairingFailed'}, {'code': 'services'}, {'code': 'clock'}, {'code': 'status'}, {'code': 'permission_denied'}, {'code': 'accountUnverified'}, {'code': 'otherOwner'}, {'code': 'uncertain'}, {'code': 'joining'},
   {'code': 'connected'}, {'code': 'beanIdle'}, {'code': 'linkError', 'detail': 'GATT 133'}, {'code': 'synced', 'at': 1800000000000, 'kb': 1234},
   {'code': 'notConnected'}, {'code': 'rejected'},
   {'code': 'uploadFailed', 'detail': 'HTTP 502'}, {'code': 'uploadRefused', 'detail': 'HTTP 404'},
@@ -88,5 +88,18 @@ void main() {
     expect(platformText(en, PlatformException(code: 'listen', message: 'busy')), 'Cannot play: busy');
     expect(platformText(en, PlatformException(code: 'start', message: 'Error Domain=x Code=1')), 'Error Domain=x Code=1');  // the system's own
     expect(nativeText(en, 'java.io.IOException: EIO'), 'java.io.IOException: EIO');
+  });
+
+  testWidgets('only a recorder another account holds asks for its button to be held', (tester) async {
+    for (final (locale, hold, account) in [(const Locale('zh'), '长按', '暂时无法验证账号，请联网重试。仍无法连接时，请重新登录。'),
+        (const Locale('en'), 'hold the', "Can't verify your account right now. Connect to the internet and try again, or sign in again.")]) {
+      final c = await contextIn(tester, locale);
+      for (final code in deniedLinks) {
+        final bind = platformText(c, PlatformException(code: code));
+        expect(nativeText(c, {'code': 'linkError', 'detail': code}), bind);  // adding it and reconnecting say the same
+        expect(bind.contains(hold), code == 'otherOwner', reason: bind);
+      }
+      expect(platformText(c, PlatformException(code: 'accountUnverified')), account);
+    }
   });
 }

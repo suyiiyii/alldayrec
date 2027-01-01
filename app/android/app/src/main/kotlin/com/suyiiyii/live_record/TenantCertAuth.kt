@@ -13,6 +13,8 @@ internal fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SH
 internal class TenantCertAuth private constructor(
     private val signer: Ed25519Sign, private val cert: ByteArray, val anchor: String,
 ) {
+    class OtherOwner : Exception()
+
     companion object {
         const val LIFETIME = 100L * 365 * 86400
         private val sizes = intArrayOf(0, 1, 34, 241, 33, 64, 2, 2)
@@ -43,6 +45,9 @@ internal class TenantCertAuth private constructor(
             Ed25519Verify(root).verify(cert.copyOfRange(113, 177), "LR2/CERT".toByteArray() + cert.copyOf(113))
             return TenantCertAuth(Ed25519Sign(phone.privateKey), cert, sha256(cert.copyOfRange(1, 65)).encoded())
         }
+
+        /** The recorder's 07 ERROR with status 8: another account holds it. */
+        fun otherOwner(frame: ByteArray) = frame.contentEquals(frames(7, byteArrayOf(8, 3)).single())
 
         fun lastPiece(frame: ByteArray): Boolean {
             val header = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN)

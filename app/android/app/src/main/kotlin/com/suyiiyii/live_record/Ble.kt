@@ -748,6 +748,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         private set
     private val auth = LinkedBlockingQueue<ByteArray>()
     @Volatile private var tenantReply = 0
+    @Volatile private var otherOwner = false  // the recorder said so, this link
     private var disconnected = CompletableFuture<Boolean>()
     private var timeout = 0L
     fun prepareDfu() = authorized() && permit?.prepareDfu() == true
@@ -800,6 +801,8 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
             })
             if (outcome == 3) events.app(Ble.tag(access.name), "recorder_transferred",
                 "设备已转到当前账号，设备上的旧录音已擦除，重新同步", "warn")
+        } catch (e: Exception) {
+            throw if (otherOwner) TenantCertAuth.OtherOwner() else e
         } finally {
             tenantReply = 0
             timeout = 0
@@ -890,6 +893,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
     private fun connect(d: BluetoothDevice, auto: Boolean) {
         state = if (auto) say("away", "lastSeen" to lastSeen) else say("connecting")
         sessionId = UUID.randomUUID().toString()
+        otherOwner = false
         disconnected = CompletableFuture()
         check(on && permit?.valid() == true)
         gatt = d.connectGatt(ctx, false, cb, BluetoothDevice.TRANSPORT_LE)
@@ -1179,11 +1183,16 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
         } catch (e: Gone) {
             g.disconnect()
         } catch (e: TenantCertStore.Unavailable) {
-            state = say("linkError", "detail" to ctx.getString(R.string.recorder_certificate_missing))
+            state = say("linkError", "detail" to Ownership.deniedCode(e))
             trial?.completeExceptionally(e)
             g.disconnect()
         } catch (e: Exception) {
-            if (!access.committed) { state = say("linkError", "detail" to "permission_denied"); g.disconnect(); return }
+            if (!access.committed) {
+                state = say("linkError", "detail" to Ownership.deniedCode(e))
+                trial?.completeExceptionally(e)
+                g.disconnect()
+                return
+            }
             Log.w("live-record", "ble session: $e")
             if (gatt === g) { state = say("linkError", "detail" to (e.message ?: "$e")); g.disconnect() }
         } finally {
@@ -1855,6 +1864,7 @@ class BleLink(private val ctx: Context, private val prefs: SharedPreferences, pr
                 if (permit?.v2 == true && (expected == 0 || value.size !in 7..20 ||
                         value[0].toInt() != 2 || value[1].toInt() != expected || auth.size >= 3)) {
                     // ERROR or malformed indication, including during an outstanding write.
+                    if (TenantCertAuth.otherOwner(value)) otherOwner = true
                     permit?.close()
                     abort(g)
                     auth.offer(byteArrayOf())

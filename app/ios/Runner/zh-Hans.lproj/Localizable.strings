@@ -5,6 +5,6 @@
 "Stop recording with the selected audio source." = "停止当前来源的录音。";
 "Start or stop recording with the selected audio source." = "使用当前录音来源开始或停止录音。";
 "Erase and use this recorder?" = "清空并使用这台设备？";
-"Make sure %@ is in your hand. It was used with another account. Continuing permanently deletes any unuploaded recordings still on it." = "请确认手边的设备是 %@。它之前由其他账号使用，继续会永久删除设备里未上传的录音，无法恢复。";
+"Make sure %@ is in your hand. Continuing permanently erases all recordings on this recorder. Any recordings not yet uploaded will be lost forever." = "请确认手边的设备是 %@。继续会永久删除这台设备上的全部录音，未上传的录音将无法找回。";
 "Cancel" = "取消";
 "Erase and use" = "清空并使用";

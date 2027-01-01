@@ -1178,6 +1178,18 @@ abstract class AppLocalizations {
   /// **'无法连接这台录音设备。请确认它已绑定当前账号，或长按录音豆按键 10 秒后重试。'**
   String get ownershipDenied;
 
+  /// No description provided for @accountUnverified.
+  ///
+  /// In zh, this message translates to:
+  /// **'暂时无法验证账号，请联网重试。仍无法连接时，请重新登录。'**
+  String get accountUnverified;
+
+  /// No description provided for @recorderUnreachable.
+  ///
+  /// In zh, this message translates to:
+  /// **'没有连上这台录音设备。请确认它已开机并在手机附近，然后重试。'**
+  String get recorderUnreachable;
+
   /// No description provided for @clearPending.
   ///
   /// In zh, this message translates to:
@@ -3122,6 +3134,12 @@ abstract class AppLocalizations {
   /// **'查找附近其他设备'**
   String get findRecorders;
 
+  /// No description provided for @findNearbyRecorders.
+  ///
+  /// In zh, this message translates to:
+  /// **'查找附近设备'**
+  String get findNearbyRecorders;
+
   /// No description provided for @findRecordersSub.
   ///
   /// In zh, this message translates to:
@@ -3419,7 +3437,7 @@ abstract class AppLocalizations {
   /// No description provided for @clearVoiceprintsSub.
   ///
   /// In zh, this message translates to:
-  /// **'删除所有已学习的说话人声音特征；人物档案、联系人与文字转写会完整保留。'**
+  /// **'删除所有已学习的说话人声音特征和声音样本；人物档案、联系人与文字转写会完整保留。'**
   String get clearVoiceprintsSub;
 
   /// No description provided for @clearVoiceprintsConfirmTitle.
@@ -3431,7 +3449,7 @@ abstract class AppLocalizations {
   /// No description provided for @clearVoiceprintsConfirmBody.
   ///
   /// In zh, this message translates to:
-  /// **'将立即永久删除当前账号下所有已学习的说话人声音特征，无法撤销。人物档案、联系人姓名、历史转写与摘要均会完整保留。'**
+  /// **'将立即永久删除当前账号下所有已学习的说话人声音特征和声音样本，无法撤销。人物档案、联系人姓名、历史转写与摘要均会完整保留。'**
   String get clearVoiceprintsConfirmBody;
 
   /// No description provided for @clearVoiceprintsAction.

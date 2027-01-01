@@ -657,6 +657,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'Cannot connect to this recorder. Make sure it belongs to your current account, or hold the recorder button for 10 seconds and try again.';
 
   @override
+  String get accountUnverified =>
+      'Can\'t verify your account right now. Connect to the internet and try again, or sign in again.';
+
+  @override
+  String get recorderUnreachable =>
+      'Couldn\'t connect to this recorder. Make sure it is on and near your phone, then try again.';
+
+  @override
   String get clearPending =>
       'The recorder has not confirmed clearing pairings yet. Move closer and try again.';
 
@@ -1853,6 +1861,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get findRecorders => 'Find other nearby recorders';
 
   @override
+  String get findNearbyRecorders => 'Find nearby recorders';
+
+  @override
   String get findRecordersSub =>
       'List nearby devices, ring to locate, and set aliases';
 
@@ -2025,14 +2036,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get clearVoiceprintsSub =>
-      'Delete everything learned about speakers\' voices. Contacts, profiles, and transcripts stay intact.';
+      'Delete all learned speaker voiceprints and voice samples. Contacts, profiles, and transcripts stay intact.';
 
   @override
   String get clearVoiceprintsConfirmTitle => 'Clear all voiceprints?';
 
   @override
   String get clearVoiceprintsConfirmBody =>
-      'This permanently deletes everything learned about speakers\' voices for this account. Contacts, profiles, transcripts, and summaries will be kept.';
+      'This permanently deletes all learned speaker voiceprints and voice samples for this account. Contacts, profiles, transcripts, and summaries will be kept.';
 
   @override
   String get clearVoiceprintsAction => 'Clear voiceprints';

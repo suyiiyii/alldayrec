@@ -57,7 +57,7 @@ assert not Path("ios/Runner/RecorderAuth.swift").exists()
 assert not Path("ios/OwnershipCheck").exists()
 
 SCENARIOS = (
-    "refused", "stale", "lost", "accepted",
+    "refused", "stale", "lost", "accepted", "uncached", "bind_refused", "bind_uncached",
     "legacy_offline", "find_unbound", "find_unbound_legacy", "find_bound_denied",
     "find_retry_and_bind", "find_stale_state", "clear_confirm",
     "find_stop_then_bind", "find_teardown_timeout_retry", "find_late_connect_during_disconnecting",

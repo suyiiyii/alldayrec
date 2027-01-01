@@ -43,6 +43,16 @@ enum TenantAuthError: Error, Equatable {
   case notConfirmed                        // taking over or erasing a recorder was not asked for, or was declined
 }
 
+/// Why a bind or a link was refused, as the code recorder_status.dart words. Only a recorder that another account
+/// holds (status 8) needs its button held for 10 s; a missing certificate needs the network or a new sign-in.
+func deniedCode(_ error: Error) -> String {
+  switch error as? TenantAuthError {
+  case .noCertificate?: return "accountUnverified"
+  case .rejected(8, _)?: return "otherOwner"
+  default: return "permission_denied"
+  }
+}
+
 struct TenantCert {
   static let size = 177, life: UInt64 = 100 * 365 * 86400
   static func sha256(_ bytes: Data) -> Data { Data(SHA256.hash(data: bytes)) }

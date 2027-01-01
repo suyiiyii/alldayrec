@@ -639,6 +639,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get ownershipDenied => '无法连接这台录音设备。请确认它已绑定当前账号，或长按录音豆按键 10 秒后重试。';
 
   @override
+  String get accountUnverified => '暂时无法验证账号，请联网重试。仍无法连接时，请重新登录。';
+
+  @override
+  String get recorderUnreachable => '没有连上这台录音设备。请确认它已开机并在手机附近，然后重试。';
+
+  @override
   String get clearPending => '设备尚未确认清除配对，请靠近设备后重试';
 
   @override
@@ -1763,6 +1769,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get findRecorders => '查找附近其他设备';
 
   @override
+  String get findNearbyRecorders => '查找附近设备';
+
+  @override
   String get findRecordersSub => '列出附近设备，点响定位并设置别名';
 
   @override
@@ -1918,14 +1927,14 @@ class AppLocalizationsZh extends AppLocalizations {
   String get clearVoiceprintsTitle => '清除声纹库';
 
   @override
-  String get clearVoiceprintsSub => '删除所有已学习的说话人声音特征；人物档案、联系人与文字转写会完整保留。';
+  String get clearVoiceprintsSub => '删除所有已学习的说话人声音特征和声音样本；人物档案、联系人与文字转写会完整保留。';
 
   @override
   String get clearVoiceprintsConfirmTitle => '清除全部声纹？';
 
   @override
   String get clearVoiceprintsConfirmBody =>
-      '将立即永久删除当前账号下所有已学习的说话人声音特征，无法撤销。人物档案、联系人姓名、历史转写与摘要均会完整保留。';
+      '将立即永久删除当前账号下所有已学习的说话人声音特征和声音样本，无法撤销。人物档案、联系人姓名、历史转写与摘要均会完整保留。';
 
   @override
   String get clearVoiceprintsAction => '确认清除';

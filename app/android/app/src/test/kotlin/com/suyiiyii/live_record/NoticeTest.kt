@@ -3,6 +3,7 @@ package com.suyiiyii.live_record
 import org.json.JSONObject
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Test
 import java.io.File
@@ -43,6 +44,12 @@ class NoticeTest {
                 "hw" to mapOf("battery" to 9, "store" to -28), "pending" to 40, "oldest" to now - 300_000))
         assertEquals("扫描失败 2，5 秒后重试" to "", ble("link" to say("scanFailed", "err" to 2, "s" to 5L)))
         assertEquals("录音设备出错：GATT 133" to "", ble("link" to say("linkError", "detail" to "GATT 133")))
+        // a refused link says what to do, never its code; only another account's recorder asks for its button
+        for (str in listOf(zh, en)) for (code in listOf("permission_denied", "accountUnverified", "otherOwner")) {
+            val said = ble("link" to say("linkError", "detail" to code), str = str).first
+            assertFalse(said, code in said)
+            assertEquals(said, code == "otherOwner", "10" in said)
+        }
         assertEquals("正在启动" to "", ble())
         // a bean's backlog: it is not recording, nothing goes up live
         assertEquals("补传录音豆里的录音 1.5 / 44.5 MB" to "电量 68%",
