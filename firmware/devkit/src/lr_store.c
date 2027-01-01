@@ -196,7 +196,7 @@ static void to_card(uint8_t why);
 
 /* The open file closed (SD mutex held). A close that fails, as a sync that does (append), may leave the file's length
  * on the card short of what went into it, and a READ ends there: taken as a failed write while the card was working. */
-static void close_segment(void)
+static int close_segment(void)
 {
     if (seg_open) {
         int err = fs_close(&seg_file);
@@ -205,7 +205,9 @@ static void close_segment(void)
             lr_log(LR_APPEND_ERR, 3, err, card_at);
             store_err = err;
         }
+        return err;
     }
+    return 0;
 }
 
 static bool append_failed;  // only the first failure of a run goes to the event log
@@ -657,6 +659,7 @@ void k_sys_fatal_error_handler(unsigned int reason, const z_arch_esf_t *esf)
     NVIC_SystemReset();
 }
 
+static bool formatted;  // keep the file boundary pending across a failed remount
 static bool formatting;  // FORMAT going on (the store thread): TIME's card state 5
 
 /* The card as TIME's features bits 1-3 say it (0: firmware older than this field): 1 it takes the stream, or is full
@@ -1153,6 +1156,7 @@ static void link_slow(struct k_work *work)
 static int read_close_error;
 static void send_file(struct bt_conn *conn, uint32_t file, uint32_t off)
 {
+    read_close_error = 0;
     char p[32];
     struct fs_file_t f;
     fs_file_t_init(&f);
@@ -1301,9 +1305,16 @@ static void retry_card(void)
             boot = was;
             seg = seg_size = 0;
             lr_log(LR_SEGMENT, 0, cur_file(), 0);
+        } else if (formatted && !seg_size) {
+            // Even an empty segment may already be known to a phone by its file number.
+            seg++;
+            card_behind = false;
+            lr_log(LR_SEGMENT, 0, cur_file(), 0);
         } else {
             restart_segment();
         }
+        formatted = false;
+        read_close_error = 0;
         store_err = 0;
         k_mutex_unlock(&stream_mtx);
         count_free();
@@ -1539,8 +1550,7 @@ static int format_card(uint32_t code, bool force)
     write_out();
     k_mutex_unlock(&stream_mtx);
     card_drain();
-    close_segment();
-    if (!lr_sd_blank && store_err && store_err != -ENOSPC) {
+    if (close_segment() || (!lr_sd_blank && store_err && store_err != -ENOSPC)) {
         k_mutex_unlock(&write_sdcard_mutex);
         return -EIO;
     }
@@ -1551,6 +1561,7 @@ static int format_card(uint32_t code, bool force)
     k_mutex_unlock(&stream_mtx);
     err = format_sd_card(code, chunk, sizeof(chunk), force);
     if (!err) {
+        formatted = true;
         ring_drop(ring_used());
         card_file = UINT32_MAX;
         card_at = 0;

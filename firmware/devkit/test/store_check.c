@@ -1250,12 +1250,25 @@ int main(void)
     assert(format_card(1, true) == -EINVAL && formats == 2);
     read_close_error = -EIO;
     assert(format_card(31166976, true) == -EIO && formats == 2);
-    read_close_error = 0;
-    seg_open = true;
+    send_file(&the_conn, cur_file(), UINT32_MAX);  // empty READ, no fs_close to overwrite the error
+    assert(!read_close_error);
+    read_close_error = store_err = -EIO;
+    retry_card();
+    assert(!read_close_error && !store_err);
     close_fail = -EIO;
+    seg_open = true;
     assert(format_card(31166976, true) == -EIO && formats == 2);
-    close_fail = store_err = 0;
+    store_err = -ENOSPC;
+    seg_open = true;
+    assert(format_card(31166976, true) == -EIO && formats == 2 && !seg_open);
+    close_fail = 0;
+    assert(boot && !seg_size);
+    uint32_t old_file = cur_file();
     assert(format_card(31166976, true) == 0 && formats == 3 && !seg_open);
+    assert(cur_file() == old_file + 1 && !seg_size);
+    seg_size = 123;
+    assert(format_card(31166976, true) == 0 && formats == 4);
+    assert(cur_file() == old_file + 2 && !seg_size);
     // GAIN: at once, never queued (a command would end a READ); TIME says it in half dB, and whether NVS keeps it;
     // refused past 0x50 or not 2 bytes, the gain in force unchanged
     int q0 = queued;
