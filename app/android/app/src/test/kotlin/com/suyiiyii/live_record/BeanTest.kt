@@ -3612,6 +3612,36 @@ class BeanTest {
         assertEquals("margins left to BLE", emptyList<Triple<Long, Long, Boolean>>(), bean.transfers)
     }
 
+    /** P1-A: tap-to-acquire fast-transfer lock must be released when BeanSync finishes early (e.g. no backlog),
+     *  allowing a second D3200 to acquire the mutex cleanly. */
+    @Test fun wifiNoBacklogReleasesMutexForSecondBean() {
+        BeanWifiMutex.reset()
+        try {
+            val dir = tmp.newFolder()
+            val beanA = FakeBean(wt0)
+            var leaseA = BeanWifiMutex.acquire("D3200-AAAA")
+            assertTrue(leaseA != null)
+            beanA.onWifiFinished = {
+                val l = leaseA
+                leaseA = null
+                if (l != null) BeanWifiMutex.release("D3200-AAAA", lease = l)
+            }
+            val syncA = wifiSync(beanA, dir)
+            syncA.wifiStep = mapOf("step" to "asked")
+            beanA.wifiAsk = true
+            repeat(10) { beanA.script += {} }
+            // Session runs wifiOn(), sees no backlog, ends with step="done" -> wifiFinished() releases mutex
+            assertThrows(IOException::class.java) { syncA.session(wt0 - 3_600_000, "") }
+            assertEquals("done", syncA.wifiStep?.get("step"))
+            assertNull("mutex released on early no-backlog finish", BeanWifiMutex.holder())
+            val leaseB = BeanWifiMutex.acquire("D3200-BBBB")
+            assertTrue("second bean acquires mutex after first bean finishes early", leaseB != null)
+            assertEquals("D3200-BBBB", BeanWifiMutex.holder())
+        } finally {
+            BeanWifiMutex.reset()
+        }
+    }
+
     private fun packets(f: File): List<ByteArray> {
         val b = f.readBytes(); val out = mutableListOf<ByteArray>(); var cur = ByteArrayOutputStream(); var p = 0
         while (p < b.size) {
@@ -3700,6 +3730,8 @@ class FakeBean(var now: Long) : BeanSync.Io {
         onWifi = true
     }
     override fun wifiLeave() { onWifi = false }
+    var onWifiFinished: () -> Unit = {}
+    override fun wifiFinished() = onWifiFinished()
     var reconnected = 0  // wifiReconnect()'s calls
     var reconnectFails = false  // none comes up
     override fun wifiReconnect() {

@@ -364,9 +364,9 @@ class BeanLink(private val ctx: Context, private val prefs: SharedPreferences, c
         override fun wifiLeave() {
             try { wifi?.close() } finally {
                 wifi = null
-                releaseWifiLock()
             }
         }
+        override fun wifiFinished() = releaseWifiLock()
         override fun wifiReconnect() { checkAccess(); (wifi ?: throw IOException("no Wi-Fi socket")).reconnect() }
         override fun trace(what: String, v: Map<String, Any?>) {
             val w = capture ?: return

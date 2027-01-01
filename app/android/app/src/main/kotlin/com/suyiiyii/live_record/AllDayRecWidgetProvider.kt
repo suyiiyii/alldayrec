@@ -98,8 +98,12 @@ object AllDayRecWidgetUpdater {
                 context = appCtx,
                 expectedGuard = guard,
                 transform = { existing ->
+                    val mic = status["mic"] as? Map<*, *>
+                    val micRunning = mic?.get("running") == true || status["source"] == "both" ||
+                        (status["source"] == "mic" && status["running"] == true)
                     val prefsSource = WidgetSourceGuard.current(prefs).first
                     val resolvedSource = when {
+                        micRunning -> "mic"
                         prefsSource == "ble" || prefsSource == "mic" -> prefsSource
                         (status["source"] as? String) in setOf("ble", "mic") -> status["source"] as String
                         existing.signedIn -> existing.source

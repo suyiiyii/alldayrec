@@ -576,8 +576,10 @@ final class BeanLink: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, 
   func wifiLeave() {
     let activeWifi = wifi
     wifi = nil
-    defer { releaseWifiLock() }
     activeWifi?.close()
+  }
+  func wifiFinished() {
+    releaseWifiLock()
   }
   func wifiReconnect() throws {
     try checkAccess()

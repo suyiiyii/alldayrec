@@ -59,6 +59,8 @@ protocol BeanIo: AnyObject {
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8]) throws
   func wifiJoin(_ ssid: String, _ password: String, _ endpoint: [UInt8], config: BeanHotspotConfig) throws
   func wifiLeave()
+  /// Called when a fast-transfer request reaches step `"done"` (normal finish, skip, low battery, timeout, etc.).
+  func wifiFinished()
   /// reconnect_s (SU-722): the WebSocket closed and a new one on the same hotspot, within about 5 s, or it throws
   func wifiReconnect() throws
   /// The socket's and the hotspot's state now, for the log of a Wi-Fi read that stopped (BeanWifi.state()).
@@ -88,6 +90,7 @@ extension BeanIo {  // a link without Wi-Fi (the checks' fakes unless they say o
     try wifiJoin(ssid, password, endpoint)
   }
   func wifiLeave() {}
+  func wifiFinished() {}
   func wifiReconnect() throws { throw Bean.Fail("no Wi-Fi") }
   func wifiState() -> [String: Any] { [:] }
 }
@@ -546,10 +549,17 @@ final class BeanSync {
   @Shared var wifiStep: [String: Any]? {
     // under way from the tap to done, kept in the prefs (io.wifiKeep) with when it began: a kill meanwhile is seen (init)
     didSet {
-      let on = wifiStep.map { $0["step"] as? String != "done" } ?? false
+      let step = wifiStep?["step"] as? String
+      let on = wifiStep != nil && step != "done"
+      if step == "done" { io.wifiFinished() }
       // the screen on meanwhile, and iOS 26 keeping the app running in the background for all of it
       if on != (fastAt > 0) {
-        fastAt = on ? io.now() : 0; keep(); Awake.hold("bean", on)
+        fastAt = on ? io.now() : 0; keep()
+        if on {
+          Awake.hold("bean", true)
+        } else if BeanWifiMutex.holder() == nil {
+          Awake.hold("bean", false)
+        }
         io.fastHold(on, early: oldValue?["step"] as? String == "asked")  // asked to done: no hotspot (a skip)
       }
     }

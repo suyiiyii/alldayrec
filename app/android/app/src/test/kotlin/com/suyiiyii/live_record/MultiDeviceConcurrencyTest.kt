@@ -327,9 +327,10 @@ class MultiDeviceConcurrencyTest {
         BeanWifiMutex.release("D3200-1111", lease = lease1)
         assertNull(BeanWifiMutex.holder())
 
-        // P1-3: activeSource="both" resolves cleanly without returning sourceUnknown
+        // P1-3: activeSource="both" always resolves to "mic" for desktop widgets (even if prefs="ble" vs snapshot="mic")
         assertEquals("mic", WidgetTogglePlanner.resolveSource(prefsSource = "mic", snapshotSource = "mic", activeSource = "both"))
-        assertEquals("ble", WidgetTogglePlanner.resolveSource(prefsSource = "ble", snapshotSource = "ble", activeSource = "both"))
+        assertEquals("mic", WidgetTogglePlanner.resolveSource(prefsSource = "ble", snapshotSource = "mic", activeSource = "both"))
+        assertEquals("mic", WidgetTogglePlanner.resolveSource(prefsSource = "ble", snapshotSource = "ble", activeSource = "both"))
     }
 
     @Test

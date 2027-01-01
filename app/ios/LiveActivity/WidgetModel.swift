@@ -474,15 +474,15 @@ enum WidgetToggleEvaluator {
     let p = norm(prefsSource)
     let snap = norm(snapshotSource)
     let act = norm(activeSource)
-    // Multi-source active ("both": phone mic + hardware running together) is compatible with either target;
-    // prefer the persisted/snapshot target (defaulting to "mic" when toggling phone mic).
-    let effAct = act == "both" ? (p ?? snap ?? "mic") : act
-    let effSnap = snap == "both" ? (p ?? effAct ?? "mic") : snap
-    let effP = p == "both" ? (effSnap ?? effAct ?? "mic") : p
+    // Concurrent phone mic + hardware ("both"): desktop widget always resolves to phone mic
+    // so it can stop/toggle the phone mic without failing closed when prefs="ble" and snapshot="mic".
+    if act == "both" { return "mic" }
+    let effSnap = snap == "both" ? "mic" : snap
+    let effP = p == "both" ? "mic" : p
     var present = Set<String>()
     if let effP { present.insert(effP) }
     if let effSnap { present.insert(effSnap) }
-    if let effAct { present.insert(effAct) }
+    if let act { present.insert(act) }
     guard present.count == 1, let only = present.first else { return nil }
     if only == "mic" && effP != "mic" { return nil }
     return only

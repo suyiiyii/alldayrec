@@ -833,10 +833,18 @@ enum Recorder {
     var snap = WidgetSharedStore.load()
     let nowMs = now()
     let st = status()
+    let mic = st["mic"] as? [String: Any]
+    let micRunning = (mic?["running"] as? Bool == true) || (st["source"] as? String == "both") ||
+      (st["source"] as? String == "mic" && st["running"] as? Bool == true)
     let prefsSource = defaults.string(forKey: "source")
-    let resolvedSource = (prefsSource == "ble" || prefsSource == "mic")
-      ? prefsSource!
-      : ((st["source"] as? String) ?? (snap.signedIn ? snap.source : "mic"))
+    let resolvedSource: String
+    if micRunning {
+      resolvedSource = "mic"
+    } else if prefsSource == "ble" || prefsSource == "mic" {
+      resolvedSource = prefsSource!
+    } else {
+      resolvedSource = (st["source"] as? String) ?? (snap.signedIn ? snap.source : "mic")
+    }
     let ble = resolvedSource == "ble"
     let connected = ble && (st["connected"] as? Bool == true)
     let running = st["running"] as? Bool == true

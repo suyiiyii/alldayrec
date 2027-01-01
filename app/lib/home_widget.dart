@@ -87,15 +87,15 @@ String? resolveWidgetSource({
   final cfg = norm(configuredSource);
   final snap = norm(snapshotSource);
   final act = norm(activeSource);
-  // Multi-source active ('both': phone mic + hardware running together) is compatible with either target;
-  // prefer the configured/snapshot target (defaulting to 'mic' when toggling phone mic).
-  final effAct = act == 'both' ? (cfg ?? snap ?? 'mic') : act;
-  final effSnap = snap == 'both' ? (cfg ?? effAct ?? 'mic') : snap;
-  final effCfg = cfg == 'both' ? (effSnap ?? effAct ?? 'mic') : cfg;
+  // Concurrent phone mic + hardware ('both'): desktop widget always resolves to phone mic
+  // so it can stop/toggle the phone mic without failing closed when prefs='ble' and snapshot='mic'.
+  if (act == 'both') return 'mic';
+  final effSnap = snap == 'both' ? 'mic' : snap;
+  final effCfg = cfg == 'both' ? 'mic' : cfg;
   final present = <String>{};
   if (effCfg != null) present.add(effCfg);
   if (effSnap != null) present.add(effSnap);
-  if (effAct != null) present.add(effAct);
+  if (act != null) present.add(act);
   if (present.length != 1) return null;
   final only = present.first;
   if (only == 'mic' && effCfg != 'mic') return null;

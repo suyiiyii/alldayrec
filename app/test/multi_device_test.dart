@@ -537,7 +537,82 @@ void main() {
     expect(recordingAction('toggle', 'mic', bleOnlyWithMicBlock), RecordingAction.startMic);
 
     expect(resolveWidgetSource(configuredSource: 'mic', snapshotSource: 'mic', activeSource: 'both'), 'mic');
-    expect(resolveWidgetSource(configuredSource: 'ble', snapshotSource: 'ble', activeSource: 'both'), 'ble');
+    expect(resolveWidgetSource(configuredSource: 'ble', snapshotSource: 'mic', activeSource: 'both'), 'mic');
+    expect(resolveWidgetSource(configuredSource: 'ble', snapshotSource: 'ble', activeSource: 'both'), 'mic');
+  });
+
+  testWidgets('UX-P1-A: chipSpec shows phone mic Recording when mic is active and D3200 is connected but idle', (tester) async {
+    late ({IconData icon, Color color, IconData? battery, String? number, Color numberColor, bool spin, String line}) spec;
+    final status = {
+      'running': true,
+      'connected': true,
+      'source': 'both',
+      'tag': 'D3200-2222',
+      'hw': {'name': 'D3200-2222', 'battery': 85, 'recording': false},
+      'sync': {'phase': 'synced', 'doneKb': 0, 'totalKb': 0, 'owedS': 0, 'stuckS': 0, 'reading': false},
+      'mic': {'running': true},
+      'devices': [
+        {
+          'name': 'D3200-2222',
+          'kind': 'bean',
+          'enabled': true,
+          'running': true,
+          'connected': true,
+          'hw': {'name': 'D3200-2222', 'battery': 85, 'recording': false},
+        },
+      ],
+    };
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('zh'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Builder(builder: (context) {
+        spec = chipSpec(context, status, ble: true);
+        return const SizedBox();
+      }),
+    ));
+    expect(preferPhoneMicChip(status), isTrue);
+    expect(spec.icon, Icons.mic_rounded);
+    expect(spec.color, recordingRed);
+    expect(spec.line, '正在录音');
+  });
+
+  testWidgets('UX-P1-A: chipSpec shows phone mic Recording when mic is active and hardware is paused', (tester) async {
+    late ({IconData icon, Color color, IconData? battery, String? number, Color numberColor, bool spin, String line}) spec;
+    final pausedUntil = DateTime.now().millisecondsSinceEpoch + 10 * 60 * 1000;
+    final status = {
+      'running': true,
+      'connected': true,
+      'source': 'both',
+      'tag': 'LR-P1-1111',
+      'pausedUntil': pausedUntil,
+      'hw': {'name': 'LR-P1-1111', 'battery': 78},
+      'mic': {'running': true},
+      'devices': [
+        {
+          'name': 'LR-P1-1111',
+          'kind': 'lr',
+          'enabled': true,
+          'running': true,
+          'connected': true,
+          'pausedUntil': pausedUntil,
+          'hw': {'name': 'LR-P1-1111', 'battery': 78},
+        },
+      ],
+    };
+    await tester.pumpWidget(MaterialApp(
+      locale: const Locale('zh'),
+      localizationsDelegates: AppLocalizations.localizationsDelegates,
+      supportedLocales: AppLocalizations.supportedLocales,
+      home: Builder(builder: (context) {
+        spec = chipSpec(context, status, ble: true);
+        return const SizedBox();
+      }),
+    ));
+    expect(preferPhoneMicChip(status), isTrue);
+    expect(spec.icon, Icons.mic_rounded);
+    expect(spec.color, recordingRed);
+    expect(spec.line, '正在录音');
   });
 
   testWidgets('P1-2 & P2: Home shows user aliases in multi-device sheet and removes last device cleanly to mic', (tester) async {

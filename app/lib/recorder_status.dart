@@ -322,27 +322,12 @@ bool isDeviceActivelyRecording(Map d) {
   return true;
 }
 
-/// Counts sources that are genuinely recording right now (phone mic actively recording + connected, unpaused,
-/// actively recording hardware devices). Never counts searching, away, paused, idle D3200, or disabled devices.
-int activeSourceCount(Map status) {
-  final mic = micStatusMap(status);
-  final micRecording = mic['running'] == true && mic['retrying'] != true;
+int _activeHardwareCount(Map status) {
   final devs = status['devices'];
   if (devs is List) {
-    final hwRecording = devs.whereType<Map>().where(isDeviceActivelyRecording).length;
-    return (micRecording ? 1 : 0) + hwRecording;
+    return devs.whereType<Map>().where(isDeviceActivelyRecording).length;
   }
-  if (status['source'] == 'both') {
-    final hwRecording = isDeviceActivelyRecording({
-      'running': status['running'],
-      'connected': status['connected'],
-      'pausedUntil': status['pausedUntil'],
-      'name': (status['hw'] as Map?)?['name'] ?? status['tag'],
-      'hw': status['hw'],
-    });
-    return (micRecording ? 1 : 0) + (hwRecording ? 1 : 0);
-  }
-  if (status['source'] == 'ble') {
+  if (status['source'] == 'both' || status['source'] == 'ble') {
     return isDeviceActivelyRecording({
       'running': status['running'],
       'connected': status['connected'],
@@ -353,7 +338,27 @@ int activeSourceCount(Map status) {
         ? 1
         : 0;
   }
-  return micRecording ? 1 : 0;
+  return 0;
+}
+
+/// Counts sources that are genuinely recording right now (phone mic actively recording + connected, unpaused,
+/// actively recording hardware devices). Never counts searching, away, paused, idle D3200, or disabled devices.
+int activeSourceCount(Map status) {
+  final mic = micStatusMap(status);
+  final micRecording = mic['running'] == true && mic['retrying'] != true;
+  return (micRecording ? 1 : 0) + _activeHardwareCount(status);
+}
+
+/// Whether the home status bar and panel header should display phone mic "Recording" instead of a non-recording
+/// hardware state (idle D3200, paused hardware, disconnected/away): true when phone mic is actively recording,
+/// no hardware is actively recording, and no hardware is currently syncing or running Wi-Fi fast transfer.
+bool preferPhoneMicChip(Map s) {
+  final mic = micStatusMap(s);
+  if (mic['running'] != true || mic['retrying'] == true) return false;
+  if (_activeHardwareCount(s) > 0) return false;
+  final y = syncSpec(s);
+  final syncing = (y.phase == 'wifi' && y.reading) || y.totalKb > 0 || y.phase == 'catching';
+  return !syncing;
 }
 
 ({IconData icon, Color color, IconData? battery, String? number, Color numberColor, bool spin, String line}) chipSpec(
@@ -384,8 +389,9 @@ int activeSourceCount(Map status) {
               ? Icons.battery_charging_full_rounded
               : batteryIcon(b);
   final low = b != null && b <= 20 ? cs.error : chargeAnomaly ? amber : cs.onSurfaceVariant;  // as batteryColor
-  // If no hardware is connected/syncing and phone mic is actively recording, never misreport Bluetooth "starting".
-  if (!ble || (micOn && !connected && y.phase != 'wifi' && y.totalKb == 0)) {
+  // When phone mic is recording and no hardware is recording/syncing/fast-transferring (e.g. idle D3200,
+  // paused hardware, or disconnected hardware), show phone mic "Recording" instead of hardware idle/paused/starting.
+  if (!ble || preferPhoneMicChip(s)) {
     return stopping
         ? (icon: Icons.mic_rounded, color: amber, battery: null, number: null, numberColor: low, spin: false,
             line: '${l.stopping} · ${l.waitingLastPieces(s['pending'] ?? 0)}')

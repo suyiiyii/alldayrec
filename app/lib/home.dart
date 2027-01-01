@@ -2945,7 +2945,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final s = status, hw = (s['hw'] as Map?) ?? {}, l = AppLocalizations.of(context), t = Theme.of(context), cs = t.colorScheme;
     final c = chipSpec(context, s, ble: ble, stopping: stopping), y = syncSpec(s);
     final activeCount = activeSourceCount(s);
-    final away = ble && activeCount < 2 && !connected && (s['link'] as Map?)?['code'] == 'away';
+    final preferMic = preferPhoneMicChip(s);
+    final away = ble && activeCount < 2 && !preferMic && !connected && (s['link'] as Map?)?['code'] == 'away';
     final warn = [
       if (s['error'] != null) l.recordingError(nativeText(context, s['error'])),
       if (s['note'] != null) nativeText(context, s['note'], managed: _activeMode == AuthMode.managed),  // also when stopped: iOS reports leftovers sent after a kill
@@ -2957,7 +2958,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     final rawHwName = (hw['name'] ?? hw['model']) as String?;
     final title = activeCount >= 2
         ? l.multiSourcesRecording(activeCount)
-        : (ble && !(_micRunning && !connected))
+        : (ble && !preferMic)
             ? (rawHwName != null ? RecorderAliases.display(_aliases, rawHwName) : l.recorder)
             : l.phoneMic;
     return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [

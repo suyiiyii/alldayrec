@@ -370,15 +370,15 @@ object WidgetTogglePlanner {
         val p = norm(prefsSource)
         val snap = norm(snapshotSource)
         val act = norm(activeSource)
-        // Multi-source active ("both": phone mic + hardware running together) is compatible with either target;
-        // prefer the persisted/snapshot target (defaulting to "mic" when toggling phone mic).
-        val effAct = if (act == "both") (p ?: snap ?: "mic") else act
-        val effSnap = if (snap == "both") (p ?: effAct ?: "mic") else snap
-        val effP = if (p == "both") (effSnap ?: effAct ?: "mic") else p
+        // Concurrent phone mic + hardware ("both"): desktop widget always resolves to phone mic
+        // so it can stop/toggle the phone mic without failing closed when prefs="ble" and snapshot="mic".
+        if (act == "both") return "mic"
+        val effSnap = if (snap == "both") "mic" else snap
+        val effP = if (p == "both") "mic" else p
         val present = buildSet {
             if (effP != null) add(effP)
             if (effSnap != null) add(effSnap)
-            if (effAct != null) add(effAct)
+            if (act != null) add(act)
         }
         if (present.size != 1) return null
         val only = present.first()

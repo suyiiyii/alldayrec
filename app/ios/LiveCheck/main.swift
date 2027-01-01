@@ -1585,9 +1585,10 @@ do {
   check(Int(upgraded.seconds(day: dayKey).rounded()), 1860, "upgrade-day preserves legacy base + new interval")
   check(upgraded.persistedLegacyDeleted()[dayKey], 1800.0, "legacy base kept distinct for restarts")
 
-  // P1-3: WidgetToggleEvaluator.resolveSource supports concurrent 'both' without sourceUnknown
+  // P1-3: WidgetToggleEvaluator.resolveSource always resolves activeSource="both" to "mic" for desktop widgets
   check(WidgetToggleEvaluator.resolveSource(prefsSource: "mic", snapshotSource: "mic", activeSource: "both"), "mic", "both resolves to mic")
-  check(WidgetToggleEvaluator.resolveSource(prefsSource: "ble", snapshotSource: "ble", activeSource: "both"), "ble", "both resolves to ble")
+  check(WidgetToggleEvaluator.resolveSource(prefsSource: "ble", snapshotSource: "mic", activeSource: "both"), "mic", "ble prefs + mic snapshot + both resolves to mic")
+  check(WidgetToggleEvaluator.resolveSource(prefsSource: "ble", snapshotSource: "ble", activeSource: "both"), "mic", "ble prefs + ble snapshot + both resolves to mic")
 }
 
 print("livecheck ok")
