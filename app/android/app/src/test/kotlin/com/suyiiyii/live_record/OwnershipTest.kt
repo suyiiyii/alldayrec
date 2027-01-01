@@ -15,6 +15,25 @@ import java.net.ServerSocket
 import java.net.SocketException
 import kotlin.concurrent.thread
 
+internal fun preferences(v: MutableMap<String, Any>): SharedPreferences {
+    val loader = OwnershipTest::class.java.classLoader
+    val edit = Proxy.newProxyInstance(loader, arrayOf(SharedPreferences.Editor::class.java)) { proxy, m, a ->
+        when (m.name) {
+            "apply" -> null
+            "commit" -> true
+            "remove" -> { v.remove(a[0]); proxy }
+            else -> { v[a[0] as String] = a[1]; proxy }
+        }
+    }
+    return Proxy.newProxyInstance(loader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
+        when (m.name) {
+            "edit" -> edit
+            "contains" -> v.containsKey(a[0])
+            else -> v[a[0]] ?: a[1]
+        }
+    } as SharedPreferences
+}
+
 /** Local HTTP peer for the real native permit client. No Android services or wall-clock sleeps. */
 class OwnershipTest {
     private val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
@@ -27,6 +46,7 @@ class OwnershipTest {
     private var now = 0L
     private var same = true
     @Volatile private var version = true
+    @Volatile private var v2 = false
     @Volatile private var state = "owned_by_me"
     @Volatile private var epoch = 1
     @Volatile private var ref = "board"
@@ -35,24 +55,6 @@ class OwnershipTest {
     @Volatile private var beforeLeaseReply: (() -> Unit)? = null
     private val key = "A".repeat(43)
     private val actions = java.util.concurrent.CopyOnWriteArrayList<String>()
-    private fun preferences(v: MutableMap<String, Any>): SharedPreferences {
-        val loader = javaClass.classLoader
-        val edit = Proxy.newProxyInstance(loader, arrayOf(SharedPreferences.Editor::class.java)) { proxy, m, a ->
-            when (m.name) {
-                "apply" -> null
-                "remove" -> { v.remove(a[0]); proxy }
-                else -> { v[a[0] as String] = a[1]; proxy }
-            }
-        }
-        return Proxy.newProxyInstance(loader, arrayOf(SharedPreferences::class.java)) { _, m, a ->
-            when (m.name) {
-                "edit" -> edit
-                "contains" -> v.containsKey(a[0])
-                else -> v[a[0]] ?: a[1]
-            }
-        } as SharedPreferences
-    }
-
     @Before fun start() {
         peer = thread(name = "ownership-test") {
             while (!server.isClosed) {
@@ -86,9 +88,9 @@ class OwnershipTest {
     private fun response(path: String, body: String): String {
         return if (path == "client-config") {
             if (managed) """{"recorder_ownership":{"ownership_version":1,"instance_id":"i","tenant_uid":"t",
-                "subject_id":"s","credential_id":null,"permissions":["use","manage"],"issuer_key":"$key","protocol_versions":[1]}}"""
+                "subject_id":"s","credential_id":null,"permissions":["use","manage"],"issuer_key":"$key","protocol_versions":${if (v2) "[1,2]" else "[1]"}}}"""
             else if (version) """{"recorder_ownership":{"ownership_version":1,"instance_id":"i","tenant_uid":"t",
-              "subject_id":"s","credential_id":null,"permissions":["use","manage"],"protocol_versions":[]}}""" else "{}"
+              "subject_id":"s","credential_id":null,"permissions":["use","manage"],"protocol_versions":${if (v2) "[2]" else "[]"}}}""" else "{}"
         } else {
             val q = JSONObject(body)
             val op = q.optString("action", path)
@@ -195,6 +197,7 @@ class OwnershipTest {
 
     @Test fun vendorBitsCannotAuthorizeOrClear() {
         for (bit in listOf(0, 128)) {
+            v2 = bit == 128
             state = "unknown"
             denied { link("D3200-CAFE", flags = bit).open() }
             state = "owned_by_me"
@@ -255,6 +258,25 @@ class OwnershipTest {
         assertFalse(actions.contains("cancelled/board_clear"))
     }
 
+    @Test fun discoveryRoutesOldLrAndRemembersPartialAuth() {
+        v2 = true
+        val a = link()
+        a.prepareLink(oldBond = true)
+        assertTrue(actions.isEmpty())
+        a.discover(false, false)
+        assertFalse(a.managed)
+        a.commit()
+        assertTrue(a.active())
+        a.close(wait = true)
+        for (pair in listOf(true to false, false to true, false to false)) {
+            val b = link()
+            b.prepareLink(oldBond = true)
+            denied { b.discover(pair.first, pair.second) }
+            assertFalse(b.active())
+        }
+        assertEquals(1, actions.count { it == "query/query" })
+    }
+
     @Test fun legacyReleaseDoesNotScan() {
         val a = link()
         a.open(media = "cleared")
@@ -263,15 +285,33 @@ class OwnershipTest {
         assertEquals(listOf("query/query", "release/release", "commit/release"), actions)
     }
 
-    @Test fun managedReleaseResolvesRotatedR2cAndCannotCancelAfterGrantRequest() {
-        managed = true
-        // Keep the real ownership client and route only this test's HTTP requests to the local peer.
-        fields["server"] = "https://example.invalid/base"
-        val local = OkHttpClient.Builder().addInterceptor { chain ->
+    private fun localClient() = OkHttpClient.Builder().addInterceptor { chain ->
             val r = chain.request()
             chain.proceed(r.newBuilder().url(r.url.newBuilder().scheme("http").host("127.0.0.1")
                 .port(server.localPort).build()).build())
         }.build()
+
+    @Test fun pinnedV1StillUsesLeaseWhenBothVersionsAdvertised() {
+        managed = true
+        v2 = true
+        fields["server"] = "https://example.invalid/base"
+        val local = localClient()
+        store.edit().putString("instance:https://example.invalid/base", "i").putString("hw:i:$lr", key).apply()
+        val a = Ownership(prefs, store, lr, "old", 32, false, { now }, { same }, local)
+        a.prepareLink(oldBond = true)
+        a.discover(true, true)
+        assertTrue(a.managed)
+        assertFalse(a.v2)
+        assertFalse(a.active())
+        assertEquals(listOf("query/query", "lease/connect"), actions)
+        a.close(wait = true)
+    }
+
+    @Test fun managedReleaseResolvesRotatedR2cAndCannotCancelAfterGrantRequest() {
+        managed = true
+        // Keep the real ownership client and route only this test's HTTP requests to the local peer.
+        fields["server"] = "https://example.invalid/base"
+        val local = localClient()
         val a = Ownership(prefs, store, lr, "old", -1, false, { now }, { same }, local)
         a.open(media = "replaced")
         val row = mapOf("name" to lr, "address" to "new-A1:B2", "fullNameConfirmed" to true, "busy" to false, "state" to 32)
