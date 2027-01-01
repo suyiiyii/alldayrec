@@ -42,6 +42,8 @@ class FakeController extends PlatformWebViewController {
   @override
   Future<void> loadRequest(LoadRequestParams params) async => views.loaded.add(params.uri.path);
   @override
+  Future<void> enableZoom(bool enabled) async {}
+  @override
   Future<void> setBackgroundColor(Color color) async {}
   @override
   Future<void> setJavaScriptMode(JavaScriptMode javaScriptMode) async {}

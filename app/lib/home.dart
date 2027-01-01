@@ -9,6 +9,10 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+// The pinned Android plugin exposes supportZoom but only its generated settings
+// expose builtInZoomControls. Recheck this import when upgrading the plugin.
+// ignore: implementation_imports
+import 'package:webview_flutter_android/src/android_webkit.g.dart' as android;
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
@@ -952,6 +956,34 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
     });
   }
 
+  // Also protect older servers and inline documents. WKWebView runs this in each
+  // frame at document start, before a head exists. Page completion reapplies the
+  // viewport after parsing (including the plugin's own document-end meta).
+  static const _lockZoom = r'''
+    (function lockZoom() {
+      if (!document.head && document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', lockZoom, { once: true });
+      }
+      const root = document.documentElement;
+      if (root?.style) root.style.touchAction = 'manipulation';
+      if (document.head) {
+        const viewport = document.querySelector('meta[name="viewport"]') ??
+          document.head.appendChild(document.createElement('meta'));
+        viewport.name = 'viewport';
+        viewport.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no';
+      }
+      if (window.__alldayrecZoomLocked) return;
+      window.__alldayrecZoomLocked = true;
+      const options = { capture: true, passive: false };
+      for (const type of ['gesturestart', 'gesturechange', 'gestureend']) {
+        document.addEventListener(type, e => e.preventDefault(), options);
+      }
+      document.addEventListener('touchmove', e => {
+        if (e.touches.length > 1) e.preventDefault();
+      }, options);
+    })();
+  ''';
+
   WebViewController _web({
     int? tab,
     WebLoad? modalLoad,
@@ -982,15 +1014,24 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
           final ok = own && active() && r.types.difference({WebViewPermissionResourceType.microphone}).isEmpty && mounted && await micPermission(context);
           ok && active() && strictOrigin(await c.currentUrl(), settings?.server ?? '') && active() ? r.grant() : r.deny();
         });
+    c.enableZoom(false);
     c.setBackgroundColor(Colors.transparent);  // the scaffold/skeleton shows through until the page paints (no white flash)
     final p = c.platform;
     if (p is AndroidWebViewController) {
+      // 4.14.1 enables built-in controls even though it hides their buttons.
+      final view = android.PigeonInstanceManager.instance
+          .getInstanceWithWeakReference<android.WebView>(p.webViewIdentifier)!;
+      view.settings.setBuiltInZoomControls(false);
+      view.settings.setDisplayZoomControls(false);
       p.setMediaPlaybackRequiresUserGesture(false);
       // a page's <input type=file> (导入录音): Android's WebView opens no picker by itself (iOS's does)
       p.setOnShowFileSelector((s) => Recorder.pickFiles(s.mode == FileSelectorMode.openMultiple, s.acceptTypes));
     }
-    if (p is WebKitWebViewController) p.setInspectable(true);  // Safari's Develop menu on a Mac the phone trusts
-    if (p is WebKitWebViewController) p.setAllowsBackForwardNavigationGestures(true);  // iOS: swipe from the left edge = back
+    if (p is WebKitWebViewController) {
+      const MethodChannel('live_record/webview').invokeMethod<void>('lockZoom', [p.webViewIdentifier, _lockZoom]);
+      p.setInspectable(true);  // Safari's Develop menu on a Mac the phone trusts
+      p.setAllowsBackForwardNavigationGestures(true);  // iOS: swipe from the left edge = back
+    }
     if (ua != null) c.setUserAgent(ua);
     final owner = _owner;
     bool visible() => active() && owner == _owner && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
@@ -1178,6 +1219,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, FastProgress {
                 },
           onPageFinished: (u) {
             if (!active()) return;
+            c.runJavaScript(_lockZoom).ignore();
             if (strictOrigin(u, _activeServer)) c.runJavaScript(native.installClick()).ignore();
             if (health != null && !_inlineDocument(u) && !strictOrigin(u, _activeServer)) return health.fail(WebFailure.outside);
             c.runJavaScript(health == null ? "document.documentElement.classList.add('in-app')"

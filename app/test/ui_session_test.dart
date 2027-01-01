@@ -330,6 +330,7 @@ void main() {
     expect(web.channels, contains('AllDayRecBridge'));
     views.jsCalls.clear();
     web.delegate!.onPageFinished!(web.lastUri.toString());
+    web.expectZoomLocked();
     expect(views.jsCalls.any((js) => js.contains('__alldayrecGesture')), isTrue);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 3));
